@@ -106,10 +106,12 @@ export function shareSessionFolder(sessionId: string, agentSessionId: string, da
  * What the commands of a session have in the real `/tmp`, under Landlock: nothing can take its place there. `names` is the
  * list of what they have made in it. `pool` and `poolInTmp` are where the helper for Landlock keeps what they make next.
  * `taken` is for one command: the names it wanted to use there and couldn't, because something of another session or
- * program has them. `above` is for `showWay`.
+ * program has them. `above` is for `showWay`. `memory` is the folder for memory that programs share, where the same goes: on
+ * both lists its names have `shm/` in front.
  */
 export interface SharedTmp {
   readonly path: string;
+  readonly memory: string | null;
   readonly names: string;
   readonly taken: string;
   readonly pool: string;
@@ -118,7 +120,17 @@ export interface SharedTmp {
 }
 
 const TMP = '/tmp';
+const IN_MEMORY = 'shm/';
 const NS = 1_000_000_000n;
+
+/** Some systems have a link there. */
+function memoryFolder(): string | null {
+  try {
+    return realpathSync('/dev/shm');
+  } catch {
+    return null;
+  }
+}
 
 /** What tells an entry in `/tmp` from a later one with its name, as the helper's list has it. */
 function idOf(path: string): string | null {
@@ -133,6 +145,7 @@ const diskOf = (path: string): number | null => statSync(path, { throwIfNoEntry:
 
 export const sharedTmp = (folder: string): SharedTmp => ({
   path: TMP,
+  memory: memoryFolder(),
   names: join(folder, 'tmp-names'),
   taken: join(folder, `taken-${randomUUID()}`),
   pool: join(folder, 'new'),
@@ -170,9 +183,10 @@ export function temporaryPath(folder: string): string {
 
 /**
  * What to say with the output of a command that wanted to use names in `/tmp` which something else has. What the helper has
- * to say about the worktrees of a repository is in the same file, and begins with a whole path.
+ * to say about the worktrees of a repository is in the same file, and begins with a whole path. A line with the number and the
+ * name of a program that the command wanted to signal begins with two slashes.
  */
-export function noteOnTaken({ path, taken }: SharedTmp): readonly string[] {
+export function noteOnTaken({ path, memory, taken }: SharedTmp): readonly string[] {
   let text: string;
   try {
     text = readFileSync(taken, 'utf8');
@@ -181,11 +195,24 @@ export function noteOnTaken({ path, taken }: SharedTmp): readonly string[] {
     return [];
   }
   const lines = text.split('\n').filter(Boolean).map(unescaped);
-  const others = lines.filter((line) => line.startsWith('/'));
-  const names = lines.filter((line) => !line.startsWith('/')).map((name) => join(path, name));
-  if (names.length === 0) return others;
-  const [is, it] = names.length === 1 ? ['belongs', 'it'] : ['belong', 'them'];
-  return [...others, `${names.join(', ')} ${is} to another session or program, so this command could not use ${it}. $TMPDIR is a folder of this session's own, and other names in ${path} work too.`];
+  const programs = lines.flatMap((line) => { const [, pid, name] = /^\/\/(\d+) (.*)$/s.exec(line) ?? []; return pid === undefined ? [] : [name ? `${name} (${pid})` : pid]; });
+  const others = lines.filter((line) => /^\/(?!\/)/.test(line));
+  if (programs.length > 0) {
+    const [was, it] = programs.length === 1 ? ['was', 'it'] : ['were', 'them'];
+    others.push(`${programs.join(', ')} ${was} not started by a command of this session, so this command could not signal ${it}.`);
+  }
+  const names = lines.filter((line) => !line.startsWith('/'));
+  const inMemory = names.filter((name) => name.startsWith(IN_MEMORY));
+  const note = (paths: readonly string[], more: string): readonly string[] => {
+    if (paths.length === 0) return [];
+    const [is, it] = paths.length === 1 ? ['belongs', 'it'] : ['belong', 'them'];
+    return [`${paths.join(', ')} ${is} to another session or program, so this command could not use ${it}. ${more}`];
+  };
+  return [
+    ...others,
+    ...note(names.filter((name) => !name.startsWith(IN_MEMORY)).map((name) => join(path, name)), `$TMPDIR is a folder of this session's own, and other names in ${path} work too.`),
+    ...(memory ? note(inMemory.map((name) => join(memory, name.slice(IN_MEMORY.length))), `Other names in ${memory} work.`) : []),
+  ];
 }
 
 /**
@@ -216,20 +243,24 @@ export async function removeWithContents(path: string): Promise<void> {
   }
 }
 
-/** Deletes what the commands of a session have left in `/tmp`, unless something else has its name by now. */
+/** Deletes what the commands of a session have left in `/tmp` and in shared memory, unless something else has its name by now. */
 async function removeFromTmp(folder: string): Promise<void> {
+  const { names, memory } = sharedTmp(folder);
   let lines: string[];
   try {
     if (lstatSync(folder).isSymbolicLink()) return;
-    lines = readFileSync(sharedTmp(folder).names, 'utf8').split('\n');
+    lines = readFileSync(names, 'utf8').split('\n');
   } catch {
     return;
   }
   for (const line of new Set(lines)) {
-    const [, id, name] = /^(\S+) (.+)$/.exec(line) ?? [];
-    if (!id || !name) continue;
-    const path = join(TMP, unescaped(name));
-    if (dirname(path) === TMP && idOf(path) === id) await removeWithContents(path);
+    const [, id, listed] = /^(\S+) (.+)$/.exec(line) ?? [];
+    if (!id || !listed) continue;
+    const isInMemory = listed.startsWith(IN_MEMORY);
+    const place = isInMemory ? memory : TMP;
+    if (!place) continue;
+    const path = join(place, unescaped(isInMemory ? listed.slice(IN_MEMORY.length) : listed));
+    if (dirname(path) === place && idOf(path) === id) await removeWithContents(path);
   }
 }
 

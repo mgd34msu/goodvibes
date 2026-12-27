@@ -5,7 +5,6 @@ import { z } from 'zod';
 import { firstChars } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { openInPlace } from '@goodvibes/sandbox';
-import { codeSearchRerankBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
 import { contentAt } from '../file-content.ts';
 import { readableFileText } from '../file-text.ts';
 import { IGNORE_LISTS } from '../ignored-files.ts';
@@ -21,6 +20,7 @@ import {
 } from './embeddings.ts';
 import { resolveSafeNonSymlinkFile } from './file-in-place.ts';
 import { WHOLE_FILE_BYTES } from './file-pieces.ts';
+import { askedAbout, hitOf, inDecidedOrder, MAX_EMBED_QUERY_CHARS, type FoundText } from './found-pieces.ts';
 import { buildIndex, errorText, indexFile, someFiles, vectorsOfProvider, type CodeIndexBuildReport, type VectorSource } from './index-build.ts';
 import { askIndex, countsOf, stateOf, wordsToFind, type FoundFiles, type FoundPiece, type IndexAnswer, type IndexQuestion, type IndexState, type PieceRow } from './index-search.ts';
 import { CODE_INDEX_SCHEMA_VERSION, IndexTables } from './index-tables.ts';
@@ -31,7 +31,6 @@ import {
   getCodebaseStatusForContext,
   runCodebaseSearchForContext,
 } from './multi-root.ts';
-import { whereFound } from './text-pieces.ts';
 
 /**
  * Code index in SQLite: finds pieces of the files of a project by their meaning (`sqlite-vec` `vec0`, or without it vectors
@@ -40,15 +39,8 @@ import { whereFound } from './text-pieces.ts';
 
 export { CODE_INDEX_SCHEMA_VERSION };
 export type { CodeIndexBuildReport, CodeIndexSkipReport } from './index-build.ts';
-export const MAX_EMBED_QUERY_CHARS = 4_096;
 export const DEFAULT_REINDEX_DEBOUNCE_MS = 300;
 const STALE_MTIME_TOLERANCE_MS = 1;
-const SNIPPET_CHARS = 600;
-const MAX_RERANK_CHUNK_CHARS = 24_000;
-const RERANK_OVERLAP_CHARS = 1_000;
-const MAX_RERANK_CANDIDATES = 20;
-const MAX_RERANK_SLICES_PER_CHUNK = 4;
-const MAX_RERANK_CALLS_PER_SEARCH = 32;
 
 const NOT_MADE = 'There is no index of this project yet. `codebase_build` makes it.';
 const NOT_DONE = 'This index is not complete. `codebase_build` goes on with it.';
@@ -79,8 +71,15 @@ export interface CodeIndexSearchResult {
   readonly retrieval: 'semantic' | 'lexical';
   /** The files with all the words in their path. */
   readonly files?: FoundFiles | undefined;
-  /** Why it finds less than it could. */
+  /** Why it finds less than it could, or in a worse order. */
   readonly reason?: string | undefined;
+}
+
+export interface FoundCode extends Omit<CodeIndexSearchResult, 'hits'> {
+  /** The best first. */
+  readonly pieces: readonly FoundText[];
+  /** Words tell less about what fits than meanings do, so a decision model is asked too. */
+  readonly byWordsOnly: boolean;
 }
 
 export interface CodeIndexStatus {
@@ -388,8 +387,8 @@ export class CodeIndexStore {
 
   /**
    * Search the code index by meaning and by words.
-   * Honors provider-space mismatch honesty: if stored `embedding_space !== activeSpace`, only words are searched, with an
-   * optional System One rerank. Hits that a word or the built-in provider (`hashed`) found are labelled `'lexical'`.
+   * Honors provider-space mismatch honesty: if stored `embedding_space !== activeSpace`, only words are searched, and a
+   * decision model puts the hits in order. Hits that a word or the built-in provider (`hashed`) found are labelled `'lexical'`.
    */
   async search(
     query: string,
@@ -399,19 +398,32 @@ export class CodeIndexStore {
       readonly signal?: AbortSignal | undefined;
     },
   ): Promise<CodeIndexSearchResult> {
-    const state = await this.state();
     const rawLimit = options?.limit;
     const normalizedLimit = typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 10;
     const limit = Math.max(1, Math.min(50, normalizedLimit));
+    const { pieces: found, byWordsOnly, retrieval, files, reason } = await this.find(query, limit, options?.judgmentPort !== undefined, options?.signal);
+    const { pieces, problem } = await inDecidedOrder(byWordsOnly ? options?.judgmentPort : undefined, query, found, limit, options?.signal);
+    this.expectOpen(options?.signal);
+    const reasons = [reason, problem].filter((one) => one !== undefined);
+    return {
+      hits: pieces.slice(0, limit).map((one) => hitOf(one, query)),
+      retrieval,
+      ...(files ? { files } : {}),
+      ...(reasons.length > 0 ? { reason: reasons.join(' ') } : {}),
+    };
+  }
+
+  /** The best pieces before a decision model puts them in order. `forModel`: with some more than `limit` for it to choose from. */
+  async find(query: string, limit: number, forModel: boolean, signal: AbortSignal | undefined): Promise<FoundCode> {
+    const state = await this.state();
     const provider = this.embeddings.getActive();
     const activeSpace = embeddingSpaceKey(provider);
-    const byWordsOnly = (): ReturnType<CodeIndexStore['searchLexical']> => this.searchLexical(state, query, limit, options?.judgmentPort, options?.signal);
-    const result = (found: Omit<CodeIndexSearchResult, 'reason'>, reason?: string): CodeIndexSearchResult => {
+    const byWordsOnly = (): ReturnType<CodeIndexStore['searchLexical']> => this.searchLexical(state, query, forModel ? Math.max(limit, askedAbout(limit)) : limit, signal);
+    const result = ({ files, ...found }: Omit<FoundCode, 'reason'>, reason?: string): FoundCode => {
       const reasons = [reason, this.whatIsMissing(state)].filter((one) => one !== undefined);
       return {
-        hits: found.hits,
-        retrieval: found.retrieval,
-        ...(found.files && found.files.total > 0 ? { files: found.files } : {}),
+        ...found,
+        ...(files && files.total > 0 ? { files } : {}),
         ...(reasons.length > 0 ? { reason: reasons.join(' ') } : {}),
       };
     };
@@ -430,11 +442,11 @@ export class CodeIndexStore {
     let queryVec: readonly number[] | undefined;
     let problem: string | undefined;
     try {
-      [queryVec] = await provider.embedBatch([boundedQuery], options?.signal);
+      [queryVec] = await provider.embedBatch([boundedQuery], signal);
     } catch (err) {
       problem = errorText(err);
     }
-    this.expectOpen(options?.signal);
+    this.expectOpen(signal);
     if (problem !== undefined) {
       return result(await byWordsOnly(), `Only the words were searched, because the embedding provider failed: ${problem}.`);
     }
@@ -444,21 +456,21 @@ export class CodeIndexStore {
       ...(queryVec ? { vector: { bytes: encodeEmbeddingBlob(queryVec, state.dims), space: activeSpace } } : {}),
       most: limit,
     });
-    this.expectOpen(options?.signal);
+    this.expectOpen(signal);
     // A build for another model may have begun meanwhile.
     if (embeddingSpaceKey(this.embeddings.getActive()) !== activeSpace || (queryVec && !found.byVector)) {
       return result(await byWordsOnly(), 'Embedding space or index dimensions changed during search; degraded to lexical search.');
     }
     const knowsMeaning = provider.semanticRetrievalAvailable;
     const byMeaning = new Set(knowsMeaning ? found.byVector?.map(({ piece }) => piece.rowid) : []);
-    const hits: CodeIndexSearchHit[] = [];
+    const pieces: FoundText[] = [];
     const askedAt = performance.now();
     for (const { piece, score } of bestOf(found, limit, knowsMeaning)) {
       const text = await this.textOf(piece, askedAt);
       this.expectOpen();
-      hits.push(hitOf(piece, text, query, score, byMeaning.has(piece.rowid) ? 'semantic' : 'lexical'));
+      pieces.push({ piece, text, score, retrieval: byMeaning.has(piece.rowid) ? 'semantic' : 'lexical' });
     }
-    return result({ hits, retrieval: knowsMeaning ? 'semantic' : 'lexical', files: found.files });
+    return result({ pieces, byWordsOnly: false, retrieval: knowsMeaning ? 'semantic' : 'lexical', files: found.files });
   }
 
   private expectOpen(signal?: AbortSignal): void {
@@ -500,72 +512,18 @@ export class CodeIndexStore {
     }
   }
 
-  private async searchLexical(
-    state: IndexState,
-    query: string,
-    limit: number,
-    judgmentPort: JudgmentPort | undefined,
-    signal: AbortSignal | undefined,
-  ): Promise<Omit<CodeIndexSearchResult, 'reason'>> {
+  private async searchLexical(state: IndexState, query: string, most: number, signal: AbortSignal | undefined): Promise<Omit<FoundCode, 'reason'>> {
     this.expectOpen(signal);
-    const { byWords, files } = await this.ask(state, { words: wordsToFind(query), most: judgmentPort ? limit * 5 : limit });
+    const { byWords, files } = await this.ask(state, { words: wordsToFind(query), most });
     this.expectOpen(signal);
-    const entries: Array<{ readonly piece: PieceRow; readonly text: string; score: number }> = [];
+    const pieces: FoundText[] = [];
     const askedAt = performance.now();
     for (const { piece, score } of byWords) {
       const text = await this.textOf(piece, askedAt, true) ?? `${piece.path}:${piece.symbol}`;
       this.expectOpen(signal);
-      entries.push({ piece, text, score });
+      pieces.push({ piece, text, score, retrieval: 'lexical' });
     }
-
-    if (judgmentPort) {
-      const boundedQuery = firstChars(query, MAX_EMBED_QUERY_CHARS);
-      const rerankCandidateCap = Math.min(entries.length, MAX_RERANK_CANDIDATES, Math.max(limit * 2, 1));
-      let totalRerankCalls = 0;
-      for (let idx = 0; idx < rerankCandidateCap && totalRerankCalls < MAX_RERANK_CALLS_PER_SEARCH; idx += 1) {
-        const entry = entries[idx]!;
-        // Split very large chunks with overlap so System One rerank sees bounded context
-        const slices: string[] = [];
-        for (
-          let off = 0;
-          off < entry.text.length && slices.length < MAX_RERANK_SLICES_PER_CHUNK;
-          off += MAX_RERANK_CHUNK_CHARS - RERANK_OVERLAP_CHARS
-        ) {
-          slices.push(entry.text.slice(off, off + MAX_RERANK_CHUNK_CHARS));
-          if (off + MAX_RERANK_CHUNK_CHARS >= entry.text.length) break;
-        }
-        let maxProb = 0;
-        for (const snippet of slices) {
-          if (totalRerankCalls >= MAX_RERANK_CALLS_PER_SEARCH) break;
-          this.expectOpen(signal);
-          totalRerankCalls += 1;
-          try {
-            const run = await withBatteryAbortSignal(
-              signal,
-              DEFAULT_TOOLS_BATTERY_TIMEOUT_MS,
-              (batSignal) =>
-                codeSearchRerankBattery.run(
-                  judgmentPort,
-                  { query: boundedQuery, path: entry.piece.path, snippet },
-                  { site: 'tools-core.code-index.rerank', signal: batSignal },
-                ),
-            );
-            if (run.readings.relevant.probability > maxProb) maxProb = run.readings.relevant.probability;
-          } catch {
-            // Fall back to the words on a judgment error
-          }
-          this.expectOpen(signal);
-        }
-        if (maxProb > 0) entry.score = maxProb;
-      }
-      entries.sort((a, b) => b.score - a.score);
-    }
-
-    return {
-      hits: entries.slice(0, limit).map(({ piece, text, score }) => hitOf(piece, text, query, score, 'lexical')),
-      retrieval: 'lexical',
-      files,
-    };
+    return { pieces, byWordsOnly: true, retrieval: 'lexical', files };
   }
 }
 
@@ -591,21 +549,6 @@ function bestOf({ byWords, byVector = [] }: IndexAnswer, limit: number, knowsMea
   }
   return [...best.values()].sort((a, b) => b.score - a.score);
 }
-
-const hitOf = (piece: PieceRow, text: string | undefined, query: string, score: number, retrieval: CodeIndexSearchHit['retrieval']): CodeIndexSearchHit => ({
-  chunkId: piece.chunk_id,
-  path: piece.path,
-  lang: piece.lang,
-  symbol: piece.symbol,
-  kind: piece.kind,
-  startLine: piece.start_line,
-  endLine: piece.end_line,
-  score,
-  retrieval,
-  snippet: text === undefined
-    ? undefined
-    : firstChars(text.slice(whereFound(text, query, SNIPPET_CHARS, retrieval === 'semantic' ? 0 : undefined)), SNIPPET_CHARS),
-});
 
 /**
  * Extract modified workspace paths from `write` / `edit` / `multi_edit` tool inputs for lazy reindexing.

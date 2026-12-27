@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { deviceRemovedAnswer, MAY_ONLY, RPC_ANSWER_PART_HEADER, RPC_PARTS_PATH, type RiskClass } from '@goodvibes/contracts';
+import { PIPES_PATH } from '@goodvibes/contracts/pipes';
 import type { EventSink, ModuleRegistry } from '@goodvibes/kernel';
 import type {
   DaemonLocalResponse,
@@ -22,7 +23,6 @@ import {
   type SessionScopeLookup,
 } from './auth-principals.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
-import { PREVIEW_HTTP_PATH } from './http/preview-proxy.ts';
 import { MAX_HELD_BYTES, rpcParts } from './http/rpc-parts.ts';
 import { refusalOfModuleRoute } from './http/shared.ts';
 import { needsPasskey, passkeyHolder } from './passkey-gate.ts';
@@ -226,7 +226,6 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
           || contentType.includes('application/x-ndjson')
           || contentType.includes('application/octet-stream')
           || transferEncoding.includes('chunked')
-          || pathnameOnly === PREVIEW_HTTP_PATH
         ),
       );
       /** The answer piece by piece: what of it has been read `already`, and then the rest. */
@@ -433,6 +432,10 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
               if (path === RPC_PARTS_PATH) {
                 return { riskClass: 'read' };
               }
+              // Here it was asked for with `preview.open`, without which these lead nowhere
+              if (path === PIPES_PATH) {
+                return { riskClass: 'read' };
+              }
               if (path.startsWith('/api/rpc/')) {
                 const methodName = path.slice('/api/rpc/'.length);
                 const meta = registry.listMethods().find((m) => m.method === methodName);
@@ -472,7 +475,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
                 return MAY_ONLY.onlyThere;
               }
               if (resolved.principal.sessionId) {
-                if (pathnameOnly === '/api/preview/http' || pathnameOnly === '/api/preview/tunnel') {
+                if (pathnameOnly === '/api/preview/tunnel' || pathnameOnly === PIPES_PATH) {
                   return whyNot(resolved.principal);
                 }
                 const sessionPathMatch = /^\/api\/sessions\/([^/]+)/.exec(pathnameOnly);

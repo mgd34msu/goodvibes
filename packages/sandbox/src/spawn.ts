@@ -367,6 +367,7 @@ export async function runContained(
       serversFolder: servers?.folder,
       noOtherPrograms: options.noOtherPrograms,
       isDetached: true,
+      isAwaited: true,
       resourceLimits: options.resourceLimits,
     });
     const { cmd, sandboxedWithBwrap, processesAbove, sandboxBackend, containmentStatus, containmentWarning } = wrapped;
@@ -598,6 +599,22 @@ export interface ContainedProcessHandle {
 }
 
 /**
+ * The input of a program. When the program ends in the middle of a write, the promise of that write rejects, mostly
+ * where nobody waits for it, and a rejection that nobody takes ends GoodVibes. Whoever awaits the write still hears of it.
+ */
+export function inputOf(stdin: NonNullable<ContainedProcessHandle['stdin']>): NonNullable<ContainedProcessHandle['stdin']> {
+  const taken = (written: unknown): unknown => {
+    if (written instanceof Promise) written.catch(() => {});
+    return written;
+  };
+  return {
+    write: (data) => taken(stdin.write(data)),
+    flush: () => taken(stdin.flush?.()),
+    end: () => taken(stdin.end?.()),
+  };
+}
+
+/**
  * Single canonical long-running subprocess launcher used by ALL external CLI harnesses
  * (`claude-code`, `codex`, `opencode`, `muse`, `acp`) and local plugins:
  * - enforces `assertSafeWorkspaceDir(cwd)`
@@ -739,7 +756,7 @@ export function spawnContainedProcess(
 
     handle = {
       pid: proc.pid,
-      stdin: options.stdin === 'ignore' ? undefined : proc.stdin,
+      stdin: options.stdin === 'ignore' || !proc.stdin ? undefined : inputOf(proc.stdin),
       stdout: options.stdout === 'ignore' ? undefined : proc.stdout,
       stderr: options.stderr === 'ignore' ? undefined : proc.stderr,
       exited,

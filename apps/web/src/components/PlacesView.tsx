@@ -8,7 +8,7 @@ import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
 import { mayDoEverything } from '../lib/rights.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
-import { resolveTabDeepLink, type TabDeepLinkRequest } from '../lib/work-deeplink.ts';
+import { resolveTabDeepLink, type TabDeepLinkRequest, type WayIn } from '../lib/work-deeplink.ts';
 import { Channels } from './Channels.tsx';
 import { InfraView, type AppConnections } from './InfraView.tsx';
 import { McpServers } from './McpServers.tsx';
@@ -42,14 +42,15 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
   readonly state: ClientRuntimeState;
   readonly activeProjectId?: string | undefined;
   readonly activeCwd?: string | undefined;
-  /** Tailscale is one of the pages about the machines. */
-  readonly initialTab?: PlacesTab | TabDeepLinkRequest<PlacesTab | 'tailscale'> | undefined;
+  /** Tailscale and Cloudflare are among the pages about the machines. */
+  readonly initialTab?: PlacesTab | TabDeepLinkRequest<PlacesTab | WayIn> | undefined;
   readonly phoneExecutor?: PhoneNodeExecutor | undefined;
   readonly connections?: AppConnections | undefined;
   readonly onNotify: Notify;
 }) {
-  const { tab: asked, seq } = resolveTabDeepLink<PlacesTab | 'tailscale'>(initialTab);
-  const wanted = asked === 'tailscale' ? 'infra' : asked;
+  const { tab: asked, seq } = resolveTabDeepLink<PlacesTab | WayIn>(initialTab);
+  const wayIn = asked === 'tailscale' || asked === 'cloudflare' ? asked : undefined;
+  const wanted = asked === 'tailscale' || asked === 'cloudflare' ? 'infra' : asked;
   const [wantedTab, setTab] = usePlaceState<PlacesTab>('places', wanted ?? 'mcp');
   const isEverythingHere = mayDoEverything(state.rights);
   // The only page here that is about the device itself, not about what GoodVibes is connected to
@@ -60,6 +61,10 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
   useEffect(() => {
     if (wanted) setTab(wanted);
   }, [wanted, seq]);
+  // They may have been switched on elsewhere, and their page finds out by itself.
+  useEffect(() => {
+    if (state.connection === 'connected') setSchedulesOff(false);
+  }, [tab, state.connection]);
 
   const part = { client, call: callWithStepUp, isConnected: state.connection === 'connected', onNotify };
   const { projects } = state;
@@ -82,8 +87,8 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
           </div>
         )}
       </div>
-      <Tab id="mcp" shown={tab}><McpServers {...part} projects={projects} activeCwd={activeCwd} /></Tab>
-      <Tab id="secrets" shown={tab}><SavedKeys {...part} /></Tab>
+      <Tab id="mcp" shown={tab}><McpServers {...part} changes={state.listChanges?.mcpServers} projects={projects} activeCwd={activeCwd} /></Tab>
+      <Tab id="secrets" shown={tab}><SavedKeys {...part} changes={state.listChanges?.savedKeys} /></Tab>
       <Tab id="schedules" shown={tab}>
         {areSchedulesOff ? (
           <SwitchedOff client={client} call={callWithStepUp} moduleId="mod-schedules" onOn={() => setSchedulesOff(false)} onError={tellError}>Schedules are switched off.</SwitchedOff>
@@ -100,7 +105,15 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
         )}
       </Tab>
       <Tab id="channels" shown={tab}><Channels {...part} changes={state.channelChanges} projects={projects} /></Tab>
-      <Tab id="remote" shown={tab}><RemoteAccess {...part} changes={state.listChanges?.devices} onError={tellError} /></Tab>
+      <Tab id="remote" shown={tab}>
+        <RemoteAccess
+          {...part}
+          changes={state.listChanges?.devices}
+          accessKeyChanges={state.listChanges?.accessKeys}
+          savedKeyChanges={state.listChanges?.savedKeys}
+          onError={tellError}
+        />
+      </Tab>
       <Tab id="phone" shown={tab}>
         <PhoneNodeView
           {...part}
@@ -114,7 +127,7 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
           <PowerControls {...part} />
         </Suspense>
       </Tab>
-      <Tab id="infra" shown={tab}><InfraView {...part} state={state} connections={connections} tailscaleAsked={asked === 'tailscale' ? seq : undefined} /></Tab>
+      <Tab id="infra" shown={tab}><InfraView {...part} state={state} connections={connections} asked={wayIn && { page: wayIn, seq }} /></Tab>
       <StepUpVerificationModal open={pendingPrompt !== null} prompt={pendingPrompt} client={client} onCancel={handleCancel} onVerified={handleVerified} />
     </div>
   );

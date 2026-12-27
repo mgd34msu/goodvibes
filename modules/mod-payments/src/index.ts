@@ -7,7 +7,9 @@ import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_PAYMENTS_VAULT_MIGRATIONS } from './migrations.ts';
 import { redactPaymentCards } from '@goodvibes/redaction';
 import { MOD_PAYMENTS_OWNED_TABLES } from './batteries.ts';
-import { BrowserCheckoutDriver } from './browser-checkout-driver.ts';
+import { BankChecks, joinCode, type BankCheck } from './bank-checks.ts';
+import { BrowserCheckoutDriver, type SubmitOrderResult } from './browser-checkout-driver.ts';
+import { hasCardData } from './card-data.ts';
 import { CardMaterialStore, type CardSecretPort } from './card-material.ts';
 import { CardMaterialRedactor, type CardFieldGuard } from './card-redaction.ts';
 import { extractAndVerifyCheckout } from './checkout-extraction.ts';
@@ -15,6 +17,7 @@ import {
   assertAllowedApprovalTransport,
   assertAllowedCardEntryTransport,
   assertNoRawCardOrCvv,
+  BANK_CUT_OFF,
   FILLING_IN,
   forTheUser,
   NOT_FILLED_IN,
@@ -27,7 +30,7 @@ import {
 } from './checkout-flow.ts';
 import type { OrderAnswerTiming } from './order-answer.ts';
 import { repriceCheckout } from './checkout-repricing.ts';
-import { extractCanonicalHostname, registrableDomain, type CheckoutBrowserEngine } from './fill-card.ts';
+import { extractCanonicalHostname, receiverAt, registrableDomain, type CheckoutBrowserEngine } from './fill-card.ts';
 import {
   convertMinorUnitsToUsd,
   formatMinorUnits,
@@ -36,7 +39,7 @@ import {
   parseMinorUnits,
   stripInvisibleFormatChars,
 } from './money.ts';
-import { isOtherService, receiverOf, sayWhoGetsCard, type CardReceiver } from './payment-services.ts';
+import { isOtherService, receiverOf, sayPageRefused, sayWhoGetsCard, type CardReceiver } from './payment-services.ts';
 import { buysWithoutAnswer, PurchaseWaits, type PurchaseHost } from './purchase-waits.ts';
 
 export interface TokenizedPaymentProfile {
@@ -553,16 +556,28 @@ const sayOpenOrder = (win: PurchaseWindowRecord): string =>
 const CHANGED_TOTAL_STEPS =
   'If the shop\'s total is another one now, run payments_checkout_verify with it, open the purchase again with payments_window_open and this window in replacesWindowId, then fill in the card and send the order.';
 
+const nextPageSteps = (pageId: string | undefined): string =>
+  `The purchase stays approved. Look at ${pageId === undefined ? 'the page' : `page "${pageId}"`} with browser_snapshot and go on there: fill in the card with payments_window_fill_card if it asks for one, and send the order with payments_window_submit_order.`;
+
 const BANK_CHECK_STEPS =
-  'The bank wants the user to confirm this payment, for example in their banking app, and only they can do that. Tell them. Don\'t send the order again. When they have confirmed it, call payments_window_status with this windowId and the pageId to see whether the order went through.';
+  'Tell the user what the bank asks for; bankShows has what its page shows. In their banking app they confirm it there. A code, a password or a date they write in the chat is typed with payments_window_bank_check, with refs from browser_snapshot of the page in pageId. That also presses the bank\'s buttons and picks how to confirm, such as a code by SMS, which needs no word of the user. Don\'t send the order again. When they say that they have confirmed it, call payments_window_status with this windowId to see whether the order went through.';
+
+/** A result without what only the purchase needs of it. */
+const forAgent = (res: SubmitOrderResult): SubmitOrderResult => ({ ...res, bank: undefined, sent: undefined });
 
 export interface PaymentsRuntimeHandle {
   readonly store: PaymentVaultStore;
   readonly cardStore: CardMaterialStore;
   readonly redactor: CardMaterialRedactor;
   readonly windows: PurchaseWindowManager;
-  /** The user wrote in the chat of a session, which may answer a purchase that waits there. */
+  /** The user wrote in the chat of a session, which may answer a purchase that waits there, or the bank. */
   readonly userWrote: (sessionId: string, text: string) => void;
+  /** The user wrote this some other way than as a message in the app, so it can be for the bank only. */
+  readonly wroteForBank: (sessionId: string, text: string) => void;
+  /** Where a code for a bank belongs that the user wrote somewhere else. */
+  readonly chatForCode: (text: string, writtenIn: string | undefined) => { readonly chat: string } | 'several' | undefined;
+  /** What was typed at a bank, for the logs to hide it. */
+  readonly typedAtBank: () => readonly string[];
 }
 
 export function createPaymentsModule(
@@ -600,15 +615,39 @@ export function createPaymentsModule(
   const getWindows = (): PurchaseWindowManager => {
     if (!windows) {
       windows = new PurchaseWindowManager(db, cardStore, options?.judgmentPort, redactor, {
-        onTransition: (win) => waits?.settle(win),
+        onTransition: (win) => {
+          waits?.settle(win);
+          if (win.state === 'awaiting_security_code') return;
+          const wasAtBank = bankChecks.get(win.id) !== undefined;
+          endBankCheck(win.id);
+          // Not within the change that stopped it, which may still be writing.
+          if (wasAtBank && (win.state === 'denied' || win.state === 'cancelled')) queueMicrotask(() => { tellStoppedAtBank(win); });
+        },
         onChanged: () => options?.purchaseHost?.changed(),
         onUnclearAnswer: (windowId) => waits?.leaveUnclear(windowId),
+        onAnsweredByChannel: ({ sessionId }, text) => options?.purchaseHost?.tellByChannel(sessionId, text, true),
       });
     }
     return windows;
   };
-  const userWrote = (sessionId: string, text: string): void =>
+  const userWrote = (sessionId: string, text: string): void => {
+    bankChecks.wrote(sessionId, text);
     waits?.userWrote(sessionId, text, options?.resolveEntryTransport?.('payments.windows.reply') ?? 'remote-unpaired');
+  };
+  const chatOf = (sessionId: string): string => options?.purchaseHost?.chatOf(sessionId) ?? sessionId;
+  const bankChecks = new BankChecks(chatOf);
+  /** The bank tool or the status looks at a bank's page for these right now. */
+  const busyAtBank = new Set<string>();
+  const endBankCheck = (windowId: string): void => {
+    if (bankChecks.end(windowId)) options?.browserEngine?.()?.noteBankCheck?.(windowId);
+  };
+  /** The user stopped the order while the bank checked it: the agent mustn't go on with it, and they are told what that means. */
+  const tellStoppedAtBank = (win: PurchaseWindowRecord): void => {
+    const host = options?.purchaseHost;
+    if (!host || host.isEnding()) return;
+    host.goOn(win.sessionId, `The user stopped the payment for ${nameOrder(win)} (${win.summary}) while the bank was checking it. Type and press nothing more on the bank's page, and don't send the order again. Tell the user that it is stopped, and that they must not confirm it with the bank any more.`);
+    host.tellByChannel(win.sessionId, `Stopped: the payment of ${nameOrder(win)}. Don't confirm it with your bank any more. Without that, the shop doesn't get the money.`, false);
+  };
   const checkCard = (win: PurchaseWindowRecord): { readonly allowed: boolean; readonly reason: string } =>
     getStore().checkSpendCap(win.profileId, win.amountUsd, new Date(), {
       reservedUsd: getWindows().reservedUsdForProfile(win.profileId, win.id),
@@ -630,8 +669,8 @@ export function createPaymentsModule(
   const partialFillFailedWindows = new Set<string>();
   const partialFillFailedPages = new Set<string>();
   const partialFillPagesByWindow = new Map<string, Set<string>>();
-  /** The page each open order was sent from, and the address of the shop's answer when that left the outcome open. */
-  const answerPages = new Map<string, { readonly page: string; readonly url?: string | undefined }>();
+  /** For each open order the pages it can be answered on, each with its address when what it showed left the outcome open. */
+  const answerPages = new Map<string, ReadonlyMap<string, string | undefined>>();
   const checkoutPageKey = (sessionId: string, pageId: string): string => `${sessionId}\0${pageId}`;
   const isTerminalWindowState = (state: string): boolean =>
     state === 'confirmed'
@@ -817,13 +856,20 @@ export function createPaymentsModule(
         return purchase.windowId;
       };
       const { cutOffOrders } = w.runRecoverySweep();
-      if (cutOffOrders.length > 0) options?.purchaseHost?.tellCutOffOrders(cutOffOrders.map((win) => ({
-        sessionId: win.sessionId,
-        windowId: win.id,
-        forAgent: `The order for ${nameOrder(win)} (${win.summary}) was sent, but GoodVibes ended before the shop answered. ${openOrderSteps(win)}`,
-        forUser: `GoodVibes ended after the order for ${nameOrder(win)} was sent and before the shop answered, so it isn't known yet whether the shop took it.`,
-        noteTold: () => w.noteCutOffTold(win),
-      })));
+      if (cutOffOrders.length > 0) options?.purchaseHost?.tellCutOffOrders(cutOffOrders.map((win) => {
+        const wasAtBank = win.resolutionNote === BANK_CUT_OFF;
+        return {
+          sessionId: win.sessionId,
+          windowId: win.id,
+          forAgent: wasAtBank
+            ? `The bank was still checking the payment for ${nameOrder(win)} (${win.summary}) when GoodVibes ended. The bank's page is gone, so nothing can be typed there any more. ${openOrderSteps(win)}`
+            : `The order for ${nameOrder(win)} (${win.summary}) was sent, but GoodVibes ended before the shop answered. ${openOrderSteps(win)}`,
+          forUser: wasAtBank
+            ? `GoodVibes ended while your bank was still checking the payment of ${nameOrder(win)}. The bank's page went with it, so it isn't known yet whether the order went through.`
+            : `GoodVibes ended after the order for ${nameOrder(win)} was sent and before the shop answered, so it isn't known yet whether the shop took it.`,
+          noteTold: () => w.noteCutOffTold(win),
+        };
+      }));
       unregisterStoredSecrets = redactor.registerStoredSecretProvider(() =>
         cardStore.collectRedactionValues(s.listProfiles().map((p) => p.id)),
       );
@@ -835,7 +881,16 @@ export function createPaymentsModule(
         }, options.purchaseHost);
         void waits.resume();
       }
-      options?.onReady?.({ store: s, cardStore, redactor, windows: w, userWrote });
+      options?.onReady?.({
+        store: s,
+        cardStore,
+        redactor,
+        windows: w,
+        userWrote,
+        wroteForBank: (sessionId, text) => bankChecks.wrote(sessionId, text),
+        chatForCode: (text, writtenIn) => bankChecks.chatForCode(text, writtenIn),
+        typedAtBank: () => bankChecks.typedTexts(),
+      });
       ctx.registerRpc({
         method: 'payments.registerProfile',
         riskClass: 'admin',
@@ -1148,22 +1203,41 @@ export function createPaymentsModule(
         throw new Error(`Nobody confirmed this purchase, and the autonomy level is lower now. Open it again with payments_window_open and replacesWindowId "${win.id}", so the user is asked.`);
       };
 
-      /** Who gets the card, as the shop's page that was looked at last shows it, of those with a frame that takes a card. */
-      const receiverOnPages = async (sessionId: string, shopDomain: string): Promise<CardReceiver | undefined> => {
+      /**
+       * Who may get the card, by the page of the purchase that was looked at last of those that show it: a page of the shop
+       * with frames that take a card, or a page of a payment service that the shop led to.
+       */
+      const receiversOnPages = async (sessionId: string, shopDomain: string): Promise<readonly CardReceiver[]> => {
         const engine = options?.browserEngine?.();
-        if (!engine?.list || !engine.framesWithCardFields) return undefined;
-        const pages = engine.list(sessionId)
-          .filter(({ url }) => registrableDomain(url) === registrableDomain(shopDomain))
-          .sort((a, b) => b.updatedAt - a.updatedAt);
-        for (const { pageId } of pages) {
-          const receivers = new Map<string, CardReceiver>();
+        if (!engine?.list || !engine.framesWithCardFields) return [];
+        for (const { pageId, url } of [...engine.list(sessionId)].sort((a, b) => b.updatedAt - a.updatedAt)) {
+          const page = receiverAt(engine, pageId, sessionId, url, shopDomain);
+          if ('refused' in page) continue;
+          const receivers = new Map<string, CardReceiver>(page.isShop ? [] : [[page.to, page]]);
           for (const frame of await engine.framesWithCardFields(pageId, sessionId).catch(() => [])) {
             const receiver = receiverOf(frame, shopDomain);
             if ('to' in receiver && receiver.to !== shopDomain) receivers.set(receiver.to, receiver);
           }
-          if (receivers.size > 0) return receivers.size === 1 ? [...receivers.values()][0] : undefined;
+          if (receivers.size > 0) return [...receivers.values()];
         }
-        return undefined;
+        return [];
+      };
+      /**
+       * Why the purchase can't be made where the shop has led to: a page with fields for the card that may not get it. The
+       * user isn't asked about it then.
+       */
+      const whyNotThere = async (sessionId: string, shopDomain: string): Promise<string | undefined> => {
+        const engine = options?.browserEngine?.();
+        const [last] = [...engine?.list?.(sessionId) ?? []].sort((a, b) => b.updatedAt - a.updatedAt);
+        if (!engine?.originOfPage || !engine.observeCheckoutSnapshot || !last) return undefined;
+        const { pageId, url } = last;
+        const page = receiverAt(engine, pageId, sessionId, url, shopDomain);
+        if (!('refused' in page) || page.refused !== 'unknown') return undefined;
+        const isFromShop = engine.originOfPage(pageId, sessionId).sites.some((site) => registrableDomain(site) === registrableDomain(shopDomain));
+        if (!isFromShop) return undefined;
+        const takesCard = await engine.observeCheckoutSnapshot(pageId, sessionId).then(({ asks }) => asks?.includes('card'), () => false)
+          || await engine.framesWithCardFields?.(pageId, sessionId).then((frames) => frames.length > 0, () => false);
+        return takesCard ? sayPageRefused(page, shopDomain) : undefined;
       };
       /** By purchase, the service that would have got the card when it was not the one the user was asked with. */
       const otherServices = new Map<string, string>();
@@ -1215,18 +1289,19 @@ export function createPaymentsModule(
           throw new Error(`Unknown shipping address: ${p.shippingAddressId}`);
         }
         const otherService = p.replacesWindowId ? otherServices.get(p.replacesWindowId) : undefined;
-        const receiver = otherService !== undefined
-          ? { to: otherService, isShop: false }
-          : await receiverOnPages(sessionId, normalizedMerchantDomain);
+        const receivers = otherService !== undefined
+          ? [{ to: otherService, isShop: false }]
+          : await receiversOnPages(sessionId, normalizedMerchantDomain);
 
-        const open = agent &&getWindows().findOpenOrder({ merchantDomain: normalizedMerchantDomain, totalMinor: p.totalMinor, currency, summary: p.summary });
+        const open = agent && getWindows().findOpenOrder({ merchantDomain: normalizedMerchantDomain, totalMinor: p.totalMinor, currency, summary: p.summary });
         if (open) throw new Error(`Not bought. ${sayOpenOrder(open)}`);
+        const problem = agent && await whyNotThere(sessionId, normalizedMerchantDomain);
+        if (problem) throw new Error(`Not bought. ${problem}`);
         const replaced = p.replacesWindowId ? replaceableWindow(p.replacesWindowId, sessionId) : undefined;
         const host = agent ? options?.purchaseHost : undefined;
         const level = host?.levelOf(sessionId);
         if (level === 'off') throw new Error('Not bought. Autonomy is Off, so the agent buys nothing.');
-        const goesElsewhere = isOtherService(replaced?.cardGoesTo, receiver);
-        const cardGoesTo = receiver?.to ?? replaced?.cardGoesTo;
+        const goesElsewhere = receivers.some((receiver) => isOtherService(replaced?.cardGoesTo, receiver));
         // The same purchase for the same or a lower total was decided on already.
         const decided = agent
           && replaced
@@ -1241,6 +1316,8 @@ export function createPaymentsModule(
           && registrableDomain(replaced.merchantDomain) === registrableDomain(normalizedMerchantDomain)
           ? replaced
           : undefined;
+        // Those the user was asked with count for as long as nobody is asked again.
+        const cardGoesTo = decided?.cardGoesTo ?? (receivers.length > 0 ? receivers.map(({ to }) => to) : replaced?.cardGoesTo);
 
         if (agent && waits && !replaced) {
           const same = waits.findSame({
@@ -1263,7 +1340,7 @@ export function createPaymentsModule(
         const buysAt = decided ? decided.buysAt : host && Date.now() + host.waitMs();
         const win = db.transaction(() => {
           if (replaced && !isTerminalWindowState(replaced.state)) {
-            getWindows().cancelWindow(replaced.id, goesElsewhere ? `Opened again, because the card goes to ${cardGoesTo}.` : 'Opened again with the shop\'s new total.');
+            getWindows().cancelWindow(replaced.id, goesElsewhere ? `Opened again, because the card goes to ${cardGoesTo?.join(' or ')}.` : 'Opened again with the shop\'s new total.');
           }
           const opened = getWindows().openWindow({
             sessionId,
@@ -1425,7 +1502,7 @@ export function createPaymentsModule(
         description: 'Run checkout crash-recovery sweep marking expired or interrupted checkouts safely',
         inputSchema: z.object({}).optional(),
         handler: async () => {
-          const activeInFlight = new Set<string>([...inFlightFillWindows, ...inFlightSubmitWindows]);
+          const activeInFlight = new Set<string>([...inFlightFillWindows, ...inFlightSubmitWindows, ...bankChecks.openIds()]);
           const res = getWindows().runRecoverySweep(Date.now(), { excludeWindowIds: activeInFlight });
           pruneStalePartialFillLocks();
           return res;
@@ -1540,7 +1617,7 @@ export function createPaymentsModule(
           } else {
             clearPartialFillLocksOnCleanFill(p.windowId, pageKey);
             getWindows().noteCardWentTo(p.windowId, res.wentTo);
-            getWindows().recordJournal(p.windowId, p.sessionId, 'filled', `Filled: ${res.filled.join(', ')}${res.wentTo === undefined ? '' : `, in a frame of ${res.wentTo}`}`);
+            getWindows().recordJournal(p.windowId, p.sessionId, 'filled', `Filled: ${res.filled.join(', ')}${res.wentTo === undefined ? '' : `, at ${res.wentTo}`}`);
             try {
               getWindows().claimTransition(p.windowId, ['filling'], 'filled', 'The card is filled in. The order was not sent yet.');
             } catch {
@@ -1559,14 +1636,45 @@ export function createPaymentsModule(
         sessionId: z.string().trim().min(1),
         pageId: z.string().min(1),
         submitRef: z.string().min(1),
-        requireLiveCardFilled: z.boolean().optional(),
+        requireLiveCardFilled: z.boolean().optional().describe('false for a button that needs no card filled in, such as "Pay with PayPal" or one that leads on to the card fields'),
       });
+
+      /** Remembers where an open order can be answered and what stands at these addresses now. */
+      const noteAnswerPages = (win: PurchaseWindowRecord, canAnswer: readonly string[], engine: CheckoutBrowserEngine, driver: BrowserCheckoutDriver): void => {
+        const pages = [...canAnswer, ...driver.windowsOpenedBy(canAnswer, win.sessionId, win.merchantDomain)];
+        answerPages.set(win.id, new Map(pages.map((id) => [checkoutPageKey(win.sessionId, id), engine.getPageUrl(id)])));
+      };
+
+      /** The pages of a purchase that the bank checks stay open, and only the tool for it types and presses on the bank's. */
+      const holdBankPages = (win: PurchaseWindowRecord): void => {
+        const check = bankChecks.get(win.id);
+        if (!check) return;
+        const { order, place } = check;
+        options?.browserEngine?.()?.noteBankCheck?.(win.id, {
+          pages: [order.pageId, ...order.ledBy, ...(place ? [place.pageId] : [])],
+          askedOn: place?.pageId,
+          chat: chatOf(win.sessionId),
+        });
+      };
+
+      /** The bank asks, and the purchase waits for that. The user is told once. */
+      const openBankCheck = (win: PurchaseWindowRecord, { since, ...check }: NonNullable<SubmitOrderResult['bank']>): void => {
+        bankChecks.open(win.id, check, since);
+        holdBankPages(win);
+        options?.purchaseHost?.tellOfBank({
+          sessionId: win.sessionId,
+          windowId: win.id,
+          payment: nameOrder(win),
+          bank: check.place && new URL(check.place.url).hostname,
+          isOnlyOne: bankChecks.openIds().length === 1,
+        });
+      };
 
       const handleCheckoutSubmit = async (
         p: z.infer<typeof checkoutSubmitSchema>,
         methodName = 'payments.checkout.submit',
       ) => {
-        const sessionId = openChats.ofCall(p.sessionId)!;
+        openChats.ofCall(p.sessionId);
         const fillWith = methodName === 'payments_window_submit_order' ? 'payments_window_fill_card' : 'payments.checkout.fillCard';
         const engine = options?.browserEngine?.();
         if (!engine) throw new Error('Browser module is not enabled; enable mod-browser to submit browser checkouts.');
@@ -1623,10 +1731,12 @@ export function createPaymentsModule(
         inFlightSubmitPages.add(pageKey);
         try {
           const driver = new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort, options?.orderAnswerTiming);
-          const preTerms = await driver.pageShowsApprovedTerms({ pageId: p.pageId, decision });
+          const preTerms = await driver.pageShowsApprovedTerms({ pageId: p.pageId, decision, submitRef: p.submitRef });
           if (!preTerms.ok) {
             getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', preTerms.reason);
-            const reason = methodName === 'payments_window_submit_order' ? `${preTerms.reason} ${CHANGED_TOTAL_STEPS}` : preTerms.reason;
+            if (preTerms.isCardGone) redactor.clearFilledCardBinding(p.sessionId, p.pageId);
+            const isAboutTotal = methodName === 'payments_window_submit_order' && preTerms.isAboutTotal;
+            const reason = isAboutTotal ? `${preTerms.reason} ${CHANGED_TOTAL_STEPS}` : preTerms.reason;
             return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
           }
           if (inFlightFillWindows.has(p.windowId) || inFlightFillPages.has(pageKey)) {
@@ -1667,7 +1777,7 @@ export function createPaymentsModule(
           }
           if ((p.requireLiveCardFilled ?? true)) {
             if (!redactor.hasLiveMaterial(p.sessionId, p.pageId)) {
-              const reason = `Card material was not armed on this checkout page prior to submission; run ${fillWith} for this window first.`;
+              const reason = `Card material was not armed on this checkout page prior to submission; run ${fillWith} for this window first. If the button needs no card, such as "Pay with PayPal" or one that leads on to the card fields, press it with requireLiveCardFilled false.`;
               getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
               return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
             }
@@ -1687,7 +1797,9 @@ export function createPaymentsModule(
             getWindows().claimTransition(p.windowId, ['approved', 'filling', 'filled'], 'submitted', ORDER_SENT);
             getStore().countWindowOrder(win, true);
           })();
-          answerPages.set(p.windowId, { page: pageKey });
+          bankChecks.watch(p.windowId, p.sessionId);
+          const canAnswer = [p.pageId, ...driver.pagesLeadingTo(p.pageId, p.sessionId, decision.approvedDomain)];
+          answerPages.set(p.windowId, new Map(canAnswer.map((id) => [checkoutPageKey(p.sessionId, id), undefined])));
           // An answer that comes while GoodVibes ends is no answer: the page goes with it.
           const assertNotEnding = (): void => {
             if (options?.purchaseHost?.isEnding()) throw new Error(ORDER_CUT_OFF);
@@ -1732,6 +1844,12 @@ export function createPaymentsModule(
             } catch {
               // Window was concurrently transitioned out of submitted
             }
+          } else if (res.status === 'next_page') {
+            db.transaction(() => {
+              getWindows().claimTransition(p.windowId, ['submitted'], 'approved', res.reason);
+              if (!sentBefore) getWindows().dropUnconfirmedOrder(p.windowId);
+            })();
+            return { ...forAgent(res), reason: `${res.reason} ${nextPageSteps(res.pageId === p.pageId ? undefined : res.pageId)}` };
           } else if (res.status === 'confirmed') {
             try {
               // M-6: Commit window confirmation transition and spend ledger debit atomically in a single SQLite transaction.
@@ -1748,11 +1866,8 @@ export function createPaymentsModule(
             }
           } else if (res.status === 'verification_required') {
             getWindows().claimTransition(p.windowId, ['submitted'], 'awaiting_security_code', res.reason);
-            options?.purchaseHost?.tellUser(
-              sessionId,
-              `The bank wants you to confirm the payment of ${formatMinorUnits(win.totalMinor, win.currency)} at ${win.merchantName}, for example in your banking app. The order goes through after that.`,
-            );
-            return { ...res, reason: `${res.reason} ${BANK_CHECK_STEPS}` };
+            if (res.bank) openBankCheck(win, res.bank);
+            return { ...forAgent(res), reason: `${res.reason} ${BANK_CHECK_STEPS}` };
           } else if (res.status === 'failed') {
             // Card/CVV redaction stays armed on the still-open checkout page until browser.close(pageId) disarms it.
             db.transaction(() => {
@@ -1764,10 +1879,11 @@ export function createPaymentsModule(
             assertNotEnding();
             getWindows().recordJournal(p.windowId, p.sessionId, `submit:${res.status}`, res.reason);
             getWindows().noteOutcome(p.windowId, res.reason);
-            answerPages.set(p.windowId, { page: pageKey, url: engine.getPageUrl(p.pageId) });
-            return { ...res, reason: `${res.reason} ${openOrderSteps(win)}` };
+            if (res.sent) bankChecks.lookLater(p.windowId, res.sent);
+            noteAnswerPages(win, canAnswer, engine, driver);
+            return { ...forAgent(res), reason: `${res.reason} ${openOrderSteps(win)}` };
           }
-          return res;
+          return forAgent(res);
         } finally {
           inFlightSubmitWindows.delete(p.windowId);
           inFlightSubmitPages.delete(pageKey);
@@ -1950,10 +2066,12 @@ export function createPaymentsModule(
       /** What a page of the shop shows about an order that was sent. Gives the reason when it leaves that open. */
       const readSentOrder = async (win: PurchaseWindowRecord, sessionId: string, pageId: string): Promise<string | undefined> => {
         const { engine, driver } = shopReader();
-        const answered = answerPages.get(win.id);
+        const pages = answerPages.get(win.id);
+        const key = checkoutPageKey(sessionId, pageId);
+        const url = pages?.get(key);
         // An answer without a clear outcome stands at its address. After the bank's check the shop goes on to another one.
-        const isAnswer = answered?.page === checkoutPageKey(sessionId, pageId)
-          && (win.state === 'awaiting_security_code' || (answered.url !== undefined && answered.url === engine.getPageUrl(pageId)));
+        const isAnswer = pages?.has(key) === true
+          && (win.state === 'awaiting_security_code' || (url !== undefined && url === engine.getPageUrl(pageId)));
         const res = await driver.readOrderPage(pageId, sessionId, win, isAnswer);
         if (!isOpenOrder(win.id)) return undefined;
         if (res.status !== 'confirmed' && res.status !== 'failed') {
@@ -1989,8 +2107,58 @@ export function createPaymentsModule(
       const shopReader = (): { readonly engine: CheckoutBrowserEngine; readonly driver: BrowserCheckoutDriver } => {
         const engine = options?.browserEngine?.();
         if (!engine) throw new Error('Browser module is not enabled; enable mod-browser to read the shop\'s page.');
-        return { engine, driver: new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort) };
+        return { engine, driver: new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort, options?.orderAnswerTiming) };
       };
+
+      /** Records what came of the bank's check, and gives how the agent goes on. */
+      const keepBankAnswer = (win: PurchaseWindowRecord, { order }: BankCheck, res: SubmitOrderResult): SubmitOrderResult => {
+        // What is unclear only because GoodVibes ends is told after the next start.
+        if (res.status === 'unclear' && options?.purchaseHost?.isEnding()) throw new Error(BANK_CUT_OFF);
+        if (!isOpenOrder(win.id) || w.getWindow(win.id)?.state !== 'awaiting_security_code') return forAgent(res);
+        if (res.status === 'confirmed' || res.status === 'failed') {
+          settleOrder(win.id, res.status === 'confirmed' ? 'confirmed' : 'cancelled', res.reason);
+          redactor.clearFilledCardBinding(win.sessionId, order.pageId);
+          return forAgent(res);
+        }
+        if (res.status === 'verification_required') {
+          bankChecks.goOn(win.id, res.bank?.place);
+          holdBankPages(win);
+          return { ...forAgent(res), reason: `${res.reason} ${BANK_CHECK_STEPS}` };
+        }
+        if (res.status !== 'unclear') return forAgent(res);
+        w.leaveBank(win.id, res.reason);
+        bankChecks.watch(win.id, win.sessionId);
+        bankChecks.lookLater(win.id, order);
+        const { engine, driver } = shopReader();
+        noteAnswerPages(win, [order.pageId, ...order.ledBy], engine, driver);
+        return { ...forAgent(res), reason: `${res.reason} ${openOrderSteps(win)}` };
+      };
+
+      /** What the bank shows for a purchase by now, or nothing when it isn't asking. Its pages belong to the chat that bought. */
+      const lookAtBank = async (win: PurchaseWindowRecord, sessionId: string): Promise<SubmitOrderResult | undefined> => {
+        if (chatOf(sessionId) !== chatOf(win.sessionId) || busyAtBank.has(win.id)) return undefined;
+        const check = bankChecks.get(win.id);
+        const open = bankChecks.openOrder(win.id);
+        if (!check && !open) return undefined;
+        busyAtBank.add(win.id);
+        try {
+          const { driver } = shopReader();
+          if (check) return keepBankAnswer(win, check, await driver.readBankCheck(check, win.sessionId, win));
+          const found = open && await driver.findBankCheck(open.sent, win.sessionId, win);
+          if (!open || !isOpenOrder(win.id) || w.getWindow(win.id)?.state !== 'submitted') return undefined;
+          if (!found?.bank) {
+            bankChecks.lookLater(win.id, open.sent);
+            return undefined;
+          }
+          w.claimTransition(win.id, ['submitted'], 'awaiting_security_code', found.reason);
+          openBankCheck(win, { ...found.bank, since: open.at });
+          return { ...forAgent(found), reason: `${found.reason} ${BANK_CHECK_STEPS}` };
+        } finally {
+          busyAtBank.delete(win.id);
+        }
+      };
+
+      const noSuchPurchase = (windowId: string): Error => new Error(`Purchase window "${windowId}" not found for this session.`);
 
       const toolWindowStatusSchema = z.object({
         windowId: z.string().trim().min(1).optional(),
@@ -2000,7 +2168,7 @@ export function createPaymentsModule(
       });
       ctx.registerTool?.({
         name: 'payments_window_status',
-        description: 'See where a purchase stands, by its windowId, or list the purchases of this session, the newest first. When an order was sent and its outcome is still open, for example after the user confirmed the payment with their bank, give the pageId of the shop\'s page as well: the page is read, and the purchase is recorded if the order went through. When you have looked in the shop whether it has the order, say so with orderPlaced: true records it as bought, and false needs the pageId of the shop\'s list of orders.',
+        description: 'See where a purchase stands, by its windowId, or list the purchases of this session, the newest first. For an order the bank checks, for example after the user confirmed the payment in their banking app, it reads what the bank and the shop show by now. When an order was sent and its outcome is still open otherwise, give the pageId of the shop\'s page as well: the page is read, and the purchase is recorded if the order went through. When you have looked in the shop whether it has the order, say so with orderPlaced: true records it as bought, and false needs the pageId of the shop\'s list of orders.',
         riskClass: 'read',
         inputSchema: toolWindowStatusSchema,
         activityLabel: (input) => {
@@ -2014,20 +2182,38 @@ export function createPaymentsModule(
             if (parsed.windowId) {
               const win = getWindows().getWindow(parsed.windowId);
               // Any session can look for an open order, since none buys the same again before it is settled.
-              if (!win || (sid && win.sessionId !== sid && !isOpenOrder(win.id))) {
-                throw new Error(`Purchase window "${parsed.windowId}" not found for this session.`);
-              }
+              if (!win || (sid && win.sessionId !== sid && !isOpenOrder(win.id))) throw noSuchPurchase(parsed.windowId);
               let next: string | undefined;
-              if (sid && parsed.orderPlaced !== undefined) next = await settleByAgent(win, sid, parsed.orderPlaced, parsed.pageId);
-              else if (sid && parsed.pageId && isOpenOrder(win.id)) next = await readSentOrder(win, sid, parsed.pageId);
+              let atBank: SubmitOrderResult | undefined;
+              if (sid && parsed.orderPlaced !== undefined) {
+                next = await settleByAgent(win, sid, parsed.orderPlaced, parsed.pageId);
+              } else if (sid && isOpenOrder(win.id)) {
+                atBank = await lookAtBank(win, sid);
+                // The pages the order can be answered on were read with that.
+                const isRead = atBank !== undefined && parsed.pageId !== undefined
+                  && (parsed.pageId === atBank.pageId || answerPages.get(win.id)?.has(checkoutPageKey(sid, parsed.pageId)) === true);
+                const onPage = parsed.pageId && !isRead && isOpenOrder(win.id) ? await readSentOrder(win, sid, parsed.pageId) : undefined;
+                if (isOpenOrder(win.id)) next = atBank?.reason ?? onPage;
+              }
               return {
-                data: { window: asShown(getWindows().getWindow(win.id) ?? win), ...(next ? { next } : {}), journal: getWindows().listJournal(win.id) },
+                data: {
+                  window: asShown(getWindows().getWindow(win.id) ?? win),
+                  next,
+                  pageId: atBank?.pageId,
+                  bankShows: atBank?.bankShows,
+                  journal: getWindows().listJournal(win.id),
+                },
               };
             }
             const { items, nextCursor } = getWindows().pageOfWindows({ sessionId: sid, cursor: parsed.cursor, limit: WINDOWS_PER_PAGE });
+            // The user answers the bank in the chat, also when an agent of it buys.
+            const ofAgents = parsed.cursor || !sid ? [] : bankChecks.openIds().flatMap((id) => {
+              const win = getWindows().getWindow(id);
+              return win && win.sessionId !== sid && chatOf(win.sessionId) === sid ? [win] : [];
+            });
             return {
               data: {
-                windows: items.map(asShown),
+                windows: [...ofAgents, ...items].map(asShown),
                 ...(nextCursor ? { nextCursor, next: 'There are older ones. For them, call this again with that cursor.' } : {}),
               },
             };
@@ -2037,7 +2223,7 @@ export function createPaymentsModule(
       const toolFillCardSchema = checkoutFillCardSchema.omit({ sessionId: true });
       ctx.registerTool?.({
         name: 'payments_window_fill_card',
-        description: 'Fill the card of an approved purchase into the shop\'s payment page. In selectors, name each field by its ref from browser_snapshot, also the one for the CVV if the page has it. Fields in a frame of the shop or of a known payment service such as Stripe are filled in as well. The card goes nowhere else, and you never see the number or the CVV. Then send the order with payments_window_submit_order.',
+        description: 'Fill the card of an approved purchase into the shop\'s payment page. In selectors, name each field by its ref from browser_snapshot, also the one for the CVV if the page has it. Fields of a known payment service such as Stripe are filled in as well, in its frame on the shop\'s page or on a page or in a window of it that the shop led to. The card goes nowhere else, and you never see the number or the CVV. Then send the order with payments_window_submit_order.',
         riskClass: 'admin',
         inputSchema: toolFillCardSchema,
         activityLabel: () => 'Filling in the card',
@@ -2056,7 +2242,7 @@ export function createPaymentsModule(
       const toolSubmitOrderSchema = checkoutSubmitSchema.omit({ sessionId: true });
       ctx.registerTool?.({
         name: 'payments_window_submit_order',
-        description: 'Send the order of an approved purchase, once, after the card is filled in; submitRef is the shop\'s order button. The page has to show the shop and the total the purchase was opened with. Waits for the shop\'s answer and records the purchase. Nothing has to be asked before it.',
+        description: 'Send the order of an approved purchase, once, after the card is filled in; submitRef is the shop\'s order button, or the one in the frame that the card was filled into. Before the card is filled in it is for a button that pays without one or leads on to the card fields, such as "Pay with PayPal", with requireLiveCardFilled false; that one can also be in a frame of a known payment service. The page or that frame has to show the total the purchase was opened with. Waits for the shop\'s answer and records the purchase. With the status next_page nothing was ordered yet, and the payment goes on on the page in pageId. Nothing has to be asked before it.',
         riskClass: 'admin',
         inputSchema: toolSubmitOrderSchema,
         activityLabel: () => 'Sending the order',
@@ -2071,8 +2257,67 @@ export function createPaymentsModule(
             return { data, isError: data.status === 'refused' || data.status === 'failed' };
           }),
       });
+
+      const toolBankCheckSchema = z.object({
+        windowId: z.string().trim().min(1),
+        pageId: z.string().trim().min(1).describe('The page the bank asks on'),
+        code: z.string().trim().min(1).max(200).optional().describe('The code, password or date for the bank, as the user wrote it'),
+        codeRef: z.string().trim().min(1).optional().describe('The field it goes into'),
+        choiceRef: z.string().trim().min(1).optional().describe('A choice to be marked, or a list'),
+        choice: z.string().trim().min(1).max(200).optional().describe('What to choose in a list'),
+        buttonRef: z.string().trim().min(1).optional().describe('The button to press'),
+      });
+      ctx.registerTool?.({
+        name: 'payments_window_bank_check',
+        description: 'Do what the user\'s bank asks for when it checks the payment of an order that was sent. In this order, each only if given: types a code, a password or a date (code into codeRef), makes a choice (choiceRef), presses a button (buttonRef). Take the refs from browser_snapshot of the page the bank asks on. Typed is only what the user wrote in the chat since the bank asked, and never the card\'s number, expiry date or CVV; if they haven\'t written it, tell them what the bank asks for. "Continue" or how to confirm, such as a code by SMS, you can pick yourself. Waits for what comes of it and records the purchase. When the bank doesn\'t take a code, tell the user what it says and wait for another one.',
+        riskClass: 'admin',
+        inputSchema: toolBankCheckSchema,
+        activityLabel: () => 'Answering the bank',
+        execute: async (input, toolCtx) =>
+          runPaymentTool(toolCtx, async () => {
+            const sid = buyingChat(toolCtx);
+            const { windowId, pageId, code: given, codeRef, choiceRef, choice, buttonRef } = toolBankCheckSchema.parse(input);
+            const code = given && joinCode(given);
+            const win = getWindows().getWindow(windowId);
+            if (!win || chatOf(win.sessionId) !== chatOf(sid)) throw noSuchPurchase(windowId);
+            const check = win.state === 'awaiting_security_code' ? bankChecks.get(windowId) : undefined;
+            if (!check) {
+              throw new Error(`The bank isn't checking this purchase now, so nothing was typed or pressed.${isOpenOrder(windowId) ? ' Call payments_window_status with this windowId to see whether it asks by now.' : ''}`);
+            }
+            if ((code === undefined) !== (codeRef === undefined)) throw new Error('Give code and codeRef together.');
+            if (choice !== undefined && choiceRef === undefined) throw new Error('Give choiceRef with choice.');
+            if (!codeRef && !choiceRef && !buttonRef) throw new Error('Give codeRef with code, choiceRef or buttonRef.');
+            if (code !== undefined) {
+              if (hasCardData(code) || redactor.containsLiveMaterial(code, win.sessionId) || cardStore.isOfCard(win.profileId, code)) {
+                throw new Error('This is the card\'s number, expiry date or CVV. A bank doesn\'t ask for that in its check, so it was not typed. Tell the user what the page asks for.');
+              }
+              const written = bankChecks.isWritten(windowId, code);
+              if (!written) throw new Error('The user has not written this in the chat since the bank asked, so nothing was typed. Tell them what the bank asks for, and type only what they write.');
+              if (written === 'typed') throw new Error('This was typed at the bank already. Tell the user what the bank\'s page says. If it wants another code, wait until they write one.');
+            }
+            if (busyAtBank.has(windowId)) throw new Error('The bank\'s page is being read by another call right now, so nothing was typed or pressed. Try again in a moment.');
+            busyAtBank.add(windowId);
+            try {
+              const did = [code !== undefined ? 'type what the user wrote' : '', choiceRef ? 'make a choice' : '', buttonRef ? 'press a button' : ''].filter(Boolean).join(', ');
+              getWindows().recordJournal(windowId, win.sessionId, 'bank:step', `At the bank: ${did}.`);
+              const res = await shopReader().driver.answerBank(check, win.sessionId, win, {
+                pageId,
+                field: code !== undefined && codeRef ? { ref: codeRef, text: code } : undefined,
+                choice: choiceRef ? { ref: choiceRef, option: choice } : undefined,
+                button: buttonRef ? { ref: buttonRef } : undefined,
+              }, () => { if (code !== undefined) bankChecks.noteTyped(windowId, code, given); });
+              const data = keepBankAnswer(win, check, res);
+              return { data, isError: data.status === 'refused' || data.status === 'failed' };
+            } finally {
+              busyAtBank.delete(windowId);
+            }
+          }),
+      });
     },
     dispose() {
+      for (const windowId of bankChecks.openIds()) endBankCheck(windowId);
+      bankChecks.clear();
+      busyAtBank.clear();
       inFlightFillWindows.clear();
       inFlightFillPages.clear();
       inFlightSubmitWindows.clear();

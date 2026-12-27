@@ -1,7 +1,7 @@
 import { PageTrail, readUtf8Or } from '@goodvibes/contracts';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import type { AccountRequest } from './api-attachments.ts';
-import { isBoundedJsonOversizeOrParseError, type EmailFolder } from './headers-and-attachments.ts';
+import type { EmailFolder } from './headers-and-attachments.ts';
 import { extractCanonicalEmailAddress } from './inbound-supervisor.ts';
 import { readMailContent, type MailContent, type MailPart } from './mail-content.ts';
 import { notGiven } from './mail-handover.ts';
@@ -77,7 +77,7 @@ export async function readGmailProfile(request: GmailRequest): Promise<{
     await resp.body?.cancel().catch(() => {});
     return {};
   }
-  const profile = (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail profile')) as { emailAddress?: unknown; historyId?: unknown };
+  const profile = (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail')) as { emailAddress?: unknown; historyId?: unknown };
   return {
     ...(typeof profile.emailAddress === 'string' ? { address: profile.emailAddress } : {}),
     ...(typeof profile.historyId === 'string' && /^\d+$/.test(profile.historyId) ? { historyId: profile.historyId } : {}),
@@ -243,9 +243,10 @@ export async function fetchGmailMail(
         await metaResp.body?.cancel().catch(() => {});
         return metaResp.status === 404 ? 'gone' : 'failed';
       }
-      mail = (await readBoundedJsonStrict(metaResp, 128 * 1024, 'Gmail message metadata')) as GmailMessageJson;
-    } catch (err) {
-      return isBoundedJsonOversizeOrParseError(err) ? 'gone' : 'failed';
+      // The header of a mail to thousands of people is long.
+      mail = (await readBoundedJsonStrict(metaResp, MAX_LIST_BYTES, 'Gmail')) as GmailMessageJson;
+    } catch {
+      return 'failed';
     }
   }
   if (!mail || typeof mail !== 'object') return 'gone';
@@ -286,7 +287,7 @@ async function* gmailPages(
       maxResults: String(LIST_PAGE_SIZE), ...list, ...(pageToken ? { pageToken } : {}),
     })}`);
     if (!resp.ok) throw await notGiven('Gmail', of === 'drafts' ? 'the list of drafts' : 'the list of mails', resp);
-    const page = (await readBoundedJsonStrict(resp, MAX_LIST_BYTES, 'Gmail list')) as GmailPage;
+    const page = (await readBoundedJsonStrict(resp, MAX_LIST_BYTES, 'Gmail')) as GmailPage;
     pageToken = page.nextPageToken;
     yield page;
     if (!pageToken) return;

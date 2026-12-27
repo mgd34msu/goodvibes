@@ -407,6 +407,9 @@ describe('Encrypted Home Backup & Import', () => {
     put(from, `${profile}/Default/Cookies`, 'signed in');
     put(from, `${profile}/Default/Code Cache/js/1`, 'again');
     symlinkSync('computer-1234', join(from, profile, 'SingletonLock'));
+    // What GoodVibes was saving when it ended, for a file that isn't there any more
+    const unfinished = 'file-changes/4321-1-AbCdEf/new';
+    put(from, unfinished, 'all of it');
     put(from, 'notes.txt', 'mine');
     put(to, `${home}/Notes/old.txt`, 'old');
     symlinkSync('/nowhere', join(to, home, 'run'));
@@ -426,6 +429,7 @@ describe('Encrypted Home Backup & Import', () => {
     expect(imported.leftOut).toEqual(exported.leftOut);
     expect(readdirSync(join(to, 'plugin-homes/hook-pack-large'))).toHaveLength(5_001);
     expect(readFileSync(join(to, 'ecosystem/plugins/machines/schemas/daemon.json'), 'utf8')).toBe('{}');
+    expect(readFileSync(join(to, unfinished), 'utf8')).toBe('all of it');
     expect(readdirSync(join(to, 'skills'), { recursive: true }).map(String).sort()).toEqual([
       'release', 'release/latest.md', 'release/templates', 'release/templates/owner.md',
     ]);

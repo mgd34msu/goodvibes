@@ -16,6 +16,7 @@ import {
   type HeldFolder,
 } from '@goodvibes/sandbox';
 import { z } from 'zod';
+import { withSlashes } from './code-index/file-in-place.ts';
 import { canOpenFolder, canRead, isNoAccessError, leftOutNote, ripgrepMessages } from './file-search.ts';
 import { encodeFileText } from './file-text.ts';
 import { filesIn, filesLike, fitsPattern, patternOfFiles, walkFiles, type FilesToSearch, type LeftOut } from './file-walk.ts';
@@ -186,7 +187,7 @@ export function foldersOf(roots: ResolvedWorkspaceRoots, dir: string | undefined
   const first = assertWithinWorkspace(roots.primaryRoot, '.');
   const inRoot = (root: string, asked: string, file?: string): SearchedFolder => {
     const at = file === undefined ? asked : dirname(asked);
-    const below = root === first ? relative(root, at).replaceAll('\\', '/') : at;
+    const below = root === first ? withSlashes(relative(root, at)) : at;
     const inWorkspace = closed.filter((place) => place !== root && isPathAtOrInside(place, root));
     return {
       root,

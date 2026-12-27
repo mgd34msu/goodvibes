@@ -898,12 +898,7 @@ describe('Plugin pageSlot persistence, sign-out/host-switch clearing, setStatus/
         filteredSessions={[]}
         secretPrompts={[]}
         activeSessionId={undefined}
-        renamingSessionId={null}
-        renameText=""
-        onChangeRenameText={() => {}}
-        onStartRename={() => {}}
-        onCommitRename={async () => {}}
-        onCancelRename={() => {}}
+        onRename={async () => 'saved'}
         onSelectSession={() => {}}
         pinnedSet={new Set()}
         archivedSet={new Set()}
@@ -1334,7 +1329,7 @@ describe('Tauri CSP frame-src allows loopback plugin panel-html without weakenin
     const csp = conf.app?.security?.csp ?? '';
     expect(csp).toContain("script-src 'self'");
     expect(csp).toContain("object-src 'none'");
-    expect(csp).toContain("frame-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*;");
+    expect(csp).toContain("frame-src 'self' http://127.0.0.1:* http://localhost:*;");
     const frameSrcDirective = csp.split(';').map((d) => d.trim()).find((d) => d.startsWith('frame-src ')) ?? '';
     const frameSrcTokens = frameSrcDirective.split(/\s+/);
     expect(frameSrcTokens).not.toContain('https:');

@@ -18,7 +18,6 @@ import {
   type PushPlatform,
 } from './native-push.ts';
 import {
-  GUIDED_HTTPS_HOST_RE,
   buildPairingHandoffUrl,
   detectGuidedHttpsOptions,
   evaluateOriginPosture,
@@ -1690,7 +1689,11 @@ export function createRemoteAccessModule(
       ctx.getStorageNamespace?.()?.registerOwnedTables(MOD_REMOTE_ACCESS_OWNED_TABLES);
       const svc = getService();
       onServiceReady?.(svc);
-      unsubDevices = svc.authority.onChange(() => ctx.listChanged?.('devices'));
+      const tellOfDevices = (): void => ctx.listChanged?.('devices');
+      unsubDevices = svc.authority.onChange(tellOfDevices);
+      // The open pages say that this is switched off, until they read the devices again
+      tellOfDevices();
+      svc.companionTokens.onListChanged = () => ctx.listChanged?.('accessKeys');
       if (onDeviceRevoked) {
         unsubRevoked = svc.authority.onRevoked((ev) => {
           for (const deviceId of ev.deviceIds) {
@@ -2299,21 +2302,19 @@ export function createRemoteAccessModule(
       ctx.registerRpc({
         method: 'pairing.guidedHttps',
         riskClass: 'admin',
-        description: 'Detect available local HTTPS setup options (Tailscale, mkcert, local PEM, built-in)',
+        description: 'The ways to open GoodVibes over HTTPS (Tailscale, Cloudflare) or without it',
         inputSchema: z.object({
           port: z.number().int().min(1).max(65535).optional(),
-          host: z.string().trim().regex(GUIDED_HTTPS_HOST_RE, 'Invalid guided HTTPS host').optional(),
           inspect: z.boolean().optional(),
         }).optional(),
         handler: async (p) => {
           if (p?.inspect) {
             return inspectGuidedHttps({
               port: p.port,
-              host: p.host,
               getExtraSecrets: options?.getExtraSecrets,
             });
           }
-          return { options: detectGuidedHttpsOptions() };
+          return { options: detectGuidedHttpsOptions(undefined, p?.port) };
         },
       });
       ctx.registerRpc({

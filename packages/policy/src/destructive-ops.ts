@@ -599,9 +599,12 @@ function commandsIn(text: string): string[] {
     : joined;
   return withSavedParams
     .replace(/\$\(/g, ' ; ')
-    .replace(/[()`{}]/g, ' ; ')
+    .replace(/[()`]/g, ' ; ')
+    // Within a word they are part of a name.
+    .replace(/(?<![^\s;&|"'])\{(?=\s)|(?<![^\s;&|])\}(?![^\s;&|"'])/g, ' ; ')
     .replace(/__GV_PARAM_(\d+)__/g, (_, idx: string) => savedParams[Number.parseInt(idx, 10)] ?? '')
-    .split(/(?:&&|\|\||[;|\r\n])/);
+    // `\;` ends the command of `find -exec`.
+    .split(/\\?(?:&&|\|\||[;|\r\n])/);
 }
 
 export function hasCatastrophicRm(command: string, defaultCwd = process.cwd()): boolean {

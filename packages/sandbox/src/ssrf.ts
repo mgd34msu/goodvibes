@@ -2,7 +2,8 @@ import http from 'node:http';
 import https from 'node:https';
 import { pipeline, type Readable } from 'node:stream';
 import { createGunzip, type Gunzip } from 'node:zlib';
-import { isNeverSentCode, whyNoAnswer } from '@goodvibes/contracts/no-answer';
+import { fileSizeText } from '@goodvibes/contracts/file-text';
+import { isNeverSentCode, sentUnreadable, whyNoAnswer } from '@goodvibes/contracts/no-answer';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { checkConnectionsTo, takingAt } from './connection-checks.ts';
 import { lookUpName, type FoundAddresses } from './name-lookup.ts';
@@ -465,7 +466,7 @@ export async function* boundedPieces(resp: Response, maxBytes: number, label: st
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => {});
-        throw new TooLargeError(`${label} exceeded ${maxBytes} byte limit`);
+        throw new TooLargeError(`${label} is too large: more than ${fileSizeText(maxBytes)}.`);
       }
       yield value;
       if (pace.isDue()) await pace.rest();
@@ -476,7 +477,7 @@ export async function* boundedPieces(resp: Response, maxBytes: number, label: st
 }
 
 /** Read raw response bytes strictly bounded to `maxBytes`, throwing if exceeded. */
-export async function readBoundedBytesStrict(resp: Response, maxBytes: number, label = 'Response'): Promise<Uint8Array> {
+export async function readBoundedBytesStrict(resp: Response, maxBytes: number, label = 'The answer'): Promise<Uint8Array> {
   const chunks: Uint8Array[] = [];
   let total = 0;
   for await (const piece of boundedPieces(resp, maxBytes, label)) {
@@ -490,17 +491,36 @@ export async function readBoundedBytesStrict(resp: Response, maxBytes: number, l
 }
 
 /** Read a response body strictly bounded to `maxBytes`, throwing if exceeded. */
-export async function readBoundedTextStrict(resp: Response, maxBytes: number, label = 'Response'): Promise<string> {
+export async function readBoundedTextStrict(resp: Response, maxBytes: number, label = 'The answer'): Promise<string> {
   const decoder = new TextDecoder();
   let text = '';
   for await (const piece of boundedPieces(resp, maxBytes, label)) text += decoder.decode(piece, { stream: true });
   return text + decoder.decode();
 }
 
-/** Read and parse a JSON response body strictly bounded to `maxBytes`. */
-export async function readBoundedJsonStrict(resp: Response, maxBytes: number, label = 'Response'): Promise<unknown> {
-  const text = await readBoundedTextStrict(resp, maxBytes, label);
-  return text.trim() ? (JSON.parse(text) as unknown) : {};
+/** An answer came, and it is not the data that was asked for, or not all of it. */
+export class UnreadableAnswerError extends Error {
+  /** The message without what to do. */
+  readonly what: string;
+
+  /** `text` is what `who` sent. */
+  constructor(who: string, text: string) {
+    const isPage = /^\s*</.test(text);
+    const what = sentUnreadable(who, isPage ? 'it is a web page' : 'only a part of it came, or it is something else');
+    super(`${what} Try again later${isPage ? ', or check the address if you entered one' : ''}.`);
+    this.what = what;
+  }
+}
+
+/** Read and parse the JSON that `who` answers with, strictly bounded to `maxBytes`. */
+export async function readBoundedJsonStrict(resp: Response, maxBytes: number, who: string): Promise<unknown> {
+  const text = await readBoundedTextStrict(resp, maxBytes, `The answer of ${who}`);
+  if (!text.trim()) return {};
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new UnreadableAnswerError(who, text);
+  }
 }
 
 /**

@@ -57,6 +57,7 @@ import { listNotes, readAgentRuns, withTranscript } from './transcript.ts';
 import { PluginValues } from './plugin-values.ts';
 import { StepwiseWrites } from './stepwise-writes.ts';
 import { bringsVeryLongText, eventToStore } from './stored-events.ts';
+import { readHere, type TableQuery } from './table-reads.ts';
 import { hasTextsToMend, mendTexts, tornTexts } from './torn-texts.ts';
 import { keepTextsWhole } from './whole-texts.ts';
 import { wordsOf, type NextWord } from './word-index.ts';
@@ -1545,8 +1546,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         this.transcript.restarted(m.id);
         this.chatChanges.makeWayFor(m.id);
         this.db.query(`
-          INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, parts_json, usage_json, model, error, is_steered, own_turn_json, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, parts_json, usage_json, model, error, is_steered, own_turn_json, is_summary, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             own_turn_json = COALESCE(excluded.own_turn_json, messages.own_turn_json),
             parts_json = COALESCE(excluded.parts_json, messages.parts_json),
@@ -1566,7 +1567,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           m.thinking ?? null, m.driverId ?? null, m.deliveryState, m.tools ? JSON.stringify(m.tools) : null,
           m.attachments ? JSON.stringify(m.attachments) : null, m.parts ? JSON.stringify(m.parts) : null,
           m.usage ? JSON.stringify(m.usage) : null, m.model ?? null, m.error ?? null, m.isSteered ? 1 : null,
-          m.ownTurn ? JSON.stringify(m.ownTurn) : null, m.createdAt, m.updatedAt,
+          m.ownTurn ? JSON.stringify(m.ownTurn) : null, m.isSummary ? 1 : null, m.createdAt, m.updatedAt,
         );
         break;
       }
@@ -3002,16 +3003,16 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   /** The rows of texts and numbers that a query of a module finds, read in the thread for those, or here when there is none. */
-  async readApart<Row>(sql: string, params: readonly SQLQueryBindings[], signal?: AbortSignal): Promise<Iterable<Row>> {
+  async readApart<Row>(query: TableQuery, signal?: AbortSignal): Promise<Iterable<Row>> {
     if (this.closed) throw new Error('EventSink is closed');
     if (this.moduleWorker) {
       try {
-        return await this.moduleWorker.rows<Row>(sql, params, signal);
+        return await this.moduleWorker.rows<Row>(query, signal);
       } catch (err) {
         if (signal?.aborted || this.moduleWorker.isClosed()) throw err;
       }
     }
-    return this.db.query<Row, SQLQueryBindings[]>(sql).all(...params);
+    return readHere<Row>(this.db, query);
   }
 
   /**
@@ -3199,18 +3200,18 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /**
    * Off-main-thread WAL async session detail lookup (falls back cleanly to sync on `:memory:` or non-WAL mounts).
-   * Always flushes buffered streaming deltas BEFORE dispatching to the read worker.
+   * Always flushes buffered streaming deltas BEFORE dispatching to the read worker. With `signal` the reading ends.
    */
-  async getSessionDetailAsync(sessionId: string, part?: treeDurable.SessionPart): Promise<SessionDetailSnapshot | undefined> {
+  async getSessionDetailAsync(sessionId: string, part?: treeDurable.SessionPart, signal?: AbortSignal): Promise<SessionDetailSnapshot | undefined> {
     if (this.closed) throw new Error('EventSink is closed');
     this.flushStreamingDeltas([sessionId]);
     if (!this.readWorker) {
       return this.getSessionDetail(sessionId, part);
     }
     try {
-      return await this.readWorker.getSessionDetail(sessionId, part);
+      return await this.readWorker.getSessionDetail(sessionId, part, signal);
     } catch (err) {
-      if (this.closed) throw err;
+      if (this.closed || signal?.aborted) throw err;
       return this.getSessionDetail(sessionId, part);
     }
   }

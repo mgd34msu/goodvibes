@@ -140,7 +140,7 @@ import { saveHostHere } from './saved-hosts.ts';
 import { sendMessage, type MessageHooks, type OutgoingMessage } from './send-message.ts';
 import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
-import { asOneMessage, type TakenBackMessage, type TakenBackMessages } from './taken-back.ts';
+import { wholeTurn, type TakenBackMessage, type TakenBackMessages } from './taken-back.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripLongText } from './tui/ansi-sanitize.ts';
 import { listChangedFiles, readChangesAsText } from './tui/git-changes.ts';
 import { writeUntoldEnd, writeUpdate } from './tui/goodvibes-update.ts';
@@ -256,11 +256,13 @@ export type WorkspaceModalKind =
   | 'mail'
   | 'calendar'
   | 'dates'
+  | 'check-ins'
   | 'home'
   | 'purchases'
   | 'ssh'
   | 'cluster'
   | 'forges'
+  | 'jira'
   | 'board'
   | 'proposals'
   | 'triggers'
@@ -341,25 +343,36 @@ export interface SlashCommandDef {
   readonly run: (args: string[], ctx: SlashCommandContext) => Promise<void> | void;
 }
 
-/** Sends a message for a command. True when it is there, false when it waits for a connection or failed. */
+/**
+ * Sends a message for a command. Gives `said` once it is there, or nothing to say when its chat is paused, since the app says
+ * that. Undefined when it waits for a connection or failed.
+ */
 async function sendFrom(
   { client, sessionId, messageHooks }: SlashCommandContext,
   method: 'turn.send' | 'turn.steer',
   { content, attachments = [], inPlaceOf }: Omit<OutgoingMessage, 'sessionId'>,
+  said: string,
   onFailed: () => void = () => {},
-): Promise<boolean> {
+): Promise<string | undefined> {
   const message = { sessionId, content, inPlaceOf, ...(attachments.length > 0 ? { attachments } : {}) };
   if (messageHooks) {
-    return sendMessage(client, method, message, {
+    let toSay = said;
+    const isThere = await sendMessage(client, method, message, {
       ...messageHooks,
+      onPaused: () => {
+        toSay = '';
+        messageHooks.onPaused?.();
+      },
       onFailed: (err) => {
         onFailed();
         messageHooks.onFailed(err);
       },
     });
+    return isThere ? toSay : undefined;
   }
   try {
-    return await sendMessage(client, method, message);
+    await sendMessage(client, method, message);
+    return said;
   } catch (err) {
     onFailed();
     throw err;
@@ -370,10 +383,10 @@ async function sendFrom(
  * Sends a message that is in its chat no longer. When it can't be sent, it is where messages are written, and without such a
  * place `/redo` sends it.
  */
-async function sendAgain(ctx: SlashCommandContext, message: TakenBackMessage): Promise<boolean> {
+async function sendAgain(ctx: SlashCommandContext, message: TakenBackMessage): Promise<string | undefined> {
   const messageHooks = ctx.holdMessage?.(message);
-  if (messageHooks) return sendFrom({ ...ctx, messageHooks }, 'turn.send', message);
-  return sendFrom(ctx, 'turn.send', message, () => {
+  if (messageHooks) return sendFrom({ ...ctx, messageHooks }, 'turn.send', message, 'Sent again.');
+  return sendFrom(ctx, 'turn.send', message, 'Sent again.', () => {
     ctx.takenBack?.add(ctx.sessionId, message);
     ctx.write('Your message is no longer in the chat. /redo sends it again.\n');
   });
@@ -745,7 +758,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         // Nobody typed what a program went on with by itself, so there is nothing to send again.
-        const undone = turn.typed.length > 0 ? await asOneMessage(ctx.client, turn.typed) : undefined;
+        const undone = turn.typed.length > 0 ? await wholeTurn(ctx.client, turn.typed) : undefined;
         const filesStay = whyFilesStay(ctx);
         const res = await rewind(
           ctx,
@@ -763,7 +776,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(_args, ctx) {
         const message = ctx.takenBack?.take(ctx.sessionId);
         if (!message) { ctx.write('Nothing to redo.\n'); return; }
-        if (await sendAgain(ctx, message)) ctx.write('Sent again.\n');
+        const said = await sendAgain(ctx, message);
+        if (said) ctx.write(`${said}\n`);
       },
     }),
     defineCommand({
@@ -781,9 +795,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         // The files of a single message go along by themselves.
         const last = turn.typed.length === 1 && turn.typed[0] === first
           ? { content: first.content, attachments: [] }
-          : await asOneMessage(ctx.client, turn.typed);
-        const isSent = await sayingItself(ctx, async () => {
-          const isThere = await sendFrom(ctx, 'turn.send', {
+          : await wholeTurn(ctx.client, turn.typed);
+        const said = await sayingItself(ctx, async () => {
+          const sent = await sendFrom(ctx, 'turn.send', {
             content: replacement ? withOtherText(last.content, replacement) : last.content,
             attachments: last.attachments,
             inPlaceOf: {
@@ -794,11 +808,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
                 if (leftAlone) ctx.write(leftAlone);
               },
             },
-          });
-          if (isThere) await ctx.client.loadSessionDetail(ctx.sessionId).catch(() => {});
-          return isThere;
+          }, replacement ? 'Sent the changed message.' : 'Sent it again.');
+          if (sent !== undefined) await ctx.client.loadSessionDetail(ctx.sessionId).catch(() => {});
+          return sent;
         });
-        if (isSent) ctx.write(replacement ? 'Sent the changed message.\n' : 'Sent it again.\n');
+        if (said) ctx.write(`${said}\n`);
       },
     }),
     defineCommand({
@@ -809,7 +823,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const content = typedAfter(ctx, args);
         if (!content) { ctx.write('Usage: /steer <instruction>\n'); return; }
-        if (await sendFrom(ctx, 'turn.steer', { content })) ctx.write('Sent into the running reply.\n');
+        const said = await sendFrom(ctx, 'turn.steer', { content }, 'Sent into the running reply.');
+        if (said) ctx.write(`${said}\n`);
       },
     }),
     defineCommand({

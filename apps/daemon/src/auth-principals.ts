@@ -19,6 +19,7 @@ import {
   type RpcMethodRegistration,
   unrefTimer,
 } from '@goodvibes/contracts';
+import { orAborted } from '@goodvibes/driver-core';
 import {
   computeFleetAggregateUsage,
   type FleetCoordinator,
@@ -460,8 +461,17 @@ export interface ActiveLiveWsClient {
   readonly sendCustomEvent: (envelope: Readonly<Record<string, unknown>>) => boolean;
 }
 
+/** A socket on which an app carries connections for previews. */
+export interface PreviewSocket {
+  readonly opened: (socket: { readonly send: (bytes: Uint8Array) => number; readonly close: () => void }) => void;
+  readonly said: (message: string | Uint8Array) => void;
+  readonly hasRoom: () => void;
+  readonly closed: () => void;
+}
+
 export interface WsData {
   kind?: 'rpc' | 'preview-tunnel' | undefined;
+  previewSocket?: PreviewSocket | undefined;
   tunnelTarget?: PreviewTunnelTarget | undefined;
   tunnelSession?: PreviewTunnelSession | undefined;
   principal?: AuthPrincipal | undefined;
@@ -514,47 +524,6 @@ export interface CallLogin extends Pick<ResolvedRequestAuth, 'principal' | 'auth
   readonly isRelayed: boolean;
 }
 export const requestLoginStorage = new AsyncLocalStorage<CallLogin>();
-
-export const PEER_ALLOWED_READ_METHODS = new Set([
-  'shell.snapshot',
-  'session.detail',
-  'session.tree',
-  'session.search',
-  'session.export',
-  'tools.list',
-  'drivers.status',
-  'drivers.models',
-  'providers.list',
-  'models.catalog',
-  'fleet.list',
-  'contracts.list',
-  'contracts.detail',
-  'contracts.attempts.list',
-  'autonomy.get',
-]);
-
-export const PEER_ALLOWED_WRITE_METHODS = new Set([
-  'session.create',
-  'session.update',
-  'session.fork',
-  'session.rewind',
-  'session.delete',
-  'session.addFile',
-  'turn.send',
-  'turn.resend',
-  'turn.cancel',
-  'turn.steer',
-  'queue.edit',
-  'queue.delete',
-  'delegate.spawn',
-  'contracts.run',
-  'session.receiveHandoff',
-  'session.handoff.prepare',
-  'session.handoff.files',
-  'session.handoff.commit',
-  'session.handoff.init',
-  'session.handoff.chunk',
-]);
 
 export interface SessionScopeLookup {
   readonly resolveFleetNodeSessionId?: ((nodeId: string) => string | undefined) | undefined;
@@ -1141,51 +1110,12 @@ export function reclampAllSessionCeilingsForLiveGlobal(
   return changed;
 }
 
-export const ADMIN_ONLY_RPC_METHODS = new Set([
-  'git.checkpoint.restore',
-  'session.restoreCheckpoint',
-  'session.handoff',
-  'session.handoff.save',
-  'session.handoff.piece',
-  'phone.dispatch',
-  'git.worktree.create',
-  'git.worktree.inspect',
-  'git.worktree.remove',
-  'browser.launch',
-  'browser.shutdown',
-  'browser.evaluate',
-  'remote.verifyDeviceToken',
-  'plugins.status',
-  'plugins.list',
-  'plugins.reload',
-  'plugins.unload',
-  'plugins.invokeCommand',
-  'plugins.sendChannelMessage',
-  'plugins.respondPrompt',
-  'outbox.listUnknown',
-  'outbox.resolveUnknown',
-  'daemon.outbox.deadLetters',
-  'daemon.outbox.requeue',
-  'onepassword.listItems',
-  'onepassword.verifyRef',
-  'mcp.repin',
-  'mcp.oauthStart',
-  'mcp.oauthComplete',
-  'mcp.servers.signIn',
-  'mcp.servers.signOut',
-]);
-
-export const ADMIN_ONLY_RPC_PREFIXES = [
-  'cluster.',
-  'cloudflare.',
-  'peers.',
-  'onepassword.',
-] as const;
-
+/** With `stop` the waiting for those before it ends at once, and `fn` is not begun any more. Those after it still wait for them. */
 export function withKeyedLock<T>(
   locks: Map<string, Promise<void>>,
   key: string,
   fn: () => Promise<T>,
+  stop?: AbortSignal,
 ): Promise<T> {
   const prev = locks.get(key) ?? Promise.resolve();
   let release!: () => void;
@@ -1194,12 +1124,15 @@ export function withKeyedLock<T>(
   });
   const tail = prev.then(() => current);
   locks.set(key, tail);
-  return prev.then(fn).finally(() => {
-    release();
+  void tail.then(() => {
     if (locks.get(key) === tail) {
       locks.delete(key);
     }
   });
+  return orAborted(prev, stop).then(() => {
+    stop?.throwIfAborted();
+    return fn();
+  }).finally(release);
 }
 
 export function makeRoomForSessionEntry<V extends { readonly expiresAt: number; readonly principalKey: string }>(

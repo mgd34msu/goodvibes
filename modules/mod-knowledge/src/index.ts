@@ -8,18 +8,15 @@ import {
   type GoodVibesModule,
   ledSoOnly,
   shortTitle,
+  StoppedError,
   textPiece,
 } from '@goodvibes/contracts';
 import {
-  matchOfWord,
-  queryForWord,
   runSchemaMigrations,
   searchedWords,
   TableReads,
-  wordsOf,
   type IndexedTexts,
   type ReadApart,
-  type RowWithWord,
 } from '@goodvibes/kernel';
 import { doInSteps, Pace } from '@goodvibes/sandbox';
 import { hasSignInName, isSameWithoutSigns, normalizeAlias } from './alias.ts';
@@ -37,6 +34,7 @@ import {
   partOfEntry,
   piecesOf,
   placeInEntry,
+  writeInTurn,
   type WriteInSteps,
 } from '@goodvibes/tools-core';
 import {
@@ -272,6 +270,25 @@ function combinedText(kept: KnowledgeNode, second: KnowledgeNode): string {
   return !source || source === kept.sourceUri || (added || kept.body).split(/\s+/).includes(source) ? text : `${text}\n\nSource: ${source}`;
 }
 
+const isByOther = (writtenBy: string | null | undefined): boolean => Boolean(writtenBy) && writtenBy !== 'owner';
+
+interface TitledNote {
+  readonly id: string;
+  readonly space: string;
+  readonly title: string;
+  readonly writtenBy?: string | null | undefined;
+}
+
+/**
+ * Notes with one title in one space have the same. Never merge nodes across trust tiers (trusted owner vs non-owner/untrusted),
+ * so an untrusted or paired-device node can never overtake, delete, overwrite, or taint a trusted owner node.
+ */
+const sameTitleKey = ({ space, title, writtenBy }: TitledNote): string =>
+  `${space}::${isUntrustedKnowledgeSpace(space) || isByOther(writtenBy) ? 'untrusted' : 'owner'}::${title.trim().toLowerCase()}`;
+
+/** So many notes are deleted in a few milliseconds. */
+const DELETED_AT_ONCE = 25;
+
 /** A longer entry is written so that nothing else waits for the disk because of it. */
 const LARGE_WRITE_CHARS = 100_000;
 const NODE_TEXTS: IndexedTexts = { table: 'mod_knowledge_nodes', index: 'mod_knowledge_fts', text: 'slug || char(10) || body' };
@@ -279,6 +296,7 @@ const NODE_TEXTS: IndexedTexts = { table: 'mod_knowledge_nodes', index: 'mod_kno
 export class KnowledgeGraphStore {
   private readonly vectors: EntryVectors;
   private readonly writeLarge: (write: () => void) => void;
+  private readonly writeInSteps: WriteInSteps;
   private readonly reads: TableReads;
   /** Called when an entry, a link or another name of an entry comes, changes or goes. */
   onListChanged: (() => void) | undefined;
@@ -296,6 +314,7 @@ export class KnowledgeGraphStore {
     },
   ) {
     this.writeLarge = options?.writeLarge ?? ((write) => write());
+    this.writeInSteps = options?.writeInSteps ?? writeInTurn(db);
     this.reads = new TableReads(db, 'mod_knowledge_nodes', options?.readApart);
     runSchemaMigrations(this.db, 'mod-knowledge', MOD_KNOWLEDGE_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
@@ -310,7 +329,7 @@ export class KnowledgeGraphStore {
       revision: 'revision',
     }, {
       provider: options?.embeddingProvider,
-      writeInSteps: options?.writeInSteps,
+      writeInSteps: this.writeInSteps,
       readIds: (sql, params, signal) => this.reads.rows(sql, params, signal),
     });
   }
@@ -1091,15 +1110,13 @@ export class KnowledgeGraphStore {
     const terms = searchedWords(query);
     if (terms.length > 0) {
       try {
-        const words = wordsOf(this.db, 'mod_knowledge_fts');
-        const match = terms.map((t) => matchOfWord(words, t)).join(' OR ');
         // With CROSS JOIN SQLite asks the index only once
         const rows = [...await this.reads.rows<RawKnowledgeNodeRow & { readonly bm25_rank: number }>(`
           SELECT k.*, bm25(mod_knowledge_fts) AS bm25_rank
           FROM mod_knowledge_fts f CROSS JOIN mod_knowledge_nodes k ON k.rowid = f.rowid
           WHERE mod_knowledge_fts MATCH ? AND ${where}
           ORDER BY bm25_rank, k.updated_at DESC, k.rowid DESC
-          LIMIT ?`, [match, ...params, limit], signal)];
+          LIMIT ?`, [...params, limit], signal, { index: 'mod_knowledge_fts', words: terms })];
         if (rows.length > 0) {
           const normScores = normalizeBm25Scores(rows.map((r) => r.bm25_rank));
           return rows.map((row, idx) => ({ node: rowToKnowledgeNode(row), score: normScores[idx] ?? 1 / (1 + idx) }));
@@ -1154,27 +1171,23 @@ export class KnowledgeGraphStore {
     const { clauses, params } = buildNodeFilterWhere('', opts);
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const pace = new Pace();
-    const idsOf = (rows: Iterable<RowWithWord>, isIn: (row: RowWithWord) => boolean = () => true): Promise<Set<number>> => doInSteps((function* () {
-      const ids = new Set<number>();
-      for (const row of rows) {
-        if (isIn(row)) ids.add(row.r);
-        yield;
-      }
-      return ids;
-    })(), undefined, pace);
     const terms = searchedWords(opts.query ?? '');
     if (terms.length === 0) {
       const [count] = await this.reads.rows<{ c: number }>(`SELECT COUNT(*) AS c FROM mod_knowledge_nodes ${where}`, params);
-      const rows = await this.reads.rows<RowWithWord>(
+      const rows = await this.reads.rows<{ r: number }>(
         `SELECT rowid AS r FROM mod_knowledge_nodes ${where} ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?`,
         [...params, limit, offset],
       );
-      return { rowIds: [...await idsOf(rows)], total: count?.c ?? 0 };
+      const rowIds: number[] = [];
+      for (const { r } of rows) {
+        rowIds.push(r);
+        if (pace.isDue()) await pace.rest();
+      }
+      return { rowIds, total: count?.c ?? 0 };
     }
     const words: Array<{ readonly folded: string; readonly rows: ReadonlySet<number> }> = [];
     for (const term of terms) {
-      const { sql, param, holdsIt } = queryForWord(this.db, NODE_TEXTS, term);
-      words.push({ folded: foldSearchText(term), rows: await idsOf(await this.reads.rows<RowWithWord>(sql, [param]), holdsIt) });
+      words.push({ folded: foldSearchText(term), rows: await this.reads.rowsWithWord(NODE_TEXTS, term) });
     }
     const titles = await this.reads.rows<{ r: number; title: string }>(
       `SELECT rowid AS r, title FROM mod_knowledge_nodes ${where} ORDER BY updated_at DESC, rowid DESC`, params,
@@ -1253,72 +1266,89 @@ export class KnowledgeGraphStore {
     tx();
   }
 
-  /** Combine notes with the same title. */
-  consolidate(
+  /**
+   * Combine notes with the same title, some at a time, with everything else going on in between. With `stop` the rest of
+   * them stay as they are.
+   */
+  async consolidate(
     space?: string,
-    opts?: { readonly excludeBrowserHistory?: boolean | undefined },
-  ): { readonly merged: number } {
+    { excludeBrowserHistory, stop }: { readonly excludeBrowserHistory?: boolean | undefined; readonly stop?: AbortSignal | undefined } = {},
+  ): Promise<{ readonly merged: number }> {
     const normalizedSpace = space?.trim() || undefined;
-    const excludeBrowserHistory = Boolean(opts?.excludeBrowserHistory);
-    const isBrowserHistoryName = (sp: string): boolean => {
-      const norm = sp.trim().toLowerCase();
-      return norm === 'browser-history' || norm.startsWith('browser-history:');
-    };
-    if (excludeBrowserHistory && normalizedSpace && isBrowserHistoryName(normalizedSpace)) {
+    if (excludeBrowserHistory && normalizedSpace && isBrowserHistorySpaceName(normalizedSpace)) {
       throw new Error('Refused knowledge.consolidate: paired device cannot access owner-private browser-history knowledge space.');
     }
-    const runTx = this.db.transaction(() => {
-      const rows = normalizedSpace
-        ? this.db.query<RawKnowledgeNodeRow, [string]>(
-            'SELECT * FROM mod_knowledge_nodes WHERE space = ? ORDER BY updated_at DESC, rowid DESC',
-          ).all(normalizedSpace)
-        : excludeBrowserHistory
-          ? this.db.query<RawKnowledgeNodeRow, []>(
-              "SELECT * FROM mod_knowledge_nodes WHERE LOWER(TRIM(space)) != 'browser-history' AND LOWER(TRIM(space)) NOT LIKE 'browser-history:%' ORDER BY updated_at DESC, rowid DESC",
-            ).all()
-          : this.db.query<RawKnowledgeNodeRow, []>(
-              'SELECT * FROM mod_knowledge_nodes ORDER BY updated_at DESC, rowid DESC',
-            ).all();
-
-      const all: KnowledgeNode[] = rows.map(rowToKnowledgeNode);
-      const byKey = new Map<string, KnowledgeNode>();
-      let merged = 0;
-      for (const n of all) {
-        // Never merge nodes across trust tiers (trusted owner vs non-owner/untrusted), so an
-        // untrusted or paired-device node can never overtake, delete, overwrite, or taint a trusted owner node.
-        const trustTier = isUntrustedKnowledgeSpace(n.space) || (n.writtenBy && n.writtenBy !== 'owner')
-          ? 'untrusted'
-          : 'owner';
-        const key = `${n.space}::${trustTier}::${n.title.trim().toLowerCase()}`;
-        const prev = byKey.get(key);
-        if (!prev) {
-          byKey.set(key, n);
-          continue;
-        }
-        const mergedWrittenBy = (prev.writtenBy && prev.writtenBy !== 'owner')
-          ? prev.writtenBy
-          : (n.writtenBy && n.writtenBy !== 'owner')
-            ? n.writtenBy
-            : (prev.writtenBy ?? n.writtenBy);
-        const updated = this.write({
-          space: prev.space,
-          slug: prev.slug,
-          title: prev.title,
-          body: combinedText(prev, n),
-          sourceUri: prev.sourceUri,
-          ...(mergedWrittenBy !== undefined ? { writtenBy: mergedWrittenBy } : {}),
-        });
-        byKey.set(key, updated);
-        this.repointEdgesInTx(n.id, updated.id);
-        this.db.query('UPDATE mod_knowledge_aliases SET canonical_node_id = ? WHERE canonical_node_id = ?').run(updated.id, n.id);
-        this.vectors.forget(n.id);
-        this.db.query('DELETE FROM mod_knowledge_edges WHERE from_id = ? OR to_id = ?').run(n.id, n.id);
-        this.db.query('DELETE FROM mod_knowledge_nodes WHERE id = ?').run(n.id);
-        merged += 1;
+    const { clauses, params } = buildNodeFilterWhere('', { space: normalizedSpace, excludeBrowserHistory });
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const notes = await this.reads.rows<TitledNote>(
+      `SELECT id, space, title, written_by AS writtenBy FROM mod_knowledge_nodes ${where} ORDER BY updated_at DESC, rowid DESC`,
+      params,
+      stop,
+    );
+    const idsByTitle = new Map<string, string[]>();
+    await doInSteps((function* () {
+      for (const note of notes) {
+        const key = sameTitleKey(note);
+        const ids = idsByTitle.get(key);
+        if (ids) ids.push(note.id);
+        else idsByTitle.set(key, [note.id]);
+        yield;
       }
-      return { merged };
-    });
-    return runTx.immediate();
+    })(), stop);
+    const duplicates = [...idsByTitle].filter(([, ids]) => ids.length > 1);
+    const all = duplicates.reduce((sum, [, ids]) => sum + ids.length - 1, 0);
+    let merged = 0;
+    const combining = duplicates.map(([key, ids]) => this.combine(key, ids));
+    await this.writeInSteps((function* () {
+      for (const some of combining) {
+        if (stop?.aborted) return;
+        for (const count of some) {
+          merged += count;
+          yield;
+          if (stop?.aborted) return;
+        }
+      }
+    })());
+    if (merged === 0) stop?.throwIfAborted();
+    if (stop?.aborted && merged < all) {
+      throw new StoppedError(`Stopped after merging ${merged.toLocaleString('en-US')} of ${all.toLocaleString('en-US')} duplicates.`);
+    }
+    return { merged };
+  }
+
+  /** Puts the notes with these ids into the first of them. Each step takes some, as they are by then, and says how many. */
+  private *combine(key: string, ids: readonly string[]): Generator<number, void> {
+    const read = this.db.query<RawKnowledgeNodeRow, [string]>('SELECT * FROM mod_knowledge_nodes WHERE id = ?');
+    /** Undefined when the note is gone meanwhile, or has another title. */
+    const noteOf = (id: string): KnowledgeNode | undefined => {
+      const row = read.get(id);
+      const note = row ? rowToKnowledgeNode(row) : undefined;
+      return note && sameTitleKey(note) === key ? note : undefined;
+    };
+    let kept: KnowledgeNode | undefined;
+    for (let at = 0; at < ids.length;) {
+      kept = (kept && noteOf(kept.id)) ?? noteOf(ids[at++]!);
+      if (!kept) continue;
+      const pace = new Pace();
+      const gone: string[] = [];
+      let { body, writtenBy } = kept;
+      while (at < ids.length && gone.length < DELETED_AT_ONCE && !(gone.length > 0 && pace.isDue())) {
+        const note = noteOf(ids[at++]!);
+        if (!note) continue;
+        body = combinedText({ ...kept, body }, note);
+        if (!isByOther(writtenBy)) writtenBy = isByOther(note.writtenBy) ? note.writtenBy : writtenBy ?? note.writtenBy;
+        gone.push(note.id);
+      }
+      if (gone.length === 0) return;
+      this.write({ ...kept, body, writtenBy });
+      for (const id of gone) {
+        this.repointEdgesInTx(id, kept.id);
+        this.repointAliases(id, kept.id);
+        this.vectors.forget(id);
+        this.db.query('DELETE FROM mod_knowledge_nodes WHERE id = ?').run(id);
+      }
+      yield gone.length;
+    }
   }
 
   deleteNode(id: string): boolean {
@@ -1674,9 +1704,13 @@ export function createKnowledgeModule(
         riskClass: 'write',
         description: 'Combine notes with the same title',
         inputSchema: z.object({ space: z.string().optional() }).optional(),
-        handler: async (p) => {
+        handler: async (p, call) => {
           assertNotDeviceBrowserHistorySpace('knowledge.consolidate', p?.space);
-          return assertActive().consolidate(p?.space, { excludeBrowserHistory: isDeviceCaller() });
+          const { signal } = activeDisposeController;
+          return assertActive().consolidate(p?.space, {
+            excludeBrowserHistory: isDeviceCaller(),
+            stop: call ? AbortSignal.any([signal, call.signal]) : signal,
+          });
         },
       });
       ctx.registerRpc({

@@ -105,6 +105,7 @@ import type { ProgramConversations } from './program-conversations.ts';
 import type { ProgramServers } from './program-servers.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
+import type { PreviewPipes } from './preview-pipes.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import type { ProjectPlaces } from './project-places.ts';
 import type { RunningHooks } from './running-hooks.ts';
@@ -456,6 +457,8 @@ export interface DaemonLiveServices {
   readonly optInRuntimes: DaemonOptInRuntimes;
   /** Called with the name of each secret that is stored or deleted. */
   readonly secretListeners: Set<(key: string) => void>;
+  /** Called when something else is known of keys that another password manager keeps. */
+  readonly outsideKeyListeners: Set<() => void>;
   currentJudgmentPort: JudgmentPort | undefined;
   currentDecisionTarget: DecisionTargetInfo | undefined;
   hub: KernelWsHub | null;
@@ -544,6 +547,7 @@ export interface DaemonContext {
   readonly fleet: FleetCoordinator;
   readonly pluginHost: DaemonPluginHost;
   readonly pty: PtyManager;
+  readonly previewPipes: PreviewPipes;
   readonly runningHooks: RunningHooks;
   readonly exposure: ExposureTracker;
   /** What the pages of MCP tools want the agent to know. */
@@ -577,6 +581,8 @@ export interface DaemonContext {
   readonly pendingMcpOAuthFlows: Map<string, PendingMcpOAuthFlow>;
   readonly mcpClients: Map<string, McpClientEntry>;
   readonly mcpServerStates: Map<string, McpServerConnectionState>;
+  /** Has every open screen read the servers again. The two maps above call it by themselves. */
+  readonly mcpServersChanged: () => void;
   readonly mcpServerLocks: Map<string, Promise<void>>;
   readonly mcpPinStore: McpToolPinStore;
   readonly phoneCommandStore: PhoneCommandStore;
@@ -631,7 +637,7 @@ export interface DaemonContext {
   readonly refreshEmbeddingProvidersAsync: () => Promise<void>;
   readonly updatePromptCacheWarming: () => void;
   readonly updateTierModels: () => void;
-  /** Throws when a hook refuses the session. What it gives back tells the user in the new session what hooks warned of. */
+  /** Throws when a hook refuses the session, or with `stop`. What it gives back tells the user in the new session what hooks warned of. */
   readonly runPreSessionHooks: (input: {
     readonly projectId: string;
     readonly title: string;
@@ -639,7 +645,7 @@ export interface DaemonContext {
     readonly driverId?: string | undefined;
     readonly model?: string | undefined;
     readonly source?: string | undefined;
-  }) => Promise<(sessionId: string) => void>;
+  }, stop?: AbortSignal) => Promise<(sessionId: string) => void>;
   readonly runPreTurnHooksForSteer: (input: {
     readonly sessionId: string;
     readonly cwd?: string | undefined;

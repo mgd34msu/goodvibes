@@ -551,6 +551,7 @@ export class OperatorMcpServer {
         });
       }
       let policyIsolateNetwork: boolean | undefined;
+      let confirmedByUser: true | undefined;
       let isReadOnlySession = false;
       if (this.options.policyCheck) {
         try {
@@ -572,6 +573,7 @@ export class OperatorMcpServer {
             });
           }
           policyIsolateNetwork = decision.isolateNetwork;
+          ({ confirmedByUser } = decision);
           isReadOnlySession = decision.isReadOnlySession === true;
         } catch (err) {
           return this.ok(id, {
@@ -618,6 +620,7 @@ export class OperatorMcpServer {
           ...(resolvedAdditionalRoots !== undefined ? { additionalWorkspaceRoots: resolvedAdditionalRoots } : {}),
           ...(resolvedReadOnlyRoots !== undefined ? { readOnlyWorkspaceRoots: resolvedReadOnlyRoots } : {}),
           ...(isReadOnlySession ? { isReadOnlySession: true } : {}),
+          confirmedByUser,
           signal: controller.signal,
           ...(this.options.exposure ? { exposure: this.options.exposure } : {}),
           ...(this.options.taintLedger ? { taintLedger: this.options.taintLedger } : {}),

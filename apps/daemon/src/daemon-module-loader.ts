@@ -3,11 +3,13 @@ import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import { reminderText } from '@goodvibes/client-runtime';
 import {
+  BANK_ASKS_TITLE,
   defineModule,
   noSuchChat,
   notAllowed,
   PermissionModeSchema,
   RECORDINGS_CHANGED,
+  whyNotIdle,
   type GoodVibesModule,
 } from '@goodvibes/contracts';
 import { SSH_RUNS_CHANGED } from '@goodvibes/contracts/ssh-runs';
@@ -83,7 +85,7 @@ import type {
   OptInModuleEntry,
 } from './daemon-context.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
-import { createRepositoryFinder, forgeAddresses, serverOfToken } from './forge-addresses.ts';
+import { createRepositoryFinder, forgeAddresses, serverOfToken, serverOfTokenAsync } from './forge-addresses.ts';
 import { afterKeys, fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
 import { namesInEnvironment } from './keys-in-environment.ts';
 import { MailNotices } from './mail-notices.ts';
@@ -107,7 +109,6 @@ import { registerSystemRpcs } from './rpc-system.ts';
 import { registerUsageRpcs } from './rpc-usage.ts';
 import { keepInSession } from './safety-checkpoints.ts';
 import { noteWhatKeysAreFor } from './save-with-keys.ts';
-import { whyNotIdle } from './turn-driver.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
 
@@ -507,19 +508,24 @@ export function populateOptInCatalog(deps: {
     deleteSessionProvenance,
   } = deps;
 
-  /** The run of a workflow whose step a session works on. */
+  /** The run of a workflow whose step a session works on, also as an agent that was started there. */
   const workflowRunOf = (sessionId: string): string | undefined => {
     if (live.daemonStopped || sink.isClosed()) return undefined;
-    const trimmed = sessionId.trim();
-    if (!trimmed) return undefined;
     try {
-      const row = sink.db.query<{ run_id: string }, [string]>(
+      const runOf = sink.db.query<{ run_id: string }, [string]>(
         'SELECT run_id FROM daemon_workflow_run_sessions WHERE session_id = ? ORDER BY created_at DESC LIMIT 1',
-      ).get(trimmed);
-      return row?.run_id?.trim() || undefined;
-    } catch {
-      return undefined;
-    }
+      );
+      const seen = new Set<string>();
+      let at: string | undefined = sessionId.trim();
+      while (at && !seen.has(at)) {
+        const runId = runOf.get(at)?.run_id.trim();
+        if (runId) return runId;
+        seen.add(at);
+        // A chat that was branched off names the one it came from too, and doesn't work for it.
+        at = delegationDepth.has(at) ? sink.getSession(at)?.parentSessionId : undefined;
+      }
+    } catch { /* the database is closed, because GoodVibes ends */ }
+    return undefined;
   };
 
   const messageSharing = daemonCtx.clusterBridges?.messages;
@@ -531,7 +537,7 @@ export function populateOptInCatalog(deps: {
     db: sink.db,
     writeLarge: (write) => sink.writeLarge(write),
     writeInSteps: (writes) => sink.writeInSteps(writes),
-    readApart: (sql, params, signal) => sink.readApart(sql, params, signal),
+    readApart: (query, signal) => sink.readApart(query, signal),
     dataDir,
     exposure,
     requireOsContainment: () => policy.requiresOsContainment(),
@@ -547,8 +553,10 @@ export function populateOptInCatalog(deps: {
     findRepository: createRepositoryFinder(secrets, { requireOsContainment: () => policy.requiresOsContainment() }),
     forgeAddresses: () => forgeAddresses(secrets),
     serverOfToken: (key) => serverOfToken(secrets, key),
+    serverOfTokenAsync: (key) => serverOfTokenAsync(secrets, key),
     taintLedger: policy.taintLedger,
     judgmentPort: () => live.currentJudgmentPort,
+    whyModelFails: () => policy.whyModelFails(),
     secretResolver: (k) => secrets.resolveRef(k),
     secretResolverAsync: (k) => secrets.resolveRefAsync(k),
     screenUntrustedContent: channelBridge.screenUntrustedContent,
@@ -601,6 +609,16 @@ export function populateOptInCatalog(deps: {
       started: () => daemonCtx.whenToolsReady([]),
       isOtherMachineWaiting: async () => await messageSharing?.isReplyAwaitedElsewhere() === true,
       changed: () => { auth.broadcastCustomEvent({ type: 'purchases.updated' }, { adminOnly: true }); },
+      tellOfBank: (bankAsks) => {
+        auth.broadcastCustomEvent({ type: 'purchases.updated', bankAsks }, { adminOnly: true });
+        channelBridge.dispatchScopedPush({
+          title: BANK_ASKS_TITLE,
+          body: bankAsks.text,
+          data: { kind: 'needs-input', sessionId: bankAsks.sessionId },
+          about: `bank:${bankAsks.windowId}`,
+          requiredAnyScopes: ['admin'],
+        });
+      },
     }),
     onScheduleDue: channelBridge.handleScheduleDue,
     getTimeZone: () => live.ownerProfileStore?.get()?.timezone,
@@ -1089,6 +1107,10 @@ export function populateOptInCatalog(deps: {
       live.secretListeners.add(listener);
       return () => live.secretListeners.delete(listener);
     },
+    onOutsideKeys: (listener) => {
+      live.outsideKeyListeners.add(listener);
+      return () => live.outsideKeyListeners.delete(listener);
+    },
     messageSharing,
     onOccasionDue: (due, reminders) => {
       if (live.daemonStopped || sink.isClosed()) return;
@@ -1146,7 +1168,8 @@ export function populateOptInCatalog(deps: {
     },
     onChannelMessagesLeftOut: (channelId, text) => channelBridge.noteInChannelSession(channelId, text),
     isMessageInSession: (messageId) => channelBridge.isInSession(messageId),
-    isNeverRun: (cmd, wsRoot) => policy.checkNeverRun(cmd, wsRoot),
+    isNeverRun: (command, workspaceRoot, stop) => policy.checkNeverRunAside(command, workspaceRoot, stop),
+    isProgramNeverRun: (path) => policy.checkNeverRun(path) !== undefined,
     runsWithoutAsking: (sessionId) => policy.runsLikeMax(engine.permissionModeOf(sessionId))
       && !(sessionId && engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other'),
   })) {
@@ -1256,7 +1279,8 @@ export async function registerCoreAndBuiltinModules(deps: {
       policy.setTaintPort(rawTaintPort, { endpoint: getLatestCalibrationEndpoint() });
       nativeDriver?.providerHealth.clearAll();
       refreshEmbeddingProviders();
-      void secrets.warmExternalRefsAsync(undefined, process.env, { bypassCache: true })
+      // What it leads to can be another one by now. The others stay as they are.
+      void secrets.warmExternalRefsAsync([changedKey], process.env, { bypassCache: true })
         .then(async () => {
           await refreshJudgmentAndCalibration();
           await refreshEmbeddingProvidersAsync();
@@ -1444,7 +1468,11 @@ export async function registerCoreAndBuiltinModules(deps: {
       () => true,
     ),
   );
-  await registry.register(createPreviewModule(preview, (asked) => previewGates.open(asked, requestLoginStorage.getStore())));
+  await registry.register(createPreviewModule(preview, {
+    open: (asked) => previewGates.open(asked, requestLoginStorage.getStore()),
+    openPlace: (asked) => previewGates.openPlace(asked, requestLoginStorage.getStore()),
+    openHere: () => previewGates.openHere(),
+  }));
   const rawFleetModule = createFleetModule(fleet, {
     resolveReadFilter: () => {
       const caller = requestPrincipalStorage.getStore();

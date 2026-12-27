@@ -7,7 +7,7 @@ import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runt
 import type { ReadPart, WhyRead } from './readings.ts';
 import { isPasskeyMissing } from './step-up-rpc.ts';
 
-const PARTS = ['calendar', 'checkins', 'payments', 'purchases', 'profile'] as const;
+const PARTS = ['calendar', 'checkins', 'payments', 'purchases', 'profile', 'sshHosts', 'linkedComputers', 'accessKeys'] as const;
 
 type ChangedPart = (typeof PARTS)[number];
 
@@ -18,6 +18,9 @@ const TOLD: Readonly<Record<ChangedPart, (state: ClientRuntimeState) => number |
   payments: (state) => state.listChanges?.payments,
   purchases: (state) => state.purchaseChanges,
   profile: (state) => state.listChanges?.owner,
+  sshHosts: (state) => state.listChanges?.sshHosts,
+  linkedComputers: (state) => state.listChanges?.linkedComputers,
+  accessKeys: (state) => state.listChanges?.accessKeys,
 };
 
 export class OwnChanges {
@@ -50,6 +53,12 @@ export class OwnChanges {
     }
   }
 
+  /** Whether all that has changed of a part was changed here, so that the page shows it. */
+  async isAllShown(part: ChangedPart): Promise<boolean> {
+    await Promise.allSettled(this.underWay);
+    return this.told(part) <= (this.shown.get(part) ?? 0);
+  }
+
   /** How a part is read. When that needs the passkey, and all that has changed was changed here, it stays as it is. */
   reading(part: string, { isByPerson, isChanged }: WhyRead, work: ReadPart): ReadPart {
     const changed = PARTS.find((name) => name === part);
@@ -58,9 +67,7 @@ export class OwnChanges {
       try {
         return await work(from, isNewest);
       } catch (err) {
-        if (!isPasskeyMissing(err)) throw err;
-        await Promise.allSettled(this.underWay);
-        if (this.told(changed) > (this.shown.get(changed) ?? 0)) throw err;
+        if (!isPasskeyMissing(err) || !(await this.isAllShown(changed))) throw err;
         return false;
       }
     };

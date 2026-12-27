@@ -3,6 +3,8 @@
  * beginning. The files it names with an `@` are behind the words, and in the messages of services up to 4.4.0 before all
  * of it. The web app loads this with the first chat.
  */
+import type { AttachmentRecord } from './core-records.ts';
+import { mentionsIn } from './mentions.ts';
 import { ownTurnText, type OwnTurnReason } from './own-turn.ts';
 import { foldSearchText, holdsEveryTerm } from './search-text.ts';
 
@@ -35,13 +37,18 @@ export interface SentParts {
 }
 
 const inAttribute = (text: string): string => text
-  .replace(/[\r\n]+/g, ' ')
   .replace(/&/g, '&amp;')
   .replace(/"/g, '&quot;')
   .replace(/</g, '&lt;')
-  .replace(/>/g, '&gt;');
+  .replace(/>/g, '&gt;')
+  .replace(/\n/g, '&#10;')
+  .replace(/\r/g, '&#13;');
+
+const onOneLine = (text: string): string => text.replace(/[\r\n]+/g, ' ');
 
 const fromAttribute = (text: string): string => text
+  .replace(/&#13;/g, '\r')
+  .replace(/&#10;/g, '\n')
   .replace(/&gt;/g, '>')
   .replace(/&lt;/g, '<')
   .replace(/&quot;/g, '"')
@@ -61,11 +68,11 @@ export const fileInMessage = (name: string, text: string, isCut = false): string
 export const fileAttached = (name: string): string => `${BEGIN}${inAttribute(name)}" attached="true"/>`;
 
 /** The same for one that is only named. */
-export const fileLeftOut = (name: string, why: string): string => `${BEGIN}${inAttribute(name)}" missing="${inAttribute(why)}"/>`;
+export const fileLeftOut = (name: string, why: string): string => `${BEGIN}${inAttribute(name)}" missing="${inAttribute(onOneLine(why))}"/>`;
 
 /** How the output of a command stands in a message. */
 export const outputInMessage = (command: string, exit: string, output: string): string =>
-  `<shell_context command="${inAttribute(command)}" exitCode="${inAttribute(exit)}">\n${output.replace(/<\/shell_context>/gi, '<\\/shell_context>')}\n</shell_context>`;
+  `<shell_context command="${inAttribute(onOneLine(command))}" exitCode="${inAttribute(onOneLine(exit))}">\n${output.replace(/<\/shell_context>/gi, '<\\/shell_context>')}\n</shell_context>`;
 
 /** The id of an attachment begins like this when an `@` in its message names the file. */
 export const NAMED_FILE = 'named-';
@@ -103,7 +110,10 @@ function blocksFrom(content: string, start: number): readonly Block[] {
 }
 
 /** What somebody pasted can look the same, but is not named in the message. */
-const isNamedIn = (text: string) => ({ name }: FileInMessage): boolean => text.includes(`@${name}`) || text.includes(`@"${name}"`);
+function isNamedIn(text: string): (file: FileInMessage) => boolean {
+  let named: ReadonlySet<string> | undefined;
+  return ({ name }) => text.includes(`@${name}`) || (named ??= new Set(mentionsIn(text).flat())).has(name);
+}
 
 /** The files behind a text, up to its end. */
 function filesBehind(content: string): readonly Block[] {
@@ -167,13 +177,44 @@ export function withOtherText(content: string, text: string): string {
   return [...[...old.outputs, ...now.outputs].map(({ block }) => block), now.text, ...files.values()].join(BETWEEN);
 }
 
-/** What people read of a stored message: of their own what they wrote, and of an own turn its line, not what the program was sent. */
-export function shownMessage({ role = 'user', content, ownTurn }: {
+/** The messages of one turn as one, with the files of each of them. */
+export function asOneMessage(
+  messages: ReadonlyArray<{ readonly content: string; readonly attachments?: readonly AttachmentRecord[] | undefined }>,
+): { readonly content: string; readonly attachments: readonly AttachmentRecord[] } {
+  const parts = messages.map(({ content }) => sentParts(content));
+  // Two of them can name the same file.
+  const named = new Map(parts.flatMap(({ files }) => files.map(({ name, block }) => [name, block] as const)));
+  const attachments = new Map(messages.flatMap(({ attachments: files = [] }) => files.map((file) => {
+    if (file.id.startsWith(NAMED_FILE)) return [`${NAMED_FILE}${file.name}`, file] as const;
+    // Pictures of two messages can have the same id.
+    const id = crypto.randomUUID();
+    return [id, { ...file, id }] as const;
+  })));
+  return {
+    content: [...parts.flatMap(({ outputs }) => outputs.map(({ block }) => block)), ...parts.map(({ text }) => text), ...named.values()].join(BETWEEN),
+    attachments: [...attachments.values()],
+  };
+}
+
+/** Whether the model has it as a message of the conversation. A note of GoodVibes itself is none. */
+export const isInConversation = ({ role, isSummary }: { readonly role: string; readonly isSummary?: boolean | undefined }): boolean =>
+  role !== 'system' || isSummary === true;
+
+/** The line for a summary, whose text is written for the model. */
+export const SUMMARY_LINE = 'Shortened for the model up to here';
+
+/**
+ * What people read of a stored message: of their own what they wrote, and of an own turn or a summary its line, not what
+ * the program or the model was sent.
+ */
+export function shownMessage({ role = 'user', content, ownTurn, isSummary }: {
   /** Missing for a message that waits to be sent. */
   readonly role?: string | undefined;
   readonly content: string;
   readonly ownTurn?: OwnTurnReason | undefined;
+  readonly isSummary?: boolean | undefined;
 }): string {
+  if (isSummary) return SUMMARY_LINE;
   if (ownTurn && !ownTurn.isHeld) return ownTurnText(ownTurn, 'The program');
   return role === 'user' ? sentParts(content).text : content;
 }

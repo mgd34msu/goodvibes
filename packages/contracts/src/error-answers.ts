@@ -1,4 +1,5 @@
 /** What a service says in an answer that refuses a request, and the sentence made of it. */
+import { sentUnreadable } from './no-answer.ts';
 import { firstChars, lastChars } from './text-piece.ts';
 
 export const MAX_ERROR_TEXT_CHARS = 400;
@@ -76,6 +77,13 @@ export const noKeyYet = (who: string, model: string, isSignIn: boolean): string 
 
 /** Whether a text is that sentence, for where only the text of an error arrives. */
 export const saysNoKeyYet = (text: string): boolean => /^There is no (?:sign-in|API key) for .{1,300} yet, so /.test(text);
+
+/** The password manager `by` keeps the key of the provider of a model that is to answer, and did not give it. */
+export const keyNotGiven = (who: string, model: string, by: string, problem: string): string =>
+  `${by} did not give the key for ${who}, so ${model} can't answer. ${problem}`;
+
+/** Whether a text is that sentence. */
+export const saysKeyNotGiven = (text: string): boolean => /^.{1,60} did not give the key for .{1,300}, so .{1,300} can't answer\. /.test(text);
 
 /** Nothing is set up for what stands before the slash in the name of a model. */
 export const noProviderFor = (model: string): string =>
@@ -178,7 +186,7 @@ export function failureInWords(stored: string): string {
       .replace(FORMER_BROKEN, (_, name: string, movedStatus: string | undefined, ended: string | undefined) => {
         const who = FORMER_NAMES[name] ?? name;
         if (movedStatus) return leadsElsewhere(who, Number(movedStatus));
-        return ended ? endedTooSoon(who) : `${who} sent an answer that can't be read.`;
+        return ended ? endedTooSoon(who) : sentUnreadable(who);
       }))
     .join('') + listEnd;
 }

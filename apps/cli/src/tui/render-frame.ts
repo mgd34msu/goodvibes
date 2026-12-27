@@ -1,5 +1,5 @@
 import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
-import { listedAgents } from '@goodvibes/client-runtime/agents-at-work';
+import { listedAgents, waitsWhilePaused } from '@goodvibes/client-runtime/agents-at-work';
 import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, NOTHING_SHOWN, shownMessage } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
@@ -222,7 +222,7 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.query}|${wm.selectedIndex}|${list.length}|${list[0]?.key ?? ''}|${list[list.length - 1]?.key ?? ''}|${s.bookmarks.problem() ?? ''}`;
     }
     case 'mcp':
-      return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${JSON.stringify(wm.servers)}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${JSON.stringify(wm.form)}|${JSON.stringify(wm.programSignIn)}|${wm.codeDraft}|${wm.statusNotice ?? ''}|${wm.problem ?? ''}`;
+      return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${JSON.stringify(wm.servers)}|${wm.confirmRemoveId ?? ''}|${wm.editing?.id ?? ''}${wm.editing?.removedText ?? ''}|${wm.formField}|${JSON.stringify(wm.form)}|${JSON.stringify(wm.programSignIn)}|${wm.codeDraft}|${wm.statusNotice ?? ''}|${wm.problem ?? ''}`;
     case 'model':
       return `${base}|${keyOf(wm.models)}|${wm.selectedProvider ?? ''}|${wm.query}|${wm.categoryFilter}|${wm.availableOnly ? 1 : 0}|${wm.groupBy}|${wm.selectedIndex}|${wm.refreshing ? 1 : 0}|${keyOf(wm.lists)}|${wm.loadTicket}|${wm.statusNotice ?? ''}`;
     case 'providers':
@@ -410,7 +410,7 @@ function buildWorkspaceModalLayerUncached(
       statusNotice: wm.statusNotice,
       programSignIn: wm.programSignIn,
       codeDraft: wm.codeDraft,
-      form: { ...wm.form, focusedField: wm.formField, ...(wm.editingId ? { editingId: wm.editingId } : {}) },
+      form: { ...wm.form, focusedField: wm.formField, editingId: wm.editing?.id, removedText: wm.editing?.removedText },
       cursor: cursorIn(wm, wm.mode === 'form' ? mcpFieldTyped(wm.form, mcpFormFields(wm.form)[wm.formField]) : wm.codeDraft),
       isLight,
       tokens,
@@ -887,6 +887,7 @@ function drawFrame(s: TuiSessionState): void {
     ...(pendingApproval?.questions ? { questionIndex: s.questionProgress.get(pendingApproval.id)?.length ?? 0 } : {}),
     secretPrompt: getSecretPromptRow(s),
     queued,
+    waitsWhilePaused: waitsWhilePaused(st, s.activeSessionId),
     fleetPaneOpen: s.fleetPaneOpen,
     fleetNodes: listedAgents(st.fleet, { ended: false, services: false }).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
     pluginWidgets: st.pluginScreen?.widgets,

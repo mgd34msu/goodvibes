@@ -10,6 +10,7 @@ import {
   joinCommandLine,
   keyInEnvironmentNote,
   MAX_PANEL_ROWS_PER_CALL,
+  MCP_LOOK_EVERY_MS,
   mcpServerSignInLine,
   notAllowed,
   type DriverId,
@@ -206,7 +207,7 @@ export function registerProviderRpcs(
     handler: async (p) => {
       if (p?.waitForPlugins !== false) await pluginHost.whenLoaded(['register.provider']);
       const baseProviders = nativeDriver
-        ? (await nativeDriver.listProvidersAsync()).map(({ account: _account, ...p }) => p)
+        ? (await nativeDriver.listProvidersAsync()).map(({ account: _account, isKeptOutside: _isKeptOutside, ...p }) => p)
         : BUILTIN_PROVIDERS.map((p) => ({ ...p, configured: false }));
       const seenIds = new Set([...baseProviders.map((p) => p.id.toLowerCase()), ...RESERVED_BUILTIN_PROVIDER_IDS]);
       const pluginProviders = pluginHost.listProviders()
@@ -259,7 +260,7 @@ export function registerProviderRpcs(
           })),
         };
       }
-      return { providers: providers.map((p) => (p.configured ? { ...p, hold: nativeDriver?.keyHold(p.id) } : p)) };
+      return { providers: providers.map((p) => (!p.configured || ('hold' in p && p.hold) ? p : { ...p, hold: nativeDriver?.keyHold(p.id) })) };
     },
   });
 
@@ -587,7 +588,8 @@ export function registerProviderRpcs(
         const row = saved.get(id);
         const connState = daemon.mcpServerStates?.get(id);
         const notEnded = daemon.whyMcpProgramIsLeft?.(id);
-        entry?.client.checkIsAlive(30_000);
+        // Its end is told as every change is. An open screen reads the list this often for that.
+        entry?.client.checkIsAlive(MCP_LOOK_EVERY_MS - 5_000);
         // The running connection may still have the settings from before a change.
         const url = row ? row.url : entry?.client.config.url;
         const command = row ? savedCommand(row.command_json) : entry?.client.config.command;
@@ -638,7 +640,8 @@ export function registerProviderRpcs(
         });
       }
 
-      return { servers };
+      // By name, so that none moves in an open screen when it ends, comes back or is changed.
+      return { servers: servers.toSorted((a, b) => a.id.localeCompare(b.id)) };
     },
   });
 
@@ -666,6 +669,7 @@ export function registerProviderRpcs(
       () => { wasSaved = sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(id).changes > 0; },
       () => secrets.setAll(Object.fromEntries(keys.map((key) => [key, null]))),
     );
+    daemon.mcpServersChanged();
     if (entry) {
       const { transport, command, url } = entry.client.config;
       await Promise.all([
@@ -1316,16 +1320,13 @@ export function registerProviderRpcs(
     riskClass: 'network',
     description: 'Query live /models endpoint for a provider and return available model IDs',
     inputSchema: z.object({ providerId: z.string().min(1) }),
-    handler: async (p) => {
+    handler: async (p, call) => {
+      const stop = call?.signal;
       const spec = BUILTIN_PROVIDERS.find((b) => b.id === p.providerId);
-      if (spec?.apiKeyEnv) {
-        await secrets.resolveRefAsync(spec.apiKeyEnv).catch(() => undefined);
+      for (const key of [spec?.apiKeyEnv, spec?.altApiKeyEnv]) {
+        if (key) await orAborted(secrets.resolveRefAsync(key).catch(() => undefined), stop);
       }
-      if (spec?.altApiKeyEnv) {
-        await secrets.resolveRefAsync(spec.altApiKeyEnv).catch(() => undefined);
-      }
-      await secrets.warmExternalRefsAsync(undefined, process.env).catch(() => {});
-      const discovered = nativeDriver ? await nativeDriver.discoverProviderModels(p.providerId) : [];
+      const discovered = nativeDriver ? await nativeDriver.discoverProviderModels(p.providerId, stop) : [];
       if (discovered.length > 0 || spec) {
         return {
           providerId: p.providerId,
@@ -1333,7 +1334,7 @@ export function registerProviderRpcs(
         };
       }
       // Include declared models for plugin-registered providers instead of returning `[]`
-      await pluginHost.whenLoaded(['register.provider']);
+      await orAborted(pluginHost.whenLoaded(['register.provider']), stop);
       const pluginProv = pluginHost.listProviders().find(
         (prov) => prov.name.toLowerCase() === p.providerId.trim().toLowerCase(),
       );
@@ -1397,7 +1398,7 @@ export function registerProviderRpcs(
       providerId: z.string().min(1).optional(),
       includeModelsDev: z.boolean().optional(),
     }).optional(),
-    handler: async (p) => {
+    handler: async (p, call) => {
       if (!nativeDriver) {
         return {
           models: [],
@@ -1411,12 +1412,11 @@ export function registerProviderRpcs(
           modelsDevStatus: 'unavailable' as const,
         };
       }
-      await secrets.warmExternalRefsAsync().catch(() => {});
       const refreshed = await nativeDriver.modelCatalog.refresh({
         ...(p?.force !== undefined ? { force: p.force } : {}),
         ...(p?.providerId ? { providerId: p.providerId } : {}),
         ...(p?.includeModelsDev !== undefined ? { includeModelsDev: p.includeModelsDev } : {}),
-      });
+      }, call?.signal);
       return withPluginsModels(withProgramsModels(refreshed, p?.providerId), p?.providerId);
     },
   });

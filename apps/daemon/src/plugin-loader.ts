@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { HookRunWatcher, PluginLog, RiskClass } from '@goodvibes/contracts';
 import { doneOrAborted, inferProviderFamily } from '@goodvibes/driver-core';
 import {
@@ -156,6 +156,7 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'payments_checkout_reprice',
   'payments_checkout_verify',
   'payments_profiles_list',
+  'payments_window_bank_check',
   'payments_window_fill_card',
   'payments_window_open',
   'payments_window_status',
@@ -182,6 +183,12 @@ function extractModelNamespacePrefix(raw: string): string | undefined {
   const colonIdx = trimmed.indexOf(':');
   if (colonIdx > 0) return trimmed.slice(0, colonIdx).toLowerCase();
   return undefined;
+}
+
+/** The folder with the files of a plugin's skill, whose text is at `path` in the plugin. In `skills` itself lie the folders of all of them. */
+function ownFolderOf(installDir: string, path: string): string | undefined {
+  const folder = dirname(path);
+  return /^SKILL\.md$/i.test(basename(path)) && folder !== 'skills' ? join(installDir, folder) : undefined;
 }
 
 export interface DaemonPluginSurfacesSnapshot {
@@ -917,12 +924,7 @@ export class DaemonPluginHost {
         attachedFoldersOf: options.attachedFoldersOf,
         onHookRun: options.onHookRun,
         getConfig: (pluginId, key) => options.readSetting?.(`plugins.${pluginId}.${key}`),
-        checkNeverRun: (command, cwd) => {
-          const policyGate = this.getPolicyGate?.();
-          if (!policyGate) return undefined;
-          const reason = policyGate.checkNeverRun(command, cwd);
-          return reason ? { blocked: true, reason } : undefined;
-        },
+        checkNeverRun: (command, cwd, stop) => this.getPolicyGate?.()?.checkNeverRunAside(command, cwd, stop),
         ...(options.storage
           ? {
               hostStorageGet: (pluginId, key, takeRoom) => options.storage!.get(pluginId, key, takeRoom),
@@ -977,6 +979,7 @@ export class DaemonPluginHost {
       body: skill.content,
       reviewState: (autoApprove ? 'approved' : 'draft') as 'approved' | 'draft',
       enabled: autoApprove,
+      folder: ownFolderOf(bundle.installDir, skill.path),
     }));
     // Atomically reconcile owned DB skills: user-installed enabled bundles ('trusted' and 'limited')
     // are approved & enabled immediately while quarantined 'untrusted' bundles stay 'draft'/disabled,

@@ -10,7 +10,7 @@ interface AutonomyStateResponse {
 async function ensureSidebarVisible(page: Page): Promise<void> {
   const sidebar = page.locator('aside.gv-sidebar');
   if (!(await sidebar.isVisible())) {
-    await page.locator('button[title="Toggle sidebar (Ctrl+B)"]').click();
+    await page.locator('button[title^="Toggle sidebar"]').click();
     await expect(sidebar).toBeVisible();
   }
 }
@@ -69,7 +69,7 @@ test.describe('WebUI smoke, navigation, autonomy slider, and responsive layout',
 
       // On phone viewport, close drawer via backdrop and verify touch target dimensions.
       if (isPhone) {
-        const toggleBtn = page.locator('button[title="Toggle sidebar (Ctrl+B)"]');
+        const toggleBtn = page.locator('button[title^="Toggle sidebar"]');
         const navItem = page.locator('aside.gv-sidebar nav.gv-dest-nav .gv-nav-item').first();
         const navBox = await navItem.boundingBox();
         expect(navBox).not.toBeNull();

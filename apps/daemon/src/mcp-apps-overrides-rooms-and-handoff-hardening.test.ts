@@ -814,15 +814,16 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
     expect(daemon.engine.getSessionOverrides(yoloAgentSid)?.permissionMode).toBe('yolo');
     expect(daemon.engine.getSessionOverrides(yoloAgentSid)?.turnInputParty).toBeUndefined();
 
-    // 5. Suspended backing agent session MUST reject cleanly on rooms.postMessage mention (never call sendMessage on suspended)
+    // 5. A chat that waits for something gets the message once that is over
     const suspSess = daemon.sink.getSession(yoloAgentSid)!;
     daemon.sink.commit([{ sessionId: yoloAgentSid, event: { type: 'session.updated', session: { ...suspSess, status: 'suspended' } } }]);
-    const suspPostRes = await callRpc(daemon.url, daemon.token, 'rooms.postMessage', {
+    const suspPostRes = await callRpc<{ readonly triggeredAgents: ReadonlyArray<{ readonly turnId?: string }> }>(daemon.url, daemon.token, 'rooms.postMessage', {
       roomId: yoloRoomId,
       content: '@codexbot while suspended',
     });
-    expect(suspPostRes.body.ok).toBe(false);
-    expect(suspPostRes.body.message ?? '').toMatch(/suspended/i);
+    expect(suspPostRes.body.ok).toBe(true);
+    expect(suspPostRes.body.result?.triggeredAgents[0]?.turnId).toBeUndefined();
+    expect(daemon.sink.getSession(yoloAgentSid)?.status).toBe('suspended');
   });
 
   test('session.receiveHandoff keeps the user level and what the session had read, and session.tree gives the messages as they are', async () => {

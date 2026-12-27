@@ -15,6 +15,7 @@ import {
   type ModuleContext,
   type ModuleManifest,
   type PermissionMode,
+  type OutsideKey,
   type ProjectRecord,
   type ProjectResolver,
   type RepositoryFinder,
@@ -64,6 +65,7 @@ import type {
 import { classifyCredentialScope, type ExposureTracker, type RuleWarning, type UntrustedContentLedger } from '@goodvibes/policy';
 import { CardMaterialRedactor, redactKnownValues } from '@goodvibes/redaction';
 import { asItCounts, type FailedJobMeans } from '@goodvibes/sandbox';
+import { canBeStoredAs } from '@goodvibes/secrets';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
 import type { ForgeAddresses } from '@goodvibes/vcs-git';
@@ -75,6 +77,7 @@ import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
 import { STATIC_MANIFESTS } from './opt-in-manifests.ts';
 import { passkeyHolder } from './passkey-gate.ts';
 import { workflowStarters } from './workflow-starters.ts';
+import { workingFolder } from './working-copies.ts';
 
 const BROWSER_SECRET_KEY_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -507,6 +510,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly exposure: ExposureTracker;
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+  /** Why the decision model that is set gives no answer, one of `JUDGMENT_FAILURE_REASONS`. Undefined while it answers, and when none is set. */
+  readonly whyModelFails?: (() => string | undefined) | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly secretPort?: (KeyPlaces & {
@@ -518,9 +523,11 @@ export function createDefaultOptInCatalog(deps: {
   }) | undefined;
   readonly secretsStore?: (OnePasswordSecretRefRegistry & {
     list?: (() => readonly { readonly key: string }[]) | undefined;
+    savedFor?: ((key: string) => string | undefined) | undefined;
     resolveRef?: ((refOrEnvKey: string, env?: Readonly<Record<string, string | undefined>>) => string | undefined) | undefined;
     resolveRefAsync?: ((refOrEnvKey: string, env?: Readonly<Record<string, string | undefined>>) => Promise<string | undefined>) | undefined;
-    resolveSecretStringAsync?: ((raw: string) => Promise<string | undefined>) | undefined;
+    resolveSecretStringAsync?: ((raw: string, options?: { readonly isStillThere?: (() => boolean) | undefined }) => Promise<string | undefined>) | undefined;
+    outsideKey?: ((refOrEnvKey: string, env?: Readonly<Record<string, string | undefined>>) => OutsideKey | undefined) | undefined;
     warmExternalRefsAsync?: ((keys?: readonly string[], env?: Readonly<Record<string, string | undefined>>, options?: { readonly bypassCache?: boolean | undefined }) => Promise<void>) | undefined;
   }) | undefined;
   readonly onOnePasswordReady?: (() => void) | undefined;
@@ -627,7 +634,9 @@ export function createDefaultOptInCatalog(deps: {
   /** Settles which of the user's machines answers a chat that several have set up. */
   readonly messageSharing?: import('@goodvibes/mod-channels').MessageSharing | undefined;
   readonly screenUntrustedContent?: ((origin: string, rawText: string) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>) | undefined;
-  readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
+  /** Says why a command is never run. `stop` ends a check that takes long, and then the command isn't run. */
+  readonly isNeverRun?: ((command: string, workspaceRoot?: string, stop?: AbortSignal) => Promise<string | undefined>) | undefined;
+  readonly isProgramNeverRun?: ((path: string) => boolean) | undefined;
   readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   readonly requireOsContainment?: (() => boolean) | undefined;
   /** What the user's own hooks and triggers have as `/tmp`, see `sessionFolder`. Undefined where nothing may be written. */
@@ -639,8 +648,10 @@ export function createDefaultOptInCatalog(deps: {
   readonly githubForge?: GitHubForgeService | undefined;
   readonly findRepository?: RepositoryFinder | undefined;
   readonly forgeAddresses?: (() => ForgeAddresses) | undefined;
-  /** For which server the stored token of a forge or a tracker is. */
+  /** For which server a stored token or password is. Refuses while another password manager has not given its address. */
   readonly serverOfToken?: ((key: string) => string | undefined) | undefined;
+  /** The same for where there is time to wait for that one. */
+  readonly serverOfTokenAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly emailPollIntervalMs?: number | undefined;
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
   readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
@@ -655,6 +666,7 @@ export function createDefaultOptInCatalog(deps: {
   /** GoodVibes ends, so that a module is not turned off but goes on after the next start. */
   readonly isEnding?: (() => boolean) | undefined;
   readonly onSecretChanged?: ((listener: (key: string) => void) => () => void) | undefined;
+  readonly onOutsideKeys?: ((listener: () => void) => () => void) | undefined;
   readonly onOccasionDue?: ((due: readonly import('@goodvibes/mod-occasions').DueOccasion[], reminders: string) => void) | undefined;
   readonly onDateReminders?: ((reminders: import('@goodvibes/mod-occasions').OutsideReminders) => void) | undefined;
 }): OptInModuleEntry[] {
@@ -679,6 +691,11 @@ export function createDefaultOptInCatalog(deps: {
   // and dereferences terminal vault-stored external refs (e.g. `op://`) fail-closed.
   const hasVaultKey = (key: string): boolean =>
     Boolean(deps.secretPort?.has?.(key) || deps.secretPort?.get(key) !== undefined);
+  // What is saved comes first, so with that the variables of the same name count for nothing.
+  const outsideKey = (key: string): OutsideKey | undefined => {
+    if (isInternalVaultUriRef(key)) return undefined;
+    return deps.secretsStore?.outsideKey?.(key, canBeStoredAs(key) && !hasVaultKey(key) ? process.env : {});
+  };
   const resolveVaultOnlyKey = (
     key: string,
     allowHopTarget?: (targetKey: string) => boolean,
@@ -756,11 +773,14 @@ export function createDefaultOptInCatalog(deps: {
       const parsed = parseInternalVaultUriRef(raw);
       if (!parsed) {
         if (isSecretRefString(raw)) {
+          const name = curKey;
+          const isStillThere = (): boolean => deps.secretPort?.get(name) === raw;
           const resolved = deps.secretsStore?.resolveSecretStringAsync
-            ? await deps.secretsStore.resolveSecretStringAsync(raw)
+            ? await deps.secretsStore.resolveSecretStringAsync(raw, { isStillThere })
             : deps.secretsStore?.resolveRefAsync
               ? await deps.secretsStore.resolveRefAsync(raw, {})
               : await resolveSecretAsync(curKey);
+          if (resolved === undefined && !isStillThere()) return resolveVaultOnlyKeyAsync(key, allowHopTarget);
           if (resolved === undefined || isSecretRefString(resolved)) return undefined;
           return `${authPrefix}${resolved}`;
         }
@@ -849,9 +869,6 @@ export function createDefaultOptInCatalog(deps: {
     : undefined;
   const resolveBrowserSecretAsync = browserSecretPort
     ? createBrowserSecretResolverAsync(browserSecretPort)
-    : undefined;
-  const isBrowserNeverRun = deps.isNeverRun
-    ? (command: string): boolean => Boolean(deps.isNeverRun!(command))
     : undefined;
   // Labels saved memories and skill proposals as coming from outside. Nothing is allowed or refused by it.
   const holdsOutsideText = (sessionId: string): boolean =>
@@ -1168,6 +1185,7 @@ export function createDefaultOptInCatalog(deps: {
         ...(deps.onWorkflowsReady ? { onReady: deps.onWorkflowsReady } : {}),
         autoResumeInterrupted: deps.autoResumeInterruptedWorkflows ?? true,
         whenToolsReady: deps.whenToolsReady,
+        isEnding: deps.isEnding,
       });
     }),
     entry('mod-browser', async () => {
@@ -1181,12 +1199,12 @@ export function createDefaultOptInCatalog(deps: {
         runsWithoutAsking: deps.runsWithoutAsking,
         cardFieldGuard,
         startBrowserWhenNeeded: true,
-        ...(isBrowserNeverRun ? { isNeverRun: isBrowserNeverRun } : {}),
+        isNeverRun: deps.isProgramNeverRun,
       }), {
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
-        ...(isBrowserNeverRun ? { isNeverRun: isBrowserNeverRun } : {}),
+        isNeverRun: deps.isProgramNeverRun,
         taintLedger: deps.taintLedger,
         onReady: (b) => {
           activeBrowser = b;
@@ -1216,6 +1234,7 @@ export function createDefaultOptInCatalog(deps: {
         })();
         return [...new Set(rawRoots.map((r) => resolve(r)))].sort((a, b) => a.localeCompare(b));
       };
+      const { dataDir } = deps;
       const skillOpts = {
         isKeySaved: hasVaultKey,
         isNonOwnerSession: deps.isNonOwnerSession,
@@ -1229,7 +1248,10 @@ export function createDefaultOptInCatalog(deps: {
         projectOf: deps.projectFolderOf,
         projectFor: deps.projectFolderFor,
         onProposalsChanged: deps.onSkillProposalsChanged,
-        ...(deps.dataDir ? { dataDir: deps.dataDir } : {}),
+        ...(dataDir ? {
+          dataDir,
+          folderForCommands: (sessionId: string, skillId: string, folder: string, signal?: AbortSignal) => workingFolder(dataDir, sessionId, skillId, folder, signal),
+        } : {}),
       };
       const skillsReg = new SkillRegistry(deps.db, skillOpts);
       const inner = createSkillsModule(skillsReg, skillOpts);
@@ -1304,8 +1326,11 @@ export function createDefaultOptInCatalog(deps: {
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
+        outsideKey,
+        onOutsideKeys: deps.onOutsideKeys,
         secretStore: resolvedSecretPort,
         serverOfToken: deps.serverOfToken,
+        serverOfTokenAsync: deps.serverOfTokenAsync,
         env: process.env,
         taintLedger: deps.taintLedger,
         judgmentPort: deps.judgmentPort,
@@ -1325,6 +1350,7 @@ export function createDefaultOptInCatalog(deps: {
         onOpenings: deps.onMailFilesReady,
         writeLarge: deps.writeLarge,
         writeInSteps: deps.writeInSteps,
+        readApart: deps.readApart,
       });
     }),
     entry('mod-calendar', async () => {
@@ -1333,8 +1359,10 @@ export function createDefaultOptInCatalog(deps: {
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
+        outsideKey,
+        onOutsideKeys: deps.onOutsideKeys,
         secretStore: resolvedSecretPort,
-        serverOfToken: deps.serverOfToken,
+        serverOfToken: deps.serverOfTokenAsync,
         exposure: deps.exposure,
         taintLedger: deps.taintLedger,
         isNonOwnerSession: deps.isNonOwnerSession,
@@ -1367,7 +1395,8 @@ export function createDefaultOptInCatalog(deps: {
             device: () => passkeyHolder(requestPrincipalStorage.getStore()),
             hasOnlyItsOwn: () => isRestrictedDevicePrincipal(requestPrincipalStorage.getStore()),
           },
-          deps.serverOfToken,
+          deps.serverOfTokenAsync,
+          outsideKey,
         );
         deps.onVoiceReady?.(service);
         return service;
@@ -1402,7 +1431,7 @@ export function createDefaultOptInCatalog(deps: {
           secretResolverAsync: resolveSecretAsync,
           vaultSecretResolverAsync,
           secretStore: resolvedSecretPort,
-          serverOfToken: deps.serverOfToken,
+          serverOfToken: deps.serverOfTokenAsync,
           db: deps.db,
           isKnownSession: resolveEffectiveIsKnownSession(),
         }),
@@ -1992,10 +2021,10 @@ export function createDefaultOptInCatalog(deps: {
         allowWorktreeProvisioning: deps.allowWorktreeProvisioning ?? (() => !isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())),
         requireOsContainment: deps.requireOsContainment,
         judgmentPort: deps.judgmentPort,
+        whyModelFails: deps.whyModelFails,
         hasDecisionId: deps.hasDecisionId,
         isNonOwnerSession: deps.isNonOwnerSession,
         getSessionProjectId: deps.getSessionProjectId,
-        screenUntrustedContent: deps.screenUntrustedContent,
         exposure: deps.exposure,
         taintLedger: deps.taintLedger,
         declaredSecrets: deps.getExtraSecrets,

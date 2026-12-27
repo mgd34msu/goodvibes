@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   assertLeadsWhereAdded,
@@ -10,6 +10,7 @@ import {
   newFolderBehindLink,
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
+import { withSlashes } from './code-index/file-in-place.ts';
 
 export interface MultiWorkspaceContextLike {
   readonly workspaceRoot: string;
@@ -67,7 +68,7 @@ export type WorkspacePathInspection =
     };
 
 function normalizeComparePath(p: string): string {
-  const norm = p.length > 1 ? p.replace(/[\\/]+$/, '') : p;
+  const norm = p.length > 1 ? withSlashes(p).replace(/\/+$/, '') : p;
   return isCaseInsensitivePlatform() ? foldCase(norm) : norm;
 }
 
@@ -97,8 +98,8 @@ export function escapesWorkspaceRelative(rel: string): boolean {
 }
 
 function isPathAtOrInside(rootPath: string, candidatePath: string): boolean {
-  const normRoot = normalizeComparePath(rootPath).replaceAll('\\', '/');
-  const normCand = normalizeComparePath(candidatePath).replaceAll('\\', '/');
+  const normRoot = normalizeComparePath(rootPath);
+  const normCand = normalizeComparePath(candidatePath);
   if (normCand === normRoot) return true;
   const prefix = normRoot === '/' || normRoot.endsWith('/') ? normRoot : `${normRoot}/`;
   return normCand.startsWith(prefix);
@@ -322,22 +323,12 @@ export function inspectWorkspacePathNoSymlinks(
   }
 
   const absRoot = resolve(workspaceRoot);
-  let canonicalRoot = absRoot;
-  let rootExists = true;
-  try {
-    canonicalRoot = realpathSync(absRoot);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') {
-      rootExists = false;
-    } else {
-      throw err;
-    }
-  }
+  const canonicalRoot = resolvePathThroughSymlinks(absRoot);
+  const rootExists = existsSync(canonicalRoot);
 
-  const normalizedRaw = rawPath.replace(/\\/g, '/');
-  const absRootNorm = absRoot.replace(/\\/g, '/').replace(/\/+$/, '');
-  const canonRootNorm = canonicalRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normalizedRaw = withSlashes(rawPath);
+  const absRootNorm = withSlashes(absRoot).replace(/\/+$/, '');
+  const canonRootNorm = withSlashes(canonicalRoot).replace(/\/+$/, '');
 
   let rawRel: string;
   if (isAbsolute(rawPath)) {
@@ -583,9 +574,9 @@ export function inspectMultiWorkspacePathNoSymlinks(
   // walk non-symlink components inside that root BEFORE assertWithinAnyWorkspace dereferences symlinks
   // so in-workspace symlinks pointing outside report the canonical symlink refusal error.
   if (isAbsolute(rawPath)) {
-    const normalizedRaw = rawPath.replace(/\\/g, '/');
+    const normalizedRaw = withSlashes(rawPath);
     const candidates = allRoots
-      .map((r) => ({ raw: r, abs: resolve(r).replace(/\\/g, '/').replace(/\/+$/, ''), canon: canonicalizeRootBestEffort(r).replace(/\\/g, '/').replace(/\/+$/, '') }))
+      .map((r) => ({ raw: r, abs: withSlashes(resolve(r)).replace(/\/+$/, ''), canon: withSlashes(canonicalizeRootBestEffort(r)).replace(/\/+$/, '') }))
       .sort((a, b) => b.canon.length - a.canon.length);
     for (const cand of candidates) {
       if (

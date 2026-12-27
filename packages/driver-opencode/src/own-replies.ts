@@ -275,7 +275,10 @@ export class OpenCodeOwnReplies {
 
   private tellOf({ info, parts }: OpenCodeMessage): void {
     this.onOwnEvent({ type: 'message.updated', data: { info } });
-    for (const part of parts) this.onOwnEvent({ type: 'message.part.updated', data: { part } });
+    for (const part of parts) {
+      this.input.notePart(this.input.sessionId(), part);
+      this.onOwnEvent({ type: 'message.part.updated', data: { part } });
+    }
   }
 
   /** Hands the reply over to the turn that shows it. */

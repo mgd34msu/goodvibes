@@ -1,53 +1,65 @@
-import { closeSync, constants, futimesSync, linkSync, lstatSync, readlinkSync, readSync, symlinkSync, unlinkSync, type Stats } from 'node:fs';
+import { closeSync, constants, fchmodSync, fstatSync, futimesSync, linkSync, lstatSync, readlinkSync, readSync, symlinkSync, unlinkSync, type Stats } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { openFolder, TO_READ, writeAllSync, type HeldFolder } from './held-folder.ts';
 import { openForOwner, OWNER, withoutHandle } from './rights.ts';
 import { unfinishedName } from './unfinished-files.ts';
 
-const COPIED_AT_ONCE = 1024 * 1024;
+/*
+ * What a command has made is moved to a name that was free a moment ago. Another program can have put something there
+ * meanwhile, and that is never replaced: nothing has changed then, and the answer is false.
+ */
 
-const codeOf = (err: unknown): unknown => (err instanceof Error && 'code' in err ? err.code : undefined);
+const COPIED_AT_ONCE = 1024 * 1024;
+const NEW_FILE = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL;
+
+const codeOf = (err: unknown): string => (err instanceof Error && 'code' in err ? String(err.code) : '');
+
+/** Not every drive gives a file a second name, or as many as one likes. */
+const hasNoSecondName = (err: unknown): boolean => ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EMLINK'].includes(codeOf(err));
 
 /** A socket or pipe is of no use once its command has ended. */
 const isKept = (st: Stats): boolean => st.isFile() || st.isDirectory() || st.isSymbolicLink();
 
+const nameBeside = (name: string, n: number): string => `${name}.from-command${n > 1 ? `-${n}` : ''}`;
+
 export function freeNameBeside(folder: string, name: string): string {
   for (let n = 1; ; n += 1) {
-    const candidate = `${name}.from-command${n > 1 ? `-${n}` : ''}`;
+    const candidate = nameBeside(name, n);
     if (!lstatSync(join(folder, candidate), { throwIfNoEntry: false })) return candidate;
   }
 }
 
-/**
- * Moves one entry of a command to a name that was free a moment ago, whatever rights the command has left on it. Never
- * replaces a file that came up there meanwhile. `from` and `folder` are in opened folders.
- */
-export function moveToFreeName(from: string, folder: string, name: string, st: Stats): void {
+/** For something whose own name is taken: moves it to a free one beside that, and returns that one. `move` is one of those below. */
+export function moveBeside(name: string, move: (as: string) => boolean): string {
+  for (let n = 1; ; n += 1) if (move(nameBeside(name, n))) return nameBeside(name, n);
+}
+
+/** What the person or the model is told then. `path`: the one that is taken. */
+export const savedBeside = (path: string, as: string): string => `${path} already existed, so the new one was saved as ${join(dirname(path), as)}.`;
+
+/** Moves one entry of a command, whatever rights the command has left on it. `from` and `folder` are in opened folders. */
+export function moveToFreeName(from: string, folder: string, name: string, st: Stats): boolean {
   const target = join(folder, name);
-  if (st.isSymbolicLink()) {
-    symlinkSync(readlinkSync(from), target);
-    unlinkSync(from);
-    return;
-  }
   if (!isKept(st)) {
     unlinkSync(from);
-    return;
+    return true;
   }
-  if (st.isFile()) {
+  if (!st.isDirectory()) {
     try {
-      linkSync(from, target);
+      if (st.isSymbolicLink()) symlinkSync(readlinkSync(from), target);
+      else linkSync(from, target);
       unlinkSync(from);
-      return;
+      return true;
     } catch (err) {
-      const code = codeOf(err);
-      if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'EMLINK' && code !== 'EXDEV') throw err;
+      if (codeOf(err) === 'EEXIST') return false;
+      if (st.isSymbolicLink() || (codeOf(err) !== 'EXDEV' && !hasNoSecondName(err))) throw err;
     }
   }
   const source = openFolder(withoutHandle(dirname(from)));
   try {
     const to = openFolder(withoutHandle(folder));
     try {
-      moveBetween(source, basename(from), to, st, name);
+      return moveBetween(source, basename(from), to, st, name);
     } finally {
       to.close();
     }
@@ -64,8 +76,8 @@ function copyBetween(from: HeldFolder, name: string, to: HeldFolder, as: string)
   if (!isKept(st)) return;
   const closed = openForOwner(at, st.isDirectory() ? OWNER : 0o400);
   try {
-    if (st.isDirectory()) copyFolder(from, name, to, as, st);
-    else copyFile(from, name, to, as, st);
+    if (!st.isDirectory()) return copyFile(from, name, to, as, st);
+    copyFolder(from, name, to, as, st);
   } finally {
     if (closed !== undefined) from.chmod(name, closed);
   }
@@ -92,14 +104,36 @@ function copyFolder(from: HeldFolder, name: string, to: HeldFolder, as: string, 
   }
 }
 
+/** Whether a file that was opened when it was made still has this name. */
+function isStillAt(made: number, folder: HeldFolder, name: string): boolean {
+  let fd: number;
+  try {
+    fd = folder.open(name, TO_READ);
+  } catch {
+    return false;
+  }
+  try {
+    const [own, there] = [fstatSync(made), fstatSync(fd)];
+    return own.ino === there.ino && own.dev === there.dev;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** EEXIST also when another program has put something in the place of the copy before it was complete. */
 function copyFile(from: HeldFolder, name: string, to: HeldFolder, as: string, st: Stats): void {
   const fd = from.open(name, TO_READ);
   try {
-    const made = to.open(as, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL);
+    const made = to.open(as, NEW_FILE);
     try {
       const piece = Buffer.allocUnsafe(COPIED_AT_ONCE);
       for (let bytes = readSync(fd, piece); bytes > 0; bytes = readSync(fd, piece)) writeAllSync(made, piece.subarray(0, bytes));
       futimesSync(made, st.atime, st.mtime);
+      if (!isStillAt(made, to, as)) throw Object.assign(new Error(`EEXIST: something else is at "${join(to.path, as)}" by now`), { code: 'EEXIST' });
+      fchmodSync(made, st.mode & 0o7777);
+    } catch (err) {
+      if (isStillAt(made, to, as)) to.remove(as);
+      throw err;
     } finally {
       closeSync(made);
     }
@@ -108,29 +142,57 @@ function copyFile(from: HeldFolder, name: string, to: HeldFolder, as: string, st
   }
 }
 
+/** Gives a file or a folder another name on the same disk. */
+function renameToFree(from: HeldFolder, name: string, to: HeldFolder, as: string, isFolder: boolean): boolean {
+  if (from.renameIfFree(name, as, to)) return true;
+  if (to.has(as)) return false;
+  // The system or the drive can't do that in one step, or not at all.
+  try {
+    if (isFolder) {
+      // This takes the place of an empty folder at most.
+      from.rename(name, as, to);
+      return true;
+    }
+    try {
+      from.alsoAs(name, to, as);
+    } catch (err) {
+      if (!hasNoSecondName(err)) throw err;
+      // Here only a new file never takes the place of another one.
+      copyBetween(from, name, to, as);
+    }
+  } catch (err) {
+    if (['EEXIST', 'ENOTDIR', 'ENOTEMPTY'].includes(codeOf(err))) return false;
+    throw err;
+  }
+  from.remove(name);
+  return true;
+}
+
 /**
- * Moves one entry of a command, whatever rights the command has left on it, into a folder that another command can exchange for a
- * link meanwhile. `as`: its name there.
+ * Moves a file or a folder of a command, whatever rights the command has left on it, into a folder that another command can
+ * exchange for a link meanwhile. `as`: its name there.
  */
-export function moveBetween(from: HeldFolder, name: string, to: HeldFolder, st: Stats, as = name): void {
+export function moveBetween(from: HeldFolder, name: string, to: HeldFolder, st: Stats, as = name): boolean {
+  const isFolder = st.isDirectory();
   // A folder can only be moved to another one by who may write to it.
-  const before = st.isDirectory() ? openForOwner(join(from.path, name), OWNER) : undefined;
+  const before = isFolder ? openForOwner(join(from.path, name), OWNER) : undefined;
   try {
     try {
-      from.rename(name, as, to);
+      return renameToFree(from, name, to, as, isFolder);
     } catch (err) {
       if (codeOf(err) !== 'EXDEV') throw err;
-      // Another disk: the original goes only once the copy stands complete under its name.
-      const part = unfinishedName(as);
-      try {
-        copyBetween(from, name, to, part);
-        to.rename(part, as);
-      } catch (failure) {
-        to.removeNow(part);
-        throw failure;
-      }
-      from.removeNow(name);
     }
+    // Another disk: the original goes only once the copy stands complete under its name.
+    const part = unfinishedName(as);
+    let isMoved = false;
+    try {
+      copyBetween(from, name, to, part);
+      isMoved = renameToFree(to, part, to, as, isFolder);
+    } finally {
+      if (!isMoved) to.removeNow(part);
+    }
+    if (isMoved) from.removeNow(name);
+    return isMoved;
   } finally {
     if (before !== undefined) {
       if (from.has(name)) from.chmod(name, before);

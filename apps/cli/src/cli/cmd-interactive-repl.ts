@@ -58,6 +58,7 @@ import {
   type ParsedCliArgs,
 } from '../cli-args.ts';
 import type { CliMultiHostController, RemovalByHost } from '../cli-hosts.ts';
+import type { Closing } from '../closing.ts';
 import {
   PARAMETERIZED_SLASH_COMMANDS,
   redactCommandLineForHistory,
@@ -103,13 +104,13 @@ import {
   SIGN_IN_ITEM,
 } from '../program-models.ts';
 import { findFilesHere, withMentionedFiles, writeFilesOf, type FilePage } from '../mentioned-files.ts';
-import { sendMessage, stopSending, unansweredMessage, type MessageHooks } from '../send-message.ts';
+import { sendMessage, stopSending, unansweredMessage, wasSentHere, type MessageHooks } from '../send-message.ts';
 import { placeOfSession, type StartedIn } from '../session-folder.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
 import type { TakenBackMessages } from '../taken-back.ts';
 import { otherMessagesText } from '../tree-and-checkpoints.ts';
 import { InlineViewportRenderer, sanitizeTerminalPlainText } from '../tui/accessible.ts';
-import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
+import { plainLines, sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
 import { createPasteBurstGuard, trackPasteFloodGuard } from '../tui/composer.ts';
 import { describeChangesError, listChangedFiles } from '../tui/git-changes.ts';
 import { emitToolResultImages, type InlineImagePayload } from '../tui/inline-images.ts';
@@ -219,6 +220,8 @@ export interface InlineReplSessionInput {
   readonly typedLines?: TypedLines | undefined;
   /** Told what the window can do as long as nobody uses it. */
   readonly onOpen?: ((window: OpenedWindow) => void) | undefined;
+  /** Begins when the chat is closed. */
+  readonly closing: Closing;
 }
 
 export async function runInlineReplSession(input: InlineReplSessionInput): Promise<number> {
@@ -243,6 +246,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     commands,
     slashMap,
     persistedHistory,
+    closing,
   } = input;
   /** Whether what was written last has ended its line. */
   let isAtLineStart = true;
@@ -425,13 +429,17 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const shown = activeClient.getState().approvals.find((a) => a.sessionId === state.activeSessionId);
     return shown?.questions?.length ? shown : undefined;
   };
+  const nextQuestionIndex = (card: ApprovalRecord): number => questionProgress.get(card.id)?.length ?? 0;
   /** The question of a card that is answered next. */
   const nextQuestion = (card: ApprovalRecord | undefined): ApprovalQuestion | undefined =>
-    card?.questions?.[questionProgress.get(card.id)?.length ?? 0];
+    card?.questions?.[nextQuestionIndex(card)];
   // With `--accessible` everything that is typed into the line is shown, so a secret has a hidden field of its own.
   const isLineShown = inlineAccessible && !options.stdin && process.stdin.isTTY;
   const questionHint = (question: ApprovalQuestion | undefined): string =>
     `${question?.secret && isLineShown ? HIDDEN_QUESTION_HINT : QUESTION_HINT} Ctrl+C stops the turn.`;
+  /** Writes a card with the question that is open. The ones before it may have been answered already. */
+  const writeCard = (card: ApprovalRecord): void =>
+    writeInline(renderApprovalCard(card, getEffectiveTheme(), questionHint(nextQuestion(card)), nextQuestionIndex(card)));
   /** The secrets this window says the agent wants, by the id of the request. */
   const requestsShown = new Map<string, string>();
   /** Requests answered here of which the client's state doesn't know yet that they are over. */
@@ -455,16 +463,19 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     }
     const pending = activeClient.getState().approvals.filter((a) => a.sessionId === state.activeSessionId);
     if (pending.length === 0) return;
-    const theme = getEffectiveTheme();
     const now = Date.now();
-    for (const a of pending) {
+    // The first of them is answered first, so it comes last, right above the prompt.
+    for (const a of pending.toReversed()) {
       if (!approvalShownAtById.has(a.id)) {
         approvalShownAtById.set(a.id, now);
       }
-      writeInline(renderApprovalCard(a, theme, questionHint(a.questions?.[0])));
+      writeCard(a);
     }
   };
   let repaintPromptFn: (() => void) | null = null;
+  let inChatSince = performance.now();
+  /** The replies printed as they came, and the messages printed whole. */
+  const printedMessages = new Set<string>();
   /** So many commands are changing which messages the chat shows, and say it themselves. */
   let sayingItself = 0;
   /** What is said about a message that is not in the conversation at once. */
@@ -472,6 +483,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const sessionId = state.activeSessionId;
     const text = typed.trim();
     return {
+      onPaused: () => writeInline('\nThis chat is paused. Your message goes out when you resume the chat in Fleet.\n'),
       onWaiting: () => {
         if (activeClient.getState().connection !== 'connected') writeInline('\nNo connection. Your message goes out once it is back.\n');
       },
@@ -520,6 +532,14 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       return;
     }
+    if (env.event.type === 'purchases.updated') {
+      const { bankAsks } = env.event;
+      // Its own chat says it itself.
+      if (!bankAsks || bankAsks.sessionId === state.activeSessionId) return;
+      writeInline(`\n${sanitizeDisplayText(bankAsks.text)}\n`);
+      repaintPromptFn?.();
+      return;
+    }
     if (env.event.type === 'secret_prompt.requested') {
       const { prompt } = env.event;
       if (prompt.status !== 'pending' || requestsShown.has(prompt.id) || !secretPromptIn([prompt], state.activeSessionId)) return;
@@ -550,7 +570,26 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (!inlineTurnActive) writeInline('\n');
       writeFiles(env.event.attachments);
       if (!inlineTurnActive) repaintPromptFn?.();
+    } else if (env.event.type === 'message.upserted') {
+      const { message } = env.event;
+      // Both times are those of the computer the service is on.
+      const isNew = env.ts - message.createdAt < performance.now() - inChatSince;
+      if (!isNew || message.deliveryState === 'streaming' || message.ownTurn || message.isSummary || printedMessages.has(message.id)) return;
+      if (message.role === 'user' && wasSentHere(activeClient, message)) return;
+      const text = stripDangerousAnsi(shownMessage(message)).trim();
+      if (!text && !message.attachments?.length) return;
+      printedMessages.add(message.id);
+      const begun = mdStream.flush();
+      if (begun) writeInline(begun);
+      if (message.role === 'assistant') {
+        writeInline(`\n${renderMarkdownAnsi(text, theme, undefined, { accessible: inlineAccessible, inlineImages: false })}\n`);
+      } else {
+        writeInline(`\n${message.role === 'user' ? `${ansiWrap(theme.muted, 'You wrote elsewhere:')}\n` : ''}${plainLines(text).join('\n')}\n`);
+      }
+      writeFiles(message.attachments);
+      if (!inlineTurnActive) repaintPromptFn?.();
     } else if (env.event.type === 'turn.started') {
+      printedMessages.add(env.event.assistantMessageId);
       activeTools.clear();
       streamedRawTurn = false;
       inlineTurnActive = true;
@@ -571,6 +610,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     } else if (env.event.type === 'turn.delta') {
       inlineTurnActive = true;
       streamedRawTurn = true;
+      printedMessages.add(env.event.assistantMessageId);
       const rendered = mdStream.push(env.event.delta);
       if (rendered) writeInline(rendered);
     } else if (env.event.type === 'turn.tool_call') {
@@ -616,7 +656,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (!inlineTurnActive) repaintPromptFn?.();
     } else if (env.event.type === 'approval.requested') {
       approvalShownAtById.set(env.event.approval.id, Date.now());
-      writeInline(renderApprovalCard(env.event.approval, theme, questionHint(env.event.approval.questions?.[0])));
+      writeCard(env.event.approval);
       repaintPromptFn?.();
     } else if (env.event.type === 'approval.resolved' && typedSecret?.askedBy === env.event.approval.id) {
       typedSecret.isOver = true;
@@ -760,7 +800,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     /** To be called when a question may have come up or gone. */
     const noteAsked = (): void => {
       const card = openQuestionCard();
-      const id = pluginQuestion()?.promptId ?? (card && `${card.id}:${questionProgress.get(card.id)?.length ?? 0}`);
+      const id = pluginQuestion()?.promptId ?? (card && `${card.id}:${nextQuestionIndex(card)}`);
       if (id !== asked?.id) asked = id === undefined ? undefined : { id, at: Infinity, wasWriting: rl.line !== '' || longLines?.isEmpty === false };
       if (!asked) return;
       if (modalActive) asked.at = Infinity;
@@ -1370,6 +1410,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         activeTools.clear();
         inlineDeltaDedup.reset();
         mdStream.reset();
+        inChatSince = performance.now();
         renderWaitingRequests();
       },
       getTheme: () => getEffectiveTheme(),
@@ -2091,7 +2132,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       const st = activeClient.getState();
       const cur = st.sessions.find((s) => s.id === state.activeSessionId);
-      if (cur?.status === 'running' || cur?.status === 'waiting_approval' || Boolean(cur?.activeTurnId)) {
+      // A reply goes on when its chat is closed
+      if (!closing.hasBegun && (cur?.status === 'running' || cur?.status === 'waiting_approval' || cur?.activeTurnId)) {
         void activeClient.call('turn.cancel', { sessionId: state.activeSessionId }).catch((err: unknown) => {
           writeInlineErr(`\n${failedLine('The reply could not be stopped', err)}`);
           safePrompt();
@@ -2198,9 +2240,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           return;
         }
         if (step.kind === 'next') {
-          const index = questionProgress.get(card.id)?.length ?? 0;
-          const question = card.questions![index]!;
-          writeInline(`\n${formatQuestionLines(card, index).join('\n')}\n${questionHint(question)}\n`);
+          writeInline(`\n${formatQuestionLines(card, nextQuestionIndex(card)).join('\n')}\n${questionHint(nextQuestion(card))}\n`);
         } else {
           try {
             await activeClient.call('approval.resolve', {
@@ -2209,9 +2249,15 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
               ...(step.answers ? { answers: step.answers } : {}),
             });
             approvalShownAtById.delete(card.id);
+            questionProgress.delete(card.id);
             writeInline(step.approved ? '[Answer sent]\n' : '[Question declined]\n');
           } catch (err) {
             writeInlineErr(failedLine("Your answer didn't arrive", err));
+            // The question is still there, and so is what was typed.
+            if (openQuestionCard()?.id === card.id) {
+              correctLine(line);
+              return;
+            }
           }
         }
         safePrompt();
@@ -2250,6 +2296,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       stopFollowingCommits();
       stopNotingFailedModules();
       process.stdin.off('keypress', onKeypress);
+      closing.begin();
       rl.off('SIGINT', onSigint);
       process.off('SIGINT', onSigint);
       process.off('SIGTERM', onSigterm);
@@ -2374,7 +2421,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       lineAsked?.take(undefined);
       // The hidden field of `--accessible` reads by itself.
       if (typedSecret) runningCommand?.abort();
-      if (isTyped) leave();
+      if (isTyped) {
+        leave();
+        closing.begin();
+        void closing.stopped.then(finishLoop);
+      }
       if (pendingAccessibleLineResolver) {
         const resolve = pendingAccessibleLineResolver;
         pendingAccessibleLineResolver = null;

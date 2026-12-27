@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { approvalChoices, isNotReached, isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { addCosts, ApprovalAnswerSchema, firstChars, NOTHING_SHOWN, pluginScreenAfter, PURCHASE_TOOL, saysNoKeyYet, saysNoProvider, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type PluginQuestion, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
+import { addCosts, ApprovalAnswerSchema, firstChars, NOTHING_SHOWN, pluginScreenAfter, PURCHASE_TOOL, saysKeyNotGiven, saysNoKeyYet, saysNoProvider, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type PluginQuestion, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { runningService } from './cli-daemon-bootstrap.ts';
 import {
@@ -482,6 +482,12 @@ export function streamJsonLine(env: EventEnvelope, omitAccumulated: boolean): st
   return `${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ...env, event })}\n`;
 }
 
+/** What became of a chat in which nothing goes on any more. Only a move to another computer closes one. */
+function endOfChat(event: EventEnvelope['event']): string | undefined {
+  if (event.type === 'session.deleted') return 'The chat was deleted';
+  return event.type === 'session.updated' && event.session.status === 'closed' ? 'The chat was moved to another computer' : undefined;
+}
+
 export function classifyTurnFailureStopReason(errorMessage: string): HeadlessStopReason {
   if (saysToolsFailed(errorMessage)) return 'error';
   const lower = errorMessage.toLowerCase();
@@ -497,6 +503,7 @@ export function classifyTurnFailureStopReason(errorMessage: string): HeadlessSto
   }
   if (
     saysNoKeyYet(errorMessage)
+    || saysKeyNotGiven(errorMessage)
     || saysNoProvider(errorMessage)
     || lower.includes(' refused the key')
     || lower.includes(' refused the sign-in')
@@ -692,8 +699,16 @@ export async function executeHeadlessRun(
     let sendResolved = false;
     let targetTurnId: string | undefined;
     let queuedMessageId: string | undefined;
-    /** What the reply said before the user paused it elsewhere. */
-    let beforePause = '';
+    /** What the reply said each time before the user paused it elsewhere. */
+    const beforePause: string[] = [];
+    /** The turn that a pause cut off, until another one goes on with it. */
+    let pausedTurnId: string | undefined;
+    /** What has come of the turn that runs. */
+    let written = '';
+    /** The next text goes on after one that was cut off, so it does not follow it on the same line. */
+    let isAfterCut = false;
+    /** The whole reply, with this as its last part. */
+    const wholeReply = (last: string): string => [...beforePause, last].filter(Boolean).join('\n\n');
     let modelTurnsObserved = 0;
     const activeToolWave = new Set<string>();
     const settledToolCalls = new Set<string>();
@@ -763,11 +778,14 @@ export async function executeHeadlessRun(
     }
     const preloadedDecisions = new Map<string, StdinDecision>();
     const wildcardDecisions: StdinDecision[] = [];
-    const trackedChildSessions = new Set<string>();
+    /** The agents of the chat, with their names. */
+    const trackedChildSessions = new Map<string, string>();
     const runningChildSessions = new Set<string>();
     const bufferedChildEnvelopes: EventEnvelope[] = [];
-    const childFailures: string[] = [];
+    /** The agents that did not finish, with what became of each. */
+    const unfinishedChildren = new Map<string, { readonly what: string; readonly isFailed: boolean }>();
     let pendingParentCompletion: { readonly finalContent: string } | null = null;
+    const replySoFar = (): string => pendingParentCompletion?.finalContent ?? wholeReply(written);
     const isTargetTurnActive = (): boolean =>
       sendResolved && (!queuedMessageId || targetTurnId !== undefined);
 
@@ -804,12 +822,14 @@ export async function executeHeadlessRun(
       scope: 'once' | 'session' | 'workspace',
       reason?: string,
       answers?: readonly ApprovalAnswer[],
+      inAdvance = false,
     ): void => {
       pendingApprovalIds.delete(approvalId);
       void client.call('approval.resolve', {
         approvalId,
         approved,
         scope,
+        inAdvance,
         ...(reason ? { reason } : {}),
         ...(answers ? { answers } : {}),
       }).catch((err: unknown) => {
@@ -845,6 +865,7 @@ export async function executeHeadlessRun(
         approved: allow,
         // The first choice is once wherever once works.
         scope: approvalChoices(approval)[0] ?? 'once',
+        inAdvance: true,
         reason: unanswerable
           ? 'A question needs an answer'
           : allow
@@ -1085,12 +1106,14 @@ export async function executeHeadlessRun(
       }
     };
 
-    const emitCancelled = (content = ''): void => {
-      emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content });
-      if (parsed.output === 'text') errOut(`${emittedTextDelta ? '\n' : ''}Stopped before the end.\n`);
+    const emitCancelled = (content: string, why = 'Stopped before the end.'): void => {
+      emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content, error: why });
+      if (parsed.output === 'text') errOut(`${emittedTextDelta ? '\n' : ''}${stripAllAnsi(why)}\n`);
     };
+    const endCancelled = (content: string, why?: string): void =>
+      finishAfterCancellingChildren(exitCodeForStopReason('cancelled'), () => emitCancelled(content, why));
 
-    const onSignal = (): void => cancelAndFinish('cancelled', emitCancelled, true);
+    const onSignal = (): void => cancelAndFinish('cancelled', () => emitCancelled(replySoFar()), true);
 
     for (const signal of endSignals()) process.on(signal, onSignal);
 
@@ -1135,20 +1158,36 @@ export async function executeHeadlessRun(
           targetTurnId = env.event.turnId;
           promoteIntakeRecord({ queued: false, messageId: queuedMessageId, turnId: env.event.turnId });
         } else if (env.event.type === 'queue.deleted' && env.event.itemId === queuedMessageId) {
-          emitCancelled();
-          finish(exitCodeForStopReason('cancelled'));
+          endCancelled('', 'The message was deleted while it waited, so the agent never got it.');
+        } else {
+          const end = endOfChat(env.event);
+          if (end) endCancelled('', `${end} before the message had its turn.`);
         }
         return;
       }
 
+      // After a pause, or for a message sent from elsewhere, the reply goes on in another turn.
+      if (env.event.type === 'turn.started' && !targetTurnId) {
+        targetTurnId = env.event.turnId;
+        pausedTurnId = undefined;
+      }
       const evTurnId = extractEventTurnId(env.event);
       if (targetTurnId && evTurnId && evTurnId !== targetTurnId) return;
 
+      if (env.event.type === 'turn.delta') written += env.event.delta;
       if (parsed.output === 'stream-json') {
         out(streamJsonLine(env, Boolean(parsed.omitAccumulated)));
       } else if (parsed.output === 'text' && env.event.type === 'turn.delta') {
+        if (isAfterCut && emittedTextDelta) out('\n\n');
+        isAfterCut = false;
         emittedTextDelta = true;
         out(ttyAnsiStripper ? ttyAnsiStripper.feed(env.event.delta) : env.event.delta);
+      }
+
+      const end = endOfChat(env.event);
+      if (end) {
+        endCancelled(replySoFar(), `${end} before the answer was done.`);
+        return;
       }
 
       if (env.event.type === 'turn.usage') {
@@ -1231,7 +1270,7 @@ export async function executeHeadlessRun(
           }
           const wildcard = wildcardDecisions.shift();
           if (wildcard) {
-            resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason, wildcard.answers);
+            resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason, wildcard.answers, true);
             return;
           }
           if (env.event.approval.toolName === PURCHASE_TOOL) purchaseApprovalIds.add(approvalId);
@@ -1244,7 +1283,7 @@ export async function executeHeadlessRun(
         }
         answerByFlag(env.event.approval);
       } else if (env.event.type === 'turn.completed') {
-        const finalContent = beforePause + (env.event.content ?? '');
+        const finalContent = wholeReply(env.event.content ?? '');
         const failEarly = (stopReason: HeadlessStopReason, msg: string, content?: string): void => {
           finishAfterCancellingChildren(exitCodeForStopReason(stopReason), () => {
             if (parsed.output === 'json' || parsed.output === 'stream-json') {
@@ -1265,28 +1304,6 @@ export async function executeHeadlessRun(
             return;
           }
         }
-        const settleParentCompletion = (content: string): void => {
-          if (childFailures.length > 0) {
-            const childErr = `${childFailures.length === 1 ? 'An agent of this chat' : `${childFailures.length} agents of this chat`} failed: ${childFailures.join('; ')}`;
-            if (parsed.output === 'json' || parsed.output === 'stream-json') {
-              emitFinalFrame({ ok: false, stopReason: 'error', sessionId, content, error: childErr });
-            } else {
-              if (!emittedTextDelta && content) out(`${stdoutIsTty ? stripAllAnsi(content) : content}\n`);
-              errOut(`Error: ${stripAllAnsi(childErr)}\n`);
-            }
-            finish(1);
-            return;
-          }
-          if (parsed.output === 'json' || parsed.output === 'stream-json') {
-            emitFinalFrame({ ok: true, stopReason: 'completed', sessionId, content });
-          } else if (parsed.output === 'text') {
-            if (!emittedTextDelta && content) {
-              out(stdoutIsTty ? stripAllAnsi(content) : content);
-            }
-            out('\n');
-          }
-          finish(0);
-        };
         if (runningChildSessions.size > 0) {
           // Reconcile running children against live state and handle any pending child approvals
           // so we never hang indefinitely on a child already in `waiting_approval` or already settled.
@@ -1315,17 +1332,19 @@ export async function executeHeadlessRun(
             return;
           }
         }
-        settleParentCompletion(finalContent);
+        endWithReply(finalContent);
       } else if (env.event.type === 'turn.cancelled' && (env.event.isSteered || env.event.isPaused)) {
         // Stopped for an instruction sent from elsewhere, or paused there, it goes on in the next turn.
-        if (env.event.isPaused && env.event.partialContent) {
-          beforePause += `${env.event.partialContent}\n\n`;
-          if (parsed.output === 'text' && emittedTextDelta) out('\n\n');
+        if (env.event.isPaused) {
+          beforePause.push(env.event.partialContent);
+          pausedTurnId = env.event.turnId;
         }
+        written = '';
+        isAfterCut = true;
         targetTurnId = queuedMessageId = undefined;
       } else if (env.event.type === 'turn.cancelled') {
-        const partialContent = env.event.partialContent;
-        finishAfterCancellingChildren(exitCodeForStopReason('cancelled'), () => emitCancelled(partialContent));
+        // One that is stopped while it is paused has been written down already.
+        endCancelled(wholeReply(env.event.turnId === pausedTurnId ? '' : env.event.partialContent));
       } else if (env.event.type === 'turn.failed') {
         const turnError = env.event.error;
         const stopReason = classifyTurnFailureStopReason(turnError);
@@ -1358,7 +1377,7 @@ export async function executeHeadlessRun(
         }
         const wildcard = wildcardDecisions.shift();
         if (wildcard) {
-          resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason, wildcard.answers);
+          resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason, wildcard.answers, true);
           return;
         }
         if (env.event.approval.toolName === PURCHASE_TOOL) purchaseApprovalIds.add(approvalId);
@@ -1372,19 +1391,20 @@ export async function executeHeadlessRun(
       answerByFlag(env.event.approval);
     };
 
-    const maybeFinishAfterChildSettled = (): void => {
-      if (!pendingParentCompletion || runningChildSessions.size > 0 || settled || cancelling) return;
-      const content = pendingParentCompletion.finalContent;
-      pendingParentCompletion = null;
-      if (childFailures.length > 0) {
-        const childErr = `${childFailures.length === 1 ? 'An agent of this chat' : `${childFailures.length} agents of this chat`} failed: ${childFailures.join('; ')}`;
+    /** The reply is written and no agent works any more. */
+    const endWithReply = (content: string): void => {
+      const unfinished = [...unfinishedChildren.values()];
+      if (unfinished.length > 0) {
+        const hasFailed = unfinished.some(({ isFailed }) => isFailed);
+        const stopReason = hasFailed ? 'error' : 'cancelled';
+        const why = `${unfinished.length === 1 ? 'An agent' : `${unfinished.length} agents`} of this chat did not finish: ${unfinished.map(({ what }) => what).join('; ')}`;
         if (parsed.output === 'json' || parsed.output === 'stream-json') {
-          emitFinalFrame({ ok: false, stopReason: 'error', sessionId, content, error: childErr });
+          emitFinalFrame({ ok: false, stopReason, ...(hasFailed ? {} : { cancelled: true }), sessionId, content, error: why });
         } else {
           if (!emittedTextDelta && content) out(`${stdoutIsTty ? stripAllAnsi(content) : content}\n`);
-          errOut(`Error: ${stripAllAnsi(childErr)}\n`);
+          errOut(`${emittedTextDelta ? '\n' : ''}${hasFailed ? 'Error: ' : ''}${stripAllAnsi(why)}\n`);
         }
-        finish(1);
+        finish(exitCodeForStopReason(stopReason));
         return;
       }
       if (parsed.output === 'json' || parsed.output === 'stream-json') {
@@ -1398,6 +1418,16 @@ export async function executeHeadlessRun(
       finish(0);
     };
 
+    /** An agent has ended its reply. `what` says why it did not finish it. */
+    const childEnded = (childId: string, what?: string, isFailed = false): void => {
+      runningChildSessions.delete(childId);
+      if (what) unfinishedChildren.set(childId, { what: `"${trackedChildSessions.get(childId) ?? childId}" ${what}`, isFailed });
+      if (!pendingParentCompletion || runningChildSessions.size > 0 || settled || cancelling) return;
+      const content = pendingParentCompletion.finalContent;
+      pendingParentCompletion = null;
+      endWithReply(content);
+    };
+
     const processChildEnvelope = (env: EventEnvelope): void => {
       if (settled || cancelling || !isTargetTurnActive()) return;
       if (
@@ -1405,7 +1435,7 @@ export async function executeHeadlessRun(
         && env.event.session.parentSessionId
         && (env.event.session.parentSessionId === sessionId || trackedChildSessions.has(env.event.session.parentSessionId))
       ) {
-        trackedChildSessions.add(env.event.session.id);
+        trackedChildSessions.set(env.event.session.id, env.event.session.title);
         return;
       }
       if (!env.sessionId || !trackedChildSessions.has(env.sessionId)) return;
@@ -1425,18 +1455,18 @@ export async function executeHeadlessRun(
         }
       } else if (env.event.type === 'turn.started') {
         runningChildSessions.add(env.sessionId);
+        // Whatever became of it before, it works again.
+        unfinishedChildren.delete(env.sessionId);
       } else if (env.event.type === 'turn.completed') {
-        runningChildSessions.delete(env.sessionId);
-        maybeFinishAfterChildSettled();
+        childEnded(env.sessionId);
       } else if (env.event.type === 'turn.cancelled') {
-        if (env.event.isSteered || env.event.isPaused) return;
-        runningChildSessions.delete(env.sessionId);
-        childFailures.push(`${env.sessionId}: cancelled`);
-        maybeFinishAfterChildSettled();
+        if (!env.event.isSteered && !env.event.isPaused) childEnded(env.sessionId, 'was stopped');
       } else if (env.event.type === 'turn.failed') {
-        runningChildSessions.delete(env.sessionId);
-        childFailures.push(`${env.sessionId}: ${env.event.error}`);
-        maybeFinishAfterChildSettled();
+        childEnded(env.sessionId, `failed: ${env.event.error}`, true);
+      } else if (env.event.type === 'session.deleted') {
+        if (runningChildSessions.has(env.sessionId)) childEnded(env.sessionId, 'was deleted');
+      } else if (env.event.type === 'session.updated') {
+        trackedChildSessions.set(env.sessionId, env.event.session.title);
       }
     };
 

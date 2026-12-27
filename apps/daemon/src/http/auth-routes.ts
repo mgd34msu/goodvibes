@@ -219,7 +219,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
   };
 
   const handleLogout: AuthRouteHandlers['handleLogout'] = (req, helpers) => {
-    const { isHttpsRequest, withCors, isAllowedForRequest } = helpers;
+    const { isCookieForHttps, withCors, isAllowedForRequest } = helpers;
     const authRes = auth.resolveRequestAuth(req);
     const cookieName = signInCookieName(req.headers);
     const cookieId = auth.readCookieValue(req, cookieName);
@@ -240,7 +240,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
       if (rawToken) live.remoteAccessService?.signOutDevice(rawToken);
     }
     // Where nothing was left to end, the sign-out is done all the same.
-    const secureAttr = isHttpsRequest ? '; Secure' : '';
+    const secureAttr = isCookieForHttps ? '; Secure' : '';
     return withCors(
       Response.json(
         { ok: true },
@@ -257,7 +257,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
   };
 
   const handleLocalSession: AuthRouteHandlers['handleLocalSession'] = async (req, httpCtx, helpers) => {
-    const { isHttpsRequest, withCors } = helpers;
+    const { isCookieForHttps, withCors } = helpers;
     const isRelayed = requestRelayedStorage.getStore() === true || hasRelayedHeader(req.headers);
     const hostHeader = req.headers.get('host');
     const localReqOrigin = req.headers.get('origin');
@@ -322,7 +322,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
       expiresAt: nowMs + auth.BROWSER_SESSION_TTL_MS,
       before: auth.replacedBrowserSession(req),
     });
-    const secureAttr = isHttpsRequest ? '; Secure' : '';
+    const secureAttr = isCookieForHttps ? '; Secure' : '';
     return withCors(
       Response.json(
         { ok: true, principalKind: 'owner', expiresAt: nowMs + auth.BROWSER_SESSION_TTL_MS },
@@ -339,7 +339,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
   };
 
   const handleBrowserSession: AuthRouteHandlers['handleBrowserSession'] = async (req, httpCtx, helpers) => {
-    const { url, allowedCorsOrigin, isHttpsRequest, withCors, isAllowedForRequest, classifyRequestTransport, evaluateHttpRouteStepUp } = helpers;
+    const { url, allowedCorsOrigin, isCookieForHttps, withCors, isAllowedForRequest, classifyRequestTransport, evaluateHttpRouteStepUp } = helpers;
     const syncAuthRes = auth.resolveRequestAuth(req);
     const needsAsyncCfAuth = !syncAuthRes && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
     const authRes = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : syncAuthRes;
@@ -423,7 +423,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
       expiresAt: cookieExpiresAt,
       before: auth.replacedBrowserSession(req),
     });
-    const secureAttr = isHttpsRequest ? '; Secure' : '';
+    const secureAttr = isCookieForHttps ? '; Secure' : '';
     return withCors(
       Response.json(
         { ok: true, principalKind: principal.kind, expiresAt: cookieExpiresAt },

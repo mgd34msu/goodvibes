@@ -1,0 +1,58 @@
+import { expect, test } from 'bun:test';
+import { EventSink, SessionEngine } from './index.ts';
+
+type Answer = NonNullable<Parameters<SessionEngine['resolveApproval']>[2]>;
+
+/** A lock opens on `confirmedByUser`, so whatever else lets a call run must not pass for the user. */
+test('only the user who approved exactly this call has confirmed it', async () => {
+  const sink = new EventSink(':memory:');
+  const engine = new SessionEngine(sink);
+  try {
+    const { id: projectId } = engine.upsertProject({ name: 'home', path: '/home/project' });
+    const { id: sessionId } = engine.createSession({ projectId, title: 'Home' });
+    let answer: Answer | undefined;
+    let cards = 0;
+    sink.subscribe(({ event }) => {
+      if (event.type !== 'approval.requested') return;
+      cards += 1;
+      engine.resolveApproval(event.approval.id, answer !== undefined, answer);
+    });
+    const call = async (rawInput: Readonly<Record<string, unknown>>, given?: Answer) => {
+      answer = given;
+      const before = cards;
+      const { allowed, confirmedByUser } = await engine.gateToolAction({
+        sessionId, turnId: 't', callId: crypto.randomUUID(), workspaceRoot: '/home/project', toolName: 'ha_call_service', riskClass: 'admin', summary: 'unlock', rawInput,
+      });
+      return { cards: cards - before, allowed, confirmedByUser };
+    };
+    const front = { domain: 'lock', service: 'unlock', data: { entity_id: 'lock.front_door' } };
+    const back = { ...front, data: { entity_id: 'lock.back_door' } };
+    const say = (text: string) => ({ domain: 'conversation', service: 'process', data: { text } });
+
+    engine.setPermissionMode('ask', 'low');
+    expect(await call(front, { scope: 'once' })).toEqual({ cards: 1, allowed: true, confirmedByUser: true });
+    expect(await call(front)).toEqual({ cards: 1, allowed: false, confirmedByUser: undefined });
+    expect(await call(front, { scope: 'once', inAdvance: true })).toEqual({ cards: 1, allowed: true, confirmedByUser: undefined });
+
+    // A longer answer holds for the same call, not for another lock or another sentence.
+    expect(await call(front, { scope: 'session' })).toEqual({ cards: 1, allowed: true, confirmedByUser: true });
+    expect(await call(front)).toEqual({ cards: 0, allowed: true, confirmedByUser: true });
+    expect(await call(back)).toEqual({ cards: 1, allowed: false, confirmedByUser: undefined });
+    expect(await call(say('turn on the light'), { scope: 'session' })).toEqual({ cards: 1, allowed: true, confirmedByUser: true });
+    expect(await call(say('unlock the door'))).toEqual({ cards: 0, allowed: true, confirmedByUser: undefined });
+
+    engine.setPermissionMode('just-vibes', 'max');
+    expect(await call(back)).toEqual({ cards: 0, allowed: true, confirmedByUser: undefined });
+    engine.setPermissionMode('ask', 'low');
+    engine.policy.remember({ scope: 'session', sessionId, toolName: 'ha_call_service', action: 'allow' });
+    expect(await call(back)).toEqual({ cards: 0, allowed: true, confirmedByUser: undefined });
+
+    // The card names the light, a hook has turned it into the lock.
+    engine.setLifecycleHooks({ onPreTool: () => ({ allow: true, decision: 'ask', updatedInput: back }) });
+    engine.policy.revokeRule(engine.policy.listRules().find((rule) => rule.matchKey === undefined)!.id!);
+    expect(await call({ domain: 'light', service: 'turn_on' }, { scope: 'once' })).toEqual({ cards: 1, allowed: true, confirmedByUser: undefined });
+  } finally {
+    engine.dispose();
+    sink.close();
+  }
+});

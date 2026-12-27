@@ -341,6 +341,8 @@ export type PluginRuntimeUiPromptRequest = Omit<PluginQuestion, 'promptId'>;
 /** What takes the place of the service's own files, requests, programs and storage of a plugin. */
 type PluginHostStandIns = Pick<BridgedPluginHostCallbacks, Extract<keyof BridgedPluginHostCallbacks, `host${string}`>>;
 
+type NeverRunAnswer = { readonly blocked: boolean; readonly reason?: string | undefined } | string | undefined;
+
 export interface PluginRuntimeHostCallbacks extends BundleActivationCallbacks, PluginHostStandIns {
   readonly registerTool?: ((tool: PluginRuntimeToolRegistration) => void) | undefined;
   readonly unregisterTool?: ((name: string, pluginId: string) => void) | undefined;
@@ -370,7 +372,8 @@ export interface PluginRuntimeHostCallbacks extends BundleActivationCallbacks, P
   /** Told of every hook that runs a command or a plugin's own code, so that the user sees it run and can end it. */
   readonly onHookRun?: HookRunWatcher | undefined;
   readonly runHookCommand?: ((request: PluginHookCommandRequest) => Promise<PluginHookCommandResult> | PluginHookCommandResult) | undefined;
-  readonly checkNeverRun?: ((command: string, cwd?: string) => { readonly blocked: boolean; readonly reason?: string | undefined } | string | undefined) | undefined;
+  /** `stop` ends a check that takes long, and then the command isn't run. */
+  readonly checkNeverRun?: ((command: string, cwd?: string, stop?: AbortSignal) => NeverRunAnswer | Promise<NeverRunAnswer>) | undefined;
   readonly log?: ((pluginId: string, level: string, message: string) => void) | undefined;
   /** The folders attached to a session besides its own. */
   readonly attachedFoldersOf?: ((sessionId: string) => readonly string[]) | undefined;

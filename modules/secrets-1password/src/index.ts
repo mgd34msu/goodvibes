@@ -1,7 +1,7 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, whyNotSent, type GoodVibesModule } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   assertSafeServiceBaseUrlResolved,
@@ -66,7 +66,7 @@ const REFERENCE_SHAPE = 'A 1Password reference looks like op://vault/item/field.
 const namesIn = (ref: string): readonly string[] => ref.slice('op://'.length).replace(/\?.*$/s, '').split('/').map((name) => name.trim());
 
 const needsItsId = (name: string): string =>
-  `"${redactLocalText(name)}" can't be part of a 1Password reference: only the letters A to Z, digits, spaces and - _ . can. Put its ID there instead.`;
+  `"${name}" can't be part of a 1Password reference: only the letters A to Z, digits, spaces and - _ . can. Put its ID there instead.`;
 
 export function validateOpSecretRef(raw: string): string {
   const ref = raw.trim();
@@ -87,7 +87,8 @@ export function validateOpSecretRef(raw: string): string {
 /** Why the program of 1Password failed, in its own words. */
 function said({ exitCode, stdout, stderr, timedOut }: OpAnswer, secrets: readonly string[]): string {
   if (timedOut) return '1Password did not answer for two minutes. Unlock it if it is locked, and try again.';
-  const words = redactLocalText(stderr || stdout, secrets).trim();
+  // Its lines begin as in a log, with the kind and the time.
+  const words = redactKnownValues((stderr || stdout).replace(/^\[ERROR\] [\d/]+ [\d:]+ /gm, ''), secrets).trim();
   return words ? `1Password says: ${words}` : `The program of 1Password ended with ${exitCode} and said nothing.`;
 }
 
@@ -261,8 +262,8 @@ export class OnePasswordService {
       const v = (r['vault'] ?? {}) as Record<string, unknown>;
       return {
         id: String(r['id'] ?? ''),
-        title: redactLocalText(String(r['title'] ?? ''), secrets),
-        vault: redactLocalText(String(v['name'] ?? v['id'] ?? ''), secrets),
+        title: redactKnownValues(String(r['title'] ?? ''), secrets),
+        vault: redactKnownValues(String(v['name'] ?? v['id'] ?? ''), secrets),
         category: String(r['category'] ?? ''),
       };
     });

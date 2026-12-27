@@ -353,7 +353,9 @@ export function handleCompactionModalKey(
       })
       .catch((err) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        actions.setTransientStatus(whyNotDone('The messages could not be brought back', err));
+        // The reason is too long for the line below the chat.
+        showNote(tui, stripAllAnsi(whyNotDone('The messages could not be brought back', err)), true, undefined, targetSid);
+        actions.setTransientStatus('The messages could not be brought back');
       })
       .finally(() => {
         setModalInFlight(wm, opKey, false);

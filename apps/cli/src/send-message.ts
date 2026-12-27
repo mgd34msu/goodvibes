@@ -43,6 +43,8 @@ export interface MessageHooks {
   /** It goes out once this has ended. What is noted here is there also when the app ends before the answer. */
   readonly onBegun?: ((message: UnansweredMessage) => Promise<void>) | undefined;
   readonly onSent?: ((messageId: string) => void) | undefined;
+  /** It is there and waits until the chat is resumed. */
+  readonly onPaused?: (() => void) | undefined;
   /** The message waits for a connection. What is entered after it does not. */
   readonly onWaiting?: (() => void) | undefined;
   /** How far the files are that are too large for the message and go before it. Undefined once they are there. */
@@ -67,6 +69,9 @@ interface Outbox {
   unanswered: readonly UnansweredMessage[];
   /** Ids of messages that were sent and have not shown up here yet. */
   notShown: readonly string[];
+  /** Texts whose sending has not been answered yet. */
+  onTheWay: readonly string[];
+  readonly sentIds: Set<string>;
   last: Promise<unknown>;
 }
 
@@ -85,9 +90,17 @@ function outboxesOf(client: Sender): Outboxes {
 
 function outboxOf(client: Sender, sessionId: string): Outbox {
   const { bySession } = outboxesOf(client);
-  const outbox = bySession.get(sessionId) ?? { unanswered: [], notShown: [], last: Promise.resolve() };
+  const outbox = bySession.get(sessionId) ?? { unanswered: [], notShown: [], onTheWay: [], sentIds: new Set<string>(), last: Promise.resolve() };
   bySession.set(sessionId, outbox);
   return outbox;
+}
+
+/** Whether a message of the person was sent by this app. It can be in the conversation before its sending is answered. */
+export function wasSentHere(client: Sender, { id, sessionId, content }: { readonly id: string; readonly sessionId: string; readonly content: string }): boolean {
+  const outbox = outboxesOf(client).bySession.get(sessionId);
+  if (!outbox) return false;
+  const text = sentParts(content).text.trim();
+  return outbox.sentIds.has(id) || outbox.onTheWay.includes(text) || outbox.unanswered.some((message) => message.text === text);
 }
 
 /** What the person has sent in a conversation, with what waits in its queue, or undefined when it isn't loaded. */
@@ -144,7 +157,10 @@ async function sendFiles(
   onFiles: MessageHooks['onFiles'],
 ): Promise<readonly AttachmentRecord[]> {
   const inMessage: FileToSend[] = [];
-  for (const file of attachments) if (!file.read && standsInMessage(file.sizeBytes, inMessage)) inMessage.push(file);
+  for (const file of attachments) {
+    // One of a message that is sent again can be with the service already.
+    if (file.storedAs !== undefined || (!file.read && standsInMessage(file.sizeBytes, inMessage))) inMessage.push(file);
+  }
   const large = attachments.filter((file) => !inMessage.includes(file));
   if (large.length === 0) return attachments;
   const { sendLargeFile } = await import('@goodvibes/client-runtime/large-files');
@@ -176,7 +192,7 @@ async function send(
   withFiles: OutgoingMessage,
   outbox: Outbox,
   { onFiles, onBegun }: Partial<MessageHooks> = {},
-): Promise<string> {
+): Promise<{ readonly messageId: string; readonly paused?: boolean | undefined }> {
   const { sessionId } = withFiles;
   const { attachments, inPlaceOf, ...withoutFiles } = withFiles;
   const message = attachments?.length ? { ...withoutFiles, attachments: await sendFiles(client, withFiles, onFiles) } : withoutFiles;
@@ -192,25 +208,32 @@ async function send(
     before: there && [...there.filter(({ content }) => sentParts(content).text === text).map(({ id }) => id), ...outbox.notShown],
   };
   await onBegun?.(sent);
+  outbox.onTheWay = [...outbox.onTheWay, text];
   try {
     const [call, params] = inPlaceOf
       ? ['turn.resend', { ...message, messageId: inPlaceOf.messageId, restoreWorkspace: inPlaceOf.restoreWorkspace }] as const
       : [method, message] as const;
-    const { messageId, restored } = await client.call<{ readonly messageId: string; readonly restored?: RestoreAnswer }>(call, params, {
+    const answer = await client.call<{ readonly messageId: string; readonly paused?: boolean; readonly restored?: RestoreAnswer }>(call, params, {
       idempotencyKey: sent.key,
       signal: outboxesOf(client).giveUp.signal,
     });
-    if (restored) inPlaceOf?.onRestored(restored);
-    outbox.notShown = [...outbox.notShown, messageId];
-    return messageId;
+    if (answer.restored) inPlaceOf?.onRestored(answer.restored);
+    outbox.notShown = [...outbox.notShown, answer.messageId];
+    outbox.sentIds.add(answer.messageId);
+    return answer;
   } catch (err) {
     // An error of the service itself always has a code
     if (!(err instanceof GoodVibesRpcError) || err.code === undefined) {
       const arrived = arrivedAs(client, sessionId, sent);
-      if (arrived !== undefined) return arrived;
+      if (arrived !== undefined) {
+        outbox.sentIds.add(arrived);
+        return { messageId: arrived };
+      }
       outbox.unanswered = [...outbox.unanswered, sent];
     }
     throw err;
+  } finally {
+    outbox.onTheWay = outbox.onTheWay.toSpliced(outbox.onTheWay.indexOf(text), 1);
   }
 }
 
@@ -234,8 +257,9 @@ export async function sendMessage(
   hooks?.onQueued?.();
   const sending = outbox.last.then(async () => {
     if (hooks?.isTakenBack?.()) return false;
-    const messageId = await send(client, method, message, outbox, hooks);
+    const { messageId, paused } = await send(client, method, message, outbox, hooks);
     hooks?.onSent?.(messageId);
+    if (paused) hooks?.onPaused?.();
     return true;
   });
   const ended = hooks ? sending.catch((err: unknown) => {

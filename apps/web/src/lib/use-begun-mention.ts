@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
-import { begunMention, completeMention, mentionOf } from '@goodvibes/client-runtime';
+import { begunMention, completeMention, mentionOf } from '@goodvibes/contracts/mentions';
 
 interface BegunMention {
   /** For the message box. */

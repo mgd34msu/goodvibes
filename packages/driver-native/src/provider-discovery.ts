@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readableErrorBody, refusal, type KeyPlace, type ProviderSetting } from '@goodvibes/contracts';
+import { keyNotGiven, readableErrorBody, refusal, type KeyHold, type KeyPlace, type OutsideKey, type ProviderSetting } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   assertSafeServiceBaseUrl,
@@ -112,6 +112,8 @@ export interface ProviderDiscoveryContext {
   readonly resolveEndpoint?: ((model: string) => NativeProviderEndpoint | undefined) | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+  /** What is known of a key that another password manager keeps. A list doesn't wait for that one. */
+  readonly outsideKey?: ((name: string) => OutsideKey | undefined) | undefined;
   readonly fetchImpl?: FetchLike | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vertexAuth: GoogleVertexAuthManager;
@@ -123,6 +125,8 @@ export interface ProviderDiscoveryContext {
   readonly onAbout?: ((models: ReadonlyArray<readonly [model: string, about: ListedAbout]>) => void) | undefined;
   /** At which addresses of its server a model answers, as that list said. */
   readonly endpointsOf?: ((model: string) => readonly string[] | undefined) | undefined;
+  /** Ends the reading of a list. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 /** GitHub Copilot has models of several makers, each in the format of its maker. Its list names where they answer. */
@@ -136,6 +140,18 @@ function subscriptionWindow(entry: Record<string, unknown>): number | undefined 
   const limits = asRecord(asRecord(entry['capabilities'])?.['limits']);
   return [entry['context_window'], limits?.['max_prompt_tokens'], limits?.['max_context_window_tokens']]
     .find((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+}
+
+/** For when none of these gave a key: throws why, if another password manager keeps one of them. */
+export function assertNotKept(
+  { outsideKey }: Pick<ProviderDiscoveryContext, 'outsideKey'>,
+  names: readonly (string | undefined)[],
+  inWords: (by: string, problem: string) => string = (_, problem) => problem,
+): void {
+  for (const name of names) {
+    const kept = name === undefined ? undefined : outsideKey?.(name);
+    if (kept && kept.value === undefined) throw new Error(inWords(kept.by, kept.problem ?? `${kept.by} did not answer.`));
+  }
 }
 
 /** The key of a connection: the one that was typed in, or else the one its file entry names. */
@@ -154,10 +170,12 @@ async function discoverConnectionModels(
   spec: BuiltinProviderSpec,
   env: Readonly<Record<string, string | undefined>>,
 ): Promise<string[]> {
+  const key = await connectionKey(spec, env, ctx);
+  if (!key) assertNotKept(ctx, [spec.keySecret, spec.apiKeyEnv]);
   try {
     const listed = await readConnectionModels(
-      { address: spec.defaultBaseUrl, format: spec.protocol, key: await connectionKey(spec, env, ctx) },
-      { fetchImpl: ctx.fetchImpl, dnsLookupFn: ctx.dnsLookupFn },
+      { address: spec.defaultBaseUrl, format: spec.protocol, key },
+      { fetchImpl: ctx.fetchImpl, dnsLookupFn: ctx.dnsLookupFn, signal: ctx.signal },
     );
     const models = listed.map((model) => ({ ...model, id: `${spec.id}/${model.id}` }));
     ctx.onContextWindows?.(models.flatMap(({ id, window }) => (window === undefined ? [] : [[id, window] as const])));
@@ -219,6 +237,10 @@ export async function discoverProviderModelsLive(
       (await lookupCredentialAsync(spec.apiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver))
       ?? (await lookupCredentialAsync(spec.altApiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver));
     const settings = await readSettingsAsync(spec, env, ctx);
+    // Amazon's other keys and the sign-in at Google on this computer do without it.
+    if (!apiKey && spec.id !== 'amazon-bedrock' && !(spec.id === 'anthropic-vertex' && hasGoogleSignIn(env))) {
+      assertNotKept(ctx, [spec.apiKeyEnv, spec.altApiKeyEnv]);
+    }
     // Its keys and list are those of the AWS account, not of the address that the models are used at.
     if (spec.id === 'amazon-bedrock') {
       const region = settingOf(settings, BEDROCK_REGION) ?? '';
@@ -226,7 +248,10 @@ export async function discoverProviderModelsLive(
       const accessKeyId = await lookupCredentialAsync('AWS_ACCESS_KEY_ID', env, ctx.secretResolverAsync, ctx.secretResolver);
       const secretAccessKey = await lookupCredentialAsync('AWS_SECRET_ACCESS_KEY', env, ctx.secretResolverAsync, ctx.secretResolver);
       const sessionToken = await lookupCredentialAsync('AWS_SESSION_TOKEN', env, ctx.secretResolverAsync, ctx.secretResolver);
-      if (!bearerToken && !(accessKeyId && secretAccessKey)) throw new Error(NO_KEY);
+      if (!bearerToken && !(accessKeyId && secretAccessKey)) {
+        assertNotKept(ctx, [spec.apiKeyEnv, ...AWS_KEYS]);
+        throw new Error(NO_KEY);
+      }
       const listed = await listBedrockModels({
         region,
         idPrefix: spec.id,
@@ -234,6 +259,7 @@ export async function discoverProviderModelsLive(
         awsCredentials: accessKeyId && secretAccessKey ? { accessKeyId, secretAccessKey, sessionToken } : undefined,
         fetchImpl: ctx.fetchImpl,
         dnsLookupFn: ctx.dnsLookupFn,
+        signal: ctx.signal,
       });
       return someOf(listed.map((m) => m.id));
     }
@@ -248,7 +274,7 @@ export async function discoverProviderModelsLive(
     }
     // Anthropic on Google Vertex live publisher model discovery via ADC/OAuth
     if (spec.id === 'anthropic-vertex') {
-      const { accessToken, projectId, quotaProjectId } = await ctx.vertexAuth.getAccessToken(apiKey, undefined, settingOf(settings, VERTEX_PROJECT));
+      const { accessToken, projectId, quotaProjectId } = await ctx.vertexAuth.getAccessToken(apiKey, ctx.signal, settingOf(settings, VERTEX_PROJECT));
       // The list comes without a project too, but no reply does.
       const project = assertVertexProject(projectId);
       const listFor = (payer: string | undefined): Promise<string[]> => listVertexAnthropicModels({
@@ -258,6 +284,7 @@ export async function discoverProviderModelsLive(
         baseUrlOverride: env['ANTHROPIC_VERTEX_BASE_URL'],
         fetchImpl: ctx.fetchImpl,
         dnsLookupFn: ctx.dnsLookupFn,
+        signal: ctx.signal,
       });
       try {
         return someOf(await listFor(quotaProjectId));
@@ -272,6 +299,14 @@ export async function discoverProviderModelsLive(
 
 const NO_KEY = 'It has no key yet.';
 
+const AWS_KEYS = ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY'] as const;
+
+/** Whether this computer is signed in at Google Cloud. */
+const hasGoogleSignIn = (env: Readonly<Record<string, string | undefined>>): boolean => {
+  const named = env['GOOGLE_APPLICATION_CREDENTIALS']?.trim();
+  return Boolean(named && existsSync(named)) || existsSync(resolveWellKnownAdcPath(env));
+};
+
 function someOf(models: string[]): string[] {
   if (models.length === 0) throw new NoModelListError();
   return models;
@@ -282,7 +317,7 @@ async function listModelsAt(ctx: ProviderDiscoveryContext, spec: BuiltinProvider
   try {
     const listed = await readConnectionModels(
       { address: assertSafeServiceBaseUrl(address, `The address of ${spec.displayName}`), format: spec.protocol, key },
-      { fetchImpl: ctx.fetchImpl, dnsLookupFn: ctx.dnsLookupFn },
+      { fetchImpl: ctx.fetchImpl, dnsLookupFn: ctx.dnsLookupFn, signal: ctx.signal },
     );
     const models = listed
       .filter(({ id }) => spec.protocol !== 'gemini' || !id.startsWith('embedding'))
@@ -303,13 +338,16 @@ async function discoverSubscriptionModels(
   const key =
     (await lookupCredentialAsync(spec.apiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver))
     ?? (await lookupCredentialAsync(spec.altApiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver));
-  if (!key) throw new Error('Not signed in.');
+  if (!key) {
+    assertNotKept(ctx, [spec.apiKeyEnv, spec.altApiKeyEnv]);
+    throw new Error('Not signed in.');
+  }
 
   let entries: Record<string, unknown>[];
   if (spec.id === 'github-copilot') {
     // The session exchange also names the host of the account (GitHub Enterprise, proxies).
-    const session = await ctx.copilotAuth.resolveSession(key);
-    const dest = await resolveSafePublicDestination(session.apiBaseUrl, ctx.dnsLookupFn, { requireHttps: true });
+    const session = await ctx.copilotAuth.resolveSession(key, ctx.signal);
+    const dest = await resolveSafePublicDestination(session.apiBaseUrl, ctx.dnsLookupFn, { requireHttps: true, signal: ctx.signal });
     const listed = await fetchSubscriptionModels(ctx, dest, '/models', {
       'Editor-Version': `GoodVibes/${GOODVIBES_VERSION}`,
       'Editor-Plugin-Version': 'copilot-chat/0.26.0',
@@ -325,10 +363,11 @@ async function discoverSubscriptionModels(
     const rawBaseUrl = (spec.baseUrlEnv && Object.hasOwn(env, spec.baseUrlEnv) ? env[spec.baseUrlEnv]?.trim() : undefined) || spec.defaultBaseUrl;
     const dest = await resolveSafeServiceDestination(rawBaseUrl, `Provider "${spec.id}" baseUrl`, {
       ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}),
+      signal: ctx.signal,
     });
     if (spec.id === 'openai-codex') {
       const refreshToken = await lookupCredentialAsync('OPENAI_CODEX_REFRESH_TOKEN', env, ctx.secretResolverAsync, ctx.secretResolver);
-      const fresh = await ctx.codexAuth.resolveFreshToken({ accessToken: key, ...(refreshToken ? { refreshToken } : {}) });
+      const fresh = await ctx.codexAuth.resolveFreshToken({ accessToken: key, ...(refreshToken ? { refreshToken } : {}) }, ctx.signal);
       const accountId = extractChatGptAccountId(fresh.accessToken);
       const listed = await fetchSubscriptionModels(ctx, dest, `/models?client_version=${GOODVIBES_VERSION}`, {
         authorization: `Bearer ${fresh.accessToken}`,
@@ -364,7 +403,7 @@ async function fetchSubscriptionModels(
     method: 'GET',
     headers: { accept: 'application/json', ...headers },
     signal,
-  }, new URL(`${base}${path}`))));
+  }, new URL(`${base}${path}`)), ctx.signal));
 }
 
 /** Tells apart whose list a provider gave, by the sign-in or the key, the address and the region, without keeping any of them. */
@@ -407,7 +446,9 @@ export async function resolveLiveProviderEndpoint(
     if (custom) {
       // Operator-configured custom providers (`providers.json`) ALWAYS take precedence
       // over third-party plugin providers (`ctx.resolveEndpoint`).
-      const apiKey = (await connectionKey(custom, env, ctx)) ?? (custom.localOnly ? 'local' : undefined);
+      const key = await connectionKey(custom, env, ctx);
+      if (!key) assertNotKept(ctx, [custom.keySecret, custom.apiKeyEnv], (by, problem) => keyNotGiven(custom.displayName, model, by, problem));
+      const apiKey = key ?? (custom.localOnly ? 'local' : undefined);
       ep = {
         kind: kindOf(custom, custom.defaultBaseUrl),
         baseUrl: custom.defaultBaseUrl,
@@ -421,9 +462,12 @@ export async function resolveLiveProviderEndpoint(
       fromCustomResolver = customResolved !== undefined;
       ep = customResolved;
       if (ep) {
+        const who = ep.name ?? provider ?? 'its provider';
+        const inWords = (by: string, problem: string): string => keyNotGiven(who, model, by, problem);
         let resolvedApiKey = ep.apiKey;
         if (resolvedApiKey && isUnresolvedSecretRef(resolvedApiKey)) {
           resolvedApiKey = await lookupCredentialAsync(resolvedApiKey, env, ctx.secretResolverAsync, ctx.secretResolver);
+          if (!resolvedApiKey) assertNotKept(ctx, [ep.apiKey], inWords);
         }
         let resolvedHeaders = ep.headers;
         if (resolvedHeaders) {
@@ -432,6 +476,7 @@ export async function resolveLiveProviderEndpoint(
           for (const [hk, hv] of Object.entries(resolvedHeaders)) {
             if (isUnresolvedSecretRef(hv)) {
               const deref = await lookupCredentialAsync(hv, env, ctx.secretResolverAsync, ctx.secretResolver);
+              if (deref === undefined) assertNotKept(ctx, [hv], inWords);
               changed = true;
               if (deref !== undefined) {
                 nextHeaders[hk] = deref;
@@ -483,6 +528,13 @@ export async function resolveLiveProviderEndpoint(
       ? await lookupCredentialAsync('AWS_SECRET_ACCESS_KEY', env, ctx.secretResolverAsync, ctx.secretResolver)
       : undefined;
     const hasBedrockSigV4 = Boolean(bedrockAccessKeyId && bedrockSecretAccessKey);
+    if (ep && !ep.apiKey && !customResolved && !custom && !hasBedrockSigV4 && !(provider === 'anthropic-vertex' && hasGoogleSignIn(env))) {
+      // Without a provider in its name, the kind is the ID of the provider: `claude-sonnet-4-6` is asked at Anthropic.
+      const spec = builtin ?? (provider ? undefined : BUILTIN_PROVIDER_MAP.get(ep.kind));
+      if (spec) {
+        assertNotKept(ctx, [spec.apiKeyEnv, spec.altApiKeyEnv, ...(isBedrock ? AWS_KEYS : [])], (by, problem) => keyNotGiven(spec.displayName, model, by, problem));
+      }
+    }
     // Defer DNS/SSRF base URL resolution when the provider derives its real regional/GHE host below
     // (every anthropic-vertex and authenticated github-copilot branch unconditionally validates its derived URL).
     const deferBaseUrlValidation = !customResolved && (
@@ -629,8 +681,46 @@ interface FoundKey {
   readonly keyPlace: KeyPlace;
 }
 
+const placeOf = (env: Readonly<Record<string, string | undefined>>, name: string): KeyPlace =>
+  ({ name, isVariable: Boolean(Object.hasOwn(env, name) && env[name]?.trim()) });
+
 const foundKey = (env: Readonly<Record<string, string | undefined>>, name: string | undefined, key: string | undefined): FoundKey | undefined =>
-  (name && key ? { key, keyPlace: { name, isVariable: Boolean(Object.hasOwn(env, name) && env[name]?.trim()) } } : undefined);
+  (name && key ? { key, keyPlace: placeOf(env, name) } : undefined);
+
+/** Reads what a provider needs without waiting for another password manager, and keeps what that one says of it. */
+export class KeysAtHand {
+  isKeptOutside = false;
+  held: { readonly name: string; readonly hold: KeyHold } | undefined;
+
+  constructor(
+    private readonly env: Readonly<Record<string, string | undefined>>,
+    private readonly ctx: Pick<ProviderDiscoveryContext, 'secretResolver' | 'outsideKey'>,
+  ) {}
+
+  get isAwaited(): boolean {
+    return this.held?.hold.why === 'awaited';
+  }
+
+  readonly read = (name: string): string | undefined => {
+    const kept = this.ctx.outsideKey?.(name);
+    if (!kept) return this.ctx.secretResolver?.(name);
+    this.isKeptOutside = true;
+    const { by, value, problem } = kept;
+    if (value !== undefined) return value;
+    if (problem === undefined && !this.isAwaited) this.held = { name, hold: { why: 'awaited', by } };
+    else if (problem !== undefined) this.held ??= { name, hold: { why: 'not-given', by, problem } };
+    return undefined;
+  };
+
+  /** The first of these that is there. A reply waits for one that is on its way before it takes the next. */
+  find(...names: readonly (string | undefined)[]): FoundKey | undefined {
+    for (const name of names) {
+      const found = foundKey(this.env, name, lookupCredential(name, this.env, this.read));
+      if (found || this.isAwaited) return found;
+    }
+    return undefined;
+  }
+}
 
 /** `hasAccess`: with the key that was found, or with the sign-in of this computer, which can name the project itself. */
 function withStatus(
@@ -639,6 +729,7 @@ function withStatus(
   hasAccess: boolean,
   env: Readonly<Record<string, string | undefined>>,
   read: readonly ProviderSetting[],
+  keys?: KeysAtHand,
 ): ProviderWithStatus {
   const signedInTo = spec.id === 'anthropic-vertex' && hasAccess && !key && settingOf(read, VERTEX_PROJECT) === undefined
     ? projectOfGoogleSignIn(env)
@@ -646,58 +737,63 @@ function withStatus(
   const settings = signedInTo === undefined
     ? read
     : read.map((setting): ProviderSetting => (setting.key === VERTEX_PROJECT ? { ...setting, value: signedInTo, from: 'sign-in' } : setting));
+  const held = keys?.held;
+  const configured = keys?.isAwaited || (hasAccess && settings.every(({ value }) => value !== undefined));
+  const place = keyPlace ?? (held && (held.name === spec.apiKeyEnv || held.name === spec.altApiKeyEnv) ? placeOf(env, held.name) : undefined);
   return {
     ...spec,
-    configured: hasAccess && settings.every(({ value }) => value !== undefined),
+    configured,
     ...(needsToo ? { settings, access: key ? 'key' : hasAccess ? 'sign-in' : undefined } : {}),
-    ...(keyPlace ? { keyPlace } : {}),
+    ...(place ? { keyPlace: place } : {}),
     ...accountOf(spec, key, env, settings),
+    ...(keys?.isKeptOutside ? { isKeptOutside: true } : {}),
+    ...(held && (keys.isAwaited || !configured) ? { hold: held.hold } : {}),
   };
 }
 
 /** Return all built-in + custom providers with live configured status (secret store + env + cloud ADC/SigV4). */
 export function listProvidersWithStatus(
-  ctx: Pick<ProviderDiscoveryContext, 'env' | 'secretResolver' | 'customProvidersPath'>,
+  ctx: Pick<ProviderDiscoveryContext, 'env' | 'secretResolver' | 'outsideKey' | 'customProvidersPath'>,
 ): ProviderWithStatus[] {
     const env = ctx.env ?? process.env;
-    const hasAwsSigV4 = Boolean(
-      lookupCredential('AWS_ACCESS_KEY_ID', env, ctx.secretResolver)
-      && lookupCredential('AWS_SECRET_ACCESS_KEY', env, ctx.secretResolver),
-    );
-    const hasGoogleAdc = Boolean(
-      (env['GOOGLE_APPLICATION_CREDENTIALS']?.trim() && existsSync(env['GOOGLE_APPLICATION_CREDENTIALS'].trim()))
-      || existsSync(resolveWellKnownAdcPath(env)),
-    );
+    const isSignedInAtGoogle = hasGoogleSignIn(env);
     const formatProvider = (p: BuiltinProviderSpec): ProviderWithStatus => {
-      const found = foundKey(env, p.apiKeyEnv, lookupCredential(p.apiKeyEnv, env, ctx.secretResolver))
-        ?? foundKey(env, p.altApiKeyEnv, lookupCredential(p.altApiKeyEnv, env, ctx.secretResolver));
+      const keys = new KeysAtHand(env, ctx);
+      const found = keys.find(p.apiKeyEnv, p.altApiKeyEnv);
       const hasKey = Boolean(
         found
         || (p.localOnly && p.baseUrlEnv && Object.hasOwn(env, p.baseUrlEnv) && env[p.baseUrlEnv])
-        || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && hasAwsSigV4)
-        || (p.id === 'anthropic-vertex' && hasGoogleAdc),
+        || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && !keys.isAwaited && AWS_KEYS.every((name) => keys.find(name)))
+        || (p.id === 'anthropic-vertex' && isSignedInAtGoogle),
       );
-      return withStatus(p, found ?? {}, hasKey, env, readSettings(p, env, ctx.secretResolver));
+      return withStatus(p, found ?? {}, hasKey, env, readSettings(p, env, keys.read), keys);
     };
     return [
       ...BUILTIN_PROVIDERS.map(formatProvider),
-      ...loadCustomProviders(ctx.customProvidersPath).map((p) => connectionStatus(
-        p,
-        Boolean(lookupCredential(p.keySecret, env, ctx.secretResolver) ?? lookupCredential(p.apiKeyEnv, env, ctx.secretResolver)),
-      )),
+      ...loadCustomProviders(ctx.customProvidersPath).map((p) => {
+        const keys = new KeysAtHand(env, ctx);
+        return connectionStatus(p, keys.find(p.keySecret, p.apiKeyEnv) !== undefined, keys);
+      }),
     ];
   }
 
-/** A connection waits for a key only where its file entry names one that isn't set. */
-function connectionStatus(spec: BuiltinProviderSpec, hasKey: boolean): ProviderWithStatus {
-  return { ...spec, configured: hasKey || spec.localOnly === true || !spec.apiKeyEnv, account: connectionMark(spec) };
+/** A connection waits for a key only where its file entry names one that isn't set, or another password manager keeps it. */
+function connectionStatus(spec: BuiltinProviderSpec, hasKey: boolean, keys?: KeysAtHand): ProviderWithStatus {
+  const held = hasKey ? undefined : keys?.held;
+  return {
+    ...spec,
+    configured: held ? held.hold.why === 'awaited' : hasKey || spec.localOnly === true || !spec.apiKeyEnv,
+    account: connectionMark(spec),
+    ...(held ? { hold: held.hold } : {}),
+  };
 }
 
 /** Async provider status discovery honoring async external secret resolvers such as 1Password `op://`. */
 export async function listProvidersWithStatusAsync(
-  ctx: Pick<ProviderDiscoveryContext, 'env' | 'secretResolver' | 'secretResolverAsync' | 'customProvidersPath'>,
+  ctx: Pick<ProviderDiscoveryContext, 'env' | 'secretResolver' | 'secretResolverAsync' | 'outsideKey' | 'customProvidersPath'>,
 ): Promise<ProviderWithStatus[]> {
-  if (!ctx.secretResolverAsync) {
+  // Then nothing in the list has to be waited for.
+  if (!ctx.secretResolverAsync || ctx.outsideKey) {
     return listProvidersWithStatus(ctx);
   }
   const env = ctx.env ?? process.env;
@@ -706,10 +802,7 @@ export async function listProvidersWithStatusAsync(
     lookupCredentialAsync('AWS_SECRET_ACCESS_KEY', env, ctx.secretResolverAsync, ctx.secretResolver),
   ]);
   const hasAwsSigV4 = Boolean(awsKeyId && awsSecretKey);
-  const hasGoogleAdc = Boolean(
-    (env['GOOGLE_APPLICATION_CREDENTIALS']?.trim() && existsSync(env['GOOGLE_APPLICATION_CREDENTIALS'].trim()))
-    || existsSync(resolveWellKnownAdcPath(env)),
-  );
+  const isSignedInAtGoogle = hasGoogleSignIn(env);
   const formatProvider = async (p: BuiltinProviderSpec): Promise<ProviderWithStatus> => {
     const found = foundKey(env, p.apiKeyEnv, await lookupCredentialAsync(p.apiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver))
       ?? foundKey(env, p.altApiKeyEnv, await lookupCredentialAsync(p.altApiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver));
@@ -717,7 +810,7 @@ export async function listProvidersWithStatusAsync(
       found
       || (p.localOnly && p.baseUrlEnv && Object.hasOwn(env, p.baseUrlEnv) && env[p.baseUrlEnv])
       || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && hasAwsSigV4)
-      || (p.id === 'anthropic-vertex' && hasGoogleAdc),
+      || (p.id === 'anthropic-vertex' && isSignedInAtGoogle),
     );
     return withStatus(p, found ?? {}, hasKey, env, await readSettingsAsync(p, env, ctx));
   };

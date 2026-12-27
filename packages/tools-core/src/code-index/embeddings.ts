@@ -378,13 +378,14 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): E
             });
 
     const ask = async ({ url, addresses }: Awaited<ReturnType<typeof resolveAddress>>): Promise<readonly number[][]> => {
-      const res = await requestFromService(`The provider ${cfg.id}`, url, { method: 'POST', headers, body, addresses, fetchImpl: fetcher, stop: signal });
+      const who = `The provider ${cfg.id}`;
+      const res = await requestFromService(who, url, { method: 'POST', headers, body, addresses, fetchImpl: fetcher, stop: signal });
       const { status } = res;
       if (status >= 300 && status < 400) {
         await res.body?.cancel().catch(() => {});
         throw new EmbeddingAnswerError(`Embedding HTTP ${status}: refused redirect`);
       }
-      if (res.ok) return vectorsIn(cfg.id, await readBoundedJsonStrict(res, 16 * 1024 * 1024, 'Embedding response'), texts.length);
+      if (res.ok) return vectorsIn(cfg.id, await readBoundedJsonStrict(res, 16 * 1024 * 1024, who), texts.length);
       const { text } = await readBoundedTextStream(res, 16 * 1024).catch(async () => {
         await res.body?.cancel().catch(() => {});
         return { text: '' };

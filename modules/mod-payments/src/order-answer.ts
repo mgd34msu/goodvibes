@@ -1,3 +1,4 @@
+import type { BankReading } from './bank-page.ts';
 import type { CheckoutBrowserEngine } from './fill-card.ts';
 import {
   extractMonetaryMinorValues,
@@ -7,6 +8,7 @@ import {
   stripInvisibleFormatChars,
   type MinorUnits,
 } from './money.ts';
+import type { NextStep, StepPage } from './next-step.ts';
 
 export interface OrderAnswerTiming {
   /** How long a changed page has to stay the same before the decision model reads it. */
@@ -31,8 +33,21 @@ export interface OrderReading {
   readonly byOrderNumber?: boolean | undefined;
 }
 
-/** Reads a shop's answer to an order by its wording, or gives nothing when the wording doesn't show the outcome. */
-export function readOrderAnswer(title: string, text: string): OrderReading | null {
+/** A payment service speaks of the payment only, and the order is through once that is. */
+export const PAID_RE =
+  /\bpayment\s+(?:(?:was|is|has\s+been)\s+)?(?:successful|successfully|complete|completed|received|approved|accepted)\b|\b(?:successfully|you(?:['’]ve|\s+have)?)\s+paid\b|\bzahlung\s+(?:war\s+|ist\s+)?erfolgreich\b|\bpaiement\s+(?:a\s+été\s+)?(?:réussi|accepté|effectué)|\bpago\s+(?:realizado|completado|aceptado)\b|\bpagamento\s+(?:completato|riuscito|effettuato)\b|\bbetaling\s+(?:is\s+)?(?:gelukt|geslaagd)\b/i;
+
+/** A shop also writes what happens "once your payment is received", so there a sentence has to say just that and nothing else. */
+const PAID_AT_SHOP_RE = new RegExp(
+  `^[^\\p{L}?]*(?:(?:thank\\s+you|thanks|success|merci|danke|vielen\\s+dank|gracias|grazie|bedankt)[^\\p{L}?]+)?(?:(?:your|the|ihre|die|votre|le|su|el|il|uw|je|de)\\s+)?(?:${PAID_RE.source})(?:[^\\p{L}?]*$|[^\\p{L}?]+(?:and|thank|thanks|we|und|et|y|e|en)\\b)`,
+  'iu',
+);
+
+/**
+ * Reads a shop's answer to an order by its wording, or gives nothing when the wording doesn't show the outcome.
+ * `isService` is for what a payment service shows in the shop's place.
+ */
+export function readOrderAnswer(title: string, text: string, isService = false): OrderReading | null {
   const cleanTitleLower = stripInvisibleFormatChars(title).toLowerCase();
   // Long empty stretches would take the expressions below very long.
   const combined = stripInvisibleFormatChars(`${title}\n${text}`).toLowerCase().replace(/\s{2,}/g, (gap) => (gap.includes('\n') ? '\n' : ' '));
@@ -65,6 +80,8 @@ export function readOrderAnswer(title: string, text: string): OrderReading | nul
   if (hasStrongConfirmation) return hasActivePaymentFailure ? null : { status: 'confirmed' };
   if (hasActiveVerificationChallenge) return { status: 'verification_required' };
   if (hasActivePaymentFailure) return { status: 'failed' };
+  const isPaid = isService ? PAID_RE.test(combined) : combined.split(/[\n.!;]+/).some((sentence) => PAID_AT_SHOP_RE.test(sentence));
+  if (isPaid && !hasNegatedConfirmation && !hasFailureOrVerifyTitle) return { status: 'confirmed' };
   const hasOrderRefConfirmation =
     !hasNegatedConfirmation
     && !hasFailureOrVerifyTitle
@@ -127,30 +144,145 @@ export interface OrderAnswer {
   readonly reading?: OrderReading | undefined;
   /** A question of the shop that was answered with Cancel because it isn't part of the approved purchase. */
   readonly refusedQuestion?: string | undefined;
+  /** What the other places show now that wasn't there before. */
+  readonly elsewhere?: readonly AnswerElsewhere[] | undefined;
+  /** What can be seen of others than the shop and the payment services. */
+  readonly strangers?: readonly SeenStranger[] | undefined;
+  /** Since when the bank asks the buyer to confirm the payment. */
+  readonly askedAt?: number | undefined;
+  /** What the message boxes said that came up. */
+  readonly boxes?: string | undefined;
+  /** Where the checkout goes on, when the press seems to have sent no order. */
+  readonly next?: NextStep | undefined;
+}
+
+/** What stands beside the page a button was pressed on, and where the checkout goes on by that and by the page itself. */
+export interface Beside {
+  readonly places: readonly OtherPlace[];
+  readonly strangers?: readonly StrangerPlace[] | undefined;
+  /** The windows of the shop and of payment services that were opened from it. */
+  readonly opened?: readonly StepPage[] | undefined;
+  readonly next?: NextStep | undefined;
+}
+
+interface Place {
+  /** That of the frame, or of the page when it is a page itself. */
+  readonly id: string;
+  /** The page it is on. */
+  readonly pageId: string;
+  readonly url: string;
+  readonly title?: string | undefined;
+  readonly text: string;
+}
+
+/** A frame on the page in which the order can be answered as well, or a page that led to this one or that it opened, with its title. */
+export interface OtherPlace extends Place {
+  /** It belongs to a payment service and not to the shop. */
+  readonly isService: boolean;
+}
+
+/** A frame or a page of somebody else that can be seen. What it says of an order doesn't count, but the buyer's bank asks in one. */
+export interface StrangerPlace extends Place {
+  /** There is something to type into. */
+  readonly hasField: boolean;
+}
+
+export interface SeenStranger {
+  readonly place: StrangerPlace;
+  /** What wasn't there before. Empty when nothing changed. */
+  readonly text: string;
+  /** What the whole of it says, when something of it is new. */
+  readonly reading?: BankReading | undefined;
+}
+
+/** The page a button was pressed on, as it is now. */
+export interface ShownPage extends Omit<StepPage, 'pageId'> {
+  readonly title: string;
+  readonly text: string;
+  readonly hasField: boolean;
+}
+
+/** The page an order was sent from, and what could be seen around it. */
+export interface PageBefore {
+  readonly url: string;
+  readonly title: string;
+  readonly text: string;
+  readonly elsewhere: readonly OtherPlace[];
+  readonly strangers: readonly StrangerPlace[];
+}
+
+/** An order that was sent, as far as the answer to it is read by that. */
+export interface SentOrder {
+  readonly pageId: string;
+  /** The pages that led to that one, each with the next one before it. */
+  readonly ledBy: readonly string[];
+  readonly before: PageBefore;
+  /** The pages there were, and the frames on them that could be seen. */
+  readonly known: readonly Pick<Place, 'id' | 'url'>[];
+}
+
+/** A page or a frame of a stranger in which the bank asks the buyer to confirm the payment. */
+export type BankPlace = Pick<Place, 'id' | 'pageId' | 'url'>;
+
+export interface AnswerElsewhere {
+  readonly place: OtherPlace;
+  readonly text: string;
+  readonly reading?: OrderReading | undefined;
 }
 
 const pageAddress = (url: string): string => url.replace(/#.*$/s, '');
+const isSameHost = (a: string, b: string): boolean => URL.parse(a)?.host === URL.parse(b)?.host;
+
+/** Where the bank asked before, if it is still there. A page that follows on it can have come in another process. */
+export const findAgain = (strangers: readonly SeenStranger[], bank: BankPlace): SeenStranger | undefined =>
+  strangers.find(({ place }) => place.id === bank.id) ?? strangers.find(({ place }) => isSameHost(place.url, bank.url));
+
 const textLines = (text: string): string[] => text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+/** A line by which one is told from another in which only a time runs down. */
+const withoutNumbers = (line: string): string => line.replace(/\d+/g, '0');
+
+/** The text of a page and of the frames that the page itself fills. */
+export const wholeText = ({ textExcerpt, frameTexts = [] }: { readonly textExcerpt: string; readonly frameTexts?: readonly string[] | undefined }): string =>
+  [textExcerpt, ...frameTexts].join('\n');
+
+type Snapshot = Awaited<ReturnType<NonNullable<CheckoutBrowserEngine['observeCheckoutSnapshot']>>>;
+
+export function shownPage(snap: Snapshot): ShownPage {
+  const text = wholeText(snap);
+  return { url: snap.url, title: snap.title, text, asks: snap.asks ?? [], hasField: snap.hasField ?? false, isEmpty: !text.trim() && snap.controls.length === 0 };
+}
 
 /**
- * Waits for the shop's answer after the order button was pressed: a new page, a changed part of the same page, or a
- * message box. It stops as soon as the wording shows the outcome, and otherwise when the page stays as it is and a
- * decision model can read it, or when the time is up.
+ * Waits for the shop's answer after the order button was pressed: a new page, a changed part of the same page or of a
+ * frame in it, or a message box. A window of a payment service can also close itself, and the page that opened it answers.
+ * It stops as soon as the wording shows the outcome or the checkout goes on to its next step, once the bank has asked for a
+ * while, and otherwise when the page stays as it is and a decision model can read it, or when the time is up. A frame or a
+ * page that goes away has no answer in it, and what is there then counts.
  */
 export async function waitForOrderAnswer(input: {
   readonly engine: CheckoutBrowserEngine;
-  readonly pageId: string;
   readonly sessionId: string;
-  readonly before: { readonly url: string; readonly title: string; readonly text: string };
+  readonly order: Pick<SentOrder, 'pageId' | 'ledBy' | 'before'>;
+  readonly isCardIn: boolean;
+  /** Where the bank asked before. When it was just given an answer, `before` has what it showed until then. */
+  readonly bank?: { readonly place?: BankPlace | undefined; readonly isAnswered: boolean } | undefined;
+  /** Asked only while the page itself has no answer. `page` is what is known of that now; without it, it has closed itself. */
+  readonly readElsewhere: (page?: ShownPage) => Promise<Beside>;
+  /** Whether a page belongs to a payment service. */
+  readonly isServiceAt: (url: string) => boolean;
+  /** Whether a page belongs neither to the shop nor to a payment service. */
+  readonly isStrangerAt: (url: string) => boolean;
   /** What a page says by its wording. */
-  readonly readAnswer: (title: string, text: string) => Promise<OrderReading | null>;
+  readonly readAnswer: (title: string, text: string, isService?: boolean) => Promise<OrderReading | null>;
+  /** What the page or the frame of a stranger wants from the buyer. */
+  readonly readBank: (place: StrangerPlace) => Promise<BankReading | null>;
   /** Whether OK to a question of the shop is part of the approved purchase. */
   readonly belongsToOrder: (question: string) => Promise<boolean>;
   readonly scrub: (raw: string) => string;
   readonly modelReads: boolean;
   readonly timing?: OrderAnswerTiming | undefined;
 }): Promise<OrderAnswer> {
-  const { engine, pageId, sessionId, before, scrub } = input;
+  const { engine, sessionId, scrub, bank, order: { pageId, ledBy, before } } = input;
   const { settleMs, maxMs } = input.timing ?? ORDER_ANSWER_TIMING;
   const oldLines = new Set(textLines(before.text));
   const messages: string[] = [];
@@ -159,32 +291,93 @@ export async function waitForOrderAnswer(input: {
   let shown = '';
   let working = false;
   /** The page as it was at the last look. While it stays the same it isn't read again. */
-  let last: { readonly url: string; readonly title: string; readonly textExcerpt: string; readonly messages: number } | undefined;
+  let last: { readonly url: string; readonly title: string; readonly text: string; readonly messages: number } | undefined;
+  let elsewhere: readonly AnswerElsewhere[] = [];
+  let strangers: readonly SeenStranger[] = [];
+  let next: NextStep | undefined;
   const start = Date.now();
   let changedAt = start;
+  let strangersChangedAt = start;
+  let askedAt: number | undefined;
+  const isWorking = ({ text }: AnswerElsewhere): boolean => STILL_WORKING_RE.test(text);
+  const isNextWorking = (): boolean => next !== undefined && (next.pageId === pageId ? working : elsewhere.some((each) => each.place.id === next?.pageId && isWorking(each)));
+  const isSame = (a: Place, b: Place): boolean => a.url === b.url && a.title === b.title && a.text === b.text;
+  const seeStranger = async (place: StrangerPlace): Promise<SeenStranger> => {
+    const known = strangers.find((each) => each.place.id === place.id);
+    if (known && isSame(known.place, place) && known.place.hasField === place.hasField) return known;
+    const old = before.strangers.find(({ id }) => id === place.id);
+    const oldText = new Set(old && pageAddress(old.url) === pageAddress(place.url) ? textLines(old.text).map(withoutNumbers) : []);
+    const text = textLines(place.text).filter((line) => !oldText.has(withoutNumbers(line))).join('\n');
+    if (withoutNumbers(text) !== withoutNumbers(known?.text ?? '')) strangersChangedAt = Date.now();
+    return { place, text, reading: text ? await input.readBank(place) ?? undefined : undefined };
+  };
+  const atBank = (): SeenStranger | undefined => bank?.place && findAgain(strangers, bank.place);
+  /**
+   * Whether the bank asks the buyer for something, or has given up. Only once it has for a while, because a page that leads on
+   * to the bank, or away from it again, may speak of it too.
+   */
+  const isBankAsking = (outcomes: readonly OrderReading[]): boolean => {
+    const known = atBank();
+    // It was only looked at again, and it still stands there.
+    if (known && !bank?.isAnswered && known.reading !== 'gaveUp' && known.reading !== 'done') return true;
+    const asks = strangers.some(({ text, reading }) =>
+      (reading === 'asks' || (bank && reading === 'gaveUp')) && !(bank?.isAnswered && STILL_WORKING_RE.test(text)))
+      || (!bank?.isAnswered && outcomes.some(({ status }) => status === 'verification_required'));
+    askedAt = asks ? askedAt ?? Date.now() : undefined;
+    return askedAt !== undefined && Date.now() - (bank?.isAnswered ? Math.max(askedAt, strangersChangedAt) : askedAt) >= settleMs;
+  };
+  /** The page itself can have become that of the bank. Then what it says of the payment is no answer of the shop. */
+  const isBankOnPage = (): boolean => strangers.some(({ place, reading }) => place.id === pageId && (bank !== undefined || reading === 'asks'));
+  /** What is new in the other places. One that is as it was at the last look isn't read again. */
+  const lookElsewhere = async (page?: ShownPage): Promise<readonly AnswerElsewhere[]> => {
+    const beside: Beside = await input.readElsewhere(page).catch(() => ({ places: [] }));
+    if (beside.next?.pageId !== next?.pageId || beside.next?.isSure !== next?.isSure) changedAt = Date.now();
+    next = beside.next;
+    strangers = await Promise.all((beside.strangers ?? []).map(seeStranger));
+    const found = await Promise.all(beside.places.map(async (place) => {
+      const known = elsewhere.find((each) => each.place.id === place.id);
+      if (known && isSame(known.place, place)) return known;
+      const old = before.elsewhere.find(({ id }) => id === place.id);
+      const isSamePage = old !== undefined && pageAddress(old.url) === pageAddress(place.url);
+      const oldText = new Set(isSamePage ? textLines(old.text) : []);
+      const newTitle = isSamePage && old.title === place.title ? '' : scrub(place.title ?? '');
+      const text = scrub(textLines(place.text).filter((line) => !oldText.has(line)).join('\n')) || newTitle;
+      return { place, text, reading: text ? await input.readAnswer(newTitle, text, place.isService) ?? undefined : undefined };
+    }));
+    return found.filter(({ text }) => text);
+  };
+  const isOpen = (id: string): boolean => engine.getPageUrl(id) !== undefined;
+  const pages = [...new Set([pageId, ...ledBy, ...(bank?.place ? [bank.place.pageId] : [])])];
 
-  while (engine.getPageUrl(pageId) !== undefined) { // The shop may close its own page.
-    const box = engine.answerCheckoutBox ? engine.checkoutBox?.(pageId, sessionId) : undefined;
-    if (box) {
+  while (pages.some(isOpen)) { // The shop may close its own page.
+    const boxAt = pages.filter(isOpen).flatMap((id) => {
+      const box = engine.answerCheckoutBox ? engine.checkoutBox?.(id, sessionId) : undefined;
+      return box ? [{ id, box }] : [];
+    })[0];
+    if (boxAt) {
+      const { id, box } = boxAt;
       let accept = box.type === 'alert' || box.type === 'beforeunload';
       if (box.type === 'alert') messages.push(box.message);
       if (box.type === 'confirm') accept = await input.belongsToOrder(box.message);
       if (!accept) refusedQuestion = scrub(box.message);
-      await engine.answerCheckoutBox!(pageId, sessionId, accept).catch(() => {});
+      await engine.answerCheckoutBox!(id, sessionId, accept).catch(() => {});
       changedAt = Date.now();
     } else {
-      const snap = await (engine.observeCheckoutSnapshot
+      const isClosed = !isOpen(pageId);
+      const snap = isClosed ? null : await (engine.observeCheckoutSnapshot
         ? engine.observeCheckoutSnapshot(pageId, sessionId)
         : engine.snapshotControls!(pageId)
       ).catch(() => null); // A page that is just being replaced can't be read for a moment.
+      if (isClosed) working = false;
       if (snap) {
-        if (last?.textExcerpt !== snap.textExcerpt || last.title !== snap.title || last.url !== snap.url || last.messages !== messages.length) {
-          last = { url: snap.url, title: snap.title, textExcerpt: snap.textExcerpt, messages: messages.length };
+        const whole = wholeText(snap);
+        if (last?.text !== whole || last.title !== snap.title || last.url !== snap.url || last.messages !== messages.length) {
+          last = { url: snap.url, title: snap.title, text: whole, messages: messages.length };
           const samePage = pageAddress(snap.url) === pageAddress(before.url);
-          const lines = samePage ? textLines(snap.textExcerpt).filter((line) => !oldLines.has(line)) : textLines(snap.textExcerpt);
+          const lines = samePage ? textLines(whole).filter((line) => !oldLines.has(line)) : textLines(whole);
           const text = scrub([...messages, ...lines].join('\n'));
           const newTitle = samePage && snap.title === before.title ? '' : scrub(snap.title);
-          answer = { url: snap.url, title: scrub(snap.title), text: text || newTitle, reading: await input.readAnswer(newTitle, text) ?? undefined };
+          answer = { url: snap.url, title: scrub(snap.title), text: text || newTitle, reading: await input.readAnswer(newTitle, text, input.isServiceAt(snap.url)) ?? undefined };
           const now = `${snap.url}\n${newTitle}\n${text}`;
           if (now !== shown) {
             shown = now;
@@ -192,9 +385,25 @@ export async function waitForOrderAnswer(input: {
           }
           working = STILL_WORKING_RE.test(`${newTitle}\n${text}`);
         }
-        if (answer.reading && !(working && answer.reading.byOrderNumber)) break;
-        const still = Date.now() - changedAt >= settleMs;
-        if (still && !working && (answer.text ? input.modelReads : refusedQuestion !== undefined)) break;
+      }
+      const onPage = answer.reading && !(working && answer.reading.byOrderNumber) ? answer.reading : undefined;
+      // As long as no card is in, a page that speaks of a code or a refusal can still be the next step.
+      if (snap && !input.isStrangerAt(snap.url) && onPage && (onPage.status === 'confirmed' || (input.isCardIn && onPage.status === 'failed'))) break;
+      if (snap || isClosed) {
+        const now = await lookElsewhere(snap ? shownPage(snap) : undefined);
+        if (now.length !== elsewhere.length || now.some((each, i) => each.place.id !== elsewhere[i]!.place.id || each.text !== elsewhere[i]!.text)) changedAt = Date.now();
+        elsewhere = now;
+        const isBanks = isBankOnPage();
+        if (isBanks) answer = { ...answer, reading: undefined };
+        const found = elsewhere.flatMap((each) => (each.reading && !(each.reading.byOrderNumber && isWorking(each)) ? [each.reading] : []));
+        const outcomes = [...(onPage && !isBanks ? [onPage] : []), ...found];
+        if (outcomes.some(({ status }) => status === 'confirmed') || (next?.isSure && !isNextWorking())) break;
+        if (outcomes.some(({ status }) => status === 'failed') || isBankAsking(outcomes)) break;
+        // As long as the bank shows the same as when it was given its answer, it is still looking at that.
+        const still = Date.now() - changedAt >= settleMs && !(bank?.isAnswered && atBank()?.text === '');
+        const isAnswered = (answer.text !== '' && !isClosed && !isBanks) || elsewhere.length > 0;
+        if (still && next && !isNextWorking()) break;
+        if (still && !working && !elsewhere.some(isWorking) && (isAnswered ? input.modelReads : refusedQuestion !== undefined)) break;
       }
     }
     const waited = Date.now() - start;
@@ -205,5 +414,13 @@ export async function waitForOrderAnswer(input: {
     const text = scrub(messages.join('\n'));
     answer = { ...answer, text, reading: await input.readAnswer('', text) ?? undefined };
   }
-  return { ...answer, ...(refusedQuestion !== undefined ? { refusedQuestion } : {}) };
+  return {
+    ...answer,
+    elsewhere,
+    strangers,
+    askedAt,
+    boxes: scrub(messages.join('\n')),
+    next: next?.isSure || !isNextWorking() ? next : undefined,
+    ...(refusedQuestion !== undefined ? { refusedQuestion } : {}),
+  };
 }

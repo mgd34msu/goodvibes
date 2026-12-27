@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import type { ProjectRecord, SessionRecord } from '@goodvibes/contracts';
-import { assertWithinWorkspace, removeTreeSync } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, removeTree } from '@goodvibes/sandbox';
 import {
   commitsHere,
   execHardenedGit,
@@ -14,7 +14,6 @@ import {
   MissingCommitsError,
   removeManagedWorktree,
   removeWorktree,
-  resolveGitRepoRoot,
   sanitizeHandoffSlug,
   setCommitNames,
   type HandoffWorktreeSource,
@@ -23,6 +22,7 @@ import {
 } from '@goodvibes/vcs-git';
 import { isAdminPrincipal, isPrincipalAllowedProject, validateWorkspacePath, type AuthPrincipal } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
+import { logProblem } from './log-problem.ts';
 import { folderInWorktree } from './project-places.ts';
 import { projectOfFolder } from './work-project.ts';
 
@@ -153,11 +153,17 @@ interface FolderHere {
   readonly repoRoot: string | null;
   readonly inRepository: string;
   readonly remotes: readonly string[];
+  /** Why Git can't open the repository the folder lies in. */
+  readonly unusable?: string;
 }
 
 async function lookAt(folder: string, c: Containment): Promise<FolderHere> {
-  const repoRoot = await resolveGitRepoRoot(folder, c);
-  if (!repoRoot) return { repoRoot: null, inRepository: '', remotes: [] };
+  let unusable: string | undefined;
+  const repoRoot = await findGitRepoRoot(folder, c).catch((err: unknown) => {
+    unusable = err instanceof Error ? err.message : String(err);
+    return null;
+  });
+  if (!repoRoot) return { repoRoot: null, inRepository: '', remotes: [], ...(unusable ? { unusable } : {}) };
   const listed = await execHardenedGit(repoRoot, ['remote', '-v'], c);
   const remotes = new Map<string, string>();
   for (const line of listed.ok ? listed.stdout.split('\n') : []) {
@@ -172,8 +178,8 @@ async function lookAt(folder: string, c: Containment): Promise<FolderHere> {
   };
 }
 
-async function describeProject(folder: string, project: ProjectRecord | undefined, c: Containment): Promise<HandoffProject> {
-  const here = await lookAt(folder, c);
+async function describeProject(folder: string, project: ProjectRecord | undefined, c: Containment, looked?: FolderHere): Promise<HandoffProject> {
+  const here = looked ?? await lookAt(folder, c);
   const inHome = below(real(homedir()), real(folder));
   const about: HandoffProject = {
     ...(project ? { id: project.id } : {}),
@@ -187,17 +193,30 @@ async function describeProject(folder: string, project: ProjectRecord | undefine
   return { ...about, inRepository: here.inRepository, remotes: [...here.remotes], firstCommits };
 }
 
-export async function describeProjectHere(daemon: Pick<DaemonContext, 'policy'>, project: ProjectRecord): Promise<HandoffProject> {
-  return describeProject(project.path, project, containment(daemon));
+/** `unusable`: Git can't open the project's repository, so only its id tells whether one on another machine is the same. */
+export async function describeProjectHere(
+  daemon: Pick<DaemonContext, 'policy'>,
+  project: ProjectRecord,
+): Promise<{ readonly about: HandoffProject; readonly unusable?: string }> {
+  const c = containment(daemon);
+  const here = await lookAt(project.path, c);
+  const about = await describeProject(project.path, project, c, here);
+  if (!here.unusable) return { about };
+  return { about: { ...about, inRepository: '', remotes: [], firstCommits: [] }, unusable: cannotOpen(project, here.unusable) };
 }
+
+const cannotOpen = (project: ProjectRecord, why: string): string => `Git can't open the repository of "${project.name}" (${project.path}): ${why}`;
 
 /**
  * The same project on this computer: the same repository or, when neither has Git, the same place. One of which only
- * the name is the same may hold something else.
+ * the name is the same may hold something else. Throws when it was not found and Git can't open a repository here.
  */
 export async function findSameProject(daemon: Pick<DaemonContext, 'sink' | 'policy'>, sent: HandoffProject): Promise<ProjectRecord | undefined> {
-  const found = await createFolderFinder(daemon, undefined)(sent, 'same-project');
-  return found?.inside === '' ? found.project : undefined;
+  const unusable: string[] = [];
+  const found = await createFolderFinder(daemon, undefined, (project, why) => unusable.push(cannotOpen(project, why)))(sent, 'same-project');
+  if (found?.inside === '') return found.project;
+  if (sent.inRepository !== undefined && unusable.length > 0) throw new Error(unusable.join('; '));
+  return undefined;
 }
 
 /** The session and every one below it, each after the one it belongs to. */
@@ -397,6 +416,7 @@ function isInProject(project: ProjectRecord | undefined, folder: string): boolea
 function createFolderFinder(
   daemon: Pick<DaemonContext, 'sink' | 'policy'>,
   caller: AuthPrincipal | undefined,
+  onUnusable?: (project: ProjectRecord, why: string) => void,
 ): (sent: HandoffProject, wanted: 'folder' | 'project' | 'same-project') => Promise<LocalFolder | undefined> {
   const c = containment(daemon);
   const isConfined = isConfinedToProjects(caller);
@@ -435,6 +455,7 @@ function createFolderFinder(
     const found: { readonly at: LocalFolder; readonly rank: number }[] = [];
     for (const project of projects) {
       const here = await look(project.path);
+      if (here.unusable) onUnusable?.(project, here.unusable);
       const same = await sameRepository(sent, here);
       if (same === false) continue;
       const sameName = project.name === sent.name;
@@ -494,13 +515,25 @@ async function dropArriving(daemon: DaemonContext, { repoRoot, slug }: ArrivingW
     await removeManagedWorktree(repoRoot, worktree, { ...c, force: true, deleteBranch: true, branchName }).catch(async () => {
       // Cut off while Git was making it: it is locked still, and nothing says yet whose it is.
       await removeWorktree(repoRoot, worktree, true, { ...c, evenLocked: true }).catch(() => {});
-      removeTreeSync(worktree);
+      await removeTree(worktree);
     });
   }
   // Git that is stopped while it makes the folder takes the folder away again, but not the branch.
   await execHardenedGit(repoRoot, ['branch', '-D', branchName], c).catch(() => {});
   const refs = await execHardenedGit(repoRoot, ['for-each-ref', '--format=%(refname)', `refs/goodvibes/handoff/${slug}/`], c).catch(() => undefined);
   await setCommitNames(repoRoot, refs?.ok ? refs.stdout.split('\n').flatMap((name) => (name ? [[name, undefined] as const] : [])) : [], c).catch(() => {});
+}
+
+/** Removes these, except for those that are in use. What can't be deleted now stays on the list for the next start. */
+async function dropEach(daemon: DaemonContext, arrivals: readonly ArrivingWorktree[], isUsed: (arriving: ArrivingWorktree) => boolean = () => false): Promise<void> {
+  for (const arriving of arrivals) {
+    try {
+      if (!isUsed(arriving)) await dropArriving(daemon, arriving);
+      setArriving(daemon, (all) => all.filter(({ slug }) => slug !== arriving.slug));
+    } catch (err) {
+      logProblem('What was made for a chat that did not arrive could not be deleted', err, daemon.dataDir);
+    }
+  }
 }
 
 /** Removes what was made for sessions that never arrived because GoodVibes ended in the middle. */
@@ -511,11 +544,10 @@ export async function dropCutOffArrivals(daemon: DaemonContext): Promise<void> {
     ...(s.worktreePath ? [real(s.worktreePath)] : []),
     ...daemon.sink.listSessionWorkspaces(s.id).flatMap((root) => (root.worktreePath ? [real(root.worktreePath)] : [])),
   ]);
-  for (const arriving of cutOff) {
-    const folder = real(worktreeFolder(daemon, arriving.slug));
-    if (!used.some((path) => below(folder, path) !== undefined)) await dropArriving(daemon, arriving);
-    setArriving(daemon, (all) => all.filter(({ slug }) => slug !== arriving.slug));
-  }
+  await dropEach(daemon, cutOff, ({ slug }) => {
+    const folder = real(worktreeFolder(daemon, slug));
+    return used.some((path) => below(folder, path) !== undefined);
+  });
 }
 
 export interface ArrivedPlace {
@@ -659,8 +691,7 @@ export async function arriveHandoffFolders(
   const making: ArrivingWorktree[] = [];
   const isMine = ({ slug }: ArrivingWorktree): boolean => making.some((own) => own.slug === slug);
   const undo = async (): Promise<void> => {
-    for (const arriving of [...making].reverse()) await dropArriving(daemon, arriving);
-    setArriving(daemon, (all) => all.filter((arriving) => !isMine(arriving)));
+    await dropEach(daemon, [...making].reverse());
     made.clear();
   };
 

@@ -482,15 +482,25 @@ export interface OpenedPreview {
    * has the key in its address, and a service worker of its own can't answer in place of this.
    */
   readonly openPath: string;
-  /** Where GoodVibes listens for it. */
+  /** Where GoodVibes listens for it, or the app. */
   readonly port: number;
   readonly computer: string;
+  /** The address is a name at Cloudflare, which asks for its sign-in there before anything else. `new` was added for this. */
+  readonly atCloudflare?: 'new' | 'known' | undefined;
+  /** What the app opens a connection to (`Pipes`) for each one that comes to its own port. */
+  readonly pipe?: string | undefined;
 }
 
-export function createPreviewModule(
-  registry: PreviewRegistry,
-  open: (asked: { readonly server: string; readonly at: string }) => Promise<OpenedPreview>,
-): GoodVibesModule {
+/** The ways to previews for apps that are not on this computer. */
+export interface PreviewWays {
+  readonly open: (asked: {
+    readonly server: string; readonly at: string; readonly isLost?: boolean | undefined; readonly isCarried?: boolean | undefined;
+  }) => Promise<OpenedPreview>;
+  readonly openPlace: (asked: { readonly at: string; readonly nth: number; readonly isAhead?: boolean | undefined }) => Promise<Partial<Pick<OpenedPreview, 'address' | 'atCloudflare'>>>;
+  readonly openHere: () => Promise<{ readonly port: number; readonly word: string }>;
+}
+
+export function createPreviewModule(registry: PreviewRegistry, { open, openPlace, openHere }: PreviewWays): GoodVibesModule {
   return defineModule({
     manifest: {
       id: 'preview',
@@ -498,7 +508,7 @@ export function createPreviewModule(
       version: '4.4.0',
       kind: 'core',
       description: 'The web pages your projects serve on this computer, shown beside the chat',
-      capabilities: ['preview.list', 'preview.open', 'preview.scan', 'preview.register', 'preview.remove'],
+      capabilities: ['preview.list', 'preview.open', 'preview.place', 'preview.here', 'preview.scan', 'preview.register', 'preview.remove'],
     },
     setup(ctx) {
       ctx.registerRpc({
@@ -515,8 +525,29 @@ export function createPreviewModule(
         inputSchema: z.object({
           server: z.string().trim().max(MAX_PREVIEW_URL_LENGTH).url().describe('The dev server as this computer names it, such as http://localhost:5173'),
           at: z.string().trim().max(MAX_PREVIEW_URL_LENGTH).url().describe('Where the app reaches GoodVibes'),
+          isLost: z.boolean().optional().describe('The app has got an address before, and nothing answers there'),
+          isCarried: z.boolean().optional().describe('The app carries the connections from that address here itself: it is a port that the app has opened on its own computer, or was got with preview.place'),
         }),
         handler: open,
+      });
+      ctx.registerRpc({
+        method: 'preview.place',
+        // Only the files of GoodVibes itself are there, and they are the same for everybody.
+        riskClass: 'read',
+        description: 'Say at which address of this computer the web app can show a preview of another one',
+        inputSchema: z.object({
+          at: z.string().trim().max(MAX_PREVIEW_URL_LENGTH).url().describe('Where the web app was opened'),
+          nth: z.number().int().min(0).max(999).describe('Which of the addresses for that web app'),
+          isAhead: z.boolean().optional().describe('For a preview that may be opened later, when the web app can’t reach this computer'),
+        }),
+        handler: openPlace,
+      });
+      ctx.registerRpc({
+        method: 'preview.here',
+        riskClass: 'read',
+        description: 'Let a browser find out whether it is on this computer: only then it gets the word at the port',
+        inputSchema: z.object({}).optional(),
+        handler: openHere,
       });
       ctx.registerRpc({
         method: 'preview.scan',

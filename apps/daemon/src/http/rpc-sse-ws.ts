@@ -21,7 +21,7 @@ import {
   RELAY_CODE_HEADER,
   STEP_UP_ASSERTION_HEADER,
 } from '../opt-in-ports.ts';
-import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
+import { extractOutgoingTaintSpecForTool, type PolicyRequest } from '@goodvibes/policy';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import {
   createUniversalHttpMcpHandler,
@@ -76,6 +76,13 @@ import { createBunWebsocketHandler } from './ws-handler.ts';
 
 /** So much of the event stream is made before its reader takes it. */
 const SSE_QUEUE_BYTES = 65_536;
+/**
+ * WebKit on Linux, which the desktop app shows its pages with there: of a piece of an answer that goes on it gives the page
+ * the first 124 bytes, and often the rest only when more comes.
+ */
+const holdsPiecesBack = (browser: string | null): boolean => browser !== null && /\bLinux\b.*\bAppleWebKit\//.test(browser) && !browser.includes('Chrome/');
+/** After such pauses more comes for it. The first one can be too early on a busy computer. */
+const MORE_AFTER_MS = [30, 220, 750] as const;
 /** Apps up to 4.4.0 end the stream at a line over 4 MB, `data: ` counted, and get to the same line again. */
 const OLDER_CLIENT_LINE_CHARS = 4 * 1024 * 1024 - 16;
 
@@ -463,7 +470,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       const mode = sink.getSetting<PermissionMode>('permissions.mode', 'ask');
       const mcpTaintSpec = extractOutgoingTaintSpecForTool(req.toolName, argsRec);
       const mcpOwnerEmail = live.ownerProfileStore?.get()?.email?.trim();
-      const dec = await policy.evaluate({
+      const asked: PolicyRequest = {
         sessionId: sid,
         workspaceRoot: req.workspaceRoot,
         ...(req.additionalWorkspaceRoots && req.additionalWorkspaceRoots.length > 0
@@ -484,10 +491,12 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         ...(mcpOwnerEmail ? { ownerAddresses: [mcpOwnerEmail] } : {}),
         ...(cmd ? { command: cmd } : {}),
         ...(targetPaths.length > 0 ? { targetPaths } : {}),
-      });
+      };
+      const dec = await policy.evaluate(asked);
       return {
         allowed: dec.action === 'allow',
         reason: dec.reason,
+        ...(dec.action === 'allow' && policy.hasConfirmed(asked, dec.deletes ?? []) ? { confirmedByUser: true } : {}),
         ...(dec.action !== 'deny' && dec.isolateNetwork === true ? { isolateNetwork: true } : {}),
         isReadOnlySession: mode === 'plan',
       };
@@ -687,11 +696,17 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           const goOnWithLongEvents = (): void => {
             for (let [first] = longEvents; first && isLineFree() && !closed; [first] = longEvents) {
               const next = first.parts.next();
-              if (next.done) longEvents.shift();
-              else enqueueText(next.value);
+              if (next.done) {
+                longEvents.shift();
+                sendMoreSoon();
+              } else enqueueText(next.value);
             }
           };
           const enqueueText = (text: string): void => {
+            write(text);
+            sendMoreSoon();
+          };
+          const write = (text: string): void => {
             if (closed) return;
             const bytes = encoder.encode(text);
             hasWritten = true;
@@ -701,6 +716,18 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             } catch {
               cleanup();
             }
+          };
+          const needsMore = holdsPiecesBack(req.headers.get('user-agent'));
+          let moreTimer: ReturnType<typeof setTimeout> | undefined;
+          const sendMoreSoon = (pauses: readonly number[] = MORE_AFTER_MS): void => {
+            clearTimeout(moreTimer);
+            const [pause, ...others] = pauses;
+            if (!needsMore || closed || pause === undefined) return;
+            moreTimer = setTimeout(() => {
+              if (hasRoom()) write(':\n\n');
+              sendMoreSoon(others);
+            }, pause);
+            unrefTimer(moreTimer);
           };
           let currentPrincipal: AuthPrincipal = principal;
           const revalidateSsePrincipal = (): AuthPrincipal | null => {
@@ -858,6 +885,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             feed.end();
             portions.end();
             longEvents.length = 0;
+            clearTimeout(moreTimer);
             notes.clear();
             if (keepAlive) {
               clearInterval(keepAlive);
@@ -1238,6 +1266,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         );
       }
       const login = { ...liveAuth, relayCode: req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined, isRelayed: reqIsRelayed };
+      const callId = typeof rec['callId'] === 'string' && rec['callId'].length <= 256 ? rec['callId'] : undefined;
       const res = await requestPrincipalStorage.run(livePrincipal, () =>
         requestLoginStorage.run(login, () =>
           requestTransportStorage.run(reqTransport, () =>
@@ -1250,10 +1279,10 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
                     idempotencyKey,
                     (method, riskClass) => auth.authorizeDaemonRpc(livePrincipal, method, riskClass),
                     toPrincipalIdempotencyScope(livePrincipal),
-                    typeof rec['callId'] === 'string' && rec['callId'].length <= 256 ? rec['callId'] : undefined,
+                    callId,
                   );
-                  // A step run for another machine ends when that machine drops the request.
-                  return methodName === 'workflows.executeStep' ? stepCallStorage.run({ signal: req.signal }, invoke) : invoke();
+                  // A step run for another machine ends when that machine drops the request, unless it can ask after it by its name.
+                  return methodName === 'workflows.executeStep' && !callId ? stepCallStorage.run({ signal: req.signal }, invoke) : invoke();
                 }),
               ),
             ),

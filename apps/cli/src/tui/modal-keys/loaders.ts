@@ -2,8 +2,11 @@ import { relative, resolve } from 'node:path';
 import { channelKindName, channelListener, contractRounds, isUnknownMethod, listeningText, missingSecretsText, readWholeList, unchangeableReason, whyNotDone, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
   firstChars,
+  hiddenPartLine,
   hookEndText,
   hookText,
+  isMcpServerLeaving,
+  MCP_LOOK_EVERY_MS,
   parseDiffLines,
   SCHEDULES_AND_WATCHERS,
   scheduleTimeText,
@@ -34,6 +37,7 @@ import {
   type SettingsTopic,
 } from '../modals.ts';
 import { loadChangedFiles } from '../git-changes.ts';
+import { mcpFormAfter, mcpPlaceAfter, type McpForm } from '../mcp-form.ts';
 import { describeTool } from '../tool-words.ts';
 import type { ListedWorkflow } from '../modals/inspectors.ts';
 import { dayOrTime, oneLine } from '../modals/mail.ts';
@@ -89,8 +93,14 @@ export async function readMcpServers(tui: TuiSessionState): Promise<McpServersRe
   }
 }
 
+type McpScreen = Extract<ActiveWorkspaceModal, { kind: 'mcp' }>;
+
+/** One that only goes when its running calls have ended is no longer there for anything else. */
+export const mcpServerNamed = ({ servers }: Pick<McpScreen, 'servers'>, id: string | undefined): McpWorkspaceServerEntry | undefined =>
+  servers.find((srv) => srv.id === id && !isMcpServerLeaving(srv));
+
 /** The selected server stays selected. When the servers could not be read, those it had stay, and it says so. */
-export function showMcpServers(wm: Extract<ActiveWorkspaceModal, { kind: 'mcp' }>, { servers, problem }: McpServersRead): void {
+export function showMcpServers(wm: McpScreen, { servers, problem }: McpServersRead): void {
   wm.problem = problem;
   if (!servers) return;
   const selected = filterMcpServers(wm.servers, wm.query)[wm.selectedIndex]?.id;
@@ -98,40 +108,74 @@ export function showMcpServers(wm: Extract<ActiveWorkspaceModal, { kind: 'mcp' }
   const shown = filterMcpServers(servers, wm.query);
   const at = shown.findIndex((srv) => srv.id === selected);
   wm.selectedIndex = at === -1 ? Math.max(0, Math.min(wm.selectedIndex, shown.length - 1)) : at;
+  if (wm.confirmRemoveId && !mcpServerNamed(wm, wm.confirmRemoveId)) {
+    wm.confirmRemoveId = undefined;
+    mcpConfirmRemoveExpiresMap.delete(wm);
+  }
+  // What is being saved can be in the list before the answer is here
+  if (!isModalInFlight(wm, 'mcp:save')) showInMcpForm(wm);
 }
 
-const MCP_REFRESH_MS = 3_000;
-/** While a server is being started. */
-const MCP_STARTING_REFRESH_MS = 500;
+/** Takes over in the open form what was changed elsewhere. */
+export function showInMcpForm(wm: McpScreen): void {
+  const { mode, form: before, editing: was } = wm;
+  if (mode !== 'form' || !was) return;
+  const { form, editing } = mcpFormAfter(before, was, mcpServerNamed(wm, was.id));
+  const hiddenLine = ({ target, transport }: McpForm): string | undefined => hiddenPartLine(target, transport === 'stdio');
+  if (wm.statusNotice !== undefined && wm.statusNotice === hiddenLine(was.saved)) wm.statusNotice = hiddenLine(form);
+  wm.formField = mcpPlaceAfter(before, wm.formField, form);
+  wm.form = form;
+  wm.editing = editing;
+}
 
-/** A server can end or come back at any time: the open window shows it. */
-export function keepMcpModalUpToDate(
-  tui: TuiSessionState,
-  wm: Extract<ActiveWorkspaceModal, { kind: 'mcp' }>,
-  renderNow: () => void,
-): void {
-  let isReading = false;
-  let readAt = Date.now();
-  const timer = setInterval(() => {
-    if (tui.closed || tui.activeWorkspaceModal !== wm) {
-      clearInterval(timer);
-      return;
+/** The windows whose servers are being read, and whether something changed since that began. */
+const mcpUnderWay = new WeakMap<ActiveWorkspaceModal, { isDue: boolean }>();
+
+/**
+ * Reads the servers again for the window that is open, when they were changed anywhere or stand differently. Once at a
+ * time, so that they are also shown while they go on changing.
+ */
+export async function refreshMcpServers(tui: TuiSessionState, renderNow: () => void): Promise<void> {
+  const wm = tui.activeWorkspaceModal;
+  if (wm?.kind !== 'mcp' && !(wm?.kind === 'settings' && wm.mcpServerCount !== undefined)) return;
+  const running = mcpUnderWay.get(wm);
+  if (running) {
+    running.isDue = true;
+    return;
+  }
+  const reading = { isDue: true };
+  mcpUnderWay.set(wm, reading);
+  const { hostGen } = tui;
+  const isShown = (): boolean => !tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm;
+  while (reading.isDue && isShown()) {
+    reading.isDue = false;
+    const { mcpLoadSeq } = tui;
+    const read = await readMcpServers(tui);
+    if (!isShown()) break;
+    if (tui.mcpLoadSeq !== mcpLoadSeq) {
+      // It may have been read before what was done here meanwhile
+      reading.isDue = true;
+      continue;
     }
-    if (isReading || wm.mode !== 'browse') return;
-    if (Date.now() - readAt < MCP_REFRESH_MS && !wm.servers.some((srv) => srv.isStarting)) return;
-    isReading = true;
-    readAt = Date.now();
-    const { hostGen, mcpLoadSeq } = tui;
-    void readMcpServers(tui)
-      .then((read) => {
-        if (tui.closed || tui.hostGen !== hostGen || tui.mcpLoadSeq !== mcpLoadSeq || tui.activeWorkspaceModal !== wm) return;
-        showMcpServers(wm, read);
-        renderNow();
-      })
-      .finally(() => {
-        isReading = false;
-      });
-  }, MCP_STARTING_REFRESH_MS);
+    if (wm.kind === 'mcp') showMcpServers(wm, read);
+    else if (read.servers) showMcpServerCount(wm, read.servers.length);
+    renderNow();
+  }
+  mcpUnderWay.delete(wm);
+}
+
+/** The number at the row that opens the MCP servers. */
+function showMcpServerCount(wm: Extract<ActiveWorkspaceModal, { kind: 'settings' }>, count: number): void {
+  wm.mcpServerCount = count;
+  wm.entries = wm.entries.map((entry) => (entry.id === 'open:mcp' ? { ...entry, value: String(count) } : entry));
+}
+
+/** An address says nothing when it goes away: the open window looks for it now and then. */
+export function keepMcpModalUpToDate(tui: TuiSessionState, wm: McpScreen, renderNow: () => void): void {
+  const timer = setInterval(() => {
+    if (tui.closed || tui.activeWorkspaceModal !== wm) clearInterval(timer);
+    else void refreshMcpServers(tui, renderNow);
+  }, MCP_LOOK_EVERY_MS);
   unrefTimer(timer);
 }
 

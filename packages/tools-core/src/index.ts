@@ -105,6 +105,7 @@ export { globAsData, grepAsData, SEARCH_RULES } from './search-as-data.ts';
 export { globFiles, grepFiles, type FoundFiles, type FoundMatches, type GlobInput, type GrepInput } from './search-tools.ts';
 export { NO_TEMPORARY_FILE } from './session-files.ts';
 export { HEAD_BYTES, showFile, wholeSize } from './shown-file.ts';
+export { readWebPage } from './web-page.ts';
 export { SEARCH_KEYS } from './web-search.ts';
 export { fromColumn, MAX_READ_OUTPUT_CHARS, rangeOf, showFolder, type ReadInput, type SomeLines } from './text-lines.ts';
 
@@ -266,6 +267,8 @@ export interface ToolExecutionContext {
     readonly targetPaths: readonly string[];
     readonly again: (found: FoundTarget) => Promise<{ readonly allowed: boolean; readonly reason?: string | undefined }>;
   } | undefined;
+  /** The user approved exactly this call. What a script calls has an answer of its own, never the one for the script. */
+  readonly confirmedByUser?: true | undefined;
   /** Optional attached workspace roots permitted for multi-repo sessions. */
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   /** Optional read-only workspace roots that may be read/searched but NEVER written. */
@@ -1784,6 +1787,7 @@ export class ToolRegistry {
           workspaceRoot: ctx.workspaceRoot,
           sessionId: ctx.sessionId,
           signal: ctx.signal,
+          confirmedByUser: ctx.confirmedByUser,
           onProgress: ctx.onProgress,
           openFile: (path) => openForTool(ctx, path, this.folderOf?.(ctx.sessionId), this.sessionFiles),
           ...(reg.writesPath ? { saveFile: (path: string, bytes: Uint8Array) => writeNewFile(ctx, path, bytes) } : {}),

@@ -746,6 +746,9 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
   let currentSubsection: string | undefined;
   const entries: ParsedConfigEntry[] = [];
 
+  const mistake = (): GitHardeningError =>
+    new GitHardeningError(`Git can't read its settings in "${filePath}": there is a mistake in line ${text.slice(0, pos).split('\n').length}.`);
+
   const skipHorizWs = (): void => {
     while (pos < len && (text[pos] === ' ' || text[pos] === '\t' || text[pos] === '\r')) {
       pos += 1;
@@ -778,13 +781,7 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
         pos += 1;
       }
       const section = text.slice(secStart, pos).toLowerCase();
-      if (!section) {
-        throw new GitHardeningError(`Malformed section header in "${filePath}": empty section name`);
-      }
-
-      if (pos >= len) {
-        throw new GitHardeningError(`Malformed section header in "${filePath}": unexpected EOF`);
-      }
+      if (!section || pos >= len) throw mistake();
 
       const delim = text[pos]!;
       if (delim === ']') {
@@ -798,29 +795,20 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
         while (pos < len && text[pos] !== ']' && text[pos] !== '\n' && text[pos] !== '[' && text[pos] !== '"') {
           pos += 1;
         }
-        if (pos >= len || text[pos] !== ']') {
-          throw new GitHardeningError(`Malformed legacy section header in "${filePath}"`);
-        }
         const sub = text.slice(subStart, pos).toLowerCase();
-        if (!sub) {
-          throw new GitHardeningError(`Malformed legacy section header in "${filePath}": empty subsection`);
-        }
+        if (!sub || pos >= len || text[pos] !== ']') throw mistake();
         pos += 1;
         currentSection = section;
         currentSubsection = sub;
       } else if (delim === ' ' || delim === '\t' || delim === '\r') {
         skipHorizWs();
-        if (pos >= len || text[pos] !== '"') {
-          throw new GitHardeningError(`Malformed section header in "${filePath}": expected quoted subsection`);
-        }
+        if (pos >= len || text[pos] !== '"') throw mistake();
         pos += 1;
         let sub = '';
         let closed = false;
         while (pos < len) {
           const c = text[pos]!;
-          if (c === '\n') {
-            throw new GitHardeningError(`Malformed section header in "${filePath}": unclosed subsection quote`);
-          }
+          if (c === '\n') throw mistake();
           if (c === '"') {
             pos += 1;
             closed = true;
@@ -828,9 +816,7 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
           }
           if (c === '\\') {
             pos += 1;
-            if (pos >= len || text[pos] === '\n') {
-              throw new GitHardeningError(`Malformed section header in "${filePath}": invalid escape in subsection`);
-            }
+            if (pos >= len || text[pos] === '\n') throw mistake();
             sub += text[pos]!;
             pos += 1;
           } else {
@@ -838,25 +824,17 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
             pos += 1;
           }
         }
-        if (!closed || pos >= len || text[pos] !== ']') {
-          throw new GitHardeningError(`Malformed section header in "${filePath}": missing closing ]`);
-        }
+        if (!closed || pos >= len || text[pos] !== ']') throw mistake();
         pos += 1;
         currentSection = section;
         currentSubsection = sub;
       } else {
-        throw new GitHardeningError(`Malformed section header in "${filePath}": unexpected "${delim}"`);
+        throw mistake();
       }
       continue;
     }
 
-    if (currentSection === undefined) {
-      throw new GitHardeningError(`Malformed git config in "${filePath}": entry before any section header`);
-    }
-
-    if (!isKeyStartChar(ch)) {
-      throw new GitHardeningError(`Malformed git config in "${filePath}": invalid key start "${ch}"`);
-    }
+    if (currentSection === undefined || !isKeyStartChar(ch)) throw mistake();
     const keyStart = pos;
     pos += 1;
     while (pos < len && isSectionNameChar(text[pos]!)) {
@@ -899,9 +877,7 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
           pos += 1;
         } else if (c === '\\') {
           pos += 1;
-          if (pos >= len) {
-            throw new GitHardeningError(`Malformed git config in "${filePath}": trailing backslash`);
-          }
+          if (pos >= len) throw mistake();
           const esc = text[pos]!;
           pos += 1;
           if (esc === '\n') {
@@ -913,12 +889,10 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
             else if (esc === 't') buf += '\t';
             else if (esc === 'b') buf += '\b';
             else if (esc === '"' || esc === '\\') buf += esc;
-            else {
-              throw new GitHardeningError(`Malformed git config in "${filePath}": invalid escape \\${esc}`);
-            }
+            else throw mistake();
           }
         } else if (inQuotes && c === '\n') {
-          throw new GitHardeningError(`Malformed git config in "${filePath}": unclosed quote in value`);
+          throw mistake();
         } else if (!inQuotes && (c === ' ' || c === '\t' || c === '\r')) {
           if (buf.length > 0 || trailingUnquotedWs.length > 0) {
             trailingUnquotedWs += c;
@@ -931,12 +905,10 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
           pos += 1;
         }
       }
-      if (inQuotes) {
-        throw new GitHardeningError(`Malformed git config in "${filePath}": unclosed quote at EOF`);
-      }
+      if (inQuotes) throw mistake();
       value = buf;
     } else {
-      throw new GitHardeningError(`Malformed git config in "${filePath}": unexpected "${text[pos]!}" after key "${key}"`);
+      throw mistake();
     }
 
     entries.push({ section: currentSection, subsection: currentSubsection, key, value });

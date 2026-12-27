@@ -21,25 +21,27 @@ import {
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
 import { lazy, loadPart, whenIdle } from './lib/lazy-part.ts';
 import { hasOpenModal } from './lib/modal-stack-state.ts';
+import type { Renamed } from './lib/new-names.ts';
+import { messageField } from './lib/notice-place.ts';
+import { dropBegunLetter, noteShortcut } from './lib/one-press.ts';
 import { forgetPlace, pageBefore, placeBefore, usePlaceState } from './lib/page-place.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from './lib/permission-mode-guard.ts';
 import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui-state.ts';
 import { resolvePushHostScope } from './lib/push-scope.ts';
 import { hasDestination, mayDoEverything } from './lib/rights.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
-import { isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
+import { isInputMethodKey, isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
 import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
 import { keepShareSignIn, setSharePageState, sharePageState } from './lib/share-page.ts';
 import { sayWhatIsShown } from './lib/shown-here.ts';
 import { isStepUpCancelledError } from './lib/step-up-rpc.ts';
-import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WorkSubTab } from './lib/work-deeplink.ts';
+import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WayIn, type WorkSubTab } from './lib/work-deeplink.ts';
 import { AppTopbar } from './app/AppTopbar.tsx';
 import { ArtifactsPanelBridge, ClientStateBridge } from './app/ClientStoreBridge.tsx';
 import { performSignOutReset, type SignOutResetHooks } from './app/signout-reset.ts';
 import type { AppPaletteContext, AppSlashCommandContext } from './app/commands-and-palette.ts';
 import {
-  buildClientRoutes, buildClusterMembershipNodes, normalizeHttpBaseUrl,
-  readHashDestination, resolveClusterPeerEnvironmentId, type Destination,
+  buildClientRoutes, normalizeHttpBaseUrl, readHashDestination, type Destination,
 } from './app/routes-and-cluster.ts';
 import { useChatPlaces } from './app/use-chat-places.ts';
 import { useClientPool, type PendingPairInfo } from './app/useClientPool.ts';
@@ -231,8 +233,7 @@ export function formatSessionDeleteOutcome(
 }
 
 export {
-  buildClientRoutes, buildClusterMembershipNodes, normalizeHttpBaseUrl, performSignOutReset,
-  resolveClusterPeerEnvironmentId, type AppPaletteContext, type AppSlashCommandContext, type SignOutResetHooks,
+  buildClientRoutes, normalizeHttpBaseUrl, performSignOutReset, type AppPaletteContext, type AppSlashCommandContext, type SignOutResetHooks,
 };
 
 const AfterStart = lazy(() => import('./components/AfterStart.tsx').then((m) => ({ default: m.AfterStart })));
@@ -276,7 +277,7 @@ export function App() {
   const [hostEpoch, setHostEpoch] = useState<number>(1);
   const [activeClientState, setActiveClientState] = useState<GoodVibesClient | null>(null);
   const [wantedDestination, setDestination] = useState<Destination>(readHashDestination);
-  const [placesInitialTab, setPlacesInitialTab] = useState<TabDeepLinkRequest<'mcp' | 'phone' | 'tailscale'> | undefined>(() => {
+  const [placesInitialTab, setPlacesInitialTab] = useState<TabDeepLinkRequest<'mcp' | 'phone' | WayIn> | undefined>(() => {
     const rawHash = typeof window !== 'undefined' ? window.location.hash : '';
     return normalizeDeepLinkPath(rawHash).split('?')[0] === 'phone' ? { tab: 'phone', seq: 1 } : undefined;
   });
@@ -294,10 +295,6 @@ export function App() {
   const [inspectorOpen, setInspectorOpen] = usePlaceState<boolean>('inspector', false);
   const [accountMenuOpen, setAccountMenuOpen] = useState<boolean>(false);
   const [showFilterInput, setShowFilterInput] = usePlaceState<boolean>('chats.search', false);
-  const [lastBaseTheme, setLastBaseTheme] = useState<'dark' | 'light' | 'auto'>(() => {
-    const saved = safeGetLocalStorage('gv_theme') as UiTheme | null;
-    return saved === 'light' || saved === 'auto' ? saved : 'dark';
-  });
   const {
     inspectorTab,
     setInspectorTab,
@@ -358,10 +355,6 @@ export function App() {
     readonly preservedWorktrees?: readonly PreservedWorktreeSummary[] | undefined;
   } | null>(null);
   const [confirmYoloPending, setConfirmYoloPending] = useState<null | 'autonomy' | 'permission-mode'>(null);
-  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
-  const [renameText, setRenameText] = useState('');
-  const renameTextRef = useRef(renameText);
-  renameTextRef.current = renameText;
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [workspaceTrustPrompt, setWorkspaceTrustPrompt] = useState<{
     readonly path: string;
@@ -379,7 +372,13 @@ export function App() {
   });
 
   // Persisted UI preferences
-  const [theme, setTheme] = useState<UiTheme>(() => (safeGetLocalStorage('gv_theme') as UiTheme) || 'dark');
+  const [isNeon, setIsNeon] = useState<boolean>(() => safeGetLocalStorage('gv_theme') === 'neon');
+  /** The theme without GoodVibes Neon: it is there again when Neon is switched off. */
+  const [baseTheme, setBaseTheme] = useState<Exclude<UiTheme, 'neon'>>(() => {
+    const saved = safeGetLocalStorage(isNeon ? 'gv_theme_before_neon' : 'gv_theme');
+    return saved === 'light' || saved === 'auto' ? saved : 'dark';
+  });
+  const theme: UiTheme = isNeon ? 'neon' : baseTheme;
   const [density, setDensity] = useState<UiDensity>(() => (safeGetLocalStorage('gv_density') as UiDensity) || 'comfortable');
   const [reducedMotion, setReducedMotion] = useState<boolean>(() => safeGetLocalStorage('gv_reduced_motion') === '1');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('medium');
@@ -444,8 +443,6 @@ export function App() {
       return null;
     });
     setReasoningEffort('medium');
-    setRenamingSessionId(null);
-    setRenameText('');
     if (opts.isInitialBootstrapConnect) {
       restorePluginUiState(opts.envId);
     } else {
@@ -457,8 +454,6 @@ export function App() {
     setConfirmDeleteId(null);
     setPreservedWorktreeConfirm(null);
     setConfirmYoloPending(null);
-    setRenamingSessionId(null);
-    setRenameText('');
     // A page that was just loaded again also comes here, when it is connected over a relay.
     setActiveSessionId(placeBefore('chat'));
     setSelectedProjectId(placeBefore('chats.project') ?? 'all');
@@ -476,8 +471,6 @@ export function App() {
     setConfirmYoloPending(null);
     setConfirmDenyApproval(null);
     setReasoningEffort('medium');
-    setRenamingSessionId(null);
-    setRenameText('');
     setActiveSessionId(undefined);
     setSelectedProjectId('all');
     setFocusApprovalId(undefined);
@@ -503,7 +496,6 @@ export function App() {
     setConfirmYoloPending(null);
     setConfirmDenyApproval(null);
     setReasoningEffort('medium');
-    setRenamingSessionId(null);
     setActiveSessionId(undefined);
     setSelectedProjectId('all');
     setFilterText('');
@@ -629,15 +621,11 @@ export function App() {
   }, [accountMenuOpen]);
 
   const handleSelectTheme = useCallback((next: UiTheme): void => {
-    if (next !== 'neon') {
-      setLastBaseTheme(next);
-    }
-    setTheme(next);
+    setIsNeon(next === 'neon');
+    if (next !== 'neon') setBaseTheme(next);
   }, []);
 
-  const toggleNeonTheme = useCallback((): void => {
-    setTheme((prev) => (prev === 'neon' ? lastBaseTheme : 'neon'));
-  }, [lastBaseTheme]);
+  const toggleNeonTheme = useCallback((): void => setIsNeon((prev) => !prev), []);
 
   // Apply theme, density, and reduced-motion attributes on document root (and track OS changes for 'auto')
   useEffect(() => {
@@ -652,6 +640,7 @@ export function App() {
     document.documentElement.setAttribute('data-density', density);
     document.documentElement.setAttribute('data-reduced-motion', reducedMotion ? 'true' : 'false');
     safeSetLocalStorage('gv_theme', theme);
+    safeSetLocalStorage('gv_theme_before_neon', baseTheme);
     safeSetLocalStorage('gv_density', density);
     safeSetLocalStorage('gv_reduced_motion', reducedMotion ? '1' : '0');
 
@@ -664,7 +653,7 @@ export function App() {
       }
     }
     return undefined;
-  }, [theme, density, reducedMotion]);
+  }, [theme, baseTheme, density, reducedMotion]);
 
   /** The page and the chat that are open now, for what asks after a wait. */
   const placeRef = useRef({ destination, activeSessionId });
@@ -1270,14 +1259,21 @@ export function App() {
     });
   }, [activeCwd, activeSessionId, callWithStepUp, ensureSession, handleForkSession, handleNewChat, navigate, notify, openInspector, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, rights]);
 
+  /** The key of the last shortcut, for as long as nothing else was pressed. */
+  const shortcutKeyRef = useRef<string | undefined>(undefined);
+
   // Global keyboard shortcuts (Ctrl/Cmd+K/P, Ctrl/Cmd+J, Alt+N, Ctrl/Cmd+B, Ctrl/Cmd+,, Esc, ?)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       if (signedOut || e.defaultPrevented) return;
+      if (!e.repeat) shortcutKeyRef.current = undefined;
+      // Held down, it stays the one press it was, also when a window has opened since: the browser would print on Ctrl+P.
+      else if (shortcutKeyRef.current === e.code) { e.preventDefault(); return; }
       if (hasOpenModal()) return;
       const inInput = isEditableKeyTarget(e.target);
       const action = evaluateAppGlobalShortcut({
         key: e.key,
+        code: e.code,
         ctrlKey: e.ctrlKey,
         metaKey: e.metaKey,
         altKey: e.altKey,
@@ -1289,39 +1285,39 @@ export function App() {
         activeElement: typeof document !== 'undefined' ? document.activeElement : null,
         doc: typeof document !== 'undefined' ? document : null,
       });
-      if (action === 'palette') {
+      if (action !== 'ignore' && action !== 'escape') {
         e.preventDefault();
+        shortcutKeyRef.current = e.code;
+        noteShortcut();
+        if (e.key === 'Dead') dropBegunLetter();
+        if (e.repeat) return;
+      }
+      if (action === 'palette') {
         setPaletteOpen((v) => !v);
         return;
       }
       if (action === 'inspector') {
-        e.preventDefault();
         toggleInspector();
         return;
       }
       if (action === 'new_chat') {
-        e.preventDefault();
         void handleNewChat();
         return;
       }
       if (action === 'artifacts') {
-        e.preventDefault();
         setArtifactsOpen((v) => !v);
         return;
       }
       if (action === 'sidebar') {
-        e.preventDefault();
         toggleSidebar();
         return;
       }
       if (action === 'settings') {
-        e.preventDefault();
         if (settingsOpen) setSettingsOpen(false);
         else openSettingsTab();
         return;
       }
       if (action === 'shortcuts') {
-        e.preventDefault();
         setShortcutsOpen((v) => !v);
         return;
       }
@@ -1346,9 +1342,13 @@ export function App() {
         ) {
           return;
         }
-        if (renamingSessionId !== null || inInput) return;
+        // In the message box, an open list or a suggestion takes the key before it gets here.
+        if (inInput && e.target !== messageField()) return;
         if (document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"], .gv-modal-backdrop')) return;
-        if (destination === 'chat' && activeSession?.status === 'running' && activeSessionId) {
+        // A second stop ends the program at once, so a key that is held down stops only once.
+        if (e.repeat || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || isInputMethodKey({ nativeEvent: e })) return;
+        const isAnswering = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
+        if (destination === 'chat' && isAnswering && activeSessionId) {
           void callWithStepUp('turn.cancel', { sessionId: activeSessionId }).catch((err) => {
             if (!isStepUpCancelledError(err)) notify(errMsg(err), 'error');
           });
@@ -1357,7 +1357,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, openSettingsTab, paletteOpen, pluginQuestion, preservedWorktreeConfirm, renamingSessionId, settingsOpen, sharePasscodePrompt, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
+  }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, openSettingsTab, paletteOpen, pluginQuestion, preservedWorktreeConfirm, settingsOpen, sharePasscodePrompt, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
 
   const paletteContext: AppPaletteContext = useMemo(() => ({
     rights,
@@ -1404,22 +1404,19 @@ export function App() {
       : [];
   });
 
-  const handleCommitRename = useCallback(async (sessionId: string): Promise<void> => {
+  const handleRename = useCallback(async (sessionId: string, title: string): Promise<Renamed> => {
+    // Deleted while its name was typed, or on the computer that was shown before.
+    if (!clientRef.current?.getState().sessions.some(({ id }) => id === sessionId)) return 'failed';
     const reqEpoch = hostEpochRef.current;
-    const nextTitle = renameText.trim();
     try {
-      await callWithStepUp('session.update', { sessionId, title: nextTitle });
+      await callWithStepUp('session.update', { sessionId, title });
+      return 'saved';
     } catch (err) {
-      if (hostEpochRef.current !== reqEpoch) return;
-      if (!isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-      // The new title is still typed there. The field takes the focus, so it stays closed while something else is being written.
-      if (!isEditableKeyTarget(document.activeElement)) setRenamingSessionId((now) => now ?? sessionId);
-      return;
+      if (isStepUpCancelledError(err)) return 'not confirmed';
+      if (hostEpochRef.current === reqEpoch) notify(errMsg(err), 'error');
+      return 'failed';
     }
-    if (hostEpochRef.current === reqEpoch && renameTextRef.current === renameText) {
-      setRenamingSessionId((prev) => (prev === sessionId ? null : prev));
-    }
-  }, [callWithStepUp, notify, renameText]);
+  }, [callWithStepUp, notify]);
 
   const handleRespondPluginPrompt = useCallback(async (resp: {
     readonly promptId: string;
@@ -1575,15 +1572,7 @@ export function App() {
             filteredSessions={filteredSessions}
             secretPrompts={pendingSecretPrompts}
             activeSessionId={activeSessionId}
-            renamingSessionId={renamingSessionId}
-            renameText={renameText}
-            onChangeRenameText={setRenameText}
-            onStartRename={(id, title) => {
-              setRenamingSessionId(id);
-              setRenameText(title);
-            }}
-            onCommitRename={handleCommitRename}
-            onCancelRename={() => setRenamingSessionId(null)}
+            onRename={handleRename}
             onSelectSession={(id) => {
               setActiveSessionId(id);
               navigate('chat');
@@ -1871,10 +1860,10 @@ export function App() {
                     setInspectorOpen(false);
                     openPluginPage(key);
                   }}
-                  onOpenTailscale={() => {
+                  onOpenWayIn={(tab) => {
                     setInspectorOpen(false);
                     navigate('places');
-                    setPlacesInitialTab({ tab: 'tailscale', seq: ++deepLinkSeqRef.current });
+                    setPlacesInitialTab({ tab, seq: ++deepLinkSeqRef.current });
                   }}
                   activeCwd={activeCwd}
                   activeProjectId={activeProject?.id}
@@ -1911,6 +1900,7 @@ export function App() {
                 reducedMotion={reducedMotion}
                 reasoningEffort={reasoningEffort}
                 onChangeTheme={handleSelectTheme}
+                onToggleNeonTheme={toggleNeonTheme}
                 onChangeDensity={setDensity}
                 onChangeReducedMotion={setReducedMotion}
                 onChangeReasoningEffort={handleReasoningEffortChange}

@@ -1,5 +1,5 @@
 import { diffOutput, diffText, firstChars, MAX_TOOL_OUTPUT_KEPT_CHARS, type ToolOutput } from '@goodvibes/contracts';
-import { displayPath } from '@goodvibes/driver-core';
+import { displayPath, type DriverCallOutcome } from '@goodvibes/driver-core';
 import { linesOfEdits, type Edit } from './edit-lines.ts';
 import { asRecord, extractAcpPlainText } from './protocol.ts';
 import { joinWriteTargets, writeTargets, type WriteTargets } from './write-targets.ts';
@@ -105,6 +105,25 @@ export function mergeAcpToolCall(prev: AcpToolCallState | undefined, update: Rec
     rawOutput: update['rawOutput'] ?? prev?.rawOutput,
     writes: joinWriteTargets(prev?.writes, writeTargets(update)),
     shown: prev?.shown === true || (update['sessionUpdate'] ?? update['type']) === 'tool_call' || title !== '' || kind !== undefined,
+  };
+}
+
+/** What the row of a call says that has ended. `error`: what its last report gives as the reason. */
+export function acpCallOutcome(
+  call: AcpToolCallState,
+  status: DriverCallOutcome['status'],
+  error: unknown,
+  cwd: string,
+  textBefore?: (path: string) => string | undefined,
+): DriverCallOutcome {
+  const said = firstChars(extractAcpPlainText(error) || extractAcpPlainText(call.content) || extractAcpPlainText(call.rawOutput), 200);
+  const detail = said || call.label;
+  if (status === 'cancelled') return { status, detail };
+  return {
+    status,
+    detail,
+    ...(status === 'error' ? { error: said || 'Tool failed' } : {}),
+    output: acpToolOutput(call, cwd, textBefore),
   };
 }
 

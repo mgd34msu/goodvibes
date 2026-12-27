@@ -5,6 +5,7 @@ import {
   acpSelection,
   ApprovalAnswerSchema,
   ApprovalScopeSchema,
+  asOneMessage,
   AttachmentRecordSchema,
   AutonomyLevelSchema,
   autonomyLevelToPermissionMode,
@@ -14,6 +15,7 @@ import {
   foldedSearchTerms,
   foldSearchText,
   HandoffSecurityStateSchema,
+  isInConversation,
   MessageMarksSchema,
   NO_LONGER_WAITS,
   noSuchChat,
@@ -28,18 +30,21 @@ import {
   sentParts,
   STREAM_FILES_CHARS,
   THINKING_OPTION,
+  whyNotIdle,
   withFilesUpTo,
   withValue,
   type AttachmentRecord,
   type DriverId,
   type ModuleContext,
   type PermissionMode,
+  type RpcCall,
   type SessionEvent,
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { answerAboutPdf } from '@goodvibes/documents/pdf';
 import {
   COMPACT_COMMAND,
+  orAborted,
   programCommand,
   SteerNotPossibleError,
   SteerNotSentError,
@@ -53,6 +58,7 @@ import {
   createContextEdit,
   describeSummary,
   estimateConversationTokens,
+  messageCount,
   NothingToCompactError,
   withoutStopped,
   type CompactableMessage,
@@ -110,10 +116,11 @@ import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
 import type { PlaceOfComputer } from './other-computer.ts';
+import { refusedByHook, refusedByPlugin } from './refused-by-hook.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
 import { roomForTexts } from './texts-in-window.ts';
 import { withoutHeld, withoutHeldTexts } from './texts-once.ts';
-import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel, whyNotIdle } from './turn-driver.ts';
+import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { turnOutcome } from './turn-outcome.ts';
 
 /** Up to here nobody has to look for the model that would be chosen. */
@@ -172,6 +179,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   /** What the user writes may answer a purchase that waits in the session. Others who write there don't answer it. */
   const offerToPurchase = (sessionId: string, text: string): void => {
     if (isAdminPrincipal(requestPrincipalStorage.getStore())) live.activePaymentsHandle?.userWrote(sessionId, text);
+  };
+  /** The same for a change of a message that waits, and for what the user writes in answer to a question of the agent. */
+  const noteForBank = (sessionId: string, text: string | undefined): void => {
+    if (text && isAdminPrincipal(requestPrincipalStorage.getStore())) live.activePaymentsHandle?.wroteForBank(sessionId, text);
   };
 
   const assertSessionScope = (sessionId: string): void => {
@@ -265,7 +276,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       reasoningEffort: ReasoningEffortSchema.optional(),
       systemPrompt: z.string().optional(),
     }),
-    handler: async (p) => {
+    handler: async (p, call) => {
       const caller = requestPrincipalStorage.getStore();
       if (!isPrincipalAllowedProject(caller, p.projectId)) throw notAllowed(whyNotThat(caller));
       if (
@@ -290,7 +301,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(p.driverId !== undefined ? { driverId: p.driverId } : {}),
         ...(p.model !== undefined ? { model: p.model } : {}),
         source: 'rpc',
-      });
+      }, call?.signal);
       const created = engine.createSession({
         projectId: p.projectId,
         ...(p.parentSessionId !== undefined ? { parentSessionId: p.parentSessionId } : {}),
@@ -352,7 +363,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const existing = sink.getSession(p.sessionId);
         if (!existing) throw noSuchChat();
         if (existing.status === 'closed') {
-          throw new Error(`Session "${p.sessionId}" is closed and cannot tighten ceiling`);
+          throw new Error(CHAT_IS_CLOSED);
         }
         const beforeOverrides = engine.getSessionOverrides(p.sessionId);
         changeLevelOf(daemon, p.sessionId, () => {
@@ -409,7 +420,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const existing = sink.getSession(p.sessionId);
       if (!existing) throw noSuchChat();
       if (existing.status === 'closed') {
-        throw new Error(`Session "${p.sessionId}" is closed and cannot modify overrides`);
+        throw new Error(CHAT_IS_CLOSED);
       }
       if (
         !p.clear
@@ -519,7 +530,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const existing = sink.getSession(p.sessionId);
       if (!existing) throw noSuchChat();
       if (existing.status === 'closed') {
-        throw new Error(`Session "${p.sessionId}" is closed and cannot be updated`);
+        throw new Error(CHAT_IS_CLOSED);
       }
       if (p.worktreePath !== undefined && (caller?.sessionId !== undefined || shouldStripHostPathsForPrincipal(caller))) {
         throw notAllowed(whyNot(caller));
@@ -639,8 +650,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     },
   });
 
-  /** Copies a session up to a message, with null none of them. */
-  const forkSession = async (source: SessionRecord, copy: { readonly title?: string | undefined; readonly upToMessageId?: string | null | undefined }): Promise<SessionRecord> => {
+  /** Copies a session up to a message, with null none of them. `call` can be stopped until the copy is there. */
+  const forkSession = async (
+    source: SessionRecord,
+    copy: { readonly title?: string | undefined; readonly upToMessageId?: string | null | undefined },
+    call: RpcCall | undefined,
+  ): Promise<SessionRecord> => {
+    const stop = call?.signal;
+    stop?.throwIfAborted();
     const tellWarnings = await runPreSessionHooks({
       projectId: source.projectId,
       title: copy.title ?? `${source.title} (fork)`,
@@ -648,8 +665,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       driverId: source.driverId,
       ...(source.model !== undefined ? { model: source.model } : {}),
       source: 'fork',
-    });
-    const forked = await engine.forkSession(source.id, copy);
+    }, stop);
+    const forked = await orAborted(engine.forkSession(source.id, { ...copy, stop }), stop);
+    call?.goesThrough();
     // At once, before anything can happen in the copy.
     exposure.inherit(source.id, forked.id);
     policy.taintLedger.inherit(source.id, forked.id);
@@ -671,13 +689,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       title: z.string().optional(),
       upToMessageId: z.string().optional(),
     }),
-    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+    handler: async (p, call) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const source = sink.getSession(p.sessionId);
       if (!source) throw noSuchChat();
-      const forked = await forkSession(source, p);
+      const forked = await forkSession(source, p, call);
       return sanitizeSessionRecordForPrincipal(forked, requestPrincipalStorage.getStore(), buildExportRedactionContext());
-    }),
+    }, call?.signal),
   });
 
   /**
@@ -708,7 +726,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     await daemon.execution?.onSessionRewind(sessionId);
     await evictCachedDriver(sessionId);
     if (live.daemonStopped || sink.isClosed()) {
-      throw new Error('Daemon is shutting down');
+      throw new Error('GoodVibes is stopping.');
     }
     const liveSess = sink.getSession(sessionId);
     if (!liveSess) {
@@ -750,21 +768,22 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       format: z.enum(['markdown', 'json']).optional(),
       redactForExport: z.boolean().optional(),
     }),
-    handler: async (p) => {
+    handler: async (p, call) => {
+      const stop = call?.signal;
       assertSessionScope(p.sessionId);
       const principal = requestPrincipalStorage.getStore();
-      const detail = await sink.getSessionDetailAsync(p.sessionId);
+      const detail = await sink.getSessionDetailAsync(p.sessionId, undefined, stop);
       if (!detail) throw noSuchChat();
       const forceExportRedaction = isRestrictedDevicePrincipal(principal) || principal?.kind === 'device' || p.redactForExport !== false;
       const exportCtx = buildExportRedactionContext();
       if ((p.format ?? 'markdown') === 'json') {
-        const clean = await doInSteps(sanitizeSessionDetailForPrincipal(detail, principal, exportCtx, forceExportRedaction));
-        return { format: 'json', content: await doInSteps(chatAsJson(clean)) };
+        const clean = await doInSteps(sanitizeSessionDetailForPrincipal(detail, principal, exportCtx, forceExportRedaction), stop);
+        return { format: 'json', content: await doInSteps(chatAsJson(clean), stop) };
       }
       const sanitize = function* (text: string): Generator<void, string> {
         return forceExportRedaction ? yield* redactExportInSteps(text, exportCtx) : text;
       };
-      return { format: 'markdown', content: await doInSteps(chatAsMarkdown(detail, sanitize)) };
+      return { format: 'markdown', content: await doInSteps(chatAsMarkdown(detail, sanitize), stop) };
     },
   });
 
@@ -1162,36 +1181,41 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     riskClass: 'write',
     description: 'Send a message in the place of an earlier one, in one step: that one and all after it are taken out of the session, '
       + 'with restoreWorkspace together with what was changed in the project since. With inCopy all of that stays, and the message goes out in a copy of the '
-      + 'session that ends before it. Without attachments it takes the files of the earlier one along',
+      + 'session that ends before it. Without attachments it takes the files of the earlier one along. Without content the earlier one goes out again, as one '
+      + 'message with those that were sent into its reply',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       messageId: z.string().min(1),
-      content: z.string().min(1),
+      content: z.string().min(1).optional(),
       attachments: z.array(AttachmentRecordSchema).optional(),
       inCopy: z.boolean().optional(),
       restoreWorkspace: z.boolean().optional(),
     }),
-    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+    handler: async (p, call) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
       if (p.inCopy && caller?.sessionId !== undefined) throw notAllowed(whyNot(caller));
       const session = sink.getSession(p.sessionId);
       if (!session) throw noSuchChat();
       const messages = sink.listMessages(p.sessionId);
-      const at = messages.findIndex(({ id }) => id === p.messageId);
-      const earlier = messages[at];
-      if (!earlier) throw new Error('That message is not in this chat any more');
+      const named = messages.find(({ id }) => id === p.messageId);
+      if (!named) throw new Error('That message is not in this chat any more');
+      const asked = p.content === undefined && named.turnId !== undefined
+        ? messages.filter(({ role, ownTurn, turnId }) => role === 'user' && !ownTurn && turnId === named.turnId)
+        : [];
+      const earlier = asked[0] ?? named;
+      const { content, attachments } = asked.length > 1 ? asOneMessage(asked) : earlier;
       const hasBranches = session.activeLeafId !== undefined || messages.some(({ branchId }) => branchId !== undefined);
-      const before = (hasBranches ? messages.find(({ id }) => id === earlier.parentId) : undefined) ?? messages[at - 1];
+      const before = (hasBranches ? messages.find(({ id }) => id === earlier.parentId) : undefined) ?? messages[messages.indexOf(earlier) - 1];
       const upToMessageId = before?.id ?? null;
-      const send = await readyToSend(session, { content: p.content, attachments: p.attachments ?? earlier.attachments });
+      const send = await readyToSend(session, { content: p.content ?? content, attachments: p.attachments ?? attachments });
       if (p.inCopy) {
-        const copy = await forkSession(session, { title: `${session.title} (branch)`, upToMessageId });
+        const copy = await forkSession(session, { title: `${session.title} (branch)`, upToMessageId }, call);
         return { ...send(copy.id), session: sanitizeSessionRecordForPrincipal(copy, caller, buildExportRedactionContext()) };
       }
       const restored = await readyToRewind({ sessionId: p.sessionId, upToMessageId, restoreWorkspace: p.restoreWorkspace });
       return { ...send(p.sessionId, upToMessageId), ...(restored ? { restored } : {}) };
-    }),
+    }, p.inCopy ? call?.signal : undefined),
   });
 
   ctx.registerRpc({
@@ -1330,7 +1354,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           return { steeredInPlace: true, messageId: steerMessageId };
         }
         if (live.daemonStopped || sink.isClosed()) {
-          throw new Error('Daemon shutting down');
+          throw new Error('GoodVibes is stopping.');
         }
         const liveAfterFallback = sink.getSession(p.sessionId);
         if (!liveAfterFallback) {
@@ -1378,6 +1402,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const hasOthers = attachments.length !== before.length || attachments.some((file, i) => file !== before[i]);
       // Its turn can have come meanwhile.
       if (!engine.editQueuedMessage(p.sessionId, p.itemId, content, hasOthers ? attachments : undefined)) throw new Error(NO_LONGER_WAITS);
+      noteForBank(p.sessionId, p.content);
       return { ok: true };
     }),
   });
@@ -1409,6 +1434,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       allowNetworkOnce: z.boolean().optional(),
       reason: z.string().optional(),
       answers: z.array(ApprovalAnswerSchema).optional(),
+      /** The answer was there before the card, so nobody has looked at this call. */
+      inAdvance: z.boolean().optional(),
     }),
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
@@ -1430,10 +1457,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (approval.status !== 'pending') {
         throw new Error(`Approval "${p.approvalId}" is not pending (status: ${approval.status})`);
       }
+      for (const { text } of p.answers ?? []) noteForBank(approval.sessionId, text);
       const resolved = engine.resolveApproval(p.approvalId, p.approved, {
         ...(p.allowNetworkOnce ? { scope: 'once' as const, allowNetworkOnce: true } : p.scope !== undefined ? { scope: p.scope } : {}),
         ...(p.reason !== undefined ? { reason: p.reason } : {}),
         ...(p.answers !== undefined ? { answers: p.answers } : {}),
+        inAdvance: p.inAdvance,
       });
       if (!resolved) {
         throw new Error(`Approval "${p.approvalId}" could not be resolved (not pending)`);
@@ -1580,14 +1609,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
 
       if (live.daemonStopped || sink.isClosed()) {
-        throw new Error('Daemon is shutting down');
+        throw new Error('GoodVibes is stopping.');
       }
       const liveSess = sink.getSession(p.sessionId);
       if (!liveSess) {
-        throw new Error(`Session "${p.sessionId}" was deleted during checkpoint restore`);
+        throw new Error('This chat was deleted meanwhile');
       }
-      if (liveSess.status !== 'idle' || Boolean(liveSess.activeTurnId)) {
-        throw new Error(`Cannot commit checkpoint restore for session "${p.sessionId}": status changed to "${liveSess.status}"`);
+      if (liveSess.status !== 'idle' || liveSess.activeTurnId) {
+        throw new Error(whyNotIdle(liveSess));
       }
       const shouldEvictDriverSession = turns !== undefined && !driverRolledBack;
       const liveDs = activeDriverSessions.get(p.sessionId);
@@ -1670,6 +1699,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       focus: z.string().optional(),
     }),
     handler: async (p, call) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      const stop = call?.signal;
+      const hookStop = stop ? AbortSignal.any([daemon.daemonShutdownAbort.signal, stop]) : daemon.daemonShutdownAbort.signal;
       assertSessionScope(p.sessionId);
       const sess = sink.getSession(p.sessionId);
       if (!sess) throw noSuchChat();
@@ -1685,6 +1716,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const focus = p.focus?.trim();
         const content = `/${COMPACT_COMMAND.name}${focus ? ` ${focus}` : ''}`;
         await assertSessionTurnDriverAllowed(sess, content);
+        stop?.throwIfAborted();
         const count = sink.listMessages(p.sessionId).length;
         engine.sendMessage(p.sessionId, content, { explicitOwnerTurn: true });
         return { ok: true, messagesBefore: count, messagesAfter: count, compacted: true, strategy: 'program' };
@@ -1700,13 +1732,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           summary: `Manual compaction requested (${stored.length} messages)`,
           input: { strategy: 'manual', trigger: 'manual', messageCount: stored.length },
           eventPath: 'pre:compact:manual',
-          signal: daemon.daemonShutdownAbort.signal,
+          signal: hookStop,
         });
-        if (!preRes.allowed) {
-          throw new Error(
-            `Compaction denied by hook${preRes.deniedBy ? ` "${preRes.deniedBy}"` : ''}: ${preRes.reason ?? 'blocked by pre-compact hook'}`,
-          );
-        }
+        stop?.throwIfAborted();
+        if (!preRes.allowed) throw refusedByHook(preRes);
       }
       const pluginPreCompact = await pluginHost.runHooks('pre-compact', {
         target: 'manual',
@@ -1715,12 +1744,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         strategy: 'manual',
         trigger: 'manual',
         messageCount: stored.length,
-      }, daemon.daemonShutdownAbort.signal);
-      if (!pluginPreCompact.allowed) {
-        throw new Error(
-          `Compaction denied by plugin hook: ${pluginPreCompact.reason ?? 'blocked by pre-compact hook'}`,
-        );
-      }
+      }, hookStop);
+      stop?.throwIfAborted();
+      if (!pluginPreCompact.allowed) throw refusedByPlugin(pluginPreCompact);
       const effectiveModel = sessionOrDefaultModel(sink, sess) ?? (sess.driverId === 'native' ? await nativeDriver?.automaticModel() : undefined);
       const sourceMsgs = withoutStopped(
         await withFileTexts(dataDir, p.sessionId, await storedConversation(sink, dataDir, p.sessionId), windowOf(effectiveModel)),
@@ -1729,7 +1755,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       await rest();
       const maxChars = p.maxChars ?? 16_000;
       // An edit that names its message by position counts the messages on screen, and can be about one still to come.
-      const counted = stored.filter((m) => m.role !== 'system' && (m.content.trim() || m.tools?.length || m.attachments?.length));
+      const counted = stored.filter((m) => isInConversation(m) && (m.content.trim() || m.tools?.length || m.attachments?.length));
       const resolvedEdits = (pendingContextEdits.get(p.sessionId) ?? []).flatMap((edit): ContextEditEntry[] => {
         if (edit.targetMessageId !== undefined) return [edit];
         const target = edit.targetIndex === undefined ? undefined : counted[edit.targetIndex];
@@ -1767,7 +1793,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             strategy: 'autocompact',
             preferDistiller: true,
             judgmentPort: live.currentJudgmentPort,
-            ...(call ? { signal: call.signal } : {}),
+            ...(stop ? { signal: stop } : {}),
             ...(focusNote ? { reinjectedInstructions: focusNote } : {}),
             ...(canRunLiveDistiller && effectiveModel
               ? {
@@ -1836,33 +1862,36 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           compactedTokens = estimateConversationTokens(compacted);
         }
       }
+      const messagesBefore = messageCount(sourceMsgs);
+      const messagesAfter = didCompact ? messageCount(compacted) : messagesBefore;
       if (didCompact) {
         made ??= describeSummary({
           sessionId: p.sessionId,
           timestamp: Date.now(),
           trigger: 'manual',
           strategy: 'autocompact',
-          messagesAfter: compacted.length,
+          messagesAfter,
           tokensBeforeEstimate: projectedTokens,
           tokensAfterEstimate: compactedTokens,
         }, sourceMsgs);
         const { snapshotId } = made;
         if (live.daemonStopped || sink.isClosed()) {
-          throw new Error('Daemon is shutting down');
+          throw new Error('GoodVibes is stopping.');
         }
-        call?.signal.throwIfAborted();
-        await storeSummary(sink, dataDir, made, stored, stateBefore, compacted, call?.signal);
+        stop?.throwIfAborted();
+        await storeSummary(sink, dataDir, made, stored, stateBefore, compacted, stop);
+        call?.goesThrough();
         await evictCachedDriver(p.sessionId);
         if (live.hooksEngine) {
           await live.hooksEngine.dispatchAsync('post-compact', 'manual', {
             cwd,
             sessionId: p.sessionId,
-            summary: `Manual compaction finished (${sourceMsgs.length} -> ${compacted.length} messages)`,
+            summary: `Manual compaction finished (${messagesBefore} -> ${messagesAfter} messages)`,
             input: {
               strategy: strategyUsed,
               trigger: 'manual',
-              messagesBefore: sourceMsgs.length,
-              messagesAfter: compacted.length,
+              messagesBefore,
+              messagesAfter,
               snapshotId,
             },
             eventPath: 'post:compact:manual',
@@ -1875,20 +1904,20 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           sessionId: p.sessionId,
           strategy: strategyUsed,
           trigger: 'manual',
-          messagesBefore: sourceMsgs.length,
-          messagesAfter: compacted.length,
+          messagesBefore,
+          messagesAfter,
           snapshotId,
         }, daemon.daemonShutdownAbort.signal).catch(() => {});
       }
       return {
         ok: true,
-        messagesBefore: sourceMsgs.length,
-        messagesAfter: didCompact ? compacted.length : sourceMsgs.length,
+        messagesBefore,
+        messagesAfter,
         compacted: didCompact,
         strategy: strategyUsed,
         ...(made ? { snapshotId: made.snapshotId } : {}),
       };
-    }),
+    }, call?.signal),
   });
 
   ctx.registerRpc({
@@ -1934,11 +1963,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const payload = { ok: true, sessionId: p.sessionId, edits };
         return cleanRpcOutputForPrincipal(payload, caller, buildExportRedactionContext());
       }
-      if (sess.status === 'closed') {
-        throw new Error(`Session "${p.sessionId}" is closed and cannot accept context edits`);
-      }
-      if (sess.status !== 'idle' || Boolean(sess.activeTurnId)) {
-        throw new Error(`Cannot edit context while session "${p.sessionId}" is ${sess.status}`);
+      if (sess.status !== 'idle' || sess.activeTurnId) {
+        throw new Error(whyNotIdle(sess));
       }
       const liveNative = activeDriverSessions.get(p.sessionId)?.session as NativeDriverSession | undefined;
       if (mode === 'remove') {
@@ -1975,9 +2001,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
         resolvedTargetMessageId = trimmedTargetId;
         const isSyntheticSystemId = /^sys_\d+$/i.test(trimmedTargetId);
-        const matchesStoredSystem = storedMessages.some(
-          (m) => m.id === trimmedTargetId && m.role === 'system',
-        );
+        const matchesStoredSystem = storedMessages.some((m) => m.id === trimmedTargetId && !isInConversation(m));
         const matchesLiveSystem = Boolean(
           liveNative?.getHistoryMessageIds?.().some(
             (m) => m.id === trimmedTargetId && m.role === 'system',
@@ -1989,7 +2013,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const hydratedNonSystemMessages = storedMessages.filter(
         (m) =>
-          m.role !== 'system'
+          isInConversation(m)
           && (
             m.content.trim().length > 0
             || (m.tools !== undefined && m.tools.length > 0)
@@ -2383,13 +2407,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       if (live.daemonStopped || sink.isClosed()) {
-        throw new Error('Daemon is shutting down');
+        throw new Error('GoodVibes is stopping.');
       }
       await daemon.formerSummaries.takeOver();
       const sess = sink.getSession(p.sessionId);
       if (!sess) throw noSuchChat();
-      if (sess.status !== 'idle' || Boolean(sess.activeTurnId)) {
-        throw new Error(`Cannot restore compaction snapshot while session "${p.sessionId}" is ${sess.status}`);
+      if (sess.status !== 'idle' || sess.activeTurnId) {
+        throw new Error(whyNotIdle(sess));
       }
       const all = summariesOf(sink, p.sessionId);
       const snap = summaryCalled(p.snapshotRef, all);

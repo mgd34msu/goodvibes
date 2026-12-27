@@ -34,6 +34,8 @@ export interface BrowserPageControlSnapshot {
   readonly controls: readonly BrowserControlSnapshot[];
   /** What the page has and what of it is missing here. */
   readonly missing?: MissingOfPage | undefined;
+  /** For a purchase only: the texts of the frames that the page itself fills, which are not in `textExcerpt` then. */
+  readonly frameTexts?: readonly string[] | undefined;
 }
 
 /** Characters of the text and controls that the free memory had no room for. */

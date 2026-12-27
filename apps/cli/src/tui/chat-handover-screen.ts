@@ -5,6 +5,8 @@
 import { existsSync } from 'node:fs';
 import {
   isUnknownMethod,
+  linkedNow,
+  noLongerLinked,
   readLinkedComputers,
   whyNotDone,
   whyNotLoaded,
@@ -24,7 +26,7 @@ import {
   type MovesNow,
   type WantedMove,
 } from '@goodvibes/client-runtime/chat-handover';
-import { firstChars, typedSecret, unrefTimer, type SessionRecord } from '@goodvibes/contracts';
+import { firstChars, typedSecret, unrefTimer, whyNotIdle, type SessionRecord } from '@goodvibes/contracts';
 import { SAID_ELSEWHERE_MS } from './below-chat.ts';
 import { FilePicker } from './file-picker.ts';
 import { sessionEntries } from './found-chats.ts';
@@ -79,8 +81,13 @@ class HandoverScreen extends PagesScreen<Page> {
   private sessionId: string;
   private links: readonly LinkedComputer[] | undefined;
   private problem: string | undefined;
-  /** Of the linked computer that was chosen; `null` for one that isn't linked. As long as nothing is, it is the first one. */
-  private linkId: string | null | undefined;
+  /** Counts how often they were read; the newest answer is shown. */
+  private linkTurn = 0;
+  /**
+   * The linked computer the chat goes to; `null` for one that isn't linked. It begins with the first one, and is changed
+   * by the person alone: when its link is ended meanwhile, neither another one nor the address takes its place.
+   */
+  private to: LinkedComputer | null | undefined;
   private address = '';
   private token = '';
   /** What was filled in when a move began that has not failed: that is not lost when the pages are closed. */
@@ -124,6 +131,7 @@ class HandoverScreen extends PagesScreen<Page> {
 
   override onChanges(kind?: ChangeKind): void {
     if (kind === undefined) this.load();
+    else if (kind === 'linkedComputers') void this.loadLinks();
   }
 
   redraw(): void {
@@ -136,6 +144,7 @@ class HandoverScreen extends PagesScreen<Page> {
   }
 
   private async loadLinks(): Promise<void> {
+    const turn = ++this.linkTurn;
     let links = this.links;
     let problem: string | undefined;
     try {
@@ -145,10 +154,12 @@ class HandoverScreen extends PagesScreen<Page> {
       if (isUnknownMethod(err)) links = [];
       else problem = whyNotLoaded(err);
     }
-    if (this.isOver()) return;
+    if (this.isOver() || turn !== this.linkTurn) return;
     this.keepingRows(() => {
       this.links = links;
       this.problem = problem;
+      // What is being typed was begun for a computer that isn't linked
+      if (this.to === undefined && !this.screen.editor) this.to = links?.[0];
     });
   }
 
@@ -271,29 +282,42 @@ class HandoverScreen extends PagesScreen<Page> {
   }
 
   private get chosen(): LinkedComputer | undefined {
-    const { links = [], linkId } = this;
-    return links.find(({ id }) => id === linkId) ?? (linkId === undefined ? links[0] : undefined);
+    return linkedNow(this.links ?? [], this.to);
+  }
+
+  /** The chosen one, when its link was ended since. */
+  private get ended(): LinkedComputer | undefined {
+    return this.to && !this.chosen ? this.to : undefined;
   }
 
   private moveView(): View {
-    const { links, problem, chosen, session: { status } } = this;
-    if (status === 'closed' || status === 'suspended') {
-      return { title: WORDS.move, lines: [{ text: 'This chat is closed, so it can\'t move. You can save it as a file.' }], rows: [] };
+    const { links, problem, to, chosen, ended, session } = this;
+    if (session.status === 'closed' || session.status === 'suspended') {
+      return { title: WORDS.move, lines: [{ text: `${whyNotIdle(session)} You can save it as a file.` }], rows: [] };
     }
     return {
       title: WORDS.move,
       lines: [
         { text: WORDS.aboutMoving },
         ...(problem ? [{ text: whyNotDone('Your linked computers could not be loaded', problem), isWarning: true }] : links ? [] : [{ text: 'Loading…' }]),
-        ...(links?.length === 0 ? [{ text: 'No computer is linked. You can link one, or give its address here.' }] : []),
+        ...(ended ? [{ text: noLongerLinked(ended.label), isWarning: true }] : []),
+        ...(links?.length === 0 && !ended ? [{ text: 'No computer is linked. You can link one, or give its address here.' }] : []),
       ],
       rows: [
         ...(problem ? [{ id: 'again', label: 'Try again', run: () => void this.loadLinks() }] : []),
-        ...(links && links.length > 0 ? [{ id: 'to', label: WORDS.to, detail: chosen?.label ?? WORDS.notLinked, run: () => this.open({ at: 'to' }, chosen ? links.indexOf(chosen) : links.length) }] : []),
-        ...(chosen ? [] : [this.field({ id: 'address', label: WORDS.address, value: this.address, help: `For example ${WORDS.example}` }, (text) => { this.address = text; })]),
+        ...(links && (links.length > 0 || ended) ? [{
+          id: 'to', label: WORDS.to, detail: (chosen ?? to)?.label ?? WORDS.notLinked, run: () => this.open({ at: 'to' }, chosen ? links.indexOf(chosen) : ended ? 0 : links.length),
+        }] : []),
+        ...(to ? [] : [this.field({ id: 'address', label: WORDS.address, value: this.address, help: `For example ${WORDS.example}` }, (text) => {
+          this.address = text;
+          this.to = null;
+        })]),
         this.field({
-          id: 'token', label: WORDS.token, value: this.token, isSecret: true, ...(chosen ? { help: WORDS.aboutToken, whenEmpty: 'only when none is stored here yet' } : {}),
-        }, (text) => { this.token = typedSecret(text); }),
+          id: 'token', label: WORDS.token, value: this.token, isSecret: true, ...(to ? { help: WORDS.aboutToken, whenEmpty: 'only when none is stored here yet' } : {}),
+        }, (text) => {
+          this.token = typedSecret(text);
+          this.to ??= null;
+        }),
         { id: 'changes', label: WORDS.withChanges, right: yesOrNo(this.withChanges), run: () => {
           this.withChanges = !this.withChanges;
           this.renderNow();
@@ -305,24 +329,28 @@ class HandoverScreen extends PagesScreen<Page> {
   }
 
   private toView(): View {
-    const { links = [], chosen } = this;
-    const choose = (linkId: string | null) => () => {
-      this.linkId = linkId;
+    const { links = [], to: now, chosen } = this;
+    const choose = (to: LinkedComputer | null) => () => {
+      this.to = to;
       this.back();
     };
     return {
       title: WORDS.to,
       lines: [],
       rows: [
-        ...links.map((link): Row => ({ id: link.id, label: link.label, detail: link.url, right: link === chosen ? '✓' : undefined, run: choose(link.id) })),
-        { id: 'not-linked', label: WORDS.notLinked, right: chosen ? undefined : '✓', run: choose(null) },
+        ...links.map((link): Row => ({ id: link.id, label: link.label, detail: link.url, right: link === chosen ? '✓' : undefined, run: choose(link) })),
+        { id: 'not-linked', label: WORDS.notLinked, right: now ? undefined : '✓', run: choose(null) },
       ],
     };
   }
 
   private move(): void {
     const { sessionId, chosen, address, token, withChanges } = this;
-    if (!chosen && (!address.trim() || !token.trim())) {
+    if (this.ended) {
+      this.say(failedNotice('First choose where the chat goes.'));
+      return;
+    }
+    if (!chosen &&(!address.trim() || !token.trim())) {
       this.say(failedNotice('Fill in the address and the token of that computer first.'));
       return;
     }

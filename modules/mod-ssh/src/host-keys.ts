@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { ipAddressOf } from '@goodvibes/contracts/ssh-names';
 import type { SshHostKey, SshKey } from '@goodvibes/contracts/ssh-runs';
 import { ensurePrivateSafeTmpCwd, runContained, writeAllSync } from '@goodvibes/sandbox';
 import { inOption, NO_WAY_THERE, reasonIn, runSsh, takeText, type SshRunner, type SshTarget } from './commands.ts';
@@ -26,7 +27,10 @@ function assertNotRevoked(host: string, key: string, known: readonly KnownKey[])
 }
 
 /** The name under which ssh keeps the key of a host. */
-export const nameInSsh = (host: string, port: number): string => (port === 22 ? host.toLowerCase() : `[${host.toLowerCase()}]:${port}`);
+export function nameInSsh(host: string, port: number): string {
+  const name = (ipAddressOf(host) ?? host).toLowerCase();
+  return port === 22 ? name : `[${name}]:${port}`;
+}
 
 /** The key as ssh shows it, or nothing when it is none. */
 function shownAs(key: string): SshKey | undefined {
@@ -102,6 +106,11 @@ export class HostKeys {
     return undefined;
   }
 
+  /** How it stands now with a key that a host has shown before. Nothing for one that is known or revoked since. */
+  async compareAgain(target: Pick<SshTarget, 'host' | 'knownAs' | 'port'>, key: string): Promise<SshHostKey | undefined> {
+    return this.compared(target, key, await this.known(target.knownAs)).catch(() => undefined);
+  }
+
   /** From now on this key is the one by which the host is known. */
   async trust({ host, knownAs }: Pick<SshTarget, 'host' | 'knownAs'>, key: string): Promise<void> {
     if (!shownAs(key)) throw new Error('This is not the key of a host.');
@@ -141,7 +150,7 @@ export class HostKeys {
     if (left) throw new Error(`The key of ${host} could not be removed from ${left.file}, line ${left.line}.`);
   }
 
-  private async compared({ host, knownAs, port }: SshTarget, key: string, known: readonly KnownKey[]): Promise<SshHostKey | undefined> {
+  private async compared({ host, knownAs, port }: Pick<SshTarget, 'host' | 'knownAs' | 'port'>, key: string, known: readonly KnownKey[]): Promise<SshHostKey | undefined> {
     const shown = shownAs(key);
     if (!shown) throw new Error(`${host} shows a key that ssh doesn't describe.`);
     // One on another port is also known by the key of its name alone.
@@ -159,7 +168,7 @@ export class HostKeys {
       const { stderr = '' } = await this.run([
         // Of each option ssh takes the first one it is given.
         '-o', 'StrictHostKeyChecking=accept-new',
-        '-o', `UserKnownHostsFile="${inOption(file)}"`,
+        '-o', `UserKnownHostsFile=${inOption(file)}`,
         '-o', 'GlobalKnownHostsFile=/dev/null',
         '-o', 'PreferredAuthentications=none',
         ...sameKinds(known),

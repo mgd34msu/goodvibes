@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, type KeyPlaces } from '@goodvibes/contracts';
+import { onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, type KeyPlaces, type OutsideKey } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
@@ -20,7 +20,7 @@ import { inSlices, MAX_CALENDAR_BYTES, NO_TITLE, tooLargeError } from './ics-par
 import type { FileEvent } from './ics-writing.ts';
 import { hasTable } from './migrations.ts';
 import { completeWithSeries, EVER, KEPT_AHEAD_MS, KEPT_BACK_MS, withoutDayAtEnds, type Stretch } from './stretches.ts';
-import { asSyncError, CalendarSyncError, movedAway, notReadThere, partlySynced, refusedChange, refusedSync, whyRequestFailed } from './sync-errors.ts';
+import { asSyncError, CALENDAR_IS_GONE, CalendarSyncError, movedAway, notReadThere, partlySynced, refusedChange, refusedSync, whyRequestFailed } from './sync-errors.ts';
 import { FIRST_CALENDAR } from './sync-marks.ts';
 
 /** A large feed takes its time. It is given up when it sends nothing for a while. */
@@ -361,6 +361,7 @@ export class CalendarAccountRegistry {
       /** An account or a feed was added, or has a new sign-in. */
       readonly connected: (id: string) => void;
     } = { changed: () => {}, connected: () => {} },
+    private readonly outsideKey?: ((ref: string) => OutsideKey | undefined) | undefined,
   ) {
     runStatements(this.db, `
       CREATE TABLE IF NOT EXISTS mod_calendar_accounts (
@@ -606,6 +607,19 @@ export class CalendarAccountRegistry {
     }
   }
 
+  /** What is known of the parts of a sign-in that another password manager keeps, without waiting for that one. */
+  keysOutside(id: string): readonly OutsideKey[] {
+    const { outsideKey } = this;
+    const account = this.getAccount(id);
+    // As when they are read: for any other server nothing is asked.
+    if (!outsideKey || !account || account.provider === 'caldav' || account.tokenEndpoint) return [];
+    return Object.values(this.readRawCredentials(id) ?? {}).flatMap((part: unknown) => {
+      const kept = typeof part === 'string' ? part.trim() : '';
+      const ref = CalendarAccountRegistry.ALLOWED_OP_REF_RE.test(kept) ? kept : CalendarAccountRegistry.AUTH_PREFIXED_OP_REF_RE.exec(kept)?.[2];
+      return (ref === undefined ? undefined : outsideKey(ref)) ?? [];
+    });
+  }
+
   private async readRawCredentialsAsync(id: string): Promise<CalendarAccountCredentials | null> {
     const key = `calendar.account.${id}`;
     const raw = this.secretStore?.getAsync
@@ -765,7 +779,7 @@ export class CalendarAccountRegistry {
     }
     const { creds, unresolvedFields } = await this.readOAuthCredentials(accountId);
     if (unresolvedFields.includes('accessToken')) {
-      throw new Error(partsNotRead('this calendar', ['accessToken']));
+      throw new Error(partsNotRead('this calendar', ['accessToken'], this.keysOutside(accountId)));
     }
     const { accessToken, expiresAt } = creds;
     const canRenew = Boolean(creds.refreshToken && creds.clientId);
@@ -889,7 +903,7 @@ export class CalendarAccountRegistry {
     const refreshUnresolved = unresolvedFields.filter((f) =>
       f === 'refreshToken' || f === 'clientId' || f === 'clientSecret',
     );
-    if (refreshUnresolved.length > 0) throw new Error(partsNotRead('this calendar', refreshUnresolved));
+    if (refreshUnresolved.length > 0) throw new Error(partsNotRead('this calendar', refreshUnresolved, this.keysOutside(accountId)));
     if (!creds.refreshToken || !creds.clientId) {
       throw new CalendarSyncError('refused', `The access token of ${SIGN_IN_AT[provider]} for this calendar has run out. ${CONNECT_WITH_TOKENS}`);
     }
@@ -927,7 +941,7 @@ export class CalendarAccountRegistry {
       }
       throw refusedSync(SIGN_IN_AT[provider], resp.status, CONNECT_WITH_TOKENS);
     }
-    const rawPayload: unknown = await readBoundedJsonStrict(resp, 64 * 1024, 'calendar OAuth refresh');
+    const rawPayload: unknown = await readBoundedJsonStrict(resp, 64 * 1024, SIGN_IN_AT[provider]);
     this.assertNotDisposed();
     const payload = (rawPayload && typeof rawPayload === 'object' ? rawPayload : {}) as {
       access_token?: unknown;
@@ -1013,7 +1027,7 @@ export class CalendarAccountRegistry {
     this.assertNotDisposed();
     // Without the others that are invited, the answer would take them away.
     if (!getResp.ok) throw await refusedChange('Google', getResp, true);
-    const existing = (await readBoundedJsonStrict(getResp, MAX_CALENDAR_BYTES, 'Google Calendar event')) as {
+    const existing = (await readBoundedJsonStrict(getResp, MAX_CALENDAR_BYTES, 'Google')) as {
       etag?: string;
       attendees?: Array<Record<string, unknown>>;
     };
@@ -1078,7 +1092,7 @@ export class CalendarAccountRegistry {
     let url = firstUrl;
     for (let page = 0; page < maxPages; page += 1) {
       const data = await this.readGraphPage<GraphPage<T>>(request, url, GRAPH_EVENTS_PREFERRED, whatNow);
-      if (!data) throw refusedSync('Microsoft', 410, whatNow);
+      if (!data) throw refusedSync('Microsoft', 410, whatNow, CALENDAR_IS_GONE);
       if (!Array.isArray(data.value)) break;
       const before = items.size;
       for (const item of data.value) items.set(item.id, item);
@@ -1098,9 +1112,9 @@ export class CalendarAccountRegistry {
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       if (resp.status === 410) return null;
-      throw refusedSync('Microsoft', resp.status, whatNow);
+      throw refusedSync('Microsoft', resp.status, whatNow, CALENDAR_IS_GONE);
     }
-    const page = (await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Microsoft Graph calendar')) as T;
+    const page = (await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Microsoft')) as T;
     this.assertNotDisposed();
     return page;
   }
@@ -1290,7 +1304,7 @@ export class CalendarAccountRegistry {
       if (resp.status === 404) return null;
       throw refusedSync('Microsoft', resp.status, CONNECT_WITH_TOKENS);
     }
-    const series = (await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Microsoft Graph calendar')) as GraphSeriesPayload;
+    const series = (await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Microsoft')) as GraphSeriesPayload;
     const next = series['exceptionOccurrences@odata.nextLink'];
     if (!next) return series;
     const more = await this.listGraphPages(request, graphAddress(next));

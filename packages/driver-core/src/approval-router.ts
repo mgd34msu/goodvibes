@@ -1,5 +1,5 @@
 import { firstChars, type RiskClass } from '@goodvibes/contracts';
-import { extractCommandCandidatesFromRawInput, ownsItsInput, walkInput } from '@goodvibes/policy';
+import { extractCommandCandidatesFromRawInput, inputWithPaths, ownsItsInput, walkInput } from '@goodvibes/policy';
 
 /** What a program's approval request says about the call: the commands, paths and risk in it. */
 
@@ -1041,6 +1041,8 @@ export function extractHarnessApprovalTargets(input: {
   readonly command?: string | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
   readonly ownsItsInput?: boolean | undefined;
+  /** GoodVibes' own agent asks, so it is known which fields of its tools are no paths. */
+  readonly isOwnAgent?: boolean | undefined;
 }): HarnessApprovalTargets {
   let unverifiableReason = detectUnverifiableCommand(input);
   const normalizedRawInput = normalizeHarnessRawInputForPolicy(input.rawInput);
@@ -1169,7 +1171,7 @@ export function extractHarnessApprovalTargets(input: {
     if (count === 0) unverifiableReason ??= `the patch in "${key}" names no file.`;
     return count;
   };
-  addPathsIn(input.rawInput, 0);
+  addPathsIn(input.isOwnAgent ? inputWithPaths(input) : input.rawInput, 0);
 
   return {
     commands,

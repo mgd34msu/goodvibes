@@ -70,8 +70,8 @@ export async function readOpenings(call: ProgramRpcCall): Promise<readonly Tails
 }
 
 export async function openToTailscale(call: ProgramRpcCall, port: number): Promise<string> {
-  await call('tailscale.serveEnable', { port });
-  return 'Your Tailscale devices can open it now.';
+  const { address } = await call('tailscale.serveEnable', { port }) as { readonly address?: string | undefined };
+  return address ? `Your Tailscale devices can open it at ${address} now.` : 'Your Tailscale devices can open it now.';
 }
 
 export async function closeToTailscale(call: ProgramRpcCall, { address }: TailscaleOpening): Promise<string> {

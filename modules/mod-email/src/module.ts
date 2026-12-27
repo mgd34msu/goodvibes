@@ -61,6 +61,7 @@ export function createEmailModule(
   transport?: EmailTransportOptions,
 ): GoodVibesModule {
   let service: EmailService | null = null;
+  let stopListening: (() => void) | undefined;
   let disposed = true;
   const getService = (): EmailService => {
     if (disposed) throw new Error('mod-email module has been disposed');
@@ -103,6 +104,7 @@ export function createEmailModule(
       ]);
       disposed = false;
       tellAccounts();
+      stopListening = transport?.onOutsideKeys?.(() => service?.outsideKeysHeard());
       transport?.onOpenings?.(openings);
       const chats = chatsOf({ ...transport, isKnownSession: (id) => getService().isVerifiedSession(id) }, 'your email');
       ctx.registerRpc({
@@ -142,9 +144,11 @@ export function createEmailModule(
           previewChars: z.number().int().nonnegative().optional(),
           sessionId: z.string().trim().min(1).optional(),
         }).optional(),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sessionId = chats.ofCall(p?.sessionId);
-          return { ...getService().page({ ...p, limit: p?.limit ?? 50, sessionId }), missing: getService().older.missingIn({ ...p }) };
+          // Looked at before the list, or mails that come in meanwhile would be in neither
+          const missing = getService().older.missingIn({ ...p });
+          return { ...await getService().page({ ...p, limit: p?.limit ?? 50, sessionId }, call?.signal), missing };
         },
       });
       ctx.registerRpc({
@@ -574,7 +578,7 @@ export function createEmailModule(
             const problem = service.problemOf(id);
             return problem === undefined ? mailbox : { ...mailbox, problem };
           };
-          const configuredSender = await service.configuredSender();
+          const configuredSender = await service.configuredSender(true);
           return {
             accounts: service.accounts.listAccounts().map((account) => withProblem(account, account.id)),
             ...(configuredSender ? { configuredSender: withProblem(configuredSender, 'default') } : {}),
@@ -666,6 +670,7 @@ export function createEmailModule(
     },
     dispose() {
       disposed = true;
+      stopListening?.();
       service?.dispose();
       service = null;
       openings.forget(() => true);

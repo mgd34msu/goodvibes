@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, firstChars, type GoodVibesModule, ledSoOnly, type RpcCall, shortTitle, textPiece } from '@goodvibes/contracts';
-import { matchOfWord, type ReadApart, runSchemaMigrations, TableReads, wordsOf } from '@goodvibes/kernel';
+import { type ReadApart, runSchemaMigrations, TableReads } from '@goodvibes/kernel';
 import { MOD_MEMORY_MIGRATIONS, NEVER_USED } from './migrations.ts';
 import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -729,15 +729,13 @@ export class MemoryStore {
     const terms = extractBoundedSearchTerms(query);
     if (terms.length > 0) {
       try {
-        const words = wordsOf(this.db, 'mod_memories_fts');
-        const match = terms.map((t) => matchOfWord(words, t)).join(' OR ');
         // SQLite reads -1 as no limit, and with CROSS JOIN it asks the index only once
         const rows = await this.reads.rows<StandingRow & { readonly bm25_rank: number }>(`
           SELECT ${STANDING_COLUMNS}, bm25(mod_memories_fts) AS bm25_rank
           FROM mod_memories_fts f CROSS JOIN mod_memories m ON m.rowid = f.rowid
           WHERE mod_memories_fts MATCH ? AND ${where}
           ORDER BY bm25_rank, m.updated_at DESC, m.rowid DESC
-          LIMIT ?`, [match, ...params, limit === 'all' ? -1 : limit], signal);
+          LIMIT ?`, [...params, limit === 'all' ? -1 : limit], signal, { index: 'mod_memories_fts', words: terms });
         const found = await doInSteps((function* () {
           const inOrder: Array<{ readonly memory: MemoryStanding; readonly score: number }> = [];
           let best = 0;

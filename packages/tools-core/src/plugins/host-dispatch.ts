@@ -494,8 +494,10 @@ export async function runPluginHooks(
       }
       return undefined;
     }
-    if (ctx.callbacks.checkNeverRun) {
-      const nrCheck = ctx.callbacks.checkNeverRun(params.command, cwd);
+    const run = startHook(params.source, params.sourceId);
+    try {
+      const nrCheck = await ctx.callbacks.checkNeverRun?.(params.command, cwd, run.signal);
+      run.signal.throwIfAborted();
       const nrBlocked = typeof nrCheck === 'string' ? nrCheck.trim().length > 0 : Boolean(nrCheck?.blocked);
       if (nrBlocked) {
         const nrReason =
@@ -514,9 +516,6 @@ export async function runPluginHooks(
         }
         return undefined;
       }
-    }
-    const run = startHook(params.source, params.sourceId);
-    try {
       const requireContainment = ctx.isOsContainmentRequired();
       const input = new TextEncoder().encode(JSON.stringify(params.currentPayload));
       const cmdRes: PluginHookCommandResult = ctx.callbacks.runHookCommand

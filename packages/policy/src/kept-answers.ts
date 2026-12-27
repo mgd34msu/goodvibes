@@ -20,6 +20,7 @@ import {
   hasMalformedRawInputCommands,
   normalizeCandidatePath,
 } from './product-reach.ts';
+import { inputWithPaths } from './tool-input.ts';
 import { canonicalizeWorkspaceRoot, isPlainCommand, matchRulesFromList, placeOfPath, validateAllowPathPrefix } from './remembered-rules.ts';
 
 export interface KeptAnswer {
@@ -120,7 +121,7 @@ function siteOf(req: PolicyRequest, target: unknown): string | undefined {
 }
 
 function filesOf(req: PolicyRequest): { readonly given: ReadonlySet<string>; readonly full: readonly string[] } {
-  const extracted = extractRawInputPaths(req.rawInput);
+  const extracted = extractRawInputPaths(inputWithPaths(req));
   const given = new Set(
     [...(req.targetPaths ?? []), ...extracted.paths, ...extracted.directoryGrantPaths].map((path) => path.trim()).filter(Boolean),
   );
@@ -186,6 +187,22 @@ export function sameThing(req: PolicyRequest, deletes: readonly string[]): KeptA
   ];
   if (parts.length === 0) return { matchKey, covers: `every use of ${req.toolName}` };
   return { matchKey, covers: shorten(target === undefined ? parts.join(', ') : `${req.toolName} with ${parts.join(', ')}`) };
+}
+
+/** Whether an answer kept for this request holds for this alone, and not also for one that says or writes something else. */
+export function isKeptAsWhole(req: PolicyRequest): boolean {
+  if (req.rawCommandUnverifiable || hasMalformedRawInputCommands(req)) return true;
+  if (commandsOf(req).length > 0 || extractInlineCodeForTool(req.toolName, req.rawInput).length > 0) return false;
+  const isWhole = (value: unknown, depth = 0): boolean => {
+    if (depth > MAX_INPUT_DEPTH || typeof value !== 'object' || value === null) return true;
+    if (Array.isArray(value)) return value.every((item) => isWhole(item, depth + 1));
+    return Object.entries(value).every(([field, raw]) => {
+      const name = plainName(field);
+      return !MANNER_FIELDS.has(name) && !CONTENT_FIELDS.has(name) && !FILE_CHANGE_FIELDS.has(name) && !URL_FIELDS.has(name)
+        && name !== 'method' && isWhole(raw, depth + 1);
+    });
+  };
+  return isWhole(req.rawInput);
 }
 
 /** The first two words of a command, or the path of a file, where that says it all. */

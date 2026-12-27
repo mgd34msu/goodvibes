@@ -228,7 +228,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     capabilities: [
       'channels.upsertProfile', 'channels.listProfiles', 'channels.removeProfile', 'channels.createAccountCode',
       'channels.receiveInbound', 'channels.pollTelegram', 'channels.telegram.startPolling', 'channels.telegram.stopPolling', 'channels.send',
-      'channels.dlq.list', 'channels.dlq.replay', 'channels.health.list', 'channels.delegated.list',
+      'channels.dlq.list', 'channels.dlq.replay', 'channels.dlq.discard', 'channels.health.list', 'channels.delegated.list',
       'channels.delegated.resolve', 'channels.homeassistant.turn', 'channels.slack.startSocket',
       'channels.slack.stopSocket', 'channels.slack.verifyWebhook', 'channels.discord.startGateway',
       'channels.discord.stopGateway', 'channels.ntfy.startSubscriber', 'channels.ntfy.stopSubscriber',
@@ -373,7 +373,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.4.0',
     kind: 'tool-pack',
     description: 'Your issues in Jira: finding, adding and moving them on',
-    capabilities: ['jira.issues.search', 'jira.issues.create', 'jira.issues.transition'],
+    capabilities: ['jira.issues.search', 'jira.issueTypes.list', 'jira.issues.create', 'jira.issues.transition'],
   },
   'secrets-1password': {
     id: 'secrets-1password',

@@ -26,6 +26,7 @@ import {
   readBoundedTextStrict,
   requestFromService,
   resolveSafeServiceDestination,
+  UnreadableAnswerError,
   whyServiceFailed,
   type DnsLookupFn,
   type ResolvedDestination,
@@ -137,14 +138,14 @@ export class LinearTrackerService {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('Linear', resp.status));
       }
-      const rawText = await readBoundedTextStrict(resp, MAX_LINEAR_RESPONSE_BYTES, 'Linear response');
+      const rawText = await readBoundedTextStrict(resp, MAX_LINEAR_RESPONSE_BYTES, 'The answer of Linear');
       let rawParsed: unknown = {};
       if (rawText.trim()) {
         try {
           rawParsed = JSON.parse(rawText);
         } catch {
           if (!resp.ok) throw new ServiceRefusedError('Linear', resp.status);
-          throw new Error('Linear gave an answer that GoodVibes can\'t read.');
+          throw new UnreadableAnswerError('Linear', rawText);
         }
       }
       const parsed = (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed) ? rawParsed : {}) as {

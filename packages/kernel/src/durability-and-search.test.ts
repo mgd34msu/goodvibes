@@ -730,7 +730,7 @@ describe('Section 10 kernel durability, outbox fencing, attachments, tree forks 
     const sink = new EventSink(join(dir, 'state.db'));
     try {
       sink.db.exec('CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT, size REAL)');
-      const reads = new TableReads(sink.db, 'notes', (sql, params, signal) => sink.readApart(sql, params, signal));
+      const reads = new TableReads(sink.db, 'notes', (query, signal) => sink.readApart(query, signal));
       const add = sink.db.query(`
         WITH RECURSIVE n(i) AS (SELECT ? UNION ALL SELECT i + 1 FROM n WHERE i < ?)
         INSERT INTO notes SELECT i, 'line ' || i || char(10) || '"ü日' || printf('%.*c', i % 300, 'x'), nullif(i % 3, 0) / 2.0 FROM n`);

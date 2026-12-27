@@ -506,17 +506,18 @@ export interface HostConfinementContext {
   readonly isOsContainmentRequired: () => boolean;
 }
 
-export function checkHostExecNeverRun(
+export async function checkHostExecNeverRun(
   ctx: HostConfinementContext,
   pluginId: string,
   argv: readonly string[],
   cwd: string,
-): void {
+  stop?: AbortSignal,
+): Promise<void> {
   const checker = ctx.callbacks.checkNeverRun;
   if (!checker) return;
-  const inspect = (candidate: string): void => {
+  const inspect = async (candidate: string): Promise<void> => {
     if (!candidate.trim()) return;
-    const nrCheck = checker(candidate, cwd);
+    const nrCheck = await checker(candidate, cwd, stop);
     const nrBlocked = typeof nrCheck === 'string' ? nrCheck.trim().length > 0 : Boolean(nrCheck?.blocked);
     if (nrBlocked) {
       const nrReason = typeof nrCheck === 'string'
@@ -525,9 +526,9 @@ export function checkHostExecNeverRun(
       throw new Error(nrReason);
     }
   };
-  inspect(formatArgvForPolicyCheck(argv));
+  await inspect(formatArgvForPolicyCheck(argv));
   for (const embedded of extractEmbeddedWrapperScripts(argv)) {
-    inspect(embedded);
+    await inspect(embedded);
   }
 }
 
@@ -827,14 +828,15 @@ export interface NormalizedPluginExecRequest {
   };
 }
 
-export function normalizeAndValidatePluginExecRequest(
+export async function normalizeAndValidatePluginExecRequest(
   ctx: HostConfinementContext,
   pluginId: string,
   guard: BundleCapabilityGuard,
   command: string,
   args?: readonly string[],
   opts?: PluginHostExecOptions,
-): NormalizedPluginExecRequest {
+  stop?: AbortSignal,
+): Promise<NormalizedPluginExecRequest> {
   assertNoUnconsumedSecretRefs(
     { command, args, cwd: opts?.cwd },
     `plugin "${pluginId}" exec request`,
@@ -844,7 +846,7 @@ export function normalizeAndValidatePluginExecRequest(
     ? resolvePluginWorkspacePath(root, opts.cwd, true)
     : root;
   const argv = [command, ...(args ?? [])];
-  checkHostExecNeverRun(ctx, pluginId, argv, cwd);
+  await checkHostExecNeverRun(ctx, pluginId, argv, cwd, stop);
   const isolateNetwork = !guard.allows('runtime', 'network.outbound') || opts?.isolateNetwork === true;
   const readOnlyCwd = !guard.allows('runtime', 'filesystem.write') || opts?.readOnlyCwd === true;
   // Fail closed when read-only workspace or network isolation is required to honor declared plugin
@@ -877,13 +879,14 @@ export async function defaultHostExec(
   opts?: PluginHostExecOptions,
   { signal, underWay } = callOfItsOwn(),
 ): Promise<PluginHostExecResult> {
-  const { root, cwd, argv, normalizedOpts } = normalizeAndValidatePluginExecRequest(
+  const { root, cwd, argv, normalizedOpts } = await normalizeAndValidatePluginExecRequest(
     ctx,
     pluginId,
     guard,
     command,
     args,
     opts,
+    signal,
   );
   const stdout = new AnswerForPlugin(underWay);
   const stderr = new AnswerForPlugin(underWay);

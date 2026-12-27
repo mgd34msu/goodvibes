@@ -75,6 +75,8 @@ export interface CodemodeSettings {
 const DEFAULT_CODEMODE_TIMEOUT_MS = 120_000;
 const DEFAULT_CODEMODE_MAX_MEMORY_MB = 256;
 const DEFAULT_CODEMODE_MAX_OUTPUT_TOKENS = 8_000;
+/** A script is ended in its own thread when its time is up. When the thread hasn't done that after so much longer, it is stuck. */
+const STUCK_AFTER_MS = 250;
 const MAX_CODEMODE_SCRIPT_BYTES = 256 * 1024;
 const MAX_CLASSIFY_PROMPT_CHARS = 16_384;
 const MAX_CLASSIFY_LABEL_CHARS = 256;
@@ -299,11 +301,11 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         | { type: 'begun' }
         | { type: 'printed'; text: string }
         | { type: 'done'; result: CodemodeExecutionResult }
-        | { type: 'tool-call'; callId: number; name: string; args: Record<string, unknown> };
+        | { type: 'tool-call'; callId: number; name: string; args: Record<string, unknown>; leftMs: number };
 
       if (msg.type === 'begun') {
         if (settled) return;
-        hardLimit = new ScriptClock(timeoutMs + 250, () => {
+        hardLimit = new ScriptClock(timeoutMs + STUCK_AFTER_MS, () => {
           forceStop(CODEMODE_INTERRUPT_TIMEOUT, `codemode execution timed out after ${timeoutMs}ms`, true, false);
         });
         return;
@@ -342,7 +344,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         }
         inFlightToolCalls += 1;
         totalWorkerToolCalls += 1;
-        hardLimit?.callStarted(msg.name);
+        hardLimit?.callStarted(msg.leftMs + STUCK_AFTER_MS);
         void Promise.resolve()
           .then(() => effectiveCallTool(msg.name, msg.args))
           .then(
@@ -380,7 +382,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
           )
           .finally(() => {
             inFlightToolCalls = Math.max(0, inFlightToolCalls - 1);
-            hardLimit?.callEnded(msg.name);
+            hardLimit?.callEnded();
           });
       }
     };
@@ -542,7 +544,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
     description: 'Execute TypeScript/JavaScript orchestration code inside an isolated QuickJS-WASM sandbox with access to workspace tools, BM25 searchTools, and branch-scoped KV store.',
     inputSchema: z.object({
       code: z.string().min(1).describe('TypeScript/JavaScript body executed inside async QuickJS sandbox (no imports/exports). Whole numbers above 2^53 from tools are BigInts; pass them the same way (123n)'),
-      timeout_ms: z.number().int().positive().optional().describe('Execution timeout in ms, not counting the time calls to MCP servers take (clamped to [1000, settings.timeoutMs])'),
+      timeout_ms: z.number().int().positive().optional().describe('Execution timeout in ms, not counting the time while a tool it called works or waits for approval (clamped to [1000, settings.timeoutMs])'),
       max_output_tokens: z.number().int().positive().optional().describe('Output token budget (clamped to [500, settings.maxOutputTokens])'),
       replay_run_id: z.string().optional().describe('Only to replay an earlier run: its run ID (cm_...). Omit for a new run.'),
     }),
@@ -594,7 +596,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         ctx.signal.addEventListener('abort', onParentAbort, { once: true });
       }
       const brought = keepScriptFiles(ctx);
-      const subCtx: ToolExecutionContext = { ...ctx, signal: localAbort.signal, passFiles: brought.passFiles };
+      const subCtx: ToolExecutionContext = { ...ctx, signal: localAbort.signal, passFiles: brought.passFiles, confirmedByUser: undefined };
 
       const callTool: CodemodeToolCaller = async (name, args) => {
         if (localAbort.signal.aborted) {

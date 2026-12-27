@@ -371,6 +371,7 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
         '/api/pair/:step',
         '/api/webhooks/github',
         '/api/preview/tunnel',
+        '/api/preview/pipes',
         '/api/ws-ticket',
         '/api/logout',
         '/api/browser-session',

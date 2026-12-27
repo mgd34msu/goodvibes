@@ -5,18 +5,18 @@ import {
   isRestrictedHost,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
-  readFittingText,
   requestUntilSilent,
 } from '@goodvibes/sandbox';
+import { readWebPage } from '@goodvibes/tools-core';
 import { CdpSessionClient } from './cdp-client.ts';
 import { KEPT_TEXT_CHARS } from './controller-actions.ts';
 import type { AttachedChildTarget, BrowserControllerHost } from './controller-host.ts';
 import { OpenedTabs } from './opened-tabs.ts';
 import { PageBoxOpenError } from './page-box.ts';
+import { PageTrail } from './page-trail.ts';
 import {
   buildPageNetworkGuardScript,
   evaluateCdpInterceptedRequest,
-  extractTitleAndText,
   MAX_REDIRECTS,
   type BrowserPageSession,
 } from './url-guard.ts';
@@ -31,10 +31,13 @@ interface PageDocument {
   readonly loading?: boolean;
 }
 
-/** `openTabId` is a tab that a page has opened and that already shows `safeUrl`: it becomes a page instead of a new tab. */
+/**
+ * `openTabId` is a tab that a page has opened and that already shows `safeUrl`: it becomes a page instead of a new tab.
+ * `trail` has what is known by then of how it was reached.
+ */
 export async function tryOpenViaCdpImpl(
   host: BrowserControllerHost,
-  safeUrl: URL, sessionId?: string, openTabId?: string, stop?: AbortSignal): Promise<BrowserPageSession | null> {
+  safeUrl: URL, sessionId?: string, openTabId?: string, stop?: AbortSignal, trail = new PageTrail()): Promise<BrowserPageSession | null> {
     const cdpBaseUrl = host.effectiveCdpBaseUrl();
     if (!cdpBaseUrl) return null;
     const openGen = host.getClearGen();
@@ -132,7 +135,7 @@ export async function tryOpenViaCdpImpl(
           resolvedCdpBase = verFetch.resolvedBase;
           const expectedOrigin = new URL(resolvedCdpBase);
           if (verFetch.resp.ok) {
-            const verInfo = (await readBoundedJsonStrict(verFetch.resp, 64 * 1024, 'CDP /json/version')) as {
+            const verInfo = (await readBoundedJsonStrict(verFetch.resp, 64 * 1024, 'The browser')) as {
               webSocketDebuggerUrl?: string;
             };
             if (verInfo.webSocketDebuggerUrl) {
@@ -237,7 +240,7 @@ export async function tryOpenViaCdpImpl(
           await targetResp.body?.cancel().catch(() => {});
           return null;
         }
-        const target = (await readBoundedJsonStrict(targetResp, 64 * 1024, 'CDP target')) as { id?: string; webSocketDebuggerUrl?: string };
+        const target = (await readBoundedJsonStrict(targetResp, 64 * 1024, 'The browser')) as { id?: string; webSocketDebuggerUrl?: string };
         if (!target.webSocketDebuggerUrl) return null;
         targetId = target.id;
         if (targetId) host.ownPrimaryTargetIds.add(targetId);
@@ -260,6 +263,7 @@ export async function tryOpenViaCdpImpl(
 
       // Network-layer SSRF / cloud-metadata / DNS-rebinding / OOPIF / popup / WebSocket / WebTransport / WebRTC guard
       const activeCdp = cdp;
+      trail.follow(activeCdp, primarySessionId);
       const remotePeerByNetworkId = new Map<string, { readonly ip: string; readonly port?: number | undefined }>();
       const pausedResponseByNetworkId = new Map<string, { readonly requestId: string; readonly cdpSessionId?: string | undefined }>();
       const ownedFrameIds = new Set<string>();
@@ -834,6 +838,8 @@ export async function tryOpenViaCdpImpl(
         const meta = detachedSessionId ? childTargetsBySessionId.get(detachedSessionId) : undefined;
         if (detachedSessionId) childTargetsBySessionId.delete(detachedSessionId);
         releaseChildTargetIdIfUnused(detachedTargetId ?? meta?.targetId);
+        // The tab is closed, which a window of a payment service does by itself.
+        if (primarySessionId !== undefined && detachedSessionId === primarySessionId && assignedPageId) closePageImpl(host, assignedPageId);
       });
       activeCdp.onEvent('Target.targetDestroyed', (params) => {
         const destroyedTargetId = typeof params['targetId'] === 'string' ? params['targetId'] : undefined;
@@ -870,10 +876,11 @@ export async function tryOpenViaCdpImpl(
 
       // A tab that this page opens becomes a page of the same session as soon as it shows a site. Until then this
       // page's guards hold for it, and they let go only once the new page's own are in place.
-      const followNewTab = (tabSessionId: string, tabTargetId: string, openerPageId: string): void => {
+      const followNewTab = (tabSessionId: string, tabTargetId: string, openerPageId: string, isOpenerKnown: boolean): void => {
         const tabs = host.openedTabs.get(openerPageId) ?? new OpenedTabs();
         host.openedTabs.set(openerPageId, tabs);
         const settle = tabs.begin();
+        const tabTrail = new PageTrail(isOpenerKnown ? { pageId: openerPageId, sites: trail.origin().sites } : undefined);
         const offGone = activeCdp.onEvent('Target.detachedFromTarget', (params) => {
           if (params['sessionId'] !== tabSessionId) return;
           offGone();
@@ -887,10 +894,11 @@ export async function tryOpenViaCdpImpl(
           if (!frame || frame.parentId || !tabUrl || tabUrl.startsWith('about:')) return;
           offGone();
           offNavigated();
+          tabTrail.note(tabUrl);
           void (async () => {
             let page: BrowserPageSession | null = null;
             try {
-              page = await tryOpenViaCdpImpl(host, await host.resolveSafeUrl(tabUrl), sessionId, tabTargetId);
+              page = await tryOpenViaCdpImpl(host, await host.resolveSafeUrl(tabUrl), sessionId, tabTargetId, undefined, tabTrail);
             } catch { /* reported below */ }
             if (page) {
               settle({ page });
@@ -1062,7 +1070,7 @@ export async function tryOpenViaCdpImpl(
         if (!childSessionId) return;
         childTargetsBySessionId.set(childSessionId, { targetId: childTargetId, type: childType, url: childUrl });
         if (childType === 'page' && childTargetId && isBrowserSession && assignedPageId && host.pages.has(assignedPageId)) {
-          followNewTab(childSessionId, childTargetId, assignedPageId);
+          followNewTab(childSessionId, childTargetId, assignedPageId, attachedFromOwnedSession || hasOwnedOpenerTarget || hasOwnedOpenerFrame);
         }
         void (async () => {
           try {
@@ -1314,6 +1322,7 @@ export async function tryOpenViaCdpImpl(
         }
       });
       cdp = null;
+      host.pageTrails.set(pageId, trail);
       host.storePage(page);
       return page;
     } catch (err) {
@@ -1428,11 +1437,10 @@ export async function openPageImpl(
     }
 
     if (!resp) throw new Error('Browser request failed');
-    const { title, text } = extractTitleAndText(await readFittingText(resp, 'The page'));
-
     const sanitizedUrl = new URL(currentUrl.toString());
     sanitizedUrl.username = '';
     sanitizedUrl.password = '';
+    const { title, text } = await readWebPage({ response: resp, url: sanitizedUrl.toString() }, stop ?? new AbortController().signal);
 
     const pageId = `page_${randomUUID().slice(0, 10)}`;
     const safeText = host.scrubForPage(text, pageId, normalizedSessionId);
@@ -1440,7 +1448,7 @@ export async function openPageImpl(
       pageId,
       ...(normalizedSessionId !== undefined ? { sessionId: normalizedSessionId } : {}),
       url: host.scrubForPage(sanitizedUrl.toString(), pageId, normalizedSessionId),
-      title: firstChars(host.scrubForPage(title, pageId, normalizedSessionId), 200),
+      title: firstChars(host.scrubForPage(title || 'Untitled page', pageId, normalizedSessionId), 200),
       textExcerpt: firstChars(safeText, KEPT_TEXT_CHARS),
       textLength: safeText.length,
       backend: 'fetch',
@@ -1489,6 +1497,8 @@ export function closePageImpl(
     host.internalControlSelectors.delete(pageId);
     host.controlFrames.delete(pageId);
     host.controlRefs.delete(pageId);
+    host.cardMarks.delete(pageId);
+    host.pageTrails.delete(pageId);
     host.pageTexts.delete(pageId);
     host.openedTabs.delete(pageId);
     const cleanupCb = host.pageCleanupCallbacks.get(pageId);
@@ -1617,6 +1627,8 @@ export async function clearPagesImpl(
     host.internalControlSelectors.clear();
     host.controlFrames.clear();
     host.controlRefs.clear();
+    host.cardMarks.clear();
+    host.pageTrails.clear();
     host.pageTexts.clear();
     host.openedTabs.clear();
     host.secretFilledPages.clear();

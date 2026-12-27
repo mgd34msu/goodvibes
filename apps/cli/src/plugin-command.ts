@@ -471,7 +471,8 @@ const NEEDS_SERVICE = 'GoodVibes has to be running for this.';
 
 /**
  * Local CLI handler for `goodvibes plugin ...` and `goodvibes plugin bundles ...`.
- * Runs directly against `~/.goodvibes/v4/` (never requires a running daemon and never touches v3 `~/.goodvibes/v3/`).
+ * What is installed, trusted or removed stands in `~/.goodvibes/v4/` and needs no running service (never touches v3
+ * `~/.goodvibes/v3/`). `status`, `reload`, `run`, `panel` and `unload` are about the plugins that run, and need one.
  *
  * What always holds:
  * - Bundles ALWAYS install at `untrusted` (`--trust-tier` on `install` is forbidden).

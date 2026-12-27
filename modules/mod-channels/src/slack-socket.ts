@@ -9,7 +9,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
-import { errorText, listenRefused, LISTEN_SENTENCES, movedText, NotNowError, notOpenedText, refusalOf, refusalSaid, SLACK_FOR_NOW } from './refusals.ts';
+import { errorText, listenRefused, LISTEN_SENTENCES, movedText, NotNowError, notOpenedText, refusalOf, refusalSaid, SLACK_FOR_NOW, TokenRefusedError } from './refusals.ts';
 import { socketAddress } from './socket-address.ts';
 
 export interface SlackSocketEnvelope {
@@ -49,7 +49,7 @@ const SLACK_FATAL_AUTH_ERRORS = new Set([
   'missing_scope',
 ]);
 
-class SlackFatalAuthError extends Error {
+class SlackFatalAuthError extends TokenRefusedError {
   constructor(message: string) {
     super(message);
     this.name = 'SlackFatalAuthError';
@@ -170,7 +170,7 @@ export class SlackSocketModeClient {
         const refusal = await refusalOf('Slack', resp, {}, LISTEN_SENTENCES);
         throw resp.status === 401 || resp.status === 403 ? new SlackFatalAuthError(refusal.text) : listenRefused(refusal);
       }
-      const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'Slack connections.open');
+      const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'Slack');
       const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))
         ? (rawData as { ok?: boolean; url?: string; error?: string })
         : {};

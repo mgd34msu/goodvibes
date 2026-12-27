@@ -6,13 +6,18 @@ import { openFolder } from './held-folder.ts';
 
 /**
  * A command can take its own rights on a folder away (`chmod 000 .git`), and they are GoodVibes' rights as well. What
- * GoodVibes puts right after a command, it could then neither read nor write. So it notes the permissions of the folders
- * concerned before the command starts, and gives them back where it is refused: never on a folder that was closed before,
- * and never through a link.
+ * GoodVibes puts right after a command, it could then neither read nor write. So it notes the permissions of the folders and
+ * files concerned before the command starts, and gives them back where any of the owner's are missing: whole, so that others
+ * can use them as before, and never through a link. What was closed before is only opened for as long as GoodVibes looks at it.
+ *
+ * What a command can't change in any other way gets its permissions back as well: see `kept-rights.ts`.
  */
 
 export const OWNER = 0o700;
 const READ = 0o500;
+const SEARCH = 0o100;
+/** What Git needs of a file. */
+const READ_AND_WRITE = 0o600;
 
 /** Linux: a handle on the place of a file or folder, for which nobody needs the right to read it. Node has no name for it. */
 const PLACE = 0o10000000;
@@ -22,8 +27,8 @@ const ROUNDS = 100;
 
 export const isRefused = (err: unknown): boolean => err instanceof Error && 'code' in err && (err.code === 'EACCES' || err.code === 'EPERM');
 
-const isOwn = (st: Stats): boolean => !st.isSymbolicLink() && st.uid === process.getuid?.();
-const modeOf = (st: Stats): number => st.mode & 0o7777;
+export const isOwn = (st: Stats): boolean => !st.isSymbolicLink() && st.uid === process.getuid?.();
+export const modeOf = (st: Stats): number => st.mode & 0o7777;
 
 /** A path can begin with an open folder. */
 export const withoutHandle = (path: string): string => path.replace(/^\/proc\/self\/fd\/\d+(?=\/|$)/, (fd) => readlinkSync(fd));
@@ -61,7 +66,7 @@ export function openForOwner(path: string, rights: number, since = 0): number | 
   return modeOf(st);
 }
 
-/** Gives the owner back what he could do with a file or folder when it had these permissions. Whether anything was missing. */
+/** Gives a file or folder these permissions back if the owner misses any that he had with them. Whether he did. */
 export function giveBackMode(path: string, before: number): boolean {
   const st = lstatSync(path, { throwIfNoEntry: false });
   if (!st || !isOwn(st) || (before & OWNER & ~st.mode) === 0) return false;
@@ -70,8 +75,8 @@ export function giveBackMode(path: string, before: number): boolean {
 }
 
 /** Does something with a folder that is open to its owner meanwhile, whatever permissions it has. */
-export function whileOpen<T>(path: string, act: () => T): T {
-  const before = openForOwner(path, OWNER);
+export function whileOpen<T>(path: string, act: () => T, rights = OWNER): T {
+  const before = openForOwner(path, rights);
   try {
     return act();
   } finally {
@@ -81,47 +86,78 @@ export function whileOpen<T>(path: string, act: () => T): T {
 
 export class FolderRights {
   private readonly modes = new Map<string, number>();
-  /** Before the command could do anything. The clock of a disk is a little behind. */
-  readonly since = Date.now() - 1000;
 
-  /** `earlier` are the ones noted for other commands that still run. What those have closed counts as it was before them. */
-  constructor(private readonly earlier: readonly FolderRights[] = []) {}
+  /**
+   * `earlier` are the ones noted for other commands that still run. What those have closed counts as it was before them.
+   * `since`: before the command could do anything. The clock of a disk is a little behind.
+   */
+  constructor(private readonly earlier: readonly FolderRights[] = [], readonly since = Date.now() - 1000) {}
 
   /** Notes the permissions of a folder and of all folders above it. */
   note(path: string): void {
     for (let at = path; !this.modes.has(at); at = dirname(at)) {
-      try {
-        const st = lstatSync(at, { throwIfNoEntry: false });
-        if (st?.isDirectory()) {
-          const before = this.earlier.map(({ modes }) => modes.get(at)).find((mode) => mode !== undefined && (mode & OWNER & ~st.mode) !== 0);
-          this.modes.set(at, before ?? modeOf(st));
-        }
-      } catch {
-        // A folder above it is closed.
-      }
+      this.noteOne(at, true);
       if (dirname(at) === at) return;
     }
   }
 
+  /** Notes those of a file. */
+  noteFile(path: string): void {
+    this.noteOne(path, false);
+  }
+
+  private noteOne(path: string, isFolder: boolean): void {
+    try {
+      const st = lstatSync(path, { throwIfNoEntry: false });
+      if (!st || (isFolder ? !st.isDirectory() : !st.isFile())) return;
+      const before = this.earlier.map(({ modes }) => modes.get(path)).find((mode) => mode !== undefined && (mode & OWNER & ~st.mode) !== 0);
+      this.modes.set(path, before ?? modeOf(st));
+    } catch {
+      // A folder above it is closed.
+    }
+  }
+
   /** What is noted, for another start of GoodVibes. */
-  noted(): readonly (readonly [folder: string, mode: number])[] {
+  noted(): readonly (readonly [path: string, mode: number])[] {
     return [...this.modes];
   }
 
-  static from(noted: readonly (readonly [folder: string, mode: number])[]): FolderRights {
-    const rights = new FolderRights();
-    for (const [folder, mode] of noted) rights.modes.set(folder, mode);
+  static from(noted: readonly (readonly [path: string, mode: number])[], since: number): FolderRights {
+    const rights = new FolderRights([], since);
+    for (const [path, mode] of noted) rights.modes.set(path, mode);
     return rights;
   }
 
-  isClosed(path: string): boolean {
-    return ((this.modes.get(path) ?? OWNER) & OWNER) !== OWNER;
+  /** The permissions that were noted, if it was there. */
+  before(path: string): number | undefined {
+    return this.modes.get(path);
   }
 
-  /** Gives the owner back what he could do with this folder. One that is new is his. Whether anything was missing. */
+  /** Whether nobody could look into this folder before the command, and nobody has changed that since. */
+  isStillClosed(path: string): boolean {
+    const before = this.modes.get(path);
+    return before !== undefined && (before & READ) !== READ && (lstatSync(path, { throwIfNoEntry: false })?.ctimeMs ?? 0) < this.since;
+  }
+
+  /** Gives a folder its permissions back if the owner misses any that he had. One that is new gets those of the folder it is in. Whether he did. */
   giveBackOne(path: string): boolean {
     const st = lstatSync(path, { throwIfNoEntry: false });
-    return st?.isDirectory() === true && giveBackMode(path, this.modes.get(path) ?? (modeOf(st) | OWNER));
+    if (!st?.isDirectory() || !isOwn(st)) return false;
+    const before = this.modes.get(path);
+    if (((before ?? OWNER) & OWNER & ~st.mode) === 0) return false;
+    // 1000: only who has made something in it can delete that.
+    setMode(path, before ?? ((modeOf(lstatSync(dirname(path))) & ~0o1000) | OWNER));
+    return true;
+  }
+
+  /** The same for a file that Git reads and writes. A new one gets what everybody may do with the folder it is in, but not to start it. */
+  giveBackFile(path: string): boolean {
+    const st = lstatSync(path, { throwIfNoEntry: false });
+    if (!st?.isFile() || !isOwn(st)) return false;
+    const before = this.modes.get(path);
+    if (((before ?? READ_AND_WRITE) & READ_AND_WRITE & ~st.mode) === 0 || (before === undefined && st.ctimeMs < this.since)) return false;
+    setMode(path, before ?? ((lstatSync(dirname(path)).mode & 0o666) | READ_AND_WRITE));
+    return true;
   }
 
   /** The same for every folder on the way to it, from the top. */
@@ -135,19 +171,36 @@ export class FolderRights {
     }
   }
 
-  /** Does something in or with a folder, for which its rights are given back if they are missing. */
-  use<T>(path: string, act: () => T): T {
+  /**
+   * Does something in or with a folder, for which its rights are given back if they are missing. `isBefore`: the command hasn't
+   * started, so what is closed for another reason stays closed.
+   */
+  use<T>(path: string, act: () => T, isBefore = false): T {
     for (let round = 1; ; round += 1) {
       try {
         return act();
       } catch (err) {
         if (!isRefused(err) || round > ROUNDS) throw err;
         if (this.giveBack(path)) continue;
-        // The person has closed it for writing. The command can have opened it all the same, and closed it again.
-        if (((lstatSync(path, { throwIfNoEntry: false })?.mode ?? 0) & OWNER) !== READ) throw err;
-        return whileOpen(path, act);
+        if (isBefore) throw err;
+        return this.whileWayOpen(path, act, err);
       }
     }
+  }
+
+  /**
+   * The person has closed the folder, or one above it. The command can have opened it all the same, and closed it again. So
+   * it is open meanwhile, unless nobody could look into it before and nobody has touched it since.
+   */
+  private whileWayOpen<T>(path: string, act: () => T, refused: unknown, rights = OWNER): T {
+    const here = (): T => {
+      const st = lstatSync(path, { throwIfNoEntry: false });
+      if (!st?.isDirectory() || !isOwn(st) || (st.mode & rights) === rights) return act();
+      if ((st.mode & READ) !== READ && st.ctimeMs < this.since) throw refused;
+      return whileOpen(path, act, rights);
+    };
+    const above = dirname(path);
+    return above === path ? here() : this.whileWayOpen(above, here, refused, SEARCH);
   }
 }
 

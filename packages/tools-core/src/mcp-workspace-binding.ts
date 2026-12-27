@@ -56,6 +56,8 @@ export interface McpServerPolicyDecision {
   readonly allowed: boolean;
   readonly reason?: string;
   readonly isolateNetwork?: boolean | undefined;
+  /** The user approved exactly this call. */
+  readonly confirmedByUser?: true | undefined;
   /** Nothing may be written, as in plan mode. */
   readonly isReadOnlySession?: boolean | undefined;
 }

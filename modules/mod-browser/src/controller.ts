@@ -9,7 +9,7 @@ import {
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
-import type { CdpSessionClient } from './cdp-client.ts';
+import { ANSWER_LIMIT_MS, type CdpSessionClient } from './cdp-client.ts';
 import {
   ManagedChromiumManager,
   type ManagedChromiumOptions,
@@ -24,11 +24,16 @@ import {
   remediateFailureImpl,
   snapshotControlsInternalImpl,
   typeImpl,
+  type OrderPress,
 } from './controller-actions.ts';
+import { bankStepImpl, type BankCheckPages, type BankStep, type BankStepResult } from './bank-step.ts';
+import { readCheckoutFrames, type CheckoutFrames } from './checkout-frames.ts';
 import type { BrowserControllerHost, CdpTargetEntry, FrameAddress, PageReading, PlacedFrame } from './controller-host.ts';
 import { findFrameNode, framesWithCardFields, type FrameTreeNode } from './frames.ts';
+import { HELD_CHECK_MS, isHeld, PageHeldError, unlessHeld } from './held-page.ts';
 import type { ActionReport, OpenedTabs, OpenedTabsReport } from './opened-tabs.ts';
 import { PageBoxOpenError, type PageBox } from './page-box.ts';
+import type { PageOrigin, PageTrail } from './page-trail.ts';
 import { describePage, HIDDEN_TEXT, type PageView } from './page-view.ts';
 import {
   clearPagesImpl,
@@ -47,7 +52,7 @@ import {
   snapshotImpl,
 } from './controller-secrets.ts';
 import type { BrowserHistoryItem, BrowserHistoryProfile } from './history-readers.ts';
-import { markPaymentCheckoutAction } from './order-submission.ts';
+import { buttonKind, checkoutAsks, hasField, markPaymentCheckoutAction, type CheckoutAsk } from './order-submission.ts';
 import {
   DefaultCardFieldGuard,
   type CardFieldGuard,
@@ -83,8 +88,12 @@ export class BrowserController {
   private readonly internalControlSelectors = new Map<string, Map<string, string>>();
   private readonly controlFrames: BrowserControllerHost['controlFrames'] = new Map();
   private readonly controlRefs: BrowserControllerHost['controlRefs'] = new Map();
+  private readonly cardMarks = new Map<string, string>();
+  private readonly pageTrails = new Map<string, PageTrail>();
   private readonly pageTexts = new Map<string, string>();
   private readonly openedTabs = new Map<string, OpenedTabs>();
+  /** By the purchases that the buyer's bank checks. */
+  private readonly bankChecks = new Map<string, BankCheckPages>();
   private readonly inFlightCdpOpens = new Set<CdpSessionClient>();
   private readonly rebindingBlockedHosts = new Set<string>();
   private clearGen = 0;
@@ -303,6 +312,7 @@ export class BrowserController {
     options?: FrameAddress & {
       readonly knownFrameId?: string | undefined;
       readonly action?: boolean | undefined;
+      readonly isHeard?: boolean | undefined;
       readonly reading?: PageReading | undefined;
     },
   ): Promise<{
@@ -343,10 +353,11 @@ export class BrowserController {
     }
     const reading = contextId !== undefined ? options?.reading : undefined;
     reading?.onBegin?.();
-    const evalRes = await cdp.sendToFrame(
+    const isHeard = Boolean(options?.action || options?.isHeard);
+    const evaluate = (): Promise<Record<string, unknown>> => cdp.sendToFrame(
       'Runtime.evaluate',
       {
-        expression,
+        expression: isHeard ? unlessHeld(expression) : expression,
         returnByValue: true,
         ...(options?.action ? { userGesture: true } : {}),
         ...(contextId !== undefined ? { contextId } : {}),
@@ -358,6 +369,11 @@ export class BrowserController {
       if (options?.action && err instanceof PageBoxOpenError && err.interrupted) return { result: { value: 'ok' } };
       throw err;
     });
+    let evalRes = await evaluate();
+    for (const from = Date.now(); isHeard && isHeld(evalRes); evalRes = await evaluate()) {
+      if (Date.now() - from >= ANSWER_LIMIT_MS) throw new PageHeldError();
+      await new Promise<void>((resolve) => { setTimeout(resolve, HELD_CHECK_MS); });
+    }
     return {
       evalRes,
       ...(frameInfo.url !== undefined ? { frameUrl: frameInfo.url } : {}),
@@ -654,6 +670,8 @@ export class BrowserController {
       internalControlSelectors: this.internalControlSelectors,
       controlFrames: this.controlFrames,
       controlRefs: this.controlRefs,
+      cardMarks: this.cardMarks,
+      pageTrails: this.pageTrails,
       pageTexts: this.pageTexts,
       openedTabs: this.openedTabs,
       inFlightCdpOpens: this.inFlightCdpOpens,
@@ -721,7 +739,8 @@ export class BrowserController {
 
   private storePage(page: BrowserPageSession): void {
     if (this.pages.size >= MAX_OPEN_PAGES) {
-      const oldest = this.pages.keys().next().value;
+      const kept = new Set([...this.bankChecks.values()].flatMap(({ pages }) => pages));
+      const oldest = [...this.pages.keys()].find((pageId) => !kept.has(pageId));
       if (oldest) this.close(oldest);
     }
     this.getOrInitSecretContainmentEpoch(page.pageId);
@@ -757,7 +776,7 @@ export class BrowserController {
   assertPageOwnedBySession(pageId: string, callerSessionId?: string): void {
     const page = this.pages.get(pageId);
     if (!page) throw new Error(`Unknown browser page: ${pageId}`);
-    if (callerSessionId !== undefined && page.sessionId !== callerSessionId) {
+    if (callerSessionId !== undefined && page.sessionId !== callerSessionId && !this.checksAt(pageId).some(({ chat }) => chat === callerSessionId)) {
       throw new Error(
         page.sessionId
           ? `The page ${pageId} was opened in another chat.`
@@ -788,9 +807,10 @@ export class BrowserController {
    * enforces session ownership and returns scrubbed checkout text on secret-contained pages
    * strictly for internal approved-terms and order-confirmation verification.
    */
-  async observeCheckoutSnapshot(pageId: string, sessionId: string): Promise<BrowserPageControlSnapshot> {
+  async observeCheckoutSnapshot(pageId: string, sessionId: string): Promise<BrowserPageControlSnapshot & { readonly asks: readonly CheckoutAsk[]; readonly hasField: boolean }> {
     this.assertPageOwnedBySession(pageId, sessionId);
-    return this.snapshotControlsInternal(pageId, sessionId, true);
+    const snap = await this.snapshotControlsInternal(pageId, sessionId, true);
+    return { ...snap, asks: checkoutAsks(snap.controls), hasField: hasField(snap.controls) };
   }
 
   /**
@@ -800,6 +820,12 @@ export class BrowserController {
   frameOfControl(pageId: string, ref: string): { readonly url: string; readonly around?: readonly string[] | undefined } | undefined {
     const placed = this.controlFrames.get(pageId)?.get(ref);
     return placed && BrowserController.addressesOf(placed);
+  }
+
+  /** For `mod-payments` only: from where a page was reached. */
+  originOfPage(pageId: string, sessionId: string): PageOrigin {
+    this.assertPageOwnedBySession(pageId, sessionId);
+    return this.pageTrails.get(pageId)?.origin() ?? { sites: [] };
   }
 
   /** For `mod-payments` only: the frames of a page with a field for a card in them that can be seen. */
@@ -820,12 +846,29 @@ export class BrowserController {
     return snapshotControlsInternalImpl(this.getHost(), pageId, readerSessionId, allowInternalContainedText);
   }
 
+  /** For `mod-payments` only: the frames of a page with their texts, and the one that the card was typed into. */
+  async checkoutFrames(pageId: string, sessionId: string): Promise<CheckoutFrames> {
+    this.assertPageOwnedBySession(pageId, sessionId);
+    return readCheckoutFrames(this.getHost(), pageId, sessionId);
+  }
+
+  /** An error that begins with "Refused checkout submit:" says that nothing was pressed. With any other one that isn't known. */
   async submitApprovedCheckoutRef(
     pageId: string,
     ref: string,
     sessionId?: string,
-    options?: { readonly expectedOrigin?: string | undefined },
-  ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined }> {
+    options?: {
+      readonly expectedOrigin?: string | undefined;
+      /** Set for a button in a frame, as `checkoutFrames` gives that. The origin is the one of the frame then. */
+      readonly frame?: { readonly url: string; readonly holdsCard: boolean } | undefined;
+    },
+  ): Promise<{
+    readonly ok: boolean;
+    readonly ref: string;
+    readonly action: string;
+    readonly control?: BrowserControlSnapshot | undefined;
+    readonly kind?: ReturnType<typeof buttonKind>;
+  }> {
     if (sessionId !== undefined) {
       this.assertPageOwnedBySession(pageId, sessionId);
     }
@@ -838,7 +881,31 @@ export class BrowserController {
     }
     const paymentActionToken = {};
     markPaymentCheckoutAction(paymentActionToken);
-    return this.actRefInternal(pageId, { ref, action: 'click', confirmed: true }, paymentActionToken, pinnedOrigin);
+    const frame = options?.frame;
+    const mark = frame?.holdsCard ? this.cardMarks.get(pageId) : undefined;
+    if (frame && (this.controlFrames.get(pageId)?.get(ref)?.url !== frame.url || (frame.holdsCard && mark === undefined))) {
+      throw new Error('Refused checkout submit: the frame with the button shows another page by now than the one that was looked at. Nothing was pressed. Look at the page again with browser_snapshot.');
+    }
+    const press: OrderPress = { frame: frame && { url: frame.url, mark }, mayBePressed: false };
+    const controls = this.controlSnapshots.get(pageId)?.controls ?? [];
+    const control = controls.find((each) => each.ref === ref);
+    const kind = control && buttonKind(control);
+    // A shop can keep a hidden button for each way to pay, or a second one for phones. The order goes out with the one that shows.
+    if (!frame && control?.place === 'hidden') {
+      const seen = controls.filter((each) => each.place !== 'hidden' && each.frame === undefined && buttonKind(each) === 'order');
+      if (seen.length > 0) {
+        throw new Error(`Refused checkout submit: ${ref} can't be seen on the page, so it was not pressed. The page shows ${seen.map((each) => `${each.ref} "${each.name}"`).join(', ')} for the order. Name that one.`);
+      }
+    }
+    try {
+      return { ...await this.actRefInternal(pageId, { ref, action: 'click', confirmed: true }, paymentActionToken, pinnedOrigin, press), ...(kind ? { kind } : {}) };
+    } catch (err) {
+      if (err instanceof PageHeldError) press.mayBePressed = false;
+      // The press itself can take the frame or the window away, and with it the answer to the press.
+      if (press.mayBePressed && (frame || !this.pages.has(pageId))) return { ok: true, ref, action: 'click', ...(kind ? { kind } : {}) };
+      const why = err instanceof Error ? err.message : String(err);
+      throw press.mayBePressed || pinnedOrigin === undefined || /^Refused checkout submit:/i.test(why) ? err : new Error(`Refused checkout submit: ${why}`);
+    }
   }
 
   /**
@@ -858,11 +925,37 @@ export class BrowserController {
     await answerPageBoxImpl(this.getHost(), pageId, { accept, confirmed: true }, paymentActionToken);
   }
 
+  /**
+   * For `mod-payments` only: while the buyer's bank checks a purchase, its pages stay open whatever else is opened, and what
+   * is typed or pressed on the page of the bank goes through `bankStep`. The user answers the bank in `chat`, so that one can
+   * use the page as well when an agent of it buys. Without `check` that is over.
+   */
+  noteBankCheck(purchaseId: string, check?: BankCheckPages): void {
+    if (check) this.bankChecks.set(purchaseId, check);
+    else this.bankChecks.delete(purchaseId);
+  }
+
+  private checksAt(pageId: string): readonly BankCheckPages[] {
+    return [...this.bankChecks.values()].filter(({ askedOn }) => askedOn === pageId);
+  }
+
+  /** For `mod-payments` only: does what the bank asks for. Whether it may is looked at there. */
+  async bankStep(pageId: string, sessionId: string, step: BankStep): Promise<BankStepResult> {
+    this.assertPageOwnedBySession(pageId, sessionId);
+    return bankStepImpl(this.getHost(), pageId, step);
+  }
+
+  private assertNotAtBank(pageId: string): void {
+    if (this.checksAt(pageId).length === 0) return;
+    throw new Error('The user\'s bank is checking a payment on this page, so nothing was done on it. Type and press there with payments_window_bank_check.');
+  }
+
   /** Execute a ref-addressed DOM action with identity re-verification and form-submission safety checks. */
   async actRef(
     pageId: string,
     input: BrowserRefActionInput,
   ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined } & ActionReport> {
+    if (input.action !== 'scroll') this.assertNotAtBank(pageId);
     const result = await this.actRefInternal(pageId, input, undefined, undefined);
     return { ...result, ...(await this.reportAction(pageId)) };
   }
@@ -882,13 +975,14 @@ export class BrowserController {
     pageId: string,
     answer: { readonly accept: boolean; readonly text?: string | undefined; readonly confirmed?: boolean | undefined },
   ): Promise<ActionReport> {
+    this.assertNotAtBank(pageId);
     await answerPageBoxImpl(this.getHost(), pageId, answer);
     return this.reportAction(pageId);
   }
 
   /** The tabs this page opened since the last call. Each is a page of the same session, with the same checks. */
   async takeOpenedTabs(pageId: string): Promise<OpenedTabsReport> {
-    return this.openedTabs.get(pageId)?.take() ?? {};
+    return this.openedTabs.get(pageId)?.take((id) => this.pages.has(id)) ?? {};
   }
 
   private async actRefInternal(
@@ -896,8 +990,9 @@ export class BrowserController {
     input: BrowserRefActionInput,
     paymentActionToken: object | undefined,
     expectedOrigin?: string | undefined,
+    press?: OrderPress | undefined,
   ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined }> {
-    return actRefInternalImpl(this.getHost(), pageId, input, paymentActionToken, expectedOrigin);
+    return actRefInternalImpl(this.getHost(), pageId, input, paymentActionToken, expectedOrigin, press);
   }
 
   async remediateFailure(
@@ -929,6 +1024,7 @@ export class BrowserController {
     selector: string,
     options?: { readonly confirmed?: boolean | undefined },
   ): Promise<{ readonly ok: boolean; readonly selector: string } & ActionReport> {
+    this.assertNotAtBank(pageId);
     const result = await this.clickInternal(pageId, selector, { confirmed: options?.confirmed });
     return { ...result, ...(await this.reportAction(pageId)) };
   }
@@ -948,6 +1044,7 @@ export class BrowserController {
   }
 
   async type(pageId: string, selector: string, text: string): Promise<{ readonly ok: boolean; readonly selector: string } & ActionReport> {
+    this.assertNotAtBank(pageId);
     const result = await typeImpl(this.getHost(), pageId, selector, text);
     return { ...result, ...(await this.reportAction(pageId)) };
   }
@@ -972,6 +1069,7 @@ export class BrowserController {
     secretKey: string,
     options: { readonly expectedSite: string },
   ): Promise<{ readonly ok: boolean; readonly selector: string; readonly secretKey: string }> {
+    this.assertNotAtBank(pageId);
     return secretFillImpl(this.getHost(), pageId, selector, secretKey, options);
   }
 
@@ -980,6 +1078,7 @@ export class BrowserController {
   }
 
   async evaluate(pageId: string, expression: string, readerSessionId?: string): Promise<{ readonly value: unknown }> {
+    this.assertNotAtBank(pageId);
     return evaluateImpl(this.getHost(), pageId, expression, readerSessionId);
   }
 

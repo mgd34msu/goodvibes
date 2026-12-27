@@ -86,7 +86,7 @@ export interface ResolvedDaemonConnection {
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: {
-      invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+      invoke?: (cmd: string, args?: Record<string, unknown> | Uint8Array, options?: { readonly headers: Readonly<Record<string, string>> }) => Promise<unknown>;
     };
   }
 }
@@ -99,9 +99,10 @@ export function isDesktopShell(): boolean {
   return isTauriDesktop();
 }
 
-export async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Promise<T | null> {
+/** What belongs to a call with bytes goes into `headers`. */
+export async function invokeTauri<T>(cmd: string, args?: Record<string, unknown> | Uint8Array, headers?: Readonly<Record<string, string>>): Promise<T | null> {
   if (!isTauriDesktop()) return null;
-  const result = await window.__TAURI_INTERNALS__!.invoke!(cmd, args);
+  const result = await window.__TAURI_INTERNALS__!.invoke!(cmd, args, headers && { headers });
   return result as T;
 }
 

@@ -59,7 +59,7 @@ interface FrameToRead {
 }
 
 /** The site of a frame: empty while nothing has arrived for it, and none when it doesn't come from the web. */
-function siteOf(url: string): string | undefined {
+function siteOf(url = ''): string | undefined {
   const origin = originOf(url);
   if (origin !== undefined) return new URL(origin).hostname;
   return url === '' || url === ':' || url === 'about:blank' ? '' : undefined;
@@ -251,6 +251,12 @@ export async function isFrameSeen(cdp: CdpSessionClient, { around }: PlacedFrame
   }
   return true;
 }
+
+/** Marks a frame when the card is typed into it, in the browser's own world, which the scripts of the page don't see. */
+export const markCardFrame = (mark: string): string => `globalThis.__gv_card = ${JSON.stringify(mark)};`;
+
+/** Whether a frame still shows the page that was marked. Whatever is loaded into it or around it takes the mark away. */
+export const isCardFrame = (mark: string | undefined): string => `(globalThis.__gv_card === ${JSON.stringify(mark ?? null)})`;
 
 /** The frames of a page that have a field for a card in them which a person can see. */
 export async function framesWithCardFields(host: BrowserControllerHost, pageId: string): Promise<readonly PlacedFrame[]> {

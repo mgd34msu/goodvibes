@@ -1,4 +1,5 @@
-import type { Socket } from 'node:net';
+import { Socket } from 'node:net';
+import type { Duplex } from 'node:stream';
 import { makePausable } from './connection-checks.ts';
 import { Arriving, LOOK_FOR_CONNECTION_MS, MAX_HEAD_BYTES, startConnection } from './held-request.ts';
 
@@ -29,6 +30,8 @@ export interface PassedOn {
   readonly failed: (isThere: boolean) => OwnAnswer;
   /** Ends the request, and with it the connection. */
   readonly signal: AbortSignal;
+  /** Hears when the request is over, and for a WebSocket when that is closed. */
+  readonly ended?: (() => void) | undefined;
 }
 
 export const CLIENT = new URL('http://client');
@@ -81,7 +84,7 @@ export function lengthOfAnswer(headers: HeaderLines): Length {
 }
 
 /** Waits until the other side has taken so much that more can follow. One that is gone takes everything. */
-export async function write(socket: Socket, part: Uint8Array | string): Promise<void> {
+export async function write(socket: Duplex, part: Uint8Array | string): Promise<void> {
   if (socket.destroyed || socket.write(part)) return;
   await new Promise<void>((resolve) => {
     const goOn = (): void => {
@@ -96,7 +99,7 @@ export async function write(socket: Socket, part: Uint8Array | string): Promise<
 
 export const headText = (first: string, headers: HeaderLines): string => `${first}\r\n${headers.map(([name, value]) => `${name}: ${value}\r\n`).join('')}\r\n`;
 
-export async function sendBody(parts: AsyncIterable<Uint8Array>, inChunks: boolean, to: Socket): Promise<void> {
+export async function sendBody(parts: AsyncIterable<Uint8Array>, inChunks: boolean, to: Duplex): Promise<void> {
   for await (const part of parts) {
     if (part.byteLength === 0) continue;
     if (inChunks) to.write(`${part.byteLength.toString(16)}\r\n`);
@@ -107,7 +110,9 @@ export async function sendBody(parts: AsyncIterable<Uint8Array>, inChunks: boole
 }
 
 /** Over a network nothing arrives so fast that it couldn't be paused. */
-export function pausable({ localAddress, remoteAddress, remotePort }: Socket): void {
+export function pausable(socket: Duplex): void {
+  if (!(socket instanceof Socket)) return;
+  const { localAddress, remoteAddress, remotePort } = socket;
   if (remoteAddress && remotePort && remoteAddress === localAddress) makePausable(remoteAddress, remotePort);
 }
 
@@ -126,10 +131,12 @@ class Connection {
   /** Where the request that is worked on goes. */
   private there: Socket | undefined;
 
-  constructor(private readonly client: Socket) {
+  constructor(private readonly client: Duplex) {
     this.arriving = new Arriving(client, CLIENT);
-    client.setNoDelay(true);
-    client.setKeepAlive(true, LOOK_FOR_CONNECTION_MS);
+    if (client instanceof Socket) {
+      client.setNoDelay(true);
+      client.setKeepAlive(true, LOOK_FOR_CONNECTION_MS);
+    }
     // A browser that doesn't want an answer any more closes the connection.
     const leave = (): void => { this.there?.destroy(); };
     client.on('end', leave);
@@ -165,6 +172,7 @@ class Connection {
       return await this.passOn(asked, given, rest);
     } finally {
       given.signal.removeEventListener('abort', stop);
+      given.ended?.();
       this.there?.destroy();
       this.there = undefined;
     }
@@ -264,7 +272,7 @@ class Connection {
 
   /** From here on both sides say what they want, as with a WebSocket. */
   private async join(there: Socket, answers: Arriving): Promise<void> {
-    const pass = async (from: Arriving, to: Socket): Promise<void> => {
+    const pass = async (from: Arriving, to: Duplex): Promise<void> => {
       try {
         for await (const part of from.toTheEnd()) await write(to, part);
       } finally {
@@ -278,9 +286,9 @@ class Connection {
 /**
  * Answers what comes on a connection, or has another server on this computer answer it. Nothing is kept on the way: each
  * side waits until the other one has taken what it sent. That holds for WebSockets, for a page that never ends and for
- * one that needs hours before it begins.
+ * one that needs hours before it begins. The connection may also be one that an app carries here (`PIPES_PATH`).
  */
-export async function answerConnection(client: Socket, answer: (asked: AskedRequest) => Promise<OwnAnswer | PassedOn>): Promise<void> {
+export async function answerConnection(client: Duplex, answer: (asked: AskedRequest) => Promise<OwnAnswer | PassedOn>): Promise<void> {
   const connection = new Connection(client);
   try {
     while (await connection.answerNext(answer));

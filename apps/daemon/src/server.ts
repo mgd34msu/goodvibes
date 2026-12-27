@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, rmSync, statSync, watch } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   acpSelection,
   DriverIdSchema,
@@ -24,6 +25,7 @@ import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-
 import { OWNER_ANSWERS, SqliteDecisionLog } from '@goodvibes/judgment';
 import {
   acquireHomeSingleWriterLock,
+  ChangeNotice,
   clearWaiting,
   CORE_MIGRATIONS,
   EventSink,
@@ -202,8 +204,10 @@ import { PhoneCommandStore } from './phone-command-store.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
 import { PreviewGates } from './preview-gates.ts';
 import { overTailscale } from './preview-over-tailscale.ts';
+import { PreviewPipes } from './preview-pipes.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { ProjectPlaces } from './project-places.ts';
+import { refusedByHook, refusedByPlugin } from './refused-by-hook.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
@@ -214,6 +218,7 @@ import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
 import { IS_STARTING, KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { isDaemonSupervised, resolveGoodVibesV4Home } from './supervised.ts';
+import { TellingMap } from './telling-map.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { clearUnfinishedWrites, noteWrittenFolders } from './unfinished-writes.ts';
 import { forgetDrafts } from './unsent-drafts.ts';
@@ -365,6 +370,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
+    outsideKeyListeners: new Set(),
     currentJudgmentPort: undefined,
     currentDecisionTarget: undefined,
     hub: null,
@@ -541,7 +547,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       ...(daemonCtxRef?.execution?.getAllSecretValues() ?? []),
     ];
     sink.setSecretValuesProvider(secretValuesProvider);
-    hideInLogs(() => secrets.withServersShown(secretValuesProvider()));
+    hideInLogs(() => secrets.withServersShown([...secretValuesProvider(), ...(live.activePaymentsHandle?.typedAtBank() ?? [])]));
     applyEventRetentionPolicyFromSettings(sink, dataDir, secretValuesProvider);
     const exposure = new ExposureTracker({
       loadAll: () => sink.listExposures(),
@@ -676,8 +682,16 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     };
     if (dbPath !== ':memory:') {
       try {
-        const calWatcher = watch(dataDir, (_eventType, filename) => {
+        let keysLook: ReturnType<typeof setTimeout> | undefined;
+        const calWatcher = watch(dataDir, (eventType, filename) => {
           if (live.daemonStopped || sink.isClosed()) return;
+          // The terminal app stores and deletes keys of its own, and moves the file into its place. Of what is moved within
+          // a millisecond only the first is told, mostly under another name, so the look comes shortly after the last.
+          if (eventType === 'rename') {
+            clearTimeout(keysLook);
+            keysLook = setTimeout(() => { if (!live.daemonStopped) secrets.noticeOthers(); }, 50);
+            unrefTimer(keysLook);
+          }
           const name = typeof filename === 'string' ? filename : '';
           if (!name || name === 'calibration.json' || name === 'gate-calibration.json') {
             void reloadCalibrationIfDiskChanged().catch(() => {});
@@ -858,9 +872,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     cleanupRefs.codeIndexStores = codeIndexStores;
     const codeIndexSchedulers = new Map<string, CodeIndexReindexScheduler>();
     cleanupRefs.codeIndexSchedulers = codeIndexSchedulers;
-    const mcpClients = new Map<string, McpClientEntry>();
+    const mcpServersChanged = (): void => registry.listChanged('mcpServers');
+    const mcpClients = new TellingMap<string, McpClientEntry>(mcpServersChanged);
     cleanupRefs.mcpClients = mcpClients;
-    const mcpServerStates = new Map<string, McpServerConnectionState>();
+    const mcpServerStates = new TellingMap<string, McpServerConnectionState>(mcpServersChanged, isDeepStrictEqual);
     const mcpServerLocks = new Map<string, Promise<void>>();
     const mcpPinStore = new McpToolPinStore(join(dataDir, 'mcp-tool-pins.json'));
 
@@ -1089,7 +1104,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       readonly driverId?: string | undefined;
       readonly model?: string | undefined;
       readonly source?: string | undefined;
-    }): Promise<(sessionId: string) => void> => {
+    }, stop?: AbortSignal): Promise<(sessionId: string) => void> => {
+      const signal = stop ? AbortSignal.any([daemonShutdownAbort.signal, stop]) : daemonShutdownAbort.signal;
       let warnings: readonly string[] = [];
       const effectiveCwd = input.cwd ?? sink.listProjects().find((pr) => pr.id === input.projectId)?.path;
       const target = input.driverId ?? input.source ?? 'session';
@@ -1105,13 +1121,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
             ...(input.source !== undefined ? { source: input.source } : {}),
           },
           eventPath: 'pre:session:create',
-          signal: daemonShutdownAbort.signal,
+          signal,
         });
-        if (!preSessionRes.allowed) {
-          throw new Error(
-            `Session creation denied by hook${preSessionRes.deniedBy ? ` "${preSessionRes.deniedBy}"` : ''}: ${preSessionRes.reason ?? 'blocked by pre-session hook'}`,
-          );
-        }
+        stop?.throwIfAborted();
+        if (!preSessionRes.allowed) throw refusedByHook(preSessionRes);
         ({ warnings } = preSessionRes);
       }
       const pluginPreSession = await pluginHost.runHooks('pre-session', {
@@ -1122,12 +1135,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         ...(input.driverId !== undefined ? { driverId: input.driverId } : {}),
         ...(input.model !== undefined ? { model: input.model } : {}),
         ...(input.source !== undefined ? { source: input.source } : {}),
-      }, daemonShutdownAbort.signal);
-      if (!pluginPreSession.allowed) {
-        throw new Error(
-          `Session creation denied by plugin hook: ${pluginPreSession.reason ?? 'blocked by pre-session hook'}`,
-        );
-      }
+      }, signal);
+      stop?.throwIfAborted();
+      if (!pluginPreSession.allowed) throw refusedByPlugin(pluginPreSession);
       return (sessionId) => {
         for (const [i, text] of warnings.entries()) engine.addRuleNote(sessionId, { id: `pre-session_${i}`, text });
       };
@@ -1324,6 +1334,25 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'list.updated', list: 'models' });
       };
     }
+    // An unlocked password manager gives many keys one right after the other. They are told together, and never in the
+    // middle of a write to the stored ones.
+    let isOneGiven = false;
+    const outsideKeys = new ChangeNotice(() => {
+      if (live.daemonStopped) return;
+      const isGiven = isOneGiven;
+      isOneGiven = false;
+      for (const listener of live.outsideKeyListeners) listener();
+      auth.broadcastCustomEvent({ type: 'connections.updated' }, { adminOnly: true });
+      nativeDriver?.modelCatalog.announce();
+      // The provider can be asked for its models only now.
+      if (isGiven && process.env['GOODVIBES_TEST_ISOLATED'] !== '1') {
+        void nativeDriver?.modelCatalog.refresh({ force: false, includeModelsDev: false }).catch(() => {});
+      }
+    }, 300);
+    secrets.onOutsideKey = (isGiven) => {
+      isOneGiven ||= isGiven;
+      outsideKeys.changed();
+    };
     const connections = nativeDriver && new Connections({
       path: join(dataDir, 'providers.json'),
       secrets,
@@ -1494,10 +1523,13 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       return { ptyId, exited: ended, printed, write, close };
     };
     const previewGates = new PreviewGates({
-      host, sink, auth, managedPolicy, computer, getBoundPort, clockNow,
+      host, sink, auth, managedPolicy, computer, getBoundPort, clockNow, webDir: options.webDistDir,
       publish: overTailscale((method, params) => registry.invoke(method, params), getBoundPort),
+      cloudflare: () => live.cloudflareService?.manager,
     });
+    const previewPipes = new PreviewPipes(auth, previewGates);
     cleanupRefs.previewGates = previewGates;
+    cleanupRefs.previewPipes = previewPipes;
     const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); }, { isOwnPort: (port) => previewGates.isOwn(port) });
     if (!options.checkStartOnly) await noteServersOfKeys(sink.db, secrets);
     const github = new GitHubForgeService({
@@ -1677,6 +1709,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       fleet,
       pluginHost,
       pty,
+      previewPipes,
       runningHooks,
       exposure,
       pageContexts: new PageContexts(),
@@ -1708,6 +1741,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       pendingMcpOAuthFlows,
       mcpClients,
       mcpServerStates,
+      mcpServersChanged,
       mcpServerLocks,
       mcpPinStore,
       phoneCommandStore,

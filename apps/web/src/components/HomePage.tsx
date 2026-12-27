@@ -7,7 +7,7 @@ import {
   type GoodVibesClient, type HomeAccess, type HomeDevice, type HomeRooms, type HomeStates,
 } from '@goodvibes/client-runtime';
 import { usePlaceState } from '../lib/page-place.ts';
-import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isRead, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { ListEnd } from './ListEnd.tsx';
@@ -89,10 +89,7 @@ export function HomePage({ client, isConnected, onNotify, onModuleOff }: {
     void readDevices(why);
     void readRooms(why);
   });
-  const { isOff } = readings['devices'] ?? {};
-  useEffect(() => {
-    if (isOff) onModuleOff();
-  }, [isOff]);
+  useModuleOff(readings['devices'], onModuleOff);
 
   // Home Assistant tells nobody when a device changes, so the devices are read again while they are looked at.
   useEffect(() => {

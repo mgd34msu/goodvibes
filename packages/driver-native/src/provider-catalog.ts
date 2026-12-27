@@ -1,4 +1,4 @@
-import type { KeyPlace, ProviderAccess, ProviderSetting, ReasoningEffort } from '@goodvibes/contracts';
+import type { KeyHold, KeyPlace, ProviderAccess, ProviderSetting, ReasoningEffort } from '@goodvibes/contracts';
 
 export type ProviderProtocol = 'openai' | 'anthropic' | 'gemini';
 
@@ -40,6 +40,10 @@ export type ProviderWithStatus = Omit<BuiltinProviderSpec, 'needsToo'> & {
   readonly keyPlace?: KeyPlace | undefined;
   /** Tells keys, sign-ins and addresses apart, so the list of one is never shown for another. */
   readonly account?: string | undefined;
+  /** Its key or something else it needs is in another password manager. */
+  readonly isKeptOutside?: boolean | undefined;
+  /** That one has not given it yet, in which case it counts as configured, or not at all. */
+  readonly hold?: KeyHold | undefined;
 };
 
 /** Subscriptions. Their models are the ones the service lists for the signed-in account and nothing else. */

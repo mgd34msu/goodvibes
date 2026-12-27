@@ -1,5 +1,5 @@
-import { createConnection, type Socket } from 'node:net';
-import { pipeline, Readable, type Transform } from 'node:stream';
+import { createConnection, Socket } from 'node:net';
+import { pipeline, Readable, type Duplex, type Transform } from 'node:stream';
 import { connect as connectTls, TLSSocket } from 'node:tls';
 import { createBrotliDecompress, createGunzip, createInflate, createZstdDecompress } from 'node:zlib';
 import { makePausable } from './connection-checks.ts';
@@ -39,7 +39,7 @@ export class Arriving {
   private failure: Error | undefined;
   private wake = (): void => {};
 
-  constructor(private readonly socket: Socket, private readonly from: URL) {
+  constructor(private readonly socket: Duplex, private readonly from: URL) {
     socket.on('data', this.take);
     const end = (err?: Error): void => {
       if (!this.hasEnded && err) {
@@ -69,7 +69,7 @@ export class Arriving {
   /** Nothing is said before the connection stands and the certificate of the other side is known to be right. */
   async untilOpen(anyCertificate = takesEveryCertificate()): Promise<void> {
     const { socket } = this;
-    if (!socket.connecting && !(socket instanceof TLSSocket)) return;
+    if (!(socket instanceof Socket) || (!socket.connecting && !(socket instanceof TLSSocket))) return;
     await new Promise<void>((resolve) => {
       this.wake = resolve;
       socket.once(socket instanceof TLSSocket ? 'secureConnect' : 'connect', resolve);

@@ -1,6 +1,6 @@
 /** Why a channel's service did not take a message, or gave none, in a plain sentence and with the service's own words. */
 import { firstChars } from '@goodvibes/contracts';
-import { NoAnswerError, readBoundedTextStream, wasNeverSent, type ResolvedDestination } from '@goodvibes/sandbox';
+import { NoAnswerError, readBoundedTextStream, UnreadableAnswerError, wasNeverSent, type ResolvedDestination } from '@goodvibes/sandbox';
 
 export type Reason = 'token' | 'address' | 'forbidden' | 'tooMany' | 'tooLong' | 'fault';
 
@@ -166,16 +166,20 @@ export async function lookedUp(address: Promise<ResolvedDestination>, stop: Abor
   }
 }
 
-/** What an error says when it means that no answer came; none for any other error. */
+/** What an error says when it means that no answer came, or none that can be read; none for any other error. */
 export function noAnswerOf(service: string, err: unknown): NoAnswer | undefined {
   if (err instanceof StoppedBeforeError) return { text: err.message, isEndUnknown: false };
   if (wasNeverSent(err)) return { text: `${service} could not be reached. ${err instanceof Error ? err.message : ''}`, isEndUnknown: false };
   if (err instanceof NoAnswerError) return { text: err.message, isEndUnknown: true };
+  if (err instanceof UnreadableAnswerError) return { text: err.what, isEndUnknown: true };
   return err instanceof Error && err.name === 'TimeoutError' ? { text: `${err.message}.`, isEndUnknown: true } : undefined;
 }
 
 /** The service can't do it now, and may do it a moment later. */
 export class NotNowError extends Error {}
+
+/** The service does not take the token. It is not asked again before another one is saved. */
+export class TokenRefusedError extends Error {}
 
 /** Why a service gave GoodVibes nothing to listen to. */
 export const listenRefused = ({ text, reason }: Refusal): Error => (reason === 'tooMany' || reason === 'fault' ? new NotNowError(text) : new Error(text));
@@ -183,7 +187,7 @@ export const listenRefused = ({ text, reason }: Refusal): Error => (reason === '
 /** Whether the same may work a moment later. A service that refuses something goes on refusing it. */
 export const mayPass = (service: string, err: unknown): boolean => err instanceof NotNowError || noAnswerOf(service, err) !== undefined;
 
-/** The error when no answer came, or the message of any other error as it is. */
+/** What `noAnswerOf` says, or the message of any other error as it is. */
 export const errorText = (service: string, err: unknown): string => noAnswerOf(service, err)?.text ?? (err instanceof Error ? err.message : String(err));
 
 /** What a service says of itself ends as it likes, and has to end as a sentence before another one. */

@@ -10,6 +10,7 @@ import {
   effortSettingKey,
   firstChars,
   getAutonomyLevelSpec,
+  isInConversation,
   MAY_ONLY,
   notAllowed,
   permissionModeToAutonomyLevel,
@@ -1311,6 +1312,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               },
               ...(requireOsContainment ? { requireOsContainment: true } : {}),
               ...(allowSubToolNetworkOnce ? { isolateNetwork: false } : mustIsolateNetwork ? { isolateNetwork: true } : {}),
+              confirmedByUser: gate.confirmedByUser,
             });
           } catch (execErr) {
             const toolEndMs = Date.now();
@@ -1982,7 +1984,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                       if (seenThrough !== undefined && !live.daemonStopped) cutOffWork.continueBackgroundWork(ctx.session.id, seenThrough);
                     },
                     onLateResult: ({ callId, status, ...rest }) => {
-                      if (!live.daemonStopped) engine.emitLateToolResult(ctx.session.id, callId, status, rest);
+                      if (live.daemonStopped) return;
+                      engine.emitLateToolResult(ctx.session.id, callId, status, rest);
+                      // Should GoodVibes end now, nobody asks for this result once more.
+                      idleDriverSessions.rememberCurrent(ctx.session.id, driver.id);
                     },
                     onOwnTurn: (turn) => ownTurns.begin(ctx.session.id, driver.id, turn),
                     onUsageOutsideTurn: (usage) => {
@@ -2146,7 +2151,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               nativeSess.addContextEdit?.(edit);
               continue;
             }
-            const counted = priorRecords.filter((m) => m.role !== 'system');
+            const counted = priorRecords.filter(isInConversation);
             const target = counted[edit.targetIndex];
             const given = nativeSess.getHistoryMessageIds?.().filter((m) => m.role !== 'system').length ?? 0;
             nativeSess.addContextEdit?.(target
@@ -2276,7 +2281,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ...(answer.answers !== undefined ? { answers: answer.answers } : {}),
               };
             }
-            const extractedTargets = extractHarnessApprovalTargets(req);
+            const extractedTargets = extractHarnessApprovalTargets({ ...req, isOwnAgent: driver.id === 'native' });
             const hasCommands =
               Boolean(req.command?.trim())
               || extractedTargets.commands.length > 0
@@ -2342,6 +2347,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               scope: driver.id === 'native' ? decision.scope : ('once' as const),
               ...(decision.reason ? { reason: decision.reason } : {}),
               ...(decision.deniedByUser ? { deniedByUser: true as const } : {}),
+              ...(decision.confirmedByUser ? { confirmedByUser: true as const } : {}),
               ...(decision.updatedInput ? { updatedInput: decision.updatedInput } : {}),
               ...(decision.additionalContext ? { additionalContext: decision.additionalContext } : {}),
               ...(decision.allowNetworkOnce === true && decision.isolateNetwork === false
@@ -2541,6 +2547,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 status: 'running',
                 startedAt: retryRow?.startedAt ?? Date.now(),
               };
+              engine.emitToolCall(ctx.session.id, ctx.turnId, retryRow);
+            },
+            onWaiting: (what) => {
+              if (!isCurrentTurnActive()) return;
+              endRetry('done');
+              if (what === undefined) return;
+              retryRow = { callId: `waiting-${ctx.turnId}-${++retryRows}`, toolName: 'waiting', label: what, status: 'running', startedAt: Date.now() };
               engine.emitToolCall(ctx.session.id, ctx.turnId, retryRow);
             },
             onModelSwitched: (model) => {
@@ -3244,6 +3257,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         requireOsContainment: policy.requiresOsContainment(),
         ...(isSandboxOff() ? { isSandboxOff: true } : {}),
         ...(gate.isolateNetwork === true ? { isolateNetwork: true } : gate.allowNetworkOnce ? { isolateNetwork: false } : {}),
+        confirmedByUser: gate.confirmedByUser,
       });
     } catch (execErr) {
       snapshotWorkflowRunExposure(context, sess.id);

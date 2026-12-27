@@ -52,8 +52,10 @@ import {
   type ToolRegistry,
 } from '@goodvibes/tools-core';
 import {
+  isAdminPrincipal,
   LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
   LOCAL_EMBEDDINGS_REPLICATED_SETTING,
+  requestPrincipalStorage,
   withKeyedLock,
 } from './auth-principals.ts';
 import { antigravity, claudeCode, codex, muse, openCode, type AccountDriversDeps } from './account-drivers.ts';
@@ -750,6 +752,7 @@ export function createDaemonDrivers(deps: {
       resolveEndpoint: (model) => pluginHost.resolveProviderEndpoint(model),
       secretResolver: (k) => secrets.resolveRef(k),
       secretResolverAsync: (k) => secrets.resolveRefAsync(k),
+      outsideKey: (k) => secrets.outsideKey(k),
       saveSecrets: (changes) => { secrets.setAll(changes); },
       secretValuesProvider,
       requireOsContainment: () => policy.requiresOsContainment(),
@@ -1152,6 +1155,7 @@ export function createDaemonFleetCoordinator(deps: {
         if (sess.status === 'closed') throw new Error(CHAT_IS_CLOSED);
         await assertSessionTurnDriverAllowed(sess, message);
         assertNotStopped();
+        if (isAdminPrincipal(requestPrincipalStorage.getStore())) live.activePaymentsHandle?.wroteForBank(targetSessionId, message);
         const steerOpts = { explicitOwnerTurn: true };
         if (pausedFleetSessions.has(targetSessionId)) {
           // Priority-enqueue at position 0 (rather than tail) while paused

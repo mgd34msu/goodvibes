@@ -829,6 +829,7 @@ describe('H2 & L11: Plugin providers without displayName & ModelPicker search fi
             density="comfortable"
             reducedMotion={false}
             onChangeTheme={noop}
+            onToggleNeonTheme={noop}
             onChangeDensity={noop}
             onChangeReducedMotion={noop}
             onNotify={noop}
@@ -1204,6 +1205,7 @@ describe('M15: Mobile SettingsModal backdrop removes padding for full-viewport f
         density="comfortable"
         reducedMotion={false}
         onChangeTheme={noop}
+        onToggleNeonTheme={noop}
         onChangeDensity={noop}
         onChangeReducedMotion={noop}
         onNotify={noop}
@@ -1318,6 +1320,9 @@ describe('L13: Mutation list/panel refreshes across AutomationView and PersonalV
       }
       if (method === 'jira.issues.search') {
         return { issues: [...jiraIssues] };
+      }
+      if (method === 'jira.issueTypes.list') {
+        return { issueTypes: [{ id: '1', name: 'Task', isSubtask: false }], preset: '1' };
       }
       return {};
     });

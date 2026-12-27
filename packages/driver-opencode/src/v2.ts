@@ -18,6 +18,7 @@ import {
   idsOfTurns,
   isCompactCommand,
   isFullAccessLevel,
+  LEFT_RUNNING,
   readTaskList,
   showTaskList,
   SILENCE_LIMIT_MS,
@@ -48,6 +49,7 @@ import { openCodeCommandOf } from './commands.ts';
 import { openOpenCodeEvents, type OpenCodeEvent } from './event-stream.ts';
 import { openCodeFormCard } from './form-card.ts';
 import type { OpenCodeHelperSessions } from './helper-sessions.ts';
+import { leftBy, OpenCodeLeftCalls } from './left-calls.ts';
 import { positionOf } from './message-pages.ts';
 import { cutReplyError, readAnswer, silentError } from './missed.ts';
 import type { OpenCodeChoices } from './model-options.ts';
@@ -58,6 +60,7 @@ import {
   answerOpenCodeRequest,
   discardBody,
   encodeSafePathSegment,
+  OPENCODE_LAST_STOP_MS,
   OPENCODE_STOP_CHECK_MS,
   OPENCODE_STOP_LIMIT_MS,
   openCodeFiles,
@@ -77,7 +80,7 @@ import {
   type OpenCodeServer,
 } from './session-controls.ts';
 import { withoutPlace } from './session-servers.ts';
-import { filesGiven, openCodeToolOutput } from './tool-display.ts';
+import { filesGiven, finishedCall, openCodeToolOutput } from './tool-display.ts';
 import {
   eventKey,
   eventsOfMessage,
@@ -88,11 +91,11 @@ import {
   readRunningShells,
   readShell,
   readV2MessagesFrom,
+  removeShell,
 } from './v2-missed.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
 
-const LAST_STOP_TIMEOUT_MS = 2_000;
 const MAX_ANSWER_BYTES = 8 * 1024 * 1024;
 const MAX_DETAIL_CHARS = 200;
 const MAX_ENDED = 32;
@@ -177,7 +180,7 @@ async function ask(server: OpenCodeServer, method: Method, path: string, refused
     await discardBody(response);
     return undefined;
   }
-  return record(await readBoundedJsonStrict(response, MAX_ANSWER_BYTES, 'OpenCode answer'))['data'];
+  return record(await readBoundedJsonStrict(response, MAX_ANSWER_BYTES, 'OpenCode'))['data'];
 }
 
 const asError = (err: unknown): Error => (err instanceof Error ? err : new Error(String(err)));
@@ -283,6 +286,8 @@ export interface OpenCodeV2SessionInput {
   readonly server: OpenCodeServer;
   /** The user runs the server, so OpenCode's own app is at it as well. */
   readonly isShared: boolean;
+  /** Where OpenCode keeps its conversations and what its commands write, unless the user runs the server. */
+  readonly storeFolder?: string | undefined;
   readonly sessionOpts: DriverSessionOptions;
   readonly remoteSessionId: string;
   /** The conversation is an earlier one that the server still had. */
@@ -290,6 +295,8 @@ export interface OpenCodeV2SessionInput {
   readonly choices: OpenCodeChoices;
   readonly commands: () => readonly DriverCommand[] | undefined;
   readonly loadCommands: () => Promise<readonly DriverCommand[]>;
+  readonly hasServerExited: () => boolean;
+  /** Aborted when it has exited and what it said last has been read. */
   readonly serverExited: AbortSignal;
   /** Throws, with what the server last printed, when it ended by itself. */
   readonly assertServerAlive: () => void;
@@ -458,6 +465,8 @@ class OpenCodeV2Conversation implements DriverSession {
   private readonly typed = new Map<string, DriverTypedMessage>();
   /** The calls that started helpers, by the helpers' sessions. */
   private readonly helperCalls = new Map<string, string>();
+  /** The calls whose rows wait for the end of what they began. */
+  private readonly left: OpenCodeLeftCalls;
   private ownReply: OwnReply | undefined;
   /** The user wants to see nothing of what OpenCode does now. */
   private isSkipping = false;
@@ -480,15 +489,26 @@ class OpenCodeV2Conversation implements DriverSession {
     this.rewindPoints = reopened ? (sessionOpts.resumeTurns ?? []).map((turn) => ({ ...turn, completedBefore: 0 })) : [];
     this.known = reopened ? sessionOpts.resumeKnown : { at: 0 };
     this.knowsReplies = !reopened;
+    this.left = new OpenCodeLeftCalls({
+      server: input.server,
+      generation: 'v2',
+      cwd: sessionOpts.cwd,
+      storeFolder: input.storeFolder,
+      signal: AbortSignal.any([input.serverExited, this.closing.signal]),
+      isEnding: () => this.isClosed,
+      tell: (result) => { isolated(() => { sessionOpts.onLateResult?.(result); }); },
+    }, sessionOpts.resumeOpenCalls ?? []);
+    // What an earlier server of GoodVibes ran ended with it. One the user runs is asked with the first message.
+    if (!input.isShared) this.left.lookForEnds(() => false);
     input.serverExited.addEventListener('abort', () => { this.onServerExit(); }, { once: true });
   }
 
   isAlive(): boolean {
-    return !this.isClosed && !this.input.serverExited.aborted;
+    return !this.isClosed && !this.input.hasServerExited();
   }
 
   resumeState(): DriverResumeState {
-    return { sessionId: this.ownId, turns: this.rewindPoints, known: this.known };
+    return { sessionId: this.ownId, turns: this.rewindPoints, known: this.known, openCalls: this.left.openCalls() };
   }
 
   async readAdded(signal: AbortSignal): Promise<AddedMessages | undefined> {
@@ -791,8 +811,21 @@ class OpenCodeV2Conversation implements DriverSession {
     // Without a reply Stop is for what still runs. That ends with the server; the next message opens
     // the conversation again.
     if (!turn && !this.isClosed && !this.hasBackgroundWork()) return;
+    if (this.input.isShared && !this.isClosed) await this.stopWork(isForced ? OPENCODE_LAST_STOP_MS : OPENCODE_STOP_LIMIT_MS);
     await this.endServer(isForced);
     if (turn) this.settle(turn, 'cancelled');
+  }
+
+  /** A server the user runs goes on when GoodVibes leaves it, so all this conversation still does there is ended before. */
+  private async stopWork(limitMs: number): Promise<void> {
+    const signal = AbortSignal.any([AbortSignal.timeout(limitMs), this.closing.signal]);
+    const stopSession = (id: string): Promise<void> => tell(this.server, 'POST', sessionPath(id, '/interrupt'), 'OpenCode did not stop', { signal });
+    await Promise.allSettled([...this.work.values()].map(({ id, kind }) => this.left.stop(
+      id,
+      () => (kind === 'shell' ? removeShell(this.server, this.input.sessionOpts.cwd, id, signal) : stopSession(id)),
+    )));
+    // OpenCode would answer the report of each.
+    await stopSession(this.ownId).catch(() => {});
   }
 
   /** Stops the reply of a turn, which settles as `end` when OpenCode has ended it or is gone itself. */
@@ -848,7 +881,7 @@ class OpenCodeV2Conversation implements DriverSession {
   async stop(): Promise<void> {
     // A server that GoodVibes did not start goes on after this.
     if (this.turn?.sending && this.isAlive()) {
-      await tell(this.server, 'POST', sessionPath(this.ownId, '/interrupt'), 'OpenCode did not stop', { signal: AbortSignal.timeout(LAST_STOP_TIMEOUT_MS) })
+      await tell(this.server, 'POST', sessionPath(this.ownId, '/interrupt'), 'OpenCode did not stop', { signal: AbortSignal.timeout(OPENCODE_LAST_STOP_MS) })
         .catch(() => {});
     }
     await this.endServer(false);
@@ -859,10 +892,13 @@ class OpenCodeV2Conversation implements DriverSession {
     this.isClosed = true;
     await this.input.stopServer(isForced);
     this.closing.abort();
+    if (!this.input.isShared) await this.left.endAll();
   }
 
   private onServerExit(): void {
     this.forgetWork();
+    // One the user runs goes on with them after GoodVibes has left it.
+    if (!this.input.isShared) void this.left.endAll();
     let reason = new Error('OpenCode ended while it was replying.');
     try {
       this.input.assertServerAlive();
@@ -1033,6 +1069,7 @@ class OpenCodeV2Conversation implements DriverSession {
     }
     if (!isExecutionEnd(type)) {
       own.kept.push(event);
+      if (type === 'session.tool.success') this.leaveCall(data, false);
     } else if (own.kept.length > 0 || own.typed.length > 0 || type === 'session.execution.failed') {
       own.end = executionEnd(type, data);
     } else {
@@ -1058,6 +1095,7 @@ class OpenCodeV2Conversation implements DriverSession {
   private dropOwnReply(own: OwnReply): void {
     if (this.ownReply !== own) return;
     this.ownReply = undefined;
+    this.left.dropUnshown();
     this.countUnshown(own.kept);
     if (own.end !== undefined) return;
     this.isSkipping = true;
@@ -1176,7 +1214,7 @@ class OpenCodeV2Conversation implements DriverSession {
     const giveUp = (): void => { stream.abort(); };
     opening.addEventListener('abort', giveUp, { once: true });
     const isFirst = !this.hasFollowed;
-    const isNew = isFirst && !this.input.reopened;
+    const isNew = isFirst && !this.input.reopened && this.left.isEmpty;
     const read = Promise.withResolvers<boolean>();
     try {
       const { ended } = await openOpenCodeEvents(
@@ -1321,6 +1359,7 @@ class OpenCodeV2Conversation implements DriverSession {
     }
     for (const id of active ?? []) if (id !== this.ownId && !this.begun.has(id)) this.onHelperEvent('session.execution.started', id);
     for (const info of shells ?? []) if (!this.begun.has(String(info['id']))) this.onEvent({ type: 'shell.created', data: { info } });
+    this.left.lookForEnds((id, isHelper) => (isHelper ? active?.has(id) : shells && runs.has(id)));
   }
 
   /** The sessions OpenCode works in now; undefined when it does not say. Rejects when there is no answer at all. */
@@ -1352,9 +1391,11 @@ class OpenCodeV2Conversation implements DriverSession {
       }
       case 'shell.exited':
         this.endWork(String(data['id']), shellEnd(data));
+        this.left.end(String(data['id']), data);
         return;
       case 'shell.deleted':
         this.endWork(String(data['id']), { result: 'cancelled' });
+        this.left.end(String(data['id']), { status: 'killed' });
         return;
       case 'form.created': {
         const form = record(data['form']);
@@ -1383,7 +1424,9 @@ class OpenCodeV2Conversation implements DriverSession {
     if (type === 'session.execution.started') {
       void this.beginWork(sessionId, sessionId, 'subagent', () => this.input.helpers.titleOf(sessionId));
     } else if (isExecutionEnd(type)) {
-      this.endWork(sessionId, { result: helperResult(type.slice('session.execution.'.length)) });
+      const outcome = type.slice('session.execution.'.length);
+      this.endWork(sessionId, { result: helperResult(outcome) });
+      this.left.end(sessionId, { outcome });
     }
   }
 
@@ -1573,7 +1616,18 @@ class OpenCodeV2Conversation implements DriverSession {
       if (helper) this.helperCalls.set(helper, id);
       turn.calls.delete(id);
       this.showResult(turn, id, call, type === 'session.tool.success' ? undefined : errorText(data['error']), data);
+      if (type !== 'session.tool.success' || !this.leaveCall(data, true)) return;
+      // Should GoodVibes end within this reply, it asks for the rest afterwards.
+      isolated(() => { this.input.sessionOpts.onConversationNamed?.(); });
     }
+  }
+
+  /** Whether OpenCode goes on with what a finished call began. */
+  private leaveCall({ id, metadata }: Fields, isShown: boolean): boolean {
+    const nativeId = leftBy(metadata);
+    if (nativeId === undefined) return false;
+    this.left.leave(String(id), nativeId, { isShown, isRunning: this.begun.has(nativeId) });
+    return true;
   }
 
   private showCall(turn: Turn, callId: string): void {
@@ -1609,10 +1663,14 @@ class OpenCodeV2Conversation implements DriverSession {
       isolated(() => { void callbacks.onToolResult(callId, 'error', shown(error), shown(error), output); });
       return;
     }
+    if (leftBy(data['metadata']) !== undefined) {
+      isolated(() => { void callbacks.onToolResult(callId, LEFT_RUNNING.status, LEFT_RUNNING.detail); });
+      return;
+    }
     const result = filesGiven(name, data['content']);
     if (result) isolated(() => { callbacks.onMcpCall?.(callId, { toolName: name, arguments: input, result }); });
-    const { detail, output } = callResult(name, input, data['content'], data['metadata'], this.input.sessionOpts.cwd);
-    isolated(() => { void callbacks.onToolResult(callId, 'done', detail, undefined, output); });
+    const { status, detail, output } = callResult(name, input, data['content'], data['metadata'], this.input.sessionOpts.cwd);
+    isolated(() => { void callbacks.onToolResult(callId, status, detail, undefined, output); });
   }
 
   // --- Requests to the user ----------------------------------------------------------------------
@@ -1706,6 +1764,7 @@ function executionEnd(type: string, data: Fields): TurnEnd {
 
 /** What a finished call gave back, in short and as it is shown. */
 export function callResult(name: string, input: Fields, content: unknown, metadata: unknown, cwd: string): {
+  readonly status: 'done' | 'error';
   readonly detail?: string;
   readonly output?: ToolOutput | undefined;
 } {
@@ -1714,7 +1773,7 @@ export function callResult(name: string, input: Fields, content: unknown, metada
     return typeof said === 'string' ? [said] : [];
   }).join('\n');
   const state = { input: { ...input, filePath: input['path'] }, metadata };
-  return { ...(text ? { detail: shown(text) } : {}), output: openCodeToolOutput(name, state, text, cwd) };
+  return { ...finishedCall(metadata, text), output: openCodeToolOutput(name, state, text, cwd) };
 }
 
 /** All an error says. What a command wrote before it failed can be in there. */

@@ -1,9 +1,11 @@
 import { extname } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
-import type { JudgmentPort } from '@goodvibes/judgment';
+import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { compileSafeRegex, doInSteps, Pace, type SafeRegex } from '@goodvibes/sandbox';
-import { DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, editTargetBattery, withBatteryAbortSignal } from './batteries.ts';
+import { editTargetBattery, whyNoAnswer } from './batteries.ts';
 import { AST_GREP_LANG_BY_EXTENSION, findNamedScopes, loadAstGrep, type AstGrepNodeLike, type CodeRange, type NamedScopes } from './code-scopes.ts';
+import { fittedToPlaces, type SameIn } from './edit-indentation.ts';
+import { EditedFile, withPlainBreaks } from './edit-line-breaks.ts';
 
 export { AST_GREP_LANG_BY_EXTENSION } from './code-scopes.ts';
 
@@ -83,8 +85,15 @@ function decodeStrictBase64Utf8(raw: string): string | undefined {
   return Buffer.from(compact, 'base64').toString('utf8');
 }
 
+export interface EditTexts {
+  readonly find: string;
+  readonly replace: string;
+  /** The new text was given byte by byte. */
+  readonly isInBytes: boolean;
+}
+
 export function resolveEditText(spec: Pick<EditSpec, 'find' | 'find_base64' | 'replace' | 'replace_base64'>):
-  | { readonly ok: true; readonly find: string; readonly replace: string }
+  | ({ readonly ok: true } & EditTexts)
   | { readonly ok: false; readonly error: string } {
   let findText: string | undefined;
   if (spec.find_base64 !== undefined) {
@@ -117,7 +126,7 @@ export function resolveEditText(spec: Pick<EditSpec, 'find' | 'find_base64' | 'r
     replaceText = spec.replace ?? '';
   }
 
-  return { ok: true, find: findText, replace: replaceText };
+  return { ok: true, find: findText, replace: replaceText, isInBytes: spec.replace_base64 !== undefined };
 }
 
 function buildLineStarts(content: string): number[] {
@@ -243,21 +252,83 @@ function endOfPart(content: string, from: number): number {
   return (content.charCodeAt(to) & 0xfc00) === 0xdc00 ? to - 1 : to;
 }
 
-function detectDominantLineEnding(content: string): '\r\n' | '\n' {
-  let crlfCount = 0;
-  let lfCount = 0;
-  for (let at = content.indexOf('\n'); at >= 0; at = content.indexOf('\n', at + 1)) {
-    if (at > 0 && content.charCodeAt(at - 1) === 13) crlfCount += 1;
-    else lfCount += 1;
-  }
-  return crlfCount > 0 && crlfCount >= lfCount ? '\r\n' : '\n';
+/** A pattern that names the return which Windows has before a line break. */
+const NAMED_RETURN = /\r|\\(?:r|x0[dD]|u000[dD]|cM)/;
+
+/** A file as one edit looks through it, with what to look for. */
+interface OpenedFile {
+  readonly file: EditedFile;
+  readonly find: string;
+  /** The file with the new text at these places, or with the `replacement` of each. */
+  readonly put: (places: readonly EditMatchSpan[]) => string;
 }
 
-function adaptLineEndings(text: string, eol: '\r\n' | '\n'): string {
-  if (!text.includes('\n')) return text;
-  const normalizedLf = text.replace(/\r\n/g, '\n');
-  return eol === '\r\n' ? normalizedLf.replace(/\n/g, '\r\n') : normalizedLf;
+function openForEdit(content: string, { find, replace, isInBytes }: EditTexts, { mode = 'exact', case_sensitive, whitespace_sensitive }: EditMatchOptions = {}): OpenedFile {
+  const areBreaksMeant = mode === 'regex'
+    ? NAMED_RETURN.test(find.replaceAll('\\\\', ''))
+    : mode === 'exact' && whitespace_sensitive !== false && find.includes('\r') && findExactSpans(content, find, case_sensitive !== false).length > 0;
+  // An edit written with Windows line breaks for a file, or a line, that has others.
+  const hasOtherBreaks = mode !== 'regex' && !areBreaksMeant && find.includes('\r\n');
+  const isAsGiven = isInBytes || (replace.includes('\r\n') && !hasOtherBreaks);
+  const file = new EditedFile(content, areBreaksMeant);
+  const put = (places: readonly EditMatchSpan[]): string => {
+    const texts = places.map(({ start, end, replacement }) => ({ start, end, text: replacement ?? replace }));
+    const updated = file.with(texts, { isAsGiven, hasParts: !areBreaksMeant && (mode === 'regex' || mode === 'ast_pattern') });
+    // An edit that would change nothing else is about the line breaks.
+    return areBreaksMeant && updated === content ? file.with(texts, { isAsGiven: true, hasParts: false }) : updated;
+  };
+  return { file, find: hasOtherBreaks ? withPlainBreaks(find) : find, put };
 }
+
+const isIndentation = (char: string | undefined): boolean => char === ' ' || char === '\t';
+
+/** Where the line begins, for a place that has only a part of its indentation. */
+function withIndentation(content: string, start: number, from: number): number {
+  let at = start;
+  while (at > from && isIndentation(content[at - 1])) at -= 1;
+  return at === 0 || content[at - 1] === '\n' || content[at - 1] === '\r' ? at : start;
+}
+
+/** Every place with exactly this text. Where it is indented further than the text is, the whole indentation belongs to it. */
+function placesWith(content: string, find: string, caseSensitive: boolean): readonly EditMatchSpan[] {
+  const spans = findExactSpans(content, find, caseSensitive);
+  if (!/^[ \t]+\S/.test(find)) return spans;
+  let from = 0;
+  return spans.map((span) => {
+    const start = withIndentation(content, span.start, from);
+    from = span.end;
+    return start === span.start ? span : { ...span, start, text: content.slice(start, span.end) };
+  });
+}
+
+/** What goes to these places, which can have other whitespace than `find`: the new text with their indentation. Or why nothing does, where that can't be told. */
+function fittedPlaces(content: string, places: readonly EditMatchSpan[], edit: { readonly find: string; readonly replace: string; readonly sameIn: SameIn }): readonly EditMatchSpan[] | string {
+  if (places.every(({ text }) => text === edit.find)) return places;
+  const fitted = fittedToPlaces(content, places, edit);
+  if ('texts' in fitted) return places.map((place, i) => ({ ...place, replacement: fitted.texts[i] }));
+  const { start, end } = fitted.unclear;
+  const lineStarts = buildLineStarts(content);
+  const [first, last] = [offsetToLine1(lineStarts, start), offsetToLine1(lineStarts, end - 1)];
+  return `Target text not found as it was given. The closest place is ${first === last ? `line ${first}` : `lines ${first}-${last}`}, but it is indented differently there, `
+    + `and how the new text is to be indented can't be told from that. Nothing was changed. Take the target from the file as it is there:\n${content.slice(start, end)}`;
+}
+
+/** Every place with exactly this text, and the file with the new one at some of them, or why it stays as it is. */
+export function exactPlaces(content: string, texts: EditTexts): {
+  readonly places: readonly EditMatchSpan[];
+  readonly put: (places: readonly EditMatchSpan[]) => { readonly text: string } | { readonly error: string };
+} {
+  const { file, find, put } = openForEdit(content, texts);
+  return {
+    places: placesWith(file.text, find, true),
+    put: (places) => {
+      const fitted = fittedPlaces(file.text, places, { find, replace: texts.replace, sameIn: 'words' });
+      return typeof fitted === 'string' ? { error: fitted } : { text: put(fitted) };
+    },
+  };
+}
+
+const isSpace = (char: string): boolean => /\s/.test(char);
 
 function findWhitespaceNormalizedSpans(content: string, find: string, caseSensitive: boolean): EditMatchSpan[] {
   const needleTokens = find.match(/\S+/g);
@@ -275,12 +346,14 @@ function findWhitespaceNormalizedSpans(content: string, find: string, caseSensit
     }
     return true;
   };
-  // Preserve leading indentation and trailing line breaks when `find` includes them
-  const leadingHorizMatch = /^[ \t]+/.exec(find);
-  const leadingHorizLen = leadingHorizMatch ? leadingHorizMatch[0].length : 0;
-  const trailingNewlineMatch = /[ \t]*(\r?\n)[ \t]*$/.exec(find);
-  const trailingHorizMatch = trailingNewlineMatch ? null : /[ \t]+$/.exec(find);
-  const trailingHorizLen = trailingHorizMatch ? trailingHorizMatch[0].length : 0;
+  // What `find` has around its words belongs to the place too: so many line breaks, and the indentation behind them.
+  const leading = find.slice(0, find.length - find.trimStart().length);
+  const trailing = find.slice(find.trimEnd().length);
+  const leadingBreaks = leading.split('\n').length - 1;
+  const trailingBreaks = trailing.split('\n').length - 1;
+  const leadingHorizLen = leadingBreaks > 0 ? 0 : leading.length;
+  const trailingHorizLen = trailingBreaks > 0 ? 0 : trailing.length;
+  const hasIndentationBelow = trailingBreaks > 0 && !trailing.endsWith('\n');
 
   const spans: EditMatchSpan[] = [];
   let prevSpanEnd = 0;
@@ -288,9 +361,18 @@ function findWhitespaceNormalizedSpans(content: string, find: string, caseSensit
     if (hayTokens.every(({ tok }, i) => tok === normNeedle[i])) {
       let start = hayTokens[0]!.start;
       let end = hayTokens.at(-1)!.end;
+      const exact = start - leading.length;
+      if (exact >= prevSpanEnd && content.startsWith(find, exact)) {
+        start = leadingHorizLen > 0 ? withIndentation(content, exact, prevSpanEnd) : exact;
+        end = exact + find.length;
+        spans.push({ start, end, text: content.slice(start, end) });
+        prevSpanEnd = end;
+        hayTokens.length = 0;
+        continue;
+      }
       if (leadingHorizLen > 0) {
         let p = start;
-        while (p > prevSpanEnd && (content[p - 1] === ' ' || content[p - 1] === '\t')) {
+        while (p > prevSpanEnd && isIndentation(content[p - 1])) {
           p -= 1;
         }
         const atLineStart = p === 0 || content[p - 1] === '\n' || content[p - 1] === '\r';
@@ -300,23 +382,27 @@ function findWhitespaceNormalizedSpans(content: string, find: string, caseSensit
           start = Math.max(prevSpanEnd, Math.max(p, start - leadingHorizLen));
         }
       }
+      for (let [p, breaks] = [start, leadingBreaks]; breaks > 0 && p > prevSpanEnd && isSpace(content[p - 1]!);) {
+        p -= 1;
+        if (content[p] !== '\n' && p > 0) continue;
+        start = p;
+        breaks -= 1;
+      }
       if (start < prevSpanEnd) {
         start = prevSpanEnd;
       }
-      if (trailingNewlineMatch) {
-        let e = end;
-        while (e < content.length && (content[e] === ' ' || content[e] === '\t')) {
-          e += 1;
+      if (trailingBreaks > 0) {
+        for (let [p, breaks] = [end, trailingBreaks]; breaks > 0 && p < content.length && isSpace(content[p]!);) {
+          p += 1;
+          if (content[p - 1] !== '\n') continue;
+          end = p;
+          breaks -= 1;
         }
-        if (content[e] === '\r' && content[e + 1] === '\n') {
-          end = e + 2;
-        } else if (content[e] === '\n') {
-          end = e + 1;
-        }
+        while (hasIndentationBelow && isIndentation(content[end])) end += 1;
       } else if (trailingHorizLen > 0) {
         let e = end;
         let consumed = 0;
-        while (e < content.length && consumed < trailingHorizLen && (content[e] === ' ' || content[e] === '\t')) {
+        while (consumed < trailingHorizLen && isIndentation(content[e])) {
           e += 1;
           consumed += 1;
         }
@@ -1064,30 +1150,6 @@ function selectOccurrences(
   return { ok: true, selected: [spans[0]!] };
 }
 
-function applySpansDescending(
-  content: string,
-  spans: readonly EditMatchSpan[],
-  defaultReplace: string,
-): string {
-  const sorted = [...spans].sort((a, b) => b.start - a.start || b.end - a.end);
-  for (let i = 1; i < sorted.length; i += 1) {
-    const higher = sorted[i - 1]!;
-    const lower = sorted[i]!;
-    if (lower.end > higher.start) {
-      throw new Error(`Overlapping edit spans detected: [${lower.start}, ${lower.end}) overlaps [${higher.start}, ${higher.end}).`);
-    }
-  }
-  // Put together once: a long text with many places would be copied again for each of them.
-  const parts: string[] = [];
-  let end = content.length;
-  for (const span of sorted) {
-    parts.push(content.slice(span.end, end), span.replacement ?? defaultReplace);
-    end = span.start;
-  }
-  parts.push(content.slice(0, end));
-  return parts.reverse().join('');
-}
-
 function lineBigrams(line: string): Set<string> {
   const norm = line.trim().replace(/\s+/g, ' ');
   const grams = new Set<string>();
@@ -1186,22 +1248,53 @@ function collapseOutermostSpans(spans: readonly EditMatchSpan[]): { readonly spa
   return { spans: kept, collapsed };
 }
 
-function substituteAstGrepTemplate(content: string, node: AstGrepNodeLike, replaceTemplate: string): string {
-  // Single-pass substitution so `$VAR` occurrences inside captured `$$$ARGS` are never double-substituted.
-  return replaceTemplate.replace(/\$\$\$([A-Z0-9_]+)|\$([A-Z0-9_]+)/g, (full, multiName: string | undefined, singleName: string | undefined) => {
-    if (multiName !== undefined) {
-      const matches = node.getMultipleMatches(multiName);
-      if (matches.length === 0) return '';
-      const start = matches[0]!.range().start.index;
-      const end = matches[matches.length - 1]!.range().end.index;
-      return content.slice(start, end);
+/** `$NAME` stands for one part of the code and `$$$NAME` for several. What `$$$` alone or a name with `_` in front stands for isn't kept. */
+const PLACEHOLDER_RE = /\$\$\$(?:([A-Z_][A-Z0-9_]*)(?!\w)|(?![\w{]))|\$([A-Z_][A-Z0-9_]*)(?!\w)/g;
+
+const placeholdersIn = (text: string): ReadonlySet<string> => new Set([...text.matchAll(PLACEHOLDER_RE)].map(([whole]) => whole));
+
+/** The placeholders of the new text that the target keeps nothing for. One that is in the file itself is text and stays as it is written. */
+function unknownPlaceholders(content: string, nodes: readonly AstGrepNodeLike[], find: string, template: string): string[] {
+  const inTarget = placeholdersIn(find);
+  const kept = new Set([...inTarget].map((whole) => whole.replace(/^\$+/, '')).filter((name) => name !== '' && !name.startsWith('_')));
+  const unknown = [...placeholdersIn(template)].filter((whole) => !kept.has(whole.replace(/^\$+/, '')));
+  if (unknown.length === 0) return unknown;
+  const inFile = placeholdersIn(content);
+  return unknown.filter((whole) => !inFile.has(whole) || (inTarget.has(whole) && !nodes.some((node) => placeholdersIn(node.text()).has(whole))));
+}
+
+/** The new text with what its placeholders stand for. Between the parts of a list there is one comma, wherever a placeholder for several stands in it. */
+function fillTemplate(content: string, node: AstGrepNodeLike, find: string, template: string): string {
+  const lists = new Set([...find.matchAll(PLACEHOLDER_RE)].map(([, many]) => many));
+  let out = '';
+  let at = 0;
+  // What was put in is never looked through for placeholders again.
+  for (const { 0: whole, 1: many, 2: one, index } of template.matchAll(PLACEHOLDER_RE)) {
+    out += template.slice(at, index);
+    at = index + whole.length;
+    const name = many ?? one;
+    if (name === undefined || !lists.has(name)) {
+      out += (name === undefined ? null : node.getMatch(name))?.text() ?? whole;
+      continue;
     }
-    if (singleName !== undefined) {
-      const matched = node.getMatch(singleName);
-      return matched ? matched.text() : full;
+    const parts = node.getMultipleMatches(name);
+    const end = parts.at(-1);
+    const [comma = '', space = ''] = /^\s*,(\s*)/.exec(template.slice(at)) ?? [];
+    if (!end) {
+      if (comma) at += comma.length;
+      else if (out.trimEnd().endsWith(',')) out = out.trimEnd().slice(0, -1);
+      continue;
     }
-    return full;
-  });
+    at += comma.length - space.length;
+    const last = parts.findLast((part) => part.kind() !== 'comment');
+    const isLineComment = end.kind() === 'comment' && end.text().startsWith('//');
+    const [from, to] = [parts[0]!.range().start.index, end.range().end.index];
+    // In a line comment the comma would be lost, and so would what comes next.
+    const commaAt = isLineComment && last ? last.range().end.index : to;
+    out += `${content.slice(from, commaAt)}${comma && last && last.kind() !== ',' ? ',' : ''}${content.slice(commaAt, to)}`;
+    if (isLineComment && !/^[^\S\n]*(?:\n|$)/.test(template.slice(at) || content.slice(node.range().end.index))) out += '\n';
+  }
+  return out + template.slice(at);
 }
 
 /** On its own, CSS only knows a declaration with its semicolon. */
@@ -1219,7 +1312,7 @@ function unnamedEnding(content: string, node: AstGrepNodeLike, find: string): st
   const pattern = find.trimEnd();
   if (pattern.endsWith(';')) return '';
   const end = node.range().end.index;
-  const isCaptured = [...find.matchAll(/\$\$\$([A-Z0-9_]+)|\$([A-Z0-9_]+)/g)].some(([, many, one]) => {
+  const isCaptured = [...find.matchAll(PLACEHOLDER_RE)].some(([, many, one]) => {
     const last = many === undefined ? node.getMatch(one ?? '') : node.getMultipleMatches(many).at(-1);
     return last?.range().end.index === end;
   });
@@ -1260,12 +1353,16 @@ async function computeAstPatternEdit(
   hints: EditHints | undefined,
   scopes: NamedScopes | undefined,
   warnings: string[],
+  put: OpenedFile['put'],
 ): Promise<ComputeEditResult | null> {
   const astGrep = await loadAstGrep();
   const ext = filePath ? extname(filePath).toLowerCase() : '';
   const langKey = AST_GREP_LANG_BY_EXTENSION[ext];
+  const instead = 'so the file was searched for the target as it is written';
   if (!astGrep || !langKey || astGrep.Lang[langKey] === undefined) {
-    warnings.push(`ast_pattern unavailable for "${filePath ?? '(unknown)'}"; falling back to exact match.`);
+    warnings.push(langKey
+      ? `ast_pattern isn't available on this computer, ${instead}.`
+      : `ast_pattern only works on TypeScript, JavaScript, CSS and HTML files, ${instead}.`);
     return null;
   }
   const parse = (source: string): AstGrepNodeLike => astGrep.parse(astGrep.Lang[langKey], source).root();
@@ -1275,8 +1372,18 @@ async function computeAstPatternEdit(
     nodes = root.findAll(find);
     if (nodes.length === 0 && langKey === 'Css') nodes = cssDeclarations(root, find);
   } catch (err) {
-    warnings.push(`ast_pattern parse failed (${err instanceof Error ? err.message : String(err)}); falling back to exact match.`);
+    warnings.push(`ast_pattern could not read the target (${err instanceof Error ? err.message : String(err)}), ${instead}.`);
     return null;
+  }
+
+  const unknown = nodes.length > 0 ? unknownPlaceholders(content, nodes, find, replace) : [];
+  if (unknown.length > 0) {
+    return {
+      status: 'failed',
+      replacements: 0,
+      warnings,
+      error: `The replacement uses ${unknown.join(', ')}, but the target keeps nothing under ${unknown.length === 1 ? 'that name' : 'those names'}, so nothing was changed. Name what is to be kept in the target: $NAME for one part, $$$NAME for several.`,
+    };
   }
 
   const rawSpans: EditMatchSpan[] = nodes.map((n) => {
@@ -1285,7 +1392,7 @@ async function computeAstPatternEdit(
       start: r.start.index,
       end: r.end.index,
       text: n.text(),
-      replacement: withEnding(substituteAstGrepTemplate(content, n, replace), unnamedEnding(content, n, find), parse),
+      replacement: withEnding(fillTemplate(content, n, find, replace), unnamedEnding(content, n, find), parse),
     };
   });
   const hinted = applyEditHints(content, rawSpans, hints, scopes);
@@ -1300,7 +1407,7 @@ async function computeAstPatternEdit(
   if (!sel.ok) {
     return { status: sel.status, replacements: 0, warnings, error: sel.error };
   }
-  return { status: 'applied', updatedContent: applySpansDescending(content, sel.selected, replace), replacements: sel.selected.length, warnings };
+  return { status: 'applied', updatedContent: put(sel.selected), replacements: sel.selected.length, warnings };
 }
 
 function findSymbolLines(content: string): Array<{ readonly name: string; readonly lineIdx: number; readonly signature: string }> {
@@ -1323,15 +1430,18 @@ export interface EditSite {
   readonly lines: string;
 }
 
+/** Whether the edit means a place, or why the decision model did not say. */
+export type SiteDecision = boolean | string;
+
 /** Whether the decision model is sure that the edit means this place. */
-export async function isIntendedSite(port: JudgmentPort, { intent, candidate, file, lines }: EditSite, signal: AbortSignal | undefined): Promise<boolean> {
+export async function isIntendedSite(port: JudgmentPort, { intent, candidate, file, lines }: EditSite, signal: AbortSignal | undefined): Promise<SiteDecision> {
   try {
-    const { readings } = await withBatteryAbortSignal(signal, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, (one) =>
+    const { readings } = await withCallLimit(port, CALL_LIMIT_MS, signal, (one) =>
       editTargetBattery.run(port, { intent, candidate, file, lines }, { site: 'tools-core.edit-match.target', signal: one }));
     return readings.intended_site.outcome === 'act' && readings.intended_site.verdict === 'yes';
-  } catch {
+  } catch (err) {
     // Nothing is changed at a place that nobody has confirmed.
-    return false;
+    return signal?.aborted ? false : `The decision model did not say whether the closest place is the one that is meant${whyNoAnswer(err)}`;
   }
 }
 
@@ -1341,13 +1451,13 @@ export async function isIntendedSite(port: JudgmentPort, { intent, candidate, fi
  * line-bigram nearest-window search, and optional System One `editTargetBattery` confirmation.
  */
 export async function computeSingleEdit(
-  content: string,
+  fileContent: string,
   spec: EditSpec,
   options?: {
     readonly judgmentPort?: JudgmentPort | undefined;
     readonly signal?: AbortSignal | undefined;
     /** In a thread, which has no `judgmentPort` of its own. */
-    readonly isIntended?: ((site: EditSite) => Promise<boolean>) | undefined;
+    readonly isIntended?: ((site: EditSite) => Promise<SiteDecision>) | undefined;
   },
 ): Promise<ComputeEditResult> {
   const { judgmentPort } = options ?? {};
@@ -1357,17 +1467,32 @@ export async function computeSingleEdit(
   if (!resolved.ok) {
     return { status: 'failed', replacements: 0, warnings, error: resolved.error };
   }
-  const { find, replace } = resolved;
+  const { replace } = resolved;
   const mode: EditMatchMode = spec.match?.mode ?? 'exact';
   const caseSensitive = spec.match?.case_sensitive !== false;
   const whitespaceSensitive = spec.match?.whitespace_sensitive !== false;
   const multiline = spec.match?.multiline === true;
 
+  const { file, find, put } = openForEdit(fileContent, resolved, spec.match);
+  const content = file.text;
+  const asItStands = (hint: string | undefined): string | undefined => {
+    if (!hint?.includes('\n') || content.includes(hint)) return hint;
+    const plain = withPlainBreaks(hint);
+    return content.includes(plain) ? plain : plain.replaceAll('\n', '\r\n');
+  };
+  const hints = spec.hints && { ...spec.hints, after: asItStands(spec.hints.after), before: asItStands(spec.hints.before) };
   const scopes = await namedScopesOf(content, spec);
+  /** For places whose whitespace isn't that of `find`: the new text gets their indentation, or stays out where that can't be told. */
+  const putFitted = (places: readonly EditMatchSpan[], sameIn: SameIn, usedFallback: ComputeEditResult['usedFallback']): ComputeEditResult => {
+    const fitted = fittedPlaces(content, places, { find, replace, sameIn });
+    if (typeof fitted === 'string') return { status: 'not_found', replacements: 0, warnings, error: fitted };
+    if (fitted.some(({ replacement = replace }) => replacement !== replace)) warnings.push('The new text was given the indentation of its place in the file.');
+    return { status: 'applied', updatedContent: put(fitted), replacements: places.length, warnings, usedFallback };
+  };
 
   // 1. Structural `ast_pattern` via `@ast-grep/napi`
   if (mode === 'ast_pattern') {
-    const astRes = await computeAstPatternEdit(content, spec.path, find, replace, spec.occurrence, spec.hints, scopes, warnings);
+    const astRes = await computeAstPatternEdit(content, spec.path, find, replace, spec.occurrence, hints, scopes, warnings, put);
     if (astRes) return astRes;
   }
 
@@ -1393,13 +1518,13 @@ export async function computeSingleEdit(
       }
     }
     if (matchedSpans.length > 0) {
-      const hinted = applyEditHints(content, matchedSpans, spec.hints, scopes);
+      const hinted = applyEditHints(content, matchedSpans, hints, scopes);
       if (hinted.length === 0) {
         return { status: 'not_found', replacements: 0, warnings, error: 'AST symbol matched, but hints excluded all occurrences.' };
       }
       const sel = selectOccurrences(hinted, spec.occurrence);
       if (!sel.ok) return { status: sel.status, replacements: 0, warnings, error: sel.error };
-      return { status: 'applied', updatedContent: applySpansDescending(content, sel.selected, replace), replacements: sel.selected.length, warnings };
+      return { status: 'applied', updatedContent: put(sel.selected), replacements: sel.selected.length, warnings };
     }
     warnings.push('No AST symbol matched; falling back to exact match.');
   }
@@ -1440,24 +1565,22 @@ export async function computeSingleEdit(
       });
       offset = matchEnd;
     }
-    const hinted = applyEditHints(content, spans, spec.hints, scopes);
+    const hinted = applyEditHints(content, spans, hints, scopes);
     if (spans.length > 0 && hinted.length === 0) {
       return { status: 'not_found', replacements: 0, warnings, error: 'Regex matched, but hints excluded all matches.' };
     }
     const sel = selectOccurrences(hinted, spec.occurrence);
     if (!sel.ok) return { status: sel.status, replacements: 0, warnings, error: sel.error };
-    return { status: 'applied', updatedContent: applySpansDescending(content, sel.selected, replace), replacements: sel.selected.length, warnings };
+    return { status: 'applied', updatedContent: put(sel.selected), replacements: sel.selected.length, warnings };
   }
-
-  const dominantEol = detectDominantLineEnding(content);
 
   // 4. Primary `exact` / `fuzzy` search
   const primaryRaw =
     mode === 'fuzzy' || !whitespaceSensitive
       ? findWhitespaceNormalizedSpans(content, find, caseSensitive)
-      : findExactSpans(content, find, caseSensitive);
+      : placesWith(content, find, caseSensitive);
 
-  const primaryHinted = applyEditHints(content, primaryRaw, spec.hints, scopes);
+  const primaryHinted = applyEditHints(content, primaryRaw, hints, scopes);
   // Critical invariant: if primary matched before hints and hints eliminated all matches, NEVER fall back to whole-file fuzzy!
   if (primaryRaw.length > 0 && primaryHinted.length === 0) {
     return {
@@ -1470,52 +1593,13 @@ export async function computeSingleEdit(
   if (primaryHinted.length > 0) {
     const sel = selectOccurrences(primaryHinted, spec.occurrence);
     if (!sel.ok) return { status: sel.status, replacements: 0, warnings, error: sel.error };
-    const effectiveReplace =
-      (mode === 'fuzzy' || !whitespaceSensitive) && dominantEol === '\r\n'
-        ? adaptLineEndings(replace, dominantEol)
-        : replace;
-    return {
-      status: 'applied',
-      updatedContent: applySpansDescending(content, sel.selected, effectiveReplace),
-      replacements: sel.selected.length,
-      warnings,
-      ...(mode === 'ast' || mode === 'ast_pattern' ? { usedFallback: 'exact_from_ast' as const } : {}),
-    };
-  }
-
-  // 4b. Line-ending-normalized exact pass (preserves exact indentation, trailing newlines, and CRLF/LF file style)
-  if (mode !== 'fuzzy' && whitespaceSensitive && find.includes('\n')) {
-    const adaptedFind = adaptLineEndings(find, dominantEol);
-    if (adaptedFind !== find) {
-      const eolRaw = findExactSpans(content, adaptedFind, caseSensitive);
-      const eolHinted = applyEditHints(content, eolRaw, spec.hints, scopes);
-      if (eolRaw.length > 0 && eolHinted.length === 0) {
-        return {
-          status: 'not_found',
-          replacements: 0,
-          warnings,
-          error: `Target matched ${eolRaw.length} time(s) after line-ending normalization, but none satisfied the provided hints.`,
-        };
-      }
-      if (eolHinted.length > 0) {
-        const sel = selectOccurrences(eolHinted, spec.occurrence);
-        if (!sel.ok) return { status: sel.status, replacements: 0, warnings, error: sel.error };
-        const adaptedReplace = adaptLineEndings(replace, dominantEol);
-        return {
-          status: 'applied',
-          updatedContent: applySpansDescending(content, sel.selected, adaptedReplace),
-          replacements: sel.selected.length,
-          warnings,
-          ...(mode === 'ast' || mode === 'ast_pattern' ? { usedFallback: 'exact_from_ast' as const } : {}),
-        };
-      }
-    }
+    return putFitted(sel.selected, 'words', mode === 'ast' || mode === 'ast_pattern' ? 'exact_from_ast' : undefined);
   }
 
   // 5. Exact -> Whitespace-normalized fallback
   if (mode === 'exact' && whitespaceSensitive) {
     const wsRaw = findWhitespaceNormalizedSpans(content, find, caseSensitive);
-    const wsHinted = applyEditHints(content, wsRaw, spec.hints, scopes);
+    const wsHinted = applyEditHints(content, wsRaw, hints, scopes);
     if (wsRaw.length > 0 && wsHinted.length === 0) {
       return {
         status: 'not_found',
@@ -1527,15 +1611,8 @@ export async function computeSingleEdit(
     if (wsHinted.length > 0) {
       const sel = selectOccurrences(wsHinted, spec.occurrence);
       if (!sel.ok) return { status: sel.status, replacements: 0, warnings, error: sel.error };
-      const effectiveReplace = dominantEol === '\r\n' ? adaptLineEndings(replace, dominantEol) : replace;
       warnings.push('Exact match failed; used whitespace-normalized match instead.');
-      return {
-        status: 'applied',
-        updatedContent: applySpansDescending(content, sel.selected, effectiveReplace),
-        replacements: sel.selected.length,
-        warnings,
-        usedFallback: 'whitespace',
-      };
+      return putFitted(sel.selected, 'words', 'whitespace');
     }
   }
 
@@ -1544,13 +1621,13 @@ export async function computeSingleEdit(
   if (mode === 'fuzzy' && isIntended && !options?.signal?.aborted && windows.length > 0) {
     // Filter candidate windows through location hints in one batch so `hints.near_line` can disambiguate ties
     let candidateWindows: readonly NearWindowCandidate[];
-    if (spec.hints) {
+    if (hints) {
       const windowSpans: EditMatchSpan[] = windows.map((w) => ({
         start: w.startOffset,
         end: w.endOffset,
         text: content.slice(w.startOffset, w.endOffset),
       }));
-      const hintedSpans = applyEditHints(content, windowSpans, spec.hints, scopes);
+      const hintedSpans = applyEditHints(content, windowSpans, hints, scopes);
       const allowedKeys = new Set(hintedSpans.map((s) => `${s.start}:${s.end}`));
       candidateWindows = windows.filter((w) => allowedKeys.has(`${w.startOffset}:${w.endOffset}`));
     } else {
@@ -1561,20 +1638,14 @@ export async function computeSingleEdit(
       const second = candidateWindows[1];
       const strictlyUniqueBest = best.score >= NEAR_WINDOW_SHOW_SCORE && (second === undefined || second.score < best.score);
       const windowText = content.slice(best.startOffset, best.endOffset);
-      if (
-        strictlyUniqueBest && find.length <= MAX_JUDGED_EDIT_CHARS && windowText.length <= MAX_JUDGED_EDIT_CHARS
-        && await isIntended({ intent: `Replace target block:\n${find}`, candidate: windowText, file: spec.path ?? '', lines: `${best.startLine}-${best.endLine}` })
-      ) {
-        const span: EditMatchSpan = { start: best.startOffset, end: best.endOffset, text: windowText };
-        const effectiveReplace = dominantEol === '\r\n' ? adaptLineEndings(replace, dominantEol) : replace;
-        warnings.push('Exact match failed; used fuzzy line match (content may differ slightly, verify the edit).');
-        return {
-          status: 'applied',
-          updatedContent: applySpansDescending(content, [span], effectiveReplace),
-          replacements: 1,
-          warnings,
-          usedFallback: 'fuzzy_line',
-        };
+      if (strictlyUniqueBest && find.length <= MAX_JUDGED_EDIT_CHARS && windowText.length <= MAX_JUDGED_EDIT_CHARS) {
+        const decision = await isIntended({ intent: `Replace target block:\n${find}`, candidate: windowText, file: spec.path ?? '', lines: `${best.startLine}-${best.endLine}` });
+        if (decision === true) {
+          const span: EditMatchSpan = { start: best.startOffset, end: best.endOffset, text: windowText };
+          warnings.push('Exact match failed; used fuzzy line match (content may differ slightly, verify the edit).');
+          return putFitted([span], 'lines', 'fuzzy_line');
+        }
+        if (decision !== false) warnings.push(decision);
       }
     }
   }
@@ -1584,7 +1655,7 @@ export async function computeSingleEdit(
     status: 'not_found',
     replacements: 0,
     warnings,
-    nearestWindows: windows,
+    nearestWindows: windows.map((w) => ({ ...w, startOffset: file.placeInFile(w.startOffset), endOffset: file.placeInFile(w.endOffset) })),
     error: hintLines.length > 0
       ? `Target text not found. Closest windows:\n${hintLines.join('\n')}`
       : 'Target text not found. Re-read the file to verify exact text and indentation.',

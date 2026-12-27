@@ -61,6 +61,7 @@ const WHY_NOT_OPENED: Readonly<Record<ShareLinkRejectReason, string>> = {
 };
 const OTHER_PROJECT = 'That chat is in another project than the room.';
 const MAX_ROOM_MESSAGES_RETURNED = 500;
+const MAX_ROOM_CHARS_RETURNED = 1_000_000;
 const MENTION_REGEX = /@([a-zA-Z0-9._-]{1,64})/g;
 
 const DRIVER_MENTION_ALIASES: Readonly<Record<string, DriverId>> = Object.freeze({
@@ -170,16 +171,16 @@ function mapMessageRow(row: RoomMessageRow): RoomMessage {
   };
 }
 
-function extractMentions(content: string): string[] {
-  const found = new Set<string>();
-  let match: RegExpExecArray | null;
-  MENTION_REGEX.lastIndex = 0;
-  while ((match = MENTION_REGEX.exec(content)) !== null) {
-    const token = match[1]?.trim().toLowerCase();
-    if (token) found.add(token);
-    if (found.size >= 32) break;
-  }
-  return [...found];
+/** A name can be the last word of a sentence. */
+const extractMentions = (content: string): string[] =>
+  [...new Set([...content.matchAll(MENTION_REGEX)].map(([, name = '']) => name.toLowerCase().replace(/\.+$/, '')).filter(Boolean))];
+
+/** The agents of a room that are mentioned: by their name, or by that of their program. */
+function mentionedAgents<T extends RoomParticipant>(participants: readonly T[], mentions: readonly string[]): T[] {
+  const names = new Set(mentions);
+  const programs = new Set(mentions.flatMap((name) => DRIVER_MENTION_ALIASES[name] ?? []));
+  return participants.filter(({ kind, displayName, id, driverId }) => kind === 'agent'
+    && (names.has(displayName.trim().toLowerCase()) || names.has(id.toLowerCase()) || (driverId !== undefined && programs.has(driverId))));
 }
 
 function callerToParticipantIdentity(caller: AuthPrincipal | undefined): {
@@ -415,7 +416,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     );
 
   const handleShareRedeem: DaemonShareAndRoomsService['handleShareRedeem'] = async (req, helpers) => {
-    const { url, originCheckOpts, isHttpsRequest, withCors, resolveClientIp } = helpers;
+    const { url, originCheckOpts, isCookieForHttps, withCors, resolveClientIp } = helpers;
     if (req.method !== 'POST') {
       return withCors(
         new Response('Method Not Allowed', {
@@ -592,7 +593,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       }
     }
 
-    const secureAttr = isHttpsRequest ? '; Secure' : '';
+    const secureAttr = isCookieForHttps ? '; Secure' : '';
     return withCors(
       Response.json(
         {
@@ -839,14 +840,18 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         const loaded = roomFor(caller, p.roomId);
         const limit = p.limit ?? 200;
         const newestFirst = daemon.sink.db
-          .query<RoomMessageRow, [string, string | null, number]>(`
-            SELECT * FROM room_messages
+          .query<{ readonly id: string; readonly chars: number }, [string, string | null, number]>(`
+            SELECT id, length(content) AS chars FROM room_messages
             WHERE room_id = ?1
               AND (?2 IS NULL OR (created_at, rowid) < (SELECT created_at, rowid FROM room_messages WHERE id = ?2 AND room_id = ?1))
             ORDER BY created_at DESC, rowid DESC LIMIT ?3
           `)
           .all(p.roomId, p.beforeMessageId ?? null, limit + 1);
-        const messages = newestFirst.slice(0, limit).reverse().map(mapMessageRow);
+        // At least one, however long it is.
+        let chars = 0;
+        const given = newestFirst.slice(0, limit).filter((one, i) => (chars += one.chars) <= MAX_ROOM_CHARS_RETURNED || i === 0);
+        const byId = daemon.sink.db.query<RoomMessageRow, [string]>('SELECT * FROM room_messages WHERE id = ?');
+        const messages = given.reverse().flatMap(({ id }) => byId.all(id)).map(mapMessageRow);
         /** An agent answers in its own chat, not in the room. By the agent. */
         const agentChats: Record<string, string> = {};
         for (const { id, kind, sessionId } of loaded.participantsWithSessions) {
@@ -858,7 +863,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
             room: loaded.room,
             agentChats,
             messages,
-            hasOlder: newestFirst.length > limit,
+            hasOlder: newestFirst.length > messages.length,
             ...(loaded.permissionCeiling ? { permissionCeiling: loaded.permissionCeiling } : {}),
           },
           caller,
@@ -1059,7 +1064,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       description: 'Post a message to a collaborative room and route @claude/@codex/@native mentions to room agents at the room\'s level at most',
       inputSchema: z.object({
         roomId: z.string().trim().min(1).max(256),
-        content: z.string().trim().min(1).max(64_000),
+        content: z.string().trim().min(1),
         replyToMessageId: z.string().trim().min(1).max(256).optional(),
       }),
       handler: async (p) => {
@@ -1073,6 +1078,54 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         const sender = callerToParticipantIdentity(caller);
         const mentions = extractMentions(p.content);
         const messageId = `rm_${randomUUID().slice(0, 12)}`;
+
+        // Comment-only guests can post comments, but NEVER trigger agent turns
+        const canTriggerAgents = !(caller?.kind === 'guest' && caller.role === 'comment');
+        const asked = canTriggerAgents ? mentionedAgents(loaded.participantsWithSessions, mentions) : [];
+        const notAsked: { readonly agentId: string; readonly displayName: string; readonly reason: string }[] = [];
+        const tryWith = <T>({ id, displayName }: RoomParticipant, act: () => T): T | undefined => {
+          try {
+            return act();
+          } catch (err) {
+            notAsked.push({ agentId: id, displayName, reason: err instanceof Error ? err.message : String(err) });
+            return undefined;
+          }
+        };
+
+        const hostMode = daemon.policy.clampPermissionMode(
+          daemon.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+        );
+        const effectiveCeiling = intersectPermissionModes(hostMode, loaded.permissionCeiling ?? 'ask');
+        // Each gets its chat ready before anything is written, so a message that nobody can take can be sent again.
+        const ready = asked.flatMap((agent) => tryWith(agent, () => {
+          const driverId: DriverId = agent.driverId ?? 'native';
+          daemon.assertDriverAllowedByManagedPolicy(driverId);
+          const own = agent.sessionId ?? loaded.room.sessionId;
+          const chat = own ? daemon.sink.getSession(own) : undefined;
+          let sessionId = chat?.id;
+          if (sessionId === undefined || chat?.status === 'closed') {
+            const project = daemon.resolveTargetProject(loaded.room.projectId, 'room agent mention');
+            sessionId = daemon.engine.createSession({
+              projectId: project.id,
+              title: `${loaded.room.title} [@${agent.displayName}]`,
+              driverId,
+            }).id;
+            daemon.sink.db
+              .query('UPDATE room_participants SET session_id = ?, updated_at = ? WHERE id = ?')
+              .run(sessionId, now, agent.id);
+          }
+          // A reply that runs goes on: GoodVibes' own agent has a narrower mode from its next action, another program
+          // from its next turn.
+          const agentSessionId = sessionId;
+          changeLevelOf(daemon, agentSessionId, () => {
+            daemon.narrowSessionCeiling(agentSessionId, undefined, { permissionMode: effectiveCeiling });
+            reclampSessionCeilingForLiveGlobal(daemon.sink, daemon.engine, daemon.policy, agentSessionId);
+          });
+          return { agent, driverId, sessionId: agentSessionId };
+        }) ?? []);
+        if (asked.length > 0 && ready.length === 0) {
+          throw new Error(`Nothing was sent. ${notAsked.map(({ displayName, reason }) => `${displayName} can't take it: ${reason}`).join(' ')}`);
+        }
 
         daemon.sink.db.query(`
           INSERT INTO room_messages (id, room_id, sender_id, sender_kind, sender_display_name, content, mentions_json, reply_to_message_id, attachments_json, created_at)
@@ -1106,98 +1159,30 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           event: { type: 'room.message', roomId: p.roomId, message },
         }]);
 
-        // Comment-only guests can post comments, but NEVER trigger agent turns
-        const canTriggerAgents = !(caller?.kind === 'guest' && caller.role === 'comment');
-        const triggeredAgents: Array<{
-          readonly agentId: string;
-          readonly driverId: DriverId;
-          readonly sessionId: string;
-          readonly turnId?: string | undefined;
-        }> = [];
-
-        if (canTriggerAgents && mentions.length > 0) {
-          const roomAgents = loaded.participantsWithSessions.filter((x) => x.kind === 'agent');
-          const matchedAgents = new Map<string, RoomParticipant & { readonly sessionId?: string | undefined }>();
-          for (const mention of mentions) {
-            const aliasDriver = DRIVER_MENTION_ALIASES[mention];
-            for (const agent of roomAgents) {
-              const nameNorm = agent.displayName.trim().toLowerCase();
-              if (
-                nameNorm === mention
-                || agent.id.toLowerCase() === mention
-                || (aliasDriver && agent.driverId === aliasDriver)
-              ) {
-                matchedAgents.set(agent.id, agent);
-              }
-            }
-          }
-
-          const hostMode = daemon.policy.clampPermissionMode(
-            daemon.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+        const triggeredAgents = ready.flatMap(({ agent, driverId, sessionId }) => tryWith(agent, () => {
+          const sent = daemon.engine.sendMessage(
+            sessionId,
+            `[Room "${loaded.room.title}" | ${sender.displayName}]: ${p.content}`,
+            { explicitOwnerTurn: true },
           );
-          const roomCeiling = loaded.permissionCeiling ?? 'ask';
-          const effectiveCeiling = intersectPermissionModes(hostMode, roomCeiling);
-
-          for (const agent of matchedAgents.values()) {
-            const agentDriver: DriverId = agent.driverId ?? 'native';
-            daemon.assertDriverAllowedByManagedPolicy(agentDriver);
-
-            let targetSessionId = agent.sessionId ?? loaded.room.sessionId;
-            const targetSess = targetSessionId ? daemon.sink.getSession(targetSessionId) : undefined;
-            if (targetSess?.status === 'suspended') {
-              throw new Error(`Session "${targetSessionId}" is suspended and cannot accept room messages`);
-            }
-            if (!targetSessionId || !targetSess || targetSess.status === 'closed') {
-              const project = daemon.resolveTargetProject(loaded.room.projectId, 'room agent mention');
-              const created = daemon.engine.createSession({
-                projectId: project.id,
-                title: `${loaded.room.title} [@${agent.displayName}]`,
-                driverId: agentDriver,
-              });
-              targetSessionId = created.id;
-              daemon.sink.db
-                .query('UPDATE room_participants SET session_id = ?, updated_at = ? WHERE id = ?')
-                .run(targetSessionId, now, agent.id);
-            }
-
-            // A reply that runs goes on: GoodVibes' own agent has a narrower mode from its next action, another program
-            // from its next turn.
-            const agentSessionId = targetSessionId;
-            changeLevelOf(daemon, agentSessionId, () => {
-              daemon.narrowSessionCeiling(agentSessionId, undefined, { permissionMode: effectiveCeiling });
-              reclampSessionCeilingForLiveGlobal(daemon.sink, daemon.engine, daemon.policy, agentSessionId);
-            });
-
-            daemon.sink.commit([{
-              sessionId: targetSessionId,
-              event: {
-                type: 'room.agent.mentioned',
-                roomId: p.roomId,
-                messageId,
-                agentId: agent.id,
-                mentionedBy: sender.principalId,
-                sessionId: targetSessionId,
-                driverId: agentDriver,
-                prompt: p.content,
-                at: now,
-              },
-            }]);
-
-            const sent = daemon.engine.sendMessage(
-              targetSessionId,
-              `[Room "${loaded.room.title}" | ${sender.displayName}]: ${p.content}`,
-              { explicitOwnerTurn: true },
-            );
-            triggeredAgents.push({
+          daemon.sink.commit([{
+            sessionId,
+            event: {
+              type: 'room.agent.mentioned',
+              roomId: p.roomId,
+              messageId,
               agentId: agent.id,
-              driverId: agentDriver,
-              sessionId: targetSessionId,
-              ...(sent.turnId ? { turnId: sent.turnId } : {}),
-            });
-          }
-        }
+              mentionedBy: sender.principalId,
+              sessionId,
+              driverId,
+              prompt: p.content,
+              at: now,
+            },
+          }]);
+          return { agentId: agent.id, driverId, sessionId, ...(sent.turnId ? { turnId: sent.turnId } : {}) };
+        }) ?? []);
 
-        return sanitizeRoomOutput({ ok: true, message, triggeredAgents }, caller);
+        return sanitizeRoomOutput({ ok: true, message, triggeredAgents, notAsked }, caller);
       },
     });
   };

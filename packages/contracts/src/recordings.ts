@@ -37,8 +37,11 @@ export const LONGEST_PART_MS = 55_000;
 /** From here on a part ends at a quiet place. */
 export const PART_MAY_END_MS = 40_000;
 
-/** What was understood of the parts. Chinese, Japanese and Thai have no spaces between sentences. */
+/**
+ * What was understood of the parts. Chinese, Japanese and Thai have no spaces between sentences. Their scripts share some
+ * characters, such as the one for a long vowel (`scx`).
+ */
 export function joinSpoken(texts: readonly string[]): string {
   return texts.map((text) => text.trim()).filter(Boolean).reduce((before, text) =>
-    before === '' || /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}\u3001\u3002\uff01\uff0c\uff1f]$/u.test(before) ? before + text : `${before} ${text}`, '');
+    before === '' || /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{sc=Thai}\uff01\uff0c\uff1f]$/u.test(before) ? before + text : `${before} ${text}`, '');
 }

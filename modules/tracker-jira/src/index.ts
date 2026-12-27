@@ -14,6 +14,7 @@ import {
   RefusedError,
   sayMorePages,
   serviceMoved,
+  ServiceRefusedError,
   signInFor,
   SignInNeededError,
   usableKey,
@@ -32,6 +33,9 @@ import {
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
+import { issueTypesOf, presetOf, typeCalled, type JiraIssueType, type KnownTypes } from './issue-types.ts';
+
+export type { JiraIssueType } from './issue-types.ts';
 
 export interface JiraIssueRecord {
   readonly id: string;
@@ -47,11 +51,34 @@ export type JiraFetchLike = (input: string | URL | Request, init?: RequestInit) 
 const PROJECT_KEY_RE = /^[A-Z][A-Z0-9_]{0,19}$/;
 const ISSUE_KEY_RE = /^[A-Z][A-Z0-9_]{0,19}-\d+$/;
 const TRANSITION_ID_RE = /^[0-9]{1,10}$/;
+const MAX_NAME_CHARS = 255;
+/** The most entries of a list about a project that Jira gives at once. */
+const PAGE_ENTRIES = 200;
+/** What the cursor of a page begins with when it belongs to `jqlIfRefused`. */
+const IF_REFUSED = 'ifRefused:';
+/** What Jira calls the field for the short name of an epic. On a server of one's own there is no epic without it. */
+const EPIC_NAME = 'com.pyxis.greenhopper.jira:gh-epic-label';
 const MAX_JIRA_RESPONSE_BYTES = 2 * 1024 * 1024;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+const recordsIn = (list: unknown): readonly Record<string, unknown>[] => (Array.isArray(list) ? list.filter(isRecord) : []);
+
+const isRefusal = (err: unknown, status: number): boolean => err instanceof ServiceRefusedError && err.status === status;
+
+function keyOfProject(typed: string): string {
+  const key = typed.trim().toUpperCase();
+  if (!PROJECT_KEY_RE.test(key)) throw new Error(cantBe(typed, 'key of a project', 'Jira'));
+  return key;
+}
+
+function keyOfIssue(typed: string): string {
+  const key = typed.trim().toUpperCase();
+  if (!ISSUE_KEY_RE.test(key)) throw new Error(cantBe(typed, 'key of an issue', 'Jira'));
+  return key;
 }
 
 /** Jira names each issue by the address for programs, which begins as the one of its page in a browser. */
@@ -184,7 +211,7 @@ export class JiraTrackerService {
         await resp.body?.cancel().catch(() => {});
         return {} as T;
       }
-      return await readBoundedJsonStrict(resp, MAX_JIRA_RESPONSE_BYTES, 'Jira response') as T;
+      return await readBoundedJsonStrict(resp, MAX_JIRA_RESPONSE_BYTES, 'Jira') as T;
     } catch (err) {
       if (err instanceof RefusedError) throw err;
       throw new Error(redactKnownValues(whyServiceFailed(err, init?.method === 'POST' && !init.onlyReads), secrets));
@@ -195,22 +222,27 @@ export class JiraTrackerService {
     return [...(await this.pageOfIssues(input)).items];
   }
 
-  /** One page of what the search finds, `maxResults` of it. Without that and a cursor, all of it. */
+  /**
+   * One page of what the search finds, `maxResults` of it. Without that and a cursor, all of it. When Jira doesn't take
+   * `jql`, it is what `jqlIfRefused` finds.
+   */
   async pageOfIssues(input: {
     readonly jql: string;
+    readonly jqlIfRefused?: string | undefined;
     readonly maxResults?: number | undefined;
     readonly cursor?: string | undefined;
   }): Promise<ListPage<JiraIssueRecord>> {
+    const { jqlIfRefused } = input;
     const maxResults = Math.max(1, Math.min(100, Math.floor(Number.isFinite(input.maxResults) ? input.maxResults! : 100)));
     const isOwnServer = await this.isOwnServer();
-    return readListPage(input.cursor ?? (input.maxResults === undefined ? undefined : ''), async (cursor) => {
+    const readPage = async (jql: string, cursor: string): Promise<ListPage<JiraIssueRecord>> => {
       if (isOwnServer && !/^\d{0,9}$/.test(cursor)) throw new Error('Invalid cursor for the issues of Jira');
       const startAt = Number(cursor);
       const data = await this.request<unknown>(isOwnServer ? '/rest/api/2/search' : '/rest/api/3/search/jql', {
         method: 'POST',
         onlyReads: true,
         body: {
-          jql: input.jql.trim(), maxResults, fields: ['summary', 'status'], ...(isOwnServer ? { startAt } : cursor ? { nextPageToken: cursor } : {}),
+          jql: jql.trim(), maxResults, fields: ['summary', 'status'], ...(isOwnServer ? { startAt } : cursor ? { nextPageToken: cursor } : {}),
         },
       });
       const answer = isRecord(data) ? data : {};
@@ -232,23 +264,89 @@ export class JiraTrackerService {
           ? (issues.length > 0 && next < Number(answer['total']) ? String(next) : undefined)
           : answer['isLast'] !== true && typeof answer['nextPageToken'] === 'string' ? answer['nextPageToken'] : undefined,
       };
+    };
+    return readListPage(input.cursor ?? (input.maxResults === undefined ? undefined : ''), async (cursor) => {
+      if (jqlIfRefused === undefined) return readPage(input.jql, cursor);
+      if (!cursor.startsWith(IF_REFUSED)) {
+        try {
+          return await readPage(input.jql, cursor);
+        } catch (err) {
+          if (cursor !== '' || !isRefusal(err, 400)) throw err;
+        }
+      }
+      const page = await readPage(jqlIfRefused, cursor.slice(IF_REFUSED.length));
+      return page.nextCursor === undefined ? page : { ...page, nextCursor: `${IF_REFUSED}${page.nextCursor}` };
     }, (issue) => issue.id);
+  }
+
+  /** The types a new issue of a project can have, or the fields of an issue of one type. */
+  private async listForNew(projectKey: string, typeId?: string): Promise<readonly Record<string, unknown>[]> {
+    const isOwnServer = await this.isOwnServer();
+    const path = `/rest/api/${isOwnServer ? 2 : 3}/issue/createmeta`;
+    const type = typeId === undefined ? undefined : encodeURIComponent(typeId);
+    try {
+      const { items } = await readListPage(undefined, async (cursor) => {
+        const startAt = Number(cursor);
+        const answer = await this.request<unknown>(`${path}/${projectKey}/issuetypes${type ? `/${type}` : ''}?startAt=${startAt}&maxResults=${PAGE_ENTRIES}`);
+        const page = isRecord(answer) ? answer : {};
+        const entries = recordsIn(page['values'] ?? page['issueTypes'] ?? page['fields']);
+        const next = startAt + entries.length;
+        return { items: entries, nextCursor: entries.length > 0 && next < Number(page['total']) ? String(next) : undefined };
+      }, (entry) => String(entry['id'] ?? entry['fieldId']));
+      return items;
+    } catch (err) {
+      if (!isOwnServer || !isRefusal(err, 404)) throw err;
+    }
+    // A server before version 8.4 answers it only like this.
+    const answer = await this.request<unknown>(`${path}?projectKeys=${projectKey}${type ? `&issuetypeIds=${type}&expand=projects.issuetypes.fields` : ''}`);
+    const types = recordsIn(recordsIn(isRecord(answer) ? answer['projects'] : undefined)[0]?.['issuetypes']);
+    if (!type) return types;
+    const fields = types[0]?.['fields'];
+    return Object.entries(isRecord(fields) ? fields : {}).map(([fieldId, field]) => ({ ...(isRecord(field) ? field : {}), fieldId }));
+  }
+
+  private async knownTypes(projectKey: string): Promise<KnownTypes> {
+    const rows = await this.listForNew(projectKey).catch((err: unknown) => {
+      if (isRefusal(err, 404)) return [];
+      throw err;
+    });
+    return issueTypesOf(rows, projectKey);
+  }
+
+  /** What a new issue of a project can be, in the order of Jira. `preset` is the ID of the one it becomes when none is chosen. */
+  async listIssueTypes(project: string): Promise<{ readonly issueTypes: readonly JiraIssueType[]; readonly preset: string }> {
+    const types = await this.knownTypes(keyOfProject(project));
+    return { issueTypes: types.map(({ id, name, isSubtask }) => ({ id, name, isSubtask })), preset: presetOf(types).id };
+  }
+
+  /** The ID of the type that is called like this, or of the preset one. */
+  private async typeOfNew(projectKey: string, asked: string | undefined, hasParent: boolean): Promise<string> {
+    const types = await this.knownTypes(projectKey);
+    const { id, name, isSubtask } = asked ? typeCalled(types, asked, projectKey) : presetOf(types);
+    if (isSubtask && !hasParent) throw new Error(`In Jira, an issue of the type "${name}" belongs to another one. Name that one too.`);
+    return id;
   }
 
   async createIssue(input: {
     readonly projectKey: string;
     readonly summary: string;
     readonly description?: string | undefined;
+    /** The ID of its type, or the name of it in `issueType`. Without both, the preset one. */
+    readonly issueTypeId?: string | undefined;
     readonly issueType?: string | undefined;
+    /** The issue it belongs to. */
+    readonly parentKey?: string | undefined;
   }): Promise<JiraIssueRecord> {
-    const projectKey = input.projectKey.trim().toUpperCase();
-    if (!PROJECT_KEY_RE.test(projectKey)) throw new Error(cantBe(input.projectKey, 'key of a project', 'Jira'));
+    const projectKey = keyOfProject(input.projectKey);
     const summary = input.summary.trim();
     if (!summary) throw new Error('An issue in Jira needs a title.');
+    const parentKey = input.parentKey?.trim() ? keyOfIssue(input.parentKey) : undefined;
+    const typeId = input.issueTypeId?.trim() || await this.typeOfNew(projectKey, input.issueType?.trim(), parentKey !== undefined);
     const fields: Record<string, unknown> = {
       project: { key: projectKey },
       summary,
-      issuetype: { name: input.issueType?.trim() || 'Task' },
+      issuetype: { id: typeId },
+      ...(parentKey ? { parent: { key: parentKey } } : {}),
     };
     const isOwnServer = await this.isOwnServer();
     if (input.description !== undefined) {
@@ -258,9 +356,16 @@ export class JiraTrackerService {
         content: [{ type: 'paragraph', content: [{ type: 'text', text: input.description }] }],
       };
     }
-    const rawCreated = await this.request<unknown>(`/rest/api/${isOwnServer ? 2 : 3}/issue`, {
+    const send = (more: Record<string, unknown> = {}): Promise<unknown> => this.request<unknown>(`/rest/api/${isOwnServer ? 2 : 3}/issue`, {
       method: 'POST',
-      body: { fields },
+      body: { fields: { ...fields, ...more } },
+    });
+    const rawCreated = await send().catch(async (err: unknown) => {
+      if (!isOwnServer || !isRefusal(err, 400)) throw err;
+      const entries = await this.listForNew(projectKey, typeId).catch((): readonly Record<string, unknown>[] => []);
+      const epicName = entries.find(({ schema }) => isRecord(schema) && schema['custom'] === EPIC_NAME)?.['fieldId'];
+      if (typeof epicName !== 'string') throw err;
+      return send({ [epicName]: summary });
     });
     const created = isRecord(rawCreated) ? rawCreated : {};
     return {
@@ -288,8 +393,7 @@ export class JiraTrackerService {
 
   /** `transitionId` is the number of a step in the issue's workflow, and `to` the name of it or of the status it leads to. */
   async transitionIssue(input: { readonly issueKey: string; readonly transitionId?: string | undefined; readonly to?: string | undefined }): Promise<{ readonly transitioned: boolean; readonly issueKey: string }> {
-    const issueKey = input.issueKey.trim().toUpperCase();
-    if (!ISSUE_KEY_RE.test(issueKey)) throw new Error(cantBe(input.issueKey, 'key of an issue', 'Jira'));
+    const issueKey = keyOfIssue(input.issueKey);
     const path = `/rest/api/${await this.isOwnServer() ? 2 : 3}/issue/${encodeURIComponent(issueKey)}/transitions`;
     const transitionId = input.transitionId?.trim() ?? await this.transitionTo(path, input.to ?? '');
     if (!TRANSITION_ID_RE.test(transitionId)) throw new Error(cantBe(transitionId, 'number of a step', 'Jira'));
@@ -322,7 +426,7 @@ export function createJiraTrackerModule(
       version: '4.4.0',
       kind: 'tool-pack',
       description: 'Search, create, and transition Jira issues via Jira REST API v3',
-      capabilities: ['jira.issues.search', 'jira.issues.create', 'jira.issues.transition'],
+      capabilities: ['jira.issues.search', 'jira.issueTypes.list', 'jira.issues.create', 'jira.issues.transition'],
     },
     setup(ctx) {
       const chats = chatsOf(options, 'your Jira account');
@@ -336,9 +440,10 @@ export function createJiraTrackerModule(
       ctx.registerRpc({
         method: 'jira.issues.search',
         riskClass: 'network',
-        description: 'Search Jira issues with JQL: all that match, or maxResults at a time with cursor (empty for the first page, then nextCursor)',
+        description: 'Search Jira issues with JQL: all that match, or maxResults at a time with cursor (empty for the first page, then nextCursor). When Jira refuses jql, jqlIfRefused is searched',
         inputSchema: z.object({
           jql: z.string().trim().min(1).max(4_096),
+          jqlIfRefused: z.string().trim().min(1).max(8_192).optional(),
           maxResults: z.number().int().min(1).max(100).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
@@ -356,14 +461,31 @@ export function createJiraTrackerModule(
         },
       });
       ctx.registerRpc({
+        method: 'jira.issueTypes.list',
+        riskClass: 'network',
+        description: 'List what a new issue of a Jira project can be, such as a task or a bug, with the ID of the type that is preset',
+        inputSchema: z.object({
+          projectKey: z.string().trim().min(1).max(MAX_NAME_CHARS),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async (p, call) => {
+          const sid = chats.ofCall(p.sessionId);
+          const types = await service.until(call?.signal).listIssueTypes(p.projectKey);
+          recordRead(sid, `jira:types of ${firstChars(p.projectKey, 80)}`, types.issueTypes.map(({ name }) => name).join('\n'));
+          return types;
+        },
+      });
+      ctx.registerRpc({
         method: 'jira.issues.create',
         riskClass: 'network',
-        description: 'Create a Jira issue',
+        description: 'Create a Jira issue of a type its project has: issueTypeId, or its name as issueType, otherwise the preset one. A subtask needs the key of the issue it belongs to as parentKey',
         inputSchema: z.object({
-          projectKey: z.string().trim().min(1).max(20),
+          projectKey: z.string().trim().min(1).max(MAX_NAME_CHARS),
           summary: z.string().trim().min(1).max(512),
           description: z.string().max(65_536).optional(),
-          issueType: z.string().max(100).optional(),
+          issueTypeId: z.string().trim().min(1).max(32).optional(),
+          issueType: z.string().max(MAX_NAME_CHARS).optional(),
+          parentKey: z.string().trim().min(1).max(MAX_NAME_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {

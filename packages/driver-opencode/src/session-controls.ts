@@ -40,6 +40,8 @@ export interface OpenCodeServer {
 export const OPENCODE_REQUEST_TIMEOUT_MS = 5_000;
 /** How long OpenCode has to end a stopped reply; after that its server is ended. */
 export const OPENCODE_STOP_LIMIT_MS = 10_000;
+/** And how long a server that goes on without GoodVibes has when nobody waits any more. */
+export const OPENCODE_LAST_STOP_MS = 2_000;
 /** How often a server that is ending a reply is asked whether it has. */
 export const OPENCODE_STOP_CHECK_MS = 200;
 /** JavaScript has no longer texts. */
@@ -331,7 +333,7 @@ export function sortOpenCodeModels(models: readonly DriverModelInfo[]): readonly
 export async function listOpenCodeModels(server: OpenCodeServer): Promise<readonly DriverModelInfo[]> {
   const response = await requestOpenCode(server, 'GET', '/config/providers');
   if (!response.ok) throw new Error(`OpenCode did not list its models (${await refusalOf(response)}).`);
-  const body = asRecord(await readBoundedJsonStrict(response, MAX_MODELS_JSON_BYTES, 'OpenCode models'));
+  const body = asRecord(await readBoundedJsonStrict(response, MAX_MODELS_JSON_BYTES, 'OpenCode'));
   const providers = Array.isArray(body?.['providers']) ? body['providers'] : [];
   return sortOpenCodeModels(providers.flatMap((entry: unknown) => modelsOfProvider(asRecord(entry))));
 }
@@ -411,7 +413,7 @@ export async function isValidOpenCodeHealthResponse(resp: Response): Promise<boo
     return false;
   }
   try {
-    const raw = await readBoundedJsonStrict(resp, MAX_SMALL_JSON_BYTES, 'OpenCode health');
+    const raw = await readBoundedJsonStrict(resp, MAX_SMALL_JSON_BYTES, 'OpenCode');
     const rec = asRecord(raw);
     if (!rec) return false;
     if ('healthy' in rec && rec['healthy'] !== true) return false;
@@ -428,7 +430,7 @@ async function isOpenCodeV2Info(response: Response): Promise<boolean> {
     return false;
   }
   try {
-    const body = asRecord(await readBoundedJsonStrict(response, MAX_SMALL_JSON_BYTES, 'OpenCode info'));
+    const body = asRecord(await readBoundedJsonStrict(response, MAX_SMALL_JSON_BYTES, 'OpenCode'));
     const version = text(body?.['version']) ?? text(asRecord(body?.['data'])?.['version']);
     return Number.parseInt(version ?? '', 10) >= 2;
   } catch {
@@ -483,9 +485,10 @@ async function probeOpenCodeGeneration(server: StartedOpenCode, signal: AbortSig
   return undefined;
 }
 
+/** Not for an empty answer: OpenCode 2 has a page at any address, which can come without its content while it starts. */
 async function isJson(response: Response): Promise<boolean> {
   try {
-    await readBoundedJsonStrict(response, MAX_SMALL_JSON_BYTES, 'OpenCode answer');
+    JSON.parse(await readBoundedTextStrict(response, MAX_SMALL_JSON_BYTES, 'The answer of OpenCode'));
     return true;
   } catch {
     return false;
@@ -636,7 +639,7 @@ export async function readOpenCodeCallInput(
       await discardBody(response);
       return undefined;
     }
-    const parts = asRecord(await readBoundedJsonStrict(response, LONGEST_TEXT, 'OpenCode message'))?.['parts'];
+    const parts = asRecord(await readBoundedJsonStrict(response, LONGEST_TEXT, 'OpenCode'))?.['parts'];
     const call = Array.isArray(parts) ? parts.map(asRecord).find((part) => part?.['callID'] === callID) : undefined;
     const input = asRecord(asRecord(call?.['state'])?.['input']);
     return input && Object.keys(input).length > 0 ? input : undefined;

@@ -113,7 +113,7 @@ export {
   type ProductReachResult,
   type TurnInputParty,
 } from './product-reach.ts';
-export { ownsItsInput, walkInput, type CallOfTool } from './tool-input.ts';
+export { inputWithPaths, ownsItsInput, walkInput, type CallOfTool } from './tool-input.ts';
 export {
   parseSearchPath,
   pathRunsByItself,
@@ -194,4 +194,5 @@ export {
 
 export { keptAnswerFor, type KeptAnswer } from './kept-answers.ts';
 export { PolicyGate } from './policy-gate.ts';
+export { isRelativePath } from './remembered-rules.ts';
 export { runsOnAnotherMachine } from './policy-gate-eval.ts';

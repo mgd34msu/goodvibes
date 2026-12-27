@@ -23,6 +23,7 @@ export {
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   TooLargeError,
+  UnreadableAnswerError,
   wasConnectionLost,
   wasNeverSent,
   type DnsLookupFn,
@@ -46,13 +47,14 @@ export { fileAsItWas } from './file-as-it-was.ts';
 export {
   openFolder, openInPlace, openOrMakeFolder, putWholeIn, removeInPlace, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type EntryName, type HeldFolder,
 } from './held-folder.ts';
+export { filesBelow, type FileBelow } from './folder-files.ts';
 export { finishChanges, notesOnChanges, saveIn, textOnChange, whenWhole, type UnfinishedChange } from './several-names.ts';
 export { hasSeveralNames, otherNamesIn, otherNamesOf } from './other-names.ts';
 export { hasUnfinishedName, isLeftBehind, isMakerRunning, removeIfUnfinished, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
 export { WrittenFolders } from './written-folders.ts';
 export { freeMemory, hasRoomForText, LONGEST_TEXT, roomForGrowing } from './free-memory.ts';
 export { fetchPublicFile, piecesOfBody } from './public-file.ts';
-export { lookUpName } from './name-lookup.ts';
+export { lookUpName, untilNameIsKnown } from './name-lookup.ts';
 export { askerAt, reasonGiven, serviceRefusal, waitSaid } from './service-refusal.ts';
 export { endThread, startThread } from './busy-threads.ts';
 export { KeptThread } from './kept-thread.ts';
@@ -228,6 +230,7 @@ export { thatStays } from './git-relay.ts';
 export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './own-bun.ts';
 export { inDataFolder, isInWorkFolder, isOwnPlace, makeWorkFolder, PrivateFolder } from './private-folder.ts';
 export { isMacKeychainUnlocked } from './mac-keychain.ts';
+export { findTailscale, TAILSCALE_ENV, TAILSCALE_IN_MAC_APP } from './tailscale-program.ts';
 export { programOnMac, sessionOnMac } from './mac-processes.ts';
 export { isProcessRunning, lockHolder, processName } from './process-start.ts';
 export { everyGitSetting, forgetGitSettings, gitIgnoreFolder, gitSettings, inBytes, isWithoutSystemGitSettings, lineFor, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
@@ -270,10 +273,11 @@ export { hangUp } from './terminal-end.ts';
 export { carriedWith, hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
 export { forgetOpenFile } from './open-file.ts';
 export {
-  canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, processorTime, readProcesses, readUntold, readWithHolders, signalProcesses,
-  stillRunning, withChildren, type SeenProcess,
+  canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, processorTime, readProcesses, readUntold, readWithHolders, saysItHelps,
+  signalProcesses, stillRunning, withChildren, type SeenProcess,
 } from './processes.ts';
 export {
+  inputOf,
   keepLauncher,
   launchDetachedCommand,
   readPieces,

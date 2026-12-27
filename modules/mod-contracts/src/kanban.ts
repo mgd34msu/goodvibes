@@ -8,7 +8,8 @@ import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy'
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { redactValue } from '@goodvibes/redaction';
 import { MOD_CONTRACTS_MIGRATIONS } from './migrations.ts';
-import { triageInboundForgeItem, type ForgeTriageScreener } from './triage.ts';
+import type { NoAnswer } from './no-answer.ts';
+import { triageInboundForgeItem } from './triage.ts';
 import { buildHostExportRedactionContext } from './types.ts';
 
 export const KANBAN_CARD_STATUSES = BOARD_COLUMNS;
@@ -821,7 +822,10 @@ export interface RegisterKanbanRpcDeps {
   readonly isAdmin?: (() => boolean) | undefined;
   readonly shouldStripHostPaths?: (() => boolean) | undefined;
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
-  readonly screenUntrustedContent?: ForgeTriageScreener | undefined;
+  /** Why there is no port. */
+  readonly withoutModel: () => NoAnswer;
+  /** Ends what is asked when the module is switched off. */
+  readonly signal: AbortSignal;
   readonly exposure?: ExposureTracker | undefined;
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly declaredSecrets?: (() => readonly string[]) | undefined;
@@ -1009,12 +1013,16 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
     }),
     handler: async (p) => {
       if (deps.isPeer()) throw notAllowed(MAY_ONLY.ofOtherComputer);
-      return triageInboundForgeItem(deps.getBoard(), p, {
-        screenUntrustedContent: deps.screenUntrustedContent,
-        judgmentPort: deps.judgmentPort?.(),
+      const judgmentPort = deps.judgmentPort?.();
+      const { why, modelFailed } = deps.withoutModel();
+      // The board is asked for once the text is checked: by then it can be switched off.
+      return triageInboundForgeItem({ createCard: (card) => deps.getBoard().createCard(card) }, p, {
+        judgmentPort,
+        whyNotAsked: modelFailed ? why : undefined,
         exposure: deps.exposure,
         taintLedger: deps.taintLedger,
         declaredSecrets: deps.declaredSecrets,
+        signal: deps.signal,
       });
     },
   });

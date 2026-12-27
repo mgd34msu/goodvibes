@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { endedTooSoon, firstChars, noKeyYet, noProviderFor, nothingFitted, ReasoningEffortSchema, toolsFailed, wroteNothing, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
+import { endedTooSoon, firstChars, noKeyYet, noProviderFor, nothingFitted, ReasoningEffortSchema, saysKeyNotGiven, toolsFailed, wroteNothing, type Cost, type DriverStatusRecord, type KeyHold, type OutsideKey, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
 import {
+  doneOrAborted,
   inferProviderFamily,
   isNonOwnerTurn,
   type AgentDriver,
@@ -129,9 +130,11 @@ import { callOpenAi, forgetRefusals } from './wire-openai.ts';
 import { callAnthropic } from './wire-anthropic.ts';
 import { callGemini } from './wire-gemini.ts';
 import {
+  assertNotKept,
   connectionKey,
   connectionMark,
   discoverProviderModelsLive,
+  KeysAtHand,
   listProvidersWithStatus,
   listProvidersWithStatusAsync,
   resolveLiveProviderEndpoint,
@@ -244,6 +247,8 @@ export interface NativeDriverOptions {
   readonly resolveEndpoint?: ((model: string) => NativeProviderEndpoint | undefined) | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+  /** What is known of a key that another password manager keeps, without waiting for that one. */
+  readonly outsideKey?: ((name: string) => OutsideKey | undefined) | undefined;
   readonly saveSecrets?: ((changes: SecretChanges) => void) | undefined;
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   /** Require OS sandbox containment fail-closed on tool execution (e.g. from ManagedPolicy). */
@@ -354,6 +359,8 @@ export function normalizeAutoCompactThresholdPercent(raw: unknown): number | und
 
 /** The model of a session without one while the user is not signed in to any provider. */
 const DEFAULT_MODEL = 'openai/gpt-4.1';
+/** A password manager that is not locked has answered by then, and the reply needs no line about it. */
+const SAYS_THAT_IT_WAITS_AFTER_MS = 2_000;
 
 const tokensOfTools = (tools: readonly CoreToolDefinition[]): number =>
   estimateTextTokens(JSON.stringify(tools.map((t) => [t.name, t.description, getToolJsonSchema(t)])));
@@ -408,7 +415,7 @@ export class NativeAgentDriver implements AgentDriver {
       modelsDevUrl: options.modelsDevUrl,
       listProviders: () => listProvidersWithStatus(this.discoveryContext()),
       listProvidersAsync: () => listProvidersWithStatusAsync(this.discoveryContext()),
-      discoverProviderModels: (pid) => this.discoverProviderModels(pid),
+      discoverProviderModels: (pid, signal) => this.discoverProviderModels(pid, signal),
       env: options.env,
       ...(options.secretResolver ? { secretResolver: options.secretResolver } : {}),
       ...(options.secretResolverAsync ? { secretResolverAsync: options.secretResolverAsync } : {}),
@@ -602,6 +609,7 @@ export class NativeAgentDriver implements AgentDriver {
       resolveEndpoint: this.options.resolveEndpoint,
       secretResolver: this.options.secretResolver,
       secretResolverAsync: this.options.secretResolverAsync,
+      outsideKey: this.options.outsideKey,
       fetchImpl: this.options.fetchImpl,
       dnsLookupFn: this.options.dnsLookupFn,
       vertexAuth: this.vertexAuth,
@@ -622,7 +630,8 @@ export class NativeAgentDriver implements AgentDriver {
   keyNames(): readonly string[] {
     const env = this.options.env ?? process.env;
     // The key that was typed in for a connection comes before the one its file entry names.
-    const connections = this.loadCustomProviders().filter(({ keySecret }) => !lookupCredential(keySecret, env, this.options.secretResolver));
+    const connections = this.loadCustomProviders().filter(({ keySecret }) =>
+      !(keySecret && this.options.outsideKey?.(keySecret)) && !lookupCredential(keySecret, env, this.options.secretResolver));
     return [
       ...[...BUILTIN_PROVIDERS, ...connections].flatMap(({ apiKeyEnv, altApiKeyEnv, needsToo = [] }) => [apiKeyEnv, altApiKeyEnv, ...needsToo.map(({ key }) => key)]),
       'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',
@@ -630,8 +639,8 @@ export class NativeAgentDriver implements AgentDriver {
   }
 
   /** Live `/models` discovery for OpenAI-compatible, Anthropic, and Google Gemini provider endpoints. */
-  async discoverProviderModels(providerId: string): Promise<string[]> {
-    return discoverProviderModelsLive(this.discoveryContext(), providerId);
+  async discoverProviderModels(providerId: string, signal?: AbortSignal): Promise<string[]> {
+    return discoverProviderModelsLive({ ...this.discoveryContext(), signal }, providerId);
   }
 
   /** How an address is asked that is no provider yet. */
@@ -639,17 +648,30 @@ export class NativeAgentDriver implements AgentDriver {
     return { fetchImpl: this.options.fetchImpl, dnsLookupFn: this.options.dnsLookupFn };
   }
 
-  /** The key of a connection as it is set up, if it has one. */
+  /** The key of a connection as it is set up, if it has one. Throws why another password manager did not give it. */
   async connectionKey(id: string): Promise<string | undefined> {
     const spec = this.loadCustomProviders().find((p) => p.id === id);
-    return spec && connectionKey(spec, this.options.env ?? process.env, this.options);
+    if (!spec) return undefined;
+    const key = await connectionKey(spec, this.options.env ?? process.env, this.options);
+    if (!key) assertNotKept(this.options, [spec.keySecret, spec.apiKeyEnv]);
+    return key;
+  }
+
+  /** Whether a connection has a key, and what keeps it from being used. */
+  connectionKeyState(id: string): { readonly isThere: boolean; readonly hold?: KeyHold | undefined } {
+    const spec = this.loadCustomProviders().find((p) => p.id === id);
+    if (!spec) return { isThere: false };
+    const keys = new KeysAtHand(this.options.env ?? process.env, this.options);
+    const isThere = keys.find(spec.keySecret, spec.apiKeyEnv) !== undefined;
+    return isThere || !keys.held ? { isThere, hold: this.keyHold(id) } : { isThere: true, hold: keys.held.hold };
   }
 
   /** A key as it was typed in: itself, or what a reference into a password manager leads to. */
   async typedKey(typed: string): Promise<string | undefined> {
-    return isUnresolvedSecretRef(typed)
-      ? lookupCredentialAsync(typed, {}, this.options.secretResolverAsync, this.options.secretResolver)
-      : typed;
+    if (!isUnresolvedSecretRef(typed)) return typed;
+    const key = await lookupCredentialAsync(typed, {}, this.options.secretResolverAsync, this.options.secretResolver);
+    if (!key) assertNotKept(this.options, [typed]);
+    return key;
   }
 
   /** What the provider said of its key when it was last asked, while that still counts. */
@@ -783,8 +805,38 @@ export class NativeAgentDriver implements AgentDriver {
     env: Readonly<Record<string, string | undefined>>,
     fetchImpl: FetchLike,
     signal?: AbortSignal,
+    onWaiting?: DriverTurnCallbacks['onWaiting'],
   ): Promise<{ readonly ep: NativeProviderEndpoint; readonly fromCustomResolver: boolean } | undefined> {
-    return resolveLiveProviderEndpoint(this.discoveryContext(), model, env, fetchImpl, signal);
+    const resolved = resolveLiveProviderEndpoint(this.discoveryContext(), model, env, fetchImpl, signal);
+    if (!signal) return resolved;
+    let isWaiting = false;
+    const late = onWaiting && setTimeout(() => {
+      const by = this.passwordManagerAskedFor(model);
+      if (!by || signal.aborted) return;
+      isWaiting = true;
+      onWaiting(`Waits for ${by} to give the key. Unlock it if it is locked.`);
+    }, SAYS_THAT_IT_WAITS_AFTER_MS);
+    try {
+      // Another password manager can take minutes to give the key, and doesn't hear of a stop.
+      await doneOrAborted(resolved, signal);
+    } finally {
+      clearTimeout(late);
+      if (isWaiting) onWaiting?.(undefined);
+    }
+    if (signal.aborted) {
+      resolved.catch(() => {});
+      signal.throwIfAborted();
+    }
+    return resolved;
+  }
+
+  /** The password manager that has not answered yet for a key that this model needs. */
+  private passwordManagerAskedFor(model: string): string | undefined {
+    const providers = this.listProviders();
+    const { provider } = parseProviderModel(model, new Set(providers.map(({ id }) => id.toLowerCase())));
+    const id = provider ?? inferProviderFamily(model);
+    const hold = providers.find((one) => one.id.toLowerCase() === id)?.hold;
+    return hold?.why === 'awaited' ? hold.by : undefined;
   }
 
   /** Every provider and connection with what is set up of it now, and the models it offers first. */
@@ -1139,7 +1191,7 @@ export class NativeAgentDriver implements AgentDriver {
         for (const cand of candidateModels) {
           let resolved: { readonly ep: NativeProviderEndpoint; readonly fromCustomResolver: boolean } | undefined;
           try {
-            resolved = await this.resolveLiveEndpoint(cand, env, fetchImpl, localAbort.signal);
+            resolved = await this.resolveLiveEndpoint(cand, env, fetchImpl, localAbort.signal, callbacks.onWaiting);
           } catch (epErr) {
             if (!firstEndpointError) firstEndpointError = epErr;
             if (localAbort.signal.aborted) {
@@ -1188,6 +1240,8 @@ export class NativeAgentDriver implements AgentDriver {
           endpoint = firstUnhealthyReady.ep;
           resolvedModel = firstUnhealthyReady.model;
         }
+        // That no key was entered for another model says nothing about the one that was asked.
+        if (!endpoint && firstEndpointError instanceof Error && saysKeyNotGiven(firstEndpointError.message)) throw firstEndpointError;
         if (!endpoint && firstUnauthenticated) {
           const why = isModelChosen || automaticModel ? undefined : await this.modelCatalog.whyNoModel();
           if (why) throw new Error(why);
@@ -2076,7 +2130,7 @@ export class NativeAgentDriver implements AgentDriver {
                   let fbResolved: { readonly ep: NativeProviderEndpoint; readonly fromCustomResolver: boolean } | undefined;
                   keysSeen = this.providerHealth.changes;
                   try {
-                    fbResolved = await this.resolveLiveEndpoint(fbModel, env, fetchImpl, localAbort.signal);
+                    fbResolved = await this.resolveLiveEndpoint(fbModel, env, fetchImpl, localAbort.signal, callbacks.onWaiting);
                   } catch (fbEpErr) {
                     if (isAbortLikeError(fbEpErr, localAbort.signal)) {
                       throw fbEpErr;

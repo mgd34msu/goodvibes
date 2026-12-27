@@ -108,6 +108,19 @@ describe('mod-channels RPC coverage', () => {
       expect(isRecord(replayToCurrent) && replayToCurrent.delivered).toBe(true);
       expect(delivered[1]).toEqual({ id: 'ops_slack', target: '#ops-new', text: 'Moved alert' });
 
+      // One the user does not want sent any more never goes out
+      shouldFail = true;
+      await harness.call('channels.send', { channelId: profile.id, text: 'Dropped alert' });
+      shouldFail = false;
+      const queued3 = await harness.call('channels.dlq.list', { status: 'queued' });
+      const item3 = isRecord(queued3) && Array.isArray(queued3.items) ? queued3.items[0] : undefined;
+      if (!isRecord(item3) || typeof item3.id !== 'string') {
+        throw new Error('Unexpected third DLQ item');
+      }
+      await harness.call('channels.dlq.discard', { id: item3.id });
+      await expect(harness.call('channels.dlq.replay', { id: item3.id, toCurrent: true })).rejects.toThrow(/no longer kept/);
+      expect(delivered).toHaveLength(2);
+
       await mod.dispose?.();
     } finally {
       db.close();

@@ -1,5 +1,6 @@
 import { statSync } from 'node:fs';
 import { resolve } from 'node:path';
+import type { Closing } from '../closing.ts';
 import { stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import { takeKeyboard } from '../tui/typed-ahead.ts';
 import {
@@ -212,6 +213,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
   }
 
   let { typedAhead } = options;
+  let closing: Closing | undefined;
   /** For the chat that opens. What is typed from now on is for it. */
   const takeTyping = async (): Promise<void> => {
     if (options.isTty === false || options.stdin || options.stdout) return;
@@ -389,6 +391,8 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       if (ready.kind === 'exit') return ready.exitCode;
 
       const { runInteractiveCliSession } = await import('./cmd-interactive.ts');
+      const { Closing } = await import('../closing.ts');
+      closing = new Closing(errOut);
       return await runInteractiveCliSession({
         options,
         parsed: onHost?.parsed ?? parsed,
@@ -418,6 +422,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
               },
             })
           : undefined,
+        closing,
         out,
         errOut,
       });
@@ -438,5 +443,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       errOut(`${wasStopped ? '' : 'Error: '}${stripAllAnsi(msg)}\n`);
     }
     return 1;
+  } finally {
+    closing?.end();
   }
 }

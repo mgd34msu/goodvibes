@@ -1,4 +1,4 @@
-import { Suspense, memo, useRef, useState, type MouseEvent, type RefObject } from 'react';
+import { Suspense, memo, useEffect, useRef, useState, type MouseEvent, type RefObject } from 'react';
 import {
   Archive,
   BookOpen,
@@ -25,9 +25,11 @@ import { ListEnd } from '../components/ListEnd.tsx';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
 import { Spark } from '../components/Spark.tsx';
 import { lazy } from '../lib/lazy-part.ts';
+import { useNewNames, type NewNames, type Renamed } from '../lib/new-names.ts';
 import { fitAbove } from '../lib/plugin-ui-state.ts';
 import { hasDestination, mayDoEverything, type Rights } from '../lib/rights.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
+import { ALT_KEY, MOD_KEY } from '../lib/shortcut-registry.ts';
 import { LIST_PAGE_ROWS, useStableCallback } from '../lib/use-paged-list.ts';
 import type { Destination } from './routes-and-cluster.ts';
 
@@ -59,12 +61,7 @@ export interface AppSidebarProps {
   readonly filteredSessions: readonly SessionRecord[];
   readonly secretPrompts: ClientRuntimeState['pendingSecretPrompts'];
   readonly activeSessionId: string | undefined;
-  readonly renamingSessionId: string | null;
-  readonly renameText: string;
-  readonly onChangeRenameText: (text: string) => void;
-  readonly onStartRename: (sessionId: string, currentTitle: string) => void;
-  readonly onCommitRename: (sessionId: string) => Promise<void>;
-  readonly onCancelRename: () => void;
+  readonly onRename: (sessionId: string, title: string) => Promise<Renamed>;
   readonly onSelectSession: (sessionId: string) => void;
   readonly pinnedSet: ReadonlySet<string>;
   readonly archivedSet: ReadonlySet<string>;
@@ -96,21 +93,67 @@ export interface AppSidebarProps {
 interface SidebarSessionRowProps {
   readonly session: SessionRecord;
   readonly isActive: boolean;
-  readonly isRenaming: boolean;
-  readonly renameText: string;
+  /** What is typed as its new name, while that is being changed. */
+  readonly newName: string | undefined;
   readonly isPinned: boolean;
   readonly isArchived: boolean;
   /** Its agent waits for a secret. */
   readonly isSecretWanted: boolean;
-  readonly onChangeRenameText: (text: string) => void;
-  readonly onStartRename: (sessionId: string, currentTitle: string) => void;
-  readonly onCommitRename: (sessionId: string) => void;
-  readonly onCancelRename: () => void;
+  readonly onBeginName: (sessionId: string, title: string) => void;
+  readonly onTypeName: (sessionId: string, text: string) => void;
+  readonly onSaveName: (sessionId: string) => void;
+  readonly onLeaveName: (sessionId: string) => void;
+  readonly onDropName: (sessionId: string) => void;
   readonly onSelectSession: (sessionId: string) => void;
   readonly onTogglePin: (sessionId: string) => void;
   readonly onForkSession: (sessionId: string) => void;
   readonly onToggleArchive: (sessionId: string) => void;
   readonly onRequestDeleteSession: (sessionId: string) => void;
+}
+
+function NameField({ text, takesFocus, onType, onSave, onLeave, onDrop }: {
+  readonly text: string;
+  readonly takesFocus: boolean;
+  readonly onType: (text: string) => void;
+  readonly onSave: () => void;
+  readonly onLeave: () => void;
+  readonly onDrop: () => void;
+}) {
+  const field = useRef<HTMLInputElement>(null);
+  const hasFocus = useRef(takesFocus);
+  const leave = useStableCallback(onLeave);
+  useEffect(() => {
+    const { current: input } = field;
+    // The list can be put away while the field is in use. Nobody is told then that it has lost the focus.
+    return () => { if (hasFocus.current && input?.isConnected === false) leave(); };
+  }, [leave]);
+  return (
+    <input
+      ref={field}
+      autoFocus={takesFocus}
+      data-kept
+      className="gv-input"
+      style={{ flex: 1, padding: '3px 6px', fontSize: 13 }}
+      aria-label="Name of the chat"
+      value={text}
+      onChange={(e) => onType(e.target.value)}
+      onKeyDown={(e) => {
+        if (isInputMethodKey(e)) return;
+        if (e.key === 'Enter' && text.trim()) {
+          e.stopPropagation();
+          onSave();
+        } else if (e.key === 'Escape') {
+          e.stopPropagation();
+          onDrop();
+        }
+      }}
+      onFocus={() => { hasFocus.current = true; }}
+      onBlur={() => {
+        hasFocus.current = false;
+        onLeave();
+      }}
+    />
+  );
 }
 
 /** The longest two taps of a double tap are apart. */
@@ -120,15 +163,15 @@ const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionR
   const {
     session: s,
     isActive,
-    isRenaming,
-    renameText,
+    newName,
     isPinned,
     isArchived,
     isSecretWanted,
-    onChangeRenameText,
-    onStartRename,
-    onCommitRename,
-    onCancelRename,
+    onBeginName,
+    onTypeName,
+    onSaveName,
+    onLeaveName,
+    onDropName,
     onSelectSession,
     onTogglePin,
     onForkSession,
@@ -137,6 +180,8 @@ const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionR
   } = props;
   const pressedBy = useRef('');
   const tappedOpenAt = useRef(-Infinity);
+  /** A name that could not be saved comes back with its row, for example after filtering. It must not take the focus then. */
+  const isNamedHere = useRef(false);
   const openChat = (e: MouseEvent): void => {
     if (pressedBy.current === 'touch') tappedOpenAt.current = e.timeStamp;
     onSelectSession(s.id);
@@ -154,24 +199,14 @@ const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionR
       className={`gv-session-row ${isActive ? 'active' : ''}`}
       onPointerDownCapture={(e) => { pressedBy.current = e.pointerType; }}
     >
-      {isRenaming ? (
-        <input
-          autoFocus
-          className="gv-input"
-          style={{ flex: 1, padding: '3px 6px', fontSize: 13 }}
-          value={renameText}
-          onChange={(e) => onChangeRenameText(e.target.value)}
-          onKeyDown={(e) => {
-            if (isInputMethodKey(e)) return;
-            if (e.key === 'Enter' && renameText.trim()) {
-              e.stopPropagation();
-              onCommitRename(s.id);
-            } else if (e.key === 'Escape') {
-              e.stopPropagation();
-              onCancelRename();
-            }
-          }}
-          onBlur={onCancelRename}
+      {newName !== undefined ? (
+        <NameField
+          text={newName}
+          takesFocus={isNamedHere.current}
+          onType={(text) => onTypeName(s.id, text)}
+          onSave={() => onSaveName(s.id)}
+          onLeave={() => onLeaveName(s.id)}
+          onDrop={() => onDropName(s.id)}
         />
       ) : (
         <>
@@ -214,7 +249,10 @@ const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionR
               type="button"
               className="gv-icon-btn"
               title="Rename chat"
-              onClick={() => onStartRename(s.id, s.title)}
+              onClick={() => {
+                isNamedHere.current = true;
+                onBeginName(s.id, s.title);
+              }}
             >
               <Pencil size={11} />
             </button>
@@ -234,14 +272,15 @@ const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionR
 });
 
 /** The chats, the first ones at once and more when their end is scrolled to. Only a chat that changed is drawn again. */
-function SidebarSessionList(props: AppSidebarProps) {
+function SidebarSessionList(props: AppSidebarProps & { readonly newNames: NewNames }) {
   const [drawn, setDrawn] = useState(LIST_PAGE_ROWS);
-  const { filteredSessions, renamingSessionId } = props;
+  const { filteredSessions, newNames } = props;
   const actions = {
-    onChangeRenameText: useStableCallback(props.onChangeRenameText),
-    onStartRename: useStableCallback(props.onStartRename),
-    onCommitRename: useStableCallback((id: string) => void props.onCommitRename(id)),
-    onCancelRename: useStableCallback(props.onCancelRename),
+    onBeginName: useStableCallback(newNames.begin),
+    onTypeName: useStableCallback(newNames.type),
+    onSaveName: useStableCallback((id: string) => void newNames.save(id)),
+    onLeaveName: useStableCallback(newNames.leave),
+    onDropName: useStableCallback(newNames.drop),
     onSelectSession: useStableCallback(props.onSelectSession),
     onTogglePin: useStableCallback(props.onTogglePin),
     onForkSession: useStableCallback((id: string) => void props.onForkSession(id)),
@@ -255,8 +294,7 @@ function SidebarSessionList(props: AppSidebarProps) {
           key={s.id}
           session={s}
           isActive={s.id === props.activeSessionId && props.destination === 'chat'}
-          isRenaming={renamingSessionId === s.id}
-          renameText={renamingSessionId === s.id ? props.renameText : ''}
+          newName={newNames.names[s.id]?.text}
           isPinned={props.pinnedSet.has(s.id)}
           isArchived={props.archivedSet.has(s.id)}
           isSecretWanted={secretPromptIn(props.secretPrompts, s.id) !== undefined}
@@ -320,6 +358,7 @@ export function AppSidebar(props: AppSidebarProps) {
     pluginWidgets = [],
   } = props;
   const [widgetsCollapsed, setWidgetsCollapsed] = useState(false);
+  const newNames = useNewNames(props.onRename);
   // The bar at the top has no room for them on a phone.
   const fromPlugins = [
     ...(!isNarrowViewport && fitAbove(pluginLines) ? [] : pluginLines).map((line) => ({ ...line, kind: 'line' })),
@@ -348,7 +387,7 @@ export function AppSidebar(props: AppSidebarProps) {
               <button
                 type="button"
                 className="gv-icon-btn"
-                title="Collapse sidebar (Ctrl+B)"
+                title={`Collapse sidebar (${MOD_KEY}+B)`}
                 aria-label="Collapse sidebar"
                 onClick={onToggleSidebar}
               >
@@ -364,11 +403,11 @@ export function AppSidebar(props: AppSidebarProps) {
             <button
               type="button"
               className="gv-nav-item"
-              title="Search and actions (Ctrl+K)"
+              title={`Search and actions (${MOD_KEY}+K)`}
               onClick={onOpenPalette}
             >
               <span className="gv-row"><Search size={15} /> Search</span>
-              <kbd className="gv-kbd">Ctrl K</kbd>
+              <kbd className="gv-kbd">{MOD_KEY} K</kbd>
             </button>
           </div>
 
@@ -469,7 +508,7 @@ export function AppSidebar(props: AppSidebarProps) {
             </div>
           )}
 
-          <SidebarSessionList {...props} />
+          <SidebarSessionList {...props} newNames={newNames} />
 
           {fromPlugins.length > 0 && (
             <section
@@ -510,7 +549,7 @@ export function AppSidebar(props: AppSidebarProps) {
             <button
               type="button"
               className="gv-icon-btn"
-              title="Expand sidebar (Ctrl+B)"
+              title={`Expand sidebar (${MOD_KEY}+B)`}
               aria-label="Expand sidebar"
               onClick={onToggleSidebar}
             >
@@ -518,10 +557,10 @@ export function AppSidebar(props: AppSidebarProps) {
             </button>
           </div>
           <div className="gv-dest-nav">
-            <button type="button" className="gv-nav-item" title="New Chat (Alt+N)" aria-label="New Chat" onClick={onNewChat}>
+            <button type="button" className="gv-nav-item" title={`New Chat (${ALT_KEY}+N)`} aria-label="New Chat" onClick={onNewChat}>
               <Plus size={16} />
             </button>
-            <button type="button" className="gv-nav-item" title="Search (Ctrl+K)" aria-label="Search" onClick={onOpenPalette}>
+            <button type="button" className="gv-nav-item" title={`Search (${MOD_KEY}+K)`} aria-label="Search" onClick={onOpenPalette}>
               <Search size={16} />
             </button>
           </div>
@@ -592,7 +631,7 @@ export function AppSidebar(props: AppSidebarProps) {
             <button
               type="button"
               className="gv-icon-btn"
-              title="Settings (Ctrl+,)"
+              title={`Settings (${MOD_KEY}+,)`}
               aria-label="Settings"
               onClick={() => onOpenSettingsTab()}
             >

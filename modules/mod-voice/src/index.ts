@@ -11,6 +11,7 @@ import {
   whyNotSent,
   type EnteredKey,
   type GoodVibesModule,
+  type OutsideKey,
 } from '@goodvibes/contracts';
 import { diagnoseRecorderFailure } from '@goodvibes/contracts/recorder-failure';
 import { spokenLanguage } from '@goodvibes/contracts/text-language';
@@ -245,7 +246,9 @@ export class VoiceService {
       readonly hasOnlyItsOwn?: (() => boolean) | undefined;
     } = {},
     /** The server that a saved key was saved for. */
-    private readonly savedFor?: (key: string) => string | undefined,
+    private readonly savedFor?: (key: string) => Promise<string | undefined> | string | undefined,
+    /** What is known of a key that another password manager keeps, without waiting for that one. */
+    private readonly outsideKey?: (key: string) => OutsideKey | undefined,
   ) {
     this.recordings = new Recordings(kept.dir, async (part) => (await this.soundToText(part)).text, kept.onChange, kept.device, kept.hasOnlyItsOwn);
     this.extraSecrets = extraSecrets;
@@ -368,14 +371,19 @@ export class VoiceService {
   /** Why none of these keys gave anything: what is set can't be read, or nothing is set. */
   private async nothingFor(...keys: readonly [string, ...string[]]): Promise<Error> {
     for (const key of keys) {
-      if (this.env[key]?.trim() || (await this.lookupVaultDetailedAsync(key, URL_CONFIG_KEYS.has(key))).present) return new Error(cantBeRead(key));
+      if (this.env[key]?.trim() || (await this.lookupVaultDetailedAsync(key, URL_CONFIG_KEYS.has(key))).present) return this.unreadable(key);
     }
     return new Error(notEntered(keys[0]));
   }
 
+  private unreadable(key: string): Error {
+    const problem = this.outsideKey?.(key)?.problem;
+    return new Error(problem ? `${cantBeRead(key)} ${problem}` : cantBeRead(key));
+  }
+
   private async enteredAsync(key: string): Promise<EnteredKey> {
     const { present, value } = await this.lookupVaultDetailedAsync(key);
-    if (present && !value) throw new Error(cantBeRead(key));
+    if (present && !value) throw this.unreadable(key);
     return present ? { value, isSaved: true } : { value: await this.lookupEnvAsync(key), isSaved: false };
   }
 
@@ -383,8 +391,9 @@ export class VoiceService {
     const key = await this.enteredAsync('OPENAI_API_KEY');
     if (!key.value) throw await this.nothingFor('OPENAI_API_KEY');
     const address = await this.enteredAsync('OPENAI_BASE_URL');
-    if (!address.value && this.env['OPENAI_BASE_URL']?.trim()) throw new Error(cantBeRead('OPENAI_BASE_URL'));
-    const problem = whyNotSent('OPENAI_API_KEY', key, address, { env: this.env, savedFor: this.savedFor });
+    if (!address.value && this.env['OPENAI_BASE_URL']?.trim()) throw this.unreadable('OPENAI_BASE_URL');
+    const isFor = key.isSaved && address.value ? await this.savedFor?.('OPENAI_API_KEY') : undefined;
+    const problem = whyNotSent('OPENAI_API_KEY', key, address, { env: this.env, savedFor: () => isFor });
     if (problem !== undefined) throw new Error(problem);
     return { apiKey: key.value, baseUrl: address.value ?? 'https://api.openai.com/v1' };
   }
@@ -443,25 +452,30 @@ export class VoiceService {
 
   async listProvidersAsync(): Promise<VoiceProviderStatus[]> {
     this.assertNotDisposed();
+    /** The list does not wait for another password manager: its key counts as there until that one says it does not give it. */
+    const isThere = async (key: string): Promise<boolean> => {
+      const kept = this.outsideKey?.(key);
+      return kept ? kept.problem === undefined : Boolean(await this.lookupAsync(key));
+    };
     const [openai, elevenlabs, deepgram, gSpeech, gApi, azKey, azReg, whisper, piper] = await Promise.all([
-      this.lookupAsync('OPENAI_API_KEY'),
-      this.lookupAsync('ELEVENLABS_API_KEY'),
-      this.lookupAsync('DEEPGRAM_API_KEY'),
-      this.lookupAsync('GOOGLE_CLOUD_SPEECH_API_KEY'),
-      this.lookupAsync('GOOGLE_API_KEY'),
-      this.lookupAsync('AZURE_SPEECH_KEY'),
-      this.lookupAsync('AZURE_SPEECH_REGION'),
-      this.lookupAsync('GOODVIBES_WHISPER_URL'),
-      this.lookupAsync('GOODVIBES_PIPER_URL'),
+      isThere('OPENAI_API_KEY'),
+      isThere('ELEVENLABS_API_KEY'),
+      isThere('DEEPGRAM_API_KEY'),
+      isThere('GOOGLE_CLOUD_SPEECH_API_KEY'),
+      isThere('GOOGLE_API_KEY'),
+      isThere('AZURE_SPEECH_KEY'),
+      isThere('AZURE_SPEECH_REGION'),
+      isThere('GOODVIBES_WHISPER_URL'),
+      isThere('GOODVIBES_PIPER_URL'),
     ]);
     return [
-      { id: 'openai', supportsStt: true, supportsTts: true, available: Boolean(openai) },
-      { id: 'elevenlabs', supportsStt: false, supportsTts: true, available: Boolean(elevenlabs) },
-      { id: 'deepgram', supportsStt: true, supportsTts: false, available: Boolean(deepgram) },
-      { id: 'google', supportsStt: true, supportsTts: true, available: Boolean(gSpeech || gApi) },
-      { id: 'azure', supportsStt: true, supportsTts: true, available: Boolean(azKey && azReg) },
-      { id: 'local-whisper', supportsStt: true, supportsTts: false, available: Boolean(whisper) },
-      { id: 'local-piper', supportsStt: false, supportsTts: true, available: Boolean(piper) },
+      { id: 'openai', supportsStt: true, supportsTts: true, available: openai },
+      { id: 'elevenlabs', supportsStt: false, supportsTts: true, available: elevenlabs },
+      { id: 'deepgram', supportsStt: true, supportsTts: false, available: deepgram },
+      { id: 'google', supportsStt: true, supportsTts: true, available: gSpeech || gApi },
+      { id: 'azure', supportsStt: true, supportsTts: true, available: azKey && azReg },
+      { id: 'local-whisper', supportsStt: true, supportsTts: false, available: whisper },
+      { id: 'local-piper', supportsStt: false, supportsTts: true, available: piper },
     ];
   }
 

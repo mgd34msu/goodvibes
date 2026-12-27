@@ -20,6 +20,21 @@ export function ownsItsInput(call: CallOfTool): boolean {
   return call.ownsItsInput === true || /^mcp(?::|__)/i.test(call.toolName);
 }
 
+const TEXT_EDITS: ReadonlySet<string> = new Set(['edit', 'multi_edit']);
+
+const withoutTarget = (object: InputObject): InputObject =>
+  Object.fromEntries(Object.entries(object).filter(([name, value]) => name !== 'target' || typeof value !== 'string'));
+
+/** The input as far as paths can stand in it. GoodVibes' own edits name their file with `path`, and their `target` is the text they look for in it. */
+export function inputWithPaths(call: CallOfTool): InputObject | undefined {
+  const { rawInput, toolName } = call;
+  if (!rawInput || !TEXT_EDITS.has(toolName) || ownsItsInput(call) || typeof rawInput['path'] !== 'string') return rawInput;
+  const input = withoutTarget(rawInput);
+  const edits = input['edits'];
+  if (!Array.isArray(edits)) return input;
+  return { ...input, edits: edits.map((one: unknown) => (typeof one === 'object' && one !== null && !Array.isArray(one) ? withoutTarget(one as InputObject) : one)) };
+}
+
 /**
  * Goes through the objects of an input, however deep they are nested: each before what is in it, and in the order they
  * stand there. `look` names with `into` what to go on with, which can be a list too. The first thing it answers with

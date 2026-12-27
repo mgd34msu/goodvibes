@@ -1,16 +1,18 @@
 import { PLUGIN_PANEL_HTML_SANDBOX_CSP, SandboxedHtmlTooLargeError } from '@goodvibes/client-runtime/sandbox-html';
+import { PIPES_NAME_PREFIX } from '@goodvibes/contracts/pipes';
 import { pageMadeSafe } from '@goodvibes/documents/safe-pages';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
-import { requestHeld } from '@goodvibes/sandbox';
 import {
   authorizePrincipalRpc,
   isRelayedHttpRequest,
   relayStepUpVerifiedStorage,
+  whyNot,
 } from '../auth-principals.ts';
 import type { DaemonContext } from '../daemon-context.ts';
 import type { PanelPage } from '../plugin-loader.ts';
 import { styleSheetVersion } from '../rpc-plugin-admin.ts';
 import {
+  hasPreviewTunnelScope,
   previewTunnelRequiresStepUp,
   validatePreviewTunnelRequest,
 } from '../preview-tunnel.ts';
@@ -25,19 +27,13 @@ import {
 
 export { PLUGIN_PANEL_HTML_SANDBOX_CSP };
 
-export const PREVIEW_HTTP_PATH = '/api/preview/http';
-
 export interface PreviewRouteHandlers {
   readonly handlePreviewTunnelUpgrade: (
     req: Request,
     httpCtx: HttpRequestContext,
     helpers: HttpRequestHelpers,
   ) => Promise<Response | undefined>;
-  readonly handlePreviewHttpProxy: (
-    req: Request,
-    httpCtx: HttpRequestContext,
-    helpers: HttpRequestHelpers,
-  ) => Promise<Response>;
+  readonly handlePreviewPipes: (req: Request, httpCtx: HttpRequestContext, helpers: HttpRequestHelpers) => Promise<Response | undefined>;
   readonly handlePluginPanelHtml: (
     req: Request,
     httpCtx: HttpRequestContext,
@@ -46,7 +42,7 @@ export interface PreviewRouteHandlers {
 }
 
 export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRouterState): PreviewRouteHandlers {
-  const { clockNow, managedPolicy, sink, live, auth } = daemon;
+  const { clockNow, managedPolicy, sink, live, auth, previewPipes } = daemon;
 
   const handlePreviewTunnelUpgrade: PreviewRouteHandlers['handlePreviewTunnelUpgrade'] = (req, httpCtx, helpers) => {
     const { url, reqOrigin, allowedCorsOrigin, withCors, isAllowedForRequest, classifyRequestTransport, evaluateHttpRouteStepUp } = helpers;
@@ -236,118 +232,33 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
     return finishPreviewUpgrade(syncAuthRes);
   };
 
-  const handlePreviewHttpProxy: PreviewRouteHandlers['handlePreviewHttpProxy'] = async (req, httpCtx, helpers) => {
-    const { url, withCors, isAllowedForRequest, classifyRequestTransport } = helpers;
-    // Enforce opaque-origin sandboxing server-side (WITHOUT `allow-same-origin`) so proxied localhost
-    // HTML opened directly in a top-level browser tab can NEVER access daemon `gv_session` cookies, `/api/rpc`, or `/ws`.
-    const PREVIEW_HTTP_SANDBOX_CSP = 'sandbox allow-scripts allow-forms';
-    const withPreviewSandbox = (resp: Response): Response => {
-      const out = withCors(resp);
-      out.headers.set('Content-Security-Policy', PREVIEW_HTTP_SANDBOX_CSP);
-      out.headers.set('X-Content-Type-Options', 'nosniff');
-      return out;
+  const handlePreviewPipes: PreviewRouteHandlers['handlePreviewPipes'] = async (req, httpCtx, { url, withCors, isAllowedForRequest, classifyRequestTransport }) => {
+    if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
+      const name = req.headers.get('sec-websocket-protocol')?.split(',').map((one) => one.trim()).find((one) => one.startsWith(PIPES_NAME_PREFIX));
+      const previewSocket = previewPipes.socketOf(name?.slice(PIPES_NAME_PREFIX.length) ?? '');
+      if (!name || !previewSocket) return withCors(new Response('Unauthorized', { status: 401 }));
+      const isUpgraded = httpCtx.upgradeWs?.(req, { headers: { 'Sec-WebSocket-Protocol': name }, data: { previewSocket } });
+      return isUpgraded ? undefined : withCors(new Response('WebSocket upgrade not supported on this transport', { status: 400 }));
+    }
+    const authRes = await auth.resolveRequestAuthAsync(req);
+    if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
+    if (!isAllowedForRequest(authRes.viaCookie, req.method === 'GET')) {
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+    }
+    const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+    if (badRelayCode) return withCors(badRelayCode);
+    if (!hasPreviewTunnelScope(authRes.principal)) return withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: whyNot(authRes.principal) }, { status: 403 }));
+    const login = {
+      ...authRes,
+      relayCode: req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined,
+      isRelayed: isRelayedHttpRequest(req.headers, classifyRequestTransport(authRes)),
     };
-    const syncAuthRes = auth.resolveRequestAuth(req);
-    const needsAsyncCfAuth = !syncAuthRes && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
-    const authRes = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : syncAuthRes;
-    if (!authRes) return withPreviewSandbox(new Response('Unauthorized', { status: 401 }));
-    if (!isAllowedForRequest(authRes.viaCookie, true)) {
-      return withPreviewSandbox(new Response('Forbidden Origin', { status: 403 }));
-    }
-    const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
-    if (badRelayCode) return withPreviewSandbox(badRelayCode);
-    const reqTransport = classifyRequestTransport(authRes);
-    const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
-    const validation = validatePreviewTunnelRequest({
-      principal: authRes.principal,
-      rawPort: url.searchParams.get('port'),
-      rawHost: url.searchParams.get('host'),
-      servedPort: httpCtx.boundPort,
-      managedPolicy,
-      isRelayed: reqIsRelayed,
-    });
-    if (!validation.ok) {
-      return withPreviewSandbox(
-        Response.json(
-          { ok: false, code: validation.code, message: validation.message },
-          { status: validation.status },
-        ),
-      );
-    }
-    const rawPath = url.searchParams.get('path') ?? '/';
-    const trimmedPath = rawPath.trim() || '/';
-    if (
-      !trimmedPath.startsWith('/')
-      || trimmedPath.startsWith('//')
-      || /[\r\n\0]/.test(trimmedPath)
-    ) {
-      return withPreviewSandbox(
-        Response.json(
-          { ok: false, code: 'INVALID_PREVIEW_PATH', message: 'Preview path must start with "/" and cannot be scheme-relative' },
-          { status: 400 },
-        ),
-      );
-    }
-    const targetHost = validation.target.host.includes(':')
-      ? `[${validation.target.host}]`
-      : validation.target.host;
-    const targetUrl = new URL(`http://${targetHost}:${validation.target.port}${trimmedPath}`);
-    try {
-      // A dev server that builds first may be silent for minutes. The connection breaks when it ends, and the signal
-      // when the page is closed.
-      const upstream = await requestHeld(targetUrl, { headers: { accept: req.headers.get('accept') ?? '*/*' }, signal: req.signal });
-      if (req.signal.aborted || live.daemonStopped || sink.isClosed()) {
-        void upstream.body?.cancel().catch(() => {});
-        return withPreviewSandbox(new Response(req.signal.aborted ? 'Client Closed Request' : 'Service Unavailable', { status: req.signal.aborted ? 499 : 503 }));
-      }
-      const outHeaders = new Headers({
-        'content-security-policy': PREVIEW_HTTP_SANDBOX_CSP,
-        'x-content-type-options': 'nosniff',
-        'referrer-policy': 'no-referrer',
-        'x-frame-options': 'SAMEORIGIN',
-      });
-      for (const h of ['content-type', 'cache-control', 'etag', 'last-modified', 'content-language'] as const) {
-        const v = upstream.headers.get(h);
-        if (v) outHeaders.set(h, v);
-      }
-      // Preserve relative or same-loopback-port redirect Location only (never bounce clients to external origins)
-      const loc = upstream.headers.get('location');
-      if (loc && upstream.status >= 300 && upstream.status < 400) {
-        if (loc.startsWith('/') && !loc.startsWith('//')) {
-          const rewritten = `/api/preview/http?port=${validation.target.port}&host=${encodeURIComponent(validation.target.host)}&path=${encodeURIComponent(loc)}`;
-          outHeaders.set('location', rewritten);
-        } else {
-          try {
-            const parsedLoc = new URL(loc);
-            const locHost = parsedLoc.hostname.replace(/^\[|\]$/g, '');
-            const locPort = parsedLoc.port || (parsedLoc.protocol === 'https:' ? '443' : '80');
-            if (
-              parsedLoc.protocol === 'http:'
-              && (locHost === '127.0.0.1' || locHost === '::1' || locHost === 'localhost')
-              && Number.parseInt(locPort, 10) === validation.target.port
-            ) {
-              const nextPath = `${parsedLoc.pathname || '/'}${parsedLoc.search}`;
-              const rewritten = `/api/preview/http?port=${validation.target.port}&host=${encodeURIComponent(validation.target.host)}&path=${encodeURIComponent(nextPath)}`;
-              outHeaders.set('location', rewritten);
-            }
-          } catch {
-            // Ignore unparseable redirect location
-          }
-        }
-      }
-      return withPreviewSandbox(new Response(upstream.body, { status: upstream.status, headers: outHeaders }));
-    } catch (err) {
-      if (req.signal.aborted) {
-        return withPreviewSandbox(new Response('Client Closed Request', { status: 499 }));
-      }
-      const place = `${targetHost}:${validation.target.port}`;
-      const isRefused = err instanceof Error && 'code' in err && err.code === 'ECONNREFUSED';
-      const why = err instanceof Error ? err.message : String(err);
-      const message = isRefused ? `Nothing answers at ${place}. Is the dev server running?` : `No page came from the dev server. ${why}`;
-      // A browser that opens the page itself shows the answer as it is.
-      if (req.headers.get('accept')?.includes('text/html')) return withPreviewSandbox(new Response(message, { status: 502 }));
-      return withPreviewSandbox(Response.json({ ok: false, code: 'PREVIEW_UPSTREAM_ERROR', message }, { status: 502 }));
-    }
+    const id = url.searchParams.get('line');
+    if (id === null && req.method === 'POST') return withCors(Response.json({ ok: true, name: previewPipes.nameFor(login) }, { headers: { 'cache-control': 'no-store' } }));
+    if (id === null) return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'It isn’t said which line this is for.' }, { status: 400 }));
+    if (req.method === 'GET') return withCors(previewPipes.begin(id, login, req.signal));
+    if (req.method === 'POST') return withCors(await previewPipes.hear(id, login, req));
+    return withCors(new Response('Method Not Allowed', { status: 405, headers: { allow: 'GET, POST, OPTIONS' } }));
   };
 
   const handlePluginPanelHtml: PreviewRouteHandlers['handlePluginPanelHtml'] = async (req, _httpCtx, helpers) => {
@@ -490,7 +401,7 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
 
   return {
     handlePreviewTunnelUpgrade,
-    handlePreviewHttpProxy,
+    handlePreviewPipes,
     handlePluginPanelHtml,
   };
 }

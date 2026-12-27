@@ -27,6 +27,8 @@ def _gv_boot():
     import traceback
     import warnings
 
+    # A script can put something else in its place.
+    now = time.monotonic
     ctrl_out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8", errors="backslashreplace")
     ctrl_in = os.fdopen(os.dup(0), "r", encoding="utf-8")
     printed_fd = os.dup(2)
@@ -143,7 +145,7 @@ def _gv_boot():
         return repr(val)
 
     def _make_tool_bridge(t_prefix, c_in, c_out, to_json):
-        state = {"next_id": 1, "calls": 0, "max_calls": 64}
+        state = {"next_id": 1, "calls": 0, "max_calls": 64, "waiting": 0, "ran": 0, "since": now()}
 
         def _call_tool(name, args=None):
             if not isinstance(name, str) or not name.strip():
@@ -157,29 +159,38 @@ def _gv_boot():
                 raise RuntimeError(f"Python PTC tool call limit ({state['max_calls']}) exceeded")
             call_id = state["next_id"]
             state["next_id"] += 1
-            c_out.write(t_prefix + json.dumps({
-                "jsonrpc": "2.0",
-                "id": call_id,
-                "method": "tool.call",
-                "params": {"name": name, "args": to_json(args)},
-            }, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\\n")
-            c_out.flush()
-            while True:
-                line = c_in.readline()
-                if not line:
-                    raise RuntimeError("Host closed Python PTC channel during tool call")
-                line = line.strip()
-                if not line:
-                    continue
-                if line.startswith(legacy_prefix):
-                    line = line[len(legacy_prefix):]
-                msg = json.loads(line)
-                if msg.get("id") == call_id:
-                    if "error" in msg and msg["error"] is not None:
-                        err_obj = msg["error"]
-                        err_msg = err_obj.get("message", "Tool call failed") if isinstance(err_obj, dict) else str(err_obj)
-                        raise RuntimeError(err_msg)
-                    return msg.get("result")
+            args = to_json(args)
+            # The time of the script itself, without what its tools take. The host can't tell the two apart when it is busy.
+            if state["waiting"] == 0:
+                state["ran"] += now() - state["since"]
+            state["waiting"] += 1
+            try:
+                c_out.write(t_prefix + json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": call_id,
+                    "method": "tool.call",
+                    "params": {"name": name, "args": args, "ranMs": round(state["ran"] * 1000)},
+                }, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\\n")
+                c_out.flush()
+                while True:
+                    line = c_in.readline()
+                    if not line:
+                        raise RuntimeError("Host closed Python PTC channel during tool call")
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if line.startswith(legacy_prefix):
+                        line = line[len(legacy_prefix):]
+                    msg = json.loads(line)
+                    if msg.get("id") == call_id:
+                        if "error" in msg and msg["error"] is not None:
+                            err_obj = msg["error"]
+                            err_msg = err_obj.get("message", "Tool call failed") if isinstance(err_obj, dict) else str(err_obj)
+                            raise RuntimeError(err_msg)
+                        return msg.get("result")
+            finally:
+                state["waiting"] -= 1
+                state["since"] = now()
 
         class _ToolsProxy:
             def __getattr__(self, tool_name):
@@ -247,7 +258,7 @@ def _gv_boot():
         max_calls = params.get("maxToolCalls")
         if isinstance(max_calls, int) and max_calls > 0:
             tool_state["max_calls"] = max_calls
-        tool_state["calls"] = 0
+        tool_state.update(calls=0, ran=0, since=now())
         if isinstance(bindings, dict):
             for k, v in bindings.items():
                 if isinstance(k, str) and not (k.startswith("__") and k.endswith("__")) and k not in ("call_tool", "tools"):

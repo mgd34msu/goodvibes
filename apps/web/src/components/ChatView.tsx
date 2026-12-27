@@ -1,4 +1,4 @@
-import { Fragment, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
+import { Fragment, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type ReactNode } from 'react';
 import {
   ArrowUp,
   Camera,
@@ -36,6 +36,8 @@ import {
   type ClientRuntimeState,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
+import { waitsWhilePaused } from '@goodvibes/client-runtime/agents-at-work';
+import { failedAtTheEnd } from '@goodvibes/client-runtime/turn-failure';
 import {
   acpSelection,
   beforeQuestions,
@@ -76,6 +78,7 @@ import {
   useDriverState,
   useElsewhereLine,
   useHasCursor,
+  useIsSessionCurrent,
   useIsSessionLoaded,
   useIsStopping,
   useOlderMessageCount,
@@ -102,7 +105,7 @@ import { intoView, keepFocus } from '../lib/list-over-box.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { keepNoticesAbove } from '../lib/notice-place.ts';
 import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
-import { missingTurns, ownTurnPlaces, shownText } from '../lib/own-turns.ts';
+import { missingTurns, ownTurnPlaces, searchFor } from '../lib/own-turns.ts';
 import { placeBefore, useHoldPage, useKeptPlace } from '../lib/page-place.ts';
 import {
   builtinSlashSuggestions,
@@ -114,7 +117,9 @@ import { mayDoEverything } from '../lib/rights.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { blobAsBase64, isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import { saveFile } from '../lib/save-file.ts';
+import { MOD_KEY } from '../lib/shortcut-registry.ts';
 import { isPasskeyMissing, isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { isTouchEnter, useTouch } from '../lib/touch-keyboard.ts';
 import {
   loadPersistedTurnFailures,
   prepareFailedAssistantDisplay,
@@ -142,15 +147,19 @@ import {
 import { MessageRow } from './MessageRow.tsx';
 import { MessagesOnTheWay } from './MessagesOnTheWay.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
-import { MissingTurnRow, OwnTurnRow } from './OwnTurnRow.tsx';
+import { FromHere, MissingTurnRow, OwnTurnRow } from './OwnTurnRow.tsx';
 import type { SettingsSection } from './SettingsModal.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
+import type { OpenedChat, SentAgain } from './ReadOut.tsx';
 import { ReplyNotes } from './ReplyNotes.tsx';
 import { Spark } from './Spark.tsx';
 import { TurnFailureRow } from './TurnFailureRow.tsx';
 import { WakeBanner, WakeChip } from './WakeIndicator.tsx';
 import { useChatVoice } from './useChatVoice.ts';
 
+const ReadOut = lazy(() =>
+  import('./ReadOut.tsx').then((m) => ({ default: m.ReadOut })),
+);
 const BranchCompareDrawer = lazy(() =>
   import('./BranchCompareDrawer.tsx').then((m) => ({ default: m.BranchCompareDrawer })),
 );
@@ -185,6 +194,12 @@ const COST_NOTES: Readonly<Record<NonNullable<Cost['costIs']>, string>> = {
 };
 
 const PASSKEY_WANTED = 'Your confirmation with the passkey is still needed. Send the message again.';
+
+/** A message that was sent in the place of an earlier one. `session` is the copy of the chat it went to, when it went to one. */
+interface Resent {
+  readonly messageId?: string | undefined;
+  readonly session?: SessionRecord | undefined;
+}
 
 function StopButton({ isStopping: isBeingStopped, title, onStop }: {
   readonly isStopping: boolean;
@@ -268,11 +283,13 @@ export function ChatView(props: {
   const storeHasCursor = useHasCursor(effectiveStore);
   const storeMessages = useSessionMessages(effectiveStore, activeSessionId);
   const isLoaded = useIsSessionLoaded(effectiveStore, activeSessionId);
+  const isCurrent = useIsSessionCurrent(effectiveStore, activeSessionId);
   const isFirstConnecting = useClientStore(effectiveStore, (known) =>
     known.cursor === 0 && known.connection !== 'connected' && !(known.connection === 'disconnected' && known.lastError));
   const storeOlderCount = useOlderMessageCount(effectiveStore, activeSessionId);
   const storeNotes = useSessionNotes(effectiveStore, activeSessionId);
   const storeQueued = useSessionQueued(effectiveStore, activeSessionId);
+  const storeIsPaused = useClientStore(effectiveStore, (known) => activeSessionId !== undefined && waitsWhilePaused(known, activeSessionId));
   const storeLastUsage = useSessionLastUsage(effectiveStore, activeSessionId);
   const storeThinkingByMessage = useThinkingByMessage(effectiveStore);
   const storeSuggestion = useSuggestedNextMessage(effectiveStore, activeSessionId);
@@ -287,6 +304,8 @@ export function ChatView(props: {
   const connection = stateProp ? stateProp.connection : storeConnection;
   const rights = stateProp ? stateProp.rights : storeRights;
   const hasEverything = mayDoEverything(rights);
+  const isTouch = useTouch();
+  const withKey = (text: string, key: string): string => (isTouch ? text : `${text} (${key})`);
   const sessions = stateProp ? stateProp.sessions : storeSessions;
   const autonomyLevel = stateProp ? stateProp.autonomyLevel : storeAutonomyLevel;
   const defaultDriver = stateProp ? stateProp.defaultDriver : storeDrivers.defaultDriver;
@@ -309,6 +328,7 @@ export function ChatView(props: {
   const queued = stateProp
     ? (activeSessionId ? (stateProp.queuedBySession[activeSessionId] ?? []) : [])
     : storeQueued;
+  const isPaused = stateProp ? activeSessionId !== undefined && waitsWhilePaused(stateProp, activeSessionId) : storeIsPaused;
   const lastUsage = stateProp
     ? (activeSessionId ? stateProp.lastUsageBySession[activeSessionId] : undefined)
     : storeLastUsage;
@@ -408,8 +428,8 @@ export function ChatView(props: {
 
   const [slashIndex, setSlashIndex] = useState(0);
   const mentionKeys = useRef<ListKeys | null>(null);
-  /** The text at which the person closed the list of files. */
-  const [closedMentionAt, setClosedMentionAt] = useState<string>();
+  /** The text at which the person closed the list above the box. */
+  const [closedListAt, setClosedListAt] = useState<string>();
 
   // In-chat search (Ctrl+F)
   const [searchOpen, setSearchOpen] = useState(false);
@@ -424,6 +444,17 @@ export function ChatView(props: {
   const [retryingTurn, setRetryingTurn] = useState(false);
   const branchActionInFlightRef = useRef(false);
   const branchActionGenRef = useRef(0);
+  const sentAgainRef = useRef<SentAgain | undefined>(undefined);
+  /** Kept here because the part that reads out may be there later than the first reply. */
+  const openedRef = useRef<OpenedChat | undefined>(undefined);
+  if (openedRef.current?.chatId !== activeSessionId) {
+    openedRef.current = activeSessionId !== undefined && (isFresh || isCurrent) ? {
+      chatId: activeSessionId,
+      switchedAt: effectiveStore.getSnapshot().switchedAtCursorBySession?.[activeSessionId],
+      messages: isFresh ? [] : storeMessages,
+      notes: isFresh ? [] : storeNotes,
+    } : undefined;
+  }
   const [branchActionBusy, setBranchActionBusy] = useState(false);
   const inFlightApprovalIdsRef = useRef<Set<string>>(new Set());
   const unmountedRef = useRef(false);
@@ -652,14 +683,9 @@ export function ChatView(props: {
   );
 
   // In-chat search matches + O(1) lookup Set
-  const searchMatches = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!searchOpen || !q) return [];
-    return messages
-      .filter((m) => typeof m.content === 'string' && shownText(m).toLowerCase().includes(q))
-      .map((m) => m.id);
-  }, [messages, searchOpen, searchQuery]);
-
+  const searchedWords = searchOpen ? searchQuery.trim().toLowerCase() : '';
+  const search = useMemo(() => searchFor(searchedWords), [searchedWords]);
+  const searchMatches = useMemo(() => search(messages), [search, messages]);
   const searchMatchSet = useMemo(() => new Set(searchMatches), [searchMatches]);
   useKeptMatch(searchQuery, searchMatches, (by) => setSearchCursor((c) => c + by));
 
@@ -907,7 +933,7 @@ export function ChatView(props: {
     const lower = trimmed.toLowerCase();
     return allSlashSuggestions.filter((s) => s.command.toLowerCase().startsWith(lower));
   }, [allSlashSuggestions, composer]);
-  const arePluginCommandsMissing = pluginCommands?.waits !== undefined && /^\s*\/\S*$/.test(composer);
+  const arePluginCommandsMissing = pluginCommands?.waits !== undefined && /^\s*\/\S*$/.test(composer) && closedListAt !== composer;
 
   useEffect(() => {
     setSlashIndex(0);
@@ -958,6 +984,9 @@ export function ChatView(props: {
 
   const handleSend = async (steer = false): Promise<void> => {
     if (!client) return;
+    // What is sent shows at the end of the chat. A command only opens something.
+    const isCommand = !steer && composer.trimStart().startsWith('/');
+    if (!isCommand && (composer.trim() !== '' || attachments.length > 0)) scroll.toEnd();
     // Taken before the session is made, so that a second Enter makes no second one.
     let next = draft.startSending({ client, isSteer: steer && isTurnActive, mayBeCommand: !steer });
     /** Where it goes, and all that is sent off meanwhile. */
@@ -1012,9 +1041,10 @@ export function ChatView(props: {
           ? await reqClient.call<ProgramCommands>('session.commands', { sessionId: writtenIn }).catch(() => undefined)
           : undefined;
         if (!own?.program) {
-          failure = `There is no command "${raw.split(/\s+/)[0]}". Ctrl+K finds every action.`;
+          failure = `There is no command "${raw.split(/\s+/)[0]}". ${isTouch ? 'Search' : `${MOD_KEY}+K`} finds every action.`;
           return sid;
         }
+        if (isHere()) scroll.toEnd();
       }
       if (latestRef.current.connection !== 'connected' && isHere()) onNotify('No connection. Your message goes out once it is back.', 'info');
       if (!sid) {
@@ -1157,13 +1187,11 @@ export function ChatView(props: {
   };
 
   /**
-   * Sends a message in the place of an earlier one, whose files go along. The service does all of it in one call. So whatever
-   * ends meanwhile, the page or the connection, the message is not lost between two.
+   * Sends an earlier message again, or another text in its place, and its files along. The service does all of it in one call. So
+   * whatever ends meanwhile, the page or the connection, the message is not lost between two.
    */
-  const resend = (
-    { id: messageId, content }: Pick<MessageRecord, 'id' | 'content'>, inCopy: boolean, idempotencyKey = newIdempotencyKey(),
-  ): Promise<{ readonly session?: SessionRecord }> =>
-    callWithStepUp<{ readonly session?: SessionRecord }>('turn.resend', { sessionId: activeSessionId, messageId, content, inCopy }, { idempotencyKey })
+  const resend = (messageId: string, inCopy: boolean, content?: string, idempotencyKey = newIdempotencyKey()): Promise<Resent> =>
+    callWithStepUp<Resent>('turn.resend', { sessionId: activeSessionId, messageId, ...(content === undefined ? {} : { content }), inCopy }, { idempotencyKey })
       .catch((err: unknown) => {
         throw isRpcNotFound(err) ? new Error('GoodVibes on that computer is too old to send a message again. Update it there first.') : err;
       });
@@ -1183,16 +1211,15 @@ export function ChatView(props: {
     branchActionInFlightRef.current = true;
     setBranchActionBusy(true);
     try {
-      const { session: branch } = await resend(
-        sent ? { id: message.id, content: withOtherText(message.content, sent.text.trim()) } : message,
-        true,
-        sent?.key,
-      );
+      const { session: branch, messageId } = await resend(message.id, true, sent && withOtherText(message.content, sent.text.trim()), sent?.key);
       isSent = true;
       if (sent) endEdited(message.id, sent.text);
       if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
       // Another chat that was opened meanwhile stays open
-      if (branch && activeSessionIdRef.current === reqSessionId) onSelectSession(branch.id, { freshlyCreated: true });
+      if (branch && activeSessionIdRef.current === reqSessionId) {
+        sentAgainRef.current = { chatId: branch.id, messageId };
+        onSelectSession(branch.id, { freshlyCreated: true });
+      }
       onNotify('Sent in a branch of its own. The chat before it is kept.', 'success');
     } catch (err) {
       if (
@@ -1251,7 +1278,7 @@ export function ChatView(props: {
       const prompt = known?.findLast((m) => m.role === 'user');
       // The user did not write what stands for a turn the program began by itself.
       if (!prompt || prompt.ownTurn || !isStillActiveSession()) return;
-      await resend(prompt, false);
+      await resend(prompt.id, false);
       if (isStillActiveSession()) {
         onNotify('Trying it again…', 'info');
       } else if (!unmountedRef.current && isSameHost()) {
@@ -1497,7 +1524,6 @@ export function ChatView(props: {
       <section
         ref={scroll.boxRef}
         className="gv-chat-scroll"
-        aria-live="polite"
         onScroll={() => {
           scroll.onScroll();
           history.loadNearTop();
@@ -1513,19 +1539,18 @@ export function ChatView(props: {
             </div>
           ) : <div className="gv-lazy-fallback">Loading Chat…</div>
         ) : (() => {
-          const compactionBoundaryIdx = messages.findIndex(
-            (m) => m.role === 'system' && /compaction|compacted|summary/i.test(m.content),
-          );
-          const compactionHandoff = compactionBoundaryIdx >= 0 ? messages[compactionBoundaryIdx]?.content : undefined;
-          const compactionCard = (
+          /** Stands in the place of the summary, and at the beginning when the chat shows none. */
+          const compactionCard = (summary?: MessageRecord): ReactNode => (
             <CompactionRestoreCard
-              key="compaction-restore-inline"
               client={client}
               sessionId={activeSessionId}
               isConnected={connection === 'connected'}
               messageCount={messages.length}
               disabled={isTurnActive}
-              handoffText={compactionHandoff}
+              handoffText={summary?.content}
+              actions={summary && (
+                <FromHere message={summary} isBusy={branchActionBusy} onForkAt={handleForkAtStable} onRequestRewind={handleRequestRewindMsg} />
+              )}
               onRestored={() => {
                 if (activeSessionId && client) {
                   void client.loadSessionDetail(activeSessionId).catch(() => {});
@@ -1538,7 +1563,7 @@ export function ChatView(props: {
           if (isNewChat) {
             return (
               <>
-                {compactionCard}
+                {compactionCard()}
                 <div className="gv-empty-hero">
                   <div className="gv-greeting-row">
                     <span className="gv-hero-gem"><Spark size={26} /></span>
@@ -1559,7 +1584,7 @@ export function ChatView(props: {
           const liveFailure = activeSessionId && !isTrailingCompletedAssistant && !isActiveSessionMissing
             ? lastFailureBySession[activeSessionId]
             : undefined;
-          const failedTrailing = trailingMsg?.deliveryState === 'failed' ? trailingMsg : undefined;
+          const failedTrailing = trailingMsg?.deliveryState === 'failed' ? trailingMsg : failedAtTheEnd(messages);
           const failedTrailingThinking = failedTrailing
             ? (thinkingByMessage[failedTrailing.id] ?? failedTrailing.thinking)
             : undefined;
@@ -1593,7 +1618,7 @@ export function ChatView(props: {
               {olderCount === 0 && replyNotes.has(undefined) && (
                 <div className="gv-message-wrap"><ReplyNotes notes={replyNotes.get(undefined)} /></div>
               )}
-              {compactionBoundaryIdx < start && compactionCard}
+              {!messages.some((m) => m.isSummary) && compactionCard()}
               {topSpacerPx > 0 && (
                 <div
                   className="gv-virtual-spacer"
@@ -1614,10 +1639,23 @@ export function ChatView(props: {
                     </Fragment>
                   );
                 }
-                const compactionHere = idx === compactionBoundaryIdx ? compactionCard : undefined;
-                const trailingCard = missingText === undefined
-                  ? compactionHere
-                  : <>{compactionHere}<MissingTurnRow text={missingText} /></>;
+                const trailingCard = missingText === undefined ? undefined : <MissingTurnRow text={missingText} />;
+                if (m.isSummary) {
+                  return (
+                    <div key={m.id} className="gv-message-wrap" data-message-index={idx}>
+                      <article
+                        ref={(el) => handleRegisterMsgRef(m.id, el)}
+                        aria-posinset={idx + 1}
+                        aria-setsize={messages.length}
+                        className={`gv-message ${searchMatchSet.has(m.id) ? 'search-match' : ''}`}
+                      >
+                        {compactionCard(m)}
+                      </article>
+                      <ReplyNotes notes={notes} />
+                      {trailingCard}
+                    </div>
+                  );
+                }
                 if (m.ownTurn) {
                   return (
                     <OwnTurnRow
@@ -1674,7 +1712,7 @@ export function ChatView(props: {
                     turnInjection={turnInjection}
                     notes={notes}
                     client={client}
-                    trailingCompactionCard={trailingCard}
+                    trailingCard={trailingCard}
                     onRegisterRef={handleRegisterMsgRef}
                     onToggleThinking={handleToggleThinking}
                     onToggleTool={handleToggleTool}
@@ -1710,7 +1748,7 @@ export function ChatView(props: {
           const liveFailure = activeSessionId && !isTrailingCompletedAssistant && !isActiveSessionMissing
             ? lastFailureBySession[activeSessionId]
             : undefined;
-          const failedTrailing = trailingMsg?.deliveryState === 'failed' ? trailingMsg : undefined;
+          const failedTrailing = trailingMsg?.deliveryState === 'failed' ? trailingMsg : failedAtTheEnd(messages);
           const failedTrailingThinking = failedTrailing
             ? (thinkingByMessage[failedTrailing.id] ?? failedTrailing.thinking)
             : undefined;
@@ -1736,6 +1774,9 @@ export function ChatView(props: {
         })()}
       </div>
       </section>
+      <Suspense fallback={null}>
+        <ReadOut store={effectiveStore} chatId={activeSessionId} isCurrent={isFresh || isCurrent} openedRef={openedRef} sentAgainRef={sentAgainRef} />
+      </Suspense>
 
       {programTrouble && (
         <div className="gv-banner-warn" style={{ margin: '0 14px 8px' }} role="status">
@@ -1892,7 +1933,11 @@ export function ChatView(props: {
         <section className="gv-queued-tray" aria-label="Messages waiting to be sent">
           <div className="gv-row-between">
             <strong>Waiting to Be Sent ({queued.length}), in this order</strong>
-            <span className="gv-muted" style={{ fontSize: 12 }}>Ctrl+Enter sends a message into the running reply instead</span>
+            <span className="gv-muted" style={{ fontSize: 12 }}>
+              {isPaused
+                ? 'This chat is paused until you resume it in Fleet.'
+                : `${isTouch ? 'Send Now' : `${MOD_KEY}+Enter`} sends a message into the running reply instead`}
+            </span>
           </div>
           {queued.map((item, idx) => {
             const changed = edited[item.id]?.text;
@@ -1919,11 +1964,12 @@ export function ChatView(props: {
                       className="gv-input"
                       style={{ flex: 1 }}
                       aria-label={`Queued message ${idx + 1}`}
+                      enterKeyHint="enter"
                       rows={Math.min(changed.split('\n').length, 6)}
                       value={changed}
                       onChange={(e) => setEdited(item.id, { text: e.target.value, isQueued: true, createdAt: item.createdAt })}
                       onKeyDown={(e) => {
-                        if (isInputMethodKey(e)) return;
+                        if (isInputMethodKey(e) || isTouchEnter(e)) return;
                         if (e.key === 'Enter' && !e.shiftKey) {
                           e.preventDefault();
                           void saveQueuedEdit();
@@ -1945,7 +1991,12 @@ export function ChatView(props: {
                   </div>
                 ) : (
                   <>
-                    <span><strong>#{idx + 1}</strong> {shownMessage(item)}</span>
+                    <span>
+                      <strong>#{idx + 1}</strong> {shownMessage(item)}
+                      {item.attachments?.map(({ id, name }) => (
+                        <Fragment key={id}>{' '}<span className="gv-pill"><Paperclip size={11} /> {name}</span></Fragment>
+                      ))}
+                    </span>
                     <div className="gv-row">
                       {!item.ownTurn && <button
                         type="button"
@@ -2037,7 +2088,7 @@ export function ChatView(props: {
             </div>
           )}
 
-          {mention.begun !== undefined && client && connection === 'connected' && slashMatches.length === 0 && closedMentionAt !== composer && (
+          {mention.begun !== undefined && client && connection === 'connected' && slashMatches.length === 0 && closedListAt !== composer && (
             <Suspense fallback={null}>
               <FileMentionList client={client} folder={activeCwd || '.'} begun={mention.begun} keys={mentionKeys} onPick={mention.insert} onSend={() => void handleSend()} />
             </Suspense>
@@ -2079,9 +2130,10 @@ export function ChatView(props: {
             ref={mention.box}
             data-kept
             className={offeredText !== undefined ? 'gv-suggested' : undefined}
+            enterKeyHint="enter"
             placeholder={
               isTurnActive
-                ? 'Enter sends it after this reply, Ctrl+Enter into it'
+                ? isTouch ? 'The arrow sends it after this reply, Send Now into it' : `Enter sends it after this reply, ${MOD_KEY}+Enter into it`
                 : isNewChat
                   ? 'Ask GoodVibes anything'
                   : offeredText ?? 'Reply to GoodVibes'
@@ -2091,6 +2143,8 @@ export function ChatView(props: {
             onChange={(e) => setComposer(e.target.value)}
             onKeyDown={(e) => {
               if (isInputMethodKey(e)) return;
+              // A command is its whole message, so there Enter takes the marked one. A file is chosen with a tap.
+              if (isTouchEnter(e) && slashMatches.length === 0) return;
               if (offeredText !== undefined && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
                 if (e.key === 'Tab' || e.key === 'ArrowRight') {
                   e.preventDefault();
@@ -2104,16 +2158,18 @@ export function ChatView(props: {
                   return;
                 }
               }
-              if (e.key === 'Escape' && slashMatches.length > 0) {
+              if (e.key === 'Escape' && (slashMatches.length > 0 || arePluginCommandsMissing)) {
                 e.preventDefault();
                 e.stopPropagation();
-                setComposer((c) => (c.startsWith('/') ? '' : c));
+                // With no command that begins like this it can be the path of a file, so the text stays.
+                if (slashMatches.length === 0) setClosedListAt(composer);
+                else setComposer((c) => (c.trimStart().startsWith('/') ? '' : c));
                 return;
               }
               if (!e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && mentionKeys.current?.(e.key)) {
                 e.preventDefault();
                 e.stopPropagation();
-                if (e.key === 'Escape') setClosedMentionAt(composer);
+                if (e.key === 'Escape') setClosedListAt(composer);
                 return;
               }
               if (slashMatches.length > 0) {
@@ -2229,7 +2285,7 @@ export function ChatView(props: {
                 <button
                   type="button"
                   className="gv-icon-btn"
-                  title="Search in this chat (Ctrl+F)"
+                  title={withKey('Search in this chat', `${MOD_KEY}+F`)}
                   aria-label="Search in this chat"
                   onClick={() => setSearchOpen((v) => !v)}
                 >
@@ -2349,19 +2405,19 @@ export function ChatView(props: {
                       className="gv-btn"
                       style={{ padding: '4px 9px', fontSize: 12 }}
                       disabled={!composer.trim() && attachments.length === 0}
-                      title="Send it into the running reply (Ctrl+Enter)"
+                      title={withKey('Send it into the running reply', `${MOD_KEY}+Enter`)}
                       onClick={() => void handleSend(true)}
                     >
                       <Zap size={13} /> Send Now
                     </button>
-                    <StopButton isStopping={isBeingStopped} title="Stop the reply (Esc)" onStop={stopSession} />
+                    <StopButton isStopping={isBeingStopped} title={withKey('Stop the reply', 'Esc')} onStop={stopSession} />
                   </>
                 )}
                 <button
                   type="button"
                   className="gv-send-circle"
                   aria-label={isTurnActive ? 'Send after this reply' : 'Send message'}
-                  title={isTurnActive ? 'Send it after this reply (Enter)' : 'Send message (Enter)'}
+                  title={withKey(isTurnActive ? 'Send it after this reply' : 'Send message', 'Enter')}
                   disabled={!composer.trim() && attachments.length === 0}
                   onClick={() => void handleSend(false)}
                 >

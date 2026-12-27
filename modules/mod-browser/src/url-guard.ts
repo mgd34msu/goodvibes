@@ -981,62 +981,6 @@ export interface BrowserFailureRemediationResult {
   readonly reason: string;
 }
 
-function stripTagBlocksLinear(html: string, tag: 'script' | 'style'): string {
-  const lower = html.toLowerCase();
-  const openNeedle = `<${tag}`;
-  const closeNeedle = `</${tag}>`;
-  let out = '';
-  let pos = 0;
-  while (pos < html.length) {
-    const start = lower.indexOf(openNeedle, pos);
-    if (start === -1) {
-      out += html.slice(pos);
-      break;
-    }
-    out += html.slice(pos, start);
-    const end = lower.indexOf(closeNeedle, start + openNeedle.length);
-    if (end === -1) break;
-    pos = end + closeNeedle.length;
-  }
-  return out;
-}
-
-/** Longer than this, what follows a "<" is text and not a tag. */
-const LONGEST_TAG = 2_000;
-
-/** Puts a space in place of each tag. Goes over the text once, whatever is in it. */
-function stripTagsLinear(html: string): string {
-  const parts: string[] = [];
-  let kept = 0;
-  let end = -1;
-  for (let start = html.indexOf('<'); start !== -1; start = html.indexOf('<', start + 1)) {
-    if (start < kept) continue;
-    if (end < start) end = html.indexOf('>', start);
-    if (end === -1) break;
-    if (end - start - 1 > LONGEST_TAG) continue;
-    parts.push(html.slice(kept, start), ' ');
-    kept = end + 1;
-  }
-  parts.push(html.slice(kept));
-  return parts.join('');
-}
-
-export function extractTitleAndText(html: string): { title: string; text: string } {
-  const lower = html.toLowerCase();
-  let title = 'Untitled page';
-  const tOpen = lower.indexOf('<title');
-  if (tOpen !== -1) {
-    const tGt = lower.indexOf('>', tOpen);
-    const tClose = tGt !== -1 ? lower.indexOf('</title>', tGt + 1) : -1;
-    if (tGt !== -1 && tClose !== -1) {
-      const rawTitle = html.slice(tGt + 1, tClose).replace(/\s+/g, ' ').trim();
-      if (rawTitle) title = rawTitle;
-    }
-  }
-  const noScripts = stripTagBlocksLinear(stripTagBlocksLinear(html, 'script'), 'style');
-  return { title, text: stripTagsLinear(noScripts).replace(/\s+/g, ' ').trim() };
-}
-
 export const MAX_REDIRECTS = 5;
 export const MAX_OPEN_PAGES = 50;
 

@@ -68,7 +68,6 @@ import { filterPickerItems } from './palette.ts';
 import { clickConnection, pasteIntoConnection } from './connections.ts';
 import { clickProgramAccount, pasteIntoProgramAccounts } from './program-accounts.ts';
 import { openProgramServer } from './program-sign-in.ts';
-import { clickPurchase } from './purchase-screen.ts';
 import { getActiveSlashCompletions, renderTuiFrame } from './render-frame.ts';
 import {
   ClipboardSilentError, copyToClipboard, formatCopyReceipt, readClipboard, SelectionManager, type ClipboardContent,
@@ -678,8 +677,6 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
             clickConnection(tui, actions, tui.activeWorkspaceModal, hit.id);
           } else if (tui.activeWorkspaceModal?.kind === 'channel') {
             clickChannel(tui, actions, tui.activeWorkspaceModal, hit.id);
-          } else if (tui.activeWorkspaceModal?.kind === 'purchases') {
-            clickPurchase(tui, actions, tui.activeWorkspaceModal, hit.id);
           } else if (tui.activeWorkspaceModal?.kind === 'pages') {
             tui.activeWorkspaceModal.click(hit.id);
           } else if (tui.activeWorkspaceModal?.kind === 'contract-change') {

@@ -474,4 +474,43 @@ describe('mod-payments governed agent tools', () => {
       db.close();
     }
   });
+
+  test('a limit for a shop that is changed or deleted counts for a purchase that waits already', async () => {
+    const db = new Database(':memory:');
+    const user = makeHost({ yolo: 'yolo' }, 600_000);
+    let handle: PaymentsRuntimeHandle | null = null;
+    const mod = createPaymentsModule(db, {
+      purchaseHost: user.host,
+      cardSecrets: memorySecrets(),
+      resolveEntryTransport: () => 'local-webui',
+      isKnownSession: (sid) => sid === 'yolo',
+      onReady: (h) => { handle = h; },
+    });
+    const harness = makeHarness();
+
+    try {
+      await mod.setup(harness.ctx);
+      const { store } = handle! as PaymentsRuntimeHandle;
+      const card = store.registerProfile({ label: 'Card', brand: 'Visa', last4: '3333', expMonth: 11, expYear: 2099, spendLimitUsd: 500 });
+      const limit = { merchantPattern: 'shop.acme.test', maxAmountUsd: 50, profileId: card.id };
+      const { id } = store.addStandingRule(limit);
+      const bought = harness.callTool('payments_window_open', {
+        profileId: card.id, merchantName: 'Acme', merchantDomain: 'shop.acme.test', summary: 'Lamp', totalMinor: 4000,
+      }, 'yolo');
+      const byItself = 'the agent buys it by itself';
+      const { text, windowId } = await user.nextQuestion();
+      expect(text).toContain(byItself);
+
+      await harness.callRpc('payments.standing.update', { ...limit, id, maxAmountUsd: 30 });
+      expect((await user.nextQuestion()).text).toContain('Your rule for shop.acme.test goes up to $30.00. It is only bought if you confirm it');
+      await harness.callRpc('payments.standing.delete', { id });
+      expect((await user.nextQuestion()).text).toContain(byItself);
+
+      user.answer(windowId, 'declined');
+      expect((await bought).isError).toBe(true);
+    } finally {
+      await mod.dispose?.();
+      db.close();
+    }
+  });
 });

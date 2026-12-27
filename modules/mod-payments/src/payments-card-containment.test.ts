@@ -1400,10 +1400,10 @@ describe('mod-payments', () => {
       });
 
       // P1 #1: Invalid / bare-wildcard / public-suffix standing rule patterns are rejected at addStandingRule
-      for (const badPat of ['*.', '*', '*.co.uk', 'co.uk', 'localhost', 'Amazon', 'https://amazon.com']) {
+      for (const badPat of ['*.', '*', '*.co.uk', 'co.uk', 'localhost', 'Amazon', 'https://co.uk/shop', 'https://127.0.0.1/']) {
         await expect(
           call('payments.standing.add', { merchantPattern: badPat, maxAmountUsd: 50, profileId: prof.id }),
-        ).rejects.toThrow(/Invalid standing rule merchantPattern/i);
+        ).rejects.toThrow(/is not the address of one shop/);
       }
 
       // Register valid standing rules (exact + wildcard)
@@ -2846,7 +2846,7 @@ describe('mod-payments', () => {
       });
       for (const badPattern of ['*.co.th', 'co.th', '*.com.eg', '*.co.ke', '*.or.th']) {
         expect(() => vault.addStandingRule({ merchantPattern: badPattern, maxAmountUsd: 25, profileId: prof.id })).toThrow(
-          /Invalid standing rule merchantPattern/i,
+          /is not the address of one shop/,
         );
       }
       const validRule = vault.addStandingRule({ merchantPattern: '*.shop.co.th', maxAmountUsd: 25, profileId: prof.id });
@@ -6575,7 +6575,7 @@ describe('mod-payments', () => {
             maxAmountUsd: 50,
             profileId: prof.id,
           }),
-        ).rejects.toThrow(/public suffixes/i);
+        ).rejects.toThrow(/is not the address of one shop/);
       }
 
       // Positive control: specific tenant under myshopify.com is accepted

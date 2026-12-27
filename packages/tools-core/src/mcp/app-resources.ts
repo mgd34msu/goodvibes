@@ -44,8 +44,11 @@ export interface McpReadResourceResult {
 }
 
 export interface McpReadResourceOptions {
-  /** Permitted URI schemes (default `['ui', 'mcp', 'resource', 'goodvibes']`). Dangerous schemes are always refused. */
-  readonly allowedSchemes?: readonly string[] | undefined;
+  /**
+   * Permitted URI schemes (default `['ui', 'mcp', 'resource', 'goodvibes']`). Dangerous schemes are always refused.
+   * `any` is for a program that uses the server itself: only the server knows what its addresses mean, and they go to it as they are.
+   */
+  readonly allowedSchemes?: readonly string[] | 'any' | undefined;
   /** What all content items may come to together. Any size when it is missing: what arrived had room in memory. */
   readonly maxBytes?: number | undefined;
 }
@@ -211,14 +214,18 @@ export class ResourceTooLargeError extends Error {
   }
 }
 
+/** The address of a resource as it goes to its server; throws when `allowedSchemes` don't permit it. */
+export const mcpResourceAddress = (uri: string, allowedSchemes: McpReadResourceOptions['allowedSchemes']): string =>
+  (allowedSchemes === 'any' ? uri : validateMcpResourceUri(uri, allowedSchemes));
+
 /** Reads the result of `resources/read`, and refuses one that is larger than `maxBytes`. */
 export function parseMcpReadResourceResult(
   requestedUri: string,
   raw: unknown,
   options?: McpReadResourceOptions,
 ): McpReadResourceResult {
-  const allowedSchemes = options?.allowedSchemes ?? DEFAULT_ALLOWED_MCP_RESOURCE_SCHEMES;
-  const safeRequestedUri = validateMcpResourceUri(requestedUri, allowedSchemes);
+  const allowedSchemes = options?.allowedSchemes;
+  const safeRequestedUri = mcpResourceAddress(requestedUri, allowedSchemes);
   const maxBytes = options?.maxBytes ?? Number.POSITIVE_INFINITY;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('MCP resources/read returned a non-object response.');
@@ -240,7 +247,7 @@ export function parseMcpReadResourceResult(
       if (typeof rec['uri'] !== 'string' || rec['uri'].trim().length === 0) {
         throw new Error('MCP resources/read content item has invalid "uri".');
       }
-      itemUri = validateMcpResourceUri(rec['uri'], allowedSchemes);
+      itemUri = mcpResourceAddress(rec['uri'], allowedSchemes);
     }
     const mimeType = typeof rec['mimeType'] === 'string' && rec['mimeType'].trim().length > 0
       ? rec['mimeType'].trim()

@@ -17,6 +17,8 @@ interface KeptLog {
   /** What is in its file. */
   fileLines: number;
   fileBytes: number;
+  /** What came after the last line that was written, as it came. The next turn of the service takes it all at once. */
+  waiting?: PluginLogLine[] | undefined;
 }
 
 function cut(text: string): string {
@@ -28,8 +30,9 @@ function asRow(value: PluginLogLine | Pick<PluginLog, 'dropped'>): string {
 }
 
 /**
- * The last lines of each plugin's log. Each is written to the plugin's file at once, so that those before a
- * crash of the service are there afterwards.
+ * The last lines of each plugin's log. They are written to the plugin's file at once, so that those before a
+ * crash of the service are there afterwards. Of the many that come in one turn of the service, only the first is written
+ * alone, and those that would be left out again anyway cost nothing but their number.
  */
 export class PluginLogs {
   private readonly logs = new Map<string, KeptLog>();
@@ -38,32 +41,59 @@ export class PluginLogs {
   private isProblemTold = false;
 
   /**
-   * `onNewLine` is called for the first line after somebody read the log, and not again before it is read again:
-   * a screen that shows a log stays current, and a plugin nobody looks at costs little, however much it writes.
+   * `clean` takes keys and passwords out of a line that is kept. `onNewLine` is called for the first line after somebody
+   * read the log, and not again before it is read again: a screen that shows a log stays current, and a plugin nobody
+   * looks at costs little, however much it writes.
    */
-  constructor(private readonly dataDir: string, private readonly onNewLine?: ((pluginId: string) => void) | undefined) {}
+  constructor(
+    private readonly dataDir: string,
+    private readonly clean: (text: string) => string,
+    private readonly onNewLine?: ((pluginId: string) => void) | undefined,
+  ) {}
 
   add(pluginId: string, level: string, message: string): void {
     const log = this.logOf(pluginId);
-    const line: PluginLogLine = { level: cut(level), message: cut(message), timestamp: Date.now() };
-    log.lines.push(line);
-    if (log.lines.length > LINES_KEPT) {
-      log.lines.shift();
-      log.dropped += 1;
+    const line: PluginLogLine = { level, message, timestamp: Date.now() };
+    if (log.waiting) {
+      log.waiting.push(line);
+      if (log.waiting.length > LINES_KEPT) {
+        log.waiting.shift();
+        log.dropped += 1;
+      }
+      return;
     }
-    this.store(pluginId, log, line);
+    log.waiting = [];
+    setImmediate(() => {
+      this.takeWaiting(pluginId, log);
+      log.waiting = undefined;
+    });
+    this.take(pluginId, log, [line]);
+  }
+
+  of(pluginId: string): PluginLog {
+    const log = this.logOf(pluginId);
+    this.takeWaiting(pluginId, log);
+    this.read.add(pluginId);
+    return { lines: [...log.lines], dropped: log.dropped };
+  }
+
+  private takeWaiting(pluginId: string, log: KeptLog): void {
+    // It can have been removed in between.
+    if (!log.waiting?.length || this.logs.get(pluginId) !== log) return;
+    this.take(pluginId, log, log.waiting.splice(0));
+  }
+
+  private take(pluginId: string, log: KeptLog, lines: readonly PluginLogLine[]): void {
+    const fresh = lines.map(({ level, message, timestamp }) => ({ level: cut(level), message: cut(this.clean(message)), timestamp }));
+    log.lines.push(...fresh);
+    log.dropped += log.lines.splice(0, Math.max(0, log.lines.length - LINES_KEPT)).length;
+    this.store(pluginId, log, fresh);
     if (!this.read.delete(pluginId)) return;
     try {
       this.onNewLine?.(pluginId);
     } catch {
       // A screen that can't be told must not stop the plugin.
     }
-  }
-
-  of(pluginId: string): PluginLog {
-    this.read.add(pluginId);
-    const { lines, dropped } = this.logOf(pluginId);
-    return { lines: [...lines], dropped };
   }
 
   clear(pluginId: string): void {
@@ -104,16 +134,17 @@ export class PluginLogs {
     return { lines, dropped, fileLines, fileBytes: Buffer.byteLength(text) };
   }
 
-  /** Writes the line that was just added. */
-  private store(pluginId: string, log: KeptLog, line: PluginLogLine): void {
+  /** Writes the lines that were just added. When they are all there is, how many are left out is written with them. */
+  private store(pluginId: string, log: KeptLog, fresh: readonly PluginLogLine[]): void {
     const file = pluginLogFile(this.dataDir, pluginId);
-    const row = asRow(line);
+    const added = fresh.map(asRow).join('');
+    const addedBytes = Buffer.byteLength(added);
     try {
       if (log.fileLines === 0) ensurePrivateDir(dirname(file));
-      if (log.fileLines < 2 * LINES_KEPT && log.fileBytes + Buffer.byteLength(row) <= 2 * BYTES_KEPT) {
-        appendFileSync(file, row, { mode: 0o600 });
-        log.fileLines += 1;
-        log.fileBytes += Buffer.byteLength(row);
+      if (fresh.length < LINES_KEPT && log.fileLines + fresh.length <= 2 * LINES_KEPT && log.fileBytes + addedBytes <= 2 * BYTES_KEPT) {
+        appendFileSync(file, added, { mode: 0o600 });
+        log.fileLines += fresh.length;
+        log.fileBytes += addedBytes;
         return;
       }
       const rows: string[] = [];

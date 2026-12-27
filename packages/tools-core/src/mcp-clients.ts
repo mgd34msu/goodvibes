@@ -77,6 +77,7 @@ import {
   extractMcpToolUiResourceUri,
   isMcpInputSchemaDeclarable,
   MCP_APPS_EXTENSION,
+  mcpResourceAddress,
   mcpToolCallers,
   parseMcpReadResourceResult,
   ResourceTooLargeError,
@@ -688,7 +689,7 @@ abstract class McpClientBase {
   }
 
   async readResource(uri: string, options?: McpReadResourceOptions): Promise<McpReadResourceResult> {
-    const validUri = validateMcpResourceUri(uri, options?.allowedSchemes);
+    const validUri = mcpResourceAddress(uri, options?.allowedSchemes);
     return parseMcpReadResourceResult(validUri, await this.request('resources/read', { uri: validUri }), options);
   }
 }

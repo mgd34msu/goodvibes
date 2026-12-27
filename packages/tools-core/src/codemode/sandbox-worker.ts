@@ -1199,7 +1199,8 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
   } finally {
     printed.send();
     disposed = true;
-    if (!wasmFault) {
+    // The sandbox has its memory to itself, which goes with it. When it ran out, QuickJS can't free what is in it one by one.
+    if (!wasmFault && !hostOom) {
       for (const def of [...pendingDeferreds]) {
         try { def.dispose(); } catch { /* ignore */ }
       }

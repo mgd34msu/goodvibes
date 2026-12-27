@@ -414,7 +414,6 @@ export class DaemonPluginHost {
   private readonly getSkillsRegistry?: (() => SkillRegistry | null) | undefined;
   private readonly getPolicyGate?: (() => PolicyGate | null) | undefined;
   private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
-  private readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   private readonly onPluginEvent?: ((eventName: string, payload: unknown, sourcePluginId: string) => void) | undefined;
 
   private readonly toolOwners = new Map<string, { readonly pluginId: string; readonly def: CoreToolDefinition }>();
@@ -462,8 +461,7 @@ export class DaemonPluginHost {
     this.getSkillsRegistry = options.getSkillsRegistry;
     this.getPolicyGate = options.getPolicyGate;
     this.secretResolver = options.secretResolver;
-    this.secretValuesProvider = options.secretValuesProvider;
-    this.logs = new PluginLogs(options.dataDir, options.onNewLogLine);
+    this.logs = new PluginLogs(options.dataDir, (text) => redactLocalText(text, options.secretValuesProvider?.()), options.onNewLogLine);
     this.screen = new PluginScreenKeeper((event) => {
       if (!this.disposed) options.onScreenChange?.(event);
     });
@@ -1221,7 +1219,7 @@ export class DaemonPluginHost {
   }
 
   private recordLog(pluginId: string, level: string, message: string): void {
-    this.logs.add(pluginId, level, redactLocalText(message, this.secretValuesProvider?.()));
+    this.logs.add(pluginId, level, message);
   }
 
   private handleRegisterTool(tool: PluginRuntimeToolRegistration): void {

@@ -244,6 +244,11 @@ export interface SentByThread {
   readonly hasBigInts: boolean;
 }
 
+export interface PluginWorkerLogLine {
+  readonly level: string;
+  readonly text: string;
+}
+
 export type WorkerToMainMessage =
   /** The plugin's own code begins to run. */
   | { readonly type: 'started' }
@@ -260,7 +265,7 @@ export type WorkerToMainMessage =
   | { readonly type: 'host-async-req'; readonly callId: number; readonly req: AsyncHostCallPayload; readonly parentCallId?: number | undefined; readonly workspaceRoot?: string | undefined }
   /** The plugin doesn't wait for the answer to this question any more. */
   | { readonly type: 'host-async-over'; readonly callId: number }
-  | { readonly type: 'host-log'; readonly level: string; readonly msg: string }
+  | { readonly type: 'host-log'; readonly lines: readonly PluginWorkerLogLine[] }
   | { readonly type: 'host-ui-notify'; readonly message: string; readonly level?: string | undefined }
   | { readonly type: 'host-ui-status'; readonly key: string; readonly text: string }
   | { readonly type: 'host-ui-widget'; readonly id: string; readonly content: string }

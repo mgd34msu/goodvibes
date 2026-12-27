@@ -13,7 +13,7 @@ import {
 import { firstChars } from '@goodvibes/contracts';
 import { withModule } from './modal-keys/loaders.ts';
 import { dayOrTime, oneLine } from './modals/mail.ts';
-import { askFirst, headed } from './page-parts.ts';
+import { askFirst, headed, KeptRows } from './page-parts.ts';
 import { PagedRows } from './paged-rows.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { clipText } from './surface-kit.ts';
@@ -103,24 +103,19 @@ class CheckInScreen extends PagesScreen<Page> {
     }
   }
 
-  /** The rows as they are on this day in a window of this width. Kept, because making thousands of them would hold up every key press. */
-  private made = { as: '', rows: new WeakMap<CheckIn, Row>() };
+  private readonly kept = new KeptRows<CheckIn>();
 
+  /** The rows as they are on this day in a window of this width. */
   private rowsOf(checkIns: readonly CheckIn[]): readonly Row[] {
     const hasMoods = this.tui.getSize().cols >= COLUMNS_FOR_MOOD;
-    const as = `${new Date().toDateString()} ${hasMoods}`;
-    if (this.made.as !== as) this.made = { as, rows: new WeakMap() };
-    const { rows } = this.made;
-    return checkIns.map((checkIn) => {
+    return this.kept.of(checkIns, `${new Date().toDateString()} ${hasMoods}`, (checkIn) => {
       const { id, mood, note, createdAt } = checkIn;
-      const row = rows.get(checkIn) ?? {
+      return {
         id,
         label: inRow(note),
         right: [hasMoods && mood ? clipText(inRow(mood), MOOD_COLUMNS) : '', dayOrTime(createdAt)].filter(Boolean).join(' · '),
         run: () => this.open({ at: 'check-in', checkIn, written: { text: isLongMood(checkIn) ? `${mood}\n\n${note}` : note } }),
       };
-      rows.set(checkIn, row);
-      return row;
     });
   }
 

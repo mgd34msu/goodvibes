@@ -8,6 +8,26 @@ import type { TuiSessionState } from './tui-state.ts';
 /** Rows that belong together, with what they are above the first one. */
 export const headed = (heading: string, rows: readonly Row<unknown>[]): Row<unknown>[] => rows.map((row, at) => (at === 0 ? { ...row, heading } : row));
 
+/** The rows of a list. They are kept, because making thousands of them would hold up every key press. */
+export class KeptRows<T extends object> {
+  private madeAs = '';
+  private rows = new WeakMap<T, Row<unknown>>();
+
+  /** @param as All that `make` looks at besides the entry, such as the day. */
+  of(entries: readonly T[], as: string, make: (entry: T) => Row<unknown>): readonly Row<unknown>[] {
+    if (this.madeAs !== as) {
+      this.madeAs = as;
+      this.rows = new WeakMap();
+    }
+    const { rows } = this;
+    return entries.map((entry) => {
+      const row = rows.get(entry) ?? make(entry);
+      rows.set(entry, row);
+      return row;
+    });
+  }
+}
+
 /** The page before something that can't simply be taken back. */
 export function askFirst({ title, about, label, back, act }: {
   readonly title: string;

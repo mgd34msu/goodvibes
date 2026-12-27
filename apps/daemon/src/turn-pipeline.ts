@@ -2284,7 +2284,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ...(answer.answers !== undefined ? { answers: answer.answers } : {}),
               };
             }
-            const extractedTargets = extractHarnessApprovalTargets(req);
+            const extractedTargets = extractHarnessApprovalTargets({ ...req, isOwnAgent: driver.id === 'native' });
             const hasCommands =
               Boolean(req.command?.trim())
               || extractedTargets.commands.length > 0

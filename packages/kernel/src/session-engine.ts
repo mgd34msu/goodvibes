@@ -2433,6 +2433,8 @@ export class SessionEngine {
       readonly upToMessageId?: string | null | undefined;
       readonly worktreePath?: string | undefined;
       readonly branchName?: string | undefined;
+      /** Then there is no copy, and what was stored for it is deleted. */
+      readonly stop?: AbortSignal | undefined;
     },
   ): Promise<SessionRecord> {
     const { sink } = this;
@@ -2491,7 +2493,8 @@ export class SessionEngine {
       await sink.chatChanges.store(forked.id, copied, (function* () {
         yield* copyTurns(sink.db, sourceSessionId, forked.id, ofTurns, idMap);
         for (const note of notes) yield sink.storeNote(note);
-      })());
+      })(), options?.stop);
+      options?.stop?.throwIfAborted();
       if (!sink.getSession(sourceSessionId)) throw noSuchChat();
       const overrides = this.getSessionOverrides(sourceSessionId);
       sink.importSessions({ sessions: [{ session: forked }] }, () => {

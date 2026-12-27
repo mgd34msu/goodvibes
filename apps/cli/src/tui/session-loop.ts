@@ -112,7 +112,7 @@ import {
 } from './modal-key-handlers.ts';
 import { refreshChanges } from './modal-keys/changes-inspectors.ts';
 import { enterSwitchedHost } from './modal-keys/hosts.ts';
-import { keepMcpModalUpToDate, readMcpServers, reconcileProviderSelection } from './modal-keys/loaders.ts';
+import { keepMcpModalUpToDate, readMcpServers, reconcileProviderSelection, refreshMcpServers } from './modal-keys/loaders.ts';
 import { loadSetupModels } from './modal-keys/settings-modules.ts';
 import {
   openPanelsWorkspaceModal,
@@ -3225,6 +3225,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.occasionChanges !== prevState.occasionChanges) tui.dateReminders.read(tui.client, renderNow);
     tellPages(tui, reconnectedNow, st, prevState);
     followList(tui, actions, st, prevState);
+    if (reconnectedNow || st.listChanges?.mcpServers !== prevState.listChanges?.mcpServers) void refreshMcpServers(tui, renderNow);
     followSessions(tui, st, prevState);
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
     if (reconnectedNow || st.connectionChanges !== prevState.connectionChanges) void refreshConnections(tui, actions);

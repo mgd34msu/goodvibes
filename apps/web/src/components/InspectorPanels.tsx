@@ -1613,6 +1613,7 @@ export function InspectorPanels(props: {
             <McpServerPages
               client={client}
               isConnected={state.connection === 'connected'}
+              changes={state.listChanges?.mcpServers}
               sessionId={activeSessionId}
               httpBaseUrl={normalizeHttpBaseUrl(client.getActiveRoute?.()?.httpBaseUrl ?? client.getActiveRoute?.()?.url ?? '') || undefined}
             />

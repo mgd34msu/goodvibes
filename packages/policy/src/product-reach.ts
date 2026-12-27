@@ -5,7 +5,7 @@ import { canDynamicWordBeFlag, type GlobHint } from './shell-ast/option-flag-spe
 import { getWrapperValueFlags, walkShellCommand, type WalkedProgram } from './shell-ast/command-walk.ts';
 import { REDIRECT_FD_PREFIX_RE, stripRedirectFdPrefix, type ShellWord } from './shell-ast/tokenizer.ts';
 import { realPathOf } from './shell-ast/walk-paths.ts';
-import { walkInput } from './tool-input.ts';
+import { inputWithPaths, walkInput } from './tool-input.ts';
 import { checkCliExecToolArgs } from './product-reach-cli-exec-rules.ts';
 import {
   extractBindingStringsForTool,
@@ -1445,7 +1445,7 @@ function findReach(
     : normalizedToolName;
   const isContentSearchTool = CONTENT_SEARCH_TOOL_NAMES.has(baseToolName);
 
-  const rawExtracted = extractRawInputPaths(input.rawInput, { skipPatternAsPath: isContentSearchTool });
+  const rawExtracted = extractRawInputPaths(inputWithPaths(input), { skipPatternAsPath: isContentSearchTool });
   const candidateBaseDirs = new Set<string>([resolve(input.workspaceRoot)]);
   for (const wd of rawExtracted.workingDirs) {
     if (harnessPathReachesHomes(wd, input.workspaceRoot, gvHomes, homeDir, false)) {

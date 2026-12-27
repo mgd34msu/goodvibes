@@ -3200,18 +3200,18 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /**
    * Off-main-thread WAL async session detail lookup (falls back cleanly to sync on `:memory:` or non-WAL mounts).
-   * Always flushes buffered streaming deltas BEFORE dispatching to the read worker.
+   * Always flushes buffered streaming deltas BEFORE dispatching to the read worker. With `signal` the reading ends.
    */
-  async getSessionDetailAsync(sessionId: string, part?: treeDurable.SessionPart): Promise<SessionDetailSnapshot | undefined> {
+  async getSessionDetailAsync(sessionId: string, part?: treeDurable.SessionPart, signal?: AbortSignal): Promise<SessionDetailSnapshot | undefined> {
     if (this.closed) throw new Error('EventSink is closed');
     this.flushStreamingDeltas([sessionId]);
     if (!this.readWorker) {
       return this.getSessionDetail(sessionId, part);
     }
     try {
-      return await this.readWorker.getSessionDetail(sessionId, part);
+      return await this.readWorker.getSessionDetail(sessionId, part, signal);
     } catch (err) {
-      if (this.closed) throw err;
+      if (this.closed || signal?.aborted) throw err;
       return this.getSessionDetail(sessionId, part);
     }
   }

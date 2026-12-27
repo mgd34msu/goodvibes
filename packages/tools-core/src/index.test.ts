@@ -374,7 +374,7 @@ for await (const chunk of Bun.stdin.stream()) {
     }
   });
 
-  test('round-3 core tools guards: grep SafeRegex fallback & glob validation, write/artifacts lstat & size cap, @-mention component walk (#4, #9)', async () => {
+  test('round-3 core tools guards: grep SafeRegex fallback & glob validation, write/artifacts lstat & large files, @-mention component walk (#4, #9)', async () => {
     const root = mkdtempSync(join(tmpdir(), 'gv-tools-r3-'));
     try {
       const reg = new ToolRegistry();
@@ -398,7 +398,7 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(wBig.ok).toBe(true);
       expect(readFileSync(join(root, 'giant.txt'), 'utf8')).toBe('small');
 
-      // #9a: artifactsTool refuses symlinks, directories, and oversized artifacts
+      // #9a: artifactsTool refuses symlinks and directories, and reads artifacts of any size
       mkdirSync(join(root, '.goodvibes-artifacts', 'subdir'), { recursive: true });
       symlinkSync(join(root, 'real.txt'), join(root, '.goodvibes-artifacts', 'sym.txt'));
       writeFileSync(join(root, '.goodvibes-artifacts', 'huge.txt'), 'x', 'utf8');
@@ -409,8 +409,8 @@ for await (const chunk of Bun.stdin.stream()) {
       expect((await artifactsTool.execute({ action: 'read', name: 'subdir' }, ctx)).ok).toBe(false);
       expect((await artifactsTool.execute({ action: 'write', name: 'subdir', content: 'x' }, ctx)).ok).toBe(false);
       const artHuge = await artifactsTool.execute({ action: 'read', name: 'huge.txt' }, ctx);
-      expect(artHuge.ok).toBe(false);
-      expect(artHuge.error).toMatch(/exceeds/i);
+      expect(artHuge.ok).toBe(true);
+      expect(artHuge.output).toHaveLength(11 * 1024 * 1024);
 
       // #9b: grepTool rejects unsafe globs (leading /, leading -, or .. segments)
       for (const badGlob of ['/etc/*', '-e', '../secret', 'src/../secret', '!/etc/passwd']) {

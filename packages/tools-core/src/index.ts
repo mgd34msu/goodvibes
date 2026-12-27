@@ -17,6 +17,7 @@ import {
   endCommand,
   hasFinished,
   hasOsContainmentBackend,
+  hasRoomForText,
   JoinedOutput,
   listenForPushes,
   markForCommand,
@@ -1307,7 +1308,6 @@ export function createBuiltinCoreTools(options?: {
         const inspected = inspectWorkspacePathNoSymlinks(ctx.workspaceRoot, artifactRel, {
           displayPath: safeName,
           requireExisting: true,
-          maxBytes: MAX_TEXT_READ_BYTES,
           actionLabel: 'read',
         });
         if (!inspected.ok) {
@@ -1320,16 +1320,17 @@ export function createBuiltinCoreTools(options?: {
           if (inspected.reason === 'directory') {
             return { ok: false, output: '', error: `Artifact "${safeName}" is a directory, not a file.` };
           }
-          if (inspected.reason === 'not-regular-file') {
-            return { ok: false, output: '', error: `Artifact "${safeName}" is not a regular file.` };
-          }
-          return { ok: false, output: '', error: `Artifact "${safeName}" exceeds ${MAX_TEXT_READ_BYTES} byte read limit.` };
+          return { ok: false, output: '', error: `Artifact "${safeName}" is not a regular file.` };
         }
         const artRead = await readRegularFileNoFollowBounded(inspected, MAX_TEXT_READ_BYTES, safeName, 'read');
-        if (!artRead.ok) {
-          return { ok: false, output: '', error: artRead.error };
+        if (artRead.ok) return { ok: true, output: artRead.bytes.toString('utf8'), summary: safeName };
+        if (artRead.reason !== 'too-large') return { ok: false, output: '', error: artRead.error };
+        const { sizeBytes, whole } = largeFile({ file: inspected.realPath }, rangeOf({ path: safeName }), ctx.signal);
+        if (!hasRoomForText(sizeBytes)) {
+          const error = `Artifact "${safeName}" has ${fileSizeText(sizeBytes)}, and there is no room for that in memory. Read it in parts with \`read\`, as "${artifactRel}".`;
+          return { ok: false, output: '', error };
         }
-        return { ok: true, output: artRead.bytes.toString('utf8'), summary: safeName };
+        return { ok: true, output: (await whole()).toString('utf8'), summary: safeName };
       }
       try {
         resolveMultiWorkspaceTarget(ctx, artifactRel, { requireWritable: true, actionLabel: 'write' });

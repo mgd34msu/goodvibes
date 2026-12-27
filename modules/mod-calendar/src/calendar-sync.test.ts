@@ -645,7 +645,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     expect(calls.some((c) => c.method === 'PATCH' && c.url.includes('/calendars/team%40group.calendar.google.com/events/ev_team_1'))).toBe(true);
     expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/calendars/team%40group.calendar.google.com/events/ev_team_1'))).toBe(true);
 
-    // MS Graph sends Prefer: outlook.timezone="UTC", converts non-UTC IANA properly (10:00 EDT -> 14:00Z), and rejects NEEDS-ACTION
+    // MS Graph is asked for UTC and for notes as text, converts non-UTC IANA properly (10:00 EDT -> 14:00Z), and rejects NEEDS-ACTION
     store.accounts.registerAccount({
       id: 'ms-tz',
       label: 'MS TZ',
@@ -655,7 +655,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     });
     await store.syncMicrosoftGraphCalendar('ms-tz', 'work', 10);
     const graphCall = calls.find((c) => c.url.includes('graph.microsoft.com/v1.0/me/calendars/work/events'));
-    expect(graphCall?.headers?.['prefer']).toBe('outlook.timezone="UTC"');
+    expect(graphCall?.headers?.['prefer']).toBe('outlook.timezone="UTC", outlook.body-content-type="text"');
     const msEv = store.get(msgraphEventId('work', 'ms_tz_1', 'ms-tz'));
     expect(msEv?.startIso).toBe('2026-06-15T14:00:00.000Z');
     expect(msEv?.endIso).toBe('2026-06-15T15:00:00.000Z');
@@ -2527,6 +2527,46 @@ END:VCALENDAR</c:calendar-data>
       expect(caughtMsg).toContain('https://feeds.example.test/[REDACTED]?[REDACTED]');
       expect(caughtMsg).not.toContain(pathSecret);
       expect(caughtMsg).not.toContain(querySecret);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('a feed that has moved is read at its new address from then on, but the old one stays when no calendar is there or it may not be read', async () => {
+    const db = new Database(':memory:');
+    const secrets = new Map<string, string>();
+    const secretStore = {
+      get: (k: string) => secrets.get(k),
+      set: (k: string, v: string) => { secrets.set(k, v); },
+      delete: (k: string) => secrets.delete(k),
+    };
+    const [old, next] = ['https://old.example.test/first-key/a.ics', 'https://new.example.test/second-key/a.ics'];
+    const web = new Map<string, () => Response>();
+    const sendsTo = (location: string, status = 301) => (): Response => new Response(null, { status, headers: { location } });
+    try {
+      const store = new CalendarStore(db, {
+        secretStore,
+        fetchImpl: (async (url: string) => web.get(url)?.() ?? new Response('', { status: 404 })) as unknown as typeof fetch,
+      });
+      const { id } = store.accounts.addSubscription({ label: 'Team', url: old });
+      const address = (): string | undefined => secrets.get(`calendar.subscription.${id}`);
+      const why = (): Promise<string> => store.syncSubscription(id).then(() => 'read', (err: Error) => err.message);
+
+      web.set(old, sendsTo('http://192.168.1.4/second-key/a.ics'));
+      expect(await why()).toContain('sends to another address');
+      expect(await why()).not.toContain('key');
+      web.set(old, sendsTo(next));
+      web.set(next, () => new Response('<html>Sign in</html>'));
+      expect(await why()).toContain('is not a calendar');
+      expect(address()).toBe(old);
+
+      const calendar = ['BEGIN:VCALENDAR', 'BEGIN:VEVENT', 'UID:a', 'SUMMARY:Standup', 'DTSTART:20270105T090000Z', 'DTEND:20270105T093000Z', 'END:VEVENT', 'END:VCALENDAR'].join('\r\n');
+      web.set(next, () => new Response(calendar));
+      web.set(old, sendsTo(next, 302));
+      expect([await why(), address()]).toEqual(['read', old]);
+      web.set(old, sendsTo(next));
+      expect([await why(), address()]).toEqual(['read', next]);
+      expect(store.accounts.listSubscriptions()[0]?.maskedUrl).toBe('https://new.example.test/[REDACTED]');
     } finally {
       db.close();
     }

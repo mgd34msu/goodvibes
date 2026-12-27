@@ -48,8 +48,11 @@ import {
   type RsvpStatus,
 } from './caldav.ts';
 import { findCaldavCalendars, isSamePlace, maySignInAt } from './caldav-finding.ts';
+import { ChangedHere } from './changed-here.ts';
 import { FileEvents } from './file-events.ts';
-import { GOOGLE_FILE_FIELDS, GoogleFileReader, readGoogleItem, readGoogleTime, type GoogleItem } from './google-events.ts';
+import {
+  GOOGLE_FILE_FIELDS, GoogleFileReader, MADE_BY_GOOGLE_RE, readGoogleItem, readGoogleNotes, readGoogleTime, type GoogleItem,
+} from './google-events.ts';
 import { graphDateMs, type MicrosoftGraphEvent } from './graph-events.ts';
 import {
   ArrivingFiles,
@@ -334,6 +337,9 @@ export function gcalEventId(calendarId: string, remoteEventId: string, accountId
   return `gcal_${scope}_${remoteEventId}`;
 }
 
+/** Where a CalDAV server has an event, which can be a series with all its dates. */
+const placeOf = (accountId: string | undefined, href: string): string => `${accountId ?? ''} ${href}`;
+
 export function msgraphEventId(calendarId: string, remoteEventId: string, accountId?: string): string {
   const scope = createHash('sha256').update(`${accountId ?? ''}::${calendarId}`).digest('hex').slice(0, 10);
   return `msgraph_${scope}_${remoteEventId}`;
@@ -415,6 +421,7 @@ function createIcsEventReader(
   accountId: string | undefined,
   times: IcsTimeReader,
 ): (rawLine: string) => ParsedIcsEvent | undefined {
+  let isFromGoogle = false;
   let inEvent = false;
   let childDepth = 0;
   let uid = '';
@@ -499,6 +506,8 @@ function createIcsEventReader(
               .map((iso) => `${baseId}@${Date.parse(iso)}`)
               .filter((former) => former !== id)
           : [];
+        const written = unescapeIcs(description);
+        const notes = isFromGoogle ? readGoogleNotes(written) : written;
         return {
           ...(id ? { id } : {}),
           ...(formerIds.length > 0 ? { formerIds } : {}),
@@ -510,7 +519,7 @@ function createIcsEventReader(
           ...(cancelled ? { cancelled } : {}),
           ...(startParsed.timeZone ? { timeZone: startParsed.timeZone } : {}),
           ...(location ? { location: unescapeIcs(location) } : {}),
-          ...(description ? { notes: unescapeIcs(description) } : {}),
+          ...(notes ? { notes } : {}),
           ...(rrule.trim() ? { rrule: storedRule(rrule) } : {}),
           ...(exdates.length > 0 ? { exdates } : {}),
           ...(rdates.length > 0 ? { rdates } : {}),
@@ -522,7 +531,11 @@ function createIcsEventReader(
       }
       return undefined;
     }
-    if (!inEvent) return undefined;
+    if (!inEvent) {
+      if (/^BEGIN:VCALENDAR$/i.test(line)) isFromGoogle = false;
+      else if (MADE_BY_GOOGLE_RE.test(line)) isFromGoogle = true;
+      return undefined;
+    }
     if (/^BEGIN:/i.test(line)) {
       childDepth += 1;
       return undefined;
@@ -793,6 +806,14 @@ interface WholeCalendar {
   readonly events: Iterable<FileEvent>;
 }
 
+/** What counts for a reading of a connected calendar while it goes on. */
+interface Reading {
+  /** Throws as soon as the calendar is not wanted here any more. */
+  readonly assertWanted: () => void;
+  /** What was deleted or answered here since it began. */
+  readonly changed: ReadonlySet<string>;
+}
+
 /** What Google listed of a time. */
 interface GoogleListing {
   readonly synced: number;
@@ -820,6 +841,7 @@ export class CalendarStore {
    */
   private readonly withUnread = new Map<string, { readonly mark: string; readonly why: CalendarSyncError; readonly at: number; readonly times: number }>();
   private readonly lookedAt = new LookedAt();
+  private readonly changedHere = new ChangedHere();
   /** The times that are to be read of each calendar, for somebody who looks at them. */
   private readonly wishes = new Map<string, Wish[]>();
   /** The calendars set up without an account, which are looked for now and then only. */
@@ -1274,7 +1296,8 @@ export class CalendarStore {
         if (isEnough(fromMs)) return;
         const read = provider === 'msgraph-oauth'
           ? await this.readMicrosoftStretch(calendar, { fromMs, toMs: Math.min(part.toMs, fromMs + YEAR_MS) }, assertWanted)
-          : (await this.takeGoogleEvents(calendar, { fromMs, toMs: part.toMs }, isEnough, assertWanted)).complete;
+          : (await this.changedHere.during((changed) => (
+              this.takeGoogleEvents(calendar, { fromMs, toMs: part.toMs }, isEnough, { assertWanted, changed })))).complete;
         this.lookedAt.add(syncKey(calendar), read);
         fromMs = read.toMs;
       }
@@ -1945,6 +1968,7 @@ export class CalendarStore {
       }
     }
     this.assertNotDisposed();
+    this.noteChanged(existing);
     const updated = this.rsvp(eventId, safeEmail, status);
     let finalRecord = updated;
     if (caldavEtagUpdated || updatedEtag !== updated.etag) {
@@ -2048,6 +2072,19 @@ export class CalendarStore {
        ON CONFLICT(event_id) DO UPDATE SET
          dates_json = CASE WHEN ?3 IS NULL OR dates_json IS NULL THEN NULL ELSE json_insert(dates_json, '$[#]', ?3) END`,
     ).run(CalendarStore.deletedId(ev, what.seriesUid), ev.calendarId, what.dateIso ?? null);
+  }
+
+  /**
+   * The calendar an event comes from has taken a change to it, or with `seriesUid` to all dates of a Google or Microsoft series.
+   * It says then that something is new, and is read again. One without an account does not learn of the change.
+   */
+  private noteChanged({ id, calendarId, accountId, remoteHref }: CalendarEventRecord, seriesUid?: string): void {
+    if (!accountId) return;
+    this.changedHere.note([
+      id,
+      remoteHref && placeOf(accountId, remoteHref),
+      seriesUid && (id.startsWith('msgraph_') ? msgraphEventId : gcalEventId)(calendarId, seriesUid, accountId),
+    ]);
   }
 
   /** What the user deleted of an event: `dates_json` lists the dates of a series, without it the whole event. */
@@ -2226,9 +2263,12 @@ export class CalendarStore {
     this.assertNotDisposed();
     const res = await this.accounts.fetchSubscriptionIcs(subscriptionId, { deferCommit: true });
     this.assertNotDisposed();
-    if (res.notModified || !res.icsPieces?.length) return { notModified: true, imported: 0 };
-    const pieces = res.icsPieces;
+    if (res.notModified) return { notModified: true, imported: 0 };
+    const pieces = res.icsPieces ?? [];
     const survey = await surveyIcs(pieces);
+    if (!survey.isCalendar) {
+      throw new CalendarSyncError('refused', 'What the server of this feed gives is not a calendar. Open the address in a browser to see what it is, or follow the feed again with its new address.');
+    }
     if (survey.events > MAX_CALENDAR_EVENTS) throw tooManyEventsError(`"${res.label}"`, survey.events);
     return this.notice.after(async () => {
       const { imported, storedIds } = await this.storeIcs(pieces, survey, {
@@ -2242,7 +2282,7 @@ export class CalendarStore {
         if (removed > 0) this.accounts.readSharedFeedsAgain(subscriptionId);
       }
       // Without its etag, a feed that broke off is read again at the next sync.
-      slice(() => this.accounts.commitSubscriptionSync(subscriptionId, survey.whole ? res.etag : undefined));
+      slice(() => this.accounts.commitSubscriptionSync(subscriptionId, survey.whole ? res.etag : undefined, res.movedTo));
       return { notModified: false, imported };
     });
   }
@@ -2549,9 +2589,9 @@ export class CalendarStore {
     const storedIds = new Set<string>();
     const uidsByHref = new Map<string, ReadonlySet<string>>();
     let synced = 0;
-    const store = (res: CaldavResource): void => {
+    const store = (res: CaldavResource, changed: ReadonlySet<string>): void => {
       const resolvedHref = resolveHref(res.href);
-      if (resolvedHref === null) return;
+      if (resolvedHref === null || changed.has(placeOf(acc?.id, resolvedHref))) return;
       uidsByHref.set(resolvedHref, icsUids(res.icsData));
       const parsed = parseIcsEvents(res.icsData, calendarId, acc?.id, localZone);
       for (const inFile of parsed) {
@@ -2572,15 +2612,15 @@ export class CalendarStore {
         }
       }
     };
-    const { listedHrefs, complete, leftOut } = await this.notice.after(() => reportCaldavEvents(
+    const { listedHrefs, complete, leftOut } = await this.changedHere.during((changed) => this.notice.after(() => reportCaldavEvents(
       config,
       // Stored as they come: what has arrived stays when the rest does not.
       (events) => {
         assertStillWanted();
-        this.db.transaction(() => events.forEach(store))();
+        this.db.transaction(() => events.forEach((event) => store(event, changed)))();
       },
       { fromIso: input.fromIso, toIso: input.toIso },
-    ));
+    )));
     assertStillWanted();
     this.db.transaction(() => {
       if (calendar) this.keep(calendar);
@@ -2626,8 +2666,10 @@ export class CalendarStore {
     accountId: string, calendarId: string, assertWanted: () => void, limit?: number, mark: string | null = null,
   ): Promise<{ readonly synced: number }> {
     const calendar: SyncedCalendar = { source: accountId, calendarId, address: '' };
-    const listing = await this.accounts.fetchMicrosoftGraphEvents(accountId, limit, calendarId);
-    const synced = await this.storeMicrosoftEvents(calendar, listing.events, assertWanted);
+    const { listing, synced } = await this.changedHere.during(async (changed) => {
+      const read = await this.accounts.fetchMicrosoftGraphEvents(accountId, limit, calendarId);
+      return { listing: read, synced: await this.storeMicrosoftEvents(calendar, read.events, { assertWanted, changed }) };
+    });
     const isWhole = limit === undefined && listing.completeBetween !== undefined && listing.completeOtherwise;
     this.db.transaction(() => {
       this.keep(calendar);
@@ -2651,8 +2693,11 @@ export class CalendarStore {
 
   /** Reads what a calendar at Microsoft has in a time besides the one that is kept up to date. */
   private async readMicrosoftStretch(calendar: SyncedCalendar, wanted: Stretch, assertWanted: () => void): Promise<Stretch> {
-    const { events, listedIds } = await this.accounts.fetchMicrosoftGraphStretch(calendar.source, calendar.calendarId, withDayAround(wanted));
-    await this.storeMicrosoftEvents(calendar, events, assertWanted);
+    const listedIds = await this.changedHere.during(async (changed) => {
+      const read = await this.accounts.fetchMicrosoftGraphStretch(calendar.source, calendar.calendarId, withDayAround(wanted));
+      await this.storeMicrosoftEvents(calendar, read.events, { assertWanted, changed });
+      return read.listedIds;
+    });
     this.db.transaction(() => this.removeGoneAt(calendar, this.microsoftRows(calendar, wanted), listedIds))();
     return wanted;
   }
@@ -2675,7 +2720,7 @@ export class CalendarStore {
 
   /** How many could be stored. */
   private async storeMicrosoftEvents(
-    { source: accountId, calendarId }: SyncedCalendar, listed: readonly MicrosoftGraphEvent[], assertWanted: () => void,
+    { source: accountId, calendarId }: SyncedCalendar, listed: readonly MicrosoftGraphEvent[], { assertWanted, changed }: Reading,
   ): Promise<number> {
     assertWanted();
     const localZone = this.localTimeZone();
@@ -2686,9 +2731,11 @@ export class CalendarStore {
       const next = events.next();
       if (next.done) return false;
       const ev = next.value;
+      const id = msgraphEventId(calendarId, ev.id, accountId);
+      if (changed.has(id) || (ev.seriesUid && changed.has(msgraphEventId(calendarId, ev.seriesUid, accountId)))) return true;
       try {
         this.upsert({
-          id: msgraphEventId(calendarId, ev.id, accountId),
+          id,
           calendarId,
           title: ev.title,
           startIso: ev.allDay ? toDateIso(ev.startIso) : ev.startIso,
@@ -2814,9 +2861,9 @@ export class CalendarStore {
     }
     // Google lists by start, and a series without an end goes on for years: a year ahead is enough, and 500 events at least.
     const now = Date.now();
-    const listing = await this.takeGoogleEvents(
-      calendar, { fromMs: now - KEPT_BACK_MS, toMs: EVER.toMs }, (untilMs, upcoming) => upcoming >= 500 && untilMs > now + KEPT_AHEAD_MS, assertWanted,
-    );
+    const isEnough = (untilMs: number, upcoming: number): boolean => upcoming >= 500 && untilMs > now + KEPT_AHEAD_MS;
+    const listing = await this.changedHere.during((changed) => (
+      this.takeGoogleEvents(calendar, { fromMs: now - KEPT_BACK_MS, toMs: EVER.toMs }, isEnough, { assertWanted, changed })));
     this.wasRead(calendar, [listing.complete], listing.mark);
     return { synced: listing.synced };
   }
@@ -2859,7 +2906,7 @@ export class CalendarStore {
    * that is asked with the end of the time that is known by then, and with how many events are still to come.
    */
   private async takeGoogleEvents(
-    calendar: SyncedCalendar, wanted: Stretch, isEnough: (untilMs: number, upcoming: number) => boolean, assertWanted: () => void,
+    calendar: SyncedCalendar, wanted: Stretch, isEnough: (untilMs: number, upcoming: number) => boolean, { assertWanted, changed }: Reading,
   ): Promise<GoogleListing> {
     const { calendarId: safeCalendarId } = calendar;
     const accountId = accountOf(calendar.source);
@@ -2901,10 +2948,8 @@ export class CalendarStore {
           const event = readGoogleItem(item);
           if (!event) return;
           const id = cleanItemId ? gcalEventId(safeCalendarId, cleanItemId, accountId) : undefined;
-          if (id && !accountId) {
-            if (this.deletedOf(id)) return;
-            if (item.recurringEventId && this.deletedOf(gcalEventId(safeCalendarId, item.recurringEventId))) return;
-          }
+          const ids = [id, item.recurringEventId && gcalEventId(safeCalendarId, item.recurringEventId, accountId)];
+          if (ids.some((known) => known && (changed.has(known) || (!accountId && this.deletedOf(known))))) return;
           this.upsert({
             ...event,
             ...(id && cleanItemId ? { id, remoteUid: cleanItemId } : {}),
@@ -3092,6 +3137,7 @@ export class CalendarStore {
         }
       }
     }
+    this.noteChanged(stored);
     this.db.transaction(() => {
       this.rememberDeleted(stored, { dateIso });
       if (changed) this.remove(changed.id);
@@ -3124,6 +3170,7 @@ export class CalendarStore {
       await this.accounts.deleteGoogleEvent(acc.id, seriesUid ?? CalendarStore.extractGoogleRemoteEventId(stored), stored.calendarId || 'primary');
     }
     this.assertNotDisposed();
+    this.noteChanged(stored, seriesUid);
     return this.db.transaction(() => {
       this.rememberDeleted(stored, { seriesUid });
       if (seriesUid) {

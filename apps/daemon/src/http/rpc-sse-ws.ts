@@ -564,6 +564,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         ...(compactWire ? { compactWire: true } : {}),
         loadsFilesLater: url.searchParams.get('files') === 'later',
         wantsTextsOnce: url.searchParams.get('texts') === 'once',
+        stream: url.searchParams.get('stream') ?? undefined,
         ...(allowedCorsOrigin ? { allowedOrigin: allowedCorsOrigin } : {}),
         boundPort: httpCtx.boundPort,
       };
@@ -747,14 +748,22 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           const cleanedReplies = new CleanedReplies((messageId) => sink.replySoFar(messageId));
           /** For apps since 4.5.0. Other readers may leave out the pieces without an id. */
           const pieces = url.searchParams.has('files') ? new ClientLiveDeltaTracker() : undefined;
-          const sendEvent = (whole: EventEnvelope): void => {
+          /** False when only a part of it went out, and the event is to be given once more for the rest. */
+          const giveEvent = (whole: EventEnvelope): boolean => {
+            if (sessionFilter && whole.sessionId && whole.sessionId !== sessionFilter) return true;
+            if (domainFilter && !domainFilter.has(getEventDomain(whole.event))) return true;
+            const { sent, isLast } = pieces && textsOnce
+              ? pieces.partInPlaceOf(whole)
+              : { sent: pieces ? pieces.inPlaceOf(whole, true) : whole, isLast: true };
+            if (sent) {
+              sendEvent(sent);
+              pieces?.given(isLast ? whole : sent);
+            }
+            return isLast;
+          };
+          const sendEvent = (env: EventEnvelope): void => {
             const liveSsePrincipal = revalidateSsePrincipal();
             if (!liveSsePrincipal) return;
-            if (sessionFilter && whole.sessionId && whole.sessionId !== sessionFilter) return;
-            if (domainFilter && !domainFilter.has(getEventDomain(whole.event))) return;
-            const env = pieces ? pieces.inPlaceOf(whole, true) : whole;
-            if (!env) return;
-            pieces?.given(whole);
             const sanitizedEnv = sanitizeEventEnvelopeForPrincipal(
               env,
               liveSsePrincipal,
@@ -816,7 +825,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           const feed = new EventFeed(sink, {
             sessionId: sessionFilter,
             hasRoom,
-            give: sendEvent,
+            give: giveEvent,
             giveState: async (after) => {
               const rawSnap = await sink.getShellSnapshotAsync();
               const snap = await snapshotForConnection(rawSnap, () => (live.daemonStopped || sink.isClosed() ? null : revalidateSsePrincipal()));
@@ -834,6 +843,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           }, sinceSeq);
           let unsubDurable = (): void => {};
           let unsubLive = (): void => {};
+          let forgetStream = (): void => {};
           let keepAlive: ReturnType<typeof setInterval> | null = null;
           const onAbort = (): void => { clientHandle.close(); };
 
@@ -843,6 +853,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             auth.activeSseClients.delete(clientHandle);
             unsubDurable();
             unsubLive();
+            forgetStream();
             feed.end();
             portions.end();
             longEvents.length = 0;
@@ -883,6 +894,13 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           if (shown) clientHandle.sendCustomEvent?.(shown);
           unsubDurable = sink.subscribe((env) => feed.stored(env));
           unsubLive = sink.subscribeLiveDelta((env) => feed.live(env));
+          const streamName = url.searchParams.get('stream');
+          if (textsOnce && pieces && streamName) {
+            forgetStream = auth.eventStreams.add(principal, streamName, (detail) => {
+              pieces.loads(detail.session.id, detail.cursor);
+              textsOnce.loads(detail);
+            });
+          }
           const readFeed = (): Promise<void> => feed.readOn().catch(() => clientHandle.close());
           readOn = () => {
             if (closed) return;

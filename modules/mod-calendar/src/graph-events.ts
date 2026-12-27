@@ -1,4 +1,5 @@
 /** Events as Microsoft Graph gives them, read into those of this calendar. */
+import { stripHtmlToText } from '@goodvibes/documents/html-text';
 import { isSafeAttendeeEmail, type RsvpStatus } from './caldav.ts';
 import { NO_TITLE } from './ics-parts.ts';
 import type { FileEvent } from './ics-writing.ts';
@@ -50,7 +51,7 @@ export interface GraphEventPayload {
   readonly isCancelled?: boolean;
   readonly recurrence?: { readonly pattern?: GraphPattern; readonly range?: GraphRange } | null;
   readonly location?: { readonly displayName?: string };
-  readonly bodyPreview?: string;
+  readonly body?: { readonly contentType?: string; readonly content?: string } | null;
   readonly organizer?: { readonly emailAddress?: { readonly address?: string } };
   readonly attendees?: ReadonlyArray<{
     readonly emailAddress?: { readonly address?: string; readonly name?: string };
@@ -107,12 +108,19 @@ function statusOf(said = ''): RsvpStatus {
   }
 }
 
+/** All that was written for an event. It is asked for as text, and Outlook has it as HTML. */
+function notesOf({ body }: GraphEventPayload): string {
+  const { contentType = '', content = '' } = body ?? {};
+  return (contentType.toLowerCase() === 'html' ? stripHtmlToText(content) : content).replace(/\r\n?/g, '\n').trim();
+}
+
 /** Undefined when it has no time that can be read. */
 export function readGraphEvent(ev: GraphEventPayload): Omit<MicrosoftGraphEvent, 'id' | 'seriesUid'> | undefined {
   const startMs = readGraphTime(ev.start);
   const endMs = readGraphTime(ev.end);
   if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) return undefined;
   const timeZone = resolveTimeZoneName(ev.start?.timeZone);
+  const notes = notesOf(ev);
   const attendees = (ev.attendees ?? []).flatMap(({ emailAddress: { address, name } = {}, status }) => (
     typeof address === 'string' && isSafeAttendeeEmail(address)
       ? [{ email: address.trim(), ...(name ? { name } : {}), status: statusOf(status?.response) }]
@@ -125,7 +133,7 @@ export function readGraphEvent(ev: GraphEventPayload): Omit<MicrosoftGraphEvent,
     ...(ev.isCancelled === true ? { cancelled: true } : {}),
     ...(timeZone ? { timeZone } : {}),
     ...(ev.location?.displayName ? { location: ev.location.displayName } : {}),
-    ...(ev.bodyPreview ? { notes: ev.bodyPreview } : {}),
+    ...(notes ? { notes } : {}),
     ...(ev.organizer?.emailAddress?.address ? { organizer: ev.organizer.emailAddress.address } : {}),
     ...(attendees.length > 0 ? { attendees } : {}),
     ...(ev['@odata.etag'] ? { etag: ev['@odata.etag'] } : {}),

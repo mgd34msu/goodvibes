@@ -1,5 +1,5 @@
 import { expect } from 'bun:test';
-import { existsSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runContained, sessionFolder } from './index.ts';
 
@@ -39,6 +39,12 @@ export async function expectWorktreesToStay(home: string, ask: (cwd: string, arg
     mkdir ${kept}/aaa && echo ${home}/${sessions}/theirs/.git > ${kept}/aaa/gitdir; mv ${kept}/mine ${kept}/other; true`);
   expect(['own', 'theirs', 'mine'].map(files)).toEqual(before);
   expect(files('made')).toEqual(['../..\n', `${home}/made/.git\n`, null]);
+
+  // The Git of the person would write through a link to a file that the command can't write to.
+  await run(`mkdir d; ln -s ${home}/evil d/y; ln -s ${home}/evil l; cd ${home}/project/.git
+    for at in logs/HEAD.x logs/refs/heads/x info/x objects/info/x objects/pack/x refs/heads/x worktrees/own/logs/x; do ln -s ${home}/evil $at; mv $OLDPWD/l $at; done; mv $OLDPWD/d logs/d; true`);
+  const links = readdirSync(join(home, 'project/.git'), { recursive: true, withFileTypes: true }).filter((entry) => entry.isSymbolicLink());
+  expect(links.map(({ name }) => name)).toEqual(['config.worktree']);
 
   // Nor does it help the command to take the rights away that putting it right needs.
   const modes = (): number[] => ['', 'own', 'theirs', 'mine'].map((id) => statSync(join(kept, id)).mode & 0o7777);

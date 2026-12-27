@@ -19,6 +19,7 @@ export {
   readBoundedJsonStrict,
   readBoundedTextStream,
   readBoundedTextStrict,
+  RedirectLoopError,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   TooLargeError,

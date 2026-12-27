@@ -3,9 +3,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, type KeyPlaces } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
-  assertSafePublicHttpUrl,
   assertSafePublicHttpsUrl,
   isRestrictedHost,
+  openSafePublic,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   requestUntilSilent,
@@ -20,7 +20,7 @@ import { inSlices, MAX_CALENDAR_BYTES, NO_TITLE, tooLargeError } from './ics-par
 import type { FileEvent } from './ics-writing.ts';
 import { hasTable } from './migrations.ts';
 import { completeWithSeries, EVER, KEPT_AHEAD_MS, KEPT_BACK_MS, withoutDayAtEnds, type Stretch } from './stretches.ts';
-import { asSyncError, CalendarSyncError, movedAway, partlySynced, refusedChange, refusedSync, whyRequestFailed } from './sync-errors.ts';
+import { asSyncError, CalendarSyncError, movedAway, notReadThere, partlySynced, refusedChange, refusedSync, whyRequestFailed } from './sync-errors.ts';
 import { FIRST_CALENDAR } from './sync-marks.ts';
 
 /** A large feed takes its time. It is given up when it sends nothing for a while. */
@@ -161,7 +161,9 @@ function graphCalendarPath(calendarId: string): string {
   return new URL(assertExactPathname(`https://graph.microsoft.com${path}`, path, 'Microsoft Graph calendarId')).pathname;
 }
 
-const GRAPH_EVENT_FIELDS = '$select=id,type,seriesMasterId,subject,start,end,isAllDay,isCancelled,location,bodyPreview,organizer,attendees';
+const GRAPH_EVENT_FIELDS = '$select=id,type,seriesMasterId,subject,start,end,isAllDay,isCancelled,location,body,organizer,attendees';
+/** The times in UTC, and what was written for an event as text. */
+const GRAPH_EVENTS_PREFERRED = 'outlook.timezone="UTC", outlook.body-content-type="text"';
 /** What a calendar file needs besides. */
 const GRAPH_FILE_FIELDS = 'iCalUId,recurrence,originalStart,originalStartTimeZone';
 /** One less than Outlook answers at a time, so that something else can be asked meanwhile. */
@@ -815,7 +817,7 @@ export class CalendarAccountRegistry {
 
   /** Asks Google or Microsoft, for as long as something of the answer still comes. */
   askUntilSilent(who: string, url: string, init: Parameters<SignedRequest>[1]): Promise<Response> {
-    return requestUntilSilent(who, (signal) => this.publicRequest(url, { ...init, requireHttps: true, signal }), this.disposeSignal);
+    return requestUntilSilent(who, (signal) => this.publicRequest(url, { ...init, signal }), this.disposeSignal);
   }
 
   private async publicRequest(
@@ -825,14 +827,13 @@ export class CalendarAccountRegistry {
       readonly headers?: Record<string, string> | undefined;
       readonly body?: string | undefined;
       readonly signal?: AbortSignal | undefined;
-      readonly requireHttps?: boolean | undefined;
     },
   ): Promise<Response> {
     this.assertNotDisposed();
-    const parsed = init.requireHttps ? assertSafePublicHttpsUrl(rawUrl) : assertSafePublicHttpUrl(rawUrl);
+    const parsed = assertSafePublicHttpsUrl(rawUrl);
     const shouldResolve = this.fetchImpl === fetch || this.dnsLookupFn !== undefined;
     const dest = shouldResolve
-      ? await resolveSafePublicDestination(parsed.toString(), this.dnsLookupFn, { requireHttps: init.requireHttps, signal: init.signal })
+      ? await resolveSafePublicDestination(parsed.toString(), this.dnsLookupFn, { requireHttps: true, signal: init.signal })
       : { url: parsed, addresses: [] as readonly string[] };
     this.assertNotDisposed();
     if (this.fetchImpl === fetch && dest.addresses.length > 0) {
@@ -843,11 +844,9 @@ export class CalendarAccountRegistry {
         ...(init.signal ? { signal: init.signal } : {}),
         isPacked: true,
       });
-      // 304 says that a feed has not changed.
-      if (resp.status >= 300 && resp.status < 400 && resp.status !== 304) {
+      if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
-        // The address of a feed can be a secret, and the new one as well.
-        throw movedAway('The server', resp, 'Look for the new one where you got this one.');
+        throw movedAway('The server', resp, 'Nothing was sent there.');
       }
       return resp;
     }
@@ -1078,7 +1077,7 @@ export class CalendarAccountRegistry {
     let complete = false;
     let url = firstUrl;
     for (let page = 0; page < maxPages; page += 1) {
-      const data = await this.readGraphPage<GraphPage<T>>(request, url, 'outlook.timezone="UTC"', whatNow);
+      const data = await this.readGraphPage<GraphPage<T>>(request, url, GRAPH_EVENTS_PREFERRED, whatNow);
       if (!data) throw refusedSync('Microsoft', 410, whatNow);
       if (!Array.isArray(data.value)) break;
       const before = items.size;
@@ -1284,7 +1283,7 @@ export class CalendarAccountRegistry {
   private async readGraphSeries(request: SignedRequest, seriesId: string, calendarId: string): Promise<GraphSeriesPayload | null> {
     const fields = `${GRAPH_EVENT_FIELDS},${GRAPH_FILE_FIELDS}`;
     const url = `${CalendarAccountRegistry.graphEventUrl(seriesId, calendarId)}?${fields},exceptionOccurrences,cancelledOccurrences&$expand=exceptionOccurrences`;
-    const resp = await request(url, { headers: { accept: 'application/json', prefer: 'outlook.timezone="UTC"' } });
+    const resp = await request(url, { headers: { accept: 'application/json', prefer: GRAPH_EVENTS_PREFERRED } });
     this.assertNotDisposed();
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
@@ -1433,6 +1432,8 @@ export class CalendarAccountRegistry {
     /** The text of the feed, in the pieces it arrived in. */
     readonly icsPieces?: readonly string[] | undefined;
     readonly etag?: string | undefined;
+    /** The address of the feed from now on, when its server says that it has moved there for good. */
+    readonly movedTo?: string | undefined;
     readonly calendarId: string;
     readonly label: string;
   }> {
@@ -1459,13 +1460,11 @@ export class CalendarAccountRegistry {
     const stalled = new AbortController();
     const patience = setTimeout(() => stalled.abort(), FEED_SILENCE_MS);
     let resp: Response;
+    let movedTo: string | undefined;
     let icsPieces: readonly string[] = [];
     try {
-      resp = await this.publicRequest(rawUrl, {
-        requireHttps: true,
-        headers: ifFeedChanged(sub.etag),
-        signal: this.disposeSignal ? AbortSignal.any([stalled.signal, this.disposeSignal]) : stalled.signal,
-      });
+      const signal = this.disposeSignal ? AbortSignal.any([stalled.signal, this.disposeSignal]) : stalled.signal;
+      ({ response: resp, movedTo } = await this.openFeed(rawUrl, ifFeedChanged(sub.etag), signal, () => patience.refresh()));
       if (resp.ok) icsPieces = await this.readFeedText(resp, `"${sub.label}"`, () => patience.refresh());
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1482,13 +1481,34 @@ export class CalendarAccountRegistry {
     }
     const etag = resp.ok ? feedVersion(resp, icsPieces) : sub.etag;
     if (etag === sub.etag && etag !== undefined) {
-      this.db.query('UPDATE mod_calendar_subscriptions SET last_synced_at = ? WHERE id = ?').run(Date.now(), subscriptionId);
+      this.commitSubscriptionSync(subscriptionId, etag, movedTo);
       return { notModified: true, calendarId: sub.calendarId, label: sub.label, etag };
     }
     if (!options?.deferCommit) {
-      this.commitSubscriptionSync(subscriptionId, etag);
+      this.commitSubscriptionSync(subscriptionId, etag, movedTo);
     }
-    return { notModified: false, icsPieces, calendarId: sub.calendarId, label: sub.label, ...(etag ? { etag } : {}) };
+    return { notModified: false, icsPieces, calendarId: sub.calendarId, label: sub.label, etag, movedTo };
+  }
+
+  /** Asks for a feed, also at the addresses its server sends to. No sign-in goes with it. `onAnswer` hears of each that answers. */
+  private async openFeed(url: string, headers: Record<string, string>, signal: AbortSignal, onAnswer: () => void): ReturnType<typeof openSafePublic> {
+    let isSentOn = false;
+    try {
+      return await openSafePublic(url, {
+        headers,
+        signal,
+        fetchImpl: this.fetchImpl,
+        dnsLookupFn: this.dnsLookupFn,
+        requireHttps: true,
+        isPacked: true,
+        onAnswer: () => {
+          isSentOn = true;
+          onAnswer();
+        },
+      });
+    } catch (err) {
+      throw isSentOn && !signal.aborted ? notReadThere(err) : err;
+    }
   }
 
   /** The text of a feed. The rest of one that is too large is only counted, so that the person can be told how large it is. */
@@ -1528,10 +1548,13 @@ export class CalendarAccountRegistry {
     return this.db.query<{ id: string }, [string]>('SELECT id FROM mod_calendar_subscriptions WHERE id = ?').get(id) !== null;
   }
 
-  /** Persist a subscription's ETag and last-sync timestamp after import completes. */
-  commitSubscriptionSync(subscriptionId: string, etag?: string): void {
+  /** Persist a subscription's ETag and last-sync timestamp after import completes, and the address it has now with `movedTo`. */
+  commitSubscriptionSync(subscriptionId: string, etag?: string, movedTo?: string): void {
     this.assertNotDisposed();
-    this.db.query('UPDATE mod_calendar_subscriptions SET etag = ?, last_synced_at = ? WHERE id = ?')
-      .run(etag ?? null, Date.now(), subscriptionId);
+    const isFollowed = this.db.query('UPDATE mod_calendar_subscriptions SET etag = ?, last_synced_at = ? WHERE id = ?')
+      .run(etag ?? null, Date.now(), subscriptionId).changes > 0;
+    if (movedTo === undefined || !isFollowed) return;
+    this.secretStore?.set(`calendar.subscription.${subscriptionId}`, movedTo);
+    this.db.query('UPDATE mod_calendar_subscriptions SET masked_url = ? WHERE id = ?').run(maskSubscriptionUrl(movedTo), subscriptionId);
   }
 }

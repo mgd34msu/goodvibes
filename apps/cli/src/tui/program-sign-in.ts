@@ -213,6 +213,8 @@ class SignInVisit {
     giveBack = () => {
       giveBack = () => {};
       stopListening();
+      // A link that the program has left open would go on over the whole screen.
+      tui.writeStdout('\x1b]8;;\x1b\\');
       takeBack();
     };
     tui.writeStdout(`${sanitizeDisplayText(name)} asks its questions here. Ctrl+\\ cancels the sign-in.\r\n\r\n`);

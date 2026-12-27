@@ -99,7 +99,7 @@ export function XtermTerminal(props: {
       theme: readTerminalTheme(),
       preference: preferredBackend,
       onBlockedHyperlink: () => {
-        if (!disposed) onNotify("This link can't be opened: only web addresses can.", 'error');
+        if (!disposed) onNotify("This link can't be opened: there is a name or password in its address.", 'error');
       },
     }).then(({ backend }) => {
       if (disposed) {

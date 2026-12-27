@@ -109,11 +109,19 @@ export interface PolicyGateEvalContext {
 
 /** Check whether a shell command violates built-in or owner never-run safety rails. Everything else stands still until that is done. */
 export function checkNeverRunWithPatterns(...given: Parameters<typeof checkAsWritten>): string | undefined {
-  const { builtIn, withValues, checkOwn } = checkAsWritten(...given);
-  return builtIn ?? checkFound(withValues, readWithValues(withValues)) ?? checkOwn();
+  try {
+    const { builtIn, withValues, checkOwn } = checkAsWritten(...given);
+    return builtIn ?? checkFound(withValues, readWithValues(withValues)) ?? checkOwn();
+  } catch (err) {
+    return notChecked(err);
+  }
 }
 
-const WAS_STOPPED = 'It was stopped before it was checked for what is never run.';
+/** Why nothing is run when the check doesn't come to its end, whatever the reason and at every level. */
+function notChecked(err: unknown): string {
+  if (err instanceof WasStopped) return 'It was stopped before it was checked for what is never run.';
+  return `This isn't run because checking it failed: ${err instanceof Error ? err.message : String(err)}`;
+}
 
 /** The same, but everything else goes on while a long command or script is read. `stop` ends that at once, and then the command isn't run. */
 export async function checkNeverRunAside(stop: AbortSignal | undefined, ...given: Parameters<typeof checkAsWritten>): Promise<string | undefined> {
@@ -121,8 +129,7 @@ export async function checkNeverRunAside(stop: AbortSignal | undefined, ...given
   try {
     return await checkNeverRun(aside, ...given);
   } catch (err) {
-    if (err instanceof WasStopped) return WAS_STOPPED;
-    throw err;
+    return notChecked(err);
   } finally {
     aside.end();
   }
@@ -743,8 +750,7 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
       ...(warnings.length > 0 ? { warnings } : {}),
     };
   } catch (err) {
-    if (err instanceof WasStopped) return { action: 'deny', reason: WAS_STOPPED, decidedBy: 'rule' };
-    throw err;
+    return { action: 'deny', reason: notChecked(err), decidedBy: 'rule' };
   } finally {
     aside.end();
   }

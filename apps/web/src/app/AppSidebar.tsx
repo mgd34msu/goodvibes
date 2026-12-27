@@ -215,6 +215,7 @@ const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionR
           <button
             type="button"
             className="gv-session-select"
+            aria-current={isActive ? 'page' : undefined}
             onClick={openChat}
           >
             <span className="gv-truncate">{s.title}</span>
@@ -481,6 +482,7 @@ export function AppSidebar(props: AppSidebarProps) {
                 style={{ minWidth: 24, minHeight: 24, padding: 3 }}
                 title="Filter chats"
                 aria-label="Filter chats"
+                aria-expanded={showFilterInput || filterText !== ''}
                 onClick={onToggleShowFilterInput}
               >
                 <Filter size={12} />

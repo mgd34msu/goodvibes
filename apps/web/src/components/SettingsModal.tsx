@@ -563,6 +563,7 @@ export function SettingsModal(props: {
                   key={id}
                   type="button"
                   className={`gv-nav-item ${section === id ? 'active' : ''}`}
+                  aria-current={section === id ? 'page' : undefined}
                   style={q && !hasSearchHit ? { opacity: 0.45 } : undefined}
                   onClick={() => setSection(id)}
                 >
@@ -609,6 +610,7 @@ export function SettingsModal(props: {
                       key={e.title}
                       type="button"
                       className={`gv-btn ${section === e.section ? 'gv-btn-accent' : ''}`}
+                      aria-current={section === e.section ? 'page' : undefined}
                       onClick={() => setSection(e.section)}
                     >
                       {sectionMeta[e.section] === SETTINGS_SECTION_META[e.section] ? e.title : sectionMeta[e.section].title}
@@ -631,6 +633,7 @@ export function SettingsModal(props: {
                           key={t}
                           type="button"
                           className={`gv-segmented-btn ${theme === t ? 'active' : ''}`}
+                          aria-pressed={theme === t}
                           onClick={() => onChangeTheme(t)}
                         >
                           {t[0]!.toUpperCase() + t.slice(1)}
@@ -662,8 +665,8 @@ export function SettingsModal(props: {
                   <strong>Spacing, motion and chats</strong>
                   <div className="gv-row-wrap">
                     <div className="gv-segmented" role="group" aria-label="Spacing">
-                      <button type="button" className={`gv-segmented-btn ${density === 'comfortable' ? 'active' : ''}`} onClick={() => onChangeDensity('comfortable')}>Comfortable</button>
-                      <button type="button" className={`gv-segmented-btn ${density === 'compact' ? 'active' : ''}`} onClick={() => onChangeDensity('compact')}>Compact</button>
+                      <button type="button" className={`gv-segmented-btn ${density === 'comfortable' ? 'active' : ''}`} aria-pressed={density === 'comfortable'} onClick={() => onChangeDensity('comfortable')}>Comfortable</button>
+                      <button type="button" className={`gv-segmented-btn ${density === 'compact' ? 'active' : ''}`} aria-pressed={density === 'compact'} onClick={() => onChangeDensity('compact')}>Compact</button>
                     </div>
                     <label className="gv-check-label">
                       <input type="checkbox" checked={reducedMotion} onChange={(e) => onChangeReducedMotion(e.target.checked)} />

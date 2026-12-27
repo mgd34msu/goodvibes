@@ -1042,13 +1042,13 @@ export function ConnectionGate(props: {
           {/* Not loaded later: this view opens when the service that would send it is away. */}
           <OidcSsoLoginButton daemonUrl={wsUrl} />
           <div className="gv-segmented" role="group" aria-label="How to connect">
-            <button type="button" className={`gv-segmented-btn ${mode === 'direct' ? 'active' : ''}`} onClick={() => setMode('direct')}>
+            <button type="button" className={`gv-segmented-btn ${mode === 'direct' ? 'active' : ''}`} aria-pressed={mode === 'direct'} onClick={() => setMode('direct')}>
               Access Token
             </button>
-            <button type="button" className={`gv-segmented-btn ${mode === 'pair' ? 'active' : ''}`} onClick={() => setMode('pair')}>
+            <button type="button" className={`gv-segmented-btn ${mode === 'pair' ? 'active' : ''}`} aria-pressed={mode === 'pair'} onClick={() => setMode('pair')}>
               Pairing Code
             </button>
-            <button type="button" className={`gv-segmented-btn ${mode === 'relay' ? 'active' : ''}`} onClick={() => setMode('relay')}>
+            <button type="button" className={`gv-segmented-btn ${mode === 'relay' ? 'active' : ''}`} aria-pressed={mode === 'relay'} onClick={() => setMode('relay')}>
               Relay
             </button>
           </div>
@@ -1456,6 +1456,7 @@ export function PluginPromptModal(props: {
               key={choice}
               type="button"
               className={`gv-btn ${selectedChoice === choice ? 'gv-btn-accent' : ''}`}
+              aria-pressed={selectedChoice === choice}
               style={{ flex: 'none', justifyContent: 'flex-start', textAlign: 'left', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}
               disabled={submitting}
               onClick={() => setSelectedChoice(choice)}

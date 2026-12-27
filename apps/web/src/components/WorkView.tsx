@@ -478,6 +478,7 @@ export function WorkView(props: {
               key={t}
               type="button"
               className={`gv-btn ${subTab === t ? 'gv-btn-accent' : ''}`}
+              aria-pressed={subTab === t}
               onClick={() => setSubTab(t)}
             >
               {t === 'contracts'
@@ -565,6 +566,7 @@ export function WorkView(props: {
                     key={c.id}
                     type="button"
                     className={`gv-nav-item ${selectedContractId === c.id ? 'active' : ''}`}
+                    aria-current={selectedContractId === c.id ? 'true' : undefined}
                     data-row={c.id}
                     onClick={() => setSelectedContractId(c.id)}
                   >

@@ -45,6 +45,21 @@ describe('what a program asks of a reply', () => {
     expect([text, keeper.end]).toEqual(['12345678', 'length']);
   });
 
+  test('thinking that takes the whole length goes out again once, never without end', async () => {
+    const keeper = new WishKeeper({ longest: 2 });
+    const told: (number | undefined)[] = [];
+    const again: boolean[] = [];
+    for (let i = 0; i < 2; i += 1) {
+      await keeper.ask(new AbortController().signal, { onDelta: () => {} }, async (_signal, _callbacks, wished) => {
+        told.push(wished?.longest);
+        wished?.onTaken?.(2);
+        return { text: '', toolCalls: [], finishReason: 'length', usage: { inputTokens: 1, outputTokens: 2 } };
+      });
+      again.push(keeper.isToRepeat);
+    }
+    expect([told, again]).toEqual([[2, undefined], [true, false]]);
+  });
+
   test('only what has the form counts, and what is wrong with the rest can be said', () => {
     const schema = {
       type: 'object', required: ['name'], additionalProperties: false,

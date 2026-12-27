@@ -1,14 +1,13 @@
 /** What a program asks of a whole reply: where it ends, how long and in which form it is, and how many of it there are. */
 import { firstChars } from '@goodvibes/contracts';
 import { inForm, type AnswerForm } from './answer-form.ts';
-import { estimateTextTokens } from './compaction.ts';
 import type { WishedFields } from './wished-fields.ts';
 import { deduplicateToolCallIds, isTruncatedStopReason, type ConversationMessage, type ParsedLlmResponse } from './wire-shared.ts';
 
 export interface ReplyWishes {
   /** The reply ends before the first of these. */
   readonly stop?: readonly string[] | undefined;
-  /** The most tokens the model writes for it, with its thinking and its calls of tools. */
+  /** The most tokens of its text. What the model writes for its work with tools doesn't count: that can be long before the first word of the answer. */
   readonly longest?: number | undefined;
   readonly temperature?: number | undefined;
   readonly form?: AnswerForm | undefined;
@@ -51,8 +50,12 @@ export class WishKeeper {
   end: 'stop' | 'length' | undefined;
   /** All of the text that has gone out; only kept when a stop text or a length was asked for. */
   written = '';
-  /** The tokens the answer can still have. */
+  /** The tokens the text can still have. */
   left: number | undefined;
+  /** Whether the last request came only as far as the model's thinking, because of the limit. It goes out once more, without one. */
+  isToRepeat = false;
+  /** A step of the work was longer than the text may be, so the provider is told no limit any more. */
+  #isWorkLonger = false;
   /** The end of the text so far, when a stop text may begin in it. */
   #held = '';
   #before = '';
@@ -109,14 +112,15 @@ export class WishKeeper {
       return request(signal, callbacks, temperature === undefined ? undefined : { temperature });
     }
     const over = new AbortController();
+    const told = this.#isWorkLonger ? undefined : left;
     let taken: number | undefined;
     let chars = 0;
-    const counted = (send: ((piece: string) => void) | undefined) => (piece: string): void => {
+    const onDelta = (piece: string): void => {
       if (this.#isOver()) return;
-      // For a provider that doesn't let itself be told a length, the tokens are estimated here.
+      // When the provider knows of no limit, the tokens are estimated here.
       const part = firstChars(piece, left === undefined || taken !== undefined ? Infinity : left * 4 - chars);
       chars += part.length;
-      if (part) send?.(part);
+      if (part) callbacks.onDelta(part);
       if (part.length < piece.length && !this.#isOver()) this.end = 'length';
       if (this.#isOver()) over.abort();
     };
@@ -124,20 +128,24 @@ export class WishKeeper {
     try {
       res = await request(
         AbortSignal.any([signal, over.signal]),
-        { onDelta: counted(callbacks.onDelta), onThinkingDelta: counted(callbacks.onThinkingDelta) },
-        { temperature, longest: left, onTaken: (longest) => { taken = longest; } },
+        { ...callbacks, onDelta },
+        // Some formats always name a limit, which is the model's own when none is told here.
+        { temperature, longest: told, onTaken: (longest) => { taken = told && longest; } },
       );
     } catch (err) {
       if (!this.#isOver() || signal.aborted) throw err;
       res = { text: '', toolCalls: [] };
     }
+    this.isToRepeat = false;
     if (left !== undefined) {
-      const said = res.usage?.outputTokens || undefined;
-      const calls = res.toolCalls.reduce((sum, call) => sum + estimateTextTokens(JSON.stringify(call.args)), 0);
-      this.left = Math.max(0, left - (said ?? Math.ceil(chars / 4) + calls));
+      const said = res.usage?.outputTokens || Infinity;
+      this.left = Math.max(0, left - Math.min(said, Math.ceil(chars / 4)));
       // Models have limits of their own, after which the reply goes on in another answer. Not every provider counts to the last token.
-      const isOwnLimit = taken !== left || (said !== undefined && said < left * 0.9);
-      if (!this.#isOver() && !isOwnLimit && isTruncatedStopReason(res.finishReason)) this.end = 'length';
+      if (!this.#isOver() && taken === left && said >= left * 0.9 && isTruncatedStopReason(res.finishReason)) {
+        this.isToRepeat = chars === 0 && res.toolCalls.length === 0;
+        this.#isWorkLonger = this.isToRepeat || res.toolCalls.length > 0;
+        if (!this.#isWorkLonger) this.end = 'length';
+      }
     }
     // Thinking that belongs to a longer answer is of no use with a shorter one.
     return this.#isOver() ? { ...res, toolCalls: [], ...(this.end === 'stop' ? { thinkingBlocks: undefined } : {}) } : res;
@@ -187,6 +195,11 @@ export async function anotherAnswer(
     const sent = messages;
     let text = '';
     const res = await keeper.ask(signal, { onDelta: (delta) => { text += keeper.pass(delta); } }, (...call) => request(sent, ...call));
+    if (keeper.isToRepeat) {
+      // Once at most.
+      tries -= 1;
+      continue;
+    }
     const isTruncated = isTruncatedStopReason(res.finishReason);
     const isLast = keeper.end !== undefined || keeper.left === 0 || tries >= MAX_FORM_REPAIRS;
     const isGoingOn = isTruncated && !isLast && res.toolCalls.length === 0;

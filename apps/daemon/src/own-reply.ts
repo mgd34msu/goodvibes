@@ -151,12 +151,12 @@ export class OwnReply {
     return given.map((answer, i) => ({ ...answer, text: i === 0 ? this.content : this.beforePause + answer.text }));
   }
 
-  /** The reply goes on in another turn, to this message. What the program allows it is less by what was written already. */
+  /** The reply goes on in another turn, to this message. What the program allows it is less by what was written already, about 4 characters a token. */
   private askAgainFor(messageId: string): void {
     if (!this.wishes) return;
     const { askedReplies } = this.deps;
     const { longest } = this.wishes;
-    const wishes = longest === undefined ? this.wishes : { ...this.wishes, longest: Math.max(1, longest - (this.tokens?.output ?? 0)) };
+    const wishes = longest === undefined ? this.wishes : { ...this.wishes, longest: Math.max(1, longest - Math.ceil(this.written.length / 4)) };
     askedReplies.delete(this.askedFor);
     askedReplies.set(messageId, { wishes, onAnswers: (answers) => { this.given = answers; } });
     this.askedFor = messageId;

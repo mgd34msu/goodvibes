@@ -78,7 +78,7 @@ flowchart LR
 
 - Every state mutation commits atomically in SQLite (`events`, materialized projections, idempotency receipts, outbox effects).
 - Clients reconnect with their last seen `cursor` and receive exact missed deltas without full-state polling.
-- A program that asks at `/v1/chat/completions` gets a reply as it wants it: one that ends before a text of `stop` or after `max_tokens` (or `max_completion_tokens`, which count all that the model writes for the reply), in the form of `response_format`, and `n` answers at once. The work before the answer is done once. `temperature` goes to the models that take it. `finish_reason` is `length` when the reply could have gone on, and `refusal` is set when the model did not write in the form that was asked for.
+- A program that asks at `/v1/chat/completions` gets a reply as it wants it: one that ends before a text of `stop` or after `max_tokens` (or `max_completion_tokens`), in the form of `response_format`, and `n` answers at once. The work with tools before the answer is done once and does not count for `max_tokens`. `temperature` goes to the models that take it. `finish_reason` is `length` when the reply could have gone on, and `refusal` is set when the model did not write in the form that was asked for.
 - New sessions inherit persisted defaults (`drivers.default`, `autonomy.level`, and the model kept for that driver: `model.default` for `native`, `drivers.<program>.model` for the others) directly inside `SessionEngine.createSession`.
 
 ---

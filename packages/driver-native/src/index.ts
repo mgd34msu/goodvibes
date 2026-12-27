@@ -1512,7 +1512,8 @@ export class NativeAgentDriver implements AgentDriver {
           const callSignal = extra?.signal ?? localAbort.signal;
           const window = this.contextWindows.resolve(mdl);
           const isWindowKnown = window.provenance !== 'fallback' && window.provenance !== 'accepted_floor';
-          const wished = extra?.wished && { ...extra.wished, longest: shorter(extra.wished.longest, this.modelCatalog.listedLimits(mdl)?.maxOutputTokens) };
+          const asked = extra?.wished;
+          const wished = asked?.longest === undefined ? asked : { ...asked, longest: shorter(asked.longest, this.modelCatalog.listedLimits(mdl)?.maxOutputTokens) };
           /**
            * Some providers refuse a request that is longer than the window together with its longest answer. The
            * Anthropic format wants one named; in the others it is named only for a provider or a program that does so.
@@ -1911,7 +1912,7 @@ export class NativeAgentDriver implements AgentDriver {
             let recoveredUsageAccounted = false;
             try {
               if (keeper.left === 0) {
-                // What the program allows went into the work so far.
+                // The text before the work took all the program allows.
                 keeper.end = 'length';
                 res = { text: '', toolCalls: [] };
               } else {
@@ -2269,6 +2270,13 @@ export class NativeAgentDriver implements AgentDriver {
 
             if (res.usage && !recoveredUsageAccounted) {
               accountRoundUsage(res.usage, resolvedModel, activeWireMessageCount, preCallMutationSeq);
+            }
+
+            if (keeper.isToRepeat) {
+              // Once in a reply at most, and none of its rounds.
+              pendingRepairContext = activeRepairContext;
+              round -= 1;
+              continue;
             }
 
             // Ensure tool call IDs are globally unique across all prior rounds in history

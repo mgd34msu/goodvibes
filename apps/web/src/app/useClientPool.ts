@@ -161,6 +161,8 @@ export interface UseClientPoolResult {
   readonly clientOfMachine: (envId: string) => GoodVibesClient | null;
   readonly signedOut: boolean;
   readonly activePhoneExecutor: PhoneNodeExecutor | undefined;
+  /** Has the page find its connection as when it was loaded, for one that a share link did not let in. */
+  readonly startAgain: () => void;
   /** `shareLink`: a share link has let the page in. */
   readonly handleReconnect: (wsUrl: string, token: string, shareLink?: boolean) => void;
   readonly handleReconnectRelay: (
@@ -446,6 +448,12 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     })));
   }, [activeEnvIdRef]);
 
+  const [startNth, setStartNth] = useState(0);
+  const startAgain = useCallback((): void => {
+    manualRemoteOverrideRef.current = false;
+    setStartNth((nth) => nth + 1);
+  }, []);
+
   // Initial daemon bootstrap on mount
   useEffect(() => {
     let active = true;
@@ -569,6 +577,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     listPairings,
     rawClientRef,
     setBlockedExternalNotice,
+    startNth,
   ]);
 
   // Listen for local phone-node bind/unbind changes so daemon command dispatch attaches immediately
@@ -1384,6 +1393,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     clientOfMachine,
     signedOut,
     activePhoneExecutor,
+    startAgain,
     handleReconnect,
     handleReconnectRelay,
     handleSwitchPoolEnvironment,

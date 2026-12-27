@@ -433,6 +433,7 @@ export function App() {
     clientOfMachine,
     signedOut,
     activePhoneExecutor,
+    startAgain,
     handleReconnect,
     handleReconnectRelay,
     handleSwitchPoolEnvironment,
@@ -719,7 +720,9 @@ export function App() {
     forgetShareLink();
     setShareLink(undefined);
     initialPairPendingRef.current = false;
-    if (sharePageState() === 'opened') setSharePageState(undefined);
+    if (sharePageState() !== 'opened') return;
+    setSharePageState(undefined);
+    startAgain();
   };
 
   const onShareLinkOpened = (opened: ShareRedeemSuccess): void => {

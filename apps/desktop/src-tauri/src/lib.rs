@@ -275,6 +275,16 @@ async fn open_preview_window(
 }
 
 #[tauri::command]
+fn is_preview_window_open(app: tauri::AppHandle) -> bool {
+    app.get_webview_window(PREVIEW_WINDOW_LABEL).is_some()
+}
+
+/// The pages offer to close it only while it is there.
+pub(crate) fn tell_of_preview_window(app: &tauri::AppHandle, is_open: bool) {
+    emit_webview_app_event(app, "goodvibes:preview-window", &is_open);
+}
+
+#[tauri::command]
 async fn close_preview_window(app: tauri::AppHandle) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || close_preview_window_blocking(&app))
         .await
@@ -391,7 +401,7 @@ fn build_window(app: &tauri::AppHandle, route: Option<&str>, nth: Option<usize>)
     let seq = NEXT_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
     let label = format!("goodvibes-win-{seq}");
     let url = WebviewUrl::App(PathBuf::from(safe_route));
-    let win = WebviewWindowBuilder::new(app, &label, url)
+    WebviewWindowBuilder::new(app, &label, url)
         .title("GoodVibes")
         .inner_size(1280.0, 820.0)
         .min_inner_size(860.0, 580.0)
@@ -400,13 +410,6 @@ fn build_window(app: &tauri::AppHandle, route: Option<&str>, nth: Option<usize>)
         .initialization_script(nth.map(|nth| format!("window.goodvibesWindow = {nth};")).unwrap_or_default())
         .build()
         .map_err(|e| format!("Failed to open new window: {e}"))?;
-    let app_handle = app.clone();
-    let win_label = label.clone();
-    win.on_window_event(move |ev| {
-        if matches!(ev, tauri::WindowEvent::Destroyed) {
-            cleanup_window_zoom_state(&app_handle, &win_label);
-        }
-    });
     Ok(label)
 }
 
@@ -419,17 +422,13 @@ fn find_primary_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
     windows.get(label).cloned()
 }
 
-fn focused_or_primary_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
-    let windows = app.webview_windows();
-    for win in windows.values() {
-        if win.is_focused().unwrap_or(false) {
-            return Some(win.clone());
-        }
-    }
-    find_primary_window(app)
+/// What "Reload" and the zoom are for: the window with the focus, also when that is the preview.
+fn focused_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+    let focused = app.webview_windows().into_values().find(|win| win.is_focused().unwrap_or(false));
+    focused.or_else(|| window_in_front(app))
 }
 
-/// The window used last, also while a menu or the tray has the focus.
+/// The window of GoodVibes used last, also while a menu, the tray or the preview has the focus.
 fn window_in_front(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
     let label = app
         .state::<WindowHosts>()
@@ -439,7 +438,7 @@ fn window_in_front(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
         .and_then(|shown| shown.in_front.clone());
     label
         .and_then(|label| app.get_webview_window(&label))
-        .or_else(|| focused_or_primary_window(app))
+        .or_else(|| find_primary_window(app))
 }
 
 fn focus_window(win: &tauri::WebviewWindow) {
@@ -464,6 +463,7 @@ fn escape_js_json_literal(json: &str) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
+/// Tells every window of GoodVibes. The page in the preview window is somebody else's and hears nothing of it.
 pub(crate) fn emit_webview_app_event<T: Serialize>(
     app: &tauri::AppHandle,
     event_name: &str,
@@ -478,8 +478,10 @@ pub(crate) fn emit_webview_app_event<T: Serialize>(
         let script = format!(
             "window.dispatchEvent(new CustomEvent({js_name}, {{ detail: {js_detail} }}));"
         );
-        for win in app.webview_windows().values() {
-            let _ = win.eval(&script);
+        for (label, win) in app.webview_windows() {
+            if label != PREVIEW_WINDOW_LABEL {
+                let _ = win.eval(&script);
+            }
         }
     }
 }
@@ -903,6 +905,11 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::Destroyed => {
+                cleanup_window_zoom_state(window.app_handle(), window.label());
+                if window.label() == PREVIEW_WINDOW_LABEL {
+                    tell_of_preview_window(window.app_handle(), false);
+                    return;
+                }
                 end_recording(window.label());
                 forget_files_of(window.label());
                 note_shown_hosts(window.app_handle(), |shown| {
@@ -975,7 +982,7 @@ pub fn run() {
                         });
                     }
                     "open-settings" => {
-                        if let Some(win) = focused_or_primary_window(app_handle) {
+                        if let Some(win) = window_in_front(app_handle) {
                             focus_window(&win);
                             emit_webview_window_event(&win, "goodvibes:open-settings", &());
                         } else {
@@ -986,27 +993,28 @@ pub fn run() {
                         }
                     }
                     "view-reload" => {
-                        if let Some(win) = focused_or_primary_window(app_handle) {
+                        if let Some(win) = focused_window(app_handle) {
                             let _ = win.reload();
                         }
                     }
                     "toggle-inspector" => {
-                        if let Some(win) = focused_or_primary_window(app_handle) {
+                        if let Some(win) = window_in_front(app_handle) {
+                            focus_window(&win);
                             emit_webview_window_event(&win, "goodvibes:toggle-inspector", &());
                         }
                     }
                     "zoom-in" => {
-                        if let Some(win) = focused_or_primary_window(app_handle) {
+                        if let Some(win) = focused_window(app_handle) {
                             apply_window_zoom(app_handle, &win, ZoomAction::In);
                         }
                     }
                     "zoom-out" => {
-                        if let Some(win) = focused_or_primary_window(app_handle) {
+                        if let Some(win) = focused_window(app_handle) {
                             apply_window_zoom(app_handle, &win, ZoomAction::Out);
                         }
                     }
                     "zoom-reset" => {
-                        if let Some(win) = focused_or_primary_window(app_handle) {
+                        if let Some(win) = focused_window(app_handle) {
                             apply_window_zoom(app_handle, &win, ZoomAction::Reset);
                         }
                     }
@@ -1056,7 +1064,6 @@ pub fn run() {
                 let _ = win.set_focus();
 
                 let win_clone = win.clone();
-                let main_app_handle = app.handle().clone();
                 let debouncer = Arc::new(WindowStateDebouncer::new());
                 win.on_window_event(move |ev| match ev {
                     tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
@@ -1065,9 +1072,6 @@ pub fn run() {
                     tauri::WindowEvent::CloseRequested { .. } => {
                         debouncer.cancel_pending();
                         persist_window_state_now(&win_clone);
-                    }
-                    tauri::WindowEvent::Destroyed => {
-                        cleanup_window_zoom_state(&main_app_handle, "main");
                     }
                     _ => {}
                 });
@@ -1113,6 +1117,7 @@ pub fn run() {
             remove_desktop_host,
             show_desktop_host,
             open_preview_window,
+            is_preview_window_open,
             close_preview_window,
             capture_desktop_screenshot,
             transcribe_desktop_speech,

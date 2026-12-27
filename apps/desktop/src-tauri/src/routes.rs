@@ -1,5 +1,6 @@
 use crate::discovery::parse_authority;
 use crate::hosts::is_valid_safe_host_id;
+use crate::preview_window::PREVIEW_WINDOW_LABEL;
 
 /// Strict allowlist validator for opening external URLs from the desktop shell.
 /// Permits standard query strings (`&`, `%`, `=`, `?`, `#`) while rejecting non-HTTP(S) schemes,
@@ -184,7 +185,7 @@ pub fn parse_deep_link_route(raw: &str) -> Result<String, String> {
 }
 
 /// Pick the preferred existing window label: `"main"` if present, otherwise the first live window
-/// in deterministic lexicographical order.
+/// in deterministic lexicographical order. The preview window is none of GoodVibes' own.
 pub fn select_primary_window_label<'a, I>(labels: I) -> Option<&'a str>
 where
     I: IntoIterator<Item = &'a str>,
@@ -194,7 +195,7 @@ where
         if label == "main" {
             return Some(label);
         }
-        if !label.is_empty() && fallback.is_none_or(|cur| label < cur) {
+        if !label.is_empty() && label != PREVIEW_WINDOW_LABEL && fallback.is_none_or(|cur| label < cur) {
             fallback = Some(label);
         }
     }

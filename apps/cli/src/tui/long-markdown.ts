@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { cutAt } from '@goodvibes/contracts';
+import { codeFence, codeOf, cutAt, endsCode, mayEndCode, type CodeFence } from '@goodvibes/contracts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import type { FoldedCode, FullTable } from './cell-grid.ts';
 import {
@@ -18,6 +18,7 @@ import {
 } from './code-rows.ts';
 import { formatMarkdownInline, isTableRow, isTableSeparator, renderMarkdownTable, type MarkdownRow } from './markdown-table.ts';
 import {
+  codeLabel,
   codeLook,
   formatMarkdownProseLine,
   getCodeWidth,
@@ -73,12 +74,11 @@ const cleanCode = (text: string): string[] => stripAllAnsi(text).split('\n');
 /** Markdown as it reads without the marks that are drawn as a style. */
 const withoutMarks = (text: string): string => text.replace(/\*\*|`/g, '');
 
-/** What a line begins as. */
-function lineKind(text: string, from: number, end: number): 'fence' | 'row' | 'picture' | 'prose' {
+/** What a line outside of code begins as. */
+function lineKind(text: string, from: number, end: number): 'row' | 'picture' | 'prose' {
   let start = from;
   while (start < end && (text.charCodeAt(start) === 0x20 || text.charCodeAt(start) === 0x09)) start += 1;
   const mark = start < end ? text.charCodeAt(start) : 0;
-  if (mark === 0x60 && text.startsWith('```', start)) return 'fence';
   if (mark === 0x7c && end - from <= MAX_TABLE_ROW_CHARS) return 'row';
   // It stands as one long line, and its name is all that shows of it.
   if (mark === 0x21 && end - from > PIECE_CHARS && /^!\[[^\]]*\]\(data:image\//.test(text.slice(start, start + 2_000))) return 'picture';
@@ -100,13 +100,14 @@ class LongCode {
   private isCut = false;
   private id = '';
   private readonly start = onceMade(() => this.makeStart());
-  private readonly whole = onceMade(() => cleanCode(this.page.read().slice(this.from, this.to)).join('\n'));
+  private readonly whole = onceMade(() => this.clean(this.from, this.to).join('\n'));
   private opened: { readonly digits: number; readonly groups: RowGroup[] } = { digits: 0, groups: [] };
   private last: { readonly state: string; readonly group: RowGroup } | undefined;
 
   constructor(
     private readonly page: Page,
     private readonly key: string,
+    readonly fence: CodeFence,
     readonly lang: string,
     /** The line that begins it. */
     readonly openedAt: number,
@@ -115,6 +116,10 @@ class LongCode {
     this.to = from;
     // A mark, three spaces and the numbers stand left of it.
     this.cutter = new TextCutter(Math.max(2, getCodeWidth(page.look.columns) - 7));
+  }
+
+  private clean(from: number, to: number): string[] {
+    return cleanCode(codeOf(this.page.read().slice(from, to), this.fence));
   }
 
   add(text: string, from: number, end: number, isWhole = true): void {
@@ -155,7 +160,7 @@ class LongCode {
   }
 
   rows(isOpen: (id: string) => boolean, line: LastLine | undefined): RowGroup[] {
-    this.id ||= replyCodeId(cleanCode(this.page.read().slice(this.from, this.startTo)).join('\n'));
+    this.id ||= replyCodeId(this.clean(this.from, this.startTo).join('\n'));
     const open = isOpen(this.id);
     const lines = this.lines + (line ? 1 : 0);
     const state = `${open}:${lines}:${this.to}`;
@@ -165,20 +170,19 @@ class LongCode {
 
   private makeStart(): RowGroup {
     const { page: { look, code, read }, from, startTo } = this;
-    const text = (): string => read().slice(from, startTo);
     return new RowGroup({
       cols: look.cols,
       estimate: REPLY_CODE_LINES,
-      draw: () => placeCode(paintReplyCodeStart(cleanCode(text()).join('\n'), this.lang, getCodeWidth(look.columns), code), look.cols),
-      text,
+      draw: () => placeCode(paintReplyCodeStart(this.clean(from, startTo).join('\n'), this.lang, getCodeWidth(look.columns), code), look.cols),
+      text: () => read().slice(from, startTo),
       key: `${this.key}:start`,
       version: coloursOf(code),
     });
   }
 
   private makeLast(open: boolean, lines: number): RowGroup {
-    const { page: { look, code, read }, from, to, startTo, isCut } = this;
-    const folds: FoldedCode = { id: this.id, open, get code() { return oneBreak(read().slice(from, to)); } };
+    const { page: { look, code, read }, fence, from, to, startTo, isCut } = this;
+    const folds: FoldedCode = { id: this.id, open, get code() { return codeOf(oneBreak(read().slice(from, to)), fence); } };
     return new RowGroup({
       cols: look.cols,
       estimate: 1,
@@ -207,8 +211,9 @@ class LongCode {
       version: () => `${this.isOver}:${code.highlighter?.generation}`,
       draw: (text) => {
         const coloured = this.isOver && this.to - this.from <= MAX_HIGHLIGHT_INPUT_CHARS ? code : { ...code, highlighter: undefined };
-        const roles = pieceRoles(this.whole, cleanCode(text), piece, lang, coloured);
-        const place = { first: piece.line + 1, digits, lang, goesOn: piece.join !== undefined };
+        const goesOn = piece.join !== undefined;
+        const roles = pieceRoles(this.whole, cleanCode(goesOn ? text : codeOf(text, this.fence)), piece, lang, coloured);
+        const place = { first: piece.line + 1, digits, lang, goesOn };
         return placeCode(paintReplyCodeLines(roles, place, getCodeWidth(look.columns), code), look.cols);
       },
     });
@@ -337,26 +342,26 @@ export class LongMarkdown {
 
   private takeLine(text: string, from: number, nl: number): void {
     const end = nl > from && text.charCodeAt(nl - 1) === 0x0d ? nl - 1 : nl;
-    const kind = lineKind(text, from, end);
+    const line = text.slice(from, end);
     if (this.code) {
-      if (kind === 'fence') this.endCode(end);
-      else this.addCode(text, from, end);
-    } else if (kind === 'row' && isTableRow(text.slice(from, end))) {
+      const over = endsCode(line, this.code.fence);
+      if (!over) this.addCode(text, from, end);
+      else this.endCode(over === 'with' ? end : this.code.size.end);
+      if (over !== 'before') return;
+    }
+    const fence = codeFence(line);
+    const kind = lineKind(text, from, end);
+    if (!fence && kind === 'row' && isTableRow(line)) {
       if (!this.table) this.tableAt = from;
       this.table ??= new LongTable(this.page!, `${this.key}:${from}`, from);
       this.table.add(text, from, end);
       if (this.table.isLong) this.place(this.table);
-    } else {
-      this.endTable();
-      if (kind === 'fence') {
-        const label = sanitizeDisplayText(text.slice(from, Math.min(end, from + 1_000)).trimStart().slice(3));
-        this.code = new LongCode(this.page!, `${this.key}:${from}`, label.toLowerCase().split(/\s+/)[0] || 'code', from, nl + 1);
-      } else if (kind === 'picture') {
-        this.addTogether(from, end, 1, 1);
-      } else {
-        this.addProse(text, from, end);
-      }
+      return;
     }
+    this.endTable();
+    if (fence) this.code = new LongCode(this.page!, `${this.key}:${from}`, fence, codeLabel(fence), from, nl + 1);
+    else if (kind === 'picture') this.addTogether(from, end, 1, 1);
+    else this.addProse(text, from, end);
   }
 
   private addProse(text: string, from: number, end: number, isWhole = true): void {
@@ -373,6 +378,7 @@ export class LongMarkdown {
   private place(part: LongCode | LongTable): void {
     if (part.isPlaced) return;
     part.isPlaced = true;
+    if (part instanceof LongCode && part.fence.lead) this.prose.addLines(part.openedAt, part.openedAt + part.fence.lead.length, 1, 1);
     this.prose.close();
     this.placeProse();
     this.parts.push(part);
@@ -419,16 +425,16 @@ export class LongMarkdown {
   private build(isCodeOpen: (id: string) => boolean): RowGroup[] {
     const text = this.source;
     let line: LastLine | undefined = this.at < text.length ? { from: this.at, end: text.length } : undefined;
-    const kind = line && lineKind(text, line.from, line.end);
+    const last = text.slice(this.at);
+    if (this.code && last.trim() && endsCode(last, this.code.fence) === 'before') this.endCode(this.code.size.end);
     if (line && this.code) {
-      // It may be the end of the code.
-      if (kind === 'fence' || /^\s*`{1,2}$/.test(text.slice(line.from, line.from + 200))) line = undefined;
+      if (!last.trim() || mayEndCode(last, this.code.fence)) line = undefined;
       else this.addCode(text, line.from, line.end, false);
-    } else if (line && kind === 'picture') {
-      line = undefined;
-    } else if (line && kind === 'prose') {
-      if (line.end - line.from > PIECE_CHARS) this.endTable();
-      if (!this.table) this.addProse(text, line.from, line.end, false);
+    } else if (line && !codeFence(last)) {
+      const kind = lineKind(text, line.from, line.end);
+      if (kind === 'prose' && line.end - line.from > PIECE_CHARS) this.endTable();
+      if (kind === 'prose' && !this.table) this.addProse(text, line.from, line.end, false);
+      if (kind === 'picture') line = undefined;
     }
     const rows: RowGroup[] = [];
     for (const part of this.parts) {

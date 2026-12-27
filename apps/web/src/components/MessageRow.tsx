@@ -192,6 +192,9 @@ function NamedFiles({ files }: { readonly files: readonly FileInMessage[] }) {
   );
 }
 
+/** What a program that is connected has written can lack its ID. */
+const keyOfAttachment = ({ id }: AttachmentRecord, at: number): string => (typeof id === 'string' && id ? id : `att_${at}`);
+
 export interface MessageRowProps {
   readonly message: MessageRecord;
   readonly index: number;
@@ -264,12 +267,12 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     onExportMarkdown,
     onNotify,
   } = props;
-  const [openDocAttachment, setOpenDocAttachment] = useState<{
+  const [openDocument, setOpenDocument] = usePlaceState<{
     readonly key: string;
     readonly kind: DocumentArtifactKind;
     readonly name: string;
-    readonly attachment: AttachmentRecord;
-  } | null>(null);
+  } | null>(`message.document ${m.id}`, null);
+  const documentShown = openDocument && m.attachments?.find((att, at) => att && keyOfAttachment(att, at) === openDocument.key);
   const { text: displayContent, files: namedFiles, outputs } = useMemo(
     () => (m.role === 'user' ? sentParts(content) : { text: content, files: [], outputs: [] }),
     [m.role, content],
@@ -385,21 +388,21 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
               if (!att || typeof att !== 'object') return null;
               const mime = typeof att.mimeType === 'string' ? att.mimeType.trim() : '';
               const name = typeof att.name === 'string' && att.name.trim() ? att.name : 'attachment';
-              const key = typeof att.id === 'string' && att.id ? att.id : `att_${attIdx}`;
+              const key = keyOfAttachment(att, attIdx);
               if (attachedPictureType(att)) {
                 return <AttachedPicture key={key} client={client} sessionId={m.sessionId} messageId={m.id} attachment={att} maxHeight={140} />;
               }
               const docKind = detectDocumentKind(mime, name);
               // The service draws the pages of a PDF, so its contents need not be here.
               if (docKind && (att.dataBase64 || att.storedAs || (docKind === 'pdf' && att.dataLeftOut))) {
-                const isOpen = openDocAttachment?.key === key;
+                const isOpen = openDocument?.key === key;
                 return (
                   <button
                     key={key}
                     type="button"
                     className={`gv-pill ${isOpen ? 'gv-pill-ok' : ''}`}
                     style={{ cursor: 'pointer' }}
-                    onClick={() => setOpenDocAttachment(isOpen ? null : { key, kind: docKind, name, attachment: att })}
+                    onClick={() => setOpenDocument(isOpen ? null : { key, kind: docKind, name })}
                   >
                     <Paperclip size={11} /> {docKind.toUpperCase()} · {name} ({isOpen ? 'Hide' : 'Preview'})
                   </button>
@@ -411,14 +414,15 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
               return <span key={key} className="gv-pill"><Paperclip size={11} /> {name}</span>;
             })}
           </div>
-          {openDocAttachment && (
-            <Suspense fallback={<div className="gv-card gv-muted">Loading {openDocAttachment.kind.toUpperCase()} preview…</div>}>
+          {openDocument && documentShown && (
+            <Suspense fallback={<div className="gv-card gv-muted">Loading {openDocument.kind.toUpperCase()} preview…</div>}>
               <DocumentArtifactViewer
-                kind={openDocAttachment.kind}
-                title={openDocAttachment.name}
-                dataBase64OrUri={openDocAttachment.attachment.dataBase64}
-                stored={storedFileOf(client, m.sessionId, m.id, openDocAttachment.attachment)}
-                pdf={pdfOfMessage(client, m.sessionId, m.id, openDocAttachment.attachment)}
+                id={`${m.id} ${openDocument.key}`}
+                kind={openDocument.kind}
+                title={openDocument.name}
+                dataBase64OrUri={documentShown.dataBase64}
+                stored={storedFileOf(client, m.sessionId, m.id, documentShown)}
+                pdf={pdfOfMessage(client, m.sessionId, m.id, documentShown)}
               />
             </Suspense>
           )}

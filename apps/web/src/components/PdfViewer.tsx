@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut } from 'lucide-react';
 import { whyNotDone } from '@goodvibes/client-runtime';
+import { placeBefore, usePlaceState } from '../lib/page-place.ts';
 import {
   layoutOf,
   pageAt,
@@ -84,12 +85,13 @@ function seenOf(box: HTMLElement): Part {
 }
 
 /** The pages of a PDF below each other, with their text to be selected and searched. */
-export function PdfViewer({ name, file, ask }: ShownPdf) {
+export function PdfViewer({ id, name, file, ask }: ShownPdf) {
   const [pdf] = useState(() => new PdfPages(readOf(file)));
   const version = useSyncExternalStore(pdf.subscribe, pdf.getVersion, pdf.getVersion);
   const isConnected = useIsConnected();
   const [room, setRoom] = useState(0);
-  const [zoom, setZoom] = useState(1);
+  const zoomName = `pdf.zoom ${id}`;
+  const [zoom, setZoom] = usePlaceState(zoomName, 1);
   const [current, setCurrent] = useState(1);
   const box = useRef<HTMLDivElement | null>(null);
   /** What stands at the top of the box: a page, and how far into it. */
@@ -101,10 +103,10 @@ export function PdfViewer({ name, file, ask }: ShownPdf) {
   const showIt = useCallback((): void => {
     if (newestAsk.current) pdf.press(newestAsk.current.byPress());
   }, [pdf]);
-  const isOpening = useRef(true);
+  // With a press, unless it was open when the app was loaded again
+  const isOpening = useRef(placeBefore(zoomName) === undefined);
   useEffect(() => {
     if (!canAsk) return undefined;
-    // It was opened with a press.
     if (isOpening.current) showIt();
     isOpening.current = false;
     pdf.connect((question, signal) => newestAsk.current?.quietly(question, signal) ?? Promise.reject(new Error('there is no connection.')));

@@ -13,6 +13,7 @@ import {
 } from '../lib/document-parsers.ts';
 import { lazy, loadPart } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeAtob, safeCopyText } from '../lib/safe-browser.ts';
 import { saveFile } from '../lib/save-file.ts';
@@ -136,7 +137,7 @@ export function ArtifactsPanel(props: {
   const { open, client, messages, isLoading, activeCwd, onClose, onNotify } = props;
   const isOnThisComputer = useIsOnThisComputer();
   const artifacts = useMemo(() => extractSessionArtifacts(messages), [messages]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = usePlaceState<string | null>('chat.files.shown', null);
   const [download, setDownload] = useState<{ readonly id: string; readonly percent: number; readonly stop: () => void } | null>(null);
   const portalTarget = useModalPortalTarget();
   const backdropRef = useRef<HTMLDivElement | null>(null);
@@ -354,6 +355,7 @@ export function ArtifactsPanel(props: {
                   ) : canShowDocument && activeDocKind ? (
                     <Suspense fallback={<div className="gv-card gv-muted">Loading {activeDocKind.toUpperCase()} viewer…</div>}>
                       <DocumentArtifactViewer
+                        id={`files ${active.id}`}
                         kind={activeDocKind}
                         title={active.title.replace(/^Attachment:\s*/i, '')}
                         dataBase64OrUri={stored ? undefined : active.content}

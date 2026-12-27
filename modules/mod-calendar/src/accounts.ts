@@ -4,10 +4,12 @@ import { onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, type KeyPlace
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
+  boundedPieces,
   isRestrictedHost,
   openSafePublic,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
+  readFittingJson,
   requestUntilSilent,
   resolveSafePublicDestination,
   runStatements,
@@ -16,17 +18,16 @@ import {
 import { assertSafeAttendeeEmail, assertSafeCaldavBaseUrl, type RsvpStatus } from './caldav.ts';
 import type { ListedCalendar } from './account-calendars.ts';
 import { GraphFileReader, readGraphEvent, readGraphTime, type GraphEventPayload, type GraphSeriesPayload, type MicrosoftGraphEvent } from './graph-events.ts';
-import { inSlices, MAX_CALENDAR_BYTES, NO_TITLE, tooLargeError } from './ics-parts.ts';
+import { MAX_ANSWER_BYTES } from './ics-files.ts';
+import { ArrivingIcs, inSlices, NO_TITLE } from './ics-parts.ts';
 import type { FileEvent } from './ics-writing.ts';
 import { hasTable } from './migrations.ts';
 import { completeWithSeries, EVER, KEPT_AHEAD_MS, KEPT_BACK_MS, withoutDayAtEnds, type Stretch } from './stretches.ts';
 import { asSyncError, CALENDAR_IS_GONE, CalendarSyncError, movedAway, notReadThere, partlySynced, refusedChange, refusedSync, whyRequestFailed } from './sync-errors.ts';
 import { FIRST_CALENDAR } from './sync-marks.ts';
 
-/** A large feed takes its time. It is given up when it sends nothing for a while. */
-const FEED_SILENCE_MS = 30_000;
-/** How far the size of a feed that is too large is counted. */
-const FEED_COUNTED_BYTES = 4 * MAX_CALENDAR_BYTES;
+/** The stored events of a feed, by its id twice. All of them are in its calendar, which leads to them without reading all others. */
+export const EVENTS_OF_FEED = 'account_id IS NULL AND calendar_id = (SELECT calendar_id FROM mod_calendar_subscriptions WHERE id = ?) AND subscription_id = ?';
 
 export type CalendarAccountProvider = 'google-oauth' | 'msgraph-oauth' | 'caldav';
 
@@ -131,7 +132,6 @@ interface GraphMark {
 const GRAPH_CHANGES_MS = 30 * 86_400_000;
 /** Events that are asked for changes come with their whole texts, so there are fewer of them on a page. */
 const GRAPH_CHANGES_PAGE_SIZE = 50;
-const MAX_GRAPH_CHANGES_PAGES = 400;
 
 function readGraphMark(mark: string | null): GraphMark | undefined {
   try {
@@ -243,12 +243,26 @@ const OWN_FEED_VERSION = 'text:';
 
 const headerText = (raw: string | null | undefined): string => raw?.replace(/[\r\n\0]+/g, '').trim() ?? '';
 
-function feedVersion(resp: Response, pieces: readonly string[]): string {
+/** The text of a feed without the files in it, and its version. `what` names it when there is no room for it. */
+async function readFeed(resp: Response, what: string): Promise<{ readonly pieces: readonly string[]; readonly version: string }> {
   const etag = headerText(resp.headers.get('etag'));
-  if (etag) return etag;
   const digest = createHash('sha256');
-  for (const piece of pieces) digest.update(piece);
-  return `${OWN_FEED_VERSION}${digest.digest('hex')} ${headerText(resp.headers.get('last-modified'))}`.trimEnd();
+  const decoder = new TextDecoder();
+  const text = new ArrivingIcs(what);
+  try {
+    for await (const piece of boundedPieces(resp, MAX_ANSWER_BYTES, what)) {
+      if (!etag) digest.update(piece);
+      text.take(decoder.decode(piece, { stream: true }));
+    }
+  } catch (err) {
+    await resp.body?.cancel().catch(() => {});
+    throw err;
+  }
+  text.take(decoder.decode());
+  return {
+    pieces: text.end(),
+    version: etag || `${OWN_FEED_VERSION}${digest.digest('hex')} ${headerText(resp.headers.get('last-modified'))}`.trimEnd(),
+  };
 }
 
 /** Asks the server for the feed only when it is another than the one with this version. */
@@ -1027,7 +1041,7 @@ export class CalendarAccountRegistry {
     this.assertNotDisposed();
     // Without the others that are invited, the answer would take them away.
     if (!getResp.ok) throw await refusedChange('Google', getResp, true);
-    const existing = (await readBoundedJsonStrict(getResp, MAX_CALENDAR_BYTES, 'Google')) as {
+    const existing = (await readFittingJson(getResp, 'Google')) as {
       etag?: string;
       attendees?: Array<Record<string, unknown>>;
     };
@@ -1114,7 +1128,7 @@ export class CalendarAccountRegistry {
       if (resp.status === 410) return null;
       throw refusedSync('Microsoft', resp.status, whatNow, CALENDAR_IS_GONE);
     }
-    const page = (await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Microsoft')) as T;
+    const page = (await readFittingJson(resp, 'Microsoft')) as T;
     this.assertNotDisposed();
     return page;
   }
@@ -1176,7 +1190,9 @@ export class CalendarAccountRegistry {
       ? graphAddress(known.link)
       : `https://graph.microsoft.com${base}/calendarView/delta?startDateTime=${isoAt(now - KEPT_BACK_MS)}&endDateTime=${isoAt(until + KEPT_AHEAD_MS)}`;
     let isNew = !isAsked;
-    for (let count = 0; count < MAX_GRAPH_CHANGES_PAGES; count += 1) {
+    const listed = new Set<string | undefined>();
+    const trail = new PageTrail();
+    for (;;) {
       const page = await this.readGraphPage(request, url, `odata.maxpagesize=${GRAPH_CHANGES_PAGE_SIZE}`);
       if (page === null && isAsked) return this.readGraphNews(accountId, null, calendarId, now);
       const next = page?.['@odata.nextLink'];
@@ -1184,7 +1200,10 @@ export class CalendarAccountRegistry {
       if (!Array.isArray(page?.value) || (!next && !last)) break;
       if (page.value.length > 0) isNew = true;
       if (!next) return { isNew, mark: JSON.stringify({ link: graphAddress(last!), until } satisfies GraphMark) };
+      const before = listed.size;
+      for (const { id } of page.value) listed.add(id);
       url = graphAddress(next);
+      if (!trail.goesOnTo(url, listed.size - before)) break;
     }
     return { isNew: true, mark: null };
   }
@@ -1304,7 +1323,7 @@ export class CalendarAccountRegistry {
       if (resp.status === 404) return null;
       throw refusedSync('Microsoft', resp.status, CONNECT_WITH_TOKENS);
     }
-    const series = (await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Microsoft')) as GraphSeriesPayload;
+    const series = (await readFittingJson(resp, 'Microsoft')) as GraphSeriesPayload;
     const next = series['exceptionOccurrences@odata.nextLink'];
     if (!next) return series;
     const more = await this.listGraphPages(request, graphAddress(next));
@@ -1384,7 +1403,7 @@ export class CalendarAccountRegistry {
 
   removeSubscription(id: string): boolean {
     const removed = this.db.transaction(() => {
-      if (hasTable(this.db, 'mod_calendar_events')) this.db.query('DELETE FROM mod_calendar_events WHERE subscription_id = ?').run(id);
+      if (hasTable(this.db, 'mod_calendar_events')) this.db.query(`DELETE FROM mod_calendar_events WHERE ${EVENTS_OF_FEED}`).run(id, id);
       this.readSharedFeedsAgain(id);
       // What was deleted counts as long as a feed fills that calendar, or Google or a CalDAV server without an account.
       if (hasTable(this.db, 'mod_calendar_deleted')) {
@@ -1407,9 +1426,9 @@ export class CalendarAccountRegistry {
     return removed;
   }
 
-  /** The next sync of this feed reads all of it, whether it changed or not. */
-  readFeedAgain(id: string): void {
-    this.db.query('UPDATE mod_calendar_subscriptions SET etag = NULL WHERE id = ?').run(id);
+  /** This feed counts as one that was never read: it is due at once, and all of it is read. */
+  readFeedAnew(id: string): void {
+    this.db.query('UPDATE mod_calendar_subscriptions SET etag = NULL, last_synced_at = NULL WHERE id = ?').run(id);
   }
 
   /** Two feeds in one calendar can hold the same event. After one of them loses it, the other is read in full, not "not modified". */
@@ -1443,7 +1462,7 @@ export class CalendarAccountRegistry {
     options?: { readonly deferCommit?: boolean | undefined },
   ): Promise<{
     readonly notModified: boolean;
-    /** The text of the feed, in the pieces it arrived in. */
+    /** The text of the feed without the files in it, in the pieces it arrived in. */
     readonly icsPieces?: readonly string[] | undefined;
     readonly etag?: string | undefined;
     /** The address of the feed from now on, when its server says that it has moved there for good. */
@@ -1471,29 +1490,26 @@ export class CalendarAccountRegistry {
     const rawUrl = await this.resolveCredentialFieldAsync(rawCandidate, true, false);
     if (!rawUrl) throw new Error(`The address of "${sub.label}" can't be read any more. Follow this calendar again with its address.`);
     this.assertNotDisposed();
-    const stalled = new AbortController();
-    const patience = setTimeout(() => stalled.abort(), FEED_SILENCE_MS);
     let resp: Response;
     let movedTo: string | undefined;
-    let icsPieces: readonly string[] = [];
+    let feed: Awaited<ReturnType<typeof readFeed>> | undefined;
     try {
-      const signal = this.disposeSignal ? AbortSignal.any([stalled.signal, this.disposeSignal]) : stalled.signal;
-      ({ response: resp, movedTo } = await this.openFeed(rawUrl, ifFeedChanged(sub.etag), signal, () => patience.refresh()));
-      if (resp.ok) icsPieces = await this.readFeedText(resp, `"${sub.label}"`, () => patience.refresh());
+      resp = await requestUntilSilent('The server of this feed', async (signal) => {
+        const answer = await this.openFeed(rawUrl, ifFeedChanged(sub.etag), signal);
+        ({ movedTo } = answer);
+        return answer.response;
+      }, this.disposeSignal);
+      if (resp.ok) feed = await readFeed(resp, `"${sub.label}"`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      throw stalled.signal.aborted
-        ? new CalendarSyncError('unreachable', 'The address of this feed stopped answering.')
-        : asSyncError(err, scrubSubscriptionErrorMessage(msg, rawUrl));
-    } finally {
-      clearTimeout(patience);
+      throw asSyncError(err, scrubSubscriptionErrorMessage(msg, rawUrl));
     }
     this.assertNotDisposed();
     if (!resp.ok && resp.status !== 304) {
       await resp.body?.cancel().catch(() => {});
       throw refusedSync('The server of this feed', resp.status, 'Follow it again with its new address.');
     }
-    const etag = resp.ok ? feedVersion(resp, icsPieces) : sub.etag;
+    const etag = feed ? feed.version : sub.etag;
     if (etag === sub.etag && etag !== undefined) {
       this.commitSubscriptionSync(subscriptionId, etag, movedTo);
       return { notModified: true, calendarId: sub.calendarId, label: sub.label, etag };
@@ -1501,11 +1517,11 @@ export class CalendarAccountRegistry {
     if (!options?.deferCommit) {
       this.commitSubscriptionSync(subscriptionId, etag, movedTo);
     }
-    return { notModified: false, icsPieces, calendarId: sub.calendarId, label: sub.label, etag, movedTo };
+    return { notModified: false, icsPieces: feed?.pieces ?? [], calendarId: sub.calendarId, label: sub.label, etag, movedTo };
   }
 
-  /** Asks for a feed, also at the addresses its server sends to. No sign-in goes with it. `onAnswer` hears of each that answers. */
-  private async openFeed(url: string, headers: Record<string, string>, signal: AbortSignal, onAnswer: () => void): ReturnType<typeof openSafePublic> {
+  /** Asks for a feed, also at the addresses its server sends to. No sign-in goes with it. */
+  private async openFeed(url: string, headers: Record<string, string>, signal: AbortSignal): ReturnType<typeof openSafePublic> {
     let isSentOn = false;
     try {
       return await openSafePublic(url, {
@@ -1515,47 +1531,11 @@ export class CalendarAccountRegistry {
         dnsLookupFn: this.dnsLookupFn,
         requireHttps: true,
         isPacked: true,
-        onAnswer: () => {
-          isSentOn = true;
-          onAnswer();
-        },
+        onAnswer: () => { isSentOn = true; },
       });
     } catch (err) {
       throw isSentOn && !signal.aborted ? notReadThere(err) : err;
     }
-  }
-
-  /** The text of a feed. The rest of one that is too large is only counted, so that the person can be told how large it is. */
-  private async readFeedText(resp: Response, what: string, onData: () => void): Promise<string[]> {
-    if (!resp.body) return [];
-    const announced = Number(resp.headers.get('content-length') ?? 0);
-    if (announced > MAX_CALENDAR_BYTES) {
-      await resp.body.cancel().catch(() => {});
-      throw tooLargeError(what, announced);
-    }
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    const pieces: string[] = [];
-    let bytes = 0;
-    try {
-      while (bytes <= FEED_COUNTED_BYTES) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        onData();
-        bytes += value.byteLength;
-        if (bytes <= MAX_CALENDAR_BYTES) pieces.push(decoder.decode(value, { stream: true }));
-        else pieces.length = 0;
-      }
-      if (bytes > FEED_COUNTED_BYTES) {
-        await reader.cancel().catch(() => {});
-        throw tooLargeError(what, FEED_COUNTED_BYTES, true);
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    if (bytes > MAX_CALENDAR_BYTES) throw tooLargeError(what, bytes);
-    pieces.push(decoder.decode());
-    return pieces.filter((piece) => piece !== '');
   }
 
   hasSubscription(id: string): boolean {

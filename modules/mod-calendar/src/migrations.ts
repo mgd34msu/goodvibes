@@ -132,6 +132,15 @@ const MOD_CALENDAR_V7_ACCOUNTS = `
   UPDATE mod_calendar_sync_marks SET mark = NULL WHERE source IN (SELECT id FROM mod_calendar_accounts WHERE provider <> 'caldav');
 `;
 
+// A stretch of time, the changed dates of a series and the events of one calendar or feed are found without reading all others.
+const MOD_CALENDAR_V8_INDEXES = `
+  DROP INDEX IF EXISTS idx_calendar_start;
+  CREATE INDEX idx_calendar_single ON mod_calendar_events(start_ms, end_ms) WHERE rrule IS NULL AND rdates_json IS NULL;
+  CREATE INDEX idx_calendar_series ON mod_calendar_events(start_ms) WHERE rrule IS NOT NULL OR rdates_json IS NOT NULL;
+  CREATE INDEX idx_calendar_changed_dates ON mod_calendar_events(calendar_id, account_id, id, recurrence_id, remote_uid) WHERE recurrence_id IS NOT NULL;
+  CREATE INDEX idx_calendar_source ON mod_calendar_events(account_id, calendar_id, subscription_id);
+`;
+
 export function hasTable(db: Database, name: string): boolean {
   return db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== null;
 }
@@ -212,6 +221,14 @@ export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db: Database): void {
       runStatements(db, MOD_CALENDAR_V7_KEPT);
       if (hasTable(db, 'mod_calendar_accounts')) runStatements(db, MOD_CALENDAR_V7_ACCOUNTS);
+    },
+  },
+  {
+    version: 8,
+    name: 'mod_calendar_v8_indexes_for_large_calendars',
+    checksumSource: MOD_CALENDAR_V8_INDEXES,
+    up(db: Database): void {
+      runStatements(db, MOD_CALENDAR_V8_INDEXES);
     },
   },
 ];

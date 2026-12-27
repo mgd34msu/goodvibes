@@ -18,7 +18,7 @@ import {
   formatRenderedPluginPanel,
   type RenderedPluginPanelData,
 } from './plugin-command.ts';
-import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
+import { plainLines, sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { typedAfter } from './typed-words.ts';
 import { GOES_TO_CHAT, isYes, isYesNo } from './yes-no.ts';
 
@@ -100,16 +100,25 @@ export const HIDDEN_QUESTION_HINT = 'Press Enter on an empty line to type the an
 /** The answers given so far to a card's questions, which are asked one after the other. */
 export type QuestionProgress = Map<string, ApprovalAnswer[]>;
 
+/** A text with the lines it was written in. Of several empty ones, one is left, and none at the beginning. */
+const asWritten = (text: string): string[] =>
+  plainLines(text).filter((line, i, lines) => line.trim() !== '' || (i > 0 && lines[i - 1]!.trim() !== ''));
+
+/** A text in one line, for a card with room for a few lines only. */
+export const inOneLine = (text: string): string[] => [sanitizeDisplayText(text)];
+
 /** One question of a card with its numbered options, and before the first one what the program says to all of them. */
-export function formatQuestionLines(card: Pick<ApprovalRecord, 'summary' | 'questions'>, index: number): string[] {
+export function formatQuestionLines(card: Pick<ApprovalRecord, 'summary' | 'questions'>, index: number, linesOf = asWritten): string[] {
   const { questions = [] } = card;
   const question = questions[index];
   if (!question) return [];
   const before = index === 0 ? beforeQuestions(card) : undefined;
   const position = questions.length > 1 ? `Question ${index + 1} of ${questions.length}: ` : '';
+  const [first = '', ...rest] = linesOf(question.question);
   return [
-    ...(before ? [sanitizeDisplayText(before)] : []),
-    `${position}${question.header ? `${sanitizeDisplayText(question.header)} - ` : ''}${sanitizeDisplayText(question.question)}`,
+    ...(before ? linesOf(before) : []),
+    `${position}${question.header ? `${sanitizeDisplayText(question.header)} - ` : ''}${first}`,
+    ...rest,
     ...question.options.map((option, i) => {
       const about = option.description && option.description !== option.label ? ` - ${sanitizeDisplayText(option.description)}` : '';
       return `  ${i + 1}. ${sanitizeDisplayText(option.label)}${about}`;

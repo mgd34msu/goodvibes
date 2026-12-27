@@ -203,11 +203,9 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
   const question = approval.questions?.[0];
   // Whatever is typed at a question is its answer, so no key can show the rest of it: it is printed whole.
   const atMost = (count: number): number => (question ? Infinity : count);
-  const summaryWrapped = wrapApprovalTextLines(
-    question ? formatQuestionLines(approval, 0).join('\n') : approval.summary,
-    innerW,
-    atMost(8),
-  );
+  const summaryWrapped = question
+    ? { lines: formatQuestionLines(approval, 0).flatMap((line) => wrapAnsiLine(line, innerW)), truncated: false }
+    : wrapApprovalTextLines(approval.summary, innerW, 8);
   const summaryLines = summaryWrapped.lines.map((line) => `│ ${line}`);
   if (summaryWrapped.truncated) {
     summaryLines.push(`│ ${ansiWrap(theme.muted, '… (summary truncated)')}`);

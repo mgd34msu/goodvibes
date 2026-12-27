@@ -502,9 +502,12 @@ export function InspectorPanels(props: {
   useEffect(() => setDrawnFiles(LIST_PAGE_ROWS), [activeCwd, diffMode]);
   /** The files that did not fit in with the others and were asked for by themselves. */
   const [loadedFiles, setLoadedFiles] = useState<ReadonlyMap<string, ChangedFile>>(new Map());
-  const loadedFilesRef = useRef(loadedFiles);
-  loadedFilesRef.current = loadedFiles;
-  useEffect(() => setLoadedFiles(new Map()), [client, activeCwd, gitChanges?.mode]);
+  /** Their paths, also while the answer is still on its way. */
+  const askedFilesRef = useRef(new Set<string>());
+  useEffect(() => {
+    askedFilesRef.current.clear();
+    setLoadedFiles(new Map());
+  }, [client, activeCwd, gitChanges?.mode]);
   const refreshGitRef = useRef(refreshGit);
   refreshGitRef.current = refreshGit;
   const onSendToChatRef = useRef(onSendToChat);
@@ -574,10 +577,13 @@ export function InspectorPanels(props: {
         if (!isByItself && isCurrentHost(reqClient, reqHostGen) && !isStepUpCancelledError(err)) onNotifyRef.current(errMsg(err), 'error');
       });
   }, []);
-  const handleLoadDiffFile = useCallback((filePath: string) => loadDiffFile(filePath, false), [loadDiffFile]);
+  const handleLoadDiffFile = useCallback((filePath: string) => {
+    askedFilesRef.current.add(filePath);
+    loadDiffFile(filePath, false);
+  }, [loadDiffFile]);
   // Those that are open stay open when the changes are others, and get their new lines a moment later.
   useEffect(() => {
-    for (const path of loadedFilesRef.current.keys()) loadDiffFile(path, true);
+    for (const path of askedFilesRef.current) loadDiffFile(path, true);
   }, [gitChanges, loadDiffFile]);
 
   const handleRequestRevertDiffFile = useCallback((filePath: string) => {

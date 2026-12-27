@@ -1,6 +1,6 @@
 import type { ActiveClientTransport, GoodVibesClient } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
-import { getAppBasePath, isLoopbackHostName, parseSafeDaemonUrl, reachableHost } from './desktop-bridge.ts';
+import { getAppBasePath, isLoopbackHostName, isTauriDesktop, parseSafeDaemonUrl, reachableHost } from './desktop-bridge.ts';
 import { errMsg } from './rpc-helpers.ts';
 import { makePageSafe } from './safe-page.ts';
 import { SandboxedHtmlHardeningError } from './sandbox-html-csp.ts';
@@ -43,7 +43,7 @@ export interface PreviewTunnelClientHandle {
 export interface ResolvedPreviewUrl {
   readonly url: string;
   readonly tunneled: boolean;
-  readonly mode: 'direct' | 'own-address' | 'http-proxy' | 'relay-fetch';
+  readonly mode: 'direct' | 'own-address' | 'own-port' | 'http-proxy' | 'relay-fetch';
   readonly relayPath?: string | undefined;
   /** Where the app reaches the computer that gives the dev server an address of its own. */
   readonly at?: string | undefined;
@@ -204,6 +204,7 @@ export function buildPreviewHttpProxyPath(target: {
 /**
  * Resolve a preview target URL for direct local, remote direct, or E2EE Relay daemon connections:
  * - Local loopback: direct target URL (`mode: 'direct'`).
+ * - In the desktop app, remote in any way: a port of this computer (`mode: 'own-port'`, see `preview-ports.ts`).
  * - Remote direct, and the web app is that computer's too: an address of its own there (`mode: 'own-address'`, see `PreviewFromElsewhere`).
  * - Remote direct otherwise: daemon HTTP preview proxy `/api/preview/http?port=<p>&host=<h>` (`mode: 'http-proxy'`).
  * - E2EE Relay: NEVER emits WebSocket-only `/api/preview/tunnel` or `window.location.origin`; returns
@@ -228,6 +229,9 @@ export function resolvePreviewTunnelUrl(
   if (!target) {
     return { url: trimmed, tunneled: false, mode: 'direct' };
   }
+  const there = new URL(trimmed);
+  there.hostname = target.host === '::1' ? '[::1]' : target.host;
+  if (isTauriDesktop()) return { url: there.href, tunneled: true, mode: 'own-port' };
   const proxyPath = buildPreviewHttpProxyPath(target);
   if (isRelay) {
     return {
@@ -241,8 +245,6 @@ export function resolvePreviewTunnelUrl(
   if (daemonBase) {
     // Only next to a page of the same computer does every browser keep the cookie of the preview.
     if (new URL(daemonBase).hostname === globalThis.location?.hostname) {
-      const there = new URL(trimmed);
-      there.hostname = target.host === '::1' ? '[::1]' : target.host;
       return { url: there.href, tunneled: true, mode: 'own-address', at: new URL(daemonBase).origin };
     }
     try {

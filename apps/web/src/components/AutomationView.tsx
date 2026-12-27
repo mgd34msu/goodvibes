@@ -184,10 +184,10 @@ export function AutomationView(props: {
   const [triggers, setTriggers] = useState<readonly ListedTrigger[]>([]);
   const [openTrigger, setOpenTrigger] = usePlaceState<string | undefined>('triggers.open', undefined);
   const [triggerGrants, setTriggerGrants] = useState<ReadonlyArray<TriggerCommand & { readonly revokedAt?: number }>>([]);
-  const [trGrantId, setTrGrantId] = useState('');
+  const [trGrantId, setTrGrantId] = usePlaceState('typed.triggers.command', '');
   const trGrant = triggerGrants.find((g) => g.id === trGrantId);
   const [trName, setTrName] = useState('');
-  const [trEvent, setTrEvent] = useState('turn.failed');
+  const [trEvent, setTrEvent] = usePlaceState('typed.triggers.event', 'turn.failed');
   const [trContains, setTrContains] = useState('');
   const [trPrompt, setTrPrompt] = useState('');
   const [grantId, setGrantId] = useState('');
@@ -351,7 +351,7 @@ export function AutomationView(props: {
       {/* Also while the hooks are off: those of plugins run then too. */}
       {tab === 'hooks' && <RunningHooks client={client} isConnected={state.connection === 'connected'} onNotify={onNotify} />}
 
-      {client && isTabOff ? (
+      {client && isTabOff && (
         <SwitchedOff
           key={tab}
           client={client}
@@ -365,9 +365,9 @@ export function AutomationView(props: {
         >
           {WHEN_OFF[tab]}
         </SwitchedOff>
-      ) : (
+      )}
         <>
-          {tab === 'watchers' && (
+          {shown === 'watchers' && (
             <ProgramSwitches
               title="Schedules and Watchers"
               switches={SCHEDULE_SWITCHES}
@@ -381,7 +381,7 @@ export function AutomationView(props: {
             />
           )}
 
-          {tab === 'workflows' && (
+          <Tab id="workflows" shown={shown}>{shown === 'workflows' && (
             <div className="gv-dest-grid">
               <WorkflowForm {...workflowPart} workflows={workflows} madeHere={madeHere} />
               <div className="gv-card">
@@ -416,9 +416,9 @@ export function AutomationView(props: {
                 />
               </div>
             </div>
-          )}
+          )}</Tab>
 
-          {tab === 'triggers' && (
+          <Tab id="triggers" shown={shown}>{shown === 'triggers' && (
             <div className="gv-dest-stack">
             <div className="gv-dest-grid">
               <div className="gv-card">
@@ -629,9 +629,9 @@ export function AutomationView(props: {
               </div>
             </div>
             </div>
-          )}
+          )}</Tab>
 
-          {tab === 'watchers' && (
+          <Tab id="watchers" shown={shown}>{shown === 'watchers' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Watch a File or Folder</strong>
@@ -778,9 +778,9 @@ export function AutomationView(props: {
                 </div>
               )}
             </div>
-          )}
+          )}</Tab>
 
-          {tab === 'ci' && (
+          <Tab id="ci" shown={shown}>{shown === 'ci' && (
             <div className="gv-dest-grid">
               <WatchChecksForm
                 key={`${hostId} ${activeCwd}`}
@@ -863,10 +863,8 @@ export function AutomationView(props: {
                 </div>
               </div>
             </div>
-          )}
-
+          )}</Tab>
         </>
-      )}
       <Tab id="schedules" shown={shown}>
         <SchedulesPanel
           client={client}

@@ -65,6 +65,7 @@ export type RefusalCode =
   | 'NO_TAILSCALE'
   | 'NOT_ON_THIS_SERVER'
   | 'ONLY_LASTING'
+  | 'PORT_NOT_POSSIBLE'
   | 'SERVICE_REFUSED'
   | 'SESSION_NOT_FOUND'
   | 'SIGN_IN_NEEDED';

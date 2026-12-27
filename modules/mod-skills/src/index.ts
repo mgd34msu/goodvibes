@@ -17,6 +17,7 @@ import { textsInHead } from '@goodvibes/contracts/file-head';
 import { runSchemaMigrations, runStatements } from '@goodvibes/kernel';
 import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 import { MOD_SKILLS_OWNED_TABLES, publishSkillsCatalogEvent } from './events.ts';
+import { readSkillFile, readSkillText, type CopiedFolder } from './skill-files.ts';
 import { projectOfSkillsFolder } from './skill-project.ts';
 import { wireSkillAutoCurator } from './auto-curator.ts';
 export * from './auto-curator.ts';
@@ -1294,6 +1295,8 @@ function hasItsFile(skill: DiscoveredSkill): boolean {
 export class SkillRegistry {
   private readonly skills = new Map<string, DiscoveredSkill>();
   private readonly diskBodies = new Map<string, string>();
+  /** The folders of skills that came with a plugin, by their ID. They are told at every start. */
+  private readonly pluginFolders = new Map<string, string>();
   private readonly trustedUserDataDirs = new Set<string>();
   private readonly preCheckerWorkspaceSkills = new Set<string>();
   private readonly db?: Database | undefined;
@@ -1924,6 +1927,8 @@ export class SkillRegistry {
       readonly body: string;
       readonly reviewState?: SkillReviewState | undefined;
       readonly enabled?: boolean | undefined;
+      /** Where its files are, if it has any. */
+      readonly folder?: string | undefined;
     }>,
   ): {
     readonly registeredIds: readonly string[];
@@ -1944,6 +1949,8 @@ export class SkillRegistry {
           ownedIds: previouslyOwnedIds,
           skipUnchanged: true,
         });
+        if (input.folder === undefined) this.pluginFolders.delete(upserted.id);
+        else this.pluginFolders.set(upserted.id, input.folder);
         if (!registeredSet.has(upserted.id)) {
           registeredSet.add(upserted.id);
           registeredIds.push(upserted.id);
@@ -2122,6 +2129,7 @@ export class SkillRegistry {
     const prevBody = existing?.inlineContent ?? this.diskBodies.get(key) ?? null;
     const mem = this.skills.delete(key);
     this.diskBodies.delete(key);
+    if (existing?.sourceTier === 'db') this.pluginFolders.delete(id);
     const dbDel = this.db
       ? this.db.query('DELETE FROM mod_skills WHERE project = ? AND id = ?').run(existing?.project ?? '', id).changes > 0
       : false;
@@ -2401,9 +2409,21 @@ export class SkillRegistry {
     return { skill: this.stripInlineContent(skill), content };
   }
 
+  /** The real path of the folder that a skill has for itself, with its files. A `SKILL.md` right in the skills folder has the other skills beside it. */
+  folderOf(skill: DiscoveredSkill): string | undefined {
+    if (skill.sourceTier === 'db') {
+      const folder = this.pluginFolders.get(skill.id);
+      return folder !== undefined && existsSync(folder) ? realpathSync(folder) : undefined;
+    }
+    if (basename(skill.path) !== 'SKILL.md') return undefined;
+    const folder = dirname(this.resolveConfinedSkillPath(skill.rootDir, skill.path, skill.sourceTier));
+    return folder === normalizeSkillDirPath(realpathSync(skill.rootDir)) ? undefined : folder;
+  }
+
   clear(): void {
     this.skills.clear();
     this.diskBodies.clear();
+    this.pluginFolders.clear();
   }
 }
 
@@ -2430,6 +2450,8 @@ export function createSkillsModule(
     /** The project folder meant with a folder the user works in, such as a worktree. */
     readonly projectFor?: ((folder: string) => string) | undefined;
     readonly onProposalsChanged?: (() => void) | undefined;
+    /** Puts a copy of a skill's folder where the commands of a session find it. */
+    readonly folderForCommands?: ((sessionId: string, skillId: string, folder: string, signal?: AbortSignal) => Promise<CopiedFolder>) | undefined;
   },
 ): GoodVibesModule {
   let registry: SkillRegistry | undefined = registryOrDb instanceof SkillRegistry ? registryOrDb : undefined;
@@ -2707,29 +2729,39 @@ export function createSkillsModule(
       });
       ctx.registerTool?.({
         name: 'skills_read',
-        description: 'Read the instruction body of a skill by ID (capped at 32 KiB by default, configurable up to 128 KiB).',
+        description: 'Read the instructions of a skill by ID, or with `file` one of the files that belong to it. A long text comes in parts (32 KiB by default, up to 128 KiB each), and `from` reads on.',
         riskClass: 'read',
         inputSchema: z.object({
           id: z.string().min(1),
+          file: z.string().min(1).optional().describe('Path in the folder of the skill, such as "references/guide.md"'),
+          from: z.number().int().min(0).optional().describe('The byte to read on from, as the part before said it'),
           maxReadBytes: z.number().int().min(1).max(MAX_SKILL_READ_CAP_BYTES).optional(),
         }),
-        activityLabel: (i) => `Reading skill ${(i as { id?: string }).id ?? ''}`,
+        activityLabel: (i) => {
+          const { id = '', file } = i as { readonly id?: string; readonly file?: string };
+          return `Reading skill ${id}${file ? `: ${file}` : ''}`;
+        },
         execute: async (i, toolCtx) => {
-          if (options?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) {
+          const sessionId = toolCtx?.sessionId ?? '';
+          if (options?.isNonOwnerSession?.(sessionId)) {
             return { output: ledFromChannel('your skills'), isError: true };
           }
-          const parsed = i as { readonly id: string; readonly maxReadBytes?: number | undefined };
-          const { skill, content } = reg.read(parsed.id, { project: projectOf(toolCtx?.sessionId) });
-          const cap = parsed.maxReadBytes !== undefined
-            ? Math.max(1, Math.min(Math.floor(parsed.maxReadBytes), MAX_SKILL_READ_CAP_BYTES))
-            : defaultMaxReadBytes;
-          const capped = truncateSkillContentUtf8(content, cap);
-          return {
-            output: capped.content,
-            detail: capped.truncated
-              ? `${skill.name} (truncated ${capped.returnedBytes}/${capped.totalBytes} bytes)`
-              : skill.name,
+          const { id, file, from = 0, maxReadBytes } = i as {
+            readonly id: string; readonly file?: string | undefined; readonly from?: number | undefined; readonly maxReadBytes?: number | undefined;
           };
+          const { skill, content } = reg.read(id, { project: projectOf(toolCtx?.sessionId) });
+          const maxBytes = maxReadBytes !== undefined
+            ? Math.max(1, Math.min(Math.floor(maxReadBytes), MAX_SKILL_READ_CAP_BYTES))
+            : defaultMaxReadBytes;
+          const path = reg.folderOf(skill);
+          const folder = path === undefined ? undefined : {
+            path,
+            signal: toolCtx?.signal,
+            forCommands: async () => (sessionId ? options?.folderForCommands?.(sessionId, skill.id, path, toolCtx?.signal) : undefined),
+          };
+          return file === undefined
+            ? readSkillText(skill.name, content, folder, { from, maxBytes })
+            : readSkillFile(skill.name, file, folder, { from, maxBytes });
         },
       });
     },

@@ -28,6 +28,7 @@ import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { DaemonExecutionRuntime } from './execution-runtime.ts';
 import type { PreviewGates } from './preview-gates.ts';
+import type { PreviewPipes } from './preview-pipes.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import type { ProjectPlaces } from './project-places.ts';
 import { endRestOfService, onceEach } from './service-entry.ts';
@@ -79,6 +80,7 @@ export interface DaemonCleanupRefs {
   activeDriverSessions: Map<string, ActiveDriverSessionEntry> | null;
   activePreviewTunnels: Set<PreviewTunnelSession> | null;
   previewGates: PreviewGates | null;
+  previewPipes: PreviewPipes | null;
   deviceRequests: DeviceRequests | null;
   codeIndexSchedulers: Map<string, CodeIndexReindexScheduler> | null;
   codeIndexStores: Map<string, CodeIndexStore> | null;
@@ -117,6 +119,7 @@ export function createEmptyCleanupRefs(): DaemonCleanupRefs {
     activeDriverSessions: null,
     activePreviewTunnels: null,
     previewGates: null,
+    previewPipes: null,
     deviceRequests: null,
     codeIndexSchedulers: null,
     codeIndexStores: null,
@@ -317,6 +320,7 @@ export function createDaemonStopper(deps: {
       }
       activePreviewTunnels.clear();
       cleanupRefs.previewGates?.close();
+      cleanupRefs.previewPipes?.close();
       // Stop listening for new HTTP/WS connections and detach live WS hub clients immediately before async teardown
       try { cleanupRefs.servers.forEach(endServer); } catch { /* ignore */ }
       try { hub.dispose(); } catch { /* ignore */ }
@@ -495,6 +499,7 @@ export async function cleanupFailedStartup(deps: {
     cleanupRefs.activePreviewTunnels.clear();
   }
   cleanupRefs.previewGates?.close();
+  cleanupRefs.previewPipes?.close();
   cleanupRefs.deviceRequests?.stop();
   const say = onceEach((line) => console.error(line));
   const pluginsSaved = cleanupRefs.pluginHost && endPlugins(cleanupRefs.pluginHost, say, cleanupRefs.homeLock);

@@ -32,6 +32,7 @@ import { GitSteps, STEPS } from './git-steps.ts';
 import { GIVES_GROUP, openOrMakeFolder } from './held-folder.ts';
 import { HelperQuestions } from './helper-questions.ts';
 import { rightsInSubmodule } from './landlock.ts';
+import { runningIn } from './mac-families.ts';
 import { MOUNT_POINT_TIME } from './mount-helper.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { freeNameBeside, moveBeside, moveToFreeName, nameBeside, savedBeside } from './move-entry.ts';
@@ -95,6 +96,10 @@ const WORKTREE_RIGHTS_NAME = 'worktree-rights.json';
 const IN_SUBMODULES_NAME = 'in-submodules.json';
 /** Names the process that goes on with the folders when GoodVibes is killed. */
 const USER_NAME = 'used-by';
+/** On macOS: the id of the sandbox the command runs in. It goes on there when GoodVibes is killed. */
+const SANDBOX_NAME = 'sandbox';
+/** Names the GoodVibes that looks after such a command since. */
+const LOOKED_AFTER_NAME = 'looked-after-by';
 /** Empty folders to show the copies of Git's settings in. */
 const SETTINGS_PLACES = 'settings';
 const LOOK_EVERY_MS = 500;
@@ -752,6 +757,28 @@ export class StandInFolders {
     if (name !== null) writeFileSync(join(this.dir, USER_NAME), name, { mode: 0o600 });
   }
 
+  /** For every command on macOS, where none ends when GoodVibes is killed: the next start finds it by its sandbox and looks after it. */
+  noteSandbox(id: string): void {
+    this.write(SANDBOX_NAME, id);
+  }
+
+  /** Looks after a command that an earlier GoodVibes has started, until nothing of it runs any more. */
+  private lookAfter(sandbox: string, found: readonly number[]): void {
+    let pids = found;
+    running.add(this);
+    this.timer = setInterval(() => {
+      this.look();
+      pids = runningIn(sandbox, pids);
+      if (pids.length === 0) finishLeft(this.dir, () => this.finishLate());
+    }, LOOK_EVERY_MS);
+    this.timer.unref();
+  }
+
+  private finishLate(): readonly string[] {
+    for (const name of [SANDBOX_NAME, LOOKED_AFTER_NAME]) removeIfPossible(join(this.dir, name));
+    return this.finish();
+  }
+
   private newNames(folder: StandInFolder): string[] {
     const known = new Set([...folder.covered, ...folder.hidden]);
     return readdirSync(folder.path).filter((name) => !known.has(name) && !isMountPoint(join(folder.path, name)));
@@ -884,7 +911,7 @@ export class StandInFolders {
    * Returns what the person or the model should know, such as a name that was taken twice.
    */
   finish(): readonly string[] {
-    if (this.written.has(WORKTREE_RIGHTS_NAME)) this.forget(WORKTREE_RIGHTS_NAME);
+    for (const name of [WORKTREE_RIGHTS_NAME, SANDBOX_NAME]) if (this.written.has(name)) this.forget(name);
     this.questions?.finish();
     this.questions = undefined;
     for (const [trees, rights] of this.rightsLater) openWorktrees([trees], rights);
@@ -1110,10 +1137,13 @@ export class StandInFolders {
     for (const root of listStandInRoots(homeDir)) {
       checkedForAbandoned.add(root);
       const ids = namesIn(root);
+      // Many of them have been left by the same one.
+      const isStillThere = remembered(isProcessRunning);
+      const isRunning = (id: string): boolean => isStillThere(id.split('-', 2).join('-'));
       // First of all: what follows needs Git, and that stops at settings that are only half there.
-      for (const id of ids) if (isNoteOfSave(id) && !isProcessRunning(id) && !StandInFolders.finishAbandonedSave(join(root, id))) checkedForAbandoned.delete(root);
+      for (const id of ids) if (isNoteOfSave(id) && !isRunning(id) && !StandInFolders.finishAbandonedSave(join(root, id))) checkedForAbandoned.delete(root);
       for (const id of ids) {
-        if (!/^[^-]+-[^-]/.test(id) || isNoteOfSave(id) || isProcessRunning(id)) continue;
+        if (!/^[^-]+-[^-]/.test(id) || isNoteOfSave(id) || isRunning(id)) continue;
         const dir = join(root, id);
         if (id.includes(MADE)) {
           if (removeMadeFolders(dir)) removeIfPossible(dir);
@@ -1123,19 +1153,8 @@ export class StandInFolders {
           removeIfPossible(dir);
           continue;
         }
-        if (isInUse(dir)) {
-          // The next command looks again.
-          checkedForAbandoned.delete(root);
-          continue;
-        }
-        try {
-          const notes = StandInFolders.finishAbandonedIn(dir);
-          for (const note of notes ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
-          if (!notes) checkedForAbandoned.delete(root);
-        } catch (err) {
-          // No reason for the next command not to start.
-          console.warn(`[goodvibes:sandbox] What an earlier command has left in ${dir} could not all be saved (${messageOf(err)}).`);
-        }
+        // Then the next command looks again.
+        if (isNamedRunning(join(dir, USER_NAME)) || !finishLeft(dir, () => StandInFolders.finishAbandonedIn(dir))) checkedForAbandoned.delete(root);
       }
     }
   }
@@ -1151,10 +1170,28 @@ export class StandInFolders {
     }
   }
 
-  /** Returns what the person should know, or nothing if a Git of the command still works. */
+  /**
+   * Returns what the person should know, or nothing if a Git of the command still works. A command that goes on itself is looked
+   * after from now on, by one GoodVibes at a time.
+   */
   private static finishAbandonedIn(dir: string): readonly string[] | undefined {
+    if ([...running].some((folders) => folders.dir === dir)) return [];
+    const [sandbox, lookedAfter] = [textIn(join(dir, SANDBOX_NAME)), join(dir, LOOKED_AFTER_NAME)];
+    if (sandbox !== undefined && isNamedRunning(lookedAfter)) return undefined;
+    const pids = sandbox === undefined ? [] : runningIn(sandbox);
+    if (sandbox !== undefined && pids.length > 0) {
+      const left = StandInFolders.leftIn(dir, true);
+      if (!left) return undefined;
+      writeFileSync(lookedAfter, (ownName ??= processName(process.pid)) ?? '', { mode: 0o600 });
+      left.lookAfter(sandbox, pids);
+      return [];
+    }
     StandInFolders.giveBackAbandoned(join(dir, WORKTREE_RIGHTS_NAME));
     WorktreeCheck.openAbandoned(join(dir, WORKTREES_NAME));
+    return StandInFolders.leftIn(dir, false)?.finishLate();
+  }
+
+  private static leftIn(dir: string, goesOn: boolean): StandInFolders | undefined {
     const gitSettings = [...GitSettingsCopy.leftIn(dir)];
     const gitFolders = GitFolderCopy.leftIn(dir, gitSettings);
     if (!gitFolders) return undefined;
@@ -1174,7 +1211,7 @@ export class StandInFolders {
     }
     for (const folder of folders) removeSecondNames(folder);
     const left = new StandInFolders(dir, null, folders);
-    left.worktrees = WorktreeCheck.abandoned(join(dir, WORKTREES_NAME));
+    left.worktrees = WorktreeCheck.abandoned(join(dir, WORKTREES_NAME), goesOn);
     if (!left.worktrees) removeIfPossible(join(dir, WORKTREES_NAME));
     removeIfPossible(join(dir, WORKTREE_RIGHTS_NAME));
     left.laterGitFolders = LaterGitFolders.abandoned(join(dir, IN_SUBMODULES_NAME));
@@ -1182,15 +1219,30 @@ export class StandInFolders {
     left.gitSettings = gitSettings;
     left.gitFolders = [...gitFolders];
     left.gitReports = new GitReports(dir, left.gitSettings);
-    return left.finish();
+    return left;
   }
 }
 
-function isInUse(dir: string): boolean {
+function textIn(file: string): string | undefined {
   try {
-    return isProcessRunning(readFileSync(join(dir, USER_NAME), 'utf8'));
+    return readFileSync(file, 'utf8');
   } catch {
-    return false;
+    return undefined;
+  }
+}
+
+const isNamedRunning = (file: string): boolean => isProcessRunning(textIn(file) ?? '');
+
+/** Finishes what a command of an earlier GoodVibes has left in `dir`, and says what the person should know. Whether that is done. */
+function finishLeft(dir: string, finish: () => readonly string[] | undefined): boolean {
+  try {
+    const notes = finish();
+    for (const note of notes ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
+    return notes !== undefined;
+  } catch (err) {
+    // No reason for the next command not to start.
+    console.warn(`[goodvibes:sandbox] What an earlier command has left in ${dir} could not all be saved (${messageOf(err)}).`);
+    return true;
   }
 }
 

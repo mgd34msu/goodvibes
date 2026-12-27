@@ -68,3 +68,28 @@ export class SharedQuestion<T> {
     return running;
   }
 }
+
+/** Questions of which only one with the same name is on its way at a time. Each ends with the last who waits for it. */
+export class SharedQuestions<T> {
+  private readonly asked = new Map<string, SharedQuestion<T>>();
+
+  /** The one with this name that is on its way. */
+  underWay(name: string): SharedQuestion<T> | undefined {
+    return this.asked.get(name);
+  }
+
+  /** Asks anew. Who comes from now on waits for this one. */
+  ask(name: string, ask: (signal: AbortSignal) => Promise<T>): SharedQuestion<T> {
+    const question = new SharedQuestion<T>(async (signal) => {
+      const isOver = (): void => { if (this.asked.get(name) === question) this.asked.delete(name); };
+      signal.addEventListener('abort', isOver, { once: true });
+      try {
+        return await ask(signal);
+      } finally {
+        isOver();
+      }
+    });
+    this.asked.set(name, question);
+    return question;
+  }
+}

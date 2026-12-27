@@ -262,7 +262,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
       db.query('UPDATE mod_knowledge_nodes SET updated_at = ? WHERE id = ?').run(2_000_000, n1.id);
       db.query('UPDATE mod_knowledge_nodes SET updated_at = ? WHERE id = ?').run(1_000_000, n2.id);
       store.addAlias({ space: 'eng', alias: 'Legacy Auth Alias', canonicalNodeId: n2.id });
-      const cons = store.consolidate('eng');
+      const cons = await store.consolidate('eng');
       expect(cons.merged).toBe(1);
       const resolved = await store.resolveAlias({ name: 'Legacy Auth Alias', space: 'eng' });
       expect(resolved.resolved).toBe(true);
@@ -1154,7 +1154,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
       db.query('UPDATE mod_knowledge_nodes SET updated_at = ? WHERE id = ?').run(Date.now() + 10_000, dupOwnerNewer.id);
       db.query('UPDATE mod_knowledge_nodes SET updated_at = ? WHERE id = ?').run(Date.now() - 10_000, dupDevOlder.id);
 
-      const mergedRes = store.consolidate('merge-test');
+      const mergedRes = await store.consolidate('merge-test');
       expect(mergedRes.merged).toBe(0);
       const ownerSurvivor = store.getNode(dupOwnerNewer.id)?.node;
       const devSurvivor = store.getNode(dupDevOlder.id)?.node;
@@ -1171,7 +1171,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
         body: 'Device text 2',
         writtenBy: 'device:dev_mobile_8',
       });
-      const mergedDevRes = store.consolidate('merge-test');
+      const mergedDevRes = await store.consolidate('merge-test');
       expect(mergedDevRes.merged).toBe(1);
       const mergedDevNode = store.getNode(dupDevSecond.id)?.node;
       expect(mergedDevNode?.writtenBy).toBe('device:dev_mobile_8');
@@ -2408,7 +2408,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
     }
   });
 
-  test('regression: same-ms consolidate keeps newest node', () => {
+  test('regression: same-ms consolidate keeps newest node', async () => {
     const db = new Database(':memory:');
     try {
       const store = new KnowledgeGraphStore(db);
@@ -2430,7 +2430,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
         newer.id,
       );
 
-      const consRes = store.consolidate('r11-cons');
+      const consRes = await store.consolidate('r11-cons');
       expect(consRes.merged).toBe(1);
       expect(store.getNode(older.id)).toBeUndefined();
       const survivor = store.getNode(newer.id);

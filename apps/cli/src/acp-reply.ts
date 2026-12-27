@@ -1,0 +1,384 @@
+import { approvalChoices, isNotReached, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
+import type { ApprovalRecord, EventEnvelope, SessionEvent } from '@goodvibes/contracts';
+import type { TurnOutcome } from '@goodvibes/contracts/rpc-parts';
+import type { AcpHostTurnHandler, AcpPromptOutcome } from '@goodvibes/driver-acp';
+import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
+
+type RunPrompt = Parameters<AcpHostTurnHandler['runPrompt']>;
+type Outcome = Exclude<AcpPromptOutcome, void>;
+
+/** The editor's side of one message. */
+export interface AcpEditor {
+  readonly onDelta: RunPrompt[2];
+  readonly onToolUpdate?: RunPrompt[3];
+  readonly extra?: RunPrompt[4];
+}
+
+/** How long the reply has to end by itself once GoodVibes was told to stop it. */
+const STOPS_WITHIN_MS = 1500;
+const LOST = 'The connection to GoodVibes was lost during this reply.';
+const WAITS_FOR_CONNECTION = '\n\nThere is no connection to GoodVibes. This goes on once it is back.\n\n';
+const CUT_OFF = 'GoodVibes was restarted during this reply, and the reply does not go on by itself. Send a message and the agent goes on.';
+
+/**
+ * One message from an editor, and the reply to it. The chat may work for the web app or another client too: only what
+ * this message brought about goes to the editor and is stopped by it. It lasts over a broken connection and a restart
+ * of GoodVibes.
+ */
+export class AcpReply {
+  private readonly answered = Promise.withResolvers<Outcome>();
+  /** The editor has its answer. What the message still does is followed until it has ended, so that it can be stopped. */
+  private isAnswered = false;
+  private isOver = false;
+  /** The message, once GoodVibes has it. */
+  private messageId: string | undefined;
+  private readonly sent = Promise.withResolvers<void>();
+  private isQueued = false;
+  /** The turn that replies. None while the message waits, or when the next turn is to go on with it. */
+  private turnId: string | undefined;
+  /** By reply, what the editor has of it. */
+  private readonly given = new Map<string, string>();
+  private readonly thoughts = new StreamingDeltaDeduplicator();
+  /** What came while it isn't known how the reply stands. */
+  private held: EventEnvelope[] | undefined = [];
+  private isAsking = false;
+  private mustAsk = false;
+  /** The piece of text that was asked for what comes before it. */
+  private lacking: string | undefined;
+  private isCancelled = false;
+  /** The queued message or the turn that GoodVibes was told to stop. */
+  private stopped: string | undefined;
+  private readonly cardsAsked = new Set<string>();
+  private cards: readonly ApprovalRecord[] = [];
+  private isAway = false;
+  /** The tool calls the editor shows as running, with their titles. */
+  private readonly running = new Map<string, string>();
+  private unsubscribe: readonly (() => void)[] = [];
+
+  constructor(
+    private readonly client: GoodVibesClient,
+    private readonly sessionId: string,
+    private readonly editor: AcpEditor,
+  ) {}
+
+  /** Sends the message. Ends with what the editor is told of the end of the reply. */
+  async send(content: string): Promise<Outcome> {
+    const { client, sessionId } = this;
+    const signal = this.editor.extra?.signal;
+    if (signal?.aborted) return { outcome: 'cancelled' };
+    const onCancel = (): void => { void this.cancel(); };
+    signal?.addEventListener('abort', onCancel, { once: true });
+    this.unsubscribe = [
+      client.subscribeEvents((envelope) => this.read(envelope)),
+      client.subscribeState((state) => this.readState(state)),
+      () => signal?.removeEventListener('abort', onCancel),
+    ];
+    this.readState(client.getState());
+    if (!this.isOver) {
+      void client.call<{ readonly queued: boolean; readonly messageId: string; readonly turnId?: string }>(
+        'turn.send',
+        { sessionId, content },
+        { idempotencyKey: newIdempotencyKey() },
+      ).then(({ queued, messageId, turnId }) => {
+        this.messageId = messageId;
+        this.isQueued = queued;
+        this.turnId = turnId;
+        if (this.mustAsk) this.ask();
+        else this.readHeld();
+      }, (err: unknown) => this.fail(err)).finally(() => this.sent.resolve());
+    }
+    return this.answered.promise;
+  }
+
+  /** Stops the reply, or takes the message out of the queue. Ends when GoodVibes knows it, or at once when it can't be reached: then it is told later. */
+  async cancel(): Promise<void> {
+    if (this.isAnswered) return;
+    this.isCancelled = true;
+    if (this.isAway) {
+      void this.stop();
+      this.answer({ outcome: 'cancelled' });
+      return;
+    }
+    await Promise.race([this.stop(), this.answered.promise.catch(() => {})]);
+    const timer = setTimeout(() => this.answer({ outcome: 'cancelled' }), STOPS_WITHIN_MS);
+    timer.unref();
+    void this.answered.promise.catch(() => {}).finally(() => clearTimeout(timer));
+  }
+
+  /** The editor doesn't wait any longer. */
+  abort(): void {
+    this.answer({ outcome: 'cancelled' });
+  }
+
+  private async stop(): Promise<void> {
+    // Only the answer to the message tells which turn or queued message is this one's.
+    await this.sent.promise;
+    const what = this.isQueued ? this.messageId : this.turnId;
+    if (this.isOver || what === undefined || what === this.stopped) return;
+    this.stopped = what;
+    const { client, sessionId } = this;
+    await (this.isQueued
+      ? client.call('queue.delete', { sessionId, itemId: what })
+      : client.call('turn.cancel', { sessionId, turnId: what })).catch(() => {});
+  }
+
+  private answer(outcome: Outcome): void {
+    this.isAnswered = true;
+    this.answered.resolve(outcome);
+  }
+
+  private end(outcome: Outcome): void {
+    this.endTools(outcome.outcome === 'completed' ? 'completed' : 'failed');
+    this.answer(outcome);
+    this.close();
+  }
+
+  /** What still ran when its turn ended got no result, or it was lost with the connection. */
+  private endTools(status: 'completed' | 'failed'): void {
+    for (const [callId, title] of this.running) {
+      if (!this.isAnswered) this.editor.onToolUpdate?.({ callId, title, status });
+    }
+    this.running.clear();
+  }
+
+  private fail(err: unknown): void {
+    this.isAnswered = true;
+    this.answered.reject(isNotReached(err) ? new Error(LOST, { cause: err }) : err);
+    this.close();
+  }
+
+  private close(): void {
+    if (this.isOver) return;
+    this.isOver = true;
+    for (const stop of this.unsubscribe) stop();
+  }
+
+  /** The turn that replies from now on. */
+  private follow(turnId: string | undefined): void {
+    if (turnId !== this.turnId) this.endTools('failed');
+    this.isQueued = false;
+    this.turnId = turnId;
+    if (this.isCancelled) void this.stop();
+  }
+
+  private give(messageId: string, text: string): void {
+    if (!text || this.isAnswered) return;
+    const has = this.given.get(messageId);
+    if (has === undefined && this.given.size > 0) this.editor.onDelta('\n\n');
+    this.given.set(messageId, (has ?? '') + text);
+    this.editor.onDelta(text);
+  }
+
+  /** The rest of a reply that the editor has the beginning of. */
+  private giveRest(messageId: string, content: string): void {
+    const has = this.given.get(messageId) ?? '';
+    if (content.startsWith(has)) this.give(messageId, content.slice(has.length));
+  }
+
+  private readState({ connection, approvals }: ReturnType<GoodVibesClient['getState']>): void {
+    if (this.isOver) return;
+    if (connection === 'disconnected') {
+      this.fail(new Error(LOST));
+      return;
+    }
+    const wasAway = this.isAway;
+    this.isAway = connection !== 'connected';
+    if (this.isAway && !wasAway) {
+      if (this.isCancelled) this.answer({ outcome: 'cancelled' });
+      if (!this.isAnswered) this.editor.extra?.onThinkingDelta?.(WAITS_FOR_CONNECTION);
+      // The answer comes once the connection is back, and whatever happened until then is in it.
+      this.ask();
+    }
+    if (approvals === this.cards) return;
+    this.cards = approvals;
+    this.askOpenCards();
+  }
+
+  /** Asks how the reply stands. Until that is known, what comes is held. */
+  private ask(): void {
+    this.held ??= [];
+    this.mustAsk = this.isAsking || this.messageId === undefined;
+    if (this.mustAsk) return;
+    this.isAsking = true;
+    this.client.call<TurnOutcome>('turn.outcome', { sessionId: this.sessionId, messageId: this.messageId }, { isRepeatable: true })
+      .then((outcome) => this.goOnFrom(outcome), (err: unknown) => {
+        this.isAsking = false;
+        // A call gives up after a while without a connection. The editor waits for as long as it likes.
+        if (isNotReached(err) && this.isAway) this.ask();
+        else this.fail(err);
+      });
+  }
+
+  private goOnFrom({ state, replies, error, isCutOff }: TurnOutcome): void {
+    this.isAsking = false;
+    if (this.isOver) return;
+    for (const { messageId, content } of replies) this.giveRest(messageId, content);
+    const turnId = replies.at(-1)?.turnId;
+    if (turnId !== this.turnId) this.endTools('failed');
+    switch (state) {
+      case 'completed':
+        this.end({ outcome: 'completed' });
+        return;
+      case 'failed':
+        this.end({ outcome: 'failed', error: error ?? '' });
+        return;
+      case 'cancelled':
+        this.end(isCutOff && !this.isCancelled ? { outcome: 'failed', error: CUT_OFF } : { outcome: 'cancelled' });
+        return;
+      case 'gone':
+        this.end({ outcome: 'cancelled' });
+        return;
+      case 'running':
+        this.follow(turnId);
+        break;
+      case 'waiting':
+        // One that was paused, or stopped for an instruction, goes on in the next turn.
+        if (replies.length > 0) this.follow(undefined);
+        else this.isQueued = true;
+    }
+    if (this.mustAsk) this.ask();
+    else this.readHeld();
+  }
+
+  private readHeld(): void {
+    const { held = [] } = this;
+    this.held = undefined;
+    for (const envelope of held) this.read(envelope);
+    this.askOpenCards();
+  }
+
+  private read(envelope: EventEnvelope): void {
+    if (this.isOver || envelope.sessionId !== this.sessionId) return;
+    if (this.held) this.held.push(envelope);
+    else this.readNow(envelope);
+  }
+
+  private readNow(envelope: EventEnvelope): void {
+    const { event } = envelope;
+    if (this.isQueued) {
+      if (event.type === 'queue.dequeued' && event.itemId === this.messageId) this.follow(event.turnId);
+      else if (event.type === 'queue.deleted' && event.itemId === this.messageId) this.end({ outcome: 'cancelled' });
+      return;
+    }
+    // Paused elsewhere, it goes on in another turn once it is resumed.
+    if (event.type === 'turn.started' && (this.turnId === undefined || event.goesOnFrom === this.turnId)) this.follow(event.turnId);
+    const ofTurn = 'turnId' in event ? event.turnId : undefined;
+    if (this.turnId !== undefined && ofTurn !== undefined && ofTurn !== this.turnId) return;
+    const { editor } = this;
+    switch (event.type) {
+      case 'turn.delta':
+        this.giveDelta(event, envelope);
+        return;
+      case 'turn.thinking_delta': {
+        const thought = this.isAnswered ? null : this.thoughts.process(envelope);
+        if (thought?.event.type === 'turn.thinking_delta') editor.extra?.onThinkingDelta?.(thought.event.delta);
+        return;
+      }
+      case 'turn.tool_call':
+        if (this.isAnswered) return;
+        this.running.set(event.tool.callId, event.tool.label);
+        editor.onToolUpdate?.({ callId: event.tool.callId, title: event.tool.label, kind: event.tool.toolName, status: 'in_progress', isStart: true });
+        return;
+      case 'turn.tool_result':
+        if (this.isAnswered) return;
+        this.running.delete(event.callId);
+        editor.onToolUpdate?.({
+          callId: event.callId,
+          title: event.detail ?? event.callId,
+          status: event.status === 'done' ? 'completed' : 'failed',
+          ...(event.error ? { error: event.error } : {}),
+        });
+        return;
+      case 'turn.completed':
+        this.giveRest(event.assistantMessageId, event.content);
+        this.end({ outcome: 'completed' });
+        return;
+      case 'turn.failed':
+        this.end({ outcome: 'failed', error: event.error });
+        return;
+      case 'turn.cancelled':
+        this.giveRest(event.assistantMessageId, event.partialContent);
+        // Stopped for an instruction sent from elsewhere, it goes on with that in the next turn.
+        if (event.isSteered) this.follow(undefined);
+        else if (event.isCutOff) this.ask();
+        else if (!event.isPaused) this.end({ outcome: 'cancelled' });
+    }
+  }
+
+  private giveDelta({ assistantMessageId, delta, offset }: Extract<SessionEvent, { type: 'turn.delta' }>, envelope: EventEnvelope): void {
+    const has = this.given.get(assistantMessageId)?.length ?? 0;
+    const at = offset ?? has;
+    const piece = `${assistantMessageId} ${at}`;
+    // What comes before it is not here. Asked for once, it either is there afterwards or can't be had.
+    if (at > has && this.lacking !== piece && !this.isAnswered) {
+      this.lacking = piece;
+      this.ask();
+      this.held?.push(envelope);
+      return;
+    }
+    this.give(assistantMessageId, delta.slice(Math.max(0, has - at)));
+  }
+
+  /** Whether a card is of this reply: of its turn, or of an agent that works for this chat. */
+  private isOwn({ sessionId, turnId }: ApprovalRecord): boolean {
+    if (sessionId === this.sessionId) return turnId === this.turnId;
+    const { sessions } = this.client.getState();
+    const seen = new Set<string>();
+    for (let at: string | undefined = sessionId; at !== undefined && !seen.has(at); at = sessions.find(({ id }) => id === at)?.parentSessionId ?? undefined) {
+      if (at === this.sessionId) return true;
+      seen.add(at);
+    }
+    return false;
+  }
+
+  private askOpenCards(): void {
+    if (this.held || this.isQueued || this.turnId === undefined || this.isAnswered) return;
+    for (const card of this.cards) {
+      if (card.status !== 'pending' || this.cardsAsked.has(card.id) || !this.isOwn(card)) continue;
+      this.cardsAsked.add(card.id);
+      void this.askEditor(card).catch(() => {});
+    }
+  }
+
+  private async askEditor(card: ApprovalRecord): Promise<void> {
+    const requestPermission = this.editor.extra?.requestPermission;
+    const asked = { sessionId: this.sessionId, toolCallId: card.callId, title: card.summary };
+    if (card.questions?.length) {
+      // An editor can only offer one choice out of a list: a single question without typed text.
+      const question = card.questions.length === 1 ? card.questions[0] : undefined;
+      const choices = question && !question.allowText ? question.options : [];
+      const picked = choices.length > 0
+        ? await requestPermission?.({
+            ...asked,
+            kind: 'other',
+            options: choices.map(({ label }, i) => ({ optionId: `choice-${i}`, name: label, kind: 'allow_once' })),
+          })
+        : undefined;
+      const position = choices.findIndex((_, i) => picked?.optionId === `choice-${i}`);
+      await this.client.call('approval.resolve', {
+        approvalId: card.id,
+        approved: position >= 0,
+        ...(position >= 0 ? { answers: [{ options: [position] }] } : {}),
+        reason: position >= 0 ? 'Answered via ACP client' : 'A question needs an answer',
+      });
+      return;
+    }
+    const kind = card.riskClass === 'exec' || card.riskClass === 'admin'
+      ? 'execute'
+      : card.riskClass === 'write' ? 'edit' : card.riskClass === 'network' ? 'fetch' : 'read';
+    // Only a command goes out as one; a card GoodVibes judges names no kind.
+    const isCommand = card.detailKind === 'command' || (!card.detailKind && kind === 'execute');
+    const decision = await requestPermission?.({
+      ...asked,
+      kind,
+      ...(card.detail ? { rawInput: isCommand ? { command: card.detail } : { detail: card.detail } } : {}),
+      scopes: approvalChoices(card),
+    }) ?? { approved: false, scope: 'once' as const };
+    await this.client.call('approval.resolve', {
+      approvalId: card.id,
+      approved: decision.approved,
+      scope: decision.scope,
+      reason: decision.approved ? 'Approved via ACP client' : 'Denied via ACP client',
+    });
+  }
+}

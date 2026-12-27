@@ -41,6 +41,7 @@ export class CutOffWork {
   private readonly takenUp = new Map<string, readonly number[]>();
   /** The replies that an end of GoodVibes cut off, by session; none until it has started. */
   private cutOff: Map<string, CutOffTurn> | undefined;
+  private readonly started = Promise.withResolvers<void>();
   /** What became known since of a call that was cut off, by session. */
   private readonly foundOut = new Map<string, string[]>();
   /** What the user still has to be told about it, by session. */
@@ -62,6 +63,14 @@ export class CutOffWork {
   /** Whether `goOnWithJob` can be asked. */
   get hasStarted(): boolean {
     return this.cutOff !== undefined;
+  }
+
+  /** The turn that goes on with the reply of this one, which the end of GoodVibes cut off. It is there once GoodVibes has started. */
+  async turnAfter(sessionId: string, turnId: string): Promise<string | undefined> {
+    await this.started.promise;
+    const reply = this.sink.isClosed() ? undefined : this.sink.replyOfTurn(sessionId, turnId);
+    const next = reply && this.sink.sentAfter(reply);
+    return goesOnAfterRestart(next) ? next?.turnId : undefined;
   }
 
   /**
@@ -96,6 +105,7 @@ export class CutOffWork {
     for (const { sessionId, lastMessageId } of this.conversations.withBackgroundWork()) {
       if (!hadReply.has(sessionId)) this.continueBackgroundWork(sessionId, lastMessageId);
     }
+    this.started.resolve();
   }
 
   /**

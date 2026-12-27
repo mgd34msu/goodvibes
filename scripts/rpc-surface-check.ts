@@ -741,6 +741,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'triggers.stream.remove': 'agent',
   'triggers.takeOutWaiting': 'ui',
   'turn.cancel': 'ui',
+  'turn.outcome': 'ui',
   'turn.resend': 'ui',
   'turn.send': 'ui',
   'turn.steer': 'ui',

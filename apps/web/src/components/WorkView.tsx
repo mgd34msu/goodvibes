@@ -774,6 +774,8 @@ export function WorkView(props: {
                     status={selectedContract?.status}
                     criteria={selectedContract?.structuredCriteria}
                     attempts={attempts}
+                    chats={state.sessions}
+                    onOpenChat={selectChat}
                     onWinnerPicked={async () => {
                       await loadContractDetail(selectedContractId);
                       await loadContracts();

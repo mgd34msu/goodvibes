@@ -27,6 +27,7 @@ import {
 import type { ResourceInspectorItem } from './modals.ts';
 import { doneNotice, failedNotice, failure, listNotLoaded, markFor } from './modals/notice.ts';
 import type { PageRow } from './modals/pages.ts';
+import { openChatOfAgent, type OpenChatActions } from './open-chat.ts';
 import { isNoticeNew, rowOfHit, scrollOnPage, type PagesOnScreen, type Scrolled } from './pages.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { cursorIn, pressedInLine, typedInLine } from './typed-line.ts';
@@ -58,7 +59,7 @@ export interface ContractChangeScreen {
 }
 
 type Screen = Pick<TuiSessionActions, 'renderNow'>;
-type Actions = Pick<TuiSessionActions, 'renderNow' | 'setTransientStatus'>;
+type Actions = OpenChatActions & Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
 
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
@@ -148,8 +149,13 @@ function whileShown(tui: TuiSessionState, screen: ContractChangeScreen): () => b
   return () => !tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === screen;
 }
 
-/** Contracts left while they were being saved, by the machine they are on. Opened again they are as they were left. */
-const leftUnsaved = new WeakMap<TuiSessionState['client'], Map<string, ContractChangeScreen>>();
+/** Contracts left while they were being saved or for the chat of an attempt, by the machine they are on. Opened again they are as they were left. */
+const leftOpen = new WeakMap<TuiSessionState['client'], Map<string, ContractChangeScreen>>();
+
+function keepOpen({ client }: TuiSessionState, screen: ContractChangeScreen): void {
+  const left = leftOpen.get(client) ?? new Map<string, ContractChangeScreen>();
+  leftOpen.set(client, left.set(screen.contractId, screen));
+}
 
 export function openContractChange(
   tui: TuiSessionState,
@@ -157,7 +163,7 @@ export function openContractChange(
   list: ContractChangeScreen['list'],
   contractId: string,
 ): void {
-  const left = leftUnsaved.get(tui.client)?.get(contractId);
+  const left = leftOpen.get(tui.client)?.get(contractId);
   if (left) left.list = list;
   const screen: ContractChangeScreen = left ?? {
     kind: 'contract-change', list, contractId, attempts: [], used: new Map(), draft: [], candidates: 2, drivers: [], isLaunching: false,
@@ -258,6 +264,12 @@ function openAttempt(tui: TuiSessionState, actions: Actions, screen: ContractCha
       tui.activeWorkspaceModal = screen;
       actions.renderNow();
     },
+    openChat: (sessionId) => {
+      keepOpen(tui, screen);
+      screen.statusNotice = undefined;
+      actions.closeModal(null);
+      void openChatOfAgent(tui, actions, sessionId, [...tui.openedFrom, tui.activeSessionId]);
+    },
     reload: () => load(tui, actions, screen),
     tellAfterLeaving: (text, mark) => {
       if (whileShown(tui, screen)()) {
@@ -347,13 +359,12 @@ function save(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
   }
   screen.isSaving = true;
   const { client, hostGen } = tui;
-  const left = leftUnsaved.get(client) ?? new Map<string, ContractChangeScreen>();
-  leftUnsaved.set(client, left.set(contractId, screen));
+  keepOpen(tui, screen);
   const isHere = (): boolean => !tui.closed && tui.hostGen === hostGen;
   const isShown = whileShown(tui, screen);
   const spendAgain = tui.onePress.spend();
   void client.call('contracts.amend', { contractId, instruction, add, reword, dropIds }, { idempotencyKey: newIdempotencyKey() }).then(async () => {
-    left.delete(contractId);
+    leftOpen.get(client)?.delete(contractId);
     await showContracts(tui, actions, screen.list);
     if (isShown()) backToList(tui, actions, screen, doneNotice('Changed the contract. It has new rounds.'));
     else if (isHere()) tellAfterLeaving(tui, actions, `Changed the contract "${before.title}". It has new rounds.`, doneNotice);
@@ -415,7 +426,7 @@ export function leaveContractChange(tui: TuiSessionState, actions: Actions, scre
     showFreshCriteria(screen);
     actions.renderNow();
   } else {
-    leftUnsaved.get(tui.client)?.delete(screen.contractId);
+    leftOpen.get(tui.client)?.delete(screen.contractId);
     backToList(tui, actions, screen);
   }
 }

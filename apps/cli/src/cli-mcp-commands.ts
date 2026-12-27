@@ -19,13 +19,12 @@ import { StringDecoder } from 'node:string_decoder';
 import { isRefused, isUnknownMethod, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
-  CALL_TOO_LARGE,
-  MAX_RPC_CALL_BYTES,
   mcpServerAfterCallsLine,
   toolCountText,
   type PermissionMode,
   type RiskClass,
 } from '@goodvibes/contracts';
+import { NdjsonLineBuffer } from '@goodvibes/driver-core';
 import { acquireHomeSingleWriterLock } from '@goodvibes/kernel';
 import {
   ExposureTracker,
@@ -36,7 +35,7 @@ import {
   type ManagedPolicy,
 } from '@goodvibes/policy';
 import { endSignals, hasOsContainmentBackend, letCommandsFinish, markWhatIsStarted } from '@goodvibes/sandbox';
-import { createBuiltinCoreTools, McpStdioServer, stopAllBackgroundProcesses, ToolRegistry } from '@goodvibes/tools-core';
+import { createBuiltinCoreTools, McpStdioServer, stopAllBackgroundProcesses, tooLargeAnswer, ToolRegistry } from '@goodvibes/tools-core';
 import { emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import {
   extractCommandFromParams,
@@ -318,71 +317,23 @@ export function repinMcpServerOffline(dataDir: string, serverName: string): Offl
   }
 }
 
-export interface BoundedStdioLineReader {
+export interface StdioLineReader {
   readonly close: () => void;
 }
 
-/** So much is kept of both ends of a line that is too long. The id of a request stands at one of them. */
-const KEPT_END_CHARS = 4_096;
-const JSON_TEXT = String.raw`"(?:[^"\\]|\\.)*"`;
-const JSON_ID = String.raw`(${JSON_TEXT}|-?\d+)`;
-const REQUEST_START = new RegExp(String.raw`^\s*\{(?:\s*"(?:jsonrpc|id)"\s*:\s*(?:${JSON_TEXT}|-?\d+)\s*,)*\s*"method"\s*:`);
-const ID_AT_START = new RegExp(String.raw`^\s*\{(?:\s*"(?:jsonrpc|method)"\s*:\s*${JSON_TEXT}\s*,)*\s*"id"\s*:\s*${JSON_ID}`);
-const ID_AT_END = new RegExp(String.raw`"id"\s*:\s*${JSON_ID}\s*(?:,\s*"jsonrpc"\s*:\s*${JSON_TEXT}\s*)?\}\s*$`);
-
-/** The id a refusal has to carry, so that whoever asked doesn't wait for ever. None when the line is an answer itself. */
-function requestIdOf(start: string, end: string): string | number | null {
-  if (!REQUEST_START.test(start)) return null;
-  const id = (ID_AT_START.exec(start) ?? ID_AT_END.exec(end))?.[1];
-  return id === undefined ? null : JSON.parse(id) as string | number;
-}
-
-/**
- * Reads the lines that another program writes to `mcp serve` and `acp`, one message each. Of a line longer than
- * `maxLineChars` only the id is read, and what follows it is read again.
- */
-export function createBoundedStdioLineReader(
+/** Reads the lines that another program writes to `mcp serve` and `acp`, one message each. */
+export function createStdioLineReader(
   stream: NodeJS.ReadableStream,
   opts: {
-    readonly maxLineChars?: number | undefined;
     readonly onLine: (line: string) => void;
-    readonly onOversizedLine: (requestId: string | number | null) => void;
+    /** Hears what to answer to a line that the free memory has no room for. What follows it is read again. */
+    readonly onTooLarge: (answer: string) => void;
     readonly onClose: () => void;
   },
-): BoundedStdioLineReader {
-  const maxLineChars = opts.maxLineChars ?? MAX_RPC_CALL_BYTES;
+): StdioLineReader {
   const decoder = new StringDecoder('utf8');
-  /** What has come of a line that isn't complete yet. */
-  let parts: string[] = [];
-  let partsChars = 0;
-  /** Both ends of a line that is too long. The rest of it is thrown away. */
-  let tooLong: { readonly start: string; end: string } | undefined;
+  const lines = new NdjsonLineBuffer((line) => opts.onTooLarge(tooLargeAnswer(line)));
   let closed = false;
-
-  const add = (text: string): void => {
-    if (tooLong) {
-      tooLong.end = (tooLong.end + text).slice(-KEPT_END_CHARS);
-      return;
-    }
-    parts.push(text);
-    partsChars += text.length;
-    if (partsChars <= maxLineChars) return;
-    const line = parts.join('');
-    // Copies: a piece cut out of the line would keep all of it in memory.
-    const copyOf = (piece: string): string => Buffer.from(piece).toString();
-    tooLong = { start: copyOf(line.slice(0, KEPT_END_CHARS)), end: copyOf(line.slice(-KEPT_END_CHARS)) };
-    parts = [];
-    partsChars = 0;
-  };
-  const endLine = (): void => {
-    const line = parts.join('');
-    const refused = tooLong;
-    parts = [];
-    partsChars = 0;
-    tooLong = undefined;
-    if (refused) opts.onOversizedLine(requestIdOf(refused.start, refused.end));
-    else opts.onLine(line.endsWith('\r') ? line.slice(0, -1) : line);
-  };
 
   const finish = (flushTrailing: boolean): void => {
     if (closed) return;
@@ -392,24 +343,17 @@ export function createBoundedStdioLineReader(
     stream.off('close', onCloseEvent);
     stream.off('error', onError);
     if (flushTrailing) {
-      add(decoder.end());
-      if (partsChars > 0 || tooLong) endLine();
+      for (const line of [...lines.push(decoder.end()), ...lines.flush()]) opts.onLine(line);
     }
-    parts = [];
     opts.onClose();
   };
 
   const onData = (chunk: Buffer | string): void => {
     if (closed) return;
-    const text = typeof chunk === 'string' ? chunk : decoder.write(chunk);
-    let from = 0;
-    for (let end = text.indexOf('\n'); end !== -1; end = text.indexOf('\n', from)) {
-      add(text.slice(from, end));
-      from = end + 1;
-      endLine();
+    for (const line of lines.push(typeof chunk === 'string' ? chunk : decoder.write(chunk))) {
+      opts.onLine(line);
       if (closed) return;
     }
-    add(text.slice(from));
   };
 
   const onEnd = (): void => finish(true);
@@ -446,12 +390,10 @@ export async function handleMcpServeCommand(input: {
   readonly stdin?: NodeJS.ReadableStream | undefined;
   readonly stdinText?: string | undefined;
   readonly managedPolicy?: ManagedPolicy | null | undefined;
-  readonly maxLineChars?: number | undefined;
   readonly shutdownTimeoutMs?: number | undefined;
   readonly out: (s: string) => void;
 }): Promise<number> {
   const { parsed, cwd, dataDir, stdin, stdinText, out } = input;
-  const maxLineChars = input.maxLineChars ?? MAX_RPC_CALL_BYTES;
   const shutdownTimeoutMs = input.shutdownTimeoutMs ?? 2_500;
   // Protect MCP JSON-RPC stdout framing by diverting stray console logs to stderr
   const origLog = console.log;
@@ -497,7 +439,6 @@ export async function handleMcpServeCommand(input: {
       workspaceRoot: cwd,
       exposure: mcpExposure,
       taintLedger: mcpTaintLedger,
-      maxLineChars,
       requireOsContainment: () => Boolean(managedPolicy?.limits?.requireOsContainment),
       writeLine: (line) => out(`${line}\n`),
       policyCheck: async (req) => {
@@ -598,8 +539,7 @@ export async function handleMcpServeCommand(input: {
         triggerShutdown();
         reader.close();
       };
-      const reader = createBoundedStdioLineReader(stdin ?? process.stdin, {
-        maxLineChars,
+      const reader = createStdioLineReader(stdin ?? process.stdin, {
         onLine: (line) => {
           if (shuttingDown) return;
           // Dispatch concurrently so `notifications/cancelled` aborts in-flight `tools/call` immediately
@@ -608,13 +548,8 @@ export async function handleMcpServeCommand(input: {
           });
           inflightLines.add(p);
         },
-        onOversizedLine: (id) => {
-          if (shuttingDown) return;
-          out(`${JSON.stringify({
-            jsonrpc: '2.0',
-            id,
-            error: { code: -32600, message: CALL_TOO_LARGE },
-          })}\n`);
+        onTooLarge: (answer) => {
+          if (!shuttingDown) out(`${answer}\n`);
         },
         onClose: () => {
           if (drainStarted) return;

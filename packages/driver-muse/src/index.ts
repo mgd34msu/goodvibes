@@ -33,7 +33,6 @@ import {
   isListedModel,
   KnownTurns,
   sessionAutonomyLevel,
-  readJsonLine,
   readTaskList,
   ShellCommands,
   showTaskList,
@@ -62,7 +61,7 @@ import {
   type ProgramRecordFolders,
   type StoredConversations,
 } from '@goodvibes/driver-core';
-import { stopChildGracefully, TooLargeError, type spawnContainedProcess, type TooLargeMessage } from '@goodvibes/sandbox';
+import { readJsonLine, stopChildGracefully, TooLargeError, type spawnContainedProcess, type TooLargeMessage } from '@goodvibes/sandbox';
 import { addedIn, hasGoneOn, newTurnId } from './added-turns.ts';
 import {
   checkMuseStatus,

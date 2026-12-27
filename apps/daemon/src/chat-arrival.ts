@@ -19,8 +19,7 @@ import {
   type SessionEvent,
   type SessionRecord,
 } from '@goodvibes/contracts';
-import { parseLongJson } from '@goodvibes/driver-core';
-import { hasRoomForText, LONGEST_TEXT, shareSessionFolder } from '@goodvibes/sandbox';
+import { hasRoomForText, LONGEST_TEXT, parseLongJson, shareSessionFolder } from '@goodvibes/sandbox';
 import { setCommitNames } from '@goodvibes/vcs-git';
 import { removeGivenUpFiles } from './arriving-files.ts';
 import { copyForCommands, copyNameOf, removeAttachmentFiles } from './attachment-files.ts';

@@ -9,15 +9,10 @@ export const RPC_PARTS_PATH = '/api/rpc-parts';
 /** With a call over a relay: how many bytes the parts of a large answer may have. */
 export const RPC_ANSWER_PART_HEADER = 'x-goodvibes-answer-part';
 
-/** What one HTTP request may hold. */
+/** So much goes in one HTTP request at most, because a proxy on the way may take no more. The service takes any size. */
 export const MAX_RPC_BODY_BYTES = 2 * 1024 * 1024;
 
-/** What one call may hold, whichever way it comes. */
-export const MAX_RPC_CALL_BYTES = 32 * 1024 * 1024;
-
-/** What a program is told whose call is larger. */
-export const CALL_TOO_LARGE = `The call is too large: more than ${MAX_RPC_CALL_BYTES / 1024 / 1024} MB.`;
-
+/** More than the longest text there can be needs. A list with a place for each of them is made at once. */
 export const MAX_RPC_PARTS = 4096;
 
 /** How long a call waits for its connection to come back, and so how long its parts and its answer are kept. */

@@ -21,6 +21,9 @@ export function noRoundLeft(used: number | null, of: number | null): string {
     : 'This contract has no rounds to fix it. Change the contract to give it some.';
 }
 
+/** What stands for an attempt until it ends. */
+export const NOTHING_SAID_YET = 'It has said nothing yet.';
+
 export const SWITCHED_OFF = 'The contracts were switched off meanwhile, or GoodVibes stopped.';
 export const CHANGED_WHILE_JUDGED = 'The contract was changed while it was judged. Judge it again.';
 export const ATTEMPT_CHANGED_WHILE_JUDGED = 'This attempt went on while it was judged. Judge it again.';

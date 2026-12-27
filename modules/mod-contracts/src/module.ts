@@ -62,6 +62,7 @@ import {
   noRoundLeft,
   noSuchContract,
   notChecked,
+  NOTHING_SAID_YET,
   onOtherBranch,
   PASSED_NEEDS_CHECK,
   PROJECT_GONE,
@@ -668,7 +669,7 @@ export function createContractsModule(
               });
               spawnedSessionId = spawned.sessionId;
               if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
-              const bound = eng.bindAttemptSession(preAttempt.id, spawned.sessionId, `Running in session ${spawned.sessionId}`);
+              const bound = eng.bindAttemptSession(preAttempt.id, spawned.sessionId, NOTHING_SAID_YET);
               if (!bound) assertNotOver(eng.getContract(p.contractId)?.status);
               await eng.flushPendingPostTurn(spawned.sessionId);
               if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);

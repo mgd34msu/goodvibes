@@ -21,8 +21,8 @@ import {
   type SessionRecord,
   type ToolActivitySummary,
 } from '@goodvibes/contracts';
-import { LEFT_RUNNING, parseLongJson, WENT_ON } from '@goodvibes/driver-core';
-import { freeSpaceIn, Pace, roomForGrowing } from '@goodvibes/sandbox';
+import { LEFT_RUNNING, WENT_ON } from '@goodvibes/driver-core';
+import { freeSpaceIn, Pace, parseLongJson, roomForGrowing } from '@goodvibes/sandbox';
 import type { PackedHandoffRepository } from '@goodvibes/vcs-git';
 import { summariesOf } from './conversation-summary.ts';
 import type { DaemonContext } from './daemon-context.ts';

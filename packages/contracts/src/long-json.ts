@@ -143,8 +143,31 @@ export class JsonReader {
 
   /** What `JSON.parse` gives for all of it. */
   end(): unknown {
-    const json = this.parts.join('') + this.cutOff;
-    if (this.texts.length === 0) return JSON.parse(json);
+    const json = this.rest();
+    const whole = this.filled(JSON.parse(json));
+    return whole ? whole.value : JSON.parse(this.withoutMarks(json));
+  }
+
+  /** The same, for a rest that is long too: `read` reads it in steps. */
+  async endInSteps(read: (json: string) => Promise<unknown>): Promise<unknown> {
+    const json = this.rest();
+    const whole = this.filled(await read(json));
+    return whole ? whole.value : read(this.withoutMarks(json));
+  }
+
+  /** All of it, with a mark in the place of each text that is read already. */
+  private rest(): string {
+    return this.parts.join('') + this.cutOff;
+  }
+
+  /** The JSON as it came. */
+  private withoutMarks(json: string): string {
+    return this.texts.reduce((all, parts, i) => all.replace(`${this.mark}${i};`, () => JSON.stringify(parts.join('')).slice(1, -1)), json);
+  }
+
+  /** What was read of the rest, with the long texts in their places. Undefined when one of them is a name instead of a value. */
+  private filled(rest: unknown): { readonly value: unknown } | undefined {
+    if (this.texts.length === 0) return { value: rest };
     const texts = this.texts.map((parts) => parts.join(''));
     let left = texts.length;
     const withTexts = (value: string): string => {
@@ -172,9 +195,7 @@ export class JsonReader {
       }
       return value;
     };
-    const value = fill(JSON.parse(json));
-    if (left === 0) return value;
-    // One of them is a name instead of a value.
-    return JSON.parse(texts.reduce((all, text, i) => all.replace(`${this.mark}${i};`, () => JSON.stringify(text).slice(1, -1)), json));
+    const value = fill(rest);
+    return left === 0 ? { value } : undefined;
   }
 }

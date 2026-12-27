@@ -24,7 +24,7 @@ import type { KeptOutput } from './kept-output.ts';
 import { providerName, refusedRequest, sentElsewhere, unreadableAnswer } from './provider-error.ts';
 import { addressOf } from './provider-keys.ts';
 import { ProviderHttpError } from './retry.ts';
-import { fillerBefore, TRIMMED_HANDOFF_HEADER, userMessagesSection, withoutUserMessages } from './user-messages.ts';
+import { fillerBefore, TRIMMED_HANDOFF_HEADER, userMessagesSection, withoutFillers, withoutUserMessages } from './user-messages.ts';
 
 export interface NativeDriverSession extends DriverSession {
   setReasoningEffort(effort: string | undefined): void;
@@ -564,7 +564,7 @@ export function compactConversationHistory(
     splitIdx -= 1;
   }
   const keepTail = nonSystem.slice(splitIdx);
-  const dropped = nonSystem.slice(0, splitIdx);
+  const dropped = withoutFillers(nonSystem.slice(0, splitIdx));
   if (dropped.length === 0) return messages;
   const summaryLines = dropped
     .slice(-12)

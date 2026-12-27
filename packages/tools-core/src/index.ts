@@ -119,6 +119,7 @@ export * from './code-index/chunking.ts';
 export * from './code-index/store.ts';
 export * from './code-index/multi-root.ts';
 export * from './code-index/entry-vectors.ts';
+export { wordsInText } from './code-index/text-pieces.ts';
 import {
   assertNoUnconsumedSecretRefs,
   createRequestUserSecretTool,

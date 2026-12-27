@@ -2,6 +2,9 @@
 .gv-pdf-pages {
   height: 70vh;
   overflow: auto;
+  /* As wide as a message can be, whatever the pages are: they take their width from it. */
+  contain: inline-size;
+  contain-intrinsic-inline-size: 100vw;
   padding-bottom: 10px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);

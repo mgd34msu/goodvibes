@@ -25,8 +25,8 @@ import {
   snapshotControlsInternalImpl,
   typeImpl,
 } from './controller-actions.ts';
-import type { BrowserControllerHost, CdpTargetEntry, FrameAddress, PageReading } from './controller-host.ts';
-import { findFrameNode, type FrameTreeNode } from './frames.ts';
+import type { BrowserControllerHost, CdpTargetEntry, FrameAddress, PageReading, PlacedFrame } from './controller-host.ts';
+import { findFrameNode, framesWithCardFields, type FrameTreeNode } from './frames.ts';
 import type { ActionReport, OpenedTabs, OpenedTabsReport } from './opened-tabs.ts';
 import { PageBoxOpenError, type PageBox } from './page-box.ts';
 import { describePage, HIDDEN_TEXT, type PageView } from './page-view.ts';
@@ -81,7 +81,7 @@ export class BrowserController {
   private readonly pageCleanupCallbacks = new Map<string, () => Promise<void>>();
   private readonly pendingCloseCleanups = new Set<Promise<void>>();
   private readonly internalControlSelectors = new Map<string, Map<string, string>>();
-  private readonly controlFrames = new Map<string, Map<string, FrameAddress>>();
+  private readonly controlFrames: BrowserControllerHost['controlFrames'] = new Map();
   private readonly controlRefs: BrowserControllerHost['controlRefs'] = new Map();
   private readonly pageTexts = new Map<string, string>();
   private readonly openedTabs = new Map<string, OpenedTabs>();
@@ -309,7 +309,6 @@ export class BrowserController {
     readonly evalRes: Record<string, unknown>;
     readonly frameUrl?: string | undefined;
     readonly frameId?: string | undefined;
-    readonly frameTree?: FrameTreeNode | undefined;
     readonly isolated: boolean;
   }> {
     const frameInfo = await this.getAuthoritativeFrameInfo(cdp, options?.cdpSessionId, options?.frameId);
@@ -363,7 +362,6 @@ export class BrowserController {
       evalRes,
       ...(frameInfo.url !== undefined ? { frameUrl: frameInfo.url } : {}),
       ...(frameId ? { frameId } : {}),
-      ...(frameInfo.frameTree ? { frameTree: frameInfo.frameTree } : {}),
       isolated: contextId !== undefined,
     };
   }
@@ -793,6 +791,25 @@ export class BrowserController {
   async observeCheckoutSnapshot(pageId: string, sessionId: string): Promise<BrowserPageControlSnapshot> {
     this.assertPageOwnedBySession(pageId, sessionId);
     return this.snapshotControlsInternal(pageId, sessionId, true);
+  }
+
+  /**
+   * For `mod-payments` only, like `observeCheckoutSnapshot`: the frame that a control of the last snapshot lies in, with the
+   * addresses of the frames around it, the page itself last. They are missing when one of them isn't known.
+   */
+  frameOfControl(pageId: string, ref: string): { readonly url: string; readonly around?: readonly string[] | undefined } | undefined {
+    const placed = this.controlFrames.get(pageId)?.get(ref);
+    return placed && BrowserController.addressesOf(placed);
+  }
+
+  /** For `mod-payments` only: the frames of a page with a field for a card in them that can be seen. */
+  async framesWithCardFields(pageId: string, sessionId: string): Promise<readonly { readonly url: string; readonly around?: readonly string[] | undefined }[]> {
+    this.assertPageOwnedBySession(pageId, sessionId);
+    return (await framesWithCardFields(this.getHost(), pageId)).map(BrowserController.addressesOf);
+  }
+
+  private static addressesOf({ url, around }: PlacedFrame): { readonly url: string; readonly around?: readonly string[] | undefined } {
+    return { url, around: around?.map((each) => each.url) };
   }
 
   private async snapshotControlsInternal(

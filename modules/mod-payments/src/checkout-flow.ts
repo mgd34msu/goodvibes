@@ -47,6 +47,10 @@ export interface PurchaseWindowRecord {
    * still has it was approved without an answer.
    */
   readonly buysAt?: number | undefined;
+  /** The payment service or other host of the shop whose frame takes the card, as the user is told before the purchase. */
+  readonly cardGoesTo?: string | undefined;
+  /** The one that got it. */
+  readonly cardWentTo?: string | undefined;
   readonly createdAt: number;
   readonly expiresAt: number;
   readonly resolvedAt?: number | undefined;
@@ -68,6 +72,8 @@ interface PurchaseWindowRow {
   readonly state: string;
   readonly agent_waits: number;
   readonly buys_at: number | null;
+  readonly card_goes_to: string | null;
+  readonly card_went_to: string | null;
   readonly created_at: number;
   readonly expires_at: number;
   readonly resolved_at: number | null;
@@ -257,6 +263,8 @@ export class PurchaseWindowManager {
       state: row.state as PurchaseWindowState,
       agentWaits: row.agent_waits === 1,
       ...(row.buys_at !== null ? { buysAt: row.buys_at } : {}),
+      ...(row.card_goes_to !== null ? { cardGoesTo: row.card_goes_to } : {}),
+      ...(row.card_went_to !== null ? { cardWentTo: row.card_went_to } : {}),
       createdAt: row.created_at,
       expiresAt: row.expires_at,
       ...(row.resolved_at !== null ? { resolvedAt: row.resolved_at } : {}),
@@ -307,6 +315,11 @@ export class PurchaseWindowManager {
     return { id, windowId, sessionId, phase, detail: safeDetail, createdAt };
   }
 
+  /** Notes the payment service or other host of the shop that got the card, or none when it went into the shop's page. */
+  noteCardWentTo(windowId: string, to: string | undefined): void {
+    this.db.query('UPDATE mod_payment_windows SET card_went_to = ? WHERE id = ?').run(to ?? null, windowId);
+  }
+
   listJournal(windowId: string): CheckoutJournalEntry[] {
     return this.db.query<
       { id: string; window_id: string; session_id: string; phase: string; detail: string; created_at: number },
@@ -334,6 +347,7 @@ export class PurchaseWindowManager {
     readonly shippingAddressId?: string | undefined;
     readonly agentWaits?: boolean | undefined;
     readonly buysAt?: number | undefined;
+    readonly cardGoesTo?: string | undefined;
     /** How long it waits for the user. */
     readonly ttlMs?: number | undefined;
   }): PurchaseWindowRecord {
@@ -369,8 +383,8 @@ export class PurchaseWindowManager {
 
     this.db.query(
       `INSERT INTO mod_payment_windows
-       (id, session_id, profile_id, merchant_name, merchant_domain, summary, total_minor, currency, amount_usd, fx_rate_to_usd, shipping_address_id, agent_waits, buys_at, state, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?, ?)`,
+       (id, session_id, profile_id, merchant_name, merchant_domain, summary, total_minor, currency, amount_usd, fx_rate_to_usd, shipping_address_id, agent_waits, buys_at, card_goes_to, state, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?, ?)`,
     ).run(
       id,
       input.sessionId,
@@ -385,6 +399,7 @@ export class PurchaseWindowManager {
       input.shippingAddressId ?? null,
       input.agentWaits ? 1 : 0,
       input.buysAt ?? null,
+      input.cardGoesTo ?? null,
       now,
       expiresAt,
     );
@@ -647,6 +662,7 @@ export class PurchaseWindowManager {
       currency: win.currency,
       expiresAt: win.expiresAt,
       active,
+      ...(win.cardGoesTo !== undefined ? { cardGoesTo: win.cardGoesTo } : {}),
     };
   }
 

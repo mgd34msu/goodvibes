@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronRight, Clock, Cpu, Pin, Search, Sparkles, X } from 'lucide-react';
 import {
-  detailsNotice, isModelMeant, listNotices, rankModels, rankProviders, whyNotDone, whyNotLoaded, type GoodVibesClient, type ModelLists,
+  detailsNotice, isModelMeant, listNotices, providersWithoutList, rankModels, rankProviders, whyNotDone, whyNotLoaded, type GoodVibesClient, type ModelLists,
 } from '@goodvibes/client-runtime';
 import { REASONING_EFFORTS, type ReasoningEffort } from '@goodvibes/contracts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
@@ -380,8 +380,16 @@ export function ModelPicker(props: {
 
   if (!open) return null;
 
+  /** Its models are put together from the lists of all the others. */
+  const isOfAll = activeProvider?.id === 'multi';
+  const withoutList = isOfAll ? providersWithoutList(lists).map((id) => {
+    const provider = providers.find((p) => p.id.toLowerCase() === id);
+    return provider ? resolveProviderDisplayName(provider) : id;
+  }) : [];
   /** Which lists are not the ones there are now, and why. */
-  const listNotice = activeProvider && listNotices(lists)[activeProvider.id.toLowerCase()];
+  const listNotice = withoutList.length > 0
+    ? `No list came from ${withoutList.join(', ')}.`
+    : activeProvider && listNotices(lists)[activeProvider.id.toLowerCase()];
   const missing = [problem, !(q && visibleModels.length > 0) && listNotice, !q && detailsNotice(lists)].flatMap((sentence) => sentence || []);
 
   const isAsking = discovering || isReading || !isLoaded;
@@ -506,8 +514,6 @@ export function ModelPicker(props: {
                     if (!reqClient) return;
                     const reqGen = ++discoverGenRef.current;
                     const providerId = activeProvider.id;
-                    // Its models are put together from the lists of all the others.
-                    const isOfAll = providerId === 'multi';
                     const isPast = (): boolean => activeClientRef.current !== reqClient || discoverGenRef.current !== reqGen;
                     setDiscovering(true);
                     setProblem(undefined);

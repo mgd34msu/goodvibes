@@ -1394,7 +1394,9 @@ export class ModelCatalogService {
     const providers = opts.providers
       ?? await (this.options.listProvidersAsync?.() ?? this.options.listProviders());
     stop?.throwIfAborted();
-    const targetFilter = opts.providerId?.trim().toLowerCase();
+    const wanted = opts.providerId?.trim().toLowerCase();
+    // The models of several providers are put together from the lists of all of them.
+    const targetFilter = wanted === SYNTHETIC_MULTI_PROVIDER_ID ? undefined : wanted;
 
     const targets = targetFilter
       ? providers.filter((p) => p.id.toLowerCase() === targetFilter)
@@ -1590,7 +1592,7 @@ export class ModelCatalogService {
       await Promise.all(remainingLocalTargets.map((spec) => refreshOneProvider(spec)));
     }
 
-    const snap = this.buildSnapshot(providers, { ...(targetFilter ? { providerId: targetFilter } : {}) });
+    const snap = this.buildSnapshot(providers, { ...(wanted ? { providerId: wanted } : {}) });
     return {
       ...snap,
       refreshedProviders,

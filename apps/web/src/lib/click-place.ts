@@ -7,7 +7,7 @@
  * is shown that nobody here did, and that counts for as long as nobody could have seen what is new. Whatever else moves
  * the page, a picture or a sidebar, then never keeps a press from counting.
  */
-import { NOTICES_ID, openDialog } from './modal-portal.ts';
+import { NOTICES_ID, openDialog } from './modal-stack-state.ts';
 
 /** Where a click only puts the cursor. */
 export const FIELD = 'textarea, [contenteditable="true"], input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="file"], [type="range"], [type="color"], [type="hidden"])';

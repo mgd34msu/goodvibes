@@ -1,0 +1,42 @@
+/** The contents of files as the text they are sent in, and back. */
+
+/** The contents of a file, or of a part of it. `name` is for the message when it can't be read. */
+export function blobAsBase64(blob: Blob, name: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`"${name}" can't be read any more. It was moved, changed or deleted.`));
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : '');
+    };
+    reader.readAsDataURL(blob);
+  });
+}
+
+export function safeAtob(encoded: string): string | null {
+  try {
+    const clean = encoded.replace(/\s+/g, '');
+    if (!clean) return '';
+    return atob(clean);
+  } catch {
+    return null;
+  }
+}
+
+export function safeBase64UrlToUint8Array(base64Url: string): Uint8Array<ArrayBuffer> | null {
+  try {
+    const clean = base64Url.trim();
+    if (!clean) return null;
+    const padding = '='.repeat((4 - (clean.length % 4)) % 4);
+    const base64 = (clean + padding).replace(/-/g, '+').replace(/_/g, '/');
+    const raw = atob(base64);
+    const bytes = new Uint8Array(new ArrayBuffer(raw.length));
+    for (let i = 0; i < raw.length; i += 1) {
+      bytes[i] = raw.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}

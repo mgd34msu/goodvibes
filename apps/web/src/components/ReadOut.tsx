@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
-import { useClientStore, useOlderMessageCount, useSessionMessages, useSessionNotes, type ClientStore } from '../lib/client-store.ts';
+import { useSessionNotes } from '../lib/chat-state.ts';
+import { useClientStore, useOlderMessageCount, useSessionMessages, type ClientStore } from '../lib/client-store.ts';
 import { ReadChat, type ChatText } from '../lib/read-out.ts';
 
 /** A screen reader takes the words when they come up. Whoever goes through the page later would find them a second time below the chat. */

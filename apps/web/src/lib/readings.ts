@@ -5,10 +5,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { isRefused, refusalOf, whyNotLoaded, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { RefusalCode } from '@goodvibes/contracts';
+import { askingInTurn, isPasskeyMissing, type Asker } from './asking-in-turn.ts';
 import { isRpcNotFound } from './rpc-helpers.ts';
-import {
-  askingInTurn, isPasskeyMissing, isStepUpCancelledError, isStepUpRequiredError, quietly, unwrapStepUpRawClient, type Asker,
-} from './step-up-rpc.ts';
+import { isStepUpCancelledError, isStepUpRequiredError, quietly, unwrapStepUpRawClient } from './step-up-rpc.ts';
 import { useOnChange } from './use-on-change.ts';
 import { usePagedList, type PagedList } from './use-paged-list.ts';
 

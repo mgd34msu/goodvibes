@@ -1,5 +1,5 @@
 import type { FileAtHand } from '@goodvibes/client-runtime/large-files';
-import { blobAsBase64 } from './safe-browser.ts';
+import { blobAsBase64 } from './file-bytes.ts';
 
 /** A file the person has picked, to be sent in pieces. */
 export const fileAtHand = (file: File): FileAtHand => ({

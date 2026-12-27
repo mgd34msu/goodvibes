@@ -2,7 +2,6 @@ import { relayBase64UrlEncode, type ActiveClientTransport, type GoodVibesClient,
 import { loadPart } from './lazy-part.ts';
 import { askOnce } from './pressed-twice.ts';
 import { errMsg } from './rpc-helpers.ts';
-import { safeGetSessionStorage } from './safe-browser.ts';
 
 /**
  * Exact WebAuthn assertion JSON schema expected by `parseStepUpAssertionHeader()`
@@ -72,11 +71,6 @@ export type StepUpRpcClient = Pick<GoodVibesClient, 'call'> & {
   readonly getAuthToken?: (() => string | undefined) | undefined;
 };
 
-export interface ClientWithOptionalAuthToken {
-  readonly getAuthToken?: (() => string | undefined) | undefined;
-  readonly getActiveRoute?: GoodVibesClient['getActiveRoute'] | undefined;
-}
-
 export interface CallRpcWithStepUpOptions {
   readonly token?: string | undefined;
   readonly idempotencyKey?: string | undefined;
@@ -116,48 +110,6 @@ export function untilRunning(call: (onRunning: () => void) => Promise<unknown>):
 export type StepUpChallengeHandler = (
   ctx: StepUpChallengeContext,
 ) => Promise<StepUpAssertionPayload | null | undefined | void>;
-
-/**
- * Resolve the active bearer token strictly for the target client/host:
- * 1. Explicit caller override (`explicitToken`), if provided;
- * 2. Authoritative live in-memory token on `GoodVibesClient` (`client.getAuthToken()`): when the
- *    client implements `getAuthToken`, its return value (including `undefined` for cookie-auth or
- *    `clearToken: true` peers) is authoritative and NEVER falls back to unscoped `sessionStorage`;
- * 3. For minimal legacy stubs lacking `getAuthToken()`, only consult `sessionStorage['gv_ws_token']`
- *    when `sessionStorage['gv_ws_url']` is present and matches the client's exact non-relay active route.
- */
-export function resolveClientAuthToken(
-  client: (object & ClientWithOptionalAuthToken) | null | undefined,
-  explicitToken?: string | undefined,
-): string | undefined {
-  if (typeof explicitToken === 'string' && explicitToken.trim().length > 0) {
-    return explicitToken.trim();
-  }
-  if (typeof client?.getAuthToken === 'function') {
-    const liveToken = client.getAuthToken();
-    return typeof liveToken === 'string' && liveToken.trim().length > 0
-      ? liveToken.trim()
-      : undefined;
-  }
-  if (typeof client?.getActiveRoute !== 'function') {
-    return undefined;
-  }
-  const route = client.getActiveRoute();
-  if (!route || route.kind === 'relay') {
-    return undefined;
-  }
-  const storedUrl = safeGetSessionStorage('gv_ws_url');
-  const storedToken = safeGetSessionStorage('gv_ws_token');
-  if (!storedUrl || !storedToken || !storedToken.trim()) {
-    return undefined;
-  }
-  const routeTarget = normalizeHttpUrlCandidate(route.httpBaseUrl ?? route.url ?? '');
-  const storedTarget = normalizeHttpUrlCandidate(storedUrl);
-  if (!routeTarget || !storedTarget || routeTarget.toLowerCase() !== storedTarget.toLowerCase()) {
-    return undefined;
-  }
-  return storedToken.trim();
-}
 
 export class StepUpCancelledError extends Error {
   readonly code = 'STEP_UP_CANCELLED';
@@ -371,22 +323,6 @@ export function resolveStepUpRpcBinding(
   };
 }
 
-export function normalizeHttpUrlCandidate(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'ws:') parsed.protocol = 'http:';
-    else if (parsed.protocol === 'wss:') parsed.protocol = 'https:';
-    parsed.pathname = parsed.pathname.replace(/\/+$/, '').replace(/\/ws$/, '');
-    parsed.search = '';
-    parsed.hash = '';
-    return parsed.toString().replace(/\/+$/, '');
-  } catch {
-    return null;
-  }
-}
-
 interface CachedStepUpWsTicket {
   readonly ticket: string;
   readonly expiresAtMs: number;
@@ -537,50 +473,6 @@ export function quietly(host: StepUpRpcClient): ProgramRpcCall {
   const raw = unwrapStepUpRawClient(host);
   return (method, params, options) => raw.call(method, params, options);
 }
-
-/** What a page needs of the client to read something. */
-export type Asker = Pick<GoodVibesClient, 'call'>;
-
-/**
- * Reads what one press asked for. When several of its calls need the passkey they ask one after the other, and no more
- * once the person closed the question. `onStartedOver` is called when all of it is asked for anew with the passkey, so
- * that the answers hold what changed until then.
- */
-export function askingInTurn(client: GoodVibesClient, onStartedOver?: () => void): Asker {
-  const inTurn = workInTurn(client, onStartedOver);
-  return { call: <T>(...args: Parameters<GoodVibesClient['call']>): Promise<T> => inTurn((from) => from.call<T>(...args)) };
-}
-
-/** The same for work that is done anew when its turn has come, for it can go on with what the one before it got. */
-export function workInTurn(client: GoodVibesClient, onStartedOver?: () => void): <T>(work: (from: Asker) => Promise<T>) => Promise<T> {
-  const raw = unwrapStepUpRawClient(client);
-  let closed: unknown;
-  let before: Promise<unknown> = Promise.resolve();
-  let isAnswered = false;
-  return async <T>(work: (from: Asker) => Promise<T>): Promise<T> => {
-    try {
-      const answer = await work(raw);
-      isAnswered = true;
-      return answer;
-    } catch (err) {
-      if (!isStepUpRequiredError(err)) throw err;
-      if (!isAnswered) onStartedOver?.();
-    }
-    const asked = before.then(async () => {
-      if (closed !== undefined) throw closed;
-      const answer = await work(client);
-      isAnswered = true;
-      return answer;
-    });
-    before = asked.catch((err: unknown) => {
-      if (isStepUpCancelledError(err)) closed = err;
-    });
-    return asked;
-  };
-}
-
-/** It needs the passkey, and nobody was asked for it or the person closed the question. */
-export const isPasskeyMissing = (err: unknown): boolean => isStepUpCancelledError(err) || isStepUpRequiredError(err);
 
 export function encodeAssertionPayload(payload: StepUpAssertionPayload): string {
   if (typeof payload === 'string') {

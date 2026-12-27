@@ -3,6 +3,7 @@ import { Copy, Download, ExternalLink, FileCode2, FolderOpen, Square, X } from '
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { fileSizeText, fileText, type AttachmentRecord, type MessageRecord } from '@goodvibes/contracts';
 import { codeBlocks } from '@goodvibes/contracts/code-fence';
+import { safeCopyText } from '../lib/copy-text.ts';
 import { openWorkspaceFile, revealInFileManager } from '../lib/desktop-actions.ts';
 import { useIsOnThisComputer } from '../lib/desktop-hosts.ts';
 import {
@@ -11,11 +12,11 @@ import {
   getDocumentMimeType,
   type DocumentArtifactKind,
 } from '../lib/document-parsers.ts';
+import { safeAtob } from '../lib/file-bytes.ts';
 import { lazy, loadPart } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { safeAtob, safeCopyText } from '../lib/safe-browser.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
 import { HighlightedCodeBlock } from '../lib/syntax.tsx';

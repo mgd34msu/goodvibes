@@ -8,7 +8,7 @@ import {
   type ParsedPptxDocument,
   type ParsedXlsxDocument,
 } from '@goodvibes/documents';
-import { safeAtob } from './safe-browser.ts';
+import { safeAtob } from './file-bytes.ts';
 
 export type DocumentArtifactKind = 'pdf' | OfficeKind;
 

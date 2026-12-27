@@ -298,7 +298,7 @@ export async function describeHandoffFolders(
     });
     if (!root) {
       const name = project?.name ?? (basename(folder) || folder);
-      warnings.add(`"${name}" is not a Git repository${why && ' that can be used'}, so its files do not go along: the session works with the ones on the computer where it goes on.${why}`);
+      warnings.add(`"${name}" is not a Git repository${why && ' that can be used'}, so its files do not go along: the chat works with the ones on the computer where it goes on.${why}`);
       return place;
     }
     const top = real(root);
@@ -310,7 +310,7 @@ export async function describeHandoffFolders(
   const placed: HandoffFolders['sessions'] = {};
   for (const session of sessions) {
     const project = allProjects.find((p) => p.id === session.projectId);
-    if (!project) throw new Error(`The project of the session "${session.title}" is not there any more.`);
+    if (!project) throw new Error(`The project of the chat "${session.title}" is not there any more.`);
     // An agent's worktree may be gone once its work is taken over.
     const folder = session.worktreePath && existsSync(session.worktreePath) ? session.worktreePath : project.path;
     const place = await placeAt(folder, project.path, project);
@@ -542,21 +542,21 @@ export interface ArrivedHandoffFolders {
 
 /** For both sides: what is sent of the history begins after commits the other computer doesn't have. */
 export const lacksCommits = (project: string): Error => new Error(
-  `"${project}" on the other computer lacks commits this session is based on, and not all of its history could be sent along. Fetch them there, then send the session again.`,
+  `"${project}" on the other computer lacks commits this chat is based on, and not all of its history could be sent along. Fetch them there, then move the chat again.`,
 );
 
 /** The same for a file that a person takes in. */
 const fileLacksCommits = (project: string): Error => new Error(
-  `"${project}" lacks commits this session is based on, and the file doesn't have them either. Fetch them, then take in the file again.`,
+  `"${project}" lacks commits this chat is based on, and the file doesn't have them either. Fetch them, then take in the file again.`,
 );
 
 /** The same whether the folder isn't there at all or may not be used, so that nobody can find out in this way what is there. */
 const notAttached = (folder: string, isFromFile: boolean): string => (isFromFile
   ? `"${folder}" is not attached. This device has no administrator rights, so it can use only folders of projects that are open in GoodVibes here.`
-  : `"${folder}" is not attached on the computer the session moved to. The access used for the move has no administrator rights, so it can use only folders of projects that are open there. If the session needs the folder, attach it there.`);
+  : `"${folder}" is not attached on the computer the chat moved to. The access used for the move has no administrator rights, so it can use only folders of projects that are open there. If the chat needs the folder, attach it there.`);
 
 const leadsOut = (folder: string): string =>
-  `"${folder}" leads out of its project, and work outside of it needs administrator rights. The session works in the project's own folder instead.`;
+  `"${folder}" leads out of its project, and work outside of it needs administrator rights. The chat works in the project's own folder instead.`;
 
 /**
  * Where the folders that are asked for are here. An error names those that aren't, except when the caller could only have
@@ -587,7 +587,7 @@ async function foldersHere(
     const [names, theirs] = [missing.join(' or '), missing.length === 1 ? 'its folder' : 'their folders'];
     throw new Error(opts.isFromFile
       ? `There is no project ${names} here. Open ${theirs} in GoodVibes, then take in the file again.`
-      : `The other computer has no project ${names}. Open ${theirs} in GoodVibes there, then send the session again.`);
+      : `The other computer has no project ${names}. Open ${theirs} in GoodVibes there, then move the chat again.`);
   }
   return local;
 }
@@ -631,7 +631,7 @@ export async function arriveHandoffFolders(
   const { isFromFile } = opts;
   const c = { ...containment(daemon), signal: opts.signal };
   const rootPlace = sent.sessions[opts.rootSessionId]?.place;
-  if (!rootPlace) throw new Error('The session that was sent has no folder.');
+  if (!rootPlace) throw new Error('The chat that was sent has no folder.');
   const local = await foldersHere(daemon, {
     projects: sent.projects,
     sessionProjects: Object.values(sent.sessions).map((s) => s.place.project),
@@ -670,17 +670,17 @@ export async function arriveHandoffFolders(
     for (const place of places) {
       if (!place.worktree) continue;
       const here = local.get(place.project);
-      if (!here) throw new Error('The session did not arrive as a whole.');
+      if (!here) throw new Error('The chat did not arrive as a whole.');
       if (!here.repoRoot) {
         const { name } = sent.projects[place.project]!;
         warnings.add(isFromFile
-          ? `"${name}" is not a Git repository here, so its files were not taken in: the session works with the ones on this computer.`
-          : `"${name}" is not a Git repository on the computer the session moved to, so its files did not travel: the session works with the ones on that computer.`);
+          ? `"${name}" is not a Git repository here, so its files were not taken in: the chat works with the ones on this computer.`
+          : `"${name}" is not a Git repository on the computer the chat moved to, so its files did not travel: the chat works with the ones on that computer.`);
         continue;
       }
       const worktree = sent.worktrees[place.worktree];
       const repository = worktree && sent.repositories[worktree.repository];
-      if (!worktree || !repository) throw new Error('The files of the session did not arrive as a whole.');
+      if (!worktree || !repository) throw new Error('The files of the chat did not arrive as a whole.');
       if (made.has(madeKey(place.worktree, here.repoRoot))) continue;
       const slug = sanitizeHandoffSlug(`${opts.handoffId.slice(0, 30)}-${made.size}-${randomBytes(3).toString('hex')}`);
       making.push({ repoRoot: here.repoRoot, slug });

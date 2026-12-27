@@ -66,6 +66,7 @@ import { branchLeftOf } from './lost-parents.ts';
 import { copyContextEdits, copyTurns, keysOfTurns } from './model-conversation.ts';
 import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 import { GO_ON_AFTER_PAUSE, PausedTurns } from './paused-turns.ts';
+import { withNothingHidden, withUnseenNamed } from './shown-question.ts';
 
 /**
  * Clean module-load AsyncLocalStorage snapshot used to detach global outbox draining
@@ -2217,10 +2218,11 @@ export class SessionEngine {
 
   /** Show an open card and wait for its answer, or for the turn that made it to end. */
   private async waitForOwner(
-    approval: ApprovalRecord,
+    asked: ApprovalRecord,
     fields: PendingApprovalFields,
     signal: AbortSignal | undefined,
   ): Promise<OwnerOutcome> {
+    const approval = withNothingHidden(asked);
     let parkedEffectId: number | undefined;
     try {
       return await new Promise<OwnerOutcome>((resolve) => {
@@ -2322,7 +2324,7 @@ export class SessionEngine {
       const { covers, listedAs, ...rule } = pending.keep;
       this.policy.remember({
         ...rule,
-        covers: listedAs ?? covers,
+        covers: withUnseenNamed(listedAs ?? covers),
         scope: effectiveScope,
         sessionId: pending.sessionId,
         workspaceRoot: pending.workspaceRoot,

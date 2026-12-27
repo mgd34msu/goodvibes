@@ -19,6 +19,7 @@ import type { ForGit } from './git-box.ts';
 import { closedAmongFiles, gitForClosedFiles, withFirst } from './git-closed-files.ts';
 import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from './git-finds-settings.ts';
 import { closedGitSettings, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
+import { GitLinks } from './git-links.ts';
 import { buildLandlockWrappedCommand, submoduleLines } from './landlock.ts';
 import { detectLandlockHelper, processesOfHelper } from './landlock-helper.ts';
 import { setUpLfsHooks } from './lfs-hooks.ts';
@@ -1351,6 +1352,8 @@ export function wrapContainedCommand(
         ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother, texts }) => ((isOwn || isOfAnother) && typeof texts['config.worktree'] === 'string' ? 'all' : 'nothing'), true)
         : null;
       if (check) standIns?.watchWorktrees(check);
+      const links = boundGitFolders.length > 0 && !options.noOtherPrograms ? new GitLinks(boundGitFolders.map(({ path }) => path), helper?.canWatch === true) : null;
+      if (links) standIns?.watchLinks(links);
       // A browser may be installed while the command runs, or found where nobody expects one.
       const found = fileWithBrowserFolders();
       const rootOf = new Map([...foldersToCome].map((folder) => {
@@ -1401,11 +1404,11 @@ export function wrapContainedCommand(
 
       return applyPostWrapResourceLimits(
         {
-          ...(standIns || check || lfsHooks
+          ...(standIns || links || lfsHooks
             ? {
                 release: onlyOnce(() => {
                   if (worktrees && !check && !options.noOtherPrograms) openWorktrees(worktrees.folders, worktrees.rights);
-                  return [...((standIns ?? check)?.finish() ?? []), ...(lfsHooks?.() ?? [])];
+                  return [...(standIns ? [standIns] : [check, links]).flatMap((each) => each?.finish() ?? []), ...(lfsHooks?.() ?? [])];
                 }),
                 keepFor: (pid: number) => standIns?.keepFor(pid),
               }
@@ -1466,6 +1469,9 @@ export function wrapContainedCommand(
       ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother }) => (isOfAnother || (seatbelt && isOwn) ? 'all' : seatbelt ? 'settings' : 'nothing'), Boolean(seatbelt))
       : null;
     if (check) gitCopies?.watchWorktrees(check);
+    // Landlock has a right of its own for links.
+    const links = seatbelt && check ? new GitLinks(gitFolders.flatMap((git) => (git.writable ? [git.path] : [])), false) : null;
+    if (links) gitCopies?.watchLinks(links);
     const decided = hasHelper && !options.noOtherPrograms ? gitFolders.filter((git) => git.writable).map(worktreesOf) : [];
     const rightsBefore = rightsOfWorktrees(decided);
     const gitSettings = hasHelper ? gitCopies?.copyGitSettings(writableGitFolders.map((git) => git.path)) : undefined;
@@ -1505,7 +1511,7 @@ export function wrapContainedCommand(
         ? {
             release: onlyOnce(() => {
               openWorktrees(decided, rightsBefore);
-              return [...((gitCopies ?? check)?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(shared ? noteOnTaken(shared) : [])];
+              return [...(gitCopies ? [gitCopies] : [check, links]).flatMap((each) => each?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(shared ? noteOnTaken(shared) : [])];
             }),
           }
         : {}),
@@ -1538,6 +1544,7 @@ export function wrapContainedCommand(
         extraRwBinds: options.extraRwBinds,
         writableInRo: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: closedIn(git) }] : [])),
         worktrees: worktrees?.all,
+        withoutLinks: gitFolders.flatMap((git) => (git.writable ? [git.path] : [])),
         neverLocked: [...(worktrees?.folders.map((folder) => dirname(folder)) ?? []), ...(gitCommand?.writable ?? [])],
         around,
         extraRoFiles: seatbeltRoFiles,
@@ -1596,6 +1603,7 @@ export function wrapContainedCommand(
         ],
         helper: landlockHelper,
         worktrees: new Map(landlockHelper ? gitFolders.filter((git) => git.writable).map((git) => [worktreesOf(git), ownWorktreeIn(git)] as const) : []),
+        gitFolders: gitFolders.flatMap((git) => (git.writable ? [git.path] : [])),
         gitFoldersInFixed: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: [...closedIn(git), ...closedTrees] }] : [])),
         gitCommand,
         gitSettings,

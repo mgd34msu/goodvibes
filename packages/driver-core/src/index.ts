@@ -50,7 +50,6 @@ export { usableChoice, type DriverChoice, type UsableChoice } from './model-choi
 export { chosenValue, findOption, offeredEffort, thinkingLevels, thinkingOption, type ModelOption, type OptionValue } from '@goodvibes/contracts';
 export { limitResetText, usedUpUntil } from './limits.ts';
 export { AskedProgram, ProgramRefusalError } from './asked-program.ts';
-export { isLongJson, parseLongJson, readJsonLine } from './long-json.ts';
 export { describeTaskList, readTaskList, showTaskList } from './task-list.ts';
 export {
   CannotListConversationsError,

@@ -1,19 +1,79 @@
 /** JSON that can be a whole conversation, many megabytes in one piece. It is read in steps, so that the thread is free in between. */
-import { Pace } from '@goodvibes/sandbox';
+import { JsonReader } from '@goodvibes/contracts/long-json';
+import { Pace } from './pace.ts';
 
 /** Read at once, this takes a millisecond or two. */
-const AT_ONCE_CHARS = 256 * 1024;
+export const JSON_AT_ONCE_CHARS = 256 * 1024;
+/** Of a long text in the JSON, so much is read at once. */
+const PIECE_CHARS = 64 * 1024;
 
 const QUOTE = 34;
 const BACKSLASH = 92;
 const OPENING = new Set([91, 123]);
 const CLOSING = new Set([93, 125]);
 
-export const isLongJson = (text: string): boolean => text.length > AT_ONCE_CHARS;
+/** `JSON.parse`, or what reads numbers in its own way. */
+export type ReadJson = (text: string) => unknown;
+
+export const isLongJson = (text: string): boolean => text.length > JSON_AT_ONCE_CHARS;
 
 /** What `JSON.parse` gives, and it fails where that fails. */
-export function parseLongJson(text: string, atOnceChars = AT_ONCE_CHARS): Promise<unknown> {
-  return new LongJson(text, atOnceChars).read();
+export const parseLongJson = (text: string, read: ReadJson = JSON.parse, atOnceChars = JSON_AT_ONCE_CHARS): Promise<unknown> =>
+  readJsonPieces(cut(text), (json) => readRestOfJson(json, read, atOnceChars));
+
+/** Reads messages that come one after the other. What comes behind a long one waits until that is read. */
+export class JsonInOrder {
+  private reading: Promise<unknown> | undefined;
+
+  constructor(private readonly parse: ReadJson = JSON.parse) {}
+
+  /** The message, or a promise for it. */
+  read(text: string): unknown {
+    if (!this.reading && !isLongJson(text)) return this.parse(text);
+    const parse = (): unknown => (isLongJson(text) ? parseLongJson(text, this.parse) : this.parse(text));
+    const mine = this.reading ? this.reading.then(parse, parse) : parseLongJson(text, this.parse);
+    this.reading = mine;
+    const isDone = (): void => {
+      if (this.reading === mine) this.reading = undefined;
+    };
+    mine.then(isDone, isDone);
+    return mine;
+  }
+}
+
+function* cut(text: string): Generator<string> {
+  for (let at = 0; at < text.length; at += PIECE_CHARS) yield text.slice(at, at + PIECE_CHARS);
+}
+
+/** What `read` gives for a body, in the pieces it came in. A long one is read in steps. */
+export async function readJsonBytes(pieces: readonly Uint8Array[], read: ReadJson = JSON.parse): Promise<unknown> {
+  const decoder = new TextDecoder();
+  if (pieces.reduce((bytes, piece) => bytes + piece.byteLength, 0) > JSON_AT_ONCE_CHARS) {
+    return readJsonPieces(decoded(pieces, decoder), (json) => readRestOfJson(json, read));
+  }
+  return read(pieces.map((piece) => decoder.decode(piece, { stream: true })).join('') + decoder.decode());
+}
+
+/** Reads long texts as they come, and then `readRest` what is around them. */
+async function readJsonPieces(pieces: Iterable<string>, readRest: (json: string) => Promise<unknown>): Promise<unknown> {
+  const reader = new JsonReader();
+  const pace = new Pace();
+  for (const piece of pieces) {
+    reader.add(piece);
+    if (pace.isDue()) await pace.rest();
+  }
+  return reader.endInSteps(readRest);
+}
+
+/** For `JsonReader.endInSteps`: long lists and objects are taken apart, and `read` reads what is in them. */
+export const readRestOfJson = (json: string, read: ReadJson = JSON.parse, atOnceChars = JSON_AT_ONCE_CHARS): Promise<unknown> =>
+  new LongJson(json, read, atOnceChars).read();
+
+function* decoded(pieces: readonly Uint8Array[], decoder: TextDecoder): Generator<string> {
+  for (const piece of pieces) {
+    for (let at = 0; at < piece.byteLength; at += PIECE_CHARS) yield decoder.decode(piece.subarray(at, at + PIECE_CHARS), { stream: true });
+  }
+  yield decoder.decode();
 }
 
 /**
@@ -37,7 +97,7 @@ class LongJson {
   private at = 0;
   private readonly pace = new Pace();
 
-  constructor(private readonly text: string, private readonly atOnceChars: number) {}
+  constructor(private readonly text: string, private readonly readJson: ReadJson, private readonly atOnceChars: number) {}
 
   async read(): Promise<unknown> {
     const value = await this.value();
@@ -46,12 +106,12 @@ class LongJson {
     return value;
   }
 
-  /** `JSON.parse` reads what is short. Only objects and lists that are longer are taken apart here. */
+  /** `readJson` reads what is short. Only objects and lists that are longer are taken apart here. */
   private async value(): Promise<unknown> {
     this.skipSpace();
     const end = this.endOf(this.at);
     if (end === undefined) return this.text[this.at] === '{' ? this.object() : this.list();
-    const value: unknown = JSON.parse(this.text.slice(this.at, end));
+    const value = this.readJson(this.text.slice(this.at, end));
     this.at = end;
     if (this.pace.isDue()) await this.pace.rest();
     return value;

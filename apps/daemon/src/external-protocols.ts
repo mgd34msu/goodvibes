@@ -3,6 +3,7 @@ import { firstChars, MAY_ONLY, unrefTimer, type AttachmentRecord, type DriverId,
 import type { ExternalProtocolRunRecord } from '@goodvibes/kernel';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 import { redactExportText, TextCleaner, type ExportRedactionContext } from '@goodvibes/redaction';
+import { readJsonBytes } from '@goodvibes/sandbox';
 import {
   authorizePrincipalSessionScope,
   buildDefaultExportRedactionContext,
@@ -26,7 +27,7 @@ import { getPrincipalRedactionContext } from './principal-isolation.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { promptOfSignal } from './execution-runtime.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
-import { BodyTooLargeError, readRequestText, type HttpRequestHelpers } from './http/shared.ts';
+import { BodyTooLargeError, readRequestPieces, type HttpRequestHelpers } from './http/shared.ts';
 import { UnreadReply } from './http/unread-reply.ts';
 import { AnswerPortions } from './http/unsent.ts';
 import { OwnReply, type OwnReplyListeners, type ReplyTokens } from './own-reply.ts';
@@ -610,9 +611,9 @@ export class ExternalProtocolsHandler {
     helpers: HttpRequestHelpers,
     initialAuth?: ResolvedRequestAuth | undefined,
   ): Promise<{ readonly ok: true; readonly body: Record<string, unknown>; readonly authRes?: ResolvedRequestAuth | undefined } | { readonly ok: false; readonly response: Response }> {
-    let raw: string;
+    let pieces: readonly Uint8Array[];
     try {
-      raw = await readRequestText(req);
+      pieces = await readRequestPieces(req);
     } catch (err) {
       if (err instanceof BodyTooLargeError) {
         return {
@@ -628,20 +629,20 @@ export class ExternalProtocolsHandler {
         response: helpers.withCors(Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read body' }, { status: 400 })),
       };
     }
-    let liveAuth = initialAuth;
-    if (initialAuth) {
-      const postBody = await this.verifyPostAwaitContinuity(req, initialAuth, helpers);
-      if (!postBody.ok) return { ok: false, response: postBody.response };
-      liveAuth = postBody.auth;
-    }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(raw);
+      parsed = await readJsonBytes(pieces);
     } catch {
       return {
         ok: false,
         response: helpers.withCors(Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 })),
       };
+    }
+    let liveAuth = initialAuth;
+    if (initialAuth) {
+      const postBody = await this.verifyPostAwaitContinuity(req, initialAuth, helpers);
+      if (!postBody.ok) return { ok: false, response: postBody.response };
+      liveAuth = postBody.auth;
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return {

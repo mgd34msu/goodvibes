@@ -5,12 +5,11 @@ import {
   drainStream,
   lastWordsRead,
   NdjsonLineBuffer,
-  readJsonLine,
   sanitizeDriverErrorText,
   SHORT_TAIL_CHARS,
   tooLargeText,
 } from '@goodvibes/driver-core';
-import { stopChildGracefully, TooLargeError } from '@goodvibes/sandbox';
+import { readJsonLine, stopChildGracefully, TooLargeError } from '@goodvibes/sandbox';
 import type { AcpSubprocessLike } from './index.ts';
 import {
   ACP_CHILD_FORCED_EXIT_MS,

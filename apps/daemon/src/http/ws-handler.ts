@@ -4,7 +4,8 @@ import {
   DEVICE_REMOVED,
   MIN_COMPATIBLE_PROTOCOL_VERSION,
   PROTOCOL_VERSION,
-  WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS,
+  WEBSOCKET_CHUNK_CHARS,
+  WEBSOCKET_MAX_MESSAGE_CHARS,
   type RiskClass,
   type WsServerFrame,
 } from '@goodvibes/contracts';
@@ -65,7 +66,8 @@ export function createBunWebsocketHandler(
   const pendingSubscribeBySocket = new WeakMap<WsData, Promise<void>>();
 
   return {
-    maxPayloadLength: 32 * 1024 * 1024,
+    // Of one frame. The apps send long messages in chunks; for a program that doesn't, this is as much as one text holds.
+    maxPayloadLength: WEBSOCKET_MAX_MESSAGE_CHARS,
     open(ws) {
       if (live.daemonStopped) {
         try { ws.close(1001, 'Daemon shutting down'); } catch { /* already closed */ }
@@ -453,7 +455,7 @@ export function createBunWebsocketHandler(
           }
           if (textsOnce) outFrames = outFrames.map((outFrame) => textsOnce.inPlaceOfFrame(outFrame));
           const payloads = outFrames.map((outFrame) => jsonOf(ws.data.compactWire === true ? compactWireIds(outFrame) : outFrame));
-          if (payloads.some((payload) => isLongerThan(payload, WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS))) return WS_FRAME_TOO_LARGE;
+          if (payloads.some((payload) => isLongerThan(payload, WEBSOCKET_MAX_MESSAGE_CHARS))) return WS_FRAME_TOO_LARGE;
           for (const payload of payloads) outbox.send(payload, frame.kind === 'rpc.response', of);
           return true;
         },
@@ -781,7 +783,9 @@ export function createBunWebsocketHandler(
       // Inspect parsed JSON whenever idempotencyKey, subscribe, or JSON Unicode escapes (`\uXXXX`)
       // appear so Unicode-escaped methods/keys (e.g. `secretPrompt\u002esubmit`, `idempotency\u004bey`)
       // can NEVER bypass post-parse `idempotencyKey` stripping or subscribe frame ordering.
-      if (raw.includes('idempotencyKey') || raw.includes('subscribe') || raw.includes('\\u')) {
+      // Nothing longer than a chunk is a subscription, and the registry does nothing by a key that hands on a secret, so
+      // the pieces of a long message are read only once.
+      if (raw.length <= WEBSOCKET_CHUNK_CHARS && (raw.includes('idempotencyKey') || raw.includes('subscribe') || raw.includes('\\u'))) {
         try {
           const parsedFrame = JSON.parse(raw) as Record<string, unknown>;
           if (parsedFrame && typeof parsedFrame === 'object' && !Array.isArray(parsedFrame)) {

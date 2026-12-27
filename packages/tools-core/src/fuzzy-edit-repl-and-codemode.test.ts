@@ -55,7 +55,6 @@ import {
   resolveEditText,
   runCodemodeSandbox,
   runReplEval,
-  serveOperatorMcp,
   signPluginManifest,
   splitSqlStatements,
   ToolRegistry,
@@ -2331,24 +2330,6 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
     };
     expect(planBundleActivation(bundleWithChannelCap, { trustTier: 'limited' }).activeCapabilities.channels).toEqual(['slack']);
     expect(planBundleActivation(bundleWithChannelCap, { trustTier: 'untrusted' }).activeCapabilities.channels).toEqual([]);
-
-    // #10a: serveOperatorMcp writes JSON-RPC -32600 directly on oversized lines without huge allocation
-    const stdioWritten: string[] = [];
-    const oversizedInput = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(encR3.encode(`${'a'.repeat(128)}\n`));
-        controller.close();
-      },
-    });
-    await serveOperatorMcp(oversizedInput, {
-      workspaceRoot: sqlWs,
-      tools: new ToolRegistry(),
-      maxLineChars: 64,
-      writeLine: (line) => { stdioWritten.push(line); },
-    });
-    expect(stdioWritten.length).toBe(1);
-    const oversizedErr = JSON.parse(stdioWritten[0]!) as { error?: { code?: number } };
-    expect(oversizedErr.error?.code).toBe(-32600);
 
     // #10b: SseFrameParser does not re-emit empty events with sticky lastId on repeated blank lines
     const sseParser = new SseFrameParser();

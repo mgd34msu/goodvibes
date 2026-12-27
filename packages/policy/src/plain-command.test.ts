@@ -53,3 +53,18 @@ test('text that only mentions a dangerous command or path is not taken for one, 
     expect(await decideAtMedium(command)).toBe(`ask: ${command}`);
   }
 });
+
+test('a deletion of everything is found when several branches put it together, and only when they can go together', async () => {
+  const branches = (count: number, branch: (i: number) => string): string => Array.from({ length: count }, (_, i) => branch(i)).join('\n');
+  const joined = branches(30, (i) => `[ "$x${i}" ] && C="$C; rm f${i}"`);
+  for (const command of [
+    'if a; then A=rm; else A=ls; fi\nif b; then B=-rf; else B=-l; fi\n$A $B /',
+    `${branches(40, (i) => `if [ "$x${i}" ]; then V${i}=a; else V${i}=b; fi`)}\nif a; then C=rm; else C=ls; fi\n$C -rf /`,
+    `${joined}\n[ "$y" ] && C="$C; rm -rf /"\n${joined}\neval "true$C"`,
+  ]) {
+    expect(await decideAtMedium(command)).toBe(`deny: ${command}`);
+  }
+  for (const command of ['if a; then A=rm; B=build; else A=ls; B=/; fi\n$A -r "$B"', `${joined}\neval "true$C"`]) {
+    expect(await decideAtMedium(command)).toBe(`ask: ${command}`);
+  }
+});

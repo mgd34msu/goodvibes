@@ -103,6 +103,8 @@ interface Exposure {
 }
 
 const exposuresOf = (sessionId: string): string => `exposures:${sessionId}`;
+// Kept, because a long list is drawn anew for every key typed in the settings
+const READ_AT = new Intl.DateTimeFormat([], { dateStyle: 'medium', timeStyle: 'short' });
 const PROGRAM_CHOICES = DRIVER_IDS.map((id) => <option key={id} value={id}>{nameOfProgram(id)}</option>);
 const PROVIDERS_WITH_A_PROGRAM = [['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['meta', 'Meta'], ['google', 'Google']] as const;
 
@@ -1186,7 +1188,7 @@ export function SettingsModal(props: {
                       {sessionExposures.map((ex, idx) => (
                         <div key={`${ex.surface}-${ex.origin}-${idx}`} className="gv-row-between" style={{ fontSize: 12 }}>
                           <span><span className="gv-pill">{ex.surface}</span> <code>{ex.origin}</code></span>
-                          <span className="gv-muted">{new Date(ex.at).toLocaleTimeString()}</span>
+                          <span className="gv-muted" style={{ whiteSpace: 'nowrap' }}>{READ_AT.format(ex.at)}</span>
                         </div>
                       ))}
                     </div>

@@ -79,14 +79,6 @@ function nameOf(key: string): string {
  */
 export type SecretChanges = Readonly<Record<string, string | null | undefined>>;
 
-/** What a store of keys knows beside them: for each the server it is sent to, or the program it is given to. */
-export interface KeyPlaces {
-  /** Undefined for a key that was saved without it, as GoodVibes up to 4.4 did. */
-  savedFor?(key: string): string | undefined;
-  /** For the start: a key that was saved without it is for the place it has now. */
-  noteFor?(places: Readonly<Record<string, string | undefined>>): void;
-}
-
 export const KEEPS_NO_KEYS = 'Keys and passwords cannot be saved here, as this service keeps none.';
 
 /** A name that somebody chose, such as `site.shop.password`, stands there only once. */
@@ -122,10 +114,6 @@ const EXAMPLES: Readonly<Record<string, string>> = {
 export const hasToLookLike = (addressKey: string): string =>
   `The ${nameOf(addressKey)} has to look like ${EXAMPLES[addressKey] ?? `https://${(serviceOf(addressKey)?.[1] ?? 'server').toLowerCase().replaceAll(' ', '')}.example.com`}.`;
 
-/** Nobody has said yet that the saved token is for this address: whatever else runs on the computer could have set it. */
-export const addressNotSaved = (tokenKey: string, addressKey: string): string =>
-  `The ${nameOf(tokenKey)} is saved in GoodVibes, but the address is only set where GoodVibes was started (${addressKey}). Save it in GoodVibes too.`;
-
 const SIGN_IN_PARTS: Readonly<Record<string, string>> = {
   username: 'user name',
   password: 'password',
@@ -148,17 +136,6 @@ export const partHasLineBreak = (part: string): string => `The ${signInPart(part
 /** What was entered is `env:…`, `secret://…` and the like. */
 export const onlySaysWhere = (part: string, canBeInOnePassword: boolean): string =>
   `This only says where the ${signInPart(part)} is kept. Enter the ${signInPart(part)} itself${canBeInOnePassword ? ', or its place in 1Password (op://…)' : ''}.`;
-
-/** The address was changed or taken away without entering a token for the server that is asked now. */
-export const givenForOther = (tokenKey: string, isFor: string, goesTo: string, isSaved: boolean): string =>
-  `The ${nameOf(tokenKey)} was ${isSaved ? 'saved' : 'set where GoodVibes was started'} for ${isFor} and is not sent to ${goesTo}: enter the one for ${goesTo}.`;
-
-/** For a key that stays with its own service whatever address was entered, as another server can take the same one. */
-export const canBeForBoth = (tokenKey: string, isFor: string, goesTo: string, isSaved: boolean): string =>
-  `The ${nameOf(tokenKey)} was ${isSaved ? 'saved' : 'set where GoodVibes was started'} for ${isFor} and is not sent to ${goesTo}. If ${goesTo} takes the same one, enter it once more.`;
-
-export const serverNotKnown = (tokenKey: string, goesTo: string): string =>
-  `It is not known which server the ${nameOf(tokenKey)} is for, so it is not sent to ${goesTo}: enter it again.`;
 
 export const notEncrypted = (tokenKey: string, host: string): string =>
   `The ${nameOf(tokenKey)} is not sent to ${host} without encryption. Use an address with https://.`;

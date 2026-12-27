@@ -3,7 +3,6 @@
  * Without zod, so the web app's first load stays small.
  */
 import { keyHoldLine, keyHoldReason, type KeyHold } from './key-hold.ts';
-import { isAtServerOf, keyIsForLine } from './server-address.ts';
 
 /** The wire formats a connection can speak. */
 export const CONNECTION_FORMATS = ['openai', 'anthropic', 'gemini'] as const;
@@ -118,17 +117,6 @@ function keyLine({ key, keyName }: Pick<Connection, 'key' | 'keyName'>): string 
     case 'missing': return `no key: ${keyName ?? 'its variable'} is not set`;
     case 'none': return 'no key';
   }
-}
-
-/** Whether it has a key that goes to an address, which may be another one than its own. */
-export function hasKeyFor({ key, address }: Pick<Connection, 'key' | 'address'>, typed: string): boolean {
-  return (key === 'stored' || key === 'variable') && isAtServerOf(typed, address);
-}
-
-/** What became of its key when its address was changed and no other one was given. */
-export function keyLeftLine(before: Connection | undefined, now: Connection): string | undefined {
-  if (!before || now.key === 'stored' || now.key === 'variable' || !hasKeyFor(before, before.address)) return undefined;
-  return keyIsForLine(before.address);
 }
 
 /** What is wrong with a name. */

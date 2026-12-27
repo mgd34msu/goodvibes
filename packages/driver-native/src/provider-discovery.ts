@@ -40,7 +40,7 @@ import { ConnectionListError, readConnectionModels } from './connection-check.ts
 import { loadCustomProviders } from './connection-file.ts';
 import { aboutEntry, type ListedAbout } from './model-inputs.ts';
 import { sentElsewhere } from './provider-error.ts';
-import { addressOf, addressSet, AWS_KEYS, KeysOfProvider, type KeySources } from './provider-keys.ts';
+import { addressOf, addressSet, AWS_KEYS, type KeySources } from './provider-keys.ts';
 import { readSettings, readSettingsAsync, settingOf } from './provider-settings.ts';
 import { ProviderHttpError } from './retry.ts';
 import {
@@ -230,25 +230,22 @@ export async function discoverProviderModelsLive(
     if (!spec) return [];
     if (spec.isConnection) return discoverConnectionModels(ctx, spec, env);
     if (SUBSCRIPTION_PROVIDERS.has(spec.id)) return discoverSubscriptionModels(ctx, spec, env);
-    // The keys and the list of Amazon Bedrock are those of the AWS account, not of the address that the models are used at.
-    const keys = new KeysOfProvider(spec, env, ctx, spec.id === 'amazon-bedrock' ? { address: spec.defaultBaseUrl } : undefined);
     const apiKey =
-      (await lookupCredentialAsync(spec.apiKeyEnv, env, keys.secretResolverAsync, keys.secretResolver))
-      ?? (await lookupCredentialAsync(spec.altApiKeyEnv, env, keys.secretResolverAsync, keys.secretResolver));
+      (await lookupCredentialAsync(spec.apiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver))
+      ?? (await lookupCredentialAsync(spec.altApiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver));
     const settings = await readSettingsAsync(spec, env, ctx);
     // Amazon's other keys and the sign-in at Google on this computer do without it.
     if (!apiKey && spec.id !== 'amazon-bedrock' && !(spec.id === 'anthropic-vertex' && hasGoogleSignIn(env))) {
-      assertNotKept(keys, [spec.apiKeyEnv, spec.altApiKeyEnv]);
-      if (!spec.localOnly) keys.assertNoneKeptBack();
+      assertNotKept(ctx, [spec.apiKeyEnv, spec.altApiKeyEnv]);
     }
+    // Its keys and list are those of the AWS account, not of the address that the models are used at.
     if (spec.id === 'amazon-bedrock') {
       const region = settingOf(settings, BEDROCK_REGION) ?? '';
-      const accessKeyId = await lookupCredentialAsync('AWS_ACCESS_KEY_ID', env, keys.secretResolverAsync, keys.secretResolver);
-      const secretAccessKey = await lookupCredentialAsync('AWS_SECRET_ACCESS_KEY', env, keys.secretResolverAsync, keys.secretResolver);
-      const sessionToken = await lookupCredentialAsync('AWS_SESSION_TOKEN', env, keys.secretResolverAsync, keys.secretResolver);
+      const accessKeyId = await lookupCredentialAsync('AWS_ACCESS_KEY_ID', env, ctx.secretResolverAsync, ctx.secretResolver);
+      const secretAccessKey = await lookupCredentialAsync('AWS_SECRET_ACCESS_KEY', env, ctx.secretResolverAsync, ctx.secretResolver);
+      const sessionToken = await lookupCredentialAsync('AWS_SESSION_TOKEN', env, ctx.secretResolverAsync, ctx.secretResolver);
       if (!apiKey && !(accessKeyId && secretAccessKey)) {
-        assertNotKept(keys, [spec.apiKeyEnv, ...AWS_KEYS]);
-        keys.assertNoneKeptBack();
+        assertNotKept(ctx, [spec.apiKeyEnv, ...AWS_KEYS]);
         throw new Error(NO_KEY);
       }
       const listed = await listBedrockModels({
@@ -267,7 +264,7 @@ export async function discoverProviderModelsLive(
     // send `BEDROCK_MANTLE_API_KEY` to the public AWS Bedrock control plane.
     if (spec.id === 'amazon-bedrock-mantle') {
       const region = settingOf(settings, BEDROCK_REGION) ?? '';
-      const override = addressSet(spec, env)?.address;
+      const override = addressSet(spec, env);
       if (!apiKey && !override) throw new Error(NO_KEY);
       return listModelsAt(ctx, spec, resolveBedrockRuntimeBaseUrl(region, true, override), apiKey);
     }
@@ -293,11 +290,7 @@ export async function discoverProviderModelsLive(
         return someOf(await listFor(project));
       }
     }
-    return listModelsAt(ctx, spec, addressOf(spec, env), apiKey).catch((error: unknown) => {
-      // A server on this computer is asked without one that is for another, and says whether it needs its own.
-      if (error instanceof ConnectionListError && error.needsKey) keys.assertNoneKeptBack();
-      throw error;
-    });
+    return listModelsAt(ctx, spec, addressOf(spec, env), apiKey);
   }
 
 const NO_KEY = 'It has no key yet.';
@@ -336,13 +329,11 @@ async function discoverSubscriptionModels(
   spec: BuiltinProviderSpec,
   env: Readonly<Record<string, string | undefined>>,
 ): Promise<string[]> {
-  const keys = new KeysOfProvider(spec, env, ctx);
   const key =
-    (await lookupCredentialAsync(spec.apiKeyEnv, env, keys.secretResolverAsync, keys.secretResolver))
-    ?? (await lookupCredentialAsync(spec.altApiKeyEnv, env, keys.secretResolverAsync, keys.secretResolver));
+    (await lookupCredentialAsync(spec.apiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver))
+    ?? (await lookupCredentialAsync(spec.altApiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver));
   if (!key) {
-    assertNotKept(keys, [spec.apiKeyEnv, spec.altApiKeyEnv]);
-    keys.assertNoneKeptBack();
+    assertNotKept(ctx, [spec.apiKeyEnv, spec.altApiKeyEnv]);
     throw new Error('Not signed in.');
   }
 
@@ -502,12 +493,8 @@ export async function resolveLiveProviderEndpoint(
       }
     }
     const builtin = ep ? undefined : BUILTIN_PROVIDER_MAP.get(provider ?? makerOf(model));
-    const keys = builtin && new KeysOfProvider(builtin, env, ctx);
-    const { secretResolverAsync, secretResolver } = keys ?? ctx;
-    if (!ep) {
-      ep = await defaultResolveEndpointAsync(model, env, secretResolverAsync, secretResolver);
-      if (ep && keys?.keptBack && builtin?.localOnly) ep = { ...ep, keptBack: keys.keptBack.problem };
-    }
+    const { secretResolverAsync, secretResolver } = ctx;
+    ep ??= await defaultResolveEndpointAsync(model, env, secretResolverAsync, secretResolver);
 
     // Derive region-specific Amazon Bedrock runtime base URL when not overridden via custom resolveEndpoint
     const isBedrock = provider === 'amazon-bedrock' || provider === 'amazon-bedrock-mantle';
@@ -515,7 +502,7 @@ export async function resolveLiveProviderEndpoint(
     const bedrockRegion = settingOf(settings, BEDROCK_REGION) ?? '';
     if (ep && builtin && isBedrock) {
       const region = assertValidCloudRegion(bedrockRegion);
-      ep = { ...ep, baseUrl: resolveBedrockRuntimeBaseUrl(region, provider === 'amazon-bedrock-mantle', addressSet(builtin, env)?.address) };
+      ep = { ...ep, baseUrl: resolveBedrockRuntimeBaseUrl(region, provider === 'amazon-bedrock-mantle', addressSet(builtin, env)) };
     }
     const providerSpec = provider ? (BUILTIN_PROVIDER_MAP.get(provider) ?? custom) : undefined;
     const isSpecLocal = Boolean(providerSpec?.localOnly) || Boolean(provider && localEnvEndpoints.some((e) => e.id === provider));
@@ -530,9 +517,8 @@ export async function resolveLiveProviderEndpoint(
       ? await lookupCredentialAsync('AWS_SECRET_ACCESS_KEY', env, secretResolverAsync, secretResolver)
       : undefined;
     const hasBedrockSigV4 = Boolean(bedrockAccessKeyId && bedrockSecretAccessKey);
-    if (builtin && keys && ep && !ep.apiKey && !hasBedrockSigV4 && !(provider === 'anthropic-vertex' && hasGoogleSignIn(env))) {
-      assertNotKept(keys, [builtin.apiKeyEnv, builtin.altApiKeyEnv, ...(isBedrock ? AWS_KEYS : [])], (by, problem) => keyNotGiven(builtin.displayName, model, by, problem));
-      keys.assertNoneKeptBack();
+    if (builtin && ep && !ep.apiKey && !hasBedrockSigV4 && !(provider === 'anthropic-vertex' && hasGoogleSignIn(env))) {
+      assertNotKept(ctx, [builtin.apiKeyEnv, builtin.altApiKeyEnv, ...(isBedrock ? AWS_KEYS : [])], (by, problem) => keyNotGiven(builtin.displayName, model, by, problem));
     }
     // Defer DNS/SSRF base URL resolution when the provider derives its real regional/GHE host below
     // (every anthropic-vertex and authenticated github-copilot branch unconditionally validates its derived URL).
@@ -728,7 +714,6 @@ function withStatus(
   hasAccess: boolean,
   env: Readonly<Record<string, string | undefined>>,
   read: readonly ProviderSetting[],
-  keptBack: KeysOfProvider['keptBack'],
   keys?: KeysAtHand,
 ): ProviderWithStatus {
   const signedInTo = spec.id === 'anthropic-vertex' && hasAccess && !key && settingOf(read, VERTEX_PROJECT) === undefined
@@ -737,8 +722,7 @@ function withStatus(
   const settings = signedInTo === undefined
     ? read
     : read.map((setting): ProviderSetting => (setting.key === VERTEX_PROJECT ? { ...setting, value: signedInTo, from: 'sign-in' } : setting));
-  const forOther: KeysAtHand['held'] = key || !keptBack ? undefined : { name: keptBack.name, hold: { why: 'other-server', problem: keptBack.problem } };
-  const held = keys?.held ?? forOther;
+  const held = keys?.held;
   const configured = keys?.isAwaited || (hasAccess && settings.every(({ value }) => value !== undefined));
   const place = keyPlace ?? (held && (held.name === spec.apiKeyEnv || held.name === spec.altApiKeyEnv) ? placeOf(env, held.name) : undefined);
   return {
@@ -748,20 +732,18 @@ function withStatus(
     ...(place ? { keyPlace: place } : {}),
     ...accountOf(spec, key, env, settings),
     ...(keys?.isKeptOutside ? { isKeptOutside: true } : {}),
-    // A server on this computer is asked without the key that is for another, which it may not need.
-    ...(held && (keys?.isAwaited || !configured || (spec.localOnly && held === forOther)) ? { hold: held.hold } : {}),
+    ...(held && (keys.isAwaited || !configured) ? { hold: held.hold } : {}),
   };
 }
 
 /** Return all built-in + custom providers with live configured status (secret store + env + cloud ADC/SigV4). */
 export function listProvidersWithStatus(
-  ctx: Pick<ProviderDiscoveryContext, 'env' | 'secretResolver' | 'outsideKey' | 'savedFor' | 'customProvidersPath'>,
+  ctx: Pick<ProviderDiscoveryContext, 'env' | 'secretResolver' | 'outsideKey' | 'customProvidersPath'>,
 ): ProviderWithStatus[] {
     const env = ctx.env ?? process.env;
     const isSignedInAtGoogle = hasGoogleSignIn(env);
     const formatProvider = (p: BuiltinProviderSpec): ProviderWithStatus => {
-      const own = new KeysOfProvider(p, env, ctx);
-      const keys = new KeysAtHand(env, own);
+      const keys = new KeysAtHand(env, ctx);
       const found = keys.find(p.apiKeyEnv, p.altApiKeyEnv);
       const hasKey = Boolean(
         found
@@ -769,7 +751,7 @@ export function listProvidersWithStatus(
         || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && !keys.isAwaited && AWS_KEYS.every((name) => keys.find(name)))
         || (p.id === 'anthropic-vertex' && isSignedInAtGoogle),
       );
-      return withStatus(p, found ?? {}, hasKey, env, readSettings(p, env, keys.read), own.keptBack, keys);
+      return withStatus(p, found ?? {}, hasKey, env, readSettings(p, env, keys.read), keys);
     };
     return [
       ...BUILTIN_PROVIDERS.map(formatProvider),
@@ -802,8 +784,7 @@ export async function listProvidersWithStatusAsync(
   const env = ctx.env ?? process.env;
   const isSignedInAtGoogle = hasGoogleSignIn(env);
   const formatProvider = async (p: BuiltinProviderSpec): Promise<ProviderWithStatus> => {
-    const own = new KeysOfProvider(p, env, ctx);
-    const read = (name: string | undefined): Promise<string | undefined> => lookupCredentialAsync(name, env, own.secretResolverAsync, own.secretResolver);
+    const read = (name: string | undefined): Promise<string | undefined> => lookupCredentialAsync(name, env, ctx.secretResolverAsync, ctx.secretResolver);
     const found = foundKey(env, p.apiKeyEnv, await read(p.apiKeyEnv)) ?? foundKey(env, p.altApiKeyEnv, await read(p.altApiKeyEnv));
     const hasKey = Boolean(
       found
@@ -811,7 +792,7 @@ export async function listProvidersWithStatusAsync(
       || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && (await Promise.all(AWS_KEYS.map(read))).every(Boolean))
       || (p.id === 'anthropic-vertex' && isSignedInAtGoogle),
     );
-    return withStatus(p, found ?? {}, hasKey, env, await readSettingsAsync(p, env, ctx), own.keptBack);
+    return withStatus(p, found ?? {}, hasKey, env, await readSettingsAsync(p, env, ctx));
   };
   return Promise.all([
     ...BUILTIN_PROVIDERS.map(formatProvider),

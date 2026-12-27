@@ -97,7 +97,7 @@ import {
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
 import { isCallMissing, noteStopped, StoppedByRules, withoutStopped } from './answer-end.ts';
 import { providerName } from './provider-error.ts';
-import { KeyForOtherServerError, type KeySources } from './provider-keys.ts';
+import type { KeySources } from './provider-keys.ts';
 import { ModelFiles, type FileTarget } from './model-files.ts';
 import { askLocalServer, type ModelInputs } from './model-inputs.ts';
 import { callWithModelNames } from './model-tool-names.ts';
@@ -147,7 +147,6 @@ import { loadCustomProviders } from './connection-file.ts';
 
 export {
   connectionKeyName,
-  connectionKeyPart,
   connectionsAsNow,
   nameStoredKey,
   readConnectionFile,
@@ -216,7 +215,6 @@ export {
   exchangeCopilotToken,
   listProvidersWithStatus,
 } from './provider-discovery.ts';
-export { mayGoToUsual, PROVIDER_KEYS_SENT_TO } from './provider-keys.ts';
 
 export interface NativeDriverSessionOptions extends Omit<DriverSessionOptions, 'history'> {
   /** What the model was given so far, without the instructions. */
@@ -418,7 +416,6 @@ export class NativeAgentDriver implements AgentDriver {
       env: options.env,
       ...(options.secretResolver ? { secretResolver: options.secretResolver } : {}),
       ...(options.secretResolverAsync ? { secretResolverAsync: options.secretResolverAsync } : {}),
-      savedFor: options.savedFor,
       fetchImpl: options.fetchImpl,
       ...(options.dnsLookupFn ? { dnsLookupFn: options.dnsLookupFn } : {}),
     });
@@ -610,7 +607,6 @@ export class NativeAgentDriver implements AgentDriver {
       secretResolver: this.options.secretResolver,
       secretResolverAsync: this.options.secretResolverAsync,
       outsideKey: this.options.outsideKey,
-      savedFor: this.options.savedFor,
       fetchImpl: this.options.fetchImpl,
       dnsLookupFn: this.options.dnsLookupFn,
       vertexAuth: this.vertexAuth,
@@ -1240,8 +1236,7 @@ export class NativeAgentDriver implements AgentDriver {
           resolvedModel = firstUnhealthyReady.model;
         }
         // That no key was entered for another model says nothing about the one that was asked.
-        if (!endpoint && (firstEndpointError instanceof KeyForOtherServerError
-          || (firstEndpointError instanceof Error && saysKeyNotGiven(firstEndpointError.message)))) throw firstEndpointError;
+        if (!endpoint && firstEndpointError instanceof Error && saysKeyNotGiven(firstEndpointError.message)) throw firstEndpointError;
         if (!endpoint && firstWithoutKey !== undefined) {
           const why = isModelChosen || automaticModel ? undefined : await this.modelCatalog.whyNoModel();
           if (why) throw new Error(why);
@@ -1558,10 +1553,6 @@ export class NativeAgentDriver implements AgentDriver {
               );
             };
             const response = await ask(roomForAnswer).catch(async (refusal: unknown) => {
-              if (ep.keptBack !== undefined && refusal instanceof ProviderHttpError && (refusal.statusCode === 401 || refusal.statusCode === 403)) {
-                refusal.message = ep.keptBack;
-                throw refusal;
-              }
               const stated = ep.kind === 'google' ? undefined : statedRoomForAnswer(refusal);
               // Without numbers the answer can be the reason only when the request names a long one.
               const room = stated?.room ?? (ep.kind === 'anthropic' && isTooLongWithoutNumbers(refusal) && roomLeft > shortestRoom ? shortestRoom : 0);

@@ -16,7 +16,6 @@ import {
   connectionKeyLine,
   connectionNameOf,
   connectionStateLine,
-  hasKeyFor,
   MAX_CONNECTION_NAME_CHARS,
   typedModels,
   type Connection,
@@ -25,7 +24,6 @@ import {
   type ConnectionList,
   type ConnectionTest,
 } from '@goodvibes/contracts/connections';
-import { isAtServerOf, keyIsForLine } from '@goodvibes/contracts/server-address';
 import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -98,13 +96,10 @@ function ConnectionForm(props: {
   const [isLeaving, setLeaving] = useState(false);
   const isTyped = JSON.stringify(draft) !== JSON.stringify(draftOf(connection));
   const models = typedModels(draft.models);
-  /** Where its server sent on to: the key goes there too. */
-  const [movedTo, setMovedTo] = useState<string>();
-  const hasKey = connection !== undefined && (hasKeyFor(connection, draft.address) || isAtServerOf(draft.address, movedTo));
-  const keyHelp = connection && !hasKey && !draft.key.trim() && draft.address.trim() && hasKeyFor(connection, connection.address)
-    ? keyIsForLine(connection.address)
-    : hasKey ? connection.key === 'variable' ? `Now from ${connection.keyName}. A key you type is used instead.` : undefined
-    : 'Leave it empty if none is needed.';
+  const hasKey = connection?.key === 'stored' || connection?.key === 'variable';
+  const keyHelp = !hasKey
+    ? 'Leave it empty if none is needed.'
+    : connection.key === 'variable' ? `Now from ${connection.keyName}. A key you type is used instead.` : undefined;
 
   const underWay = useRef(reading);
   underWay.current = reading;
@@ -133,7 +128,6 @@ function ConnectionForm(props: {
       const found = await checkConnection(call, question, turn.signal);
       if (turn.signal.aborted) return;
       setCheck(found);
-      if (hasKey && !isAtServerOf(found.address, draft.address)) setMovedTo(found.address);
       setDraft((now) => ({ ...now, address: found.address, format: found.format }));
     } catch (err) {
       if (!turn.signal.aborted) say(err);

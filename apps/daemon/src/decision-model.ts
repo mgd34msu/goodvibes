@@ -42,6 +42,8 @@ interface KnownKeys {
   readonly seen: Readonly<Record<string, number>>;
   /** Those of them that are stored by their server as well now. */
   readonly copied: readonly string[];
+  /** Where the main one was when it was last looked at. */
+  readonly mainAt?: string | undefined;
 }
 
 type Stored = Readonly<Record<string, unknown>>;
@@ -51,6 +53,10 @@ const isRecord = (value: unknown): value is Stored => Boolean(value) && typeof v
 const isWebAddress = (typed: string): boolean => /^https?:\/\/[^/]/i.test(typed) && URL.canParse(typed);
 const variableOf = (name: string): string | undefined => process.env[name]?.trim() || undefined;
 const keyNameFor = (address: string): string => `decision.key:${serverKeyPart(address)}`;
+
+/** The key of this variable goes to one more server. */
+const withServer = (variables: KnownKeys['variables'], name: string, address: string): KnownKeys['variables'] =>
+  ({ ...variables, [name]: { ...variables[name], servers: [...variables[name]?.servers ?? [], address] } });
 
 /** What is stored for a format. Without it the address says which of the servers for decisions it is. */
 const ADAPTERS: Readonly<Record<DecisionFormat, JudgmentAdapterKind | undefined>> = { decision: undefined, laya: 'laya', openai: 'openai-logprobs' };
@@ -169,6 +175,23 @@ export class DecisionModel {
       isFound ||= isSet || at !== undefined;
     }
     if (known !== before) this.remember(known);
+    if (isWebAddress(address)) this.followMain(address);
+  }
+
+  /** The address of the main one can also be changed outside of its form, or where GoodVibes is started: its key goes along. */
+  private followMain(address: string): void {
+    const { mainAt } = this.known();
+    if (mainAt !== undefined && isAtServerOf(address, mainAt)) return;
+    const place = mainAt === undefined || this.keyFor(address) ? undefined : this.keyFor(mainAt);
+    const value = place && !place.isVariable ? this.secrets.get(place.name) : undefined;
+    if (value !== undefined) this.put(address, value);
+    const { stored, variables, ...known } = this.known();
+    this.remember({
+      ...known,
+      stored: value === undefined ? stored : [...stored, address],
+      variables: place?.isVariable ? withServer(variables, place.name, address) : variables,
+      mainAt: new URL(address).origin,
+    });
   }
 
   /** Call when the version before can't come back any more: it looks for its key under the former name. */
@@ -203,6 +226,15 @@ export class DecisionModel {
       if (other && other.key !== key) throw new Error(`Two different keys were typed for ${new URL(address).host}.`);
       given.set(keyNameFor(address), { address, key });
     }
+    // With another address and nothing said about the key, the one it had goes along.
+    let { variables } = this.known();
+    for (const { address: typed, key, keyFrom } of targets) {
+      const address = typed.trim() || usualTarget().address;
+      if (key !== undefined || !keyFrom || given.has(keyNameFor(address)) || this.keyFor(address)) continue;
+      const place = this.keyFor(keyFrom);
+      if (place?.isVariable) variables = withServer(variables, place.name, address);
+      else if (place) given.set(keyNameFor(address), { address, key: this.secrets.get(place.name) });
+    }
 
     const before = new Map<string, string | undefined>();
     try {
@@ -218,7 +250,8 @@ export class DecisionModel {
       }
       this.sink.db.transaction(() => {
         for (const [setting, value] of changed) this.sink.setSetting(setting, value);
-        if (given.size > 0) this.remember({ ...this.known(), stored });
+        const mainAt = main && (main.address.trim() || usualTarget().address);
+        this.remember({ ...this.known(), stored, variables, ...(mainAt && isWebAddress(mainAt) ? { mainAt: new URL(mainAt).origin } : {}) });
       })();
     } catch (error) {
       for (const [name, value] of before) {
@@ -250,11 +283,11 @@ export class DecisionModel {
   private fallbacksToStore(wanted: readonly DecisionTargetInput[]): readonly Stored[] {
     const before = [...storedFallbacks(this.sink)];
     return wanted.map((target) => {
-      const { address, model, key } = target;
-      const at = before.findIndex((one) => textOf(one['baseUrl']) === address.trim());
-      const [same] = at < 0 ? [] : before.splice(at, 1);
+      const { address, model, key, keyFrom } = target;
+      const at = [address.trim(), keyFrom].map((place) => before.findIndex((one) => textOf(one['baseUrl']) === place)).find((found) => found >= 0);
+      const [same] = at === undefined ? [] : before.splice(at, 1);
       const { secretKey, authentication, adapter: known, model: _, ...others }: Stored = same ?? {};
-      const adapter = adapterFor(target, same && { address: address.trim(), adapter: known });
+      const adapter = adapterFor(target, same && { address: textOf(same['baseUrl']), adapter: known });
       return {
         ...others,
         ...(key === undefined && secretKey !== undefined ? { secretKey } : {}),
@@ -272,8 +305,8 @@ export class DecisionModel {
 
   private known(): KnownKeys {
     const saved = this.sink.getSetting<unknown>(DECISION_KEYS_SETTING, null);
-    const { stored = [], variables = {}, seen = {}, copied = [] } = (isRecord(saved) ? saved : {}) as Partial<KnownKeys>;
-    return { stored, variables, seen, copied };
+    const { stored = [], variables = {}, seen = {}, copied = [], mainAt } = (isRecord(saved) ? saved : {}) as Partial<KnownKeys>;
+    return { stored, variables, seen, copied, mainAt };
   }
 
   private remember({ stored, ...known }: KnownKeys): void {

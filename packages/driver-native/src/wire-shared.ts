@@ -64,8 +64,6 @@ export interface NativeProviderEndpoint {
   readonly isConnection?: boolean | undefined;
   /** It takes requests without a key. */
   readonly isKeyless?: boolean | undefined;
-  /** Why the key that is saved for it isn't sent. It is asked without one. */
-  readonly keptBack?: string | undefined;
 }
 
 /** Whether a request can be sent: there is a key, or none is needed. */

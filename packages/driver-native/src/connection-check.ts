@@ -307,8 +307,6 @@ export class ConnectionListError extends Error {
     readonly hasNoList: boolean,
     /** There is a server, but what it has for models did not come. */
     readonly isKeptBack: boolean,
-    /** It refused the key, or asks for one. */
-    readonly needsKey: boolean,
   ) {
     super(message);
     this.name = 'ConnectionListError';
@@ -328,14 +326,13 @@ export async function readConnectionModels(connection: ConnectionAddress, net: C
   }
   const answer = tellingAnswer(answers);
   const isKeptBack = answer?.kind === 'silent' ? answer.isThere : answer !== undefined && !['missing', 'other', 'list'].includes(answer.kind);
-  throw new ConnectionListError(problemIn(answer, address, key), answer?.kind === 'missing', isKeptBack, answer?.kind === 'refused');
+  throw new ConnectionListError(problemIn(answer, address, key), answer?.kind === 'missing', isKeptBack);
 }
 
 export interface ConnectionQuestion {
   readonly address: string;
   readonly format?: ConnectionFormat | undefined;
-  /** The key, or what finds the one for an address that is written out in full. */
-  readonly key?: string | ((address: string) => Promise<string | undefined>) | undefined;
+  readonly key?: string | undefined;
 }
 
 /** `tidyAddress` of something that may be asked. Throws when it isn't an address at all. */
@@ -355,10 +352,10 @@ export function uncheckedAddress({ address, format }: Pick<ConnectionQuestion, '
 /** Reads the list of an address as it was typed. Throws when it isn't an address at all, or when `net.signal` ends it. */
 export async function checkConnection({ address, format, key }: ConnectionQuestion, net: ConnectionNet): Promise<CheckedConnection> {
   const { candidates: [written, secure], hint } = usableAddress(address);
-  const choiceAt = async (at: string): Promise<FormatChoice> => ({ format, hint, key: typeof key === 'function' ? await key(at) : key });
-  const first = await checkBase(written, await choiceAt(written), net);
+  const choice = { format, hint, key };
+  const first = await checkBase(written, choice, net);
   if (!first.isWrongScheme || !secure) return first.found;
-  const second = await checkBase(secure, await choiceAt(secure), net);
+  const second = await checkBase(secure, choice, net);
   return second.isWrongScheme ? first.found : second.found;
 }
 

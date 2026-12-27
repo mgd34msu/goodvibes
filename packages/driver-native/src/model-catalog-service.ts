@@ -20,7 +20,7 @@ import { NO_THINKING, readListedThinking, savedThinking, type ListedThinking } f
 import { inputsOfKinds, KnownInputs, type ModelInputs } from './model-inputs.ts';
 import { BUILTIN_PROVIDER_MAP, SUBSCRIPTION_PROVIDERS, type ProviderWithStatus } from './provider-catalog.ts';
 import { NoModelListError } from './provider-discovery.ts';
-import { KeysOfProvider, type KeySources } from './provider-keys.ts';
+import type { KeySources } from './provider-keys.ts';
 import { atomicWriteJson } from './saved-json.ts';
 import { suggestModels } from './suggested-models.ts';
 import { lookupCredentialAsync, parseLocalEnvEndpoints } from './wire-shared.ts';
@@ -875,9 +875,7 @@ export class ModelCatalogService {
       const why = this.lastReports.get(id.toLowerCase())?.error ?? 'It has no list of its models';
       return `${displayName}: ${why}${/[.!?]$/.test(why) ? '' : '.'}`;
     });
-    const forOthers = all.flatMap(({ configured, hold }) => (!configured && hold?.why === 'other-server' ? [hold.problem] : []));
-    if (lists.length === 0 && forOthers.length < 2) return forOthers[0];
-    return `No model was found to answer with. ${[...forOthers, ...lists].join(' ')}`;
+    return lists.length === 0 ? undefined : `No model was found to answer with. ${lists.join(' ')}`;
   }
 
   /** What the downloaded list says about how much a model can read and answer. */
@@ -1524,13 +1522,13 @@ export class ModelCatalogService {
             return;
           }
           const mySeq = this.nextProviderSeq(pid);
-          const spec = rt.apiKeyEnv ? BUILTIN_PROVIDER_MAP.get(pid) : undefined;
-          const keys = spec && new KeysOfProvider(spec, env, this.options);
           await this.providerRequests.ask(pid, async (ended) => {
             try {
               // Resolve secret references (`op://`, `secret://`, `goodvibes://`, `env:`, `file:`, etc.)
               // via async/sync resolvers and fail closed to `undefined` so literal refs are never sent over HTTP.
-              const apiKey = keys && await lookupCredentialAsync(rt.apiKeyEnv, env, keys.secretResolverAsync, keys.secretResolver);
+              const apiKey = rt.apiKeyEnv
+                ? await lookupCredentialAsync(rt.apiKeyEnv, env, this.options.secretResolverAsync, this.options.secretResolver)
+                : undefined;
               const listed = await readConnectionModels(
                 { address: rt.baseUrl, format: 'openai', key: apiKey },
                 { fetchImpl: this.options.fetchImpl, dnsLookupFn: this.options.dnsLookupFn, signal: ended },
@@ -1542,8 +1540,7 @@ export class ModelCatalogService {
               ended.throwIfAborted();
               if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) return;
               const latestPrev = savedNow() ?? prev;
-              const needsOther = error instanceof ConnectionListError && error.needsKey ? keys?.keptBack?.problem : undefined;
-              const why = { error: needsOther ?? (error instanceof Error ? error.message : String(error)), ...(rt.isSetUp ? {} : { isUnused: true }) };
+              const why = { error: error instanceof Error ? error.message : String(error), ...(rt.isSetUp ? {} : { isUnused: true }) };
               if (!(error instanceof ConnectionListError) || error.isKeptBack) {
                 this.report({
                   providerId: pid,

@@ -51,11 +51,18 @@ const PARTS: ReadonlySet<string> = new Set([
 /** These give out a file of a mail. The first call asks, and the rest of what this device has opened with it follows without. */
 const MAIL_FILES: ReadonlySet<string> = new Set(['email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture']);
 
+/** A calendar file in many calls. Each part is only kept until the last one is there, which imports the file and asks. */
+function isCalendarFilePart(method: string, params: unknown): boolean {
+  const part = method === 'calendar.importIcs' && params && typeof params === 'object' && 'part' in params ? params.part : undefined;
+  return part !== null && typeof part === 'object' && 'index' in part && 'count' in part
+    && typeof part.index === 'number' && typeof part.count === 'number' && part.index < part.count - 1;
+}
+
 /** Everything but reading and the parts above asks. Only this decides it: no module or plugin can say it of its calls. */
 export function needsPasskey(
   { method, riskClass, params, holder }: CallFromElsewhere, live: Pick<DaemonLiveServices, 'voice' | 'mailFiles'>,
 ): boolean {
-  if (riskClass === 'read') return false;
+  if (riskClass === 'read' || isCalendarFilePart(method, params)) return false;
   if (MAIL_FILES.has(method)) return live.mailFiles?.covers(method, params, holder) !== true;
   if (!PARTS.has(method)) return true;
   if (!method.startsWith('voice.recordings.')) return false;

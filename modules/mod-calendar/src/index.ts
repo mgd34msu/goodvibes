@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   addressNotSaved, cantBeRead, chatsOf, defineModule, firstChars, notEntered, onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, userTimeZone,
-  whyNotSent, type GoodVibesModule,
+  whyNotSent, type GoodVibesModule, type RpcMethodRegistration,
 } from '@goodvibes/contracts';
 import { ChangeNotice, runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CALENDAR_MIGRATIONS } from './migrations.ts';
@@ -1188,7 +1188,9 @@ export class CalendarStore {
 
   /** The time a range covers, with its last moment. */
   static stretchOf(fromIso: string, toIso: string): Stretch {
-    return { fromMs: parseStrictIso(fromIso, 'fromIso').ms, toMs: parseStrictIso(toIso, 'toIso').ms + 1 };
+    const stretch = { fromMs: parseStrictIso(fromIso, 'fromIso').ms, toMs: parseStrictIso(toIso, 'toIso').ms + 1 };
+    if (stretch.toMs <= stretch.fromMs) throw new Error('Calendar range toIso cannot precede fromIso');
+    return stretch;
   }
 
   /** The accounts, and what is set up through secrets instead of one. */
@@ -3446,6 +3448,9 @@ function changeForAgent(store: CalendarStore, id: string, changes: EventChanges)
   }
 }
 
+/** A stretch of time as a page shows it, in the time zone of its reader. */
+const StretchSchema = z.object({ fromIso: z.string().min(1), toIso: z.string().min(1), timeZone: z.string().optional() });
+
 export function createCalendarModule(
   db: Database,
   options?: {
@@ -3517,7 +3522,52 @@ export function createCalendarModule(
       void options?.whenStarted?.().then(() => opened.keepInStep(), () => {});
       stopListening = options?.onSecretChanged?.((key) => opened.secretChanged(key));
       const chats = chatsOf({ ...options, isKnownSession: (id) => requireStore().isVerifiedSession(id) }, 'your calendar');
-      ctx.registerRpc({
+      const listAccounts = async () => {
+        const active = requireStore();
+        const withoutAccount = await active.calendarsWithoutAccount();
+        return {
+          accounts: active.accounts.listAccounts().map((account) => ({ ...account, ...active.accountStanding(account.id, account.provider) })),
+          withoutAccount: withoutAccount.map((provider) => {
+            const id = FROM_ENVIRONMENT[provider];
+            return { id, provider, ...active.accountStanding(id, provider) };
+          }),
+        };
+      };
+      const listFeeds = () => {
+        const active = requireStore();
+        return { subscriptions: active.accounts.listSubscriptions().map((feed) => ({ ...feed, ...active.standingOf(feed.id, feed.lastSyncedAt) })) };
+      };
+      const eventsIn = async (
+        { fromIso, toIso, timeZone, calendarId }: z.infer<typeof StretchSchema> & { readonly calendarId?: string | undefined }, limit: number, sessionId?: string,
+      ) => {
+        const active = requireStore();
+        const isPartial = await active.isTimeMissing(CalendarStore.stretchOf(fromIso, toIso));
+        const events = active.withKeeper(active.range(fromIso, toIso, calendarId, limit, sessionId, timeZone));
+        return { events, ...(isPartial ? { isPartial } : {}) };
+      };
+      /** What a page of the calendar shows. Without the events when there are more than one answer gives. */
+      const pageOf = async (stretch: z.infer<typeof StretchSchema>) => {
+        const [shown, accounts] = await Promise.all([eventsIn(stretch, MAX_RANGE_EVENTS), listAccounts()]);
+        return { ...(shown.events.length < MAX_RANGE_EVENTS ? shown : {}), ...accounts, ...listFeeds() };
+      };
+      /** For all that changes something. A page that read again what it shows after it would ask for the passkey a second time. */
+      const changes = {
+        registerRpc: <TInput, TOutput extends object>(change: RpcMethodRegistration<TInput, TOutput>): void => ctx.registerRpc({
+          ...change,
+          description: `${change.description}. With \`shown\`, a stretch of time, the answer also holds its events and the connected calendars and feeds as they are after that`,
+          inputSchema: change.inputSchema.and(z.object({ shown: StretchSchema.optional() })),
+          handler: async (input, call) => {
+            // Refused before anything is changed when it is no stretch of time
+            if (input.shown) CalendarStore.stretchOf(input.shown.fromIso, input.shown.toIso);
+            const answer = await change.handler({ ...input, shown: undefined }, call);
+            if (!input.shown || 'waitingForMore' in answer) return answer;
+            // The notice of this change goes out first, so that one after the answer always means something newer.
+            await new Promise((goOn) => setImmediate(goOn));
+            return { ...answer, shown: await pageOf(input.shown) };
+          },
+        }),
+      };
+      changes.registerRpc({
         method: 'calendar.upsert',
         riskClass: 'admin',
         description: 'Create or update a calendar event (supports IANA timeZone, RRULE, EXDATE, RDATE, and attendees)',
@@ -3557,7 +3607,7 @@ export function createCalendarModule(
           });
         },
       });
-      ctx.registerRpc({
+      changes.registerRpc({
         method: 'calendar.change',
         riskClass: 'admin',
         description: 'Change an event that is kept here. What is left out stays as it is, and an empty location or notes removes it. The id and the times are those of the date that is shown; for a repeating event `scope` says whether this date changes (the default) or the whole series',
@@ -3592,17 +3642,15 @@ export function createCalendarModule(
           timeZone: z.string().optional(),
           isWhole: z.boolean().optional(),
         }),
-        handler: async ({ fromIso, toIso, calendarId, limit = 500, sessionId, timeZone, isWhole = false }) => {
+        handler: async ({ limit = 500, sessionId, isWhole = false, ...stretch }) => {
           const cleanSessionId = chats.ofCall(sessionId);
-          const active = requireStore();
-          const wanted = CalendarStore.stretchOf(fromIso, toIso);
-          const notRead = isWhole ? await active.readTime(wanted, limit) : [];
-          const isPartial = !isWhole && await active.isTimeMissing(wanted);
-          const events = active.withKeeper(active.range(fromIso, toIso, calendarId, limit, cleanSessionId, timeZone));
-          return { events, ...(isPartial ? { isPartial } : {}), ...(notRead.length > 0 ? { notRead } : {}) };
+          if (!isWhole) return eventsIn(stretch, limit, cleanSessionId);
+          const notRead = await requireStore().readTime(CalendarStore.stretchOf(stretch.fromIso, stretch.toIso), limit);
+          const { events } = await eventsIn(stretch, limit, cleanSessionId);
+          return { events, ...(notRead.length > 0 ? { notRead } : {}) };
         },
       });
-      ctx.registerRpc({
+      changes.registerRpc({
         method: 'calendar.rsvp',
         riskClass: 'admin',
         description: 'Update an attendee RSVP status (`ACCEPTED`, `DECLINED`, `TENTATIVE`, `NEEDS-ACTION`) and propagate remotely when account-linked',
@@ -3616,7 +3664,7 @@ export function createCalendarModule(
           return requireStore().rsvpWithSync(p.eventId, p.attendeeEmail, p.status);
         },
       });
-      ctx.registerRpc({
+      changes.registerRpc({
         method: 'calendar.importIcs',
         riskClass: 'admin',
         description: 'Import RFC 5545 iCalendar (.ics) events into the local store (always marks untrustedExternal=true for prompt-injection defense)',
@@ -3655,7 +3703,7 @@ export function createCalendarModule(
           return { ics, ...(notRead.length > 0 ? { notRead } : {}) };
         },
       });
-      ctx.registerRpc({
+      changes.registerRpc({
         method: 'calendar.syncCalDav',
         riskClass: 'admin',
         description: 'Sync calendar events from a CalDAV server endpoint, or a registered CalDAV account with every calendar of it that is switched on',
@@ -3690,7 +3738,7 @@ export function createCalendarModule(
           };
         },
       });
-      ctx.registerRpc({
+      changes.registerRpc({
         method: 'calendar.syncGoogle',
         riskClass: 'admin',
         description: 'Sync events from Google Calendar (a registered account, or the token set up without one): of the calendar with `calendarId`, which is switched on by it, or of every calendar that is switched on',
@@ -3702,7 +3750,7 @@ export function createCalendarModule(
             : requireStore().syncGoogleCalendar(p.calendarId, p.accountId);
         },
       });
-      ctx.registerRpc({
+      changes.registerRpc({
         method: 'calendar.syncMicrosoftGraph',
         riskClass: 'admin',
         description: 'Sync the events of a registered msgraph-oauth account from Microsoft Graph: of the calendar with `calendarId`, which is switched on by it, or of every calendar that is switched on. With `limit` only that many, of one calendar',
@@ -3718,7 +3766,7 @@ export function createCalendarModule(
             : requireStore().syncMicrosoftGraphCalendar(p.accountId, p.calendarId, p.limit);
         },
       });
-      ctx.registerRpc({
+      changes.registerRpc({
         method: 'calendar.accounts.register',
         riskClass: 'admin',
         description: 'Register a Google OAuth, Microsoft Graph OAuth, or CalDAV calendar account. `caldavUrl` is the address of the server or of one calendar there; an address without a calendar and a wrong password are refused',
@@ -3756,18 +3804,10 @@ export function createCalendarModule(
         inputSchema: z.object({}).optional(),
         handler: async () => {
           chats.ofCall();
-          const active = requireStore();
-          const withoutAccount = await active.calendarsWithoutAccount();
-          return {
-            accounts: active.accounts.listAccounts().map((account) => ({ ...account, ...active.accountStanding(account.id, account.provider) })),
-            withoutAccount: withoutAccount.map((provider) => {
-              const id = FROM_ENVIRONMENT[provider];
-              return { id, provider, ...active.accountStanding(id, provider) };
-            }),
-          };
+          return listAccounts();
         },
       });
-      ctx.registerRpc({
+      changes.registerRpc({
         method: 'calendar.accounts.setCalendar',
         riskClass: 'admin',
         description: 'Switch one calendar of an account on, which takes over its events, or off, which removes them here. `id`, `calendarId` and `address` are as `calendar.accounts.list` gives them',
@@ -3778,7 +3818,7 @@ export function createCalendarModule(
           return { isOn };
         },
       });
-      ctx.registerRpc({
+      changes.registerRpc({
         method: 'calendar.accounts.remove',
         riskClass: 'admin',
         description: 'Remove a calendar account and its encrypted credentials',
@@ -3788,7 +3828,7 @@ export function createCalendarModule(
           return { removed: requireStore().accounts.removeAccount(p.id) };
         },
       });
-      ctx.registerRpc({
+      changes.registerRpc({
         method: 'calendar.subscriptions.add',
         riskClass: 'admin',
         description: 'Subscribe to an external ICS feed (URL secret stored encrypted; only masked URL stored in SQLite)',
@@ -3805,11 +3845,10 @@ export function createCalendarModule(
         inputSchema: z.object({}).optional(),
         handler: async () => {
           chats.ofCall();
-          const active = requireStore();
-          return { subscriptions: active.accounts.listSubscriptions().map((feed) => ({ ...feed, ...active.standingOf(feed.id, feed.lastSyncedAt) })) };
+          return listFeeds();
         },
       });
-      ctx.registerRpc({
+      changes.registerRpc({
         method: 'calendar.subscriptions.sync',
         riskClass: 'admin',
         description: 'Sync an ICS subscription using ETag / If-None-Match conditional GET',
@@ -3819,7 +3858,7 @@ export function createCalendarModule(
           return requireStore().syncSubscription(p.subscriptionId);
         },
       });
-      ctx.registerRpc({
+      changes.registerRpc({
         method: 'calendar.subscriptions.remove',
         riskClass: 'admin',
         description: 'Remove a calendar ICS subscription and its stored URL secret',
@@ -3829,7 +3868,7 @@ export function createCalendarModule(
           return { removed: await requireStore().removeSubscription(p.id) };
         },
       });
-      ctx.registerRpc({
+      changes.registerRpc({
         method: 'calendar.delete',
         riskClass: 'admin',
         description: 'Delete a calendar event locally and at the calendar it comes from; for a repeating event `scope` says whether one date goes or the whole series',

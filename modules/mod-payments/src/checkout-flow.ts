@@ -617,33 +617,21 @@ export class PurchaseWindowManager {
    * Cancel all pre-fill open purchase windows (`pending_approval`, `awaiting_security_code`, `approved`)
    * associated with `profileId`.
    * Leaves in-flight `filling`/`submitted` windows untouched so active charges are never silently masked.
+   * Gives back those it cancelled.
    */
-  cancelProfileWindows(profileId: string): {
-    readonly cancelledWindows: number;
-  } {
-    const cleanProfileId = profileId.trim();
-    if (!cleanProfileId) {
-      return { cancelledWindows: 0 };
-    }
+  cancelProfileWindows(profileId: string): PurchaseWindowRecord[] {
     const openRows = this.db.query<{ id: string }, [string]>(
       `SELECT id FROM mod_payment_windows
        WHERE profile_id = ? AND state IN ('pending_approval', 'awaiting_security_code', 'approved', 'filled')`,
-    ).all(cleanProfileId);
-    let cancelledWindows = 0;
-    for (const row of openRows) {
+    ).all(profileId.trim());
+    return openRows.flatMap(({ id }) => {
       try {
-        this.claimTransition(
-          row.id,
-          ['pending_approval', 'awaiting_security_code', 'approved', 'filled'],
-          'cancelled',
-          'The card was deleted.',
-        );
-        cancelledWindows += 1;
+        return [this.claimTransition(id, ['pending_approval', 'awaiting_security_code', 'approved', 'filled'], 'cancelled', 'The card was deleted.')];
       } catch {
         // Window transitioned concurrently out of cancellable pre-fill state
+        return [];
       }
-    }
-    return { cancelledWindows };
+    });
   }
 
   toApprovedDecision(windowId: string): ApprovedCheckoutDecision | null {

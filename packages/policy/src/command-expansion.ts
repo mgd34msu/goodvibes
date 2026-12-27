@@ -713,7 +713,7 @@ export function expandCommandPathsForSensitiveCheck(
     if (normWd) baseDirs.add(normWd);
   }
   const out = new Set<string>();
-  const names = [...sensitiveNames(), ...ofRules];
+  const names = [...SENSITIVE_NAMES, ...ofRules];
   const addPath = (raw: string, cwd: string, assignedMap: ReadonlyMap<string, readonly string[]>): void => {
     const varExp = expandShellAssignedVars(raw, assignedMap, homeDir, cwd);
     const expandedInputs = [...new Set([raw, ...varExp.values])];

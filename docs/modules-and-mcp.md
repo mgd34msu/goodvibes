@@ -34,7 +34,7 @@ GitHub needs no module. It can also be a GitHub Enterprise Server or a company's
 | `mod-knowledge` | `@goodvibes/mod-knowledge` | Structured knowledge graphs, wiki notes, and semantic retrieval |
 | `mod-skills` | `@goodvibes/mod-skills` | Workspace & user `SKILL.md` discovery and invocation |
 | `mod-templates` | `@goodvibes/mod-templates` | Reusable parameterized prompt templates (global and per-project) |
-| `mod-bookmarks` | `@goodvibes/mod-bookmarks` | Saved web links with notes and tags; agents see the links without sign-in data |
+| `mod-bookmarks` | `@goodvibes/mod-bookmarks` | Saved web links with notes and tags. The agent can save links too, and finds each of them by any words of its title, link, tags or note |
 | `mod-owner-profile` | `@goodvibes/mod-owner-profile` | Owner preferences & profile context (stripped on `export` redaction) |
 
 ### Automation, Browser & Scheduling (5)

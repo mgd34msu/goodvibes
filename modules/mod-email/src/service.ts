@@ -126,7 +126,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
     if (!cols.some((c) => c.name === 'copy_of')) db.exec('ALTER TABLE mod_email_attachments ADD COLUMN copy_of TEXT');
     db.exec('CREATE INDEX IF NOT EXISTS idx_email_attachments_copy ON mod_email_attachments(copy_of) WHERE copy_of IS NOT NULL');
   },
-}, LONG_TEXTS_MIGRATION];
+}, LONG_TEXTS_MIGRATION, DRAFT_COPIES_MIGRATION];
 import {
   askGmailForThread,
   askOutlookForSentId,
@@ -161,6 +161,7 @@ import {
   type MailApi,
 } from './api-attachments.ts';
 import { emailStyleProfileBattery, imapRefusalReadingBattery } from './batteries.ts';
+import { DRAFT_COPIES_MIGRATION, DraftCopies } from './draft-copies.ts';
 import { findFormerAccounts, otherNames, takeOverMails } from './former-accounts.ts';
 import {
   deleteGmailDraft,
@@ -199,9 +200,10 @@ import {
   type EmailTransportOptions,
   type StoredEmailAttachment,
 } from './headers-and-attachments.ts';
+import { withDrafts } from './imap-drafts.ts';
 import { fetchNewViaImap, walkInbox } from './imap-inbox.ts';
 import { fetchImapFile, isOtherMail, readStoredImapMails } from './imap-known-mail.ts';
-import { appendDraftViaImap, withSentFolder } from './imap-session.ts';
+import { withSentFolder } from './imap-session.ts';
 import type { ImapFetchedMessage, ImapMailbox } from './imap.ts';
 import { extractCanonicalEmailAddress, InboundMailSupervisor } from './inbound-supervisor.ts';
 import { FILE_PIECES_MIGRATION, KeptFiles } from './kept-files.ts';
@@ -435,7 +437,17 @@ export interface MailWithFilesToKeep extends MailToKeep {
   readonly syncRemote?: boolean | undefined;
 }
 
-export type SavedDraft = EmailMessageRecord & {
+/** A draft that was put into a mailbox on an IMAP server. */
+interface SyncedDraft {
+  readonly draftId: string;
+  readonly accountId: string;
+  readonly mailbox: string;
+  readonly appended: boolean;
+  /** Why the copy from before is still in the mailbox beside the new one. The next syncs try to delete it again. */
+  readonly earlierCopyStaysBecause?: string;
+}
+
+export type SavedDraft = EmailMessageRecord & Pick<SyncedDraft, 'earlierCopyStaysBecause'> & {
   readonly syncedMailbox?: string;
   /** The draft it was to replace says something else by now. It is still there, and this is another one. */
   readonly draftStays?: true;
@@ -519,11 +531,12 @@ export class EmailService {
   private dueAccounts: Iterator<string> = [].values();
   private readonly draftsOnTheWay = new Set<string>();
   private readonly sentMails: SentMails;
-  /** Mailboxes in which the sent mails are being looked at. */
-  private readonly lookingAtSent = new Set<string>();
+  /** Mailboxes in which the sent mails and the copies of drafts are being looked at. */
+  private readonly tidying = new Set<string>();
   /** When a sent mail is looked for or put into its mailbox again, by its id. */
   private readonly sentMailPauses = new GrowingPauses();
   private readonly goneDrafts: GoneDrafts;
+  private readonly draftCopies: DraftCopies;
   private readonly keptFiles: KeptFiles;
   private readonly longTexts: LongTexts;
   /** The files that wait for a mail that is still written. */
@@ -595,6 +608,7 @@ export class EmailService {
     this.reads = readsOfMails(this.db, this.transport?.readApart);
     this.sentMails = new SentMails(this.db);
     this.goneDrafts = new GoneDrafts(this.db, (draft) => this.deleteDraftInGmail(draft));
+    this.draftCopies = new DraftCopies(this.db);
     this.keptFiles = new KeptFiles(this.db, this.transport?.writeInSteps);
     this.longTexts = new LongTexts(this.db, this.transport?.writeInSteps);
     this.addedFiles = new AddedFiles(this.db, this.keptFiles, this.transport?.writeLarge);
@@ -1549,11 +1563,12 @@ export class EmailService {
     return { ...this.headOf(id)!, body: input.body };
   }
 
-  /** Sync a stored local draft to the remote IMAP server's `\Drafts` folder via RFC 3501 `APPEND`. */
-  async syncDraftToImap(
-    draftId: string,
-    accountId?: string,
-  ): Promise<{ readonly draftId: string; readonly accountId: string; readonly mailbox: string; readonly appended: boolean }> {
+  /** Sync a stored local draft to the remote IMAP server's `\Drafts` folder via RFC 3501 `APPEND`, in place of its copy there. */
+  syncDraftToImap(draftId: string, accountId?: string): Promise<SyncedDraft> {
+    return this.draftCopies.inTurn(draftId, () => this.putDraftThere(draftId, accountId));
+  }
+
+  private async putDraftThere(draftId: string, accountId: string | undefined): Promise<SyncedDraft> {
     const draft = await this.wholeMail(draftId);
     if (!draft || draft.folder !== 'drafts') {
       throw new Error('This draft is not in Drafts.');
@@ -1593,18 +1608,27 @@ export class EmailService {
     const { signal } = this.disposeController;
     const { files, letGo } = await this.takeFiles(this.filesOf(draft.id), { draftId: draft.id, signal });
     try {
-      const mail = await composedOf(draft, files, signal);
-      const res = await appendDraftViaImap({
+      const names = this.namesOf(resolvedAccountId);
+      const writtenAt = Math.floor(Date.now() / 1000) * 1000;
+      const mail = await composedOf(draft, files, signal, { date: new Date(writtenAt) });
+      return await withDrafts({
         host,
         port,
         user,
         pass,
-        mail,
         dnsLookupFn: this.transport?.dnsLookupFn,
         socketFactory: this.transport?.imapSocketFactory,
         signal,
+      }, async (drafts) => {
+        const mailbox = await drafts.folder();
+        const copy = { mailbox, messageId: mail.messageId, writtenAt, draftId, accountId: resolvedAccountId };
+        this.draftCopies.begin(copy);
+        this.draftCopies.arrived({ ...copy, number: await drafts.put(mailbox, mail) }, names);
+        // The draft is in the mailbox, whatever becomes of the copy before it
+        const problem = await this.draftCopies.settle(drafts, draftId, names)
+          .then(() => undefined, (err: unknown) => (err instanceof Error ? err.message : String(err)));
+        return { draftId, accountId: resolvedAccountId, mailbox, appended: true, ...(problem !== undefined ? { earlierCopyStaysBecause: problem } : {}) };
       });
-      return { draftId: draft.id, accountId: resolvedAccountId, mailbox: res.mailbox, appended: res.appended };
     } finally {
       letGo();
     }
@@ -1756,8 +1780,8 @@ export class EmailService {
       const account = this.accounts.getAccount(effectiveAccountId);
       const creds = account ? await this.accounts.readCredentialsAsync(effectiveAccountId) : null;
       if (account?.provider === 'imap-smtp' && account.imapHost && creds?.username && creds.password) {
-        const synced = await this.syncDraftToImap(draft.id, effectiveAccountId);
-        return { ...draft, syncedMailbox: synced.mailbox };
+        const { mailbox, earlierCopyStaysBecause } = await this.syncDraftToImap(draft.id, effectiveAccountId);
+        return { ...draft, syncedMailbox: mailbox, ...(earlierCopyStaysBecause !== undefined ? { earlierCopyStaysBecause } : {}) };
       }
     }
     return draft;
@@ -1818,6 +1842,7 @@ export class EmailService {
   private letGoOfDraft(id: string, left: LeftOfMail | undefined): void {
     if (left) this.letGoOf(left);
     if (isDraftOfGmail(id)) this.goneDrafts.deleteThem();
+    if (left) this.draftCopies.leave(id);
   }
 
   /** Deletes a draft, in Gmail as well when it came from there. `stillIn` says that this failed there. */
@@ -2063,29 +2088,33 @@ export class EmailService {
       if (this.older.answersAgain(mailbox.key)) this.mailsChanged();
       return synced;
     } finally {
-      this.lookAtSent(mailbox);
+      this.tidyMailbox(mailbox);
     }
   }
 
   /**
    * After a sync, looks for mails of which it is not known whether they went out, and puts sent ones into their mailbox
    * that are missing there. That comes after the sync, and not with the sending, because some mail servers do it
-   * themselves a little later. Nothing waits for it.
+   * themselves a little later. It also deletes copies of drafts that are left there from before. Nothing waits for it.
    */
-  private lookAtSent(mailbox: ConnectedMailbox): void {
+  private tidyMailbox(mailbox: ConnectedMailbox): void {
     const { key, accountId } = mailbox;
-    if (this.disposed || this.lookingAtSent.has(key)) return;
+    if (this.disposed || this.tidying.has(key)) return;
     const isDue = (id: string): boolean => this.sentMailPauses.isDue(id);
-    const open = this.sentMails.openIn(this.namesOf(accountId)).filter(isDue);
+    const names = this.namesOf(accountId);
+    const open = this.sentMails.openIn(names).filter(isDue);
     const missing = mailbox.kind === 'imap' ? this.sentMails.copiesMissingIn(accountId).filter(({ mailId }) => isDue(mailId)) : [];
-    if (open.length === 0 && missing.length === 0) return;
-    this.lookingAtSent.add(key);
+    const drafts = mailbox.kind === 'imap' ? this.draftCopies.unsettledIn(names) : [];
+    if (open.length === 0 && missing.length === 0 && drafts.length === 0) return;
+    this.tidying.add(key);
+    const { signal } = this.disposeController;
     void (async () => {
       // When the server does not answer, the others are for the next sync
       let isAnswering = true;
       for (const messageId of open) isAnswering &&= !mailbox.isGone() && await this.lookForSending(mailbox, messageId);
       for (const copy of missing) isAnswering &&= mailbox.kind === 'imap' && !mailbox.isGone() && await this.bringCopy(mailbox.source.mailbox, copy);
-    })().catch(() => { /* The next sync tries it again */ }).finally(() => this.lookingAtSent.delete(key));
+      for (const id of drafts) isAnswering &&= mailbox.kind === 'imap' && !mailbox.isGone() && await this.draftCopies.settleIn({ ...mailbox.source.mailbox, signal }, id, names);
+    })().catch(() => { /* The next sync tries it again */ }).finally(() => this.tidying.delete(key));
   }
 
   /**

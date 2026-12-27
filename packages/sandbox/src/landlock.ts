@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
 import { ContainmentUnavailableError } from './backends.ts';
-import { browserHome } from './browser-home.ts';
+import { browserHome, WITHOUT_NAMESPACES } from './browser-home.ts';
 import { BUN_SCRIPTS, type BunLists, listsForBun, TAKES_LIBRARY } from './bun-lists.ts';
 import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
@@ -777,7 +777,10 @@ export function buildLandlockWrappedCommand(
   for (const path of [...(options.gitCommand?.writable ?? []), ...(options.forGit?.writes ?? [])]) rwSet.add(path);
   // Git gives up when it can't open the person's own settings, so it gets others in their place.
   const globalGitSettings = options.forGit?.settings ?? (options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null');
-  const ownBrowserHome = options.ownHome ? {} : browserHome(tmpTarget);
+  /** Only a helper that is asked can write down for the command who it is in a user namespace. */
+  const forBrowsers = (): Readonly<Record<string, string>> => (options.ownHome
+    ? {}
+    : { ...browserHome(tmpTarget), ...(options.helper && (held.size > 0 || options.shared) ? {} : WITHOUT_NAMESPACES) });
   const later = options.gitCommand?.later;
   // What can be written to as a whole has nothing in it that is closed for another reason.
   const isOpen = remembered((path) => isSafeLandlockExtra(path, true));
@@ -794,7 +797,7 @@ export function buildLandlockWrappedCommand(
     ...(options.isCheckedCwd ? { cwd: realCwd } : {}),
     abi: options.abiVersion,
     tmpdir: tmpTarget,
-    env: { GIT_CONFIG_GLOBAL: globalGitSettings, ...ownBrowserHome, ...options.gitCommand?.env, ...(bun && takesLibrary ? { GV_BUN: bun.place } : {}) },
+    env: { GIT_CONFIG_GLOBAL: globalGitSettings, ...forBrowsers(), ...options.gitCommand?.env, ...(bun && takesLibrary ? { GV_BUN: bun.place } : {}) },
     ...(options.gitCommand ? { first: options.gitCommand.folder } : {}),
     ...(!bun ? {} : takesLibrary ? { preload: bun.library } : { beforeBun: join(bun.place, BUN_SCRIPTS) }),
   });
@@ -859,7 +862,7 @@ export function buildLandlockWrappedCommand(
       ...(options.isCheckedCwd ? [['cwd', realCwd] as const] : []),
       ['tmpdir', tmpTarget],
       ['set', `GIT_CONFIG_GLOBAL=${globalGitSettings}`],
-      ...Object.entries(ownBrowserHome).map(([name, value]) => ['set', `${name}=${value}`] as const),
+      ...Object.entries(forBrowsers()).map(([name, value]) => ['set', `${name}=${value}`] as const),
       ...(options.settingsCover
         ? [['cover', options.settingsCover.file] as const, ...[...options.settingsCover.places].filter((path) => existsSync(path)).map((path) => ['covered', path] as const)]
         : []),

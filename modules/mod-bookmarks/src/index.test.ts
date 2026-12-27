@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { BookmarkStore, createBookmarksModule } from './index.ts';
 
 describe('mod-bookmarks', () => {
-  test('keeps the whole link and gives it back whole; only tracking parts are taken out', () => {
+  test('keeps the whole link and gives it back whole; only tracking parts are taken out', async () => {
     const db = new Database(':memory:');
     try {
       const store = new BookmarkStore(db);
@@ -17,12 +17,12 @@ describe('mod-bookmarks', () => {
       ];
       for (const url of links) expect(store.save({ url, title: 'Link' }).url).toBe(url);
       expect(store.list().map((b) => b.url).reverse()).toEqual(links);
-      expect(store.search('pwd=S0m3Pa55w0rd').map((b) => b.url)).toEqual([links[0]!]);
+      expect((await store.page('pwd=S0m3Pa55w0rd', 50)).bookmarks.map((b) => b.url)).toEqual([links[0]!]);
       expect(store.save({ url: ' https://example.com/a?utm_source=mail&id=7&fbclid=Iw1#part ', title: 'Link' }).url)
         .toBe('https://example.com/a?id=7#part');
 
       const bm = store.save({ url: 'https://example.com/docs', title: 'Bun SQLite Docs', tags: ['bun'] });
-      expect(store.search('sqlite').length).toBe(1);
+      expect((await store.page('sqlite', 50)).total).toBe(1);
       expect(store.delete(bm.id)).toBe(true);
     } finally {
       db.close();
@@ -62,7 +62,7 @@ describe('mod-bookmarks', () => {
       const saved = await tools.get('bookmarks_save')!({ url: link, title: 'Standup' });
       expect(saved.output).toEndWith(`Standup (${link})`);
       for (const query of ['', 'zoom standup', 'pwd=S0', 'zoom S0m3Pa55', 'k9QzR']) {
-        expect((await tools.get('bookmarks_search')!({ query })).output).toContain(`- Standup: ${link}`);
+        expect((await tools.get('bookmarks_search')!({ query })).output).toContain(`] Standup: ${link}`);
       }
       await mod.dispose?.();
     } finally {

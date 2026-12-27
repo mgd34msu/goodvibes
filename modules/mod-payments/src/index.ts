@@ -419,7 +419,8 @@ export class PaymentVaultStore {
     };
   }
 
-  addAddress(addr: Omit<ShippingAddressRecord, 'id'>): ShippingAddressRecord {
+  /** An address as it is kept. Refused when it holds a card number. */
+  private checkedAddress(addr: Omit<ShippingAddressRecord, 'id'>): Omit<ShippingAddressRecord, 'id'> {
     if (
       this.redactor?.containsLiveMaterial(
         JSON.stringify({
@@ -433,14 +434,13 @@ export class PaymentVaultStore {
         }),
       )
     ) {
-      throw new Error('Refused payments.addresses.add: live card material detected in shipping address payload.');
+      throw new Error('This address was not saved, because it has a card number in it. Take that out.');
     }
     const cleanField = (val: string, fieldName: string): string => {
       assertNoRawCardOrCvv(val, `shipping address ${fieldName}`);
       return this.withoutStoredCards(val);
     };
-    const record: ShippingAddressRecord = {
-      id: `addr_${randomUUID().slice(0, 10)}`,
+    return {
       label: cleanField(addr.label, 'label'),
       recipient: cleanField(addr.recipient, 'recipient'),
       street: cleanField(addr.street, 'street'),
@@ -449,11 +449,31 @@ export class PaymentVaultStore {
       postalCode: cleanField(addr.postalCode, 'postalCode'),
       country: cleanField(addr.country, 'country'),
     };
+  }
+
+  addAddress(addr: Omit<ShippingAddressRecord, 'id'>): ShippingAddressRecord {
+    const record = { id: `addr_${randomUUID().slice(0, 10)}`, ...this.checkedAddress(addr) };
     this.db.query(
       'INSERT INTO mod_shipping_addresses (id, label, recipient, street, city, region, postal_code, country) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     ).run(record.id, record.label, record.recipient, record.street, record.city, record.region, record.postalCode, record.country);
     this.onListChanged?.();
     return record;
+  }
+
+  updateAddress({ id, ...addr }: ShippingAddressRecord): ShippingAddressRecord {
+    const record = { id, ...this.checkedAddress(addr) };
+    const isThere = this.db.query(
+      'UPDATE mod_shipping_addresses SET label = ?, recipient = ?, street = ?, city = ?, region = ?, postal_code = ?, country = ? WHERE id = ?',
+    ).run(record.label, record.recipient, record.street, record.city, record.region, record.postalCode, record.country, id).changes > 0;
+    if (!isThere) throw new Error('This address was deleted in the meantime. Add it as a new one if you still need it.');
+    this.onListChanged?.();
+    return record;
+  }
+
+  deleteAddress(id: string): boolean {
+    const isDeleted = this.db.query('DELETE FROM mod_shipping_addresses WHERE id = ?').run(id).changes > 0;
+    if (isDeleted) this.onListChanged?.();
+    return isDeleted;
   }
 
   getAddress(id: string): ShippingAddressRecord | null {
@@ -478,17 +498,16 @@ export class PaymentVaultStore {
     }));
   }
 
-  addStandingRule(rule: Omit<StandingMerchantRule, 'id'>): StandingMerchantRule {
+  /** A limit for a shop as it is kept. Refused when it is for no shop, or for a card that isn't there. */
+  private checkedStandingRule(rule: Omit<StandingMerchantRule, 'id'>): Omit<StandingMerchantRule, 'id'> {
     if (!Number.isFinite(rule.maxAmountUsd) || rule.maxAmountUsd <= 0) {
       throw new Error('Standing rule maxAmountUsd must be a positive finite number');
     }
     const exists = this.db.query<{ id: string }, [string]>('SELECT id FROM mod_payment_profiles WHERE id = ?').get(rule.profileId);
-    if (!exists) {
-      throw new Error(`Unknown payment profile: ${rule.profileId}`);
-    }
+    if (!exists) throw new Error('The card of this limit was deleted. Choose another one.');
     assertNoRawCardOrCvv(rule.merchantPattern, 'standing rule merchantPattern');
     if (this.redactor?.containsLiveMaterial(rule.merchantPattern)) {
-      throw new Error('Refused payments.standing.add: live card material detected in standing rule payload.');
+      throw new Error('This limit was not saved, because the address of the shop has a card number in it. Take that out.');
     }
     const merchantPattern = this.withoutStoredCards(rule.merchantPattern).toLowerCase();
     if (!merchantPattern) throw new Error('Standing rule merchantPattern cannot be empty');
@@ -499,11 +518,30 @@ export class PaymentVaultStore {
         `Invalid standing rule merchantPattern "${rule.merchantPattern}": must be a valid domain or "*.<registrable-domain>" (bare wildcards and public suffixes are refused).`,
       );
     }
-    const id = `mrule_${randomUUID().slice(0, 10)}`;
+    return { merchantPattern, maxAmountUsd: rule.maxAmountUsd, profileId: rule.profileId };
+  }
+
+  addStandingRule(rule: Omit<StandingMerchantRule, 'id'>): StandingMerchantRule {
+    const record = { id: `mrule_${randomUUID().slice(0, 10)}`, ...this.checkedStandingRule(rule) };
     this.db.query('INSERT INTO mod_standing_merchants (id, merchant_pattern, max_amount_usd, profile_id) VALUES (?, ?, ?, ?)')
-      .run(id, merchantPattern, rule.maxAmountUsd, rule.profileId);
+      .run(record.id, record.merchantPattern, record.maxAmountUsd, record.profileId);
     this.onListChanged?.();
-    return { id, merchantPattern, maxAmountUsd: rule.maxAmountUsd, profileId: rule.profileId };
+    return record;
+  }
+
+  updateStandingRule({ id, ...rule }: StandingMerchantRule): StandingMerchantRule {
+    const record = { id, ...this.checkedStandingRule(rule) };
+    const isThere = this.db.query('UPDATE mod_standing_merchants SET merchant_pattern = ?, max_amount_usd = ?, profile_id = ? WHERE id = ?')
+      .run(record.merchantPattern, record.maxAmountUsd, record.profileId, id).changes > 0;
+    if (!isThere) throw new Error('This limit was deleted in the meantime. Add it as a new one if you still need it.');
+    this.onListChanged?.();
+    return record;
+  }
+
+  deleteStandingRule(id: string): boolean {
+    const isDeleted = this.db.query('DELETE FROM mod_standing_merchants WHERE id = ?').run(id).changes > 0;
+    if (isDeleted) this.onListChanged?.();
+    return isDeleted;
   }
 
   listStandingRules(): StandingMerchantRule[] {
@@ -776,8 +814,12 @@ export function createPaymentsModule(
         'payments.confirmPurchase',
         'payments.addresses.add',
         'payments.addresses.list',
+        'payments.addresses.update',
+        'payments.addresses.delete',
         'payments.standing.add',
         'payments.standing.list',
+        'payments.standing.update',
+        'payments.standing.delete',
         'payments.deleteProfile',
         'payments.card.set',
         'payments.card.status',
@@ -985,15 +1027,30 @@ export function createPaymentsModule(
           return { confirmed: true, purchases: listed([w.getWindow(windowId)!]) };
         },
       });
+      const addressSchema = z.object({
+        label: z.string().min(1), recipient: z.string().min(1), street: z.string().min(1),
+        city: z.string().min(1), region: z.string().min(1), postalCode: z.string().min(1), country: z.string().min(1),
+      });
       ctx.registerRpc({
         method: 'payments.addresses.add',
         riskClass: 'admin',
         description: 'Add a shipping address',
-        inputSchema: z.object({
-          label: z.string().min(1), recipient: z.string().min(1), street: z.string().min(1),
-          city: z.string().min(1), region: z.string().min(1), postalCode: z.string().min(1), country: z.string().min(1),
-        }),
+        inputSchema: addressSchema,
         handler: async (p) => getStore().addAddress(p),
+      });
+      ctx.registerRpc({
+        method: 'payments.addresses.update',
+        riskClass: 'admin',
+        description: 'Change a shipping address. All of it is given again',
+        inputSchema: addressSchema.extend({ id: z.string().min(1) }),
+        handler: async (p) => getStore().updateAddress(p),
+      });
+      ctx.registerRpc({
+        method: 'payments.addresses.delete',
+        riskClass: 'admin',
+        description: 'Delete a shipping address',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => ({ deleted: getStore().deleteAddress(p.id) }),
       });
       ctx.registerRpc({
         method: 'payments.addresses.list',
@@ -1002,17 +1059,34 @@ export function createPaymentsModule(
         inputSchema: z.object({}).optional(),
         handler: async () => ({ addresses: getStore().listAddresses() }),
       });
+      const shopLimitSchema = z.object({ merchantPattern: z.string().min(1), maxAmountUsd: z.number().positive(), profileId: z.string().min(1) });
+      /** With another limit, a purchase that waits may be bought without an answer now, or not any more. */
+      const askedAnew = () => ({ purchases: listed(waits?.limitsChanged() ?? []) });
       ctx.registerRpc({
         method: 'payments.standing.add',
         riskClass: 'admin',
-        description: 'Add a standing merchant spend rule',
-        inputSchema: z.object({ merchantPattern: z.string().min(1), maxAmountUsd: z.number().positive(), profileId: z.string().min(1) }),
-        handler: async (p) => getStore().addStandingRule(p),
+        description: 'Add a limit for a shop: at Max and YOLO, what costs more there is bought only when the user confirms it. The waiting purchases this changes stand in `purchases`',
+        inputSchema: shopLimitSchema,
+        handler: async (p) => ({ ...getStore().addStandingRule(p), ...askedAnew() }),
+      });
+      ctx.registerRpc({
+        method: 'payments.standing.update',
+        riskClass: 'admin',
+        description: 'Change a limit for a shop. All of it is given again. The waiting purchases this changes stand in `purchases`',
+        inputSchema: shopLimitSchema.extend({ id: z.string().min(1) }),
+        handler: async (p) => ({ ...getStore().updateStandingRule(p), ...askedAnew() }),
+      });
+      ctx.registerRpc({
+        method: 'payments.standing.delete',
+        riskClass: 'admin',
+        description: 'Delete a limit for a shop, so only the limit of the card counts there. The waiting purchases this changes stand in `purchases`',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => ({ deleted: getStore().deleteStandingRule(p.id), ...askedAnew() }),
       });
       ctx.registerRpc({
         method: 'payments.standing.list',
         riskClass: 'admin',
-        description: 'List standing merchant spend rules',
+        description: 'List the limits for shops',
         inputSchema: z.object({}).optional(),
         handler: async () => ({ rules: getStore().listStandingRules() }),
       });

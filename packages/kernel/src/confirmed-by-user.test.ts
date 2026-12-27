@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { PolicyGate } from '@goodvibes/policy';
 import { EventSink, SessionEngine } from './index.ts';
 
 type Answer = NonNullable<Parameters<SessionEngine['resolveApproval']>[2]>;
@@ -6,7 +7,9 @@ type Answer = NonNullable<Parameters<SessionEngine['resolveApproval']>[2]>;
 /** A lock opens on `confirmedByUser`, so whatever else lets a call run must not pass for the user. */
 test('only the user who approved exactly this call has confirmed it', async () => {
   const sink = new EventSink(':memory:');
-  const engine = new SessionEngine(sink);
+  const engine = new SessionEngine(sink, new PolicyGate({
+    ruleStore: { load: () => sink.listPermissionRules(), save: (rule) => sink.savePermissionRule(rule) },
+  }));
   try {
     const { id: projectId } = engine.upsertProject({ name: 'home', path: '/home/project' });
     const { id: sessionId } = engine.createSession({ projectId, title: 'Home' });
@@ -40,6 +43,13 @@ test('only the user who approved exactly this call has confirmed it', async () =
     expect(await call(back)).toEqual({ cards: 1, allowed: false, confirmedByUser: undefined });
     expect(await call(say('turn on the light'), { scope: 'session' })).toEqual({ cards: 1, allowed: true, confirmedByUser: true });
     expect(await call(say('unlock the door'))).toEqual({ cards: 0, allowed: true, confirmedByUser: undefined });
+
+    // One given before the card lets the call through as well, but nobody has looked at it, also after a restart.
+    const garage = { domain: 'cover', service: 'open_cover', data: { entity_id: 'cover.garage' } };
+    expect(await call(garage, { scope: 'always', inAdvance: true })).toEqual({ cards: 1, allowed: true, confirmedByUser: undefined });
+    expect(await call(garage)).toEqual({ cards: 0, allowed: true, confirmedByUser: undefined });
+    engine.policy.reloadRules();
+    expect(await call(garage)).toEqual({ cards: 0, allowed: true, confirmedByUser: undefined });
 
     engine.setPermissionMode('just-vibes', 'max');
     expect(await call(back)).toEqual({ cards: 0, allowed: true, confirmedByUser: undefined });

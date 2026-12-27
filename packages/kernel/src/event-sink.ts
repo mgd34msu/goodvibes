@@ -822,6 +822,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     readonly pathPrefix?: string | undefined;
     readonly matchKey?: string | undefined;
     readonly covers?: string | undefined;
+    readonly inAdvance?: boolean | undefined;
     readonly action: 'allow' | 'deny';
     readonly createdAt: number;
   }> {
@@ -836,6 +837,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         path_prefix: string | null;
         match_key: string | null;
         covers: string | null;
+        in_advance: number | null;
         action: string;
         created_at: number;
       },
@@ -850,6 +852,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       ...(r.path_prefix !== null ? { pathPrefix: r.path_prefix } : {}),
       ...(r.match_key !== null ? { matchKey: r.match_key } : {}),
       ...(r.covers !== null ? { covers: r.covers } : {}),
+      ...(r.in_advance ? { inAdvance: true } : {}),
       action: r.action as 'allow' | 'deny',
       createdAt: r.created_at,
     }));
@@ -865,13 +868,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     readonly pathPrefix?: string | undefined;
     readonly matchKey?: string | undefined;
     readonly covers?: string | undefined;
+    readonly inAdvance?: boolean | undefined;
     readonly action: 'allow' | 'deny';
     readonly createdAt?: number | undefined;
   }): void {
     const id = rule.id ?? `rule_${randomUUID().slice(0, 10)}`;
     this.db.query(`
-      INSERT OR REPLACE INTO permission_rules (id, scope, session_id, workspace_root, tool_name, command_prefix, path_prefix, match_key, covers, action, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT OR REPLACE INTO permission_rules (id, scope, session_id, workspace_root, tool_name, command_prefix, path_prefix, match_key, covers, in_advance, action, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       rule.scope,
@@ -882,6 +886,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       rule.pathPrefix ?? null,
       rule.matchKey ?? null,
       rule.covers ?? null,
+      rule.inAdvance ? 1 : null,
       rule.action,
       rule.createdAt ?? Date.now(),
     );
@@ -1553,8 +1558,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         this.transcript.restarted(m.id);
         this.chatChanges.makeWayFor(m.id);
         this.db.query(`
-          INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, parts_json, usage_json, model, error, is_steered, own_turn_json, is_summary, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, parts_json, usage_json, model, error, is_steered, own_turn_json, is_summary, is_from_elsewhere, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             own_turn_json = COALESCE(excluded.own_turn_json, messages.own_turn_json),
             parts_json = COALESCE(excluded.parts_json, messages.parts_json),
@@ -1574,7 +1579,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           m.thinking ?? null, m.driverId ?? null, m.deliveryState, m.tools ? JSON.stringify(m.tools) : null,
           m.attachments ? JSON.stringify(m.attachments) : null, m.parts ? JSON.stringify(m.parts) : null,
           m.usage ? JSON.stringify(m.usage) : null, m.model ?? null, m.error ?? null, m.isSteered ? 1 : null,
-          m.ownTurn ? JSON.stringify(m.ownTurn) : null, m.isSummary ? 1 : null, m.createdAt, m.updatedAt,
+          m.ownTurn ? JSON.stringify(m.ownTurn) : null, m.isSummary ? 1 : null, m.isFromElsewhere ? 1 : null, m.createdAt, m.updatedAt,
         );
         break;
       }
@@ -2694,7 +2699,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         createdAt: Math.max(last.createdAt, Math.min(message.createdAt, next ? next.createdAt - 1 : Infinity)),
       };
       last = {
-        ...message, ...(parentId ? { parentId } : {}), ...(branchId ? { branchId } : {}), createdAt, updatedAt: Math.max(createdAt, message.updatedAt),
+        ...message, isFromElsewhere: true, ...(parentId ? { parentId } : {}), ...(branchId ? { branchId } : {}),
+        createdAt, updatedAt: Math.max(createdAt, message.updatedAt),
       };
       return { event: { type: 'message.upserted', message: last }, sessionId };
     });

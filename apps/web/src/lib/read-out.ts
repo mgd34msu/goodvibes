@@ -1,6 +1,7 @@
 /**
  * What a screen reader says by itself of the chat that is open: that a reply has begun, its words once it has ended, and
- * what went wrong. It says nothing of what stood there when the chat was opened, nor of older messages that are loaded.
+ * what went wrong. It says nothing of what stood there when the chat was opened, nor of older messages that are loaded, nor
+ * of what was written elsewhere.
  */
 import type { MessageHere } from '@goodvibes/client-runtime';
 import { classifyTurnFailure } from '@goodvibes/client-runtime/turn-failure';
@@ -86,7 +87,7 @@ export class ReadChat {
     const { id, deliveryState } = message;
     const isNew = !known.has(id);
     known.add(id);
-    if (message.role !== 'assistant' || holdsOnlyStarted(message)) return '';
+    if (message.role !== 'assistant' || message.isFromElsewhere || holdsOnlyStarted(message)) return '';
     if (deliveryState === 'streaming') {
       if (unfinished.has(id)) return '';
       unfinished.add(id);

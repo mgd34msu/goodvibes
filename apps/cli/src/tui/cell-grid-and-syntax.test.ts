@@ -227,6 +227,12 @@ describe('web-tree-sitter SyntaxHighlighter, ASCII Mermaid, and Inline Images', 
     expect(renderMermaidBlock(['gantt', 'title Unsupported'], 60)).toBeNull();
     expect(renderMermaidBlock(['flowchart TD', 'A --> B'], 12)).toBeNull();
 
+    // An arrow is drawn only where the chart has one, and a line that isn't understood never goes missing without a word.
+    const split = renderMermaidBlock(['flowchart TD', 'A[Start] --> B[Left] & C[Right]', 'B --> D[Finish]', 'C --> D'], 60)!
+      .map((line) => line.map((c) => c.char).join('').trimEnd());
+    expect(split.filter((row) => /[▼▶]/.test(row)).map((row) => row.trim())).toEqual(['├──▶ Right', '▼', '└──▶ Finish', '▼']);
+    expect(renderMermaidBlock(['flowchart TD', 'A --> B', 'B ==?? C'], 60)).toBeNull();
+
     const md = renderMarkdownAnsi('```mermaid\nflowchart LR\nA[In] --> B[Out]\n```', resolveTuiTheme('goodvibes-dark'), 72);
     expect(md).toContain('mermaid');
     expect(md).toContain('In');

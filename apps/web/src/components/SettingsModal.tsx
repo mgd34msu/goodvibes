@@ -103,6 +103,10 @@ interface Exposure {
 }
 
 const exposuresOf = (sessionId: string): string => `exposures:${sessionId}`;
+// Kept, because a long list is drawn anew for every key typed in the settings
+const READ_AT = new Intl.DateTimeFormat([], { dateStyle: 'medium', timeStyle: 'short' });
+/** A command or an address without a blank wraps, so that what stands beside it stays in the row. */
+const LONG_TEXT = { minWidth: 0, overflowWrap: 'anywhere' } as const;
 const PROGRAM_CHOICES = DRIVER_IDS.map((id) => <option key={id} value={id}>{nameOfProgram(id)}</option>);
 const PROVIDERS_WITH_A_PROGRAM = [['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['meta', 'Meta'], ['google', 'Google']] as const;
 
@@ -1030,7 +1034,7 @@ export function SettingsModal(props: {
                   ) : (
                     rules.map((r) => (
                       <div key={r.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                        <span>
+                        <span style={LONG_TEXT}>
                           {r.action === 'deny' ? 'Refuse' : 'Allow'} <code>{r.toolName}</code>: {ruleLine(r)}
                         </span>
                         <button
@@ -1102,7 +1106,7 @@ export function SettingsModal(props: {
                   <ReadingLine reading={readings['neverRun']} what="These commands" onLoad={() => readNeverRun(true)} />
                   {neverRunPatterns.map((p) => (
                     <div key={p.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                      <span><code>{p.pattern}</code> {p.label ? <span className="gv-muted">({p.label})</span> : null}</span>
+                      <span style={LONG_TEXT}><code>{p.pattern}</code> {p.label ? <span className="gv-muted">({p.label})</span> : null}</span>
                       {p.builtIn ? (
                         <span className="gv-pill">built-in</span>
                       ) : (
@@ -1186,9 +1190,9 @@ export function SettingsModal(props: {
                   ) : (
                     <div style={{ maxHeight: 280, overflowY: 'auto' }}>
                       {sessionExposures.map((ex, idx) => (
-                        <div key={`${ex.surface}-${ex.origin}-${idx}`} className="gv-row-between" style={{ fontSize: 12 }}>
-                          <span><span className="gv-pill">{ex.surface}</span> <code>{ex.origin}</code></span>
-                          <span className="gv-muted">{new Date(ex.at).toLocaleTimeString()}</span>
+                        <div key={`${ex.surface}-${ex.origin}-${idx}`} className="gv-row-between" style={{ fontSize: 12, alignItems: 'baseline' }}>
+                          <span style={LONG_TEXT}><span className="gv-pill">{ex.surface}</span> <code>{ex.origin}</code></span>
+                          <span className="gv-muted" style={{ whiteSpace: 'nowrap' }}>{READ_AT.format(ex.at)}</span>
                         </div>
                       ))}
                     </div>

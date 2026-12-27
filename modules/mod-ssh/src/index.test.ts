@@ -16,12 +16,20 @@ describe('mod-ssh', () => {
         return { exitCode: 0, stdout: 'Linux box 6.8', stderr: '' };
       });
       expect(() => svc.upsertHost({ label: 'bad', host: '-oProxyCommand=sh', username: 'ops' })).toThrow();
-      expect(() => svc.upsertHost({ label: 'meta', host: '169.254.169.254', username: 'ops' })).toThrow();
-      const host = svc.upsertHost({ label: 'build-box', host: 'build.internal.example', port: 2222, username: 'deploy' });
+      expect(() => svc.upsertHost({ label: 'bad', host: 'build.internal.example', username: '-oProxyCommand=sh' })).toThrow();
+      // In the file of known hosts these stand for other computers, which would then be trusted by the same key
+      for (const host of ['*', '?', 'build.internal.example,other.example', '!build.internal.example', '@cert-authority']) {
+        expect(() => svc.upsertHost({ label: 'bad', host, username: 'ops' })).toThrow();
+      }
+      // The second one is the first in other letters
+      for (const host of ['169.254.169.254', '１６９.254.169.254', '::ffff:169.254.169.254']) {
+        expect(() => svc.upsertHost({ label: 'meta', host, username: 'ops' })).toThrow();
+      }
+      const host = svc.upsertHost({ label: 'build-box', host: 'build.internal.example', port: 2222, username: 'deploy@corp.example' });
       const res = await svc.exec({ hostId: host.id, command: 'uname -a' });
       expect(res.exitCode).toBe(0);
       expect(res.stdout).toContain('Linux box');
-      expect(invoked[0]?.slice(-3)).toEqual(['--', 'deploy@build.internal.example', 'uname -a']);
+      expect(invoked[0]?.slice(-3)).toEqual(['--', 'deploy@corp.example@build.internal.example', 'uname -a']);
       expect(svc.deleteHost(host.id)).toBe(true);
     } finally {
       db.close();

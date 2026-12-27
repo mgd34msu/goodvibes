@@ -9,6 +9,7 @@ import {
   sshHostDraftOf,
   sshHostOf,
   sshHostRemovedText,
+  sshSignInText,
   sshStillRunning,
   withShownSshKey,
   withSshHost,
@@ -27,8 +28,6 @@ import { AS_TYPED, Field, WARNING } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { SshCommands } from './SshCommands.tsx';
 import { SshHostKeyNote } from './SshHostKeyNote.tsx';
-
-const addressOf = ({ username, host, port }: SshHost): string => `${username}@${host}:${port}`;
 
 /** The same fields for a new host and for one that is changed. */
 function HostForm({ host, isRemoved, onSave, onClose }: {
@@ -126,7 +125,7 @@ export function SshHosts({ client, isConnected, hosts, own, heading, onHosts, on
   /** Connects to a host to see whether its key is known, so that the first command there works. */
   const look = (host: SshHost): void => {
     const { id } = host;
-    const at = addressOf(host);
+    const at = sshSignInText(host);
     note(id, { at });
     void ask(async (c): Promise<{ readonly hostKey?: SshHostKey | undefined; readonly problem?: string }> => {
       try {
@@ -162,11 +161,11 @@ export function SshHosts({ client, isConnected, hosts, own, heading, onHosts, on
         <strong>{heading}</strong>
         {hosts.map((host) => {
           const { id, label, hostKey } = host;
-          const seen = looks[id]?.at === addressOf(host) ? looks[id] : undefined;
+          const seen = looks[id]?.at === sshSignInText(host) ? looks[id] : undefined;
           return (
             <div key={id} style={{ fontSize: 12 }}>
               <div className="gv-row-between">
-                <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}><strong>{label}</strong> ({addressOf(host)})</span>
+                <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}><strong>{label}</strong> ({sshSignInText(host)})</span>
                 <span className="gv-row">
                   <button type="button" className="gv-icon-btn" aria-label={`Change SSH host ${label}`} onClick={() => setChanging(host)}><Pencil size={12} /></button>
                   <button type="button" className="gv-icon-btn" aria-label={`Remove SSH host ${label}`} onClick={() => setRemoving(id)}><Trash2 size={12} /></button>
@@ -205,7 +204,7 @@ export function SshHosts({ client, isConnected, hosts, own, heading, onHosts, on
       <ConfirmDialog
         open={removing !== undefined}
         title="Remove SSH Host?"
-        message={!removing ? '' : [`Remove "${removing.label}" (${addressOf(removing)})?`, sshStillRunning(runs, removing.id)].filter(Boolean).join(' ')}
+        message={!removing ? '' : [`Remove "${removing.label}" (${sshSignInText(removing)})?`, sshStillRunning(runs, removing.id)].filter(Boolean).join(' ')}
         confirmLabel="Remove Host"
         danger
         onCancel={() => setRemoving(undefined)}

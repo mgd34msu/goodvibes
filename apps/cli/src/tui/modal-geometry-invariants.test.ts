@@ -1124,8 +1124,6 @@ describe('60fps dirty-frame coalescing & zero 2x renders per token', () => {
         fleet: [],
         previews: [],
         checkpointsBySession: {},
-        ptyOutputById: {},
-        ptyTotalLenById: {},
         thinkingByMessage: {},
         lastUsageBySession: {},
       };

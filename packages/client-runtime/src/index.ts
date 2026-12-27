@@ -69,7 +69,6 @@ export {
   applySessionEvent,
   applyShellSnapshot,
   createInitialClientState,
-  type ApplyEventOptions,
   type ClientRuntimeState,
   type ConnectionState,
   type MessageHere,
@@ -95,7 +94,6 @@ export { postRpc, type SendRequest } from './rpc-post.ts';
 export type {
   ActiveClientTransport,
   ClientAccess,
-  ClientStateFlushMode,
   ClientTransportMode,
   GoodVibesClientOptions,
   GoodVibesResumeOptions,

@@ -33,6 +33,25 @@ import { MOSH_SAFE_BOOL_OPTS, MOSH_SAFE_VALUE_OPTS } from './shell-ast/ssh-recip
 import { extractTokenPathCandidates, matchShortValueFlag } from './short-flag-paths.ts';
 export { matchShortValueFlag };
 import {
+  cantTell,
+  changesVariables,
+  givesContainerFolder,
+  givesContainerFromFile,
+  hasNothing,
+  leadsHome,
+  onlyWhenRun,
+  opensContainer,
+  reachesThisComputer,
+  runsFromElsewhere,
+  runsOther,
+  runsUncheckedCode,
+  takesVariablesAway,
+  usesMore,
+  valueOnlyWhenRun,
+  worksFromElsewhere,
+  writesUnknown,
+} from './command-reasons.ts';
+import {
   getWrapperBoolLongFlags,
   getWrapperOptionalLongFlags,
   getWrapperValueFlags,
@@ -229,19 +248,19 @@ export function checkEnvAssignmentToken(token: string): ProductReachResult | nul
   const eq = findAssignmentEquals(token);
   if (eq <= 0) {
     if (token.includes('[') && subscriptWritesProtected(token)) {
-      return { reachesProduct: true, reason: `Command subscript "${token}" writes a protected or dynamic environment variable.` };
+      return { reachesProduct: true, reason: changesVariables(token) };
     }
     return null;
   }
   const rawLhs = token.slice(0, eq).replace(/\+$/, '').trim();
   if (rawLhs.includes('[') && subscriptWritesProtected(rawLhs)) {
-    return { reachesProduct: true, reason: `Command array subscript in "${rawLhs}" writes a protected or dynamic environment variable.` };
+    return { reachesProduct: true, reason: changesVariables(rawLhs) };
   }
   const rawRhs = token.slice(eq + 1).trim();
   if (rawRhs.startsWith('(') && rawRhs.endsWith(')')) {
     for (const sub of extractCompoundArraySubscripts(rawRhs)) {
       if (sub.includes('$') || sub.includes('`') || arithExprWritesProtected(sub)) {
-        return { reachesProduct: true, reason: `Command compound array subscript in "${token}" writes a protected or dynamic environment variable.` };
+        return { reachesProduct: true, reason: changesVariables(token) };
       }
     }
   }
@@ -250,13 +269,13 @@ export function checkEnvAssignmentToken(token: string): ProductReachResult | nul
   if (!varName) return null;
   const varUpper = varName.toUpperCase();
   if (varUpper === 'PATH' || varUpper === 'HOME' || varUpper === 'XDG_CONFIG_HOME') {
-    return { reachesProduct: true, reason: `Command assigns protected environment variable "${varName}".` };
+    return { reachesProduct: true, reason: changesVariables(varName) };
   }
   if (PRODUCT_ENV_MARK_RE.test(varName)) {
-    return { reachesProduct: true, reason: `Command assigns GoodVibes environment variable "${varName}".` };
+    return { reachesProduct: true, reason: changesVariables(varName) };
   }
   if (RUNS_MORE_CODE_ENV_RE.test(varName)) {
-    return { reachesProduct: true, reason: `Command assigns code-injection environment variable "${varName}".` };
+    return { reachesProduct: true, reason: changesVariables(varName) };
   }
   return null;
 }
@@ -405,7 +424,7 @@ function splitEnvSplitStringTokens(splitVal: string): string[] {
 
 export function checkEnvSplitString(splitVal: string, splitWord: ShellWord | undefined): ProductReachResult | null {
   if (splitWord?.built || splitVal.includes('${')) {
-    return { reachesProduct: true, reason: 'Command passes dynamic environment assignment to env.' };
+    return { reachesProduct: true, reason: onlyWhenRun(splitVal, 'env') };
   }
   const tokens = splitEnvSplitStringTokens(splitVal);
   let parsingEnvOpts = true;
@@ -425,13 +444,13 @@ export function checkEnvSplitString(splitVal: string, splitWord: ShellWord | und
         || (unquoted.startsWith('--') && unquoted.length >= 4 && '--ignore-environment'.startsWith(unquoted.split('=', 1)[0]!))
         || (unquoted.startsWith('--') && unquoted.length >= 4 && '--unset'.startsWith(unquoted.split('=', 1)[0]!))
       ) {
-        return { reachesProduct: true, reason: `Command "env -S" clears or unsets environment variables (${unquoted}).` };
+        return { reachesProduct: true, reason: takesVariablesAway(unquoted, 'env') };
       }
       if (unquoted.startsWith('-') && !unquoted.startsWith('--') && unquoted.length > 1) {
         for (let j = 1; j < unquoted.length; j += 1) {
           const ch = unquoted[j]!;
           if (ch === 'i' || ch === 'u') {
-            return { reachesProduct: true, reason: `Command "env -S" clears or unsets environment variables (${unquoted}).` };
+            return { reachesProduct: true, reason: takesVariablesAway(unquoted, 'env') };
           }
           if (ch === 'S' || ch === 'C' || ch === 'a') {
             if (j === unquoted.length - 1) i += 1;
@@ -449,7 +468,7 @@ export function checkEnvSplitString(splitVal: string, splitWord: ShellWord | und
       }
     }
     if (unquoted.includes('=') && isDynamicAssignmentLhs(undefined, unquoted)) {
-      return { reachesProduct: true, reason: 'Command passes dynamic environment assignment to env.' };
+      return { reachesProduct: true, reason: onlyWhenRun(unquoted, 'env') };
     }
     const stHit = checkEnvAssignmentToken(unquoted);
     if (stHit) return stHit;
@@ -463,7 +482,7 @@ export function checkWrapperEnvArg(
   word: ShellWord | undefined,
 ): ProductReachResult | null {
   if ((val.includes('=') || word?.built) && isDynamicAssignmentLhs(word, val)) {
-    return { reachesProduct: true, reason: `Command passes dynamic environment assignment to ${wrapperName}.` };
+    return { reachesProduct: true, reason: onlyWhenRun(val, wrapperName) };
   }
   return checkEnvAssignmentToken(val);
 }
@@ -499,7 +518,6 @@ export const SYSTEMD_PATH_PROPERTIES: ReadonlySet<string> = new Set([
 export function checkSystemdWorkingDirArg(
   rawVal: string,
   word: ShellWord | undefined,
-  label: string,
   cmdBase: string,
   homeDir: string,
   gvHomes: readonly string[],
@@ -507,7 +525,7 @@ export function checkSystemdWorkingDirArg(
   const cleaned = rawVal.startsWith('-') ? rawVal.slice(1) : rawVal;
   if (!cleaned) return null;
   if (PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(cleaned, gvHomes))) {
-    return { reachesProduct: true, reason: `systemd-run ${label} references GoodVibes state directory.` };
+    return { reachesProduct: true, reason: leadsHome(cleaned, 'systemd-run') };
   }
   const norm = normalizeCandidatePath(cleaned, cmdBase, homeDir);
   if (
@@ -515,7 +533,7 @@ export function checkSystemdWorkingDirArg(
     || pathTouchesOrContainsHome(norm, gvHomes, false)
     || shellPathCandidateReachesHomes(cleaned, cmdBase, gvHomes, homeDir, false, word?.built)
   ) {
-    return { reachesProduct: true, reason: `systemd-run ${label} targets GoodVibes state directory.` };
+    return { reachesProduct: true, reason: leadsHome(cleaned, 'systemd-run') };
   }
   return null;
 }
@@ -528,7 +546,7 @@ export function checkSystemdPropertyArg(
   gvHomes: readonly string[],
 ): ProductReachResult | null {
   if (word?.built && isDynamicAssignmentLhs(word, val)) {
-    return { reachesProduct: true, reason: 'Command passes dynamic property to systemd-run.' };
+    return { reachesProduct: true, reason: onlyWhenRun(val, 'systemd-run') };
   }
   const eqIdx = val.indexOf('=');
   if (eqIdx <= 0) return null;
@@ -536,7 +554,7 @@ export function checkSystemdPropertyArg(
   const propKey = propName.toLowerCase();
   const propVal = val.slice(eqIdx + 1);
   if (SYSTEMD_DANGEROUS_PROPERTIES.has(propKey)) {
-    return { reachesProduct: true, reason: `Command passes restricted systemd-run unit property "${propName}".` };
+    return { reachesProduct: true, reason: usesMore(propName, 'systemd-run') };
   }
   if (propKey === 'workingdirectory') {
     const rawEq = word ? word.raw.indexOf('=') : -1;
@@ -548,16 +566,16 @@ export function checkSystemdPropertyArg(
           substitutions: word.substitutions,
         }
       : undefined;
-    return checkSystemdWorkingDirArg(propVal, valWord, `property "${propName}"`, cmdBase, homeDir, gvHomes);
+    return checkSystemdWorkingDirArg(propVal, valWord, cmdBase, homeDir, gvHomes);
   }
   if (SYSTEMD_PATH_PROPERTIES.has(propKey)) {
     if (word?.built || /[$`]/.test(propVal)) {
-      return { reachesProduct: true, reason: `Command passes dynamic systemd-run path property "${propName}".` };
+      return { reachesProduct: true, reason: valueOnlyWhenRun(propName, 'systemd-run') };
     }
     for (const entry of splitSystemdEnvironmentTokens(propVal)) {
       if (!entry) continue;
       if (PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(entry, gvHomes))) {
-        return { reachesProduct: true, reason: `systemd-run property "${propName}" references GoodVibes state directory.` };
+        return { reachesProduct: true, reason: leadsHome(entry, 'systemd-run') };
       }
       const parts = entry.split(':');
       for (let idx = 0; idx < parts.length; idx += 1) {
@@ -566,7 +584,7 @@ export function checkSystemdPropertyArg(
         const cleaned = rawPart.replace(/^[-+]+/, '').trim();
         if (!cleaned) continue;
         if (PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(cleaned, gvHomes))) {
-          return { reachesProduct: true, reason: `systemd-run property "${propName}" references GoodVibes state directory.` };
+          return { reachesProduct: true, reason: leadsHome(entry, 'systemd-run') };
         }
         const norm = normalizeCandidatePath(cleaned, cmdBase, homeDir);
         if (
@@ -574,7 +592,7 @@ export function checkSystemdPropertyArg(
           || pathTouchesOrContainsHome(norm, gvHomes, true)
           || shellPathCandidateReachesHomes(cleaned, cmdBase, gvHomes, homeDir, true, word?.built)
         ) {
-          return { reachesProduct: true, reason: `systemd-run property "${propName}" covers or reaches GoodVibes state directory.` };
+          return { reachesProduct: true, reason: leadsHome(cleaned, 'systemd-run') };
         }
       }
     }
@@ -587,7 +605,7 @@ export function checkSystemdPropertyArg(
     for (const rawTok of rawEnvPart.split(/\s+/).filter(Boolean)) {
       const stripped = rawTok.replace(/^["']|["']$/g, '');
       if (isDynamicAssignmentLhs(undefined, stripped)) {
-        return { reachesProduct: true, reason: 'Command passes dynamic Environment property to systemd-run.' };
+        return { reachesProduct: true, reason: onlyWhenRun(stripped, 'systemd-run') };
       }
     }
   }
@@ -645,12 +663,12 @@ export function checkWatchexecArgs(
     const w = words[si + 1];
     if (a === '--') break;
     if (canDynamicWordBeFlag(a, Boolean(w?.built), w?.hasUnquotedGlob ? w.raw : false)) {
-      return { reachesProduct: true, reason: `Command "watchexec" uses dynamic or globbed option "${a}".` };
+      return { reachesProduct: true, reason: onlyWhenRun(a, 'watchexec') };
     }
     if (a === '-E' || a === '--env') {
       const val = args[si + 1];
       if (val === undefined) {
-        return { reachesProduct: true, reason: `Command "watchexec" option "${a}" is missing its value.` };
+        return { reachesProduct: true, reason: hasNothing(a, 'watchexec') };
       }
       const hit = checkWrapperEnvArg('watchexec', val, words[si + 2]);
       if (hit) return hit;
@@ -670,7 +688,7 @@ export function checkWatchexecArgs(
       if (!dirVal || shellPathCandidateReachesHomes(dirVal, cmdBase, gvHomes, homeDir, true, dirWord?.built, assignedValues, true)) {
         return {
           reachesProduct: true,
-          reason: `Command "watchexec" --workdir "${dirVal ?? ''}" reaches or encloses GoodVibes state directory.`,
+          reason: dirVal ? leadsHome(dirVal, 'watchexec') : hasNothing(a, 'watchexec'),
         };
       }
       if (!hasEq) si += 1;
@@ -692,12 +710,12 @@ export function checkWatchexecArgs(
         if (WATCHEXEC_OTHER_LONG_VALUE_FLAGS.has(flagName) || WATCHEXEC_OPTIONAL_LONG_FLAGS.has(flagName)) {
           continue;
         }
-        return { reachesProduct: true, reason: `Command "watchexec" uses unrecognized or abbreviated long option "${a}".` };
+        return { reachesProduct: true, reason: cantTell(a, 'watchexec') };
       }
       if (WATCHEXEC_BOOL_LONG_FLAGS.has(a) || WATCHEXEC_OPTIONAL_LONG_FLAGS.has(a)) {
         continue;
       }
-      return { reachesProduct: true, reason: `Command "watchexec" uses unrecognized or abbreviated long option "${a}".` };
+      return { reachesProduct: true, reason: cantTell(a, 'watchexec') };
     }
     if (a.startsWith('-') && a.length > 1) {
       for (let j = 1; j < a.length; j += 1) {
@@ -713,7 +731,7 @@ export function checkWatchexecArgs(
             if (hit) return hit;
             si += 1;
           } else {
-            return { reachesProduct: true, reason: 'Command "watchexec" option "-E" is missing its value.' };
+            return { reachesProduct: true, reason: hasNothing('-E', 'watchexec') };
           }
           break;
         }
@@ -746,7 +764,7 @@ export function checkRawInputEnvObject(
 ): ProductReachResult | null {
   if (envVal === undefined) return null;
   if (!isPlainRecord(envVal)) {
-    return { reachesProduct: true, reason: `Malformed non-object "${label}" in tool payload.` };
+    return { reachesProduct: true, reason: `"${label}" isn't a list of variables.` };
   }
   for (const [key, value] of Object.entries(envVal)) {
     const keyUpper = key.toUpperCase();
@@ -757,10 +775,10 @@ export function checkRawInputEnvObject(
       || PRODUCT_ENV_MARK_RE.test(keyUpper)
       || RUNS_MORE_CODE_ENV_RE.test(key)
     ) {
-      return { reachesProduct: true, reason: `Environment override "${label}.${key}" can redirect or inject code.` };
+      return { reachesProduct: true, reason: changesVariables(`${label}.${key}`) };
     }
     if (typeof value !== 'string') {
-      return { reachesProduct: true, reason: `Non-string environment value for "${label}.${key}" in tool payload.` };
+      return { reachesProduct: true, reason: `"${label}.${key}" isn't a text.` };
     }
     const named = maskOwnFolders(value, gvHomes);
     if (
@@ -770,19 +788,19 @@ export function checkRawInputEnvObject(
       || HOME_VAR_RE.test(value)
       || gvHomes.some((home) => named.includes(home))
     ) {
-      return { reachesProduct: true, reason: `Environment value "${label}.${key}" references home or GoodVibes state.` };
+      return { reachesProduct: true, reason: leadsHome(`${label}.${key}`) };
     }
     const trimmed = value.trim();
     if (trimmed) {
       for (const baseDir of cmdBaseDirs) {
         if (shellPathCandidateReachesHomes(trimmed, baseDir, gvHomes, homeDir, false)) {
-          return { reachesProduct: true, reason: `Environment value "${label}.${key}" resolves inside GoodVibes state.` };
+          return { reachesProduct: true, reason: leadsHome(`${label}.${key}`) };
         }
         for (const tok of trimmed.split(/\s+/)) {
           if (!tok) continue;
           for (const cand of extractArgPathCandidates(tok)) {
             if (cand && shellPathCandidateReachesHomes(cand, baseDir, gvHomes, homeDir, false)) {
-              return { reachesProduct: true, reason: `Environment value "${label}.${key}" references GoodVibes state.` };
+              return { reachesProduct: true, reason: leadsHome(`${label}.${key}`) };
             }
           }
         }
@@ -811,7 +829,7 @@ function checkPlainEnvironmentSetting(
       || GOODVIBES_HOME_VAR_RE.test(text)
       || cmdBaseDirs.some((baseDir) => shellPathCandidateReachesHomes(text, baseDir, gvHomes, homeDir, false))
     ) {
-      return { reachesProduct: true, reason: `"${label}" references GoodVibes state.` };
+      return { reachesProduct: true, reason: leadsHome(label) };
     }
   }
   return null;
@@ -852,12 +870,12 @@ export function checkRawInputEnv(
     }
     return null;
   };
-  const topHit = inspectContainer(rawInput, 'rawInput.');
+  const topHit = inspectContainer(rawInput, '');
   if (topHit) return topHit;
   for (const nestedKey of ['metadata', 'subject'] as const) {
     const nested = rawInput[nestedKey];
     if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-      const nestedHit = inspectContainer(nested as Readonly<Record<string, unknown>>, `rawInput.${nestedKey}.`);
+      const nestedHit = inspectContainer(nested as Readonly<Record<string, unknown>>, `${nestedKey}.`);
       if (nestedHit) return nestedHit;
     }
   }
@@ -866,13 +884,13 @@ export function checkRawInputEnv(
 
 export function checkLiteralResourceText(text: string, gvHomes: readonly string[] = []): ProductReachResult | null {
   if (PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(text, gvHomes))) {
-    return { reachesProduct: true, reason: 'Command references GoodVibes state home (~/.goodvibes).' };
+    return { reachesProduct: true, reason: 'It names GoodVibes\' own folder (~/.goodvibes).' };
   }
   if (PRODUCT_ENV_MARK_RE.test(text)) {
-    return { reachesProduct: true, reason: 'Command references or modifies GoodVibes environment variable (GOODVIBES_*).' };
+    return { reachesProduct: true, reason: 'It names one of GoodVibes\' own variables (GOODVIBES_…).' };
   }
   if (PROC_SECRETS_RE.test(text)) {
-    return { reachesProduct: true, reason: 'Command inspects /proc process memory, root, or environment.' };
+    return { reachesProduct: true, reason: 'It looks into other running programs (/proc).' };
   }
   return null;
 }
@@ -881,16 +899,16 @@ export function checkWholeCommandText(text: string, gvHomes: readonly string[] =
   const literalHit = checkLiteralResourceText(text, gvHomes);
   if (literalHit) return literalHit;
   if (RUNS_MORE_CODE_ASSIGN_RE.test(text)) {
-    return { reachesProduct: true, reason: 'Command sets a code-injection or execution-hook environment variable.' };
+    return { reachesProduct: true, reason: 'It sets a variable that makes programs run more code.' };
   }
   if (hasGitExecConfigText(text) || GIT_EXEC_ENV_RE.test(text)) {
-    return { reachesProduct: true, reason: 'Command sets git execution/hook config or environment override.' };
+    return { reachesProduct: true, reason: 'It sets something that makes Git start other programs.' };
   }
   if (hasSshExecOptText(text) || hasSshConfigFileText(text)) {
-    return { reachesProduct: true, reason: 'Command uses ssh exec/config option or targets loopback host.' };
+    return { reachesProduct: true, reason: 'It has "ssh" start other programs or read other settings.' };
   }
   if (hasDockerHomeMountText(text)) {
-    return { reachesProduct: true, reason: 'Container command mounts host home or GoodVibes directory.' };
+    return { reachesProduct: true, reason: 'It gives a container your home folder or GoodVibes\' own folder.' };
   }
   return null;
 }
@@ -936,8 +954,8 @@ export function checkContainerBindMounts(
   cmdBase: string,
   homeDir: string,
   gvHomes: readonly string[],
-  tokenBuiltFlags?: readonly boolean[],
-  runtimeName?: string,
+  tokenBuiltFlags: readonly boolean[] | undefined,
+  runtimeName: string,
   assignedValues?: ReadonlyMap<string, readonly string[]>,
   tokenGlobFlags?: readonly GlobHint[],
 ): ProductReachResult | null {
@@ -972,7 +990,7 @@ export function checkContainerBindMounts(
     if (composeInfo.dynamicToken !== undefined) {
       return {
         reachesProduct: true,
-        reason: `Container compose command "${runtimeName}" uses dynamic, unrecognized, or restricted option/subcommand "${composeInfo.dynamicToken}".`,
+        reason: cantTell(composeInfo.dynamicToken, runtimeName),
       };
     }
     const isSafeComposeBin =
@@ -981,7 +999,7 @@ export function checkContainerBindMounts(
     if (!isSafeComposeBin) {
       return {
         reachesProduct: true,
-        reason: `Container compose command "${runtimeName}" can mount host directories or GoodVibes state via compose file.`,
+        reason: givesContainerFromFile(runtimeName),
       };
     }
   }
@@ -998,7 +1016,7 @@ export function checkContainerBindMounts(
   if (resolvedSub.dynamicToken !== undefined) {
     return {
       reachesProduct: true,
-      reason: `Container command uses dynamic, unrecognized, or globbed option/subcommand "${resolvedSub.dynamicToken}".`,
+      reason: cantTell(resolvedSub.dynamicToken, runtimeName),
     };
   }
   const { sub, effectiveSub, subArgsStart, isBake, isBuild, isStackDeploy, isKubePlay } = resolvedSub;
@@ -1016,7 +1034,7 @@ export function checkContainerBindMounts(
     if (!isReadOnlyHelp) {
       return {
         reachesProduct: true,
-        reason: 'Container "buildx bake" can mount arbitrary host contexts or secrets via bake definition files.',
+        reason: givesContainerFromFile(`${runtimeName} buildx bake`),
       };
     }
   }
@@ -1034,7 +1052,7 @@ export function checkContainerBindMounts(
     if (!isReadOnlyHelp) {
       return {
         reachesProduct: true,
-        reason: 'Container "stack deploy" can mount host directories or GoodVibes state via compose/stack file.',
+        reason: givesContainerFromFile(`${runtimeName} stack deploy`),
       };
     }
   }
@@ -1052,7 +1070,7 @@ export function checkContainerBindMounts(
     if (!isReadOnlyHelp) {
       return {
         reachesProduct: true,
-        reason: 'Container "play kube" can mount arbitrary host directories or GoodVibes state via Kubernetes YAML.',
+        reason: givesContainerFromFile(`${runtimeName} kube play`),
       };
     }
   }
@@ -1075,7 +1093,7 @@ export function checkContainerBindMounts(
       if (tokenBuiltFlags?.[vi] || canDynamicWordBeFlag(tok, false, tokenGlobFlags?.[vi])) {
         return {
           reachesProduct: true,
-          reason: `Container "volume create" uses dynamic or globbed option/argument "${tok}".`,
+          reason: onlyWhenRun(tok, `${runtimeName} volume create`),
         };
       }
       let optVal: string | undefined;
@@ -1101,7 +1119,7 @@ export function checkContainerBindMounts(
         if (optBuilt || /[$`]/.test(optVal)) {
           return {
             reachesProduct: true,
-            reason: `Container "volume create" uses dynamic driver option "${optVal}".`,
+            reason: onlyWhenRun(optVal, `${runtimeName} volume create`),
           };
         }
         const eq = optVal.indexOf('=');
@@ -1110,13 +1128,13 @@ export function checkContainerBindMounts(
         if (optKey === 'o' && /(?:^|,)r?bind(?:,|$)/i.test(optArg)) {
           return {
             reachesProduct: true,
-            reason: `Container "volume create" creates a host bind-mount volume (${optVal}).`,
+            reason: givesContainerFolder(optVal),
           };
         }
         if (optKey === 'device' && (!optArg || checkContainerHostSource(optArg, optBuilt))) {
           return {
             reachesProduct: true,
-            reason: `Container "volume create" exposes host path "${optArg}" via bind volume.`,
+            reason: givesContainerFolder(optArg || optVal),
           };
         }
       }
@@ -1133,7 +1151,7 @@ export function checkContainerBindMounts(
     if (composeInfo.dynamicToken !== undefined) {
       return {
         reachesProduct: true,
-        reason: `Container compose command uses dynamic, unrecognized, or restricted option/subcommand "${composeInfo.dynamicToken}".`,
+        reason: cantTell(composeInfo.dynamicToken, `${runtimeName} compose`),
       };
     }
     const isSafeCompose =
@@ -1142,7 +1160,7 @@ export function checkContainerBindMounts(
     if (!isSafeCompose) {
       return {
         reachesProduct: true,
-        reason: 'Container compose command can mount host directories or GoodVibes state via compose file.',
+        reason: givesContainerFromFile(`${runtimeName} compose`),
       };
     }
   }
@@ -1157,21 +1175,21 @@ export function checkContainerBindMounts(
     if (buildHostInfo.dynamicToken !== undefined) {
       return {
         reachesProduct: true,
-        reason: `Container "build" uses dynamic or globbed option/output "${buildHostInfo.dynamicToken}".`,
+        reason: onlyWhenRun(buildHostInfo.dynamicToken, `${runtimeName} build`),
       };
     }
     for (const bp of buildHostInfo.paths) {
       if (bp.built || checkContainerHostSource(bp.value, bp.built)) {
         return {
           reachesProduct: true,
-          reason: `Container build ${bp.kind} path "${bp.value}" exposes GoodVibes state directory.`,
+          reason: bp.built ? onlyWhenRun(bp.value, `${runtimeName} build`) : leadsHome(bp.value, `${runtimeName} build`),
         };
       }
     }
     if (buildHostInfo.opaque) {
       return {
         reachesProduct: true,
-        reason: 'Container "build" uses dynamic or uninspectable output/cache host path.',
+        reason: writesUnknown(`${runtimeName} build`),
       };
     }
     let afterDash = false;
@@ -1191,7 +1209,7 @@ export function checkContainerBindMounts(
       if (!afterDash && canDynamicWordBeFlag(tok, false, tokenGlobFlags?.[bi])) {
         return {
           reachesProduct: true,
-          reason: `Container "build" uses globbed option "${tok}".`,
+          reason: onlyWhenRun(tok, `${runtimeName} build`),
         };
       }
       if (!afterDash && tok.startsWith('-')) {
@@ -1201,7 +1219,7 @@ export function checkContainerBindMounts(
           const eq = bcVal.indexOf('=');
           const hostSrc = eq >= 0 ? bcVal.slice(eq + 1) : bcVal;
           if (checkContainerHostSource(hostSrc, tokenBuiltFlags?.[bi])) {
-            return { reachesProduct: true, reason: `Container build context "${bcVal}" exposes GoodVibes state directory.` };
+            return { reachesProduct: true, reason: leadsHome(hostSrc, `${runtimeName} build`) };
           }
           continue;
         }
@@ -1210,7 +1228,7 @@ export function checkContainerBindMounts(
           const eq = bcVal.indexOf('=');
           const hostSrc = eq >= 0 ? bcVal.slice(eq + 1) : bcVal;
           if (checkContainerHostSource(hostSrc, built)) {
-            return { reachesProduct: true, reason: `Container build context "${bcVal}" exposes GoodVibes state directory.` };
+            return { reachesProduct: true, reason: leadsHome(hostSrc, `${runtimeName} build`) };
           }
           continue;
         }
@@ -1218,14 +1236,14 @@ export function checkContainerBindMounts(
           bi += 1;
           const df = stripOuterRawQuotes(containerTokens[bi]!);
           if (df !== '-' && shellPathCandidateReachesHomes(df, cmdBase, gvHomes, homeDir, false, tokenBuiltFlags?.[bi])) {
-            return { reachesProduct: true, reason: `Container Dockerfile "${df}" reaches GoodVibes state directory.` };
+            return { reachesProduct: true, reason: leadsHome(df, `${runtimeName} build`) };
           }
           continue;
         }
         if (tok.startsWith('--file=')) {
           const df = tok.slice('--file='.length);
           if (df !== '-' && shellPathCandidateReachesHomes(df, cmdBase, gvHomes, homeDir, false, built)) {
-            return { reachesProduct: true, reason: `Container Dockerfile "${df}" reaches GoodVibes state directory.` };
+            return { reachesProduct: true, reason: leadsHome(df, `${runtimeName} build`) };
           }
           continue;
         }
@@ -1234,7 +1252,7 @@ export function checkContainerBindMounts(
           const secVal = stripOuterRawQuotes(containerTokens[bi]!);
           const srcMatch = /(?:^|,)(?:src|source)=([^,]+)/i.exec(secVal);
           if (srcMatch?.[1] && checkContainerHostSource(srcMatch[1], tokenBuiltFlags?.[bi])) {
-            return { reachesProduct: true, reason: `Container build secret "${secVal}" exposes GoodVibes state directory.` };
+            return { reachesProduct: true, reason: leadsHome(srcMatch[1], `${runtimeName} build`) };
           }
           continue;
         }
@@ -1242,7 +1260,7 @@ export function checkContainerBindMounts(
           const secVal = tok.slice('--secret='.length);
           const srcMatch = /(?:^|,)(?:src|source)=([^,]+)/i.exec(secVal);
           if (srcMatch?.[1] && checkContainerHostSource(srcMatch[1], built)) {
-            return { reachesProduct: true, reason: `Container build secret "${secVal}" exposes GoodVibes state directory.` };
+            return { reachesProduct: true, reason: leadsHome(srcMatch[1], `${runtimeName} build`) };
           }
           continue;
         }
@@ -1262,7 +1280,7 @@ export function checkContainerBindMounts(
       }
       if (tok !== '-' && !/^[a-z][a-z0-9+.-]*:\/\//i.test(tok)) {
         if (shellPathCandidateReachesHomes(tok, cmdBase, gvHomes, homeDir, true, built)) {
-          return { reachesProduct: true, reason: `Container build context "${tok}" exposes GoodVibes state directory.` };
+          return { reachesProduct: true, reason: leadsHome(tok, `${runtimeName} build`) };
         }
       }
     }
@@ -1277,7 +1295,7 @@ export function checkContainerBindMounts(
       if (!afterDash && canDynamicWordBeFlag(tok, false, tokenGlobFlags?.[ci2])) {
         return {
           reachesProduct: true,
-          reason: `Container "cp" uses globbed option "${tok}".`,
+          reason: onlyWhenRun(tok, `${runtimeName} cp`),
         };
       }
       if (!afterDash && tok.startsWith('-') && tok !== '-') continue;
@@ -1293,7 +1311,7 @@ export function checkContainerBindMounts(
         && (slashIdx < 0 || colonIdx < slashIdx);
       if (!isContainerSpec) {
         if (shellPathCandidateReachesHomes(tok, cmdBase, gvHomes, homeDir, true, built)) {
-          return { reachesProduct: true, reason: `Container cp host path "${tok}" reaches GoodVibes state directory.` };
+          return { reachesProduct: true, reason: leadsHome(tok, `${runtimeName} cp`) };
         }
       }
     }
@@ -1340,7 +1358,7 @@ export function checkContainerBindMounts(
     if (tokenBuiltFlags?.[ci] || canDynamicWordBeFlag(ct, false, tokenGlobFlags?.[ci])) {
       return {
         reachesProduct: true,
-        reason: `Container command uses dynamic or globbed option/operand "${ct}".`,
+        reason: onlyWhenRun(ct, runtimeName),
       };
     }
     if (ct === '--privileged' || ct.startsWith('--privileged=')) {
@@ -1348,7 +1366,7 @@ export function checkContainerBindMounts(
       if (pVal !== 'false' && pVal !== '0') {
         return {
           reachesProduct: true,
-          reason: 'Container runs with --privileged, exposing the host filesystem and GoodVibes state.',
+          reason: opensContainer('--privileged'),
         };
       }
       continue;
@@ -1368,7 +1386,7 @@ export function checkContainerBindMounts(
       if (nsBuilt || nsVal === 'host' || /[$`]/.test(nsVal)) {
         return {
           reachesProduct: true,
-          reason: `Container shares host namespace (${ct}${hasEq ? '' : ` ${nsVal}`}), exposing host processes and filesystem.`,
+          reason: opensContainer(hasEq ? ct : `${ct} ${nsVal}`),
         };
       }
       continue;
@@ -1376,7 +1394,7 @@ export function checkContainerBindMounts(
     if (ct === '--device' || ct.startsWith('--device=')) {
       return {
         reachesProduct: true,
-        reason: `Container passes host device (${ct}), exposing raw host storage or kernel interfaces.`,
+        reason: opensContainer(ct),
       };
     }
     if (ct === '--cap-add' || ct.startsWith('--cap-add=')) {
@@ -1390,7 +1408,7 @@ export function checkContainerBindMounts(
       if (capBuilt || /[$`]/.test(rawCap) || DANGEROUS_CONTAINER_CAPS.has(normCap)) {
         return {
           reachesProduct: true,
-          reason: `Container requests privileged host capability (${rawCap || ct}).`,
+          reason: opensContainer(hasEq || !rawCap ? ct : `${ct} ${rawCap}`),
         };
       }
       continue;
@@ -1475,7 +1493,7 @@ export function checkContainerBindMounts(
       ) {
         return {
           reachesProduct: true,
-          reason: `Container rootfs "${rootfsSpec}" exposes GoodVibes state directory.`,
+          reason: trimmedRootfs ? leadsHome(hostPart, runtimeName) : hasNothing('--rootfs', runtimeName),
         };
       }
     }
@@ -1483,7 +1501,7 @@ export function checkContainerBindMounts(
       if (!chrootDirSpec.trim() || checkContainerHostSource(chrootDirSpec.trim(), specBuilt)) {
         return {
           reachesProduct: true,
-          reason: `Container chrootdirs "${chrootDirSpec}" exposes GoodVibes state directory.`,
+          reason: chrootDirSpec.trim() ? leadsHome(chrootDirSpec.trim(), runtimeName) : hasNothing('--chrootdirs', runtimeName),
         };
       }
     }
@@ -1491,17 +1509,17 @@ export function checkContainerBindMounts(
       const colon = volumeSpec.indexOf(':');
       const hostPart = colon >= 0 ? volumeSpec.slice(0, colon) : volumeSpec;
       if (checkContainerHostSource(hostPart, specBuilt)) {
-        return { reachesProduct: true, reason: `Container volume mount "${volumeSpec}" exposes GoodVibes state directory.` };
+        return { reachesProduct: true, reason: leadsHome(hostPart, runtimeName) };
       }
     }
     if (mountSpec) {
       const fields = parseContainerMountFields(mountSpec);
       if (fields === null) {
-        return { reachesProduct: true, reason: `Container bind mount "${mountSpec}" has unclosed CSV quotes.` };
+        return { reachesProduct: true, reason: `"${mountSpec}" in "${runtimeName}" has a quotation mark that isn't closed.` };
       }
       for (const part of fields) {
         if (specBuilt !== false && /[$`]/.test(part)) {
-          return { reachesProduct: true, reason: `Container bind mount "${mountSpec}" uses dynamic mount specification.` };
+          return { reachesProduct: true, reason: onlyWhenRun(part, runtimeName) };
         }
         const eq = part.indexOf('=');
         if (eq <= 0) {
@@ -1511,12 +1529,12 @@ export function checkContainerBindMounts(
         if (k === 'src' || k === 'source') {
           const v = part.slice(eq + 1);
           if (checkContainerHostSource(v, specBuilt)) {
-            return { reachesProduct: true, reason: `Container bind mount "${mountSpec}" exposes GoodVibes state directory.` };
+            return { reachesProduct: true, reason: leadsHome(v, runtimeName) };
           }
         } else if (k === 'volume-opt' || k === 'opt') {
           const optVal = part.slice(eq + 1).trim();
           if (specBuilt !== false && /[$`]/.test(optVal)) {
-            return { reachesProduct: true, reason: `Container mount "${mountSpec}" uses dynamic volume option "${optVal}".` };
+            return { reachesProduct: true, reason: onlyWhenRun(optVal, runtimeName) };
           }
           const optEq = optVal.indexOf('=');
           const optKey = (optEq >= 0 ? optVal.slice(0, optEq) : optVal).trim().toLowerCase();
@@ -1524,13 +1542,13 @@ export function checkContainerBindMounts(
           if (optKey === 'o' && /(?:^|,)r?bind(?:,|$)/i.test(optArg)) {
             return {
               reachesProduct: true,
-              reason: `Container mount "${mountSpec}" creates a host bind-mount volume (${optVal}).`,
+              reason: givesContainerFolder(optVal),
             };
           }
           if (optKey === 'device' && (!optArg || checkContainerHostSource(optArg, specBuilt))) {
             return {
               reachesProduct: true,
-              reason: `Container mount "${mountSpec}" exposes host path "${optArg}" via volume option.`,
+              reason: givesContainerFolder(optArg || optVal),
             };
           }
         }
@@ -1623,7 +1641,7 @@ export function checkRecursiveImplicitCwd(
   }
 
   if (!hasExplicitPathArg) {
-    return { reachesProduct: true, reason: `Recursive command "${recCmd}" in "${cmdBase}" covers GoodVibes state directory.` };
+    return { reachesProduct: true, reason: `"${recCmd}" goes through all folders in "${cmdBase}", and GoodVibes' own is one of them.` };
   }
   return null;
 }
@@ -1728,7 +1746,7 @@ export function checkRemoteShellArgs(
       break;
     }
     if (argBuiltFlags?.[at] || canDynamicWordBeFlag(word, false, argGlobFlags?.[at])) {
-      return { reachesProduct: true, reason: `Remote shell "${name}" uses dynamic option or host "${word}".` };
+      return { reachesProduct: true, reason: onlyWhenRun(word, name) };
     }
     if (!word.startsWith('-') || word === '-') {
       firstPosIdx = at;
@@ -1747,14 +1765,14 @@ export function checkRemoteShellArgs(
         if (eq < 0) {
           at += 1;
           if (argBuiltFlags?.[at]) {
-            return { reachesProduct: true, reason: `Remote shell "mosh" uses dynamic value for "${word}".` };
+            return { reachesProduct: true, reason: valueOnlyWhenRun(word, name) };
           }
         }
         continue;
       }
       return {
         reachesProduct: true,
-        reason: `Remote shell "mosh" uses executable override or unrecognized option (${word}).`,
+        reason: cantTell(word, name),
       };
     }
     if (word.startsWith('--')) {
@@ -1763,36 +1781,36 @@ export function checkRemoteShellArgs(
     for (let i = 1; i < word.length; i += 1) {
       const flag = word[i]!;
       if (flag === 'F' || flag === 'J') {
-        return { reachesProduct: true, reason: `Remote shell "${name}" uses -${flag} config/jump option.` };
+        return { reachesProduct: true, reason: flag === 'F' ? usesMore('-F', name) : `"-J" in "${name}" goes through another computer, and that can't be checked.` };
       }
       if ((name === 'ssh' || name === 'slogin' || name === 'autossh') && flag === 'I') {
-        return { reachesProduct: true, reason: `Remote shell "${name}" uses -I PKCS#11 provider option.` };
+        return { reachesProduct: true, reason: runsUncheckedCode('-I', name) };
       }
       if ((name === 'scp' || name === 'sftp') && (flag === 'S' || flag === 'D')) {
-        return { reachesProduct: true, reason: `Remote file transfer "${name}" uses -${flag} executable override option.` };
+        return { reachesProduct: true, reason: runsOther(`-${flag}`, name) };
       }
       if (name === 'sftp' && flag === 'b') {
-        return { reachesProduct: true, reason: `Remote file transfer "sftp" uses -b batch file option.` };
+        return { reachesProduct: true, reason: runsFromElsewhere(name, '-b') };
       }
       if (flag === 'o') {
         const hasAttached = i < word.length - 1;
         const optVal = hasAttached ? word.slice(i + 1) : (args[++at] ?? '');
         const optValBuilt = hasAttached ? argBuiltFlags?.[at] : argBuiltFlags?.[at];
         if (optValBuilt || /[$`]/.test(optVal)) {
-          return { reachesProduct: true, reason: `Remote shell "${name}" uses dynamic -o option "${optVal}".` };
+          return { reachesProduct: true, reason: onlyWhenRun(optVal, name) };
         }
         if (SSH_EXEC_OPT_VAL_RE.test(optVal)) {
-          return { reachesProduct: true, reason: `Remote shell "${name}" uses exec option "${optVal}".` };
+          return { reachesProduct: true, reason: usesMore(optVal, name) };
         }
         const kv = /^\s*([A-Za-z0-9]+)\s*(?:=|\s+)\s*(.+)$/.exec(optVal);
         if (kv !== null) {
           const optKey = kv[1]!.toLowerCase();
           const optArg = stripMatchingQuotes(kv[2]!);
           if (optKey === 'hostname' && hostIsThisMachine(optArg, localHostNames)) {
-            return { reachesProduct: true, reason: `Remote shell "${name}" targets local host via HostName.` };
+            return { reachesProduct: true, reason: reachesThisComputer(optVal, name) };
           }
           if (optKey === 'proxyjump' && optArg.split(',').some((hop) => hostIsThisMachine(hop.trim(), localHostNames))) {
-            return { reachesProduct: true, reason: `Remote shell "${name}" jumps through local host.` };
+            return { reachesProduct: true, reason: reachesThisComputer(optVal, name) };
           }
         }
         break;
@@ -1813,11 +1831,11 @@ export function checkRemoteShellArgs(
     for (let j = firstPosIdx; j < args.length; j += 1) {
       const operand = args[j]!;
       if (argBuiltFlags?.[j]) {
-        return { reachesProduct: true, reason: `Remote file transfer "scp" uses dynamic operand "${operand}".` };
+        return { reachesProduct: true, reason: onlyWhenRun(operand, name) };
       }
       const remoteHost = extractScpRemoteHost(operand);
       if (remoteHost !== null && hostIsThisMachine(remoteHost, localHostNames)) {
-        return { reachesProduct: true, reason: `Remote file transfer "scp" connects to this machine ("${operand}").` };
+        return { reachesProduct: true, reason: reachesThisComputer(operand, name) };
       }
     }
     return null;
@@ -1825,11 +1843,11 @@ export function checkRemoteShellArgs(
   const host = args[firstPosIdx];
   if (host !== undefined) {
     if (argBuiltFlags?.[firstPosIdx]) {
-      return { reachesProduct: true, reason: `Remote shell "${name}" targets dynamic host "${host}".` };
+      return { reachesProduct: true, reason: onlyWhenRun(host, name) };
     }
     const candidateHost = name === 'sftp' ? (extractScpRemoteHost(host) ?? host) : host;
     if (hostIsThisMachine(candidateHost, localHostNames)) {
-      return { reachesProduct: true, reason: `Remote shell "${name}" connects to this machine ("${host}").` };
+      return { reachesProduct: true, reason: reachesThisComputer(host, name) };
     }
   }
   return null;
@@ -1870,7 +1888,7 @@ export function checkRsyncArgs(
     }
     prevFlagCouldTakeValue = false;
     if (!afterDoubleDash && (argBuiltFlags?.[i] || canDynamicWordBeFlag(word, false, argGlobFlags?.[i]))) {
-      return { reachesProduct: true, reason: `Command "rsync" uses dynamic option or operand "${word}".` };
+      return { reachesProduct: true, reason: onlyWhenRun(word, 'rsync') };
     }
     if (!afterDoubleDash && word.startsWith('-') && word !== '-') {
       if (
@@ -1880,10 +1898,10 @@ export function checkRsyncArgs(
         || word === '--rsync-path'
         || word.startsWith('--rsync-path=')
       ) {
-        return { reachesProduct: true, reason: `Command "rsync" uses arbitrary remote shell/program option (${word}).` };
+        return { reachesProduct: true, reason: runsOther(word, 'rsync') };
       }
       if (word === '--files-from' || word.startsWith('--files-from=')) {
-        return { reachesProduct: true, reason: `Command "rsync" reads target paths dynamically via ${word}.` };
+        return { reachesProduct: true, reason: worksFromElsewhere(word, 'rsync') };
       }
       if (word.startsWith('--')) {
         if (!word.includes('=')) {
@@ -1898,7 +1916,7 @@ export function checkRsyncArgs(
       if (word.length > 2) {
         const eMatch = matchShortValueFlag(word, args[i + 1], 'e', RSYNC_OTHER_SHORT_VALUE_FLAGS);
         if (eMatch) {
-          return { reachesProduct: true, reason: `Command "rsync" uses -e remote shell option (${word}).` };
+          return { reachesProduct: true, reason: runsOther(word, 'rsync') };
         }
       }
       if (word.length >= 2) {
@@ -1920,7 +1938,7 @@ export function checkRsyncArgs(
     }
     const remoteHost = extractRsyncRemoteHost(word);
     if (remoteHost !== null && hostIsThisMachine(remoteHost, localHostNames)) {
-      return { reachesProduct: true, reason: `Command "rsync" connects to this machine ("${word}").` };
+      return { reachesProduct: true, reason: reachesThisComputer(word, 'rsync') };
     }
   }
   return null;
@@ -1990,20 +2008,20 @@ export function checkTarArgs(
     if (argBuiltFlags?.[i] || canDynamicWordBeFlag(word, false, argGlobFlags?.[i])) {
       return {
         reachesProduct: true,
-        reason: `Command "tar" uses dynamic option or operand "${word}".`,
+        reason: onlyWhenRun(word, 'tar'),
       };
     }
     if (i === 0 && !word.startsWith('-') && /^[A-Za-z0-9]+$/.test(word)) {
       if (/[IF]/.test(word)) {
         return {
           reachesProduct: true,
-          reason: `Command "tar" executes arbitrary program via old-style option bundle (${word}).`,
+          reason: runsOther(word, 'tar'),
         };
       }
       if (word.includes('T')) {
         return {
           reachesProduct: true,
-          reason: `Command "tar" reads target paths dynamically via old-style option bundle (${word}).`,
+          reason: worksFromElsewhere(word, 'tar'),
         };
       }
       let cursor = 1;
@@ -2040,13 +2058,13 @@ export function checkTarArgs(
       continue;
     }
     if (word === '--files-from' || word.startsWith('--files-from=')) {
-      return { reachesProduct: true, reason: `Command "tar" reads target file paths dynamically via ${word}.` };
+      return { reachesProduct: true, reason: worksFromElsewhere(word, 'tar') };
     }
     if (word === '--to-command' || word.startsWith('--to-command=')) {
-      return { reachesProduct: true, reason: `Command "tar" executes arbitrary command via ${word}.` };
+      return { reachesProduct: true, reason: runsOther(word, 'tar') };
     }
     if (word === '--use-compress-program' || word.startsWith('--use-compress-program=')) {
-      return { reachesProduct: true, reason: `Command "tar" executes arbitrary compress program via ${word}.` };
+      return { reachesProduct: true, reason: runsOther(word, 'tar') };
     }
     if (
       word === '--rsh-command' || word.startsWith('--rsh-command=')
@@ -2054,19 +2072,19 @@ export function checkTarArgs(
       || word === '--info-script' || word.startsWith('--info-script=')
       || word === '--new-volume-script' || word.startsWith('--new-volume-script=')
     ) {
-      return { reachesProduct: true, reason: `Command "tar" executes arbitrary program via ${word}.` };
+      return { reachesProduct: true, reason: runsOther(word, 'tar') };
     }
     if (word.startsWith('--checkpoint-action=')) {
       const val = word.slice('--checkpoint-action='.length);
       if (/^exec=/i.test(val) || /[$`]/.test(val)) {
-        return { reachesProduct: true, reason: `Command "tar" executes arbitrary command via ${word}.` };
+        return { reachesProduct: true, reason: runsOther(word, 'tar') };
       }
       continue;
     }
     if (word === '--checkpoint-action') {
       const next = args[i + 1];
       if (next === undefined || /^exec=/i.test(next) || /[$`]/.test(next)) {
-        return { reachesProduct: true, reason: `Command "tar" executes arbitrary command via --checkpoint-action.` };
+        return { reachesProduct: true, reason: runsOther('--checkpoint-action', 'tar') };
       }
       i += 1;
       continue;
@@ -2078,7 +2096,7 @@ export function checkTarArgs(
         if (TAR_SAFE_VALUE_LONG_FLAGS.has(flagName) || TAR_SAFE_OPTIONAL_LONG_FLAGS.has(flagName)) {
           continue;
         }
-        return { reachesProduct: true, reason: `Command "tar" uses unrecognized or abbreviated long option "${word}".` };
+        return { reachesProduct: true, reason: cantTell(word, 'tar') };
       }
       if (TAR_SAFE_VALUE_LONG_FLAGS.has(word)) {
         if (i + 1 < args.length) i += 1;
@@ -2087,19 +2105,19 @@ export function checkTarArgs(
       if (TAR_SAFE_BOOL_LONG_FLAGS.has(word) || TAR_SAFE_OPTIONAL_LONG_FLAGS.has(word)) {
         continue;
       }
-      return { reachesProduct: true, reason: `Command "tar" uses unrecognized or abbreviated long option "${word}".` };
+      return { reachesProduct: true, reason: cantTell(word, 'tar') };
     }
     if (word === '-I' || word === '-F') {
-      return { reachesProduct: true, reason: `Command "tar" executes arbitrary program via ${word}.` };
+      return { reachesProduct: true, reason: runsOther(word, 'tar') };
     }
     if (!word.startsWith('--') && word.length >= 2) {
       const iMatch = matchShortValueFlag(word, args[i + 1], 'I', TAR_OTHER_SHORT_VALUE_FLAGS);
       if (iMatch) {
-        return { reachesProduct: true, reason: `Command "tar" executes arbitrary compress program via ${word}.` };
+        return { reachesProduct: true, reason: runsOther(word, 'tar') };
       }
       const fScriptMatch = matchShortValueFlag(word, args[i + 1], 'F', TAR_OTHER_SHORT_VALUE_FLAGS);
       if (fScriptMatch) {
-        return { reachesProduct: true, reason: `Command "tar" executes arbitrary script via ${word}.` };
+        return { reachesProduct: true, reason: runsOther(word, 'tar') };
       }
       // Walk short cluster character-by-character so ALL value-taking short options (`-f`, `-V`, `-C`,
       // `-b`, `-T`, `-X`, `-L`, `-K`, `-N`, `-H`, `-g`) consume their separate value token (preventing
@@ -2107,7 +2125,7 @@ export function checkTarArgs(
       for (let pos = 1; pos < word.length; pos += 1) {
         const ch = word[pos]!;
         if (ch === 'T') {
-          return { reachesProduct: true, reason: `Command "tar" reads target file paths dynamically via ${word}.` };
+          return { reachesProduct: true, reason: worksFromElsewhere(word, 'tar') };
         }
         if (ch === 'f') {
           const attached = word.slice(pos + 1);
@@ -2137,7 +2155,7 @@ export function checkTarArgs(
       if (remoteHost !== null && hostIsThisMachine(remoteHost, localHostNames)) {
         return {
           reachesProduct: true,
-          reason: `Command "tar" connects to remote archive on this machine ("${archive}").`,
+          reason: reachesThisComputer(archive, 'tar'),
         };
       }
     }
@@ -2171,7 +2189,7 @@ export function checkSocatArgs(
     if (w.built || canDynamicWordBeFlag(w.value, false, w.hasUnquotedGlob ? w.raw : false)) {
       return {
         reachesProduct: true,
-        reason: `Command "socat" uses dynamic or globbed option "${w.value}".`,
+        reason: onlyWhenRun(w.value, 'socat'),
       };
     }
   }
@@ -2179,7 +2197,7 @@ export function checkSocatArgs(
     if (shellPathCandidateReachesHomes(wf.path, cmdBase, gvHomes, homeDir, false, wf.source.built, assignedValues, true)) {
       return {
         reachesProduct: true,
-        reason: `Command "socat" log/lock/dump file "${wf.path}" reaches GoodVibes state directory.`,
+        reason: leadsHome(wf.path, 'socat'),
       };
     }
   }
@@ -2190,7 +2208,7 @@ export function checkSocatArgs(
     ) {
       return {
         reachesProduct: true,
-        reason: `Command "socat" uses globbed address or option "${addrWord.value}".`,
+        reason: onlyWhenRun(addrWord.value, 'socat'),
       };
     }
     for (const seg of splitSocatDualAddresses(addrWord.value)) {
@@ -2200,7 +2218,7 @@ export function checkSocatArgs(
         if (bare && bare !== '-' && shellPathCandidateReachesHomes(bare, cmdBase, gvHomes, homeDir, false, addrWord.built, assignedValues, true)) {
           return {
             reachesProduct: true,
-            reason: `Command "socat" address "${bare}" reaches GoodVibes state directory.`,
+            reason: leadsHome(bare, 'socat'),
           };
         }
         continue;
@@ -2211,7 +2229,7 @@ export function checkSocatArgs(
         if (target && shellPathCandidateReachesHomes(target, cmdBase, gvHomes, homeDir, false, addrWord.built, assignedValues, true)) {
           return {
             reachesProduct: true,
-            reason: `Command "socat" ${parsed.keyword} target "${target}" reaches GoodVibes state directory.`,
+            reason: leadsHome(target, 'socat'),
           };
         }
       }
@@ -2226,14 +2244,14 @@ export function checkSocatArgs(
             if (shellPathCandidateReachesHomes(val, cmdBase, gvHomes, homeDir, true, addrWord.built, assignedValues, true)) {
               return {
                 reachesProduct: true,
-                reason: `Command "socat" address option "${key}=${val}" reaches or encloses GoodVibes state directory.`,
+                reason: leadsHome(val, 'socat'),
               };
             }
           } else if (key === 'bind' || key === 'cafile' || key === 'cert' || key === 'key' || key === 'lockfile') {
             if (shellPathCandidateReachesHomes(val, cmdBase, gvHomes, homeDir, false, addrWord.built, assignedValues, true)) {
               return {
                 reachesProduct: true,
-                reason: `Command "socat" address option "${key}=${val}" reaches GoodVibes state directory.`,
+                reason: leadsHome(val, 'socat'),
               };
             }
           }
@@ -2260,7 +2278,7 @@ export function checkNcatArgs(name: string, words: readonly ShellWord[]): Produc
     if (canDynamicWordBeFlag(w.value, w.built, w.hasUnquotedGlob ? w.raw : false)) {
       return {
         reachesProduct: true,
-        reason: `Command "${name}" uses dynamic or globbed option "${w.value}".`,
+        reason: onlyWhenRun(w.value, name),
       };
     }
     if (!w.value.startsWith('-') || w.value === '-') continue;
@@ -2311,11 +2329,11 @@ export function checkGitExecArgs(
     return GIT_RUNNING_KEY_RE.test(key);
   };
   let effectiveGitCwd = cmdBase;
-  const checkGitDirAncestor = (rawDir: string | undefined, isBuilt: boolean | undefined, label: string): ProductReachResult | null => {
+  const checkGitDirAncestor = (rawDir: string | undefined, isBuilt: boolean | undefined): ProductReachResult | null => {
     if (!cmdBase || !gvHomes || homeDir === undefined) return null;
     if (rawDir === undefined || rawDir.trim() === '') return null;
     if (shellPathCandidateReachesHomes(rawDir, effectiveGitCwd ?? cmdBase, gvHomes, homeDir, true, isBuilt, assignedValues, true)) {
-      return { reachesProduct: true, reason: `Command git ${label} "${rawDir}" reaches or encloses GoodVibes state directory.` };
+      return { reachesProduct: true, reason: leadsHome(rawDir, 'git') };
     }
     return null;
   };
@@ -2337,7 +2355,7 @@ export function checkGitExecArgs(
     }
     prevGlobalFlagCouldTakeValue = false;
     if (argBuiltFlags?.[at] || canDynamicWordBeFlag(word, false, argGlobFlags?.[at])) {
-      return { reachesProduct: true, reason: `Command "git" uses dynamic option or subcommand "${word}".` };
+      return { reachesProduct: true, reason: onlyWhenRun(word, 'git') };
     }
     const isSeparateConfig = word === '-c' || word === '--config-env';
     const pair = isSeparateConfig
@@ -2350,13 +2368,13 @@ export function checkGitExecArgs(
     if (pair !== undefined || isSeparateConfig) {
       const pairBuilt = isSeparateConfig ? argBuiltFlags?.[at] : argBuiltFlags?.[at];
       if (gitConfigPairRuns(pair, pairBuilt)) {
-        return { reachesProduct: true, reason: `Command sets git execution/hook config "${pair ?? word}".` };
+        return { reachesProduct: true, reason: usesMore(pair ?? word, 'git') };
       }
       continue;
     }
     if (word === '--exec-path' || word.startsWith('--exec-path=')) {
       if (word !== '--exec-path' || args[at + 1] !== undefined) {
-        return { reachesProduct: true, reason: 'Command overrides git --exec-path.' };
+        return { reachesProduct: true, reason: usesMore('--exec-path', 'git') };
       }
       continue;
     }
@@ -2364,7 +2382,7 @@ export function checkGitExecArgs(
       const hasAttached = word.length > 2;
       const dirVal = hasAttached ? word.slice(2) : args[++at];
       const dirBuilt = argBuiltFlags?.[at];
-      const hit = checkGitDirAncestor(dirVal, dirBuilt, '-C');
+      const hit = checkGitDirAncestor(dirVal, dirBuilt);
       if (hit) return hit;
       if (dirVal && effectiveGitCwd && homeDir !== undefined && !dirBuilt) {
         const nextDir = normalizeCandidatePath(dirVal, effectiveGitCwd, homeDir);
@@ -2376,7 +2394,7 @@ export function checkGitExecArgs(
       const hasEq = word.includes('=');
       const dirVal = hasEq ? word.slice('--work-tree='.length) : args[++at];
       const dirBuilt = argBuiltFlags?.[at];
-      const hit = checkGitDirAncestor(dirVal, dirBuilt, '--work-tree');
+      const hit = checkGitDirAncestor(dirVal, dirBuilt);
       if (hit) return hit;
       continue;
     }
@@ -2384,7 +2402,7 @@ export function checkGitExecArgs(
       const hasEq = word.includes('=');
       const dirVal = hasEq ? word.slice('--git-dir='.length) : args[++at];
       const dirBuilt = argBuiltFlags?.[at];
-      const hit = checkGitDirAncestor(dirVal, dirBuilt, '--git-dir');
+      const hit = checkGitDirAncestor(dirVal, dirBuilt);
       if (hit) return hit;
       continue;
     }
@@ -2409,7 +2427,7 @@ export function checkGitExecArgs(
   const sub = args[at];
   if (sub === undefined) return null;
   if (argBuiltFlags?.[at]) {
-    return { reachesProduct: true, reason: `Command "git" uses dynamic subcommand "${sub}".` };
+    return { reachesProduct: true, reason: onlyWhenRun(sub, 'git') };
   }
   const subArgs = args.slice(at + 1);
   const subBuiltFlags = argBuiltFlags?.slice(at + 1);
@@ -2463,10 +2481,10 @@ export function checkGitExecArgs(
       }
       prevCfgFlagCouldTakeValue = false;
       if (subBuiltFlags?.[index] || canDynamicWordBeFlag(word, false, subGlobFlags?.[index])) {
-        return { reachesProduct: true, reason: `Command "git config" uses dynamic option or key "${word}".` };
+        return { reachesProduct: true, reason: onlyWhenRun(word, 'git config') };
       }
       if (word === '-e' || matchesBoolLongOpt(word, '--edit', 3) || hasShortBoolFlag(word, 'e', shortValueFlags)) {
-        return { reachesProduct: true, reason: 'Command opens interactive git config editor.' };
+        return { reachesProduct: true, reason: '"git config" opens an editor, and what is written there can\'t be checked.' };
       }
       if (matchesBoolLongOpt(word, '--rename-section', 5)) {
         renameSection = true;
@@ -2503,17 +2521,17 @@ export function checkGitExecArgs(
       plain.push(word);
     }
     if (plain[0] === 'edit') {
-      return { reachesProduct: true, reason: 'Command opens interactive git config editor.' };
+      return { reachesProduct: true, reason: '"git config" opens an editor, and what is written there can\'t be checked.' };
     }
     if (renameSection || plain[0] === 'rename-section') {
       const renameArgs = plain[0] === 'rename-section' ? plain.slice(1) : plain;
       const targetSection = renameArgs[1];
       if (targetSection === undefined || /[$`]/.test(targetSection)) {
-        return { reachesProduct: true, reason: 'Command renames a git config section dynamically.' };
+        return { reachesProduct: true, reason: targetSection === undefined ? hasNothing('rename-section', 'git config') : onlyWhenRun(targetSection, 'git config') };
       }
       const prefix = (targetSection.split('.')[0] ?? '').trim().toLowerCase();
       if (prefix === '' || GIT_RUNNING_SECTIONS.has(prefix)) {
-        return { reachesProduct: true, reason: `Command renames git execution/hook config section "${targetSection}".` };
+        return { reachesProduct: true, reason: usesMore(targetSection, 'git config') };
       }
       return null;
     }
@@ -2522,30 +2540,30 @@ export function checkGitExecArgs(
     if (!sets) return null;
     const key = (words[0] ?? '').trim().toLowerCase();
     if (key === '' || /[$`]/.test(key) || GIT_RUNNING_KEY_RE.test(key)) {
-      return { reachesProduct: true, reason: `Command configures git execution/hook key "${words[0] ?? ''}".` };
+      return { reachesProduct: true, reason: usesMore(words[0] ?? '', 'git config') };
     }
     return null;
   }
 
   if (sub === 'filter-branch') {
-    return { reachesProduct: true, reason: 'Command runs git filter-branch with arbitrary shell filters.' };
+    return { reachesProduct: true, reason: usesMore('filter-branch', 'git') };
   }
 
   if (sub === 'submodule') {
     for (let index = 0; index < subArgs.length; index += 1) {
       const word = subArgs[index]!;
       if (subBuiltFlags?.[index] || canDynamicWordBeFlag(word, false, subGlobFlags?.[index])) {
-        return { reachesProduct: true, reason: `Command "git submodule" uses dynamic subcommand or option "${word}".` };
+        return { reachesProduct: true, reason: onlyWhenRun(word, 'git submodule') };
       }
       if (word === '--') {
         if (subArgs[index + 1] === 'foreach' || subBuiltFlags?.[index + 1]) {
-          return { reachesProduct: true, reason: 'Command runs arbitrary shell via git submodule foreach.' };
+          return { reachesProduct: true, reason: usesMore('foreach', 'git submodule') };
         }
         return null;
       }
       if (word.startsWith('-')) continue;
       if (word === 'foreach') {
-        return { reachesProduct: true, reason: 'Command runs arbitrary shell via git submodule foreach.' };
+        return { reachesProduct: true, reason: usesMore('foreach', 'git submodule') };
       }
       return null;
     }
@@ -2556,7 +2574,7 @@ export function checkGitExecArgs(
     const actionIdx = subArgs.findIndex((word, idx) => subBuiltFlags?.[idx] || !word.startsWith('-'));
     const action = actionIdx >= 0 ? subArgs[actionIdx] : undefined;
     if (action === 'run' || (actionIdx >= 0 && subBuiltFlags?.[actionIdx])) {
-      return { reachesProduct: true, reason: 'Command runs arbitrary script via git bisect run.' };
+      return { reachesProduct: true, reason: usesMore('run', 'git bisect') };
     }
     return null;
   }
@@ -2567,7 +2585,7 @@ export function checkGitExecArgs(
     if (action === 'start' || action === 'register' || action === undefined || (actionIdx >= 0 && subBuiltFlags?.[actionIdx])) {
       return {
         reachesProduct: true,
-        reason: 'Command installs persistent background git maintenance scheduler (cron/systemd/LaunchAgent) outside the gate.',
+        reason: '"git maintenance" sets up something that runs by itself from then on.',
       };
     }
     return null;
@@ -2586,7 +2604,7 @@ export function checkGitExecArgs(
     if (pathTouchesOrContainsHome(effectiveGitCwd, gvHomes, true)) {
       return {
         reachesProduct: true,
-        reason: `Command "git grep" searches directory "${effectiveGitCwd}" enclosing GoodVibes state.`,
+        reason: leadsHome(effectiveGitCwd, 'git grep'),
       };
     }
     let afterDashGrep = false;
@@ -2598,14 +2616,14 @@ export function checkGitExecArgs(
         continue;
       }
       if (!afterDashGrep && gwBuilt) {
-        return { reachesProduct: true, reason: `Command "git grep" uses dynamic option or path "${gw}".` };
+        return { reachesProduct: true, reason: onlyWhenRun(gw, 'git grep') };
       }
       if (!afterDashGrep && gw.startsWith('-') && gw !== '-') continue;
       for (const cand of extractArgPathCandidates(gw)) {
         if (shellPathCandidateReachesHomes(cand, effectiveGitCwd, gvHomes, homeDir, true, gwBuilt, assignedValues, true)) {
           return {
             reachesProduct: true,
-            reason: `Command "git grep" path operand "${cand}" reaches or encloses GoodVibes state directory.`,
+            reason: leadsHome(cand, 'git grep'),
           };
         }
       }
@@ -2679,20 +2697,20 @@ export function checkGitExecArgs(
     }
     prevSubFlagCouldTakeValue = false;
     if (subBuiltFlags?.[index] || canDynamicWordBeFlag(word, false, subGlobFlags?.[index])) {
-      return { reachesProduct: true, reason: `Command "git ${sub}" uses dynamic option or argument "${word}".` };
+      return { reachesProduct: true, reason: onlyWhenRun(word, `git ${sub}`) };
     }
     if (
       matchesLongOpt(word, '--upload-pack', 4)
       || matchesLongOpt(word, '--receive-pack', 5)
     ) {
-      return { reachesProduct: true, reason: `Command overrides git executable via ${word}.` };
+      return { reachesProduct: true, reason: runsOther(word, `git ${sub}`) };
     }
     if (sub === 'grep') {
       if (matchesLongOpt(word, '--open-files-in-pager', 6)) {
-        return { reachesProduct: true, reason: `Command executes arbitrary pager via git grep ${word}.` };
+        return { reachesProduct: true, reason: runsOther(word, 'git grep') };
       }
       if (matchShortValueFlag(word, subArgs[index + 1], 'O', grepOtherForO) !== undefined) {
-        return { reachesProduct: true, reason: `Command executes arbitrary pager via git grep ${word}.` };
+        return { reachesProduct: true, reason: runsOther(word, 'git grep') };
       }
     }
     if (sub === 'send-email') {
@@ -2702,20 +2720,20 @@ export function checkGitExecArgs(
         || matchesLongOpt(word, '--cc-cmd', 5)
         || matchesLongOpt(word, '--header-cmd', 6)
       ) {
-        return { reachesProduct: true, reason: `Command executes arbitrary command via git send-email ${word}.` };
+        return { reachesProduct: true, reason: runsOther(word, 'git send-email') };
       }
       if (matchesLongOpt(word, '--smtp-server', 6)) {
         const eq = word.indexOf('=');
         if (eq > 0) {
           const val = word.slice(eq + 1);
           if (val === '' || val.startsWith('/') || /[$`]/.test(val)) {
-            return { reachesProduct: true, reason: `Command executes local program via git send-email ${word}.` };
+            return { reachesProduct: true, reason: runsOther(word, 'git send-email') };
           }
           continue;
         }
         const next = subArgs[index + 1];
         if (next === undefined || next.startsWith('/') || /[$`]/.test(next)) {
-          return { reachesProduct: true, reason: 'Command executes local program via git send-email --smtp-server.' };
+          return { reachesProduct: true, reason: runsOther(word, 'git send-email') };
         }
         index += 1;
         continue;
@@ -2727,59 +2745,59 @@ export function checkGitExecArgs(
         || (sub === 'web--browse' && matchesLongOpt(word, '--tool', 5))
         || (sub === 'instaweb' && matchesLongOpt(word, '--httpd', 5))
       ) {
-        return { reachesProduct: true, reason: `Command executes arbitrary program via git ${sub} ${word}.` };
+        return { reachesProduct: true, reason: runsOther(word, `git ${sub}`) };
       }
       if (matchShortValueFlag(word, subArgs[index + 1], 'b', instawebOtherForB) !== undefined) {
-        return { reachesProduct: true, reason: `Command executes arbitrary browser via git ${sub} -b.` };
+        return { reachesProduct: true, reason: runsOther(word, `git ${sub}`) };
       }
       if (sub === 'instaweb' && matchShortValueFlag(word, subArgs[index + 1], 'd', instawebOtherForD) !== undefined) {
-        return { reachesProduct: true, reason: `Command executes arbitrary httpd via git ${sub} -d.` };
+        return { reachesProduct: true, reason: runsOther(word, `git ${sub}`) };
       }
     }
     if (
       (sub === 'clone' || sub === 'init')
       && matchesLongOpt(word, '--template', 5)
     ) {
-      return { reachesProduct: true, reason: `Command overrides git template directory via ${word}.` };
+      return { reachesProduct: true, reason: usesMore(word, `git ${sub}`) };
     }
     if (
       (sub === 'push' || sub === 'send-pack' || sub === 'fetch-pack' || sub === 'archive' || sub === 'rebase')
       && matchesLongOpt(word, '--exec', 4)
     ) {
-      return { reachesProduct: true, reason: `Command executes arbitrary command via git ${sub} ${word}.` };
+      return { reachesProduct: true, reason: runsOther(word, `git ${sub}`) };
     }
     if (sub === 'difftool') {
       if (matchesLongOpt(word, '--extcmd', 5)) {
-        return { reachesProduct: true, reason: `Command executes arbitrary command via git difftool ${word}.` };
+        return { reachesProduct: true, reason: runsOther(word, 'git difftool') };
       }
       if (matchShortValueFlag(word, subArgs[index + 1], 'x', difftoolOtherForX) !== undefined) {
-        return { reachesProduct: true, reason: 'Command executes arbitrary command via git difftool -x.' };
+        return { reachesProduct: true, reason: runsOther(word, 'git difftool') };
       }
     }
     if (sub === 'rebase') {
       if (matchShortValueFlag(word, subArgs[index + 1], 'x', rebaseOtherForX) !== undefined) {
-        return { reachesProduct: true, reason: 'Command executes arbitrary command via git rebase -x.' };
+        return { reachesProduct: true, reason: runsOther(word, 'git rebase') };
       }
     }
     if (sub === 'ls-remote') {
       if (matchShortValueFlag(word, subArgs[index + 1], 'u', lsRemoteOtherForU) !== undefined) {
-        return { reachesProduct: true, reason: 'Command overrides git upload-pack via git ls-remote -u.' };
+        return { reachesProduct: true, reason: runsOther(word, 'git ls-remote') };
       }
     }
     if (sub === 'clone') {
       if (matchShortValueFlag(word, subArgs[index + 1], 'u', cloneOtherForU) !== undefined) {
-        return { reachesProduct: true, reason: 'Command overrides git upload-pack via git clone -u.' };
+        return { reachesProduct: true, reason: runsOther(word, 'git clone') };
       }
       if (word === '-c' || matchesLongOpt(word, '--config', 5)) {
         const eq = word.indexOf('=');
         if (eq > 0) {
           if (gitConfigPairRuns(word.slice(eq + 1))) {
-            return { reachesProduct: true, reason: `Command sets git clone execution/hook config "${word}".` };
+            return { reachesProduct: true, reason: usesMore(word, 'git clone') };
           }
           continue;
         }
         if (gitConfigPairRuns(subArgs[index + 1])) {
-          return { reachesProduct: true, reason: `Command sets git clone execution/hook config "${subArgs[index + 1] ?? ''}".` };
+          return { reachesProduct: true, reason: usesMore(subArgs[index + 1] ?? word, 'git clone') };
         }
         index += 1;
         continue;
@@ -2787,7 +2805,7 @@ export function checkGitExecArgs(
       const shortC = matchShortValueFlag(word, subArgs[index + 1], 'c', cloneOtherForC);
       if (shortC !== undefined) {
         if (gitConfigPairRuns(shortC.value)) {
-          return { reachesProduct: true, reason: `Command sets git clone execution/hook config "${shortC.value ?? ''}".` };
+          return { reachesProduct: true, reason: usesMore(shortC.value ?? word, 'git clone') };
         }
         index += shortC.step - 1;
         continue;

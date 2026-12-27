@@ -15,6 +15,22 @@ import {
   type SameCommandWriteState,
 } from './product-reach-paths.ts';
 import { checkWholeCommandText, matchShortValueFlag } from './product-reach-rules.ts';
+import {
+  cantTell,
+  fileChangedBefore,
+  fileUnchecked,
+  hasNothing,
+  leadsHome,
+  nothingToRun,
+  onlyWhenRun,
+  runsFromElsewhere,
+  runsOutsideSandbox,
+  runsUncheckedCode,
+  scriptOnlyWhenRun,
+  scriptStopsEarly,
+  scriptUsesMore,
+  usesMore,
+} from './command-reasons.ts';
 import { BUN_DENO_BENIGN_SUB_BOOL_FLAGS, BUN_DENO_BENIGN_SUB_VALUE_FLAGS, canDynamicWordBeFlag, type GlobHint } from './shell-ast/option-flag-specs.ts';
 
 export const AWK_POSIX_REGEX_PRECEDING_KEYWORDS: ReadonlySet<string> = new Set([
@@ -288,7 +304,7 @@ export function checkAwkArgs(
       break;
     }
     if (canDynamicWordBeFlag(word, built, argGlobFlags?.[at])) {
-      return { reachesProduct: true, reason: `awk uses dynamic option "${word}".` };
+      return { reachesProduct: true, reason: onlyWhenRun(word, 'awk') };
     }
     if (!word.startsWith('-') || word === '-') {
       positionalAt = at;
@@ -296,7 +312,7 @@ export function checkAwkArgs(
     }
     if (word.startsWith('--')) {
       if (word === '--load' || word.startsWith('--load=')) {
-        return { reachesProduct: true, reason: 'awk loads dynamic extension (--load/-l).' };
+        return { reachesProduct: true, reason: runsUncheckedCode(word, 'awk') };
       }
       if (
         word === '--debug' || word.startsWith('--debug=')
@@ -304,11 +320,11 @@ export function checkAwkArgs(
         || word === '--pretty-print' || word.startsWith('--pretty-print=')
         || word === '--dump-variables' || word.startsWith('--dump-variables=')
       ) {
-        return { reachesProduct: true, reason: `awk uses restricted debug or file-writing option (${word}).` };
+        return { reachesProduct: true, reason: usesMore(word, 'awk') };
       }
       if (word === '--file' || word === '--exec' || word === '--include') {
         const val = args[at + 1];
-        if (val === undefined) return { reachesProduct: true, reason: `awk ${word} missing program file.` };
+        if (val === undefined) return { reachesProduct: true, reason: hasNothing(word, 'awk') };
         programFiles.push({ path: val, built: argBuiltFlags?.[at + 1] === true });
         if (word !== '--include') hasMainProgram = true;
         at += 1;
@@ -321,7 +337,7 @@ export function checkAwkArgs(
       }
       if (word === '--source') {
         const val = args[at + 1];
-        if (val === undefined) return { reachesProduct: true, reason: `awk ${word} missing source text.` };
+        if (val === undefined) return { reachesProduct: true, reason: hasNothing(word, 'awk') };
         sourceSnippets.push({ text: val, built: argBuiltFlags?.[at + 1] === true });
         hasMainProgram = true;
         at += 1;
@@ -338,22 +354,22 @@ export function checkAwkArgs(
         if (awkLongValueFlags.has(flagName) || AWK_SAFE_OPTIONAL_LONG_FLAGS.has(flagName)) {
           continue;
         }
-        return { reachesProduct: true, reason: `awk uses unrecognized or abbreviated long option "${word}".` };
+        return { reachesProduct: true, reason: cantTell(word, 'awk') };
       }
       if (awkLongValueFlags.has(word)) {
-        if (at + 1 >= args.length) return { reachesProduct: true, reason: `awk ${word} missing value.` };
+        if (at + 1 >= args.length) return { reachesProduct: true, reason: hasNothing(word, 'awk') };
         at += 1;
         continue;
       }
       if (AWK_SAFE_BOOL_LONG_FLAGS.has(word) || AWK_SAFE_OPTIONAL_LONG_FLAGS.has(word)) {
         continue;
       }
-      return { reachesProduct: true, reason: `awk uses unrecognized or abbreviated long option "${word}".` };
+      return { reachesProduct: true, reason: cantTell(word, 'awk') };
     }
     for (let pos = 1; pos < word.length; pos += 1) {
       const ch = word[pos]!;
       if (ch === 'l') {
-        return { reachesProduct: true, reason: 'awk loads dynamic extension (--load/-l).' };
+        return { reachesProduct: true, reason: runsUncheckedCode(word, 'awk') };
       }
       if (ch === 'f' || ch === 'E' || ch === 'i') {
         const attached = word.slice(pos + 1);
@@ -361,7 +377,7 @@ export function checkAwkArgs(
           programFiles.push({ path: attached, built });
         } else {
           const val = args[at + 1];
-          if (val === undefined) return { reachesProduct: true, reason: `awk -${ch} missing program file.` };
+          if (val === undefined) return { reachesProduct: true, reason: hasNothing(`-${ch}`, 'awk') };
           programFiles.push({ path: val, built: argBuiltFlags?.[at + 1] === true });
           at += 1;
         }
@@ -374,7 +390,7 @@ export function checkAwkArgs(
           sourceSnippets.push({ text: attached, built });
         } else {
           const val = args[at + 1];
-          if (val === undefined) return { reachesProduct: true, reason: 'awk -e missing source text.' };
+          if (val === undefined) return { reachesProduct: true, reason: hasNothing('-e', 'awk') };
           sourceSnippets.push({ text: val, built: argBuiltFlags?.[at + 1] === true });
           at += 1;
         }
@@ -384,56 +400,56 @@ export function checkAwkArgs(
       if (ch === 'F' || ch === 'v') {
         const attached = word.slice(pos + 1);
         if (attached.length === 0) {
-          if (at + 1 >= args.length) return { reachesProduct: true, reason: `awk -${ch} missing value.` };
+          if (at + 1 >= args.length) return { reachesProduct: true, reason: hasNothing(`-${ch}`, 'awk') };
           at += 1;
         }
         break;
       }
       if (!AWK_SHORT_BOOL_FLAGS.has(ch)) {
-        return { reachesProduct: true, reason: `awk uses unrecognized or restricted short option "-${ch}" in "${word}".` };
+        return { reachesProduct: true, reason: cantTell(word, 'awk') };
       }
     }
   }
   for (const pf of programFiles) {
     if (pf.built || pf.path === '-') {
-      return { reachesProduct: true, reason: `awk program file "${pf.path}" is dynamic or read from stdin.` };
+      return { reachesProduct: true, reason: fileUnchecked(pf.path, 'awk') };
     }
     const norm = normalizeCandidatePath(pf.path, cmdBase, homeDir);
-    if (!norm) return { reachesProduct: true, reason: `awk program file "${pf.path}" could not be resolved.` };
+    if (!norm) return { reachesProduct: true, reason: fileUnchecked(pf.path, 'awk') };
     if (wasPathWrittenInCommand(norm, writeState)) {
       return {
         reachesProduct: true,
-        reason: `awk program file "${pf.path}" was written or modified in the same command and cannot be trusted from disk.`,
+        reason: fileChangedBefore(pf.path),
       };
     }
     try {
       const st = statSync(norm);
       if (!st.isFile() || st.size > 256 * 1024) {
-        return { reachesProduct: true, reason: `awk program file "${pf.path}" cannot be safely inspected.` };
+        return { reachesProduct: true, reason: fileUnchecked(pf.path, 'awk') };
       }
       const text = readFileSync(norm, 'utf8');
       if (awkCodeReaches(maskOwnFolders(text, gvHomes))) {
-        return { reachesProduct: true, reason: `awk program file "${pf.path}" executes commands or accesses environment/files.` };
+        return { reachesProduct: true, reason: usesMore(pf.path, 'awk') };
       }
     } catch {
-      return { reachesProduct: true, reason: `awk program file "${pf.path}" could not be read.` };
+      return { reachesProduct: true, reason: fileUnchecked(pf.path, 'awk') };
     }
   }
   for (const snippet of sourceSnippets) {
     if (snippet.built) {
-      return { reachesProduct: true, reason: 'awk executes dynamic source expression.' };
+      return { reachesProduct: true, reason: scriptOnlyWhenRun('awk') };
     }
     if (awkCodeReaches(maskOwnFolders(snippet.text, gvHomes))) {
-      return { reachesProduct: true, reason: 'awk program executes commands or accesses environment/files.' };
+      return { reachesProduct: true, reason: scriptUsesMore('awk') };
     }
   }
   if (!hasMainProgram && positionalAt < args.length) {
     if (argBuiltFlags?.[positionalAt] === true) {
-      return { reachesProduct: true, reason: 'awk executes dynamic inline program.' };
+      return { reachesProduct: true, reason: scriptOnlyWhenRun('awk') };
     }
     const code = args[positionalAt] ?? '';
     if (code && awkCodeReaches(maskOwnFolders(code, gvHomes))) {
-      return { reachesProduct: true, reason: 'awk program executes commands or accesses environment/files.' };
+      return { reachesProduct: true, reason: scriptUsesMore('awk') };
     }
   }
   return null;
@@ -752,7 +768,7 @@ export function checkSedArgs(
     // `--file`, and `-i` even AFTER positional filenames; keep scanning all args until `--`.
     if (afterDoubleDash || !word.startsWith('-') || word === '-') {
       if (!afterDoubleDash && canDynamicWordBeFlag(word, false, argGlobFlags?.[at])) {
-        return { reachesProduct: true, reason: `sed uses globbed option "${word}".` };
+        return { reachesProduct: true, reason: onlyWhenRun(word, 'sed') };
       }
       if (!afterDoubleDash && built && (positionals.length > 0 || sawScriptOpt)) {
         let couldBeOption = true;
@@ -772,7 +788,7 @@ export function checkSedArgs(
         if (couldBeOption) {
           return {
             reachesProduct: true,
-            reason: `sed receives dynamic argument "${word}" before "--" which may permute into -e/-f options.`,
+            reason: onlyWhenRun(word, 'sed'),
           };
         }
       }
@@ -780,7 +796,7 @@ export function checkSedArgs(
       continue;
     }
     if (built) {
-      return { reachesProduct: true, reason: `sed uses dynamic option "${word}".` };
+      return { reachesProduct: true, reason: onlyWhenRun(word, 'sed') };
     }
     if (word.startsWith('--')) {
       const SED_SAFE_BOOL_LONG_FLAGS = new Set([
@@ -796,7 +812,7 @@ export function checkSedArgs(
           scriptEntries.push({ kind: 'expr', text: word.slice(eq + 1), built });
         } else {
           const val = args[at + 1];
-          if (val === undefined) return { reachesProduct: true, reason: `sed ${word} missing script.` };
+          if (val === undefined) return { reachesProduct: true, reason: hasNothing(word, 'sed') };
           scriptEntries.push({ kind: 'expr', text: val, built: argBuiltFlags?.[at + 1] === true });
           at += 1;
         }
@@ -808,7 +824,7 @@ export function checkSedArgs(
           scriptEntries.push({ kind: 'file', path: word.slice(eq + 1), built });
         } else {
           const val = args[at + 1];
-          if (val === undefined) return { reachesProduct: true, reason: `sed ${word} missing script path.` };
+          if (val === undefined) return { reachesProduct: true, reason: hasNothing(word, 'sed') };
           scriptEntries.push({ kind: 'file', path: val, built: argBuiltFlags?.[at + 1] === true });
           at += 1;
         }
@@ -824,7 +840,7 @@ export function checkSedArgs(
       if (eq < 0 && SED_SAFE_BOOL_LONG_FLAGS.has(flag)) {
         continue;
       }
-      return { reachesProduct: true, reason: `sed uses unrecognized or abbreviated long option "${word}".` };
+      return { reachesProduct: true, reason: cantTell(word, 'sed') };
     }
     if (word === '-l') {
       at += 1;
@@ -839,7 +855,7 @@ export function checkSedArgs(
           scriptEntries.push({ kind: 'expr', text: attached, built });
         } else {
           const val = args[at + 1];
-          if (val === undefined) return { reachesProduct: true, reason: 'sed -e missing script.' };
+          if (val === undefined) return { reachesProduct: true, reason: hasNothing('-e', 'sed') };
           scriptEntries.push({ kind: 'expr', text: val, built: argBuiltFlags?.[at + 1] === true });
           at += 1;
         }
@@ -852,7 +868,7 @@ export function checkSedArgs(
           scriptEntries.push({ kind: 'file', path: attached, built });
         } else {
           const val = args[at + 1];
-          if (val === undefined) return { reachesProduct: true, reason: 'sed -f missing script path.' };
+          if (val === undefined) return { reachesProduct: true, reason: hasNothing('-f', 'sed') };
           scriptEntries.push({ kind: 'file', path: val, built: argBuiltFlags?.[at + 1] === true });
           at += 1;
         }
@@ -868,22 +884,22 @@ export function checkSedArgs(
         break;
       }
       if (!'nErsuzbcVh'.includes(ch)) {
-        return { reachesProduct: true, reason: `sed uses unrecognized short option "-${ch}".` };
+        return { reachesProduct: true, reason: cantTell(`-${ch}`, 'sed') };
       }
     }
   }
 
-  const checkOneScript = (scriptText: string, label: string, ignoreUnterminated = false): ProductReachResult | null => {
+  const checkOneScript = (scriptText: string, ignoreUnterminated = false): ProductReachResult | null => {
     const analysis = analyzeSedScript(scriptText);
     if (analysis.hasExec) {
-      return { reachesProduct: true, reason: `GNU sed ${label} executes arbitrary shell commands via e / s///e.` };
+      return { reachesProduct: true, reason: scriptUsesMore('sed') };
     }
     if (!ignoreUnterminated && analysis.unterminated) {
-      return { reachesProduct: true, reason: `sed ${label} contains unterminated delimiters or trailing continuation backslash.` };
+      return { reachesProduct: true, reason: scriptStopsEarly('sed') };
     }
     for (const f of [...analysis.readFiles, ...analysis.writeFiles]) {
       if (PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(f, gvHomes)) || shellPathCandidateReachesHomes(f, cmdBase, gvHomes, homeDir, false, undefined, assignedValues, true)) {
-        return { reachesProduct: true, reason: `sed ${label} accesses GoodVibes state file "${f}".` };
+        return { reachesProduct: true, reason: leadsHome(f, 'sed') };
       }
     }
     return null;
@@ -892,18 +908,18 @@ export function checkSedArgs(
   if (!sawScriptOpt && positionals.length > 0) {
     const firstPos = positionals[0]!;
     if (firstPos.built) {
-      return { reachesProduct: true, reason: 'sed executes dynamic expression.' };
+      return { reachesProduct: true, reason: scriptOnlyWhenRun('sed') };
     }
-    const hit0 = checkOneScript(firstPos.text, 'expression');
+    const hit0 = checkOneScript(firstPos.text);
     if (hit0) return hit0;
     if (sawBareShortInPlace) {
       const bsdMode = classifyBsdInPlaceSecondPositional(positionals.map((p) => p.text));
       if (bsdMode !== 'filename') {
         const secondPos = positionals[1]!;
         if (secondPos.built) {
-          return { reachesProduct: true, reason: 'sed executes dynamic expression.' };
+          return { reachesProduct: true, reason: scriptOnlyWhenRun('sed') };
         }
-        const hit1 = checkOneScript(secondPos.text, 'expression', bsdMode === 'candidate-script');
+        const hit1 = checkOneScript(secondPos.text, bsdMode === 'candidate-script');
         if (hit1) return hit1;
       }
     }
@@ -916,37 +932,37 @@ export function checkSedArgs(
   for (const entry of scriptEntries) {
     if (entry.kind === 'expr') {
       if (entry.built) {
-        return { reachesProduct: true, reason: 'sed executes dynamic expression.' };
+        return { reachesProduct: true, reason: scriptOnlyWhenRun('sed') };
       }
       orderedTexts.push(entry.text);
       continue;
     }
     if (entry.built || entry.path === '-') {
-      return { reachesProduct: true, reason: `sed script file "${entry.path}" is dynamic or read from stdin.` };
+      return { reachesProduct: true, reason: fileUnchecked(entry.path, 'sed') };
     }
     const norm = normalizeCandidatePath(entry.path, cmdBase, homeDir);
     if (!norm) {
-      return { reachesProduct: true, reason: `sed script file "${entry.path}" could not be resolved.` };
+      return { reachesProduct: true, reason: fileUnchecked(entry.path, 'sed') };
     }
     if (wasPathWrittenInCommand(norm, writeState)) {
       return {
         reachesProduct: true,
-        reason: `sed script file "${entry.path}" was written or modified in the same command and cannot be trusted from disk.`,
+        reason: fileChangedBefore(entry.path),
       };
     }
     try {
       const st = statSync(norm);
       if (!st.isFile() || st.size > 256 * 1024) {
-        return { reachesProduct: true, reason: `sed script file "${entry.path}" cannot be safely inspected.` };
+        return { reachesProduct: true, reason: fileUnchecked(entry.path, 'sed') };
       }
       orderedTexts.push(readFileSync(norm, 'utf8'));
     } catch {
-      return { reachesProduct: true, reason: `sed script file "${entry.path}" could not be read.` };
+      return { reachesProduct: true, reason: fileUnchecked(entry.path, 'sed') };
     }
   }
   if (orderedTexts.length > 0) {
     const combined = orderedTexts.join('\n');
-    const hit = checkOneScript(combined, orderedTexts.length > 1 ? 'combined script' : 'script');
+    const hit = checkOneScript(combined);
     if (hit) return hit;
   }
   return null;
@@ -1197,20 +1213,20 @@ export function checkInterpreterChdirTarget(
   if (dir === undefined || dir.trim() === '' || isDynamic || /[$`]/.test(dir)) {
     return {
       reachesProduct: true,
-      reason: `Interpreter "${label}" changes working directory to dynamic or empty target ("${dir ?? ''}").`,
+      reason: dir?.trim() ? onlyWhenRun(dir, label) : `The folder that "${label}" is to run in is missing.`,
     };
   }
   if (shellPathCandidateReachesHomes(dir, cmdBase, gvHomes, homeDir, true, isDynamic)) {
     return {
       reachesProduct: true,
-      reason: `Interpreter "${label}" working directory "${dir}" reaches or encloses GoodVibes state directory.`,
+      reason: leadsHome(dir, label),
     };
   }
   const resolvedDir = normalizeCandidatePath(dir, cmdBase, homeDir);
   if (resolvedDir === null || pathTouchesOrContainsHome(resolvedDir, gvHomes, true)) {
     return {
       reachesProduct: true,
-      reason: `Interpreter "${label}" working directory "${dir}" reaches or encloses GoodVibes state directory.`,
+      reason: leadsHome(dir, label),
     };
   }
   return null;
@@ -1236,7 +1252,7 @@ export function checkBunXArgs(
       break;
     }
     if (argBuiltFlags?.[at] || canDynamicWordBeFlag(word, false, argGlobFlags?.[at])) {
-      return { reachesProduct: true, reason: `Command "${label}" uses dynamic option or package "${word}".` };
+      return { reachesProduct: true, reason: onlyWhenRun(word, label) };
     }
     if (!word.startsWith('-') || word === '-') break;
     if (
@@ -1247,7 +1263,7 @@ export function checkBunXArgs(
     ) {
       return {
         reachesProduct: true,
-        reason: `Command "${label}" specifies external package option (${word}) whose code cannot be verified.`,
+        reason: runsUncheckedCode(word, label),
       };
     }
     if (word === '--cwd' || word.startsWith('--cwd=')) {
@@ -1260,7 +1276,7 @@ export function checkBunXArgs(
     }
     if (!word.includes('=') && BUN_DENO_VALUE_FLAGS.has(word)) {
       if (at + 1 >= args.length) {
-        return { reachesProduct: true, reason: `Command "${label}" option "${word}" is missing its value.` };
+        return { reachesProduct: true, reason: hasNothing(word, label) };
       }
       at += 2;
       continue;
@@ -1273,7 +1289,7 @@ export function checkBunXArgs(
       }
       return {
         reachesProduct: true,
-        reason: `Command "${label}" uses unrecognized or restricted option "${flagName}" before command.`,
+        reason: cantTell(flagName, label),
       };
     }
     if (BUNX_REACH_BOOL_FLAGS.has(word) || (!word.startsWith('--') && /^-[byhvV]+$/.test(word))) {
@@ -1282,11 +1298,11 @@ export function checkBunXArgs(
     }
     return {
       reachesProduct: true,
-      reason: `Command "${label}" uses unrecognized option "${word}" before command.`,
+      reason: cantTell(word, label),
     };
   }
   if (at >= args.length) {
-    return { reachesProduct: true, reason: `Command "${label}" has no executable command operand.` };
+    return { reachesProduct: true, reason: nothingToRun(label) };
   }
   return null;
 }
@@ -1313,7 +1329,7 @@ export function checkNpxArgs(
       break;
     }
     if (argBuiltFlags?.[at] || canDynamicWordBeFlag(word, false, argGlobFlags?.[at])) {
-      return { reachesProduct: true, reason: `Command "${label}" uses dynamic option or package "${word}".` };
+      return { reachesProduct: true, reason: onlyWhenRun(word, label) };
     }
     if (!word.startsWith('-') || word === '-') break;
     if (
@@ -1324,13 +1340,13 @@ export function checkNpxArgs(
     ) {
       return {
         reachesProduct: true,
-        reason: `Command "${label}" specifies external package option (${word}) whose code cannot be verified.`,
+        reason: runsUncheckedCode(word, label),
       };
     }
     if (word === '-c' || word === '--call') {
       sawCallFlag = true;
       if (at + 1 >= args.length) {
-        return { reachesProduct: true, reason: `Command "${label}" option "${word}" has no command text.` };
+        return { reachesProduct: true, reason: hasNothing(word, label) };
       }
       at += 2;
       continue;
@@ -1345,7 +1361,7 @@ export function checkNpxArgs(
       const cIdx = word.indexOf('c');
       if (cIdx === word.length - 1) {
         if (at + 1 >= args.length) {
-          return { reachesProduct: true, reason: `Command "${label}" option "${word}" has no command text.` };
+          return { reachesProduct: true, reason: hasNothing(word, label) };
         }
         at += 2;
       } else {
@@ -1369,7 +1385,7 @@ export function checkNpxArgs(
     }
     if (!word.includes('=') && (NPX_REACH_VALUE_FLAGS.has(word) || (isPnpmOrYarn && (word === '--filter' || word === '-F')))) {
       if (at + 1 >= args.length) {
-        return { reachesProduct: true, reason: `Command "${label}" option "${word}" is missing its value.` };
+        return { reachesProduct: true, reason: hasNothing(word, label) };
       }
       at += 2;
       continue;
@@ -1382,7 +1398,7 @@ export function checkNpxArgs(
       }
       return {
         reachesProduct: true,
-        reason: `Command "${label}" uses unrecognized or restricted option "${flagName}" before command.`,
+        reason: cantTell(flagName, label),
       };
     }
     if (
@@ -1395,11 +1411,11 @@ export function checkNpxArgs(
     }
     return {
       reachesProduct: true,
-      reason: `Command "${label}" uses unrecognized option "${word}" before command.`,
+      reason: cantTell(word, label),
     };
   }
   if (!sawCallFlag && at >= args.length) {
-    return { reachesProduct: true, reason: `Command "${label}" has no executable command operand.` };
+    return { reachesProduct: true, reason: nothingToRun(label) };
   }
   // npm/pnpm/yarn also parse global config/shell/chdir options after the command name up to `--`.
   const postHit = scanPkgRunnerOptions(label, args.slice(at), cmdBase, homeDir, gvHomes, argBuiltFlags?.slice(at), true, argGlobFlags?.slice(at));
@@ -1458,7 +1474,7 @@ function scanPkgRunnerOptions(
     }
     prevFlagCouldTakeValue = false;
     if ((argBuiltFlags?.[i] && !postCommandOnly) || canDynamicWordBeFlag(arg, false, argGlobFlags?.[i])) {
-      return { reachesProduct: true, reason: `Command "${label}" uses dynamic option or argument "${arg}".` };
+      return { reachesProduct: true, reason: onlyWhenRun(arg, label) };
     }
     if (!arg.startsWith('-') || arg === '-') continue;
     const eq = arg.indexOf('=');
@@ -1466,7 +1482,7 @@ function scanPkgRunnerOptions(
     if (PKG_RESTRICTED_LONG_OPTS.has(flagName) || PKG_RESTRICTED_CONFIG_KEY_RE.test(flagName)) {
       return {
         reachesProduct: true,
-        reason: `Command "${label}" uses restricted option "${arg}".`,
+        reason: usesMore(arg, label),
       };
     }
     if (PKG_CHDIR_LONG_OPTS.has(flagName)) {
@@ -1583,7 +1599,7 @@ export function checkPackageRunnerArgs(
   const sub = args[pi];
   if (!sub) return null;
   if (argBuiltFlags?.[pi]) {
-    return { reachesProduct: true, reason: `Command "${name}" uses dynamic subcommand "${sub}".` };
+    return { reachesProduct: true, reason: onlyWhenRun(sub, name) };
   }
   if (
     (name === 'npm' && (sub === 'exec' || sub === 'x'))
@@ -1793,10 +1809,10 @@ export function checkInlineInterpreterArgs(
       break;
     }
     if (word === '-') {
-      return { reachesProduct: true, reason: `Interpreter "${name}" reads code from standard input (-).` };
+      return { reachesProduct: true, reason: runsFromElsewhere(name, '-') };
     }
     if (argBuiltFlags?.[i] || canDynamicWordBeFlag(word, false, argGlobFlags?.[i])) {
-      return { reachesProduct: true, reason: `Interpreter "${name}" uses dynamic or globbed option or operand "${word}".` };
+      return { reachesProduct: true, reason: onlyWhenRun(word, name) };
     }
     if (!word.startsWith('-')) {
       firstPositionalIdx = i;
@@ -1813,13 +1829,13 @@ export function checkInlineInterpreterArgs(
       ((isPython || isLua || isNode || isJulia) && (word === '--interactive' || (!word.startsWith('--') && /^-[A-Za-z0-9]*i/.test(word))))
       || (isPhp && (word === '--interactive' || (!word.startsWith('--') && /^-[A-Za-z0-9]*a/.test(word))))
     ) {
-      return { reachesProduct: true, reason: `Interpreter "${name}" enters interactive stdin execution (${word}).` };
+      return { reachesProduct: true, reason: runsFromElsewhere(name, word) };
     }
     if (isInlineOrPreload(word)) {
-      return { reachesProduct: true, reason: `Interpreter "${name}" executes inline or preloaded code (${word}).` };
+      return { reachesProduct: true, reason: runsUncheckedCode(word, name) };
     }
     if (isModuleFlag(word)) {
-      return { reachesProduct: true, reason: `Interpreter "${name}" runs module flag (${word}) whose code cannot be verified.` };
+      return { reachesProduct: true, reason: runsUncheckedCode(word, name) };
     }
     if (isBunOrDeno && (word === '--cwd' || word.startsWith('--cwd='))) {
       const targetDir = word === '--cwd' ? args[i + 1] : word.slice('--cwd='.length);
@@ -1836,24 +1852,24 @@ export function checkInlineInterpreterArgs(
         if (valueFlags.has(flagName) && !isInlineOrPreload(flagName)) {
           continue;
         }
-        return { reachesProduct: true, reason: `Interpreter "${name}" uses unrecognized or restricted option "${flagName}" before operand.` };
+        return { reachesProduct: true, reason: cantTell(flagName, name) };
       }
       if (valueFlags.has(word)) {
         i += 1;
         continue;
       }
       if (boolFlags.has(word)) continue;
-      return { reachesProduct: true, reason: `Interpreter "${name}" uses unrecognized option "${word}" before operand.` };
+      return { reachesProduct: true, reason: cantTell(word, name) };
     }
     const shortRes = isRecognizedShortFlagCluster(word, valueFlags, boolFlags, attachedOptionalFlags, { isPerl });
     if (shortRes.kind === 'inline') {
-      return { reachesProduct: true, reason: `Interpreter "${name}" executes inline or preloaded code (${word}).` };
+      return { reachesProduct: true, reason: runsUncheckedCode(word, name) };
     }
     if (shortRes.kind === 'module') {
-      return { reachesProduct: true, reason: `Interpreter "${name}" runs module flag (${word}) whose code cannot be verified.` };
+      return { reachesProduct: true, reason: runsUncheckedCode(word, name) };
     }
     if (shortRes.kind === 'unknown') {
-      return { reachesProduct: true, reason: `Interpreter "${name}" uses unrecognized short option "${word}" before operand.` };
+      return { reachesProduct: true, reason: cantTell(word, name) };
     }
     if (shortRes.kind === 'attached-optional') {
       if ((isPerl || isRuby) && shortRes.flag === '-x' && shortRes.attached.length > 0) {
@@ -1883,15 +1899,15 @@ export function checkInlineInterpreterArgs(
   if (firstPos === undefined) {
     return {
       reachesProduct: true,
-      reason: `Interpreter "${name}" reads code from standard input or interactive session.`,
+      reason: runsFromElsewhere(name),
     };
   }
   if (isBunOrDeno) {
     if (argBuiltFlags?.[firstPositionalIdx]) {
-      return { reachesProduct: true, reason: `Interpreter "${name}" uses dynamic subcommand or target "${firstPos}".` };
+      return { reachesProduct: true, reason: onlyWhenRun(firstPos, name) };
     }
     if (firstPos === 'repl' || (name === 'deno' && firstPos === 'eval')) {
-      return { reachesProduct: true, reason: `Interpreter "${name} ${firstPos}" executes inline or interactive code.` };
+      return { reachesProduct: true, reason: runsUncheckedCode(firstPos, name) };
     }
     if (name === 'bun' && firstPos === 'x') {
       return checkBunXArgs(
@@ -1913,17 +1929,17 @@ export function checkInlineInterpreterArgs(
           break;
         }
         if (w === '-') {
-          return { reachesProduct: true, reason: 'Interpreter "bun exec" reads code from standard input (-).' };
+          return { reachesProduct: true, reason: runsFromElsewhere('bun exec', '-') };
         }
         if (argBuiltFlags?.[j] || canDynamicWordBeFlag(w, false, argGlobFlags?.[j])) {
-          return { reachesProduct: true, reason: `Interpreter "bun exec" uses dynamic or globbed option or command "${w}".` };
+          return { reachesProduct: true, reason: onlyWhenRun(w, 'bun exec') };
         }
         if (!w.startsWith('-')) {
           targetIdx = j;
           break;
         }
         if (isInlineOrPreload(w)) {
-          return { reachesProduct: true, reason: `Interpreter "bun exec" executes inline or preloaded code (${w}).` };
+          return { reachesProduct: true, reason: runsUncheckedCode(w, 'bun exec') };
         }
         if (w === '--cwd' || w.startsWith('--cwd=')) {
           const targetDir = w === '--cwd' ? args[j + 1] : w.slice('--cwd='.length);
@@ -1940,19 +1956,19 @@ export function checkInlineInterpreterArgs(
             if (BUN_DENO_VALUE_FLAGS.has(flagName) && !isInlineOrPreload(flagName)) {
               continue;
             }
-            return { reachesProduct: true, reason: `Interpreter "bun exec" uses unrecognized or restricted option "${flagName}".` };
+            return { reachesProduct: true, reason: cantTell(flagName, 'bun exec') };
           }
           if (BUN_DENO_VALUE_FLAGS.has(w)) { j += 1; continue; }
           if (BUN_DENO_BOOL_FLAGS.has(w)) continue;
-          return { reachesProduct: true, reason: `Interpreter "bun exec" uses unrecognized option "${w}".` };
+          return { reachesProduct: true, reason: cantTell(w, 'bun exec') };
         }
         const sk = isRecognizedShortFlagCluster(w, BUN_DENO_VALUE_FLAGS, BUN_DENO_BOOL_FLAGS);
         if (sk.kind === 'value-next') { j += 1; continue; }
         if (sk.kind === 'value-attached' || sk.kind === 'bool') continue;
-        return { reachesProduct: true, reason: `Interpreter "bun exec" uses unrecognized short option "${w}".` };
+        return { reachesProduct: true, reason: cantTell(w, 'bun exec') };
       }
       if (args[targetIdx] === undefined) {
-        return { reachesProduct: true, reason: 'Interpreter "bun exec" has no command operand.' };
+        return { reachesProduct: true, reason: nothingToRun('bun exec') };
       }
       return null;
     }
@@ -1965,17 +1981,17 @@ export function checkInlineInterpreterArgs(
           break;
         }
         if (w === '-') {
-          return { reachesProduct: true, reason: `Interpreter "${name} run" reads code from standard input (-).` };
+          return { reachesProduct: true, reason: runsFromElsewhere(`${name} run`, '-') };
         }
         if (argBuiltFlags?.[j] || canDynamicWordBeFlag(w, false, argGlobFlags?.[j])) {
-          return { reachesProduct: true, reason: `Interpreter "${name} run" uses dynamic or globbed option or target "${w}".` };
+          return { reachesProduct: true, reason: onlyWhenRun(w, `${name} run`) };
         }
         if (!w.startsWith('-')) {
           targetIdx = j;
           break;
         }
         if (isInlineOrPreload(w)) {
-          return { reachesProduct: true, reason: `Interpreter "${name} run" executes inline or preloaded code (${w}).` };
+          return { reachesProduct: true, reason: runsUncheckedCode(w, `${name} run`) };
         }
         if (w === '--cwd' || w.startsWith('--cwd=')) {
           const targetDir = w === '--cwd' ? args[j + 1] : w.slice('--cwd='.length);
@@ -1992,28 +2008,28 @@ export function checkInlineInterpreterArgs(
             if (BUN_DENO_VALUE_FLAGS.has(flagName) && !isInlineOrPreload(flagName)) {
               continue;
             }
-            return { reachesProduct: true, reason: `Interpreter "${name} run" uses unrecognized or restricted option "${flagName}".` };
+            return { reachesProduct: true, reason: cantTell(flagName, `${name} run`) };
           }
           if (BUN_DENO_VALUE_FLAGS.has(w)) { j += 1; continue; }
           if (BUN_DENO_BOOL_FLAGS.has(w)) continue;
-          return { reachesProduct: true, reason: `Interpreter "${name} run" uses unrecognized option "${w}".` };
+          return { reachesProduct: true, reason: cantTell(w, `${name} run`) };
         }
         const sk = isRecognizedShortFlagCluster(w, BUN_DENO_VALUE_FLAGS, BUN_DENO_BOOL_FLAGS);
         if (sk.kind === 'value-next') { j += 1; continue; }
         if (sk.kind === 'value-attached' || sk.kind === 'bool') continue;
-        return { reachesProduct: true, reason: `Interpreter "${name} run" uses unrecognized short option "${w}".` };
+        return { reachesProduct: true, reason: cantTell(w, `${name} run`) };
       }
       const target = args[targetIdx];
       if (target === undefined) {
-        return { reachesProduct: true, reason: `Interpreter "${name} run" has no verifiable target operand.` };
+        return { reachesProduct: true, reason: nothingToRun(`${name} run`) };
       }
       if (name === 'deno' && target.includes(':')) {
-        return { reachesProduct: true, reason: `Interpreter "deno run" target "${target}" cannot be verified locally.` };
+        return { reachesProduct: true, reason: runsUncheckedCode(target, 'deno run') };
       }
       return null;
     }
     if (name === 'deno' && firstPos.includes(':')) {
-      return { reachesProduct: true, reason: `Interpreter "deno" remote/specifier target "${firstPos}" cannot be verified.` };
+      return { reachesProduct: true, reason: runsUncheckedCode(firstPos, 'deno') };
     }
     const benign = name === 'bun' ? BUN_BENIGN_SUBCOMMANDS : DENO_BENIGN_SUBCOMMANDS;
     if (
@@ -2021,7 +2037,7 @@ export function checkInlineInterpreterArgs(
       && !firstPos.includes('/')
       && !/\.[cm]?[jt]sx?$/.test(firstPos)
     ) {
-      return { reachesProduct: true, reason: `Interpreter "${name}" subcommand "${firstPos}" cannot be verified.` };
+      return { reachesProduct: true, reason: cantTell(firstPos, name) };
     }
     if (benign.has(firstPos)) {
       // Inspect post-subcommand flags (`bun test --config=./evil.toml`, `bun test --shell=...`, `--preload`, `--cwd`, `deno check -c ...`)
@@ -2039,14 +2055,14 @@ export function checkInlineInterpreterArgs(
         }
         prevSubFlagCouldTakeValue = false;
         if (!afterDoubleDash && (argBuiltFlags?.[j] || canDynamicWordBeFlag(w, false, argGlobFlags?.[j]))) {
-          return { reachesProduct: true, reason: `Interpreter "${name} ${firstPos}" uses dynamic or globbed option or argument "${w}".` };
+          return { reachesProduct: true, reason: onlyWhenRun(w, `${name} ${firstPos}`) };
         }
         if (!afterDoubleDash && w.startsWith('-') && w !== '-') {
           if (
             isInlineOrPreload(w)
             || (!w.startsWith('--') && /^-[A-Za-z0-9]*c/.test(w))
           ) {
-            return { reachesProduct: true, reason: `Interpreter "${name} ${firstPos}" uses restricted config/preload/code option (${w}).` };
+            return { reachesProduct: true, reason: usesMore(w, `${name} ${firstPos}`) };
           }
           if (w === '--cwd' || w.startsWith('--cwd=')) {
             const targetDir = w === '--cwd' ? args[j + 1] : w.slice('--cwd='.length);
@@ -2066,7 +2082,7 @@ export function checkInlineInterpreterArgs(
           continue;
         }
         if (name === 'deno' && w.includes(':')) {
-          return { reachesProduct: true, reason: `Interpreter "deno ${firstPos}" remote/specifier target "${w}" cannot be verified.` };
+          return { reachesProduct: true, reason: runsUncheckedCode(w, `deno ${firstPos}`) };
         }
       }
     }
@@ -2074,13 +2090,13 @@ export function checkInlineInterpreterArgs(
 
   if (isSwift) {
     if (argBuiltFlags?.[firstPositionalIdx]) {
-      return { reachesProduct: true, reason: `Interpreter "swift" uses dynamic subcommand "${firstPos}".` };
+      return { reachesProduct: true, reason: onlyWhenRun(firstPos, 'swift') };
     }
     if (firstPos === 'repl') {
-      return { reachesProduct: true, reason: 'Interpreter "swift repl" executes interactive code.' };
+      return { reachesProduct: true, reason: runsFromElsewhere('swift', 'repl') };
     }
     if (unsandboxed && firstPos === 'run') {
-      return { reachesProduct: true, reason: 'Unsandboxed "swift run" executes arbitrary built code that cannot be verified.' };
+      return { reachesProduct: true, reason: runsOutsideSandbox('run', 'swift') };
     }
   }
 
@@ -2130,7 +2146,7 @@ export function checkUnsandboxedBuildRun(
       if (argBuiltFlags?.[i] || canDynamicWordBeFlag(w, false, argGlobFlags?.[i])) {
         return {
           reachesProduct: true,
-          reason: `Unsandboxed "${name}" uses dynamic option or target "${w}" that cannot be verified clear of GoodVibes state.`,
+          reason: onlyWhenRun(w, name),
         };
       }
       const eq = w.indexOf('=');
@@ -2142,7 +2158,7 @@ export function checkUnsandboxedBuildRun(
       ) {
         return {
           reachesProduct: true,
-          reason: `Unsandboxed "${name}" with explicit makefile cannot be verified clear of GoodVibes state.`,
+          reason: runsOutsideSandbox(w, name),
         };
       }
       if (
@@ -2151,7 +2167,7 @@ export function checkUnsandboxedBuildRun(
       ) {
         return {
           reachesProduct: true,
-          reason: `Unsandboxed "${name}" with --eval/-E executes inline makefile code that cannot be verified clear of GoodVibes state.`,
+          reason: runsOutsideSandbox(w, name),
         };
       }
       if (
@@ -2160,7 +2176,7 @@ export function checkUnsandboxedBuildRun(
       ) {
         return {
           reachesProduct: true,
-          reason: `Unsandboxed "${name}" with --directory/-C executes makefile from another directory that cannot be verified clear of GoodVibes state.`,
+          reason: runsOutsideSandbox(w, name),
         };
       }
       if (MAKE_LONG_VALUE_FLAGS_SAFE.has(w)) {
@@ -2218,13 +2234,13 @@ export function checkUnsandboxedBuildRun(
       if (argBuiltFlags?.[gi] || canDynamicWordBeFlag(a, false, argGlobFlags?.[gi])) {
         return {
           reachesProduct: true,
-          reason: `Unsandboxed "go" uses dynamic subcommand or option "${a}" that cannot be verified clear of GoodVibes state.`,
+          reason: onlyWhenRun(a, name),
         };
       }
       if (a === 'run' || a === 'generate') {
         return {
           reachesProduct: true,
-          reason: `Unsandboxed "go ${a}" executes arbitrary code that cannot be verified clear of GoodVibes state.`,
+          reason: runsOutsideSandbox(a, name),
         };
       }
       if (
@@ -2235,7 +2251,7 @@ export function checkUnsandboxedBuildRun(
       ) {
         return {
           reachesProduct: true,
-          reason: `Unsandboxed "go ${a}" changes working directory to an unverified project.`,
+          reason: runsOutsideSandbox(a, name),
         };
       }
       if (
@@ -2254,7 +2270,7 @@ export function checkUnsandboxedBuildRun(
       ) {
         return {
           reachesProduct: true,
-          reason: `Go command uses ${a} to execute or redirect code outside the gate.`,
+          reason: runsOutsideSandbox(a, name),
         };
       }
       if (a.startsWith('-') && a !== '-' && !a.includes('=')) {
@@ -2297,19 +2313,19 @@ export function checkUnsandboxedBuildRun(
       if (argBuiltFlags?.[ci] || canDynamicWordBeFlag(a, false, argGlobFlags?.[ci])) {
         return {
           reachesProduct: true,
-          reason: `Unsandboxed "cargo" uses dynamic subcommand or option "${a}" that cannot be verified clear of GoodVibes state.`,
+          reason: onlyWhenRun(a, name),
         };
       }
       if (a === '--config' || a.startsWith('--config=')) {
         return {
           reachesProduct: true,
-          reason: 'Unsandboxed "cargo --config" can override rustc-wrapper or build commands outside the gate.',
+          reason: runsOutsideSandbox(a, name),
         };
       }
       if (a === '--manifest-path' || a.startsWith('--manifest-path=')) {
         return {
           reachesProduct: true,
-          reason: 'Unsandboxed "cargo --manifest-path" targets an unverified project manifest outside the gate.',
+          reason: runsOutsideSandbox(a, name),
         };
       }
       if (cargoSub === undefined) {
@@ -2320,7 +2336,7 @@ export function checkUnsandboxedBuildRun(
         ) {
           return {
             reachesProduct: true,
-            reason: 'Unsandboxed "cargo -C" changes working directory to an unverified project.',
+            reason: runsOutsideSandbox(a, name),
           };
         }
         if (a.startsWith('+')) continue;
@@ -2356,7 +2372,7 @@ export function checkUnsandboxedBuildRun(
     if (cargoSub === 'run' || cargoSub === 'r') {
       return {
         reachesProduct: true,
-        reason: `Unsandboxed "cargo ${cargoSub}" executes arbitrary built code that cannot be verified clear of GoodVibes state.`,
+        reason: runsOutsideSandbox(cargoSub, name),
       };
     }
   }
@@ -2381,19 +2397,19 @@ export function checkUnsandboxedBuildRun(
       if (argBuiltFlags?.[si] || canDynamicWordBeFlag(a, false, argGlobFlags?.[si])) {
         return {
           reachesProduct: true,
-          reason: `Unsandboxed "swift" uses dynamic subcommand or option "${a}" that cannot be verified clear of GoodVibes state.`,
+          reason: onlyWhenRun(a, name),
         };
       }
       if (a === '--package-path' || a.startsWith('--package-path=')) {
         return {
           reachesProduct: true,
-          reason: 'Unsandboxed "swift --package-path" targets an unverified project directory outside the gate.',
+          reason: runsOutsideSandbox(a, name),
         };
       }
       if (a === 'run') {
         return {
           reachesProduct: true,
-          reason: 'Unsandboxed "swift run" executes arbitrary built code that cannot be verified clear of GoodVibes state.',
+          reason: runsOutsideSandbox(a, name),
         };
       }
       if (a.startsWith('-') && a !== '-' && !a.includes('=')) {

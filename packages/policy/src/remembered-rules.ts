@@ -13,6 +13,7 @@ import {
   isWindowsStylePath,
   matchesForbiddenSystemPath,
 } from '@goodvibes/sandbox';
+import { isTooBig } from './command-reasons.ts';
 import { extractTokenPathCandidates } from './short-flag-paths.ts';
 import {
   extractCommandCandidatesFromRawInput,
@@ -547,7 +548,7 @@ export function matchRulesFromList<
                 astUnread ??= reason;
               },
               onScriptTooLarge: (scriptPath) => {
-                astUnread ??= `script too large to inspect: ${scriptPath}`;
+                astUnread ??= isTooBig(scriptPath);
               },
               onTooDeep: (reason) => {
                 astUnread ??= reason;

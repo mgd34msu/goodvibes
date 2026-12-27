@@ -121,6 +121,26 @@ import {
   isInlineInterpreterName,
   isLiteralShellTestCommand,
 } from './product-reach-interpreters.ts';
+import {
+  cantTell,
+  changesVariables,
+  folderUnknown,
+  hasNothing,
+  leadsHome,
+  leadsNowhereKnown,
+  onlyWhenRun,
+  pathOf,
+  runsOther,
+  runsUncheckedCode,
+  runsUnseen,
+  scriptUsesMore,
+  takesVariablesAway,
+  usesMore,
+  whyUnread,
+  worksFromElsewhere,
+  worksInHome,
+  worksInUnknownFolder,
+} from './command-reasons.ts';
 
 export {
   extractCommandCandidatesFromRawInput,
@@ -179,25 +199,22 @@ function checkSandboxWrapperArgs(
       }
       prevBwrapFlagCouldTakeValue = false;
       if (w?.built) {
-        return { reachesProduct: true, reason: `Command "bwrap" uses dynamic option "${a}".` };
+        return { reachesProduct: true, reason: onlyWhenRun(a, 'bwrap') };
       }
       if (a === '--args') {
-        return { reachesProduct: true, reason: 'Command "bwrap --args" reads opaque arguments from a file descriptor.' };
+        return { reachesProduct: true, reason: usesMore('--args', 'bwrap') };
       }
       if (a === '--bind-fd' || a === '--ro-bind-fd') {
-        return {
-          reachesProduct: true,
-          reason: `Command "bwrap ${a}" bind-mounts a host directory from an opaque file descriptor.`,
-        };
+        return { reachesProduct: true, reason: worksFromElsewhere(a, 'bwrap') };
       }
       if (a === '--clearenv') {
-        return { reachesProduct: true, reason: 'Command "bwrap --clearenv" clears environment variables.' };
+        return { reachesProduct: true, reason: takesVariablesAway('--clearenv', 'bwrap') };
       }
       if (BWRAP_BIND_TWO_ARG_FLAGS.has(a)) {
         const src = args[i + 1];
         const srcWord = words?.[i + 2];
         if (!src || shellPathCandidateReachesHomes(src, cmdBase, gvHomes, homeDir, true, srcWord?.built)) {
-          return { reachesProduct: true, reason: `Command "bwrap ${a} ${src ?? ''}" mounts or encloses GoodVibes state directory.` };
+          return { reachesProduct: true, reason: pathOf(a, src, srcWord?.built, 'bwrap') };
         }
         i += 2;
         continue;
@@ -205,12 +222,11 @@ function checkSandboxWrapperArgs(
       if (a === '--overlay') {
         const rwSrc = args[i + 1];
         const workDir = args[i + 2];
-        if (
-          !rwSrc
-          || shellPathCandidateReachesHomes(rwSrc, cmdBase, gvHomes, homeDir, true, words?.[i + 2]?.built)
-          || (workDir && shellPathCandidateReachesHomes(workDir, cmdBase, gvHomes, homeDir, true, words?.[i + 3]?.built))
-        ) {
-          return { reachesProduct: true, reason: `Command "bwrap --overlay" mounts or encloses GoodVibes state directory.` };
+        if (!rwSrc || shellPathCandidateReachesHomes(rwSrc, cmdBase, gvHomes, homeDir, true, words?.[i + 2]?.built)) {
+          return { reachesProduct: true, reason: pathOf('--overlay', rwSrc, words?.[i + 2]?.built, 'bwrap') };
+        }
+        if (workDir && shellPathCandidateReachesHomes(workDir, cmdBase, gvHomes, homeDir, true, words?.[i + 3]?.built)) {
+          return { reachesProduct: true, reason: pathOf('--overlay', workDir, words?.[i + 3]?.built, 'bwrap') };
         }
         i += 3;
         continue;
@@ -218,7 +234,7 @@ function checkSandboxWrapperArgs(
       if (a === '--overlay-src') {
         const src = args[i + 1];
         if (!src || shellPathCandidateReachesHomes(src, cmdBase, gvHomes, homeDir, true, words?.[i + 2]?.built)) {
-          return { reachesProduct: true, reason: `Command "bwrap --overlay-src ${src ?? ''}" mounts or encloses GoodVibes state directory.` };
+          return { reachesProduct: true, reason: pathOf(a, src, words?.[i + 2]?.built, 'bwrap') };
         }
         i += 1;
         continue;
@@ -227,7 +243,7 @@ function checkSandboxWrapperArgs(
         const k = args[i + 1];
         const v = args[i + 2];
         if (!k) {
-          return { reachesProduct: true, reason: 'Command "bwrap --setenv" is missing environment variable name.' };
+          return { reachesProduct: true, reason: hasNothing(a, 'bwrap') };
         }
         const kw = words?.[i + 2];
         const vw = words?.[i + 3];
@@ -248,7 +264,7 @@ function checkSandboxWrapperArgs(
         const k = args[i + 1];
         const kw = words?.[i + 2];
         if (!k || kw?.built || isProtectedEnvVarName(k)) {
-          return { reachesProduct: true, reason: `Command "bwrap --unsetenv ${k ?? ''}" unsets a protected or dynamic environment variable.` };
+          return { reachesProduct: true, reason: !k ? hasNothing(a, 'bwrap') : kw?.built ? onlyWhenRun(k, 'bwrap') : takesVariablesAway(`${a} ${k}`, 'bwrap') };
         }
         i += 1;
         continue;
@@ -277,7 +293,7 @@ function checkSandboxWrapperArgs(
         a === '--profile' || a.startsWith('--profile=')
         || a === '--include' || a.startsWith('--include=')
       ) {
-        return { reachesProduct: true, reason: `Command "firejail ${a}" loads an unverified profile or include file.` };
+        return { reachesProduct: true, reason: usesMore(a, 'firejail') };
       }
       if (
         a === '--join' || a.startsWith('--join=')
@@ -285,12 +301,12 @@ function checkSandboxWrapperArgs(
         || a === '--join-network' || a.startsWith('--join-network=')
         || a === '--join-or-start' || a.startsWith('--join-or-start=')
       ) {
-        return { reachesProduct: true, reason: `Command "firejail ${a}" joins an external sandbox namespace.` };
+        return { reachesProduct: true, reason: usesMore(a, 'firejail') };
       }
       if (a.startsWith('--shell=')) {
         const shellVal = a.slice('--shell='.length);
         if (w?.built || shellVal !== 'none') {
-          return { reachesProduct: true, reason: `Command "firejail ${a}" overrides execution shell.` };
+          return { reachesProduct: true, reason: runsOther(a, 'firejail') };
         }
         continue;
       }
@@ -303,7 +319,7 @@ function checkSandboxWrapperArgs(
       if (a.startsWith('--rmenv=')) {
         const val = a.slice('--rmenv='.length);
         if (!val || w?.built || isProtectedEnvVarName(val)) {
-          return { reachesProduct: true, reason: `Command "firejail ${a}" unsets a protected or dynamic environment variable.` };
+          return { reachesProduct: true, reason: !val ? hasNothing(a, 'firejail') : w?.built ? onlyWhenRun(val, 'firejail') : takesVariablesAway(a, 'firejail') };
         }
         continue;
       }
@@ -311,7 +327,7 @@ function checkSandboxWrapperArgs(
         const specVal = a.slice('--bind='.length);
         const src = specVal.split(',')[0] ?? '';
         if (!src || shellPathCandidateReachesHomes(src, cmdBase, gvHomes, homeDir, true, w?.built)) {
-          return { reachesProduct: true, reason: `Command "firejail ${a}" mounts or encloses GoodVibes state directory.` };
+          return { reachesProduct: true, reason: pathOf('--bind=', src, w?.built, 'firejail') };
         }
         continue;
       }
@@ -319,7 +335,7 @@ function checkSandboxWrapperArgs(
         if (a.startsWith(prefix)) {
           const target = a.slice(prefix.length);
           if (!target || shellPathCandidateReachesHomes(target, cmdBase, gvHomes, homeDir, true, w?.built)) {
-            return { reachesProduct: true, reason: `Command "firejail ${a}" exposes or encloses GoodVibes state directory.` };
+            return { reachesProduct: true, reason: pathOf(prefix, target, w?.built, 'firejail') };
           }
         }
       }
@@ -328,7 +344,7 @@ function checkSandboxWrapperArgs(
         for (const entry of entries) {
           const candidate = entry.startsWith('/') || entry.startsWith('~') ? entry : `~/${entry}`;
           if (shellPathCandidateReachesHomes(candidate, cmdBase, gvHomes, homeDir, true, w?.built)) {
-            return { reachesProduct: true, reason: `Command "firejail ${a}" exposes GoodVibes state directory.` };
+            return { reachesProduct: true, reason: pathOf('--private-home=', entry, w?.built, 'firejail') };
           }
         }
       }
@@ -342,10 +358,10 @@ function checkSandboxWrapperArgs(
     ]);
     const PROOT_BOOL_SHORT_CHARS = new Set(['0', 'l', 'H', 'L', 'n', 'h', 'V']);
     const checkProotPath = (flag: string, rawVal: string | undefined, isBind: boolean, built: boolean | undefined): ProductReachResult | null => {
-      if (!rawVal) return { reachesProduct: true, reason: `Command "proot ${flag}" is missing mount/root path.` };
+      if (!rawVal) return { reachesProduct: true, reason: hasNothing(flag, 'proot') };
       const hostPath = isBind ? (rawVal.split(':')[0] ?? rawVal) : rawVal;
       if (shellPathCandidateReachesHomes(hostPath, cmdBase, gvHomes, homeDir, true, built)) {
-        return { reachesProduct: true, reason: `Command "proot ${flag} ${rawVal}" mounts or encloses GoodVibes state directory.` };
+        return { reachesProduct: true, reason: pathOf(flag, hostPath, built, 'proot') };
       }
       return null;
     };
@@ -369,10 +385,10 @@ function checkSandboxWrapperArgs(
       }
       prevProotFlagCouldTakeValue = false;
       if (w?.built) {
-        return { reachesProduct: true, reason: `Command "proot" uses dynamic option "${a}".` };
+        return { reachesProduct: true, reason: onlyWhenRun(a, 'proot') };
       }
       if (a === '-q' || a === '--qemu' || a.startsWith('--qemu=')) {
-        return { reachesProduct: true, reason: `Command "proot ${a}" executes an unverified emulator command.` };
+        return { reachesProduct: true, reason: runsOther(a, 'proot') };
       }
       if (a === '-r' || a === '--rootfs' || a === '-R' || a === '-S') {
         const hit = checkProotPath(a, args[i + 1], false, words?.[i + 2]?.built);
@@ -422,7 +438,7 @@ function checkSandboxWrapperArgs(
             break;
           }
           if (ch === 'q') {
-            return { reachesProduct: true, reason: `Command "proot -q" executes an unverified emulator command.` };
+            return { reachesProduct: true, reason: runsOther(a, 'proot') };
           }
           if (ch === 'k' || ch === 'i' || ch === 'v' || ch === 'p' || ch === 'w') {
             if (rem.length === 0) i += 1;
@@ -480,13 +496,13 @@ function checkWalkedProgram(
   ) {
     return {
       reachesProduct: true,
-      reason: `Command executable "${prog.rawProgram}" uses glob, brace, or dynamic expansion and cannot be statically verified.`,
+      reason: onlyWhenRun(prog.rawProgram),
     };
   }
 
   const cmdBase = prog.cwd;
   if (pathTouchesOrContainsHome(cmdBase, gvHomes, false)) {
-    return { reachesProduct: true, reason: `Command runs inside GoodVibes state home (${cmdBase}).` };
+    return { reachesProduct: true, reason: worksInHome(cmdBase) };
   }
 
   let resolvedProgName = prog.program;
@@ -497,14 +513,14 @@ function checkWalkedProgram(
     || prog.rawProgram.startsWith('${HOME')
   ) {
     if (shellPathCandidateReachesHomes(prog.rawProgram, cmdBase, gvHomes, homeDir, false, prog.programBuilt, assignedValues)) {
-      return { reachesProduct: true, reason: `Command executable "${prog.rawProgram}" resolves inside or cannot be verified clear of GoodVibes state directory.` };
+      return { reachesProduct: true, reason: leadsHome(prog.rawProgram) };
     }
     const normProg = normalizeCandidatePath(prog.rawProgram, cmdBase, homeDir);
     if (normProg !== null) {
       try {
         const realProg = realPathOf(normProg);
         if (pathTouchesOrContainsHome(realProg, gvHomes, false)) {
-          return { reachesProduct: true, reason: `Command executable "${prog.rawProgram}" resolves inside GoodVibes state directory.` };
+          return { reachesProduct: true, reason: leadsHome(prog.rawProgram) };
         }
         const realBase = basename(realProg).toLowerCase();
         if (realBase) resolvedProgName = realBase;
@@ -527,12 +543,12 @@ function checkWalkedProgram(
         const w = prog.words[ei + 1];
         if (a === '--') break;
         if (canDynamicWordBeFlag(a, Boolean(w?.built), w?.hasUnquotedGlob ? w.raw : false)) {
-          return { reachesProduct: true, reason: `Command "exec" uses dynamic or globbed option "${a}".` };
+          return { reachesProduct: true, reason: onlyWhenRun(a, 'exec') };
         }
         if (!a.startsWith('-') || a === '-') break;
         if (a === '-a') { ei += 1; continue; }
         if (a === '-c' || (!a.startsWith('--') && /^-[A-Za-z0-9]*c/.test(a))) {
-          return { reachesProduct: true, reason: `Command "exec ${a}" clears environment variables.` };
+          return { reachesProduct: true, reason: takesVariablesAway(a, 'exec') };
         }
       }
     }
@@ -553,7 +569,7 @@ function checkWalkedProgram(
             || a === '--unset'
             || a.startsWith('--unset=')
           ) {
-            return { reachesProduct: true, reason: `Command "env" clears or unsets environment variables (${a}).` };
+            return { reachesProduct: true, reason: takesVariablesAway(a, 'env') };
           }
           if (a === '-S' || a === '--split-string') {
             const splitVal = prog.args[ei + 1] ?? '';
@@ -579,19 +595,19 @@ function checkWalkedProgram(
               if (ENV_LONG_VALUE_FLAGS.has(flagName) || ENV_OPTIONAL_LONG_FLAGS.has(flagName)) {
                 continue;
               }
-              return { reachesProduct: true, reason: `Command "env" uses unrecognized or abbreviated long option "${a}".` };
+              return { reachesProduct: true, reason: cantTell(a, 'env') };
             }
             if (ENV_BOOL_LONG_FLAGS.has(a) || ENV_OPTIONAL_LONG_FLAGS.has(a)) {
               continue;
             }
-            return { reachesProduct: true, reason: `Command "env" uses unrecognized or abbreviated long option "${a}".` };
+            return { reachesProduct: true, reason: cantTell(a, 'env') };
           }
           if (a.startsWith('-') && a.length > 1) {
             for (let j = 1; j < a.length; j += 1) {
               const ch = a[j]!;
               const rem = a.slice(j + 1);
               if (ch === 'i' || ch === 'u') {
-                return { reachesProduct: true, reason: `Command "env" clears or unsets environment variables (${a}).` };
+                return { reachesProduct: true, reason: takesVariablesAway(a, 'env') };
               }
               if (ch === 'S') {
                 const splitVal = rem.length > 0 ? rem : (prog.args[ei + 1] ?? '');
@@ -629,7 +645,7 @@ function checkWalkedProgram(
               const val = prog.args[si + 1];
               const valBuilt = prog.words[si + 2]?.built;
               if (val === undefined || valBuilt || shellPathCandidateReachesHomes(val, cmdBase, gvHomes, homeDir, true, valBuilt, assignedValues)) {
-                return { reachesProduct: true, reason: `Command "sudo ${a}" targets GoodVibes state or enclosing directory.` };
+                return { reachesProduct: true, reason: pathOf(a, val, valBuilt, 'sudo') };
               }
             }
             si += 1;
@@ -642,19 +658,19 @@ function checkWalkedProgram(
               if (flagName === '--chroot' || flagName === '--chdir') {
                 const val = a.slice(eq + 1);
                 if (!val || w?.built || shellPathCandidateReachesHomes(val, cmdBase, gvHomes, homeDir, true, w?.built, assignedValues)) {
-                  return { reachesProduct: true, reason: `Command "sudo ${a}" targets GoodVibes state or enclosing directory.` };
+                  return { reachesProduct: true, reason: pathOf(flagName, val, w?.built, 'sudo') };
                 }
                 continue;
               }
               if (SUDO_LONG_VALUE_FLAGS.has(flagName) || SUDO_OPTIONAL_LONG_FLAGS.has(flagName)) {
                 continue;
               }
-              return { reachesProduct: true, reason: `Command "sudo" uses unrecognized or abbreviated long option "${a}".` };
+              return { reachesProduct: true, reason: cantTell(a, 'sudo') };
             }
             if (SUDO_BOOL_LONG_FLAGS.has(a) || SUDO_OPTIONAL_LONG_FLAGS.has(a)) {
               continue;
             }
-            return { reachesProduct: true, reason: `Command "sudo" uses unrecognized or abbreviated long option "${a}".` };
+            return { reachesProduct: true, reason: cantTell(a, 'sudo') };
           }
           if (a.startsWith('-') && a.length > 1) {
             for (let j = 1; j < a.length; j += 1) {
@@ -664,7 +680,7 @@ function checkWalkedProgram(
                 const val = rem.length > 0 ? rem : prog.args[si + 1];
                 const valBuilt = rem.length > 0 ? w?.built : prog.words[si + 2]?.built;
                 if (val === undefined || valBuilt || shellPathCandidateReachesHomes(val, cmdBase, gvHomes, homeDir, true, valBuilt, assignedValues)) {
-                  return { reachesProduct: true, reason: `Command "sudo -${ch}" targets GoodVibes state or enclosing directory.` };
+                  return { reachesProduct: true, reason: pathOf(`-${ch}`, val, valBuilt, 'sudo') };
                 }
                 if (rem.length === 0 && si + 1 < prog.args.length) si += 1;
                 break;
@@ -720,7 +736,7 @@ function checkWalkedProgram(
           const val = prog.args[ui + 1];
           const valBuilt = prog.words[ui + 2]?.built;
           if (val === undefined || valBuilt || shellPathCandidateReachesHomes(val, cmdBase, gvHomes, homeDir, true, valBuilt, assignedValues)) {
-            return { reachesProduct: true, reason: `Command "${name} ${a}" targets GoodVibes state or enclosing directory.` };
+            return { reachesProduct: true, reason: pathOf(a, val, valBuilt, name) };
           }
           ui += 1;
           continue;
@@ -728,7 +744,7 @@ function checkWalkedProgram(
         if (a.startsWith('--root=') || a.startsWith('--wd=')) {
           const val = a.slice(a.indexOf('=') + 1);
           if (!val || w?.built || shellPathCandidateReachesHomes(val, cmdBase, gvHomes, homeDir, true, w?.built, assignedValues)) {
-            return { reachesProduct: true, reason: `Command "${name} ${a}" targets GoodVibes state or enclosing directory.` };
+            return { reachesProduct: true, reason: pathOf(a.slice(0, a.indexOf('=')), val, w?.built, name) };
           }
           continue;
         }
@@ -750,7 +766,7 @@ function checkWalkedProgram(
               const val = rem.length > 0 ? rem : prog.args[ui + 1];
               const valBuilt = rem.length > 0 ? w?.built : prog.words[ui + 2]?.built;
               if (val === undefined || valBuilt || shellPathCandidateReachesHomes(val, cmdBase, gvHomes, homeDir, true, valBuilt, assignedValues)) {
-                return { reachesProduct: true, reason: `Command "${name} -${ch}" targets GoodVibes state or enclosing directory.` };
+                return { reachesProduct: true, reason: pathOf(`-${ch}`, val, valBuilt, name) };
               }
               if (rem.length === 0 && ui + 1 < prog.args.length) ui += 1;
               break;
@@ -775,11 +791,11 @@ function checkWalkedProgram(
         const w = prog.words[ei + 1];
         if (a === '--') break;
         if (w?.built || canDynamicWordBeFlag(a, false, w?.hasUnquotedGlob ? w.raw : false)) {
-          return { reachesProduct: true, reason: `Shell builtin "enable" uses dynamic or globbed argument "${a}" which may load a native shared library (-f).` };
+          return { reachesProduct: true, reason: onlyWhenRun(a, 'enable') };
         }
         if (!a.startsWith('-') || a === '-') break;
         if (a.includes('f')) {
-          return { reachesProduct: true, reason: `Shell builtin "enable ${a}" loads a native shared library into the shell process.` };
+          return { reachesProduct: true, reason: runsUncheckedCode(a, 'enable') };
         }
       }
     }
@@ -821,7 +837,7 @@ function checkWalkedProgram(
         if (a === '--working-directory') {
           const val = prog.args[si + 1];
           if (val !== undefined) {
-            const hit = checkSystemdWorkingDirArg(val, prog.words[si + 2], '--working-directory', cmdBase, homeDir, gvHomes);
+            const hit = checkSystemdWorkingDirArg(val, prog.words[si + 2], cmdBase, homeDir, gvHomes);
             if (hit) return hit;
             si += 1;
           }
@@ -829,7 +845,7 @@ function checkWalkedProgram(
         }
         if (a.startsWith('--working-directory=')) {
           const val = a.slice('--working-directory='.length);
-          const hit = checkSystemdWorkingDirArg(val, sliceWordAfterEq(w, val), '--working-directory', cmdBase, homeDir, gvHomes);
+          const hit = checkSystemdWorkingDirArg(val, sliceWordAfterEq(w, val), cmdBase, homeDir, gvHomes);
           if (hit) return hit;
           continue;
         }
@@ -844,12 +860,12 @@ function checkWalkedProgram(
             if (SYSTEMD_RUN_OTHER_LONG_VALUE_FLAGS.has(flagName)) {
               continue;
             }
-            return { reachesProduct: true, reason: `Command "systemd-run" uses unrecognized or abbreviated long option "${a}".` };
+            return { reachesProduct: true, reason: cantTell(a, 'systemd-run') };
           }
           if (SYSTEMD_RUN_BOOL_LONG_FLAGS.has(a)) {
             continue;
           }
-          return { reachesProduct: true, reason: `Command "systemd-run" uses unrecognized or abbreviated long option "${a}".` };
+          return { reachesProduct: true, reason: cantTell(a, 'systemd-run') };
         }
         if (a.startsWith('-') && a.length > 1) {
           for (let j = 1; j < a.length; j += 1) {
@@ -920,12 +936,12 @@ function checkWalkedProgram(
             if (STRACE_OTHER_LONG_VALUE_FLAGS.has(flagName) || STRACE_OPTIONAL_LONG_FLAGS.has(flagName)) {
               continue;
             }
-            return { reachesProduct: true, reason: `Command "strace" uses unrecognized or abbreviated long option "${a}".` };
+            return { reachesProduct: true, reason: cantTell(a, 'strace') };
           }
           if (STRACE_BOOL_LONG_FLAGS.has(a) || STRACE_OPTIONAL_LONG_FLAGS.has(a)) {
             continue;
           }
-          return { reachesProduct: true, reason: `Command "strace" uses unrecognized or abbreviated long option "${a}".` };
+          return { reachesProduct: true, reason: cantTell(a, 'strace') };
         }
         if (a.startsWith('-') && a.length > 1) {
           for (let j = 1; j < a.length; j += 1) {
@@ -968,7 +984,7 @@ function checkWalkedProgram(
         if (!afterOpts && a === '--') { afterOpts = true; continue; }
         if (!afterOpts && /^[+-][A-Za-z]+$/.test(a)) {
           if (word?.built) {
-            return { reachesProduct: true, reason: `Command passes dynamic option "${a}" to ${name}.` };
+            return { reachesProduct: true, reason: onlyWhenRun(a, name) };
           }
           if (a.startsWith('-')) {
             if (a.includes('n')) isNameref = true;
@@ -982,7 +998,7 @@ function checkWalkedProgram(
         }
         afterOpts = true;
         if (isDynamicAssignmentLhs(word, a)) {
-          return { reachesProduct: true, reason: `Command assigns or exports dynamic variable "${a}".` };
+          return { reachesProduct: true, reason: onlyWhenRun(a, name) };
         }
         const envHit = checkEnvAssignmentToken(a);
         if (envHit) return envHit;
@@ -991,16 +1007,16 @@ function checkWalkedProgram(
         const rawName = (eq >= 0 ? a.slice(0, eq).replace(/\+$/, '') : a).trim();
         const rawNameRaw = word ? (rawEq >= 0 ? word.raw.slice(0, rawEq).replace(/\+$/, '') : word.raw) : undefined;
         if (subscriptWritesProtected(rawName, rawNameRaw)) {
-          return { reachesProduct: true, reason: `Command array subscript in "${rawName}" writes a protected or dynamic environment variable.` };
+          return { reachesProduct: true, reason: changesVariables(rawName, name) };
         }
         const bracket = rawName.indexOf('[');
         const varName = (bracket >= 0 ? rawName.slice(0, bracket) : rawName).trim();
         const varUpper = varName.toUpperCase();
         if (varUpper === 'PATH' || varUpper === 'HOME' || varUpper === 'XDG_CONFIG_HOME') {
-          return { reachesProduct: true, reason: `Command assigns or exports protected environment variable "${varName}".` };
+          return { reachesProduct: true, reason: changesVariables(varName, name) };
         }
         if (eq < 0 && (RUNS_MORE_CODE_ENV_RE.test(varName) || PRODUCT_ENV_MARK_RE.test(varName))) {
-          return { reachesProduct: true, reason: `Command exports protected environment variable "${varName}".` };
+          return { reachesProduct: true, reason: changesVariables(varName, name) };
         }
         if (isInteger && !isPrintOnly && (name === 'declare' || name === 'typeset' || name === 'local') && eq >= 0) {
           const rhs = a.slice(eq + 1);
@@ -1009,20 +1025,20 @@ function checkWalkedProgram(
             (word?.built && (rawEq < 0 || rawRhs.includes('$') || rawRhs.includes('`') || word.substitutions.length > 0))
             || arithExprWritesProtected(rhs)
           ) {
-            return { reachesProduct: true, reason: `Command evaluates arithmetic RHS "${rhs}" writing a protected or dynamic variable via ${name} -i.` };
+            return { reachesProduct: true, reason: changesVariables(rhs, `${name} -i`) };
           }
         }
         if (isNameref && !isPrintOnly && (name === 'declare' || name === 'typeset' || name === 'local')) {
           if (eq < 0) {
-            return { reachesProduct: true, reason: `Command declares unbound nameref variable "${varName}".` };
+            return { reachesProduct: true, reason: onlyWhenRun(varName, `${name} -n`) };
           }
           if (word?.built) {
-            return { reachesProduct: true, reason: `Command binds nameref "${varName}" to dynamic target.` };
+            return { reachesProduct: true, reason: onlyWhenRun(varName, `${name} -n`) };
           }
           const rawTarget = a.slice(eq + 1).trim();
           const rawTargetRaw = word && rawEq >= 0 ? word.raw.slice(rawEq + 1) : undefined;
           if (rawTarget.includes('[') && subscriptWritesProtected(rawTarget, rawTargetRaw)) {
-            return { reachesProduct: true, reason: `Command binds nameref "${varName}" to protected or dynamic array subscript "${rawTarget}".` };
+            return { reachesProduct: true, reason: changesVariables(a, `${name} -n`) };
           }
           const targetBracket = rawTarget.indexOf('[');
           const targetName = (targetBracket >= 0 ? rawTarget.slice(0, targetBracket) : rawTarget).trim();
@@ -1036,7 +1052,7 @@ function checkWalkedProgram(
             || RUNS_MORE_CODE_ENV_RE.test(targetName)
             || PRODUCT_ENV_MARK_RE.test(targetName)
           ) {
-            return { reachesProduct: true, reason: `Command binds nameref "${varName}" to protected or unresolvable variable "${rawTarget}".` };
+            return { reachesProduct: true, reason: changesVariables(a, `${name} -n`) };
           }
         }
       }
@@ -1048,15 +1064,15 @@ function checkWalkedProgram(
       const targetWord = prog.words[gi + 2];
       if (targetArg !== undefined) {
         if (targetWord?.built || /[$`]/.test(targetArg)) {
-          return { reachesProduct: true, reason: `Command passes dynamic variable target "${targetArg}" to getopts.` };
+          return { reachesProduct: true, reason: onlyWhenRun(targetArg, 'getopts') };
         }
         if (subscriptWritesProtected(targetArg, targetWord?.raw)) {
-          return { reachesProduct: true, reason: `Command array subscript "${targetArg}" in getopts writes a protected or dynamic variable.` };
+          return { reachesProduct: true, reason: changesVariables(targetArg, 'getopts') };
         }
         const bracket = targetArg.indexOf('[');
         const varName = (bracket >= 0 ? targetArg.slice(0, bracket) : targetArg).trim();
         if (varName && isProtectedEnvVarName(varName)) {
-          return { reachesProduct: true, reason: `Command assigns protected environment variable "${varName}" via getopts.` };
+          return { reachesProduct: true, reason: changesVariables(varName, 'getopts') };
         }
       }
     }
@@ -1072,15 +1088,15 @@ function checkWalkedProgram(
           const targetWord = shortV.step === 2 ? prog.words[pi + 2] : w;
           if (targetArg !== undefined) {
             if (targetWord?.built || /[$`]/.test(targetArg)) {
-              return { reachesProduct: true, reason: `Command passes dynamic variable target "${targetArg}" to printf -v.` };
+              return { reachesProduct: true, reason: onlyWhenRun(targetArg, 'printf -v') };
             }
             if (subscriptWritesProtected(targetArg, targetWord?.raw)) {
-              return { reachesProduct: true, reason: `Command array subscript "${targetArg}" in printf -v writes a protected or dynamic variable.` };
+              return { reachesProduct: true, reason: changesVariables(targetArg, 'printf -v') };
             }
             const bracket = targetArg.indexOf('[');
             const varName = (bracket >= 0 ? targetArg.slice(0, bracket) : targetArg).trim();
             if (varName && isProtectedEnvVarName(varName)) {
-              return { reachesProduct: true, reason: `Command assigns protected environment variable "${varName}" via printf -v.` };
+              return { reachesProduct: true, reason: changesVariables(varName, 'printf -v') };
             }
           }
           pi += shortV.step - 1;
@@ -1100,15 +1116,15 @@ function checkWalkedProgram(
           const targetWord = shortA.step === 2 ? prog.words[ri + 2] : prog.words[ri + 1];
           if (targetArg !== undefined) {
             if (targetWord?.built || /[$`]/.test(targetArg)) {
-              return { reachesProduct: true, reason: `Command passes dynamic variable target "${targetArg}" to read -a.` };
+              return { reachesProduct: true, reason: onlyWhenRun(targetArg, 'read -a') };
             }
             if (subscriptWritesProtected(targetArg, targetWord?.raw)) {
-              return { reachesProduct: true, reason: `Command array subscript "${targetArg}" in read -a writes a protected or dynamic variable.` };
+              return { reachesProduct: true, reason: changesVariables(targetArg, 'read -a') };
             }
             const bracket = targetArg.indexOf('[');
             const varName = (bracket >= 0 ? targetArg.slice(0, bracket) : targetArg).trim();
             if (varName && isProtectedEnvVarName(varName)) {
-              return { reachesProduct: true, reason: `Command assigns protected environment variable "${varName}" via read -a.` };
+              return { reachesProduct: true, reason: changesVariables(varName, 'read -a') };
             }
           }
           ri += shortA.step;
@@ -1129,15 +1145,15 @@ function checkWalkedProgram(
         const targetArg = prog.args[ri]!;
         const targetWord = prog.words[ri + 1];
         if (targetWord?.built || /[$`]/.test(targetArg)) {
-          return { reachesProduct: true, reason: `Command passes dynamic variable target "${targetArg}" to read.` };
+          return { reachesProduct: true, reason: onlyWhenRun(targetArg, 'read') };
         }
         if (subscriptWritesProtected(targetArg, targetWord?.raw)) {
-          return { reachesProduct: true, reason: `Command array subscript "${targetArg}" in read writes a protected or dynamic variable.` };
+          return { reachesProduct: true, reason: changesVariables(targetArg, 'read') };
         }
         const bracket = targetArg.indexOf('[');
         const varName = (bracket >= 0 ? targetArg.slice(0, bracket) : targetArg).trim();
         if (varName && isProtectedEnvVarName(varName)) {
-          return { reachesProduct: true, reason: `Command assigns protected environment variable "${varName}" via read.` };
+          return { reachesProduct: true, reason: changesVariables(varName, 'read') };
         }
       }
     }
@@ -1149,34 +1165,34 @@ function checkWalkedProgram(
         if (!afterOpts && (a === '--' || a === '-')) { afterOpts = true; continue; }
         if (!afterOpts && a.startsWith('-')) {
           if (w?.built || /[$`]/.test(a)) {
-            return { reachesProduct: true, reason: `Command passes dynamic option "${a}" to unset.` };
+            return { reachesProduct: true, reason: onlyWhenRun(a, 'unset') };
           }
           continue;
         }
         afterOpts = true;
         if (w?.built || /[$`]/.test(a)) {
-          return { reachesProduct: true, reason: `Command passes dynamic variable target "${a}" to unset.` };
+          return { reachesProduct: true, reason: onlyWhenRun(a, 'unset') };
         }
         if (subscriptWritesProtected(a, w?.raw)) {
-          return { reachesProduct: true, reason: `Command array subscript "${a}" in unset writes a protected or dynamic variable.` };
+          return { reachesProduct: true, reason: changesVariables(a, 'unset') };
         }
       }
     }
     if (GOODVIBES_BIN_NAMES.has(name)) {
       if (!SAFE_PRODUCT_READONLY_SUBCMD_RE.test(prog.args.join(' '))) {
-        return { reachesProduct: true, reason: 'Command invokes GoodVibes product binary.' };
+        return { reachesProduct: true, reason: 'It starts GoodVibes itself.' };
       }
       break;
     }
     if (TERMINAL_DRIVERS.has(name)) {
-      return { reachesProduct: true, reason: `Terminal multiplexer/driver "${name}" can run commands outside the gate.` };
+      return { reachesProduct: true, reason: runsUnseen(name) };
     }
     if (SCHEDULER_COMMANDS.has(name)) {
-      return { reachesProduct: true, reason: `Scheduler/automation command "${name}" can run commands outside the gate.` };
+      return { reachesProduct: true, reason: runsUnseen(name) };
     }
     if (DEBUGGER_COMMANDS.has(name)) {
       if (!SAFE_PRODUCT_READONLY_SUBCMD_RE.test(prog.args.join(' '))) {
-        return { reachesProduct: true, reason: `Debugger "${name}" can inspect host processes or execute arbitrary commands outside the gate.` };
+        return { reachesProduct: true, reason: runsUnseen(name) };
       }
       break;
     }
@@ -1243,24 +1259,15 @@ function checkWalkedProgram(
       if (isFileRedir) {
         const target = r.target.value;
         if (target && (r.target.built || !isAbsolute(target))) {
-          return {
-            reachesProduct: true,
-            reason: `Command redirection "${target}" targets a non-absolute path in an opaque working directory after dynamic or conditional cd.`,
-          };
+          return { reachesProduct: true, reason: folderUnknown(target) };
         }
       }
     }
     if (!isAbsolute(prog.rawProgram) && prog.rawProgram.includes('/')) {
-      return {
-        reachesProduct: true,
-        reason: `Relative executable "${prog.rawProgram}" runs in an opaque working directory after dynamic or conditional cd.`,
-      };
+      return { reachesProduct: true, reason: folderUnknown(prog.rawProgram) };
     }
     if (programNamesToCheck.some((n) => OPAQUE_CWD_IMPLICIT_CMDS.has(n))) {
-      return {
-        reachesProduct: true,
-        reason: `Command "${prog.program}" runs in an opaque working directory after dynamic or conditional cd.`,
-      };
+      return { reachesProduct: true, reason: worksInUnknownFolder(prog.program) };
     }
     if (!programNamesToCheck.some((n) => OPAQUE_CWD_NON_PATH_BUILTINS.has(n))) {
       for (let argIdx = 0; argIdx < prog.args.length; argIdx += 1) {
@@ -1269,10 +1276,7 @@ function checkWalkedProgram(
         for (const clean of extractArgPathCandidates(arg)) {
           if (!clean) continue;
           if (argBuilt || (!isAbsolute(clean) && !/^https?:\/\//i.test(clean) && !/^\d+$/.test(clean))) {
-            return {
-              reachesProduct: true,
-              reason: `Command "${prog.program}" uses non-absolute operand "${clean}" in an opaque working directory after dynamic or conditional cd.`,
-            };
+            return { reachesProduct: true, reason: argBuilt ? onlyWhenRun(clean, prog.program) : folderUnknown(clean) };
           }
         }
       }
@@ -1295,10 +1299,10 @@ function checkWalkedProgram(
     const target = r.target.value;
     if (!target) continue;
     if (PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(target, gvHomes))) {
-      return { reachesProduct: true, reason: `Command redirection "${target}" reaches GoodVibes state directory.` };
+      return { reachesProduct: true, reason: leadsHome(target) };
     }
     if (shellPathCandidateReachesHomes(target, cmdBase, gvHomes, homeDir, isAncestorTargetCmd, r.target.built, assignedValues, true)) {
-      return { reachesProduct: true, reason: `Command redirection "${target}" reaches GoodVibes state directory.` };
+      return { reachesProduct: true, reason: leadsHome(target) };
     }
   }
 
@@ -1319,15 +1323,12 @@ function checkWalkedProgram(
     const argWord = prog.words[argIdx + 1];
     const argBuilt = argWord?.built;
     if (argWord?.raw === '<xargs-stdin>' && !programNamesToCheck.every((n) => NON_PATH_XARGS_TARGETS.has(n))) {
-      return {
-        reachesProduct: true,
-        reason: `Command "${prog.program}" receives dynamic path/target operands from xargs stdin.`,
-      };
+      return { reachesProduct: true, reason: worksFromElsewhere('xargs', prog.program) };
     }
     for (const clean of extractArgPathCandidates(arg)) {
       if (!clean) continue;
       if (shellPathCandidateReachesHomes(clean, cmdBase, gvHomes, homeDir, isAncestorTargetCmd, argBuilt, assignedValues, isFileTakingCmd)) {
-        return { reachesProduct: true, reason: `Command argument "${clean}" reaches GoodVibes state directory.` };
+        return { reachesProduct: true, reason: leadsHome(clean) };
       }
     }
   }
@@ -1390,7 +1391,7 @@ export function reachesProductPastGate(
   const unclear = new Set<string>();
   const result = findReach(asWritten, expandedCommands, unclear);
   const path = [...unclear].find((one) => result.reason?.includes(`"${one}"`));
-  return path === undefined ? result : { ...result, reason: `Nobody can tell where "${path}" leads.` };
+  return path === undefined ? result : { ...result, reason: leadsNowhereKnown(path) };
 }
 
 function findReach(
@@ -1442,18 +1443,18 @@ function findReach(
   const candidateBaseDirs = new Set<string>([resolve(input.workspaceRoot)]);
   for (const wd of rawExtracted.workingDirs) {
     if (harnessPathReachesHomes(wd, input.workspaceRoot, gvHomes, homeDir, false)) {
-      return { reachesProduct: true, reason: `Working directory "${wd}" reaches or cannot be verified clear of GoodVibes state directory.` };
+      return { reachesProduct: true, reason: leadsHome(wd) };
     }
     const normWd = normalizeCandidatePath(wd, input.workspaceRoot, homeDir);
     if (normWd === null) {
-      return { reachesProduct: true, reason: `Working directory "${wd}" cannot be verified clear of GoodVibes state directory.` };
+      return { reachesProduct: true, reason: leadsNowhereKnown(wd) };
     }
     candidateBaseDirs.add(normWd);
   }
   // Even when `rawInput: {}` and `targetPaths: []`, reject actions whose workspaceRoot / working dir is inside GoodVibes state home.
   for (const baseDir of candidateBaseDirs) {
     if (pathTouchesOrContainsHome(baseDir, gvHomes, false)) {
-      return { reachesProduct: true, reason: `Working directory "${baseDir}" is inside GoodVibes state directory.` };
+      return { reachesProduct: true, reason: worksInHome(baseDir) };
     }
   }
   const cmdBaseDirs = [...candidateBaseDirs];
@@ -1463,7 +1464,7 @@ function findReach(
   if (hasMalformedRawInputCommands(input)) {
     return {
       reachesProduct: true,
-      reason: 'Malformed entry in rawInput.commands[] cannot be verified clear of GoodVibes state.',
+      reason: 'One of the commands it was given can\'t be read.',
     };
   }
   const envHit = checkRawInputEnv(input.rawInput, cmdBaseDirs, gvHomes, homeDir, baseToolName);
@@ -1482,21 +1483,21 @@ function findReach(
       seenRawBases.add(trimmedBase);
       const decodedBase = decodeFileUriStrict(trimmedBase);
       if (decodedBase === null) {
-        return { reachesProduct: true, reason: `Base directory "${trimmedBase}" is an invalid file URI.` };
+        return { reachesProduct: true, reason: leadsNowhereKnown(trimmedBase) };
       }
       const substitutedBase = substituteHarnessHomeVars(decodedBase, homeDir);
       if (substitutedBase === null) {
-        return { reachesProduct: true, reason: `Base directory "${trimmedBase}" cannot be verified clear of GoodVibes state directory.` };
+        return { reachesProduct: true, reason: leadsNowhereKnown(trimmedBase) };
       }
       const baseVariants = expandHarnessBraces(substitutedBase);
       if (baseVariants === null) {
-        return { reachesProduct: true, reason: `Base directory "${trimmedBase}" has unexpandable brace syntax.` };
+        return { reachesProduct: true, reason: leadsNowhereKnown(trimmedBase) };
       }
       for (const baseVariant of baseVariants) {
         if (HARNESS_GLOB_META_RE.test(baseVariant)) {
           for (const baseDir of candidateBaseDirs) {
             if (harnessVariantReachesHomes(baseVariant, baseDir, gvHomes, homeDir, true)) {
-              return { reachesProduct: true, reason: `Base directory pattern "${trimmedBase}" includes GoodVibes state directory.` };
+              return { reachesProduct: true, reason: leadsHome(trimmedBase) };
             }
           }
           continue;
@@ -1504,7 +1505,7 @@ function findReach(
         for (const baseDir of candidateBaseDirs) {
           const resolvedBase = normalizeCandidatePath(baseVariant, baseDir, homeDir);
           if (resolvedBase === null) {
-            return { reachesProduct: true, reason: `Base directory "${trimmedBase}" cannot be verified clear of GoodVibes state directory.` };
+            return { reachesProduct: true, reason: leadsNowhereKnown(trimmedBase) };
           }
           if (!candidateBaseDirs.has(resolvedBase) && !explicitBases.includes(resolvedBase)) {
             explicitBases.push(resolvedBase);
@@ -1528,7 +1529,7 @@ function findReach(
       if (pathTouchesOrContainsHome(baseDir, gvHomes, true)) {
         return {
           reachesProduct: true,
-          reason: `Search tool "${input.toolName}" in "${baseDir}" covers GoodVibes state directory.`,
+          reason: leadsHome(baseDir, input.toolName),
         };
       }
     }
@@ -1536,20 +1537,13 @@ function findReach(
 
   for (const p of allPaths) {
     if (PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(p, gvHomes))) {
-      return { reachesProduct: true, reason: `Target path "${p}" reaches GoodVibes state directory.` };
+      return { reachesProduct: true, reason: leadsHome(p) };
     }
     const isDirectoryGrantPath = isDirectoryGrantTool || directoryGrantSet.has(p);
     const checkAncestry = isSearchTool || isDirectoryGrantPath;
     for (const baseDir of allBaseDirs) {
       if (harnessPathReachesHomes(p, baseDir, gvHomes, homeDir, checkAncestry)) {
-        return {
-          reachesProduct: true,
-          reason: isDirectoryGrantPath
-            ? `Directory grant path "${p}" includes GoodVibes state directory.`
-            : isSearchTool
-              ? `Search path "${p}" includes GoodVibes state directory.`
-              : `Target path "${p}" resolves inside or cannot be verified clear of GoodVibes state directory.`,
-        };
+        return { reachesProduct: true, reason: leadsHome(p) };
       }
     }
   }
@@ -1562,7 +1556,7 @@ function findReach(
     if (codeReachesProduct(code, gvHomes)) {
       return {
         reachesProduct: true,
-        reason: `Inline code in "${input.toolName}" accesses GoodVibes state or dynamically resolves home/process/subprocess targets.`,
+        reason: scriptUsesMore(input.toolName),
       };
     }
   }
@@ -1572,7 +1566,7 @@ function findReach(
     if (PRODUCT_HOME_LITERAL_RE.test(named) || gvHomes.some((h) => named.includes(h))) {
       return {
         reachesProduct: true,
-        reason: `Binding value "${bindingVal}" in "${input.toolName}" reaches GoodVibes state directory.`,
+        reason: leadsHome(bindingVal, input.toolName),
       };
     }
     const looksLikePath =
@@ -1586,7 +1580,7 @@ function findReach(
         if (harnessPathReachesHomes(bindingVal, baseDir, gvHomes, homeDir, false)) {
           return {
             reachesProduct: true,
-            reason: `Binding value "${bindingVal}" in "${input.toolName}" resolves inside GoodVibes state directory.`,
+            reason: leadsHome(bindingVal, input.toolName),
           };
         }
       }
@@ -1633,26 +1627,18 @@ function findReach(
         },
       );
       if (walked.tooDeep || walked.scriptTooLarge || walked.unreadReasons.length > 0) {
-        const detail = walked.tooDeep
-          ? 'command nested too deeply to inspect'
-          : walked.scriptTooLarge
-            ? 'referenced script exceeds inspection size limit'
-            : walked.unreadReasons[0]!;
-        return {
-          reachesProduct: true,
-          reason: `Uninspectable command may reach GoodVibes state (${detail}).`,
-        };
+        return { reachesProduct: true, reason: whyUnread(walked) };
       }
       if (sawInlineCode) {
         return {
           reachesProduct: true,
-          reason: 'Inline interpreter code cannot be proven clear of GoodVibes state.',
+          reason: 'The code written into the command can\'t be checked.',
         };
       }
       if (reachingScriptPath !== undefined) {
         return {
           reachesProduct: true,
-          reason: `Script file "${reachingScriptPath}" accesses GoodVibes state or dynamically resolves home/process/subprocess targets.`,
+          reason: `"${reachingScriptPath}" can start other programs or use other files.`,
         };
       }
       if (unsandboxed && walked.binaryExecutables.length > 0) {
@@ -1663,7 +1649,7 @@ function findReach(
           if (!inSystemFolder) {
             return {
               reachesProduct: true,
-              reason: `Unsandboxed compiled executable "${binPath}" cannot be inspected clear of GoodVibes state.`,
+              reason: `"${binPath}" is a compiled program that runs outside the sandbox, and what it does can't be checked.`,
             };
           }
         }
@@ -1732,23 +1718,20 @@ function findReach(
           && !isLiteralShellTestCommand(unwrapped.rawHead)
           && (SHELL_GLOB_OR_VAR_RE.test(unwrapped.rawHead) || unwrapped.rawHead.includes('}'))
         ) {
-          return {
-            reachesProduct: true,
-            reason: `Command executable "${unwrapped.rawHead}" uses glob, brace, or dynamic expansion and cannot be statically verified.`,
-          };
+          return { reachesProduct: true, reason: onlyWhenRun(unwrapped.rawHead) };
         }
         for (const chdir of unwrapped.chdirArgs) {
           const nextDir = normalizeCandidatePath(chdir, cmdBase, homeDir);
           if (nextDir) {
             if (pathTouchesOrContainsHome(nextDir, gvHomes, false)) {
-              return { reachesProduct: true, reason: `Command wrapper changes directory into GoodVibes state home (${chdir}).` };
+              return { reachesProduct: true, reason: worksInHome(chdir) };
             }
             cmdBase = nextDir;
           }
         }
         if (GOODVIBES_BIN_NAMES.has(unwrapped.headBase)) {
           if (!SAFE_PRODUCT_READONLY_SUBCMD_RE.test(unwrapped.restAfterHead)) {
-            return { reachesProduct: true, reason: 'Command invokes GoodVibes product binary.' };
+            return { reachesProduct: true, reason: 'It starts GoodVibes itself.' };
           }
         }
         if (unwrapped.headBase === 'cd' || unwrapped.headBase === 'pushd') {
@@ -1773,7 +1756,7 @@ function findReach(
             if (unwrapped.headBase === 'pushd') dirStack.push(cmdBase);
             cmdBase = nextBase;
             if (pathTouchesOrContainsHome(cmdBase, gvHomes, false)) {
-              return { reachesProduct: true, reason: `Command changes directory into GoodVibes state home (${dest ?? '~'}).` };
+              return { reachesProduct: true, reason: worksInHome(dest ?? '~') };
             }
           }
           continue;
@@ -1795,11 +1778,11 @@ function findReach(
             const clean = ea.replace(/^["']|["']$/g, '');
             if (clean === '--') break;
             if (!(ea.startsWith("'") && ea.endsWith("'")) && /[$`]/.test(ea)) {
-              return { reachesProduct: true, reason: `Shell builtin "enable ${clean}" loads a native shared library or uses a dynamic option.` };
+              return { reachesProduct: true, reason: onlyWhenRun(clean, 'enable') };
             }
             if (!clean.startsWith('-') || clean === '-') break;
             if (clean.includes('f')) {
-              return { reachesProduct: true, reason: `Shell builtin "enable ${clean}" loads a native shared library or uses a dynamic option.` };
+              return { reachesProduct: true, reason: runsUncheckedCode(clean, 'enable') };
             }
           }
         }
@@ -1834,14 +1817,14 @@ function findReach(
           fallbackWriteState.opaqueWrite = true;
         }
         if (TERMINAL_DRIVERS.has(unwrapped.headBase)) {
-          return { reachesProduct: true, reason: `Terminal multiplexer/driver "${unwrapped.headBase}" can run commands outside the gate.` };
+          return { reachesProduct: true, reason: runsUnseen(unwrapped.headBase) };
         }
         if (SCHEDULER_COMMANDS.has(unwrapped.headBase)) {
-          return { reachesProduct: true, reason: `Scheduler/automation command "${unwrapped.headBase}" can run commands outside the gate.` };
+          return { reachesProduct: true, reason: runsUnseen(unwrapped.headBase) };
         }
         if (DEBUGGER_COMMANDS.has(unwrapped.headBase)) {
           if (!SAFE_PRODUCT_READONLY_SUBCMD_RE.test(unwrapped.restAfterHead)) {
-            return { reachesProduct: true, reason: `Debugger "${unwrapped.headBase}" can inspect host processes or execute arbitrary commands outside the gate.` };
+            return { reachesProduct: true, reason: runsUnseen(unwrapped.headBase) };
           }
           continue;
         }
@@ -1963,7 +1946,7 @@ function findReach(
           for (const clean of candidatesToCheck) {
             if (!clean) continue;
             if (shellPathCandidateReachesHomes(clean, cmdBase, gvHomes, homeDir, isAncestorTargetSeg, undefined, fallbackAssignedValues, wasRedir || isFileTakingSeg)) {
-              return { reachesProduct: true, reason: `Command argument "${clean}" reaches GoodVibes state directory.` };
+              return { reachesProduct: true, reason: leadsHome(clean) };
             }
           }
         }

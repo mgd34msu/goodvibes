@@ -218,7 +218,7 @@ describe('shell-ast braces, named-fd redirects, lexing, wrappers, interpreters, 
     chmodSync(benignSh, 0o755);
 
     const findFprint = walkShellCommand(`find . -maxdepth 0 ! -name -fprint -fprint ${benignSh} && ${benignSh}`, { cwd: root });
-    expect(findFprint.unreadReasons.some((r) => r.includes('modified earlier'))).toBe(true);
+    expect(findFprint.unreadReasons.some((r) => r.includes('is changed by the same command'))).toBe(true);
 
     const fdWalk = walkShellCommand(`fd . -C / -x sh -c 'rm -rf .' _ -C ${root} \\;`, { cwd: root });
     const rmProg = fdWalk.programs.find((p) => p.program === 'rm');
@@ -321,7 +321,7 @@ describe('shell-ast braces, named-fd redirects, lexing, wrappers, interpreters, 
     writeFileSync(benignSh, 'echo safe\n', 'utf8');
     chmodSync(benignSh, 0o755);
     const socatOpen = walkShellCommand(`socat - 'OPEN:"${benignSh}",creat' && ${benignSh}`, { cwd: root });
-    expect(socatOpen.unreadReasons.some((r) => r.includes('modified earlier'))).toBe(true);
+    expect(socatOpen.unreadReasons.some((r) => r.includes('is changed by the same command'))).toBe(true);
   });
 
   test('same-command script overwrites and visitedScripts cache invalidation catch cp -b/-Z, sed w/, sort -to -o, unzip/patch/wget/git, and post-export re-walks', () => {

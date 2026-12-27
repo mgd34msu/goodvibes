@@ -186,7 +186,7 @@ describe('shell-ast parsing, wrappers, builtins, and send-recipients', () => {
     ]) {
       const walked = walkShellCommand(cmd, { cwd: root });
       expect(
-        walked.unreadReasons.some((r) => r.includes('modified earlier') || r.includes('opaque file write')),
+        walked.unreadReasons.some((r) => r.includes('changed by the same command')),
         `expected TOCTOU unread for: ${cmd}`,
       ).toBe(true);
     }

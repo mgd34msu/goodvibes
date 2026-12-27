@@ -903,7 +903,7 @@ describe('Policy glob brackets, digit short-flag clusters, container/build/netwo
       ]) {
         const walked = walkShellCommand(sameCmd, { cwd: ws, readScripts: true });
         expect(
-          walked.unreadReasons.some((u) => /modified earlier in the same command/i.test(u)),
+          walked.unreadReasons.some((u) => /is changed by the same command/.test(u)),
           `expected same-command write unread for: ${sameCmd}; got ${JSON.stringify(walked.unreadReasons)}`,
         ).toBe(true);
       }
@@ -996,12 +996,12 @@ describe('Policy glob brackets, digit short-flag clusters, container/build/netwo
       writeFileSync(runScript, 'echo safe\n', 'utf8');
       const walkedBuild = walkShellCommand('docker build -o type=local,dest=. . && ./run.sh', { cwd: ws, readScripts: true });
       expect(
-        walkedBuild.unreadReasons.some((u) => /(?:modified earlier|opaque file write) in the same command/i.test(u)),
+        walkedBuild.unreadReasons.some((u) => /changed by the same command/.test(u)),
         `expected same-command write invalidation for docker build -o; got ${JSON.stringify(walkedBuild.unreadReasons)}`,
       ).toBe(true);
       const walkedIid = walkShellCommand('docker build --iidfile=run.sh . && ./run.sh', { cwd: ws, readScripts: true });
       expect(
-        walkedIid.unreadReasons.some((u) => /modified earlier in the same command/i.test(u)),
+        walkedIid.unreadReasons.some((u) => /is changed by the same command/.test(u)),
         `expected exact-file same-command write invalidation for docker build --iidfile; got ${JSON.stringify(walkedIid.unreadReasons)}`,
       ).toBe(true);
       const sameCmdEval = await gate.evaluate({

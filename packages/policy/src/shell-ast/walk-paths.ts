@@ -3,6 +3,19 @@ import { firstChars } from '@goodvibes/contracts';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isCaseInsensitivePlatform, resolvePathThroughSymlinks as throughSymlinks } from '@goodvibes/sandbox';
 import {
+  DOES_TOO_MUCH,
+  fileChangedBefore,
+  fileMayChangeBefore,
+  fileUnchecked,
+  folderUnknown,
+  isNotClosed,
+  isTooBig,
+  isTooMuch,
+  leadsNowhereKnown,
+  NESTED_TOO_DEEP,
+  onlyWhenRun,
+} from '../command-reasons.ts';
+import {
   collectFetchSameCommandWrites,
   matchesBoolLongOpt,
   matchesLongOpt,
@@ -214,29 +227,37 @@ export function readLocalScriptBounded(
   | { readonly ok: false; readonly tooLarge?: number; readonly isBinary?: boolean; readonly reason: string } {
   try {
     const st = statSync(filePath);
-    if (!st.isFile()) return { ok: false, reason: `Not a regular file: ${filePath}` };
-    if (st.size > maxBytes) return { ok: false, tooLarge: st.size, reason: `Script exceeds ${maxBytes} byte limit` };
+    if (!st.isFile()) return { ok: false, reason: `"${filePath}" isn't an ordinary file.` };
+    if (st.size > maxBytes) return { ok: false, tooLarge: st.size, reason: isTooBig(filePath) };
     const fd = openSync(filePath, 'r');
     try {
       const buf = Buffer.alloc(Math.min(st.size, maxBytes + 1));
       const n = readSync(fd, buf, 0, buf.length, 0);
-      if (n > maxBytes) return { ok: false, tooLarge: n, reason: `Script exceeds ${maxBytes} byte limit` };
+      if (n > maxBytes) return { ok: false, tooLarge: n, reason: isTooBig(filePath) };
       const slice = buf.subarray(0, n);
       // Detect NUL bytes anywhere in the bounded script: genuine ELF/Mach-O/PE binaries are classified
       // as `isBinary: true`, while arbitrary NUL-byte scripts (which bash still executes by ignoring NUL)
       // fail closed as unreadable scripts.
       if (slice.includes(0)) {
         if (hasNativeBinaryMagic(buf, n)) {
-          return { ok: false, isBinary: true, reason: `Binary executable: ${filePath}` };
+          return { ok: false, isBinary: true, reason: `"${filePath}" is a compiled program, and what it does can't be checked.` };
         }
-        return { ok: false, reason: `Script contains NUL byte and cannot be statically inspected: ${filePath}` };
+        return { ok: false, reason: fileUnchecked(filePath) };
       }
       return { ok: true, content: slice.toString('utf8') };
     } finally {
       closeSync(fd);
     }
   } catch (err) {
-    return { ok: false, reason: `Cannot read script "${filePath}": ${err instanceof Error ? err.message : String(err)}` };
+    const code = err instanceof Error && 'code' in err ? err.code : undefined;
+    return {
+      ok: false,
+      reason: code === 'ENOENT' || code === 'ENOTDIR'
+        ? `There is no file "${filePath}".`
+        : code === 'EACCES' || code === 'EPERM'
+          ? `GoodVibes may not open "${filePath}".`
+          : `"${filePath}" can't be opened: ${err instanceof Error ? err.message : String(err)}.`,
+    };
   }
 }
 
@@ -1561,14 +1582,14 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         const inner = end >= 0 ? text.slice(pos + 1, end) : text.slice(pos + 1);
         if (end < 0) {
           markDynamicVarMutation(targetState);
-          noteUnread(`Unclosed array subscript in "${text}"`);
+          noteUnread(isNotClosed(text));
         }
         if (recordArith) {
           inspectArithmeticExpr(inner, targetState, depth);
         }
         if (inner.includes('$') || inner.includes('`')) {
           markDynamicVarMutation(targetState);
-          noteUnread(`Dynamic array subscript in "${text}"`);
+          noteUnread(onlyWhenRun(text));
         }
         if (end < 0) break;
         pos = text.indexOf('[', end + 1);
@@ -1598,7 +1619,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
   ): void => {
     if (!expr || ctx.budgetExhausted) return;
     if (depth > ctx.maxDepth) {
-      noteTooDeep(`Arithmetic expression recursion exceeded ${ctx.maxDepth}`);
+      noteTooDeep(NESTED_TOO_DEEP);
       return;
     }
     recordArithmeticAssignments(expr, targetState);
@@ -1607,7 +1628,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
     const overflow = { truncated: false };
     extractEmbeddedSubstitutions(expr, subs, 0, false, overflow, currentShellSubs);
     if (overflow.truncated) {
-      noteUnread(`Arithmetic expression nesting exceeded cap in "${firstChars(expr, 80)}"`);
+      noteUnread(isTooMuch(firstChars(expr, 80)));
     }
     for (const csub of currentShellSubs) {
       walkText(csub, targetState, depth + 1);
@@ -1635,7 +1656,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         const inner = end >= 0 ? expr.slice(pos + 1, end) : expr.slice(pos + 1);
         if (inner.includes('$') || inner.includes('`')) {
           markDynamicVarMutation(targetState);
-          noteUnread(`Dynamic array subscript in arithmetic expression "${firstChars(expr, 80)}"`);
+          noteUnread(onlyWhenRun(firstChars(expr, 80)));
         }
         if (end < 0) break;
         pos = expr.indexOf('[', end + 1);
@@ -1651,7 +1672,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         if (targetState.opaqueVars.has(ident)) {
           seen.add(ident);
           markDynamicVarMutation(targetState);
-          noteUnread(`Arithmetic expression references opaque/untracked variable "${ident}"`);
+          noteUnread(onlyWhenRun(ident));
           const assignedVal = targetState.varValues.get(ident);
           if (assignedVal !== undefined) {
             inspectArithmeticExpr(assignedVal, targetState, depth + 1, seen);
@@ -1663,7 +1684,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
           if (targetState.varTrackingOverflowed) {
             seen.add(ident);
             markDynamicVarMutation(targetState);
-            noteUnread(`Arithmetic expression references variable "${ident}" after tracked-variable cap (${MAX_TRACKED_VARS}) overflowed`);
+            noteUnread(`The command sets too many variables to tell what "${ident}" stands for.`);
           }
           continue;
         }
@@ -1807,7 +1828,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
           inspectArithmeticExpr(sub, targetState, depth);
           if (sub.includes('$') || sub.includes('`')) {
             markDynamicVarMutation(targetState);
-            noteUnread(`Dynamic compound array subscript in "${firstChars(a.value, 80)}"`);
+            noteUnread(onlyWhenRun(firstChars(a.value, 80)));
           }
         }
       }
@@ -1820,7 +1841,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       if (!isNamerefDeclaration && name && targetState.namerefs.has(name)) {
         scanArraySubscripts(val, rawRhs, targetState, depth);
         markDynamicVarMutation(targetState);
-        noteUnread(`Assignment to nameref variable "${name}"`);
+        noteUnread(onlyWhenRun(name));
       }
       if (name) {
         targetState.envRevision += 1;
@@ -1896,7 +1917,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         inspectArithmeticExpr(val, targetState, depth);
         if (a.built && (rawEq < 0 || rawRhs.includes('$') || rawRhs.includes('`') || a.substitutions.length > 0)) {
           markDynamicVarMutation(targetState);
-          noteUnread(`Dynamic arithmetic assignment to integer variable "${name}"`);
+          noteUnread(onlyWhenRun(name));
         }
       }
       if (name === 'CDPATH') {
@@ -2068,7 +2089,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
   ): void => {
     const { knownFolders } = ctx;
     if (word.built || word.hasUnquotedGlob || word.hasUnquotedBrace) {
-      noteUnread(`Dynamic shell script path "${word.value}" is built at runtime`);
+      noteUnread(onlyWhenRun(word.value));
       if (propagateCwd) { markOpaqueControlFlow(state); state.mutations += 1; }
       return;
     }
@@ -2079,17 +2100,17 @@ export function createPathWalkHelpers(ctx: WalkContext) {
     }
     const classified = classifyShellPath(word, homeDir);
     if (classified.kind === 'opaque-tilde') {
-      noteUnread(`Opaque tilde script path "${classified.raw}" cannot be statically resolved`);
+      noteUnread(leadsNowhereKnown(classified.raw));
       if (propagateCwd) { markOpaqueControlFlow(state); state.mutations += 1; }
       return;
     }
     if (classified.kind === 'home' && state.homeMutated) {
-      noteUnread(`Tilde script path "${word.value}" after HOME mutation`);
+      noteUnread(folderUnknown(word.value));
       if (propagateCwd) { markOpaqueControlFlow(state); state.mutations += 1; }
       return;
     }
     if (classified.kind === 'relative' && state.cwdOpaque) {
-      noteUnread(`Relative script "${word.value}" after opaque directory change`);
+      noteUnread(folderUnknown(word.value));
       if (propagateCwd) { markOpaqueControlFlow(state); state.mutations += 1; }
       return;
     }
@@ -2098,7 +2119,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         ? classified.resolved
         : resolvePathFollowSymlinks(state.cwd, classified.value);
     if (state.opaqueWrite) {
-      noteUnread(`Script "${word.value}" executed after opaque file write in the same command`);
+      noteUnread(fileMayChangeBefore(word.value));
       if (propagateCwd) { markOpaqueControlFlow(state); state.mutations += 1; }
       return;
     }
@@ -2109,13 +2130,13 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       // keep lexical path if not yet resolvable
     }
     if (state.writtenPaths.has(resolved) || state.writtenPaths.has(realResolved)) {
-      noteUnread(`Script "${word.value}" was modified earlier in the same command`);
+      noteUnread(fileChangedBefore(word.value));
       if (propagateCwd) { markOpaqueControlFlow(state); state.mutations += 1; }
       return;
     }
     if (ctx.totalScriptReads >= 64) {
       if (propagateCwd) { markOpaqueControlFlow(state); state.mutations += 1; }
-      noteTooDeep(`Local script inspection cap (64) reached at "${resolved}"`);
+      noteTooDeep(DOES_TOO_MUCH);
       return;
     }
     if (propagateCwd) {

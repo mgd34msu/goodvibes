@@ -1,4 +1,5 @@
 import { basename, isAbsolute, join } from 'node:path';
+import { onlyWhenRun, usesMore, worksFromElsewhere } from '../command-reasons.ts';
 import {
   canDynamicWordBeFlag,
   CURL_LONG_VALUE_FLAGS,
@@ -80,16 +81,16 @@ export function matchWgetSideOutputLongOpt(
 
 /** Fail closed on `curl --expand-*` and `--config` (separate or `=`). */
 export function matchCurlFailClosedFlag(arg: string): string | undefined {
-  if (arg.startsWith('--expand-')) return `curl ${arg} (variable-expanded option)`;
-  if (arg === '--config' || arg.startsWith('--config=')) return `curl ${arg} (config file)`;
+  if (arg.startsWith('--expand-')) return onlyWhenRun(arg, 'curl');
+  if (arg === '--config' || arg.startsWith('--config=')) return usesMore(arg, 'curl');
   return undefined;
 }
 
 /** Fail closed on GNU-abbreviated `wget --config`, `--use-askpass`, and `--input-file`. */
 export function matchWgetFailClosedFlag(arg: string): string | undefined {
-  if (matchLongOpt(arg, '--config', 4) !== null) return `wget ${arg} (config file)`;
-  if (matchLongOpt(arg, '--use-askpass', 5) !== null) return `wget ${arg} (external askpass helper)`;
-  if (matchLongOpt(arg, '--input-file', 4) !== null) return `wget ${arg} (input file)`;
+  if (matchLongOpt(arg, '--config', 4) !== null) return usesMore(arg, 'wget');
+  if (matchLongOpt(arg, '--use-askpass', 5) !== null) return usesMore(arg, 'wget');
+  if (matchLongOpt(arg, '--input-file', 4) !== null) return worksFromElsewhere(arg, 'wget');
   return undefined;
 }
 
@@ -164,11 +165,11 @@ export function expandCurlBlockTargets(
  */
 export function inspectCurlWriteOutValue(value: string, built: boolean): FetchWriteDirectiveResult {
   if (built) {
-    return { targets: [], failClosedReason: `dynamic curl --write-out "${value}"` };
+    return { targets: [], failClosedReason: onlyWhenRun(value, 'curl') };
   }
   const trimmed = value.trim();
   if (trimmed.startsWith('@')) {
-    return { targets: [], failClosedReason: `curl --write-out "${trimmed}"` };
+    return { targets: [], failClosedReason: usesMore(trimmed, 'curl') };
   }
   const targets: Array<{ readonly value: string; readonly built: boolean }> = [];
   for (const m of value.matchAll(CURL_WRITE_OUT_OUTPUT_RE)) {
@@ -193,23 +194,20 @@ function isWgetFalseValue(rawVal: string): boolean {
  */
 export function inspectWgetExecuteDirective(directive: string, built: boolean): FetchWriteDirectiveResult {
   if (built) {
-    return { targets: [], failClosedReason: `dynamic wget --execute "${directive}"` };
+    return { targets: [], failClosedReason: onlyWhenRun(directive, 'wget') };
   }
   const eqIdx = directive.indexOf('=');
   if (eqIdx <= 0) {
     const bareKey = directive.trim().toLowerCase().replace(/[-_]/g, '');
     if (bareKey === 'useaskpass' || bareKey === 'input' || bareKey === 'inputfile' || bareKey === 'config') {
-      return { targets: [], failClosedReason: `wget --execute "${directive}"` };
+      return { targets: [], failClosedReason: usesMore(directive.trim(), 'wget') };
     }
     return { targets: [] };
   }
   const normKey = directive.slice(0, eqIdx).trim().toLowerCase().replace(/[-_]/g, '');
   const rawVal = directive.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, '').trim();
-  if (normKey === 'useaskpass') {
-    return { targets: [], failClosedReason: `wget --execute use_askpass "${rawVal}"` };
-  }
-  if (normKey === 'input' || normKey === 'inputfile' || normKey === 'config') {
-    return { targets: [], failClosedReason: `wget --execute ${normKey} "${rawVal}"` };
+  if (normKey === 'useaskpass' || normKey === 'input' || normKey === 'inputfile' || normKey === 'config') {
+    return { targets: [], failClosedReason: usesMore(directive.trim(), 'wget') };
   }
   if (!rawVal) {
     return { targets: [] };

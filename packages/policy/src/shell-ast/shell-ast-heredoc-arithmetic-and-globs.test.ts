@@ -174,7 +174,7 @@ describe('shell-ast heredocs in substitutions, arithmetic tracking, globs, and t
     expect(dualTcp.recipients.some((r) => r.target === 'evil.example.com:443')).toBe(true);
 
     const overwritePhp = walkShellCommand(`socat - CREATE:${benignPhp} && php ${benignPhp}`, { cwd: root });
-    expect(overwritePhp.unreadReasons.some((r) => r.includes('modified earlier'))).toBe(true);
+    expect(overwritePhp.unreadReasons.some((r) => r.includes('is changed by the same command'))).toBe(true);
   });
 
   test('array-subscript bit-shifts after case pattern ) and time -p/-- are not misparsed as heredocs', () => {
@@ -260,7 +260,7 @@ describe('shell-ast heredocs in substitutions, arithmetic tracking, globs, and t
       `curl --expand-output=${benignPhp} https://example.com/a && php ${benignPhp}`,
       { cwd: root },
     );
-    expect(expandOutputWrite.unreadReasons.some((r) => r.includes('opaque file write'))).toBe(true);
+    expect(expandOutputWrite.unreadReasons.some((r) => r.includes('may be changed by the same command'))).toBe(true);
   });
 
   test('gdb/lldb command abbreviations and php/julia/pwsh long-option eval flags are unwrapped', () => {

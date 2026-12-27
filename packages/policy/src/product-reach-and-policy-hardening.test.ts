@@ -861,8 +861,8 @@ describe('product-reach, never-run, commandPrefix, non-owner & source-screening 
       ];
 
       for (const [cmd, expectedPattern] of [
-        ...explicitOverwriteCmds.map((c) => [c, /modified earlier/i] as const),
-        ...opaqueOverwriteCmds.map((c) => [c, /opaque file write/i] as const),
+        ...explicitOverwriteCmds.map((c) => [c, /is changed by the same command/] as const),
+        ...opaqueOverwriteCmds.map((c) => [c, /may be changed by the same command/] as const),
       ]) {
         const walked = walkShellCommand(cmd, { cwd: ws, readScripts: true });
         if (cmd.includes('sh scripts/uninstall.sh')) {
@@ -907,7 +907,7 @@ describe('product-reach, never-run, commandPrefix, non-owner & source-screening 
       ]) {
         const walked = walkShellCommand(benignCmd, { cwd: ws, readScripts: true });
         expect(
-          walked.unreadReasons.some((r) => /modified earlier/i.test(r)),
+          walked.unreadReasons.some((r) => /changed by the same command/.test(r)),
           `benign command "${benignCmd}" must not flag script as modified`,
         ).toBe(false);
         const writeState = createSameCommandWriteState();

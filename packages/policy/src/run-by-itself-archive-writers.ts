@@ -3,6 +3,7 @@
  * used by `run-by-itself-mutation.ts`.
  */
 
+import { onlyWhenRun } from './command-reasons.ts';
 import { matchLongOpt } from './product-reach-paths.ts';
 import {
   CPIO_LONG_VALUE_FLAGS,
@@ -47,7 +48,7 @@ export function extractArchiveDirTreeWriteTargets(
       const built = Boolean(words[i + 1]?.built);
       if (!afterDash && a === '--') { afterDash = true; continue; }
       if (!afterDash && isDynamicOption(a, words[i + 1], built)) {
-        return { targets, dynamicError: `${program} uses dynamic option "${a}"` };
+        return { targets, dynamicError: onlyWhenRun(a, program) };
       }
       if (!afterDash && a.startsWith('-o')) {
         const dir = a.slice(2);
@@ -94,7 +95,7 @@ export function extractArchiveDirTreeWriteTargets(
       }
       prevFlagCouldTakeValue = false;
       if (!afterDash && isDynamicOption(a, words[i + 1], built)) {
-        return { targets, dynamicError: `cpio uses dynamic option "${a}"` };
+        return { targets, dynamicError: onlyWhenRun(a, program) };
       }
       if (afterDash || !a.startsWith('-') || a === '-') {
         positionals.push({ value: a, built, isDirTree: true });

@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { basename, relative } from 'node:path';
 import { notRunUnchecked, type ApprovalScope, type RiskClass } from '@goodvibes/contracts';
 import { hasSeveralNames, isPathAtOrInside, otherNamesIn } from '@goodvibes/sandbox';
+import { isTooBig, whyUnread } from './command-reasons.ts';
 import { describeModelUnavailableReason, modelDecidesAlone } from './gate-reading.ts';
 import { applyManagedPolicyToPermissionMode, type ManagedPolicy } from './managed-policy.ts';
 import {
@@ -148,7 +149,7 @@ function readForNeverRun(
           astUnread ??= reason;
         },
         onScriptTooLarge: (scriptPath) => {
-          astUnread ??= `script too large to inspect: ${scriptPath}`;
+          astUnread ??= isTooBig(scriptPath);
         },
         onTooDeep: (reason) => {
           astUnread ??= reason;
@@ -465,7 +466,9 @@ function checkOwnNeverRun(
     astUnread = inspectSedProgramsForShellExec(walkedByCwd, homeDir, workspaceRoot);
   }
   if (astUnread || cmdCandidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c))) {
-    return `Part of this command is only known when it runs${astUnread ? ` (${astUnread})` : ''}, so it can't be checked against your never-run rules.`;
+    return astUnread
+      ? `Part of this command can't be checked against your never-run rules. ${astUnread}`
+      : "Part of this command is only known when it runs, so it can't be checked against your never-run rules.";
   }
   return undefined;
 }
@@ -925,7 +928,7 @@ async function decide(
     && !noticed
     && (effectiveRiskClass === 'write' || effectiveRiskClass === 'exec' || effectiveRiskClass === 'admin' || hasShellCommands)
   ) {
-    const runByItselfTarget = detectRunByItselfMutation(
+    const byItself = detectRunByItselfMutation(
       plainReq,
       effectiveRiskClass,
       plainCommands,
@@ -934,20 +937,19 @@ async function decide(
       knownFolders,
       otherNames,
     );
-    if (runByItselfTarget) {
+    if (byItself) {
+      const [does, why] = typeof byItself === 'string'
+        ? [`it changes "${byItself}", which runs by itself later`, '']
+        : ['it may change something that runs by itself later', ` ${byItself.why}`];
       if (req.mode === 'plan') {
-        return {
-          action: 'deny',
-          reason: `Not in Plan mode: it changes "${runByItselfTarget}", which runs by itself later.`,
-          decidedBy: 'rule',
-        };
+        return { action: 'deny', reason: `Not in Plan mode: ${does}.${why}`, decidedBy: 'rule' };
       }
       const answer = held({
         action: 'ask',
-        reason: `It changes "${runByItselfTarget}", which runs by itself later without you being asked.`,
+        reason: `I${does.slice(1)} without you being asked.${why}`,
         decidedBy: 'rule',
         hardBoundary: true,
-      }, `it changes "${runByItselfTarget}", which runs by itself later`);
+      }, `${does}${why && `.${why}`}`);
       if (answer) return answer;
     }
   }
@@ -963,11 +965,11 @@ async function decide(
           if (req.mode === 'plan') {
             return {
               action: 'deny',
-              reason: `Not in Plan mode: ${opaqueReason}.`,
+              reason: `Not in Plan mode. ${opaqueReason}`,
               decidedBy: 'rule',
             };
           }
-          const answer = held({ action: 'ask', reason: `It can't be told where this would act: ${opaqueReason}.`, decidedBy: 'rule', hardBoundary: true }, opaqueReason);
+          const answer = held({ action: 'ask', reason: opaqueReason, decidedBy: 'rule', hardBoundary: true }, opaqueReason);
           if (answer) return answer;
         }
       }
@@ -1047,17 +1049,8 @@ async function decide(
           if (answer) return answer;
         }
         if (walked.tooDeep || walked.scriptTooLarge || walked.unreadReasons.length > 0) {
-          const detail = walked.tooDeep
-            ? 'it has too many commands inside each other'
-            : walked.scriptTooLarge
-              ? 'the script it runs is too big'
-              : walked.unreadReasons[0]!;
-          const answer = held({
-            action: 'ask',
-            reason: `Part of this command could not be read: ${detail}.`,
-            decidedBy: 'rule',
-            hardBoundary: true,
-          }, `part of the command could not be read (${detail})`);
+          const why = whyUnread(walked);
+          const answer = held({ action: 'ask', reason: why, decidedBy: 'rule', hardBoundary: true }, why);
           if (answer) return answer;
         }
       }

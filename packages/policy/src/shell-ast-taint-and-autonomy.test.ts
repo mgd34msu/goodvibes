@@ -143,7 +143,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
       expect(walkShellCommand('/usr/bin/$CMD', { cwd: ws }).unreadReasons.length).toBeGreaterThan(0);
       expect(walkShellCommand('cd /usr/bin && cd - && scripts/evil', { cwd: ws }).unreadReasons.length).toBeGreaterThan(0);
       expect(walkShellCommand('cd /usr/bin && cd "$DIR" && ./evil', { cwd: ws }).unreadReasons.length).toBeGreaterThan(0);
-      expect(gate.checkNeverRun('cd /usr/bin && cd - && scripts/evil', ws)).toContain('opaque');
+      expect(gate.checkNeverRun('cd /usr/bin && cd - && scripts/evil', ws)).toContain('only known when it runs');
 
       // Round-5 shell-ast cwdOpaque, dirStack, tilde, control-flow, and wrapper chdir regression proofs
       expect(walkShellCommand('cd /usr/bin && cd - && cd . && scripts/evil', { cwd: ws }).unreadReasons.length).toBeGreaterThan(0);

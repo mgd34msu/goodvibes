@@ -1261,10 +1261,16 @@ export function App() {
     });
   }, [activeCwd, activeSessionId, callWithStepUp, ensureSession, handleForkSession, handleNewChat, navigate, notify, openInspector, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, rights]);
 
+  /** The key of the last shortcut, for as long as nothing else was pressed. */
+  const shortcutKeyRef = useRef<string | undefined>(undefined);
+
   // Global keyboard shortcuts (Ctrl/Cmd+K/P, Ctrl/Cmd+J, Alt+N, Ctrl/Cmd+B, Ctrl/Cmd+,, Esc, ?)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       if (signedOut || e.defaultPrevented) return;
+      if (!e.repeat) shortcutKeyRef.current = undefined;
+      // Held down, it stays the one press it was, also when a window has opened since: the browser would print on Ctrl+P.
+      else if (shortcutKeyRef.current === e.code) { e.preventDefault(); return; }
       if (hasOpenModal()) return;
       const inInput = isEditableKeyTarget(e.target);
       const action = evaluateAppGlobalShortcut({
@@ -1280,39 +1286,37 @@ export function App() {
         activeElement: typeof document !== 'undefined' ? document.activeElement : null,
         doc: typeof document !== 'undefined' ? document : null,
       });
-      if (action === 'palette') {
+      if (action !== 'ignore' && action !== 'escape') {
         e.preventDefault();
+        shortcutKeyRef.current = e.code;
+        if (e.repeat) return;
+      }
+      if (action === 'palette') {
         setPaletteOpen((v) => !v);
         return;
       }
       if (action === 'inspector') {
-        e.preventDefault();
         toggleInspector();
         return;
       }
       if (action === 'new_chat') {
-        e.preventDefault();
         void handleNewChat();
         return;
       }
       if (action === 'artifacts') {
-        e.preventDefault();
         setArtifactsOpen((v) => !v);
         return;
       }
       if (action === 'sidebar') {
-        e.preventDefault();
         toggleSidebar();
         return;
       }
       if (action === 'settings') {
-        e.preventDefault();
         if (settingsOpen) setSettingsOpen(false);
         else openSettingsTab();
         return;
       }
       if (action === 'shortcuts') {
-        e.preventDefault();
         setShortcutsOpen((v) => !v);
         return;
       }

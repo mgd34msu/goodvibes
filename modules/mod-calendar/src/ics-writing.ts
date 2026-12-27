@@ -1,5 +1,5 @@
 /** Writes events as a calendar file (RFC 5545). */
-import { inSlices } from './ics-parts.ts';
+import { inSlices, type Slice } from './ics-parts.ts';
 import type { CalendarEventRecord } from './index.ts';
 import { clockAsUtcMs, clockToMs, isValidIanaTimeZone, utcToZonedWallClock } from './timezone.ts';
 import { timeZoneLines } from './zone-rules.ts';
@@ -161,7 +161,7 @@ export function exportEventsToIcs(events: readonly FileEvent[]): string {
 }
 
 /** The same for a calendar of any size, some milliseconds at a time. */
-export async function writeIcs(events: readonly FileEvent[], slice: (run: () => void) => void): Promise<string> {
+export async function writeIcs(events: readonly FileEvent[], slice: Slice): Promise<string> {
   const writing = new IcsFile(events).write();
   let text = '';
   await inSlices(() => {

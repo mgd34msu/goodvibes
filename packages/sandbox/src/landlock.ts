@@ -690,7 +690,7 @@ export function buildLandlockWrappedCommand(
   for (const top of options.around ?? []) grantRo(top, isV4GoodVibesWorktreePath(top, realHome));
   if (cwdIsReadOnly) {
     // Never add a read-only cwd to rwSet.
-    grantRo(realCwd, isRealCwdGoodVibesWorktree);
+    grantRo(realCwd, isRealCwdGoodVibesWorktree, readInPart);
   } else {
     grantRwExcludingSubtrees(realCwd, isRealCwdGoodVibesWorktree);
     // When realCwd had only nested extraRoBinds excluded (no sensitive read-denied subtrees),

@@ -26,7 +26,10 @@ import { setUpLfsHooks } from './lfs-hooks.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
 import { sessionPart } from './lock-limit.ts';
 import { withCheckedMounts } from './mount-check.ts';
-import { behindShell, detectMountHelper, helperArgs, helperList, LANDLOCK_HAS_SCOPES, type LaterCovers, mountArgs, mountsOf, type Mount, submoduleText } from './mounts.ts';
+import {
+  behindShell, detectMountHelper, type EarlyStart, helperList, helperStart, LANDLOCK_HAS_SCOPES, type LaterCovers, mountArgs, mountsOf, type Mount, submoduleText,
+  variableArgs,
+} from './mounts.ts';
 import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 import { IS_COMPILED, throughOwnBun } from './own-bun.ts';
 import { linksInOwnHome } from './own-home.ts';
@@ -45,12 +48,13 @@ import {
   isPathEqual,
   isPathStrictlyInside,
   isProtectedCoverRoot,
+  isStrictlyInOneOf as isStrictlyInsideAnyRoot,
   isV4GoodVibesWorktreePath,
   leadsElsewhere,
   listGoodVibesProductHomes,
   matchesForbiddenSystemPath,
-  pathEntryLstat as readPathEntry,
   remembered,
+  rememberedEntries,
   rememberedRealPaths,
   resolveRealOrParent as readRealPath,
 } from './paths.ts';
@@ -105,6 +109,8 @@ function othersByFolder(worktrees: Worktrees | null): ReadonlyMap<string, readon
 
 export interface WrappedCommand {
   readonly cmd: string[];
+  /** To start it in a sandbox that is there already (see "early-sandbox.ts"), where that can be. */
+  readonly early?: EarlyStart | undefined;
   readonly sandboxedWithBwrap: boolean;
   /**
    * How many processes of the sandbox stand above the command, one below the other: bubblewrap, and helpers that do something
@@ -145,6 +151,7 @@ function applyPostWrapResourceLimits(
     const cg = wrapWithLinuxCgroup(result.cmd, normalized);
     return {
       ...result,
+      early: undefined,
       cmd: cg.cmd,
       resourceLimitsApplied: cg.applied,
     };
@@ -166,8 +173,12 @@ const depthOf = (path: string): number => {
   return depth;
 };
 
-/** Order for paths of which one can lie in another. */
-const shallowFirst = (a: string, b: string): number => depthOf(a) - depthOf(b) || (a < b ? -1 : a > b ? 1 : 0);
+/** In an order for paths of which one can lie in another. */
+const shallowFirst = <T>(all: Iterable<T>, pathOf: (one: T) => string): T[] =>
+  Array.from(all, (one) => ({ one, path: pathOf(one), depth: depthOf(pathOf(one)) }))
+    .sort((a, b) => a.depth - b.depth || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    .map(({ one }) => one);
+const itself = (path: string): string => path;
 
 /**
  * A command in the process group of bubblewrap could end it with `kill 0`. So it gets another session. The shell leads
@@ -291,8 +302,9 @@ export function wrapContainedCommand(
   if (bwrap || seatbelt || landlock) {
     carryOverNewFiles();
     // The same paths are asked for again and again while one command is prepared.
-    const pathEntryLstat = remembered(readPathEntry);
+    const pathEntryLstat = rememberedEntries();
     const resolveRealOrParent = seatbelt ? remembered(readRealPath) : rememberedRealPaths(pathEntryLstat);
+    const isThere = (path: string): boolean => pathEntryLstat(path) !== null;
     const realCwd = assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
     if (options.isCheckedCwd && realCwd !== options.cwd) throw leadsElsewhere(options.cwd);
     assertLeadsWhereAdded(options.cwd, realCwd, true);
@@ -303,11 +315,11 @@ export function wrapContainedCommand(
     const realHome = rawHome ? resolveRealOrParent(rawHome) : '';
     const productHomes = listGoodVibesProductHomes(realHome);
     const relocatedEnvEntries = [
-      ...collectRelocatedSensitiveEnvPaths(realHome || rawHome),
+      ...collectRelocatedSensitiveEnvPaths(realHome || rawHome, process.env, undefined, isThere),
       ...otherBrowserFolders(realHome, [options.cwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? [])]),
     ];
     const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
-    const closedHomeSubpaths = realHome ? closedInHome(realHome) : [];
+    const closedHomeSubpaths = realHome ? closedInHome(realHome, isThere) : [];
     const deniedHomeTargets = [
       ...closedHomeSubpaths.map((s) => join(realHome, s)),
       ...productHomes,
@@ -721,7 +733,6 @@ export function wrapContainedCommand(
       ]);
       const hostBoundRoots: ReadonlySet<string> = new Set([realCwd, ...addedRoBinds, ...addedRwBinds, ...aroundToShow]);
       const writableBoundRoots: ReadonlySet<string> = new Set(cwdIsReadOnly ? addedRwBinds : [realCwd, ...addedRwBinds]);
-      const isStrictlyInsideAnyRoot = (targetPath: string, roots: ReadonlySet<string>): boolean => isInOneOf(dirname(resolve(targetPath)), roots);
       const isShown = (path: string): boolean => isInOneOf(path, hostBoundRoots);
       const shownLinks = ownFolders.length > 0 ? linksToFolders([rawHome], isShown) : [];
       /**
@@ -739,18 +750,18 @@ export function wrapContainedCommand(
       // `--bind realCwd realCwd` / `extraRwBindsArgs` (and overlay mounts) and BEFORE `sensitiveCovers`,
       // preventing writable root binds or intermediate overlays from overmounting nested RO binds.
       const preRwRoBinds: string[] = aroundToShow.flatMap((top) => ['--ro-bind', top, top]);
-      const postRwRoBindPaths: string[] = [];
+      const nestedRoPaths: string[] = [];
       for (const roPath of addedRoBinds) {
         if (isStrictlyInsideAnyRoot(roPath, writableBoundRoots)) {
-          postRwRoBindPaths.push(roPath);
+          nestedRoPaths.push(roPath);
         } else {
           preRwRoBinds.push('--ro-bind', realPlaces.get(roPath) ?? roPath, placeInView(roPath));
         }
       }
-      if (cwdIsNestedReadOnly && !postRwRoBindPaths.some((p) => isPathEqual(p, realCwd))) {
-        postRwRoBindPaths.push(realCwd);
+      if (cwdIsNestedReadOnly && !nestedRoPaths.some((p) => isPathEqual(p, realCwd))) {
+        nestedRoPaths.push(realCwd);
       }
-      postRwRoBindPaths.sort(shallowFirst);
+      const postRwRoBindPaths = shallowFirst(nestedRoPaths, itself);
       const postRwRoBindPathSet = new Set<string>(postRwRoBindPaths);
       const existingNestedRoDirSet = new Set<string>();
       for (const roPath of postRwRoBindPaths) {
@@ -761,14 +772,14 @@ export function wrapContainedCommand(
       }
       const isInsideExistingNestedRoDir = remembered((candidate) => isInOneOf(candidate, existingNestedRoDirSet));
       const isStrictlyInsideExistingNestedRoDir = (candidate: string): boolean => isStrictlyInsideAnyRoot(candidate, existingNestedRoDirSet);
-      const nonexistentNestedRoPaths = [...new Set(
+      const nonexistentNestedRoPaths = shallowFirst(new Set(
         safeExtraRoPaths.filter((roPath) =>
           isStrictlyInsideAnyRoot(roPath, writableBoundRoots)
           && !postRwRoBindPathSet.has(roPath)
           && !isInsideExistingNestedRoDir(roPath)
           && pathEntryLstat(roPath) === null,
         ),
-      )].sort(shallowFirst);
+      ), itself);
       const effectiveNonexistentNestedRoPaths: string[] = [];
       for (const roPath of nonexistentNestedRoPaths) {
         if (effectiveNonexistentNestedRoPaths.some((anc) => isPathAtOrInside(roPath, anc))) continue;
@@ -887,7 +898,7 @@ export function wrapContainedCommand(
         });
       }
       // Sort shallower targets first so deeper full-deny covers always mount on top of shallower read-only covers.
-      const sensitiveSpecs = [...sensitiveSpecMap.values()].sort((a, b) => shallowFirst(a.target, b.target));
+      const sensitiveSpecs = shallowFirst(sensitiveSpecMap.values(), ({ target }) => target);
       const sensitiveTargetSet = new Set(sensitiveSpecs.map((s) => s.target));
 
       // Linux VFS/bwrap hardening:
@@ -1048,7 +1059,7 @@ export function wrapContainedCommand(
         }
       }
       // So that nothing the command makes under the name of a browser's folder is there for a browser that is installed later.
-      const toCome = browsersToCome(realHome, 'linux').map((path) => ({ path, folder: dirname(path) }));
+      const toCome = browsersToCome(realHome, 'linux', isThere, resolveRealOrParent).map((path) => ({ path, folder: dirname(path) }));
       const foldersToCome = new Set(toCome.map(({ folder }) => folder));
       const alreadyThere = new Set<string>();
       for (let folder of foldersToCome) {
@@ -1090,7 +1101,7 @@ export function wrapContainedCommand(
       for (const folder of foldersInGit) overlayDirs.set(folder, folder);
       const closedInGit = [...replacedGits.flatMap(closedIn), ...[...othersInGit].flatMap(closedInOther)];
       const mountedInGit = new Set([...closedInGit, ...foldersInGit, ...replacedGits.flatMap((git) => [...git.onTheWay, ...othersIn(git)]), ...[...othersInGit].flatMap(closedInWorktree)]);
-      const sortedParentOverlays = [...overlayDirs.keys()].sort(shallowFirst);
+      const sortedParentOverlays = shallowFirst(overlayDirs.keys(), itself);
       const isDirectChildOfOverlay = (targetPath: string): boolean => overlayDirs.has(dirname(targetPath));
       const isInsideAnyOverlay = (targetPath: string): boolean =>
         sortedParentOverlays.some((overlayDir) => isPathStrictlyInside(targetPath, overlayDir));
@@ -1378,13 +1389,7 @@ export function wrapContainedCommand(
         ...(forGit?.writes ?? []).map((path) => ({ kind: 'bind', source: path, path, folder: true }) as const),
         ...missingLinks(forGit?.links ?? [], isShown),
       ];
-      const settingsArgs = [
-        ...(settingsAreCovered || forGit?.settings
-          ? ['--setenv', 'GIT_CONFIG_GLOBAL', settingsForGit ?? '/dev/null']
-          : settingsForGit ? ['--setenv', 'GIT_CONFIG_SYSTEM', settingsForGit] : []),
-        ...(isOnTwoDisks ? ['--setenv', 'GIT_DISCOVERY_ACROSS_FILESYSTEM', '1'] : []),
-        ...(options.settingsFolder ? ['HOME', 'XDG_CONFIG_HOME'].flatMap((name) => ['--setenv', name, '/run/goodvibes-settings']) : []),
-      ];
+      const variables: Record<string, string> = ownHome ? {} : { ...browserHome('/tmp') };
 
       const questions = helper?.canMake
         ? standIns?.answerAbout(boundGitFolders, isOfSession, unlessClosed((git, settings) => submoduleText(
@@ -1398,7 +1403,6 @@ export function wrapContainedCommand(
       const databases = options.isolateNetwork ? [] : databaseMounts(sessionFolder ? join(sessionFolder, 'tmp') : undefined);
       let mounts: readonly Mount[] = [...boundFolders, ...overlayMounts, ...covers, ...openInCovers, ...pointers, ...settingsMounts, ...databases];
       const tmpArgs = sessionFolder || helper ? [] : ['--tmpfs', '/tmp'];
-      let sessionArgs: readonly string[] = ownHome ? [] : Object.entries(browserHome('/tmp')).flatMap(([name, value]) => ['--setenv', name, value]);
       if (sessionFolder || helper) {
         mounts = [
           ...(sessionFolder ? [] : [{ kind: 'tmpfs' as const, source: '', path: '/tmp' }]),
@@ -1422,13 +1426,13 @@ export function wrapContainedCommand(
         const tmp = escapesRelative(inTmp) ? chosenTmp : join('/tmp', inTmp);
         const hasCache = Boolean(ownHome)
           || (realHome !== '' && (isShown(realHome) || addedRwBinds.some((path) => isPathAtOrInside(path, join(realHome, '.cache')))));
-        sessionArgs = [
-          ...sessionArgs,
-          ...['TMPDIR', 'TEMP', 'TMP'].flatMap((name) => ['--setenv', name, tmp]),
-          // Where the home folder isn't there, programs that can't do without a cache get one for the session.
-          ...(hasCache ? [] : ['--setenv', 'XDG_CACHE_HOME', '/tmp/.cache', '--setenv', 'npm_config_cache', '/tmp/.npm']),
-        ];
+        // Where the home folder isn't there, programs that can't do without a cache get one for the session.
+        Object.assign(variables, { TMPDIR: tmp, TEMP: tmp, TMP: tmp }, hasCache ? {} : { XDG_CACHE_HOME: '/tmp/.cache', npm_config_cache: '/tmp/.npm' });
       }
+      if (settingsAreCovered || forGit?.settings) variables['GIT_CONFIG_GLOBAL'] = settingsForGit ?? '/dev/null';
+      else if (settingsForGit) variables['GIT_CONFIG_SYSTEM'] = settingsForGit;
+      if (isOnTwoDisks) variables['GIT_DISCOVERY_ACROSS_FILESYSTEM'] = '1';
+      if (options.settingsFolder) for (const name of ['HOME', 'XDG_CONFIG_HOME']) variables[name] = '/run/goodvibes-settings';
       // A `config.worktree` that isn't there can't be closed, and what is mounted couldn't be deleted along with a worktree.
       const check = areChecked
         ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother, texts }) => ((isOwn || isOfAnother) && typeof texts['config.worktree'] === 'string' ? 'all' : 'nothing'), true)
@@ -1495,6 +1499,9 @@ export function wrapContainedCommand(
         ? [...withFirst(CLOSED_GIT_AT), ...before, ...withNamedGits(effectiveArgv, { folder: CLOSED_GIT_AT })]
         : [...before, ...effectiveArgv];
       const inSandbox = hasShell ? behindShell(command, Boolean(options.hasOwnTerminal)) : command;
+      const start = helper && standIns
+        ? helperStart(helper, { before: [bwrap, ...networkAndGroup], variables, file: standIns.keep(list.text), list, watched, cwd: realCwd }, inSandbox)
+        : undefined;
 
       return applyPostWrapResourceLimits(
         {
@@ -1507,11 +1514,9 @@ export function wrapContainedCommand(
                 keepFor: (pid: number) => standIns?.keepFor(pid),
               }
             : {}),
-          cmd: helper && standIns
-            ? [
-                bwrap, ...sessionArgs, ...settingsArgs, ...networkAndGroup,
-                ...helperArgs(helper, { file: standIns.keep(list.text), list, watched, cwd: realCwd }, inSandbox),
-              ]
+          early: start?.early,
+          cmd: start
+            ? start.cmd
             : [
                 bwrap,
                 '--ro-bind', '/usr', '/usr',
@@ -1525,10 +1530,9 @@ export function wrapContainedCommand(
                 '--proc', '/proc',
                 '--dev', '/dev',
                 ...tmpArgs,
-                ...sessionArgs,
+                ...variableArgs(variables),
                 ...mounts.flatMap(mountArgs),
                 ...closedFolders.flatMap((path) => ['--remount-ro', path]),
-                ...settingsArgs,
                 ...networkAndGroup,
                 '--chdir', realCwd,
                 '--cap-drop', 'ALL',

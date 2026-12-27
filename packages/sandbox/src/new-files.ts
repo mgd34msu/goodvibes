@@ -32,7 +32,7 @@ import { KeptRights, permissionsStay } from './kept-rights.ts';
 import { rightsInSubmodule } from './landlock.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { freeNameBeside, moveBeside, moveToFreeName, savedBeside } from './move-entry.ts';
-import { isPathAtOrInside, isStandInContentPath, listStandInRoots } from './paths.ts';
+import { isPathAtOrInside, isStandInContentPath, listStandInRoots, remembered } from './paths.ts';
 import { isProcessRunning, processName } from './process-start.ts';
 import { FolderRights, openForOwner, OWNER, removeAllSync, removeIfPossible, setMode, whileOpen } from './rights.ts';
 import { MADE, removeMadeFolders, RULES } from './seatbelt-start.ts';
@@ -245,7 +245,7 @@ function removeProtected(folder: string, rel: string): boolean {
 
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
-const firstPart = (rel: string): string => rel.split('/')[0] ?? rel;
+const firstPart = (rel: string): string => (rel.includes('/') ? rel.slice(0, rel.indexOf('/')) : rel);
 
 /** A real folder, and where the command sees what stands in for it. */
 export interface StandInPlace {
@@ -263,12 +263,10 @@ function lastChange(folder: string): string {
   return st ? `${st.mtimeNs / 1_000_000_000n}.${st.mtimeNs % 1_000_000_000n}` : '';
 }
 
-/** Whether something may be mounted on a file or on a folder. Undefined when there is nothing to mount any more. */
-function isFolderMount({ kind, source, folder }: Mount): boolean | undefined {
-  if (kind === 'tmpfs') return true;
-  if (folder !== undefined) return folder;
+/** Whether something is a folder. Undefined when it isn't there any more. */
+function isFolder(path: string): boolean | undefined {
   try {
-    return statSync(source).isDirectory();
+    return statSync(path).isDirectory();
   } catch {
     return undefined;
   }
@@ -334,7 +332,8 @@ export class StandInFolders {
     if (!root || service === null) return null;
     if (!checkedForAbandoned.has(root)) StandInFolders.finishAbandoned(homeDir);
     const key = JSON.stringify([root, places]);
-    const index = unused.findIndex((folders) => folders.key === key);
+    // The last ones, for which the next sandbox may have the mounts ready (see "early-sandbox.ts").
+    const index = unused.findLastIndex((folders) => folders.key === key);
     const [again] = index < 0 ? [] : unused.splice(index, 1);
     if (again?.canBeUsedAgain()) return again;
     again?.remove();
@@ -592,29 +591,41 @@ export class StandInFolders {
       links: new Map<string, string>(),
       points: new Map<string, boolean>(),
     }]));
+    // Hundreds of mounts are in a few folders, so what is above each of these is only gone through once.
+    const seen = new Set<string>();
+    const isKnownFolder = remembered(isFolder);
     for (const mount of mounts) {
-      let isDirect = true;
-      for (let end = mount.path.length, cut = mount.path.lastIndexOf('/'); cut > 0; end = cut, cut = mount.path.lastIndexOf('/', cut - 1)) {
-        const folder = wanted.get(mount.path.slice(0, cut));
-        const name = mount.path.slice(cut + 1, end);
-        if (folder && mount.kind === 'symlink') {
-          if (!isDirect) continue;
-          folder.links.set(name, mount.source);
-          linked.add(mount);
-        } else if (folder) {
-          if (mount.kind === 'bind-try' && isDirect) folder.bound.add(name);
-          else folder.covered.add(name);
-          const isFolder = isDirect ? isFolderMount(mount) : undefined;
-          if (isFolder !== undefined) folder.points.set(name, isFolder);
-        }
-        isDirect = false;
+      const { path, kind, source } = mount;
+      const cut = path.lastIndexOf('/');
+      const above = path.slice(0, cut);
+      const folder = wanted.get(above);
+      const name = path.slice(cut + 1);
+      if (kind === 'symlink') {
+        if (!folder) continue;
+        folder.links.set(name, source);
+        linked.add(mount);
+        continue;
+      }
+      if (folder) {
+        (kind === 'bind-try' ? folder.bound : folder.covered).add(name);
+        // Whether it is mounted on a folder or on a file.
+        const point = kind === 'tmpfs' ? true : mount.folder ?? isKnownFolder(source);
+        if (point !== undefined) folder.points.set(name, point);
+      }
+      for (let below = above; below !== '' && !seen.has(below); below = below.slice(0, below.lastIndexOf('/'))) {
+        seen.add(below);
+        const next = below.lastIndexOf('/');
+        wanted.get(below.slice(0, next))?.covered.add(below.slice(next + 1));
       }
     }
     // What is protected in each folder, by its path there. There are many of those, so it goes up from each of them.
     const protectedIn = new Map(this.folders.flatMap((f) => [this.seenAt.get(f.path) ?? f.target, f.target].map((base) => [base, new Set<string>()])));
-    for (const path of protectedPaths) {
-      for (let cut = path.lastIndexOf('/'); cut > 0; cut = path.lastIndexOf('/', cut - 1)) protectedIn.get(path.slice(0, cut))?.add(path.slice(cut + 1));
-    }
+    const listsFor = remembered((above): readonly (readonly [begin: number, list: Set<string>])[] => {
+      const list = protectedIn.get(above);
+      const others = above === '' ? [] : listsFor(above.slice(0, above.lastIndexOf('/')));
+      return list ? [[above.length + 1, list], ...others] : others;
+    });
+    for (const path of protectedPaths) for (const [begin, list] of listsFor(path.slice(0, path.lastIndexOf('/')))) list.add(path.slice(begin));
     const before = this.folders;
     this.folders = before.map((f) => {
       const seenAt = this.seenAt.get(f.path) ?? f.target;

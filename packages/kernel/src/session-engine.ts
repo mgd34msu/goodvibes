@@ -1830,6 +1830,11 @@ export class SessionEngine {
     readonly ownerAddresses?: readonly string[] | undefined;
     readonly ownerApproval?: OwnerApproval | undefined;
     readonly signal?: AbortSignal | undefined;
+    /**
+     * For calls that are judged side by side but get their cards one after the other: called before a card is shown, and over
+     * when the one before is answered. `true` when there was one, whose answer can hold for this call too.
+     */
+    readonly cardTurn?: (() => Promise<boolean>) | undefined;
   }): Promise<{
     readonly allowed: boolean;
     readonly scope: ApprovalScope;
@@ -1966,26 +1971,28 @@ export class SessionEngine {
       }
     }
     const overrides = this.getSessionOverrides(input.sessionId);
-    const mode = this.permissionModeOf(input.sessionId);
+    const levelNow = () => ({
+      mode: this.permissionModeOf(input.sessionId),
+      autonomyLevel: this.effectiveAutonomyLevel(input.sessionId),
+    });
     const effectiveParty: TurnInputParty =
       overrides?.turnInputParty?.party === 'other'
         ? overrides.turnInputParty
         : input.turnInputParty ?? overrides?.turnInputParty ?? { party: 'owner' };
-    const effectiveAutonomy = this.effectiveAutonomyLevel(input.sessionId);
-    const useAutonomousHigh = mode === 'jev-decides' && effectiveAutonomy === 'high';
     // Runs nobody watches (schedules, workflows, incoming events) follow the chosen level like any session.
     const forOwner = effectiveParty.party === 'owner';
     // `high`, `max` and `yolo` approve network use.
-    const keepsNetwork = forOwner && (mode === 'just-vibes' || mode === 'yolo' || useAutonomousHigh);
+    const keepsNetwork = ({ mode, autonomyLevel }: ReturnType<typeof levelNow>): boolean =>
+      forOwner && (mode === 'just-vibes' || mode === 'yolo' || (mode === 'jev-decides' && autonomyLevel === 'high'));
     const networkFor = (isolateNetwork: boolean | undefined, runsLikeMax = false) =>
-      keepsNetwork || runsLikeMax
+      keepsNetwork(policyReq) || runsLikeMax
         ? { isolateNetwork: false, allowNetworkOnce: true }
         : isolateNetwork !== undefined ? { isolateNetwork } : {};
     let requestContext: RequestContext | undefined;
-    const policyReq = {
+    let policyReq = {
+      ...levelNow(),
       sessionId: input.sessionId,
       userSessionId: this.userSessionOf(input.sessionId),
-      autonomyLevel: effectiveAutonomy,
       conversation: () => (requestContext ??= this.requestContext(input.sessionId)),
       workspaceRoot: input.workspaceRoot,
       toolName: input.toolName,
@@ -2001,7 +2008,6 @@ export class SessionEngine {
       turnInputParty: effectiveParty,
       goodvibesHomes: input.goodvibesHomes,
       ...(input.sandboxed !== undefined ? { sandboxed: input.sandboxed } : {}),
-      mode,
       ...(effectiveOutgoingFields ? { outgoingFields: effectiveOutgoingFields } : {}),
       ...(effectiveExactMatchFields ? { exactMatchFields: effectiveExactMatchFields } : {}),
       ...(input.replyToEnvelopeSenders ? { replyToEnvelopeSenders: input.replyToEnvelopeSenders } : {}),
@@ -2014,7 +2020,26 @@ export class SessionEngine {
       ...(effectiveRawInput !== input.rawInput && effectiveRawInput ? { updatedInput: effectiveRawInput } : {}),
       ...(hookAdditionalContext ? { additionalContext: hookAdditionalContext } : {}),
     };
+    const rules = input.cardTurn ? this.policy.listRules() : [];
     let decision = await this.policy.evaluate(policyReq);
+    const isKept = (): boolean => decision.action !== 'deny' && this.policy.matchKept(policyReq, decision.deletes ?? [], 'allow') !== undefined;
+    if (
+      input.cardTurn
+      && (decision.action === 'ask' || (decision.action === 'allow' && hookRequestedAsk && !isKept()))
+      && (!input.autonomous || input.interactiveOwnerPresent)
+      && await input.cardTurn()
+    ) {
+      // Judged anew only when the answer can be another one by now: the decision model takes a moment.
+      const rulesNow = this.policy.listRules();
+      const level = levelNow();
+      if (
+        level.mode !== policyReq.mode || level.autonomyLevel !== policyReq.autonomyLevel
+        || rulesNow.length !== rules.length || rulesNow.some((rule, i) => rule !== rules[i])
+      ) {
+        policyReq = { ...policyReq, ...level };
+        decision = await this.policy.evaluate(policyReq);
+      }
+    }
     if (this.disposed || this.sink.isClosed()) {
       return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
     }
@@ -2038,7 +2063,7 @@ export class SessionEngine {
       this.activeToolMeta.set(metaKey, { ...meta, deletes: decision.deletes });
       if (meta.shown) this.emitToolCall(input.sessionId, input.turnId, meta.shown);
     }
-    if (hookRequestedAsk && !this.policy.matchKept(policyReq, decision.deletes ?? [], 'allow')) {
+    if (hookRequestedAsk && !isKept()) {
       const mergedReason = decision.action === 'allow'
         ? (hookAskReason ?? 'Pre-tool hook requested owner confirmation')
         : (hookAskReason ? `${decision.reason}; ${hookAskReason}` : decision.reason);
@@ -2080,7 +2105,7 @@ export class SessionEngine {
 
     // On another machine there is no network that could be closed.
     const needsNetworkReview =
-      !keepsNetwork
+      !keepsNetwork(policyReq)
       && !runsOnAnotherMachine(input.toolName)
       && (input.riskClass === 'exec' || input.riskClass === 'network' || Boolean(effectiveCommand))
       && decision.isolateNetwork === true;

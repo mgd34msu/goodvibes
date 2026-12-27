@@ -7,6 +7,7 @@ import {
 } from '../index.ts';
 import { resolveContainedWorkspaceBinds, resolveWorkspaceRoots } from '../multi-workspace.ts';
 import { parseToolInput } from '../tool-input.ts';
+import type { WhyGone } from './python-variables.ts';
 
 export interface PythonPtcSecurityPosture {
   readonly backend: 'local-contained';
@@ -19,19 +20,20 @@ export interface PythonPtcSecurityPosture {
   readonly primaryReadOnly: boolean;
 }
 
-export function shouldRespawnForPosture(
-  existing: PythonPtcSecurityPosture,
-  desired: PythonPtcSecurityPosture,
-): boolean {
-  if (existing.backend !== desired.backend) return true;
-  if (existing.useSandbox !== desired.useSandbox) return true;
-  if (existing.workspaceRoot !== desired.workspaceRoot) return true;
-  if (existing.extraRwBindsKey !== desired.extraRwBindsKey) return true;
-  if (existing.extraRoBindsKey !== desired.extraRoBindsKey) return true;
-  if (existing.primaryReadOnly !== desired.primaryReadOnly) return true;
-  if (!existing.requireBoundary && desired.requireBoundary) return true;
-  if (!existing.isolateNetwork && desired.isolateNetwork) return true;
-  return false;
+/** Why a script can't run in the program that is there. Whether it may use the network decides which program that is. */
+export function whyNewProgram(existing: PythonPtcSecurityPosture, desired: PythonPtcSecurityPosture): WhyGone | undefined {
+  if (
+    existing.backend !== desired.backend
+    || existing.useSandbox !== desired.useSandbox
+    || existing.primaryReadOnly !== desired.primaryReadOnly
+    || (!existing.requireBoundary && desired.requireBoundary)
+  ) return 'rights';
+  if (
+    existing.workspaceRoot !== desired.workspaceRoot
+    || existing.extraRwBindsKey !== desired.extraRwBindsKey
+    || existing.extraRoBindsKey !== desired.extraRoBindsKey
+  ) return 'folders';
+  return undefined;
 }
 
 export function resolveDesiredPythonPtcPosture(

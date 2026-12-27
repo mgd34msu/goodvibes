@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { ToolRegistry } from '@goodvibes/tools-core';
+import { pathsOverlap, ToolRegistry } from '@goodvibes/tools-core';
 import {
   classifyProviderFailure,
   compactStructured,
@@ -10,7 +10,6 @@ import {
   ModelCatalogService,
   NativeAgentDriver,
   parseLocalEnvEndpoints,
-  pathsOverlap,
   ProviderHealthTracker,
   ProviderHttpError,
 } from './index.ts';

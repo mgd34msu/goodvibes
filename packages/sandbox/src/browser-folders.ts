@@ -89,17 +89,19 @@ export const isThere = (path: string): boolean => {
 /**
  * What to close to commands, given by paths that begin with `from`, such as `.config`. `real` is where that folder lies on
  * this computer. What comes back are paths in it. `allOf`: with the ones that aren't there yet but usual on this system.
+ * `has` says whether something is there, for whoever knows of many of them already.
  */
-export function browserFoldersIn(real: string, from = '', allOf?: 'macos' | 'linux'): string[] {
+export function browserFoldersIn(real: string, from = '', allOf?: 'macos' | 'linux', has = isThere): string[] {
+  const start = join(real, '/');
   return Object.entries(PLACES).flatMap(([folder, names]) => {
     if (from !== '' && folder !== from) return [];
     const inside = folder.slice(from.length);
-    const usual = allOf && (folder === '' || folder.startsWith('Library') === (allOf === 'macos')) ? names
-      : allOf === 'macos' && ['.config', '.cache'].includes(folder) ? names.filter((name) => LIKE_ON_LINUX.has(name)) : [];
-    const hasFolder = usual.length < names.length && (inside === '' || isThere(join(real, inside)));
+    const areAllUsual = allOf !== undefined && (folder === '' || folder.startsWith('Library') === (allOf === 'macos'));
+    const isUsual = (name: string): boolean => areAllUsual || (allOf === 'macos' && ['.config', '.cache'].includes(folder) && LIKE_ON_LINUX.has(name));
+    const hasFolder = !areAllUsual && (inside === '' || has(start + inside));
     return names.flatMap((name) => {
       const path = within(inside, name);
-      return usual.includes(name) || (hasFolder && isThere(join(real, path))) ? [path] : [];
+      return isUsual(name) || (hasFolder && has(start + path)) ? [path] : [];
     });
   });
 }

@@ -14,6 +14,24 @@ export interface FrameAddress {
   readonly frameId?: string | undefined;
 }
 
+/** A frame of a page that has controls in it. */
+export interface PlacedFrame {
+  readonly address: FrameAddress;
+  /** As the browser gives it, without the part after `#`. */
+  readonly url: string;
+  /** The frames around it, the nearest first and the page last. Missing when one of them isn't known. */
+  readonly around?: readonly FrameAround[] | undefined;
+}
+
+export interface FrameAround {
+  /** Its address, or where an empty page got its rights from. */
+  readonly url: string;
+  readonly frameId: string;
+  readonly cdpSessionId?: string | undefined;
+  /** The ID of the frame in it that this is around of. */
+  readonly holds: string;
+}
+
 export interface PageReading {
   readonly stop?: AbortSignal | undefined;
   /** The page has answered, and the reading begins. */
@@ -58,7 +76,7 @@ export interface BrowserControllerHost {
   readonly pendingCloseCleanups: Set<Promise<void>>;
   readonly internalControlSelectors: Map<string, Map<string, string>>;
   /** For each page, the frame of every control that is not in the page's own documents. */
-  readonly controlFrames: Map<string, Map<string, FrameAddress>>;
+  readonly controlFrames: Map<string, Map<string, PlacedFrame>>;
   /** For each page, the ref of every control in the last snapshot with what it was called, and the highest number given so far. */
   readonly controlRefs: Map<string, { readonly last: number; readonly refs: ReadonlyMap<string, string>; readonly names: Map<string, KnownName> }>;
   /** The whole text of the pages that were read without a browser. */
@@ -102,6 +120,7 @@ export interface BrowserControllerHost {
     readonly frameId?: string | undefined;
     readonly url?: string | undefined;
     readonly securityOrigin?: string | undefined;
+    readonly frameTree?: FrameTreeNode | undefined;
     readonly hasFrameTree: boolean;
   }>;
   evaluateInIsolatedWorld(
@@ -121,7 +140,6 @@ export interface BrowserControllerHost {
     readonly evalRes: Record<string, unknown>;
     readonly frameUrl?: string | undefined;
     readonly frameId?: string | undefined;
-    readonly frameTree?: FrameTreeNode | undefined;
     readonly isolated: boolean;
   }>;
   getLivePageUrl(pageId: string): Promise<string | undefined>;

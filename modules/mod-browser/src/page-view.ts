@@ -135,9 +135,10 @@ function describeMissing({ textChars, controls, frames }: MissingOfPage): string
     ...(leftOut.length > 0 ? [`The page is too large for the free memory of this computer. Missing here: ${leftOut.join(' and ')}.`] : []),
     ...[...new Set(frames)].map((site) => {
       const many = frames.filter((each) => each === site).length;
+      const from = site && ` from ${site}`;
       return many === 1
-        ? `The frame from ${site} is still loading or doesn't answer, so it is missing here.`
-        : `${many} frames from ${site} are still loading or don't answer, so they are missing here.`;
+        ? `${site ? 'The' : 'A'} frame${from} is still loading or doesn't answer, so it is missing here.`
+        : `${many} frames${from} are still loading or don't answer, so they are missing here.`;
     }),
   ].map((line) => `\n${line}`).join('');
 }

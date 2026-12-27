@@ -24,6 +24,7 @@ import {
   hasUnparseableMonetaryToken,
   parseDiscountMinorUnits,
   parseMinorUnits,
+  receiverOf,
   registrableDomain,
   repriceCheckout,
   type ApprovedCheckoutDecision,
@@ -7495,6 +7496,34 @@ describe('mod-payments', () => {
     expect(hasUnparseableMonetaryToken('Discount: -100.50 SFr', 'CHF', { allowCurrencyMarkedDiscounts: true })).toBe(false);
     expect(hasUnparseableMonetaryToken('Discount: -25.00 lei', 'RON', { allowCurrencyMarkedDiscounts: true })).toBe(false);
     expect(extractMonetaryMinorValues('Subtotal: 150.00 NIS, Discount: -50.00 NIS, Total: 100.00 NIS', 'ILS')).toEqual([15000, 10000]);
+  });
+
+  test('a card goes only into frames of the shop and of known payment services that lie in the shop\'s own page', () => {
+    const page = 'https://lamps.example.com/checkout';
+    const goesTo = (url: string, around: readonly string[] | undefined = [page], shop = 'lamps.example.com'): string => {
+      const receiver = receiverOf({ url, around }, shop);
+      return 'to' in receiver ? receiver.to : receiver.refused;
+    };
+    expect(goesTo('https://js.stripe.com/v3/card.html')).toBe('stripe.com');
+    expect(goesTo('https://checkoutshopper-live.adyen.com/form')).toBe('adyen.com');
+    expect(goesTo('https://pay.example.com/card')).toBe('pay.example.com');
+    expect(goesTo('https://js.stripe.com/card', ['https://pay.example.com/box', page])).toBe('stripe.com');
+    expect(goesTo('https://js.stripe.com/card', ['https://js.stripe.com/box', page])).toBe('stripe.com');
+
+    for (const stranger of ['https://ads.example.net/card', 'https://js.stripe.com.example.net/card', 'https://xjs.stripe.com/card', 'https://notadyen.com/card', 'https://adyen.com.example.net/card']) {
+      expect(goesTo(stranger)).toBe('unknown');
+    }
+    // Shops that share a host for shops are strangers to each other
+    expect(goesTo('https://thief.myshopify.com/card', ['https://lamps.myshopify.com/'], 'lamps.myshopify.com')).toBe('unknown');
+    expect(goesTo('http://js.stripe.com/card')).toBe('notSecure');
+    expect(goesTo('https://user:word@js.stripe.com/card')).toBe('notSecure');
+    expect(goesTo('data:text/html,card')).toBe('notSecure');
+    for (const around of [['https://partner.example.net/box', page], ['https://www.paypal.com/box', page], ['', page], ['http://pay.example.com/box', page]]) {
+      expect(goesTo('https://js.stripe.com/card', around)).toBe('inStranger');
+    }
+    expect(goesTo('https://pay.example.com/card', ['https://js.stripe.com/box', page])).toBe('inStranger');
+    expect('refused' in receiverOf({ url: 'https://js.stripe.com/card' }, 'lamps.example.com')).toBe(true);
+    expect('refused' in receiverOf({ url: 'https://js.stripe.com/card', around: [] }, 'lamps.example.com')).toBe(true);
   });
 
   test('CardMaterialRedactor scopes CVV redaction to the armed pageId when sessionId is omitted and cardMaterialMayGoInto splits camelCase identifiers', () => {

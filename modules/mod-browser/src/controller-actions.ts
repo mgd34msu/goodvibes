@@ -1,6 +1,5 @@
 import { firstChars } from '@goodvibes/contracts';
 import { CALL_LIMIT_MS, withCallLimit } from '@goodvibes/judgment';
-import { freeMemory } from '@goodvibes/sandbox';
 import {
   browserActionSafetyBattery,
   browserControlIdentityBattery,
@@ -8,8 +7,8 @@ import {
   pageContentBattery,
   pageSummaryBattery,
 } from './batteries.ts';
-import type { BrowserControllerHost, FrameAddress, KnownName } from './controller-host.ts';
-import { readOtherFrames } from './frames.ts';
+import type { BrowserControllerHost, FrameAddress, KnownName, PlacedFrame } from './controller-host.ts';
+import { readOtherFrames, readPageScript } from './frames.ts';
 import { PageBoxOpenError, type PageBox } from './page-box.ts';
 import {
   isPaymentCheckoutAction,
@@ -18,7 +17,6 @@ import {
 } from './order-submission.ts';
 import {
   buildControlSnapshot,
-  collectPageScript,
   FIND_ELEMENT_DEEP_HELPER,
   isFormSubmittingAction,
   keyCanSubmit,
@@ -43,19 +41,26 @@ import {
 
 /** The beginning of a page's text, which is kept with the page. */
 export const KEPT_TEXT_CHARS = 32 * 1024;
-/** How often each character of a page is in memory while the page is read, in the browser and here. */
-const COPIES_OF_A_PAGE = 16;
 /** So many fields that don't say what they are for the decision model is asked about, for one snapshot. */
 const FIELDS_ASKED_ABOUT = 6;
 
-/** A control keeps its ref while it has its name and its place in the page, and its ref never goes to another control. */
-function giveRefs(host: BrowserControllerHost, pageId: string, controls: readonly { readonly control: RawDomControl; readonly frame?: FrameAddress | undefined }[]): string[] {
+interface FoundControl {
+  readonly control: RawDomControl;
+  readonly frame?: PlacedFrame | undefined;
+}
+
+/**
+ * A control keeps its ref while it has its name and its place in the page, and its ref never goes to another control.
+ * `withFrames` is false when the frames of the page were not read this time: their refs stay as they were.
+ */
+function giveRefs(host: BrowserControllerHost, pageId: string, controls: readonly FoundControl[], withFrames: boolean): string[] {
   const before = host.controlRefs.get(pageId);
   let last = before?.last ?? 0;
-  const refs = new Map<string, string>();
+  const isInFrame = (key: string): boolean => !key.startsWith('[null');
+  const refs = new Map<string, string>(withFrames ? [] : [...before?.refs ?? []].filter(([key]) => isInFrame(key)));
   const names = new Map<string, KnownName>();
   const given = controls.map(({ control, frame }) => {
-    const key = JSON.stringify([frame, control.selector, control.tag, control.inputType, control.name]);
+    const key = JSON.stringify([frame?.address, control.selector, control.tag, control.inputType, control.name]);
     const ref = (refs.has(key) ? undefined : before?.refs.get(key)) ?? `e${last += 1}`;
     refs.set(key, ref);
     names.set(ref, { name: control.name });
@@ -130,17 +135,18 @@ export async function snapshotControlsInternalImpl(
       return secretContained && !allowInternalContainedText ? redactedSnap : rawSnap;
     }
 
-    const script = collectPageScript(Math.floor(freeMemory() / COPIES_OF_A_PAGE));
-    const { evalRes: res, frameUrl: authoritativeSnapUrl, frameTree } = await host.evaluateInIsolatedWorld(cdp, script, { reading: { stop } });
+    const script = readPageScript();
+    const { evalRes: res, frameUrl: authoritativeSnapUrl } = await host.evaluateInIsolatedWorld(cdp, script, { reading: { stop } });
     if (!host.pages.has(pageId) || host.cdpClients.get(pageId) !== cdp) {
       throw new Error(`Browser page "${pageId}" was closed while capturing control snapshot.`);
     }
     const rawStr = ((res['result'] as { value?: unknown } | undefined)?.value ?? '{}') as string;
     const parsed = JSON.parse(rawStr) as CollectedPage;
     const controls = Array.isArray(parsed.controls) ? parsed.controls : [];
-    // What a purchase is checked against is the shop's own page, never a frame in it.
-    const readFrames = !allowInternalContainedText && !preContained;
-    const otherFrames = readFrames ? await readOtherFrames(host, cdp, pageId, frameTree, script, stop) : { frames: [], missing: [] };
+    // What a purchase is checked against is the shop's own page, never a frame in it. On a page that holds a card the frames
+    // are read for their fields, so that the CVV can still go into one of them: what is typed into them and their text stay hidden.
+    const readFrames = !allowInternalContainedText;
+    const otherFrames = readFrames ? await readOtherFrames(host, cdp, pageId, script, stop) : { frames: [], missing: [] };
     stop?.throwIfAborted();
 
     // Optionally run System One `browserControlIdentityBattery` on ambiguous unnamed text inputs.
@@ -192,12 +198,12 @@ export async function snapshotControlsInternalImpl(
     const rawLiveUrl = resolvedLive ? resolvedLive.safe.toString() : livePage.url;
     const storedPageUrl = resolvedLive ? resolvedLive.cleanUrl : host.scrubForPage(livePage.url, pageId, livePage.sessionId);
     const snapUrl = resolvedLive ? resolvedLive.markedUrl : storedPageUrl;
-    const shownFrames = postContained ? [] : otherFrames.frames;
-    const found: { readonly control: RawDomControl; readonly frame?: FrameAddress | undefined }[] = [
+    const shownFrames = otherFrames.frames;
+    const found: FoundControl[] = [
       ...enrichedControls.map((control) => ({ control })),
-      ...shownFrames.flatMap((frame) => frame.controls.map((control) => ({ control: { ...control, frame: frame.host }, frame: frame.address }))),
+      ...shownFrames.flatMap((frame) => frame.controls.map((control) => ({ control: { ...control, frame: frame.host }, frame: frame.placed }))),
     ];
-    const refs = giveRefs(host, pageId, found);
+    const refs = giveRefs(host, pageId, found, readFrames);
     const pageText = [
       parsed.text ?? '',
       ...(readFrames ? parsed.frameTexts ?? [] : []).map((text) => `[Frame]\n${text.trim()}`),
@@ -207,7 +213,7 @@ export async function snapshotControlsInternalImpl(
     const missing = {
       textChars: leftOut.reduce((sum, each) => sum + each.textChars, 0),
       controls: leftOut.reduce((sum, each) => sum + each.controls, 0),
-      frames: postContained || !readFrames ? [] : [...(parsed.waitingFrames ?? []), ...otherFrames.missing],
+      frames: readFrames ? [...(parsed.waitingFrames ?? []), ...otherFrames.missing] : [],
     };
     const rawSnap = buildControlSnapshot({
       pageId,
@@ -419,7 +425,7 @@ export async function actRefInternalImpl(
 
     const effectiveKey = input.action === 'press' ? (input.key ?? 'Enter') : input.key;
     const rawTargetSelector = ctrl ? host.resolveInternalSelector(pageId, ctrl) : '';
-    const frameOf = (ref: string): FrameAddress | undefined => host.controlFrames.get(pageId)?.get(ref);
+    const frameOf = (ref: string): FrameAddress | undefined => host.controlFrames.get(pageId)?.get(ref)?.address;
     const frame = ctrl ? frameOf(ctrl.ref) : undefined;
     let gatedBySnapshot = false;
     let liveGated = false;

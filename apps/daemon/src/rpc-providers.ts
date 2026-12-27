@@ -79,6 +79,7 @@ import {
 } from './mcp-manager.ts';
 import { pagesOf } from './mcp-pages.ts';
 import { mcpSignInKey, registerMcpSignInRpcs } from './mcp-sign-ins.ts';
+import { pinModels, pinnedModels, takeChosenModels, unpinModels } from './pinned-models.ts';
 import { askingDevice } from './rpc-program-sign-ins.ts';
 import {
   emitPluginChangedEvent,
@@ -99,6 +100,7 @@ const signedInTo = (service: string, key: string): string =>
 
 /** With `false` the answer has what is there now. `plugin.changed` says when a plugin has come up that was still being loaded. */
 const WAIT_FOR_PLUGINS = z.boolean().optional();
+const ModelIdSchema = z.string().trim().min(1);
 
 function constantTimeEqualUtf8(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
@@ -1405,6 +1407,31 @@ export function registerProviderRpcs(
         ...(p?.includeModelsDev !== undefined ? { includeModelsDev: p.includeModelsDev } : {}),
       }, call?.signal);
       return withPluginsModels(withProgramsModels(refreshed, p?.providerId), p?.providerId);
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'models.pinned',
+    riskClass: 'read',
+    description: 'The models that are pinned, and those that were chosen last for a chat',
+    inputSchema: z.object({}).optional(),
+    handler: async () => pinnedModels(sink),
+  });
+
+  ctx.registerRpc({
+    method: 'models.pin',
+    riskClass: 'write',
+    description: 'Pin models, so that they stand first in the list of every app, or take them down from there',
+    inputSchema: z.object({
+      models: z.array(ModelIdSchema),
+      pinned: z.boolean(),
+      chosen: z.array(ModelIdSchema).optional().describe('Models that were chosen last, the newest first, where an app has kept them itself so far'),
+    }),
+    handler: async ({ models, pinned, chosen }) => {
+      if (pinned) pinModels(daemon, models);
+      else unpinModels(daemon, models);
+      if (chosen) takeChosenModels(daemon, chosen);
+      return pinnedModels(sink);
     },
   });
 

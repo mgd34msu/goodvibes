@@ -255,7 +255,7 @@ describe('regressions', () => {
       for (const tc of startupBlocked) {
         const res = await callRpc(restarted.url, nonAdminToken, tc.method, tc.params);
         expect(res.ok).toBe(false);
-        expect(res.message ?? '').toMatch(/none of the projects|workspace|may only/i);
+        expect(res.message ?? '').toMatch(/none of the projects|outside the folder of the project|may only/i);
       }
     } finally {
       await restarted.stop();

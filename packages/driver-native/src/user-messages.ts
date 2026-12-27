@@ -30,9 +30,12 @@ interface UserMessage {
 export const fillerBefore = (next: { readonly role: string } | undefined): { role: 'assistant'; content: string; isFiller: true }[] =>
   (next?.role === 'user' ? [{ role: 'assistant', content: 'Compacted context received. Resuming from current state.', isFiller: true }] : []);
 
+/** The messages that somebody wrote: what is told of a conversation is told of these. */
+export const withoutFillers = <M extends { readonly isFiller?: boolean | undefined }>(messages: readonly M[]): M[] =>
+  messages.filter(({ isFiller }) => !isFiller);
+
 /** How many messages there are for the user. */
-export const messageCount = (messages: readonly { readonly isFiller?: boolean | undefined }[]): number =>
-  messages.reduce((count, { isFiller }) => (isFiller ? count : count + 1), 0);
+export const messageCount = (messages: readonly { readonly isFiller?: boolean | undefined }[]): number => withoutFillers(messages).length;
 
 export const isSummary = (m: UserMessage): boolean =>
   m.role === 'user' && (m.content.startsWith(COMPACTION_HANDOFF_HEADER) || m.content.startsWith(TRIMMED_HANDOFF_HEADER));

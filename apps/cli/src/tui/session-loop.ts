@@ -126,7 +126,7 @@ import { mustFillAgain, whatStays } from './fill-again.ts';
 import {
   filterProviderModalEntries,
   newConnectionEntry,
-  resolveModelWorkspaceView,
+  placeModels,
   type CompactionHistoryEntry,
   type DriverModalEntry,
   type ExposureEntry,
@@ -151,6 +151,7 @@ import {
   sweepPaletteReplies,
   type OscReplyEvent,
 } from './palette-probe.ts';
+import { followPinnedModels, readPinnedModels, showModels } from './pinned-models.ts';
 import { noteProgramAccounts, openProgramAccounts, refreshProgramAccounts } from './program-accounts.ts';
 import { openPurchases } from './purchase-screen.ts';
 import { openSshScreen } from './ssh-screen.ts';
@@ -638,7 +639,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
                 : 'paid',
           source: 'builtin',
           available: p.configured,
-          ...(m === curModel ? { pinned: true } : {}),
+          ...(m === curModel ? { isCurrent: true } : {}),
         });
       }
     }
@@ -696,24 +697,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
                 : 'paid',
           source: isLive ? 'live' : 'builtin',
           available: p.configured || isLive,
-          ...(qualified === curModel ? { pinned: true } : {}),
+          ...(qualified === curModel ? { isCurrent: true } : {}),
         });
       }
     }
     return { models, discoveredCount };
-  };
-
-  const clampModelWorkspaceSelection = (wm: Extract<ActiveWorkspaceModal, { kind: 'model' }>): void => {
-    const flatLen = resolveModelWorkspaceView({
-      models: wm.models,
-      providerNames: wm.providerNames,
-      selectedProvider: wm.selectedProvider,
-      query: wm.query,
-      categoryFilter: wm.categoryFilter,
-      availableOnly: wm.availableOnly,
-      groupBy: wm.groupBy,
-    }).flat.length;
-    wm.selectedIndex = flatLen > 0 ? Math.max(0, Math.min(wm.selectedIndex, flatLen - 1)) : 0;
   };
 
   const triggerModelWorkspaceRefresh = (
@@ -737,14 +725,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
         const curModel = getActiveSession(tui).model;
         if (res && Array.isArray(res.models) && res.models.length > 0) {
-          wm.models = res.models.map((m) => mapRpcModelToEntry(m, curModel));
+          showModels(wm, { models: res.models.map((m) => mapRpcModelToEntry(m, curModel)) });
           wm.lists = modelListsOf(res);
-          clampModelWorkspaceSelection(wm);
           if (force) {
             const asked = res.refreshedProviders ?? 0;
             const isCatalogNew = res.modelsDevStatus === 'fetched' || res.modelsDevStatus === 'not-modified';
             const from = [asked > 0 ? `${asked} provider${asked === 1 ? '' : 's'}` : '', isCatalogNew ? 'models.dev' : ''].filter(Boolean);
-            const count = `${wm.models.length.toLocaleString()} models`;
+            const count = `${res.models.length.toLocaleString()} models`;
             const without = providersWithoutList(res).map((id) => wm.providerNames[id] ?? id);
             wm.statusNotice = from.length === 0
               ? failedNotice(`${count}, but no list could be read again`)
@@ -756,9 +743,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         const fallback = await discoverModelsViaLegacyRpcs();
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
         if (fallback.models.length > 0) {
-          wm.models = fallback.models;
+          showModels(wm, { models: fallback.models });
           wm.lists = { fetchedAt: Date.now() };
-          clampModelWorkspaceSelection(wm);
         }
         if (force) {
           wm.statusNotice = fallback.discoveredCount > 0
@@ -772,16 +758,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           const fallback = await discoverModelsViaLegacyRpcs();
           if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
           if (fallback.models.length > 0) {
-            wm.models = fallback.models;
+            showModels(wm, { models: fallback.models });
             wm.lists = { fetchedAt: Date.now() };
-            clampModelWorkspaceSelection(wm);
           }
           wm.statusNotice = fallback.discoveredCount > 0
             ? doneNotice(`${fallback.models.length} models. ${OLDER_SERVICE}`)
             : failedNotice(OLDER_SERVICE);
           return;
         }
-        const isEmpty = wm.models.length === 0;
+        const isEmpty = wm.models.every((m) => m.isUnlisted);
         if (force || isEmpty) wm.statusNotice = failure(whyNotLoaded(err), `The models could not be ${isEmpty ? 'loaded' : 'refreshed'}`);
       })
       .finally(() => {
@@ -883,9 +868,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const res = await tui.client.call<RpcModelCatalogResponse>('models.catalog', { waitForPlugins: false }).catch(() => null);
       if (isPast() || !res?.models?.length) return;
       const curModel = getActiveSession(tui).model;
-      wm.models = res.models.map((m) => mapRpcModelToEntry(m, curModel));
+      showModels(wm, { models: res.models.map((m) => mapRpcModelToEntry(m, curModel)) });
       wm.lists = modelListsOf(res);
-      clampModelWorkspaceSelection(wm);
     } else {
       const providers = await loadProvidersForModal();
       if (isPast()) return;
@@ -1833,9 +1817,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         return;
       }
       const curModel = getActiveSession(tui).model;
-      const [{ answer: catRes, problem }, provListRes] = await Promise.all([
+      const [{ answer: catRes, problem }, provListRes, places] = await Promise.all([
         answered('The models', tui.client.call<RpcModelCatalogResponse>('models.catalog', { waitForPlugins: false })),
         tui.client.call<{ providers?: Array<{ id: string; displayName?: string; name?: string }> }>('providers.list', { waitForPlugins: false }).catch(() => null),
+        readPinnedModels(tui.client),
       ]);
       if (isStaleOpen()) return;
       const providerNames: Record<string, string> = {};
@@ -1855,7 +1840,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const nextModelModal: Extract<ActiveWorkspaceModal, { kind: 'model' }> = {
         kind: 'model',
         sessionId: openSessionId,
-        models,
+        models: places ? placeModels(models, places) : models,
+        places,
         providerNames,
         selectedProvider: matchedExactProvider,
         query: matchedExactProvider ? '' : initQ,
@@ -3237,6 +3223,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
     if (reconnectedNow || st.connectionChanges !== prevState.connectionChanges) void refreshConnections(tui, actions);
     else if (st.listChanges?.models !== prevState.listChanges?.models) void refreshOpenModelList();
+    if (reconnectedNow || st.listChanges?.pinnedModels !== prevState.listChanges?.pinnedModels) void followPinnedModels(tui, actions);
     if (st.drivers !== prevState.drivers) noteDriverStatuses(tui, st.drivers);
     if (!reconnectedNow && st.programAccounts !== prevState.programAccounts) noteProgramAccounts(tui, actions);
     if (reconnectedNow) {

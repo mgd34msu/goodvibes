@@ -26,6 +26,7 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     title: 'Models',
     actions: [
       { id: 'model.select', label: 'Use selected model / open provider', defaultBindings: ['enter'] },
+      { id: 'model.pin', label: 'Pin the model, or take that back', defaultBindings: ['right'] },
       { id: 'model.category', label: 'Next price group', defaultBindings: ['tab'] },
       { id: 'model.group', label: 'Next way to group them', defaultBindings: ['ctrl+g'] },
       { id: 'model.available-only', label: 'Show only what is ready, or all', defaultBindings: ['ctrl+a'] },

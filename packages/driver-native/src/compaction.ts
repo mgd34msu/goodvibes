@@ -21,6 +21,7 @@ import {
   shortened,
   userMessagesLimit,
   userMessagesSection,
+  withoutFillers,
   withoutUserMessages,
 } from './user-messages.ts';
 
@@ -935,13 +936,13 @@ export function compactSmallWindow(
     throw new NothingToCompactError('Unable to drop older messages without breaking turn structure');
   }
   const cleanTail = units.slice(chosenUnitStart).flat();
-  const droppedCount = nonSystem.length - cleanTail.length;
-  if (droppedCount <= 0 || cleanTail.length === 0) {
+  const dropped = withoutFillers(units.slice(0, chosenUnitStart).flat());
+  if (dropped.length === 0 || cleanTail.length === 0) {
     throw new NothingToCompactError('Unable to drop older messages without breaking turn structure');
   }
-  const written = userMessagesSection(units.slice(0, chosenUnitStart).flat(), userMessagesLimit(contextWindow));
+  const written = userMessagesSection(dropped, userMessagesLimit(contextWindow));
   const notice = [
-    `${COMPACTION_HANDOFF_HEADER}\nDropped ${droppedCount} older message(s) to fit the model's small context window.`,
+    `${COMPACTION_HANDOFF_HEADER}\nDropped ${dropped.length} older message(s) to fit the model's small context window.`,
     ...(written ? [written] : []),
   ].join('\n\n');
   return {
@@ -1246,7 +1247,7 @@ export async function scoreCompactionQuality(input: {
 
   try {
     throwIfCompactionAborted(input.signal);
-    const views = buildJudgedViews(input.sourceMessages, input.compactedMessages);
+    const views = buildJudgedViews(withoutFillers(input.sourceMessages), withoutFillers(input.compactedMessages));
     const [retRun, fidRes] = await Promise.all([
       COMPACTION_RETENTION_BATTERY.run(input.judgmentPort, { source: views.source, compacted: views.compacted }, {
         ...(input.signal ? { signal: input.signal } : {}),
@@ -1463,6 +1464,7 @@ function fitSummaryTextToTokenBudget(
   return best;
 }
 
+/** `older` is what a summary is made of, `tail` stays as it is. */
 function partitionForCompaction(
   nonSystem: readonly CompactableMessage[],
   contextWindow: number,
@@ -1473,7 +1475,7 @@ function partitionForCompaction(
   // Reserve both the minimum summary budget AND any assistant bridge turn so `tail` never
   // has to be silently dropped after summarization.
   const maxTailBudget = Math.max(0, bodyBudget - minSummaryReserve - COMPACTION_BRIDGE_RESERVE_TOKENS);
-  if (estimateConversationTokens(tail) <= maxTailBudget) return { older, tail };
+  if (estimateConversationTokens(tail) <= maxTailBudget) return { older: withoutFillers(older), tail };
 
   const units = groupAtomicUnits(tail);
   // What the model cannot do without stays, however long it is.
@@ -1491,7 +1493,7 @@ function partitionForCompaction(
     start += 1;
     skipOrphans();
   }
-  return { older: [...older, ...units.slice(0, start).flat()], tail: units.slice(start).flat() };
+  return { older: withoutFillers([...older, ...units.slice(0, start).flat()]), tail: units.slice(start).flat() };
 }
 
 /** The beginning of a summary: that it is one, and what the user wrote in the messages it stands for. */
@@ -1915,11 +1917,11 @@ export async function distillConversation(
   const reserved = Math.min(DISTILLER_RESERVED_TOKENS, Math.floor(options.contextWindow / 2));
   const maxTranscriptChars = Math.max(4_000, (options.contextWindow - reserved) * 4);
   const units = groupAtomicUnits(nonSystem);
-  const readCount = units.slice(0, firstUnread(units)).flat().length;
-  const formattedLines = older.map((m, i) => {
+  const unread = new Set(units.slice(firstUnread(units)).flat());
+  const formattedLines = older.map((m) => {
     const text = stripReinjectedInstructions(withoutUserMessages(m));
     // One that was too long to be read is not read by the way of its summary either.
-    const body = i < readCount ? text : clipHeadTail(text, MAX_UNREAD_CHARS);
+    const body = unread.has(m) ? clipHeadTail(text, MAX_UNREAD_CHARS) : text;
     const toolsSuffix = m.toolCalls && m.toolCalls.length > 0
       ? ` [toolCalls: ${m.toolCalls.map((t) => `${t.name}(${firstChars(t.arguments, 300)})`).join(', ')}]`
       : '';

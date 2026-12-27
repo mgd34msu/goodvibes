@@ -436,6 +436,8 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'memory.usageStats': 'agent',
   'memory.vectorStats': 'agent',
   'models.catalog': 'ui',
+  'models.pin': 'ui',
+  'models.pinned': 'ui',
   'models.refresh': 'ui',
   'modules.list': 'ui',
   'modules.setEnabled': 'ui',

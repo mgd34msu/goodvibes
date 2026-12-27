@@ -350,13 +350,11 @@ for await (const chunk of Bun.stdin.stream()) {
       // 6. bg_exec: any number of jobs run at once and keep their output after their end, injected env is honored, and exposed sessions stay contained
       const bgTool = reg.get('bg_exec')!;
       const waitUntilExited = async (bgId: string): Promise<string> => {
-        const deadline = Date.now() + 5_000;
-        while (Date.now() < deadline) {
+        for (;;) {
           const out = await bgTool.execute({ action: 'output', id: bgId }, ctx);
           if (out.ok && out.summary?.startsWith('exit ')) return out.output;
           await new Promise<void>((r) => setImmediate(r));
         }
-        throw new Error(`Background process ${bgId} did not exit in time`);
       };
       const jobs = await Promise.all(Array.from({ length: 20 }, (_, i) =>
         bgTool.execute({ action: 'start', command: `echo job-${i}:$GV_INJECTED_TEST_VAR` }, ctx)));

@@ -7,6 +7,7 @@ import {
   stripInvisibleFormatChars,
   type MinorUnits,
 } from './money.ts';
+import type { NextStep, StepPage } from './next-step.ts';
 
 export interface OrderAnswerTiming {
   /** How long a changed page has to stay the same before the decision model reads it. */
@@ -137,9 +138,19 @@ export interface OrderAnswer {
   readonly refusedQuestion?: string | undefined;
   /** What the other places show now that wasn't there before. */
   readonly elsewhere?: readonly AnswerElsewhere[] | undefined;
+  /** Where the checkout goes on, when the press seems to have sent no order. */
+  readonly next?: NextStep | undefined;
 }
 
-/** A frame on the page in which the order can be answered as well, or a page that led to this one, with its title. */
+/** What stands beside the page a button was pressed on, and where the checkout goes on by that and by the page itself. */
+export interface Beside {
+  readonly places: readonly OtherPlace[];
+  /** The windows of the shop and of payment services that were opened from it. */
+  readonly opened?: readonly StepPage[] | undefined;
+  readonly next?: NextStep | undefined;
+}
+
+/** A frame on the page in which the order can be answered as well, or a page that led to this one or that it opened, with its title. */
 export interface OtherPlace {
   readonly id: string;
   readonly url: string;
@@ -165,8 +176,9 @@ export const wholeText = ({ textExcerpt, frameTexts = [] }: { readonly textExcer
 /**
  * Waits for the shop's answer after the order button was pressed: a new page, a changed part of the same page or of a
  * frame in it, or a message box. A window of a payment service can also close itself, and the page that opened it answers.
- * It stops as soon as the wording shows the outcome, and otherwise when the page stays as it is and a decision model can
- * read it, or when the time is up. A frame or a page that goes away has no answer in it, and what is there then counts.
+ * It stops as soon as the wording shows the outcome or the checkout goes on to its next step, and otherwise when the page
+ * stays as it is and a decision model can read it, or when the time is up. A frame or a page that goes away has no answer in
+ * it, and what is there then counts.
  */
 export async function waitForOrderAnswer(input: {
   readonly engine: CheckoutBrowserEngine;
@@ -175,8 +187,9 @@ export async function waitForOrderAnswer(input: {
   readonly before: { readonly url: string; readonly title: string; readonly text: string; readonly elsewhere: readonly OtherPlace[] };
   /** The pages that led to this one, each with the next one before it. */
   readonly ledBy: readonly string[];
-  /** The other places in which the order can be answered, as they are now. Asked only while the page itself has no answer. */
-  readonly readElsewhere: () => Promise<readonly OtherPlace[]>;
+  readonly isCardIn: boolean;
+  /** Asked only while the page itself has no answer. `page` is what is known of that now; without it, it has closed itself. */
+  readonly readElsewhere: (page?: Omit<StepPage, 'pageId'>) => Promise<Beside>;
   /** Whether a page belongs to a payment service. */
   readonly isServiceAt: (url: string) => boolean;
   /** What a page says by its wording. */
@@ -198,12 +211,17 @@ export async function waitForOrderAnswer(input: {
   /** The page as it was at the last look. While it stays the same it isn't read again. */
   let last: { readonly url: string; readonly title: string; readonly text: string; readonly messages: number } | undefined;
   let elsewhere: readonly AnswerElsewhere[] = [];
+  let next: NextStep | undefined;
   const start = Date.now();
   let changedAt = start;
+  const isWorking = ({ text }: AnswerElsewhere): boolean => STILL_WORKING_RE.test(text);
+  const isNextWorking = (): boolean => next !== undefined && (next.pageId === pageId ? working : elsewhere.some((each) => each.place.id === next?.pageId && isWorking(each)));
   /** What is new in the other places. One that is as it was at the last look isn't read again. */
-  const lookElsewhere = async (): Promise<readonly AnswerElsewhere[]> => {
-    const places = await input.readElsewhere().catch(() => []);
-    const found = await Promise.all(places.map(async (place) => {
+  const lookElsewhere = async (page?: Omit<StepPage, 'pageId'>): Promise<readonly AnswerElsewhere[]> => {
+    const beside: Beside = await input.readElsewhere(page).catch(() => ({ places: [] }));
+    if (beside.next?.pageId !== next?.pageId || beside.next?.isSure !== next?.isSure) changedAt = Date.now();
+    next = beside.next;
+    const found = await Promise.all(beside.places.map(async (place) => {
       const known = elsewhere.find((each) => each.place.id === place.id);
       if (known && known.place.url === place.url && known.place.title === place.title && known.place.text === place.text) return known;
       const old = before.elsewhere.find(({ id }) => id === place.id);
@@ -254,16 +272,20 @@ export async function waitForOrderAnswer(input: {
           }
           working = STILL_WORKING_RE.test(`${newTitle}\n${text}`);
         }
-        if (answer.reading && !(working && answer.reading.byOrderNumber)) break;
       }
+      const ofPage = answer.reading && !(working && answer.reading.byOrderNumber) ? answer.reading : undefined;
+      // As long as no card is in, a page that speaks of a code or a refusal can still be the next step.
+      if (snap && ofPage && (input.isCardIn || ofPage.status === 'confirmed')) break;
       if (snap || isClosed) {
-        const now = await lookElsewhere();
-        const isWorking = ({ text }: AnswerElsewhere): boolean => STILL_WORKING_RE.test(text);
+        const now = await lookElsewhere(snap ? { url: snap.url, asks: snap.asks ?? [], isEmpty: !wholeText(snap).trim() && snap.controls.length === 0 } : undefined);
         if (now.length !== elsewhere.length || now.some((each, i) => each.place.id !== elsewhere[i]!.place.id || each.text !== elsewhere[i]!.text)) changedAt = Date.now();
         elsewhere = now;
-        if (elsewhere.some((each) => each.reading && !(each.reading.byOrderNumber && isWorking(each)))) break;
+        const found = elsewhere.flatMap((each) => (each.reading && !(each.reading.byOrderNumber && isWorking(each)) ? [each.reading] : []));
+        if (found.some(({ status }) => status === 'confirmed') || (next?.isSure && !isNextWorking())) break;
+        if (ofPage || found.length > 0) break;
         const still = Date.now() - changedAt >= settleMs;
         const isAnswered = (answer.text !== '' && !isClosed) || elsewhere.length > 0;
+        if (still && next && !isNextWorking()) break;
         if (still && !working && !elsewhere.some(isWorking) && (isAnswered ? input.modelReads : refusedQuestion !== undefined)) break;
       }
     }
@@ -275,5 +297,5 @@ export async function waitForOrderAnswer(input: {
     const text = scrub(messages.join('\n'));
     answer = { ...answer, text, reading: await input.readAnswer('', text) ?? undefined };
   }
-  return { ...answer, elsewhere, ...(refusedQuestion !== undefined ? { refusedQuestion } : {}) };
+  return { ...answer, elsewhere, next: next?.isSure || !isNextWorking() ? next : undefined, ...(refusedQuestion !== undefined ? { refusedQuestion } : {}) };
 }

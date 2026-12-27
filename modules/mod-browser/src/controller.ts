@@ -51,7 +51,7 @@ import {
   snapshotImpl,
 } from './controller-secrets.ts';
 import type { BrowserHistoryItem, BrowserHistoryProfile } from './history-readers.ts';
-import { markPaymentCheckoutAction } from './order-submission.ts';
+import { buttonKind, checkoutAsks, markPaymentCheckoutAction, type CheckoutAsk } from './order-submission.ts';
 import {
   DefaultCardFieldGuard,
   type CardFieldGuard,
@@ -803,9 +803,10 @@ export class BrowserController {
    * enforces session ownership and returns scrubbed checkout text on secret-contained pages
    * strictly for internal approved-terms and order-confirmation verification.
    */
-  async observeCheckoutSnapshot(pageId: string, sessionId: string): Promise<BrowserPageControlSnapshot> {
+  async observeCheckoutSnapshot(pageId: string, sessionId: string): Promise<BrowserPageControlSnapshot & { readonly asks: readonly CheckoutAsk[] }> {
     this.assertPageOwnedBySession(pageId, sessionId);
-    return this.snapshotControlsInternal(pageId, sessionId, true);
+    const snap = await this.snapshotControlsInternal(pageId, sessionId, true);
+    return { ...snap, asks: checkoutAsks(snap.controls) };
   }
 
   /**
@@ -857,7 +858,13 @@ export class BrowserController {
       /** Set for a button in a frame, as `checkoutFrames` gives that. The origin is the one of the frame then. */
       readonly frame?: { readonly url: string; readonly holdsCard: boolean } | undefined;
     },
-  ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined }> {
+  ): Promise<{
+    readonly ok: boolean;
+    readonly ref: string;
+    readonly action: string;
+    readonly control?: BrowserControlSnapshot | undefined;
+    readonly kind?: ReturnType<typeof buttonKind>;
+  }> {
     if (sessionId !== undefined) {
       this.assertPageOwnedBySession(pageId, sessionId);
     }
@@ -876,12 +883,14 @@ export class BrowserController {
       throw new Error('Refused checkout submit: the frame with the button shows another page by now than the one that was looked at. Nothing was pressed. Look at the page again with browser_snapshot.');
     }
     const press: OrderPress = { frame: frame && { url: frame.url, mark }, mayBePressed: false };
+    const control = this.controlSnapshots.get(pageId)?.controls.find((each) => each.ref === ref);
+    const kind = control && buttonKind(control);
     try {
-      return await this.actRefInternal(pageId, { ref, action: 'click', confirmed: true }, paymentActionToken, pinnedOrigin, press);
+      return { ...await this.actRefInternal(pageId, { ref, action: 'click', confirmed: true }, paymentActionToken, pinnedOrigin, press), ...(kind ? { kind } : {}) };
     } catch (err) {
       if (err instanceof PageHeldError) press.mayBePressed = false;
-      // The press itself can take the frame away, and with it the answer to the press.
-      if (press.mayBePressed && frame) return { ok: true, ref, action: 'click' };
+      // The press itself can take the frame or the window away, and with it the answer to the press.
+      if (press.mayBePressed && (frame || !this.pages.has(pageId))) return { ok: true, ref, action: 'click', ...(kind ? { kind } : {}) };
       const why = err instanceof Error ? err.message : String(err);
       throw press.mayBePressed || pinnedOrigin === undefined || /^Refused checkout submit:/i.test(why) ? err : new Error(`Refused checkout submit: ${why}`);
     }
@@ -934,7 +943,7 @@ export class BrowserController {
 
   /** The tabs this page opened since the last call. Each is a page of the same session, with the same checks. */
   async takeOpenedTabs(pageId: string): Promise<OpenedTabsReport> {
-    return this.openedTabs.get(pageId)?.take() ?? {};
+    return this.openedTabs.get(pageId)?.take((id) => this.pages.has(id)) ?? {};
   }
 
   private async actRefInternal(

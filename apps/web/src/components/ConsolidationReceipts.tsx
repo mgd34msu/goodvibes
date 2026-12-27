@@ -137,7 +137,7 @@ export function ConsolidationReceipts({ client, isConnected, changes, onChanged,
           <strong>For You to Decide ({proposals.total})</strong>
           <div className="gv-long-list" data-testid="memory-proposals">
             {proposals.items.map((proposal) => (
-              <div key={proposal.id} className="gv-dest-stack" style={{ fontSize: 12, paddingTop: 8, borderTop: '1px solid var(--border)' }}>
+              <div key={proposal.id} className="gv-dest-stack" data-row={proposal.id} style={{ fontSize: 12, paddingTop: 8, borderTop: '1px solid var(--border)' }}>
                 <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
                   <span style={{ minWidth: 0 }}>
                     <span className="gv-pill">{KINDS[proposal.kind]}</span> {proposal.summary}
@@ -180,7 +180,7 @@ export function ConsolidationReceipts({ client, isConnected, changes, onChanged,
       ) : (
         <div className="gv-long-list" data-testid="memory-receipts">
           {receipts.items.map((receipt) => (
-            <div key={receipt.id} className="gv-row-between" style={{ flexWrap: 'wrap', fontSize: 12, paddingTop: 4, borderTop: '1px solid var(--border)' }}>
+            <div key={receipt.id} className="gv-row-between" data-row={receipt.id} style={{ flexWrap: 'wrap', fontSize: 12, paddingTop: 4, borderTop: '1px solid var(--border)' }}>
               <span>
                 {receipt.scope !== 'all' && <>{reachOfMemory(receipt.scope)} · </>}looked through {receipt.scanned} · merged {receipt.merged} · archived {receipt.archived} · {receipt.proposalsCreated} to decide
                 {receipt.compared !== undefined && ` · ${comparedText(receipt)}`}

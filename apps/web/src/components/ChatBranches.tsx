@@ -135,7 +135,7 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
       {branches.length > 1 && (
         <div className="gv-long-list" style={{ maxHeight: 320 }}>
           {branches.map(({ end, begin, messages, summary }) => (
-            <div key={end.id} style={SMALL}>
+            <div key={end.id} data-row={end.id} style={SMALL}>
               <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
                 <div style={{ minWidth: 0, flex: '1 1 200px' }}>
                   <div>{whoWrote(begin.role)}: {begin.content || '(no text)'}</div>
@@ -163,7 +163,7 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
           <div className="gv-muted" style={{ ...SMALL, margin: '6px 0' }}>What came after it stays as a branch of its own.</div>
           <div className="gv-long-list" style={{ maxHeight: 320 }}>
             {past.slice(0, earlier).map((message) => (
-              <div key={message.id} className="gv-row-between" style={SMALL}>
+              <div key={message.id} className="gv-row-between" data-row={message.id} style={SMALL}>
                 <span style={{ minWidth: 0 }}>
                   <span className="gv-muted">{whoWrote(message.role)}, {at(message.createdAt)}:</span> {message.content || '(no text)'}
                 </span>

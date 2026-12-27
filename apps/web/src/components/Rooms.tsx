@@ -86,6 +86,7 @@ export function Rooms(props: RoomsProps) {
                 key={room.id}
                 type="button"
                 className="gv-nav-item"
+                data-row={room.id}
                 aria-current={room.id === shownId ? 'page' : undefined}
                 onClick={() => setChosenId(room.id)}
               >
@@ -232,7 +233,7 @@ function Room({ client, call, isConnected, changes, onSelectSession, onNotify, r
             : (
               <div className="gv-long-list" style={{ maxHeight: 360, gap: 8 }} aria-label="Messages, the newest first">
                 {messages.toReversed().map(({ id, senderKind, senderDisplayName, content, createdAt }) => (
-                  <div key={id}>
+                  <div key={id} data-row={id}>
                     <div className="gv-muted" style={SMALL}>{senderKind === 'agent' ? senderDisplayName : 'You'}, {timeOf(createdAt)}</div>
                     <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><LongText text={content} chars={SHOWN_CHARS} /></div>
                   </div>

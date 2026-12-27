@@ -75,7 +75,7 @@ export function OnePassword({ client, call, isConnected, onNotify }: ScreenPart)
         <ReadingLine reading={reading} what="The entries in 1Password" onLoad={() => load({ isByPerson: true })} />
         {isRead(reading) && entries.length === 0 && <div className="gv-muted" style={SMALL}>There is no entry here.</div>}
         {entries.map(({ id, title, vault: from }) => (
-          <div key={id} className="gv-row-between" style={SMALL}>
+          <div key={id} className="gv-row-between" data-row={id} style={SMALL}>
             <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{title}</span>
             <span className="gv-muted">{from}</span>
           </div>

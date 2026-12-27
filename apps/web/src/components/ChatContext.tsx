@@ -156,7 +156,7 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
       {edits.length > 0 && (
         <div className="gv-long-list" style={{ maxHeight: 260 }}>
           {newestFirst.slice(0, drawn).map((edit) => (
-            <div key={edit.editId} style={SMALL}>
+            <div key={edit.editId} data-row={edit.editId} style={SMALL}>
               <div className="gv-row-between">
                 <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}><span className="gv-pill">{edit.operation === 'omit' ? 'left out' : 'replaced'}</span> {nameOf(edit)}</span>
                 <button type="button" className="gv-btn" style={{ flexShrink: 0 }} disabled={isBusy || !isConnected || status !== 'idle'} onClick={() => void takeBack(edit)}>Take it back</button>

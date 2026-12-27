@@ -135,7 +135,7 @@ export function RelayAccess({ client, call, isConnected, devices, onNotify }: {
         <>
           <div className="gv-section-label">Devices that have a code</div>
           {codes.map((code) => (
-            <div key={code.id} className="gv-row-between" style={SMALL}>
+            <div key={code.id} className="gv-row-between" data-row={code.id} style={SMALL}>
               <span>{devices.find(({ id }) => id === code.deviceId)?.name ?? code.name}</span>
               <button type="button" className="gv-btn" disabled={isOff} onClick={() => setEnding(code)}>End it</button>
             </div>

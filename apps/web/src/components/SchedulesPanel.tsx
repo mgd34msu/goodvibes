@@ -57,7 +57,7 @@ function ScheduleHistory({ client, isConnected, scheduleId, changes }: {
       )}
       <div className="gv-long-list" style={{ maxHeight: 360 }}>
         {runs.items.map((run) => (
-          <div key={run.id} style={{ fontSize: 12 }}>
+          <div key={run.id} data-row={run.id} style={{ fontSize: 12 }}>
             <div className="gv-row-between">
               <span>{new Date(run.ranAt).toLocaleString()}</span>
               <span className={`gv-pill ${isFailedScheduleRun(run) ? 'gv-pill-warn' : ''}`}>{scheduleRunText(run.status)}</span>

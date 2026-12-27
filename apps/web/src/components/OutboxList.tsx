@@ -85,7 +85,7 @@ export function OutboxList({ list, changes, client, call, isConnected, nameOfCha
             const text = outboxRowText(row);
             const name = outboxRowName(row);
             return (
-              <div key={id} className="gv-row-between" style={{ ...SMALL, flexWrap: 'wrap' }}>
+              <div key={id} className="gv-row-between" data-row={id} style={{ ...SMALL, flexWrap: 'wrap' }}>
                 <div style={{ minWidth: 0, flex: '1 1 220px' }}>
                   <strong>{name}</strong> <span className="gv-muted">{outboxRowAbout(row, sessionId ? nameOfChat?.(sessionId) : undefined)}</span>
                   {text !== undefined && <div style={{ whiteSpace: 'pre-wrap' }}>{text}</div>}

@@ -361,7 +361,7 @@ function Checks({ list, branch }: { readonly list: ForgeList<ShownCheck>; readon
   const passed = items.filter(({ hasPassed }) => hasPassed);
   const others = items.filter(({ hasPassed }) => !hasPassed).sort((a, b) => Number(b.hasFailed) - Number(a.hasFailed));
   const row = ({ id, name, state, hasPassed, hasFailed, url }: ShownCheck) => (
-    <button key={id} type="button" className="gv-nav-item" disabled={!url} onClick={() => { if (url) void openExternalUrl(url); }}>
+    <button key={id} type="button" className="gv-nav-item" data-row={id} disabled={!url} onClick={() => { if (url) void openExternalUrl(url); }}>
       <span>{name}</span>
       <span className={`gv-pill ${hasPassed ? 'gv-pill-ok' : hasFailed ? 'gv-pill-danger' : ''}`}>{state}</span>
     </button>

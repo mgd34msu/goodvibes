@@ -91,7 +91,7 @@ export function AccessKeys({ client, call, isConnected, onNotify }: {
           <ReadingLine reading={reading} what="The keys" onLoad={() => void readKeys({ isByPerson: true })} />
           {isRead(reading) && keys.length === 0 && <div className="gv-muted" style={SMALL}>There are none.</div>}
           {keys.map((key) => (
-            <div key={key.id} className="gv-row-between" style={SMALL}>
+            <div key={key.id} className="gv-row-between" data-row={key.id} style={SMALL}>
               <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                 {key.surface} <span className="gv-muted">{sinceDay(key.createdAt)}</span>
               </span>

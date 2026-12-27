@@ -29,7 +29,7 @@ const CheckInRow = memo(function CheckInRow({ checkIn, onDelete }: {
 }) {
   const time = checkInTime(checkIn);
   return (
-    <div className="gv-card">
+    <div className="gv-card" data-row={checkIn.id}>
       <div className="gv-row-between">
         <span className="gv-pill" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', borderRadius: 'var(--radius-md)' }}>
           <span><LongText text={checkIn.mood ?? 'note'} chars={MOOD_CHARS} /></span>

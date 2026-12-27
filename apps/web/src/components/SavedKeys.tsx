@@ -92,7 +92,7 @@ export function SavedKeys({ client, call, isConnected, onNotify }: {
         <ReadingLine reading={reading} what="The names of the stored keys" onLoad={() => void readNames({ isByPerson: true })} />
         {isRead(reading) && names.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>Nothing is stored yet.</div>}
         {names.map((key) => (
-          <div key={key} className="gv-row-between">
+          <div key={key} className="gv-row-between" data-row={key}>
             <div style={{ minWidth: 0 }}>
               <code style={{ overflowWrap: 'anywhere' }}>{key}</code>
               {noteOn(key) && <div className="gv-muted" style={{ fontSize: 11 }}>{noteOn(key)}</div>}

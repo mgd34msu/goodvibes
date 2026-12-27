@@ -147,7 +147,7 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
       {list.items.length > 0 && (
         <div className="gv-long-list" style={{ maxHeight: 260, gap: 6 }}>
           {list.items.map((link) => (
-            <div key={link.id} className="gv-row-between" style={{ ...SMALL, flexWrap: 'wrap' }}>
+            <div key={link.id} className="gv-row-between" data-row={link.id} style={{ ...SMALL, flexWrap: 'wrap' }}>
               <span style={{ minWidth: 0 }}>
                 {link.role === 'participate' ? 'Read and write' : 'Read'}
                 <span className="gv-muted"> {stateOf(link)}</span>

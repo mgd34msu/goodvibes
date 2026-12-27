@@ -82,7 +82,7 @@ export function RunningHooks({ client, isConnected, onNotify }: {
           <strong>Running now ({hooks.length})</strong>
           {line}
           {hooks.map((hook) => (
-            <div key={hook.id} className="gv-row-between">
+            <div key={hook.id} className="gv-row-between" data-row={hook.id}>
               <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                 <strong>{hook.name}</strong>
                 <div className="gv-muted" style={{ fontSize: 12 }}>{runningHookText(hook, now)}</div>
@@ -235,7 +235,7 @@ export function HooksPanel({ client, isConnected, changes, onNotify, onModuleOff
         <ReadingLine reading={reading} what="Your hooks" onLoad={() => void load({ isByPerson: true })} />
         {isRead(reading) && hooks.length === 0 && <div className="gv-muted">There are no hooks yet.</div>}
         {hooks.map((h) => (
-          <div key={h.id} className="gv-row-between">
+          <div key={h.id} className="gv-row-between" data-row={h.id}>
             <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
               <strong>{h.name}</strong>
               <div>{hookText(h)}{(h.command ?? h.url) && <>: <code>{h.command ?? h.url}</code></>}</div>

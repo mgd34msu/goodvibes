@@ -270,7 +270,7 @@ export function OidcAdminPanel({ client, connected, onNotify }: {
         {blocked.length > 0 && (
           <div className="gv-long-list" style={{ maxHeight: 260, gap: 6 }} data-testid="oidc-revoked-users-list">
             {blocked.slice(0, drawn).map(({ userId, reason, revokedAt }) => (
-              <div key={userId} className="gv-row-between" style={SMALL} data-testid={`oidc-revoked-user-${userId}`}>
+              <div key={userId} className="gv-row-between" data-row={userId} style={SMALL} data-testid={`oidc-revoked-user-${userId}`}>
                 <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                   <span className="gv-mono">{userId}</span>
                   <span className="gv-muted"> since {new Date(revokedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}{reason ? `, ${reason}` : ''}</span>

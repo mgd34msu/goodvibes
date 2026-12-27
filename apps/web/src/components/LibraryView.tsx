@@ -575,7 +575,7 @@ export function LibraryView(props: {
                         ? 'Rejected'
                         : 'Draft';
                     return (
-                      <div key={key} className="gv-card">
+                      <div key={key} className="gv-card" data-row={key}>
                         <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
                           <div style={{ flex: '1 1 260px', minWidth: 0, overflowWrap: 'anywhere' }}>
                             <div className="gv-row-wrap" style={{ gap: 6, alignItems: 'center' }}>
@@ -759,7 +759,7 @@ export function LibraryView(props: {
                 <ReadingLine reading={readings['templates']} what="The templates" onLoad={() => void readTemplates({ isByPerson: true })} />
                 {isRead(readings['templates']) && templates.length === 0 && <div className="gv-muted">No templates saved yet.</div>}
                 {templates.map((t) => (
-                  <div key={t.id} className="gv-card">
+                  <div key={t.id} className="gv-card" data-row={t.id}>
                     <div className="gv-row-between">
                       <div className="gv-row" style={{ gap: 6, minWidth: 0 }}>
                         <strong className="gv-truncate">{t.name}</strong>

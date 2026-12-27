@@ -853,7 +853,7 @@ export function InspectorPanels(props: {
               </div>
             ) : (
                 agentsInOrder(visibleFleet).map(({ node, depth }) => (
-                  <div key={node.id} className="gv-card" style={depth > 0 ? { marginLeft: depth * 14, borderLeft: '2px solid var(--accent)' } : undefined}>
+                  <div key={node.id} className="gv-card" data-row={node.id} style={depth > 0 ? { marginLeft: depth * 14, borderLeft: '2px solid var(--accent)' } : undefined}>
                     <div className="gv-row-between">
                       <strong>{depth > 0 ? '↳ ' : ''}{node.label}</strong>
                       <div className="gv-row" style={{ gap: 4 }}>
@@ -1177,7 +1177,7 @@ export function InspectorPanels(props: {
             <div className="gv-card">
               <strong>Worktrees ({worktrees.length})</strong>
               {worktrees.map((wt) => (
-                <div key={wt.path} className="gv-row-between" style={{ fontSize: 12 }}>
+                <div key={wt.path} className="gv-row-between" data-row={wt.path} style={{ fontSize: 12 }}>
                   <span className="gv-truncate">
                     <strong>{wt.branch}</strong> {wt.isMain ? '(main)' : ''} · <code>{wt.path}</code>
                   </span>
@@ -1263,7 +1263,7 @@ export function InspectorPanels(props: {
               <div className="gv-card">
                 <strong>Checkpoints of This Chat ({checkpoints.length})</strong>
                 {checkpoints.map((cp) => (
-                  <div key={cp.id} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
+                  <div key={cp.id} className="gv-row-between" data-row={cp.id} style={{ fontSize: 12, gap: 6 }}>
                     <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                       {cp.label} · {new Date(cp.createdAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })} · <code>{cp.commitSha.slice(0, 8)}</code>
                       {cp.repoPath && <div className="gv-muted gv-mono">{cp.repoPath}</div>}

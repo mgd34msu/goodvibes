@@ -256,7 +256,7 @@ function Column(props: {
           const isTakeable = !taken && !card.quarantined && column !== 'done' && column !== 'blocked';
           const form = formOf(card);
           return (
-            <div key={card.id} className="gv-card" data-card={card.id} style={{ overflowWrap: 'anywhere' }}>
+            <div key={card.id} className="gv-card" data-card={card.id} data-row={card.id} style={{ overflowWrap: 'anywhere' }}>
               <strong>{card.title}</strong>
               {projectOf && <div className="gv-muted">{projectOf(card)}</div>}
               {card.quarantined && <div style={{ color: 'var(--warn)' }}>{heldBackLine(card.quarantineReason)}</div>}

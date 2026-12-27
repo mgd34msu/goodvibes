@@ -34,7 +34,7 @@ function TriggerHistory({ client, isConnected, trigger: { id }, changes }: Shown
       )}
       <div className="gv-long-list" style={{ maxHeight: 360 }}>
         {firings.items.map((firing) => (
-          <div key={firing.id} style={{ fontSize: 12 }}>
+          <div key={firing.id} data-row={firing.id} style={{ fontSize: 12 }}>
             <div className="gv-row-between">
               <span>{new Date(firing.firedAt).toLocaleString()}</span>
               <span className={`gv-pill ${isFailedFiring(firing) ? 'gv-pill-warn' : ''}`}>{triggerFiringText(firing.status)}</span>

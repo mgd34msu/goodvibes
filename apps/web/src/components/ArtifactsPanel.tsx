@@ -273,6 +273,7 @@ export function ArtifactsPanel(props: {
                   key={art.id}
                   type="button"
                   className={`gv-nav-item ${active?.id === art.id ? 'active' : ''}`}
+                  data-row={art.id}
                   onClick={() => setSelectedId(art.id)}
                 >
                   <span className="gv-truncate">{art.title}</span>

@@ -226,7 +226,7 @@ export function McpServers({ client, call, isConnected, projects, activeCwd, onN
           const nextLine = mcpServerNextLine(server);
           if (isMcpServerLeaving(server)) {
             return (
-              <div key={id}>
+              <div key={id} data-row={id}>
                 <strong>{id}</strong> <span className="gv-pill gv-pill-warn">{mcpServerStateLabel(server)}</span>
                 <div className="gv-muted" role="status" style={SMALL}>{nextLine}</div>
               </div>
@@ -242,7 +242,7 @@ export function McpServers({ client, call, isConnected, projects, activeCwd, onN
           const takesKey = !isSigningIn(server) && !server.signedIn;
           const close = (): void => setOpenId((now) => (now === id ? undefined : now));
           return (
-            <div key={id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div key={id} data-row={id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               <div className="gv-row-between" style={{ gap: 8, alignItems: 'flex-start' }}>
                 <div style={{ minWidth: 0 }}>
                   <strong>{id}</strong>{' '}

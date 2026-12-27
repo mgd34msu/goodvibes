@@ -55,7 +55,7 @@ export function SkillHistory({ client, news, skillId, project, name, isDbBacked,
       ) : (
         <div className="gv-long-list">
           {changes.items.map((change) => (
-            <div key={change.entryId} className="gv-row-between" style={{ fontSize: 12, gap: 8 }}>
+            <div key={change.entryId} className="gv-row-between" data-row={change.entryId} style={{ fontSize: 12, gap: 8 }}>
               <div style={{ minWidth: 0 }}>
                 <span className="gv-pill">#{change.seq}</span>{' '}
                 <strong>{change.action}</strong>{' '}

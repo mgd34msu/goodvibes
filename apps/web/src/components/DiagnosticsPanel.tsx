@@ -219,7 +219,7 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
                   </thead>
                   <tbody>
                     {calls.map(([method, call]) => (
-                      <tr key={method}>
+                      <tr key={method} data-row={method}>
                         <td className="gv-mono" style={{ overflowWrap: 'anywhere' }}>{method}</td>
                         <td style={NUMBER}>{call.count}</td>
                         <td style={NUMBER}>{call.errors}</td>

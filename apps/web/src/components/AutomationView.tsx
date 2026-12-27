@@ -145,7 +145,7 @@ function CiCheckRows({ checks }: { readonly checks: readonly WatchedCheck[] }) {
   return (
     <div className="gv-long-list" style={{ fontSize: 12, gap: 2, maxHeight: 320 }}>
       {checks.slice(0, drawn).map((check, i) => (
-        <div key={`${check.name}:${i}`}>
+        <div key={`${check.name}:${i}`} data-row={`${check.name}:${i}`}>
           {check.name}: {watchedCheckWords(check)}{' '}
           {check.detailsUrl && (
             <button type="button" className="gv-btn" aria-label={`Open ${check.name}`} onClick={() => void openExternalUrl(check.detailsUrl!)}>
@@ -595,7 +595,7 @@ export function AutomationView(props: {
                   isRead(readings['grants']) && <div className="gv-muted">There are no commands yet.</div>
                 ) : (
                   triggerGrants.map((g) => (
-                    <div key={g.id} className="gv-row-between" style={{ fontSize: 12, gap: 8 }}>
+                    <div key={g.id} className="gv-row-between" data-row={g.id} style={{ fontSize: 12, gap: 8 }}>
                       <div style={{ minWidth: 0 }}>
                         <strong><code>{g.id}</code></strong> · <code>{triggerCommandLine(g)}</code>
                         <div className="gv-muted">{g.description}</div>
@@ -698,7 +698,7 @@ export function AutomationView(props: {
                   const isPaused = w.state === 'paused' || w.state === 'stopped';
                   const statusLabel = w.state ?? 'running';
                   return (
-                    <div key={w.id} className="gv-row-between" style={{ gap: 8 }}>
+                    <div key={w.id} className="gv-row-between" data-row={w.id} style={{ gap: 8 }}>
                       <div style={{ minWidth: 0 }}>
                         <span><code>{w.path}</code> {w.label ? `(${w.label})` : ''}</span>{' '}
                         <span className={`gv-pill ${statusLabel === 'paused' || statusLabel === 'degraded' || statusLabel === 'failed' ? 'gv-pill-warn' : ''}`}>
@@ -799,7 +799,7 @@ export function AutomationView(props: {
                 {isRead(readings['ci']) && ciTargets.length === 0 && <div className="gv-muted">Nothing is watched yet.</div>}
                 <div className="gv-long-list">
                 {ciWatchRows(ciTargets).map((t) => (
-                  <div key={t.id} className="gv-row-between" style={{ gap: 8 }}>
+                  <div key={t.id} className="gv-row-between" data-row={t.id} style={{ gap: 8 }}>
                     <div style={{ minWidth: 0 }}>
                       <strong>{t.owner}/{t.repo}</strong> @ <code>{t.ref}</code>{' '}
                       {(!t.endedBy || t.lastStatus === 'failing') && (

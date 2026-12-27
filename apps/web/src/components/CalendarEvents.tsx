@@ -205,7 +205,7 @@ export function CalendarEvents({ client, isConnected, own, changes, news, accoun
         const address = typedAddress.trim() || answeringAddress(ev, accounts, ownerEmail);
         const answered = answerOf(ev, address);
         return (
-          <div key={ev.id} className="gv-card">
+          <div key={ev.id} className="gv-card" data-row={ev.id}>
             <div className="gv-row-between">
               <div style={{ flex: '1 1 160px', minWidth: 0, overflowWrap: 'anywhere' }}>
                 <strong style={ev.cancelled ? { textDecoration: 'line-through' } : undefined}>{ev.title}</strong>

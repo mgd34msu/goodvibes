@@ -302,7 +302,7 @@ function MachineRow({ machine, worker, isOff, onConnect, onDisconnect, onWork, o
   const { name, isThis, isConnected, isDisconnected } = machine;
   const isAway = !isConnected && !isDisconnected;
   return (
-    <div className="gv-dest-stack" style={{ gap: 4 }}>
+    <div className="gv-dest-stack" data-row={machine.id} style={{ gap: 4 }}>
       <div className="gv-row-between" style={SMALL}>
         <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
           <strong>{name}</strong> <span className={isThis || isConnected ? 'gv-muted' : undefined}>{machineLine(machine)}</span>
@@ -552,7 +552,7 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
           <div className="gv-section-label">{WORDS.enteredByHand}</div>
           <div className="gv-muted" style={SMALL}>{WORDS.aboutEnteredByHand}</div>
           {strangers.map((stranger) => (
-            <div key={stranger.id} className="gv-row-between" style={SMALL}>
+            <div key={stranger.id} className="gv-row-between" data-row={stranger.id} style={SMALL}>
               <span>{stranger.label}</span>
               <button
                 type="button"

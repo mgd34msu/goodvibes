@@ -798,7 +798,7 @@ export function SettingsModal(props: {
                     const usage = driverUsage.find((u) => u.driverId === d.id);
                     const setup = programSetups.of(d.id);
                     return (
-                      <div key={d.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      <div key={d.id} data-row={`how ${d.id} is`} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                         <div className="gv-row-between" style={{ fontSize: 12 }}>
                           <strong>{d.displayName || d.id}</strong>
                           <span className={`gv-pill ${programState(d) === 'ready' ? 'gv-pill-ok' : ''}`}>{programState(d)}</span>
@@ -1033,7 +1033,7 @@ export function SettingsModal(props: {
                     isRead(readings['rules']) && <div className="gv-muted" style={{ fontSize: 12 }}>No rules yet.</div>
                   ) : (
                     rules.map((r) => (
-                      <div key={r.id} className="gv-row-between" style={{ fontSize: 12 }}>
+                      <div key={r.id} className="gv-row-between" data-row={r.id} style={{ fontSize: 12 }}>
                         <span style={LONG_TEXT}>
                           {r.action === 'deny' ? 'Refuse' : 'Allow'} <code>{r.toolName}</code>: {ruleLine(r)}
                         </span>
@@ -1105,7 +1105,7 @@ export function SettingsModal(props: {
                   </div>
                   <ReadingLine reading={readings['neverRun']} what="These commands" onLoad={() => readNeverRun(true)} />
                   {neverRunPatterns.map((p) => (
-                    <div key={p.id} className="gv-row-between" style={{ fontSize: 12 }}>
+                    <div key={p.id} className="gv-row-between" data-row={p.id} style={{ fontSize: 12 }}>
                       <span style={LONG_TEXT}><code>{p.pattern}</code> {p.label ? <span className="gv-muted">({p.label})</span> : null}</span>
                       {p.builtIn ? (
                         <span className="gv-pill">built-in</span>
@@ -1377,7 +1377,7 @@ export function SettingsModal(props: {
               <div className="gv-dest-stack">
                 <ReadingLine reading={readings['modules']} what="The modules" />
                 {filteredModules.map((m) => (
-                  <div key={m.id} className="gv-card">
+                  <div key={m.id} className="gv-card" data-row={m.id}>
                     <div className="gv-row-between">
                       <div>
                         <strong>{m.name}</strong>

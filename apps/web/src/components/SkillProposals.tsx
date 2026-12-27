@@ -81,7 +81,7 @@ export function SkillProposals({ client, call, state, onNotify, onError }: {
           const isOpen = openId === proposal.id;
           const source = proposalSourceLine(proposal);
           return (
-            <div key={proposal.id} className="gv-card" style={{ overflowWrap: 'anywhere' }}>
+            <div key={proposal.id} className="gv-card" data-row={proposal.id} style={{ overflowWrap: 'anywhere' }}>
               <strong>{proposal.name}</strong>
               <div style={{ fontSize: 12, marginTop: 2 }}>{proposal.description}</div>
               {source && <div style={{ color: 'var(--warn)', fontSize: 12, marginTop: 4 }}>{source}</div>}

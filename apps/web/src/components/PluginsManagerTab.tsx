@@ -751,6 +751,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                 <div
                   key={key}
                   data-plugin-status-row={key}
+                  data-row={key}
                   style={{
                     padding: 8,
                     borderRadius: 6,
@@ -854,6 +855,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
               <div
                 key={`${b.kind}:${b.id}`}
                 data-bundle-row={`${b.kind}:${b.id}`}
+                data-row={`bundle ${b.kind}:${b.id}`}
                 style={{
                   padding: 8,
                   borderRadius: 6,
@@ -996,6 +998,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                 <div
                   key={key}
                   data-trust-row={key}
+                  data-row={`trust ${key}`}
                   className="gv-row-between"
                   style={{ padding: 6, borderRadius: 6, border: '1px solid var(--line)', gap: 8, flexWrap: 'wrap' }}
                 >
@@ -1096,6 +1099,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
               <div
                 key={`${entry.kind}:${entry.id}:${entry.version}`}
                 data-catalog-entry={entry.id}
+                data-row={`catalog ${entry.kind}:${entry.id}`}
                 className="gv-row-between"
                 style={{ padding: 8, borderRadius: 6, border: '1px solid var(--line)', gap: 8, flexWrap: 'wrap' }}
               >

@@ -52,7 +52,7 @@ function WaitingList<T extends { readonly id: string }>({ waiting: { list, readi
       {isRead(reading) && list.total === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>{whenNone}</div>}
       {list.total > 0 && (
         <div className="gv-long-list" style={{ maxHeight: 420 }}>
-          {list.items.map(children)}
+          {list.items.map((item) => <div key={item.id} data-row={item.id}>{children(item)}</div>)}
           <ListEnd shown={list.items.length} hasMore={list.hasMore} onMore={list.loadMore} />
         </div>
       )}
@@ -90,7 +90,7 @@ export function MessagesOfBackup(props: PanelProps) {
       </div>
       <WaitingList waiting={waiting} whenNone="">
         {(message) => (
-          <div key={message.id} style={{ fontSize: 12 }}>
+          <div style={{ fontSize: 12 }}>
             <strong>{channelName(message.channelId)}</strong> · {message.sender} · <span className="gv-muted">{new Date(message.createdAt).toLocaleString()}</span>
             <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: '4px 0' }}><LongText text={message.text} chars={TEXT_CHARS} /></div>
             <div className="gv-row" style={{ gap: 4 }}>
@@ -118,7 +118,7 @@ export function UnknownSenderMessages(props: PanelProps) {
       </div>
       <WaitingList waiting={waiting} whenNone="No message from another Telegram account is waiting.">
         {(message) => (
-          <div key={message.id} className="gv-row-between" style={{ gap: 8, fontSize: 12 }}>
+          <div className="gv-row-between" style={{ gap: 8, fontSize: 12 }}>
             <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
               <strong>{message.sender}</strong> · {channelName(message.channelId)} · <span className="gv-muted">{new Date(message.createdAt).toLocaleString()}</span>
               <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><LongText text={message.text} chars={TEXT_CHARS} /></div>
@@ -161,7 +161,7 @@ export function UndeliveredMessages(props: PanelProps) {
       </div>
       <WaitingList waiting={waiting} whenNone="Every message arrived.">
         {(message) => (
-          <div key={message.id} className="gv-row-between" style={{ gap: 8, fontSize: 12 }}>
+          <div className="gv-row-between" style={{ gap: 8, fontSize: 12 }}>
             <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
               <strong>{channelName(message.channelId)}</strong> · <span className="gv-muted">{message.originalTarget && `${message.originalTarget} · `}{new Date(message.createdAt).toLocaleString()}</span>
               <div>{message.errorReason}</div>

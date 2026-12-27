@@ -121,7 +121,7 @@ export function LinkedComputers({ client, call, isConnected, onNotify }: ScreenP
         <ReadingLine reading={reading} what="The links to other computers" onLoad={() => load({ isByPerson: true })} />
         {isRead(reading) && links.length === 0 && <div className="gv-muted" style={SMALL}>None is linked yet.</div>}
         {links.map((link) => (
-          <div key={link.id} className="gv-dest-stack" style={{ gap: 4 }}>
+          <div key={link.id} className="gv-dest-stack" data-row={link.id} style={{ gap: 4 }}>
             <div style={{ ...SMALL, overflowWrap: 'anywhere' }}><strong>{link.label}</strong> {link.url} <span className="gv-muted">· at most {linkLevelName(link.modeCeiling)}</span></div>
             <div className="gv-row-wrap">
               <TokenOf link={link} isOff={isOff} onStore={(token) => act(() => storeTokenOfLink(call, link, token))} />

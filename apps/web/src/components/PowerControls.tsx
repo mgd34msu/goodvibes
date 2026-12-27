@@ -181,7 +181,7 @@ export function PowerControls({ client, call, isConnected, onNotify }: {
       {edges.length > 0 && (
         <div className="gv-long-list" style={{ maxHeight: 220, gap: 3, ...SMALL }}>
           {edges.map(({ kind, timestamp, jumpMs }) => (
-            <div key={`${kind} ${timestamp}`}>
+            <div key={`${kind} ${timestamp}`} data-row={`${kind} ${timestamp}`}>
               {at(timestamp)}: {kind === 'wake' ? 'woke up' : 'went to sleep'}
               {jumpMs ? `, after ${Math.max(1, Math.round(jumpMs / 60_000))} min` : ''}
             </div>

@@ -62,8 +62,11 @@ const statusOf = (said?: string): RsvpStatus =>
 /** `<` and `&` where they begin neither a tag nor an entity, as in `<https://shop.example>`, `a < b` and `?id=1&region=2`. */
 const PLAIN_SIGN = /<(?!\/?[a-z][a-z\d-]*(?:\s[^<>]*|\/)?>|!--)|&(?!(?:[a-z][a-z\d]*|#\d+|#x[\da-f]+);)/gi;
 
+/** The line in which a calendar file names Google as its maker. */
+export const MADE_BY_GOOGLE_RE = /^PRODID(?:;[^:]*)?:.*\bGoogle\b/i;
+
 /** What was written for an event. Google keeps text and HTML in the same place, and doesn't say which one it is. */
-const notesOf = (description: string): string =>
+export const readGoogleNotes = (description: string): string =>
   stripHtmlToText(description.replace(PLAIN_SIGN, (sign) => (sign === '<' ? '&lt;' : '&amp;')), { keepsLines: true });
 
 /** Undefined when it has no time that can be read. */
@@ -77,7 +80,7 @@ export function readGoogleItem(item: GoogleItem): Omit<CalendarEventRecord, 'id'
     typeof email === 'string' && isSafeAttendeeEmail(email)
       ? [{ email: email.trim(), ...(displayName ? { name: displayName } : {}), status: statusOf(responseStatus) }]
       : []));
-  const notes = notesOf(item.description ?? '');
+  const notes = readGoogleNotes(item.description ?? '');
   return {
     title: item.summary?.trim() || NO_TITLE,
     startIso: new Date(startMs).toISOString(),

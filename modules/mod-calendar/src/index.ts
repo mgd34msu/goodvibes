@@ -50,7 +50,9 @@ import {
 import { findCaldavCalendars, isSamePlace, maySignInAt } from './caldav-finding.ts';
 import { ChangedHere } from './changed-here.ts';
 import { FileEvents } from './file-events.ts';
-import { GOOGLE_FILE_FIELDS, GoogleFileReader, readGoogleItem, readGoogleTime, type GoogleItem } from './google-events.ts';
+import {
+  GOOGLE_FILE_FIELDS, GoogleFileReader, MADE_BY_GOOGLE_RE, readGoogleItem, readGoogleNotes, readGoogleTime, type GoogleItem,
+} from './google-events.ts';
 import { graphDateMs, type MicrosoftGraphEvent } from './graph-events.ts';
 import {
   ArrivingFiles,
@@ -419,6 +421,7 @@ function createIcsEventReader(
   accountId: string | undefined,
   times: IcsTimeReader,
 ): (rawLine: string) => ParsedIcsEvent | undefined {
+  let isFromGoogle = false;
   let inEvent = false;
   let childDepth = 0;
   let uid = '';
@@ -503,6 +506,8 @@ function createIcsEventReader(
               .map((iso) => `${baseId}@${Date.parse(iso)}`)
               .filter((former) => former !== id)
           : [];
+        const written = unescapeIcs(description);
+        const notes = isFromGoogle ? readGoogleNotes(written) : written;
         return {
           ...(id ? { id } : {}),
           ...(formerIds.length > 0 ? { formerIds } : {}),
@@ -514,7 +519,7 @@ function createIcsEventReader(
           ...(cancelled ? { cancelled } : {}),
           ...(startParsed.timeZone ? { timeZone: startParsed.timeZone } : {}),
           ...(location ? { location: unescapeIcs(location) } : {}),
-          ...(description ? { notes: unescapeIcs(description) } : {}),
+          ...(notes ? { notes } : {}),
           ...(rrule.trim() ? { rrule: storedRule(rrule) } : {}),
           ...(exdates.length > 0 ? { exdates } : {}),
           ...(rdates.length > 0 ? { rdates } : {}),
@@ -526,7 +531,11 @@ function createIcsEventReader(
       }
       return undefined;
     }
-    if (!inEvent) return undefined;
+    if (!inEvent) {
+      if (/^BEGIN:VCALENDAR$/i.test(line)) isFromGoogle = false;
+      else if (MADE_BY_GOOGLE_RE.test(line)) isFromGoogle = true;
+      return undefined;
+    }
     if (/^BEGIN:/i.test(line)) {
       childDepth += 1;
       return undefined;

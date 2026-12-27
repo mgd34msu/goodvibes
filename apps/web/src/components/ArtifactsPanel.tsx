@@ -3,7 +3,7 @@ import { Copy, Download, ExternalLink, FileCode2, FolderOpen, Square, X } from '
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { fileSizeText, fileText, type AttachmentRecord, type MessageRecord } from '@goodvibes/contracts';
 import { openWorkspaceFile, revealInFileManager } from '../lib/desktop-actions.ts';
-import { isDesktopShell } from '../lib/desktop-bridge.ts';
+import { useIsOnThisComputer } from '../lib/desktop-hosts.ts';
 import {
   decodeBase64Bytes,
   detectDocumentKind,
@@ -138,6 +138,7 @@ export function ArtifactsPanel(props: {
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
   const { open, client, messages, isLoading, activeCwd, onClose, onNotify } = props;
+  const isOnThisComputer = useIsOnThisComputer();
   const artifacts = useMemo(() => extractSessionArtifacts(messages), [messages]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [download, setDownload] = useState<{ readonly id: string; readonly percent: number; readonly stop: () => void } | null>(null);
@@ -288,7 +289,7 @@ export function ArtifactsPanel(props: {
                 <div className="gv-artifacts-detail-head">
                   <strong className="gv-artifacts-detail-title" title={active.title}>{active.title}</strong>
                   <div className="gv-artifacts-detail-actions">
-                    {isDesktopShell() && activeCwd && active.filePath && (
+                    {isOnThisComputer && activeCwd && active.filePath && (
                       <>
                         <button
                           type="button"

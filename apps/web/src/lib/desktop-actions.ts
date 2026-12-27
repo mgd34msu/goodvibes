@@ -168,6 +168,21 @@ export async function openDesktopPreviewWindow(url: string, title?: string): Pro
   }
 }
 
+/** Tells whether the window with a preview is open, now and whenever that changes. */
+export function followDesktopPreviewWindow(tell: (isOpen: boolean) => void): () => void {
+  let isTold = false;
+  const take = (event: Event): void => {
+    isTold = true;
+    tell((event as CustomEvent<unknown>).detail === true);
+  };
+  window.addEventListener('goodvibes:preview-window', take);
+  void invokeTauri<boolean>('is_preview_window_open').then((isOpen) => { if (!isTold) tell(isOpen); }, () => {});
+  return () => {
+    isTold = true;
+    window.removeEventListener('goodvibes:preview-window', take);
+  };
+}
+
 export async function closeDesktopPreviewWindow(): Promise<boolean> {
   if (!isTauriDesktop()) return false;
   try {

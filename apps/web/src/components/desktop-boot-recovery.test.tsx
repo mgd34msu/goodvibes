@@ -3,6 +3,7 @@ import { act, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { subscribeDesktopMenuEvents } from '../lib/desktop-bridge.ts';
+import { showHosts, THIS_COMPUTER } from '../lib/desktop-hosts.ts';
 import { ArtifactsPanel } from './ArtifactsPanel.tsx';
 import { DesktopShellSettings } from './DesktopShellSettings.tsx';
 import { DiffFileCard } from './DiffFileCard.tsx';
@@ -834,7 +835,7 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
     }
   });
 
-  test('DiffFileCard and ArtifactsPanel show Reveal/Open buttons only in Desktop shell and invoke workspace-contained IPC', async () => {
+  test('DiffFileCard and ArtifactsPanel show Reveal/Open buttons only while the desktop app is on its own computer', async () => {
     // Non-desktop browser hides Reveal/Open buttons
     installDom();
     const webDiffHtml = renderToStaticMarkup(
@@ -864,6 +865,7 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
       calls.push({ cmd, args });
       return undefined;
     });
+    showHosts({ shownId: THIS_COMPUTER });
     const root = createRoot(toDomContainer(rootEl));
     try {
       await act(async () => {
@@ -926,8 +928,14 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
         { cmd: 'reveal_in_file_manager', args: { path: 'src/util.ts', workspaceRoot: '/home/dev/repo' } },
         { cmd: 'open_workspace_file', args: { path: 'src/util.ts', workspaceRoot: '/home/dev/repo' } },
       ]);
+
+      // The files of another computer are not here
+      act(() => showHosts({ shownId: 'server' }));
+      expect(doc.body.textContent).not.toContain('Show in Folder');
+      expect(findElements(doc.body, (el) => el.getAttribute('aria-label') === 'Open src/app.ts')).toHaveLength(0);
     } finally {
       act(() => root.unmount());
+      showHosts({ shownId: undefined });
     }
   });
 });

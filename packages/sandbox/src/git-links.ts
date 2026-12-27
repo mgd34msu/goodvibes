@@ -2,6 +2,7 @@ import { lstatSync, readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import { sep } from 'node:path';
 import { WITHOUT_LINKS } from './git-dir.ts';
 import { openFolder, type HeldFolder } from './held-folder.ts';
+import { isPathAtOrInside } from './paths.ts';
 import { isRefused, OWNER } from './rights.ts';
 
 /** The clock of a disk is a little behind, and says the same for a few milliseconds. */
@@ -91,7 +92,8 @@ export class GitLinks {
   private readonly before = new Set<string>();
   /** The person had closed these, so nobody knows which links in them are new. */
   private readonly closed = new Set<string>();
-  private readonly notes: string[] = [];
+  /** Each once: a link that lies in a folder of the command's own can come back to Git's when the command ends. */
+  private readonly notes = new Set<string>();
   private readonly failed = new Map<string, unknown>();
 
   constructor(gitFolders: readonly string[], private readonly onlyObjects: boolean) {
@@ -113,6 +115,11 @@ export class GitLinks {
       }
     };
     this.eachPlace(gitFolder, note);
+  }
+
+  /** Whether a folder is one of these Git folders, or lies in one. */
+  isAbout(folder: string): boolean {
+    return [...this.gitFolders].some((git) => isPathAtOrInside(folder, git));
   }
 
   /** For the next start, if GoodVibes ends before the command. */
@@ -194,7 +201,7 @@ export class GitLinks {
       changeIn(path, (folder) => {
         if (folder.has(name)) folder.remove(name);
       });
-      this.notes.push(`${joined(path, name).toString()} was deleted: it was a link to ${to}, and Git would write there.`);
+      this.notes.add(`${joined(path, name).toString()} was deleted: it was a link to ${to}, and Git would write there.`);
     }
     if (isDeep) for (const name of contents.folders) this.lookIn(joined(path, name), true, stays);
   }
@@ -202,7 +209,9 @@ export class GitLinks {
   /** Call it once the command has ended. Returns what the person or the model should know. */
   finish(): readonly string[] {
     this.look();
-    return [...this.notes.splice(0), ...[...this.failed].map(([path, err]) =>
+    const notes = [...this.notes];
+    this.notes.clear();
+    return [...notes, ...[...this.failed].map(([path, err]) =>
       `GoodVibes could not look for links in ${path} (${err instanceof Error ? err.message : String(err)}). If this command has made one there, Git writes to what it leads to.`)];
   }
 }

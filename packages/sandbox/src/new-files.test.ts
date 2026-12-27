@@ -75,7 +75,7 @@ describe('new files of a command whose folder is the home folder', () => {
 
   test('what a command deletes, renames and replaces in the home folder is so afterwards, with nothing left over and nothing protected touched', async () => {
     const bwrap = detectBubblewrapPath();
-    if (bwrap === null || !detectMountHelper(bwrap)?.canWatch) return;
+    if (bwrap === null || !detectMountHelper(bwrap)?.canMove) return;
     mkdirSync(join(home, 'old', 'deep'), { recursive: true });
     for (const name of ['gone.txt', 'first.txt', '.config/set', '.bashrc']) writeFileSync(join(home, name), name);
     const command = [
@@ -96,7 +96,7 @@ describe('new files of a command whose folder is the home folder', () => {
 
   test('what is protected stays closed while another program replaces it, and what is made beside it is there for everybody at once', async () => {
     const bwrap = detectBubblewrapPath();
-    if (bwrap === null || !detectMountHelper(bwrap)?.canWatch) return;
+    if (bwrap === null || !detectMountHelper(bwrap)?.canMove) return;
     const project = join(home, 'project');
     const next = (): Promise<void> => new Promise((done) => { setImmediate(done); });
     // The project is a worktree of a repository beside it.
@@ -143,7 +143,7 @@ describe('new files of a command whose folder is the home folder', () => {
 
   test('a link to a protected folder that comes in the place of a Git folder meanwhile leads a command nowhere', async () => {
     const bwrap = detectBubblewrapPath();
-    if (bwrap === null || !detectMountHelper(bwrap)?.canWatch) return;
+    if (bwrap === null || !detectMountHelper(bwrap)?.canMove) return;
     const next = (): Promise<void> => new Promise((done) => { setImmediate(done); });
     const git = join(home, 'project', '.git');
     mkdirSync(join(home, 'project', 'part'));

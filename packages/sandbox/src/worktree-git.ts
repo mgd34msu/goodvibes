@@ -78,6 +78,40 @@ export function gitFolderView(git: GitFolder): { readonly mounts: readonly Mount
   };
 }
 
+/**
+ * What nothing may be made of in the folder of a worktree that the command can't change: what says where it is and which settings
+ * it has, and the folders by which Git takes something for begun and goes on with it, or where submodules have their settings.
+ */
+const CLOSED_IN_OTHERS = ['commondir', 'gitdir', 'config.worktree', 'rebase-merge', 'rebase-apply', 'sequencer', 'modules'] as const;
+export const closedInOther = (folder: string): readonly string[] => CLOSED_IN_OTHERS.map((name) => join(folder, name));
+
+/**
+ * What is seen to before Linux 5.9 where the command writes to the Git folder itself, because it lies on another disk than the
+ * folders of the command. Nobody can make a file for it there, so each thing that is fixed is closed by a mount of its own. What
+ * isn't there can't be. So the helper sees to it that nothing gets such a name, and deletes at once what the command makes
+ * there all the same: `missing`. `others` are the folders of the worktrees that the command can't change.
+ */
+export function freeGitFolder(git: GitFolder, others: readonly string[]): FreeGitFolder {
+  const closed = [...closedIn(git), ...others.flatMap(closedInOther)];
+  const isThere = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  return {
+    path: git.path,
+    watched: [...new Set(closed.map((path) => dirname(path)))].map((folder) => (
+      { seenAt: folder, target: folder, isFree: true, never: closed.flatMap((path) => (dirname(path) === folder ? [basename(path)] : [])) }
+    )),
+    fixed: closed.filter(isThere),
+    missing: closed.filter((path) => !isThere(path)),
+  };
+}
+
+export interface FreeGitFolder {
+  readonly path: string;
+  readonly watched: readonly WatchedFolder[];
+  /** What is there and closed. Another one in its place is closed as well. */
+  readonly fixed: readonly string[];
+  readonly missing: readonly string[];
+}
+
 export interface GitAccess {
   readonly folders: readonly GitFolder[];
   /**

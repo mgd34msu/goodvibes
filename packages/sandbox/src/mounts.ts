@@ -49,6 +49,15 @@ export interface WatchedFolder {
   readonly standIn?: { readonly path: string; readonly changed: string } | undefined;
   /** It stands in for a folder of the project, or of another repository: what the command makes there is made in the real one right away. */
   readonly isInProject?: boolean | undefined;
+  /** Before Linux 5.9: it stands in for a Git folder. A file that is renamed there is only saved if the lock of Git beside it was the command's. */
+  readonly isInGit?: boolean | undefined;
+  /** With that: Git has it for a worktree that the command can't change, so everything in it stays. */
+  readonly isOfAnother?: boolean | undefined;
+  /**
+   * A Git folder in which the command makes and changes everything by itself, before Linux 5.9. The helper only sees to it that
+   * nothing is renamed to one of the names in `never`.
+   */
+  readonly isFree?: boolean | undefined;
   /** Names that stay as they are, whether there is something or not. */
   readonly never: readonly string[];
   /** For a Git folder with a `worktrees` in it: the name of the one the command works in, or nothing. */
@@ -69,12 +78,16 @@ export interface SharedCover {
   readonly root: string;
   /** Whether the command can read it. */
   readonly isReadable: boolean;
+  /** The one that is there when the command starts is open to it, and only another one in its place is not. */
+  readonly isFree?: boolean | undefined;
 }
 
 /** What is hidden from a command as soon as it is there, though that may be long after the command has started. */
 export interface LaterCovers {
   /** Each with the folder shown to the command that it lies in. */
   readonly named: ReadonlyArray<Pick<SharedCover, 'path' | 'root'>>;
+  /** What isn't there and is deleted at once if the command makes it. */
+  readonly missing?: ReadonlyArray<Pick<SharedCover, 'path' | 'root'>> | undefined;
   /** All folders shown to the command, and a file to which the service adds what it finds, one after the other with a zero byte behind each. */
   readonly found?: { readonly file: string; readonly roots: Iterable<string> } | undefined;
 }
@@ -123,7 +136,7 @@ const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
     },
     numbers: {
       read: 0, write: 1, open: 2, close: 3, rt_sigaction: 13, rt_sigprocmask: 14, ioctl: 16, socket: 41, connect: 42, sendmsg: 46, recvmsg: 47, bind: 49, getsockname: 51, socketpair: 53, getsockopt: 55, clone: 56, execve: 59, wait4: 61,
-      kill: 62, fcntl: 72, flock: 73, truncate: 76, ftruncate: 77, chdir: 80, rename: 82, mkdir: 83, rmdir: 84, creat: 85, link: 86, unlink: 87, symlink: 88, chmod: 90, fchmod: 91, chown: 92, fchown: 93, lchown: 94, umask: 95, setpgid: 109, getppid: 110, getpgid: 121,
+      kill: 62, fcntl: 72, flock: 73, truncate: 76, ftruncate: 77, chdir: 80, fchdir: 81, rename: 82, mkdir: 83, rmdir: 84, creat: 85, link: 86, unlink: 87, symlink: 88, chmod: 90, fchmod: 91, chown: 92, fchown: 93, lchown: 94, umask: 95, setpgid: 109, getppid: 110, getpgid: 121,
       capset: 126, rt_sigqueueinfo: 129, mknod: 133, prctl: 157, mount: 165, umount2: 166, setxattr: 188, lsetxattr: 189, fsetxattr: 190, llistxattr: 195, removexattr: 197, lremovexattr: 198, fremovexattr: 199, tkill: 200, getdents64: 217, clock_gettime: 228, exit_group: 231, tgkill: 234, inotify_add_watch: 254, openat: 257, mkdirat: 258, mknodat: 259, fchownat: 260, newfstatat: 262, unlinkat: 263,
       renameat: 264, linkat: 265, symlinkat: 266, readlinkat: 267, fchmodat: 268, faccessat: 269, ppoll: 271, unshare: 272, utimensat: 280, signalfd4: 289, dup3: 292, pipe2: 293,
       inotify_init1: 294, rt_tgsigqueueinfo: 297, prlimit64: 302, setns: 308, process_vm_readv: 310, renameat2: 316, seccomp: 317, memfd_create: 319, execveat: 322, copy_file_range: 326, statx: 332,
@@ -138,7 +151,7 @@ const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
     },
     numbers: {
       setxattr: 5, lsetxattr: 6, fsetxattr: 7, llistxattr: 12, removexattr: 14, lremovexattr: 15, fremovexattr: 16, dup3: 24, fcntl: 25, inotify_init1: 26, inotify_add_watch: 27, ioctl: 29, flock: 32, mknodat: 33, mkdirat: 34, unlinkat: 35, symlinkat: 36, linkat: 37, renameat: 38, umount2: 39, mount: 40,
-      truncate: 45, ftruncate: 46, faccessat: 48, chdir: 49, fchmod: 52, fchmodat: 53, fchownat: 54, fchown: 55, openat: 56, close: 57, pipe2: 59, getdents64: 61, read: 63, write: 64, ppoll: 73, signalfd4: 74, readlinkat: 78, newfstatat: 79, utimensat: 88,
+      truncate: 45, ftruncate: 46, faccessat: 48, chdir: 49, fchdir: 50, fchmod: 52, fchmodat: 53, fchownat: 54, fchown: 55, openat: 56, close: 57, pipe2: 59, getdents64: 61, read: 63, write: 64, ppoll: 73, signalfd4: 74, readlinkat: 78, newfstatat: 79, utimensat: 88,
       capset: 91, exit_group: 94, unshare: 97, clock_gettime: 113, kill: 129, tkill: 130, tgkill: 131, rt_sigaction: 134, rt_sigprocmask: 135, rt_sigqueueinfo: 138, setpgid: 154, getpgid: 155, umask: 166, prctl: 167, getppid: 173, socket: 198, socketpair: 199, bind: 200,
       connect: 203, getsockname: 204, getsockopt: 209, sendmsg: 211, recvmsg: 212, clone: 220, execve: 221, rt_tgsigqueueinfo: 240, wait4: 260, prlimit64: 261, setns: 268, process_vm_readv: 270, renameat2: 276, seccomp: 277, memfd_create: 279, execveat: 281, copy_file_range: 285, statx: 291,
     },
@@ -155,8 +168,9 @@ const numbersOf = (calls: Calls, more: Readonly<Record<string, number>> = {}): s
 
 const LEAVE_OR_MOVE = ['unlink', 'rmdir', 'unlinkat', 'rename', 'renameat', 'renameat2'];
 const LINK = ['link', 'linkat'];
+const MAKE_FOLDER = ['mkdir', 'mkdirat'];
 /** For a folder that is read-only for the command. Of the calls that open a file, only the ones that may make it. */
-const MAKE = ['mkdir', 'mkdirat', 'creat', 'openat2'];
+const MAKE = [...MAKE_FOLDER, 'creat', 'openat2'];
 const CHANGE_MODE = ['chmod', 'fchmodat', 'fchmodat2'];
 /** Whatever changes who may use a file, for which Landlock has no rights: see `access-answers.ts`. */
 const CHANGE_ACCESS = [
@@ -298,8 +312,13 @@ export function callsForLandlock(abiVersion: number): Readonly<Record<'numbers' 
 
 export interface MountHelper {
   readonly language: 'perl' | 'bun';
-  /** Whether it can do for a command what that can't do by itself. Needs Linux 5.9. */
-  readonly canWatch: boolean;
+  /**
+   * Whether it can delete and rename for a command what that can't by itself, and mounts again what other programs replace.
+   * Needs Linux 5.2, and 5.6 for the one in JavaScript.
+   */
+  readonly canMove: boolean;
+  /** Whether it can also make files for a command, in a folder that is read-only for that. Needs Linux 5.9, and then `canMove` is true as well. */
+  readonly canMake: boolean;
   readonly args: Fixed;
 }
 
@@ -324,7 +343,7 @@ const firstMounts = (): readonly string[] =>
 /** What stays the same for every command: the arguments before `list`, and the ones after `cwd` for each filter. */
 interface Fixed {
   readonly before: readonly string[];
-  readonly after: Readonly<Record<'linking' | 'making' | 'moving' | 'writing', readonly string[]>>;
+  readonly after: Readonly<Record<'linking' | 'making' | 'moving' | 'placing' | 'writing', readonly string[]>>;
 }
 
 function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
@@ -349,6 +368,9 @@ function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
       linking: [numbers, filterFor(calls, [...making, ...LINK], constants.O_CREAT), program],
       making: [numbers, filterFor(calls, making, constants.O_CREAT), program],
       moving: [numbers, filterFor(calls, [...LEAVE_OR_MOVE, ...LINK], 0), program],
+      // For a folder of the project, or a Git folder, where files can't be made for a command: at least folders are made right
+      // there, or refused.
+      placing: [numbers, filterFor(calls, [...LEAVE_OR_MOVE, ...LINK, ...MAKE_FOLDER], 0), program],
       // Whatever changes something in the Git folder of a submodule can be what it is first used for.
       writing: [numbers, filterFor(calls, [...making, ...LINK], constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR), program],
     },
@@ -358,28 +380,42 @@ function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
 const found = new Map<string, MountHelper | null>();
 const TRIED_IN = '/run/goodvibes-try';
 
+/**
+ * What each helper is tried with, the best first: what is to watch and to mount, and a command that needs that. If none can do
+ * either, one that only mounts will do.
+ */
+const HELPING = [
+  // A file is made and deleted in a folder that is read-only for the command, so the helper has to do it.
+  { canMove: true, canMake: true, kind: 'making', watching: `git\n${TRIED_IN}\n${TRIED_IN}\n`, mounts: `ro\n${TRIED_IN}\n${TRIED_IN}\n`, command: ': > a && rm a' },
+  // A folder with something mounted on it is deleted, and one that is none of the helper's business.
+  {
+    canMove: true, canMake: false, kind: 'moving', watching: `own\n${TRIED_IN}\n${TRIED_IN}\nof\n${TRIED_IN}/real\n\nnever\nreal\n\n`, mounts: '',
+    command: 'rmdir a && [ ! -e real/a ] && mkdir real/b && rmdir real/b',
+  },
+] as const;
+const ONLY_MOUNTING = [{ canMove: false, canMake: false, kind: 'moving', watching: '', mounts: `ro\n${TRIED_IN}\n${TRIED_IN}\n`, command: ':' }] as const;
+
 /** Which helper works on this computer, and what it can do. Tried once. */
 export function detectMountHelper(bwrap: string): MountHelper | null {
   const known = found.get(bwrap);
   if (known !== undefined) return known;
   const calls = CALLS[process.arch];
   let helper: MountHelper | null = null;
-  for (const canWatch of [true, false]) {
-    for (const language of ['perl', 'bun'] as const) {
-      if (helper || !calls || !existsSync(language === 'perl' ? PERL : process.execPath)) continue;
-      const args = fixedArgs(language, calls);
-      // A file is made and deleted in a folder that is read-only for the command, so the helper has to do it.
-      const watching = canWatch ? `git\n${TRIED_IN}\n${TRIED_IN}\n` : '';
-      const list = `${watching}devices\n\n\nro\n${TRIED_IN}\n${TRIED_IN}\n`;
+  const languages = (['perl', 'bun'] as const).filter((language) => existsSync(language === 'perl' ? PERL : process.execPath));
+  for (const [language, trials] of [HELPING, ONLY_MOUNTING].flatMap((some) => languages.map((one) => [one, some] as const))) {
+    if (helper || !calls) break;
+    const args = fixedArgs(language, calls);
+    for (const { canMove, canMake, kind, watching, mounts, command } of trials) {
+      if (helper) break;
       try {
         const { exitCode } = runBackendSyncProbe(
           [
-            bwrap, '--unshare-pid', '--die-with-parent', '--dir', TRIED_IN,
-            ...args.before, list, String(watching.length), HOST_FOLDER, TRIED_IN, ...args.after.making, '/bin/sh', '-c', canWatch ? ': > a && rm a' : ':',
+            bwrap, '--unshare-pid', '--die-with-parent', '--dir', `${TRIED_IN}/real/a`,
+            ...args.before, `${watching}devices\n\n\n${mounts}`, String(watching.length), HOST_FOLDER, TRIED_IN, ...args.after[kind], '/bin/sh', '-c', command,
           ],
           { stdout: 'ignore', stderr: 'ignore' },
         );
-        if (exitCode === 0) helper = { language, canWatch, args };
+        if (exitCode === 0) helper = { language, canMove, canMake, args };
       } catch {
         // Not this one.
       }
@@ -398,10 +434,11 @@ export interface HelperList {
 /** How the helper sees something on this computer. */
 const real = (path: string): string => `${HOST_FOLDER}/real${path}`;
 const listText = (parts: readonly string[]): string => parts.map((part) => `${part}\0`).join('');
-const watchedParts = (watched: readonly WatchedFolder[]): readonly string[] =>
-  watched.flatMap(({ seenAt, target, standIn, isInProject, never, ownWorktree, settings, questions }) => [
-    ...(standIn ? ['own', real(standIn.path), seenAt, 'of', real(target), standIn.changed] : ['git', real(target), seenAt]),
-    ...(isInProject ? ['project', '', ''] : []),
+/** `canMake`: see `MountHelper`. Without it, a command makes its files in its own folder, and the helper gives them a name in the real one. */
+const watchedParts = (watched: readonly WatchedFolder[], canMake = true): readonly string[] =>
+  watched.flatMap(({ seenAt, target, standIn, isInProject, isInGit, isOfAnother, isFree, never, ownWorktree, settings, questions }) => [
+    ...(standIn ? ['own', real(standIn.path), seenAt, 'of', real(target), standIn.changed] : [isFree ? 'free' : 'git', real(target), seenAt]),
+    ...(isInProject || isInGit ? ['project', canMake ? '' : isInGit ? 'git' : 'carried', isOfAnother ? 'kept' : ''] : []),
     ...never.flatMap((name) => ['never', name, '']),
     ...(ownWorktree === undefined ? [] : ['trees', ownWorktree, '']),
     ...(settings === undefined ? [] : ['settings', real(settings), '']),
@@ -422,6 +459,7 @@ export function helperList(
   watched: readonly WatchedFolder[] = [],
   shared: readonly SharedCover[] = [],
   later: LaterCovers = { named: [] },
+  canMake = true,
 ): HelperList {
   const toClose = new Set(closed);
   const aboveOthers = new Set<string>();
@@ -444,8 +482,9 @@ export function helperList(
     return source === null ? [] : ['ro', real(source), path];
   });
   const first = listText([
-    ...watchedParts(watched),
-    ...shared.flatMap(({ path, root, isReadable }) => [isReadable ? 'fixed' : 'hidden', root, path]),
+    ...watchedParts(watched, canMake),
+    ...shared.flatMap(({ path, root, isReadable, isFree }) => [isFree ? 'first' : isReadable ? 'fixed' : 'hidden', root, path]),
+    ...(later.missing ?? []).flatMap(({ path, root }) => ['missing', root, path]),
     ...later.named.flatMap(({ path, root }) => ['later', root, path]),
     ...[...later.found?.roots ?? []].flatMap((root) => ['found', root, later.found!.file]),
   ]);
@@ -479,11 +518,12 @@ exit "$code"`, 'sh', ...argv];
 
 /** Bubblewrap's last arguments for a command whose mounts the helper makes. `file` is where the list is. */
 export const helperArgs = (
-  { args }: MountHelper,
+  { args, canMake }: MountHelper,
   { file, list, watched, cwd }: { readonly file: string; readonly list: HelperList; readonly watched: readonly WatchedFolder[]; readonly cwd: string },
   argv: readonly string[],
 ): string[] => {
-  const isMaking = watched.some(({ standIn, isInProject }) => !standIn || isInProject);
-  const kind = watched.some(({ questions }) => questions !== undefined) ? 'writing' : !isMaking ? 'moving' : watched.some(({ standIn }) => standIn) ? 'linking' : 'making';
+  const isMaking = watched.some(({ standIn, isInProject, isInGit }) => !standIn || isInProject || isInGit);
+  const kind = !canMake ? (isMaking ? 'placing' : 'moving')
+    : watched.some(({ questions }) => questions !== undefined) ? 'writing' : !isMaking ? 'moving' : watched.some(({ standIn }) => standIn) ? 'linking' : 'making';
   return [...args.before, real(file), String(list.watching), HOST_FOLDER, cwd, ...args.after[kind], ...argv];
 };

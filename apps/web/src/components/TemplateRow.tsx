@@ -24,6 +24,8 @@ export function editsAfter(edits: TemplateEdits, sent: TemplateEdit, saved: Save
 
 interface RowProps {
   readonly template: SavedTemplate;
+  /** The project it is for, when that is known. */
+  readonly projectName: string | undefined;
   /** What is typed for it, while its form is open. */
   readonly edit: TemplateEdit | undefined;
   /** It is no longer in the list, but there are changes for it that weren't saved. */
@@ -41,8 +43,8 @@ interface RowProps {
 
 /** Drawn again only when something about it changes: there can be many of them, and each letter that is typed on the page asks for it. */
 export const TemplateRow = memo(function TemplateRow(props: RowProps) {
-  const { template, edit, isDeleted } = props;
-  const { id, name, projectId, body, variables } = template;
+  const { template, projectName, edit, isDeleted } = props;
+  const { id, name, body, variables } = template;
   return (
     <div className="gv-card" data-row={id}>
       {isDeleted ? (
@@ -51,7 +53,7 @@ export const TemplateRow = memo(function TemplateRow(props: RowProps) {
         <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
           <div className="gv-row" style={{ gap: 6, minWidth: 0, flex: '1 1 140px' }}>
             <strong className="gv-truncate">{name}</strong>
-            {projectId && <span className="gv-pill">This Project</span>}
+            {template.projectId && <span className="gv-pill gv-truncate">{projectName === undefined ? 'Another project' : `Only ${projectName}`}</span>}
           </div>
           <div className="gv-row">
             <button type="button" className="gv-btn" onClick={() => props.onSend(template)}>{variables.length > 0 ? 'Fill In and Send' : 'Send in Chat'}</button>

@@ -840,6 +840,7 @@ export function LibraryView(props: {
                     <TemplateRow
                       key={t.id}
                       template={t}
+                      projectName={t.projectId && state.projects.find(({ id }) => id === t.projectId)?.name}
                       // Until something is typed, the form shows the template as it is now
                       edit={kept && !isTouched(kept) ? editOf(t) : kept}
                       isDeleted={at < deletedTpls.length}

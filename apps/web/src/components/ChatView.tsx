@@ -603,13 +603,10 @@ export function ChatView(props: {
     sessionId: activeSessionId,
     messages,
     olderCount,
-    wantsAll: isSearching || compareOpen || (placeToFind !== undefined && !isPlaceLoaded),
+    wantsAll: isSearching || (placeToFind !== undefined && !isPlaceLoaded),
     scrollRef: scroll.boxRef,
     isAtEnd: scroll.isAtEnd,
-    onError: (err) => {
-      setCompareOpen(false);
-      notifyRpcErr(err);
-    },
+    onError: notifyRpcErr,
   });
 
   const isTurnActive = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
@@ -1501,7 +1498,7 @@ export function ChatView(props: {
                 className="gv-btn"
                 onClick={() => setCompareOpen(true)}
               >
-                {compareOpen && olderCount > 0 ? 'Loading earlier messages…' : 'Compare Branches'}
+                Compare Branches
               </button>
             </div>
           )}
@@ -2547,7 +2544,7 @@ export function ChatView(props: {
         </Suspense>
       )}
 
-      {compareOpen && olderCount === 0 && (
+      {compareOpen && activeSession && !isLoading && (
         <Suspense fallback={null}>
           <BranchCompareDrawer
             open={compareOpen}
@@ -2555,8 +2552,8 @@ export function ChatView(props: {
             onClose={() => setCompareOpen(false)}
             client={client}
             activeCwd={activeCwd}
+            store={effectiveStore}
             activeSession={activeSession}
-            activeMessages={messages}
             branchSiblings={branchSiblings}
             onSelectSession={onSelectSession}
             onNotify={onNotify}

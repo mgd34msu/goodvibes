@@ -148,6 +148,8 @@ export class GoodVibesClient {
   private readonly loadsAgain = new Map<string, { readonly cursor: number; readonly load: Promise<SessionDetailSnapshot> }>();
   private readonly olderLoads = new Map<string, Promise<boolean>>();
   private readonly openedSessions = new Set<string>();
+  /** The sessions whose messages are shown with their files. */
+  private readonly withFilesShown = new Set<string>();
   /** The session the app shows. After a gap in the events it is loaded again at once. */
   private lastOpened: string | undefined;
   private readonly sessionLoads = new Set<SessionLoad>();
@@ -1117,8 +1119,9 @@ export class GoodVibesClient {
   }
 
   /** How much of the files of its messages a session is asked for with. The rest comes later, each file by itself. */
-  private filesAlong(): { readonly filesLater?: true; readonly filesUpTo?: number } {
+  private filesAlong(sessionId: string): { readonly filesLater?: true; readonly filesUpTo?: number } {
     if (this.options.showsFiles === undefined) return {};
+    if (!this.withFilesShown.has(sessionId)) return { filesUpTo: 0 };
     return this.transport.activeTransport === 'ws' ? { filesUpTo: SOCKET_FILES_CHARS } : { filesLater: true };
   }
 
@@ -1126,7 +1129,7 @@ export class GoodVibesClient {
   private withFiles(state: ClientRuntimeState, sessionId: string): ClientRuntimeState {
     const messages = getOwn(state.messagesBySession, sessionId);
     if (!messages) return state;
-    const whole = this.lateFiles.putIn(messages, this.options.showsFiles === true && this.openedSessions.has(sessionId));
+    const whole = this.lateFiles.putIn(messages, this.options.showsFiles === true && this.withFilesShown.has(sessionId));
     return whole === messages
       ? state
       : { ...state, messagesBySession: setOwnRecordEntry(state.messagesBySession, sessionId, whole) };
@@ -1152,6 +1155,12 @@ export class GoodVibesClient {
   /** Loads a session: its newest messages when it is large and the daemon runs elsewhere, else all of them. */
   loadSessionDetail(sessionId: string): Promise<SessionDetailSnapshot> {
     this.lastOpened = sessionId;
+    this.withFilesShown.add(sessionId);
+    return this.loadNow(sessionId);
+  }
+
+  /** The same for one whose texts are needed beside the session the app shows. It comes without the contents of its files. */
+  loadBeside(sessionId: string): Promise<SessionDetailSnapshot> {
     return this.loadNow(sessionId);
   }
 
@@ -1180,7 +1189,7 @@ export class GoodVibesClient {
     const isOver = (): boolean => t.closed || this.sourceEpoch !== epoch;
     try {
       for (let next: ClientRuntimeState | undefined; !next;) {
-        const reply = await askForReply(t.state, lacking, (params) => this.callUntilAnswered('session.reply', { ...params, ...this.filesAlong() }));
+        const reply = await askForReply(t.state, lacking, (params) => this.callUntilAnswered('session.reply', { ...params, ...this.filesAlong(sessionId) }));
         if (isOver()) return;
         next = applyReply(t.state, reply);
         if (next) this.setState(this.withFiles(next, sessionId));
@@ -1198,7 +1207,7 @@ export class GoodVibesClient {
     const { stream } = this.options;
     const ask = (more: object): Promise<SessionDetailSnapshot> => this.callUntilAnswered(
       'session.detail',
-      { ...part, ...this.filesAlong(), ...more },
+      { ...part, ...this.filesAlong(sessionId), ...more },
       { isShown: before !== undefined },
     );
     if (!stream) return ask({});
@@ -1290,7 +1299,7 @@ export class GoodVibesClient {
     if (before === undefined || !getOwn(t.state.olderMessagesBySession, sessionId)) return false;
     const detail = await this.callUntilAnswered<SessionDetailSnapshot>(
       'session.detail',
-      { sessionId, maxChars: this.partChars() ?? LARGEST_PART_CHARS, before, ...this.filesAlong() },
+      { sessionId, maxChars: this.partChars() ?? LARGEST_PART_CHARS, before, ...this.filesAlong(sessionId) },
     );
     if (t.closed || this.sourceEpoch !== epoch) return false;
     const nextState = this.withFiles(applyOlderMessages(t.state, detail, before), sessionId);

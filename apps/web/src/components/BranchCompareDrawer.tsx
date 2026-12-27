@@ -1,22 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GitBranch, RefreshCw, X } from 'lucide-react';
-import { computeLineDiff, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
-import { shownMessage } from '@goodvibes/contracts/message-files';
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { SessionRecord } from '@goodvibes/contracts';
 import { isPasskeyMissing } from '../lib/asking-in-turn.ts';
 import { collectBranchLineage } from '../lib/branch-lineage.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges } from '../lib/changed-files.ts';
+import type { ClientStore } from '../lib/client-store.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { lastActedAt, usePlaceState } from '../lib/page-place.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { LIST_PAGE_ROWS, useStableCallback } from '../lib/use-paged-list.ts';
+import { ComparedChats } from './ComparedChats.tsx';
 import { DiffFileCard } from './DiffFileCard.tsx';
 import { ListEnd } from './ListEnd.tsx';
 
 export { collectBranchLineage };
-export const DEFAULT_VISIBLE_DIFF_ROWS = 800;
-const SPEAKERS = { user: 'You', assistant: 'Agent', system: 'System' };
 
 /** The files that differ between two branches, and which ones these are. */
 interface BranchDiff {
@@ -37,8 +36,9 @@ export function BranchCompareDrawer(props: {
   readonly onClose: () => void;
   readonly client: GoodVibesClient | null;
   readonly activeCwd: string;
+  /** With a chat, which can be compared with its branches: where the messages of both are. */
+  readonly store?: ClientStore | undefined;
   readonly activeSession?: SessionRecord | undefined;
-  readonly activeMessages?: readonly MessageRecord[] | undefined;
   readonly branchSiblings?: readonly SessionRecord[] | undefined;
   readonly onSelectSession?: ((sessionId: string) => void) | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
@@ -49,20 +49,15 @@ export function BranchCompareDrawer(props: {
     onClose,
     client,
     activeCwd,
+    store,
     activeSession,
-    activeMessages = [],
     branchSiblings = [],
     onSelectSession,
     onNotify,
   } = props;
 
   const [mode, setMode] = usePlaceState<'chat' | 'git'>(`compare.${initialMode}`, initialMode);
-  const [targetSessionId, setTargetSessionId] = usePlaceState(`compare.${initialMode}.with`, '');
-  const [targetMessages, setTargetMessages] = useState<MessageRecord[]>([]);
-  const [loadingChat, setLoadingChat] = useState(false);
-  const [chatError, setChatError] = useState<string | null>(null);
-  const [chatRefreshNonce, setChatRefreshNonce] = useState(0);
-  const [showAllDiffRows, setShowAllDiffRows] = useState(false);
+  const [chosenId, setChosenId] = usePlaceState(`compare.${initialMode}.with`, '');
 
   const [gitBranches, setGitBranches] = useState<string[]>([]);
   const [currentGitBranch, setCurrentGitBranch] = useState('');
@@ -103,11 +98,7 @@ export function BranchCompareDrawer(props: {
       gitBranchesGenRef.current += 1;
       if (isFirst) return;
       setMode(initialMode);
-      setShowAllDiffRows(false);
-      setTargetSessionId('');
-      setTargetMessages([]);
-      setLoadingChat(false);
-      setChatError(null);
+      setChosenId('');
       setGitBranches([]);
       setCurrentGitBranch('');
       setBaseRef('');
@@ -122,8 +113,14 @@ export function BranchCompareDrawer(props: {
     () => branchSiblings.filter((b) => b.id !== activeSession?.id),
     [branchSiblings, activeSession?.id],
   );
+  const other = otherSiblings.find(({ id }) => id === chosenId) ?? otherSiblings[0];
+  const otherId = other?.id;
+  // The first one is another one as soon as something is written elsewhere: the one that is shown stays
+  useEffect(() => {
+    if (open && otherId !== undefined) setChosenId(otherId);
+  }, [open, otherId]);
 
-  // Reset mode & expanded diff ONLY when the drawer transitions closed -> open or when the active session changes
+  // Reset mode ONLY when the drawer transitions closed -> open or when the active session changes
   // (never on background `state.sessions` stream updates that create new `otherSiblings` array references).
   useEffect(() => {
     const opening = open && !wasOpenRef.current;
@@ -131,60 +128,10 @@ export function BranchCompareDrawer(props: {
     wasOpenRef.current = open;
     prevSessionIdRef.current = activeSession?.id;
     if (!open) return;
-    if (opening || sessionChanged) {
-      setMode(initialMode);
-      setShowAllDiffRows(false);
-    }
+    if (opening || sessionChanged) setMode(initialMode);
   }, [open, initialMode, activeSession?.id]);
 
-  // Keep selected comparison target valid as sibling sessions arrive/change without touching `mode` or `showAllDiffRows`
-  useEffect(() => {
-    const [first] = otherSiblings;
-    if (!open || !first) return;
-    setTargetSessionId((prev) => (otherSiblings.some((b) => b.id === prev) ? prev : first.id));
-  }, [open, otherSiblings]);
-
   // Escape dismissal is routed centrally via `useModalFocusTrap({ onEscape: onClose })`
-
-  useEffect(() => {
-    if (!open || mode !== 'chat' || !client || !targetSessionId) {
-      setTargetMessages([]);
-      setLoadingChat(false);
-      setChatError(null);
-      return undefined;
-    }
-    const reqClient = client;
-    let cancelled = false;
-    setShowAllDiffRows(false);
-    setTargetMessages([]);
-    setChatError(null);
-    setLoadingChat(true);
-    void askerOf(reqClient)
-      .call<{ messages: MessageRecord[] }>('session.detail', { sessionId: targetSessionId, filesUpTo: 0 })
-      .then((res) => {
-        if (!cancelled && activeClientRef.current === reqClient) {
-          setTargetMessages(res.messages ?? []);
-          setChatError(null);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled && activeClientRef.current === reqClient) {
-          setTargetMessages([]);
-          const msg = problemOf(err);
-          setChatError(msg);
-          if (!isPasskeyMissing(err)) onNotify(msg, 'error');
-        }
-      })
-      .finally(() => {
-        if (!cancelled && activeClientRef.current === reqClient) {
-          setLoadingChat(false);
-        }
-      });
-    return () => {
-      cancelled = true;
-      setLoadingChat(false);
-    };
-  }, [open, mode, client, targetSessionId, chatRefreshNonce, onNotify]);
 
   const loadGitBranches = useCallback(async (): Promise<void> => {
     const reqClient = client;
@@ -264,21 +211,6 @@ export function BranchCompareDrawer(props: {
     };
   }, [open, mode, client, activeCwd, baseRef, targetRef, diffRefreshNonce, onNotify]);
 
-  const chatDiff = useMemo(() => {
-    if (loadingChat || chatError !== null || otherSiblings.length === 0 || !targetSessionId) {
-      return { rows: [], additions: 0, deletions: 0 };
-    }
-    const format = (msgs: readonly MessageRecord[]): string =>
-      msgs.map((m) => `${SPEAKERS[m.role]}: ${shownMessage(m)}`).join('\n\n');
-    return computeLineDiff(format(activeMessages), format(targetMessages));
-  }, [activeMessages, targetMessages, loadingChat, chatError, otherSiblings.length, targetSessionId]);
-
-  const visibleChatRows = useMemo(
-    () => (showAllDiffRows ? chatDiff.rows : chatDiff.rows.slice(0, DEFAULT_VISIBLE_DIFF_ROWS)),
-    [chatDiff.rows, showAllDiffRows],
-  );
-  const hiddenRowCount = Math.max(0, chatDiff.rows.length - visibleChatRows.length);
-
   const toggleFile = useCallback((path: string): void => setCollapsedFiles((prev) => ({ ...prev, [path]: !prev[path] })), []);
   /** Gets the lines of a file that did not fit in with the others. */
   const loadFile = useStableCallback((path: string): void => {
@@ -326,7 +258,7 @@ export function BranchCompareDrawer(props: {
         </div>
 
         {mode === 'chat' ? (
-          otherSiblings.length === 0 ? (
+          !other ? (
             <div className="gv-muted" style={{ padding: 16 }}>
               This chat has no branches yet. Fork it at a message, and you can compare the two here. <strong>Git Branches</strong> above compares those of the project.
             </div>
@@ -340,63 +272,25 @@ export function BranchCompareDrawer(props: {
                   <select
                     aria-label="Chat to compare with"
                     className="gv-select"
-                    value={targetSessionId}
-                    onChange={(e) => setTargetSessionId(e.target.value)}
+                    value={other.id}
+                    onChange={(e) => setChosenId(e.target.value)}
                   >
                     {otherSiblings.map((b) => (
                       <option key={b.id} value={b.id}>{b.title}</option>
                     ))}
                   </select>
-                  {targetSessionId && onSelectSession && (
+                  {onSelectSession && (
                     <button
                       type="button"
                       className="gv-btn"
-                      onClick={() => { onSelectSession(targetSessionId); onClose(); }}
+                      onClick={() => { onSelectSession(other.id); onClose(); }}
                     >
                       Open This Chat
                     </button>
                   )}
                 </div>
               </div>
-              {!loadingChat && chatError === null && (
-                <div className="gv-row" style={{ fontSize: 12 }}>
-                  <span className="gv-text-success">+{chatDiff.additions} lines</span>
-                  <span className="gv-text-danger">-{chatDiff.deletions} lines</span>
-                </div>
-              )}
-              <div className="gv-branch-diff-scroll">
-                {loadingChat ? (
-                  <div className="gv-muted" style={{ padding: 12 }}>Loading the other chat…</div>
-                ) : chatError !== null ? (
-                  <div className="gv-banner-warn gv-row-between" role="alert" style={{ margin: 8 }}>
-                    <span>{whyNotDone('The other chat could not be loaded', chatError)}</span>
-                    <button type="button" className="gv-btn" onClick={() => setChatRefreshNonce((n) => n + 1)}>
-                      <RefreshCw size={12} /> Retry
-                    </button>
-                  </div>
-                ) : chatDiff.rows.length === 0 ? (
-                  <div className="gv-muted" style={{ padding: 12 }}>Both chats say the same.</div>
-                ) : (
-                  <>
-                    {visibleChatRows.map((row, idx) => (
-                      <div key={idx} className={`gv-diff-line ${row.kind === 'add' ? 'add' : row.kind === 'del' ? 'del' : ''}`}>
-                        {row.kind === 'add' ? '+ ' : row.kind === 'del' ? '- ' : '  '}
-                        {row.text || ' '}
-                      </div>
-                    ))}
-                    {hiddenRowCount > 0 && (
-                      <div className="gv-row-between" style={{ padding: 10, borderTop: '1px solid var(--border)' }}>
-                        <span className="gv-muted">
-                          The first {visibleChatRows.length.toLocaleString()} of {chatDiff.rows.length.toLocaleString()} lines
-                        </span>
-                        <button type="button" className="gv-btn" onClick={() => setShowAllDiffRows(true)}>
-                          Show the other {hiddenRowCount.toLocaleString()}
-                        </button>
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
+              {store && activeSession && <ComparedChats store={store} chatId={activeSession.id} otherId={other.id} />}
             </>
           )
         ) : (

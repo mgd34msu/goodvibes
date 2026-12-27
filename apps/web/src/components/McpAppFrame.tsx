@@ -40,6 +40,8 @@ export interface McpAppFrameProps {
   /** Set when the page is to go: it is told first, so that it can keep what it holds, and `onClosed` follows. */
   readonly isClosing?: boolean | undefined;
   readonly onClosed?: (() => void) | undefined;
+  /** Nobody opens it now: it was open when the app was loaded again. */
+  readonly isBack?: boolean | undefined;
 }
 
 const LOWEST_PAGE = 60;
@@ -511,14 +513,14 @@ function useSurroundings(place: RefObject<HTMLElement | null>, changed: (change:
   }, [place]);
 }
 
-export function McpAppFrame({ client, page, sessionId, call, httpBaseUrl, isClosing = false, onClosed }: McpAppFrameProps) {
+export function McpAppFrame({ client, page, sessionId, call, httpBaseUrl, isClosing = false, onClosed, isBack = false }: McpAppFrameProps) {
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const [told, setTold] = useState<CallOfPage | null>();
   const [problem, setProblem] = useState<string>();
   /** Counts up when the page is to begin anew. */
   const [opened, setOpened] = useState(0);
   /** A page of another computer is another page, and nobody opened that one until it is opened again. */
-  const host = useRef({ client, count: 0, openedBefore: -1 });
+  const host = useRef({ client, count: 0, openedBefore: isBack ? 0 : -1 });
   if (host.current.client !== client) host.current = { client, count: host.current.count + 1, openedBefore: opened };
   const { turnId, callId, status } = call ?? {};
 

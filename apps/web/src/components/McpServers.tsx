@@ -25,11 +25,12 @@ import {
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import { usePlaceState } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { useTypedPlace } from '../lib/typed-place.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { McpProjectSelect } from './McpProjectSelect.tsx';
-import { McpKeyFields, McpServerForm, McpVariableFields } from './McpServerForm.tsx';
+import { McpKeyFields, McpServerForm, McpVariableFields, variablesToKeep } from './McpServerForm.tsx';
 import { McpServerSignIn } from './McpServerSignIn.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -70,7 +71,7 @@ export function McpServers({ client, call, isConnected, projects, activeCwd, onN
   readonly onNotify: Notify;
 }) {
   const [servers, setServers] = useState<readonly McpServer[]>([]);
-  const [typed, setTyped] = useState(NOTHING_TYPED);
+  const [typed, setTyped] = useTypedPlace('typed.mcp.new', NOTHING_TYPED, ({ project, variables }) => ({ ...NOTHING_TYPED, project, variables: variablesToKeep(variables) }));
   /** The server that is being changed. */
   const [openId, setOpenId] = usePlaceState<string | undefined>('places.mcp', undefined);
   const [reconnectingId, setReconnectingId] = useState<string>();

@@ -2,6 +2,7 @@
 import { useRef, useState, type ReactNode } from 'react';
 import { QrCode } from 'lucide-react';
 import { makePairingCode, PAIRING_WORDS, type GoodVibesClient, type PairingCode, type ProgramRpcCall } from '@goodvibes/client-runtime';
+import { usePlaceState } from '../lib/page-place.ts';
 import { addressForLinks, assessPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -19,7 +20,7 @@ export function PairDevice({ client, call, onNotify, children }: {
   readonly children?: ReactNode;
 }) {
   const [typed, setTyped] = useState<string>();
-  const [mayDoAll, setMayDoAll] = useState(true);
+  const [mayDoAll, setMayDoAll] = usePlaceState('typed.devices.mayDoAll', true);
   const [made, setMade] = useState<PairingCode>();
   /** A code is for the address and the rights it was made with. */
   const wanted = useRef(0);

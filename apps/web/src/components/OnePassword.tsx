@@ -1,5 +1,6 @@
 /** What 1Password holds for GoodVibes: the names of the entries, and whether a reference to one works. */
 import { useState } from 'react';
+import { usePlaceState } from '../lib/page-place.ts';
 import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
@@ -19,7 +20,7 @@ export function OnePassword({ client, call, isConnected, onNotify }: ScreenPart)
   const [entries, setEntries] = useState<readonly Entry[]>([]);
   const [typedVault, setTypedVault] = useState('');
   /** The one whose entries are shown; every vault when it is empty. */
-  const [vault, setVault] = useState('');
+  const [vault, setVault] = usePlaceState('onepassword.vault', '');
   const [reference, setReference] = useState('');
   const { readings, read } = useReadings(client);
   const { tellError } = useClientCalls(client, onNotify);

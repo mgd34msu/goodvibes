@@ -6,7 +6,9 @@ import {
 } from '@goodvibes/client-runtime';
 import type { PermissionMode } from '@goodvibes/contracts';
 import { OwnChanges } from '../lib/own-changes.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { useTypedPlace } from '../lib/typed-place.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
@@ -25,7 +27,7 @@ function TokenOf({ link, isOff, onOpen, onStore }: {
   readonly onOpen: (isOpen: boolean) => void;
   readonly onStore: (token: string) => Promise<boolean>;
 }) {
-  const [text, setText] = useState<string>();
+  const [text, setText] = useTypedPlace<string | undefined>(`typed.links.token ${link.id}`, undefined, (now) => (now === undefined ? now : ''));
   const show = (next: string | undefined): void => {
     setText(next);
     onOpen(next !== undefined);
@@ -54,11 +56,11 @@ export function LinkedComputers({ client, call, isConnected, changes, onNotify }
   readonly changes: number | undefined;
 }) {
   const [links, setLinks] = useState<readonly LinkedComputer[]>([]);
-  const [typed, setTyped] = useState(NO_LINK);
+  const [typed, setTyped] = useTypedPlace('typed.links.new', NO_LINK, ({ level, isPlain: isAgreed }) => ({ ...NO_LINK, level, isPlain: isAgreed }));
   const [made, setMade] = useState<{ readonly link: LinkedComputer; readonly token: string }>();
   const [endingId, setEnding] = useState<string>();
   /** Those with a field for their token. What is typed there stays when such a link is ended in another window. */
-  const [entering, setEntering] = useState<readonly LinkedComputer[]>([]);
+  const [entering, setEntering] = usePlaceState<readonly LinkedComputer[]>('links.entering', []);
   const own = useMemo(() => new OwnChanges(client), [client]);
   const shownOwn = useRef(own);
   shownOwn.current = own;
@@ -148,7 +150,7 @@ export function LinkedComputers({ client, call, isConnected, changes, onNotify }
         <strong>Linked Computers{countOf(links.length)}</strong>
         <ReadingLine reading={reading} what="The links to other computers" onLoad={() => load({ isByPerson: true })} />
         {isRead(reading) && links.length === 0 && <div className="gv-muted" style={SMALL}>None is linked yet.</div>}
-        {[...links,...entering.filter((link) => !isLinked(link))].sort((one, other) => other.createdAt - one.createdAt).map((link) => {
+        {[...links, ...entering.filter((link) => reading?.isShown && !isLinked(link))].sort((one, other) => other.createdAt - one.createdAt).map((link) => {
           const isEnded = !isLinked(link);
           return (
             <div key={link.id} className="gv-dest-stack" data-row={link.id} style={{ gap: 4 }}>

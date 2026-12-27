@@ -40,6 +40,7 @@ import {
   type ProgramRpcCall,
   type WorkingMachine,
 } from '@goodvibes/client-runtime';
+import { usePlaceState } from '../lib/page-place.ts';
 import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, quietly } from '../lib/step-up-rpc.ts';
@@ -298,7 +299,7 @@ function MachineRow({ machine, worker, isOff, onConnect, onDisconnect, onWork, o
   readonly onWork: (worker: WorkingMachine) => void;
   readonly onRemove: () => void;
 }) {
-  const [address, setAddress] = useState<string>();
+  const [address, setAddress] = usePlaceState<string | undefined>(`typed.machines.address ${machine.id}`, undefined);
   const { name, isThis, isConnected, isDisconnected } = machine;
   const isAway = !isConnected && !isDisconnected;
   return (
@@ -394,7 +395,7 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
   readonly onNotify: Notify;
 }) {
   const [machines, setMachines] = useState<Machines>();
-  const [open, setOpen] = useState<Open>();
+  const [open, setOpen] = usePlaceState<Open | undefined>('machines.open', undefined);
   const [shownKey, setShownKey] = useState<string>();
   const [asked, setAsked] = useState<Asked>();
   /** Why the port that was asked for can't be used. */

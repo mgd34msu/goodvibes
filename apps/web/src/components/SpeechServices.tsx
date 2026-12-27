@@ -1,17 +1,19 @@
 /** The services that write down speech or read aloud, how each one stands, and what it needs. */
-import { useState } from 'react';
 import { saveSpeechService, speechServiceDoes, speechServiceName, speechServiceNeeds, speechServiceStands, type SpeechService } from '@goodvibes/client-runtime';
+import { usePlaceState } from '../lib/page-place.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { ScreenPart } from '../lib/use-client-calls.ts';
 import { useNamesInEnvironment } from '../lib/use-names-in-environment.ts';
 import { SignInForm } from './SignInForm.tsx';
 
-export function SpeechServices({ client, call, services, onNotify, onSaved }: Pick<ScreenPart, 'client' | 'call' | 'onNotify'> & {
+export function SpeechServices({ where, client, call, services, onNotify, onSaved }: Pick<ScreenPart, 'client' | 'call' | 'onNotify'> & {
+  /** The page they stand on. */
+  readonly where: string;
   readonly services: readonly SpeechService[];
   /** Another one may be ready now. */
   readonly onSaved: () => void;
 }) {
-  const [openId, setOpenId] = useState<string>();
+  const [openId, setOpenId] = usePlaceState<string | undefined>(`speech.open ${where}`, undefined);
   const inEnvironment = useNamesInEnvironment(client, openId !== undefined);
   const { act, isBusy } = useAct(client, onNotify, () => setOpenId(undefined));
   const save = (id: string, typed: Readonly<Record<string, string>>): Promise<boolean> => act(async () => {

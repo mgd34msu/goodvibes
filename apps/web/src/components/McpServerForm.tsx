@@ -11,8 +11,9 @@ import {
   type McpServerVariable,
   type McpVariableDraft,
 } from '@goodvibes/contracts/programs';
-import { emptiedSince } from '../lib/typed-text.ts';
 import { useRowKeys } from '../lib/row-keys.ts';
+import { useTypedPlace } from '../lib/typed-place.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { SecretInput } from './SecretInput.tsx';
 
@@ -55,6 +56,9 @@ export function McpKeyFields(props: {
     </>
   );
 }
+
+/** Without the values typed here, which can be secrets, also those that are not marked so yet. */
+export const variablesToKeep = (drafts: readonly McpVariableDraft[]): readonly McpVariableDraft[] => drafts.map((one) => ({ ...one, value: one.saved?.value ?? '' }));
 
 export function McpVariableFields(props: {
   readonly drafts: readonly McpVariableDraft[];
@@ -164,7 +168,11 @@ export function McpServerForm(props: {
   const [target, setTarget] = useState(hidden ? '' : saved);
   const [value, setValue] = useState('');
   const [header, setHeader] = useState(server.key?.header ?? '');
-  const [drafts, setDrafts] = useState<readonly McpVariableDraft[]>(() => [...variableDrafts(server.variables), ...(server.variables?.length ? [] : [NEW_VARIABLE])]);
+  const [drafts, setDrafts] = useTypedPlace<readonly McpVariableDraft[]>(
+    `typed.mcp.variables ${server.id}`,
+    () => [...variableDrafts(server.variables), ...(server.variables?.length ? [] : [NEW_VARIABLE])],
+    variablesToKeep,
+  );
   const [isSaving, setSaving] = useState(false);
 
   const send = async (change: Readonly<Record<string, unknown>>): Promise<void> => {

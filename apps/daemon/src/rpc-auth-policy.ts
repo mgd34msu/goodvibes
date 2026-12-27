@@ -527,6 +527,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'occasions.plans.list': ADMIN_FORBIDDEN,
   'occasions.plans.save': ADMIN_FORBIDDEN,
   'occasions.save': ADMIN_FORBIDDEN,
+  'occasions.shown': ADMIN_FORBIDDEN,
   'occasions.sweepDue': ADMIN_FORBIDDEN,
   'occasions.upcoming': ADMIN_FORBIDDEN,
   'onepassword.listItems': ADMIN_FORBIDDEN,

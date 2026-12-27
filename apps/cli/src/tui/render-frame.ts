@@ -892,6 +892,7 @@ function drawFrame(s: TuiSessionState): void {
     troubles: [
       ...(trouble ? [`${trouble} Change it in the menu under Accounts of Other Programs.`] : []),
       ...(st.failedModules?.length ? [`More in the menu under Modules. ${st.failedModules.map(failedModuleText).join(' ')}`] : []),
+      ...s.dateReminders.lines,
     ],
     ...(waiting ? { waiting: { text: waiting.text, key: waiting.stops?.key } } : {}),
     modal: s.modal,

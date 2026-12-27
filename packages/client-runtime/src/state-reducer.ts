@@ -1665,6 +1665,8 @@ export function applySessionEvent(
         ),
       };
     }
+    case 'checkpoints.updated':
+      return { ...state, checkpointsBySession: setOwnRecordEntry(state.checkpointsBySession, ev.sessionId, ev.checkpoints) };
     case 'fleet.upserted':
       return { ...state, fleet: agentRows(upsertById(state.fleet, ev.node)) };
     case 'fleet.removed':

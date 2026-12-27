@@ -425,14 +425,21 @@ export function InspectorPanels(props: {
       return `${id} ${status} ${tools.filter(({ finishedAt }) => finishedAt).length}`;
     }).join();
   }, [activeCwd, state.messagesBySession, state.projects, state.sessions]);
+  /** Those that Git has cleared away leave the list in the state by this. */
+  const lookForCheckpoints = async (): Promise<void> => {
+    if (activeSessionId) await unwrapStepUpRawClient(client).call('session.checkpoints', { sessionId: activeSessionId }).catch(() => {});
+  };
   useFollowing(`${workHere} ${state.listChanges?.git}`, {
     isShown: activeTab === 'git' && isConnected,
     // What is being written about a part, or asked about it, stays beside that part.
     isHeld: commentsOpen > 0 || confirmRevertHunk !== null || confirmRevertFilePath !== null,
   }, async () => {
     await askedGitRef.current;
-    await readGit(diffModeRef.current, true);
+    await Promise.all([readGit(diffModeRef.current, true), lookForCheckpoints()]);
   });
+  useEffect(() => {
+    if (activeTab === 'git' && isConnected) void lookForCheckpoints();
+  }, [activeSessionId, activeTab, client, isConnected]);
 
   const listTerminals = async (from: Pick<GoodVibesClient, 'call'>): Promise<void> => {
     const { sessions } = await from.call<{ readonly sessions: readonly PtySessionView[] }>('pty.list', {});

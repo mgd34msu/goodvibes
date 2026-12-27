@@ -77,6 +77,7 @@ import type { DaemonAuthManager, WorkspaceContainmentTools } from './auth-princi
 import type { DaemonAutoUpdater, DaemonAutoUpdaterOptions } from './auto-updater.ts';
 import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
 import type { CheckoutPlace } from './checkout-update.ts';
+import type { CheckpointLists } from './checkpoint-lists.ts';
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type { McpKeyChange, McpVariableChange } from './mcp-keys.ts';
 import type { PageContexts } from './mcp-pages.ts';
@@ -575,6 +576,7 @@ export interface DaemonContext {
   readonly programConversations: ProgramConversations;
   readonly programAdditions: ProgramAdditions;
   readonly leftCalls: LeftCalls;
+  readonly checkpointLists: CheckpointLists;
   readonly nextMessages: NextMessages;
   readonly modelChoices: ModelChoices;
   readonly activeSubscriptionFlows: Map<string, ActiveSubscriptionFlow>;

@@ -364,6 +364,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('approval.requested'), approval: ApprovalRecordSchema }),
   z.object({ type: z.literal('approval.resolved'), approval: ApprovalRecordSchema }),
   z.object({ type: z.literal('checkpoint.created'), checkpoint: CheckpointRecordSchema }),
+  /** Git has cleared some checkpoints of a chat away, or has them again: all that are there now, the newest first. */
+  z.object({ type: z.literal('checkpoints.updated'), sessionId: z.string(), checkpoints: z.array(CheckpointRecordSchema) }),
   z.object({ type: z.literal('fleet.upserted'), node: FleetNodeRecordSchema }),
   z.object({ type: z.literal('fleet.removed'), nodeId: z.string() }),
   z.object({ type: z.literal('preview.updated'), targets: z.array(PreviewTargetRecordSchema) }),
@@ -563,6 +565,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'secret_prompt.resolved':
       return 'approval';
     case 'checkpoint.created':
+    case 'checkpoints.updated':
       return 'checkpoint';
     case 'fleet.upserted':
     case 'fleet.removed':

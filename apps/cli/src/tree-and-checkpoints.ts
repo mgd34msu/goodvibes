@@ -77,11 +77,17 @@ export function formatCheckpointLine(cp: CheckpointRecord): string {
   return `  ${sanitizeDisplayText(cp.id)}  ${sanitizeDisplayText(cp.commitSha.slice(0, 8))}  ${sanitizeDisplayText(cp.label)}${suffix}`;
 }
 
+/** The checkpoints of a chat that Git still has, or those known here when the service can't be asked for them. */
+export async function checkpointsOf(client: SlashCommandContext['client'], sessionId: string): Promise<readonly CheckpointRecord[]> {
+  const res = await client.call<{ readonly checkpoints: readonly CheckpointRecord[] } | undefined>('session.checkpoints', { sessionId }).catch(() => undefined);
+  return res?.checkpoints ?? client.getState().checkpointsBySession[sessionId] ?? [];
+}
+
 /**
  * Format a list of checkpoints with explicit multi-repo group headers when checkpoints share `groupId`.
  */
 export function formatMultiRepoCheckpointList(checkpoints: readonly CheckpointRecord[]): string {
-  if (checkpoints.length === 0) return 'This chat has no checkpoints yet.\n';
+  if (checkpoints.length === 0) return 'This chat has no checkpoints.\n';
   const groupCounts = new Map<string, number>();
   for (const cp of checkpoints) {
     if (cp.groupId) groupCounts.set(cp.groupId, (groupCounts.get(cp.groupId) ?? 0) + 1);
@@ -114,6 +120,8 @@ export function formatMultiRepoCheckpointList(checkpoints: readonly CheckpointRe
 export function formatUndoSummary(res: UndoRewindResult, whyFilesStay: string | undefined): string {
   const undone = `Your last message was taken back (${messageCount(res.removedMessages)} in all).`;
   if (whyFilesStay) return `${undone} ${whyFilesStay}, so files stayed as they are.`;
+  // The line below it says which files stayed, and why.
+  if (!res.workspaceRestored && res.gone?.length) return undone;
   if (!res.workspaceRestored) return `${undone} The files stayed as they are: there is no checkpoint from before it.`;
   const folders = (res.restoredRepos ?? []).map((r) => sanitizeDisplayText(r)).join(', ');
   return `${undone} The files are back as they were before it${folders ? `: ${folders}` : ''}.`;

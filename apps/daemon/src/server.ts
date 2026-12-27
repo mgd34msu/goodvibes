@@ -170,6 +170,7 @@ import { forgeAddresses } from './forge-addresses.ts';
 import { goBack, leaveEntryToVersionBefore } from './going-back.ts';
 import { getReadyForPages } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
+import { CheckpointLists } from './checkpoint-lists.ts';
 import { CutOffWork } from './cut-off-work.ts';
 import { DeviceNotices } from './device-notices.ts';
 import { DeviceRequests } from './device-requests.ts';
@@ -209,6 +210,7 @@ import { mayKnowComputer } from './principal-isolation.ts';
 import { ProjectPlaces } from './project-places.ts';
 import { refusedByHook, refusedByPlugin } from './refused-by-hook.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
+import { ALLOWED_ORIGINS_SETTING } from './remote-origins.ts';
 import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
@@ -1237,6 +1239,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       }
       if (key === 'modules.enabled') bootRollback.noteRunningModules();
       if (isOfPinnedModels(key)) pinnedModelsNotice.changed();
+      if (key === ALLOWED_ORIGINS_SETTING) registry.listChanged('allowedOrigins');
       const subs = settingSubscribers.get(key);
       if (!subs) return;
       for (const cb of [...subs]) {
@@ -1690,6 +1693,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     let programConversations: ProgramConversations | undefined;
     let programAdditions: ProgramAdditions | undefined;
     let leftCalls: LeftCalls | undefined;
+    let checkpointLists: CheckpointLists | undefined;
     // Assemble typed DaemonContext shared cleanly across MCP manager, Turn pipeline, RPC modules, and HTTP router
     const daemonCtx: DaemonContext = {
       version: DAEMON_VERSION,
@@ -1747,6 +1751,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       get leftCalls() {
         return (leftCalls ??= new LeftCalls(daemonCtx));
+      },
+      get checkpointLists() {
+        return (checkpointLists ??= new CheckpointLists(daemonCtx));
       },
       nextMessages,
       modelChoices,

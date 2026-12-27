@@ -48,7 +48,7 @@ import {
   type SearchSessionsAndMessagesResult,
   type WorkerShellSnapshotData,
 } from './sqlite-read-worker.ts';
-import { rowsAsText } from './table-reads.ts';
+import { paramsOf, rowsAsText, rowsHolding } from './table-reads.ts';
 import { wordsOf } from './word-index.ts';
 
 const MAX_CHECKPOINT_TIMES = 5;
@@ -76,6 +76,16 @@ function queryGetFinalize<Row>(
     return stmt.get(...params);
   } finally {
     stmt.finalize();
+  }
+}
+
+/** The first look at the words of an index makes the table for them, and that only while the connection may do more than read. */
+function makeWordsTable(db: Database, index: string): void {
+  db.exec('PRAGMA query_only = OFF;');
+  try {
+    wordsOf(db, index)('');
+  } finally {
+    db.exec('PRAGMA query_only = ON;');
   }
 }
 
@@ -445,12 +455,10 @@ if (isWorkerRuntime) {
     const db = new Database(dbPath, { readonly: true });
     db.exec('PRAGMA busy_timeout = 5000;');
     try {
-      // The first look at the words makes the table for them, which can't be made any more after this
-      wordsOf(db, 'messages_fts')('');
+      makeWordsTable(db, 'messages_fts');
     } catch {
       // There is no index
     }
-    db.exec('PRAGMA query_only = ON;');
     activeDb = db;
     activePath = dbPath;
     return db;
@@ -585,7 +593,10 @@ if (isWorkerRuntime) {
           break;
         }
         case 'rows': {
-          workerPostMessage({ kind: 'rows', id: req.id, ok: true, text: rowsAsText(queryAllFinalize(db, req.sql, req.params)) });
+          const { sql, match, holding } = req.query;
+          if (match) makeWordsTable(db, match.index);
+          const rows = queryAllFinalize<{ readonly text?: string }>(db, sql, paramsOf(db, req.query));
+          workerPostMessage({ kind: 'rows', id: req.id, ok: true, text: rowsAsText(rowsHolding<object>(rows, holding)) });
           break;
         }
         case 'tornTexts': {

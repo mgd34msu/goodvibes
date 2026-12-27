@@ -553,6 +553,9 @@ const sayOpenOrder = (win: PurchaseWindowRecord): string =>
 const CHANGED_TOTAL_STEPS =
   'If the shop\'s total is another one now, run payments_checkout_verify with it, open the purchase again with payments_window_open and this window in replacesWindowId, then fill in the card and send the order.';
 
+const nextPageSteps = (pageId: string | undefined): string =>
+  `The purchase stays approved. Look at ${pageId === undefined ? 'the page' : `page "${pageId}"`} with browser_snapshot and go on there: fill in the card with payments_window_fill_card if it asks for one, and send the order with payments_window_submit_order.`;
+
 const BANK_CHECK_STEPS =
   'The bank wants the user to confirm this payment, for example in their banking app, and only they can do that. Tell them. Don\'t send the order again. When they have confirmed it, call payments_window_status with this windowId and the pageId to see whether the order went through.';
 
@@ -630,8 +633,8 @@ export function createPaymentsModule(
   const partialFillFailedWindows = new Set<string>();
   const partialFillFailedPages = new Set<string>();
   const partialFillPagesByWindow = new Map<string, Set<string>>();
-  /** The page each open order was sent from, and the address of the shop's answer when that left the outcome open. */
-  const answerPages = new Map<string, { readonly page: string; readonly url?: string | undefined }>();
+  /** For each open order the pages it can be answered on, each with its address when what it showed left the outcome open. */
+  const answerPages = new Map<string, ReadonlyMap<string, string | undefined>>();
   const checkoutPageKey = (sessionId: string, pageId: string): string => `${sessionId}\0${pageId}`;
   const isTerminalWindowState = (state: string): boolean =>
     state === 'confirmed'
@@ -1562,7 +1565,7 @@ export function createPaymentsModule(
         sessionId: z.string().trim().min(1),
         pageId: z.string().min(1),
         submitRef: z.string().min(1),
-        requireLiveCardFilled: z.boolean().optional(),
+        requireLiveCardFilled: z.boolean().optional().describe('false for a button that needs no card filled in, such as "Pay with PayPal" or one that leads on to the card fields'),
       });
 
       const handleCheckoutSubmit = async (
@@ -1672,7 +1675,7 @@ export function createPaymentsModule(
           }
           if ((p.requireLiveCardFilled ?? true)) {
             if (!redactor.hasLiveMaterial(p.sessionId, p.pageId)) {
-              const reason = `Card material was not armed on this checkout page prior to submission; run ${fillWith} for this window first.`;
+              const reason = `Card material was not armed on this checkout page prior to submission; run ${fillWith} for this window first. If the button needs no card, such as "Pay with PayPal" or one that leads on to the card fields, press it with requireLiveCardFilled false.`;
               getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
               return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
             }
@@ -1692,7 +1695,8 @@ export function createPaymentsModule(
             getWindows().claimTransition(p.windowId, ['approved', 'filling', 'filled'], 'submitted', ORDER_SENT);
             getStore().countWindowOrder(win, true);
           })();
-          answerPages.set(p.windowId, { page: pageKey });
+          const canAnswer = [p.pageId, ...driver.pagesLeadingTo(p.pageId, p.sessionId, decision.approvedDomain)];
+          answerPages.set(p.windowId, new Map(canAnswer.map((id) => [checkoutPageKey(p.sessionId, id), undefined])));
           // An answer that comes while GoodVibes ends is no answer: the page goes with it.
           const assertNotEnding = (): void => {
             if (options?.purchaseHost?.isEnding()) throw new Error(ORDER_CUT_OFF);
@@ -1737,6 +1741,12 @@ export function createPaymentsModule(
             } catch {
               // Window was concurrently transitioned out of submitted
             }
+          } else if (res.status === 'next_page') {
+            db.transaction(() => {
+              getWindows().claimTransition(p.windowId, ['submitted'], 'approved', res.reason);
+              if (!sentBefore) getWindows().dropUnconfirmedOrder(p.windowId);
+            })();
+            return { ...res, reason: `${res.reason} ${nextPageSteps(res.pageId === p.pageId ? undefined : res.pageId)}` };
           } else if (res.status === 'confirmed') {
             try {
               // M-6: Commit window confirmation transition and spend ledger debit atomically in a single SQLite transaction.
@@ -1769,7 +1779,8 @@ export function createPaymentsModule(
             assertNotEnding();
             getWindows().recordJournal(p.windowId, p.sessionId, `submit:${res.status}`, res.reason);
             getWindows().noteOutcome(p.windowId, res.reason);
-            answerPages.set(p.windowId, { page: pageKey, url: engine.getPageUrl(p.pageId) });
+            const pages = [...canAnswer, ...driver.windowsOpenedBy(canAnswer, p.sessionId, decision.approvedDomain)];
+            answerPages.set(p.windowId, new Map(pages.map((id) => [checkoutPageKey(p.sessionId, id), engine.getPageUrl(id)])));
             return { ...res, reason: `${res.reason} ${openOrderSteps(win)}` };
           }
           return res;
@@ -1955,10 +1966,12 @@ export function createPaymentsModule(
       /** What a page of the shop shows about an order that was sent. Gives the reason when it leaves that open. */
       const readSentOrder = async (win: PurchaseWindowRecord, sessionId: string, pageId: string): Promise<string | undefined> => {
         const { engine, driver } = shopReader();
-        const answered = answerPages.get(win.id);
+        const pages = answerPages.get(win.id);
+        const key = checkoutPageKey(sessionId, pageId);
+        const url = pages?.get(key);
         // An answer without a clear outcome stands at its address. After the bank's check the shop goes on to another one.
-        const isAnswer = answered?.page === checkoutPageKey(sessionId, pageId)
-          && (win.state === 'awaiting_security_code' || (answered.url !== undefined && answered.url === engine.getPageUrl(pageId)));
+        const isAnswer = pages?.has(key) === true
+          && (win.state === 'awaiting_security_code' || (url !== undefined && url === engine.getPageUrl(pageId)));
         const res = await driver.readOrderPage(pageId, sessionId, win, isAnswer);
         if (!isOpenOrder(win.id)) return undefined;
         if (res.status !== 'confirmed' && res.status !== 'failed') {
@@ -2061,7 +2074,7 @@ export function createPaymentsModule(
       const toolSubmitOrderSchema = checkoutSubmitSchema.omit({ sessionId: true });
       ctx.registerTool?.({
         name: 'payments_window_submit_order',
-        description: 'Send the order of an approved purchase, once, after the card is filled in; submitRef is the shop\'s order button, or the one in the frame that the card was filled into. The page or that frame has to show the total the purchase was opened with. Waits for the shop\'s answer and records the purchase. Nothing has to be asked before it.',
+        description: 'Send the order of an approved purchase, once, after the card is filled in; submitRef is the shop\'s order button, or the one in the frame that the card was filled into. Before the card is filled in it is for a button that pays without one or leads on to the card fields, such as "Pay with PayPal", with requireLiveCardFilled false; that one can also be in a frame of a known payment service. The page or that frame has to show the total the purchase was opened with. Waits for the shop\'s answer and records the purchase. With the status next_page nothing was ordered yet, and the payment goes on on the page in pageId. Nothing has to be asked before it.',
         riskClass: 'admin',
         inputSchema: toolSubmitOrderSchema,
         activityLabel: () => 'Sending the order',

@@ -363,7 +363,10 @@ export async function assertSafeSubmissionActionImpl(
       if (safetyRun) {
         const { safe_to_execute: safe } = safetyRun.readings;
         if (safe.outcome === 'act' && safe.verdict === 'yes') return;
-        throw new Error(`Blocked potentially irreversible form submission on "${safeLabel}": the check could not make sure that it can be undone. Tell the user.`);
+        const next = isDestructiveSubmitLabel(safeLabel)
+          ? 'Tell the user.'
+          : 'If it leads on in the checkout of a purchase, open the purchase and press it with payments_window_submit_order. Otherwise tell the user.';
+        throw new Error(`Blocked potentially irreversible form submission on "${safeLabel}": the check could not make sure that it can be undone. ${next}`);
       }
     }
     if (isDestructiveSubmitLabel(safeLabel)) {

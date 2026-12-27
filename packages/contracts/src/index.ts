@@ -760,6 +760,8 @@ export interface RpcCall {
   readonly signal: AbortSignal;
   /** From here on what was asked for is done, and stopping comes too late. */
   readonly goesThrough: () => void;
+  /** The client gave the call an id: it can stop it, and get its answer after the connection broke. */
+  readonly hasId: boolean;
 }
 
 export interface RpcMethodRegistration<TInput = unknown, TOutput = unknown> {
@@ -770,6 +772,8 @@ export interface RpcMethodRegistration<TInput = unknown, TOutput = unknown> {
   readonly description: string;
   readonly inputSchema: z.ZodType<TInput>;
   readonly handler: (input: TInput, call?: RpcCall) => Promise<TOutput> | TOutput;
+  /** The client may be off or asleep when the work ends, and gets the answer when it is back. */
+  readonly isAwaitedForDays?: boolean | undefined;
 }
 
 export interface ModuleManifest {

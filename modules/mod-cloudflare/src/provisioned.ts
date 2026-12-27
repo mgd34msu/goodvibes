@@ -1,10 +1,13 @@
 import type { Database } from 'bun:sqlite';
+import { type BegunThing, BegunThings, describeBegun } from './begun.ts';
 import { DEFAULT_CLOUDFLARE_CONFIG } from './constants.ts';
+import { shownHostname } from './hostnames.ts';
 import { ensureCloudflareStateSchema } from './schema.ts';
 import type { CloudflareControlPlaneConfig, CloudflareProvisionedResources } from './types.ts';
 
 const STATE_KEY_CONFIG = 'control_plane_config';
 const STATE_KEY_PROVISIONED = 'provisioned_resources';
+const STATE_KEY_BEGUN = 'begun_things';
 
 export interface StoredTunnelRow {
   readonly id: string;
@@ -28,6 +31,7 @@ export class CloudflareStateStore {
   private schemaReady = false;
   private memConfig: CloudflareControlPlaneConfig = { ...DEFAULT_CLOUDFLARE_CONFIG };
   private memProvisioned: CloudflareProvisionedResources | null = null;
+  private memBegun: readonly BegunThing[] = [];
   private readonly memTunnels = new Map<string, StoredTunnelRow>();
 
   constructor(private readonly db?: Database) {}
@@ -44,12 +48,14 @@ export class CloudflareStateStore {
     }
     const prevConfig = { ...this.memConfig };
     const prevProvisioned = this.memProvisioned ? structuredClone(this.memProvisioned) : null;
+    const prevBegun = this.memBegun;
     const prevTunnels = new Map(this.memTunnels);
     try {
       return fn();
     } catch (err) {
       this.memConfig = prevConfig;
       this.memProvisioned = prevProvisioned;
+      this.memBegun = prevBegun;
       this.memTunnels.clear();
       for (const [k, v] of prevTunnels) {
         this.memTunnels.set(k, v);
@@ -170,6 +176,43 @@ export class CloudflareStateStore {
     return next;
   }
 
+  /** What GoodVibes began to make in this account and has in no record yet. */
+  begunIn(accountId: string): BegunThings {
+    return new BegunThings(accountId, this);
+  }
+
+  readBegun(): readonly BegunThing[] {
+    if (!this.db) return this.memBegun;
+    this.ensureSchema();
+    const row = this.db
+      .query<{ value_json: string }, [string]>('SELECT value_json FROM mod_cloudflare_state WHERE key = ?')
+      .get(STATE_KEY_BEGUN);
+    if (!row) return [];
+    try {
+      const parsed = JSON.parse(row.value_json) as unknown;
+      return Array.isArray(parsed) ? parsed as BegunThing[] : [];
+    } catch {
+      return [];
+    }
+  }
+
+  writeBegun(things: readonly BegunThing[]): void {
+    if (!this.db) {
+      this.memBegun = things;
+      return;
+    }
+    this.ensureSchema();
+    if (things.length === 0) {
+      this.db.query('DELETE FROM mod_cloudflare_state WHERE key = ?').run(STATE_KEY_BEGUN);
+      return;
+    }
+    this.db
+      .query(
+        'INSERT INTO mod_cloudflare_state (key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at',
+      )
+      .run(STATE_KEY_BEGUN, JSON.stringify(things), Date.now());
+  }
+
   upsertTunnel(row: StoredTunnelRow): void {
     if (!this.db) {
       this.memTunnels.set(row.id, row);
@@ -252,9 +295,10 @@ export class CloudflareStateStore {
 /** One summary line per resource currently deployed in Cloudflare. */
 export function describeDeployedResources(
   record: CloudflareProvisionedResources | null,
+  begun: readonly BegunThing[] = [],
 ): readonly { readonly kind: string; readonly id: string; readonly message: string }[] {
-  if (!record) return [];
-  const out: { kind: string; id: string; message: string }[] = [];
+  const out = begun.map((thing) => ({ kind: thing.kind as string, id: thing.name, message: `${describeBegun(thing)}, not finished` }));
+  if (!record) return out;
   if (record.worker?.name) {
     out.push({
       kind: 'worker',
@@ -286,7 +330,7 @@ export function describeDeployedResources(
   }
   if (record.access) {
     if (record.access.appId) {
-      out.push({ kind: 'access-application', id: record.access.appId, message: `The sign-in for ${record.access.hostname} (Access application)` });
+      out.push({ kind: 'access-application', id: record.access.appId, message: `The sign-in for ${shownHostname(record.access.hostname)} (Access application)` });
     }
     for (const retiredId of record.access.retiredAppIds ?? []) {
       if (retiredId && retiredId !== record.access.appId) {
@@ -311,9 +355,10 @@ export function describeDeployedResources(
     }
   }
   for (const entry of record.dns ?? []) {
+    const name = shownHostname(entry.name);
     out.push(entry.preview
-      ? { kind: 'preview-name', id: entry.id ?? entry.name, message: `The name ${entry.name}, for the preview of a dev server` }
-      : { kind: 'dns-record', id: entry.id ?? entry.name, message: `The DNS record ${entry.name}, which leads to ${entry.target}` });
+      ? { kind: 'preview-name', id: entry.id ?? entry.name, message: `The name ${name}, for the preview of a dev server` }
+      : { kind: 'dns-record', id: entry.id ?? entry.name, message: `The DNS record ${name}, which leads to ${entry.target}` });
   }
   if (record.kv?.namespaceId) {
     out.push({ kind: 'kv-namespace', id: record.kv.namespaceId, message: `The KV namespace ${record.kv.title}` });

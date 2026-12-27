@@ -3,6 +3,8 @@ import { firstChars } from '@goodvibes/contracts';
 import { KEPT_TEXT_CHARS } from './controller-actions.ts';
 import type { BrowserControllerHost, PlacedFrame } from './controller-host.ts';
 import { isCardFrame, isFrameSeen, readOtherFrames, readPageScript } from './frames.ts';
+import { checkoutAsks, type CheckoutAsk } from './order-submission.ts';
+import { isCardFieldControl } from './snapshot.ts';
 
 export interface CheckoutFrame {
   /** Stays the same while the frame is on the page. */
@@ -17,6 +19,7 @@ export interface CheckoutFrame {
   readonly holdsCard: boolean;
   /** Its controls, by the refs they had when the page was looked at last. */
   readonly refs: readonly string[];
+  readonly asks: readonly CheckoutAsk[];
 }
 
 export interface CheckoutFrames {
@@ -37,7 +40,7 @@ export async function readCheckoutFrames(host: BrowserControllerHost, pageId: st
     const { evalRes } = await host.evaluateInIsolatedWorld(cdp, isCardFrame(mark), address);
     return (evalRes['result'] as { readonly value?: unknown } | undefined)?.value === true;
   };
-  const frames = await Promise.all(read.frames.map(async ({ placed, text: raw }): Promise<CheckoutFrame> => {
+  const frames = await Promise.all(read.frames.map(async ({ placed, text: raw, controls }): Promise<CheckoutFrame> => {
     const id = keyOf(placed);
     const text = host.scrubForPage(raw, pageId, page.sessionId);
     if (text) host.recordUntrustedRead(page, sessionId, placed.url, firstChars(text, KEPT_TEXT_CHARS));
@@ -49,6 +52,7 @@ export async function readCheckoutFrames(host: BrowserControllerHost, pageId: st
       isSeen: await isFrameSeen(cdp, placed).catch(() => false),
       holdsCard: await holdsCard(placed).catch(() => false),
       refs: known.filter(({ key }) => key === id).map(({ ref }) => ref),
+      asks: checkoutAsks(controls.map((each) => ({ ...each, cardField: isCardFieldControl(each) }))),
     };
   }));
   return { frames, isCardGone: mark !== undefined && !frames.some((frame) => frame.holdsCard) };

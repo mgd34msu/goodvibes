@@ -1171,6 +1171,7 @@ export function createDefaultOptInCatalog(deps: {
         ...(deps.onWorkflowsReady ? { onReady: deps.onWorkflowsReady } : {}),
         autoResumeInterrupted: deps.autoResumeInterruptedWorkflows ?? true,
         whenToolsReady: deps.whenToolsReady,
+        isEnding: deps.isEnding,
       });
     }),
     entry('mod-browser', async () => {
@@ -1332,6 +1333,7 @@ export function createDefaultOptInCatalog(deps: {
         onOpenings: deps.onMailFilesReady,
         writeLarge: deps.writeLarge,
         writeInSteps: deps.writeInSteps,
+        readApart: deps.readApart,
       });
     }),
     entry('mod-calendar', async () => {

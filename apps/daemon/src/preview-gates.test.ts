@@ -83,7 +83,7 @@ async function openLine(way: 'socket' | 'requests'): Promise<Pipes> {
     nth += 1;
     sending = sending.then(() => fetch(line, { method: 'POST', headers, body: request }));
   });
-  void (async () => { for await (const part of body!) pipes.take(part); })();
+  void body!.pipeTo(new WritableStream({ write: (part) => { pipes.take(part); } }));
   return pipes;
 }
 

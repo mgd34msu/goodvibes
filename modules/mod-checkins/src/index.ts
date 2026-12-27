@@ -17,8 +17,15 @@ export interface CheckinRecord {
   readonly createdAt: number;
 }
 
-const MAX_CHECKIN_MOOD_CHARS = 128;
-const MAX_CHECKIN_NOTE_CHARS = 16_384;
+const MAX_CHECKIN_LIST_ROWS = 1_000;
+
+interface CheckinRow {
+  readonly id: string;
+  readonly mood: string | null;
+  readonly energy: number | null;
+  readonly note: string;
+  readonly created_at: number;
+}
 
 export class CheckinStore {
   /** Called when a check-in comes or goes. */
@@ -74,17 +81,11 @@ export class CheckinStore {
     this.chats.ofCall(input.sessionId);
     const note = input.note.trim();
     if (!note) throw new Error('Check-in note cannot be empty');
-    if (note.length > MAX_CHECKIN_NOTE_CHARS) {
-      throw new Error(`Check-in note exceeds maximum length (${MAX_CHECKIN_NOTE_CHARS} chars)`);
-    }
     if (input.energy !== undefined && (!Number.isInteger(input.energy) || input.energy < 1 || input.energy > 10)) {
       throw new Error('energy must be an integer between 1 and 10');
     }
     const id = `chk_${randomUUID().slice(0, 10)}`;
     const mood = input.mood?.trim() || undefined;
-    if (mood && mood.length > MAX_CHECKIN_MOOD_CHARS) {
-      throw new Error(`Check-in mood exceeds maximum length (${MAX_CHECKIN_MOOD_CHARS} chars)`);
-    }
     const createdAt = Date.now();
     this.db.query('INSERT INTO mod_checkins (id, mood, energy, note, created_at) VALUES (?, ?, ?, ?, ?)')
       .run(id, mood ?? null, input.energy ?? null, note, createdAt);
@@ -98,18 +99,25 @@ export class CheckinStore {
     };
   }
 
-  list(limit = 50): CheckinRecord[] {
-    const clamped = Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50)));
-    return this.db.query<
-      { id: string; mood: string | null; energy: number | null; note: string; created_at: number },
-      [number]
-    >('SELECT * FROM mod_checkins ORDER BY created_at DESC LIMIT ?').all(clamped).map((r) => ({
-      id: r.id,
-      ...(r.mood !== null ? { mood: r.mood } : {}),
-      ...(r.energy !== null ? { energy: r.energy } : {}),
-      note: r.note,
-      createdAt: r.created_at,
-    }));
+  /** One page of the check-ins, the newest first, and how many there are in all. */
+  page(limit: number, offset = 0): { readonly checkins: readonly CheckinRecord[]; readonly total: number } {
+    const total = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_checkins').get()?.c ?? 0;
+    // Sorted without the notes, which can be long
+    const rows = this.db.query<CheckinRow, [number, number]>(
+      `SELECT * FROM mod_checkins
+       WHERE rowid IN (SELECT rowid FROM mod_checkins ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?)
+       ORDER BY created_at DESC, rowid DESC`,
+    ).all(limit, offset);
+    return {
+      checkins: rows.map((r) => ({
+        id: r.id,
+        ...(r.mood !== null ? { mood: r.mood } : {}),
+        ...(r.energy !== null ? { energy: r.energy } : {}),
+        note: r.note,
+        createdAt: r.created_at,
+      })),
+      total,
+    };
   }
 
   delete(id: string, sessionId?: string): boolean {
@@ -160,9 +168,9 @@ export function createCheckinsModule(
         riskClass: 'admin',
         description: 'Record a personal check-in entry',
         inputSchema: z.object({
-          mood: z.string().trim().min(1).max(MAX_CHECKIN_MOOD_CHARS).optional(),
+          mood: z.string().trim().min(1).optional(),
           energy: z.number().int().min(1).max(10).optional(),
-          note: z.string().trim().min(1).max(MAX_CHECKIN_NOTE_CHARS),
+          note: z.string().trim().min(1),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
@@ -173,14 +181,15 @@ export function createCheckinsModule(
       ctx.registerRpc({
         method: 'checkins.list',
         riskClass: 'admin',
-        description: 'List recent check-ins',
+        description: 'List check-ins, the newest first',
         inputSchema: z.object({
-          limit: z.number().int().positive().max(200).optional(),
+          limit: z.number().int().positive().max(MAX_CHECKIN_LIST_ROWS).optional(),
+          offset: z.number().int().nonnegative().optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }).optional(),
         handler: async (p) => {
           chats.ofCall(p?.sessionId);
-          return { checkins: assertActive().list(p?.limit ?? 50) };
+          return assertActive().page(p?.limit ?? 50, p?.offset);
         },
       });
       ctx.registerRpc({

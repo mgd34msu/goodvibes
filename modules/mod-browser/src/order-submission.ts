@@ -72,5 +72,40 @@ export function placesOrder(element: { readonly name: string; readonly role?: st
   return true;
 }
 
+/** What a page or a frame of a checkout wants from the buyer: the card, the order, or something that comes before those. */
+export type CheckoutAsk = 'card' | 'order' | 'more';
+
+/** Labels that lead on in a checkout or a sign-in, and not back to the shop, which a page says that is done. */
+const LEADS_ON = /\b(?:continue|next|review\s+(?:my\s+|your\s+|the\s+)?(?:order|purchase|payment)|log\s*in|sign\s*in|weiter|anmelden|einloggen|continuer|suivant|se\s+connecter|continuar|siguiente|iniciar\s+sesión|continua|avanti|accedi|doorgaan|volgende|inloggen)\b/iu;
+const LEADS_BACK = /\b(?:shop|shopping|store|einkauf\w*|achats|compras|comprando|acquisti|winkel\w*)\b/iu;
+const TYPED_INTO: readonly string[] = ['text', 'email', 'password', 'tel', 'number'];
+
+/** What a button of a checkout does by its label: it takes the order, or it leads on to the next step. */
+export function buttonKind(control: { readonly name: string; readonly role?: string | undefined }): 'order' | 'on' | undefined {
+  if (placesOrder(control)) return 'order';
+  return LEADS_ON.test(control.name) && !LEADS_BACK.test(control.name) ? 'on' : undefined;
+}
+
+/** Reads that from the controls that can be seen. */
+export function checkoutAsks(controls: readonly {
+  readonly tag: string;
+  readonly name: string;
+  readonly role?: string | undefined;
+  readonly inputType?: string | undefined;
+  readonly cardField?: boolean | undefined;
+  readonly place?: string | undefined;
+}[]): readonly CheckoutAsk[] {
+  const asks = new Set<CheckoutAsk>();
+  for (const control of controls) {
+    if (control.place === 'hidden') continue;
+    const isField = control.tag === 'input' && TYPED_INTO.includes(control.inputType || 'text');
+    const kind = buttonKind(control);
+    if (control.cardField) asks.add('card');
+    else if (isField || kind === 'on') asks.add('more');
+    else if (kind === 'order') asks.add('order');
+  }
+  return [...asks];
+}
+
 export const ORDER_SUBMIT_REFUSAL_FIX =
-  'Read the checkout and run the governed payment flow using the payment tools (payments_checkout_verify -> payments_window_open -> payments_window_fill_card -> payments_window_submit_order; daemon RPCs: payments.windows.open -> payments.checkout.fillCard -> payments.checkout.submit); it applies the user\'s spending limits and sends the order once.';
+  'Read the checkout and run the governed payment flow using the payment tools (payments_checkout_verify -> payments_window_open -> payments_window_fill_card -> payments_window_submit_order; daemon RPCs: payments.windows.open -> payments.checkout.fillCard -> payments.checkout.submit); it applies the user\'s spending limits and sends the order once. For a button that needs no card, such as "Pay with PayPal", leave out payments_window_fill_card and set requireLiveCardFilled false.';

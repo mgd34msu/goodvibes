@@ -67,6 +67,7 @@ import { copyContextEdits, copyTurns, keysOfTurns } from './model-conversation.t
 import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 import { GO_ON_AFTER_PAUSE, PausedTurns } from './paused-turns.ts';
 import { withNothingHidden, withUnseenNamed } from './shown-question.ts';
+import { copyToolMemory } from './tool-memory.ts';
 
 /**
  * Clean module-load AsyncLocalStorage snapshot used to detach global outbox draining
@@ -307,6 +308,8 @@ interface PendingApproval extends PendingApprovalFields {
 export const UNNAMED_SESSION = 'New chat';
 
 const STOPPED_BEFORE_ANSWER = 'The agent was stopped before you answered';
+/** The same for the agent. */
+const OVER_BEFORE_ANSWER = 'It was over before the user answered.';
 
 export class SessionEngine {
   readonly sink: EventSink;
@@ -318,8 +321,8 @@ export class SessionEngine {
     readonly startedAt: number;
   }>();
   private readonly stops = new Map<string, number>();
-  /** Turns being stopped for a message that was steered into them. */
-  private readonly steeredTurns = new Set<string>();
+  /** The turns that are being stopped for messages, with the ids of these messages. */
+  private readonly steeredTurns = new Map<string, readonly string[]>();
   private readonly pausedTurns: PausedTurns;
   private readonly outboxHandlers = new Map<
     string,
@@ -1071,7 +1074,8 @@ export class SessionEngine {
     this.sink.enqueueQueuedMessage(item, attachments);
     const pausedTurn = this.pausedTurns.get(sessionId);
     if (pausedTurn) this.pausedTurns.set(sessionId, { ...pausedTurn, instructionId: item.id });
-    if (session.activeTurnId) this.steeredTurns.add(session.activeTurnId);
+    const { activeTurnId } = session;
+    if (activeTurnId) this.steeredTurns.set(activeTurnId, [...this.steeredTurns.get(activeTurnId) ?? [], item.id]);
     this.interruptTurn(sessionId);
     return { messageId: item.id, steered: true };
   }
@@ -1130,7 +1134,13 @@ export class SessionEngine {
   /** Whether what the running turn of a session does is only interrupted: for a message, or by a pause. */
   isTurnInterrupted(sessionId: string): boolean {
     const turnId = this.sink.getSession(sessionId)?.activeTurnId;
-    return turnId ? this.steeredTurns.has(turnId) || this.pausedTurns.has(sessionId, turnId) : false;
+    return turnId ? this.isStoppedForMessage(sessionId, turnId) || this.pausedTurns.has(sessionId, turnId) : false;
+  }
+
+  /** Whether the session goes on with a message that this turn is stopped for: until it is deleted, it waits in the queue. */
+  private isStoppedForMessage(sessionId: string, turnId: string): boolean {
+    const messages = this.steeredTurns.get(turnId);
+    return messages !== undefined && this.sink.listQueued(sessionId).some(({ id }) => messages.includes(id));
   }
 
   /**
@@ -1705,7 +1715,8 @@ export class SessionEngine {
     this.denyPendingApprovalsForTurn(sessionId, turnId, STOPPED_BEFORE_ANSWER);
     this.clearToolMetaForTurn(sessionId, turnId);
     const isPaused = this.pausedTurns.has(sessionId, turnId);
-    const isSteered = this.steeredTurns.delete(turnId) && !isPaused && !this.isSessionPaused?.(sessionId) && !this.isSessionTerminated?.(sessionId);
+    const isSteered = this.isStoppedForMessage(sessionId, turnId) && !isPaused && !this.isSessionPaused?.(sessionId) && !this.isSessionTerminated?.(sessionId);
+    this.steeredTurns.delete(turnId);
     const cutOffFor = isPaused ? 'pause' : isSteered ? 'message' : undefined;
     if (this.isSupersededTurn(sessionId, turnId)) return;
     const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'idle', true);
@@ -1810,6 +1821,8 @@ export class SessionEngine {
     /** No card can be shown for this call. The level judges it the same; what would be a card is not run. */
     readonly autonomous?: boolean | undefined;
     readonly interactiveOwnerPresent?: boolean | undefined;
+    /** The user asked for it and not the agent: it goes on when the turn is over. */
+    readonly outlivesTurn?: boolean | undefined;
     readonly outgoingFields?: Readonly<Record<string, string | undefined>> | undefined;
     readonly exactMatchFields?: readonly string[] | undefined;
     readonly replyToEnvelopeSenders?: readonly string[] | undefined;
@@ -1817,6 +1830,11 @@ export class SessionEngine {
     readonly ownerAddresses?: readonly string[] | undefined;
     readonly ownerApproval?: OwnerApproval | undefined;
     readonly signal?: AbortSignal | undefined;
+    /**
+     * For calls that are judged side by side but get their cards one after the other: called before a card is shown, and over
+     * when the one before is answered. `true` when there was one, whose answer can hold for this call too.
+     */
+    readonly cardTurn?: (() => Promise<boolean>) | undefined;
   }): Promise<{
     readonly allowed: boolean;
     readonly scope: ApprovalScope;
@@ -1843,6 +1861,8 @@ export class SessionEngine {
     if (input.signal?.aborted) {
       return { allowed: false, scope: 'once', reason: 'Approval request cancelled before evaluation' };
     }
+    const running = this.activeAbortControllers.get(input.sessionId);
+    const turn = running?.turnId === input.turnId ? running.controller.signal : undefined;
     let hookRequestedAsk = false;
     let hookAskReason: string | undefined;
     let effectiveRawInput = input.rawInput;
@@ -1951,26 +1971,28 @@ export class SessionEngine {
       }
     }
     const overrides = this.getSessionOverrides(input.sessionId);
-    const mode = this.permissionModeOf(input.sessionId);
+    const levelNow = () => ({
+      mode: this.permissionModeOf(input.sessionId),
+      autonomyLevel: this.effectiveAutonomyLevel(input.sessionId),
+    });
     const effectiveParty: TurnInputParty =
       overrides?.turnInputParty?.party === 'other'
         ? overrides.turnInputParty
         : input.turnInputParty ?? overrides?.turnInputParty ?? { party: 'owner' };
-    const effectiveAutonomy = this.effectiveAutonomyLevel(input.sessionId);
-    const useAutonomousHigh = mode === 'jev-decides' && effectiveAutonomy === 'high';
     // Runs nobody watches (schedules, workflows, incoming events) follow the chosen level like any session.
     const forOwner = effectiveParty.party === 'owner';
     // `high`, `max` and `yolo` approve network use.
-    const keepsNetwork = forOwner && (mode === 'just-vibes' || mode === 'yolo' || useAutonomousHigh);
+    const keepsNetwork = ({ mode, autonomyLevel }: ReturnType<typeof levelNow>): boolean =>
+      forOwner && (mode === 'just-vibes' || mode === 'yolo' || (mode === 'jev-decides' && autonomyLevel === 'high'));
     const networkFor = (isolateNetwork: boolean | undefined, runsLikeMax = false) =>
-      keepsNetwork || runsLikeMax
+      keepsNetwork(policyReq) || runsLikeMax
         ? { isolateNetwork: false, allowNetworkOnce: true }
         : isolateNetwork !== undefined ? { isolateNetwork } : {};
     let requestContext: RequestContext | undefined;
-    const policyReq = {
+    let policyReq = {
+      ...levelNow(),
       sessionId: input.sessionId,
       userSessionId: this.userSessionOf(input.sessionId),
-      autonomyLevel: effectiveAutonomy,
       conversation: () => (requestContext ??= this.requestContext(input.sessionId)),
       workspaceRoot: input.workspaceRoot,
       toolName: input.toolName,
@@ -1986,7 +2008,6 @@ export class SessionEngine {
       turnInputParty: effectiveParty,
       goodvibesHomes: input.goodvibesHomes,
       ...(input.sandboxed !== undefined ? { sandboxed: input.sandboxed } : {}),
-      mode,
       ...(effectiveOutgoingFields ? { outgoingFields: effectiveOutgoingFields } : {}),
       ...(effectiveExactMatchFields ? { exactMatchFields: effectiveExactMatchFields } : {}),
       ...(input.replyToEnvelopeSenders ? { replyToEnvelopeSenders: input.replyToEnvelopeSenders } : {}),
@@ -1999,7 +2020,26 @@ export class SessionEngine {
       ...(effectiveRawInput !== input.rawInput && effectiveRawInput ? { updatedInput: effectiveRawInput } : {}),
       ...(hookAdditionalContext ? { additionalContext: hookAdditionalContext } : {}),
     };
+    const rules = input.cardTurn ? this.policy.listRules() : [];
     let decision = await this.policy.evaluate(policyReq);
+    const isKept = (): boolean => decision.action !== 'deny' && this.policy.matchKept(policyReq, decision.deletes ?? [], 'allow') !== undefined;
+    if (
+      input.cardTurn
+      && (decision.action === 'ask' || (decision.action === 'allow' && hookRequestedAsk && !isKept()))
+      && (!input.autonomous || input.interactiveOwnerPresent)
+      && await input.cardTurn()
+    ) {
+      // Judged anew only when the answer can be another one by now: the decision model takes a moment.
+      const rulesNow = this.policy.listRules();
+      const level = levelNow();
+      if (
+        level.mode !== policyReq.mode || level.autonomyLevel !== policyReq.autonomyLevel
+        || rulesNow.length !== rules.length || rulesNow.some((rule, i) => rule !== rules[i])
+      ) {
+        policyReq = { ...policyReq, ...level };
+        decision = await this.policy.evaluate(policyReq);
+      }
+    }
     if (this.disposed || this.sink.isClosed()) {
       return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
     }
@@ -2023,7 +2063,7 @@ export class SessionEngine {
       this.activeToolMeta.set(metaKey, { ...meta, deletes: decision.deletes });
       if (meta.shown) this.emitToolCall(input.sessionId, input.turnId, meta.shown);
     }
-    if (hookRequestedAsk && !this.policy.matchKept(policyReq, decision.deletes ?? [], 'allow')) {
+    if (hookRequestedAsk && !isKept()) {
       const mergedReason = decision.action === 'allow'
         ? (hookAskReason ?? 'Pre-tool hook requested owner confirmation')
         : (hookAskReason ? `${decision.reason}; ${hookAskReason}` : decision.reason);
@@ -2058,9 +2098,14 @@ export class SessionEngine {
       };
     }
 
+    // The end of a turn closes its cards. One made after that would stay open.
+    if (turn?.aborted && !input.outlivesTurn) {
+      return { allowed: false, scope: 'once', reason: OVER_BEFORE_ANSWER, ...hookExtras };
+    }
+
     // On another machine there is no network that could be closed.
     const needsNetworkReview =
-      !keepsNetwork
+      !keepsNetwork(policyReq)
       && !runsOnAnotherMachine(input.toolName)
       && (input.riskClass === 'exec' || input.riskClass === 'network' || Boolean(effectiveCommand))
       && decision.isolateNetwork === true;
@@ -2095,6 +2140,7 @@ export class SessionEngine {
       decisionId: decision.decisionId,
       ...(hasTaintFindings ? { hasTaintFindings: true } : {}),
       ...(concreteOutgoingFields ? { outgoingFields: concreteOutgoingFields } : {}),
+      outlivesTurn: input.outlivesTurn,
     };
     const approval: ApprovalRecord = {
       id: randomUUID(),
@@ -2134,7 +2180,7 @@ export class SessionEngine {
       scope: outcome.scope,
       reason: outcome.approved
         ? (grantedNetworkOnce ? 'Approved once with network by owner.' : 'Approved by owner.')
-        : outcome.answered ? 'The user denied this.' : 'It was over before the user answered.',
+        : outcome.answered ? 'The user denied this.' : OVER_BEFORE_ANSWER,
       ...(!outcome.approved && outcome.answered ? { deniedByUser: true } : {}),
       // The card names what was asked for, not what a hook made of it.
       ...(outcome.approved && !outcome.inAdvance && isDeepStrictEqual(effectiveRawInput, input.rawInput) ? { confirmedByUser: true } : {}),
@@ -2400,6 +2446,8 @@ export class SessionEngine {
       readonly upToMessageId?: string | null | undefined;
       readonly worktreePath?: string | undefined;
       readonly branchName?: string | undefined;
+      /** Then there is no copy, and what was stored for it is deleted. */
+      readonly stop?: AbortSignal | undefined;
     },
   ): Promise<SessionRecord> {
     const { sink } = this;
@@ -2458,11 +2506,15 @@ export class SessionEngine {
       await sink.chatChanges.store(forked.id, copied, (function* () {
         yield* copyTurns(sink.db, sourceSessionId, forked.id, ofTurns, idMap);
         for (const note of notes) yield sink.storeNote(note);
-      })());
+      })(), options?.stop);
+      options?.stop?.throwIfAborted();
       if (!sink.getSession(sourceSessionId)) throw noSuchChat();
       const overrides = this.getSessionOverrides(sourceSessionId);
       sink.importSessions({ sessions: [{ session: forked }] }, () => {
-        if (copied.length > 0) copyContextEdits(sink.db, sourceSessionId, forked.id, idMap);
+        if (copied.length > 0) {
+          copyContextEdits(sink.db, sourceSessionId, forked.id, idMap);
+          copyToolMemory(sink.db, sourceSessionId, forked.id);
+        }
         // Propagate security sessionOverrides (including monotonic turnInputParty pin & permissionMode), untrusted-content exposure AND retained taint ledger
         if (overrides && Object.keys(overrides).length > 0) sink.setSetting(`session.overrides.${forked.id}`, overrides);
         this.policy.exposure.inherit(sourceSessionId, forked.id);

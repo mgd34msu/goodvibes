@@ -10,7 +10,6 @@ import {
   type QuickJsIntrinsics,
   type QuickJsReadOptions,
 } from '../quickjs-values.ts';
-import { stopsScriptClock } from '../script-clock.ts';
 import { textOfThrown } from '../script-texts.ts';
 import { nameForModels, ownToolName } from '../tool-names.ts';
 import { PrintedOutput } from './printed-output.ts';
@@ -19,7 +18,7 @@ import { PrintedOutput } from './printed-output.ts';
  * Isolated QuickJS-WASM Worker for `codemode` execution.
  *
  * Runs user code in a fresh QuickJS linear memory with:
- * - `SharedArrayBuffer` Atomics interrupt (`0=RUNNING`, `1=ABORTED`, `2=TIMEOUT`) + wall-clock deadline;
+ * - `SharedArrayBuffer` Atomics interrupt (`0=RUNNING`, `1=ABORTED`, `2=TIMEOUT`) + a deadline that waits for tool calls;
  * - Memory limit (16..1024 MiB) and 256 KiB stack cap;
  * - Tamper-resistant bootstrap locking `Promise.prototype.constructor` and `Promise[Symbol.species]`;
  * - Prototype-safe copies of values (`quickjs-values.ts`) without `__proto__`/`constructor`/`prototype`;
@@ -41,8 +40,12 @@ export const CODEMODE_MAX_STORE_TOTAL_BYTES = 4 * 1024 * 1024;
 export const CODEMODE_MAX_STORE_WRITES = 1_000;
 export const CODEMODE_MAX_STORE_WRITTEN_BYTES = 8 * 1024 * 1024;
 export const CODEMODE_JOBS_PER_POLL = 50;
-export const CODEMODE_MAX_CONCURRENT_TOOL_CALLS = 16;
-export const CODEMODE_MAX_TOTAL_TOOL_CALLS = 256;
+/** What `interruptBuf` has room for: how the script has to stop, what it printed and what its calls take that is still in memory. */
+export const CODEMODE_INTERRUPT_BYTES = 12;
+/** When the calls that aren't over yet take so much memory, in characters, the script makes the next one later. */
+const MOST_IN_CALLS_CHARS = 64 * 1024 * 1024;
+/** What a call takes besides its arguments. */
+const CALL_CHARS = 1_000;
 
 const IMAGE_KINDS = ['png', 'jpeg', 'gif', 'webp', 'bmp', 'tiff', 'heic', 'heif', 'avif', 'x-icon'] as const;
 const ALLOWED_IMAGE_MIMES: ReadonlySet<string> = new Set(IMAGE_KINDS.map((kind) => `image/${kind}`));
@@ -69,6 +72,8 @@ export interface CodemodeExecutionResult {
   readonly returnValue?: unknown;
   readonly images: readonly CodemodeImageOutput[];
   readonly storeUpdates: Readonly<Record<string, unknown>>;
+  /** The script stored something and then failed, so that is not kept. */
+  readonly hasStoreLost?: boolean | undefined;
   /** What of the printed or returned output isn't in it. */
   readonly missingOutput?: readonly string[] | undefined;
   readonly error?: string | undefined;
@@ -86,13 +91,21 @@ export interface CodemodeRunParams {
   readonly maxMemoryMb: number;
   readonly interruptBuf?: SharedArrayBuffer | undefined;
   readonly deterministic?: CodemodeDeterministicOptions | undefined;
-  readonly callTool: CodemodeToolCaller;
+  /**
+   * `leftMs` is the time the script has left when it makes the call, `size` how much memory the call takes, in characters.
+   * The script gets the answers in the order in which these promises are settled, and does all it does with one before the next.
+   */
+  readonly callTool: (name: string, args: Record<string, unknown>, leftMs: number, size: number) => Promise<unknown>;
   /** Everything the script needs is there, and its time begins. */
   readonly onBegun?: (() => void) | undefined;
+  /** The script has done all it can with the answers it has got so far, and waits for the next one. */
+  readonly onWaiting?: ((answersTaken: number) => void) | undefined;
   /** Gets what the script prints, in order and while it runs. */
   readonly onPrinted?: ((text: string) => void) | undefined;
   /** The thread with the script waits as long as `interruptBuf` counts too much that was printed and isn't stored yet. */
   readonly waitsForStorage?: boolean | undefined;
+  /** It also waits as long as too much is counted for calls that aren't over yet. */
+  readonly waitsForCalls?: boolean | undefined;
 }
 
 /** What a script can store, print, return or pass to a tool in one go. A small value that contains others many times can become very long. */
@@ -221,10 +234,11 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
   runtime.setMaxStackSize(256 * 1024);
 
   const interruptView = params.interruptBuf ? new Int32Array(params.interruptBuf) : undefined;
-  /** Set when the script begins: on a busy computer, what is loaded and set up for it can take longer than the script may. */
+  /**
+   * Set when the script begins: on a busy computer, what is loaded and set up for it can take longer than the script may.
+   * Not by `Date.now`, which jumps when the computer wakes up or its clock is set.
+   */
   let deadline = Number.POSITIVE_INFINITY;
-  let clockStoppingCalls = 0;
-  let isClockStopped = false;
   let timedOut = false;
   let aborted = false;
   let hostOom = false;
@@ -238,7 +252,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
       if (code === CODEMODE_INTERRUPT_ABORTED) { aborted = true; return true; }
       if (code === CODEMODE_INTERRUPT_TIMEOUT) { timedOut = true; return true; }
     }
-    if (!isClockStopped && Date.now() >= deadline) {
+    if (performance.now() >= deadline) {
       timedOut = true;
       return true;
     }
@@ -267,8 +281,12 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     storeTotalBytes += Buffer.byteLength(JSON.stringify(kvStore[k]) ?? '', 'utf8');
   }
 
-  const pendingHostPromises = new Set<Promise<void>>();
+  /** For the calls whose answers the script hasn't got yet. */
   const pendingDeferreds = new Set<QuickJSDeferredPromise>();
+  /** Each gives the script one that has arrived. */
+  const answers: (() => void)[] = [];
+  let answersTaken = 0;
+  let onAnswer: (() => void) | undefined;
   let intrinsics: QuickJsIntrinsics | undefined;
   let intrinsicPromiseThenHandle: QuickJSHandle | undefined;
 
@@ -278,15 +296,33 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
   ));
 
   /** A value to save or pass on, or what makes it impossible to take all of it. */
-  const takeWhole = (handle: QuickJSHandle): { readonly value: unknown; readonly missing?: string | undefined } => {
+  const takeWhole = (handle: QuickJSHandle): { readonly value: unknown; readonly size: number; readonly missing?: string | undefined } => {
     let missing: string | undefined;
+    let size = 0;
     const value = safeDumpQuickJS(ctx, handle, {
       ...WHOLE_VALUE_LIMITS,
       intrinsics,
       checkStopped,
       onMissing: (what) => { missing ??= what; },
+      onRead: (chars) => { size = chars; },
     });
-    return { value, missing };
+    return { value, size, missing };
+  };
+
+  /** What the script waits for doesn't count as its time. */
+  const pauseTime = (): (() => void) => {
+    const leftMs = deadline - performance.now();
+    deadline = Number.POSITIVE_INFINITY;
+    return () => { deadline = performance.now() + leftMs; };
+  };
+
+  const waitForCalls = (inCalls: Int32Array): void => {
+    let chars = Atomics.load(inCalls, 2);
+    if (chars <= MOST_IN_CALLS_CHARS) return;
+    printed.send();
+    const goOn = pauseTime();
+    for (; chars > MOST_IN_CALLS_CHARS && !checkStopped(); chars = Atomics.load(inCalls, 2)) Atomics.wait(inCalls, 2, chars, 50);
+    goOn();
   };
 
   const toScript = (val: unknown): QuickJSHandle => {
@@ -316,17 +352,22 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     });
   const readReturned = (handle: QuickJSHandle): unknown => readOutput(handle, 'The returned value');
 
+  const withoutStore = (): Pick<CodemodeExecutionResult, 'storeUpdates' | 'hasStoreLost'> => ({
+    storeUpdates: Object.create(null) as Record<string, unknown>,
+    ...(storeWrites > 0 ? { hasStoreLost: true } : {}),
+  });
+
   const makeFailedResult = (error: string): CodemodeExecutionResult => ({
     ok: false,
     ...output(),
-    storeUpdates: Object.create(null) as Record<string, unknown>,
+    ...withoutStore(),
     error,
   });
 
   const makeStoppedResult = (): CodemodeExecutionResult => ({
     ok: false,
     ...output(),
-    storeUpdates: Object.create(null) as Record<string, unknown>,
+    ...withoutStore(),
     error: hostOom
       ? 'codemode execution failed: out of memory'
       : aborted
@@ -859,7 +900,6 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
     }
 
     // 5. Host tool bridge (`__gv_call_tool(name, args)`) + `tools.*` & `models.*` proxies
-    let totalToolCalls = 0;
     const rejectDeferredImmediate = (message: string): QuickJSHandle => {
       const deferred = newCheckedPromise();
       if (!deferred) return ctx.undefined;
@@ -890,13 +930,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       if (name === 'codemode') {
         return rejectDeferredImmediate('Recursive codemode invocation is forbidden.');
       }
-      if (pendingHostPromises.size >= CODEMODE_MAX_CONCURRENT_TOOL_CALLS) {
-        return rejectDeferredImmediate(`codemode concurrent tool call limit (${CODEMODE_MAX_CONCURRENT_TOOL_CALLS}) exceeded.`);
-      }
-      if (totalToolCalls >= CODEMODE_MAX_TOTAL_TOOL_CALLS) {
-        return rejectDeferredImmediate(`codemode total tool call limit (${CODEMODE_MAX_TOTAL_TOOL_CALLS}) exceeded.`);
-      }
-      const { value: rawArgs, missing } = argsHandle ? takeWhole(argsHandle) : { value: {} };
+      const { value: rawArgs, size: argsChars, missing } = argsHandle ? takeWhole(argsHandle) : { value: {}, size: 0 };
       if (hostCallbacksLocked || disposed || checkStopped() || timedOut || aborted || hostOom) {
         return rejectDeferredImmediate('codemode execution stopped');
       }
@@ -913,7 +947,6 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       if (!deferred) {
         return ctx.undefined;
       }
-      totalToolCalls += 1;
       pendingDeferreds.add(deferred);
       const settleReject = (err: unknown): void => {
         const msg = err instanceof Error ? err.message : String(err);
@@ -934,39 +967,41 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
           try { deferred.dispose(); } catch { /* disposed or OOM */ }
         }
       };
-      const stopsClock = stopsScriptClock(name);
-      if (stopsClock) clockStoppingCalls += 1;
-      const p = Promise.resolve()
-        .then(() => params.callTool(name, argsObj))
-        .then((res) => {
-          if (disposed || !pendingDeferreds.delete(deferred)) return;
-          let unwrapped = res;
-          if (typeof res === 'string') {
-            const trimmed = res.trim();
-            if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-              try { unwrapped = parseJsonExactly(trimmed); } catch { /* keep string */ }
-            }
+      const settleResolve = (res: unknown): void => {
+        let unwrapped = res;
+        if (typeof res === 'string') {
+          const trimmed = res.trim();
+          if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+            try { unwrapped = parseJsonExactly(trimmed); } catch { /* keep string */ }
           }
+        }
+        try {
+          const h = toScript(unwrapped);
           try {
-            const h = toScript(unwrapped);
-            try {
-              deferred.resolve(h);
-            } finally {
-              h.dispose();
-            }
-          } catch (err) {
-            settleReject(err);
+            deferred.resolve(h);
+          } finally {
+            h.dispose();
           }
-        })
-        .catch((err: unknown) => {
-          if (disposed || !pendingDeferreds.delete(deferred)) return;
+        } catch (err) {
           settleReject(err);
-        })
-        .finally(() => {
-          pendingHostPromises.delete(p);
-          if (stopsClock) clockStoppingCalls -= 1;
+        }
+      };
+      const arrived = (give: () => void): void => {
+        answers.push(() => {
+          pendingDeferreds.delete(deferred);
+          give();
         });
-      pendingHostPromises.add(p);
+        onAnswer?.();
+      };
+      const size = CALL_CHARS + argsChars;
+      const inCalls = params.waitsForCalls ? interruptView : undefined;
+      if (inCalls) Atomics.add(inCalls, 2, size);
+      const call = async (): Promise<unknown> => params.callTool(name, argsObj, deadline - performance.now(), size);
+      void call().then(
+        (res) => arrived(() => settleResolve(res)),
+        (err: unknown) => arrived(() => settleReject(err)),
+      );
+      if (inCalls) waitForCalls(inCalls);
       return deferred.handle;
     });
     try {
@@ -1032,7 +1067,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
     }
 
     // 6. Evaluate guest code and pump async microtasks / host tool promises until settled
-    deadline = Date.now() + Math.max(50, params.timeoutMs);
+    deadline = performance.now() + Math.max(50, params.timeoutMs);
     params.onBegun?.();
     const evalRes = ctx.evalCode(params.jsCode, '<codemode>');
     if (evalRes.error) {
@@ -1097,37 +1132,31 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
           }
         }
         if (checkStopped() || timedOut || aborted) break;
-        if (pendingHostPromises.size === 0) break;
+        const give = answers.shift();
+        if (give) {
+          answersTaken += 1;
+          give();
+          continue;
+        }
+        if (pendingDeferreds.size === 0) break;
         printed.send();
-        const waitsSince = Date.now();
-        const remainingMs = Math.max(1, deadline - waitsSince);
-        isClockStopped = clockStoppingCalls > 0;
-        let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+        params.onWaiting?.(answersTaken);
+        const goOn = pauseTime();
         let pollTimer: ReturnType<typeof setInterval> | undefined;
         try {
-          await Promise.race([
-            ...pendingHostPromises,
-            new Promise<void>((resolveStop) => {
-              if (!isClockStopped) {
-                deadlineTimer = setTimeout(() => {
-                  timedOut = true;
-                  resolveStop();
-                }, remainingMs);
-                unrefTimer(deadlineTimer);
-              }
-              if (interruptView) {
-                pollTimer = setInterval(() => {
-                  if (checkStopped()) resolveStop();
-                }, 15);
-                unrefTimer(pollTimer);
-              }
-            }),
-          ]);
+          await new Promise<void>((resolve) => {
+            onAnswer = resolve;
+            if (interruptView) {
+              pollTimer = setInterval(() => {
+                if (checkStopped()) resolve();
+              }, 15);
+              unrefTimer(pollTimer);
+            }
+          });
         } finally {
-          if (deadlineTimer) clearTimeout(deadlineTimer);
+          onAnswer = undefined;
           if (pollTimer) clearInterval(pollTimer);
-          if (isClockStopped) deadline += Date.now() - waitsSince;
-          isClockStopped = false;
+          goOn();
         }
         checkStopped();
       }
@@ -1228,6 +1257,7 @@ if (isWorkerRuntime) {
           timeoutMs: number;
           maxMemoryMb: number;
           interruptBuf: SharedArrayBuffer;
+          isReplay: boolean;
           deterministic?: CodemodeDeterministicOptions | undefined;
         }
       | { type: 'tool-result'; callId: number; ok: boolean; value?: unknown; error?: string };
@@ -1251,15 +1281,19 @@ if (isWorkerRuntime) {
         maxMemoryMb: msg.maxMemoryMb,
         interruptBuf: msg.interruptBuf,
         ...(msg.deterministic ? { deterministic: msg.deterministic } : {}),
-        callTool: (name, args) =>
+        callTool: (name, args, leftMs, size) =>
           new Promise<unknown>((resolve, reject) => {
             const callId = nextCallId++;
             pendingCalls.set(callId, { resolve, reject });
-            workerPostMessage({ type: 'tool-call', callId, name, args });
+            workerPostMessage({ type: 'tool-call', callId, name, args, leftMs, size });
           }),
         onBegun: () => workerPostMessage({ type: 'begun' }),
         onPrinted: (text) => workerPostMessage({ type: 'printed', text }),
         waitsForStorage: true,
+        // In a replay, a call can wait for one that the script makes later.
+        ...(msg.isReplay
+          ? { onWaiting: (answersTaken: number) => workerPostMessage({ type: 'waiting', answersTaken }) }
+          : { waitsForCalls: true }),
       }).then(
         (result) => workerPostMessage({ type: 'done', result }),
         (err: unknown) =>

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { endedTooSoon, firstChars, noKeyYet, noProviderFor, nothingFitted, ReasoningEffortSchema, saysKeyNotGiven, toolsFailed, wroteNothing, type Cost, type DriverStatusRecord, type KeyHold, type OutsideKey, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
+import { endedTooSoon, firstChars, noKeyYet, noProviderFor, nothingFitted, ReasoningEffortSchema, saysKeyNotGiven, toolsFailed, wroteNothing, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
 import {
   doneOrAborted,
   inferProviderFamily,
@@ -97,6 +97,7 @@ import {
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
 import { isCallMissing, noteStopped, StoppedByRules, withoutStopped } from './answer-end.ts';
 import { providerName } from './provider-error.ts';
+import { KeyForOtherServerError, type KeySources } from './provider-keys.ts';
 import { ModelFiles, type FileTarget } from './model-files.ts';
 import { askLocalServer, type ModelInputs } from './model-inputs.ts';
 import { callWithModelNames } from './model-tool-names.ts';
@@ -111,6 +112,7 @@ import {
   isUnresolvedSecretRef,
   lookupCredential,
   lookupCredentialAsync,
+  makerOf,
   MAX_COMPLETION_REPAIR_ROUNDS,
   parseLocalEnvEndpoints,
   parseProviderModel,
@@ -214,6 +216,7 @@ export {
   exchangeCopilotToken,
   listProvidersWithStatus,
 } from './provider-discovery.ts';
+export { mayGoToUsual, PROVIDER_KEYS_SENT_TO } from './provider-keys.ts';
 
 export interface NativeDriverSessionOptions extends Omit<DriverSessionOptions, 'history'> {
   /** What the model was given so far, without the instructions. */
@@ -239,16 +242,12 @@ export interface Shortened {
   readonly summary?: CompactionSnapshot | undefined;
 }
 
-export interface NativeDriverOptions {
+export interface NativeDriverOptions extends KeySources {
   readonly tools: ToolRegistry;
   readonly exposure?: ExposureTracker | undefined;
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly judgmentPort?: JudgmentPort | (() => JudgmentPort | undefined) | undefined;
   readonly resolveEndpoint?: ((model: string) => NativeProviderEndpoint | undefined) | undefined;
-  readonly secretResolver?: ((key: string) => string | undefined) | undefined;
-  readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-  /** What is known of a key that another password manager keeps, without waiting for that one. */
-  readonly outsideKey?: ((name: string) => OutsideKey | undefined) | undefined;
   readonly saveSecrets?: ((changes: SecretChanges) => void) | undefined;
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   /** Require OS sandbox containment fail-closed on tool execution (e.g. from ManagedPolicy). */
@@ -415,10 +414,11 @@ export class NativeAgentDriver implements AgentDriver {
       modelsDevUrl: options.modelsDevUrl,
       listProviders: () => listProvidersWithStatus(this.discoveryContext()),
       listProvidersAsync: () => listProvidersWithStatusAsync(this.discoveryContext()),
-      discoverProviderModels: (pid) => this.discoverProviderModels(pid),
+      discoverProviderModels: (pid, signal) => this.discoverProviderModels(pid, signal),
       env: options.env,
       ...(options.secretResolver ? { secretResolver: options.secretResolver } : {}),
       ...(options.secretResolverAsync ? { secretResolverAsync: options.secretResolverAsync } : {}),
+      savedFor: options.savedFor,
       fetchImpl: options.fetchImpl,
       ...(options.dnsLookupFn ? { dnsLookupFn: options.dnsLookupFn } : {}),
     });
@@ -610,6 +610,7 @@ export class NativeAgentDriver implements AgentDriver {
       secretResolver: this.options.secretResolver,
       secretResolverAsync: this.options.secretResolverAsync,
       outsideKey: this.options.outsideKey,
+      savedFor: this.options.savedFor,
       fetchImpl: this.options.fetchImpl,
       dnsLookupFn: this.options.dnsLookupFn,
       vertexAuth: this.vertexAuth,
@@ -639,8 +640,8 @@ export class NativeAgentDriver implements AgentDriver {
   }
 
   /** Live `/models` discovery for OpenAI-compatible, Anthropic, and Google Gemini provider endpoints. */
-  async discoverProviderModels(providerId: string): Promise<string[]> {
-    return discoverProviderModelsLive(this.discoveryContext(), providerId);
+  async discoverProviderModels(providerId: string, signal?: AbortSignal): Promise<string[]> {
+    return discoverProviderModelsLive({ ...this.discoveryContext(), signal }, providerId);
   }
 
   /** How an address is asked that is no provider yet. */
@@ -1176,17 +1177,15 @@ export class NativeAgentDriver implements AgentDriver {
         let endpoint: NativeProviderEndpoint | undefined;
         let firstReadyIncapable: { ep: NativeProviderEndpoint; model: string } | undefined;
         let firstUnhealthyReady: { ep: NativeProviderEndpoint; model: string } | undefined;
-        let firstUnauthenticated: { ep: NativeProviderEndpoint; model: string } | undefined;
+        let firstWithoutKey: string | undefined;
         let firstEndpointError: unknown;
         /** Which keys the endpoint in use was made with. */
         let keysSeen = this.providerHealth.changes;
-        const noKeyError = (ep: NativeProviderEndpoint, model: string): Error => {
+        const noKeyError = (model: string): Error => {
           const customProviders = this.loadCustomProviders();
-          const id = parseProviderModel(model, new Set(customProviders.map((p) => p.id.toLowerCase()))).provider ?? '';
-          // Without a provider in its name, the kind is the ID of the provider: `claude-sonnet-4-6` is asked at Anthropic.
-          const spec = BUILTIN_PROVIDER_MAP.get(id || ep.kind) ?? customProviders.find((p) => p.id.toLowerCase() === id);
-          const who = spec?.displayName ?? id;
-          return new Error(who ? noKeyYet(who, model, SIGN_IN_PROVIDERS.has(id)) : noProviderFor(model));
+          const id = parseProviderModel(model, new Set(customProviders.map((p) => p.id.toLowerCase()))).provider || makerOf(model);
+          const spec = BUILTIN_PROVIDER_MAP.get(id) ?? customProviders.find((p) => p.id.toLowerCase() === id);
+          return new Error(noKeyYet(spec?.displayName ?? id, model, SIGN_IN_PROVIDERS.has(id)));
         };
         for (const cand of candidateModels) {
           let resolved: { readonly ep: NativeProviderEndpoint; readonly fromCustomResolver: boolean } | undefined;
@@ -1227,7 +1226,7 @@ export class NativeAgentDriver implements AgentDriver {
             if (!firstUnhealthyReady) firstUnhealthyReady = { ep, model: cand };
             continue;
           }
-          if (!firstUnauthenticated) firstUnauthenticated = { ep, model: cand };
+          firstWithoutKey ??= cand;
         }
         if (!endpoint && localAbort.signal.aborted && firstEndpointError instanceof Error) {
           throw firstEndpointError;
@@ -1241,11 +1240,12 @@ export class NativeAgentDriver implements AgentDriver {
           resolvedModel = firstUnhealthyReady.model;
         }
         // That no key was entered for another model says nothing about the one that was asked.
-        if (!endpoint && firstEndpointError instanceof Error && saysKeyNotGiven(firstEndpointError.message)) throw firstEndpointError;
-        if (!endpoint && firstUnauthenticated) {
+        if (!endpoint && (firstEndpointError instanceof KeyForOtherServerError
+          || (firstEndpointError instanceof Error && saysKeyNotGiven(firstEndpointError.message)))) throw firstEndpointError;
+        if (!endpoint && firstWithoutKey !== undefined) {
           const why = isModelChosen || automaticModel ? undefined : await this.modelCatalog.whyNoModel();
           if (why) throw new Error(why);
-          throw noKeyError(firstUnauthenticated.ep, firstUnauthenticated.model);
+          throw noKeyError(firstWithoutKey);
         }
         if (!endpoint) {
           if (firstEndpointError instanceof Error) throw firstEndpointError;
@@ -1261,7 +1261,7 @@ export class NativeAgentDriver implements AgentDriver {
             return undefined;
           });
           if (!now) return false;
-          if (!canReach(now.ep) && !now.fromCustomResolver) throw noKeyError(now.ep, resolvedModel);
+          if (!canReach(now.ep) && !now.fromCustomResolver) throw noKeyError(resolvedModel);
           keysSeen = changes;
           endpoint = now.ep;
           lastWarmEndpoint = { ep: endpoint, model: resolvedModel };
@@ -1558,6 +1558,10 @@ export class NativeAgentDriver implements AgentDriver {
               );
             };
             const response = await ask(roomForAnswer).catch(async (refusal: unknown) => {
+              if (ep.keptBack !== undefined && refusal instanceof ProviderHttpError && (refusal.statusCode === 401 || refusal.statusCode === 403)) {
+                refusal.message = ep.keptBack;
+                throw refusal;
+              }
               const stated = ep.kind === 'google' ? undefined : statedRoomForAnswer(refusal);
               // Without numbers the answer can be the reason only when the request names a long one.
               const room = stated?.room ?? (ep.kind === 'anthropic' && isTooLongWithoutNumbers(refusal) && roomLeft > shortestRoom ? shortestRoom : 0);

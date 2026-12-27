@@ -10,8 +10,8 @@ import { unrefTimer } from '@goodvibes/contracts';
 import {
   assertSafeWorkspaceDir, boxGit, buildSanitizedEnv, canGitWriteInSandbox, endGit, forgetGitSettings, gitFoldersToShow, gitSettings, hasGitBox, hasOsContainmentBackend,
   isGitDir, isInWorkFolder, isOwnPlace, isPathAtOrInside, isV4GoodVibesWorktreePath, JOINING, leadsElsewhere, makeWorkFolder, matchesForbiddenSystemPath,
-  planGitFilters, PrivateFolder, readStreamBounded, removeTreeSync, runContained, spawnContainedProcess, thatStays, type ForGit,
-  type GitFilterPlan, type GitSettings, untilSandboxIsKnown,
+  openGitServers, planGitFilters, PrivateFolder, readStreamBounded, removeTreeSync, runContained, spawnContainedProcess, thatStays, type ForGit,
+  type GitFilterPlan, type GitServers, type GitSettings, untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import { closedPlaces, isClosed, isOpenToChanges } from './closed-places.ts';
 import { look, takeIndex, textName, type TakenIndex } from './file-names.ts';
@@ -24,7 +24,7 @@ import type { GitExecOptions, VcsContainmentOptions } from './index.ts';
 import { clearLeftovers, clearUnfinishedContents } from './leftovers.ts';
 import { contentsFor, explainMissing, handOn, lacksContents, needsContents, whyNotFetched, type HandedOn } from './missing-contents.ts';
 import { settingsOutside } from './settings-outside.ts';
-import { explainFilters, explainSignIn, personFor, signInFor } from './sign-in.ts';
+import { explainFilters, explainSignIn, explainSsh, isOverSsh, personFor, signInFor } from './sign-in.ts';
 
 export interface GitExecResult {
   readonly ok: boolean;
@@ -50,10 +50,11 @@ const NO_REPOSITORY: RepositoryFilters = {
 };
 
 /** The flags that keep the settings of a repository from starting programs, and what else they say. */
-function lookAt(cwd: string, args: readonly string[], { submodules, allowHttps }: GitExecOptions): { readonly safetyFlags: readonly string[]; readonly repository: RepositoryFilters } {
+function lookAt(cwd: string, args: readonly string[], { submodules, allowHttps, allowHttp }: GitExecOptions): { readonly safetyFlags: readonly string[]; readonly repository: RepositoryFilters } {
   let repository = NO_REPOSITORY;
   const safetyFlags = buildHardenedGitArgs(cwd, [], {
     allowHttpsProtocol: allowHttps,
+    allowHttpProtocol: allowHttp,
     submodules: leavesSubmodules(args) ? [] : submodules,
     // From here on it counts where they are now, and nowhere else.
     onRepository: (found) => { repository = { ...found, files: realPathsThere(found.files) }; },
@@ -207,7 +208,8 @@ const isFolderOfObjects = (path: string): boolean => existsSync(join(path, 'info
 function alternatesOf(objects: string, links: Set<string>, found = new Set<string>()): ReadonlySet<string> {
   let lines: readonly string[] = [];
   try {
-    lines = readFileSync(join(objects, 'info', 'alternates'), 'utf8').split('\n');
+    const list = realpathSync(join(objects, 'info', 'alternates'));
+    if (statSync(list).isFile() && !isClosed(list)) lines = readFileSync(list, 'utf8').split('\n');
   } catch {
     // It names none.
   }
@@ -278,6 +280,14 @@ function findElsewhere({ gitDir, commonDir = gitDir, worktreeRoot }: DiscoveredR
   });
 }
 
+/** Where a repository finds what isn't in its own folder. Beside what others have stored, Git LFS finds their files. */
+function sharedWith({ gitDir, commonDir = gitDir }: DiscoveredRepoLayout, elsewhere: readonly Elsewhere[]): { readonly folders: readonly string[]; readonly links: readonly string[] } {
+  if (commonDir === undefined) return { folders: [], links: [] };
+  const links = new Set<string>();
+  const others = [...alternatesOf(join(commonDir, 'objects'), links)].flatMap((objects) => [objects, join(dirname(objects), 'lfs')]);
+  return { folders: [...elsewhere.map(({ real }) => real), ...realPathsThere(others).filter((path) => !isClosed(path))], links: [...links] };
+}
+
 /** What Git writes to for nearly every change. */
 const FOR_CHANGES = ['objects', 'refs', 'reftable', 'logs'];
 
@@ -333,7 +343,7 @@ function placesOf({ env, extraRoBinds = [], extraRwBinds = [], hookRun, objects 
 }
 
 /** The environment of a run of Git, and which of its variables have to be let through although others could misuse them. */
-function environmentFor({ env, exactFiles, objects, allowHttps }: GitExecOptions): { readonly env: Record<string, string>; readonly allowed: readonly string[] } {
+function environmentFor({ env, exactFiles, objects, allowHttps, allowHttp, allowSsh }: GitExecOptions): { readonly env: Record<string, string>; readonly allowed: readonly string[] } {
   // Strip ambient GIT_INDEX_FILE from host process.env while allowing explicit per-call options.env overrides
   // (used by isolated temporary-index checkpoints), and harden the full merged environment with replaceEnv: true
   // so host GIT_DIR / GIT_CONFIG / GIT_SSH_COMMAND / SSH_ASKPASS can never leak back into the child.
@@ -342,7 +352,7 @@ function environmentFor({ env, exactFiles, objects, allowHttps }: GitExecOptions
   const hasOwnIndex = env?.['GIT_INDEX_FILE'] !== undefined;
   const gitEnv = buildHardenedGitEnv(
     buildSanitizedEnv(baseProcessEnv, env, [], hasOwnIndex ? ['GIT_INDEX_FILE'] : undefined),
-    { allowGitIndexFile: hasOwnIndex, allowHttpsProtocol: allowHttps },
+    { allowGitIndexFile: hasOwnIndex, allowHttpsProtocol: allowHttps, allowHttpProtocol: allowHttp, allowSshProtocol: allowSsh },
   );
   // `/etc/gitattributes` could change files as well, and nothing in the project would tell.
   if (exactFiles) gitEnv['GIT_ATTR_NOSYSTEM'] = '1';
@@ -365,9 +375,34 @@ interface Run {
   readonly begun: (pid: number) => void;
 }
 
+/** For a Git of GoodVibes that goes to a server over SSH: it asks for that as a command of the agent does, and never gets to the keys. */
+async function openForSsh(safeCwd: string, mayPush: boolean): Promise<GitServers> {
+  const servers = await openGitServers({ folders: [safeCwd], mayPush: () => mayPush, namesGit: true, isOwn: true });
+  servers.addTo({}, { sandboxedWithBwrap: false, containmentStatus: 'active' });
+  return servers;
+}
+
+async function runOverSsh(safeCwd: string, args: readonly string[], options: GitExecOptions): Promise<GitExecResult> {
+  forgetGitSettings();
+  const servers = await openForSsh(safeCwd, true);
+  try {
+    const { folder, ssh = 'false' } = servers;
+    const res = await runGitOnce(
+      safeCwd, args, folder === undefined ? options : { ...options, extraRoBinds: [...options.extraRoBinds ?? [], folder] }, undefined,
+      ['-c', 'protocol.ssh.allow=always', '-c', `core.sshCommand=${ssh}`, '-c', 'ssh.variant=ssh'],
+    );
+    return res.ok ? res : { ...res, stderr: explainSsh(res.stderr, servers.reasons()) };
+  } finally {
+    servers.end();
+  }
+}
+
+export const runGit = (safeCwd: string, args: readonly string[], options: GitExecOptions = {}): Promise<GitExecResult> =>
+  (options.allowSsh && options.signInTo?.some(isOverSsh) ? runOverSsh(safeCwd, args, options) : runGitOnce(safeCwd, args, options));
+
 /** `again` when it runs once more because contents were missing. */
-export async function runGit(
-  safeCwd: string, args: readonly string[], options: GitExecOptions = {}, again?: { readonly handed: HandedOn | undefined },
+async function runGitOnce(
+  safeCwd: string, args: readonly string[], options: GitExecOptions, again?: { readonly handed: HandedOn | undefined }, overSsh: readonly string[] = [],
 ): Promise<GitExecResult> {
   await untilSandboxIsKnown();
   options.signal?.throwIfAborted();
@@ -375,12 +410,12 @@ export async function runGit(
   const { env: plainEnv, allowed } = environmentFor(options);
   const needs = needsOf(args, options);
   // What the person has set for servers counts as it is now.
-  if (options.allowHttps) forgetGitSettings();
+  if (options.allowHttps || options.allowSsh) forgetGitSettings();
   const { safetyFlags: strictFlags, repository } = lookAt(safeCwd, args, options);
-  const { signInTo } = options;
+  const signInTo = options.allowHttps ? options.signInTo?.filter((address) => !isOverSsh(address)) : undefined;
   const signIn = signInTo && signInFor(safeCwd, repository.layout, signInTo);
-  const safetyFlags = !signInTo ? strictFlags : signIn ? withOwnSignIns(strictFlags) : withoutOwnSignIns(strictFlags, safeCwd);
-  const env ={ ...plainEnv, ...valuesFor(safetyFlags) };
+  const safetyFlags = [...(!signInTo ? strictFlags : signIn ? withOwnSignIns(strictFlags) : withoutOwnSignIns(strictFlags, safeCwd)), ...overSsh];
+  const env = { ...plainEnv, ...valuesFor(safetyFlags) };
   const isInWork = isInWorkFolder(safeCwd);
   if (repository.layout.gitDir !== undefined && !isInWork) clearLeftovers(repository.layout.gitDir, repository.layout.commonDir);
   const keeper = keeperOf(safeCwd, options, needs, repository);
@@ -393,7 +428,8 @@ export async function runGit(
   const when = partial ? needsContents(args, options) : false;
   const handed = again?.handed ?? (when === 'when it says so' && options.onOutput ? handOn(options.onOutput) : undefined);
   const contents = partial && (when === true || (when && again)) ? contentsOf(safeCwd, repository.layout, partial, keeper, elsewhere) : undefined;
-  if (typeof contents === 'object') delete env['GIT_NO_LAZY_FETCH'];
+  const servers = typeof contents === 'object' ? await openForSsh(safeCwd, false) : undefined;
+  if (servers) delete env['GIT_NO_LAZY_FETCH'];
   const flags = [
     ...(hookRun ? (isApart ? hookRun.asking.flags : hookRun.flags) : exactFiles ? OWN_INDEX_FLAGS : []),
     ...(needs?.stores.includes('refs') && !(needs.stores.includes('logs') && existsSync(join(repository.layout.commonDir ?? repository.layout.gitDir ?? '', 'logs'))) ? WITHOUT_NOTES : []),
@@ -402,14 +438,21 @@ export async function runGit(
   const filters = await planGitFilters({
     cwd: safeCwd, safetyFlags, args: [...flags, ...args], env, ...repository, worktree: options.filesWorktree, exactFiles, contained: keeper === 'policy',
     ...(isApart && settings ? {
-      relay: { own: settings.filters ?? undefined, hooks: hookRun?.folder, mergePrograms: settings.mergePrograms },
+      relay: {
+        own: settings.filters ?? undefined, hooks: hookRun?.folder, mergePrograms: settings.mergePrograms,
+        // No command works in a folder of the system, so none has put a link there, and there is no sandbox for it either.
+        ...(matchesForbiddenSystemPath(repository.layout.worktreeRoot ?? safeCwd) ? {} : { forLfs: { settings, shared: () => sharedWith(repository.layout, elsewhere) } }),
+      },
     } : {}),
     settingsOutside: () => settingsOutside(repository.layout, (settings ?? gitSettings()).lfsStorage),
     // What signs in never sees the repository, so it is no part of what has to stay in the sandbox.
     ...(keeper === 'policy' && signIn ? { relay: { mergePrograms: [] } } : {}),
-    ...(typeof contents === 'object' ? { contents } : {}),
+    ...(typeof contents === 'object' ? { contents: { ...contents, env: { ...contents.env, GIT_SSH_COMMAND: servers?.ssh ?? 'false', GIT_SSH_VARIANT: 'ssh' } } } : {}),
     signIn,
     person: () => personFor(safeCwd, repository.layout),
+  }).catch((err: unknown) => {
+    servers?.end();
+    throw err;
   });
   const run: Run = {
     safeCwd, allowed, options: handed ? { ...options, onOutput: handed.take } : options, repository, elsewhere, links, filters,
@@ -429,9 +472,10 @@ export async function runGit(
       : runInSandbox(run, settings, keeper === 'policy'));
     if (!res.ok) {
       said = filters.contents?.failure();
-      res = { ...res, stderr: signInTo ? explainSignIn(safeCwd, res.stderr, filters.signIn, repository.ways) : explainFilters(safeCwd, res.stderr, repository) };
+      res = { ...res, stderr: signInTo ? explainSignIn(safeCwd, res.stderr, filters.signIn, repository.ways) : explainFilters(safeCwd, res.stderr, repository, filters.reasons?.()) };
     }
   } finally {
+    servers?.end();
     const { commonDir = repository.layout.gitDir } = repository.layout;
     const { contents: fetch } = filters;
     if (fetch && !res?.ok && commonDir !== undefined) await clearUnfinishedContents(commonDir, (name) => name.startsWith(fetch.unfinished)).catch(() => {});
@@ -440,11 +484,11 @@ export async function runGit(
   const { stderr } = res;
   if (when === 'when it says so' && !again && lacksContents(stderr) && !options.signal?.aborted) {
     handed?.startAgain();
-    return runGit(safeCwd, args, options, { handed });
+    return runGitOnce(safeCwd, args, options, { handed }, overSsh);
   }
   if (res.ok && again?.handed?.hasChanged()) return { ...res, ok: false, exitCode: 1, stderr: 'Something changed in the project while Git was reading it. Try it again.' };
   if (res.ok || !partial || contents === undefined) return res;
-  const explained = await explainMissing(safeCwd, args, stderr, () => (typeof contents === 'string' ? contents : whyNotFetched(said, stderr, safeCwd, repository.ways)), options);
+  const explained = await explainMissing(safeCwd, args, stderr, () => (typeof contents === 'string' ? contents : whyNotFetched(said, stderr, safeCwd, repository.ways, servers?.reasons())), options);
   return explained === undefined ? res : { ...res, stderr: explained };
 }
 
@@ -574,7 +618,7 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
   // What the settings of the repository name is for Git alone, not for a filter or a hook that runs in there with it.
   const ofSettings = isPolicy && (filters.active || hookRun) ? [] : files.filter((path) => !isOwnPlace(path) && !isClosed(path));
   const ofGit = commonDir === undefined ? [] : [...alternatesOf(join(commonDir, 'objects'), links), findIgnoreList(join(commonDir, 'info', 'exclude'))];
-  const ways = options.allowHttps ? waysOfPerson(safeCwd) : undefined;
+  const ways = options.allowHttps || options.allowSsh ? waysOfPerson(safeCwd) : undefined;
   const extraRoBinds = [
     ...besides(sandboxCwd, [...reads, ...filters.programs, ...(isPolicy ? hookRun?.readable ?? [] : []), ...ofSettings, ...ofGit, ...(ways?.files.filter((file) => !isClosed(file)) ?? []), ...git.folders.filter(isShut), ...elsewhere.map(({ real }) => real)]
       .filter((path) => path === undefined || !extraRwBinds.some((folder) => isPathAtOrInside(path, folder)))),

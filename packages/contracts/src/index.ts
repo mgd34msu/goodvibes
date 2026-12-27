@@ -78,6 +78,7 @@ export * from './rpc-parts.ts';
 export * from './files-along.ts';
 export * from './pdf-question.ts';
 export type * from './commits.ts';
+export * from './mentions.ts';
 export * from './message-files.ts';
 export * from './message-parts.ts';
 export * from './own-turn.ts';
@@ -96,16 +97,22 @@ export * from './mail-pieces.ts';
 export * from './saved-keys.ts';
 export {
   assertAddresses,
-  KEYS_FOR_SERVERS,
+  isKeyFor,
+  keysForServers,
   noteAfter,
+  noteOf,
   placesOfOlderKeys,
   readEntered,
   savedServerAddress,
+  serverIn,
+  serversIn,
   signInFor,
   usableKey,
   whyNotSent,
+  type Destination,
   type EnteredKey,
   type EnteredKeys,
+  type KeyDestinations,
 } from './key-servers.ts';
 export { homeAssistantSignIn } from './home-assistant-sign-in.ts';
 export * from './acting-chat.ts';

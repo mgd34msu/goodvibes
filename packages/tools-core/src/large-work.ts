@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { endThread, startThread } from '@goodvibes/sandbox';
 import type { ChangeAnswer, ChangeRequest, SiteAnswer } from './change-worker-entry.ts';
 import type { IsIntended } from './changed-bytes.ts';
+import type { SiteDecision } from './edit-match.ts';
 
 /** What is larger goes to a thread. */
 export const SMALL_BYTES = 1024 * 1024;
@@ -26,7 +27,7 @@ export async function inThread(request: ChangeRequest, signal: AbortSignal, isIn
   worker.onmessage = ({ data }: MessageEvent<ChangeAnswer>) => {
     if ('problem' in data) return reject(new Error(data.problem));
     if (!('asked' in data)) return resolve(data);
-    const tell = (answer: boolean): void => worker.postMessage({ isIntended: answer } satisfies SiteAnswer);
+    const tell = (answer: SiteDecision): void => worker.postMessage({ isIntended: answer } satisfies SiteAnswer);
     void (isIntended?.(data.asked) ?? Promise.resolve(false)).then(tell, () => tell(false));
   };
   worker.onerror = ({ message }) => reject(new Error(message || 'It could not be done.'));

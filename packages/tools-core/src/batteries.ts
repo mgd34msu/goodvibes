@@ -1,6 +1,6 @@
-import { defineBattery, oneOf, STAKES_BANDS, yesNo } from '@goodvibes/judgment';
+import { defineBattery, JUDGMENT_FAILURE_REASONS, JudgmentError, oneOf, STAKES_BANDS, yesNo } from '@goodvibes/judgment';
 import { registerDecisionBatteries } from '@goodvibes/policy';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 /**
  * What the decision model is asked about tools and their results.
@@ -324,6 +324,14 @@ export const toolsDecisionBatteries = [
 ] as const;
 
 registerDecisionBatteries(toolsDecisionBatteries);
+
+const MAX_REASON_CHARS = 300;
+
+/** Why the decision model gave no answer, as the end of a sentence that says what it was asked about. */
+export function whyNoAnswer(err: unknown): string {
+  if (err instanceof JudgmentError && err.reason) return `. ${JUDGMENT_FAILURE_REASONS[err.reason]}`;
+  return `: ${firstChars(err instanceof Error ? err.message : String(err), MAX_REASON_CHARS).replace(/\.$/, '')}.`;
+}
 
 export const DEFAULT_TOOLS_BATTERY_TIMEOUT_MS = 15_000;
 

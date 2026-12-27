@@ -1,6 +1,5 @@
 import { StringDecoder } from 'node:string_decoder';
 import {
-  begunMention,
   DeviceRemovedError,
   isUnknownMethod,
   limitedLine,
@@ -13,6 +12,7 @@ import {
 import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
+  begunMention,
   DRIVER_IDS,
   HISTORY_AS_TEXT,
   isHistoryTokens,
@@ -112,7 +112,7 @@ import {
 } from './modal-key-handlers.ts';
 import { refreshChanges } from './modal-keys/changes-inspectors.ts';
 import { enterSwitchedHost } from './modal-keys/hosts.ts';
-import { keepMcpModalUpToDate, readMcpServers, reconcileProviderSelection } from './modal-keys/loaders.ts';
+import { keepMcpModalUpToDate, readMcpServers, reconcileProviderSelection, refreshMcpServers } from './modal-keys/loaders.ts';
 import { loadSetupModels } from './modal-keys/settings-modules.ts';
 import {
   openPanelsWorkspaceModal,
@@ -1923,15 +1923,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
             startSubscriptionAuthFlow(nextProvModal, matched.subscriptionProvider);
             return;
           }
-          if (!matched.localOnly) {
-            if (openProviderForm(tui, actions, nextProvModal, matched)) return;
-            nextProvModal.mode = 'set-key';
-            nextProvModal.setKeyTarget = {
-              id: matched.id,
-              displayName: matched.displayName,
-              apiKeyEnv: matched.apiKeyEnv,
-            };
-          }
+          if (openProviderForm(tui, actions, nextProvModal, matched)) return;
+          nextProvModal.mode = 'set-key';
+          nextProvModal.setKeyTarget = {
+            id: matched.id,
+            displayName: matched.displayName,
+            apiKeyEnv: matched.apiKeyEnv,
+          };
         }
       }
       renderNow();
@@ -3225,6 +3223,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.occasionChanges !== prevState.occasionChanges) tui.dateReminders.read(tui.client, renderNow);
     tellPages(tui, reconnectedNow, st, prevState);
     followList(tui, actions, st, prevState);
+    if (reconnectedNow || st.listChanges?.mcpServers !== prevState.listChanges?.mcpServers) void refreshMcpServers(tui, renderNow);
     followSessions(tui, st, prevState);
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
     if (reconnectedNow || st.connectionChanges !== prevState.connectionChanges) void refreshConnections(tui, actions);

@@ -19,6 +19,7 @@ import {
   type ModelLists,
 } from '@goodvibes/client-runtime';
 import type { TypedHost } from '@goodvibes/client-runtime/hosts';
+import { failedAtTheEnd } from '@goodvibes/client-runtime/turn-failure';
 import { UsageHistories, type UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import {
   autonomyLevelToPermissionMode,
@@ -101,7 +102,7 @@ import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts
 import { KeybindingsManager } from './keybindings.ts';
 import { forgetKept, forgetKeptOfService, keptOfChats, openKeptChats, type KeptChats } from './kept-chats.ts';
 import type { EnteredMessage, UnsentText } from './live-draft.ts';
-import type { McpForm } from './mcp-form.ts';
+import type { EditedMcpServer, McpForm } from './mcp-form.ts';
 import { keyOfAction } from './modal-key-contexts.ts';
 import { JUST_SHOWN_MS, OnePress, RowsOnScreen } from './one-press.ts';
 import type {
@@ -241,7 +242,8 @@ export type ActiveWorkspaceModal =
       query: string;
       selectedIndex: number;
       confirmRemoveId?: string | undefined;
-      editingId?: string | undefined;
+      /** The server in the form; none while a new one is filled in. */
+      editing?: EditedMcpServer | undefined;
       /** The place of the field in `mcpFormFields`. */
       formField: number;
       form: McpForm;
@@ -2090,9 +2092,9 @@ function showNextLinks(s: TuiSessionState, hiding: readonly HidingGroup[], { foc
 
 /** The reply that failed, while it is the last of the chat and nothing goes on there since: something can be done about it. */
 function replyToMendNow(s: TuiSessionState): string | undefined {
-  const last = activeMessages(s).at(-1);
-  if (last?.role !== 'assistant' || last.deliveryState !== 'failed' || last.id === s.retriedReply || isTurnRunning(s)) return undefined;
-  return s.entered.some(({ sessionId }) => sessionId === s.activeSessionId) ? undefined : last.id;
+  const failed = failedAtTheEnd(activeMessages(s));
+  if (!failed || failed.id === s.retriedReply || isTurnRunning(s)) return undefined;
+  return s.entered.some(({ sessionId }) => sessionId === s.activeSessionId) ? undefined : failed.id;
 }
 
 function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows: readonly TranscriptRow[]; readonly hiding: readonly HidingGroup[] } {

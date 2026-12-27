@@ -2,7 +2,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import type { ModuleContext } from '@goodvibes/contracts';
+import { StoppedError, type ModuleContext } from '@goodvibes/contracts';
 import type { ManagedPolicy } from '@goodvibes/policy';
 import { removeTreeSync } from '@goodvibes/sandbox';
 import {
@@ -11,6 +11,7 @@ import {
   fetchAndVerifyBundle,
   fetchCatalog,
   installVerifiedBundle,
+  isAddressForSsh,
   KNOWN_BUNDLE_TRUST_KINDS,
   listInstalledBundles,
   MAX_MANIFEST_BYTES,
@@ -526,7 +527,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         if (!loc || !sha || !SHA256_HEX_RE.test(sha)) {
           throw new Error('plugins.bundles.install requires a pinned source with location and 64-hex sha256 (or a verified catalogIndex + bundleId).');
         }
-        const inferredKind: 'file' | 'url' | 'git' = p.kind ?? (p.ref ? 'git' : /^https?:\/\//i.test(loc) ? 'url' : 'file');
+        const inferredKind: 'file' | 'url' | 'git' = p.kind ?? (p.ref || isAddressForSsh(loc) ? 'git' : /^https?:\/\//i.test(loc) ? 'url' : 'file');
         resolvedSource = {
           kind: inferredKind,
           location: loc,
@@ -602,6 +603,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         };
       }
 
+      call?.goesThrough();
       const receipt = installVerifiedBundle({
         unpacked,
         source: resolvedSource,
@@ -729,7 +731,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       publicKeyPem: z.string().trim().min(1).optional(),
       confirmed: z.boolean().optional(),
     }),
-    handler: async (p) => {
+    handler: async (p, call) => {
       const ecosystemDir = getEcosystemDir();
       const trustStore = getTrustStore();
       const split = splitQualifiedPluginId(p.id);
@@ -836,8 +838,11 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         ...(operatorConfirmed !== undefined ? { operatorConfirmed } : {}),
       });
 
-      const plugins = await pluginHost.reload([trustKey]);
-      emitPluginChangedEvent(daemon, 'trust.set', split.bareId);
+      const plugins = await pluginHost.reload([trustKey], undefined, call?.signal)
+        .catch((err: unknown) => {
+          throw call?.signal.aborted ? new StoppedError(`The trust of "${split.bareId}" is saved, but loading the plugins was stopped.`) : err;
+        })
+        .finally(() => emitPluginChangedEvent(daemon, 'trust.set', split.bareId));
 
       return {
         ok: true,

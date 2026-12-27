@@ -1386,6 +1386,7 @@ export function InspectorPanels(props: {
                   <select
                     className="gv-select"
                     style={{ flex: '1 1 160px', minWidth: 0 }}
+                    data-opens-panel
                     aria-label="Dev server"
                     value={currentPreview?.url ?? ''}
                     onChange={(e) => {
@@ -1567,6 +1568,7 @@ export function InspectorPanels(props: {
                   <select
                     className="gv-select"
                     style={{ flex: 1 }}
+                    data-opens-panel
                     aria-label="Panel to show"
                     value={openPanelKey}
                     onChange={(e) => selectPluginPanel(e.target.value)}
@@ -1613,6 +1615,7 @@ export function InspectorPanels(props: {
             <McpServerPages
               client={client}
               isConnected={state.connection === 'connected'}
+              changes={state.listChanges?.mcpServers}
               sessionId={activeSessionId}
               httpBaseUrl={normalizeHttpBaseUrl(client.getActiveRoute?.()?.httpBaseUrl ?? client.getActiveRoute?.()?.url ?? '') || undefined}
             />

@@ -186,7 +186,7 @@ describe('@goodvibes/secrets', () => {
       store.setAll({ IMAP_PASSWORD: 'mine', IMAP_HOST: 'imap.example.test' });
       store.set('IMAP_HOST', 'other.example.test');
       expect(['IMAP.example.test', 'other.example.test'].map((to) => goesTo('IMAP_PASSWORD', to))).toEqual([true, false]);
-      // OpenAI itself always may have its own key, whatever it was saved for.
+      // The one of OpenAI is for its models too, which don't go by the address that is saved for speech.
       store.set('OPENAI_API_KEY', 'mine');
       store.set('OPENAI_BASE_URL', 'https://speech.example.test/v1');
       expect(goesTo('OPENAI_API_KEY', 'https://speech.example.test/v1')).toBe(false);

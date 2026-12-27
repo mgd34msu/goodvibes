@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, rmSync, statSync, watch } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   acpSelection,
   DriverIdSchema,
@@ -18,7 +19,7 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { ProgramSetups, stopLeftoverPrograms } from '@goodvibes/driver-core';
-import { parseLocalEnvEndpoints, type DecisionRouterTier } from '@goodvibes/driver-native';
+import { parseLocalEnvEndpoints, PROVIDER_KEYS_SENT_TO, type DecisionRouterTier } from '@goodvibes/driver-native';
 import { PausedSessions, type FleetCoordinator } from '@goodvibes/fleet';
 import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import { OWNER_ANSWERS, SqliteDecisionLog } from '@goodvibes/judgment';
@@ -166,7 +167,7 @@ import {
 import { NoRoomForCopyError } from './database-backup.ts';
 import { FailedModules } from './failed-modules.ts';
 import { FinishedTurns } from './finished-turns.ts';
-import { serverOfToken } from './forge-addresses.ts';
+import { forgeAddresses, serverOfToken } from './forge-addresses.ts';
 import { goBack, leaveEntryToVersionBefore } from './going-back.ts';
 import { getReadyForPages } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
@@ -217,6 +218,7 @@ import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
 import { IS_STARTING, KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { isDaemonSupervised, resolveGoodVibesV4Home } from './supervised.ts';
+import { TellingMap } from './telling-map.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { clearUnfinishedWrites, noteWrittenFolders } from './unfinished-writes.ts';
 import { forgetDrafts } from './unsent-drafts.ts';
@@ -503,6 +505,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const openVault = (wait?: KeychainWait): Promise<EncryptedSecretsStore> => EncryptedSecretsStore.open(dataDir, {
       keychainRunner: createContainedKeychainRunner(),
       needsKeyAtEveryStart: true,
+      sentTo: PROVIDER_KEYS_SENT_TO,
       ...(options.keyStorage !== undefined ? { keyStorage: options.keyStorage } : {}),
       ...(wait ? { wait } : {}),
     });
@@ -680,8 +683,16 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     };
     if (dbPath !== ':memory:') {
       try {
-        const calWatcher = watch(dataDir, (_eventType, filename) => {
+        let keysLook: ReturnType<typeof setTimeout> | undefined;
+        const calWatcher = watch(dataDir, (eventType, filename) => {
           if (live.daemonStopped || sink.isClosed()) return;
+          // The terminal app stores and deletes keys of its own, and moves the file into its place. Of what is moved within
+          // a millisecond only the first is told, mostly under another name, so the look comes shortly after the last.
+          if (eventType === 'rename') {
+            clearTimeout(keysLook);
+            keysLook = setTimeout(() => { if (!live.daemonStopped) secrets.noticeOthers(); }, 50);
+            unrefTimer(keysLook);
+          }
           const name = typeof filename === 'string' ? filename : '';
           if (!name || name === 'calibration.json' || name === 'gate-calibration.json') {
             void reloadCalibrationIfDiskChanged().catch(() => {});
@@ -862,9 +873,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     cleanupRefs.codeIndexStores = codeIndexStores;
     const codeIndexSchedulers = new Map<string, CodeIndexReindexScheduler>();
     cleanupRefs.codeIndexSchedulers = codeIndexSchedulers;
-    const mcpClients = new Map<string, McpClientEntry>();
+    const mcpServersChanged = (): void => registry.listChanged('mcpServers');
+    const mcpClients = new TellingMap<string, McpClientEntry>(mcpServersChanged);
     cleanupRefs.mcpClients = mcpClients;
-    const mcpServerStates = new Map<string, McpServerConnectionState>();
+    const mcpServerStates = new TellingMap<string, McpServerConnectionState>(mcpServersChanged, isDeepStrictEqual);
     const mcpServerLocks = new Map<string, Promise<void>>();
     const mcpPinStore = new McpToolPinStore(join(dataDir, 'mcp-tool-pins.json'));
 
@@ -1093,7 +1105,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       readonly driverId?: string | undefined;
       readonly model?: string | undefined;
       readonly source?: string | undefined;
-    }): Promise<(sessionId: string) => void> => {
+    }, stop?: AbortSignal): Promise<(sessionId: string) => void> => {
+      const signal = stop ? AbortSignal.any([daemonShutdownAbort.signal, stop]) : daemonShutdownAbort.signal;
       let warnings: readonly string[] = [];
       const effectiveCwd = input.cwd ?? sink.listProjects().find((pr) => pr.id === input.projectId)?.path;
       const target = input.driverId ?? input.source ?? 'session';
@@ -1109,8 +1122,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
             ...(input.source !== undefined ? { source: input.source } : {}),
           },
           eventPath: 'pre:session:create',
-          signal: daemonShutdownAbort.signal,
+          signal,
         });
+        stop?.throwIfAborted();
         if (!preSessionRes.allowed) throw refusedByHook(preSessionRes);
         ({ warnings } = preSessionRes);
       }
@@ -1122,7 +1136,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         ...(input.driverId !== undefined ? { driverId: input.driverId } : {}),
         ...(input.model !== undefined ? { model: input.model } : {}),
         ...(input.source !== undefined ? { source: input.source } : {}),
-      }, daemonShutdownAbort.signal);
+      }, signal);
+      stop?.throwIfAborted();
       if (!pluginPreSession.allowed) throw refusedByPlugin(pluginPreSession);
       return (sessionId) => {
         for (const [i, text] of warnings.entries()) engine.addRuleNote(sessionId, { id: `pre-session_${i}`, text });
@@ -1521,6 +1536,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const github = new GitHubForgeService({
       secretResolver: (k) => secrets.resolveRef(k),
       savedKeys: { get: (k) => secrets.resolveRef(k, {}), isSaved: (k) => secrets.has(k), savedFor: (k) => serverOfToken(secrets, k) },
+      forgeAddresses: () => forgeAddresses(secrets),
       requireOsContainment: () => policy.requiresOsContainment(),
     });
 
@@ -1726,6 +1742,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       pendingMcpOAuthFlows,
       mcpClients,
       mcpServerStates,
+      mcpServersChanged,
       mcpServerLocks,
       mcpPinStore,
       phoneCommandStore,

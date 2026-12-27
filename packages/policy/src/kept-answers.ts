@@ -20,6 +20,7 @@ import {
   hasMalformedRawInputCommands,
   normalizeCandidatePath,
 } from './product-reach.ts';
+import { inputWithPaths } from './tool-input.ts';
 import { canonicalizeWorkspaceRoot, isPlainCommand, matchRulesFromList, placeOfPath, validateAllowPathPrefix } from './remembered-rules.ts';
 
 export interface KeptAnswer {
@@ -120,7 +121,7 @@ function siteOf(req: PolicyRequest, target: unknown): string | undefined {
 }
 
 function filesOf(req: PolicyRequest): { readonly given: ReadonlySet<string>; readonly full: readonly string[] } {
-  const extracted = extractRawInputPaths(req.rawInput);
+  const extracted = extractRawInputPaths(inputWithPaths(req));
   const given = new Set(
     [...(req.targetPaths ?? []), ...extracted.paths, ...extracted.directoryGrantPaths].map((path) => path.trim()).filter(Boolean),
   );

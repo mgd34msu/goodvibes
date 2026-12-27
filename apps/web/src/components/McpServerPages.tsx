@@ -2,13 +2,11 @@
 import { Suspense, useEffect, useState } from 'react';
 import { whyNotDone, whyNotLoaded, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { PageOfServer } from '@goodvibes/contracts';
+import { MCP_LOOK_EVERY_MS } from '@goodvibes/contracts/programs';
 import { lazy } from '../lib/lazy-part.ts';
 import type { PlaceOfPage } from './McpAppFrame.tsx';
 
 const McpAppFrame = lazy(() => import('./McpAppFrame.tsx').then((m) => ({ default: m.McpAppFrame })));
-
-/** A server can end or come back at any time, and nothing says so. */
-const READ_EVERY_MS = 5_000;
 
 interface NamedPage extends PlaceOfPage {
   readonly title: string;
@@ -16,9 +14,11 @@ interface NamedPage extends PlaceOfPage {
 
 const keyOf = ({ server, uri }: PlaceOfPage): string => `${server} ${uri}`;
 
-export function McpServerPages({ client, isConnected, sessionId, httpBaseUrl }: {
+export function McpServerPages({ client, isConnected, changes, sessionId, httpBaseUrl }: {
   readonly client: GoodVibesClient;
   readonly isConnected: boolean;
+  /** Another number whenever a server was added, changed or removed, or stands differently. */
+  readonly changes: number | undefined;
   readonly sessionId: string | undefined;
   readonly httpBaseUrl: string | undefined;
 }) {
@@ -48,12 +48,12 @@ export function McpServerPages({ client, isConnected, sessionId, httpBaseUrl }: 
       });
     };
     read();
-    const timer = setInterval(read, READ_EVERY_MS);
+    const timer = setInterval(read, MCP_LOOK_EVERY_MS);
     return () => {
       isGone = true;
       clearInterval(timer);
     };
-  }, [client, isConnected]);
+  }, [client, isConnected, changes]);
 
   return (
     <div className="gv-card gv-dest-stack" style={{ gap: 8 }}>
@@ -64,12 +64,13 @@ export function McpServerPages({ client, isConnected, sessionId, httpBaseUrl }: 
           : (
             <select
               className="gv-select"
+              data-opens-panel
               aria-label="Page to open"
               value={open ? keyOf(open) : ''}
               onChange={(event) => setOpen(pages.find((page) => keyOf(page) === event.target.value))}
             >
               <option value="">Choose a page…</option>
-              {open && !pages.some((page) => keyOf(page) === keyOf(open)) && <option value={keyOf(open)}>{open.uri} ({open.server}, not connected)</option>}
+              {open && !pages.some((page) => keyOf(page) === keyOf(open)) && <option value={keyOf(open)}>{open.title ?? open.uri} ({open.server}, not connected)</option>}
               {pages.map((page) => <option key={keyOf(page)} value={keyOf(page)}>{page.title} ({page.server})</option>)}
             </select>
           )}

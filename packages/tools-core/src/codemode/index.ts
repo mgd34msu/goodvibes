@@ -5,10 +5,12 @@ import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy'
 import { fromScriptValue, toScriptValue } from '@goodvibes/redaction';
 import { endThread, startThread } from '@goodvibes/sandbox';
 import { codemodeClassifyBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
+import { ChatMemoryHere, type ChatMemory } from '../chat-memory.ts';
 import { toolFailureText } from '../exec-format.ts';
 import type { CoreToolDefinition, ToolExecutionContext, ToolRegistry } from '../index.ts';
 import { getToolJsonSchema } from '../index.ts';
 import { assertNoPluginImportMacros } from '../plugins/sandbox-worker.ts';
+import { ScriptCalls, type ScriptCall } from '../script-calls.ts';
 import { ScriptClock } from '../script-clock.ts';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { keepScriptFiles } from '../tool-files.ts';
@@ -29,19 +31,17 @@ import {
 } from './replay-journal.ts';
 import {
   CODEMODE_INTERRUPT_ABORTED,
+  CODEMODE_INTERRUPT_BYTES,
   CODEMODE_INTERRUPT_RUNNING,
   CODEMODE_INTERRUPT_TIMEOUT,
   CODEMODE_JOBS_PER_POLL,
-  CODEMODE_MAX_CONCURRENT_TOOL_CALLS,
-  CODEMODE_MAX_STORE_KEYS,
-  CODEMODE_MAX_STORE_TOTAL_BYTES,
-  CODEMODE_MAX_TOTAL_TOOL_CALLS,
   executeCodemodeInQuickJS,
   type CodemodeDeterministicOptions,
   type CodemodeExecutionResult,
   type CodemodeToolCaller,
   type CodemodeToolDescriptor,
 } from './sandbox-worker.ts';
+import { StoredValues } from './stored-values.ts';
 
 export {
   canonicalJsonStringify,
@@ -75,6 +75,8 @@ export interface CodemodeSettings {
 const DEFAULT_CODEMODE_TIMEOUT_MS = 120_000;
 const DEFAULT_CODEMODE_MAX_MEMORY_MB = 256;
 const DEFAULT_CODEMODE_MAX_OUTPUT_TOKENS = 8_000;
+/** A script is ended in its own thread when its time is up. When the thread hasn't done that after so much longer, it is stuck. */
+const STUCK_AFTER_MS = 250;
 const MAX_CODEMODE_SCRIPT_BYTES = 256 * 1024;
 const MAX_CLASSIFY_PROMPT_CHARS = 16_384;
 const MAX_CLASSIFY_LABEL_CHARS = 256;
@@ -209,7 +211,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
       : undefined;
 
   if (!workerSpecifier) {
-    const interruptBuf = new SharedArrayBuffer(8);
+    const interruptBuf = new SharedArrayBuffer(CODEMODE_INTERRUPT_BYTES);
     const interruptView = new Int32Array(interruptBuf);
     Atomics.store(interruptView, 0, CODEMODE_INTERRUPT_RUNNING);
     const onAbort = (): void => {
@@ -226,6 +228,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         interruptBuf,
         ...(options.deterministic ? { deterministic: options.deterministic } : {}),
         callTool: effectiveCallTool,
+        onWaiting: replayController?.scriptWaits,
         onPrinted: (text) => void options.onPrinted?.(text),
       });
       return await finalizeWithJournal(raw);
@@ -234,7 +237,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
     }
   }
 
-  const interruptBuf = new SharedArrayBuffer(8);
+  const interruptBuf = new SharedArrayBuffer(CODEMODE_INTERRUPT_BYTES);
   const interruptView = new Int32Array(interruptBuf);
   Atomics.store(interruptView, 0, CODEMODE_INTERRUPT_RUNNING);
 
@@ -264,8 +267,10 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
       if (graceTimer !== undefined) clearTimeout(graceTimer);
       graceTimer = setTimeout(() => {
         graceTimer = undefined;
+        // Nobody can say any more whether it has stored something.
         finish({
           ...FAILED,
+          hasStoreLost: true,
           error: message,
           ...(timedOut ? { timedOut: true } : {}),
           ...(aborted ? { aborted: true } : {}),
@@ -291,19 +296,17 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
       finish({ ...FAILED, error: 'codemode worker message deserialization error' });
     };
 
-    let inFlightToolCalls = 0;
-    let totalWorkerToolCalls = 0;
-
     worker.onmessage = (ev: MessageEvent) => {
       const msg = fromScriptValue(ev.data) as
         | { type: 'begun' }
         | { type: 'printed'; text: string }
+        | { type: 'waiting'; answersTaken: number }
         | { type: 'done'; result: CodemodeExecutionResult }
-        | { type: 'tool-call'; callId: number; name: string; args: Record<string, unknown> };
+        | { type: 'tool-call'; callId: number; name: string; args: Record<string, unknown>; leftMs: number; size: number };
 
       if (msg.type === 'begun') {
         if (settled) return;
-        hardLimit = new ScriptClock(timeoutMs + 250, () => {
+        hardLimit = new ScriptClock(timeoutMs + STUCK_AFTER_MS, () => {
           forceStop(CODEMODE_INTERRUPT_TIMEOUT, `codemode execution timed out after ${timeoutMs}ms`, true, false);
         });
         return;
@@ -320,31 +323,15 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         finish(msg.result);
         return;
       }
+      if (msg.type === 'waiting') {
+        replayController?.scriptWaits(msg.answersTaken);
+        return;
+      }
       if (msg.type === 'tool-call') {
         if (settled) return;
-        if (inFlightToolCalls >= CODEMODE_MAX_CONCURRENT_TOOL_CALLS) {
-          worker.postMessage({
-            type: 'tool-result',
-            callId: msg.callId,
-            ok: false,
-            error: `codemode concurrent tool call limit (${CODEMODE_MAX_CONCURRENT_TOOL_CALLS}) exceeded.`,
-          });
-          return;
-        }
-        if (totalWorkerToolCalls >= CODEMODE_MAX_TOTAL_TOOL_CALLS) {
-          worker.postMessage({
-            type: 'tool-result',
-            callId: msg.callId,
-            ok: false,
-            error: `codemode total tool call limit (${CODEMODE_MAX_TOTAL_TOOL_CALLS}) exceeded.`,
-          });
-          return;
-        }
-        inFlightToolCalls += 1;
-        totalWorkerToolCalls += 1;
-        hardLimit?.callStarted(msg.name);
-        void Promise.resolve()
-          .then(() => effectiveCallTool(msg.name, msg.args))
+        hardLimit?.callStarted(msg.leftMs + STUCK_AFTER_MS);
+        // At once: its number in the journal is its place in the order in which the script makes its calls.
+        void (async () => effectiveCallTool(msg.name, msg.args))()
           .then(
             (value) => {
               if (settled) return;
@@ -379,8 +366,9 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
             },
           )
           .finally(() => {
-            inFlightToolCalls = Math.max(0, inFlightToolCalls - 1);
-            hardLimit?.callEnded(msg.name);
+            Atomics.sub(interruptView, 2, msg.size);
+            Atomics.notify(interruptView, 2);
+            hardLimit?.callEnded();
           });
       }
     };
@@ -394,6 +382,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         timeoutMs,
         maxMemoryMb,
         interruptBuf,
+        isReplay: replayController?.isReplay === true,
         ...(options.deterministic ? { deterministic: options.deterministic } : {}),
       });
     } catch (postErr) {
@@ -407,7 +396,9 @@ export interface CodemodeHostOptions {
   readonly registry: ToolRegistry;
   readonly settings?: CodemodeSettings | undefined;
   readonly journal?: CodemodeJournalPort | undefined;
-  readonly invokeTool?: ((name: string, args: Record<string, unknown>, ctx: ToolExecutionContext) => Promise<unknown>) | undefined;
+  /** Has what the scripts store. */
+  readonly memory?: ChatMemory | undefined;
+  readonly invokeTool?: ((name: string, args: Record<string, unknown>, ctx: ToolExecutionContext, call: ScriptCall) => Promise<unknown>) | undefined;
   readonly generateImages?: ((
     input: { readonly prompt: string; readonly providerId?: string | undefined; readonly modelId?: string | undefined; readonly size?: string | undefined; readonly aspectRatio?: string | undefined },
     signal?: AbortSignal,
@@ -417,10 +408,8 @@ export interface CodemodeHostOptions {
 /**
  * Create `codemode`, `codemode_classify`, and `codemode_generate_images` core tools.
  */
-const MAX_CODEMODE_SESSIONS = 128;
-
 export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefinition[] {
-  const sessionStores = new Map<string, Record<string, unknown>>();
+  const storedValues = new StoredValues(host.memory ?? new ChatMemoryHere());
   const maxTimeoutMs = host.settings?.timeoutMs ?? DEFAULT_CODEMODE_TIMEOUT_MS;
   const maxMemoryMb = host.settings?.maxMemoryMb ?? DEFAULT_CODEMODE_MAX_MEMORY_MB;
   const maxOutputTokensDefault = host.settings?.maxOutputTokens ?? DEFAULT_CODEMODE_MAX_OUTPUT_TOKENS;
@@ -539,10 +528,10 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
   }> = {
     name: 'codemode',
     riskClass: 'exec',
-    description: 'Execute TypeScript/JavaScript orchestration code inside an isolated QuickJS-WASM sandbox with access to workspace tools, BM25 searchTools, and branch-scoped KV store.',
+    description: 'Execute TypeScript/JavaScript orchestration code inside an isolated QuickJS-WASM sandbox with access to workspace tools, BM25 searchTools, and branch-scoped KV store. Tools called at once (Promise.all) run side by side.',
     inputSchema: z.object({
       code: z.string().min(1).describe('TypeScript/JavaScript body executed inside async QuickJS sandbox (no imports/exports). Whole numbers above 2^53 from tools are BigInts; pass them the same way (123n)'),
-      timeout_ms: z.number().int().positive().optional().describe('Execution timeout in ms, not counting the time calls to MCP servers take (clamped to [1000, settings.timeoutMs])'),
+      timeout_ms: z.number().int().positive().optional().describe('Execution timeout in ms, not counting the time while a tool it called works or waits for approval (clamped to [1000, settings.timeoutMs])'),
       max_output_tokens: z.number().int().positive().optional().describe('Output token budget (clamped to [500, settings.maxOutputTokens])'),
       replay_run_id: z.string().optional().describe('Only to replay an earlier run: its run ID (cm_...). Omit for a new run.'),
     }),
@@ -570,20 +559,6 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
           ...(t.exposure ? { exposure: t.exposure } : {}),
         }));
 
-      let sessionStore = sessionStores.get(ctx.sessionId);
-      if (sessionStore) {
-        // Refresh LRU order
-        sessionStores.delete(ctx.sessionId);
-      } else {
-        sessionStore = Object.create(null) as Record<string, unknown>;
-      }
-      sessionStores.set(ctx.sessionId, sessionStore);
-      while (sessionStores.size > MAX_CODEMODE_SESSIONS) {
-        const oldestKey = sessionStores.keys().next().value;
-        if (oldestKey === undefined) break;
-        sessionStores.delete(oldestKey);
-      }
-
       const localAbort = new AbortController();
       const onParentAbort = (): void => {
         localAbort.abort(ctx.signal.reason ?? new Error('codemode execution aborted'));
@@ -594,27 +569,22 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         ctx.signal.addEventListener('abort', onParentAbort, { once: true });
       }
       const brought = keepScriptFiles(ctx);
-      const subCtx: ToolExecutionContext = { ...ctx, signal: localAbort.signal, passFiles: brought.passFiles, confirmedByUser: undefined };
+      const calls = new ScriptCalls(ctx.workspaceRoot, localAbort.signal);
 
-      const callTool: CodemodeToolCaller = async (name, args) => {
-        if (localAbort.signal.aborted) {
-          throw new Error('codemode execution aborted');
-        }
-        if (name === 'codemode') throw new Error('Recursive codemode invocation is forbidden.');
-        if (host.invokeTool) {
-          return host.invokeTool(name, args, subCtx);
-        }
-        const tool = host.registry.get(name, ctx.sessionId);
-        if (!tool) throw new Error(`Unknown tool "${name}"`);
-        const res = await tool.execute(readToolInput(tool.inputSchema, args), subCtx);
-        if (!res.ok) throw new Error(toolFailureText(name, res));
-        return res.output;
+      const callTool: CodemodeToolCaller = (name, args) => {
+        const subCtx: ToolExecutionContext = { ...ctx, signal: localAbort.signal, passFiles: brought.nextCall(), confirmedByUser: undefined };
+        return calls.run(async (call) => {
+          if (name === 'codemode') throw new Error('Recursive codemode invocation is forbidden.');
+          if (host.invokeTool) return host.invokeTool(name, args, subCtx, call);
+          const tool = host.registry.get(name, ctx.sessionId);
+          if (!tool) throw new Error(`Unknown tool "${name}"`);
+          const input = readToolInput(tool.inputSchema, args);
+          await call.begin(tool, tool.describeActivity(input, ctx).targetPaths);
+          const res = await tool.execute(input, subCtx);
+          if (!res.ok) throw new Error(toolFailureText(name, res));
+          return res.output;
+        });
       };
-
-      const initialStoreSnapshot: Record<string, unknown> = Object.assign(
-        Object.create(null) as Record<string, unknown>,
-        sessionStore,
-      );
 
       const all = host.registry.longAnswer(maxChars, ctx.sessionId);
       const shownOutput = async (): Promise<string> => (await all.finish()).replace(/\n$/, '');
@@ -623,7 +593,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         result = await runCodemodeSandbox({
           code: input.code,
           toolDescriptors: descriptors,
-          initialStore: initialStoreSnapshot,
+          initialStore: storedValues.of(ctx.sessionId),
           timeoutMs: effectiveTimeout,
           maxMemoryMb,
           signal: localAbort.signal,
@@ -649,26 +619,13 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
 
       const notes = (result.missingOutput ?? []).map((what) => `[Not all of the output is here: ${what}.]`);
       if (result.ok) {
-        let totalStoreBytes = 0;
-        for (const existingVal of Object.values(sessionStore)) {
-          totalStoreBytes += Buffer.byteLength(JSON.stringify(existingVal) ?? 'null', 'utf8');
+        try {
+          for (const key of storedValues.add(ctx.sessionId, result.storeUpdates)) notes.push(`[store("${key}") was not kept: the store is full.]`);
+        } catch (err) {
+          notes.push(`[What this script stored was not kept: ${err instanceof Error ? err.message : String(err)}]`);
         }
-        for (const [k, v] of Object.entries(result.storeUpdates)) {
-          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-          const isNew = !(k in sessionStore);
-          const nextBytes = Buffer.byteLength(JSON.stringify(v) ?? 'null', 'utf8');
-          const prevBytes = !isNew ? Buffer.byteLength(JSON.stringify(sessionStore[k]) ?? 'null', 'utf8') : 0;
-          // Another script of the session may have filled the store in the meantime.
-          if (
-            (isNew && Object.keys(sessionStore).length >= CODEMODE_MAX_STORE_KEYS)
-            || totalStoreBytes - prevBytes + nextBytes > CODEMODE_MAX_STORE_TOTAL_BYTES
-          ) {
-            notes.push(`[store("${k}") was not kept: the store is full.]`);
-            continue;
-          }
-          sessionStore[k] = v;
-          totalStoreBytes = totalStoreBytes - prevBytes + nextBytes;
-        }
+      } else if (result.hasStoreLost || Object.keys(result.storeUpdates).length > 0) {
+        notes.push('[What this script stored was not kept, because it failed or was stopped.]');
       }
 
       if (result.returnValue !== undefined) {
@@ -676,10 +633,11 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         void all.add(all.isEmpty ? returned : `\n${returned}`);
       }
       const output = [await shownOutput(), ...notes].filter(Boolean).join('\n\n');
-      const images = [...result.images, ...brought.images];
+      const { files, images: imagesOfCalls } = brought.kept();
+      const images = [...result.images, ...imagesOfCalls];
       const given = {
         ...(images.length > 0 ? { images } : {}),
-        ...(brought.files.length > 0 ? { files: brought.files } : {}),
+        ...(files.length > 0 ? { files } : {}),
       };
 
       if (!result.ok) {

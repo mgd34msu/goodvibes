@@ -1,4 +1,5 @@
 import { firstChars } from '@goodvibes/contracts';
+import { doneOrAborted } from '@goodvibes/driver-core';
 import { isBundlePrivilegeDowngraded } from './bundle-activation.ts';
 import {
   createBundleCapabilityGuard,
@@ -38,7 +39,9 @@ import {
   notTrusted,
   OLDER_SAVES,
   REFUSED_BY_POLICY,
+  SAVES_FIRST,
   SAVING,
+  STOPPED_STARTING,
   UNLOADED,
   WAITS_FOR_ANSWER,
 } from './not-running.ts';
@@ -378,13 +381,19 @@ function findChannelOwner(
 
 /**
  * Both get `kind:id`. Of the installed ones, only those are loaded for which `isMeant`. A new version that did not start is
- * tried again only when it `isAskedFor`, as the one before has to end for that. Settles when the next ones can be loaded.
+ * tried again only when it `isAskedFor`, as the one before has to end for that. What was unloaded and is in `again` is
+ * loaded too, and is taken out of it then. Settles when the next ones can be loaded.
  * What it gives are those asked for that still go on beside them then: each settles when it is up, has failed or asks the user something.
+ * With `stop` those that aren't up stay stopped, or their older version runs on, and the ones after them stay as they are.
  */
 export async function performPluginReload(
   ctx: PluginHostLifecycleContext,
-  isMeant: (key: string) => boolean = () => true,
-  isAskedFor: (key: string) => boolean = () => true,
+  { isMeant, isAskedFor, again, stop }: {
+    readonly isMeant: (key: string) => boolean;
+    readonly isAskedFor: (key: string) => boolean;
+    readonly again: Set<string>;
+    readonly stop: AbortSignal | undefined;
+  },
 ): Promise<readonly Promise<void>[]> {
   if (ctx.isDisposed()) {
     throw new Error('PluginRuntimeHost has been disposed.');
@@ -496,8 +505,10 @@ export async function performPluginReload(
   };
 
   for (const receipt of oneAfterTheOther()) {
-    if (ctx.isDisposed()) break;
-    if (!isMeant(`plugin:${receipt.id}`)) continue;
+    if (ctx.isDisposed() || stop?.aborted) break;
+    const key = `plugin:${receipt.id}`;
+    if (!isMeant(key)) continue;
+    if (again.delete(key)) ctx.unwanted.delete(key);
     if (isStopped(receipt)) continue;
 
     if (!isBundleAllowedByPolicy(receipt.id, 'plugin', ctx.allowedPluginsSet)) {
@@ -651,6 +662,7 @@ export async function performPluginReload(
       if (ctx.isDisposed()) break;
     }
     // While the one before it ended, a stop found nothing to end.
+    if (stop?.aborted) break;
     if (isStopped(receipt)) continue;
     // One that was stopped just now, or while it was being replaced, can still be saving.
     const stillSaving = [...ctx.saving].flatMap(([one, saved]) => (one.id === manifest.id ? [saved] : []));
@@ -682,6 +694,8 @@ export async function performPluginReload(
     const asks = Promise.withResolvers<void>();
     const letsOthersGo = Promise.withResolvers<void>();
     const end = new AbortController();
+    /** Ends only this version, and the one before it runs again. */
+    const endThis = stop ? AbortSignal.any([end.signal, stop]) : end.signal;
     /** From here on, the others are loaded beside it. */
     const goOnBeside = (): void => {
       if (ctx.beside.has(manifest.id)) return;
@@ -698,14 +712,16 @@ export async function performPluginReload(
     const startOrGoBack = async (): Promise<void> => {
       if (stillSaving.length > 0) {
         setStarting(ctx, manifest, effectiveTier, OLDER_SAVES);
-        const ended = new Promise<void>((resolve) => { end.signal.addEventListener('abort', () => resolve(), { once: true }); });
-        await Promise.race([Promise.all(stillSaving), ended]);
-        if (ctx.isDisposed() || end.signal.aborted) return;
+        await doneOrAborted(Promise.all(stillSaving), endThis);
+        if (ctx.isDisposed() || endThis.aborted) return;
       }
-      const why = await startPlugin(start, { snapshot }, { end: end.signal, onQuestion, makeWay });
+      const why = await startPlugin(start, { snapshot }, { end: endThis, onQuestion, makeWay })
+        ?? (stop?.aborted && ctx.activePlugins.get(manifest.id)?.start !== start ? STOPPED_STARTING : undefined);
       if (why === undefined || ctx.isDisposed() || end.signal.aborted) return;
       let reason = why;
       if (older && hasMadeWay) {
+        // A new version that was stopped didn't wait for this.
+        await doneOrAborted(Promise.resolve(ctx.saving.get(older)), end.signal);
         const { script, css, leftOut } = older.instance;
         const whyNotOlder = await startPlugin(older.start, { bundle: { script, css, leftOut } }, { end: end.signal, onQuestion });
         if (ctx.isDisposed() || end.signal.aborted) return;
@@ -730,9 +746,23 @@ export async function performPluginReload(
         }),
       );
     };
+    /** What is left of it, like an older version that comes back, goes on beside what else is loaded then. */
+    const onStop = (): void => {
+      if (end.signal.aborted) return;
+      goOnBeside();
+      if (older && hasMadeWay) {
+        setStarting(ctx, older.start.manifest, older.trustTier, ctx.saving.has(older) ? SAVES_FIRST : undefined);
+      } else if (!older) {
+        ctx.unwanted.add(key);
+        isStopped(receipt);
+        try { ctx.callbacks.onPluginUnloaded?.(manifest.id); } catch { /* best-effort */ }
+      }
+    };
     // Nothing waits from here until it can be ended.
     ctx.beingLoaded.set(manifest.id, end);
+    stop?.addEventListener('abort', onStop, { once: true });
     const started = startOrGoBack().finally(() => {
+      stop?.removeEventListener('abort', onStop);
       ctx.beingLoaded.delete(manifest.id);
       if (!ctx.beside.delete(manifest.id)) return;
       ctx.replacing.delete(manifest.id);
@@ -744,9 +774,10 @@ export async function performPluginReload(
   }
 
   // 4. Reload non-plugin bundles (skill, hook-pack, policy-pack)
-  if (ctx.isDisposed()) {
+  if (ctx.isDisposed() || stop?.aborted) {
     return goingOn;
   }
+  for (const key of again) if (isMeant(key)) ctx.unwanted.delete(key);
   await ctx.bundleLoader.reload(isMeant);
 
   return goingOn;

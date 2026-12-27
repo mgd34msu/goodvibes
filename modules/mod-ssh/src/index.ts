@@ -380,7 +380,7 @@ export class SshService {
 
   /** The hosts with the keys that nobody has trusted. That can also have been done in a terminal since they were shown. */
   async hostsWithKeys(): Promise<SshHostProfile[]> {
-    await Promise.all(this.listHosts().map(async ({ label, host, port, hostKey }) => {
+    await Promise.all(this.listHosts().map(async ({ label, port, hostKey }) => {
       if (!hostKey) return;
       const now = await this.keys.compareAgain({ host: label, knownAs: hostKey.name, port }, hostKey.key);
       // One that was trusted, forgotten or shown meanwhile is newer
@@ -461,7 +461,8 @@ export class SshService {
     if (this.isDefaultRunner || this.options?.dnsLookupFn) {
       addresses = await addressesOf(host, this.options?.dnsLookupFn, stop);
     }
-    const hostKeyAlias = await this.keys.nameFor(host, r.port);
+    const hostKeyAlias = await this.keys.nameFor(host, r.port, stop);
+    stop?.throwIfAborted();
     this.assertNotDisposed();
 
     const options: string[] = [

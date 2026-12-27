@@ -10,7 +10,7 @@ import {
   type YesNoReading,
   withCallLimit,
 } from '@goodvibes/judgment';
-import { isLongNumber, longNumbersAsText, parseJsonExactly, redactLocalText, redactValue } from '@goodvibes/redaction';
+import { isLongNumber, longNumbersAsText, parseJsonExactly, redactForModel, redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
   autonomousDispositionBattery,
   boundaryBattery,
@@ -21,7 +21,7 @@ import {
 } from './batteries/gate.ts';
 import { linkHostBattery } from './batteries/security.ts';
 import type { PolicyRequest } from './index.ts';
-import { extractCommandCandidatesFromRawInput } from './product-reach.ts';
+import { decodeStrictBase64Command, extractCommandCandidatesFromRawInput } from './product-reach-paths.ts';
 
 /**
  * Asks the decision model everything about an action in one request.
@@ -399,10 +399,33 @@ const MASKED_FIELD = '[hidden]';
 /** An input nested deeper than this isn't checked. It is less than what `redactValue` goes through. */
 const MAX_INPUT_DEPTH = 500;
 
-/** The input with the values of its key, password and card fields masked, also inside JSON kept as text. */
-function maskSensitiveFields(value: unknown, depth = 0): unknown {
+/** `["-H", "Authorization:", "Bearer …"]`: the value comes in what follows. */
+const HEADER_WITHOUT_VALUE = /\b(?:(?:proxy-)?authorization|(?:set-)?cookie)\s*:\s*$/i;
+const PRIVATE_KEY_BEGINS = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY/;
+const PRIVATE_KEY_ENDS = '-----END ';
+
+/** How far a list has been read, with all lists in it. */
+interface ListReading {
+  /** A private key comes line by line, and its end hasn't come yet. */
+  isInPrivateKey: boolean;
+}
+
+/** Goes on to the next text of a list and says whether it is a line of a private key that began in one before it. */
+function isKeyLine(text: string, list: ListReading): boolean {
+  const wasInKey = list.isInPrivateKey;
+  const end = text.lastIndexOf(PRIVATE_KEY_ENDS);
+  list.isInPrivateKey = PRIVATE_KEY_BEGINS.test(end === -1 ? text : text.slice(end)) || (wasInKey && end === -1);
+  return wasInKey;
+}
+
+/**
+ * The input with the values of its key, password and card fields masked, also inside JSON kept as text, every number that
+ * is a secret, and every line of a private key in a list.
+ */
+function maskSensitiveFields(value: unknown, secretValues: readonly string[], depth = 0, list?: ListReading): unknown {
   if (depth > MAX_INPUT_DEPTH) throw new RangeError('Nested too deeply');
   if (typeof value === 'string') {
+    if (list && isKeyLine(value, list)) return MASKED_FIELD;
     const trimmed = value.trim();
     if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return value;
     let parsed: unknown;
@@ -411,30 +434,77 @@ function maskSensitiveFields(value: unknown, depth = 0): unknown {
     } catch {
       return value;
     }
-    const masked = JSON.stringify(maskSensitiveFields(parsed, depth + 1));
+    const masked = JSON.stringify(maskSensitiveFields(parsed, secretValues, depth + 1));
     return masked === JSON.stringify(parsed) ? value : masked;
   }
-  if (value === null || typeof value !== 'object' || isLongNumber(value)) return value;
-  if (Array.isArray(value)) return value.map((entry) => maskSensitiveFields(entry, depth + 1));
+  if (typeof value === 'number' || isLongNumber(value)) {
+    const digits = JSON.stringify(value);
+    return redactLocalText(digits, secretValues) === digits ? value : MASKED_FIELD;
+  }
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    const reading = list ?? { isInPrivateKey: false };
+    let isBehindHeader = false;
+    return value.map((entry: unknown) => {
+      if (isBehindHeader) {
+        const header = `Authorization: ${typeof entry === 'string' ? entry : JSON.stringify(entry)}`;
+        if (redactLocalText(header, secretValues) !== header) return MASKED_FIELD;
+      }
+      isBehindHeader ||= typeof entry === 'string' && HEADER_WITHOUT_VALUE.test(entry);
+      return maskSensitiveFields(entry, secretValues, depth + 1, reading);
+    });
+  }
   const entries = Object.entries(value);
   const namesSecret = entries.some(([key, entry]) =>
     SIBLING_KEY_FIELD_TOKENS.has(normalizeKeyToken(key)) && typeof entry === 'string' && SENSITIVE_SIBLING_KEY_RE.test(entry));
   return Object.fromEntries(entries.map(([key, entry]) => {
     const name = normalizeKeyToken(key);
     const hide = SENSITIVE_STRUCTURED_KEY_TOKENS.has(name) || (namesSecret && SIBLING_VALUE_FIELD_TOKENS.has(name));
-    return [key, hide && hasNonEmptySensitiveValue(entry) ? MASKED_FIELD : maskSensitiveFields(entry, depth + 1)];
+    return [key, hide && hasNonEmptySensitiveValue(entry) ? MASKED_FIELD : maskSensitiveFields(entry, secretValues, depth + 1, list)];
   }));
 }
 
+/** `$$$ARGS` or `$$$`: in an edit by syntax it stands for all that is there. Anywhere else it may be a password. */
+const STANDS_FOR_ALL = /\$\$\$(?=[A-Z_]|[^\w$]|$)/g;
+/** With this in its place it is read as the name of a variable, as `$ARG` is. */
+const AS_VARIABLE = '$GV_ALL_';
+
+/** A command that is given encoded. The model could read it, and it gets the command itself as well. */
+const ENCODED_COMMAND = /"cmd_base64":"([^"\\]+)"/g;
+
+function maskEncodedCommands(inputJson: string, secretValues: readonly string[]): string {
+  return inputJson.replace(ENCODED_COMMAND, (field, encoded: string) => {
+    const command = decodeStrictBase64Command(encoded);
+    if (command === null) return field;
+    const masked = redactForModel(command, secretValues, true);
+    return masked === command ? field : `"cmd_base64":"${Buffer.from(masked).toString('base64')}"`;
+  });
+}
+
+interface InputForModel {
+  /** Whether a person is asked instead of the model at Medium. A password that only its option shows as one is no reason for that. */
+  readonly holdsSecret: () => boolean;
+  /** The input with every password, key and card number masked, also those behind an option or in a list. */
+  readonly text: () => string;
+}
+
 /**
- * An input as the decision model may see it, with every password, key and card number masked. Undefined when it is nested
- * too deeply to be checked for them.
+ * An input as the decision model may see it. Undefined when it is nested too deeply to be checked for passwords. Each text
+ * in it is looked through by itself, so that a header in one hides nothing of the next. `isBySyntax`: it is an edit by
+ * syntax.
  */
-export function inputForModel(inputJson: string, secretValues: readonly string[]): { readonly text: string; readonly holdsSecret: boolean } | undefined {
+export function inputForModel(inputJson: string, secretValues: readonly string[], isBySyntax = false): InputForModel | undefined {
   try {
-    const masked = maskSensitiveFields(redactValue(parseJsonExactly(inputJson), 'local', { secretValues }));
-    const text = redactLocalText(JSON.stringify(masked), secretValues);
-    return { text, holdsSecret: text !== inputJson };
+    const input = parseJsonExactly(isBySyntax ? inputJson.replace(STANDS_FOR_ALL, () => AS_VARIABLE) : inputJson);
+    const fields = maskSensitiveFields(input, secretValues);
+    const masked = (tier: 'local' | 'model'): string => {
+      const text = JSON.stringify(redactValue(fields, tier, { secretValues }));
+      return isBySyntax ? text.replaceAll(AS_VARIABLE, () => '$$$') : text;
+    };
+    return {
+      holdsSecret: () => masked('local') !== inputJson,
+      text: () => maskEncodedCommands(masked('model'), secretValues),
+    };
   } catch (err) {
     if (err instanceof RangeError) return undefined;
     throw err;
@@ -507,47 +577,33 @@ export async function readGateAction(
 ): Promise<GateReadingSummary> {
   const secretValues = options.secretValuesProvider?.() ?? [];
   const decidesAlone = modelDecidesAlone(req);
-  const safeSummary = redactLocalText(req.summary, secretValues);
-  const safeCommand = req.command ? redactLocalText(req.command, secretValues) : undefined;
-  const safeTargetPaths = req.targetPaths?.map((p) => redactLocalText(p, secretValues));
   const rawCommands = extractCommandCandidatesFromRawInput(req.rawInput, req.command);
-  const safeRawCommands = rawCommands.map((c) => redactLocalText(c, secretValues));
   const serialized = req.rawInput === undefined ? undefined : safeJsonStringify(req.rawInput);
-  const isOnlyAddress = (): boolean => {
-    const secrets = options.secretsBesidesServers?.();
-    return secrets !== undefined
-      && [req.summary, req.command ?? '', ...(req.targetPaths ?? []), ...rawCommands].every((text) => redactLocalText(text, secrets) === text)
-      && (!serialized?.ok || inputForModel(serialized.text, secrets)?.holdsSecret === false);
-  };
-  let safeRawInputJson: string | undefined;
-  if (serialized) {
-    const input = serialized.ok ? inputForModel(serialized.text, secretValues) : undefined;
-    // Nobody is asked instead of the model at High, so there it gets what is masked, or is told why it gets nothing.
-    if (!decidesAlone) {
-      if (!input) {
-        return {
-          verdict: 'ask',
-          reason: serialized.ok
-            ? "What this was given is nested too deeply to be checked for passwords and keys, so the decision model wasn't asked."
-            : "What this was given can't be read, so the decision model wasn't asked.",
-          battery: boundaryBattery.name,
-          stakes: 'high',
-          notAsked: true,
-        };
-      }
-      if (input.holdsSecret) return withheld(isOnlyAddress());
-    }
-    safeRawInputJson = input?.text ?? (serialized.ok ? '"[nested too deeply to be shown]"' : '"[could not be read]"');
-  }
+  const isBySyntax = req.rawInput?.['mode'] === 'ast_pattern';
+  const input = serialized?.ok ? inputForModel(serialized.text, secretValues, isBySyntax) : undefined;
 
+  // Nobody is asked instead of the model at High, so there it gets what is masked, or is told why it gets nothing.
   if (!decidesAlone) {
-    const hasSensitiveInput =
-      safeSummary !== req.summary
-      || (req.command !== undefined && safeCommand !== req.command)
-      || Boolean(req.targetPaths && safeTargetPaths && req.targetPaths.some((p, i) => p !== safeTargetPaths[i]))
-      || rawCommands.some((c, i) => c !== safeRawCommands[i]);
-    if (hasSensitiveInput) return withheld(isOnlyAddress());
-    if (safeRawInputJson !== undefined && safeRawInputJson.length > MAX_GATE_RAW_INPUT_CHARS) {
+    const texts = [req.summary, req.command ?? '', ...(req.targetPaths ?? []), ...rawCommands];
+    const isWithout = (secrets: readonly string[]): boolean => texts.every((text) => redactLocalText(text, secrets) === text);
+    const isOnlyAddress = (): boolean => {
+      const secrets = options.secretsBesidesServers?.();
+      return secrets !== undefined && isWithout(secrets)
+        && (!serialized?.ok || inputForModel(serialized.text, secrets, isBySyntax)?.holdsSecret() === false);
+    };
+    if (serialized && !input) {
+      return {
+        verdict: 'ask',
+        reason: serialized.ok
+          ? "What this was given is nested too deeply to be checked for passwords and keys, so the decision model wasn't asked."
+          : "What this was given can't be read, so the decision model wasn't asked.",
+        battery: boundaryBattery.name,
+        stakes: 'high',
+        notAsked: true,
+      };
+    }
+    if (input?.holdsSecret() || !isWithout(secretValues)) return withheld(isOnlyAddress());
+    if (serialized?.ok && serialized.text.length > MAX_GATE_RAW_INPUT_CHARS) {
       return {
         verdict: 'ask',
         reason: "This is too long for the decision model, so it wasn't asked.",
@@ -558,6 +614,13 @@ export async function readGateAction(
     }
   }
 
+  const masked = (text: string): string => redactForModel(text, secretValues);
+  const maskedCommand = (command: string): string => redactForModel(command, secretValues, true);
+  const safeSummary = masked(req.summary);
+  const safeCommand = req.command ? maskedCommand(req.command) : undefined;
+  const safeTargetPaths = req.targetPaths?.map(masked);
+  const safeRawCommands = rawCommands.map(maskedCommand);
+  const safeRawInputJson = serialized && (input?.text() ?? (serialized.ok ? '"[nested too deeply to be shown]"' : '"[could not be read]"'));
   const isExec = req.riskClass === 'exec' || Boolean(safeCommand) || safeRawCommands.length > 0;
   const useLinkHost = !isExec && req.ruleConcern === undefined && isReadOnlyLinkFetch(req);
   const rawTimeout = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) ? options.timeoutMs : 30_000;
@@ -566,7 +629,7 @@ export async function readGateAction(
 
   const primaryCommand = safeCommand ?? safeRawCommands[0];
   const extraCommands = safeRawCommands.filter((c) => c !== primaryCommand);
-  const safeRawInputValue = safeRawInputJson !== undefined && safeRawInputJson.length > MAX_GATE_RAW_INPUT_CHARS
+  const safeRawInputValue = decidesAlone && safeRawInputJson !== undefined && safeRawInputJson.length > MAX_GATE_RAW_INPUT_CHARS
     ? clipForModel(safeRawInputJson)
     : toParsedSafeRawInput(safeRawInputJson);
   const fit = decidesAlone ? clipForModel : (text: string): string => text;
@@ -584,10 +647,10 @@ export async function readGateAction(
     arguments: argsState,
     workingDirectory: req.workspaceRoot,
     ...(conversation && conversation.userRequest.length > 0
-      ? { userRequest: conversation.userRequest.map((text) => redactLocalText(text, secretValues)) }
+      ? { userRequest: conversation.userRequest.map(masked) }
       : {}),
-    ...(conversation?.task !== undefined ? { task: redactLocalText(conversation.task, secretValues) } : {}),
-    ...(decidesAlone && req.ruleConcern !== undefined ? { ruleConcern: redactLocalText(req.ruleConcern, secretValues) } : {}),
+    ...(conversation?.task !== undefined ? { task: masked(conversation.task) } : {}),
+    ...(decidesAlone && req.ruleConcern !== undefined ? { ruleConcern: masked(req.ruleConcern) } : {}),
   };
   const callOpts = { site: 'policy.gate-reading' };
 
@@ -611,7 +674,7 @@ export async function readGateAction(
     if (useLinkHost) {
       const rawUrlCandidate = extractLinkFetchRawUrl(req.rawInput);
       const linkUrl = rawUrlCandidate !== undefined
-        ? redactLocalText(rawUrlCandidate, secretValues)
+        ? masked(rawUrlCandidate)
         : (safeTargetPaths?.[0] ?? safeSummary);
       const linkRun = await limited((signal) => linkHostBattery.run(port, {
         url: linkUrl,

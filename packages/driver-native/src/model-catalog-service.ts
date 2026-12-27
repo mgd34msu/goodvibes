@@ -11,14 +11,16 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
+import { orAborted, SharedQuestions } from '@goodvibes/driver-core';
 import { listedPrice, readListedPrice, readPriceList, savedPriceList, type ListedPrice, type PriceList } from '@goodvibes/driver-core/price-list';
 import { listedModels, resolveModelPricing, type ModelLimits, type ModelPrice } from './catalog.ts';
 import { ConnectionListError, readConnectionModels, whySilent } from './connection-check.ts';
 import knownModels from './known-models.json.gz' with { type: 'file' };
 import { NO_THINKING, readListedThinking, savedThinking, type ListedThinking } from './listed-thinking.ts';
 import { inputsOfKinds, KnownInputs, type ModelInputs } from './model-inputs.ts';
-import { SUBSCRIPTION_PROVIDERS, type ProviderWithStatus } from './provider-catalog.ts';
+import { BUILTIN_PROVIDER_MAP, SUBSCRIPTION_PROVIDERS, type ProviderWithStatus } from './provider-catalog.ts';
 import { NoModelListError } from './provider-discovery.ts';
+import { KeysOfProvider, type KeySources } from './provider-keys.ts';
 import { atomicWriteJson } from './saved-json.ts';
 import { suggestModels } from './suggested-models.ts';
 import { lookupCredentialAsync, parseLocalEnvEndpoints } from './wire-shared.ts';
@@ -99,11 +101,14 @@ export interface ModelCatalogSnapshot {
   readonly modelsDevProblem?: string | undefined;
 }
 
+/** What came of reading `models.dev`. */
+type ModelsDevStatus = 'fetched' | 'not-modified' | 'cache' | 'unavailable';
+
 export interface ModelCatalogRefreshResult extends ModelCatalogSnapshot {
   readonly refreshedProviders: number;
   readonly added: number;
   readonly removed: number;
-  readonly modelsDevStatus: 'fetched' | 'not-modified' | 'cache' | 'unavailable';
+  readonly modelsDevStatus: ModelsDevStatus;
 }
 
 interface StoredModelsDevEntry {
@@ -147,6 +152,7 @@ interface ProviderModelsCacheFile {
   readonly account?: string | undefined;
 }
 
+const MODELS_DEV = 'models.dev';
 export const DEFAULT_MODELS_DEV_URL = 'https://models.dev/api.json';
 /** A file of an earlier version is not read: it says less about the models than the list that comes with GoodVibes. */
 const MODELS_DEV_CACHE_VERSION = 3;
@@ -633,15 +639,13 @@ function shippedModelsDev(): ModelsDevCacheFile | null {
   return shippedModels;
 }
 
-export interface ModelCatalogServiceOptions {
+export interface ModelCatalogServiceOptions extends KeySources {
   readonly cacheDir?: string | undefined;
   readonly modelsDevUrl?: string | undefined;
   readonly listProviders: () => readonly ProviderWithStatus[];
   readonly listProvidersAsync?: (() => Promise<readonly ProviderWithStatus[]>) | undefined;
-  readonly discoverProviderModels: (providerId: string) => Promise<string[]>;
+  readonly discoverProviderModels: (providerId: string, signal: AbortSignal) => Promise<string[]>;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
-  readonly secretResolver?: ((key: string) => string | undefined) | undefined;
-  readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly fetchImpl?: ModelCatalogFetchLike | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly now?: (() => number) | undefined;
@@ -670,13 +674,13 @@ export class ModelCatalogService {
   private readonly lastReports = new Map<string, ProviderDiscoveryReport>();
   private diskHydrated = false;
   private isDisposed = false;
-  private inFlightFullRefresh: Promise<ModelCatalogRefreshResult> | null = null;
-  private inFlightModelsDev: Promise<'fetched' | 'not-modified' | 'cache' | 'unavailable'> | null = null;
+  private readonly fullRefreshes = new SharedQuestions<ModelCatalogRefreshResult>();
+  private readonly modelsDevRequests = new SharedQuestions<ModelsDevStatus>();
   private modelsDevRefreshSeq = 0;
   private modelsDevLastCommittedSeq = 0;
   private readonly providerRefreshSeq = new Map<string, number>();
   private readonly providerLastCommittedSeq = new Map<string, number>();
-  private readonly inFlightProviders = new Map<string, Promise<void>>();
+  private readonly providerRequests = new SharedQuestions<void>();
   /** Providers that did not name their models in time for `automaticModel`: they are not waited for again until they do. */
   private readonly silentOnes = new Set<string>();
   /** Subscriptions whose service has no model list; they show what `models.dev` has for exactly that plan. */
@@ -866,13 +870,14 @@ export class ModelCatalogService {
 
   /** Why `automaticModel` found none although providers are set up. */
   async whyNoModel(): Promise<string | undefined> {
-    const reasons = (await (this.options.listProvidersAsync?.() ?? this.options.listProviders()))
-      .filter((p) => p.configured)
-      .map(({ id, displayName }) => {
-        const why = this.lastReports.get(id.toLowerCase())?.error ?? 'It has no list of its models';
-        return `${displayName}: ${why}${/[.!?]$/.test(why) ? '' : '.'}`;
-      });
-    return reasons.length > 0 ? `No model was found to answer with. ${reasons.join(' ')}` : undefined;
+    const all = await (this.options.listProvidersAsync?.() ?? this.options.listProviders());
+    const lists = all.filter((p) => p.configured).map(({ id, displayName }) => {
+      const why = this.lastReports.get(id.toLowerCase())?.error ?? 'It has no list of its models';
+      return `${displayName}: ${why}${/[.!?]$/.test(why) ? '' : '.'}`;
+    });
+    const forOthers = all.flatMap(({ configured, hold }) => (!configured && hold?.why === 'other-server' ? [hold.problem] : []));
+    if (lists.length === 0 && forOthers.length < 2) return forOthers[0];
+    return `No model was found to answer with. ${[...forOthers, ...lists].join(' ')}`;
   }
 
   /** What the downloaded list says about how much a model can read and answer. */
@@ -1266,30 +1271,18 @@ export class ModelCatalogService {
   }
 
   /** Fetch/refresh `models.dev/api.json` with strict public HTTPS SSRF protection, IP-pinned egress, ETag 304, single-flight coalescing, and monotonic stale-overwrite prevention. */
-  async refreshModelsDev(force = false): Promise<'fetched' | 'not-modified' | 'cache' | 'unavailable'> {
+  async refreshModelsDev(force = false, stop?: AbortSignal): Promise<ModelsDevStatus> {
     this.hydrateFromDisk();
     if (!force && !this.isModelsDevStale()) {
       return 'cache';
     }
-    if (!force && this.inFlightModelsDev) {
-      return this.inFlightModelsDev;
-    }
+    const underWay = force ? undefined : this.modelsDevRequests.underWay(MODELS_DEV);
+    if (underWay) return underWay.answered(stop);
     const mySeq = ++this.modelsDevRefreshSeq;
-    const run = this.executeRefreshModelsDev(force, mySeq);
-    this.inFlightModelsDev = run;
-    try {
-      return await run;
-    } finally {
-      if (this.inFlightModelsDev === run) {
-        this.inFlightModelsDev = null;
-      }
-    }
+    return this.modelsDevRequests.ask(MODELS_DEV, (ended) => this.executeRefreshModelsDev(force, mySeq, ended)).answered(stop);
   }
 
-  private async executeRefreshModelsDev(
-    force: boolean,
-    mySeq: number,
-  ): Promise<'fetched' | 'not-modified' | 'cache' | 'unavailable'> {
+  private async executeRefreshModelsDev(force: boolean, mySeq: number, ended: AbortSignal): Promise<ModelsDevStatus> {
     const fetchImpl = this.options.fetchImpl ?? fetch;
     const targetUrl = this.options.modelsDevUrl ?? DEFAULT_MODELS_DEV_URL;
     const without = (problem: string): 'cache' | 'unavailable' => {
@@ -1297,7 +1290,7 @@ export class ModelCatalogService {
       return this.modelsDevCache ? 'cache' : 'unavailable';
     };
     try {
-      const dest = await resolveSafePublicDestination(targetUrl, this.options.dnsLookupFn, { requireHttps: true });
+      const dest = await resolveSafePublicDestination(targetUrl, this.options.dnsLookupFn, { requireHttps: true, signal: ended });
       const headers: Record<string, string> = {
         accept: 'application/json',
         'user-agent': `GoodVibes/${GOODVIBES_VERSION}`,
@@ -1308,7 +1301,7 @@ export class ModelCatalogService {
       const { host } = dest.url;
       const resp = await requestUntilSilent(host, (signal) => fetchImpl === fetch && dest.addresses.length > 0
         ? pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'GET', headers, signal, isPacked: true })
-        : fetchImpl(dest.url.toString(), { redirect: 'manual', headers, signal }));
+        : fetchImpl(dest.url.toString(), { redirect: 'manual', headers, signal }), ended);
       if (resp.status === 304 && this.modelsDevCache) {
         await resp.body?.cancel().catch(() => {});
         if (mySeq < this.modelsDevLastCommittedSeq) {
@@ -1347,6 +1340,7 @@ export class ModelCatalogService {
       this.announce();
       return 'fetched';
     } catch (error) {
+      ended.throwIfAborted();
       return without(whySilent(error, targetUrl));
     }
   }
@@ -1374,25 +1368,17 @@ export class ModelCatalogService {
     this.announcement.unref();
   }
 
-  /** Refresh live `/models` for a single provider or all configured providers + reachable local runtimes. */
+  /**
+   * Refresh live `/models` for a single provider or all configured providers + reachable local runtimes. With `stop` the
+   * requests end that nobody else waits for. The lists that have come by then stay, and all others are as they were.
+   */
   async refresh(opts: {
     readonly force?: boolean | undefined;
     readonly providerId?: string | undefined;
     readonly includeModelsDev?: boolean | undefined;
-  } = {}): Promise<ModelCatalogRefreshResult> {
-    if (!opts.force && !opts.providerId && opts.includeModelsDev !== false && this.inFlightFullRefresh) {
-      return this.inFlightFullRefresh;
-    }
-    const run = this.executeRefresh(opts);
-    if (!opts.force && !opts.providerId && opts.includeModelsDev !== false) {
-      this.inFlightFullRefresh = run;
-      try {
-        return await run;
-      } finally {
-        if (this.inFlightFullRefresh === run) this.inFlightFullRefresh = null;
-      }
-    }
-    return run;
+  } = {}, stop?: AbortSignal): Promise<ModelCatalogRefreshResult> {
+    if (opts.force || opts.providerId || opts.includeModelsDev === false) return orAborted(this.executeRefresh(opts, stop), stop);
+    return (this.fullRefreshes.underWay('all') ?? this.fullRefreshes.ask('all', (ended) => this.executeRefresh(opts, ended))).answered(stop);
   }
 
   private async executeRefresh(opts: {
@@ -1401,12 +1387,13 @@ export class ModelCatalogService {
     readonly includeModelsDev?: boolean | undefined;
     /** The providers, for who has just listed them. */
     readonly providers?: readonly ProviderWithStatus[] | undefined;
-  } = {}): Promise<ModelCatalogRefreshResult> {
+  } = {}, stop?: AbortSignal): Promise<ModelCatalogRefreshResult> {
     this.hydrateFromDisk();
     const force = Boolean(opts.force);
     const includeModelsDev = opts.includeModelsDev !== false;
     const providers = opts.providers
       ?? await (this.options.listProvidersAsync?.() ?? this.options.listProviders());
+    stop?.throwIfAborted();
     const targetFilter = opts.providerId?.trim().toLowerCase();
 
     const targets = targetFilter
@@ -1448,17 +1435,12 @@ export class ModelCatalogService {
         });
         return;
       }
-      if (!force) {
-        const existingInFlight = this.inFlightProviders.get(pid);
-        if (existingInFlight) {
-          await existingInFlight;
-          return;
-        }
-      }
+      const underWay = force ? undefined : this.providerRequests.underWay(pid);
+      if (underWay) return underWay.answered(stop);
       const mySeq = this.nextProviderSeq(pid);
-      const runProvider = (async (): Promise<void> => {
+      return this.providerRequests.ask(pid, async (ended) => {
         try {
-          const discovered = await this.options.discoverProviderModels(pid);
+          const discovered = await this.options.discoverProviderModels(pid, ended);
           if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) {
             return;
           }
@@ -1467,6 +1449,7 @@ export class ModelCatalogService {
           const now = spec.isKeptOutside ? this.options.listProviders().find(({ id }) => id.toLowerCase() === pid) ?? spec : spec;
           keep(pid, discovered, this.savedList(now) ?? prev, mySeq, now.account);
         } catch (err) {
+          ended.throwIfAborted();
           if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) {
             return;
           }
@@ -1483,15 +1466,7 @@ export class ModelCatalogService {
             ...(err instanceof NoModelListError && !subscription && !latestPrev ? {} : { error: err instanceof Error ? err.message : String(err) }),
           });
         }
-      })();
-      this.inFlightProviders.set(pid, runProvider);
-      try {
-        await runProvider;
-      } finally {
-        if (this.inFlightProviders.get(pid) === runProvider) {
-          this.inFlightProviders.delete(pid);
-        }
-      }
+      }).answered(stop);
     };
 
     const refreshLocalRuntimes = async (): Promise<Set<string>> => {
@@ -1542,33 +1517,33 @@ export class ModelCatalogService {
             });
             return;
           }
-          if (!force) {
-            const existingInFlight = this.inFlightProviders.get(pid);
-            if (existingInFlight) {
-              await existingInFlight;
-              updatedLocalIds.add(pid);
-              return;
-            }
+          const underWay = force ? undefined : this.providerRequests.underWay(pid);
+          if (underWay) {
+            await underWay.answered(stop);
+            updatedLocalIds.add(pid);
+            return;
           }
           const mySeq = this.nextProviderSeq(pid);
-          const runLocal = (async (): Promise<void> => {
+          const spec = rt.apiKeyEnv ? BUILTIN_PROVIDER_MAP.get(pid) : undefined;
+          const keys = spec && new KeysOfProvider(spec, env, this.options);
+          await this.providerRequests.ask(pid, async (ended) => {
             try {
               // Resolve secret references (`op://`, `secret://`, `goodvibes://`, `env:`, `file:`, etc.)
               // via async/sync resolvers and fail closed to `undefined` so literal refs are never sent over HTTP.
-              const apiKey = rt.apiKeyEnv
-                ? await lookupCredentialAsync(rt.apiKeyEnv, env, this.options.secretResolverAsync, this.options.secretResolver)
-                : undefined;
+              const apiKey = keys && await lookupCredentialAsync(rt.apiKeyEnv, env, keys.secretResolverAsync, keys.secretResolver);
               const listed = await readConnectionModels(
                 { address: rt.baseUrl, format: 'openai', key: apiKey },
-                { fetchImpl: this.options.fetchImpl, dnsLookupFn: this.options.dnsLookupFn },
+                { fetchImpl: this.options.fetchImpl, dnsLookupFn: this.options.dnsLookupFn, signal: ended },
               );
               this.inputs.list(listed.flatMap(({ id, about }) => (about ? [[qualifyModel(pid, id), about] as const] : [])));
               if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) return;
               keep(pid, listed.map(({ id }) => id), savedNow() ?? prev, mySeq, own?.account);
             } catch (error) {
+              ended.throwIfAborted();
               if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) return;
               const latestPrev = savedNow() ?? prev;
-              const why = { error: error instanceof Error ? error.message : String(error), ...(rt.isSetUp ? {} : { isUnused: true }) };
+              const needsOther = error instanceof ConnectionListError && error.needsKey ? keys?.keptBack?.problem : undefined;
+              const why = { error: needsOther ?? (error instanceof Error ? error.message : String(error)), ...(rt.isSetUp ? {} : { isUnused: true }) };
               if (!(error instanceof ConnectionListError) || error.isKeptBack) {
                 this.report({
                   providerId: pid,
@@ -1594,15 +1569,7 @@ export class ModelCatalogService {
             } finally {
               updatedLocalIds.add(pid);
             }
-          })();
-          this.inFlightProviders.set(pid, runLocal);
-          try {
-            await runLocal;
-          } finally {
-            if (this.inFlightProviders.get(pid) === runLocal) {
-              this.inFlightProviders.delete(pid);
-            }
-          }
+          }).answered(stop);
         }),
       );
       return updatedLocalIds;
@@ -1614,7 +1581,7 @@ export class ModelCatalogService {
     const localTargets = targets.filter((spec) => LOCAL_PROVIDERS.has(spec.id.toLowerCase()));
 
     const [modelsDevStatus, , updatedLocalIds] = await Promise.all([
-      includeModelsDev ? this.refreshModelsDev(force) : Promise.resolve<'cache'>('cache'),
+      includeModelsDev ? this.refreshModelsDev(force, stop) : Promise.resolve<'cache'>('cache'),
       Promise.all(remoteTargets.map((spec) => refreshOneProvider(spec))),
       refreshLocalRuntimes(),
     ]);

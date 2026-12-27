@@ -934,6 +934,25 @@ const CORE_V23_LARGE_PLUGIN_VALUES_DDL = `
   CREATE INDEX IF NOT EXISTS idx_plugin_kv_storage_value ON plugin_kv_storage(value_id) WHERE value_id IS NOT NULL;
 `;
 
+/** What the tools keep for a chat between their calls. What can be large of it is in pieces, and only read when it is needed. */
+const CORE_V27_TOOL_MEMORY_DDL = `
+  CREATE TABLE IF NOT EXISTS tool_memory (
+    session_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (session_id, kind, name)
+  );
+  CREATE TABLE IF NOT EXISTS tool_memory_pieces (
+    session_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    body BLOB NOT NULL,
+    PRIMARY KEY (session_id, kind, name, seq)
+  );
+`;
+
 /** What the model of GoodVibes' own agent was given (zstd-compressed JSON), and the messages left out of it. */
 const CORE_V13_MODEL_CONVERSATION_DDL = `
   CREATE TABLE IF NOT EXISTS conversation_parts (
@@ -1166,6 +1185,12 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db) {
       ensureColumn(db, 'messages', 'is_summary', 'INTEGER');
     },
+  },
+  {
+    version: 27,
+    name: 'core_v4_tool_memory',
+    checksumSource: CORE_V27_TOOL_MEMORY_DDL,
+    up: (db) => runStatements(db, CORE_V27_TOOL_MEMORY_DDL),
   },
 ];
 

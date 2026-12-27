@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
-import { firstChars, isAtServerOf, unrefTimer, type DriverId, type McpNotKept, type PermissionMode } from '@goodvibes/contracts';
+import { firstChars, isAtServerOf, StoppedError, unrefTimer, type DriverId, type McpNotKept, type PermissionMode } from '@goodvibes/contracts';
 import {
   canShowMcpPrompt,
   mcpPromptAnswer,
@@ -50,6 +50,7 @@ import type {
 import { ensureMcpServersSchema, savedMcpFolder } from './daemon-migrations.ts';
 import { headersNotKept, isAuthorization, keyHeaderOf, placeOf, savedValues, shownNames, withKey, withVariables } from './mcp-keys.ts';
 import { saveWithKeys } from './save-with-keys.ts';
+import { TellingMap } from './telling-map.ts';
 import { projectFolderOf } from './work-project.ts';
 
 const heldMcpServerLocksStorage = new AsyncLocalStorage<ReadonlyMap<string, AbortSignal>>();
@@ -474,6 +475,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     idleDriverSessions,
     activeMcpToolCallStorage,
     mcpClients,
+    mcpServersChanged,
     mcpServerLocks,
     mcpPinStore,
     hasOsContainment,
@@ -585,7 +587,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   };
 
   /** Programs that were stopped and are still there, by the server they belong to. */
-  const programsLeft = new Map<string, NotEnded>();
+  const programsLeft = new TellingMap<string, NotEnded>(mcpServersChanged);
   const programIsLeft = (id: string, left: NotEnded): void => {
     programsLeft.set(id, left);
     void left.whenGone.then(() => {
@@ -608,7 +610,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     if (isStopping()) throw new Error('Daemon shutting down');
     if (stop?.aborted && isBeingStarted(id)) {
       await stopStarting(id);
-      throw new Error(stoppedText(id, `The MCP server "${id}" is saved, but it was not started.`));
+      throw new StoppedError(stoppedText(id, `The MCP server "${id}" is saved, but it was not started.`));
     }
     const entry = mcpClients.get(id);
     if (entry && isUsable(entry.client)) return { id, toolNames: entry.toolNames, digest: entry.client.getToolsDigest() };
@@ -630,7 +632,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   /** How many requests of calls run at a connection. It isn't given up for a change before they have ended. */
   const requestsAt = new Map<McpClient, number>();
   /** The connections that stop when their requests have ended, each with the server that was removed with it, if one was. */
-  const stopsAfterRequests = new Map<McpClient, RemovedMcpServer | undefined>();
+  const stopsAfterRequests = new TellingMap<McpClient, RemovedMcpServer | undefined>(mcpServersChanged);
   /** What calls set off goes on without what belongs to the call. */
   const outsideCalls = AsyncLocalStorage.snapshot();
 
@@ -1032,6 +1034,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     if (entry) {
       mcpClients.set(row.id, { ...entry, project: project || undefined });
       await evictExternalDriverSessionsForMcpChange();
+    } else {
+      mcpServersChanged();
     }
     return { id: row.id, toolNames: entry?.toolNames ?? [], digest: row.expected_digest ?? undefined };
   };
@@ -1246,6 +1250,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           [`mcp.${cfg.id}.env`]: newEnv ?? (dropsEnv ? null : undefined),
           [`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`]: (oldSignInKey && signIn) || (signInIsForAnother || replacesSignIn ? null : undefined),
         }, place));
+        mcpServersChanged();
       };
 
       const dropOldSignIns = (): void => {
@@ -1366,7 +1371,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         if (isStopping()) throw new Error('Daemon shutting down', { cause: err });
         isWanted.throwIfAborted();
         if (cfg.stop?.aborted) {
-          throw new Error(stoppedText(cfg.id, goesOnMeanwhile ? `The MCP server "${cfg.renames ?? cfg.id}" runs on as before.` : ''), { cause: err });
+          throw new StoppedError(stoppedText(cfg.id, goesOnMeanwhile ? `The MCP server "${cfg.renames ?? cfg.id}" runs on as before.` : ''), { cause: err });
         }
         const needs = await orAborted(needsOf(err, client.config, sendsKey(client.config, sentKeyHeader)), end);
         if (!needs || isStopping()) {

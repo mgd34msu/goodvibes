@@ -172,7 +172,14 @@ export interface BuildHardenedGitEnvOptions {
   readonly allowGitIndexFile?: boolean | undefined;
   /** For a run that reaches a remote over HTTPS. */
   readonly allowHttpsProtocol?: boolean | undefined;
+  /** For one that also reaches a remote over HTTP. */
+  readonly allowHttpProtocol?: boolean | undefined;
+  /** For one that reaches a remote over SSH. */
+  readonly allowSshProtocol?: boolean | undefined;
 }
+
+const webProtocols = ({ allowHttpsProtocol, allowHttpProtocol }: Pick<BuildHardenedGitEnvOptions, 'allowHttpsProtocol' | 'allowHttpProtocol'>): readonly string[] =>
+  (allowHttpsProtocol ? ['https', ...(allowHttpProtocol ? ['http'] : [])] : []);
 
 /**
  * Build a hardened git environment that disables interactive prompts, system config,
@@ -195,10 +202,11 @@ export function buildHardenedGitEnv(
     }
   }
   out['GIT_TERMINAL_PROMPT'] = '0';
+  const protocols = [...webProtocols(options ?? {}), ...(options?.allowSshProtocol ? ['ssh'] : [])];
   // The settings of the computer can say how servers are reached from here.
-  if (options?.allowHttpsProtocol !== true || isWithoutSystemGitSettings(process.env)) out['GIT_CONFIG_NOSYSTEM'] = '1';
+  if (protocols.length === 0 || isWithoutSystemGitSettings(process.env)) out['GIT_CONFIG_NOSYSTEM'] = '1';
   out['GIT_ASKPASS'] = 'true';
-  out['GIT_ALLOW_PROTOCOL'] = options?.allowHttpsProtocol === true ? 'https' : '';
+  out['GIT_ALLOW_PROTOCOL'] = protocols.join(':');
   out['GIT_NO_LAZY_FETCH'] = '1';
   // Some of what Git says is read here, and all of it stands between texts in English.
   out['LANGUAGE'] = 'C';
@@ -970,7 +978,8 @@ interface ConfigNeutralizationFindings {
   readonly links: Set<string>;
   readonly servers: ParsedConfigEntry[];
   readonly ways: WayToServer[];
-  readonly reachesServers: boolean;
+  /** The protocols by which this run reaches servers. */
+  readonly reachesBy: readonly string[];
   lfsPrograms: boolean;
   objectFormatSha256: boolean;
   isPartial: boolean;
@@ -1020,7 +1029,7 @@ export function waysOfItsOwn(folder: string, ways: readonly WayToServer[]): read
 
 /** What the settings of the person and of the computer say about the way to servers, each byte as one character, and the files that they name. */
 export function waysOfPerson(folder: string): { readonly text: string; readonly files: readonly string[] } {
-  const ways = everyGitSetting(folder).filter(({ key }) => /^(?:http\.|remote\.[^]*\.proxy$)/.test(key));
+  const ways = everyGitSetting(folder).filter(({ key }) => /^(?:http\.|remote\.[^]*\.proxy$|url\.[^]*\.(?:push)?insteadof$)/.test(key));
   const files = ways.flatMap(({ key, value }) =>
     (value && /\.(?:proxy)?ssl(?:cainfo|capath|cert|key)$/.test(key) ? [Buffer.from(value, 'latin1').toString().replace(/^~(?=\/)/, process.env['HOME']?.trim() || homedir())] : []));
   return { text: ways.map(({ key, value }) => lineFor(key, value)).join(''), files: files.filter((file) => isAbsolute(file)) };
@@ -1282,7 +1291,7 @@ function inspectConfigFile(
       findings.isPartial = true;
     } else if (entry.section === 'protocol' && entry.key === 'allow' && entry.subsection !== undefined) {
       const name = readableName(entry.subsection, 'protocol', file);
-      for (const one of new Set([name, name.toLowerCase()])) if (!(findings.reachesServers && one === 'https')) findings.overruled.set(`protocol.${one}.allow`, 'never');
+      for (const one of new Set([name, name.toLowerCase()])) if (!findings.reachesBy.includes(one)) findings.overruled.set(`protocol.${one}.allow`, 'never');
     } else if (entry.section === 'http') {
       const of = entry.subsection === undefined ? 'http' : `http.${readableName(entry.subsection, 'http', file)}`;
       const overruled = HTTP_SETTINGS.get(entry.key);
@@ -1319,6 +1328,8 @@ export interface PartialRepository {
 export interface BuildHardenedGitArgsOptions {
   /** For a run that reaches a remote over HTTPS. */
   readonly allowHttpsProtocol?: boolean | undefined;
+  /** For one that also reaches a remote over HTTP. */
+  readonly allowHttpProtocol?: boolean | undefined;
   readonly onRepository?: ((found: RepositoryFilters) => void) | undefined;
   /** The submodules that this run can go into. The settings of others don't matter, and aren't read. Without it, that's all. */
   readonly submodules?: readonly string[] | undefined;
@@ -1370,13 +1381,14 @@ export function leavesSubmodules(args: readonly string[]): boolean {
 export function buildHardenedGitArgs(
   repoRoot: string | undefined,
   args: readonly string[],
-  { allowHttpsProtocol = false, onRepository, submodules }: BuildHardenedGitArgsOptions = {},
+  { allowHttpsProtocol = false, allowHttpProtocol = false, onRepository, submodules }: BuildHardenedGitArgsOptions = {},
 ): string[] {
+  const reachesBy = webProtocols({ allowHttpsProtocol, allowHttpProtocol });
   const hardenedFlags: string[] = [
     ...STATIC_HARDENED_GIT_FLAGS,
     ...withoutPersonalHooks(),
     // The proxy that the person has set counts then.
-    ...(allowHttpsProtocol ? ['-c', 'protocol.https.allow=always'] : ['-c', 'http.proxy=']),
+    ...(allowHttpsProtocol ? reachesBy.flatMap((protocol) => ['-c', `protocol.${protocol}.allow=always`]) : ['-c', 'http.proxy=']),
   ];
 
   if (repoRoot !== undefined) {
@@ -1391,7 +1403,7 @@ export function buildHardenedGitArgs(
       links: new Set(),
       servers: [],
       ways: [],
-      reachesServers: allowHttpsProtocol,
+      reachesBy,
       lfsPrograms: false,
       objectFormatSha256: false,
       isPartial: false,

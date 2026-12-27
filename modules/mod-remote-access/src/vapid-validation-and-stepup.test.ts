@@ -692,7 +692,7 @@ describe('mod-remote-access VAPID validation, step-up, and relay security', () =
       const rotated = mgr.rotate(minted.record.id);
       expect(mgr.verify(minted.token).valid).toBe(false);
       expect(mgr.verify(rotated.token).valid).toBe(true);
-      expect(() => mgr.rotate(minted.record.id)).toThrow(/Active companion token not found/i);
+      expect(() => mgr.rotate(minted.record.id)).toThrow('This key no longer works');
 
       // MJ-RA-9: probeRelayReachability redacts probeUrl and pre-request validation/DNS errors
       const okProbe = await probeRelayReachability(`wss://relay.example.com/${secret}/ws`, {

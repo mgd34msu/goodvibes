@@ -5097,17 +5097,37 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         { field: 'cardCode', value: '456' },
         { name: 'security code', value: '789' },
         { 'user password': 'supersecretpassword' },
+        { args: ['-H', 'Authorization:', 'supersecretpassword'] },
+        { lines: [['-----BEGIN', 'PRIVATE KEY-----'].join(' '), 'supersecretpassword', ['-----END', 'PRIVATE KEY-----'].join(' ')] },
         { a: { b: { c: { d: { e: { f: { g: { h: { i: { j: { k: { l: { m: { cvv: '123' } } } } } } } } } } } } } },
         { file: JSON.stringify({ a: [[[[[[[[[[[[[{ securityCode: '456' }]]]]]]]]]]]]] }, null, 2) },
       ]) {
         const shown = inputForModel(JSON.stringify(raw), []);
-        expect(shown?.holdsSecret, `expected sensitive structured rawInput for: ${JSON.stringify(raw)}`).toBe(true);
-        expect(shown?.text).not.toMatch(/123|456|789|321|654|supersecretpassword/);
+        expect(shown?.holdsSecret(), `expected sensitive structured rawInput for: ${JSON.stringify(raw)}`).toBe(true);
+        expect(shown?.text()).not.toMatch(/123|456|789|321|654|supersecretpassword/);
+      }
+      // Behind an option, in a list or in a pair, a password is hidden from the model, and it is still the model that judges
+      const word = ['hunter', '2'].join('');
+      for (const [raw, masked] of [
+        [{ command: `mysql --password ${word} shop` }, { command: 'mysql --password [REDACTED] shop' }],
+        [{ command: `bash -c 'mysql -p'\\''${word}'\\'' shop'` }, { command: "bash -c 'mysql -p[REDACTED] shop'" }],
+        [{ args: ['--password', word, 'shop'] }, { args: ['--password', '[REDACTED]', 'shop'] }],
+        [{ command: 'curl', args: ['-u', `dan:${word}`] }, { command: 'curl', args: ['-u', 'dan:[REDACTED]'] }],
+        [{ headers: [['Accept', 'text/html'], ['Authorization', word]] }, { headers: [['Accept', 'text/html'], ['Authorization', '[REDACTED]']] }],
+        // What a shell runs stays in its sight
+        [{ command: `mysql --password "${word}$(./run.sh)"` }, { command: 'mysql --password "[REDACTED]$(./run.sh)"' }],
+        [{ command: `bash -c "mysql -p${word}\\$(./run.sh);./stop.sh"` }, { command: 'bash -c "mysql -p[REDACTED]\\$(./run.sh);./stop.sh"' }],
+      ]) {
+        const shown = inputForModel(JSON.stringify(raw), []);
+        expect(shown?.holdsSecret()).toBe(false);
+        expect(JSON.parse(shown?.text() ?? '')).toEqual(masked);
       }
       let nested: unknown = 'innermost';
       for (let depth = 0; depth < 100; depth += 1) nested = { rows: [nested] };
       const benignRaw = JSON.stringify({ status: 'ok', count: 42, nested, file: JSON.stringify(nested, null, 2) });
-      expect(inputForModel(benignRaw, [])).toEqual({ text: benignRaw, holdsSecret: false });
+      const benign = inputForModel(benignRaw, []);
+      expect(benign?.holdsSecret()).toBe(false);
+      expect(benign?.text()).toBe(benignRaw);
 
       // --- Finding 4 [P2]: `detectRunByItselfMutation` GNU `patch` long value options ---
       for (const patchCmd of [

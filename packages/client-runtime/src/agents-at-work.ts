@@ -3,6 +3,7 @@ import type { FleetNodeRecord } from '@goodvibes/contracts';
 import { agentRowId, isAtWork } from '@goodvibes/contracts/fleet-rows';
 import type { ProgramRpcCall } from './program-models.ts';
 import { newIdempotencyKey } from './rpc-error.ts';
+import { fleetNodeStatus, getOwn, type ClientRuntimeState } from './state-reducer.ts';
 
 /** How far agents of agents are moved in at most. */
 const DEEPEST = 4;
@@ -40,6 +41,13 @@ export function agentsInOrder(nodes: readonly FleetNodeRecord[]): ReadonlyArray<
   };
   list(undefined, 0);
   return ordered;
+}
+
+/** Whether the messages that wait in a chat go out only once it is resumed. */
+export function waitsWhilePaused(state: ClientRuntimeState, sessionId: string): boolean {
+  if (!getOwn(state.queuedBySession, sessionId)?.length) return false;
+  // One on another machine can wait for that machine as well.
+  return state.fleet.some((node) => node.sessionId === sessionId && !node.hostNodeId && fleetNodeStatus(state, node) === 'paused');
 }
 
 /** A program started elsewhere is only watched: nothing here can pause or stop it. */

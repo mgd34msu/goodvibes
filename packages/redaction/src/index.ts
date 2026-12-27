@@ -9,16 +9,18 @@ import { collectFieldSpans } from './fields.ts';
 import { collectIssuedTokenSpans, collectSecurityCodeSpans, collectUrlLoginSpans, isAsciiAlphaNum } from './fixed-forms.ts';
 import { Identity } from './identity.ts';
 import { findKnownValues, readableAddress } from './known-values.ts';
+import { hidePasswordsInList } from './lists.ts';
 import { headerReferenceEnd, isEmptyContent } from './references.ts';
 import { readSentence } from './sentences.ts';
+import { ShellCode } from './shell-code.ts';
 import { applySpans, mergeSpanIntervals, mergeSpans, overlapsMergedIntervals, type Interval, type RedactionSpan } from './spans.ts';
 import { collectStatementSpans } from './statements.ts';
 import { TextCleaner } from './text-cleaner.ts';
 import { HEADER_END_RE, TextScan } from './text-scan.ts';
 
 /**
- * What is taken out of a text, and where. The conversation, everything a model gets and everything an
- * agent writes stay as they are: secrets are hidden in logs only.
+ * What is taken out of a text, and where. The conversation, everything an agent's model gets and everything
+ * an agent writes stay as they are: secrets are hidden in logs, and from the decision model.
  *
  *  1. `local`     — Masks verified credentials and payment card material ONLY.
  *                   NEVER hides the owner's `/home/<user>` path or username, and
@@ -30,9 +32,11 @@ import { HEADER_END_RE, TextScan } from './text-scan.ts';
  *  4. `telemetry` — Fail-closed strict allowlist: ONLY explicitly allowlisted metadata
  *                   keys pass string values (still cleaned as a log); all undeclared
  *                   string fields are withheld as `[REDACTED_TEXT]`.
+ *  5. `model`     — `local`, and passwords on command lines and in named fields, for the actions the
+ *                   decision model is asked about. What a shell runs stays in its sight.
  */
 
-export type RedactionTier = 'local' | 'export' | 'log' | 'telemetry';
+export type RedactionTier = 'local' | 'export' | 'log' | 'telemetry' | 'model';
 
 export interface ExportRedactionContext {
   readonly homeDirectory?: string | undefined;
@@ -310,8 +314,13 @@ function shouldRedactSingleUrlUserinfo(scheme: string, userinfo: string): boolea
   return true;
 }
 
-/** What a text is looked through for. In a log, passwords on command lines and in named fields are hidden as well. */
-type Reading = 'text' | 'log';
+/**
+ * What a text is looked through for. In a log and for the decision model, passwords on command lines and in named fields are
+ * hidden as well. `command`: for the decision model, and all of the text is a command.
+ */
+type Reading = 'text' | 'log' | 'model' | 'command';
+
+const ONLY_QUOTES_RE = /^["'`\\]*$/;
 
 function findSecretSpans(text: string, secretValues: readonly string[], reading: Reading): readonly RedactionSpan[] {
   // Compute exact-secret spans AND all pattern-redactor spans against the ORIGINAL `text`,
@@ -321,8 +330,24 @@ function findSecretSpans(text: string, secretValues: readonly string[], reading:
   const exactSpans = findKnownValues(text, secretValues);
 
   const patternSpans: RedactionSpan[] = [];
+  const scan = new TextScan(text, reading === 'log');
+  const code = reading === 'model' || reading === 'command' ? new ShellCode(scan) : undefined;
+  /** Adds what `collect` finds. In a command, each value ends where something begins that a shell runs. */
+  const add = (isWord: boolean, collect: (outSpans: RedactionSpan[]) => void): void => {
+    if (!code) return collect(patternSpans);
+    const found: RedactionSpan[] = [];
+    collect(found);
+    for (const span of found) {
+      const start = span.start + (span.quotePrefix === '`' ? 0 : span.quotePrefix?.length ?? 0);
+      let { end } = span;
+      if (reading === 'command') end = isWord ? code.endOfWord(start, end) : code.endOfText(start, end);
+      else if (isWord && span.quotePrefix === undefined) end = scan.endInQuotes(start, start, end);
+      const hidden = endSpanAt(text, span, end);
+      if (hidden) patternSpans.push(hidden);
+    }
+  };
   // 1. Embedded URL passwords (`user:pass@`) and single-token URL credentials (`<pat>@`)
-  collectUrlLoginSpans(text, patternSpans, shouldRedactSingleUrlUserinfo);
+  add(false, (out) => collectUrlLoginSpans(text, out, shouldRedactSingleUrlUserinfo));
 
   // 2. Issuer-prefixed credentials, PEM private keys, and JWTs
   collectIssuedTokenSpans(text, patternSpans);
@@ -336,17 +361,25 @@ function findSecretSpans(text: string, secretValues: readonly string[], reading:
   const preKeyIntervals = mergeSpanIntervals(patternSpans);
 
   // 4. Authorization / Cookie headers
-  const scan = new TextScan(text, reading === 'log');
-  collectHeaderSpans(scan, AUTH_HEADER_RE, '[REDACTED_AUTH]', preKeyIntervals, patternSpans);
-  collectHeaderSpans(scan, COOKIE_HEADER_RE, '[REDACTED_COOKIE]', preKeyIntervals, patternSpans);
+  const endOfHeader = (nameStart: number, start: number, lineEnd: number): number => {
+    if (reading === 'text') return lineEnd;
+    const end = quotedHeaderEnd(text, nameStart, start, lineEnd);
+    if (!code || reading !== 'command') return end;
+    const endBeforeCode = code.endOfHeader(nameStart, start, end);
+    return ONLY_QUOTES_RE.test(text.slice(start, endBeforeCode)) ? start : endBeforeCode;
+  };
+  collectHeaderSpans(scan, AUTH_HEADER_RE, '[REDACTED_AUTH]', preKeyIntervals, endOfHeader, patternSpans);
+  collectHeaderSpans(scan, COOKIE_HEADER_RE, '[REDACTED_COOKIE]', preKeyIntervals, endOfHeader, patternSpans);
 
   // 5. Explicit credential-named inline assignments (linear O(N), uncapped closed & truncated multiline quotes)
-  collectAssignmentSpans(scan, preKeyIntervals, patternSpans);
+  add(true, (out) => collectAssignmentSpans(scan, preKeyIntervals, out));
   // Where the name is not joined to the value: `<password>...</password>`, `mysql -p...`, `IDENTIFIED BY '...'`
-  if (reading === 'log') {
-    collectFieldSpans(scan, patternSpans);
-    collectCommandSpans(scan, patternSpans);
-    collectStatementSpans(scan, patternSpans);
+  if (reading !== 'text') {
+    add(false, (out) => {
+      collectFieldSpans(scan, out);
+      collectStatementSpans(scan, out);
+    });
+    collectCommandSpans(scan, patternSpans, code);
   }
 
   // 6. Inline payment card security codes (CVV/CVC/CSC/security code)
@@ -356,6 +389,13 @@ function findSecretSpans(text: string, secretValues: readonly string[], reading:
   collectPaymentCardSpans(text, patternSpans);
 
   return mergeSpans(text, [...exactSpans, ...patternSpans]);
+}
+
+/** The part of a span in front of `end`, or nothing when only quotes are left. */
+function endSpanAt(text: string, span: RedactionSpan, end: number): RedactionSpan | undefined {
+  if (end >= span.end || (span.quotePrefix !== undefined && text.slice(end, span.end) === span.quotePrefix)) return span;
+  if (ONLY_QUOTES_RE.test(text.slice(span.start, end))) return undefined;
+  return { ...span, end, ...(span.quotePrefix === undefined ? {} : { replacement: `${span.quotePrefix}[REDACTED]` }) };
 }
 
 function hideSecretsIn(text: string, secretValues: readonly string[], reading: Reading): string {
@@ -368,6 +408,7 @@ function collectHeaderSpans(
   headerRe: RegExp,
   replacement: string,
   preKeyIntervals: readonly Interval[],
+  endOfHeader: (nameStart: number, start: number, lineEnd: number) => number,
   outSpans: RedactionSpan[],
 ): void {
   const { text } = scan;
@@ -377,10 +418,9 @@ function collectHeaderSpans(
     const prefix = match[0];
     const keyStart = match.index;
     const start = keyStart + prefix.length;
-    const lineEnd = scan.next(HEADER_END_RE, start);
-    const end = scan.isLog ? quotedHeaderEnd(text, keyStart, start, lineEnd) : lineEnd;
+    const end = endOfHeader(keyStart, start, scan.next(HEADER_END_RE, start));
     headerRe.lastIndex = end;
-    if (overlapsMergedIntervals(keyStart, start, preKeyIntervals)) continue;
+    if (end === start || overlapsMergedIntervals(keyStart, start, preKeyIntervals)) continue;
     // Hidden before: another mark would say nothing more
     if (scan.isLog && /^\s*\[REDACTED\w*\]\s*$/.test(text.slice(start, end))) continue;
     const name = /^[A-Za-z-]+/.exec(prefix)![0];
@@ -449,6 +489,14 @@ function hideSecrets(text: string, secretValues: readonly string[], reading: Rea
   return out;
 }
 
+/**
+ * Mask credentials, cards and passwords on command lines and in named fields, for what the decision model is asked about.
+ * `isCommand`: a shell runs the text, so whatever runs in place of a password (`password="$(...)"`) has to stay.
+ */
+export function redactForModel(text: string, secretValues: readonly string[] = [], isCommand = false): string {
+  return hideSecrets(text, secretValues, isCommand ? 'command' : 'model');
+}
+
 /** Mask credentials, cards and who the owner is, for logs, traces and support bundles. */
 export function redactLogText(text: string, ctx: ExportRedactionContext = {}): string {
   return redactExportText(hideSecrets(text, ctx.secretValues ?? [], 'log'), ctx);
@@ -504,6 +552,7 @@ export function* redactExportInSteps(text: string, ctx: ExportRedactionContext =
 
 function redactTextOfTier(text: string, tier: RedactionTier, ctx: ExportRedactionContext, { identity }: RedactionBudget): string {
   if (tier === 'local') return redactLocalText(text, ctx.secretValues);
+  if (tier === 'model') return redactForModel(text, ctx.secretValues);
   return tier === 'export' ? hideIdentity(text, identity, ctx) : redactLogText(text, ctx);
 }
 
@@ -555,7 +604,7 @@ function classifyKey(
     const flat = normalizeToken(key);
     if (SECRET_KEY_TOKENS.has(flat) || nameStrength(leafName(key)) === 'always') return 'secret';
   }
-  if (tier !== 'local' && ((leaf && PROFILE_KEY_TOKENS.has(leaf)) || (lastWord && PROFILE_KEY_TOKENS.has(lastWord)) || (lastTwoWords && PROFILE_KEY_TOKENS.has(lastTwoWords)))) {
+  if (tier !== 'local' && tier !== 'model' && ((leaf && PROFILE_KEY_TOKENS.has(leaf)) || (lastWord && PROFILE_KEY_TOKENS.has(lastWord)) || (lastTwoWords && PROFILE_KEY_TOKENS.has(lastTwoWords)))) {
     return 'profile';
   }
   if (tier === 'telemetry' && (!leaf || !TELEMETRY_ALLOWED_STRING_KEYS.has(leaf))) return 'telemetry-text';
@@ -682,6 +731,17 @@ interface FieldName {
 }
 
 const isForLogs = (tier: RedactionTier): boolean => tier === 'log' || tier === 'telemetry';
+/** Whether passwords are hidden that only the words in front of them show as such. */
+const readsCommands = (tier: RedactionTier): boolean => tier === 'log' || tier === 'model';
+
+/** The program that the lists in an object are for: `{ command: 'curl', args: [...] }`. */
+function programIn(value: object): string | undefined {
+  for (const key of ['command', 'cmd', 'program', 'executable']) {
+    const field = readOwnSafeDataProperty(value, key);
+    if (field.ok && typeof field.value === 'string') return field.value;
+  }
+  return undefined;
+}
 
 const budgetOf = (tier: RedactionTier, ctx: ExportRedactionContext): RedactionBudget => ({
   nodes: 0,
@@ -840,6 +900,7 @@ function redactParts(
       return '[REDACTED_TRUNCATED]';
     }
     const nextPrefix = tier === 'telemetry' ? [...pathPrefix, '[]'] : pathPrefix;
+    const entries = readsCommands(tier) ? hidePasswordsInList(value, { isSecret: isNamedLikeSecret }) : value;
     const arrOut: unknown[] = [];
     const setSafeIndex = (idx: number, elem: unknown): void => {
       Object.defineProperty(arrOut, idx, {
@@ -849,14 +910,14 @@ function redactParts(
         configurable: true,
       });
     };
-    for (let i = 0; i < value.length; i += 1) {
+    for (let i = 0; i < entries.length; i += 1) {
       if (budget.nodes >= budget.maxNodes) {
         setSafeIndex(arrOut.length, '[REDACTED_TRUNCATED]');
         break;
       }
       let desc: PropertyDescriptor | undefined;
       try {
-        desc = Object.getOwnPropertyDescriptor(value, i);
+        desc = Object.getOwnPropertyDescriptor(entries, i);
       } catch {
         budget.nodes += 1;
         setSafeIndex(arrOut.length, '[REDACTED]');
@@ -923,6 +984,7 @@ function redactParts(
     return [...pathPrefix, ...(isSiblingVal && siblingPrefixes.length > 0 ? siblingPrefixes.flat() : key.split(/[.\[\]\/:]+/).filter(Boolean))];
   };
 
+  const program = readsCommands(tier) ? programIn(value) : undefined;
   const out = Object.create(null) as Record<string, unknown>;
   const nextSuffixByBase = new Map<string, number>();
   for (const k of keys) {
@@ -1002,7 +1064,8 @@ function redactParts(
           safeVal = '[REDACTED_TEXT]';
         }
       } else {
-        safeVal = cleanInner(v, nextPrefixOf(k, isSiblingVal), safeKey);
+        const inner = program !== undefined && Array.isArray(v) ? hidePasswordsInList(v, { isSecret: isNamedLikeSecret, program }) : v;
+        safeVal = cleanInner(inner, nextPrefixOf(k, isSiblingVal), safeKey);
       }
     }
 

@@ -17,7 +17,6 @@ import {
   type ClientAccess,
   type ClientRelayOptions,
   type ClientRoute,
-  type EnvironmentMembershipNode,
   type EnvironmentPoolRecord,
   type ParsedRelayPairingPayload,
 } from '@goodvibes/client-runtime';
@@ -27,7 +26,6 @@ import {
   useConnectionState,
   useLastError,
 } from '../lib/client-store.ts';
-import type { ClusterNodeRouteEntry } from '../lib/cluster-routes.ts';
 import {
   bootstrapLocalLoopbackSessionDetailed,
   defaultSameOriginWsUrl,
@@ -96,7 +94,6 @@ import {
 } from './signout-reset.ts';
 import {
   buildClientRoutes,
-  buildClusterMembershipNodes,
   isDefaultLocalDaemonTarget,
   normalizeHttpBaseUrl,
 } from './routes-and-cluster.ts';
@@ -351,49 +348,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     askingClientsRef.current.set(raw, asking);
     return asking;
   }, [activeEnvIdRef, clientRef, requestGlobalStepUpAssertion]);
-
-  const syncClusterRoutesToPool = useCallback((routes: readonly ClusterNodeRouteEntry[]): void => {
-    const pool = poolRef.current;
-    if (!pool || pool.isDisposed || routes.length === 0) return;
-    // The computer that was asked stands in the list already, and its own address leads nowhere from elsewhere
-    const rawNodes = buildClusterMembershipNodes(routes.filter(({ isAsked }) => !isAsked));
-    if (rawNodes.length === 0) return;
-    // Preserve already-bound active/existing routes for registered environments in the pool
-    // so background cluster membership refreshes never trigger spurious token wipes or
-    // disconnect/orphan active or authenticated standby host connections.
-    const existingByEnv = new Map(pool.listEnvironments().map((env) => [env.environmentId, env]));
-    const nodes: EnvironmentMembershipNode[] = rawNodes.map((node) => {
-      const existing = existingByEnv.get(node.environmentId);
-      if (!existing) return node;
-      const mergedRoutes: ClientRoute[] = [...node.routes];
-      const existingRoutesToKeep: readonly ClientRoute[] = existing.activeRoute
-        ? [existing.activeRoute, ...existing.routes]
-        : existing.routes;
-      for (const prevRoute of existingRoutesToKeep) {
-        if (
-          !mergedRoutes.some(
-            (r) =>
-              r.url === prevRoute.url
-              && r.kind === prevRoute.kind
-              && r.relay?.rendezvousId === prevRoute.relay?.rendezvousId,
-          )
-        ) {
-          mergedRoutes.push(prevRoute);
-        }
-      }
-      return {
-        ...node,
-        routes: mergedRoutes,
-      };
-    });
-    void pool.updateClusterMembership(nodes, { pruneMissing: false, autoConnect: false })
-      .then(() => {
-        if (poolRef.current === pool && !pool.isDisposed) {
-          setPoolEnvironments(pool.listEnvironments());
-        }
-      })
-      .catch(() => {});
-  }, []);
 
   const connectClient = useCallback((
     wsUrl: string,
@@ -687,18 +641,22 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     /** Known once the service has told its cluster. */
     let isAlone = false;
     const knowsOtherServices = (): boolean => !isAlone || listMachines(poolRef.current?.listEnvironments() ?? [], activeEnvIdRef.current).length > 1;
+    let turn = 0;
     const refreshClusterMembership = async (): Promise<void> => {
       const { rights } = await whenLoaded(activeClient);
       if (cancelled || !mayDoEverything(rights)) return;
-      await loadPart(() => import('../lib/cluster-routes.ts'))
-        .then(({ fetchClusterNodeRoutes }) => fetchClusterNodeRoutes(unwrapStepUpRawClient(activeClient)))
-        .then((res) => {
-          isAlone = new Set(res.routes.map(({ nodeId }) => nodeId)).size <= 1;
-          if (!cancelled && res.available && res.routes.length > 0) {
-            syncClusterRoutesToPool(res.routes);
-          }
-        })
-        .catch(() => {});
+      const own = ++turn;
+      try {
+        const { fetchClusterNodeRoutes, putIntoPool } = await loadPart(() => import('../lib/cluster-routes.ts'));
+        const { available, routes } = await fetchClusterNodeRoutes(unwrapStepUpRawClient(activeClient));
+        isAlone = new Set(routes.map(({ nodeId }) => nodeId)).size <= 1;
+        const pool = poolRef.current;
+        if (cancelled || own !== turn || !available || !pool || pool.isDisposed) return;
+        await putIntoPool(pool, activeEnvId, routes);
+        if (poolRef.current === pool && !pool.isDisposed) setPoolEnvironments(pool.listEnvironments());
+      } catch {
+        // It stays as it was, and is asked for again when something changes or the connection is back
+      }
     };
     void refreshClusterMembership()
       .then(() => loadPart(() => import('../lib/drafts.ts')))
@@ -706,7 +664,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const unsubEvents = activeClient.subscribeEvents((env) => {
       const rawEv = (env as { event?: Record<string, unknown> })?.event;
       const evType = typeof rawEv?.['type'] === 'string' ? rawEv['type'] : '';
-      if (evType === 'list.updated' && rawEv?.['list'] === 'machines') {
+      if (evType === 'list.updated' && (rawEv?.['list'] === 'machines' || rawEv?.['list'] === 'linkedComputers')) {
         void refreshClusterMembership();
       } else if (evType === 'session.deleted' && typeof rawEv?.['sessionId'] === 'string') {
         forgetDeletedDraft(activeClient, rawEv['sessionId'], knowsOtherServices());
@@ -722,7 +680,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       cancelled = true;
       unsubEvents();
     };
-  }, [activeClientState, activeEnvId, clientRef, connection, notify, signedOut, syncClusterRoutesToPool]);
+  }, [activeClientState, activeEnvId, clientRef, connection, notify, signedOut]);
 
   // Resume previously activated environments in the pool when the browser tab wakes or regains
   // network connectivity (never dialing unsolicited sockets to idle background cluster nodes).

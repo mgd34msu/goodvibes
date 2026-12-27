@@ -453,6 +453,11 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     onStreamClose: (req) => {
       mcpSseCleanups.get(req)?.();
     },
+    onSessionEnd: (sessionId) => {
+      if (sink.isClosed()) return;
+      sink.toolMemory.forget(sessionId);
+      void daemon.execution?.pythonPtc.teardownSession(sessionId).catch(() => {});
+    },
     policyCheck: async (req) => {
       const riskClass: RiskClass = validMcpRiskClasses.has(req.riskClass as RiskClass)
         ? (req.riskClass as RiskClass)

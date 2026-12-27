@@ -58,6 +58,7 @@ import { PluginValues } from './plugin-values.ts';
 import { StepwiseWrites } from './stepwise-writes.ts';
 import { bringsVeryLongText, eventToStore } from './stored-events.ts';
 import { readHere, type TableQuery } from './table-reads.ts';
+import { ToolMemory } from './tool-memory.ts';
 import { hasTextsToMend, mendTexts, tornTexts } from './torn-texts.ts';
 import { keepTextsWhole } from './whole-texts.ts';
 import { wordsOf, type NextWord } from './word-index.ts';
@@ -325,6 +326,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** Takes many messages into a chat or out of it. */
   readonly chatChanges: ChatChanges;
   readonly pluginValues: PluginValues;
+  readonly toolMemory: ToolMemory;
   private closed = false;
 
   constructor(dbPath: string, options?: EventSinkOptions) {
@@ -409,6 +411,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     });
     this.chatChanges = new ChatChanges(this.db, this.stepwise, (message) => this.applyProjection({ type: 'message.upserted', message }, message.updatedAt));
     this.pluginValues = new PluginValues(this.db, this.stepwise, dbPath === ':memory:' ? undefined : dirname(dbPath), () => this.closed);
+    this.toolMemory = new ToolMemory(this.db, this.stepwise);
     if (dbPath !== ':memory:') {
       chmodPrivateFile(dbPath);
       chmodPrivateFile(`${dbPath}-wal`);
@@ -3200,18 +3203,18 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /**
    * Off-main-thread WAL async session detail lookup (falls back cleanly to sync on `:memory:` or non-WAL mounts).
-   * Always flushes buffered streaming deltas BEFORE dispatching to the read worker.
+   * Always flushes buffered streaming deltas BEFORE dispatching to the read worker. With `signal` the reading ends.
    */
-  async getSessionDetailAsync(sessionId: string, part?: treeDurable.SessionPart): Promise<SessionDetailSnapshot | undefined> {
+  async getSessionDetailAsync(sessionId: string, part?: treeDurable.SessionPart, signal?: AbortSignal): Promise<SessionDetailSnapshot | undefined> {
     if (this.closed) throw new Error('EventSink is closed');
     this.flushStreamingDeltas([sessionId]);
     if (!this.readWorker) {
       return this.getSessionDetail(sessionId, part);
     }
     try {
-      return await this.readWorker.getSessionDetail(sessionId, part);
+      return await this.readWorker.getSessionDetail(sessionId, part, signal);
     } catch (err) {
-      if (this.closed) throw err;
+      if (this.closed || signal?.aborted) throw err;
       return this.getSessionDetail(sessionId, part);
     }
   }

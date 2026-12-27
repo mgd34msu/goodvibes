@@ -16,6 +16,7 @@ import {
   fetchAndVerifyBundle,
   fetchCatalog,
   installVerifiedBundle,
+  isAddressForSsh,
   leftOutLines,
   listInstalledBundles,
   MAX_MANIFEST_BYTES,
@@ -521,6 +522,11 @@ export async function handlePluginSubcommand(input: {
     return exitCode;
   };
 
+  /** `what` was not done. One that the person stopped has not failed. */
+  const emitNotDone = (what: string, err: unknown, code: string, exitCode = 1): number => (
+    err instanceof StoppedCallError ? emitError(err.message, 130, 'stopped') : emitError(whyNotDone(what, err), exitCode, code)
+  );
+
   const stoppable = <T>(what: string, work: (stop: AbortSignal) => Promise<T>): Promise<T> =>
     doStoppably(work, () => errOut(`Loading ${what}. Ctrl+C stops it.\n`));
 
@@ -620,11 +626,7 @@ export async function handlePluginSubcommand(input: {
       emit({ ok: true, ...res }, lines);
       return 0;
     } catch (err) {
-      return emitError(
-        whyNotDone('The plugins could not be read', err),
-        1,
-        'plugin_status_failed',
-      );
+      return emitNotDone('The plugins could not be read', err, 'plugin_status_failed');
     }
   }
 
@@ -640,11 +642,7 @@ export async function handlePluginSubcommand(input: {
       emit({ ok: true, ...res }, `${text}\n`);
       return 0;
     } catch (err) {
-      return emitError(
-        whyNotDone('The plugins could not be loaded again', err),
-        1,
-        'plugin_reload_failed',
-      );
+      return emitNotDone('The plugins could not be loaded again', err, 'plugin_reload_failed');
     }
   }
 
@@ -691,11 +689,7 @@ export async function handlePluginSubcommand(input: {
       emit({ ok: true, ...res }, textOut);
       return 0;
     } catch (err) {
-      return emitError(
-        whyNotDone(`The command "${rawName}" failed`, err),
-        1,
-        'plugin_command_failed',
-      );
+      return emitNotDone(`The command "${rawName}" failed`, err, 'plugin_command_failed');
     }
   }
 
@@ -732,11 +726,7 @@ export async function handlePluginSubcommand(input: {
         emit({ ok: true, panels }, formatPluginPanelList(panels, 'goodvibes plugin panel'));
         return 0;
       } catch (err) {
-        return emitError(
-          whyNotDone('The pages of the plugins could not be read', err),
-          1,
-          'plugin_panel_list_failed',
-        );
+        return emitNotDone('The pages of the plugins could not be read', err, 'plugin_panel_list_failed');
       }
     }
 
@@ -746,11 +736,7 @@ export async function handlePluginSubcommand(input: {
         emit({ ok: true, ...rendered }, formatRenderedPluginPanel(rendered, 'goodvibes plugin panel'));
         return 0;
       } catch (err) {
-        return emitError(
-          whyNotDone(`The page "${panelId}" could not be shown`, err),
-          1,
-          'plugin_panel_render_failed',
-        );
+        return emitNotDone(`The page "${panelId}" could not be shown`, err, 'plugin_panel_render_failed');
       }
     }
 
@@ -779,11 +765,7 @@ export async function handlePluginSubcommand(input: {
       );
       return 0;
     } catch (err) {
-      return emitError(
-        whyNotDone(`"${actionId}" on the page "${panelId}" failed`, err),
-        1,
-        'plugin_panel_action_failed',
-      );
+      return emitNotDone(`"${actionId}" on the page "${panelId}" failed`, err, 'plugin_panel_action_failed');
     }
   }
 
@@ -811,11 +793,7 @@ export async function handlePluginSubcommand(input: {
       emit({ ok: true, ...res }, `${stoppedPluginsLine(unloaded, pluginId)}\n`);
       return 0;
     } catch (err) {
-      return emitError(
-        whyNotDone(pluginId ? `"${pluginId}" could not be stopped` : 'The plugins could not be stopped', err),
-        1,
-        'plugin_unload_failed',
-      );
+      return emitNotDone(pluginId ? `"${pluginId}" could not be stopped` : 'The plugins could not be stopped', err, 'plugin_unload_failed');
     }
   }
 
@@ -852,7 +830,7 @@ export async function handlePluginSubcommand(input: {
         emit({ ok: true, removed: id }, `"${sanitizeDisplayText(id)}" is uninstalled.\n`);
         return 0;
       } catch (err) {
-        return emitError(whyNotDone(`"${id}" could not be uninstalled`, err), 1, 'uninstall_failed');
+        return emitNotDone(`"${id}" could not be uninstalled`, err, 'uninstall_failed');
       }
     }
 
@@ -892,8 +870,7 @@ export async function handlePluginSubcommand(input: {
         emit({ ok: true, index }, lines);
         return 0;
       } catch (err) {
-        if (err instanceof StoppedCallError) return emitError(err.message, 130, 'stopped');
-        return emitError(whyNotDone('The catalog could not be read', err), 1, 'browse_failed');
+        return emitNotDone('The catalog could not be read', err, 'browse_failed');
       }
     }
 
@@ -928,7 +905,7 @@ export async function handlePluginSubcommand(input: {
       }
       // Fail-closed security invariant: newly installed bundles ALWAYS start at `untrusted`.
       const trustTier: PluginTrustTier = 'untrusted';
-      const source: PinnedBundleSource = gitRef
+      const source: PinnedBundleSource = gitRef || isAddressForSsh(refLoc)
         ? { kind: 'git', location: refLoc, sha256, ref: gitRef }
         : /^https?:\/\//i.test(refLoc)
           ? { kind: 'url', location: refLoc, sha256 }
@@ -968,9 +945,8 @@ export async function handlePluginSubcommand(input: {
         await emitPluginChange(`${receipt.kind}:${receipt.id}`, { ok: true, installed: true, receipt }, text);
         return 0;
       } catch (err) {
-        if (err instanceof StoppedCallError) return emitError(err.message, 130, 'stopped');
         const isPin = err instanceof BundlePinRefusal;
-        return emitError(whyNotDone('Nothing was installed', err), isPin ? 2 : 1, isPin ? 'pin_refusal' : 'install_failed');
+        return emitNotDone('Nothing was installed', err, isPin ? 'pin_refusal' : 'install_failed', isPin ? 2 : 1);
       }
     }
 

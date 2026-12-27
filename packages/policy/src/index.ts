@@ -113,7 +113,7 @@ export {
   type ProductReachResult,
   type TurnInputParty,
 } from './product-reach.ts';
-export { ownsItsInput, walkInput, type CallOfTool } from './tool-input.ts';
+export { inputWithPaths, ownsItsInput, walkInput, type CallOfTool } from './tool-input.ts';
 export {
   parseSearchPath,
   pathRunsByItself,

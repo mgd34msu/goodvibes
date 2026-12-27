@@ -17,6 +17,7 @@ import {
   type PluginStructuredPanelContent,
 } from '@goodvibes/plugin-sdk';
 import type { JsonSchemaObject } from '../json-schema.ts';
+import { textOfValue } from '../script-texts.ts';
 import type { PluginHostCall } from './host-calls.ts';
 import type { LeftOutAddress } from './style-sheets.ts';
 import type {
@@ -805,7 +806,7 @@ export function normalizePanelRenderOutput(raw: unknown): PluginPanelRenderedOut
               const cells: string[] = [];
               for (let c = 0; c < columns.length; c += 1) {
                 const rawCell = rawRow[c];
-                cells.push(typeof rawCell === 'string' ? rawCell : rawCell == null ? '' : String(rawCell));
+                cells.push(textOfValue(rawCell ?? ''));
               }
               rows.push(cells);
             }
@@ -943,7 +944,7 @@ export function normalizePanelRenderOutput(raw: unknown): PluginPanelRenderedOut
       structured,
     };
   }
-  return { content: String(raw) };
+  return { content: textOfValue(raw) };
 }
 
 export interface BridgedPluginPanel {

@@ -156,13 +156,25 @@ const FILTER_KEYS = ['clean', 'smudge', 'process', 'required'] as const;
 type FilterKey = (typeof FILTER_KEYS)[number];
 type FilterDefinition = { -readonly [K in FilterKey]?: string } & { name: string; scopes: Set<string> };
 
+/** All that is set for filters: by turns whose setting it is and what it says. */
+async function askForFilters({ cwd, env, signal }: Pick<GitFilterInput, 'cwd' | 'env' | 'signal'>, scope: readonly string[]): Promise<readonly string[]> {
+  const ask = questionsAbout(cwd, env, signal);
+  const find = async (...options: readonly string[]): Promise<readonly string[] | undefined> => {
+    const { exitCode, fields, why } = await ask('config', ...options, '--includes', '--null', '--get-regexp', '^filter\\.');
+    if (exitCode === UNKNOWN_TO_GIT && options.includes('--show-scope')) return undefined;
+    if (exitCode > 1) throw new Error(`The filters of this repository could not be found: ${why}`);
+    return fields;
+  };
+  const found = await find(...scope, '--show-scope');
+  if (found) return found;
+  // Git before 2.26 doesn't say whose it is. What neither the computer nor the person has set like that counts as the repository's.
+  const [all = [], ofComputer = [], ofPerson = []] = await Promise.all([find(...scope), find('--system'), find('--global')]);
+  return all.flatMap((entry) => [ofComputer.includes(entry) ? 'system' : ofPerson.includes(entry) ? 'global' : 'local', entry]);
+}
+
 /** Git LFS packages of several systems put their filter into the settings of the computer, so those count too. */
-async function readFilterDefinitions(
-  { cwd, env, signal }: Pick<GitFilterInput, 'cwd' | 'env' | 'signal'>,
-  scope: readonly string[],
-): Promise<FilterDefinition[]> {
-  const { exitCode, fields, why } = await questionsAbout(cwd, env, signal)('config', ...scope, '--includes', '--null', '--show-scope', '--get-regexp', '^filter\\.');
-  if (exitCode > 1 && exitCode !== UNKNOWN_TO_GIT) throw new Error(`The filters of this repository could not be found: ${why}`);
+async function readFilterDefinitions(input: Pick<GitFilterInput, 'cwd' | 'env' | 'signal'>, scope: readonly string[]): Promise<FilterDefinition[]> {
+  const fields = await askForFilters(input, scope);
   const found = new Map<string, FilterDefinition>();
   for (let i = 0; i + 1 < fields.length; i += 2) {
     const entryScope = fields[i]!;

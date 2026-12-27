@@ -67,6 +67,7 @@ import { copyContextEdits, copyTurns, keysOfTurns } from './model-conversation.t
 import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 import { GO_ON_AFTER_PAUSE, PausedTurns } from './paused-turns.ts';
 import { withNothingHidden, withUnseenNamed } from './shown-question.ts';
+import { copyToolMemory } from './tool-memory.ts';
 
 /**
  * Clean module-load AsyncLocalStorage snapshot used to detach global outbox draining
@@ -2485,7 +2486,10 @@ export class SessionEngine {
       if (!sink.getSession(sourceSessionId)) throw noSuchChat();
       const overrides = this.getSessionOverrides(sourceSessionId);
       sink.importSessions({ sessions: [{ session: forked }] }, () => {
-        if (copied.length > 0) copyContextEdits(sink.db, sourceSessionId, forked.id, idMap);
+        if (copied.length > 0) {
+          copyContextEdits(sink.db, sourceSessionId, forked.id, idMap);
+          copyToolMemory(sink.db, sourceSessionId, forked.id);
+        }
         // Propagate security sessionOverrides (including monotonic turnInputParty pin & permissionMode), untrusted-content exposure AND retained taint ledger
         if (overrides && Object.keys(overrides).length > 0) sink.setSetting(`session.overrides.${forked.id}`, overrides);
         this.policy.exposure.inherit(sourceSessionId, forked.id);

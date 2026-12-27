@@ -58,6 +58,7 @@ import { PluginValues } from './plugin-values.ts';
 import { StepwiseWrites } from './stepwise-writes.ts';
 import { bringsVeryLongText, eventToStore } from './stored-events.ts';
 import { readHere, type TableQuery } from './table-reads.ts';
+import { ToolMemory } from './tool-memory.ts';
 import { hasTextsToMend, mendTexts, tornTexts } from './torn-texts.ts';
 import { keepTextsWhole } from './whole-texts.ts';
 import { wordsOf, type NextWord } from './word-index.ts';
@@ -325,6 +326,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** Takes many messages into a chat or out of it. */
   readonly chatChanges: ChatChanges;
   readonly pluginValues: PluginValues;
+  readonly toolMemory: ToolMemory;
   private closed = false;
 
   constructor(dbPath: string, options?: EventSinkOptions) {
@@ -409,6 +411,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     });
     this.chatChanges = new ChatChanges(this.db, this.stepwise, (message) => this.applyProjection({ type: 'message.upserted', message }, message.updatedAt));
     this.pluginValues = new PluginValues(this.db, this.stepwise, dbPath === ':memory:' ? undefined : dirname(dbPath), () => this.closed);
+    this.toolMemory = new ToolMemory(this.db, this.stepwise);
     if (dbPath !== ':memory:') {
       chmodPrivateFile(dbPath);
       chmodPrivateFile(`${dbPath}-wal`);

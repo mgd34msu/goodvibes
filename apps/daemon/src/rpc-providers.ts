@@ -1185,10 +1185,10 @@ export function registerProviderRpcs(
     riskClass: 'admin',
     description: 'Atomically reload installed sandboxed plugins in fresh QuickJS-WASM sandboxes: all of them, or with `id` only this one. What was unloaded runs again.',
     inputSchema: z.object({ id: z.string().trim().min(1).optional() }).optional(),
-    handler: async (p) => {
+    handler: async (p, call) => {
       const id = p?.id;
-      const plugins = await pluginHost.reload(id === undefined ? 'all' : [id], id);
-      emitPluginChangedEvent(daemon, 'reload', id);
+      const plugins = await pluginHost.reload(id === undefined ? 'all' : [id], id, call?.signal)
+        .finally(() => emitPluginChangedEvent(daemon, 'reload', id));
       return { ok: true, allowThirdPartyPlugins, activeVmCount: pluginHost.activeVmCount, plugins, commands: pluginHost.listCommands(), surfaces: pluginHost.getSurfaces() };
     },
   });

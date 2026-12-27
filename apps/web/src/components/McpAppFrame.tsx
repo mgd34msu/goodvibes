@@ -23,6 +23,8 @@ type Call = ReturnType<typeof useStepUpRpc>['callWithStepUp'];
 export interface PlaceOfPage {
   readonly server: string;
   readonly uri: string;
+  /** What it is called where it is chosen. */
+  readonly title?: string | undefined;
 }
 
 export interface McpAppFrameProps {
@@ -371,7 +373,7 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
   };
 
   const [asked] = hasLeft ? [] : wishes;
-  const title = told?.tool?.title ?? told?.tool?.name ?? uri;
+  const title = told?.tool?.title ?? told?.tool?.name ?? place.title ?? uri;
   const style = { width: '100%', height: Math.min(height, highestPage()), border: 0, display: 'block' } as const;
 
   return (
@@ -560,7 +562,7 @@ export function McpAppFrame({ client, page, sessionId, call, httpBaseUrl, isClos
           <Page
             key={`${opened} ${host.current.count} ${server} ${uri} ${sessionId ?? ''} ${callId ?? ''}`}
             client={client}
-            place={{ server, uri }}
+            place={{ server, uri, title: page?.title }}
             sessionId={sessionId}
             httpBaseUrl={httpBaseUrl}
             told={told}

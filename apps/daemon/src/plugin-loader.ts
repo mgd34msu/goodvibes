@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { HookRunWatcher, PluginLog, RiskClass } from '@goodvibes/contracts';
-import { doneOrAborted, inferProviderFamily } from '@goodvibes/driver-core';
+import { doneOrAborted, inferProviderFamily, orAborted } from '@goodvibes/driver-core';
 import {
   BUILTIN_PROVIDERS,
   isUnresolvedSecretRef,
@@ -1471,20 +1471,20 @@ export class DaemonPluginHost {
 
   /**
    * Atomically reload installed plugins and non-plugin bundles in fresh QuickJS-WASM sandboxes.
-   * Of those that were unloaded, all come back or the `wanted` ones. With `only` nothing else is looked at.
+   * Of those that were unloaded, all come back or the `wanted` ones. With `only` nothing else is looked at. After a `stop` it
+   * fails at once: what is up stays, and the plugin that was starting doesn't.
    */
-  async reload(wanted: 'all' | readonly string[] = 'all', only?: string): Promise<readonly PluginRuntimeStatus[]> {
-    // What is unloaded while this waits for its turn stays unloaded.
-    this.host.want(wanted);
-    const reload = await this.enqueueOp(async () => {
+  async reload(wanted: 'all' | readonly string[] = 'all', only?: string, stop?: AbortSignal): Promise<readonly PluginRuntimeStatus[]> {
+    const again = this.host.want(wanted);
+    const reload = this.enqueueOp(async () => {
       if (this.disposed) {
         throw new Error('DaemonPluginHost has been disposed.');
       }
-      const begun = await this.host.beginReload([], only, wanted);
+      const begun = await this.host.beginReload(again, only, wanted, stop);
       this.reconcileStaleSkillBundles();
       return begun;
     });
-    const statuses = await reload.statuses;
+    const statuses = await orAborted(reload.then((begun) => begun.statuses), stop);
     this.logWhatDoesNotRun(statuses);
     return statuses;
   }

@@ -556,8 +556,6 @@ describe('Core tools grep exclusions, edit-match, undo_edit, exec, and auto-repa
       const undoTool = reg.get('undo_edit')!;
       const actWithCtx = undoTool.describeActivity({}, { sessionId: 's-nb', workspaceRoot: ws });
       expect(actWithCtx.targetPaths).toEqual(['demo.ipynb']);
-      const actNoCtx = undoTool.describeActivity({});
-      expect(actNoCtx.targetPaths?.length).toBeGreaterThan(0);
 
       // M19: registerModuleTool forwards ctx.signal
       let capturedSignal: AbortSignal | undefined;
@@ -1062,34 +1060,6 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
       } finally {
         lexStore.close();
       }
-    } finally {
-      rmSync(ws, { recursive: true, force: true });
-    }
-  });
-
-  test('C12-D1 #9: undo_edit.describeActivity iterates newest-to-oldest without dropping sessions past 16', async () => {
-    const ws = makeTempDir('gv-undo-c12-');
-    try {
-      const state = new CoreToolSessionState();
-      const reg = new ToolRegistry();
-      reg.registerAll(createBuiltinCoreTools({ sessionState: state }));
-      const editTool = reg.get('edit')!;
-      const undoTool = reg.get('undo_edit')!;
-
-      for (let i = 0; i < 20; i += 1) {
-        const rel = i === 19 ? '.envrc' : `file-${i}.txt`;
-        writeFileSync(join(ws, rel), `before-${i}\n`);
-        const res = await editTool.execute(
-          { path: rel, target: `before-${i}`, replacement: `after-${i}` },
-          { sessionId: `sess-${i}`, workspaceRoot: ws, signal: new AbortController().signal },
-        );
-        expect(res.ok).toBe(true);
-      }
-
-      const actNoCtx = undoTool.describeActivity({}, { workspaceRoot: ws });
-      expect(actNoCtx.targetPaths?.length).toBe(20);
-      expect(actNoCtx.targetPaths?.[0]).toBe('.envrc');
-      expect(actNoCtx.targetPaths).toContain('file-0.txt');
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }

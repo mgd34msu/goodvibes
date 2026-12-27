@@ -464,7 +464,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
   // In-flight delegation slot reservations (prevents concurrency-cap TOCTOU across async worktree/hook awaits)
   const pendingDelegateReservations = new Set<string>();
-  const coreToolState = new CoreToolSessionState({ folderOf: (sessionId) => sessionFolder(sessionId, dataDir) });
+  const coreToolState = new CoreToolSessionState({ memory: sink.toolMemory, folderOf: (sessionId) => sessionFolder(sessionId, dataDir) });
   const activeTurnSignalsByTurnId = new Map<string, AbortSignal>();
   const activeTurnSignalsBySessionId = new Map<string, { readonly turnId: string; readonly signal: AbortSignal }>();
 
@@ -1223,6 +1223,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       createCodemodeTools({
         registry: tools,
         journal: sink,
+        memory: sink.toolMemory,
         invokeTool: async (toolName, args, ctx) => {
           const tool = tools.get(toolName, ctx.sessionId);
           if (!tool) throw new Error(`Unknown tool "${toolName}"`);

@@ -58,13 +58,15 @@ import {
   type PlaceOfFile,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
-import { firstChars, unrefTimer } from '@goodvibes/contracts';
+import { fileSizeText, firstChars, unrefTimer } from '@goodvibes/contracts';
+import { ChatMemoryHere, type ChatMemory } from './chat-memory.ts';
 import { isNoAccessError } from './file-search.ts';
 import { textToShow } from './file-text.ts';
 import { openToChange, putFile, readToChange } from './files-to-change.ts';
 import { findForTool, inspectReadPath, notAttached, notOpened, openForTool, openRegularFile, type SessionFiles } from './files-to-read.ts';
 import { aboutGhSignIn } from './gh-sign-in.ts';
 import { gitServersFor } from './git-servers.ts';
+import { KeptEdits, MAX_BYTES_OF_EDITS, MAX_EDITS_KEPT } from './kept-edits.ts';
 import { largeFile, type LargeFilePlace } from './large-files.ts';
 import { answerForModel, LongAnswer } from './long-answer.ts';
 import { paceProgress } from './mcp/progress.ts';
@@ -73,7 +75,7 @@ import { createRepoMapTool } from './repo-map.ts';
 import { createGlobTool, createGrepTool } from './search-tools.ts';
 import { HEAD_BYTES, MAX_TEXT_READ_BYTES, showFile, wholeSize } from './shown-file.ts';
 import { fromColumn, linesOfText, rangeOf, showFolder, type ReadInput } from './text-lines.ts';
-import type { UndoEntry } from './undo-change.ts';
+import type { NotedChange } from './undo-change.ts';
 import { WebPages } from './web-page.ts';
 import { searchServiceFor, searchWeb } from './web-search.ts';
 
@@ -93,6 +95,7 @@ export {
 } from './multi-workspace.ts';
 export { isSensitiveByOtherName, isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 export { allFilesIn } from './all-files.ts';
+export { ChatMemoryHere, type ChatMemory, type ItemToKeep, type KeptItem, type KindOfMemory } from './chat-memory.ts';
 export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
 export * from './pdf-pages.ts';
 export { beginningOfFile, bytesOfFile, countLines, readTextPart, type TextPart } from './large-files.ts';
@@ -412,9 +415,6 @@ const MAX_LABEL_COMMAND_CHARS = 160;
 const shortCommand = (command: string): string =>
   (command.length <= MAX_LABEL_COMMAND_CHARS ? command : `${firstChars(command, MAX_LABEL_COMMAND_CHARS - 1)}…`);
 
-const MAX_UNDO_PER_SESSION = 50;
-const MAX_UNDO_BYTES_PER_SESSION = 8 * 1024 * 1024;
-const MAX_UNDO_BYTES_GLOBAL = 32 * 1024 * 1024;
 export const MAX_CORE_TOOL_STATE_SESSIONS = 128;
 export const MAX_RETAINED_EXITED_BG_PROCESSES_PER_SESSION = 16;
 export const MAX_RETAINED_EXITED_BG_PROCESSES_GLOBAL = 64;
@@ -441,24 +441,10 @@ interface BackgroundProcessRecord {
   readonly mark: ProgramMark;
 }
 
-function touchLruMap<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
-  map.delete(key);
-  map.set(key, value);
-  while (map.size > maxEntries) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
-  }
-}
-
-/**
- * Bounded per-session state container for daemon-singleton built-in core tools
- * (`undo_edit`, `todo`, `bg_exec`, and `repl`). Enforces cross-session LRU caps
- * and exposes `clearSession(sessionId)` for `session.deleted` cleanup.
- */
+/** What the built-in tools have of each session, until `clearSession`. */
 export class CoreToolSessionState {
-  readonly undoStacks = new Map<string, UndoEntry[]>();
-  readonly todoLists = new Map<string, TodoItem[]>();
+  /** What `todo` and `undo_edit` keep. */
+  readonly memory: ChatMemory;
   readonly bgProcesses = new Map<string, BackgroundProcessRecord>();
   readonly replHistory: ReplHistoryStore;
   readonly maxSessions: number;
@@ -470,7 +456,9 @@ export class CoreToolSessionState {
     readonly maxSessions?: number | undefined;
     readonly maxExitedBgGlobal?: number | undefined;
     readonly folderOf?: ((sessionId: string) => string | undefined) | undefined;
+    readonly memory?: ChatMemory | undefined;
   }) {
+    this.memory = options?.memory ?? new ChatMemoryHere();
     this.folderOf = options?.folderOf ?? ((sessionId) => sessionFolder(sessionId));
     this.maxSessions = Math.max(1, Math.floor(options?.maxSessions ?? MAX_CORE_TOOL_STATE_SESSIONS));
     this.maxExitedBgGlobal = Math.max(1, Math.floor(options?.maxExitedBgGlobal ?? MAX_RETAINED_EXITED_BG_PROCESSES_GLOBAL));
@@ -497,8 +485,7 @@ export class CoreToolSessionState {
   }
 
   clearSession(sessionId: string): void {
-    this.undoStacks.delete(sessionId);
-    this.todoLists.delete(sessionId);
+    this.memory.forget(sessionId);
     this.replHistory.clearSession(sessionId);
     for (const [id, rec] of [...this.bgProcesses.entries()]) {
       if (rec.sessionId !== sessionId) continue;
@@ -511,9 +498,8 @@ export class CoreToolSessionState {
     }
   }
 
+  /** When the program ends. What is kept for the chats stays. */
   clearAll(): void {
-    this.undoStacks.clear();
-    this.todoLists.clear();
     this.replHistory.clear();
     for (const [id, rec] of [...this.bgProcesses.entries()]) {
       if (rec.exitCode === null) {
@@ -635,8 +621,8 @@ export function createBuiltinCoreTools(options?: {
   };
 
   const sessionState = options?.sessionState ?? new CoreToolSessionState();
-  const undoStacks = sessionState.undoStacks;
-  const todoLists = sessionState.todoLists;
+  const { memory } = sessionState;
+  const keptEdits = new KeptEdits(memory);
   const bgProcesses = sessionState.bgProcesses;
 
   /** For `describeActivity` of a command. Without the sandbox only one in the background gets the session's folder. */
@@ -701,36 +687,19 @@ export function createBuiltinCoreTools(options?: {
     }
   };
 
-  const noteChange = (sessionId: string, path: string, change: UndoEntry['change']): string | undefined => {
-    const stack = undoStacks.get(sessionId) ?? [];
-    stack.push({ path, change, bytes: typeof change === 'string' ? 0 : change.bytes });
-    let sessionBytes = stack.reduce((acc, e) => acc + e.bytes, 0);
-    while (stack.length > MAX_UNDO_PER_SESSION || (stack.length > 1 && sessionBytes > MAX_UNDO_BYTES_PER_SESSION)) {
-      const evicted = stack.shift();
-      if (evicted) sessionBytes -= evicted.bytes;
-    }
-    touchLruMap(undoStacks, sessionId, stack, sessionState.maxSessions);
-    let globalBytes = 0;
-    for (const s of undoStacks.values()) {
-      for (const e of s) globalBytes += e.bytes;
-    }
-    if (globalBytes > MAX_UNDO_BYTES_GLOBAL) {
-      for (const [sid, s] of [...undoStacks.entries()]) {
-        while (globalBytes > MAX_UNDO_BYTES_GLOBAL && s.length > 0) {
-          if (sid === sessionId && s.length === 1) break;
-          const evicted = s.shift();
-          if (evicted) globalBytes -= evicted.bytes;
-        }
-        if (s.length === 0) undoStacks.delete(sid);
-        if (globalBytes <= MAX_UNDO_BYTES_GLOBAL) break;
-      }
+  /** The file is saved by now, so the edit doesn't fail when this does. */
+  const noteChange = async (sessionId: string, path: string, change: NotedChange): Promise<string | undefined> => {
+    try {
+      await keptEdits.note(sessionId, path, change);
+    } catch (err) {
+      return `\`undo_edit\` can't take this change back, because it could not be noted: ${err instanceof Error ? err.message : String(err)}`;
     }
     return change === 'too large' ? 'This change is too large for `undo_edit` to take it back.' : undefined;
   };
 
   const change = (what: FileChange, ctx: ToolExecutionContext): Promise<ToolRunOutput> => changeFile(what, {
     open: (isLastTry) => openToChange(ctx, what, isLastTry, (path, changed) => noteChange(ctx.sessionId, path, changed)),
-    maxKept: MAX_UNDO_BYTES_PER_SESSION,
+    maxKept: MAX_BYTES_OF_EDITS,
   }, ctx);
 
   /** What `read` gives of a file it has opened. */
@@ -882,37 +851,18 @@ export function createBuiltinCoreTools(options?: {
         }
         return absPath;
       };
-      const inferredTargets: string[] = [];
-      if (actCtx?.sessionId) {
-        const stack = undoStacks.get(actCtx.sessionId);
-        const top = stack?.[stack.length - 1];
-        if (top) inferredTargets.push(formatTarget(top.path));
-      } else {
-        const seen = new Set<string>();
-        const stacks = [...undoStacks.values()];
-        for (let i = stacks.length - 1; i >= 0; i -= 1) {
-          const stack = stacks[i]!;
-          const top = stack[stack.length - 1];
-          if (!top) continue;
-          const formatted = formatTarget(top.path);
-          if (!seen.has(formatted)) {
-            seen.add(formatted);
-            inferredTargets.push(formatted);
-          }
-        }
-      }
-      const primary = inferredTargets[0];
+      const last = actCtx?.sessionId === undefined ? undefined : keptEdits.list(actCtx.sessionId).at(-1);
+      const target = last && formatTarget(last.path);
       return {
-        label: `Undoing edit${primary ? ` on ${primary}` : ''}`,
-        detail: primary,
-        ...(inferredTargets.length > 0 ? { targetPaths: inferredTargets } : {}),
+        label: `Undoing edit${target ? ` on ${target}` : ''}`,
+        detail: target,
+        ...(target ? { targetPaths: [target] } : {}),
       };
     },
     async execute(input, ctx) {
-      const stack = undoStacks.get(ctx.sessionId);
-      if (!stack || stack.length === 0) {
-        return { ok: false, output: '', error: 'No edit snapshots available to undo in this session.' };
-      }
+      const edits = keptEdits.list(ctx.sessionId);
+      const whatIsKept = `The last ${MAX_EDITS_KEPT} edits made in this session are kept, ${fileSizeText(MAX_BYTES_OF_EDITS)} of them at most.`;
+      if (edits.length === 0) return { ok: false, output: '', error: `There is no edit to take back. ${whatIsKept}` };
       let wanted: string | undefined;
       if (input.path) {
         const checkedWanted = inspectWorkspacePath(ctx, input.path, {
@@ -924,12 +874,8 @@ export function createBuiltinCoreTools(options?: {
         }
         wanted = checkedWanted.fullPath;
       }
-      let idx = stack.length - 1;
-      if (wanted) {
-        while (idx >= 0 && stack[idx]!.path !== wanted) idx -= 1;
-      }
-      if (idx < 0) return { ok: false, output: '', error: `No undo snapshot found for ${input.path}` };
-      const entry = stack[idx]!;
+      const entry = edits.findLast(({ path }) => wanted === undefined || path === wanted);
+      if (!entry) return { ok: false, output: '', error: `There is no edit of ${input.path} to take back. ${whatIsKept}` };
       // Re-validate entry.path is still inside an allowed writable workspace root and non-symlink BEFORE splicing
       let rel = entry.path;
       let inspected: WorkspacePathInspection;
@@ -963,24 +909,21 @@ export function createBuiltinCoreTools(options?: {
         return { ok: false, output: '', error: inspected.error };
       }
       rel = relative(inspected.matchedRoot, entry.path);
-      const forget = (): void => {
-        const at = stack.indexOf(entry);
-        if (at >= 0) stack.splice(at, 1);
-        if (stack.length === 0) undoStacks.delete(ctx.sessionId);
-      };
-      if (typeof entry.change === 'string') {
+      const forget = (): void => keptEdits.forget(ctx.sessionId, entry.name);
+      const noted = keptEdits.read(ctx.sessionId, entry.name);
+      if (typeof noted === 'string') {
         forget();
         return {
           ok: false,
           output: '',
-          error: entry.change === 'made'
+          error: noted === 'made'
             ? `File ${rel} did not exist before write; delete manually if desired.`
             : `The last edit of ${rel} changed more than is kept, so it can't be taken back.`,
         };
       }
       try {
         const found = await readToChange(inspected, rel, 'restore');
-        const restored = await restore(rel, entry.change, found?.bytes, ctx.signal);
+        const restored = await restore(rel, noted, found?.bytes, ctx.signal);
         if (typeof restored === 'string') return { ok: false, output: '', error: restored };
         const { bytes, isLater, shown } = restored;
         await putFile(ctx, entry.path, { bytes, label: rel, action: 'restore', signal: ctx.signal, found: found?.stat });
@@ -1279,16 +1222,9 @@ export function createBuiltinCoreTools(options?: {
           text: it.text.trim(),
           status: it.status,
         }));
-        if (items.length === 0) {
-          todoLists.delete(ctx.sessionId);
-        } else {
-          touchLruMap(todoLists, ctx.sessionId, items, sessionState.maxSessions);
-        }
+        memory.keep(ctx.sessionId, 'plan', [{ name: 'items', value: items.length > 0 ? JSON.stringify(items) : undefined }]);
       }
-      const list = todoLists.get(ctx.sessionId) ?? [];
-      if (list.length > 0) {
-        touchLruMap(todoLists, ctx.sessionId, list, sessionState.maxSessions);
-      }
+      const list = JSON.parse(memory.list(ctx.sessionId, 'plan')[0]?.value ?? '[]') as readonly TodoItem[];
       const formatted = list.map((it) => `[${it.status === 'done' ? 'x' : it.status === 'in_progress' ? '~' : ' '}] ${it.id}: ${it.text}`).join('\n');
       return { ok: true, output: formatted || '(empty work plan)', summary: `${list.filter((it) => it.status === 'done').length} of ${list.length} done` };
     },

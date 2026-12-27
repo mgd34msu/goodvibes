@@ -46,6 +46,12 @@ const SENTENCES: Readonly<Record<Reason, string>> = {
   fault: 'has a fault',
 };
 
+/** The same when GoodVibes wants to read what is written there. */
+export const LISTEN_SENTENCES: typeof SENTENCES = {
+  ...SENTENCES,
+  forbidden: 'does not let GoodVibes read there',
+};
+
 /** What Slack answers when the same request may work a moment later. */
 export const SLACK_FOR_NOW = /^(?:rate_?limited|internal_error|fatal_error|service_unavailable|request_timeout)$/;
 
@@ -170,3 +176,9 @@ export function noAnswerOf(service: string, err: unknown): NoAnswer | undefined 
 
 /** The error when no answer came, or the message of any other error as it is. */
 export const errorText = (service: string, err: unknown): string => noAnswerOf(service, err)?.text ?? (err instanceof Error ? err.message : String(err));
+
+/** What a service says of itself ends as it likes, and has to end as a sentence before another one. */
+export const asSentence = (text: string): string => (/[.!?…]\s*$/.test(text) ? text.trim() : `${text.trim()}.`);
+
+/** A socket that ended before it could be used. */
+export const notOpenedText = (service: string, why = ''): string => asSentence(`The connection to ${service} could not be opened${why.trim() ? `: ${why}` : ''}`);

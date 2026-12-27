@@ -18,6 +18,8 @@ export interface MessagingChannel {
   readonly missingSecrets?: readonly string[] | undefined;
   /** Why what was written while nothing listened can't be fetched, or what of it was left out, in whole sentences. */
   readonly missedProblem?: string | undefined;
+  /** Why nothing comes from it now though it should be listened to, in whole sentences. */
+  readonly listenProblem?: string | undefined;
   /** Only added accounts can write to GoodVibes here. */
   readonly accountRequired?: boolean | undefined;
   readonly allowedSenderIds?: readonly string[] | undefined;
@@ -219,6 +221,10 @@ export function channelListener({ kind, target }: Pick<MessagingChannel, 'kind' 
   if (kind === 'discord') return { start: 'channels.discord.startGateway', stop: 'channels.discord.stopGateway' };
   return undefined;
 }
+
+/** While its service can't be reached, nothing comes from a channel, though GoodVibes goes on trying. */
+export const listeningText = ({ listenerActive, listenProblem }: Pick<MessagingChannel, 'listenerActive' | 'listenProblem'>): 'listening' | 'not listening' =>
+  (listenerActive && !listenProblem ? 'listening' : 'not listening');
 
 /** Which secrets a channel still waits for, if any. */
 export function missingSecretsText({ missingSecrets: missing = [] }: Pick<MessagingChannel, 'missingSecrets'>): string | undefined {

@@ -8,9 +8,9 @@ import {
   type WsClientFrame,
   type WsServerFrame,
 } from '@goodvibes/contracts';
-import { SOCKET_FILES_CHARS } from '@goodvibes/contracts/rpc-parts';
+import { ANSWER_LATER_STATUS, CALL_ENDED, SOCKET_FILES_CHARS, type CallFate } from '@goodvibes/contracts/rpc-parts';
 import { isLoopbackRelayHost } from '@goodvibes/relay-protocol';
-import { callUntilAnswered, type CallLine, type CallRequest, type WaitingCall } from './answered-call.ts';
+import { callUntilAnswered, resultOf, type CallLine, type CallRequest, type WaitingCall } from './answered-call.ts';
 import {
   checkProtocolCompatibility,
   PROTOCOL_VERSION,
@@ -1155,7 +1155,23 @@ export class GoodVibesClient {
     });
   }
 
-  /** Makes one request over the connection in use, and waits for its answer until `signal` aborts. */
+  /** Resolves once the service says over the event stream that a call has ended. Rejects when the stream breaks, or the call is given up. */
+  private endOf(callId: string, stream: AbortSignal, signal: AbortSignal): Promise<void> {
+    const ended = new Promise<void>((resolve, reject) => {
+      const unsubscribe = this.subscribeEvents(({ event }) => {
+        const said = event as { readonly type: string; readonly callId?: unknown };
+        if (said.type === CALL_ENDED && said.callId === callId) resolve();
+      });
+      AbortSignal.any([signal, stream]).addEventListener('abort', () => {
+        unsubscribe();
+        reject(signal.aborted ? signal.reason : new NotReachedError());
+      }, { once: true });
+    });
+    ended.catch(() => {});
+    return ended;
+  }
+
+  /** Makes one request over the connection in use, and waits for its answer until `signal` aborts, which it does at the end of the call. */
   private async sendRequest({
     method, params, callId, idempotencyKey, stepUpAssertion, repeatable, signal, onMoved,
   }: CallRequest): Promise<unknown> {
@@ -1177,6 +1193,10 @@ export class GoodVibesClient {
     if (t.activeTransport === 'sse' || useRelayTransport) {
       // All of a call goes to where it began, also when it takes several requests
       const { relayTunnel: tunnel, connectGen } = t;
+      const events = useRelayTransport ? undefined : t.sseAbort?.signal;
+      const stream = events?.aborted === false ? this.options.stream : undefined;
+      const id = stream ? callId ?? newIdempotencyKey() : callId;
+      const hasEnded = events && stream && id ? this.endOf(id, events, signal) : undefined;
       const base = this.resolveCurrentHttpBaseUrl();
       const sendOverRelay: SendRequest = async (path, init) => {
         if (!tunnel || !tunnel.isConnected) {
@@ -1209,7 +1229,8 @@ export class GoodVibesClient {
         method,
         params,
         token: this.getTokenForRoute(t.activeRoute),
-        callId,
+        callId: id,
+        stream,
         idempotencyKey,
         stepUpAssertion: serializedStepUpAssertion,
         repeatable,
@@ -1223,6 +1244,15 @@ export class GoodVibesClient {
       if (removal) {
         this.endAsRemoved(removal, connectGen);
         throw removal;
+      }
+      if (hasEnded && res.status === ANSWER_LATER_STATUS) {
+        await hasEnded;
+        const fate = await this.sendRequest({
+          method: 'calls.follow', params: { callId: id, method, waitMs: 0 }, repeatable: true, signal, onMoved,
+        }) as CallFate;
+        // A service that has started anew meanwhile knows nothing of it
+        if (fate.state !== 'done') throw new NotReachedError();
+        return resultOf(fate.outcome);
       }
       return resultIn(res);
     }

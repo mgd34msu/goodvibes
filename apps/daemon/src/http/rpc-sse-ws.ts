@@ -1,6 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { compactWireIds } from '@goodvibes/client-runtime';
 import {
+  ANSWER_LATER_STATUS,
+  CALL_ENDED,
   EventDomainSchema,
   eventWithFilesUpTo,
   getEventDomain,
@@ -85,6 +88,18 @@ const holdsPiecesBack = (browser: string | null): boolean => browser !== null &&
 const MORE_AFTER_MS = [30, 220, 750] as const;
 /** Apps up to 4.4.0 end the stream at a line over 4 MB, `data: ` counted, and get to the same line again. */
 const OLDER_CLIENT_LINE_CHARS = 4 * 1024 * 1024 - 16;
+/** So long a request waits for the end of its call where the app can be told of that later. After it the answer takes one more request. */
+const REQUEST_HELD_MS = 100;
+
+async function takesLongerThan(work: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const later = new Promise<true>((resolve) => { timer = setTimeout(() => resolve(true), ms); });
+  try {
+    return await Promise.race([work.then(() => false), later]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function* partsOf(head: string, json: string | LongJson): Generator<string> {
   yield head;
@@ -930,9 +945,12 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           unsubLive = sink.subscribeLiveDelta((env) => feed.live(env));
           const streamName = url.searchParams.get('stream');
           if (textsOnce && pieces && streamName) {
-            forgetStream = auth.eventStreams.add(principal, streamName, (detail) => {
-              pieces.loads(detail.session.id, detail.cursor);
-              textsOnce.loads(detail);
+            forgetStream = auth.eventStreams.add(principal, streamName, {
+              loads: (detail) => {
+                pieces.loads(detail.session.id, detail.cursor);
+                textsOnce.loads(detail);
+              },
+              tell: (note) => { clientHandle.sendCustomEvent?.(note); },
             });
           }
           const readFeed = (): Promise<void> => feed.readOn().catch(() => clientHandle.close());
@@ -1122,7 +1140,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
   };
 
   const handleRpcPost: RpcSseWsHandlers['handleRpcPost'] = (req, httpCtx, helpers) => {
-    const { allowedCorsOrigin, withCors, isAllowedForRequest, classifyRequestTransport, evaluateDaemonStepUp } = helpers;
+    const { url, allowedCorsOrigin, withCors, isAllowedForRequest, classifyRequestTransport, evaluateDaemonStepUp } = helpers;
     const syncAuthRes = auth.resolveRequestAuth(req);
     const needsAsyncCfAuth = !syncAuthRes && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
     if (!syncAuthRes && !needsAsyncCfAuth) return withCors(new Response('Unauthorized', { status: 401 }));
@@ -1272,7 +1290,8 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       }
       const login = { ...liveAuth, relayCode: req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined, isRelayed: reqIsRelayed };
       const callId = typeof rec['callId'] === 'string' && rec['callId'].length <= 256 ? rec['callId'] : undefined;
-      const res = await requestPrincipalStorage.run(livePrincipal, () =>
+      const principalScope = toPrincipalIdempotencyScope(livePrincipal);
+      const work = requestPrincipalStorage.run(livePrincipal, () =>
         requestLoginStorage.run(login, () =>
           requestTransportStorage.run(reqTransport, () =>
             requestRpcTransportStorage.run('http', () =>
@@ -1283,7 +1302,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
                     cleanParams,
                     idempotencyKey,
                     (method, riskClass) => auth.authorizeDaemonRpc(livePrincipal, method, riskClass),
-                    toPrincipalIdempotencyScope(livePrincipal),
+                    principalScope,
                     callId,
                   );
                   // A step run for another machine ends when that machine drops the request, unless it can ask after it by its name.
@@ -1294,6 +1313,17 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           ),
         ),
       );
+      const stream = url.searchParams.get('stream');
+      if (callId && stream && await takesLongerThan(work, REQUEST_HELD_MS) && auth.eventStreams.has(livePrincipal, stream)) {
+        const tellEnd = (): void => auth.eventStreams.tell(livePrincipal, stream, {
+          seq: 0,
+          eventId: `live_${randomUUID().slice(0, 12)}`,
+          ts: clockNow(),
+          event: { type: CALL_ENDED, callId },
+        });
+        if (registry.letGoOfCall(principalScope, callId, tellEnd)) return withCors(Response.json({ ok: true }, { status: ANSWER_LATER_STATUS }));
+      }
+      const res = await work;
       return withCors(Response.json(res, { status: res.ok ? 200 : res.status }));
     })();
   };

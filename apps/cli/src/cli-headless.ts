@@ -482,6 +482,12 @@ export function streamJsonLine(env: EventEnvelope, omitAccumulated: boolean): st
   return `${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ...env, event })}\n`;
 }
 
+/** What became of a chat in which nothing goes on any more. Only a move to another computer closes one. */
+function endOfChat(event: EventEnvelope['event']): string | undefined {
+  if (event.type === 'session.deleted') return 'The chat was deleted';
+  return event.type === 'session.updated' && event.session.status === 'closed' ? 'The chat was moved to another computer' : undefined;
+}
+
 export function classifyTurnFailureStopReason(errorMessage: string): HeadlessStopReason {
   if (saysToolsFailed(errorMessage)) return 'error';
   const lower = errorMessage.toLowerCase();
@@ -1150,8 +1156,10 @@ export async function executeHeadlessRun(
           targetTurnId = env.event.turnId;
           promoteIntakeRecord({ queued: false, messageId: queuedMessageId, turnId: env.event.turnId });
         } else if (env.event.type === 'queue.deleted' && env.event.itemId === queuedMessageId) {
-          emitCancelled();
-          finish(exitCodeForStopReason('cancelled'));
+          endCancelled('', 'The message was deleted while it waited, so the agent never got it.');
+        } else {
+          const end = endOfChat(env.event);
+          if (end) endCancelled('', `${end} before the message had its turn.`);
         }
         return;
       }
@@ -1172,6 +1180,12 @@ export async function executeHeadlessRun(
         isAfterCut = false;
         emittedTextDelta = true;
         out(ttyAnsiStripper ? ttyAnsiStripper.feed(env.event.delta) : env.event.delta);
+      }
+
+      const end = endOfChat(env.event);
+      if (end) {
+        endCancelled(replySoFar(), `${end} before the answer was done.`);
+        return;
       }
 
       if (env.event.type === 'turn.usage') {

@@ -715,12 +715,14 @@ export class SessionEngine {
     );
   }
 
-  private emitSettingsUpdated(): void {
+  /** Tells every open app the settings it shows on its pages, and that one has changed. */
+  tellSettings(): void {
     this.sink.commit([{
       event: {
         type: 'settings.updated',
-        permissionMode: this.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
-        autonomyLevel: this.getAutonomyLevel(),
+        permissionMode: this.permissionModeOf(undefined),
+        autonomyLevel: this.policy.clampAutonomyLevel(this.getAutonomyLevel()),
+        reasoningEffort: this.sink.getReasoningEffort(),
         defaultDriver: this.sink.getSetting<DriverId>('drivers.default', 'native'),
         providerDrivers: this.sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
       },
@@ -730,13 +732,13 @@ export class SessionEngine {
   setPermissionMode(mode: PermissionMode, autonomyLevel?: AutonomyLevel): PermissionMode {
     this.sink.setSetting('permissions.mode', mode);
     this.sink.setSetting('autonomy.level', autonomyLevel ?? permissionModeToAutonomyLevel(mode));
-    this.emitSettingsUpdated();
+    this.tellSettings();
     return mode;
   }
 
   setDefaultDriver(driverId: DriverId): DriverId {
     this.sink.setSetting('drivers.default', driverId);
-    this.emitSettingsUpdated();
+    this.tellSettings();
     return driverId;
   }
 
@@ -745,11 +747,11 @@ export class SessionEngine {
     const cleaned = typeof model === 'string' ? model.trim() : '';
     if (!cleaned || cleaned.toLowerCase() === 'auto') {
       this.sink.deleteSetting(key);
-      this.emitSettingsUpdated();
+      this.tellSettings();
       return null;
     }
     this.sink.setSetting(key, cleaned);
-    this.emitSettingsUpdated();
+    this.tellSettings();
     return cleaned;
   }
 
@@ -784,7 +786,7 @@ export class SessionEngine {
     }
     updated[canonical] = driverId;
     this.sink.setSetting('drivers.providers', updated);
-    this.emitSettingsUpdated();
+    this.tellSettings();
     return updated;
   }
 

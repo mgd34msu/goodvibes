@@ -23,6 +23,7 @@ import type {
   ProgramServer,
   ProjectRecord,
   QueuedMessageRecord,
+  ReasoningEffort,
   SessionDetailSnapshot,
   SessionEvent,
   SessionNote,
@@ -91,6 +92,8 @@ export interface ClientRuntimeState {
   readonly isLoaded?: boolean | undefined;
   readonly permissionMode: PermissionMode;
   readonly autonomyLevel: AutonomyLevel;
+  /** How much models that can think do so, unless their program or chat has a level of its own. Missing while none was chosen. */
+  readonly reasoningEffort?: ReasoningEffort | undefined;
   readonly defaultDriver: DriverId;
   readonly providerDrivers: Readonly<Record<string, DriverId>>;
   readonly drivers: readonly DriverStatusRecord[];
@@ -454,6 +457,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     isLoaded: true,
     permissionMode: snap.permissionMode,
     autonomyLevel: snap.autonomyLevel ?? permissionModeToAutonomyLevel(snap.permissionMode),
+    reasoningEffort: snap.reasoningEffort,
     defaultDriver: snap.defaultDriver,
     providerDrivers: snap.providerDrivers,
     drivers: snap.drivers,
@@ -1731,6 +1735,7 @@ export function applySessionEvent(
         ...state,
         permissionMode: ev.permissionMode,
         autonomyLevel: ev.autonomyLevel ?? permissionModeToAutonomyLevel(ev.permissionMode),
+        reasoningEffort: ev.reasoningEffort,
         defaultDriver: ev.defaultDriver,
         providerDrivers: ev.providerDrivers,
       };

@@ -13,6 +13,7 @@ import type { GeminiExplicitCacheManager } from './prompt-cache.ts';
 import { endOfAnswer, reasonInWords, StoppedByRules } from './answer-end.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
+import { isWishRefused, wishFor, type WishedFields } from './wished-fields.ts';
 import {
   asRecord,
   classifyResponseStream,
@@ -94,6 +95,7 @@ export async function callGemini(
   customProviderIds?: ReadonlySet<string> | undefined,
   /** How the model thinks, as the model list has it. */
   thinking?: ListedThinking | undefined,
+  wished?: WishedFields | undefined,
 ): Promise<ParsedLlmResponse> {
   const modelId = stripProviderPrefix(model, customProviderIds).replace(/^models\//i, '').trim();
   const url = `${endpoint.baseUrl.replace(/\/$/, '')}/models/${encodeSafePathSegment(modelId, 'Gemini model ID')}:streamGenerateContent?alt=sse`;
@@ -164,6 +166,8 @@ export async function callGemini(
   if (endpoint.apiKey) setHeaderCaseInsensitive(headers, 'x-goog-api-key', endpoint.apiKey);
   const levelKey = `${endpoint.baseUrl} ${modelId}`;
   let thinkingConfig = WITHOUT_LEVEL.has(levelKey) ? undefined : resolveGeminiThinkingConfig(thinking, reasoningEffort);
+  let maxOutputTokens = wishFor(levelKey, 'maxOutputTokens', wished?.longest);
+  let temperature = wishFor(levelKey, 'temperature', wished?.temperature);
 
   const geminiToolsPayload = tools.length > 0
     ? [{
@@ -187,11 +191,13 @@ export async function callGemini(
       })
     : undefined;
 
+  const generationConfig = (): Record<string, unknown> | undefined =>
+    (thinkingConfig || maxOutputTokens || temperature !== undefined ? { thinkingConfig, maxOutputTokens, temperature } : undefined);
   const buildGeminiBody = (cacheName: string | undefined): Record<string, unknown> => ({
     ...(cacheName ? { cachedContent: cacheName } : {}),
     ...(!cacheName && systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
     contents,
-    ...(thinkingConfig ? { generationConfig: { thinkingConfig } } : {}),
+    generationConfig: generationConfig(),
     ...(!cacheName && geminiToolsPayload ? { tools: geminiToolsPayload } : {}),
   });
 
@@ -242,6 +248,10 @@ export async function callGemini(
             endpoint.apiKey ? { baseUrl: endpoint.baseUrl, apiKey: endpoint.apiKey } : undefined,
           );
           activeCachedContentName = undefined;
+        } else if (isWishRefused(err, levelKey, 'maxOutputTokens', maxOutputTokens)) {
+          maxOutputTokens = undefined;
+        } else if (isWishRefused(err, levelKey, 'temperature', temperature)) {
+          temperature = undefined;
         } else if (thinkingConfig && isLevelRefused(err)) {
           WITHOUT_LEVEL.add(levelKey);
           thinkingConfig = undefined;
@@ -249,6 +259,8 @@ export async function callGemini(
           throw err;
         }
       }
+
+      wished?.onTaken?.(maxOutputTokens);
 
       let text = '';
       const kept = new KeptInMemory(WHOLE_REPLY);

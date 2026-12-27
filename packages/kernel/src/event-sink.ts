@@ -69,6 +69,7 @@ import {
   foldSearchText,
   holdsEveryTerm,
   permissionModeToAutonomyLevel,
+  ReasoningEffortSchema,
   RPC_RESEND_WITHIN_MS,
   withProgress,
   withToolAttachments,
@@ -96,6 +97,7 @@ import {
   type PreviewTargetRecord,
   type ProjectRecord,
   type QueuedMessageRecord,
+  type ReasoningEffort,
   type SessionDetailSnapshot,
   type SessionEvent,
   type SessionNote,
@@ -2936,6 +2938,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       : permissionModeToAutonomyLevel(permissionMode);
   }
 
+  /** How much models that can think do so, unless their program or chat has a level of its own. Missing while none was chosen. */
+  getReasoningEffort(): ReasoningEffort | undefined {
+    return ReasoningEffortSchema.safeParse(this.getSetting<unknown>('model.reasoningEffort', undefined)).data;
+  }
+
   getShellSnapshot(): ShellSnapshot {
     this.flushStreamingDeltas([]);
     const permissionMode = this.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
@@ -2946,6 +2953,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       computerName: this.computerName(),
       permissionMode,
       autonomyLevel,
+      reasoningEffort: this.getReasoningEffort(),
       defaultDriver: this.getSetting<DriverId>('drivers.default', 'native'),
       providerDrivers: this.getSetting<Record<string, DriverId>>('drivers.providers', {}),
       drivers: this.driverStatuses,

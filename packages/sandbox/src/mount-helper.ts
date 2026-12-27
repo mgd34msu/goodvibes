@@ -613,7 +613,8 @@ sub mount_all {
 /**
  * What every helper in Perl needs to answer the calls that come to it. The program around it has `remove`, `move`,
  * `make_file`, `make_folder` and `act_more`. Each of them returns the error for the command, 0 for none, and nothing to let
- * the call go on. `open_project` returns whether something closed has been opened, so that it is worth another try.
+ * the call go on. `is_elsewhere` says of a call at once that it goes on. `open_project` returns whether something closed has been
+ * opened, so that it is worth another try.
  */
 export const PERL_ANSWERS = String.raw`
 my $goes_nowhere;
@@ -622,6 +623,10 @@ sub answer {
   ioctl $calls, 0xC0502100, $request or return;
   my ($id, $who, undef, $number, undef, undef, @given) = unpack 'Q L L l L Q Q6', $request;
   $asker = $who;
+  if (!$goes_nowhere && is_elsewhere($number, \@given)) {
+    my $goes_on = pack 'Q q l L', $id, 0, 0, 1;
+    return if ioctl $calls, 0xC0182101, $goes_on;
+  }
   # An older kernel lets a signal end the wait, and the same call is made once more. It has been done already.
   # Perl has made the text longer than what was asked, with whatever was in its memory.
   my $same = $who . substr $request, 8, 72;
@@ -672,6 +677,19 @@ sub memory {
   my $to = pack 'P Q', $text, $length;
   my $from = pack 'Q4', $at, $first, $at + $first, $length - $first;
   return syscall($n{process_vm_readv}, $asker, $to, 1, $from, 2, 0) > 0 ? $text : undef;
+}
+# A path of the program. Nearly every one ends on the page of memory that it begins on, and to read the next one takes as long again.
+sub text_at {
+  my ($at) = @_;
+  my $here = 4096 - ($at & 4095);
+  my $text = memory($at, $here) // return;
+  my $end = index $text, "\0";
+  if ($end < 0 && $here < 4096) {
+    $text .= memory($at + $here, 4096 - $here) // return;
+    $end = index $text, "\0";
+  }
+  # The kernel says that such a long one is no path.
+  return $end < 0 ? undef : substr $text, 0, $end;
 }
 
 sub umask_of {
@@ -750,7 +768,7 @@ sub answered {
  */
 export const PERL_WATCHER = String.raw`
 # A folder of the command's own is in %known by its number, and in %apart_from by the real one it stands in for.
-our ($calls, $space, $own_space, $view, $whole, @top, %known, %apart_from, %watched, %made_in, %guarded, $asker, $request, %untold, @with_trees, @with_modules, %module_at, $has_own, $has_free, %closed, @asked);
+our ($calls, $space, $own_space, $view, $view_open, $whole, @top, %known, %apart_from, %watched, %made_in, %guarded, $asker, $request, %untold, @with_trees, @with_modules, %module_at, $has_own, $has_free, %closed, @asked);
 # Told when somebody opens a file whose writers are just being looked for.
 $SIG{IO} = 'IGNORE';
 
@@ -783,9 +801,9 @@ sub watch {
   # Answers without a detour over another processor. Newer kernels only.
   ioctl $calls, 0x40082104, 1;
   my $root = "/proc/$command/root";
-  my $open = syscall($n{openat}, -100, $root, 0x280000, 0);
-  return 0 if $open < 0;
-  $view = "/proc/self/fd/$open";
+  $view_open = syscall($n{openat}, -100, $root, 0x280000, 0);
+  return 0 if $view_open < 0;
+  $view = "/proc/self/fd/$view_open";
   @top = stat $view;
   open $space, '<', "/proc/$command/ns/mnt" or return 0;
   open $own_space, '<', '/proc/self/ns/mnt' or return 0;
@@ -925,14 +943,46 @@ sub cover_again {
 }
 
 ${PERL_ANSWERS}
+# The calls that make, delete and rename files, and where each has the folder that its path begins in, and that path. Without such a
+# folder (-1), it is the one the program is in.
+my %paths_in = map { my ($name, @at) = split / /; defined $n{$name} ? ($n{$name} => \@at) : () } 'open -1 0', 'openat 0 1', 'mkdir -1 0', 'mkdirat 0 1',
+  'unlink -1 0', 'rmdir -1 0', 'unlinkat 0 1', 'rename -1 0 -1 1', 'renameat 0 1 2 3', 'renameat2 0 1 2 3', 'link -1 0 -1 1', 'linkat 0 1 2 3';
+# Whether nothing is said about the folder that a call is for, so that it goes on. Nearly all of them are such calls: four for each
+# branch that Git fetches, and one for each file that is deleted with a folder. So this looks for nothing else, with as few steps as
+# it can, and says no wherever "place_of" has to look closer.
+sub is_elsewhere {
+  my ($number, $given) = @_;
+  my ($from, $at, $to_from, $to_at) = @{$paths_in{$number} // return 0};
+  my $path = text_at($given->[$at]) // return 0;
+  my $cut = 1 + rindex $path, '/';
+  return 0 if $cut == length $path || @pending;
+  my $above = substr $path, 0, $cut;
+  my $folder = ord $path == 47 ? undef : $from < 0 ? 0xffffff9c : $given->[$from] & 0xffffffff;
+  # Something that is renamed or linked nearly always stays in its folder.
+  if (defined $to_at) {
+    my $to = text_at($given->[$to_at]) // return 0;
+    return 0 if $cut == length $to || $cut != 1 + rindex($to, '/') || $above ne substr $to, 0, $cut;
+    return 0 if defined $folder && $folder != ($to_from < 0 ? 0xffffff9c : $given->[$to_from] & 0xffffffff);
+  }
+  my $start = !defined $folder ? '' : $folder == 0xffffff9c ? "/proc/$asker/cwd" : "/proc/$asker/fd/$folder";
+  my ($in, $dir, $all) = (defined $folder ? (-100, "$start/$above") : ($view_open, ".$above"), "\0" x 256);
+  # A "stat" of Perl takes three times as long, as its path has to begin in /proc.
+  return 0 if syscall($n{newfstatat}, $in, $dir, $all, 0) != 0;
+  my ($disk, $its) = unpack 'Q2', $all;
+  return 0 if $known{$its} || $cut && $disk == $top[0];
+  return 1 if !@with_trees;
+  # 30: read-only.
+  return 0 if @with_modules && syscall($n{faccessat}, $in, $dir, 2) != 0 && $! == 30;
+  $above = (readlink($start) // '') . "/$above" if defined $folder;
+  # The files of the session's own worktree can have such a path too.
+  return index($above, '/worktrees/') < 0 || !(() = trees_around($above));
+}
 # With $is_target, something is to be renamed to that: also to new settings for Git. $is_refused is about the last one asked for.
 our $is_refused;
 sub place_of {
   my ($folder, $at, $is_target) = @_;
   $is_refused = 0;
-  my $path = memory($at, 4096);
-  return unless defined $path;
-  $path = substr $path, 0, index($path, "\0");
+  my $path = text_at($at) // return;
   $path =~ s{/+\z}{} if substr($path, -1) eq '/';
   my $cut = rindex $path, '/';
   my $name = substr $path, $cut + 1;
@@ -988,6 +1038,14 @@ sub open_in {
   return if $open < 0;
   push @opened, $open;
   return $open;
+}
+# The repository whose worktrees this folder is among, if there is one, and where it really is.
+sub trees_around {
+  my ($path) = @_;
+  my $open = open_in($view, $path) // return;
+  my $seen = readlink "/proc/self/fd/$open";
+  my ($g) = grep { index("$seen/", "$_->{seen}/worktrees/") == 0 } @with_trees or return;
+  return ($g, $seen);
 }
 sub remove {
   my ($folder, $at, $flags) = @_;
@@ -1171,9 +1229,7 @@ sub show_folders {
 ${PERL_TREES_WHEN_NEEDED}
 sub place_in_trees {
   my ($path, @s) = @_;
-  my $open = open_in($view, $path) // return;
-  my $seen = readlink "/proc/self/fd/$open";
-  my ($g) = grep { index("$seen/", "$_->{seen}/worktrees/") == 0 } @with_trees or return;
+  my ($g, $seen) = trees_around($path) or return;
   read_trees();
   my $top = $g->{trees_in} ||= { git => 1, in_trees => 1, trees => $g->{own_tree}, never => {}, seen => "$g->{seen}/worktrees" };
   hold_in($top, $g, 'worktrees') or return;
@@ -2174,6 +2230,13 @@ const answer = () => {
   const id = request.readBigUInt64LE(0);
   asker = request.readUInt32LE(8);
   const given = [0, 1, 2, 3, 4, 5].map((i) => request.readBigUInt64LE(32 + 8 * i));
+  const reply = Buffer.alloc(24);
+  reply.writeBigUInt64LE(id, 0);
+  if (isElsewhere(request.readInt32LE(16), given)) {
+    reply.writeUInt32LE(1, 20);
+    call("ioctl", listener, 0xC0182101, reply);
+    return;
+  }
   // An older kernel lets a signal end the wait, and the same call is made once more. It has been done already.
   const same = request.toString("latin1", 8);
   let result = untold.get(same);
@@ -2181,8 +2244,6 @@ const answer = () => {
   result ??= act(id, request.readInt32LE(16), given);
   if (result === 13 && openProject()) result = act(id, request.readInt32LE(16), given);
   if (result === true) return;
-  const reply = Buffer.alloc(24);
-  reply.writeBigUInt64LE(id, 0);
   if (typeof result === "object" && result) reply.writeBigInt64LE(BigInt(result.value), 8);
   else if (typeof result === "number") reply.writeInt32LE(-result, 16);
   else reply.writeUInt32LE(1, 20);
@@ -2222,9 +2283,17 @@ const memory = (at, length) => {
   return call("process_vm_readv", asker, to, 1, from, 2, 0) > 0 ? text : null;
 };
 
+/** A path of the program. Nearly every one ends on the page of memory that it begins on, and to read the next one takes as long again. */
 const textAt = (at) => {
-  const text = memory(at, 4096);
-  const length = text ? text.indexOf(0) : -1;
+  const here = 4096 - Number(at & 4095n);
+  let text = memory(at, here);
+  let length = text ? text.indexOf(0) : -1;
+  if (text && length < 0 && here < 4096) {
+    const rest = memory(at + BigInt(here), 4096 - here);
+    if (!rest) return null;
+    text = Buffer.concat([text, rest]);
+    length = text.indexOf(0);
+  }
   return length < 0 ? null : text.toString("latin1", 0, length);
 };
 
@@ -2499,7 +2568,7 @@ call("close", told[0]);
 rights(1 << 18 | 1 << 19 | 1 << 21);
 call("prctl", 4, 0, 0, 0, 0);
 
-let [changes, mustLook, whole, view, top, space, ownSpace, asker, request] = [-1, false, -1];
+let [changes, mustLook, whole, viewOpen, view, top, space, ownSpace, asker, request] = [-1, false, -1, -1];
 // A folder of the command's own is in "known" by its number, and in "apartFrom" by the real one it stands in for.
 const [known, apartFrom, watched, madeIn, guarded, untold] = [new Map(), new Map(), new Map(), new Map(), new Map(), new Map()];
 const [withTrees, withModules, moduleAt, opened] = [[], [], new Map(), []];
@@ -2534,9 +2603,9 @@ const watch = () => {
   if (listener < 0) return false;
   // Answers without a detour over another processor. Newer kernels only.
   call("ioctl", listener, 0x40082104, 1);
-  const root = call("openat", -100, "/proc/" + command + "/root", 0x280000, 0);
-  if (root < 0) return false;
-  view = "/proc/self/fd/" + root;
+  viewOpen = call("openat", -100, "/proc/" + command + "/root", 0x280000, 0);
+  if (viewOpen < 0) return false;
+  view = "/proc/self/fd/" + viewOpen;
   top = stat(view);
   space = call("open", "/proc/" + command + "/ns/mnt", 0x80000, 0);
   ownSpace = call("open", "/proc/self/ns/mnt", 0x80000, 0);
@@ -2746,6 +2815,41 @@ const actMore = (number, given, how) => {
   return number === n.linkat ? putLink(...given.slice(0, 4)) : changeMode(given[0], given[1], how(2));
 };
 
+// The calls that make, delete and rename files, and where each has the folder that its path begins in, and that path. Without such a
+// folder (-1), it is the one the program is in.
+const pathsIn = new Map(Object.entries({
+  open: [-1, 0], openat: [0, 1], mkdir: [-1, 0], mkdirat: [0, 1], unlink: [-1, 0], rmdir: [-1, 0], unlinkat: [0, 1],
+  rename: [-1, 0, -1, 1], renameat: [0, 1, 2, 3], renameat2: [0, 1, 2, 3], link: [-1, 0, -1, 1], linkat: [0, 1, 2, 3],
+}).flatMap(([name, at]) => (n[name] === undefined ? [] : [[n[name], at]])));
+// Whether nothing is said about the folder that a call is for, so that it goes on. Nearly all of them are such calls: four for each
+// branch that Git fetches, and one for each file that is deleted with a folder. So this looks for nothing else, with as few steps as
+// it can, and says no wherever placeOf has to look closer.
+const isElsewhere = (number, given) => {
+  const [from, at, toFrom, toAt] = pathsIn.get(number) ?? [];
+  if (at === undefined || pending.size) return false;
+  const path = textAt(given[at]) ?? "";
+  const cut = path.lastIndexOf("/") + 1;
+  if (cut === path.length) return false;
+  const above = path.slice(0, cut);
+  const folderIn = (i) => (i < 0 ? -100 : Number(BigInt.asIntN(32, given[i])));
+  const folder = path.startsWith("/") ? undefined : folderIn(from);
+  // Something that is renamed or linked nearly always stays in its folder.
+  if (toAt !== undefined) {
+    const to = textAt(given[toAt]) ?? "";
+    if (to.length === cut || to.lastIndexOf("/") + 1 !== cut || !to.startsWith(above) || (folder !== undefined && folder !== folderIn(toFrom))) return false;
+  }
+  const start = "/proc/" + asker + (folder === -100 ? "/cwd" : "/fd/" + folder);
+  const [inside, dir] = folder === undefined ? [viewOpen, "." + above] : [-100, start + "/" + above];
+  const all = new BigUint64Array(32);
+  if (!does("newfstatat", inside, dir, all, 0)) return false;
+  if (known.has(all[0] + " " + all[1]) || (cut && all[0] === top.disk)) return false;
+  if (!withTrees.length) return true;
+  // 30: read-only.
+  if (withModules.length && !does("faccessat", inside, dir, 2) && error === 30) return false;
+  const seen = folder === undefined ? above : (readlink(start) ?? "") + "/" + above;
+  // The files of the session's own worktree can have such a path too.
+  return !seen.includes("/worktrees/") || !treesAround(seen);
+};
 // With isTarget, something is to be renamed to that: also to new settings for Git. isRefused is about the last one asked for.
 let isRefused = false;
 const placeOf = (given, at, isTarget = false) => {
@@ -2859,9 +2963,7 @@ const showFolders = (f, isClosed) => {
 // they come and go.
 ${BUN_TREES}
 const placeInTrees = (path, s) => {
-  const open = openIn(view, path);
-  const seen = open < 0 ? null : readlink("/proc/self/fd/" + open);
-  const g = withTrees.find((one) => (seen + "/").startsWith(one.seen + "/worktrees/"));
+  const [g, seen] = treesAround(path) ?? [];
   if (!g) return;
   g.treesIn ??= { isGit: true, inTrees: true, trees: g.ownTree, never: new Map(), seen: g.seen + "/worktrees" };
   if (!holdIn(g.treesIn, g, "worktrees")) return;
@@ -2900,6 +3002,13 @@ const openIn = (from, path) => {
   do open = call("openat2", typeof from === "number" ? from : Number(from.slice(14)), path, new BigUint64Array([0x280000n, 0n, 0x10n]), 24); while (open < 0 && error === 11);
   if (open >= 0) opened.push(open);
   return open;
+};
+// The repository whose worktrees this folder is among, if there is one, and where it really is.
+const treesAround = (path) => {
+  const open = openIn(view, path);
+  const seen = open < 0 ? null : readlink("/proc/self/fd/" + open);
+  const g = withTrees.find((one) => (seen + "/").startsWith(one.seen + "/worktrees/"));
+  return g ? [g, seen] : null;
 };
 const closeOpened = () => { for (const open of opened.splice(0)) call("close", open); };
 const realAt = (path) => { const open = openIn(whole, path); return open < 0 ? null : "/proc/self/fd/" + open; };

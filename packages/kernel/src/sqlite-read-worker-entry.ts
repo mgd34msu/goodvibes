@@ -7,6 +7,7 @@ import {
   foldSearchText,
   holdsEveryTerm,
   permissionModeToAutonomyLevel,
+  ReasoningEffortSchema,
   type ApprovalRecord,
   type AttachmentRecord,
   type AutonomyLevel,
@@ -272,6 +273,7 @@ function executeShellSnapshot(db: Database): WorkerShellSnapshotData {
       storedAutonomy && (AUTONOMY_LEVELS as readonly string[]).includes(storedAutonomy)
         ? (storedAutonomy as AutonomyLevel)
         : permissionModeToAutonomyLevel(permissionMode);
+    const reasoningEffort = ReasoningEffortSchema.safeParse(getSetting<unknown>(db, 'model.reasoningEffort', undefined)).data;
     const defaultDriver = getSetting<DriverId>(db, 'drivers.default', 'native');
     const providerDrivers = getSetting<Record<string, DriverId>>(db, 'drivers.providers', {});
 
@@ -355,6 +357,7 @@ function executeShellSnapshot(db: Database): WorkerShellSnapshotData {
       cursor,
       permissionMode,
       autonomyLevel,
+      reasoningEffort,
       defaultDriver,
       providerDrivers,
       projects,

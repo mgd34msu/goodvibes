@@ -247,6 +247,8 @@ export async function turnCalendar(client: Caller, account: WithCalendars, { id,
 
 /** What a person fills in to connect another calendar. */
 export interface CalendarAccountDraft {
+  /** Of a connected calendar whose server or password is changed. A password left empty stays as it is. */
+  readonly id?: string | undefined;
   readonly label: string;
   readonly provider: CalendarAccount['provider'];
   readonly user: string;
@@ -260,26 +262,34 @@ export const EMPTY_CALENDAR_ACCOUNT: CalendarAccountDraft = { label: '', provide
 /** What removing a connected account does. */
 export const REMOVING_CALENDAR = 'Its events go from your calendar here, and its sign-in is deleted. Nothing changes in the account itself.';
 
-/** Signing in again to a calendar that is connected: only the secrets are missing. */
-export const calendarAccountAgain = ({ label, provider, emailOrUser, caldavUrl = '' }: CalendarAccount): CalendarAccountDraft => ({
-  ...EMPTY_CALENDAR_ACCOUNT, label, provider, user: emailOrUser, url: caldavUrl,
+/** Changing a calendar that is connected, or signing in to it again: only the secrets are missing. */
+export const calendarAccountAgain = ({ id, label, provider, emailOrUser, caldavUrl = '' }: CalendarAccount): CalendarAccountDraft => ({
+  ...EMPTY_CALENDAR_ACCOUNT, ...(provider === 'caldav' ? { id } : {}), label, provider, user: emailOrUser, url: caldavUrl,
 });
 
-/** What keeps a calendar from being connected. */
-export function calendarAccountProblem({ label, provider, user, url, tokens }: CalendarAccountDraft): string | undefined {
+/** What keeps a calendar from being connected, or changed. `connected` are those there are. */
+export function calendarAccountProblem(
+  { id, label, provider, user, url, tokens }: CalendarAccountDraft, connected: ReadonlyArray<Pick<CalendarAccount, 'id'>>,
+): string | undefined {
+  if (id !== undefined && !connected.some((account) => account.id === id)) return 'This calendar is not connected any more';
   if (!label.trim()) return 'Enter a name for it';
   if (!user.trim()) return 'Enter your email address or user name there';
   if (provider !== 'caldav') return tokensProblem(tokens);
   return url.trim() ? undefined : 'Enter the address of the CalDAV server';
 }
 
-export async function connectCalendar(client: Caller, { label, provider, user, url, password, tokens }: CalendarAccountDraft): Promise<void> {
+export async function connectCalendar(client: Caller, { id, label, provider, user, url, password, tokens }: CalendarAccountDraft): Promise<void> {
   await client.call('calendar.accounts.register', {
+    ...(id === undefined ? {} : { id }),
     label: label.trim(),
     provider,
     emailOrUser: user.trim(),
     ...(provider === 'caldav'
-      ? { caldavUrl: url.trim(), ...(password.trim() ? { credentials: { username: user.trim(), password: password.trim() } } : {}) }
+      ? {
+          caldavUrl: url.trim(),
+          // Of a connected one the user name stays, which can be another one than the address.
+          ...(password.trim() ? { credentials: { ...(id === undefined ? { username: user.trim() } : {}), password: password.trim() } } : {}),
+        }
       : signInWith(provider, tokens)),
   });
 }

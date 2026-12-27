@@ -17,7 +17,7 @@ test('a name for a preview only leads here while the sign-in stands in front of 
       const method = init?.method ?? 'GET';
       const body = init?.body === undefined ? {} : JSON.parse(String(init.body)) as Record<string, never>;
       if (method === refused) return Response.json({ success: false, errors: [{ message: 'not now' }] }, { status: 500 });
-      if (method === 'PUT' && pathname.endsWith('/configurations')) rules = (body as { readonly config: { readonly ingress: typeof rules } }).config.ingress;
+      if (method === 'PUT' && pathname.endsWith('/configurations')) rules = (body as unknown as { readonly config: { readonly ingress: typeof rules } }).config.ingress;
       if (method === 'PUT' && pathname.includes('/access/apps/')) app = { ...app, ...body };
       if (method === 'POST') records.push({ ...body, id: `rec_${records.length + 1}`, name: NAME });
       if (method === 'DELETE') records = records.filter(({ id }) => !pathname.endsWith(id));

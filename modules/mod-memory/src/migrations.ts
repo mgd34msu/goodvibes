@@ -151,6 +151,21 @@ const MOD_MEMORY_V7_PIECES_SQL = `
   ALTER TABLE mod_memory_vectors_by_piece RENAME TO mod_memory_vectors;
 `;
 
+/** Why a memory is marked as out of date that the answers have never used. */
+export const NEVER_USED = 'Never referenced across 5+ assessed turns';
+
+/**
+ * Memories counted as unused also when nobody could tell it, as with those in Chinese. They come back, and whether they
+ * are used is found out anew. One that is suggested for its age is suggested again by the next run.
+ */
+const MOD_MEMORY_V8_UNUSED_SQL = `
+  DELETE FROM mod_memory_consolidation_proposals
+    WHERE status = 'pending' AND kind = 'stale' AND primary_id IN (SELECT id FROM mod_memories WHERE referenced_count = 0 AND assessed_count > 0);
+  UPDATE mod_memories SET review_state = 'fresh', stale_reason = NULL
+    WHERE review_state = 'stale' AND stale_reason = '${NEVER_USED}';
+  UPDATE mod_memories SET assessed_count = 0 WHERE referenced_count = 0 AND assessed_count > 0;
+`;
+
 export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -263,6 +278,14 @@ export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_MEMORY_V7_PIECES_SQL,
     up(db: Database): void {
       runStatements(db, MOD_MEMORY_V7_PIECES_SQL);
+    },
+  },
+  {
+    version: 8,
+    name: 'mod_memory_v8_unused',
+    checksumSource: MOD_MEMORY_V8_UNUSED_SQL,
+    up(db: Database): void {
+      runStatements(db, MOD_MEMORY_V8_UNUSED_SQL);
     },
   },
 ];

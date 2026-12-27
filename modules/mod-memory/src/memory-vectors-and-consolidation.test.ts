@@ -95,6 +95,23 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
     const usage = store.usageStats();
     expect(usage.totalInjected).toBeGreaterThanOrEqual(3);
     expect(usage.totalAssessed).toBe(2);
+
+    // Written without spaces a memory is compared by its words too, and an answer in another language says nothing about it
+    const chinese = store.save({ scope: 'global', title: '提交前测试', content: '请在提交之前运行全部测试。' });
+    const outcomeOf = async (turn: string, answer: string): Promise<{ readonly assessed: readonly string[]; readonly referenced: readonly string[] }> => {
+      tracker.onComposed(turn, [chinese.id]);
+      return tracker.onTurnCompleted(turn, answer);
+    };
+    expect(await outcomeOf('turn_english', 'I ran the whole suite before the commit, and everything passed.')).toEqual({ assessed: [], referenced: [] });
+    for (const turn of ['turn_1_of_5', 'turn_2_of_5', 'turn_3_of_5', 'turn_4_of_5', 'turn_5_of_5']) {
+      expect(await outcomeOf(turn, '里斯本明天天气晴朗,西风微弱,傍晚没有云。')).toEqual({ assessed: [chinese.id], referenced: [] });
+    }
+    await store.consolidateAsync();
+    expect(store.get(chinese.id)?.reviewState).toBe('stale');
+    // Used after all, it comes back
+    expect(await outcomeOf('turn_chinese', '我已在提交之前运行了全部测试,全部通过。')).toEqual({ assessed: [chinese.id], referenced: [chinese.id] });
+    expect(store.get(chinese.id)?.reviewState).toBe('fresh');
+    expect(store.listConsolidationReceipts().pendingProposals).toEqual([]);
     db.close();
   });
 

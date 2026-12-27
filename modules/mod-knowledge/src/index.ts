@@ -1972,57 +1972,63 @@ export function createKnowledgeModule(
               : storeHits.map(({ node, closestPiece }) => ({ text: `${node.title}: ${partOfEntry(node.body, p.query, 400, closestPiece)}`, node }));
           const port = options?.judgmentPort?.();
           const scoreLimit = p.limit ?? 8;
-          if (!port || items.length === 0) {
-            return {
-              evaluatedBy: 'classic',
-              scope: 'both',
-              ranked: items.slice(0, scoreLimit).map((it) => ({ ...(it.node ? { node: it.node } : { candidate: it.text }), relevance: 2 })),
-            };
-          }
-          const { signal: disposed } = activeDisposeController;
-          const scopeRun = await withCallLimit(port, CALL_LIMIT_MS, disposed, (signal) =>
-            scopeSelectionBattery.run(port, { prompt: p.query }, { site: 'mod-knowledge.rank', signal }));
-          if (!isActive()) throw new Error('Knowledge module disposed');
-          const scopeActed = scopeRun.readings.scope.outcome === 'act';
-          const scope = scopeActed ? scopeRun.readings.scope.choice : 'both';
-          scopeRun.recordAction(`knowledge:scope:${scope}`);
-          if (scopeActed && scope === 'none') return { evaluatedBy: 'system-one', scope, ranked: [] };
-          const toScore = items.slice(0, scoreLimit);
-          const scoredResults = new Array<
-            { readonly node?: KnowledgeNode | undefined; readonly candidate?: string | undefined; readonly relevance: number } | undefined
-          >(toScore.length);
-          let nextIdx = 0;
-          const worker = async (): Promise<void> => {
-            while (true) {
-              const idx = nextIdx;
-              nextIdx += 1;
-              if (idx >= toScore.length) return;
-              if (!isActive()) throw new Error('Knowledge module disposed');
-              const it = toScore[idx]!;
-              const rankRun = await withCallLimit(port, CALL_LIMIT_MS, disposed, (signal) =>
-                contentRankBattery.run(port, { query: p.query, candidate: it.text }, { site: 'mod-knowledge.rank', signal }));
-              if (!isActive()) throw new Error('Knowledge module disposed');
-              const relevance = rankRun.readings.relevance.level;
-              rankRun.recordAction(`knowledge:rank:relevance:${relevance}`);
-              scoredResults[idx] = {
-                ...(it.node ? { node: it.node } : { candidate: it.text }),
-                relevance,
-              };
-            }
+          const withoutModel = {
+            evaluatedBy: 'classic',
+            scope: 'both',
+            ranked: items.slice(0, p.limit).map((it) => ({ ...(it.node ? { node: it.node } : { candidate: it.text }), relevance: 2 })),
           };
-          await Promise.all(Array.from({ length: Math.min(4, toScore.length) }, () => worker()));
-          const scored = scoredResults.filter(
-            (entry): entry is { readonly node?: KnowledgeNode | undefined; readonly candidate?: string | undefined; readonly relevance: number } =>
-              entry !== undefined,
-          );
-          scored.sort((a, b) => b.relevance - a.relevance);
-          const overflow = p.limit === undefined
-            ? items.slice(scoreLimit).map((it) => ({
-                ...(it.node ? { node: it.node } : { candidate: it.text }),
-                relevance: 0,
-              }))
-            : [];
-          return { evaluatedBy: 'system-one', scope, ranked: [...scored, ...overflow] };
+          if (!port || items.length === 0) return withoutModel;
+          const { signal: disposed } = activeDisposeController;
+          const toScore = items.slice(0, scoreLimit);
+          let nextIdx = 0;
+          const askModel = async () => {
+            const scopeRun = await withCallLimit(port, CALL_LIMIT_MS, disposed, (signal) =>
+              scopeSelectionBattery.run(port, { prompt: p.query }, { site: 'mod-knowledge.rank', signal }));
+            if (!isActive()) throw new Error('Knowledge module disposed');
+            const scopeActed = scopeRun.readings.scope.outcome === 'act';
+            const scope = scopeActed ? scopeRun.readings.scope.choice : 'both';
+            scopeRun.recordAction(`knowledge:scope:${scope}`);
+            if (scopeActed && scope === 'none') return { evaluatedBy: 'system-one', scope, ranked: [] };
+            const scoredResults = new Array<
+              { readonly node?: KnowledgeNode | undefined; readonly candidate?: string | undefined; readonly relevance: number } | undefined
+            >(toScore.length);
+            const worker = async (): Promise<void> => {
+              while (true) {
+                const idx = nextIdx;
+                nextIdx += 1;
+                if (idx >= toScore.length) return;
+                if (!isActive()) throw new Error('Knowledge module disposed');
+                const it = toScore[idx]!;
+                const rankRun = await withCallLimit(port, CALL_LIMIT_MS, disposed, (signal) =>
+                  contentRankBattery.run(port, { query: p.query, candidate: it.text }, { site: 'mod-knowledge.rank', signal }));
+                if (!isActive()) throw new Error('Knowledge module disposed');
+                const relevance = rankRun.readings.relevance.level;
+                rankRun.recordAction(`knowledge:rank:relevance:${relevance}`);
+                scoredResults[idx] = {
+                  ...(it.node ? { node: it.node } : { candidate: it.text }),
+                  relevance,
+                };
+              }
+            };
+            await Promise.all(Array.from({ length: Math.min(4, toScore.length) }, () => worker()));
+            const scored = scoredResults.filter(
+              (entry): entry is { readonly node?: KnowledgeNode | undefined; readonly candidate?: string | undefined; readonly relevance: number } =>
+                entry !== undefined,
+            );
+            scored.sort((a, b) => b.relevance - a.relevance);
+            const overflow = p.limit === undefined
+              ? items.slice(scoreLimit).map((it) => ({
+                  ...(it.node ? { node: it.node } : { candidate: it.text }),
+                  relevance: 0,
+                }))
+              : [];
+            return { evaluatedBy: 'system-one', scope, ranked: [...scored, ...overflow] };
+          };
+          return askModel().catch((error: unknown) => {
+            nextIdx = toScore.length;
+            if (!isActive()) throw error;
+            return { ...withoutModel, problem: error instanceof Error ? error.message : String(error) };
+          });
         },
       });
       ctx.registerTool?.({

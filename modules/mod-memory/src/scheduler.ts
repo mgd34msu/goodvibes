@@ -1,6 +1,7 @@
-import { firstChars, unrefTimer } from '@goodvibes/contracts';
+import { firstChars, foldSearchText, unrefTimer } from '@goodvibes/contracts';
+import { languageOfTag, spokenLanguage } from '@goodvibes/contracts/text-language';
 import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
-import { partOfEntry } from '@goodvibes/tools-core';
+import { partOfEntry, wordsInText } from '@goodvibes/tools-core';
 import { memoryUsageBattery } from './batteries.ts';
 import type { MemoryConsolidationReceipt, MemoryRecord, MemoryStore } from './index.ts';
 
@@ -28,9 +29,34 @@ interface PendingTurnInjection {
   readonly composedAt: number;
 }
 
+/** The words that are looked for to tell whether a text has to do with another one. A Korean word counts by its first two syllables, as endings follow. */
+function tellingWords(text: string): string[] {
+  const words = wordsInText(text).flatMap((word) => {
+    if (/^\p{scx=Hangul}{2,}$/u.test(word)) return [word.slice(0, 2)];
+    return word.length >= (/[\p{scx=Han}\p{scx=Katakana}]/u.test(word) ? 2 : 4) ? [word] : [];
+  });
+  return [...new Set(words)].slice(0, 64);
+}
+
+/** Tells by the words alone whether an answer has used a text. Nothing when they can't tell it. */
+function comparedByWords(answer: string): (text: string) => 'used' | 'unused' | undefined {
+  const folded = foldSearchText(answer);
+  const begin = firstChars(answer, 3_000);
+  const wordsInAnswer = tellingWords(begin).length;
+  const { tag, isAssumed } = spokenLanguage(begin, begin, []);
+  return (text) => {
+    const words = tellingWords(text);
+    const least = Math.min(3, Math.ceil(words.length * 0.35));
+    if (words.length === 0 || wordsInAnswer < least) return undefined;
+    if (words.filter((word) => folded.includes(word)).length >= least) return 'used';
+    // In another language the same things have other words.
+    return !isAssumed && languageOfTag(spokenLanguage(text, text, [tag]).tag) === languageOfTag(tag) ? 'unused' : undefined;
+  };
+}
+
 /**
- * Tracks per-turn injected memories and assesses which records the assistant actually applied.
- * Aborted/failed turns never increment `assessedCount`, ensuring unassessed memories never decay.
+ * Notes of the memories that a turn was given which of them the answer has used. Where that can't be told, as after a turn
+ * that was stopped, nothing is counted: a memory only counts as unused when it was found to be.
  */
 export class MemoryUsageTracker {
   private pending = new Map<string, PendingTurnInjection>();
@@ -99,6 +125,7 @@ export class MemoryUsageTracker {
     }
 
     const referencedIds = new Set<string>();
+    const unusedIds = new Set<string>();
     const port = this.options.judgmentPort?.();
     if (port) {
       const controller = new AbortController();
@@ -129,16 +156,13 @@ export class MemoryUsageTracker {
         if (latestForSession && latestForSession !== turnId) {
           return { assessed: [], referenced: [] };
         }
-        for (const item of ranked.ranked) {
-          if (item.reading.verdict === 'yes' && item.reading.outcome === 'act') {
-            const realMemoryId = candidateKeyToMemoryId.get(item.id);
-            if (realMemoryId !== undefined) {
-              referencedIds.add(realMemoryId);
-            }
-          }
+        for (const { id, reading } of ranked.ranked) {
+          const realMemoryId = candidateKeyToMemoryId.get(id);
+          if (realMemoryId === undefined || reading.outcome !== 'act') continue;
+          if (reading.verdict === 'yes') referencedIds.add(realMemoryId);
+          else if (reading.verdict === 'no') unusedIds.add(realMemoryId);
         }
       } catch {
-        // Timeout/abort => do NOT increment assessedCount (never decay on unassessed)
         return { assessed: [], referenced: [] };
       } finally {
         this.inflightControllers.delete(controller);
@@ -146,33 +170,22 @@ export class MemoryUsageTracker {
     } else {
       // Without a decision model the words that the answer shares with a memory count, with a long one those of the part closest to it.
       const lowerResp = responseTrimmed.toLowerCase();
-      for (const rec of records) {
-        if (lowerResp.includes(rec.id.toLowerCase())) {
-          referencedIds.add(rec.id);
-          continue;
-        }
-        const tokens = `${rec.title} ${partOfEntry(rec.content, firstChars(responseTrimmed, 3_000), 2_000)}`
-          .toLowerCase()
-          .split(/[^\p{L}\p{N}_-]+/u)
-          .filter((t) => t.length >= 4);
-        const uniqueTokens = [...new Set(tokens)].slice(0, 64);
-        if (uniqueTokens.length === 0) continue;
-        let hits = 0;
-        for (const tok of uniqueTokens) {
-          if (lowerResp.includes(tok)) hits += 1;
-        }
-        if (hits >= Math.min(3, Math.ceil(uniqueTokens.length * 0.35))) {
-          referencedIds.add(rec.id);
-        }
+      const compare = comparedByWords(responseTrimmed);
+      for (const { id, title, content } of records) {
+        const found = lowerResp.includes(id.toLowerCase())
+          ? 'used'
+          : compare(`${title}. ${partOfEntry(content, firstChars(responseTrimmed, 3_000), 2_000)}`);
+        if (found === 'used') referencedIds.add(id);
+        else if (found === 'unused') unusedIds.add(id);
       }
     }
 
     if (this.disposed) {
       return { assessed: [], referenced: [] };
     }
-    const assessedIds = records.map((r) => r.id);
     const refList = [...referencedIds];
-    this.options.store.recordUsageOutcome(assessedIds, refList, now);
+    const assessedIds = [...refList, ...unusedIds];
+    if (assessedIds.length > 0) this.options.store.recordUsageOutcome(assessedIds, refList, now);
     return { assessed: assessedIds, referenced: refList };
   }
 }

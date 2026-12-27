@@ -812,7 +812,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
       expect(master?.attendees?.find((a) => a.email === 'jane@example.test')?.status).toBe('ACCEPTED');
 
       // exportIcs across the 4-day range MUST emit only ONE RRULE (raw master) + the RECURRENCE-ID override!
-      const exported = store1.exportIcs('2026-06-01T00:00:00Z', '2026-06-05T00:00:00Z', 'work');
+      const { ics: exported } = await store1.exportIcs('2026-06-01T00:00:00Z', '2026-06-05T00:00:00Z', 'work');
       const rruleCount = (exported.match(/^RRULE:/gm) ?? []).length;
       const veventCount = (exported.match(/^BEGIN:VEVENT$/gm) ?? []).length;
       expect(rruleCount).toBe(1);
@@ -942,7 +942,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     }
   });
 
-  test('registerAccount rejects unsafe caldavUrl and CalendarStore.upsert validates exdates, rdates, recurrenceId, and attendee emails', () => {
+  test('registerAccount rejects unsafe caldavUrl and CalendarStore.upsert validates exdates, rdates, recurrenceId, and attendee emails', async () => {
     const db = new Database(':memory:');
     try {
       const secrets = memorySecrets();
@@ -1050,7 +1050,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
       expect(good.exdates).toEqual(['2026-09-08T08:00:00.000Z']);
       expect(good.rdates).toEqual(['2026-09-10T08:00:00.000Z']);
       expect(good.recurrenceId).toBe('2026-09-01T08:00:00.000Z');
-      const ics = store.exportIcs('2026-09-01T00:00:00Z', '2026-09-30T00:00:00Z', 'valid-cal');
+      const { ics } = await store.exportIcs('2026-09-01T00:00:00Z', '2026-09-30T00:00:00Z', 'valid-cal');
       expect(ics).toContain('EXDATE:20260908T080000Z');
       expect(ics).toContain('RDATE:20260910T080000Z');
       expect(ics).toContain('RECURRENCE-ID:20260901T080000Z');
@@ -1327,7 +1327,7 @@ END:VCALENDAR</c:calendar-data>
     expect(parsedWeeks[0]?.endIso).toBe('2026-08-15T00:00:00.000Z');
   });
 
-  test('(Finding 7): RDATE-only recurring events (without RRULE) expand in expandRruleOccurrences(), range(), and exportIcs() with EXDATE & RECURRENCE-ID overrides', () => {
+  test('(Finding 7): RDATE-only recurring events (without RRULE) expand in expandRruleOccurrences(), range(), and exportIcs() with EXDATE & RECURRENCE-ID overrides', async () => {
     const db = new Database(':memory:');
     try {
       const store = new CalendarStore(db);
@@ -1367,7 +1367,7 @@ END:VCALENDAR</c:calendar-data>
       expect(marRange[0]?.title).toBe('Board Check-in (Rescheduled)');
 
       // 3. store.exportIcs() over March includes RDATE-only master AND its RECURRENCE-ID override
-      const ics = store.exportIcs('2026-03-01T00:00:00Z', '2026-03-31T23:59:59Z', 'work');
+      const { ics } = await store.exportIcs('2026-03-01T00:00:00Z', '2026-03-31T23:59:59Z', 'work');
       expect(ics).toContain('UID:rdate-only-1');
       expect(ics).toContain('RDATE:20260315T100000Z,20260322T100000Z,20260420T100000Z');
       expect(ics).toContain('RECURRENCE-ID:20260315T100000Z');

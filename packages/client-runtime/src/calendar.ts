@@ -344,15 +344,6 @@ export async function importIcs(client: GoodVibesClient, ics: string, calendarId
   return imported;
 }
 
-/** All events of the calendar as the text of a calendar file. */
-export async function exportIcs(client: GoodVibesClient): Promise<string> {
-  const { ics } = await client.call<{ ics: string }>(
-    'calendar.exportIcs',
-    { fromIso: '0001-01-01T00:00:00Z', toIso: '9999-12-31T23:59:59Z' },
-  );
-  return ics;
-}
-
 /** What stands in the form for an event: what is known of one that is changed, or an hour from the next full one on. */
 export function eventDraft(ev?: CalendarEvent): EventDraft {
   if (!ev) {

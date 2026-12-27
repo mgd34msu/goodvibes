@@ -5,6 +5,7 @@ import { relative, resolve } from 'node:path';
 import { lastChars, NAMED_FILE, type AttachmentRecord } from '@goodvibes/contracts';
 import { isArchive, officeKindOf } from '@goodvibes/documents';
 import { mediaTypeOf } from '@goodvibes/documents/picture-types';
+import { withSlashes } from '@goodvibes/sandbox';
 import { inspectWorkspacePath } from './behind-links.ts';
 import { beginningOfFile } from './large-files.ts';
 
@@ -38,7 +39,7 @@ export function findNamedFile(folder: string, name: string): NamedFile | string 
   try {
     const found = inspectWorkspacePath({ workspaceRoot: folder }, name, { requireExisting: true, actionLabel: 'read' });
     if (found.ok) {
-      const place = relative(found.matchedRoot, found.fullPath).replaceAll('\\', '/');
+      const place = withSlashes(relative(found.matchedRoot, found.fullPath));
       return { path: found.realPath, place, size: statSync(found.realPath).size };
     }
     if (found.reason === 'missing') return undefined;

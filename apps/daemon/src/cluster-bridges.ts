@@ -201,6 +201,9 @@ export type ClusterBridgeDaemonPort = Pick<
   | 'markDelegatedChild'
   | 'isTriggerOrigin'
   | 'markTriggerOrigin'
+  | 'markAnsweredByUser'
+  | 'isAnsweredByUser'
+  | 'isUnattended'
   | 'runPreSessionHooks'
   | 'delegationDepth'
   | 'whenToolsReady'
@@ -845,7 +848,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         ...(req.model ? { model: req.model } : {}),
         permissionCeiling: effectiveMode,
         autonomyCeiling: effectiveAutonomy,
-        startedFrom: startedFrom(daemon, child.id, req.parentSessionId),
+        startedFrom: startedFrom(daemon, child.id),
         takesPortions: true,
       },
       permissionCeiling: effectiveMode,

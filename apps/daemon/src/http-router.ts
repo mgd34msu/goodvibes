@@ -113,6 +113,18 @@ function classifyStaticPathError(err: unknown): 400 | 403 | 'enoent' | null {
   return null;
 }
 
+/** Where GoodVibes is an MCP server for the programs of the user. */
+const MCP_PATHS: ReadonlySet<string> = new Set(['/mcp', '/mcp/sse', '/mcp/messages', '/api/mcp', '/api/mcp/sse', '/api/mcp/messages']);
+
+/** The origin of the page a request comes from. Browsers name the page instead of it when they get something from its own service. */
+function pageOf(headers: Headers): string | null {
+  const origin = headers.get('origin')?.trim();
+  if (origin) return origin;
+  const referer = headers.get('referer');
+  const isFromElsewhere = ['cross-site', 'same-site'].includes(headers.get('sec-fetch-site')?.trim().toLowerCase() ?? '');
+  return referer && !isFromElsewhere && URL.canParse(referer) ? new URL(referer).origin : null;
+}
+
 /** The files of the web app whose names change with every build. */
 const HASHED_ASSET_RE = /^assets\/.+-[A-Za-z0-9_-]{3,}\.(?:js|mjs|css|woff2|png|svg|webp|jpg|jpeg|wasm|map)$/i;
 
@@ -329,13 +341,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       || url.pathname.startsWith('/v1/runs/')
       || url.pathname === '/a2a'
       || url.pathname === '/.well-known/agent.json';
-    const isMcpPathname =
-      url.pathname === '/mcp'
-      || url.pathname === '/mcp/sse'
-      || url.pathname === '/mcp/messages'
-      || url.pathname === '/api/mcp'
-      || url.pathname === '/api/mcp/sse'
-      || url.pathname === '/api/mcp/messages';
+    const isMcpPathname = MCP_PATHS.has(url.pathname);
 
     if (req.method === 'OPTIONS' && (url.pathname === '/health' || url.pathname.startsWith('/api/') || isMcpPathname || isExternalProtocolPath)) {
       if (!allowedCorsOrigin) {
@@ -634,7 +640,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       headers.delete('content-type');
       return Response.json(deviceRemovedAnswer(daemon.sink.serviceId), { status: 401, headers });
     };
-    const answer = handleHttpRequest(req, httpCtx);
+    const looked = daemon.auth.lookAtTailscale(pageOf(req.headers), MCP_PATHS.has(new URL(req.url).pathname) ? req.headers.get('host') : null);
+    const answer = looked ? looked.then(() => handleHttpRequest(req, httpCtx)) : handleHttpRequest(req, httpCtx);
     return answer instanceof Promise ? answer.then(orRemoved) : orRemoved(answer);
   };
 

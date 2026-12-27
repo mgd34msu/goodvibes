@@ -1,12 +1,13 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { realPath, withSlashes } from '@goodvibes/sandbox';
 import { PluginTierRefusalError, type PluginTrustTier } from './trust.ts';
 
 export function normalizePluginRelativePath(rawPath: string): string | null {
   if (typeof rawPath !== 'string' || rawPath.includes('\0')) return null;
   const trimmed = rawPath.trim();
   if (trimmed === '') return '.';
-  const slashed = trimmed.replaceAll('\\', '/');
+  const slashed = withSlashes(trimmed);
   if (slashed.startsWith('/') || /^[a-zA-Z]:/.test(slashed)) return null;
   const normalized = posix.normalize(slashed);
   if (normalized === '..' || normalized.startsWith('../') || normalized.startsWith('/')) {
@@ -21,7 +22,8 @@ function matchesPluginAllowedPaths(
   allowedPaths: readonly string[],
 ): boolean {
   return allowedPaths.some((rawAllowed) => {
-    const allowed = normalizePluginRelativePath(rawAllowed);
+    // A manifest may be written on Windows and used elsewhere.
+    const allowed = normalizePluginRelativePath(rawAllowed.replaceAll('\\', '/'));
     if (allowed === null) return false;
     if (allowed === '.') return true;
     return norm === allowed || norm.startsWith(`${allowed}/`);
@@ -39,7 +41,7 @@ function resolveCanonicalRelativeInWorkspace(
   } catch {
     return { ok: false, reason: 'escape' };
   }
-  const rawParts = relPath.replaceAll('\\', '/').split('/').filter((seg) => seg.length > 0);
+  const rawParts = withSlashes(relPath).split('/').filter((seg) => seg.length > 0);
   let cur = rootReal;
   let seenMissing = false;
   for (const part of rawParts) {
@@ -71,7 +73,7 @@ function resolveCanonicalRelativeInWorkspace(
         return { ok: false, reason: 'symlink' };
       }
       try {
-        cur = realpathSync(cur);
+        cur = realPath(cur);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
           return { ok: false, reason: 'symlink' };
@@ -84,7 +86,7 @@ function resolveCanonicalRelativeInWorkspace(
       }
     }
   }
-  const finalRel = relative(rootReal, cur).replaceAll('\\', '/');
+  const finalRel = withSlashes(relative(rootReal, cur));
   if (finalRel === '..' || finalRel.startsWith('../') || isAbsolute(finalRel)) {
     return { ok: false, reason: 'escape' };
   }

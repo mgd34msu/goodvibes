@@ -24,7 +24,7 @@ import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type Git
 import { LaterGitFolders } from './git-later.ts';
 import { type DiskTime, GitLinks } from './git-links.ts';
 import { GATES, GitReports } from './git-reports.ts';
-import { GitSettingsCopy, SHOWN_AT } from './git-settings.ts';
+import { GitSettingsCopy, SHOWN_AT, type AfterLook } from './git-settings.ts';
 import { GitSteps, STEPS } from './git-steps.ts';
 import { openOrMakeFolder } from './held-folder.ts';
 import { HelperQuestions } from './helper-questions.ts';
@@ -253,6 +253,8 @@ export interface StandInPlace {
   readonly seenAt: string;
   /** Whether it is a folder of the project: see `WatchedFolder`. */
   readonly isInProject: boolean;
+  /** Whether it is a Git folder: see `WatchedFolder`. */
+  readonly isInGit?: boolean;
 }
 
 /** When a folder last changed, as the helper reads it. */
@@ -276,6 +278,7 @@ export class StandInFolders {
   /** Where the command sees each folder. */
   private readonly seenAt = new Map<string, string>();
   private readonly inProject = new Set<string>();
+  private readonly inGit = new Set<string>();
   /** The mount points of each folder, and which of them are folders. They stay for the next command: making them takes longest. */
   private readonly points = new Map<string, Map<string, boolean>>();
   /** When each real folder last changed before its entries were read. */
@@ -315,6 +318,13 @@ export class StandInFolders {
     return listStandInRoots(homeDir).length > 0 && (ownName ??= processName(process.pid)) !== null;
   }
 
+  /** Whether a file that a command makes in such a folder can have a second name in this one: only on the same disk. */
+  static canLinkTo(homeDir: string, folder: string): boolean {
+    let place = listStandInRoots(homeDir)[0];
+    while (place !== undefined && !lstatOrNull(place) && place !== dirname(place)) place = dirname(place);
+    return place !== undefined && lstatOrNull(place)?.dev === lstatOrNull(folder)?.dev;
+  }
+
   /** The folders of one command for these places, or null where that isn't possible. */
   static open(homeDir: string, places: readonly StandInPlace[]): StandInFolders | null {
     const root = listStandInRoots(homeDir)[0];
@@ -346,7 +356,7 @@ export class StandInFolders {
     return null;
   }
 
-  private addFolder({ target, seenAt, isInProject }: StandInPlace): void {
+  private addFolder({ target, seenAt, isInProject, isInGit = false }: StandInPlace): void {
     try {
       const path = join(this.dir, String(this.folders.length));
       const mode = modeIfUsable(target, isInProject);
@@ -356,6 +366,7 @@ export class StandInFolders {
       this.readAt.set(path, lastChange(target));
       this.seenAt.set(path, seenAt);
       if (isInProject) this.inProject.add(path);
+      if (isInGit) this.inGit.add(path);
       this.points.set(path, new Map());
     } catch {
       // Not writable.
@@ -406,16 +417,20 @@ export class StandInFolders {
   /**
    * Lets the helper ask about the submodules of these repositories, each when the command first changes something in it.
    * `tell` says what there is to know about one that the command may write to. With `isOfSession`, it gets a copy of the
-   * settings too. Returns where to ask, or nothing if there is nothing to ask about.
+   * settings too. `save`: there are such copies already. The helper says when the command has written to one, and is
+   * told what this returns. Returns where to ask, or nothing if there is nothing to ask about.
    */
   answerAbout(
     repositories: readonly GitFolder[],
     isOfSession: boolean,
     tell: (submodule: GitFolder, settings: GitSettingsCopy | undefined) => string,
+    save: ((settings: GitSettingsCopy) => AfterLook) | undefined,
   ): string | undefined {
     const withSubmodules = repositories.filter((git) => git.submoduleAt);
-    if (withSubmodules.length === 0) return undefined;
+    if (withSubmodules.length === 0 && !save) return undefined;
     const questions = new HelperQuestions(this.dir, (path) => {
+      const written = this.gitSettings.find(({ folder }) => folder === path);
+      if (written) return save?.(written) ?? '';
       for (const { submoduleAt } of withSubmodules) {
         const submodule = submoduleAt?.(path);
         if (!submodule) continue;
@@ -654,6 +669,7 @@ export class StandInFolders {
       target,
       standIn: { path, changed: this.readAt.get(path) ?? '' },
       isInProject: this.inProject.has(path),
+      isInGit: this.inGit.has(path),
       never: [...new Set([...covered, ...hidden.map(firstPart), HELPER_NAME])],
     }));
   }
@@ -875,8 +891,6 @@ export class StandInFolders {
     notes.push(...finishAll([...this.gitFolders, ...this.gitSettings, this.laterGitFolders]));
     this.gitReports = this.gitSteps = undefined;
     if (this.laterGitFolders) this.forget(IN_SUBMODULES_NAME);
-    if (this.gitLinks) this.forget(LINKS_NAME);
-    this.gitLinks = undefined;
     // Something the command has left running can still write to the folder of a repository, so the next one gets another.
     let isAsBefore = this.key !== null && this.gitFolders.length === 0 && !this.laterGitFolders;
     if (this.worktrees && !this.endWatch(this.worktrees)) isAsBefore = false;
@@ -931,6 +945,11 @@ export class StandInFolders {
         Object.hasOwn(links, name) ? [] : [[name, lstatSync(join(folder.path, name)).isDirectory()] as const]
       ))));
     }
+    const links = this.gitLinks;
+    // A link that the command has made in a folder of its own in place of one of Git's has only now come there for good.
+    if (links && this.folders.some(({ target }) => links.isAbout(target))) notes.push(...finishAll([links]).filter((note) => !notes.includes(note)));
+    if (links) this.forget(LINKS_NAME);
+    this.gitLinks = undefined;
     for (const [folder, mode] of opened.given) {
       try {
         if (lstatOrNull(folder)) setMode(folder, mode);

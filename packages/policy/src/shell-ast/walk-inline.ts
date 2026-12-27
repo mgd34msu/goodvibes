@@ -10,6 +10,7 @@ import {
   usesMore,
   valueOnlyWhenRun,
 } from '../command-reasons.ts';
+import { lookAtDisk } from './on-disk.ts';
 import { hereText } from './stdin-text.ts';
 import { stripRedirectFdPrefix, type ShellWord } from './tokenizer.ts';
 import {
@@ -21,6 +22,8 @@ import {
 } from './walk-types.ts';
 import { BUN_DENO_BENIGN_SUB_BOOL_FLAGS, BUN_DENO_BENIGN_SUB_VALUE_FLAGS } from './option-flag-specs.ts';
 import { BUN_VALUE_FLAGS } from './walk-wrappers.ts';
+
+const isThere = lookAtDisk('is there', (path) => existsSync(path));
 
 export function handleInlineInterpreter(
   ctx: WalkContext,
@@ -334,7 +337,7 @@ export function handleInlineInterpreter(
           || val.startsWith('../')
           || val.startsWith('~')
           || /\.[cm]?[jt]sx?$/i.test(val)
-          || (!interpState.cwdOpaque && existsSync(resolve(interpState.cwd, val)));
+          || (!interpState.cwdOpaque && isThere(resolve(interpState.cwd, val)));
         if (looksLocal) {
           inspectScriptFile(valWord, interpState, depth, false, interpPiped, false, 'javascript');
         }
@@ -352,7 +355,7 @@ export function handleInlineInterpreter(
           || val.startsWith('~')
           || val.endsWith('.rb')
           || val.endsWith('.lua')
-          || (!interpState.cwdOpaque && existsSync(resolve(interpState.cwd, val)));
+          || (!interpState.cwdOpaque && isThere(resolve(interpState.cwd, val)));
         if (looksLocal) {
           inspectScriptFile(valWord, interpState, depth, false, interpPiped, false, inlineCodeSpec.lang);
         }
@@ -767,7 +770,7 @@ export function handleInlineInterpreter(
                 const modRel = modWord.value.replace(/\./g, '/');
                 const pyFile = resolve(interpState.cwd, `${modRel}.py`);
                 const pkgMain = resolve(interpState.cwd, modRel, '__main__.py');
-                if (existsSync(pyFile) || interpState.writtenPaths.has(pyFile)) {
+                if (isThere(pyFile) || interpState.writtenPaths.has(pyFile)) {
                   inspectScriptFile(
                     { raw: `${modRel}.py`, value: `${modRel}.py`, built: false, substitutions: [] },
                     interpState,
@@ -777,7 +780,7 @@ export function handleInlineInterpreter(
                     false,
                     'python',
                   );
-                } else if (existsSync(pkgMain) || interpState.writtenPaths.has(pkgMain)) {
+                } else if (isThere(pkgMain) || interpState.writtenPaths.has(pkgMain)) {
                   inspectScriptFile(
                     { raw: `${modRel}/__main__.py`, value: `${modRel}/__main__.py`, built: false, substitutions: [] },
                     interpState,

@@ -239,10 +239,6 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     },
   });
 
-  const isAutonomousSession = (sid: string): boolean =>
-    (daemon.triggerOriginSessions.has(sid) || daemon.isTriggerOrigin(sid))
-    && !daemon.engine.isSessionInteractiveOwner(sid);
-
   const pythonPtc = new PythonPtcKernelManager({
     registry: daemon.tools,
     memory: daemon.sink.toolMemory,
@@ -314,7 +310,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         goodvibesHomes: [daemon.dataDir],
         sandboxed: await daemon.hasOsContainment() && !daemon.isSandboxOff(),
         canIsolateNetwork: await daemon.hasOsContainment(),
-        autonomous: isAutonomousSession(req.sessionId),
+        autonomous: daemon.isUnattended(req.sessionId),
         signal: req.signal,
         cardTurn,
       });

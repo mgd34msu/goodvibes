@@ -219,6 +219,7 @@ import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
 import { IS_STARTING, KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { isDaemonSupervised, resolveGoodVibesV4Home } from './supervised.ts';
+import { TailscaleOrigins } from './tailscale-origins.ts';
 import { TellingMap } from './telling-map.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { clearUnfinishedWrites, noteWrittenFolders } from './unfinished-writes.ts';
@@ -901,6 +902,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       getRelayReachabilityController: () => live.relayReachabilityController,
       getBoundPort,
       isDaemonStopped: () => live.daemonStopped,
+      ...(managedPolicy?.limits?.allowRemoteAccess === false ? {} : {
+        // The desktop app has its page at `tauri.localhost`, where the service doesn't listen
+        tailscaleOrigins: new TailscaleOrigins(() => new Set(
+          [...ownBrowserOrigins(getBoundPort(), host)].filter((one) => !one.endsWith('//tauri.localhost')),
+        )),
+      }),
       isShareLinkActive: (id) => daemonCtxRef?.shareAndRooms?.isShareLinkActive(id) ?? false,
       onSignedOut: (isGone) => { live.mailFiles?.forget(isGone); },
       shareSignIns: {
@@ -1391,7 +1398,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     }, {
       stateOf: (sessionId) => daemonCtxRef?.clusterBridges?.jobStateOf(sessionId),
       goOn: () => daemonCtxRef?.clusterBridges?.goOnWithJobs(),
-    }, channelReplies);
+    }, channelReplies, (sessionId) => live.workflowsEngine?.goesOnIn(sessionId) === true || live.contractsEngine?.goesOnIn(sessionId) === true);
     settleAfterImport(sink, engine, idleDriverSessions.conversations, (sessionId) => pausedFleetSessions.has(sessionId));
     const sharedChats = new SharedChats({
       sink,
@@ -1807,6 +1814,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isSurfaceLeader,
       markTriggerOrigin: provenance.markTriggerOrigin,
       isTriggerOrigin: provenance.isTriggerOrigin,
+      markAnsweredByUser: provenance.markAnsweredByUser,
+      isAnsweredByUser: provenance.isAnsweredByUser,
+      isUnattended: provenance.isUnattended,
       worksByItself: provenance.worksByItself,
       markDelegatedChild: provenance.markDelegatedChild,
       releaseDelegatedChild: provenance.releaseDelegatedChild,

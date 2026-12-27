@@ -170,7 +170,7 @@ export class SlackSocketModeClient {
         const refusal = await refusalOf('Slack', resp, {}, LISTEN_SENTENCES);
         throw resp.status === 401 || resp.status === 403 ? new SlackFatalAuthError(refusal.text) : listenRefused(refusal);
       }
-      const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'Slack connections.open');
+      const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'Slack');
       const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))
         ? (rawData as { ok?: boolean; url?: string; error?: string })
         : {};

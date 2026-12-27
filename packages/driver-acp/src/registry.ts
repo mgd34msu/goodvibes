@@ -372,7 +372,8 @@ export class DynamicAcpRegistry {
     manifestUrl: string,
     options?: { readonly signal?: AbortSignal | undefined; readonly registerAccepted?: boolean | undefined },
   ): Promise<AcpRegistryFetchResult> {
-    const resp = await requestUntilSilent(new URL(manifestUrl).host, (signal) => pinnedHttpsFetch(manifestUrl, {
+    const { host } = new URL(manifestUrl);
+    const resp = await requestUntilSilent(host, (signal) => pinnedHttpsFetch(manifestUrl, {
       method: 'GET',
       headers: {
         accept: 'application/json',
@@ -386,7 +387,7 @@ export class DynamicAcpRegistry {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`The list could not be loaded. The server answered with HTTP ${resp.status}.`);
     }
-    const rawJson = await readBoundedJsonStrict(resp, MAX_ACP_REGISTRY_MANIFEST_BYTES, 'ACP registry manifest');
+    const rawJson = await readBoundedJsonStrict(resp, MAX_ACP_REGISTRY_MANIFEST_BYTES, host);
     const rawEntries: unknown[] = Array.isArray(rawJson)
       ? rawJson
       : asPlainRecord(rawJson) && Array.isArray((rawJson as Record<string, unknown>)['agents'])

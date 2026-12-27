@@ -24,6 +24,7 @@ import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-
 import { OWNER_ANSWERS, SqliteDecisionLog } from '@goodvibes/judgment';
 import {
   acquireHomeSingleWriterLock,
+  ChangeNotice,
   clearWaiting,
   CORE_MIGRATIONS,
   EventSink,
@@ -367,6 +368,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
+    outsideKeyListeners: new Set(),
     currentJudgmentPort: undefined,
     currentDecisionTarget: undefined,
     hub: null,
@@ -1317,14 +1319,26 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       nativeDriver.modelCatalog.onChanged = () => {
         if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'list.updated', list: 'models' });
       };
-      secrets.onOutsideKey = (isGiven) => {
-        nativeDriver.modelCatalog.announce();
-        // The provider can be asked for its models only now.
-        if (isGiven && !live.daemonStopped && process.env['GOODVIBES_TEST_ISOLATED'] !== '1') {
-          void nativeDriver.modelCatalog.refresh({ force: false, includeModelsDev: false }).catch(() => {});
-        }
-      };
     }
+    // An unlocked password manager gives many keys one right after the other. They are told together, and never in the
+    // middle of a write to the stored ones.
+    let isOneGiven = false;
+    const outsideKeys = new ChangeNotice(() => {
+      if (live.daemonStopped) return;
+      const isGiven = isOneGiven;
+      isOneGiven = false;
+      for (const listener of live.outsideKeyListeners) listener();
+      auth.broadcastCustomEvent({ type: 'connections.updated' }, { adminOnly: true });
+      nativeDriver?.modelCatalog.announce();
+      // The provider can be asked for its models only now.
+      if (isGiven && process.env['GOODVIBES_TEST_ISOLATED'] !== '1') {
+        void nativeDriver?.modelCatalog.refresh({ force: false, includeModelsDev: false }).catch(() => {});
+      }
+    }, 300);
+    secrets.onOutsideKey = (isGiven) => {
+      isOneGiven ||= isGiven;
+      outsideKeys.changed();
+    };
     const connections = nativeDriver && new Connections({
       path: join(dataDir, 'providers.json'),
       secrets,

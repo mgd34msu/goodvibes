@@ -41,6 +41,8 @@ export interface SubshellNode {
   readonly kind: 'subshell';
   readonly body: ShellNode;
   readonly redirects: readonly ShellRedirect[];
+  /** It is `((…))`: what reads as commands in it are sums. */
+  readonly isSum?: boolean | undefined;
 }
 
 export interface BraceGroupNode {
@@ -331,7 +333,7 @@ function parse(input: string, options: ParseOptions | undefined): ParseShellResu
       const redirects = parseTrailingRedirects();
       if (!body && redirects.length === 0) return null;
       if (!bumpNode()) return null;
-      return { kind: 'subshell', body: body ?? makeEmptyCommandNode(), redirects };
+      return { kind: 'subshell', body: body ?? makeEmptyCommandNode(), redirects, ...(first.opensSum ? { isSum: true } : {}) };
     }
 
     // Brace group `{ ...; }` (only unquoted `{` / `}` are shell reserved words; preserve redirects even on empty body)

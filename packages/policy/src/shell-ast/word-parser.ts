@@ -78,7 +78,12 @@ export interface ShellWord {
 
 export type ShellToken =
   | { readonly kind: 'word'; readonly word: ShellWord }
-  | { readonly kind: 'op'; readonly op: string };
+  | {
+      readonly kind: 'op';
+      readonly op: string;
+      /** The first bracket of `((…))`. */
+      readonly opensSum?: boolean | undefined;
+    };
 
 /** Characters that mean nothing but themselves within a word, wherever in it they stand. */
 const PLAIN_CHARS_RE = /[\w@%+:.,/=~^#-]+/y;
@@ -1186,12 +1191,15 @@ function readTokens(rawInput: string, maxTokens: number): ShellTokens & { readon
       || ((ch === '<' || ch === '>') && input[skipLineContinuations(input, i + 1)] !== '(')
     ) {
       awaitingHeredocOp = undefined;
+      let opensSum = false;
       if (arithCloseIndex < 0 && ch === '(') {
         const secondOpen = skipLineContinuations(input, i + 1);
         if (input[secondOpen] === '(') {
           const close = findArithmeticParenClose(input, i);
-          if (close >= 0) arithCloseIndex = close;
-          else {
+          if (close >= 0) {
+            arithCloseIndex = close;
+            opensSum = true;
+          } else {
             if (memo.arithScanBudgetExceeded || memo.depthLimitExceeded) truncated = true;
             // Bash `parse_dparen` rolls back nested subshells `(( ... ) ...)` and does NOT consume
             // heredoc bodies inside the inner `(` at newlines; suppress heredoc swallowing until inner `)` closes.
@@ -1204,7 +1212,7 @@ function readTokens(rawInput: string, maxTokens: number): ShellTokens & { readon
         }
       }
       if (reading?.rule === 'ksh' && ch === '(' && i > bracketsUntil) bracketsUntil = findBalancedParenClose(input, i);
-      if (!pushToken({ kind: 'op', op: ch })) break;
+      if (!pushToken(opensSum ? { kind: 'op', op: ch, opensSum } : { kind: 'op', op: ch })) break;
       i += 1;
       continue;
     }

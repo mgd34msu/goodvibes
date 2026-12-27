@@ -55,7 +55,9 @@ import {
 import { SHELL_RESERVED_WORDS, decodeAnsiCBody, findAnsiCQuoteClose, findBacktickClose, unescapeBacktickBody } from './quoting.ts';
 import { upToItsEnd, withoutPacked } from './script-end.ts';
 import { ShellPattern, type PatternPlace } from './shell-pattern.ts';
+import { printsNothing } from './silent-programs.ts';
 import { AUTOSSH_VALUE_FLAG_CHARS, SSH_VALUE_FLAG_CHARS, consumeSshClusteredFlag } from './ssh-recipients.ts';
+import { sumIn, type Sum } from './sums.ts';
 import { otherReadings, tokenizeShell, type ShellWord } from './word-parser.ts';
 import { NAMES_OF_TEXTS, World, changedBetween, countOf, kindAndSize, kindOnly, namesOf, type Before, type Names, type Otherwise, type Variable } from './world.ts';
 
@@ -571,6 +573,7 @@ class Reader {
   private lastNumber = 0;
   /** The loops looked through already for a word that ends them. */
   private readonly canBeLeft = new WeakMap<ShellNode, boolean>();
+  private readonly sums = new WeakMap<SubshellNode, Sum | undefined>();
   private readonly hasLists = new WeakMap<ReadonlyMap<string, string>, boolean>();
   private readonly harmlessWords = new Map<string, boolean>();
   /** What places come to when they are read with the variables of that moment. */
@@ -1317,7 +1320,18 @@ class Reader {
 
   private group(node: SubshellNode | BraceGroupNode | CompoundNode, world: World): World {
     if (node.kind === 'compound') return this.compound(node, world);
-    return node.kind === 'brace-group' ? this.all(node.body, world) : this.child(world, world.copy(), (own) => this.all(node.body, own));
+    if (node.kind === 'brace-group') return this.all(node.body, world);
+    const sum = node.isSum ? this.sumIn(node) : undefined;
+    if (!sum || sum.starts.some((name) => world.functions.get(name) !== undefined)) return this.child(world, world.copy(), (own) => this.all(node.body, own));
+    return this.child(world, world.copy(), (own) => {
+      for (const { raw } of sum.doing) this.value(raw, own);
+      return own;
+    });
+  }
+
+  private sumIn(node: SubshellNode): Sum | undefined {
+    if (!this.sums.has(node)) this.sums.set(node, sumIn(node.body, (name) => OWN_WAYS.has(name)));
+    return this.sums.get(node);
   }
 
   private list(items: ListNode['items'], start: World): World {
@@ -1768,13 +1782,14 @@ class Reader {
     if (hasPlaces(args[at] ?? '')) return this.cleared(name, args, at, world, again);
     if (!QUIET.has(base)) this.note([name, ...args], world);
     if (isStarter) {
-      if (at < 0) return this.say(world, undefined);
+      if (at < 0) return printsNothing(name, args) ? world : this.say(world, undefined);
       if (ELSEWHERE.has(base)) return this.elsewhere(world, (inside) => this.run(args.slice(at), inside, false));
       return this.child(world, world.copy(), (inside) => {
         for (const arg of args.slice(0, at)) this.setWritten(inside, asText(this.texts, arg), true);
         return this.run(args.slice(at), inside, false);
       });
     }
+    if (printsNothing(name, args)) return world;
     if (!name.includes('/')) return this.say(world, undefined);
     return this.withScript(name, world, (script, own) => (!script ? this.say(own, undefined) : this.child(own, this.forChild(own), (inside) => {
       inside.args = args;
@@ -2592,10 +2607,11 @@ class Reader {
     }
     if (next === '"' && !isQuoted) return at + 1;
     if (next === '(') {
-      const isNumber = raw[at + 2] === '(';
-      const close = isNumber ? findArithmeticParenClose(raw, at + 1) : findDollarParenClose(raw, at + 1);
+      const end = raw[at + 2] === '(' ? findArithmeticParenClose(raw, at + 1) : -1;
+      // Without a `))` it is a command that begins with a bracket.
+      const close = end >= 0 ? end : findDollarParenClose(raw, at + 1);
       if (close >= 0) {
-        const isReckoned = isNumber && raw[close - 1] === ')';
+        const isReckoned = end >= 0 && raw[close - 1] === ')';
         // What it comes to isn't known, but commands in it are carried out.
         if (isReckoned) this.value(raw.slice(at + 3, close - 1), world, 'text');
         put(isReckoned ? undefined : this.printedBy(raw.slice(at + 2, close), world));

@@ -191,7 +191,7 @@ function Room({ client, call, isConnected, changes, onSelectSession, onNotify, r
             const chatId = agentChats[id];
             return (
               <div key={id} className="gv-row-between" style={{ ...SMALL, flexWrap: 'wrap' }}>
-                <span style={{ minWidth: 0 }}><strong>@{displayName}</strong>{driverId && <span className="gv-muted"> {nameOfProgram(driverId)}</span>}</span>
+                <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}><strong>@{displayName}</strong>{driverId && <span className="gv-muted"> {nameOfProgram(driverId)}</span>}</span>
                 <span className="gv-row">
                   {chatId !== undefined && onSelectSession && (
                     <button type="button" className="gv-btn" aria-label={`Open the chat of ${displayName}`} onClick={() => onSelectSession(chatId)}>Open its chat</button>

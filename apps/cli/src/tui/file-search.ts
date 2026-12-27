@@ -29,12 +29,12 @@ export interface FileSearch {
   pick?: { readonly key: 'tab' | 'return'; readonly text: string; readonly cursor: number } | undefined;
 }
 
-function wantedFiles(s: TuiSessionState): Wanted | undefined {
+function wantedFiles(s: TuiSessionState): (Wanted & { /** As it stands there. */ readonly begun: string }) | undefined {
   if (s.closed || s.modal || s.activeWorkspaceModal || s.search.active || s.deps.sshActive || isAnswering(s)) return undefined;
   const text = s.composer.getDisplayText();
   // In a command such as `!npm i @types/node`, it names no file.
   const begun = text.startsWith('!') ? undefined : begunMention(text, s.composer.getCursor());
-  return begun === undefined ? undefined : { host: s.hostGen, folder: sessionFolderHere(s), query: typedName(begun) };
+  return begun === undefined ? undefined : { host: s.hostGen, folder: sessionFolderHere(s), query: typedName(begun), begun };
 }
 
 const isSame = (one: Wanted | undefined, other: Wanted | undefined): boolean =>
@@ -123,9 +123,9 @@ export function insertFile(s: TuiSessionState, index: number): boolean {
 }
 
 /** Tab or Enter with the list as it is. Enter sends the message when the whole name stands there already. */
-function pickFrom(s: TuiSessionState, key: 'tab' | 'return', actions: Actions): boolean {
-  const { files = [], query = '' } = s.fileSearch.found ?? {};
-  if (key === 'return' && !s.slashSelectionMoved && !query.endsWith('/') && files.includes(query)) return false;
+function pickFrom(s: TuiSessionState, key: 'tab' | 'return', begun: string, actions: Actions): boolean {
+  const { files = [] } = s.fileSearch.found ?? {};
+  if (key === 'return' && !s.slashSelectionMoved && !begun.endsWith('/') && files.some((path) => mentionOf(path) === begun)) return false;
   if (!insertFile(s, s.slashCompletionIndex)) return false;
   actions.renderNow();
   return true;
@@ -133,10 +133,11 @@ function pickFrom(s: TuiSessionState, key: 'tab' | 'return', actions: Actions): 
 
 function pickAsPressed(s: TuiSessionState, actions: Actions): void {
   const { pick, found } = s.fileSearch;
-  if (!pick || !isSame(found, wantedFiles(s))) return;
+  const wanted = wantedFiles(s);
+  if (!pick || !wanted || !isSame(found, wanted)) return;
   s.fileSearch.pick = undefined;
   if (pick.text !== s.composer.getDisplayText() || pick.cursor !== s.composer.getCursor()) return;
-  if (!pickFrom(s, pick.key, actions) && pick.key === 'return') actions.submitComposer();
+  if (!pickFrom(s, pick.key, wanted.begun, actions) && pick.key === 'return') actions.submitComposer();
 }
 
 /**
@@ -146,7 +147,7 @@ function pickAsPressed(s: TuiSessionState, actions: Actions): void {
 export function pickFile(s: TuiSessionState, key: 'tab' | 'return', actions: Actions): boolean {
   const wanted = wantedFiles(s);
   if (!wanted) return false;
-  if (isSame(s.fileSearch.found, wanted)) return pickFrom(s, key, actions);
+  if (isSame(s.fileSearch.found, wanted)) return pickFrom(s, key, wanted.begun, actions);
   s.fileSearch.pick = { key, text: s.composer.getDisplayText(), cursor: s.composer.getCursor() };
   actions.renderNow();
   return true;

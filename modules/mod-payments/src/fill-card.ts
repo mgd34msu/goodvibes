@@ -21,6 +21,12 @@ export interface SecretFillExecutionResult {
   readonly problem?: 'moved' | 'unseen' | undefined;
 }
 
+/** What a page or a frame wants from the buyer: the card, the order, or something that comes before those, such as a sign-in. */
+export type CheckoutAsk = 'card' | 'order' | 'more';
+
+/** A button that takes the order, or one that leads on to the next step, such as "Continue". */
+export type ButtonKind = 'order' | 'on';
+
 /** A frame of a page as an order is sent from it and answered in it. */
 export interface CheckoutFrame extends FrameOnPage {
   /** Stays the same while the frame is on the page. */
@@ -32,6 +38,7 @@ export interface CheckoutFrame extends FrameOnPage {
   readonly holdsCard: boolean;
   /** Its controls, by the refs they had when the page was looked at last. */
   readonly refs: readonly string[];
+  readonly asks?: readonly CheckoutAsk[] | undefined;
 }
 
 export interface CheckoutFrames {
@@ -62,6 +69,8 @@ export interface CheckoutBrowserEngine {
     readonly url: string;
     readonly title: string;
     readonly textExcerpt: string;
+    readonly frameTexts?: readonly string[] | undefined;
+    readonly asks?: readonly CheckoutAsk[] | undefined;
     readonly controls: ReadonlyArray<{
       readonly ref: string;
       readonly tag: string;
@@ -100,6 +109,7 @@ export interface CheckoutBrowserEngine {
     readonly textExcerpt: string;
     /** The texts of the frames that the page itself fills. Those of others come with `checkoutFrames`. */
     readonly frameTexts?: readonly string[] | undefined;
+    readonly asks?: readonly CheckoutAsk[] | undefined;
     readonly controls: ReadonlyArray<{
       readonly ref: string;
       readonly tag: string;
@@ -148,6 +158,8 @@ export interface CheckoutBrowserEngine {
     readonly url?: string | undefined;
     readonly title?: string | undefined;
     readonly detail?: string | undefined;
+    /** What the button does by its label. */
+    readonly kind?: ButtonKind | undefined;
   }>;
 }
 

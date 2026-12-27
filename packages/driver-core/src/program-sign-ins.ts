@@ -144,6 +144,20 @@ export class ProgramSignIns {
     await kept.request.source.cancel(kept.last.flowId);
   }
 
+  /** Waits `waitMs` at most until the sign-in that was asked for under a key can be shown. False when that takes longer. */
+  async hasBegun(key: string, waitMs: number): Promise<boolean> {
+    const start = this.starts.get(key);
+    if (!start) return true;
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    const timer = setTimeout(resolve, waitMs, false);
+    void start.then(() => resolve(true));
+    try {
+      return await promise;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   isUnderway(key: string): boolean {
     const kept = this.byKey.get(key);
     return this.starts.has(key) || (kept !== undefined && !this.isOver(kept));

@@ -48,7 +48,7 @@ export function filesGiven(tool: string, parts: unknown): { readonly content: re
 /** How a finished call went and its result in short. OpenCode calls a command that failed finished as well, and names its exit code. */
 export function finishedCall(metadata: unknown, text: string | undefined): { readonly status: 'done' | 'error'; readonly detail?: string } {
   const exit = asRecord(metadata)?.['exit'];
-  if (typeof exit === 'number' && exit !== 0) return { status: 'error', detail: `exit ${exit}` };
+  if (typeof exit === 'number' && exit !== 0) return { status: 'error', detail: firstChars(`exit ${exit}\n${text ?? ''}`.trimEnd(), MAX_DETAIL_CHARS) };
   return { status: 'done', ...(text ? { detail: firstChars(text, MAX_DETAIL_CHARS) } : {}) };
 }
 

@@ -53,7 +53,7 @@ const STOPPED = { status: 'cancelled', detail: 'Stopped' } as const;
 /** What an ended command says of itself: its exit code, or what ended it. */
 function outcomeOfShell({ status, exit, signal }: Fields, text: string | undefined): DriverCallOutcome {
   const output = asOutput(text);
-  if (typeof exit === 'number') return { ...finishedCall({ exit }, text === undefined ? 'exit 0' : text || '(no output)'), ...output };
+  if (typeof exit === 'number') return { ...finishedCall({ exit }, text || (text === '' ? '(no output)' : exit === 0 ? 'exit 0' : undefined)), ...output };
   if (status === 'timeout') return { status: 'error', detail: 'Ended at its time limit', ...output };
   if (status === 'killed') return { ...STOPPED, ...output };
   return { status: 'error', detail: typeof signal === 'string' ? `Ended by ${signal}` : 'Ended. OpenCode did not say how.', ...output };

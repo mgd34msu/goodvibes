@@ -1,7 +1,7 @@
 /** What the agent's tools for changing files make of the bytes of one, wherever it is. */
 import { diffOutput, diffText, MAX_ATTACHMENT_BYTES, type ToolOutput } from '@goodvibes/contracts';
 import { parseJsonExactly } from '@goodvibes/redaction';
-import { computeSingleEdit, exactPlaces, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence, type EditSite } from './edit-match.ts';
+import { computeSingleEdit, exactPlaces, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence, type EditSite, type SiteDecision } from './edit-match.ts';
 import { decodeFileText, encodeFileText, encodingName, shownFileText, type FileEncoding, type FileText } from './file-text.ts';
 import { keptChange, takeBack, type KeptChange, type PlaceOfChange } from './undo-change.ts';
 
@@ -56,7 +56,7 @@ interface ChangedText extends FileText {
   readonly summary: string;
 }
 
-export type IsIntended = ((site: EditSite) => Promise<boolean>) | undefined;
+export type IsIntended = ((site: EditSite) => Promise<SiteDecision>) | undefined;
 
 /** How much two texts of these lengths have in common at their beginnings, and at their ends behind that. `isSame`: from there on, and so much of them. */
 function commonEnds(a: number, b: number, isSame: (inA: number, inB: number, size: number) => boolean): PlaceOfChange {

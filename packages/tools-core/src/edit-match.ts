@@ -1,8 +1,8 @@
 import { extname } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
-import type { JudgmentPort } from '@goodvibes/judgment';
+import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { compileSafeRegex, doInSteps, Pace, type SafeRegex } from '@goodvibes/sandbox';
-import { DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, editTargetBattery, withBatteryAbortSignal } from './batteries.ts';
+import { editTargetBattery, whyNoAnswer } from './batteries.ts';
 import { AST_GREP_LANG_BY_EXTENSION, findNamedScopes, loadAstGrep, type AstGrepNodeLike, type CodeRange, type NamedScopes } from './code-scopes.ts';
 import { fittedToPlaces, type SameIn } from './edit-indentation.ts';
 import { EditedFile, withPlainBreaks } from './edit-line-breaks.ts';
@@ -1430,15 +1430,18 @@ export interface EditSite {
   readonly lines: string;
 }
 
+/** Whether the edit means a place, or why the decision model did not say. */
+export type SiteDecision = boolean | string;
+
 /** Whether the decision model is sure that the edit means this place. */
-export async function isIntendedSite(port: JudgmentPort, { intent, candidate, file, lines }: EditSite, signal: AbortSignal | undefined): Promise<boolean> {
+export async function isIntendedSite(port: JudgmentPort, { intent, candidate, file, lines }: EditSite, signal: AbortSignal | undefined): Promise<SiteDecision> {
   try {
-    const { readings } = await withBatteryAbortSignal(signal, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, (one) =>
+    const { readings } = await withCallLimit(port, CALL_LIMIT_MS, signal, (one) =>
       editTargetBattery.run(port, { intent, candidate, file, lines }, { site: 'tools-core.edit-match.target', signal: one }));
     return readings.intended_site.outcome === 'act' && readings.intended_site.verdict === 'yes';
-  } catch {
+  } catch (err) {
     // Nothing is changed at a place that nobody has confirmed.
-    return false;
+    return signal?.aborted ? false : `The decision model did not say whether the closest place is the one that is meant${whyNoAnswer(err)}`;
   }
 }
 
@@ -1454,7 +1457,7 @@ export async function computeSingleEdit(
     readonly judgmentPort?: JudgmentPort | undefined;
     readonly signal?: AbortSignal | undefined;
     /** In a thread, which has no `judgmentPort` of its own. */
-    readonly isIntended?: ((site: EditSite) => Promise<boolean>) | undefined;
+    readonly isIntended?: ((site: EditSite) => Promise<SiteDecision>) | undefined;
   },
 ): Promise<ComputeEditResult> {
   const { judgmentPort } = options ?? {};
@@ -1635,13 +1638,14 @@ export async function computeSingleEdit(
       const second = candidateWindows[1];
       const strictlyUniqueBest = best.score >= NEAR_WINDOW_SHOW_SCORE && (second === undefined || second.score < best.score);
       const windowText = content.slice(best.startOffset, best.endOffset);
-      if (
-        strictlyUniqueBest && find.length <= MAX_JUDGED_EDIT_CHARS && windowText.length <= MAX_JUDGED_EDIT_CHARS
-        && await isIntended({ intent: `Replace target block:\n${find}`, candidate: windowText, file: spec.path ?? '', lines: `${best.startLine}-${best.endLine}` })
-      ) {
-        const span: EditMatchSpan = { start: best.startOffset, end: best.endOffset, text: windowText };
-        warnings.push('Exact match failed; used fuzzy line match (content may differ slightly, verify the edit).');
-        return putFitted([span], 'lines', 'fuzzy_line');
+      if (strictlyUniqueBest && find.length <= MAX_JUDGED_EDIT_CHARS && windowText.length <= MAX_JUDGED_EDIT_CHARS) {
+        const decision = await isIntended({ intent: `Replace target block:\n${find}`, candidate: windowText, file: spec.path ?? '', lines: `${best.startLine}-${best.endLine}` });
+        if (decision === true) {
+          const span: EditMatchSpan = { start: best.startOffset, end: best.endOffset, text: windowText };
+          warnings.push('Exact match failed; used fuzzy line match (content may differ slightly, verify the edit).');
+          return putFitted([span], 'lines', 'fuzzy_line');
+        }
+        if (decision !== false) warnings.push(decision);
       }
     }
   }

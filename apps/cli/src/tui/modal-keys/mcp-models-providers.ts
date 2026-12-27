@@ -367,7 +367,7 @@ export function handleMcpModalKey(
     }
     const cur = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
     if (!cur) return;
-    if (offersSignIn(cur)) signInToMcp(tui, actions, wm, cur.id);
+    if (offersSignIn(cur)) signInToMcp(tui, actions, wm, cur);
     else if (cur.needsKey) editMcpServer(actions, wm, cur);
     else if (isMcpServerConnected(cur) || !cur.isStarting) reconnectMcp(tui, actions, wm, cur.id);
   } else if (ev.ctrl && ev.name === 'x') {

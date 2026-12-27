@@ -41,7 +41,7 @@ export class ProgramSignIns {
   private readonly byKey = new Map<string, Kept>();
   private readonly starts = new Map<string, Promise<unknown>>();
 
-  /** The device that started a sign-in gets the same one again; another one only learns that it runs. */
+  /** The device that started a sign-in gets the same one again; another one only learns that it runs, and can cancel it. */
   async start(request: SignInRequest): Promise<ProgramSignIn> {
     const { key, device, method } = request;
     for (let earlier = this.starts.get(key); earlier; earlier = this.starts.get(key)) await earlier;
@@ -130,9 +130,9 @@ export class ProgramSignIns {
     return this.view(kept, device);
   }
 
-  async cancel(id: string, device: string): Promise<boolean> {
-    if (!this.known(id)) return false;
-    return this.own(id, device).request.source.cancel(id);
+  /** From any device: whoever began it may sit far away. False when it was over already. */
+  async cancel(id: string): Promise<boolean> {
+    return await this.known(id)?.request.source.cancel(id) ?? false;
   }
 
   /** Ends the sign-in of a key, whoever started it, and forgets how it went. */

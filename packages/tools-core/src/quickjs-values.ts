@@ -198,6 +198,8 @@ export interface QuickJsReadOptions {
   readonly valuesPerObject?: number | undefined;
   /** Told what is not in the copy: it is too large, nested too deep, or nothing that can be copied. */
   readonly onMissing?: ((what: string, why?: 'size' | 'depth') => void) | undefined;
+  /** Told about how much memory the copy takes, in characters. */
+  readonly onRead?: ((size: number) => void) | undefined;
 }
 
 /** Length of a text or list, or -1. */
@@ -407,5 +409,7 @@ export function readQuickJsValue(ctx: QuickJSContext, handle: QuickJSHandle, opt
     }
   };
 
-  return read(handle);
+  const value = read(handle);
+  options.onRead?.(maxTotalChars - charsLeft + (maxValues - valuesLeft) * 16);
+  return value;
 }

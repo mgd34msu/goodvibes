@@ -25,7 +25,8 @@ import {
   defineModule,
   type DeletedKey,
   type GoodVibesModule,
-  KEYS_FOR_SERVERS,
+  type KeyDestinations,
+  keysForServers,
   type ListedKeys,
   noteAfter,
   type OutsideKey,
@@ -149,6 +150,8 @@ export interface EncryptedSecretsStoreOptions {
   readonly externalRefCacheMaxEntries?: number | undefined;
   /** Optional clock provider (defaults to `Date.now`), useful for deterministic TTL testing. */
   readonly now?: (() => number) | undefined;
+  /** Where the keys of the providers go: each is saved with the servers in force, as the keys known here are. */
+  readonly sentTo?: KeyDestinations | undefined;
 }
 
 export interface EncryptedSecretsStoreAsyncOptions extends Omit<EncryptedSecretsStoreOptions, 'keychainRunner'> {
@@ -1147,6 +1150,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   private readonly externalRefCacheTtlMs: number;
   private readonly externalRefCacheMaxEntries: number;
   private readonly nowFn: () => number;
+  private readonly sentTo: KeyDestinations | undefined;
 
   constructor(
     dataDir: string,
@@ -1167,6 +1171,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     const rawMax = options?.externalRefCacheMaxEntries ?? DEFAULT_EXTERNAL_REF_CACHE_MAX_ENTRIES;
     this.externalRefCacheMaxEntries = Math.max(1, Math.min(1024, Math.floor(Number.isFinite(rawMax) ? rawMax : DEFAULT_EXTERNAL_REF_CACHE_MAX_ENTRIES)));
     this.nowFn = options?.now ?? Date.now;
+    this.sentTo = options?.sentTo;
     this.keychain = this.keyStorageMode === 'file' || (this.keyStorageMode !== 'keychain' && this.isKeyKeptInFile())
       ? null
       : (options?.keychain
@@ -1243,6 +1248,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       ...(options?.externalRefCacheTtlMs !== undefined ? { externalRefCacheTtlMs: options.externalRefCacheTtlMs } : {}),
       ...(options?.externalRefCacheMaxEntries !== undefined ? { externalRefCacheMaxEntries: options.externalRefCacheMaxEntries } : {}),
       ...(options?.now !== undefined ? { now: options.now } : {}),
+      ...(options?.sentTo !== undefined ? { sentTo: options.sentTo } : {}),
     };
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     try { chmodSync(dataDir, 0o700); } catch { /* ignore */ }
@@ -2377,15 +2383,15 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     return before;
   }
 
-  /** Adds to a write which server each token is for whose address is a secret of its own. */
+  /** Adds to a write which servers each key is for whose address can be another one. */
   private noteServers(after: Map<string, StoredSecretEntry | undefined>): void {
     const before = (name: string): string | undefined => this.entries[name]?.value;
     const now = (name: string): string | undefined => (after.has(name) ? after.get(name)?.value : before(name));
-    for (const key of KEYS_FOR_SERVERS) {
+    for (const key of keysForServers(this.sentTo)) {
       const isNew = after.has(key);
       const entry = isNew ? after.get(key) : this.entries[key];
       if (!entry) continue;
-      const isFor = noteAfter(key, { isNew, note: entry.isFor, before, after: now, env: (name) => process.env[name] });
+      const isFor = noteAfter(key, { isNew, note: entry.isFor, before, after: now, env: (name) => process.env[name], more: this.sentTo });
       if (isFor !== undefined && isFor !== entry.isFor) after.set(key, { ...entry, isFor });
     }
   }
@@ -2466,9 +2472,9 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   }
 
   /**
-   * What this one was saved for: the server it is sent to, or the program it is given to. That is kept elsewhere too,
-   * and what is there can be older when the service ended between the two writes. Whoever sends the secret compares them
-   * first. Nothing for one that was saved without it.
+   * What this one was saved for: the server it is sent to (all of them, when there are several: see `serversIn`), or the
+   * program it is given to. That is kept elsewhere too, and what is there can be older when the service ended between the
+   * two writes. Whoever sends the secret compares them first. Nothing for one that was saved without it.
    */
   savedFor(keyRaw: string): string | undefined {
     const key = validateSecretKey(keyRaw);

@@ -1923,15 +1923,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
             startSubscriptionAuthFlow(nextProvModal, matched.subscriptionProvider);
             return;
           }
-          if (!matched.localOnly) {
-            if (openProviderForm(tui, actions, nextProvModal, matched)) return;
-            nextProvModal.mode = 'set-key';
-            nextProvModal.setKeyTarget = {
-              id: matched.id,
-              displayName: matched.displayName,
-              apiKeyEnv: matched.apiKeyEnv,
-            };
-          }
+          if (openProviderForm(tui, actions, nextProvModal, matched)) return;
+          nextProvModal.mode = 'set-key';
+          nextProvModal.setKeyTarget = {
+            id: matched.id,
+            displayName: matched.displayName,
+            apiKeyEnv: matched.apiKeyEnv,
+          };
         }
       }
       renderNow();

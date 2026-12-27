@@ -1,6 +1,5 @@
-import { isAbsolute, normalize, resolve, sep } from 'node:path';
 import type { RiskClass } from '@goodvibes/contracts';
-import { resolvePathPreservingSymlinksBeforeDotDot } from '@goodvibes/driver-core';
+import { pathsOnDisk, pathsOverlap } from '@goodvibes/tools-core';
 
 /**
  * Parallel read-only tool call wave planner, post-approval runtime `AdmittedLanes` gate,
@@ -21,64 +20,6 @@ export interface ToolLaneInput {
   readonly cwd: string;
 }
 
-function joinRawPath(base: string, tail: string): string {
-  if (!tail) return base;
-  if (isAbsolute(tail)) return tail;
-  if (base.endsWith('/') || (process.platform === 'win32' && base.endsWith('\\'))) {
-    return `${base}${tail}`;
-  }
-  return `${base}${sep}${tail}`;
-}
-
-function canonicalizeForOverlap(raw: string): readonly string[] | null {
-  const norm = normalize(raw);
-  if (!isAbsolute(raw) && !isAbsolute(norm)) {
-    return [norm.toLowerCase()];
-  }
-  try {
-    const resolved = normalize(resolvePathPreservingSymlinksBeforeDotDot(raw));
-    const lowerNorm = norm.toLowerCase();
-    const lowerResolved = resolved.toLowerCase();
-    return lowerNorm === lowerResolved ? [lowerResolved] : [lowerResolved, lowerNorm];
-  } catch {
-    return null;
-  }
-}
-
-function normalizeLanePaths(rawPaths: readonly string[] | undefined, cwd: string): { readonly ok: boolean; readonly paths: string[] } {
-  if (!rawPaths || rawPaths.length === 0) return { ok: true, paths: [] };
-  const resolvedCwd = (() => {
-    try {
-      return resolvePathPreservingSymlinksBeforeDotDot(cwd);
-    } catch {
-      return null;
-    }
-  })();
-  if (resolvedCwd === null) return { ok: false, paths: [] };
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of rawPaths) {
-    const trimmed = raw.trim();
-    if (!trimmed || trimmed.startsWith('~') || trimmed.includes('\0')) return { ok: false, paths: [] };
-    const rawCandidate = isAbsolute(trimmed) ? trimmed : joinRawPath(resolvedCwd, trimmed);
-    const abs = isAbsolute(trimmed) ? normalize(trimmed) : resolve(resolvedCwd, trimmed);
-    let canonical: string;
-    try {
-      canonical = normalize(resolvePathPreservingSymlinksBeforeDotDot(rawCandidate));
-    } catch {
-      return { ok: false, paths: [] };
-    }
-    for (const candidate of [canonical, abs]) {
-      const key = candidate.toLowerCase();
-      if (!seen.has(key)) {
-        seen.add(key);
-        out.push(candidate);
-      }
-    }
-  }
-  return { ok: true, paths: out };
-}
-
 /** Classify a tool call into `'read'`, `'write'`, or `'alone'` for safe wave scheduling. */
 export function toolCallLane(input: ToolLaneInput): ToolLane {
   if (input.argumentError !== undefined) {
@@ -89,57 +30,13 @@ export function toolCallLane(input: ToolLaneInput): ToolLane {
     return { kind: 'alone' };
   }
   if (input.riskClass === 'read') {
-    const norm = normalizeLanePaths(input.targetPaths, input.cwd);
-    if (!norm.ok || norm.paths.length === 0) {
-      // Unbounded read (e.g. workspace grep/glob) can run concurrently with other reads,
-      // but never concurrently with writes.
-      return { kind: 'read', paths: undefined };
-    }
-    return { kind: 'read', paths: norm.paths };
+    // Unbounded read (e.g. workspace grep/glob) can run concurrently with other reads,
+    // but never concurrently with writes.
+    return { kind: 'read', paths: pathsOnDisk(input.targetPaths, input.cwd) };
   }
   // riskClass === 'write'
-  const norm = normalizeLanePaths(input.targetPaths, input.cwd);
-  if (!norm.ok || norm.paths.length === 0) {
-    return { kind: 'alone' };
-  }
-  return { kind: 'write', paths: norm.paths };
-}
-
-function foldedPathsOverlap(na: string, nb: string): boolean {
-  if (na === nb) return true;
-  const aPrefix = na.endsWith(sep) ? na : `${na}${sep}`;
-  const bPrefix = nb.endsWith(sep) ? nb : `${nb}${sep}`;
-  return nb.startsWith(aPrefix) || na.startsWith(bPrefix);
-}
-
-/** Returns true if two paths are equal, nested inside one another, alias via symlinks/case, or cannot be proven disjoint. */
-export function pathsOverlap(a: string, b: string): boolean {
-  const aAbs = isAbsolute(a);
-  const bAbs = isAbsolute(b);
-  if (aAbs !== bAbs) return true;
-  if (!aAbs && !bAbs) {
-    // Normalize relative path pairs against a shared synthetic absolute root deep enough
-    // that leading `..` segments never clip at filesystem root, so `.` and `..` properly
-    // overlap their relative descendants (e.g. `.` vs `src/app.ts`, `..` vs `.`).
-    const countDotDot = (p: string): number =>
-      p.split(/[\\/]+/).filter((part) => part === '..').length;
-    const depth = Math.max(countDotDot(a), countDotDot(b)) + 2;
-    let seg = '__gv_rel__';
-    while (a.includes(seg) || b.includes(seg)) seg += '_';
-    const syntheticRoot = `/${Array.from({ length: depth }, (_, i) => `${seg}${i}`).join(sep)}`;
-    const ra = normalize(resolve(syntheticRoot, a)).toLowerCase();
-    const rb = normalize(resolve(syntheticRoot, b)).toLowerCase();
-    return foldedPathsOverlap(ra, rb);
-  }
-  const ca = canonicalizeForOverlap(a);
-  const cb = canonicalizeForOverlap(b);
-  if (ca === null || cb === null) return true;
-  for (const pa of ca) {
-    for (const pb of cb) {
-      if (foldedPathsOverlap(pa, pb)) return true;
-    }
-  }
-  return false;
+  const paths = pathsOnDisk(input.targetPaths, input.cwd);
+  return paths ? { kind: 'write', paths } : { kind: 'alone' };
 }
 
 export function anyPathOverlap(a: readonly string[], b: readonly string[]): boolean {

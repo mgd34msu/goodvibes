@@ -19,7 +19,7 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { ProgramSetups, stopLeftoverPrograms } from '@goodvibes/driver-core';
-import { parseLocalEnvEndpoints, type DecisionRouterTier } from '@goodvibes/driver-native';
+import { parseLocalEnvEndpoints, PROVIDER_KEYS_SENT_TO, type DecisionRouterTier } from '@goodvibes/driver-native';
 import { PausedSessions, type FleetCoordinator } from '@goodvibes/fleet';
 import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import { OWNER_ANSWERS, SqliteDecisionLog } from '@goodvibes/judgment';
@@ -167,7 +167,7 @@ import {
 import { NoRoomForCopyError } from './database-backup.ts';
 import { FailedModules } from './failed-modules.ts';
 import { FinishedTurns } from './finished-turns.ts';
-import { serverOfToken } from './forge-addresses.ts';
+import { forgeAddresses, serverOfToken } from './forge-addresses.ts';
 import { goBack, leaveEntryToVersionBefore } from './going-back.ts';
 import { getReadyForPages } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
@@ -505,6 +505,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const openVault = (wait?: KeychainWait): Promise<EncryptedSecretsStore> => EncryptedSecretsStore.open(dataDir, {
       keychainRunner: createContainedKeychainRunner(),
       needsKeyAtEveryStart: true,
+      sentTo: PROVIDER_KEYS_SENT_TO,
       ...(options.keyStorage !== undefined ? { keyStorage: options.keyStorage } : {}),
       ...(wait ? { wait } : {}),
     });
@@ -1535,6 +1536,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const github = new GitHubForgeService({
       secretResolver: (k) => secrets.resolveRef(k),
       savedKeys: { get: (k) => secrets.resolveRef(k, {}), isSaved: (k) => secrets.has(k), savedFor: (k) => serverOfToken(secrets, k) },
+      forgeAddresses: () => forgeAddresses(secrets),
       requireOsContainment: () => policy.requiresOsContainment(),
     });
 

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import {
   defineModule,
   StartedFromSchema,
+  StoppedError,
   unrefTimer,
   type GoodVibesModule,
   type ProjectResolver,
@@ -208,6 +209,10 @@ export function createWatchersModule(
         handler: async (_input, call) => {
           const changes = await assertActive().pollAsync(call?.signal);
           assertActive().emitChanges(changes);
+          if (call?.signal.aborted) {
+            const found = changes.length.toLocaleString('en-US');
+            throw new StoppedError(`Stopped before everything was looked through.${changes.length > 0 ? ` Changes found until then: ${found}` : ''}`);
+          }
           return { changes: changes.slice(0, PAGE), total: changes.length };
         },
       });

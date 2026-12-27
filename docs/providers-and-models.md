@@ -18,9 +18,11 @@ A list is read whole, however long it takes, as long as something still comes; t
 
 ### Keys
 
-A provider has one key or one sign-in; a new one takes its place. Keys are typed in under **Settings → Providers** or in `/providers` and stored encrypted. When a provider refuses its key or allows no more requests for now, the lists there say `refused` or `rate limited until …` beside it, and so does `goodvibes providers`. After a short rate limit GoodVibes waits and asks again by itself.
+A provider has one key or one sign-in; a new one takes its place. Keys are typed in under **Settings → Providers** or in `/providers` and stored encrypted. A model server on this computer, such as vLLM, can have one as well. When a provider refuses its key or allows no more requests for now, the lists there say `refused` or `rate limited until …` beside it, and so does `goodvibes providers`. After a short rate limit GoodVibes waits and asks again by itself.
 
 A key can also be in the environment GoodVibes was started with, as `OPENAI_API_KEY` for example. For models, GitHub and web search it comes before a stored one of the same name: the stored one counts once GoodVibes is started without the variable. The apps say so where you enter such a key and after you saved it, and the row of a provider names the variable or says that its key is stored in GoodVibes.
+
+A stored key goes only to the server it was stored for. The address of a provider can be set where GoodVibes is started, as `ANTHROPIC_BASE_URL` for example. When it is another one at a later start, or is gone, the stored key is not sent there: the reply and the row of the provider name both servers until you enter the key for the new one or start GoodVibes with the earlier address again. A model server on this computer is asked without the key then, as most need none. A key in the environment goes to the address in the environment.
 
 Amazon Bedrock and Anthropic on Google Vertex need more than a key: a region, and Google Vertex also the ID of your Google Cloud project. Both are entered in the same place, under **Set it up** in the web app and with `Enter` in `/providers`. Under each field stands what is used now. What you enter there comes before the variables that other programs read as well (`AWS_REGION`, `GOOGLE_CLOUD_LOCATION`, `GOOGLE_CLOUD_PROJECT` and so on). Without either, the region is `us-east-1` or `global`, and the project is the one of the Google Cloud sign-in on this computer, if you use that and not a token.
 

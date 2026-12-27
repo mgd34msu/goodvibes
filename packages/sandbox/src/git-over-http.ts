@@ -6,7 +6,7 @@ import { createConnection, type Socket } from 'node:net';
 import { connect as connectTls, getCACertificates, rootCertificates, type ConnectionOptions } from 'node:tls';
 import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from 'node:zlib';
 import { ONLY_NAMED, type CommandAccess, type FilesPlace } from './git-access.ts';
-import { addressOf, type ServerRepository } from './git-remotes.ts';
+import { addressOf, withOtherName, withUsualName, type ServerRepository } from './git-remotes.ts';
 import { wayTo, type WayTo } from './git-ways.ts';
 import { Arriving, LOOK_FOR_CONNECTION_MS, MAX_HEAD_BYTES } from './held-request.ts';
 import {
@@ -411,7 +411,7 @@ class Asking {
     const [, method, target, minor] = /^([A-Z]+) (\S+) HTTP\/1\.([01])$/.exec(first) ?? [];
     if (method === undefined || target === undefined || !URL.canParse(target, this.server)) throw new BadRequest();
     const headers = head?.headers ?? await readHeaders(this.arriving);
-    const url = new URL(target, this.server);
+    const url = this.server ? new URL(target, this.server) : new URL(withUsualName(target));
     const isThere = this.server ? url.origin === this.server.origin : url.protocol === 'http:' && this.access.goesTo(url);
     if (!isThere) throw new BadRequest();
     const length = lengthOfRequest(headers);
@@ -550,7 +550,7 @@ class Asking {
         if ((isSameServer(repository, there) || isSecureNow) && rest !== undefined && there.pathname.endsWith(rest)) {
           access.hasMoved(repository, { protocol: isSecureNow ? 'https' : repository.protocol, host: there.host, path: there.pathname.slice(0, -rest.length) });
         }
-        kept = [...without(kept, ['location']), ['location', there.href]];
+        kept = [...without(kept, ['location']), ['location', withOtherName(there.href)]];
       }
     }
     if (repository) kept = kept.map(([name, value]) => [name, access.hide(value)]);

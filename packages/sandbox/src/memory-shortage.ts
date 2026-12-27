@@ -11,7 +11,7 @@ const MOST_EXTRA = 1000;
 const ROOM_TO_GROW = 2;
 
 /** The sum of these lines, in bytes. */
-const bytesIn = (text: string, lines: RegExp): number => [...text.matchAll(lines)].reduce((sum, [, kilobytes]) => sum + Number(kilobytes) * 1024, 0);
+export const bytesIn = (text: string, lines: RegExp): number => [...text.matchAll(lines)].reduce((sum, [, kilobytes]) => sum + Number(kilobytes) * 1024, 0);
 
 /** All the memory there is, or what the service may use at most where that is less. */
 function allMemory(): number {

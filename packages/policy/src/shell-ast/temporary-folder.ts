@@ -63,7 +63,7 @@ export function withTemporaryFolders(text: string, known: KnownFolders): { reado
 function writeOut(text: string, folders: TemporaryFolders): WrittenOut {
   const parsed = parseCommandASTBounded(text);
   // In `((…))` and after `coproc` a name alone is enough to set it.
-  if (!parsed.ok || (/(?<!\$)\(\(|\bcoproc\b/.test(text) && NAMED_RE.test(text))) return { text, isHandedOn: false };
+  if (!parsed.ok || parsed.endsOtherwise === 'in bash' || (/(?<!\$)\(\(|\bcoproc\b/.test(text) && NAMED_RE.test(text))) return { text, isHandedOn: false };
   const nodes = parsed.ast ? [...nodesIn(parsed.ast)] : [];
   if (nodes.some(changesThem)) return { text, isHandedOn: false };
   let isHandedOn = !STARTS_OTHERWISE_RE.test(text);
@@ -154,7 +154,7 @@ function isChangedByProgram(words: readonly ShellWord[]): boolean {
     if (!script || rest.slice(at + 1).every(({ value }) => /^(?:EXIT|0)$/.test(value))) return false;
     if (script.built) return true;
     const parsed = parseCommandASTBounded(script.value);
-    return !parsed.ok || (parsed.ast !== null && [...nodesIn(parsed.ast)].some(changesThem));
+    return !parsed.ok || parsed.endsOtherwise === 'in bash' || (parsed.ast !== null && [...nodesIn(parsed.ast)].some(changesThem));
   }
   if (!SETS_VARIABLES.has(name)) return false;
   if (name === 'printf' && !rest[0]?.built && !rest[0]?.value.startsWith('-v')) return false;

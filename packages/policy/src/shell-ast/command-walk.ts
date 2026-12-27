@@ -34,6 +34,7 @@ import {
   findParamExpansionClose,
   isNoForkCmdSubStart,
   lineContinuationLength,
+  otherReadings,
   parseShellWord,
   skipLineContinuations,
   type ShellWord,
@@ -332,6 +333,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
   } = pathHelpers;
   const wrapperHelpers = createWrapperHelpers(ctx);
 
+  let namesKsh = false;
   const walkText = (text: string, state: WalkState, depth: number, pipedStdin = false): void => {
     if (!text.trim()) return;
     if (!consumeWalkStep()) return;
@@ -348,7 +350,18 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       ctx.isCutShort = true;
     }
     const node = parsed.ok ? parsed.ast : parsed.runs;
+    namesKsh ||= text.includes('ksh');
+    const others = otherReadings(text, parsed, namesKsh).map((other) => ({ other, own: cloneWalkState(state) }));
     if (node) walkNode(node, state, depth, pipedStdin);
+    for (const { other, own } of others) {
+      walkText(other, own, depth, pipedStdin);
+      mergeConservativeBranchFlags(state, own);
+      mergeFilesystemWrites(state, own);
+      if (!didStateChange(state, own)) continue;
+      markOpaqueControlFlow(state);
+      state.mutations += 1;
+      if (didCwdBuiltinFunctionChange(state, own)) state.cwdBuiltinsOpaque = true;
+    }
   };
 
   /** Whether a `cd` just walked surely worked: it names a folder that is there, and nothing before it in this command could have taken it away. */

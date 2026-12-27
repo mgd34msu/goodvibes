@@ -26,12 +26,27 @@ export interface ParenMemo {
   paramScanSteps: number;
   paramScanBudgetExceeded: boolean;
   depthLimitExceeded: boolean;
+  /** One of its here-documents or arrays ends elsewhere in bash, or a here-document may do so in ksh alone. */
+  endsOtherwise: 'in bash' | 'in ksh' | undefined;
+  /** Where other shells end one within a line, while it is read as they do. */
+  readonly ends: Set<number>;
   pins: number;
 }
 
 
-const parenMemoCache = new Map<string, ParenMemo>();
+let parenMemoCache = new Map<string, ParenMemo>();
 let parenScanDepth = 0;
+
+/** Nothing that is known already is asked in `run`, and nothing of it is known afterwards. */
+export function withOwnParenMemos<T>(run: () => T): T {
+  const before = parenMemoCache;
+  parenMemoCache = new Map();
+  try {
+    return run();
+  } finally {
+    parenMemoCache = before;
+  }
+}
 
 export function isParenScanDepthExceeded(): boolean {
   return parenScanDepth >= MAX_PAREN_SCAN_DEPTH;
@@ -83,6 +98,8 @@ export function getParenMemo(input: string): ParenMemo {
     paramScanSteps: 0,
     paramScanBudgetExceeded: false,
     depthLimitExceeded: false,
+    endsOtherwise: undefined,
+    ends: new Set<number>(),
     pins: 0,
   };
   parenMemoCache.set(input, created);

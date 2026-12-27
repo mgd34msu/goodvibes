@@ -460,7 +460,7 @@ describe('mod-cluster — full v3 parity & security proofs', () => {
     try {
       await expect(
         transport.connectPeer({ peerId: 'imds', url: 'ws://evil-rebind.example/mesh' }),
-      ).rejects.toThrow(/cloud metadata/i);
+      ).rejects.toThrow(/never connects/);
       await expect(
         transport.connectPeer({ peerId: 'bad-scheme', url: 'http://127.0.0.1:9999/mesh' }),
       ).rejects.toThrow(/ws:\/\/ or wss:\/\//i);

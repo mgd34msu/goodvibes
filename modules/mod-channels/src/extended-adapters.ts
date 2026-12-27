@@ -213,7 +213,7 @@ export function parseMatrixTarget(rawTarget: string): { readonly homeserverUrl: 
   if (/[\r\n\0]/.test(rawBase) || /[\r\n\0]/.test(roomId)) {
     throw new Error('The Matrix channel has a line break in it.');
   }
-  const safeBase = assertSafeServiceBaseUrl(rawBase, 'Matrix homeserver');
+  const safeBase = assertSafeServiceBaseUrl(rawBase, 'the address of the Matrix homeserver');
   const parsed = new URL(safeBase);
   if (parsed.protocol === 'http:') {
     const isIpLiteral = /^[\d.]+$/.test(parsed.hostname) || parsed.hostname.includes(':');
@@ -238,7 +238,7 @@ export function parseMattermostTarget(
   if (sepIdx !== -1) {
     const rawBase = trimmed.slice(0, sepIdx).trim();
     const channelId = trimmed.slice(sepIdx + 1).trim();
-    const safeBase = assertSafeServiceBaseUrl(rawBase, 'Mattermost server');
+    const safeBase = assertSafeServiceBaseUrl(rawBase, 'the address of the Mattermost server');
     const parsed = new URL(safeBase);
     if (parsed.protocol === 'http:') {
       const isIpLiteral = /^[\d.]+$/.test(parsed.hostname) || parsed.hostname.includes(':');
@@ -438,7 +438,7 @@ function assertServiceOriginPinned(
   what: string,
 ): void {
   if (!configuredOriginUrl) throw serverMissing(what);
-  const safeConfigured = assertSafeServiceBaseUrl(configuredOriginUrl, `${label} pinned origin`);
+  const safeConfigured = assertSafeServiceBaseUrl(configuredOriginUrl, `the address of the ${label}`);
   const configuredParsed = new URL(safeConfigured);
   const targetParsed = new URL(targetBaseUrl);
   if (targetParsed.origin !== configuredParsed.origin) throw otherServer(what, configuredParsed.origin, targetParsed.origin);
@@ -457,12 +457,13 @@ async function executePinnedServiceRequest(opts: {
   readonly fetchImpl: typeof fetch;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
 }): Promise<Response> {
+  const address = `the address of the ${opts.label}`;
   const dest = opts.fetchImpl === fetch || opts.dnsLookupFn
-    ? await lookedUp(resolveSafeServiceDestination(opts.baseUrl, opts.label, {
+    ? await lookedUp(resolveSafeServiceDestination(opts.baseUrl, address, {
         ...(opts.dnsLookupFn ? { dnsLookupFn: opts.dnsLookupFn } : {}),
         signal: opts.stop,
       }), opts.stop)
-    : { url: new URL(assertSafeServiceBaseUrl(opts.baseUrl, opts.label)), addresses: [] as readonly string[] };
+    : { url: new URL(assertSafeServiceBaseUrl(opts.baseUrl, address)), addresses: [] as readonly string[] };
   if (dest.url.protocol === 'http:') {
     const isPrivateTarget = dest.addresses.length > 0
       ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
@@ -667,7 +668,7 @@ function assertWebAddress(typed: string, addressKey: string): void {
 
 function validatePinnedServiceOrigin(rawUrl: string, label: string, addressKey: string): string {
   assertWebAddress(rawUrl, addressKey);
-  const safe = assertSafeServiceBaseUrl(rawUrl, label);
+  const safe = assertSafeServiceBaseUrl(rawUrl, `the address of the ${label}`);
   const parsed = new URL(safe);
   if (parsed.protocol === 'http:') {
     const isIpLiteral = /^[\d.]+$/.test(parsed.hostname) || parsed.hostname.includes(':');

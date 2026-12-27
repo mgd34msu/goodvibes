@@ -6,7 +6,7 @@
  */
 import { isIP } from 'node:net';
 import { secretValuesInAddress } from '@goodvibes/redaction';
-import { BlockedAddressError, type DnsLookupFn, isCloudMetadataHost, isRestrictedHost, readServerAddress, resolveSafeServiceDestination } from '@goodvibes/sandbox';
+import { CloudAddressError, type DnsLookupFn, isCloudMetadataHost, isRestrictedHost, readServerAddress, resolveSafeServiceDestination } from '@goodvibes/sandbox';
 
 export type PushAddress =
   | { readonly kind: 'https' | 'http'; readonly host: string; readonly port: string }
@@ -89,7 +89,7 @@ export async function findServer(
     // Without encryption it has to be known where it goes.
     dnsLookupFn, allowUnresolvedDns: isByOther && kind !== 'http', signal,
   }).catch((err: unknown) => {
-    throw err instanceof BlockedAddressError ? refusal(remote, `its address leads to ${name}, where a cloud keeps passwords and keys for its computers, and GoodVibes never connects there`) : err;
+    throw err instanceof CloudAddressError ? refusal(remote, `its address leads to ${name}, where a cloud keeps passwords and keys for its computers, and GoodVibes never connects there`) : err;
   });
   if (!mayBePrivate && addresses.some(isRestrictedHost)) throw refusesPrivate();
   if (kind === 'http' && !addresses.every(isRestrictedHost)) {

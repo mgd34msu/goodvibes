@@ -826,6 +826,9 @@ export async function remediateFailureImpl(
       } catch { /* fall back to heuristic */ }
     }
     const lower = errorMessage.toLowerCase();
+    if (/goodvibes never connects |only addresses on the internet can be used/.test(lower)) {
+      return { evaluatedBy: 'heuristic', remediation: 'abort', reason: 'GoodVibes does not open this address.' };
+    }
     if (/captcha|turnstile|verify.*human|2fa|login|sign in|password/.test(lower)) {
       return { evaluatedBy: 'heuristic', remediation: 'ask_owner', reason: 'Blocked by human verification or authentication wall.' };
     }

@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { domainToASCII } from 'node:url';
 import { z } from 'zod';
-import { chatsOf, defineModule, firstChars, type GoodVibesModule } from '@goodvibes/contracts';
+import { chatsOf, defineModule, firstChars, type CallHost, type GoodVibesModule } from '@goodvibes/contracts';
 import { whyNoAnswer } from '@goodvibes/contracts/no-answer';
 import { ipAddressOf, sshAddressProblem, sshUserProblem } from '@goodvibes/contracts/ssh-names';
 import { sshSignInText, type SshHostInList, type SshHostKey, type SshRun, type SshRunOutput } from '@goodvibes/contracts/ssh-runs';
@@ -419,6 +419,17 @@ export class SshService {
     return this.db.query<{ label: string }, [string]>('SELECT label FROM mod_ssh_hosts WHERE id = ?').get(hostId)?.label;
   }
 
+  /** A host as an answer of the person is kept for it: with another address it is another host, with another name it isn't. */
+  hostOf(hostId: unknown): CallHost {
+    const row = typeof hostId === 'string'
+      ? this.db.query<{ label: string; host: string; port: number; username: string }, [string]>('SELECT label, host, port, username FROM mod_ssh_hosts WHERE id = ?').get(hostId)
+      : null;
+    return row
+      ? { address: `${row.username}@${nameInSsh(row.host, row.port)}`, name: row.label }
+      // No host has this address, so an answer counts for none.
+      : { address: '', name: 'an SSH host that is not in the list' };
+  }
+
   private hostKnownAs(hostId: string): { readonly host: string; readonly knownAs: string } {
     const row = this.db.query<{ label: string; host: string; port: number }, [string]>('SELECT label, host, port FROM mod_ssh_hosts WHERE id = ?').get(hostId);
     if (!row) throw new Error(NOT_IN_LIST);
@@ -673,13 +684,15 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         activityLabel: (input) => {
           const { action, hostId, id, command = '' } = input as { readonly action?: string; readonly hostId?: string; readonly id?: string; readonly command?: string };
           const { commands } = activeService;
-          const host = id !== undefined ? commands.find(id)?.host : hostId === undefined ? undefined : activeService.labelOf(hostId);
+          const isNew = action === 'run' || action === 'start';
+          const host = id !== undefined && !isNew ? commands.find(id)?.host : hostId === undefined ? undefined : activeService.labelOf(hostId);
           const on = host === undefined || action === 'list' ? 'on an SSH host' : `on ${host}`;
           if (action === 'list') return `Listing commands ${on}`;
           if (action === 'output') return `Reading the output of a command ${on}`;
           if (action === 'stop') return `Stopping a command ${on}`;
           return `Running ${on}: ${firstChars(command.replace(/\s+/g, ' ').trim(), 120)}`;
         },
+        hostOf: ({ command, hostId }) => (command === undefined ? undefined : activeService.hostOf(hostId)),
         execute: async (input, toolCtx) => {
           const { action, hostId, command, id } = input as {
             readonly action: 'run' | 'start' | 'list' | 'output' | 'stop';

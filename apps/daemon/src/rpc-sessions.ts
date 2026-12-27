@@ -2094,7 +2094,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         throw new Error('The other computer needs a token of its own to take this chat (targetBearerToken).');
       }
       const find = async (signal?: AbortSignal): Promise<PlaceOfComputer> => {
-        if (!resolvedLinkId) return resolveSafeServiceDestination(p.targetUrl!, 'session handoff target URL', { signal });
+        if (!resolvedLinkId) return resolveSafeServiceDestination(p.targetUrl!, 'the address of the other computer', { signal });
         if (!live.peerLinksStore) throw new Error('mod-peer-links must be enabled to hand off a session via peerId/linkId');
         return live.peerLinksStore.placeOf({ linkId: resolvedLinkId, signal });
       };

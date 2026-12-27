@@ -489,7 +489,7 @@ describe('mod-remote-access', () => {
       probeRelayReachability('wss://rebind.example.test/ws', {
         dnsLookupFn: async () => [{ address: '127.0.0.1' }],
       }),
-    ).rejects.toThrow(/restricted/i);
+    ).rejects.toThrow(/which is this computer/);
 
     const redirectProbe = await probeRelayReachability('wss://relay.example.test/ws', {
       dnsLookupFn: async () => [{ address: '93.184.216.34' }],
@@ -2113,7 +2113,7 @@ describe('mod-remote-access', () => {
         },
         dispatchLocalRequest: async () => ({ status: 200, headers: {} }),
       });
-      await expect(ssrfCtrl.start()).rejects.toThrow(/restricted|loopback|private/i);
+      await expect(ssrfCtrl.start()).rejects.toThrow(/which is this computer/);
       expect(openSocketCalls).toBe(0);
       ssrfCtrl.dispose();
 
@@ -2121,7 +2121,7 @@ describe('mod-remote-access', () => {
         connectRelayWebSocket('wss://rebind.example.test/ws', {
           dnsLookupFn: async () => [{ address: '169.254.169.254' }],
         }),
-      ).rejects.toThrow(/restricted|metadata/i);
+      ).rejects.toThrow(/never connects there/);
 
       // P3-2: Early close / rejected upgrade settles connectRelayWebSocket promise cleanly (never hangs)
       const rejectSrv = Bun.serve({
@@ -3383,7 +3383,7 @@ describe('mod-remote-access', () => {
           allowLoopback: true,
           dnsLookupFn: async () => [{ address: '169.254.169.254' }],
         }),
-      ).rejects.toThrow(/restricted|metadata|private/i);
+      ).rejects.toThrow(/never connects there/);
 
       let openCalls = 0;
       const rebindCtrl = new RelayReachabilityController({
@@ -3398,7 +3398,7 @@ describe('mod-remote-access', () => {
         },
         dispatchLocalRequest: async () => ({ status: 200, headers: {} }),
       });
-      await expect(rebindCtrl.start()).rejects.toThrow(/restricted|private/i);
+      await expect(rebindCtrl.start()).rejects.toThrow(/which is in a private network/);
       expect(openCalls).toBe(0);
       rebindCtrl.dispose();
     }

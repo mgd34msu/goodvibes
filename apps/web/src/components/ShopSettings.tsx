@@ -1,18 +1,12 @@
 /** Where the things the agent buys are sent, and the user's limits for shops: each with a form for a new one, and a way to change and delete those there are. */
 import type { ReactNode } from 'react';
-import { Trash2 } from 'lucide-react';
 import {
   ABOUT_LIMITS, ADDRESS_FIELDS, addressDraft, addressProblem, addressText, cardName, limitDraft, limitProblem, limitText,
   type AddressDraft, type LimitDraft, type ShippingAddress, type ShopLimit,
 } from '@goodvibes/client-runtime';
 import { countOf } from '../lib/readings.ts';
+import { EntryRow, type Edited } from './EntryRow.tsx';
 import { Field } from './FormField.tsx';
-
-/** One that is being changed, with what is typed for it. */
-export interface Edited<Draft> {
-  readonly id: string;
-  readonly draft: Draft;
-}
 
 /** What is typed stays with the page, which is there also while another tab is shown. */
 interface Entries<Entry, Draft> {
@@ -24,41 +18,6 @@ interface Entries<Entry, Draft> {
   /** Without an id it is a new one. */
   readonly onSave: (draft: Draft, id?: string) => void;
   readonly onDelete: (entry: Entry) => void;
-}
-
-function EntryRow({ id, name, form, isProblem, onEdit, onSave, onDelete, children }: {
-  readonly id: string;
-  /** What it is, for who hears the buttons read out. */
-  readonly name: string;
-  /** Its fields, while it is being changed. */
-  readonly form: ReactNode;
-  readonly isProblem: boolean;
-  /** Opens the fields, and closes them again. */
-  readonly onEdit: () => void;
-  readonly onSave: () => void;
-  readonly onDelete: () => void;
-  readonly children: ReactNode;
-}) {
-  return (
-    <div className="gv-dest-stack" data-row={id} style={{ gap: 6 }}>
-      <div className="gv-row-between">
-        <div className="gv-muted" style={{ fontSize: 12, minWidth: 0, overflowWrap: 'anywhere' }}>{children}</div>
-        <div className="gv-row">
-          <button type="button" className={`gv-btn ${form ? 'gv-btn-accent' : ''}`} aria-label={`Edit ${name}`} aria-expanded={Boolean(form)} onClick={onEdit}>Edit</button>
-          <button type="button" className="gv-icon-btn" aria-label={`Delete ${name}`} onClick={onDelete}><Trash2 size={12} /></button>
-        </div>
-      </div>
-      {form && (
-        <div role="group" aria-label={`Change ${name}`} className="gv-dest-stack" style={{ gap: 8 }}>
-          {form}
-          <div className="gv-row-wrap">
-            <button type="button" className="gv-btn gv-btn-accent" disabled={isProblem} onClick={onSave}>Save Changes</button>
-            <button type="button" className="gv-btn" onClick={onEdit}>Cancel</button>
-          </div>
-        </div>
-      )}
-    </div>
-  );
 }
 
 function AddressFields({ draft, onChange }: { readonly draft: AddressDraft; readonly onChange: (draft: AddressDraft) => void }) {

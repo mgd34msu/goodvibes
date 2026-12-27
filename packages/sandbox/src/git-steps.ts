@@ -22,7 +22,7 @@ import { isPathAtOrInside } from './paths.ts';
  * from the top one without following a link, and what is closed is closed here too.
  *
  * The same goes for the folder `worktrees` of a repository, where the one of another session's worktree is closed: a new
- * worktree is made there step by step.
+ * worktree is made there step by step. And when Git cleans a repository, it works with a few files directly in its folder.
  */
 
 /** Which names are closed in a folder that can't be opened to a command as a whole: `later` is a folder that is missing, in which something is. */
@@ -69,7 +69,7 @@ const errorNumber = (err: unknown): number => {
 let ownUmask: number | undefined;
 const umaskHere = (): number => ownUmask ??= Number.parseInt(/^Umask:\s*([0-7]+)/m.exec(readFileSync('/proc/self/status', 'latin1'))?.[1] ?? '22', 8);
 
-/** A folder that a question can be about: the top one of a worktree, or the one in which a repository keeps what belongs to each. */
+/** A folder that a question can be about. */
 interface Top {
   readonly path: string;
   readonly letters: string;
@@ -77,7 +77,8 @@ interface Top {
   readonly ignoresCase: boolean;
   /** The folder of its repository. */
   readonly real: string;
-  readonly isForWorktrees: boolean;
+  /** The top one of a worktree, the one in which a repository keeps what belongs to each worktree, or that of the repository itself. */
+  readonly kind: 'files' | 'worktrees' | 'repository';
 }
 
 /** Where a command may change something: a folder that is open, and the name in it. */
@@ -102,6 +103,17 @@ function isUpkeep(inside: string, what: string, isTo: boolean): boolean {
   if (what === 'rename' && isTo) return !isLock && (isHistory || inside === 'HEAD');
   return isLock ? what === 'unlink' || what === 'rename' : what === 'unlink' && inside === 'locked';
 }
+
+/** What Git changes directly in the folder of a repository when it cleans it. What it checks out is only locked for that. */
+function isCleaning(name: string, what: string, isTo: boolean): boolean {
+  const isNew = /^(?:(?:HEAD|gc\.pid|gc\.log|packed-refs|shallow)\.lock|packed-refs\.new)$/.test(name);
+  if (what === 'new' || what === 'file') return isNew;
+  const isFile = /^(?:gc\.pid|gc\.log|packed-refs|shallow)$/.test(name);
+  return what === 'unlink' ? isNew || (isFile && name !== 'packed-refs') : what === 'rename' && (isTo ? isFile : isNew && name !== 'HEAD.lock');
+}
+
+/** These clean a repository. */
+const CLEANS: readonly string[] = ['gc', 'maintenance', 'prune', 'reflog', 'repack'];
 
 /** These make, rename or delete files that are checked out. */
 const CHANGES_FILES: ReadonlySet<string> = new Set([
@@ -261,13 +273,13 @@ export class GitSteps {
   /**
    * For the `git` that comes before the real one, where it is about this repository. Where there are worktrees of others, any Git
    * that does more than read can have something to change for one of them. If it does without the library, only that isn't
-   * changed: a slash at the end of the folder says so.
+   * changed: a slash at the end of the folder says so. One that cleans the repository gives up by itself before it begins.
    */
   toShell(real: string): string {
     const { library } = this;
     const steps = (end: string): string => `'${this.folder.replaceAll("'", `'\\''`)}${end}' LD_PRELOAD="\${LD_PRELOAD:+$LD_PRELOAD:}${library}"`;
-    const others = library !== null && this.repositories.some((repository) => repository.real === real && repository.hasOthers)
-      ? ` *) [ "$gv_how" = reads ] || export ${STEPS_VARIABLE}=${steps('/')} ;;` : '';
+    const names = this.repositories.some((repository) => repository.real === real && repository.hasOthers) ? '*' : CLEANS.join(' | ');
+    const others = library === null ? '' : ` ${names}) [ "$gv_how" = reads ] || export ${STEPS_VARIABLE}=${steps('/')} ;;`;
     return `  case $gv_name in ${[...CHANGES_FILES].join(' | ')}) export ${STEPS_VARIABLE}=${library === null ? "''" : steps('')} ;;${others} esac\n`;
   }
 
@@ -277,11 +289,11 @@ export class GitSteps {
    */
   mayGoOn(pid: number, name: string, mark: string | undefined, real: string): boolean {
     if ((mark === undefined || mark.endsWith('/')) && !CHANGES_FILES.has(name)) return true;
-    const tops = this.findTops().filter((top) => top.real === real && (!top.isForWorktrees || name === 'worktree'));
+    const tops = this.findTops().filter((top) => top.real === real && (top.kind === 'files' || (top.kind === 'worktrees' && name === 'worktree')));
     if (tops.length === 0) return true;
     const program = `/proc/${pid}/exe`;
     if (this.library !== null && readFileSync(`/proc/${pid}/maps`).includes(this.library) && canBeHelped(program)) return true;
-    const where = tops.every((top) => top.isForWorktrees) ? `in ${tops[0]?.path}` : 'directly in the top folder of the repository';
+    const where = tops.every((top) => top.kind === 'worktrees') ?`in ${tops[0]?.path}` : 'directly in the top folder of the repository';
     this.notes.add(`git ${name} was not begun, and nothing is changed: in this sandbox, ${readlinkSync(program)} can't make or delete files ${where}.`);
     return false;
   }
@@ -321,9 +333,9 @@ export class GitSteps {
       switch (what) {
         // Git writes into a file that is there already only among its own. Anything else has its new content under another name first.
         case 'there':
-          return to.top.isForWorktrees && this.openFile(name, to);
+          return to.top.kind === 'worktrees' && this.openFile(name, to);
         case 'file':
-          return statOf(to.at) ? to.top.isForWorktrees && this.openFile(name, to) : this.makeFile(name, to, mode, umask, first);
+          return statOf(to.at) ? to.top.kind === 'worktrees' && this.openFile(name, to) :this.makeFile(name, to, mode, umask, first);
         case 'new':
           return this.makeFile(name, to, mode, umask, first);
         case 'folder':
@@ -343,6 +355,7 @@ export class GitSteps {
           const from = at(first, false);
           if (!from) return false;
           if ((from.isOfAnother || to.isOfAnother) && (dirname(from.path) !== dirname(to.path) || !statOf(from.at)?.isFile())) return false;
+          if ([from, to].some(({ top }) => top.kind === 'repository') && (!from.path.startsWith(`${to.path}.`) || !statOf(from.at)?.isFile())) return false;
           renameSync(bytesOf(from.at), path);
           for (const [path, folder] of [...this.made]) {
             if (!isPathAtOrInside(path, from.path)) continue;
@@ -377,8 +390,9 @@ export class GitSteps {
     // In a linked worktree, `.git` is a file that says where its repository is.
     if (names[0]?.toLowerCase() === '.git' || names.some((name) => name === '' || name === '.' || name === '..')) return null;
     const last = names.pop() ?? '';
+    if (top.kind === 'repository' && (names.length > 0 || !isCleaning(last, what, isTo))) return null;
     // Git makes and deletes nothing but folders directly in there.
-    if (top.isForWorktrees && names.length === 0 && what !== 'folder' && what !== 'rmdir') return null;
+    if (top.kind === 'worktrees' && names.length === 0 && what !== 'folder' && what !== 'rmdir') return null;
     let [shown, fd] = [top.path, top.fd];
     let isOfAnother = false;
     const close = (): void => {
@@ -388,7 +402,7 @@ export class GitSteps {
       for (const name of names) {
         const child = join(shown, textOf(name));
         if (this.isClosed(shown, name, top) && !this.rights.held.has(child)) {
-          if (!top.isForWorktrees || shown !== top.path) return close(), null;
+          if (top.kind !== 'worktrees' || shown !== top.path) return close(), null;
           isOfAnother = true;
         }
         if (this.isRepository(child)) return close(), null;
@@ -431,6 +445,7 @@ export class GitSteps {
     if (this.tops) return this.tops;
     const found = new Map<string, string>();
     for (const { real, top } of this.repositories) {
+      found.set(real, real);
       found.set(join(real, 'worktrees'), real);
       found.set(top, real);
       try {
@@ -450,9 +465,11 @@ export class GitSteps {
       if (!this.rights.held.has(path)) return [];
       try {
         const fd = openPlace(path);
-        const isForWorktrees = path === join(real, 'worktrees');
-        const [own, other] = (isForWorktrees ? ['../objects', '../OBJECTS'] : ['.git', '.GIT']).map((name) => statOf(`/proc/self/fd/${fd}/${name}`));
-        return [{ path, letters: lettersOf(path), fd, ignoresCase: isSame(own, other), real, isForWorktrees }];
+        const kind = path === real ? 'repository' : path === join(real, 'worktrees') ? 'worktrees' : 'files';
+        const [own, other] = kind === 'files'
+          ? ['.git', '.GIT'].map((name) => statOf(`/proc/self/fd/${fd}/${name}`))
+          : ['objects', 'OBJECTS'].map((name) => statOf(`${lettersOf(real)}/${name}`));
+        return [{ path, letters: lettersOf(path), fd, ignoresCase: isSame(own, other), real, kind }];
       } catch {
         return [];
       }

@@ -70,7 +70,7 @@ const SETTINGS = 'settings';
 const OUTSIDE = 'outside';
 
 /** What Git may make anew in the folder, or put something else in the place of. It follows a link for that. */
-const MAY_COME = ['packed-refs', 'shallow', 'gc.pid'];
+const MAY_COME = ['packed-refs', 'shallow'];
 
 /**
  * In a second folder: what stands for the folders of linked worktrees, and for the one above them. Git has to be told such a
@@ -81,12 +81,6 @@ const LINKED = '.linked';
 const TREES = '.trees';
 /** In the folder of a linked worktree: where it belongs, and its own settings. */
 const CLOSED_IN_LINKED: ReadonlySet<string> = new Set(['commondir', 'gitdir', 'config.worktree', 'locked']);
-
-/**
- * For the upkeep that Git does by itself after a commit. It deletes a loose branch as soon as it has packed it, and that
- * would be in the real folder before the packed one is. And it must not go on once the second folder is gone.
- */
-const UPKEEP = '[gc]\n\tpackRefs = false\n\tautoDetach = false\n[maintenance]\n\tautoDetach = false\n[maintenance "pack-refs"]\n\tenabled = false\n';
 
 const quoted = (text: string): string => `'${text.replaceAll("'", `'\\''`)}'`;
 
@@ -106,6 +100,13 @@ const isProgram = (path: string): boolean => {
 
 /** A setting that a Git is told with its call. */
 type Told = readonly [key: string, value: string];
+
+/**
+ * Git looks through the whole history before it cleans a repository, but not where a link leads. One that works in the second
+ * folder altogether would delete the commits that only the history still names. So it doesn't clean by itself, for example
+ * after a commit.
+ */
+const NO_CLEANING: readonly Told[] = [['gc.auto', '0'], ['maintenance.auto', 'false']];
 
 /** The files that settings include by a path that starts where they are. A Git with the copy would look for them beside that. */
 function includedBeside({ copy, file }: GitSettingsCopy): readonly Told[] {
@@ -168,6 +169,7 @@ export class GitFolderCopy {
     if (isAlone) {
       this.files = GitFiles.make(this.places());
       this.files.linkOthers(['config', 'hooks']);
+      this.told.push(...NO_CLEANING);
     } else {
       for (const name of new Set([...names, ...MAY_COME])) symlinkSync(join(this.real, name), join(this.folder, name));
     }
@@ -453,7 +455,8 @@ const CHANGES_ALL = [
 
 /**
  * Where nothing can be made in the real folder: which commands use the second folder to change something. What only reads is
- * right in the real one. What sets up a repository gets the error of the real one instead of being lost.
+ * right in the real one, and so is what goes through all of the history, see `NO_CLEANING`. What sets up a repository gets the
+ * error of the real one instead of being lost.
  */
 const USES_ALONE = `gv_shell=
 case $gv_name in
@@ -469,17 +472,20 @@ case $gv_name in
 esac
 case $gv_name in
   '' | init | clone | help | submodule) ${AS_CALLED} ;;
-  sparse-checkout) gv_how=real ;;
+  gc | prune | repack | sparse-checkout) gv_how=real ;;
   ${READS.join(' | ')}) gv_how=reads ;;
   config) case "$*" in *branch.*) gv_how=common ;; *) gv_how=reads ;; esac ;;
   worktree) case " $* " in *' add '*) gv_how=common ;; *) gv_how=real ;; esac ;;
   remote) case " $* " in *' update '* | *' prune '*) ;; *) gv_how=reads ;; esac ;;
   stash) case " $* " in *' stash list '* | *' stash show '*) gv_how=reads ;; esac ;;
-  reflog) case " $* " in *' expire '* | *' delete '* | *' drop '*) ;; *) gv_how=reads ;; esac ;;
-  maintenance) case " $* " in *' run '*) ;; *) ${AS_CALLED} ;; esac ;;
+  reflog) case " $* " in *' --all '*) gv_how=real ;; *' expire '* | *' delete '* | *' drop '*) ;; *) gv_how=reads ;; esac ;;
+  maintenance) case " $* " in *' run '*) gv_how=real ;; *) ${AS_CALLED} ;; esac ;;
 esac`;
 
-/** A hook of a Git that works in the second folder has to find what that one has done. What takes a worktree away is right in the real one. */
+/**
+ * A hook of a Git that works in the second folder has to find what that one has done. What takes a worktree away or cleans the
+ * repository is right in the real one.
+ */
 const IS_CHANGE = `gv_is_change() {
   [ "$gv_how" != real ] || return 1
   [ "$gv_how" != reads ] || { [ "\${GV_IN_COPY-}" = "$gv_copy" ] && [ -f "$gv_copy/HEAD" ]; }
@@ -790,30 +796,25 @@ export function writeGitCommand(
   if (isAlone && !isGated) return null;
   steps?.begin(reports.stepsLibrary());
   mkdirSync(folder, { mode: 0o700 });
-  const person = isAlone ? join(folder, 'person') : gitSettings;
-  const included = `[include]\n\tpath = ${settingText(gitSettings)}\n`;
   const settings: string[] = [];
   if (isAlone) {
     writeFileSync(join(folder, OUTSIDE), outsideScript(folder, dir, copies), { mode: 0o600 });
-    writeFileSync(person, `${included}${UPKEEP}`, { mode: 0o600 });
     if (/^\s*\[includeIf/im.test(readFileSync(gitSettings, 'utf8'))) {
-      for (const [i, { real }] of copies.entries()) {
-        writeFileSync(settings[i] = `${person}-${i}`, `${settingsIn(real, gitSettings)}${UPKEEP}`, { mode: 0o600 });
-      }
+      for (const [i, { real }] of copies.entries()) writeFileSync(settings[i] = join(folder, `person-${i}`), settingsIn(real, gitSettings), { mode: 0o600 });
     }
   }
-  const find = findSettings(person, open);
+  const find = findSettings(gitSettings, open);
   // With a second folder, all hooks have this `git` first already.
-  const hooks = isAlone || find === '' ? undefined : hooksFindGit(folder, person, copies);
+  const hooks = isAlone || find === '' ? undefined : hooksFindGit(folder, gitSettings, copies);
   for (const [path, content, mode = 0o600] of [...(hooks?.files ?? []), ...lfsThatFindsGit(folder)]) {
     mkdirSync(dirname(join(folder, path)), { recursive: true, mode: 0o700 });
     writeFileSync(join(folder, path), content, { mode });
   }
   hooks?.date();
-  writeFileSync(join(folder, 'git'), gitScript(folder, dir, copies, person, settings, env, steps, find, hooks), { mode: 0o700 });
+  writeFileSync(join(folder, 'git'), gitScript(folder, dir, copies, gitSettings, settings, env, steps, find, hooks), { mode: 0o700 });
   writeFileSync(join(folder, 'alone'), '[branch]\n\tautoSetupMerge = false\n', { mode: 0o600 });
   writeFileSync(join(folder, SETTINGS), [
-    included,
+    `[include]\n\tpath = ${settingText(gitSettings)}\n`,
     ...copies.flatMap(({ real }) => [`[includeIf ${inCondition(real)}"]\n\tpath = alone\n`, `[includeIf ${inCondition(real)}/"]\n\tpath = alone\n`]),
   ].join(''), { mode: 0o600 });
   return {

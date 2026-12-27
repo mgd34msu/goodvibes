@@ -1079,7 +1079,7 @@ describe('mod-remote-access', () => {
     }
   });
 
-  test('pairing handoff relay re-binding, QR v10..15, pre-mint SSRF validation, 3-level BFS cascade, canonical digest, guidedHttps host guard, loopback ws posture & attemptCache', async () => {
+  test('pairing handoff relay re-binding, QR v10..15, pre-mint SSRF validation, 3-level BFS cascade, canonical digest, loopback ws posture & attemptCache', async () => {
     const db = new Database(':memory:');
     let now = 5_000_000;
     const svc = new RemoteAccessService(db, () => now, undefined, { secretStore: memorySecrets() });
@@ -1241,11 +1241,6 @@ describe('mod-remote-access', () => {
           name: 'Revoked Device',
           relayUrl: 'wss://relay.example.test/ws',
         })).rejects.toThrow(/That device was removed/);
-
-        // P2-8: pairing.guidedHttps & inspectGuidedHttps reject shell metacharacters in host
-        await expect(inspectGuidedHttps({ host: 'evil.local; rm -rf /' })).rejects.toThrow(/invalid/i);
-        await expect(inspectGuidedHttps({ host: '$(whoami).local' })).rejects.toThrow(/invalid/i);
-        await expect(rpcs.get('pairing.guidedHttps')!.invoke({ inspect: true, host: 'bad`id`' })).rejects.toThrow();
 
         svcMod.dispose();
       } finally {

@@ -36,6 +36,16 @@ import { failedNotice, narrowNoticeRows, noticeLine } from './notice.ts';
 
 export type ChangesViewScope = 'session' | 'working' | 'staged' | 'head';
 
+/** In the order in which the window shows them. */
+export const CHANGES_VIEWS: readonly ChangesViewScope[] = ['working', 'staged', 'head', 'session'];
+
+const VIEW_NAMES: Readonly<Record<ChangesViewScope, string>> = {
+  working: 'Unstaged',
+  staged: 'Staged',
+  head: 'All',
+  session: 'This Chat',
+};
+
 export interface ChangedFileEntry {
   readonly path: string;
   /** Where a renamed file was before. */
@@ -115,7 +125,7 @@ export const canStopCommit = (run: CommitRun | undefined): boolean => Boolean(ru
 const changesHints = (scope: ChangesViewScope, focused: ChangedFileEntry | undefined, commit: CommitView | undefined): readonly KitHint[] => [
   ...(canStopCommit(commit?.run) && !commit?.isOnlyShown ? [['x', commit?.run?.isStopping ? 'stop now' : 'stop hook'] as const] : []),
   ...(commit?.canTrust ? [['t', 'trust folder'] as const] : []),
-  ['tab', 'scope'],
+  ['tab', 'view'],
   ...(commit?.isOnlyShown ? [] : [['s', focused && isUnstaging(scope, focused) ? 'unstage' : 'stage'], ['r', 'revert']] satisfies KitHint[]),
   ['c', 'comment'],
   ...(commit?.isOnlyShown ? [] : [['g', 'commit']] satisfies KitHint[]),
@@ -124,6 +134,12 @@ const changesHints = (scope: ChangesViewScope, focused: ChangedFileEntry | undef
   ['shift+←→', 'page'],
   ['esc', 'close'],
 ];
+
+/** In a low window the changed lines need the row more than the last hints do. */
+const changesSize = (rows: number): { readonly height: number; readonly center: true; readonly mostHintRows: number } => {
+  const height = fitModalPresetHeight(rows, 'workspace');
+  return { height, center: true, mostHintRows: height < 18 ? 2 : 3 };
+};
 
 const linesMissing = (file: ChangedFileEntry): string => (file.isCut ? 'Loading…' : file.noLines ?? 'No lines to show.');
 
@@ -190,8 +206,7 @@ export function measureChangesDiffMaxScroll(input: {
 
   const layout = computeModalFrameLayout(input.cols, input.rows, {
     hints: changesHints(input.scope, selected, input.commit),
-    height: fitModalPresetHeight(input.rows, 'workspace'),
-    center: true,
+    ...changesSize(input.rows),
   });
   const bodyTop = layout.top + 2;
   const innerW = layout.r - layout.l + 1;
@@ -266,19 +281,17 @@ export function buildChangesModal(input: {
     title: 'Changes',
     sub: subLabel,
     hints: changesHints(input.scope, selected, input.commit),
-    height: fitModalPresetHeight(input.rows, 'workspace'),
-    center: true,
+    ...changesSize(input.rows),
     tokens,
     isLight: input.isLight,
   });
 
-  const scopes: readonly ChangesViewScope[] = ['working', 'staged', 'head', 'session'];
   if (frame.top <= frame.bottom) {
     drawTabs(
       frame.canvas,
       frame.l,
       frame.top,
-      scopes.map((s) => ({ id: s, label: s, active: s === input.scope })),
+      CHANGES_VIEWS.map((s) => ({ id: s, label: VIEW_NAMES[s], active: s === input.scope })),
       frame.r,
     );
   }

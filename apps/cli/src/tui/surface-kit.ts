@@ -428,6 +428,7 @@ export interface ModalOptions {
   readonly sub?: string | undefined;
   readonly cap?: 'brand' | 'warning' | 'danger' | undefined;
   readonly hints?: readonly KitHint[] | undefined;
+  readonly mostHintRows?: number | undefined;
   readonly escKey?: boolean | undefined;
   readonly dim?: boolean | undefined;
   readonly width?: number | undefined;
@@ -539,7 +540,7 @@ export interface ModalFrameLayout {
 export function computeModalFrameLayout(
   screenW: number,
   screenH: number,
-  options: Pick<ModalOptions, 'width' | 'height' | 'center' | 'hints'> = {},
+  options: Pick<ModalOptions, 'width' | 'height' | 'center' | 'hints' | 'mostHintRows'> = {},
 ): ModalFrameLayout {
   const geometry = modalGeometry(screenW, screenH, options);
   const { w, h } = geometry;
@@ -549,7 +550,7 @@ export function computeModalFrameLayout(
   const hints = options.hints ?? [];
   const innerW = Math.max(0, r - l + 1);
   const hintBudget = innerW >= 60 ? innerW - HINT_RIGHT_RESERVE : innerW;
-  const hintRows = hints.length > 0 ? layoutHintRows(hints, Math.max(10, hintBudget), h >= 14 ? 3 : 2) : [];
+  const hintRows = hints.length > 0 ? layoutHintRows(hints, Math.max(10, hintBudget), options.mostHintRows ?? (h >= 14 ? 3 : 2)) : [];
   const lastHintRow = h - 1;
   const hintTop = hintRows.length > 0 ? Math.max(titleRow + 1, lastHintRow - hintRows.length + 1) : lastHintRow;
   const bottom = Math.min(lastHintRow, hintRows.length > 0 ? hintTop - 2 : lastHintRow);

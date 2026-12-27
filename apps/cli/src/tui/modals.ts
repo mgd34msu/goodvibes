@@ -10,6 +10,7 @@ export {
 } from './modals/layout.ts';
 
 export {
+  CHANGES_VIEWS,
   type ChangesViewScope,
   type ChangedFileEntry,
   withReviewComment,

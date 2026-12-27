@@ -572,10 +572,13 @@ export function buildSettingsModal(input: {
       }
     }
   } else {
+    // A low window has no room for empty rows between its parts.
+    const isLow = frame.geometry.h < 18;
     let listTop = bodyTop;
     if (!searching && topics.length > 1 && bodyTop <= frame.bottom) {
-      drawTabs(frame.canvas, frame.l, bodyTop, topics.map((label, idx) => ({ id: `topic:${idx}`, label, active: idx === safeTopicIdx })), frame.r);
-      listTop = Math.min(frame.bottom, bodyTop + 2);
+      const tabTop = isLow ? bodyTop - 1 : bodyTop;
+      drawTabs(frame.canvas, frame.l, tabTop, topics.map((label, idx) => ({ id: `topic:${idx}`, label, active: idx === safeTopicIdx })), frame.r);
+      listTop = Math.min(frame.bottom, tabTop + (isLow ? 1 : 2));
     }
     const about: readonly InsetLine[] = [
       ...(input.statusNotice ? [noticeLine(input.statusNotice, tokens)] : []),
@@ -584,9 +587,9 @@ export function buildSettingsModal(input: {
     const aboutW = Math.max(1, frame.r - frame.l + 1 - 2 * INSET_PAD_X);
     const needed = about.reduce((count, { text }) => count + wrapLines(text, aboutW).length, 0) + 2;
     const room = frame.bottom - listTop + 1;
-    // Half of it, and what a short list leaves
-    const docH = about.length > 0 ? Math.max(4, Math.min(needed, Math.max(Math.floor(room / 2), room - rowItems.length - 1))) : 0;
-    const listBottom = Math.max(listTop, frame.bottom - (docH > 0 ? docH + 1 : 0));
+    // Half of it, and what a short list leaves. In a low window all but the row that is chosen.
+    const docH = about.length > 0 ? Math.max(4, Math.min(needed, Math.max(Math.floor(room / 2), room - rowItems.length - 1, isLow ? room - 1 : 0))) : 0;
+    const listBottom = Math.max(listTop, frame.bottom - (docH > 0 ? docH + (isLow ? 0 : 1) : 0));
     const res = drawList(frame.canvas, { rows: rowItems, top: listTop, bottom: listBottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);
     const cardTop = Math.min(listBottom + 1, listTop + Math.max(1, res.rendered) + 1);
@@ -677,7 +680,7 @@ export function buildAutonomyModal(input: {
       ...(modelLine ? [{ text: modelLine.text, style: { fg: modelLine.fg, bold: modelLine.bold } }] : []),
     ];
     // The bar shows every level, so in a low window the list gives way to the texts.
-    const room = Math.max(2, frame.bottom - bodyTop - 2);
+    const room = Math.max(2, frame.bottom - bodyTop - 1);
     let left = room;
     const lines = texts.flatMap(({ text, style }, at): InsetLine[] => {
       const shown = firstLines(text, innerW, left - (texts.length - 1 - at));

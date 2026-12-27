@@ -8,6 +8,7 @@ import { stripAllAnsi } from '../ansi-sanitize.ts';
 import { describeChangesError, loadCutFile } from '../git-changes.ts';
 import {
   canStopCommit,
+  CHANGES_VIEWS,
   commitViewOf,
   filterBookmarks,
   isUnstaging,
@@ -453,9 +454,8 @@ export function handleChangesModalKey(
     actions.renderNow();
   } else if (ev.name === 'tab' || ev.char === 'v') {
     clearModalConfirm(wm);
-    const scopes: readonly ChangesViewScope[] = ['working', 'staged', 'head', 'session'];
-    const delta = ev.name === 'tab' && ev.shift ? scopes.length - 1 : 1;
-    const nextScope = scopes[(scopes.indexOf(wm.scope) + delta) % scopes.length]!;
+    const delta = ev.name === 'tab' && ev.shift ? CHANGES_VIEWS.length - 1 : 1;
+    const nextScope = CHANGES_VIEWS[(CHANGES_VIEWS.indexOf(wm.scope) + delta) % CHANGES_VIEWS.length]!;
     switchChangesScope(tui, actions, wm, nextScope);
   } else if (rights && ev.char && 'srgx'.includes(ev.char) && !ev.ctrl && !ev.alt) {
     wm.statusNotice = failedNotice(limitedLine(rights));

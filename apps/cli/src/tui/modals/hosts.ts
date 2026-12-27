@@ -87,7 +87,7 @@ const stateOf = ({ powerState, status }: HostModalEntry): string =>
 
 const pairingLine = ({ tokenRef }: HostModalEntry): string => (tokenRef?.startsWith('env:')
   ? `Its key comes from the variable ${sanitizeModalInput(tokenRef.slice('env:'.length))}.`
-  : tokenRef ? 'This computer is paired with it.' : 'This computer is not paired with it yet.');
+  : tokenRef ? 'Paired with this computer.' : 'Not paired with this computer yet.');
 
 const FORM_HELP = {
   address: `The address begins with https:// or wss://. ${HOW_TO_GET_ADDRESS}`,

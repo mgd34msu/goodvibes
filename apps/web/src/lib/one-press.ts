@@ -83,12 +83,18 @@ let isWithoutKeys: HTMLElement | null = null;
 export function dropBegunLetter(): void {
   const field = document.activeElement;
   if (!(field instanceof HTMLTextAreaElement || field instanceof HTMLInputElement)) return;
-  mark = '';
+  const { value } = field;
+  const end = field.selectionStart ?? 0;
+  const start = end - mark.length;
+  const over = beganBefore;
+  const isMarked = over !== undefined && mark !== '' && value.slice(0, end).endsWith(mark);
+  // On a Mac, WebKit gives up a letter that it has begun when something else is selected.
+  if (isMarked) field.select();
   field.blur();
   isWithoutKeys = field;
-  const end = field.selectionStart;
-  if (beganBefore === undefined || end === null || !field.value.slice(0, end).endsWith(mark)) return;
-  field.setRangeText(beganBefore, end - mark.length, end, 'select');
+  if (!isMarked) return;
+  field.setRangeText(value.slice(0, start) + over + value.slice(end), 0, field.value.length);
+  field.setSelectionRange(start, start + over.length);
   field.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
@@ -145,8 +151,8 @@ export function onePress(): void {
     changesAt(target).count += 1;
     if (target) typedAt.set(target, performance.now());
   }, true);
-  window.addEventListener('compositionstart', ({ data }) => { beganOver = data; }, true);
-  window.addEventListener('compositionend', ({ data }) => { mark = data; }, true);
+  window.addEventListener('compositionstart', ({ data }) => { beganOver = data; mark = ''; }, true);
+  window.addEventListener('compositionupdate', ({ data }) => { mark = data; }, true);
   // The space bar presses a button when it is let go.
   window.addEventListener('keyup', (event) => {
     beganOver = undefined;

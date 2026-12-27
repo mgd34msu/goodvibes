@@ -6,6 +6,7 @@
 import { useSyncExternalStore } from 'react';
 import { openDialog } from './modal-stack-state.ts';
 import { messageField } from './notice-place.ts';
+import { lastTypedAt } from './one-press.ts';
 import { fieldsBefore, holds, isField, isOpen, keepWith, lastActedAt, noteField, pageBefore, PLACE_KEY, stateOf, wasOpen, type Field } from './page-place.ts';
 import { refusedEntries, type RefusedEntry } from './refused-entry.ts';
 import { safeRemoveSessionStorage, safeSetSessionStorage } from './safe-browser.ts';
@@ -210,23 +211,33 @@ function type(field: Field, text: string): void {
   field.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
-/** What was put into a field here. */
-const putHere = new Map<Field, string>();
+/** What was put into a field here and when, and whether a button beside it was pressed since. */
+const putHere = new Map<Field, { readonly value: string; readonly at: number; isPressed: boolean }>();
+const notePressed = ({ target }: Event): void => {
+  const button = target instanceof Element ? target.closest('button') : null;
+  const form = button?.closest('form, .gv-card, [role="dialog"]') ?? button?.parentElement;
+  for (const [field, put] of putHere) if (form?.contains(field)) put.isPressed = true;
+};
 
-/** Whether a field holds again what it did. Text is put back, unless somebody has typed something else there since. */
+/** Whether a field holds again what it did, or did until somebody went on. Text is put back, unless somebody has typed something else there since. */
 function isBack({ value, choice, ...spot }: FilledField, fields: readonly Field[]): boolean {
   const field = value === undefined ? undefined : atSpot(spot, fields, nameOf);
   // What is typed into one field can have others drawn anew. The new ones are found the next time.
   if (!field?.isConnected || value === undefined) return false;
+  const put = putHere.get(field);
+  const isPut = put?.value === value;
   if (stateOf(field) !== value) {
+    // It was back, and somebody has gone on from there: typed something else, or sent it
+    if (isPut && (lastTypedAt(field) > put.at || (put.isPressed && stateOf(field) === ''))) return true;
     if (choice !== undefined || field.disabled) return false;
-    if (fieldsBefore.has(field) && putHere.get(field) !== value) return false;
+    if (fieldsBefore.has(field) && !isPut) return false;
     noteField(field, stateOf(field));
     type(field, value);
   } else {
     noteField(field, '');
+    if (isPut) return true;
   }
-  putHere.set(field, value);
+  putHere.set(field, { value, at: performance.now(), isPressed: false });
   return field.isConnected && stateOf(field) === value;
 }
 
@@ -299,7 +310,9 @@ export function bringBack(): void {
       }
     }
     lookForBoxes();
-    if (isRead && waiting.length === 0 && scrolled.length === 0) changes.disconnect();
+    if (!isRead || waiting.length > 0 || scrolled.length > 0) return;
+    changes.disconnect();
+    document.removeEventListener('click', notePressed, true);
   };
   const changes = new MutationObserver(putBack);
   const end = (): void => {
@@ -313,6 +326,7 @@ export function bringBack(): void {
     show();
   };
   changes.observe(document.body, { childList: true, subtree: true });
+  document.addEventListener('click', notePressed, true);
   putBack();
   setTimeout(end, LOOK_FOR_MS);
 }

@@ -21,6 +21,7 @@ fn main() {
             "remove_desktop_host",
             "show_desktop_host",
             "open_preview_window",
+            "is_preview_window_open",
             "close_preview_window",
             "capture_desktop_screenshot",
             "transcribe_desktop_speech",

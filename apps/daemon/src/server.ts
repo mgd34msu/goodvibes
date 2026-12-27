@@ -545,7 +545,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       ...(daemonCtxRef?.execution?.getAllSecretValues() ?? []),
     ];
     sink.setSecretValuesProvider(secretValuesProvider);
-    hideInLogs(() => secrets.withServersShown(secretValuesProvider()));
+    hideInLogs(() => secrets.withServersShown([...secretValuesProvider(), ...(live.activePaymentsHandle?.typedAtBank() ?? [])]));
     applyEventRetentionPolicyFromSettings(sink, dataDir, secretValuesProvider);
     const exposure = new ExposureTracker({
       loadAll: () => sink.listExposures(),

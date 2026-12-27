@@ -3,7 +3,7 @@ import { firstChars } from '@goodvibes/contracts';
 import { KEPT_TEXT_CHARS } from './controller-actions.ts';
 import type { BrowserControllerHost, PlacedFrame } from './controller-host.ts';
 import { isCardFrame, isFrameSeen, readOtherFrames, readPageScript } from './frames.ts';
-import { checkoutAsks, type CheckoutAsk } from './order-submission.ts';
+import { checkoutAsks, hasField, type CheckoutAsk } from './order-submission.ts';
 import { isCardFieldControl } from './snapshot.ts';
 
 export interface CheckoutFrame {
@@ -20,6 +20,7 @@ export interface CheckoutFrame {
   /** Its controls, by the refs they had when the page was looked at last. */
   readonly refs: readonly string[];
   readonly asks: readonly CheckoutAsk[];
+  readonly hasField: boolean;
 }
 
 export interface CheckoutFrames {
@@ -53,6 +54,7 @@ export async function readCheckoutFrames(host: BrowserControllerHost, pageId: st
       holdsCard: await holdsCard(placed).catch(() => false),
       refs: known.filter(({ key }) => key === id).map(({ ref }) => ref),
       asks: checkoutAsks(controls.map((each) => ({ ...each, cardField: isCardFieldControl(each) }))),
+      hasField: hasField(controls),
     };
   }));
   return { frames, isCardGone: mark !== undefined && !frames.some((frame) => frame.holdsCard) };

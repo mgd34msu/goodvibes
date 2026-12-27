@@ -36,8 +36,10 @@ export interface PurchaseHost {
   readonly onLevelChange: (listener: (sessionId?: string) => void) => () => void;
   /** Let the agent go on in the session with this as its next message. */
   readonly goOn: (sessionId: string, text: string) => void;
-  /** Say something to the user in the chat. */
-  readonly tellUser: (sessionId: string, text: string) => void;
+  /** The chat the user writes in, for a session that works on behalf of another. */
+  readonly chatOf: (sessionId: string) => string;
+  /** The bank wants something of the user. They are told in the chat, on their devices and in the channel they are asked in. */
+  readonly tellOfBank: (check: BankAsks) => void;
   /**
    * The service ended after these orders were sent and before the shop answered. Call it while the service starts, so
    * that the agent has it as the result of its call when it goes on. The user is told once the service has started.
@@ -49,6 +51,17 @@ export interface PurchaseHost {
   readonly started: () => Promise<void>;
   /** The service is being ended. */
   readonly isEnding: () => boolean;
+}
+
+export interface BankAsks {
+  readonly sessionId: string;
+  readonly windowId: string;
+  /** The total and the shop. */
+  readonly payment: string;
+  /** The address of the bank's page, when it was found. */
+  readonly bank?: string | undefined;
+  /** No other bank waits, so a code that says nothing more is for this one. */
+  readonly isOnlyOne: boolean;
 }
 
 export interface CutOffOrder {

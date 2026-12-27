@@ -159,7 +159,8 @@ function makeHost(levels: Record<string, AutonomyLevel>, waitMs: number) {
       return () => listeners.delete(listener);
     },
     goOn: (sessionId, text) => goneOn.put({ sessionId, text }),
-    tellUser: () => {},
+    chatOf: (sessionId) => sessionId,
+    tellOfBank: () => {},
     tellCutOffOrders: () => {},
     changed: () => {},
     started: async () => {},

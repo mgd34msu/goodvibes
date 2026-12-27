@@ -910,7 +910,7 @@ export function InspectorPanels(props: {
                     </div>
                     {node.status === 'running' && (node.sessionId || node.hostNodeId) && (
                       <form
-                        className="gv-row"
+                        className="gv-row gv-row-wrap"
                         onSubmit={(e) => {
                           e.preventDefault();
                           const written = fleetSteerById[node.id] ?? '';
@@ -946,7 +946,7 @@ export function InspectorPanels(props: {
                       >
                         <input
                           className="gv-input"
-                          style={{ flex: 1, fontSize: 12 }}
+                          style={{ flex: '1 1 215px', minWidth: 0, fontSize: 12 }}
                           aria-label={`Message to ${node.label}`}
                           placeholder="Tell this agent something now"
                           value={fleetSteerById[node.id] ?? ''}

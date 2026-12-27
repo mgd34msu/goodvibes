@@ -19,7 +19,7 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { ProgramSetups, stopLeftoverPrograms } from '@goodvibes/driver-core';
-import { parseLocalEnvEndpoints, type DecisionRouterTier } from '@goodvibes/driver-native';
+import { parseLocalEnvEndpoints, PROVIDER_KEYS_SENT_TO, type DecisionRouterTier } from '@goodvibes/driver-native';
 import { PausedSessions, type FleetCoordinator } from '@goodvibes/fleet';
 import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import { OWNER_ANSWERS, SqliteDecisionLog } from '@goodvibes/judgment';
@@ -505,6 +505,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const openVault = (wait?: KeychainWait): Promise<EncryptedSecretsStore> => EncryptedSecretsStore.open(dataDir, {
       keychainRunner: createContainedKeychainRunner(),
       needsKeyAtEveryStart: true,
+      sentTo: PROVIDER_KEYS_SENT_TO,
       ...(options.keyStorage !== undefined ? { keyStorage: options.keyStorage } : {}),
       ...(wait ? { wait } : {}),
     });

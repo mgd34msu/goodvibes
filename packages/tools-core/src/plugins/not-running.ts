@@ -18,6 +18,9 @@ export function isSomethingElse({ kind, id }: { readonly kind: string; readonly 
 
 /** For a new version that waits until the one before it has ended. */
 export const OLDER_SAVES = 'It begins when the version before it has saved what it wants to keep.';
+/** For one that ended for its new version, which was stopped then. */
+export const SAVES_FIRST = 'It goes on running when it has saved what it wants to keep.';
+export const STOPPED_STARTING = 'It was stopped while it was starting.';
 export const WAITS_FOR_ANSWER = 'It asks you something before it begins, and waits for your answer.';
 export const oldOneRuns = (why: string): string => `The new version did not start, so the one before it goes on running: ${why}`;
 export const noneRuns = (why: string, whyNotOlder: string): string =>

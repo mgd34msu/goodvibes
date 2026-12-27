@@ -85,6 +85,22 @@ export const keyNotGiven = (who: string, model: string, by: string, problem: str
 /** Whether a text is that sentence. */
 export const saysKeyNotGiven = (text: string): boolean => /^.{1,60} did not give the key for .{1,300}, so .{1,300} can't answer\. /.test(text);
 
+/**
+ * The address of a provider is another one than its key, or the sign-in of a subscription, was saved for. `variable` is
+ * the name under which that address was set where GoodVibes was started.
+ */
+export const keyIsForOther = ({ who, isSignIn, isFor, goesTo, variable }: {
+  readonly who: string;
+  readonly isSignIn: boolean;
+  readonly isFor: string;
+  readonly goesTo: string;
+  readonly variable: string | undefined;
+}): string =>
+  `The ${isSignIn ? 'sign-in' : 'key'} for ${who} was saved for ${isFor} and is not sent to ${goesTo}${variable ? ` (${variable})` : ''}: ${isSignIn ? 'sign in once more to use it there' : `enter the one for ${goesTo}`}.`;
+
+/** Whether a text is that sentence. */
+export const saysKeyIsForOther = (text: string): boolean => /^The (?:key|sign-in) for .{1,100} was saved for /.test(text);
+
 /** Nothing is set up for what stands before the slash in the name of a model. */
 export const noProviderFor = (model: string): string =>
   `${model} belongs to a provider that is not set up here. Choose another model, or add the provider under Settings → Providers.`;

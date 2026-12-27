@@ -78,8 +78,8 @@ const callOf = (client: GoodVibesClient): ProgramRpcCall => (method, params, opt
 const BranchCompareDrawer = lazy(() =>
   import('./BranchCompareDrawer.tsx').then((m) => ({ default: m.BranchCompareDrawer })),
 );
-const PluginPanelRenderer = lazy(() =>
-  import('./PluginPanelRenderer.tsx').then((m) => ({ default: m.PluginPanelRenderer })),
+const OpenedPluginPanels = lazy(() =>
+  import('./PluginPanelRenderer.tsx').then((m) => ({ default: m.OpenedPluginPanels })),
 );
 const XtermTerminal = lazy(() =>
   import('./XtermTerminal.tsx').then((m) => ({ default: m.XtermTerminal })),
@@ -1599,21 +1599,9 @@ export function InspectorPanels(props: {
                 {pluginPanels.isLoading && !pluginPanels.panel && (
                   <div className="gv-card gv-muted">Loading the panel…</div>
                 )}
-                {pluginPanels.panel && (
-                  <Suspense fallback={<div className="gv-card gv-muted">Loading the panel…</div>}>
-                    <PluginPanelRenderer
-                      key={openPanelKey}
-                      panel={pluginPanels.panel}
-                      remade={pluginPanels.remade}
-                      client={client}
-                      httpBaseUrl={normalizeHttpBaseUrl(client.getActiveRoute?.()?.httpBaseUrl ?? client.getActiveRoute?.()?.url ?? '') || undefined}
-                      invokingActionId={pluginPanels.runningActionId}
-                      onInvokeAction={pluginPanels.invoke}
-                      onRequestDangerAction={setConfirmPluginAction}
-                      onMoreRows={pluginPanels.loadMoreRows}
-                    />
-                  </Suspense>
-                )}
+                <Suspense fallback={pluginPanels.panel && <div className="gv-card gv-muted">Loading the panel…</div>}>
+                  <OpenedPluginPanels plugins={pluginPanels} client={client} onRequestDangerAction={setConfirmPluginAction} />
+                </Suspense>
               </>
             )}
             <McpServerPages

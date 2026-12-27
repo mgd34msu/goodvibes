@@ -1,5 +1,5 @@
 /** What the keys do in an open chat: its search, and the thinking level of its model. */
-import { hasOpenModalInDom, isEditableKeyTarget, isTerminalKeyTarget, matchesClosest } from './keyboard-shortcut-guards.ts';
+import { hasOpenModalInDom, isEditableKeyTarget, isOnScreen, isTerminalKeyTarget, matchesClosest } from './keyboard-shortcut-guards.ts';
 import { findMatchingShortcut, TERMINAL_SURFACE_SELECTOR } from './shortcut-registry.ts';
 
 const CHAT_SEARCH_BLOCKED_CONTAINERS = `${TERMINAL_SURFACE_SELECTOR}, .gv-inspector, [role="dialog"], [role="alertdialog"], [aria-modal="true"], .gv-modal-backdrop`;
@@ -57,7 +57,7 @@ export function evaluateChatSearchKeydown(input: ChatSearchKeyInput): ChatSearch
     if (isEditableKeyTarget(input.target) || isEditableKeyTarget(input.activeElement)) {
       return 'ignore';
     }
-    if (input.doc && typeof input.doc.querySelector === 'function' && input.doc.querySelector(OPEN_POPUP_SELECTOR)) {
+    if (isOnScreen(OPEN_POPUP_SELECTOR, input.doc)) {
       return 'ignore';
     }
     return 'close';

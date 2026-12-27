@@ -181,6 +181,8 @@ interface LeftCall {
   isShown: boolean;
   /** Set once it has ended; undefined comes of it when nobody could say how. */
   outcome?: Promise<DriverCallOutcome | undefined>;
+  /** Its end could not be read once, and is read again. */
+  isReadAgain?: boolean;
 }
 
 export class OpenCodeLeftCalls {
@@ -195,12 +197,19 @@ export class OpenCodeLeftCalls {
     /** Whether GoodVibes is ending OpenCode, and with it all it runs. */
     readonly isEnding: () => boolean;
     readonly tell: (result: DriverCallResult) => void;
+    /** Told when an end could not be read, although the stream of events is open: that can be dead as well. */
+    readonly onUnread?: () => void;
   }, earlier: readonly DriverOpenCall[]) {
     for (const { callId, nativeId = '' } of earlier) this.calls.set(callId, { nativeId, isShown: true });
   }
 
   get isEmpty(): boolean {
     return this.calls.size === 0;
+  }
+
+  /** Whether a call of the conversation itself began this command or helper. */
+  has(nativeId: string): boolean {
+    return [...this.calls.values()].some((call) => call.nativeId === nativeId);
   }
 
   openCalls(): readonly DriverOpenCall[] {
@@ -215,7 +224,7 @@ export class OpenCodeLeftCalls {
       void this.settle(callId, known);
       return;
     }
-    const isAgain = [...this.calls.values()].some((call) => call.nativeId === nativeId);
+    const isAgain = this.has(nativeId);
     const call: LeftCall = { nativeId, isShown };
     this.calls.set(callId, call);
     // Its end can have been told before. Of a helper that got a further task, the end of the one before would be found.
@@ -232,7 +241,7 @@ export class OpenCodeLeftCalls {
     this.reports.add(part['id']);
     const { nativeId, told } = report;
     if (this.unreported.delete(nativeId)) return;
-    if ([...this.calls.values()].some((call) => call.nativeId === nativeId)) this.end(nativeId, told);
+    if (this.has(nativeId)) this.end(nativeId, told);
     else this.early.set(nativeId, told);
   }
 
@@ -247,7 +256,9 @@ export class OpenCodeLeftCalls {
     if (this.input.isEnding() && typeof told['exit'] !== 'number') return;
     for (const [callId, call] of this.calls) {
       if (call.nativeId !== nativeId || call.outcome) continue;
-      void this.setOutcome(callId, call, outcomeOf(this.input, nativeId, told).then((outcome) => (outcome === 'running' ? undefined : outcome)));
+      const outcome = outcomeOf(this.input, nativeId, told).then((how) => (how === 'running' ? undefined : how));
+      void this.setOutcome(callId, call, outcome);
+      outcome.catch(() => { this.readAgain(call); });
     }
   }
 
@@ -288,8 +299,14 @@ export class OpenCodeLeftCalls {
         if (this.input.generation === 'v1' && how.status !== 'cancelled') this.unreported.add(nativeId);
         await this.setOutcome(callId, call, Promise.resolve(how));
       })
-      // It is looked for again when the stream of events opens the next time.
-      .catch(() => {});
+      .catch(() => { this.readAgain(call); });
+  }
+
+  /** It is looked for again each time the stream of events opens, and once that is not waited for. */
+  private readAgain(call: LeftCall): void {
+    if (call.isReadAgain) return;
+    call.isReadAgain = true;
+    this.input.onUnread?.();
   }
 
   private setOutcome(callId: string, call: LeftCall, outcome: Promise<DriverCallOutcome | undefined>): Promise<void> {

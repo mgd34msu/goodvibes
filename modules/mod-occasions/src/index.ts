@@ -6,6 +6,7 @@ import {
   chatsOf,
   clockTime,
   defineModule,
+  firstChars,
   isTimeZone,
   MOD_OCCASIONS_DDL,
   unrefTimer,
@@ -197,6 +198,9 @@ const planOf = (r: PlanRow): AmbientPlanRecord => ({
 
 /** A gift can have been given long ago. */
 const GiftYearSchema = z.number().int().min(1000).max(9999);
+/** What the decision model reads of a date, however much was written. */
+const toJudge = (title: string, notes: string) => ({ title: firstChars(title, 512), notes: firstChars(notes, 16_384) });
+
 const DELETED_DATE = 'This date was deleted in the meantime. Add it as a new one if you still need it.';
 const DELETED_GIFT ='This gift was deleted in the meantime. Add it as a new one if you still need it.';
 const DELETED_PLAN = 'This plan was deleted in the meantime. Add it as a new one if you still need it.';
@@ -1029,7 +1033,7 @@ export class OccasionStore implements OutsideReminders {
       try {
         const i = await occasionInterestBattery.run(
           port,
-          { title, notes },
+          toJudge(title, notes),
           { site: 'mod-occasions.interest', signal: this.disposeController.signal },
         );
         if (i.readings.action_kind.outcome === 'act') actionKind = i.readings.action_kind.choice;
@@ -1052,7 +1056,7 @@ export class OccasionStore implements OutsideReminders {
     try {
       const { readings: { subject } } = await occasionSubjectBattery.run(
         port,
-        { ownerNames: [...ownerNames], title, notes },
+        { ownerNames: [...ownerNames], ...toJudge(title, notes) },
         { site: 'mod-occasions.subject', signal: this.disposeController.signal },
       );
       if (subject.outcome === 'act') return subject.choice;
@@ -1146,12 +1150,12 @@ export function createOccasionsModule(
         riskClass: 'admin',
         description: 'Save a date that comes every year',
         inputSchema: z.object({
-          title: z.string().trim().min(1).max(512),
+          title: z.string().trim().min(1),
           kind: z.enum(['birthday', 'anniversary', 'holiday', 'other']).optional(),
           month: z.number().int().min(1).max(12),
           day: z.number().int().min(1).max(31),
           year: z.number().int().min(1900).max(2100).optional(),
-          notes: z.string().max(16_384).optional(),
+          notes: z.string().optional(),
           actionKind: z.enum(['gift-giving', 'remember-only', 'neither']).optional(),
           subjectAttribution: z.enum(['owner', 'other', 'unattributed']).optional(),
           recipientName: z.string().max(512).optional(),
@@ -1171,12 +1175,12 @@ export function createOccasionsModule(
         description: 'Edit an existing recurring date or occasion',
         inputSchema: z.object({
           id: z.string().min(1).max(128),
-          title: z.string().trim().min(1).max(512).optional(),
+          title: z.string().trim().min(1).optional(),
           kind: z.enum(['birthday', 'anniversary', 'holiday', 'other']).optional(),
           month: z.number().int().min(1).max(12).optional(),
           day: z.number().int().min(1).max(31).optional(),
           year: z.number().int().min(1900).max(2100).optional(),
-          notes: z.string().max(16_384).optional(),
+          notes: z.string().optional(),
           actionKind: z.enum(['gift-giving', 'remember-only', 'neither']).optional(),
           subjectAttribution: z.enum(['owner', 'other', 'unattributed']).optional(),
           recipientName: z.string().max(512).optional(),
@@ -1196,8 +1200,8 @@ export function createOccasionsModule(
         riskClass: 'admin',
         description: 'Classify an occasion subject attribution and gift/remember interest',
         inputSchema: z.object({
-          title: z.string().min(1).max(512),
-          notes: z.string().max(16_384).optional(),
+          title: z.string().min(1),
+          notes: z.string().optional(),
           kind: z.enum(['birthday', 'anniversary', 'holiday', 'other']).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
@@ -1450,11 +1454,11 @@ export function createOccasionsModule(
         description: 'Save a recurring birthday, anniversary, or important occasion.',
         riskClass: 'write',
         inputSchema: z.object({
-          title: z.string().min(1).max(512),
+          title: z.string().min(1),
           kind: z.enum(['birthday', 'anniversary', 'holiday', 'other']).optional(),
           month: z.number().int().min(1).max(12),
           day: z.number().int().min(1).max(31),
-          notes: z.string().max(16_384).optional(),
+          notes: z.string().optional(),
         }),
         activityLabel: (i) => `Saving occasion ${(i as { title?: string }).title ?? ''}`,
         execute: async (input, toolCtx) => {

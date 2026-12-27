@@ -8,6 +8,7 @@ import {
   notAllowed,
   PermissionModeSchema,
   RECORDINGS_CHANGED,
+  whyNotIdle,
   type GoodVibesModule,
 } from '@goodvibes/contracts';
 import { SSH_RUNS_CHANGED } from '@goodvibes/contracts/ssh-runs';
@@ -107,7 +108,6 @@ import { registerSystemRpcs } from './rpc-system.ts';
 import { registerUsageRpcs } from './rpc-usage.ts';
 import { keepInSession } from './safety-checkpoints.ts';
 import { noteWhatKeysAreFor } from './save-with-keys.ts';
-import { whyNotIdle } from './turn-driver.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
 

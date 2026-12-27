@@ -95,8 +95,10 @@ function planFor(access: CommandAccess, { method, url, headers }: Asked): Plan |
     const signsIn = headerOf(place.headers, 'authorization') === undefined && isSameServer(repository, to);
     return { url: to, folder: repository.folder, repository, signsIn, headers: place.headers, isAboutFiles: place.isService, mayWrite };
   }
-  // A sign-in of its own counts.
-  const repository = headerOf(headers, 'authorization') === undefined ? access.find((one) => isSameServer(one, url) && restOf(one, url) !== undefined) : undefined;
+  // A sign-in of its own counts. Git LFS sends the name that stands in the address of the repository as one without a password.
+  const own = headerOf(headers, 'authorization');
+  const isOwn = ({ user }: ServerRepository): boolean => own !== undefined && own !== `Basic ${Buffer.from(`${user ?? ''}:`).toString('base64')}`;
+  const repository = access.find((one) => isSameServer(one, url) && restOf(one, url) !== undefined && !isOwn(one));
   const found = repository && restOf(repository, url);
   if (!repository || !found) return { url, folder: (access.find((one) => isSameServer(one, url)) ?? access.repositories.known[0])?.folder ?? '/', signsIn: false, isAboutFiles: false, mayWrite: false };
   const whyNot = access.whyNotWritten(repository);

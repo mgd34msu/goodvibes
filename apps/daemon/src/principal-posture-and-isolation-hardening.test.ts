@@ -1094,7 +1094,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     daemon.sink.suspendTurn({ sessionId: sess.id, reason: 'waiting' });
     const switchSuspended = await callRpc(daemon.url, ownerAuth, 'session.branch.switch', { sessionId: sess.id, targetLeafId: m2.id });
     expect(switchSuspended.body['ok']).toBe(false);
-    expect(String(switchSuspended.body['message'] ?? '')).toMatch(/suspended/i);
+    expect(String(switchSuspended.body['message'] ?? '')).toMatch(/waits for something/);
     daemon.sink.cancelActiveSuspensions(sess.id);
 
     // Closed session rejects session.branch.switch

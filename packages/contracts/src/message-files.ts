@@ -167,13 +167,25 @@ export function withOtherText(content: string, text: string): string {
   return [...[...old.outputs, ...now.outputs].map(({ block }) => block), now.text, ...files.values()].join(BETWEEN);
 }
 
-/** What people read of a stored message: of their own what they wrote, and of an own turn its line, not what the program was sent. */
-export function shownMessage({ role = 'user', content, ownTurn }: {
+/** Whether the model has it as a message of the conversation. A note of GoodVibes itself is none. */
+export const isInConversation = ({ role, isSummary }: { readonly role: string; readonly isSummary?: boolean | undefined }): boolean =>
+  role !== 'system' || isSummary === true;
+
+/** The line for a summary, whose text is written for the model. */
+export const SUMMARY_LINE = 'Shortened for the model up to here';
+
+/**
+ * What people read of a stored message: of their own what they wrote, and of an own turn or a summary its line, not what
+ * the program or the model was sent.
+ */
+export function shownMessage({ role = 'user', content, ownTurn, isSummary }: {
   /** Missing for a message that waits to be sent. */
   readonly role?: string | undefined;
   readonly content: string;
   readonly ownTurn?: OwnTurnReason | undefined;
+  readonly isSummary?: boolean | undefined;
 }): string {
+  if (isSummary) return SUMMARY_LINE;
   if (ownTurn && !ownTurn.isHeld) return ownTurnText(ownTurn, 'The program');
   return role === 'user' ? sentParts(content).text : content;
 }

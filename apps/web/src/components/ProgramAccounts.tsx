@@ -77,20 +77,25 @@ export function ProgramAccounts(props: {
         <Switch label={`Use ${account.name}`} isOn={account.isOn} onChange={(isOn) => turn(account, isOn)} />
       </>
     );
-    if (!account.isOn) {
+    // Nothing is asked of a program that is not to be started.
+    if (!account.isOn || account.problem !== undefined) {
       return (
         <div key={key} className="gv-card" data-row={key}>
           <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-            <strong className="gv-muted">{account.name}</strong>
-            <div className="gv-row-wrap"><span className="gv-pill">off</span>{controls}</div>
+            <strong className={account.isOn ? undefined : 'gv-muted'}>{account.name}</strong>
+            <div className="gv-row-wrap">
+              <span className={`gv-pill ${account.isOn ? 'gv-pill-warn' : ''}`}>{account.isOn ? 'cannot be used' : 'off'}</span>
+              {controls}
+            </div>
           </div>
+          {account.isOn && <AccountProblem account={account} onReadAgain={() => void read(true)} />}
         </div>
       );
     }
     return (
       <ProgramAccountCard
         // With another path, folder or key there is another program or sign-in to ask about.
-        key={`${key} ${JSON.stringify([account.name, account.fields, account.storedFields, account.variables, account.problem])}`}
+        key={`${key} ${JSON.stringify([account.name, account.fields, account.storedFields, account.variables])}`}
         client={client}
         program={account}
         onNotify={onNotify}
@@ -99,7 +104,6 @@ export function ProgramAccounts(props: {
         controls={controls}
       >
         {project && !isAccountOn(account, project.id) && <span className="gv-muted" style={{ fontSize: 12 }}>Off in {project.name}.</span>}
-        <AccountProblem account={account} onReadAgain={() => void read(true)} />
       </ProgramAccountCard>
     );
   };

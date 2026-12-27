@@ -1314,6 +1314,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       stop: (program) => programActivities.closeProgram(program),
     });
+    live.outsideKeyListeners.add(() => programAccounts.lookAtReferences());
     if (!options.checkStartOnly) {
       noteWhatKeysAreFor(secrets, { ...mcpKeyPlaces(sink.db), ...oidcSecretPlace(sink), ...programAccounts.secretPlaces() });
       programAccounts.noteWhatReferencesAreFor();

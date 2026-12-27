@@ -805,11 +805,9 @@ function drawFrame(s: TuiSessionState): void {
   const effectivePermMode = s.activeModeOverride ?? st.permissionMode;
   const sessionMsgs = (st.messagesBySession[s.activeSessionId] ?? []).filter((m) => !holdsOnlyStarted(m));
   const contextUse = shownContextUse(s);
-  const usedShare = cur.driverId !== 'native'
-    ? sessionMsgs.reduce((acc, m) => acc + Math.ceil(m.content.length / 4), 0) / 200_000
-    : contextUse && contextUse.usedTokens / contextUse.contextWindow;
-  const contextPercent = sessionMsgs.length > 0 && usedShare !== undefined
-    ? Math.min(100, Math.max(1, Math.round(usedShare * 100)))
+  // How much an outside program has in its window isn't known here.
+  const contextPercent = sessionMsgs.length > 0 && contextUse
+    ? Math.min(100, Math.max(1, Math.round((contextUse.usedTokens / contextUse.contextWindow) * 100)))
     : undefined;
   const slashCompletions = getActiveSlashCompletions(s);
 

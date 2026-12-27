@@ -54,7 +54,7 @@ import {
   pagesOnScreen,
   PagesVisit,
   pressOnPage,
-  rowOfHit,
+  selectClicked,
   typeOnPage,
   type PageEditor,
   type Pages,
@@ -883,9 +883,5 @@ export function pasteIntoProgramAccounts(tui: TuiSessionState, actions: Actions,
 }
 
 export function clickProgramAccount(tui: TuiSessionState, actions: Actions, screen: ProgramAccountsScreen, hitId: string): void {
-  const at = rowOfHit(hitId);
-  if (screen.editor || at === undefined) return;
-  screen.selectedIndex = at;
-  screen.underSelection = undefined;
-  handleProgramAccountsKey(tui, actions, screen, { kind: 'key', name: 'return' }, 'choose');
+  if (selectClicked(screen, hitId)) handleProgramAccountsKey(tui, actions, screen, { kind: 'key', name: 'return' }, 'choose');
 }

@@ -11,7 +11,7 @@ import {
   type PurchaseAction,
 } from '@goodvibes/client-runtime';
 import { callAutoEnableRpc, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
-import { escapeOnPage, pagesOnScreen, PagesVisit, pressOnPage, rowOfHit, type Pages, type PagesOnScreen, type View as PagesView } from './pages.ts';
+import { escapeOnPage, pagesOnScreen, PagesVisit, pressOnPage, selectClicked, type Pages, type PagesOnScreen, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 type PurchasePage = { readonly at: 'list' } | { readonly at: 'purchase'; readonly id: string };
@@ -139,8 +139,5 @@ export function handlePurchaseKey(tui: TuiSessionState, actions: Actions, screen
 }
 
 export function clickPurchase(tui: TuiSessionState, actions: Actions, screen: PurchaseScreen, hitId: string): void {
-  const at = rowOfHit(hitId);
-  if (at === undefined) return;
-  screen.selectedIndex = at;
-  handlePurchaseKey(tui, actions, screen, { kind: 'key', name: 'return' }, 'choose');
+  if (selectClicked(screen, hitId)) handlePurchaseKey(tui, actions, screen, { kind: 'key', name: 'return' }, 'choose');
 }

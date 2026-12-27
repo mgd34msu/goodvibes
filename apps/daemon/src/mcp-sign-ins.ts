@@ -32,7 +32,7 @@ import {
   type McpOAuthTokenRecord,
 } from '@goodvibes/tools-core';
 import type { DaemonContext, PendingMcpOAuthFlow } from './daemon-context.ts';
-import { savedValues, withoutAuthorization } from './mcp-keys.ts';
+import { withoutAuthorization } from './mcp-keys.ts';
 import { mcpSignInReach, normalizeMcpUrlForComparison, parseSaved, resolveMcpRecordSecretRefs, runWithMcpServerLock } from './mcp-manager.ts';
 import { askingDevice } from './rpc-program-sign-ins.ts';
 
@@ -87,7 +87,7 @@ async function refusalWithoutSignIn(
   try {
     const running = mcpClients.get(id)?.client.config;
     const headers = (running?.url === url ? running.headers : undefined)
-      ?? await resolveMcpRecordSecretRefs(secrets, id, savedValues(secrets, id, 'headers', url).values, 'header');
+      ?? await resolveMcpRecordSecretRefs(secrets, id, parseSaved(secrets.get(`mcp.${id}.headers`)), 'header');
     client = new McpHttpClient({
       id,
       transport,
@@ -281,13 +281,12 @@ async function completeMcpOAuth(daemon: DaemonContext, p: McpOAuthEnd) {
     assertRunning(daemon);
     assertStillThatServer(daemon, pending);
     const oauthSuffix = mcpOAuthSecretKey(pending.serverId).slice('GOODVIBES_MCP_OAUTH_'.length);
-    const place = serverAt(daemon, pending.serverId)?.url ?? pending.serverUrl;
-    const { values: headers, isForAnother } = savedValues(secrets, pending.serverId, 'headers', place);
+    const headers = parseSaved(secrets.get(`mcp.${pending.serverId}.headers`));
     secrets.setAll({
       [`GOODVIBES_MCP_OAUTH_${oauthSuffix}`]: JSON.stringify(token),
       // It takes the place of a key that is sent in the same header.
-      [`mcp.${pending.serverId}.headers`]: headers ? JSON.stringify(withoutAuthorization(headers)) : isForAnother ? null : undefined,
-    }, place);
+      [`mcp.${pending.serverId}.headers`]: headers ? JSON.stringify(withoutAuthorization(headers)) : undefined,
+    });
     return {
       ok: true,
       serverId: pending.serverId,

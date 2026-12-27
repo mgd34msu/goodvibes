@@ -9,13 +9,10 @@ export type KeyHold =
   /** The password manager `by` keeps it, and was asked for it, but has not answered yet. */
   | { readonly why: 'awaited'; readonly by: string }
   /** That one did not give it. */
-  | { readonly why: 'not-given'; readonly by: string; readonly problem: string }
-  /** It was saved for another server than the one its provider is asked at now. */
-  | { readonly why: 'other-server'; readonly problem: string };
+  | { readonly why: 'not-given'; readonly by: string; readonly problem: string };
 
 export function keyHoldLine(hold: KeyHold): string {
   switch (hold.why) {
-    case 'other-server': return 'for another server';
     case 'refused': return 'refused';
     case 'waiting': return `rate limited until ${new Date(hold.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
     case 'awaited': return `waiting for ${hold.by}`;
@@ -27,8 +24,7 @@ export function keyHoldLine(hold: KeyHold): string {
 export function keyHoldReason(hold: KeyHold): string | undefined {
   switch (hold.why) {
     case 'awaited': return `${hold.by} has not given the key yet. Unlock it if it is locked.`;
-    case 'not-given':
-    case 'other-server': return hold.problem;
+    case 'not-given': return hold.problem;
     default: return undefined;
   }
 }

@@ -39,7 +39,7 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
   const { act, isBusy } = useAct(client, onNotify);
   const isOff = isBusy || !isConnected;
   const typed = { address, name, key };
-  const { endpoint, newKey, hasKey, keyHelp, isChanged } = sendingAsTyped(status, typed);
+  const { endpoint, newKey, isChanged } = sendingAsTyped(status, typed);
 
   const save = (isOn: boolean, said: string): void => {
     void act(async () => {
@@ -76,10 +76,10 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
       <KeyField
         typed={key ?? ''}
         isRemoved={key === null}
-        hasKey={hasKey}
-        isRemovable={status.headerIsFor !== undefined && !key}
+        hasKey={Boolean(status.hasKey)}
+        isRemovable={Boolean(status.hasKey) && !key}
         placeholder="Bearer …"
-        help={keyHelp}
+        help={WORDS.aboutKey}
         onChange={(text, isRemoved) => setKey(isRemoved ? null : text || undefined)}
       />
       <Field label={WORDS.name}>

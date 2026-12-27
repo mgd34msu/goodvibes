@@ -67,10 +67,11 @@ import {
 import type { ActiveSubscriptionFlow, DaemonContext, McpConnectConfig, McpServerConnectionState } from './daemon-context.ts';
 import { savedMcpFolder } from './daemon-migrations.ts';
 import { isInEnvironment } from './keys-in-environment.ts';
-import { placeOf, savedValues, shownKey, shownNames, shownVariables } from './mcp-keys.ts';
+import { shownKey, shownNames, shownVariables } from './mcp-keys.ts';
 import {
   endPendingMcpSignIns,
   findUntrustedMcpSecretRef,
+  parseSaved,
   resolveMcpRecordSecretRefs,
   runWithMcpServerLock,
   sameStringRecord,
@@ -509,9 +510,8 @@ export function registerProviderRpcs(
       };
       const device = askingDevice();
       /** What the user gave a server, as it is saved, or as it runs when it isn't. */
-      const given = (id: string, kind: 'headers' | 'env', place: string, running: Readonly<Record<string, string | undefined>> | undefined): Record<string, string> => {
-        return savedValues(secrets, id, kind, place).values ?? (running ?? {}) as Record<string, string>;
-      };
+      const given = (id: string, kind: 'headers' | 'env', running: Readonly<Record<string, string | undefined>> | undefined): Record<string, string> =>
+        parseSaved(secrets.get(`mcp.${id}.${kind}`)) ?? (running ?? {}) as Record<string, string>;
       /** How a server stands with its sign-in: missing or there, and the one that runs now or has failed. */
       const signInOf = (id: string, state: McpServerConnectionState | undefined) => {
         const needsSignIn = state?.needsSignIn === true;
@@ -584,9 +584,8 @@ export function registerProviderRpcs(
         const command = row ? savedCommand(row.command_json) : entry?.client.config.command;
         const project = row ? row.project : entry?.project;
         const transport = row ? row.transport : entry?.client.config.transport ?? (url ? 'http' : 'stdio');
-        const place = placeOf({ url, command });
-        const key = url ? shownKey(given(id, 'headers', place, entry?.client.config.headers), row?.key_header ?? undefined) : undefined;
-        const env = url ? {} : given(id, 'env', place, entry?.client.config.env);
+        const key = url ? shownKey(given(id, 'headers', entry?.client.config.headers), row?.key_header ?? undefined) : undefined;
+        const env = url ? {} : given(id, 'env', entry?.client.config.env);
         const pages = pagesOf(entry?.client.getDiscoveredToolInfos() ?? []);
         const leftOutTools = entry?.client.getLeftOutTools() ?? [];
         servers.push({
@@ -744,8 +743,8 @@ export function registerProviderRpcs(
       if (connected) return undefined;
       const isAsSaved = saved?.command_json === (spec.command ? JSON.stringify(spec.command) : null)
         && saved.url === (spec.url ?? null)
-        && (!spec.env || sameStringRecord(savedValues(secrets, name, 'env', placeOf(spec)).values, spec.env))
-        && (!spec.headers || sameStringRecord(savedValues(secrets, name, 'headers', placeOf(spec)).values, spec.headers));
+        && (!spec.env || sameStringRecord(parseSaved(secrets.get(`mcp.${name}.env`)), spec.env))
+        && (!spec.headers || sameStringRecord(parseSaved(secrets.get(`mcp.${name}.headers`)), spec.headers));
       if (isAsSaved && daemon.mcpServerStates.get(name)?.isStarting) return undefined;
       return { name, replace: saved?.project === project && saved.cwd === root && saved.expected_digest === null };
     }
@@ -969,9 +968,8 @@ export function registerProviderRpcs(
               ? `The MCP server "${p.id}" has neither an address nor a command. Add it again.`
               : `There is no MCP server "${p.id}".`);
           }
-          const place = placeOf({ url, command });
-          const resolvedHeaders = await resolveMcpRecordSecretRefs(secrets, p.id, savedValues(secrets, p.id, 'headers', place).values ?? liveHeaders, 'header');
-          const resolvedEnv = await resolveMcpRecordSecretRefs(secrets, p.id, savedValues(secrets, p.id, 'env', place).values ?? liveEnv, 'env');
+          const resolvedHeaders = await resolveMcpRecordSecretRefs(secrets, p.id, parseSaved(secrets.get(`mcp.${p.id}.headers`)) ?? liveHeaders, 'header');
+          const resolvedEnv = await resolveMcpRecordSecretRefs(secrets, p.id, parseSaved(secrets.get(`mcp.${p.id}.env`)) ?? liveEnv, 'env');
           const storedSignIn = storedMcpSignIn(secrets, () => mcpOAuthSecretKey(p.id));
           const savedOAuthToken = storedSignIn.load() ?? liveClient?.client.config.oauthToken;
           const requireOsContainment = policy.requiresOsContainment();

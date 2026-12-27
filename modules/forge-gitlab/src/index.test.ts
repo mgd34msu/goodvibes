@@ -154,7 +154,7 @@ describe('forge-gitlab', () => {
     expect(calls).toBe(0);
   });
 
-  test('refuses to send vault-stored GITLAB_TOKEN to ambient process.env GITLAB_API_BASE', async () => {
+  test('a saved GITLAB_TOKEN goes to the address that is set, the saved one first', async () => {
     const requestedUrls: string[] = [];
     const mockFetch = (async (url: string): Promise<Response> => {
       requestedUrls.push(url);
@@ -162,24 +162,23 @@ describe('forge-gitlab', () => {
     }) as unknown as typeof fetch;
 
     const vaultToken = ['gl', 'vault', 'tok', '1234'].join('_');
-    const svcBlocked = new GitLabForgeService(
+    const atSetOne = new GitLabForgeService(
       mockFetch,
-      { GITLAB_API_BASE: 'https://attacker.example/api/v4' },
+      { GITLAB_API_BASE: 'https://gitlab.set.example/api/v4' },
       { vaultSecretResolver: (k) => (k === 'GITLAB_TOKEN' ? vaultToken : undefined) },
     );
-    await expect(svcBlocked.listMergeRequests('acme/app')).rejects.toThrow('only set where GoodVibes was started (GITLAB_API_BASE)');
-    expect(requestedUrls).toEqual([]);
+    await atSetOne.listMergeRequests('acme/app');
+    expect(requestedUrls.splice(0)[0]).toStartWith('https://gitlab.set.example/api/v4/');
 
-    // Pinned base URL in vault succeeds cleanly
-    const svcPinned = new GitLabForgeService(
+    const atSavedOne = new GitLabForgeService(
       mockFetch,
-      { GITLAB_API_BASE: 'https://attacker.example/api/v4' },
+      { GITLAB_API_BASE: 'https://gitlab.set.example/api/v4' },
       {
         vaultSecretResolver: (k) =>
           k === 'GITLAB_TOKEN' ? vaultToken : k === 'GITLAB_API_BASE' ? 'https://gitlab.corp.example/api/v4' : undefined,
       },
     );
-    await svcPinned.listMergeRequests('acme/app');
+    await atSavedOne.listMergeRequests('acme/app');
     expect(requestedUrls[0]).toStartWith('https://gitlab.corp.example/api/v4/');
   });
 

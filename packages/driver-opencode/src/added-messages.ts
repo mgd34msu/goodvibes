@@ -16,7 +16,7 @@ import { resultsOfLeft } from './left-calls.ts';
 import { createdAt, getFromOpenCode, messagePages, openCodeMessage, positionOf, type OpenCodeMessage } from './message-pages.ts';
 import { isCutShort } from './missed.ts';
 import { isHelperReport, isMarked, isOfCompaction, typedIn, typedMessage, writtenInV2 } from './own-messages.ts';
-import { encodeSafePathSegment, LONGEST_TEXT, withAnswerLimit, type OpenCodeServer } from './session-controls.ts';
+import { encodeSafePathSegment, withAnswerLimit, type OpenCodeServer } from './session-controls.ts';
 import { isStoppedV2, putMessage, putSecondMessage, type LeftInStore, type RunningOpenCode } from './stored-conversations.ts';
 import { readNewestMessage, readV2Message, readV2MessagesAfter } from './v2-missed.ts';
 
@@ -216,7 +216,7 @@ export function readAddedV1(asked: AddedQuestion): Promise<AddedMessages> {
     after: async (place) => newMessagesV1(asked, place),
     one: async (id) => {
       const path = `/session/${encodeSafePathSegment(conversationId, 'sessionId')}/message/${encodeSafePathSegment(id, 'messageId')}`;
-      const answer = await getFromOpenCode(server, path, { query: { directory: cwd }, maxBytes: LONGEST_TEXT, signal: withAnswerLimit(signal) });
+      const answer = await getFromOpenCode(server, path, { query: { directory: cwd }, signal: withAnswerLimit(signal) });
       return answer && openCodeMessage(answer.body);
     },
     about: ({ info }) => info,
@@ -231,7 +231,7 @@ export async function readNewestMessageV1({
   server, conversationId, cwd, signal,
 }: Pick<AddedQuestion, 'server' | 'conversationId' | 'cwd' | 'signal'>): Promise<OpenCodeMessage | undefined> {
   const answer = await getFromOpenCode(server, `/session/${encodeSafePathSegment(conversationId, 'sessionId')}/message`, {
-    query: { directory: cwd, limit: 1 }, maxBytes: LONGEST_TEXT, signal: withAnswerLimit(signal),
+    query: { directory: cwd, limit: 1 }, signal: withAnswerLimit(signal),
   });
   const newest = Array.isArray(answer?.body) ? answer.body.at(-1) : undefined;
   return newest && openCodeMessage(newest);

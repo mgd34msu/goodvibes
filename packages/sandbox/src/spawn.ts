@@ -26,7 +26,6 @@ import {
   sshAgentFor,
   stripDynamicLinkerEnv,
 } from './env.ts';
-import { removeTreeSync } from './fs-safety.ts';
 import { endCommand, endLeftGroup } from './ending-commands.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
 import type { ForGit } from './git-box.ts';
@@ -39,6 +38,7 @@ import { startExpendable, watchMemory } from './memory-shortage.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn, type OwnProfile } from './paths.ts';
 import { Progress, STUCK_AFTER_MS } from './progress.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
+import { removeIfPossible } from './rights.ts';
 import { temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
 import { hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
@@ -510,9 +510,7 @@ export async function runContained(
     servers?.end();
     callOffLimit?.();
     if (onAbort) options.signal?.removeEventListener('abort', onAbort);
-    if (madeTmpDir) {
-      try { removeTreeSync(madeTmpDir); } catch { /* ignore cleanup errors */ }
-    }
+    if (madeTmpDir) removeIfPossible(madeTmpDir);
   }
 }
 
@@ -799,9 +797,7 @@ export function spawnContainedProcess(
       exitedContainedProcesses.add(handle);
       hasFinished(mark);
       for (const note of release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
-      if (madeTmpDir) {
-        try { removeTreeSync(madeTmpDir); } catch { /* ignore */ }
-      }
+      if (madeTmpDir) removeIfPossible(madeTmpDir);
     });
 
     handle = {
@@ -842,9 +838,7 @@ export function spawnContainedProcess(
     return handle;
   } catch (err) {
     release?.();
-    if (madeTmpDir) {
-      try { removeTreeSync(madeTmpDir); } catch { /* ignore */ }
-    }
+    if (madeTmpDir) removeIfPossible(madeTmpDir);
     throw err;
   }
 }

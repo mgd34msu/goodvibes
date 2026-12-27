@@ -1,8 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
+import { NdjsonLineBuffer } from '@goodvibes/driver-core';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { isLongNumber, parseJsonExactly } from '@goodvibes/redaction';
+import { JsonInOrder, noRoomText, type TooLargeMessage } from '@goodvibes/sandbox';
 import { toolFailureText } from './exec-format.ts';
 import { getToolJsonSchema, type ToolRegistry } from './index.ts';
 import { mcpFiles } from './tool-files.ts';
@@ -12,11 +14,13 @@ import {
   buildWorkspaceRejectionResponse,
   extractJsonRpcId,
   extractJsonRpcMethod,
-  readBoundedRequestBody,
+  NO_JSON,
+  readRequestMessage,
   resolveHttpMcpWorkspaceForRequest,
   resolveOperatorWorkspaceRoot,
   runHttpMcpWorkspaceBatch,
   withResolvedWorkspaceContext,
+  wrongBody,
   type JsonRpcResponse,
   type McpHttpWorkspaceResolver,
   type McpHttpWorkspaceSessionState,
@@ -49,7 +53,7 @@ import {
   tryDecodeMcpRoutingHeaderValue,
   validateMcpSessionId,
 } from './mcp/protocol.ts';
-import { CALL_TOO_LARGE, MAX_RPC_CALL_BYTES, unrefTimer } from '@goodvibes/contracts';
+import { unrefTimer } from '@goodvibes/contracts';
 
 const MAX_HTTP_MCP_BATCH_SIZE = 64;
 
@@ -101,7 +105,6 @@ export interface OperatorMcpServerOptions {
 
 export interface McpStdioServerOptions extends OperatorMcpServerOptions {
   readonly writeLine: (line: string) => void;
-  readonly maxLineChars?: number | undefined;
 }
 
 interface JsonRpcRequest {
@@ -541,7 +544,7 @@ export class OperatorMcpServer {
       }
       const parsed = parseToolInput(tool.inputSchema, rec.arguments ?? {});
       if (!parsed.success) {
-        return this.fail(id, MCP_ERROR_CODES.INVALID_PARAMS, `Invalid arguments for ${tool.name}: ${parsed.error.message}`);
+        return this.fail(id, MCP_ERROR_CODES.INVALID_PARAMS, `Invalid arguments for ${tool.name}: ${parsed.problem}`);
       }
       const sessionId = ctx?.sessionId ?? this.defaultSessionId;
       if (ctx?.signal?.aborted) {
@@ -666,34 +669,28 @@ export class OperatorMcpServer {
   }
 }
 
+/** What the program on the other end is told of a message that there was no memory for. */
+export const tooLargeAnswer = ({ asks, chars }: TooLargeMessage): string =>
+  JSON.stringify({ jsonrpc: '2.0', id: asks ?? null, error: { code: MCP_ERROR_CODES.INVALID_REQUEST, message: noRoomText(chars) } });
+
 /**
  * Newline-delimited JSON-RPC 2.0 MCP stdio server backed by `OperatorMcpServer`.
  */
 export class McpStdioServer {
   readonly core: OperatorMcpServer;
-  private readonly maxLineChars: number;
+  private readonly messages = new JsonInOrder(parseJsonExactly);
 
   constructor(private readonly options: McpStdioServerOptions) {
     this.core = new OperatorMcpServer(options);
-    this.maxLineChars = options.maxLineChars ?? MAX_RPC_CALL_BYTES;
   }
 
   async handleLine(rawLine: string): Promise<void> {
-    if (rawLine.length > this.maxLineChars) {
-      this.options.writeLine(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          id: null,
-          error: { code: MCP_ERROR_CODES.INVALID_REQUEST, message: CALL_TOO_LARGE },
-        }),
-      );
-      return;
-    }
     const line = rawLine.trim();
     if (!line) return;
     let parsed: unknown;
     try {
-      parsed = parseJsonExactly(line);
+      const read = this.messages.read(line);
+      parsed = read instanceof Promise ? await read : read;
     } catch {
       this.options.writeLine(
         JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }),
@@ -715,11 +712,9 @@ export async function serveOperatorMcp(
   options: McpStdioServerOptions,
 ): Promise<void> {
   const server = new McpStdioServer(options);
-  const maxChars = options.maxLineChars ?? MAX_RPC_CALL_BYTES;
   const reader = input.getReader();
   const decoder = new TextDecoder();
-  let buf = '';
-  let discardUntilNewline = false;
+  const lines = new NdjsonLineBuffer((line) => options.writeLine(tooLargeAnswer(line)));
   const pending = new Set<Promise<void>>();
   let dispatchError: unknown;
   let hasDispatchError = false;
@@ -743,39 +738,9 @@ export async function serveOperatorMcp(
       const { value, done } = await reader.read();
       if (done) break;
       if (!value) continue;
-      buf += decoder.decode(value, { stream: true });
-      while (true) {
-        if (discardUntilNewline) {
-          const nl = buf.indexOf('\n');
-          if (nl === -1) {
-            buf = '';
-            break;
-          }
-          buf = buf.slice(nl + 1);
-          discardUntilNewline = false;
-        }
-        const idx = buf.indexOf('\n');
-        if (idx === -1) {
-          if (buf.length > maxChars) {
-            options.writeLine(
-              JSON.stringify({
-                jsonrpc: '2.0',
-                id: null,
-                error: { code: MCP_ERROR_CODES.INVALID_REQUEST, message: CALL_TOO_LARGE },
-              }),
-            );
-            buf = '';
-            discardUntilNewline = true;
-          }
-          break;
-        }
-        const line = buf.slice(0, idx);
-        buf = buf.slice(idx + 1);
-        dispatch(line);
-      }
+      for (const line of lines.push(decoder.decode(value, { stream: true }))) dispatch(line);
     }
-    buf += decoder.decode();
-    if (!discardUntilNewline && buf.trim()) dispatch(buf);
+    for (const line of [...lines.push(decoder.decode()), ...lines.flush()]) dispatch(line);
     await Promise.allSettled([...pending]);
     if (hasDispatchError) {
       throw dispatchError;
@@ -810,7 +775,6 @@ export interface UniversalHttpMcpOptions extends OperatorMcpServerOptions {
   readonly onStreamClose?: ((req: Request) => void) | undefined;
   /** The program has left, or was not heard of for so long that it has to begin a new session. */
   readonly onSessionEnd?: ((sessionId: string) => void) | undefined;
-  readonly maxBodyBytes?: number | undefined;
   readonly maxBatchSize?: number | undefined;
   readonly maxSessions?: number | undefined;
   readonly maxStreams?: number | undefined;
@@ -946,7 +910,6 @@ export interface UniversalHttpMcpHandler {
  */
 export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions): UniversalHttpMcpHandler {
   const core = new OperatorMcpServer(options);
-  const maxBodyBytes = options.maxBodyBytes ?? MAX_RPC_CALL_BYTES;
   const maxBatchSize = options.maxBatchSize ?? MAX_HTTP_MCP_BATCH_SIZE;
   const maxSessions = options.maxSessions ?? 256;
   const maxStreams = options.maxStreams ?? 256;
@@ -1254,13 +1217,8 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
         return new Response('Unknown session', { status: 404 });
       }
       session.lastActiveAt = nowFn();
-      const bodyResult = await readBoundedRequestBody(req, maxBodyBytes);
-      if (bodyResult.status === 'aborted') return new Response('Client Closed Request', { status: 499 });
-      if (bodyResult.status === 'too-large') return new Response(CALL_TOO_LARGE, { status: 413 });
-      if (bodyResult.status === 'error') {
-        return Response.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Failed to read request body' } }, { status: 400 });
-      }
-      const bodyText = bodyResult.text;
+      const sent = await readRequestMessage(req);
+      if ('refusal' in sent) return sent.refusal;
       if (!(await recheckRequestAuthorization())) {
         return new Response('Unauthorized', { status: 401 });
       }
@@ -1269,12 +1227,8 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
         return new Response('Unknown session', { status: 404 });
       }
       liveSession.lastActiveAt = nowFn();
-      let parsed: unknown;
-      try {
-        parsed = parseJsonExactly(bodyText);
-      } catch {
-        return Response.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, { status: 400 });
-      }
+      const parsed = sent.message;
+      if (parsed === NO_JSON) return wrongBody('Parse error');
       if (Array.isArray(parsed)) {
         if (parsed.length === 0 || parsed.length > maxBatchSize) {
           return Response.json(
@@ -1409,26 +1363,13 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       return unsupportedVersionResponse(versionHeader);
     }
 
-    const bodyResult = await readBoundedRequestBody(req, maxBodyBytes);
-    if (bodyResult.status === 'aborted') {
-      return new Response('Client Closed Request', { status: 499 });
-    }
-    if (bodyResult.status === 'too-large') {
-      return new Response(CALL_TOO_LARGE, { status: 413 });
-    }
-    if (bodyResult.status === 'error') {
-      return Response.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Failed to read request body' } }, { status: 400 });
-    }
-    const bodyText = bodyResult.text;
+    const sent = await readRequestMessage(req);
+    if ('refusal' in sent) return sent.refusal;
     if (!(await recheckRequestAuthorization())) {
       return new Response('Unauthorized', { status: 401 });
     }
-    let parsed: unknown;
-    try {
-      parsed = parseJsonExactly(bodyText);
-    } catch {
-      return Response.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, { status: 400 });
-    }
+    const parsed = sent.message;
+    if (parsed === NO_JSON) return wrongBody('Parse error');
 
     const rawRoutingMethod = req.headers.get('mcp-method');
     const routingMethodHeader = rawRoutingMethod !== null ? rawRoutingMethod.trim() : undefined;

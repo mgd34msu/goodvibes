@@ -18,10 +18,9 @@ import type { ClientRuntimeState } from './state-reducer.ts';
 import { expandWireIds } from './wire-compact.ts';
 
 const WEBSOCKET_CHUNK_CHARS = 64 * 1024;
-const WEBSOCKET_MAX_MESSAGE_CHARS = 64 * 1024 * 1024;
-/** What the service sends in one message or event at most, see the constant of this name in the contracts. */
-export const WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS = 500 * 1024 * 1024;
-const WEBSOCKET_MAX_CHUNKS = Math.ceil(WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS);
+/** See the constant of this name in the contracts. */
+export const WEBSOCKET_MAX_MESSAGE_CHARS = 500 * 1024 * 1024;
+const WEBSOCKET_MAX_CHUNKS = Math.ceil(WEBSOCKET_MAX_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS);
 
 function parseWsChunkFrame(value: unknown): WsChunkFrame | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -222,7 +221,7 @@ const partsOf = (json: string): readonly string[] => (json.length <= WEBSOCKET_C
 
 /** The message that `raw` is, or the one that it completes. A whole one can come between the chunks of others. */
 export function reassembleIncomingWsMessage(pending: PendingMessages, raw: string): unknown {
-  if (raw.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS) return undefined;
+  if (raw.length > WEBSOCKET_MAX_MESSAGE_CHARS) return undefined;
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(raw);
@@ -237,7 +236,7 @@ export function reassembleIncomingWsMessage(pending: PendingMessages, raw: strin
   pending.delete(id);
   if (
     index !== known.chunks
-    || known.chars + data.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS
+    || known.chars + data.length > WEBSOCKET_MAX_MESSAGE_CHARS
     || (!final && data.length === 0)
     || known.chunks >= WEBSOCKET_MAX_CHUNKS + 16
     || pending.size >= MOST_PENDING_MESSAGES

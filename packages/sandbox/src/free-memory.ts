@@ -10,8 +10,8 @@ const STEP_BYTES = 16 * 1024 * 1024;
 /** macOS only counts as free what nothing was ever kept in, though it gives much more when it is asked. */
 export const freeMemory = (): number => (process.platform === 'darwin' ? Math.max(freemem(), totalmem() / 4) : freemem());
 
-/** Whether there is memory for a text that comes in pieces, is put together and then read. */
-export const hasRoomForText = (chars: number): boolean => chars < LONGEST_TEXT && chars * COPIES < freeMemory();
+/** Whether there is memory for a text that comes in pieces, is put together and then read. `freed` was let go of just now, or can be. */
+export const hasRoomForText = (chars: number, freed = 0): boolean => chars < LONGEST_TEXT && chars * COPIES < freeMemory() + freed;
 
 /** The same for something that grows and shrinks. It costs next to nothing, so it can be asked for every piece. */
 export function roomForGrowing(): (chars: number) => boolean {

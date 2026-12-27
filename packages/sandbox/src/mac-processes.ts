@@ -1,9 +1,10 @@
 /** What macOS tells about a process through its library only. `ps` gives 0 as the session of every process, and names a program as it was called. */
+import { lstatSync } from 'node:fs';
 import { dlopen, FFIType } from 'bun:ffi';
 
 /** `PROC_PIDPATHINFO_MAXSIZE`; it takes no larger one. */
 const MAX_PATH_BYTES = 4096;
-const PROC_PPID_ONLY = 6;
+const [PROC_UID_ONLY, PROC_PPID_ONLY] = [4, 6];
 /** `RUSAGE_INFO_V2` and what its struct holds: the time in programs and in the system, and the bytes written to the disk. */
 const RUSAGE = { version: 2, bytes: 160, userTime: 16, systemTime: 24, written: 152 };
 /** Apple's own processors count 24 million ticks a second, those of Intel more. */
@@ -33,11 +34,50 @@ export function programOnMac(pid: number): string | undefined {
   return length > 0 ? new TextDecoder().decode(path.subarray(0, length)) : undefined;
 }
 
+function listOnMac(kind: number, which: number): readonly number[] {
+  for (let room = 1024; ; room *= 4) {
+    const pids = new Int32Array(room);
+    const bytes = (calls ??= load()).proc_listpids(kind, which, pids, pids.byteLength);
+    // It says nothing of those that there was no room for.
+    if (bytes < pids.byteLength) return [...pids.subarray(0, Math.max(0, bytes) / pids.BYTES_PER_ELEMENT)].filter((pid) => pid > 0);
+  }
+}
+
 /** Those a process has started, as long as it runs. */
-export function childrenOnMac(parent: number): readonly number[] {
-  const pids = new Int32Array(1024);
-  const bytes = (calls ??= load()).proc_listpids(PROC_PPID_ONLY, parent, pids, pids.byteLength);
-  return [...pids.subarray(0, Math.max(0, bytes) / pids.BYTES_PER_ELEMENT)].filter((pid) => pid > 0);
+export const childrenOnMac = (parent: number): readonly number[] => listOnMac(PROC_PPID_ONLY, parent);
+
+/** All of this user. */
+export const ownOnMac = (): readonly number[] => listOnMac(PROC_UID_ONLY, process.getuid?.() ?? 0);
+
+/** `struct sockaddr_un`: its length, `AF_UNIX`, and the path, which ends with a zero. */
+const ADDRESS = { bytes: 106, path: 2 };
+const [AF_UNIX, SOCK_STREAM] = [1, 1];
+
+function loadSockets() {
+  return dlopen('/usr/lib/libSystem.B.dylib', {
+    socket: { args: [FFIType.i32, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+    connect: { args: [FFIType.i32, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
+    close: { args: [FFIType.i32], returns: FFIType.i32 },
+  }).symbols;
+}
+
+let sockets: ReturnType<typeof loadSockets> | undefined;
+
+/** Whether a program listens at this socket. Its file can be left from one that has ended. */
+export function listensOnMac(path: string): boolean {
+  const place = new TextEncoder().encode(path);
+  if (place.length >= ADDRESS.bytes - ADDRESS.path || !lstatSync(path, { throwIfNoEntry: false })?.isSocket()) return false;
+  const address = new Uint8Array(ADDRESS.bytes);
+  address.set([ADDRESS.bytes, AF_UNIX]);
+  address.set(place, ADDRESS.path);
+  const { socket, connect, close } = (sockets ??= loadSockets());
+  const fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return false;
+  try {
+    return connect(fd, address, address.length) === 0;
+  } finally {
+    close(fd);
+  }
 }
 
 /** `CTL_KERN`, `KERN_PROC` and `KERN_PROC_PID`, and what `struct kinfo_proc` holds: the number of the process, and a bit for each signal it ignores. */

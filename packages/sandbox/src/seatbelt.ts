@@ -570,6 +570,18 @@ export function buildSeatbeltRules(
   // `(allow file-write* ...)` so nested read-only roots inside writable roots are never writable
   // under Apple SBPL's last-matching-rule-wins semantics.
   const roWriteDenyTargets = new Set<string>(extraRoVariants);
+  // In a folder that the command sees anyway, something closed may lie in one of them. The rest of it has to stay read-only all
+  // the same.
+  const closedToRead = expandSeatbeltTargets(deniedHomeTargets);
+  const isInShownFolder = (path: string): boolean =>
+    [...cwdVariants, ...ownFolderVariants].some((folder) => isPathStrictlyInside(path, folder, true))
+    && !(realHome && isPathAtOrInside(realHome, path, true))
+    && !closedToRead.some((closed) => isPathAtOrInside(path, closed, true));
+  for (const path of extra?.extraRoBinds ?? []) {
+    if (!path.trim() || filterExtraBind(path, true).length > 0) continue;
+    const variants = [resolve(path), realOf(path)].flatMap((one) => macPathVariants(one));
+    if (variants.every(isInShownFolder)) for (const variant of variants) roWriteDenyTargets.add(variant);
+  }
   if (cwdIsReadOnly) {
     for (const cv of cwdVariants) {
       roWriteDenyTargets.add(cv);

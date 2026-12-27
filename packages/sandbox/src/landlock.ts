@@ -549,6 +549,12 @@ export function buildLandlockWrappedCommand(
     if (source === LINUXBREW_FOLDER || (isSafeLandlockExtra(source, false) && !overlapsDenied(at))) roSet.add(source);
   }
   const safeExtraRoPaths: string[] = [];
+  /** In a folder that the command sees anyway, something closed may lie in one of them. The rest of it has to stay read-only all the same. */
+  const partlyClosed: string[] = [];
+  const isInShownFolder = (path: string): boolean =>
+    [realCwd, ...(options.ownFolders ?? [])].some((folder) => isPathStrictlyInside(path, folder))
+    && !(realHome && isPathAtOrInside(realHome, path))
+    && !denied.holds(path);
   for (const rawRo of options.extraRoBinds ?? []) {
     if (!rawRo || !rawRo.trim()) continue;
     const absRo = resolve(rawRo);
@@ -561,6 +567,9 @@ export function buildLandlockWrappedCommand(
       if (existsSync(rawRo)) {
         roSet.add(realRo);
       }
+    } else if ([absRo, realRo].every((path) => isSafeLandlockExtra(path, false, allowV4WorktreeRo) || isInShownFolder(path))) {
+      safeExtraRoPaths.push(realRo);
+      partlyClosed.push(realRo);
     }
   }
   const cwdIsReadOnly =
@@ -660,18 +669,24 @@ export function buildLandlockWrappedCommand(
     }
   };
 
-  // Grant RO access to a folder, or to its non-sensitive children if it contains denied targets.
-  const grantRo = (root: string, isV4Wt: boolean): void => {
+  // Grant RO access to a folder, or to its non-sensitive children if it contains denied targets: then it is added to `inPart`.
+  const grantRo = (root: string, isV4Wt: boolean, inPart?: Set<string>): void => {
     if (!denied.hasOneIn(root) && !browsers.hasOneIn(root)) {
       roSet.add(root);
       return;
     }
+    if (inPart?.has(root)) return;
+    inPart?.add(root);
+    const isClosed = (path: string): boolean => (inPart ? isIn(denied, deniedButHomes, path, isV4Wt) : overlapsDenied(path, isV4Wt));
     for (const { child, childReal } of entriesOf(root)) {
-      if (!overlapsDenied(child, isV4Wt) && (childReal === child || !overlapsDenied(childReal, isV4Wt))) {
-        grantRo(childReal, isV4Wt);
+      if (!isClosed(child) && (childReal === child || !isClosed(childReal))) {
+        grantRo(childReal, isV4Wt, inPart);
       }
     }
   };
+  /** What is read-only only in part. The helper lists these folders for the command. */
+  const readInPart = new Set<string>();
+  for (const path of partlyClosed) grantRo(path, false, readInPart);
   for (const top of options.around ?? []) grantRo(top, isV4GoodVibesWorktreePath(top, realHome));
   if (cwdIsReadOnly) {
     // Never add a read-only cwd to rwSet.
@@ -826,6 +841,7 @@ export function buildLandlockWrappedCommand(
         ...(options.questions?.has(folder) ? [['asks', options.questions.get(folder) ?? ''] as const] : []),
         ...[...names].map(([name, kind]) => [kind, name] as const),
       ]),
+      ...[...readInPart].filter((folder) => !held.has(folder)).map((folder) => ['above', folder] as const),
       ...(options.shared
         ? [
             ['list', options.shared.path] as const,

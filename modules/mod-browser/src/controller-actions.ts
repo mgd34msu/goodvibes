@@ -8,7 +8,9 @@ import {
   pageSummaryBattery,
 } from './batteries.ts';
 import type { BrowserControllerHost, FrameAddress, KnownName, PlacedFrame } from './controller-host.ts';
+import { ANSWER_LIMIT_MS } from './cdp-client.ts';
 import { isCardFrame, readOtherFrames, readPageScript } from './frames.ts';
+import { PageHeldError } from './held-page.ts';
 import { PageBoxOpenError, type PageBox } from './page-box.ts';
 import {
   isPaymentCheckoutAction,
@@ -759,9 +761,25 @@ export async function actRefInternalImpl(
         if (rawPressVal === 'focused') {
           // A key event made by a script is ignored by the browser itself: only a real one sends a form or moves on.
           const event = keyPressEvent(key);
+          /** Which page this is, and how many key presses it has had. Another answer than before says that the key has arrived. */
+          const heard = async (): Promise<string | undefined> => {
+            const { evalRes } = await host.evaluateInIsolatedWorld(
+              cdp,
+              `performance.eventCounts ? performance.timeOrigin + ':' + performance.eventCounts.get('keydown') : undefined`,
+              { ...frame, isHeard: true },
+            );
+            const count = (evalRes['result'] as { value?: unknown } | undefined)?.value;
+            return typeof count === 'string' ? count : undefined;
+          };
           try {
-            await cdp.send('Input.dispatchKeyEvent', { type: 'text' in event ? 'keyDown' : 'rawKeyDown', ...event });
-            await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });
+            const before = await heard();
+            // A page that is held still for a moment, as while another one opens a window, drops the key without a word.
+            for (const from = Date.now(); ;) {
+              await cdp.send('Input.dispatchKeyEvent', { type: 'text' in event ? 'keyDown' : 'rawKeyDown', ...event });
+              await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });
+              if (before === undefined || await heard().catch(() => undefined) !== before) break;
+              if (Date.now() - from >= ANSWER_LIMIT_MS) throw new PageHeldError();
+            }
           } catch (err) {
             if (!(err instanceof PageBoxOpenError)) throw err; // The key has opened a box: it was pressed.
           }

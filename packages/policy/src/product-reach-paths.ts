@@ -649,7 +649,7 @@ export function decodeStrictBase64Command(raw: unknown): string | null {
   if (
     compact.length === 0
     || compact.length % 4 !== 0
-    || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(compact)
+    || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)
   ) {
     return null;
   }

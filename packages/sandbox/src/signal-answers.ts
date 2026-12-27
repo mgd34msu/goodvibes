@@ -13,7 +13,7 @@
  * stands for. A process number can't: the kernel has it already.
  *
  * Perl reads this part only when it is asked, as it would hold up the start of every command. It has `$session`, `$scope`,
- * `$first` (the process above this one), `$asker` and `socket_of`.
+ * `$first` (the process above this one), `$asker` and `same_open`.
  */
 const PERL_SIGNALS = String.raw`
 my $of_session = defined $session ? 1 << 28 | hex $session : 0;
@@ -49,7 +49,7 @@ sub answer_signal {
   my $about = memory($given[2], $how == 15 ? 8 : 4) // return 14;
   my ($kind, $who) = $how == 15 ? unpack 'l2', $about : (1, unpack 'l', $about);
   return 1 if $who && !may_get($kind == 2 ? -$who : $who);
-  my $socket = socket_of($given[0] & 0xffffffff);
+  my $socket = same_open($given[0]);
   return 9 if $socket < 0;
   return syscall($n{$how == 15 ? 'fcntl' : 'ioctl'}, $socket, $how, $about) == 0 ? 0 : $! + 0;
 }
@@ -251,7 +251,7 @@ const answerSignal = (number, isOlder, given) => {
   if (!about) return 14;
   const who = second === 15 && about.readInt32LE(0) === 2 ? -about.readInt32LE(4) : about.readInt32LE(about.length - 4);
   if (who && !mayGet(who)) return 1;
-  const socket = socketOf(to);
+  const socket = sameOpen(to);
   if (socket < 0) return 9;
   return does(second === 15 ? "fcntl" : "ioctl", socket, second, about) ? 0 : error;
 };

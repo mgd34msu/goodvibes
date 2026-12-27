@@ -102,9 +102,15 @@ interface Calls {
   /** What the kernel calls this kind of processor in a filter. */
   readonly arch: number;
   readonly numbers: Readonly<Record<string, number>>;
-  /** What programs for the 32-bit kind of the same processor use to connect a socket, and for signals. */
-  readonly older: { readonly connect: number; readonly socket: number; readonly socketcall?: number; readonly signals: Readonly<Record<string, number>> };
+  /** What programs for the 32-bit kind of the same processor use to connect a socket, for signals, and to change who may use a file. */
+  readonly older: { readonly connect: number; readonly socket: number; readonly socketcall?: number; readonly signals: Readonly<Record<string, number>>; readonly access: Readonly<Record<string, number>> };
 }
+
+/** The same on both kinds of processor. */
+const OLDER_ACCESS: Readonly<Record<string, number>> = {
+  chmod: 15, lchown: 16, fchmod: 94, fchown: 95, chown: 182, lchown32: 198, fchown32: 207, chown32: 212, setxattr: 226, lsetxattr: 227, fsetxattr: 228,
+  removexattr: 235, lremovexattr: 236, fremovexattr: 237, fchmodat2: 452, setxattrat: 463, removexattrat: 466,
+};
 
 /** The numbers of the system calls that the helper makes, and of the ones it is asked about. */
 const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
@@ -113,11 +119,12 @@ const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
     older: {
       connect: 362, socket: 359, socketcall: 102,
       signals: { kill: 37, ioctl: 54, fcntl: 55, rt_sigqueueinfo: 178, fcntl64: 221, tkill: 238, tgkill: 270, rt_tgsigqueueinfo: 335, prlimit64: 340 },
+      access: { ...OLDER_ACCESS, fchownat: 298, fchmodat: 306 },
     },
     numbers: {
       read: 0, write: 1, open: 2, close: 3, rt_sigaction: 13, rt_sigprocmask: 14, ioctl: 16, socket: 41, connect: 42, sendmsg: 46, recvmsg: 47, bind: 49, getsockname: 51, socketpair: 53, getsockopt: 55, execve: 59, wait4: 61,
-      kill: 62, fcntl: 72, flock: 73, truncate: 76, ftruncate: 77, chdir: 80, rename: 82, mkdir: 83, rmdir: 84, creat: 85, link: 86, unlink: 87, symlink: 88, chmod: 90, fchmod: 91, fchown: 93, umask: 95, setpgid: 109, getppid: 110, getpgid: 121,
-      capset: 126, rt_sigqueueinfo: 129, mknod: 133, prctl: 157, mount: 165, umount2: 166, llistxattr: 195, tkill: 200, getdents64: 217, clock_gettime: 228, exit_group: 231, tgkill: 234, inotify_add_watch: 254, openat: 257, mkdirat: 258, mknodat: 259, newfstatat: 262, unlinkat: 263,
+      kill: 62, fcntl: 72, flock: 73, truncate: 76, ftruncate: 77, chdir: 80, rename: 82, mkdir: 83, rmdir: 84, creat: 85, link: 86, unlink: 87, symlink: 88, chmod: 90, fchmod: 91, chown: 92, fchown: 93, lchown: 94, umask: 95, setpgid: 109, getppid: 110, getpgid: 121,
+      capset: 126, rt_sigqueueinfo: 129, mknod: 133, prctl: 157, mount: 165, umount2: 166, setxattr: 188, lsetxattr: 189, fsetxattr: 190, llistxattr: 195, removexattr: 197, lremovexattr: 198, fremovexattr: 199, tkill: 200, getdents64: 217, clock_gettime: 228, exit_group: 231, tgkill: 234, inotify_add_watch: 254, openat: 257, mkdirat: 258, mknodat: 259, fchownat: 260, newfstatat: 262, unlinkat: 263,
       renameat: 264, linkat: 265, symlinkat: 266, readlinkat: 267, fchmodat: 268, faccessat: 269, ppoll: 271, unshare: 272, utimensat: 280, signalfd4: 289, dup3: 292, pipe2: 293,
       inotify_init1: 294, rt_tgsigqueueinfo: 297, prlimit64: 302, setns: 308, process_vm_readv: 310, renameat2: 316, seccomp: 317, memfd_create: 319, execveat: 322, copy_file_range: 326, statx: 332,
     },
@@ -127,10 +134,11 @@ const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
     older: {
       connect: 283, socket: 281,
       signals: { kill: 37, ioctl: 54, fcntl: 55, rt_sigqueueinfo: 178, fcntl64: 221, tkill: 238, tgkill: 268, rt_tgsigqueueinfo: 363, prlimit64: 369 },
+      access: { ...OLDER_ACCESS, fchownat: 325, fchmodat: 333 },
     },
     numbers: {
-      llistxattr: 12, dup3: 24, fcntl: 25, inotify_init1: 26, inotify_add_watch: 27, ioctl: 29, flock: 32, mknodat: 33, mkdirat: 34, unlinkat: 35, symlinkat: 36, linkat: 37, renameat: 38, umount2: 39, mount: 40,
-      truncate: 45, ftruncate: 46, faccessat: 48, chdir: 49, fchmod: 52, fchmodat: 53, fchown: 55, openat: 56, close: 57, pipe2: 59, getdents64: 61, read: 63, write: 64, ppoll: 73, signalfd4: 74, readlinkat: 78, newfstatat: 79, utimensat: 88,
+      setxattr: 5, lsetxattr: 6, fsetxattr: 7, llistxattr: 12, removexattr: 14, lremovexattr: 15, fremovexattr: 16, dup3: 24, fcntl: 25, inotify_init1: 26, inotify_add_watch: 27, ioctl: 29, flock: 32, mknodat: 33, mkdirat: 34, unlinkat: 35, symlinkat: 36, linkat: 37, renameat: 38, umount2: 39, mount: 40,
+      truncate: 45, ftruncate: 46, faccessat: 48, chdir: 49, fchmod: 52, fchmodat: 53, fchownat: 54, fchown: 55, openat: 56, close: 57, pipe2: 59, getdents64: 61, read: 63, write: 64, ppoll: 73, signalfd4: 74, readlinkat: 78, newfstatat: 79, utimensat: 88,
       capset: 91, exit_group: 94, unshare: 97, clock_gettime: 113, kill: 129, tkill: 130, tgkill: 131, rt_sigaction: 134, rt_sigprocmask: 135, rt_sigqueueinfo: 138, setpgid: 154, getpgid: 155, umask: 166, prctl: 167, getppid: 173, socket: 198, socketpair: 199, bind: 200,
       connect: 203, getsockname: 204, getsockopt: 209, sendmsg: 211, recvmsg: 212, execve: 221, rt_tgsigqueueinfo: 240, wait4: 260, prlimit64: 261, setns: 268, process_vm_readv: 270, renameat2: 276, seccomp: 277, memfd_create: 279, execveat: 281, copy_file_range: 285, statx: 291,
     },
@@ -138,8 +146,8 @@ const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
 };
 /** The same on every kind of processor. */
 const NEW_CALLS: Readonly<Record<string, number>> = {
-  pidfd_send_signal: 424, open_tree: 428, move_mount: 429, pidfd_open: 434, close_range: 436, openat2: 437, pidfd_getfd: 438, mount_setattr: 442, landlock_create_ruleset: 444, landlock_add_rule: 445,
-  landlock_restrict_self: 446, fchmodat2: 452,
+  pidfd_send_signal: 424, io_uring_register: 427, open_tree: 428, move_mount: 429, pidfd_open: 434, close_range: 436, openat2: 437, pidfd_getfd: 438, mount_setattr: 442, landlock_create_ruleset: 444, landlock_add_rule: 445,
+  landlock_restrict_self: 446, fchmodat2: 452, setxattrat: 463, removexattrat: 466,
 };
 
 const numbersOf = (calls: Calls, more: Readonly<Record<string, number>> = {}): string =>
@@ -150,6 +158,11 @@ const LINK = ['link', 'linkat'];
 /** For a folder that is read-only for the command. Of the calls that open a file, only the ones that may make it. */
 const MAKE = ['mkdir', 'mkdirat', 'creat', 'openat2'];
 const CHANGE_MODE = ['chmod', 'fchmodat', 'fchmodat2'];
+/** Whatever changes who may use a file, for which Landlock has no rights: see `access-answers.ts`. */
+const CHANGE_ACCESS = [
+  ...CHANGE_MODE, 'fchmod', 'fchown', 'fchownat', 'chown', 'lchown',
+  'fsetxattr', 'setxattr', 'lsetxattr', 'setxattrat', 'fremovexattr', 'removexattr', 'lremovexattr', 'removexattrat',
+];
 const OPEN: Readonly<Record<string, number>> = { open: 1, openat: 2 };
 /** Opens a path only to refer to it. */
 const O_PATH = 0o10000000;
@@ -213,10 +226,13 @@ function signalSteps(signals: Signals, numbers: Readonly<Record<string, number>>
 
 /**
  * A filter that sends these calls to the helper that answers them, and each opening of a file with one of these flags, or
- * every one. Every other call goes on without a detour.
+ * every one. With `CHANGE_ACCESS` among them, that also goes for programs that use other numbers. Every other call goes on
+ * without a detour.
  */
 function filterFor({ arch, numbers, older }: Calls, names: readonly string[], openFlags: number | 'all', sockets: Sockets = 'free', signals: Signals = 'free'): string {
   const all: Readonly<Record<string, number>> = { ...numbers, ...NEW_CALLS };
+  const ask = (some: readonly number[]): number[][] => some.flatMap((number) => [[IF_EQUAL, 0, 1, number], [RETURN, 0, 0, ASK]]);
+  const access = CHANGE_ACCESS.every((name) => names.includes(name)) ? CHANGE_ACCESS.flatMap((name) => all[name] ?? []) : [];
   const noRing = [[IF_EQUAL, 0, 1, IO_URING_SETUP], [RETURN, 0, 0, MISSING]];
   const noLocal = (number: number): number[][] => [[IF_EQUAL, 0, 3, number], [LOAD, 0, 0, 16], [IF_EQUAL, 0, 1, AF_UNIX], [RETURN, 0, 0, REFUSE], [LOAD, 0, 0, 0]];
   const ofOlder = [
@@ -228,16 +244,14 @@ function filterFor({ arch, numbers, older }: Calls, names: readonly string[], op
       ...(older.socketcall === undefined ? [] : [[IF_EQUAL, 0, 4, older.socketcall], [LOAD, 0, 0, 16], [IF_EQUAL, 0, 1, 3], [RETURN, 0, 0, sockets === 'none' ? REFUSE : ASK], [LOAD, 0, 0, 0]]),
     ]),
     ...signalSteps(signals, { ...older.signals, ...NEW_CALLS }),
+    ...ask(access.length > 0 ? Object.values(older.access) : []),
   ];
   const steps: number[][] = [[LOAD, 0, 0, 4], [IF_EQUAL, ofOlder.length + 1, 0, arch], ...ofOlder, [RETURN, 0, 0, ALLOW], [LOAD, 0, 0, 0]];
   if (sockets !== 'free') steps.push([IF_AT_LEAST, 0, 1, X32], [RETURN, 0, 0, MISSING], ...noRing);
   else if (signals !== 'free') steps.push([IF_EQUAL, 0, 1, X32 + (all['prlimit64'] ?? 0)], [RETURN, 0, 0, MISSING]);
+  if (sockets === 'free') steps.push(...ask(access.map((number) => X32 + number)));
   if (sockets === 'none') steps.push(...noLocal(all['socket'] ?? -1));
-  steps.push(...signalSteps(signals, all));
-  for (const name of names) {
-    const number = all[name];
-    if (number !== undefined) steps.push([IF_EQUAL, 0, 1, number], [RETURN, 0, 0, ASK]);
-  }
+  steps.push(...signalSteps(signals, all), ...ask(names.flatMap((name) => all[name] ?? [])));
   for (const [name, flags] of openFlags ? Object.entries(OPEN) : []) {
     const number = all[name];
     if (number === undefined) continue;
@@ -268,14 +282,14 @@ export function callsForLandlock(abiVersion: number): Readonly<Record<'numbers' 
   const isFree = abiVersion >= LANDLOCK_HAS_SOCKETS;
   const sockets = isFree ? 'free' : 'asked';
   const signals = abiVersion >= LANDLOCK_HAS_SCOPES ? 'scoped' : 'asked';
-  const older = Object.fromEntries(Object.entries({ ...calls.older.signals, connect: calls.older.connect, pidfd_send_signal: NEW_CALLS['pidfd_send_signal'] ?? 0 }).map(([name, number]) => [`old_${name}`, number]));
-  const names = [...LEAVE_OR_MOVE, ...MAKE, ...LINK, 'symlink', 'symlinkat', 'mknod', 'mknodat', 'truncate', ...CHANGE_MODE, 'execve', 'execveat', 'bind', 'connect'];
+  const older = Object.fromEntries(Object.entries({ ...calls.older.signals, ...calls.older.access, connect: calls.older.connect, pidfd_send_signal: NEW_CALLS['pidfd_send_signal'] ?? 0 }).map(([name, number]) => [`old_${name}`, number]));
+  const names = [...LEAVE_OR_MOVE, ...MAKE, ...LINK, 'symlink', 'symlinkat', 'mknod', 'mknodat', 'truncate', ...CHANGE_ACCESS, 'execve', 'execveat', 'bind', 'connect'];
   const changing = constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR | constants.O_DIRECTORY;
   return {
     numbers: numbersOf(calls, older),
     filter: filterFor(calls, names, 'all', sockets, signals),
     reading: filterFor(calls, names, changing, sockets, signals),
-    sockets: filterFor(calls, ['bind', 'connect'], 0, sockets, signals),
+    sockets: filterFor(calls, [...CHANGE_ACCESS, 'bind', 'connect'], 0, sockets, signals),
     unanswered: filterFor(calls, [], 0, isFree ? 'free' : 'none', 'none'),
     signals: filterFor(calls, [], 0, 'free', signals),
     withoutLocal: isFree ? '' : filterFor(calls, [], 0, 'none'),

@@ -813,7 +813,7 @@ export function buildLandlockWrappedCommand(
           ]
         : []),
     ];
-    return landlockArgs(options.helper, list, [...(options.before ?? []), ...effectiveArgv]);
+    return landlockArgs(options.helper, list, [...(options.before ?? []), ...effectiveArgv], options.noOtherPrograms);
   }
   configs.push(config());
   options.gitCommand?.setRights?.({ held, writable: rwSet });

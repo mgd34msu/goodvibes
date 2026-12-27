@@ -1316,15 +1316,13 @@ export function registerProviderRpcs(
     riskClass: 'network',
     description: 'Query live /models endpoint for a provider and return available model IDs',
     inputSchema: z.object({ providerId: z.string().min(1) }),
-    handler: async (p) => {
+    handler: async (p, call) => {
+      const stop = call?.signal;
       const spec = BUILTIN_PROVIDERS.find((b) => b.id === p.providerId);
-      if (spec?.apiKeyEnv) {
-        await secrets.resolveRefAsync(spec.apiKeyEnv).catch(() => undefined);
+      for (const key of [spec?.apiKeyEnv, spec?.altApiKeyEnv]) {
+        if (key) await orAborted(secrets.resolveRefAsync(key).catch(() => undefined), stop);
       }
-      if (spec?.altApiKeyEnv) {
-        await secrets.resolveRefAsync(spec.altApiKeyEnv).catch(() => undefined);
-      }
-      const discovered = nativeDriver ? await nativeDriver.discoverProviderModels(p.providerId) : [];
+      const discovered = nativeDriver ? await nativeDriver.discoverProviderModels(p.providerId, stop) : [];
       if (discovered.length > 0 || spec) {
         return {
           providerId: p.providerId,
@@ -1332,7 +1330,7 @@ export function registerProviderRpcs(
         };
       }
       // Include declared models for plugin-registered providers instead of returning `[]`
-      await pluginHost.whenLoaded(['register.provider']);
+      await orAborted(pluginHost.whenLoaded(['register.provider']), stop);
       const pluginProv = pluginHost.listProviders().find(
         (prov) => prov.name.toLowerCase() === p.providerId.trim().toLowerCase(),
       );
@@ -1396,7 +1394,7 @@ export function registerProviderRpcs(
       providerId: z.string().min(1).optional(),
       includeModelsDev: z.boolean().optional(),
     }).optional(),
-    handler: async (p) => {
+    handler: async (p, call) => {
       if (!nativeDriver) {
         return {
           models: [],
@@ -1414,7 +1412,7 @@ export function registerProviderRpcs(
         ...(p?.force !== undefined ? { force: p.force } : {}),
         ...(p?.providerId ? { providerId: p.providerId } : {}),
         ...(p?.includeModelsDev !== undefined ? { includeModelsDev: p.includeModelsDev } : {}),
-      });
+      }, call?.signal);
       return withPluginsModels(withProgramsModels(refreshed, p?.providerId), p?.providerId);
     },
   });

@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, rmSync, statSync, watch } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   acpSelection,
   DriverIdSchema,
@@ -217,6 +218,7 @@ import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
 import { IS_STARTING, KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { isDaemonSupervised, resolveGoodVibesV4Home } from './supervised.ts';
+import { TellingMap } from './telling-map.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { clearUnfinishedWrites, noteWrittenFolders } from './unfinished-writes.ts';
 import { forgetDrafts } from './unsent-drafts.ts';
@@ -871,9 +873,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     cleanupRefs.codeIndexStores = codeIndexStores;
     const codeIndexSchedulers = new Map<string, CodeIndexReindexScheduler>();
     cleanupRefs.codeIndexSchedulers = codeIndexSchedulers;
-    const mcpClients = new Map<string, McpClientEntry>();
+    const mcpServersChanged = (): void => registry.listChanged('mcpServers');
+    const mcpClients = new TellingMap<string, McpClientEntry>(mcpServersChanged);
     cleanupRefs.mcpClients = mcpClients;
-    const mcpServerStates = new Map<string, McpServerConnectionState>();
+    const mcpServerStates = new TellingMap<string, McpServerConnectionState>(mcpServersChanged, isDeepStrictEqual);
     const mcpServerLocks = new Map<string, Promise<void>>();
     const mcpPinStore = new McpToolPinStore(join(dataDir, 'mcp-tool-pins.json'));
 
@@ -1102,7 +1105,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       readonly driverId?: string | undefined;
       readonly model?: string | undefined;
       readonly source?: string | undefined;
-    }): Promise<(sessionId: string) => void> => {
+    }, stop?: AbortSignal): Promise<(sessionId: string) => void> => {
+      const signal = stop ? AbortSignal.any([daemonShutdownAbort.signal, stop]) : daemonShutdownAbort.signal;
       let warnings: readonly string[] = [];
       const effectiveCwd = input.cwd ?? sink.listProjects().find((pr) => pr.id === input.projectId)?.path;
       const target = input.driverId ?? input.source ?? 'session';
@@ -1118,8 +1122,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
             ...(input.source !== undefined ? { source: input.source } : {}),
           },
           eventPath: 'pre:session:create',
-          signal: daemonShutdownAbort.signal,
+          signal,
         });
+        stop?.throwIfAborted();
         if (!preSessionRes.allowed) throw refusedByHook(preSessionRes);
         ({ warnings } = preSessionRes);
       }
@@ -1131,7 +1136,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         ...(input.driverId !== undefined ? { driverId: input.driverId } : {}),
         ...(input.model !== undefined ? { model: input.model } : {}),
         ...(input.source !== undefined ? { source: input.source } : {}),
-      }, daemonShutdownAbort.signal);
+      }, signal);
+      stop?.throwIfAborted();
       if (!pluginPreSession.allowed) throw refusedByPlugin(pluginPreSession);
       return (sessionId) => {
         for (const [i, text] of warnings.entries()) engine.addRuleNote(sessionId, { id: `pre-session_${i}`, text });
@@ -1735,6 +1741,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       pendingMcpOAuthFlows,
       mcpClients,
       mcpServerStates,
+      mcpServersChanged,
       mcpServerLocks,
       mcpPinStore,
       phoneCommandStore,

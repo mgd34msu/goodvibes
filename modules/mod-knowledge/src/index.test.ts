@@ -37,7 +37,7 @@ describe('mod-knowledge', () => {
     }
   });
 
-  test('a note never loses its text to another note', () => {
+  test('a note never loses its text to another note', async () => {
     const db = new Database(':memory:');
     try {
       const store = new KnowledgeGraphStore(db);
@@ -52,7 +52,7 @@ describe('mod-knowledge', () => {
       const long = (letter: string) => `${letter.repeat(39_000)} end of ${letter}`;
       const trips = ['a', 'b', 'c'].map((slug) =>
         store.upsertNode({ space: 'trips', slug, title: 'Trip', body: slug === 'c' ? 'short' : long(slug) }).id);
-      expect(store.consolidate('trips')).toEqual({ merged: 2 });
+      expect(await store.consolidate('trips')).toEqual({ merged: 2 });
       const [body, ...others] = trips.flatMap((id) => store.getNode(id)?.node.body ?? []);
       expect(others).toEqual([]);
       for (const text of [long('a'), long('b'), 'short']) expect(body).toContain(text);
@@ -60,7 +60,7 @@ describe('mod-knowledge', () => {
       // Where each note is from is kept too, also when both say the same
       const combined = ['a', 'b'].map((slug) =>
         store.upsertNode({ space: 'same', slug, title: 'Trip', body: 'the plan', sourceUri: `https://example.com/${slug}` }));
-      expect(store.consolidate('same')).toEqual({ merged: 1 });
+      expect(await store.consolidate('same')).toEqual({ merged: 1 });
       const left = combined.map((note) => store.getNode(note.id)?.node).find((note) => note !== undefined)!;
       for (const { sourceUri } of combined) expect(`${left.sourceUri} ${left.body}`).toContain(sourceUri!);
     } finally {

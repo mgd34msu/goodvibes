@@ -115,7 +115,7 @@ export function handleWorkspaceModalKey(
     if (wm.kind === 'mcp' && wm.mode === 'form') {
       bumpMcpFormGen(wm);
       wm.mode = 'browse';
-      wm.editingId = undefined;
+      wm.editing = undefined;
       actions.renderNow();
       return;
     }

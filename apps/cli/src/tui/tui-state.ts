@@ -102,7 +102,7 @@ import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts
 import { KeybindingsManager } from './keybindings.ts';
 import { forgetKept, forgetKeptOfService, keptOfChats, openKeptChats, type KeptChats } from './kept-chats.ts';
 import type { EnteredMessage, UnsentText } from './live-draft.ts';
-import type { McpForm } from './mcp-form.ts';
+import type { EditedMcpServer, McpForm } from './mcp-form.ts';
 import { keyOfAction } from './modal-key-contexts.ts';
 import { JUST_SHOWN_MS, OnePress, RowsOnScreen } from './one-press.ts';
 import type {
@@ -242,7 +242,8 @@ export type ActiveWorkspaceModal =
       query: string;
       selectedIndex: number;
       confirmRemoveId?: string | undefined;
-      editingId?: string | undefined;
+      /** The server in the form; none while a new one is filled in. */
+      editing?: EditedMcpServer | undefined;
       /** The place of the field in `mcpFormFields`. */
       formField: number;
       form: McpForm;

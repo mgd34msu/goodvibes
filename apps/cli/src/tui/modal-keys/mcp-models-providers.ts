@@ -54,7 +54,9 @@ import {
   type ModalNav,
   listStep,
   projectFolder,
+  mcpServerNamed,
   readMcpServers,
+  showInMcpForm,
   showMcpServers,
   mcpFormGenMap,
   mcpConfirmRemoveExpiresMap,
@@ -76,8 +78,8 @@ type McpScreen = Extract<ActiveWorkspaceModal, { kind: 'mcp' }>;
 function editMcpServer(actions: TuiSessionActions, wm: McpScreen, server: McpWorkspaceServerEntry): void {
   bumpMcpFormGen(wm);
   wm.mode = 'form';
-  wm.editingId = server.id;
   wm.form = mcpFormOf(server);
+  wm.editing = { id: server.id, saved: wm.form };
   wm.formField = server.needsKey ? mcpFormFields(wm.form).indexOf('key') : 0;
   wm.statusNotice = hiddenPartLine(server.target, server.transport === 'stdio');
   actions.renderNow();
@@ -200,7 +202,7 @@ export function handleMcpModalKey(
       actions.renderNow();
     } else if ((ev.char === ' ' || ev.name === 'left' || ev.name === 'right') && (field === 'scope' || field === 'transport')) {
       if (field === 'scope') {
-        const saved = wm.servers.find((srv) => srv.id === wm.editingId)?.otherProject;
+        const saved = wm.editing?.saved.otherProject;
         const choices = [
           ...(saved ? [{ scope: 'project' as const, otherProject: saved }] : []),
           { scope: 'project' as const, otherProject: undefined },
@@ -225,9 +227,10 @@ export function handleMcpModalKey(
       const id = wm.form.name.trim();
       const target = wm.form.target.trim();
       const { scope, otherProject, transport } = wm.form;
-      const editingId = wm.editingId;
       if (id && target) {
-        const before = editingId ? wm.servers.find((srv) => srv.id === editingId) : undefined;
+        // One that was removed elsewhere meanwhile is added again
+        const before = wm.editing && mcpServerNamed(wm, wm.editing.id);
+        const editingId = before?.id;
         const isProgram = transport === 'stdio';
         const targetChanged = !before || before.target !== target || (before.transport === 'stdio') !== isProgram;
         const projectChanged = scope !== before?.scope || otherProject !== before.otherProject;
@@ -239,7 +242,7 @@ export function handleMcpModalKey(
         const { access } = wanted;
         if (before && id === before.id && !projectChanged && transport === before.transport && !targetChanged && Object.keys(access).length === 0) {
           wm.mode = 'browse';
-          wm.editingId = undefined;
+          wm.editing = undefined;
           wm.statusNotice = `Nothing changed for "${id}"`;
           // It may take what it has by now.
           if (before.needsKey) reconnectMcp(tui, actions, wm, id);
@@ -256,12 +259,13 @@ export function handleMcpModalKey(
         setModalInFlight(wm, 'mcp:save', true);
         wm.statusNotice = editingId ? `Saving "${id}"…` : `Connecting to "${id}"…`;
         // Only what is new or changed: the daemon leaves the rest of a saved server as it is.
+        const project = scope === 'global' ? '' : otherProject ?? projectFolder(tui);
         const rpcPayload = {
           id,
           ...(before?.transport === transport ? {} : { transport }),
           ...(!targetChanged ? {} : isProgram ? { command: splitCommandLine(target) } : { url: target }),
-          ...(projectChanged ? { project: scope === 'global' ? '' : projectFolder(tui) } : {}),
-          ...(!before && isProgram && scope === 'project' ? { cwd: projectFolder(tui) } : {}),
+          ...(projectChanged ? { project } : {}),
+          ...(!before && isProgram && project ? { cwd: project } : {}),
           ...access,
         };
         // The old connection is kept until the new one works; one that doesn't run is saved and started.
@@ -305,7 +309,7 @@ export function handleMcpModalKey(
               wm.selectedIndex = at === -1 ? Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1)) : at;
               if ((mcpFormGenMap.get(wm) ?? 0) === submitGen) {
                 wm.mode = 'browse';
-                wm.editingId = undefined;
+                wm.editing = undefined;
               }
             }
             tellOutcome(tui, actions, wm, doneNotice, msg);
@@ -316,6 +320,9 @@ export function handleMcpModalKey(
           })
           .finally(() => {
             setModalInFlight(wm, 'mcp:save', false);
+            if (tui.activeWorkspaceModal !== wm) return;
+            showInMcpForm(wm);
+            actions.renderNow();
           });
       } else {
         tellOutcome(tui, actions, wm, failedNotice, 'It needs a name and a command or an address');
@@ -399,7 +406,7 @@ export function handleMcpModalKey(
     }
     bumpMcpFormGen(wm);
     wm.mode = 'form';
-    wm.editingId = undefined;
+    wm.editing = undefined;
     wm.form = NEW_MCP_FORM;
     wm.formField = 0;
     actions.renderNow();

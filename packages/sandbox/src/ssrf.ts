@@ -263,35 +263,66 @@ export function isRestrictedHost(rawHost: string): boolean {
   return false;
 }
 
+/** An address that GoodVibes does not connect to. The message is for the person and the agent, and says why. */
+export class BlockedAddressError extends Error {}
+
+const withoutBrackets = (host: string): string => host.replace(/^\[|\]$/g, '');
+
+/** Clouds hand out passwords and keys at this address, so GoodVibes never connects to it, whoever entered it. */
+export class CloudAddressError extends BlockedAddressError {
+  /** `leadsTo` is where the name `host` leads, and `label` says which address it is, as for `assertSafeServiceBaseUrl`. */
+  constructor(host: string, leadsTo?: string, label?: string) {
+    const never = leadsTo === undefined ? `GoodVibes never connects to ${withoutBrackets(host)}` : `${host} leads to ${leadsTo}. GoodVibes never connects there`;
+    super(`${never}, because clouds keep passwords and keys for their computers at addresses like this one.${label ? ` Check ${label}.` : ''}`);
+  }
+}
+
+/** What a host that `isRestrictedHost` finds is, within a sentence. */
+function whatItIs(address: string): string {
+  const host = normalizeHostForSsrf(address);
+  const parts = host.includes(':') ? parseIpv6Hextets(host) : null;
+  const isMappedIpv4 = parts !== null && parts[5] === 0xffff && parts.slice(0, 5).every((part) => part === 0);
+  const [a = -1, b = -1] = (isMappedIpv4 ? [parts[6]! >> 8, parts[6]! & 0xff] : parseIpv4AnyForm(host)) ?? [];
+  if (host === 'localhost' || host.endsWith('.localhost') || host === '::1' || a === 127) return 'this computer';
+  const isPrivate = host.endsWith('.local') || host.endsWith('.internal')
+    || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127)
+    || (parts !== null && ((parts[0]! & 0xfe00) === 0xfc00 || (parts[0]! & 0xff80) === 0xfe80));
+  return isPrivate ? 'in a private network' : 'not an address on the internet';
+}
+
+/** For what goes only to the internet, when `isRestrictedHost` finds the host, or where its name leads. */
+export function onlyToTheInternet(host: string, leadsTo?: string): BlockedAddressError {
+  if (isCloudMetadataHost(leadsTo ?? host)) return new CloudAddressError(host, leadsTo);
+  const what = leadsTo === undefined ? `${withoutBrackets(host)} is` : `${host} leads to ${leadsTo}, which is`;
+  return new BlockedAddressError(`${what} ${whatItIs(leadsTo ?? host)}. Only addresses on the internet can be used here.`);
+}
+
 export function assertSafePublicHttpUrl(raw: string): URL {
   const parsed = new URL(raw.trim());
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`Unsupported URL scheme: ${parsed.protocol}`);
+    throw new BlockedAddressError(`The address has to begin with http:// or https:// instead of ${parsed.protocol}.`);
   }
   if (parsed.username || parsed.password) {
-    throw new Error('Embedded credentials are not allowed in fetch URL');
+    throw new BlockedAddressError('The address has a user name or password in it. Leave them out.');
   }
-  if (isRestrictedHost(parsed.hostname)) {
-    throw new Error(`Blocked private or metadata host: ${parsed.hostname}`);
-  }
+  if (isRestrictedHost(parsed.hostname)) throw onlyToTheInternet(parsed.hostname);
   return parsed;
 }
 
 export function assertSafePublicHttpsUrl(raw: string): URL {
   const parsed = assertSafePublicHttpUrl(raw);
   if (parsed.protocol !== 'https:') {
-    throw new Error(`HTTPS is required for public download URL (got ${parsed.protocol})`);
+    throw new BlockedAddressError('The address has to begin with https:// because what goes over http:// can be read on the way.');
   }
   return parsed;
 }
-
-/** An address GoodVibes never connects to, whoever entered it. */
-export class BlockedAddressError extends Error {}
 
 /**
  * Validate an operator-configured service base URL (e.g. Home Assistant, GitLab, Forgejo,
  * Jira, Linear, Cloudflare, Cluster node, Peer link, Voice provider): requires http/https,
  * rejects embedded credentials, optionally rejects query/hash, and blocks cloud metadata hosts.
+ *
+ * `label` names the address in the messages, within a sentence: `the address of GitLab`, or the setting it stands in.
  */
 export function assertSafeServiceBaseUrl(
   raw: string,
@@ -299,20 +330,15 @@ export function assertSafeServiceBaseUrl(
   options?: { readonly allowQuery?: boolean | undefined; readonly preserveTrailingSlash?: boolean | undefined },
 ): string {
   const trimmed = raw.trim();
-  if (!trimmed) throw new Error(`${label} is empty`);
+  const refusal = (what: string): BlockedAddressError => new BlockedAddressError(`${label.replace(/^the /, 'The ')} ${what}`);
+  if (!trimmed) throw refusal('is empty.');
   const parsed = new URL(trimmed);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`${label} must use http:// or https:// (got ${parsed.protocol})`);
+    throw refusal(`has to begin with http:// or https:// instead of ${parsed.protocol}.`);
   }
-  if (parsed.username || parsed.password) {
-    throw new Error(`Embedded credentials are not allowed in ${label}`);
-  }
-  if (!options?.allowQuery && (parsed.search || parsed.hash)) {
-    throw new Error(`Query parameters and fragments are not allowed in ${label}`);
-  }
-  if (isCloudMetadataHost(parsed.hostname)) {
-    throw new BlockedAddressError(`Blocked cloud metadata host in ${label}: ${parsed.hostname}`);
-  }
+  if (parsed.username || parsed.password) throw refusal('has a user name or password in it. Leave them out.');
+  if (!options?.allowQuery && (parsed.search || parsed.hash)) throw refusal('has a ? or # in it. Leave it out with everything behind it.');
+  if (isCloudMetadataHost(parsed.hostname)) throw new CloudAddressError(parsed.hostname, undefined, label);
   if (options?.allowQuery) {
     const path = options.preserveTrailingSlash ? parsed.pathname : parsed.pathname.replace(/\/$/, '');
     return `${parsed.origin}${path}${parsed.search}`;
@@ -378,7 +404,7 @@ export async function resolveSafeServiceDestination(
     const failure = inWords(err, parsed, true);
     throw failure instanceof NoAnswerError
       ? failure
-      : new Error(`DNS resolution failed for ${label} host "${host}": ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+      : new Error(`The name ${host} could not be looked up: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
   }
   if (records.length === 0) {
     if (options?.allowUnresolvedDns) return { url: parsed, addresses: [] };
@@ -386,9 +412,7 @@ export async function resolveSafeServiceDestination(
   }
   const addresses: string[] = [];
   for (const rec of records) {
-    if (isCloudMetadataHost(rec.address)) {
-      throw new BlockedAddressError(`Blocked ${label} host "${host}" resolving to cloud metadata IP ${rec.address}`);
-    }
+    if (isCloudMetadataHost(rec.address)) throw new CloudAddressError(host, rec.address, label);
     addresses.push(rec.address);
   }
   return { url: parsed, addresses };
@@ -557,9 +581,7 @@ export async function resolveSafePublicDestination(
   }
   const addresses: string[] = [];
   for (const rec of records) {
-    if (isRestrictedHost(rec.address)) {
-      throw new Error(`Blocked host "${host}" resolving to restricted IP ${rec.address}`);
-    }
+    if (isRestrictedHost(rec.address)) throw onlyToTheInternet(host, rec.address);
     addresses.push(rec.address);
   }
   return { url: parsed, addresses };
@@ -987,10 +1009,12 @@ export async function openSafePublic(rawUrl: string, options: SafePublicOptions)
       const location = resp.headers.get('location');
       await resp.body?.cancel().catch(() => {});
       if (!location) return { url: url.toString(), response: new Response(null, { status: resp.status, headers: resp.headers }) };
-      const next = await resolveDest(new URL(location, url).toString());
+      const next = await resolveDest(new URL(location, url).toString()).catch((err: unknown) => {
+        throw err instanceof BlockedAddressError ? new BlockedAddressError(`${url.hostname} sends on to another address. ${err.message}`, { cause: err }) : err;
+      });
       const nextKey = next.url.toString();
       if (visited.has(nextKey)) {
-        throw new RedirectLoopError(`Redirect loop detected at ${nextKey}`);
+        throw new RedirectLoopError(`${url.hostname} sends back to ${nextKey}, where GoodVibes was already, so no page comes.`);
       }
       isForGood &&= resp.status === 301 || resp.status === 308;
       if (isForGood) movedTo = nextKey;
@@ -1004,7 +1028,7 @@ export async function openSafePublic(rawUrl: string, options: SafePublicOptions)
 
     return { url: url.toString(), response: resp, movedTo };
   }
-  throw new RedirectLoopError(`Too many HTTP redirects (max ${MOST_REDIRECTS})`);
+  throw new RedirectLoopError(`${current.url.hostname} sends from one address on to the next, and no page came after ${MOST_REDIRECTS} of them.`);
 }
 
 export type PinnedHttpsFetchImpl = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -1056,7 +1080,7 @@ export async function pinnedHttpsFetch(
 
   if (EGRESS_REDIRECT_STATUSES.has(resp.status)) {
     await resp.body?.cancel().catch(() => {});
-    throw new Error(`Refused unexpected HTTP ${resp.status} redirect from "${dest.url.origin}"`);
+    throw new Error(`${dest.url.hostname} sends on to another address (HTTP ${resp.status}). GoodVibes does not follow it there.`);
   }
   return resp;
 }

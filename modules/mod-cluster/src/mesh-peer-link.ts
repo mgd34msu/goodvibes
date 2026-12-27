@@ -1716,7 +1716,7 @@ export class WsMeshTransport implements ClusterTransport {
     try {
       const resolved = await resolveSafeServiceDestination(
         httpLike,
-        `cluster mesh peer "${peerId}"`,
+        'the address of the machine',
         this.dnsLookupFn ? { dnsLookupFn: this.dnsLookupFn } : undefined,
       );
       resolvedAddresses = resolved.addresses;

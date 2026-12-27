@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
+  CloudAddressError,
   isCloudMetadataHost,
   isRestrictedHost,
   pinnedHttpRequestAnyAddress,
@@ -23,6 +24,7 @@ function formatSafeOAuthError(json: Record<string, unknown>): string {
   return firstChars(redactLocalText(summary), 240);
 }
 
+const SIGN_IN_ADDRESS = 'the address for signing in';
 const noDetailsText = (url: string, status: number): string => `${url} gave no details for signing in (HTTP ${status})`;
 const noBrowserSignInText = (issuer: string): string => `${issuer} doesn't offer a sign-in in the browser`;
 const otherIssuerText = (expected: string, got: string | null | undefined): string =>
@@ -232,13 +234,11 @@ async function resolveSafeOAuthDestination(rawUrl: string, opts?: OAuthFetchOpti
   if (parsed.protocol !== 'https:' && !(opts?.allowHttp && parsed.protocol === 'http:')) {
     throw new Error(`The address for signing in has to begin with https://: ${rawUrl}`);
   }
-  if (isCloudMetadataHost(parsed.hostname)) {
-    throw new Error(`GoodVibes doesn't sign in at the metadata address of a cloud: ${rawUrl}`);
-  }
+  if (isCloudMetadataHost(parsed.hostname)) throw new CloudAddressError(parsed.hostname, undefined, SIGN_IN_ADDRESS);
   const useRealTransport = (opts?.fetchImpl ?? fetch) === fetch;
   const hostLower = parsed.hostname.toLowerCase();
   if (opts?.approvedPrivateHosts?.has(hostLower)) {
-    return resolveSafeServiceDestination(rawUrl, 'MCP OAuth URL', {
+    return resolveSafeServiceDestination(rawUrl, SIGN_IN_ADDRESS, {
       allowQuery: true,
       preserveTrailingSlash: true,
       ...(opts.dnsLookupFn
@@ -250,7 +250,7 @@ async function resolveSafeOAuthDestination(rawUrl: string, opts?: OAuthFetchOpti
     });
   }
   if (opts?.allowHttp && isThisComputer(hostLower)) {
-    return resolveSafeServiceDestination(rawUrl, 'MCP OAuth loopback URL', {
+    return resolveSafeServiceDestination(rawUrl, SIGN_IN_ADDRESS, {
       allowQuery: true,
       preserveTrailingSlash: true,
       ...(opts.dnsLookupFn ? { dnsLookupFn: opts.dnsLookupFn } : {}),
@@ -598,9 +598,7 @@ export function validateMcpOAuthRedirectUri(
   }
   const host = parsed.hostname.toLowerCase();
   if (proto === 'https:') {
-    if (!host || isCloudMetadataHost(host)) {
-      throw new Error(`Refused cloud metadata or empty host in OAuth redirect_uri: "${trimmed}".`);
-    }
+    if (isCloudMetadataHost(host)) throw new CloudAddressError(host, undefined, 'the address to return to after signing in');
     return trimmed;
   }
   if (proto === 'http:') {
@@ -660,9 +658,7 @@ export function buildMcpOAuthPkceAuthorization(params: {
     throw new Error(`Refused authorization_endpoint with userinfo or fragment "${params.asMetadata.authorization_endpoint}".`);
   }
   const authHost = url.hostname.toLowerCase();
-  if (isCloudMetadataHost(authHost)) {
-    throw new Error(`Refused cloud metadata authorization_endpoint "${params.asMetadata.authorization_endpoint}".`);
-  }
+  if (isCloudMetadataHost(authHost)) throw new CloudAddressError(authHost, undefined, SIGN_IN_ADDRESS);
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && (isThisComputer(authHost) || params.plainHttpHosts?.has(authHost)))) {
     throw new Error(`Refused unsafe authorization_endpoint scheme "${url.protocol}" (expected https: or loopback http:).`);
   }

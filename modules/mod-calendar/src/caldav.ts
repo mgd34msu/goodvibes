@@ -353,7 +353,7 @@ export function assertSafeCaldavBaseUrl(
   }
   const { username, password } = typed;
   if (username || password) throw new Error("The address of a CalDAV server can't have a user name or password in it. Enter them on their own.");
-  const normalized = assertSafeServiceBaseUrl(rawUrl, 'CalDAV URL', { preserveTrailingSlash: true });
+  const normalized = assertSafeServiceBaseUrl(rawUrl, 'the address of the CalDAV server', { preserveTrailingSlash: true });
   const parsed = new URL(normalized);
   if (parsed.protocol === 'http:') {
     const host = parsed.hostname;
@@ -371,7 +371,7 @@ export async function resolveCaldavDestination(
   // Always enforce synchronous metadata/scheme/credential validation even when fetchImpl is injected
   const normalized = assertSafeCaldavBaseUrl(rawUrl);
   const dest: ResolvedDestination = (fetchImpl === fetch || dnsLookupFn)
-    ? await resolveSafeServiceDestination(normalized, 'CalDAV URL', {
+    ? await resolveSafeServiceDestination(normalized, 'the address of the CalDAV server', {
         preserveTrailingSlash: true,
         ...(dnsLookupFn ? { dnsLookupFn } : {}),
         signal,

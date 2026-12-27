@@ -168,7 +168,7 @@ class Finding {
       ? new URL(named.pathname, this.base.origin)
       : named;
     try {
-      if (maySignInAt(this.base, address)) return new URL(assertSafeServiceBaseUrl(address.href, 'CalDAV URL', { preserveTrailingSlash: true }));
+      if (maySignInAt(this.base, address)) return new URL(assertSafeServiceBaseUrl(address.href, 'the address of the CalDAV server', { preserveTrailingSlash: true }));
       if (/^https?:$/.test(address.protocol)) this.elsewhere ??= address;
     } catch {
       // No address that may be asked.

@@ -96,7 +96,7 @@ function validateJiraBaseUrl(raw: string): string {
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
     throw new SignInNeededError(cantBeRead('JIRA_BASE_URL'));
   }
-  const safe = assertSafeServiceBaseUrl(raw, 'Jira base URL');
+  const safe = assertSafeServiceBaseUrl(raw, 'the address of Jira');
   const parsed = new URL(safe);
   if (parsed.protocol === 'http:') {
     const host = parsed.hostname;
@@ -134,7 +134,7 @@ export class JiraTrackerService {
   private async resolveDestination(rawBase: string): Promise<ResolvedDestination> {
     const safeBase = validateJiraBaseUrl(rawBase);
     if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
-      return resolveSafeServiceDestination(safeBase, 'Jira base URL', {
+      return resolveSafeServiceDestination(safeBase, 'the address of Jira', {
         ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
         signal: this.options?.stop,
       });

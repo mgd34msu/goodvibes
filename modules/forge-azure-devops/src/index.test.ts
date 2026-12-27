@@ -186,7 +186,7 @@ describe('forge-azure-devops', () => {
       async () => new Response('{}', { status: 200 }),
       { AZURE_DEVOPS_PAT: 'azdo-synthetic-pat-002', AZURE_DEVOPS_API_BASE: 'http://169.254.169.254/latest' },
     );
-    await expect(metadataSvc.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow(/metadata|restricted|blocked/i);
+    await expect(metadataSvc.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow(/never connects/);
 
     const publicHttpSvc = new AzureDevOpsForgeService(
       async () => new Response('{}', { status: 200 }),

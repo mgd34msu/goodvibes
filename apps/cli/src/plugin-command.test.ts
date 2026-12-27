@@ -388,7 +388,7 @@ describe('CLI `goodvibes plugin` & `goodvibes plugin bundles`', () => {
     });
     expect(rebindCode).toBe(1);
     expect(rebindCalls).toBe(0);
-    expect(JSON.parse(out2).error).toContain('restricted IP');
+    expect(JSON.parse(out2).error).toContain('never connects there');
 
     // 3. Redirects (3xx) from pinned response are refused
     let out3 = '';

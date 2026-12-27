@@ -677,7 +677,7 @@ describe('mod-voice', () => {
         undefined,
         async () => [{ address: '169.254.169.254' }],
       );
-      await expect(cloudRebind.synthesize({ text: 'hello', provider: 'elevenlabs' })).rejects.toThrow(/restricted IP/i);
+      await expect(cloudRebind.synthesize({ text: 'hello', provider: 'elevenlabs' })).rejects.toThrow(/never connects there/);
     } finally {
       voiceServer.stop(true);
     }
@@ -1038,8 +1038,8 @@ process.stdout.write(Buffer.alloc(640));
         OPENAI_API_KEY: 'openai-env-key-r35',
         OPENAI_BASE_URL: badBase,
       });
-      await expect(badSvc.synthesize({ text: 'Blocked', provider: 'openai' })).rejects.toThrow(/HTTPS is required|Blocked private/i);
-      await expect(badSvc.transcribe({ audioBase64: sampleAudioB64, provider: 'openai' })).rejects.toThrow(/HTTPS is required|Blocked private/i);
+      await expect(badSvc.synthesize({ text: 'Blocked', provider: 'openai' })).rejects.toThrow(/has to begin with https:|Only addresses on the internet/);
+      await expect(badSvc.transcribe({ audioBase64: sampleAudioB64, provider: 'openai' })).rejects.toThrow(/has to begin with https:|Only addresses on the internet/);
     }
     expect(requests.length).toBe(0);
   });

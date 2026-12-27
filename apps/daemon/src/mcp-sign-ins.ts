@@ -12,7 +12,7 @@ import {
   type SignInReturn,
   type SignInStage,
 } from '@goodvibes/driver-core';
-import { ensurePrivateSafeTmpCwd, isCloudMetadataHost } from '@goodvibes/sandbox';
+import { CloudAddressError, ensurePrivateSafeTmpCwd, isCloudMetadataHost } from '@goodvibes/sandbox';
 import {
   assertSafeOAuthUrl,
   buildMcpOAuthPkceAuthorization,
@@ -67,8 +67,6 @@ export function mcpSignInKey(id: string): string {
 function assertRunning({ live, daemonShutdownAbort, sink }: DaemonContext): void {
   if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) throw new Error('Daemon shutting down');
 }
-
-const metadataHostText = (url: string): string => `GoodVibes doesn't sign in at the metadata address of a cloud: ${url}`;
 
 /** Where a server is; nothing when there is none of this name. A running one may still be where it was before a change. */
 function serverAt({ mcpClients, sink }: DaemonContext, id: string): { readonly transport?: string | undefined; readonly url?: string | undefined } | undefined {
@@ -145,9 +143,7 @@ async function startMcpOAuth(daemon: DaemonContext, p: McpOAuthStart, onEnd?: Pe
   let approvedPrivateHosts: ReadonlySet<string> | undefined;
   if (p.allowPrivateHost) {
     const serverHost = new URL(p.serverUrl).hostname.toLowerCase();
-    if (isCloudMetadataHost(serverHost)) {
-      throw new Error(metadataHostText(p.serverUrl));
-    }
+    if (isCloudMetadataHost(serverHost)) throw new CloudAddressError(serverHost, undefined, 'the address of the MCP server');
     approvedPrivateHosts = new Set<string>([serverHost]);
   }
   const fetchOpts = {
@@ -264,9 +260,7 @@ async function completeMcpOAuth(daemon: DaemonContext, p: McpOAuthEnd) {
     let approvedPrivateHosts: ReadonlySet<string> | undefined = meta?.approvedPrivateHosts;
     if (!approvedPrivateHosts && p.allowPrivateHost) {
       const resourceHost = new URL(pending.serverUrl).hostname.toLowerCase();
-      if (isCloudMetadataHost(resourceHost)) {
-        throw new Error(metadataHostText(pending.serverUrl));
-      }
+      if (isCloudMetadataHost(resourceHost)) throw new CloudAddressError(resourceHost, undefined, 'the address of the MCP server');
       approvedPrivateHosts = new Set<string>([resourceHost]);
     }
     const token = await exchangeMcpOAuthCode(

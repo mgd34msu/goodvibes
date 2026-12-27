@@ -27,8 +27,8 @@ import {
   type ProgramRpcCall,
   type RestoreAnswer,
 } from '@goodvibes/client-runtime';
-import { agentsInOrder, controlAgent, isOnlyWatched, newAgentRequest, tellAgent } from '@goodvibes/client-runtime/agents-at-work';
-import { DRIVER_IDS, firstChars, isBranchName, toBranchName, type DriverId, type StageResult } from '@goodvibes/contracts';
+import { agentsInOrder, controlAgent, endedAgents, isOnlyWatched, listedAgents, newAgentRequest, tellAgent } from '@goodvibes/client-runtime/agents-at-work';
+import { DRIVER_IDS, firstChars, isAtWork, isBranchName, toBranchName, type DriverId, type FleetNodeRecord, type StageResult } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
 import { closeDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, revealInFileManager } from '../lib/desktop-actions.ts';
@@ -174,6 +174,7 @@ export function InspectorPanels(props: {
 
   // Fleet state
   const [showBgServices, setShowBgServices] = useState(false);
+  const [showEnded, setShowEnded] = useState(false);
   const [fleetSteerById, setFleetSteerById] = useState<Record<string, string>>({});
   const [steeringNodeIds, setSteeringNodeIds] = useState<Record<string, boolean>>({});
   const steeringNodeIdsRef = useRef<Set<string>>(new Set());
@@ -631,7 +632,32 @@ export function InspectorPanels(props: {
       comment,
     ].join('\n'));
   }, []);
-  const visibleFleet = showBgServices ? state.fleet : state.fleet.filter((n) => !n.isBackgroundService);
+  const visibleFleet = listedAgents(state.fleet, { ended: showEnded, services: showBgServices });
+  const endedCount = endedAgents(state.fleet);
+  const pauseOrResume = (node: FleetNodeRecord): void => {
+    const { id, label, hostNodeId } = node;
+    if (fleetControlBusyRef.current.has(id)) return;
+    const reqClient = client;
+    const reqHostGen = panelHostGenRef.current;
+    const what = node.status === 'running' ? 'pause' : 'resume';
+    fleetControlBusyRef.current.add(id);
+    setFleetControlBusyById((p) => ({ ...p, [id]: what }));
+    void controlAgent(callOf(reqClient), what, node)
+      .then(() => {
+        // The card says how far an agent on another machine has come.
+        if (!isCurrentHost(reqClient, reqHostGen) || hostNodeId) return;
+        if (what === 'pause') onNotify(`Paused ${label}`, 'info');
+        else onNotify(`Resumed ${label}`, 'success');
+      })
+      .catch((err) => {
+        if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+      })
+      .finally(() => {
+        if (!isCurrentHost(reqClient, reqHostGen)) return;
+        fleetControlBusyRef.current.delete(id);
+        setFleetControlBusyById(({ [id]: _, ...others }) => others);
+      });
+  };
   const checkpoints = activeSessionId ? (state.checkpointsBySession[activeSessionId] ?? []) : [];
   const safePreviews = state.previews.filter((p) => /^https?:\/\//i.test(p.url));
   const currentPreview = safePreviews.find((p) => p.url === selectedPreviewUrl) ?? safePreviews[0];
@@ -806,16 +832,24 @@ export function InspectorPanels(props: {
           <>
             <div className="gv-row-between">
               <strong>Agents at Work</strong>
-              {isEverythingHere && (
-                <label className="gv-check-label">
-                  <input
-                    type="checkbox"
-                    checked={showBgServices}
-                    onChange={(e) => setShowBgServices(e.target.checked)}
-                  />
-                  Background services
-                </label>
-              )}
+              <span className="gv-row">
+                {endedCount > 0 && (
+                  <label className="gv-check-label">
+                    <input type="checkbox" checked={showEnded} onChange={(e) => setShowEnded(e.target.checked)} />
+                    Ended ({endedCount.toLocaleString('en-US')})
+                  </label>
+                )}
+                {isEverythingHere && (
+                  <label className="gv-check-label">
+                    <input
+                      type="checkbox"
+                      checked={showBgServices}
+                      onChange={(e) => setShowBgServices(e.target.checked)}
+                    />
+                    Background services
+                  </label>
+                )}
+              </span>
             </div>
 
             {visibleFleet.length === 0 ? (
@@ -852,43 +886,17 @@ export function InspectorPanels(props: {
                           Open Chat
                         </button>
                       )}
-                      {mayWork && node.status === 'running' && !isOnlyWatched(node) && (
+                      {mayWork && isAtWork(node) && !isOnlyWatched(node) && (
                         <>
                           <button
                             type="button"
-                            className="gv-btn"
+                            className={node.status === 'running' ? 'gv-btn' : 'gv-btn gv-btn-accent'}
                             disabled={Boolean(fleetControlBusyById[node.id])}
-                            onClick={() => {
-                              if (fleetControlBusyRef.current.has(node.id)) return;
-                              const reqClient = client;
-                              const reqHostGen = panelHostGenRef.current;
-                              const targetId = node.id;
-                              const targetLabel = node.label;
-                              fleetControlBusyRef.current.add(targetId);
-                              setFleetControlBusyById((p) => ({ ...p, [targetId]: 'pause' }));
-                              void controlAgent(callOf(reqClient), 'pause', node)
-                                .then(() => {
-                                  // The card says how far an agent on another machine has come.
-                                  if (isCurrentHost(reqClient, reqHostGen) && !node.hostNodeId) {
-                                    onNotify(`Paused ${targetLabel}`, 'info');
-                                  }
-                                })
-                                .catch((err) => {
-                                  if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                                })
-                                .finally(() => {
-                                  if (isCurrentHost(reqClient, reqHostGen)) {
-                                    fleetControlBusyRef.current.delete(targetId);
-                                    setFleetControlBusyById((p) => {
-                                      const next = { ...p };
-                                      delete next[targetId];
-                                      return next;
-                                    });
-                                  }
-                                });
-                            }}
+                            onClick={() => pauseOrResume(node)}
                           >
-                            {fleetControlBusyById[node.id] === 'pause' ? 'Pausing…' : 'Pause'}
+                            {fleetControlBusyById[node.id] === 'pause'
+                              ? 'Pausing…'
+                              : fleetControlBusyById[node.id] === 'resume' ? 'Resuming…' : node.status === 'running' ? 'Pause' : 'Resume'}
                           </button>
                           <button
                             type="button"
@@ -898,43 +906,6 @@ export function InspectorPanels(props: {
                             Stop
                           </button>
                         </>
-                      )}
-                      {mayWork && node.status === 'waiting' && (
-                        <button
-                          type="button"
-                          className="gv-btn gv-btn-accent"
-                          disabled={Boolean(fleetControlBusyById[node.id])}
-                          onClick={() => {
-                            if (fleetControlBusyRef.current.has(node.id)) return;
-                            const reqClient = client;
-                            const reqHostGen = panelHostGenRef.current;
-                            const targetId = node.id;
-                            const targetLabel = node.label;
-                            fleetControlBusyRef.current.add(targetId);
-                            setFleetControlBusyById((p) => ({ ...p, [targetId]: 'resume' }));
-                            void controlAgent(callOf(reqClient), 'resume', node)
-                              .then(() => {
-                                if (isCurrentHost(reqClient, reqHostGen) && !node.hostNodeId) {
-                                  onNotify(`Resumed ${targetLabel}`, 'success');
-                                }
-                              })
-                              .catch((err) => {
-                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                              })
-                              .finally(() => {
-                                if (isCurrentHost(reqClient, reqHostGen)) {
-                                  fleetControlBusyRef.current.delete(targetId);
-                                  setFleetControlBusyById((p) => {
-                                    const next = { ...p };
-                                    delete next[targetId];
-                                    return next;
-                                  });
-                                }
-                              });
-                          }}
-                        >
-                          {fleetControlBusyById[node.id] === 'resume' ? 'Resuming…' : 'Resume'}
-                        </button>
                       )}
                     </div>
                     {node.status === 'running' && (node.sessionId || node.hostNodeId) && (

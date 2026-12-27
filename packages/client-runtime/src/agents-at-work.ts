@@ -1,17 +1,34 @@
 /** The agents at work and the machines they can work on, as every app lists them. */
 import type { FleetNodeRecord } from '@goodvibes/contracts';
+import { agentRowId, isAtWork } from '@goodvibes/contracts/fleet-rows';
 import type { ProgramRpcCall } from './program-models.ts';
 import { newIdempotencyKey } from './rpc-error.ts';
 
 /** How far agents of agents are moved in at most. */
 const DEEPEST = 4;
 
+/** What a list shows besides the agents at work. */
+export interface AlsoShown {
+  readonly ended: boolean;
+  readonly services: boolean;
+}
+
+export const listedAgents = (fleet: readonly FleetNodeRecord[], { ended, services }: AlsoShown): readonly FleetNodeRecord[] =>
+  fleet.filter((node) => (node.isBackgroundService ? services : ended || isAtWork(node)));
+
+export const endedAgents = (fleet: readonly FleetNodeRecord[]): number =>
+  fleet.filter((node) => !node.isBackgroundService && !isAtWork(node)).length;
+
 /** Every agent after the one that started it. */
 export function agentsInOrder(nodes: readonly FleetNodeRecord[]): ReadonlyArray<{ readonly node: FleetNodeRecord; readonly depth: number }> {
-  const known = new Set(nodes.map(({ id }) => id));
+  // Who started an agent is named by either row of its chat, and only one of them is listed.
+  const rowOf = new Map<string, string>();
+  for (const { id, sessionId } of nodes) {
+    for (const name of sessionId === undefined ? [id] : [id, `session:${sessionId}`, agentRowId(sessionId)]) rowOf.set(name, id);
+  }
   const startedBy = new Map<string | undefined, FleetNodeRecord[]>();
   for (const node of nodes) {
-    const by = node.parentId !== undefined && known.has(node.parentId) ? node.parentId : undefined;
+    const by = node.parentId === undefined ? undefined : rowOf.get(node.parentId);
     startedBy.set(by, [...(startedBy.get(by) ?? []), node]);
   }
   const ordered: Array<{ readonly node: FleetNodeRecord; readonly depth: number }> = [];

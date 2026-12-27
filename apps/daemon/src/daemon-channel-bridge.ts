@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import {
+  agentRowId,
   firstChars,
   PURCHASE_TOOL,
   shortTitle,
+  type DriverId,
   type EventEnvelope,
   type ProjectRecord,
   type SessionRecord,
@@ -167,6 +169,7 @@ export function createDaemonChannelBridge(deps: {
   readonly runPreSessionHooks: DaemonContext['runPreSessionHooks'];
   readonly markTriggerOrigin: (sessionId: string, parentSessionId?: string) => void;
   readonly isTriggerOrigin: (sessionId: string) => boolean;
+  readonly markDelegatedChild: (sessionId: string, depth: number) => void;
   readonly releaseDelegatedChild: (sessionId: string) => void;
   readonly deleteSessionProvenance: (sessionId: string) => void;
   readonly whenTriggerReplyEnded: (sessionId: string) => Promise<void>;
@@ -213,6 +216,7 @@ export function createDaemonChannelBridge(deps: {
     runPreSessionHooks,
     markTriggerOrigin,
     isTriggerOrigin,
+    markDelegatedChild,
     releaseDelegatedChild,
     deleteSessionProvenance,
     whenTriggerReplyEnded,
@@ -1111,6 +1115,27 @@ export function createDaemonChannelBridge(deps: {
     });
   };
 
+  /** An agent that had ended is told something more: its row says that it works again, and it counts among those that do. */
+  const showAgentAgain = (sessionId: string, driverId: DriverId): void => {
+    const depth = delegationDepth.get(sessionId);
+    if (depth === undefined || delegatedChildSessions.has(sessionId) || fleet.isSessionTerminated(sessionId)) return;
+    const row = sink.listFleetNodes().find(({ id }) => id === agentRowId(sessionId));
+    if (!row) return;
+    markDelegatedChild(sessionId, depth);
+    // What did the work before, and where, can't be changed in a row.
+    if (row.driverId !== driverId || row.hostNodeId !== undefined) fleet.removeNode(row.id);
+    fleet.upsertNode({
+      id: row.id,
+      ...(row.parentId ? { parentId: row.parentId } : {}),
+      sessionId,
+      kind: 'subagent',
+      driverId,
+      label: row.label,
+      status: 'running',
+      isBackgroundService: false,
+    });
+  };
+
   const attachRuntimeEventSubscription: DaemonChannelBridge['attachRuntimeEventSubscription'] = () => {
     // Seed sessionCwdCache for any sessions persisted before daemon restart so `post-session` hooks always see `cwd`
     for (const existingSess of sink.listSessions()) {
@@ -1126,6 +1151,7 @@ export function createDaemonChannelBridge(deps: {
       if (ev.type === 'fleet.upserted' || ev.type === 'fleet.removed') {
         fleet.syncFromEvent(ev);
       }
+      if (ev.type === 'turn.started') showAgentAgain(ev.sessionId, ev.driverId);
       if (ev.type === 'session.created' || ev.type === 'session.updated') {
         const sessCwd = ev.session.worktreePath ?? sink.listProjects().find((pr) => pr.id === ev.session.projectId)?.path;
         if (sessCwd) {

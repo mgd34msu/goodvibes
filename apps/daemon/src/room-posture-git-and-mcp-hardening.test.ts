@@ -476,7 +476,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
     expect(authorizePrincipalSessionScope(wsUser, 'fleet.register', { id: 'owner-unscoped-node', sessionId: 'sess-a' }, lookup)).not.toBeNull();
 
     // Denied: reserved host and foreign/engine prefixes
-    for (const badId of ['svc_daemon', 'external-harness-codex', 'obs_watcher', 'session:sess-b', 'sub_sess-b', 'turn_99']) {
+    for (const badId of ['svc_daemon', 'external-harness-codex', 'obs_watcher', 'session:sess-b', 'sub_sess-b']) {
       expect(authorizePrincipalSessionScope(wsUser, 'fleet.register', { id: badId, sessionId: 'sess-a' }, lookup)).not.toBeNull();
     }
 

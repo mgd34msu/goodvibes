@@ -4,6 +4,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import {
   acpSelection,
   addCosts,
+  agentRowId,
   autonomyLevelToPermissionMode,
   DriverIdSchema,
   effortSettingKey,
@@ -2163,24 +2164,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         }
         const dSession = cached!.session;
 
-        // Show external harness as active in Fleet while running (keyed per turn so next queued turn is never overwritten)
-        const fleetNodeId = `turn_${ctx.turnId}`;
-        const activeFleetNodeId = driver.id !== 'native'
-          ? fleetNodeId
-          : delegatedChildSessions.has(ctx.session.id)
-            ? `sub_${ctx.session.id}`
-            : undefined;
-        if (driver.id !== 'native') {
-          fleet.upsertNode({
-            id: fleetNodeId,
-            sessionId: ctx.session.id,
-            label: `${driver.displayName}: ${ctx.session.title}`,
-            kind: 'external-harness',
-            driverId: driver.id,
-            status: 'running',
-            isBackgroundService: false,
-          });
-        }
+        const activeFleetNodeId = delegatedChildSessions.has(ctx.session.id)
+          ? agentRowId(ctx.session.id)
+          : driver.id !== 'native' ? `session:${ctx.session.id}` : undefined;
 
         const isTurnOpen = (): boolean => {
           if (sink.isClosed()) return false;
@@ -2707,9 +2693,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             if (result.usage) {
               emitUsageIfChanged(result.usage);
             }
-            if (driver.id !== 'native') {
-              fleet.finishNode(fleetNodeId);
-            }
             // A pause that came after the end of the reply cut nothing off, so nothing goes on later.
             const isWhole = (result.isComplete ?? !result.cancelled) && engine.isCutOffByPause(ctx.session.id, ctx.turnId);
             if ((result.cancelled || ctx.signal.aborted) && !isWhole) {
@@ -2717,15 +2700,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             } else {
               engine.settleTurnCompleted(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
             }
-          } else if (!live.daemonStopped && !sink.isClosed() && driver.id !== 'native') {
-            try { fleet.finishNode(fleetNodeId); } catch { /* ignore */ }
           }
           turnSpanStatus = 'ok';
         } catch (err) {
           turnSpanStatus = 'error';
-          if (!live.daemonStopped && !sink.isClosed() && driver.id !== 'native') {
-            try { fleet.finishNode(fleetNodeId, 'error'); } catch { /* ignore */ }
-          }
           throw err;
         }
       } finally {

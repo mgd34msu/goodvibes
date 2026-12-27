@@ -1532,7 +1532,7 @@ export function buildScreenFrame(
       const capFg = fg(tokens.backgroundPanel);
       if (colorOn) footerPreRows.push(fitDisplayWidth(`  ${barFg}╻${rst}${capFg}${'▄'.repeat(fillW)}${rst}`, cols));
       const runCount = state.fleetNodes.filter((n) => n.status === 'running').length;
-      const hdrLeft = `${fg(tokens.primary, { bold: true })}✦ Fleet${rst}  ${fg(tokens.textFaint)}${runCount} running · ${state.fleetNodes.length} total${rst}`;
+      const hdrLeft = `${fg(tokens.primary, { bold: true })}✦ Fleet${rst}  ${fg(tokens.textFaint)}${runCount} running${runCount < state.fleetNodes.length ? ` · ${state.fleetNodes.length - runCount} waiting` : ''}${rst}`;
       const fleetKey = state.header.keys?.fleet ?? 'F2';
       const hdrRight = fleetKey ? `${renderKeycapPill(fleetKey, tokens, colorOn)} ${fg(tokens.textFaint)}close${rst}` : '';
       const hdrGap = innerW - getDisplayWidth(stripAnsi(hdrLeft)) - getDisplayWidth(stripAnsi(hdrRight));

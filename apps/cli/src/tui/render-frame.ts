@@ -1,4 +1,5 @@
 import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
+import { listedAgents } from '@goodvibes/client-runtime/agents-at-work';
 import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, NOTHING_SHOWN, shownMessage } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
@@ -887,7 +888,7 @@ function drawFrame(s: TuiSessionState): void {
     secretPrompt: getSecretPromptRow(s),
     queued,
     fleetPaneOpen: s.fleetPaneOpen,
-    fleetNodes: st.fleet.filter((n) => !n.isBackgroundService).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
+    fleetNodes: listedAgents(st.fleet, { ended: false, services: false }).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
     pluginWidgets: st.pluginScreen?.widgets,
     troubles: [
       ...(trouble ? [`${trouble} Change it in the menu under Accounts of Other Programs.`] : []),

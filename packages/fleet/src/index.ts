@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  agentRows,
   defineModule,
   DriverIdSchema,
   firstChars,
@@ -2225,7 +2226,7 @@ export class FleetCoordinator {
 
   /**
    * Prune all in-memory metadata, termination tombstones, and archived entries belonging to
-   * `sessionId` (including `session:<id>`, `sub_<id>`, and any `turn_*`/custom nodes tracked
+   * `sessionId` (including `session:<id>`, `sub_<id>`, and any custom nodes tracked
    * with `sessionId`), even after SQLite `fleet_nodes` rows have already been deleted by `session.deleted`.
    */
   pruneBySessionId(sessionId: string): number {
@@ -2299,16 +2300,15 @@ export function createFleetModule(
       ctx.registerRpc({
         method: 'fleet.list',
         riskClass: 'read',
-        description: 'List active fleet nodes (hiding background services unless requested)',
-        inputSchema: z.object({ includeBackground: z.boolean().optional() }).optional(),
+        description: 'List the agents, those that have ended too (hiding background services unless requested). With includeResting also the row of every chat, whether or not something goes on in it',
+        inputSchema: z.object({ includeBackground: z.boolean().optional(), includeResting: z.boolean().optional() }).optional(),
         handler: async (p) => {
           const readFilter = options?.resolveReadFilter?.();
           const includeBackground = p?.includeBackground ?? false;
-          return {
-            nodes: readFilter
-              ? fleet.listNodesForPrincipal(includeBackground, readFilter)
-              : fleet.listNodes(includeBackground),
-          };
+          const nodes = readFilter
+            ? fleet.listNodesForPrincipal(includeBackground, readFilter)
+            : fleet.listNodes(includeBackground);
+          return { nodes: p?.includeResting ? nodes : agentRows(nodes) };
         },
       });
       ctx.registerRpc({
@@ -2319,13 +2319,10 @@ export function createFleetModule(
         handler: async (p) => {
           const readFilter = options?.resolveReadFilter?.();
           const includeBackground = p?.includeBackground ?? false;
-          if (readFilter) {
-            return fleet.listProcessNodesForPrincipal(includeBackground, readFilter);
-          }
-          return {
-            nodes: fleet.listProcessNodes(includeBackground),
-            aggregate: fleet.getAggregateUsage(includeBackground),
-          };
+          const { nodes, aggregate } = readFilter
+            ? fleet.listProcessNodesForPrincipal(includeBackground, readFilter)
+            : { nodes: fleet.listProcessNodes(includeBackground), aggregate: fleet.getAggregateUsage(includeBackground) };
+          return { nodes: agentRows(nodes), aggregate };
         },
       });
       const filterProcessNode = (node: FleetProcessNode | undefined): FleetProcessNode | undefined => {

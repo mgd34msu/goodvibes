@@ -1132,9 +1132,7 @@ export function createDaemonFleetCoordinator(deps: {
       const goesOn = engine.drainSessionQueue(sid) || Boolean(sink.getSession(sid)?.activeTurnId);
       fleet.showPause(sid, goesOn ? 'running' : 'idle', { exceptNodeId: node.id });
       live.contractsEngine?.noteSessionChange(sid);
-      // Ephemeral `turn_*` nodes belong to a single cancelled turn; even if a queued turn drains
-      // (creating a brand-new `turn_<next>` node), this `turn_*` node must settle cleanly to `'done'`.
-      return goesOn && !node.id.startsWith('turn_');
+      return goesOn;
     },
     onSteerNode: async (node, message) => {
       if (!node.sessionId) {

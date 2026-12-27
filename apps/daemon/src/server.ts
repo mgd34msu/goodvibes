@@ -1613,6 +1613,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       runPreSessionHooks,
       markTriggerOrigin: provenance.markTriggerOrigin,
       isTriggerOrigin: provenance.isTriggerOrigin,
+      markDelegatedChild: provenance.markDelegatedChild,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       deleteSessionProvenance: provenance.deleteSessionProvenance,
       whenTriggerReplyEnded: provenance.whenTriggerReplyEnded,

@@ -105,6 +105,7 @@ import {
   type TurnUsage,
   addTextPart,
   addThinkingPart,
+  agentRows,
   firstChars,
 } from '@goodvibes/contracts';
 
@@ -2866,7 +2867,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       secretPrompts: [...this.openSecretPrompts.values()],
       failedModules: this.failedModules,
       endsAfter: this.endsAfter,
-      fleet: this.listFleetNodes(),
+      fleet: [...agentRows(this.listFleetNodes())],
       previews: this.previewTargets,
     };
   }

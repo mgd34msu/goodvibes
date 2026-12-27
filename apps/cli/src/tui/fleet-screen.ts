@@ -13,8 +13,10 @@ import {
 import {
   agentsInOrder,
   controlAgent,
+  endedAgents,
   isOnlyWatched,
   isPlaced,
+  listedAgents,
   NEW_AGENT,
   newAgentRequest,
   otherMachinesOf,
@@ -23,14 +25,17 @@ import {
   type NewAgent,
   type OtherMachine,
 } from '@goodvibes/client-runtime/agents-at-work';
-import { DRIVER_IDS, type FleetNodeRecord } from '@goodvibes/contracts';
+import { DRIVER_IDS, isAtWork, type FleetNodeRecord } from '@goodvibes/contracts';
 import { openChatOfAgent, type OpenChatActions } from './open-chat.ts';
 import { askFirst } from './page-parts.ts';
 import { PagesScreen, type ChangeKind, type Row, type View as PagesView } from './pages.ts';
 import { getActiveSession, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
 
 type Page =
-  | { readonly at: 'agents' | 'new' | 'program' | 'machine' }
+  | { readonly at: 'agents' }
+  | { readonly at: 'new' }
+  | { readonly at: 'program' }
+  | { readonly at: 'machine' }
   | { readonly at: 'agent' | 'stop'; readonly id: string };
 type View = PagesView<unknown>;
 type Actions = OpenChatActions & Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
@@ -39,6 +44,7 @@ const GONE: View = { title: 'Agent', lines: [{ text: 'This agent has ended.' }],
 
 class FleetScreen extends PagesScreen<Page> {
   readonly name = 'Fleet';
+  private hasEnded = false;
   private hasServices = false;
   private machines: readonly OtherMachine[] = [];
   private machinesProblem: unknown;
@@ -113,7 +119,8 @@ class FleetScreen extends PagesScreen<Page> {
 
   private agentsView(): View {
     const { fleet } = this.client.getState();
-    const agents = agentsInOrder(this.hasServices ? fleet : fleet.filter(({ isBackgroundService }) => !isBackgroundService));
+    const agents = agentsInOrder(listedAgents(fleet, { ended: this.hasEnded, services: this.hasServices }));
+    const ended = endedAgents(fleet);
     return {
       title: '',
       lines: agents.length === 0 ? [{ text: 'No agent is at work.' }] : [],
@@ -126,6 +133,12 @@ class FleetScreen extends PagesScreen<Page> {
           run: () => this.open({ at: 'agent', id: node.id }),
         })),
         ...(this.tui.deps.sshActive ? [] : [{ id: 'new', label: 'New agent beside this chat', run: () => this.fillIn() }]),
+        ...(ended > 0 ? [{
+          id: 'ended',
+          label: `Those that have ended (${ended.toLocaleString('en-US')})`,
+          detail: this.hasEnded ? 'shown' : 'hidden',
+          run: () => this.keepingRows(() => { this.hasEnded = !this.hasEnded; }),
+        }] : []),
         ...(fleet.some(({ isBackgroundService }) => isBackgroundService) ? [{
           id: 'services',
           label: 'Background services',
@@ -155,11 +168,11 @@ class FleetScreen extends PagesScreen<Page> {
           : []),
         ...(status === 'running' && mayControl ? [
           { id: 'pause', label: 'Pause', decides: true, run: () => this.control('pause', node, `Pausing "${label}"`, `"${label}" is paused.`) },
-          { id: 'stop', label: 'Stop', isDanger: true, run: () => this.open({ at: 'stop', id: node.id }) },
         ] : []),
         ...(status === 'waiting' && mayControl ? [
           { id: 'resume', label: 'Resume', decides: true, run: () => this.control('resume', node, `Resuming "${label}"`, `"${label}" goes on.`) },
         ] : []),
+        ...(isAtWork(node) && mayControl ? [{ id: 'stop', label: 'Stop', isDanger: true, run: () => this.open({ at: 'stop', id: node.id }) }] : []),
       ],
     };
   }

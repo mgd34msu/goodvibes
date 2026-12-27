@@ -39,6 +39,7 @@ import {
   withProgress,
   withToolAttachments,
 } from '@goodvibes/contracts/message-parts';
+import { agentRows } from '@goodvibes/contracts/fleet-rows';
 import { NOTHING_SHOWN, pluginScreenAfter } from '@goodvibes/contracts/plugin-screen';
 import { nameProgramWork } from '@goodvibes/contracts/programs';
 import type { WaitingCall } from './answered-call.ts';
@@ -476,7 +477,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     // With limited rights this connection no longer hears of them.
     pluginScreen: snap.rights ? undefined : state.pluginScreen,
     endsAfter: snap.endsAfter,
-    fleet: snap.fleet,
+    fleet: agentRows(snap.fleet),
     previews: snap.previews,
     messagesBySession,
     ...(prevSwitchedAt && !isAfterGap ? { switchedAtCursorBySession: prevSwitchedAt } : {}),
@@ -1715,7 +1716,7 @@ export function applySessionEvent(
       };
     }
     case 'fleet.upserted':
-      return { ...state, fleet: upsertById(state.fleet, ev.node) };
+      return { ...state, fleet: agentRows(upsertById(state.fleet, ev.node)) };
     case 'fleet.removed':
       return { ...state, fleet: state.fleet.filter((n) => n.id !== ev.nodeId) };
     case 'preview.updated':

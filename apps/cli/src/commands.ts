@@ -38,6 +38,7 @@ import {
   DRIVER_IDS,
   eachListPage,
   hookTimeoutOf,
+  isAtWork,
   keyHoldLine,
   mcpServerAfterCallsLine,
   parseAutonomyLevel,
@@ -945,13 +946,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(_args, ctx) {
         const res = await ctx.client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {});
         const open = ctx.toggleAgentPane();
-        ctx.write(renderAgentCockpitPane(open, res.nodes, { approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
+        ctx.write(renderAgentCockpitPane(open, res.nodes.filter(isAtWork), { approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
       },
     }),
     defineCommand({
       name: 'fleet',
       category: 'fleet',
-      summary: 'The agents that work right now (--all shows what runs in the background too)',
+      summary: 'The agents that work right now (--all shows those that have ended and what runs in the background too)',
       usage: '/fleet [--all]',
       complete: (a) => (a.length <= 1 ? ['--all'] : []),
       async run(args, ctx) {
@@ -961,7 +962,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const res = await ctx.client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground });
-        ctx.write(renderAgentCockpitPane(true, res.nodes, { approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
+        ctx.write(renderAgentCockpitPane(true, includeBackground ? res.nodes : res.nodes.filter(isAtWork), { approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
       },
     }),
     defineCommand({

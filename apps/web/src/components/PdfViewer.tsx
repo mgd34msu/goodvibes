@@ -9,7 +9,7 @@ import {
   placeWords,
   selectFromEmptyPlaces,
   wantsFor,
-  WORDS_WIDTH,
+  wordsWidthOf,
   zoomsFor,
   type PagePicture,
   type PageWant,
@@ -30,21 +30,22 @@ function readOf(file: object): ReadPdf {
   return known;
 }
 
-const PageOfPdf = memo(function PageOfPdf({ number, width, height, picture, part, words, problem, onShow }: {
+const PageOfPdf = memo(function PageOfPdf({ number, width, height, picture, part, words, wordsWidth, problem, onShow }: {
   readonly number: number;
   readonly width: number;
   readonly height: number;
   readonly picture: PagePicture | undefined;
   readonly part: PagePicture | undefined;
   readonly words: readonly PdfWords[] | undefined;
+  readonly wordsWidth: number;
   readonly problem: string | undefined;
   /** While the pages are only shown with the passkey. */
   readonly onShow: (() => void) | undefined;
 }) {
   const layer = useRef<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
-    if (layer.current && words) placeWords(layer.current, words);
-  }, [words]);
+    if (layer.current && words) placeWords(layer.current, words, wordsWidth);
+  }, [words, wordsWidth]);
   const scale = part?.part ? width / part.width : 1;
   return (
     <section className="gv-pdf-page" aria-label={`Page ${number}`} style={{ width, height }}>
@@ -63,7 +64,7 @@ const PageOfPdf = memo(function PageOfPdf({ number, width, height, picture, part
           Over this connection, the pages are only shown with your passkey. <button type="button" className="gv-btn" onClick={onShow}>Show them</button>
         </p>
       )}
-      <div ref={layer} className="gv-pdf-words" style={{ width: WORDS_WIDTH, height: WORDS_WIDTH * height / width, transform: `scale(${width / WORDS_WIDTH})` }} />
+      <div ref={layer} className="gv-pdf-words" style={{ width: wordsWidth, height: wordsWidth * height / width, transform: `scale(${width / wordsWidth})` }} />
     </section>
   );
 });
@@ -204,6 +205,7 @@ export function PdfViewer({ id, name, file, ask }: ShownPdf) {
       picture={pdf.pictures.get(i + 1)}
       part={pdf.parts.get(i + 1)}
       words={pdf.read.words.get(i + 1)}
+      wordsWidth={wordsWidthOf(sizes?.[i]?.[0] ?? 0)}
       problem={pdf.problems.get(i + 1)}
       onShow={pdf.waits ? showIt : undefined}
     />

@@ -5,8 +5,11 @@ import type { AskAboutPdf } from './shown-pdf.ts';
 
 export type { PdfWords };
 
-/** As wide as a page is while its words are placed on it; the shown page makes it larger or smaller. */
-export const WORDS_WIDTH = 1000;
+/**
+ * As wide as a page is while its words are placed on it; the shown page makes it larger or smaller. A large plan is as wide
+ * as it has points: on less, small letters would be under one pixel, which a browser doesn't make.
+ */
+export const wordsWidthOf = (points: number): number => Math.max(1_000, Math.round(points));
 /** The words that are looked at come soon, all others in fewer requests. */
 const PAGES_IN_VIEW = 4;
 const PAGES_AT_ONCE = 50;
@@ -276,7 +279,7 @@ export function zoomsFor(sizes: ReadonlyArray<readonly [number, number]>, room: 
   const widest = sizes.reduce((most, [width]) => Math.max(most, width * PIXELS_PER_POINT), 0);
   const largest = Math.max(4, 4 * widest / Math.max(1, room - 2 * PAGE_GAP));
   const zooms = [...ZOOMS];
-  for (let from = 4; from < largest; from *= 2) zooms.push(from * 1.25, from * 1.5, from * 2);
+  for (let from = 4; from < largest; from *= 2) zooms.push(from * 1.5, from * 2);
   return zooms.filter((zoom) => zoom <= largest);
 }
 
@@ -345,10 +348,10 @@ function widthOf(text: string): number {
   return measuring ? measuring.measureText(text).width : text.length * MEASURED_FONT / 2;
 }
 
-/** Puts the words where they stand on the page, unseen, to be selected, copied and found. */
-export function placeWords(layer: HTMLElement, words: readonly PdfWords[]): void {
+/** Puts the words where they stand on a page that is so wide, unseen, to be selected, copied and found. */
+export function placeWords(layer: HTMLElement, words: readonly PdfWords[], width: number): void {
   const placed = document.createDocumentFragment();
-  const scale = WORDS_WIDTH / 10_000;
+  const scale = width / 10_000;
   for (const [text, x, y, length, height, degrees, isLineEnd] of words) {
     const span = document.createElement('span');
     span.textContent = isLineEnd ? `${text}\n` : text;

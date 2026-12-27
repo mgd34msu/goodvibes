@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
-import { saysItHelps, sessionOnMac } from '@goodvibes/sandbox';
+import { inSessionOnMac, numbersBelow, saysItHelps } from '@goodvibes/sandbox';
 
 export interface LinuxProcStatInfo {
   readonly pgrp?: number | undefined;
@@ -14,18 +14,6 @@ export interface TrackedProcess {
   readonly pid: number;
   readonly startTime?: string | undefined;
 }
-
-export interface PosixPsRow {
-  readonly pid: number;
-  readonly ppid: number;
-  readonly pgid: number;
-  /** The process that began its session. */
-  readonly sid?: number | undefined;
-}
-
-export type PosixPsRunner = (
-  argv: readonly string[],
-) => { readonly exitCode: number; readonly stdout: Uint8Array } | null;
 
 /**
  * Collect descendant PIDs on Linux via `/proc/<pid>/task/*\/children` (bottom-up)
@@ -117,29 +105,6 @@ function readLinuxProcStartTime(pid: number): string | undefined {
   return readLinuxProcStat(pid)?.startTime;
 }
 
-function collectPosixPsRows(runPsSync: PosixPsRunner): PosixPsRow[] {
-  if (process.platform === 'win32' || process.platform === 'linux') return [];
-  try {
-    const res = runPsSync(['ps', '-axo', 'pid=,ppid=,pgid=']);
-    if (!res || res.exitCode !== 0) return [];
-    const text = new TextDecoder().decode(res.stdout);
-    const rows: PosixPsRow[] = [];
-    for (const rawLine of text.split(/\r?\n/)) {
-      const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s*$/.exec(rawLine);
-      if (!m) continue;
-      const pid = Number.parseInt(m[1]!, 10);
-      const ppid = Number.parseInt(m[2]!, 10);
-      const pgid = Number.parseInt(m[3]!, 10);
-      if (Number.isInteger(pid) && pid > 1) {
-        rows.push({ pid, ppid, pgid, sid: process.platform === 'darwin' ? sessionOnMac(pid) : undefined });
-      }
-    }
-    return rows;
-  } catch {
-    return [];
-  }
-}
-
 export function wrapPipeFallbackWithSetsid(
   spawnArgv: readonly string[],
   sandboxedWithBwrap: boolean,
@@ -173,91 +138,15 @@ export function wrapPipeFallbackWithSetsid(
   return { argv: spawnArgv, isolatedSession: false };
 }
 
-function collectBsdDescendantPids(rootPid: number, runPsSync: PosixPsRunner): number[] {
-  if (process.platform === 'win32' || process.platform === 'linux' || !Number.isInteger(rootPid) || rootPid <= 1) {
-    return [];
-  }
-  const rows = collectPosixPsRows(runPsSync);
-  if (rows.length === 0) return [];
-  const childrenByParent = new Map<number, number[]>();
-  for (const row of rows) {
-    let list = childrenByParent.get(row.ppid);
-    if (!list) {
-      list = [];
-      childrenByParent.set(row.ppid, list);
-    }
-    list.push(row.pid);
-  }
-  const visited = new Set<number>([rootPid, process.pid]);
-  const order: number[] = [];
-  const walk = (pid: number): void => {
-    const children = childrenByParent.get(pid);
-    if (!children) return;
-    for (const childPid of children) {
-      if (!Number.isInteger(childPid) || childPid <= 1 || visited.has(childPid)) continue;
-      visited.add(childPid);
-      walk(childPid);
-      order.push(childPid);
-    }
-  };
-  walk(rootPid);
-  return order;
+/** All that runs below these processes on macOS, bottom-up. The system says it without `ps`, which everything else would wait for. */
+function collectMacDescendants(...pids: readonly number[]): TrackedProcess[] {
+  return numbersBelow(...pids.filter((pid) => pid > 1)).toReversed().filter((pid) => pid !== process.pid).map((pid) => ({ pid }));
 }
 
-export function selectBsdSessionOrphansFromRows(
-  rows: readonly PosixPsRow[],
-  sessionLeaderPid: number,
-  ownPid: number,
-): TrackedProcess[] {
-  if (rows.length === 0 || !Number.isInteger(sessionLeaderPid) || sessionLeaderPid <= 1) {
-    return [];
-  }
-  const childrenByParent = new Map<number, number[]>();
-  const seeds: number[] = [];
-  for (const row of rows) {
-    let list = childrenByParent.get(row.ppid);
-    if (!list) {
-      list = [];
-      childrenByParent.set(row.ppid, list);
-    }
-    list.push(row.pid);
-    // Each job of a shell has a group of its own, so the session counts as well.
-    const isOfTerminal = row.pgid === sessionLeaderPid || row.sid === sessionLeaderPid;
-    if (isOfTerminal && row.pid !== ownPid && row.pid !== sessionLeaderPid) {
-      seeds.push(row.pid);
-    }
-  }
-  const visited = new Set<number>([sessionLeaderPid, ownPid]);
-  const order: TrackedProcess[] = [];
-  const walk = (pid: number): void => {
-    const children = childrenByParent.get(pid);
-    if (children) {
-      for (const childPid of children) {
-        if (!Number.isInteger(childPid) || childPid <= 1 || visited.has(childPid)) continue;
-        visited.add(childPid);
-        walk(childPid);
-        order.push({ pid: childPid });
-      }
-    }
-  };
-  for (const seedPid of seeds) {
-    if (visited.has(seedPid)) continue;
-    visited.add(seedPid);
-    walk(seedPid);
-    order.push({ pid: seedPid });
-  }
-  return order;
-}
-
-function collectBsdSessionOrphans(
-  sessionLeaderPid: number,
-  runPsSync: PosixPsRunner,
-): TrackedProcess[] {
-  if (process.platform === 'win32' || process.platform === 'linux' || !Number.isInteger(sessionLeaderPid) || sessionLeaderPid <= 1) {
-    return [];
-  }
-  const rows = collectPosixPsRows(runPsSync);
-  return selectBsdSessionOrphansFromRows(rows, sessionLeaderPid, process.pid);
+/** All in the session of a terminal on macOS, where each job of its shell has a group of its own, and all below those. */
+function collectMacSessionOrphans(sessionLeaderPid: number): TrackedProcess[] {
+  const members = inSessionOnMac(sessionLeaderPid).filter((pid) => pid !== sessionLeaderPid);
+  return [...collectMacDescendants(...members), ...members.map((pid) => ({ pid }))];
 }
 
 /**
@@ -295,11 +184,7 @@ function collectLinuxSessionOrphans(sessionLeaderPid: number, leaderStartTime?: 
   return out;
 }
 
-export function snapshotProcessSubtree(
-  rootPid: number,
-  runPsSync: PosixPsRunner,
-  expectedRootStartTime?: string,
-): TrackedProcess[] {
+export function snapshotProcessSubtree(rootPid: number, expectedRootStartTime?: string): TrackedProcess[] {
   if (process.platform === 'linux') {
     if (expectedRootStartTime !== undefined && readLinuxProcStartTime(rootPid) !== expectedRootStartTime) {
       return [];
@@ -310,24 +195,14 @@ export function snapshotProcessSubtree(
       return startTime !== undefined ? { pid, startTime } : { pid };
     });
   }
-  if (process.platform !== 'win32') {
-    return collectBsdDescendantPids(rootPid, runPsSync).map((pid) => ({ pid }));
-  }
-  return [];
+  return process.platform === 'darwin' ? collectMacDescendants(rootPid) : [];
 }
 
-export function collectSessionOrphans(
-  sessionLeaderPid: number,
-  runPsSync: PosixPsRunner,
-  leaderStartTime?: string,
-): TrackedProcess[] {
+export function collectSessionOrphans(sessionLeaderPid: number, leaderStartTime?: string): TrackedProcess[] {
   if (process.platform === 'linux') {
     return collectLinuxSessionOrphans(sessionLeaderPid, leaderStartTime);
   }
-  if (process.platform !== 'win32') {
-    return collectBsdSessionOrphans(sessionLeaderPid, runPsSync);
-  }
-  return [];
+  return process.platform === 'darwin' ? collectMacSessionOrphans(sessionLeaderPid) : [];
 }
 
 export function isLinuxRootPidRecycled(rootPid: number | undefined, rootStartTime: string | undefined): boolean {
@@ -403,7 +278,6 @@ export function signalProcessSubtree(
   proc: Bun.Subprocess,
   signal: NodeJS.Signals,
   opts: SignalSubtreeOptions,
-  runPsSync: PosixPsRunner,
 ): void {
   const pid = proc.pid;
   if (process.platform !== 'win32' && typeof pid === 'number' && pid > 1) {
@@ -414,7 +288,7 @@ export function signalProcessSubtree(
       }
     }
     if (opts.rootAliveAndSame) {
-      for (const item of snapshotProcessSubtree(pid, runPsSync, opts.rootStartTime)) {
+      for (const item of snapshotProcessSubtree(pid, opts.rootStartTime)) {
         if (!merged.has(item.pid)) {
           merged.set(item.pid, item);
         }

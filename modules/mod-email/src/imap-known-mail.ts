@@ -4,11 +4,11 @@ import { redactLocalText } from '@goodvibes/redaction';
 import { roomForGrowing } from '@goodvibes/sandbox';
 import { sanitizeInboundHeader } from './headers-and-attachments.ts';
 import {
-  inlineImapListChunks,
   parseImapFetchItems,
   parseImapSelectMetadata,
   parseListedMailboxes,
   quoteImapString,
+  withLiteral,
 } from './imap-protocol.ts';
 import { signIn, type ImapSession } from './imap-session.ts';
 import { mailDate, parseHeaderBlock, readSectionPiece, shownHeaders, type ImapMailbox } from './imap.ts';
@@ -136,7 +136,7 @@ async function readKnownMails<M extends KnownMail, T>(
       await searchOpenMailbox();
     }
     const list = wanted().length > 0 ? await askAbout(wanted(), () => ask('LIST "" "*"')) : undefined;
-    for (const name of otherMailboxes(inlineImapListChunks(list ?? []))) {
+    for (const name of otherMailboxes((list ?? []).map(withLiteral))) {
       if (wanted().length > 0 && await open(quoteImapString(name, 'mailbox'), wanted())) await searchOpenMailbox();
     }
     for (const mail of found.keys()) refused.delete(mail);
@@ -149,7 +149,7 @@ async function readKnownMails<M extends KnownMail, T>(
   }
 }
 
-/** A little less than the most a server may send at once. */
+/** So much of a file or text is asked for at once. */
 const PIECE_BYTES = 200 * 1024;
 /** So many pieces are asked for before the first of them is here; a server far away is then not waited for each time. */
 const PIECES_AHEAD = 4;
@@ -227,10 +227,10 @@ export async function readStoredImapMails<M extends KnownMail & { readonly isTex
   const { found, refused, lost } = await readKnownMails(mailbox, mails, async (connection, uid, stored): Promise<FoundMail | undefined> => {
     const { send, answerTo } = connection;
     const structureTag = send(`UID FETCH ${uid} (UID INTERNALDATE BODYSTRUCTURE)`);
-    const headerTag = send(`UID FETCH ${uid} (BODY.PEEK[HEADER.FIELDS (FROM TO REPLY-TO SUBJECT DATE MESSAGE-ID CONTENT-TYPE)]<0.32768>)`);
+    const headerTag = send(`UID FETCH ${uid} (BODY.PEEK[HEADER.FIELDS (FROM TO REPLY-TO SUBJECT DATE MESSAGE-ID CONTENT-TYPE)])`);
     const answers = [await answerTo(structureTag), await answerTo(headerTag)] as const;
     for (const { isOk, status } of answers) if (!isOk) throw new NotSentError(status);
-    const lines = inlineImapListChunks(answers[0].chunks);
+    const lines = answers[0].chunks.map(withLiteral);
     const header = answers[1].chunks.find((c) => c.literalBytes && /\bBODY\[HEADER\b/i.test(c.line))?.literalBytes;
     const at = lines.findIndex((line) => /^\*\s+\d+\s+FETCH\b.*\bBODYSTRUCTURE\b/i.test(line));
     const items = at === -1 ? undefined : parseImapFetchItems(lines.slice(at, -1).join(''));

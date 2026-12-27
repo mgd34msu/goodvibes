@@ -90,7 +90,7 @@ export async function pageOfMails(reads: TableReads, { folder, query = '', limit
     wanted.push({
       folded: foldSearchText(word),
       rows: await reads.rowsWithWord(MAIL_TEXTS, word, signal),
-      pieces: pieces.length > 0 ? await reads.rowsWithWord(TEXT_PIECES, word, signal) : new Set(),
+      pieces: pieces.length > 0 ? await reads.rowsWithWord(TEXT_PIECES, word, signal) : new Set<number>(),
     });
   }
   return doInSteps((function* () {

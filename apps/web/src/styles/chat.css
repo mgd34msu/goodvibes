@@ -274,6 +274,11 @@ pre.gv-reply-note {
   opacity: 1;
 }
 
+/* A finger doesn't hover: it would press them unseen, also on a laptop that has a mouse beside its touch screen. */
+@media (any-pointer: coarse) {
+  .gv-msg-actions { opacity: 1; }
+}
+
 /* Collapsible Tool Cards (v3 sleek disclosure line) */
 .gv-tool-card {
   margin: 2px 0;

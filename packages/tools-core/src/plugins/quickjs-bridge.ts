@@ -523,7 +523,8 @@ export async function createQuickJsVmSession(
     }
     disposeRejectors.clear();
     refusalRegistry.clear();
-    if (!wasmFault) {
+    // The sandbox has its memory to itself, which goes with it. When it ran out, QuickJS can't free what is in it one by one.
+    if (!wasmFault && !hostOom) {
       cancelPendingDeferreds();
       for (const h of [...retainedHandles]) {
         try { h.dispose(); } catch { /* ignore */ }

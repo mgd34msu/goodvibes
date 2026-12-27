@@ -917,6 +917,13 @@ interface ShellTokens {
   /** Where a here-document or an array in it ends elsewhere, see `otherReadings`. */
   readonly endsOtherwise: ParenMemo['endsOtherwise'];
   readonly text: string;
+  readonly comments: readonly Comment[];
+}
+
+/** From its `#` to the end of the line. Those in `$( )` aren't among them. */
+export interface Comment {
+  readonly at: number;
+  readonly end: number;
 }
 
 interface OtherReadings {
@@ -996,6 +1003,7 @@ function readTokens(rawInput: string, maxTokens: number): ShellTokens & { readon
   const memo = pinParenMemo(input);
   try {
   const tokens: ShellToken[] = [];
+  const comments: Comment[] = [];
   const pendingHeredocs: PendingHeredoc[] = [];
   let awaitingHeredocOp: '<<' | '<<-' | undefined;
   let atAssignmentPos = true;
@@ -1095,6 +1103,7 @@ function readTokens(rawInput: string, maxTokens: number): ShellTokens & { readon
     // Comment to end of line
     if (ch === '#') {
       const nl = input.indexOf('\n', i);
+      comments.push({ at: i, end: nl < 0 ? input.length : nl });
       if (nl < 0) break;
       i = nl;
       continue;
@@ -1438,7 +1447,7 @@ function readTokens(rawInput: string, maxTokens: number): ShellTokens & { readon
 
   return {
     tokens, truncated: truncated || isHeredocUnclear || stripOverflow.truncated, readable: truncated ? wholeLines : tokens.length, isTooDeep: memoHasBudgetExceeded(memo),
-    endsOtherwise: memo.endsOtherwise, ends: memo.ends, text: input,
+    endsOtherwise: memo.endsOtherwise, ends: memo.ends, text: input, comments,
   };
   } finally {
     unpinParenMemo(memo);

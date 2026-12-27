@@ -111,7 +111,7 @@ const COMMANDS_TOGETHER = 200;
 const MAX_NESTED = 12;
 const MAX_NESTED_VALUES = 40;
 /** So that neither a text nor what it carries out can use up the stack. */
-const MAX_NODE_DEPTH = 200;
+const MAX_NODE_DEPTH = 1_000;
 const MAX_DEPTH = 1_000;
 const MIN_NODES = 16_384;
 /** As long as a script can be. Of a longer value is kept what matters in it. */
@@ -214,7 +214,7 @@ const MAKES_TEXT_RE = /base64|\$\{!/;
 const NAME_GOES_ON_RE = /\$\{?\w*[\uE100-\uEFFF]/;
 /** What stands behind it holds for what comes later. */
 const SETS_RE = /(?:^|[\s\uE002;&|("'])(?:[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=|(?:set|read|cd|pushd|for|mapfile|readarray|export|declare|local|typeset|readonly|printf)[\s\uE002])/;
-const PRINTS_RE = /(?:^|[\s\uE002;&|("'/])(?:echo|printf|xargs|which|type)(?=$|[\s\uE002;&|)"'])/;
+const PRINTS_RE = /(?:^|[\s\uE002;&|("'/])(?:echo|printf|xargs|which|type|pwd|dirname|basename)(?=$|[\s\uE002;&|)"'])/;
 const RUNS_FILES_RE = /(?:^|[\s\uE002;&|("'/])(?:(?:ba|da|z|k|mk|a|ya|fi)?sh|source|\.)(?=$|[\s\uE002;&|)"'])/;
 const WORDS_RE = /[^\s\uE002\uE003;&|()<>"'`$={}]+/g;
 const PATHS_RE = /[^\s\uE002\uE003;&|()<>"'`$={}]*[/*?[][^\s\uE002\uE003;&|()<>"'`$={}]*/g;
@@ -2076,6 +2076,17 @@ class Reader {
       }
       case 'which':
       case 'type': return this.say(world, `${asText(this.texts, args.at(-1) ?? '')}\n`);
+      case 'pwd': return this.say(world, `${this.known(this.get(world, 'PWD') ?? UNKNOWN)}\n`);
+      case 'dirname':
+      case 'basename': {
+        const path = args[0] === '--' ? args[1] : args.length === 1 ? args[0] : undefined;
+        if (path === undefined || this.isOpen(path) || /^-./.test(path)) return this.say(world, undefined);
+        return this.say(world, this.texts.mapped(this.known(this.plain(asText(this.texts, path))), world.ways, (each) => {
+          const [, folder = '', last = ''] = /^([^]*\/)?([^/]*)\/*$/.exec(each) ?? [];
+          if (isUnknown(last) || each.includes(UNSET)) return `${UNKNOWN}\n`;
+          return `${base === 'basename' ? last || each.slice(0, 1) : folder === '' && last !== '' ? '.' : folder.replace(/\/+$/, '') || (each && '/') || '.'}\n`;
+        }));
+      }
       case 'tee': {
         const input = world.input === undefined ? `${UNKNOWN}\n` : this.known(world.input);
         this.note([name, ...args], world);

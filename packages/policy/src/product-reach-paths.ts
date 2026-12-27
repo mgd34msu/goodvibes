@@ -121,6 +121,8 @@ export interface ProductReachInput {
   readonly env?:Readonly<Record<string, string | undefined>> | undefined;
   /** What the scripts of the command find in TMPDIR, TEMP and TMP. */
   readonly knownFolders?: KnownFolders | undefined;
+  /** The scripts of the command are read like a typed one: with known values filled in, and `x` for what is only text. */
+  readonly scriptsInPlainForm?: boolean | undefined;
   /** Whether the command runs inside a verified OS sandbox (`bwrap`/`seatbelt`). When not `true`, unsandboxed build/run/binary guards fail closed. */
   readonly sandboxed?: boolean | undefined;
 }
@@ -1146,12 +1148,17 @@ const MAX_ASSIGNED_VAR_CHARS = 4 * 1024 * 1024;
  */
 const OPAQUE_ASSIGNED_VAR_MARKER = '$(__gv_opaque_var__)';
 
+const variablesIn = (text: string): string[] => Array.from(text.matchAll(/\$(?:\{!?)?([A-Za-z_]\w*)/g), (found) => found[1]!);
+
 export function buildShellAssignedVarMap(
   assignments: readonly string[],
   env?: Readonly<Record<string, string | undefined>>,
 ): Map<string, string[]> {
   const map = new Map<string, string[]>();
-  const addVal = (name: string, val: string): void => {
+  /** The names that stand in the values of each name, and all of them together. */
+  const namesIn = new Map<string, Set<string>>();
+  const standInValues = new Set<string>();
+  const put = (name: string, val: string): void => {
     let list = map.get(name);
     if (!list) {
       list = [];
@@ -1159,12 +1166,44 @@ export function buildShellAssignedVarMap(
     }
     if (list.length < MAX_ASSIGNED_VALUES_PER_VAR && !list.includes(val)) {
       list.push(val);
+      if (!val.includes('$')) return;
+      const named = namesIn.get(name) ?? new Set<string>();
+      namesIn.set(name, named);
+      for (const other of variablesIn(val)) {
+        named.add(other);
+        standInValues.add(other);
+      }
     }
+  };
+  /** The names over which `val` leads back to `name`, as `${D%/}` does in `D=${D%/}`. */
+  const circleOf = (name: string, val: string): ReadonlySet<string> => {
+    const from = variablesIn(val);
+    if (!from.includes(name) && !standInValues.has(name)) return new Set();
+    const cameFrom = new Map<string, string[]>(from.map((one) => [one, []]));
+    for (const one of cameFrom.keys()) {
+      for (const other of one === name ? [] : namesIn.get(one) ?? []) {
+        const known = cameFrom.get(other);
+        if (known) known.push(one);
+        else cameFrom.set(other, [one]);
+      }
+    }
+    const circle = new Set(cameFrom.has(name) ? [name] : []);
+    for (const one of circle) for (const before of cameFrom.get(one) ?? []) circle.add(before);
+    return circle;
+  };
+  /** A value that names its own variable takes what that one held until then. Put in as it stands, it would never come to an end. */
+  const addVal = (name: string, val: string): void => {
+    const circle = val.includes('$') ? circleOf(name, val) : undefined;
+    if (!circle?.size) return put(name, val);
+    if (map.get(name)?.length === MAX_ASSIGNED_VALUES_PER_VAR) return;
+    const { values, truncated, ...unclear } = expandShellAssignedVars(val, map, '', '', circle);
+    for (const one of truncated ? [] : values) put(name, one);
+    if (truncated || Object.values(unclear).includes(true)) put(name, OPAQUE_ASSIGNED_VAR_MARKER);
   };
   if (env) {
     for (const [k, v] of Object.entries(env)) {
       if (typeof v === 'string' && v.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
-        addVal(k, v);
+        put(k, v);
       }
     }
   }
@@ -1292,6 +1331,7 @@ export function buildShellAssignedVarMap(
         for (const p of snapshot) {
           addVal(varName, `${p}${val}`);
         }
+        continue;
       }
     }
     addVal(varName, val);
@@ -1313,6 +1353,8 @@ export function expandShellAssignedVars(
   assignedValues: ReadonlyMap<string, readonly string[]>,
   homeDir: string,
   baseDir: string,
+  /** Every other name stays as it stands. */
+  only?: ReadonlySet<string>,
 ): {
   readonly values: readonly string[];
   readonly truncated: boolean;
@@ -1383,6 +1425,10 @@ export function expandShellAssignedVars(
         const matchEnd = matchStart + m[0].length;
         const isIndirect = hasClosingBrace && m[1] === '!';
         const varName = (hasClosingBrace ? (m[2] ?? m[5]) : m[1])!;
+        if (only && !only.has(varName)) {
+          searchFrom = matchEnd;
+          continue;
+        }
         const op = hasClosingBrace ? m[3] : undefined;
         const opArg = hasClosingBrace ? m[4] : undefined;
         const replacements: string[] = [];
@@ -1598,7 +1644,7 @@ export function expandShellAssignedVars(
           hasUnresolvedVar = true;
           // In POSIX/Bash, an unset variable without a non-empty fallback expands to empty string
           // (e.g. `/dev/s${UNSET}da` -> `/dev/sda`, `.en${UNSET}v` -> `.env`).
-          pushRep('');
+          if (op !== ':' || !/^[-=]./s.test(opArg ?? '')) pushRep('');
         }
         if (replacements.length > 0) {
           const prefix = cand.slice(0, matchStart);
@@ -1638,7 +1684,7 @@ export function expandShellAssignedVars(
     }
   }
   for (const cand of current) {
-    if (cand.includes('${')) {
+    if (!only && cand.includes('${')) {
       hasUnsupportedExpansion = true;
     }
     if (cand.includes('$(') || cand.includes('`')) {

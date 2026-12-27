@@ -4,6 +4,7 @@ import {
   isEnvAssignmentToken,
   isStandaloneRedirectOperator,
   tokenizeShell,
+  type Comment,
   type ShellToken,
   type ShellWord,
 } from './tokenizer.ts';
@@ -79,6 +80,7 @@ export interface ParseShellResult {
   readonly endsOtherwise: 'in bash' | 'in ksh' | undefined;
   /** The input without its line continuations, which each word's `at` counts in. */
   readonly text: string;
+  readonly comments: readonly Comment[];
 }
 
 export interface ParseShellFailure {
@@ -113,7 +115,7 @@ function parse(input: string, options: ParseOptions | undefined): ParseShellResu
   const maxNodes = Math.max(32, options?.maxNodes ?? MAX_SHELL_AST_NODES);
   const readsUnclosed = options?.readsUnclosed === true;
   const tellsWhatRuns = readsUnclosed || options?.readsWhatRuns === true;
-  const { tokens: allTokens, truncated, readable, isTooDeep, endsOtherwise, text } = tokenizeShell(input, maxNodes * 4);
+  const { tokens: allTokens, truncated, readable, isTooDeep, endsOtherwise, text, comments } = tokenizeShell(input, maxNodes * 4);
   if (truncated && !tellsWhatRuns) {
     return { ok: false, reason: 'truncated', endsOtherwise };
   }
@@ -778,5 +780,5 @@ function parse(input: string, options: ParseOptions | undefined): ParseShellResu
       ...(tellsWhatRuns && runs ? { runs } : {}),
     };
   }
-  return { ok: true, ast, truncated: false, endsOtherwise, text };
+  return { ok: true, ast, truncated: false, endsOtherwise, text, comments };
 }

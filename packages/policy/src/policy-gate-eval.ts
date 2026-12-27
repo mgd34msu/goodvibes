@@ -168,7 +168,19 @@ function checkAsWritten(
     const isAsWritten = plain === command && !knownFolders && !names;
     return checkOwnNeverRun(own, isAsWritten ? read : readForNeverRun(command, workspaceRoot, rawInput, undefined, names), workspaceRoot);
   };
-  return { builtIn: checkBuiltInNeverRun(read), withValues, checkOwn };
+  return { builtIn: builtInNeverRun(plain, workspaceRoot, rawInput, knownFolders, read), withValues, checkOwn };
+}
+
+/** What a script only prints or looks for isn't something it does. So before it is refused, it is read like a typed command. */
+function builtInNeverRun(
+  plain: string,
+  workspaceRoot: string | undefined,
+  rawInput: Readonly<Record<string, unknown>> | undefined,
+  knownFolders: KnownFolders | undefined,
+  read = readForNeverRun(plain, workspaceRoot, rawInput, knownFolders),
+): string | undefined {
+  return checkBuiltInNeverRun(read)
+    && checkBuiltInNeverRun(readForNeverRun(plain, workspaceRoot, rawInput, knownFolders, undefined, true));
 }
 
 const homeFolder = (): string => process.env['HOME']?.trim() || homedir();
@@ -181,6 +193,7 @@ function readForNeverRun(
   rawInput?: Readonly<Record<string, unknown>>,
   knownFolders?: KnownFolders,
   names?: readonly string[],
+  scriptsInPlainForm = false,
 ) {
   const { dirs: candidateCwds, hasExplicitWorkingDir } = resolveCandidateWorkingDirs(workspaceRoot, rawInput);
   const readScripts = Boolean(workspaceRoot) || hasExplicitWorkingDir;
@@ -199,6 +212,7 @@ function readForNeverRun(
         readScripts,
         knownFolders,
         names,
+        scriptsInPlainForm,
       },
       {
         onCode: (info) => {
@@ -222,12 +236,12 @@ function readForNeverRun(
     for (const prog of walked.programs) allPrograms.push(prog);
   }
 
-  const cmdCandidates = expandShellCommandCandidates(command, workspaceRoot, rawInput);
-  return { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, astUnread, leftOut, readScripts };
+  const cmdCandidates = expandShellCommandCandidates(command, workspaceRoot, rawInput, scriptsInPlainForm);
+  return { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, astUnread, leftOut, readScripts, scriptsInPlainForm };
 }
 
 function checkBuiltInNeverRun(read: NeverRunReading): string | undefined {
-  const { cmdCandidates, allPrograms, walkedByCwd, astUnread, readScripts } = read;
+  const { cmdCandidates, allPrograms, walkedByCwd, astUnread, readScripts, scriptsInPlainForm } = read;
   if (cmdCandidates.length === 0 && allPrograms.length === 0) return undefined;
   for (const { cwd, programs, assignments } of walkedByCwd) {
     if (hasCatastrophicRmInPrograms(programs, cwd, assignments) || cmdCandidates.some((c) => hasCatastrophicRm(c, cwd))) {
@@ -266,7 +280,7 @@ function checkBuiltInNeverRun(read: NeverRunReading): string | undefined {
       }
       recoveredWalks.push(`${baseCwd}\0${trimmedSub}`);
       recoveryBudget -= 1;
-      const subWalked = walkShellCommand(trimmedSub, { cwd: baseCwd, readScripts });
+      const subWalked = walkShellCommand(trimmedSub, { cwd: baseCwd, readScripts, scriptsInPlainForm });
       if (
         hasCatastrophicRmInPrograms(subWalked.programs, baseCwd, subWalked.assignments)
         || hasCatastrophicRm(trimmedSub, baseCwd)
@@ -689,12 +703,12 @@ export function readToItsEnd({ command: others, folders, before }: LongCheck, me
 }
 
 /** What was found is looked at each time: where its paths lead can have changed. */
-function checkFound({ knownFolders }: WithValues, { found, isWhole }: CarriedOut, onWork?: (steps: number) => void): string | undefined {
+function checkFound({ command, knownFolders }: WithValues, { found, isWhole }: CarriedOut, onWork?: (steps: number) => void): string | undefined {
   const everything = neverRunAtAll('deleting the whole system or your home folder');
   const check = (text: string, cwd: string): string | undefined => {
     onWork?.(text.length / CHARS_CHECKED_A_STEP);
     const plain = plainCommand(text, cwd);
-    return checkBuiltInNeverRun(readForNeverRun(plain, cwd, undefined, knownFolders))
+    return builtInNeverRun(plain, cwd, undefined, knownFolders)
       ?? (findDeletions({ commands: [text], inlineCode: [], cwd }).refused === everything ? everything : undefined);
   };
   for (const { commands, cwd } of found) {
@@ -705,7 +719,16 @@ function checkFound({ knownFolders }: WithValues, { found, isWhole }: CarriedOut
       if (reason !== undefined) return reason;
     }
   }
-  return isWhole ? undefined : 'This command does too much to be checked to its end for what is never run. Do it in smaller parts.';
+  return isWhole || !canDelete(command)
+    ? undefined
+    : 'This command does too much to be checked to its end for what is never run. Do it in smaller parts.';
+}
+
+/** Whether a command names a program that can do what is never run, or one that runs others, or runs one whose name isn't written there. */
+function canDelete(command: string): boolean {
+  const bare = command.replace(/["'\\]/g, '');
+  return /(?<![\w-])(?:rm|chmod|dd|find|mkfs|shred|wipefs|eval|xargs|source|base64|xxd|(?:ba|da|z|k|a|fi)?sh)(?![\w-])/.test(bare)
+    || /(?:^|[;&|({\n])\s*(?:[$`]|\.\s)/.test(bare);
 }
 
 const WHERE_YOU_SAID_SO: Readonly<Record<ApprovalScope, string>> = {
@@ -1015,7 +1038,7 @@ async function decideByRules(
 
   // 0e. Product-reach probe: actions touching GoodVibes binaries or ~/.goodvibes state are not approved by a rule.
   //     Pass raw commands (never quote-stripped `cmdCandidates`) so `reachesProductPastGate`'s built-in AST walker preserves POSIX quoting boundaries.
-  const productReach = reachesProductPastGate({
+  const reachInput = {
     sessionId: req.sessionId,
     toolName: req.toolName,
     workspaceRoot: req.workspaceRoot,
@@ -1026,7 +1049,12 @@ async function decideByRules(
     goodvibesHomes: req.goodvibesHomes,
     knownFolders,
     ...(req.sandboxed !== undefined ? { sandboxed: req.sandboxed } : {}),
-  });
+  };
+  const atFirst = reachesProductPastGate(reachInput);
+  // Before that counts, a script is read like a typed command.
+  const productReach = atFirst.reachesProduct && hasShellCommands && req.mode !== 'plan'
+    ? reachesProductPastGate({ ...reachInput, scriptsInPlainForm: true })
+    : atFirst;
   if (productReach.reachesProduct) {
     const isNonOwner = req.turnInputParty?.party === 'other';
     const mustDeny = req.mode === 'plan' || isNonOwner;
@@ -1045,8 +1073,16 @@ async function decideByRules(
 
   // 1. Destructive command rail (applies BEFORE Plan mode too; yolo may override non-catastrophic commands).
   if (plainCandidates.length > 0 && !noticed) {
+    let withPlainScripts: readonly string[] | undefined;
+    const doesIt = (test: (command: string) => boolean): boolean => {
+      if (!plainCandidates.some(test)) return false;
+      withPlainScripts ??= req.mode === 'plan'
+        ? plainCandidates
+        : plainCommands.flatMap((c) => expandShellCommandCandidates(c, req.workspaceRoot, req.rawInput, true));
+      return withPlainScripts.some(test);
+    };
     for (const { test, label } of DESTRUCTIVE_COMMAND_PATTERNS) {
-      if (plainCandidates.some((c) => test(c))) {
+      if (doesIt(test)) {
         if (req.mode === 'yolo') {
           return { action: 'allow', reason: `Runs at YOLO (${label}).`, decidedBy: 'rule' };
         }

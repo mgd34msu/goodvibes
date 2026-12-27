@@ -416,7 +416,12 @@ function expandProgramArgCandidates(
   assignedMap: ReadonlyMap<string, readonly string[]>,
   homeDir: string,
   cwd: string,
-): { readonly combos: readonly (readonly ExpandedArgToken[])[]; readonly truncated: boolean } {
+): {
+  readonly combos: readonly (readonly ExpandedArgToken[])[];
+  readonly truncated: boolean;
+  /** All that each word can be, in one line: where there are too many combinations, one of them does nothing that this doesn't. */
+  readonly all: readonly ExpandedArgToken[];
+} {
   // Fast O(N) path when no argument is dynamically built
   let anyBuilt = false;
   for (let idx = 0; idx < prog.args.length; idx += 1) {
@@ -434,11 +439,12 @@ function expandProgramArgCandidates(
       argIdx: idx,
       ...(prog.words[idx + 1]?.hasUnquotedGlob ? { hasUnquotedGlob: prog.words[idx + 1]!.raw } : {}),
     }));
-    return { combos: [single], truncated: false };
+    return { combos: [single], truncated: false, all: single };
   }
 
   const MAX_COMBOS = 16;
   let combos: ExpandedArgToken[][] = [[]];
+  const all: ExpandedArgToken[] = [];
   let truncated = false;
   for (let idx = 0; idx < prog.args.length; idx += 1) {
     const tok = prog.args[idx]!;
@@ -481,6 +487,8 @@ function expandProgramArgCandidates(
         pushChoice([{ value: tok, built: true, unresolved: true, canSplit, argIdx: idx, ...globFlag }]);
       }
     }
+    // The end of the options is only certain where the word can be nothing else.
+    for (const item of choices.flat()) if (choices.length === 1 || item.value !== '--') all.push(item);
     if (choices.length === 1) {
       const only = choices[0]!;
       if (only.length > 0) {
@@ -503,7 +511,7 @@ function expandProgramArgCandidates(
       combos = nextCombos;
     }
   }
-  return { combos, truncated };
+  return { combos, truncated, all };
 }
 
 const WORDS_MATTER: ReadonlySet<string> = new Set(['rm', 'chmod', 'tee', 'dd', 'find']);
@@ -531,8 +539,7 @@ export function hasCatastrophicRmInPrograms(
   for (const prog of eachOnce(programs.filter(({ program }) => program === 'rm'))) {
     const cwd = prog.cwd || defaultCwd;
     const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd);
-    if (expanded.truncated) return true;
-    for (const combo of expanded.combos) {
+    for (const combo of expanded.truncated ? [expanded.all] : expanded.combos) {
       let hasRecursive = false;
       const unresolvedPreDashArgIndices: number[] = [];
       let afterDoubleDash = false;

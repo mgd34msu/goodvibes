@@ -1,4 +1,4 @@
-import type { AttachmentRecord, EventEnvelope, QueuedMessageRecord, TurnUsage } from '@goodvibes/contracts';
+import type { AttachmentRecord, EventEnvelope, MessageRecord, QueuedMessageRecord, TurnUsage } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { ProgramActivities } from './program-activity.ts';
 
@@ -64,7 +64,14 @@ export class OwnReply {
     turnId: string | undefined,
     private readonly listeners: OwnReplyListeners,
     earlier: readonly EventEnvelope[],
+    before?: MessageRecord | undefined,
   ) {
+    if (before) {
+      if (before.turnId !== undefined) this.usedByTurn.set(before.turnId, before.usage);
+      this.beforePause = before.content && `${before.content}\n\n`;
+      this.written = this.beforePause;
+      this.turnFrom = this.written.length;
+    }
     if (turnId !== undefined) this.usedByTurn.set(turnId, undefined);
     if (turnId !== undefined && deps.engine.isCutOffByPause(sessionId, turnId)) {
       this.pausedTurnId = turnId;
@@ -103,10 +110,15 @@ export class OwnReply {
   static follow(
     deps: OwnReplyDeps,
     sessionId: string,
-    sent: { readonly messageId: string; readonly turnId?: string | undefined },
+    sent: {
+      readonly messageId: string;
+      readonly turnId?: string | undefined;
+      /** The reply that was cut off, and that this turn goes on with. */
+      readonly before?: MessageRecord | undefined;
+    },
     listeners: OwnReplyListeners = {},
   ): OwnReply {
-    return new OwnReply(deps, sessionId, sent.messageId, sent.turnId, listeners, []);
+    return new OwnReply(deps, sessionId, sent.messageId, sent.turnId, listeners, [], sent.before);
   }
 
   /** What has been written so far, and at the end the whole reply. */

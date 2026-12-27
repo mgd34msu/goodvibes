@@ -854,6 +854,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
             sandboxed: await daemon.hasOsContainment(),
             canIsolateNetwork: false,
             autonomous: p.approved !== true,
+            outlivesTurn: true,
             signal,
           });
         } finally {

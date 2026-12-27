@@ -15,6 +15,7 @@ import { foldersToWrite, writeChat, type WordsOfChat } from './chat-file.ts';
 import { cleanMessageInSteps, cleanValue, cleanWithFiles } from './clean-messages.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { containment, describeHandoffFolders, handoffTree, staysBehind, type FileHere } from './handoff-folders.ts';
+import { cleanMemory } from './moved-memory.ts';
 
 const MAX_NAME_CHARS = 80;
 /** What no app has asked for after so long is deleted: the app was closed before it had all of it. */
@@ -48,9 +49,10 @@ function wordsWithoutOwner(ctx: ExportRedactionContext): WordsOfChat {
   return {
     head: ({ sessions, folders, ...rest }) => ({
       ...rest,
-      sessions: sessions.map(({ session, contextEdits, security, instructions, ...one }) => ({
+      sessions: sessions.map(({ session, contextEdits, security, instructions, memory, ...one }) => ({
         ...one,
         ...(instructions === undefined ? {} : { instructions: short(instructions) }),
+        ...(memory ? { memory: cleanMemory(memory, ctx) } : {}),
         session: cleanValue(session, ctx),
         contextEdits: edits(contextEdits),
         security: cleanValue(security, ctx),

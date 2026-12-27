@@ -67,6 +67,7 @@ export function PluginPageView(props: PluginPageViewProps) {
           <div className="gv-row" style={{ gap: 8, flexWrap: 'wrap' }}>
             {panels !== undefined && panels.length > 0 && (
               <select
+                data-opens-panel
                 aria-label="Page"
                 className="gv-select"
                 value={openKey}

@@ -485,18 +485,14 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         });
         await pendingGate2;
       });
-      let approvalSeen2 = false;
+      const approvalRequested2 = Promise.withResolvers<void>();
       const unsub2 = sink2.subscribe((env) => {
-        if (env.event.type === 'approval.requested') approvalSeen2 = true;
+        if (env.event.type === 'approval.requested') approvalRequested2.resolve();
       });
       const turnStarted = engine2.sendMessage(sess2.id, 'go');
       expect(turnStarted.turnId).toBeTruthy();
-      // Wait microtasks for turn executor to enter gateToolAction and emit approval.requested
-      for (let i = 0; i < 20 && !approvalSeen2; i += 1) {
-        await Promise.resolve();
-      }
+      await approvalRequested2.promise;
       unsub2();
-      expect(approvalSeen2).toBe(true);
       expect(pendingGate2).toBeDefined();
       sink2.close();
       expect(() => engine2.dispose()).not.toThrow();

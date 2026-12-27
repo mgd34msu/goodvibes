@@ -45,7 +45,7 @@ test('the saved key of a provider goes to no server but the one it was saved for
     const { id } = spec;
     const [forOther, forIt] = await Promise.all([sentToSecond(spec, FIRST), sentToSecond(spec, SECOND)]);
     expect([id, forOther.requests.filter((request) => request.includes(KEY))]).toEqual([id, []]);
-    expect([id, forOther.said]).toEqual([id, expect.stringContaining('is not sent to https://second.example.test')]);
+    expect(forOther.said).toContain('is not sent to https://second.example.test');
     expect([id, forIt.requests.some((request) => request.includes(KEY))]).toEqual([id, true]);
   }));
 });

@@ -1,6 +1,14 @@
 import { Suspense, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkles, Trash2, X } from 'lucide-react';
-import { readWholeList, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import {
+  listTemplates,
+  readWholeList,
+  saveTemplate,
+  type ClientRuntimeState,
+  type GoodVibesClient,
+  type SavedTemplate,
+  type TemplateToSave,
+} from '@goodvibes/client-runtime';
 import { useTypedPlace } from '../lib/typed-place.ts';
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
@@ -10,6 +18,7 @@ import { countOf, isRead, useListReading, useReadingByItself, useReadings, type 
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-in-place-of-list.ts';
+import { useIsThere } from '../lib/use-on-change.ts';
 import { useStableCallback, type PagedList } from '../lib/use-paged-list.ts';
 import { ConsolidationReceipts } from './ConsolidationReceipts.tsx';
 import { KnowledgeEntry } from './KnowledgeEntry.tsx';
@@ -31,6 +40,7 @@ import { ReadingLine } from './ReadingLine.tsx';
 import { SkillHistory } from './SkillHistory.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 import { Tab } from './Tab.tsx';
+import { editOf, editsAfter, isTouched, TemplateRow, type TemplateEdit, type TemplateEdits } from './TemplateRow.tsx';
 
 const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
@@ -53,14 +63,6 @@ interface SkillItem {
 }
 /** A project can have a skill with the id of one for all projects. */
 const skillKey = (skill: SkillItem): string => `${skill.project ?? ''}:${skill.id}`;
-interface TemplateItem {
-  readonly id: string;
-  readonly name: string;
-  readonly scope?: 'global' | 'project' | undefined;
-  readonly projectId?: string | undefined;
-  readonly body: string;
-  readonly variables: readonly string[];
-}
 
 const TAB_MODULE: Record<LibraryTab, string> = {
   memory: 'mod-memory',
@@ -119,10 +121,15 @@ export function LibraryView(props: {
   const [skillPreview, setSkillPreview] = usePlaceState<{ id: string; name: string; content: string } | null>('skills.preview', null);
   const [historySkillId, setHistorySkillId] = usePlaceState<string | null>('skills.history', null);
 
-  const [templates, setTemplates] = useState<TemplateItem[]>([]);
+  const [templates, setTemplates] = useState<readonly SavedTemplate[]>([]);
   const [tplName, setTplName] = useState('');
   const [tplBody, setTplBody] = useState('');
-  const [renderModalTpl, setRenderModalTpl] = usePlaceState<TemplateItem | null>('templates.filling', null);
+  const [tplEdits, setTplEdits] = usePlaceState<TemplateEdits>('typed.templates.edits', {});
+  /** The one whose form was opened with the last press on Edit. */
+  const [begunTpl, setBegunTpl] = useState<string>();
+  /** What is being saved: the ID of a template, or `new`. */
+  const [savingTpl, setSavingTpl] = useState<string>();
+  const [renderModalTpl, setRenderModalTpl] = usePlaceState<SavedTemplate | null>('templates.filling', null);
   const [renderVars, setRenderVars] = useTypedPlace<Readonly<Record<string, string>>>(
     'typed.templates.values', {}, (now) => Object.fromEntries(Object.keys(now).map((name) => [name, ''])),
   );
@@ -157,7 +164,11 @@ export function LibraryView(props: {
   const skillReadGenRef = useRef(0);
   const renderModalGenRef = useRef(0);
   const renderingTplRef = useRef(false);
-  const mountedRef = useRef(true);
+  const isThere = useIsThere(() => {
+    hostGenRef.current += 1;
+    skillReadGenRef.current += 1;
+    renderModalGenRef.current += 1;
+  });
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
   const activeTabRef = useRef<LibraryTab>(tab);
@@ -165,7 +176,7 @@ export function LibraryView(props: {
   const prevClientRef = useRef<GoodVibesClient | null>(client);
   const hostGenRef = useRef(0);
   const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
-    mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+    isThere.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
   };
@@ -197,20 +208,9 @@ export function LibraryView(props: {
     },
   );
   const bookmarkList = bookmarks.list;
-  const { readings, load, read } = useReadings(client);
+  const { readings, load } = useReadings(client);
   const isTabOff = { memory: memories.reading, knowledge: entries.reading, bookmarks: bookmarks.reading, skills: readings['skills'], templates: readings['templates'] }[tab]?.isOff;
   const shown = client && isTabOff ? undefined : tab;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      hostGenRef.current += 1;
-      skillReadGenRef.current += 1;
-      renderModalGenRef.current += 1;
-      renderingTplRef.current = false;
-    };
-  }, []);
 
   const runGuardedMutation = async <T = unknown>(
     fn: (reqClient: GoodVibesClient) => Promise<T>,
@@ -246,6 +246,7 @@ export function LibraryView(props: {
       setSkillPreview(null);
       setHistorySkillId(null);
       setTemplates([]);
+      setTplEdits({});
       setRenderModalTpl(null);
       setRenderVars({});
       setLinkFromId('');
@@ -268,9 +269,12 @@ export function LibraryView(props: {
     }, why);
   };
 
-  const readTemplates = (why: WhyRead): Promise<void> => (
-    read<{ templates?: TemplateItem[] }>('templates', 'templates.list', {}, (res) => setTemplates(res.templates ?? []), why)
-  );
+  const readTemplates = (why: WhyRead): Promise<void> => load('templates', async (from, isNewest) => {
+    const all = await listTemplates((method, params, options) => from.call(method, params, options));
+    if (!isNewest()) return false;
+    setTemplates(all);
+    return true;
+  }, why);
   /** Any two entries can be linked, whatever the list shows at the moment. */
   const readTitles = (why: WhyRead): Promise<void> => load('titles', async (from, isNewest) => {
     const titles = await readWholeList(async (offset) => {
@@ -303,9 +307,10 @@ export function LibraryView(props: {
   };
 
   useEffect(() => {
-    setConfirmAction(null);
     skillReadGenRef.current += 1;
     if (tab !== 'skills') setHistorySkillId(null);
+    // A question ends when its tab or the page is left
+    return () => setConfirmAction(null);
   }, [tab, state.connection, activeCwd, client]);
   // The other tabs show one list, which reads itself
   useReadingByItself(client, isConnected, news[tab], (why) => {
@@ -315,6 +320,74 @@ export function LibraryView(props: {
   }, `${tab} ${activeCwd}`);
 
   // Escape dismissal for render modal is routed centrally via `useModalFocusTrap({ onEscape: closeRenderModal })`
+
+  /** Where another text would be replaced, the person is asked first. */
+  const saveTpl = async (template: TemplateToSave, onSaved: (saved: SavedTemplate, emptied: Emptied) => void): Promise<void> => {
+    setSavingTpl(template.id ?? 'new');
+    await runGuardedMutation(
+      (c) => saveTemplate((method, params, options) => c.call(method, params, options), template),
+      async (answer, emptied) => {
+        if ('question' in answer) {
+          setConfirmAction({
+            title: 'Replace Template?',
+            message: `${answer.why} ${answer.question}`,
+            confirmLabel: 'Replace',
+            danger: true,
+            run: () => saveTpl(answer.agreed, onSaved),
+          });
+          return;
+        }
+        onSaved(answer.saved, emptied);
+        await loadActive();
+        onNotify('Saved template', 'success');
+      },
+    );
+    setSavingTpl(undefined);
+  };
+  const saveEdit = useStableCallback((edit: TemplateEdit) => {
+    const { template: { id, projectId, updatedAt }, name, body } = edit;
+    void saveTpl({ id, projectId, updatedAt, name: name.trim(), body }, (saved) => setTplEdits((all) => editsAfter(all, edit, saved)));
+  });
+  const changeEdit = useStableCallback((edit: TemplateEdit) => setTplEdits((all) => ({ ...all, [edit.template.id]: edit })));
+  const closeEdit = useStableCallback((id: string) => setTplEdits(({ [id]: _, ...others }) => others));
+  const beginEdit = useStableCallback((template: SavedTemplate) => {
+    setBegunTpl(template.id);
+    changeEdit(editOf(template));
+  });
+  /** Sends it, once what is to be filled in was asked. */
+  const sendTpl = useStableCallback((template: SavedTemplate) => {
+    const { id, variables, projectId } = template;
+    if (variables.length > 0) {
+      renderModalGenRef.current += 1;
+      renderingTplRef.current = false;
+      setRenderingTpl(false);
+      setRenderVars(Object.fromEntries(variables.map((variable) => [variable, ''])));
+      setRenderModalTpl(template);
+      return;
+    }
+    // The text as it is saved can have a head, and take in other templates.
+    void runGuardedMutation(
+      (c) => c.call<{ rendered: string }>('templates.render', { nameOrId: id, values: {}, ...(projectId ? { projectId } : {}) }),
+      ({ rendered }) => onInsertPrompt(rendered),
+    );
+  });
+  const confirmDeleteTpl = useStableCallback(({ id, name }: SavedTemplate) => setConfirmAction({
+    title: 'Delete Template?',
+    message: `The template "${name}" is deleted for good.`,
+    confirmLabel: 'Delete Template',
+    danger: true,
+    run: () => runGuardedMutation(
+      (c) => c.call('templates.delete', { id }),
+      () => {
+        closeEdit(id);
+        return loadActive();
+      },
+    ),
+  }));
+  /** Those with changes that were typed before they were deleted elsewhere. */
+  const deletedTpls = isRead(readings['templates'])
+    ? Object.values(tplEdits).filter((edit) => isTouched(edit) && templates.every(({ id }) => id !== edit.template.id)).map(({ template }) => template)
+    : [];
 
   const confirmDeleteMemory = useStableCallback((m: MemoryItem) => setConfirmAction({
     title: 'Delete Memory?',
@@ -743,78 +816,40 @@ export function LibraryView(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!tplName.trim() || !tplBody.trim()}
-                  onClick={() => void runGuardedMutation(
-                    (c) => c.call('templates.save', { name: tplName.trim(), body: tplBody.trim() }),
-                    async (_, emptied) => {
-                      setTplName(emptied(tplName));
-                      setTplBody(emptied(tplBody));
-                      await loadActive();
-                      onNotify('Saved template', 'success');
-                    },
-                  )}
+                  disabled={savingTpl === 'new' || !tplName.trim() || !tplBody.trim()}
+                  onClick={() => void saveTpl({ name: tplName.trim(), body: tplBody.trim() }, (_, emptied) => {
+                    setTplName(emptied(tplName));
+                    setTplBody(emptied(tplBody));
+                  })}
                 >
-                  Save Template
+                  {savingTpl === 'new' ? 'Saving…' : 'Save Template'}
                 </button>
               </div>
               <div className="gv-card">
                 <strong>Saved Templates{countOf(templates.length)}</strong>
                 <ReadingLine reading={readings['templates']} what="The templates" onLoad={() => void readTemplates({ isByPerson: true })} />
                 {isRead(readings['templates']) && templates.length === 0 && <div className="gv-muted">No templates saved yet.</div>}
-                {templates.map((t) => (
-                  <div key={t.id} className="gv-card" data-row={t.id}>
-                    <div className="gv-row-between">
-                      <div className="gv-row" style={{ gap: 6, minWidth: 0 }}>
-                        <strong className="gv-truncate">{t.name}</strong>
-                        {t.scope === 'project' && <span className="gv-pill">This Project</span>}
-                      </div>
-                      <div className="gv-row">
-                        <button
-                          type="button"
-                          className="gv-btn"
-                          onClick={() => {
-                            if (t.variables && t.variables.length > 0) {
-                              const init: Record<string, string> = {};
-                              for (const v of t.variables) init[v] = '';
-                              renderModalGenRef.current += 1;
-                              renderingTplRef.current = false;
-                              setRenderingTpl(false);
-                              setRenderVars(init);
-                              setRenderModalTpl(t);
-                            } else {
-                              // The text as it is saved can have a head, and take in other templates.
-                              void runGuardedMutation(
-                                (c) => c.call<{ rendered: string }>('templates.render', { nameOrId: t.id, values: {}, ...(t.projectId ? { projectId: t.projectId } : {}) }),
-                                ({ rendered }) => onInsertPrompt(rendered),
-                              );
-                            }
-                          }}
-                        >
-                          {t.variables?.length ? 'Fill In and Send' : 'Send in Chat'}
-                        </button>
-                        <button
-                          type="button"
-                          className="gv-icon-btn"
-                          title="Delete template"
-                          aria-label={`Delete template ${t.name}`}
-                          onClick={() => setConfirmAction({
-                            title: 'Delete Template?',
-                            message: `The template "${t.name}" is deleted for good.`,
-                            confirmLabel: 'Delete Template',
-                            danger: true,
-                            run: () => runGuardedMutation(
-                              (c) => c.call('templates.delete', { id: t.id }),
-                              () => loadActive(),
-                            ),
-                          })}
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      </div>
-                    </div>
-                    <pre className="gv-code">{t.body}</pre>
-                  </div>
-                ))}
+                {[...deletedTpls, ...templates].map((t, at) => {
+                  const kept = tplEdits[t.id];
+                  return (
+                    <TemplateRow
+                      key={t.id}
+                      template={t}
+                      projectName={t.projectId && state.projects.find(({ id }) => id === t.projectId)?.name}
+                      // Until something is typed, the form shows the template as it is now
+                      edit={kept && !isTouched(kept) ? editOf(t) : kept}
+                      isDeleted={at < deletedTpls.length}
+                      isBegun={begunTpl === t.id}
+                      isSaving={savingTpl === t.id}
+                      onSend={sendTpl}
+                      onEdit={beginEdit}
+                      onDelete={confirmDeleteTpl}
+                      onChange={changeEdit}
+                      onSave={saveEdit}
+                      onCancel={closeEdit}
+                    />
+                  );
+                })}
               </div>
             </div>
           )}</Tab>

@@ -1446,6 +1446,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.db.query('DELETE FROM permission_rules WHERE session_id = ?').run(sessionId);
     this.db.query('DELETE FROM settings WHERE key = ?').run(`session.overrides.${sessionId}`);
     treeDurable.deleteDurableSessionRowsInDb(this.db, sessionId);
+    this.toolMemory.forget(sessionId);
     this.transcript.forget();
     const { changes } = this.db.query(
       'DELETE FROM outbox WHERE session_id = ? OR INSTR(payload_json, ?) > 0',

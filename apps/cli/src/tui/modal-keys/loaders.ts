@@ -1,5 +1,5 @@
 import { relative, resolve } from 'node:path';
-import { channelKindName, channelListener, contractRounds, isUnknownMethod, listeningText, missingSecretsText, readWholeList, unchangeableReason, whyNotDone, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
+import { channelKindName, channelListener, contractRounds, isUnknownMethod, listeningText, listTemplates, missingSecretsText, readWholeList, unchangeableReason, whyNotDone, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
   firstChars,
   hiddenPartLine,
@@ -30,7 +30,6 @@ import {
   SETTINGS_TOPICS,
   type ChangedFileEntry,
   type ChangesViewScope,
-  type FillableTemplate,
   type McpWorkspaceServerEntry,
   type ResourceInspectorItem,
   type SettingsModalEntry,
@@ -576,14 +575,14 @@ async function readResourceInspector(
       };
     }
     case 'templates': {
-      const { templates } = await callAutoEnableRpc<{ templates: Array<FillableTemplate & { body: string }> }>(tui, 'mod-templates', 'templates.list', {}).catch(otherwise({ templates: [] }));
+      const templates = await listTemplates((method, params) => callAutoEnableRpc(tui, 'mod-templates', method, params)).catch(otherwise([]));
       return {
         title: 'Templates',
         emptyMessage: 'There are no templates yet.',
-        primaryHint: 'put it into the message',
+        primaryHint: 'use or change it',
         deleteHint: 'delete',
-        items: templates.map(({ body, ...template }) => {
-          const { id, name, variables, projectId } = template;
+        items: templates.map((template) => {
+          const { id, name, body, variables, projectId } = template;
           return {
             id,
             label: name,

@@ -55,10 +55,12 @@ export type RefusalCode =
   | 'ANSWERS_WRONG'
   | 'APPROVAL_NEEDED'
   | 'BRANCH_NOT_THERE'
+  | 'CHANGED_SINCE'
   | 'CHANNEL_MOVED'
   | 'CHAT_FILES_MISSING'
   | 'CUT_OFF_BY_END'
   | 'FORBIDDEN'
+  | 'NAME_TAKEN'
   | 'NEEDS_CLIENT_ID'
   | 'NEEDS_HTTPS'
   | 'NO_ADDRESS'
@@ -111,6 +113,14 @@ export type CallFate =
    * made less than `knowsForMs` ago, which is how far back the service knows of all calls.
    */
   | { readonly state: 'unknown'; readonly canRepeat: boolean; readonly knowsForMs: number };
+
+/**
+ * The answer to a call that takes long, when its client gets its events over the stream that it named (`?stream=`). A
+ * browser has six connections to one address, for all its tabs, and each such call would hold one of them until it ends.
+ * That it has ended comes over the stream (`CALL_ENDED`, with its `callId`), and the client then asks what came of it.
+ */
+export const ANSWER_LATER_STATUS = 202;
+export const CALL_ENDED = 'call.ended';
 
 /** What the service says about the reply to a message (`turn.outcome`), for a client that may have missed what became of it. */
 export interface TurnOutcome {

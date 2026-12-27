@@ -58,6 +58,14 @@ export interface JiraSearch {
   readonly jqlIfRefused?: string | undefined;
 }
 
+/** A list or a function behind `in`, what a field is, what became of one whose changes Jira keeps, or an order. */
+const LIKE_JQL = new RegExp([
+  String.raw`\bin(?:\s+\w+)?\s*\(`,
+  String.raw`\b(?:is|was|changed)\b.*\b(?:empty|null|by|after|before|during|from|to)\b`,
+  String.raw`\b(?:assignee|fixversion|priority|reporter|resolution|status)\s+(?:was|changed)\b`,
+  String.raw`\border\s+by\b`,
+].join('|'), 'i');
+
 /**
  * What is looked for: the language of Jira can be typed, the key of an issue, or just words. Words can look like one of
  * the others, as "page is empty after reload" and "utf-8" do, and only Jira knows which it is.
@@ -70,9 +78,7 @@ export function jiraSearchFor(typed: string): JiraSearch {
   if (words === '') return { jql: MY_OPEN_JIRA_ISSUES };
   const inWords = `text ~ "${words}" ORDER BY updated DESC`;
   if (/^[a-z][a-z0-9_]*-\d+$/i.test(text)) return { jql: `key = ${text.toUpperCase()}`, jqlIfRefused: inWords };
-  return /\b(?:in|not in)\s*\(|\b(?:is|was|changed)\b.*\b(?:empty|null|by|after|before|during|from|to)\b|\border\s+by\b/i.test(text)
-    ? { jql: text, jqlIfRefused: inWords }
-    : { jql: inWords };
+  return LIKE_JQL.test(text) ? { jql: text, jqlIfRefused: inWords } : { jql: inWords };
 }
 
 export async function readJiraIssues(call: ProgramRpcCall, { jql, jqlIfRefused }: JiraSearch, cursor: string): Promise<ListPage<JiraIssue>> {

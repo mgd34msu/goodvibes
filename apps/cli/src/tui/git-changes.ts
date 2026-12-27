@@ -233,6 +233,16 @@ function describeNoLines(file: FileChanges, isKnownToDiff: boolean, scope: Chang
   return 'No lines changed.';
 }
 
+/** A longer patch is sent without its end: written as JSON, a call has room for 32 MB. */
+const MAX_PATCH_CHARS = 8 * 1024 * 1024;
+
+/** What the service is told to undo the first part. When it ends early, the service takes the other lines from Git. */
+function patchOf({ names, firstHunk }: FileChanges): string {
+  const patch = `${[...names, ...firstHunk].join('\n')}\n`;
+  // Never only without its last line: that one can say that the file has no line end there, and nothing counts it.
+  return patch.length > MAX_PATCH_CHARS ? patch.slice(0, patch.lastIndexOf('\n', MAX_PATCH_CHARS / 2) + 1) : patch;
+}
+
 /** Brings together what Git says of the files (`status`) and of their lines (`diff`). */
 export function readChangedFiles(
   diff: string,
@@ -272,7 +282,7 @@ export function readChangedFiles(
       ? computeSemanticDiff(file.before.join('\n'), file.after.join('\n'))
       : undefined;
     const what = describeFile(file);
-    const canUndoPart = file.names.length === 2 && file.firstHunk.length >= 2 && !file.isConflict && !(isCut && file.hunks === 1);
+    const canUndoPart = file.names.length === 2 && file.firstHunk.length > 0 && !file.isConflict;
     return {
       path: file.path,
       ...(file.oldPath ? { oldPath: file.oldPath } : {}),
@@ -287,7 +297,7 @@ export function readChangedFiles(
       ...(file.lines.length > 0
         ? { hunks: file.lines }
         : { noLines: cannotBeRead.has(file.path) ? 'Git cannot read this file.' : describeNoLines(file, inDiff.has(file.path), scope) }),
-      ...(canUndoPart ? { firstHunkPatch: `${[...file.names, ...file.firstHunk].join('\n')}\n` } : {}),
+      ...(canUndoPart ? { firstHunkPatch: patchOf(file) } : {}),
       ...(isCut ? { isCut: true } : {}),
       ...(!file.oldPath && (states.get(file.path)?.indexStatus === '?' || (file.isNew && toUnstage.length === 0)) ? { isUnknownToGit: true } : {}),
     };

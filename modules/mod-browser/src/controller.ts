@@ -109,6 +109,7 @@ export class BrowserController {
   private configuredCdpBaseUrl?: string | undefined;
   private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   private readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+  private readonly whyNoSecret?: ((key: string) => string) | undefined;
   private readonly taintLedger?: BrowserTaintLedgerPort | undefined;
   private readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   private readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
@@ -124,6 +125,8 @@ export class BrowserController {
       readonly cdpBaseUrl?: string | undefined;
       readonly secretResolver?: ((key: string) => string | undefined) | undefined;
       readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+      /** Says for a person why the two above have nothing for a key. */
+      readonly whyNoSecret?: ((key: string) => string) | undefined;
       readonly taintLedger?: BrowserTaintLedgerPort | undefined;
       readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
       /** Whether a session's level runs an action without asking the user or the decision model. */
@@ -142,6 +145,7 @@ export class BrowserController {
     this.configuredCdpBaseUrl = rawCdp?.trim() ? assertSafeServiceBaseUrl(rawCdp, 'GOODVIBES_BROWSER_CDP_URL') : undefined;
     this.secretResolver = options?.secretResolver;
     this.secretResolverAsync = options?.secretResolverAsync;
+    this.whyNoSecret = options?.whyNoSecret;
     this.taintLedger = options?.taintLedger;
     this.judgmentPort = options?.judgmentPort;
     this.runsWithoutAsking = options?.runsWithoutAsking;
@@ -686,6 +690,7 @@ export class BrowserController {
       fetchImpl: this.fetchImpl,
       secretResolver: this.secretResolver,
       secretResolverAsync: this.secretResolverAsync,
+      whyNoSecret: this.whyNoSecret,
       judgmentPort: this.judgmentPort,
       runsWithoutAsking: this.runsWithoutAsking,
       dnsLookupFn: this.dnsLookupFn,

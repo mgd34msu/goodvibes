@@ -9,6 +9,9 @@ export interface ParsedDiffHunk {
   readonly oldStart: number;
   readonly newStart: number;
   readonly lines: readonly ParsedDiffLine[];
+  /** The diff ends before all of its lines are there. */
+  readonly isCut: boolean;
+  /** What the service is told to stage or revert it. When it ends early, the service takes the other lines from Git. */
   readonly patch: string;
 }
 
@@ -20,7 +23,12 @@ export interface ParsedDiffFile {
   readonly deletions: number;
   readonly lines: readonly ParsedDiffLine[];
   readonly hunks: readonly ParsedDiffHunk[];
+  /** Changed lines that are not among them, because the file alone is too long to be shown whole. */
+  readonly missingLines?: number | undefined;
 }
+
+/** A longer patch is sent without its end: written as JSON, a call has room for 32 MB. */
+const MAX_PATCH_CHARS = 8 * 1024 * 1024;
 
 const QUOTED_NAME = /^"(?:[^"\\]|\\.)*"/;
 const ESCAPES: Readonly<Record<string, number>> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13 };
@@ -67,6 +75,9 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
   let activeHunkHeader = '';
   let activeHunkOldStart = 1;
   let activeHunkNewStart = 1;
+  /** How many lines of the old and the new version are still to come. */
+  let activeHunkOldLeft = 0;
+  let activeHunkNewLeft = 0;
   let activeHunkLines: ParsedDiffLine[] = [];
   let additions = 0;
   let deletions = 0;
@@ -74,7 +85,7 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
   const flushHunk = (): void => {
     if (!activeHunkHeader) return;
     const targetPath = currentPath || 'file';
-    const patchHeader = [
+    const patch = [
       oldHeader || `--- a/${targetPath}`,
       newHeader || `+++ b/${targetPath}`,
       activeHunkHeader,
@@ -87,7 +98,9 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
       oldStart: activeHunkOldStart,
       newStart: activeHunkNewStart,
       lines: activeHunkLines,
-      patch: patchHeader,
+      isCut: activeHunkOldLeft > 0 || activeHunkNewLeft > 0,
+      // Never only without its last line: that one can say that the file has no line end there, and nothing counts it.
+      patch: patch.length > MAX_PATCH_CHARS ? patch.slice(0, patch.lastIndexOf('\n', MAX_PATCH_CHARS / 2) + 1) : patch,
     });
     activeHunkHeader = '';
     activeHunkLines = [];
@@ -161,17 +174,21 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
     if (rawLine.startsWith('@@')) {
       flushHunk();
       activeHunkHeader = rawLine;
-      const hm = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(rawLine);
+      const hm = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(rawLine);
       activeHunkOldStart = hm ? Number.parseInt(hm[1]!, 10) : 1;
-      activeHunkNewStart = hm ? Number.parseInt(hm[2]!, 10) : 1;
+      activeHunkNewStart = hm ? Number.parseInt(hm[3]!, 10) : 1;
+      activeHunkOldLeft = hm ? Number.parseInt(hm[2] ?? '1', 10) : 0;
+      activeHunkNewLeft = hm ? Number.parseInt(hm[4] ?? '1', 10) : 0;
       currentLines.push({ kind: 'hunk', text: rawLine });
     } else if (rawLine.startsWith('+')) {
       additions += 1;
+      activeHunkNewLeft -= 1;
       const line: ParsedDiffLine = { kind: 'add', text: rawLine };
       currentLines.push(line);
       if (activeHunkHeader) activeHunkLines.push(line);
     } else if (rawLine.startsWith('-')) {
       deletions += 1;
+      activeHunkOldLeft -= 1;
       const line: ParsedDiffLine = { kind: 'del', text: rawLine };
       currentLines.push(line);
       if (activeHunkHeader) activeHunkLines.push(line);
@@ -180,6 +197,10 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
       currentLines.push(line);
       if (activeHunkHeader && (rawLine.startsWith(' ') || rawLine.startsWith('\\'))) {
         activeHunkLines.push(line);
+      }
+      if (rawLine.startsWith(' ')) {
+        activeHunkOldLeft -= 1;
+        activeHunkNewLeft -= 1;
       }
     }
   }

@@ -73,7 +73,6 @@ export async function openChangesModal(tui: TuiSessionState, actions: ChangesAct
     scope: 'working',
     files: [],
     isLoading: true,
-    recentCommits: [],
     selectedIndex: 0,
     diffScrollOffset: 0,
     commentMode: false,
@@ -83,14 +82,21 @@ export async function openChangesModal(tui: TuiSessionState, actions: ChangesAct
   };
   tui.activeWorkspaceModal = wm;
   actions.renderNow();
-  await Promise.all([
-    refreshChanges(tui, actions, wm),
-    loadRecentCommits(tui).then((commits) => {
-      wm.recentCommits = commits;
-      if (!tui.closed && tui.activeWorkspaceModal === wm) actions.renderNow();
-    }),
-    readCommitState(tui, actions, wm),
-  ]);
+  void showRecentCommits(tui, actions, wm);
+  await Promise.all([refreshChanges(tui, actions, wm), readCommitState(tui, actions, wm)]);
+}
+
+/** The last question about the commits that each window has asked. */
+const commitQuestions = new WeakMap<ChangesModal, symbol>();
+
+/** Shows the last commits once Git has told them. That may take long, so nothing else waits for it. */
+async function showRecentCommits(tui: TuiSessionState, actions: Screen, wm: ChangesModal): Promise<void> {
+  const question = Symbol('commits');
+  commitQuestions.set(wm, question);
+  const commits = await loadRecentCommits(tui);
+  if (commitQuestions.get(wm) !== question) return;
+  wm.recentCommits = commits;
+  if (!tui.closed && tui.activeWorkspaceModal === wm) actions.renderNow();
 }
 
 /** Asks which hooks there are, and shows a commit that is being made already. */
@@ -144,9 +150,8 @@ async function showCommitEnd(tui: TuiSessionState, actions: ChangesActions, wm: 
   const hostGen = tui.hostGen;
   let isShown = false;
   if (tui.activeWorkspaceModal === wm) {
-    const [isRead, commits] = await Promise.all([refreshChanges(tui, actions, wm), loadRecentCommits(tui), readCommitState(tui, actions, wm)]);
-    if (isRead) wm.recentCommits = commits;
-    isShown = isRead;
+    void showRecentCommits(tui, actions, wm);
+    [isShown] = await Promise.all([refreshChanges(tui, actions, wm), readCommitState(tui, actions, wm)]);
   }
   if (tui.closed || tui.hostGen !== hostGen || !outcome) return;
   const { result } = outcome;

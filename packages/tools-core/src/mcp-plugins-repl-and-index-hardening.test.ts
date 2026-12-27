@@ -24,7 +24,6 @@ import {
   MAX_REPL_HISTORY_ERROR_CHARS,
   MAX_REPL_HISTORY_EXPRESSION_CHARS,
   MAX_REPL_HISTORY_RESULT_CHARS,
-  MAX_REPL_SCRIPT_BYTES,
   McpHttpClient,
   McpHttpSseClient,
   McpStdioPluginClient,
@@ -155,29 +154,17 @@ describe('Core tools, REPL, and CodeIndex hardening', () => {
     ).rejects.toThrow(/system root/i);
   });
 
-  test('REPL enforces pre-parse byte caps on expression and bindings across runtimes and bounds ReplHistoryStore payloads', async () => {
-    const dir = makeTempDir('gv-repl-caps-');
+  test('REPL runs code and bindings that are longer than one argument of a program may be, and bounds ReplHistoryStore payloads', async () => {
+    const dir = makeTempDir('gv-repl-long-');
     try {
-      const hugeExpr = '1+'.repeat(Math.ceil((MAX_REPL_SCRIPT_BYTES + 1024) / 2)) + '1';
-      for (const runtime of ['javascript', 'typescript', 'python', 'sql', 'graphql'] as const) {
-        const resExpr = await runReplEval({
-          runtime,
-          expression: hugeExpr,
-          cwd: dir,
-          workspaceRoot: dir,
-        });
-        expect(resExpr.ok).toBe(false);
-        expect(resExpr.error).toMatch(/exceeds .* byte limit/i);
-
-        const resBindings = await runReplEval({
-          runtime,
-          expression: runtime === 'sql' ? 'SELECT 1' : runtime === 'graphql' ? '{ __typename }' : '1 + 1',
-          bindings: { payload: 'x'.repeat(MAX_REPL_SCRIPT_BYTES + 512) },
-          cwd: dir,
-          workspaceRoot: dir,
-        });
-        expect(resBindings.ok).toBe(false);
-        expect(resBindings.error).toMatch(/exceeds .* byte limit/i);
+      const long = 'x'.repeat(200_000);
+      for (const [runtime, expression, output] of [
+        ['javascript', `const a = '${long}';\na.length + given.length`, '400000'],
+        ['typescript', `const a: string = '${long}';\na.length + given.length`, '400000'],
+        ['python', `a = '${long}'\nlen(a) + len(given)`, '400000'],
+        ['sql', `CREATE TABLE t (a);\nINSERT INTO t VALUES ('${long}');\nSELECT length(a) + length($given) AS n FROM t;`, '{"rows":[{"n":400000}]}'],
+      ] as const) {
+        expect(await runReplEval({ runtime, expression, bindings: { given: long }, cwd: dir, workspaceRoot: dir })).toEqual({ ok: true, output });
       }
 
       const history = new ReplHistoryStore(4);

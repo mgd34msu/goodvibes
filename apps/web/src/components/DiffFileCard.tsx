@@ -307,6 +307,11 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
             );
           })}
           {bottomSpacerPx > 0 && <div style={{ height: bottomSpacerPx }} aria-hidden="true" />}
+          {file.missingLines !== undefined && (
+            <div className="gv-diff-line meta">
+              {`… ${file.missingLines.toLocaleString('en-US')} more changed line${file.missingLines === 1 ? '' : 's'}: too long to show all of it`}
+            </div>
+          )}
           {isCut && (
             <div className="gv-row-between gv-muted" style={{ padding: '4px 8px', fontSize: 11 }}>
               <span>There are too many changes to show them all at once.</span>

@@ -21,6 +21,7 @@ export * from './machine-group.ts';
 export * from './linked-computers.ts';
 export * from './remote-access.ts';
 export * from './purchases.ts';
+export * from './shops.ts';
 export * from './plugin-log.ts';
 export * from './running-hooks.ts';
 export * from './ssh-runs.ts';

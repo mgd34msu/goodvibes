@@ -680,23 +680,24 @@ async function readResourceInspector(
   }
 }
 
-export async function loadRecentCommits(tui: TuiSessionState): Promise<string[]> {
-  if (tui.deps.sshActive || !isOnThisComputer(tui.client)) return [];
+/** Undefined when it can't be known here. */
+export async function loadRecentCommits(tui: TuiSessionState): Promise<readonly string[] | undefined> {
+  if (tui.deps.sshActive || !isOnThisComputer(tui.client)) return undefined;
   try {
     const cwd = sessionFolder(tui);
     // Git would check signatures with the program that the settings of the project name.
     const res = await runContained(['git', 'log', '-n', '5', '--oneline', '--no-show-signature'], {
       cwd,
       workspaceRoot: cwd,
-      timeoutMs: 3_000,
       maxOutputBytes: 16 * 1024,
       useBubblewrap: false,
     });
-    if (res.exitCode === 0 && res.stdout.trim()) {
-      return res.stdout.trim().split('\n').slice(0, 5);
-    }
-  } catch { /* non-git directory or git unavailable */ }
-  return [];
+    if (res.exitCode === 0) return res.stdout.split('\n').filter(Boolean);
+    // Without a commit, Git ends with this.
+    return res.exitCode === 128 ? [] : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export async function loadChangesModalFiles(tui: TuiSessionState, scope: ChangesViewScope): Promise<ChangedFileEntry[]> {

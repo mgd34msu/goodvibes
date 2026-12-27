@@ -388,6 +388,8 @@ const CHANGES = {
   workflowRuns: ({ listChanges }: ClientRuntimeState) => listChanges?.['workflowRuns'],
   undelivered: ({ listChanges }: ClientRuntimeState) => listChanges?.['undelivered'],
   checkins: ({ listChanges }: ClientRuntimeState) => listChanges?.['checkins'],
+  payments: ({ listChanges }: ClientRuntimeState) => listChanges?.['payments'],
+  purchases: ({ purchaseChanges }: ClientRuntimeState) => purchaseChanges,
   board: ({ boardChanges }: ClientRuntimeState) => boardChanges,
   proposals: ({ skillProposalChanges }: ClientRuntimeState) => skillProposalChanges,
 };

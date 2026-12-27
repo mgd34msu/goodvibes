@@ -166,6 +166,22 @@ export type ReleaseKanbanCardResult =
       readonly currentVersion?: number | undefined;
     };
 
+export interface EditKanbanCardInput {
+  readonly cardId: string;
+  readonly expectedVersion: number;
+  readonly title?: string | undefined;
+  readonly description?: string | undefined;
+}
+
+export type EditKanbanCardResult =
+  | { readonly ok: true; readonly card: KanbanCardRecord }
+  | {
+      readonly ok: false;
+      readonly code: 'NOT_FOUND' | 'VERSION_CONFLICT';
+      readonly message: string;
+      readonly currentVersion?: number | undefined;
+    };
+
 const DEFAULT_WIP_CAP = 3;
 const DEFAULT_LEASE_TTL_MS = 15 * 60 * 1_000;
 const MIN_LEASE_TTL_MS = 1_000;
@@ -176,12 +192,13 @@ function isKanbanStatus(raw: string): raw is KanbanCardStatus {
   return (KANBAN_CARD_STATUSES as readonly string[]).includes(raw);
 }
 
-const noSuchCard = (cardId: string): string => `There is no card "${cardId}" on the board.`;
+export const noSuchCard = (cardId: string): string => `There is no card "${cardId}" on the board.`;
+const NEEDS_TITLE = 'A card needs a title.';
 const changedMeanwhile = (expected: number, actual: number): string =>
   `The card was changed meanwhile: it is at version ${actual}, not ${expected}.`;
 const CHANGED_AT_THE_SAME_TIME = 'The card was changed at the same moment.';
 const OTHER_LEASE_TOKEN = 'This leaseToken is not the one that was given out when the card was taken.';
-const heldBack = (reason: string | null): string =>
+export const heldBack = (reason: string | null): string =>
   `${heldBackLine(reason)} Only the user can move it out of "${BOARD_COLUMN_NAMES.blocked}".`;
 const isTakenBy = (row: RawKanbanCardRow): string =>
   `"${row.lease_owner}" has taken the card${row.lease_expires_at === null ? '' : ` until ${new Date(row.lease_expires_at).toISOString()}`}.`;
@@ -265,6 +282,8 @@ export class KanbanBoardStore {
   onChanged: ((projectId: string) => void) | undefined;
   private readonly defaultLeaseTtlMs: number;
   private readonly nowFn: () => number;
+  /** The projects whose cards changed since the start of what is done as one. */
+  private changedTogether: Set<string> | undefined;
 
   constructor(private readonly db: Database, options?: KanbanBoardOptions) {
     this.defaultWipCap = normalizeWipCap(options?.defaultWipCap, DEFAULT_WIP_CAP);
@@ -275,7 +294,27 @@ export class KanbanBoardStore {
     });
   }
 
+  /** Several changes as one: all of them, or none when it throws. */
+  together<T>(change: () => T): T {
+    const changed = new Set<string>();
+    this.changedTogether = changed;
+    let result: T;
+    try {
+      result = this.runImmediateTx(change);
+    } finally {
+      this.changedTogether = undefined;
+    }
+    for (const projectId of changed) this.tellChanged(projectId);
+    return result;
+  }
+
+  private tellChanged(projectId: string): void {
+    if (this.changedTogether) this.changedTogether.add(projectId);
+    else this.onChanged?.(projectId);
+  }
+
   private runImmediateTx<T>(fn: () => T): T {
+    if (this.db.inTransaction) return fn();
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const result = fn();
@@ -319,7 +358,7 @@ export class KanbanBoardStore {
     const projectId = input.projectId.trim();
     if (!projectId) throw new Error('projectId is required');
     const title = input.title.trim();
-    if (!title) throw new Error('A card needs a title.');
+    if (!title) throw new Error(NEEDS_TITLE);
     const description = (input.description ?? '').trim();
     const quarantined = Boolean(input.quarantined);
     const status: KanbanCardStatus = quarantined ? 'blocked' : (input.status ?? 'backlog');
@@ -371,13 +410,45 @@ export class KanbanBoardStore {
       if (!created) throw new Error('The new card could not be read back.');
       return created;
     });
-    this.onChanged?.(projectId);
+    this.tellChanged(projectId);
     return card;
   }
 
   private told<T extends { readonly ok: boolean; readonly card?: KanbanCardRecord }>(result: T): T {
-    if (result.ok && result.card) this.onChanged?.(result.card.projectId);
+    if (result.ok && result.card) this.tellChanged(result.card.projectId);
     return result;
+  }
+
+  /** Rewords a card. */
+  editCard(input: EditKanbanCardInput): EditKanbanCardResult {
+    const title = input.title?.trim();
+    if (title === '') throw new Error(NEEDS_TITLE);
+    return this.told(this.runImmediateTx((): EditKanbanCardResult => {
+      const existing = this.getCard(input.cardId);
+      if (!existing) return { ok: false, code: 'NOT_FOUND', message: noSuchCard(input.cardId) };
+      if (existing.version !== input.expectedVersion) {
+        return {
+          ok: false,
+          code: 'VERSION_CONFLICT',
+          message: changedMeanwhile(input.expectedVersion, existing.version),
+          currentVersion: existing.version,
+        };
+      }
+      this.db.query('UPDATE mod_kanban_cards SET title = ?, description = ?, version = version + 1, updated_at = ? WHERE id = ?')
+        .run(title ?? existing.title, input.description?.trim() ?? existing.description, this.nowFn(), existing.id);
+      return { ok: true, card: this.getCard(existing.id) ?? existing };
+    }));
+  }
+
+  /** Takes a card off the board for good, and gives what it was. */
+  deleteCard(cardId: string): KanbanCardRecord | null {
+    const card = this.runImmediateTx(() => {
+      const existing = this.getCard(cardId);
+      if (existing) this.db.query('DELETE FROM mod_kanban_cards WHERE id = ?').run(cardId);
+      return existing;
+    });
+    if (card) this.tellChanged(card.projectId);
+    return card;
   }
 
   getCard(id: string): KanbanCardRecord | null {
@@ -393,7 +464,7 @@ export class KanbanBoardStore {
     const offset = Math.max(0, Math.floor(filter?.offset ?? 0));
     const now = this.nowFn();
     const rows = this.db.query<RawKanbanCardRow, Array<string | number>>(
-      `SELECT * FROM mod_kanban_cards ${where} ORDER BY priority DESC, created_at ASC, id ASC LIMIT ? OFFSET ?`,
+      `SELECT * FROM mod_kanban_cards ${where} ORDER BY priority DESC, created_at ASC, rowid ASC LIMIT ? OFFSET ?`,
     ).all(...params, limit, offset);
     return rows.map((row) => rowToCard(row, now));
   }
@@ -836,6 +907,34 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
         return { ...result, card: redactCardExport(result.card) };
       }
       return result;
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'kanban.cards.edit',
+    riskClass: 'write',
+    description: 'Change the title or the description of a card of the board',
+    inputSchema: z.object({
+      cardId: z.string().min(1),
+      expectedVersion: z.number().int().min(1),
+      title: z.string().trim().min(1).optional(),
+      description: z.string().optional(),
+    }),
+    handler: async (p) => {
+      if (deps.isPeer()) throw notAllowed(MAY_ONLY.ofOtherComputer);
+      const result = deps.getBoard().editCard(p);
+      return result.ok && shouldRedactExport() ? { ...result, card: redactCardExport(result.card) } : result;
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'kanban.cards.delete',
+    riskClass: 'write',
+    description: 'Delete a card of the board',
+    inputSchema: z.object({ cardId: z.string().min(1) }),
+    handler: async ({ cardId }) => {
+      if (deps.isPeer()) throw notAllowed(MAY_ONLY.ofOtherComputer);
+      return { deleted: deps.getBoard().deleteCard(cardId) !== null };
     },
   });
 

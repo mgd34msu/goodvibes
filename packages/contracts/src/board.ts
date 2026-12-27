@@ -52,6 +52,9 @@ export interface IncomingItem {
   readonly body?: string | undefined;
 }
 
+/** Where the cards go that are added outside of any project. */
+export const BOARD_WITHOUT_PROJECT = 'default';
+
 /** The name under which the user takes a card. */
 export const TAKEN_BY_USER = 'You';
 
@@ -61,6 +64,9 @@ export function cardTakenLine({ hasActiveLease, leaseOwner, leaseExpiresAt }: Bo
   const until = leaseExpiresAt === null ? '' : ` until ${new Date(leaseExpiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
   return `Taken by ${leaseOwner === TAKEN_BY_USER ? 'you' : leaseOwner}${until}`;
 }
+
+/** What to know when a card got another text, for example from an agent, while the user is rewording it. */
+export const REWORDED_MEANWHILE = 'The card was reworded while you were writing. When you save, your text takes the place of that.';
 
 /** Why a card is held back, by what the check of its text gave. */
 export function heldBackLine(reason: string | null): string {

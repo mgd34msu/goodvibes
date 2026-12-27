@@ -4,12 +4,12 @@
  * again.
  */
 import { useSyncExternalStore } from 'react';
+import { hasUnkept } from './large-texts.ts';
 import { openDialog } from './modal-stack-state.ts';
 import { messageField } from './notice-place.ts';
 import { lastTypedAt } from './one-press.ts';
-import { fieldsBefore, holds, isField, isOpen, keepWith, lastActedAt, noteField, pageBefore, PLACE_KEY, stateOf, wasOpen, type Field } from './page-place.ts';
+import { fieldsBefore, holds, isField, isOpen, keepWith, lastActedAt, noteField, pageBefore, stateOf, wasOpen, writePlace, type Field } from './page-place.ts';
 import { refusedEntries, type RefusedEntry } from './refused-entry.ts';
-import { safeRemoveSessionStorage, safeSetSessionStorage } from './safe-browser.ts';
 import { isSecret, labelOf } from './typed-field.ts';
 
 /** How long the new page may still change by itself before what is not in its field again is shown beside the page. */
@@ -126,7 +126,7 @@ const rowsWithin = (part: Element, box: Element): readonly Element[] => [...part
 /** The chat keeps its place by itself. */
 const allBoxes = (): readonly Element[] => [...document.querySelectorAll('div, main, section:not(.gv-chat-scroll), aside, nav, ul')];
 
-function keepPlace(): void {
+function keepPlace(): boolean | Promise<boolean> {
   const boxes = allBoxes();
   const filled = filledFields().filter((field) => !fieldsBefore.get(field)?.isKept || isUnkept(field)).map((field): FilledField => {
     const choice = choiceOf(field);
@@ -136,11 +136,11 @@ function keepPlace(): void {
       ...(isUnkept(field) ? {} : { value: stateOf(field), ...(choice === undefined ? {} : { choice }) }),
     };
   });
-  safeSetSessionStorage(PLACE_KEY, JSON.stringify({
+  const typed = { filled: [...waiting, ...filled], refused: refusedEntries() };
+  const isKept = writePlace(JSON.stringify({
     // With what wasn't back on the page from the one before
     open: Object.fromEntries([...wasOpen, ...[...isOpen].map(([name, ask]) => [name, ask()] as const)]),
-    filled: [...waiting, ...filled],
-    refused: refusedEntries(),
+    ...typed,
     scrolled: boxes.filter((box) => box.scrollTop > 0).flatMap((box): ScrolledBox[] => {
       const top = box.getBoundingClientRect().top;
       const rows = rowsOf(box);
@@ -157,6 +157,8 @@ function keepPlace(): void {
       }];
     }),
   } satisfies KeptPlace));
+  // What is only open and scrolled isn't worth holding up the new version
+  return isKept || typed.filled.length + typed.refused.length === 0;
 }
 
 /** What is open whose contents the page doesn't know: the pages of apps, plugins and dev servers, and terminals. */
@@ -168,6 +170,7 @@ export function isPageAtRest(): boolean {
   // What is chosen in one that opens a panel isn't typed. The panel is looked at by itself. What is kept and out of sight, as
   // the message begun in the chat behind another page, is there again afterwards.
   return filledFields().every((field) => field.matches('[data-opens-panel]') || (fieldsBefore.get(field)?.isKept && field.getClientRects().length === 0))
+    && !hasUnkept()
     && !(isField(box) && box.value)
     && ![...holds.values()].some((isBusy) => isBusy())
     && !openDialog()
@@ -184,8 +187,7 @@ let shown = NOTHING;
 const listeners = new Set<() => void>();
 
 function show(): void {
-  if (waiting.length === 0) safeRemoveSessionStorage(PLACE_KEY);
-  else safeSetSessionStorage(PLACE_KEY, JSON.stringify({ filled: waiting } satisfies KeptPlace));
+  void writePlace(waiting.length === 0 ? '' : JSON.stringify({ filled: waiting } satisfies KeptPlace));
   shown = {
     typed: waiting.flatMap(({ label, value, choice = value }) => (choice ? [{ label, text: choice }] : [])),
     again: [...new Set(waiting.flatMap(({ label, value }) => (value === undefined ? [label] : [])))],

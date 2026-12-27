@@ -17,6 +17,7 @@ import {
   withFiles,
 } from './kept-drafts.ts';
 import { forgetText, keepFields, keepText } from './keep-written.ts';
+import { dropLeftOver, sharedText } from './large-texts.ts';
 import {
   fieldsOf,
   hearWindows,
@@ -142,7 +143,7 @@ function draftOf(key: string): Draft {
   const own = ownFilesOf(key);
   const draft: Draft = {
     ...NOTHING,
-    text: (own ? ownCopy(TEXT_PREFIX + key) : safeGetLocalStorage(TEXT_PREFIX + key)) ?? '',
+    text: (own ? ownCopy(TEXT_PREFIX + key) : sharedText(TEXT_PREFIX + key)) ?? '',
     edited: editedIn(key),
   };
   drafts.set(key, draft);
@@ -430,6 +431,7 @@ function noteService(sessionId: string, service: string | undefined): void {
 
 /** For the sessions that were deleted while this page was not there to hear of it. */
 export async function forgetDeletedDrafts(client: Pick<GoodVibesClient, 'call' | 'getState'>, hasOthers: boolean): Promise<void> {
+  void dropLeftOver();
   const withFile = (await withFiles('readonly', (store) => store.getAllKeys()) ?? []).map(String);
   const kept = new Set([TEXT_PREFIX, SENT_PREFIX, EDITED_PREFIX, FILES_PREFIX].flatMap(keptIn).concat(withFile).filter((key) => !key.startsWith(BEFORE_SESSION)));
   for (const sessionId of keptIn(SERVICE_PREFIX)) if (!kept.has(sessionId)) forgetText(SERVICE_PREFIX + sessionId);

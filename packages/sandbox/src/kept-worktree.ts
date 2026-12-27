@@ -35,6 +35,14 @@ const lookAt = (path: string): Stats | undefined => {
   }
 };
 const isFile = (path: string): boolean => lookAt(path)?.isFile() === true;
+/** What tells a file from another one. */
+const isOf = ({ dev, ino }: Stats): string => `${dev}:${ino}`;
+/** What an open `HEAD` says, and which file it is. No text if it doesn't say where Git finds a commit. */
+function headIn(fd: number): { readonly is: string; readonly text: string } {
+  const st = fstatSync(fd);
+  const text = st.isFile() && st.size <= LONGEST_HEAD ? readStart(fd, st.size).toString('latin1') : '';
+  return { is: isOf(st), text: /^(?:ref:\s*refs\/|[0-9a-f]{40})/.test(text) ? text : '' };
+}
 const stampOf = (path: string): string => {
   const st = lookAt(path);
   return st ? `${st.dev}:${st.ino}:${st.size}:${st.ctimeMs}` : '';
@@ -118,21 +126,15 @@ export class KeptWorktree {
     const now = lookAt(this.at(path));
     if (!now?.isFile()) return true;
     if (path !== 'HEAD' || this.head.text === '') return false;
-    // Git puts another file in its place, and never changes the one that is there.
-    const text = this.readHead();
-    return text === '' || (text !== this.head.text && file.is === `${now.dev}:${now.ino}`);
-  }
-
-  /** Nothing if it doesn't say where Git finds a commit. */
-  private readHead(): string {
+    // Git puts another file in its place, and never changes the one that is there. It can do so at any moment, so the text and
+    // which file it is come from the same open file.
     let fd: number | undefined;
     try {
-      fd = openInPlace(this.at('HEAD'));
-      const st = fstatSync(fd);
-      const text = st.isFile() && st.size <= LONGEST_HEAD ? readStart(fd, st.size).toString('latin1') : '';
-      return /^(?:ref:\s*refs\/|[0-9a-f]{40})/.test(text) ? text : '';
+      fd = openInPlace(this.at(path));
+      const { is, text } = headIn(fd);
+      return text === '' || (text !== this.head.text && is === file.is);
     } catch {
-      return '';
+      return true;
     } finally {
       if (fd !== undefined) closeSync(fd);
     }
@@ -152,7 +154,6 @@ export class KeptWorktree {
       }
     };
     const stamp = stampOf(this.at('HEAD'));
-    this.head = { text: this.readHead() || this.head.text, stamp };
     walk('');
     this.folders = folders;
     for (const [path, { fd }] of this.files) {
@@ -160,18 +161,20 @@ export class KeptWorktree {
       closeSync(fd);
       this.files.delete(path);
     }
+    const head = this.files.get('HEAD');
+    this.head = { text: (head && headIn(head.fd).text) || this.head.text, stamp };
   }
 
   private keep(path: string): boolean {
     const known = this.files.get(path);
     const now = lookAt(this.at(path));
-    if (now && known?.is === `${now.dev}:${now.ino}`) return true;
+    if (now && known?.is === isOf(now)) return true;
     let fd: number | undefined;
     try {
       fd = openInPlace(this.at(path));
       const file = fstatSync(fd);
       if (!file.isFile()) throw new Error('it is no file');
-      this.files.set(path, { fd, is: `${file.dev}:${file.ino}`, mode: file.mode & 0o777 });
+      this.files.set(path, { fd, is: isOf(file), mode: file.mode & 0o777 });
       if (known) closeSync(known.fd);
       return true;
     } catch {

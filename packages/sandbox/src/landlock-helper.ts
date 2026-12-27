@@ -387,7 +387,7 @@ sub in_git {
 }
 sub allow {
   my ($set, $path, $which) = @_;
-  my $open = open_in_place($path);
+  my $open = open_exactly($path);
   return 0 if $open < 0;
   my $is_given = give($set, $open, $which);
   syscall($n{close}, $open);

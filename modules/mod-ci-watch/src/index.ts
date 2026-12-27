@@ -28,6 +28,7 @@ import {
   remoteLeadsTo,
   resolveGitPushTarget,
   type DetectedCiPush,
+  type PushedRepository,
   type ResolvedGitPushTarget,
 } from './auto-watch.ts';
 import {
@@ -101,6 +102,9 @@ export interface CiWatchTarget {
   readonly isFromBackup?: true | undefined;
   readonly updatedAt: number;
 }
+
+/** What a forge has to know to tell of a ref, watched or not. */
+export type CiRef = Pick<CiWatchTarget, 'forge' | 'owner' | 'repo' | 'ref' | 'prNumber'>;
 
 /** A watch as the lists show it. */
 export interface CiWatchRow extends CiWatchTarget {
@@ -205,8 +209,8 @@ export interface CiWatchServiceOptions {
   readonly forgeCheckFetcher?: ForgeCheckFetcher | undefined;
   /** Asks the forge whether a failed job was allowed to fail. */
   readonly meaningOfFailure?: ((failure: ReportedFailure) => Promise<FailureVerdict>) | undefined;
-  /** Asks the forge which commit a watched ref is at. */
-  readonly newestCommit?: ((target: CiWatchTarget) => Promise<string | undefined>) | undefined;
+  /** Asks the forge which commit a ref is at. */
+  readonly newestCommit?: ((at: CiRef) => Promise<string | undefined>) | undefined;
   /**
    * Asks GitHub for a mark of each of these branches at once. It is another one as soon as something about its checks
    * has changed, and undefined for a branch that isn't there; one that is missing has to be looked at by itself.
@@ -618,7 +622,11 @@ export class CiWatchService {
   /** What `askerOf` has answered last, by forge. */
   private readonly askers = new Map<CiForgeKind, string>();
   /** Told of the commands that run, it watches what they push. */
-  readonly pushes = new PushWatch<AutoMintOptions>((push, folder, options) => this.autoMint(push, folder, options), () => this.forgeAddresses());
+  readonly pushes = new PushWatch<AutoMintOptions>(
+    (push, folder, options) => this.autoMint(push, folder, options),
+    () => this.forgeAddresses(),
+    (repository, branch, commit) => this.isAtForge(repository, branch, commit),
+  );
   /** Takes the failures that have waited for the end of a repair. */
   onHeldFailure: ((target: CiWatchTarget, checks: readonly CiCheckRun[]) => void) | undefined;
   /** The repairs that count here as attempts and were made by other machines, by watch, since the start. */
@@ -1099,13 +1107,22 @@ export class CiWatchService {
   }
 
   /** The marks of these branches of one repository, as far as GitHub tells them. */
-  async marksOf(targets: readonly CiWatchTarget[]): Promise<ReadonlyMap<string, string | undefined>> {
+  async marksOf(targets: readonly CiRef[]): Promise<ReadonlyMap<string, string | undefined>> {
     const [first] = targets;
     const marksOfBranches = this.options?.marksOfBranches;
     if (!first || !marksOfBranches) return new Map();
     const branches = [...new Set(targets.map(({ ref }) => ref))];
     return this.ask('github', () => marksOfBranches(first.owner, first.repo, branches), ({ size }) => size > 0)
       .catch(() => new Map<string, string | undefined>());
+  }
+
+  /** Whether a branch at GitHub is at this commit; without one, whether it is there. Undefined when GitHub doesn't tell. */
+  private async isAtForge({ owner, repo }: PushedRepository, ref: string, commit: string | undefined): Promise<boolean | undefined> {
+    const at: CiRef = { forge: 'github', owner, repo, ref };
+    const newest = await this.ask(at.forge, async () => this.options?.newestCommit?.(at), (answer) => answer !== undefined).catch(() => undefined);
+    if (newest !== undefined) return commit === undefined || newest.startsWith(commit);
+    const marks = await this.marksOf([at]);
+    return marks.has(ref) && marks.get(ref) === undefined ? false : undefined;
   }
 
   /** Whether to look at a branch by itself, with the marks of its repository known. */

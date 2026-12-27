@@ -1,6 +1,6 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { isRefused, newIdempotencyKey, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { AutonomyLevel, PermissionMode, ReasoningEffort, SessionRecord } from '@goodvibes/contracts';
+import { chooseReasoningEffort, isRefused, newIdempotencyKey, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import type { AutonomyLevel, PermissionMode, ReasoningChoice, SessionRecord } from '@goodvibes/contracts';
 import { failedModuleText } from '@goodvibes/contracts/failed-modules';
 import { NOTHING_SHOWN, PLUGIN_QUESTION_IS_OVER } from '@goodvibes/contracts/plugin-screen';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
@@ -293,7 +293,6 @@ export function App() {
   const theme: UiTheme = isNeon ? 'neon' : baseTheme;
   const [density, setDensity] = useState<UiDensity>(() => (safeGetLocalStorage('gv_density') as UiDensity) || 'comfortable');
   const [reducedMotion, setReducedMotion] = useState<boolean>(() => safeGetLocalStorage('gv_reduced_motion') === '1');
-  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('medium');
 
   const hostMountKey = `${activeEnvId}:${hostEpoch}`;
 
@@ -354,7 +353,6 @@ export function App() {
       }
       return null;
     });
-    setReasoningEffort('medium');
     if (opts.isInitialBootstrapConnect) {
       restorePluginUiState(opts.envId);
     } else {
@@ -382,7 +380,6 @@ export function App() {
     setPreservedWorktreeConfirm(null);
     setConfirmYoloPending(null);
     setConfirmDenyApproval(null);
-    setReasoningEffort('medium');
     setActiveSessionId(undefined);
     setSelectedProjectId('all');
     setFocusApprovalId(undefined);
@@ -407,7 +404,6 @@ export function App() {
     pendingGuestSessionIdRef.current = null;
     setConfirmYoloPending(null);
     setConfirmDenyApproval(null);
-    setReasoningEffort('medium');
     setActiveSessionId(undefined);
     setSelectedProjectId('all');
     setFilterText('');
@@ -480,6 +476,10 @@ export function App() {
   const pluginQuestion = pluginScreen.questions[0];
   const fleet = useFleet(clientStore);
   const { permissionMode, autonomyLevel } = usePermissionState(clientStore);
+  const keptEffort = useClientStore(clientStore, (state) => state.reasoningEffort);
+  /** What was just picked shows at once, until the service has told it to every window or refused it. */
+  const [pickedEffort, setPickedEffort] = useState<{ readonly hostEpoch: number; readonly level: ReasoningChoice }>();
+  const reasoningEffort = (pickedEffort?.hostEpoch === hostEpoch ? pickedEffort.level : keptEffort) ?? 'auto';
   const { defaultDriver, drivers } = useDriverState(clientStore);
   const hasCursor = useHasCursor(clientStore);
   const deletedAtCursorBySession = useClientStore(clientStore, (s) => s.deletedAtCursorBySession);
@@ -847,34 +847,6 @@ export function App() {
 
   useEffect(() => {
     const activeClient = activeClientState ?? clientRef.current;
-    setReasoningEffort('medium');
-    if (connection !== 'connected' || !activeClient) return undefined;
-    let cancelled = false;
-    const reqEpoch = hostEpochRef.current;
-    void activeClient
-      .call<{ value: unknown }>('settings.get', { key: 'model.reasoningEffort' })
-      .then((res) => {
-        if (cancelled || hostEpochRef.current !== reqEpoch) return;
-        if (
-          res?.value === 'none'
-          || res?.value === 'low'
-          || res?.value === 'medium'
-          || res?.value === 'high'
-          || res?.value === 'max'
-        ) {
-          setReasoningEffort(res.value);
-        } else {
-          setReasoningEffort('medium');
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [activeClientState, activeEnvId, connection]);
-
-  useEffect(() => {
-    const activeClient = activeClientState ?? clientRef.current;
     setChatLoadError(null);
     if (activeSessionId && connection === 'connected' && activeClient) {
       const reqEpoch = hostEpochRef.current;
@@ -1139,12 +1111,13 @@ export function App() {
     });
   }, [handlePermissionModeChange, permissionMode]);
 
-  const handleReasoningEffortChange = useCallback((effort: ReasoningEffort): void => {
-    setReasoningEffort(effort);
+  const handleReasoningEffortChange = useCallback((effort: ReasoningChoice): void => {
     const reqEpoch = hostEpochRef.current;
-    void callWithStepUp('settings.set', { key: 'model.reasoningEffort', value: effort }).catch((err) => {
+    const picked = { hostEpoch: reqEpoch, level: effort };
+    setPickedEffort(picked);
+    void chooseReasoningEffort(callWithStepUp, effort).catch((err) => {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-    });
+    }).finally(() => setPickedEffort((now) => (now === picked ? undefined : now)));
   }, [callWithStepUp, notify]);
 
   const selectSession = useCallback((id: string, opts?: { readonly freshlyCreated?: boolean | undefined }) => {

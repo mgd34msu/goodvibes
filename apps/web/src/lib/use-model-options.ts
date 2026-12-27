@@ -53,13 +53,22 @@ export function useModelOptions(input: {
 
   useEffect(() => {
     if (!client || !isShown) return;
-    let isCurrent = true;
-    lastProgramModels((method, params, options) => client.call(method, params, options), { driverId, acpAgentId }).then(
-      (next) => { if (isCurrent) setKnown({ program, list: next }); },
-      // The model picker says why a program gives no list.
-      () => {},
-    );
-    return () => { isCurrent = false; };
+    let last = 0;
+    const read = (): void => {
+      const at = ++last;
+      lastProgramModels((method, params, options) => client.call(method, params, options), { driverId, acpAgentId }).then(
+        (next) => { if (at === last) setKnown({ program, list: next }); },
+        // The model picker says why a program gives no list.
+        () => {},
+      );
+    };
+    read();
+    // It brings the thinking level that counts while the conversation has none of its own.
+    const unsubscribe = client.subscribeEvents(({ event }) => { if (event.type === 'settings.updated') read(); });
+    return () => {
+      last = -1;
+      unsubscribe();
+    };
   }, [client, isShown, driverId, acpAgentId, program, moment]);
 
   const refresh = useCallback((): void => {

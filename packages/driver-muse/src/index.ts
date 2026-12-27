@@ -611,9 +611,14 @@ export class MuseAgentDriver implements AgentDriver {
       openSteps.clear();
     };
 
+    const endCommand = (id: string, item: Record<string, unknown>): void => {
+      const { status, output } = resultOf(item);
+      shell.end(id, status === 'done', () => output?.text);
+    };
+
     const endLeft = async (id: string, item: Record<string, unknown>): Promise<void> => {
       left.delete(id);
-      shell.end(id, resultOf(item).status === 'done');
+      endCommand(id, item);
       const kept = keptOf(item);
       const read = kept ? await readKept(readOutput, kept, sessionOpts.cwd).catch(() => undefined) : undefined;
       safeInvokeCallback(() => { sessionOpts.onLateResult?.({ callId: id, ...resultOf(item, read) }); });
@@ -1458,7 +1463,7 @@ export class MuseAgentDriver implements AgentDriver {
           const { status, detail, error, output } = resultOf(item, read);
           safeInvokeCallback(() => { turnRef.callbacks.onToolResult(callId, status, detail, error, output); });
         };
-        shell.end(callId, resultOf(item).status === 'done');
+        endCommand(callId, item);
         const kept = keptOf(item);
         if (!kept) {
           showResult();

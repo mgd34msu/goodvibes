@@ -32,6 +32,7 @@ import {
   type ElicitationResponse,
   type McpOAuthTokenRecord,
   type McpServerConfig,
+  type ToolRegistry,
 } from '@goodvibes/tools-core';
 import { keepToolFile } from './arriving-files.ts';
 import { validateWorkspacePath, withKeyedLock } from './auth-principals.ts';
@@ -378,6 +379,13 @@ export async function resolveMcpRecordSecretRefs(
     out[k] = resolved;
   }
   return out;
+}
+
+/** Takes the tools of a server from the agent. */
+export function withdrawMcpTools(tools: ToolRegistry, entry: McpClientEntry | undefined): void {
+  if (!entry) return;
+  for (const name of entry.toolNames) tools.unregister(name);
+  if (entry.resourceReader !== undefined) tools.unregister(entry.resourceReader);
 }
 
 const noServerText = (id: string): string => `There is no MCP server "${id}".`;
@@ -880,12 +888,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       return answerElicitation(req);
     };
 
-  /** Register the tools of a running server; a call that comes while the server is started again waits for that. */
-  const offerTools = (
-    id: string,
-    client: McpHttpClient | McpStdioPluginClient,
-    listed: readonly CoreToolDefinition[],
-  ): string[] => listed.map((tool) => {
+  /** Registers a tool for a running server; a call that comes while the server is started again waits for that. */
+  const offerTool = (id: string, client: McpHttpClient | McpStdioPluginClient, tool: CoreToolDefinition): string => {
     const offered: CoreToolDefinition = {
       ...tool,
       get project() { return mcpClients.get(id)?.project; },
@@ -942,7 +946,22 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     };
     tools.register(offered);
     return tool.name;
-  });
+  };
+
+  /** Gives the agent the tools of a server in place of those it had, and the one that reads what they link to. */
+  const offerTools = (
+    id: string,
+    client: McpHttpClient | McpStdioPluginClient,
+    listed: readonly CoreToolDefinition[],
+    before: McpClientEntry | undefined,
+  ): Pick<McpClientEntry, 'toolNames' | 'resourceReader'> => {
+    withdrawMcpTools(tools, before);
+    const reader = client.getResourceReader();
+    return {
+      toolNames: listed.map((tool) => offerTool(id, client, tool)),
+      resourceReader: reader && offerTool(id, client, reader),
+    };
+  };
 
   const beingReadAgain = new Set<McpHttpClient | McpStdioPluginClient>();
   /** The server says that its tools are others now. */
@@ -962,9 +981,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       if (!listed) return;
       const entry = mcpClients.get(id);
       if (!entry || !isCurrent()) return;
-      for (const oldName of entry.toolNames) tools.unregister(oldName);
-      const toolNames = offerTools(id, client, listed.tools);
-      mcpClients.set(id, { ...entry, toolNames });
+      const offered = offerTools(id, client, listed.tools, entry);
+      mcpClients.set(id, { ...entry, ...offered });
       const before = mcpServerStates.get(id);
       mcpServerStates.set(id, {
         id,
@@ -976,7 +994,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         ...(before?.afterCalls ? { afterCalls: before.afterCalls } : {}),
         ...(listed.changed.length > 0 ? { changedTools: listed.changed } : {}),
       });
-      if (toolNames.join('\n') !== entry.toolNames.join('\n')) await evictExternalDriverSessionsForMcpChange();
+      if (offered.toolNames.join('\n') !== entry.toolNames.join('\n')) await evictExternalDriverSessionsForMcpChange();
     }, 'itself')).catch((err: unknown) => {
       if (!isStopping()) console.warn(`[goodvibes-daemon] The changed tools of MCP server "${id}" could not be read: ${String(err)}`);
     });
@@ -1302,10 +1320,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           await client.stop().catch(() => {});
           return { id: cfg.id, toolNames: livePrevEntry.toolNames, digest, afterCalls: true, ...(notKept.length > 0 ? { notKept } : {}) };
         }
-        if (livePrevEntry) {
-          for (const oldName of livePrevEntry.toolNames) tools.unregister(oldName);
-        }
-        const toolNames = offerTools(cfg.id, client, discovered);
+        const offered = offerTools(cfg.id, client, discovered, livePrevEntry);
         clientCredentialOrigin.set(client, {
           headersHadSecretRef: headersHadSecretRef || inheritedUnattributedSecretRef,
           envHadSecretRef: envHadSecretRef || inheritedUnattributedSecretRef,
@@ -1318,7 +1333,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         }
         mcpClients.set(cfg.id, {
           client,
-          toolNames,
+          ...offered,
           hasSecretRefCredentials,
           requiresContainment,
           hasExplicitToolsPin,
@@ -1344,7 +1359,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         else if (client.hasChangedTools) readToolsAgain(cfg.id, client);
         await evictExternalDriverSessionsForMcpChange();
         if (livePrevEntry) await stopMcpClient(livePrevEntry.client);
-        return { id: cfg.id, toolNames, digest: client.getToolsDigest(), ...(notKept.length > 0 ? { notKept } : {}) };
+        return { id: cfg.id, toolNames: offered.toolNames, digest: client.getToolsDigest(), ...(notKept.length > 0 ? { notKept } : {}) };
       } catch (err) {
         if (stopping) await stopping;
         else await client.stop().catch(() => {});
@@ -1475,7 +1490,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     const entry = mcpClients.get(id);
     if (!entry) return;
     mcpClients.delete(id);
-    for (const name of entry.toolNames) tools.unregister(name);
+    withdrawMcpTools(tools, entry);
     await evictExternalDriverSessionsForMcpChange();
     await stopMcpClient(entry.client);
   };
@@ -1496,7 +1511,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     const entry = mcpClients.get(id);
     if (entry && !isRunning(id) && keepsFailing) {
       mcpClients.delete(id);
-      for (const name of entry.toolNames) tools.unregister(name);
+      withdrawMcpTools(tools, entry);
       void evictExternalDriverSessionsForMcpChange().catch(() => {});
     }
     // Without another key it would only be refused again.

@@ -31,6 +31,7 @@ function hasStructuralChange(prev: ClientRuntimeState, next: ClientRuntimeState)
     || prev.lastError !== next.lastError
     || prev.permissionMode !== next.permissionMode
     || prev.autonomyLevel !== next.autonomyLevel
+    || prev.reasoningEffort !== next.reasoningEffort
     || prev.defaultDriver !== next.defaultDriver
     || prev.providerDrivers !== next.providerDrivers
     || prev.drivers !== next.drivers

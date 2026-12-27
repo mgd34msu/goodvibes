@@ -21,6 +21,7 @@ import {
   listenForPushes,
   markForCommand,
   openFolder,
+  openGitServers,
   openSafePublic,
   OUT_OF_MEMORY,
   readPieces,
@@ -28,6 +29,7 @@ import {
   resolveShellCommandArgv,
   runContained,
   sessionFolder,
+  sshAgentFor,
   startExpendable,
   startIn,
   startMarked,
@@ -61,6 +63,7 @@ import { isNoAccessError } from './file-search.ts';
 import { textToShow } from './file-text.ts';
 import { openToChange, putFile, readToChange } from './files-to-change.ts';
 import { findForTool, inspectReadPath, notAttached, notOpened, openForTool, openRegularFile, type SessionFiles } from './files-to-read.ts';
+import { gitServersFor } from './git-servers.ts';
 import { largeFile, type LargeFilePlace } from './large-files.ts';
 import { answerForModel, LongAnswer } from './long-answer.ts';
 import { paceProgress } from './mcp/progress.ts';
@@ -101,6 +104,7 @@ export { globAsData, grepAsData, SEARCH_RULES } from './search-as-data.ts';
 export { globFiles, grepFiles, type FoundFiles, type FoundMatches, type GlobInput, type GrepInput } from './search-tools.ts';
 export { NO_TEMPORARY_FILE } from './session-files.ts';
 export { HEAD_BYTES, showFile, wholeSize } from './shown-file.ts';
+export { readWebPage } from './web-page.ts';
 export { SEARCH_KEYS } from './web-search.ts';
 export { fromColumn, MAX_READ_OUTPUT_CHARS, rangeOf, showFolder, type ReadInput, type SomeLines } from './text-lines.ts';
 
@@ -262,6 +266,8 @@ export interface ToolExecutionContext {
     readonly targetPaths: readonly string[];
     readonly again: (found: FoundTarget) => Promise<{ readonly allowed: boolean; readonly reason?: string | undefined }>;
   } | undefined;
+  /** The user approved exactly this call. What a script calls has an answer of its own, never the one for the script. */
+  readonly confirmedByUser?: true | undefined;
   /** Optional attached workspace roots permitted for multi-repo sessions. */
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   /** Optional read-only workspace roots that may be read/searched but NEVER written. */
@@ -1055,6 +1061,7 @@ export function createBuiltinCoreTools(options?: {
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
           longOutput: { shown: MAX_EXEC_OUTPUT_BYTES, folder: folder ? join(folder, 'tmp') : undefined },
+          gitServers: gitServersFor(input.command, cwd, wsRoots.allRoots),
           timeoutMs,
           signal: ctx.signal,
         });
@@ -1419,11 +1426,6 @@ export function createBuiltinCoreTools(options?: {
       const evictExitedForSession = (sessionId: string): void => {
         sessionState.evictExitedBgProcesses(sessionId);
       };
-      evictExitedForSession(ctx.sessionId);
-      const runningCount = [...bgProcesses.values()].filter((p) => p.sessionId === ctx.sessionId && p.exitCode === null).length;
-      if (runningCount >= 8) {
-        return { ok: false, output: '', error: 'Maximum concurrent background processes (8) reached for this session; stop one first.' };
-      }
       const containment = resolveToolContainment(ctx, {
         requireSandbox: input.requireSandbox,
         isolateNetwork: input.isolateNetwork,
@@ -1440,6 +1442,14 @@ export function createBuiltinCoreTools(options?: {
       const safeWorkspaceRoot = assertSafeWorkspaceDir(ctx.workspaceRoot, 'workspace root');
       const safeCwd = assertWithinWorkspace(safeWorkspaceRoot, '.');
       const bgBinds = resolveContainedWorkspaceBinds(ctx, safeCwd, wsRoots);
+      const servers = containment.useSandbox && !containment.isolateNetwork ? await openGitServers(gitServersFor(cmd, safeCwd, wsRoots.allRoots)) : undefined;
+      // From here on nothing else of the session starts before this one counts.
+      evictExitedForSession(ctx.sessionId);
+      const runningCount = [...bgProcesses.values()].filter((p) => p.sessionId === ctx.sessionId && p.exitCode === null).length;
+      if (runningCount >= 8) {
+        servers?.end();
+        return { ok: false, output: '', error: 'Maximum concurrent background processes (8) reached for this session; stop one first.' };
+      }
       const id = `bg_${randomUUID().slice(0, 8)}`;
       const folder = sessionState.folderOf(ctx.sessionId);
       const privateTmpDir = folder ? join(folder, 'tmp') : undefined;
@@ -1461,13 +1471,15 @@ export function createBuiltinCoreTools(options?: {
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
           ...(folder ? { sessionFolder: folder, privateTmpDir } : {}),
+          serversFolder: servers?.folder,
           isDetached: true,
         });
         release = wrapped.release;
         // With bwrap the folder of the session is `/tmp`.
         const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : folder ? temporaryPath(folder) : tmpdir();
-        const commandEnv = buildSanitizedEnv(env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp });
+        const commandEnv = buildSanitizedEnv(env, { ...sshAgentFor(wrapped.containmentStatus, env), TMPDIR: tmp, TEMP: tmp, TMP: tmp });
         hearPushes = tell && listenForPushes(wrapped, folder, commandEnv);
+        servers?.addTo(commandEnv, wrapped);
         hasRunOut = watchMemory();
         mark = markForCommand(wrapped);
         proc = startIn(safeCwd, () => startExpendable(() => startMarked(mark, (descriptors) => Bun.spawn([...wrapped.cmd], {
@@ -1479,6 +1491,7 @@ export function createBuiltinCoreTools(options?: {
       } catch (err) {
         release?.();
         void hearPushes?.();
+        servers?.end();
         if (err instanceof ContainmentUnavailableError) {
           return {
             ok: false,
@@ -1517,6 +1530,7 @@ export function createBuiltinCoreTools(options?: {
       const drainPromise = Promise.allSettled([proc.stdout, proc.stderr].map(pump));
       void proc.exited.then(async (code) => {
         hasFinished(mark);
+        servers?.end();
         // Bound post-exit stdio drain so detached grandchildren holding inherited stdout/stderr
         // open cannot hang drainPromise indefinitely and permanently leak the process slot.
         // Of a command that was told to end, what it has started may still finish something, and ends at once when nobody reads
@@ -1536,7 +1550,7 @@ export function createBuiltinCoreTools(options?: {
           clearTimeout(drainGraceTimer);
         }
         const said = output.text();
-        notes.push(...(wrapped.explain?.(said) ?? []));
+        notes.push(...(wrapped.explain?.(said) ?? []), ...(servers?.notes(said) ?? []));
         if (notes.length > 0) {
           void output.add(Buffer.from(`${said === '' || said.endsWith('\n') ? '' : '\n'}${notes.join('\n')}\n`));
         }
@@ -1765,6 +1779,7 @@ export class ToolRegistry {
           workspaceRoot: ctx.workspaceRoot,
           sessionId: ctx.sessionId,
           signal: ctx.signal,
+          confirmedByUser: ctx.confirmedByUser,
           onProgress: ctx.onProgress,
           openFile: (path) => openForTool(ctx, path, this.folderOf?.(ctx.sessionId), this.sessionFiles),
           ...(reg.writesPath ? { saveFile: (path: string, bytes: Uint8Array) => writeNewFile(ctx, path, bytes) } : {}),

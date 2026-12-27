@@ -91,7 +91,7 @@ interface DaemonPipeRuntime {
 }
 
 /**
- * Daemon-side Zero-Knowledge Relay Registration Client lifted from v3 `relay-registration.ts`:
+ * Daemon-side Zero-Knowledge Relay Registration Client:
  * - Performs `register` -> `challenge` -> `prove` -> `registered`
  * - Performs per-pipe Noise-NK `respondRelayHandshake` on first binary message
  * - Decrypts ordered tunnel requests, verifies per-device relay code, injects `x-goodvibes-via-relay: 1`,

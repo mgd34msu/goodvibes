@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
-import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { shortTitle } from '@goodvibes/contracts';
+import { textsInHead } from '@goodvibes/contracts/file-head';
 import { PLUGIN_HOOK_STAGES, type PluginHookStage } from '@goodvibes/plugin-sdk';
 import { doInSteps, safeRegexOrWhy, type SafeRegex } from '@goodvibes/sandbox';
 import {
@@ -817,6 +818,12 @@ function parseMarkdownFrontmatter(raw: string): {
     }
     frontmatter[key] = valRaw.replace(/^["']|["']$/g, '');
   }
+  const texts = textsInHead(fmBlock);
+  for (const key of ['name', 'description']) {
+    const text = texts.get(key);
+    if (text === undefined) delete frontmatter[key];
+    else frontmatter[key] = text;
+  }
   return { frontmatter, body };
 }
 
@@ -844,6 +851,18 @@ function collectMarkdownPaths(rootReal: string, subDirRel: string, out: string[]
       out.push(rel);
     }
   }
+}
+
+/** Without the texts that lie in the folder of a skill: they belong to that skill, and are none of their own. */
+function skillTextsOf(paths: readonly string[]): readonly string[] {
+  const isMain = (path: string): boolean => /(?:^|\/)SKILL\.md$/i.test(path);
+  const folders = new Set(paths.filter(isMain).map((path) => dirname(path)));
+  const isBeside = (path: string): boolean => {
+    // In `skills` itself lie the folders of all of them.
+    for (let folder = dirname(path); folder !== 'skills' && folder !== '.'; folder = dirname(folder)) if (folders.has(folder)) return true;
+    return false;
+  };
+  return paths.filter((path) => isMain(path) || !isBeside(path));
 }
 
 export function parseSkillBundleFromDir(
@@ -874,7 +893,7 @@ export function parseSkillBundleFromDir(
     collectMarkdownPaths(rootReal, 'skills', mdPaths);
   }
 
-  for (const relPath of mdPaths) {
+  for (const relPath of skillTextsOf(mdPaths)) {
     const raw = readDoc(relPath);
     const { frontmatter, body } = parseMarkdownFrontmatter(raw);
     const fmName = typeof frontmatter['name'] === 'string' && frontmatter['name'].trim()

@@ -710,6 +710,9 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         void refreshClusterMembership();
       } else if (evType === 'session.deleted' && typeof rawEv?.['sessionId'] === 'string') {
         forgetDeletedDraft(activeClient, rawEv['sessionId'], knowsOtherServices());
+      } else if (env.event.type === 'purchases.updated' && env.event.bankAsks) {
+        const { bankAsks } = env.event;
+        void loadPart(() => import('../lib/notes.ts')).then(({ tellOfBank }) => tellOfBank(bankAsks, resolvePushHostScope(activeClient), notify)).catch(() => {});
       } else {
         const said = pluginMessageIn(env.event);
         if (said) notify(`[${said.pluginId}] ${said.message.trim()}`, said.level === 'error' || said.level === 'success' ? said.level : 'info');

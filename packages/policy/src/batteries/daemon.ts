@@ -1,7 +1,7 @@
 import { defineBattery, oneOf, STAKES_BANDS, yesNo } from '@goodvibes/judgment';
 
 /**
- * Daemon & Channel Decision Batteries lifted from `main@0793f5bee:platform/daemon/batteries/*.ts`.
+ * What the decision model is asked about messages from chat channels.
  * Strictly scoped to genuine semantic ambiguity (reply subject markers are parsed deterministically below).
  */
 

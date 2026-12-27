@@ -39,7 +39,7 @@ export const hasBraces = (word: string): boolean => word.includes('{') && word.i
 export const namesFor = (command: string, names: readonly string[]): { readonly names?: readonly string[] } =>
   (names.length > 0 && /\{[^{}]*\d\.\.-?\d[^{}]*\}/.test(command) ? { names } : {});
 
-const TOO_MANY = 'stands for too many names to check each of them';
+const TOO_MANY = 'stands for too many names to check each of them.';
 /** Said to the person when it `isUnclear`. */
 export const tooManyValues = (word: string): string => `"${firstChars(word, 80)}" ${TOO_MANY}`;
 export const isAboutTooManyValues = (reason: string): boolean => reason.endsWith(TOO_MANY);

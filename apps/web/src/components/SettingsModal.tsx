@@ -26,13 +26,14 @@ import {
   type ReasoningEffort,
 } from '@goodvibes/contracts';
 import { isSwitchedOn, START_AGAIN } from '@goodvibes/contracts/failed-modules';
-import { keyHoldLine } from '@goodvibes/contracts/key-hold';
+import { keyHoldLine, keyHoldReason } from '@goodvibes/contracts/key-hold';
 import { PROGRAM_SWITCHES } from '@goodvibes/contracts/programs';
 import { keyPlaceLine, onlyMissing, savedAccess } from '@goodvibes/contracts/provider-settings';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage, speechLanguageChoices, speechLanguageName } from '@goodvibes/contracts/speech-language';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { getDesktopInfo, type DesktopInfo } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
+import { useFollowing } from '../lib/following.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from '../lib/permission-mode-guard.ts';
@@ -102,6 +103,10 @@ interface Exposure {
 }
 
 const exposuresOf = (sessionId: string): string => `exposures:${sessionId}`;
+// Kept, because a long list is drawn anew for every key typed in the settings
+const READ_AT = new Intl.DateTimeFormat([], { dateStyle: 'medium', timeStyle: 'short' });
+/** A command or an address without a blank wraps, so that what stands beside it stays in the row. */
+const LONG_TEXT = { minWidth: 0, overflowWrap: 'anywhere' } as const;
 const PROGRAM_CHOICES = DRIVER_IDS.map((id) => <option key={id} value={id}>{nameOfProgram(id)}</option>);
 const PROVIDERS_WITH_A_PROGRAM = [['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['meta', 'Meta'], ['google', 'Google']] as const;
 
@@ -120,6 +125,7 @@ export function SettingsModal(props: {
   readonly reducedMotion: boolean;
   readonly reasoningEffort: ReasoningEffort;
   readonly onChangeTheme: (t: UiTheme) => void;
+  readonly onToggleNeonTheme: () => void;
   readonly onChangeDensity: (d: UiDensity) => void;
   readonly onChangeReducedMotion: (v: boolean) => void;
   readonly onChangeReasoningEffort: (e: ReasoningEffort) => void;
@@ -139,6 +145,7 @@ export function SettingsModal(props: {
     reducedMotion,
     reasoningEffort,
     onChangeTheme,
+    onToggleNeonTheme,
     onChangeDensity,
     onChangeReducedMotion,
     onChangeReasoningEffort,
@@ -449,7 +456,7 @@ export function SettingsModal(props: {
       const parsed = typeof raw === 'number'
         ? raw
         : (typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN);
-      setStoredToolRounds(Number.isInteger(parsed) && parsed >= 0 && parsed <= 1000 ? String(parsed) : '200');
+      setStoredToolRounds(Number.isInteger(parsed) && parsed >= 0 ? String(parsed) : '200');
     });
     void refreshUsage();
     return () => {
@@ -458,6 +465,12 @@ export function SettingsModal(props: {
       usageReqGenRef.current += 1;
     };
   }, [open, client, state.connection, isEverythingHere]);
+
+  // The lists of the models change with the keys, and a password manager can have given one by now.
+  useFollowing(String(state.listChanges?.models), { isShown: open && client !== null && state.connection === 'connected' && isEverythingHere }, async () => {
+    if (readings['voiceProviders']?.isOff !== true) readVoiceProviders();
+    await refreshProviders();
+  });
 
   // Again when one does not start, or was switched off or repaired somewhere else.
   useEffect(() => {
@@ -626,7 +639,7 @@ export function SettingsModal(props: {
                       aria-checked={theme === 'neon'}
                       aria-label="Toggle GoodVibes Neon"
                       className="gv-switch"
-                      onClick={() => onChangeTheme(theme === 'neon' ? 'dark' : 'neon')}
+                      onClick={onToggleNeonTheme}
                     >
                       <span className="gv-switch-thumb" />
                     </button>
@@ -865,6 +878,7 @@ export function SettingsModal(props: {
                         <div>
                           <strong>{resolveProviderDisplayName(p)}</strong>{p.defaultModels?.[0] ? <> · <code>{p.defaultModels[0]}</code></> : null}
                           {p.apiKeyEnv && <div className="gv-muted" style={{ fontSize: 11 }}>{p.keyPlace ? keyPlaceLine(p.keyPlace) : p.apiKeyEnv}</div>}
+                          {p.hold && keyHoldReason(p.hold) && <div style={{ fontSize: 11, overflowWrap: 'anywhere' }}>{keyHoldReason(p.hold)}</div>}
                         </div>
                         <div className="gv-row">
                           {p.hold
@@ -987,13 +1001,17 @@ export function SettingsModal(props: {
                           onNotify('Open the chat first in which the rule should count.', 'error');
                           return;
                         }
+                        if (ruleScope === 'workspace' && activeCwd === '.') {
+                          onNotify('Add the project first in which the rule should count.', 'error');
+                          return;
+                        }
                         const emptied = emptiedSince();
                         try {
                           const res = await callWithStepUp<{ rules: PolicyRuleEntry[] }>('permissions.rules.add', {
                             scope: ruleScope,
                             toolName: ruleTool.trim(),
                             action: ruleAction,
-                            ...(ruleScope === 'workspace' ? { workspaceRoot: activeCwd || '.' } : {}),
+                            ...(ruleScope === 'workspace' ? { workspaceRoot: activeCwd } : {}),
                             ...(ruleScope === 'session' && activeSessionId ? { sessionId: activeSessionId } : {}),
                             ...(ruleCmdPrefix.trim() ? { commandPrefix: ruleCmdPrefix.trim() } : {}),
                             ...(rulePathPrefix.trim() ? { pathPrefix: rulePathPrefix.trim() } : {}),
@@ -1016,7 +1034,7 @@ export function SettingsModal(props: {
                   ) : (
                     rules.map((r) => (
                       <div key={r.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                        <span>
+                        <span style={LONG_TEXT}>
                           {r.action === 'deny' ? 'Refuse' : 'Allow'} <code>{r.toolName}</code>: {ruleLine(r)}
                         </span>
                         <button
@@ -1088,7 +1106,7 @@ export function SettingsModal(props: {
                   <ReadingLine reading={readings['neverRun']} what="These commands" onLoad={() => readNeverRun(true)} />
                   {neverRunPatterns.map((p) => (
                     <div key={p.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                      <span><code>{p.pattern}</code> {p.label ? <span className="gv-muted">({p.label})</span> : null}</span>
+                      <span style={LONG_TEXT}><code>{p.pattern}</code> {p.label ? <span className="gv-muted">({p.label})</span> : null}</span>
                       {p.builtIn ? (
                         <span className="gv-pill">built-in</span>
                       ) : (
@@ -1172,9 +1190,9 @@ export function SettingsModal(props: {
                   ) : (
                     <div style={{ maxHeight: 280, overflowY: 'auto' }}>
                       {sessionExposures.map((ex, idx) => (
-                        <div key={`${ex.surface}-${ex.origin}-${idx}`} className="gv-row-between" style={{ fontSize: 12 }}>
-                          <span><span className="gv-pill">{ex.surface}</span> <code>{ex.origin}</code></span>
-                          <span className="gv-muted">{new Date(ex.at).toLocaleTimeString()}</span>
+                        <div key={`${ex.surface}-${ex.origin}-${idx}`} className="gv-row-between" style={{ fontSize: 12, alignItems: 'baseline' }}>
+                          <span style={LONG_TEXT}><span className="gv-pill">{ex.surface}</span> <code>{ex.origin}</code></span>
+                          <span className="gv-muted" style={{ whiteSpace: 'nowrap' }}>{READ_AT.format(ex.at)}</span>
                         </div>
                       ))}
                     </div>

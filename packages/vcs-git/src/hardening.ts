@@ -287,7 +287,7 @@ interface Place {
 }
 
 /** Whether a name has lost some of its bytes, so that nothing can be found by it any more. */
-const isDamaged = (name: string): boolean => name.includes('\ufffd');
+export const isDamaged = (name: string): boolean => name.includes('\ufffd');
 
 /**
  * Where a path leads that stands in one of Git's files, `base` being the folder it counts from. Null when nothing is there. As for
@@ -738,6 +738,9 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
   let currentSubsection: string | undefined;
   const entries: ParsedConfigEntry[] = [];
 
+  const mistake = (): GitHardeningError =>
+    new GitHardeningError(`Git can't read its settings in "${filePath}": there is a mistake in line ${text.slice(0, pos).split('\n').length}.`);
+
   const skipHorizWs = (): void => {
     while (pos < len && (text[pos] === ' ' || text[pos] === '\t' || text[pos] === '\r')) {
       pos += 1;
@@ -770,13 +773,7 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
         pos += 1;
       }
       const section = text.slice(secStart, pos).toLowerCase();
-      if (!section) {
-        throw new GitHardeningError(`Malformed section header in "${filePath}": empty section name`);
-      }
-
-      if (pos >= len) {
-        throw new GitHardeningError(`Malformed section header in "${filePath}": unexpected EOF`);
-      }
+      if (!section || pos >= len) throw mistake();
 
       const delim = text[pos]!;
       if (delim === ']') {
@@ -790,29 +787,20 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
         while (pos < len && text[pos] !== ']' && text[pos] !== '\n' && text[pos] !== '[' && text[pos] !== '"') {
           pos += 1;
         }
-        if (pos >= len || text[pos] !== ']') {
-          throw new GitHardeningError(`Malformed legacy section header in "${filePath}"`);
-        }
         const sub = text.slice(subStart, pos).toLowerCase();
-        if (!sub) {
-          throw new GitHardeningError(`Malformed legacy section header in "${filePath}": empty subsection`);
-        }
+        if (!sub || pos >= len || text[pos] !== ']') throw mistake();
         pos += 1;
         currentSection = section;
         currentSubsection = sub;
       } else if (delim === ' ' || delim === '\t' || delim === '\r') {
         skipHorizWs();
-        if (pos >= len || text[pos] !== '"') {
-          throw new GitHardeningError(`Malformed section header in "${filePath}": expected quoted subsection`);
-        }
+        if (pos >= len || text[pos] !== '"') throw mistake();
         pos += 1;
         let sub = '';
         let closed = false;
         while (pos < len) {
           const c = text[pos]!;
-          if (c === '\n') {
-            throw new GitHardeningError(`Malformed section header in "${filePath}": unclosed subsection quote`);
-          }
+          if (c === '\n') throw mistake();
           if (c === '"') {
             pos += 1;
             closed = true;
@@ -820,9 +808,7 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
           }
           if (c === '\\') {
             pos += 1;
-            if (pos >= len || text[pos] === '\n') {
-              throw new GitHardeningError(`Malformed section header in "${filePath}": invalid escape in subsection`);
-            }
+            if (pos >= len || text[pos] === '\n') throw mistake();
             sub += text[pos]!;
             pos += 1;
           } else {
@@ -830,25 +816,17 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
             pos += 1;
           }
         }
-        if (!closed || pos >= len || text[pos] !== ']') {
-          throw new GitHardeningError(`Malformed section header in "${filePath}": missing closing ]`);
-        }
+        if (!closed || pos >= len || text[pos] !== ']') throw mistake();
         pos += 1;
         currentSection = section;
         currentSubsection = sub;
       } else {
-        throw new GitHardeningError(`Malformed section header in "${filePath}": unexpected "${delim}"`);
+        throw mistake();
       }
       continue;
     }
 
-    if (currentSection === undefined) {
-      throw new GitHardeningError(`Malformed git config in "${filePath}": entry before any section header`);
-    }
-
-    if (!isKeyStartChar(ch)) {
-      throw new GitHardeningError(`Malformed git config in "${filePath}": invalid key start "${ch}"`);
-    }
+    if (currentSection === undefined || !isKeyStartChar(ch)) throw mistake();
     const keyStart = pos;
     pos += 1;
     while (pos < len && isSectionNameChar(text[pos]!)) {
@@ -891,9 +869,7 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
           pos += 1;
         } else if (c === '\\') {
           pos += 1;
-          if (pos >= len) {
-            throw new GitHardeningError(`Malformed git config in "${filePath}": trailing backslash`);
-          }
+          if (pos >= len) throw mistake();
           const esc = text[pos]!;
           pos += 1;
           if (esc === '\n') {
@@ -905,12 +881,10 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
             else if (esc === 't') buf += '\t';
             else if (esc === 'b') buf += '\b';
             else if (esc === '"' || esc === '\\') buf += esc;
-            else {
-              throw new GitHardeningError(`Malformed git config in "${filePath}": invalid escape \\${esc}`);
-            }
+            else throw mistake();
           }
         } else if (inQuotes && c === '\n') {
-          throw new GitHardeningError(`Malformed git config in "${filePath}": unclosed quote in value`);
+          throw mistake();
         } else if (!inQuotes && (c === ' ' || c === '\t' || c === '\r')) {
           if (buf.length > 0 || trailingUnquotedWs.length > 0) {
             trailingUnquotedWs += c;
@@ -923,12 +897,10 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
           pos += 1;
         }
       }
-      if (inQuotes) {
-        throw new GitHardeningError(`Malformed git config in "${filePath}": unclosed quote at EOF`);
-      }
+      if (inQuotes) throw mistake();
       value = buf;
     } else {
-      throw new GitHardeningError(`Malformed git config in "${filePath}": unexpected "${text[pos]!}" after key "${key}"`);
+      throw mistake();
     }
 
     entries.push({ section: currentSection, subsection: currentSubsection, key, value });
@@ -977,7 +949,7 @@ const PROGRAMS: Readonly<Record<string, Readonly<Record<string, readonly [name: 
 const IS_ABOUT_SERVERS = /^(?:remote\.url|url\.insteadof|credential\.(?:username|usehttppath))$/;
 
 /** Where a settings file is that another one names. Null when it isn't there: Git goes on without it. */
-function findIncluded(folder: string, named: string, by: string, links: Set<string>): Place | null {
+export function findIncluded(folder: string, named: string, by: string, links: Set<string>): Place | null {
   if (/^~[^/]|^%\(/.test(named)) {
     throw new GitHardeningError(`Git can't be used here: "${by}" includes "${named}", and GoodVibes can't tell where that is. Write the whole path there.`);
   }
@@ -1021,6 +993,10 @@ function aboutServers({ section, subsection, key, value }: ParsedConfigEntry): k
   }
 }
 
+/** Whether it says anything about how a server is reached, which one is the right one, or how to sign in. */
+export const isWayToServer = (entry: ParsedConfigEntry): boolean =>
+  aboutServers(entry) !== undefined || (entry.section === 'http' && (HTTP_SETTINGS.has(entry.key) || TRUST_IN_SERVERS.has(entry.key)));
+
 /** A setting of the repository about how a server is reached, or which one is the right one. */
 export interface WayToServer {
   readonly about: keyof typeof SAYS;
@@ -1050,8 +1026,33 @@ export function waysOfPerson(folder: string): { readonly text: string; readonly 
   return { text: ways.map(({ key, value }) => lineFor(key, value)).join(''), files: files.filter((file) => isAbsolute(file)) };
 }
 
+/** How the settings of the person can sign in without a program, and what takes that back. */
+const SIGN_INS: ReadonlyArray<readonly [name: string, value: keyof typeof OVERRULED_BY]> = [
+  ['cookieFile', ''], ['extraHeader', ''], ['emptyAuth', 'false'], ['delegation', 'none'], ['proactiveAuth', 'none'],
+];
+
+/** The safety flags for a run that signs in as the person. What the repository says about that stays overruled. */
+export function withOwnSignIns(flags: readonly string[]): readonly string[] {
+  const left = [...flags];
+  for (const [name, value] of SIGN_INS) {
+    const at = left.indexOf(`http.${name}=${value}`);
+    if (at > 0) left.splice(at - 1, 2);
+  }
+  return left;
+}
+
+/** The same for one that is to sign in nowhere: Git goes by what they say about one address, whatever is said about all. */
+export const withoutOwnSignIns = (flags: readonly string[], folder: string): readonly string[] => [
+  ...flags,
+  ...everyGitSetting(folder).flatMap(({ key }) => {
+    const [, address, last] = /^http\.([^]+)\.([^.]+)$/.exec(Buffer.from(key, 'latin1').toString()) ?? [];
+    const found = SIGN_INS.find(([name]) => name.toLowerCase() === last);
+    return found ? overrule(`http.${address}.${found[0]}`, found[1]) : [];
+  }),
+];
+
 /** What is wrong with such a setting, and what helps. */
-export const explainWay = (way: WayToServer): string =>
+export const explainWay =(way: WayToServer): string =>
   `"${way.name}" in "${way.file}" says ${SAYS[way.about]}. A command of an agent can have written that, so GoodVibes only takes it from your own settings. `
   + `If it is right, put it there too, with the same value: git config --global ${/^[\w./:-]+$/.test(way.name) ? way.name : `'${way.name.replace(/'/g, `'\\''`)}'`} <value>`;
 
@@ -1151,19 +1152,21 @@ interface InspectConfigOptions {
   readonly opened?: OpenedRepository | undefined;
 }
 
-/** What the check needs of a settings file. Which remote branch belongs to a branch isn't, and that can be nearly all of it. */
-function readConfig(file: string): readonly ParsedConfigEntry[] | null {
+/** All that stands in a settings file. Null when there is none. */
+export function readWholeConfig(file: string): readonly ParsedConfigEntry[] | null {
   const content = readConfigFile(file, 'git config');
   if (content === null) return null;
-  let entries: readonly ParsedConfigEntry[];
   try {
-    entries = parseGitConfigStrict(content, file);
+    return parseGitConfigStrict(content, file);
   } catch (err) {
     // What is wrong with a file is said with words out of it, and a command can have named any file.
     throw isClosed(file) ? new GitHardeningError(`Git can't be used here: its settings include "${file}", which is no settings file of Git.`) : err;
   }
-  return entries.filter(({ section, key }) => section !== 'branch' || key === 'mergeoptions');
 }
+
+/** What the check needs of a settings file. Which remote branch belongs to a branch isn't, and that can be nearly all of it. */
+const readConfig = (file: string): readonly ParsedConfigEntry[] | null =>
+  readWholeConfig(file)?.filter(({ section, key }) => section !== 'branch' || key === 'mergeoptions') ?? null;
 
 const knownConfigs = new Map<string, { readonly stamp: string; readonly entries: readonly ParsedConfigEntry[] }>();
 
@@ -1203,7 +1206,7 @@ export const keepsFilesAsUsual = (commonDir: string): boolean =>
 /** The submodules in the user's index, from the top of the repository. */
 export const listSubmodules = (gitDir: string, hashSize: HashSize): Submodules => submodulesIn(join(gitDir, 'index'), hashSize);
 
-const isOff = (value: string): boolean => /^(?:false|no|off|0*)$/i.test(value.trim());
+export const isOff = (value: string): boolean => /^(?:false|no|off|0*)$/i.test(value.trim());
 
 /** `folder` in `place` is where the file has its name: what it includes is looked for from there, also when it is a link. */
 function inspectConfigFile(
@@ -1302,6 +1305,7 @@ export interface RepositoryFilters {
   readonly files: readonly string[];
   /** The links that lead to those. */
   readonly links: readonly string[];
+  readonly ways: readonly WayToServer[];
   /** Set when it has only a part of what its commits name (`git clone --filter`). Git gets the rest from the server when it needs it. */
   readonly partial?: PartialRepository | undefined;
 }
@@ -1309,7 +1313,6 @@ export interface RepositoryFilters {
 export interface PartialRepository {
   /** What it says about the addresses of servers. */
   readonly servers: readonly ParsedConfigEntry[];
-  readonly ways: readonly WayToServer[];
   readonly hasSha256: boolean;
 }
 
@@ -1400,7 +1403,7 @@ export function buildHardenedGitArgs(
     for (const file of layout.configFiles) inspect(file, [gitDir, commonDir].includes(dirname(file)) ? { opened } : undefined);
     // What a submodule says about its servers doesn't count here.
     const [servers, ways] = [[...findings.servers], [...findings.ways]];
-    const partial = findings.isPartial ? { servers, ways, hasSha256: findings.objectFormatSha256 } : undefined;
+    const partial = findings.isPartial ? { servers, hasSha256: findings.objectFormatSha256 } : undefined;
     if (allowHttpsProtocol) {
       const mattering = ways.filter(({ about }) => about === 'proxy' || about === 'trust');
       const [own] = waysOfItsOwn(repoRoot, mattering);
@@ -1453,7 +1456,7 @@ export function buildHardenedGitArgs(
     for (const [name, value] of findings.overruled) hardenedFlags.push(...overrule(name, value));
     onRepository?.({
       layout, repoFilters: [...findings.filters], repoLfsPrograms: findings.lfsPrograms, files: [...visited.values(), ...findings.ignoreLists],
-      links: [...findings.links], partial,
+      links: [...findings.links], ways, partial,
     });
   }
 

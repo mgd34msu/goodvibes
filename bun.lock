@@ -201,6 +201,7 @@
         "@goodvibes/policy": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
+        "@goodvibes/tools-core": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -757,6 +758,7 @@
       "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
       },
     },
     "packages/secrets": {

@@ -1707,6 +1707,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     if (isStopping()) throw new Error('Daemon shutting down');
     if (!loadSavedMcpServerRow(id)) throw new Error(noServerText(id));
     endPendingMcpSignIns(daemon.pendingMcpOAuthFlows, id, 'You signed out of the server.');
+    // Without one it goes on as it is: it never had a sign-in, or another window has just signed out of it.
+    if (!secrets.has(mcpOAuthSecretKey(id))) return {};
     secrets.delete(mcpOAuthSecretKey(id));
     // It may work without a sign-in too.
     if (hasRunningCalls(id)) {

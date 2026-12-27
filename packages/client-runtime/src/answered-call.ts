@@ -1,6 +1,6 @@
 import { RPC_RESEND_WITHIN_MS, STOPPED_CODE, type CallFate, type RpcOutcome } from '@goodvibes/contracts/rpc-parts';
 import type { LargerMessages } from '@goodvibes/relay-protocol';
-import { LostAnswerError, StoppedWaitingError } from './not-reached.ts';
+import { LostAnswerError, NotReachedError, StoppedWaitingError } from './not-reached.ts';
 import { GoodVibesRpcError, newIdempotencyKey, type GoodVibesRpcCallOptions } from './rpc-error.ts';
 import { begunCallId, canGoOn, sendingTimeMs } from './rpc-post.ts';
 
@@ -15,8 +15,8 @@ const SILENT_MS = 10_000;
 /** The pause before the next try on a connection that seems to work, twice as long every time. */
 const FIRST_PAUSE_MS = 1_000;
 const LONGEST_PAUSE_MS = 20_000;
-/** What a proxy in between says when it got no answer from GoodVibes, or not in the time it gives. */
-const NO_ANSWER_STATUS: ReadonlySet<number> = new Set([408, 502, 503, 504, 520, 521, 522, 523, 524]);
+/** What a proxy in between says when it got no answer from GoodVibes, or not in the time it gives, or has no way there. */
+const NO_ANSWER_STATUS: ReadonlySet<number> = new Set([408, 502, 503, 504, 520, 521, 522, 523, 524, 530]);
 
 /** One request over the connection in use. */
 export interface CallRequest {
@@ -57,8 +57,20 @@ export interface CallLine {
    * `giveUpAt`, and `closed` when nobody wants one any more.
    */
   readonly nextConnection: (failed: object | null, giveUpAt: number, signal: AbortSignal) => Promise<'same' | 'other' | 'none' | 'closed'>;
+  /** It is tried again for as long as `nextConnection` finds one, and not only until `giveUpAt`. */
+  readonly isPatient?: boolean | undefined;
   readonly onWaiting: (call: WaitingCall, stop: () => string | undefined) => void;
   readonly onEnded: (callId: string) => void;
+}
+
+/** A call that its caller has a name for. */
+export interface NamedCall {
+  readonly callId: string;
+  /**
+   * When it was made by a caller that did not live to hear the answer. That is fetched then, and the call is not made
+   * again. The time may lie before that, never after it.
+   */
+  readonly madeAt?: number | undefined;
 }
 
 /** The person stopped it with the control beside what takes long. */
@@ -102,9 +114,13 @@ function stopwatch(): () => number {
   return () => Math.max(Date.now() - time, performance.now() - tick);
 }
 
+/** How long ago that was, by a clock that may have been set back since. */
+const sinceMs = (time: number): number => (Date.now() < time ? Infinity : Date.now() - time);
+
 /**
  * Makes a call and waits for its answer as long as the service works on it. When the connection breaks, the answer is
- * fetched over the next one, and a call that never arrived is made again.
+ * fetched over the next one, and a call that never arrived is made again. Aborted with a `StoppedWaitingError`, only the
+ * waiting ends, and the service goes on with it.
  */
 export async function callUntilAnswered(
   line: CallLine,
@@ -112,16 +128,27 @@ export async function callUntilAnswered(
   params: unknown,
   options: GoodVibesRpcCallOptions,
   repeatable: boolean,
+  named?: NamedCall,
 ): Promise<unknown> {
   const reasonToStop = (): Error => {
     const reason: unknown = options.signal?.reason;
     return reason instanceof Error ? reason : new Error(`RPC "${method}" aborted`);
   };
   if (options.signal?.aborted) throw reasonToStop();
-  const callId = begunCallId(params) ?? newIdempotencyKey();
+  const madeAt = named?.madeAt;
+  const callId = named?.callId ?? begunCallId(params) ?? newIdempotencyKey();
+  /**
+   * Whether a question got no answer from GoodVibes. One who waits without an end takes every error without a code for
+   * that: a proxy can have any for a computer that is off. Only the token is refused without a code.
+   */
+  const isUnanswered = (err: unknown): boolean => isNoAnswer(err)
+    || (line.isPatient === true && err instanceof GoodVibesRpcError && err.code === undefined && err.status !== 401);
+  /** Whether the call itself was refused, by GoodVibes or on the way there. After the others it may be under way. */
+  const isRefused = (err: unknown): boolean => !isUnanswered(err)
+    || (err instanceof GoodVibesRpcError && err.status !== 408 && (err.status ?? 0) < 500);
   const since = Date.now();
   /** For how long nothing is known of the call: since it was made, or last seen under way. */
-  let unseenMs = stopwatch();
+  let unseenMs = madeAt === undefined ? stopwatch() : () => sinceMs(madeAt);
   /** Until when it is tried again. A new time starts with every sign that it goes on. */
   let giveUpAt: number | undefined;
   let pauseMs = FIRST_PAUSE_MS;
@@ -132,7 +159,7 @@ export async function callUntilAnswered(
 
   const ending = new AbortController();
   const { signal } = ending;
-  let wasSent = false;
+  let wasSent = madeAt !== undefined;
   const stop = (reason: Error): void => {
     if (signal.aborted) return;
     ending.abort(reason);
@@ -202,7 +229,7 @@ export async function callUntilAnswered(
   };
 
   // One and the same for all questions, so that a large answer whose connection broke goes on where it was
-  const question = { callId, method, waitMs: FOLLOW_MS };
+  let question = { callId, method, waitMs: FOLLOW_MS };
   /** Asks what became of the call, or null when the service can't tell. */
   const ask = (asked: typeof question): Promise<CallFate | null> => withSignal(async (own) => {
     let moves = 0;
@@ -223,10 +250,24 @@ export async function callUntilAnswered(
         if (`${moves} ${line.traffic()}` === before) throw new Error('No answer from GoodVibes');
       }
     } catch (err) {
-      if (isNoAnswer(err)) throw err;
+      if (isUnanswered(err)) throw err;
       return null;
     }
   });
+  /** Asks and waits for the end of the call, for no longer at a time than a proxy in between lets a question wait. */
+  const askForEnd = async (): Promise<CallFate | null> => {
+    for (;;) {
+      const askedAt = performance.now();
+      try {
+        return await ask(question);
+      } catch (err) {
+        const lastedMs = performance.now() - askedAt;
+        const isCut = err instanceof GoodVibesRpcError && lastedMs > 2 * FIRST_PAUSE_MS && lastedMs < question.waitMs;
+        if (signal.aborted || !isCut) throw err;
+        question = { ...question, waitMs: Math.floor(lastedMs / 2) };
+      }
+    }
+  };
 
   /** Makes the request, and asks after it for as long as its answer isn't there. */
   const request = (connection: object | null): Promise<unknown> => withSignal(async (own) => {
@@ -269,7 +310,7 @@ export async function callUntilAnswered(
         if (next && 'result' in next) return next.result;
         fate = next;
       } catch (err) {
-        if (signal.aborted || !isNoAnswer(err) || line.connection() !== connection) throw err;
+        if (signal.aborted || !isUnanswered(err) || line.connection() !== connection) throw err;
         const next = await Promise.race([answer, line.nextConnection(connection, Date.now() + RPC_RESEND_WITHIN_MS, own)]);
         if (typeof next === 'object') return next.result;
         if (next !== 'same') throw err;
@@ -303,7 +344,7 @@ export async function callUntilAnswered(
   const settle = async (failed: object | null, failure: unknown): Promise<{ readonly result: unknown } | undefined> => {
     for (let connection = failed; ;) {
       giveUpAt ??= Date.now() + RPC_RESEND_WITHIN_MS;
-      const search = Date.now() < giveUpAt ? line.nextConnection(connection, giveUpAt, signal) : Promise.resolve('none' as const);
+      const search = line.isPatient || Date.now() < giveUpAt ? line.nextConnection(connection, giveUpAt, signal) : Promise.resolve('none' as const);
       let next = await within(search, LOOK_AFTER_MS);
       if (next === LATER) {
         showWaiting('not known');
@@ -317,7 +358,7 @@ export async function callUntilAnswered(
       connection = line.connection();
       try {
         for (;;) {
-          const fate = await ask(question);
+          const fate = await askForEnd();
           if (fate?.state === 'done') return { result: resultOf(fate.outcome) };
           if (fate?.state !== 'running') {
             // One that the service would know of has not arrived
@@ -328,25 +369,36 @@ export async function callUntilAnswered(
         }
       } catch (err) {
         if (signal.aborted) throw signal.reason;
-        if (err instanceof LostAnswerError || !isNoAnswer(err)) throw err;
+        if (err instanceof LostAnswerError || !isUnanswered(err)) throw err;
       }
     }
   };
 
-  const onCallerStop = (): void => stop(reasonToStop());
+  const onCallerStop = (): void => {
+    const reason = reasonToStop();
+    if (reason instanceof StoppedWaitingError) ending.abort(reason);
+    else stop(reason);
+  };
   options.signal?.addEventListener('abort', onCallerStop, { once: true });
   const { timeoutMs = 0 } = options;
   const bound = timeoutMs > 0
     ? setTimeout(() => stop(new DOMException(`RPC "${method}" timed out after ${timeoutMs}ms`, 'TimeoutError')), timeoutMs)
     : undefined;
   try {
+    if (madeAt !== undefined) {
+      const settled = await settle(line.connection(), new LostAnswerError(undefined));
+      if (settled) return settled.result;
+      // The service knows that it never arrived. Should it still be on its way, it is not to begin any more.
+      await callUntilAnswered(line, 'calls.stop', { callId }, { signal, isShown: true }, true);
+      throw new NotReachedError();
+    }
     for (;;) {
       const connection = line.connection();
       try {
         return await request(connection);
       } catch (err) {
         if (signal.aborted) throw signal.reason;
-        if (!isNoAnswer(err)) throw err;
+        if (isRefused(err)) throw err;
         // Without a connection it has not left. Only a call that may wait for one does so.
         if (connection === null && !repeatable && !canGoOn(params, callId)) throw err;
         const settled = await settle(connection, err);

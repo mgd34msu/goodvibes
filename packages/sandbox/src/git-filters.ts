@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, openSync, readdirSync, readSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
@@ -7,19 +7,24 @@ import {
   detectBubblewrapPath,
   hasNetworkIsolationBackend,
 } from './backends.ts';
+import { becomePerson, secretsOf, type AsPerson } from './git-as-person.ts';
 import { prepareContents, type ContentsFetch, type ContentsSource } from './git-contents.ts';
 import { explainHookName } from './git-identity.ts';
-import { makeRelay, quote, relayed, relayProgram, withOwnPrograms, type GitRelay, type RelayPlaces } from './git-relay.ts';
+import { JOINING, mergeScript } from './git-merges.ts';
+import { makeRelay, relayed, relayProgram, settingsForPerson, withOwnPrograms, type GitRelay, type RelayPlaces } from './git-relay.ts';
+import { prepareSignIn, type GitSignIn, type SignInSource } from './git-sign-in.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { PrivateFolder } from './private-folder.ts';
 import { foldersOfPerson, temporaryPath } from './session-folder.ts';
+import { quote } from './shell.ts';
 import { runContained, untilSandboxIsKnown } from './spawn.ts';
 import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 
 /**
  * Filters are the programs Git passes files through on their way in and out of a repository: git-crypt, Git LFS and
  * the like. The ones a repository's own `.git/config` names can be written by an agent's command, so they run only in
- * the sandbox, with no network. The ones from the user's own settings run the way Git runs them.
+ * the sandbox, with no network. The ones from the user's own settings run the way Git runs them, but they don't get the
+ * settings of the repository that name programs, see `makeCommonFolder`.
  */
 export interface GitFilterInput {
   /** Where Git is started. */
@@ -48,10 +53,22 @@ export interface GitFilterInput {
   readonly env: Readonly<Record<string, string>>;
   /** Git as a whole runs in the sandbox, where the user's own Git settings are out of sight. */
   readonly contained: boolean;
-  /** Git runs in a sandbox and what it starts doesn't, see `makeRelay`: the folder with the user's filters, and the one with the hooks. */
-  readonly relay?: Pick<RelayPlaces, 'own' | 'hooks'> | undefined;
+  /**
+   * Git runs in a sandbox and what it starts doesn't, see `makeRelay`: the folder with the user's filters, the one with the hooks, and
+   * the user's programs that join two versions of a file.
+   */
+  readonly relay?: (Pick<RelayPlaces, 'own' | 'hooks'> & { readonly mergePrograms: readonly string[] }) | undefined;
+  /**
+   * The settings of the repository for a program that runs outside of any sandbox, each byte as one character: the text of the settings
+   * file, and behind it those of the files that it includes, which are called `config.1` and so on.
+   */
+  readonly settingsOutside?: (() => readonly string[]) | undefined;
   /** Where Git gets what is missing in a partial clone. Without it, it gets it nowhere. Not when Git as a whole runs in the sandbox. */
   readonly contents?: ContentsSource | undefined;
+  /** The servers that Git may sign in to, and as whom. Without it, it signs in nowhere. */
+  readonly signIn?: SignInSource | undefined;
+  /** For the user's own filters, which can need something from a server too. Undefined where they don't sign in. */
+  readonly person?: (() => AsPerson | undefined) | undefined;
 }
 
 export interface GitFilterPlan {
@@ -70,6 +87,8 @@ export interface GitFilterPlan {
   readonly relay?: GitRelay | undefined;
   /** What gets the contents that are missing. Its `flags` are in `flags`. */
   readonly contents?: ContentsFetch | undefined;
+  /** What signs Git in. Its `flags` are in `flags`. */
+  readonly signIn?: GitSignIn | undefined;
   /** To be told once Git runs. */
   readonly begun: (pid: number) => void;
   /** Call it once Git has ended, and also when it could not be started: it clears up after the sandboxes of the filters. */
@@ -265,6 +284,7 @@ function sandboxedScript(
     extraRoBinds: outOfSight(program.shown),
     privateTmpDir: join(sessionFolder, 'tmp'),
     sessionFolder,
+    isAwaited: true,
   });
   const script = `exec ${wrapped.cmd.map(quote).join(' ')} "$@"\n`;
   return { script, release: wrapped.release, keepFor: wrapped.keepFor };
@@ -274,40 +294,79 @@ function explainFailure(stderr: string, reasons: ReadonlyMap<string, string>): s
   const failed = /^fatal: (.+): (?:clean|smudge) filter '?(.+?)'? failed$/m.exec(stderr);
   if (!failed) return stderr;
   // The filter speaks first. Then Git repeats the whole command, which says nothing to anybody.
-  const said = firstChars(stderr
-    .slice(0, stderr.search(/^(?:fatal: |error: .*(?:filter|subprocess|cannot run ))/m))
+  const said = firstChars([...new Set(stderr
+    .slice(0, stderr.search(/^(?:fatal: .+: (?:clean|smudge) filter |error: .*(?:filter|subprocess|cannot run ))/m))
     .split('\n')
     .map((line) => line.trim())
-    .filter((line) => line && !/^(?:warning: |Preparing worktree )/.test(line))
+    .filter((line) => line && !/^(?:warning: |Preparing worktree )/.test(line)))]
     .slice(-3)
     .join(' '), 400);
   const reason = reasons.get(failed[2]!) ?? (said ? `it failed: ${said}` : 'it failed.');
   return `${failed[1]!} goes through the filter "${failed[2]!}" of this repository, and ${reason}`;
 }
 
+/** What each worktree has for itself, and the settings. */
+const NOT_SHARED = /^(?:HEAD|commondir|config.*|gitdir|index.*)$/;
+
+/**
+ * What stands in for the Git folder that all worktrees share where a program runs outside of any sandbox, as the one of Git LFS
+ * does: all of it by links, but with settings that GoodVibes has written. A command can change those of the repository at any
+ * moment, and Git LFS starts programs that it finds in there. Nothing can be changed in this folder itself.
+ */
+export function makeCommonFolder(place: PrivateFolder, commonDir: string, settings: readonly string[]): string {
+  const folder = place.makeShared('common');
+  for (const name of readdirSync(commonDir)) if (!NOT_SHARED.test(name)) symlinkSync(join(commonDir, name), join(folder, name));
+  settings.forEach((text, i) => writeFileSync(join(folder, i === 0 ? 'config' : `config.${i}`), Buffer.from(text, 'latin1'), { flag: 'wx', mode: 0o600 }));
+  chmodSync(folder, 0o500);
+  return folder;
+}
+
 /** Works out how Git has to be started so that files pass through the filters they are meant to pass through. */
 export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPlan> {
-  const { relay, contents: source } = input;
-  const { plan, folder } = await planFilters(input);
+  const { relay, contents: source, signIn: signsIn, settingsOutside, layout: { gitDir, commonDir = gitDir } } = input;
+  const worktree = input.worktree ?? input.layout.worktreeRoot;
+  const { plan, folder, isAnyOutside = false } = await planFilters(input);
   const own = filterUse(input.args) ? relay?.own : undefined;
-  if (!source && (!relay || (folder === undefined && own === undefined && relay.hooks === undefined))) return plan;
+  const mergePrograms = relay && worktree !== undefined && JOINING.has(input.args[commandAt(input.args)] ?? '') ? relay.mergePrograms : [];
+  const isForRelay = relay !== undefined && (folder !== undefined || own !== undefined || relay.hooks !== undefined || mergePrograms.length > 0);
+  if (!source && !signsIn && !isForRelay) return plan;
   let place = folder;
+  let merges: ReturnType<typeof mergeScript> | undefined;
   const finish = (): void => {
-    if (place !== folder) place?.remove();
-    plan.finish();
+    try {
+      for (const note of merges?.release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
+    } finally {
+      if (place !== folder) place?.remove();
+      plan.finish();
+    }
   };
   try {
     place ??= await PrivateFolder.make('git-filters');
+    const { path } = place;
     const contents = source && prepareContents(place, source, input.env, relay !== undefined);
-    const made = relay && makeRelay(join(place.path, 'relay'), { own, filters: place.path, hooks: relay.hooks, contents: contents?.script }, plan.flags);
+    const signIn = signsIn && prepareSignIn(place, signsIn, input.env, relay !== undefined);
+    const common = (own !== undefined || isAnyOutside) && relay && commonDir !== undefined ? makeCommonFolder(place, commonDir, settingsOutside?.() ?? []) : undefined;
+    const person = source ?? signsIn ?? (common === undefined ? undefined : input.person?.());
+    const made = relay && makeRelay(join(path, 'relay'), {
+      own, filters: path, hooks: relay.hooks, contents: contents?.script, signIn: signIn?.script, person, worktree, common, joinsFiles: mergePrograms.length > 0,
+      // A new worktree has no folder of its own in there yet.
+      gitDir: input.worktree === undefined ? gitDir : commonDir,
+    }, plan.flags, input.env);
+    if (made?.joins && worktree !== undefined) {
+      merges = mergeScript(mergePrograms, { ...made.joins, worktree, sessionFolder: plan.sessionFolder ?? place.makeSessionFolder() });
+      writeFileSync(join(path, 'join'), Buffer.from(merges.script, 'latin1'), { flag: 'wx', mode: 0o600 });
+    }
     const begun = (pid: number): void => {
       place?.begun(pid);
+      merges?.keepFor?.(pid);
       plan.begun(pid);
     };
     const explain = (stderr: string): string => plan.explain(own === undefined ? stderr : withOwnPrograms(stderr, own));
     return {
-      ...plan, flags: [...(contents?.flags ?? []), ...plan.flags], env: { ...plan.env, ...contents?.env, ...made?.env },
-      ...(made ? { relay: made } : {}), contents, begun, finish, explain,
+      ...plan, flags: [...(contents?.flags ?? []), ...plan.flags, ...(signIn?.flags ?? [])],
+      // Without a relay, nothing stands between Git and what it starts.
+      env: { ...plan.env, ...contents?.env, ...(made ? made.env : person && secretsOf(person)) },
+      ...(made ? { relay: made } : {}), contents, signIn, begun, finish, explain,
     };
   } catch (err) {
     finish();
@@ -315,7 +374,14 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
   }
 }
 
-async function planFilters(input: GitFilterInput): Promise<{ readonly plan: GitFilterPlan; readonly folder?: PrivateFolder | undefined }> {
+interface PlannedFilters {
+  readonly plan: GitFilterPlan;
+  readonly folder?: PrivateFolder | undefined;
+  /** Whether there is one in `folder` that runs outside of any sandbox. */
+  readonly isAnyOutside?: boolean | undefined;
+}
+
+async function planFilters(input: GitFilterInput): Promise<PlannedFilters> {
   const use = filterUse(input.args);
   const { cwd, env, contained } = input;
   const { gitDir } = input.layout;
@@ -326,7 +392,10 @@ async function planFilters(input: GitFilterInput): Promise<{ readonly plan: GitF
   };
   if (!use || !worktree || !gitDir || (input.exactFiles && (contained || !input.repoLfsPrograms))) return { plan: none };
   const commonDir = input.layout.commonDir ?? gitDir;
-  if (input.repoFilters.length === 0 && !input.repoLfsPrograms && !contained && !(await hasSystemFilters(cwd, env))) {
+  // On a computer without a sandbox. Elsewhere the relay sees to it.
+  const alone = input.relay || contained ? undefined : input.person?.();
+  const person = alone && /^\[filter "/m.test(alone.settings) ? alone : undefined;
+  if (input.repoFilters.length === 0 && !input.repoLfsPrograms && !contained && !person && !(await hasSystemFilters(cwd, env))) {
     return { plan: none };
   }
 
@@ -343,14 +412,16 @@ async function planFilters(input: GitFilterInput): Promise<{ readonly plan: GitF
     flags = flags.filter((flag, i) => !(flag.startsWith(`filter.${name}.`) || (flag === '-c' && flags[i + 1]?.startsWith(`filter.${name}.`))));
   };
   let active = false;
+  let isAnyOutside = false;
   let files = 0;
   let ownFolder: PrivateFolder | undefined;
   let sessionFolder: string | undefined;
   await untilSandboxIsKnown();
   /** What a script is started with, for the settings of Git, which hands on all of them together as one variable: a sandbox is too long for that. */
-  const inFile = async (key: 'clean' | 'smudge' | 'process', script: string): Promise<string> => {
+  const inFile = async (key: 'clean' | 'smudge' | 'process', script: string, isOutside = false): Promise<string> => {
     ownFolder ??= await PrivateFolder.make('git-filters');
-    const name = `f${files += 1}`;
+    isAnyOutside ||= isOutside;
+    const name = `${isOutside ? 's' : 'f'}${files += 1}`;
     const file = join(ownFolder.path, name);
     try {
       writeFileSync(file, script, { mode: 0o600, flag: 'wx' });
@@ -362,6 +433,17 @@ async function planFilters(input: GitFilterInput): Promise<{ readonly plan: GitF
     const line = `/bin/sh ${quote(file)}`;
     return key === 'process' ? line : `${line.replace(/%/g, '%%')} %f`;
   };
+  let before: string | undefined;
+  /** The lines before a program of the person that Git starts itself. */
+  const asPerson = async (one: AsPerson): Promise<string> => {
+    ownFolder ??= await PrivateFolder.make('git-filters');
+    // As with the relay.
+    return (before ??= `${becomePerson(one, env, ownFolder.path)}
+export GIT_CONFIG_PARAMETERS=${quote(settingsForPerson(input.safetyFlags, ''))} GIT_NO_LAZY_FETCH=1
+export GIT_DIR=${quote(input.worktree === undefined ? gitDir : commonDir)} GIT_COMMON_DIR=${quote(makeCommonFolder(ownFolder, commonDir, input.settingsOutside?.() ?? []))}
+export GIT_WORK_TREE=${quote(worktree)}
+`);
+  };
   const isolateNetwork = hasNetworkIsolationBackend();
   for (const def of await readFilterDefinitions(cwd, env, [])) {
     const usesLfs = /\blfs\b/.test(`${def.clean ?? ''} ${def.smudge ?? ''} ${def.process ?? ''}`);
@@ -369,13 +451,14 @@ async function planFilters(input: GitFilterInput): Promise<{ readonly plan: GitF
       || (input.repoLfsPrograms && usesLfs);
     if (input.exactFiles && !(fromRepo && [...def.scopes].every((scope) => scope === 'global'))) continue;
     if (!fromRepo && !contained) {
-      if (!def.scopes.has('system') && !input.repoFilters.includes(def.name)) continue; // Git reads these itself.
+      if (!person && !def.scopes.has('system') && !input.repoFilters.includes(def.name)) continue; // Git reads these itself.
       takeOut(def.name);
       active = true;
       for (const key of FILTER_KEYS) {
         const value = def[key];
         if (value === undefined) continue;
-        set(def.name, key, input.relay && key !== 'required' && value.trim() ? await inFile(key, relayProgram(value, key === 'process')) : value);
+        const isProgram = (input.relay || person) && key !== 'required' && value.trim() !== '';
+        set(def.name, key, isProgram ? await inFile(key, `${person ? await asPerson(person) : ''}${relayProgram(value, key === 'process')}`, true) : value);
       }
       continue;
     }
@@ -421,7 +504,7 @@ async function planFilters(input: GitFilterInput): Promise<{ readonly plan: GitF
   const plan: GitFilterPlan = {
     active,
     flags,
-    env: { LANGUAGE: 'C' },
+    env: { LANGUAGE: 'C', ...(person && secretsOf(person)) },
     programs: [...programs],
     closeNetwork: contained && isolateNetwork,
     sessionFolder,
@@ -438,5 +521,5 @@ async function planFilters(input: GitFilterInput): Promise<{ readonly plan: GitF
     },
     explain: (stderr) => explainFailure(none.explain(stderr), reasons),
   };
-  return { plan, folder: ownFolder };
+  return { plan, folder: ownFolder, isAnyOutside };
 }

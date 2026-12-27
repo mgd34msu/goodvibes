@@ -381,9 +381,11 @@ const CHANGES = {
   dates: ({ occasionChanges }: ClientRuntimeState) => occasionChanges,
   machines: ({ listChanges }: ClientRuntimeState) => listChanges?.['machines'],
   devices: ({ listChanges }: ClientRuntimeState) => listChanges?.['devices'],
+  sshHosts: ({ listChanges }: ClientRuntimeState) => listChanges?.['sshHosts'],
   triggers: ({ listChanges }: ClientRuntimeState) => listChanges?.['triggers'],
   workflowRuns: ({ listChanges }: ClientRuntimeState) => listChanges?.['workflowRuns'],
   undelivered: ({ listChanges }: ClientRuntimeState) => listChanges?.['undelivered'],
+  checkins: ({ listChanges }: ClientRuntimeState) => listChanges?.['checkins'],
   board: ({ boardChanges }: ClientRuntimeState) => boardChanges,
   proposals: ({ skillProposalChanges }: ClientRuntimeState) => skillProposalChanges,
 };

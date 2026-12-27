@@ -19,6 +19,14 @@ import {
   verifyOperation,
 } from './manager-verify.ts';
 import { OperationalTokenStore } from './operational-token-record.ts';
+import {
+  keptPreviewNames,
+  preparePreviewName,
+  previewNames,
+  removePreviewNames,
+  untilPreviewNameIsKnown,
+  type PreviewNames,
+} from './preview-names.ts';
 import { CloudflareStateStore } from './provisioned.ts';
 import { buildTokenRequirements, resolveComponents } from './token-resolvers.ts';
 import { CloudflareTunnelConnector, type CloudflareTunnelConnectorOptions } from './tunnel-connector.ts';
@@ -194,6 +202,30 @@ export class CloudflareControlPlaneManager {
   /** Clean deprovisioning & teardown: stops connector, optionally removes Access/DNS/Tunnel/Operational Token & vault secrets. */
   async disable(input: CloudflareDisableInput = {}): Promise<CloudflareDisableResult> {
     return this.enqueueWrite(() => disableOperation(this.ctx, input));
+  }
+
+  previewNames(): PreviewNames {
+    return previewNames(this.ctx);
+  }
+
+  /** Has a name for the preview of a dev server lead to a port here, and waits until it can be asked for. */
+  async preparePreviewName(input: { readonly port: number; readonly name?: string | undefined }): Promise<{ readonly name: string; readonly isNew: boolean }> {
+    const prepared = await this.enqueueWrite(() => preparePreviewName(this.ctx, input));
+    await untilPreviewNameIsKnown(prepared);
+    return { name: prepared.name, isNew: prepared.isNew };
+  }
+
+  /** Takes the name with this record away whole. False when it is no name for a preview. */
+  async removePreviewName(recordId: string): Promise<boolean> {
+    return this.enqueueWrite(async () => {
+      const { accountId = '', tunnel, access } = this.state.readProvisioned() ?? {};
+      const names = keptPreviewNames(this.ctx).filter(({ id }) => id === recordId);
+      if (names.length === 0) return false;
+      const { client } = await this.createClient({ accountId });
+      const [stays] = await removePreviewNames(this.ctx, client, { accountId, tunnelId: tunnel?.id ?? '', appId: access?.appId ?? '' }, names);
+      if (stays !== undefined) throw new CloudflareControlPlaneError(stays, 'CLOUDFLARE_PREVIEW_NAME_STAYS', 502);
+      return true;
+    });
   }
 
   async verifyAccessJwt(

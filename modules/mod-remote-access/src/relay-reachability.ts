@@ -34,8 +34,7 @@ import { unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Relay Reachability Controller, Status Words, IP-Pinned SSRF-Safe Reachability Probe,
- * and Daemon Step-Up Dispatch Wiring lifted from v3
- * `platform/relay/{reachability,status-words,daemon-wiring}.ts`.
+ * and Daemon Step-Up Dispatch Wiring.
  */
 
 export type RelayReachabilityStatus = RelayRegistrationState | 'disabled' | 'failed';
@@ -49,7 +48,7 @@ export interface RelayRegistrationRefusal {
 }
 
 /**
- * Plain-language sentence for any relay registration status (lifted from v3 `status-words.ts`).
+ * Plain-language sentence for any relay registration status.
  */
 export function describeRelayStatus(
   status: string,
@@ -248,7 +247,7 @@ export interface RelayReachabilityControllerOptions {
 }
 
 /**
- * Double-gated daemon relay reachability controller lifted from v3 `platform/relay/reachability.ts`.
+ * Double-gated daemon relay reachability controller.
  * Both `config.enabled` AND `featureFlagEnabled` AND a valid `config.url` must be active;
  * any one off keeps the relay path completely inert.
  */
@@ -940,7 +939,7 @@ function isStepUpChallengeMintRequest(req: {
 
 /**
  * Wrap a local daemon request dispatcher with relay gating, per-device relay code verification,
- * and fail-closed WebAuthn step-up enforcement for mutating relayed requests (lifted from v3 `daemon-wiring.ts`).
+ * and fail-closed WebAuthn step-up enforcement for mutating relayed requests.
  */
 export function wrapDispatchWithStepUp(
   dispatch: (req: {

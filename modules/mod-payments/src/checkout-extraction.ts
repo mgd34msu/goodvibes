@@ -47,7 +47,7 @@ export interface ExtractedCheckoutReceipt {
 }
 
 /**
- * Zero-tolerance checkout receipt extractor lifted from v3 `platform/payments/checkout-extraction.ts`.
+ * Zero-tolerance checkout receipt extractor.
  * Verifies exact minor-unit conservation:
  *   sum(items) - discounts + shipping + tax + fees === statedTotal
  * Any mismatch (even 1 cent) marks `ok: false` with an explicit discrepancy report so the agent

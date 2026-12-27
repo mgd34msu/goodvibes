@@ -11,18 +11,22 @@ import {
   hangUp,
   letFinish,
   type SandboxBackend,
+  sshAgentFor,
   startIn,
   withoutService,
   wrapContainedCommand,
 } from '@goodvibes/sandbox';
 import {
+  ALL_SIGNAL_KEYS,
   collectSessionOrphans,
   isLinuxRootPidRecycled,
   isProcessGroupAlive,
   isRootProcessStillSame,
   isSameProcessAlive,
+  keysTaken,
   type PosixPsRunner,
   readLinuxProcStat,
+  SIGNAL_KEYS,
   signalProcessSubtree,
   signalTrackedProcesses,
   snapshotProcessSubtree,
@@ -143,6 +147,8 @@ interface ActivePty {
   /** Such a shell without a sandbox around it. It ends as in any other terminal program: what was started with `nohup` goes on. */
   isPlain?: boolean | undefined;
   proc: Bun.Subprocess;
+  /** Its shell has been seen to listen to Ctrl+C and the like. */
+  isShellUp?: boolean | undefined;
   sandboxedWithBwrap: boolean;
   processesAbove: number;
   terminal?: BunTerminalLike | undefined;
@@ -244,6 +250,23 @@ const runPosixPsSync: PosixPsRunner = (argv) => {
     return null;
   }
 };
+
+/**
+ * What was typed, without Ctrl+C, Ctrl+\ and Ctrl+Z where they would end the terminal with everything in it: when nothing but
+ * bubblewrap is in front, and until the shell has begun to listen to them. There is nothing yet then that they could be meant for.
+ */
+function withoutKeysTooEarly(entry: ActivePty, data: string): string {
+  if (entry.isUnlisted || (entry.isShellUp && !entry.sandboxedWithBwrap)) return data;
+  const hasKeys = Object.keys(SIGNAL_KEYS).some((key) => data.includes(key));
+  if (entry.isShellUp && !hasKeys) return data;
+  const { pid } = entry.proc;
+  const stat = readLinuxProcStat(pid);
+  if (stat?.inFront === undefined) return data;
+  const isSandboxInFront = entry.sandboxedWithBwrap && stat.inFront === stat.pgrp;
+  const taken = isSandboxInFront ? 0 : entry.isShellUp ? ALL_SIGNAL_KEYS : keysTaken(pid, stat.inFront, entry.info.shell);
+  if (taken === ALL_SIGNAL_KEYS) entry.isShellUp = true;
+  return hasKeys ? data.replace(/[\u0003\u001c\u001a]/g, (key) => ((taken & (SIGNAL_KEYS[key] ?? 0)) === 0 ? '' : key)) : data;
+}
 
 function isPromiseLike(val: unknown): val is PromiseLike<unknown> {
   return val !== null && typeof val === 'object' && 'then' in val && typeof (val as { then?: unknown }).then === 'function';
@@ -625,7 +648,7 @@ export class PtyManager {
     const terminalEnv = { TERM: 'xterm-256color', COLUMNS: String(cols), LINES: String(rows) };
     const env = program
       ? { ...program.env, ...terminalEnv }
-      : buildSafePtyEnv(process.env, terminalEnv, this.secretValuesProvider?.());
+      : buildSafePtyEnv(process.env, { ...(isNonAdminCaller ? {} : sshAgentFor(wrapped.containmentStatus)), ...terminalEnv }, this.secretValuesProvider?.());
 
     // An escape sequence cut off at the end of a stream stays in its state and is never sent on.
     const emitDecoded = (entry: ActivePty, decoded: string, escapeState: EscapeStripState): void => {
@@ -984,7 +1007,7 @@ export class PtyManager {
     if (!entry.info.running || entry.exited || entry.killed) throw new Error(HAS_ENDED);
     if (entry.terminal) {
       try {
-        entry.terminal.write(data);
+        entry.terminal.write(withoutKeysTooEarly(entry, data));
       } catch (err) {
         throw new Error(`The terminal did not take that: ${err instanceof Error ? err.message : String(err)}`);
       }

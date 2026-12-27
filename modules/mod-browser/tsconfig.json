@@ -22,6 +22,9 @@
     },
     {
       "path": "../../packages/sandbox"
+    },
+    {
+      "path": "../../packages/tools-core"
     }
   ]
 }

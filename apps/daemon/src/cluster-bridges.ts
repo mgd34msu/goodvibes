@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { StoppedWaitingError } from '@goodvibes/client-runtime/other-service';
 import {
   DriverIdSchema,
   MAX_RPC_BODY_BYTES,
@@ -40,11 +41,22 @@ import { redactKnownValues } from '@goodvibes/redaction';
 import { buildDefaultExportRedactionContext } from './auth-principals.ts';
 import { CiFailures, type CiRepair } from './cluster-ci-failures.ts';
 import { SharedMessages, type ChatSharer } from './cluster-messages.ts';
-import { JobsElsewhere, newAgentMessageId, RESULT_TO_COME, tellMayStillFinish, type AgentElsewhere } from './cluster-jobs-elsewhere.ts';
+import {
+  isOverToken,
+  jobOfStep,
+  JobsElsewhere,
+  newAgentMessageId,
+  RESULT_TO_COME,
+  stepJobId,
+  tellMayStillFinish,
+  wentWith,
+  type AgentElsewhere,
+  type ClusterLink,
+} from './cluster-jobs-elsewhere.ts';
 import { JobsHere } from './cluster-jobs-here.ts';
 import { FoundProjectSchema, ProjectSearch } from './cluster-project-search.ts';
 import { startedFrom, stepReadTexts, stepStartedFrom, textsWithin } from './cluster-started-from.ts';
-import { postToWorker } from './cluster-worker-http.ts';
+import { callNameOf, postToWorker, stopThere } from './cluster-worker-http.ts';
 import { machineName } from './mesh-asker.ts';
 import type { CutOffWork, JobSessions } from './cut-off-work.ts';
 import type {
@@ -394,7 +406,17 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       writeLarge: (write) => daemon.sink.writeLarge(write),
     });
     leases.labelOf = (nodeId) => machineName(svc, nodeId);
-    const link = { svc, leases };
+    const nodeNow = (nodeId: string) => () => svc.coordinator.listNodes().find((n) => n.id === nodeId);
+    const link: ClusterLink = {
+      svc,
+      leases,
+      stopOverToken: async (lease) => {
+        const find = nodeNow(lease.workerNodeId);
+        const token = find() ? workerTokenOf(clusterRt, lease.workerNodeId) : null;
+        // Without the two there is no way to it left.
+        return token === null || !wentWith(lease, token) || stopThere(find, token, callNameOf(lease));
+      },
+    };
     jobs ??= {
       here: new JobsHere(daemon, clusterRt, link),
       elsewhere: new JobsElsewhere(daemon, () => workflowsEngine, link),
@@ -403,12 +425,15 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     here.connect(link);
     elsewhere.connect(link);
     const projects = new ProjectSearch(daemon, svc, (nodeId, project, signal) => {
-      const node = svc.coordinator.listNodes().find((n) => n.id === nodeId);
+      const find = nodeNow(nodeId);
+      const node = find();
       const token = node ? workerTokenOf(clusterRt, nodeId) : null;
       if (!node || !token) return undefined;
-      const noAnswer = (): Error => new Error(`${node.label} did not answer`);
-      return postToWorker({ node, token, method: 'project.findSame', params: { project }, signal, unreached: noAnswer, lost: noAnswer })
-        .then((result) => FoundProjectSchema.parse(result).projectId);
+      const { label } = node;
+      const noAnswer = (): Error => new Error(`${label} did not answer`);
+      return postToWorker({
+        find, label, token, method: 'project.findSame', params: { project }, signal, silenceMs: 0, unreached: noAnswer, lost: noAnswer,
+      }).then((result) => FoundProjectSchema.parse(result).projectId);
     });
     jobLeaseManager = leases;
     jobsElsewhere = elsewhere;
@@ -579,40 +604,49 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     if (!svc || !search || !elsewhere) return { whyNone: LINK_IS_OFF };
     if (nodeIds.length === 0) return { whyNone: NONE_FITS };
     const withProject = async (ids: readonly string[], onlyFirst: boolean) => {
-      const { answers, isRecognizable, onlyIn } = await search.ask(ids, project, signal);
+      const { answers, ...about } = await search.ask(ids, project, signal);
       const found: { readonly nodeId: string; readonly projectId: string }[] = [];
       const silent: string[] = [];
+      /** Why machines that answered can't tell. */
+      const failed: string[] = [];
       for (const [i, nodeId] of ids.entries()) {
         const answer = await answers[i]!;
         if (answer === 'missing') continue;
         if ('projectId' in answer) found.push({ nodeId, projectId: answer.projectId });
+        else if (answer.isFinal) failed.push(answer.problem);
         else silent.push(nodeId);
         if (onlyFirst && found.length > 0) break;
       }
-      return { found, silent, isRecognizable, onlyIn };
+      return { ...about, found, silent, failed };
     };
-    const { found, silent, isRecognizable, onlyIn } = await withProject(nodeIds, true);
+    const { found, silent, failed, isRecognizable, onlyIn, unusable } = await withProject(nodeIds, true);
     if (found[0]) return found[0];
     if (signal?.aborted) throw new Error('Cancelled');
+    if (unusable) {
+      const whyNone = unusable.replace(/\.$/, '');
+      if (job.mayRunHere) return { whyNone };
+      throw new Error(`Nothing was started: ${whyNone}.`);
+    }
     const labels = (ids: readonly string[]): string => ids.map((id) => elsewhere.labelOf(id)).join(', ');
+    const why = failed.length > 0 ? ` (${failed.join(' ').replace(/\.$/, '')})` : '';
     // A named machine that says nothing can't be used now, like one that is off.
-    if (job.mayRunHere && silent.length === nodeIds.length) {
-      return { whyNone: `${labels(nodeIds)} did not say whether it has the project "${project.name}"` };
+    if (job.mayRunHere && silent.length + failed.length === nodeIds.length) {
+      return { whyNone: `${labels(nodeIds)} did not say whether it has the project "${project.name}"${why}` };
     }
     if (job.mayRunHere && !job.isNamed) {
-      return { whyNone: `No other machine that ${silent.length > 0 ? 'answered' : 'can take this'} has the project "${project.name}"` };
+      return { whyNone: `No other machine that ${silent.length + failed.length > 0 ? 'answered' : 'can take this'} has the project "${project.name}"${why}` };
     }
     const what = `the project "${project.name}" (here in ${project.path})`;
     if (!isRecognizable) {
       throw new Error(`Nothing was started: the Git repository of "${project.name}" has no commit and no remote, so GoodVibes can't tell which project on another machine is the same.`);
     }
-    let problems: readonly string[] = [];
+    let problems: readonly string[] = failed;
     if (silent.length > 0) {
       job.onWaiting?.(`Waiting until ${labels(silent)} ${silent.length === 1 ? 'says whether it has' : 'say whether they have'} the project "${project.name}".`);
       const later = await search.waitForOneWith(silent, project, signal).finally(() => job.onWaiting?.(undefined));
       if (later.found) return later.found;
       if (signal?.aborted) throw new Error('Cancelled');
-      problems = [...later.problems.values()];
+      problems = [...failed, ...later.problems.values()];
     }
     const where = onlyIn ? ` Without Git it is the same project only in ${onlyIn}, and without Git there too.` : '';
     if (!job.isNamed) {
@@ -870,8 +904,6 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     return { sessionId: placedId, label: elsewhere.labelOf(nodeId), ended, stop: () => { elsewhere.stop(placedId); } };
   };
 
-  const stepJobId = (runId: string, stepId: string, fencingToken: number): string => `wf_${runId}_${stepId}_${fencingToken}`;
-
   const mayStopSteps = (): boolean => !getDaemon().live.daemonStopped && !isWorkflowsEnding;
 
   const workerTokenOf = (clusterRt: ClusterRuntimePort, nodeId: string): string | null => {
@@ -890,45 +922,85 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     }
   };
 
-  /** Runs a step on a machine whose access token was set by hand, over HTTP. */
+  /** The error with which another machine, or this one, takes a step that `nodeId` never got. */
+  const neverGotStep = (nodeId: string, fencingToken: number, message: string): Error => {
+    const Ctor = getDaemon().live.optInRuntimes.workflows?.RemoteWorkerDisconnectedError;
+    return Ctor ? new Ctor(nodeId, fencingToken, message) : new Error(message);
+  };
+
+  /**
+   * Runs a step on a machine whose access token was set by hand, over HTTP. The step goes on there when the connection
+   * breaks or GoodVibes ends here, and what came of it is asked for until that machine tells it.
+   */
   const runStepOverHttp = async (input: {
     readonly svc: ClusterService;
     readonly leases: ClusterJobLeaseManager;
     readonly elsewhere: JobsElsewhere;
     readonly lease: JobLeaseRecord;
     readonly token: string;
-    readonly params: Readonly<Record<string, unknown>>;
+    /** Left out for a step that was given to that machine before GoodVibes was restarted here. */
+    readonly params?: Readonly<Record<string, unknown>> | undefined;
     readonly signal: AbortSignal | undefined;
     readonly context: WorkflowStepRunContext;
     readonly unreached: (message: string) => Error;
   }): Promise<string> => {
-    const { svc, leases, elsewhere, lease, token } = input;
-    const node = svc.coordinator.listNodes().find((n) => n.id === lease.workerNodeId);
-    if (!node || !isClusterNodeAwake(node)) {
-      throw input.unreached(`${elsewhere.labelOf(lease.workerNodeId)} is turned off or asleep.`);
+    const { svc, leases, elsewhere, lease, token, params, signal, context } = input;
+    const { workerNodeId } = lease;
+    const label = elsewhere.labelOf(workerNodeId);
+    const find = (): ClusterNodeRecord | undefined => svc.coordinator.listNodes().find((n) => n.id === workerNodeId);
+    if (params) {
+      const node = find();
+      if (!node || !isClusterNodeAwake(node)) {
+        const message = `${label} is turned off or asleep.`;
+        endLease(leases, lease, { ok: false, error: message });
+        throw input.unreached(message);
+      }
     }
-    const { signal } = input;
-    const renewal = setInterval(() => {
-      leases.renewHeartbeat({ jobId: lease.jobId, workerNodeId: lease.workerNodeId, fencingEpoch: lease.fencingEpoch });
-    }, LEASE_RENEWAL_MS);
+    // The Stop goes there on its own, also when that machine can't be reached at the moment.
+    const waiting = new AbortController();
+    const onAbort = (): void => {
+      waiting.abort(new StoppedWaitingError(''));
+      if (!mayStopSteps()) return;
+      context.onWaiting?.(undefined);
+      void elsewhere.stopStep(lease).catch(() => {});
+    };
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
+    const renew = (): void => leases.extendLeases(lease.leaseTtlMs, lease.jobId);
+    renew();
+    const renewal = setInterval(renew, LEASE_RENEWAL_MS);
+    let isLost = false;
     try {
       const result = await postToWorker({
-        node,
+        find,
+        label,
         token,
         method: 'workflows.executeStep',
-        params: { ...input.params, fencingEpoch: lease.fencingEpoch },
-        signal,
+        params: { ...params, fencingEpoch: lease.fencingEpoch },
+        signal: waiting.signal,
+        named: { callId: callNameOf(lease), madeAt: params ? undefined : lease.claimedAt },
+        silenceMs: Infinity,
+        onConnection: (isThere) => {
+          if (!waiting.signal.aborted) context.onWaiting?.(isThere ? undefined : elsewhere.awayNotice(workerNodeId));
+        },
         unreached: (err) => input.unreached(redactKnownValues(err instanceof Error ? err.message : String(err), [token])),
-        lost: () => (signal?.aborted ? new Error('Workflow cancelled') : elsewhere.stepLost(lease, false)),
+        lost: () => {
+          if (waiting.signal.aborted) return new Error('Workflow cancelled');
+          isLost = true;
+          return elsewhere.stepLost(lease);
+        },
       });
       endLease(leases, lease, { ok: true, result });
-      return elsewhere.stepText(result, input.context);
+      return elsewhere.stepText(result, context);
     } catch (err) {
-      // What the end of GoodVibes cuts off is looked at when it runs again.
-      if (mayStopSteps()) endLease(leases, lease, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      // What was stopped or cut off by the end of GoodVibes is not over, and what was lost did not fail.
+      if (isLost) leases.giveUp(lease.jobId);
+      else if (!waiting.signal.aborted && mayStopSteps()) endLease(leases, lease, { ok: false, error: err instanceof Error ? err.message : String(err) });
       throw err;
     } finally {
       clearInterval(renewal);
+      signal?.removeEventListener('abort', onAbort);
+      if (!waiting.signal.aborted) context.onWaiting?.(undefined);
     }
   };
 
@@ -970,10 +1042,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     },
     executeRemoteStep: async ({ runId, step, nodeId, fencingToken, projectId, priorOutputs, signal, context }) => {
       const daemon = getDaemon();
-      const unreached = (message: string): Error => {
-        const Ctor = daemon.live.optInRuntimes.workflows?.RemoteWorkerDisconnectedError;
-        return Ctor ? new Ctor(nodeId, fencingToken, message) : new Error(message);
-      };
+      const unreached = (message: string): Error => neverGotStep(nodeId, fencingToken, message);
       const clusterRt = daemon.live.optInRuntimes.cluster;
       if (!clusterService || !jobLeaseManager || !jobsElsewhere || !clusterRt) {
         throw unreached('The link between the machines is turned off.');
@@ -1011,7 +1080,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       if (context.callerSessionId) tellWarnings(context.callerSessionId);
       if (signal?.aborted) throw new Error('Workflow cancelled');
       const lease = leases.claimJob({
-        jobId: stepJobId(runId, step.id, fencingToken),
+        jobId: stepJobId({ runId, stepId: step.id, fencingToken }, token),
         sessionId: `workflow:${runId}`,
         ownerNodeId: svc.group.nodeId,
         workerNodeId: nodeId,
@@ -1057,15 +1126,27 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
           { code: 'REMOTE_STEP_LOST' },
         ));
       }
-      const lease = jobLeaseManager.getLease(stepJobId(runId, stepId, fencingToken));
+      const lease = jobOfStep(jobLeaseManager, { runId, stepId, fencingToken });
       if (!lease) return undefined;
       if (lease.status === 'completed') return Promise.resolve(jobsElsewhere.stepText(lease.result, context));
       if (lease.status === 'failed') return Promise.reject(new Error(lease.error ?? 'The step failed there.'));
-      const hasToken = workerTokenOf(clusterRt, nodeId) !== null;
-      if (hasToken || (lease.status !== 'active' && lease.status !== 'paused')) {
-        return Promise.reject(jobsElsewhere.stepLost(lease, !hasToken));
+      if (!isOverToken(lease)) {
+        return lease.status === 'active' || lease.status === 'paused'
+          ? jobsElsewhere.awaitStep(lease, signal, context, mayStopSteps)
+          : Promise.reject(jobsElsewhere.stepLost(lease));
       }
-      return jobsElsewhere.awaitStep(lease, signal, context, mayStopSteps);
+      const token = clusterService && workerTokenOf(clusterRt, nodeId);
+      if (!clusterService || !token || !wentWith(lease, token)) return Promise.reject(jobsElsewhere.stepLost(lease));
+      return runStepOverHttp({
+        svc: clusterService,
+        leases: jobLeaseManager,
+        elsewhere: jobsElsewhere,
+        lease,
+        token,
+        signal,
+        context,
+        unreached: (message) => neverGotStep(nodeId, fencingToken, message),
+      });
     },
   });
 

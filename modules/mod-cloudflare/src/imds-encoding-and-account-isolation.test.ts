@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import {
   CloudflareAccessJwtVerifier,
-  CloudflareApiClient,
   CloudflareControlPlaneError,
   CloudflareControlPlaneManager,
   CloudflareTunnelConnector,
@@ -114,7 +113,6 @@ describe('mod-cloudflare', () => {
       nowFn: () => fixedNowMs,
       jwksTtlMs: Number.NaN,
       minRefreshIntervalMs: Number.NaN,
-      timeoutMs: Number.NaN,
       fetchImpl: async () => {
         jwksFetchCount += 1;
         return Response.json({ keys: [jwk] });
@@ -181,7 +179,7 @@ describe('mod-cloudflare', () => {
       }),
     ).rejects.toThrow(CloudflareControlPlaneError);
 
-    // Constructor with NaN jwksTtlMs / minRefreshIntervalMs / timeoutMs still verifies valid JWT,
+    // Constructor with NaN jwksTtlMs / minRefreshIntervalMs still verifies valid JWT,
     // caches JWKS (no repeated fetches), and enforces unknown-kid refresh cooldown!
     const res1 = await verifier.verifyJwt(validJwt, { teamDomain: 'r6team', expectedAud: 'aud-r6' });
     expect(res1.valid).toBe(true);
@@ -206,14 +204,6 @@ describe('mod-cloudflare', () => {
       verifier.verifyJwt(unknownKidJwt, { teamDomain: 'r6team', expectedAud: 'aud-r6' }),
     ).rejects.toThrow(/Unknown Cloudflare Access JWT key id/i);
     expect(jwksFetchCount).toBe(1);
-
-    // Symmetry check: CloudflareApiClient also sanitizes NaN timeoutMs without throwing RangeError
-    const apiClient = new CloudflareApiClient('cf-api-fixture-token-value', {
-      timeoutMs: Number.NaN,
-      fetchImpl: async () => Response.json({ success: true, result: { id: 'tok_1', status: 'active' } }),
-    });
-    const verified = await apiClient.verifyToken();
-    expect(verified.status).toBe('active');
   });
 
   test('cross-account provision() and createOperationalToken() isolate account-scoped config and reset stale fields on account switch', async () => {

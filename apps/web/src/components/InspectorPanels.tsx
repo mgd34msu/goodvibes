@@ -32,7 +32,7 @@ import { DRIVER_IDS, firstChars, isAtWork, isBranchName, toBranchName, type Driv
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
 import { closeDesktopPreviewWindow, followDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, revealInFileManager } from '../lib/desktop-actions.ts';
-import { isLoopbackHostName, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
+import { isLoopbackHostName, isTauriDesktop, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import { useIsOnThisComputer } from '../lib/desktop-hosts.ts';
 import type { ParsedDiffHunk } from '../lib/diff-parser.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
@@ -54,8 +54,10 @@ import { useOtherMachines } from '../lib/machines.ts';
 import { hasInspectorTab, mayDoEverything, mayWorkInProjects } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, resolveClientAuthToken, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
+import { useNearPreview } from '../lib/use-near-preview.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
+import type { WayIn } from '../lib/work-deeplink.ts';
 import { CommitBox } from './CommitBox.tsx';
 import { DiffFileCard } from './DiffFileCard.tsx';
 import { ForgeCards } from './ForgeCards.tsx';
@@ -63,7 +65,8 @@ import { ListEnd } from './ListEnd.tsx';
 import { MachineChoice, MachinesLine } from './MachineChoice.tsx';
 import { McpServerPages } from './McpServerPages.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { FramedPreview, RelayedPreview } from './PreviewPage.tsx';
+import { PreviewFromElsewhere } from './PreviewFromElsewhere.tsx';
+import { FramedPreview } from './PreviewPage.tsx';
 import { RemoveWorktreeDialog, type WorktreeToRemove } from './RemoveWorktreeDialog.tsx';
 import { Tab } from './Tab.tsx';
 import type { PluginPanelDangerRequest } from './PluginPanelRenderer.tsx';
@@ -143,6 +146,7 @@ export function InspectorPanels(props: {
   readonly initialPluginPanelKey?: string | undefined;
   readonly onSelectPluginPanelKey?: ((key: string) => void) | undefined;
   readonly onOpenPluginPage?: ((panelKey: string) => void) | undefined;
+  readonly onOpenWayIn?: ((page: WayIn) => void) | undefined;
   /** Goes up when the user has decided whether they trust a folder. */
   readonly trustChanges?: number | undefined;
   readonly onTrustFolder?: ((folder: string) => Promise<void>) | undefined;
@@ -162,6 +166,7 @@ export function InspectorPanels(props: {
     initialPluginPanelKey,
     onSelectPluginPanelKey,
     onOpenPluginPage,
+    onOpenWayIn,
     trustChanges = 0,
     onTrustFolder,
   } = props;
@@ -234,9 +239,10 @@ export function InspectorPanels(props: {
   const lookRef = useRef(0);
   const [selectedPreviewUrl, setSelectedPreviewUrl] = useState<string>('');
   const [previewNonce, setPreviewNonce] = useState(0);
+  const [shownPreviewAddress, setShownPreviewAddress] = useState<string>();
   const isOnThisComputer = useIsOnThisComputer();
   const [previewWindowOpen, setPreviewWindowOpen] = useState(false);
-  useEffect(() => (isOnThisComputer ? followDesktopPreviewWindow(setPreviewWindowOpen) : undefined), [isOnThisComputer]);
+  useEffect(() => (isTauriDesktop() ? followDesktopPreviewWindow(setPreviewWindowOpen) : undefined), []);
   const [viewportMode, setViewportMode] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
   const [tunnelState, setTunnelState] = useState<PreviewTunnelState | 'idle'>('idle');
   const [tunnelPort, setTunnelPort] = useState<number | null>(null);
@@ -665,22 +671,12 @@ export function InspectorPanels(props: {
   const safePreviews = state.previews.filter((p) => /^https?:\/\//i.test(p.url));
   const currentPreview = safePreviews.find((p) => p.url === selectedPreviewUrl) ?? safePreviews[0];
   const currentPreviewTarget = currentPreview ? extractPreviewTargetPort(currentPreview.url) : null;
-  const resolvedPreview = currentPreview ? resolvePreviewTunnelUrl(client, currentPreview.url) : null;
-  const effectivePreviewUrl = resolvedPreview?.url ?? currentPreview?.url ?? '';
-  const isRelayedPreview = resolvedPreview?.mode === 'relay-fetch';
-  const externalPreviewUrl = (() => {
-    if (!effectivePreviewUrl || isRelayedPreview) return '';
-    if (resolvedPreview?.tunneled && effectivePreviewUrl.startsWith('/')) {
-      const base = resolveDaemonBaseUrlForPreviewTunnel(client);
-      if (!base) return '';
-      try {
-        return new URL(effectivePreviewUrl.replace(/^\/+/, ''), `${base.replace(/\/+$/, '')}/`).toString();
-      } catch {
-        return '';
-      }
-    }
-    return effectivePreviewUrl;
-  })();
+  const isNearPreview = useNearPreview(client, activeTab === 'preview' && currentPreview !== undefined, state.connection === 'connected');
+  const resolvedPreview = currentPreview && isNearPreview !== undefined ? resolvePreviewTunnelUrl(client, currentPreview.url, isNearPreview) : null;
+  /** What the desktop app can show in a window of its own. */
+  const previewWindowUrl = resolvedPreview?.mode === 'own-port' ? shownPreviewAddress : isOnThisComputer ? currentPreview?.url : undefined;
+  // What comes through this app is there only for this app, and not for a tab of its own.
+  const externalPreviewUrl = resolvedPreview?.mode === 'direct' ? resolvedPreview.url : resolvedPreview?.mode === 'own-address' ? shownPreviewAddress : undefined;
 
   const openTunnelForCurrentPreview = async (): Promise<void> => {
     if (!currentPreview || !currentPreviewTarget) return;
@@ -689,12 +685,8 @@ export function InspectorPanels(props: {
     closePreviewTunnel();
     const gen = ++tunnelGenRef.current;
     const daemonBaseUrl = resolveDaemonBaseUrlForPreviewTunnel(reqClient);
-    if (!daemonBaseUrl) {
-      const msg = "Over a relay the port can't be checked. The preview itself comes over the relay.";
-      setTunnelError(msg);
-      onNotify(msg, 'info');
-      return;
-    }
+    // Over a relay there is no check.
+    if (!daemonBaseUrl) return;
     let wsUrl: string;
     try {
       wsUrl = buildPreviewTunnelWsUrl(daemonBaseUrl, currentPreviewTarget.port, { host: currentPreviewTarget.host });
@@ -1405,7 +1397,7 @@ export function InspectorPanels(props: {
                       <option key={p.id} value={p.url}>{p.title} ({p.url})</option>
                     ))}
                   </select>
-                  {currentPreview && currentPreviewTarget && !isRelayedPreview && (
+                  {currentPreview && currentPreviewTarget && resolvedPreview?.mode === 'direct' && (
                     <button
                       type="button"
                       className={`gv-btn ${tunnelState === 'open' || tunnelState === 'connecting' ? 'gv-btn-accent' : ''}`}
@@ -1441,8 +1433,8 @@ export function InspectorPanels(props: {
                       <ExternalLink size={14} />
                     </button>
                   )}
-                  {isOnThisComputer && currentPreview && (() => {
-                    const parsed = parseSafeDaemonUrl(currentPreview.url);
+                  {currentPreview && previewWindowUrl && (() => {
+                    const parsed = parseSafeDaemonUrl(previewWindowUrl);
                     const isLoopbackPreview = Boolean(
                       parsed
                       && (parsed.protocol === 'http:' || parsed.protocol === 'https:')
@@ -1456,7 +1448,7 @@ export function InspectorPanels(props: {
                           type="button"
                           className="gv-btn"
                           onClick={() => {
-                            void openDesktopPreviewWindow(currentPreview.url, currentPreview.title).then((ok) => {
+                            void openDesktopPreviewWindow(previewWindowUrl, currentPreview.title).then((ok) => {
                               if (!ok) onNotify('The window could not be opened', 'error');
                             });
                           }}
@@ -1476,11 +1468,6 @@ export function InspectorPanels(props: {
                     );
                   })()}
                 </div>
-                {isRelayedPreview && (
-                  <div className="gv-card" data-preview-relay-mode="true" style={{ fontSize: 12 }}>
-                    The page comes over the relay, encrypted on the way.
-                  </div>
-                )}
                 {tunnelState !== 'idle' && (
                   <div className="gv-card" data-preview-tunnel-state={tunnelState} style={{ fontSize: 12 }}>
                     <div className="gv-row-between">
@@ -1518,20 +1505,28 @@ export function InspectorPanels(props: {
                     )}
                   </div>
                 )}
-                {currentPreview && (
-                  isRelayedPreview && resolvedPreview?.relayPath ? (
-                    <RelayedPreview
-                      key={`${resolvedPreview.relayPath}-${previewNonce}`}
+                {currentPreview && !resolvedPreview && (
+                  <div className="gv-card gv-muted" role="status">{isConnected ? 'Opening the preview…' : 'The preview opens as soon as the connection is there.'}</div>
+                )}
+                {currentPreview && resolvedPreview && (
+                  resolvedPreview.mode !== 'direct' ? (
+                    <PreviewFromElsewhere
+                      key={`${resolvedPreview.mode} ${resolvedPreview.url}`}
                       client={client}
-                      relayPath={resolvedPreview.relayPath}
+                      mode={resolvedPreview.mode}
+                      at={resolvedPreview.at}
+                      url={resolvedPreview.url}
                       title={currentPreview.title}
                       viewportMode={viewportMode}
+                      isConnected={state.connection === 'connected'}
+                      reloads={previewNonce}
+                      onShown={setShownPreviewAddress}
+                      onOpenWayIn={isEverythingHere ? onOpenWayIn : undefined}
                     />
                   ) : (
                     <FramedPreview
-                      key={`${effectivePreviewUrl}-${previewNonce}`}
-                      url={effectivePreviewUrl}
-                      isFromService={resolvedPreview?.tunneled === true}
+                      key={`${resolvedPreview.url}-${previewNonce}`}
+                      url={resolvedPreview.url}
                       title={currentPreview.title}
                       viewportMode={viewportMode}
                     />

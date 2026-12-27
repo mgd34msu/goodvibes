@@ -2,7 +2,6 @@ import { types as nodeTypes } from 'node:util';
 import { JudgmentError, type EntryType, type JsonValue } from '@goodvibes/judgment';
 
 /**
- * Judgment-input ownership & safety validation lifted from `main@0793f5bee:platform/gate/judgment-input.ts`.
  * Ensures every value sent to a System One / Jev decision model is a plain, bounded,
  * non-proxy, acyclic JSON value without hostile getters or prototype tricks.
  */

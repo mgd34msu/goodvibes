@@ -1,12 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import { firstChars, readCharacters } from '@goodvibes/contracts';
+import { doAtOnce, doInSteps } from '@goodvibes/sandbox';
 import { readImapLiteralSize } from './imap-protocol.ts';
 import { addressOnTheWay } from './mail-address.ts';
 import type { MailPart } from './mail-content.ts';
 
 /**
  * Full MIME, RFC 3501 BODYSTRUCTURE, RFC 2047 header decoding, transfer-encoding decoding,
- * and RFC 5322 message composition lifted from v3 `platform/email/mime.ts`.
+ * and RFC 5322 message composition.
  */
 
 const MAX_BODYSTRUCTURE_BYTES = 200 * 1024;
@@ -267,7 +268,7 @@ export function decodeRfc2047(headerValue: string): string {
     for (const [, charset, enc, payload] of words.matchAll(/=\?([^?\s*]+)(?:\*[^?\s]*)?\?([bq])\?([^?]*)\?=/gi)) {
       const bytes = enc!.toUpperCase() === 'B'
         ? Buffer.from(payload!, 'base64')
-        : decodeQuotedPrintableToBytes(payload!.replace(/_/g, ' '));
+        : doAtOnce(readQuotedPrintable(Buffer.from(payload!.replace(/_/g, ' '), 'latin1')));
       const last = runs.at(-1);
       if (last?.charset === charset!.toLowerCase()) last.bytes.push(bytes);
       else runs.push({ charset: charset!.toLowerCase(), bytes: [bytes] });
@@ -276,35 +277,60 @@ export function decodeRfc2047(headerValue: string): string {
   });
 }
 
-export function decodeQuotedPrintableToBytes(input: string): Buffer {
-  const softUnwrapped = input.replace(/=\r?\n/g, '');
-  const bytes: number[] = [];
-  for (let i = 0; i < softUnwrapped.length; i++) {
-    const ch = softUnwrapped[i]!;
-    if (ch === '=' && i + 2 < softUnwrapped.length) {
-      const hex = softUnwrapped.slice(i + 1, i + 3);
-      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
-        bytes.push(Number.parseInt(hex, 16));
-        i += 2;
-        continue;
+const EQUALS_SIGN = 0x3d;
+/** So many bytes are gone through at once, which takes less than a millisecond. */
+const BYTES_AT_ONCE = 64 * 1024;
+
+/** What a hexadecimal digit stands for, or -1 for any other character. */
+function hexDigit(byte: number): number {
+  if (byte >= 0x30 && byte <= 0x39) return byte - 0x30;
+  const small = byte | 0x20;
+  return small >= 0x61 && small <= 0x66 ? small - 0x57 : -1;
+}
+
+/** Decodes quoted-printable (RFC 2045), in small steps. */
+function* readQuotedPrintable(raw: Uint8Array): Generator<void, Buffer> {
+  const bytes = Buffer.allocUnsafe(raw.length);
+  // First without the ends of lines that go on in the next, then in place: a letter never takes more bytes than its sign
+  let size = 0;
+  for (let at = 0; at < raw.length;) {
+    for (const end = Math.min(raw.length, at + BYTES_AT_ONCE); at < end; at += 1) {
+      const byte = raw[at]!;
+      const lineEnd = raw[at + 1] === 0x0d ? at + 2 : at + 1;
+      if (byte === EQUALS_SIGN && raw[lineEnd] === 0x0a) at = lineEnd;
+      else bytes[size++] = byte;
+    }
+    yield;
+  }
+  let written = 0;
+  for (let at = 0; at < size;) {
+    for (const end = Math.min(size, at + BYTES_AT_ONCE); at < end; at += 1) {
+      const isSign = bytes[at] === EQUALS_SIGN && at + 2 < size;
+      const high = isSign ? hexDigit(bytes[at + 1]!) : -1;
+      const low = isSign ? hexDigit(bytes[at + 2]!) : -1;
+      if (high >= 0 && low >= 0) {
+        bytes[written++] = high * 16 + low;
+        at += 2;
+      } else {
+        bytes[written++] = bytes[at]!;
       }
     }
-    bytes.push(softUnwrapped.charCodeAt(i) & 0xff);
+    yield;
   }
-  return Buffer.from(bytes);
+  return bytes.subarray(0, written);
 }
 
 /** The bytes of a part, from the form it travels in. */
-export function decodeTransferEncoding(raw: Uint8Array, encoding: string): Buffer {
+export async function decodeTransferEncoding(raw: Uint8Array, encoding: string): Promise<Buffer> {
   const enc = encoding.trim().toLowerCase();
   const bytes = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
   if (enc === 'base64') return Buffer.from(bytes.toString('latin1').replace(/\s+/g, ''), 'base64');
-  return enc === 'quoted-printable' ? decodeQuotedPrintableToBytes(bytes.toString('latin1')) : bytes;
+  return enc === 'quoted-printable' ? doInSteps(readQuotedPrintable(bytes)) : bytes;
 }
 
-export function decodeMimeBody(raw: string | Uint8Array, encoding = '7bit', charset?: string): string {
+export async function decodeMimeBody(raw: string | Uint8Array, encoding = '7bit', charset?: string): Promise<string> {
   if (typeof raw === 'string' && !/^\s*(?:base64|quoted-printable)\s*$/i.test(encoding)) return raw;
-  return readCharacters(decodeTransferEncoding(typeof raw === 'string' ? Buffer.from(raw) : raw, encoding), charset);
+  return readCharacters(await decodeTransferEncoding(typeof raw === 'string' ? Buffer.from(raw) : raw, encoding), charset);
 }
 
 /**

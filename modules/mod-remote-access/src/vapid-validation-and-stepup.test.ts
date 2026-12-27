@@ -4,7 +4,6 @@ import { createECDH, createHash, generateKeyPairSync, randomBytes, sign as nodeS
 import type { ModuleContext, RpcMethodRegistration } from '@goodvibes/contracts';
 import {
   CompanionTokenManager,
-  GUIDED_HTTPS_HOST_RE,
   MAX_RELAY_CONTROL_FRAME_BYTES,
   PUBLIC_PLAIN_HTTP_NOTICE,
   RELAY_CODE_HEADER,
@@ -30,7 +29,6 @@ import {
   evaluatePairingReach,
   generateRelayIdentity,
   initiateRelayHandshake,
-  inspectGuidedHttps,
   isBindAllHostname,
   isIpv4MappedLoopbackHostname,
   parseRelayControlFrame,
@@ -981,21 +979,7 @@ describe('mod-remote-access VAPID validation, step-up, and relay security', () =
     expect(lateCloses).toEqual([{ code: 1008, reason: 'policy-drop' }]);
   });
 
-  test('GUIDED_HTTPS_HOST_RE forbids leading dash & quotes safeHost; public plain-HTTP posture/notice; IPv4-mapped IPv6 loopback & unspecified detection', async () => {
-    // MJ-RA-15: leading dash rejected, safeHost shellSingleQuoted
-    expect(GUIDED_HTTPS_HOST_RE.test('-cert-file')).toBe(false);
-    expect(GUIDED_HTTPS_HOST_RE.test('--install')).toBe(false);
-    expect(GUIDED_HTTPS_HOST_RE.test('goodvibes.local')).toBe(true);
-    expect(GUIDED_HTTPS_HOST_RE.test('::1')).toBe(true);
-
-    await expect(inspectGuidedHttps({ host: '-install' })).rejects.toThrow(/Invalid guided HTTPS host/i);
-    const inspected = await inspectGuidedHttps({
-      host: 'box.lan.local',
-      whichFn: () => null,
-      fileExists: () => false,
-    });
-    expect(inspected.mkcert.generateCommand).toContain(`'box.lan.local' localhost 127.0.0.1`);
-
+  test('public plain-HTTP posture/notice; IPv4-mapped IPv6 loopback & unspecified detection', async () => {
     // MJ-RA-17: public plain-HTTP origin gets posture 'public-http', PUBLIC_PLAIN_HTTP_NOTICE, and public warning
     const pubHttp = evaluateOriginPosture('http://app.example.com');
     expect(pubHttp.posture).toBe('public-http');

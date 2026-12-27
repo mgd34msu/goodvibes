@@ -1,10 +1,11 @@
 /** The user's machines and what GoodVibes uses on them and around them, each on a page of its own. */
-import { Suspense } from 'react';
+import { Suspense, useEffect } from 'react';
 import { Cloud, Globe, KeyRound, Link2, Mic, Network, Server, Terminal } from 'lucide-react';
 import type { ClientRuntimeState, EnvironmentPoolRecord } from '@goodvibes/client-runtime';
 import { lazy } from '../lib/lazy-part.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import type { ScreenPart } from '../lib/use-client-calls.ts';
+import type { WayIn } from '../lib/work-deeplink.ts';
 import { BrowserPages } from './BrowserPages.tsx';
 import { ConnectedHosts } from './ConnectedHosts.tsx';
 import { LinkedComputers } from './LinkedComputers.tsx';
@@ -39,11 +40,16 @@ export interface AppConnections {
   readonly onDisconnectEnvironment?: ((environmentId: string) => void) | undefined;
 }
 
-export function InfraView({ state, connections, ...part }: ScreenPart & {
+export function InfraView({ state, connections, asked, ...part }: ScreenPart & {
   readonly state: ClientRuntimeState;
   readonly connections: AppConnections;
+  /** Where somebody was led to, with another number each time. */
+  readonly asked?: { readonly page: WayIn; readonly seq?: number | undefined } | undefined;
 }) {
   const [page, setPage] = usePlaceState<(typeof PAGES)[number][0]>('infra', 'machines');
+  useEffect(() => {
+    if (asked) setPage(asked.page);
+  }, [asked?.seq]);
   const { poolEnvironments, activeEnvironmentId, others, onSelectEnvironment, onDisconnectEnvironment } = connections;
   return (
     <div className="gv-dest-stack">
@@ -62,7 +68,7 @@ export function InfraView({ state, connections, ...part }: ScreenPart & {
       </Tab>
       <Tab id="ssh" shown={page}>
         <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>
-          <SshPage {...part} />
+          <SshPage {...part} changes={state.listChanges?.sshHosts} />
         </Suspense>
       </Tab>
       <Tab id="links" shown={page}><LinkedComputers {...part} /></Tab>

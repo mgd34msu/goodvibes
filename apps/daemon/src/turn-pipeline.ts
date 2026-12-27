@@ -10,6 +10,7 @@ import {
   effortSettingKey,
   firstChars,
   getAutonomyLevelSpec,
+  isInConversation,
   MAY_ONLY,
   notAllowed,
   permissionModeToAutonomyLevel,
@@ -29,6 +30,7 @@ import {
   waitRowId,
 } from '@goodvibes/contracts';
 import {
+  DENIED_BY_YOU,
   detectUnverifiableCommand,
   doneOrAborted,
   extractHarnessApprovalTargets,
@@ -96,6 +98,7 @@ import type {
   SpawnDelegatedSessionResult,
 } from './daemon-context.ts';
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
+import { fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
 import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
 import { PagesOfTurn } from './mcp-pages.ts';
 import { asDriverChoice } from './model-choices.ts';
@@ -1185,7 +1188,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           ? {
               ...tool,
               execute: async (input, ctx) => {
-                await secrets.warmExternalRefsAsync(undefined, process.env).catch(() => {});
+                await fetchKeys(secrets, READ_AT_ONCE.search);
                 return tool.execute(input, ctx);
               },
             }
@@ -1280,7 +1283,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           };
           const gate = await engine.gateToolAction(asked);
           if (!gate.allowed) {
-            throw new Error(`Codemode sub-tool "${tool.name}" blocked by policy: ${gate.reason}`);
+            throw new Error(gate.deniedByUser ? `The user denied "${tool.name}".` : `Codemode sub-tool "${tool.name}" blocked by policy: ${gate.reason}`);
           }
           const effectiveArgs = gate.updatedInput
             ? readToolInput(tool.inputSchema, gate.updatedInput)
@@ -1308,6 +1311,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               },
               ...(requireOsContainment ? { requireOsContainment: true } : {}),
               ...(allowSubToolNetworkOnce ? { isolateNetwork: false } : mustIsolateNetwork ? { isolateNetwork: true } : {}),
+              confirmedByUser: gate.confirmedByUser,
             });
           } catch (execErr) {
             const toolEndMs = Date.now();
@@ -1979,7 +1983,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                       if (seenThrough !== undefined && !live.daemonStopped) cutOffWork.continueBackgroundWork(ctx.session.id, seenThrough);
                     },
                     onLateResult: ({ callId, status, ...rest }) => {
-                      if (!live.daemonStopped) engine.emitLateToolResult(ctx.session.id, callId, status, rest);
+                      if (live.daemonStopped) return;
+                      engine.emitLateToolResult(ctx.session.id, callId, status, rest);
+                      // Should GoodVibes end now, nobody asks for this result once more.
+                      idleDriverSessions.rememberCurrent(ctx.session.id, driver.id);
                     },
                     onOwnTurn: (turn) => ownTurns.begin(ctx.session.id, driver.id, turn),
                     onUsageOutsideTurn: (usage) => {
@@ -2143,7 +2150,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               nativeSess.addContextEdit?.(edit);
               continue;
             }
-            const counted = priorRecords.filter((m) => m.role !== 'system');
+            const counted = priorRecords.filter(isInConversation);
             const target = counted[edit.targetIndex];
             const given = nativeSess.getHistoryMessageIds?.().filter((m) => m.role !== 'system').length ?? 0;
             nativeSess.addContextEdit?.(target
@@ -2338,6 +2345,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               // while external CLIs must stay one-shot so they always call back on subsequent actions.
               scope: driver.id === 'native' ? decision.scope : ('once' as const),
               ...(decision.reason ? { reason: decision.reason } : {}),
+              ...(decision.deniedByUser ? { deniedByUser: true as const } : {}),
+              ...(decision.confirmedByUser ? { confirmedByUser: true as const } : {}),
               ...(decision.updatedInput ? { updatedInput: decision.updatedInput } : {}),
               ...(decision.additionalContext ? { additionalContext: decision.additionalContext } : {}),
               ...(decision.allowNetworkOnce === true && decision.isolateNetwork === false
@@ -2537,6 +2546,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 status: 'running',
                 startedAt: retryRow?.startedAt ?? Date.now(),
               };
+              engine.emitToolCall(ctx.session.id, ctx.turnId, retryRow);
+            },
+            onWaiting: (what) => {
+              if (!isCurrentTurnActive()) return;
+              endRetry('done');
+              if (what === undefined) return;
+              retryRow = { callId: `waiting-${ctx.turnId}-${++retryRows}`, toolName: 'waiting', label: what, status: 'running', startedAt: Date.now() };
               engine.emitToolCall(ctx.session.id, ctx.turnId, retryRow);
             },
             onModelSwitched: (model) => {
@@ -3205,9 +3221,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       throw err;
     });
     if (!gate.allowed) {
-      settleCall(combinedSignal.aborted ? 'cancelled' : 'error', { error: gate.reason ?? 'denied' });
+      settleCall(combinedSignal.aborted ? 'cancelled' : 'error', { error: gate.deniedByUser ? DENIED_BY_YOU : gate.reason });
       snapshotWorkflowRunExposure(context, sess.id);
-      throw new Error(`Workflow tool "${tool.name}" blocked by policy: ${gate.reason ?? 'denied'}`);
+      throw new Error(gate.deniedByUser ? `The user denied "${tool.name}".` : `Workflow tool "${tool.name}" blocked by policy: ${gate.reason}`);
     }
     const wfToolStartedAt = Date.now();
     const called = {
@@ -3240,6 +3256,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         requireOsContainment: policy.requiresOsContainment(),
         ...(isSandboxOff() ? { isSandboxOff: true } : {}),
         ...(gate.isolateNetwork === true ? { isolateNetwork: true } : gate.allowNetworkOnce ? { isolateNetwork: false } : {}),
+        confirmedByUser: gate.confirmedByUser,
       });
     } catch (execErr) {
       snapshotWorkflowRunExposure(context, sess.id);

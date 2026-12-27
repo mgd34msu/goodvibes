@@ -16,7 +16,7 @@ import { MOD_CHANNELS_PROFILES_MIGRATIONS } from './migrations.ts';
 import { DiscordGatewayClient } from './discord-gateway.ts';
 import { albumSaid, ArrivedFileSchema, contentOf, FileLaterError, inWords, ntfySaid, slackSaid, type ArrivedFile, type FileAsking, type Said } from './arrived-files.ts';
 export type { ArrivedFile } from './arrived-files.ts';
-import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hashChannelTarget, type ChannelHealthAnnouncement } from './dlq-health.ts';
+import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hashChannelTarget, type ChannelDeadLetterRecord, type ChannelHealthAnnouncement } from './dlq-health.ts';
 import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeassistant-chat.ts';
 import { AccountCodeUsedError, AccountNotAddedError, DuplicateMessageError, accountCodeIn, accountId, isDroppedInbound, isKnownAccount, needsKnownAccount, newAccountCode } from './own-accounts.ts';
 import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-marks.ts';
@@ -33,7 +33,7 @@ import {
 import { hasArrivedInDiscord, hasArrivedInSlack, hasArrivedOnNtfy, SLACK_MESSAGE, type Asked } from './arrived.ts';
 import { channelInWords, channelNamed, type NamedChannel } from './named-channel.ts';
 import { AGAIN_AFTER_MS, deliver, pause, type Delivery, type DeliveryOptions, type Route, type Sent } from './outgoing.ts';
-import { asSentence, errorText, LISTEN_SENTENCES, lookedUp, movedText, noAnswerOf, noneSaved, refusalOf, refusalSaid, serviceName } from './refusals.ts';
+import { asSentence, errorText, LISTEN_SENTENCES, lookedUp, mayPass, movedText, noAnswerOf, noneSaved, refusalOf, refusalSaid, serviceName, TokenRefusedError } from './refusals.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { sizeInSlack, SlackNames, toSlack } from './slack-text.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
@@ -74,6 +74,10 @@ export interface ChannelProfile {
   readonly enabled: boolean;
   readonly projectId?: string | undefined;
   readonly listenerActive?: boolean | undefined;
+  /** GoodVibes listens to it or goes on trying to, until it is stopped; only in the list of channels. */
+  readonly listenerBegun?: boolean | undefined;
+  /** It is not known yet whether that works; only in the list of channels. */
+  readonly listenerConnecting?: boolean | undefined;
   /** The names of the secrets it can't listen or answer without and that are not saved; only in the list of channels. */
   readonly missingSecrets?: readonly string[] | undefined;
   /** Why what was written while nothing listened can't be fetched, or what of it was left out; only in the list of channels. */
@@ -304,6 +308,14 @@ const noAppSecret = (): Error => new Error(noneSaved('app secret for WhatsApp', 
 
 const CHANNEL_IS_GONE = 'This channel no longer exists.';
 
+const TRIED_AGAIN = 'GoodVibes tries again by itself.';
+
+/** Why nothing comes from a channel, in whole sentences. */
+function troubleText(why: string, isTriedAgain: boolean): string {
+  const text = asSentence(why);
+  return isTriedAgain && !text.endsWith(TRIED_AGAIN) ? `${text} ${TRIED_AGAIN}` : text;
+}
+
 const switchedOff = ({ label }: { readonly label: string }): Error => new Error(`The channel "${label}" is switched off.`);
 
 const NOT_A_TELEGRAM_TOKEN = 'The saved Telegram token is not one. BotFather gives it out as a number, a colon and a long word.';
@@ -364,11 +376,12 @@ const secretsOf = ({ target }: ChannelProfile, token: string | undefined): strin
   ...(token && token.length >= 4 ? [token] : []),
 ];
 
+/** What others could write there with. The ID or the name of a channel is none. */
 function extractTargetSecrets(target: string): string[] {
   const trimmed = target.trim();
   const secrets: string[] = [];
-  if (trimmed.length >= 4) secrets.push(trimmed);
   if (/^https?:\/\//i.test(trimmed)) {
+    secrets.push(trimmed);
     const urlCandidate = trimmed.includes('|') ? trimmed.slice(0, trimmed.indexOf('|')).trim() : trimmed;
     try {
       const u = new URL(urlCandidate);
@@ -424,6 +437,10 @@ function maskChannelTarget(target: string, ownSecrets: readonly string[] = []): 
     .replace(/(\/bot|\bbot)\d{6,}(?::|%3A)[A-Za-z0-9_-]{20,}/gi, '$1[REDACTED_BOT_TOKEN]')
     .replace(/(?<![A-Za-z0-9])\d{6,}(?::|%3A)[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/gi, '[REDACTED_BOT_TOKEN]');
 }
+
+/** An error of a channel as a person reads it: what is hidden in it is left out. */
+const shownError = (text: string, ownSecrets: readonly string[] = []): string =>
+  maskChannelTarget(text, ownSecrets).replace(/\[REDACTED(?:_[A-Z]+)*\]/g, '…');
 
 function isMaskedChannelTarget(raw: string): boolean {
   return /\[REDACTED(?:_WEBHOOK|_BOT_TOKEN)?\]/.test(raw);
@@ -603,6 +620,8 @@ export class ChannelManager implements MessageTaker {
   private readonly retries = new Map<string, ReturnType<typeof setTimeout>>();
   /** The connections that are not there yet. */
   private readonly connecting = new Set<object>();
+  /** The Slack and Discord channels whose connection has neither opened nor failed since it was begun. */
+  private readonly opening = new Set<string>();
   /** The bot of the token that was read last. */
   private telegramBotId: string | undefined;
 
@@ -1038,6 +1057,12 @@ export class ChannelManager implements MessageTaker {
     return connection !== undefined && !this.connecting.has(connection);
   }
 
+  /** Whether the connection to a channel was begun and has neither opened nor failed yet. */
+  isListenerConnecting(channelId: string): boolean {
+    const connection = this.connectionOf(channelId);
+    return connection !== undefined && !this.troubles.has(channelId) && (this.connecting.has(connection) || this.opening.has(channelId));
+  }
+
   /** What listens to a channel, also when it is still connecting. */
   private connectionOf(channelId: string): SlackSocketModeClient | DiscordGatewayClient | NtfySubscriber | undefined {
     return this.slackSockets.get(channelId) ?? this.discordGateways.get(channelId) ?? this.ntfySubscribers.get(channelId);
@@ -1063,6 +1088,8 @@ export class ChannelManager implements MessageTaker {
         const listenProblem = r.enabled === 1 && missingSecrets.length === 0 ? this.troubles.get(r.id) : undefined;
         return {
           ...this.toProfile(r, maskChannelTarget(r.target)),
+          listenerBegun: this.isListenerActive(r.id) || this.connectionOf(r.id) !== undefined || this.retries.has(r.id),
+          listenerConnecting: this.isListenerConnecting(r.id),
           ...(missingSecrets.length > 0 ? { missingSecrets } : {}),
           ...(listenProblem ? { listenProblem } : {}),
           ...(missedProblem ? { missedProblem } : {}),
@@ -1084,7 +1111,10 @@ export class ChannelManager implements MessageTaker {
   }
 
   private setListenerEnabledFlag(channelId: string, enabled: boolean): void {
-    if (!enabled) this.troubles.delete(channelId);
+    if (!enabled) {
+      this.troubles.delete(channelId);
+      this.endRetry(channelId);
+    }
     try {
       this.db.query('UPDATE mod_channel_profiles SET listener_enabled = ? WHERE id = ?').run(enabled ? 1 : 0, channelId);
       this.changed();
@@ -1624,21 +1654,17 @@ export class ChannelManager implements MessageTaker {
       void this.endWithOldToken(id).catch(() => {});
     }
     const begun = (this.beginning.get(id) ?? Promise.resolve(false)).then(async () => {
-      clearTimeout(this.retries.get(id));
-      this.retries.delete(id);
+      this.endRetry(id);
       try {
         if (isTokenNew) await this.endWithOldToken(id);
         const isListening = await this.beginToListen(id);
         // The user is starting it, and it is not known yet whether that works.
         if (isListening || !this.connectionOf(id)) return isListening;
       } catch (err) {
+        if (err instanceof TokenRefusedError) return false;
         if (this.isListenerWanted(id) && !this.isListenerActive(id)) this.noteTrouble(id, err instanceof Error ? err.message : String(err), true);
       }
-      if (!this.isListenerWanted(id)) return false;
-      const delayMs = Math.min(LISTENER_RETRY_MAX_MS, LISTENER_RETRY_MS * 2 ** Math.min(attempt, 5));
-      const retry = setTimeout(() => void this.listen(id, attempt + 1), delayMs);
-      unrefTimer(retry);
-      this.retries.set(id, retry);
+      if (this.isListenerWanted(id)) this.retryLater(id, attempt);
       return false;
     });
     this.beginning.set(id, begun);
@@ -1646,6 +1672,18 @@ export class ChannelManager implements MessageTaker {
       if (this.beginning.get(id) === begun) this.beginning.delete(id);
     });
     return begun;
+  }
+
+  private retryLater(id: string, attempt = 0): void {
+    this.endRetry(id);
+    const retry = setTimeout(() => void this.listen(id, attempt + 1), Math.min(LISTENER_RETRY_MAX_MS, LISTENER_RETRY_MS * 2 ** Math.min(attempt, 5)));
+    unrefTimer(retry);
+    this.retries.set(id, retry);
+  }
+
+  private endRetry(id: string): void {
+    clearTimeout(this.retries.get(id));
+    this.retries.delete(id);
   }
 
   private readableProfile(id: string): ChannelProfile | undefined {
@@ -2215,7 +2253,7 @@ export class ChannelManager implements MessageTaker {
       }
     } catch (err) {
       if (stopped.aborted || !isCurrent()) return undefined;
-      throw new Error(maskChannelTarget(errorText('Telegram', err), pollErrorSecrets));
+      throw new Error(shownError(errorText('Telegram', err), pollErrorSecrets));
     }
     if (!isCurrent()) {
       await resp.body?.cancel().catch(() => {});
@@ -2223,13 +2261,13 @@ export class ChannelManager implements MessageTaker {
     }
     if (!resp.ok) {
       const { text, waitMs } = await refusalOf('Telegram', resp, TELEGRAM_STATUSES, LISTEN_SENTENCES);
-      throw new TelegramPollHttpError(resp.status, maskChannelTarget(text, pollErrorSecrets), waitMs);
+      throw new TelegramPollHttpError(resp.status, shownError(text, pollErrorSecrets), waitMs);
     }
     let rawBody: unknown;
     try {
-      rawBody = await readBoundedJsonStrict(resp, MAX_LIST_PAGE_BYTES, 'Telegram updates');
+      rawBody = await readBoundedJsonStrict(resp, MAX_LIST_PAGE_BYTES, 'Telegram');
     } catch (err) {
-      throw new Error(`What Telegram answered can't be read: ${maskChannelTarget(err instanceof Error ? err.message : String(err), pollErrorSecrets)}`);
+      throw new Error(shownError(errorText('Telegram', err), pollErrorSecrets));
     }
     const body = (rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody))
       ? (rawBody as {
@@ -2562,7 +2600,7 @@ export class ChannelManager implements MessageTaker {
             if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return;
             this.earlierFetches.looked(true);
             consecutiveFailures += 1;
-            const safeMsg = maskChannelTarget(err instanceof Error ? err.message : String(err));
+            const safeMsg = shownError(err instanceof Error ? err.message : String(err));
             const alert = this.health.recordFailure(this.named(channelId), safeMsg, this.healthyPeerChannelIds(channelId));
             if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
             const isRefused = err instanceof TelegramPollHttpError
@@ -2757,7 +2795,10 @@ export class ChannelManager implements MessageTaker {
     return out;
   }
 
-  /** Begins a connection that listens to a channel. The error says why that is not possible, and so does the channel then. */
+  /**
+   * Begins a connection that listens to a channel. The error says why that is not possible, and so does the channel then.
+   * When the service can't be reached it is tried again until it can, and not when the service refuses.
+   */
   private async connect<Connection extends { start(): Promise<void>; stop(): void }>(
     connections: Map<string, Connection>,
     starts: ReadonlyMap<string, number>,
@@ -2773,17 +2814,31 @@ export class ChannelManager implements MessageTaker {
       }
       connection.stop();
     };
+    // What was wrong before says nothing about what the user begins now.
+    if (!this.beginning.has(id)) {
+      this.endRetry(id);
+      this.noteTrouble(id);
+    }
     // It is there before it has begun, so that a stop can end that.
     connections.set(id, connection);
     this.connecting.add(connection);
+    if (kind !== 'ntfy') this.opening.add(id);
+    // The next try of one that could not be reached shows nothing new.
+    if (!this.troubles.has(id)) this.onChanged?.();
     try {
       await connection.start();
     } catch (err) {
       giveUp();
-      const why = maskChannelTarget(errorText(serviceName(kind), err), [...secrets]);
-      // What the user begins is not tried again by itself.
-      if (!this.disposed && starts.get(id) === start) this.noteTrouble(id, why, this.beginning.has(id) || this.retries.has(id));
-      throw new Error(why);
+      const why = shownError(errorText(serviceName(kind), err), [...secrets]);
+      if (this.disposed || starts.get(id) !== start) throw new Error(why);
+      if (!this.beginning.has(id) && mayPass(serviceName(kind), err)) {
+        this.setListenerEnabledFlag(id, true);
+        this.retryLater(id);
+      }
+      const isRefused = err instanceof TokenRefusedError;
+      const isTriedAgain = !isRefused && (this.beginning.has(id) || this.retries.has(id));
+      this.noteTrouble(id, why, isTriedAgain);
+      throw new (isRefused ? TokenRefusedError : Error)(troubleText(why, isTriedAgain));
     } finally {
       this.connecting.delete(connection);
     }
@@ -2803,8 +2858,11 @@ export class ChannelManager implements MessageTaker {
 
   /** Why nothing comes from a channel that is listened to; without `why`, it comes again. */
   private noteTrouble(channelId: string, why?: string, isTriedAgain = false): void {
-    const text = why === undefined ? undefined : `${asSentence(why)}${isTriedAgain ? ' GoodVibes tries again by itself.' : ''}`;
-    if (this.troubles.get(channelId) === text) return;
+    const text = why === undefined ? undefined : troubleText(why, isTriedAgain);
+    const wasOpening = this.opening.delete(channelId);
+    const before = this.troubles.get(channelId);
+    // One without an earlier reason said "Connecting…" until now.
+    if (before === text && !(wasOpening && before === undefined)) return;
     if (text === undefined) this.troubles.delete(channelId);
     else this.troubles.set(channelId, text);
     this.onChanged?.();
@@ -2851,8 +2909,8 @@ export class ChannelManager implements MessageTaker {
       },
       onStateChange: (state, why = '') => {
         if (state === 'disconnected') missed.interrupted(client.aliveAt);
-        else if (state === 'fatal') this.refused(this.slackSockets, channelId, client, maskChannelTarget(why, secrets));
-        else if (state === 'error') this.noteTrouble(channelId, maskChannelTarget(why, secrets), true);
+        else if (state === 'fatal') this.refused(this.slackSockets, channelId, client, shownError(why, secrets));
+        else if (state === 'error') this.noteTrouble(channelId, shownError(why, secrets), true);
       },
       onEvent: (ev) => {
         // Explicit event-type allowlist: only ingest user message / app_mention events
@@ -2932,8 +2990,8 @@ export class ChannelManager implements MessageTaker {
       dnsLookupFn: this.options?.dnsLookupFn,
       webSocketFactory: this.options?.webSocketFactory,
       onStateChange: (state, why = '') => {
-        if (state === 'fatal') this.refused(this.discordGateways, channelId, gw, maskChannelTarget(why, secrets));
-        else if (state === 'error') this.noteTrouble(channelId, maskChannelTarget(why, secrets), true);
+        if (state === 'fatal') this.refused(this.discordGateways, channelId, gw, shownError(why, secrets));
+        else if (state === 'error') this.noteTrouble(channelId, shownError(why, secrets), true);
         else if (state === 'disconnected') missed.interrupted();
         else {
           this.noteTrouble(channelId);
@@ -3138,8 +3196,8 @@ export class ChannelManager implements MessageTaker {
         this.noteTrouble(channelId);
         intake.onOpen?.(time);
       },
-      onRefused: (why) => this.refused(this.ntfySubscribers, channelId, sub, maskChannelTarget(why, secrets)),
-      onTrouble: (why) => this.noteTrouble(channelId, maskChannelTarget(why, secrets), true),
+      onRefused: (why) => this.refused(this.ntfySubscribers, channelId, sub, shownError(why, secrets)),
+      onTrouble: (why) => this.noteTrouble(channelId, shownError(why, secrets), true),
     });
     await this.connect(this.ntfySubscribers, this.ntfyStartGen, profile, sub, secrets);
   }
@@ -3232,7 +3290,7 @@ export class ChannelManager implements MessageTaker {
         signal.throwIfAborted();
         const isPassing = err instanceof FileLaterError || noAnswerOf(service, err) !== undefined;
         const wait = Math.max(FILE_AGAIN_MS[attempt] ?? Infinity, err instanceof FileLaterError ? err.waitMs ?? 0 : 0);
-        if (!isPassing || wait > FILE_WAIT_MS) throw new Error(maskChannelTarget(errorText(service, err), [...secrets]));
+        if (!isPassing || wait > FILE_WAIT_MS) throw new Error(shownError(errorText(service, err), [...secrets]));
         await pause(wait, [signal]);
         signal.throwIfAborted();
       }
@@ -3243,7 +3301,7 @@ export class ChannelManager implements MessageTaker {
   keepUndelivered(channelId: string, text: string, errorReason: string): void {
     const target = this.getRawProfile(channelId)?.target;
     if (target === undefined) return;
-    this.dlq.enqueue({ channelId, maskedTarget: maskChannelTarget(target, extractTargetSecrets(target)), rawTarget: target, text, errorReason });
+    this.dlq.enqueue({ channelId, maskedTarget: maskChannelTarget(target), rawTarget: target, text, errorReason });
     this.onChanged?.();
   }
 
@@ -3309,7 +3367,7 @@ export class ChannelManager implements MessageTaker {
         if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
         return delivery;
       }
-      const error = delivery.error ? maskChannelTarget(delivery.error, errorSecrets) : 'it was refused, and no reason was given';
+      const error = delivery.error ? shownError(delivery.error, errorSecrets) : 'it was refused, and no reason was given';
       const { rest = text, triedAt, isStopped, isCutShort } = delivery;
       const undelivered = { ...delivery, error };
       if (isStopped) return undelivered;
@@ -3317,7 +3375,7 @@ export class ChannelManager implements MessageTaker {
       if (isKept && !(isCutShort && opts.onMessage)) {
         this.dlq.enqueue({
           channelId: profile.id,
-          maskedTarget: maskChannelTarget(profile.target, errorSecrets),
+          maskedTarget: maskChannelTarget(profile.target),
           rawTarget: profile.target,
           text: rest,
           errorReason: error,
@@ -3418,7 +3476,7 @@ export class ChannelManager implements MessageTaker {
             stop,
           );
           if (!resp.ok) return sentOf(resp);
-          const { ok, error, ts } = SlackSaidSchema.catch({}).parse(await readBoundedJsonStrict(resp, 64 * 1024, 'Slack API'));
+          const { ok, error, ts } = SlackSaidSchema.catch({}).parse(await readBoundedJsonStrict(resp, 64 * 1024, service));
           if (ok) {
             if (ts !== undefined) this.noteSent(profile, messageId(ts));
             return {};
@@ -3606,11 +3664,8 @@ export class ChannelManager implements MessageTaker {
     return finalize(record(delivery));
   }
 
-  /**
-   * Sends a message that did not arrive once more. When the channel has another address than when it was written, it
-   * goes there only with `toCurrent`: the person may have meant it for whoever was at the former one.
-   */
-  async replayDeadLetter(dlqId: string, options?: { readonly toCurrent?: boolean | undefined; readonly stop?: AbortSignal | undefined }): Promise<Delivery> {
+  /** A message that did not arrive and that the user can still decide on. */
+  private waitingDeadLetter(dlqId: string): ChannelDeadLetterRecord {
     if (this.disposed) {
       throw new Error('ChannelManager has been disposed');
     }
@@ -3621,6 +3676,21 @@ export class ChannelManager implements MessageTaker {
     if (!item || item.status !== 'queued') {
       throw new Error('This message was already sent, or it is no longer kept.');
     }
+    return item;
+  }
+
+  /** A message that did not arrive is not to be sent any more. */
+  discardDeadLetter(dlqId: string): void {
+    this.dlq.discard(this.waitingDeadLetter(dlqId).id);
+    this.onChanged?.();
+  }
+
+  /**
+   * Sends a message that did not arrive once more. When the channel has another address than when it was written, it
+   * goes there only with `toCurrent`: the person may have meant it for whoever was at the former one.
+   */
+  async replayDeadLetter(dlqId: string, options?: { readonly toCurrent?: boolean | undefined; readonly stop?: AbortSignal | undefined }): Promise<Delivery> {
+    const item = this.waitingDeadLetter(dlqId);
     const profile = this.getRawProfile(item.channelId);
     if (!profile) throw new Error(CHANNEL_IS_GONE);
     if (hashChannelTarget(profile.target) !== item.originalTargetHash && !options?.toCurrent) {
@@ -3754,7 +3824,7 @@ export function createChannelsModule(
       capabilities: [
         'channels.upsertProfile', 'channels.listProfiles', 'channels.removeProfile', 'channels.createAccountCode', 'channels.receiveInbound', 'channels.pollTelegram',
         'channels.telegram.startPolling', 'channels.telegram.stopPolling',
-        'channels.send', 'channels.dlq.list', 'channels.dlq.replay', 'channels.health.list',
+        'channels.send', 'channels.dlq.list', 'channels.dlq.replay', 'channels.dlq.discard', 'channels.health.list',
         'channels.delegated.list', 'channels.delegated.resolve', 'channels.homeassistant.turn',
         'channels.slack.startSocket', 'channels.slack.stopSocket', 'channels.slack.verifyWebhook',
         'channels.discord.startGateway', 'channels.discord.stopGateway',
@@ -3780,6 +3850,11 @@ export function createChannelsModule(
         if (chat.refusal !== undefined) throw new Error(chat.refusal);
         return chat.sessionId;
       };
+      /** It may have been stopped again before the service answered, or its connection opens only now. */
+      const begunAs = (channelId: string): { readonly started: boolean; readonly isConnecting: boolean } => ({
+        started: getManager().isListenerActive(channelId),
+        isConnecting: getManager().isListenerConnecting(channelId),
+      });
       ctx.registerRpc({
         method: 'channels.upsertProfile',
         riskClass: 'admin',
@@ -3907,6 +3982,17 @@ export function createChannelsModule(
         handler: async (p, call) => {
           assertOwnerSession();
           return outcomeOf(await getManager().replayDeadLetter(p.id, { toCurrent: p.toCurrent, stop: call?.signal }));
+        },
+      });
+      ctx.registerRpc({
+        method: 'channels.dlq.discard',
+        riskClass: 'admin',
+        description: 'Take a message that did not arrive out of those that wait to be sent again, so that it is never sent',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => {
+          assertOwnerSession();
+          getManager().discardDeadLetter(p.id);
+          return { discarded: true };
         },
       });
       ctx.registerRpc({
@@ -4044,7 +4130,7 @@ export function createChannelsModule(
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession(p.sessionId);
           await getManager().startSlackSocketMode(p.channelId, cleanSessionId, { allowedSenderIds: p.allowedSenderIds });
-          return { started: true };
+          return begunAs(p.channelId);
         },
       });
       ctx.registerRpc({
@@ -4069,7 +4155,7 @@ export function createChannelsModule(
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession(p.sessionId);
           await getManager().startDiscordGateway(p.channelId, cleanSessionId, { allowedSenderIds: p.allowedSenderIds });
-          return { started: true };
+          return begunAs(p.channelId);
         },
       });
       ctx.registerRpc({
@@ -4090,7 +4176,7 @@ export function createChannelsModule(
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession(p.sessionId);
           await getManager().startNtfySubscriber(p.channelId, cleanSessionId);
-          return { started: true };
+          return begunAs(p.channelId);
         },
       });
       ctx.registerRpc({

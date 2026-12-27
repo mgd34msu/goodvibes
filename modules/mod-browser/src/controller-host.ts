@@ -4,6 +4,7 @@ import type { CdpSessionClient } from './cdp-client.ts';
 import type { ManagedChromiumManager } from './chromium-launcher.ts';
 import type { FrameTreeNode } from './frames.ts';
 import type { OpenedTabs } from './opened-tabs.ts';
+import type { PageTrail } from './page-trail.ts';
 import type { CardFieldGuard, SecretFillBatchResult, SecretFillTarget } from './secret-fill.ts';
 import type { BrowserControlSnapshot, BrowserPageControlSnapshot } from './snapshot.ts';
 import type { BrowserFetchLike, BrowserPageSession } from './url-guard.ts';
@@ -12,6 +13,24 @@ import type { BrowserFetchLike, BrowserPageSession } from './url-guard.ts';
 export interface FrameAddress {
   readonly cdpSessionId?: string | undefined;
   readonly frameId?: string | undefined;
+}
+
+/** A frame of a page that has controls in it. */
+export interface PlacedFrame {
+  readonly address: FrameAddress;
+  /** As the browser gives it, without the part after `#`. */
+  readonly url: string;
+  /** The frames around it, the nearest first and the page last. Missing when one of them isn't known. */
+  readonly around?: readonly FrameAround[] | undefined;
+}
+
+export interface FrameAround {
+  /** Its address, or where an empty page got its rights from. */
+  readonly url: string;
+  readonly frameId: string;
+  readonly cdpSessionId?: string | undefined;
+  /** The ID of the frame in it that this is around of. */
+  readonly holds: string;
 }
 
 export interface PageReading {
@@ -58,9 +77,13 @@ export interface BrowserControllerHost {
   readonly pendingCloseCleanups: Set<Promise<void>>;
   readonly internalControlSelectors: Map<string, Map<string, string>>;
   /** For each page, the frame of every control that is not in the page's own documents. */
-  readonly controlFrames: Map<string, Map<string, FrameAddress>>;
+  readonly controlFrames: Map<string, Map<string, PlacedFrame>>;
   /** For each page, the ref of every control in the last snapshot with what it was called, and the highest number given so far. */
   readonly controlRefs: Map<string, { readonly last: number; readonly refs: ReadonlyMap<string, string>; readonly names: Map<string, KnownName> }>;
+  /** For each page with the card in a frame, what that frame was marked with when the card was typed into it. */
+  readonly cardMarks: Map<string, string>;
+  /** For each page in the browser, how it was reached. */
+  readonly pageTrails: Map<string, PageTrail>;
   /** The whole text of the pages that were read without a browser. */
   readonly pageTexts: Map<string, string>;
   /** For each page, the tabs it opened that have not been reported yet. */
@@ -102,6 +125,7 @@ export interface BrowserControllerHost {
     readonly frameId?: string | undefined;
     readonly url?: string | undefined;
     readonly securityOrigin?: string | undefined;
+    readonly frameTree?: FrameTreeNode | undefined;
     readonly hasFrameTree: boolean;
   }>;
   evaluateInIsolatedWorld(
@@ -114,6 +138,8 @@ export interface BrowserControllerHost {
        * when it opened a box, which holds back its own answer.
        */
       readonly action?: boolean | undefined;
+      /** The page has to hear of it, as of something that is typed, so it waits while Chromium holds the page still. An action always does. */
+      readonly isHeard?: boolean | undefined;
       /** This reads a page of any size, and takes as long as that takes once the page answers at all. */
       readonly reading?: PageReading | undefined;
     },
@@ -121,7 +147,6 @@ export interface BrowserControllerHost {
     readonly evalRes: Record<string, unknown>;
     readonly frameUrl?: string | undefined;
     readonly frameId?: string | undefined;
-    readonly frameTree?: FrameTreeNode | undefined;
     readonly isolated: boolean;
   }>;
   getLivePageUrl(pageId: string): Promise<string | undefined>;

@@ -12,6 +12,7 @@ import {
   assertNotGoodVibesProductHome,
   buildSanitizedEnv,
   IncomingMessage,
+  inputOf,
   letFinish,
   OUT_OF_MEMORY,
   pinnedHttpRequestAnyAddress,
@@ -77,6 +78,7 @@ import {
   extractMcpToolUiResourceUri,
   isMcpInputSchemaDeclarable,
   MCP_APPS_EXTENSION,
+  mcpResourceAddress,
   mcpToolCallers,
   parseMcpReadResourceResult,
   ResourceTooLargeError,
@@ -688,7 +690,7 @@ abstract class McpClientBase {
   }
 
   async readResource(uri: string, options?: McpReadResourceOptions): Promise<McpReadResourceResult> {
-    const validUri = validateMcpResourceUri(uri, options?.allowedSchemes);
+    const validUri = mcpResourceAddress(uri, options?.allowedSchemes);
     return parseMcpReadResourceResult(validUri, await this.request('resources/read', { uri: validUri }), options);
   }
 }
@@ -1034,7 +1036,7 @@ export class McpStdioPluginClient extends McpClientBase {
         for (const note of release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
         removeTmpDir();
       };
-      const closeInput = (): void => { try { proc.stdin.end(); } catch { /* ignore */ } };
+      const closeInput = (): void => { try { inputOf(proc.stdin).end?.(); } catch { /* ignore */ } };
       this.endProgram = async () => {
         // When GoodVibes itself ends, it has as long as it goes on working.
         const told = letFinish({ proc, sandboxedWithBwrap, processesAbove, mark, onEnd: tidyUp });
@@ -1153,7 +1155,7 @@ export class McpStdioPluginClient extends McpClientBase {
   private answerServer(proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>, reply: Record<string, unknown>): void {
     if (this.proc !== proc || this.closed) return;
     try {
-      proc.stdin.write(`${JSON.stringify(reply)}\n`);
+      inputOf(proc.stdin).write(`${JSON.stringify(reply)}\n`);
     } catch {
       // Its input is closed.
     }
@@ -1204,7 +1206,7 @@ export class McpStdioPluginClient extends McpClientBase {
   protected async notify(method: string, params: unknown): Promise<void> {
     if (!this.proc) return;
     try {
-      this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+      inputOf(this.proc.stdin).write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
     } catch {
       // ignore write failure on closing child
     }
@@ -1227,7 +1229,7 @@ export class McpStdioPluginClient extends McpClientBase {
       return new Error(`MCP server "${this.config.id}": ${notAnsweredText(Number(limit))}`);
     });
     try {
-      this.proc.stdin.write(payload);
+      inputOf(this.proc.stdin).write(payload);
     } catch (err) {
       this.pending.get(id)?.reject(err instanceof Error ? err : new Error(String(err)));
     }

@@ -5,8 +5,7 @@ import { runStatements } from '@goodvibes/kernel';
 import type { ArrivedFile, Said } from './arrived-files.ts';
 
 /**
- * Durable Telegram update offset store + delegated third-party message review queue
- * lifted from v3 `platform/channels/telegram.ts` & `delegated-review.ts`:
+ * Durable Telegram update offset store + delegated third-party message review queue:
  * - `mod_channel_offsets`: persists per-channel `last_offset` in SQLite so restarts never replay old Telegram updates.
  * - `mod_channel_delegated_reviews`: holds non-owner/third-party inbound messages unread in quarantine until the owner
  *   explicitly approves (`release`) or denies (`discard`) them.

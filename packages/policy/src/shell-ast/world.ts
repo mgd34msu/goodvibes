@@ -49,7 +49,7 @@ export interface Otherwise<T> {
 /** The newest ones first, each layer for more of them than the one before, so that little is copied for one that is new. */
 type Layers<T> = ReadonlyArray<ReadonlyMap<string, T | undefined>>;
 const MOST_IN_LAYERS = [8, 64, 512, Infinity];
-const NO_LAYER: ReadonlyMap<string, never> = new Map();
+const NO_LAYER: ReadonlyMap<string, never> = new Map<string, never>();
 
 /** Never changed: `with` gives new ones, which share with the old ones what stays. */
 export class Named<T> {

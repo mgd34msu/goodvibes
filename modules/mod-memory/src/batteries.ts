@@ -2,8 +2,7 @@ import { defineBattery, defineRerank, oneOf, rated, STAKES_BANDS, yesNo } from '
 import { registerDecisionBatteries } from '@goodvibes/policy';
 
 /**
- * Memory System One decision batteries lifted from `main@0793f5bee:platform/memory/batteries/**`
- * and `platform/state/batteries/**`.
+ * What the decision model is asked about memories.
  */
 
 export const consolidationSurvivorBattery = defineBattery({

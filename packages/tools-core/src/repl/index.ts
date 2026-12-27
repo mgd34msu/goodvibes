@@ -28,8 +28,7 @@ import { PYTHON_PRINTING } from './python-printing.ts';
 export * from './python-kernel.ts';
 
 /**
- * Contained stateless REPL supporting `javascript`, `typescript`, `python`, `sql`, and `graphql`,
- * lifted from `main@0793f5bee:platform/tools/repl/**`.
+ * Contained stateless REPL supporting `javascript`, `typescript`, `python`, `sql`, and `graphql`.
  *
  * All executed runtimes (`javascript`, `typescript`, `python`, `sql`) run inside `runContained`
  * (never host `eval` or `vm`) so OS containment and secret-env scrubbing match `exec`.

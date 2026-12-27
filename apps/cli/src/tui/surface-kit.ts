@@ -4,7 +4,7 @@ import { DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS, type TuiThemeTokens } from '
 import { getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, truncateDisplay } from './width.ts';
 
 /**
- * Full port of GoodVibes v3 (`main:terminal-shell/src/renderer/surface-kit*.ts`):
+ * How windows of the terminal app are drawn:
  *
  * - Modal geometry: 86% of terminal width (max 124 cols), top at 8% height; below 90 cols full width - 2.
  * - Soft caps: `▄` top cap in horizontal `brand -> brandEnd` RGB gradient (or warning/danger),

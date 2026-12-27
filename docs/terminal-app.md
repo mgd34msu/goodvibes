@@ -52,7 +52,7 @@ The folder you start in becomes a project. In a folder below a project you alrea
 | `/autonomy`, `/mode` | **Autonomy** | Choose the level: `off`, `low`, `medium`, `high`, `max` or `yolo`, which asks you to confirm it first |
 | `/permissions`, `/rules`, `/exposure` | **Permissions** | See and remove the rules GoodVibes keeps, add and remove commands that never run, and see what the chat has read from outside and empty that list |
 | `/diff`, `/changes` | **Changes** | See what changed in the folder, since the last commit or in this chat, stage and unstage it, undo single parts or files, comment on lines, and commit. In a folder you trust (`t`) Git hooks run on your commits; the window shows which one runs and stops it (`x`). See [Git hooks](security.md#git-execution-hardening-goodvibesvcs-git) |
-| `/context`, `/compact` | **What the Model Reads** | How many tokens each part takes. `/compact`, or `C` in this window, shortens a long chat for the model. **Shortened Before** in the menu does so too, and brings back what was shortened. With another agent program, `/compact` lets that program shorten its own conversation |
+| `/context`, `/compact` | **What the Model Reads** | How many tokens each part takes. `/compact`, or `C` in this window, shortens a long chat for the model. A line in the chat says so and opens like a step of a reply, with the summary the model reads. **Shortened Before** in the menu does so too, and brings back what was shortened. With another agent program, `/compact` lets that program shorten its own conversation |
 | `/usage` (`/cost`) | **Usage** | Cost and tokens of the past 24 hours, 7, 30 or 90 days by program, model, day, project and conversation; own prices (`p`); leave a program out (`Space`) or a model (`x`). See [Usage History](providers-and-models.md#usage-history) |
 | `/mcp` | **MCP Servers** | Browse, add (`Ctrl+N`), edit (`Ctrl+E`), remove (`Ctrl+D`), import `.mcp.json` (`Ctrl+O`), and reload (`Ctrl+R`) MCP servers; sign in to a server or give it a key when it asks for it (`Enter`), and sign out (`Ctrl+X`) |
 | `/modules` | **Modules** | Search all 37 modules and turn them on and off |
@@ -71,7 +71,9 @@ The menu also opens **Purchases**, which shows [what the agent buys](autonomy-an
 
 - **Move or Save a Chat**: [Move a chat](web-desktop-and-remote.md#moving-and-saving-a-chat) to another computer, save it as a file in your Downloads folder, or take one in from a file. You see how far it is, and can stop it. It goes on when you close the page.
 - **Pull Requests and Issues**: Those of the open project at GitHub, GitLab, Forgejo, Bitbucket and Azure DevOps, with the checks of its branch, except at Azure DevOps. Open or review one, make a new one, enter the token for the service, or look at another repository.
+- **Issues on Jira**: Your open issues, and others that you look for with words, a key or JQL. Make a new one of any type its project has, also a subtask, and enter the address and the token for your Jira.
 - **Board**: What is to be done, being done and finished. Put a card on it, or a pull request or an issue, move it to another column, change its text, take one or give it back, and delete it. What the agent puts there or changes shows up by itself.
+- **Check-ins**: A journal of your days. Write how you are, read what you wrote before, back to the first entry, and delete what you don't want to keep. It is also in the settings, under Workspace.
 - **Proposed Skills**: What GoodVibes would like to keep as a skill. Read it, take it or turn it down.
 - **Triggers**: What starts by itself when something happens. See which commands run for a trigger and stop one, take out what waits, read what it did and why something failed, or delete it. You make them in the web app.
 - **Remote Access**: Pair a phone or another computer with a code to scan, rename or remove those that are paired, stop lending a device to the agent, and [reach this computer through a relay](web-desktop-and-remote.md). It also lists your passkeys, which you remove there and make in the web app, and the keys other programs reach GoodVibes with: make one, which is shown once, put a new one in its place, or end it.
@@ -130,7 +132,7 @@ The other keys inside a screen stay as they are.
 | `d` (when you are asked for approval, empty message box) | Show all that is asked: the whole command, and every path it deletes |
 | A number or an answer, then `Enter` (while a question is open) | Answer it. An answer goes out as you typed it, also when it begins with `/`; `n` alone declines. `Esc` stops the reply, or `Ctrl+C` with `--inline` and `--accessible` |
 | `Ctrl+S` or click (while the agent asks for a secret) | Go to the hidden field for the secret, and back to your message. With `--inline` and `--accessible`, `Enter` on an empty line does this. With `--accessible` it does so too when another program asks a question whose answer is a secret; `--inline` shows dots for that answer |
-| `Ctrl+D` (empty message box) | Leave GoodVibes |
+| `Ctrl+C` or `Ctrl+D` (empty message box) | Leave GoodVibes. What you copied last still goes on the clipboard. When that takes a moment, a line says so, and `Ctrl+C` stops it: the clipboard then keeps what it had |
 
 ### Two Keys, One After the Other (`Ctrl+G`)
 

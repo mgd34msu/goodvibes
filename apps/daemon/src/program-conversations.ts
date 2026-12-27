@@ -207,7 +207,7 @@ export class ProgramConversations {
     }
   }
 
-  private nameOf({ driverId, acpAgentId }: Program): string {
+  nameOf({ driverId, acpAgentId }: Program): string {
     const agent = driverId === 'acp' ? this.daemon.sink.listAcpAgents(true).find(({ id }) => id === acpAgentId) : undefined;
     return agent?.name ?? PROGRAM_NAMES[driverId];
   }

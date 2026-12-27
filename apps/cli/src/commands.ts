@@ -256,11 +256,13 @@ export type WorkspaceModalKind =
   | 'mail'
   | 'calendar'
   | 'dates'
+  | 'check-ins'
   | 'home'
   | 'purchases'
   | 'ssh'
   | 'cluster'
   | 'forges'
+  | 'jira'
   | 'board'
   | 'proposals'
   | 'triggers'
@@ -2586,7 +2588,7 @@ async function commitBeforeQuit(ctx: WriteQuitContext, message: string): Promise
 }
 
 /**
- * Exact v3 `:wq` shared quit handler: checks for a Git repository, stages all changes,
+ * What `:wq` does in every chat: checks for a Git repository, stages all changes,
  * builds a descriptive commit message, waits for commit completion, and exits.
  * Non-Git directories quit cleanly; commit failures report the error and keep the session open.
  */

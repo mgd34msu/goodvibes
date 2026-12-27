@@ -18,7 +18,8 @@ import {
 } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { FolderByPath, writeWholeIn } from './held-folder.ts';
+import { FolderByPath, removeDeep, writeWholeIn } from './held-folder.ts';
+import { doAtOnce, doInSteps } from './pace.ts';
 
 /** Best-effort directory fsync so atomic renames survive power loss. */
 export function syncDirectoryBestEffort(dirPath: string): void {
@@ -293,6 +294,65 @@ const isLeft = (path: string | Buffer): boolean => lstatSync(path, { throwIfNoEn
 const notDeleted = (path: string | Buffer, cause: unknown): Error => new Error(`"${firstLeftIn(path.toString())}" could not be deleted`, { cause });
 
 /**
+ * So many levels down, Bun deletes a folder in one go. For every folder that lies deeper it goes all the way down again, which at
+ * some thousand levels takes half a minute.
+ */
+const LEVELS_AT_ONCE = 16;
+const tooDeep = new Bun.Glob(Array.from({ length: LEVELS_AT_ONCE + 1 }, () => '*').join('/'));
+
+/** For Bun's search, which reads all folders that far down, in a small part of the time that it takes to delete them. */
+const lookIn = (folder: string) => ({ cwd: folder, dot: true, onlyFiles: false });
+
+const isFolder = (path: string | Buffer): boolean => process.platform !== 'win32' && lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+
+/** The folder itself, as a way into it. */
+const ALL: ReadonlySet<string> = new Set(['']);
+
+/** The ways to the folders at the last of these levels, of what was found below them. */
+const waysTo = (found: readonly string[]): ReadonlySet<string> => (found.some((way) => way.includes('\ufffd')) ? ALL : new Set(found.map((way) => dirname(way))));
+
+/** Another program has changed something there. What is left has its turn afterwards. */
+const isChanged = (err: unknown): boolean => ['ENOENT', 'ENOTDIR', 'ELOOP', 'ENOTEMPTY'].includes((err as NodeJS.ErrnoException | undefined)?.code ?? '');
+
+function* removeEach(path: string | Buffer, ways: ReadonlySet<string>): Generator<void, void> {
+  for (const way of ways) {
+    try {
+      yield* removeDeep(path, way);
+    } catch (err) {
+      if (!isChanged(err)) throw err;
+    }
+  }
+}
+
+/** Deletes what lies deeper in a folder than Bun goes at once. Another program may move something down there meanwhile. */
+function removeDeepOnes(path: string | Buffer): void {
+  for (let round = 0; round < DELETION_ROUNDS && isFolder(path); round++) {
+    let ways = ALL;
+    try {
+      ways = waysTo([...tooDeep.scanSync(lookIn(path.toString()))]);
+    } catch {
+      // Something in there can't be read, or was deleted just now.
+    }
+    if (ways.size === 0) return;
+    doAtOnce(removeEach(path, ways));
+  }
+}
+
+/** The same, while everything else goes on. */
+async function removeDeepOnesInSteps(path: string | Buffer): Promise<void> {
+  for (let round = 0; round < DELETION_ROUNDS && isFolder(path); round++) {
+    let ways = ALL;
+    try {
+      ways = waysTo(await Array.fromAsync(tooDeep.scan(lookIn(path.toString()))));
+    } catch {
+      // As above.
+    }
+    if (ways.size === 0) return;
+    await doInSteps(removeEach(path, ways));
+  }
+}
+
+/**
  * Deletes a file, or a folder with all that is in it, also while another program deletes or makes something there. If
  * something is left, that is an error.
  *
@@ -302,6 +362,7 @@ const notDeleted = (path: string | Buffer, cause: unknown): Error => new Error(`
  * A path that is not in UTF-8 comes as its bytes.
  */
 export function removeTreeSync(path: string | Buffer): void {
+  removeDeepOnes(path);
   let failed: unknown;
   for (let round = 0; round < DELETION_ROUNDS; round++) {
     const failedBefore = failed;
@@ -321,6 +382,7 @@ export function removeTreeSync(path: string | Buffer): void {
 
 /** As `removeTreeSync`, while everything else goes on. */
 export async function removeTree(path: string | Buffer): Promise<void> {
+  await removeDeepOnesInSteps(path);
   let failed: unknown;
   for (let round = 0; round < DELETION_ROUNDS; round++) {
     const failedBefore = failed;
@@ -584,7 +646,7 @@ function walkCustodyRawPath(
 }
 
 /**
- * Verify daemon home directory custody before creating or opening state files (parity with `main:daemon-home-custody.ts`):
+ * Verify daemon home directory custody before creating or opening state files:
  * - Calls `lstatSync` directly (without `existsSync`) so dangling symlinks are caught and refused.
  * - Refuses if `dataDir` itself is a symlink, non-directory, owned by another UID, or group/world-writable (`0o022`).
  * - On POSIX, walks the raw path component-by-component AND follows every intermediate symlink hop

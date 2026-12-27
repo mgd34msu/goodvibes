@@ -12,6 +12,7 @@ import {
   isSignInOver,
   KEEPS_CONVERSATIONS,
   keyHoldLine,
+  keyHoldReason,
   keyInEnvironmentNote,
   keyPlaceLine,
   mcpLeftOutToolsLine,
@@ -543,6 +544,12 @@ function providerStatusLine(entry: ProviderModalEntry, tokens: TuiThemeTokens): 
   };
 }
 
+function holdReasonLines(entry: ProviderModalEntry, tokens: TuiThemeTokens): InsetLine[] {
+  const hold = holdOf(entry);
+  const reason = hold && keyHoldReason(hold);
+  return reason ? [{ text: sanitizeDisplayText(reason), style: { fg: tokens.textMuted } }] : [];
+}
+
 function connectionLines(connection: Connection | 'new', entry: ProviderModalEntry, tokens: TuiThemeTokens): InsetLine[] {
   if (connection === 'new') {
     return [
@@ -799,6 +806,7 @@ export function buildProvidersModal(input: {
         { text: focused.id, style: { fg: tokens.brand } },
         { text: '' },
         providerStatusLine(focused, tokens),
+        ...holdReasonLines(focused, tokens),
       );
       if (focused.subscriptionProvider) {
         lines.push({
@@ -1086,6 +1094,9 @@ export interface ExposureEntry {
   readonly at: number;
 }
 
+/** Stands before the address, which can be longer than there is room for. */
+const whatAndWhen = ({ surface, at }: ExposureEntry): string => `${surface}, ${new Date(at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`;
+
 export function buildPermissionsModal(input: {
   readonly tab: PermissionsTab;
   readonly level: AutonomyLevel;
@@ -1246,8 +1257,8 @@ export function buildPermissionsModal(input: {
       const e = input.exposures[clamped];
       if (e) {
         lines.push(
+          { text: whatAndWhen(e), style: { fg: tokens.textMuted } },
           { text: e.origin, style: { fg: tokens.warning, bold: true } },
-          { text: `${e.surface}, ${new Date(e.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`, style: { fg: tokens.textMuted } },
           { text: '' },
           { text: 'Press c to empty this list. The chat itself does not change.', style: { fg: tokens.textFaint } },
         );
@@ -1279,7 +1290,7 @@ export function buildPermissionsModal(input: {
       drawNarrowList(frame, rows, curTop, {
         text: rule ? `${rule.toolName}: ${ruleLine(rule)}`
           : never ? [never.pattern, nameOfNeverRun(never)].filter(Boolean).join(' · ')
-          : read ? `${read.origin} · ${read.surface}` : '',
+          : read ? `${whatAndWhen(read)} · ${read.origin}` : '',
         style: { fg: tokens.textMuted },
       });
     }

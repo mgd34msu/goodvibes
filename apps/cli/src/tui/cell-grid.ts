@@ -6,7 +6,7 @@ export { safeTerminalLink };
 /**
  * 2D typed `Cell`-grid terminal buffer, copy-on-write row storage, sub-row layer compositing
  * with background modal dimming, OSC 8 cell hyperlinks, color downsampling, and run-coalescing
- * differential ANSI renderer, lifted from `main@0793f5bee:terminal-shell/src/renderer/`.
+ * differential ANSI renderer.
  */
 
 export interface Cell {

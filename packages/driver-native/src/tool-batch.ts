@@ -4,7 +4,7 @@ import { resolvePathPreservingSymlinksBeforeDotDot } from '@goodvibes/driver-cor
 
 /**
  * Parallel read-only tool call wave planner, post-approval runtime `AdmittedLanes` gate,
- * and bounded worker pool (`DEFAULT_MAX_PARALLEL_TOOL_CALLS = 8`) lifted from `main`.
+ * and bounded worker pool (`DEFAULT_MAX_PARALLEL_TOOL_CALLS = 8`).
  */
 
 export const DEFAULT_MAX_PARALLEL_TOOL_CALLS = 8;

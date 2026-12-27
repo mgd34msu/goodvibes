@@ -3,6 +3,17 @@ import { firstChars } from '@goodvibes/contracts';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
 import {
+  doesOnlyWhenRun,
+  DOES_TOO_MUCH,
+  foundElsewhere,
+  isNotClosed,
+  isTooMuch,
+  NESTED_TOO_DEEP,
+  onlyWhenRun,
+  runsFromElsewhere,
+  stopsEarly,
+} from '../command-reasons.ts';
+import {
   parseCommandASTBounded,
   type CommandNode,
   type ShellNode,
@@ -173,12 +184,12 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     ctx.tooDeep = true;
     visitor?.onTooDeep?.(reason);
   };
-  const consumeWalkStep = (reason = `Shell AST walk work budget (${limits.steps}) exceeded`): boolean => {
+  const consumeWalkStep = (): boolean => {
     if (ctx.budgetExhausted) return false;
     ctx.totalWalkSteps += 1;
     if (ctx.totalWalkSteps > limits.steps || programs.length >= limits.programs) {
       ctx.budgetExhausted = true;
-      noteTooDeep(reason);
+      noteTooDeep(DOES_TOO_MUCH);
       return false;
     }
     return true;
@@ -247,15 +258,15 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     if (!text.trim()) return;
     if (!consumeWalkStep()) return;
     if (depth > maxDepth) {
-      noteTooDeep(`Shell nesting depth exceeded ${maxDepth}`);
+      noteTooDeep(NESTED_TOO_DEEP);
       return;
     }
     const parsed = parseCommandASTBounded(text, {
       maxNodes: limits.nodes, maxDepth: limits.nodeDepth, readsUnclosed: options.isToItsEnd,
     });
     if (!parsed.ok) {
-      if (parsed.reason === 'too-deep') noteTooDeep(`Shell AST depth exceeded while parsing: ${firstChars(text, 80)}`);
-      else noteUnread(`Shell AST parser refused command (${parsed.reason})`);
+      if (parsed.reason === 'too-deep') noteTooDeep(NESTED_TOO_DEEP);
+      else noteUnread(parsed.reason === 'node-limit' ? DOES_TOO_MUCH : stopsEarly(firstChars(text, 80)));
       ctx.isCutShort = true;
     }
     const node = parsed.ok ? parsed.ast : parsed.runs;
@@ -352,7 +363,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
   const walkNode = (node: ShellNode, state: WalkState, depth: number, pipedStdin = false): void => {
     if (!consumeWalkStep()) return;
     if (depth > maxDepth) {
-      noteTooDeep(`Shell AST walk depth exceeded ${maxDepth}`);
+      noteTooDeep(NESTED_TOO_DEEP);
       return;
     }
     switch (node.kind) {
@@ -453,7 +464,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           if (arithWords.some((w) => w.built) || arithAssigns.some((w) => w.built)) {
             markDynamicVarMutation(state);
             const arithRaw = [...arithAssigns, ...arithWords].map((w) => w.raw).join(' ');
-            noteUnread(`Dynamic arithmetic expression "${firstChars(arithRaw, 80)}"`);
+            noteUnread(onlyWhenRun(firstChars(arithRaw, 80)));
           }
         }
         const subState = cloneWalkState(state);
@@ -481,13 +492,13 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
               if (node.headerWords.some((w) => w.built)) {
                 markDynamicVarMutation(state);
                 const headerRaw = node.headerWords.map((w) => w.raw).join(' ');
-                noteUnread(`Dynamic arithmetic expression in for-loop header "${firstChars(headerRaw, 80)}"`);
+                noteUnread(onlyWhenRun(firstChars(headerRaw, 80), 'for'));
               }
             } else {
               const loopVar = node.headerWords[0]!;
               if (loopVar.built) {
                 markDynamicVarMutation(state);
-                noteUnread(`Dynamic variable assignment target "${loopVar.value}"`);
+                noteUnread(onlyWhenRun(loopVar.value, node.keyword));
               } else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(loopVar.value)) {
                 allAssignments.push(`${loopVar.value}=`);
                 state.opaqueVars.add(loopVar.value);
@@ -517,7 +528,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
                     }
                   }
                   markDynamicVarMutation(state);
-                  noteUnread(`Loop variable "${loopVar.value}" is a nameref`);
+                  noteUnread(onlyWhenRun(loopVar.value, node.keyword));
                 }
                 if (state.integers.has(loopVar.value)) {
                   if (inIdx >= 1 && inIdx + 1 < node.headerWords.length) {
@@ -525,12 +536,12 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
                       inspectArithmeticExpr(hw.value, state, depth);
                       if (hw.built || hw.value.includes('$') || hw.value.includes('`') || hw.hasUnquotedGlob || hw.hasUnquotedBrace) {
                         markDynamicVarMutation(state);
-                        noteUnread(`Dynamic arithmetic assignment to integer ${node.keyword} variable "${loopVar.value}"`);
+                        noteUnread(onlyWhenRun(loopVar.value, node.keyword));
                       }
                     }
                   } else if (inIdx < 0) {
                     markDynamicVarMutation(state);
-                    noteUnread(`Dynamic positional-parameter arithmetic assignment to integer ${node.keyword} variable "${loopVar.value}"`);
+                    noteUnread(onlyWhenRun(loopVar.value, node.keyword));
                   }
                 }
                 if (loopVar.value === 'CDPATH') {
@@ -583,7 +594,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
                 }
                 if (state.integers.has('REPLY') || state.namerefs.has('REPLY')) {
                   markDynamicVarMutation(state);
-                  noteUnread('select assigns runtime input to integer/nameref REPLY variable');
+                  noteUnread(onlyWhenRun('REPLY', 'select'));
                 }
               }
             }
@@ -612,7 +623,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
                 inspectArithmeticExpr(hw.value, state, depth);
                 if (hasArithCondOp && (hw.built || hw.value.includes('$') || hw.value.includes('`'))) {
                   markDynamicVarMutation(state);
-                  noteUnread(`Dynamic arithmetic operand "${firstChars(hw.value, 80)}" in [[ ... ]]`);
+                  noteUnread(onlyWhenRun(firstChars(hw.value, 80), '[['));
                 }
               }
             }
@@ -734,18 +745,18 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
             scanArraySubscripts(parseShellWord(rhs).value, rhs, state, depth);
           }
           markDynamicVarMutation(state);
-          noteUnread(`Parameter default assignment targets nameref variable "${varName}"`);
+          noteUnread(onlyWhenRun(varName));
         }
         if (state.integers.has(varName)) {
           if (unclosed) {
             markDynamicVarMutation(state);
-            noteUnread(`Unclosed parameter default arithmetic assignment to integer variable "${varName}"`);
+            noteUnread(isNotClosed(varName));
           } else {
             const rhsWord = parseShellWord(rhs);
             inspectArithmeticExpr(rhsWord.value, state, depth);
             if (rhsWord.built || rhsWord.value.includes('$') || rhsWord.value.includes('`')) {
               markDynamicVarMutation(state);
-              noteUnread(`Dynamic parameter default arithmetic assignment to integer variable "${varName}"`);
+              noteUnread(onlyWhenRun(varName));
             }
           }
         }
@@ -910,7 +921,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
         inspectArithmeticExpr(expr, state, depth);
         if (expr.includes('$') || expr.includes('`')) {
           markDynamicVarMutation(state);
-          noteUnread(`Dynamic arithmetic expression in "${firstChars(expr.trim(), 80)}"`);
+          noteUnread(onlyWhenRun(firstChars(expr.trim(), 80)));
         }
       }
     }
@@ -934,7 +945,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           || state.namerefs.has(targetName)
         ) {
           markDynamicVarMutation(state);
-          noteUnread(`Indirect parameter expansion "\${!${targetName}}" references untracked or dynamic variable`);
+          noteUnread(onlyWhenRun(`\${!${targetName}}`));
         }
       }
     }
@@ -988,7 +999,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           const overflow = { truncated: false };
           extractUnquotedHeredocSubstitutions(variant, promptSubs, overflow, promptCurrentSubs);
           if (overflow.truncated) {
-            noteUnread(`Prompt transformation body exceeded substitution scan limit`);
+            noteUnread(isTooMuch(firstChars(variant, 80)));
           }
           for (const csub of promptCurrentSubs) {
             walkText(csub, state, depth + 1);
@@ -1005,7 +1016,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       };
       for (const promptVar of extractPromptTransformVars(rawText, heredocMode)) {
         markDynamicVarMutation(state);
-        noteUnread(`Bash prompt transformation "\${${promptVar}@P}" evaluates variable as PS1 command substitution`);
+        noteUnread(onlyWhenRun(`\${${promptVar}@P}`));
         if (promptVar.startsWith('!')) {
           const indirectName = promptVar.slice(1);
           const refVal = /^[A-Za-z_][A-Za-z0-9_]*$/.test(indirectName) ? state.varValues.get(indirectName) : undefined;
@@ -1035,13 +1046,13 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
   const inspectPs4IfXtrace = (state: WalkState, depth: number): void => {
     if (!state.xtraceEnabled || ctx.budgetExhausted) return;
     if (depth > maxDepth) {
-      noteTooDeep(`PS4 xtrace recursion exceeded ${maxDepth}`);
+      noteTooDeep(NESTED_TOO_DEEP);
       return;
     }
     const ps4Val = state.varValues.get('PS4');
     if (state.opaqueVars.has('PS4')) {
       markDynamicVarMutation(state);
-      noteUnread('xtrace enabled with dynamic PS4 prompt');
+      noteUnread(onlyWhenRun('PS4'));
     }
     if (!ps4Val) return;
     const ps4Subs: string[] = [];
@@ -1049,7 +1060,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     const overflow = { truncated: false };
     extractUnquotedHeredocSubstitutions(ps4Val, ps4Subs, overflow, ps4CurrentSubs);
     if (overflow.truncated) {
-      noteUnread('PS4 xtrace prompt exceeded substitution scan limit');
+      noteUnread(isTooMuch('PS4'));
     }
     for (const csub of ps4CurrentSubs) {
       const prevXtrace: boolean = state.xtraceEnabled;
@@ -1124,7 +1135,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
         }
         if (state.namerefs.has(fdVar)) {
           markDynamicVarMutation(state);
-          noteUnread(`Named-FD redirection targets nameref variable "${fdVar}"`);
+          noteUnread(onlyWhenRun(fdVar));
         }
         if (namedFd.rawSubscript !== undefined) {
           const subWord = parseShellWord(namedFd.rawSubscript);
@@ -1133,7 +1144,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           const overflow = { truncated: false };
           extractEmbeddedSubstitutions(subWord.value, subs, 0, false, overflow, currentSubs);
           if (overflow.truncated) {
-            noteUnread(`Named-FD subscript "${firstChars(namedFd.rawSubscript, 80)}" exceeded substitution scan limit`);
+            noteUnread(isTooMuch(firstChars(namedFd.rawSubscript, 80)));
           }
           for (const csub of currentSubs) {
             walkText(csub, state, depth + 1);
@@ -1147,7 +1158,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           scanArraySubscripts(`${fdVar}[${subWord.value}]`, `${fdVar}[${namedFd.rawSubscript}]`, state, depth);
           if (subWord.built || subWord.value.includes('$') || subWord.value.includes('`')) {
             markDynamicVarMutation(state);
-            noteUnread(`Dynamic named-FD array subscript "${firstChars(r.operator, 80)}"`);
+            noteUnread(onlyWhenRun(firstChars(r.operator, 80)));
           }
         }
       }
@@ -1165,7 +1176,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     if (words.length === 0) return;
     if (!consumeWalkStep()) return;
     if (depth > maxDepth) {
-      noteTooDeep(`Wrapper recursion exceeded ${maxDepth}`);
+      noteTooDeep(NESTED_TOO_DEEP);
       return;
     }
 
@@ -1178,7 +1189,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           continue;
         }
         if (w.built) {
-          noteUnread(`Brace-expanded dynamic word "${w.value}"`);
+          noteUnread(onlyWhenRun(w.value));
         }
         const { values, isShortened, isUnclear } = braceValues(w.raw, { quoteAware: true, cwd: state.cwd, names: options.names });
         if (values.length === 1 && values[0] === w.raw) {
@@ -1209,7 +1220,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       && head.raw.includes('}')
       && /\{[^}]*(?:,|\.\.)[^}]*\}/.test(head.raw)
     ) {
-      noteUnread(`Unexpanded brace expression in program position "${head.raw}"`);
+      noteUnread(onlyWhenRun(head.raw));
     }
     const rawProgram = head.value;
     const prog = basename(rawProgram).toLowerCase();
@@ -1235,7 +1246,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       ctx.totalFunctionCalls += 1;
       if (ctx.totalFunctionCalls > limits.functionCalls) {
         ctx.budgetExhausted = true;
-        noteTooDeep(`Shell function invocation budget (${limits.functionCalls}) exceeded`);
+        noteTooDeep(DOES_TOO_MUCH);
         return;
       }
       const walkedFn: WalkedProgram = {
@@ -1349,13 +1360,13 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       if (candidateBodies.length === 0 || (altFns && altFns.length >= 8)) {
         state.varTrackingOverflowed = true;
         markDynamicVarMutation(state);
-        noteUnread(`Invocation of conditionally modified shell function "${rawProgram}" has unknown side effects`);
+        noteUnread(doesOnlyWhenRun(rawProgram));
       }
       for (const fnDef of candidateBodies) {
         ctx.totalFunctionCalls += 1;
         if (ctx.totalFunctionCalls > limits.functionCalls) {
           ctx.budgetExhausted = true;
-          noteTooDeep(`Shell function invocation budget (${limits.functionCalls}) exceeded`);
+          noteTooDeep(DOES_TOO_MUCH);
           return;
         }
         const fnBranchState = cloneWalkState(state);
@@ -1427,7 +1438,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
                   }
                 }
                 markDynamicVarMutation(state);
-                noteUnread(`Dynamic variable/subscript operand "${firstChars(operand.value, 80)}" in ${rawProgram} ${tw.value}`);
+                noteUnread(onlyWhenRun(firstChars(operand.value, 80), `${rawProgram} ${tw.value}`));
               }
             }
           } else if (hasBuiltFlag && !TEST_LOGIC_OPS.has(tw.value) && tw.value.includes('[')) {
@@ -1465,7 +1476,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
         if (!afterOpts && w.value === '--') { afterOpts = true; continue; }
         if (!afterOpts && w.value === '-p') continue;
         if (w.built) {
-          noteUnread('alias uses dynamic definition');
+          noteUnread(onlyWhenRun(w.value, 'alias'));
           state.mutations += 1;
         }
         const eq = w.value.indexOf('=');
@@ -1555,9 +1566,9 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
 
     // If the program word itself is built dynamically (e.g. `"$CMD"` or `/${X}/sh`) or globbed (`r?`, `/bin/r[m]`), ALWAYS mark unread BEFORE early returns!
     if (head.built) {
-      noteUnread(`Dynamic program name "${rawProgram}" is built at runtime`);
+      noteUnread(onlyWhenRun(rawProgram));
     } else if (head.hasUnquotedGlob) {
-      noteUnread(`Globbed program name "${rawProgram}" is resolved at runtime`);
+      noteUnread(onlyWhenRun(rawProgram));
     }
 
     // 1. `eval [--] <args...>`
@@ -1567,11 +1578,11 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       const joined = evalWords.map((w) => w.value).join(' ').trim();
       if (joined) {
         if (evalWords.some((w) => w.built)) {
-          noteUnread(`eval executes dynamic text "${joined}"`);
+          noteUnread(onlyWhenRun(joined, 'eval'));
         }
         walkText(joined, state, depth + 1, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
       } else if (optionsWalk?.pipedStdin || state.stdinRedirected || hasInputRedirect(redirects)) {
-        noteUnread('eval receives dynamic command arguments from stdin/wrapper');
+        noteUnread(runsFromElsewhere('eval'));
       }
       return;
     }
@@ -1589,7 +1600,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       const target = rest[0]?.value === '--' ? rest[1] : rest[0];
       if (target) {
         if (state.pathMutated && !target.value.includes('/')) {
-          noteUnread(`source "${target.value}" resolves bare filename via modified PATH`);
+          noteUnread(foundElsewhere(target.value));
           markOpaqueControlFlow(state);
           state.mutations += 1;
         }
@@ -1605,7 +1616,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
         state.pathMutated
         || Boolean(optionsWalk?.prefixAssignments?.some((a) => stripArraySubscript(a.value.slice(0, Math.max(0, a.value.indexOf('='))).replace(/\+$/, '')) === 'PATH'));
       if (effectivePathMutated && (optionsWalk?.externalExec || !SAFE_SHELL_BUILTINS_FOR_PATH.has(prog))) {
-        noteUnread(`Command "${rawProgram}" resolves via modified PATH`);
+        noteUnread(foundElsewhere(rawProgram));
       }
     }
 
@@ -1690,7 +1701,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
               inspectArithmeticExpr(sub, state, depth);
               if (sub.includes('$') || sub.includes('`')) {
                 markDynamicVarMutation(state);
-                noteUnread(`Dynamic compound array subscript in "${firstChars(a.value, 80)}"`);
+                noteUnread(onlyWhenRun(firstChars(a.value, 80)));
               }
             }
           }
@@ -1698,14 +1709,14 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           if (eq > 0 && varName && state.namerefs.has(varName)) {
             scanArraySubscripts(a.value.slice(eq + 1), rawRhs, state, depth);
             markDynamicVarMutation(state);
-            noteUnread(`Prefix assignment to nameref variable "${varName}"`);
+            noteUnread(onlyWhenRun(varName));
           }
           if (eq > 0 && varName && state.integers.has(varName)) {
             const val = a.value.slice(eq + 1);
             inspectArithmeticExpr(val, state, depth);
             if (a.built && (rawEq < 0 || rawRhs.includes('$') || rawRhs.includes('`') || a.substitutions.length > 0)) {
               markDynamicVarMutation(state);
-              noteUnread(`Dynamic arithmetic assignment to integer variable "${varName}"`);
+              noteUnread(onlyWhenRun(varName));
             }
           }
         }

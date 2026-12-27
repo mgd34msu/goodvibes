@@ -124,7 +124,15 @@ export class PagedRows<T extends { readonly id: string }, A = undefined> impleme
       const { query } = this;
       const isSameSearch = query === this.shownQuery;
       try {
-        const { items, total, about } = await this.readRows(query, Math.max(PAGE_ROWS, isSameSearch ? this.rows?.length ?? 0 : 0));
+        let { items, total, about } = await this.readRows(query, Math.max(PAGE_ROWS, isSameSearch ? this.rows?.length ?? 0 : 0));
+        // What came in above the selected row has moved it on, maybe past what was read
+        const { selected } = this;
+        const isMovedOn = isSameSearch && selected !== undefined && total >= this.total && !items.some(({ id }) => id === selected.id);
+        if (isMovedOn && items.length < total) {
+          const more = await this.readRows(query, total - this.total + READ_AHEAD, items.length);
+          ({ total, about } = more);
+          items = [...new Map([...items, ...more.items].map((row) => [row.id, row])).values()];
+        }
         const at = isSameSearch ? this.placeOfSelected(items) : 0;
         // The way to a row that is not read yet goes on
         const ahead = isSameSearch ? this.goal - this.selectedIndex : 0;

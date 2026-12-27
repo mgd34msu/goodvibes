@@ -200,11 +200,11 @@ class MailReader {
     const readWhole = async (part: ImapPart, section: string, first: Buffer, asked: number): Promise<WrittenText> => {
       this.asked += 1;
       const { bytes, missing } = await fetchWholeText(io, { tag: `A4T${this.asked}`, fetch, section, start: first, asked, signal });
-      return { text: decodeMimeBody(bytes, part.encoding, part.charset ?? charset), ...(missing ? { missing } : {}) };
+      return { text: await decodeMimeBody(bytes, part.encoding, part.charset ?? charset), ...(missing ? { missing } : {}) };
     };
     const readText = async (part: ImapPart): Promise<WrittenText | undefined> => {
       // The beginning of a mail that is only one text came with its headers.
-      if (part === mail) return structure || isText ? readWhole(part, 'TEXT', start, FIRST_TEXT_BYTES) : { text: decodeMimeBody(start, encoding, charset) };
+      if (part === mail) return structure || isText ? readWhole(part, 'TEXT', start, FIRST_TEXT_BYTES) : { text: await decodeMimeBody(start, encoding, charset) };
       if (this.isOverLimit) return undefined;
       // The server stopped sending or the connection broke off. The mails read so far are kept, and the next time goes on
       // with this one; as the very first it is kept without this text, so that it cannot hold up the others.
@@ -231,7 +231,7 @@ class MailReader {
     let body = content.text;
     if (content.isUnread && !content.hasText) {
       // In place of a text that could not be read: the beginning of the mail as it is.
-      const raw = decodeMimeBody(start, encoding, charset);
+      const raw = await decodeMimeBody(start, encoding, charset);
       body = (/"text"\s+"plain"/i.test(record.bodyStructure ?? '') ? raw : stripHtmlToText(raw, { keepsLines: true })).trim();
     }
     if (!shown.from && !body && attachments.length === 0) return { isCut };

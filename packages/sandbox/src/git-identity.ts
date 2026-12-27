@@ -6,7 +6,7 @@ import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { changesLfs, insteadOfFilter } from './command-filters.ts';
-import { relayed, relayProgram } from './git-relay.ts';
+import { relayed, relayedMerge, relayProgram } from './git-relay.ts';
 import { openInPlace } from './held-folder.ts';
 import { isPathAtOrInside, listStandInRoots, resolveRealOrParent } from './paths.ts';
 import { placesClosedToCommands } from './project-places.ts';
@@ -438,14 +438,17 @@ export function lineFor(key: string, value: string | null): string {
 
 /** Keys and values byte for byte, each byte as one character. */
 type EverySetting = ReadonlyArray<{ readonly key: string; readonly value: string | null }>;
-let lastEvery: { readonly folder: string; readonly at: number; readonly settings: EverySetting } | undefined;
+/** By their folder. */
+const lastEvery = new Map<string, { readonly at: number; readonly settings: EverySetting }>();
 
 /**
  * All that the person and the computer have set for Git in a folder, also under a condition. Passwords can be among it, so it is only
  * for what reaches a server for the person. It is read again after a minute, and after `forgetGitSettings`.
  */
 export function everyGitSetting(folder: string): EverySetting {
-  if (lastEvery?.folder === folder && Math.abs(Date.now() - lastEvery.at) < 60_000) return lastEvery.settings;
+  for (const [known, { at }] of lastEvery) if (Math.abs(Date.now() - at) >= 60_000) lastEvery.delete(known);
+  const before = lastEvery.get(folder);
+  if (before) return before.settings;
   const env = ['HOME', 'XDG_CONFIG_HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM']
     .flatMap((name) => (process.env[name] ? [`${name}=${process.env[name]}`] : name === 'HOME' ? [`HOME=${homedir()}`] : []));
   const { bytes, fault } = runConfig(['--show-scope', '--includes', '-z', '--list'], folder, env);
@@ -458,12 +461,28 @@ export function everyGitSetting(folder: string): EverySetting {
     // What they include is listed as well.
     return /^include(?:if)?\./.test(key) ? [] : [{ key, value: cut < 0 ? null : entry.slice(cut + 1) }];
   });
-  lastEvery = { folder, at: Date.now(), settings };
+  lastEvery.set(folder, { at: Date.now(), settings });
+  return settings;
+}
+
+const filesOfOthers = new Map<string, { readonly stamp: string; readonly settings: EverySetting }>();
+
+/** All that stands in one settings file, such as that of a repository, without what it includes. Nothing if Git can't read it. */
+export function settingsIn(file: string): EverySetting {
+  const stamp = stampAt(file);
+  const before = filesOfOthers.get(file);
+  if (before?.stamp === stamp) return before.settings;
+  const entries = stamp === '' ? [] : (runConfig(['--file', file, '--no-includes', '-z', '--list'], '/', ['HOME=/']).bytes?.toString('latin1') ?? '').split('\0');
+  const settings = entries.filter(Boolean).map((entry) => {
+    const cut = entry.indexOf('\n');
+    return { key: cut < 0 ? entry : entry.slice(0, cut), value: cut < 0 ? null : entry.slice(cut + 1) };
+  });
+  filesOfOthers.set(file, { stamp, settings });
   return settings;
 }
 
 /** For after something has failed: the person may change them before they try it again. */
-export const forgetGitSettings = (): void => { lastEvery = undefined; };
+export const forgetGitSettings = (): void => lastEvery.clear();
 
 /**
  * The text of a settings file that stands for these ones, and behind it the files that it includes under a condition, which are
@@ -490,18 +509,22 @@ function writeOut(files: readonly string[], home: string, write: (setting: Setti
 
 /** The person's settings for the Git runs of GoodVibes itself, which can't read the files of the person. */
 export interface GitSettings {
-  /** For `GIT_CONFIG_GLOBAL`. */
+  /** For `GIT_CONFIG_GLOBAL`, where something outside of the sandbox starts the programs of the person: Git asks for them, see `makeRelay`. */
   readonly file: string;
-  /** The same without the filters of the person. */
+  /** The same without their filters, where all that Git starts is in the sandbox with it. */
   readonly withoutFilters: string;
+  /** The same without any program, where Git starts none. */
+  readonly withoutPrograms: string;
   /** Folders in which Git finds these files and what they name. */
   readonly folders: readonly string[];
   /** Which list of ignored files each copy is of. The empty name stands for one that is empty, missing or closed to commands. */
   readonly ignoreLists: ReadonlyMap<string, string>;
   /** The folder with the programs of the person's filters, for `relayed`. Null when there are none. */
   readonly filters: string | null;
-  /** Whether they name programs that join two versions of a file. */
-  readonly hasMergePrograms: boolean;
+  /** The programs that join two versions of a file, each byte as one character. The first one is `m1` for `relayedMerge`. */
+  readonly mergePrograms: readonly string[];
+  /** Where Git LFS keeps its files. */
+  readonly lfsStorage: string | undefined;
 }
 
 let lastSettings: { readonly home: string; readonly stamps: ReadonlyMap<string, string>; readonly settings: GitSettings } | undefined;
@@ -531,8 +554,9 @@ export function gitSettings(home = process.env['HOME']?.trim() || homedir()): Gi
   // Git looks for them at their usual place otherwise, and gives up when it may not read them.
   const usualLists = LIST_KINDS.map((kind) => listOf(kind, usualList(kind, home))).join('');
   const programs: string[] = [];
-  let hasMergePrograms = false;
-  const write = (withFilters: boolean) => (setting: Setting, file: string): string | boolean => {
+  const mergePrograms: string[] = [];
+  let lfsStorage: string | undefined;
+  const write = (startedBy: 'relay' | 'git' | null) => (setting: Setting, file: string): string | boolean => {
     if ('fault' in setting) throw new Error(`Git can't read the settings in "${file}": ${setting.fault}`);
     if ('hook' in setting) return false;
     if ('list' in setting) return listOf(setting.list, setting.path);
@@ -541,22 +565,26 @@ export function gitSettings(home = process.env['HOME']?.trim() || homedir()): Gi
       return true;
     }
     const { key, value } = setting;
-    if (/^merge\.[^]+\.driver$/.test(key)) hasMergePrograms = true;
+    if (key === 'lfs.storage' && value) lfsStorage = Buffer.from(value, 'latin1').toString();
+    // What it starts may run code of the project, which has to stay out of the sandbox that Git has for itself.
+    if (startedBy !== 'git' && /^diff\.(?:external|[^]+\.(?:command|textconv))$/.test(key)) return '';
+    if (/^merge\.[^]+\.driver$/.test(key) && value?.trim() && startedBy !== 'git') {
+      return startedBy === null ? '' : lineFor(key, relayedMerge(`m${mergePrograms.push(value)}`));
+    }
     if (!key.startsWith('filter.')) return lineFor(key, value);
-    if (!withFilters) return '';
+    if (startedBy !== 'relay') return '';
     const way = /^filter\.[^]+\.(clean|smudge|process)$/.exec(key)?.[1];
     return lineFor(key, way === undefined || !value?.trim() ? value : relayed(`p${programs.push(relayProgram(value, way === 'process'))}`, way === 'process'));
   };
-  const texts = writeOut(files, home, write(true));
-  const plain = writeOut(files, home, write(false), 'without-');
-  const all: ReadonlyArray<readonly [string, Buffer]> = [
-    ...texts.map((text, i) => [String(i), Buffer.from(`${i === 0 ? usualLists : ''}${text}`, 'latin1')] as const),
-    ...plain.map((text, i) => [`without-${i}`, Buffer.from(`${i === 0 ? usualLists : ''}${text}`, 'latin1')] as const),
-  ];
+  const all = ([['', 'relay'], ['without-', 'git'], ['plain-', null]] as const).flatMap(([prefix, startedBy]) =>
+    writeOut(files, home, write(startedBy), prefix).map((text, i) => [`${prefix}${i}`, Buffer.from(`${i === 0 ? usualLists : ''}${text}`, 'latin1')] as const));
   const folder = keptFolder(home, `git-${hashOf(Buffer.concat(all.flatMap(([, text]) => [text, Buffer.of(0)])))}`, all);
   const filters = programs.length === 0 ? null : keptFolder(home, `filters-${hashOf(programs.join('\0'))}`, programs.map((text, i) => [`p${i + 1}`, Buffer.from(text, 'latin1')]));
   if (folder === null || (programs.length > 0 && filters === null)) throw new Error('the settings for Git could not be written down');
-  const settings: GitSettings = { file: join(folder, '0'), withoutFilters: join(folder, 'without-0'), folders: [folder, ...folders], ignoreLists, filters, hasMergePrograms };
+  const settings: GitSettings = {
+    file: join(folder, '0'), withoutFilters: join(folder, 'without-0'), withoutPrograms: join(folder, 'plain-0'), folders: [folder, ...folders], ignoreLists,
+    filters, mergePrograms, lfsStorage,
+  };
   lastSettings = { home, stamps: stamps.set(join(folder, '0'), stampAt(join(folder, '0'))), settings };
   return settings;
 }
@@ -574,12 +602,16 @@ export function keptIn(home: string): string | null {
   return root ? join(dirname(root), 'git-identity') : null;
 }
 
+type KeptFiles = ReadonlyArray<readonly [path: string, content: string | Uint8Array | (() => Uint8Array), mode?: number]>;
+
 /** A folder with these files that stays for later. The name is another one for every other content. */
-export function keptFolder(
-  home: string, name: string, files: ReadonlyArray<readonly [path: string, content: string | Uint8Array | (() => Uint8Array), mode?: number]>,
-): string | null {
+export function keptFolder(home: string, name: string, files: KeptFiles): string | null {
   const all = keptIn(home);
-  if (all === null) return null;
+  return all === null ? null : folderWith(all, name, files);
+}
+
+/** The same in the folder `all`. */
+export function folderWith(all: string, name: string, files: KeptFiles): string | null {
   const folder = join(all, name);
   const isThere = (): boolean => files.every(([path]) => existsSync(join(folder, path)));
   if (isThere()) return folder;

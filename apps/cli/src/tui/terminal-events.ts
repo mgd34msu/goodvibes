@@ -17,7 +17,7 @@ import {
 import { chooseTheme, typeInSetup } from './modal-keys/settings-modules.ts';
 import { typedInLine } from './typed-line.ts';
 import { clickSecretPrompt, handleTuiSessionControlEvent, handleTuiSecretPromptInput, isInSecretField } from './secret-prompt-handler.ts';
-import { stripAllAnsi } from './ansi-sanitize.ts';
+import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
 import { FILES_NOT_KEPT, trackPasteFloodGuard } from './composer.ts';
 import type { ModalScreenHitTarget, ScreenFrame, TerminalEvent } from './compositor.ts';
@@ -94,6 +94,7 @@ import {
   scrollToTreeRow,
   shownTreeRow,
   showKeptNote,
+  showNote,
   shownBackgroundWork,
   shownFilesOnTheWay,
   shownWaiting,
@@ -873,7 +874,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       }
     }
 
-    // Handle clickable status bar regions (`main:footer-targets.ts`)
+    // Handle clickable status bar regions
     if (ev.kind === 'mouse_down' && ev.button === 0 && frame.footerTargets) {
       const fHit = frame.footerTargets.find((t) =>
         ev.row === t.row && ev.col >= t.startCol && ev.col <= t.endCol,
@@ -1731,6 +1732,13 @@ export function handleDaemonEvent(
     }
     actions.refreshAutonomyFallback();
     refreshDecisionModel(tui, actions);
+    actions.renderNow();
+    return;
+  }
+
+  if (env.event.type === 'purchases.updated' && env.event.bankAsks && env.event.bankAsks.sessionId !== tui.activeSessionId) {
+    // Its own chat says it itself.
+    showNote(tui, sanitizeDisplayText(env.event.bankAsks.text));
     actions.renderNow();
     return;
   }

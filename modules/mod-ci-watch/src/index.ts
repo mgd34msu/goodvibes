@@ -1738,7 +1738,12 @@ export class CiWatchService {
       // Nothing was found out about this branch, and the pause is told for all of the forge.
       if (err instanceof AskedTooOftenError || !isNewestLook()) throw err;
       // Without a connection, or when the forge has a fault, it is asked again in the next round.
-      if (err instanceof RefusedError && err.code !== 'SERVICE_REFUSED') this.lookedAt.set(id, Date.now());
+      if (err instanceof RefusedError && err.code !== 'SERVICE_REFUSED') {
+        const now = Date.now();
+        this.lookedAt.set(id, now);
+        // It refuses this as long as nothing is changed there, as with a repository that was deleted or made private.
+        if (!this.quiet.has(id)) this.quiet.set(id, { since: now, seen: '' });
+      }
       let problem = err;
       if (err instanceof BranchNotThereError) {
         const target = this.targets.get(id);

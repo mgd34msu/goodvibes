@@ -1,7 +1,7 @@
 import { shownMessage, type ApprovalRecord, type AutonomyLevel, type FleetNodeRecord, type PermissionMode, type PluginText, type QueuedMessageRecord } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, formatElapsed, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
-import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
+import { formatQuestionLines, inOneLine, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import {
   clampTerminalDimension,
@@ -1409,7 +1409,7 @@ export function buildScreenFrame(
     const questionIndex = state.questionIndex ?? 0;
     const question = a.questions?.[questionIndex];
     const questionWrapped = question
-      ? wrapApprovalText(formatQuestionLines(a, questionIndex).join('\n'), availW)
+      ? wrapApprovalText(formatQuestionLines(a, questionIndex, inOneLine).join('\n'), availW)
       : undefined;
     const shownSummary = (questionWrapped ?? summaryWrapped).slice(0, questionWrapped ? remainingAfterNetwork : summaryBudget);
     const shownDetail = detailWrapped.slice(0, detailBudget);
@@ -1634,7 +1634,7 @@ export function buildScreenFrame(
 
   if (state.waiting) pushRunningRow('▸', state.waiting.text, '', state.waiting.key);
 
-  // Live Throbber Row directly above composer when a turn is active (`main:throbber.ts`), or work goes on after it
+  // Live Throbber Row directly above composer when a turn is active, or work goes on after it
   if ((state.header.turnRunning || state.header.throbberText) && !state.pendingApproval) {
     // The spinner only moves while a reply runs.
     const glyph = state.header.turnRunning ? SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length]! : '▸';
@@ -2260,7 +2260,7 @@ export function buildScreenFrame(
     });
   }
 
-  // Compute clickable status-bar regions (`main:footer-targets.ts`) on row `height - 1` using display columns
+  // Compute clickable status-bar regions on row `height - 1` using display columns
   const statusRowIdx = height - 1;
   const plainStatus = stripAnsi(hintRow);
   const footerTargets: FooterHitTarget[] = [];

@@ -14,7 +14,7 @@ import { nameForModels } from '@goodvibes/tools-core';
 /**
  * Full prompt-caching capability registry, multi-breakpoint strategy engine,
  * Anthropic/OpenAI/Gemini wire placement, hit-rate tracking, and EV-guarded
- * prompt-cache warming lifted from `main`.
+ * prompt-cache warming.
  */
 
 export type CacheMechanism = 'explicit' | 'automatic' | 'implicit' | 'none';
@@ -872,7 +872,7 @@ export class GeminiExplicitCacheManager {
           }
           return undefined;
         }
-        const json = (await readBoundedJsonStrict(res, 1024 * 1024, 'Gemini cachedContents')) as {
+        const json = (await readBoundedJsonStrict(res, 1024 * 1024, 'Gemini')) as {
           name?: unknown;
           expireTime?: unknown;
         };

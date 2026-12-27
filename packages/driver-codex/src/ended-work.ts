@@ -2,13 +2,14 @@
 import { firstChars, lastChars, ownTurnName, type OwnTurnCause } from '@goodvibes/contracts';
 import type { DriverSessionOptions } from '@goodvibes/driver-core';
 import { words, type Fields } from './fields.ts';
+import { ENDED_BY_CODEX } from './tool-display.ts';
 
 const MAX_COMMAND_CHARS = 200;
 /** What failed can stand at the beginning of an output as well as at its end. */
 const MAX_OUTPUT_START_CHARS = 1_000;
 const MAX_OUTPUT_END_CHARS = 3_000;
-/** Somebody ended the command from outside (Ctrl+C or `kill`), as one does with a server: nothing came of it. */
-const ENDED_FROM_OUTSIDE: ReadonlySet<unknown> = new Set([130, 143]);
+/** Somebody ended the command from outside (Ctrl+C or `kill`), as one does with a server, or Codex did: nothing came of it. */
+const ENDED_FROM_OUTSIDE: ReadonlySet<unknown> = new Set([130, 143, ENDED_BY_CODEX]);
 
 export interface EndedWork {
   readonly cause: OwnTurnCause;

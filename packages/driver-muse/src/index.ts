@@ -17,6 +17,7 @@ import {
   readOnlyFoldersNote,
   hasHarnessWritePayload,
   isNonOwnerTurn,
+  lastWordsRead,
   NdjsonLineBuffer,
   COMPACT_COMMAND,
   isCompactCommand,
@@ -86,7 +87,7 @@ import {
 } from './session-helpers.ts';
 import { openMuseConversations } from './stored-conversations.ts';
 import { ENDED_WITH_MUSE, isPlan, isResultReady, isStep, keptOf, messageIn, readKept, resultOf, stepOf, type KeptRead } from './tool-calls.ts';
-import { firstChars, unrefTimer } from '@goodvibes/contracts';
+import { firstChars, programEnded, unrefTimer } from '@goodvibes/contracts';
 
 export { buildMuseServeArgs } from './session-helpers.ts';
 
@@ -620,6 +621,12 @@ export class MuseAgentDriver implements AgentDriver {
       ownReplies.leftEnded(id);
     };
 
+    const endWithMuse = (callIds: readonly string[]): void => {
+      for (const callId of callIds) {
+        safeInvokeCallback(() => { sessionOpts.onLateResult?.({ callId, status: 'cancelled', detail: ENDED_WITH_MUSE }); });
+      }
+    };
+
     const recordItemDelta = (key: string, delta: string): void => {
       const prevLen = itemEmittedLen.get(key) ?? 0;
       setBoundedMap(itemEmittedLen, key, prevLen + delta.length);
@@ -686,31 +693,27 @@ export class MuseAgentDriver implements AgentDriver {
     // Muse has no system prompt to add to, so the read-only marks go with the first message.
     let folderNote = readOnlyFoldersNote(sessionOpts.readOnlyWorkspaceRoots);
 
-    const disconnectSuffix = (): string => {
-      const tail = stderrRing.tail();
-      return tail ? ` (stderr: ${tail})` : '';
-    };
+    /** Why GoodVibes gave Muse up. */
+    let failure: Error | undefined;
+    /** Why nothing can be sent any more: Muse ended, or the session was closed. */
+    const goneError = (): Error =>
+      disconnected && !closed && !stopping
+        ? failure ?? new Error(programEnded('Muse', stderrRing.tail()))
+        : new Error(`Muse session "${sessionOpts.sessionId}" is closed`);
 
     const writeMsg = (payload: Record<string, unknown>): { readonly ok: true } | { readonly ok: false; readonly error: Error } => {
-      if (closed || disconnected) {
-        return {
-          ok: false,
-          error: disconnected && !closed && !stopping
-            ? new Error(`Muse CLI disconnected${disconnectSuffix()}`)
-            : new Error(`Muse session "${sessionOpts.sessionId}" is closed`),
-        };
-      }
+      if (closed || disconnected) return { ok: false, error: goneError() };
       try {
         proc.stdin.write(`${JSON.stringify(payload)}\n`);
         return { ok: true };
       } catch (err) {
-        const writeErr = err instanceof Error ? err : new Error(String(err));
-        stderrRing.append(`stdin write failed: ${writeErr.message}`);
-        return { ok: false, error: writeErr };
+        return { ok: false, error: err instanceof Error ? err : new Error(String(err)) };
       }
     };
 
-    const evictWedgedChild = (reason: string, leakedRpcId?: number): void => {
+    const evictWedgedChild = (leakedRpcId?: number): void => {
+      const stuck = new Error('Muse did not stop when it was told to, so GoodVibes ended it. Send your message again.');
+      failure ??= stuck;
       clearAllHardCancelTimers();
       pendingAbortedTurnStarts = 0;
       untrackedAbortedTurns = 0;
@@ -721,7 +724,7 @@ export class MuseAgentDriver implements AgentDriver {
           pending.delete(leakedRpcId);
           if (leaked.timer) clearTimeout(leaked.timer);
           leaked.onRejectSync?.();
-          leaked.reject(new Error(reason));
+          leaked.reject(stuck);
         }
       }
       disconnected = true;
@@ -734,7 +737,7 @@ export class MuseAgentDriver implements AgentDriver {
       for (const p of pending.values()) {
         if (p.timer) clearTimeout(p.timer);
         p.onRejectSync?.();
-        p.reject(new Error(reason));
+        p.reject(stuck);
       }
       pending.clear();
       if (activeTurn) {
@@ -742,7 +745,7 @@ export class MuseAgentDriver implements AgentDriver {
         activeTurn = null;
         activeTurnId = undefined;
         clearTurnTracking();
-        turn.reject(new Error(reason));
+        turn.reject(stuck);
       }
       if (!closed && !stopping) {
         void stopChildGracefully(proc, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: 5_000 }).catch(() => {});
@@ -763,10 +766,7 @@ export class MuseAgentDriver implements AgentDriver {
     ): Promise<unknown> => {
       if (closed || disconnected || (stopping && !hooks?.allowWhileStopping)) {
         hooks?.onRejectSync?.();
-        if (disconnected && !closed && !stopping) {
-          return Promise.reject(new Error(`Muse CLI disconnected${disconnectSuffix()}`));
-        }
-        return Promise.reject(new Error(`Muse session "${sessionOpts.sessionId}" is closed`));
+        return Promise.reject(goneError());
       }
       const id = nextId++;
       hooks?.onAssignedId?.(id);
@@ -795,7 +795,7 @@ export class MuseAgentDriver implements AgentDriver {
       markAbortedTurnId(turnId);
       const timer = setTimeout(() => {
         hardCancelTimersByTurnId.delete(turnId);
-        evictWedgedChild('Muse CLI hung after turn/interrupt');
+        evictWedgedChild();
       }, 5_000);
       unrefTimer(timer);
       hardCancelTimersByTurnId.set(turnId, timer);
@@ -1106,6 +1106,7 @@ export class MuseAgentDriver implements AgentDriver {
       }
       if (method === 'view/gap') {
         const gapErr = new Error('Muse left out a part of what happened in this conversation, so it has to be opened again.');
+        failure ??= gapErr;
         clearAllHardCancelTimers();
         disconnected = true;
         sessionAbort.abort();
@@ -1670,6 +1671,7 @@ export class MuseAgentDriver implements AgentDriver {
         disconnected = true;
         await cancelReaderOnce();
         reader.releaseLock();
+        await lastWordsRead(stderrRead);
         sessionAbort.abort();
         streamAbort.abort();
         for (const ac of inflightApprovals.values()) ac.abort('disconnected');
@@ -1677,26 +1679,24 @@ export class MuseAgentDriver implements AgentDriver {
         if (!closed && !stopping) {
           void stopChildGracefully(proc, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: 5_000 }).catch(() => {});
         }
-        const suffix = disconnectSuffix();
+        const gone = goneError();
         for (const p of pending.values()) {
           if (p.timer) clearTimeout(p.timer);
           p.onRejectSync?.();
-          p.reject(new Error(`Muse CLI disconnected${suffix}`));
+          p.reject(gone);
         }
         pending.clear();
         shell.endAll();
-        for (const callId of left) {
-          safeInvokeCallback(() => { sessionOpts.onLateResult?.({ callId, status: 'cancelled', detail: ENDED_WITH_MUSE }); });
-        }
+        endWithMuse([...left]);
         if (activeTurn) {
           const turn = activeTurn;
           activeTurn = null;
-          turn.reject(new Error(`Muse CLI exited before turn completed${suffix}`));
+          turn.reject(gone);
         }
       }
     };
 
-    void drainStream(proc.stderr, stderrRing, streamAbort.signal);
+    const stderrRead = drainStream(proc.stderr, stderrRing, streamAbort.signal);
     void readLoop();
 
     let resumed = false;
@@ -1762,11 +1762,13 @@ export class MuseAgentDriver implements AgentDriver {
           permissionProfile,
           ...(mcpConfig !== undefined ? { config: mcpConfig } : {}),
         }));
+        // Nobody can be asked about these any more.
+        endWithMuse((sessionOpts.resumeOpenCalls ?? []).map(({ callId }) => callId));
       } else {
         // Resumed session already retains its history on the agent; avoid duplicating handoff context on Turn 1
         handoffPrefix = '';
         knownTurns.reopened(sessionOpts.resumeKnown);
-        for (const callId of sessionOpts.resumeOpenCalls ?? []) lostCalls.add(callId);
+        for (const { callId } of sessionOpts.resumeOpenCalls ?? []) lostCalls.add(callId);
       }
       museSessionId = (started ? extractParamSessionId(started) : undefined)
         ?? (resumed ? sessionOpts.resumeSessionId : undefined)
@@ -1797,9 +1799,7 @@ export class MuseAgentDriver implements AgentDriver {
         }
       }
       await readModels();
-      if (disconnected) {
-        throw new Error(`Muse CLI disconnected during startup${disconnectSuffix()}`);
-      }
+      if (disconnected) throw goneError();
     } catch (err) {
       closed = true;
       sessionAbort.abort();
@@ -1826,7 +1826,7 @@ export class MuseAgentDriver implements AgentDriver {
       lastHeardAt: () => heardAt,
       commands: () => [COMPACT_COMMAND],
       resumeState: () => (museSessionId
-        ? { sessionId: museSessionId, known: knownTurns.position, openCalls: [...lostCalls, ...left] }
+        ? { sessionId: museSessionId, known: knownTurns.position, openCalls: [...lostCalls, ...left].map((callId) => ({ callId })) }
         : undefined),
       readAdded: async (): Promise<AddedMessages | undefined> => {
         if (closed || disconnected || activeTurn || ownReplies.hasWork) return undefined;
@@ -1897,7 +1897,7 @@ export class MuseAgentDriver implements AgentDriver {
         showOwnReply(own);
         if ((closed || disconnected) && activeTurn === myTurn) {
           activeTurn = null;
-          myTurn.reject(new Error(`Muse CLI exited before turn completed${disconnectSuffix()}`));
+          myTurn.reject(goneError());
         }
         return promise;
       },
@@ -1908,13 +1908,7 @@ export class MuseAgentDriver implements AgentDriver {
           const endWatch = watchReply({ isAtWork: isMuseAtWork, hasBegun: () => true, onDone: () => { ownReplies.noteOver(); } });
           await doneOrAborted(ownReplies.over(), AbortSignal.any([signal, sessionAbort.signal])).finally(endWatch);
         }
-        if (closed || stopping || disconnected) {
-          throw new Error(
-            disconnected && !closed && !stopping
-              ? `Muse CLI disconnected${disconnectSuffix()}`
-              : `Muse session "${sessionOpts.sessionId}" is already closed`,
-          );
-        }
+        if (closed || stopping || disconnected) throw goneError();
         if (activeTurn) {
           throw new Error(`Muse session "${sessionOpts.sessionId}" already has a turn in flight`);
         }
@@ -1971,7 +1965,7 @@ export class MuseAgentDriver implements AgentDriver {
               // Bound hung-cancel teardown (matching AcpAgentDriver): if Muse ignores turn/interrupt
               // and neither settles turn/start nor emits turn/completed within 5s, evict the wedged child
               // so Turn 2+ never wedges for 10 minutes or blackholes approvals.
-              evictWedgedChild('Muse CLI hung after turn/interrupt', turnStartRpcId);
+              evictWedgedChild(turnStartRpcId);
             }, 5_000);
             unrefTimer(timer);
             hardCancelTimer = timer;
@@ -2189,13 +2183,7 @@ export class MuseAgentDriver implements AgentDriver {
         });
       },
       steer: async (prompt: string, attachments?: readonly AttachmentRecord[]) => {
-        if (closed || stopping || disconnected) {
-          throw new Error(
-            disconnected && !closed && !stopping
-              ? `Muse CLI disconnected${disconnectSuffix()}`
-              : `Muse session "${sessionOpts.sessionId}" is closed`,
-          );
-        }
+        if (closed || stopping || disconnected) throw goneError();
         if (pendingAbortedTurnStarts > 0 || activeAbortedTurnIds.size > 0 || untrackedAbortedTurns > 0) {
           throw new Error(`Cannot steer Muse session "${sessionOpts.sessionId}" while aborted turn is draining`);
         }
@@ -2214,13 +2202,7 @@ export class MuseAgentDriver implements AgentDriver {
         await readModels();
       },
       setModel: async (model: string, next: DriverChoice = chosen) => {
-        if (closed || stopping || disconnected) {
-          throw new Error(
-            disconnected && !closed && !stopping
-              ? `Muse CLI disconnected${disconnectSuffix()}`
-              : `Muse session "${sessionOpts.sessionId}" is closed`,
-          );
-        }
+        if (closed || stopping || disconnected) throw goneError();
         assertDriverModelCompatible('muse', model);
         const cleanModel = normalizeMuseModelId(model);
         if (!cleanModel) return;
@@ -2233,13 +2215,7 @@ export class MuseAgentDriver implements AgentDriver {
         await readModels();
       },
       interrupt: async () => {
-        if (closed || stopping || disconnected) {
-          throw new Error(
-            disconnected && !closed && !stopping
-              ? `Muse CLI disconnected${disconnectSuffix()}`
-              : `Muse session "${sessionOpts.sessionId}" is closed`,
-          );
-        }
+        if (closed || stopping || disconnected) throw goneError();
         activeTurnInterruptFn?.();
       },
       stop: async () => {

@@ -1,14 +1,9 @@
-import { existsSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
-import { ensurePrivateSafeTmpCwd, isRestrictedHost, runContained } from '@goodvibes/sandbox';
+import { ensurePrivateSafeTmpCwd, findTailscale, isRestrictedHost, runContained, TAILSCALE_ENV, TAILSCALE_IN_MAC_APP } from '@goodvibes/sandbox';
 
 /**
  * Multi-offer `#pair=` Handoff, Origin/TLS Posture Classification, Stable Host Resolution,
- * Read-Only Tailscale Detection, and Guided HTTPS Detection lifted from
- * v3 `platform/pairing/{origin-posture,stable-host,pairing-handoff}.ts` &
- * `platform/remote-access/{guided-https,tailscale}.ts`.
+ * Read-Only Tailscale Detection, and Guided HTTPS Detection.
  */
 
 export type HandoffOfferKind = 'notifications' | 'relay' | 'passkey';
@@ -100,7 +95,7 @@ export interface OriginPostureReport {
 }
 
 export interface GuidedHttpsOption {
-  readonly kind: 'tailscale' | 'mkcert' | 'local-cert' | 'built-in';
+  readonly kind: 'tailscale' | 'cloudflare' | 'built-in';
   readonly available: boolean;
   readonly summary: string;
   readonly steps: readonly string[];
@@ -130,22 +125,8 @@ export interface TailscaleDetection {
 
 export interface GuidedHttpsInspection {
   readonly port: number;
-  readonly recommendedKind: 'tailscale' | 'local-cert' | 'mkcert' | 'built-in';
+  readonly recommendedKind: 'tailscale' | 'built-in';
   readonly tailscale: TailscaleDetection;
-  readonly localCert: {
-    readonly configured: boolean;
-    readonly exists: boolean;
-    readonly certFile?: string | undefined;
-    readonly keyFile?: string | undefined;
-  };
-  readonly mkcert: {
-    readonly available: boolean;
-    readonly binaryPath?: string | undefined;
-    readonly host: string;
-    readonly certFile: string;
-    readonly keyFile: string;
-    readonly generateCommand: string;
-  };
   readonly builtInCommand: string;
   readonly unlocks: readonly string[];
   readonly plainHttpNote: string;
@@ -177,17 +158,12 @@ export interface ResolvedStableHost {
 const TRUSTWORTHY_LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '0:0:0:0:0:0:0:1']);
 const BIND_ALL_HOSTS = new Set(['0.0.0.0', '::', '0:0:0:0:0:0:0:0']);
 const IPV4_LOOPBACK_RE = /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
 function normalizeGuidedHttpsPort(rawPort: number | undefined): number {
   if (typeof rawPort !== 'number' || !Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
     return 4878;
   }
   return rawPort;
-}
-
-function shellSingleQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 function stripTrailingDot(name: string): string {
@@ -339,7 +315,7 @@ export function evaluatePairingReach(
 }
 
 const NEEDS_HTTPS_REASON =
-  'Needs HTTPS: configure Tailscale Serve, Cloudflare Tunnel, mkcert, or a local TLS certificate.';
+  'Needs HTTPS: open GoodVibes with Tailscale or Cloudflare, under Places, Machines.';
 
 export function evaluateOriginPosture(
   rawOrigin: string,
@@ -438,7 +414,7 @@ export function evaluateOriginPosture(
   if (!isHttps && !isLoopbackOnly) {
     warnings.push(
       privateNetwork
-        ? 'Plain HTTP over LAN disables Service Workers, Web Push notifications, and WebAuthn passkeys on mobile browsers. Configure HTTPS (Tailscale Serve / mkcert / Cloudflare Tunnel).'
+        ? 'Plain HTTP over LAN disables Service Workers, Web Push notifications, and WebAuthn passkeys on mobile browsers. Tailscale and Cloudflare, under Places, Machines, give HTTPS.'
         : 'Plain HTTP over a public network is unencrypted and disables Service Workers, Web Push notifications, and WebAuthn passkeys on mobile browsers. Configure HTTPS or use E2EE Relay.',
     );
   }
@@ -532,7 +508,7 @@ export function mdnsLocalName(host: string): string | null {
 }
 
 /**
- * Resolve the most stable reachable host from injected inputs (pure, zero I/O; lifted from v3 `stable-host.ts`):
+ * Resolve the most stable reachable host from injected inputs (pure, zero I/O):
  * 1. Tailscale MagicDNS name (when up)
  * 2. mDNS `<hostname>.local` (when verified to resolve to this host)
  * 3. Default-route gateway interface IPv4
@@ -564,12 +540,19 @@ export function resolveStableHost(inputs: StableHostInputs): ResolvedStableHost 
   return { host: '127.0.0.1', kind: 'loopback', stable: false };
 }
 
+const findProgram = (bin: string): string | null => (bin === 'tailscale' ? findTailscale() : Bun.which(bin, { PATH: process.env['PATH'] ?? '' }));
+
+/** As it is typed in a terminal, which doesn't find the program in the app for the Mac by its name. */
+const serveCommandOf = (bin: string | null, port: number): string =>
+  `${bin === TAILSCALE_IN_MAC_APP ? bin : 'tailscale'} serve --bg http://127.0.0.1:${port}`;
+
 function defaultTailscaleRunner(getExtraSecrets?: () => readonly string[]): TailscaleCommandRunner {
   return {
     async runAsync(command, args) {
       try {
         const res = await runContained([command, ...args], {
           cwd: ensurePrivateSafeTmpCwd('goodvibes-remote-tailscale'),
+          env: TAILSCALE_ENV,
           timeoutMs: 5_000,
           maxOutputBytes: 256 * 1024,
           boundary: 'host-allowed',
@@ -594,7 +577,7 @@ function defaultTailscaleRunner(getExtraSecrets?: () => readonly string[]): Tail
 }
 
 /**
- * Strictly read-only Tailscale detector lifted from v3 `remote-access/tailscale.ts`.
+ * Strictly read-only Tailscale detector.
  * Routes default execution through `@goodvibes/sandbox`'s `runContained`; accepts an
  * injectable `runner` for deterministic zero-subprocess tests.
  */
@@ -607,21 +590,20 @@ export async function detectTailscale(options?: {
   const port = normalizeGuidedHttpsPort(options?.port);
   const extraSecrets = options?.getExtraSecrets?.();
   const redact = (s: string): string => redactLocalText(s, extraSecrets);
-  const whichFn = options?.whichFn ?? ((b: string) => Bun.which(b));
-  const bin = whichFn('tailscale');
+  const bin = (options?.whichFn ?? findProgram)('tailscale');
   if (!bin && !options?.runner) {
     return {
       installed: false,
       running: false,
       loggedIn: false,
       tailscaleIps: [],
-      detail: redact('Tailscale binary not found on PATH.'),
+      detail: redact('Tailscale is not installed on this computer.'),
     };
   }
   const runner = options?.runner ?? defaultTailscaleRunner(options?.getExtraSecrets);
   let res: TailscaleCommandResult;
   try {
-    res = await runner.runAsync(bin ?? 'tailscale', ['status', '--json']);
+    res = await runner.runAsync(bin ?? 'tailscale', ['status', '--json', '--peers=false']);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === 'ENOENT') {
@@ -676,7 +658,7 @@ export async function detectTailscale(options?: {
     const safeDns = rawDns ? redact(rawDns) : '';
     const safeIps = ips.map((ip) => redact(ip));
     const httpsUrl = loggedIn && safeDns ? redact(`https://${safeDns}`) : undefined;
-    const serveCommand = redact(`tailscale serve --bg http://127.0.0.1:${port}`);
+    const serveCommand = redact(serveCommandOf(bin, port));
     return {
       installed: true,
       running,
@@ -702,87 +684,52 @@ export async function detectTailscale(options?: {
   }
 }
 
+/** How a phone reaches GoodVibes over HTTPS. GoodVibes itself serves plain HTTP: the certificate is Tailscale's or Cloudflare's. */
 export function detectGuidedHttpsOptions(
-  whichFn: (bin: string) => string | null = (b) => Bun.which(b),
+  whichFn: (bin: string) => string | null = findProgram,
+  rawPort?: number,
 ): GuidedHttpsOption[] {
-  const hasTailscale = Boolean(whichFn('tailscale'));
-  const hasMkcert = Boolean(whichFn('mkcert'));
-  const hasOpenssl = Boolean(whichFn('openssl'));
+  const port = normalizeGuidedHttpsPort(rawPort);
+  const tailscale = whichFn('tailscale');
   return [
     {
       kind: 'tailscale',
-      available: hasTailscale,
-      summary: 'Tailscale Serve / MagicDNS automatic Let’s Encrypt HTTPS certificate (zero trust warnings on phones).',
+      available: Boolean(tailscale),
+      summary: 'Your Tailscale devices open GoodVibes over HTTPS, with a certificate that every phone accepts.',
       steps: [
-        'Enable MagicDNS and HTTPS Certificates in your Tailscale admin console.',
-        'Run `tailscale serve --bg 4878` to expose GoodVibes over trusted HTTPS on your tailnet.',
+        'Turn on MagicDNS and HTTPS Certificates in the admin console of Tailscale.',
+        `Open GoodVibes to your devices under Places, Machines, Tailscale, or run \`${serveCommandOf(tailscale, port)}\`.`,
       ],
     },
     {
-      kind: 'mkcert',
-      available: hasMkcert,
-      summary: 'Local CA certificates generated by mkcert for trusted LAN HTTPS.',
+      kind: 'cloudflare',
+      available: Boolean(whichFn('cloudflared')),
+      summary: 'GoodVibes gets an HTTPS address under your own domain, behind a sign-in page of Cloudflare.',
       steps: [
-        'Run `mkcert -install` once to trust the local CA.',
-        'Run `mkcert goodvibes.local <lan-ip>` and point GoodVibes TLS cert/key settings at the generated PEM files.',
-      ],
-    },
-    {
-      kind: 'local-cert',
-      available: hasOpenssl,
-      summary: 'Bring your own PEM certificate and private key (or self-signed OpenSSL certificate).',
-      steps: [
-        'Provide paths to your TLS fullchain PEM and private key PEM in daemon TLS settings.',
+        'Install `cloudflared` on this computer.',
+        'Enter a token of your Cloudflare account, the name and who gets in under Places, Machines, Cloudflare.',
       ],
     },
     {
       kind: 'built-in',
       available: true,
-      summary: 'Plain HTTP fallback (local loopback or LAN) — relay E2EE works without local TLS, while Web Push and passkeys require HTTPS.',
+      summary: 'Plain HTTP on this computer and in your own network. Notifications and passkeys need HTTPS in the browser.',
       steps: [
-        'Use E2EE Relay for encrypted phone access even when local HTTPS is not configured.',
+        'For a phone away from your network, use the relay under Places, Remote Access: everything over it is encrypted from end to end.',
       ],
     },
   ];
 }
 
-function defaultFileExists(p: string): boolean {
-  try {
-    return existsSync(p) && statSync(p).isFile();
-  } catch {
-    return false;
-  }
-}
-
-export const GUIDED_HTTPS_HOST_RE = /^(?!-)[A-Za-z0-9._:-]{1,253}$/;
-
-/**
- * Full v3-parity Guided HTTPS inspector (`inspectGuidedHttps`) with Tailscale MagicDNS detection,
- * existing local cert/key verification, mkcert command generation, and actionable CLI checklist.
- */
+/** The same with what Tailscale says about this computer, and the commands for it. */
 export async function inspectGuidedHttps(input: {
   readonly port?: number | undefined;
-  readonly host?: string | undefined;
-  readonly certDir?: string | undefined;
-  readonly configuredCertFile?: string | undefined;
-  readonly configuredKeyFile?: string | undefined;
   readonly tailscaleRunner?: TailscaleCommandRunner | undefined;
   readonly whichFn?: ((bin: string) => string | null) | undefined;
-  readonly fileExists?: ((p: string) => boolean) | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
 } = {}): Promise<GuidedHttpsInspection> {
   const port = normalizeGuidedHttpsPort(input.port);
-  const rawHost = (input.host ?? '').trim();
-  if (rawHost && !GUIDED_HTTPS_HOST_RE.test(rawHost)) {
-    throw new Error('Invalid guided HTTPS host: only alphanumeric characters, dots, underscores, colons, and hyphens are allowed');
-  }
-  const host = rawHost || 'goodvibes.local';
-  const rawCertDir = (input.certDir ?? '').trim() || join(homedir(), '.goodvibes', 'v4', 'certs');
-  if (CONTROL_CHAR_RE.test(rawCertDir)) {
-    throw new Error('Invalid guided HTTPS certDir: control characters are not allowed');
-  }
-  const fileExists = input.fileExists ?? defaultFileExists;
-  const whichFn = input.whichFn ?? ((b: string) => Bun.which(b));
+  const whichFn = input.whichFn ?? findProgram;
   const extraSecrets = input.getExtraSecrets?.();
   const redact = (s: string): string => redactLocalText(s, extraSecrets);
 
@@ -793,70 +740,23 @@ export async function inspectGuidedHttps(input: {
     getExtraSecrets: input.getExtraSecrets,
   });
 
-  const certFile = input.configuredCertFile?.trim();
-  const keyFile = input.configuredKeyFile?.trim();
-  const localCertConfigured = Boolean(certFile && keyFile);
-  const localCertExists = Boolean(certFile && keyFile && fileExists(certFile) && fileExists(keyFile));
-
-  const mkcertBin = whichFn('mkcert');
-  const mkcertCertFile = join(rawCertDir, 'lan-cert.pem');
-  const mkcertKeyFile = join(rawCertDir, 'lan-key.pem');
-  const safeCertDir = redact(rawCertDir);
-  const safeMkcertCertFile = redact(mkcertCertFile);
-  const safeMkcertKeyFile = redact(mkcertKeyFile);
-  const safeHost = redact(host);
-  const safeCertFile = certFile ? redact(certFile) : undefined;
-  const safeKeyFile = keyFile ? redact(keyFile) : undefined;
-  const safeMkcertBin = mkcertBin ? redact(mkcertBin) : undefined;
-  const hostArgs = isLoopbackHostname(host) || isIpv4MappedLoopbackHostname(host) || isBindAllHostname(host)
-    ? 'localhost 127.0.0.1'
-    : `${shellSingleQuote(safeHost)} localhost 127.0.0.1`;
-  const mkcertGenerateCommand = redact(
-    `mkdir -p ${shellSingleQuote(safeCertDir)} && mkcert -cert-file ${shellSingleQuote(safeMkcertCertFile)} -key-file ${shellSingleQuote(safeMkcertKeyFile)} ${hostArgs}`,
-  );
-
   const recommendedKind: GuidedHttpsInspection['recommendedKind'] =
-    tailscale.installed && tailscale.loggedIn && tailscale.httpsUrl
-      ? 'tailscale'
-      : localCertConfigured && localCertExists
-        ? 'local-cert'
-        : mkcertBin
-          ? 'mkcert'
-          : 'built-in';
+    tailscale.installed && tailscale.loggedIn && tailscale.httpsUrl ? 'tailscale' : 'built-in';
 
   const builtInCommand = redact(`goodvibes daemon --hostname 0.0.0.0 --port ${port}`);
   const checklist: string[] = [PLAIN_HTTP_FALLBACK_NOTE];
   if (tailscale.installed && tailscale.loggedIn && tailscale.httpsUrl && tailscale.serveCommand) {
     checklist.push(redact(`Tailscale Serve (${tailscale.magicDnsName}): ${tailscale.serveCommand} -> ${tailscale.httpsUrl}`));
   } else if (tailscale.installed) {
-    checklist.push(redact(`Tailscale installed (${tailscale.detail}): sign in, enable MagicDNS, then run tailscale serve --bg http://127.0.0.1:${port}`));
+    checklist.push(redact(`Tailscale installed (${tailscale.detail}): sign in, enable MagicDNS, then run ${serveCommandOf(whichFn('tailscale'), port)}`));
   }
-  if (localCertConfigured && localCertExists && safeCertFile) {
-    checklist.push(redact(`Local TLS certificate ready: ${safeCertFile}`));
-  }
-  if (mkcertBin) {
-    checklist.push(redact(`mkcert available: ${mkcertGenerateCommand}`));
-  }
-  checklist.push(redact(`Built-in / E2EE Relay fallback: ${builtInCommand}`));
+  checklist.push(redact(`In your own network, over plain HTTP: ${builtInCommand}`));
+  checklist.push('Away from it: the relay under Places, Remote Access.');
 
   return {
     port,
     recommendedKind,
     tailscale,
-    localCert: {
-      configured: localCertConfigured,
-      exists: localCertExists,
-      ...(safeCertFile ? { certFile: safeCertFile } : {}),
-      ...(safeKeyFile ? { keyFile: safeKeyFile } : {}),
-    },
-    mkcert: {
-      available: Boolean(mkcertBin),
-      ...(safeMkcertBin ? { binaryPath: safeMkcertBin } : {}),
-      host: safeHost,
-      certFile: safeMkcertCertFile,
-      keyFile: safeMkcertKeyFile,
-      generateCommand: mkcertGenerateCommand,
-    },
     builtInCommand,
     unlocks: HTTPS_UNLOCKED_FEATURES,
     plainHttpNote: PLAIN_HTTP_FALLBACK_NOTE,

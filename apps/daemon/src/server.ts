@@ -24,6 +24,7 @@ import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-
 import { OWNER_ANSWERS, SqliteDecisionLog } from '@goodvibes/judgment';
 import {
   acquireHomeSingleWriterLock,
+  ChangeNotice,
   clearWaiting,
   CORE_MIGRATIONS,
   EventSink,
@@ -200,8 +201,12 @@ import { createDaemonMcpManager } from './mcp-manager.ts';
 import { PageContexts } from './mcp-pages.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
+import { PreviewGates } from './preview-gates.ts';
+import { overTailscale } from './preview-over-tailscale.ts';
+import { PreviewPipes } from './preview-pipes.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { ProjectPlaces } from './project-places.ts';
+import { refusedByHook, refusedByPlugin } from './refused-by-hook.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
@@ -363,6 +368,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
+    outsideKeyListeners: new Set(),
     currentJudgmentPort: undefined,
     currentDecisionTarget: undefined,
     hub: null,
@@ -517,7 +523,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     cleanupRefs.secrets = secrets;
     bootTimer.startPhase('sqliteMs');
     // macOS adds `.local` to the name.
-    const sink = new EventSink(dbPath, { dataDir, serviceId, computerName: hostname().replace(/\.local$/i, '') });
+    const computer = hostname().replace(/\.local$/i, '');
+    const sink = new EventSink(dbPath, { dataDir, serviceId, computerName: computer });
     setTrustedFolderCheck((folder) => sink.isWorkspaceTrusted(folder));
     cleanupRefs.sink = sink;
     sink.subscribe(({ event }) => {
@@ -538,7 +545,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       ...(daemonCtxRef?.execution?.getAllSecretValues() ?? []),
     ];
     sink.setSecretValuesProvider(secretValuesProvider);
-    hideInLogs(() => secrets.withServersShown(secretValuesProvider()));
+    hideInLogs(() => secrets.withServersShown([...secretValuesProvider(), ...(live.activePaymentsHandle?.typedAtBank() ?? [])]));
     applyEventRetentionPolicyFromSettings(sink, dataDir, secretValuesProvider);
     const exposure = new ExposureTracker({
       loadAll: () => sink.listExposures(),
@@ -1104,11 +1111,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           eventPath: 'pre:session:create',
           signal: daemonShutdownAbort.signal,
         });
-        if (!preSessionRes.allowed) {
-          throw new Error(
-            `Session creation denied by hook${preSessionRes.deniedBy ? ` "${preSessionRes.deniedBy}"` : ''}: ${preSessionRes.reason ?? 'blocked by pre-session hook'}`,
-          );
-        }
+        if (!preSessionRes.allowed) throw refusedByHook(preSessionRes);
         ({ warnings } = preSessionRes);
       }
       const pluginPreSession = await pluginHost.runHooks('pre-session', {
@@ -1120,11 +1123,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         ...(input.model !== undefined ? { model: input.model } : {}),
         ...(input.source !== undefined ? { source: input.source } : {}),
       }, daemonShutdownAbort.signal);
-      if (!pluginPreSession.allowed) {
-        throw new Error(
-          `Session creation denied by plugin hook: ${pluginPreSession.reason ?? 'blocked by pre-session hook'}`,
-        );
-      }
+      if (!pluginPreSession.allowed) throw refusedByPlugin(pluginPreSession);
       return (sessionId) => {
         for (const [i, text] of warnings.entries()) engine.addRuleNote(sessionId, { id: `pre-session_${i}`, text });
       };
@@ -1321,6 +1320,25 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'list.updated', list: 'models' });
       };
     }
+    // An unlocked password manager gives many keys one right after the other. They are told together, and never in the
+    // middle of a write to the stored ones.
+    let isOneGiven = false;
+    const outsideKeys = new ChangeNotice(() => {
+      if (live.daemonStopped) return;
+      const isGiven = isOneGiven;
+      isOneGiven = false;
+      for (const listener of live.outsideKeyListeners) listener();
+      auth.broadcastCustomEvent({ type: 'connections.updated' }, { adminOnly: true });
+      nativeDriver?.modelCatalog.announce();
+      // The provider can be asked for its models only now.
+      if (isGiven && process.env['GOODVIBES_TEST_ISOLATED'] !== '1') {
+        void nativeDriver?.modelCatalog.refresh({ force: false, includeModelsDev: false }).catch(() => {});
+      }
+    }, 300);
+    secrets.onOutsideKey = (isGiven) => {
+      isOneGiven ||= isGiven;
+      outsideKeys.changed();
+    };
     const connections = nativeDriver && new Connections({
       path: join(dataDir, 'providers.json'),
       secrets,
@@ -1490,7 +1508,15 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       const { ptyId, ended, printed, write, close } = pty.runProgram(program);
       return { ptyId, exited: ended, printed, write, close };
     };
-    const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); });
+    const previewGates = new PreviewGates({
+      host, sink, auth, managedPolicy, computer, getBoundPort, clockNow, webDir: options.webDistDir,
+      publish: overTailscale((method, params) => registry.invoke(method, params), getBoundPort),
+      cloudflare: () => live.cloudflareService?.manager,
+    });
+    const previewPipes = new PreviewPipes(auth, previewGates);
+    cleanupRefs.previewGates = previewGates;
+    cleanupRefs.previewPipes = previewPipes;
+    const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); }, { isOwnPort: (port) => previewGates.isOwn(port) });
     if (!options.checkStartOnly) await noteServersOfKeys(sink.db, secrets);
     const github = new GitHubForgeService({
       secretResolver: (k) => secrets.resolveRef(k),
@@ -1668,6 +1694,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       fleet,
       pluginHost,
       pty,
+      previewPipes,
       runningHooks,
       exposure,
       pageContexts: new PageContexts(),
@@ -1908,6 +1935,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       github,
       pty,
       preview,
+      previewGates,
       fleet,
       activeDriverSessions,
       sessionMutationLocks,
@@ -1986,7 +2014,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       }
     }
     bootTimer.endPhase('listenMs');
-    preview.setDaemonServedPort(actualPort);
     if (!options.checkStartOnly) getReadyForPages(daemonCtx);
 
     if (

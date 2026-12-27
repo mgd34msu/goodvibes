@@ -142,7 +142,7 @@ export class FarGateway {
     signal.throwIfAborted();
     const answer = await requestOpenCode(list.server, 'POST', terminals(list), { body: { ...FAR_COMMAND, title: 'GoodVibes' } });
     if (!answer.ok) throw new Error(`OpenCode did not start a terminal: ${await refusalOf(answer)}`);
-    const made = await readBoundedJsonStrict(answer, MAX_ANSWER_BYTES, 'OpenCode terminal') as { readonly id?: unknown; readonly data?: { readonly id?: unknown } } | null;
+    const made = await readBoundedJsonStrict(answer, MAX_ANSWER_BYTES, 'OpenCode') as { readonly id?: unknown; readonly data?: { readonly id?: unknown } } | null;
     const id = made?.id ?? made?.data?.id;
     if (typeof id !== 'string') throw new Error('OpenCode did not start a terminal');
     this.terminal = id;

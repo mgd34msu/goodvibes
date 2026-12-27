@@ -3,9 +3,10 @@ import { describe, expect, test } from 'bun:test';
 import type { ModuleContext } from '@goodvibes/contracts';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { runContained } from '@goodvibes/sandbox';
 import { SkillNotRewritableError, SkillRegistry, createSkillsModule, isAllowedSkillEnvKey, parseSkillFrontmatter } from './index.ts';
+import { readSkillFile } from './skill-files.ts';
 
 describe('mod-skills', () => {
   test('progressive disclosure frontmatter, flat & folder skills, multi-root precedence, readiness, and bundles', () => {
@@ -91,7 +92,7 @@ describe('mod-skills', () => {
         GOODVIBES_RELAY_IDENTITY: 'private-jwk',
         MY_FEATURE_FLAG: 'configured-ok',
       };
-      const reg = new SkillRegistry(db, { secretResolver: (k) => vaultMap[k] });
+      const reg = new SkillRegistry(db, { isKeySaved: (k) => k in vaultMap });
 
       // P2-3 & P1-8 #1: upsertSkill defaults to draft; reading draft/disabled/rejected skills is REFUSED!
       const upserted = reg.upsertSkill({
@@ -327,9 +328,9 @@ describe('mod-skills', () => {
       const probedSecrets: string[] = [];
       const probedCommands: string[] = [];
       const reg = new SkillRegistry(db, {
-        secretResolver: (k) => {
+        isKeySaved: (k) => {
           probedSecrets.push(k);
-          return 'configured-value';
+          return true;
         },
       });
       const fakeWhich = (c: string): string | null => {
@@ -337,7 +338,7 @@ describe('mod-skills', () => {
         return `/usr/bin/${c}`;
       };
 
-      // 2. Draft skill MUST NOT probe secretResolver or whichFn in checkReadiness
+      // 2. For a draft, `checkReadiness` asks neither for saved keys nor for commands
       const draftSkill = reg.upsertSkill({
         name: 'oracle-draft',
         body: [
@@ -360,7 +361,7 @@ describe('mod-skills', () => {
       expect(probedSecrets).toEqual([]);
       expect(probedCommands).toEqual([]);
 
-      // 3. Approve skill -> daemon-needed secret is NEVER queried via secretResolver, path commands NEVER passed to whichFn
+      // 3. Once it is approved, keys GoodVibes itself needs are still not asked for, nor commands with a path
       reg.setGovernance(draftSkill.id, { reviewState: 'approved', enabled: true });
       const approvedReport = reg.checkReadiness(draftSkill.id, {}, fakeWhich);
       expect(approvedReport.ready).toBe(false);
@@ -726,9 +727,9 @@ describe('mod-skills', () => {
 
       const probedKeys: string[] = [];
       const reg = new SkillRegistry(db, {
-        secretResolver: (k) => {
+        isKeySaved: (k) => {
           probedKeys.push(k);
-          return 'secret-present';
+          return true;
         },
       });
       const probeSkill = reg.upsertSkill({
@@ -957,6 +958,21 @@ describe('mod-skills', () => {
       reg.setGovernance('legit-skill', { reviewState: 'approved', enabled: true });
       expect(reg.read('legit-skill').content).toContain('Legitimate instructions');
       const legitPath = join(projC, '.goodvibes', 'skills', 'real', 'SKILL.md');
+
+      // The files beside a skill: neither a link nor a path leads out of its folder.
+      const folder = reg.folderOf(reg.read('legit-skill').skill);
+      expect(folder).toBeDefined();
+      writeFileSync(join(folder!, 'guide.md'), 'The guide');
+      symlinkSync(join(outside, 'private.md'), join(folder!, 'note.md'));
+      symlinkSync(outside, join(folder!, 'more'));
+      const readFile = (file: string) => readSkillFile('legit-skill', file, { path: folder!, forCommands: async () => undefined }, { from: 0, maxBytes: 1_000 });
+      expect(await readFile('guide.md')).toMatchObject({ output: 'The guide' });
+      for (const file of ['note.md', 'more/private.md', `../../../../${basename(outside)}/private.md`, join(outside, 'private.md')]) {
+        const answer = await readFile(file);
+        expect(answer.isError).toBe(true);
+        expect(answer.output).not.toContain('Private content');
+      }
+
       unlinkSync(legitPath);
       symlinkSync(join(outside, 'private.md'), legitPath);
       expect(() => reg.read('legit-skill')).toThrow();

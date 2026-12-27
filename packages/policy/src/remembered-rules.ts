@@ -13,6 +13,7 @@ import {
   isWindowsStylePath,
   matchesForbiddenSystemPath,
 } from '@goodvibes/sandbox';
+import { isTooBig } from './command-reasons.ts';
 import { extractTokenPathCandidates } from './short-flag-paths.ts';
 import {
   extractCommandCandidatesFromRawInput,
@@ -43,6 +44,17 @@ function stripTrailingSlashes(p: string): string {
   return p.replace(/[\\/]+$/, '');
 }
 
+/** A path such as `src/`, which names a place only together with the folder it starts in. */
+export function isRelativePath(path: string): boolean {
+  const trimmed = path.trim();
+  return !isAbsolute(trimmed)
+    && !isWindowsStylePath(trimmed)
+    && trimmed !== '~'
+    && !trimmed.startsWith('~/')
+    && !trimmed.startsWith('~\\')
+    && !/^file:\/\//i.test(trimmed);
+}
+
 export function validateAllowPathPrefix(
   rawPrefix: string,
   ruleWorkspaceRoot: string | undefined,
@@ -53,14 +65,7 @@ export function validateAllowPathPrefix(
   if (!trimmed || /[*?[$`]/.test(trimmed)) return { ok: false };
   // Fail closed on Windows drive/system roots and UNC/device paths across all host platforms.
   if (matchesForbiddenSystemPath(trimmed, true)) return { ok: false };
-  const isWindowsDriveOrUnc = isWindowsStylePath(trimmed);
-  const isRelative =
-    !isAbsolute(trimmed)
-    && !isWindowsDriveOrUnc
-    && trimmed !== '~'
-    && !trimmed.startsWith('~/')
-    && !trimmed.startsWith('~\\')
-    && !/^file:\/\//i.test(trimmed);
+  const isRelative = isRelativePath(trimmed);
   if (isRelative) {
     if (!ruleWorkspaceRoot) return { ok: false };
   }
@@ -559,7 +564,7 @@ export function matchRulesFromList<
                 astUnread ??= reason;
               },
               onScriptTooLarge: (scriptPath) => {
-                astUnread ??= `script too large to inspect: ${scriptPath}`;
+                astUnread ??= isTooBig(scriptPath);
               },
               onTooDeep: (reason) => {
                 astUnread ??= reason;

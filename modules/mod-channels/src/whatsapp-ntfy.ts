@@ -12,7 +12,7 @@ import {
 import { unrefTimer } from '@goodvibes/contracts';
 import type { Sent } from './outgoing.ts';
 import { whatsAppSaid, type Said } from './arrived-files.ts';
-import { errorText, LISTEN_SENTENCES, lookedUp, movedText, refusalOf } from './refusals.ts';
+import { errorText, listenRefused, LISTEN_SENTENCES, lookedUp, movedText, refusalOf, TokenRefusedError } from './refusals.ts';
 
 export const MAX_NTFY_LINE_BUFFER_CHARS = 256 * 1024;
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -24,8 +24,7 @@ function isUnresolvedSecretValue(value: string): boolean {
 export const NTFY_SELF_TAG = 'goodvibes-outbound';
 const NTFY_RECONNECT_MAX_MS = 60_000;
 
-class NtfyFatalAuthError extends Error {
-  readonly fatalAuth = true;
+class NtfyFatalAuthError extends TokenRefusedError {
   constructor(message: string) {
     super(message);
     this.name = 'NtfyFatalAuthError';
@@ -375,8 +374,8 @@ export class NtfySubscriber {
         return null;
       }
       if (!resp.ok || !resp.body) {
-        const { text } = await refusalOf('ntfy', resp, {}, LISTEN_SENTENCES);
-        throw resp.status === 401 || resp.status === 403 ? new NtfyFatalAuthError(text) : new Error(text);
+        const refusal = await refusalOf('ntfy', resp, {}, LISTEN_SENTENCES);
+        throw resp.status === 401 || resp.status === 403 ? new NtfyFatalAuthError(refusal.text) : listenRefused(refusal);
       }
       return resp;
     } catch (err) {

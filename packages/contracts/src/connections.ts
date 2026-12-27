@@ -2,7 +2,7 @@
  * Connections: the proxies and model servers a person added, as the service and its clients see them.
  * Without zod, so the web app's first load stays small.
  */
-import { keyHoldLine, type KeyHold } from './key-hold.ts';
+import { keyHoldLine, keyHoldReason, type KeyHold } from './key-hold.ts';
 import { isAtServerOf, keyIsForLine } from './server-address.ts';
 
 /** The wire formats a connection can speak. */
@@ -87,7 +87,9 @@ export function connectionCheckLine({ models, problem, needsKey }: Pick<Connecti
 }
 
 /** What is known about the server and the models of a connection, for the place that shows it. Nothing when it was never asked. */
-export function connectionStateLine({ check, models, modelCount }: Connection): { readonly text: string; readonly isProblem: boolean } | undefined {
+export function connectionStateLine({ check, models, modelCount, hold }: Connection): { readonly text: string; readonly isProblem: boolean } | undefined {
+  const reason = hold && keyHoldReason(hold);
+  if (reason) return { text: reason, isProblem: true };
   if (check === 'running') return { text: 'It is being checked…', isProblem: false };
   if (check?.problem !== undefined) return { text: connectionCheckLine({ ...check, models: [] }, models), isProblem: true };
   return modelCount ? { text: countLine(modelCount), isProblem: false } : undefined;

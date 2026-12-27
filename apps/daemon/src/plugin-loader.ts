@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { HookRunWatcher, PluginLog, RiskClass } from '@goodvibes/contracts';
 import { doneOrAborted, inferProviderFamily } from '@goodvibes/driver-core';
 import {
@@ -156,6 +156,7 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'payments_checkout_reprice',
   'payments_checkout_verify',
   'payments_profiles_list',
+  'payments_window_bank_check',
   'payments_window_fill_card',
   'payments_window_open',
   'payments_window_status',
@@ -182,6 +183,12 @@ function extractModelNamespacePrefix(raw: string): string | undefined {
   const colonIdx = trimmed.indexOf(':');
   if (colonIdx > 0) return trimmed.slice(0, colonIdx).toLowerCase();
   return undefined;
+}
+
+/** The folder with the files of a plugin's skill, whose text is at `path` in the plugin. In `skills` itself lie the folders of all of them. */
+function ownFolderOf(installDir: string, path: string): string | undefined {
+  const folder = dirname(path);
+  return /^SKILL\.md$/i.test(basename(path)) && folder !== 'skills' ? join(installDir, folder) : undefined;
 }
 
 export interface DaemonPluginSurfacesSnapshot {
@@ -414,7 +421,6 @@ export class DaemonPluginHost {
   private readonly getSkillsRegistry?: (() => SkillRegistry | null) | undefined;
   private readonly getPolicyGate?: (() => PolicyGate | null) | undefined;
   private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
-  private readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   private readonly onPluginEvent?: ((eventName: string, payload: unknown, sourcePluginId: string) => void) | undefined;
 
   private readonly toolOwners = new Map<string, { readonly pluginId: string; readonly def: CoreToolDefinition }>();
@@ -462,8 +468,7 @@ export class DaemonPluginHost {
     this.getSkillsRegistry = options.getSkillsRegistry;
     this.getPolicyGate = options.getPolicyGate;
     this.secretResolver = options.secretResolver;
-    this.secretValuesProvider = options.secretValuesProvider;
-    this.logs = new PluginLogs(options.dataDir, options.onNewLogLine);
+    this.logs = new PluginLogs(options.dataDir, (text) => redactLocalText(text, options.secretValuesProvider?.()), options.onNewLogLine);
     this.screen = new PluginScreenKeeper((event) => {
       if (!this.disposed) options.onScreenChange?.(event);
     });
@@ -974,6 +979,7 @@ export class DaemonPluginHost {
       body: skill.content,
       reviewState: (autoApprove ? 'approved' : 'draft') as 'approved' | 'draft',
       enabled: autoApprove,
+      folder: ownFolderOf(bundle.installDir, skill.path),
     }));
     // Atomically reconcile owned DB skills: user-installed enabled bundles ('trusted' and 'limited')
     // are approved & enabled immediately while quarantined 'untrusted' bundles stay 'draft'/disabled,
@@ -1216,7 +1222,7 @@ export class DaemonPluginHost {
   }
 
   private recordLog(pluginId: string, level: string, message: string): void {
-    this.logs.add(pluginId, level, redactLocalText(message, this.secretValuesProvider?.()));
+    this.logs.add(pluginId, level, message);
   }
 
   private handleRegisterTool(tool: PluginRuntimeToolRegistration): void {
@@ -1470,15 +1476,17 @@ export class DaemonPluginHost {
   async reload(wanted: 'all' | readonly string[] = 'all', only?: string): Promise<readonly PluginRuntimeStatus[]> {
     // What is unloaded while this waits for its turn stays unloaded.
     this.host.want(wanted);
-    return this.enqueueOp(async () => {
+    const reload = await this.enqueueOp(async () => {
       if (this.disposed) {
         throw new Error('DaemonPluginHost has been disposed.');
       }
-      const statuses = await this.host.reload([], only, wanted);
+      const begun = await this.host.beginReload([], only, wanted);
       this.reconcileStaleSkillBundles();
-      this.logWhatDoesNotRun(statuses);
-      return statuses;
+      return begun;
     });
+    const statuses = await reload.statuses;
+    this.logWhatDoesNotRun(statuses);
+    return statuses;
   }
 
   /**

@@ -6,6 +6,19 @@
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
 import type { RiskClass } from '@goodvibes/contracts';
+import {
+  fileChangedBefore,
+  fileUnchecked,
+  hasNothing,
+  namedByServer,
+  onlyWhenRun,
+  runsFromElsewhere,
+  scriptOnlyWhenRun,
+  scriptUsesMore,
+  usesMore,
+  worksFromElsewhere,
+  writesUnknown,
+} from './command-reasons.ts';
 import { extractRawInputPaths, normalizeCandidatePath } from './product-reach.ts';
 import {
   buildShellAssignedVarMap,
@@ -138,6 +151,11 @@ function extractSedWriteTargets(script: string): readonly string[] {
 const CP_MV_LN_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set(['S']);
 const INSTALL_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set(['g', 'm', 'o', 'S', 'Z']);
 
+/** What it changes and runs by itself later, or why nobody can tell whether it changes something like that. */
+export type RunByItselfChange = string | { readonly why: string };
+
+const unsure = (why: string): RunByItselfChange => ({ why });
+
 export function detectRunByItselfMutation(
   req: PolicyRequest,
   effectiveRiskClass: RiskClass,
@@ -146,7 +164,7 @@ export function detectRunByItselfMutation(
   allCommandsReadOnly: boolean,
   knownFolders?: KnownFolders,
   otherNames?: ReadonlyMap<string, readonly string[]>,
-): string | undefined {
+): RunByItselfChange | undefined {
   const homeDir = process.env['HOME']?.trim() || homedir();
   /** With what else the files at these paths are called. */
   const byAllNames = (paths: readonly string[], cwd: string): readonly string[] => (!otherNames?.size ? paths : [
@@ -183,7 +201,7 @@ export function detectRunByItselfMutation(
           collectCombinedShellAssignments(walked.assignments, walked.programs),
           process.env,
         );
-        const checkWriteTarget = (rawTarget: string, built: boolean, cwd: string, isDirTree = false): string | undefined => {
+        const checkWriteTarget = (rawTarget: string, built: boolean, cwd: string, isDirTree = false): RunByItselfChange | undefined => {
           const trimmed = rawTarget.trim();
           if (!trimmed) return undefined;
           const exp = expandShellAssignedVars(trimmed, assignedMap, homeDir, cwd);
@@ -201,7 +219,7 @@ export function detectRunByItselfMutation(
               || trimmed.includes('`')
             )
           ) {
-            return `dynamic write target "${trimmed}"`;
+            return unsure(onlyWhenRun(trimmed));
           }
           return undefined;
         };
@@ -298,7 +316,7 @@ export function detectRunByItselfMutation(
               }
               prevSedFlagCouldTakeValue = false;
               if (!afterDoubleDash && isDynamicOption(a, prog.words[i + 1], built)) {
-                return `${p} uses dynamic option "${a}"`;
+                return unsure(onlyWhenRun(a, p));
               }
               if (afterDoubleDash || !a.startsWith('-') || a === '-') {
                 positionalArgs.push({ value: a, built });
@@ -329,7 +347,7 @@ export function detectRunByItselfMutation(
                     const nextIdx = ++i;
                     sedScriptFiles.push({ path: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
                   } else {
-                    return 'sed --file (missing script path)';
+                    return unsure(hasNothing(a, p));
                   }
                   continue;
                 }
@@ -366,7 +384,7 @@ export function detectRunByItselfMutation(
                       const nextIdx = ++i;
                       sedScriptFiles.push({ path: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
                     } else {
-                      return 'sed -f (missing script path)';
+                      return unsure(hasNothing('-f', p));
                     }
                     break;
                   }
@@ -398,18 +416,18 @@ export function detectRunByItselfMutation(
                 || scriptFile.path === '-'
                 || /[$`]/.test(scriptFile.path)
               ) {
-                return `sed script file "${scriptFile.path || '-'}"`;
+                return unsure(!scriptFile.path || scriptFile.path === '-' ? runsFromElsewhere(p) : fileUnchecked(scriptFile.path, p));
               }
               const resolvedScript = normalizeCandidatePath(scriptFile.path, cwd, homeDir);
               if (!resolvedScript) {
-                return `sed script file "${scriptFile.path}"`;
+                return unsure(fileUnchecked(scriptFile.path, p));
               }
               if (wasPathWrittenInCommand(resolvedScript, writeState)) {
-                return `sed script file "${scriptFile.path}" (modified in same command)`;
+                return unsure(fileChangedBefore(scriptFile.path));
               }
               const readRes = readTextFileBounded(resolvedScript, 256 * 1024);
               if (!readRes.ok) {
-                return `sed script file "${scriptFile.path}"`;
+                return unsure(fileUnchecked(scriptFile.path, p));
               }
               sedScripts.push({ text: readRes.content, built: false });
             }
@@ -440,7 +458,7 @@ export function detectRunByItselfMutation(
                   || scriptEntry.text.includes('`')
                 )
               ) {
-                return `dynamic ${p} script "${scriptEntry.text}"`;
+                return unsure(scriptOnlyWhenRun(p));
               }
               const scriptForms = sedExp
                 ? [...new Set([scriptEntry.text, ...sedExp.values])]
@@ -448,7 +466,7 @@ export function detectRunByItselfMutation(
               for (const script of scriptForms) {
                 const sedAnalysis = analyzeSedScript(script);
                 if (sedAnalysis.hasExec) {
-                  return `${p} shell execution (e / s///e)`;
+                  return unsure(scriptUsesMore(p));
                 }
                 for (const target of extractSedWriteTargets(script)) {
                   pushTarget(target, scriptEntry.built);
@@ -471,7 +489,7 @@ export function detectRunByItselfMutation(
               }
               prevSortFlagCouldTakeValue = false;
               if (isDynamicOption(a, prog.words[i + 1], built)) {
-                return `sort uses dynamic option "${a}"`;
+                return unsure(onlyWhenRun(a, p));
               }
               const sortOutOpt = matchLongOpt(a, '--output', 3);
               if (a === '-o' || (sortOutOpt !== null && !sortOutOpt.hasEq)) {
@@ -521,7 +539,7 @@ export function detectRunByItselfMutation(
               const built = Boolean(prog.words[i + 1]?.built);
               if (!afterDoubleDash && a === '--') { afterDoubleDash = true; continue; }
               if (!afterDoubleDash && isDynamicOption(a, prog.words[i + 1], built)) {
-                return `sponge uses dynamic option "${a}"`;
+                return unsure(onlyWhenRun(a, p));
               }
               if (!afterDoubleDash && a.startsWith('-') && a.length > 1) continue;
               pushTarget(a, built);
@@ -554,7 +572,7 @@ export function detectRunByItselfMutation(
               }
               prevGitFlagCouldTakeValue = false;
               if (!afterDoubleDash && isDynamicOption(a, prog.words[i + 1], built)) {
-                return `git uses dynamic option "${a}"`;
+                return unsure(onlyWhenRun(a, p));
               }
               if (gitSub === undefined) {
                 if (a === '-C' && prog.args[i + 1] !== undefined) {
@@ -618,7 +636,7 @@ export function detectRunByItselfMutation(
               }
             }
             if (gitSub === 'maintenance' && (gitSubAction === 'start' || gitSubAction === 'register' || gitSubAction === undefined)) {
-              return 'git maintenance scheduler (cron/systemd/LaunchAgent)';
+              return 'git maintenance';
             }
             if (gitSub === 'config') {
               const configArgs = prog.args.slice(gitSubIdx + 1);
@@ -790,15 +808,15 @@ export function detectRunByItselfMutation(
                 continue;
               }
               if (!afterDoubleDash && isDynamicOption(a, prog.words[i + 1], built)) {
-                return `curl uses dynamic option "${a}"`;
+                return unsure(onlyWhenRun(a, p));
               }
               if (afterDoubleDash || !a.startsWith('-') || a === '-') {
                 urls.push(a);
                 continue;
               }
               const curlFailClosed = matchCurlFailClosedFlag(a);
-              if (curlFailClosed) return curlFailClosed;
-              if (a === '--remote-header-name') return 'curl --remote-header-name writes server-controlled filename';
+              if (curlFailClosed) return unsure(curlFailClosed);
+              if (a === '--remote-header-name') return unsure(namedByServer(a, p));
               const curlSideOpt = matchCurlSideOutputLongOpt(a);
               if ((a === '--output' && prog.args[i + 1] !== undefined) || a.startsWith('--output=')) {
                 const isEq = a.startsWith('--output=');
@@ -814,7 +832,7 @@ export function detectRunByItselfMutation(
                 const valBuilt = isEq ? built : Boolean(prog.words[i + 2]?.built);
                 const val = isEq ? a.slice('--write-out='.length) : prog.args[++i]!;
                 const wo = inspectCurlWriteOutValue(val, valBuilt);
-                if (wo.failClosedReason) return wo.failClosedReason;
+                if (wo.failClosedReason) return unsure(wo.failClosedReason);
                 for (const t of wo.targets) pushTarget(t.value, t.built);
               } else if ((a === '--output-dir' && prog.args[i + 1] !== undefined) || a.startsWith('--output-dir=')) {
                 const isEq = a.startsWith('--output-dir=');
@@ -834,8 +852,8 @@ export function detectRunByItselfMutation(
               } else if (!a.startsWith('--') && a.length > 1) {
                 for (let j = 1; j < a.length; j += 1) {
                   const ch = a[j]!;
-                  if (ch === 'K') return 'curl -K (config file)';
-                  if (ch === 'J') return 'curl -J (remote-header-name) writes server-controlled filename';
+                  if (ch === 'K') return unsure(usesMore('-K', p));
+                  if (ch === 'J') return unsure(namedByServer('-J', p));
                   if (ch === 'o') {
                     const attached = a.slice(j + 1);
                     if (attached.length > 0) {
@@ -860,7 +878,7 @@ export function detectRunByItselfMutation(
                     const val = attached.length > 0 ? attached : prog.args[++i];
                     if (val !== undefined) {
                       const wo = inspectCurlWriteOutValue(val, valBuilt);
-                      if (wo.failClosedReason) return wo.failClosedReason;
+                      if (wo.failClosedReason) return unsure(wo.failClosedReason);
                       for (const t of wo.targets) pushTarget(t.value, t.built);
                     }
                     break;
@@ -902,14 +920,14 @@ export function detectRunByItselfMutation(
               }
               prevWgetFlagCouldTakeValue = false;
               if (!afterDoubleDash && isDynamicOption(a, prog.words[i + 1], built)) {
-                return `wget uses dynamic option "${a}"`;
+                return unsure(onlyWhenRun(a, p));
               }
               if (afterDoubleDash || !a.startsWith('-') || a === '-') {
                 urls.push(a);
                 continue;
               }
               const wgetFailClosed = matchWgetFailClosedFlag(a);
-              if (wgetFailClosed) return wgetFailClosed;
+              if (wgetFailClosed) return unsure(wgetFailClosed);
               if (
                 matchesBoolLongOpt(a, '--content-disposition', 10)
                 || matchesBoolLongOpt(a, '--trust-server-names', 4)
@@ -917,16 +935,16 @@ export function detectRunByItselfMutation(
                 || matchesBoolLongOpt(a, '--mirror', 4)
                 || matchesBoolLongOpt(a, '--page-requisites', 6)
               ) {
-                return `wget ${a} writes server-controlled or recursive filenames`;
+                return unsure(namedByServer(a, p));
               }
               const wgetOutOpt = matchLongOpt(a, '--output-document', 10);
               const wgetDirOpt = matchLongOpt(a, '--directory-prefix', 5);
               const wgetSideOpt = matchWgetSideOutputLongOpt(a);
               const wgetExecOpt = matchLongOpt(a, '--execute', 4);
-              const applyWgetExec = (dirVal: string, dirBuilt: boolean): string | undefined => {
+              const applyWgetExec = (dirVal: string, dirBuilt: boolean): RunByItselfChange | undefined => {
                 const ex = inspectWgetExecuteDirective(dirVal, dirBuilt);
-                if (ex.failClosedReason) return ex.failClosedReason;
-                if (ex.dynamicWrite) return 'wget -e dynamic server-controlled write';
+                if (ex.failClosedReason) return unsure(ex.failClosedReason);
+                if (ex.dynamicWrite) return unsure(namedByServer(dirVal.trim(), p));
                 if (ex.spiderOverride !== undefined) isSpider = ex.spiderOverride;
                 if (ex.outputToStdout) outputToStdout = true;
                 if (ex.hasExplicitOutput) hasExplicitOutput = true;
@@ -1006,8 +1024,8 @@ export function detectRunByItselfMutation(
                     if (target) outputDirs.push({ value: target, built: targetBuilt });
                     break;
                   }
-                  if (ch === 'i') return 'wget -i (input file)';
-                  if (ch === 'r' || ch === 'm' || ch === 'p') return `wget -${ch} writes recursive server-controlled filenames`;
+                  if (ch === 'i') return unsure(worksFromElsewhere('-i', p));
+                  if (ch === 'r' || ch === 'm' || ch === 'p') return unsure(namedByServer(`-${ch}`, p));
                   if (ch === 'e') {
                     const attached = a.slice(j + 1);
                     const valBuilt = attached.length > 0 ? built : Boolean(prog.words[i + 2]?.built);
@@ -1063,7 +1081,7 @@ export function detectRunByItselfMutation(
               }
               prevPatchFlagCouldTakeValue = false;
               if (!afterDoubleDash && isDynamicOption(a, prog.words[i + 1], built)) {
-                return `patch uses dynamic option "${a}"`;
+                return unsure(onlyWhenRun(a, p));
               }
               if (afterDoubleDash || !a.startsWith('-')) {
                 positionalFiles.push({ value: a, built });
@@ -1159,7 +1177,7 @@ export function detectRunByItselfMutation(
             // Support legacy un-dashed BSD option bundle as args[0] (e.g. `tar xf archive.tar`, `tar xCf dir archive.tar`, `tar cf ~/.bashrc /tmp/foo`).
             const firstArg = prog.args[0];
             if (firstArg && isDynamicOption(firstArg, prog.words[1], Boolean(prog.words[1]?.built))) {
-              return `${p} uses dynamic option "${firstArg}"`;
+              return unsure(onlyWhenRun(firstArg, p));
             }
             if (firstArg && !firstArg.startsWith('-') && /^[A-Za-z]+$/.test(firstArg)) {
               startIdx = 1;
@@ -1202,7 +1220,7 @@ export function detectRunByItselfMutation(
               }
               prevTarFlagCouldTakeValue = false;
               if (!afterDoubleDash && isDynamicOption(a, prog.words[i + 1], built)) {
-                return `${p} uses dynamic option "${a}"`;
+                return unsure(onlyWhenRun(a, p));
               }
               if (afterDoubleDash || !a.startsWith('-') || a === '-') continue;
               const tarDirOpt = matchLongOpt(a, '--directory', 5);
@@ -1220,7 +1238,7 @@ export function detectRunByItselfMutation(
                   const target = prog.args[nextIdx]!;
                   if (target && target !== '-') pushTarget(target, Boolean(prog.words[nextIdx + 1]?.built));
                 } else {
-                  return `${p} --index-file (missing target path)`;
+                  return unsure(hasNothing(a, p));
                 }
               } else if (tarIndexOpt !== null && tarIndexOpt.hasEq) {
                 const target = tarIndexOpt.eqValue ?? '';
@@ -1307,7 +1325,7 @@ export function detectRunByItselfMutation(
               const built = Boolean(prog.words[i + 1]?.built);
               if (!afterDoubleDash && a === '--') { afterDoubleDash = true; sawArchiveOrExclude = true; continue; }
               if (!afterDoubleDash && isDynamicOption(a, prog.words[i + 1], built)) {
-                return `unzip uses dynamic option "${a}"`;
+                return unsure(onlyWhenRun(a, p));
               }
               if (afterDoubleDash || !a.startsWith('-') || a === '-') { sawArchiveOrExclude = true; continue; }
               if (a === '-x') { sawArchiveOrExclude = true; continue; }
@@ -1388,21 +1406,21 @@ export function detectRunByItselfMutation(
             for (let i = 0; i < prog.args.length; i += 1) {
               const a = prog.args[i]!;
               if (a === '--') break;
-              if (isDynamicOption(a, prog.words[i + 1], Boolean(prog.words[i + 1]?.built))) return `${p} uses dynamic option "${a}"`;
+              if (isDynamicOption(a, prog.words[i + 1], Boolean(prog.words[i + 1]?.built))) return unsure(onlyWhenRun(a, p));
               if (!a.startsWith('-') || a === '-') break;
             }
             for (const t of extractSshLogWriteTargets(p, prog.args, prog.words)) pushTarget(t.value, t.built);
           } else if (p === 'socat' || p === 'ncat' || p === 'nc' || p === 'netcat') {
             const netRes = extractNetworkExecWriteTargets(p, prog.words.slice(1));
             for (const t of netRes.targets) pushTarget(t.value, t.built);
-            if (netRes.opaque) return `${p} uses dynamic or globbed option/target`;
+            if (netRes.opaque) return unsure(writesUnknown(p));
           } else if (CONTAINER_BUILD_RUNTIMES.has(p)) {
             const buildRes = extractContainerBuildWriteTargets(prog.words.slice(1));
             for (const t of buildRes.targets) pushTarget(t.value, t.built, t.isDirectoryTree);
-            if (buildRes.opaque) return `${p} uses dynamic or globbed option/target`;
+            if (buildRes.opaque) return unsure(writesUnknown(p));
           } else if (p === '7z' || p === '7za' || p === '7zz' || p === 'cpio') {
             const archRes = extractArchiveDirTreeWriteTargets(p, prog.args, prog.words, cwd, isDynamicOption);
-            if (archRes.dynamicError) return archRes.dynamicError;
+            if (archRes.dynamicError) return unsure(archRes.dynamicError);
             for (const t of archRes.targets) pushTarget(t.value, t.built, t.isDirTree);
           } else {
             const shortValueFlags = p === 'install' ? INSTALL_SHORT_VALUE_FLAGS : CP_MV_LN_SHORT_VALUE_FLAGS;
@@ -1423,7 +1441,7 @@ export function detectRunByItselfMutation(
               }
               prevCopyFlagCouldTakeValue = false;
               if (!afterDoubleDash && isDynamicOption(a, prog.words[i + 1], built)) {
-                return `${p} uses dynamic option "${a}"`;
+                return unsure(onlyWhenRun(a, p));
               }
               if (afterDoubleDash || !a.startsWith('-')) {
                 positionals.push({ value: a, built });

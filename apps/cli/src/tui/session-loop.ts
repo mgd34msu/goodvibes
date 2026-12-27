@@ -77,6 +77,7 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
+import { Closing } from '../closing.ts';
 import { withMentionedFiles } from '../mentioned-files.ts';
 import { promptsToPick, TypedHistory } from '../prompt-history.ts';
 import { SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
@@ -157,7 +158,7 @@ import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts'
 import { openProviderForm } from './provider-form.ts';
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
-import { copyEnded, copyToClipboard, formatCopyReceipt } from './selection-clipboard.ts';
+import { copyEnded, copyToClipboard, followCopy, formatCopyReceipt } from './selection-clipboard.ts';
 import { isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
@@ -221,11 +222,13 @@ import { sayBelowChat } from './below-chat.ts';
 import { openBoardScreen } from './board-screen.ts';
 import { openCalendarScreen } from './calendar-screen.ts';
 import { openHandoverScreen } from './chat-handover-screen.ts';
+import { openCheckInScreen } from './check-in-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
 import { lookForFiles } from './file-search.ts';
 import { openFleetScreen } from './fleet-screen.ts';
 import { openForgeScreen } from './forge-screen.ts';
 import { openHomeScreen } from './home-screen.ts';
+import { openJiraScreen } from './jira-screen.ts';
 import { openLinkedScreen } from './linked-screen.ts';
 import { openMachineScreen } from './machine-screen.ts';
 import { openMailScreen, refreshMails } from './mail-screen.ts';
@@ -827,7 +830,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         id: connection.id,
         displayName: connection.name,
         connection,
-        configured: connection.problem === undefined && connection.key !== 'missing',
+        configured: connection.problem === undefined && connection.key !== 'missing' && connection.hold?.why !== 'not-given',
         defaultModels: connection.models,
         modelCount: counts.get(connection.id.toLowerCase()) ?? 0,
       })),
@@ -1077,6 +1080,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'ssh',
     'cluster',
     'forges',
+    'jira',
     'board',
     'proposals',
     'triggers',
@@ -1091,6 +1095,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'mail',
     'calendar',
     'dates',
+    'check-ins',
     'home',
     'purchases',
     'import',
@@ -1287,10 +1292,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'mail') { openMailScreen(tui, actions); return; }
     if (kind === 'calendar') { openCalendarScreen(tui, actions); return; }
     if (kind === 'dates') { openDatesScreen(tui, actions); return; }
+    if (kind === 'check-ins') { openCheckInScreen(tui, actions); return; }
     if (kind === 'home') { openHomeScreen(tui, actions); return; }
     if (kind === 'ssh') { openSshScreen(tui, actions); return; }
     if (kind === 'cluster') { openMachineScreen(tui, actions); return; }
     if (kind === 'forges') { openForgeScreen(tui, actions); return; }
+    if (kind === 'jira') { openJiraScreen(tui, actions); return; }
     if (kind === 'board') { openBoardScreen(tui, actions); return; }
     if (kind === 'proposals') { openProposalScreen(tui, actions); return; }
     if (kind === 'triggers') { openTriggerScreen(tui, actions); return; }
@@ -1605,6 +1612,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           category: 'Workspace',
           label: DATES_ENTRY,
           description: 'Birthdays and other dates GoodVibes reminds you of, the gifts there were for them, and your plans.',
+          kind: 'action',
+          value: 'Open',
+        },
+        {
+          id: 'open:check-ins',
+          category: 'Workspace',
+          label: 'Check-ins',
+          description: 'A journal of your days: write down how you are, and read what you wrote before.',
           kind: 'action',
           value: 'Open',
         },
@@ -2564,12 +2579,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:blocks', label: 'Copy, Save or Bookmark', category: 'Screen', detail: 'Any reply or piece of code of this chat' },
       { id: '__modal:bookmarks', label: 'Bookmarks (/bookmarks)', category: 'Screen', detail: 'The replies and pieces of code you saved' },
       { id: '__modal:forges', label: 'Pull Requests and Issues', category: 'Screen', detail: 'At GitHub, GitLab, Forgejo, Bitbucket and Azure DevOps: read, review and open them' },
+      { id: '__modal:jira', label: 'Issues on Jira', category: 'Screen', detail: 'Your open issues, a search through all of them, and new ones of any type' },
       { id: '__modal:board', label: 'Board', category: 'Screen', detail: 'What is to be done, being done and finished: put work on it, move it, sort in new things' },
       { id: '__modal:proposals', label: 'Proposed Skills', category: 'Screen', detail: 'What GoodVibes would like to remember as a skill: read it, take it or turn it down' },
       { id: '__modal:triggers', label: 'Triggers', category: 'Screen', detail: 'What starts by itself when something happens: see and stop what runs, and what it did' },
       { id: '__modal:mail', label: 'Mail', category: 'Screen', detail: 'Read, answer and write mail, open or save the files that came with it, connect mailboxes' },
       { id: '__modal:calendar', label: 'Calendar', category: 'Screen', detail: 'Your events by days: add and change them, answer invitations, connect other calendars' },
       { id: '__modal:dates', label: DATES_ENTRY, category: 'Screen', detail: 'Birthdays and other dates GoodVibes reminds you of, the gifts for them, and your plans' },
+      { id: '__modal:check-ins', label: 'Check-ins', category: 'Screen', detail: 'A journal of your days: write down how you are, read what you wrote before' },
       { id: '__modal:home', label: 'Home Assistant', category: 'Screen', detail: 'The devices in your home by their rooms, with switches' },
       { id: '__modal:purchases', label: 'Purchases', category: 'Screen', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it' },
       { id: '__modal:mcp', label: 'MCP Servers (/mcp)', category: 'Screen', detail: 'Servers that bring tools along: add, change and remove them, and sign in' },
@@ -2629,6 +2646,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:outbox') { await openWorkspaceModal('outbox'); return; }
     if (picked.id === '__modal:speech') { await openWorkspaceModal('speech'); return; }
     if (picked.id === '__modal:forges') { await openWorkspaceModal('forges'); return; }
+    if (picked.id === '__modal:jira') { await openWorkspaceModal('jira'); return; }
     if (picked.id === '__modal:board') { await openWorkspaceModal('board'); return; }
     if (picked.id === '__modal:proposals') { await openWorkspaceModal('proposals'); return; }
     if (picked.id === '__modal:triggers') { await openWorkspaceModal('triggers'); return; }
@@ -2636,6 +2654,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:mail') { await openWorkspaceModal('mail'); return; }
     if (picked.id === '__modal:calendar') { await openWorkspaceModal('calendar'); return; }
     if (picked.id === '__modal:dates') { await openWorkspaceModal('dates'); return; }
+    if (picked.id === '__modal:check-ins') { await openWorkspaceModal('check-ins'); return; }
     if (picked.id === '__modal:home') { await openWorkspaceModal('home'); return; }
     if (picked.id === '__modal:purchases') { await openWorkspaceModal('purchases'); return; }
     if (picked.id === '__modal:usage') { await openWorkspaceModal('usage'); return; }
@@ -2908,6 +2927,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     if (step.kind === 'send') {
       const hostGen = tui.hostGen;
+      let hasFailed = false;
       tui.resolvingApprovalIds.add(card.id);
       void tui.client
         .call('approval.resolve', {
@@ -2916,16 +2936,21 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           ...(step.answers ? { answers: step.answers } : {}),
         })
         .then(() => {
+          tui.questionProgress.delete(card.id);
           if (tui.closed || tui.hostGen !== hostGen) return;
           setTransientStatus(step.approved ? 'Answer sent' : 'Question declined');
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
+          hasFailed = true;
           setTransientStatus(stripAllAnsi(whyNotDone("Your answer didn't arrive", err)));
         })
         .finally(() => {
           if (tui.hostGen !== hostGen) return;
           tui.resolvingApprovalIds.delete(card.id);
+          noteAsked(tui);
+          // The question is still there, and so is what was typed.
+          if (hasFailed && tui.composer.isEmpty() && openQuestionCard(tui)?.id === card.id) tui.composer.setEarlier(rawText);
           renderNow();
         });
     }
@@ -3062,14 +3087,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     copying?.abort();
     const own = new AbortController();
     copying = own;
-    void (async () => {
+    followCopy(own, (async () => {
       const text = await tui.selection.getSelectedText(frame.historyLines, own.signal);
       const outcome = text ? await copyToClipboard(text, { writeTerminal: tui.writeStdout, cwd: tui.cwd }) : undefined;
       if (own.signal.aborted) return;
       copying = undefined;
       if (outcome) setTransientStatus(formatCopyReceipt(outcome, text.length));
       else if (saysSo) setTransientStatus('There is no text in what you selected');
-    })().catch((err: unknown) => setTransientStatus(whyNotDone('Could not copy', err)));
+    })().catch((err: unknown) => setTransientStatus(whyNotDone('Could not copy', err))));
   };
 
   /** Said once the chat is there, also when it was asked for once more meanwhile. */
@@ -3571,7 +3596,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.onePress.stopWaiting();
     frameScheduler.dispose();
     clearTimeout(againTimer);
-    copying?.abort();
     cancelActiveOAuthIfAny();
     tui.paletteProbeListener = null;
     if (tui.escapeFlushTimer) { clearTimeout(tui.escapeFlushTimer); tui.escapeFlushTimer = null; }
@@ -3600,6 +3624,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       process.stdin.pause();
     }
     process.stdout.off('resize', onResize);
+    const closing = deps.closing ?? new Closing((text) => { process.stderr.write(text); });
+    closing.begin();
     process.off('SIGINT', onSigint);
     process.off('SIGTERM', onSigterm);
     process.off('SIGHUP', onSighup);
@@ -3611,12 +3637,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     typedHistory.finish();
     tui.lines.close();
     for (const { stop } of tui.typedCommands.values()) stop();
-    await tui.lines.settled();
+    await closing.waitFor(tui.lines.settled());
     // What still waits for a connection is in the input again the next time
     await stopSending(tui.client);
-    await answerSoon(tui.client, Promise.all(tui.notesOnTheWay));
-    // Without the app the program for the clipboard would only get a part of the text
-    await copyEnded();
+    await closing.waitFor(answerSoon(tui.client, Promise.all(tui.notesOnTheWay)));
+    await closing.waitFor(copyEnded());
     keepAllUnsent(tui, kept);
+    if (!deps.closing) closing.end();
   });
 }

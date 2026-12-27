@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { approvalChoices, isNotReached, isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { addCosts, ApprovalAnswerSchema, firstChars, NOTHING_SHOWN, pluginScreenAfter, PURCHASE_TOOL, saysNoKeyYet, saysNoProvider, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type PluginQuestion, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
+import { addCosts, ApprovalAnswerSchema, firstChars, NOTHING_SHOWN, pluginScreenAfter, PURCHASE_TOOL, saysKeyNotGiven, saysNoKeyYet, saysNoProvider, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type PluginQuestion, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { runningService } from './cli-daemon-bootstrap.ts';
 import {
@@ -497,6 +497,7 @@ export function classifyTurnFailureStopReason(errorMessage: string): HeadlessSto
   }
   if (
     saysNoKeyYet(errorMessage)
+    || saysKeyNotGiven(errorMessage)
     || saysNoProvider(errorMessage)
     || lower.includes(' refused the key')
     || lower.includes(' refused the sign-in')
@@ -804,12 +805,14 @@ export async function executeHeadlessRun(
       scope: 'once' | 'session' | 'workspace',
       reason?: string,
       answers?: readonly ApprovalAnswer[],
+      inAdvance = false,
     ): void => {
       pendingApprovalIds.delete(approvalId);
       void client.call('approval.resolve', {
         approvalId,
         approved,
         scope,
+        inAdvance,
         ...(reason ? { reason } : {}),
         ...(answers ? { answers } : {}),
       }).catch((err: unknown) => {
@@ -845,6 +848,7 @@ export async function executeHeadlessRun(
         approved: allow,
         // The first choice is once wherever once works.
         scope: approvalChoices(approval)[0] ?? 'once',
+        inAdvance: true,
         reason: unanswerable
           ? 'A question needs an answer'
           : allow
@@ -1231,7 +1235,7 @@ export async function executeHeadlessRun(
           }
           const wildcard = wildcardDecisions.shift();
           if (wildcard) {
-            resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason, wildcard.answers);
+            resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason, wildcard.answers, true);
             return;
           }
           if (env.event.approval.toolName === PURCHASE_TOOL) purchaseApprovalIds.add(approvalId);
@@ -1358,7 +1362,7 @@ export async function executeHeadlessRun(
         }
         const wildcard = wildcardDecisions.shift();
         if (wildcard) {
-          resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason, wildcard.answers);
+          resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason, wildcard.answers, true);
           return;
         }
         if (env.event.approval.toolName === PURCHASE_TOOL) purchaseApprovalIds.add(approvalId);

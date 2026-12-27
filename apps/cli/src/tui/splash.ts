@@ -3,7 +3,7 @@ import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { centerDisplay, getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, truncateDisplay } from './width.ts';
 
 /**
- * GoodVibes vaporwave splash banner lifted from v3 (`splash-lines.ts` + `conversation-rendering.ts`).
+ * GoodVibes vaporwave splash banner.
  *
  * The splash wordmark gradient (`#00ffff` -> `#d000ff`) is protected as part of the GoodVibes
  * brand mark: identical across themes and modes, never routed through theme tokens.

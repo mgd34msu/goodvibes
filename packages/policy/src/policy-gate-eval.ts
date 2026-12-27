@@ -7,6 +7,7 @@ import { homedir } from 'node:os';
 import { basename, relative } from 'node:path';
 import { notRunUnchecked, type ApprovalScope, type RiskClass } from '@goodvibes/contracts';
 import { hasSeveralNames, isPathAtOrInside, otherNamesIn } from '@goodvibes/sandbox';
+import { isTooBig, whyUnread } from './command-reasons.ts';
 import { describeModelUnavailableReason, modelDecidesAlone } from './gate-reading.ts';
 import { applyManagedPolicyToPermissionMode, type ManagedPolicy } from './managed-policy.ts';
 import {
@@ -15,7 +16,7 @@ import {
   reachesProductPastGate,
 } from './product-reach.ts';
 import { shellQuoteArgv } from './product-reach-paths.ts';
-import { isAboutTooManyValues, namesFor } from './shell-ast/brace-values.ts';
+import { namesFor } from './shell-ast/brace-values.ts';
 import { walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
 import { remembering, type Memory } from './shell-ast/remembered.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
@@ -184,7 +185,7 @@ function readForNeverRun(
           leftOut ??= reason;
         },
         onScriptTooLarge: (scriptPath) => {
-          astUnread ??= `script too large to inspect: ${scriptPath}`;
+          astUnread ??= isTooBig(scriptPath);
         },
         onTooDeep: (reason) => {
           astUnread ??= reason;
@@ -501,20 +502,21 @@ function checkOwnNeverRun(
     astUnread = inspectSedProgramsForShellExec(walkedByCwd, homeDir, workspaceRoot);
   }
   // An entry without a number in it applies to all of the names in a long list or to none.
-  const couldBeLeftOut = own.some(({ pattern }) => /\d/.test(pattern));
-  const tooMany = [couldBeLeftOut ? leftOut : undefined, astUnread].find((reason) => reason !== undefined && isAboutTooManyValues(reason));
-  if (tooMany !== undefined) return `${tooMany} against your never-run rules.`;
+  if (own.some(({ pattern }) => /\d/.test(pattern))) astUnread ??= leftOut;
   if (astUnread || cmdCandidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c))) {
-    return `Part of this command is only known when it runs${astUnread ? ` (${astUnread})` : ''}, so it can't be checked against your never-run rules.`;
+    return astUnread
+      ? `Part of this command can't be checked against your never-run rules. ${astUnread}`
+      : "Part of this command is only known when it runs, so it can't be checked against your never-run rules.";
   }
   return undefined;
 }
 
-/** The first of these asks the user about the purchase, and the other two only carry it out. */
+/** The first of these asks the user about the purchase, and the others only carry it out. */
 const PURCHASE_TOOLS: ReadonlySet<string> = new Set([
   'payments_window_open',
   'payments_window_fill_card',
   'payments_window_submit_order',
+  'payments_window_bank_check',
 ]);
 
 /** Medium and High without a decision model that answers. */
@@ -1073,7 +1075,7 @@ async function decideByRules(
   const hasSecondaryDifferingCommand =
     allRawCommands.length > 1 && new Set(allRawCommands.map((c) => c.trim())).size > 1;
 
-  // 1b. Run-by-itself auto-execution file write rail (`main@0793f5bee:gate/run-by-itself.ts`):
+  // 1b. Run-by-itself auto-execution file write rail:
   //     writing shell startup files, git/husky hooks, direnv configs, MCP/hook configs, `.pth` site hooks,
   //     cron/systemd/LaunchAgents units, or files on `$PATH` installs code that runs automatically outside the gate.
   //     Enforced as a hardBoundary rail in `just-vibes`, `jev-decides`, and `ask` (and `deny` in `plan`);
@@ -1083,7 +1085,7 @@ async function decideByRules(
     && !noticed
     && (effectiveRiskClass === 'write' || effectiveRiskClass === 'exec' || effectiveRiskClass === 'admin' || hasShellCommands)
   ) {
-    const runByItselfTarget = detectRunByItselfMutation(
+    const byItself = detectRunByItselfMutation(
       plainReq,
       effectiveRiskClass,
       plainCommands,
@@ -1092,20 +1094,19 @@ async function decideByRules(
       knownFolders,
       otherNames,
     );
-    if (runByItselfTarget) {
+    if (byItself) {
+      const [does, why] = typeof byItself === 'string'
+        ? [`it changes "${byItself}", which runs by itself later`, '']
+        : ['it may change something that runs by itself later', ` ${byItself.why}`];
       if (req.mode === 'plan') {
-        return {
-          action: 'deny',
-          reason: `Not in Plan mode: it changes "${runByItselfTarget}", which runs by itself later.`,
-          decidedBy: 'rule',
-        };
+        return { action: 'deny', reason: `Not in Plan mode: ${does}.${why}`, decidedBy: 'rule' };
       }
       const answer = held({
         action: 'ask',
-        reason: `It changes "${runByItselfTarget}", which runs by itself later without you being asked.`,
+        reason: `I${does.slice(1)} without you being asked.${why}`,
         decidedBy: 'rule',
         hardBoundary: true,
-      }, `it changes "${runByItselfTarget}", which runs by itself later`);
+      }, `${does}${why && `.${why}`}`);
       if (answer) return answer;
     }
   }
@@ -1121,11 +1122,11 @@ async function decideByRules(
           if (req.mode === 'plan') {
             return {
               action: 'deny',
-              reason: `Not in Plan mode: ${opaqueReason}.`,
+              reason: `Not in Plan mode. ${opaqueReason}`,
               decidedBy: 'rule',
             };
           }
-          const answer = held({ action: 'ask', reason: `It can't be told where this would act: ${opaqueReason}.`, decidedBy: 'rule', hardBoundary: true }, opaqueReason);
+          const answer = held({ action: 'ask', reason: opaqueReason, decidedBy: 'rule', hardBoundary: true }, opaqueReason);
           if (answer) return answer;
         }
       }
@@ -1205,17 +1206,8 @@ async function decideByRules(
           if (answer) return answer;
         }
         if (walked.tooDeep || walked.scriptTooLarge || walked.unreadReasons.length > 0) {
-          const detail = walked.tooDeep
-            ? 'it has too many commands inside each other'
-            : walked.scriptTooLarge
-              ? 'the script it runs is too big'
-              : walked.unreadReasons[0]!;
-          const answer = held({
-            action: 'ask',
-            reason: `Part of this command could not be read: ${detail}.`,
-            decidedBy: 'rule',
-            hardBoundary: true,
-          }, `part of the command could not be read (${detail})`);
+          const why = whyUnread(walked);
+          const answer = held({ action: 'ask', reason: why, decidedBy: 'rule', hardBoundary: true }, why);
           if (answer) return answer;
         }
       }

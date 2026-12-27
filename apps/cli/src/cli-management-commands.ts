@@ -97,7 +97,7 @@ export interface DoctorDbDiagnostics {
 const TAILSCALE_STATES: Readonly<Record<string, string>> = {
   NeedsLogin: 'not signed in',
   NeedsMachineAuth: 'waiting for approval in your tailnet',
-  Stopped: 'stopped (`tailscale up` starts it)',
+  Stopped: 'stopped (`tailscale up` starts it, on a Mac its app does too)',
   Starting: 'starting',
 };
 

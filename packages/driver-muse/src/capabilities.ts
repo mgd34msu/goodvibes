@@ -23,7 +23,7 @@ import { openMuse } from './stored-conversations.ts';
 
 /**
  * Meta Muse Code CLI version check, read-only MSP model discovery, usage normalization,
- * and 429 quota reset tracking lifted from `main@0793f5bee:harnesses/muse-capabilities.ts`.
+ * and 429 quota reset tracking.
  */
 
 export const MUSE_LATEST_DATE_MS = 8.64e15;

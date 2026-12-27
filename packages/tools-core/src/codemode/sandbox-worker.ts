@@ -11,12 +11,12 @@ import {
   type QuickJsReadOptions,
 } from '../quickjs-values.ts';
 import { stopsScriptClock } from '../script-clock.ts';
+import { textOfThrown } from '../script-texts.ts';
 import { nameForModels, ownToolName } from '../tool-names.ts';
 import { PrintedOutput } from './printed-output.ts';
 
 /**
- * Isolated QuickJS-WASM Worker for `codemode` execution,
- * lifted from `main@0793f5bee:platform/tools/codemode/sandbox-worker.ts`.
+ * Isolated QuickJS-WASM Worker for `codemode` execution.
  *
  * Runs user code in a fresh QuickJS linear memory with:
  * - `SharedArrayBuffer` Atomics interrupt (`0=RUNNING`, `1=ABORTED`, `2=TIMEOUT`) + wall-clock deadline;
@@ -100,19 +100,6 @@ const WHOLE_VALUE_LIMITS = { maxStringChars: 10 * 1024 * 1024, maxTotalChars: 20
 /** A text by itself is never longer than the memory the script may use. */
 const ANY_LENGTH = { maxStringChars: Infinity, maxTotalChars: Infinity };
 const MAX_MISSING_NOTES = 10;
-
-function formatDumpedError(dumped: unknown): string {
-  if (dumped && typeof dumped === 'object' && typeof (dumped as Record<string, unknown>)['message'] === 'string') {
-    return (dumped as Record<string, unknown>)['message'] as string;
-  }
-  if (typeof dumped === 'string') return dumped;
-  if (dumped === undefined) return 'undefined';
-  try {
-    return JSON.stringify(dumped) ?? String(dumped);
-  } catch {
-    return String(dumped);
-  }
-}
 
 interface SafeDumpQuickJSOptions extends Omit<QuickJsReadOptions, 'checkRunning'> {
   readonly checkStopped?: (() => boolean) | undefined;
@@ -286,6 +273,9 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
   let intrinsicPromiseThenHandle: QuickJSHandle | undefined;
 
   const dumpQjs = (handle: QuickJSHandle): unknown => safeDumpQuickJS(ctx, handle, { intrinsics, checkStopped });
+  const textOfError = (handle: QuickJSHandle): string => textOfThrown(ctx, handle, (part) => (
+    ctx.typeof(part) === 'string' ? safeDumpQuickJS(ctx, part, { ...ANY_LENGTH, intrinsics, checkStopped }) : dumpQjs(part)
+  ));
 
   /** A value to save or pass on, or what makes it impossible to take all of it. */
   const takeWhole = (handle: QuickJSHandle): { readonly value: unknown; readonly missing?: string | undefined } => {
@@ -479,7 +469,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       let msg = '';
       try {
         if (!stoppedBeforeDump) {
-          msg = formatDumpedError(safeDumpQuickJS(ctx, lockRes.error));
+          msg = textOfError(lockRes.error);
         }
       } finally {
         lockRes.error.dispose();
@@ -617,7 +607,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         let msg = '';
         try {
           if (!stoppedBeforeDump) {
-            msg = formatDumpedError(safeDumpQuickJS(ctx, detRes.error));
+            msg = textOfError(detRes.error);
           }
         } finally {
           detRes.error.dispose();
@@ -1026,7 +1016,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       let msg = '';
       try {
         if (!stoppedBeforeDump) {
-          msg = formatDumpedError(safeDumpQuickJS(ctx, proxyBootstrap.error));
+          msg = textOfError(proxyBootstrap.error);
         }
       } finally {
         proxyBootstrap.error.dispose();
@@ -1048,10 +1038,10 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
     if (evalRes.error) {
       hostCallbacksLocked = true;
       const stoppedBeforeDump = checkStopped() || timedOut || aborted;
-      let dumped: unknown;
+      let msg = '';
       try {
         if (!stoppedBeforeDump) {
-          dumped = dumpQjs(evalRes.error);
+          msg = textOfError(evalRes.error);
         }
       } finally {
         evalRes.error.dispose();
@@ -1059,7 +1049,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       if (stoppedBeforeDump || checkStopped() || timedOut || aborted) {
         return makeStoppedResult();
       }
-      return makeFailedResult(formatDumpedError(dumped));
+      return makeFailedResult(msg);
     }
 
     const resultHandle = evalRes.value;
@@ -1084,10 +1074,10 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
             if (job.error) {
               hostCallbacksLocked = true;
               const stoppedBeforeDump = checkStopped() || timedOut || aborted;
-              let dumped: unknown;
+              let msg = '';
               try {
                 if (!stoppedBeforeDump) {
-                  dumped = dumpQjs(job.error);
+                  msg = textOfError(job.error);
                 }
               } finally {
                 job.error.dispose();
@@ -1095,7 +1085,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
               if (stoppedBeforeDump || checkStopped() || timedOut || aborted) {
                 return makeStoppedResult();
               }
-              return makeFailedResult(formatDumpedError(dumped));
+              return makeFailedResult(msg);
             }
             if (job.value === 0) break;
             jobsInBatch += 1;
@@ -1153,10 +1143,10 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       if (promiseState.type === 'rejected') {
         hostCallbacksLocked = true;
         const stoppedBeforeDump = checkStopped() || timedOut || aborted;
-        let dumped: unknown;
+        let msg = '';
         try {
           if (!stoppedBeforeDump) {
-            dumped = dumpQjs(promiseState.error);
+            msg = textOfError(promiseState.error);
           }
         } finally {
           promiseState.error.dispose();
@@ -1164,7 +1154,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         if (stoppedBeforeDump || checkStopped() || timedOut || aborted) {
           return makeStoppedResult();
         }
-        return makeFailedResult(formatDumpedError(dumped));
+        return makeFailedResult(msg);
       }
       if (promiseState.type === 'fulfilled') {
         hostCallbacksLocked = true;
@@ -1200,7 +1190,8 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
   } finally {
     printed.send();
     disposed = true;
-    if (!wasmFault) {
+    // The sandbox has its memory to itself, which goes with it. When it ran out, QuickJS can't free what is in it one by one.
+    if (!wasmFault && !hostOom) {
       for (const def of [...pendingDeferreds]) {
         try { def.dispose(); } catch { /* ignore */ }
       }

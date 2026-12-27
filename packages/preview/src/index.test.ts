@@ -117,7 +117,8 @@ function mountPreviewModule(registry: PreviewRegistry): Map<string, PreviewRpcRu
       ...(sessionId ? { sessionId } : {}),
     }),
   };
-  const mod = createPreviewModule(registry);
+  const nothing = async (): Promise<never> => { throw new Error('Nothing is opened here'); };
+  const mod = createPreviewModule(registry, { open: nothing, openPlace: nothing, openHere: nothing });
   void mod.setup(ctx);
   return rpcs;
 }
@@ -131,7 +132,7 @@ describe('createPreviewModule RPC surface', () => {
       },
       {
         maxTargets: 2,
-        daemonServedPort: 4141,
+        isOwnPort: (port) => port === 4141,
         dnsLookupFn: async (hostname) => {
           if (hostname === 'localhost') return [{ address: '127.0.0.1' }];
           return [{ address: '127.0.0.1' }];

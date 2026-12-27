@@ -2,8 +2,7 @@ import { createHash } from 'node:crypto';
 import type { ClusterClock, ClusterTimerHandle } from './clock.ts';
 
 /**
- * Per-Surface Spread Election, Opaque Surface IDs & Singleton Cluster Roles lifted from
- * v3 `platform/cluster/{surface-id,ranking,election,election-node,roles}.ts`.
+ * Per-Surface Spread Election, Opaque Surface IDs & Singleton Cluster Roles.
  *
  * INVARIANTS:
  * - Raw discriminators (Telegram bot tokens/IDs, ntfy topics, inbox accounts) NEVER cross the wire:
@@ -249,7 +248,7 @@ interface HoldingEntry {
 }
 
 /**
- * Per-surface holdings & candidate ledger lifted from v3 `platform/cluster/holdings.ts`.
+ * Per-surface holdings & candidate ledger.
  * Tracks active holders and capable candidates with independent monotonic TTLs.
  */
 export class ClusterHoldingsLedger {
@@ -583,7 +582,7 @@ export class ElectionNode {
   }
 
   /**
-   * Node-wide voluntary rebalance yield slot (lifted from v3 `ClusterElection.tryReserveYield`):
+   * Node-wide voluntary rebalance yield slot:
    * permits at most ONE rebalance yield per `yieldCooldownMs` across all surfaces so an
    * overloaded node converges step-by-step instead of simultaneously dropping multiple roles.
    */

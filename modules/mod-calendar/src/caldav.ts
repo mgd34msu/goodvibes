@@ -20,7 +20,7 @@ import { createIcsTimeReader } from './ics-times.ts';
 import { asSyncError, CalendarSyncError, MAX_ADDRESS_CHARS, movedAway, refusedChange, refusedSync, whyRequestFailed } from './sync-errors.ts';
 
 /**
- * Full CalDAV gateway (RFC 4791 / WebDAV RFC 4918) lifted from v3 `platform/calendar/caldav.ts`:
+ * Full CalDAV gateway (RFC 4791 / WebDAV RFC 4918):
  * - `REPORT calendar-query` time-range sync handing over ICS text + ETags + hrefs as they arrive, and `calendar-multiget` for what did not
  * - `PUT` upsert with optional `If-Match` ETag optimistic concurrency
  * - `DELETE` with optional `If-Match`

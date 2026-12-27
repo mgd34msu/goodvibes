@@ -181,7 +181,7 @@ const RESERVED_CORE_EXACT_PATHS = new Set<string>([
   '/api/local-session', '/api/browser-session', '/api/ws-ticket', '/api/logout',
   '/api/pair', '/api/auth', '/api/share', '/api/handoff', '/api/backup',
   '/api/plugins/channels', '/api/plugins/panel-html',
-  '/api/preview', '/api/preview/http', '/api/preview/tunnel', '/api/webhooks/github',
+  '/api/preview', '/api/preview/tunnel', '/api/preview/pipes', '/api/webhooks/github',
   '/mcp', '/mcp/sse', '/mcp/messages', '/mcp/up',
   '/api/mcp', '/api/mcp/sse', '/api/mcp/messages', '/api/mcp/apps',
   '/v1', '/a2a', '/.well-known', '/.well-known/agent.json',
@@ -202,7 +202,7 @@ const RESERVED_CORE_PROBE_PATHS = [
   '/api/share', '/api/share/redeem', '/api/handoff', '/api/handoff/upload',
   '/api/backup', '/api/backup/export', '/api/backup/import',
   '/api/plugins/channels', '/api/plugins/channels/hook', '/api/plugins/panel-html', '/api/plugins/panel-html/view',
-  '/api/preview', '/api/preview/http', '/api/preview/tunnel', '/api/webhooks/github',
+  '/api/preview', '/api/preview/tunnel', '/api/preview/pipes', '/api/webhooks/github',
   '/mcp', '/mcp/sse', '/mcp/messages', '/mcp/up', '/mcp/up/server',
   '/api/mcp', '/api/mcp/sse', '/api/mcp/messages', '/api/mcp/apps', '/api/mcp/apps/res',
   '/v1', '/v1/chat/completions', '/v1/runs', '/v1/runs/run_1',
@@ -892,10 +892,10 @@ export class ModuleRegistry {
 
   /** What became of a call that a client gave an id. Waits for its end up to `waitMs`. */
   followCall(principalScope: string, callId: string, method: string, waitMs: number): Promise<CallFate> {
-    return this.calls.follow(principalScope, callId, this.rpcMethods.get(method)?.riskClass, waitMs);
+    return this.calls.follow(principalScope, callId, this.rpcMethods.get(method), waitMs);
   }
 
-  /** Stops a call that a client gave an id. False when there is no such call, or its method can't be stopped. */
+  /** Stops a call that a client gave an id, also one that isn't here yet. False when its method can't be stopped, or it has ended. */
   stopCall(principalScope: string, callId: string): boolean {
     return this.calls.stop(principalScope, callId);
   }
@@ -930,7 +930,7 @@ export class ModuleRegistry {
     const scopedIdemKey = idempotencyKey && isDoneOncePerKey(reg.method)
       ? `${principalScope}:${createHash('sha256').update(JSON.stringify(parsed.data ?? null)).digest('hex').slice(0, 16)}:${idempotencyKey}`
       : undefined;
-    return this.calls.run(principalScope, callId, reg.riskClass, (call) => this.handle(reg, parsed.data, call, scopedIdemKey));
+    return this.calls.run(principalScope, callId, reg, (call) => this.handle(reg, parsed.data, call, scopedIdemKey));
   }
 
   private async handle(reg: RpcMethodRegistration, params: unknown, call: RpcCall, scopedIdemKey: string | undefined): Promise<RpcOutcome> {

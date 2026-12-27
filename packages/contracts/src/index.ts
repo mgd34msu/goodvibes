@@ -42,6 +42,7 @@ import { ReplyDivisionSchema, SessionNoteSchema, WorkflowRunViewSchema } from '.
 
 export * from './branch-names.ts';
 export * from './changing-lists.ts';
+export * from './chat-state.ts';
 export * from './code-fence.ts';
 export * from './command-line.ts';
 export * from './connections.ts';
@@ -374,7 +375,11 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   /** A messaging channel changed, or has begun or stopped to listen. A screen that shows the channels loads them again. Not stored. */
   z.object({ type: z.literal('channels.updated') }),
   /** A purchase was opened, or something about one changed. A screen that shows the purchases loads them again. Not stored. */
-  z.object({ type: z.literal('purchases.updated') }),
+  z.object({
+    type: z.literal('purchases.updated'),
+    /** The user's bank has begun to check one, and they are told. */
+    bankAsks: z.object({ windowId: z.string(), sessionId: z.string(), text: z.string() }).optional(),
+  }),
   /** Mails came in, were changed or went. A screen that lists them reads its list again. Not stored. */
   z.object({ type: z.literal('mail.updated') }),
   /** Events, connected calendars or feeds changed. A screen that shows the calendar reads it again. Not stored. */
@@ -760,6 +765,8 @@ export interface RpcCall {
   readonly signal: AbortSignal;
   /** From here on what was asked for is done, and stopping comes too late. */
   readonly goesThrough: () => void;
+  /** The client gave the call an id: it can stop it, and get its answer after the connection broke. */
+  readonly hasId: boolean;
 }
 
 export interface RpcMethodRegistration<TInput = unknown, TOutput = unknown> {
@@ -770,6 +777,8 @@ export interface RpcMethodRegistration<TInput = unknown, TOutput = unknown> {
   readonly description: string;
   readonly inputSchema: z.ZodType<TInput>;
   readonly handler: (input: TInput, call?: RpcCall) => Promise<TOutput> | TOutput;
+  /** The client may be off or asleep when the work ends, and gets the answer when it is back. */
+  readonly isAwaitedForDays?: boolean | undefined;
 }
 
 export interface ModuleManifest {
@@ -823,6 +832,8 @@ export interface ModuleToolRegistration {
       readonly workspaceRoot: string;
       readonly sessionId: string;
       readonly signal?: AbortSignal | undefined;
+      /** The user approved exactly this call. It is missing when the autonomy level or a wider rule let it run. */
+      readonly confirmedByUser?: true | undefined;
       /** Shows at the call, in one line, how far the tool is, and since when, where the time matters. */
       readonly onProgress?: ((said: string, since?: number) => void) | undefined;
       /**

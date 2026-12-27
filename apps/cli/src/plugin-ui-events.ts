@@ -18,7 +18,7 @@ import {
   formatRenderedPluginPanel,
   type RenderedPluginPanelData,
 } from './plugin-command.ts';
-import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
+import { plainLines, sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { typedAfter } from './typed-words.ts';
 import { GOES_TO_CHAT, isYes, isYesNo } from './yes-no.ts';
 
@@ -97,19 +97,28 @@ export const QUESTION_HINT = 'Type a number or an answer, or n to decline.';
 /** The same for a secret, where the terminal shows what is typed into the line. */
 export const HIDDEN_QUESTION_HINT = 'Press Enter on an empty line to type the answer, hidden, or n to decline.';
 
-/** The answers given so far to a card's questions, which are asked one after the other. */
+/** The answers given so far to a card's questions, which are asked one after the other. They stay until all of them have arrived. */
 export type QuestionProgress = Map<string, ApprovalAnswer[]>;
 
+/** A text with the lines it was written in. Of several empty ones, one is left, and none at the beginning. */
+const asWritten = (text: string): string[] =>
+  plainLines(text).filter((line, i, lines) => line.trim() !== '' || (i > 0 && lines[i - 1]!.trim() !== ''));
+
+/** A text in one line, for a card with room for a few lines only. */
+export const inOneLine = (text: string): string[] => [sanitizeDisplayText(text)];
+
 /** One question of a card with its numbered options, and before the first one what the program says to all of them. */
-export function formatQuestionLines(card: Pick<ApprovalRecord, 'summary' | 'questions'>, index: number): string[] {
+export function formatQuestionLines(card: Pick<ApprovalRecord, 'summary' | 'questions'>, index: number, linesOf = asWritten): string[] {
   const { questions = [] } = card;
   const question = questions[index];
   if (!question) return [];
   const before = index === 0 ? beforeQuestions(card) : undefined;
   const position = questions.length > 1 ? `Question ${index + 1} of ${questions.length}: ` : '';
+  const [first = '', ...rest] = linesOf(question.question);
   return [
-    ...(before ? [sanitizeDisplayText(before)] : []),
-    `${position}${question.header ? `${sanitizeDisplayText(question.header)} - ` : ''}${sanitizeDisplayText(question.question)}`,
+    ...(before ? linesOf(before) : []),
+    `${position}${question.header ? `${sanitizeDisplayText(question.header)} - ` : ''}${first}`,
+    ...rest,
     ...question.options.map((option, i) => {
       const about = option.description && option.description !== option.label ? ` - ${sanitizeDisplayText(option.description)}` : '';
       return `  ${i + 1}. ${sanitizeDisplayText(option.label)}${about}`;
@@ -165,23 +174,14 @@ export function takeQuestionLine(
   const questions = card.questions ?? [];
   const given = progress.get(card.id) ?? [];
   const question = questions[given.length];
-  if (!question) {
-    progress.delete(card.id);
-    return { kind: 'send', approved: false };
-  }
+  if (!question) return { kind: 'send', approved: false };
   const parsed = isExact && rawLine ? { answer: { options: [], text: rawLine } } : parseQuestionAnswer(question, rawLine);
   if ('invalidReason' in parsed) return { kind: 'invalid', reason: parsed.invalidReason };
-  if ('declined' in parsed) {
-    progress.delete(card.id);
-    return { kind: 'send', approved: false };
-  }
+  if ('declined' in parsed) return { kind: 'send', approved: false };
   const answers = [...given, parsed.answer];
-  if (answers.length < questions.length) {
-    progress.set(card.id, answers);
-    return { kind: 'next' };
-  }
-  progress.delete(card.id);
-  return { kind: 'send', approved: true, answers };
+  if (answers.length === questions.length) return { kind: 'send', approved: true, answers };
+  progress.set(card.id, answers);
+  return { kind: 'next' };
 }
 
 /** Shared slash-command handler for `/panels` (opens TUI Panels modal when argumentless). */

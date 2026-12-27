@@ -14,15 +14,17 @@ import { tokensOfOutput } from './kept-output.ts';
 import type { ThinkingBlockRecord } from './wire-shared.ts';
 import {
   COMPACTION_HANDOFF_HEADER,
+  fillerBefore,
   isSummary,
   lengthForEach,
+  messageCount,
   shortened,
   userMessagesLimit,
   userMessagesSection,
   withoutUserMessages,
 } from './user-messages.ts';
 
-export { COMPACTION_HANDOFF_HEADER } from './user-messages.ts';
+export { COMPACTION_HANDOFF_HEADER, fillerBefore, messageCount } from './user-messages.ts';
 
 function isCompactionAbortError(err: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) return true;
@@ -39,7 +41,7 @@ function throwIfCompactionAborted(signal?: AbortSignal): void {
 /**
  * Full multi-strategy CompactionManager state machine, boundary commits with lineage,
  * atomic pre-compaction snapshots, LLM distiller compaction, oversized turn splitting,
- * quality scoring, and System One compaction batteries lifted from `main`.
+ * quality scoring, and what the decision model is asked about it.
  */
 
 export interface CompactableMessage {
@@ -56,6 +58,8 @@ export interface CompactableMessage {
   toolCalls?: Array<{ id: string; name: string; arguments: string }> | undefined;
   images?: readonly unknown[] | undefined;
   attachments?: readonly unknown[] | undefined;
+  /** It only keeps two messages of the user apart. */
+  isFiller?: boolean | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -872,16 +876,7 @@ export function trimKeptTailToBudget(
   maxTotalTokens: number,
 ): CompactableMessage[] {
   const units = groupAtomicUnits(tail);
-  const build = (remainingUnits: readonly CompactableMessage[][]): CompactableMessage[] => {
-    const flatTail = remainingUnits.flat();
-    const lastSummaryRole = summaryMessages[summaryMessages.length - 1]?.role;
-    const needsBridge = lastSummaryRole === 'user' && flatTail[0]?.role === 'user';
-    return [
-      ...summaryMessages,
-      ...(needsBridge ? [{ role: 'assistant' as const, content: 'Compacted context received. Resuming from current state.' }] : []),
-      ...flatTail,
-    ];
-  };
+  const build = (remainingUnits: readonly CompactableMessage[][]): CompactableMessage[] => assembleSummaryAndTail(summaryMessages, remainingUnits.flat());
   let kept = [...units];
   while (kept.length > 0 && estimateConversationTokens(build(kept)) > maxTotalTokens) {
     kept.shift();
@@ -949,15 +944,8 @@ export function compactSmallWindow(
     `${COMPACTION_HANDOFF_HEADER}\nDropped ${droppedCount} older message(s) to fit the model's small context window.`,
     ...(written ? [written] : []),
   ].join('\n\n');
-  const needsBridge = cleanTail[0]?.role === 'user';
-  const result: CompactableMessage[] = [
-    ...system,
-    { role: 'user', content: notice },
-    ...(needsBridge ? [{ role: 'assistant' as const, content: 'Understood. Continuing from the recent context.' }] : []),
-    ...cleanTail,
-  ];
   return {
-    messages: result,
+    messages: [...system, ...assembleSummaryAndTail([{ role: 'user', content: notice }], cleanTail)],
     sectionsIncluded: ['small-window-drop'],
     summary: notice,
   };
@@ -1440,13 +1428,7 @@ function assembleSummaryAndTail(
   summaryMsgs: readonly CompactableMessage[],
   tail: readonly CompactableMessage[],
 ): CompactableMessage[] {
-  const lastSummaryRole = summaryMsgs[summaryMsgs.length - 1]?.role;
-  const needsBridge = lastSummaryRole === 'user' && tail[0]?.role === 'user';
-  return [
-    ...summaryMsgs,
-    ...(needsBridge ? [{ role: 'assistant' as const, content: 'Compacted context received. Resuming from current state.' }] : []),
-    ...tail,
-  ];
+  return [...summaryMsgs, ...(summaryMsgs.at(-1)?.role === 'user' ? fillerBefore(tail[0]) : []), ...tail];
 }
 
 /**
@@ -2057,7 +2039,7 @@ export function describeSummary(
   return {
     ...about,
     snapshotId: generateCompactionSnapshotId(about.timestamp),
-    messagesBefore: before.length,
+    messagesBefore: messageCount(before),
     lineage: { originalTask: first ? firstChars(sentParts(first.content).text, 200) : null, entries },
   };
 }
@@ -2519,7 +2501,7 @@ export class CompactionManager {
           timestamp: Date.now(),
           trigger: input.trigger === 'manual' ? 'manual' : 'auto',
           strategy: input.strategy,
-          messagesAfter: compactedMsgs.length,
+          messagesAfter: messageCount(compactedMsgs),
           tokensBeforeEstimate: tokensBefore,
           tokensAfterEstimate: tokensAfter,
         }, input.messages, this._lastCommit?.lineage);

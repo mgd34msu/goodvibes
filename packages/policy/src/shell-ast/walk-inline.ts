@@ -1,5 +1,15 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import {
+  cantTell,
+  hasNothing,
+  onlyWhenRun,
+  runsFromElsewhere,
+  runsUncheckedCode,
+  scriptOnlyWhenRun,
+  usesMore,
+  valueOnlyWhenRun,
+} from '../command-reasons.ts';
 import { hereText } from './stdin-text.ts';
 import { stripRedirectFdPrefix, type ShellWord } from './tokenizer.ts';
 import {
@@ -268,7 +278,7 @@ export function handleInlineInterpreter(
 
     const inspectPreloadWord = (flagLabel: string, valWord: ShellWord): void => {
       if (valWord.built) {
-        noteUnread(`${prog} ${flagLabel} loads dynamic module/code "${valWord.value}"`);
+        noteUnread(onlyWhenRun(valWord.value, `${prog} ${flagLabel}`));
       }
       const val = valWord.value.trim();
       if (!val) return;
@@ -351,7 +361,7 @@ export function handleInlineInterpreter(
 
     const inspectPhpDefineWord = (valWord: ShellWord): void => {
       if (valWord.built) {
-        noteUnread(`php -d uses dynamic ini directive "${valWord.value}"`);
+        noteUnread(onlyWhenRun(valWord.value, 'php -d'));
       }
       const eq = valWord.value.indexOf('=');
       if (eq <= 0) return;
@@ -374,7 +384,7 @@ export function handleInlineInterpreter(
           );
         }
       } else if (key === 'extension' || key === 'zend_extension') {
-        noteUnread(`php -d ${key} loads external extension "${unquoted}"`);
+        noteUnread(runsUncheckedCode(`${key}=${unquoted}`, 'php'));
       }
     };
 
@@ -398,7 +408,7 @@ export function handleInlineInterpreter(
         if (lastWasUnlistedLongFlag && ci + 1 < rest.length) {
           extraScriptCandidateIdx = ci + 1;
           if (lastUnlistedLongFlagName && !lastUnlistedLongFlagName.startsWith('--no-')) {
-            noteUnread(`${prog} uses unrecognized option "${lastUnlistedLongFlagName}" before operand`);
+            noteUnread(cantTell(lastUnlistedLongFlagName, prog));
           }
         }
         firstPositionalIdx = ci;
@@ -442,12 +452,12 @@ export function handleInlineInterpreter(
           sawInlineCode = true;
           const cmdParts: string[] = [];
           if (sepIdx > 0) {
-            if (w.built) noteUnread(`${prog} ${w.value.slice(0, sepIdx)} executes dynamic code`);
+            if (w.built) noteUnread(valueOnlyWhenRun(w.value.slice(0, sepIdx), prog));
             cmdParts.push(w.value.slice(sepIdx + 1));
           }
           for (let pj = ci + 1; pj < rest.length; pj += 1) {
             const pw = rest[pj]!;
-            if (pw.built) noteUnread(`${prog} ${w.value} executes dynamic code`);
+            if (pw.built) noteUnread(valueOnlyWhenRun(w.value, prog));
             cmdParts.push(pw.value);
           }
           const joined = cmdParts.join(' ').trim();
@@ -462,11 +472,11 @@ export function handleInlineInterpreter(
           sawInlineCode = true;
           let encVal = '';
           if (sepIdx > 0) {
-            if (w.built) noteUnread(`${prog} ${w.value.slice(0, sepIdx)} executes dynamic code`);
+            if (w.built) noteUnread(valueOnlyWhenRun(w.value.slice(0, sepIdx), prog));
             encVal = w.value.slice(sepIdx + 1);
           } else if (ci + 1 < rest.length) {
             const codeWord = rest[ci + 1]!;
-            if (codeWord.built) noteUnread(`${prog} ${w.value} executes dynamic code`);
+            if (codeWord.built) noteUnread(valueOnlyWhenRun(w.value, prog));
             encVal = codeWord.value;
             ci += 1;
           }
@@ -582,7 +592,7 @@ export function handleInlineInterpreter(
           sawInlineCode = true;
           if (ci + 1 < rest.length) {
             const codeWord = rest[ci + 1]!;
-            if (codeWord.built) noteUnread(`erl ${w.value} executes dynamic code`);
+            if (codeWord.built) noteUnread(valueOnlyWhenRun(w.value, 'erl'));
             if (codeWord.value.trim()) visitor?.onCode?.({ language: 'erlang', code: codeWord.value });
             ci += 1;
           }
@@ -594,7 +604,7 @@ export function handleInlineInterpreter(
           while (ci + 1 < rest.length) {
             const nextW = rest[ci + 1]!;
             if (!nextW.built && nextW.value.startsWith('-')) break;
-            if (nextW.built) noteUnread(`erl ${w.value} executes dynamic code`);
+            if (nextW.built) noteUnread(valueOnlyWhenRun(w.value, 'erl'));
             parts.push(nextW.value);
             ci += 1;
           }
@@ -639,20 +649,20 @@ export function handleInlineInterpreter(
             // `elixir --rpc-eval <node> <code>` or `--rpc-eval=<node> <code>`: <code> is the 2nd arg after `--rpc-eval`!
             const codeWord = eq > 0 ? rest[ci + 1] : rest[ci + 2];
             if (codeWord) {
-              if (codeWord.built) noteUnread(`elixir ${flagName} executes dynamic code`);
+              if (codeWord.built) noteUnread(valueOnlyWhenRun(flagName, 'elixir'));
               if (codeWord.value.trim()) visitor?.onCode?.({ language: inlineCodeSpec.lang, code: codeWord.value });
               ci += eq > 0 ? 1 : 2;
             } else {
-              noteUnread(`elixir ${flagName} missing code argument`);
+              noteUnread(hasNothing(flagName, 'elixir'));
               if (eq < 0 && ci + 1 < rest.length) ci += 1;
             }
           } else if (eq > 0) {
             const code = w.value.slice(eq + 1);
-            if (w.built) noteUnread(`${prog} ${flagName} executes dynamic code`);
+            if (w.built) noteUnread(valueOnlyWhenRun(flagName, prog));
             if (code.trim()) visitor?.onCode?.({ language: inlineCodeSpec.lang, code });
           } else if (ci + 1 < rest.length) {
             const codeWord = rest[ci + 1]!;
-            if (codeWord.built) noteUnread(`${prog} ${flagName} executes dynamic code`);
+            if (codeWord.built) noteUnread(valueOnlyWhenRun(flagName, prog));
             if (codeWord.value.trim()) visitor?.onCode?.({ language: inlineCodeSpec.lang, code: codeWord.value });
             ci += 1;
           }
@@ -682,7 +692,7 @@ export function handleInlineInterpreter(
           if (flagName === '--define') {
             if (valWord) inspectPhpDefineWord(valWord);
           } else {
-            noteUnread(`php ${flagName} loads external config or native extension "${valWord?.value ?? ''}"`);
+            noteUnread(usesMore(`${flagName} ${valWord?.value ?? ''}`.trimEnd(), 'php'));
           }
         } else if (isPhpProg && (flagName === '--file' || flagName === '--process-file')) {
           if (flagName === '--process-file') sawInlineCode = true;
@@ -699,7 +709,7 @@ export function handleInlineInterpreter(
             ci += 1;
           }
         } else if (prog === 'bun' && (flagName === '--config' || flagName === '--shell')) {
-          noteUnread(`bun ${flagName} loads external config or shell override`);
+          noteUnread(usesMore(flagName, 'bun'));
           if (eq < 0 && ci + 1 < rest.length) ci += 1;
         } else if ((isNodeProg || isPhpProg) && flagName === '--interactive') {
           sawInteractiveFlag = true;
@@ -718,7 +728,7 @@ export function handleInlineInterpreter(
         for (let k = 1; k < w.value.length; k += 1) {
           const ch = w.value[k]!;
           if (prog === 'bun' && ch === 'c') {
-            noteUnread(`bun -c loads external config file`);
+            noteUnread(usesMore('-c', 'bun'));
             if (k + 1 === w.value.length && ci + 1 < rest.length) ci += 1;
             break;
           }
@@ -733,11 +743,11 @@ export function handleInlineInterpreter(
             sawInlineCode = true;
             const attached = w.value.slice(k + 1);
             if (attached.length > 0) {
-              if (w.built) noteUnread(`${prog} -${ch} executes dynamic code`);
+              if (w.built) noteUnread(valueOnlyWhenRun(`-${ch}`, prog));
               if (attached.trim()) visitor?.onCode?.({ language: inlineCodeSpec.lang, code: attached });
             } else if (ci + 1 < rest.length) {
               const codeWord = rest[ci + 1]!;
-              if (codeWord.built) noteUnread(`${prog} -${ch} executes dynamic code`);
+              if (codeWord.built) noteUnread(valueOnlyWhenRun(`-${ch}`, prog));
               if (codeWord.value.trim()) visitor?.onCode?.({ language: inlineCodeSpec.lang, code: codeWord.value });
               ci += 1;
             }
@@ -752,7 +762,7 @@ export function handleInlineInterpreter(
             if (attached.length === 0 && modWord) ci += 1;
             if (modWord) {
               if (modWord.built) {
-                noteUnread(`${prog} -m executes dynamic module "${modWord.value}"`);
+                noteUnread(onlyWhenRun(modWord.value, `${prog} -m`));
               } else if (/^[A-Za-z_][A-Za-z0-9_.]*$/.test(modWord.value) && !interpState.cwdOpaque) {
                 const modRel = modWord.value.replace(/\./g, '/');
                 const pyFile = resolve(interpState.cwd, `${modRel}.py`);
@@ -802,7 +812,7 @@ export function handleInlineInterpreter(
             if (ch === 'd') {
               if (valWord) inspectPhpDefineWord(valWord);
             } else {
-              noteUnread(`php -${ch} loads external config or native extension "${valWord?.value ?? ''}"`);
+              noteUnread(usesMore(`-${ch} ${valWord?.value ?? ''}`.trimEnd(), 'php'));
             }
             break;
           }
@@ -913,7 +923,7 @@ export function handleInlineInterpreter(
       const givenCode = hereText(redirects) ?? state.stdinText;
       if (givenCode) visitor?.onStdinCode?.({ language: inlineCodeSpec.lang, code: givenCode });
       if (isPipedOrInheritedStdin) {
-        noteUnread(`${label} reads code from standard input`);
+        noteUnread(runsFromElsewhere(label));
         return;
       }
       if (inputRedirects.length > 0) {
@@ -922,7 +932,7 @@ export function handleInlineInterpreter(
           if (op === '<' || op === '<>') {
             ctx.isAboutScripts = true;
             if (!readScripts) {
-              noteUnread(`${label} reads code from redirected file "${redir.target.value}"`);
+              noteUnread(runsFromElsewhere(label, redir.target.value));
             } else {
               inspectScriptFile(redir.target, interpState, depth, false, false, false, inlineCodeSpec.lang);
             }
@@ -930,14 +940,14 @@ export function handleInlineInterpreter(
             if (redir.target.value.trim()) {
               visitor?.onCode?.({ language: inlineCodeSpec.lang, code: redir.target.value });
             }
-            noteUnread(`${label} reads code from here-string (${redir.operator})`);
+            noteUnread(runsFromElsewhere(label, redir.operator));
           } else {
-            noteUnread(`${label} reads code from here-document/fd redirect (${redir.operator})`);
+            noteUnread(runsFromElsewhere(label, redir.operator));
           }
         }
         return;
       }
-      noteUnread(`${label} reads code from standard input`);
+      noteUnread(runsFromElsewhere(label));
     };
 
     if (sawPwshStdinCommand) {
@@ -957,7 +967,7 @@ export function handleInlineInterpreter(
             return;
           }
           if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target.value)) {
-            noteUnread(`${label} executes remote or package specifier "${target.value}"`);
+            noteUnread(runsUncheckedCode(target.value, label));
             return;
           }
           inspectScriptFile(target, interpState, depth, false, interpPiped, false, 'javascript');
@@ -988,7 +998,7 @@ export function handleInlineInterpreter(
             || dw.value.startsWith('--import-map=')
           ) {
             const flagLabel = dw.value.includes('=') ? dw.value.slice(0, dw.value.indexOf('=')) : dw.value;
-            noteUnread(`deno ${flagLabel} loads external config or import map`);
+            noteUnread(usesMore(flagLabel, 'deno'));
             return !dw.value.includes('=') && di + 1 < rest.length ? di + 1 : di;
           }
           return null;
@@ -1014,7 +1024,7 @@ export function handleInlineInterpreter(
             if (dw.value === '--') {
               if (di + 1 < rest.length) {
                 const codeWord = rest[di + 1]!;
-                if (codeWord.built) noteUnread('deno eval executes dynamic code');
+                if (codeWord.built) noteUnread(scriptOnlyWhenRun('deno eval'));
                 if (codeWord.value.trim()) visitor?.onCode?.({ language: 'javascript', code: codeWord.value });
               }
               break;
@@ -1038,18 +1048,18 @@ export function handleInlineInterpreter(
                 if (inlineCodeSpec.otherValueLongs.has(dw.value)) {
                   if (di + 1 < rest.length) di += 1;
                 } else if (!isDenoKnownBoolFlag(dw.value)) {
-                  noteUnread(`deno eval uses unrecognized option "${dw.value}"`);
+                  noteUnread(cantTell(dw.value, 'deno eval'));
                   denoPrevUnknownBareFlag = true;
                 }
               }
               continue;
             }
-            if (dw.built) noteUnread('deno eval executes dynamic code');
+            if (dw.built) noteUnread(scriptOnlyWhenRun('deno eval'));
             if (dw.value.trim()) visitor?.onCode?.({ language: 'javascript', code: dw.value });
             if (denoPrevUnknownBareFlag && di + 1 < rest.length) {
               const nextCodeWord = rest[di + 1]!;
               if (!nextCodeWord.value.startsWith('-')) {
-                if (nextCodeWord.built) noteUnread('deno eval executes dynamic code');
+                if (nextCodeWord.built) noteUnread(scriptOnlyWhenRun('deno eval'));
                 if (nextCodeWord.value.trim()) visitor?.onCode?.({ language: 'javascript', code: nextCodeWord.value });
               }
             }
@@ -1105,7 +1115,7 @@ export function handleInlineInterpreter(
                 if (inlineCodeSpec.otherValueLongs.has(dw.value)) {
                   if (di + 1 < rest.length) di += 1;
                 } else if (!isDenoKnownBoolFlag(dw.value)) {
-                  noteUnread(`deno run uses unrecognized option "${dw.value}"`);
+                  noteUnread(cantTell(dw.value, 'deno run'));
                   denoPrevUnknownBareFlag = true;
                 }
               }
@@ -1186,7 +1196,7 @@ export function handleInlineInterpreter(
               const eq = bw.value.indexOf('=');
               const flagName = eq > 0 ? bw.value.slice(0, eq) : bw.value;
               if (flagName === '--config' || flagName === '--shell') {
-                noteUnread(`bun ${firstPos.value} ${flagName} loads external config or shell override`);
+                noteUnread(usesMore(flagName, `bun ${firstPos.value}`));
                 if (eq < 0 && bi + 1 < rest.length) bi += 1;
                 continue;
               }
@@ -1209,11 +1219,11 @@ export function handleInlineInterpreter(
                 sawInlineCode = true;
                 if (eq > 0) {
                   const code = bw.value.slice(eq + 1);
-                  if (bw.built) noteUnread(`bun ${firstPos.value} ${flagName} executes dynamic code`);
+                  if (bw.built) noteUnread(valueOnlyWhenRun(flagName, `bun ${firstPos.value}`));
                   if (code.trim()) visitor?.onCode?.({ language: 'javascript', code });
                 } else if (bi + 1 < rest.length) {
                   const codeWord = rest[bi + 1]!;
-                  if (codeWord.built) noteUnread(`bun ${firstPos.value} ${flagName} executes dynamic code`);
+                  if (codeWord.built) noteUnread(valueOnlyWhenRun(flagName, `bun ${firstPos.value}`));
                   if (codeWord.value.trim()) visitor?.onCode?.({ language: 'javascript', code: codeWord.value });
                   bi += 1;
                 }
@@ -1235,7 +1245,7 @@ export function handleInlineInterpreter(
               for (let bk = 1; bk < bw.value.length; bk += 1) {
                 const ch = bw.value[bk]!;
                 if (ch === 'c') {
-                  noteUnread(`bun ${firstPos.value} -c loads external config file`);
+                  noteUnread(usesMore('-c', `bun ${firstPos.value}`));
                   if (bk + 1 === bw.value.length && bi + 1 < rest.length) bi += 1;
                   break;
                 }
@@ -1258,11 +1268,11 @@ export function handleInlineInterpreter(
                   sawInlineCode = true;
                   const rem = bw.value.slice(bk + 1);
                   if (rem.length > 0) {
-                    if (bw.built) noteUnread(`bun ${firstPos.value} -${ch} executes dynamic code`);
+                    if (bw.built) noteUnread(valueOnlyWhenRun(`-${ch}`, `bun ${firstPos.value}`));
                     if (rem.trim()) visitor?.onCode?.({ language: 'javascript', code: rem });
                   } else if (bi + 1 < rest.length) {
                     const codeWord = rest[bi + 1]!;
-                    if (codeWord.built) noteUnread(`bun ${firstPos.value} -${ch} executes dynamic code`);
+                    if (codeWord.built) noteUnread(valueOnlyWhenRun(`-${ch}`, `bun ${firstPos.value}`));
                     if (codeWord.value.trim()) visitor?.onCode?.({ language: 'javascript', code: codeWord.value });
                     bi += 1;
                   }

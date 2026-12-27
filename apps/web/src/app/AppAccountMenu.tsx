@@ -8,6 +8,7 @@ import {
 import type { ClientRuntimeState, EnvironmentPoolRecord } from '@goodvibes/client-runtime';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
 import { hasSettings, type Rights } from '../lib/rights.ts';
+import { MOD_KEY } from '../lib/shortcut-registry.ts';
 
 export interface AppAccountMenuProps {
   readonly rights?: Rights;
@@ -66,7 +67,7 @@ export function AppAccountMenu(props: AppAccountMenuProps) {
         }}
       >
         <span className="gv-row"><Settings size={14} /> Settings</span>
-        <kbd className="gv-kbd">Ctrl ,</kbd>
+        <kbd className="gv-kbd">{MOD_KEY} ,</kbd>
       </button>
       {hasSettings(rights, 'remote') && (
         <button

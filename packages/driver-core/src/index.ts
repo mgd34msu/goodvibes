@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, Cost, DriverId, DriverStatusRecord, OptionValue, PermissionMode, ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
-import { fileSizeText, firstChars, HISTORY_AS_TEXT } from '@goodvibes/contracts';
+import { fileSizeText, firstChars, HISTORY_AS_TEXT, lastChars } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import { IncomingMessage, type RoomFor, type TooLargeMessage } from '@goodvibes/sandbox';
 import type { AddedMessages, AddedMessagesQuestion, AddedTurn, KnownPosition } from './added-messages.ts';
@@ -80,9 +80,12 @@ export { attachedImages, attachedText, whoAttached, withAttachmentPaths, type At
 export {
   backgroundWorkLabel,
   bringsResult,
+  endedWithProgram,
+  LEFT_RUNNING,
   lostWorkNote,
   STOPPED_ON_FAILURE_NOTE,
   type DriverBackgroundWork,
+  type DriverCallOutcome,
 } from './background-work.ts';
 export { type DriverOwnTurn, type DriverOwnTurnContent, type DriverTypedMessage } from './own-turns.ts';
 export { SILENCE_LIMIT_MS, watchReply, type WatchedReply } from './reply-watch.ts';
@@ -203,10 +206,17 @@ export interface DriverApprovalOutcome {
   readonly approved: boolean;
   readonly scope?: 'once' | 'session' | 'workspace' | 'always' | undefined;
   readonly reason?: string | undefined;
+  /** The user said no; it is missing when something else refused. */
+  readonly deniedByUser?: true | undefined;
+  /** The user approved exactly this call; it is missing when something else let it run. */
+  readonly confirmedByUser?: true | undefined;
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
   readonly additionalContext?: string | undefined;
   readonly isolateNetwork?: boolean | undefined;
 }
+
+/** What the row of a call says that the user denied. */
+export const DENIED_BY_YOU = 'You denied this.';
 
 /** What one request to a model used. */
 export interface RequestTokens {
@@ -313,6 +323,8 @@ export interface DriverTurnCallbacks {
   readonly onStartedAnew?: (() => void) | undefined;
   /** The program sends a request again that its model service refused or lost, and waits until then. */
   readonly onRetry?: ((retry: DriverRetry) => void) | undefined;
+  /** What the reply waits for before it can begin, in a sentence; `undefined` once it goes on. */
+  readonly onWaiting?: ((what: string | undefined) => void) | undefined;
   /** The program goes on with another model than the one picked; `model` is its name on the program's list. */
   readonly onModelSwitched?: ((model: string) => void) | undefined;
   /** The model does not have these choices, or the program refused them: the message went without them. */
@@ -328,6 +340,13 @@ export interface DriverTurnCallbacks {
   readonly onPromptSuggestion?: ((text: string) => void) | undefined;
   /** An MCP server of the program's own settings needs a sign-in, so the program works without it. */
   readonly onServerNeedsSignIn?: ((name: string) => void) | undefined;
+}
+
+/** A call that goes on after its reply. */
+export interface DriverOpenCall {
+  readonly callId: string;
+  /** What the program calls the turn or the message it stands in, where its driver needs that to find it again. */
+  readonly nativeId?: string | undefined;
 }
 
 /** How a call has ended whose reply was over before. */
@@ -404,8 +423,8 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly resumeBackgroundWork?: readonly DriverBackgroundWork[] | undefined;
   /** GoodVibes ended the last reply of a reopened conversation; the next prompt says so. */
   readonly resumeStoppedOnFailure?: boolean | undefined;
-  /** Calls of a reopened conversation that went on after their reply. `readAdded` says what became of them. */
-  readonly resumeOpenCalls?: readonly string[] | undefined;
+  /** Calls of a reopened conversation that went on after their reply. `onLateResult` or `readAdded` says what became of them. */
+  readonly resumeOpenCalls?: readonly DriverOpenCall[] | undefined;
   /** Told when `resumeState()` has changed during a turn: the program has another conversation, or got a message of GoodVibes. */
   readonly onConversationNamed?: (() => void) | undefined;
   /** Told when `resumeState().backgroundWork` or `openCalls` has changed. */
@@ -558,7 +577,7 @@ export interface DriverResumeState {
   /** Passed back as `resumeStoppedOnFailure`. */
   readonly stoppedOnFailure?: boolean | undefined;
   /** Passed back as `resumeOpenCalls`: calls that go on after their reply, whose rows wait for a result. */
-  readonly openCalls?: readonly string[] | undefined;
+  readonly openCalls?: readonly DriverOpenCall[] | undefined;
 }
 
 /** Bytes and document pages; a request to a model carries those of the whole conversation. */
@@ -1054,26 +1073,42 @@ export class NdjsonLineBuffer {
 export const tooLargeText = (program: string, { chars }: TooLargeMessage): string =>
   `${program} sent something that is too large for the free memory of this computer (${fileSizeText(chars)}), so it was skipped.`;
 
-/** The last `maxBytes` a program wrote to stderr, for saying why it failed. */
+/** The last `maxChars` a program wrote to stderr, for saying why it failed. */
 export interface StderrRingBuffer {
   append(text: string): void;
-  tail(): string;
+  /** Its whole lines, or the last of them that have room in `most` characters, without the codes for colors. */
+  tail(most?: number): string;
 }
 
-export function createStderrRingBuffer(maxBytes = 2048): StderrRingBuffer {
+/** What has room in a text that `sanitizeDriverErrorText` cuts at its end. */
+export const SHORT_TAIL_CHARS = 400;
+
+export function createStderrRingBuffer(maxChars = 2048): StderrRingBuffer {
   let buf = '';
+  let isCut = false;
   return {
     append(text: string): void {
       if (!text) return;
       buf += text;
-      if (buf.length > maxBytes) {
-        buf = buf.slice(buf.length - maxBytes);
+      if (buf.length > maxChars) {
+        buf = lastChars(buf, maxChars);
+        isCut = true;
       }
     },
-    tail(): string {
-      return buf.trim();
+    tail(most = maxChars): string {
+      const kept = lastChars(buf, most);
+      const lines = isCut || kept.length < buf.length ? kept.slice(kept.indexOf('\n') + 1).trim() : '';
+      return Bun.stripANSI(lines || kept).trim();
     },
   };
+}
+
+/** How long to wait at most for the last words of a program: what it started can keep its output open. */
+const LAST_WORDS_MS = 1_000;
+
+/** Waits until `reading` has read all that a program wrote before it ended, which can arrive after its end. */
+export function lastWordsRead(reading: Promise<unknown>): Promise<void> {
+  return doneOrAborted(reading, AbortSignal.timeout(LAST_WORDS_MS));
 }
 
 /**

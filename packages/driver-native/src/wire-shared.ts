@@ -23,7 +23,7 @@ import type { ContextEditEntry, ContextEditInput } from './compaction.ts';
 import type { KeptOutput } from './kept-output.ts';
 import { providerName, refusedRequest, sentElsewhere, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError } from './retry.ts';
-import { TRIMMED_HANDOFF_HEADER, userMessagesSection, withoutUserMessages } from './user-messages.ts';
+import { fillerBefore, TRIMMED_HANDOFF_HEADER, userMessagesSection, withoutUserMessages } from './user-messages.ts';
 
 export interface NativeDriverSession extends DriverSession {
   setReasoningEffort(effort: string | undefined): void;
@@ -106,6 +106,8 @@ export interface ConversationMessage {
   toolCalls?: Array<{ id: string; name: string; arguments: string; thoughtSignature?: string | undefined }> | undefined;
   attachments?: readonly AttachmentRecord[] | undefined;
   images?: readonly ReadImage[] | undefined;
+  /** It only keeps two messages of the user apart. */
+  isFiller?: boolean | undefined;
 }
 
 /** What goes to a model with the text of a message, in this order. */
@@ -629,9 +631,7 @@ export function compactConversationHistory(
   return [
     ...system,
     summaryMessage,
-    ...(keepTail[0]?.role === 'user'
-      ? [{ role: 'assistant' as const, content: 'Understood, continuing with that context.' }]
-      : []),
+    ...fillerBefore(keepTail[0]),
     ...keepTail,
   ];
 }

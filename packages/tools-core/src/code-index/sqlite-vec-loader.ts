@@ -6,7 +6,7 @@ import type { Database } from 'bun:sqlite';
 
 /**
  * Lazy `sqlite-vec` extension loader with cached platform refusal and automatic
- * `pure-ts-cosine` fallback, lifted from `main@0793f5bee:platform/state/sqlite-vec-loader.ts`.
+ * `pure-ts-cosine` fallback.
  */
 
 export type VectorBackend = 'sqlite-vec' | 'pure-ts-cosine';

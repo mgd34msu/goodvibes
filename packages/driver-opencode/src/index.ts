@@ -36,6 +36,8 @@ import {
   isCompactCommand,
   backgroundWorkLabel,
   doneOrAborted,
+  lastWordsRead,
+  LEFT_RUNNING,
   orAborted,
   watchReply,
   withAdded,
@@ -70,10 +72,11 @@ import { listOpenCodeCommands, openCodeCommandOf, openCodeLastModel } from './co
 import { openedOrAborted, QUIET_LIMIT_MS, readData, type OpenCodeEvent } from './event-stream.ts';
 import { joinGivenServer, missingServersNote, type GivenServerConversation } from './given-mcp.ts';
 import { checkGivenServer, givenServerBase, openCodeAuthorization, type GivenOpenCodeServer } from './given-server.ts';
+import { leftBy, OpenCodeLeftCalls } from './left-calls.ts';
 import { openCodeMessage, positionOf, type OpenCodeMessage } from './message-pages.ts';
 import { cutReplyError, isCutShort, MISSED_MESSAGES, readMessagesFrom, readOpenRequests, silentError } from './missed.ts';
 import { OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-options.ts';
-import { filesGiven, openCodeToolOutput } from './tool-display.ts';
+import { filesGiven, finishedCall, openCodeToolOutput } from './tool-display.ts';
 import { OpenCodeHelperSessions, openCodeSessionReader } from './helper-sessions.ts';
 import { isHelperReport, isMarked, isOfCompaction, TypedMessages } from './own-messages.ts';
 import { OpenCodeOwnReplies } from './own-replies.ts';
@@ -81,7 +84,7 @@ import { pointsInCopy } from './rewound-copy.ts';
 import { openCodeConversations, type RunningOpenCode } from './stored-conversations.ts';
 import { isEndedCommand, OpenCodeShellCommands } from './shell-commands.ts';
 import { takeBack } from './take-back.ts';
-import { firstChars, unrefTimer } from '@goodvibes/contracts';
+import { firstChars, programEnded, unrefTimer } from '@goodvibes/contracts';
 import {
   addOpenCodeStepUsage,
   allocateLoopbackPort,
@@ -96,6 +99,7 @@ import {
   listOpenCodeModels,
   readOpenCodeCallInput,
   OPENCODE_REQUEST_TIMEOUT_MS,
+  OPENCODE_LAST_STOP_MS,
   OPENCODE_STOP_CHECK_MS,
   OPENCODE_STOP_LIMIT_MS,
   openCodeParts,
@@ -328,11 +332,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
       throw new ProgramNotInstalledError('OpenCode is not installed.');
     }
     const running = await this.openServer(signal);
-    return { ...openCodeConversations(running), readAdded: (question) => readAddedLater(running, question) };
+    const storeFolder = baseUrl || server ? undefined : openCodeDirs(this.env).data;
+    return { ...openCodeConversations(running), readAdded: (question) => readAddedLater(running, question, storeFolder) };
   }
 
   async mayHaveAdded({ left, known }: AddedMessagesQuestion): Promise<boolean> {
-    if (this.options.server || this.options.baseUrl) return true;
+    if (this.options.server || this.options.baseUrl || left.openCalls?.length) return true;
     return hasGoneOn(resolve(openCodeDirs(this.env).data, this.env['OPENCODE_DB'] || 'opencode.db'), left.sessionId, known);
   }
 
@@ -417,8 +422,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
     let proc: ContainedProcessHandle | null = null;
     /** GoodVibes has ended the server, or is about to. */
     let closed = false;
-    let childExitedCode: number | null = null;
+    let hasExited = false;
+    /** The server is gone, and what it said last has been read. */
     const childExitAbort = new AbortController();
+    /** Only for a server that has ended. */
+    const saidAll = (): Promise<void> => doneOrAborted(new Promise(() => {}), childExitAbort.signal);
     const procStreamAbort = new AbortController();
     const stderrRing = createStderrRingBuffer();
     let baseUrl = given ? givenServerBase(given.address)
@@ -434,10 +442,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
     };
 
     const assertChildAlive = (): void => {
-      if (proc && childExitedCode !== null && !closed) {
-        const tail = stderrRing.tail();
-        throw new Error(`OpenCode server exited prematurely (code ${childExitedCode})${tail ? `: ${tail}` : ''}`);
-      }
+      if (proc && hasExited && !closed) throw new Error(programEnded('OpenCode', stderrRing.tail()));
     };
     /** Ends the server with all it runs and waits until it is gone. A forced call shortens one that waits. */
     const endServer = async (isForced = false): Promise<void> => {
@@ -449,6 +454,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       // An OpenCode that still connects to servers is waited for beside this. What stays there goes at the next start.
       if (inGiven) await doneOrAborted(inGiven.leave(), AbortSignal.timeout(OPENCODE_REQUEST_TIMEOUT_MS));
       childExitAbort.abort();
+      if (!inGiven) await left.endAll();
     };
 
     let server: OpenCodeServer;
@@ -487,18 +493,17 @@ export class OpenCodeAgentDriver implements AgentDriver {
           stateDir: this.options.stateDir,
           spawnContainedImpl: this.options.spawnContainedImpl,
         });
-        void proc.exited.then(
-          (code) => {
-            childExitedCode = code;
-            childExitAbort.abort();
-          },
-          () => {
-            childExitedCode = -1;
-            childExitAbort.abort();
-          },
-        );
-        void drainStream(proc.stdout, stderrRing, procStreamAbort.signal);
-        void drainStream(proc.stderr, stderrRing, procStreamAbort.signal);
+        // That it listens is no reason for its end.
+        const outRing = { tail: stderrRing.tail, append: (text: string) => stderrRing.append(text.replace(/^opencode server listening on .*\n?/m, '')) };
+        const outputRead = Promise.all([
+          drainStream(proc.stdout, outRing, procStreamAbort.signal),
+          drainStream(proc.stderr, stderrRing, procStreamAbort.signal),
+        ]);
+        void proc.exited.catch(() => {}).then(async () => {
+          hasExited = true;
+          await lastWordsRead(outputRead);
+          childExitAbort.abort();
+        });
       }
 
       baseClean = given ? baseUrl : assertLoopbackBaseUrl(baseUrl);
@@ -548,7 +553,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           const resumePath = `${generation === 'v2' ? '/api/session' : '/session'}/${encodeSafePathSegment(resumeId, 'sessionId')}`;
           const found = await requestOpenCode(starting, 'GET', resumePath);
           if (found.ok) {
-            const foundRec = asRecord(await readBoundedJsonStrict(found, MAX_RESPONSE_JSON_BYTES, 'OpenCode session'));
+            const foundRec = asRecord(await readBoundedJsonStrict(found, MAX_RESPONSE_JSON_BYTES, 'OpenCode'));
             const session = asRecord(foundRec?.['data']) ?? foundRec;
             if (session?.['id'] === resumeId) {
               const rulesBefore = session[generation === 'v2' ? 'permissions' : 'permission'];
@@ -599,7 +604,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           await discardBody(createResp);
           throw new Error(`OpenCode session create failed: HTTP ${createResp.status}`);
         }
-        const rawCreated = await readBoundedJsonStrict(createResp, MAX_RESPONSE_JSON_BYTES, 'OpenCode session create');
+        const rawCreated = await readBoundedJsonStrict(createResp, MAX_RESPONSE_JSON_BYTES, 'OpenCode');
         const createdRec = asRecord(rawCreated);
         if (!createdRec) {
           throw new Error('OpenCode session create returned a non-object JSON response');
@@ -619,11 +624,14 @@ export class OpenCodeAgentDriver implements AgentDriver {
       serversTaken = inGiven ? await inGiven.open(() => remoteSessionId, startSignal) : await addingServers;
     } catch (err) {
       void inGiven?.leave();
+      const endedByItself = proc !== null && hasExited;
       if (proc) {
         await stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 3_000 });
         proc = null;
       }
+      if (endedByItself) await saidAll();
       procStreamAbort.abort();
+      if (endedByItself && !sessionOpts.startSignal?.aborted) throw new Error(programEnded('OpenCode', stderrRing.tail()), { cause: err });
       // NEVER swallow ContainmentUnavailableError or fail open past requireOsContainment!
       if (err instanceof ContainmentUnavailableError) {
         throw err;
@@ -663,7 +671,25 @@ export class OpenCodeAgentDriver implements AgentDriver {
     /** OpenCode's ids of the messages we sent; their parts are our own words. */
     const userMessageIds = new Set<string>();
     const shellCommands = new OpenCodeShellCommands(sessionOpts.onShellCommand);
+    /** The calls of OpenCode 1 whose helpers go on. */
+    const left = new OpenCodeLeftCalls({
+      server,
+      generation,
+      cwd: sessionOpts.cwd,
+      storeFolder: undefined,
+      signal: childExitAbort.signal,
+      isEnding: () => closed,
+      tell: (result) => {
+        try { sessionOpts.onLateResult?.(result); } catch { /* isolate observer callback error */ }
+      },
+    }, generation === 'v1' ? sessionOpts.resumeOpenCalls ?? [] : []);
+    if (!inGiven) {
+      // What an earlier server of GoodVibes ran ended with it, and this one's ends with this one.
+      left.lookForEnds(() => false);
+      childExitAbort.signal.addEventListener('abort', () => { void left.endAll(); }, { once: true });
+    }
     const notePart = (sessionId: string, part: Readonly<Record<string, unknown>>): void => {
+      if (sessionId === remoteSessionId) left.note(part);
       if (!isEndedCommand(part)) return;
       if (sessionId === remoteSessionId) {
         shellCommands.note(part);
@@ -905,7 +931,10 @@ export class OpenCodeAgentDriver implements AgentDriver {
           const isWritten = asRec(info['time'])?.['completed'] !== undefined;
           processEvent({ type: 'message.updated', properties: { sessionID, info } });
           for (const part of parts) {
-            if (info['role'] === 'user' && typeof info['id'] === 'string') noteUserPart(info['id'], part);
+            if (info['role'] === 'user' && typeof info['id'] === 'string') {
+              noteUserPart(info['id'], part);
+              left.note(part);
+            }
             const isText = part['type'] === 'text' || part['type'] === 'reasoning';
             // What is still being written has no text here yet. It comes whole when it is finished.
             if (isText && (typeof part['id'] !== 'string' || (!isWritten && !isFinishedText(part)))) continue;
@@ -1087,12 +1116,19 @@ export class OpenCodeAgentDriver implements AgentDriver {
             if (steps && st === 'completed') safeInvokeCallback(() => { showTaskList(callbacks, 'tasks', steps); });
           } else if (callId && !turnState?.finishedCalls.has(callId)) {
             if (/^(?:completed|done|error|failed)$/.test(st)) turnState?.finishedCalls.add(callId);
-            if (st === 'completed' || st === 'done') {
+            const helperId = st === 'completed' && toolName === 'task' ? leftBy(stateRec?.['metadata']) : undefined;
+            if (helperId !== undefined) {
+              safeInvokeCallback(() => { callbacks.onToolResult(callId, LEFT_RUNNING.status, LEFT_RUNNING.detail); });
+              left.leave(callId, helperId, { isShown: true, isRunning: true });
+              // Should GoodVibes end within this reply, it asks for the rest afterwards.
+              safeInvokeCallback(() => { sessionOpts.onConversationNamed?.(); });
+            } else if (st === 'completed' || st === 'done') {
               const rawOutput = stringifySafeText(stateRec?.['output']);
               const result = filesGiven(toolName, stateRec?.['attachments']);
               if (result) safeInvokeCallback(() => { callbacks.onMcpCall?.(callId, { toolName, result }); });
+              const { status, detail } = finishedCall(stateRec?.['metadata'], rawOutput);
               safeInvokeCallback(() => {
-                callbacks.onToolResult(callId, 'done', rawOutput === undefined ? undefined : firstChars(rawOutput, 200), undefined, openCodeToolOutput(toolName, stateRec, rawOutput, sessionOpts.cwd));
+                callbacks.onToolResult(callId, status, detail, undefined, openCodeToolOutput(toolName, stateRec, rawOutput, sessionOpts.cwd));
               });
             } else if (st === 'error' || st === 'failed') {
               const rawErr = stringifySafeText(stateRec?.['error']) ?? stringifySafeText(stateRec?.['output']) ?? 'Tool error';
@@ -1459,7 +1495,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         await discardBody(resp);
         return undefined;
       }
-      const statuses = asRecord(await readBoundedJsonStrict(resp, MAX_RESPONSE_JSON_BYTES, 'OpenCode session status').catch(() => null));
+      const statuses = asRecord(await readBoundedJsonStrict(resp, MAX_RESPONSE_JSON_BYTES, 'OpenCode').catch(() => null));
       if (!statuses) return undefined;
       return Object.keys(statuses).filter((id) => {
         const type = asRecord(statuses[id])?.['type'];
@@ -1492,25 +1528,35 @@ export class OpenCodeAgentDriver implements AgentDriver {
       return stop;
     };
 
-    const readSession = openCodeSessionReader(server, '/session');
     /** What went on after the last reply, as OpenCode 1 said when it was last asked. */
     let work: readonly DriverBackgroundWork[] = [];
     let workTimer: ReturnType<typeof setTimeout> | undefined;
     const readWork = async (): Promise<readonly DriverBackgroundWork[]> => {
-      const found = await Promise.all((await sessionsAtWork()).map(async (id): Promise<DriverBackgroundWork> => {
+      const found = (await Promise.all((await sessionsAtWork()).map(async (id): Promise<readonly DriverBackgroundWork[]> => {
         const known = work.find((entry) => entry.id === id);
-        if (known) return known;
-        return id === remoteSessionId
-          ? { id, kind: 'task', label: backgroundWorkLabel(undefined, 'a reply to finished work', '') }
-          : { id, kind: 'subagent', label: backgroundWorkLabel((await readSession(id))?.title, 'helper', '') };
-      }));
+        if (known) return [known];
+        if (id === remoteSessionId) return [{ id, kind: 'task', label: backgroundWorkLabel(undefined, 'a reply to finished work', '') }];
+        // In a server the user runs, other conversations can be at work as well.
+        return await helpers.isHelper(id) ? [{ id, kind: 'subagent', label: backgroundWorkLabel(helpers.titleOf(id), 'helper', '') }] : [];
+      }))).flat();
       if (turnInFlight) return found;
       const isSame = found.length === work.length && found.every(({ id }) => work.some((entry) => entry.id === id));
+      const over = work.filter(({ id }) => !found.some((entry) => entry.id === id));
       work = found;
+      // One that was stopped in OpenCode's own app reports nothing.
+      if (over.length > 0) left.lookForEnds((id) => !over.some((entry) => entry.id === id));
       if (!isSame) {
         try { sessionOpts.onBackgroundWork?.(); } catch { /* isolate observer callback error */ }
       }
       return found;
+    };
+    /** Ends the helpers of this conversation, and then what it answers itself to one that ended before. */
+    const stopWork = async (isForced: boolean): Promise<void> => {
+      const signal = AbortSignal.any([AbortSignal.timeout(isForced ? OPENCODE_LAST_STOP_MS : OPENCODE_STOP_LIMIT_MS), childExitAbort.signal]);
+      const stopIn = (id: string): Promise<void> =>
+        requestOpenCode(server, 'POST', `/session/${encodeSafePathSegment(id, 'sessionId')}/abort`, { signal }).then(discardBody).catch(() => {});
+      for (const { id } of work) if (id !== remoteSessionId) await left.stop(id, () => stopIn(id));
+      await stopIn(remoteSessionId);
     };
     /** Keeps `work` as it is in OpenCode, for as long as something goes on. */
     const followWork = async (wasAtWork = false): Promise<void> => {
@@ -1550,12 +1596,14 @@ export class OpenCodeAgentDriver implements AgentDriver {
       return openCodeV2Session({
         server,
         isShared: inGiven !== undefined,
+        storeFolder: proc ? openCodeDirs(this.env).data : undefined,
         sessionOpts,
         remoteSessionId,
         reopened,
         choices,
         commands: () => commands,
         loadCommands,
+        hasServerExited: () => hasExited,
         serverExited: childExitAbort.signal,
         assertServerAlive: assertChildAlive,
         stopServer: endServer,
@@ -1583,6 +1631,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
           await readOneEvent({ type: 'permission.asked', data: properties }, callbacks, signal);
         },
       });
+    }
+
+    // In a server the user runs, helpers can have gone on or ended while GoodVibes was away.
+    if (inGiven && !left.isEmpty) {
+      void askForWork().then((ids) => { if (ids) left.lookForEnds((id) => ids.includes(id)); }).catch(() => {});
     }
 
     const showOwnReply = async (
@@ -1666,9 +1719,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
     const session: DriverSession = {
       driverId: 'opencode',
       sessionId: sessionOpts.sessionId,
-      isAlive: () => !closed && !childExitAbort.signal.aborted,
+      isAlive: () => !closed && !hasExited,
       commands: () => commands,
-      resumeState: () => ({ sessionId: remoteSessionId, turns: rewindPoints, known }),
+      resumeState: () => ({ sessionId: remoteSessionId, turns: rewindPoints, known, openCalls: left.openCalls() }),
       readAdded: async (signal) => {
         // A server the user runs tells of it itself.
         if (inGiven || !known || closed || turnInFlight || ownReplies.hasReply || childExitAbort.signal.aborted) return undefined;
@@ -1925,6 +1978,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         /** A server that ends loses its connections first; that it has ended follows a moment later. */
         const noticeExit = async (): Promise<void> => {
           if (proc && !turnOverAbort.signal.aborted) await doneOrAborted(pause(EXIT_NOTICE_MS), combinedSignal);
+          if (hasExited) await saidAll();
         };
         /** Ends the reply with its last message; `messages` are the last ones, or those that were not told of in full. */
         const endWith = async (answer: Record<string, unknown>, messages?: readonly OpenCodeMessage[]): Promise<DriverTurnResult> => {
@@ -2216,9 +2270,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
         }
       },
       steer: async (prompt: string, attachments?: readonly AttachmentRecord[]) => {
-        if (closed || childExitAbort.signal.aborted) {
-          throw new Error(`OpenCode session "${sessionOpts.sessionId}" is closed`);
-        }
+        assertChildAlive();
+        if (closed) throw new Error(`OpenCode session "${sessionOpts.sessionId}" is closed`);
         const idle = `Cannot steer OpenCode session "${sessionOpts.sessionId}": no active turn in flight`;
         // A turn that has its state and is being stopped takes nothing more.
         if (!turnInFlight || (pendingStop && turnState)) throw new SteerNotPossibleError(idle);
@@ -2251,6 +2304,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
         // Without a reply Stop is for what still runs. That ends with the server; the next message opens
         // the conversation again.
         if (!turnInFlight && !closed && (await readWork().catch(() => [])).length === 0) return;
+        // A server the user runs goes on when GoodVibes leaves it.
+        if (inGiven && !closed) await stopWork(isForced);
         await endServer(isForced);
       },
       rollback: async (_turns: number, firstRemovedUserMessageId?: string) => {

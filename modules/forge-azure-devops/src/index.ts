@@ -68,7 +68,10 @@ type AzureDevOpsPullRequestStatus = 'active' | 'abandoned' | 'completed' | 'all'
 
 export type AzureDevOpsFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
-const AZDO_SEGMENT_RE = /^[A-Za-z0-9._ -]{1,128}$/;
+/** In no name of an organization, project or repository: these end a part of an address, or can't be written in one. */
+const IS_IN_NO_NAME = /[/\\\p{Cc}\p{Surrogate}]/u;
+/** As long as a text field of a work item can be. */
+const MAX_STATE_CHARS = 255;
 const AZDO_PR_STATUSES: ReadonlySet<string> = new Set(['active', 'abandoned', 'completed', 'all']);
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
 const MAX_AZDO_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -81,13 +84,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
+/** A name as a part of an address. Only what would lead to another place is refused: Azure DevOps says itself which names it has. */
 function assertSegment(raw: string, label: string): string {
   const s = raw.trim();
-  if (!AZDO_SEGMENT_RE.test(s) || s === '.' || s === '..' || s.includes('..')) {
+  if (!s || s === '.' || s === '..' || IS_IN_NO_NAME.test(s)) {
     throw new Error(cantBe(raw, label, 'Azure DevOps'));
   }
   return encodeURIComponent(s);
 }
+
+/** A text in a query, which ends at a single quote. Two of them are one in the text. */
+const quoted = (text: string): string => `'${text.replaceAll("'", "''")}'`;
 
 function normalizeGitRef(branch: string): string {
   const clean = branch.trim();
@@ -95,6 +102,16 @@ function normalizeGitRef(branch: string): string {
     throw new Error(cantBe(branch, 'branch', 'Azure DevOps'));
   }
   return clean.startsWith('refs/') ? clean : `refs/heads/${clean}`;
+}
+
+/**
+ * With a token it doesn't accept, Azure DevOps mostly doesn't refuse: it sends its page for signing in, with 203, or
+ * leads on to it. A 203 with data comes from a proxy on the way and is an answer like any other.
+ */
+function asksToSignIn({ status, headers }: Response): boolean {
+  if (status === 203) return !/\bjson\b/i.test(headers.get('content-type') ?? '');
+  const leadsTo = status >= 300 && status < 400 ? headers.get('location') : null;
+  return leadsTo !== null && /^[^?#]*\/_signin\/?(?:[?#]|$)/i.test(leadsTo);
 }
 
 function validateAzureDevOpsBaseUrl(raw: string): string {
@@ -243,12 +260,16 @@ export class AzureDevOpsForgeService {
         fetchImpl: this.fetchImpl,
         stop: this.options?.stop,
       });
+      if (asksToSignIn(resp)) {
+        await resp.body?.cancel().catch(() => {});
+        throw new SignInNeededError('Azure DevOps does not accept the token. Enter a new one.');
+      }
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('Azure DevOps', resp.status));
       }
       if (!resp.ok) throw await serviceRefusal('Azure DevOps', resp, (said) => redactKnownValues(said, [pat, basicAuth]));
-      const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_AZDO_RESPONSE_BYTES, 'Azure DevOps response');
+      const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_AZDO_RESPONSE_BYTES, 'Azure DevOps');
       return readPage ? readPage(json, baseUrl) : json as T;
     } catch (err) {
       if (err instanceof RefusedError) throw err;
@@ -365,11 +386,8 @@ export class AzureDevOpsForgeService {
     const org = assertSegment(organization, 'organization');
     const proj = assertSegment(project, 'project');
     const top = Math.max(1, Math.min(200, Math.floor(options?.top ?? 200)));
-    const safeState = options?.state?.trim();
-    if (safeState && !/^[A-Za-z0-9 _-]{1,64}$/.test(safeState)) {
-      throw new Error(`Invalid Azure DevOps work item state: "${safeState}"`);
-    }
-    const from = `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project${safeState ? ` AND [System.State] = '${safeState}'` : ''}`;
+    const state = options?.state?.trim();
+    const from = `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project${state ? ` AND [System.State] = ${quoted(state)}` : ''}`;
     return readListPage(options?.cursor ?? (options?.top === undefined ? undefined : ''), async (cursor) => {
       // A query has no pages and ends at 20,000 items. The latest changes come first, by counting them again on each
       // page; what is older comes from the highest number down, each page from the last number on.
@@ -508,7 +526,7 @@ export function createAzureDevOpsForgeModule(
           organization: z.string().min(1).max(128),
           project: z.string().min(1).max(128),
           top: z.number().int().min(1).max(200).optional(),
-          state: z.string().min(1).max(64).optional(),
+          state: z.string().min(1).max(MAX_STATE_CHARS).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
@@ -591,7 +609,7 @@ export function createAzureDevOpsForgeModule(
           organization: z.string().min(1).max(128).optional(),
           project: z.string().min(1).max(128).optional(),
           top: z.number().int().min(1).max(200).optional(),
-          state: z.string().min(1).max(64).optional(),
+          state: z.string().min(1).max(MAX_STATE_CHARS).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
         activityLabel: (i) => labelOf('work items', i),

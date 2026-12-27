@@ -142,8 +142,7 @@ const SERVICE_STATES = ['starting', 'copying', 'waiting', 'running', 'ending'] a
 export type ServiceState = (typeof SERVICE_STATES)[number];
 
 /**
- * Single-writer process guard for a GoodVibes v4 state directory (`~/.goodvibes/v4/`),
- * lifted from v3 (`home-single-writer.ts` + `process-lock.ts`).
+ * Single-writer process guard for a GoodVibes v4 state directory (`~/.goodvibes/v4/`).
  *
  * Uses a kernel-released SQLite `BEGIN IMMEDIATE` byte-range lock on
  * `<dataDir>/owner.writer.sqlite` so the OS automatically releases the claim on

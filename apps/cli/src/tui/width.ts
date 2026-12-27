@@ -9,7 +9,7 @@ import { isSafeOsc8Sequence, isSafeSgrSequence, sanitizeStyledAnsi, stripAllAnsi
 const SAFE_TOKEN_RE = /\x1b(?:\[[0-9;:]*m|\]8;[^\x00-\x1f;\x7f-\x9f\u202a-\u202e\u2066-\u2069]*;[^\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]*(?:\x07|\x1b\\))/g;
 const OSC8_CLOSE_RE = /^\x1b\]8;[^;]*;(?:\x07|\x1b\\)$/;
 
-/** Match `main@0793f5bee` `BODY_TAB_WIDTH` so width measurement, wrapping, and cell rendering agree on tabs. */
+/** One width of a tab for measuring, wrapping and drawing. */
 export const TAB_WIDTH = 2;
 const TAB_SPACES = ' '.repeat(TAB_WIDTH);
 

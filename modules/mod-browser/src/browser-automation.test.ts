@@ -3055,14 +3055,22 @@ exec tail -f /dev/null
       focus: () => {},
       dispatchEvent: () => {},
     });
+    // Lists as many shops write them, without a leading zero and with the year in two digits
+    const mkList = (id: string, attrs: Record<string, string>, values: readonly string[]): FakeControl => {
+      const control = mkControl('SELECT', id, attrs);
+      return Object.defineProperties(control, {
+        options: { value: values.map((value, index) => ({ index, value, text: value, disabled: false })) },
+        selectedIndex: { set: (index: number) => { control.value = values[index] ?? ''; } },
+      });
+    };
 
     const elements: Record<string, FakeControl> = {
       '#select-number': mkControl('SELECT', 'card-number', { name: 'card_number', autocomplete: 'cc-number' }),
       '#select-cvv': mkControl('SELECT', 'card-cvv', { name: 'cvv', autocomplete: 'cc-csc' }),
       '#select-expiry': mkControl('SELECT', 'card-expiry', { name: 'expiry', autocomplete: 'cc-exp' }),
       '#select-country': mkControl('SELECT', 'billing-country', { name: 'country' }),
-      '#select-exp-month': mkControl('SELECT', 'exp-month', { name: 'exp_month', autocomplete: 'cc-exp-month' }),
-      '#select-exp-year': mkControl('SELECT', 'exp-year', { name: 'exp_year', autocomplete: 'cc-exp-year' }),
+      '#select-exp-month': mkList('exp-month', { name: 'exp_month', autocomplete: 'cc-exp-month' }, ['', '4', '11', '12']),
+      '#select-exp-year': mkList('exp-year', { name: 'exp_year', autocomplete: 'cc-exp-year' }, ['', '29', '30']),
       '#select-unsafe-month': mkControl('SELECT', 'exp-month', { name: 'search', autocomplete: 'cc-exp-month' }),
       '#input-number': mkControl('INPUT', 'cc-num', { type: 'tel', autocomplete: 'cc-number' }),
     };
@@ -3144,7 +3152,7 @@ exec tail -f /dev/null
         page.pageId,
         [
           { fieldName: 'number', selector: '#input-number', value: synthPan },
-          { fieldName: 'expMonth', selector: '#select-exp-month', value: '11' },
+          { fieldName: 'expMonth', selector: '#select-exp-month', value: '04' },
           { fieldName: 'expYear', selector: '#select-exp-year', value: '2030' },
         ],
         {
@@ -3155,8 +3163,8 @@ exec tail -f /dev/null
       );
       expect(okBatch.ok).toBe(true);
       expect(elements['#input-number']!.value).toBe(synthPan);
-      expect(elements['#select-exp-month']!.value).toBe('11');
-      expect(elements['#select-exp-year']!.value).toBe('2030');
+      expect(elements['#select-exp-month']!.value).toBe('4');
+      expect(elements['#select-exp-year']!.value).toBe('30');
 
       // Unnamed field with explicit expiry metadata on <select> is allowed
       const unnamedExp = await ctrl.fillSecretBatch(
@@ -4287,7 +4295,7 @@ exec tail -f /dev/null
   });
 
   test('descendant/label click activation blocking, browser.list omission & session tainting, and keyCanSubmit press variants', async () => {
-    // 1. Direct keyCanSubmit unit assertions (parity with main@0793f5bee)
+    // 1. Direct keyCanSubmit unit assertions
     for (const k of ['Enter', 'enter', 'NumpadEnter', 'numpadenter', 'Return', 'Control+Enter', 'Shift+NumpadEnter', 'Meta+Return']) {
       expect(keyCanSubmit(k, false)).toBe(true);
       expect(keyCanSubmit(k, true)).toBe(true);

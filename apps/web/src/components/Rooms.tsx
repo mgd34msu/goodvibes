@@ -153,10 +153,15 @@ function Room({ client, call, isConnected, changes, onSelectSession, onNotify, r
   const post = async (): Promise<void> => {
     const emptied = emptiedSince();
     const isPosted = await act(async () => {
-      const { triggeredAgents } = await call('rooms.postMessage', { roomId, content: text.trim() }) as { readonly triggeredAgents: ReadonlyArray<{ readonly agentId: string }> };
+      const { triggeredAgents, notAsked } = await call('rooms.postMessage', { roomId, content: text.trim() }) as {
+        readonly triggeredAgents: ReadonlyArray<{ readonly agentId: string }>;
+        readonly notAsked: ReadonlyArray<{ readonly displayName: string; readonly reason: string }>;
+      };
       void load();
       const names = triggeredAgents.map(({ agentId }) => agents.find(({ id }) => id === agentId)?.displayName ?? 'an agent');
+      for (const { displayName, reason } of notAsked) onNotify(`${displayName} did not get the message: ${reason}`, 'error');
       if (names.length > 0) return `Sent. ${names.join(', ')} ${names.length === 1 ? 'answers in its own chat' : 'answer in their own chats'}.`;
+      if (notAsked.length > 0) return 'Written down.';
       return agents.length > 0 ? 'Written down. No agent was asked: write @ and its name for that.' : 'Written down.';
     });
     if (isPosted) setText(emptied(text));

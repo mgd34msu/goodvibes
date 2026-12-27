@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { firstChars, signInNeededText, type ApprovalQuestion, type AttachmentRecord, type DriverId, type DriverStatusRecord, type RiskClass } from '@goodvibes/contracts';
+import { firstChars, PROGRAM_NAMES, programEnded, signInNeededText, type ApprovalQuestion, type AttachmentRecord, type DriverId, type DriverStatusRecord, type RiskClass } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { TurnInputParty } from '@goodvibes/policy';
 import {
@@ -12,11 +12,14 @@ import {
   createStderrRingBuffer,
   doneOrAborted,
   drainStream,
+  endedWithProgram,
   extractHarnessApprovalTargets,
   formAsQuestions,
   formatHandoffPrefix,
   readOnlyFoldersNote,
   isPathWithinAnyBindRoot,
+  lastWordsRead,
+  LEFT_RUNNING,
   NdjsonLineBuffer,
   partitionWorkspaceBinds,
   programCommand,
@@ -40,6 +43,7 @@ import {
   tooLargeText,
   type AgentDriver,
   type DriverApprovalRequest,
+  type DriverCallOutcome,
   type DriverChoice,
   type DriverCommand,
   type DriverModelList,
@@ -79,7 +83,6 @@ import {
   acpUnfinishedReason,
   antigravityTakesPromptsWhileBusy,
   asRecord,
-  extractAcpPlainText,
   mapAcpKindToRiskClass,
   mapAcpUsage,
   messageChunkText,
@@ -102,6 +105,7 @@ import { hasRawInputCommandPayload, hasRawInputWritePayload, runnerCeilingRefusa
 import { AcpSessionSettings } from './session-settings.ts';
 import { MODEL_LIST_FOLDER, openAcpConversations } from './stored-conversations.ts';
 import {
+  acpCallOutcome,
   acpFinalStatus,
   acpRequestToolCall,
   acpToolOutput,
@@ -758,6 +762,8 @@ export class AcpAgentDriver implements AgentDriver {
     let isConversationLost = false;
     /** Commands that went on after their turn; the program is not closed for being idle while one `isExpected`. */
     const leftCommands = new Map<string, { call: AcpToolCallState; heardAt: number; readonly isExpected: boolean }>();
+    /** Calls that had no end when their turn was over. The agent may still tell it. */
+    const unendedCalls = new Map<string, AcpToolCallState>();
     const shell = new ShellCommands(sessionOpts.onShellCommand);
     let turnStartedAt = Date.now();
     /** What the agent says by itself between two turns, until its reply ends. */
@@ -809,11 +815,6 @@ export class AcpAgentDriver implements AgentDriver {
       });
     };
 
-    const disconnectSuffix = (): string => {
-      const tail = stderrRing.tail();
-      return tail ? ` (stderr: ${tail})` : '';
-    };
-
     /** Why GoodVibes gave the program up. Every request still open ends with it. */
     let failure: Error | undefined;
     const giveUp = (err: Error): void => {
@@ -838,7 +839,7 @@ export class AcpAgentDriver implements AgentDriver {
     /** Why nothing can be sent any more: the program ended, or the session was closed. */
     const goneError = (stage: 'session' | 'prompt'): Error =>
       disconnected && !closed && !stopping
-        ? failure ?? new AcpHostError(stage, `ACP driver "${this.id}" disconnected${disconnectSuffix()}`)
+        ? failure ?? new AcpHostError(stage, programEnded(this.displayName, stderrRing.tail()))
         : new AcpHostError(stage, `ACP session "${sessionOpts.sessionId}" is closed`);
 
     const writeMsg = (payload: Record<string, unknown>): { readonly ok: true } | { readonly ok: false; readonly error: Error } => {
@@ -847,9 +848,7 @@ export class AcpAgentDriver implements AgentDriver {
         proc.stdin.write(`${JSON.stringify(payload)}\n`);
         return { ok: true };
       } catch (err) {
-        const writeErr = err instanceof Error ? err : new Error(String(err));
-        stderrRing.append(`stdin write failed: ${writeErr.message}`);
-        return { ok: false, error: writeErr };
+        return { ok: false, error: err instanceof Error ? err : new Error(String(err)) };
       }
     };
 
@@ -1261,24 +1260,53 @@ export class AcpAgentDriver implements AgentDriver {
       if (status) shell.end(callId, status === 'done');
     };
 
-    /** Whether the report is about a command that went on after its turn. */
-    const isOfLeftCommand = (update: Readonly<Record<string, unknown>>): boolean => {
+    const filesBefore = new FilesBeforeEdits(sessionOpts.cwd);
+
+    const tellLate = (callId: string, outcome: DriverCallOutcome): void => {
+      try { sessionOpts.onLateResult?.({ callId, ...outcome }); } catch { /* isolate observer callback error */ }
+    };
+
+    /** Takes a report about a call of an earlier turn that had not ended with it. */
+    const isOfEarlierCall = (update: Readonly<Record<string, unknown>>): boolean => {
       const callId = String(update['toolCallId'] ?? '');
       const left = leftCommands.get(callId);
-      if (!left) return false;
-      left.call = mergeAcpToolCall(left.call, update);
-      left.heardAt = Date.now();
-      noteCommand(callId, left.call);
-      if (acpFinalStatus(left.call.status)) {
+      const before = left?.call ?? unendedCalls.get(callId);
+      if (!before) return false;
+      if (!left && activeCallbacks && update['sessionUpdate'] === 'tool_call') {
+        // The agent gives the ids of an earlier turn again.
+        unendedCalls.delete(callId);
+        return false;
+      }
+      const call = mergeAcpToolCall(before, update);
+      if (left) {
+        left.call = call;
+        left.heardAt = Date.now();
+        noteCommand(callId, call);
+      } else unendedCalls.set(callId, call);
+      const status = acpFinalStatus(call.status);
+      if (status) {
         leftCommands.delete(callId);
-        ownReplies?.noteEnded(left.call, left.isExpected && !activeCallbacks && !isReplaced);
+        unendedCalls.delete(callId);
+        tellLate(callId, acpCallOutcome(call, status, update['error'], sessionOpts.cwd, (path) => filesBefore.of(callId, path)));
+        ownReplies?.noteEnded(call, left?.isExpected !== false && !activeCallbacks && !isReplaced);
       }
       return true;
     };
 
+    /** The program is gone, and these with it. */
+    const endWithProgram = (callIds: readonly string[]): void => {
+      const outcome = endedWithProgram(this.id === 'acp' ? this.displayName : PROGRAM_NAMES[this.id]);
+      for (const callId of callIds) tellLate(callId, outcome);
+    };
+    const endLeftCommands = (): void => {
+      const callIds = [...leftCommands.keys()];
+      leftCommands.clear();
+      unendedCalls.clear();
+      endWithProgram(callIds);
+    };
+
     /** The rows of the running turn that say a step still runs. */
     const openRows = new Set<string>();
-    const filesBefore = new FilesBeforeEdits(sessionOpts.cwd);
 
     const showHelper = ({ callId, title, isWorking, report }: AcpHelper): void => {
       if (!activeCallbacks) return;
@@ -1298,18 +1326,19 @@ export class AcpAgentDriver implements AgentDriver {
         : call && acpToolOutput(call, sessionOpts.cwd));
     };
 
-    /** The turn is over, and nothing will end these rows any more. */
+    /** The turn is over. Not every agent says of each step how it ends, so none of these rows stays open for it. */
     const endOpenRows = (how: 'done' | 'error' | 'cancelled'): void => {
       for (const callId of openRows) {
-        const label = activeToolCalls.get(callId)?.label;
-        activeCallbacks?.onToolResult(callId, how, label, how === 'error' ? 'The turn ended first' : undefined);
+        const call = activeToolCalls.get(callId);
+        if (how === 'done' && call && !acpFinalStatus(call.status)) unendedCalls.set(callId, call);
+        activeCallbacks?.onToolResult(callId, how, call?.label, how === 'error' ? 'The turn ended first' : undefined);
       }
       openRows.clear();
     };
 
     /** Shows a report in the running turn. */
     const showReport = (update: Readonly<Record<string, unknown>>): void => {
-      if (isOfLeftCommand(update) || pendingAbortedPrompts > 0) return;
+      if (isOfEarlierCall(update) || pendingAbortedPrompts > 0) return;
       if (!activeCallbacks) {
         noteLateReport(update);
         return;
@@ -1407,18 +1436,8 @@ export class AcpAgentDriver implements AgentDriver {
             finishedAt: Date.now(),
           });
         }
-        const extractedDetail = extractAcpPlainText(update['error'])
-          || extractAcpPlainText(call.content)
-          || extractAcpPlainText(call.rawOutput);
-        const detailText = extractedDetail ? firstChars(extractedDetail, 200) : undefined;
-        if (finalStatus === 'done') {
-          const output = acpToolOutput(call, sessionOpts.cwd, (path) => filesBefore.of(callId, path));
-          activeCallbacks.onToolResult(callId, 'done', detailText ?? title, undefined, output);
-        } else if (finalStatus === 'error') {
-          activeCallbacks.onToolResult(callId, 'error', detailText ?? title, detailText ?? 'Tool failed', acpToolOutput(call, sessionOpts.cwd));
-        } else {
-          activeCallbacks.onToolResult(callId, 'cancelled', detailText ?? title);
-        }
+        const { detail, error, output } = acpCallOutcome(call, finalStatus, update['error'], sessionOpts.cwd, (path) => filesBefore.of(callId, path));
+        activeCallbacks.onToolResult(callId, finalStatus, detail, error, output);
         filesBefore.ended(callId);
       }
     };
@@ -1573,6 +1592,7 @@ export class AcpAgentDriver implements AgentDriver {
         disconnected = true;
         await cancelReaderOnce();
         reader.releaseLock();
+        await lastWordsRead(stderrRead);
         streamAbort.abort();
         permissionWire.dispose('ACP process stdout closed');
         if ((readLoopErrored || failure) && !closed && !stopping) {
@@ -1587,7 +1607,7 @@ export class AcpAgentDriver implements AgentDriver {
           clearTimeout(timer);
           failure = this.options.exitError(code);
         }
-        const gone = failure ?? new Error(`ACP driver "${this.id}" exited${disconnectSuffix()}`);
+        const gone = failure ?? new Error(programEnded(this.displayName, stderrRing.tail()));
         for (const p of pending.values()) {
           if (p.timer) clearTimeout(p.timer);
           p.onSettle?.();
@@ -1599,7 +1619,7 @@ export class AcpAgentDriver implements AgentDriver {
         deliverLateText();
         isAtWork = false;
         ownReplies?.over(gone);
-        leftCommands.clear();
+        endLeftCommands();
         shell.endAll();
         notifyAbortedPromptDrainWaiters();
       }
@@ -1610,7 +1630,7 @@ export class AcpAgentDriver implements AgentDriver {
     let startNotes = '';
     let hasInstructions = false;
     let stderrRest = '';
-    void drainStream(proc.stderr, {
+    const stderrRead = drainStream(proc.stderr, {
       tail: () => stderrRing.tail(),
       append: (text) => {
         stderrRing.append(text);
@@ -1802,9 +1822,7 @@ export class AcpAgentDriver implements AgentDriver {
         await settings.apply(model ? { id: model, isPicked: Boolean(sessionOpts.model) } : undefined, sessionOpts);
       }
 
-      if (disconnected) {
-        throw new Error(`ACP driver "${this.id}" disconnected during startup${disconnectSuffix()}`);
-      }
+      if (disconnected) throw goneError('session');
     } catch (err) {
       await cleanupOnStartupError();
       if (err instanceof ProgramSignInNeededError) throw err;
@@ -1878,6 +1896,9 @@ export class AcpAgentDriver implements AgentDriver {
       });
     }
 
+    // Those of the program before this one.
+    endWithProgram((sessionOpts.resumeOpenCalls ?? []).map(({ callId }) => callId));
+
     // The signal is the turn's: once started, the program outlives its Stop.
     sessionOpts.startSignal?.removeEventListener('abort', onStartAbort);
     const session = {
@@ -1887,7 +1908,11 @@ export class AcpAgentDriver implements AgentDriver {
       commands: () => commands,
       hasInstructions,
       resumeState: () => (canReopen && acpSessionId
-        ? { sessionId: acpSessionId, ...(settings.earlierMode !== undefined ? { mode: settings.earlierMode } : {}) }
+        ? {
+            sessionId: acpSessionId,
+            ...(settings.earlierMode !== undefined ? { mode: settings.earlierMode } : {}),
+            openCalls: [...leftCommands.keys()].map((callId) => ({ callId })),
+          }
         : undefined),
       hasLostConversation: () => isConversationLost,
       hasBackgroundWork: async () => {
@@ -2042,22 +2067,19 @@ export class AcpAgentDriver implements AgentDriver {
                 hardCancelKillTimer = setTimeout(() => {
                   hardCancelKillTimer = null;
                   if (openPrompts.size === 0) return;
+                  const stuck = new AcpHostError('prompt', `${this.displayName} did not stop when it was told to, so GoodVibes ended it. Send your message again.`);
                   for (const rpcId of [...openPrompts]) {
                     const leaked = pending.get(rpcId);
                     if (leaked) {
                       pending.delete(rpcId);
                       if (leaked.timer) clearTimeout(leaked.timer);
                       leaked.onSettle?.();
-                      leaked.reject(new AcpHostError('prompt', `ACP driver "${this.id}" hung after session/cancel`));
+                      leaked.reject(stuck);
                     }
                   }
-                  disconnected = true;
-                  streamAbort.abort();
+                  giveUp(stuck);
                   permissionWire.dispose('ACP process hung after session/cancel');
                   notifyAbortedPromptDrainWaiters();
-                  if (!closed && !stopping) {
-                    void stopChildGracefully(proc, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: ACP_CHILD_FORCED_EXIT_MS }).catch(() => {});
-                  }
                 }, 5_000);
                 unrefTimer(hardCancelKillTimer);
               }
@@ -2099,7 +2121,7 @@ export class AcpAgentDriver implements AgentDriver {
                 if (!call) return;
                 leftCommands.set(callId, { call, heardAt: Date.now(), isExpected });
                 shell.leave(callId);
-                if (openRows.delete(callId)) callbacks.onToolResult(callId, 'done', 'Still running in the background');
+                if (openRows.delete(callId)) callbacks.onToolResult(callId, LEFT_RUNNING.status, LEFT_RUNNING.detail);
               },
               finish: ({ isCancelled, needsNewProgram }) => {
                 if (needsNewProgram) isReplaced = true;
@@ -2372,6 +2394,7 @@ export class AcpAgentDriver implements AgentDriver {
           });
           closed = true;
           streamAbort.abort();
+          endLeftCommands();
           notifyAbortedPromptDrainWaiters();
           for (const p of pending.values()) {
             if (p.timer) clearTimeout(p.timer);

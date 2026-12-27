@@ -321,6 +321,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
           action: 'deny',
           reason: gate.reason,
           decidedBy: 'rule',
+          ...(gate.deniedByUser ? { deniedByUser: true } : {}),
         };
       }
       return {
@@ -329,6 +330,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         decidedBy: 'rule',
         ...(gate.isolateNetwork === true ? { isolateNetwork: true } : gate.allowNetworkOnce ? { isolateNetwork: false } : {}),
         ...(gate.updatedInput !== undefined ? { updatedInput: gate.updatedInput } : {}),
+        confirmedByUser: gate.confirmedByUser,
       };
     },
     requireOsContainment: () => daemon.policy.requiresOsContainment(),

@@ -1175,7 +1175,7 @@ export class HookChainEngine {
           if (isJsonResp) {
             let parsed: unknown;
             try {
-              parsed = parseJsonExactly((await readBoundedTextStrict(resp, MAX_HOOK_ANSWER_BYTES, 'HTTP hook')).trim() || '{}');
+              parsed = parseJsonExactly((await readBoundedTextStrict(resp, MAX_HOOK_ANSWER_BYTES, 'The answer of the hook')).trim() || '{}');
             } catch (err) {
               const bodyDur = Date.now() - t0;
               if (!this.disposeController.signal.aborted && !context?.signal?.aborted && !this.rules.has(rule.id)) {

@@ -1,5 +1,5 @@
 /**
- * Isolated encrypted card material store lifted from v3 `platform/payments/card-material.ts`.
+ * Isolated encrypted card material store.
  *
  * SECURITY INVARIANTS:
  * - Raw PAN and CVV are NEVER stored in SQLite payment profile rows, NEVER echoed in RPC responses,
@@ -147,6 +147,18 @@ export class CardMaterialStore {
       ...(parsed.postalCode ? { postalCode: parsed.postalCode } : {}),
       ...(typeof securityCode === 'string' && isValidSecurityCode(securityCode) ? { securityCode } : {}),
     };
+  }
+
+  /** Whether a text is the number of the card, its CVV or the date it expires. */
+  isOfCard(profileId: string, text: string): boolean {
+    if (!/^[\d\s./-]+$/.test(text)) return false;
+    const card = this.readForFill(profileId);
+    if (!card) return false;
+    const digits = text.replace(/\D+/g, '');
+    const year = String(card.expYear);
+    const expiry = [String(card.expMonth), String(card.expMonth).padStart(2, '0')]
+      .flatMap((month) => [year, year.slice(-2)].flatMap((each) => [month + each, each + month]));
+    return [normalizeDigits(card.number), card.securityCode, ...expiry].includes(digits);
   }
 
   summarize(profileId: string): CardMaterialSummary {

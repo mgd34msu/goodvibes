@@ -1,7 +1,7 @@
 import type { TurnInputParty } from '@goodvibes/policy';
 
 /**
- * ACP Connection Party propagation lifted from `main@0793f5bee:platform/acp/connection-party.ts`:
+ * ACP Connection Party propagation:
  * Ensures non-owner callers launching `goodvibes acp` tighten the child process to read-only.
  */
 

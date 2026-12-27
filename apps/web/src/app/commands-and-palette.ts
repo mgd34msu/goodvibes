@@ -1,4 +1,4 @@
-import { limitedLine, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { limitedLine, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
   firstChars,
@@ -11,6 +11,8 @@ import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import type { PaletteAction } from '../components/Overlays.tsx';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
 import { hasAppCommand, hasDestination, hasInspectorTab, hasSettings, mayDoEverything, type Rights } from '../lib/rights.ts';
+import { ALT_KEY, MOD_KEY } from '../lib/shortcut-registry.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import type { Destination } from './routes-and-cluster.ts';
 
 export interface AppSlashCommandContext {
@@ -107,6 +109,7 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
       }
       const match = registered.find((c) => c.name.trim().replace(/^\/+/, '').toLowerCase() === normalizedTarget);
       if (match) {
+        const shownName = `/${match.name.replace(/^\/+/, '')}`;
         const invoked = await invokeRpc<{
           readonly output?: readonly string[] | undefined;
           readonly result?: unknown;
@@ -115,6 +118,8 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
           ...(arg ? { args: arg } : {}),
           ...(ctx.activeSessionId ? { sessionId: ctx.activeSessionId } : {}),
           ...(ctx.activeCwd ? { workspaceRoot: ctx.activeCwd } : {}),
+        }).catch((err: unknown) => {
+          throw isStepUpCancelledError(err) ? err : new Error(whyNotDone(`${shownName} failed`, err), { cause: err });
         });
         const lines = Array.isArray(invoked?.output) ? invoked.output.map((l) => String(l)).filter(Boolean) : [];
         if (lines.length > 0) {
@@ -123,7 +128,7 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
           const text = typeof invoked.result === 'string' ? invoked.result : JSON.stringify(invoked.result);
           ctx.notify(firstChars(text, 280), 'success');
         } else {
-          ctx.notify(`/${match.name.replace(/^\/+/, '')} ran, and has nothing to show.`, 'success');
+          ctx.notify(`${shownName} ran, and has nothing to show.`, 'success');
         }
         return true;
       }
@@ -162,9 +167,9 @@ export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] 
       ? [{ id, label, group: 'Settings', ...(shortcut ? { shortcut } : {}), run: () => ctx.openSettingsTab(section) }]
       : [];
   return [
-    { id: 'new-chat', label: 'New Chat', group: 'Chat', shortcut: 'Alt+N', run: ctx.handleNewChat },
-    { id: 'toggle-cockpit', label: 'Show or Hide the Side Panel', group: 'Side panel', shortcut: 'Ctrl+J', run: ctx.toggleInspector },
-    { id: 'open-artifacts', label: 'Files of This Chat', group: 'Chat', shortcut: 'Ctrl+Shift+A', run: ctx.openArtifacts },
+    { id: 'new-chat', label: 'New Chat', group: 'Chat', shortcut: `${ALT_KEY}+N`, run: ctx.handleNewChat },
+    { id: 'toggle-cockpit', label: 'Show or Hide the Side Panel', group: 'Side panel', shortcut: `${MOD_KEY}+J`, run: ctx.toggleInspector },
+    { id: 'open-artifacts', label: 'Files of This Chat', group: 'Chat', shortcut: `${MOD_KEY}+Shift+A`, run: ctx.openArtifacts },
     { id: 'fork-session', label: 'Fork This Chat', group: 'Chat', run: ctx.forkCurrentSession },
     ...(isEverythingHere ? AUTONOMY_LEVELS : []).map((lvl) => ({
       id: `autonomy-${lvl}`,
@@ -196,7 +201,7 @@ export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] 
     ...panel('open-preview', 'Preview', 'preview'),
     ...panel('open-fleet', 'Fleet (the agents at work)', 'fleet'),
     ...panel('open-plugins', 'Panels of Plugins', 'plugins'),
-    ...settings('set-harnesses', 'Programs', 'harnesses', 'Ctrl+,'),
+    ...settings('set-harnesses', 'Programs', 'harnesses', `${MOD_KEY}+,`),
     ...settings('set-providers', 'Providers (keys and subscriptions)', 'providers'),
     ...settings('set-permissions', 'Permissions (rules and the decision model)', 'permissions'),
     ...settings('set-voice', 'Voice', 'voice'),

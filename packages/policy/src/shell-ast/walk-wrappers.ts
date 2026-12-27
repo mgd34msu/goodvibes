@@ -1,4 +1,17 @@
 import { firstChars } from '@goodvibes/contracts';
+import {
+  cantTell,
+  hasNothing,
+  isNotClosed,
+  NESTED_TOO_DEEP,
+  onlyWhenRun,
+  runsFromElsewhere,
+  runsOther,
+  runsUncheckedCode,
+  usesMore,
+  valueOnlyWhenRun,
+  worksFromElsewhere,
+} from '../command-reasons.ts';
 import { canDynamicWordBeFlag } from './option-flag-specs.ts';
 import { isEnvAssignmentToken, stripRedirectFdPrefix, tokenizeShell, type ShellWord } from './tokenizer.ts';
 import {
@@ -150,36 +163,36 @@ export function matchParallelOption(
   nextBuilt = false,
 ): ParallelOptionMatch | undefined {
   if (optBuilt) {
-    return { kind: 'opaque', reason: `parallel uses dynamic option ${opt}` };
+    return { kind: 'opaque', reason: onlyWhenRun(opt, 'parallel') };
   }
   if (opt.startsWith('--')) {
     const eq = opt.indexOf('=');
     const flag = eq > 0 ? opt.slice(0, eq) : opt;
     if (PARALLEL_OPAQUE_LONG_FLAGS.has(flag)) {
-      return { kind: 'opaque', reason: `parallel uses opaque option ${flag}` };
+      return { kind: 'opaque', reason: usesMore(flag, 'parallel') };
     }
     if (eq > 0) {
       if (PARALLEL_VALUE_FLAGS.has(flag)) {
         return { kind: 'value', step: 1 };
       }
-      return { kind: 'opaque', reason: `parallel uses unrecognized long option ${flag}` };
+      return { kind: 'opaque', reason: cantTell(flag, 'parallel') };
     }
     if (PARALLEL_VALUE_FLAGS.has(flag)) {
-      if (nextBuilt) return { kind: 'opaque', reason: `parallel ${flag} uses dynamic value` };
+      if (nextBuilt) return { kind: 'opaque', reason: valueOnlyWhenRun(flag, 'parallel') };
       return { kind: 'value', step: nextOpt !== undefined ? 2 : 1 };
     }
     if (PARALLEL_BOOLEAN_LONG_FLAGS.has(flag)) {
       return undefined;
     }
-    return { kind: 'opaque', reason: `parallel uses unrecognized long option ${flag}` };
+    return { kind: 'opaque', reason: cantTell(flag, 'parallel') };
   }
   if (!opt.startsWith('-') || opt.length < 2) return undefined;
-  if (opt === '-a' || opt.startsWith('-a')) return { kind: 'opaque', reason: 'parallel reads from arg-file (-a)' };
-  if (opt === '-C' || opt.startsWith('-C')) return { kind: 'opaque', reason: 'parallel splits columns (-C)' };
-  if (opt === '-J' || opt.startsWith('-J')) return { kind: 'opaque', reason: 'parallel loads profile (-J)' };
-  if (opt === '-S' || opt.startsWith('-S')) return { kind: 'opaque', reason: 'parallel runs via sshlogin (-S)' };
+  if (opt === '-a' || opt.startsWith('-a')) return { kind: 'opaque', reason: worksFromElsewhere('-a', 'parallel') };
+  if (opt === '-C' || opt.startsWith('-C')) return { kind: 'opaque', reason: cantTell('-C', 'parallel') };
+  if (opt === '-J' || opt.startsWith('-J')) return { kind: 'opaque', reason: usesMore('-J', 'parallel') };
+  if (opt === '-S' || opt.startsWith('-S')) return { kind: 'opaque', reason: usesMore('-S', 'parallel') };
   if (opt === '-I') {
-    if (nextBuilt || nextOpt === '') return { kind: 'opaque', reason: 'parallel -I uses dynamic or empty replace token' };
+    if (nextBuilt || nextOpt === '') return { kind: 'opaque', reason: valueOnlyWhenRun('-I', 'parallel') };
     return { kind: 'replace', value: nextOpt ?? '{}', step: nextOpt !== undefined ? 2 : 1 };
   }
   if (opt.startsWith('-I') && opt.length > 2) {
@@ -191,11 +204,11 @@ export function matchParallelOption(
       const ch = opt[cIdx]!;
       const rem = opt.slice(cIdx + 1);
       if (ch === 'a' || ch === 'C' || ch === 'J' || ch === 'S') {
-        return { kind: 'opaque', reason: `parallel uses clustered opaque option ${opt}` };
+        return { kind: 'opaque', reason: usesMore(opt, 'parallel') };
       }
       if (ch === 'I') {
         if (rem.length === 0 && (nextBuilt || nextOpt === '')) {
-          return { kind: 'opaque', reason: `parallel ${opt} uses dynamic or empty replace value` };
+          return { kind: 'opaque', reason: valueOnlyWhenRun(opt, 'parallel') };
         }
         return rem.length > 0
           ? { kind: 'replace', value: rem, step: 1 }
@@ -203,22 +216,22 @@ export function matchParallelOption(
       }
       if (ch === 'd' || ch === 'E' || ch === 'j' || ch === 'P' || ch === 's') {
         if (rem.length === 0 && nextBuilt) {
-          return { kind: 'opaque', reason: `parallel ${opt} uses dynamic option value` };
+          return { kind: 'opaque', reason: valueOnlyWhenRun(opt, 'parallel') };
         }
         return { kind: 'value', step: rem.length > 0 ? 1 : (nextOpt !== undefined ? 2 : 1) };
       }
       if (!PARALLEL_BOOLEAN_SHORT_CHARS.has(ch)) {
-        return { kind: 'opaque', reason: `parallel uses unrecognized or optional-value short option -${ch} in ${opt}` };
+        return { kind: 'opaque', reason: cantTell(opt, 'parallel') };
       }
     }
     return undefined;
   }
   if (PARALLEL_VALUE_FLAGS.has(opt)) {
-    if (nextBuilt) return { kind: 'opaque', reason: `parallel ${opt} uses dynamic value` };
+    if (nextBuilt) return { kind: 'opaque', reason: valueOnlyWhenRun(opt, 'parallel') };
     return { kind: 'value', step: nextOpt !== undefined ? 2 : 1 };
   }
   if (opt.length === 2 && PARALLEL_BOOLEAN_SHORT_CHARS.has(opt[1]!)) return undefined;
-  return { kind: 'opaque', reason: `parallel uses unrecognized or optional-value short option ${opt}` };
+  return { kind: 'opaque', reason: cantTell(opt, 'parallel') };
 }
 
 export function expandParallelInputGroups<W>(
@@ -495,14 +508,14 @@ export function createWrapperHelpers(ctx: WalkContext) {
       return;
     }
     if (SYSTEMD_DANGEROUS_PROPERTIES.has(propKey)) {
-      noteUnread(`systemd-run uses restricted unit property "${propName}"`);
+      noteUnread(usesMore(propName, 'systemd-run'));
       targetState.cwdOpaque = true;
       targetState.mutations += 1;
       return;
     }
     if (SYSTEMD_PATH_PROPERTIES.has(propKey)) {
       if (propWord.built) {
-        noteUnread(`systemd-run uses dynamic path property "${propWord.value}"`);
+        noteUnread(onlyWhenRun(propWord.value, 'systemd-run'));
         targetState.cwdOpaque = true;
         targetState.mutations += 1;
       }
@@ -533,7 +546,7 @@ export function createWrapperHelpers(ctx: WalkContext) {
     pipedStdin = false,
   ): void => {
     if (cmdWord.built) {
-      noteUnread(`${prog} ${flagName} executes dynamic command "${cmdWord.value}"`);
+      noteUnread(onlyWhenRun(cmdWord.value, `${prog} ${flagName}`));
     }
     // Debugger inline command flags (`gdb -ex`, `lldb -o`): unwrap `shell`/`!`/`pipe`/`platform shell`
     // (including all valid GDB/LLDB prefix abbreviations) into `walkText` and fail closed / emit inline
@@ -550,7 +563,7 @@ export function createWrapperHelpers(ctx: WalkContext) {
       };
       const inspectDebuggerLine = (rawLine: string, nestDepth: number): void => {
         if (nestDepth > 4) {
-          noteUnread(`${prog} ${flagName} command nesting exceeded limit`);
+          noteUnread(NESTED_TOO_DEEP);
           return;
         }
         const line = rawLine.trim();
@@ -564,7 +577,7 @@ export function createWrapperHelpers(ctx: WalkContext) {
         if (isGdb) {
           if (matchesAbbrev(cmdTok, 'shell', 2)) {
             if (cmdRest) walkText(cmdRest, targetState, depth + 1, pipedStdin);
-            else noteUnread(`${prog} ${flagName} invokes interactive shell`);
+            else noteUnread(usesMore(firstChars(line, 64), prog));
             return;
           }
           if (cmdTok === '|' || matchesAbbrev(cmdTok, 'pipe', 3)) {
@@ -580,14 +593,14 @@ export function createWrapperHelpers(ctx: WalkContext) {
                   return;
                 }
               }
-              noteUnread(`${prog} ${flagName} executes piped shell command "${firstChars(line, 64)}"`);
+              noteUnread(usesMore(firstChars(line, 64), prog));
               return;
             }
             const pipeMatch = /^[^|]+\|\s*([\s\S]+)$/.exec(cmdTok === '|' ? line.slice(1) : cmdRest);
             if (pipeMatch?.[1]) {
               walkText(pipeMatch[1], targetState, depth + 1, pipedStdin);
             } else {
-              noteUnread(`${prog} ${flagName} executes piped shell command "${firstChars(line, 64)}"`);
+              noteUnread(usesMore(firstChars(line, 64), prog));
             }
             return;
           }
@@ -600,7 +613,7 @@ export function createWrapperHelpers(ctx: WalkContext) {
             if (sep?.[1]) {
               inspectDebuggerLine(sep[1], nestDepth + 1);
             } else {
-              noteUnread(`${prog} ${flagName} executes wrapped command "${firstChars(line, 64)}"`);
+              noteUnread(usesMore(firstChars(line, 64), prog));
             }
             return;
           }
@@ -616,11 +629,11 @@ export function createWrapperHelpers(ctx: WalkContext) {
             if (cmdRest) {
               ctx.visitor?.onCode?.({ language: isGuile ? 'guile' : 'python', code: cmdRest });
             }
-            noteUnread(`${prog} ${flagName} executes inline scripting command "${firstChars(line, 64)}"`);
+            noteUnread(runsUncheckedCode(firstChars(line, 64), prog));
             return;
           }
           if (matchesAbbrev(cmdTok, 'source', 2) || matchesAbbrev(cmdTok, 'eval', 2)) {
-            noteUnread(`${prog} ${flagName} evaluates/sources external command "${firstChars(line, 64)}"`);
+            noteUnread(usesMore(firstChars(line, 64), prog));
             return;
           }
           if (cmdTok.toLowerCase() === 'cd') {
@@ -632,7 +645,7 @@ export function createWrapperHelpers(ctx: WalkContext) {
             || matchesAbbrev(cmdTok, 'start', 4)
             || matchesAbbrev(cmdTok, 'starti', 6)
           ) {
-            noteUnread(`${prog} ${flagName} launches target program via "${firstChars(line, 64)}"`);
+            noteUnread(runsOther(firstChars(line, 64), prog));
             if (cmdRest && /[$`<>]/.test(cmdRest)) {
               // GDB defaults to `startup-with-shell on`: shell substitutions/redirections in `run` args execute in `/bin/sh`.
               walkText(`: ${cmdRest}`, targetState, depth + 1, pipedStdin);
@@ -654,14 +667,14 @@ export function createWrapperHelpers(ctx: WalkContext) {
             || matchesAbbrev(cmdTok, 'disassemble', 4)
             || (matchesAbbrev(cmdTok, 'set', 3) && /^(?:pagination|confirm|width|height|print)\b/i.test(cmdRest));
           if (!isBenignGdbQuery) {
-            noteUnread(`${prog} ${flagName} executes unverified debugger command "${firstChars(line, 64)}"`);
+            noteUnread(cantTell(firstChars(line, 64), prog));
           }
           return;
         } else {
           if (matchesAbbrev(cmdTok, 'shell', 2)) {
             const shellCmd = stripLldbShellOptions(cmdRest);
             if (shellCmd) walkText(shellCmd, targetState, depth + 1, pipedStdin);
-            else noteUnread(`lldb ${flagName} invokes shell command "${firstChars(line, 64)}"`);
+            else noteUnread(usesMore(firstChars(line, 64), 'lldb'));
             return;
           }
           if (matchesAbbrev(cmdTok, 'platform', 2)) {
@@ -669,7 +682,7 @@ export function createWrapperHelpers(ctx: WalkContext) {
             if (matchesAbbrev(subTok, 'shell', 2)) {
               const shellCmd = stripLldbShellOptions(subRest);
               if (shellCmd) walkText(shellCmd, targetState, depth + 1, pipedStdin);
-              else noteUnread(`lldb ${flagName} invokes platform shell "${firstChars(line, 64)}"`);
+              else noteUnread(usesMore(firstChars(line, 64), 'lldb'));
               return;
             }
           }
@@ -677,7 +690,7 @@ export function createWrapperHelpers(ctx: WalkContext) {
             if (cmdRest) {
               ctx.visitor?.onCode?.({ language: 'python', code: cmdRest });
             }
-            noteUnread(`lldb ${flagName} executes inline scripting command "${firstChars(line, 64)}"`);
+            noteUnread(runsUncheckedCode(firstChars(line, 64), 'lldb'));
             return;
           }
           if (matchesAbbrev(cmdTok, 'command', 2)) {
@@ -686,7 +699,7 @@ export function createWrapperHelpers(ctx: WalkContext) {
               if (subRest) {
                 ctx.visitor?.onCode?.({ language: 'python', code: subRest });
               }
-              noteUnread(`lldb ${flagName} executes inline scripting command "${firstChars(line, 64)}"`);
+              noteUnread(runsUncheckedCode(firstChars(line, 64), 'lldb'));
               return;
             }
             if (
@@ -694,18 +707,18 @@ export function createWrapperHelpers(ctx: WalkContext) {
               || matchesAbbrev(subTok, 'alias', 1)
               || matchesAbbrev(subTok, 'regex', 1)
             ) {
-              noteUnread(`lldb ${flagName} sources/defines external command "${firstChars(line, 64)}"`);
+              noteUnread(usesMore(firstChars(line, 64), 'lldb'));
               return;
             }
           }
           if (matchesAbbrev(cmdTok, 'run', 1)) {
-            noteUnread(`lldb ${flagName} launches target program via "${firstChars(line, 64)}"`);
+            noteUnread(runsOther(firstChars(line, 64), 'lldb'));
             return;
           }
           if (matchesAbbrev(cmdTok, 'process', 2)) {
             const [subTok] = splitFirstWord(cmdRest);
             if (matchesAbbrev(subTok, 'launch', 1) || matchesAbbrev(subTok, 'attach', 1)) {
-              noteUnread(`lldb ${flagName} launches/attaches process via "${firstChars(line, 64)}"`);
+              noteUnread(usesMore(firstChars(line, 64), 'lldb'));
               return;
             }
           }
@@ -717,7 +730,7 @@ export function createWrapperHelpers(ctx: WalkContext) {
             || matchesAbbrev(cmdTok, 'frame', 2)
             || matchesAbbrev(cmdTok, 'disassemble', 3);
           if (!isBenignLldbQuery) {
-            noteUnread(`lldb ${flagName} executes unverified debugger command "${firstChars(line, 64)}"`);
+            noteUnread(cantTell(firstChars(line, 64), 'lldb'));
           }
         }
       };
@@ -731,13 +744,13 @@ export function createWrapperHelpers(ctx: WalkContext) {
     if (prog === 'env' && (flagName === '-S' || flagName === '--split-string')) {
       const split = splitGnuEnvString(cmdWord.value);
       if (split.unclosed) {
-        noteUnread('env -S split-string has an unclosed quote');
+        noteUnread(isNotClosed(cmdWord.value));
       }
       if (split.dynamic) {
-        noteUnread('env -S split-string contains dynamic variable expansion');
+        noteUnread(onlyWhenRun(cmdWord.value, 'env -S'));
       }
       if (split.words.length === 0) {
-        noteUnread('env -S command has empty split-string');
+        noteUnread(hasNothing('-S', 'env'));
         return;
       }
       walkProgramWords(
@@ -811,22 +824,22 @@ export function handleWrapperSpec(
   let envSplitCount = 0;
   const spliceEnvSplit = (flagName: string, cmdWord: ShellWord, insertAt: number): void => {
     if (cmdWord.built) {
-      noteUnread(`env ${flagName} executes dynamic command "${cmdWord.value}"`);
+      noteUnread(onlyWhenRun(cmdWord.value, `env ${flagName}`));
     }
     envSplitCount += 1;
     if (envSplitCount > 8) {
-      noteTooDeep('env -S recursion exceeded limit');
+      noteTooDeep(NESTED_TOO_DEEP);
       return;
     }
     const split = splitGnuEnvString(cmdWord.value);
     if (split.unclosed) {
-      noteUnread('env -S split-string has an unclosed quote');
+      noteUnread(isNotClosed(cmdWord.value));
     }
     if (split.dynamic) {
-      noteUnread('env -S split-string contains dynamic variable expansion');
+      noteUnread(onlyWhenRun(cmdWord.value, 'env -S'));
     }
     if (split.words.length === 0) {
-      noteUnread('env -S command has empty split-string');
+      noteUnread(hasNothing('-S', 'env'));
     } else {
       workRest.splice(insertAt, 0, ...split.words);
     }
@@ -925,7 +938,7 @@ export function handleWrapperSpec(
         }
       } else if (prog === 'flock' && spec.positionals && consumedPos < spec.positionals && i < workRest.length) {
         if (workRest[i]!.built) {
-          noteUnread(`${prog} uses dynamic positional/option "${workRest[i]!.value}"`);
+          noteUnread(onlyWhenRun(workRest[i]!.value, prog));
         }
         consumedPos += 1;
         i += 1;
@@ -969,7 +982,7 @@ export function handleWrapperSpec(
             break;
           }
           if (afterDash.built) {
-            noteUnread(`${prog} uses dynamic positional/option "${afterDash.value}"`);
+            noteUnread(onlyWhenRun(afterDash.value, prog));
           }
           consumedPos += 1;
           i += 1;
@@ -988,7 +1001,7 @@ export function handleWrapperSpec(
     }
     if (isGdbProg && w.value.startsWith('-') && w.value !== '-' && w.value !== '--') {
       if (w.built) {
-        noteUnread(`${prog} uses dynamic option "${w.value}"`);
+        noteUnread(onlyWhenRun(w.value, prog));
       }
       const isDoubleDash = w.value.startsWith('--');
       const gdbBody = isDoubleDash ? w.value.slice(2) : w.value.slice(1);
@@ -1044,7 +1057,7 @@ export function handleWrapperSpec(
       if (isGdbScriptCmd) {
         const target = eq >= 0 ? (eqWord?.value ?? '') : (workRest[i + 1]?.value ?? '');
         ranCommandFlag = true;
-        noteUnread(`${prog} ${w.value} executes commands from external script file "${target}"`);
+        noteUnread(runsFromElsewhere(prog, target || w.value));
         i += eq >= 0 ? 1 : (workRest[i + 1] ? 2 : 1);
         continue;
       }
@@ -1070,7 +1083,7 @@ export function handleWrapperSpec(
         i += eq >= 0 ? 1 : (workRest[i + 1] ? 2 : 1);
         continue;
       }
-      noteUnread(`${prog} uses unrecognized or abbreviated option "${w.value}"`);
+      noteUnread(cantTell(w.value, prog));
       childState.cwdOpaque = true;
       childState.mutations += 1;
       sawUnrecognizedBareLongOpt = true;
@@ -1165,7 +1178,7 @@ export function handleWrapperSpec(
       const shVal = w.value.startsWith('--shell=') ? w.value.slice('--shell='.length) : (workRest[i + 1]?.value ?? '');
       if (shVal === 'none') watchexecNoShell = true;
       else if (shVal && shVal !== 'sh' && shVal !== 'bash' && shVal !== 'zsh') {
-        noteUnread(`watchexec overrides shell via --shell "${shVal}"`);
+        noteUnread(runsOther(`--shell ${shVal}`, 'watchexec'));
       }
       i += w.value.startsWith('--shell=') ? 1 : (workRest[i + 1] ? 2 : 1);
       continue;
@@ -1266,7 +1279,7 @@ export function handleWrapperSpec(
           runWrapperCommandFlag(prog, w.value, cmdWord, childState, depth, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
         }
       } else if (prog === 'env' && (w.value === '-S' || w.value === '--split-string')) {
-        noteUnread(`env ${w.value} missing split-string argument`);
+        noteUnread(hasNothing(w.value, 'env'));
       }
       continue;
     }
@@ -1315,7 +1328,7 @@ export function handleWrapperSpec(
       }
       if (prog === 'bwrap') {
         if (w.value === '--args') {
-          noteUnread(`bwrap reads opaque arguments from --args fd "${valWord?.value ?? ''}"`);
+          noteUnread(usesMore('--args', 'bwrap'));
           childState.cwdOpaque = true;
           childState.mutations += 1;
         } else if (BWRAP_MOUNT_FLAGS.has(w.value)) {
@@ -1342,11 +1355,11 @@ export function handleWrapperSpec(
         } else if (w.value === '-q' || w.value === '--qemu') {
           if (valWord) {
             if (valWord.built) {
-              noteUnread(`proot ${w.value} executes dynamic emulator "${valWord.value}"`);
+              noteUnread(onlyWhenRun(valWord.value, `proot ${w.value}`));
             }
             walkText(valWord.value, childState, depth + 1);
           } else {
-            noteUnread(`proot ${w.value} missing emulator argument`);
+            noteUnread(hasNothing(w.value, 'proot'));
           }
         }
       }
@@ -1362,11 +1375,11 @@ export function handleWrapperSpec(
       }
       if (isGdbProg && GDB_SCRIPT_FLAGS.has(w.value)) {
         ranCommandFlag = true;
-        noteUnread(`${prog} ${w.value} executes commands from external script file "${valWord?.value ?? ''}"`);
+        noteUnread(runsFromElsewhere(prog, valWord?.value || w.value));
       }
       if (prog === 'lldb' && LLDB_SCRIPT_FLAGS.has(w.value)) {
         ranCommandFlag = true;
-        noteUnread(`lldb ${w.value} executes commands from external script file "${valWord?.value ?? ''}"`);
+        noteUnread(runsFromElsewhere('lldb', valWord?.value || w.value));
       }
       if (prog === 'runuser' && (w.value === '-u' || w.value === '--user')) {
         runuserDirectUser = true;
@@ -1375,7 +1388,7 @@ export function handleWrapperSpec(
         if (valWord) {
           suShellWord = valWord;
         } else {
-          noteUnread(`${prog} ${w.value} missing shell argument`);
+          noteUnread(hasNothing(w.value, prog));
         }
       }
       if (isChrootOrRootFlag(w.value)) {
@@ -1383,7 +1396,7 @@ export function handleWrapperSpec(
         childState.mutations += 1;
       }
       if (prog === 'systemd-run' && SYSTEMD_OPAQUE_TARGET_FLAGS.has(w.value)) {
-        noteUnread(`systemd-run uses restricted target option "${w.value}"`);
+        noteUnread(usesMore(w.value, 'systemd-run'));
         childState.cwdOpaque = true;
         childState.mutations += 1;
         systemdOpaqueTarget = true;
@@ -1408,7 +1421,7 @@ export function handleWrapperSpec(
     }
     if (w.value.startsWith('-')) {
       if (w.built) {
-        noteUnread(`${prog} uses dynamic option "${w.value}"`);
+        noteUnread(onlyWhenRun(w.value, prog));
       }
       // Handle clustered or attached short options (e.g. `env -iC/tmp`, `sudo -nD/tmp`, `env -iS "..."`, `systemd-run -pWorkingDirectory=/tmp`)
       if (!w.value.startsWith('--') && w.value.length > 2) {
@@ -1544,7 +1557,7 @@ export function handleWrapperSpec(
                 runWrapperCommandFlag(prog, shortFlag, cmdWord, childState, depth, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
               }
             } else if (prog === 'env' && shortFlag === '-S') {
-              noteUnread('env -S missing split-string argument');
+              noteUnread(hasNothing('-S', 'env'));
             }
             break;
           }
@@ -1570,7 +1583,7 @@ export function handleWrapperSpec(
                   suShellWord = shellVal;
                   consumedNext = true;
                 } else {
-                  noteUnread(`${prog} -s missing shell argument`);
+                  noteUnread(hasNothing('-s', prog));
                 }
               }
               break;
@@ -1588,33 +1601,33 @@ export function handleWrapperSpec(
             if (prog === 'proot' && shortFlag === '-q') {
               if (remVal.length > 0) {
                 if (w.built) {
-                  noteUnread(`proot -q executes dynamic emulator "${remVal}"`);
+                  noteUnread(onlyWhenRun(remVal, 'proot -q'));
                 }
                 walkText(remVal, childState, depth + 1);
               } else {
                 const emuWord = workRest[i + 1];
                 if (emuWord) {
                   if (emuWord.built) {
-                    noteUnread(`proot -q executes dynamic emulator "${emuWord.value}"`);
+                    noteUnread(onlyWhenRun(emuWord.value, 'proot -q'));
                   }
                   walkText(emuWord.value, childState, depth + 1);
                 } else {
-                  noteUnread('proot -q missing emulator argument');
+                  noteUnread(hasNothing('-q', 'proot'));
                 }
               }
             }
             if (prog === 'lldb' && LLDB_SCRIPT_FLAGS.has(shortFlag)) {
               ranCommandFlag = true;
               const target = remVal.length > 0 ? remVal : (workRest[i + 1]?.value ?? '');
-              noteUnread(`lldb ${shortFlag} executes commands from external script file "${target}"`);
+              noteUnread(runsFromElsewhere('lldb', target || shortFlag));
             }
             if (isGdbProg && GDB_SCRIPT_FLAGS.has(shortFlag)) {
               ranCommandFlag = true;
               const target = remVal.length > 0 ? remVal : (workRest[i + 1]?.value ?? '');
-              noteUnread(`${prog} ${shortFlag} executes commands from external script file "${target}"`);
+              noteUnread(runsFromElsewhere(prog, target || shortFlag));
             }
             if (prog === 'systemd-run' && SYSTEMD_OPAQUE_TARGET_FLAGS.has(shortFlag)) {
-              noteUnread(`systemd-run uses restricted target option "${shortFlag}"`);
+              noteUnread(usesMore(shortFlag, 'systemd-run'));
               childState.cwdOpaque = true;
               childState.mutations += 1;
               systemdOpaqueTarget = true;
@@ -1675,7 +1688,7 @@ export function handleWrapperSpec(
             break;
           }
           if (spec.boolShortFlags && !spec.boolShortFlags.has(shortFlag)) {
-            noteUnread(`${prog} uses unrecognized short option "${shortFlag}" in "${w.value}"`);
+            noteUnread(cantTell(w.value, prog));
             childState.cwdOpaque = true;
             childState.mutations += 1;
             break;
@@ -1725,7 +1738,7 @@ export function handleWrapperSpec(
             continue;
           }
           if (prog === 'systemd-run' && SYSTEMD_OPAQUE_TARGET_FLAGS.has(flagName)) {
-            noteUnread(`systemd-run uses restricted target option "${flagName}"`);
+            noteUnread(usesMore(flagName, 'systemd-run'));
             childState.cwdOpaque = true;
             childState.mutations += 1;
             systemdOpaqueTarget = true;
@@ -1771,7 +1784,7 @@ export function handleWrapperSpec(
             }
             if (prog === 'bwrap') {
               if (flagName === '--args') {
-                noteUnread(`bwrap reads opaque arguments from --args fd "${valWord.value}"`);
+                noteUnread(usesMore('--args', 'bwrap'));
                 childState.cwdOpaque = true;
                 childState.mutations += 1;
               } else if (BWRAP_MOUNT_FLAGS.has(flagName)) {
@@ -1803,11 +1816,11 @@ export function handleWrapperSpec(
             }
             if (prog === 'firejail') {
               if (flagName === '--profile' || flagName === '--include') {
-                noteUnread(`firejail ${flagName} loads unverified profile/include file "${valWord.value}"`);
+                noteUnread(usesMore(`${flagName}=${valWord.value}`, 'firejail'));
                 childState.cwdOpaque = true;
                 childState.mutations += 1;
               } else if (flagName === '--shell' && (valWord.built || valWord.value !== 'none')) {
-                noteUnread(`firejail --shell overrides execution shell with "${valWord.value}"`);
+                noteUnread(runsOther(`--shell=${valWord.value}`, 'firejail'));
                 childState.cwdOpaque = true;
                 childState.mutations += 1;
               } else if (flagName === '--env') {
@@ -1834,23 +1847,23 @@ export function handleWrapperSpec(
                 childState.mutations += 1;
               } else if (flagName === '--qemu') {
                 if (valWord.built) {
-                  noteUnread(`proot --qemu executes dynamic emulator "${valWord.value}"`);
+                  noteUnread(onlyWhenRun(valWord.value, 'proot --qemu'));
                 }
                 walkText(valWord.value, childState, depth + 1);
               }
             }
             if (isGdbProg && GDB_SCRIPT_FLAGS.has(flagName)) {
               ranCommandFlag = true;
-              noteUnread(`${prog} ${flagName} executes commands from external script file "${valWord.value}"`);
+              noteUnread(runsFromElsewhere(prog, valWord.value || flagName));
             }
             if (prog === 'lldb' && LLDB_SCRIPT_FLAGS.has(flagName)) {
               ranCommandFlag = true;
-              noteUnread(`lldb ${flagName} executes commands from external script file "${valWord.value}"`);
+              noteUnread(runsFromElsewhere('lldb', valWord.value || flagName));
             }
             i += 1;
             continue;
           }
-          noteUnread(`${prog} uses unrecognized or abbreviated long option "${w.value}"`);
+          noteUnread(cantTell(w.value, prog));
           childState.cwdOpaque = true;
           childState.mutations += 1;
           const matchedCmdFlag = matchCommandLongFlagPrefix(flagName, spec);
@@ -1892,7 +1905,7 @@ export function handleWrapperSpec(
           }
           if (prog === 'firejail') {
             if (w.value === '--profile' || w.value === '--include') {
-              noteUnread(`firejail ${w.value} loads unverified profile/include directives`);
+              noteUnread(usesMore(w.value, 'firejail'));
               childState.cwdOpaque = true;
               childState.mutations += 1;
             } else if (FIREJAIL_MOUNT_FLAGS.has(w.value)) {
@@ -1907,7 +1920,7 @@ export function handleWrapperSpec(
           i += 1;
           continue;
         }
-        noteUnread(`${prog} uses unrecognized or abbreviated long option "${w.value}"`);
+        noteUnread(cantTell(w.value, prog));
         childState.cwdOpaque = true;
         childState.mutations += 1;
         sawUnrecognizedBareLongOpt = true;
@@ -1941,7 +1954,7 @@ export function handleWrapperSpec(
         && !spec.boolShortFlags.has(w.value)
         && !spec.attachedOptionalFlags?.has(w.value)
       ) {
-        noteUnread(`${prog} uses unrecognized short option "${w.value}"`);
+        noteUnread(cantTell(w.value, prog));
         childState.cwdOpaque = true;
         childState.mutations += 1;
       }
@@ -1949,7 +1962,7 @@ export function handleWrapperSpec(
       continue;
     }
     if (w.hasUnquotedGlob && canDynamicWordBeFlag(w.value, false, w.raw)) {
-      noteUnread(`${prog} uses globbed option "${w.value}"`);
+      noteUnread(onlyWhenRun(w.value, prog));
       childState.cwdOpaque = true;
       childState.mutations += 1;
       sawUnrecognizedBareLongOpt = true;
@@ -1992,7 +2005,7 @@ export function handleWrapperSpec(
         break;
       }
       if (w.built) {
-        noteUnread(`${prog} uses dynamic positional/option "${w.value}"`);
+        noteUnread(onlyWhenRun(w.value, prog));
       }
       consumedPos += 1;
       i += 1;
@@ -2017,7 +2030,7 @@ export function handleWrapperSpec(
         debuggerTargetWords.push(w);
       }
       if (w.built) {
-        noteUnread(`${prog} uses dynamic argument/option "${w.value}"`);
+        noteUnread(onlyWhenRun(w.value, prog));
       }
       i += 1;
       continue;
@@ -2031,23 +2044,23 @@ export function handleWrapperSpec(
   ) {
     childState.cwdOpaque = true;
   }
-  const inspectWrapperStdinShell = (wrapperName: string, unreadMessage?: string): void => {
+  const inspectWrapperStdinShell = (wrapperName: string): void => {
     for (const redir of redirects) {
       const op = stripRedirectFdPrefix(redir.operator);
       if (op === '<' || op === '<>') {
         inspectScriptFile(redir.target, childState, depth, false, false, true);
       } else if (op === '<<<') {
         if (redir.target.built) {
-          noteUnread(`${wrapperName} shell session reads commands from dynamic here-string (<<<)`);
+          noteUnread(runsFromElsewhere(wrapperName, redir.operator));
         }
         if (redir.target.value.trim()) {
           walkText(redir.target.value, childState, depth + 1);
         }
       } else if (op.startsWith('<<') || op === '<&') {
-        noteUnread(`${wrapperName} shell session reads commands from here-document/fd redirect (${redir.operator})`);
+        noteUnread(runsFromElsewhere(wrapperName, redir.operator));
       }
     }
-    noteUnread(unreadMessage ?? `${wrapperName} shell session reads commands from standard input`);
+    noteUnread(runsFromElsewhere(wrapperName));
   };
   if (prog === 'exec' && i >= workRest.length && hasInputRedirect(redirects)) {
     // Bare `exec < file` / `exec <<< "..."` persistently redirects stdin for the rest of the current shell!
@@ -2062,7 +2075,7 @@ export function handleWrapperSpec(
       return;
     }
     if (tail.some((w) => w.built)) {
-      noteUnread(`${prog} shell session executes dynamic command`);
+      noteUnread(onlyWhenRun(tail.map((w) => w.value).join(' '), prog));
     }
     const shellPiped = optionsWalk?.pipedStdin === true || hasInputRedirect(redirects);
     if (tail.length === 1) {
@@ -2091,7 +2104,7 @@ export function handleWrapperSpec(
     if (sgCommands.length > 0) {
       for (const cmdWord of sgCommands) {
         if (cmdWord.built) {
-          noteUnread(`sg executes dynamic command "${cmdWord.value}"`);
+          noteUnread(onlyWhenRun(cmdWord.value, 'sg'));
         }
         walkText(cmdWord.value, childState, depth + 1, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
       }
@@ -2200,7 +2213,7 @@ export function handleWrapperSpec(
     return;
   }
   if (prog === 'script' && !ranCommandFlag) {
-    inspectWrapperStdinShell('script', 'script session without -c reads commands from standard input');
+    inspectWrapperStdinShell('script');
     return;
   }
   if (isGdbProg || prog === 'lldb') {
@@ -2242,7 +2255,7 @@ export function handleWrapperSpec(
       }
     }
     if (!debuggerQueryOnly && (!debuggerBatchMode || optionsWalk?.pipedStdin === true || hasInputRedirect(redirects))) {
-      inspectWrapperStdinShell(prog, `${prog} session reads commands from standard input`);
+      inspectWrapperStdinShell(prog);
     }
     return;
   }
@@ -2292,7 +2305,7 @@ export function handleWrapperSpec(
     if ((prog === 'watch' && !watchExecMode) || (prog === 'entr' && entrShellMode) || (prog === 'watchexec' && !watchexecNoShell)) {
       const restSlice = workRest.slice(i);
       if (restSlice.some((w) => w.built)) {
-        noteUnread(`${prog} executes dynamic command string`);
+        noteUnread(onlyWhenRun(restSlice.map((w) => w.value).join(' '), prog));
       }
       const runShellTail = (cand: readonly ShellWord[], targetState: WalkState): void => {
         if (cand.length === 1) {
@@ -2327,7 +2340,7 @@ export function handleWrapperSpec(
           if (xw.value === '--') break;
           if (xw.built) {
             dynamicReplace = true;
-            noteUnread('xargs uses dynamic option');
+            noteUnread(onlyWhenRun(xw.value, 'xargs'));
           }
           if (xw.value === '--replace') {
             replaceToken = '{}';
@@ -2348,13 +2361,13 @@ export function handleWrapperSpec(
               const flagName = xw.value.slice(0, eq);
               if (!spec.valueFlags?.has(flagName) && !spec.optionalLongFlags?.has(flagName)) {
                 dynamicReplace = true;
-                noteUnread(`xargs uses unrecognized or abbreviated long option "${xw.value}"`);
+                noteUnread(cantTell(xw.value, 'xargs'));
               }
             } else if (spec.valueFlags?.has(xw.value)) {
               if (xi + 1 < i) xi += 1;
             } else if (!spec.boolLongFlags?.has(xw.value) && !spec.optionalLongFlags?.has(xw.value)) {
               dynamicReplace = true;
-              noteUnread(`xargs uses unrecognized or abbreviated long option "${xw.value}"`);
+              noteUnread(cantTell(xw.value, 'xargs'));
             }
             continue;
           }
@@ -2369,7 +2382,7 @@ export function handleWrapperSpec(
                   const tokWord = workRest[xi + 1]!;
                   if (tokWord.built) {
                     dynamicReplace = true;
-                    noteUnread(`xargs ${sf} uses dynamic replace token`);
+                    noteUnread(onlyWhenRun(tokWord.value, `xargs ${sf}`));
                   }
                   replaceToken = tokWord.value;
                   xi += 1;

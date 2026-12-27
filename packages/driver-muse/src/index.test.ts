@@ -206,11 +206,11 @@ describe('driver-muse', () => {
     await stdoutReleased;
 
     await expect(session.sendTurn('turn 2', callbacks, new AbortController().signal))
-      .rejects.toThrow(/disconnected.*fatal muse crash between turns/i);
+      .rejects.toThrow('Muse has ended. It said last: fatal muse crash between turns');
     await expect(session.steer!('steer after eof'))
-      .rejects.toThrow(/disconnected.*fatal muse crash between turns/i);
+      .rejects.toThrow('Muse has ended. It said last: fatal muse crash between turns');
     await expect(session.setModel!('meta/llama-4-scout'))
-      .rejects.toThrow(/disconnected.*fatal muse crash between turns/i);
+      .rejects.toThrow('Muse has ended. It said last: fatal muse crash between turns');
 
     await session.stop();
     expect(killCount).toBeGreaterThan(0);
@@ -721,7 +721,7 @@ describe('driver-muse', () => {
       sessionId: 's-muse-r12-crash',
       resumeSessionId: 'muse-resumed-1',
       cwd: '/tmp',
-    })).rejects.toThrow(/disconnected/i);
+    })).rejects.toThrow('has ended');
     expect(crashCase.getKilled()).toBeGreaterThan(0);
 
     const errCase = makeDriver('rpc-error');
@@ -852,7 +852,7 @@ describe('driver-muse', () => {
         'after gap',
         { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
         new AbortController().signal,
-      )).rejects.toThrow(/disconnected/i);
+      )).rejects.toThrow('has to be opened again');
       await session.stop();
     }
 

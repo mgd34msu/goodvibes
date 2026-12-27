@@ -32,6 +32,14 @@
       "types": "./src/failed-modules.ts",
       "default": "./src/failed-modules.ts"
     },
+    "./file-head": {
+      "types": "./src/file-head.ts",
+      "default": "./src/file-head.ts"
+    },
+    "./file-text": {
+      "types": "./src/file-text.ts",
+      "default": "./src/file-text.ts"
+    },
     "./fleet-rows": {
       "types": "./src/fleet-rows.ts",
       "default": "./src/fleet-rows.ts"
@@ -76,6 +84,10 @@
       "types": "./src/panel-table.ts",
       "default": "./src/panel-table.ts"
     },
+    "./pipes": {
+      "types": "./src/pipes.ts",
+      "default": "./src/pipes.ts"
+    },
     "./plugin-screen": {
       "types": "./src/plugin-screen.ts",
       "default": "./src/plugin-screen.ts"
@@ -95,6 +107,10 @@
     "./provider-settings": {
       "types": "./src/provider-settings.ts",
       "default": "./src/provider-settings.ts"
+    },
+    "./purchases": {
+      "types": "./src/purchases.ts",
+      "default": "./src/purchases.ts"
     },
     "./recorder-failure": {
       "types": "./src/recorder-failure.ts",
@@ -131,6 +147,10 @@
     "./spoken-text": {
       "types": "./src/spoken-text.ts",
       "default": "./src/spoken-text.ts"
+    },
+    "./ssh-names": {
+      "types": "./src/ssh-names.ts",
+      "default": "./src/ssh-names.ts"
     },
     "./ssh-runs": {
       "types": "./src/ssh-runs.ts",

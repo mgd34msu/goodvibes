@@ -21,6 +21,7 @@ import {
   isDangerousEnvKey,
   SANDBOX_TLS_OVERRIDE_ENV_KEYS,
   SECRET_ENV_PATTERN,
+  sshAgentFor,
   stripDynamicLinkerEnv,
 } from './env.ts';
 import { removeTreeSync } from './fs-safety.ts';
@@ -28,8 +29,8 @@ import { endCommand, endLeftGroup } from './ending-commands.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
 import type { ForGit } from './git-box.ts';
 import { listenForPushes } from './git-pushes.ts';
-import { quote } from './git-relay.ts';
 import type { GitPush } from './git-reports.ts';
+import { openGitServers, type GitServers, type GitServersFor } from './git-servers.ts';
 import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
 import { startExpendable, watchMemory } from './memory-shortage.ts';
@@ -37,6 +38,7 @@ import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace
 import { Progress, STUCK_AFTER_MS } from './progress.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { temporaryPath } from './session-folder.ts';
+import { quote } from './shell.ts';
 import { hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
@@ -187,6 +189,8 @@ export interface ContainedRunOptions {
   readonly onStart?: ((pid: number) => void) | undefined;
   /** The folder of the session, for `pushes` of the result: see `listenForPushes`. */
   readonly pushesOf?: string | undefined;
+  /** What the command may reach with the sign-in of the person, in a sandbox with a network. */
+  readonly gitServers?: GitServersFor | undefined;
   readonly boundary?: 'required' | 'host-allowed' | undefined;
   readonly isolateNetwork?: boolean | undefined;
   readonly useBubblewrap?: boolean | undefined;
@@ -325,8 +329,10 @@ export async function runContained(
   let onAbort: (() => void) | undefined;
   let release: (() => readonly string[]) | undefined;
   let hearPushes: ReturnType<typeof listenForPushes>;
+  let servers: GitServers | undefined;
 
   try {
+    if (options.gitServers && wantsSandbox && !options.isolateNetwork) servers = await openGitServers(options.gitServers);
     const given = {
       ...options.env,
       ...(tmp ? { TMPDIR: tmp, TEMP: tmp, TMP: tmp } : {}),
@@ -358,27 +364,34 @@ export async function runContained(
       sessionFolder: options.sessionFolder,
       homeFolder: options.homeFolder,
       settingsFolder: options.settingsFolder,
+      serversFolder: servers?.folder,
       noOtherPrograms: options.noOtherPrograms,
       isDetached: true,
+      isAwaited: true,
       resourceLimits: options.resourceLimits,
     });
     const { cmd, sandboxedWithBwrap, processesAbove, sandboxBackend, containmentStatus, containmentWarning } = wrapped;
     release = wrapped.release;
     hearPushes = listenForPushes(wrapped, options.pushesOf, env);
+    servers?.addTo(env, wrapped);
 
     let timedOut = false;
     let aborted = false;
 
     const hasRunOut = watchMemory();
     const mark = options.exactEnv ? {} : markForCommand(wrapped);
+    const keys = options.exactEnv || options.replaceEnv ? {} : sshAgentFor(containmentStatus);
     const start = () => startMarked(mark, (descriptors) => Bun.spawn(cmd, {
       cwd,
-      env: { ...env, ...mark },
+      env: { ...keys, ...env, ...mark },
       stdio: [options.input ?? 'ignore', 'pipe', 'pipe', ...descriptors],
       detached: true,
     }));
     const proc = startIn(cwd, () => (options.typedByUser ? start() : startExpendable(start)));
-    void proc.exited.finally(() => hasFinished(mark));
+    void proc.exited.finally(() => {
+      hasFinished(mark);
+      servers?.end();
+    });
 
     const readerKillController = new AbortController();
     let isEnding = false;
@@ -422,7 +435,8 @@ export async function runContained(
       readOutput(proc.stderr, options.onErrorOutput),
       proc.exited,
     ]);
-    const newFileNotes = [...(release?.() ?? []), ...(wrapped.explain?.(`${stdoutRes.text}\n${stderrRes.text}`) ?? [])];
+    const said = `${stdoutRes.text}\n${stderrRes.text}`;
+    const newFileNotes = [...(release?.() ?? []), ...(wrapped.explain?.(said) ?? []), ...(servers?.notes(said) ?? [])];
     const pushes = hearPushes?.();
     hearPushes = undefined;
     return {
@@ -446,6 +460,7 @@ export async function runContained(
   } finally {
     release?.();
     void hearPushes?.();
+    servers?.end();
     if (timer) clearTimeout(timer);
     if (onAbort) options.signal?.removeEventListener('abort', onAbort);
     if (madeTmpDir) {
@@ -584,6 +599,22 @@ export interface ContainedProcessHandle {
 }
 
 /**
+ * The input of a program. When the program ends in the middle of a write, the promise of that write rejects, mostly
+ * where nobody waits for it, and a rejection that nobody takes ends GoodVibes. Whoever awaits the write still hears of it.
+ */
+export function inputOf(stdin: NonNullable<ContainedProcessHandle['stdin']>): NonNullable<ContainedProcessHandle['stdin']> {
+  const taken = (written: unknown): unknown => {
+    if (written instanceof Promise) written.catch(() => {});
+    return written;
+  };
+  return {
+    write: (data) => taken(stdin.write(data)),
+    flush: () => taken(stdin.flush?.()),
+    end: () => taken(stdin.end?.()),
+  };
+}
+
+/**
  * Single canonical long-running subprocess launcher used by ALL external CLI harnesses
  * (`claude-code`, `codex`, `opencode`, `muse`, `acp`) and local plugins:
  * - enforces `assertSafeWorkspaceDir(cwd)`
@@ -691,6 +722,7 @@ export function spawnContainedProcess(
     const launcher = useSandbox ? undefined : options.launcher;
     // Whoever starts something on the host has its own way to end what that has started.
     const mark = useSandbox && !options.exactEnv ? markForCommand(wrapped) : {};
+    const keys = useSandbox && !options.exactEnv ? sshAgentFor(wrapped.containmentStatus) : {};
     const proc = startIn(safeCwd, () => startExpendable(() => (launcher
       ? startMarked(launcher.mark, (descriptors) => Bun.spawn([...launcher.argv, ...wrapped.cmd], {
           cwd: safeCwd,
@@ -700,7 +732,7 @@ export function spawnContainedProcess(
         }))
       : startMarked(mark, (descriptors) => Bun.spawn([...(options.around ?? []), ...wrapped.cmd], {
           cwd: safeCwd,
-          env: { ...cleanEnv, ...mark },
+          env: { ...keys, ...cleanEnv, ...mark },
           stdio: [options.stdin ?? 'pipe', options.stdout ?? 'pipe', options.stderr ?? 'pipe', ...descriptors],
           detached: true,
         })))));
@@ -724,7 +756,7 @@ export function spawnContainedProcess(
 
     handle = {
       pid: proc.pid,
-      stdin: options.stdin === 'ignore' ? undefined : proc.stdin,
+      stdin: options.stdin === 'ignore' || !proc.stdin ? undefined : inputOf(proc.stdin),
       stdout: options.stdout === 'ignore' ? undefined : proc.stdout,
       stderr: options.stderr === 'ignore' ? undefined : proc.stderr,
       exited,

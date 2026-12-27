@@ -22,6 +22,7 @@ import {
   isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
   PEER_DENIED_EVENT_DOMAINS,
+  requestLoginStorage,
   requestOriginStorage,
   requestPrincipalStorage,
   requestRelayedStorage,
@@ -70,6 +71,7 @@ export function createBunWebsocketHandler(
         try { ws.close(1001, 'Daemon shutting down'); } catch { /* already closed */ }
         return;
       }
+      if (ws.data.previewSocket) return ws.data.previewSocket.opened({ send: (bytes) => ws.send(bytes), close: () => ws.close() });
       const principal = ws.data.principal;
       if (!principal) {
         try { ws.close(4001, 'Unauthorized'); } catch { /* already closed */ }
@@ -687,11 +689,15 @@ export function createBunWebsocketHandler(
               : ws.data.isRelayed === true
                 ? (ws.data.transport === 'paired-channel' ? 'paired-channel' : 'remote-unpaired')
                 : (ws.data.transport ?? 'remote-unpaired');
+          const { rawToken, authSource, cookieId, presentedRelayCode: relayCode } = ws.data;
+          const isRelayed = ws.data.isRelayed === true;
           return requestPrincipalStorage.run(livePrincipal, () =>
-            requestTransportStorage.run(liveTransport, () =>
-              requestRpcTransportStorage.run('ws', () =>
-                requestRelayedStorage.run(ws.data.isRelayed === true, () =>
-                  requestOriginStorage.run(ws.data.allowedOrigin ?? null, fn),
+            requestLoginStorage.run({ principal: livePrincipal, rawToken, authSource, cookieId, relayCode, isRelayed }, () =>
+              requestTransportStorage.run(liveTransport, () =>
+                requestRpcTransportStorage.run('ws', () =>
+                  requestRelayedStorage.run(isRelayed, () =>
+                    requestOriginStorage.run(ws.data.allowedOrigin ?? null, fn),
+                  ),
                 ),
               ),
             ),
@@ -708,6 +714,7 @@ export function createBunWebsocketHandler(
       }
     },
     message(ws, message) {
+      if (ws.data.previewSocket) return ws.data.previewSocket.said(message);
       const closeNow = (code: number, reason: string): void => {
         if (ws.data.closeSocket) {
           ws.data.closeSocket(code, reason);
@@ -841,9 +848,11 @@ export function createBunWebsocketHandler(
         ws.data.tunnelSession?.onWsDrain();
         return;
       }
+      ws.data.previewSocket?.hasRoom();
       ws.data.outbox?.notifyDrain();
     },
     close(ws) {
+      ws.data.previewSocket?.closed();
       ws.data.invalidateAuthCache?.();
       ws.data.invalidateAuthCache = undefined;
       ws.data.refreshAuthCache = undefined;

@@ -18,8 +18,7 @@ import {
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 /**
- * Full bidirectional ACP Agent / Server host (`goodvibes acp`) lifted from
- * `main@0793f5bee:platform/acp/agent.ts`:
+ * Full bidirectional ACP Agent / Server host (`goodvibes acp`):
  * - Supports `initialize`, `authenticate`, `session/new` (with stdio MCP translation + http/sse MCP rejection),
  *   `session/load`, `session/close`, `session/prompt`, `session/cancel`
  * - Enforces single-flight prompt per session & tracks `submitting` cancel race cleanly

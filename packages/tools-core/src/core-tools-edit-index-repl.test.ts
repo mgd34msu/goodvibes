@@ -95,7 +95,7 @@ describe('edit-match non-overlapping spans, CRLF nearestWindows, near_line ties,
     });
     expect(spaced.status).toBe('applied');
     expect(spaced.replacements).toBe(2);
-    expect(spaced.updatedContent).toBe('BARBAR ');
+    expect(spaced.updatedContent).toBe(' BARBAR ');
   });
 
   test('nearestWindows and fuzzy_line preserve CRLF endings and trailing newline boundaries', async () => {

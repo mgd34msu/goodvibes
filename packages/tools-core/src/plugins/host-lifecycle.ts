@@ -116,6 +116,15 @@ import {
   runWithPluginWorkspaceRoot,
 } from './workspace-context.ts';
 
+interface BesideTheOthers {
+  readonly fingerprint: string;
+  readonly end: AbortController;
+  /** Settles when it runs, has failed or was ended. */
+  readonly over: Promise<void>;
+  /** The same, or that it asks the user something. */
+  readonly overOrAsks: Promise<void>;
+}
+
 export interface PluginHostLifecycleContext extends PluginHostDispatchContext, HostConfinementContext {
   readonly ecosystemDir: string;
   readonly trustStorePath: string;
@@ -131,8 +140,8 @@ export interface PluginHostLifecycleContext extends PluginHostDispatchContext, H
   readonly unwanted: Set<string>;
   /** Ends the loading of a plugin that is being loaded now. */
   readonly beingLoaded: Map<string, AbortController>;
-  /** Of these, the ones that ask the user something before they are up. The others are loaded beside them. */
-  readonly asking: Map<string, { readonly fingerprint: string; readonly end: AbortController; readonly over: Promise<void> }>;
+  /** Of these, the ones that others don't wait for: they ask the user something, or the version before them still saves. */
+  readonly beside: Map<string, BesideTheOthers>;
   /** Those that are gone only until their new version has begun, or they themselves again, with their capabilities. */
   readonly replacing: Map<string, readonly string[]>;
   /** Those that end and still save what they want to keep. */
@@ -238,7 +247,8 @@ export async function performUnloadPlugin(
   if (active) {
     await endPlugin(ctx, active);
     if (ctx.isDisposed()) return true;
-    setStopped(ctx, active, UNLOADED);
+    // Meanwhile it can have been loaded again.
+    if (ctx.statuses.get(pluginKey)?.reason === SAVING) setStopped(ctx, active, UNLOADED);
     unloadedPlugin = true;
   }
 
@@ -252,18 +262,21 @@ export async function performUnloadPlugin(
   return unloadedPlugin || unloadedBundle;
 }
 
-/** Ends the start of a plugin that waits for an answer of the user. */
-async function endAsking(ctx: PluginHostLifecycleContext, pluginId: string): Promise<void> {
-  const asking = ctx.asking.get(pluginId);
-  asking?.end.abort();
-  await asking?.over;
+/** Ends the start of a plugin that goes on beside the others. */
+async function endBeside(ctx: PluginHostLifecycleContext, pluginId: string): Promise<void> {
+  const beside = ctx.beside.get(pluginId);
+  beside?.end.abort();
+  await beside?.over;
 }
 
-/** For one that can't go on running. It keeps its files for its end, unless its rights were taken away. */
-async function deactivateAndUnloadPlugin(ctx: PluginHostLifecycleContext, pluginId: string, keepsFiles = true): Promise<void> {
-  await endAsking(ctx, pluginId);
+/**
+ * For one that can't go on running. It keeps its files for its end, unless its rights were taken away. It can still be
+ * saving afterwards (`ctx.saving`).
+ */
+async function stopPlugin(ctx: PluginHostLifecycleContext, pluginId: string, keepsFiles = true): Promise<void> {
+  await endBeside(ctx, pluginId);
   const active = ctx.activePlugins.get(pluginId);
-  if (active) await endPlugin(ctx, active, { keepsFiles });
+  if (active) void endPlugin(ctx, active, { keepsFiles });
 }
 
 function findToolOwner(
@@ -365,16 +378,18 @@ function findChannelOwner(
 
 /**
  * Both get `kind:id`. Of the installed ones, only those are loaded for which `isMeant`. A new version that did not start is
- * tried again only when it `isAskedFor`, as the one before has to end for that.
+ * tried again only when it `isAskedFor`, as the one before has to end for that. Settles when the next ones can be loaded.
+ * What it gives are those asked for that still go on beside them then: each settles when it is up, has failed or asks the user something.
  */
 export async function performPluginReload(
   ctx: PluginHostLifecycleContext,
   isMeant: (key: string) => boolean = () => true,
   isAskedFor: (key: string) => boolean = () => true,
-): Promise<readonly PluginRuntimeStatus[]> {
+): Promise<readonly Promise<void>[]> {
   if (ctx.isDisposed()) {
     throw new Error('PluginRuntimeHost has been disposed.');
   }
+  const goingOn: Promise<void>[] = [];
 
   const all = listInstalledBundles(ctx.ecosystemDir);
   for (const key of ctx.unwanted) {
@@ -385,11 +400,11 @@ export async function performPluginReload(
 
   // 1. Managed policy kill switch: quarantine all plugins & non-plugin bundles and load zero
   if (!ctx.allowThirdPartyPlugins) {
-    for (const activeId of [...ctx.activePlugins.keys(), ...ctx.asking.keys()]) {
-      await deactivateAndUnloadPlugin(ctx, activeId, false);
-      if (ctx.isDisposed()) return ctx.getStatus();
+    for (const activeId of [...ctx.activePlugins.keys(), ...ctx.beside.keys()]) {
+      await stopPlugin(ctx, activeId, false);
+      if (ctx.isDisposed()) return goingOn;
     }
-    if (ctx.isDisposed()) return ctx.getStatus();
+    if (ctx.isDisposed()) return goingOn;
     ctx.statuses.clear();
     for (const receipt of installed) {
       ctx.statuses.set(
@@ -405,17 +420,17 @@ export async function performPluginReload(
       );
     }
     await ctx.bundleLoader.reload();
-    return ctx.getStatus();
+    return goingOn;
   }
 
   // 2. Unload any previously active or tracked plugins that were uninstalled
-  for (const activeId of [...ctx.activePlugins.keys(), ...ctx.asking.keys()]) {
+  for (const activeId of [...ctx.activePlugins.keys(), ...ctx.beside.keys()]) {
     if (!installedIds.has(activeId)) {
-      await deactivateAndUnloadPlugin(ctx, activeId);
-      if (ctx.isDisposed()) return ctx.getStatus();
+      await stopPlugin(ctx, activeId);
+      if (ctx.isDisposed()) return goingOn;
     }
   }
-  if (ctx.isDisposed()) return ctx.getStatus();
+  if (ctx.isDisposed()) return goingOn;
   for (const trackedId of [...ctx.statuses.keys()]) {
     if (!installedIds.has(trackedId)) {
       ctx.statuses.delete(trackedId);
@@ -452,18 +467,20 @@ export async function performPluginReload(
         yield receipt;
         isOver = true;
       } finally {
-        const wasReplaced = ctx.replacing.delete(receipt.id);
-        // One that asks the user something first tells it itself when it is up.
-        if ((wasReplaced || (wasLoading && isOver)) && !ctx.asking.has(receipt.id)) ctx.callbacks.onPluginSettled?.(receipt.id);
+        // One that goes on beside the others tells it itself when it is up.
+        if (!ctx.beside.has(receipt.id)) {
+          const wasReplaced = ctx.replacing.delete(receipt.id);
+          if (wasReplaced || (wasLoading && isOver)) ctx.callbacks.onPluginSettled?.(receipt.id);
+        }
       }
     }
   };
 
   const isStopped = (receipt: InstalledBundleReceipt): boolean => {
     if (!ctx.unwanted.has(`plugin:${receipt.id}`)) return false;
-    // One that still runs is ended by the unload itself.
-    if (ctx.activePlugins.has(receipt.id)) return true;
     const known = ctx.statuses.get(receipt.id);
+    // One that still runs or saves is ended by the unload itself.
+    if (ctx.activePlugins.has(receipt.id) || known?.reason === SAVING) return true;
     ctx.statuses.set(
       receipt.id,
       buildInactivePluginStatus({
@@ -484,7 +501,7 @@ export async function performPluginReload(
     if (isStopped(receipt)) continue;
 
     if (!isBundleAllowedByPolicy(receipt.id, 'plugin', ctx.allowedPluginsSet)) {
-      await deactivateAndUnloadPlugin(ctx, receipt.id, false);
+      await stopPlugin(ctx, receipt.id, false);
       if (ctx.isDisposed()) break;
       setQuarantinedReceipt(receipt, REFUSED_BY_POLICY);
       continue;
@@ -492,7 +509,7 @@ export async function performPluginReload(
 
     const installDir = resolveConfinedInstallDir(ctx.ecosystemDir, receipt.installDir);
     if (!installDir) {
-      await deactivateAndUnloadPlugin(ctx, receipt.id);
+      await stopPlugin(ctx, receipt.id);
       if (ctx.isDisposed()) break;
       setQuarantinedReceipt(receipt, FOLDER_ELSEWHERE);
       continue;
@@ -509,7 +526,7 @@ export async function performPluginReload(
         shouldCapture: (relPosix) => relPosix === 'goodvibes-bundle.json' || relPosix === 'manifest.json',
       });
     } catch (err) {
-      await deactivateAndUnloadPlugin(ctx, receipt.id);
+      await stopPlugin(ctx, receipt.id);
       if (ctx.isDisposed()) break;
       setQuarantinedReceipt(receipt, filesNotRead(err));
       continue;
@@ -517,7 +534,7 @@ export async function performPluginReload(
 
     const manifestRead = readBundleManifestFromSnapshot(snapshot);
     if (!manifestRead.ok || manifestRead.manifest.id !== receipt.id) {
-      await deactivateAndUnloadPlugin(ctx, receipt.id);
+      await stopPlugin(ctx, receipt.id);
       if (ctx.isDisposed()) break;
       setQuarantinedReceipt(
         receipt,
@@ -534,7 +551,7 @@ export async function performPluginReload(
       manifest.minRuntimeVersion,
     );
     if (!runtimeCheck.ok) {
-      await deactivateAndUnloadPlugin(ctx, receipt.id);
+      await stopPlugin(ctx, receipt.id);
       if (ctx.isDisposed()) break;
       setQuarantinedReceipt(receipt, runtimeCheck.reason, {
         id: manifest.id,
@@ -546,7 +563,7 @@ export async function performPluginReload(
 
     const entryRes = resolvePluginEntryFileFromSnapshot(snapshot, manifestRead.raw);
     if (!entryRes.ok) {
-      await deactivateAndUnloadPlugin(ctx, receipt.id);
+      await stopPlugin(ctx, receipt.id);
       if (ctx.isDisposed()) break;
       setQuarantinedReceipt(receipt, entryRes.reason, { id: manifest.id, displayName: manifest.name, version: manifest.version });
       continue;
@@ -558,7 +575,7 @@ export async function performPluginReload(
     const resolvedTrust = trustStore.tierForSnapshot(manifest.id, snapshot, 'plugin');
     if (resolvedTrust.effectiveTier === 'untrusted') {
       // When only the files on the disk are others, the one that runs is still the one that was trusted.
-      await deactivateAndUnloadPlugin(ctx, manifest.id, resolvedTrust.unappliedTier !== undefined);
+      await stopPlugin(ctx, manifest.id, resolvedTrust.unappliedTier !== undefined);
       if (ctx.isDisposed()) break;
       setQuarantinedReceipt(receipt, notTrusted(resolvedTrust), { id: manifest.id, displayName: manifest.name, version: manifest.version });
       continue;
@@ -576,7 +593,7 @@ export async function performPluginReload(
     const plan = planBundleActivation(manifest, { trustTier: effectiveTier });
     const isAsTrusted = ctx.activePlugins.get(manifest.id)?.trustTier === effectiveTier;
     if (plan.quarantine.required) {
-      await deactivateAndUnloadPlugin(ctx, manifest.id, isAsTrusted);
+      await stopPlugin(ctx, manifest.id, isAsTrusted);
       if (ctx.isDisposed()) break;
       ctx.statuses.set(
         manifest.id,
@@ -600,9 +617,12 @@ export async function performPluginReload(
       caps: plan.activeCapabilities,
     });
 
-    const asking = ctx.asking.get(manifest.id);
-    if (asking?.fingerprint === fingerprint && !asking.end.signal.aborted) continue;
-    await endAsking(ctx, manifest.id);
+    const onItsWay = ctx.beside.get(manifest.id);
+    if (onItsWay?.fingerprint === fingerprint && !onItsWay.end.signal.aborted) {
+      if (isAskedFor(`plugin:${manifest.id}`)) goingOn.push(onItsWay.overOrAsks);
+      continue;
+    }
+    await endBeside(ctx, manifest.id);
     if (ctx.isDisposed()) break;
 
     const prior = ctx.activePlugins.get(manifest.id);
@@ -612,7 +632,7 @@ export async function performPluginReload(
       continue;
     }
     if (prior && !isLiveActive(prior)) {
-      await deactivateAndUnloadPlugin(ctx, manifest.id);
+      await stopPlugin(ctx, manifest.id);
       if (ctx.isDisposed()) break;
     }
 
@@ -627,14 +647,13 @@ export async function performPluginReload(
         plan.activeCapabilities,
       );
     if (downgraded) {
-      await deactivateAndUnloadPlugin(ctx, manifest.id, isAsTrusted);
+      await stopPlugin(ctx, manifest.id, isAsTrusted);
       if (ctx.isDisposed()) break;
     }
-    // One that was stopped while it was being replaced can still be saving.
-    await Promise.all([...ctx.saving].map(([one, saved]) => (one.id === manifest.id ? saved : undefined)));
-    if (ctx.isDisposed()) break;
     // While the one before it ended, a stop found nothing to end.
     if (isStopped(receipt)) continue;
+    // One that was stopped just now, or while it was being replaced, can still be saving.
+    const stillSaving = [...ctx.saving].flatMap(([one, saved]) => (one.id === manifest.id ? [saved] : []));
     const older = ctx.activePlugins.get(manifest.id);
     if (older?.newer?.fingerprint === fingerprint && !isAskedFor(`plugin:${manifest.id}`)) {
       ctx.statuses.set(manifest.id, buildActivePluginStatus(older));
@@ -648,6 +667,7 @@ export async function performPluginReload(
       const saved = endPlugin(ctx, older);
       setStarting(ctx, manifest, effectiveTier, older.instance.hasDeactivate ? OLDER_SAVES : undefined);
       try { ctx.callbacks.onPluginEnded?.(manifest.id); } catch { /* best-effort */ }
+      if (older.instance.hasDeactivate) goOnBeside();
       await saved;
     });
     const start = {
@@ -660,17 +680,28 @@ export async function performPluginReload(
       fingerprint,
     };
     const asks = Promise.withResolvers<void>();
+    const letsOthersGo = Promise.withResolvers<void>();
     const end = new AbortController();
-    /** From its first question on, the others are loaded beside it. */
+    /** From here on, the others are loaded beside it. */
+    const goOnBeside = (): void => {
+      if (ctx.beside.has(manifest.id)) return;
+      const overOrAsks = Promise.race([started, asks.promise]).catch(() => { /* `over` tells it */ });
+      ctx.beside.set(manifest.id, { fingerprint, end, over: started, overOrAsks });
+      if (isAskedFor(`plugin:${manifest.id}`)) goingOn.push(overOrAsks);
+      letsOthersGo.resolve();
+    };
     const onQuestion = (): void => {
-      if (ctx.asking.has(manifest.id)) return;
-      ctx.asking.set(manifest.id, { fingerprint, end, over: started });
+      goOnBeside();
       ctx.replacing.delete(manifest.id);
       asks.resolve();
     };
     const startOrGoBack = async (): Promise<void> => {
-      // Nothing waits from here until it can be ended.
-      ctx.beingLoaded.set(manifest.id, end);
+      if (stillSaving.length > 0) {
+        setStarting(ctx, manifest, effectiveTier, OLDER_SAVES);
+        const ended = new Promise<void>((resolve) => { end.signal.addEventListener('abort', () => resolve(), { once: true }); });
+        await Promise.race([Promise.all(stillSaving), ended]);
+        if (ctx.isDisposed() || end.signal.aborted) return;
+      }
       const why = await startPlugin(start, { snapshot }, { end: end.signal, onQuestion, makeWay });
       if (why === undefined || ctx.isDisposed() || end.signal.aborted) return;
       let reason = why;
@@ -699,21 +730,26 @@ export async function performPluginReload(
         }),
       );
     };
+    // Nothing waits from here until it can be ended.
+    ctx.beingLoaded.set(manifest.id, end);
     const started = startOrGoBack().finally(() => {
       ctx.beingLoaded.delete(manifest.id);
-      if (!ctx.asking.delete(manifest.id) || ctx.isDisposed()) return;
+      if (!ctx.beside.delete(manifest.id)) return;
+      ctx.replacing.delete(manifest.id);
+      if (ctx.isDisposed()) return;
       try { ctx.callbacks.onPluginSettled?.(manifest.id); } catch { /* best-effort */ }
     });
-    await Promise.race([started, asks.promise]);
+    if (stillSaving.length > 0) goOnBeside();
+    await Promise.race([started, letsOthersGo.promise]);
   }
 
   // 4. Reload non-plugin bundles (skill, hook-pack, policy-pack)
   if (ctx.isDisposed()) {
-    return ctx.getStatus();
+    return goingOn;
   }
   await ctx.bundleLoader.reload(isMeant);
 
-  return ctx.getStatus();
+  return goingOn;
 
   /**
    * Starts a plugin, until `end` ends that. `makeWay` ends the one that runs in its place: it is called when the new one's

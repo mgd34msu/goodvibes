@@ -17,7 +17,7 @@ Cycle autonomy live in the TUI with `Shift+Tab`, adjust it in `/autonomy` or `/s
 | `max` | `just-vibes` | Runs everything without a card, except purchases, and without a decision model. Only the `never-run` list, your own deny rules and those of policy packs refuse something |
 | `yolo` | `yolo` | Like `max`, and it also skips your saved deny rules and those of policy packs (requires explicit opt-in confirmation in UI). A tool turned off for the session, as `--disallowed-tools` does, stays off |
 
-At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing (unless you switch off **Sandbox for Commands** in the settings), SSRF guards, and payment-card containment stay in force. You are asked about every purchase at every stop, see [Purchases](#purchases).
+At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing (unless you switch off **Sandbox for Commands** in the settings), SSRF guards, and payment-card containment stay in force. You are asked about every purchase at every stop, see [Purchases](#purchases). What opens or unlocks something in your home through [Home Assistant](modules-and-mcp.md#personal-channels--smart-home-8) runs only when you approved exactly that on its card, so the agent can't do it where no card comes.
 
 You can change the stop while a reply runs. The reply goes on, and the new stop counts from the agent's next action, also for the agents it has started. A card that is already open stays open until you answer it.
 
@@ -50,10 +50,14 @@ With `mod-payments` and a stored card, the agent buys in the browser by itself, 
 - The spending limit of the payment card counts at every stop, per purchase and per day, together with other open purchases. Above it nothing is bought. A day begins at midnight in the time zone of your profile, or in that of the computer when the profile has none.
 - A rule for a shop, such as up to $50 at `shop.example.com`, limits what `max` and `yolo` buy there without an answer. Above the amount only what you confirm is bought. At the other stops you confirm every purchase, whatever the rules say.
 - The stop that is set when the time is up decides. After an answer that neither confirms nor declines, only a clear one counts.
-- When the shop asks for more in the end than you were asked about, you are asked again.
+- Many shops take the card in a frame of a payment service, or send you on to a page or a window of one. The card goes to the shop itself and to Stripe, Shopify, Braintree, Adyen, Square, PayPal, Checkout.com, Mollie, Recurly, Cybersource, Paddle, Spreedly, Chargebee, Authorize.net and Worldpay. The request then names who gets it, such as "The card goes to stripe.com, which takes the payments for this shop." When the shop offers two of them, it names both. Your list of purchases says who got it, also when the shop showed its card fields only after you had confirmed. Nothing is filled in for anybody else, and the agent tells you to buy there yourself.
+- A page of a payment service counts only when the shop led to it. A payment link, such as one at `buy.stripe.com`, is the shop's own page, and the request names its address.
+- When the order button is in the frame with the card, the agent presses it there. The total is compared on the shop's page and in that frame; if one of them shows another one than you confirmed, nothing is ordered.
+- For a purchase you confirmed the agent also presses a button such as "Pay with PayPal", before any card is filled in and after comparing the total. When the button only opens the payment service or leads on to the card fields, that isn't an order yet, and the agent goes on there.
+- When the shop asks for more in the end than you were asked about, or another payment service than the one named gets the card, you are asked again.
 - The agent goes on once you have answered or the time is up, also when GoodVibes was restarted in between. A restart starts the time anew.
 - Runs nobody is watching ask you in the same way and wait.
-- When your bank wants to check the payment, you have to confirm it there. The agent tells you in the chat.
+- When your bank checks the payment, you are told in the chat, by a notification and in your Telegram chat, with the shop and the address the bank asks at. Confirm it in your banking app, or write what the bank asks for in the chat, such as the code it sent you, a password or a date. The agent types only what you wrote there after the bank asked, only on the bank's page, and never the card's number, expiry date or CVV. It presses buttons there such as "Continue" and picks how to confirm by itself. A code the bank doesn't take isn't typed again; you are told what the bank says. The bank's page stays open for as long as the bank waits. When GoodVibes is restarted meanwhile, the page is gone, and the order counts as one of which it isn't known whether the shop took it.
 - When an order was sent and it isn't known whether the shop took it, for example because GoodVibes ended before the shop answered, you are told in the chat, and the order counts toward the limit. The agent looks in the shop before it does anything else about it: an order the shop has is recorded as bought, and one it doesn't have no longer counts.
 - The web app lists all purchases under **Personal → Payments**, the terminal app under **Purchases** in the menu (`Ctrl+K`). You confirm, decline or cancel a purchase there, and say yourself whether an open order was placed.
 
@@ -97,13 +101,14 @@ What the decision model decided is kept on this computer for 30 days, and what y
 
 The other computers of your group take over the decision model and its fallbacks, but not their keys: give each computer its own. A server that is on one computer alone, such as `localhost`, stays set on that computer only.
 
-### Decision Batteries (22 Core Security / 84 Platform Batteries)
+### What the decision model is asked
 
-GoodVibes ships **22 core security decision batteries** and **84 total registered System One decision batteries** (`platformDecisionRegistry`) across platform and module domains:
+GoodVibes asks it the same fixed questions each time, never in words of the moment:
 
-- **Core security gates (`engine.gate.*`, `engine.security.*`, `engine.redaction.*`, `config.credential-key`)**: Execution purpose, risk family, side effects, policy breadth, sandbox needs/advisories, autonomous disposition, read scope, ledger arguments, link hosts, content derivation, payment-card fields/talk, credential headers, and export privacy.
-- **Daemon & runtime (`engine.daemon.*`, `engine.core.*`, `engine.compaction.*`, `engine.llm.*`, `engine.state.*`, `engine.tools.*`)**: Inbound message & approval-reply triage, surface control, response completion, context compaction fidelity/retention, routing, and tool safety.
-- **Module domains (`engine.browser.*`, `engine.payments.*`, `engine.contracts.*`, `engine.knowledge.*`, `engine.memory.*`, `engine.email.*`, `engine.hooks.*`, `engine.occasions.*`, `engine.owner-profile.*`)**: Browser action safety & credential-page detection, what a shop's page says after an order and what you answer about a purchase, deliverable judging (`engine.contracts.fused-deliverable-review`), memory/knowledge promotion, and personal-ops guardrails.
+- **About an action of the agent**: What it is for, what it changes, whether that reaches outside your computer or can't be undone, what access it needs, and whether it fits what you asked for.
+- **About texts and addresses**: Whether something in an outgoing message comes from a web page or a mail, whether a link leads where it says, whether a field or a text is about a payment card, and whether an export, or a pull request or an issue put on the board, holds something private.
+- **About replies and chats**: What a message from a chat channel means and what it answers, whether a reply is finished, what has to stay when a long chat is shortened, and which place in a file or in the code is meant.
+- **In the modules**: What a web page and its controls are for and why the browser failed, what a shop's page says after an order and what you answered about a purchase, whether an attempt fulfills a contract, which memories and entries belong together, and what your notes say about people and dates.
 
 ### Unsure Answers & Backup Models
 

@@ -4,7 +4,7 @@ import { getDisplayWidth, stripAnsi } from './width.ts';
 
 /**
  * Accessible screen-reader mode (`--accessible`, implying `--inline` + `--no-alt-screen`)
- * and hardware IME cursor-marker extractor, lifted from `main@0793f5bee:terminal-shell/src/renderer/inline-renderer.ts`.
+ * and hardware IME cursor-marker extractor.
  */
 
 export const CURSOR_MARKER = '\x1b_pi:c\x07';

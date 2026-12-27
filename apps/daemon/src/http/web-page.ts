@@ -37,9 +37,23 @@ const SCRIPT_HASH = `sha256-${createHash('sha256').update(FIRST_SCRIPT).digest('
 
 export const withFirstScript = (html: string): string => html.replace(/<head[^>]*>/i, (head) => `${head}<script>${FIRST_SCRIPT}</script>`);
 
-export function pageHeaders(): Record<string, string> {
-  const { 'content-security-policy': policy = '', ...headers } = securityHeaders();
-  return { ...headers, 'content-security-policy': policy.replace("script-src 'self'", `script-src 'self' '${SCRIPT_HASH}'`) };
+/**
+ * At Cloudflare a preview has a name beside that of the page, which can be made while the page is open. A browser that
+ * comes there for the first time is sent through the address where Cloudflare signs people in.
+ */
+function namesBeside(hostname: string): readonly string[] {
+  const [, ...parent] = hostname.split('.');
+  return [hostname, ...(parent.length > 1 ? [parent.join('.')] : []), 'cloudflareaccess.com'].map((domain) => `https://*.${domain}`);
+}
+
+/** Otherwise previews are at the same computer as the page, each at a port of its own. A rule can't name an IPv6 address. */
+export function pageHeaders(headers: Headers): Record<string, string> {
+  const host = headers.get('host');
+  const hostname = host !== null && URL.canParse(`http://${host}`) ? new URL(`http://${host}`).hostname : '';
+  const previews = hostname.startsWith('[') ? ['http:']
+    : /^[a-z0-9._-]+$/.test(hostname) ? [`http://${hostname}:*`, ...(headers.has('cf-ray') ? namesBeside(hostname) : [])] : [];
+  const { 'content-security-policy': policy = '', ...others } = securityHeaders(previews);
+  return { ...others, 'content-security-policy': policy.replace("script-src 'self'", `script-src 'self' '${SCRIPT_HASH}'`) };
 }
 
 /** From an address of the service to its root, as the browser resolves it, so that a path of a proxy in front stays. */

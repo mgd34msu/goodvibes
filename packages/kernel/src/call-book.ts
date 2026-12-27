@@ -1,7 +1,17 @@
-import { RPC_RESEND_WITHIN_MS, unrefTimer, type CallFate, type RiskClass, type RpcCall, type RpcOutcome } from '@goodvibes/contracts';
+import {
+  RPC_RESEND_WITHIN_MS,
+  STOPPED_CODE,
+  unrefTimer,
+  type CallFate,
+  type RpcCall,
+  type RpcMethodRegistration,
+  type RpcOutcome,
+} from '@goodvibes/contracts';
 
 /** Longer than a client waits for its connection. */
 const KEPT_MS = 2 * RPC_RESEND_WITHIN_MS;
+/** For a method whose client may be off or asleep for longer. */
+const KEPT_FOR_DAYS_MS = 7 * 24 * 60 * 60_000;
 /** What all kept answers may take together, in characters. */
 const KEPT_CHARS = 64 * 1024 * 1024;
 
@@ -12,6 +22,13 @@ export const DONE_ALREADY: RpcOutcome = {
   message: 'This was done already. GoodVibes no longer has the answer to it.',
   status: 409,
 };
+
+/** The Stop was here before the call. */
+const NEVER_BEGUN: RpcOutcome = { ok: false, code: STOPPED_CODE, message: 'Stopped', status: 409 };
+
+type MethodCalled = Pick<RpcMethodRegistration, 'riskClass' | 'isAwaitedForDays'>;
+
+const keptMs = (method: MethodCalled | undefined): number => (method?.isAwaitedForDays ? KEPT_FOR_DAYS_MS : KEPT_MS);
 
 /** About how many characters a value has as JSON. Stops counting at `limit`. */
 function roughSize(value: unknown, limit: number): number {
@@ -38,6 +55,8 @@ class RunningCall implements RpcCall {
   private isTooLate = false;
   readonly goesThrough = (): void => { this.isTooLate = true; };
 
+  constructor(readonly hasId: boolean) {}
+
   get signal(): AbortSignal {
     this.controller ??= new AbortController();
     return this.controller.signal;
@@ -58,7 +77,7 @@ class RunningCall implements RpcCall {
 interface EndedCall {
   outcome: RpcOutcome;
   size: number;
-  readonly endedAt: number;
+  readonly keptUntil: number;
 }
 
 /**
@@ -74,8 +93,8 @@ export class CallBook {
   private timer: ReturnType<typeof setTimeout> | undefined;
 
   /** Runs a call, or gives the answer of the same one when it came already. */
-  run(scope: string, callId: string | undefined, riskClass: RiskClass, work: (call: RpcCall) => Promise<RpcOutcome>): Promise<RpcOutcome> {
-    const call = new RunningCall();
+  run(scope: string, callId: string | undefined, method: MethodCalled, work: (call: RpcCall) => Promise<RpcOutcome>): Promise<RpcOutcome> {
+    const call = new RunningCall(Boolean(callId));
     if (!callId) return work(call);
     const id = `${scope}\0${callId}`;
     const known = this.running.get(id)?.outcome ?? this.ended.get(id)?.outcome;
@@ -84,14 +103,14 @@ export class CallBook {
     this.running.set(id, { call, outcome });
     const end = (result: RpcOutcome | undefined): void => {
       this.running.delete(id);
-      if (result && riskClass !== 'read') this.keep(id, result);
+      if (result && method.riskClass !== 'read') this.keep(id, result, keptMs(method));
     };
     outcome.then(end, () => end(undefined));
     return outcome;
   }
 
   /** What became of a call. Waits for its end up to `waitMs`. */
-  async follow(scope: string, callId: string, riskClass: RiskClass | undefined, waitMs: number): Promise<CallFate> {
+  async follow(scope: string, callId: string, method: MethodCalled | undefined, waitMs: number): Promise<CallFate> {
     const id = `${scope}\0${callId}`;
     const running = this.running.get(id);
     if (running) {
@@ -103,17 +122,29 @@ export class CallBook {
     }
     const ended = this.ended.get(id);
     if (ended) return { state: 'done', outcome: ended.outcome };
-    return { state: 'unknown', canRepeat: riskClass === 'read', knowsForMs: Math.floor(Math.min(performance.now() - this.startedAt, KEPT_MS)) };
+    return {
+      state: 'unknown',
+      canRepeat: method?.riskClass === 'read',
+      knowsForMs: Math.floor(Math.min(performance.now() - this.startedAt, keptMs(method))),
+    };
   }
 
-  /** Tells the handler of a call to stop. False when there is no such call, or its handler can't stop. */
+  /**
+   * Tells the handler of a call to stop. False when it can't stop, or the call has ended. One that isn't here is still on
+   * its way, and is not begun any more.
+   */
   stop(scope: string, callId: string): boolean {
-    return this.running.get(`${scope}\0${callId}`)?.call.stop() ?? false;
+    const id = `${scope}\0${callId}`;
+    const running = this.running.get(id);
+    if (running) return running.call.stop();
+    if (this.ended.has(id)) return false;
+    this.keep(id, NEVER_BEGUN, KEPT_MS);
+    return true;
   }
 
-  private keep(id: string, outcome: RpcOutcome): void {
+  private keep(id: string, outcome: RpcOutcome, forMs: number): void {
     const size = outcome.ok ? roughSize(outcome.result, KEPT_CHARS) : 0;
-    this.ended.set(id, { outcome, size, endedAt: Date.now() });
+    this.ended.set(id, { outcome, size, keptUntil: Date.now() + forMs });
     this.keptChars += size;
     for (const kept of this.ended.values()) {
       if (this.keptChars <= KEPT_CHARS) break;
@@ -127,9 +158,9 @@ export class CallBook {
 
   private forgetLater(): ReturnType<typeof setTimeout> {
     const timer = setTimeout(() => {
-      const before = Date.now() - KEPT_MS;
-      for (const [id, { endedAt, size }] of this.ended) {
-        if (endedAt > before) break;
+      const now = Date.now();
+      for (const [id, { keptUntil, size }] of this.ended) {
+        if (keptUntil > now) continue;
         this.ended.delete(id);
         this.keptChars -= size;
       }

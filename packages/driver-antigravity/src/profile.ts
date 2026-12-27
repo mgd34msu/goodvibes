@@ -1,20 +1,7 @@
-import {
-  chmodSync,
-  copyFileSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  readlinkSync,
-  renameSync,
-  rmdirSync,
-  statSync,
-  symlinkSync,
-  unlinkSync,
-  writeFileSync,
-  type Stats,
-} from 'node:fs';
-import { dirname, join, relative } from 'node:path';
+import { closeSync, existsSync, fstatSync, statSync } from 'node:fs';
+import { basename, dirname, join, relative } from 'node:path';
+import { TO_READ, writeWholeIn, type HeldFolder } from '@goodvibes/sandbox';
+import { inOwnFolder, isNoFolder, openOwnFolder, readFileIn } from './own-folder.ts';
 
 export interface AntigravityProfilePaths {
   readonly profileDir: string;
@@ -25,26 +12,15 @@ export interface AntigravityProfilePaths {
 /** The name `agy` is given for its data folder. It joins it beneath the Gemini folder. */
 export const ANTIGRAVITY_APP_DATA_NAME = 'antigravity-acp';
 
+const CONFIG = 'config';
+const SKILLS = 'skills.json';
 /** What the profile takes from the user's `~/.gemini`: rules and MCP servers. */
-const USER_CONFIG: ReadonlyArray<{ readonly path: string; readonly directory: boolean }> = [
-  { path: 'AGENTS.md', directory: false },
-  { path: 'GEMINI.md', directory: false },
-  { path: join('config', 'mcp_config.json'), directory: false },
-  { path: join('config', 'rules'), directory: true },
-];
-
-const COPIES_FILE = '.goodvibes-copies.json';
+const USER_RULES = ['AGENTS.md', 'GEMINI.md'] as const;
+/** The same from `config` in there. */
+const USER_CONFIG = ['mcp_config.json', 'rules'] as const;
 
 function userSkillDirectories(userGeminiDir: string): readonly string[] {
-  return [join(userGeminiDir, 'config', 'skills'), join(userGeminiDir, 'antigravity-cli', 'skills')];
-}
-
-function lstatIfPresent(path: string): Stats | undefined {
-  try {
-    return lstatSync(path);
-  } catch {
-    return undefined;
-  }
+  return [join(userGeminiDir, CONFIG, 'skills'), join(userGeminiDir, 'antigravity-cli', 'skills')];
 }
 
 function isDirectory(path: string): boolean {
@@ -55,20 +31,11 @@ function isDirectory(path: string): boolean {
   }
 }
 
-function readIfPresent(path: string): string | undefined {
-  try {
-    return readFileSync(path, 'utf8');
-  } catch {
-    return undefined;
-  }
-}
-
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
-function parseRecord(text: string | undefined): Record<string, unknown> | null {
-  if (text === undefined) return null;
+function parseRecord(text: string): Record<string, unknown> | null {
   try {
     return asRecord(JSON.parse(text));
   } catch {
@@ -80,70 +47,41 @@ function logFailure(what: string, err: unknown): void {
   console.warn(`[goodvibes] ${what}: ${err instanceof Error ? err.message : String(err)}`);
 }
 
-/** A link into `~/.gemini`. Anything of the profile's own stays, unless it is an empty file or folder. */
-function linkUserEntry(link: string, target: string, directory: boolean): void {
-  const present = lstatIfPresent(link);
-  if (!existsSync(target)) {
-    if (present?.isSymbolicLink() && readlinkSync(link) === target) unlinkSync(link);
-    return;
-  }
-  if (present) {
-    if (present.isFile() && present.size === 0) unlinkSync(link);
-    else if (present.isDirectory()) {
-      try {
-        rmdirSync(link); // refuses a folder with anything in it
-      } catch {
-        return;
-      }
-    } else return;
-  }
-  mkdirSync(dirname(link), { recursive: true, mode: 0o700 });
-  symlinkSync(target, link, directory ? (process.platform === 'win32' ? 'junction' : 'dir') : 'file');
-}
-
-/**
- * Windows needs special rights for file links, so the files are copied at each start. The list of
- * copies tells a copy from a file of the profile's own, and removes it once the original is gone.
- */
-function copyUserFile(copies: Record<string, unknown>, key: string, copy: string, source: string): void {
-  const present = lstatIfPresent(copy);
-  const current = present && !present.isSymbolicLink() ? readIfPresent(copy) : undefined;
-  if (present?.isSymbolicLink() || (current !== undefined && current !== '' && current !== copies[key])) {
-    delete copies[key];
-    return;
-  }
-  const original = readIfPresent(source);
-  if (original === undefined) {
-    if (current !== undefined) unlinkSync(copy);
-    delete copies[key];
-    return;
-  }
-  mkdirSync(dirname(copy), { recursive: true, mode: 0o700 });
-  copyFileSync(source, copy);
-  copies[key] = original;
-}
-
-function takeUserConfig(geminiDir: string, userGeminiDir: string): void {
-  const copiesPath = join(geminiDir, COPIES_FILE);
-  const copies = parseRecord(readIfPresent(copiesPath)) ?? {};
-  for (const entry of USER_CONFIG) {
-    const own = join(geminiDir, entry.path);
-    const source = join(userGeminiDir, entry.path);
-    try {
-      // A linked parent folder is the profile's own arrangement.
-      const parent = dirname(own);
-      if (parent !== geminiDir && lstatIfPresent(parent)?.isSymbolicLink()) continue;
-      if (process.platform === 'win32' && !entry.directory) copyUserFile(copies, entry.path, own, source);
-      else linkUserEntry(own, source, entry.directory);
-    } catch (err) {
-      logFailure(`Antigravity does not get ${source}`, err);
-    }
-  }
-  if (process.platform !== 'win32') return;
+/** Where a link leads. Nothing for all else. */
+function targetOf(folder: HeldFolder, name: string): string | undefined {
   try {
-    writeFileSync(copiesPath, JSON.stringify(copies), { mode: 0o600 });
+    return folder.target(name).toString();
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether a name is free. An empty file or folder with it goes. */
+function makeRoom(folder: HeldFolder, name: string): boolean {
+  if (!folder.has(name)) return true;
+  try {
+    const fd = folder.open(name, TO_READ);
+    const info = fstatSync(fd);
+    closeSync(fd);
+    if (info.isDirectory()) folder.removeEmpty(name); // refuses a folder with anything in it
+    else if (info.isFile() && info.size === 0) folder.remove(name);
+    else return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A link into `~/.gemini`. Anything of the profile's own stays, unless it is an empty file or folder. */
+function linkUserEntry(folder: HeldFolder, name: string, target: string): void {
+  try {
+    if (!existsSync(target)) {
+      if (targetOf(folder, name) === target) folder.remove(name);
+    } else if (makeRoom(folder, name)) {
+      folder.makeLink(name, Buffer.from(target));
+    }
   } catch (err) {
-    logFailure('Could not record the files copied for Antigravity', err);
+    logFailure(`Antigravity does not get ${target}`, err);
   }
 }
 
@@ -168,22 +106,40 @@ function skillsConfigText(inherits: readonly string[], entries: readonly string[
 }
 
 /** `agy` refuses to read through links that leave its folder, so the skills are named, not linked. */
-function nameUserSkills(geminiDir: string, userGeminiDir: string): void {
-  const configDir = join(geminiDir, 'config');
-  const skillsJson = join(configDir, 'skills.json');
-  if (lstatIfPresent(configDir)?.isSymbolicLink() || lstatIfPresent(skillsJson)?.isSymbolicLink()) return;
+function nameUserSkills(config: HeldFolder, userGeminiDir: string): void {
+  if (targetOf(config, SKILLS) !== undefined) return;
   const directories = userSkillDirectories(userGeminiDir);
-  const userSkillsJson = join(userGeminiDir, 'config', 'skills.json');
+  const userSkillsJson = join(userGeminiDir, CONFIG, SKILLS);
   const inherits = existsSync(userSkillsJson) ? [userSkillsJson] : [];
   const entries = directories.filter((d) => isDirectory(d));
-  const current = readIfPresent(skillsJson);
+  const current = readFileIn(config, SKILLS)?.toString('utf8');
   if (current !== undefined && current !== '' && !isOwnSkillsConfig(current, userSkillsJson, directories)) return;
   if (inherits.length === 0 && entries.length === 0) {
-    if (current !== undefined) unlinkSync(skillsJson);
+    if (current !== undefined) config.remove(SKILLS);
     return;
   }
-  mkdirSync(configDir, { recursive: true, mode: 0o700 });
-  writeFileSync(skillsJson, skillsConfigText(inherits, entries), { mode: 0o600 });
+  const wanted = skillsConfigText(inherits, entries);
+  if (current !== wanted) writeWholeIn(config, SKILLS, Buffer.from(wanted), 0o600);
+}
+
+function takeUserConfig(gemini: HeldFolder, userGeminiDir: string): void {
+  for (const name of USER_RULES) linkUserEntry(gemini, name, join(userGeminiDir, name));
+  let config: HeldFolder;
+  try {
+    config = gemini.folder(CONFIG, 'make', 0o700);
+  } catch (err) {
+    // One that is a link is the profile's own arrangement.
+    if (!isNoFolder(err)) logFailure('Antigravity does not get your MCP servers and skills', err);
+    return;
+  }
+  try {
+    for (const name of USER_CONFIG) linkUserEntry(config, name, join(userGeminiDir, CONFIG, name));
+    nameUserSkills(config, userGeminiDir);
+  } catch (err) {
+    logFailure('Antigravity does not get your skills', err);
+  } finally {
+    config.close();
+  }
 }
 
 /**
@@ -195,13 +151,20 @@ export function takeOverFormerData({ profileDir, geminiDir, appDataDir }: Antigr
   if (existsSync(appDataDir)) return false;
   const before = join(geminiDir, profileDir, 'app-data');
   if (!existsSync(before)) return false;
-  renameSync(before, appDataDir);
-  try {
-    symlinkSync(relative(dirname(before), appDataDir), before);
-  } catch (err) {
-    logFailure('A version of GoodVibes before 4.4 has to sign in to Antigravity again', err);
-  }
-  return true;
+  const [folder, name] = [dirname(before), basename(before)];
+  // Refuses a link.
+  openOwnFolder(profileDir, before).close();
+  return inOwnFolder(profileDir, geminiDir, (gemini) => inOwnFolder(profileDir, folder, (from) => {
+    // Such as a link that leads nowhere.
+    if (gemini.has(ANTIGRAVITY_APP_DATA_NAME)) return false;
+    from.rename(name, ANTIGRAVITY_APP_DATA_NAME, gemini);
+    try {
+      from.makeLink(name, Buffer.from(relative(folder, appDataDir)));
+    } catch (err) {
+      logFailure('A version of GoodVibes before 4.4 has to sign in to Antigravity again', err);
+    }
+    return true;
+  }));
 }
 
 /**
@@ -209,28 +172,21 @@ export function takeOverFormerData({ profileDir, geminiDir, appDataDir }: Antigr
  * MCP servers from `~/.gemini`. Plugins, hooks and the user's own sign-in are not carried over.
  */
 export function bringProfileUpToDate(paths: AntigravityProfilePaths, userGeminiDir: string): void {
-  const privateDir = (dir: string): void => {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    try { chmodSync(dir, 0o700); } catch { /* ignore */ }
-  };
-  privateDir(paths.profileDir);
-  privateDir(paths.geminiDir);
-  takeOverFormerData(paths);
-  privateDir(paths.appDataDir);
-
-  takeUserConfig(paths.geminiDir, userGeminiDir);
+  const gemini = openOwnFolder(paths.profileDir, paths.geminiDir, 'make');
   try {
-    nameUserSkills(paths.geminiDir, userGeminiDir);
-  } catch (err) {
-    logFailure('Antigravity does not get your skills', err);
+    takeOverFormerData(paths);
+    openOwnFolder(paths.profileDir, paths.appDataDir, 'make').close();
+    takeUserConfig(gemini, userGeminiDir);
+  } finally {
+    gemini.close();
   }
 }
 
 /** What a contained `agy` has to be able to read outside its profile. Never `~/.gemini` as a whole. */
 export function userConfigReadBinds(userGeminiDir: string): readonly string[] {
   return [
-    ...USER_CONFIG.map((entry) => join(userGeminiDir, entry.path)),
-    join(userGeminiDir, 'config', 'skills.json'),
+    ...USER_RULES.map((name) => join(userGeminiDir, name)),
+    ...[...USER_CONFIG, SKILLS].map((name) => join(userGeminiDir, CONFIG, name)),
     ...userSkillDirectories(userGeminiDir),
   ].filter((path) => existsSync(path));
 }

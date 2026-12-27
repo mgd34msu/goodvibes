@@ -16,6 +16,7 @@ export * from './sign-in-fields.ts';
 export * from './stored-keys.ts';
 export * from './speech-services.ts';
 export * from './forges.ts';
+export * from './jira.ts';
 export * from './machine-group.ts';
 export * from './linked-computers.ts';
 export * from './remote-access.ts';
@@ -49,6 +50,7 @@ export * from './mail-file.ts';
 export * from './older-mail.ts';
 export * from './mail-writing.ts';
 export * from './occasions.ts';
+export * from './check-ins.ts';
 export * from './home-assistant.ts';
 export { endSignIn, isPairingToken, isWithCookie, type SignInToEnd } from './sign-out.ts';
 export * from './whole-list.ts';
@@ -76,6 +78,7 @@ export {
   type ApplyEventOptions,
   type ClientRuntimeState,
   type ConnectionState,
+  type MessageHere,
   type SessionRewindWatermark,
   type SessionSignalSummary,
   type SessionSuspensionSummary,

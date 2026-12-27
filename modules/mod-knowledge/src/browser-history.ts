@@ -18,8 +18,7 @@ import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:p
 import { readHistoryUrl } from '@goodvibes/redaction';
 
 /**
- * Local browser history & bookmark discovery and safe read-only ingestion
- * lifted from `main@0793f5bee:platform/knowledge/browser-history/**`.
+ * Local browser history & bookmark discovery and safe read-only ingestion.
  *
  * Always copies live SQLite DBs (`History`, `places.sqlite`, `History.db`) to an isolated
  * temp folder before opening read-only so active browsers never lock or contend.

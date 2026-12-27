@@ -11,7 +11,7 @@ import {
 } from '../batteries/security.ts';
 
 /**
- * Semantic per-field content taint analysis lifted from `main@0793f5bee:platform/security/content-taint.ts`.
+ * Semantic per-field content taint analysis.
  *
  * Answers the exact question: does THIS specific outward action's content derive from
  * untrusted external text that was read?
@@ -501,7 +501,7 @@ export async function findContentTaint(
 
   // Offline / classic fallback when no System One port is configured:
   // ALWAYS fail closed for any non-exempt outgoing semantic field whenever untrusted sources exist!
-  // Short/paraphrased attacker payloads cannot be ruled out by span-length heuristics (matching `main@0793f5bee`).
+  // Short/paraphrased attacker payloads cannot be ruled out by span-length heuristics.
   for (const task of semanticTasks) {
     let matchedSrc: TaintSource | undefined;
     for (const src of activeSources) {

@@ -28,6 +28,7 @@ import {
   KEYS_FOR_SERVERS,
   type ListedKeys,
   noteAfter,
+  type OutsideKey,
   savedServerAddress,
   type SecretChanges,
   type StoredKeys,
@@ -132,6 +133,8 @@ export interface ResolveRefAsyncOptions {
   readonly cacheTtlMs?: number | undefined;
   /** Skip reading from the external ref cache and force a fresh external lookup. */
   readonly bypassCache?: boolean | undefined;
+  /** For a value that was read from the store: false once something else is stored in its place, so that the old one isn't waited for. */
+  readonly isStillThere?: (() => boolean) | undefined;
 }
 
 export interface EncryptedSecretsStoreOptions {
@@ -274,7 +277,34 @@ const FINGERPRINT_HEX_16_RE = /^[0-9a-f]{16}$/i;
 const URI_SCHEME_PREFIX_RE = /^([a-zA-Z][a-zA-Z0-9+.-]{0,31}):\/\//;
 const VALID_SCHEME_RE = /^[a-z][a-z0-9+.-]{0,31}$/;
 const RESERVED_INTERNAL_SCHEMES: ReadonlySet<string> = new Set(['secret', 'goodvibes']);
-const KNOWN_FAIL_CLOSED_EXTERNAL_SCHEMES: ReadonlySet<string> = new Set(['op']);
+/** The password managers that references lead to, by the scheme of these. */
+const PASSWORD_MANAGERS: ReadonlyMap<string, string> = new Map([['op', '1Password']]);
+const KNOWN_FAIL_CLOSED_EXTERNAL_SCHEMES: ReadonlySet<string> = new Set(PASSWORD_MANAGERS.keys());
+
+const managerOf = (scheme: string): string => PASSWORD_MANAGERS.get(scheme) ?? `${scheme}://`;
+
+/** Ends the wait for a password manager, see `endAsking`. Nobody outside of the store gets to see it. */
+class ChangedMeanwhileError extends Error {}
+
+interface InFlightRef {
+  readonly answer: Promise<string | undefined>;
+  readonly changed: () => void;
+}
+
+interface OutsideAnswer {
+  readonly value?: string | undefined;
+  readonly problem?: string | undefined;
+  readonly at: number;
+  readonly isShown?: boolean | undefined;
+}
+
+interface OutsideRef {
+  readonly scheme: string;
+  readonly ref: string;
+  /** What stands before it, such as `Bearer `. */
+  readonly prefix: string;
+}
+
 const AUTH_PREFIXED_SECRET_REF_RE = /^((?:Bearer|Basic|Token)\s+)([a-zA-Z][a-zA-Z0-9+.-]{0,31}:\/\/.*)$/i;
 const AUTH_PREFIX_STRIP_RE = /^(?:Bearer|Basic|Token)\s+/i;
 const UNRESOLVED_SECRET_REF_BODY_RE = /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -385,9 +415,13 @@ function isStructuredSecretKeyHint(keyHint: string): boolean {
   return false;
 }
 
+/** Whether a secret can have this name. An empty text or a reference to another store, for example, can't be one. */
+export const canBeStoredAs = (key: string): boolean =>
+  SECRET_KEY_RE.test(key) && key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
+
 function validateSecretKey(raw: string): string {
   const key = raw.trim();
-  if (!SECRET_KEY_RE.test(key) || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+  if (!canBeStoredAs(key)) {
     throw new Error(`Invalid secret key format: "${key.slice(0, 32)}"`);
   }
   return key;
@@ -592,7 +626,7 @@ const activeInProcessSyncLocks = new Set<string>();
 
 /**
  * Acquire a kernel-released cross-process exclusive lock via SQLite `BEGIN IMMEDIATE`
- * (matching `home-lock.ts` / `main:process-lock.ts` — eliminates PID-file unlink reaping races
+ * (as `home-lock.ts` does: eliminates PID-file unlink reaping races
  * and releases automatically if a holder crashes or receives SIGKILL).
  *
  * Fails fast instead of deadlocking the JS event loop if the same lock path is currently held
@@ -1103,8 +1137,11 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   private readonly externalRedactionValues = new Set<string>();
   /** Which of these are the address of a server, as they were read and as the address alone. */
   private readonly externalAddresses = new Map<string, string>();
-  private readonly inFlightExternalRefs = new Map<string, Promise<string | undefined>>();
-  private cacheGeneration = 0;
+  private readonly inFlightExternalRefs = new Map<string, InFlightRef>();
+  /** What the password managers said last, by reference. `isShown`: `outsideKey` has told of it. */
+  private readonly outsideAnswers = new Map<string, OutsideAnswer>();
+  /** Hears when `outsideKey` would say something else of a key than it did, and whether that is because the key was given. */
+  onOutsideKey: ((isGiven: boolean) => void) | undefined;
   private readonly externalRefCacheTtlMs: number;
   private readonly externalRefCacheMaxEntries: number;
   private readonly nowFn: () => number;
@@ -1629,12 +1666,13 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     this.masterKey = null;
     this.entries = Object.create(null) as Record<string, StoredSecretEntry>;
     this.lastStoreIdentity = null;
-    this.cacheGeneration += 1;
     this.externalRefResolvers.clear();
     this.externalRefCache.clear();
     this.externalRedactionValues.clear();
     this.externalAddresses.clear();
     this.inFlightExternalRefs.clear();
+    this.outsideAnswers.clear();
+    this.onOutsideKey = undefined;
   }
 
   private isKeychainUsable(): boolean {
@@ -2118,11 +2156,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
 
   /** Reload from disk whenever another process modified `secrets.enc`. */
   private syncFromDiskIfChanged(alreadyLocked = false): void {
-    const id = statIdentity(this.storePath);
-    if (id !== this.lastStoreIdentity) {
-      this.load(alreadyLocked);
-      this.cacheGeneration += 1;
-    }
+    if (statIdentity(this.storePath) !== this.lastStoreIdentity) this.load(alreadyLocked);
   }
 
   private persist(): void {
@@ -2208,10 +2242,10 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
 
   /** Clear cached external reference lookups (optionally scoped to a single scheme such as `'op'`). */
   clearExternalRefCache(scheme?: string): void {
-    this.cacheGeneration += 1;
     if (scheme === undefined) {
       this.externalRefCache.clear();
-      this.inFlightExternalRefs.clear();
+      for (const key of [...this.inFlightExternalRefs.keys()]) this.endAsking(key);
+      this.forgetOutsideAnswers(() => true);
       return;
     }
     const normalized = normalizeExternalScheme(scheme);
@@ -2222,10 +2256,9 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     }
     const prefix = `${normalized}\0`;
     for (const key of [...this.inFlightExternalRefs.keys()]) {
-      if (key.startsWith(prefix)) {
-        this.inFlightExternalRefs.delete(key);
-      }
+      if (key.startsWith(prefix)) this.endAsking(key);
     }
+    this.forgetOutsideAnswers((ref) => extractUriScheme(ref) === normalized);
   }
 
   hasExternalRefResolver(scheme: string): boolean {
@@ -2320,7 +2353,6 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       put(before);
       throw err;
     }
-    this.cacheGeneration += 1;
     for (const entry of [...before.values(), ...entries.values()]) this.invalidateExternalRefCacheForValue(entry?.value);
     return before;
   }
@@ -2387,7 +2419,6 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   answerWith(keyRaw: string, from: string, onEnded: () => void): void {
     this.keepAlsoUnder(keyRaw, from);
     this.standIns.set(validateSecretKey(keyRaw), { from: validateSecretKey(from), onEnded });
-    this.cacheGeneration += 1;
   }
 
   /** What is stored under `former` changes and goes together with `keyRaw`: a version that comes back looks there. */
@@ -2565,10 +2596,9 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     for (const ref of refs) {
       this.externalRefCache.delete(ref);
       const scheme = extractUriScheme(ref);
-      if (scheme !== null) {
-        this.inFlightExternalRefs.delete(`${scheme}\0${ref}`);
-      }
+      if (scheme !== null) this.endAsking(`${scheme}\0${ref}`);
     }
+    this.forgetOutsideAnswers((ref) => refs.has(ref));
   }
 
   private getCachedExternalRef(scheme: string, ref: string): string | undefined {
@@ -2692,33 +2722,8 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     const result = externalResolver(trimmedRef);
     if (isPromiseLike(result)) {
       this.asyncExternalRefResolvers.add(externalResolver);
-      // Capture and deduplicate the in-flight resolution into cache rather than discarding an orphaned Promise.
-      const inFlightGeneration = this.cacheGeneration;
-      const ttlMs = this.externalRefCacheTtlMs;
-      const tracked = Promise.resolve(result)
-        .then((resolved) => {
-          if (typeof resolved === 'string' && resolved.length > 0) {
-            this.recordExternalRedactionValue(resolved, trimmedRef);
-            if (
-              ttlMs > 0
-              && inFlightGeneration === this.cacheGeneration
-              && this.inFlightExternalRefs.get(inFlightKey) === tracked
-              && this.externalRefResolvers.get(scheme) === externalResolver
-            ) {
-              this.putCachedExternalRef(scheme, trimmedRef, resolved, ttlMs);
-            }
-          }
-          return resolved;
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          if (this.inFlightExternalRefs.get(inFlightKey) === tracked) {
-            this.inFlightExternalRefs.delete(inFlightKey);
-          }
-        });
-      if (ttlMs > 0) {
-        this.inFlightExternalRefs.set(inFlightKey, tracked);
-      }
+      // The answer is kept for the next one who asks.
+      void this.askOutside(scheme, trimmedRef, externalResolver, this.externalRefCacheTtlMs, () => result).catch(() => undefined);
       if (throwOnUncachedAsync) {
         throw new Error(
           `External secret reference scheme "${scheme}://" requires asynchronous resolution; call resolveRefAsync() instead`,
@@ -2851,73 +2856,131 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   ): Promise<string | undefined> {
     const rawTtl = options?.cacheTtlMs ?? this.externalRefCacheTtlMs;
     const effectiveTtlMs = Math.max(0, Number.isFinite(rawTtl) ? rawTtl : 0);
-    const inFlightKey = `${scheme}\0${ref}`;
-    const callResolver = async (): Promise<string | undefined> => {
-      const raw = resolver(ref);
-      if (isPromiseLike(raw)) {
-        this.asyncExternalRefResolvers.add(resolver);
-        return await raw;
-      }
-      return raw;
-    };
-
     if (options?.bypassCache) {
       this.externalRefCache.delete(ref);
-      this.inFlightExternalRefs.delete(inFlightKey);
-      const bypassGeneration = this.cacheGeneration;
-      const resolved = await callResolver();
-      if (typeof resolved === 'string' && resolved.length > 0) {
-        this.recordExternalRedactionValue(resolved, ref);
-        if (
-          effectiveTtlMs > 0
-          && bypassGeneration === this.cacheGeneration
-          && this.externalRefResolvers.get(scheme) === resolver
-        ) {
-          this.putCachedExternalRef(scheme, ref, resolved, effectiveTtlMs);
+    } else if (effectiveTtlMs > 0) {
+      const known = this.getCachedExternalRef(scheme, ref) ?? this.inFlightExternalRefs.get(`${scheme}\0${ref}`)?.answer;
+      if (known !== undefined) return known;
+    }
+    return this.askOutside(scheme, ref, resolver, effectiveTtlMs, () => resolver(ref));
+  }
+
+  /** Keeps what `ask` brings from a password manager, for as long as nobody asks for the same once more. What else is stored meanwhile doesn't matter. */
+  private askOutside(
+    scheme: string,
+    ref: string,
+    resolver: ExternalSecretRefResolver,
+    ttlMs: number,
+    ask: () => ReturnType<ExternalSecretRefResolver>,
+  ): Promise<string | undefined> {
+    const inFlightKey = `${scheme}\0${ref}`;
+    const isStillAsked = (): boolean => this.inFlightExternalRefs.get(inFlightKey) === inFlight && this.externalRefResolvers.get(scheme) === resolver;
+    const read = async (): Promise<string | undefined> => {
+      try {
+        const raw = ask();
+        if (isPromiseLike(raw)) this.asyncExternalRefResolvers.add(resolver);
+        const value = await raw;
+        if (value) {
+          this.recordExternalRedactionValue(value, ref);
+          if (ttlMs > 0 && isStillAsked()) this.putCachedExternalRef(scheme, ref, value, ttlMs);
         }
+        if (isStillAsked()) this.noteOutsideAnswer(ref, value ? { value } : { problem: `${managerOf(scheme)} has nothing there.` });
+        return value;
+      } catch (error) {
+        if (isStillAsked()) this.noteOutsideAnswer(ref, { problem: error instanceof Error ? error.message : String(error) });
+        throw error;
+      } finally {
+        if (this.inFlightExternalRefs.get(inFlightKey) === inFlight) this.inFlightExternalRefs.delete(inFlightKey);
       }
-      return resolved;
-    }
+    };
+    let changed!: () => void;
+    const change = new Promise<never>((_resolve, reject) => { changed = () => reject(new ChangedMeanwhileError()); });
+    const inFlight: InFlightRef = { answer: Promise.race([Promise.resolve().then(read), change]), changed };
+    this.inFlightExternalRefs.set(inFlightKey, inFlight);
+    return inFlight.answer;
+  }
 
-    if (effectiveTtlMs > 0) {
-      const cached = this.getCachedExternalRef(scheme, ref);
-      if (cached !== undefined) {
-        return cached;
-      }
-      const existing = this.inFlightExternalRefs.get(inFlightKey);
-      if (existing) {
-        return existing;
-      }
-      const inFlightGeneration = this.cacheGeneration;
-      const req = Promise.resolve()
-        .then(() => callResolver())
-        .then((resolved) => {
-          if (typeof resolved === 'string' && resolved.length > 0) {
-            this.recordExternalRedactionValue(resolved, ref);
-            if (
-              inFlightGeneration === this.cacheGeneration
-              && this.inFlightExternalRefs.get(inFlightKey) === req
-              && this.externalRefResolvers.get(scheme) === resolver
-            ) {
-              this.putCachedExternalRef(scheme, ref, resolved, effectiveTtlMs);
-            }
-          }
-          return resolved;
-        })
-        .finally(() => {
-          if (this.inFlightExternalRefs.get(inFlightKey) === req) {
-            this.inFlightExternalRefs.delete(inFlightKey);
-          }
-        });
-      this.inFlightExternalRefs.set(inFlightKey, req);
-      return req;
-    }
+  /** The key that led there was changed or removed, or the module was turned off: whoever waits for the answer reads anew what stands there now. */
+  private endAsking(inFlightKey: string): void {
+    const inFlight = this.inFlightExternalRefs.get(inFlightKey);
+    this.inFlightExternalRefs.delete(inFlightKey);
+    inFlight?.changed();
+  }
 
-    const resolved = await callResolver();
-    if (typeof resolved === 'string' && resolved.length > 0) {
-      this.recordExternalRedactionValue(resolved, ref);
+  private async asItStands(read: () => Promise<string | undefined>): Promise<string | undefined> {
+    for (;;) {
+      try {
+        return await read();
+      } catch (err) {
+        if (!(err instanceof ChangedMeanwhileError)) throw err;
+      }
     }
-    return resolved;
+  }
+
+  private noteOutsideAnswer(ref: string, said: Pick<OutsideAnswer, 'value' | 'problem'>): void {
+    const before = this.outsideAnswers.get(ref);
+    this.outsideAnswers.set(ref, { ...said, at: this.nowFn(), isShown: before?.isShown });
+    if (before?.isShown && (before.value !== said.value || before.problem !== said.problem)) this.onOutsideKey?.(said.value !== undefined);
+  }
+
+  private forgetOutsideAnswers(isMeant: (ref: string) => boolean): void {
+    let wasShown = false;
+    for (const [ref, { isShown }] of this.outsideAnswers) {
+      if (!isMeant(ref)) continue;
+      this.outsideAnswers.delete(ref);
+      wasShown ||= isShown === true;
+    }
+    if (wasShown) this.onOutsideKey?.(false);
+  }
+
+  /**
+   * What is known of a key that another password manager keeps, without waiting for that one, which can want to be
+   * unlocked first. It is asked when nothing is known yet, and again after a while when it did not give the key.
+   * `undefined` for a key that is kept here, and for one that isn't there at all.
+   */
+  outsideKey(refOrEnvKey: string, env: Readonly<Record<string, string | undefined>> = process.env): OutsideKey | undefined {
+    const lead = this.outsideRefOf(refOrEnvKey, env);
+    if (!lead) return undefined;
+    const { scheme, ref, prefix } = lead;
+    const by = managerOf(scheme);
+    const known = this.outsideAnswers.get(ref);
+    if (!known?.isShown) this.outsideAnswers.set(ref, { ...known, at: known?.at ?? Number.NEGATIVE_INFINITY, isShown: true });
+    const resolver = this.externalRefResolvers.get(scheme);
+    if (!resolver) return { by, problem: `The module for ${by} is off. Turn it on under Modules.` };
+    if (known?.value !== undefined) return { by, value: `${prefix}${known.value}` };
+    if (!(known && this.nowFn() - known.at < DEFAULT_EXTERNAL_REF_CACHE_TTL_MS)) {
+      void this.resolveExternalRefWithCache(scheme, ref, resolver).catch(() => undefined);
+    }
+    return { by, ...(known?.problem === undefined ? {} : { problem: known.problem }) };
+  }
+
+  /** Where a name or a reference leads outside of this store, on the way that `resolveRefAsync` takes. */
+  private outsideRefOf(refOrEnvKey: string, env: Readonly<Record<string, string | undefined>>): OutsideRef | undefined {
+    const name = refOrEnvKey.trim();
+    const internalKey = extractInternalSecretKey(name)?.trim();
+    if (internalKey !== undefined) return this.followOutside(this.safeGetInternalKey(internalKey), 1, new Set([internalKey]));
+    if (extractUriScheme(name) !== null || AUTH_PREFIXED_SECRET_REF_RE.test(name)) return this.followOutside(name, 0, new Set());
+    const fromEnv = Object.hasOwn(env, name) ? env[name]?.trim() : undefined;
+    if (fromEnv) return this.followOutside(fromEnv, 0, new Set());
+    return SECRET_KEY_RE.test(name) ? this.followOutside(this.get(name), 1, new Set([name])) : undefined;
+  }
+
+  private followOutside(value: string | undefined, depth: number, visited: ReadonlySet<string>): OutsideRef | undefined {
+    const trimmed = value?.trim();
+    if (!trimmed) return undefined;
+    const prefixed = this.parseAuthPrefixedSecretRef(trimmed);
+    if (prefixed) {
+      const inner = this.followOutside(prefixed.ref, depth, visited);
+      return inner && { ...inner, prefix: `${prefixed.prefix}${inner.prefix}` };
+    }
+    const internalKey = extractInternalSecretKey(trimmed)?.trim();
+    if (internalKey !== undefined) {
+      if (!internalKey || depth >= MAX_INTERNAL_REF_DEPTH || visited.has(internalKey)) return undefined;
+      if (depth >= 1 && EncryptedSecretsStore.isDaemonNeededKey(internalKey)) return undefined;
+      return this.followOutside(this.safeGetInternalKey(internalKey), depth + 1, new Set([...visited, internalKey]));
+    }
+    const scheme = extractUriScheme(trimmed);
+    return scheme !== null && this.isExternalSecretRefValue(trimmed) ? { scheme, ref: trimmed, prefix: '' } : undefined;
   }
 
   private async dereferenceIfRegisteredExternalRef(
@@ -2982,7 +3045,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   ): Promise<string | undefined> {
     const trimmed = value.trim();
     if (!trimmed) return value;
-    return this.dereferenceIfRegisteredExternalRef(value, options);
+    return this.asItStands(async () => (options?.isStillThere?.() === false ? undefined : this.dereferenceIfRegisteredExternalRef(value, options)));
   }
 
   /**
@@ -3083,10 +3146,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       }),
       ...[...vaultDirectWarmKeys].map(async (key) => {
         try {
-          const stored = this.get(key);
-          if (stored !== undefined) {
-            await this.dereferenceIfRegisteredExternalRef(stored, effectiveOptions, 1, new Set([key]));
-          }
+          await this.asItStands(() => this.dereferenceIfRegisteredExternalRef(this.get(key), effectiveOptions, 1, new Set([key])));
         } catch {
           // Best-effort warming: individual external ref failures do not abort warming other keys
         }
@@ -3106,6 +3166,14 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     refOrEnvKey: string,
     env: Readonly<Record<string, string | undefined>> = process.env,
     options?: ResolveRefAsyncOptions,
+  ): Promise<string | undefined> {
+    return this.asItStands(() => this.resolveRefOnce(refOrEnvKey, env, options));
+  }
+
+  private async resolveRefOnce(
+    refOrEnvKey: string,
+    env: Readonly<Record<string, string | undefined>>,
+    options: ResolveRefAsyncOptions | undefined,
   ): Promise<string | undefined> {
     const trimmedInput = refOrEnvKey.trim();
     const internalKey = extractInternalSecretKey(trimmedInput);

@@ -14,6 +14,7 @@ import {
   cleanString,
   normalizeHostname,
   normalizeProvisionHostnames,
+  shownHostname,
 } from './hostnames.ts';
 import {
   ACCOUNT_SCOPED_CONFIG_RESET,
@@ -22,6 +23,7 @@ import {
   createClientWithSecrets,
   type CloudflareManagerRuntimeContext,
 } from './manager-token-ops.ts';
+import { keptPreviewNames, removePreviewNames } from './preview-names.ts';
 import {
   configureTunnelIngress,
   createRollbackTracker,
@@ -44,6 +46,8 @@ import {
 } from './token-resolvers.ts';
 import {
   CloudflareControlPlaneError,
+  CloudflareUnansweredError,
+  cloudflareIsOver,
   type CloudflareDnsRecord,
   type CloudflareProvisionInput,
   type CloudflareProvisionResult,
@@ -61,13 +65,7 @@ export async function provisionOperation(
   ctx: CloudflareManagerRuntimeContext,
   input: CloudflareProvisionInput,
 ): Promise<CloudflareProvisionResult> {
-  if (ctx.isDisposed() && input.startConnector) {
-    throw new CloudflareControlPlaneError(
-      'Cannot start cloudflared connector after CloudflareControlPlaneManager has been disposed.',
-      'CLOUDFLARE_MANAGER_DISPOSED',
-      409,
-    );
-  }
+  if (ctx.isDisposed() && input.startConnector) throw cloudflareIsOver();
   const steps: CloudflareProvisionStep[] = [];
   const components = resolveComponents({
     workers: false,
@@ -152,14 +150,15 @@ export async function provisionOperation(
   });
 
   const normalizedDaemonHostname = normalizeHostname(daemonHostname);
-  const prevDaemonHostname = normalizeHostname(
+  const prevNormalizedHostname = normalizeHostname(
     sameAccountConfig?.daemonHostname || sameAccountProvisioned?.tunnel?.hostname || '',
   );
+  const prevDaemonHostname = shownHostname(prevNormalizedHostname);
   const prevAccessHostname = normalizeHostname(
     sameAccountProvisioned?.access?.hostname || sameAccountConfig?.daemonHostname || '',
   );
   const hostnameChanged = Boolean(
-    prevDaemonHostname && normalizedDaemonHostname && prevDaemonHostname !== normalizedDaemonHostname,
+    prevNormalizedHostname && normalizedDaemonHostname && prevNormalizedHostname !== normalizedDaemonHostname,
   );
   const reuseConfiguredAccessAppId = Boolean(
     sameAccountConfig?.accessAppId
@@ -222,7 +221,7 @@ export async function provisionOperation(
   ) {
     throw new CloudflareControlPlaneError(
       existingAccessAppId && existingAccessHostname && normalizedDaemonHostname && existingAccessHostname !== normalizedDaemonHostname
-        ? `Nothing was set up: Cloudflare asks for a sign-in at ${existingAccessHostname}, but not at ${normalizedDaemonHostname}. Set up the sign-in along with it (components.zeroTrustAccess), or take the sign-in away first.`
+        ? `Nothing was set up: Cloudflare asks for a sign-in at ${shownHostname(existingAccessHostname)}, but not at ${daemonHostname}. Set up the sign-in along with it (components.zeroTrustAccess), or take the sign-in away first.`
         : `Nothing was set up: a sign-in was wanted at Cloudflare before, and there is none at ${daemonHostname || 'the name that leads to GoodVibes'}. Set up the sign-in along with it (components.zeroTrustAccess), or take the sign-in away first.`,
       'CLOUDFLARE_ACCESS_NOT_READY',
       409,
@@ -266,7 +265,7 @@ export async function provisionOperation(
   }
   const resolvedTunnelServiceUrl = validatedInputServiceUrl || validatedFallbackServiceUrl;
 
-  const rollbackTracker = createRollbackTracker();
+  const rollbackTracker = createRollbackTracker(persist ? ctx.state.begunIn(accountId) : undefined);
   const dnsRecords: CloudflareDnsRecord[] = [];
   const adoptedDnsHostnames = new Set<string>();
   let queuesOutcome:
@@ -476,7 +475,7 @@ export async function provisionOperation(
       const ingressOutcome = await configureTunnelIngress(client, {
         accountId,
         tunnelId: tunnelOutcome.id,
-        created: tunnelOutcome.created,
+        isNew: tunnelOutcome.isNew,
         daemonHostname: daemonHostname || undefined,
         retireHostname: persist && hostnameChanged ? prevDaemonHostname : undefined,
         serviceUrl: tunnelOutcome.serviceUrl || resolvedTunnelServiceUrl || undefined,
@@ -835,26 +834,14 @@ export async function provisionOperation(
           message: `The tunnel was not opened, because Cloudflare asks for no sign-in at ${daemonHostname || 'the name on the internet'}.`,
         });
       } else {
-        if (ctx.isDisposed()) {
-          throw new CloudflareControlPlaneError(
-            'Cannot start cloudflared connector after CloudflareControlPlaneManager has been disposed.',
-            'CLOUDFLARE_MANAGER_DISPOSED',
-            409,
-          );
-        }
+        if (ctx.isDisposed()) throw cloudflareIsOver();
         const tokenForConnector =
           tunnelOutcome.connectorToken
           ?? tunnelOutcome.token
           ?? (await resolveTunnelToken(buildTokenResolverContext(ctx), tunnelTokenRef)).value;
         addDynamicSecret(tokenForConnector);
         if (tokenForConnector) {
-          if (ctx.isDisposed()) {
-            throw new CloudflareControlPlaneError(
-              'Cannot start cloudflared connector after CloudflareControlPlaneManager has been disposed.',
-              'CLOUDFLARE_MANAGER_DISPOSED',
-              409,
-            );
-          }
+          if (ctx.isDisposed()) throw cloudflareIsOver();
           connectorStatus = await ctx.connector.start({ tunnelId: tunnelOutcome.id, token: tokenForConnector });
           connectorStarted = true;
         }
@@ -901,7 +888,7 @@ export async function provisionOperation(
         && prevAccessAppId !== effectiveAccessAppId,
     );
     const prevHostnameDnsRecords = (sameAccountProvisioned?.dns ?? []).filter(
-      (r) => normalizeHostname(r.name) === prevDaemonHostname,
+      (r) => normalizeHostname(r.name) === prevNormalizedHostname,
     );
     const prevTunnelIngressRetirementConfirmed = Boolean(
       !prevTunnelId
@@ -1275,6 +1262,7 @@ export async function provisionOperation(
             updatedAt: ctx.nowFn(),
           });
         }
+        rollbackTracker.begun?.settle();
       });
       transactionCommitted = true;
 
@@ -1306,7 +1294,7 @@ export async function provisionOperation(
         });
       } else {
         for (const prevRec of sameAccountProvisioned.dns) {
-          if (normalizeHostname(prevRec.name) !== prevDaemonHostname) continue;
+          if (normalizeHostname(prevRec.name) !== prevNormalizedHostname) continue;
           const prevRecId = prevRec.id;
           if (!prevRecId) continue;
           if (prevRec.adopted) {
@@ -1370,6 +1358,17 @@ export async function provisionOperation(
       }
     }
 
+    // The names for previews stand beside the name of GoodVibes, in its tunnel and behind its sign-in. When one of these is
+    // another one now they go too, and are made anew when a preview needs one.
+    const isElsewhereNow = hostnameChanged
+      || Boolean(prevTunnelId && effectiveTunnelToPersist && effectiveTunnelToPersist.id !== prevTunnelId)
+      || Boolean(prevAccessAppId && effectiveAccessAppId && effectiveAccessAppId !== prevAccessAppId);
+    const outdatedPreviewNames = persist && !hostnamePublicationBlocked && isElsewhereNow ? keptPreviewNames(ctx) : [];
+    const stayingPreviewNames = outdatedPreviewNames.length > 0
+      ? await removePreviewNames(ctx, client, { accountId, tunnelId: prevTunnelId, appId: prevAccessAppId }, outdatedPreviewNames)
+      : [];
+    for (const message of stayingPreviewNames) steps.push({ name: 'preview-names-retired', status: 'warning', message });
+
     const prevHostnameHasLiveDns = prevHostnameDnsRecords.some(
       (r) => !r.id || !retiredDnsIds.has(r.id),
     );
@@ -1424,6 +1423,13 @@ export async function provisionOperation(
           name: 'zero-trust-access-previous-app-retired',
           status: 'warning',
           message: `The sign-in for ${prevDaemonHostname} (Access application ${prevAccessAppId}) stays, because it is not sure that the name was taken out of the tunnel.`,
+          resourceId: prevAccessAppId,
+        });
+      } else if (stayingPreviewNames.length > 0) {
+        steps.push({
+          name: 'zero-trust-access-previous-app-retired',
+          status: 'warning',
+          message: `The sign-in for ${prevDaemonHostname} (Access application ${prevAccessAppId}) stays, because it also stands in front of names for previews that could not be taken away.`,
           resourceId: prevAccessAppId,
         });
       } else {
@@ -1514,6 +1520,7 @@ export async function provisionOperation(
     const secretsToRedact = currentDynamicSecrets();
     const rawMsg = err instanceof Error ? err.message : String(err);
     const safeMsg = redactLocalText(rawMsg, secretsToRedact);
+    const isUnclear = err instanceof CloudflareUnansweredError;
     if (!transactionCommitted && input.rollbackOnFailure !== false) {
       if (connectorStarted) {
         await ctx.connector.stop().catch(() => {});
@@ -1523,10 +1530,11 @@ export async function provisionOperation(
       const takenBack = stayed.length > 0
         ? `Not everything that was made for it could be taken back: ${stayed.join(' ')}`
         : rollbackSteps.length > 0
-          ? 'What was made for it was taken back.'
-          : 'Nothing was made for it.';
+          ? `${isUnclear ? 'Everything else that' : 'What'} was made for it was taken back.`
+          : `Nothing ${isUnclear ? 'else ' : ''}was made for it.`;
+      const why = isUnclear && persist ? err.said : safeMsg;
       throw new CloudflareControlPlaneError(
-        redactLocalText(`This could not be set up: ${safeMsg.replace(/\.$/, '')}. ${takenBack}`, secretsToRedact),
+        redactLocalText(`This could not be set up: ${why.replace(/\.$/, '')}. ${takenBack}`, secretsToRedact),
         err instanceof CloudflareControlPlaneError ? err.code : 'CLOUDFLARE_PROVISION_FAILED',
         err instanceof CloudflareControlPlaneError ? err.status : 502,
       );

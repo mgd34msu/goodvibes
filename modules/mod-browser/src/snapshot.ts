@@ -34,6 +34,8 @@ export interface BrowserPageControlSnapshot {
   readonly controls: readonly BrowserControlSnapshot[];
   /** What the page has and what of it is missing here. */
   readonly missing?: MissingOfPage | undefined;
+  /** For a purchase only: the texts of the frames that the page itself fills, which are not in `textExcerpt` then. */
+  readonly frameTexts?: readonly string[] | undefined;
 }
 
 /** Characters of the text and controls that the free memory had no room for. */
@@ -43,7 +45,7 @@ export interface LeftOut {
 }
 
 export interface MissingOfPage extends LeftOut {
-  /** The sites of frames that are still loading or did not answer. */
+  /** The sites of frames that are still loading or did not answer; empty for one whose site isn't known yet. */
   readonly frames: readonly string[];
 }
 
@@ -61,6 +63,8 @@ export interface RawDomControl {
   readonly inForm?: boolean;
   readonly frame?: string;
   readonly place?: ControlPlace;
+  /** A field that nobody can see, however it is hidden. */
+  readonly unseen?: boolean;
 }
 
 /** What `collectPageScript` gives back. */
@@ -76,6 +80,8 @@ export interface CollectedPage {
   readonly controlCount?: number;
   /** The sites of frames that nothing has arrived for yet. */
   readonly waitingFrames?: readonly string[];
+  /** More of it is still to come. */
+  readonly loading?: boolean;
 }
 
 export function leftOutOf(page: CollectedPage): LeftOut {
@@ -416,12 +422,55 @@ export const NAME_NOW_HELPER = `${NAME_HELPER}
   }`;
 
 /**
+ * `isSeen(el)`: whether a person can see an element, on the screen or by scrolling to it. Not seen is what is see-through,
+ * smaller than a letter, cut off by what is around it, or left of or above the page, where scripts put fields to trap robots.
+ */
+export const SEEN_HELPER = `function isSeen(el) {
+    const LEAST = 4;
+    const win = el.ownerDocument.defaultView;
+    if (!win || win.innerWidth < LEAST || win.innerHeight < LEAST) return false;
+    if (!el.checkVisibility({ visibilityProperty: true, checkVisibilityCSS: true })) return false;
+    const own = win.getComputedStyle(el);
+    if (own.clip !== 'auto' || own.clipPath !== 'none') return false;
+    const doc = el.ownerDocument;
+    const root = doc.documentElement;
+    const spanX = (box) => [box.left, box.right];
+    const spanY = (box) => [box.top, box.bottom];
+    /** What of a stretch is left inside another one. In something that scrolls it can be brought to any place. */
+    const within = (span, around, overflow) => {
+      if (overflow === 'visible' || span[1] - span[0] < LEAST) return span;
+      return overflow === 'auto' || overflow === 'scroll' ? around : [Math.max(span[0], around[0]), Math.min(span[1], around[1])];
+    };
+    let x = spanX(el.getBoundingClientRect());
+    let y = spanY(el.getBoundingClientRect());
+    let opacity = 1;
+    for (let each = el; each; each = each.parentElement || (each.parentNode && each.parentNode.host) || null) {
+      const style = win.getComputedStyle(each);
+      opacity *= Number(style.opacity);
+      if (each === el || each === doc.body || each === root) continue;
+      const around = each.getBoundingClientRect();
+      x = within(x, spanX(around), style.overflowX);
+      y = within(y, spanY(around), style.overflowY);
+    }
+    if (opacity < 0.1) return false;
+    // The page itself: what lies before its beginning can't be scrolled to, and nothing can when it doesn't scroll.
+    const page = [root, doc.body].filter(Boolean).map((each) => win.getComputedStyle(each));
+    const isFixed = (axis) => page.some((style) => style[axis] === 'hidden' || style[axis] === 'clip');
+    const from = page[0].direction === 'rtl' ? win.innerWidth - root.scrollWidth - win.scrollX : -win.scrollX;
+    x = within(x, isFixed('overflowX') ? [0, win.innerWidth] : [from, from + root.scrollWidth], 'hidden');
+    y = within(y, isFixed('overflowY') ? [0, win.innerHeight] : [-win.scrollY, root.scrollHeight - win.scrollY], 'hidden');
+    if (x[1] - x[0] < LEAST || y[1] - y[0] < LEAST) return false;
+    return win === window || !win.frameElement || isSeen(win.frameElement);
+  }`;
+
+/**
  * Self-contained DOM + open-shadow-DOM interactive control collector evaluated inside CDP: every control and the whole text.
  * Assigns deterministic unique CSS selectors (scoping nested open shadow roots with ` >>> `)
  * and detects form membership and submit controls. A page with more than `maxChars` characters is cut there, and the counts tell.
  */
 export const collectPageScript = (maxChars: number): string => `(() => {
   const MAX_CHARS = ${maxChars};
+  const IS_FRAME = typeof window !== 'undefined' && window.top !== window;
   const results = [];
   const frameTexts = [];
   const waitingFrames = [];
@@ -430,6 +479,8 @@ export const collectPageScript = (maxChars: number): string => `(() => {
   let controlChars = 0;
 
   ${NAME_HELPER}
+
+  ${SEEN_HELPER}
 
   const answering = new Map();
   /** Whether questions with a selector get a real answer here. */
@@ -617,8 +668,10 @@ export const collectPageScript = (maxChars: number): string => `(() => {
             const inside = viewInFrame(el, view);
             const texts = [el.contentDocument.body && !inside.hidden ? el.contentDocument.body.innerText : ''];
             const place = frameTexts.push('') - 1;
+            const before = controlCount;
             walk(el.contentDocument, hostSelectors.concat([uniqueSelectorInRoot(el)]), inside, texts);
             frameTexts[place] = texts.filter(Boolean).join('\\n\\n');
+            if (el.contentDocument.readyState !== 'complete' && !frameTexts[place] && controlCount === before) waitingFrames.push(location.hostname);
           } else if (/^https?:/.test(el.src) && el.contentDocument && el.contentDocument.URL === 'about:blank') {
             // Until something has arrived for it, the frame holds an empty document of this page.
             waitingFrames.push(new URL(el.src).hostname);
@@ -652,6 +705,7 @@ export const collectPageScript = (maxChars: number): string => `(() => {
         submits,
         inForm,
         place: placeOf(el, view),
+        unseen: IS_FRAME && (tag === 'input' || tag === 'select') && !isSeen(el) ? true : undefined,
       };
       controlChars += control.name.length + control.selector.length + (control.value || '').length + 200;
       results.push(control);
@@ -683,6 +737,7 @@ export const collectPageScript = (maxChars: number): string => `(() => {
     controls: results,
     controlCount,
     waitingFrames,
+    loading: document.readyState !== 'complete',
   });
 })()`;
 
@@ -739,7 +794,7 @@ export function buildControlSnapshot(params: {
       cardField,
       inForm: Boolean(raw.inForm),
       ...(raw.frame !== undefined ? { frame: scrub(raw.frame) } : {}),
-      ...(raw.place !== undefined ? { place: raw.place } : {}),
+      ...(raw.unseen && cardField ? { place: 'hidden' } : raw.place !== undefined ? { place: raw.place } : {}),
     };
   });
 

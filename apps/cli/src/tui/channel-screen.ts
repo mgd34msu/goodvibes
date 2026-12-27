@@ -8,14 +8,17 @@ import {
   channelKindName,
   channelListener,
   decideHeldMessage,
+  dropUndelivered,
   heldMessages,
   listeningText,
   missingSecretsText,
   sendMessageAgain,
   sendToChannel,
+  startListening,
   typedAccountIds,
   undeliveredMessages,
   whyNotDone,
+  type ChannelListener,
   type ChannelSignIn,
   type HeldMessage,
   type MessagingChannel,
@@ -158,8 +161,28 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
     this.save(() => this.call('channels.createAccountCode', { channelId: channel.id }), 'Making a code', said);
   }
 
-  setListening({ id, label }: MessagingChannel, method: string, isOn: boolean): void {
-    this.save(() => this.call(method, { channelId: id }), isOn ? 'Starting' : 'Stopping', isOn ? `GoodVibes listens to ${label}` : `GoodVibes no longer listens to ${label}`);
+  /** The service can take long to answer, and meanwhile everything else goes on, the end of it too. */
+  startListening({ id, label }: MessagingChannel, listener: ChannelListener): void {
+    const { tui, screen } = this;
+    const starting = 'Starting…';
+    this.say(starting);
+    const end = (): void => { if (screen.statusNotice === starting) this.say(undefined); };
+    void startListening(this.call, listener, id).then(async (isListening) => {
+      await reload(tui, screen.list);
+      if (isListening) this.say(doneNotice(`GoodVibes listens to ${label}`));
+      // Whether it connects stands at the channel.
+      else end();
+    }, async (err: unknown) => {
+      // A change can have it read once more at the same moment.
+      if (!await reload(tui, screen.list)) await reload(tui, screen.list);
+      // What stands at the channel goes away there once it is over.
+      if (!this.isOver() && err instanceof Error && channelOf(screen.list, id)?.listenProblem === err.message) end();
+      else this.sayFailure(err);
+    });
+  }
+
+  stopListening({ id, label }: MessagingChannel, { stop }: ChannelListener): void {
+    this.save(() => this.call(stop, { channelId: id }), 'Stopping', `GoodVibes no longer listens to ${label}`);
   }
 
   send({ id, label }: MessagingChannel, text: string): void {
@@ -202,6 +225,13 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
       if (page?.at === 'undelivered-message' && page.id === id) this.open({ at: 'new-address', id });
       else this.sayEnd(failedNotice(newAddressText(label)), newAddressText(label));
       return undefined;
+    });
+  }
+
+  drop({ id }: UndeliveredMessage, label: string): void {
+    this.settle('Removing it', 1, async () => {
+      await dropUndelivered(this.call, id);
+      return `The message to ${label} won't be sent again`;
     });
   }
 
@@ -249,9 +279,8 @@ function accountsRow(channel: MessagingChannel): Row {
 
 function channelView(channel: MessagingChannel, { undelivered, held }: ChannelScreen, tui: TuiSessionState): View {
   const { projects } = tui.client.getState();
-  const { kind, label, target, enabled, projectId, accountRequired, listenerActive, quarantineNonOwner } = channel;
+  const { kind, label, target, enabled, projectId, accountRequired, listenerBegun, quarantineNonOwner } = channel;
   const listener = enabled ? channelListener(channel) : undefined;
-  const isListening = listenerActive === true;
   const isWarning = needsAccount(channel);
   const missing = missingSecretsText(channel);
   const signIn = signInOfChannel(channel);
@@ -296,10 +325,10 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
       ...(listener
         ? [{
             id: 'listen',
-            label: isListening ? 'Stop listening' : 'Start listening',
+            label: listenerBegun ? 'Stop listening' : 'Start listening',
             right: listeningText(channel),
             decides: true,
-            run: (visit: ChannelVisit) => visit.setListening(channel, isListening ? listener.stop : listener.start, !isListening),
+            run: (visit: ChannelVisit) => (listenerBegun ? visit.stopListening(channel, listener) : visit.startListening(channel, listener)),
           }]
         : []),
       ...(enabled
@@ -353,12 +382,15 @@ const deleteView = (channel: MessagingChannel): View => ({
 function waitingView<Message extends { readonly id: string; readonly text: string; readonly createdAt: number }>(
   title: string,
   { rows, total, problem }: RowsView<Message>,
+  { getSize }: TuiSessionState,
   { whenNone, detailOf, page }: {
     readonly whenNone: string;
     readonly detailOf: (message: Message) => string;
     readonly page: 'undelivered-message' | 'held-message';
   },
 ): View {
+  // Leaves room for the address or the sender behind it
+  const textWidth = Math.min(36, Math.floor(getSize().cols * 0.4));
   return {
     title,
     lines: problem !== undefined
@@ -370,7 +402,7 @@ function waitingView<Message extends { readonly id: string; readonly text: strin
     rows: [
       ...(rows ?? []).map((message): Row => ({
         id: message.id,
-        label: clipText(oneLine(message.text), 36),
+        label: clipText(oneLine(message.text), textWidth),
         detail: detailOf(message),
         right: dayOrTime(message.createdAt),
         run: (visit) => visit.open({ at: page, id: message.id }),
@@ -390,9 +422,12 @@ function undeliveredView(message: UndeliveredMessage | undefined, label: string)
     title: `${label}: message that did not arrive`,
     lines: [
       { text: message.errorReason, isWarning: true },
-      { text: `To ${message.originalTarget} · ${writtenAt(message.createdAt)}` },
+      { text: `To ${[label, message.originalTarget, writtenAt(message.createdAt)].filter(Boolean).join(' · ')}` },
     ],
-    rows: [{ id: 'again', label: 'Send again', decides: true, run: (visit) => visit.sendAgain(message, label) }],
+    rows: [
+      { id: 'again', label: 'Send again', decides: true, run: (visit) => visit.sendAgain(message, label) },
+      { id: 'drop', label: "Don't send", decides: true, run: (visit) => visit.drop(message, label) },
+    ],
     written: message,
   };
 }
@@ -401,7 +436,11 @@ function newAddressView(message: UndeliveredMessage | undefined, { label, target
   if (!message) return doneView(label);
   return {
     title: `${label}: send to the new address?`,
-    lines: [{ text: newAddressText(label) }, { text: `Then: ${message.originalTarget}` }, { text: `Now: ${channelAddress(target)}` }],
+    lines: [
+      { text: newAddressText(label) },
+      ...(message.originalTarget === undefined ? [] : [{ text: `Then: ${message.originalTarget}` }]),
+      { text: `Now: ${channelAddress(target)}` },
+    ],
     rows: [
       { id: 'leave', label: 'Leave it as it is', run: (visit) => visit.back() },
       { id: 'there', label: 'Send there', decides: true, run: (visit) => visit.sendAgain(message, label, true) },
@@ -475,13 +514,13 @@ function shownView(screen: ChannelScreen, tui: TuiSessionState): View {
     case 'delete':
       return deleteView(channel);
     case 'undelivered':
-      return waitingView(`${channel.label}: messages that did not arrive`, undelivered, {
+      return waitingView(`${channel.label}: messages that did not arrive`, undelivered, tui, {
         whenNone: 'Every message arrived.',
-        detailOf: ({ originalTarget, errorReason }) => `${originalTarget} · ${errorReason}`,
+        detailOf: ({ originalTarget, errorReason }) => [originalTarget, errorReason].filter(Boolean).join(' · '),
         page: 'undelivered-message',
       });
     case 'held':
-      return waitingView(`${channel.label}: messages waiting for your decision`, held, {
+      return waitingView(`${channel.label}: messages waiting for your decision`, held, tui, {
         whenNone: 'No message is waiting.',
         detailOf: ({ sender, isFromBackup }) => (isFromBackup ? `${sender} · no answer yet` : sender),
         page: 'held-message',

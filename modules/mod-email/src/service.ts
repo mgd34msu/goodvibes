@@ -1,9 +1,11 @@
 import type { Database } from 'bun:sqlite';
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
-import { addressNotSaved, cantBeRead, fileText, firstChars, unrefTimer, whyNotSent, type FoundFile, type PdfQuestion } from '@goodvibes/contracts';
+import {
+  addressNotSaved, fileText, firstChars, HeldKeys, unrefTimer, whyNotRead, whyNotSent, type FoundFile, type OutsideKey, type PdfQuestion,
+} from '@goodvibes/contracts';
 import { CALL_LIMIT_MS, withCallLimit } from '@goodvibes/judgment';
-import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runSchemaMigrations, runStatements, type SchemaMigrationSpec, type TableReads } from '@goodvibes/kernel';
 import type { ExposureTracker } from '@goodvibes/policy';
 
 const MOD_EMAIL_V1_DDL = `
@@ -203,7 +205,7 @@ import { extractCanonicalEmailAddress, InboundMailSupervisor } from './inbound-s
 import { FILE_PIECES_MIGRATION, KeptFiles } from './kept-files.ts';
 import { sameForAddress } from './mail-address.ts';
 import { assertFileFits, MailEndUnknownError, sendWithGmail, type Sending } from './mail-handover.ts';
-import { MAIL_LIST_MIGRATION, pageOfMails } from './mail-list.ts';
+import { MAIL_LIST_MIGRATION, pageOfMails, readsOfMails, type MailRows } from './mail-list.ts';
 import {
   dropWalks,
   GAP,
@@ -230,6 +232,7 @@ import { OlderMails, type MailboxOnServer, type OnServer } from './older-mails.t
 import { readOutlookMail, syncOutlook, walkOutlook } from './outlook-sync.ts';
 import { orLost, pinnedEmailHttpsFetch, type MailRequestInit } from './pinned-transport.ts';
 import {
+  attachmentsOfListed,
   attachmentsOfMails,
   keepReceivedAttachments,
   type AttachmentPlace,
@@ -316,6 +319,9 @@ const signInMissing = (account: EmailAccountRecord): Error => (
 );
 
 const SETTINGS_MAILBOX = 'the mailbox set up in the settings';
+const GMAIL_KEY = 'GMAIL_ACCESS_TOKEN';
+/** What the mailbox set up in the settings needs when it is not one of Gmail. */
+const SERVER_KEYS = ['IMAP', 'SMTP'].flatMap((server) => ['PASSWORD', 'HOST', 'USER', 'PORT'].map((part) => `${server}_${part}`));
 
 /** So many mailboxes are asked together, and the next when one has answered. One that does not answer leaves room for the others. */
 const ASKED_AT_ONCE = 3;
@@ -436,9 +442,22 @@ interface DraftOfSent {
 
 export type SentMail = EmailMessageRecord & DraftOfSent;
 
+/** One page of a folder or a search. */
+interface WantedMails {
+  readonly folder?: EmailFolder | undefined;
+  readonly query?: string | undefined;
+  readonly limit: number;
+  readonly offset?: number | undefined;
+  /** So much of each text is given, with "…" where it goes on; all of it when left out. */
+  readonly previewChars?: number | undefined;
+  readonly sessionId?: string | undefined;
+}
+
 export class EmailService {
   readonly accounts: EmailAccountRegistry;
   readonly supervisor: InboundMailSupervisor;
+  /** For the lists of mails. */
+  private readonly reads: TableReads;
   /** The mails that are still only on their server. */
   readonly older: OlderMails;
   private readonly disposeController = new AbortController();
@@ -451,6 +470,7 @@ export class EmailService {
   }>();
   /** Why the last sync of a mailbox failed. */
   private readonly problems = new Map<string, string>();
+  private readonly heldKeys = new HeldKeys((accountId) => this.keysOutside(accountId));
   private isPolling = false;
   private readonly inboundSyncs = new Map<string, SingleFlightEntry<InboundSync>>();
   /** Accounts whose stored mails without labels were put into the folders Gmail has them in, since this service started. */
@@ -538,15 +558,14 @@ export class EmailService {
       this.transport?.dnsLookupFn,
       refResolverAsync,
       this.disposeController.signal,
+      this.transport?.outsideKey,
     );
     this.supervisor = new InboundMailSupervisor(
       this.db,
       this.transport?.onTriageNotice,
-      {
-        secretResolverAsync: refResolverAsync,
-        warmSecrets: this.transport?.warmSecrets,
-      },
+      { secretResolverAsync: refResolverAsync },
     );
+    this.reads = readsOfMails(this.db, this.transport?.readApart);
     this.sentMails = new SentMails(this.db);
     this.goneDrafts = new GoneDrafts(this.db, (draft) => this.deleteDraftInGmail(draft));
     this.keptFiles = new KeptFiles(this.db, this.transport?.writeInSteps);
@@ -598,9 +617,38 @@ export class EmailService {
     }
   }
 
-  /** Why the last sync of a mailbox failed; `default` is the one set up in the settings. */
+  /** Why no mails come from a mailbox: its keys are not here yet, or the last sync failed. `default` is the one set up in the settings. */
   problemOf(accountId: string): string | undefined {
-    return this.problems.get(accountId);
+    return this.heldKeys.awaited(accountId) ?? this.problems.get(accountId);
+  }
+
+  /** What is known of the keys of a mailbox that another password manager keeps. */
+  private keysOutside(accountId: string): readonly (OutsideKey | undefined)[] {
+    if (accountId !== 'default') return this.accounts.keysOutside(accountId);
+    const { outsideKey, secretStore, env = process.env } = this.transport ?? {};
+    const isAtGmail = secretStore?.has?.(GMAIL_KEY) || Boolean(env[GMAIL_KEY]?.trim());
+    return [...(isAtGmail ? [GMAIL_KEY] : SERVER_KEYS), 'SMTP_FROM'].flatMap((key) => {
+      // The address a password was saved for can be another one than that in force.
+      const isFor = secretStore?.savedFor?.(key);
+      return [outsideKey?.(key), isFor ? outsideKey?.(isFor) : undefined];
+    });
+  }
+
+  /** Another password manager gave a key, or said why it doesn't: the lists show that, and mailboxes that failed without the key are asked again. */
+  outsideKeysHeard(): void {
+    const changed = this.heldKeys.changed();
+    for (const { id, isGiven } of changed) {
+      if (!isGiven || !this.problems.has(id)) continue;
+      this.accountPollBackoff.delete(id);
+      if (this.isPolling) void this.pollAccount(id);
+    }
+    if (changed.length === 0) return;
+    // Older mails were not asked for without the key, and are now.
+    for (const { key } of this.mailboxesOnServer()) {
+      const accountId = this.accounts.getAccount(key)?.id ?? 'default';
+      if (changed.some(({ id }) => id === accountId)) this.older.answersAgain(key);
+    }
+    this.mailsChanged();
   }
 
   /** A mailbox was connected, or connected again with another sign-in: what went wrong before does not count any more. */
@@ -704,9 +752,9 @@ export class EmailService {
   private mailsFor(
     rows: ReadonlyArray<Parameters<EmailService['mapEmailRow']>[0]>,
     sessionId: string | undefined,
+    attached = attachmentsOfMails(this.db, rows.map((row) => row.id)),
   ): EmailMessageRecord[] {
     const isVerified = sessionId !== undefined && rows.some(isForeignMail) && this.isVerifiedSession(sessionId);
-    const attached = attachmentsOfMails(this.db, rows.map((row) => row.id));
     const idsIn = (folder: EmailFolder): string[] => rows.filter((row) => row.folder === folder).map((row) => row.id);
     const mayBeOut = this.sentMails.maybeSent(idsIn('drafts').filter((id) => !this.draftsOnTheWay.has(id)));
     const withoutCopy = this.sentMails.problemsWithCopies(idsIn('sent'));
@@ -752,13 +800,14 @@ export class EmailService {
     return trimmed;
   }
 
-  private async resolveExternalRefAsync(raw: string | undefined): Promise<string | undefined> {
+  private async resolveExternalRefAsync(raw: string | undefined, isAtHand = false): Promise<string | undefined> {
     const trimmed = raw?.trim();
     if (!trimmed) return undefined;
     if (DISALLOWED_INTERNAL_MAIL_SECRET_REF_RE.test(trimmed)) {
       return undefined;
     }
     if (ALLOWED_OP_MAIL_SECRET_REF_RE.test(trimmed)) {
+      if (isAtHand && this.transport?.outsideKey) return this.failClosedSecretValue(this.transport.outsideKey(trimmed)?.value);
       const resolver = this.transport?.secretResolverAsync ?? this.transport?.vaultSecretResolverAsync;
       if (!resolver) return undefined;
       const resolved = (await resolver(trimmed))?.trim();
@@ -767,7 +816,14 @@ export class EmailService {
     return this.failClosedSecretValue(trimmed);
   }
 
-  private async lookupVaultDetailedAsync(key: string): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
+  private unreadable(key: string): Error {
+    return new Error(whyNotRead(key, this.transport?.outsideKey?.(key)));
+  }
+
+  /** `isAtHand`: with what is known now, without waiting for another password manager. */
+  private async lookupVaultDetailedAsync(key: string, isAtHand = false): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
+    const kept = isAtHand && this.transport?.secretStore?.has?.(key) ? this.transport.outsideKey?.(key) : undefined;
+    if (kept) return { present: true, value: this.failClosedSecretValue(kept.value) };
     if (this.transport?.vaultSecretResolverAsync) {
       const raw = (await this.transport.vaultSecretResolverAsync(key))?.trim();
       if (raw) {
@@ -789,73 +845,76 @@ export class EmailService {
     return { present: this.transport?.secretStore?.has?.(key) ?? false, value: undefined };
   }
 
-  private async lookupEnvDetailedAsync(key: string): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
+  private async lookupEnvDetailedAsync(key: string, isAtHand = false): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
     const env = this.transport?.env ?? process.env;
     const raw = env[key]?.trim();
     if (!raw) return { present: false, value: undefined };
-    return { present: true, value: await this.resolveExternalRefAsync(raw) };
+    return { present: true, value: await this.resolveExternalRefAsync(raw, isAtHand) };
   }
 
-  private async lookupDetailedAsync(key: string): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
-    const vault = await this.lookupVaultDetailedAsync(key);
+  private async lookupDetailedAsync(key: string, isAtHand = false): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
+    const vault = await this.lookupVaultDetailedAsync(key, isAtHand);
     if (vault.present) return vault;
     if (!this.transport?.vaultSecretResolverAsync && this.transport?.secretResolverAsync) {
       const rawAsync = (await this.transport.secretResolverAsync(key))?.trim();
       if (rawAsync) return { present: true, value: await this.resolveExternalRefAsync(rawAsync) };
     }
-    return this.lookupEnvDetailedAsync(key);
+    return this.lookupEnvDetailedAsync(key, isAtHand);
   }
 
-  private async lookupAsync(key: string): Promise<string | undefined> {
-    return (await this.lookupDetailedAsync(key)).value;
+  private async lookupAsync(key: string, isAtHand = false): Promise<string | undefined> {
+    return (await this.lookupDetailedAsync(key, isAtHand)).value;
   }
 
   /** The token of the Gmail mailbox set up in the settings; undefined when none is set up there. */
-  private async configuredGmailToken(): Promise<string | undefined> {
-    const { present, value } = await this.lookupDetailedAsync('GMAIL_ACCESS_TOKEN');
-    if (present && !value) throw new Error(cantBeRead('GMAIL_ACCESS_TOKEN'));
+  private async configuredGmailToken(isAtHand = false): Promise<string | undefined> {
+    const { present, value } = await this.lookupDetailedAsync(GMAIL_KEY, isAtHand);
+    if (present && !value) throw this.unreadable(GMAIL_KEY);
     return value;
   }
 
   private async resolveDefaultMailConfigAsync(
     prefix: 'IMAP' | 'SMTP',
     defaultPort: number,
+    isAtHand = false,
   ): Promise<{ readonly host: string; readonly port: number; readonly user: string; readonly pass: string } | null> {
     const env = this.transport?.env ?? process.env;
     const passKey = prefix === 'IMAP' ? 'IMAP_PASSWORD' : 'SMTP_PASSWORD';
     const hostKey = prefix === 'IMAP' ? 'IMAP_HOST' : 'SMTP_HOST';
     const userKey = prefix === 'IMAP' ? 'IMAP_USER' : 'SMTP_USER';
     const portKey = prefix === 'IMAP' ? 'IMAP_PORT' : 'SMTP_PORT';
-    const vaultPass = await this.lookupVaultDetailedAsync(passKey);
+    const vaultPass = await this.lookupVaultDetailedAsync(passKey, isAtHand);
     if (vaultPass.present) {
-      if (!vaultPass.value) throw new Error(cantBeRead(passKey));
-      const vaultHost = await this.lookupVaultDetailedAsync(hostKey);
-      if (vaultHost.present && !vaultHost.value) throw new Error(cantBeRead(hostKey));
+      if (!vaultPass.value) throw this.unreadable(passKey);
+      const vaultHost = await this.lookupVaultDetailedAsync(hostKey, isAtHand);
+      if (vaultHost.present && !vaultHost.value) throw this.unreadable(hostKey);
       if (!vaultHost.value) {
         if (env[hostKey]?.trim()) throw new Error(addressNotSaved(passKey, hostKey));
         return null;
       }
-      const problem = whyNotSent(
-        passKey, { value: vaultPass.value, isSaved: true }, { value: vaultHost.value, isSaved: true }, { env, savedFor: this.transport?.serverOfToken },
-      );
+      const { serverOfToken, serverOfTokenAsync = serverOfToken } = this.transport ?? {};
+      const isFor = await (isAtHand ? serverOfToken : serverOfTokenAsync)?.(passKey);
+      const problem = whyNotSent(passKey, { value: vaultPass.value, isSaved: true }, { value: vaultHost.value, isSaved: true }, { env, savedFor: () => isFor });
       if (problem !== undefined) throw new Error(problem);
-      const vaultUser = await this.lookupVaultDetailedAsync(userKey);
-      const foundUser = vaultUser.present ? vaultUser : await this.lookupEnvDetailedAsync(userKey);
-      if (foundUser.present && !foundUser.value) throw new Error(cantBeRead(userKey));
+      const vaultUser = await this.lookupVaultDetailedAsync(userKey, isAtHand);
+      const foundUser = vaultUser.present ? vaultUser : await this.lookupEnvDetailedAsync(userKey, isAtHand);
+      if (foundUser.present && !foundUser.value) throw this.unreadable(userKey);
       const user = foundUser.value;
       if (!user) return null;
-      const vaultPort = await this.lookupVaultDetailedAsync(portKey);
+      const vaultPort = await this.lookupVaultDetailedAsync(portKey, isAtHand);
       const port = Number.parseInt(vaultPort.value ?? String(defaultPort), 10) || defaultPort;
       return { host: vaultHost.value, port, user, pass: vaultPass.value };
     }
 
-    const envPass = await this.lookupEnvDetailedAsync(passKey);
+    const envPass = await this.lookupEnvDetailedAsync(passKey, isAtHand);
     if (envPass.present) {
-      if (!envPass.value) throw new Error(cantBeRead(passKey));
-      const envHost = await this.lookupEnvDetailedAsync(hostKey);
-      const envUser = await this.lookupEnvDetailedAsync(userKey);
+      if (!envPass.value) throw this.unreadable(passKey);
+      const envHost = await this.lookupEnvDetailedAsync(hostKey, isAtHand);
+      if (envHost.present && !envHost.value) throw this.unreadable(hostKey);
+      const envUser = await this.lookupEnvDetailedAsync(userKey, isAtHand);
+      if (envUser.present && !envUser.value) throw this.unreadable(userKey);
       if (!envHost.value || !envUser.value) return null;
-      const envPort = await this.lookupEnvDetailedAsync(portKey);
+      const envPort = await this.lookupEnvDetailedAsync(portKey, isAtHand);
       const port = Number.parseInt(envPort.value ?? String(defaultPort), 10) || defaultPort;
       return { host: envHost.value, port, user: envUser.value, pass: envPass.value };
     }
@@ -866,7 +925,7 @@ export class EmailService {
       const rawPass = (await this.transport.secretResolverAsync(passKey))?.trim();
       if (rawPass) {
         const resolvedPass = await this.resolveExternalRefAsync(rawPass);
-        if (!resolvedPass) throw new Error(cantBeRead(passKey));
+        if (!resolvedPass) throw this.unreadable(passKey);
         if (env[hostKey]?.trim()) throw new Error(addressNotSaved(passKey, hostKey));
         const rawHost = (await this.transport.secretResolverAsync(hostKey))?.trim();
         const resolvedHost = rawHost ? await this.resolveExternalRefAsync(rawHost) : undefined;
@@ -888,8 +947,8 @@ export class EmailService {
     return this.resolveDefaultMailConfigAsync('IMAP', 993);
   }
 
-  private async resolveDefaultSmtpConfigAsync(): Promise<{ readonly host: string; readonly port: number; readonly user: string; readonly pass: string } | null> {
-    return this.resolveDefaultMailConfigAsync('SMTP', 587);
+  private async resolveDefaultSmtpConfigAsync(isAtHand = false): Promise<{ readonly host: string; readonly port: number; readonly user: string; readonly pass: string } | null> {
+    return this.resolveDefaultMailConfigAsync('SMTP', 587, isAtHand);
   }
 
   ingestInbound(input: Parameters<EmailService['storeInbound']>[0]): EmailMessageRecord {
@@ -1109,7 +1168,7 @@ export class EmailService {
     if (piece.offset === 0) {
       assertTaken(accountId !== undefined
         ? this.accounts.getAccount(accountId)?.provider
-        : await this.lookupAsync('GMAIL_ACCESS_TOKEN') ? 'gmail-oauth' : undefined, piece);
+        : (await this.lookupDetailedAsync(GMAIL_KEY, true)).present ? 'gmail-oauth' : undefined, piece);
     }
     return this.addedFiles.addPiece(piece);
   }
@@ -2275,6 +2334,9 @@ export class EmailService {
   /** The next step of a list or a search through the older mails; see `OlderMails`. */
   private async stepToOlder(key: string, wish: WalkWish, signal: AbortSignal): Promise<(Reached & { readonly kept: number }) | undefined> {
     const account = this.accounts.getAccount(key);
+    // The older mails of the other mailboxes don't wait until another password manager has given a key. This one goes on when it has.
+    const awaited = this.heldKeys.awaited(account?.id ?? 'default');
+    if (awaited !== undefined) throw new Error(awaited);
     const mailbox = account ? await this.mailboxOfAccount(account) : await this.defaultMailbox();
     if (mailbox?.key !== key) {
       // The settings name another mailbox now.
@@ -2446,7 +2508,7 @@ export class EmailService {
     readonly evaluatedBy: 'system-one' | 'heuristic';
     readonly sampleCount: number;
   }> {
-    const sent = this.list('sent', Math.max(1, Math.min(20, sampleLimit)));
+    const sent = await this.list('sent', Math.max(1, Math.min(20, sampleLimit)));
     const samples = firstChars(sent.map((m) => m.body).join('\n—\n'), 4_000);
     const port = this.transport?.judgmentPort?.();
     if (port && samples.trim() && !this.disposed) {
@@ -2570,54 +2632,64 @@ export class EmailService {
    * One page of the mails, the newest first, and how many there are in all; with a query, of those that hold every word
    * of it. Listing received messages records external exposure for the calling session.
    */
-  page(wanted: {
-    readonly folder?: EmailFolder | undefined;
-    readonly query?: string | undefined;
-    readonly limit: number;
-    readonly offset?: number | undefined;
-    /** So much of each text is given, with "…" where it goes on; all of it when left out. */
-    readonly previewChars?: number | undefined;
-    readonly sessionId?: string | undefined;
-  }): { readonly messages: EmailMessageRecord[]; readonly total: number } {
-    const { folder, query, limit, offset = 0, previewChars, sessionId } = wanted;
+  async page(wanted: WantedMails, signal?: AbortSignal): Promise<{ readonly messages: EmailMessageRecord[]; readonly total: number }> {
+    const { rowIds, total } = await this.rowsOf(wanted, signal);
+    return { messages: await this.mailsInRows(rowIds, wanted, signal), total };
+  }
+
+  private async rowsOf({ folder, query, limit, offset = 0 }: WantedMails, signal: AbortSignal | undefined): Promise<MailRows> {
     if (folder !== undefined && !VALID_FOLDERS.has(folder)) {
       throw new Error(`Invalid email folder: "${String(folder)}"`);
     }
-    const { rowIds, total } = pageOfMails(this.db, { folder, query, limit, offset });
+    return pageOfMails(this.reads, { folder, query, limit, offset }, signal);
+  }
+
+  private async mailsInRows(
+    rowIds: readonly number[],
+    { previewChars, sessionId }: WantedMails,
+    signal: AbortSignal | undefined,
+  ): Promise<EmailMessageRecord[]> {
     const chars = previewChars === undefined ? undefined : Math.max(0, Math.floor(previewChars) || 0);
     const body = chars === undefined
       ? 'body'
       : `CASE WHEN length(body) > ${chars} THEN rtrim(substr(body, 1, ${chars})) || '…' ELSE body END AS body`;
-    const rows = this.db.query<Parameters<EmailService['mapEmailRow']>[0] & { readonly r: number }, [string]>(
+    const found = await this.reads.rows<Parameters<EmailService['mapEmailRow']>[0] & { readonly r: number }>(
       `SELECT rowid AS r, id, folder, from_addr, to_addr, reply_to, subject, ${body}, received_at, account_id, thread_id, message_id,
               in_reply_to, references_hdr, uid, flags_json, triage_status
        FROM mod_emails WHERE rowid IN (SELECT value FROM json_each(?))`,
-    ).all(JSON.stringify(rowIds));
-    const byRowId = new Map(rows.map((row) => [row.r, row]));
-    return { messages: this.mailsFor(rowIds.flatMap((r) => byRowId.get(r) ?? []), normalizeEmailSessionId(sessionId)), total };
+      [JSON.stringify(rowIds)],
+      signal,
+    );
+    const byRowId = new Map([...found].map((row) => [row.r, row]));
+    const rows = rowIds.flatMap((r) => byRowId.get(r) ?? []);
+    const attached = await attachmentsOfListed(this.reads, rows.map((row) => row.id), signal);
+    return this.mailsFor(rows, normalizeEmailSessionId(sessionId), attached);
   }
 
   /**
    * One page of the mails, for which older ones are fetched from their servers until it is full or there are no more.
    * `hasOlder` tells that some are left there, `problems` which mailboxes could not be asked for this page.
    */
-  async wholePage(wanted: Parameters<EmailService['page']>[0], signal?: AbortSignal): Promise<ReturnType<EmailService['page']> & {
+  async wholePage(wanted: WantedMails, signal?: AbortSignal): Promise<Awaited<ReturnType<EmailService['page']>> & {
     readonly hasOlder: boolean;
     readonly problems: readonly OnServer[];
   }> {
     for (let isFirst = true; ; isFirst = false) {
-      const { rowIds, lastAt = 0 } = pageOfMails(this.db, { ...wanted, offset: wanted.offset ?? 0 });
+      // Looked at before the list, or mails that come in meanwhile would be in neither
       const missing = this.older.missingIn(wanted);
+      const { rowIds, lastAt = 0, total } = await this.rowsOf(wanted, signal);
       const isFull = rowIds.length >= wanted.limit;
       const inPage = missing.filter(({ before }) => !isFull || lastAt < before);
       const problems = inPage.filter(({ error }) => error !== undefined);
-      if (inPage.length === (isFirst ? 0 : problems.length)) return { ...this.page(wanted), hasOlder: missing.length > problems.length, problems };
+      if (inPage.length === (isFirst ? 0 : problems.length)) {
+        return { messages: await this.mailsInRows(rowIds, wanted, signal), total, hasOlder: missing.length > problems.length, problems };
+      }
       await this.older.fetchNext(wanted, { retry: isFirst, signal });
     }
   }
 
-  list(folder?: EmailFolder, limit = 50, sessionId?: string): EmailMessageRecord[] {
-    return this.page({ folder, limit: Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50))), sessionId }).messages;
+  async list(folder?: EmailFolder, limit = 50, sessionId?: string): Promise<EmailMessageRecord[]> {
+    return (await this.page({ folder, limit: Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50))), sessionId })).messages;
   }
 
   /** Reading an inbound email marks the reading session as externally exposed (prompt-injection defense). */
@@ -2635,22 +2707,22 @@ export class EmailService {
     return isIncompleteMail(this.db, id) ? { ...mail, isIncomplete: true } : mail;
   }
 
-  private async configuredFromAddress(): Promise<string | undefined> {
-    return (await this.lookupAsync('SMTP_FROM')) ?? (await this.lookupAsync('SMTP_USER'));
+  private async configuredFromAddress(isAtHand = false): Promise<string | undefined> {
+    return (await this.lookupAsync('SMTP_FROM', isAtHand)) ?? (await this.lookupAsync('SMTP_USER', isAtHand));
   }
 
   /**
    * The mailbox set up in the settings of this service instead of as an account; it is used where no account is named.
-   * `problem` says why it can't send.
+   * `problem` says why it can't send. `isAtHand`: with what is known now, without waiting for another password manager.
    */
-  async configuredSender(): Promise<{ readonly address?: string | undefined; readonly problem?: string | undefined } | null> {
+  async configuredSender(isAtHand = false): Promise<{ readonly address?: string | undefined; readonly problem?: string | undefined } | null> {
     let problem: string | undefined;
     try {
-      if (!(await this.configuredGmailToken()) && !(await this.resolveDefaultSmtpConfigAsync())) return null;
+      if (!(await this.configuredGmailToken(isAtHand)) && !(await this.resolveDefaultSmtpConfigAsync(isAtHand))) return null;
     } catch (err) {
       problem = err instanceof Error ? err.message : String(err);
     }
-    const address = await this.configuredFromAddress().catch(() => undefined);
+    const address = await this.configuredFromAddress(isAtHand).catch(() => undefined);
     return { ...(address ? { address } : {}), ...(problem === undefined ? {} : { problem }) };
   }
 

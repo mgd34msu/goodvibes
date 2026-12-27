@@ -22,7 +22,7 @@ interface SentFile {
 
 /** One message, in the order it was written. */
 export interface SentMessage {
-  /** Missing for the only message of the user. */
+  /** Who or what it is from. Missing for the only message of the user. */
   readonly role?: string | undefined;
   readonly parts: readonly (string | SentFile)[];
 }
@@ -86,15 +86,48 @@ function openAiPart(value: unknown): string | SentFile | undefined {
   throw new NotTakenError(`A part of the kind "${kind}" in a message has no content and no address.`);
 }
 
+/** What another model called before, as one line. Its answer comes in a message of its own, which names the call by `id`. */
+function openAiCall(value: unknown): string {
+  const call = fieldsOf(value);
+  const called = fieldsOf(call['function'] ?? call['custom'] ?? value);
+  const name = textIn(called, 'name');
+  if (name === undefined) throw new NotTakenError('A message has a tool call without a name.');
+  const id = textIn(call, 'id');
+  const input = called['arguments'] ?? called['input'];
+  const text = typeof input === 'string' ? input : JSON.stringify(input ?? {});
+  return `Called ${name}${id ? ` (${id})` : ''} with ${text}`;
+}
+
 /** The messages of a request to `/v1/chat/completions`. */
 export function openAiMessages(messages: readonly unknown[]): SentMessage[] {
   return messages.map((value) => {
     const message = fieldsOf(value);
     const role = textIn(message, 'role') ?? 'user';
-    const { content } = message;
-    const parts = (Array.isArray(content) ? content : [content ?? '']).flatMap((part) => openAiPart(part) ?? []);
-    return { ...(messages.length === 1 && role === 'user' ? {} : { role }), parts };
+    const { content, tool_calls: calls, function_call: call } = message;
+    if (textIn(fieldsOf(message['audio']), 'id') !== undefined) {
+      throw new NotTakenError('A message names a sound only by an "id". GoodVibes keeps no sounds under such names: send what is said in it as text.');
+    }
+    const parts = [
+      ...(Array.isArray(content) ? content : [content ?? '']).flatMap((part) => openAiPart(part) ?? []),
+      ...(Array.isArray(calls) ? calls : []).map(openAiCall),
+      ...(call ? [openAiCall(call)] : []),
+    ];
+    if (messages.length === 1 && role === 'user') return { parts };
+    return { role: [role, textIn(message, 'name'), textIn(message, 'tool_call_id')].filter(Boolean).join(' '), parts };
   });
+}
+
+/**
+ * A program can offer tools of its own with its request. GoodVibes works with its own tools and leaves it at that, as a model may.
+ * But it can't be made to call one of the program's.
+ */
+export function refuseForcedTool(choice: unknown): void {
+  const { type, function: named, custom, allowed_tools: allowed } = fieldsOf(choice);
+  const isForced = choice === 'required' || named !== undefined || custom !== undefined || fieldsOf(allowed)['mode'] === 'required'
+    || type === 'function' || type === 'custom';
+  if (isForced) {
+    throw new NotTakenError('GoodVibes can\'t be made to call a tool of the program that asks: it works with its own tools. Leave out "tool_choice", or set it to "auto".');
+  }
 }
 
 function a2aPart(value: unknown): string | SentFile {

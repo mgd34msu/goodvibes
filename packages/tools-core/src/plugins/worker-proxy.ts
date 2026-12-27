@@ -959,7 +959,7 @@ export async function loadLimitedPluginInWorker(
         questions.get(msg.callId)?.abort();
         return;
       case 'host-log':
-        options.host?.log?.(msg.level, msg.msg);
+        for (const { level, text } of msg.lines) options.host?.log?.(level, text);
         return;
       case 'host-ui-notify':
         options.host?.ui?.notify?.(msg.message, msg.level);

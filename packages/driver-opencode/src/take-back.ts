@@ -54,5 +54,5 @@ async function isRemoved(server: OpenCodeServer, path: string): Promise<boolean>
     await discardBody(response);
     return false;
   }
-  return (await readBoundedTextStrict(response, MAX_ANSWER_BYTES, 'OpenCode answer')).trim() === 'true';
+  return (await readBoundedTextStrict(response, MAX_ANSWER_BYTES, 'The answer of OpenCode')).trim() === 'true';
 }

@@ -5,6 +5,7 @@
  */
 
 import { basename, join } from 'node:path';
+import { hasNothing, opensContainer, valueOnlyWhenRun } from '../command-reasons.ts';
 import type { FetchArgWordLike } from './fetch-write-flags.ts';
 import {
   canDynamicWordBeFlag,
@@ -719,14 +720,10 @@ export function checkContainerBuildAllowValue(
   built: boolean,
   glob: GlobHint | undefined,
 ): string | undefined {
-  if (rawVal === undefined || built || Boolean(glob) || /[$`]/.test(rawVal)) {
-    return `Container "build" requests dynamic or uninspectable --allow entitlement "${rawVal ?? ''}".`;
-  }
-  const trimmed = rawVal.trim();
-  if (!trimmed) {
-    return 'Container "build" requests empty/uninspectable --allow entitlement.';
-  }
-  return `Container "build" requests privileged BuildKit entitlement (--allow ${trimmed}).`;
+  const trimmed = rawVal?.trim();
+  if (rawVal === undefined || !trimmed) return hasNothing('--allow', 'build');
+  if (built || Boolean(glob) || /[$`]/.test(rawVal)) return valueOnlyWhenRun('--allow', 'build');
+  return opensContainer(`--allow ${trimmed}`);
 }
 
 /**

@@ -5,7 +5,7 @@ import { runStatements } from '@goodvibes/kernel';
 import { sameForAddress } from './mail-address.ts';
 
 /**
- * Inbound daemon email triage & expectation supervisor lifted from v3 `platform/email/inbound-supervisor.ts`:
+ * Inbound daemon email triage & expectation supervisor:
  * - Tracks per-account durable sync cursors (`mod_email_cursors`: `historyId` / `uidValidity` / `lastUid`).
  * - Tracks owner-registered email expectations (`mod_email_expectations`: e.g., waiting for order confirmation,
  *   flight receipt, or reply from a specific sender/subject keyword).
@@ -46,7 +46,6 @@ export interface InboundTriageNotice {
 
 export interface InboundMailSupervisorOptions {
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-  readonly warmSecrets?: (() => Promise<void>) | undefined;
 }
 
 const UNRESOLVED_SUPERVISOR_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -404,9 +403,6 @@ export class InboundMailSupervisor {
       this.activeTickAbort = tickAc;
 
       const runTick = async (): Promise<void> => {
-        if (this.options?.warmSecrets) {
-          await this.options.warmSecrets().catch(() => { /* best-effort secret warm before poll */ });
-        }
         if (this.stopped || gen !== this.pollGen || tickAc.signal.aborted) return;
         await tick(tickAc.signal);
       };

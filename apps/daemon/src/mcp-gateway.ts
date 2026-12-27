@@ -11,6 +11,7 @@ import {
   parseToolInput,
   ResourceTooLargeError,
   toolFailureText,
+  type McpReadResourceOptions,
   type McpReadResourceResult,
   type McpResourceContentItem,
   type ToolFile,
@@ -44,6 +45,9 @@ import { projectFolderOf } from './work-project.ts';
 export const MCP_GATEWAY_TOKEN_PREFIX = 'gv_mcpgw_';
 export const MAX_MCP_SSE_STREAMS_PER_SESSION = 16;
 const VALID_SERVER_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const METHOD_NOT_FOUND = -32601;
+/** The lists of a server's resources that a program gets as the server gives them, a page at a time, and what stands in each. */
+const RESOURCE_LISTS: ReadonlyMap<string, string> = new Map([['resources/list', 'resources'], ['resources/templates/list', 'resourceTemplates']]);
 
 export interface ReadBoundedMcpResourceOk {
   readonly ok: true;
@@ -73,7 +77,7 @@ export async function readBoundedMcpResource(input: {
   readonly cleanText?: ((raw: string) => Promise<string>) | undefined;
   readonly maxBytes?: number | undefined;
   /** The usual ones when it is missing. */
-  readonly allowedSchemes?: readonly string[] | undefined;
+  readonly allowedSchemes?: McpReadResourceOptions['allowedSchemes'];
 }): Promise<ReadBoundedMcpResourceOk | ReadBoundedMcpResourceErr> {
   const { maxBytes = MAX_SANDBOXED_HTML_BYTES, cleanText = async (raw: string): Promise<string> => raw } = input;
   let readRes: McpReadResourceResult;
@@ -554,6 +558,22 @@ export class McpUpstreamGateway {
       }));
       return jsonRpcResult(id, { tools: safeTools });
     }
+    const listed = RESOURCE_LISTS.get(method);
+    if (listed !== undefined) {
+      const { cursor } = (rpcReq.params ?? {}) as { readonly cursor?: unknown };
+      try {
+        const page = await this.daemon.useMcpServer(
+          record.serverName,
+          (running) => orAborted(running.request(method, typeof cursor === 'string' ? { cursor } : {}), signal),
+          { signal },
+        );
+        return jsonRpcResult(id, page);
+      } catch (err) {
+        // The gateway names resources for every server, also for one that doesn't know them.
+        if ((err as { readonly code?: unknown }).code === METHOD_NOT_FOUND) return jsonRpcResult(id, { [listed]: [] });
+        throw err;
+      }
+    }
     if (method === 'tools/call') {
       const params = rpcReq.params && typeof rpcReq.params === 'object' && !Array.isArray(rpcReq.params)
         ? (rpcReq.params as Record<string, unknown>)
@@ -729,6 +749,7 @@ export class McpUpstreamGateway {
         client: resourcesOf(this.daemon, record.serverName, signal),
         uri: effectiveUri,
         maxBytes: Infinity,
+        allowedSchemes: 'any',
       });
       if (!readOut.ok) return jsonRpcError(id, -32000, readOut.message);
       const sourceRef = `mcp:${record.serverName}:${effectiveUri}`;

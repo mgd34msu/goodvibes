@@ -62,6 +62,10 @@ const ABORTED = 'Python PTC execution aborted.';
 // ---------------------------------------------------------------------------
 
 export type PythonPtcPolicyDecision = PolicyDecision & {
+  /** The user was asked and said no. */
+  readonly deniedByUser?: true | undefined;
+  /** The user approved exactly this call. */
+  readonly confirmedByUser?: true | undefined;
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
 };
 
@@ -922,6 +926,7 @@ export class PythonPtcKernelManager {
     };
 
     let policyIsolateNetwork: boolean | undefined;
+    let confirmedByUser: true | undefined;
     let effectiveInput: unknown = parsed.data;
     const evaluator: PythonPtcPolicyEvaluator | undefined =
       this.options.policyCheck
@@ -932,9 +937,10 @@ export class PythonPtcKernelManager {
       if (decision.action === 'deny') {
         return {
           ok: false,
-          error: `Policy denied tool "${name}": ${decision.reason}`,
+          error: decision.deniedByUser ? `The user denied "${name}".` : `Policy denied tool "${name}": ${decision.reason}`,
         };
       }
+      ({ confirmedByUser } = decision);
       let askRequest: PolicyRequest = policyRequest;
       if (decision.updatedInput !== undefined) {
         const applied = applyPythonPtcUpdatedInput(tool, policyRequest, decision.updatedInput, ctx);
@@ -970,6 +976,7 @@ export class PythonPtcKernelManager {
         : (policyIsolateNetwork ?? postCtx.isolateNetwork);
     const subCtx: ToolExecutionContext = {
       ...postCtx,
+      confirmedByUser,
       ...(effectiveIsolateNetwork !== undefined ? { isolateNetwork: effectiveIsolateNetwork } : {}),
     };
 

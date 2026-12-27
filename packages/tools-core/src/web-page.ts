@@ -1,5 +1,6 @@
 /** What the agent's tool for the web gives of an address: its text, a piece at a time, however much there is. */
 import { fileSizeText } from '@goodvibes/contracts';
+import type { WebPageText } from '@goodvibes/documents/html-text';
 import { mediaTypeOf } from '@goodvibes/documents/pictures';
 import { doInSteps, roomForGrowing } from '@goodvibes/sandbox';
 import { textToShow } from './file-text.ts';
@@ -66,6 +67,26 @@ function kindOf(head: Uint8Array, said: string): Kind {
   return { isHtml, set: mark ?? named ?? (written && /^utf-?(?:16|32)/i.test(written) ? 'utf-8' : written) };
 }
 
+interface NoText {
+  readonly isNoText: string;
+  readonly sizeBytes: number;
+}
+
+const whyNoText = (url: string, { isNoText, sizeBytes }: NoText): string =>
+  `${url} holds no text (${isNoText}${sizeBytes > 0 ? `, ${fileSizeText(sizeBytes)}` : ''}). Save it with a command such as curl. Then "read" shows it, if it is a picture, a PDF or an Office file.`;
+
+const withTitle = ({ title, text }: WebPageText): string => (title ? `${title}\n\n${text}`.trimEnd() : text);
+
+const NOT_RUN = 'Scripts fill this page, and they were not run.';
+
+/** The whole of a page, with its title for itself: what the agent's browser shows when it has no Chromium. Throws when it is no text. */
+export async function readWebPage(answer: PageAnswer, stop: AbortSignal): Promise<WebPageText> {
+  const page = await load(answer, Infinity, false, undefined, stop, undefined);
+  if ('isNoText' in page) throw new Error(whyNoText(answer.url, page));
+  const notes = [...(page.missing ? [page.missing] : []), ...(page.isFilledByScripts ? [NOT_RUN] : [])];
+  return { title: page.title, text: notes.length > 0 ? `${page.text}\n\n[${notes.join(' ')}]`.trimStart() : page.text };
+}
+
 export class WebPages {
   private readonly kept = new Map<string, WebPage>();
   private keptChars = 0;
@@ -89,17 +110,17 @@ export class WebPages {
     const wanted = from + MAX_READ_OUTPUT_CHARS;
     const key = `${session} ${input.raw ? 'raw' : 'text'} ${input.url}`;
     const known = from > 0 ? this.kept.get(key) : undefined;
-    let page: WebPage | { readonly isNoText: string; readonly sizeBytes: number };
+    let page: WebPage;
     if (known && (known.isWhole || known.text.length >= wanted)) {
       page = known;
     } else {
       const answer = await get();
-      page = await load(answer, wanted, input.raw ?? false, limit, stop, progress);
-      if ('isNoText' in page) {
-        onRead(answer.url, `${answer.url} ${page.isNoText}`);
-        const size = page.sizeBytes > 0 ? `, ${fileSizeText(page.sizeBytes)}` : '';
-        return { ok: false, output: '', error: `${answer.url} holds no text (${page.isNoText}${size}). Save it with a command such as curl. Then "read" shows it, if it is a picture, a PDF or an Office file.` };
+      const loaded = await load(answer, wanted, input.raw ?? false, limit, stop, progress);
+      if ('isNoText' in loaded) {
+        onRead(answer.url, `${answer.url} ${loaded.isNoText}`);
+        return { ok: false, output: '', error: whyNoText(answer.url, loaded) };
       }
+      page = { ...loaded, text: withTitle(loaded) };
       this.keep(key, page);
     }
     const { text, isWhole, missing } = page;
@@ -115,7 +136,7 @@ export class WebPages {
         `Characters ${from + 1}-${end} of ${isWhole ? '' : 'more than '}${text.length}.${end < text.length ? ` Pass offset=${end} for the next ones.` : ''}`,
       ] : []),
       ...(missing && end === text.length ? [missing] : []),
-      ...(page.isFilledByScripts && !input.raw ? ['Scripts fill this page, and they were not run. Pass raw=true for its HTML.'] : []),
+      ...(page.isFilledByScripts && !input.raw ? [`${NOT_RUN} Pass raw=true for its HTML.`] : []),
       ...(text === '' && !page.isFilledByScripts ? ['It is empty.'] : []),
     ];
     const output = `${piece}${notes.length > 0 ? `${piece && !piece.endsWith('\n') ? '\n' : ''}[${notes.join(' ')}]` : ''}`;
@@ -157,14 +178,15 @@ async function load(
   limit: AbortSignal | undefined,
   stop: AbortSignal,
   progress: CallProgress | undefined,
-): Promise<WebPage | { readonly isNoText: string; readonly sizeBytes: number }> {
+): Promise<(WebPage & WebPageText) | NoText> {
   const said = response.headers.get('content-type') ?? '';
   const announced = response.headers.has('content-encoding') ? 0 : Number(response.headers.get('content-length') ?? 0);
   const began = performance.now();
   const hasRoom = roomForGrowing();
   const pieces: Uint8Array[] = [];
   let [size, lookedAt, nextLook] = [0, -1, Math.max(FIRST_BYTES, wanted)];
-  let [text, missing, isWhole] = ['', undefined as string | undefined, false];
+  let page: WebPageText = { title: '', text: '' };
+  let [missing, isWhole] = [undefined as string | undefined, false];
   let kind: Kind | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let isEnough: Promise<undefined> | undefined;
@@ -175,14 +197,14 @@ async function load(
   };
   const look = async (isHtml: boolean, set: string | undefined): Promise<void> => {
     [lookedAt, nextLook] = [size, size * 2];
-    const page = { bytes: all(), set, from: isHtml && !isRaw ? url : undefined };
+    const there = { bytes: all(), set, from: isHtml && !isRaw ? url : undefined };
     // Text that is only decoded is quick.
-    if (size <= (page.from === undefined ? 8 : 1) * SMALL_BYTES) {
-      text = await doInSteps(pageText(page));
+    if (size <= (there.from === undefined ? 8 : 1) * SMALL_BYTES) {
+      page = await doInSteps(pageText(there));
       return;
     }
-    const answer = await inThread({ page }, stop);
-    text = 'text' in answer ? answer.text : '';
+    const answer = await inThread({ page: there }, stop);
+    if ('read' in answer) page = answer.read;
   };
   const reader = response.body?.getReader();
   try {
@@ -203,7 +225,7 @@ async function load(
       }
       if (kind && !isWhole && !isEnough && size >= nextLook) {
         await look(kind.isHtml, kind.set);
-        if (text.length > wanted) isEnough = new Promise((resolve) => { timer = setTimeout(resolve, performance.now() - began, undefined); });
+        if (page.text.length > wanted) isEnough = new Promise((resolve) => { timer = setTimeout(resolve, performance.now() - began, undefined); });
       }
     }
   } catch (err) {
@@ -220,9 +242,9 @@ async function load(
     url,
     status: response.status,
     isOk: response.ok,
-    text,
+    ...page,
     isWhole,
     missing,
-    isFilledByScripts: isWhole && kind.isHtml && !isRaw && text.length < FEW_CHARS && all().includes('<script'),
+    isFilledByScripts: isWhole && kind.isHtml && !isRaw && withTitle(page).length < FEW_CHARS && all().includes('<script'),
   };
 }

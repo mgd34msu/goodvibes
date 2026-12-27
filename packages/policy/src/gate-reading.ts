@@ -24,10 +24,8 @@ import type { PolicyRequest } from './index.ts';
 import { extractCommandCandidatesFromRawInput } from './product-reach.ts';
 
 /**
- * Single-request fused multi-battery Gate Reading lifted & upgraded from
- * `main@0793f5bee:platform/gate/reading.ts`.
+ * Asks the decision model everything about an action in one request.
  *
- * Architectural upgrade over v3:
  * Uses `@goodvibes/judgment`'s `composeBatteries(...)` primitive to fuse
  * `sideEffect` + `boundary` (+ `executionPurpose` + `sandboxNeeds` for exec)
  * into ONE `JudgmentPort.ask({ state, questions })` call (single prefill /

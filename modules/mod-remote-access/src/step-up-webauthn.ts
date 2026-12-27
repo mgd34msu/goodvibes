@@ -13,8 +13,7 @@ import {
 } from './relay-crypto.ts';
 
 /**
- * Pure Web Crypto + node:crypto WebAuthn registration & assertion verifier lifted from
- * v3 `platform/relay/step-up-webauthn.ts` and extended for full multi-algorithm COSE support:
+ * Pure Web Crypto + node:crypto WebAuthn registration & assertion verifier with full multi-algorithm COSE support:
  * - Bounded CBOR decoder (`MAX_CBOR_MAP_PAIRS = 64`, `MAX_CBOR_DEPTH = 8`)
  * - COSE_Key parsing for EC2 ES256 (P-256), OKP EdDSA (Ed25519), and RSA RS256
  * - Real WebAuthn registration verification (`webauthn.create`, CBOR `attestationObject`,

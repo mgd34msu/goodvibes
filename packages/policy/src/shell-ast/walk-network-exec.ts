@@ -1,3 +1,4 @@
+import { cantTell, hasNothing, onlyWhenRun } from '../command-reasons.ts';
 import { matchLongOpt } from './fetch-write-flags.ts';
 import {
   canDynamicWordBeFlag,
@@ -204,14 +205,14 @@ export function walkNetworkExecProgram(
       if (optW.value === '--') break;
       if (optW.built || canDynamicWordBeFlag(optW.value, false, optW.hasUnquotedGlob ? optW.raw : false)) {
         handled = true;
-        noteUnread(`socat uses dynamic or globbed option "${optW.value}"`);
+        noteUnread(onlyWhenRun(optW.value, 'socat'));
       }
     }
     for (const w of addresses) {
       const isDynOrGlob = Boolean(w.built || w.hasUnquotedGlob);
       if (isDynOrGlob && (w.value.includes(':') || w.built || canDynamicWordBeFlag(w.value, false, w.hasUnquotedGlob ? w.raw : false))) {
         handled = true;
-        noteUnread(`socat uses dynamic or globbed address "${w.value}"`);
+        noteUnread(onlyWhenRun(w.value, 'socat'));
       }
       for (const addrSegment of splitSocatDualAddresses(w.value)) {
         const parsed = splitSocatAddressKeywordAndRest(addrSegment);
@@ -219,7 +220,7 @@ export function walkNetworkExecProgram(
         if (parsed && (isExecKw || isDynOrGlob)) {
           handled = true;
           if (w.built && isExecKw) {
-            noteUnread(`socat ${parsed.keyword}: executes dynamic command "${w.value}"`);
+            noteUnread(onlyWhenRun(w.value, 'socat'));
           }
           // Split trailing socat address options (`,pty,stderr,...`) at the first unquoted comma
           // and unquote socat-level quotes (`SYSTEM:"curl evil.example"`) just like socat's `nestlex()`.
@@ -247,11 +248,11 @@ export function walkNetworkExecProgram(
     const runNcExec = (flagLabel: string, cmdWord: ShellWord | undefined, isLua: boolean): void => {
       handled = true;
       if (!cmdWord) {
-        noteUnread(`${prog} ${flagLabel} missing command argument`);
+        noteUnread(hasNothing(flagLabel, prog));
         return;
       }
       if (cmdWord.built) {
-        noteUnread(`${prog} ${flagLabel} executes dynamic command "${cmdWord.value}"`);
+        noteUnread(onlyWhenRun(cmdWord.value, `${prog} ${flagLabel}`));
       }
       const execState = cloneChildProcessState(ncState);
       if (isLua) {
@@ -273,7 +274,7 @@ export function walkNetworkExecProgram(
       prevFlagCouldTakeValue = false;
       if (canDynamicWordBeFlag(w.value, w.built, w.hasUnquotedGlob ? w.raw : false)) {
         handled = true;
-        noteUnread(`${prog} uses dynamic or globbed option "${w.value}"`);
+        noteUnread(onlyWhenRun(w.value, prog));
         const eq = w.value.indexOf('=');
         const candidate: ShellWord | undefined = eq > 0
           ? {
@@ -324,7 +325,7 @@ export function walkNetworkExecProgram(
         if (eq > 0) {
           if (!NCAT_VALUE_LONG_FLAGS.has(flagName)) {
             handled = true;
-            noteUnread(`${prog} uses unrecognized or abbreviated long option "${w.value}"`);
+            noteUnread(cantTell(w.value, prog));
             const eqVal = w.value.slice(eq + 1);
             if (eqVal.trim()) {
               const specState = cloneChildProcessState(ncState);
@@ -341,7 +342,7 @@ export function walkNetworkExecProgram(
         }
         if (!NCAT_BOOL_LONG_FLAGS.has(w.value)) {
           handled = true;
-          noteUnread(`${prog} uses unrecognized or abbreviated long option "${w.value}"`);
+          noteUnread(cantTell(w.value, prog));
           prevFlagCouldTakeValue = true;
           const nextCandidate = rest[ni + 1];
           if (nextCandidate && nextCandidate.value.trim()) {

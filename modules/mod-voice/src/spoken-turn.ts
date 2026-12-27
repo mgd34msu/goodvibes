@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { codeFence, endsCode, lastChars, mayEndCode, spokenText, type CodeFence } from '@goodvibes/contracts';
+import { codeFence, cutAt, endOfSentence, endOfWords, endsCode, lastChars, mayEndCode, spokenText, type CodeFence } from '@goodvibes/contracts';
 import { NoSpeechServiceError, NoVoiceError } from './providers/voices.ts';
 
 /** Reading a reply aloud while it is still being written, sentence by sentence. */
@@ -99,64 +99,34 @@ export class TtsTextChunker {
 
   private extractChunks(final: boolean): string[] {
     const chunks: string[] = [];
-    // A blank line ends a piece too: what follows "Here is the translation:" may be in another language.
-    const sentenceRe = final ? /[.!?](?:\s+|$)|\n\s*\n/ : /[.!?]\s+|\n\s*\n/;
-    while (true) {
-      const match = sentenceRe.exec(this.buffer);
-      if (match) {
-        const endIdx = match.index + 1;
-        const rawSentence = this.buffer.slice(0, endIdx);
-        this.buffer = this.buffer.slice(match.index + match[0].length);
-        const clean = stripMarkdownForSpeech(rawSentence);
-        if (clean) chunks.push(clean);
-        continue;
+    while (this.buffer) {
+      let end = endOfSentence(this.buffer);
+      // What closes a quotation or a bold passage may still come.
+      if (!final && end === this.buffer.length && !/\s$/.test(this.buffer)) end = 0;
+      if (end === 0 && !final && this.buffer.length >= LONG_SENTENCE) end = endInLongSentence(this.buffer);
+      if (end === 0) {
+        if (!final) break;
+        end = this.buffer.length;
       }
-      if (!final && this.buffer.length >= 220) {
-        const cut = lastWhitespaceIndex(this.buffer, 200);
-        let idx = -1;
-        if (cut > 40) {
-          idx = cut;
-        } else {
-          // A long non-whitespace token may be straddling index 200; wait until whitespace arrives or the safety cap is hit.
-          const nextWs = nextWhitespaceIndex(this.buffer, 200);
-          if (nextWs !== -1 && nextWs <= 512) {
-            idx = nextWs;
-          } else if (this.buffer.length >= 512) {
-            idx = 512;
-          }
-        }
-        if (idx === -1) break;
-        const rawPart = this.buffer.slice(0, idx);
-        this.buffer = this.buffer.slice(idx).trimStart();
-        const clean = stripMarkdownForSpeech(rawPart);
-        if (clean) chunks.push(clean);
-        continue;
-      }
-      break;
-    }
-    if (final && this.buffer.trim()) {
-      const clean = stripMarkdownForSpeech(this.buffer);
-      this.buffer = '';
+      const clean = stripMarkdownForSpeech(this.buffer.slice(0, end));
+      this.buffer = this.buffer.slice(end).trimStart();
       if (clean) chunks.push(clean);
     }
     return chunks;
   }
 }
 
-function lastWhitespaceIndex(s: string, maxIdx: number): number {
-  for (let i = Math.min(maxIdx, s.length - 1); i >= 0; i -= 1) {
-    const ch = s[i];
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') return i;
-  }
-  return -1;
-}
+/** A sentence that is this long already is not waited for to its end. */
+const LONG_SENTENCE = 220;
+/** Nor is a word that is as long as this. */
+const LONG_WORD = 512;
 
-function nextWhitespaceIndex(s: string, fromIdx: number): number {
-  for (let i = Math.max(0, fromIdx); i < s.length; i += 1) {
-    const ch = s[i];
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') return i;
-  }
-  return -1;
+/** Where to begin with a long sentence of which the end has not come yet; 0 to wait for the end of a long word. */
+function endInLongSentence(text: string): number {
+  const end = endOfWords(text, LONG_SENTENCE - 20);
+  // A word that begins soon and has no end yet stays whole.
+  if (end > 40 && end <= LONG_WORD) return end;
+  return text.length > LONG_WORD ? cutAt(text, LONG_WORD) : 0;
 }
 
 export interface SpokenAudioChunk {

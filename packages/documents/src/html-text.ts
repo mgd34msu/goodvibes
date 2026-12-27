@@ -201,7 +201,7 @@ function* read(
   html: string,
   options: ReadOptions,
   repeated: ReadonlySet<string>,
-): Generator<void, PageText & { readonly again: ReadonlySet<string> }> {
+): Generator<void, PageText & { readonly title: string; readonly again: ReadonlySet<string> }> {
   let from = options.from;
   let title = '';
   /** The lists that are open. One with numbers has that of its last entry. */
@@ -343,7 +343,8 @@ function* read(
   });
   const said = text.toString();
   return {
-    text: from && title ? `${title}\n\n${said}`.trimEnd() : said,
+    title,
+    text: said,
     pictures: shown.map((id, i) => ({ id, at: Math.min(places[i]!, said.length) })),
     again: new Set([...withoutText].filter((address) => withText.has(address) && !repeated.has(address))),
   };
@@ -359,12 +360,19 @@ function readPage(html: string, options: ReadOptions): PageText {
   return page.again.size > 0 ? doAtOnce(read(html, options, page.again)) : page;
 }
 
+export interface WebPageText {
+  /** Empty when it has none. */
+  readonly title: string;
+  readonly text: string;
+}
+
 /**
- * The text of a page of the web, with its title first, in steps for `doInSteps`: headings begin with `#`, the entries of
- * lists with `-` or their number, and `|` stands between the cells of a table. Links have their whole address.
+ * The title and the text of a page of the web, in steps for `doInSteps`: headings begin with `#`, the entries of lists with
+ * `-` or their number, and `|` stands between the cells of a table. Links have their whole address.
  */
-export function* webPageText(html: string, url: string): Generator<void, string> {
-  return (yield* read(html, { from: new URL(url) }, new Set())).text;
+export function* webPageText(html: string, url: string): Generator<void, WebPageText> {
+  const { title, text } = yield* read(html, { from: new URL(url) }, new Set());
+  return { title, text };
 }
 
 /**

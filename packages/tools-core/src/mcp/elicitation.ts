@@ -8,7 +8,7 @@ import {
 
 /**
  * MCP Elicitation (`elicitation/create`) strict JSON-Schema content validator and 3-tier
- * autonomous / person / decline resolver, lifted from `main@0793f5bee:platform/mcp/elicitation*.ts`.
+ * autonomous / person / decline resolver.
  */
 
 export interface ElicitationRequest {

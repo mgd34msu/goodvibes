@@ -1,5 +1,5 @@
-import { createConnection, type Socket } from 'node:net';
-import { pipeline, Readable, type Transform } from 'node:stream';
+import { createConnection, Socket } from 'node:net';
+import { pipeline, Readable, type Duplex, type Transform } from 'node:stream';
 import { connect as connectTls, TLSSocket } from 'node:tls';
 import { createBrotliDecompress, createGunzip, createInflate, createZstdDecompress } from 'node:zlib';
 import { makePausable } from './connection-checks.ts';
@@ -17,8 +17,8 @@ export interface HeldRequestInit {
 /** What a connection may bring ahead of the one who reads. */
 const MAX_WAITING_BYTES = 1024 * 1024;
 /** No server says more than this before its answer begins. */
-const MAX_HEAD_BYTES = 1024 * 1024;
-const LOOK_FOR_CONNECTION_MS = 60_000;
+export const MAX_HEAD_BYTES = 1024 * 1024;
+export const LOOK_FOR_CONNECTION_MS = 60_000;
 
 /** Set by the owner on purpose, for a service with a certificate of its own. `fetch` heeds the same two values. */
 const takesEveryCertificate = (): boolean => ['0', 'false'].includes(process.env['NODE_TLS_REJECT_UNAUTHORIZED'] ?? '');
@@ -32,14 +32,14 @@ const UNPACKERS: Readonly<Record<string, () => Transform>> = {
 };
 
 /** What arrives on a connection, no further ahead than `MAX_WAITING_BYTES`. */
-class Arriving {
+export class Arriving {
   private readonly waiting: Buffer[] = [];
   private waitingBytes = 0;
   private hasEnded = false;
   private failure: Error | undefined;
   private wake = (): void => {};
 
-  constructor(private readonly socket: Socket, private readonly from: URL) {
+  constructor(private readonly socket: Duplex, private readonly from: URL) {
     socket.on('data', this.take);
     const end = (err?: Error): void => {
       if (!this.hasEnded && err) {
@@ -60,20 +60,23 @@ class Arriving {
     this.waiting.push(part);
     this.waitingBytes += part.byteLength;
     if (this.waitingBytes >= MAX_WAITING_BYTES) this.socket.pause();
-    this.wake();
+    // While Bun 1.3 hands over what came on one connection with TLS, nothing may be written to another one: the rest of what
+    // came is lost then, and the connection breaks off.
+    if (this.socket instanceof TLSSocket) setImmediate(() => this.wake());
+    else this.wake();
   };
 
   /** Nothing is said before the connection stands and the certificate of the other side is known to be right. */
-  async untilOpen(): Promise<void> {
+  async untilOpen(anyCertificate = takesEveryCertificate()): Promise<void> {
     const { socket } = this;
-    if (!socket.connecting && !(socket instanceof TLSSocket)) return;
+    if (!(socket instanceof Socket) || (!socket.connecting && !(socket instanceof TLSSocket))) return;
     await new Promise<void>((resolve) => {
       this.wake = resolve;
       socket.once(socket instanceof TLSSocket ? 'secureConnect' : 'connect', resolve);
     });
     if (this.failure) throw this.failure;
     if (this.hasEnded) throw this.broken();
-    if (socket instanceof TLSSocket && !socket.authorized && !takesEveryCertificate()) throw new NoAnswerError(this.from, String(socket.authorizationError), undefined);
+    if (socket instanceof TLSSocket && !socket.authorized && !anyCertificate) throw new NoAnswerError(this.from, String(socket.authorizationError), undefined);
   }
 
   /** Somebody else reads on. */
@@ -202,16 +205,18 @@ interface ConnectionInit {
   readonly address?: string | undefined;
   /** What the other side is offered to speak, HTTP/1.1 when it isn't said. */
   readonly protocols?: readonly string[] | undefined;
+  /** For a server on this computer, which makes its certificate itself. */
+  readonly anyCertificate?: boolean | undefined;
 }
 
-function connectTo(url: URL, { address, protocols }: ConnectionInit = {}, over?: Socket): Socket {
+function connectTo(url: URL, { address, protocols, anyCertificate = takesEveryCertificate() }: ConnectionInit = {}, over?: Socket): Socket {
   const host = hostOf(url);
   const there = { host: address ?? host, port: portOf(url) };
   if (url.protocol !== 'https:') return createConnection(there);
   return connectTls({
     ...(over ? { socket: over } : there),
     ...(protocols ? { ALPNProtocols: [...protocols] } : {}),
-    rejectUnauthorized: !takesEveryCertificate(),
+    rejectUnauthorized: !anyCertificate,
     ...(/^[\d.]+$|:/.test(host) ? {} : { servername: host }),
   });
 }

@@ -84,6 +84,13 @@ const WAITING_INDEX_SQL = `
   CREATE INDEX IF NOT EXISTS idx_trigger_firings_waiting ON mod_trigger_firings(trigger_id, fired_at) WHERE status = 'waiting'
 `;
 
+/** Up to version 4.4.0 a backslash in the quoted value of a condition stood for itself. Now it takes one before it, as in jq. */
+const QUOTED_CONDITION_RE = /(select\(\s*\.[A-Za-z0-9_.[\]'"]+\s*(?:==|!=|>=|<=|>|<)\s*)("(?:[^"\\)]|\\[^)])*"|'(?:[^'\\)]|\\[^)])*')(?=\s*\))/g;
+const withBackslashesKept = (expr: string): string => expr.replace(QUOTED_CONDITION_RE, (whole, before: string, quoted: string) => (
+  quoted.includes('\\') ? `${before}${quoted[0]}${quoted.slice(1, -1).replace(/["'\\]/g, '\\$&')}${quoted[0]}` : whole));
+
+const CONDITIONS_SQL = "SELECT id, extractor_json AS json FROM mod_triggers WHERE extractor_json LIKE '%select(%' AND instr(extractor_json, char(92)) > 0";
+
 export const MOD_TRIGGERS_MIGRATIONS:readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -115,6 +122,23 @@ export const MOD_TRIGGERS_MIGRATIONS:readonly SchemaMigrationSpec[] = [
       const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_trigger_firings)').all().map((c) => c.name));
       if (!cols.has('source_json')) db.exec('ALTER TABLE mod_trigger_firings ADD COLUMN source_json TEXT');
       db.exec(WAITING_INDEX_SQL);
+    },
+  },
+  {
+    version: 4,
+    name: 'mod_triggers_v4_backslashes',
+    checksumSource: `${CONDITIONS_SQL}\n${QUOTED_CONDITION_RE.source}`,
+    up(db: Database): void {
+      for (const { id, json } of db.query<{ id: string; json: string }, []>(CONDITIONS_SQL).all()) {
+        let extractor: { readonly kind?: unknown; readonly expr?: unknown };
+        try {
+          extractor = JSON.parse(json) as typeof extractor;
+        } catch {
+          continue; // It can't be read as it is, and stays so.
+        }
+        if (extractor.kind !== 'jq' || typeof extractor.expr !== 'string') continue;
+        db.query('UPDATE mod_triggers SET extractor_json = ? WHERE id = ?').run(JSON.stringify({ ...extractor, expr: withBackslashesKept(extractor.expr) }), id);
+      }
     },
   },
 ];

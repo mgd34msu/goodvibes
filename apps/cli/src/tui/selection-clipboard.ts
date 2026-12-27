@@ -12,7 +12,7 @@ import { cutAt, firstChars, unrefTimer } from '@goodvibes/contracts';
 /**
  * In-TUI mouse & keyboard text selection (chrome-stripped, soft-wrap-rejoining),
  * native OS clipboard + OSC 52 SSH fallback, per-block Save/Bookmark store, and
- * idempotent terminal lifecycle restoration, lifted from `main@0793f5bee:terminal-shell/src/`.
+ * idempotent terminal lifecycle restoration.
  */
 
 export interface SelectionPoint {
@@ -281,8 +281,8 @@ class SelectedText {
   }
 }
 
-/** `replaced`: something else was copied before this was on the clipboard. */
-export type CopyOutcome = 'copied' | 'sent' | 'failed' | 'replaced';
+/** `replaced`: something else was copied before this was on the clipboard. `stopped`: the person did not want to wait for it. */
+export type CopyOutcome = 'copied' | 'sent' | 'failed' | 'replaced' | 'stopped';
 
 /** What became of copying `what`: its name, or how many characters it has. */
 export function formatCopyReceipt(outcome: CopyOutcome, what: string | number): string {
@@ -290,6 +290,7 @@ export function formatCopyReceipt(outcome: CopyOutcome, what: string | number): 
   if (outcome === 'copied') return `Copied ${named}`;
   if (outcome === 'sent') return `Gave ${named} to your terminal to copy`;
   if (outcome === 'replaced') return `Did not copy ${named}: something else was copied after it`;
+  if (outcome === 'stopped') return `Did not copy ${named}: you stopped it`;
   return `Could not copy ${named}: this computer has no program for the clipboard`;
 }
 
@@ -333,6 +334,28 @@ interface CopyOptions {
 /** The copy that was begun last. */
 let latest: { readonly stopper: AbortController; readonly ended: Promise<unknown> } | undefined;
 
+/** What is being copied, from the key press until a program for the clipboard has all of it, by what stops it. */
+const onTheWay = new Map<AbortController, Promise<unknown>>();
+
+/** Has the app wait for this copy when it is closed. */
+export function followCopy(stopper: AbortController, copy: Promise<unknown>): void {
+  onTheWay.set(stopper, copy.catch(() => {}).finally(() => onTheWay.delete(stopper)));
+}
+
+export const isCopying = (): boolean => onTheWay.size > 0;
+
+/** Without the app the program for the clipboard would only get a part of the text. */
+export async function copyEnded(): Promise<void> {
+  while (isCopying()) await Promise.all(onTheWay.values());
+}
+
+/** The clipboard keeps what it had: a program that only got a part of the text would put that part there. */
+export function stopCopying(): void {
+  const stopped: CopyOutcome = 'stopped';
+  for (const stopper of onTheWay.keys()) stopper.abort(stopped);
+  onTheWay.clear();
+}
+
 /**
  * Copy text to the native OS clipboard (`wl-copy`, `xclip`, `xsel`, `pbcopy`, `clip.exe`),
  * falling back to tmux and then bare OSC 52 (including automatically on SSH sessions). A copy that is still going on
@@ -346,17 +369,13 @@ export async function copyToClipboard(text: string, options?: CopyOptions): Prom
   const outcome = Promise.resolve(before?.ended).then(() => copyUnlessStopped(text, stopper.signal, options));
   const own = { stopper, ended: outcome.catch(() => {}) };
   latest = own;
+  followCopy(stopper, own.ended);
   try {
     return await outcome;
   } finally {
     if (latest === own) latest = undefined;
   }
 }
-
-/** Resolves once the program that something is copied with has all of it. */
-export const copyEnded = async (): Promise<void> => {
-  await latest?.ended;
-};
 
 /** Gives the text to a program. False when it isn't there or did not take all of it. */
 async function hasTaken([bin = '', ...args]: readonly string[], text: string, signal: AbortSignal, options: CopyOptions | undefined): Promise<boolean> {
@@ -396,17 +415,18 @@ async function hasTaken([bin = '', ...args]: readonly string[], text: string, si
 }
 
 async function copyUnlessStopped(text: string, signal: AbortSignal, options: CopyOptions | undefined): Promise<CopyOutcome> {
-  if (signal.aborted) return 'replaced';
+  const whyStopped = (): CopyOutcome => (signal.reason === 'stopped' ? 'stopped' : 'replaced');
+  if (signal.aborted) return whyStopped();
   const env = options?.env ?? process.env;
   let isCopied = false;
   for (const program of clipboardWritePrograms(options?.platform ?? process.platform, env)) {
     isCopied = await hasTaken(program, text, signal, options);
-    if (signal.aborted) return 'replaced';
+    if (signal.aborted) return whyStopped();
     if (isCopied) break;
   }
   // tmux drops the sequence below, and the terminal it is shown in now may be on another computer than this one.
   const isSent = env['TMUX'] ? await hasTaken(['tmux', 'load-buffer', '-w', '-'], text, signal, options) : false;
-  if (signal.aborted) return 'replaced';
+  if (signal.aborted) return whyStopped();
   if (isCopied || isSent) return isCopied ? 'copied' : 'sent';
 
   if (options?.writeTerminal) {

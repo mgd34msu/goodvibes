@@ -1,7 +1,6 @@
 /**
  * Semantic diff summary extractor classifying symbol additions, removals, and signature
- * modifications plus static import changes for Work Tree diff beads and the Changes modal,
- * lifted from `main@0793f5bee:terminal-shell/src/semantic-diff-core.ts`.
+ * modifications plus static import changes for Work Tree diff beads and the Changes modal.
  */
 
 export type SemanticChangeKind = 'added' | 'removed' | 'modified';

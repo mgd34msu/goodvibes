@@ -1,4 +1,4 @@
-import { cantBeRead, refusal } from '@goodvibes/contracts';
+import { cantBeRead, joinSpoken, refusal } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   pinnedHttpRequestAnyAddress,
@@ -250,7 +250,7 @@ async function cloudVoicePost(
 }
 
 /**
- * ElevenLabs TTS synthesis provider lifted from v3 `platform/voice/providers/elevenlabs.ts`.
+ * ElevenLabs TTS synthesis provider.
  */
 export async function synthesizeElevenLabs(params: {
   readonly apiKey: string;
@@ -281,7 +281,7 @@ export async function synthesizeElevenLabs(params: {
 }
 
 /**
- * Deepgram Nova-2/3 STT transcription provider lifted from v3 `platform/voice/providers/deepgram.ts`.
+ * Deepgram Nova-2/3 STT transcription provider.
  */
 export async function transcribeDeepgram(params: {
   readonly apiKey: string;
@@ -430,7 +430,7 @@ export async function transcribeGoogleCloud(params: {
     }),
     isListening: true,
   }, (resp) => readTranscript(GOOGLE, resp, ({ results }: GoogleAnswer) => (Array.isArray(results)
-    ? results.map((r) => r?.alternatives?.[0]?.transcript).filter((t) => typeof t === 'string' && t).join(' ').trim()
+    ? joinSpoken(results.map((r) => r?.alternatives?.[0]?.transcript).filter((t) => typeof t === 'string'))
     : null)));
   return { text };
 }

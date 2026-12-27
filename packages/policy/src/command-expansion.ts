@@ -7,6 +7,19 @@ import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } fro
 import { homedir } from 'node:os';
 import { basename, isAbsolute } from 'node:path';
 import { assertWithinWorkspace, BROWSER_FOLDERS, foldCase, inPlainLetters, isWindowsStylePath, knownBrowserFolders } from '@goodvibes/sandbox';
+import {
+  cantTell,
+  fileChangedBefore,
+  fileUnchecked,
+  folderUnknown,
+  hasNothing,
+  onlyWhenRun,
+  runsFromElsewhere,
+  scriptOnlyWhenRun,
+  scriptStopsEarly,
+  scriptUsesMore,
+  worksInUnknownFolder,
+} from './command-reasons.ts';
 import { extractTokenPathCandidates } from './short-flag-paths.ts';
 import { extractRawInputPaths, normalizeCandidatePath } from './product-reach.ts';
 import {
@@ -826,15 +839,15 @@ export function findOpaqueCwdRelativeReason(programs: readonly WalkedProgram[]):
       if (isFileRedir) {
         const target = r.target.value;
         if (target && (r.target.built || !isAbsolute(target))) {
-          return `redirection "${target}" in an opaque working directory after dynamic or conditional cd`;
+          return r.target.built ? onlyWhenRun(target) : folderUnknown(target);
         }
       }
     }
     if (!isAbsolute(prog.rawProgram) && prog.rawProgram.includes('/')) {
-      return `relative command "${prog.rawProgram}" in an opaque working directory after dynamic or conditional cd`;
+      return folderUnknown(prog.rawProgram);
     }
     if (OPAQUE_CWD_POLICY_IMPLICIT_PROGS.has(prog.program)) {
-      return `command "${prog.program}" in an opaque working directory after dynamic or conditional cd`;
+      return worksInUnknownFolder(prog.program);
     }
     if (!OPAQUE_CWD_POLICY_NON_PATH_PROGS.has(prog.program)) {
       for (let i = 0; i < prog.args.length; i += 1) {
@@ -842,7 +855,7 @@ export function findOpaqueCwdRelativeReason(programs: readonly WalkedProgram[]):
         const built = prog.words[i + 1]?.built ?? false;
         if (!arg || arg.startsWith('-')) continue;
         if (built || (!isAbsolute(arg) && !/^https?:\/\//i.test(arg) && !/^\d+$/.test(arg))) {
-          return `command "${prog.program}" with relative operand "${arg}" in an opaque working directory after dynamic or conditional cd`;
+          return built ? onlyWhenRun(arg, prog.program) : folderUnknown(arg);
         }
       }
     }
@@ -872,7 +885,7 @@ export function readTextFileBounded(
   }
 }
 
-/** Strip POSIX shell quotes and backslash escapes from a single owner never-run rule token (parity with `main:shellWord`). */
+/** Strip POSIX shell quotes and backslash escapes from a single owner never-run rule token. */
 export function unquoteShellRuleWord(value: string): string {
   let out = '';
   let quote: '"' | "'" | undefined;
@@ -970,13 +983,13 @@ export function inspectSedProgramsForShellExec(
         }
         if (afterDash || !a.startsWith('-') || a === '-') {
           if (!afterDash && built) {
-            return `${prog.program} uses dynamic argument "${a}" before "--"`;
+            return onlyWhenRun(a, prog.program);
           }
           positionals.push({ text: a, built });
           continue;
         }
         if (built) {
-          return `${prog.program} uses dynamic option "${a}"`;
+          return onlyWhenRun(a, prog.program);
         }
         if (a.startsWith('--')) {
           const exprOpt = matchLongOpt(a, '--expression', 3);
@@ -987,10 +1000,10 @@ export function inspectSedProgramsForShellExec(
             if (exprOpt.hasEq) {
               scriptFragments.push({ kind: 'inline', content: exprOpt.eqValue ?? '' });
             } else if (prog.args[i + 1] !== undefined) {
-              if (prog.words[i + 2]?.built) return `${prog.program} executes dynamic expression`;
+              if (prog.words[i + 2]?.built) return scriptOnlyWhenRun(prog.program);
               scriptFragments.push({ kind: 'inline', content: prog.args[++i]! });
             } else {
-              return `${prog.program} --expression missing script`;
+              return hasNothing(a, prog.program);
             }
           } else if (fileOpt) {
             sawScriptOpt = true;
@@ -1000,7 +1013,7 @@ export function inspectSedProgramsForShellExec(
               const nextIdx = ++i;
               scriptFragments.push({ kind: 'file', path: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
             } else {
-              return `${prog.program} --file missing script path`;
+              return hasNothing(a, prog.program);
             }
           } else if (lineLenOpt) {
             if (!lineLenOpt.hasEq && prog.args[i + 1] !== undefined) {
@@ -1011,7 +1024,7 @@ export function inspectSedProgramsForShellExec(
           } else if (!a.includes('=') && SED_EXEC_CHECK_BOOL_LONG_FLAGS.has(a)) {
             // Known safe boolean long flag.
           } else {
-            return `${prog.program} uses unrecognized or abbreviated long option "${a}"`;
+            return cantTell(a, prog.program);
           }
         } else if (a.length > 1) {
           for (let j = 1; j < a.length; j += 1) {
@@ -1022,10 +1035,10 @@ export function inspectSedProgramsForShellExec(
               if (attached.length > 0) {
                 scriptFragments.push({ kind: 'inline', content: attached });
               } else if (prog.args[i + 1] !== undefined) {
-                if (prog.words[i + 2]?.built) return `${prog.program} executes dynamic expression`;
+                if (prog.words[i + 2]?.built) return scriptOnlyWhenRun(prog.program);
                 scriptFragments.push({ kind: 'inline', content: prog.args[++i]! });
               } else {
-                return `${prog.program} -e missing script`;
+                return hasNothing('-e', prog.program);
               }
               break;
             }
@@ -1038,7 +1051,7 @@ export function inspectSedProgramsForShellExec(
                 const nextIdx = ++i;
                 scriptFragments.push({ kind: 'file', path: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
               } else {
-                return `${prog.program} -f missing script path`;
+                return hasNothing('-f', prog.program);
               }
               break;
             }
@@ -1056,7 +1069,7 @@ export function inspectSedProgramsForShellExec(
               break;
             }
             if (!SED_EXEC_CHECK_BOOL_SHORT_CHARS.has(ch)) {
-              return `${prog.program} uses unrecognized short option "-${ch}"`;
+              return cantTell(`-${ch}`, prog.program);
             }
           }
         }
@@ -1064,16 +1077,16 @@ export function inspectSedProgramsForShellExec(
       const checkScriptText = (scriptText: string, onlyFlagExec = false): string | undefined => {
         const sedAnalysis = analyzeSedScript(scriptText);
         if (sedAnalysis.hasExec) {
-          return `GNU ${prog.program} executes arbitrary shell commands via e / s///e`;
+          return scriptUsesMore(prog.program);
         }
         if (!onlyFlagExec && sedAnalysis.unterminated) {
-          return `${prog.program} script has unterminated delimiters or trailing continuation backslash`;
+          return scriptStopsEarly(prog.program);
         }
         return undefined;
       };
       if (!sawScriptOpt && positionals.length > 0) {
         if (positionals[0]!.built) {
-          return `${prog.program} executes dynamic expression`;
+          return scriptOnlyWhenRun(prog.program);
         }
         const hit0 = checkScriptText(positionals[0]!.text);
         if (hit0) return hit0;
@@ -1081,7 +1094,7 @@ export function inspectSedProgramsForShellExec(
           const bsdMode = classifyBsdInPlaceSecondPositional(positionals.map((p) => p.text));
           if (bsdMode !== 'filename') {
             if (positionals[1]!.built) {
-              return `${prog.program} executes dynamic expression`;
+              return scriptOnlyWhenRun(prog.program);
             }
             // Inspect positional[1] independently when `positionals[0]` looks like a BSD `-i <suffix>` backup extension.
             const hit1 = checkScriptText(positionals[1]!.text, bsdMode === 'candidate-script');
@@ -1096,15 +1109,17 @@ export function inspectSedProgramsForShellExec(
           continue;
         }
         if (frag.built || prog.cwdOpaque || !frag.path || frag.path === '-') {
-          return `${prog.program} script file "${frag.path || '-'}" cannot be statically verified`;
+          return !frag.path || frag.path === '-'
+            ? runsFromElsewhere(prog.program)
+            : frag.built ? onlyWhenRun(frag.path, prog.program) : folderUnknown(frag.path);
         }
         const resolvedScript = normalizeCandidatePath(frag.path, prog.cwd || walkCwd || workspaceRoot || process.cwd(), homeDir);
         if (resolvedScript && wasPathWrittenInCommand(resolvedScript, sedWriteState)) {
-          return `${prog.program} script file "${frag.path}" was modified in the same command`;
+          return fileChangedBefore(frag.path);
         }
         const readRes = resolvedScript ? readTextFileBounded(resolvedScript, 256 * 1024) : { ok: false as const };
         if (!readRes.ok) {
-          return `${prog.program} script file "${frag.path}" cannot be read`;
+          return fileUnchecked(frag.path, prog.program);
         }
         resolvedScripts.push(readRes.content);
       }

@@ -22,6 +22,17 @@ import {
   shellPathCandidateReachesHomes,
   wasPathWrittenInCommand,
 } from './product-reach-paths.ts';
+import {
+  fileChangedBefore,
+  fileUnchecked,
+  leadsHome,
+  onlyWhenRun,
+  runsFromElsewhere,
+  runsOther,
+  usesMore,
+  valueOnlyWhenRun,
+  worksFromElsewhere,
+} from './command-reasons.ts';
 import { matchesLongOpt, matchLongOpt } from './shell-ast/fetch-write-flags.ts';
 import { canDynamicWordBeFlag, canDynamicWordBePlusCmd, type GlobHint } from './shell-ast/option-flag-specs.ts';
 import type { ShellRedirect } from './shell-ast/parser.ts';
@@ -123,33 +134,33 @@ function inspectDbExecScriptFile(
   if (built || !cleaned || cleaned === '-' || cleaned.startsWith('|') || /[$`]/.test(cleaned)) {
     return {
       reachesProduct: true,
-      reason: `Command "${name}" reads uninspectable database script "${cleaned || '-'}".`,
+      reason: fileUnchecked(cleaned || '-', name),
     };
   }
   if (gvHomes && shellPathCandidateReachesHomes(cleaned, cmdBase, gvHomes, homeDir, false, built, undefined, true)) {
     return {
       reachesProduct: true,
-      reason: `Command "${name}" script "${cleaned}" reaches GoodVibes state directory.`,
+      reason: leadsHome(cleaned, name),
     };
   }
   const resolved = normalizeCandidatePath(cleaned, cmdBase, homeDir);
   if (!resolved) {
     return {
       reachesProduct: true,
-      reason: `Command "${name}" reads unresolvable database script "${cleaned}".`,
+      reason: fileUnchecked(cleaned, name),
     };
   }
   if (writeState && wasPathWrittenInCommand(resolved, writeState)) {
     return {
       reachesProduct: true,
-      reason: `Command "${name}" executes database script "${cleaned}" modified in the same command.`,
+      reason: fileChangedBefore(cleaned),
     };
   }
   const readRes = readTextFileBounded(resolved, 256 * 1024);
   if (!readRes.ok) {
     return {
       reachesProduct: true,
-      reason: `Command "${name}" reads unreadable database script "${cleaned}".`,
+      reason: fileUnchecked(cleaned, name),
     };
   }
   if (
@@ -158,7 +169,7 @@ function inspectDbExecScriptFile(
   ) {
     return {
       reachesProduct: true,
-      reason: `Command "${name}" script "${cleaned}" contains shell/file execution or nested include meta-command.`,
+      reason: usesMore(cleaned, name),
     };
   }
   collectedPayloads?.push(readRes.content);
@@ -184,7 +195,7 @@ function checkDbClientInlineText(
   if (dbClientTextHasDirectExec(name, text)) {
     return {
       reachesProduct: true,
-      reason: `Command "${name}" executes shell/file meta-command "${firstChars(text, 64)}".`,
+      reason: usesMore(firstChars(text, 64), name),
     };
   }
   if (name === 'sqlite3' || name === 'duckdb') {
@@ -237,13 +248,13 @@ export function checkCliExecToolArgs(
       }
       prevFlagCouldTakeValue = false;
       if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), argGlobFlags?.[i])) {
-        return { reachesProduct: true, reason: `Command "${name}" uses dynamic or globbed option "${a}".` };
+        return { reachesProduct: true, reason: onlyWhenRun(a, name) };
       }
       if (!a.startsWith('-') || a === '-') continue;
       if (matchesLongOpt(a, '--pre', 5) || matchesLongOpt(a, '--hostname-bin', 6)) {
         return {
           reachesProduct: true,
-          reason: `Command "${name}" executes arbitrary preprocessor/binary via ${a}.`,
+          reason: runsOther(a, name),
         };
       }
       if (a.startsWith('--')) {
@@ -284,13 +295,13 @@ export function checkCliExecToolArgs(
       }
       prevFlagCouldTakeValue = false;
       if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), argGlobFlags?.[i])) {
-        return { reachesProduct: true, reason: `Command "${name}" uses dynamic or globbed option "${a}".` };
+        return { reachesProduct: true, reason: onlyWhenRun(a, name) };
       }
       if (!a.startsWith('-') || a === '-') continue;
       if (matchesLongOpt(a, '--filter', 3)) {
         return {
           reachesProduct: true,
-          reason: `Command "${name}" executes arbitrary shell command via ${a}.`,
+          reason: runsOther(a, name),
         };
       }
       if (a.startsWith('--')) {
@@ -329,7 +340,7 @@ export function checkCliExecToolArgs(
       if (isReadOnlyQuery) return null;
       return {
         reachesProduct: true,
-        reason: `Command "${name}" embeds an arbitrary JavaScript/Node.js runtime capable of executing host commands or reading files.`,
+        reason: `"${name}" runs JavaScript, which can start other programs or use other files.`,
       };
     }
     const PSQL_SET_VAR_CMD_RE = /\\(?:set|gset|getenv|prompt)\b/i;
@@ -340,7 +351,7 @@ export function checkCliExecToolArgs(
     if (hasPipedStdin) {
       return {
         reachesProduct: true,
-        reason: `Command "${name}" reads uninspectable commands/meta-commands from piped stdin.`,
+        reason: runsFromElsewhere(name, '|'),
       };
     }
     for (const r of redirects ?? []) {
@@ -351,7 +362,7 @@ export function checkCliExecToolArgs(
         if (r.target.built) {
           return {
             reachesProduct: true,
-            reason: `Command "${name}" executes dynamic SQL via here-string.`,
+            reason: valueOnlyWhenRun(op, name),
           };
         }
         if (name === 'psql') psqlPayloads.push(r.target.value);
@@ -363,14 +374,14 @@ export function checkCliExecToolArgs(
         if (unquotedBodies.length === 0 && quotedBodies.length === 0) {
           return {
             reachesProduct: true,
-            reason: `Command "${name}" reads uninspectable here-document input.`,
+            reason: runsFromElsewhere(name, op),
           };
         }
         for (const body of unquotedBodies) {
           if (/[$`]/.test(body)) {
             return {
               reachesProduct: true,
-              reason: `Command "${name}" executes dynamic SQL via here-document.`,
+              reason: valueOnlyWhenRun(op, name),
             };
           }
           if (name === 'psql') psqlPayloads.push(body);
@@ -436,7 +447,7 @@ export function checkCliExecToolArgs(
       if (!afterDash && canDynamicWordBeFlag(a, built, glob)) {
         const resolved = glob ? { unresolved: true, values: [a] } : resolveDynamicDbArg(a, built);
         if (resolved.unresolved || resolved.values.some((v) => v.startsWith('-') && v !== '-')) {
-          return { reachesProduct: true, reason: `Command "${name}" uses dynamic or globbed option "${a}".` };
+          return { reachesProduct: true, reason: onlyWhenRun(a, name) };
         }
         for (const v of resolved.values) {
           const hit = checkDbClientInlineText(name, v, cmdBase, homeDir, gvHomes, writeState);
@@ -450,7 +461,7 @@ export function checkCliExecToolArgs(
         if (isSqliteLike && (flagName === '-A' || flagName === '--archive')) {
           return {
             reachesProduct: true,
-            reason: `Command "${name}" performs archive file operations via ${flagName}.`,
+            reason: `"${flagName}" in "${name}" reads and writes files.`,
           };
         }
         if (
@@ -465,7 +476,7 @@ export function checkCliExecToolArgs(
         ) {
           return {
             reachesProduct: true,
-            reason: `Command "${name}" loads external config or invokes pager/tee via ${flagName}.`,
+            reason: usesMore(flagName, name),
           };
         }
         if (name === 'psql' && (flagName === '-o' || matchLongOpt(a, '--output', 4) !== null || flagName === '-L' || matchLongOpt(a, '--log-file', 4) !== null)) {
@@ -480,7 +491,7 @@ export function checkCliExecToolArgs(
           ) {
             return {
               reachesProduct: true,
-              reason: `Command "psql" redirects output to shell/protected target via ${flagName}.`,
+              reason: `"psql" gives what it finds to another program or a file that can't be checked ("${flagName} ${cleanedOut}").`,
             };
           }
           continue;
@@ -513,7 +524,7 @@ export function checkCliExecToolArgs(
             if (resolved.unresolved) {
               return {
                 reachesProduct: true,
-                reason: `Command "${name}" executes dynamic SQL via ${flagName}.`,
+                reason: valueOnlyWhenRun(flagName, name),
               };
             }
             for (const rv of resolved.values) {
@@ -558,7 +569,7 @@ export function checkCliExecToolArgs(
               ) {
                 return {
                   reachesProduct: true,
-                  reason: `Command "psql" redirects output to shell/protected target via -${ch}.`,
+                  reason: `"psql" gives what it finds to another program or a file that can't be checked ("-${ch} ${cleanedOut}").`,
                 };
               }
               break;
@@ -572,7 +583,7 @@ export function checkCliExecToolArgs(
                 if (resolved.unresolved) {
                   return {
                     reachesProduct: true,
-                    reason: `Command "${name}" executes dynamic SQL via -${ch}.`,
+                    reason: valueOnlyWhenRun(`-${ch}`, name),
                   };
                 }
                 for (const rv of resolved.values) {
@@ -614,7 +625,7 @@ export function checkCliExecToolArgs(
       if (resolvedPos.unresolved && ((isSqliteLike && positionalIndex >= 1) || a.startsWith('.') || a.includes('\\'))) {
         return {
           reachesProduct: true,
-          reason: `Command "${name}" executes dynamic positional SQL or meta-command "${a}".`,
+          reason: onlyWhenRun(a, name),
         };
       }
       for (const rv of resolvedPos.values) {
@@ -630,7 +641,7 @@ export function checkCliExecToolArgs(
     ) {
       return {
         reachesProduct: true,
-        reason: 'Command "psql" interpolates dynamic/CLI variable into SQL or meta-command.',
+        reason: '"psql" puts a variable into its commands, and what is in it can\'t be checked.',
       };
     }
     return null;
@@ -641,7 +652,7 @@ export function checkCliExecToolArgs(
     if (name === 'ex' && stdinSupplied) {
       return {
         reachesProduct: true,
-        reason: 'Editor "ex" executes Ex commands from stdin (supports !shell escape).',
+        reason: runsFromElsewhere('ex'),
       };
     }
     let afterDash = false;
@@ -662,16 +673,16 @@ export function checkCliExecToolArgs(
       if (a === '-' && stdinSupplied) {
         return {
           reachesProduct: true,
-          reason: `Editor "${name}" reads stdin input via "-".`,
+          reason: worksFromElsewhere('-', name),
         };
       }
       if (!afterDash && (canDynamicWordBeFlag(a, built, glob) || canDynamicWordBePlusCmd(a, built, glob))) {
-        return { reachesProduct: true, reason: `Editor "${name}" uses dynamic or globbed option/command "${a}".` };
+        return { reachesProduct: true, reason: onlyWhenRun(a, name) };
       }
       if (!afterDash && a.startsWith('+')) {
         return {
           reachesProduct: true,
-          reason: `Editor "${name}" executes arbitrary Ex command via "${a}".`,
+          reason: usesMore(a, name),
         };
       }
       if (!afterDash && a.startsWith('-') && a !== '-') {
@@ -684,7 +695,7 @@ export function checkCliExecToolArgs(
           ) {
             return {
               reachesProduct: true,
-              reason: `Editor "${name}" executes commands or loads external script/config via "${a}".`,
+              reason: usesMore(a, name),
             };
           }
           if (!a.includes('=')) {
@@ -701,7 +712,7 @@ export function checkCliExecToolArgs(
           if (ch === 'c' || ch === 'S' || ch === 'u' || ch === 'U' || ch === 's' || ch === 'e' || ch === 'E' || ch === 'l') {
             return {
               reachesProduct: true,
-              reason: `Editor "${name}" executes commands or loads external script/config via "${a}".`,
+              reason: usesMore(a, name),
             };
           }
           if (VIM_VALUE_SHORT_CHARS.has(ch)) {
@@ -722,20 +733,20 @@ export function checkCliExecToolArgs(
     if (hasPipedStdin) {
       return {
         reachesProduct: true,
-        reason: `Editor "${name}" executes commands from piped stdin (supports !shell escape).`,
+        reason: runsFromElsewhere(name, '|'),
       };
     }
     if (hasStdinRedirect(redirects)) {
       return {
         reachesProduct: true,
-        reason: `Editor "${name}" executes script commands from redirected stdin (supports !shell escape).`,
+        reason: runsFromElsewhere(name, '<'),
       };
     }
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i]!;
       if (a === '--') break;
       if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), argGlobFlags?.[i])) {
-        return { reachesProduct: true, reason: `Editor "${name}" uses dynamic or globbed option "${a}".` };
+        return { reachesProduct: true, reason: onlyWhenRun(a, name) };
       }
     }
     return null;
@@ -754,7 +765,7 @@ export function checkCliExecToolArgs(
       }
       prevFlagCouldTakeValue = false;
       if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), argGlobFlags?.[i])) {
-        return { reachesProduct: true, reason: `Command "cmake" uses dynamic or globbed option "${a}".` };
+        return { reachesProduct: true, reason: onlyWhenRun(a, name) };
       }
       if (
         a === '-P' || a.startsWith('-P')
@@ -767,7 +778,7 @@ export function checkCliExecToolArgs(
       ) {
         return {
           reachesProduct: true,
-          reason: `Command "cmake" executes script or build commands via ${a}.`,
+          reason: usesMore(a, name),
         };
       }
       if (!a.startsWith('-') || a === '-') continue;
@@ -821,7 +832,7 @@ export function checkCliExecToolArgs(
       }
       prevFlagCouldTakeValue = false;
       if (canDynamicWordBeFlag(a, Boolean(argBuiltFlags?.[i]), argGlobFlags?.[i])) {
-        return { reachesProduct: true, reason: `Command "man" uses dynamic or globbed option "${a}".` };
+        return { reachesProduct: true, reason: onlyWhenRun(a, name) };
       }
       if (!a.startsWith('-') || a === '-') continue;
       if (
@@ -832,7 +843,7 @@ export function checkCliExecToolArgs(
       ) {
         return {
           reachesProduct: true,
-          reason: `Command "man" executes arbitrary pager/browser/preprocessor via ${a}.`,
+          reason: usesMore(a, name),
         };
       }
       if (a.startsWith('--')) {
@@ -850,7 +861,7 @@ export function checkCliExecToolArgs(
         if (ch === 'P' || ch === 'H' || ch === 'C' || ch === 'p') {
           return {
             reachesProduct: true,
-            reason: `Command "man" executes arbitrary pager/browser/config via ${a}.`,
+            reason: usesMore(a, name),
           };
         }
         // `-T[DEVICE]` and `-X[RESOLUTION]` take optional attached arguments only (never `argv[i+1]`).

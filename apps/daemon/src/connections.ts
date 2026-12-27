@@ -104,7 +104,14 @@ export class Connections {
     const { address, format, models, problem } = this.entry(id);
     if (problem !== undefined) return { works: false, message: problem };
     const net = { ...native.connectionNet(), signal };
-    const connection = { address, format, key: await native.connectionKey(id) };
+    let key: string | undefined;
+    try {
+      key = await native.connectionKey(id);
+    } catch (error) {
+      return { works: false, message: error instanceof Error ? error.message : String(error) };
+    }
+    signal?.throwIfAborted();
+    const connection = { address, format, key };
     const checked = await checkConnection(connection, net);
     const tested = await this.tested(connection, checked, models, net);
     signal?.throwIfAborted();
@@ -269,14 +276,15 @@ export class Connections {
     const { id, name, address, format, keyName, models, problem } = entry;
     const known = native.connectionModels(id);
     const found = this.problems.get(id);
+    const { isThere, hold } = native.connectionKeyState(id);
     return {
       id,
       name,
       address,
       format,
-      key: await this.keyOf(entry),
+      key: this.keyOf(entry, isThere),
       keyName,
-      hold: native.keyHold(id),
+      hold,
       models,
       modelCount: known?.models.length,
       check: this.running.has(id)
@@ -287,11 +295,10 @@ export class Connections {
     };
   }
 
-  private async keyOf({ id, address, keyName, spec }: ConnectionEntry): Promise<ConnectionKey> {
-    const { secrets, native } = this.options;
-    if (spec && secrets.has(connectionKeyName(id, address))) return 'stored';
+  private keyOf({ id, address, keyName, spec }: ConnectionEntry, isThere: boolean): ConnectionKey {
+    if (spec && this.options.secrets.has(connectionKeyName(id, address))) return 'stored';
     if (keyName === undefined) return 'none';
-    return !spec || await native.connectionKey(id) ? 'variable' : 'missing';
+    return !spec || isThere ? 'variable' : 'missing';
   }
 }
 

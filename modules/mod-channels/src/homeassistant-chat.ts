@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 /**
- * Home Assistant conversation/chat runtime lifted from v3 `platform/channels/homeassistant-chat.ts`.
+ * Conversations that come from Home Assistant.
  *
  * What arrives from Home Assistant is the user, typed or spoken, so both may take turns in one
  * conversation. A conversation stays with the device that started it.

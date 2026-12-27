@@ -12,8 +12,7 @@ import {
 import { registerDecisionBatteries } from '@goodvibes/policy';
 
 /**
- * Contracts, Autonomous Acceptance & Best-of-N Judging System One batteries lifted from
- * `main@0793f5bee:platform/contracts/batteries/**`.
+ * What the decision model is asked about the attempts of a contract.
  */
 
 export const deliverableJudgeBattery = defineBattery({

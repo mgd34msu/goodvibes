@@ -271,6 +271,8 @@ export interface AskOwnerResult {
 interface OwnerOutcome {
   readonly approved: boolean;
   readonly answered?: true | undefined;
+  /** The answer was there before the card, so nobody has looked at this call. */
+  readonly inAdvance?: boolean | undefined;
   readonly scope: ApprovalScope;
   readonly ownerApproval?: OwnerApproval | undefined;
   readonly allowNetworkOnce?: boolean | undefined;
@@ -1819,6 +1821,10 @@ export class SessionEngine {
     readonly allowed: boolean;
     readonly scope: ApprovalScope;
     readonly reason: string;
+    /** The user said no on the card; it is missing when something else refused, or when the card went away unanswered. */
+    readonly deniedByUser?: true | undefined;
+    /** The user approved exactly this call, on its card or for longer before. It is missing when a level or a wider rule let it run. */
+    readonly confirmedByUser?: true | undefined;
     readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
     readonly additionalContext?: string | undefined;
     readonly isolateNetwork?: boolean | undefined;
@@ -2035,6 +2041,7 @@ export class SessionEngine {
         allowed: true,
         scope: 'once',
         reason: decision.reason,
+        ...(forOwner && this.policy.hasConfirmed(policyReq, decision.deletes ?? []) ? { confirmedByUser: true } : {}),
         ...hookExtras,
         ...networkFor(decision.isolateNetwork, runsLikeMax),
       };
@@ -2127,7 +2134,10 @@ export class SessionEngine {
       scope: outcome.scope,
       reason: outcome.approved
         ? (grantedNetworkOnce ? 'Approved once with network by owner.' : 'Approved by owner.')
-        : 'Denied by owner.',
+        : outcome.answered ? 'The user denied this.' : 'It was over before the user answered.',
+      ...(!outcome.approved && outcome.answered ? { deniedByUser: true } : {}),
+      // The card names what was asked for, not what a hook made of it.
+      ...(outcome.approved && !outcome.inAdvance && isDeepStrictEqual(effectiveRawInput, input.rawInput) ? { confirmedByUser: true } : {}),
       ...hookExtras,
       ...(grantedNetworkOnce
         ? { isolateNetwork: false, allowNetworkOnce: true }
@@ -2211,7 +2221,6 @@ export class SessionEngine {
       allowed: outcome.approved,
       ...(outcome.answered ? { answered: true } : {}),
       scope: outcome.scope,
-      reason: outcome.approved ? 'Approved by owner.' : 'Denied by owner.',
       ...(outcome.answers !== undefined ? { answers: outcome.answers } : {}),
     };
   }
@@ -2294,6 +2303,8 @@ export class SessionEngine {
       readonly allowNetworkOnce?: boolean | undefined;
       /** One per question of the card, in order. Handed to the program that asked and never stored. */
       readonly answers?: readonly ApprovalAnswer[] | undefined;
+      /** The answer was there before the card, as with `--answer-permissions=allow`. */
+      readonly inAdvance?: boolean | undefined;
     },
   ): ApprovalRecord | undefined {
     const existing = this.sink.getApproval(approvalId);
@@ -2368,6 +2379,7 @@ export class SessionEngine {
     pending?.resolve({
       approved: effectiveApproved,
       ...(sessionClosed ? {} : { answered: true }),
+      ...(options?.inAdvance ? { inAdvance: true } : {}),
       scope: effectiveScope,
       ...(ownerApproval !== undefined ? { ownerApproval } : {}),
       ...(allowNetworkOnce ? { allowNetworkOnce: true } : {}),

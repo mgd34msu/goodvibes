@@ -31,7 +31,7 @@ const otherIssuerText = (expected: string, got: string | null | undefined): stri
 /**
  * MCP OAuth 2.1 discovery (RFC 9728 PRM, RFC 8414 / OIDC AS), CIMD validation, PKCE S256,
  * RFC 7591 Dynamic Client Registration, RFC 8707/9207 token exchange, and single-flight +
- * file-locked rotating refresh-token renewal, lifted from `main@0793f5bee:platform/mcp/oauth-discovery.ts`.
+ * file-locked rotating refresh-token renewal.
  */
 
 export const MAX_OAUTH_METADATA_BYTES = 1024 * 1024;

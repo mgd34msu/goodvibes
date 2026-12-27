@@ -19,6 +19,7 @@ export * from './mcp-server-variables.ts';
 export * from './program-sign-ins.ts';
 export * from './program-accounts.ts';
 export * from './account-fields.ts';
+export * from './program-ended.ts';
 export * from './program-work.ts';
 
 export const DRIVER_IDS = [

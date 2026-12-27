@@ -1,7 +1,6 @@
 /**
  * MCP protocol revision matrix, routing headers, and session-ID validators covering all 5
- * supported revisions (`2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`),
- * lifted from `main@0793f5bee:platform/mcp/{protocol,http-headers}.ts`.
+ * supported revisions (`2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`).
  */
 
 export const MCP_PROTOCOL_VERSIONS = [

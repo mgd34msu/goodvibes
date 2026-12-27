@@ -16,6 +16,7 @@ import {
   toQuickJsValue,
   type QuickJsIntrinsics,
 } from '../quickjs-values.ts';
+import { textOfThrown, textOfValue } from '../script-texts.ts';
 import { UnderWay } from './host-calls.ts';
 import { PLUGIN_WORKER_LOOKS } from './plugin-worker-protocol.ts';
 import { PluginTierRefusalError } from './trust.ts';
@@ -302,21 +303,9 @@ export async function createQuickJsVmSession(
     if (typeof text !== 'string' || !isWhole) throw tooLargeForPlugin(what);
     return text;
   };
-  /** What the plugin says about an error, or what else it has thrown. */
-  const textOfError = (handle: QuickJSHandle): string => {
-    const what = 'The error of the plugin';
-    if (ctx.typeof(handle) === 'string') return takeText(handle, what);
-    if (isNonNullObject(handle)) {
-      const messageH = ctx.getProp(handle, 'message');
-      try {
-        if (ctx.typeof(messageH) === 'string') return takeText(messageH, what);
-      } finally {
-        messageH.dispose();
-      }
-    }
-    const thrown = dumpVm(handle);
-    return JSON.stringify(thrown) ?? String(thrown);
-  };
+  const textOfError = (handle: QuickJSHandle): string => textOfThrown(ctx, handle, (part) => (
+    ctx.typeof(part) === 'string' ? takeText(part, 'The error of the plugin') : dumpVm(part)
+  ));
 
   // Tamper-resistant bootstrap: lock Promise intrinsics and capture genuine Array.isArray / Promise.prototype.then before guest runs
   {
@@ -523,7 +512,8 @@ export async function createQuickJsVmSession(
     }
     disposeRejectors.clear();
     refusalRegistry.clear();
-    if (!wasmFault) {
+    // The sandbox has its memory to itself, which goes with it. When it ran out, QuickJS can't free what is in it one by one.
+    if (!wasmFault && !hostOom) {
       cancelPendingDeferreds();
       for (const h of [...retainedHandles]) {
         try { h.dispose(); } catch { /* ignore */ }
@@ -1127,7 +1117,7 @@ export async function createQuickJsVmSession(
       // Expose a safe print callback inside a lightweight object via VM wrapper
       const printFn = assertQuickJsAllocated(ctx, newSafeFunction('print', (lineH) => {
         if (isOver) return;
-        const line = !lineH ? '' : ctx.typeof(lineH) === 'string' ? takeText(lineH, PRINTED) : String(dumpVm(lineH));
+        const line = !lineH ? '' : ctx.typeof(lineH) === 'string' ? takeText(lineH, PRINTED) : textOfValue(dumpVm(lineH));
         const bytes = Buffer.byteLength(line) + LINE_BYTES;
         if (!underWay.take(bytes)) throw tooLargeForPlugin(PRINTED);
         printedBytes += bytes;

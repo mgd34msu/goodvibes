@@ -62,6 +62,7 @@ import type {
   WorkspaceModalKind,
   WorkspaceModalOptions,
 } from '../commands.ts';
+import type { Closing } from '../closing.ts';
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { programOf } from '../program-models.ts';
 import { formatPluginPromptLines, pluginQuestionOver, type QuestionProgress } from '../plugin-ui-events.ts';
@@ -653,6 +654,8 @@ export interface FullScreenTuiDeps {
   /** Every machine whose usage can be shown; without it only the one the terminal works on. */
   readonly usageMachines?: (() => readonly UsageMachine[]) | undefined;
   readonly buildCmdContext?: (() => SlashCommandContext) | undefined;
+  /** Goes on after the app until whoever started it has tidied up. Without it the end of the app is the end. */
+  readonly closing?: Closing | undefined;
   /** Optional testable I/O hooks (defaulting to `process.stdout`/`process.stdin`). */
   readonly writeStdout?: ((ansi: string) => void) | undefined;
   readonly getSize?: (() => { readonly cols: number; readonly rows: number }) | undefined;
@@ -1881,6 +1884,12 @@ function showOwnTurn(s: TuiSessionState, m: MessageRecord): void {
   appendTextToTranscript(s, `\n${ansiWrap(getTuiTheme(s).muted, sanitizeDisplayText(shownMessage(m)))}\n`);
 }
 
+/** Show that the messages before this are shortened for the model; opened, the row shows what the model reads instead. */
+function showSummary(s: TuiSessionState, m: MessageRecord, tree = createTurnTree(m.id)): void {
+  s.shownMessages.add(m.id);
+  putBlock(s, { kind: 'tree', tree, renderedCount: 0 });
+}
+
 /** Show what is about to be sent from here. */
 export function showSentPrompt(s: TuiSessionState, text: string): SentPrompt {
   const sent: SentPrompt = {};
@@ -1925,6 +1934,7 @@ export function syncMessages(s: TuiSessionState): void {
 
 function showMessage(s: TuiSessionState, m: MessageRecord, newest: MessageRecord | undefined, tree?: TurnTree): void {
   if (m.ownTurn) showOwnTurn(s, m);
+  else if (m.isSummary) showSummary(s, m, tree);
   else if (m.role === 'user') showUserMessage(s, m);
   else if (m.role === 'assistant') showReply(s, m, hasEnded(m) || m !== newest, tree);
   else s.shownMessages.add(m.id);

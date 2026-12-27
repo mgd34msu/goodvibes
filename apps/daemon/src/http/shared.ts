@@ -24,6 +24,7 @@ import {
 } from '../auth-principals.ts';
 import type { DaemonContext } from '../daemon-context.ts';
 import { needsPasskey, PASSKEY_NOT_CHECKED, passkeyHolder, PASSKEYS_ARE_OFF, RELAY_KEY_IS_NEW } from '../passkey-gate.ts';
+import { isPreviewOrigin } from '../preview-addresses.ts';
 import { readAllowedRemoteOrigins } from '../remote-origins.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 
@@ -221,6 +222,7 @@ export interface OriginCheckOptions {
   readonly boundPort: number;
   readonly boundHost: string;
   readonly allowedRemoteOrigins: readonly string[];
+  readonly isPreview: (origin: URL) => boolean;
 }
 
 export interface HttpRequestHelpers {
@@ -229,7 +231,8 @@ export interface HttpRequestHelpers {
   readonly allowedCorsOrigin: string | null;
   readonly isRelayedContext: boolean;
   readonly isRemoteNonLoopback: boolean;
-  readonly isHttpsRequest: boolean;
+  /** Whether the browser may keep a cookie to https. */
+  readonly isCookieForHttps: boolean;
   readonly originCheckOpts: OriginCheckOptions;
   readonly withCors: (resp: Response) => Response;
   readonly resolveClientIp: () => string;
@@ -329,13 +332,15 @@ export function createHttpRequestHelpers(
     && !hasRemoteProxyHeader
     && reqIsLoopbackHost;
   const isRemoteNonLoopback = !isDirectLoopback;
-  const isHttpsRequest =
-    url.protocol === 'https:'
-    || (trustProxy && !isRelayedContext && req.headers.get('x-forwarded-proto')?.trim().toLowerCase() === 'https');
+  const isSaidToBeHttps = !isRelayedContext && req.headers.get('x-forwarded-proto')?.trim().toLowerCase() === 'https';
+  const isHttpsRequest = url.protocol === 'https:' || (trustProxy && isSaidToBeHttps);
+  // Tailscale and Cloudflare end https on this computer and say so. Whoever says it wrongly only keeps its own cookie from itself.
+  const isCookieForHttps = isHttpsRequest || (isLoopbackAddress(httpCtx.remoteAddress) && isSaidToBeHttps);
   const originCheckOpts: OriginCheckOptions = {
     boundPort: httpCtx.boundPort,
     boundHost: host,
     allowedRemoteOrigins: remoteOriginList,
+    isPreview: (origin) => isPreviewOrigin(daemon.sink, origin),
   };
   const reqOrigin = req.headers.get('origin')?.trim() || null;
   const allowedCorsOrigin =
@@ -692,7 +697,7 @@ export function createHttpRequestHelpers(
     allowedCorsOrigin,
     isRelayedContext,
     isRemoteNonLoopback,
-    isHttpsRequest,
+    isCookieForHttps,
     originCheckOpts,
     withCors,
     resolveClientIp,

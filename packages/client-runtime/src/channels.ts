@@ -14,6 +14,10 @@ export interface MessagingChannel {
   /** Missing when messages go to the project used last. */
   readonly projectId?: string | undefined;
   readonly listenerActive?: boolean | undefined;
+  /** GoodVibes listens to it or goes on trying to, until it is stopped. */
+  readonly listenerBegun?: boolean | undefined;
+  /** It is not known yet whether that works. */
+  readonly listenerConnecting?: boolean | undefined;
   /** The names of the secrets it can't listen or answer without and that are not saved. */
   readonly missingSecrets?: readonly string[] | undefined;
   /** Why what was written while nothing listened can't be fetched, or what of it was left out, in whole sentences. */
@@ -223,8 +227,16 @@ export function channelListener({ kind, target }: Pick<MessagingChannel, 'kind' 
 }
 
 /** While its service can't be reached, nothing comes from a channel, though GoodVibes goes on trying. */
-export const listeningText = ({ listenerActive, listenProblem }: Pick<MessagingChannel, 'listenerActive' | 'listenProblem'>): 'listening' | 'not listening' =>
-  (listenerActive && !listenProblem ? 'listening' : 'not listening');
+export function listeningText({ listenerActive, listenerConnecting, listenProblem }: Pick<MessagingChannel, 'listenerActive' | 'listenerConnecting' | 'listenProblem'>): string {
+  if (listenerConnecting) return 'Connecting…';
+  return listenerActive && !listenProblem ? 'listening' : 'not listening';
+}
+
+/** Begins to listen to a channel. False when it still connects then, or was stopped before the service answered. */
+export async function startListening(call: ProgramRpcCall, { start }: ChannelListener, channelId: string): Promise<boolean> {
+  const { started, isConnecting } = await call(start, { channelId }) as { readonly started: boolean; readonly isConnecting?: boolean };
+  return started && isConnecting !== true;
+}
 
 /** Which secrets a channel still waits for, if any. */
 export function missingSecretsText({ missingSecrets: missing = [] }: Pick<MessagingChannel, 'missingSecrets'>): string | undefined {
@@ -272,8 +284,8 @@ export async function sendToChannel(call: ProgramRpcCall, channelId: string, tex
 export interface UndeliveredMessage {
   readonly id: string;
   readonly channelId: string;
-  /** Where it was to go, without its secrets. */
-  readonly originalTarget: string;
+  /** The address it was to go to, without its secrets. 4.4.0 has kept none for most channels. */
+  readonly originalTarget?: string | undefined;
   readonly text: string;
   readonly errorReason: string;
   readonly createdAt: number;
@@ -310,10 +322,14 @@ function waitingMessages<Message extends { readonly channelId: string }>(all: re
 /** Of one channel, or of all of them. */
 export async function undeliveredMessages(call: ProgramRpcCall, part: WaitingPart, channelId?: string): Promise<WaitingMessages<UndeliveredMessage>> {
   const { items, total } = await call('channels.dlq.list', { status: 'queued', ...(channelId ? { channelId } : {}), ...part }) as {
-    readonly items: readonly UndeliveredMessage[];
+    readonly items: ReadonlyArray<UndeliveredMessage & { readonly originalTarget: string }>;
     readonly total?: number;
   };
-  return waitingMessages(items.map((message) => ({ ...message, originalTarget: channelAddress(message.originalTarget) })), total, channelId);
+  const messages = items.map(({ originalTarget, ...message }): UndeliveredMessage => {
+    const address = channelAddress(originalTarget);
+    return address === '…' ? message : { ...message, originalTarget: address };
+  });
+  return waitingMessages(messages, total, channelId);
 }
 
 /** Of one channel, or of all of them. `isFromBackup` takes only those of a backup, or only those of unknown senders. */
@@ -346,6 +362,11 @@ export async function sendMessageAgain(call: ProgramRpcCall, id: string, toNewAd
   }
   assertDelivered(delivery);
   return true;
+}
+
+/** It is not sent any more, and no longer among those that wait. */
+export async function dropUndelivered(call: ProgramRpcCall, id: string): Promise<void> {
+  await call('channels.dlq.discard', { id });
 }
 
 export async function decideHeldMessage(call: ProgramRpcCall, id: string, decision: 'approved' | 'denied'): Promise<void> {

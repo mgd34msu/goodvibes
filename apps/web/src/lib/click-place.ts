@@ -212,6 +212,23 @@ function onScroll(): void {
   if (Math.min(now - pressedAt, now - rolledAt) < STILL_ROLLING_MS) noteRolled();
 }
 
+/** Does `work` once nothing is being pressed. What it changes would otherwise move the page under a press that isn't over. */
+export function afterPress(work: () => void): void {
+  if (!pressed || pressed.upAt !== undefined) {
+    work();
+    return;
+  }
+  const isOver = new AbortController();
+  const options = { capture: true, signal: isOver.signal };
+  const end = (): void => {
+    isOver.abort();
+    setTimeout(work);
+  };
+  for (const kind of ['pointerup', 'pointercancel', 'contextmenu', 'keyup'] as const) window.addEventListener(kind, end, options);
+  // The page isn't told that the button went up when that was over a menu or the list of a select.
+  window.addEventListener('pointermove', ({ buttons }) => { if (buttons === 0) end(); }, options);
+}
+
 /** Says why a press did nothing. */
 export function tellOfClicks(say: (text: string) => void): () => void {
   tell = say;

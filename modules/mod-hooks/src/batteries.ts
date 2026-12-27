@@ -2,7 +2,7 @@ import { defineBattery, STAKES_BANDS, yesNo } from '@goodvibes/judgment';
 import { registerDecisionBatteries } from '@goodvibes/policy';
 
 /**
- * Hooks System One battery lifted from `main@0793f5bee:platform/hooks/batteries/**`.
+ * What the decision model is asked by hooks.
  */
 
 export const hookContractSearchBattery = defineBattery({

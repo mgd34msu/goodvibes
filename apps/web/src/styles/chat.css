@@ -1,4 +1,4 @@
-/* Chat view — ported directly from GoodVibes v3 (centered hero, right user bubbles, sparkle assistant prose, 18px floating composer) */
+/* Chat view: centered hero, right user bubbles, sparkle assistant prose, 18px floating composer */
 
 .gv-chat-root {
   display: flex;
@@ -500,6 +500,8 @@ pre.gv-reply-note {
   height: 1px;
   overflow: hidden;
   clip-path: inset(50%);
+  /* Else every word would be a line of its own. */
+  white-space: pre;
 }
 
 .gv-composer {

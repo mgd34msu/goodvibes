@@ -6,6 +6,7 @@ import type { GuestAccessRole, SessionRecord } from '@goodvibes/contracts';
 import {
   addressForLinks, assessPairingOrigin, isThroughRelay, savePairingOrigin, type PairingOriginPosture,
 } from '../lib/pairing-origin.ts';
+import { useHoldPage, usePlaceState } from '../lib/page-place.ts';
 import { isRead, useListReading } from '../lib/readings.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
 import { useAct } from '../lib/use-act.ts';
@@ -55,12 +56,15 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
   readonly onNotify: Notify;
 }) {
   const { id: sessionId, status } = session;
-  const [role, setRole] = useState<'view' | 'participate'>('view');
-  const [ttlMs, setTtlMs] = useState<number>(DAY_MS);
+  const [role, setRole] = usePlaceState<'view' | 'participate'>(`typed.links.role ${sessionId}`, 'view');
+  const [ttlMs, setTtlMs] = usePlaceState<number>(`typed.links.time ${sessionId}`, DAY_MS);
   const [uses, setUses] = useState('1');
   /** Only what is being typed; the field shows the known address otherwise. */
   const [typed, setTyped] = useState<string>();
   const [token, setToken] = useState<string>();
+  const [isCopied, setCopied] = useState(false);
+  // The page that is loaded for a new version doesn't have it any more
+  useHoldPage(() => token !== undefined && !isCopied);
   const { list, reading, load } = useListReading<ShareLink>(client, isConnected, undefined, async (from, { limit, offset }) => {
     const { links, total } = await from('share.list', { sessionId, limit, offset }) as { readonly links: readonly ShareLink[]; readonly total: number };
     return { items: links, total };
@@ -81,7 +85,9 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
     const made = await call('share.create', { sessionId, role, ttlMs, maxUses }) as { readonly token: string };
     setToken(made.token);
     void load({});
-    return await safeCopyText(linkOf(made.token)) ? 'The link is made and copied.' : 'The link is made.';
+    const isDone = await safeCopyText(linkOf(made.token));
+    setCopied(isDone);
+    return isDone ? 'The link is made and copied.' : 'The link is made.';
   });
   /** For the next link and for pairing. */
   const keepAddress = (): void => {
@@ -90,8 +96,9 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
     if (isKept || typed.trim() === '') setTyped(undefined);
   };
   const copy = async (url: string): Promise<void> => {
-    const isCopied = await safeCopyText(url);
-    onNotify(isCopied ? 'Copied.' : "This browser didn't copy the link. Select it and copy it by hand.", isCopied ? 'success' : 'error');
+    const isDone = await safeCopyText(url);
+    if (isDone) setCopied(true);
+    onNotify(isDone ? 'Copied.' : "This browser didn't copy the link. Select it and copy it by hand.", isDone ? 'success' : 'error');
   };
   const end = ({ id }: ShareLink): Promise<boolean> => act(async () => {
     await call('share.revoke', { id });

@@ -77,7 +77,7 @@ import {
   type OpenCodeServer,
 } from './session-controls.ts';
 import { withoutPlace } from './session-servers.ts';
-import { openCodeToolOutput } from './tool-display.ts';
+import { filesGiven, openCodeToolOutput } from './tool-display.ts';
 import {
   eventKey,
   eventsOfMessage,
@@ -1609,6 +1609,8 @@ class OpenCodeV2Conversation implements DriverSession {
       isolated(() => { void callbacks.onToolResult(callId, 'error', shown(error), shown(error), output); });
       return;
     }
+    const result = filesGiven(name, data['content']);
+    if (result) isolated(() => { callbacks.onMcpCall?.(callId, { toolName: name, arguments: input, result }); });
     const { detail, output } = callResult(name, input, data['content'], data['metadata'], this.input.sessionOpts.cwd);
     isolated(() => { void callbacks.onToolResult(callId, 'done', detail, undefined, output); });
   }

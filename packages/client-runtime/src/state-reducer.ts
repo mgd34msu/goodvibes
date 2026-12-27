@@ -1519,6 +1519,18 @@ export function applySessionEvent(
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
       };
     }
+    case 'turn.files': {
+      const prev = getOwn(state.messagesBySession, ev.sessionId);
+      if (!prev) return state;
+      const isReply = (m: MessageRecord): boolean => m.turnId === ev.turnId && m.role === 'assistant';
+      const nextMsgCursors = recordMessageCursors(state.messageCursorById, prev.filter(isReply).map(({ id }) => id), eventSeq);
+      return {
+        ...state,
+        messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, prev.map((m) => (
+          isReply(m) ? { ...m, attachments: withToolAttachments(m.attachments, ev.attachments), updatedAt: Math.max(m.updatedAt, effectiveTs) } : m))),
+        ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+      };
+    }
     case 'turn.completed': {
       const prev = getOwn(state.messagesBySession, ev.sessionId);
       const nextMessagesBySession = prev

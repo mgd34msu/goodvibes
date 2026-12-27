@@ -83,7 +83,7 @@ export interface ProviderDiscoveryReport {
   readonly listedAt?: number | undefined;
   /** Why its list could not be read, in a sentence. */
   readonly error?: string | undefined;
-  /** Nobody has set it up: it was only looked for where such a server usually is on this computer. */
+  /** It isn't set up: it was asked all the same, or looked for where such a server usually is on this computer. */
   readonly isUnused?: boolean | undefined;
 }
 
@@ -1243,7 +1243,11 @@ export class ModelCatalogService {
         liveProviders: liveProvidersCount,
         builtin: builtinCount,
       },
-      reports: [...this.lastReports.values()],
+      reports: [...this.lastReports.values()].filter(({ providerId, error, isUnused }) => {
+        const provider = providerById.get(providerId);
+        // What a key or a sign-in was answered that isn't there any more says nothing of the provider now.
+        return !error || isUnused || !provider || provider.configured || provider.hold !== undefined;
+      }),
       modelsDevProblem: this.modelsDevProblem,
     };
   }
@@ -1466,6 +1470,7 @@ export class ModelCatalogService {
             ...(latestPrev ? { listedAt: latestPrev.fetchedAt } : {}),
             // What models.dev has is all there is to have of a service that never had a list.
             ...(err instanceof NoModelListError && !subscription && !latestPrev ? {} : { error: err instanceof Error ? err.message : String(err) }),
+            ...(spec.configured || spec.hold ? {} : { isUnused: true }),
           });
         }
       }).answered(stop);

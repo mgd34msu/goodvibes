@@ -286,7 +286,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
 
     const reqTransport = classifyRequestTransport(liveAuth);
     const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
-    if (helpers.shouldRequireStepUp(reqIsRelayed) && relayStepUpVerifiedStorage.getStore() !== true) {
+    if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
       const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
         ?? req.headers.get('x-goodvibes-step-up-assertion')
         ?? undefined;

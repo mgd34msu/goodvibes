@@ -206,6 +206,7 @@ import { overTailscale } from './preview-over-tailscale.ts';
 import { PreviewPipes } from './preview-pipes.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { ProjectPlaces } from './project-places.ts';
+import { refusedByHook, refusedByPlugin } from './refused-by-hook.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
@@ -1110,11 +1111,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           eventPath: 'pre:session:create',
           signal: daemonShutdownAbort.signal,
         });
-        if (!preSessionRes.allowed) {
-          throw new Error(
-            `Session creation denied by hook${preSessionRes.deniedBy ? ` "${preSessionRes.deniedBy}"` : ''}: ${preSessionRes.reason ?? 'blocked by pre-session hook'}`,
-          );
-        }
+        if (!preSessionRes.allowed) throw refusedByHook(preSessionRes);
         ({ warnings } = preSessionRes);
       }
       const pluginPreSession = await pluginHost.runHooks('pre-session', {
@@ -1126,11 +1123,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         ...(input.model !== undefined ? { model: input.model } : {}),
         ...(input.source !== undefined ? { source: input.source } : {}),
       }, daemonShutdownAbort.signal);
-      if (!pluginPreSession.allowed) {
-        throw new Error(
-          `Session creation denied by plugin hook: ${pluginPreSession.reason ?? 'blocked by pre-session hook'}`,
-        );
-      }
+      if (!pluginPreSession.allowed) throw refusedByPlugin(pluginPreSession);
       return (sessionId) => {
         for (const [i, text] of warnings.entries()) engine.addRuleNote(sessionId, { id: `pre-session_${i}`, text });
       };

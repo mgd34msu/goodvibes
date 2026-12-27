@@ -20,6 +20,25 @@ export function MissingTurnRow({ text }: { readonly text: string }) {
   );
 }
 
+/** What can be done from a place in the chat where nobody wrote. */
+export function FromHere({ message, isBusy, onForkAt, onRequestRewind }: {
+  readonly message: MessageRecord;
+  readonly isBusy: boolean;
+  readonly onForkAt: (msg: MessageRecord) => void;
+  readonly onRequestRewind: (msg: MessageRecord) => void;
+}) {
+  return (
+    <div className="gv-msg-actions">
+      <button type="button" className="gv-icon-btn" title="New chat from here" disabled={isBusy} onClick={() => onForkAt(message)}>
+        <GitBranch size={13} />
+      </button>
+      <button type="button" className="gv-icon-btn" title="Go back to this message" onClick={() => onRequestRewind(message)}>
+        <RotateCcw size={13} />
+      </button>
+    </div>
+  );
+}
+
 /** Stands where a message of the user would, when the program went on by itself. */
 export function OwnTurnRow(props: {
   readonly message: MessageRecord;
@@ -70,14 +89,7 @@ export function OwnTurnRow(props: {
               {helpers.length === 1 ? 'Show helper' : `Show ${name}`}
             </button>
           ))}
-          <div className="gv-msg-actions">
-            <button type="button" className="gv-icon-btn" title="New chat from here" disabled={branchActionBusy} onClick={() => onForkAt(message)}>
-              <GitBranch size={13} />
-            </button>
-            <button type="button" className="gv-icon-btn" title="Go back to this message" onClick={() => onRequestRewind(message)}>
-              <RotateCcw size={13} />
-            </button>
-          </div>
+          <FromHere message={message} isBusy={branchActionBusy} onForkAt={onForkAt} onRequestRewind={onRequestRewind} />
         </div>
         {isOpen && detail !== undefined && <pre className="gv-code">{detail}</pre>}
       </article>

@@ -34,7 +34,7 @@ export type SignInFor = Pick<ServerRepository, 'host' | 'path' | 'user' | 'passw
 
 const nameOf = ({ protocol, host, path }: SignInFor): string => `${protocol}://${host}${path}`;
 
-export const ONLY_NAMED = 'GoodVibes signs in for a command only to the repositories that the remotes of this project name, and to read also to its submodules on the same server and to what "git clone" in the command names.';
+export const ONLY_NAMED = 'GoodVibes signs in for a command only to the repositories that the remotes of this project name, and to read also to its submodules on the same server and to what "git clone" or "git submodule add" in the command names.';
 
 export class CommandAccess {
   /** Whoever has it speaks for the command. */

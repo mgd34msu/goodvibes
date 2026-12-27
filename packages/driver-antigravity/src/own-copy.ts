@@ -90,7 +90,7 @@ export async function offeredAntigravity(fetchImpl: typeof fetch, stop?: AbortSi
   try {
     const answer = await requestUntilSilent('Google', (signal) => fetchImpl(machine.manifest, { signal }), stop);
     if (!answer.ok) throw new Error(`Google answered with HTTP ${answer.status}`);
-    manifest = await readBoundedJsonStrict(answer, MANIFEST_MAX_BYTES, 'The list');
+    manifest = await readBoundedJsonStrict(answer, MANIFEST_MAX_BYTES, 'Google');
   } catch (err) {
     throw new AntigravityError(`Google's list of Antigravity releases could not be read: ${whyFetchFailed(err, machine.manifest)}`);
   }

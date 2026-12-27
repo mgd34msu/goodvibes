@@ -198,7 +198,7 @@
 /* What the settings were opened for. */
 .gv-settings-pane [data-wanted] { outline: 1px solid var(--accent); outline-offset: 4px; border-radius: var(--radius-xs); }
 
-.gv-shortcuts-grid { display: flex; flex-direction: column; gap: 8px; }
+.gv-shortcuts-grid { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: auto; }
 .gv-shortcut-row { padding: 7px 0; border-bottom: 1px solid var(--line); font-size: var(--text-sm); }
 
 .gv-toast-stack {

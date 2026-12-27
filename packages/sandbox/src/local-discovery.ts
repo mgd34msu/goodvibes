@@ -150,7 +150,7 @@ export async function discoverOpenAiModels(
       }
       let data: unknown;
       try {
-        data = await readBoundedJsonStrict(resp, 4 * 1024 * 1024, 'OpenAI models');
+        data = await readBoundedJsonStrict(resp, 4 * 1024 * 1024, 'The model server');
       } catch (err) {
         if (controller.signal.aborted) throw err;
         continue;

@@ -579,7 +579,7 @@ export class CloudflareApiClient {
         );
       }
 
-      const rawText = await readBoundedTextStrict(resp, MAX_CLOUDFLARE_RESPONSE_BYTES, 'Cloudflare response');
+      const rawText = await readBoundedTextStrict(resp, MAX_CLOUDFLARE_RESPONSE_BYTES, 'The answer of Cloudflare');
       let parsed: unknown = {};
       if (rawText.trim()) {
         try {

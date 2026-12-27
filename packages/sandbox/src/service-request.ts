@@ -1,5 +1,5 @@
 import { freeMemory } from './free-memory.ts';
-import { boundedPieces, NoAnswerError, pinnedHttpRequestAnyAddress, wasNeverSent } from './ssrf.ts';
+import { boundedPieces, NoAnswerError, pinnedHttpRequestAnyAddress, UnreadableAnswerError, wasNeverSent } from './ssrf.ts';
 import { requestUntilSilent } from './until-silent.ts';
 
 export interface ServiceRequest {
@@ -83,9 +83,10 @@ function isWithoutAnswer(err: unknown): boolean {
   return err instanceof NoAnswerError || err instanceof TypeError || (err instanceof Error && err.name === 'TimeoutError');
 }
 
-/** What an error of such a request says. What it was to make or to change can have been done although no answer came. */
+/** What an error of such a request says. What it was to make or to change can have been done although no answer came, or none that can be read. */
 export function whyServiceFailed(err: unknown, isChange: boolean): string {
   const said = err instanceof Error ? err.message : String(err);
-  if (!isChange || !isWithoutAnswer(err) || wasNeverSent(err)) return said;
-  return `${said.replace(/\.$/, '')}. It may have been done there all the same: look before you try again.`;
+  const isUnreadable = err instanceof UnreadableAnswerError;
+  if (!isChange || !(isUnreadable || isWithoutAnswer(err)) || wasNeverSent(err)) return said;
+  return `${(isUnreadable ? err.what : said).replace(/\.$/, '')}. It may have been done there all the same: look before you try again.`;
 }

@@ -104,6 +104,16 @@ function normalizeGitRef(branch: string): string {
   return clean.startsWith('refs/') ? clean : `refs/heads/${clean}`;
 }
 
+/**
+ * With a token it doesn't accept, Azure DevOps mostly doesn't refuse: it sends its page for signing in, with 203, or
+ * leads on to it. A 203 with data comes from a proxy on the way and is an answer like any other.
+ */
+function asksToSignIn({ status, headers }: Response): boolean {
+  if (status === 203) return !/\bjson\b/i.test(headers.get('content-type') ?? '');
+  const leadsTo = status >= 300 && status < 400 ? headers.get('location') : null;
+  return leadsTo !== null && /^[^?#]*\/_signin\/?(?:[?#]|$)/i.test(leadsTo);
+}
+
 function validateAzureDevOpsBaseUrl(raw: string): string {
   if (/[\r\n\0]/.test(raw)) {
     throw new SignInNeededError(hasLineBreak('AZURE_DEVOPS_API_BASE'));
@@ -250,12 +260,16 @@ export class AzureDevOpsForgeService {
         fetchImpl: this.fetchImpl,
         stop: this.options?.stop,
       });
+      if (asksToSignIn(resp)) {
+        await resp.body?.cancel().catch(() => {});
+        throw new SignInNeededError('Azure DevOps does not accept the token. Enter a new one.');
+      }
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('Azure DevOps', resp.status));
       }
       if (!resp.ok) throw await serviceRefusal('Azure DevOps', resp, (said) => redactKnownValues(said, [pat, basicAuth]));
-      const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_AZDO_RESPONSE_BYTES, 'Azure DevOps response');
+      const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_AZDO_RESPONSE_BYTES, 'Azure DevOps');
       return readPage ? readPage(json, baseUrl) : json as T;
     } catch (err) {
       if (err instanceof RefusedError) throw err;

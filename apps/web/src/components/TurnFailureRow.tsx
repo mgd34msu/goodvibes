@@ -15,7 +15,7 @@ export function TurnFailureRow(props: {
   const classified = classifyTurnFailure(errorText);
 
   return (
-    <div className="gv-turn-failure gv-turn-failure-row" role="alert">
+    <div className="gv-turn-failure gv-turn-failure-row">
       <div className="gv-row">
         <AlertTriangle size={15} className="gv-text-danger" />
         <strong>{classified.title}</strong>

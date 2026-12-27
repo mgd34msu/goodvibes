@@ -476,7 +476,7 @@ async function signInAtFirebase(
   }).toString(), {
     ...options,
     reads: async (resp) => {
-      const said = await readBoundedJsonStrict(resp, MAX_PUSH_RESPONSE_BYTES, `The answer of ${host}`);
+      const said = await readBoundedJsonStrict(resp, MAX_PUSH_RESPONSE_BYTES, host);
       const token = said && typeof said === 'object' && 'access_token' in said ? said.access_token : undefined;
       accessToken = typeof token === 'string' ? token.trim() : '';
       if (!accessToken) throw new Error(`${host} gave no key for sending notifications.`);

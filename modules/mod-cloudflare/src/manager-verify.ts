@@ -173,7 +173,7 @@ export async function verifyOperation(
           error: `The Worker sends to another address (HTTP ${resp.status}) instead of answering.`,
         };
       } else {
-        await readBoundedTextStrict(resp, 64 * 1024, 'Cloudflare Worker health');
+        await readBoundedTextStrict(resp, 64 * 1024, 'The answer of the Worker');
         workerHealth = resp.ok
           ? { ok: true, status: resp.status }
           : { ok: false, status: resp.status, error: `The Worker answered with an error (HTTP ${resp.status}).` };

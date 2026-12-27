@@ -357,12 +357,6 @@ export function formatDecodedAddressHeader(rawHeader: string): string {
   return decoded;
 }
 
-export function isBoundedJsonOversizeOrParseError(err: unknown): boolean {
-  if (err instanceof SyntaxError) return true;
-  const msg = err instanceof Error ? err.message : String(err);
-  return /exceeded \d+ byte limit/i.test(msg);
-}
-
 /** A file with its name and kind as they can stand in a mail. How large it may be is up to the mail service it goes out through. */
 export function outgoingFile({ filename, contentType, sizeBytes, read }: OutgoingFile): OutgoingFile {
   return {

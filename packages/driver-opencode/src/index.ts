@@ -548,7 +548,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           const resumePath = `${generation === 'v2' ? '/api/session' : '/session'}/${encodeSafePathSegment(resumeId, 'sessionId')}`;
           const found = await requestOpenCode(starting, 'GET', resumePath);
           if (found.ok) {
-            const foundRec = asRecord(await readBoundedJsonStrict(found, MAX_RESPONSE_JSON_BYTES, 'OpenCode session'));
+            const foundRec = asRecord(await readBoundedJsonStrict(found, MAX_RESPONSE_JSON_BYTES, 'OpenCode'));
             const session = asRecord(foundRec?.['data']) ?? foundRec;
             if (session?.['id'] === resumeId) {
               const rulesBefore = session[generation === 'v2' ? 'permissions' : 'permission'];
@@ -599,7 +599,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           await discardBody(createResp);
           throw new Error(`OpenCode session create failed: HTTP ${createResp.status}`);
         }
-        const rawCreated = await readBoundedJsonStrict(createResp, MAX_RESPONSE_JSON_BYTES, 'OpenCode session create');
+        const rawCreated = await readBoundedJsonStrict(createResp, MAX_RESPONSE_JSON_BYTES, 'OpenCode');
         const createdRec = asRecord(rawCreated);
         if (!createdRec) {
           throw new Error('OpenCode session create returned a non-object JSON response');
@@ -1462,7 +1462,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         await discardBody(resp);
         return undefined;
       }
-      const statuses = asRecord(await readBoundedJsonStrict(resp, MAX_RESPONSE_JSON_BYTES, 'OpenCode session status').catch(() => null));
+      const statuses = asRecord(await readBoundedJsonStrict(resp, MAX_RESPONSE_JSON_BYTES, 'OpenCode').catch(() => null));
       if (!statuses) return undefined;
       return Object.keys(statuses).filter((id) => {
         const type = asRecord(statuses[id])?.['type'];

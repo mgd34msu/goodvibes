@@ -941,7 +941,7 @@ export class CalendarAccountRegistry {
       }
       throw refusedSync(SIGN_IN_AT[provider], resp.status, CONNECT_WITH_TOKENS);
     }
-    const rawPayload: unknown = await readBoundedJsonStrict(resp, 64 * 1024, 'calendar OAuth refresh');
+    const rawPayload: unknown = await readBoundedJsonStrict(resp, 64 * 1024, SIGN_IN_AT[provider]);
     this.assertNotDisposed();
     const payload = (rawPayload && typeof rawPayload === 'object' ? rawPayload : {}) as {
       access_token?: unknown;
@@ -1027,7 +1027,7 @@ export class CalendarAccountRegistry {
     this.assertNotDisposed();
     // Without the others that are invited, the answer would take them away.
     if (!getResp.ok) throw await refusedChange('Google', getResp, true);
-    const existing = (await readBoundedJsonStrict(getResp, MAX_CALENDAR_BYTES, 'Google Calendar event')) as {
+    const existing = (await readBoundedJsonStrict(getResp, MAX_CALENDAR_BYTES, 'Google')) as {
       etag?: string;
       attendees?: Array<Record<string, unknown>>;
     };
@@ -1114,7 +1114,7 @@ export class CalendarAccountRegistry {
       if (resp.status === 410) return null;
       throw refusedSync('Microsoft', resp.status, whatNow);
     }
-    const page = (await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Microsoft Graph calendar')) as T;
+    const page = (await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Microsoft')) as T;
     this.assertNotDisposed();
     return page;
   }
@@ -1304,7 +1304,7 @@ export class CalendarAccountRegistry {
       if (resp.status === 404) return null;
       throw refusedSync('Microsoft', resp.status, CONNECT_WITH_TOKENS);
     }
-    const series = (await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Microsoft Graph calendar')) as GraphSeriesPayload;
+    const series = (await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Microsoft')) as GraphSeriesPayload;
     const next = series['exceptionOccurrences@odata.nextLink'];
     if (!next) return series;
     const more = await this.listGraphPages(request, graphAddress(next));

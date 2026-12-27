@@ -125,6 +125,17 @@ export function withTextsHere(state: ClientRuntimeState, envelope: EventEnvelope
   };
 }
 
+/** Notes in a reply that has ended that its text is still to come. Whatever puts the reply right takes the note away with it. */
+export function withTextOnItsWay(state: ClientRuntimeState, { sessionId, messageId }: LackingReply): ClientRuntimeState {
+  const messages = getOwn(state.messagesBySession, sessionId);
+  const at = messages?.findLastIndex(({ id, deliveryState }) => id === messageId && deliveryState !== 'streaming') ?? -1;
+  if (!messages || at === -1) return state;
+  return {
+    ...state,
+    messagesBySession: setOwnRecordEntry(state.messagesBySession, sessionId, messages.with(at, { ...messages[at]!, isTextOnItsWay: true })),
+  };
+}
+
 /** Puts a reply here as the service has it. Undefined when it has changed since: then it is to be asked for once more. */
 export function applyReply(state: ClientRuntimeState, { cursor, message }: SessionReply): ClientRuntimeState | undefined {
   if ((getOwn(state.messageCursorById, message.id) ?? 0) > cursor) return undefined;

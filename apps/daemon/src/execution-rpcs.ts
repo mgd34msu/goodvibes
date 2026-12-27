@@ -8,6 +8,9 @@ import {
   notAllowed,
   PUBLIC_AGENTS_URL,
   RefusedError,
+  shownMessage,
+  whyNotIdle,
+  type MessageRecord,
   type ModuleContext,
   type PermissionMode,
   type PublicAgent,
@@ -71,11 +74,12 @@ function sanitizeWorkspaceRootForCaller(
   };
 }
 
-function buildAutoBranchSummary(messages: readonly { readonly role: string; readonly content: string }[]): string {
+function buildAutoBranchSummary(messages: readonly MessageRecord[]): string {
   if (messages.length === 0) return 'There are no messages in it.';
   const recent = messages.slice(-6);
-  const lines = recent.map(({ role, content }) => {
-    const oneLine = content.replace(/\s+/g, ' ').trim();
+  const lines = recent.map((message) => {
+    const { role } = message;
+    const oneLine = shownMessage(message).replace(/\s+/g, ' ').trim();
     const start = oneLine.length > 140 ? `${firstChars(oneLine, 140)}…` : oneLine;
     return `${role === 'user' ? 'You' : role === 'assistant' ? 'GoodVibes' : 'Note'}: ${start || '(no text)'}`;
   });
@@ -370,12 +374,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       assertSessionAccess(p.sessionId, 'session.branch.switch');
       const sess = sink.getSession(p.sessionId);
       if (!sess) throw noSuchChat();
-      if (sess.status === 'running' || sess.activeTurnId) {
-        throw new Error(`Cannot switch branch while session "${p.sessionId}" is running an active turn`);
-      }
-      if (sess.status === 'suspended' || sess.status === 'closed') {
-        throw new Error(`Cannot switch branch while session "${p.sessionId}" is ${sess.status}`);
-      }
+      if (sess.status !== 'idle' || sess.activeTurnId) throw new Error(whyNotIdle(sess));
 
       // Non-destructive branch switch preserves monotonic exposure & taint (never clears exposure/taintLedger)
       const switched = sink.switchSessionBranch(p.sessionId, p.targetLeafId);
@@ -428,12 +427,12 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       } else {
         // Walk from targetLeafId to root to gather messages on this branch
         const byId = new Map(tree.nodes.map((n) => [n.message.id, n]));
-        const chain: Array<{ readonly role: string; readonly content: string }> = [];
+        const chain: MessageRecord[] = [];
         let cur: typeof targetNode | undefined = targetNode;
         const seen = new Set<string>();
         while (cur && !seen.has(cur.message.id)) {
           seen.add(cur.message.id);
-          chain.push({ role: cur.message.role, content: cur.message.content });
+          chain.push(cur.message);
           cur = cur.parentId ? byId.get(cur.parentId) : undefined;
         }
         chain.reverse();

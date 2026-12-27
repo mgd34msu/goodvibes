@@ -71,6 +71,12 @@ export interface SessionSignalSummary {
   readonly at: number;
 }
 
+/** A message as it is here. */
+export interface MessageHere extends MessageRecord {
+  /** It has ended, but what is here of its text is not all of it, or not as it is in the end. That is asked for, and comes by itself. */
+  readonly isTextOnItsWay?: true | undefined;
+}
+
 export interface ClientRuntimeState {
   readonly connection: ConnectionState;
   readonly cursor: number;
@@ -100,7 +106,7 @@ export interface ClientRuntimeState {
   readonly endsAfter?: string | undefined;
   readonly fleet: readonly FleetNodeRecord[];
   readonly previews: readonly PreviewTargetRecord[];
-  readonly messagesBySession: Readonly<Record<string, readonly MessageRecord[]>>;
+  readonly messagesBySession: Readonly<Record<string, readonly MessageHere[]>>;
   /** The sessions whose messages were loaded. Of others, `messagesBySession` may hold what came in meanwhile. */
   readonly loadedSessions?: Readonly<Record<string, true>> | undefined;
   /** The sessions that are here as they were before a gap in the events. They stay shown until they are loaded again. */
@@ -942,7 +948,7 @@ const changedAt = ({ deliveryState, updatedAt }: MessageRecord, at: number): num
   (deliveryState === 'streaming' ? Math.max(updatedAt, at) : updatedAt);
 
 /** A message as the service stores it: what is left out in `item` stays as it was. */
-function upsertMessage(list: readonly MessageRecord[], item: MessageRecord): MessageRecord[] {
+function upsertMessage(list: readonly MessageHere[], item: MessageRecord): MessageHere[] {
   const idx = list.findIndex((x) => x.id === item.id);
   if (idx === -1) {
     // One the user wrote in the program's own app can be from before what stands at the end.
@@ -950,7 +956,7 @@ function upsertMessage(list: readonly MessageRecord[], item: MessageRecord): Mes
     return [...list.slice(0, at), item, ...list.slice(at)];
   }
   const copy = [...list];
-  const { tools: _tools, ...before } = list[idx]!;
+  const { tools: _tools, isTextOnItsWay: _isOnItsWay, ...before } = list[idx]!;
   copy[idx] = { ...before, ...item };
   return copy;
 }

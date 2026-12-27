@@ -146,6 +146,8 @@ function validateIdentityFile(raw: string, homeDir?: string): string {
   if (/[\r\n\0]/.test(path) || (!path.startsWith('/') && !path.startsWith('~/')) || path.split(/[\\/]/).includes('..')) {
     throw new Error('The key file needs its whole path, such as ~/.ssh/id_ed25519.');
   }
+  // ssh puts the value of a variable in its place, and has no way to write the characters themselves
+  if (path.includes('${')) throw new Error('The path of the key file can\'t have "${" in it, because ssh reads something else there.');
   const outside = (): Error => new Error('The key file has to be in ~/.ssh.');
   const missing = (): Error => new Error(`There is no key file ${path}.`);
   const rawHome = resolve(homeDir ?? (process.env['HOME']?.trim() || homedir()));

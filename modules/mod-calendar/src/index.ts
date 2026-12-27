@@ -1086,15 +1086,20 @@ export class CalendarStore {
       const openHost = await openlyOnInternet(assertSafeCaldavBaseUrl(caldavUrl), 'the address of the CalDAV server', this.options?.dnsLookupFn);
       if (openHost !== undefined) throw new Error(notEncrypted('CALDAV_PASSWORD', openHost));
     }
-    if (provider === 'caldav' && caldavUrl?.trim() && credentials?.password) {
-      const { username = '', password } = credentials;
-      await this.discoverCalDav({ url: assertSafeCaldavBaseUrl(caldavUrl), username, password }).catch((err: unknown) => {
-        if (asSyncError(err).kind === 'refused') throw err;
-      });
-      this.assertNotDisposed();
-    }
     const id = input.id?.trim();
     const before = id ? this.accounts.getAccount(id) : null;
+    if (provider === 'caldav' && caldavUrl?.trim()) {
+      const url = assertSafeCaldavBaseUrl(caldavUrl);
+      const isMoved = before?.provider === 'caldav' && before.caldavUrl !== url;
+      // At a new address the saved sign-in is tried as well. One that can't be read now is told about later, beside the calendar.
+      const { username = '', password } = (credentials?.password || !id || !isMoved ? credentials : await this.accounts.readCredentialsAsync(id)) ?? {};
+      if (password) {
+        await this.discoverCalDav({ url, username, password }).catch((err: unknown) => {
+          if (asSyncError(err).kind === 'refused') throw err;
+        });
+      }
+      this.assertNotDisposed();
+    }
     if (id && before && before.provider !== provider && credentials) {
       // It becomes another kind of calendar, which does not have the events of the former one.
       this.marks.forgetAllOf(id);

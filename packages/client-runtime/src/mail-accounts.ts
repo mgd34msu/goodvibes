@@ -30,6 +30,8 @@ export const loadMailAccounts = (client: Pick<GoodVibesClient, 'call'>): Promise
 
 /** What a person fills in to connect a mailbox. */
 export interface MailAccountDraft {
+  /** Of a connected mailbox whose servers or password are changed. A password left empty stays as it is. */
+  readonly id?: string | undefined;
   readonly label: string;
   readonly provider: MailAccount['provider'];
   readonly address: string;
@@ -60,9 +62,10 @@ function readServer(typed: string, usualPort: number): { readonly host: string; 
 
 const isPort = (port: number): boolean => port >= 1 && port <= 65_535;
 
-/** Signing in again to a mailbox that is connected: only the secrets are missing. */
-export const mailAccountAgain = ({ label, provider, emailAddress, imapHost, imapPort, smtpHost, smtpPort }: MailAccount): MailAccountDraft => ({
+/** Changing a mailbox that is connected, or signing in to it again: only the secrets are missing. */
+export const mailAccountAgain = ({ id, label, provider, emailAddress, imapHost, imapPort, smtpHost, smtpPort }: MailAccount): MailAccountDraft => ({
   ...EMPTY_MAIL_ACCOUNT,
+  ...(provider === 'imap-smtp' ? { id } : {}),
   label,
   provider,
   address: emailAddress,
@@ -71,7 +74,7 @@ export const mailAccountAgain = ({ label, provider, emailAddress, imapHost, imap
 });
 
 /** What keeps a mailbox from being connected. */
-export function mailAccountProblem({ label, provider, address, imapHost, smtpHost, password, tokens }: MailAccountDraft): string | undefined {
+export function mailAccountProblem({ id, label, provider, address, imapHost, smtpHost, password, tokens }: MailAccountDraft): string | undefined {
   if (!label.trim()) return 'Enter a name for it';
   if (!address.trim()) return 'Enter your email address there';
   if (provider !== 'imap-smtp') return tokensProblem(tokens);
@@ -79,13 +82,14 @@ export function mailAccountProblem({ label, provider, address, imapHost, smtpHos
   if (!imap.host) return 'Enter the address of the IMAP server';
   if (!isPort(imap.port)) return 'The port of the IMAP server is a number from 1 to 65535';
   if (!isPort(readServer(smtpHost, USUAL_SMTP_PORT).port)) return 'The port of the SMTP server is a number from 1 to 65535';
-  return password.trim() ? undefined : 'Enter the password';
+  return password.trim() || id !== undefined ? undefined : 'Enter the password';
 }
 
-export async function connectMailbox(client: GoodVibesClient, { label, provider, address, imapHost, smtpHost, password, tokens }: MailAccountDraft): Promise<void> {
+export async function connectMailbox(client: GoodVibesClient, { id, label, provider, address, imapHost, smtpHost, password, tokens }: MailAccountDraft): Promise<void> {
   const imap = readServer(imapHost, USUAL_IMAP_PORT);
   const smtp = readServer(smtpHost, USUAL_SMTP_PORT);
   await client.call('email.accounts.register', {
+    ...(id === undefined ? {} : { id }),
     label: label.trim(),
     provider,
     emailAddress: address.trim(),
@@ -94,7 +98,7 @@ export async function connectMailbox(client: GoodVibesClient, { label, provider,
           imapHost: imap.host,
           imapPort: imap.port,
           ...(smtp.host ? { smtpHost: smtp.host, smtpPort: smtp.port } : {}),
-          credentials: { username: address.trim(), password: password.trim() },
+          ...(password.trim() ? { credentials: { username: address.trim(), password: password.trim() } } : {}),
         }
       : signInWith(provider, tokens)),
   });

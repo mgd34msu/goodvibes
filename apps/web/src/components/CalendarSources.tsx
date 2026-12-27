@@ -3,7 +3,7 @@ import { Fragment, useRef, useState, type ReactNode, type RefObject } from 'reac
 import { Trash2 } from 'lucide-react';
 import {
   CALENDAR_PROVIDERS, calendarAccountAgain, calendarAccountProblem, calendarSyncText, connectCalendar, EMPTY_CALENDAR_ACCOUNT, importIcs,
-  oneCalendarText, REMOVING_CALENDAR, syncCalendar, syncedText, syncFeed, turnCalendar, type AccountCalendar, type CalendarAccount, type CalendarAccountDraft,
+  oneCalendarText, passwordHelp, REMOVING_CALENDAR, syncCalendar, syncedText, syncFeed, turnCalendar, type AccountCalendar, type CalendarAccount, type CalendarAccountDraft,
   type CalendarFeed, type Calendars, type CalendarSyncState, type CalendarWithoutAccount, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { Asker } from '../lib/asking-in-turn.ts';
@@ -11,7 +11,7 @@ import { emptiedSince } from '../lib/typed-text.ts';
 import { countOf } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
-import { ConnectedRow, toSecretOf } from './ConnectedRow.tsx';
+import { ChangeButton, ConnectedRow, toFormOf } from './ConnectedRow.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
@@ -98,6 +98,8 @@ export function CalendarSources({ client, changes, accounts, withoutAccount, fee
   const setFeed = (next: TypedCalendarSource['feed']): void => setTyped({ feed: next });
   const isCalDav = account.provider === 'caldav';
   const accountProblem = calendarAccountProblem(account);
+  /** It is one that is connected already. */
+  const isChange = account.id !== undefined;
 
   const done = (text: string): void => onNotify(text, 'success');
   const nameOf = (account: CalendarAccount | CalendarWithoutAccount): string => ('label' in account ? account.label : CALENDAR_PROVIDERS[account.provider]);
@@ -120,32 +122,36 @@ export function CalendarSources({ client, changes, accounts, withoutAccount, fee
     <>
       <div className="gv-section-label">Connected Calendars{countOf(accounts.length + withoutAccount.length)}</div>
       <div ref={formRef} style={{ display: 'contents' }}>
-        <Field label="Name of the calendar">
-          <input
-            className="gv-input"
-            placeholder="Such as Work"
-            value={account.label}
-            onChange={(e) => setAccount({ ...account, label: e.target.value })}
-          />
-        </Field>
-        <Field label="Kind of calendar">
-          <select
-            className="gv-input"
-            value={account.provider}
-            onChange={(e) => setAccount({ ...account, provider: PROVIDERS.find(([id]) => id === e.target.value)?.[0] ?? account.provider })}
-          >
-            {PROVIDERS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-          </select>
-        </Field>
-        <Field label="Email address or user name there">
-          <input
-            {...AS_TYPED}
-            className="gv-input"
-            placeholder="me@example.com"
-            value={account.user}
-            onChange={(e) => setAccount({ ...account, user: e.target.value })}
-          />
-        </Field>
+        {isChange ? <strong style={{ fontSize: 12 }}>{account.label}, {account.user}</strong> : (
+          <>
+            <Field label="Name of the calendar">
+              <input
+                className="gv-input"
+                placeholder="Such as Work"
+                value={account.label}
+                onChange={(e) => setAccount({ ...account, label: e.target.value })}
+              />
+            </Field>
+            <Field label="Kind of calendar">
+              <select
+                className="gv-input"
+                value={account.provider}
+                onChange={(e) => setAccount({ ...account, provider: PROVIDERS.find(([id]) => id === e.target.value)?.[0] ?? account.provider })}
+              >
+                {PROVIDERS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+              </select>
+            </Field>
+            <Field label="Email address or user name there">
+              <input
+                {...AS_TYPED}
+                className="gv-input"
+                placeholder="me@example.com"
+                value={account.user}
+                onChange={(e) => setAccount({ ...account, user: e.target.value })}
+              />
+            </Field>
+          </>
+        )}
         {isCalDav ? (
           <>
             <Field label="Address of the CalDAV server">
@@ -157,7 +163,7 @@ export function CalendarSources({ client, changes, accounts, withoutAccount, fee
                 onChange={(e) => setAccount({ ...account, url: e.target.value })}
               />
             </Field>
-            <Field label="Password">
+            <Field label="Password" help={passwordHelp(isChange)}>
               <SecretInput
                 className="gv-input"
                 autoComplete="new-password"
@@ -175,25 +181,23 @@ export function CalendarSources({ client, changes, accounts, withoutAccount, fee
         disabled={accountProblem !== undefined}
         onClick={() => void run((c) => connectCalendar(c, account), () => {
           if (typedRef.current.account === account) setAccount(EMPTY_CALENDAR_ACCOUNT);
-          done(`Connected ${account.label.trim()}`);
+          done(`${isChange ? 'Saved' : 'Connected'} ${account.label.trim()}`);
         })}
       >
-        Connect Calendar
+        {isChange ? 'Save' : 'Connect Calendar'}
       </button>
+      {isChange && <button type="button" className="gv-btn" onClick={() => setAccount(EMPTY_CALENDAR_ACCOUNT)}>Cancel</button>}
       {accounts.map((acc) => (
         <Fragment key={acc.id}>
           <ConnectedRow name={acc.label} detail={`${CALENDAR_PROVIDERS[acc.provider]} · ${acc.emailOrUser}`} {...standing(acc)}>
-            <button
-              type="button"
-              className="gv-btn"
-              aria-label={`Sign in again to ${acc.label}`}
+            <ChangeButton
+              name={acc.label}
+              hasServer={acc.provider === 'caldav'}
               onClick={() => {
                 setAccount(calendarAccountAgain(acc));
-                toSecretOf(formRef.current);
+                toFormOf(formRef.current, acc.provider !== 'caldav');
               }}
-            >
-              Sign In Again
-            </button>
+            />
             <button type="button" className="gv-btn" aria-label={`Sync ${acc.label}`} onClick={() => sync(acc)}>Sync</button>
             <button type="button" className="gv-icon-btn" title="Remove" aria-label={`Remove ${acc.label}`} onClick={() => setToDisconnect(acc)}>
               <Trash2 size={12} />
@@ -302,7 +306,10 @@ export function CalendarSources({ client, changes, accounts, withoutAccount, fee
         onConfirm={() => {
           if (!toDisconnect) return;
           setToDisconnect(undefined);
-          void run((c) => c.call('calendar.accounts.remove', { id: toDisconnect.id }), () => done(`Removed ${toDisconnect.label}`));
+          void run((c) => c.call('calendar.accounts.remove', { id: toDisconnect.id }), () => {
+            if (typedRef.current.account.id === toDisconnect.id) setAccount(EMPTY_CALENDAR_ACCOUNT);
+            done(`Removed ${toDisconnect.label}`);
+          });
         }}
       />
       <ConfirmDialog

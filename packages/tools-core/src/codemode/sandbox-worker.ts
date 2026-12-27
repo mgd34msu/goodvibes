@@ -18,7 +18,7 @@ import { PrintedOutput } from './printed-output.ts';
  * Isolated QuickJS-WASM Worker for `codemode` execution.
  *
  * Runs user code in a fresh QuickJS linear memory with:
- * - `SharedArrayBuffer` Atomics interrupt (`0=RUNNING`, `1=ABORTED`, `2=TIMEOUT`) + wall-clock deadline;
+ * - `SharedArrayBuffer` Atomics interrupt (`0=RUNNING`, `1=ABORTED`, `2=TIMEOUT`) + a deadline that waits for tool calls;
  * - Memory limit (16..1024 MiB) and 256 KiB stack cap;
  * - Tamper-resistant bootstrap locking `Promise.prototype.constructor` and `Promise[Symbol.species]`;
  * - Prototype-safe copies of values (`quickjs-values.ts`) without `__proto__`/`constructor`/`prototype`;
@@ -221,7 +221,10 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
   runtime.setMaxStackSize(256 * 1024);
 
   const interruptView = params.interruptBuf ? new Int32Array(params.interruptBuf) : undefined;
-  /** Set when the script begins: on a busy computer, what is loaded and set up for it can take longer than the script may. */
+  /**
+   * Set when the script begins: on a busy computer, what is loaded and set up for it can take longer than the script may.
+   * Not by `Date.now`, which jumps when the computer wakes up or its clock is set.
+   */
   let deadline = Number.POSITIVE_INFINITY;
   let timedOut = false;
   let aborted = false;
@@ -236,7 +239,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
       if (code === CODEMODE_INTERRUPT_ABORTED) { aborted = true; return true; }
       if (code === CODEMODE_INTERRUPT_TIMEOUT) { timedOut = true; return true; }
     }
-    if (Date.now() >= deadline) {
+    if (performance.now() >= deadline) {
       timedOut = true;
       return true;
     }
@@ -932,8 +935,8 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
           try { deferred.dispose(); } catch { /* disposed or OOM */ }
         }
       };
-      const leftMs = deadline - Date.now();
-      const p = Promise.resolve()
+      const leftMs = deadline - performance.now();
+      const p =Promise.resolve()
         .then(() => params.callTool(name, argsObj, leftMs))
         .then((res) => {
           if (disposed || !pendingDeferreds.delete(deferred)) return;
@@ -1028,7 +1031,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
     }
 
     // 6. Evaluate guest code and pump async microtasks / host tool promises until settled
-    deadline = Date.now() + Math.max(50, params.timeoutMs);
+    deadline = performance.now() + Math.max(50, params.timeoutMs);
     params.onBegun?.();
     const evalRes = ctx.evalCode(params.jsCode, '<codemode>');
     if (evalRes.error) {
@@ -1096,7 +1099,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         if (pendingHostPromises.size === 0) break;
         printed.send();
         // From here the script only waits for its tools, which doesn't count as its time.
-        const leftMs = deadline - Date.now();
+        const leftMs = deadline - performance.now();
         deadline = Number.POSITIVE_INFINITY;
         let pollTimer: ReturnType<typeof setInterval> | undefined;
         try {
@@ -1113,7 +1116,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
           ]);
         } finally {
           if (pollTimer) clearInterval(pollTimer);
-          deadline = Date.now() + leftMs;
+          deadline = performance.now() + leftMs;
         }
         checkStopped();
       }

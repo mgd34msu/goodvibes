@@ -62,6 +62,8 @@ const ABORTED = 'Python PTC execution aborted.';
 // ---------------------------------------------------------------------------
 
 export type PythonPtcPolicyDecision = PolicyDecision & {
+  /** The user was asked and said no. */
+  readonly deniedByUser?: true | undefined;
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
 };
 
@@ -932,7 +934,7 @@ export class PythonPtcKernelManager {
       if (decision.action === 'deny') {
         return {
           ok: false,
-          error: `Policy denied tool "${name}": ${decision.reason}`,
+          error: decision.deniedByUser ? `The user denied "${name}".` : `Policy denied tool "${name}": ${decision.reason}`,
         };
       }
       let askRequest: PolicyRequest = policyRequest;

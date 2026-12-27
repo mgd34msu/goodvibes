@@ -203,10 +203,15 @@ export interface DriverApprovalOutcome {
   readonly approved: boolean;
   readonly scope?: 'once' | 'session' | 'workspace' | 'always' | undefined;
   readonly reason?: string | undefined;
+  /** The user said no; it is missing when something else refused. */
+  readonly deniedByUser?: true | undefined;
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
   readonly additionalContext?: string | undefined;
   readonly isolateNetwork?: boolean | undefined;
 }
+
+/** What the row of a call says that the user denied. */
+export const DENIED_BY_YOU = 'You denied this.';
 
 /** What one request to a model used. */
 export interface RequestTokens {

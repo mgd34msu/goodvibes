@@ -542,10 +542,7 @@ export class EmailService {
     this.supervisor = new InboundMailSupervisor(
       this.db,
       this.transport?.onTriageNotice,
-      {
-        secretResolverAsync: refResolverAsync,
-        warmSecrets: this.transport?.warmSecrets,
-      },
+      { secretResolverAsync: refResolverAsync },
     );
     this.sentMails = new SentMails(this.db);
     this.goneDrafts = new GoneDrafts(this.db, (draft) => this.deleteDraftInGmail(draft));

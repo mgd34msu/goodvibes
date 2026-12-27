@@ -97,6 +97,7 @@ import type {
   SpawnDelegatedSessionResult,
 } from './daemon-context.ts';
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
+import { fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
 import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
 import { PagesOfTurn } from './mcp-pages.ts';
 import { asDriverChoice } from './model-choices.ts';
@@ -1186,7 +1187,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           ? {
               ...tool,
               execute: async (input, ctx) => {
-                await secrets.warmExternalRefsAsync(undefined, process.env).catch(() => {});
+                await fetchKeys(secrets, READ_AT_ONCE.search);
                 return tool.execute(input, ctx);
               },
             }

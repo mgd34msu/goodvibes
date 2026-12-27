@@ -829,7 +829,9 @@ sub begin_tree {
 sub open_in {
   my ($top, $path) = @_;
   my $how = pack 'Q3', 0x280000, 0, 0x10;
-  my $open = syscall($n{openat2}, $top =~ /(\d+)\z/ ? $1 + 0 : -1, $path, $how, 24);
+  my ($number, $open) = $top =~ /(\d+)\z/ ? $1 + 0 : -1;
+  # With .. in the path, the kernel wants to be asked again (11) when anything on this computer is renamed at that moment.
+  do { $open = syscall($n{openat2}, $number, $path, $how, 24) } while $open < 0 && $! == 11;
   return if $open < 0;
   push @opened, $open;
   return $open;
@@ -2156,7 +2158,10 @@ const beginTree = (t) => {
 };
 // Opens a path to refer to it, from the top folder of the command or of the whole computer.
 const openIn = (from, path) => {
-  const open = call("openat2", typeof from === "number" ? from : Number(from.slice(14)), path, new BigUint64Array([0x280000n, 0n, 0x10n]), 24);
+  let open;
+  // With .. in the path, the kernel wants to be asked again (11) when anything on this computer is renamed at that moment.
+  do open = call("openat2", typeof from === "number" ? from : Number(from.slice(14)), path, new BigUint64Array([0x280000n, 0n, 0x10n]), 24);
+  while (open < 0 && error === 11);
   if (open >= 0) opened.push(open);
   return open;
 };

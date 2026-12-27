@@ -1,0 +1,130 @@
+/** What a provider needs beside its key, such as a project or a region, as a page of the terminal app opened from the providers. */
+import { listNotices, storeKeys } from '@goodvibes/client-runtime';
+import { changedAccess, enteredValue, providerKeyLine, providerSettingLine, savedAccess, typedSecret, type ProviderSetting } from '@goodvibes/contracts';
+import { reconcileProviderSelection } from './modal-keys/loaders.ts';
+import { filterProviderModalEntries, type ProviderModalEntry } from './modals.ts';
+import { doneNotice, failedNotice, failure } from './modals/notice.ts';
+import { PagesScreen, type View } from './pages.ts';
+import type { ActiveWorkspaceModal, RpcModelCatalogResponse, TuiSessionActions, TuiSessionState } from './tui-state.ts';
+
+type ProvidersScreen = Extract<ActiveWorkspaceModal, { kind: 'providers' }>;
+type Actions = Pick<TuiSessionActions, 'renderNow' | 'loadProvidersForModal'>;
+
+/** Whether the provider takes what was saved shows when it is asked for its models. */
+export async function loadModelsOf(
+  tui: TuiSessionState, actions: Actions, providers: ProvidersScreen, { id, displayName }: Pick<ProviderModalEntry, 'id' | 'displayName'>, saved: string,
+): Promise<void> {
+  const { client, hostGen } = tui;
+  const ticket = ++tui.modelCatalogLoadSeq;
+  providers.loadTicket = ticket;
+  providers.refreshing = true;
+  providers.statusNotice = `${saved}. Loading the models…`;
+  actions.renderNow();
+  const problem = await client.call<RpcModelCatalogResponse>('models.refresh', { force: true, providerId: id }).then(
+    (answer) => {
+      const notice = listNotices(answer)[id.toLowerCase()];
+      return notice && failedNotice(`${saved}. ${notice}`);
+    },
+    (err: unknown) => failure(err, `${saved}, but the models of ${displayName} could not be read`),
+  );
+  if (tui.closed || tui.hostGen !== hostGen) return;
+  const updated = await actions.loadProvidersForModal();
+  if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== providers || providers.loadTicket !== ticket) return;
+  const selected = filterProviderModalEntries(providers.providers, providers.query, providers.filter)[providers.selectedIndex]?.id;
+  providers.providers = updated;
+  reconcileProviderSelection(providers, selected ?? id);
+  providers.refreshing = false;
+  providers.statusNotice = problem ?? doneNotice(saved);
+  actions.renderNow();
+}
+
+class ProviderForm extends PagesScreen<'form'> {
+  readonly name = 'Providers';
+  private typed: Readonly<Record<string, string>> = {};
+  private isSaving = false;
+
+  constructor(
+    tui: TuiSessionState,
+    private readonly actions: Actions,
+    /** Where Esc leads back to. */
+    private readonly from: ProvidersScreen,
+    private readonly provider: ProviderModalEntry,
+    private readonly keyName: string,
+  ) {
+    super(tui, actions.renderNow, 'form');
+  }
+
+  protected leave(): void {
+    if (this.isOver()) return;
+    this.tui.activeWorkspaceModal = this.from;
+    this.renderNow();
+  }
+
+  private changes(): Record<string, string | null> {
+    return changedAccess(this.keyName, this.provider.settings ?? [], this.typed);
+  }
+
+  protected override isFilledIn(): boolean {
+    return Object.keys(this.changes()).length > 0;
+  }
+
+  private type(key: string, text: string): void {
+    this.typed = { ...this.typed, [key]: text };
+  }
+
+  private settingRow(setting: ProviderSetting): View<unknown>['rows'][number] {
+    const { key, label, help } = setting;
+    const entered = enteredValue(setting);
+    return this.field({
+      id: key,
+      label,
+      value: this.typed[key] ?? entered,
+      help: [help, providerSettingLine(setting)].filter(Boolean).join(' '),
+      whenEmpty: entered ? 'taken out when you save' : providerSettingLine(setting),
+    }, (text) => this.type(key, text));
+  }
+
+  protected view(): View<unknown> {
+    const { keyName, typed, provider: { displayName, settings = [], access } } = this;
+    return {
+      title: displayName,
+      lines: [],
+      rows: [
+        this.field(
+          { id: keyName, label: 'Key', value: typed[keyName] ?? '', help: providerKeyLine(access), whenEmpty: providerKeyLine(access), isSecret: true },
+          (text) => this.type(keyName, typedSecret(text)),
+        ),
+        ...settings.map((setting) => this.settingRow(setting)),
+        { id: 'save', label: 'Save', decides: true, run: () => this.save() },
+      ],
+    };
+  }
+
+  private save(): void {
+    const { tui, actions, from, provider, keyName } = this;
+    const changes = this.changes();
+    if (Object.keys(changes).length === 0) {
+      this.say(failedNotice('Change something first.'));
+      return;
+    }
+    if (this.isSaving) return;
+    this.isSaving = true;
+    this.say('Saving…');
+    this.attempt(async () => {
+      try {
+        await storeKeys(this.call, changes);
+      } finally {
+        this.isSaving = false;
+      }
+      this.leave();
+      if (tui.hostGen === this.hostGen) await loadModelsOf(tui, actions, from, provider, savedAccess(provider.displayName, keyName, changes));
+    });
+  }
+}
+
+/** False when a key is all it needs. */
+export function openProviderForm(tui: TuiSessionState, actions: Actions, from: ProvidersScreen, provider: ProviderModalEntry): boolean {
+  if (!provider.settings || !provider.apiKeyEnv) return false;
+  new ProviderForm(tui, actions, from, provider, provider.apiKeyEnv).show();
+  return true;
+}

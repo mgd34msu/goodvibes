@@ -54,6 +54,7 @@ export * from './key-hold.ts';
 export * from './lent-devices.ts';
 export * from './plugin-log.ts';
 export * from './programs.ts';
+export * from './provider-settings.ts';
 export * from './schedules.ts';
 export * from './server-address.ts';
 export * from './triggers.ts';

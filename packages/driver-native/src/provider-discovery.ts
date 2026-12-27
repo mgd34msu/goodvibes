@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readableErrorBody, refusal } from '@goodvibes/contracts';
+import { readableErrorBody, refusal, type ProviderSetting } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   assertSafeServiceBaseUrl,
@@ -13,29 +13,35 @@ import {
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import {
+  BEDROCK_REGION,
   BUILTIN_PROVIDER_MAP,
   BUILTIN_PROVIDERS,
   SUBSCRIPTION_PROVIDERS,
+  VERTEX_PROJECT,
+  VERTEX_REGION,
   type BuiltinProviderSpec,
   type ProviderWithStatus,
 } from './provider-catalog.ts';
 import {
   assertValidCloudRegion,
+  assertVertexProject,
   extractChatGptAccountId,
   GitHubCopilotSessionManager,
   type GoogleVertexAuthManager,
   listBedrockModels,
   listVertexAnthropicModels,
   type OpenAiCodexAuthManager,
+  projectOfGoogleSignIn,
   resolveBedrockRuntimeBaseUrl,
   resolveVertexBaseUrl,
-  resolveVertexProjectId,
   resolveWellKnownAdcPath,
 } from './cloud-auth.ts';
 import { ConnectionListError, readConnectionModels } from './connection-check.ts';
 import { loadCustomProviders } from './connection-file.ts';
 import { aboutEntry, type ListedAbout } from './model-inputs.ts';
 import { sentElsewhere } from './provider-error.ts';
+import { readSettings, readSettingsAsync, settingOf } from './provider-settings.ts';
+import { ProviderHttpError } from './retry.ts';
 import {
   asRecord,
   canReach,
@@ -212,9 +218,10 @@ export async function discoverProviderModelsLive(
     const apiKey =
       (await lookupCredentialAsync(spec.apiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver))
       ?? (await lookupCredentialAsync(spec.altApiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver));
+    const settings = await readSettingsAsync(spec, env, ctx);
     // Its keys and list are those of the AWS account, not of the address that the models are used at.
     if (spec.id === 'amazon-bedrock') {
-      const region = env['AWS_REGION']?.trim() || env['AWS_DEFAULT_REGION']?.trim() || 'us-east-1';
+      const region = settingOf(settings, BEDROCK_REGION) ?? '';
       const bearerToken = await lookupCredentialAsync('AWS_BEARER_TOKEN_BEDROCK', env, ctx.secretResolverAsync, ctx.secretResolver);
       const accessKeyId = await lookupCredentialAsync('AWS_ACCESS_KEY_ID', env, ctx.secretResolverAsync, ctx.secretResolver);
       const secretAccessKey = await lookupCredentialAsync('AWS_SECRET_ACCESS_KEY', env, ctx.secretResolverAsync, ctx.secretResolver);
@@ -234,23 +241,31 @@ export async function discoverProviderModelsLive(
     // (`BEDROCK_MANTLE_BASE_URL` / `AWS_BEDROCK_MANTLE_BASE_URL` or regional Mantle URL) and MUST NOT
     // send `BEDROCK_MANTLE_API_KEY` to the public AWS Bedrock control plane.
     if (spec.id === 'amazon-bedrock-mantle') {
-      const region = env['AWS_REGION']?.trim() || env['AWS_DEFAULT_REGION']?.trim() || 'us-east-1';
+      const region = settingOf(settings, BEDROCK_REGION) ?? '';
       const override = env['BEDROCK_MANTLE_BASE_URL']?.trim() || env['AWS_BEDROCK_MANTLE_BASE_URL']?.trim();
       if (!apiKey && !override) throw new Error(NO_KEY);
       return listModelsAt(ctx, spec, resolveBedrockRuntimeBaseUrl(region, true, override), apiKey);
     }
     // Anthropic on Google Vertex live publisher model discovery via ADC/OAuth
     if (spec.id === 'anthropic-vertex') {
-      const region = env['GOOGLE_CLOUD_LOCATION']?.trim() || env['CLOUD_ML_REGION']?.trim() || 'global';
-      const token = await ctx.vertexAuth.getAccessToken(apiKey);
-      return someOf(await listVertexAnthropicModels({
-        region,
-        accessToken: token.accessToken,
-        ...(token.quotaProjectId ? { quotaProjectId: token.quotaProjectId } : {}),
+      const { accessToken, projectId, quotaProjectId } = await ctx.vertexAuth.getAccessToken(apiKey, undefined, settingOf(settings, VERTEX_PROJECT));
+      // The list comes without a project too, but no reply does.
+      const project = assertVertexProject(projectId);
+      const listFor = (payer: string | undefined): Promise<string[]> => listVertexAnthropicModels({
+        region: settingOf(settings, VERTEX_REGION) ?? '',
+        accessToken,
+        quotaProjectId: payer,
         baseUrlOverride: env['ANTHROPIC_VERTEX_BASE_URL'],
         fetchImpl: ctx.fetchImpl,
         dnsLookupFn: ctx.dnsLookupFn,
-      }));
+      });
+      try {
+        return someOf(await listFor(quotaProjectId));
+      } catch (error) {
+        // A token that was typed doesn't tell whose it is. That of a person needs a project that pays for the list.
+        if (quotaProjectId || !(error instanceof ProviderHttpError) || error.statusCode !== 403) throw error;
+        return someOf(await listFor(project));
+      }
     }
     return listModelsAt(ctx, spec, rawBaseUrl, apiKey);
   }
@@ -352,17 +367,19 @@ async function fetchSubscriptionModels(
   }, new URL(`${base}${path}`))));
 }
 
-/** Tells apart whose list a provider gave, by the sign-in or the key and the address, without keeping any of them. */
+/** Tells apart whose list a provider gave, by the sign-in or the key, the address and the region, without keeping any of them. */
 function accountOf(
   { id, baseUrlEnv }: BuiltinProviderSpec,
   key: string | undefined,
   env: Readonly<Record<string, string | undefined>>,
+  settings: readonly ProviderSetting[],
 ): { readonly account?: string } {
   if (!key) return {};
   // A ChatGPT token is renewed every few days; the account inside it stays the same.
   const who = (id === 'openai-codex' ? extractChatGptAccountId(key) : undefined) ?? key;
   const address = baseUrlEnv && Object.hasOwn(env, baseUrlEnv) ? env[baseUrlEnv]?.trim() : undefined;
-  return { account: createHash('sha256').update([id, who, ...(address ? [address] : [])].join('\n')).digest('hex').slice(0, 24) };
+  const chosen = settings.flatMap(({ key: name, value, from }) => (value === undefined || from === 'usual' ? [] : [`${name}=${value}`]));
+  return { account: createHash('sha256').update([id, who, ...(address ? [address] : []), ...chosen].join('\n')).digest('hex').slice(0, 24) };
 }
 
 /** Resolve a live endpoint for `model`, transparently exchanging cloud/OAuth tokens when needed. */
@@ -442,9 +459,12 @@ export async function resolveLiveProviderEndpoint(
 
     // Derive region-specific Amazon Bedrock runtime base URL when not overridden via custom resolveEndpoint
     const isBedrock = provider === 'amazon-bedrock' || provider === 'amazon-bedrock-mantle';
+    const builtin = customResolved || !provider ? undefined : BUILTIN_PROVIDER_MAP.get(provider);
+    const settings = builtin ? await readSettingsAsync(builtin, env, ctx) : [];
+    const bedrockRegion = settingOf(settings, BEDROCK_REGION) ?? '';
     if (ep && !customResolved && isBedrock) {
       const isMantle = provider === 'amazon-bedrock-mantle';
-      const region = assertValidCloudRegion(env['AWS_REGION']?.trim() || env['AWS_DEFAULT_REGION']?.trim() || 'us-east-1', 'AWS region');
+      const region = assertValidCloudRegion(bedrockRegion);
       const override = isMantle
         ? (env['BEDROCK_MANTLE_BASE_URL']?.trim() || env['AWS_BEDROCK_MANTLE_BASE_URL']?.trim())
         : (env['BEDROCK_BASE_URL']?.trim() || env['AWS_BEDROCK_BASE_URL']?.trim());
@@ -494,7 +514,7 @@ export async function resolveLiveProviderEndpoint(
       const accessKeyId = bedrockAccessKeyId;
       const secretAccessKey = bedrockSecretAccessKey;
       const sessionToken = await lookupCredentialAsync('AWS_SESSION_TOKEN', env, ctx.secretResolverAsync, ctx.secretResolver);
-      const region = assertValidCloudRegion(env['AWS_REGION']?.trim() || env['AWS_DEFAULT_REGION']?.trim() || 'us-east-1', 'AWS region');
+      const region = assertValidCloudRegion(bedrockRegion);
       if (accessKeyId && secretAccessKey) {
         return {
           ep: {
@@ -515,10 +535,7 @@ export async function resolveLiveProviderEndpoint(
 
     // Anthropic on Google Vertex: resolve OAuth access token from ADC (authorized_user / service_account)
     if (ep && !customResolved && provider === 'anthropic-vertex') {
-      const region = assertValidCloudRegion(
-        ep.vertexRegion ?? (env['GOOGLE_CLOUD_LOCATION']?.trim() || env['CLOUD_ML_REGION']?.trim() || 'global'),
-        'Vertex region',
-      );
+      const region = assertValidCloudRegion(ep.vertexRegion ?? settingOf(settings, VERTEX_REGION) ?? '');
       const rawVertexBase = resolveVertexBaseUrl(region, env['ANTHROPIC_VERTEX_BASE_URL']);
       const hasAdcConfig = Boolean(env['GOOGLE_APPLICATION_CREDENTIALS']?.trim())
         || existsSync(resolveWellKnownAdcPath(env));
@@ -532,8 +549,8 @@ export async function resolveLiveProviderEndpoint(
         { ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}), signal },
       );
       const vertexBase = `${vertexDest.url.origin}${vertexDest.url.pathname.replace(/\/$/, '')}`;
-      const token = await ctx.vertexAuth.getAccessToken(ep.apiKey, signal);
-      const projectId = ep.vertexProjectId ?? token.projectId ?? resolveVertexProjectId(env);
+      const token = await ctx.vertexAuth.getAccessToken(ep.apiKey, signal, ep.vertexProjectId ?? settingOf(settings, VERTEX_PROJECT));
+      const { projectId } = token;
       const quotaProjectId = ep.vertexQuotaProjectId ?? token.quotaProjectId;
       return {
         ep: {
@@ -607,6 +624,28 @@ export async function resolveLiveProviderEndpoint(
     return ep ? { ep, fromCustomResolver } : undefined;
   }
 
+/** `hasAccess`: with `key`, or with the sign-in of this computer, which can name the project itself. */
+function withStatus(
+  { needsToo, ...spec }: BuiltinProviderSpec,
+  key: string | undefined,
+  hasAccess: boolean,
+  env: Readonly<Record<string, string | undefined>>,
+  read: readonly ProviderSetting[],
+): ProviderWithStatus {
+  const signedInTo = spec.id === 'anthropic-vertex' && hasAccess && !key && settingOf(read, VERTEX_PROJECT) === undefined
+    ? projectOfGoogleSignIn(env)
+    : undefined;
+  const settings = signedInTo === undefined
+    ? read
+    : read.map((setting): ProviderSetting => (setting.key === VERTEX_PROJECT ? { ...setting, value: signedInTo, from: 'sign-in' } : setting));
+  return {
+    ...spec,
+    configured: hasAccess && settings.every(({ value }) => value !== undefined),
+    ...(needsToo ? { settings, access: key ? 'key' : hasAccess ? 'sign-in' : undefined } : {}),
+    ...accountOf(spec, key, env, settings),
+  };
+}
+
 /** Return all built-in + custom providers with live configured status (secret store + env + cloud ADC/SigV4). */
 export function listProvidersWithStatus(
   ctx: Pick<ProviderDiscoveryContext, 'env' | 'secretResolver' | 'customProvidersPath'>,
@@ -629,7 +668,7 @@ export function listProvidersWithStatus(
         || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && hasAwsSigV4)
         || (p.id === 'anthropic-vertex' && hasGoogleAdc),
       );
-      return { ...p, configured: hasKey, ...accountOf(p, key, env) };
+      return withStatus(p, key, hasKey, env, readSettings(p, env, ctx.secretResolver));
     };
     return [
       ...BUILTIN_PROVIDERS.map(formatProvider),
@@ -673,7 +712,7 @@ export async function listProvidersWithStatusAsync(
       || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && hasAwsSigV4)
       || (p.id === 'anthropic-vertex' && hasGoogleAdc),
     );
-    return { ...p, configured: hasKey, ...accountOf(p, altKey, env) };
+    return withStatus(p, altKey, hasKey, env, await readSettingsAsync(p, env, ctx));
   };
   return Promise.all([
     ...BUILTIN_PROVIDERS.map(formatProvider),

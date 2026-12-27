@@ -692,7 +692,7 @@ export function buildModelWorkspaceModal(input: {
         {
           text: prov.isSyntheticPool
             ? `${prov.available ? '●' : '○'} ${prov.configuredCount} of ${modelsText(prov.modelCount)} ready. A model needs two providers with a key or a sign-in.`
-            : prov.available ? '● Ready' : '○ No key and no sign-in yet',
+            : prov.available ? '● Ready' : '○ Not set up yet',
           style: { fg: prov.available ? tokens.success : tokens.warning },
         },
         ...(prov.isSyntheticPool ? [] : [{ text: `${modelsText(prov.modelCount)}${prov.tiers.length > 0 ? ` (${prov.tiers.join(', ')})` : ''}`, style: { fg: tokens.textMuted } }]),
@@ -744,7 +744,7 @@ export function buildModelWorkspaceModal(input: {
         {
           text: fm.synthetic
             ? `${fm.available ? '●' : '○'} ${fm.synthetic.configuredBackendCount} of ${providersText(fm.synthetic.backendCount)} ready`
-            : fm.available ? '● Ready' : '○ No key and no sign-in yet',
+            : fm.available ? '● Ready' : '○ Not set up yet',
           style: { fg: fm.available ? tokens.success : tokens.warning },
         },
         ...(fm.contextWindow

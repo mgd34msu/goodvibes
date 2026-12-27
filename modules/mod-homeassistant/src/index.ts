@@ -4,8 +4,10 @@ import { chatsOf, defineModule, firstChars, foldedSearchTerms, foldSearchText, t
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
+  isAtHome,
   isCloudMetadataHost,
   isRestrictedHost,
+  openlyOnInternet,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   readFittingText,
@@ -313,7 +315,7 @@ const RESERVED_HA_CORE_EVENTS = new Set([
   'auth_token_revoked',
 ]);
 
-function validateHaBaseUrl(raw: string, options?: { readonly rejectPublicHttpHostname?: boolean | undefined }): string {
+function validateHaBaseUrl(raw: string): string {
   const typed = URL.canParse(raw.trim()) ? new URL(raw.trim()) : undefined;
   if (!typed || !/^https?:$/.test(typed.protocol) || typed.search || typed.hash) {
     throw new Error('That is no address of Home Assistant. Write it like http://homeassistant.local:8123.');
@@ -325,11 +327,7 @@ function validateHaBaseUrl(raw: string, options?: { readonly rejectPublicHttpHos
     const host = parsed.hostname;
     const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
     const isPublicHost = !isRestrictedHost(host) || isCloudMetadataHost(host);
-    if ((isIpLiteral || options?.rejectPublicHttpHostname) && isPublicHost) {
-      throw new Error(
-        httpsNeeded(host),
-      );
-    }
+    if (isIpLiteral && isPublicHost) throw new Error(httpsNeeded(host));
   }
   return safe;
 }
@@ -585,9 +583,15 @@ export class HomeAssistantClient {
     }
   }
 
+  /** Says before an address is saved that it leads to the internet without encryption, when its name can be looked up now. */
+  async checkAddress(baseUrl: string): Promise<void> {
+    const host = await openlyOnInternet(validateHaBaseUrl(baseUrl), 'Home Assistant URL', this.dnsLookupFn);
+    if (host !== undefined) throw new Error(httpsNeeded(host));
+  }
+
   configure(baseUrl: string, token: string): void {
     this.assertNotDisposed();
-    const validUrl = validateHaBaseUrl(baseUrl, { rejectPublicHttpHostname: true });
+    const validUrl = validateHaBaseUrl(baseUrl);
     const validToken = validateHaToken(token);
     // Never accept secret reference URIs (secret://, goodvibes://, op://, env:, file:, etc.)
     // in ha.configure, which pairs a caller-supplied URL with a caller-supplied token.
@@ -712,16 +716,7 @@ export class HomeAssistantClient {
     this.assertRequestActive(signal, gen);
     const dest = await this.resolveDestination(baseUrl, signal);
     this.assertRequestActive(signal, gen);
-    if (dest.url.protocol === 'http:') {
-      const isPrivateTarget = dest.addresses.length > 0
-        ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
-        : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
-      if (!isPrivateTarget) {
-        throw new Error(
-          httpsNeeded(dest.url.hostname),
-        );
-      }
-    }
+    if (dest.url.protocol === 'http:' && !isAtHome(dest)) throw new Error(httpsNeeded(dest.url.hostname));
     const safeBaseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
     const targetUrl = new URL(`${safeBaseUrl}${path}`);
     if (this.fetchImpl === fetch && dest.addresses.length > 0) {
@@ -1078,6 +1073,7 @@ export function createHomeAssistantModule(
         }),
         handler: async (p) => {
           chats.ofCall(p.sessionId);
+          await activeClient().checkAddress(p.baseUrl);
           activeClient().configure(p.baseUrl, p.token);
           return { ok: true };
         },

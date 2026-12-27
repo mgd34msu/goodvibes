@@ -4,6 +4,7 @@ import {
   cantBeRead,
   defineModule,
   joinSpoken,
+  notEncrypted,
   notEntered,
   speechLanguage,
   speechRequests,
@@ -16,12 +17,11 @@ import { diagnoseRecorderFailure } from '@goodvibes/contracts/recorder-failure';
 import { spokenLanguage } from '@goodvibes/contracts/text-language';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
-  assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
+  isAtHome,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStrict,
   requestUntilSilent,
-  resolveSafePublicDestination,
   resolveSafeServiceDestination,
   type DnsLookupFn,
   type ResolvedDestination,
@@ -144,17 +144,11 @@ async function resolveProviderDestination(
   return { url: new URL(assertSafeServiceBaseUrl(raw, label, opts)), addresses: [] };
 }
 
-async function resolvePublicHttpsProviderDestination(
-  raw: string,
-  fetchImpl: VoiceFetchLike,
-  dnsLookupFn?: DnsLookupFn,
-  signal?: AbortSignal,
-): Promise<ResolvedDestination> {
-  const parsed = assertSafePublicHttpsUrl(raw.trim());
-  if (fetchImpl === fetch || dnsLookupFn) {
-    return resolveSafePublicDestination(parsed.toString(), dnsLookupFn, { requireHttps: true, signal });
-  }
-  return { url: parsed, addresses: [] };
+/** OpenAI itself or a server like it, which can be one at home. A key goes out unencrypted only there. */
+async function resolveOpenAiDestination(raw: string, fetchImpl: VoiceFetchLike, dnsLookupFn?: DnsLookupFn, signal?: AbortSignal): Promise<ResolvedDestination> {
+  const dest = await resolveProviderDestination(raw, 'OPENAI_BASE_URL', fetchImpl, dnsLookupFn, signal);
+  if (dest.url.protocol === 'http:' && !isAtHome(dest)) throw new Error(notEncrypted('OPENAI_API_KEY', dest.url.hostname));
+  return dest;
 }
 
 export type VoiceTtsProvider = SpeechService | 'local-piper';
@@ -686,7 +680,7 @@ export class VoiceService {
     const { apiKey, baseUrl } = await this.resolveOpenAiConfigAsync();
     this.assertNotDisposed();
     if (opSignal.aborted) throw new Error('Voice synthesis aborted');
-    const openaiDest = await resolvePublicHttpsProviderDestination(baseUrl, this.fetchImpl, this.dnsLookupFn, opSignal);
+    const openaiDest = await resolveOpenAiDestination(baseUrl, this.fetchImpl, this.dnsLookupFn, opSignal);
     this.assertNotDisposed();
     if (opSignal.aborted) throw new Error('Voice synthesis aborted');
     try {
@@ -893,7 +887,7 @@ export class VoiceService {
     if (provider === 'openai') {
       const { apiKey, baseUrl } = await this.resolveOpenAiConfigAsync();
       this.assertNotDisposed();
-      const openaiDest = await resolvePublicHttpsProviderDestination(baseUrl, this.fetchImpl, this.dnsLookupFn, signal);
+      const openaiDest = await resolveOpenAiDestination(baseUrl, this.fetchImpl, this.dnsLookupFn, signal);
       this.assertNotDisposed();
       const form = new FormData();
       // OpenAI switches the older models off on February 26, 2027. Other servers may only know those.

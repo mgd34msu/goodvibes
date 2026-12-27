@@ -7,8 +7,7 @@ import { runSchemaMigrations } from '@goodvibes/kernel';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
-  assertSafePublicHttpUrl, assertSafePublicHttpsUrl, assertSafeServiceBaseUrl, isCloudMetadataHost, isRestrictedHost,
-  MAX_LIST_PAGE_BYTES, pinnedHttpRequestAnyAddress, readBoundedJsonStrict, requestUntilSilent, resolveSafePublicDestination, resolveSafeServiceDestination, type DnsLookupFn, type ResolvedDestination,
+  assertSafeServiceBaseUrl, isAtHome, isCloudMetadataHost, MAX_LIST_PAGE_BYTES, pinnedHttpRequestAnyAddress, readBoundedJsonStrict, requestUntilSilent, resolveSafePublicDestination, resolveSafeServiceDestination, type DnsLookupFn, type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import { registerChannelsAbiHandlers } from './abi-routes.ts';
 export { MOD_CHANNELS_OWNED_TABLES } from './abi-routes.ts';
@@ -21,6 +20,7 @@ import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeass
 import { AccountCodeUsedError, AccountNotAddedError, DuplicateMessageError, accountCodeIn, accountId, isDroppedInbound, isKnownAccount, needsKnownAccount, newAccountCode } from './own-accounts.ts';
 import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-marks.ts';
 import { inOrder, isSameText, saidInDiscord, saidInSlack, saidOnNtfy, type SaidInChat } from './last-messages.ts';
+import { ownAddress, ownDestination } from './own-address.ts';
 import { placeOf, type AnsweringMachine, type ArrivedMessage, type MessageSharing, type MessageTaker, type SaidAround } from './sharing.ts';
 import { numberRowOf, saidOnTelegram, telegramMessageId, TelegramNumbers, type AskTelegram, type HeardUpTo } from './telegram-said.ts';
 import { TelegramDelivery, TelegramSends } from './telegram-sends.ts';
@@ -537,8 +537,8 @@ function validateChannelTarget(kind: ChannelKind, raw: string): string {
     if (parsed.username || parsed.password) {
       throw new Error('This address has a name or password in it. Leave them out.');
     }
-    if (isRestrictedHost(parsed.hostname)) {
-      throw new Error(`GoodVibes does not send to ${parsed.hostname}: it is on this computer or in its own network.`);
+    if (isCloudMetadataHost(parsed.hostname)) {
+      throw new Error(`GoodVibes does not send to ${parsed.hostname}: a cloud server gives out its own keys there.`);
     }
     const [link, sentence] = LINKS_TO_CHATS[kind] ?? [];
     if (link?.test(parsed.toString())) throw new Error(sentence);
@@ -1303,7 +1303,7 @@ export class ChannelManager implements MessageTaker {
 
   private askingTelegram(token: string): AskTelegram {
     return {
-      call: (method, url, init = {}) => this.requestPublic(method, url, init, true, 'Telegram'),
+      call: (method, url, init = {}) => this.request(method, url, init, true, 'Telegram'),
       url: `https://api.telegram.org/bot${assertValidTelegramToken(token)}`,
       signal: this.end.signal,
     };
@@ -3028,8 +3028,11 @@ export class ChannelManager implements MessageTaker {
   /** The token for a topic. Where a server is entered with it, the topics of other servers are open to everyone and get none. */
   private async ntfyTokenFor(topicUrl: string): Promise<string | undefined> {
     const topic = new URL(topicUrl);
-    const token = topic.protocol === 'https:' ? await this.lookupSecretAsync('NTFY_ACCESS_TOKEN') : undefined;
+    const token = await this.lookupSecretAsync('NTFY_ACCESS_TOKEN');
     const server = token && await this.lookupSecretAsync('NTFY_SERVER_URL');
+    if (!token) return undefined;
+    // Unencrypted it goes only to a server at home.
+    if (topic.protocol === 'http:' && !isAtHome(await this.ownDestination(topicUrl, 'the ntfy topic', false, this.end.signal))) return undefined;
     if (!server) return token;
     // GoodVibes up to 4.4 also saved a name alone, such as ntfy.example.com.
     const address = /^[a-z][a-z0-9+.-]*:\/\//i.test(server) ? server : `https://${server}`;
@@ -3167,11 +3170,16 @@ export class ChannelManager implements MessageTaker {
     return askedIn !== undefined && ids.includes(askedIn) ? [askedIn] : ids;
   }
 
-  /** A token goes out over https only. */
-  private readonly callService: ServiceCall = (method, url, init = {}) => this.requestPublic(method, url, init, init.headers?.['authorization'] !== undefined);
+  /** A token goes out unencrypted only to a server at home. */
+  private readonly callService: ServiceCall = (method, url, init = {}) => this.request(method, url, init, init.headers?.['authorization'] !== undefined);
 
-  private async requestPublic(method: string, rawUrl: string, init: NonNullable<Parameters<ServiceCall>[2]>, requireHttps: boolean, service = 'The service'): Promise<Response> {
-    const resp = await this.answerOf(method, rawUrl, init, requireHttps, service);
+  private ownDestination(address: string, what: string, isSecret: boolean, signal: AbortSignal | undefined): Promise<ResolvedDestination> {
+    const { fetchImpl = fetch, dnsLookupFn } = this.options ?? {};
+    return ownDestination(address, what, { isSecret, isLookedUp: fetchImpl === fetch || dnsLookupFn !== undefined, dnsLookupFn, signal });
+  }
+
+  private async request(method: string, rawUrl: string, init: NonNullable<Parameters<ServiceCall>[2]>, isSecret: boolean, service = 'The service'): Promise<Response> {
+    const resp = await this.answerOf(method, rawUrl, init, isSecret, service);
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(movedText(service, resp.status));
@@ -3180,12 +3188,9 @@ export class ChannelManager implements MessageTaker {
   }
 
   /** One that leads on to another address comes as it is, and is not followed. */
-  private async answerOf(method: string, rawUrl: string, { headers = {}, body, signal: stopped }: NonNullable<Parameters<ServiceCall>[2]>, requireHttps: boolean, service: string): Promise<Response> {
+  private async answerOf(method: string, rawUrl: string, { headers = {}, body, signal: stopped }: NonNullable<Parameters<ServiceCall>[2]>, isSecret: boolean, service: string): Promise<Response> {
     const fetchImpl = this.options?.fetchImpl ?? fetch;
-    const parsedUrl = requireHttps ? assertSafePublicHttpsUrl(rawUrl) : assertSafePublicHttpUrl(rawUrl);
-    const dest = fetchImpl === fetch || this.options?.dnsLookupFn
-      ? await lookedUp(resolveSafePublicDestination(parsedUrl.toString(), this.options?.dnsLookupFn, { requireHttps, signal: stopped }), stopped)
-      : { url: parsedUrl, addresses: [] as readonly string[] };
+    const dest = await this.ownDestination(rawUrl, service, isSecret, stopped);
     const init = { method, headers: { ...headers }, ...(body !== undefined ? { body } : {}) };
     return requestUntilSilent(service, (signal) => (fetchImpl === fetch && dest.addresses.length > 0
       ? pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { ...init, signal })
@@ -3344,8 +3349,8 @@ export class ChannelManager implements MessageTaker {
     const isUrl = /^https?:\/\//i.test(profile.target);
     const service = serviceName(profile.kind);
 
-    const post = (rawUrl: string, headers: Readonly<Record<string, string>>, body: string, stop: AbortSignal | undefined, requireHttps = true): Promise<Response> =>
-      this.requestPublic('POST', rawUrl, { headers, body, ...(stop ? { signal: stop } : {}) }, requireHttps, service);
+    const post = (rawUrl: string, headers: Readonly<Record<string, string>>, body: string, stop: AbortSignal | undefined, isSecret = true): Promise<Response> =>
+      this.request('POST', rawUrl, { headers, body, ...(stop ? { signal: stop } : {}) }, isSecret, service);
 
     const sentOf = async (resp: Response, meaning?: Parameters<typeof refusalOf>[2]): Promise<Sent> => {
       if (!resp.ok) return { refusal: await refusalOf(service, resp, meaning) };
@@ -3537,15 +3542,8 @@ export class ChannelManager implements MessageTaker {
           const haDest = fetchImpl === fetch || this.options?.dnsLookupFn
             ? await lookedUp(resolveSafeServiceDestination(haBase, 'HOME_ASSISTANT_URL', { dnsLookupFn: this.options?.dnsLookupFn, signal: stop }), stop)
             : { url: new URL(haBase), addresses: [] };
-          if (haDest.url.protocol === 'http:') {
-            const isPrivateTarget = haDest.addresses.length > 0
-              ? haDest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
-              : isRestrictedHost(haDest.url.hostname) && !isCloudMetadataHost(haDest.url.hostname);
-            if (!isPrivateTarget) {
-              throw new Error(
-                `${haDest.url.hostname} is on the internet, so the address of Home Assistant has to begin with https://.`,
-              );
-            }
+          if (haDest.url.protocol === 'http:' && !isAtHome(haDest)) {
+            throw new Error(`${haDest.url.hostname} is on the internet, so the address of Home Assistant has to begin with https://.`);
           }
           return haDest;
         };
@@ -3587,11 +3585,8 @@ export class ChannelManager implements MessageTaker {
           post,
         });
       } else {
-        // Webhook / URL delivery with full SSRF + DNS rebinding guard (always validated synchronously even with injected fetchImpl)
-        const requireHttps = requiresHttpsUrlTarget(profile.kind);
-        const parsed = requireHttps
-          ? assertSafePublicHttpsUrl(profile.target)
-          : assertSafePublicHttpUrl(profile.target);
+        const isSecret = requiresHttpsUrlTarget(profile.kind);
+        const parsed = ownAddress(profile.target, service, isSecret);
         // A webhook of Slack can also be entered as one of any other service
         const isSlack = profile.kind === 'slack' || /^hooks\.slack(?:-gov)?\.com$/.test(parsed.hostname);
         const payload = (message: string): object =>
@@ -3605,7 +3600,7 @@ export class ChannelManager implements MessageTaker {
           limit: profile.kind === 'discord' ? DISCORD_CHARS : profile.kind === 'telegram' ? TELEGRAM_CHARS : isSlack ? SLACK_CHARS : undefined,
           ...(isSlack ? { sizeOf: sizeInSlack } : {}),
           send: async (message, _id, stop) =>
-            sentOf(await post(parsed.toString(), { 'content-type': 'application/json' }, JSON.stringify(payload(message)), stop, requireHttps)),
+            sentOf(await post(parsed.toString(), { 'content-type': 'application/json' }, JSON.stringify(payload(message)), stop, isSecret)),
         };
       }
     } catch (err) {

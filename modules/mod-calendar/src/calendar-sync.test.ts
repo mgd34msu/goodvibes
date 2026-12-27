@@ -1804,14 +1804,14 @@ END:VCALENDAR</c:calendar-data>
           label: 'Public Cleartext CalDAV',
           provider: 'caldav',
           emailOrUser: 'me@acme.test',
-          caldavUrl: 'http://caldav.example.com/dav/',
+          caldavUrl: 'http://93.184.216.34/dav/',
           credentials: { username: 'me', password: 'pw' },
         }),
       ).toThrow(/without encryption/i);
       expect(() =>
         store.accounts.addSubscription({
           label: 'Cleartext Secret Feed',
-          url: 'http://cal.example.com/private/secret-token/basic.ics',
+          url: 'http://93.184.216.34/private/secret-token/basic.ics',
         }),
       ).toThrow(/https/i);
 

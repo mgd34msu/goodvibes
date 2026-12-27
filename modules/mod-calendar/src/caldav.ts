@@ -4,6 +4,7 @@ import {
   assertSafeServiceBaseUrl,
   boundedPieces,
   freeMemory,
+  isAtHome,
   isCloudMetadataHost,
   isRestrictedHost,
   pinnedHttpRequestAnyAddress,
@@ -343,10 +344,7 @@ export class ArrivingAnswer {
   }
 }
 
-export function assertSafeCaldavBaseUrl(
-  rawUrl: string,
-  options?: { readonly rejectPublicHttpHostname?: boolean | undefined },
-): string {
+export function assertSafeCaldavBaseUrl(rawUrl: string): string {
   const typed = URL.canParse(rawUrl.trim()) ? new URL(rawUrl.trim()) : undefined;
   if (!typed || !/^https?:$/.test(typed.protocol) || typed.search || typed.hash) {
     throw new Error('That is no address of a CalDAV server. Write it like https://example.com/dav/.');
@@ -359,7 +357,7 @@ export function assertSafeCaldavBaseUrl(
     const host = parsed.hostname;
     const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
     const isPublicHost = !isRestrictedHost(host) || isCloudMetadataHost(host);
-    if ((isIpLiteral || options?.rejectPublicHttpHostname) && isPublicHost) throw new Error(notEncrypted('CALDAV_PASSWORD', host));
+    if (isIpLiteral && isPublicHost) throw new Error(notEncrypted('CALDAV_PASSWORD', host));
   }
   return normalized;
 }
@@ -377,12 +375,7 @@ export async function resolveCaldavDestination(
         signal,
       })
     : { url: new URL(normalized), addresses: [] };
-  if (dest.url.protocol === 'http:') {
-    const isPrivateTarget = dest.addresses.length > 0
-      ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
-      : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
-    if (!isPrivateTarget) throw new Error(notEncrypted('CALDAV_PASSWORD', dest.url.hostname));
-  }
+  if (dest.url.protocol === 'http:' && !isAtHome(dest)) throw new Error(notEncrypted('CALDAV_PASSWORD', dest.url.hostname));
   return dest;
 }
 

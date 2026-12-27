@@ -339,7 +339,7 @@ describe('mod-channels', () => {
     // P2-1 #3 & P3-1: ntfy start propagates HTTP 401 and blocks SSRF even with injected fetchImpl
     const ntfyFail = mgr.upsertProfile({ id: 'ch_ntfy_fail', kind: 'ntfy', label: 'Fail', target: 'https://ntfy.example.test/fail' });
     await expect(mgr.startNtfySubscriber(ntfyFail.id)).rejects.toThrow(/HTTP 401/i);
-    await expect(publishNtfy({ topicUrl: 'http://169.254.169.254/latest/meta-data', message: 'x', fetchImpl: fakeFetch })).rejects.toThrow(/private or metadata/i);
+    await expect(publishNtfy({ topicUrl: 'http://169.254.169.254/latest/meta-data', message: 'x', fetchImpl: fakeFetch })).rejects.toThrow(/cloud metadata/i);
 
     // P2-3 & P3: ingestWhatsAppWebhook handles malformed JSON cleanly & ingests valid signed webhook end-to-end
     const waProf = mgr.upsertProfile({ id: 'ch_wa', kind: 'whatsapp', label: 'WA', target: '100:15551234567' });
@@ -578,15 +578,17 @@ describe('mod-channels', () => {
       expect(discordWsOpened).toBe(0);
 
       // 4. P3-2: NtfySubscriber stop() during awaiting openStream() cancels stream body and never delivers messages
-      let resolveNtfyFetch!: (r: Response) => void;
+      const ntfyAnswer = Promise.withResolvers<Response>();
+      const ntfyAsked = Promise.withResolvers<void>();
       let streamCancelled = false;
       const deliveredNtfy: string[] = [];
       const ntfySub = new NtfySubscriber({
         topicUrl: 'https://ntfy.example.test/r3-race',
-        fetchImpl: (() => new Promise<Response>((r) => { resolveNtfyFetch = r; })) as unknown as typeof fetch,
+        fetchImpl: (() => { ntfyAsked.resolve(); return ntfyAnswer.promise; }) as unknown as typeof fetch,
         onMessage: (ev) => { deliveredNtfy.push(ev.message); },
       });
       const ntfyStart = ntfySub.start();
+      await ntfyAsked.promise;
       ntfySub.stop();
       const bodyStream = new ReadableStream<Uint8Array>({
         start(ctrl) {
@@ -596,7 +598,7 @@ describe('mod-channels', () => {
           streamCancelled = true;
         },
       });
-      resolveNtfyFetch(new Response(bodyStream, { status: 200 }));
+      ntfyAnswer.resolve(new Response(bodyStream, { status: 200 }));
       await ntfyStart;
       expect(streamCancelled).toBe(true);
       expect(deliveredNtfy).toEqual([]);
@@ -610,7 +612,8 @@ describe('mod-channels', () => {
     try {
       let resolveSlackFetch!: (r: Response) => void;
       let resolveDiscordFetch!: (r: Response) => void;
-      let resolveNtfyFetch!: (r: Response) => void;
+      const ntfyAnswer = Promise.withResolvers<Response>();
+      const ntfyAsked = Promise.withResolvers<void>();
       let slackWsCreated = 0;
       let discordWsCreated = 0;
       let slackWsClosed = 0;
@@ -640,7 +643,8 @@ describe('mod-channels', () => {
             return new Promise<Response>((r) => { resolveDiscordFetch = r; });
           }
           if (u.includes('ntfy.example.test')) {
-            return new Promise<Response>((r) => { resolveNtfyFetch = r; });
+            ntfyAsked.resolve();
+            return ntfyAnswer.promise;
           }
           return Promise.resolve(new Response('not found', { status: 404 }));
         }) as unknown as typeof fetch,
@@ -662,6 +666,7 @@ describe('mod-channels', () => {
       const pSlack = mgr.startSlackSocketMode(slackCh.id);
       const pDiscord = mgr.startDiscordGateway(discordCh.id);
       const pNtfy = mgr.startNtfySubscriber(ntfyCh.id);
+      await ntfyAsked.promise;
 
       // Race 1: stopSlackSocketMode called BEFORE start resolves
       mgr.stopSlackSocketMode(slackCh.id);
@@ -671,7 +676,7 @@ describe('mod-channels', () => {
       // Now resolve all 3 deferred network responses
       resolveSlackFetch(Response.json({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=r4' }));
       resolveDiscordFetch(Response.json({ url: 'wss://gateway.discord.gg' }));
-      resolveNtfyFetch(new Response(
+      ntfyAnswer.resolve(new Response(
         new ReadableStream<Uint8Array>({
           start() {},
           cancel() { ntfyStreamCancelled = true; },
@@ -2007,7 +2012,7 @@ describe('mod-channels', () => {
       });
 
       // Before HA base URL is configured and with no HOME_ASSISTANT_URL env/secret, send fails clearly
-      await expect(mgr.send('ch_ha_r31', 'Ping before configure')).rejects.toThrow(/no address with it/);
+      await expect(mgr.send('ch_ha_r31', 'Ping before configure')).rejects.toThrow(/not set up yet/);
 
       // Simulate ha.configure providing a persisted base_url via resolveHomeAssistantBaseUrl
       configuredHaBaseUrl = 'https://ha.example.test:8123';
@@ -2261,16 +2266,17 @@ describe('mod-channels', () => {
       ]);
       mgr1.dispose();
 
-      // Case 2: Vault has HOME_ASSISTANT_TOKEN with NO persisted HA base URL and NO vault URL,
-      // while stale process.env.HOME_ASSISTANT_URL is set -> MUST fail closed without sending vault token to env URL!
+      // Case 2: the token is saved, and the address is only set where GoodVibes was started
       requests.length = 0;
       const mgr2 = new ChannelManager(db2, new ExposureTracker(), undefined, {
         secretResolver: (key) => (key === 'HOME_ASSISTANT_TOKEN' ? 'vault-only-token' : undefined),
         fetchImpl: fakeFetch,
       });
       mgr2.upsertProfile({ id: 'ch_ha_r34_2', kind: 'homeassistant', label: 'HA Vault Only', target: 'persistent_notification' });
-      await expect(mgr2.send('ch_ha_r34_2', 'Must fail closed')).rejects.toThrow(/no address with it/);
-      expect(requests.length).toBe(0);
+      await mgr2.send('ch_ha_r34_2', 'Goes to the address there is');
+      expect(requests).toEqual([
+        { url: 'https://old-ha.example/api/services/persistent_notification/create', auth: 'Bearer vault-only-token' },
+      ]);
       mgr2.dispose();
 
       // Case 3: No persisted config and no vault token -> env tier pair with HA_URL + *_ACCESS_TOKEN aliases works
@@ -2424,7 +2430,7 @@ describe('mod-channels', () => {
         db.query(
           'INSERT INTO mod_channel_profiles (id, kind, label, target, enabled, created_at) VALUES (?, ?, ?, ?, 1, ?)',
         ).run(item.id, item.kind, `Legacy ${item.kind}`, item.url, now);
-        await expect(mgr.send(item.id, 'Sensitive alert')).rejects.toThrow(/HTTPS is required/i);
+        await expect(mgr.send(item.id, 'Sensitive alert')).rejects.toThrow(/has to begin with https/);
       }
       expect(sentUrls.length).toBe(0);
 

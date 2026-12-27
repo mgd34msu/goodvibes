@@ -280,8 +280,9 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
     expect(() => parseIrcTarget('irc://irc.libera.chat:6667/%23ops')).toThrow();
     expect(() => parseIrcTarget('ircs://user:pass@irc.libera.chat:6697/%23ops')).toThrow();
     expect(() => parseIrcTarget('ircs://irc.libera.chat:6697/%23ops%0d%0aJOIN%20%23evil')).toThrow();
-    expect(() => parseIrcTarget('ircs://127.0.0.1:6697/%23ops')).toThrow();
     expect(() => parseIrcTarget('ircs://169.254.169.254:6697/%23ops')).toThrow();
+    // A server on this computer
+    expect(parseIrcTarget('ircs://127.0.0.1:6697/%23ops')).toMatchObject({ host: '127.0.0.1', port: 6697, channel: '#ops' });
     // As the form shows it, and with the names channels have
     expect(parseIrcTarget('ircs://irc.libera.chat:6697/#ops').channel).toBe('#ops');
     expect(parseIrcTarget('ircs://irc.libera.chat/##c++').channel).toBe('##c++');
@@ -762,7 +763,7 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
         harness.call('channels.extended.configure', { ircServerUrl: 'irc://irc.corp.example:6667' }),
       ).rejects.toThrow();
       await expect(
-        harness.call('channels.extended.configure', { ircServerUrl: 'ircs://127.0.0.1:6697' }),
+        harness.call('channels.extended.configure', { ircServerUrl: 'ircs://169.254.169.254:6697' }),
       ).rejects.toThrow();
 
       sentTo.length = 0;

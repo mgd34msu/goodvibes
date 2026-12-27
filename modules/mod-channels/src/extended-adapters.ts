@@ -4,20 +4,19 @@ import {
   assertAddresses, hasToLookLike, KEEPS_NO_KEYS, SignInNeededError, type ModuleContext, type SecretChanges,
 } from '@goodvibes/contracts';
 import {
-  assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
+  isAtHome,
   isCloudMetadataHost,
-  isRestrictedHost,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   requestUntilSilent,
-  resolveSafePublicDestination,
   resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { notAmong, sinceThere } from './arrived.ts';
 import { ircLines, sayOnIrc, type IrcSent, type IrcTransportFn } from './irc.ts';
 import type { Route, Sent } from './outgoing.ts';
+import { assertEncrypted, notUnencrypted, ownAddress } from './own-address.ts';
 import { lookedUp, movedText, noneSaved, refusalOf, serviceName } from './refusals.ts';
 
 export const EXTENDED_CHANNEL_KINDS = ['matrix', 'teams', 'mattermost', 'irc'] as const;
@@ -49,7 +48,7 @@ export interface ExtendedChannel {
   readonly fetchImpl: typeof fetch;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly ircTransport?: IrcTransportFn | undefined;
-  /** Sends JSON to a public address, over https only. */
+  /** Sends JSON to the address of the channel, on the internet over https only. */
   readonly post: (url: string, headers: Readonly<Record<string, string>>, body: string, stop: AbortSignal | undefined) => Promise<Response>;
 }
 
@@ -94,8 +93,7 @@ function assertNoIrcControlChars(value: string, label: string): string {
 }
 
 const withoutPassword = (what: string): string => `The address of ${what} has a name or password in it. Leave them out, and enter the password beside it.`;
-const notReachedFromHere = (host: string): string => `GoodVibes does not go to ${host || 'an address without a server'}: it is on this computer or in its own network.`;
-const notUnencrypted = (host: string): string => `${host} is on the internet, so its address has to begin with https://.`;
+const notReachedFromHere = (host: string): string => (host ? `GoodVibes does not go to ${host}: a cloud server gives out its own keys there.` : 'The name of the IRC server is missing.');
 
 export interface ParsedIrcTarget {
   readonly host: string;
@@ -129,7 +127,7 @@ export function parsePinnedIrcServerOrigin(rawUrl: string): ParsedPinnedIrcOrigi
     throw new Error('Write only the server here, such as ircs://irc.libera.chat, without a channel.');
   }
   const host = parsed.hostname.toLowerCase();
-  if (!host || isRestrictedHost(host) || isCloudMetadataHost(host)) {
+  if (!host || isCloudMetadataHost(host)) {
     throw new Error(notReachedFromHere(host));
   }
   const port = parsed.port ? Number(parsed.port) : 6697;
@@ -157,7 +155,7 @@ export function parseIrcTarget(rawTarget: string): ParsedIrcTarget {
     throw new Error(withoutPassword('the IRC channel'));
   }
   const host = parsed.hostname.toLowerCase();
-  if (!host || isRestrictedHost(host) || isCloudMetadataHost(host)) {
+  if (!host || isCloudMetadataHost(host)) {
     throw new Error(notReachedFromHere(host));
   }
   const port = parsed.port ? Number(parsed.port) : 6697;
@@ -194,14 +192,8 @@ export function parseMatrixTarget(rawTarget: string): { readonly homeserverUrl: 
   if (/[\r\n\0]/.test(rawBase) || /[\r\n\0]/.test(roomId)) {
     throw new Error('The Matrix channel has a line break in it.');
   }
-  const safeBase = assertSafeServiceBaseUrl(rawBase, 'Matrix homeserver');
-  const parsed = new URL(safeBase);
-  if (parsed.protocol === 'http:') {
-    const isIpLiteral = /^[\d.]+$/.test(parsed.hostname) || parsed.hostname.includes(':');
-    if (isIpLiteral && (!isRestrictedHost(parsed.hostname) || isCloudMetadataHost(parsed.hostname))) {
-      throw new Error(notUnencrypted(parsed.hostname));
-    }
-  }
+  const parsed = new URL(assertSafeServiceBaseUrl(rawBase, 'Matrix homeserver'));
+  assertEncrypted(parsed);
   if (!MATRIX_ROOM_ID_RE.test(roomId)) {
     throw new Error('The ID of a Matrix room begins with ! and stands in the settings of the room. It looks like !room:matrix.example.org, or in newer rooms like ! and 43 letters, digits and signs. All of it belongs here.');
   }
@@ -219,21 +211,14 @@ export function parseMattermostTarget(
   if (sepIdx !== -1) {
     const rawBase = trimmed.slice(0, sepIdx).trim();
     const channelId = trimmed.slice(sepIdx + 1).trim();
-    const safeBase = assertSafeServiceBaseUrl(rawBase, 'Mattermost server');
-    const parsed = new URL(safeBase);
-    if (parsed.protocol === 'http:') {
-      const isIpLiteral = /^[\d.]+$/.test(parsed.hostname) || parsed.hostname.includes(':');
-      if (isIpLiteral && (!isRestrictedHost(parsed.hostname) || isCloudMetadataHost(parsed.hostname))) {
-        throw new Error(notUnencrypted(parsed.hostname));
-      }
-    }
+    const parsed = new URL(assertSafeServiceBaseUrl(rawBase, 'Mattermost server'));
+    assertEncrypted(parsed);
     if (!MATTERMOST_CHANNEL_ID_RE.test(channelId)) {
       throw new Error('The ID of a Mattermost channel has 16 to 64 letters and digits. It stands in the information about the channel.');
     }
     return { mode: 'api', baseUrl: `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}`, channelId };
   }
-  const parsed = assertSafePublicHttpsUrl(trimmed);
-  return { mode: 'webhook', webhookUrl: parsed.toString() };
+  return { mode: 'webhook', webhookUrl: ownAddress(trimmed, 'the Mattermost webhook', true).toString() };
 }
 
 export function validateExtendedChannelTarget(
@@ -247,8 +232,7 @@ export function validateExtendedChannelTarget(
     return `${parsed.homeserverUrl}|${parsed.roomId}`;
   }
   if (kind === 'teams') {
-    const parsed = assertSafePublicHttpsUrl(trimmed);
-    return parsed.toString();
+    return ownAddress(trimmed, 'the Teams webhook', true).toString();
   }
   if (kind === 'mattermost') {
     const parsed = parseMattermostTarget(trimmed);
@@ -365,14 +349,7 @@ async function executePinnedServiceRequest(opts: {
         signal: opts.stop,
       }), opts.stop)
     : { url: new URL(assertSafeServiceBaseUrl(opts.baseUrl, opts.label)), addresses: [] as readonly string[] };
-  if (dest.url.protocol === 'http:') {
-    const isPrivateTarget = dest.addresses.length > 0
-      ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
-      : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
-    if (!isPrivateTarget) {
-      throw new Error(notUnencrypted(dest.url.hostname));
-    }
-  }
+  if (dest.url.protocol === 'http:' && !isAtHome(dest)) throw new Error(notUnencrypted(dest.url.hostname));
   const fullUrl = new URL(`${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}${opts.path}`);
   const init = { method: opts.method, headers: opts.headers, ...(opts.body === undefined ? {} : { body: opts.body }) };
   const resp = await requestUntilSilent(opts.service, (signal) => (opts.fetchImpl === fetch && dest.addresses.length > 0
@@ -428,7 +405,7 @@ export async function extendedRoute(ctx: ExtendedChannel): Promise<Route> {
   }
 
   if (ctx.kind === 'teams') {
-    const parsedUrl = assertSafePublicHttpsUrl(ctx.target);
+    const parsedUrl = ownAddress(ctx.target, 'the Teams webhook', true);
     const botToken = await ctx.lookupSecretAsync('TEAMS_BOT_TOKEN');
     ctx.addErrorSecret(botToken);
     // The address of an incoming webhook is all that one needs.
@@ -436,7 +413,7 @@ export async function extendedRoute(ctx: ExtendedChannel): Promise<Route> {
     if (botToken && !wantsToken) {
       const server = await firstEntered(ctx, TEAMS_SERVER);
       assertAddresses({ [TEAMS_SERVER[0]]: server });
-      wantsToken = server !== undefined && parsedUrl.origin === assertSafePublicHttpsUrl(server).origin;
+      wantsToken = server !== undefined && parsedUrl.origin === ownAddress(server, 'the Teams server', true).origin;
     }
     const headers: Record<string, string> = {
       'content-type': 'application/json',
@@ -510,7 +487,7 @@ export async function extendedRoute(ctx: ExtendedChannel): Promise<Route> {
     service,
     send: async (text, _id, stop, end) => {
       const resolved = !ctx.ircTransport || ctx.dnsLookupFn
-        ? await lookedUp(resolveSafePublicDestination(`https://${parsedIrc.host}:${parsedIrc.port}/`, ctx.dnsLookupFn, { requireHttps: true, signal: stop }), stop)
+        ? await lookedUp(resolveSafeServiceDestination(`https://${parsedIrc.host}:${parsedIrc.port}/`, 'the address of the IRC server', { dnsLookupFn: ctx.dnsLookupFn, signal: stop }), stop)
         : { addresses: [bareIrcHost] as readonly string[] };
       const lines = ircLines(text, parsedIrc.channel, parsedIrc.nick);
       if (lines.length === 0) throw new Error('There is nothing to say in this message');
@@ -558,14 +535,8 @@ function assertWebAddress(typed: string, addressKey: string): void {
 
 function validatePinnedServiceOrigin(rawUrl: string, label: string, addressKey: string): string {
   assertWebAddress(rawUrl, addressKey);
-  const safe = assertSafeServiceBaseUrl(rawUrl, label);
-  const parsed = new URL(safe);
-  if (parsed.protocol === 'http:') {
-    const isIpLiteral = /^[\d.]+$/.test(parsed.hostname) || parsed.hostname.includes(':');
-    if (isIpLiteral && (!isRestrictedHost(parsed.hostname) || isCloudMetadataHost(parsed.hostname))) {
-      throw new Error(notUnencrypted(parsed.hostname));
-    }
-  }
+  const parsed = new URL(assertSafeServiceBaseUrl(rawUrl, label));
+  assertEncrypted(parsed);
   return parsed.origin;
 }
 
@@ -585,7 +556,7 @@ export function configureExtendedChannelCredentials(
   take('TEAMS_BOT_TOKEN', 'token for Teams', input.teamsBotToken);
   take(TEAMS_SERVER[1], 'Teams server', input.teamsServiceUrl, (url) => {
     assertWebAddress(url, TEAMS_SERVER[0]);
-    return assertSafePublicHttpsUrl(url).origin;
+    return ownAddress(url, 'the Teams server', true).origin;
   });
   take('TEAMS_WEBHOOK_SECRET', 'secret for Teams', input.teamsWebhookSecret);
   take('MATTERMOST_TOKEN', 'token for Mattermost', input.mattermostToken);

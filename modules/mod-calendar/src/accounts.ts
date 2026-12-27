@@ -1,11 +1,14 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
 import { onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, type OutsideKey } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
+  assertSafeServiceBaseUrl,
   boundedPieces,
   isRestrictedHost,
+  openlyOnInternet,
   openSafePublic,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
@@ -180,11 +183,14 @@ function feedAddress(typed: string): string {
   const address = typed.trim().replace(/^webcals?:\/\//i, 'https://');
   if (!URL.canParse(address)) throw new Error('That is no address of a feed. Write it like https://example.com/team.ics.');
   const { protocol, username, password, hostname } = new URL(address);
-  if (protocol !== 'https:') throw new Error('A feed is read only over an encrypted connection. Use an address with https://.');
+  if (protocol !== 'https:' && protocol !== 'http:') throw new Error('The address of a feed has to begin with https://, or with http:// in your own network.');
   if (username || password) throw new Error("The address of a feed can't have a user name or password in it.");
-  if (isRestrictedHost(hostname)) throw new Error(`Only feeds on the internet can be followed, and ${hostname} is not there.`);
-  return assertSafePublicHttpsUrl(address).toString();
+  if (protocol === 'http:' && isIP(hostname.replace(/^\[|\]$/g, '')) !== 0 && !isRestrictedHost(hostname)) throw new Error(feedNotEncrypted(hostname));
+  return assertSafeServiceBaseUrl(address, 'the address of the feed', AS_ENTERED);
 }
+
+const AS_ENTERED = { allowQuery: true, preserveTrailingSlash: true } as const;
+const feedNotEncrypted = (host: string): string => `${host} is on the internet, so the address of the feed has to begin with https://.`;
 
 export function maskSubscriptionUrl(rawUrl: string): string {
   try {
@@ -395,7 +401,7 @@ export class CalendarAccountRegistry {
   }): CalendarAccountRecord {
     const trimmedCaldavUrl = given.caldavUrl?.trim();
     const validatedCaldavUrl = trimmedCaldavUrl
-      ? assertSafeCaldavBaseUrl(trimmedCaldavUrl, { rejectPublicHttpHostname: true })
+      ? assertSafeCaldavBaseUrl(trimmedCaldavUrl)
       : null;
     // Connecting a calendar again, with a new password for instance, makes no second account. What is left out stays.
     const connected = given.id?.trim() ? undefined : this.listAccounts().find((account) => account.provider === given.provider
@@ -1315,6 +1321,12 @@ export class CalendarAccountRegistry {
     return { deleted: !alreadyGone };
   }
 
+  /** Says before a feed is saved that its address leads to the internet without encryption, when its name can be looked up now. */
+  async checkFeedAddress(typed: string): Promise<void> {
+    const host = await openlyOnInternet(feedAddress(typed), 'the address of the feed', this.dnsLookupFn);
+    if (host !== undefined) throw new Error(feedNotEncrypted(host));
+  }
+
   /**
    * Subscribe to an external ICS feed (URL secret stored encrypted; only masked URL persisted in SQLite).
    */
@@ -1475,6 +1487,7 @@ export class CalendarAccountRegistry {
         fetchImpl: this.fetchImpl,
         dnsLookupFn: this.dnsLookupFn,
         requireHttps: true,
+        mayBeAtHome: true,
         isPacked: true,
         onAnswer: () => { isSentOn = true; },
       });

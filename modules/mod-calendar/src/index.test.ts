@@ -52,7 +52,7 @@ describe('mod-calendar', () => {
           label: 'Public HTTP CalDAV',
           provider: 'caldav',
           emailOrUser: 'alice@example.test',
-          caldavUrl: 'http://caldav.example.com/dav/',
+          caldavUrl: 'http://93.184.216.34/dav/',
           credentials: { username: 'alice', password: 'pw' },
         }),
       ).toThrow(/without encryption/i);
@@ -80,7 +80,7 @@ describe('mod-calendar', () => {
       expect(() =>
         store.accounts.addSubscription({
           label: 'Cleartext Feed',
-          url: 'http://feeds.example.com/private/secret-tok/basic.ics',
+          url: 'http://93.184.216.34/private/secret-tok/basic.ics',
         }),
       ).toThrow(/https/i);
       const validSub = store.accounts.addSubscription({
@@ -89,7 +89,7 @@ describe('mod-calendar', () => {
       });
       // Tampering stored secret to cleartext http:// must still be refused by fetchSubscriptionIcs
       secretStore.set(`calendar.subscription.${validSub.id}`, 'http://feeds.example.com/private/secret-tok/basic.ics');
-      await expect(store.accounts.fetchSubscriptionIcs(validSub.id)).rejects.toThrow(/https/i);
+      await expect(store.accounts.fetchSubscriptionIcs(validSub.id)).rejects.toThrow(/on the internet/i);
       expect(fetchCalls).toBe(0);
 
       // 4. Positive control: private LAN/loopback http:// CalDAV resolves cleanly

@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  chatsOf, defineModule, firstChars, hasToLookLike, HeldKeys, notEntered, onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead,
+  chatsOf, defineModule, firstChars, hasToLookLike, HeldKeys, notEncrypted, notEntered, onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead,
   placesFor, SignInNeededError, userTimeZone, whyNotRead, type GoodVibesModule, type KeyLookUp, type OutsideKey, type RpcMethodRegistration,
 } from '@goodvibes/contracts';
 import { ChangeNotice, runSchemaMigrations } from '@goodvibes/kernel';
@@ -11,6 +11,7 @@ import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy'
 import {
   assertSafeServiceBaseUrl,
   assertSafeServiceBaseUrlResolved,
+  openlyOnInternet,
   readBoundedTextStream,
   readFittingJson,
   type DnsLookupFn,
@@ -1081,9 +1082,13 @@ export class CalendarStore {
   async connectAccount(input: Parameters<CalendarAccountRegistry['registerAccount']>[0]): Promise<CalendarAccountRecord> {
     this.assertNotDisposed();
     const { provider, caldavUrl, credentials } = input;
+    if (provider === 'caldav' && caldavUrl?.trim()) {
+      const openHost = await openlyOnInternet(assertSafeCaldavBaseUrl(caldavUrl), 'CalDAV URL', this.options?.dnsLookupFn);
+      if (openHost !== undefined) throw new Error(notEncrypted('CALDAV_PASSWORD', openHost));
+    }
     if (provider === 'caldav' && caldavUrl?.trim() && credentials?.password) {
       const { username = '', password } = credentials;
-      await this.discoverCalDav({ url: assertSafeCaldavBaseUrl(caldavUrl, { rejectPublicHttpHostname: true }), username, password }).catch((err: unknown) => {
+      await this.discoverCalDav({ url: assertSafeCaldavBaseUrl(caldavUrl), username, password }).catch((err: unknown) => {
         if (asSyncError(err).kind === 'refused') throw err;
       });
       this.assertNotDisposed();
@@ -3737,6 +3742,7 @@ export function createCalendarModule(
         inputSchema: z.object({ label: z.string().min(1), url: z.string().min(1), calendarId: z.string().optional() }),
         handler: async (p) => {
           chats.ofCall();
+          await requireStore().accounts.checkFeedAddress(p.url);
           return requireStore().accounts.addSubscription(p);
         },
       });

@@ -185,7 +185,8 @@ export class GroupJoining {
     return { text: writeText('request', { body, signature } satisfies Signed), nodeId, label };
   }
 
-  async admit(input: { readonly request: string; readonly joinKey: string }): Promise<{ readonly text: string; readonly label: string }> {
+  /** `label`: what the computer is called. `name`: what the new machine is called in the group. */
+  async admit(input: { readonly request: string; readonly joinKey: string }): Promise<{ readonly text: string; readonly label: string; readonly name: string }> {
     const { group } = this.options;
     const { id, label, version, keys, madeAt, addresses } = readSigned(
       'request', readText('request', input.request, SignedSchema), RequestSchema, (body) => body.keys.identityPublicPem,
@@ -214,7 +215,7 @@ export class GroupJoining {
       keys: nameOfKeys(keys.identityPublicPem),
       sealed: sealForMember(keys.agreementPublicPem, pack(signed), SEAL_CONTEXT, sealedFor(bundle.groupId, id, bundle.joinVerifier)),
     } satisfies z.input<typeof AnswerSchema>);
-    return { text, label };
+    return { text, label, name: group.listMembers().find(({ nodeId }) => nodeId === id)?.label ?? label };
   }
 
   join(input: { readonly answer: string; readonly joinKey: string }): Promise<{ readonly members: readonly ClusterMemberView[] }> {

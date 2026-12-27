@@ -1,7 +1,8 @@
 /** What was typed into mails that are neither sent nor discarded yet, as the browser keeps it. */
 import type { UnsentMail } from '@goodvibes/client-runtime';
+import { keepText } from './keep-written.ts';
 import { MAILS } from './kept-names.ts';
-import { hearWindows, keepText, keptIn, keptText, ownCopy, tellWindows } from './own-copies.ts';
+import { hearWindows, keptIn, keptText, ownCopy, tellWindows } from './own-copies.ts';
 import { alsoForgotten } from './safe-browser.ts';
 
 /** What this window holds, as it is stored. Also for browsers that store nothing: what is typed then stays as long as the page. */

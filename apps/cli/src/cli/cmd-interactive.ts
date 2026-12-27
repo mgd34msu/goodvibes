@@ -182,6 +182,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     };
     stopNotingRemovals = activeClient.subscribeState(look);
     look(activeClient.getState());
+    if (!parsed.sshTarget && !parsed.standalone) void hostController.askSavedHosts(followDefaultHost !== undefined).catch(() => {});
   };
   if (input.startOn) hostController.moveTo(input.startOn).previous.dispose();
   if (parsed.resumeSessionId || parsed.continueLast) {

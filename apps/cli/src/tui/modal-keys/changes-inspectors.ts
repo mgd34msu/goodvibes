@@ -24,10 +24,11 @@ import { doneNotice, failedNotice, failure, listNotLoaded } from '../modals/noti
 import { getContextInspectorData } from '../render-frame.ts';
 import { addChannel, openChannel } from '../channel-screen.ts';
 import { openContractChange, showContracts } from '../contract-change.ts';
-import { fillInTemplate, openNewEntry } from '../entry-screen.ts';
+import { openNewEntry } from '../entry-screen.ts';
 import { openHook } from '../hook-screen.ts';
 import { openSchedule } from '../schedule-screen.ts';
 import { copyToClipboard, formatCopyReceipt } from '../selection-clipboard.ts';
+import { addTemplate, openTemplate } from '../template-screen.ts';
 import { pressedInLine } from '../typed-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { askToDeleteWorkflow, openWorkflow } from '../workflow-screen.ts';
@@ -72,7 +73,6 @@ export async function openChangesModal(tui: TuiSessionState, actions: ChangesAct
     scope: 'working',
     files: [],
     isLoading: true,
-    recentCommits: [],
     selectedIndex: 0,
     diffScrollOffset: 0,
     commentMode: false,
@@ -82,14 +82,21 @@ export async function openChangesModal(tui: TuiSessionState, actions: ChangesAct
   };
   tui.activeWorkspaceModal = wm;
   actions.renderNow();
-  await Promise.all([
-    refreshChanges(tui, actions, wm),
-    loadRecentCommits(tui).then((commits) => {
-      wm.recentCommits = commits;
-      if (!tui.closed && tui.activeWorkspaceModal === wm) actions.renderNow();
-    }),
-    readCommitState(tui, actions, wm),
-  ]);
+  void showRecentCommits(tui, actions, wm);
+  await Promise.all([refreshChanges(tui, actions, wm), readCommitState(tui, actions, wm)]);
+}
+
+/** The last question about the commits that each window has asked. */
+const commitQuestions = new WeakMap<ChangesModal, symbol>();
+
+/** Shows the last commits once Git has told them. That may take long, so nothing else waits for it. */
+async function showRecentCommits(tui: TuiSessionState, actions: Screen, wm: ChangesModal): Promise<void> {
+  const question = Symbol('commits');
+  commitQuestions.set(wm, question);
+  const commits = await loadRecentCommits(tui);
+  if (commitQuestions.get(wm) !== question) return;
+  wm.recentCommits = commits;
+  if (!tui.closed && tui.activeWorkspaceModal === wm) actions.renderNow();
 }
 
 /** Asks which hooks there are, and shows a commit that is being made already. */
@@ -143,9 +150,8 @@ async function showCommitEnd(tui: TuiSessionState, actions: ChangesActions, wm: 
   const hostGen = tui.hostGen;
   let isShown = false;
   if (tui.activeWorkspaceModal === wm) {
-    const [isRead, commits] = await Promise.all([refreshChanges(tui, actions, wm), loadRecentCommits(tui), readCommitState(tui, actions, wm)]);
-    if (isRead) wm.recentCommits = commits;
-    isShown = isRead;
+    void showRecentCommits(tui, actions, wm);
+    [isShown] = await Promise.all([refreshChanges(tui, actions, wm), readCommitState(tui, actions, wm)]);
   }
   if (tui.closed || tui.hostGen !== hostGen || !outcome) return;
   const { result } = outcome;
@@ -735,6 +741,7 @@ export function handleInspectorModalKey(
     if (wm.resourceKind === 'hooks') openHook(tui, actions, wm, selected.isRunning ? selected.id : undefined);
     else if (wm.resourceKind === 'schedules') openSchedule(tui, actions, wm);
     else if (wm.resourceKind === 'channels') addChannel(tui, actions, wm);
+    else if (wm.resourceKind === 'templates') addTemplate(tui, actions, wm);
     else openNewEntry(tui, actions, wm);
     return;
   }
@@ -864,8 +871,8 @@ export function handleInspectorModalKey(
       openChannel(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'work') {
       openContractChange(tui, actions, wm, focused.id);
-    } else if (focused.template) {
-      fillInTemplate(tui, actions, wm, focused.template);
+    } else if (wm.resourceKind === 'templates') {
+      openTemplate(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'workflows') {
       openWorkflow(tui, actions, wm, focused);
     } else if (wm.resourceKind === 'skills') {

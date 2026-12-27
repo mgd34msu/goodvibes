@@ -5,9 +5,11 @@
 import type { Database } from 'bun:sqlite';
 import { isIP } from 'node:net';
 import { z } from 'zod';
+import { isSameName, ownNames } from '@goodvibes/contracts';
 import { deleteWorkerAuthToken, getWorkerAuthToken, setWorkerAuthToken } from './job-lease.ts';
+import { machineNamePath } from './machine-names.ts';
 import type { ClusterGroupRuntime } from './mesh-group-runtime.ts';
-import type { ClusterSecretStore } from './mesh-types.ts';
+import type { ClusterMemberView, ClusterSecretStore } from './mesh-types.ts';
 
 const LISTED_KEY = 'workers.members';
 
@@ -38,14 +40,30 @@ export class MemberWorkers {
   constructor(private readonly port: MemberWorkersPort) {}
 
   /** The machines of the group by their ids, this one too; none while there is no group. */
-  private members(): Map<string, string> {
-    const { group } = this.port;
-    if (!group.getStatus().inGroup || group.isMemberRevoked(group.nodeId)) return new Map();
-    return new Map(group.listMembers().filter(({ revoked }) => !revoked).map(({ nodeId, label }) => [nodeId, label]));
+  private members(): Map<string, ClusterMemberView> {
+    const { inGroup, members } = this.port.group.getStatus();
+    return new Map((inGroup ? members : []).filter(({ revoked }) => !revoked).map((member) => [member.nodeId, member]));
   }
 
   nameOfMember(nodeId: string): string | undefined {
-    return this.members().get(nodeId);
+    return this.members().get(nodeId)?.label;
+  }
+
+  /** Calls a machine like this in the whole group; without a name, after its computer again. The answer is what it is called now. */
+  rename(nodeId: string, name: string): string {
+    const { group } = this.port;
+    const others = this.members();
+    const machine = others.get(nodeId);
+    if (!machine) throw new Error('This machine is not in the group any more.');
+    // Left as it is, a name that comes from the computer goes on following the computer.
+    if (name === machine.label) return name;
+    others.delete(nodeId);
+    const other = [...others.values()].find(({ label }) => isSameName(label, name));
+    if (other) throw new Error(`"${other.label}" is another machine of the group. Choose another name.`);
+    if (name) group.setReplicatedConfig(machineNamePath(nodeId), name);
+    else if (group.givenName(nodeId)) group.setReplicatedConfig(machineNamePath(nodeId), undefined, true);
+    this.sync();
+    return this.nameOfMember(nodeId) ?? name;
   }
 
   /** Undefined as long as nobody has said it. */
@@ -71,13 +89,15 @@ export class MemberWorkers {
   sync(isEntered = false): void {
     const { db } = this.port;
     const members = this.members();
-    const states = [...members].map(([id, label]) => ({ id, label, takesWork: this.takesWork(id), addresses: this.port.addressesOf(id) }));
+    const states = [...members].map(([id, { label, hostName }]) => (
+      { id, label, hostName, takesWork: this.takesWork(id), addresses: this.port.addressesOf(id) }
+    ));
     const now = JSON.stringify(states);
     if (now === this.seen && !isEntered) return;
     db.transaction(() => {
       const listed = this.listed();
       for (const id of listed) if (!members.has(id)) db.query('DELETE FROM mod_cluster_nodes WHERE id = ?').run(id);
-      for (const [id, label] of members) {
+      for (const [id, { label }] of members) {
         const isHere = id === this.port.group.nodeId;
         db.query(`
           INSERT INTO mod_cluster_nodes (id, label, endpoint, capabilities_json, last_heartbeat_at, created_at)
@@ -89,6 +109,7 @@ export class MemberWorkers {
         const id = members.has(row.id) ? undefined : this.memberEnteredAs(row, members);
         if (id !== undefined) this.takeOver(row, id);
       }
+      this.tellApart([...members.values()].map(({ label }) => label), this.rows().filter(({ id }) => !members.has(id)));
       for (const { id, takesWork } of states) if (takesWork !== undefined) this.markTakesWork(id, takesWork);
       const ids = [...members.keys()];
       if (JSON.stringify(ids) !== JSON.stringify(listed)) {
@@ -99,7 +120,16 @@ export class MemberWorkers {
   }
 
   private rows(): WorkerRow[] {
-    return this.port.db.query<WorkerRow, []>('SELECT id, label, endpoint, capabilities_json, draining FROM mod_cluster_nodes').all();
+    return this.port.db.query<WorkerRow, []>('SELECT id, label, endpoint, capabilities_json, draining FROM mod_cluster_nodes ORDER BY created_at, id').all();
+  }
+
+  /** What was entered by hand is called neither like a machine of the group nor like another one that was. */
+  private tellApart(members: readonly string[], enteredByHand: readonly WorkerRow[]): void {
+    const names = ownNames([...members, ...enteredByHand.map(({ label }) => label)]).slice(members.length);
+    for (const [index, { id, label }] of enteredByHand.entries()) {
+      const name = names[index];
+      if (name !== undefined && name !== label) this.port.db.query('UPDATE mod_cluster_nodes SET label = ? WHERE id = ?').run(name, id);
+    }
   }
 
   private listed(): readonly string[] {
@@ -107,14 +137,14 @@ export class MemberWorkers {
     return row ? z.array(z.string()).parse(JSON.parse(row.value_json)) : [];
   }
 
-  /** The member that was entered by hand under an id of its own. */
-  private memberEnteredAs(row: WorkerRow, members: ReadonlyMap<string, string>): string | undefined {
+  /** The member that was entered by hand under an id of its own. By its name only when no other computer is called the same. */
+  private memberEnteredAs(row: WorkerRow, members: ReadonlyMap<string, ClusterMemberView>): string | undefined {
     const host = hostOf(row.endpoint);
     const ids = [...members.keys()];
     const names = [row.label.trim().toLowerCase(), host, ...(isIP(host) ? [] : [firstPart(host)])];
     const [named, ...othersNamed] = ids.filter((id) => {
-      const label = members.get(id)!.trim().toLowerCase();
-      return names.includes(label) || names.includes(firstPart(label));
+      const hostName = members.get(id)!.hostName.trim().toLowerCase();
+      return names.includes(hostName) || names.includes(firstPart(hostName));
     });
     if (named !== undefined && othersNamed.length === 0) return named;
     const [atHost, ...othersAtHost] = ids.filter((id) => this.port.addressesOf(id).some((address) => hostOf(address) === host));

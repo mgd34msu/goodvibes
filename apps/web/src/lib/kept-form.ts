@@ -3,8 +3,9 @@
  * another project was open or the page was loaded again. Not for keys and passwords, which are never written down.
  */
 import { useCallback, useSyncExternalStore } from 'react';
+import { keepFields } from './keep-written.ts';
 import { FORMS } from './kept-names.ts';
-import { fieldsOf, hearWindows, keepFields, keptText, tellWindows } from './own-copies.ts';
+import { fieldsOf, hearWindows, keptText, tellWindows } from './own-copies.ts';
 import { errMsg } from './rpc-helpers.ts';
 import { alsoForgotten } from './safe-browser.ts';
 import { isStepUpCancelledError } from './step-up-rpc.ts';

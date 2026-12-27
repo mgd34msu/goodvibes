@@ -7,6 +7,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./agents-at-work": "./src/agents-at-work.ts",
+    "./ask-removed": "./src/ask-removed.ts",
     "./chat-handover": "./src/chat-handover.ts",
     "./check-words": "./src/check-words.ts",
     "./decision-checks": "./src/decision-checks.ts",

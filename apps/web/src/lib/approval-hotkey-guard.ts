@@ -1,7 +1,6 @@
 import type { ApprovalScope } from '@goodvibes/contracts';
 import { isOnScreen } from './keyboard-shortcut-guards.ts';
-
-export const APPROVAL_HOTKEY_GRACE_MS = 600;
+import { APPROVAL_HOTKEY_GRACE_MS } from './one-press.ts';
 
 export type ApprovalHotkeyDecision =
   | { readonly action: 'approve'; readonly scope: 'once' | 'session' | 'workspace' }

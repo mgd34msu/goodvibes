@@ -3,6 +3,7 @@
  * the page came from. And that address need not be one of GoodVibes at all: the page can lie elsewhere.
  */
 import type { EnvironmentPoolRecord } from '@goodvibes/client-runtime';
+import { isCalledAfter, ownNames } from '@goodvibes/contracts';
 import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
 
 export const THIS_COMPUTER = 'This computer';
@@ -57,6 +58,9 @@ export function noteAnswers(records: readonly EnvironmentPoolRecord[]): void {
 
 export const hasAnswered = (environmentId: string): boolean => answerOf(environmentId) !== undefined;
 
+/** Which service a connection leads to, once it was there. */
+export const serviceAt = (environmentId: string): string | undefined => answerOf(environmentId)?.serviceId;
+
 /** Of one connection, whose computer has removed this device, or of all of them for a sign-out. */
 export function forgetAnswers(environmentId?: string): void {
   answered = environmentId === undefined ? {} : Object.fromEntries(Object.entries(readAnswered()).filter(([id]) => id !== environmentId));
@@ -68,14 +72,21 @@ const isRelay = ({ routes }: EnvironmentPoolRecord): boolean => routes[0]?.kind 
 /** Up to 4.4.0 every computer that is reached over a relay was called that. */
 const FORMER_NAME = 'Relay Daemon';
 
-/** The name a machine was given, else what it calls itself. That one is asked for because a relay has no name for it. */
+/** What the text of a pairing called the computer. It may be called otherwise by now. */
+const isNamedByText = ({ environmentId }: EnvironmentPoolRecord): boolean => environmentId.startsWith('relay:');
+
+/**
+ * The name a machine was given, else what it calls itself. That one is asked for because a relay has no name for it. The
+ * number stays that it got here beside another one with the name.
+ */
 function nameOf(all: readonly EnvironmentPoolRecord[]): string | undefined {
   const given = ({ label }: EnvironmentPoolRecord): readonly string[] => (label && label !== ANOTHER_COMPUTER && label !== FORMER_NAME ? [label] : []);
   const relays = all.filter(isRelay);
+  const told = relays.length > 0 ? all.flatMap(({ environmentId, computerName = answerOf(environmentId)?.computerName }) => computerName ?? []) : [];
   return [
     ...all.flatMap(given).filter((label) => label === THIS_COMPUTER),
-    ...relays.flatMap(given),
-    ...(relays.length > 0 ? all.flatMap(({ environmentId, computerName = answerOf(environmentId)?.computerName }) => computerName ?? []) : []),
+    ...relays.filter((one) => !isNamedByText(one) || told.some((name) => isCalledAfter(name, one.label ?? ''))).flatMap(given),
+    ...told,
     ...all.flatMap(given),
   ][0];
 }
@@ -88,14 +99,17 @@ export function machinesOf(records: readonly EnvironmentPoolRecord[], activeEnvI
     const isListed = isPageOfService || environmentId !== PAGE_ADDRESS || environmentId === activeEnvId
       || records.length === 1 || record.connected || hasAnswered(environmentId);
     if (!isListed) continue;
-    const machineId = record.serviceId ?? answerOf(environmentId)?.serviceId ?? environmentId;
+    const machineId = record.serviceId ?? serviceAt(environmentId) ?? environmentId;
     ways.set(machineId, [...ways.get(machineId) ?? [], record]);
   }
+  // In this order, so that the numbers of equal names stay where they are
+  const ids = [...ways.keys()].sort();
+  const names = ownNames(ids.map((machineId) => nameOf(ways.get(machineId)!) ?? ANOTHER_COMPUTER));
   return [...ways].map(([machineId, all]) => {
     const shown = all.find(({ environmentId }) => environmentId === activeEnvId) ?? all.find(({ connected }) => connected)
       // From anywhere
       ?? all.find(isRelay) ?? all[0]!;
-    return { ...shown, label: nameOf(all) ?? ANOTHER_COMPUTER, machineId, connections: all.map(({ environmentId }) => environmentId) };
+    return { ...shown, label: names[ids.indexOf(machineId)]!, machineId, connections: all.map(({ environmentId }) => environmentId) };
   });
 }
 

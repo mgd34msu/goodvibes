@@ -1,7 +1,7 @@
 import { accessSync, closeSync, constants, existsSync, lstatSync, openSync, readlinkSync, readSync, statSync } from 'node:fs';
 import { firstChars } from '@goodvibes/contracts';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { isCaseInsensitivePlatform, resolvePathThroughSymlinks as throughSymlinks } from '@goodvibes/sandbox';
+import { isCaseInsensitivePlatform, resolvePathThroughSymlinks as throughSymlinks, withSlashes } from '@goodvibes/sandbox';
 import {
   DOES_TOO_MUCH,
   fileChangedBefore,
@@ -87,7 +87,7 @@ export function resolvePathFollowSymlinks(baseDir: string, rawPath: string): str
 const lookForLink = lookAtDisk('link at', (path) => {
   try {
     const found = lstatSync(path, { throwIfNoEntry: false });
-    return !found ? null : found.isSymbolicLink() ? readlinkSync(path).replace(/\\/g, '/') : false;
+    return !found ? null : found.isSymbolicLink() ? withSlashes(readlinkSync(path)) : false;
   } catch {
     return null;
   }
@@ -100,7 +100,7 @@ function linkAt(path: string): string | false | null {
 }
 
 function followSymlinks(baseDir: string, rawPath: string): string {
-  const cleaned = rawPath.replace(/\\/g, '/');
+  const cleaned = withSlashes(rawPath);
   const isAbs = cleaned.startsWith('/');
   let current: string;
   if (isAbs) {

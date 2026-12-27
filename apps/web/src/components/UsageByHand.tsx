@@ -1,6 +1,7 @@
 /** Adds use of a model to the history that GoodVibes did not see itself. */
 import { nameOfProgram, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
-import { DRIVER_IDS, DriverIdSchema, type DriverId, type SessionRecord } from '@goodvibes/contracts';
+import type { SessionRecord } from '@goodvibes/contracts';
+import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts/programs';
 import { usePlaceState } from '../lib/page-place.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -45,7 +46,7 @@ export function UsageByHand({ client, call, isConnected, sessions, onNotify }: {
           </select>
         </Field>
         <Field label="Program">
-          <select className="gv-select" value={program} onChange={(event) => change({ program: DriverIdSchema.parse(event.target.value) })}>
+          <select className="gv-select" value={program} onChange={(event) => change({ program: DRIVER_IDS.find((id) => id === event.target.value) })}>
             {DRIVER_IDS.map((id) => <option key={id} value={id}>{nameOfProgram(id)}</option>)}
           </select>
         </Field>

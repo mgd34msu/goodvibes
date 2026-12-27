@@ -172,6 +172,8 @@ const MAKE_FOLDER = ['mkdir', 'mkdirat'];
 /** For a folder that is read-only for the command. Of the calls that open a file, only the ones that may make it. */
 const MAKE = [...MAKE_FOLDER, 'creat', 'openat2'];
 const CHANGE_MODE = ['chmod', 'fchmodat', 'fchmodat2'];
+/** Says when a file was changed. Without a path it is for one that is open, and the kernel lets the command do that itself. */
+const CHANGE_TIMES = 'utimensat';
 /** Whatever changes who may use a file, for which Landlock has no rights: see `access-answers.ts`. */
 const CHANGE_ACCESS = [
   ...CHANGE_MODE, 'fchmod', 'fchown', 'fchownat', 'chown', 'lchown',
@@ -265,7 +267,11 @@ function filterFor({ arch, numbers, older }: Calls, names: readonly string[], op
   else if (signals !== 'free') steps.push([IF_EQUAL, 0, 1, X32 + (all['prlimit64'] ?? 0)], [RETURN, 0, 0, MISSING]);
   if (sockets === 'free') steps.push(...ask(access.map((number) => X32 + number)));
   if (sockets === 'none') steps.push(...noLocal(all['socket'] ?? -1));
-  steps.push(...signalSteps(signals, all), ...ask(names.flatMap((name) => all[name] ?? [])));
+  steps.push(...signalSteps(signals, all), ...ask(names.flatMap((name) => (name === CHANGE_TIMES ? [] : all[name] ?? []))));
+  if (names.includes(CHANGE_TIMES)) {
+    // The second argument leads to the path, and has two halves.
+    steps.push([IF_EQUAL, 0, 6, all[CHANGE_TIMES] ?? -1], [LOAD, 0, 0, 24], [IF_EQUAL, 0, 2, 0], [LOAD, 0, 0, 28], [IF_EQUAL, 1, 0, 0], [RETURN, 0, 0, ASK], [RETURN, 0, 0, ALLOW]);
+  }
   for (const [name, flags] of openFlags ? Object.entries(OPEN) : []) {
     const number = all[name];
     if (number === undefined) continue;
@@ -343,14 +349,15 @@ const firstMounts = (): readonly string[] =>
 /** What stays the same for every command: the arguments before `list`, and the ones after `cwd` for each filter. */
 interface Fixed {
   readonly before: readonly string[];
-  readonly after: Readonly<Record<'linking' | 'making' | 'moving' | 'placing' | 'writing', readonly string[]>>;
+  readonly after: Readonly<Record<'linking' | 'making' | 'moving' | 'opening' | 'placing' | 'writing', readonly string[]>>;
 }
 
 function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
   const rights = ['CAP_SYS_ADMIN', 'CAP_SETPCAP', 'CAP_SYS_CHROOT', 'CAP_SYS_PTRACE'].flatMap((right) => ['--cap-add', right]);
   const numbers = numbersOf(calls);
   const program = language === 'perl' ? PERL_WATCHER : BUN_HELPER;
-  const making = [...LEAVE_OR_MOVE, ...MAKE, ...CHANGE_MODE];
+  const making = [...LEAVE_OR_MOVE, ...MAKE, ...CHANGE_MODE, CHANGE_TIMES];
+  const writes = constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR;
   return {
     before: [
       ...firstMounts(),
@@ -368,11 +375,13 @@ function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
       linking: [numbers, filterFor(calls, [...making, ...LINK], constants.O_CREAT), program],
       making: [numbers, filterFor(calls, making, constants.O_CREAT), program],
       moving: [numbers, filterFor(calls, [...LEAVE_OR_MOVE, ...LINK], 0), program],
+      // The new settings of a repository are beside the copy of the old ones, and a program can open them more than once.
+      opening: [numbers, filterFor(calls, making, writes), program],
       // For a folder of the project, or a Git folder, where files can't be made for a command: at least folders are made right
       // there, or refused.
       placing: [numbers, filterFor(calls, [...LEAVE_OR_MOVE, ...LINK, ...MAKE_FOLDER], 0), program],
       // Whatever changes something in the Git folder of a submodule can be what it is first used for.
-      writing: [numbers, filterFor(calls, [...making, ...LINK], constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR), program],
+      writing: [numbers, filterFor(calls, [...making, ...LINK], writes), program],
     },
   };
 }
@@ -569,8 +578,10 @@ export function helperStart(
   argv: readonly string[],
 ): { readonly cmd: string[]; readonly early: EarlyStart | undefined } {
   const isMaking = watched.some(({ standIn, isInProject, isInGit }) => !standIn || isInProject || isInGit);
+  const isLinking = watched.some(({ standIn }) => standIn);
+  const [isAsked, isOpening] = [watched.some(({ questions }) => questions !== undefined), watched.some(({ settings }) => settings !== undefined)];
   const kind = !canMake ? (isMaking ? 'placing' : 'moving')
-    : watched.some(({ questions }) => questions !== undefined) ? 'writing' : !isMaking ? 'moving' : watched.some(({ standIn }) => standIn) ? 'linking' : 'making';
+    : isAsked || (isOpening && isLinking) ? 'writing' : !isMaking ? 'moving' : isLinking ? 'linking' : isOpening ? 'opening' : 'making';
   const [numbers = '', filter = '', program = ''] = args.after[kind];
   const [listed, watching] = [real(file), String(list.watching)];
   return {

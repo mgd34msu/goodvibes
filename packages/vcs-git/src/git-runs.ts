@@ -450,6 +450,7 @@ async function runGitOnce(
     ...(typeof contents === 'object' ? { contents: { ...contents, env: { ...contents.env, GIT_SSH_COMMAND: servers?.ssh ?? 'false', GIT_SSH_VARIANT: 'ssh' } } } : {}),
     signIn,
     person: () => personFor(safeCwd, repository.layout),
+    signal: options.signal,
   }).catch((err: unknown) => {
     servers?.end();
     throw err;

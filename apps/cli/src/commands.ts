@@ -8,6 +8,7 @@ import {
   COMMIT_NOT_BEGUN,
   foundText,
   isUnknownMethod,
+  listTemplates,
   lookForUpdate,
   nameOfProgram,
   newIdempotencyKey,
@@ -2051,7 +2052,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'templates',
       category: 'modules',
-      summary: 'Prompt templates: see, fill in or delete one',
+      summary: 'Prompt templates: see, fill in, change or delete one',
       usage: '/templates [list|render <nameOrId> [--project <projectId>] [k=v...]|delete <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'render', 'delete'] : []),
       async run(args, ctx) {
@@ -2094,14 +2095,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('templates');
           return;
         }
-        const res = await callWithAutoEnable<{
-          templates: Array<{ id: string; name: string; scope?: string; projectId?: string; variables: readonly string[] }>;
-        }>(ctx, 'mod-templates', 'templates.list', {
-          ...(activeSessionProjectId ? { projectId: activeSessionProjectId } : {}),
-        });
-        if (res.templates.length === 0) { ctx.write('There are no templates yet.\n'); return; }
-        for (const t of res.templates) {
-          const scopeTag = t.scope === 'project' && t.projectId ? ` [project:${sanitizeDisplayText(t.projectId)}]` : '';
+        const templates = await listTemplates((method, params) => callWithAutoEnable(ctx, 'mod-templates', method, params), activeSessionProjectId);
+        if (templates.length === 0) { ctx.write('There are no templates yet.\n'); return; }
+        for (const t of templates) {
+          const scopeTag = t.projectId ? ` [project:${sanitizeDisplayText(t.projectId)}]` : '';
           ctx.write(`  ${sanitizeDisplayText(t.id)}  ${sanitizeDisplayText(t.name)}${scopeTag} (${t.variables.map(sanitizeDisplayText).join(', ') || 'nothing to fill in'})\n`);
         }
       },
@@ -2488,8 +2485,9 @@ function formatWriteQuitList(items: readonly string[]): string {
   return `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
 }
 
+/** `path` as Git names it. */
 function topLevelScope(path: string): string {
-  const normalized = path.replace(/\\/g, '/').replace(/^\.\/+/, '');
+  const normalized = path.replace(/^\.\/+/, '');
   if (!normalized) return 'root';
   const [first] = normalized.split('/');
   return first && first.length > 0 ? first : 'root';

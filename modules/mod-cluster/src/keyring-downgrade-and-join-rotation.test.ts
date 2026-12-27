@@ -20,7 +20,6 @@ import {
   isValidElectionMessage,
   MemoryClusterMesh,
   sealForMember,
-  SNAPSHOT_MAX_PENDING_PER_SENDER,
   SNAPSHOT_MAX_PENDING_TRANSFERS,
   surfaceIdFor,
   telegramSurface,
@@ -462,9 +461,9 @@ describe('mod-cluster regression suite', () => {
       }
       expect(receiver.pendingCount()).toBe(0);
 
-      // Per-sender pending transfer flood capped at SNAPSHOT_MAX_PENDING_PER_SENDER
+      // Of one sender only its last transfer is kept
       const oneByteB64 = Buffer.from('{', 'utf8').toString('base64');
-      for (let i = 0; i < SNAPSHOT_MAX_PENDING_PER_SENDER + 20; i += 1) {
+      for (let i = 0; i < 20; i += 1) {
         const res = receiver.receiveChunk({
           transferId: `sender-flood-${i}`,
           senderId: 'noisy-peer',
@@ -474,13 +473,9 @@ describe('mod-cluster regression suite', () => {
           sha256: validSha,
           dataBase64: oneByteB64,
         });
-        if (i < SNAPSHOT_MAX_PENDING_PER_SENDER) {
-          expect(res.status).toBe('pending');
-        } else {
-          expect(res.status).toBe('rejected');
-        }
+        expect(res.status).toBe('pending');
       }
-      expect(receiver.pendingCount()).toBe(SNAPSHOT_MAX_PENDING_PER_SENDER);
+      expect(receiver.pendingCount()).toBe(1);
 
       // Multi-sender global pending transfer flood capped at SNAPSHOT_MAX_PENDING_TRANSFERS
       for (let s = 0; s < SNAPSHOT_MAX_PENDING_TRANSFERS + 20; s += 1) {

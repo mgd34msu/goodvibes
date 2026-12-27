@@ -455,6 +455,7 @@ describe('security & convergence regressions', () => {
     const nodeB1 = new ClusterGroupRuntime({
       db: dbB1,
       nodeId: 'node-b',
+      label: 'node-b-1',
       version: '4.1.0',
       clock,
       secretStore: storeB1,
@@ -463,6 +464,7 @@ describe('security & convergence regressions', () => {
     const nodeB2 = new ClusterGroupRuntime({
       db: dbB2,
       nodeId: 'node-b',
+      label: 'node-b-2',
       version: '4.1.0',
       clock,
       secretStore: storeB2,

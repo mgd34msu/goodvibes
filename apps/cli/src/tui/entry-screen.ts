@@ -1,10 +1,9 @@
-/** The form for a new entry of a list in the terminal app, and the one a template is filled in with before it goes into the message. */
+/** The form for a new entry of a list in the terminal app. */
 import { firstChars } from '@goodvibes/contracts';
 import { showContracts } from './contract-change.ts';
 import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts';
-import { callAutoEnableRpc, isModalInFlight, setModalInFlight } from './modal-keys/loaders.ts';
+import { isModalInFlight, setModalInFlight } from './modal-keys/loaders.ts';
 import { NEW_ENTRIES, type EntryPart, type FilledIn, type NewEntry } from './modal-keys/new-entries.ts';
-import type { FillableTemplate } from './modals.ts';
 import { doneNotice, failedNotice, failure } from './modals/notice.ts';
 import { PagesScreen, type Row, type View } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -154,43 +153,4 @@ export function openNewEntry(tui: TuiSessionState, { renderNow }: Pick<TuiSessio
       await showNewEntry(tui, renderNow, list, screen.isShown, id);
     },
   }).show();
-}
-
-/** Puts a template into the message, after what is to be filled in was asked. */
-export function fillInTemplate(
-  tui: TuiSessionState, actions: Pick<TuiSessionActions, 'renderNow' | 'closeModal' | 'setTransientStatus'>, list: InspectorModal, template: FillableTemplate,
-): void {
-  const { id, name, variables, projectId } = template;
-  const { client, hostGen } = tui;
-  const openProjectId = client.getState().sessions.find((session) => session.id === tui.activeSessionId)?.projectId;
-  const putInMessage = async (filled: FilledIn, isShown: () => boolean): Promise<void> => {
-    // What was left empty is empty in the message too, and not the name in its braces.
-    const values = Object.fromEntries(variables.map((variable) => [variable, filled[variable] ?? '']));
-    const { rendered } = await callAutoEnableRpc<{ rendered: string }>(tui, 'mod-templates', 'templates.render', { nameOrId: id, values, projectId: projectId ?? openProjectId });
-    if (!isShown()) return;
-    tui.composer.insert(rendered);
-    actions.closeModal(null);
-    actions.setTransientStatus(`"${name}" is in your message. Enter sends it.`);
-  };
-  if (variables.length > 0) {
-    new EntryScreen(tui, actions.renderNow, list, {
-      title: name,
-      about: 'What is filled in here goes into your message with the rest of it.',
-      parts: variables.map((variable) => ({ id: variable, label: variable, isLong: true, whenEmpty: 'empty' })),
-      make: 'Put it into the message',
-      making: 'Filling it in…',
-      run: (screen, filled) => putInMessage(filled, () => !screen.isOver()),
-    }).show();
-    return;
-  }
-  if (isModalInFlight(list, 'use')) return;
-  const isShown = (): boolean => !tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === list;
-  setModalInFlight(list, 'use', true);
-  void putInMessage({}, isShown)
-    .catch((err: unknown) => {
-      if (!isShown()) return;
-      list.statusNotice = failure(err);
-      actions.renderNow();
-    })
-    .finally(() => setModalInFlight(list, 'use', false));
 }

@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from 'bun:test';
-import { keepFields, keepText, keptText } from './own-copies.ts';
+import { keepFields, keepText } from './keep-written.ts';
+import { keptText } from './own-copies.ts';
 
 const before = Object.getOwnPropertyDescriptor(globalThis, 'window');
 afterEach(() => {

@@ -9,16 +9,15 @@ import {
   type SendRequest,
 } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
+import { normalizeHttpUrlCandidate, resolveClientAuthToken } from './auth-token.ts';
 import { getAppBasePath } from './desktop-bridge.ts';
 import {
   asRecord,
   cachedStepUpWsTickets,
   callRpcWithStepUp,
   encodeAssertionPayload,
-  normalizeHttpUrlCandidate,
   normalizeWsTicketEndpointKey,
   parseStepUpChallenge,
-  resolveClientAuthToken,
   StepUpCancelledError,
   unwrapStepUpRawClient,
   type CallRpcWithStepUpOptions,

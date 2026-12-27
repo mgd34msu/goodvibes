@@ -4,7 +4,7 @@
  * again.
  */
 import { useSyncExternalStore } from 'react';
-import { openDialog } from './modal-portal.ts';
+import { openDialog } from './modal-stack-state.ts';
 import { messageField } from './notice-place.ts';
 import { fieldsBefore, holds, isField, isOpen, keepWith, lastActedAt, noteField, pageBefore, PLACE_KEY, stateOf, wasOpen, type Field } from './page-place.ts';
 import { refusedEntries, type RefusedEntry } from './refused-entry.ts';

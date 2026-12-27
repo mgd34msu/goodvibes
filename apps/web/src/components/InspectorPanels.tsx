@@ -30,6 +30,7 @@ import {
 import { agentsInOrder, controlAgent, endedAgents, isOnlyWatched, listedAgents, newAgentRequest, tellAgent } from '@goodvibes/client-runtime/agents-at-work';
 import { DRIVER_IDS, firstChars, isAtWork, isBranchName, toBranchName, type DriverId, type FleetNodeRecord, type StageResult } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
+import { resolveClientAuthToken } from '../lib/auth-token.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
 import { closeDesktopPreviewWindow, followDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, revealInFileManager } from '../lib/desktop-actions.ts';
 import { isLoopbackHostName, isTauriDesktop, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
@@ -54,7 +55,7 @@ import { useOtherMachines } from '../lib/machines.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { hasInspectorTab, mayDoEverything, mayWorkInProjects } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { isStepUpCancelledError, resolveClientAuthToken, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
+import { isStepUpCancelledError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { useNearPreview } from '../lib/use-near-preview.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
@@ -638,7 +639,9 @@ export function InspectorPanels(props: {
     onSendToChatRef.current?.([
       `Review comment on \`${filePath}:${hunk.newStart}\` (${hunk.header}):`,
       fenced(lines, 'diff'),
-      ...(left > 0 ? [`(The first ${COMMENTED_LINES} lines of this part. The file has the other ${left.toLocaleString('en-US')}.)`] : []),
+      ...(left > 0 || hunk.isCut
+        ? [`(Only the beginning of this part. The file has the ${hunk.isCut ? 'rest' : `other ${left.toLocaleString('en-US')} lines`}.)`]
+        : []),
       comment,
     ].join('\n'));
   }, []);
@@ -1649,7 +1652,7 @@ export function InspectorPanels(props: {
       <ConfirmDialog
         open={confirmRevertHunk !== null}
         title="Take Back This Part?"
-        message={confirmRevertHunk ? `This change of “${confirmRevertHunk.filePath}” is lost:\n\n${confirmRevertHunk.hunk.lines.slice(0, 6).map((l) => l.text).join('\n')}${confirmRevertHunk.hunk.lines.length > 6 ? `\n… and ${(confirmRevertHunk.hunk.lines.length - 6).toLocaleString()} more lines` : ''}` : ''}
+        message={confirmRevertHunk ? `This change of “${confirmRevertHunk.filePath}” is lost:\n\n${confirmRevertHunk.hunk.lines.slice(0, 6).map((l) => l.text).join('\n')}${confirmRevertHunk.hunk.isCut ? '\n… and more' : confirmRevertHunk.hunk.lines.length > 6 ? `\n… and ${(confirmRevertHunk.hunk.lines.length - 6).toLocaleString()} more lines` : ''}` : ''}
         confirmLabel="Take Back"
         danger
         onCancel={() => setConfirmRevertHunk(null)}

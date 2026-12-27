@@ -6,9 +6,11 @@ import {
   isSwitchOn,
   MAY_ONLY,
   notAllowed,
+  notEntered,
   PermissionModeSchema,
   SCHEDULES_AND_WATCHERS,
   SPEECH_LANGUAGE_SETTING,
+  whyNotRead,
   type GoodVibesModule,
   type HookRunWatcher,
   type KeyPlaces,
@@ -65,7 +67,7 @@ import type {
 import { classifyCredentialScope, type ExposureTracker, type RuleWarning, type UntrustedContentLedger } from '@goodvibes/policy';
 import { CardMaterialRedactor, redactKnownValues } from '@goodvibes/redaction';
 import { asItCounts, type FailedJobMeans } from '@goodvibes/sandbox';
-import { canBeStoredAs } from '@goodvibes/secrets';
+import { canBeStoredAs, isUnresolvedSecretRefValue } from '@goodvibes/secrets';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
 import type { ForgeAddresses } from '@goodvibes/vcs-git';
@@ -329,6 +331,38 @@ export function createBrowserSecretResolverAsync(
     }
     return undefined;
   };
+}
+
+/** Why the two above find nothing for `key`: which saved key is missing, or what keeps the one it leads to from being used. */
+function whyNoBrowserSecret(
+  key: string,
+  secretPort: { readonly getRaw: (key: string) => string | undefined; readonly outsideKey: (key: string) => OutsideKey | undefined },
+): string {
+  const first = resolveAllowedBrowserSecretKey(key);
+  if (first === undefined) {
+    return `The password for a web page can't be saved as ${stripSecretUriPrefixes(key)}. Save it under a name such as site.shop.password.`;
+  }
+  const passed = new Set<string>();
+  let name = first;
+  for (;;) {
+    passed.add(name);
+    const lead = name === first ? '' : `${first} leads to ${name}. `;
+    const raw = secretPort.getRaw(name);
+    if (!raw?.trim()) return `${lead}${notEntered(name)} Save it in the web app under Places, Keys and Passwords.`;
+    const next = parseInternalVaultUriRef(raw)?.targetKey;
+    if (next === undefined) {
+      const kept = secretPort.outsideKey(name);
+      return kept || !isUnresolvedSecretRefValue(raw)
+        ? `${lead}${whyNotRead(name, kept)}`
+        : `${lead}What is saved as ${name} only says where the password is kept. Save the password itself, or its place in 1Password (op://…).`;
+    }
+    const allowed = isBlockedInternalVaultIndirection(raw) ? undefined : resolveAllowedBrowserSecretKey(next);
+    if (allowed === undefined) return `${name} leads to ${next}, and the password for a web page can't be saved under that name. Save the password itself as ${first}.`;
+    if (passed.has(allowed) || passed.size > MAX_VAULT_INDIRECTION_HOPS) {
+      return `${first} leads from one saved name to the next too often. Save the password itself as ${first}.`;
+    }
+    name = allowed;
+  }
 }
 
 const SECRET_REF_STRING_RE = /^(?:(?:Bearer|Basic|Token)\s+)?(?:op|secret|goodvibes):\/\//i;
@@ -870,6 +904,9 @@ export function createDefaultOptInCatalog(deps: {
   const resolveBrowserSecretAsync = browserSecretPort
     ? createBrowserSecretResolverAsync(browserSecretPort)
     : undefined;
+  const whyNoSecretForBrowser = browserSecretPort
+    ? (key: string): string => whyNoBrowserSecret(key, { ...browserSecretPort, outsideKey })
+    : undefined;
   // Labels saved memories and skill proposals as coming from outside. Nothing is allowed or refused by it.
   const holdsOutsideText = (sessionId: string): boolean =>
     deps.exposure.isExposed(sessionId) || Boolean(deps.isNonOwnerSession?.(sessionId));
@@ -1194,6 +1231,7 @@ export function createDefaultOptInCatalog(deps: {
       return createBrowserModule(() => new BrowserController(deps.exposure, fetch, {
         secretResolver: browserSecretResolver,
         secretResolverAsync: resolveBrowserSecretAsync,
+        whyNoSecret: whyNoSecretForBrowser,
         taintLedger: deps.taintLedger,
         judgmentPort: deps.judgmentPort,
         runsWithoutAsking: deps.runsWithoutAsking,

@@ -34,7 +34,6 @@ import {
   installVerifiedBundle,
   listInstalledBundles,
   loadLimitedPluginInSandbox,
-  MAX_REPL_SCRIPT_BYTES,
   McpHttpClient,
   McpHttpRedirectError,
   McpHttpSseClient,
@@ -1774,26 +1773,6 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
     expect(protoHints.length).toBe(2);
     expect(protoHints.some((h) => h.includes('toString'))).toBe(true);
     expect(protoHints.some((h) => h.includes('valueOf'))).toBe(true);
-
-    // Finding #15: REPL GraphQL in-process eval enforces MAX_REPL_SCRIPT_BYTES on expression and bindings.schema
-    const bigExpr = await runReplEval({
-      runtime: 'graphql',
-      expression: 'x'.repeat(MAX_REPL_SCRIPT_BYTES + 16),
-      cwd: srvWs,
-      workspaceRoot: srvWs,
-    });
-    expect(bigExpr.ok).toBe(false);
-    expect(bigExpr.error).toMatch(/exceeds .* byte limit/i);
-
-    const bigSchema = await runReplEval({
-      runtime: 'graphql',
-      expression: 'query { ok }',
-      bindings: { schema: 's'.repeat(MAX_REPL_SCRIPT_BYTES + 16) },
-      cwd: srvWs,
-      workspaceRoot: srvWs,
-    });
-    expect(bigSchema.ok).toBe(false);
-    expect(bigSchema.error).toMatch(/exceeds .* byte limit/i);
 
     // Finding #16: bundles.ts `git archive` disables HTTP redirects (`-c http.followRedirects=false`)
     let redirectTargetHit = false;

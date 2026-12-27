@@ -6,10 +6,10 @@ import type { CallOfPage, McpCallResult, ToolActivitySummary } from '@goodvibes/
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { isTauriDesktop } from '../lib/desktop-bridge.ts';
+import { safeAtob } from '../lib/file-bytes.ts';
 import { isFields, newPageToken, PageBridge, PageRequestError } from '../lib/mcp-app-bridge.ts';
 import { highestPage, pageLooks, pageSurroundings } from '../lib/mcp-app-context.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { safeAtob } from '../lib/safe-browser.ts';
 import { makePageSafe } from '../lib/safe-page.ts';
 import { isStepUpCancelledError, isStepUpRequiredError, quietly } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';

@@ -4,7 +4,7 @@
  * something in that dialog, from a notice back to the field it came from, and otherwise to the message box. Never to a
  * button: a key pressed twice would allow, buy or delete what nobody has looked at. The first button is one Tab away.
  */
-import { canTakeFocus, enterOpenDialog, FOCUSABLE_SELECTOR, NOTICES_ID, openDialog } from './modal-portal.ts';
+import { canTakeFocus, enterOpenDialog, FOCUSABLE_SELECTOR, NOTICES_ID, openDialog } from './modal-stack-state.ts';
 import { messageField } from './notice-place.ts';
 import { hasEndedTyping, noteNewPlace } from './one-press.ts';
 

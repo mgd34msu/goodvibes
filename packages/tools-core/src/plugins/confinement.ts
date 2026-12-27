@@ -17,6 +17,7 @@ import {
   saveIn,
   thoseInPlace,
   whenWhole,
+  withSlashes,
 } from '@goodvibes/sandbox';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { isSensitiveByOtherName, isSensitiveWorkspaceFilePath } from '../sensitive-files.ts';
@@ -198,9 +199,9 @@ export function resolvePluginWorkspacePath(
 
   // Walk raw lexical components from canonicalRoot BEFORE `..` collapse when `rejectSymlinks` is enabled
   // so symlink components (intermediate or leaf) are always detected before `assertWithinWorkspace` dereferences them.
-  const normalizedRaw = trimmed.replaceAll('\\', '/');
-  const safeRootNorm = safeRoot.replaceAll('\\', '/').replace(/\/+$/, '');
-  const canonRootNorm = canonicalRoot.replaceAll('\\', '/').replace(/\/+$/, '');
+  const normalizedRaw = withSlashes(trimmed);
+  const safeRootNorm = withSlashes(safeRoot).replace(/\/+$/, '');
+  const canonRootNorm = withSlashes(canonicalRoot).replace(/\/+$/, '');
   let rawRel: string;
   if (trimmed === '' || trimmed === '.') {
     rawRel = '';
@@ -290,8 +291,8 @@ export function resolvePluginWorkspacePath(
   }
   if (opts?.allowedPaths && opts.allowedPaths.length > 0 && opts.pluginId && opts.trustTier) {
     const cap = opts.capability ?? 'filesystem.read';
-    assertPluginAllowedPath(opts.pluginId, lexicalRel.replaceAll('\\', '/') || '.', opts.allowedPaths, opts.trustTier, cap);
-    assertPluginAllowedPath(opts.pluginId, relFromRoot.replaceAll('\\', '/') || '.', opts.allowedPaths, opts.trustTier, cap);
+    assertPluginAllowedPath(opts.pluginId, lexicalRel || '.', opts.allowedPaths, opts.trustTier, cap);
+    assertPluginAllowedPath(opts.pluginId, relFromRoot || '.', opts.allowedPaths, opts.trustTier, cap);
   }
   return resolvedFull;
 }
@@ -645,7 +646,7 @@ export function filterPluginListDirEntries(
     const segments = normEntry.split('/').filter(Boolean);
     if (segments.some((seg) => seg === '..' || isSensitivePluginDotSegment(seg))) return false;
     if (isSensitiveWorkspaceFilePath(normEntry)) return false;
-    const entryRel = relative(canonicalRoot, join(safeDirFull, entry)).replaceAll('\\', '/');
+    const entryRel = withSlashes(relative(canonicalRoot, join(safeDirFull, entry)));
     if (entryRel === '..' || entryRel.startsWith('../')) return false;
     return !isSensitiveWorkspaceFilePath(entryRel);
   });

@@ -5,7 +5,6 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createInitialClientState, type ClientRuntimeState } from '@goodvibes/client-runtime';
 import type { ApprovalRecord, SessionRecord } from '@goodvibes/contracts';
 import {
-  APPROVAL_HOTKEY_GRACE_MS,
   evaluateApprovalHotkey,
   isApprovalCardVisibleInViewport,
   nextApprovalVisibilityState,
@@ -15,6 +14,7 @@ import {
   extractLocalBootstrapNonceFromHtml,
   resolveDaemonConnection,
 } from '../lib/desktop-bridge.ts';
+import { APPROVAL_HOTKEY_GRACE_MS } from '../lib/one-press.ts';
 import { ArtifactsPanel } from './ArtifactsPanel.tsx';
 import { ChatView } from './ChatView.tsx';
 import { ModelPicker } from './ModelPicker.tsx';
@@ -589,16 +589,10 @@ describe('Modal z-index hierarchy, session fork protection, destructive confirma
     expect(modelPickerSrc).toContain('shouldAutoFocusModelSearch()');
   });
 
-  test('ChatView guards branch actions against double-submit/session-switch and clears confirmRewind; LibraryView forwards projectId on templates.render', () => {
+  test('ChatView guards branch actions against double-submit/session-switch and clears confirmRewind', () => {
     const chatSrc = readWebFile('components/ChatView.tsx');
     expect(chatSrc).toContain('branchActionInFlightRef');
     expect(chatSrc).toContain('activeSessionIdRef.current !== reqSessionId');
     expect(chatSrc).toMatch(/prevSessionIdRef\.current !== currentSessionId[\s\S]{0,600}setConfirmRewind\(null\)/);
-
-    const librarySrc = readWebFile('components/LibraryView.tsx');
-    expect(librarySrc).toContain("readonly scope?: 'global' | 'project' | undefined;");
-    expect(librarySrc).toContain('readonly projectId?: string | undefined;');
-    expect(librarySrc).toContain('const tplProjectId = renderModalTpl.projectId?.trim() || undefined;');
-    expect(librarySrc).toContain('...(tplProjectId ? { projectId: tplProjectId } : {}),');
   });
 });

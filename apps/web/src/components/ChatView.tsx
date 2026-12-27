@@ -59,7 +59,6 @@ import { holdsOnlyStarted } from '@goodvibes/contracts/message-parts';
 import { standsInMessage } from '@goodvibes/contracts/rpc-parts';
 import { costText, type Cost } from '@goodvibes/contracts/usage';
 import {
-  APPROVAL_HOTKEY_GRACE_MS,
   createRafVisibilityScheduler,
   evaluateApprovalHotkey,
   hasBlockingApprovalOverlay,
@@ -67,44 +66,48 @@ import {
   isApprovalHotkeyTargetBlocked,
   nextApprovalVisibilityState,
 } from '../lib/approval-hotkey-guard.ts';
+import { isPasskeyMissing } from '../lib/asking-in-turn.ts';
 import { collectBranchLineage } from '../lib/branch-lineage.ts';
+import { useChatHistory, useKeptMatch } from '../lib/chat-history.ts';
+import { evaluateChatSearchKeydown } from '../lib/chat-keys.ts';
 import { useChatScroll } from '../lib/chat-scroll.ts';
-import { aboutToChange } from '../lib/click-place.ts';
 import {
-  ClientStore,
   useBackgroundWorkLine,
-  useClientStore,
-  useConnectionState,
-  useDriverState,
   useElsewhereLine,
-  useHasCursor,
   useIsSessionCurrent,
   useIsSessionLoaded,
   useIsStopping,
-  useOlderMessageCount,
-  usePendingApprovals,
-  usePendingSecretPrompts,
-  usePermissionState,
   useReplyNotes,
   useSessionLastUsage,
-  useSessionList,
-  useSessionMessages,
   useSessionNotes,
   useSessionQueued,
   useSuggestedNextMessage,
   useThinkingByMessage,
+} from '../lib/chat-state.ts';
+import { aboutToChange } from '../lib/click-place.ts';
+import {
+  ClientStore,
+  useClientStore,
+  useConnectionState,
+  useDriverState,
+  useHasCursor,
+  useOlderMessageCount,
+  usePendingApprovals,
+  usePendingSecretPrompts,
+  usePermissionState,
+  useSessionList,
+  useSessionMessages,
 } from '../lib/client-store.ts';
-import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
 import { captureDesktopScreenshot } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, noteAnswered, settleSending, useDraft, type DraftFile, type Edited, type Sending } from '../lib/drafts.ts';
+import { blobAsBase64 } from '../lib/file-bytes.ts';
 import { droppedFiles, pastedFiles } from '../lib/given-files.ts';
 import { hasSignedOutSince } from '../lib/kept-drafts.ts';
 import { lazy, loadPart } from '../lib/lazy-part.ts';
 import { intoView, keepFocus } from '../lib/list-over-box.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { keepNoticesAbove } from '../lib/notice-place.ts';
-import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
 import { missingTurns, ownTurnPlaces, searchFor } from '../lib/own-turns.ts';
 import { placeBefore, useHoldPage, useKeptPlace, usePlaceState } from '../lib/page-place.ts';
 import {
@@ -115,10 +118,10 @@ import {
 } from '../lib/plugin-slash-commands.ts';
 import { mayDoEverything } from '../lib/rights.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
-import { blobAsBase64, isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
+import { isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { MOD_KEY } from '../lib/shortcut-registry.ts';
-import { isPasskeyMissing, isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { isTouchEnter, useTouch } from '../lib/touch-keyboard.ts';
 import {
   loadPersistedTurnFailures,
@@ -905,7 +908,6 @@ export function ChatView(props: {
         cardVisible,
         shownAt: hotkeyApprovalShownAtRef.current,
         now: Date.now(),
-        graceMs: APPROVAL_HOTKEY_GRACE_MS,
         scopes: approvalChoices(hotkeyApproval),
       });
       if (!decision) return;

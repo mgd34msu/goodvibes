@@ -617,7 +617,7 @@ export function PersonalView(props: {
                 <strong>Purchases{purchasesWaiting > 0 ? ` (${purchasesWaiting} waiting for you)` : ''}</strong>
                 <ReadingLine reading={readings['purchases']} what="The purchases" onLoad={() => void loadPurchases({ isByPerson: true })} />
                 {purchaseList?.purchases && (purchaseList.purchases.length === 0 ? (
-                  <div className="gv-muted" style={{ fontSize: 12 }}>The agent has bought nothing yet.</div>
+                  isUpToDate('purchases') && <div className="gv-muted" style={{ fontSize: 12 }}>The agent has bought nothing yet.</div>
                 ) : (
                   purchaseList.purchases.map((purchase) => {
                     const note = purchaseNote(purchase);

@@ -1730,6 +1730,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       runningHooks,
       exposure,
       pageContexts: new PageContexts(),
+      askedReplies: new Map(),
       formerSummaries,
       bootRollback,
       autoUpdater,

@@ -8,6 +8,7 @@ import { endOfAnswer } from './answer-end.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import { LevelOfRequest, type AskedLevel } from './thinking-levels.ts';
+import { isAboutField, isWishRefused, shorter, wishFor, type WishedFields } from './wished-fields.ts';
 import {
   asRecord,
   classifyOpenAiErrorStatus,
@@ -35,9 +36,12 @@ import {
 
 /** The models of a connection that refused `stream_options`, so that the next request leaves them out at once. */
 const WITHOUT_STREAM_OPTIONS = new Set<string>();
+/** The models that take the longest answer only under its newer name, `max_completion_tokens`. */
+const WITH_NEWER_LIMIT = new Set<string>();
 
 export function forgetStreamOptions(): void {
   WITHOUT_STREAM_OPTIONS.clear();
+  WITH_NEWER_LIMIT.clear();
 }
 
 /** GitHub Copilot wants to know who asks, and of a request with files that it has some. */
@@ -82,6 +86,8 @@ export interface OpenAiOptions {
   readonly customProviderIds?: ReadonlySet<string> | undefined;
   /** How long the answer can be. Without it the provider decides. */
   readonly longestAnswer?: number | undefined;
+  /** What a program asks for with the request. */
+  readonly wished?: WishedFields | undefined;
   /** No list knows whether the model takes the thinking level. */
   readonly isLevelUnsure?: boolean | undefined;
   /** The provider takes the request, with this thinking level. */
@@ -180,7 +186,6 @@ export async function callOpenAiCompatible(
     stream: true,
     stream_options: { include_usage: true },
     ...(tools.length > 0 ? { tools: openAiToolSchemas(tools) } : {}),
-    ...(cacheOpts?.longestAnswer !== undefined ? { max_tokens: cacheOpts.longestAnswer } : {}),
   };
   if (
     !cacheOpts?.noCacheWrite
@@ -203,6 +208,30 @@ export async function callOpenAiCompatible(
   const targetUrl = `${endpoint.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const asked = `${targetUrl} ${strippedModel}`;
   if (WITHOUT_STREAM_OPTIONS.has(asked)) delete bodyObj['stream_options'];
+  const { wished } = cacheOpts ?? {};
+  const limitField = (): string => (WITH_NEWER_LIMIT.has(asked) ? 'max_completion_tokens' : 'max_tokens');
+  let wishedLongest = wishFor(asked, limitField(), wished?.longest);
+  bodyObj['temperature'] = wishFor(asked, 'temperature', wished?.temperature);
+  const putLongest = (): void => {
+    delete bodyObj['max_tokens'];
+    bodyObj[limitField()] = shorter(cacheOpts?.longestAnswer, wishedLongest);
+  };
+  putLongest();
+  /** Whether a refused request can go out once more without a wish, or with its limit under the other name. */
+  const isWithoutWish = (refusal: unknown): boolean => {
+    if (bodyObj['max_tokens'] !== undefined && isAboutField(refusal, 'max_completion_tokens')) {
+      WITH_NEWER_LIMIT.add(asked);
+    } else if (isWishRefused(refusal, asked, limitField(), wishedLongest)) {
+      wishedLongest = undefined;
+    } else if (bodyObj['temperature'] !== undefined && isWishRefused(refusal, asked, 'temperature', wished?.temperature)) {
+      bodyObj['temperature'] = undefined;
+      return true;
+    } else {
+      return false;
+    }
+    putLongest();
+    return true;
+  };
   const level = new LevelOfRequest(`${asked}${tools.length > 0 ? ' with tools' : ''}`, firstLevel, cacheOpts?.isLevelUnsure === true);
   const putLevel = (): void => {
     if (endpoint.kind === 'openrouter') bodyObj['reasoning'] = level.current && { effort: level.current };
@@ -243,16 +272,16 @@ export async function callOpenAiCompatible(
           if (bodyObj['stream_options'] !== undefined && body.toLowerCase().includes('stream_options')) {
             if (endpoint.isConnection) WITHOUT_STREAM_OPTIONS.add(asked);
             delete bodyObj['stream_options'];
-          } else if (level.isRefused(body)) {
+          } else if (!isWithoutWish(err)) {
+            if (!level.isRefused(body)) throw err;
             putLevel();
-          } else {
-            throw err;
           }
           return request();
         }
       };
       const resp = await request();
       cacheOpts?.onTaken?.(level.taken());
+      wished?.onTaken?.(wishedLongest && shorter(cacheOpts?.longestAnswer, wishedLongest));
 
       const classified = await classifyResponseStream(resp);
       if (classified.kind !== 'sse' || !classified.stream) {

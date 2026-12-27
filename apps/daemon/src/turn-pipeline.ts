@@ -2518,6 +2518,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             userMessageId: ctx.userMessageId,
             assistantMessageId: ctx.assistantMessageId,
             ...(driver.id === 'native' ? {
+              asked: daemon.askedReplies.get(ctx.userMessageId),
               userText: sink.getMessage(ctx.userMessageId)?.content ?? ctx.prompt,
               lastModel: sink.lastMessage(ctx.session.id, (m) => m.role === 'assistant' && m.model !== undefined && m.id !== ctx.assistantMessageId)?.model,
             } : {}),

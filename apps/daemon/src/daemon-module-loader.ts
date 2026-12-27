@@ -508,19 +508,24 @@ export function populateOptInCatalog(deps: {
     deleteSessionProvenance,
   } = deps;
 
-  /** The run of a workflow whose step a session works on. */
+  /** The run of a workflow whose step a session works on, also as an agent that was started there. */
   const workflowRunOf = (sessionId: string): string | undefined => {
     if (live.daemonStopped || sink.isClosed()) return undefined;
-    const trimmed = sessionId.trim();
-    if (!trimmed) return undefined;
     try {
-      const row = sink.db.query<{ run_id: string }, [string]>(
+      const runOf = sink.db.query<{ run_id: string }, [string]>(
         'SELECT run_id FROM daemon_workflow_run_sessions WHERE session_id = ? ORDER BY created_at DESC LIMIT 1',
-      ).get(trimmed);
-      return row?.run_id?.trim() || undefined;
-    } catch {
-      return undefined;
-    }
+      );
+      const seen = new Set<string>();
+      let at: string | undefined = sessionId.trim();
+      while (at && !seen.has(at)) {
+        const runId = runOf.get(at)?.run_id.trim();
+        if (runId) return runId;
+        seen.add(at);
+        // A chat that was branched off names the one it came from too, and doesn't work for it.
+        at = delegationDepth.has(at) ? sink.getSession(at)?.parentSessionId : undefined;
+      }
+    } catch { /* the database is closed, because GoodVibes ends */ }
+    return undefined;
   };
 
   const messageSharing = daemonCtx.clusterBridges?.messages;

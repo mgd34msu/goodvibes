@@ -21,6 +21,25 @@ export interface SecretFillExecutionResult {
   readonly problem?: 'moved' | 'unseen' | undefined;
 }
 
+/** A frame of a page as an order is sent from it and answered in it. */
+export interface CheckoutFrame extends FrameOnPage {
+  /** Stays the same while the frame is on the page. */
+  readonly id: string;
+  readonly text: string;
+  /** A person can see the place where it sits in the page. */
+  readonly isSeen: boolean;
+  /** The card was filled into it, and nothing was loaded into it since. */
+  readonly holdsCard: boolean;
+  /** Its controls, by the refs they had when the page was looked at last. */
+  readonly refs: readonly string[];
+}
+
+export interface CheckoutFrames {
+  readonly frames: readonly CheckoutFrame[];
+  /** The card was filled into a frame, and that one is gone or was loaded anew. */
+  readonly isCardGone: boolean;
+}
+
 /**
  * Structural browser checkout port — zero import coupling to `@goodvibes/mod-browser`.
  */
@@ -64,6 +83,8 @@ export interface CheckoutBrowserEngine {
   frameOfControl?(pageId: string, ref: string): FrameOnPage | undefined;
   /** The frames of a page that have a field for a card in them. */
   framesWithCardFields?(pageId: string, sessionId: string): Promise<readonly FrameOnPage[]>;
+  /** The frames of a page with their texts, as an order is sent from them and answered in them. */
+  checkoutFrames?(pageId: string, sessionId: string): Promise<CheckoutFrames>;
   /**
    * Non-RPC in-process capability for `BrowserCheckoutDriver`: enforces session ownership
    * and returns scrubbed checkout text on secret-contained pages strictly for internal verification.
@@ -72,6 +93,8 @@ export interface CheckoutBrowserEngine {
     readonly url: string;
     readonly title: string;
     readonly textExcerpt: string;
+    /** The texts of the frames that the page itself fills. Those of others come with `checkoutFrames`. */
+    readonly frameTexts?: readonly string[] | undefined;
     readonly controls: ReadonlyArray<{
       readonly ref: string;
       readonly tag: string;
@@ -103,12 +126,18 @@ export interface CheckoutBrowserEngine {
   } | undefined;
   /** Answers it as part of the approved purchase. */
   answerCheckoutBox?(pageId: string, sessionId: string, accept: boolean): Promise<void>;
-  /** Non-RPC in-process capability authorizing an approved checkout submit with an unforgeable payment-flow token. */
+  /**
+   * Non-RPC in-process capability authorizing an approved checkout submit with an unforgeable payment-flow token.
+   * `frame` is set for a button in a frame, and `expectedOrigin` is that of the frame then.
+   */
   submitApprovedCheckoutRef?(
     pageId: string,
     ref: string,
     sessionId?: string,
-    options?: { readonly expectedOrigin?: string | undefined },
+    options?: {
+      readonly expectedOrigin?: string | undefined;
+      readonly frame?: Pick<CheckoutFrame, 'url' | 'holdsCard'> | undefined;
+    },
   ): Promise<{
     readonly ok: boolean;
     readonly url?: string | undefined;

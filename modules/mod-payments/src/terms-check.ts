@@ -25,6 +25,10 @@ export interface ShownTerms {
 export interface TermsReading {
   readonly ok: boolean;
   readonly reason: string;
+  /** What it names as the total to pay, when that isn't the approved one. */
+  readonly otherTotal?: string | undefined;
+  /** It shows no total and no amount that is higher than the approved one, so another place can show that. */
+  readonly hasNoTotal?: boolean | undefined;
 }
 
 // Explicitly labeled payable grand/order totals count only in the checkout BODY (never letting
@@ -112,7 +116,8 @@ function readTerms({ title, text, totalMinor: expectedMinor, currency, shop }: S
   const titleLines = readLines(cleanTitle);
   const bodyLines = readLines(cleanBody);
 
-  const refuse = (reason: string): TermsReading => ({ ok: false, reason });
+  let otherTotal: string | undefined;
+  const refuse = (reason: string): TermsReading => ({ ok: false, reason, otherTotal });
   const higherThanApproved = (minor: MinorUnits): TermsReading => refuse(
     `Checkout total mismatch: page displays ${formatMinorUnits(minor, currency)}, expected approved total ${expectedFormatted}.`,
   );
@@ -181,6 +186,8 @@ function readTerms({ title, text, totalMinor: expectedMinor, currency, shop }: S
     }
   }
 
+  if (sawForeignCurrencyOnTotalLine) otherTotal = 'a total in another currency';
+  else if (labeledTotalMismatch !== undefined) otherTotal = formatMinorUnits(labeledTotalMismatch, currency);
   if (sawForeignCurrencyOnTotalLine) {
     return refuse(`Checkout total currency mismatch: total line displays a different currency than approved ${currency} (${expectedFormatted})`);
   }
@@ -215,10 +222,14 @@ function readTerms({ title, text, totalMinor: expectedMinor, currency, shop }: S
   if (!hasLabeledTotal) {
     // Fallback when page has no explicit payable total label: require a boundary-checked whole
     // monetary token in the body (never title-only or substring) and refuse if any higher amount appears.
-    if (!extractMonetaryMinorValues(cleanBody, currency).includes(expectedMinor)) {
-      return refuse(`Approved total ${expectedFormatted} is not visibly shown as a whole amount on the checkout page before submission`);
-    }
     const highest = extractMonetaryMinorValues(combined, currency).reduce((most, amount) => Math.max(most, amount), 0);
+    if (!extractMonetaryMinorValues(cleanBody, currency).includes(expectedMinor)) {
+      const isHigher = highest > expectedMinor + totalDiscountMinor;
+      return {
+        ...refuse(`Approved total ${expectedFormatted} is not visibly shown as a whole amount on the checkout page before submission${isHigher ? `, and the page shows ${formatMinorUnits(highest, currency)}` : ''}`),
+        hasNoTotal: !isHigher,
+      };
+    }
     return highest > expectedMinor
       ? refuse(`Checkout page shows a higher amount (${formatMinorUnits(highest, currency)}) than approved total ${expectedFormatted} without an explicit matching total label`)
       : approved;

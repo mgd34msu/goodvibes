@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { firstChars } from '@goodvibes/contracts';
 import { CALL_LIMIT_MS, withCallLimit } from '@goodvibes/judgment';
 import { browserCredentialPageBattery } from './batteries.ts';
@@ -8,7 +9,7 @@ import {
   type BrowserHistoryItem,
   type BrowserHistoryProfile,
 } from './history-readers.ts';
-import { isFrameSeen } from './frames.ts';
+import { isFrameSeen, markCardFrame } from './frames.ts';
 import {
   executeSecretFillBatch,
   type FieldProblem,
@@ -260,6 +261,7 @@ export async function fillSecretBatchImpl(
       `;
       };
 
+      const cardMark = randomUUID();
       /**
        * Looks at a field in a frame, and with `forms` types one of them into it. What it is allowed to go into is checked in the
        * frame itself and in the same run: its address is the one that was looked at, and the field is there and can be seen.
@@ -279,7 +281,7 @@ export async function fillSecretBatchImpl(
           if (!el) return 'missing';
           ${SEEN_HELPER}
           if (!isSeen(el)) return 'unseen';
-          ${forms === undefined ? 'return \'found\';' : `${TYPE_HELPER} return typeInto(el, ${JSON.stringify(forms)}, ${JSON.stringify(!TEXT_FIELDS.has(fieldName ?? ''))}) ? 'typed' : 'rejected';`}
+          ${forms === undefined ? 'return \'found\';' : `${markCardFrame(cardMark)} ${TYPE_HELPER} return typeInto(el, ${JSON.stringify(forms)}, ${JSON.stringify(!TEXT_FIELDS.has(fieldName ?? ''))}) ? 'typed' : 'rejected';`}
         })()`;
         const { evalRes, frameUrl } = await host.evaluateInIsolatedWorld(cdp, expr, placed.address);
         if (frameUrl !== undefined && frameUrl !== placed.url) return 'moved';
@@ -333,12 +335,14 @@ export async function fillSecretBatchImpl(
               filledSelectors.add(resolvedSel);
               host.secretFilledSelectorsByPage.set(pageId, filledSelectors);
               if (frame) {
+                host.cardMarks.set(pageId, cardMark);
                 const answer = await inFrame(frame, fieldName, formsOf(fieldName, value)).catch((): FrameFieldAnswer => 'rejected');
                 // The frame was gone or changed at the last moment, before anything was typed.
                 if (answer !== 'typed' && answer !== 'rejected') typedAny = hadTyped;
                 // A frame that is just leaving takes nothing any more.
                 return asProblem(answer === 'rejected' && await lookInFrame(frame, fieldName) === 'moved' ? 'moved' : answer);
               }
+              if (fieldName === 'number') host.cardMarks.delete(pageId);
               const forms = formsOf(fieldName, value);
               const short = forms.at(-1)!;
               const expr = `(() => {

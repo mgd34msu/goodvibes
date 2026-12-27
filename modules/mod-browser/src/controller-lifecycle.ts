@@ -1489,6 +1489,7 @@ export function closePageImpl(
     host.internalControlSelectors.delete(pageId);
     host.controlFrames.delete(pageId);
     host.controlRefs.delete(pageId);
+    host.cardMarks.delete(pageId);
     host.pageTexts.delete(pageId);
     host.openedTabs.delete(pageId);
     const cleanupCb = host.pageCleanupCallbacks.get(pageId);
@@ -1617,6 +1618,7 @@ export async function clearPagesImpl(
     host.internalControlSelectors.clear();
     host.controlFrames.clear();
     host.controlRefs.clear();
+    host.cardMarks.clear();
     host.pageTexts.clear();
     host.openedTabs.clear();
     host.secretFilledPages.clear();

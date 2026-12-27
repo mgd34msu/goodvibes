@@ -1623,10 +1623,12 @@ export function createPaymentsModule(
         inFlightSubmitPages.add(pageKey);
         try {
           const driver = new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort, options?.orderAnswerTiming);
-          const preTerms = await driver.pageShowsApprovedTerms({ pageId: p.pageId, decision });
+          const preTerms = await driver.pageShowsApprovedTerms({ pageId: p.pageId, decision, submitRef: p.submitRef });
           if (!preTerms.ok) {
             getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', preTerms.reason);
-            const reason = methodName === 'payments_window_submit_order' ? `${preTerms.reason} ${CHANGED_TOTAL_STEPS}` : preTerms.reason;
+            if (preTerms.isCardGone) redactor.clearFilledCardBinding(p.sessionId, p.pageId);
+            const isAboutTotal = methodName === 'payments_window_submit_order' && !preTerms.isAboutButton;
+            const reason = isAboutTotal ? `${preTerms.reason} ${CHANGED_TOTAL_STEPS}` : preTerms.reason;
             return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
           }
           if (inFlightFillWindows.has(p.windowId) || inFlightFillPages.has(pageKey)) {
@@ -2056,7 +2058,7 @@ export function createPaymentsModule(
       const toolSubmitOrderSchema = checkoutSubmitSchema.omit({ sessionId: true });
       ctx.registerTool?.({
         name: 'payments_window_submit_order',
-        description: 'Send the order of an approved purchase, once, after the card is filled in; submitRef is the shop\'s order button. The page has to show the shop and the total the purchase was opened with. Waits for the shop\'s answer and records the purchase. Nothing has to be asked before it.',
+        description: 'Send the order of an approved purchase, once, after the card is filled in; submitRef is the shop\'s order button, or the one in the frame that the card was filled into. The page or that frame has to show the total the purchase was opened with. Waits for the shop\'s answer and records the purchase. Nothing has to be asked before it.',
         riskClass: 'admin',
         inputSchema: toolSubmitOrderSchema,
         activityLabel: () => 'Sending the order',

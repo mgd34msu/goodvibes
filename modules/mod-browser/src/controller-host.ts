@@ -79,6 +79,8 @@ export interface BrowserControllerHost {
   readonly controlFrames: Map<string, Map<string, PlacedFrame>>;
   /** For each page, the ref of every control in the last snapshot with what it was called, and the highest number given so far. */
   readonly controlRefs: Map<string, { readonly last: number; readonly refs: ReadonlyMap<string, string>; readonly names: Map<string, KnownName> }>;
+  /** For each page with the card in a frame, what that frame was marked with when the card was typed into it. */
+  readonly cardMarks: Map<string, string>;
   /** The whole text of the pages that were read without a browser. */
   readonly pageTexts: Map<string, string>;
   /** For each page, the tabs it opened that have not been reported yet. */

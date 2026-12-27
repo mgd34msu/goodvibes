@@ -10,6 +10,8 @@ import {
   type ApprovedCheckoutDecision,
   type CardFieldSelectors,
   type CheckoutBrowserEngine,
+  type CheckoutFrame,
+  type CheckoutFrames,
   type FillCardResult,
 } from './fill-card.ts';
 import { formatMinorUnits } from './money.ts';
@@ -17,11 +19,13 @@ import {
   ORDER_IS_MISSING,
   ORDER_OUTCOMES,
   waitForOrderAnswer,
+  wholeText,
   type OrderAnswer,
   type OrderAnswerTiming,
   type OrderListReading,
   type OrderReading,
 } from './order-answer.ts';
+import { answeringPlaces, placeOfButton, readTotal } from './order-frames.ts';
 import { readPage } from './page-reading.ts';
 import { firstChars } from '@goodvibes/contracts';
 import type { PurchaseWindowRecord } from './checkout-flow.ts';
@@ -36,8 +40,25 @@ export interface SubmitOrderResult {
   readonly reason: string;
 }
 
+export interface TermsCheck {
+  readonly ok: boolean;
+  readonly reason: string;
+  readonly textExcerpt?: string | undefined;
+  /** The origin of the page, or of the frame that the order button lies in. */
+  readonly origin?: string | undefined;
+  readonly url?: string | undefined;
+  readonly title?: string | undefined;
+  readonly frame?: CheckoutFrame | undefined;
+  /** What was shown before the order, so that the answer to it can be told from that. */
+  readonly before?: Parameters<typeof waitForOrderAnswer>[0]['before'] | undefined;
+  /** The order can't be sent with this button. The total is right. */
+  readonly isAboutButton?: boolean | undefined;
+  /** The fields that the card was filled into are empty again. */
+  readonly isCardGone?: boolean | undefined;
+}
+
 /** An order that was sent stays sent: when its answer can't be read, what became of it is unclear. */
-const readAnswer = (title: string, text: string): Promise<OrderReading | null> => readPage('readOrderAnswer', title, text).catch(() => null);
+const readAnswer = (title: string, text: string, isService?: boolean): Promise<OrderReading | null> => readPage('readOrderAnswer', title, text, isService).catch(() => null);
 
 /**
  * Browser checkout automation driver.
@@ -79,19 +100,14 @@ export class BrowserCheckoutDriver {
   }
 
   /**
-   * Verify that the current checkout page displays the approved merchant domain and approved total.
+   * Whether the page is the shop's and shows the approved total, and with `submitRef` whether the order can be sent with
+   * that button.
    */
   async pageShowsApprovedTerms(params: {
     readonly pageId: string;
     readonly decision: ApprovedCheckoutDecision;
-  }): Promise<{
-    readonly ok: boolean;
-    readonly reason: string;
-    readonly textExcerpt?: string | undefined;
-    readonly origin?: string | undefined;
-    readonly url?: string | undefined;
-    readonly title?: string | undefined;
-  }> {
+    readonly submitRef?: string | undefined;
+  }): Promise<TermsCheck> {
     if (this.engine.assertPageOwnedBySession) {
       try {
         this.engine.assertPageOwnedBySession(params.pageId, params.decision.sessionId);
@@ -146,15 +162,36 @@ export class BrowserCheckoutDriver {
         reason: `Page snapshot domain "${snapReg || 'unknown'}" drifted from approved checkout domain "${approvedReg}".`,
       };
     }
-    const { textExcerpt, title } = snap;
-    const { ok, reason } = await readPage('readApprovedTerms', {
-      title,
-      text: textExcerpt,
-      totalMinor: params.decision.approvedTotalMinor,
-      currency: params.decision.currency,
-      shop: approvedReg,
+    const { textExcerpt, title, frameTexts } = snap;
+    const { approvedTotalMinor: totalMinor, currency } = params.decision;
+    const read = await this.readFrames(params.pageId, params.decision.sessionId);
+    const { ok, reason } = await readTotal({
+      page: { title, text: textExcerpt, frameTexts },
+      frames: read.frames,
+      shopDomain: approvedReg,
+      approved: formatMinorUnits(totalMinor, currency),
+      readTerms: (shownTitle, text) => readPage('readApprovedTerms', { title: shownTitle, text, totalMinor, currency, shop: approvedReg }),
     }).catch((err: Error) => ({ ok: false, reason: `The checkout page could not be checked: ${err.message}` }));
-    return ok ? { ok, reason, textExcerpt, origin: verifiedOrigin, url: snap.url, title } : { ok, reason, textExcerpt };
+    if (!ok) return { ok, reason, textExcerpt };
+    const { submitRef } = params;
+    const button = submitRef === undefined ? {} : placeOfButton(submitRef, this.engine.frameOfControl?.(params.pageId, submitRef), read, approvedReg);
+    if ('refused' in button) return { ok: false, reason: button.refused, textExcerpt, isAboutButton: true, isCardGone: button.isCardGone };
+    const { frame } = button;
+    return {
+      ok,
+      reason,
+      textExcerpt,
+      origin: frame ? new URL(frame.url).origin : verifiedOrigin,
+      url: snap.url,
+      title,
+      before: { url: snap.url, title, text: wholeText(snap), elsewhere: answeringPlaces(read.frames, approvedReg) },
+      frame,
+    };
+  }
+
+  private async readFrames(pageId: string, sessionId: string): Promise<CheckoutFrames> {
+    const none = { frames: [], isCardGone: false };
+    return await this.engine.checkoutFrames?.(pageId, sessionId).catch(() => none) ?? none;
   }
 
   /**
@@ -229,8 +266,9 @@ export class BrowserCheckoutDriver {
       }
     }
 
-    const termsCheck = await this.pageShowsApprovedTerms({ pageId, decision });
+    const termsCheck = await this.pageShowsApprovedTerms({ pageId, decision, submitRef });
     if (!termsCheck.ok) {
+      if (termsCheck.isCardGone) this.redactor.clearFilledCardBinding?.(sessionId, pageId);
       return { status: 'refused', evaluatedBy: 'deterministic', reason: termsCheck.reason };
     }
     if (decision.expiresAt <= Date.now()) {
@@ -259,17 +297,15 @@ export class BrowserCheckoutDriver {
     };
     try {
       act = this.engine.submitApprovedCheckoutRef
-        ? await this.engine.submitApprovedCheckoutRef(pageId, submitRef, decision.sessionId, { expectedOrigin })
+        ? await this.engine.submitApprovedCheckoutRef(pageId, submitRef, decision.sessionId, { expectedOrigin, frame: termsCheck.frame })
         : await this.engine.actRef!(pageId, { ref: submitRef, action: 'click', confirmed: true });
     } catch (err) {
-      if (err instanceof Error && /^Refused checkout submit:/i.test(err.message)) {
-        return {
-          status: 'refused',
-          evaluatedBy: 'deterministic',
-          reason: scrub(err.message),
-        };
-      }
-      throw err;
+      if (!(err instanceof Error && /^Refused checkout submit:/i.test(err.message))) throw err;
+      // The frame can have been loaded anew at the last moment.
+      const now = termsCheck.frame && placeOfButton(submitRef, termsCheck.frame, await this.readFrames(pageId, sessionId), decision.approvedDomain);
+      const isCardGone = now !== undefined && 'refused' in now && now.isCardGone;
+      if (isCardGone) this.redactor.clearFilledCardBinding?.(sessionId, pageId);
+      return { status: 'refused', evaluatedBy: 'deterministic', reason: isCardGone ? now.refused : scrub(err.message) };
     }
     if (!act.ok) {
       const safeUrl = act.url ? scrub(act.url) : undefined;
@@ -286,7 +322,8 @@ export class BrowserCheckoutDriver {
       engine: this.engine,
       pageId,
       sessionId: decision.sessionId,
-      before: { url: termsCheck.url ?? '', title: termsCheck.title ?? '', text: termsCheck.textExcerpt ?? '' },
+      before: termsCheck.before ?? { url: '', title: '', text: '', elsewhere: [] },
+      readElsewhere: async () => answeringPlaces((await this.readFrames(pageId, sessionId)).frames, decision.approvedDomain),
       readAnswer,
       belongsToOrder: (question) => readPage('belongsToApprovedOrder', question, decision.approvedTotalMinor, decision.currency).catch(() => false),
       scrub,
@@ -297,7 +334,8 @@ export class BrowserCheckoutDriver {
     const rawResultUrl = answer.url ?? act.url ?? this.engine.getPageUrl(pageId);
     const url = rawResultUrl ? scrub(rawResultUrl) : undefined;
 
-    if (!answer.text && answer.refusedQuestion !== undefined) {
+    const elsewhere = answer.elsewhere ?? [];
+    if (!answer.text && elsewhere.length === 0 && answer.refusedQuestion !== undefined) {
       return {
         status: 'refused',
         evaluatedBy: 'deterministic',
@@ -306,7 +344,15 @@ export class BrowserCheckoutDriver {
         reason: `The shop asked "${firstChars(answer.refusedQuestion, 300)}". That is not part of the approved purchase, so it was answered with Cancel.`,
       };
     }
-    return this.judgeAnswer({ ...answer, title, url });
+    // What shows the outcome by its wording comes first, and the page before the frames in it.
+    const onPage = { url, title, text: answer.text, reading: answer.reading };
+    const inFrames = elsewhere.map(({ text, reading }) => ({ url, title, text, reading }));
+    const said = [onPage, ...inFrames].sort((a, b) => Number(b.reading !== undefined) - Number(a.reading !== undefined));
+    for (const each of said) {
+      const res = await this.judgeAnswer(each);
+      if (res.status !== 'unclear') return res;
+    }
+    return { status: 'unclear', evaluatedBy: 'deterministic', url, title, reason: ORDER_OUTCOMES.unclear };
   }
 
   /**

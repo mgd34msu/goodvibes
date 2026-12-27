@@ -509,16 +509,15 @@ export class PaymentVaultStore {
     if (this.redactor?.containsLiveMaterial(rule.merchantPattern)) {
       throw new Error('This limit was not saved, because the address of the shop has a card number in it. Take that out.');
     }
-    const merchantPattern = this.withoutStoredCards(rule.merchantPattern).toLowerCase();
-    if (!merchantPattern) throw new Error('Standing rule merchantPattern cannot be empty');
-    const domainPart = merchantPattern.startsWith('*.') ? merchantPattern.slice(2) : merchantPattern;
-    const validDomainRe = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$/;
-    if (!domainPart || !validDomainRe.test(domainPart) || !registrableDomain(domainPart)) {
-      throw new Error(
-        `Invalid standing rule merchantPattern "${rule.merchantPattern}": must be a valid domain or "*.<registrable-domain>" (bare wildcards and public suffixes are refused).`,
-      );
+    const typed = this.withoutStoredCards(rule.merchantPattern).trim();
+    const all = typed.startsWith('*.') ? '*.' : '';
+    const address = typed.slice(all.length);
+    // As it is copied from the browser, or only the name
+    const domain = extractCanonicalHostname(address.includes('://') ? address : `https://${address}`);
+    if (!registrableDomain(domain)) {
+      throw new Error(`"${typed}" is not the address of one shop. Enter it such as shop.example.com, or *.example.com for all its addresses.`);
     }
-    return { merchantPattern, maxAmountUsd: rule.maxAmountUsd, profileId: rule.profileId };
+    return { merchantPattern: `${all}${domain}`, maxAmountUsd: rule.maxAmountUsd, profileId: rule.profileId };
   }
 
   addStandingRule(rule: Omit<StandingMerchantRule, 'id'>): StandingMerchantRule {

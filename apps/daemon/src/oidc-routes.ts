@@ -19,6 +19,7 @@ import {
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   buildDefaultExportRedactionContext,
+  cookieValues,
   isAdminPrincipal,
   makeRoomForSessionEntry,
   registerPrincipalRedactionProvider,
@@ -417,8 +418,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
 
     const code = url.searchParams.get('code')?.trim() ?? '';
     const state = url.searchParams.get('state')?.trim() ?? '';
-    const txCookieState = daemon.auth.readCookieValue(req, OIDC_TX_COOKIE_NAME)?.trim() ?? '';
-    const isBegunHere = Boolean(state && txCookieState) && constantTimeEqualUtf8(state, txCookieState);
+    const isBegunHere = Boolean(state) && cookieValues(req.headers, OIDC_TX_COOKIE_NAME).some((begun) => constantTimeEqualUtf8(state, begun));
     const idpError = url.searchParams.get('error')?.trim();
     if (idpError) {
       // Anybody can write a link with any words in it, so they are shown only for a sign-in that this browser began

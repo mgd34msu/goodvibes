@@ -36,6 +36,7 @@ import {
   isRestrictedDevicePrincipal,
   PEER_DENIED_EVENT_DOMAINS,
   relayStepUpVerifiedStorage,
+  requestLoginStorage,
   requestOriginStorage,
   requestPrincipalStorage,
   requestRelayedStorage,
@@ -1236,22 +1237,25 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           ),
         );
       }
+      const login = { ...liveAuth, relayCode: req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined, isRelayed: reqIsRelayed };
       const res = await requestPrincipalStorage.run(livePrincipal, () =>
-        requestTransportStorage.run(reqTransport, () =>
-          requestRpcTransportStorage.run('http', () =>
-            requestRelayedStorage.run(reqIsRelayed, () =>
-              requestOriginStorage.run(allowedCorsOrigin, () => {
-                const invoke = () => registry.invoke(
-                  methodName,
-                  cleanParams,
-                  idempotencyKey,
-                  (method, riskClass) => auth.authorizeDaemonRpc(livePrincipal, method, riskClass),
-                  toPrincipalIdempotencyScope(livePrincipal),
-                  typeof rec['callId'] === 'string' && rec['callId'].length <= 256 ? rec['callId'] : undefined,
-                );
-                // A step run for another machine ends when that machine drops the request.
-                return methodName === 'workflows.executeStep' ? stepCallStorage.run({ signal: req.signal }, invoke) : invoke();
-              }),
+        requestLoginStorage.run(login, () =>
+          requestTransportStorage.run(reqTransport, () =>
+            requestRpcTransportStorage.run('http', () =>
+              requestRelayedStorage.run(reqIsRelayed, () =>
+                requestOriginStorage.run(allowedCorsOrigin, () => {
+                  const invoke = () => registry.invoke(
+                    methodName,
+                    cleanParams,
+                    idempotencyKey,
+                    (method, riskClass) => auth.authorizeDaemonRpc(livePrincipal, method, riskClass),
+                    toPrincipalIdempotencyScope(livePrincipal),
+                    typeof rec['callId'] === 'string' && rec['callId'].length <= 256 ? rec['callId'] : undefined,
+                  );
+                  // A step run for another machine ends when that machine drops the request.
+                  return methodName === 'workflows.executeStep' ? stepCallStorage.run({ signal: req.signal }, invoke) : invoke();
+                }),
+              ),
             ),
           ),
         ),

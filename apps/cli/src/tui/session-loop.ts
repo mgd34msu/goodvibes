@@ -157,7 +157,8 @@ import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts'
 import { openProviderForm } from './provider-form.ts';
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
-import { copyEnded, copyToClipboard, formatCopyReceipt } from './selection-clipboard.ts';
+import { JUST_SHOWN_MS } from './one-press.ts';
+import { copyEnded, copyToClipboard, formatCopyReceipt, stopCopying } from './selection-clipboard.ts';
 import { isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
@@ -3600,6 +3601,17 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       process.stdin.pause();
     }
     process.stdout.off('resize', onResize);
+    const closingSince = Date.now();
+    /** Ctrl+C is often pressed twice, and a shell passes on that its window was closed: neither cuts off what is still to be written. */
+    const endNow = (): void => {
+      if (Date.now() - closingSince < JUST_SHOWN_MS) return;
+      stopCopying();
+      process.exit(130);
+    };
+    const isClosingAlready = (): void => {};
+    process.on('SIGINT', endNow);
+    process.on('SIGTERM', endNow);
+    process.on('SIGHUP', isClosingAlready);
     process.off('SIGINT', onSigint);
     process.off('SIGTERM', onSigterm);
     process.off('SIGHUP', onSighup);
@@ -3616,7 +3628,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     await stopSending(tui.client);
     await answerSoon(tui.client, Promise.all(tui.notesOnTheWay));
     // Without the app the program for the clipboard would only get a part of the text
-    await copyEnded();
+    await copyEnded(() => { process.stderr.write('What you copied is still being put on the clipboard. Ctrl+C stops that.\n'); });
     keepAllUnsent(tui, kept);
+    process.off('SIGINT', endNow);
+    process.off('SIGTERM', endNow);
+    process.off('SIGHUP', isClosingAlready);
   });
 }

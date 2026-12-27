@@ -1,5 +1,5 @@
 /** A page of a dev server. It takes as long as the dev server takes, and one that comes over the relay is shown as far as it has arrived. */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type Ref } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { fetchRelayedPreviewDocument, type PreviewPart, type RelayedPreviewDocument } from '../lib/preview-tunnel-client.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -15,9 +15,10 @@ interface PreviewPageProps {
  * One that the browser can load itself. From a dev server at an address of its own it keeps the rights of that address,
  * without which it gets no module scripts (Vite) and no storage. They reach nothing of the web app, which has another one.
  */
-export function FramedPreview({ url, isFromService, title, viewportMode }: PreviewPageProps & {
+export function FramedPreview({ url, isFromService, title, viewportMode, ref }: PreviewPageProps & {
   readonly url: string;
   readonly isFromService: boolean;
+  readonly ref?: Ref<HTMLIFrameElement> | undefined;
 }) {
   const [isThere, setIsThere] = useState(false);
   const isApart = !isFromService && new URL(url).origin !== globalThis.location?.origin;
@@ -26,6 +27,7 @@ export function FramedPreview({ url, isFromService, title, viewportMode }: Previ
       {!isThere && <div className="gv-card gv-muted" role="status">Loading the page…</div>}
       <div className={`gv-preview-frame-wrap ${viewportMode}`}>
         <iframe
+          ref={ref}
           title={title}
           src={url}
           sandbox={isApart ? 'allow-scripts allow-forms allow-same-origin' : 'allow-scripts allow-forms'}

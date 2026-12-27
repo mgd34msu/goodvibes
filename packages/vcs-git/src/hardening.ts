@@ -1054,8 +1054,33 @@ export function waysOfPerson(folder: string): { readonly text: string; readonly 
   return { text: ways.map(({ key, value }) => lineFor(key, value)).join(''), files: files.filter((file) => isAbsolute(file)) };
 }
 
+/** How the settings of the person can sign in without a program, and what takes that back. */
+const SIGN_INS: ReadonlyArray<readonly [name: string, value: keyof typeof OVERRULED_BY]> = [
+  ['cookieFile', ''], ['extraHeader', ''], ['emptyAuth', 'false'], ['delegation', 'none'], ['proactiveAuth', 'none'],
+];
+
+/** The safety flags for a run that signs in as the person. What the repository says about that stays overruled. */
+export function withOwnSignIns(flags: readonly string[]): readonly string[] {
+  const left = [...flags];
+  for (const [name, value] of SIGN_INS) {
+    const at = left.indexOf(`http.${name}=${value}`);
+    if (at > 0) left.splice(at - 1, 2);
+  }
+  return left;
+}
+
+/** The same for one that is to sign in nowhere: Git goes by what they say about one address, whatever is said about all. */
+export const withoutOwnSignIns = (flags: readonly string[], folder: string): readonly string[] => [
+  ...flags,
+  ...everyGitSetting(folder).flatMap(({ key }) => {
+    const [, address, last] = /^http\.([^]+)\.([^.]+)$/.exec(Buffer.from(key, 'latin1').toString()) ?? [];
+    const found = SIGN_INS.find(([name]) => name.toLowerCase() === last);
+    return found ? overrule(`http.${address}.${found[0]}`, found[1]) : [];
+  }),
+];
+
 /** What is wrong with such a setting, and what helps. */
-export const explainWay = (way: WayToServer): string =>
+export const explainWay =(way: WayToServer): string =>
   `"${way.name}" in "${way.file}" says ${SAYS[way.about]}. A command of an agent can have written that, so GoodVibes only takes it from your own settings. `
   + `If it is right, put it there too, with the same value: git config --global ${/^[\w./:-]+$/.test(way.name) ? way.name : `'${way.name.replace(/'/g, `'\\''`)}'`} <value>`;
 
@@ -1308,6 +1333,7 @@ export interface RepositoryFilters {
   readonly files: readonly string[];
   /** The links that lead to those. */
   readonly links: readonly string[];
+  readonly ways: readonly WayToServer[];
   /** Set when it has only a part of what its commits name (`git clone --filter`). Git gets the rest from the server when it needs it. */
   readonly partial?: PartialRepository | undefined;
 }
@@ -1315,7 +1341,6 @@ export interface RepositoryFilters {
 export interface PartialRepository {
   /** What it says about the addresses of servers. */
   readonly servers: readonly ParsedConfigEntry[];
-  readonly ways: readonly WayToServer[];
   readonly hasSha256: boolean;
 }
 
@@ -1406,7 +1431,7 @@ export function buildHardenedGitArgs(
     for (const file of layout.configFiles) inspect(file, [gitDir, commonDir].includes(dirname(file)) ? { opened } : undefined);
     // What a submodule says about its servers doesn't count here.
     const [servers, ways] = [[...findings.servers], [...findings.ways]];
-    const partial = findings.isPartial ? { servers, ways, hasSha256: findings.objectFormatSha256 } : undefined;
+    const partial = findings.isPartial ? { servers, hasSha256: findings.objectFormatSha256 } : undefined;
     if (allowHttpsProtocol) {
       const mattering = ways.filter(({ about }) => about === 'proxy' || about === 'trust');
       const [own] = waysOfItsOwn(repoRoot, mattering);
@@ -1459,7 +1484,7 @@ export function buildHardenedGitArgs(
     for (const [name, value] of findings.overruled) hardenedFlags.push(...overrule(name, value));
     onRepository?.({
       layout, repoFilters: [...findings.filters], repoLfsPrograms: findings.lfsPrograms, files: [...visited.values(), ...findings.ignoreLists],
-      links: [...findings.links], partial,
+      links: [...findings.links], ways, partial,
     });
   }
 

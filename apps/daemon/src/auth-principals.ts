@@ -91,6 +91,7 @@ import {
   type RpcAuthDecision,
   type RpcAuthDenialCode,
 } from './principal-isolation.ts';
+import { isPreviewOrigin } from './preview-addresses.ts';
 import { readAllowedRemoteOrigins } from './remote-origins.ts';
 import {
   isValidWildcardOriginPattern,
@@ -289,6 +290,8 @@ export function isAllowedWsOrigin(
     readonly boundPort?: number | undefined;
     readonly boundHost?: string | undefined;
     readonly allowedRemoteOrigins?: readonly string[] | undefined;
+    /** Whether a page of a dev server is shown there, which none of `allowedRemoteOrigins` can allow. */
+    readonly isPreview?: ((origin: URL) => boolean) | undefined;
     /** Require a non-null allowed Origin (mandatory for cookie-authenticated browser requests). */
     readonly requireOrigin?: boolean | undefined;
   },
@@ -323,6 +326,7 @@ export function isAllowedWsOrigin(
     if (options?.boundPort !== undefined && ownBrowserOrigins(options.boundPort, options.boundHost).has(normalizedOrigin)) {
       return true;
     }
+    if (options?.isPreview?.(parsed)) return false;
     // Never trust spoofable request Host / X-Forwarded-Host headers; remote origins must be explicitly allowlisted
     const h = parsed.hostname.toLowerCase();
     for (const allowed of options?.allowedRemoteOrigins ?? []) {
@@ -355,7 +359,9 @@ export function isAllowedWsOrigin(
   }
 }
 
-export function securityHeaders(): Record<string, string> {
+/** `previews` is where the page may show previews besides this computer, as rules name it. */
+export function securityHeaders(previews: readonly string[] = []): Record<string, string> {
+  const frames = ['http://127.0.0.1:*', 'http://localhost:*', ...previews].join(' ');
   return {
     'x-content-type-options': 'nosniff',
     'x-frame-options': 'SAMEORIGIN',
@@ -363,7 +369,7 @@ export function securityHeaders(): Record<string, string> {
     // W3C CSP3 host-source grammar forbids IPv6 bracket literals (`[::1]`); `'self'` already covers same-origin HTTP/WS on IPv6 loopback.
     // The page of a plugin's panel is bound by these rules too, and its fonts are written into it.
     'content-security-policy':
-      "default-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*; media-src 'self' data: blob:; connect-src 'self' https: wss: ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; frame-src 'self' http://127.0.0.1:* http://localhost:*;",
+      `default-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*; media-src 'self' data: blob:; connect-src 'self' https: wss: ws://127.0.0.1:* ws://localhost:* ${frames}; frame-src 'self' ${frames};`,
   };
 }
 
@@ -500,6 +506,14 @@ export type ResolvedRequestAuth = {
   readonly authSource?: ResolvedAuthSource | undefined;
   readonly cookieId?: string | undefined;
 };
+
+/** What a call came with. Whatever stays open after it can end together with the sign-in. */
+export interface CallLogin extends Pick<ResolvedRequestAuth, 'principal' | 'authSource' | 'cookieId'> {
+  readonly rawToken?: string | undefined;
+  readonly relayCode?: string | undefined;
+  readonly isRelayed: boolean;
+}
+export const requestLoginStorage = new AsyncLocalStorage<CallLogin>();
 
 export const PEER_ALLOWED_READ_METHODS = new Set([
   'shell.snapshot',
@@ -1301,6 +1315,17 @@ export interface BrowserSessionEntry {
 /** The sign-in a share link gives a browser. It stands beside the browser's own, which it leaves alone. */
 export const SHARE_COOKIE = 'gv_share';
 
+/**
+ * Everything that was sent under this name. There may be more than one: browsers keep cookies by the name of a computer and
+ * not by the port, so that a page of a dev server there can set one too, for a longer path, and that is then sent first.
+ */
+export function cookieValues(headers: Headers, name: string): string[] {
+  return (headers.get('cookie') ?? '').split(';').flatMap((part) => {
+    const at = part.indexOf('=');
+    return at !== -1 && part.slice(0, at).trim() === name ? [part.slice(at + 1).trim()] : [];
+  });
+}
+
 /** The cookie a request is signed in with. A page that was opened with a share link says so with each of its requests. */
 export function signInCookieName(headers: Headers): string {
   const isSharePage = headers.get('x-gv-share') === '1'
@@ -1541,8 +1566,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     deps.getRemoteAccessService()?.isOfRemovedDevice(presented) === true;
   const isFromRemovedDevice = (headers: Headers): boolean => {
     const token = /^bearer\s+(.+)$/i.exec(headers.get('authorization')?.trim() ?? '')?.[1];
-    const cookieId = token ? undefined : readCookieValueFromHeaders(headers, signInCookieName(headers));
-    return (cookieId ? cookiesOfRemoved.has(cookieId) : false)
+    return (!token && cookieValues(headers, signInCookieName(headers)).some((cookieId) => cookiesOfRemoved.has(cookieId)))
       || isOfRemovedDevice({ token, relayCode: headers.get(RELAY_CODE_HEADER) ?? undefined });
   };
   /** Signs out a browser whose key isn't accepted any more. */
@@ -1892,16 +1916,8 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
   };
 
   const readCookieValueFromHeaders = (headers: Headers, name: string): string | null => {
-    const raw = headers.get('cookie');
-    if (!raw) return null;
-    for (const part of raw.split(';')) {
-      const idx = part.indexOf('=');
-      if (idx === -1) continue;
-      if (part.slice(0, idx).trim() === name) {
-        return part.slice(idx + 1).trim();
-      }
-    }
-    return null;
+    const values = cookieValues(headers, name);
+    return values.find((value) => browserSessions.has(value)) ?? values[0] ?? null;
   };
 
   const readCookieValue = (req: Request, name: string): string | null =>
@@ -1965,8 +1981,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
       }
     }
     const cookieName = signInCookieName(headers);
-    const cookieId = readCookieValueFromHeaders(headers, cookieName);
-    if (cookieId) {
+    for (const cookieId of cookieValues(headers, cookieName)) {
       const known = browserSessions.get(cookieId);
       const entry = known ?? (cookieName === SHARE_COOKIE ? deps.shareSignIns?.restore(cookieId) : undefined);
       if (entry) {
@@ -2220,6 +2235,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
       boundPort,
       boundHost: deps.host,
       allowedRemoteOrigins: readAllowedOrigins(),
+      isPreview: (origin) => isPreviewOrigin(deps.sink, origin),
       requireOrigin: false,
     });
   };
@@ -2230,7 +2246,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
   ): { readonly expectedOrigins: readonly string[]; readonly expectedRpId: string } => {
     const exactAllowedOrigins = readAllowedOrigins()
       .map((o) => o.trim().replace(/\/+$/, ''))
-      .filter((o) => o.length > 0 && !o.includes('*'));
+      .filter((o) => o.length > 0 && !o.includes('*') && !(URL.canParse(o) && isPreviewOrigin(deps.sink, new URL(o))));
     const expectedOrigins = new Set<string>();
     for (const own of ownBrowserOrigins(boundPort, deps.host)) {
       expectedOrigins.add(own);

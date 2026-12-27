@@ -167,6 +167,14 @@ export function stripDynamicLinkerEnv(
 }
 
 /**
+ * Where the SSH agent of the person is, for a command that runs without a sandbox, as in their terminal. That is a path and no password,
+ * but whoever gets there can sign in with their keys.
+ */
+export const sshAgentFor = (
+  containment: 'active' | 'unavailable' | 'host', { SSH_AUTH_SOCK }: Readonly<Record<string, string | undefined>> = process.env,
+): Readonly<Record<string, string>> => (containment !== 'active' && SSH_AUTH_SOCK ? { SSH_AUTH_SOCK } : {});
+
+/**
  * Build a sanitized environment for child processes, stripping ambient secret keys and injection vars.
  * `allowDangerousEnvKeys` is honored ONLY for explicit `overrides` (case-insensitively), never for ambient `baseEnv`.
  */

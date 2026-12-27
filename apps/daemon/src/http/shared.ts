@@ -24,6 +24,7 @@ import {
 } from '../auth-principals.ts';
 import type { DaemonContext } from '../daemon-context.ts';
 import { needsPasskey, PASSKEY_NOT_CHECKED, passkeyHolder, PASSKEYS_ARE_OFF, RELAY_KEY_IS_NEW } from '../passkey-gate.ts';
+import { isPreviewOrigin } from '../preview-addresses.ts';
 import { readAllowedRemoteOrigins } from '../remote-origins.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 
@@ -221,6 +222,7 @@ export interface OriginCheckOptions {
   readonly boundPort: number;
   readonly boundHost: string;
   readonly allowedRemoteOrigins: readonly string[];
+  readonly isPreview: (origin: URL) => boolean;
 }
 
 export interface HttpRequestHelpers {
@@ -336,6 +338,7 @@ export function createHttpRequestHelpers(
     boundPort: httpCtx.boundPort,
     boundHost: host,
     allowedRemoteOrigins: remoteOriginList,
+    isPreview: (origin) => isPreviewOrigin(daemon.sink, origin),
   };
   const reqOrigin = req.headers.get('origin')?.trim() || null;
   const allowedCorsOrigin =

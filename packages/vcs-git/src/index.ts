@@ -505,6 +505,8 @@ export interface GitExecOptions extends VcsContainmentOptions {
   readonly objects?: readonly string[] | undefined;
   /** Git can reach other computers by HTTPS. Otherwise it can reach none. */
   readonly allowHttps?: boolean | undefined;
+  /** With `allowHttps`, the addresses that Git goes to. It may sign in there as the person, in a folder that they trust. */
+  readonly signInTo?: readonly string[] | undefined;
   /** The hooks to run around a commit of the user. */
   readonly hookRun?: CommitHookRun | undefined;
   /** Told once Git runs. */

@@ -155,6 +155,7 @@ export { START_FILES, START_FOLDERS } from './run-later.ts';
 export {
   buildSanitizedEnv,
   DANGEROUS_INJECTION_ENV_KEYS,
+  sshAgentFor,
   stripDynamicLinkerEnv,
 } from './env.ts';
 export {
@@ -230,7 +231,9 @@ export { isMacKeychainUnlocked } from './mac-keychain.ts';
 export { programOnMac, sessionOnMac } from './mac-processes.ts';
 export { isProcessRunning, lockHolder, processName } from './process-start.ts';
 export { everyGitSetting, forgetGitSettings, gitIgnoreFolder, gitSettings, inBytes, isWithoutSystemGitSettings, lineFor, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
+export type { AsPerson } from './git-as-person.ts';
 export { NOT_STORED, UNFINISHED_CONTENTS, type ContentsSource } from './git-contents.ts';
+export type { SignInSource } from './git-sign-in.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
 export { doAtOnce, doInSteps, Pace, rest, sortedInSteps, STEP_MS } from './pace.ts';
@@ -238,6 +241,7 @@ export { unsentTo } from './connection-checks.ts';
 export { computingTime } from './computing-time.ts';
 export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.ts';
 export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';
+export { answerConnection, headerOf, type AskedRequest, type HeaderLines, type OwnAnswer, type PassedOn } from './passed-on.ts';
 export { pinnedHttp2Request } from './http2-request.ts';
 export { isRefused } from './rights.ts';
 export { requestUntilSilent, SILENCE_MS } from './until-silent.ts';

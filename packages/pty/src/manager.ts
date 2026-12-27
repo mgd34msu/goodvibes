@@ -11,6 +11,7 @@ import {
   hangUp,
   letFinish,
   type SandboxBackend,
+  sshAgentFor,
   startIn,
   withoutService,
   wrapContainedCommand,
@@ -625,7 +626,7 @@ export class PtyManager {
     const terminalEnv = { TERM: 'xterm-256color', COLUMNS: String(cols), LINES: String(rows) };
     const env = program
       ? { ...program.env, ...terminalEnv }
-      : buildSafePtyEnv(process.env, terminalEnv, this.secretValuesProvider?.());
+      : buildSafePtyEnv(process.env, { ...(isNonAdminCaller ? {} : sshAgentFor(wrapped.containmentStatus)), ...terminalEnv }, this.secretValuesProvider?.());
 
     // An escape sequence cut off at the end of a stream stays in its state and is never sent on.
     const emitDecoded = (entry: ActivePty, decoded: string, escapeState: EscapeStripState): void => {

@@ -4,6 +4,7 @@ import { spawnContainedProcess } from '@goodvibes/sandbox';
 import { readPrivateJson, replacePrivateJson, whyNotReadable, writePrivateTextAtomic } from '../private-state-file.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import { wrapJoinOf, type CopySource, type Line, type TerminalBuffer } from './cell-grid.ts';
+import { JUST_SHOWN_MS } from './one-press.ts';
 import { TranscriptRows } from './transcript-rows.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './typed-ahead.ts';
 import { getDisplayWidth } from './width.ts';
@@ -353,10 +354,16 @@ export async function copyToClipboard(text: string, options?: CopyOptions): Prom
   }
 }
 
-/** Resolves once the program that something is copied with has all of it. */
-export const copyEnded = async (): Promise<void> => {
-  await latest?.ended;
-};
+/** Resolves once the program that something is copied with has all of it. `onLong` is called when that takes a while. */
+export async function copyEnded(onLong: () => void): Promise<void> {
+  if (!latest) return;
+  const timer = setTimeout(onLong, JUST_SHOWN_MS);
+  await latest.ended;
+  clearTimeout(timer);
+}
+
+/** The clipboard keeps what it had: a program that only got a part of the text would put that part there. */
+export const stopCopying = (): void => latest?.stopper.abort();
 
 /** Gives the text to a program. False when it isn't there or did not take all of it. */
 async function hasTaken([bin = '', ...args]: readonly string[], text: string, signal: AbortSignal, options: CopyOptions | undefined): Promise<boolean> {

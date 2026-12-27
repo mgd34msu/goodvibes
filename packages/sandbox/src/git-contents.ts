@@ -6,17 +6,16 @@
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { askForContents, programsOfGit, quote } from './git-relay.ts';
+import { becomePerson, type AsPerson } from './git-as-person.ts';
+import { askForContents, programsOfGit } from './git-relay.ts';
 import type { PrivateFolder } from './private-folder.ts';
+import { quote } from './shell.ts';
 
-export interface ContentsSource {
+export interface ContentsSource extends AsPerson {
   /** What the repository calls the servers that have the rest. */
   readonly remotes: readonly string[];
   /** The settings file of the repository that fetches it. There a server is called by its place in `remotes`, from 1 on. */
   readonly config: string;
-  /** The settings of the person, each byte as one character. */
-  readonly settings: string;
-  readonly env: Readonly<Record<string, string>>;
 }
 
 /** The names of the folders in which something is before it is whole. Git clears away what is called `tmp_…` as well. */
@@ -25,27 +24,20 @@ export const UNFINISHED_CONTENTS = 'tmp_goodvibes_';
 export const NOT_STORED = 'could not be stored: ';
 /** For Git behind a server that says nothing any more. The person can set something else. */
 const SILENT_SERVER = '[http]\n\tlowSpeedLimit = 1\n\tlowSpeedTime = 60\n';
-/** What Git and the shell around it set, and what would lead the one that fetches to the project. */
-const OF_THE_RUN = [
-  'GIT_DIR', 'GIT_WORK_TREE', 'GIT_PREFIX', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_CONFIG_PARAMETERS', 'GIT_EXEC_PATH', 'GIT_REFLOG_ACTION', 'GIT_ALLOW_PROTOCOL',
-  'GIT_NO_LAZY_FETCH', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_ATTR_NOSYSTEM', 'GIT_EDITOR',
-];
 
 /**
  * Fetches what is asked for, and nothing else: Git never leaves out a commit, so whoever asks for one here wants to see something
  * that the project doesn't have. It leaves why it failed in `failed.<server>`, and isn't tried again in the same run then.
  */
-const fetchScript = ({ remotes, env }: ContentsSource, before: Readonly<Record<string, string>>): string => `umask 077
+const fetchScript = (remotes: readonly string[], person: string): string => `umask 077
 dir=\${0%/*}
 case $1 in
 ${remotes.map((name, i) => `  ${quote(name)}) remote=${i + 1} ;;`).join('\n')}
   *) exit 1 ;;
 esac
 [ ! -e "$dir/failed.$remote" ] || exit 1
-unset ${[...new Set([...OF_THE_RUN, ...Object.keys(before).filter((name) => /^\w+$/.test(name) && !(name in env))])].join(' ')}
-${Object.entries(env).filter(([name, value]) => /^[A-Za-z_]\w*$/.test(name) && name !== 'PATH' && before[name] !== value).map(([name, value]) => `export ${name}=${quote(value)}`).join('\n')}
+${person}
 export GIT_DIR="$dir/repo" GIT_CONFIG_GLOBAL="$dir/settings" GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=https:ssh LANGUAGE=C
-export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= SSH_ASKPASS_REQUIRE=never GCM_INTERACTIVE=never
 new=$dir/$$
 export GIT_OBJECT_DIRECTORY="$new"
 mkdir "$new" "$new/pack" || exit 1
@@ -130,7 +122,7 @@ export function prepareContents(place: PrivateFolder, source: ContentsSource, be
   write(join(folder, 'repo', 'HEAD'), 'ref: refs/heads/main\n');
   write(join(folder, 'repo', 'config'), source.config);
   write(join(folder, 'settings'), Buffer.from(`${SILENT_SERVER}${source.settings}`, 'latin1'));
-  write(script, fetchScript(source, before));
+  write(script, fetchScript(source.remotes, becomePerson(source, before, folder)));
   const programs = place.makeShared('programs');
   const unfinished = `${UNFINISHED_CONTENTS}${basename(place.path)}_`;
   const itsOwn = programsOfGit();

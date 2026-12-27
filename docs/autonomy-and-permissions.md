@@ -97,13 +97,14 @@ What the decision model decided is kept on this computer for 30 days, and what y
 
 The other computers of your group take over the decision model and its fallbacks, but not their keys: give each computer its own. A server that is on one computer alone, such as `localhost`, stays set on that computer only.
 
-### Decision Batteries (22 Core Security / 84 Platform Batteries)
+### What the decision model is asked
 
-GoodVibes ships **22 core security decision batteries** and **84 total registered System One decision batteries** (`platformDecisionRegistry`) across platform and module domains:
+GoodVibes asks it the same fixed questions each time, never in words of the moment:
 
-- **Core security gates (`engine.gate.*`, `engine.security.*`, `engine.redaction.*`, `config.credential-key`)**: Execution purpose, risk family, side effects, policy breadth, sandbox needs/advisories, autonomous disposition, read scope, ledger arguments, link hosts, content derivation, payment-card fields/talk, credential headers, and export privacy.
-- **Daemon & runtime (`engine.daemon.*`, `engine.core.*`, `engine.compaction.*`, `engine.llm.*`, `engine.state.*`, `engine.tools.*`)**: Inbound message & approval-reply triage, surface control, response completion, context compaction fidelity/retention, routing, and tool safety.
-- **Module domains (`engine.browser.*`, `engine.payments.*`, `engine.contracts.*`, `engine.knowledge.*`, `engine.memory.*`, `engine.email.*`, `engine.hooks.*`, `engine.occasions.*`, `engine.owner-profile.*`)**: Browser action safety & credential-page detection, what a shop's page says after an order and what you answer about a purchase, deliverable judging (`engine.contracts.fused-deliverable-review`), memory/knowledge promotion, and personal-ops guardrails.
+- **About an action of the agent**: What it is for, what it changes, whether that reaches outside your computer or can't be undone, what access it needs, and whether it fits what you asked for.
+- **About texts and addresses**: Whether something in an outgoing message comes from a web page or a mail, whether a link leads where it says, whether a field or a text is about a payment card, and whether an export still holds something private.
+- **About replies and chats**: What a message from a chat channel means and what it answers, whether a reply is finished, what has to stay when a long chat is shortened, and which place in a file or in the code is meant.
+- **In the modules**: What a web page and its controls are for and why the browser failed, what a shop's page says after an order and what you answered about a purchase, whether an attempt fulfills a contract, which memories and entries belong together, and what your notes say about people and dates.
 
 ### Unsure Answers & Backup Models
 

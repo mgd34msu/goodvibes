@@ -2339,7 +2339,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               // while external CLIs must stay one-shot so they always call back on subsequent actions.
               scope: driver.id === 'native' ? decision.scope : ('once' as const),
               ...(decision.reason ? { reason: decision.reason } : {}),
-              ...(decision.deniedByUser ? { deniedByUser: true } : {}),
+              ...(decision.deniedByUser ? { deniedByUser: true as const } : {}),
               ...(decision.updatedInput ? { updatedInput: decision.updatedInput } : {}),
               ...(decision.additionalContext ? { additionalContext: decision.additionalContext } : {}),
               ...(decision.allowNetworkOnce === true && decision.isolateNetwork === false

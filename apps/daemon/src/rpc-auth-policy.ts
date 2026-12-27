@@ -54,6 +54,13 @@ const SCOPED_EXEC_SESSION_REQUIRED: RpcAuthPolicy = Object.freeze({
   sessionScoped: 'required',
 });
 
+const SCOPED_TERMINAL_FORBIDDEN: RpcAuthPolicy = Object.freeze({
+  access: 'scoped',
+  requiredScopes: Object.freeze(['terminal:operate']),
+  peerAllowed: false,
+  sessionScoped: 'forbidden',
+});
+
 const SCOPED_NETWORK_FORBIDDEN: RpcAuthPolicy = Object.freeze({
   access: 'scoped',
   requiredScopes: Object.freeze(['network']),
@@ -634,6 +641,8 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'power.status': ADMIN_FORBIDDEN,
   'power.workSignal.set': ADMIN_FORBIDDEN,
   'preview.list': ADMIN_FORBIDDEN,
+  // Who may use the tunnel to a dev server, as `hasPreviewTunnelScope` says.
+  'preview.open': SCOPED_TERMINAL_FORBIDDEN,
   'preview.register': ADMIN_FORBIDDEN,
   'preview.remove': ADMIN_FORBIDDEN,
   'preview.scan': ADMIN_FORBIDDEN,

@@ -72,7 +72,8 @@ const LIKE_JQL = new RegExp([
  */
 export function jiraSearchFor(typed: string): JiraSearch {
   const text = typed.trim();
-  if (/[=~<>]/.test(text)) return { jql: text };
+  // An arrow, as in "Login -> page", compares nothing.
+  if (/[=~<>]/.test(text.replace(/[-=]+>/g, ' '))) return { jql: text };
   // Signs have a meaning of their own in a search for words, and so have AND, OR and NOT when they are written like this.
   const words = text.split(/[^\p{L}\p{M}\p{N}_.@'-]+/u)
     .map((word) => (/^(?:AND|OR|NOT)$/.test(word) ? word.toLowerCase() : word.replace(/^-+/, '')))

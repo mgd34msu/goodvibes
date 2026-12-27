@@ -549,13 +549,19 @@ export function ModelPicker(props: {
                     if (!reqClient) return;
                     const reqGen = ++discoverGenRef.current;
                     const providerId = activeProvider.id;
+                    // Its models are put together from the lists of all the others.
+                    const isOfAll = providerId === 'multi';
                     const isPast = (): boolean => activeClientRef.current !== reqClient || discoverGenRef.current !== reqGen;
                     setDiscovering(true);
                     setProblem(undefined);
                     try {
-                      const { models, reports, modelsDevProblem, fetchedAt } =
-                        await reqClient.call<CatalogAnswer>('models.refresh', { force: true, providerId });
+                      const answer = await reqClient.call<CatalogAnswer>('models.refresh', { force: true, ...(isOfAll ? {} : { providerId }) });
                       if (isPast()) return;
+                      if (isOfAll) {
+                        applyCatalog(answer);
+                        return;
+                      }
+                      const { models, reports, modelsDevProblem, fetchedAt } = answer;
                       setLists({ reports, modelsDevProblem, fetchedAt });
                       const own = models.filter((m) => m.provider.toLowerCase() === providerId.toLowerCase()).map((m) => m.id);
                       setCatalogByProvider((prev) => ({ ...prev, [providerId.toLowerCase()]: own }));

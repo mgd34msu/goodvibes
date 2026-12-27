@@ -40,7 +40,8 @@ test('the Git of a command signs in to the repository of the project as the pers
     // As in the sandbox, where the settings of the person are closed.
     const env: Record<string, string> = { PATH: process.env['PATH'] ?? '', HOME: join(home, 'none'), GIT_CONFIG_NOSYSTEM: '1' };
     servers.addTo(env, { sandboxedWithBwrap: false, containmentStatus: 'active' });
-    expect(JSON.stringify(env)).not.toMatch(/made-up|person/);
+    // Nor the word by which GoodVibes knows the command: on macOS other commands can see this.
+    expect(JSON.stringify(env)).not.toMatch(/made-up|person|[0-9a-f]{64}/);
     const look = async (what: string): Promise<string> => {
       const proc = Bun.spawn(['git', 'ls-remote', what], { cwd: project, env, stdout: 'pipe', stderr: 'pipe' });
       const [out, said] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);

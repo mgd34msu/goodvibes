@@ -90,6 +90,8 @@ export interface ProgramAccountsScreen extends Pages<AccountPage, AccountsVisit>
   readonly path: PageOnPath[];
   answer?: { readonly list: ProgramAccountList; readonly live: readonly ProgramAccountSettings[] | undefined } | undefined;
   readonly statuses: Map<string, ProgramAccountStatus>;
+  /** The programs that were asked how they stand. */
+  readonly asked: Set<string>;
   readonly limits: Map<string, readonly UsageWindow[]>;
   readonly models: Map<string, ProgramModels>;
   /** What is being installed. */
@@ -138,6 +140,7 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
   }
 
   async readStatus(account: ProgramRef): Promise<void> {
+    this.screen.asked.add(keyOf(account));
     await loadProgramAccount(this.call, account, (status) => {
       this.screen.statuses.set(keyOf(account), status);
       this.actions.renderNow();
@@ -149,13 +152,17 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     for (const account of this.accounts) if (account.isOn) void this.readStatus(account).catch(() => {});
   }
 
+  /** Asks those that were added or turned on elsewhere. One that was removed is asked anew when it comes back. */
   readNewStatuses(): void {
-    const before = this.screen.answer?.list.accounts ?? [];
-    for (const account of this.accounts) {
-      if (account.isOn && !before.some((known) => sameProgram(known, account)) && !this.screen.statuses.has(keyOf(account))) {
-        void this.readStatus(account).catch(() => {});
-      }
+    const { asked, statuses } = this.screen;
+    const { accounts } = this;
+    const known = new Set(accounts.map(keyOf));
+    for (const key of [...asked]) {
+      if (known.has(key)) continue;
+      asked.delete(key);
+      statuses.delete(key);
     }
+    for (const account of accounts) if (account.isOn && !asked.has(keyOf(account))) void this.readStatus(account).catch(() => {});
   }
 
   async readLimits({ driverId }: ProgramRef): Promise<void> {
@@ -825,6 +832,7 @@ export function openProgramAccounts(tui: TuiSessionState, actions: Actions, want
     path: [{ page: { at: 'list' }, selectedIndex: 0 }],
     selectedIndex: 0,
     statuses: new Map(),
+    asked: new Set(),
     limits: new Map(),
     installs: new Map(),
     models: new Map(),
@@ -844,10 +852,10 @@ export function refreshProgramAccounts(tui: TuiSessionState, actions: Actions): 
   new AccountsVisit(tui, actions, screen).readAll();
 }
 
-/** The service sent the accounts: an agent that was added elsewhere is asked how it stands. */
+/** The service sent the accounts: an agent that was added elsewhere is asked how it stands, whichever page is open. */
 export function noteProgramAccounts(tui: TuiSessionState, actions: Actions): void {
   const screen = tui.activeWorkspaceModal;
-  if (screen?.kind === 'program-accounts' && screen.answer && screen.path.length === 1) new AccountsVisit(tui, actions, screen).readNewStatuses();
+  if (screen?.kind === 'program-accounts' && screen.answer) new AccountsVisit(tui, actions, screen).readNewStatuses();
 }
 
 /** Esc: out of the line that is typed in, then a page back. */

@@ -60,6 +60,10 @@
       "types": "./src/long-json.ts",
       "default": "./src/long-json.ts"
     },
+    "./mentions": {
+      "types": "./src/mentions.ts",
+      "default": "./src/mentions.ts"
+    },
     "./message-files": {
       "types": "./src/message-files.ts",
       "default": "./src/message-files.ts"

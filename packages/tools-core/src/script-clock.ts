@@ -1,36 +1,33 @@
 import { unrefTimer } from '@goodvibes/contracts';
 
-/** A call to an MCP server may take as long as it needs, also when a script makes it. */
-export const stopsScriptClock = (toolName: string): boolean => toolName.startsWith('mcp:');
-
-/** The time limit of a script. It stands still while the script waits for a call to an MCP server. */
+/**
+ * The time limit of a script. It stands still while a tool works that the script has called: that can be a long build, or a
+ * call that waits for the user's approval. The script counts its time itself and says it with each call: when many of them
+ * run at once, it takes a while until a call gets here.
+ */
 export class ScriptClock {
   private timer: ReturnType<typeof setTimeout> | undefined;
-  private startedAt = 0;
-  private waits = 0;
+  private callsRunning = 0;
 
   constructor(private leftMs: number, private readonly onEnd: () => void) {
     this.run();
   }
 
   private run(): void {
-    this.startedAt = performance.now();
     this.timer = setTimeout(this.onEnd, Math.max(1, this.leftMs));
     unrefTimer(this.timer);
   }
 
-  callStarted(toolName: string): void {
-    if (!stopsScriptClock(toolName)) return;
-    this.waits += 1;
-    if (this.waits > 1 || this.timer === undefined) return;
+  /** `leftMs` is what the script had left when it made the call. */
+  callStarted(leftMs: number): void {
+    this.callsRunning += 1;
+    this.leftMs = leftMs;
     clearTimeout(this.timer);
-    this.leftMs -= performance.now() - this.startedAt;
   }
 
-  callEnded(toolName: string): void {
-    if (!stopsScriptClock(toolName)) return;
-    this.waits -= 1;
-    if (this.waits === 0 && this.timer !== undefined) this.run();
+  callEnded(): void {
+    this.callsRunning -= 1;
+    if (this.callsRunning === 0 && this.timer !== undefined) this.run();
   }
 
   stop(): void {

@@ -4,7 +4,8 @@ import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import type { DnsLookupFn } from '@goodvibes/sandbox';
 import { CloudflareApiClient } from './client.ts';
 import { type CloudflareDnsRecordInput, DNS_RECORD_TYPES, dnsContentKey, dnsRecordBody } from './dns-content.ts';
-import { assertValidDnsRecordName, normalizeHostname } from './hostnames.ts';
+import { assertValidDnsRecordName, cleanString, normalizeHostname, shownHostname } from './hostnames.ts';
+import { makeOnce, onlyNew } from './make.ts';
 import { CloudflareControlPlaneManager, type CloudflareManagerOptions } from './manager.ts';
 import {
   CloudflareControlPlaneError,
@@ -86,7 +87,10 @@ export class CloudflareService {
 
   async createTunnel(input: { readonly accountId: string; readonly name: string }): Promise<CloudflareTunnelRecord> {
     const client = await this.getApiClient({ accountId: input.accountId });
-    return client.createTunnel(input);
+    const name = cleanString(input.name);
+    const list = (): Promise<CloudflareTunnelRecord[]> => client.listTunnels(input.accountId, { name, isDeleted: false });
+    const before = await list();
+    return makeOnce({ what: `tunnel ${name}`, make: () => client.createTunnel(input), find: async () => onlyNew(await list(), before, name) });
   }
 
   async deleteTunnel(accountId: string, tunnelId: string): Promise<void> {
@@ -143,11 +147,14 @@ export class CloudflareService {
       return client.updateDnsRecord(zoneId, recordId, record);
     }
     const key = dnsContentKey(input.type, input.content);
-    const same = (await client.listDnsRecords(zoneId, { type: input.type, name: record.name })).find((r) =>
-      r.type.toUpperCase() === input.type
-      && normalizeHostname(r.name) === record.name
-      && (input.type === 'CNAME' || dnsContentKey(input.type, r.content) === key));
-    return same ? client.updateDnsRecord(zoneId, same.id, record) : client.createDnsRecord({ ...record, zoneId });
+    const find = async (): Promise<CloudflareDnsRecord | undefined> =>
+      (await client.listDnsRecords(zoneId, { type: input.type, name: record.name })).find((r) =>
+        r.type.toUpperCase() === input.type
+        && normalizeHostname(r.name) === record.name
+        && (input.type === 'CNAME' || dnsContentKey(input.type, r.content) === key));
+    const same = await find();
+    if (same) return client.updateDnsRecord(zoneId, same.id, record);
+    return makeOnce({ what: `DNS record ${shownHostname(record.name)}`, make: () => client.createDnsRecord({ ...record, zoneId }), find });
   }
 
   async deleteDnsRecord(zoneId: string, recordId: string): Promise<void> {

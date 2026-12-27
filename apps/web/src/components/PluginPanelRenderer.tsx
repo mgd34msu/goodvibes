@@ -1,14 +1,17 @@
-import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { fromService, NotReachedError, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { PanelTablePart } from '@goodvibes/contracts/panel-table';
+import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { makePageSafe } from '../lib/safe-page.ts';
 import { useTypedPlace } from '../lib/typed-place.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
+import { panelKeyOf, type PluginPanels } from '../lib/use-plugin-panels.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 import { PageFrame } from './PageFrame.tsx';
 import { PanelTable } from './PanelTable.tsx';
+import { Tab } from './Tab.tsx';
 
 const MarkdownMessage = lazy(() =>
   import('./MarkdownMessage.tsx').then((m) => ({ default: m.MarkdownMessage })),
@@ -392,6 +395,34 @@ export interface PluginPanelRendererProps {
   readonly onMoreRows?: (() => void) | undefined;
 }
 
+/** The open panel. Those that were open before it stay behind it, with what is typed there. */
+export function OpenedPluginPanels({ plugins, client, onRequestDangerAction }: {
+  readonly plugins: PluginPanels;
+  readonly client: GoodVibesClient | null;
+  readonly onRequestDangerAction: (req: PluginPanelDangerRequest) => void;
+}) {
+  const { panels, openKey, panel, remade, runningActionId, invoke, loadMoreRows } = plugins;
+  const opened = useRef(new Set<string>());
+  if (panel) opened.current.add(openKey);
+  const route = client?.getActiveRoute?.();
+  return [...opened.current].filter((key) => key === openKey || !panels || panels.some((one) => panelKeyOf(one) === key)).map((key) => (
+    <Tab key={key} id={key} shown={panel && openKey}>
+      {panel && (
+        <PluginPanelRenderer
+          panel={panel}
+          remade={remade}
+          client={client}
+          httpBaseUrl={normalizeHttpBaseUrl(route?.httpBaseUrl ?? route?.url ?? '') || undefined}
+          invokingActionId={runningActionId}
+          onInvokeAction={invoke}
+          onRequestDangerAction={onRequestDangerAction}
+          onMoreRows={loadMoreRows}
+        />
+      )}
+    </Tab>
+  ));
+}
+
 export function PluginPanelRenderer(props: PluginPanelRendererProps) {
   const {
     panel,
@@ -406,6 +437,8 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
 
   const structured = useMemo(() => extractStructuredPluginPanel(panel), [panel]);
   const qualifiedPanelId = `${panel.pluginId}:${panel.id}`;
+  /** The same panel can be on the page of plugins and in the side panel. */
+  const formId = useId();
   const panelTitle = structured?.title ?? panel.title;
   const fallbackContent = typeof panel.content === 'string' ? panel.content : '';
 
@@ -720,7 +753,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
                 }}
               >
                 {structured.form.fields.map((field) => {
-                  const inputId = `gv-pf-${qualifiedPanelId}-${field.name}`;
+                  const inputId = `${formId}-${field.name}`;
                   if (field.kind === 'toggle') {
                     const checked = Boolean(formValues[field.name]);
                     return (

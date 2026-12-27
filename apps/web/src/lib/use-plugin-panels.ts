@@ -71,7 +71,7 @@ export interface PluginPanels {
   readonly openKey: string;
   /** As the plugin made it last. Missing until the open one is there. */
   readonly panel: RenderedPluginPanel | undefined;
-  /** Counts how often the user asked for the panel to be made again. */
+  /** Counts how often the user asked for the open panel to be made again. */
   readonly remade: number;
   readonly isLoading: boolean;
   readonly error: string | undefined;
@@ -102,7 +102,7 @@ export function usePluginPanels(input: {
   const { client, isShown, wantedKey, isPageFirst, width, height, onNotify } = input;
   const [panels, setPanels] = useState<readonly PluginPanelDescriptor[]>();
   const [made, setMade] = useState<{ readonly key: string; readonly panel: RenderedPluginPanel }>();
-  const [remade, setRemade] = useState(0);
+  const [remade, setRemade] = useState<ReadonlyMap<string, number>>(new Map());
   const [isLoading, setLoading] = useState(false);
   const [listError, setListError] = useState<string>();
   const [panelError, setPanelError] = useState<string>();
@@ -148,7 +148,7 @@ export function usePluginPanels(input: {
       if (!isCurrent()) return;
       setMade({ key, panel: filled ?? panel });
       setPanelError(undefined);
-      if (isAskedFor) setRemade((count) => count + 1);
+      if (isAskedFor) setRemade((counts) => new Map(counts).set(key, (counts.get(key) ?? 0) + 1));
     } catch (err) {
       if (isCurrent()) setPanelError(errMsg(err));
     } finally {
@@ -239,7 +239,7 @@ export function usePluginPanels(input: {
     panels: panels && inOrder,
     openKey,
     panel: made?.key === openKey ? made.panel : undefined,
-    remade,
+    remade: remade.get(openKey) ?? 0,
     isLoading,
     error: panelError ?? listError,
     runningActionId: running.get(openKey) ?? null,

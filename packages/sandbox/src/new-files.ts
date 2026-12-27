@@ -1,6 +1,5 @@
 import {
   accessSync,
-  chmodSync,
   chownSync,
   closeSync,
   constants,
@@ -26,21 +25,19 @@ import { basename, dirname, join } from 'node:path';
 import { giveLinkTimes, setWholeMode } from './carry-over.ts';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type GitCommand } from './git-command.ts';
 import { LaterGitFolders } from './git-later.ts';
-import { type DiskTime, GitLinks } from './git-links.ts';
 import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy, SHOWN_AT, type AfterLook } from './git-settings.ts';
 import { finishSave, isNoteOfSave } from './git-settings-file.ts';
 import { GitSteps, STEPS } from './git-steps.ts';
 import { GIVES_GROUP, openOrMakeFolder } from './held-folder.ts';
 import { HelperQuestions } from './helper-questions.ts';
-import { KeptRights, permissionsStay } from './kept-rights.ts';
 import { rightsInSubmodule } from './landlock.ts';
 import { MOUNT_POINT_TIME } from './mount-helper.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { freeNameBeside, moveBeside, moveToFreeName, nameBeside, savedBeside } from './move-entry.ts';
 import { isPathAtOrInside, isStandInContentPath, listStandInRoots, remembered } from './paths.ts';
 import { isProcessRunning, processName } from './process-start.ts';
-import { FolderRights, modeOf, openForOwner, OWNER, removeAllSync, removeIfPossible, setMode, whileOpen } from './rights.ts';
+import { FolderRights, giveBackMode, modeOf, openForOwner, OWNER, removeAllSync, removeIfPossible, setMode, whileOpen } from './rights.ts';
 import { MADE, removeMadeFolders, RULES } from './seatbelt-start.ts';
 import { openWorktrees, rightsOfWorktrees, WorktreeCheck } from './worktree-check.ts';
 import { closedNamesIn, type GitFolder, settingsFileOf, type Submodule, worktreesOf } from './worktree-git.ts';
@@ -92,10 +89,7 @@ const KEPT_NAME = 'mounts';
 /** What the worktrees of a repository were like when the command started. */
 const WORKTREES_NAME = 'worktrees.json';
 /** The links that were in its Git folder then. */
-const LINKS_NAME = 'git-links.json';
-/** The permissions of what the command can't change otherwise. */
-const RIGHTS_NAME = 'rights.json';
-/** Those in worktrees, where a helper decides about everything else. */
+/** The permissions in worktrees, where a helper decides about everything else. */
 const WORKTREE_RIGHTS_NAME = 'worktree-rights.json';
 /** The empty folders that were made for the command in the Git folders of submodules. */
 const IN_SUBMODULES_NAME = 'in-submodules.json';
@@ -332,8 +326,6 @@ export class StandInFolders {
   /** Those of submodules, which come to the others as soon as a Git needs them. */
   private laterGitFolders: LaterGitFolders | undefined;
   private worktrees: WorktreeCheck | undefined;
-  private gitLinks: GitLinks | undefined;
-  private keptRights: KeptRights | undefined;
   private questions: HelperQuestions | undefined;
   /** For the submodules that were asked about: the permissions of their worktrees at that moment, by the folder with those. */
   private readonly rightsLater = new Map<string, FolderRights>();
@@ -481,8 +473,6 @@ export class StandInFolders {
         if (!submodule) continue;
         const trees = worktreesOf(submodule);
         if (!this.rightsLater.has(trees)) this.rightsLater.set(trees, rightsOfWorktrees([trees]));
-        this.gitLinks?.add(submodule.path);
-        if (this.gitLinks) this.watchLinks(this.gitLinks);
         return tell(submodule, isOfSession ? this.settingsLater(settingsFileOf(submodule)) : undefined);
       }
       return '';
@@ -594,37 +584,26 @@ export class StandInFolders {
     this.write(WORKTREES_NAME, check.toText());
   }
 
-  /** The time now on the disk with these folders. What a command does there is never earlier. */
-  diskTime(): DiskTime | undefined {
-    try {
-      chmodSync(this.dir, 0o700);
-      const { dev, ctimeMs } = lstatSync(this.dir);
-      return { dev, ms: ctimeMs };
-    } catch {
-      return undefined;
-    }
-  }
-
-  /** The same for links that the command makes in the Git folders of these repositories, and of each submodule it asks about. */
-  watchLinks(links: GitLinks): void {
-    this.gitLinks = links;
-    this.write(LINKS_NAME, links.toText());
-  }
-
-  /** The same for permissions that nothing keeps the command from changing. */
-  watchRights(rights: KeptRights): void {
-    this.keptRights = rights;
-    this.write(RIGHTS_NAME, rights.toText());
-  }
-
   /**
    * Notes the permissions in these folders with worktrees, where a helper lets the command change them. `openWorktrees` gives
    * them back when it has ended, or the next start does if GoodVibes is killed before.
    */
   noteWorktreeRights(folders: readonly string[], rights: FolderRights): void {
     const places = rights.noted().filter(([path]) => folders.some((folder) => path === dirname(folder) || isPathAtOrInside(path, folder)));
-    const kept = KeptRights.of(places.map(([path]) => [path, 'open'] as const), false);
-    if (kept) this.write(WORKTREE_RIGHTS_NAME, kept.toText());
+    if (places.length > 0) this.write(WORKTREE_RIGHTS_NAME, JSON.stringify(places));
+  }
+
+  /** After a command of a GoodVibes that is no longer running. */
+  private static giveBackAbandoned(file: string): void {
+    try {
+      const noted: unknown = JSON.parse(readFileSync(file, 'utf8'));
+      for (const entry of Array.isArray(noted) ? noted : []) {
+        const [path, mode]: readonly unknown[] = Array.isArray(entry) ? entry : [];
+        if (typeof path === 'string' && typeof mode === 'number') giveBackMode(path, mode);
+      }
+    } catch {
+      // It isn't there or not whole, or a folder above is closed.
+    }
   }
 
   /**
@@ -696,10 +675,9 @@ export class StandInFolders {
       this.closedAt.set(path, lstatSync(path).ctimeMs);
     }
     running.add(this);
-    this.keptRights?.begin();
     this.worktrees?.begin();
     this.isLeftToHelper = isLeftToHelper;
-    if (!isLeftToHelper || this.gitSettings.length > 0 || this.worktrees || this.gitLinks || this.keptRights) this.lookOften();
+    if (!isLeftToHelper || this.gitSettings.length > 0 || this.worktrees) this.lookOften();
     return mounts.filter((mount) => !linked.has(mount));
   }
 
@@ -792,11 +770,9 @@ export class StandInFolders {
 
   /** Brings the real folders up to date with what the command has made, renamed and deleted so far. */
   look(): void {
-    this.keptRights?.look();
     this.gitReports?.look();
     for (const settings of this.gitSettings) settings.look();
     this.worktrees?.look();
-    this.gitLinks?.look();
     if (this.isLeftToHelper) return;
     for (const folder of this.folders) {
       try {
@@ -908,10 +884,6 @@ export class StandInFolders {
    * Returns what the person or the model should know, such as a name that was taken twice.
    */
   finish(): readonly string[] {
-    // First of all: everything else is in the home folder.
-    const givenBack = this.keptRights?.finish() ?? [];
-    if (this.keptRights) this.forget(RIGHTS_NAME);
-    this.keptRights = undefined;
     if (this.written.has(WORKTREE_RIGHTS_NAME)) this.forget(WORKTREE_RIGHTS_NAME);
     this.questions?.finish();
     this.questions = undefined;
@@ -931,7 +903,7 @@ export class StandInFolders {
         return [`Not all that this command has done with Git could be saved (${messageOf(err)}).`];
       }
     });
-    const notes: string[] = [...givenBack, ...opened.notes, ...finishAll([this.worktrees, this.gitLinks, this.gitReports, this.gitSteps])];
+    const notes: string[] = [...opened.notes, ...finishAll([this.worktrees, this.gitReports, this.gitSteps])];
     // The reports can have been about a submodule that had no second folder yet.
     notes.push(...finishAll([...this.gitFolders, ...this.gitSettings, this.laterGitFolders]));
     this.gitReports = this.gitSteps = undefined;
@@ -990,11 +962,6 @@ export class StandInFolders {
         Object.hasOwn(links, name) ? [] : [[name, lstatSync(join(folder.path, name)).isDirectory()] as const]
       ))));
     }
-    const links = this.gitLinks;
-    // A link that the command has made in a folder of its own in place of one of Git's has only now come there for good.
-    if (links && this.folders.some(({ target }) => links.isAbout(target))) notes.push(...finishAll([links]).filter((note) => !notes.includes(note)));
-    if (links) this.forget(LINKS_NAME);
-    this.gitLinks = undefined;
     for (const [folder, mode] of opened.given) {
       try {
         if (lstatOrNull(folder)) setMode(folder, mode);
@@ -1046,7 +1013,7 @@ export class StandInFolders {
     } catch {
       // What can't be carried over because of that says so.
     }
-    return { given, notes: others.length > 0 ? [permissionsStay(others)] : [] };
+    return { given, notes: others.length > 0 ? [`The permissions of ${others.join(', ')} are as they were before: a command can't change them.`] : [] };
   }
 
   /** Whether everything about the worktrees is right again. If not, that is tried again, at the latest at the next start. */
@@ -1186,9 +1153,7 @@ export class StandInFolders {
 
   /** Returns what the person should know, or nothing if a Git of the command still works. */
   private static finishAbandonedIn(dir: string): readonly string[] | undefined {
-    const keptRights = KeptRights.abandoned(join(dir, RIGHTS_NAME));
-    keptRights?.look();
-    KeptRights.abandoned(join(dir, WORKTREE_RIGHTS_NAME))?.look();
+    StandInFolders.giveBackAbandoned(join(dir, WORKTREE_RIGHTS_NAME));
     WorktreeCheck.openAbandoned(join(dir, WORKTREES_NAME));
     const gitSettings = [...GitSettingsCopy.leftIn(dir)];
     const gitFolders = GitFolderCopy.leftIn(dir, gitSettings);
@@ -1211,10 +1176,6 @@ export class StandInFolders {
     const left = new StandInFolders(dir, null, folders);
     left.worktrees = WorktreeCheck.abandoned(join(dir, WORKTREES_NAME));
     if (!left.worktrees) removeIfPossible(join(dir, WORKTREES_NAME));
-    left.gitLinks = GitLinks.abandoned(join(dir, LINKS_NAME));
-    if (!left.gitLinks) removeIfPossible(join(dir, LINKS_NAME));
-    left.keptRights = keptRights;
-    if (!keptRights) removeIfPossible(join(dir, RIGHTS_NAME));
     removeIfPossible(join(dir, WORKTREE_RIGHTS_NAME));
     left.laterGitFolders = LaterGitFolders.abandoned(join(dir, IN_SUBMODULES_NAME));
     if (!left.laterGitFolders) removeIfPossible(join(dir, IN_SUBMODULES_NAME));

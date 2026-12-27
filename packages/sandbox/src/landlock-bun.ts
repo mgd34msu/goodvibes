@@ -1,10 +1,6 @@
-import { BUN_ACCESS, BUN_WITHOUT_RING_CHANGES } from './access-answers.ts';
-import { HAS_NO_RIGHT_TO_LINKS } from './git-dir.ts';
 import { ASIDE, BUN_ANSWERS, BUN_CALLS, HELPER, QUESTIONS } from './mount-helper.ts';
-import { LANDLOCK_HAS_SCOPES, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
 import { KEEP_FOLDER } from './own-bun.ts';
 import { BUN_PROCESS_FILES, SAID_OF_PROCESS } from './process-files.ts';
-import { BUN_SIGNALS } from './signal-answers.ts';
 import { BUN_TREES } from './tree-answers.ts';
 
 /**
@@ -51,18 +47,14 @@ done
 
 /** The same as `PERL_LANDLOCK`, sub by sub, for computers without Perl. The process that becomes the command is a second Bun. */
 export const BUN_LANDLOCK = String.raw`${BUN_CALLS}
-const [, numbers, wholeFilter, count, ...rest] = all.slice(START);
-// One behind a "!" asks nobody.
-const isQuick = wholeFilter.startsWith("!");
-const filter = isQuick ? wholeFilter.slice(1).replaceAll("ffffffff", Buffer.from(new Uint32Array([process.pid]).buffer).toString("hex")) : wholeFilter;
+const [, numbers, filter, count, ...rest] = all.slice(START);
 const argv = rest.slice(Number(count));
 const plain = (text) => (text.includes("\\") ? text.replace(/\\(.)/g, (_, char) => (char === "n" ? "\n" : char)) : text);
 const written = (text) => text.replace(/[\\\n]/g, (char) => (char === "\n" ? "\\n" : "\\\\"));
 
-let [every, scope, hasRight, databases, shared, memoryFolder, names, takenAt, tmux, startsIn, cover, session, hasLauncher, forBun] = [(1 << 13) - 1, 0n, false, null];
+let [every, shared, memoryFolder, names, takenAt, tmux, startsIn, cover, forBun] = [(1 << 13) - 1];
 const covered = new Set();
-const [rules, held, outer, pools, gits] = [[], [], [], [], []];
-const WITHOUT_LINKS = /${HAS_NO_RIGHT_TO_LINKS}/;
+const [rules, held, outer, pools] = [[], [], [], []];
 const OF_PROCESS = new RegExp(${JSON.stringify(SAID_OF_PROCESS)});
 const env = new Map(environment().map((one) => { const cut = one.indexOf("="); return [one.slice(0, cut), one.slice(cut + 1)]; }));
 env.delete("BUN_BE_BUN");
@@ -79,7 +71,6 @@ const noteHeld = (kind, value) => {
   else if (kind === "later") f.never.set(value, "later");
   else if (kind === "unread") f.isUnread = true;
   else if (kind === "settings") f.copy = { path: value, never: new Map(), isCopy: true };
-  else if (kind === "project") f.isInProject = true;
   else if (kind === "trees") Object.assign(f, { inTrees: true, trees: value });
   else if (kind === "asks") f.asks = value;
   else if (kind === "held") held.push({ path: value, never: new Map() });
@@ -94,21 +85,12 @@ for (const [kind, value] of readLines(rest.slice(0, Number(count)).join(""))) {
   else if (kind === "instead") outer.at(-1)[1] = value;
   else if (kind === "names") names = value;
   else if (kind === "taken") takenAt = value;
-  else if (kind === "databases") databases = new RegExp("^" + value + "$");
   else if (kind === "cover") cover = value;
   else if (kind === "covered") covered.add(value);
   else if (kind === "cwd") startsIn = value;
-  else if (kind === "git") gits.push(value);
   else if (kind === "tmux") env.set("TMUX_TMPDIR", tmux = value);
   else if (kind === "pool" || kind === "brief") pools.push({ path: value, isBrief: kind === "brief" });
-  else if (kind === "abi") {
-    // The sockets of others: the ones without a folder, and all. And no signals to others.
-    scope = value >= ${LANDLOCK_HAS_SCOPES} ? 3n : 0n;
-    hasRight = value >= ${LANDLOCK_HAS_SOCKETS};
-    every |= (value >= 2 ? 1 << 13 : 0) | (value >= 3 ? 1 << 14 : 0) | (hasRight ? 1 << 16 : 0);
-  }
-  else if (kind === "session") session = value;
-  else if (kind === "launcher") hasLauncher = true;
+  else if (kind === "abi") every |= (value >= 2 ? 1 << 13 : 0) | (value >= 3 ? 1 << 14 : 0);
   else if (kind === "set") env.set(value.slice(0, value.indexOf("=")), value.slice(value.indexOf("=") + 1));
   else if (kind === "preload") env.set("LD_PRELOAD", (env.get("LD_PRELOAD") ? env.get("LD_PRELOAD") + ":" : "") + value);
   else if (kind === "for-bun") forBun = value;
@@ -116,18 +98,8 @@ for (const [kind, value] of readLines(rest.slice(0, Number(count)).join(""))) {
   else rules.push([kind, value]);
 }
 
-// Run, write, read, and shorten a file, and connect to a socket. Make anything in a folder, and so on. For a folder and for a file.
-const RIGHTS = { ro: [1 << 16 | 0b1101, 1 << 16 | 0b101], rw: [every & ~(1 << 11), 1 << 16 | 1 << 14 | 0b111], pipes: [0b110, 0b110], read: [0b1100, 0b100], list: [0b1000, 0] };
-// In some of Git's folders every right but the one to make links. The others go without the one to make disks, which is of no
-// use to a command: so each kind has a right that the other one lacks, and the kernel lets no folder be moved from one to the
-// other. It could have links in it.
-const allIn = (path, isFolder) => (isFolder && WITHOUT_LINKS.test(inGit(path) ?? "") ? every & ~(1 << 12) : RIGHTS.rw[isFolder ? 0 : 1]);
-// What follows the Git folder in a path, or in there the folder of a worktree. Nothing if it isn't in one.
-const inGit = (path) => {
-  // The one of a submodule lies in another one.
-  const length = Math.max(...gits.map((git) => (path.startsWith(git + "/") ? git.length : 0)), 0);
-  return length ? path.slice(length).replace(/^\/worktrees\/[^/]+(?=\/)/, "") : undefined;
-};
+// Run, write, read, and shorten a file. Make anything in a folder, and so on. For a folder and for a file.
+const RIGHTS = { ro: [0b1101, 0b101], rw: [every, 1 << 14 | 0b111], pipes: [0b110, 0b110], read: [0b1100, 0b100], list: [0b1000, 0] };
 const give = (set, open, which) => {
   const rule = Buffer.alloc(12);
   rule.writeBigUInt64LE(BigInt(which & every), 0);
@@ -161,7 +133,7 @@ const messageWith = (text, control) => {
 
 // The rights on the list, for the command, and nothing else.
 const giveRights = (sayTo, stores, own) => {
-  const set = call("landlock_create_ruleset", new BigUint64Array([BigInt(every), 0n, scope]), scope ? 24 : 8, 0);
+  const set = call("landlock_create_ruleset", new BigUint64Array([BigInt(every)]), 8, 0);
   if (set < 0) failed("landlock");
   // What the command can run something from, and the folders that hold a file it can run.
   const has = new Set();
@@ -169,7 +141,7 @@ const giveRights = (sayTo, stores, own) => {
   for (const [kind, path] of rules) {
     const s = lstat(path);
     if (!s) continue;
-    if (s.isLink || !allow(set, path, kind === "rw" ? allIn(path, s.isFolder) : RIGHTS[kind][s.isFolder ? 0 : 1])) {
+    if (s.isLink || !allow(set, path, RIGHTS[kind][s.isFolder ? 0 : 1])) {
       if (path === startsIn) leadsElsewhere(path);
       continue;
     }
@@ -186,7 +158,7 @@ const giveRights = (sayTo, stores, own) => {
     for (const name of f.own || f.inTrees ? [] : namesIn(f.path)) {
       const path = f.path + "/" + name;
       const s = f.never.has(name) || has.has(path) ? null : lstat(path);
-      if (!s || s.isLink || !allow(set, path, allIn(path, s.isFolder))) continue;
+      if (!s || s.isLink || !allow(set, path, RIGHTS.rw[s.isFolder ? 0 : 1])) continue;
       has.add(path);
       if (!s.isFolder) holds.add(f.path);
     }
@@ -203,8 +175,7 @@ const giveRights = (sayTo, stores, own) => {
   if (forBun && env.get("PATH")?.split(":").some((folder) => lstat(folder + "/bun"))) env.set("PATH", forBun + ":" + env.get("PATH"));
   return [set, taken];
 };
-${BUN_WITHOUT_RING_CHANGES}
-// Becomes the command. A launcher takes away all rights itself.
+// Becomes the command. Without a filter, nobody is asked.
 const become = (sayTo) => {
   // What is in the stores, and what belongs to the session, comes from the process above.
   let text = "";
@@ -216,12 +187,10 @@ const become = (sayTo) => {
       text += part.toString("latin1", 0, got);
     }
   }
-  const [set, taken] = hasLauncher ? [-1, []] : giveRights(sayTo, ...(text ? JSON.parse(text) : [[], []]));
+  const [set, taken] = giveRights(sayTo, ...(text ? JSON.parse(text) : [[], []]));
   if (!does("prctl", 38, 1, 0, 0, 0)) failed("prctl");
-  // Before the ninth version of Landlock, the filter leaves out io_uring as a whole.
-  if (hasRight && sayTo && !withoutRingChanges()) failed("io_uring");
-  const listener = filter ? setFilter(filter, sayTo ? [44, 12, 8] : [0]) : -1;
-  if (set >= 0 && !does("landlock_restrict_self", set, 0)) failed("landlock");
+  const listener = sayTo ? setFilter(filter) : -1;
+  if (!does("landlock_restrict_self", set, 0)) failed("landlock");
   if (sayTo) {
     // Hands it over with a message, because a container may not let a process take it.
     const control = Buffer.alloc(24);
@@ -249,7 +218,7 @@ if (n.say) {
   become(n.say);
 }
 // The command ends with GoodVibes, as it does with bubblewrap.
-if (isQuick) { call("prctl", 1, 9, 0, 0, 0); become(0); }
+if (!filter) { call("prctl", 1, 9, 0, 0, 0); become(0); }
 
 // Tells when something comes to a folder that can't be read as a whole, whoever makes it.
 const changes = call("inotify_init1", 0x80800);
@@ -415,7 +384,7 @@ for (const number of [0, 1, 2]) call("dup2", nothing, number);
 call("rt_sigaction", 29, new BigUint64Array([1n, 0n, 0n, 0n]), 0, 8);
 
 let [listener, asker, request, listed] = [-1];
-let [opened, waiting, sockets] = [[], [], ""];
+let opened = [];
 const terminals = [];
 const [known, folders, untold] = [new Map(), new Map(), new Map()];
 let [folderAt, elsewhere, folderName] = [new Map()];
@@ -478,7 +447,6 @@ const adoptModule = (f, path, changed) => {
   const its = held.slice(count);
   const m = its[0];
   if (!m) return;
-  if (!gits.includes(m.path)) gits.push(m.path);
   for (const one of its) { Object.assign(one, { module: m, isUnread: f.isUnread }); beginHeld(one); }
   m.asks = f.asks;
   if (m.open === undefined) { forgetModule(m); return; }
@@ -512,7 +480,25 @@ const beginTree = (t) => {
   return open >= 0;
 };
 const realAt = (path) => (stat(path) ? path : null);
-const mayChange = (path) => mayUse(path, true, true);
+// Whether the command has all rights to what is at this path.
+const mayChange = (whole) => {
+  if (held.some(({ asks, path }) => asks !== undefined && whole.startsWith(path + "/modules/"))) adopt(whole.slice(0, whole.lastIndexOf("/")), whole);
+  for (let [path, cut] = [whole, 0]; (cut = path.lastIndexOf("/")) >= 0; path = path.slice(0, cut)) {
+    const [above, name, s] = [path.slice(0, cut), path.slice(cut + 1), stat(path)];
+    const kind = s ? onList(s) : undefined;
+    if (kind) return kind === "rw";
+    const f = folderAt.get(above);
+    if (!f) continue;
+    if (f.never.has(name)) return false;
+    if (f.inTrees) {
+      const at = whole.lastIndexOf("/");
+      const t = folderAt.get(whole.slice(0, at)) ?? adopt(whole.slice(0, at));
+      return Boolean(t && !t.never.has(whole.slice(at + 1)) && !noMoreThere(t));
+    }
+    return !f.own || Boolean(isOwn({ f, name, dir: above }));
+  }
+  return false;
+};
 // What the command writes there, in a file without a name. Here it is only open to be read, to see whether anybody writes.
 const makeScratch = (t, name, text) => {
   t.scratch ??= new Map();
@@ -878,7 +864,7 @@ const openHere = (id, folder, at, flags) => {
     path = terminal(open, s);
     if (!path) return;
   } else if (whose) {
-    if (!isMine(Number(whose))) return;
+    if (!isItsProcess(Number(whose))) return;
     sandbox = aboveSandboxOf(whose);
   } else if (!lock) {
     const copy = s.isFile ? settingsAt(open, flags & 3) : null;
@@ -1046,8 +1032,7 @@ const makeFolder = (folder, at, mode) => {
   if (isThere(found)) return 17;
   const next = closed ? held.find((one) => one.path === f.path + "/" + name) : undefined;
   if (closed && !next) return;
-  // The ones in the store have the right to links.
-  const taken = closed || WITHOUT_LINKS.test(gitPlace(found) ?? "") ? undefined : take("d", mode & 0o7777 & ~umask, found);
+  const taken = closed ? undefined : take("d", mode & 0o7777 & ~umask, found);
   if (taken !== undefined) return taken;
   if (!withUmask(umask, () => does("mkdir", path, mode & 0o7777))) return error;
   // The command has no rights there, so what it makes in it is made here too.
@@ -1104,7 +1089,7 @@ const move = (folder, at, toFolder, toAt, flags) => {
   const [isIts, isItsTo] = [isOwn(from), isOwn(to)];
   if (isIts === undefined) return 2;
   if (isItsTo === false) tellTaken(to.f, to.name);
-  if (!isIts || isItsTo === false || stays(from, to) || flags & 2 && stays(to, from)) return;
+  if (!isIts || isItsTo === false) return;
   const [path, pathTo] = [from.dir + "/" + from.name, to.dir + "/" + to.name];
   if (to.f.isCopy && !lstat(path)?.isFile) return;
   if (to.f.own && !claim(to.f, to.name, idOf(path)?.id)) return 5;
@@ -1120,16 +1105,6 @@ const move = (folder, at, toFolder, toAt, flags) => {
 const openProject = () => false;
 const actMore = (number, given, how) => {
   const here = 0xffffff9cn;
-  const isOlder = !(request.readUInt32LE(20) & 0x80000000);
-  const result = aboutAccess(number, isOlder, given);
-  if (result !== undefined) return result;
-  if (isOlder) {
-    // A 32-bit program, which has other numbers. It can also put what it gives for a socket behind the second one.
-    if (number === n.old_connect) return connectSocket(how(0), given[1], how(2));
-    if (number !== 102) return answerSignal(number, true, given);
-    const all = memory(given[1], 12);
-    return all ? connectSocket(all.readUInt32LE(0), BigInt(all.readUInt32LE(4)), all.readUInt32LE(8)) : 14;
-  }
   switch (number) {
     case n.linkat: return makeLink(given[0], given[1], given[2], given[3], how(4));
     case n.link: return makeLink(here, given[0], here, given[1], 0);
@@ -1138,25 +1113,29 @@ const actMore = (number, given, how) => {
     case n.mknodat: return makeNode(given[0], given[1], how(2));
     case n.mknod: return makeNode(here, given[0], how(1));
     case n.bind: return nameSocket(how(0), given[1], how(2));
-    case n.connect: return connectSocket(how(0), given[1], how(2));
     case n.execve: return startProgram(here, given[0], 0);
     case n.execveat: return startProgram(given[0], given[1], how(4));
     case n.truncate: return shorten(given[0], given[1]);
+    case n.fchmodat:
+    case n.fchmodat2: return changeMode(given[0], given[1], how(2));
+    case n.chmod: return changeMode(here, given[0], how(1));
   }
-  return answerSignal(number, false, given);
+  return aboutSignal(number, how(0), how(1));
 };
-${BUN_SIGNALS}${BUN_PROCESS_FILES}
-${BUN_ACCESS}
-// Where a name in a folder lies in a Git folder.
-const gitPlace = ({ dir, name }) => (gits.length ? inGit(readlink(dir) + "/" + name) : undefined);
-// Whether Git would write through a link of this name. All that it has directly in its folder are files.
-const takesNoLink = (at) => { const place = gitPlace(at); return place !== undefined && (WITHOUT_LINKS.test(place) || !place.slice(1).includes("/")); };
-// Whether something can't be renamed: a link that would come there, or a folder that could bring one along.
-const stays = (from, to) => {
-  const s = gits.length ? lstat(from.dir + "/" + from.name) : null;
-  if (s?.isLink) return takesNoLink(to);
-  return Boolean(s?.isFolder) && WITHOUT_LINKS.test(gitPlace(from) ?? "") !== WITHOUT_LINKS.test(gitPlace(to) ?? "");
+// Git writes new settings beside the copy of them that it has here.
+const changeMode = (folder, at, mode) => {
+  const text = textAt(at);
+  const found = text !== null && /(?:^|\/)config\.lock$/.test(text) ? placeIn(folder, text) : null;
+  if (found?.f.isCopy) return does("chmod", found.dir + "/" + found.name, mode & 0o7777) ? 0 : error;
 };
+// This process and the one above it aren't there for the command, whose text is among their arguments: pkill finds them by that.
+const aboutSignal = (number, given, signal) => {
+  const who = number === n.pidfd_send_signal ? Number(/^Pid:\s*(\d+)/m.exec(readText("/proc/" + asker + "/fdinfo/" + given) ?? "")?.[1]) : given;
+  if (!signal || who !== process.pid && who !== first) return;
+  // One in a sandbox of its own has other process numbers.
+  return /^NSpid:\s*\d+\s+\d/m.test(readText("/proc/" + asker + "/status") ?? "") ? undefined : 3;
+};
+${BUN_PROCESS_FILES}
 // In a worktree that belongs to another session, there is nothing but files to be made.
 const noMoreThere = (f) => Boolean(f.inTrees) && isShut(f);
 
@@ -1167,7 +1146,7 @@ const makeLink = (folder, at, toFolder, toAt, flags) => {
   const [path, pathTo] = [from.dir + "/" + from.name, to.dir + "/" + to.name];
   const isIts = isOwn(from);
   if (isIts === undefined) return 2;
-  if (!isIts || lstat(path)?.isLink && (flags & 0x400 || takesNoLink(to))) return;
+  if (!isIts || flags & 0x400 && lstat(path)?.isLink) return;
   if (isThere(to)) return 17;
   if (!claim(to.f, to.name, idOf(path)?.id)) return 5;
   return does("link", path, pathTo) ? 0 : error;
@@ -1178,7 +1157,6 @@ const makePointer = (textIsAt, folder, at) => {
   const text = found ? textAt(textIsAt) : null;
   if (text === null || noMoreThere(found.f)) return;
   if (isThere(found)) return 17;
-  if (takesNoLink(found)) return;
   const path = found.dir + "/" + found.name;
   if (!does("symlink", text, path)) return error;
   if (found.f.own) claim(found.f, found.name, idOf(path)?.id);
@@ -1206,19 +1184,8 @@ const nameSocket = (number, at, length) => {
   if (address?.readUInt16LE(0) !== 1) return;
   const end = address.indexOf(0, 2);
   const path = address.toString("latin1", 2, end < 0 ? length : end);
-  if (path === "") {
-    // A name that isn't in any folder. Only the commands of the session may talk to it, so it is written down.
-    const socket = sameOpen(number);
-    if (socket < 0) return;
-    if (!does("bind", socket, address, length)) return error;
-    const [name, size] = [Buffer.alloc(128), new Uint32Array([128])];
-    if (!does("getsockname", socket, name, size)) return 0;
-    const line = stat("/proc/self/fd/" + socket)?.number + " " + name.toString("hex", 2, size[0]) + "\n";
-    sockets += line;
-    const list = names === undefined ? -1 : call("open", names + ".sockets", 0o2002101, 0o600);
-    if (list >= 0) { call("write", list, line, line.length); call("close", list); }
-    return 0;
-  }
+  // A name that isn't in any folder.
+  if (path === "") return;
   const found = placeIn(0xffffff9cn, path);
   if (!found || found.closed || noMoreThere(found.f)) return;
   const { f, name, dir } = found;
@@ -1247,113 +1214,6 @@ const sameOpen = (number) => {
   const open = call("pidfd_getfd", whose, number, 0);
   if (open >= 0) opened.push(open);
   return open;
-};
-
-// A socket of another program is a way out: the one of the person's session starts programs for whoever asks. Landlock has
-// rights for that since its ninth version. Before that, no connection is left to the command: what it gives could be another
-// address by the time the kernel looks, and another socket. So each one is made here, to exactly what was looked at.
-const connectSocket = (number, at, length) => {
-  if (length < 2 || length > 128) return hasRight ? undefined : 22;
-  let address = memory(at, length);
-  // A program that nobody may look into can't have it done.
-  if (!address) return hasRight ? undefined : error === 1 ? 13 : 14;
-  if (address.readUInt16LE(0) === 1) {
-    address = socketAt(address);
-    if (typeof address === "number") return hasRight ? undefined : address;
-  } else if (hasRight) return;
-  const socket = sameOpen(number);
-  if (socket < 0) return hasRight ? undefined : error === 1 ? 13 : 9;
-  const [result, waits] = connectOnce(socket, address);
-  // On its way, or too many are waiting for the other program already. The command waits, but others may ask meanwhile.
-  if (!waits || result !== 115 && result !== 114 && result !== 11) return result;
-  const limit = new BigInt64Array(2);
-  call("getsockopt", socket, 1, 21, limit, new Uint32Array([16]));
-  const most = Number(limit[0]) * 1000 + Number(limit[1]) / 1000;
-  waiting.push({ who: asker, request, socket, open: opened, again: result === 11 ? address : null, until: most ? performance.now() + most : undefined });
-  opened = [];
-  return true;
-};
-// What a name for a socket leads to, if the command may use it: an error, or an address that stays the same.
-const socketAt = (address) => {
-  const whole = address.toString("latin1", 2);
-  if (whole === "") return address;
-  // Programs with windows talk to the screen this way, also with bubblewrap.
-  if (whole.startsWith("\0")) return /^\0\/tmp\/\.X11-unix\/X\d+$/.test(whole) || hasName(whole) ? address : 1;
-  const path = openFolder(asSeen(0xffffff9cn, whole.replace(/\0.*/s, "")));
-  if (!path) return error;
-  const real = readlink(path) ?? "";
-  if (!databases?.test(real) && !(hasRight ? placeOfOpen(opened.at(-1), true) : mayUse(real))) return 13;
-  return Buffer.from("\x01\0" + path + "\0", "latin1");
-};
-// Whether a socket of the session still has this name, and not one of another program by now.
-const hasName = (name) => {
-  const ofSession = sockets + (names === undefined ? "" : readText(names + ".sockets") ?? "");
-  const all = readText("/proc/" + asker + "/net/unix") ?? "";
-  return Array.from(ofSession.matchAll(new RegExp("^(\\d+) " + Buffer.from(name, "latin1").toString("hex") + "$", "mg")))
-    .some(([, number]) => all.includes(" " + number + " " + name.replaceAll("\0", "@") + "\n"));
-};
-// Whether the command has all rights to what is at this path, or, without isChanged, may read it. With isQuiet, nobody asked.
-const mayUse = (whole, isChanged, isQuiet = false) => {
-  if (isChanged && held.some(({ asks, path }) => asks !== undefined && whole.startsWith(path + "/modules/"))) adopt(whole.slice(0, whole.lastIndexOf("/")), whole);
-  for (let [path, cut] = [whole, 0]; (cut = path.lastIndexOf("/")) >= 0; path = path.slice(0, cut)) {
-    const [above, name, s] = [path.slice(0, cut), path.slice(cut + 1), stat(path)];
-    const kind = s ? onList(s) : undefined;
-    if (kind) return !isChanged || kind === "rw";
-    const f = folderAt.get(above);
-    if (!f) continue;
-    if (f.never.has(name)) return false;
-    if (f.inTrees) {
-      const at = whole.lastIndexOf("/");
-      const t = folderAt.get(whole.slice(0, at)) ?? adopt(whole.slice(0, at));
-      return Boolean(t && !t.never.has(whole.slice(at + 1)) && !noMoreThere(t));
-    }
-    if (!f.own || isOwn({ f, name, dir: above })) return true;
-    if (!isQuiet) tellTaken(f, name);
-    return false;
-  }
-  return false;
-};
-const connectOnce = (socket, address) => {
-  const flags = call("fcntl", socket, 3, 0);
-  const waits = !(flags & 0o4000);
-  if (waits) call("fcntl", socket, 4, flags | 0o4000);
-  const result = does("connect", socket, address, address.length) ? 0 : error;
-  if (waits) call("fcntl", socket, 4, flags);
-  return [result, waits];
-};
-// Looks after the connections that are on their way.
-const goOn = () => {
-  const all = waiting;
-  waiting = [];
-  for (const it of all) {
-    const isLate = it.until !== undefined && performance.now() >= it.until;
-    let result = it.again ? connectOnce(it.socket, it.again)[0] : 115;
-    if (!it.again) {
-      const [one, said] = [pollFor([it]), new Int32Array(1)];
-      if (call("ppoll", one, 1, new BigInt64Array(2), 0, 0) > 0) { call("getsockopt", it.socket, 1, 4, said, new Uint32Array([4])); result = said[0]; }
-    }
-    if (!isLate && (result === 11 || result === 115)) {
-      if (does("ioctl", listener, 0x40082102, it.request) && !hasSignal(it.who)) { waiting.push(it); continue; }
-      // The kernel lets the program take its signal, and makes the call once more if the program wants that.
-      result = it.until === undefined ? 512 : 4;
-    }
-    const reply = Buffer.alloc(24);
-    it.request.copy(reply, 0, 0, 8);
-    reply.writeInt32LE(-result, 16);
-    if (!does("ioctl", listener, 0xC0182101, reply) && result !== 512 && result !== 4) untold.set(it.request.toString("latin1", 8), result);
-    for (const one of it.open) call("close", one);
-  }
-};
-const pollFor = (some) => {
-  const all = Buffer.alloc(8 * some.length);
-  some.forEach(({ socket, again }, i) => { all.writeInt32LE(socket, 8 * i); all.writeInt16LE(again ? 0 : 4, 8 * i + 4); });
-  return all;
-};
-// Whether a signal waits for this thread.
-const hasSignal = (who) => {
-  const text = readText("/proc/" + who + "/status") ?? "";
-  const [own, whole, blocked] = ["SigPnd", "ShdPnd", "SigBlk"].map((name) => BigInt("0x" + (new RegExp("^" + name + ":\\s*(\\w+)", "m").exec(text)?.[1] ?? "0")));
-  return ((own | whole) & ~blocked) !== 0n;
 };
 
 {
@@ -1390,7 +1250,7 @@ const hasSignal = (who) => {
   }
   call("close", said);
 }
-let poll = Buffer.alloc(40);
+const poll = Buffer.alloc(40);
 // From now on, every file that is opened is looked at.
 const seeAll = () => {
   if (hasNew) return;
@@ -1403,11 +1263,8 @@ const seeAll = () => {
 const wait = new BigInt64Array([0n, 500_000_000n]);
 let [isDone, isAlone] = [false, above < 0];
 for (;;) {
-  if (waiting.length || poll.length > 40) poll = Buffer.concat([poll.subarray(0, 40), pollFor(waiting)]);
-  // Nothing tells when the other program has taken a connection, or when a signal comes.
-  wait[1] = BigInt(Math.floor(Math.max(0, Math.min(pending.size ? 50 : 500, ...waiting.map(({ again, until }) => Math.min(again ? 20 : 100, until === undefined ? 100 : until - performance.now())))) * 1e6));
-  const count = call("ppoll", poll, 5 + waiting.length, wait, 0, 0);
-  if (waiting.length) goOn();
+  wait[1] = pending.size ? 50_000_000n : 500_000_000n;
+  const count = call("ppoll", poll, 5, wait, 0, 0);
   if (count === 0 && pending.size) settleTrees();
   const [ended, asks, gone, isLeft, tells] = count > 0 ? [6, 14, 22, 30, 38].map((at) => poll.readInt16LE(at)) : [0, 0, 0, 0, 0];
   if (tells && !hasNew && somethingNew()) seeAll();

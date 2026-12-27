@@ -1,22 +1,18 @@
-import { existsSync, lstatSync, readdirSync, type Dirent } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
 import { ContainmentUnavailableError } from './backends.ts';
-import { browserHome, otherBrowserFolders } from './browser-profiles.ts';
+import { browserHome } from './browser-home.ts';
 import { BUN_SCRIPTS, type BunLists, listsForBun, TAKES_LIBRARY } from './bun-lists.ts';
-import { DATABASE_SOCKETS, databaseSockets } from './database-sockets.ts';
 import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
-import { foldersWithoutLinks } from './git-dir.ts';
 import type { LandlockRights } from './git-steps.ts';
-import { landlockArgs, type LandlockEntry, type LandlockHelper, landlockText, type SignalHelper, withSignalHelper } from './landlock-helper.ts';
-import { callsForLandlock, LANDLOCK_HAS_SCOPES, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
+import { landlockArgs, type LandlockEntry, type LandlockHelper, landlockText } from './landlock-helper.ts';
 import { IS_COMPILED, LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
 import {
   assertNotForbiddenSystemCwd,
-  browsersToCome,
-  closedInHome,
+  CLOSED_HOME_SUBPATHS,
   collectRelocatedSensitiveEnvPaths,
   ensurePrivateSafeTmpCwd,
   escapesRelative,
@@ -95,11 +91,8 @@ const LANDLOCK_BUN_LAUNCHER = [
   'let fsAll = (1n << 13n) - 1n;',
   'if (abi >= 2) fsAll |= 1n << 13n;',
   'if (abi >= 3) fsAll |= 1n << 14n;',
-  '// The sockets of other programs: all with a path, and here the ones without. And signals to other programs.',
-  `if (abi >= ${LANDLOCK_HAS_SOCKETS}) fsAll |= 1n << 16n;`,
-  `const hasScopes = abi >= ${LANDLOCK_HAS_SCOPES};`,
-  'const attr = new BigUint64Array([fsAll, 0n, hasScopes ? 3n : 0n]);',
-  'const rfd = Number(scCreate(444n, ptr(attr), hasScopes ? 24n : 8n, 0));',
+  'const attr = new BigUint64Array([fsAll]);',
+  'const rfd = Number(scCreate(444n, ptr(attr), 8n, 0));',
   'if (rfd < 0) {',
   '  process.stderr.write("landlock-launcher: landlock_create_ruleset failed\\n");',
   '  process.exit(126);',
@@ -108,14 +101,10 @@ const LANDLOCK_BUN_LAUNCHER = [
   'const O_CLOEXEC = 0o2000000;',
   'const O_NOFOLLOW = constants.O_NOFOLLOW ?? (process.arch === "arm64" ? 0o100000 : 0o400000);',
   'const OPEN_FLAGS = O_PATH | O_CLOEXEC | O_NOFOLLOW;',
-  'const RO_DIR = ((1n << 0n) | (1n << 2n) | (1n << 3n) | (1n << 16n)) & fsAll;',
-  'const RO_FILE = ((1n << 0n) | (1n << 2n) | (1n << 16n)) & fsAll;',
-  // In some of Git's folders, every right but the one to make links. The others go without the one to make disks, so that each
-  // kind has a right that the other one lacks: then the kernel lets no folder, with links in it, be moved from one to the other.
-  'const RW_DIR = fsAll & ~(1n << 11n);',
-  'const WITHOUT_LINKS = fsAll & ~(1n << 12n);',
-  'const withoutLinks = new Set(cfg.withoutLinks);',
-  'const RW_FILE = ((1n << 0n) | (1n << 1n) | (1n << 2n) | (1n << 14n) | (1n << 16n)) & fsAll;',
+  'const RO_DIR = ((1n << 0n) | (1n << 2n) | (1n << 3n)) & fsAll;',
+  'const RO_FILE = ((1n << 0n) | (1n << 2n)) & fsAll;',
+  'const RW_DIR = fsAll;',
+  'const RW_FILE = ((1n << 0n) | (1n << 1n) | (1n << 2n) | (1n << 14n)) & fsAll;',
   'const pa = new Uint8Array(12);',
   'const paView = new DataView(pa.buffer);',
   'const READ = (1n << 2n) | (1n << 3n);',
@@ -139,7 +128,7 @@ const LANDLOCK_BUN_LAUNCHER = [
   '      const st = fstatSync(fd);',
   '      if (st.isSymbolicLink()) continue;',
   '      const isDir = st.isDirectory();',
-  '      addRule(fd, only ?? (p === "/proc" ? READ : isRw ? (isDir ? (withoutLinks.has(p) ? WITHOUT_LINKS : RW_DIR) : RW_FILE) : (isDir ? RO_DIR : RO_FILE)), p);',
+  '      addRule(fd, only ?? (p === "/proc" ? READ : isRw ? (isDir ? RW_DIR : RW_FILE) : (isDir ? RO_DIR : RO_FILE)), p);',
   '      given.add(p);',
   '    } finally {',
   '      libc.close(fd);',
@@ -150,10 +139,10 @@ const LANDLOCK_BUN_LAUNCHER = [
   'const addInside = (groups) => {',
   '  const { openat } = dlopen(libName, { openat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 } }).symbols;',
   '  const FOLDER = OPEN_FLAGS | (constants.O_DIRECTORY ?? (process.arch === "arm64" ? 0o40000 : 0o200000));',
-  '  for (const { at, names, folders, withoutLinks, files } of groups) {',
+  '  for (const { at, names, folders, files } of groups) {',
   '    const above = libc.open(Buffer.from(at + "\\0"), FOLDER);',
   '    if (above < 0) continue;',
-  '    const inEach = [[folders, FOLDER, RW_DIR], [withoutLinks, FOLDER, WITHOUT_LINKS], [files, OPEN_FLAGS, RW_FILE]]',
+  '    const inEach = [[folders, FOLDER, RW_DIR], [files, OPEN_FLAGS, RW_FILE]]',
   '      .flatMap(([all, flags, rights]) => (all || []).map((name) => [Buffer.from(name + "\\0"), flags, rights]));',
   '    const isRight = readlinkSync("/proc/self/fd/" + above) === at;',
   '    for (const name of isRight ? names : []) {',
@@ -187,14 +176,6 @@ const LANDLOCK_BUN_LAUNCHER = [
   '  libc.close(rfd);',
   '  process.stderr.write("landlock-launcher: prctl(PR_SET_NO_NEW_PRIVS) failed\\n");',
   '  process.exit(126);',
-  '}',
-  'if (cfg.filter) {',
-  '  const code = Buffer.from(cfg.filter.replaceAll("ffffffff", Buffer.from(new Uint32Array([process.pid]).buffer).toString("hex")), "hex");',
-  '  const program = new BigUint64Array([BigInt(code.length / 8), BigInt(ptr(code))]);',
-  '  if (libc.prctl(22, 2n, BigInt(ptr(program)), 0n, 0n) !== 0) {',
-  '    process.stderr.write("landlock-launcher: the filter for system calls failed\\n");',
-  '    process.exit(126);',
-  '  }',
   '}',
   'if (Number(scRestrict(446n, rfd, 0)) !== 0) {',
   '  libc.close(rfd);',
@@ -274,7 +255,6 @@ function hold(held: Held, worktrees: ReadonlyMap<string, string>, folder: string
 /** What a command may write to directly in the Git folder of a submodule, where no helper does the rest for it. */
 interface OpenInside {
   readonly folders: readonly string[];
-  readonly withoutLinks: readonly string[];
   readonly files: readonly string[];
 }
 
@@ -284,12 +264,9 @@ function openInside(git: Submodule): OpenInside {
   let open = knownOpen.get(git);
   if (!open) {
     const closed = new Set(closedNamesIn(git));
-    const without = new Set(foldersWithoutLinks('.'));
-    // The ones that GoodVibes makes for the command (see `git-later.ts`) are added.
-    const folders = [...new Set([...git.folders, 'logs', 'worktrees'])].filter((name) => !closed.has(name)).sort();
     open = {
-      folders: folders.filter((name) => !without.has(name)),
-      withoutLinks: folders.filter((name) => without.has(name)),
+      // The ones that GoodVibes makes for the command (see `git-later.ts`) are added.
+      folders: [...new Set([...git.folders, 'logs', 'worktrees'])].filter((name) => !closed.has(name)).sort(),
       files: git.files.filter((name) => !closed.has(name)).sort(),
     };
     knownOpen.set(git, open);
@@ -302,7 +279,7 @@ function openInAll(submodules: readonly Submodule[]): readonly (OpenInside & { r
   const groups = new Map<string, OpenInside & { readonly at: string; readonly names: string[] }>();
   for (const git of submodules) {
     const [at, open] = [dirname(git.path), openInside(git)];
-    const key = [at, ...open.folders, '', ...open.withoutLinks, '', ...open.files].join('\0');
+    const key = [at, ...open.folders, '', ...open.files].join('\0');
     const group = groups.get(key);
     if (group) group.names.push(basename(git.path));
     else groups.set(key, { at, names: [basename(git.path)], ...open });
@@ -315,8 +292,8 @@ export function rightsInSubmodule(git: Submodule, hasWorktrees: boolean): Landlo
   const held: Held = new Map();
   hold(held, new Map(), git.path, closedIn(git));
   if (!hasWorktrees) hold(held, new Map(), worktreesOf(git), []);
-  const { folders, withoutLinks, files } = openInside(git);
-  return { held, writable: new Set([...folders, ...withoutLinks, ...files].filter((name) => hasWorktrees || name !== 'worktrees').map((name) => join(git.path, name))) };
+  const { folders, files } = openInside(git);
+  return { held, writable: new Set([...folders, ...files].filter((name) => hasWorktrees || name !== 'worktrees').map((name) => join(git.path, name))) };
 }
 
 /**
@@ -366,6 +343,8 @@ export function buildLandlockWrappedCommand(
     readonly ownProgram?: string | undefined;
     /** The folder of `gitIdentityFolder`. */
     readonly gitIdentity?: string | undefined;
+    /** Whether that is a copy for this command alone (`globalSettings`), which it can change. */
+    readonly isOwnIdentity?: boolean | undefined;
     /** Only with `helper`: what a program gets when it opens the person's own settings for Git, and where these are. */
     readonly settingsCover?: { readonly file: string; readonly places: ReadonlySet<string> } | undefined;
     /** Other folders with settings, see `wrapContainedCommand`. */
@@ -394,12 +373,6 @@ export function buildLandlockWrappedCommand(
     readonly questions?: ReadonlyMap<string, string> | undefined;
     /** Does what Landlock can't allow. Without it, nothing can be made, deleted or renamed beside something closed. */
     readonly helper?: LandlockHelper | null | undefined;
-    /** Without `helper`: answers where a signal may go. */
-    readonly signalHelper?: SignalHelper | null | undefined;
-    /** With one of the helpers: what the ids of the session's commands begin with. */
-    readonly session?: string | undefined;
-    /** With `signalHelper`: the file for what is worth telling, as in `shared`. */
-    readonly taken?: string | undefined;
     /** Without `helper`: gets the folders in which that is so. */
     readonly tellFolders?: ((folders: FoldersNotToChange) => void) | undefined;
     /** Only with `helper`: Git folders that are open although they lie in a closed one, except for what is fixed in them. */
@@ -409,8 +382,6 @@ export function buildLandlockWrappedCommand(
      * others are changed through the helper alone.
      */
     readonly worktrees?: ReadonlyMap<string, string> | undefined;
-    /** The Git folders outside the project that the command may write to. */
-    readonly gitFolders?: readonly string[] | undefined;
     /** Without `helper`: the Git folders of submodules that the command may write to, except for what is closed in them. */
     readonly submodules?: readonly Submodule[] | undefined;
     /** Only with `helper`: what the commands of a session have in `/tmp` and `/dev/shm`. */
@@ -431,11 +402,10 @@ export function buildLandlockWrappedCommand(
   const relocatedEnvEntries = [
     ...collectRelocatedSensitiveEnvPaths(realHome || rawHome),
     ...movedProfiles(realHome),
-    ...otherBrowserFolders(realHome, [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? [])]),
   ];
   const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
   const deniedTargets = [
-    ...(realHome ? closedInHome(realHome).map((s) => join(realHome, s)) : []),
+    ...(realHome ? CLOSED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
     ...productHomes,
     ...relocatedEnvEntries.map((e) => e.path),
   ];
@@ -476,9 +446,6 @@ export function buildLandlockWrappedCommand(
   const withoutProductHomes = (paths: readonly string[]): FolderSet => new FolderSet(paths.filter((path) => !expandedProductHomes.some((home) => isPathEqual(path, home))));
   const denied = new FolderSet(expandedDenied);
   const deniedButHomes = withoutProductHomes(expandedDenied);
-  // They close no folder that they would lie in, because there is nothing in it to protect yet. But none is opened as a whole.
-  const toCome = browsersToCome(realHome, 'linux');
-  const browsers = new FolderSet(toCome);
   const overlapsDenied = (candidate: string, allowV4WorktreeRo = false): boolean =>
     isIn(denied, deniedButHomes, candidate, allowV4WorktreeRo) || denied.hasOneIn(candidate);
 
@@ -549,7 +516,6 @@ export function buildLandlockWrappedCommand(
   ]) {
     addRoIfExists(sysRo);
   }
-  for (const path of databaseSockets()) roSet.add(inRealFolder(path));
   if (!options.isolateNetwork && existsSync('/etc/resolv.conf')) {
     try {
       const resolvSt = lstatSync('/etc/resolv.conf');
@@ -673,7 +639,7 @@ export function buildLandlockWrappedCommand(
   const readOnly = new FolderSet(effectiveRoExclusions);
   const isAtOrInsideAnyExclusion = (candidate: string, isV4Wt: boolean): boolean =>
     readOnly.holds(candidate) || isIn(denied, deniedButHomes, candidate, isV4Wt);
-  const hasStrictExclusionInside = (rootDir: string): boolean => [readOnly, denied, browsers].some((closed) => closed.hasOneIn(rootDir));
+  const hasStrictExclusionInside = (rootDir: string): boolean => [readOnly, denied].some((closed) => closed.hasOneIn(rootDir));
   const held: Held = new Map();
   const worktrees = options.worktrees ?? new Map<string, string>();
   /** Whether this is the folder of a worktree that isn't the command's own. */
@@ -714,7 +680,7 @@ export function buildLandlockWrappedCommand(
       // Fail closed: never grant union-additive RW to a root that still contains excluded subtrees.
       return;
     }
-    hold(held, worktrees, rootDir, [...effectiveRoExclusions, ...toCome, ...expandedDenied.filter((d) => !isWorktreeExemptProductHome(d, rootDir, isV4Wt))]);
+    hold(held, worktrees, rootDir, [...effectiveRoExclusions, ...expandedDenied.filter((d) => !isWorktreeExemptProductHome(d, rootDir, isV4Wt))]);
     // Landlock rules are strictly union-additive along the path hierarchy: when a writable root
     // contains a sensitive path or nested read-only root, grant RW only to non-excluded sibling
     // subtrees (recursing down intermediate directories containing excluded descendants).
@@ -746,7 +712,7 @@ export function buildLandlockWrappedCommand(
 
   // Grant RO access to a folder, or to its non-sensitive children if it contains denied targets: then it is added to `inPart`.
   const grantRo = (root: string, isV4Wt: boolean, inPart?: Set<string>): void => {
-    if (!denied.hasOneIn(root) && !browsers.hasOneIn(root)) {
+    if (!denied.hasOneIn(root)) {
       roSet.add(root);
       return;
     }
@@ -770,7 +736,7 @@ export function buildLandlockWrappedCommand(
     grantRwExcludingSubtrees(realCwd, isRealCwdGoodVibesWorktree);
     // When realCwd had only nested extraRoBinds excluded (no sensitive read-denied subtrees),
     // keep realCwd readable so directory listings and reads inside realCwd succeed.
-    if (!rwSet.has(realCwd) && !denied.hasOneIn(realCwd) && !browsers.hasOneIn(realCwd)) roSet.add(realCwd);
+    if (!rwSet.has(realCwd) && !denied.hasOneIn(realCwd)) roSet.add(realCwd);
   }
   const effectiveTmp = options.privateTmpDir?.trim()
     ? options.privateTmpDir.trim()
@@ -795,7 +761,7 @@ export function buildLandlockWrappedCommand(
       continue;
     }
     grantRwExcludingSubtrees(realRw, false);
-    if (!rwSet.has(realRw) && !denied.hasOneIn(realRw) && !browsers.hasOneIn(realRw)) {
+    if (!rwSet.has(realRw) && !denied.hasOneIn(realRw)) {
       roSet.add(realRw);
     }
   }
@@ -804,7 +770,7 @@ export function buildLandlockWrappedCommand(
   for (const path of options.ownProfile?.reads ?? []) if (existsSync(path)) roSet.add(resolveRealOrParent(path));
   for (const path of options.ownProfile?.writes ?? []) if (existsSync(path)) rwSet.add(resolveRealOrParent(path));
   if (options.ownProgram) roSet.add(options.ownProgram);
-  if (options.gitIdentity) roSet.add(options.gitIdentity);
+  if (options.gitIdentity) (options.isOwnIdentity ? rwSet : roSet).add(options.gitIdentity);
   for (const folder of options.settingsFolders ?? []) if (folder) roSet.add(folder);
   for (const path of options.openSettings ?? []) roSet.add(path);
   for (const path of [...(options.gitCommand?.readable ?? []), ...(options.forGit?.reads ?? [])]) roSet.add(path);
@@ -812,7 +778,6 @@ export function buildLandlockWrappedCommand(
   // Git gives up when it can't open the person's own settings, so it gets others in their place.
   const globalGitSettings = options.forGit?.settings ?? (options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null');
   const ownBrowserHome = options.ownHome ? {} : browserHome(tmpTarget);
-  const withoutLinks = new Set(options.helper ? [] : options.gitFolders?.flatMap(foldersWithoutLinks));
   const later = options.gitCommand?.later;
   // What can be written to as a whole has nothing in it that is closed for another reason.
   const isOpen = remembered((path) => isSafeLandlockExtra(path, true));
@@ -826,10 +791,8 @@ export function buildLandlockWrappedCommand(
     rw: [...rwSet],
     inside: [...inside.ofCommand, ...(hasSubmodules ? inside.ofSubmodules : [])],
     pipes: options.forGit?.pipes ?? [],
-    withoutLinks: [...rwSet].filter((path) => isInOneOf(path, withoutLinks)),
     ...(options.isCheckedCwd ? { cwd: realCwd } : {}),
     abi: options.abiVersion,
-    filter: callsForLandlock(options.abiVersion)?.[options.signalHelper ? 'withoutLocal' : 'unanswered'] ?? '',
     tmpdir: tmpTarget,
     env: { GIT_CONFIG_GLOBAL: globalGitSettings, ...ownBrowserHome, ...options.gitCommand?.env, ...(bun && takesLibrary ? { GV_BUN: bun.place } : {}) },
     ...(options.gitCommand ? { first: options.gitCommand.folder } : {}),
@@ -891,14 +854,8 @@ export function buildLandlockWrappedCommand(
         return instead ? [['above', at], ['instead', instead]] : [];
       });
     });
-    /** The project itself, or a folder in it, but not one of Git's. */
-    const isOfProject = (folder: string): boolean => isPathAtOrInside(folder, realCwd) && !(realHome && isPathAtOrInside(realHome, folder))
-      && !worktrees.has(folder) && !worktrees.has(join(folder, 'worktrees'));
     const list: LandlockEntry[] = [
       ['abi', String(options.abiVersion)],
-      ['databases', DATABASE_SOCKETS],
-      ...(options.session === undefined ? [] : [['session', options.session] as const]),
-      ...(options.gitFolders ?? []).map((path) => ['git', path] as const),
       ...(options.isCheckedCwd ? [['cwd', realCwd] as const] : []),
       ['tmpdir', tmpTarget],
       ['set', `GIT_CONFIG_GLOBAL=${globalGitSettings}`],
@@ -912,7 +869,6 @@ export function buildLandlockWrappedCommand(
       ...[...held].flatMap(([folder, names]) => [
         ['held', folder] as const,
         ...(isInOneOf(folder, roSet) ? [] : [['unread', ''] as const]),
-        ...(isOfProject(folder) ? [['project', ''] as const] : []),
         ...(options.gitSettings?.has(folder) ? [['settings', options.gitSettings.get(folder) ?? ''] as const] : []),
         ...(worktrees.has(folder) ? [['trees', worktrees.get(folder) ?? ''] as const] : []),
         ...(options.questions?.has(folder) ? [['asks', options.questions.get(folder) ?? ''] as const] : []),
@@ -928,11 +884,7 @@ export function buildLandlockWrappedCommand(
             ['names', options.shared.names] as const,
             ['taken', options.shared.taken] as const,
             ...(options.shared.memory ? [['list', options.shared.memory] as const, ['memory', options.shared.memory] as const] : []),
-            // The name tmux would take in `/tmp` belongs to the person's own one, if that is running. No path to a socket is
-            // longer than 107 bytes.
-            Buffer.byteLength(join(tmpTarget, `tmux-${process.getuid?.() ?? 0}`, 'default')) < 108
-              ? ['set', `TMUX_TMPDIR=${tmpTarget}`] as const
-              : ['tmux', join(options.shared.path, `goodvibes-tmux-${Bun.hash(options.shared.names).toString(36)}`)] as const,
+            ...placeForTmux(tmpTarget, join(options.shared.path, `goodvibes-tmux-${Bun.hash(options.shared.names).toString(36)}`)),
             ['pool', options.shared.pool] as const,
             ...(options.shared.poolInTmp ? [['brief', options.shared.poolInTmp] as const] : []),
           ]
@@ -944,7 +896,7 @@ export function buildLandlockWrappedCommand(
           ]
         : []),
     ];
-    return landlockArgs(options.helper, list, [...(options.before ?? []), ...effectiveArgv], options.noOtherPrograms);
+    return landlockArgs(options.helper, list, [...(options.before ?? []), ...effectiveArgv]);
   }
   configs.push(config(listsForIt()));
   options.gitCommand?.setRights?.({ held, writable: rwSet });
@@ -955,6 +907,23 @@ export function buildLandlockWrappedCommand(
     ? all
     : rulesInFile(rawHome, all) ?? configs.findLast((text) => Buffer.byteLength(text) < MAX_CONFIG_BYTES) ?? all;
   const launcherPath = options.launcherPath?.trim() || process.execPath;
-  const launched = ['/bin/sh', '-c', SHELL_STARTS, 'sh', launcherPath, ...LEAVING_BUN_ARGS, '-e', LANDLOCK_BUN_LAUNCHER, '--', configJson, ...(options.before ?? []), ...effectiveArgv];
-  return options.signalHelper ? withSignalHelper(options.signalHelper, options, launched) : launched;
+  return ['/bin/sh', '-c', SHELL_STARTS, 'sh', launcherPath, ...LEAVING_BUN_ARGS, '-e', LANDLOCK_BUN_LAUNCHER, '--', configJson, ...(options.before ?? []), ...effectiveArgv];
+}
+
+/**
+ * Where a command finds the sockets of tmux: the person's own one if that is running, unless the session has started one. A
+ * command can't make a new one in `/tmp` by the usual name. No path to a socket is longer than 107 bytes.
+ */
+function placeForTmux(tmp: string, inTmp: string): readonly LandlockEntry[] {
+  const socketIn = (folder: string): string => join(folder, `tmux-${process.getuid?.() ?? 0}`, 'default');
+  const place = Buffer.byteLength(socketIn(tmp)) < 108 ? tmp : inTmp;
+  let running = '';
+  try {
+    running = readFileSync('/proc/net/unix', 'utf8');
+  } catch {
+    // Then nothing says so.
+  }
+  const runs = (folder: string): boolean => running.includes(` ${socketIn(folder)}\n`);
+  if (!runs(place) && runs(process.env['TMUX_TMPDIR'] || '/tmp')) return [];
+  return [place === tmp ? ['set', `TMUX_TMPDIR=${tmp}`] : ['tmux', inTmp]];
 }

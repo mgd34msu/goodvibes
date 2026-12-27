@@ -181,39 +181,48 @@ export async function signInToProgramInLines(client: Client, program: ProgramRef
   const call: ProgramRpcCall = (method, params, callOptions) => client.call(method, params, callOptions);
   const say = (text: string): void => terminal.write(`${sanitizeDisplayText(text)}\n`);
   await terminal.untilStopped(async (stopped) => {
-    let told: string | undefined;
-    const known = await unlessStopped(loadProgramAccount(call, program, ({ isStarting, detail }) => {
-      if (isStarting && detail && detail !== told) say(told = detail);
-    }, () => stopped.aborted), stopped);
-    if (!known) return;
-    const { methods, name, help, signIn } = known;
-    let running = signIn && !isSignInOver(signIn) ? signIn : undefined;
-    if (!running) {
-      if (methods.length === 0) {
-        say(help ?? `${name} cannot be signed in to from GoodVibes.`);
+    let isEndedElsewhere = false;
+    for (;;) {
+      let told: string | undefined;
+      const known = await unlessStopped(loadProgramAccount(call, program, ({ isStarting, detail }) => {
+        if (isStarting && detail && detail !== told) say(told = detail);
+      }, () => stopped.aborted), stopped);
+      if (!known) return;
+      const { methods, name, help, signIn } = known;
+      if (isEndedElsewhere && known.state === 'signed-in') {
+        say(`Signed in to ${name}.`);
         return;
       }
-      const method = await chosenMethod(terminal, name, methods);
-      if (!method || stopped.aborted) return;
-      if (method.isInTerminal) {
-        say(terminalOnly(name));
-        return;
-      }
-      running = await unlessStopped(
-        startProgramSignIn(call, program, { method: method.id, remote }),
-        stopped,
-        ({ id }) => { void cancelProgramSignIn(call, id).catch((err: unknown) => say(errorText(err))); },
-      );
+      let running = signIn && !isSignInOver(signIn) ? signIn : undefined;
       if (!running) {
-        say(CANCELLED);
+        if (methods.length === 0) {
+          say(help ?? `${name} cannot be signed in to from GoodVibes.`);
+          return;
+        }
+        const method = await chosenMethod(terminal, name, methods);
+        if (!method || stopped.aborted) return;
+        if (method.isInTerminal) {
+          say(terminalOnly(name));
+          return;
+        }
+        running = await unlessStopped(
+          startProgramSignIn(call, program, { method: method.id, remote }),
+          stopped,
+          ({ id, isElsewhere }) => { if (!isElsewhere) void cancelProgramSignIn(call, id).catch((err: unknown) => say(errorText(err))); },
+        );
+        if (!running) {
+          say(CANCELLED);
+          return;
+        }
+      }
+      if (!running.isElsewhere) {
+        await followInLines({ call, name, begun: running, terminal, remote, say, stopped });
         return;
       }
-    }
-    if (running.isElsewhere) {
       say(`A sign-in to ${name} is running on another device.`);
-      return;
+      if (!await terminal.askYesNo('Cancel it and sign in here? (y/n)', stopped) || stopped.aborted) return;
+      isEndedElsewhere = !await cancelProgramSignIn(call, running.id);
     }
-    await followInLines({ call, name, begun: running, terminal, remote, say, stopped });
   });
 }
 

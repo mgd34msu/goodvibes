@@ -4,9 +4,9 @@ import type { Mount } from './mounts.ts';
 import { resolveRealOrParent } from './paths.ts';
 
 /**
- * The sockets of the databases on this computer. A command reaches no other socket of a program outside its sandbox: many
- * of those start programs for whoever asks. But `psql`, `mysql` and their libraries connect this way when no host is
- * named, so a test run or a migration needs them.
+ * The sockets of the databases on this computer, for a sandbox of bubblewrap, which shows a command nothing of `/run` and
+ * has a `/tmp` of its own. `psql`, `mysql` and their libraries connect this way when no host is named, so a test run or a
+ * migration needs them.
  *
  * Each is known by its exact name in one of the usual places: PostgreSQL and PgBouncer, MySQL and MariaDB, Redis and
  * Valkey, MongoDB, memcached.
@@ -15,14 +15,6 @@ const PLAIN_NAMES = ['mysql.sock', 'mysqlx.sock', 'mysqld.sock', 'mariadb.sock',
 const NAME = `(${PLAIN_NAMES.map((name) => name.replace('.', '\\.')).join('|')}|\\.s\\.PGSQL\\.[0-9]+|mongodb-[0-9]+\\.sock)`;
 /** What the folders are called that hold nothing else. */
 const OWN_FOLDERS = ['postgresql', 'pgbouncer', 'mysqld', 'mysql', 'mariadb', 'redis', 'valkey', 'mongodb', 'memcached'];
-const PLACES = [
-  '/tmp', '/run', '/var', '/var/run', '/var/lib', '/opt/lampp/var',
-  // Homebrew, MAMP and XAMPP on macOS.
-  '/opt/homebrew/var', '/opt/homebrew/var/run', '/usr/local/var', '/usr/local/var/run', '/Applications/MAMP/tmp', '/Applications/XAMPP/xamppfiles/var',
-];
-
-/** The real path of any of them, for a regular expression of any kind. */
-export const DATABASE_SOCKETS = `(/private)?(${PLACES.join('|')})(/(${OWN_FOLDERS.join('|')}))?/${NAME}`;
 
 const isName = new RegExp(`^${NAME}$`);
 
@@ -50,7 +42,7 @@ const NAMES_IN_TMP = [
  * The ones there are on Linux right now. A folder that holds nothing else is named instead of what is in it, so that a
  * command finds a database again that is started anew meanwhile.
  */
-export function databaseSockets(): readonly string[] {
+function databaseSockets(): readonly string[] {
   const inRun = namesIn('/run');
   const socketsIn = (folder: string, names = namesIn(folder)): readonly string[] => names.filter((name) => isName.test(name)).map((name) => join(folder, name)).filter(isSocket);
   return [

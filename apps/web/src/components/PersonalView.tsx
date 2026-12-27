@@ -978,6 +978,7 @@ export function PersonalView(props: {
               setCalendars(now);
               note('calendar');
             }}
+            onModuleOff={(err) => note('calendar', err)}
             ownerEmail={storedOwner.email ?? ''}
             onNotify={onNotify}
           />

@@ -52,16 +52,6 @@ const stampOf = (path: string): string => {
 export const closedInWorktree = (folder: string): readonly string[] =>
   entriesOf(folder).flatMap((entry) => ((entry.isFile() || entry.isDirectory()) && !CHANGED.has(entry.name) && !isPassing(entry.name) ? [join(folder, entry.name)] : []));
 
-/** The folder with everything in it, but not what submodules have there, or just with what stays open. */
-export function placesInWorktree(folder: string, isAll: boolean): readonly string[] {
-  const inside = (at: string): readonly string[] => [at, ...entriesOf(at).flatMap((entry) => {
-    const path = join(at, entry.name);
-    if (at === folder && (isAll ? entry.name === REPOSITORIES : !CHANGED.has(entry.name))) return [];
-    return entry.isDirectory() ? inside(path) : entry.isFile() && !isPassing(entry.name) ? [path] : [];
-  })];
-  return inside(folder);
-}
-
 export class KeptWorktree {
   /** One for all commands that run. */
   private static readonly all = new Map<string, KeptWorktree>();

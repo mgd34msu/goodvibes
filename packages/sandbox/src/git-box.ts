@@ -220,7 +220,7 @@ function findLauncher(): Launcher | null {
     // It needs far less time than Perl, but only newer ones can do this.
     const help = setpriv ? new TextDecoder().decode(runBackendSyncProbe([setpriv, '--help'], { stdout: 'pipe', stderr: 'ignore' }).stdout) : '';
     const ofBoth = ofKernel.filter((name) => new RegExp(`^\\s+${name} - `, 'm').test(help));
-    const numbers = callsForLandlock(landlock.abiVersion)?.numbers;
+    const numbers = callsForLandlock()?.numbers;
     const found = [
       ...(setpriv && ofBoth.length > 0 ? [throughLandlock((rules) => bySetpriv(setpriv, ofBoth, rules), ofBoth)] : []),
       ...(numbers !== undefined && existsSync(PERL) ? [throughLandlock((rules) => byPerl(numbers, ofKernel, rules), ofKernel)] : []),

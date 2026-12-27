@@ -22,9 +22,12 @@ import {
   isSignInOver,
   programKey,
   programServerActions,
+  signInElsewhere,
   type DriverId,
+  type McpServerSignIn,
   type ProgramAccountStatus,
   type ProgramRef,
+  type ProgramServerAction,
   type ProgramServerRef,
   type ProgramSignIn,
   type SignInAnswer,
@@ -72,6 +75,11 @@ function accountEntries(account: ProgramRef, status: ProgramAccountStatus, model
   }));
 }
 
+/** Cancels a sign-in, and says how it stands then: it can have ended by itself just before. */
+export async function cancelledSignIn(call: ProgramRpcCall, id: string): Promise<string> {
+  return await cancelProgramSignIn(call, id) ? 'The sign-in was cancelled.' : 'The sign-in was over already.';
+}
+
 /** One visit to a screen that shows a sign-in; it has ended when another screen or another host is shown. */
 class SignInVisit {
   protected readonly client: TuiSessionState['client'];
@@ -96,30 +104,41 @@ class SignInVisit {
   readonly isOver = (): boolean =>
     this.tui.closed || this.tui.hostGen !== this.hostGen || this.tui.activeWorkspaceModal !== this.screen;
 
-  say(text: string): void {
+  say(text: string | undefined): void {
     if (this.isOver()) return;
-    this.screen.statusNotice = sanitizeDisplayText(text);
+    this.screen.statusNotice = text === undefined ? undefined : sanitizeDisplayText(text);
     this.actions.renderNow();
   }
 
   readonly sayError = (err: unknown): void => this.say(failure(err));
+
+  /** Shows what has changed on the screen, when it is still there. */
+  render(): void {
+    if (!this.isOver()) this.actions.renderNow();
+  }
 
   /** Over SSH it would open on the wrong machine; the link can be copied there. */
   openPage(url: string): void {
     if (!isReachedOverSsh()) this.actions.openInBrowser(url);
   }
 
+  /** Cancels one that runs on another device. */
+  async cancelElsewhere(id: string): Promise<void> {
+    const spendAgain = this.tui.onePress.spend();
+    this.say('Cancelling the sign-in…');
+    const said = await cancelledSignIn(this.call, id);
+    // The same key begins one here now.
+    spendAgain();
+    this.say(said);
+  }
+
   /** Shows a sign-in until it is over. One that was asked for just now opens its pages. */
   async follow(name: string, begun: ProgramSignIn, opensPages: boolean): Promise<void> {
     if (this.isOver()) return;
     const { screen } = this;
+    // Each screen says of one on another device that it runs, and offers to cancel it.
     if (begun.isElsewhere) {
-      const said = sanitizeDisplayText(`A sign-in to ${name} is running on another device.`);
-      if (opensPages) this.say(said);
       await followProgramSignIn(this.call, begun, () => {}, this.isOver);
-      if (this.isOver() || screen.statusNotice !== said) return;
-      screen.statusNotice = undefined;
-      this.actions.renderNow();
       return;
     }
     screen.mode = 'sign-in';
@@ -292,19 +311,35 @@ class LoginVisit extends SignInVisit {
     if (isModalInFlight(this.login, opKey)) return;
     setModalInFlight(this.login, opKey, true);
     const chosen = this.selectedId;
+    const spendAgain = this.tui.onePress.spend();
     this.say(`Starting the sign-in to ${name}…`);
     void startProgramSignIn(this.call, account, { method, remote: this.isRemote })
       .finally(() => setModalInFlight(this.login, opKey, false))
       .then(async (begun) => {
-        if (begun.isElsewhere) await this.read(account);
-        else if (this.login.mode !== 'browse' || this.selectedId !== chosen) {
+        if (begun.isElsewhere) {
+          await this.read(account);
+          // The same key cancels it now.
+          spendAgain();
+          this.say(undefined);
+        } else if (this.login.mode !== 'browse' || this.selectedId !== chosen) {
           // What is typed for something else mustn't end up in this sign-in.
           this.say(`The sign-in to ${name} can begin. Press Enter on it to go on.`);
           return;
         }
-        await this.show(name, account, begun, true);
+        await this.show(name, account, begun, !begun.isElsewhere);
       })
       .catch(this.sayError);
+  }
+
+  /** One that runs on another device. */
+  cancel(account: ProgramRef, id: string): void {
+    const opKey = `sign-in:cancel:${id}`;
+    if (isModalInFlight(this.login, opKey)) return;
+    setModalInFlight(this.login, opKey, true);
+    void this.cancelElsewhere(id)
+      .then(() => this.read(account))
+      .catch(this.sayError)
+      .finally(() => setModalInFlight(this.login, opKey, false));
   }
 
   useServersAgain(account: ProgramRef, servers: readonly ProgramServerRef[]): void {
@@ -353,10 +388,23 @@ class McpVisit extends SignInVisit {
   }
 
   signIn(id: string): void {
+    const spendAgain = this.tui.onePress.spend();
     this.run(id, 'The sign-in', async () => {
       this.say(`Starting the sign-in to "${id}"…`);
-      await this.follow(`"${id}"`, await signInToMcpServer(this.call, id, this.isRemote), true);
+      const begun = await signInToMcpServer(this.call, id, this.isRemote);
+      if (!begun.isElsewhere) {
+        await this.follow(`"${id}"`, begun, true);
+        return;
+      }
+      // The list says that it runs and hears of its end by itself. The same key cancels it now.
+      spendAgain();
+      this.say(undefined);
     });
+  }
+
+  /** One that runs on another device. */
+  cancel(id: string, signInId: string): void {
+    this.run(id, 'Cancelling the sign-in', () => this.cancelElsewhere(signInId));
   }
 
   signOut(id: string): void {
@@ -368,8 +416,12 @@ class McpVisit extends SignInVisit {
   }
 }
 
-export function signInToMcp(tui: TuiSessionState, actions: Actions, screen: McpScreen, id: string): void {
-  new McpVisit(tui, actions, screen).signIn(id);
+/** Signs in, or cancels the sign-in that runs on another device. */
+export function signInToMcp(tui: TuiSessionState, actions: Actions, screen: McpScreen, server: McpServerSignIn & { readonly id: string }): void {
+  const visit = new McpVisit(tui, actions, screen);
+  const running = signInElsewhere(server);
+  if (running) visit.cancel(server.id, running.id);
+  else visit.signIn(server.id);
 }
 
 export function signOutOfMcp(tui: TuiSessionState, actions: Actions, screen: McpScreen, id: string): void {
@@ -401,12 +453,15 @@ export function showProgramAccounts(tui: TuiSessionState, actions: Actions, scre
   }).catch(() => {});
 }
 
+/** Signs in, or cancels the sign-in that runs on another device. */
 export function signInToProgram(tui: TuiSessionState, actions: Actions, screen: LoginScreen, entry: ProviderModalEntry): void {
   const { program } = entry;
   if (!program) return;
   const visit = new LoginVisit(tui, actions, screen);
   const { status, account, method } = program;
-  if (method) visit.begin(status.name, account, method.id);
+  const running = signInElsewhere(status);
+  if (running) visit.cancel(account, running.id);
+  else if (method) visit.begin(status.name, account, method.id);
   else if (status.help) visit.say(status.help);
 }
 
@@ -427,9 +482,40 @@ export function openProgramServer(tui: TuiSessionState, actions: Actions, server
 }
 
 /** What is known of the server on screen, and what can be done about it. */
-export function programServerOnScreen(tui: TuiSessionState, { server }: ServerScreen) {
+export function programServerOnScreen(tui: TuiSessionState, { server, signInElsewhere: elsewhere }: ServerScreen) {
   const known = tui.client.getState().programServers?.find((other) => isSameServer(other, server));
-  return { known, choices: programServerActions(server, known) };
+  const choices: ReadonlyArray<{ readonly id: 'cancel' | ProgramServerAction['id']; readonly label: string }> = elsewhere === undefined
+    ? programServerActions(server, known)
+    : [{ id: 'cancel', label: 'Cancel the sign-in' }];
+  return { known, isElsewhere: elsewhere !== undefined, choices };
+}
+
+/** Signs in to the server on screen. One that runs on another device can be cancelled from here until it is over. */
+function signInToServerOnScreen(visit: SignInVisit, tui: TuiSessionState, screen: ServerScreen): void {
+  if (isModalInFlight(screen, 'sign-in')) return;
+  setModalInFlight(screen, 'sign-in', true);
+  const { server } = screen;
+  const spendAgain = tui.onePress.spend();
+  visit.say(`Starting the sign-in to ${server.name}…`);
+  void signInToProgramServer(visit.call, screen.sessionId, server, visit.isRemote)
+    .finally(() => setModalInFlight(screen, 'sign-in', false))
+    .then(async (begun) => {
+      if (begun.isElsewhere) {
+        screen.signInElsewhere = begun.id;
+        // The same key cancels it now.
+        spendAgain();
+        visit.say(undefined);
+      }
+      await visit.follow(server.name, begun, true);
+      if (begun.isElsewhere) endedElsewhere(visit, screen, begun.id);
+    })
+    .catch(visit.sayError);
+}
+
+function endedElsewhere(visit: SignInVisit, screen: ServerScreen, id: string): void {
+  if (screen.signInElsewhere !== id) return;
+  screen.signInElsewhere = undefined;
+  visit.render();
 }
 
 export function handleProgramServerKey(tui: TuiSessionState, actions: Actions, screen: ServerScreen, ev: ModalKeyEvent, nav: ModalNav): void {
@@ -447,22 +533,19 @@ export function handleProgramServerKey(tui: TuiSessionState, actions: Actions, s
     const choice = choices[Math.min(last, screen.selectedIndex)];
     if (!choice) return;
     const visit = new SignInVisit(tui, actions, screen);
-    const { server } = screen;
+    const { server, signInElsewhere: running } = screen;
     if (choice.id === 'sign-in') {
-      if (isModalInFlight(screen, 'sign-in')) return;
-      setModalInFlight(screen, 'sign-in', true);
-      visit.say(`Starting the sign-in to ${server.name}…`);
-      void signInToProgramServer(visit.call, screen.sessionId, server, visit.isRemote)
-        .then((begun) => visit.follow(server.name, begun, true))
-        .catch(visit.sayError)
-        .finally(() => setModalInFlight(screen, 'sign-in', false));
+      signInToServerOnScreen(visit, tui, screen);
+      return;
+    }
+    if (choice.id === 'cancel') {
+      if (running === undefined) return;
+      void visit.cancelElsewhere(running).then(() => endedElsewhere(visit, screen, running)).catch(visit.sayError);
       return;
     }
     screen.selectedIndex = 0;
     screen.statusNotice = undefined;
-    void chooseForProgramServer(visit.call, server, choice.id).then(() => {
-      if (!visit.isOver()) actions.renderNow();
-    }).catch(visit.sayError);
+    void chooseForProgramServer(visit.call, server, choice.id).then(() => visit.render()).catch(visit.sayError);
   } else {
     return;
   }

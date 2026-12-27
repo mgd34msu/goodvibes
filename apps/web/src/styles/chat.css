@@ -342,7 +342,8 @@ pre.gv-reply-note {
 .gv-dot.done { background: var(--ok); }
 .gv-dot.error { background: var(--bad); }
 
-/* Markdown prose inside chat */
+/* Markdown prose inside chat. A word longer than a line goes on in the next one. */
+.gv-markdown { overflow-wrap: break-word; }
 .gv-markdown p { margin: 0 0 12px; }
 .gv-markdown p:last-child { margin-bottom: 0; }
 .gv-markdown ul, .gv-markdown ol { margin: 0 0 12px; padding-left: 22px; }

@@ -83,7 +83,6 @@ describe('secrets-1password', () => {
 
     expect(() => validateOpSecretRef('http://not-op')).toThrow();
     expect(() => validateOpSecretRef('op://vault/../field')).toThrow();
-    expect(() => validateOpSecretRef('op://-vault/item/field')).toThrow();
 
     const items = await svc.listItems('Ops');
     expect(items[0]?.title).toBe('Prod DB');

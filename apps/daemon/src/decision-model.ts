@@ -7,6 +7,7 @@ import {
   type DecisionModelSettings,
   type DecisionTarget,
   type DecisionTargetInput,
+  type KeyPlace,
 } from '@goodvibes/contracts';
 import {
   DECISION_MODEL_PROFILES,
@@ -26,13 +27,6 @@ import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 export const DECISION_KEYS_SETTING = 'local.decision.keys';
 /** Names the one key had up to 4.4, as a variable or in the store. An earlier one counts more. */
 const FORMER_KEY_NAMES = ['GOODVIBES_DECISION_API_KEY', 'TYPESAFE_API_KEY'] as const;
-
-/** Where a key is read from. */
-export interface KeyPlace {
-  readonly name: string;
-  /** A variable of the environment, not the store. */
-  readonly isVariable: boolean;
-}
 
 interface VariableKey {
   readonly servers: readonly string[];

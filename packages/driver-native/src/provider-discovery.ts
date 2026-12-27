@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readableErrorBody, refusal, type ProviderSetting } from '@goodvibes/contracts';
+import { readableErrorBody, refusal, type KeyPlace, type ProviderSetting } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   assertSafeServiceBaseUrl,
@@ -624,10 +624,18 @@ export async function resolveLiveProviderEndpoint(
     return ep ? { ep, fromCustomResolver } : undefined;
   }
 
-/** `hasAccess`: with `key`, or with the sign-in of this computer, which can name the project itself. */
+interface FoundKey {
+  readonly key: string;
+  readonly keyPlace: KeyPlace;
+}
+
+const foundKey = (env: Readonly<Record<string, string | undefined>>, name: string | undefined, key: string | undefined): FoundKey | undefined =>
+  (name && key ? { key, keyPlace: { name, isVariable: Boolean(Object.hasOwn(env, name) && env[name]?.trim()) } } : undefined);
+
+/** `hasAccess`: with the key that was found, or with the sign-in of this computer, which can name the project itself. */
 function withStatus(
   { needsToo, ...spec }: BuiltinProviderSpec,
-  key: string | undefined,
+  { key, keyPlace }: Partial<FoundKey>,
   hasAccess: boolean,
   env: Readonly<Record<string, string | undefined>>,
   read: readonly ProviderSetting[],
@@ -642,6 +650,7 @@ function withStatus(
     ...spec,
     configured: hasAccess && settings.every(({ value }) => value !== undefined),
     ...(needsToo ? { settings, access: key ? 'key' : hasAccess ? 'sign-in' : undefined } : {}),
+    ...(keyPlace ? { keyPlace } : {}),
     ...accountOf(spec, key, env, settings),
   };
 }
@@ -660,15 +669,15 @@ export function listProvidersWithStatus(
       || existsSync(resolveWellKnownAdcPath(env)),
     );
     const formatProvider = (p: BuiltinProviderSpec): ProviderWithStatus => {
-      const key = lookupCredential(p.apiKeyEnv, env, ctx.secretResolver)
-        || lookupCredential(p.altApiKeyEnv, env, ctx.secretResolver);
+      const found = foundKey(env, p.apiKeyEnv, lookupCredential(p.apiKeyEnv, env, ctx.secretResolver))
+        ?? foundKey(env, p.altApiKeyEnv, lookupCredential(p.altApiKeyEnv, env, ctx.secretResolver));
       const hasKey = Boolean(
-        key
+        found
         || (p.localOnly && p.baseUrlEnv && Object.hasOwn(env, p.baseUrlEnv) && env[p.baseUrlEnv])
         || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && hasAwsSigV4)
         || (p.id === 'anthropic-vertex' && hasGoogleAdc),
       );
-      return withStatus(p, key, hasKey, env, readSettings(p, env, ctx.secretResolver));
+      return withStatus(p, found ?? {}, hasKey, env, readSettings(p, env, ctx.secretResolver));
     };
     return [
       ...BUILTIN_PROVIDERS.map(formatProvider),
@@ -702,17 +711,15 @@ export async function listProvidersWithStatusAsync(
     || existsSync(resolveWellKnownAdcPath(env)),
   );
   const formatProvider = async (p: BuiltinProviderSpec): Promise<ProviderWithStatus> => {
-    const primaryKey = await lookupCredentialAsync(p.apiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver);
-    const altKey = primaryKey
-      ? primaryKey
-      : await lookupCredentialAsync(p.altApiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver);
+    const found = foundKey(env, p.apiKeyEnv, await lookupCredentialAsync(p.apiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver))
+      ?? foundKey(env, p.altApiKeyEnv, await lookupCredentialAsync(p.altApiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver));
     const hasKey = Boolean(
-      altKey
+      found
       || (p.localOnly && p.baseUrlEnv && Object.hasOwn(env, p.baseUrlEnv) && env[p.baseUrlEnv])
       || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && hasAwsSigV4)
       || (p.id === 'anthropic-vertex' && hasGoogleAdc),
     );
-    return withStatus(p, altKey, hasKey, env, await readSettingsAsync(p, env, ctx));
+    return withStatus(p, found ?? {}, hasKey, env, await readSettingsAsync(p, env, ctx));
   };
   return Promise.all([
     ...BUILTIN_PROVIDERS.map(formatProvider),

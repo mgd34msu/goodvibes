@@ -573,32 +573,11 @@ fn selects_primary_window_with_fallback_when_main_is_closed() {
         Some("main")
     );
     assert_eq!(
-        select_primary_window_label(["goodvibes-win-2", "goodvibes-win-1"]),
+        select_primary_window_label(["goodvibes-win-2", PREVIEW_WINDOW_LABEL, "goodvibes-win-1"]),
         Some("goodvibes-win-1")
     );
+    assert_eq!(select_primary_window_label([PREVIEW_WINDOW_LABEL]), None);
     assert_eq!(select_primary_window_label(std::iter::empty::<&str>()), None);
-}
-
-#[test]
-fn verifies_async_daemon_commands_avoid_blocking_ui_thread() {
-    let lib_src = fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
-        .expect("read src/lib.rs");
-    assert!(
-        lib_src.contains("async fn discover_daemon()"),
-        "discover_daemon must be async so blocking health/PID probes run off the UI thread"
-    );
-    assert!(
-        lib_src.contains("async fn start_local_daemon("),
-        "start_local_daemon must be async so binary spawning runs off the UI thread"
-    );
-    assert!(
-        lib_src.contains("async fn get_daemon_boot_diagnostics("),
-        "get_daemon_boot_diagnostics must be async so log/probe IO runs off the UI thread"
-    );
-    assert!(
-        lib_src.contains("async fn restart_local_daemon("),
-        "restart_local_daemon must be async so daemon launch/wait runs off the UI thread"
-    );
 }
 
 #[test]

@@ -1,20 +1,22 @@
 /** One subscription in Settings: sign in, sign out, and what is to be done elsewhere while signing in. */
+import { keyInEnvironmentNote } from '@goodvibes/contracts';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import type { SubscriptionSignIn } from '../lib/use-subscription-sign-in.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
+import type { ProviderEntry } from './settings-sections.ts';
 
 export function SubscriptionCard(props: {
   /** The id of its provider. */
   readonly row: string;
   readonly title: string;
   readonly description: string;
-  readonly isSignedIn: boolean;
+  readonly account: ProviderEntry | undefined;
   /** Where the page to sign in on belongs to. */
   readonly provider: string;
   readonly signIn: SubscriptionSignIn;
   readonly onSignOut: () => void;
 }) {
-  const { title, description, isSignedIn, provider, signIn, onSignOut } = props;
+  const { title, description, account, provider, signIn, onSignOut } = props;
   const { open, typed } = signIn;
   return (
     <div className="gv-card" data-row={props.row}>
@@ -22,9 +24,10 @@ export function SubscriptionCard(props: {
         <div>
           <strong>{title}</strong>
           <div className="gv-muted" style={{ fontSize: 11 }}>{description}</div>
+          {account?.keyPlace?.isVariable && <div className="gv-muted" style={{ fontSize: 11 }}>{keyInEnvironmentNote(account.keyPlace.name)}</div>}
         </div>
         <div className="gv-row-wrap">
-          {isSignedIn && <button type="button" className="gv-btn" onClick={onSignOut}>Sign Out</button>}
+          {account?.configured &&<button type="button" className="gv-btn" onClick={onSignOut}>Sign Out</button>}
           <button type="button" className="gv-btn gv-btn-accent" onClick={() => void signIn.start()}>
             Sign In with {provider}
           </button>

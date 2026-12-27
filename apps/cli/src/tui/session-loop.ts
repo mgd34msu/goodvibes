@@ -34,6 +34,7 @@ import {
   type AutonomyLevel,
   type EventEnvelope,
   type KeyHold,
+  type KeyPlace,
   type PermissionMode,
   type ProgramModels,
   type ProgramRef,
@@ -804,6 +805,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           hold?: KeyHold;
           settings?: readonly ProviderSetting[];
           access?: ProviderAccess;
+          keyPlace?: KeyPlace;
           localOnly?: boolean;
           isConnection?: boolean;
           defaultModels?: readonly string[];
@@ -849,6 +851,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         hold: p.hold,
         settings: p.settings,
         access: p.access,
+        keyPlace: p.keyPlace,
         ...(p.localOnly ? { localOnly: true } : {}),
         ...(subKind ? { subscriptionProvider: subKind } : {}),
         defaultModels,

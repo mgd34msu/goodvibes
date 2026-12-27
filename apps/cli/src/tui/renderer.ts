@@ -1,11 +1,16 @@
 import {
   AUTONOMY_LEVEL_SPECS,
+  codeFence,
+  codeOf,
   cutAt,
+  endsCode,
   firstChars,
+  mayEndCode,
   permissionModeToAutonomyLevel,
   shownMessage,
   type ApprovalRecord,
   type AutonomyLevel,
+  type CodeFence,
   type FleetNodeRecord,
   type PermissionMode,
   type QueuedMessageRecord,
@@ -303,6 +308,9 @@ export function codeLook(theme: TuiThemePalette, options?: RenderMarkdownOptions
   };
 }
 
+/** The language a block of code names, as its label. */
+export const codeLabel = (fence: CodeFence): string => sanitizeDisplayText(firstChars(fence.info, 1_000)).toLowerCase().split(/\s+/)[0] || 'code';
+
 /** A longer Mermaid diagram shows as the text it is. */
 const MAX_DIAGRAM_LINES = 2_000;
 
@@ -344,9 +352,10 @@ export function formatMarkdownProseLine(raw: string, theme: TuiThemePalette, wid
   if (headingMatch) return ansiWrap(theme.heading, formatMarkdownInline(headingMatch[2]!, theme).replaceAll('\x1b[0m', `\x1b[0m${theme.heading}`));
   if (/^[-*_]{3,}\s*$/.test(safeRaw)) return ansiWrap(theme.border, '─'.repeat(Math.min(width, 72)));
   let line = safeRaw;
-  if (line.startsWith('> ')) {
-    const quoted = formatMarkdownInline(line.slice(2), theme).replaceAll('\x1b[0m', '\x1b[0m\x1b[2m');
-    return `${ansiWrap(theme.accent, '▎')} ${ansiDim(quoted, colorOn)}`;
+  const quote = /^(?: {0,3}> ?)+/.exec(line)?.[0];
+  if (quote) {
+    const quoted = formatMarkdownInline(line.slice(quote.length), theme).replaceAll('\x1b[0m', '\x1b[0m\x1b[2m');
+    return `${ansiWrap(theme.accent, '▎'.repeat(quote.split('>').length - 1))} ${ansiDim(quoted, colorOn)}`;
   }
   if (/^\s*[-*]\s+/.test(line)) {
     line = line.replace(/^(\s*)[-*]\s+(?:\[([ xX])\]\s+)?/, (_m, indent: string, box: string | undefined) => {
@@ -378,7 +387,7 @@ export function renderMarkdownRows(
   const lines = markdown.split('\n');
   const rows: MarkdownRow[] = [];
   const out = { push: (text: string): void => { rows.push(lineRow(text)); } };
-  let inCodeFence = false;
+  let fence: CodeFence | undefined;
   let codeLang = 'code';
   let codeBuf: string[] = [];
   let tableBuf: string[] = [];
@@ -398,21 +407,20 @@ export function renderMarkdownRows(
   let inlineImageCount = 0;
   let inlineImageBytes = 0;
   for (const raw of lines) {
-    const fenceMatch = /^```(.*)$/.exec(raw.trimStart());
-    if (fenceMatch) {
-      flushTable();
-      if (!inCodeFence) {
-        inCodeFence = true;
-        codeLang = sanitizeDisplayText(fenceMatch[1] ?? '').toLowerCase().split(/\s+/)[0] || 'code';
-        codeBuf = [];
-      } else {
-        inCodeFence = false;
-        flushCodeFence(false);
+    if (fence) {
+      const end = endsCode(raw, fence);
+      if (!end) codeBuf.push(codeOf(raw, fence));
+      else flushCodeFence(false);
+      if (end !== 'before') {
+        if (end) fence = undefined;
+        continue;
       }
-      continue;
     }
-    if (inCodeFence) {
-      codeBuf.push(raw);
+    fence = codeFence(raw);
+    if (fence) {
+      flushTable();
+      if (fence.lead) out.push(formatMarkdownProseLine(fence.lead, theme, width));
+      codeLang = codeLabel(fence);
       continue;
     }
     if (isTableRow(raw)) {
@@ -458,10 +466,7 @@ export function renderMarkdownRows(
     }
     out.push(formatMarkdownProseLine(raw, theme, width));
   }
-  if (inCodeFence) {
-    inCodeFence = false;
-    flushCodeFence(true);
-  }
+  if (fence) flushCodeFence(true);
   flushTable();
   return rows;
 }
@@ -474,7 +479,8 @@ const MAX_TABLE_PART_CHARS = 512 * 1024;
 /** Stateful line-buffered streaming ANSI Markdown renderer for live TUI turns. */
 export class StreamingMarkdownRenderer {
   private buffer = '';
-  private inCodeFence = false;
+  /** Of the block of code that is open. */
+  private fence: CodeFence | undefined;
   private codeLang = 'code';
   private codeBuf: string[] = [];
   private codeRowsDrawn = 0;
@@ -501,7 +507,7 @@ export class StreamingMarkdownRenderer {
 
   reset(): void {
     this.buffer = '';
-    this.inCodeFence = false;
+    this.fence = undefined;
     this.codeLang = 'code';
     this.codeBuf = [];
     this.mermaidBuf = [];
@@ -515,38 +521,36 @@ export class StreamingMarkdownRenderer {
   private renderCompleteLine(raw: string): MarkdownRow[] {
     const theme = this.getTheme();
     const width = getTerminalWidth(this.columns);
-    const fenceMatch = /^```(.*)$/.exec(raw.trimStart());
-    if (fenceMatch) {
-      const prefix = this.flushTable(theme, width);
-      if (!this.inCodeFence) {
-        this.inCodeFence = true;
-        this.codeLang = sanitizeDisplayText(fenceMatch[1] ?? '').toLowerCase().split(/\s+/)[0] || 'code';
-        this.codeBuf = [];
-        this.codeRowsDrawn = 0;
-        if (this.codeLang === 'mermaid') {
-          this.mermaidBuf = [];
-          return prefix;
-        }
-        if (this.options?.isCodeOpen) return prefix;
-        return [...prefix, lineRow(ansiWrap(theme.border, `┌─ ${this.codeLang} ${'─'.repeat(Math.max(4, width - this.codeLang.length - 5))}`))];
-      }
-      return [...prefix, ...this.endCode(theme, width)];
-    }
-    if (this.inCodeFence) {
+    if (this.fence) {
+      const end = endsCode(raw, this.fence);
+      if (end === 'with') return this.endCode(theme, width);
+      if (end === 'before') return [...this.endCode(theme, width), ...this.renderCompleteLine(raw)];
+      const line = codeOf(raw, this.fence);
       if (this.codeLang === 'mermaid') {
-        this.mermaidBuf.push(raw);
+        this.mermaidBuf.push(line);
         return [];
       }
-      this.codeBuf.push(raw);
+      this.codeBuf.push(line);
       if (this.options?.isCodeOpen) {
-        const rows = paintReplyCodeLine(raw, this.codeBuf.length, this.codeLang, getCodeWidth(this.columns), codeLook(theme, this.options));
+        const rows = paintReplyCodeLine(line, this.codeBuf.length, this.codeLang, getCodeWidth(this.columns), codeLook(theme, this.options));
         this.codeRowsDrawn += rows.length;
         return rows.map(codeRow);
       }
       const highlighter = this.options?.syntaxHighlighter ?? DEFAULT_SYNTAX_HIGHLIGHTER;
-      const roleLine = highlighter.highlightOrFallback(raw, this.codeLang, true)[0];
-      const styled = roleLine ? roleLineToAnsi(roleLine, theme) : highlightCodeLine(raw, this.codeLang, theme);
+      const roleLine = highlighter.highlightOrFallback(line, this.codeLang, true)[0];
+      const styled = roleLine ? roleLineToAnsi(roleLine, theme) : highlightCodeLine(line, this.codeLang, theme);
       return [lineRow(`${ansiWrap(theme.border, '│')} ${styled}`)];
+    }
+    this.fence = codeFence(raw);
+    if (this.fence) {
+      const rows = this.flushTable(theme, width);
+      if (this.fence.lead) rows.push(lineRow(formatMarkdownProseLine(this.fence.lead, theme, width)));
+      this.codeLang = codeLabel(this.fence);
+      this.codeBuf = [];
+      this.mermaidBuf = [];
+      this.codeRowsDrawn = 0;
+      if (this.codeLang === 'mermaid' || this.options?.isCodeOpen) return rows;
+      return [...rows, lineRow(ansiWrap(theme.border, `┌─ ${this.codeLang} ${'─'.repeat(Math.max(4, width - this.codeLang.length - 5))}`))];
     }
     if (isTableRow(raw)) {
       this.tableBuf.push(raw);
@@ -594,7 +598,7 @@ export class StreamingMarkdownRenderer {
 
   /** What is left to draw once a block of code is whole, or its reply has ended. */
   private endCode(theme: TuiThemePalette, width: number): MarkdownRow[] {
-    this.inCodeFence = false;
+    this.fence = undefined;
     const code = this.codeBuf;
     const mermaid = this.mermaidBuf;
     this.codeBuf = [];
@@ -642,17 +646,18 @@ export class StreamingMarkdownRenderer {
   }
 
   private drawsPendingCode(): boolean {
-    return this.inCodeFence && this.codeLang !== 'mermaid' && this.options?.isCodeOpen !== undefined;
+    if (!this.fence || this.codeLang === 'mermaid' || !this.options?.isCodeOpen) return false;
+    return !this.buffer.trim() || endsCode(this.buffer, this.fence) !== 'before';
   }
 
   /** The line of code still arriving, or how much more has arrived than is shown. */
   peekPendingCode(): readonly MarkdownRow[] {
-    if (!this.drawsPendingCode()) return [];
+    if (!this.fence || !this.drawsPendingCode()) return [];
     const look = codeLook(this.getTheme(), this.options);
     const width = getCodeWidth(this.columns);
     const line = this.buffer.replace(/\r/g, '');
-    // It may be the end of the code.
-    const next = !line || line.trimStart().startsWith('`') ? [] : paintReplyCodeLine(line, this.codeBuf.length + 1, this.codeLang, width, look);
+    const next = !line || mayEndCode(line, this.fence) ? []
+      : paintReplyCodeLine(codeOf(line, this.fence), this.codeBuf.length + 1, this.codeLang, width, look);
     return [...next, ...paintReplyCodeWaiting(this.codeBuf.length, width, look)].map(codeRow);
   }
 
@@ -694,8 +699,8 @@ export class StreamingMarkdownRenderer {
       for (const row of this.renderCompleteLine(tail)) output.push(row);
     }
     for (const row of this.flushTable(theme, width)) output.push(row);
-    if (this.inCodeFence && (this.codeLang !== 'mermaid' || this.mermaidBuf.length > 0)) output.push(...this.endCode(theme, width));
-    this.inCodeFence = false;
+    if (this.fence && (this.codeLang !== 'mermaid' || this.mermaidBuf.length > 0)) output.push(...this.endCode(theme, width));
+    this.fence = undefined;
     this.codeBuf = [];
     this.mermaidBuf = [];
     this.tableBuf = [];

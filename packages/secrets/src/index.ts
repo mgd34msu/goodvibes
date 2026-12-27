@@ -20,13 +20,26 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { z } from 'zod';
-import { assertAddresses, defineModule, type DeletedKey, type GoodVibesModule, KEYS_FOR_SERVERS, noteAfter, type SecretChanges, unrefTimer } from '@goodvibes/contracts';
+import {
+  assertAddresses,
+  defineModule,
+  type DeletedKey,
+  type GoodVibesModule,
+  KEYS_FOR_SERVERS,
+  type ListedKeys,
+  noteAfter,
+  savedServerAddress,
+  type SecretChanges,
+  type StoredKeys,
+  unrefTimer,
+} from '@goodvibes/contracts';
 import {
   classifyCredentialScope,
   isBlockedInternalSecretRefKey,
   resolveEffectiveCredentialScope,
   type CredentialScopeClass,
 } from '@goodvibes/policy';
+import { knownValuesOfAddress } from '@goodvibes/redaction';
 import { asTyped } from '@goodvibes/sandbox';
 import { readTextFileNoFollowSync } from './fs-nofollow.ts';
 import {
@@ -2433,13 +2446,19 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   /**
    * Return all stored plaintext values AND extracted sensitive leaf fields from JSON-serialized
    * vault blobs (`payments.card.*`, `email.account.*`, `calendar.account.*`, `mcp.*`) so redaction
-   * guarantees zero leakage across all surfaces.
+   * guarantees zero leakage across all surfaces. The name of the server in an address entered for one stays readable.
    */
   allSecretValuesForRedaction(): string[] {
     this.syncFromDiskIfChanged();
     const out = new Set<string>();
     for (const [key, entry] of Object.entries(this.entries)) {
-      if (!classifyCredentialScope(key)?.isOpen) collectRedactionStringsFromValue(entry.value, out);
+      if (classifyCredentialScope(key)?.isOpen) continue;
+      const address = savedServerAddress(key, entry.value);
+      if (address === undefined) collectRedactionStringsFromValue(entry.value, out);
+      else for (const known of knownValuesOfAddress(address)) out.add(known);
+      // The address may be kept in another program, such as 1Password.
+      const kept = savedServerAddress(key, this.externalRefCache.get(entry.value.trim())?.value ?? '');
+      if (kept !== undefined) for (const known of knownValuesOfAddress(kept)) this.externalRedactionValues.add(known);
     }
     const now = this.nowFn();
     for (const [ref, cached] of this.externalRefCache.entries()) {
@@ -3098,7 +3117,15 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   }
 }
 
-export function createSecretsModule(store: EncryptedSecretsStore, options?: { readonly onChange?: ((key: string) => void) | undefined }): GoodVibesModule {
+export function createSecretsModule(store: EncryptedSecretsStore, options?: {
+  readonly onChange?: ((key: string) => void) | undefined;
+  /** The names that are taken from the environment GoodVibes was started with, whatever is stored under them. */
+  readonly namesInEnvironment?: (() => readonly string[]) | undefined;
+}): GoodVibesModule {
+  const amongThem = (names: readonly string[]): StoredKeys => {
+    const inEnvironment = options?.namesInEnvironment?.().filter((name) => names.includes(name)) ?? [];
+    return inEnvironment.length > 0 ? { inEnvironment } : {};
+  };
   return defineModule({
     manifest: {
       id: 'core-secrets',
@@ -3122,7 +3149,7 @@ export function createSecretsModule(store: EncryptedSecretsStore, options?: { re
           assertAddresses({ [p.key]: p.value });
           const res = store.set(p.key, p.value, p.scope);
           options?.onChange?.(p.key);
-          return res;
+          return { ...res, ...amongThem([p.key]) };
         },
       });
       ctx.registerRpc({
@@ -3135,15 +3162,15 @@ export function createSecretsModule(store: EncryptedSecretsStore, options?: { re
           store.setAll(secrets);
           const keys = Object.keys(secrets);
           for (const key of keys) options?.onChange?.(key);
-          return { keys };
+          return { keys, ...amongThem(keys.filter((key) => secrets[key] !== null)) };
         },
       });
       ctx.registerRpc({
         method: 'secrets.list',
         riskClass: 'read',
-        description: 'List stored secret keys and scopes without exposing secret values',
+        description: 'List the names and scopes of the stored keys, and the names that are taken from the environment GoodVibes was started with, without the values',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ secrets: store.list() }),
+        handler: async (): Promise<ListedKeys> => ({ secrets: store.list(), inEnvironment: options?.namesInEnvironment?.() }),
       });
       ctx.registerRpc({
         method: 'secrets.has',

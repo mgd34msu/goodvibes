@@ -77,7 +77,7 @@ export function useSubscriptionSignIn(input: {
     if (now.current.open?.flowId !== flowId) return;
     show(null);
     if (status === 'authorized') {
-      onNotify(`Signed in to ${name}.`, 'success');
+      onNotify(message ?? `Signed in to ${name}.`, 'success');
       onSignedIn();
     } else if (status === 'cancelled') {
       onNotify(`The sign-in to ${name} is cancelled.`, 'info');
@@ -182,8 +182,8 @@ export function useSubscriptionSignIn(input: {
     if (!open) return;
     try {
       // It may have succeeded just before.
-      const state = await open.client.call<Partial<SignInState>>('auth.subscription.cancel', { flowId: open.flowId });
-      end(open.flowId, { status: state.status === 'authorized' ? 'authorized' : 'cancelled' });
+      const { status, message } = await open.client.call<Partial<SignInState>>('auth.subscription.cancel', { flowId: open.flowId });
+      end(open.flowId, status === 'authorized' ? { status, message } : { status: 'cancelled' });
     } catch (err) {
       if (now.current.open?.flowId === open.flowId) onError(err);
     }

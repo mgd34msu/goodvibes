@@ -1,8 +1,19 @@
 import { whyNotDone } from '@goodvibes/client-runtime';
-import { firstChars, hasMoreRows, NOTHING_SHOWN, pluginLoadAction, pluginStateLabel, type PluginScreen } from '@goodvibes/contracts';
+import {
+  codeFence,
+  codeOf,
+  endsCode,
+  firstChars,
+  hasMoreRows,
+  NOTHING_SHOWN,
+  pluginLoadAction,
+  pluginStateLabel,
+  type CodeFence,
+  type PluginScreen,
+} from '@goodvibes/contracts';
 import type { PluginTrustTier } from '@goodvibes/tools-core';
 import type { RenderedPluginPanelData } from '../../plugin-command.ts';
-import { sanitizeDisplayText } from '../ansi-sanitize.ts';
+import { sanitizeDisplayText, stripAllAnsi } from '../ansi-sanitize.ts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
   beginModal,
@@ -634,15 +645,20 @@ function buildRenderedPanelContentLines(input: {
   // 6. Markdown widget
   if (s && typeof s.markdown === 'string' && s.markdown.trim().length > 0) {
     renderedAnyWidget = true;
-    let inFence = false;
+    let fence: CodeFence | undefined;
     for (const rawLine of s.markdown.replace(/\r\n?/g, '\n').split('\n')) {
-      const cleanLine = sanitizeDisplayText(rawLine);
-      if (cleanLine.trimStart().startsWith('```')) {
-        inFence = !inFence;
+      const spacedLine = stripAllAnsi(rawLine).replaceAll('\t', '    ');
+      const end = fence && endsCode(spacedLine, fence);
+      if (end) fence = undefined;
+      if (end === 'with') continue;
+      if (fence) {
+        lines.push({ text: clipText(`  │ ${codeOf(spacedLine, fence)}`, w), style: { fg: tokens.info } });
         continue;
       }
-      if (inFence) {
-        lines.push({ text: clipText(`  │ ${cleanLine}`, w), style: { fg: tokens.info } });
+      const cleanLine = sanitizeDisplayText(rawLine);
+      fence = codeFence(spacedLine);
+      if (fence) {
+        if (fence.lead) lines.push({ text: clipText(fence.lead, w), style: { fg: tokens.text } });
       } else if (/^#{1,3}\s+/.test(cleanLine)) {
         const heading = cleanLine.replace(/^#{1,3}\s+/, '');
         for (const seg of wrapAnsiLine(heading, w)) {

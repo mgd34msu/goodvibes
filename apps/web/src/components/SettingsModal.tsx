@@ -28,7 +28,7 @@ import {
 import { isSwitchedOn, START_AGAIN } from '@goodvibes/contracts/failed-modules';
 import { keyHoldLine } from '@goodvibes/contracts/key-hold';
 import { PROGRAM_SWITCHES } from '@goodvibes/contracts/programs';
-import { onlyMissing, savedAccess } from '@goodvibes/contracts/provider-settings';
+import { keyPlaceLine, onlyMissing, savedAccess } from '@goodvibes/contracts/provider-settings';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage, speechLanguageChoices, speechLanguageName } from '@goodvibes/contracts/speech-language';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { getDesktopInfo, type DesktopInfo } from '../lib/desktop-actions.ts';
@@ -251,14 +251,15 @@ export function SettingsModal(props: {
     const reqHostGen = hostGenRef.current;
     const isPast = (): boolean => !isCurrentHost(client, reqHostGen);
     const name = resolveProviderDisplayName(provider);
+    let note: string | undefined;
     try {
-      await storeKeys(callWithStepUp, changes);
+      note = await storeKeys(callWithStepUp, changes);
     } catch (err) {
       if (!isPast()) notifyRpcErr(err);
       return false;
     }
     if (isPast()) return false;
-    onNotify(`${savedAccess(name, keyName, changes)}.`, 'success');
+    onNotify([`${savedAccess(name, keyName, changes)}.`, note].filter(Boolean).join(' '), 'success');
     void refreshProviders().catch(notifyRpcErr);
     // Whether the provider takes what was entered shows when it is asked for its models.
     void client.call<ModelLists>('models.refresh', { force: true, providerId: provider.id }).then(
@@ -830,7 +831,7 @@ export function SettingsModal(props: {
                   row="openai-codex"
                   title="ChatGPT subscription for GoodVibes' own agent"
                   description="Apart from the sign-in of the program Codex."
-                  isSignedIn={providers.some((p) => p.id === 'openai-codex' && p.configured)}
+                  account={providers.find(({ id }) => id === 'openai-codex')}
                   provider="OpenAI"
                   signIn={chatGptSignIn}
                   onSignOut={() => void signOutOf('openai-codex', 'ChatGPT')}
@@ -847,7 +848,7 @@ export function SettingsModal(props: {
                   row="github-copilot"
                   title="GitHub Copilot"
                   description="Uses the models of your Copilot subscription."
-                  isSignedIn={providers.some((p) => p.id === 'github-copilot' && p.configured)}
+                  account={providers.find(({ id }) => id === 'github-copilot')}
                   provider="GitHub"
                   signIn={copilotSignIn}
                   onSignOut={() => void signOutOf('github-copilot', 'GitHub Copilot')}
@@ -863,7 +864,7 @@ export function SettingsModal(props: {
                       <div className="gv-row-between" style={{ fontSize: 12 }}>
                         <div>
                           <strong>{resolveProviderDisplayName(p)}</strong>{p.defaultModels?.[0] ? <> · <code>{p.defaultModels[0]}</code></> : null}
-                          {p.apiKeyEnv && <div className="gv-muted" style={{ fontSize: 11 }}>{p.apiKeyEnv}</div>}
+                          {p.apiKeyEnv && <div className="gv-muted" style={{ fontSize: 11 }}>{p.keyPlace ? keyPlaceLine(p.keyPlace) : p.apiKeyEnv}</div>}
                         </div>
                         <div className="gv-row">
                           {p.hold

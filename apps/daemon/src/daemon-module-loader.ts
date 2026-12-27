@@ -83,6 +83,7 @@ import type {
 } from './daemon-context.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { createRepositoryFinder, forgeAddresses, serverOfToken } from './forge-addresses.ts';
+import { namesInEnvironment } from './keys-in-environment.ts';
 import { MailNotices } from './mail-notices.ts';
 import { isOutside, ModuleStartError, thrownText } from './module-start.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
@@ -1256,6 +1257,7 @@ export async function registerCoreAndBuiltinModules(deps: {
         })
         .catch(() => {});
     },
+    namesInEnvironment: () => namesInEnvironment({ nativeDriver, pluginHost: daemonCtx.pluginHost, github, sink }),
   }));
   const rollbackDriverForSession = async (sessionId: string, turns: number): Promise<boolean> => {
     const ds = activeDriverSessions.get(sessionId);

@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { saveSpeechService, speechServiceDoes, speechServiceName, speechServiceNeeds, speechServiceStands, type SpeechService } from '@goodvibes/client-runtime';
 import { useAct } from '../lib/use-act.ts';
 import type { ScreenPart } from '../lib/use-client-calls.ts';
+import { useNamesInEnvironment } from '../lib/use-names-in-environment.ts';
 import { SignInForm } from './SignInForm.tsx';
 
 export function SpeechServices({ client, call, services, onNotify, onSaved }: Pick<ScreenPart, 'client' | 'call' | 'onNotify'> & {
@@ -11,6 +12,7 @@ export function SpeechServices({ client, call, services, onNotify, onSaved }: Pi
   readonly onSaved: () => void;
 }) {
   const [openId, setOpenId] = useState<string>();
+  const inEnvironment = useNamesInEnvironment(client, openId !== undefined);
   const { act, isBusy } = useAct(client, onNotify, () => setOpenId(undefined));
   const save = (id: string, typed: Readonly<Record<string, string>>): Promise<boolean> => act(async () => {
     const said = await saveSpeechService(call, id, typed);
@@ -36,7 +38,7 @@ export function SpeechServices({ client, call, services, onNotify, onSaved }: Pi
             )}
           </span>
         </div>
-        {isOpen && <SignInForm fields={needs} isBusy={isBusy} onSave={(typed) => save(id, typed)} />}
+        {isOpen && <SignInForm fields={needs} inEnvironment={inEnvironment} isBusy={isBusy} onSave={(typed) => save(id, typed)} />}
       </div>
     );
   });

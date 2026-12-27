@@ -67,6 +67,8 @@ const PASSING_CONCLUSIONS: ReadonlySet<string> = new Set(['success', 'skipped', 
 
 interface GitHubAccess extends GitHubServer {
   readonly token: string | undefined;
+  /** The name of the variable the token is from. */
+  readonly variable?: string | undefined;
 }
 
 function canonicalizeGitHubHost(hostname: string): string {
@@ -660,6 +662,15 @@ export class GitHubForgeService {
     }
   }
 
+  /** The name of the variable whose token is used. Undefined when it is a stored one, or none. */
+  variableInUse(): string | undefined {
+    try {
+      return this.access().variable;
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Which GitHub is asked, and with which token: the first one that was entered for this server. */
   private access(): GitHubAccess {
     if (this.given !== undefined) return { ...this.given, token: this.getToken() };
@@ -671,7 +682,7 @@ export class GitHubForgeService {
         const why = token !== undefined
           ? whyNotSent(key, { value: token, isSaved }, address, { env: process.env, savedFor: this.savedKeys?.savedFor })
           : server.ownHost !== undefined && this.savedKeys?.isSaved(key) ? cantBeRead(key) : undefined;
-        if (token !== undefined && why === undefined) return { ...server, token };
+        if (token !== undefined && why === undefined) return { ...server, token, variable: isSaved ? undefined : key };
         if (isSaved) refusal ??= why;
       }
     }

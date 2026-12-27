@@ -36,17 +36,18 @@ import {
   CALL_TOO_LARGE,
   DRIVER_IDS,
   DriverIdSchema,
-  keyHoldLine,
+  listedKeysNotes,
   MAX_RPC_CALL_BYTES,
   modelSettingKey,
   programVersionLine,
+  providerStandingLine,
   readListPage,
-  typedSecret,
   type AutonomyLevel,
-  type KeyHold,
+  type ListedKeys,
   type PermissionMode,
   type ProgramModels,
   type ProgramSetup,
+  type ProviderStanding,
   type ReasoningEffort,
   type RiskClass,
   type SessionRecord,
@@ -72,7 +73,7 @@ import { acpAgentLines, shownAcpAgents, type AcpAgentsAnswer } from './list-line
 import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import { loadPrograms } from './program-models.ts';
 import { inStartFolder, projectToStartIn } from './session-folder.ts';
-import { confirmDestructiveCliAction, deleteStoredKey, ensureModuleRpc, readHiddenSecretFromTty } from './subcommands.ts';
+import { confirmDestructiveCliAction, deleteStoredKey, ensureModuleRpc, storeKeyCommand } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { truncateDisplay } from './tui/width.ts';
 
@@ -629,12 +630,12 @@ export async function handleDaemonManagementCommand(input: {
     if (sub !== undefined && sub !== 'list') {
       return emitUsageError(`Unknown providers subcommand "${sub}". Usage: goodvibes providers [list|current|use <model>|discover <providerId>]`, parsed.output, out, errOut);
     }
-    const res = await client.call<{ providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; hold?: KeyHold; defaultModels?: readonly string[] }> }>('providers.list', {});
+    const res = await client.call<{ providers: ReadonlyArray<ProviderStanding & { id: string; displayName?: string; name?: string; configured: boolean; defaultModels?: readonly string[] }> }>('providers.list', {});
     if (parsed.output === 'json') { out(`${JSON.stringify(res, null, 2)}\n`); return 0; }
     for (const p of res.providers) {
       const label = p.displayName ?? p.name ?? p.id;
-      const hold = p.hold ? `  (${keyHoldLine(p.hold)})` : '';
-      out(`[${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(label).padEnd(26)} ${sanitizeDisplayText(p.defaultModels?.[0] ?? '')}${hold}\n`);
+      const standing = providerStandingLine(p);
+      out(`[${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(label).padEnd(26)} ${sanitizeDisplayText(p.defaultModels?.[0] ?? '')}${standing && `  (${sanitizeDisplayText(standing)})`}\n`);
     }
     return 0;
   }
@@ -799,41 +800,15 @@ export async function handleDaemonManagementCommand(input: {
   if (parsed.command === 'secrets') {
     const sub = parsed.subArgs[0];
     if (sub === 'set') {
-      if (!parsed.subArgs[1]) {
-        return emitUsageError(
-          'Usage: goodvibes secrets set <KEY> [--stdin]. In a terminal you are asked for the value.',
-          parsed.output,
-          out,
-          errOut,
-        );
-      }
-      const positionalVal = parsed.subArgs.slice(2).join(' ').trim();
-      let val = '';
-      if (parsed.readStdin) {
-        val = typedSecret(options.stdinText ?? await new Response(Bun.stdin.stream()).text());
-      } else if (positionalVal) {
-        errOut('Warning: a key or password in the command itself stays in the history of your shell, and other programs can read it. Leave <VALUE> out to type it hidden, or give it with --stdin.\n');
-        val = positionalVal;
-      } else if ((options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)) && parsed.output === 'text') {
-        const entered = await readHiddenSecretFromTty(parsed.subArgs[1], out, options.stdin);
-        if (entered === null) return 130;
-        val = entered;
-      }
-      if (!val) {
-        return emitUsageError(
-          'Usage: goodvibes secrets set <KEY> [--stdin]. In a terminal you are asked for the value.',
-          parsed.output,
-          out,
-          errOut,
-        );
-      }
-      await client.call('secrets.set', { key: parsed.subArgs[1], value: val });
-      out(
-        parsed.output === 'json'
-          ? `${JSON.stringify({ ok: true, key: parsed.subArgs[1] })}\n`
-          : `"${sanitizeDisplayText(parsed.subArgs[1])}" is stored encrypted.\n`,
-      );
-      return 0;
+      return storeKeyCommand(client, 'secrets', parsed.subArgs.slice(1), {
+        readStdin: parsed.readStdin,
+        stdinText: options.stdinText,
+        isTty: options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
+        output: parsed.output,
+        stdin: options.stdin,
+        out,
+        errOut,
+      });
     }
     if (sub === 'delete') {
       if (!parsed.subArgs[1]) {
@@ -860,10 +835,10 @@ export async function handleDaemonManagementCommand(input: {
     if (sub !== undefined && sub !== 'list') {
       return emitUsageError(`Unknown secrets subcommand "${sub}". Usage: goodvibes secrets [list|set <KEY> [--stdin]|delete <KEY> [--yes]|reset [--yes]]`, parsed.output, out, errOut);
     }
-    const res = await client.call<{ secrets: Array<{ key: string; scope: string }> }>('secrets.list', {});
+    const res = await client.call<ListedKeys>('secrets.list', {});
     out(parsed.output === 'json'
       ? `${JSON.stringify(res, null, 2)}\n`
-      : res.secrets.map((s) => `${sanitizeDisplayText(s.key)} (${sanitizeDisplayText(s.scope)})`).join('\n') + '\n');
+      : [...res.secrets.map((s) => `${s.key} (${s.scope})`), ...listedKeysNotes(res)].map((line) => `${sanitizeDisplayText(line)}\n`).join('') || '\n');
     return 0;
   }
 

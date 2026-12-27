@@ -22,6 +22,7 @@ import type { TypedHost } from '@goodvibes/client-runtime/hosts';
 import { UsageHistories, type UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import {
   autonomyLevelToPermissionMode,
+  codeBlocks,
   costText,
   MAX_SESSION_NOTE_CHARS,
   firstChars,
@@ -931,21 +932,16 @@ export function extractTranscriptActionBlocks(
     if (!blk.source.trim()) continue;
     const firstLine = firstChars((blk.source.trim().split('\n', 1)[0] ?? '').replace(/\s+/g, ' '), 60);
     out.push({ id: blk.id, kind: 'prose', label: firstLine, ext: 'md', content: blk.source });
-    const fenceRe = /```([A-Za-z0-9_+-]*)\n([\s\S]*?)```/g;
-    let m: RegExpExecArray | null;
-    let codeSeq = 0;
-    while ((m = fenceRe.exec(blk.source)) !== null) {
-      codeSeq += 1;
-      const lang = (m[1] || 'txt').toLowerCase();
-      const body = m[2] ?? '';
-      if (!body.trim()) continue;
-      const preview = firstChars(body.trim().split('\n', 1)[0] ?? '', 48) || lang;
+    for (const [at, { lang: named, code }] of codeBlocks(blk.source).entries()) {
+      if (!code.trim()) continue;
+      const lang = /^[a-z0-9+#_-]{1,20}$/.test(named) ? named : 'txt';
+      const preview = firstChars(code.trim().split('\n', 1)[0] ?? '', 48) || lang;
       out.push({
-        id: `${blk.id}:code:${codeSeq}`,
+        id: `${blk.id}:code:${at + 1}`,
         kind: 'code',
         label: `Code block (${lang}): ${preview}`,
-        ext: lang === 'typescript' ? 'ts' : lang === 'javascript' ? 'js' : lang === 'python' ? 'py' : lang || 'txt',
-        content: body,
+        ext: lang === 'typescript' ? 'ts' : lang === 'javascript' ? 'js' : lang === 'python' ? 'py' : /^[a-z0-9]{1,8}$/.test(lang) ? lang : 'txt',
+        content: `${code}\n`,
       });
     }
   }

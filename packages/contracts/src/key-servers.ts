@@ -85,6 +85,20 @@ function savedAs(text: string | undefined): string | undefined {
 
 const namesOf = ({ address, names = [address] }: Destination): readonly string[] => names;
 
+/** Every name under which the address of a server is entered. An address that is a key by itself, as that of a webhook, isn't among them. */
+const ADDRESSES: ReadonlyMap<string, Pick<Destination, 'kind'>> = new Map<string, Pick<Destination, 'kind'>>([
+  ...[...SENT_TO.values()].flatMap((to) => namesOf(to).map((name) => [name, to] as const)),
+  ...['SEARXNG_URL', 'GOODVIBES_WHISPER_URL', 'GOODVIBES_PIPER_URL'].map((name) => [name, {}] as const),
+]);
+
+/** The address of a server in what is saved under a name for one, as it was entered. Undefined for everything else, such as `op://…`. */
+export function savedServerAddress(name: string, value: string): string | undefined {
+  const to = ADDRESSES.get(name);
+  const address = to && savedAs(value);
+  if (!to || !address || !canBeAddress(address, to)) return undefined;
+  return to.kind === 'host' || /^(?:https?|ircs):/i.test(address) ? address : undefined;
+}
+
 /** For what is about to be saved: refuses what can't be the address of a server, so that the one before stays in force. */
 export function assertAddresses(changes: SecretChanges): void {
   for (const to of new Set(SENT_TO.values())) {

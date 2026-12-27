@@ -83,6 +83,8 @@ class HandoverScreen extends PagesScreen<Page> {
   private linkId: string | null | undefined;
   private address = '';
   private token = '';
+  /** What was filled in when a move began that has not failed: that is not lost when the pages are closed. */
+  private used = { address: '', token: '' };
   private withChanges = true;
   private withHistory = true;
   /** All chats that wait to be moved or are on their way. */
@@ -116,7 +118,8 @@ class HandoverScreen extends PagesScreen<Page> {
   }
 
   protected override isFilledIn({ at }: Page): boolean {
-    return at === 'start' && `${this.address}${this.token}`.trim() !== '';
+    const isNew = (text: string, used: string): boolean => text.trim() !== '' && text !== used;
+    return at === 'start' && (isNew(this.address, this.used.address) || isNew(this.token, this.used.token));
   }
 
   override onChanges(kind?: ChangeKind): void {
@@ -323,6 +326,7 @@ class HandoverScreen extends PagesScreen<Page> {
       this.say(failedNotice('Fill in the address and the token of that computer first.'));
       return;
     }
+    this.used = { address, token };
     this.back();
     void this.followMove({ sessionId, to: chosen ? { linkId: chosen.id } : { address }, token, withChanges });
   }
@@ -340,8 +344,12 @@ class HandoverScreen extends PagesScreen<Page> {
       if (!isWaiting || this.isOver()) this.tell(said, doneNotice);
     } catch (err) {
       moves.delete(moving);
-      if (moving.isKept) this.tell(WORDS.stays, doneNotice);
-      else this.tellFailure(err);
+      if (moving.isKept) {
+        this.tell(WORDS.stays, doneNotice);
+      } else {
+        this.used = { address: '', token: '' };
+        this.tellFailure(err);
+      }
     }
     void this.underWay.screen?.loadMoves();
   }

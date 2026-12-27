@@ -995,13 +995,17 @@ export function SettingsModal(props: {
                           onNotify('Open the chat first in which the rule should count.', 'error');
                           return;
                         }
+                        if (ruleScope === 'workspace' && activeCwd === '.') {
+                          onNotify('Add the project first in which the rule should count.', 'error');
+                          return;
+                        }
                         const emptied = emptiedSince();
                         try {
                           const res = await callWithStepUp<{ rules: PolicyRuleEntry[] }>('permissions.rules.add', {
                             scope: ruleScope,
                             toolName: ruleTool.trim(),
                             action: ruleAction,
-                            ...(ruleScope === 'workspace' ? { workspaceRoot: activeCwd || '.' } : {}),
+                            ...(ruleScope === 'workspace' ? { workspaceRoot: activeCwd } : {}),
                             ...(ruleScope === 'session' && activeSessionId ? { sessionId: activeSessionId } : {}),
                             ...(ruleCmdPrefix.trim() ? { commandPrefix: ruleCmdPrefix.trim() } : {}),
                             ...(rulePathPrefix.trim() ? { pathPrefix: rulePathPrefix.trim() } : {}),

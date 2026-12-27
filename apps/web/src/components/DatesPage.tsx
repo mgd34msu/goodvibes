@@ -13,6 +13,7 @@ import { useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { EntryRow, type Edited } from './EntryRow.tsx';
 import { COLUMN } from './FormField.tsx';
+import { LongText } from './LongText.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 
@@ -31,6 +32,15 @@ export interface TypedDates {
 }
 
 const Problem = ({ text }: { readonly text: string | undefined }) => (text ? <div className="gv-muted" style={SMALL} role="status">{text}.</div> : null);
+
+const NOTES_CHARS = 400;
+const Notes = ({ of, text }: { readonly of: string; readonly text: string | undefined }) => (text
+  ? <div style={{ ...SMALL, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><LongText id={`notes ${of}`} text={text} chars={NOTES_CHARS} /></div>
+  : null);
+
+const NotesField = ({ label, value, onChange }: { readonly label: string; readonly value: string; readonly onChange: (notes: string) => void }) => (
+  <textarea className="gv-input" rows={2} placeholder="Notes" aria-label={label} value={value} onChange={(e) => onChange(e.target.value)} />
+);
 
 function DateFields({ draft, of, onChange }: {
   readonly draft: OccasionDraft;
@@ -64,13 +74,13 @@ function DateFields({ draft, of, onChange }: {
           {REMINDERS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
         </select>
       </label>
-      <input className="gv-input" placeholder="Notes" aria-label={`Notes on ${of}`} value={draft.notes} onChange={(e) => change({ notes: e.target.value })} />
+      <NotesField label={`Notes on ${of}`} value={draft.notes} onChange={(notes) => change({ notes })} />
     </>
   );
 }
 
 function PlanFields({ draft, onChange }: { readonly draft: PlanDraft; readonly onChange: (draft: PlanDraft) => void }) {
-  const field = (part: keyof PlanDraft, placeholder: string, label: string) => (
+  const field = (part: 'title' | 'destination', placeholder: string, label: string) => (
     <input className="gv-input" placeholder={placeholder} aria-label={label} value={draft[part]} onChange={(e) => onChange({ ...draft, [part]: e.target.value })} />
   );
   const day = (part: 'first' | 'last', label: string) => (
@@ -87,7 +97,7 @@ function PlanFields({ draft, onChange }: { readonly draft: PlanDraft; readonly o
         {day('last', 'Last day')}
       </div>
       {field('destination', 'Where to', 'Where the plan goes to')}
-      {field('notes', 'Notes', 'Notes on the plan')}
+      <NotesField label="Notes on the plan" value={draft.notes} onChange={(notes) => onChange({ ...draft, notes })} />
     </>
   );
 }
@@ -103,7 +113,7 @@ function GiftFields({ draft, onChange }: { readonly draft: GiftDraft; readonly o
           value={draft.price} onChange={(e) => onChange({ ...draft, price: e.target.value })}
         />
       </div>
-      <input className="gv-input" placeholder="Notes" aria-label="Notes on the gift" value={draft.notes} onChange={(e) => onChange({ ...draft, notes: e.target.value })} />
+      <NotesField label="Notes on the gift" value={draft.notes} onChange={(notes) => onChange({ ...draft, notes })} />
     </>
   );
 }
@@ -230,7 +240,8 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
         )}
         onDelete={() => setLeaving({ gift: one, of: date.id })}
       >
-        <span className="gv-pill">{year}</span> <span style={PLAIN}>{[item, giftPrice(one), notes].filter(Boolean).join(', ')}</span>
+        <span className="gv-pill">{year}</span> <span style={PLAIN}>{[item, giftPrice(one)].filter(Boolean).join(', ')}</span>
+        <Notes of={id} text={notes} />
       </EntryRow>
     );
   };
@@ -282,7 +293,8 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
         onDelete={() => setLeaving({ plan })}
       >
         <strong style={PLAIN}>{title}</strong>
-        <div>{[planDays(plan), destination, notes].filter(Boolean).join(' · ')}</div>
+        <div>{[planDays(plan), destination].filter(Boolean).join(' · ')}</div>
+        <Notes of={id} text={notes} />
       </EntryRow>
     );
   };
@@ -331,7 +343,7 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
                   <strong>{date.title}</strong>
                   <div className="gv-muted" style={SMALL}>{occasionDay(date)} · {OCCASION_KINDS[date.kind]}</div>
                   <div className="gv-muted" style={SMALL}>GoodVibes brings it up: {OCCASION_REMINDERS[date.actionKind].toLowerCase()}</div>
-                  {date.notes && <div style={{ ...SMALL, overflowWrap: 'anywhere' }}>{date.notes}</div>}
+                  <Notes of={date.id} text={date.notes} />
                 </div>
                 <div className="gv-row-wrap">
                   <button

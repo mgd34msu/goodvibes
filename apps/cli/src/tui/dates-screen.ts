@@ -335,7 +335,7 @@ class DatesScreen extends PagesScreen<Page> {
           detail: draft.actionKind ? OCCASION_REMINDERS[draft.actionKind] : REMINDERS_BY_ITSELF,
           run: () => this.open({ at: 'reminders' }, draft.actionKind ? REMINDERS.indexOf(draft.actionKind) : 0),
         },
-        this.field({ id: 'notes', label: 'Notes', value: draft.notes, whenEmpty: '' }, (notes) => this.fill({ notes })),
+        this.field({ id: 'notes', label: 'Notes', value: draft.notes, whenEmpty: '', isLong: true }, (notes) => this.fill({ notes })),
         { id: 'save', label: date ? 'Save' : 'Add it', decides: true, run: () => this.saveDate(date) },
       ],
     };
@@ -418,7 +418,7 @@ class DatesScreen extends PagesScreen<Page> {
         this.field({ id: 'item', label: 'Gift', value: gift.item }, fill('item')),
         this.field({ id: 'year', label: 'Year', value: gift.year }, fill('year')),
         this.field({ id: 'price', label: 'Price in dollars', value: gift.price, whenEmpty: '' }, fill('price')),
-        this.field({ id: 'notes', label: 'Notes', value: gift.notes, whenEmpty: '' }, fill('notes')),
+        this.field({ id: 'notes', label: 'Notes', value: gift.notes, whenEmpty: '', isLong: true }, fill('notes')),
         {
           id: 'save',
           label: before ? 'Save' : 'Add it',
@@ -492,7 +492,7 @@ class DatesScreen extends PagesScreen<Page> {
         day('first', 'First day', 'missing'),
         day('last', 'Last day', 'the same'),
         this.field({ id: 'destination', label: 'Where to', value: plan.destination, whenEmpty: '' }, fill('destination')),
-        this.field({ id: 'notes', label: 'Notes', value: plan.notes, whenEmpty: '' }, fill('notes')),
+        this.field({ id: 'notes', label: 'Notes', value: plan.notes, whenEmpty: '', isLong: true }, fill('notes')),
         {
           id: 'save',
           label: before ? 'Save' : 'Add it',

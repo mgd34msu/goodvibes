@@ -429,7 +429,8 @@ export class ModuleRegistry {
     return this.modules.has(moduleId);
   }
 
-  private listChanged(list: ChangingList): void {
+  /** Tells the screens that something in a list is different now. For what doesn't come from a module; those have it in their context. */
+  listChanged(list: ChangingList): void {
     if (!this.onListChanged) return;
     let notice = this.listNotices.get(list);
     if (!notice) {

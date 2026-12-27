@@ -10,6 +10,7 @@ import {
   joinCommandLine,
   keyInEnvironmentNote,
   MAX_PANEL_ROWS_PER_CALL,
+  MCP_LOOK_EVERY_MS,
   mcpServerSignInLine,
   notAllowed,
   type DriverId,
@@ -587,7 +588,8 @@ export function registerProviderRpcs(
         const row = saved.get(id);
         const connState = daemon.mcpServerStates?.get(id);
         const notEnded = daemon.whyMcpProgramIsLeft?.(id);
-        entry?.client.checkIsAlive(30_000);
+        // Its end is told as every change is. An open screen reads the list this often for that.
+        entry?.client.checkIsAlive(MCP_LOOK_EVERY_MS - 5_000);
         // The running connection may still have the settings from before a change.
         const url = row ? row.url : entry?.client.config.url;
         const command = row ? savedCommand(row.command_json) : entry?.client.config.command;
@@ -638,7 +640,8 @@ export function registerProviderRpcs(
         });
       }
 
-      return { servers };
+      // By name, so that none moves in an open screen when it ends, comes back or is changed.
+      return { servers: servers.toSorted((a, b) => a.id.localeCompare(b.id)) };
     },
   });
 
@@ -666,6 +669,7 @@ export function registerProviderRpcs(
       () => { wasSaved = sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(id).changes > 0; },
       () => secrets.setAll(Object.fromEntries(keys.map((key) => [key, null]))),
     );
+    daemon.mcpServersChanged();
     if (entry) {
       const { transport, command, url } = entry.client.config;
       await Promise.all([

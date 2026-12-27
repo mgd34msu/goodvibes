@@ -581,6 +581,8 @@ export interface DaemonContext {
   readonly pendingMcpOAuthFlows: Map<string, PendingMcpOAuthFlow>;
   readonly mcpClients: Map<string, McpClientEntry>;
   readonly mcpServerStates: Map<string, McpServerConnectionState>;
+  /** Has every open screen read the servers again. The two maps above call it by themselves. */
+  readonly mcpServersChanged: () => void;
   readonly mcpServerLocks: Map<string, Promise<void>>;
   readonly mcpPinStore: McpToolPinStore;
   readonly phoneCommandStore: PhoneCommandStore;

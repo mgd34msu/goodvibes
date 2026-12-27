@@ -1,5 +1,5 @@
-import { mkdirSync, rmdirSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { mkdirSync, readFileSync, rmdirSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { GIT_COMMAND_FOLDER, GitFolderCopy } from './git-command.ts';
 import { folderOfCopy, GitSettingsCopy } from './git-settings.ts';
 import { openFolder } from './held-folder.ts';
@@ -16,14 +16,14 @@ export class LaterGitFolders {
   /** Null for one that couldn't be made. */
   private readonly made = new Map<string, GitFolderCopy | null>();
   private readonly told = new Set<GitFolderCopy>();
-  /** Empty folders that were missing in the ones of submodules. */
-  private readonly needed: (readonly [real: string, name: string])[] = [];
+  /** Folders that are missing in the ones of submodules. Once `begin` was called, those of them that were made, still empty. */
+  private needed: readonly (readonly [real: string, name: string])[] = [];
   /** Lets the `git` of the command know about one. */
   tell: ((copy: GitFolderCopy) => void) | undefined;
 
   /**
    * `first`: the number of the first one. `alone`: Landlock gives a command no right to a folder that comes later. So they are there
-   * from the start then, still empty, and in each submodule the folders with these names.
+   * from the start then (`begin`), still empty, and in each submodule the folders with these names.
    */
   constructor(
     private readonly dir: string,
@@ -33,25 +33,48 @@ export class LaterGitFolders {
     private readonly onNew: (copy: GitFolderCopy, git: Submodule) => void,
   ) {
     this.all = new Map(submodules.map((git, i) => [git.path, { git, index: first + i }]));
-    if (alone === null) return;
-    for (const { git, index } of this.all.values()) {
-      mkdirSync(folderOfCopy(dir, index), { mode: 0o700 });
-      for (const name of alone) if (!git.folders.includes(name)) this.makeIn(git.path, name);
+    if (alone) this.needed = submodules.flatMap((git) => alone.flatMap((name) => (git.folders.includes(name) ? [] : [[git.path, name] as const])));
+  }
+
+  /** What `begin` makes in submodules, for the next start if GoodVibes ends before the command. Undefined if that is nothing. */
+  toText(): string | undefined {
+    return this.needed.length === 0 ? undefined : JSON.stringify(this.needed);
+  }
+
+  static abandoned(file: string): LaterGitFolders | undefined {
+    try {
+      const noted: unknown = JSON.parse(readFileSync(file, 'utf8'));
+      if (!Array.isArray(noted)) return undefined;
+      const left = new LaterGitFolders(dirname(file), [], 0, null, () => {});
+      left.needed = noted.flatMap((one: unknown) => {
+        const [real, name]: readonly unknown[] = Array.isArray(one) ? one : [];
+        return typeof real === 'string' && typeof name === 'string' ? [[real, name] as const] : [];
+      });
+      return left;
+    } catch {
+      return undefined;
     }
   }
 
-  private makeIn(real: string, name: string): void {
+  begin(): void {
+    if (this.alone === null) return;
+    for (const { index } of this.all.values()) mkdirSync(folderOfCopy(this.dir, index), { mode: 0o700 });
+    this.needed = this.needed.filter(([real, name]) => this.makeIn(real, name));
+  }
+
+  private makeIn(real: string, name: string): boolean {
     try {
       const folder = openFolder(real);
       try {
-        if (folder.has(name)) return;
+        if (folder.has(name)) return false;
         folder.folder(name, 'make').close();
-        this.needed.push([real, name]);
+        return true;
       } finally {
         folder.close();
       }
     } catch {
       // A Git that needs it says so.
+      return false;
     }
   }
 
@@ -112,7 +135,9 @@ export class LaterGitFolders {
 
   /** Once the command has ended. */
   finish(): readonly string[] {
-    for (const [real, name] of this.needed.splice(0)) {
+    const made = this.needed;
+    this.needed = [];
+    for (const [real, name] of made) {
       try {
         const folder = openFolder(real);
         try {

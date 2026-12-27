@@ -82,6 +82,8 @@ const MAY_COME = ['packed-refs', 'shallow'];
 const LINKED = '.linked';
 /** Beside a second folder, after its name: what GoodVibes notes about the files of linked worktrees. */
 const TREES = '.trees';
+/** The same: the names of the folders that were missing in the real one, for the next start if GoodVibes ends before the command. */
+const MADE_IN_REAL = '.made';
 /** In the folder of a linked worktree: where it belongs, and its own settings. */
 const CLOSED_IN_LINKED: ReadonlySet<string> = new Set(['commondir', 'gitdir', 'config.worktree', 'locked']);
 
@@ -160,8 +162,9 @@ export class GitFolderCopy {
     try {
       // A new worktree notes where its own folder is, so that has to be the real one from the start. A history that is only
       // here would not be found by a Git that doesn't use this folder.
-      for (const name of ['worktrees', ...(isAlone ? ['logs'] : [])]) {
-        if (real.has(name)) continue;
+      const missing = ['worktrees', ...(isAlone ? ['logs'] : [])].filter((name) => !real.has(name));
+      if (missing.length > 0) writeFileSync(`${this.folder}${MADE_IN_REAL}`, missing.join('\n'), { mode: 0o600 });
+      for (const name of missing) {
         real.folder(name, 'make').close();
         this.made.push(name);
       }
@@ -403,6 +406,8 @@ exec ${quoted(hook)} "$@"
       try {
         const left = new GitFolderCopy(copy, dirname(copy.file), readFileSync(`${copy.folder}.never`, 'utf8').split('\n'));
         left.files = GitFiles.leftIn(left.places());
+        const made = `${left.folder}${MADE_IN_REAL}`;
+        if (existsSync(made)) left.made.push(...readFileSync(made, 'utf8').split('\n'));
         const trees = `${left.folder}${TREES}`;
         for (const name of existsSync(trees) ? readdirSync(trees) : []) {
           if (!name.endsWith('.of')) continue;

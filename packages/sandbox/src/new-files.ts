@@ -91,6 +91,8 @@ const LINKS_NAME = 'git-links.json';
 const RIGHTS_NAME = 'rights.json';
 /** Those in worktrees, where a helper decides about everything else. */
 const WORKTREE_RIGHTS_NAME = 'worktree-rights.json';
+/** The empty folders that were made for the command in the Git folders of submodules. */
+const IN_SUBMODULES_NAME = 'in-submodules.json';
 /** Names the process that goes on with the folders when GoodVibes is killed. */
 const USER_NAME = 'used-by';
 /** Empty folders to show the copies of Git's settings in. */
@@ -515,8 +517,12 @@ export class StandInFolders {
           steps?.add({ real: git.path, top: git.top, hasOthers: !hasWorktrees }, rightsInSubmodule(git, hasWorktrees));
         })
       : undefined;
-    if (later) reports.later = later;
-    else copyAll(submodules.map((git) => ({ real: git.path, never: closedNamesIn(git), top: git.top })), repositories.length);
+    if (later) {
+      const text = later.toText();
+      if (text !== undefined) this.write(IN_SUBMODULES_NAME, text);
+      later.begin();
+      reports.later = later;
+    } else copyAll(submodules.map((git) => ({ real: git.path, never: closedNamesIn(git), top: git.top })), repositories.length);
     this.laterGitFolders = later;
     this.gitReports = reports;
     this.gitSteps = steps ?? undefined;
@@ -857,6 +863,7 @@ export class StandInFolders {
     // The reports can have been about a submodule that had no second folder yet.
     notes.push(...finishAll([...this.gitFolders, ...this.gitSettings, this.laterGitFolders]));
     this.gitReports = this.gitSteps = undefined;
+    if (this.laterGitFolders) this.forget(IN_SUBMODULES_NAME);
     if (this.gitLinks) this.forget(LINKS_NAME);
     this.gitLinks = undefined;
     // Something the command has left running can still write to the folder of a repository, so the next one gets another.
@@ -1126,6 +1133,8 @@ export class StandInFolders {
     left.keptRights = keptRights;
     if (!keptRights) removeIfPossible(join(dir, RIGHTS_NAME));
     removeIfPossible(join(dir, WORKTREE_RIGHTS_NAME));
+    left.laterGitFolders = LaterGitFolders.abandoned(join(dir, IN_SUBMODULES_NAME));
+    if (!left.laterGitFolders) removeIfPossible(join(dir, IN_SUBMODULES_NAME));
     left.gitSettings = gitSettings;
     left.gitFolders = [...gitFolders];
     left.gitReports = new GitReports(dir, left.gitSettings);

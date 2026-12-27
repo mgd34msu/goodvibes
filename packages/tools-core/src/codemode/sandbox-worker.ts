@@ -936,7 +936,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         }
       };
       const leftMs = deadline - performance.now();
-      const p =Promise.resolve()
+      const p = Promise.resolve()
         .then(() => params.callTool(name, argsObj, leftMs))
         .then((res) => {
           if (disposed || !pendingDeferreds.delete(deferred)) return;

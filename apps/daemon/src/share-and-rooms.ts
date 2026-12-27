@@ -46,6 +46,7 @@ import type { DaemonContext } from './daemon-context.ts';
 import {
   BodyTooLargeError,
   createBoundedPerIpRateLimiter,
+  NOT_ITS_ADDRESS,
   readBoundedRequestBytes,
   tryAgainIn,
   type HttpRequestHelpers,
@@ -436,7 +437,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       );
     }
     if (!isAllowedWsOrigin(req.headers.get('origin'), originCheckOpts)) {
-      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: NOT_ITS_ADDRESS }, { status: 403 }));
     }
     const badRelay = daemon.auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelay) {

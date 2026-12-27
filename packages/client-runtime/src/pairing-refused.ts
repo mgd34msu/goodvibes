@@ -18,7 +18,7 @@ export function refusedCode(status: number, said?: string): PairingRefusedError 
     case 429:
       return new PairingRefusedError('The other computer was sent too many wrong codes. It takes one again in a minute.', status);
     default:
-      return new PairingRefusedError(said ?? `The other computer refused the code (HTTP ${status}).`, status);
+      return new PairingRefusedError(said ?? 'The other computer refused the code.', status);
   }
 }
 

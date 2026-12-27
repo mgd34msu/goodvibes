@@ -69,6 +69,7 @@ import { callOfRequest, readCall, rpcParts, type ReadCall } from './rpc-parts.ts
 import {
   BodyTooLargeError,
   markWsDataRemoteNonLoopback,
+  NOT_ITS_ADDRESS,
   readRequestPieces,
   type HttpRequestHelpers,
   type HttpRouterState,
@@ -641,7 +642,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
       const refused = (code: string, message: string): Response => withCors(Response.json({ ok: false, code, message }, { status: 403 }));
       if (!isAllowedForRequest(authRes.viaCookie, true)) {
-        return refused('FORBIDDEN_ORIGIN', "GoodVibes doesn't answer a page at this address. Open it at one of its own addresses.");
+        return refused('FORBIDDEN_ORIGIN', NOT_ITS_ADDRESS);
       }
       const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
       if (badRelayCode) return withCors(badRelayCode);
@@ -1172,7 +1173,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       const authRes = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : syncAuthRes;
       if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
       if (!isAllowedForRequest(authRes.viaCookie)) {
-        return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+        return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: NOT_ITS_ADDRESS }, { status: 403 }));
       }
       const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
       if (badRelayCode) return withCors(badRelayCode);
@@ -1351,7 +1352,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     const authRes = await auth.resolveRequestAuthAsync(req);
     if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
     if (!isAllowedForRequest(authRes.viaCookie)) {
-      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: NOT_ITS_ADDRESS }, { status: 403 }));
     }
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
     if (badRelayCode) return withCors(badRelayCode);

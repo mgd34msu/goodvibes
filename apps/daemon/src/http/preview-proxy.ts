@@ -21,6 +21,7 @@ import {
 import type { HttpRequestContext } from './loopback-uid.ts';
 import {
   markWsDataRemoteNonLoopback,
+  NOT_ITS_ADDRESS,
   resolveEffectiveStepUpScope,
   shouldRequireStepUpForTransport,
   type HttpRequestHelpers,
@@ -245,7 +246,7 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
     const authRes = await auth.resolveRequestAuthAsync(req);
     if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
     if (!isAllowedForRequest(authRes.viaCookie, req.method === 'GET')) {
-      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: NOT_ITS_ADDRESS }, { status: 403 }));
     }
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
     if (badRelayCode) return withCors(badRelayCode);

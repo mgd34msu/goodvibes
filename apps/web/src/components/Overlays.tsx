@@ -13,6 +13,7 @@ import {
   foundText,
   fromService,
   NotReachedError,
+  refusedCode,
   relayBase64UrlDecode,
   SignInRefusedError,
   SOMETHING_ELSE,
@@ -826,7 +827,10 @@ export function ConnectionGate(props: {
       if (!mountedRef.current || userConnectGenRef.current !== attemptGen) return;
       const issuedToken = data?.bearerToken ?? data?.deviceToken;
       if (!resp.ok || !data?.ok || !issuedToken) {
-        setBootStatus(data?.message ?? (resp.status >= 500 ? "GoodVibes can't answer right now. Try again in a moment" : SOMETHING_ELSE));
+        const { status } = resp;
+        // What GoodVibes says to a text that can't be a code, or without the part that takes one, is for programs
+        const said = data?.ok === false && (status === 400 || status === 404) ? refusedCode(status).message : data?.message;
+        setBootStatus(said ?? (status >= 500 ? "GoodVibes can't answer right now. Try again in a moment" : SOMETHING_ELSE));
         return;
       }
       if (typeof data.device?.id === 'string' && data.device.id.trim()) {

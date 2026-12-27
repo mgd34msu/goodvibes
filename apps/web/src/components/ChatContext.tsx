@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { Layers } from 'lucide-react';
 import { nameOfProgram, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
-import type { SessionRecord } from '@goodvibes/contracts';
+import { whyNotIdle, type SessionRecord } from '@goodvibes/contracts';
 import { isRead, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
@@ -78,7 +78,7 @@ export function ShortenChat({ client, call, isConnected, session, onNotify }: Ch
         <button type="button" className="gv-btn gv-btn-accent" disabled={isBusy || !isConnected || !isIdle} onClick={() => void shorten()}>
           {isBusy ? 'Shortening…' : 'Shorten it'}
         </button>
-        {!isIdle && <span className="gv-muted" style={SMALL}>This works when nothing runs in the chat.</span>}
+        {!isIdle && <span className="gv-muted" style={SMALL}>{whyNotIdle(session)}</span>}
       </span>
     </div>
   );
@@ -169,7 +169,7 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
           <ListEnd shown={drawn} hasMore={newestFirst.length > drawn} onMore={() => setDrawn((now) => now + EDITS_AT_ONCE)} />
         </div>
       )}
-      {edits.length > 0 && status !== 'idle' && <div className="gv-muted" style={SMALL}>You can take them back when nothing runs in the chat.</div>}
+      {edits.length > 0 && status !== 'idle' && <div className="gv-muted" style={SMALL}>{whyNotIdle(session)}</div>}
       <details>
         <summary>Leave out or replace a message</summary>
         <div className="gv-dest-stack" style={{ marginTop: 8, gap: 8 }}>
@@ -203,7 +203,7 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
             >
               Save it
             </button>
-            {status !== 'idle' && <span className="gv-muted" style={SMALL}>This works when nothing runs in the chat.</span>}
+            {status !== 'idle' && <span className="gv-muted" style={SMALL}>{whyNotIdle(session)}</span>}
           </span>
         </div>
       </details>

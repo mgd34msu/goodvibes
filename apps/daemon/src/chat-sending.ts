@@ -9,7 +9,7 @@ import { mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isUnknownMethod } from '@goodvibes/client-runtime';
 import { RefusedThereError } from '@goodvibes/client-runtime/other-service';
-import { noSuchChat, StoppedError, type RpcCall } from '@goodvibes/contracts';
+import { noSuchChat, StoppedError, whyNotIdle, type RpcCall } from '@goodvibes/contracts';
 import { removeTree, writeFileAtomic } from '@goodvibes/sandbox';
 import { commitsToCompare, MissingCommitsError, packHandoffRepository, type PackedHandoffRepository } from '@goodvibes/vcs-git';
 import { withKeyedLock } from './auth-principals.ts';
@@ -29,7 +29,6 @@ import {
 } from './handoff-folders.ts';
 import { chatForOlder } from './handoff-older.ts';
 import { FileGoneError, NoConnectionError, OtherComputer, whyNotTaken, type PlaceOfComputer, type Sending } from './other-computer.ts';
-import { whyNotIdle } from './turn-driver.ts';
 
 /** The chats that wait to be moved or are on their way, for the screen to show and for the next start to clear. */
 const MOVING_KEY = 'handoff.waiting';

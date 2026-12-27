@@ -28,6 +28,7 @@ import {
   sentParts,
   STREAM_FILES_CHARS,
   THINKING_OPTION,
+  whyNotIdle,
   withFilesUpTo,
   withValue,
   type AttachmentRecord,
@@ -110,10 +111,11 @@ import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
 import type { PlaceOfComputer } from './other-computer.ts';
+import { refusedByHook, refusedByPlugin } from './refused-by-hook.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
 import { roomForTexts } from './texts-in-window.ts';
 import { withoutHeld, withoutHeldTexts } from './texts-once.ts';
-import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel, whyNotIdle } from './turn-driver.ts';
+import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { turnOutcome } from './turn-outcome.ts';
 
 /** Up to here nobody has to look for the model that would be chosen. */
@@ -352,7 +354,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const existing = sink.getSession(p.sessionId);
         if (!existing) throw noSuchChat();
         if (existing.status === 'closed') {
-          throw new Error(`Session "${p.sessionId}" is closed and cannot tighten ceiling`);
+          throw new Error(CHAT_IS_CLOSED);
         }
         const beforeOverrides = engine.getSessionOverrides(p.sessionId);
         changeLevelOf(daemon, p.sessionId, () => {
@@ -409,7 +411,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const existing = sink.getSession(p.sessionId);
       if (!existing) throw noSuchChat();
       if (existing.status === 'closed') {
-        throw new Error(`Session "${p.sessionId}" is closed and cannot modify overrides`);
+        throw new Error(CHAT_IS_CLOSED);
       }
       if (
         !p.clear
@@ -519,7 +521,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const existing = sink.getSession(p.sessionId);
       if (!existing) throw noSuchChat();
       if (existing.status === 'closed') {
-        throw new Error(`Session "${p.sessionId}" is closed and cannot be updated`);
+        throw new Error(CHAT_IS_CLOSED);
       }
       if (p.worktreePath !== undefined && (caller?.sessionId !== undefined || shouldStripHostPathsForPrincipal(caller))) {
         throw notAllowed(whyNot(caller));
@@ -708,7 +710,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     await daemon.execution?.onSessionRewind(sessionId);
     await evictCachedDriver(sessionId);
     if (live.daemonStopped || sink.isClosed()) {
-      throw new Error('Daemon is shutting down');
+      throw new Error('GoodVibes is stopping.');
     }
     const liveSess = sink.getSession(sessionId);
     if (!liveSess) {
@@ -1330,7 +1332,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           return { steeredInPlace: true, messageId: steerMessageId };
         }
         if (live.daemonStopped || sink.isClosed()) {
-          throw new Error('Daemon shutting down');
+          throw new Error('GoodVibes is stopping.');
         }
         const liveAfterFallback = sink.getSession(p.sessionId);
         if (!liveAfterFallback) {
@@ -1580,14 +1582,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
 
       if (live.daemonStopped || sink.isClosed()) {
-        throw new Error('Daemon is shutting down');
+        throw new Error('GoodVibes is stopping.');
       }
       const liveSess = sink.getSession(p.sessionId);
       if (!liveSess) {
-        throw new Error(`Session "${p.sessionId}" was deleted during checkpoint restore`);
+        throw new Error('This chat was deleted meanwhile');
       }
-      if (liveSess.status !== 'idle' || Boolean(liveSess.activeTurnId)) {
-        throw new Error(`Cannot commit checkpoint restore for session "${p.sessionId}": status changed to "${liveSess.status}"`);
+      if (liveSess.status !== 'idle' || liveSess.activeTurnId) {
+        throw new Error(whyNotIdle(liveSess));
       }
       const shouldEvictDriverSession = turns !== undefined && !driverRolledBack;
       const liveDs = activeDriverSessions.get(p.sessionId);
@@ -1702,11 +1704,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           eventPath: 'pre:compact:manual',
           signal: daemon.daemonShutdownAbort.signal,
         });
-        if (!preRes.allowed) {
-          throw new Error(
-            `Compaction denied by hook${preRes.deniedBy ? ` "${preRes.deniedBy}"` : ''}: ${preRes.reason ?? 'blocked by pre-compact hook'}`,
-          );
-        }
+        if (!preRes.allowed) throw refusedByHook(preRes);
       }
       const pluginPreCompact = await pluginHost.runHooks('pre-compact', {
         target: 'manual',
@@ -1716,11 +1714,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         trigger: 'manual',
         messageCount: stored.length,
       }, daemon.daemonShutdownAbort.signal);
-      if (!pluginPreCompact.allowed) {
-        throw new Error(
-          `Compaction denied by plugin hook: ${pluginPreCompact.reason ?? 'blocked by pre-compact hook'}`,
-        );
-      }
+      if (!pluginPreCompact.allowed) throw refusedByPlugin(pluginPreCompact);
       const effectiveModel = sessionOrDefaultModel(sink, sess) ?? (sess.driverId === 'native' ? await nativeDriver?.automaticModel() : undefined);
       const sourceMsgs = withoutStopped(
         await withFileTexts(dataDir, p.sessionId, await storedConversation(sink, dataDir, p.sessionId), windowOf(effectiveModel)),
@@ -1848,7 +1842,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }, sourceMsgs);
         const { snapshotId } = made;
         if (live.daemonStopped || sink.isClosed()) {
-          throw new Error('Daemon is shutting down');
+          throw new Error('GoodVibes is stopping.');
         }
         call?.signal.throwIfAborted();
         await storeSummary(sink, dataDir, made, stored, stateBefore, compacted, call?.signal);
@@ -1934,11 +1928,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const payload = { ok: true, sessionId: p.sessionId, edits };
         return cleanRpcOutputForPrincipal(payload, caller, buildExportRedactionContext());
       }
-      if (sess.status === 'closed') {
-        throw new Error(`Session "${p.sessionId}" is closed and cannot accept context edits`);
-      }
-      if (sess.status !== 'idle' || Boolean(sess.activeTurnId)) {
-        throw new Error(`Cannot edit context while session "${p.sessionId}" is ${sess.status}`);
+      if (sess.status !== 'idle' || sess.activeTurnId) {
+        throw new Error(whyNotIdle(sess));
       }
       const liveNative = activeDriverSessions.get(p.sessionId)?.session as NativeDriverSession | undefined;
       if (mode === 'remove') {
@@ -2383,13 +2374,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       if (live.daemonStopped || sink.isClosed()) {
-        throw new Error('Daemon is shutting down');
+        throw new Error('GoodVibes is stopping.');
       }
       await daemon.formerSummaries.takeOver();
       const sess = sink.getSession(p.sessionId);
       if (!sess) throw noSuchChat();
-      if (sess.status !== 'idle' || Boolean(sess.activeTurnId)) {
-        throw new Error(`Cannot restore compaction snapshot while session "${p.sessionId}" is ${sess.status}`);
+      if (sess.status !== 'idle' || sess.activeTurnId) {
+        throw new Error(whyNotIdle(sess));
       }
       const all = summariesOf(sink, p.sessionId);
       const snap = summaryCalled(p.snapshotRef, all);

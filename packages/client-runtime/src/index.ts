@@ -75,6 +75,7 @@ export {
   secretEndText,
   secretPromptIn,
   suggestedNextMessage,
+  waitsWhilePaused,
   type ApplyEventOptions,
   type ClientRuntimeState,
   type ConnectionState,

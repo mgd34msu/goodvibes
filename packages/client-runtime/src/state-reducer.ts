@@ -817,6 +817,13 @@ export function fleetNodeStatus(state: ClientRuntimeState, { sessionId, status, 
   return session?.status === 'idle' || session?.status === 'running' ? 'paused' : status;
 }
 
+/** Whether the messages that wait in a chat go out only once it is resumed. */
+export function waitsWhilePaused(state: ClientRuntimeState, sessionId: string): boolean {
+  if (!getOwn(state.queuedBySession, sessionId)?.length) return false;
+  // One on another machine can wait for that machine as well.
+  return state.fleet.some((node) => node.sessionId === sessionId && !node.hostNodeId && fleetNodeStatus(state, node) === 'paused');
+}
+
 /** On a connection that isn't given the questions of the agent: that a chat waits for the answer to one. */
 export function askedElsewhereLine(rights: LimitedRights | undefined, session: Pick<SessionRecord, 'status'> | undefined): string | undefined {
   if (rights !== 'chats' || session?.status !== 'waiting_approval') return undefined;

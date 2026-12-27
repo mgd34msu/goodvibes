@@ -1,4 +1,4 @@
-import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
+import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping, waitsWhilePaused } from '@goodvibes/client-runtime';
 import { listedAgents } from '@goodvibes/client-runtime/agents-at-work';
 import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, NOTHING_SHOWN, shownMessage } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
@@ -887,6 +887,7 @@ function drawFrame(s: TuiSessionState): void {
     ...(pendingApproval?.questions ? { questionIndex: s.questionProgress.get(pendingApproval.id)?.length ?? 0 } : {}),
     secretPrompt: getSecretPromptRow(s),
     queued,
+    waitsWhilePaused: waitsWhilePaused(st, s.activeSessionId),
     fleetPaneOpen: s.fleetPaneOpen,
     fleetNodes: listedAgents(st.fleet, { ended: false, services: false }).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
     pluginWidgets: st.pluginScreen?.widgets,

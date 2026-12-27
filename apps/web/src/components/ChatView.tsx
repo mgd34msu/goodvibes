@@ -32,6 +32,7 @@ import {
   programState,
   secretPromptIn,
   suggestedNextMessage,
+  waitsWhilePaused,
   whyNotDone,
   type ClientRuntimeState,
   type GoodVibesClient,
@@ -286,6 +287,7 @@ export function ChatView(props: {
   const storeOlderCount = useOlderMessageCount(effectiveStore, activeSessionId);
   const storeNotes = useSessionNotes(effectiveStore, activeSessionId);
   const storeQueued = useSessionQueued(effectiveStore, activeSessionId);
+  const storeIsPaused = useClientStore(effectiveStore, (known) => activeSessionId !== undefined && waitsWhilePaused(known, activeSessionId));
   const storeLastUsage = useSessionLastUsage(effectiveStore, activeSessionId);
   const storeThinkingByMessage = useThinkingByMessage(effectiveStore);
   const storeSuggestion = useSuggestedNextMessage(effectiveStore, activeSessionId);
@@ -324,6 +326,7 @@ export function ChatView(props: {
   const queued = stateProp
     ? (activeSessionId ? (stateProp.queuedBySession[activeSessionId] ?? []) : [])
     : storeQueued;
+  const isPaused = stateProp ? activeSessionId !== undefined && waitsWhilePaused(stateProp, activeSessionId) : storeIsPaused;
   const lastUsage = stateProp
     ? (activeSessionId ? stateProp.lastUsageBySession[activeSessionId] : undefined)
     : storeLastUsage;
@@ -1935,7 +1938,11 @@ export function ChatView(props: {
         <section className="gv-queued-tray" aria-label="Messages waiting to be sent">
           <div className="gv-row-between">
             <strong>Waiting to Be Sent ({queued.length}), in this order</strong>
-            <span className="gv-muted" style={{ fontSize: 12 }}>{isTouch ? 'Send Now' : 'Ctrl+Enter'} sends a message into the running reply instead</span>
+            <span className="gv-muted" style={{ fontSize: 12 }}>
+              {isPaused
+                ? 'This chat is paused until you resume it in Fleet.'
+                : `${isTouch ? 'Send Now' : 'Ctrl+Enter'} sends a message into the running reply instead`}
+            </span>
           </div>
           {queued.map((item, idx) => {
             const changed = edited[item.id]?.text;

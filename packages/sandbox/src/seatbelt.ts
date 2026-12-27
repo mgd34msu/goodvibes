@@ -2,6 +2,7 @@ import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
+import { HEADLESS_PROFILES } from './browser-home.ts';
 import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
 import { sandboxNameOf } from './mac-families.ts';
@@ -147,11 +148,11 @@ export PATH
 exec "$@"`;
 
 /**
- * What stands before a command in its sandbox: the folder it has to be in, if that was checked, the variables for its Git, the
+ * What stands before a command in its sandbox: the folder it has to be in, if that was checked, variables it gets, the
  * folder of its `git`, and the programs that are shown without the folder they lie in.
  */
-export const seatbeltStart = (cwd: string | undefined, gitVars: Readonly<Record<string, string>>, gitFolder: string | undefined, programs: readonly string[]): readonly string[] => {
-  const vars = Object.entries(gitVars).map(([name, value]) => `${name}=${value}`);
+export const seatbeltStart = (cwd: string | undefined, variables: Readonly<Record<string, string>>, gitFolder: string | undefined, programs: readonly string[]): readonly string[] => {
+  const vars = Object.entries(variables).map(([name, value]) => `${name}=${value}`);
   return ['/bin/sh', '-c', SEATBELT_START, 'sh', cwd ?? '', gitFolder ?? '', programs.join(':'), String(vars.length), ...vars];
 };
 
@@ -596,6 +597,7 @@ export function buildSeatbeltRules(
   const profileVariants = (paths: readonly string[] = []): readonly string[] => variantsOf(paths.flatMap((path) => pathsOfProfile(path, realHome)));
   const profileWritable = profileVariants(extra?.ownProfile?.writes);
   const profileReadable = [...profileWritable, ...profileVariants(extra?.ownProfile?.reads)];
+  const headlessProfiles = extra?.ownHome ? [] : variantsOf(homeRoots.flatMap((h) => HEADLESS_PROFILES.map((path) => join(h, path))));
   // They come while the command runs. It can't make one itself, or put another one in its place.
   const secondFolders = macPathVariants(extra?.gitCommand?.later?.dir ?? '').filter(Boolean).map((dir) => `^${inPattern(dir)}/git-[0-9]+`);
 
@@ -768,6 +770,7 @@ export function buildSeatbeltRules(
     ]),
     ...otherDenyWriteRules,
     ...profileWritable.flatMap((p) => [`(allow file-write* (subpath "${p}"))`, `(deny file-write-unlink (literal "${p}"))`]),
+    ...headlessProfiles.flatMap((p) => [wayTo(p), `(allow file-read* file-write* (subpath "${p}"))`]),
     ...ancestorUnlinkDenyRules,
     '(allow system-socket (socket-domain AF_UNIX))',
     ...(isolateNetwork

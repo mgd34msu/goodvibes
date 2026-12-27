@@ -1617,7 +1617,9 @@ export function wrapContainedCommand(
             seatbelt,
             ...args,
             '--',
-            ...seatbeltStart(options.isCheckedCwd ? realCwd : undefined, { GIT_CONFIG_GLOBAL: gitSettingsFile, ...gitCommand?.env }, gitCommand?.folder, seatbeltRoFiles),
+            ...seatbeltStart(options.isCheckedCwd ? realCwd : undefined, {
+              GIT_CONFIG_GLOBAL: gitSettingsFile, ...(ownHome ? {} : browserHome(effectivePrivateTmpDir)), ...gitCommand?.env,
+            }, gitCommand?.folder, seatbeltRoFiles),
             ...start,
             ...command,
           ],

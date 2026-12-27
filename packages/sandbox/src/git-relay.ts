@@ -101,7 +101,7 @@ tell() {
     *) printf '%s=%sx\\n' "$1" "$2" ;;
   esac
 }
-more= base= ours= theirs= in=
+more= base= ours= theirs= in= out=
 case $name in
   h*) more='${TOLD_HOOKS.join(' ')}' ;;
   m*)
@@ -118,7 +118,7 @@ else
   pipes=$${FOLDER}/pipes/$call
 fi
 # The shell outside may be waiting for the other end of one of them.
-trap 'kill $in 2>/dev/null; exec 6<>"$pipes.told" 7<>"$pipes.in" 8<>"$pipes.out" 9<>"$pipes.end"; exit 143' HUP INT TERM
+trap 'kill $in $out 2>/dev/null; exec 6<>"$pipes.told" 7<>"$pipes.in" 8<>"$pipes.out" 9<>"$pipes.end"; exit 143' HUP INT TERM
 echo "$call $name" > "$${FOLDER}/pipes/calls"
 {
   for one in ${TOLD.join(' ')} $more; do
@@ -145,7 +145,10 @@ else
   cat <&3 > "$pipes.in" 3<&- &
   in=$!
   exec 3<&-
-  cat "$pipes.out"
+  # Git ends a filter that says something it doesn't understand, and waits for that. A shell hears it only while it waits itself.
+  cat "$pipes.out" &
+  out=$!
+  wait "$out"
   ran=1
 fi
 # To its end, for the next file goes through the same pipes. When Git has ended, nobody says anything any more.

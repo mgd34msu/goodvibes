@@ -81,6 +81,8 @@ const LEFT_OUT_AT_THE_TOP: ReadonlyMap<string, string> = new Map([
   // The settings of Git as the sandbox shows them, and what makes the next checkpoint quick.
   ['git-identity', MADE_AGAIN],
   ['checkpoint-indexes', MADE_AGAIN],
+  // The names in the folders above a project, for a Bun that may not list them.
+  ['bun-lists', MADE_AGAIN],
   ['backups', 'a backup does not hold other ones'],
   ['plugin-logs', HOLDS_LOGS],
   ['logs', HOLDS_LOGS],

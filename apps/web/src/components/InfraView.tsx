@@ -68,7 +68,7 @@ export function InfraView({ state, connections, asked, ...part }: ScreenPart & {
       </Tab>
       <Tab id="ssh" shown={page}>
         <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>
-          <SshPage {...part} />
+          <SshPage {...part} changes={state.listChanges?.sshHosts} />
         </Suspense>
       </Tab>
       <Tab id="links" shown={page}><LinkedComputers {...part} /></Tab>

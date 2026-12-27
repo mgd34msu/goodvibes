@@ -3830,7 +3830,7 @@ describe('mod-payments', () => {
     }
     redactor.disarm('sess-r11', 'pg-r11');
 
-    // --- Finding 3 [P3]: parseDiscountMinorUnits parity with main@0793f5bee unsignedAmountText ---
+    // --- Finding 3 [P3]: parseDiscountMinorUnits takes one sign before the digits or one pair of parentheses, nothing more ---
     expect(parseDiscountMinorUnits('$-5.00', 'USD')).toBe(500);
     expect(parseDiscountMinorUnits('USD -5.00', 'USD')).toBe(500);
     expect(parseDiscountMinorUnits('–$5.00', 'USD')).toBe(500);

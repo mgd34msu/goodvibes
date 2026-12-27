@@ -11,7 +11,7 @@ import {
   type StoredConversationPage,
   type StoredConversations,
 } from '@goodvibes/driver-core';
-import { Pace } from '@goodvibes/sandbox';
+import { freeMemory, Pace } from '@goodvibes/sandbox';
 import { leftBy, reportedEnd } from './left-calls.ts';
 import {
   getFromOpenCode,
@@ -32,9 +32,6 @@ type Fields = Readonly<Record<string, unknown>>;
 type ListOptions = Parameters<StoredConversations['list']>[0];
 type Picked = Parameters<StoredConversations['read']>[0];
 
-const MAX_LIST_BYTES = 32 * 1024 * 1024;
-/** OpenCode 1 gives a conversation from its end. So much of it is held until its beginning is there. */
-const MAX_HELD_BYTES = 256 * 1024 * 1024;
 const SORTED_AT_ONCE = 1_000;
 /** What a conversation is called before it has a title, by OpenCode and by GoodVibes. */
 const NO_TITLE = /^(?:(?:New|Child) session - \d{4}-|GoodVibes [0-9a-f]{8}-[0-9a-f-]{27}$)/;
@@ -67,7 +64,7 @@ export function openCodeConversations({ server, generation, hasEnded, close }: R
 }
 
 const getList = (server: OpenCodeServer, path: string, query: GetOptions['query']): Promise<OpenCodeAnswer | undefined> =>
-  getFromOpenCode(server, path, { query, maxBytes: MAX_LIST_BYTES });
+  getFromOpenCode(server, path, { query });
 
 /** Nothing for a helper's conversation. */
 function listed(session: Fields, cwd: string | undefined): ProgramConversation | undefined {
@@ -110,10 +107,13 @@ class FirstGeneration {
     const folder = words(about['directory']) ?? cwd;
     const pages: Array<readonly OpenCodeMessage[]> = [];
     let held = 0;
+    let isFull = false;
     let leftOut = 0;
     for await (const { messages, bytes } of messagePages(this.server, encodeSafePathSegment(id, 'sessionId'), { directory: cwd })) {
       held += bytes;
-      if (held <= MAX_HELD_BYTES || pages.length === 0) pages.push(messages);
+      // It comes from its end and is held until its beginning is there. Then it needs as much memory once more, for the chat.
+      isFull ||= pages.length > 0 && held * 2 > freeMemory();
+      if (!isFull) pages.push(messages);
       else leftOut += messages.filter(({ info }) => info['role'] === 'user').length * 2;
     }
     const said = new StoredMessages();

@@ -1588,6 +1588,7 @@ export function wrapContainedCommand(
         ? options.privateTmpDir.trim()
         : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
       const id = options.id ?? randomUUID();
+      gitCopies?.noteSandbox(id);
       const { args, end } = startSeatbelt(rawHome, buildSeatbeltRules(realCwd, Boolean(options.isolateNetwork), rawHome, effectivePrivateTmpDir, {
         id,
         extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.flatMap((git) => (git.writable ? closedIn(git) : []))],
@@ -1617,7 +1618,9 @@ export function wrapContainedCommand(
             seatbelt,
             ...args,
             '--',
-            ...seatbeltStart(options.isCheckedCwd ? realCwd : undefined, { GIT_CONFIG_GLOBAL: gitSettingsFile, ...gitCommand?.env }, gitCommand?.folder, seatbeltRoFiles),
+            ...seatbeltStart(options.isCheckedCwd ? realCwd : undefined, {
+              GIT_CONFIG_GLOBAL: gitSettingsFile, ...(ownHome ? {} : browserHome(effectivePrivateTmpDir)), ...gitCommand?.env,
+            }, gitCommand?.folder, seatbeltRoFiles),
             ...start,
             ...command,
           ],

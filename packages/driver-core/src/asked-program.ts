@@ -1,6 +1,6 @@
 /** A program that is only asked something, over JSON-RPC with one message to a line. */
 import { programEnded } from '@goodvibes/contracts';
-import { Pace, stopChildGracefully, TooLargeError, type TooLargeMessage } from '@goodvibes/sandbox';
+import { Pace, readJsonLine, stopChildGracefully, TooLargeError, type TooLargeMessage } from '@goodvibes/sandbox';
 import {
   createStderrRingBuffer,
   drainStream,
@@ -10,7 +10,6 @@ import {
   SHORT_TAIL_CHARS,
   tooLargeText,
 } from './index.ts';
-import { readJsonLine } from './long-json.ts';
 
 type Json = Readonly<Record<string, unknown>>;
 

@@ -11,6 +11,7 @@ import type {
 } from '@goodvibes/mod-remote-access';
 import { DEFAULT_MAX_TUNNEL_MESSAGE_BYTES, RELAY_IN_PIECES_HEADER, RELAY_VIA_HEADER } from './opt-in-ports.ts';
 import type { ManagedPolicy } from '@goodvibes/policy';
+import { roomForGrowing } from '@goodvibes/sandbox';
 import {
   authorizePrincipalSessionScope,
   createSessionScopeLookup,
@@ -23,7 +24,7 @@ import {
   type SessionScopeLookup,
 } from './auth-principals.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
-import { MAX_HELD_BYTES, rpcParts } from './http/rpc-parts.ts';
+import { callOfRequest, rpcParts } from './http/rpc-parts.ts';
 import { refusalOfModuleRoute } from './http/shared.ts';
 import { needsPasskey, passkeyHolder } from './passkey-gate.ts';
 import { isPreviewOrigin } from './preview-addresses.ts';
@@ -74,14 +75,14 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
     sessionScopeLookup,
   } = deps;
   const effectiveSessionScopeLookup: SessionScopeLookup = sessionScopeLookup ?? createSessionScopeLookup(sink);
-  const relayRequestBodyStorage = new AsyncLocalStorage<Uint8Array | undefined>();
+  const relayedRequestStorage = new AsyncLocalStorage<{ readonly body?: Uint8Array | undefined; readonly call?: unknown }>();
 
   /** What the relayed call was sent with. */
   const relayedParams = (): unknown => {
-    const rawBody = relayRequestBodyStorage.getStore();
-    if (!rawBody || rawBody.byteLength === 0) return undefined;
+    const { body, call } = relayedRequestStorage.getStore() ?? {};
+    if (call === undefined && !body?.byteLength) return undefined;
     try {
-      const p = (JSON.parse(new TextDecoder().decode(rawBody)) as { params?: unknown } | null)?.params;
+      const p = ((call ?? JSON.parse(new TextDecoder().decode(body))) as { params?: unknown } | null)?.params;
       if (p && typeof p === 'object' && !Array.isArray(p) && '_stepUpAssertion' in p) {
         const { _stepUpAssertion: _ignored, ...rest } = p;
         return rest;
@@ -142,6 +143,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
       readonly canonicalHeaders?: Headers | undefined;
       readonly requestContext?: Map<string, unknown> | undefined;
       readonly body?: Uint8Array | undefined;
+      readonly call?: unknown;
       readonly signal: AbortSignal;
     }): Promise<DaemonLocalResponse> => {
       const localHttpDispatch = getLocalHttpDispatch();
@@ -192,6 +194,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
           auth.bindResolvedAuthToHeaders(localReq.headers, cachedAuth);
         }
       }
+      if (req.call !== undefined) callOfRequest.set(localReq, req.call);
       const pathnameOnly = normalizedPath.split('?')[0] ?? normalizedPath;
       const isStepUpExemptRoute =
         upperMethod === 'POST'
@@ -296,9 +299,9 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
       }
       const takesPieces = req.headers[RELAY_IN_PIECES_HEADER] !== undefined;
       // The answer to a call is kept and fetched in parts, which go on where they were when the line breaks
-      const mostWhole = req.headers[RPC_ANSWER_PART_HEADER] !== undefined
-        ? MAX_HELD_BYTES
-        : takesPieces ? LARGEST_IN_ONE_PIECE_BYTES : LARGEST_IN_ONE_MESSAGE_BYTES;
+      const goesWhole = req.headers[RPC_ANSWER_PART_HEADER] !== undefined
+        ? roomForGrowing()
+        : (bytes: number): boolean => bytes <= (takesPieces ? LARGEST_IN_ONE_PIECE_BYTES : LARGEST_IN_ONE_MESSAGE_BYTES);
       const reader = resp.body.getReader();
       const chunks: Uint8Array[] = [];
       let totalBytes = 0;
@@ -312,7 +315,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
       req.signal.addEventListener('abort', onAbort, { once: true });
       let isRead = false;
       try {
-        while (totalBytes <= mostWhole) {
+        while (goesWhole(totalBytes)) {
           if (req.signal.aborted) {
             await reader.cancel().catch(() => {});
             return { status: 499, headers: {}, body: new Uint8Array(0) };
@@ -514,23 +517,19 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
         );
         return async (req) => {
           if (req.path !== '/api/rpc' || !req.body) {
-            return relayRequestBodyStorage.run(req.body, () => stepUpDispatched(req));
+            return relayedRequestStorage.run({ body: req.body }, () => stepUpDispatched(req));
           }
-          // The checks have to see the whole call, so its parts are put together before them
-          const call = rpcParts.read(req.body);
-          if (!call.ok) {
+          // The checks have to see the whole call, so its parts are put together and read before them
+          const read = await rpcParts.read([req.body]);
+          if (!read.ok) {
             return {
-              status: call.refusal.status,
+              status: read.refusal.status,
               headers: { 'content-type': 'application/json' },
-              body: new Uint8Array(await call.refusal.arrayBuffer()),
+              body: new Uint8Array(await read.refusal.arrayBuffer()),
             };
           }
-          const { body } = call;
-          const answer = await relayRequestBodyStorage.run(body, () => stepUpDispatched({
-            ...req,
-            headers: { ...req.headers, 'content-length': String(body.byteLength) },
-            body,
-          }));
+          const { call } = read;
+          const answer = await relayedRequestStorage.run({ call }, () => stepUpDispatched({ ...req, body: undefined, call }));
           // A relay closes a connection whose other end takes in a large answer more slowly than it comes
           const partBytes = Number(req.headers[RPC_ANSWER_PART_HEADER] ?? NaN);
           const parts = answer.body && Number.isSafeInteger(partBytes) && partBytes >= 1024

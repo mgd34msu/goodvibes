@@ -22,13 +22,14 @@ import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-s
 import { lazy, loadPart, whenIdle } from './lib/lazy-part.ts';
 import { hasOpenModal } from './lib/modal-stack-state.ts';
 import type { Renamed } from './lib/new-names.ts';
+import { messageField } from './lib/notice-place.ts';
 import { forgetPlace, pageBefore, placeBefore, usePlaceState } from './lib/page-place.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from './lib/permission-mode-guard.ts';
 import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui-state.ts';
 import { resolvePushHostScope } from './lib/push-scope.ts';
 import { hasDestination, mayDoEverything } from './lib/rights.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
-import { isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
+import { isInputMethodKey, isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
 import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
 import { keepShareSignIn, setSharePageState, sharePageState } from './lib/share-page.ts';
 import { sayWhatIsShown } from './lib/shown-here.ts';
@@ -1336,9 +1337,13 @@ export function App() {
         ) {
           return;
         }
-        if (inInput) return;
+        // In the message box, an open list or a suggestion takes the key before it gets here.
+        if (inInput && e.target !== messageField()) return;
         if (document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"], .gv-modal-backdrop')) return;
-        if (destination === 'chat' && activeSession?.status === 'running' && activeSessionId) {
+        // A second stop ends the program at once, so a key that is held down stops only once.
+        if (e.repeat || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || isInputMethodKey({ nativeEvent: e })) return;
+        const isAnswering = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
+        if (destination === 'chat' && isAnswering && activeSessionId) {
           void callWithStepUp('turn.cancel', { sessionId: activeSessionId }).catch((err) => {
             if (!isStepUpCancelledError(err)) notify(errMsg(err), 'error');
           });

@@ -922,6 +922,8 @@ export async function readHeadCommit(cwd: string, c: VcsContainmentOptions): Pro
 }
 
 const DIFF_ARGS = [
+  // Whatever the person has set, every line has its mark, and a name that isn't UTF-8 comes with all of its bytes.
+  '-c', 'diff.suppressBlankEmpty=false', '-c', 'core.quotePath=true',
   '--literal-pathspecs', 'diff', '--relative', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all',
   '--submodule=short', '--src-prefix=a/', '--dst-prefix=b/',
 ] as const;

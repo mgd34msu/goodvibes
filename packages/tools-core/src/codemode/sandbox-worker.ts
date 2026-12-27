@@ -40,8 +40,12 @@ export const CODEMODE_MAX_STORE_TOTAL_BYTES = 4 * 1024 * 1024;
 export const CODEMODE_MAX_STORE_WRITES = 1_000;
 export const CODEMODE_MAX_STORE_WRITTEN_BYTES = 8 * 1024 * 1024;
 export const CODEMODE_JOBS_PER_POLL = 50;
-export const CODEMODE_MAX_CONCURRENT_TOOL_CALLS = 16;
-export const CODEMODE_MAX_TOTAL_TOOL_CALLS = 256;
+/** What `interruptBuf` has room for: how the script has to stop, what it printed and what its calls take that is still in memory. */
+export const CODEMODE_INTERRUPT_BYTES = 12;
+/** When the calls that aren't over yet take so much memory, in characters, the script makes the next one later. */
+const MOST_IN_CALLS_CHARS = 64 * 1024 * 1024;
+/** What a call takes besides its arguments. */
+const CALL_CHARS = 1_000;
 
 const IMAGE_KINDS = ['png', 'jpeg', 'gif', 'webp', 'bmp', 'tiff', 'heic', 'heif', 'avif', 'x-icon'] as const;
 const ALLOWED_IMAGE_MIMES: ReadonlySet<string> = new Set(IMAGE_KINDS.map((kind) => `image/${kind}`));
@@ -85,14 +89,21 @@ export interface CodemodeRunParams {
   readonly maxMemoryMb: number;
   readonly interruptBuf?: SharedArrayBuffer | undefined;
   readonly deterministic?: CodemodeDeterministicOptions | undefined;
-  /** `leftMs` is the time the script has left when it makes the call. */
-  readonly callTool: (name: string, args: Record<string, unknown>, leftMs: number) => Promise<unknown>;
+  /**
+   * `leftMs` is the time the script has left when it makes the call, `size` how much memory the call takes, in characters.
+   * The script gets the answers in the order in which these promises are settled, and does all it does with one before the next.
+   */
+  readonly callTool: (name: string, args: Record<string, unknown>, leftMs: number, size: number) => Promise<unknown>;
   /** Everything the script needs is there, and its time begins. */
   readonly onBegun?: (() => void) | undefined;
+  /** The script has done all it can with the answers it has got so far, and waits for the next one. */
+  readonly onWaiting?: ((answersTaken: number) => void) | undefined;
   /** Gets what the script prints, in order and while it runs. */
   readonly onPrinted?: ((text: string) => void) | undefined;
   /** The thread with the script waits as long as `interruptBuf` counts too much that was printed and isn't stored yet. */
   readonly waitsForStorage?: boolean | undefined;
+  /** It also waits as long as too much is counted for calls that aren't over yet. */
+  readonly waitsForCalls?: boolean | undefined;
 }
 
 /** What a script can store, print, return or pass to a tool in one go. A small value that contains others many times can become very long. */
@@ -268,8 +279,12 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     storeTotalBytes += Buffer.byteLength(JSON.stringify(kvStore[k]) ?? '', 'utf8');
   }
 
-  const pendingHostPromises = new Set<Promise<void>>();
+  /** For the calls whose answers the script hasn't got yet. */
   const pendingDeferreds = new Set<QuickJSDeferredPromise>();
+  /** Each gives the script one that has arrived. */
+  const answers: (() => void)[] = [];
+  let answersTaken = 0;
+  let onAnswer: (() => void) | undefined;
   let intrinsics: QuickJsIntrinsics | undefined;
   let intrinsicPromiseThenHandle: QuickJSHandle | undefined;
 
@@ -279,15 +294,33 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
   ));
 
   /** A value to save or pass on, or what makes it impossible to take all of it. */
-  const takeWhole = (handle: QuickJSHandle): { readonly value: unknown; readonly missing?: string | undefined } => {
+  const takeWhole = (handle: QuickJSHandle): { readonly value: unknown; readonly size: number; readonly missing?: string | undefined } => {
     let missing: string | undefined;
+    let size = 0;
     const value = safeDumpQuickJS(ctx, handle, {
       ...WHOLE_VALUE_LIMITS,
       intrinsics,
       checkStopped,
       onMissing: (what) => { missing ??= what; },
+      onRead: (chars) => { size = chars; },
     });
-    return { value, missing };
+    return { value, size, missing };
+  };
+
+  /** What the script waits for doesn't count as its time. */
+  const pauseTime = (): (() => void) => {
+    const leftMs = deadline - performance.now();
+    deadline = Number.POSITIVE_INFINITY;
+    return () => { deadline = performance.now() + leftMs; };
+  };
+
+  const waitForCalls = (inCalls: Int32Array): void => {
+    let chars = Atomics.load(inCalls, 2);
+    if (chars <= MOST_IN_CALLS_CHARS) return;
+    printed.send();
+    const goOn = pauseTime();
+    for (; chars > MOST_IN_CALLS_CHARS && !checkStopped(); chars = Atomics.load(inCalls, 2)) Atomics.wait(inCalls, 2, chars, 50);
+    goOn();
   };
 
   const toScript = (val: unknown): QuickJSHandle => {
@@ -860,7 +893,6 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
     }
 
     // 5. Host tool bridge (`__gv_call_tool(name, args)`) + `tools.*` & `models.*` proxies
-    let totalToolCalls = 0;
     const rejectDeferredImmediate = (message: string): QuickJSHandle => {
       const deferred = newCheckedPromise();
       if (!deferred) return ctx.undefined;
@@ -891,13 +923,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       if (name === 'codemode') {
         return rejectDeferredImmediate('Recursive codemode invocation is forbidden.');
       }
-      if (pendingHostPromises.size >= CODEMODE_MAX_CONCURRENT_TOOL_CALLS) {
-        return rejectDeferredImmediate(`codemode concurrent tool call limit (${CODEMODE_MAX_CONCURRENT_TOOL_CALLS}) exceeded.`);
-      }
-      if (totalToolCalls >= CODEMODE_MAX_TOTAL_TOOL_CALLS) {
-        return rejectDeferredImmediate(`codemode total tool call limit (${CODEMODE_MAX_TOTAL_TOOL_CALLS}) exceeded.`);
-      }
-      const { value: rawArgs, missing } = argsHandle ? takeWhole(argsHandle) : { value: {} };
+      const { value: rawArgs, size: argsChars, missing } = argsHandle ? takeWhole(argsHandle) : { value: {}, size: 0 };
       if (hostCallbacksLocked || disposed || checkStopped() || timedOut || aborted || hostOom) {
         return rejectDeferredImmediate('codemode execution stopped');
       }
@@ -914,7 +940,6 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       if (!deferred) {
         return ctx.undefined;
       }
-      totalToolCalls += 1;
       pendingDeferreds.add(deferred);
       const settleReject = (err: unknown): void => {
         const msg = err instanceof Error ? err.message : String(err);
@@ -935,37 +960,41 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
           try { deferred.dispose(); } catch { /* disposed or OOM */ }
         }
       };
-      const leftMs = deadline - performance.now();
-      const p = Promise.resolve()
-        .then(() => params.callTool(name, argsObj, leftMs))
-        .then((res) => {
-          if (disposed || !pendingDeferreds.delete(deferred)) return;
-          let unwrapped = res;
-          if (typeof res === 'string') {
-            const trimmed = res.trim();
-            if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-              try { unwrapped = parseJsonExactly(trimmed); } catch { /* keep string */ }
-            }
+      const settleResolve = (res: unknown): void => {
+        let unwrapped = res;
+        if (typeof res === 'string') {
+          const trimmed = res.trim();
+          if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+            try { unwrapped = parseJsonExactly(trimmed); } catch { /* keep string */ }
           }
+        }
+        try {
+          const h = toScript(unwrapped);
           try {
-            const h = toScript(unwrapped);
-            try {
-              deferred.resolve(h);
-            } finally {
-              h.dispose();
-            }
-          } catch (err) {
-            settleReject(err);
+            deferred.resolve(h);
+          } finally {
+            h.dispose();
           }
-        })
-        .catch((err: unknown) => {
-          if (disposed || !pendingDeferreds.delete(deferred)) return;
+        } catch (err) {
           settleReject(err);
-        })
-        .finally(() => {
-          pendingHostPromises.delete(p);
+        }
+      };
+      const arrived = (give: () => void): void => {
+        answers.push(() => {
+          pendingDeferreds.delete(deferred);
+          give();
         });
-      pendingHostPromises.add(p);
+        onAnswer?.();
+      };
+      const size = CALL_CHARS + argsChars;
+      const inCalls = params.waitsForCalls ? interruptView : undefined;
+      if (inCalls) Atomics.add(inCalls, 2, size);
+      const call = async (): Promise<unknown> => params.callTool(name, argsObj, deadline - performance.now(), size);
+      void call().then(
+        (res) => arrived(() => settleResolve(res)),
+        (err: unknown) => arrived(() => settleReject(err)),
+      );
+      if (inCalls) waitForCalls(inCalls);
       return deferred.handle;
     });
     try {
@@ -1096,27 +1125,31 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
           }
         }
         if (checkStopped() || timedOut || aborted) break;
-        if (pendingHostPromises.size === 0) break;
+        const give = answers.shift();
+        if (give) {
+          answersTaken += 1;
+          give();
+          continue;
+        }
+        if (pendingDeferreds.size === 0) break;
         printed.send();
-        // From here the script only waits for its tools, which doesn't count as its time.
-        const leftMs = deadline - performance.now();
-        deadline = Number.POSITIVE_INFINITY;
+        params.onWaiting?.(answersTaken);
+        const goOn = pauseTime();
         let pollTimer: ReturnType<typeof setInterval> | undefined;
         try {
-          await Promise.race([
-            ...pendingHostPromises,
-            new Promise<void>((resolveStop) => {
-              if (interruptView) {
-                pollTimer = setInterval(() => {
-                  if (checkStopped()) resolveStop();
-                }, 15);
-                unrefTimer(pollTimer);
-              }
-            }),
-          ]);
+          await new Promise<void>((resolve) => {
+            onAnswer = resolve;
+            if (interruptView) {
+              pollTimer = setInterval(() => {
+                if (checkStopped()) resolve();
+              }, 15);
+              unrefTimer(pollTimer);
+            }
+          });
         } finally {
+          onAnswer = undefined;
           if (pollTimer) clearInterval(pollTimer);
-          deadline = performance.now() + leftMs;
+          goOn();
         }
         checkStopped();
       }
@@ -1217,6 +1250,7 @@ if (isWorkerRuntime) {
           timeoutMs: number;
           maxMemoryMb: number;
           interruptBuf: SharedArrayBuffer;
+          isReplay: boolean;
           deterministic?: CodemodeDeterministicOptions | undefined;
         }
       | { type: 'tool-result'; callId: number; ok: boolean; value?: unknown; error?: string };
@@ -1240,15 +1274,19 @@ if (isWorkerRuntime) {
         maxMemoryMb: msg.maxMemoryMb,
         interruptBuf: msg.interruptBuf,
         ...(msg.deterministic ? { deterministic: msg.deterministic } : {}),
-        callTool: (name, args, leftMs) =>
+        callTool: (name, args, leftMs, size) =>
           new Promise<unknown>((resolve, reject) => {
             const callId = nextCallId++;
             pendingCalls.set(callId, { resolve, reject });
-            workerPostMessage({ type: 'tool-call', callId, name, args, leftMs });
+            workerPostMessage({ type: 'tool-call', callId, name, args, leftMs, size });
           }),
         onBegun: () => workerPostMessage({ type: 'begun' }),
         onPrinted: (text) => workerPostMessage({ type: 'printed', text }),
         waitsForStorage: true,
+        // In a replay, a call can wait for one that the script makes later.
+        ...(msg.isReplay
+          ? { onWaiting: (answersTaken: number) => workerPostMessage({ type: 'waiting', answersTaken }) }
+          : { waitsForCalls: true }),
       }).then(
         (result) => workerPostMessage({ type: 'done', result }),
         (err: unknown) =>

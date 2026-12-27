@@ -258,7 +258,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         ov?.permissionMode ?? daemon.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
       );
     },
-    policyCheck: async (req) => {
+    policyCheck: async (req, cardTurn) => {
       reclampSessionCeilingForLiveGlobal(
         daemon.sink,
         daemon.engine,
@@ -315,6 +315,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         canIsolateNetwork: await daemon.hasOsContainment(),
         autonomous: isAutonomousSession(req.sessionId),
         signal: req.signal,
+        cardTurn,
       });
       if (!gate.allowed) {
         return {

@@ -103,6 +103,8 @@ export type { EditInput, FileChange, MultiEditInput, WriteInput } from './change
 export type { FileOfConversation, SessionFiles } from './files-to-read.ts';
 export { globAsData, grepAsData, SEARCH_RULES } from './search-as-data.ts';
 export { globFiles, grepFiles, type FoundFiles, type FoundMatches, type GlobInput, type GrepInput } from './search-tools.ts';
+export { pathsOnDisk, pathsOverlap } from './path-overlap.ts';
+export type { CardTurn, ScriptCall } from './script-calls.ts';
 export { NO_TEMPORARY_FILE } from './session-files.ts';
 export { HEAD_BYTES, showFile, wholeSize } from './shown-file.ts';
 export { readWebPage } from './web-page.ts';

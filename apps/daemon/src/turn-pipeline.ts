@@ -1222,13 +1222,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       createCodemodeTools({
         registry: tools,
         journal: sink,
-        invokeTool: async (toolName, args, ctx) => {
+        invokeTool: async (toolName, args, ctx, call) => {
           const tool = tools.get(toolName, ctx.sessionId);
           if (!tool) throw new Error(`Unknown tool "${toolName}"`);
           const repaired = await tools.prepareArguments(toolName, args, { judgmentPort: ctx.judgmentPort, signal: ctx.signal });
           const parsed = readToolInput(tool.inputSchema, repaired.args);
           const { additionalWorkspaceRoots } = ctx;
           const desc = tool.describeActivity(parsed, { sessionId: ctx.sessionId, workspaceRoot: ctx.workspaceRoot, additionalWorkspaceRoots });
+          await call.begin(tool, desc.targetPaths);
           const sess = sink.getSession(ctx.sessionId);
           const rawInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
             ? (parsed as Record<string, unknown>)
@@ -1282,7 +1283,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             autonomous: isAutonomousSession(ctx.sessionId),
             signal: ctx.signal,
           };
-          const gate = await engine.gateToolAction(asked);
+          const gate = await call.judged((cardTurn) => engine.gateToolAction({ ...asked, cardTurn }));
           if (!gate.allowed) {
             throw new Error(gate.deniedByUser ? `The user denied "${tool.name}".` : `Codemode sub-tool "${tool.name}" blocked by policy: ${gate.reason}`);
           }
@@ -1308,7 +1309,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...baseCtx,
               judged: {
                 targetPaths: desc.targetPaths ?? [],
-                again: ({ label, ...found }) => engine.gateToolAction({ ...asked, rawInput: called.input, summary: label, ...found }),
+                again: ({ label, ...found }) => call.judged(
+                  (cardTurn) => engine.gateToolAction({ ...asked, rawInput: called.input, summary: label, ...found, cardTurn }),
+                ),
               },
               ...(requireOsContainment ? { requireOsContainment: true } : {}),
               ...(allowSubToolNetworkOnce ? { isolateNetwork: false } : mustIsolateNetwork ? { isolateNetwork: true } : {}),

@@ -20,8 +20,10 @@ import {
   type RunningHook,
   type RunningHooksAnswer,
 } from '@goodvibes/contracts/hook-runs';
+import { usePlaceState } from '../lib/page-place.ts';
 import { countOf, isRead, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { quietly } from '../lib/step-up-rpc.ts';
+import { useTypedPlace } from '../lib/typed-place.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -82,7 +84,7 @@ export function RunningHooks({ client, isConnected, onNotify }: {
           <strong>Running now ({hooks.length})</strong>
           {line}
           {hooks.map((hook) => (
-            <div key={hook.id} className="gv-row-between">
+            <div key={hook.id} className="gv-row-between" data-row={hook.id}>
               <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                 <strong>{hook.name}</strong>
                 <div className="gv-muted" style={{ fontSize: 12 }}>{runningHookText(hook, now)}</div>
@@ -110,12 +112,12 @@ export function RunningHooks({ client, isConnected, onNotify }: {
 }
 
 /** The time a hook may take, and a field to change it. */
-function HookEnd({ hook: { name, timeout: before }, onSet }: {
+function HookEnd({ hook: { id, name, timeout: before }, onSet }: {
   readonly hook: ListedHook;
   /** False when the service did not take it. */
   readonly onSet: (timeout: number | null) => Promise<boolean>;
 }) {
-  const [typed, setTyped] = useState<string>();
+  const [typed, setTyped] = usePlaceState<string | undefined>(`typed.hooks.end ${id}`, undefined);
   if (typed === undefined) {
     return (
       <div className="gv-muted" style={{ fontSize: 12 }}>
@@ -142,7 +144,7 @@ function NewHook({ onMake }: {
   /** False when the service did not take it, and what is filled in stays then. */
   readonly onMake: (input: Record<string, unknown>) => Promise<boolean>;
 }) {
-  const [draft, setDraft] = useState(EMPTY_HOOK);
+  const [draft, setDraft] = useTypedPlace('typed.hooks.new', EMPTY_HOOK, ({ stage, action, runner }) => ({ ...EMPTY_HOOK, stage, action, runner }));
   const change = (part: Partial<HookDraft>): void => setDraft((before) => ({ ...before, ...part }));
   const { input } = newHookOf(draft);
   const make = async (): Promise<void> => {
@@ -235,7 +237,7 @@ export function HooksPanel({ client, isConnected, changes, onNotify, onModuleOff
         <ReadingLine reading={reading} what="Your hooks" onLoad={() => void load({ isByPerson: true })} />
         {isRead(reading) && hooks.length === 0 && <div className="gv-muted">There are no hooks yet.</div>}
         {hooks.map((h) => (
-          <div key={h.id} className="gv-row-between">
+          <div key={h.id} className="gv-row-between" data-row={h.id}>
             <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
               <strong>{h.name}</strong>
               <div>{hookText(h)}{(h.command ?? h.url) && <>: <code>{h.command ?? h.url}</code></>}</div>

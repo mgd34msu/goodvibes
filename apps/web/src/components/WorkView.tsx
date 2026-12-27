@@ -72,7 +72,7 @@ const ChatRows = memo(function ChatRows({ chats, onSelect }: {
     <div className="gv-long-list">
       <ListParts rows={chats}>
         {(chat) => (
-          <button type="button" className="gv-nav-item" onClick={() => onSelect(chat.id)}>
+          <button type="button" className="gv-nav-item" data-row={chat.id} onClick={() => onSelect(chat.id)}>
             <span style={{ minWidth: 0 }}>{chat.title}</span>
             <span className="gv-pill">{nameOfProgram(chat.driverId)} · {stateWords(chat.status)}</span>
           </button>
@@ -496,6 +496,7 @@ export function WorkView(props: {
                     key={c.id}
                     type="button"
                     className={`gv-nav-item ${selectedContractId === c.id ? 'active' : ''}`}
+                    data-row={c.id}
                     onClick={() => setSelectedContractId(c.id)}
                   >
                     <span style={{ overflowWrap: 'anywhere' }}>{c.title}</span>
@@ -696,7 +697,7 @@ export function WorkView(props: {
                     </div>
                   )}
                   {tasks.map((task) => (
-                    <div key={task.id} className="gv-row-between">
+                    <div key={task.id} className="gv-row-between" data-row={task.id}>
                       <span>
                         <strong>{task.title}</strong>
                         {(task.dependsOn?.length ?? 0) > 0 && (
@@ -746,6 +747,7 @@ export function WorkView(props: {
               return (
                 <div
                   key={app.id}
+                  data-row={app.id}
                   ref={(el) => { approvalCardRefs.current[app.id] = el; }}
                   data-focused-approval={isFocused ? 'true' : undefined}
                   className="gv-approval-card"
@@ -759,7 +761,7 @@ export function WorkView(props: {
                     </div>
                   </div>
                   {(!app.questions || beforeQuestions(app)) && <div>{app.summary}</div>}
-                  <DeletedPaths deletes={app.deletes} />
+                  <DeletedPaths id={app.id} deletes={app.deletes} />
                   {app.detail && app.detailKind && (
                     <div className="gv-muted" style={{ fontSize: 12 }}>{approvalDetailLabel(app.detailKind)}</div>
                   )}
@@ -826,7 +828,7 @@ export function WorkView(props: {
         </div>
       )}</Tab>
 
-      {subTab === 'fleet' && (
+      <Tab id="fleet" shown={subTab}>{subTab === 'fleet' && (
         <div className="gv-dest-grid">
           <div className="gv-card">
             <strong>Chats ({state.sessions.length})</strong>
@@ -835,7 +837,7 @@ export function WorkView(props: {
           <div className="gv-card">
             <strong>Agents at Work ({agentsAtWork.length})</strong>
             {agentsAtWork.map((n) => (
-              <div key={n.id} className="gv-row-between">
+              <div key={n.id} className="gv-row-between" data-row={n.id}>
                 <span>
                   {n.label} ({AGENT_WORDS[n.kind]})
                   {n.hostNodeId ? ` · on ${otherMachines.nameOf(n.hostNodeId)}` : ''}
@@ -845,7 +847,7 @@ export function WorkView(props: {
             ))}
           </div>
         </div>
-      )}
+      )}</Tab>
 
       <Tab id="usage" shown={subTab}>{subTab === 'usage' && (
         <>

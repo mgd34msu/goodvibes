@@ -6,6 +6,7 @@ import type { SessionRecord } from '@goodvibes/contracts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { Fold } from './Fold.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
 
 /** Any name wakes a wait that names none. */
@@ -65,8 +66,7 @@ export function ChatWait({ client, call, isConnected, session, wait, lastSignal,
         <div className="gv-muted" style={SMALL}>This chat waits for nothing.</div>
       )}
       {lastSignal && <div className="gv-muted" style={SMALL}>The last signal was &quot;{lastSignal.signalName}&quot;.</div>}
-      <details>
-        <summary>Send a signal by hand</summary>
+      <Fold name={`chat.signal ${session.id}`} title="Send a signal by hand">
         <div className="gv-dest-stack" style={{ marginTop: 8, gap: 8 }}>
           <Field label="Name">
             <input {...AS_TYPED} className="gv-input" placeholder="deploy-approved" value={name} onChange={(event) => setName(event.target.value)} />
@@ -80,7 +80,7 @@ export function ChatWait({ client, call, isConnected, session, wait, lastSignal,
             </button>
           </span>
         </div>
-      </details>
+      </Fold>
     </div>
   );
 }

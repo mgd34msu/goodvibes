@@ -9,6 +9,7 @@ import {
   BOARD_COLUMN_NAMES, BOARD_COLUMNS, BOARD_SOURCES, BOARD_WITHOUT_PROJECT, cardTakenLine, heldBackLine, INCOMING_IS_CHECKED, REWORDED_MEANWHILE,
   type BoardCard, type BoardColumn, type BoardSource, type IncomingItem,
 } from '@goodvibes/contracts/board';
+import { usePlaceState } from '../lib/page-place.ts';
 import { isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct, type Act } from '../lib/use-act.ts';
@@ -43,9 +44,9 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
   const [cards, setCards] = useState<readonly BoardCard[]>();
   const [problem, setProblem] = useState<string>();
   const [isOff, setOff] = useState(false);
-  const [chosenProject, setChosenProject] = useState<string>();
+  const [chosenProject, setChosenProject] = usePlaceState<string | undefined>('board.project', undefined);
   /** By card. They stay when a card goes to another column meanwhile. */
-  const [rewordings, setRewordings] = useState<ReadonlyMap<string, Rewording>>(new Map());
+  const [rewordings, setRewordings] = usePlaceState<Readonly<Record<string, Rewording | undefined>>>('typed.board.rewordings', {});
   const [leaving, setLeaving] = useState<BoardCard>();
   const reads = useRef({ last: 0, shown: 0 });
 
@@ -98,12 +99,7 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
   }, [cards, state.projects, shownProject]);
   const newIn = shownProject || activeProjectId || BOARD_WITHOUT_PROJECT;
   const shown = (cards ?? []).filter(({ projectId }) => !shownProject || projectId === shownProject);
-  const setRewording = (id: string, to: Rewording | undefined): void => setRewordings((now) => {
-    const next = new Map(now);
-    if (to) next.set(id, to);
-    else next.delete(id);
-    return next;
-  });
+  const setRewording = (id: string, to: Rewording | undefined): void => setRewordings((now) => ({ ...now, [id]: to }));
 
   if (isOff) {
     return (
@@ -156,7 +152,7 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
                 onEdit={(card) => setRewording(card.id, { from: card, title: card.title, description: card.description })}
                 onDelete={setLeaving}
                 formOf={(card) => {
-                  const typed = rewordings.get(card.id);
+                  const typed = rewordings[card.id];
                   return typed && (
                     <RewordCard
                       card={card}
@@ -201,8 +197,8 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
   );
 }
 
-function CardText({ text }: { readonly text: string }) {
-  return text ? <div style={{ whiteSpace: 'pre-wrap', fontSize: 12, marginTop: 4 }}><LongText text={text} chars={280} /></div> : null;
+function CardText({ card: { id, description } }: { readonly card: BoardCard }) {
+  return description ? <div style={{ whiteSpace: 'pre-wrap', fontSize: 12, marginTop: 4 }}><LongText id={`card ${id}`} text={description} chars={280} /></div> : null;
 }
 
 function RewordCard({ card, typed, isBusy, onType, onSave, onCancel }: {
@@ -221,7 +217,7 @@ function RewordCard({ card, typed, isBusy, onType, onSave, onCancel }: {
       {(card.title !== from.title || card.description !== from.description) && (
         <div>
           <div role="status" style={{ color: 'var(--warn)' }}>{REWORDED_MEANWHILE}</div>
-          <CardText text={card.description} />
+          <CardText card={card} />
         </div>
       )}
       <div className="gv-row-wrap">
@@ -256,11 +252,11 @@ function Column(props: {
           const isTakeable = !taken && !card.quarantined && column !== 'done' && column !== 'blocked';
           const form = formOf(card);
           return (
-            <div key={card.id} className="gv-card" data-card={card.id} style={{ overflowWrap: 'anywhere' }}>
+            <div key={card.id} className="gv-card" data-card={card.id} data-row={card.id} style={{ overflowWrap: 'anywhere' }}>
               <strong>{card.title}</strong>
               {projectOf && <div className="gv-muted">{projectOf(card)}</div>}
               {card.quarantined && <div style={{ color: 'var(--warn)' }}>{heldBackLine(card.quarantineReason)}</div>}
-              {form ?? <CardText text={card.description} />}
+              {form ?? <CardText card={card} />}
               {taken && <div className="gv-muted" style={{ marginTop: 4 }}>{taken}</div>}
               <div className="gv-row-wrap" style={{ marginTop: 6 }}>
                 <select
@@ -292,7 +288,7 @@ function NewCard({ isBusy, onAdd }: {
 }) {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
-  const [status, setStatus] = useState<BoardColumn>('ready');
+  const [status, setStatus] = usePlaceState<BoardColumn>('typed.board.column', 'ready');
   return (
     <div className="gv-dest-stack" style={{ gap: 6, marginBottom: 12 }}>
       <div className="gv-row-wrap">
@@ -326,8 +322,8 @@ function Incoming({ isBusy, isChecking, onPut }: {
   readonly isChecking: boolean;
   readonly onPut: (item: Omit<IncomingItem, 'projectId'>) => Promise<boolean>;
 }) {
-  const [forge, setForge] = useState<BoardSource>('github');
-  const [kind, setKind] = useState<IncomingItem['kind']>('pr');
+  const [forge, setForge] = usePlaceState<BoardSource>('typed.board.from', 'github');
+  const [kind, setKind] = usePlaceState<IncomingItem['kind']>('typed.board.kind', 'pr');
   const [typed, setTyped] = useState(NO_ITEM);
   const field = (key: keyof typeof NO_ITEM, label: string, width: number | undefined, example?: string) => (
     <div style={width ? { width } : { flex: 1, minWidth: 160 }}>

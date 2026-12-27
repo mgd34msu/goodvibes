@@ -38,6 +38,8 @@ interface ScrolledBox extends Spot {
   readonly row?: string | undefined;
   /** How far it is below the top of the box. */
   readonly below: number;
+  /** On a page, whose rows stand in its cards: the first row in sight, or the last one above what is in sight. */
+  readonly inIt?: { readonly row: string | undefined; readonly below: number } | undefined;
 }
 
 interface KeptPlace {
@@ -78,9 +80,12 @@ function choiceOf(field: Field): string | undefined {
 
 /** The tab it stands on. The new page has only the tab that is shown at first. */
 const tabOf = (element: Element): string | null | undefined => element.closest('[data-tab]')?.getAttribute('data-tab');
-/** With the title of the form it is in, since many are called "Name". */
+/**
+ * With the row and the title of the form it is in, since many are called "Name". How many there are is in brackets there, and
+ * changes with a search.
+ */
 const nameOf = (field: Field): string => [
-  tabOf(field), field.closest('.gv-card')?.querySelector('strong, h2, h3, h4')?.textContent?.replace(/\d+/g, ''),
+  tabOf(field), rowOf(field.closest('[data-row]')), field.closest('.gv-card')?.querySelector('strong, h2, h3, h4')?.textContent?.replace(/ ?\([^)]*\)|\d+/g, ''),
   field.localName, field.type, labelOf(field),
 ].join(' ');
 const boxName = (box: Element): string => [tabOf(box), box.localName, box.className].join(' ');
@@ -98,7 +103,7 @@ function atSpot<E extends Element>(spot: Spot, all: readonly E[], name: (element
 
 const fieldsIn = (root: Node): readonly Field[] =>
   (root instanceof Element || root instanceof Document ? [...root.querySelectorAll<Field>('input, textarea, select')] : []);
-const rowOf = (element: Element): string | undefined => (element instanceof HTMLElement ? element.dataset['row'] : undefined);
+const rowOf = (element: Element | null): string | undefined => (element instanceof HTMLElement ? element.dataset['row'] : undefined);
 /** What stands in a box. A tab has no place of its own, what is on it has, and the new page lacks those that aren't open. */
 const partsOf = (box: Element): readonly Element[] => [...box.children].flatMap((part) => {
   if (!(part instanceof HTMLElement && part.matches('.gv-tab-content'))) return [part];
@@ -109,6 +114,11 @@ const rowsOf = (box: Element): readonly Element[] => {
   const rows = box.matches('.gv-long-list') ? box.querySelectorAll('[data-row]') : [];
   return rows.length > 0 ? [...rows] : partsOf(box);
 };
+/** The rows in a part of a page that move with the page, so none of a list that scrolls by itself. */
+const rowsWithin = (part: Element, box: Element): readonly Element[] => [...part.querySelectorAll('[data-row]')].filter((row) => {
+  const list = row.closest('.gv-long-list');
+  return (!list || !box.contains(list)) && row.getClientRects().length > 0;
+});
 /** The chat keeps its place by itself. */
 const allBoxes = (): readonly Element[] => [...document.querySelectorAll('div, main, section:not(.gv-chat-scroll), aside, nav, ul')];
 
@@ -131,10 +141,16 @@ function keepPlace(): void {
       const top = box.getBoundingClientRect().top;
       const rows = rowsOf(box);
       const isBelow = (element: Element): boolean => element.getBoundingClientRect().bottom > top + 1;
+      const below = (element: Element): number => element.getBoundingClientRect().top - top;
       // The rows of a part that was never drawn reach out of it, unseen
       const child = rows.findIndex((one) => isBelow(one.closest('.gv-list-part') ?? one) && isBelow(one));
       const first = rows[child];
-      return first ? [{ ...spotOf(box, boxes, boxName), child, row: rowOf(first), below: first.getBoundingClientRect().top - top }] : [];
+      if (!first) return [];
+      const inIt = rowOf(first) === undefined ? rowsWithin(first, box) : [];
+      const row = inIt.find(isBelow) ?? inIt.at(-1);
+      return [{
+        ...spotOf(box, boxes, boxName), child, row: rowOf(first), below: below(first), ...(row ? { inIt: { row: rowOf(row), below: below(row) } } : {}),
+      }];
     }),
   } satisfies KeptPlace));
 }
@@ -200,7 +216,8 @@ const putHere = new Map<Field, string>();
 /** Whether a field holds again what it did. Text is put back, unless somebody has typed something else there since. */
 function isBack({ value, choice, ...spot }: FilledField, fields: readonly Field[]): boolean {
   const field = value === undefined ? undefined : atSpot(spot, fields, nameOf);
-  if (!field || value === undefined) return false;
+  // What is typed into one field can have others drawn anew. The new ones are found the next time.
+  if (!field?.isConnected || value === undefined) return false;
   if (stateOf(field) !== value) {
     if (choice !== undefined || field.disabled) return false;
     if (fieldsBefore.has(field) && putHere.get(field) !== value) return false;
@@ -210,7 +227,7 @@ function isBack({ value, choice, ...spot }: FilledField, fields: readonly Field[
     noteField(field, '');
   }
   putHere.set(field, value);
-  return stateOf(field) === value;
+  return field.isConnected && stateOf(field) === value;
 }
 
 let hasBegun = false;
@@ -244,7 +261,9 @@ export function bringBack(): void {
       if (!box?.isConnected) continue;
       const first = firstOf(spot);
       if (first) {
-        const by = first.getBoundingClientRect().top - box.getBoundingClientRect().top - spot.below;
+        // What is above a row can be higher or gone by now. As long as the row isn't there, its card says where the page was.
+        const row = spot.inIt && [...rowsWithin(first, box), ...rowsWithin(box, box)].find((one) => rowOf(one) === spot.inIt?.row);
+        const by = (row ?? first).getBoundingClientRect().top - box.getBoundingClientRect().top - (row && spot.inIt ? spot.inIt : spot).below;
         if (Math.abs(by) >= 1) box.scrollTop += by;
       } else if (box.scrollHeight - box.clientHeight - box.scrollTop >= 1) {
         // At its end a list reads its next rows. How far down that is only shows once those before it are drawn.
@@ -263,7 +282,7 @@ export function bringBack(): void {
       }
     }
     for (const box of boxOf.values()) {
-      const count = rowsOf(box).length;
+      const count = rowsOf(box).length + rowsWithin(box, box).length;
       if (rowsSeen.get(box) === count) continue;
       rowsSeen.set(box, count);
       endsAt = performance.now() + LOOK_FOR_MS;

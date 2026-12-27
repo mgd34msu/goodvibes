@@ -4,11 +4,13 @@ import { Layers } from 'lucide-react';
 import { nameOfProgram, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { whyNotIdle, type SessionRecord } from '@goodvibes/contracts';
 import { isInConversation } from '@goodvibes/contracts/message-files';
+import { usePlaceState } from '../lib/page-place.ts';
 import { isRead, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { branchesOf, messagesAsOf, whoWrote, type ChatTree } from './ChatBranches.tsx';
+import { Fold } from './Fold.tsx';
 import { Field } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
@@ -90,8 +92,8 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
   const { id: sessionId, activeLeafId, status } = session;
   const [edits, setEdits] = useState<readonly Edit[]>([]);
   const [tree, setTree] = useState<ChatTree>();
-  const [chosen, setChosen] = useState('');
-  const [operation, setOperation] = useState<Edit['operation']>('omit');
+  const [chosen, setChosen] = usePlaceState(`typed.chat.leaveOut ${sessionId}`, '');
+  const [operation, setOperation] = usePlaceState<Edit['operation']>(`typed.chat.leaveOutHow ${sessionId}`, 'omit');
   const [replacement, setReplacement] = useState('');
   const [reason, setReason] = useState('');
   const [drawn, setDrawn] = useState(EDITS_AT_ONCE);
@@ -156,13 +158,13 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
       {edits.length > 0 && (
         <div className="gv-long-list" style={{ maxHeight: 260 }}>
           {newestFirst.slice(0, drawn).map((edit) => (
-            <div key={edit.editId} style={SMALL}>
+            <div key={edit.editId} data-row={edit.editId} style={SMALL}>
               <div className="gv-row-between">
                 <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}><span className="gv-pill">{edit.operation === 'omit' ? 'left out' : 'replaced'}</span> {nameOf(edit)}</span>
                 <button type="button" className="gv-btn" style={{ flexShrink: 0 }} disabled={isBusy || !isConnected || status !== 'idle'} onClick={() => void takeBack(edit)}>Take it back</button>
               </div>
               {edit.operation === 'rewrite' && (
-                <div style={{ whiteSpace: 'pre-wrap' }}>It gets: <LongText text={edit.replacementContent || '(nothing)'} chars={200} /></div>
+                <div style={{ whiteSpace: 'pre-wrap' }}>It gets: <LongText id={`edit ${edit.editId}`} text={edit.replacementContent || '(nothing)'} chars={200} /></div>
               )}
               {edit.reason && <div className="gv-muted">{edit.reason}</div>}
             </div>
@@ -171,8 +173,7 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
         </div>
       )}
       {edits.length > 0 && status !== 'idle' && <div className="gv-muted" style={SMALL}>{whyNotIdle(session)}</div>}
-      <details>
-        <summary>Leave out or replace a message</summary>
+      <Fold name={`chat.leaveOut ${sessionId}`} title="Leave out or replace a message">
         <div className="gv-dest-stack" style={{ marginTop: 8, gap: 8 }}>
           <ReadingLine reading={readings['messages']} what="The messages" onLoad={() => void loadMessages()} />
           <Field label="Message">
@@ -207,7 +208,7 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
             {status !== 'idle' && <span className="gv-muted" style={SMALL}>{whyNotIdle(session)}</span>}
           </span>
         </div>
-      </details>
+      </Fold>
     </div>
   );
 }

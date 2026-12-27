@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test';
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { expectProfilesToStay } from './harness-profiles.testing.ts';
 import { detectBubblewrapPath, runContained } from './index.ts';
 
 test('programs of the home folder run and can not be changed, and no secret beside them is seen', async () => {
@@ -40,6 +41,20 @@ test('programs of the home folder run and can not be changed, and no secret besi
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a command does not get to what GoodVibes keeps for Antigravity, nor changes a folder that it only gets to read', async () => {
+  if (detectBubblewrapPath() === null) return;
+  const before = process.env['HOME'];
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'gv-profiles-')));
+  try {
+    process.env['HOME'] = home;
+    await expectProfilesToStay(home);
+  } finally {
+    if (before === undefined) delete process.env['HOME'];
+    else process.env['HOME'] = before;
     rmSync(home, { recursive: true, force: true });
   }
 });

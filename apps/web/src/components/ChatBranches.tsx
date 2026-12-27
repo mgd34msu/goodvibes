@@ -7,6 +7,7 @@ import { shownMessage } from '@goodvibes/contracts/message-files';
 import { isRead, useReadings } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { Fold } from './Fold.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -135,7 +136,7 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
       {branches.length > 1 && (
         <div className="gv-long-list" style={{ maxHeight: 320 }}>
           {branches.map(({ end, begin, messages, summary }) => (
-            <div key={end.id} style={SMALL}>
+            <div key={end.id} data-row={end.id} style={SMALL}>
               <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
                 <div style={{ minWidth: 0, flex: '1 1 200px' }}>
                   <div>{whoWrote(begin.role)}: {begin.content || '(no text)'}</div>
@@ -152,18 +153,17 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
                   <button type="button" className="gv-btn" disabled={isBusy || !isConnected || status === 'closed'} onClick={() => sumUp(end)}>Sum it up</button>
                 </span>
               </div>
-              {summary && <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><LongText text={summary} chars={300} /></div>}
+              {summary && <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><LongText id={`branch ${end.id}`} text={summary} chars={300} /></div>}
             </div>
           ))}
         </div>
       )}
       {past.length > 0 && (
-        <details>
-          <summary>Go on from an earlier message</summary>
+        <Fold name={`chat.earlier ${sessionId}`} title="Go on from an earlier message">
           <div className="gv-muted" style={{ ...SMALL, margin: '6px 0' }}>What came after it stays as a branch of its own.</div>
           <div className="gv-long-list" style={{ maxHeight: 320 }}>
             {past.slice(0, earlier).map((message) => (
-              <div key={message.id} className="gv-row-between" style={SMALL}>
+              <div key={message.id} className="gv-row-between" data-row={message.id} style={SMALL}>
                 <span style={{ minWidth: 0 }}>
                   <span className="gv-muted">{whoWrote(message.role)}, {at(message.createdAt)}:</span> {message.content || '(no text)'}
                 </span>
@@ -180,7 +180,7 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
             ))}
             <ListEnd shown={earlier} hasMore={past.length > earlier} onMore={() => setEarlier((now) => now + EARLIER_AT_ONCE)} />
           </div>
-        </details>
+        </Fold>
       )}
     </div>
   );

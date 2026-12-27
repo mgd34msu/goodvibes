@@ -383,7 +383,7 @@ export function PersonalView(props: {
         </div>
       </div>
 
-      {client && isTabOff ? (
+      {client && isTabOff && (
         <SwitchedOff
           key={tab}
           client={client}
@@ -394,10 +394,10 @@ export function PersonalView(props: {
         >
           {PARTS[tab].whenOff}
         </SwitchedOff>
-      ) : (
+      )}
         <>
-          {!isOwnPage && <ReadingLine reading={readings[tab]} what={PARTS[tab].what} onLoad={() => void loadTab()} />}
-          {tab === 'payments' && (
+          {shown && !isOwnPage && <ReadingLine reading={readings[tab]} what={PARTS[tab].what} onLoad={() => void loadTab()} />}
+          <Tab id="payments" shown={shown}>{shown === 'payments' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Add a Card</strong>
@@ -551,7 +551,7 @@ export function PersonalView(props: {
                     const note = purchaseNote(purchase);
                     const actions = purchaseActions(purchase);
                     return (
-                      <div key={purchase.id} className="gv-card" style={{ padding: 8, gap: 6, fontSize: 12 }}>
+                      <div key={purchase.id} className="gv-card" data-row={purchase.id} style={{ padding: 8, gap: 6, fontSize: 12 }}>
                         <div className="gv-row-between">
                           <span>
                             <strong>{purchase.merchantName}</strong> <span className="gv-muted">({purchase.merchantDomain})</span> · <strong>{purchaseAmount(purchase)}</strong>
@@ -599,7 +599,7 @@ export function PersonalView(props: {
                   <div className="gv-muted" style={{ fontSize: 12 }}>Most shops ask for the CVV. Enter it once; it is stored encrypted with the card.</div>
                 )}
                 {cards.map((c) => (
-                  <div key={c.id} className="gv-row-between" style={{ flexWrap: 'wrap' }}>
+                  <div key={c.id} className="gv-row-between" data-row={c.id} style={{ flexWrap: 'wrap' }}>
                     <span>{c.label} · •••• {c.last4} · expires {formatExpiry(c)} <span className="gv-pill">limit ${c.spendLimitUsd}</span></span>
                     <div className="gv-row">
                       <button
@@ -765,7 +765,7 @@ export function PersonalView(props: {
                   Add Shipping Address
                 </button>
                 {addresses.map((a) => (
-                  <div key={a.id} className="gv-muted" style={{ fontSize: 12 }}>
+                  <div key={a.id} className="gv-muted" data-row={a.id} style={{ fontSize: 12 }}>
                     <strong>{a.label}</strong>: {a.recipient}, {a.street}, {a.city} {a.region} {a.postalCode} {a.country}
                   </div>
                 ))}
@@ -809,15 +809,15 @@ export function PersonalView(props: {
                   </button>
                 </div>
                 {standingRules.map((r) => (
-                  <div key={r.id} className="gv-muted" style={{ fontSize: 12 }}>
+                  <div key={r.id} className="gv-muted" data-row={r.id} style={{ fontSize: 12 }}>
                     <code>{r.merchantPattern}</code>: up to ${r.maxAmountUsd.toFixed(2)}
                   </div>
                 ))}
               </div>
             </div>
-          )}
+          )}</Tab>
 
-          {tab === 'profile' && (
+          <Tab id="profile" shown={shown}>{shown === 'profile' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>You</strong>
@@ -915,7 +915,7 @@ export function PersonalView(props: {
                   <div className="gv-muted" style={{ fontSize: 12 }}>There are no notes yet.</div>
                 ) : (
                   ownerNotes.map((n) => (
-                    <div key={n.id} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
+                    <div key={n.id} className="gv-row-between" data-row={n.id} style={{ fontSize: 12, gap: 6 }}>
                       <div style={{ minWidth: 0 }}>
                         <span className="gv-pill">{NOTE_ABOUT[n.section] ?? n.section}</span>{' '}
                         <span className="gv-pill">{n.disclosure === 'open' ? 'the agent is told' : 'the agent is not told'}</span>{' '}
@@ -934,9 +934,8 @@ export function PersonalView(props: {
                 )}
               </div>
             </div>
-          )}
+          )}</Tab>
         </>
-      )}
       <Tab id="calendar" shown={shown}>
         <div className="gv-dest-grid">
           <div className="gv-card">

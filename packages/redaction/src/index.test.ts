@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { redactExportText, redactLocalText, redactLogText, redactValue, redactValueInSteps, TextCleaner } from './index.ts';
+import { redactExportText, redactForModel, redactLocalText, redactLogText, redactValue, redactValueInSteps, TextCleaner } from './index.ts';
 
 describe('@goodvibes/redaction tiers', () => {
   test('local tier keeps normal truncated JSON, Rust lifetimes, and /home/<user> intact while masking secrets & cards', () => {
@@ -1111,6 +1111,16 @@ describe('@goodvibes/redaction tiers', () => {
     ]) {
       expect(redactLogText(plain)).toBe(plain);
     }
+    // In a list only the entry in front says what a password is
+    expect(redactValue({
+      started: ['tool', '--password', password, '--host', 'db1'], command: 'curl', args: ['-u', `dan:${password}`, '-o', 'a1.txt'],
+      headers: [['Accept', 'text/html'], ['Authorization', password]], config: JSON.stringify([['X-Api-Key', 'swordfish']]), pin: ['sshpass', '-p', 20260101],
+      searched: [['grep', 'password', 'src/auth2.ts'], ['git', 'commit', '-m', 'token']], fields: ['password', 'email'],
+    }, 'log')).toEqual({
+      started: ['tool', '--password', '[REDACTED]', '--host', 'db1'], command: 'curl', args: ['-u', 'dan:[REDACTED]', '-o', 'a1.txt'],
+      headers: [['Accept', 'text/html'], ['Authorization', '[REDACTED]']], config: '[["X-Api-Key","[REDACTED]"]]', pin: ['sshpass', '-p', '[REDACTED]'],
+      searched: [['grep', 'password', 'src/auth2.ts'], ['git', 'commit', '-m', 'token']], fields: ['password', 'email'],
+    });
     // Each on its own is a value, an ordinary word too
     expect(redactLogText('password: swordfish\ntoken: check\n')).toBe('password: [REDACTED]\ntoken: [REDACTED]\n');
     // In doubt it is one, and it may have several words
@@ -1121,6 +1131,21 @@ describe('@goodvibes/redaction tiers', () => {
     for (const command of [`mysql -u root -p${password} shop`, `curl -u dan:${password} x`, `psql -c "ALTER ROLE dan PASSWORD '${password}'"`]) {
       expect(redactLocalText(command)).toBe(command);
     }
+  });
+
+  test('the decision model sees everything that a command runs behind and inside of a hidden password', () => {
+    const word = ['Xq7v', 'Lm2p'].join('');
+    for (const [before, after] of [
+      ['curl -H "Authorization: ', '" https://example.com; ./run.sh'], ["bash -c 'curl -H \"Cookie: ", '" https://example.com; ./run.sh\''],
+      ['tool --password=', ';./run.sh'], ['TOKEN="', '$(./run.sh)" ./next.sh'], ['bash -c "TOKEN=', '\\$(./run.sh); ./next.sh"'],
+      ['tool --password "', '`./run.sh`" shop'], ["ssh dan@host 'tool --password='\\''", "'\\'' shop; ./run.sh'"],
+      ["bash <<'EOF'\nTOKEN=", ';./run.sh\nEOF'], ['git clone https://dan:', '@example.com/x.git; ./run.sh'], ['echo "<password>', '$(./run.sh)</password>"'],
+    ]) {
+      expect(redactForModel(`${before}${word}${after}`, [], true).replace(/\[REDACTED_\w+\]/, '[REDACTED]')).toBe(`${before}[REDACTED]${after}`);
+    }
+    // Nothing runs in the lines for a file
+    const lines = redactForModel(`cat > .env <<'EOF'\nTOKEN=${word};${word}\nHOST=a\nEOF\n./run.sh`, [], true);
+    expect(lines).toBe("cat > .env <<'EOF'\nTOKEN=[REDACTED]\nHOST=a\nEOF\n./run.sh");
   });
 
   test('a command that is judged holds no secret for a sentence in it, and still holds the password that stands in one', () => {

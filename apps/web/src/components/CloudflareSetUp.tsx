@@ -5,8 +5,10 @@ import {
   GOODVIBES_HERE, REMOTE_ACCESS_COMPONENTS, isTunnelOpen, tunnelLine,
   type CloudflarePart, type CloudflarePlaces, type CloudflareStatus, type Named, type Step,
 } from '../lib/cloudflare.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { useReadings } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
+import { Fold } from './Fold.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -145,12 +147,11 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
           </div>
         )}
         {status.deployed.length > 0 && (
-          <details>
-            <summary>What GoodVibes made at Cloudflare</summary>
+          <Fold name="cloudflare.made" title="What GoodVibes made at Cloudflare">
             <ul style={{ ...SMALL, margin: '6px 0 0', paddingLeft: 18, overflowWrap: 'anywhere' }}>
               {status.deployed.map(({ kind, id, message }) => <li key={`${kind}:${id}`}>{message}</li>)}
             </ul>
-          </details>
+          </Fold>
         )}
       </div>
 
@@ -182,8 +183,7 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
           >
             <input {...AS_TYPED} className="gv-input" placeholder="me@example.com" value={form.emails} onChange={(event) => type({ emails: event.target.value })} />
           </Field>
-          <details>
-            <summary>More</summary>
+          <Fold name="cloudflare.more" title="More">
             <div className="gv-dest-stack" style={{ gap: 10, marginTop: 8 }}>
               <Field label="Address of GoodVibes on its computer" help="The name on the internet leads there.">
                 <input {...AS_TYPED} className="gv-input" placeholder={GOODVIBES_HERE} value={form.address} onChange={(event) => type({ address: event.target.value })} />
@@ -192,7 +192,7 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
                 <input {...AS_TYPED} className="gv-input" value={form.tunnel} onChange={(event) => type({ tunnel: event.target.value })} />
               </Field>
             </div>
-          </details>
+          </Fold>
           <span>
             <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !form.hostname.trim() || !account}>{configured.tunnel ? 'Save' : 'Set up'}</button>
           </span>
@@ -220,7 +220,7 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
 
 /** What the key has to be allowed at Cloudflare, read when it is opened. */
 function Rights({ client }: Pick<CloudflarePart, 'client'>) {
-  const [isShown, setShown] = useState(false);
+  const [isShown, setShown] = usePlaceState('fold.cloudflare.rights', false);
   const [rights, setRights] = useState<readonly Requirement[]>([]);
   const { readings, read } = useReadings(client);
   const load = (isByPerson: boolean): Promise<void> => read<{ readonly requirements: readonly Requirement[] }>(
@@ -231,7 +231,7 @@ function Rights({ client }: Pick<CloudflarePart, 'client'>) {
     if (isShown) void load(false);
   }, [client, isShown]);
   return (
-    <details onToggle={(event) => setShown(event.currentTarget.open)}>
+    <details open={isShown} onToggle={(event) => setShown(event.currentTarget.open)}>
       <summary>What the token has to be allowed</summary>
       {isShown && (
         <div className="gv-dest-stack" style={{ gap: 6, marginTop: 6 }}>

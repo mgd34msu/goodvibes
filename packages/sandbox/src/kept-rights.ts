@@ -1,5 +1,6 @@
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { HARNESS_PROFILES } from './paths.ts';
 import { isOwn, modeOf, OWNER, setMode } from './rights.ts';
 
 /**
@@ -25,10 +26,16 @@ export function foldersAbove(home: string, closed: readonly string[], ofProject:
   return [...folders];
 }
 
-/** What is at a place and, if that is a folder, directly in it. Keys and sign-ins lie there, and further down there can be a whole browser. */
-export function withEntries(path: string): readonly string[] {
+/**
+ * What is at a place and, if that is a folder, directly in it. Keys and sign-ins lie there, and further down there can be a whole
+ * browser. In `HARNESS_PROFILES` the sign-ins and programs lie five names down.
+ */
+export function withEntries(path: string, names = basename(path) === basename(HARNESS_PROFILES) ? 5 : 1): readonly string[] {
   try {
-    return [path, ...readdirSync(path).map((name) => join(path, name))];
+    return [path, ...readdirSync(path, { withFileTypes: true }).flatMap((entry) => {
+      const inside = join(path, entry.name);
+      return names > 1 && entry.isDirectory() ? withEntries(inside, names - 1) : [inside];
+    })];
   } catch {
     return [path];
   }

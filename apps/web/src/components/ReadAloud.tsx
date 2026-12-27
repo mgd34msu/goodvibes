@@ -1,6 +1,7 @@
 /** Which services can speak and understand speech, and hearing one of them read a text. */
 import { useEffect, useRef, useState } from 'react';
 import { SPEECH_WORDS, speechServiceName, VOICE_MODULE, type SpeechService } from '@goodvibes/client-runtime';
+import { usePlaceState } from '../lib/page-place.ts';
 import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
@@ -11,7 +12,7 @@ import { SwitchedOff } from './SwitchedOff.tsx';
 export function ReadAloud({ client, call, isConnected, onNotify }: ScreenPart) {
   const [services, setServices] = useState<readonly SpeechService[]>([]);
   const [text, setText] = useState('');
-  const [service, setService] = useState('');
+  const [service, setService] = usePlaceState('typed.readAloud.service', '');
   const [voice, setVoice] = useState('');
   const [isBusy, setBusy] = useState(false);
   const playing = useRef<HTMLAudioElement>(undefined);
@@ -55,7 +56,7 @@ export function ReadAloud({ client, call, isConnected, onNotify }: ScreenPart) {
       <div className="gv-card">
         <strong>{SPEECH_WORDS.title}</strong>
         <ReadingLine reading={readings['voices']} what="The voices" onLoad={() => load({ isByPerson: true })} />
-        <SpeechServices client={client} call={call} services={services} onNotify={onNotify} onSaved={() => load({ isByPerson: true })} />
+        <SpeechServices where="places" client={client} call={call} services={services} onNotify={onNotify} onSaved={() => load({ isByPerson: true })} />
       </div>
       <form
         className="gv-card"

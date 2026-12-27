@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { FolderGit2, Plus } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import { PROGRAM_NAMES, type SessionRecord } from '@goodvibes/contracts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -20,7 +21,7 @@ export function ChatFolders({ client, call, isConnected, session, onNotify }: {
 }) {
   const { id: sessionId, driverId, workspaceRoots = [], status } = session;
   const [path, setPath] = useState('');
-  const [isReadOnly, setReadOnly] = useState(false);
+  const [isReadOnly, setReadOnly] = usePlaceState(`typed.chat.readOnly ${sessionId}`, false);
   const { act, isBusy } = useAct(client, onNotify);
   const isOff = isBusy || !isConnected || status === 'closed';
   // Another program decides for itself what it changes: the mark is only passed to it.

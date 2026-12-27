@@ -3,7 +3,9 @@ import { fromService, NotReachedError, type GoodVibesClient } from '@goodvibes/c
 import type { PanelTablePart } from '@goodvibes/contracts/panel-table';
 import { lazy } from '../lib/lazy-part.ts';
 import { makePageSafe } from '../lib/safe-page.ts';
+import { useTypedPlace } from '../lib/typed-place.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 import { PageFrame } from './PageFrame.tsx';
 import { PanelTable } from './PanelTable.tsx';
@@ -413,7 +415,12 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
   }, [qualifiedPanelId, structured?.form]);
 
   /** Only what the user changed. The other fields say what the plugin gives them now. */
-  const [typedValues, setTypedValues] = useState<Record<string, string | boolean>>({});
+  const [typedValues, setTypedValues] = useTypedPlace<Record<string, string | boolean>>(`typed.plugin ${qualifiedPanelId}`, {}, (typed) => (
+    Object.fromEntries((structured?.form?.fields ?? []).flatMap(({ name, kind }) => {
+      const value = typed[name];
+      return value === undefined || (kind !== 'toggle' && kind !== 'select') ? [] : [[name, value]];
+    }))
+  ));
   const formValues = { ...(structured?.form ? extractInitialFormValues(structured.form) : {}), ...typedValues };
   const [optimisticTabId, setOptimisticTabId] = useState<string | null>(null);
   const [localConfirmAction, setLocalConfirmAction] = useState<PluginPanelDangerRequest | null>(null);
@@ -508,7 +515,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
   }, [activeBearerToken, client, hasUiHtml, hostGuard, httpBaseUrl, isRelayTransport, panel, remade]);
 
   // The same form again keeps what was typed into it.
-  useEffect(() => setTypedValues({}), [formKey]);
+  useOnChange([formKey], () => setTypedValues({}));
 
   useEffect(() => {
     // Which tab is open is up to the plugin when it says so, else to the user.

@@ -101,7 +101,7 @@ function KindTable({ kinds }: { readonly kinds: readonly DecisionKind[] }) {
         </thead>
         <tbody>
           {kinds.map(({ name, times, checked, right, needed, isTooLow, remark }) => (
-            <tr key={name} style={{ verticalAlign: 'top' }}>
+            <tr key={name} data-row={name} style={{ verticalAlign: 'top' }}>
               <td style={{ overflowWrap: 'anywhere' }}>
                 <span className="gv-mono">{name}</span>
                 {remark && <div style={WARNING}>{remark}</div>}

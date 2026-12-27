@@ -1,6 +1,7 @@
 import { Suspense, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import { readWholeList, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { useTypedPlace } from '../lib/typed-place.ts';
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
@@ -110,19 +111,21 @@ export function LibraryView(props: {
     comeFrom(id);
     setOpenedEntries([id]);
   });
-  const [linkFromId, setLinkFromId] = useState('');
-  const [linkToId, setLinkToId] = useState('');
+  const [linkFromId, setLinkFromId] = usePlaceState('typed.knowledge.linkFrom', '');
+  const [linkToId, setLinkToId] = usePlaceState('typed.knowledge.linkTo', '');
   const [linkRelation, setLinkRelation] = useState('relates to');
 
   const [skills, setSkills] = useState<SkillItem[]>([]);
-  const [skillPreview, setSkillPreview] = useState<{ id: string; name: string; content: string } | null>(null);
-  const [historySkillId, setHistorySkillId] = useState<string | null>(null);
+  const [skillPreview, setSkillPreview] = usePlaceState<{ id: string; name: string; content: string } | null>('skills.preview', null);
+  const [historySkillId, setHistorySkillId] = usePlaceState<string | null>('skills.history', null);
 
   const [templates, setTemplates] = useState<TemplateItem[]>([]);
   const [tplName, setTplName] = useState('');
   const [tplBody, setTplBody] = useState('');
-  const [renderModalTpl, setRenderModalTpl] = useState<TemplateItem | null>(null);
-  const [renderVars, setRenderVars] = useState<Record<string, string>>({});
+  const [renderModalTpl, setRenderModalTpl] = usePlaceState<TemplateItem | null>('templates.filling', null);
+  const [renderVars, setRenderVars] = useTypedPlace<Readonly<Record<string, string>>>(
+    'typed.templates.values', {}, (now) => Object.fromEntries(Object.keys(now).map((name) => [name, ''])),
+  );
 
   const [bmTitle, setBmTitle] = useState('');
   const [bmUrl, setBmUrl] = useState('');
@@ -382,7 +385,7 @@ export function LibraryView(props: {
         </SwitchedOff>
       )}
         <>
-          {shown === 'memory' && (
+          <Tab id="memory" shown={shown}>{shown === 'memory' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Save a Memory</strong>
@@ -428,7 +431,7 @@ export function LibraryView(props: {
                 />
               )}
             </div>
-          )}
+          )}</Tab>
 
           <Tab id="knowledge" shown={shown}>{shown === 'knowledge' && (
             <div className="gv-dest-grid">
@@ -575,7 +578,7 @@ export function LibraryView(props: {
                         ? 'Rejected'
                         : 'Draft';
                     return (
-                      <div key={key} className="gv-card">
+                      <div key={key} className="gv-card" data-row={key}>
                         <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
                           <div style={{ flex: '1 1 260px', minWidth: 0, overflowWrap: 'anywhere' }}>
                             <div className="gv-row-wrap" style={{ gap: 6, alignItems: 'center' }}>
@@ -731,7 +734,7 @@ export function LibraryView(props: {
             </div>
           )}</Tab>
 
-          {shown === 'templates' && (
+          <Tab id="templates" shown={shown}>{shown === 'templates' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Save a Prompt to Use Again</strong>
@@ -759,7 +762,7 @@ export function LibraryView(props: {
                 <ReadingLine reading={readings['templates']} what="The templates" onLoad={() => void readTemplates({ isByPerson: true })} />
                 {isRead(readings['templates']) && templates.length === 0 && <div className="gv-muted">No templates saved yet.</div>}
                 {templates.map((t) => (
-                  <div key={t.id} className="gv-card">
+                  <div key={t.id} className="gv-card" data-row={t.id}>
                     <div className="gv-row-between">
                       <div className="gv-row" style={{ gap: 6, minWidth: 0 }}>
                         <strong className="gv-truncate">{t.name}</strong>
@@ -814,9 +817,9 @@ export function LibraryView(props: {
                 ))}
               </div>
             </div>
-          )}
+          )}</Tab>
 
-          {shown === 'bookmarks' && (
+          <Tab id="bookmarks" shown={shown}>{shown === 'bookmarks' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Add Bookmark</strong>
@@ -857,7 +860,7 @@ export function LibraryView(props: {
                 </div>
               </div>
             </div>
-          )}
+          )}</Tab>
         </>
 
       {renderModalTpl && renderInModalPortal(

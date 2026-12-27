@@ -49,16 +49,17 @@ export const pdfOfMessage = (client: Client, sessionId: string, messageId: strin
 export interface StoredFile {
   readonly id: string;
   readonly sizeBytes: number;
-  readonly load: (signal: AbortSignal) => Promise<Uint8Array>;
+  /** Asks for the passkey where that is needed, unless `isQuiet`: then it fails. */
+  readonly load: (signal: AbortSignal, isQuiet: boolean) => Promise<Uint8Array>;
 }
 
 export const storedFileOf = (client: Client, sessionId: string, messageId: string, file: AttachmentRecord): StoredFile | undefined =>
   client && file.storedAs !== undefined ? {
     id: file.storedAs,
     sizeBytes: file.sizeBytes,
-    load: async (signal) => {
+    load: async (signal, isQuiet) => {
       const { getLargeFile } = await loadPart(() => import('./large-files.ts'));
-      return new Uint8Array(await (await getLargeFile(client, { sessionId, messageId, fileId: file.id }, { signal })).arrayBuffer());
+      return new Uint8Array(await (await getLargeFile(isQuiet ? unwrapStepUpRawClient(client) : client, { sessionId, messageId, fileId: file.id }, { signal })).arrayBuffer());
     },
   } : undefined;
 

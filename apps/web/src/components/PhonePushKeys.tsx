@@ -3,10 +3,12 @@ import { useState } from 'react';
 import { Bell } from 'lucide-react';
 import { typedSecret } from '@goodvibes/contracts';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
+import { usePlaceState } from '../lib/page-place.ts';
 import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { Fold } from './Fold.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SecretInput } from './SecretInput.tsx';
@@ -29,10 +31,10 @@ export function PhonePushKeys({ client, call, isConnected, changes, devices, onN
   const [team, setTeam] = useState('');
   const [keyId, setKeyId] = useState('');
   const [appId, setAppId] = useState('');
-  const [isForTests, setForTests] = useState(false);
+  const [isForTests, setForTests] = usePlaceState('typed.pushKeys.isForTests', false);
   const [appleKey, setAppleKey] = useState('');
   const [googleKey, setGoogleKey] = useState('');
-  const [deviceId, setDeviceId] = useState('');
+  const [deviceId, setDeviceId] = usePlaceState('typed.pushKeys.device', '');
   const [address, setAddress] = useState('');
   const { readings, read } = useReadings(client);
   const { act, isBusy } = useAct(client, onNotify, () => setStored(new Set()));
@@ -74,8 +76,12 @@ export function PhonePushKeys({ client, call, isConnected, changes, devices, onN
   });
 
   return (
-    <details className="gv-card" data-testid="phone-push-keys">
-      <summary><strong><Bell size={13} style={{ verticalAlign: 'middle' }} /> Notifications for your own app or address</strong></summary>
+    <Fold
+      name="places.pushKeys"
+      className="gv-card"
+      data-testid="phone-push-keys"
+      title={<strong><Bell size={13} style={{ verticalAlign: 'middle' }} /> Notifications for your own app or address</strong>}
+    >
       <div className="gv-dest-stack" style={{ marginTop: 8 }}>
         <div className="gv-muted" style={SMALL}>
           The web app on a phone needs none of this: switch its notifications on under Phone. The keys are stored encrypted, and you can delete them under Keys and Passwords.
@@ -135,6 +141,6 @@ export function PhonePushKeys({ client, call, isConnected, changes, devices, onN
           <button type="button" className="gv-btn" disabled={isOff || !device || !address.trim()} onClick={() => void addAddress()}>Send them there too</button>
         </div>
       </div>
-    </details>
+    </Fold>
   );
 }

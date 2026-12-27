@@ -163,7 +163,7 @@ export function SshHosts({ client, isConnected, hosts, own, heading, onHosts, on
           const { id, label, hostKey } = host;
           const seen = looks[id]?.at === sshSignInText(host) ? looks[id] : undefined;
           return (
-            <div key={id} style={{ fontSize: 12 }}>
+            <div key={id} data-row={id} style={{ fontSize: 12 }}>
               <div className="gv-row-between">
                 <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}><strong>{label}</strong> ({sshSignInText(host)})</span>
                 <span className="gv-row">

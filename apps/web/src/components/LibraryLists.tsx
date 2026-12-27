@@ -19,7 +19,7 @@ const MemoryRow = memo(function MemoryRow({ memory: m, onDelete }: {
   readonly onDelete: (memory: MemoryItem) => void;
 }) {
   return (
-    <div className="gv-card">
+    <div className="gv-card" data-row={m.id}>
       <div className="gv-row-between">
         <strong>{m.title}</strong>
         <button type="button" className="gv-icon-btn" aria-label={`Delete memory ${m.title}`} onClick={() => onDelete(m)}>
@@ -82,7 +82,7 @@ const BookmarkRow = memo(function BookmarkRow({ bookmark: b, onDelete }: {
   readonly onDelete: (bookmark: BookmarkItem) => void;
 }) {
   return (
-    <div className="gv-row-between">
+    <div className="gv-row-between" data-row={b.id}>
       <button type="button" className="gv-nav-item" style={{ minWidth: 0 }} title={b.url} onClick={() => void openExternalUrl(b.url)}>
         <span className="gv-truncate">{b.title}</span>
         <span className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{b.url}</span>

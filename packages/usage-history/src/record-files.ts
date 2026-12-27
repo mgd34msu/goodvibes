@@ -1,7 +1,8 @@
 /** Finding the files of a program and reading the lines in them, from where the last reading ended. */
 import { createHash } from 'node:crypto';
-import { open, readdir, readFile, realpath, stat, type FileHandle } from 'node:fs/promises';
-import { join } from 'node:path';
+import type { Stats } from 'node:fs';
+import { lstat, open, readdir, readFile, realpath, stat, type FileHandle } from 'node:fs/promises';
+import { join, relative } from 'node:path';
 import { inBackground, isThreadEnding } from '@goodvibes/sandbox/in-thread';
 
 export interface RecordFile {
@@ -11,14 +12,16 @@ export interface RecordFile {
   readonly inode: number;
 }
 
+/** Also where a link leads nowhere, or to itself. */
 export function isMissing(err: unknown): boolean {
   const { code } = (err ?? {}) as { readonly code?: unknown };
-  return code === 'ENOENT' || code === 'ENOTDIR';
+  return code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP';
 }
 
-export async function recordFile(path: string): Promise<RecordFile | undefined> {
+/** `look`: with `lstat`, what is said of a link is about itself and not about where it leads. */
+export async function recordFile(path: string, look: (path: string) => Promise<Stats> = stat): Promise<RecordFile | undefined> {
   try {
-    const { size, mtimeMs, ino } = await inBackground(() => stat(path));
+    const { size, mtimeMs, ino } = await inBackground(() => look(path));
     return { path, size, changedAt: mtimeMs, inode: ino };
   } catch (err) {
     if (isMissing(err)) return undefined;
@@ -47,16 +50,38 @@ export async function filesBelow(folder: string, isWanted: (name: string) => boo
   return found;
 }
 
+/**
+ * The paths of such files, for a program that can put links there from a sandbox, while GoodVibes runs in none. No link is
+ * followed: the path of one in the place of a file, or of the folder, is among them, and whoever opens it has to refuse it.
+ */
+export async function filesAndLinksBelow(folder: string, isWanted: (name: string) => boolean): Promise<readonly string[]> {
+  let entries;
+  try {
+    const found = await inBackground(() => lstat(folder));
+    if (found.isSymbolicLink()) return [folder];
+    entries = await inBackground(() => readdir(folder, { withFileTypes: true }));
+  } catch (err) {
+    if (isMissing(err)) return [];
+    throw err;
+  }
+  const files = await Promise.all(entries.map((entry): readonly string[] | Promise<readonly string[]> => {
+    const path = join(folder, entry.name);
+    if (entry.isDirectory()) return filesAndLinksBelow(path, isWanted);
+    return (entry.isFile() || entry.isSymbolicLink()) && isWanted(entry.name) ? [path] : [];
+  }));
+  return files.flat();
+}
+
 export interface SourceFolder {
   readonly path: string;
   /** The same for everybody who reads this very folder, on whatever way. */
   readonly source: string;
 }
 
-/** A folder by its real path; `undefined` when it is not there. */
-export async function sourceFolder(program: string, folder: string): Promise<SourceFolder | undefined> {
+/** A folder by its real path; `undefined` when it is not there. A link below `within` stays in the path, so that it can be refused. */
+export async function sourceFolder(program: string, folder: string, within = folder): Promise<SourceFolder | undefined> {
   try {
-    const path = await inBackground(() => realpath(folder));
+    const path = join(await inBackground(() => realpath(within)), relative(within, folder));
     const { ino, birthtimeNs } = await inBackground(() => stat(path, { bigint: true }));
     const source = createHash('sha256').update([program, path, ino, birthtimeNs].join('\n')).digest('hex').slice(0, 16);
     return { path, source };

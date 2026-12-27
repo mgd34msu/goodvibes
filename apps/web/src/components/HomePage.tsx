@@ -173,7 +173,7 @@ export function HomePage({ client, isConnected, onNotify, onModuleOff }: {
           {found.slice(0, drawn).map((device, i) => {
             const heading = homeHeading(device, found[i - 1], rooms);
             return (
-              <div key={device.id}>
+              <div key={device.id} data-row={device.id}>
                 {heading !== undefined && <div className="gv-section-label">{heading}</div>}
                 <DeviceRow device={device} isBusy={switching.has(device.id)} onSwitch={(isOn) => void switchTo(device, isOn)} />
               </div>

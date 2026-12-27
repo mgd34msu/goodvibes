@@ -35,7 +35,7 @@ import { openGitServers, type GitServers, type GitServersFor } from './git-serve
 import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
 import { startExpendable, watchMemory } from './memory-shortage.ts';
-import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn } from './paths.ts';
+import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn, type OwnProfile } from './paths.ts';
 import { Progress, STUCK_AFTER_MS } from './progress.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { temporaryPath } from './session-folder.ts';
@@ -567,6 +567,8 @@ export interface ContainedProcessOptions {
   readonly isolateNetwork?: boolean | undefined;
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
+  /** See `wrapContainedCommand`. */
+  readonly ownProfile?: OwnProfile | undefined;
   readonly readOnlyCwd?: boolean | undefined;
   /** For the agent's own commands: see `wrapContainedCommand`. */
   readonly sessionFolder?: string | undefined;
@@ -702,6 +704,7 @@ export function spawnContainedProcess(
           privateTmpDir,
           extraRoBinds: options.extraRoBinds,
           extraRwBinds: options.extraRwBinds,
+          ownProfile: options.ownProfile,
           readOnlyCwd: options.readOnlyCwd,
           sessionFolder: options.sessionFolder,
           temporaryFolder,

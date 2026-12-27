@@ -11,7 +11,7 @@ export function labelOf(field: Field): string {
 const SECRET = /\b(?:passwords?|passcode|passphrase|secrets?|pem|cvv|card number|value of)\b/i;
 const MAY_BE_SECRET = /\b(?:keys?|tokens?|(?<!postal )codes?|credentials?|payload|json)\b/i;
 /** Only what a key is called or where it belongs. */
-const NAMES_SECRET = /\b(?:name|id|surface|fingerprints?|header|belongs)\b|^key \(e\.g\.|\.json\b/i;
+const NAMES_SECRET = /\b(?:name|id|surface|fingerprints?|header|belongs)\b|^key (?:\(e\.g\.|file\b)|\.json\b/i;
 
 /**
  * Also a key that is pasted into an ordinary field, by what the field is called or by what it looks like, and what stands

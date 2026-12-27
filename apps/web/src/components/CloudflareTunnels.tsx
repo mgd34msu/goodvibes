@@ -96,7 +96,7 @@ function TunnelNames({ client, call, act, isOff, changes, accountId, tunnel }: I
   const list = useCloudflareRead({ client, changes }, 'cloudflare.tunnels.config.get', place, ({ ingress = [] }: { readonly ingress?: readonly Rule[] }) => (
     ingress.flatMap(({ hostname, path, service }) => (hostname ? [{ id: `${hostname}/${path ?? ''}`, hostname, path, service }] : []))
   ));
-  const [typed, setTyped] = useState({ hostname: '', service: '' });
+  const [typed, setTyped] = usePlaceState(`typed.cloudflare.names ${tunnel.id}`, { hostname: '', service: '' });
   const save = (event: FormEvent): void => {
     event.preventDefault();
     const rule = { hostname: typed.hostname.trim(), service: typed.service.trim() };

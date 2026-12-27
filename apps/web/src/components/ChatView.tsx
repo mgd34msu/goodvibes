@@ -106,7 +106,7 @@ import { hasOpenModal } from '../lib/modal-portal.ts';
 import { keepNoticesAbove } from '../lib/notice-place.ts';
 import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
 import { missingTurns, ownTurnPlaces, searchFor } from '../lib/own-turns.ts';
-import { placeBefore, useHoldPage, useKeptPlace } from '../lib/page-place.ts';
+import { placeBefore, useHoldPage, useKeptPlace, usePlaceState } from '../lib/page-place.ts';
 import {
   builtinSlashSuggestions,
   mergeSlashSuggestions,
@@ -379,8 +379,8 @@ export function ChatView(props: {
   const hotkeyCardRef = useRef<HTMLDivElement | null>(null);
   const hotkeyCardObservedVisibleRef = useRef(false);
   const hotkeyApprovalShownAtRef = useRef(0);
-  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
-  const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
+  const [expandedTools, setExpandedTools] = usePlaceState<Record<string, boolean>>('chat.openTools', {});
+  const [expandedThinking, setExpandedThinking] = usePlaceState<Record<string, boolean>>('chat.openThinking', {});
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [signInTo, setSignInTo] = useState<ProgramRef>();
   const [optionsOpen, setOptionsOpen] = useState(false);
@@ -393,7 +393,7 @@ export function ChatView(props: {
   const stopSession = (): void => {
     void callWithStepUp('turn.cancel', { sessionId: activeSessionId }).catch(notifyRpcErr);
   };
-  const [compareOpen, setCompareOpen] = useState(false);
+  const [compareOpen, setCompareOpen] = usePlaceState('chat.compare', false);
   const [lastFailureBySession, setLastFailureBySession] = useState<Record<string, string>>(loadPersistedTurnFailures);
   const [showMemoryProvenance, setShowMemoryProvenance] = useState<boolean>(() => safeGetLocalStorage('gv_show_memory_provenance') === '1');
   const [turnInjectionsState, setTurnInjectionsState] = useState<{
@@ -1847,7 +1847,7 @@ export function ChatView(props: {
                   </span>
                 </div>
                 {(!app.questions || beforeQuestions(app)) && <div>{app.summary}</div>}
-                <DeletedPaths deletes={app.deletes} />
+                <DeletedPaths id={app.id} deletes={app.deletes} />
                 {app.detail && app.detailKind && (
                   <div className="gv-muted" style={{ fontSize: 12 }}>{approvalDetailLabel(app.detailKind)}</div>
                 )}

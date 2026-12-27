@@ -9,13 +9,17 @@ import {
   type ParsedDocumentArtifact,
 } from '../lib/document-parsers.ts';
 import { lazy } from '../lib/lazy-part.ts';
+import { placeBefore, usePlaceState } from '../lib/page-place.ts';
 import type { ShownPdf, StoredFile } from '../lib/shown-pdf.ts';
+import { isStepUpRequiredError } from '../lib/step-up-rpc.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { SheetTable } from './SheetTable.tsx';
 
 const PdfViewer = lazy(() => import('./PdfViewer.tsx').then((m) => ({ default: m.PdfViewer })));
 
 export interface DocumentArtifactViewerProps {
+  /** Which file it is and where it is shown. Missing where only one is. */
+  readonly id?: string | undefined;
   readonly kind: DocumentArtifactKind;
   readonly title: string;
   readonly dataBase64OrUri?: string | undefined;
@@ -33,7 +37,7 @@ export interface DocumentArtifactViewerProps {
  * Shows an attached PDF, Word, Excel or PowerPoint file. Nothing comes from another server, and nothing of the file is
  * put into the page as HTML.
  */
-export function DocumentArtifactViewer({ kind, title, pdf, onDownload, ...content }: DocumentArtifactViewerProps) {
+export function DocumentArtifactViewer({ id = '', kind, title, pdf, onDownload, ...content }: DocumentArtifactViewerProps) {
   return (
     <div
       className="gv-card"
@@ -53,7 +57,7 @@ export function DocumentArtifactViewer({ kind, title, pdf, onDownload, ...conten
           </button>
         )}
       </div>
-      {kind !== 'pdf' ? <OfficeDocument kind={kind} {...content} /> : pdf && (
+      {kind !== 'pdf' ? <OfficeDocument key={id} id={id} kind={kind} {...content} /> : pdf && (
         <Suspense fallback={<div className="gv-muted" style={{ fontSize: 12 }}>Opening…</div>}>
           <PdfViewer key={pdf.id} {...pdf} />
         </Suspense>
@@ -144,12 +148,16 @@ function SlideText({ index, title, paragraphs, notes, comments = [], background 
   );
 }
 
-function OfficeDocument({ kind, dataBase64OrUri, file, stored, preParsed }: { readonly kind: OfficeKind } & Pick<DocumentArtifactViewerProps, 'dataBase64OrUri' | 'file' | 'stored' | 'preParsed'>) {
+function OfficeDocument({ id, kind, dataBase64OrUri, file, stored, preParsed }: { readonly id: string; readonly kind: OfficeKind } & Pick<DocumentArtifactViewerProps, 'dataBase64OrUri' | 'file' | 'stored' | 'preParsed'>) {
   const [parsed, setParsed] = useState<ParsedDocumentArtifact | null>(preParsed ?? null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(!preParsed && Boolean(dataBase64OrUri || file || stored));
-  const [sheetIdx, setSheetIdx] = useState(0);
-  const [slideIdx, setSlideIdx] = useState(0);
+  const sheetName = `document.sheet ${id}`;
+  const [sheetIdx, setSheetIdx] = usePlaceState(sheetName, 0);
+  const [slideIdx, setSlideIdx] = usePlaceState(`document.slide ${id}`, 0);
+  /** With a press, unless it was open when the app was loaded again. */
+  const [isByPress, setByPress] = useState(placeBefore(sheetName) === undefined);
+  const [waits, setWaits] = useState(false);
 
   useEffect(() => {
     if (preParsed) {
@@ -168,10 +176,9 @@ function OfficeDocument({ kind, dataBase64OrUri, file, stored, preParsed }: { re
     const leaving = new AbortController();
     setLoading(true);
     setError(null);
-    setSheetIdx(0);
-    setSlideIdx(0);
+    setWaits(false);
 
-    void Promise.resolve(file ?? (stored ? stored.load(leaving.signal) : decodeBase64Bytes(dataBase64OrUri ?? '')))
+    void Promise.resolve(file ?? (stored ? stored.load(leaving.signal, !isByPress) : decodeBase64Bytes(dataBase64OrUri ?? '')))
       .then((bytes) => {
         if (!bytes) throw new Error('The file is damaged.');
         return readDocument(kind, bytes, (doc) => {
@@ -181,21 +188,27 @@ function OfficeDocument({ kind, dataBase64OrUri, file, stored, preParsed }: { re
         }, leaving.signal);
       })
       .catch((err) => {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : String(err));
-          setLoading(false);
-        }
+        if (cancelled) return;
+        if (!isByPress && isStepUpRequiredError(err)) setWaits(true);
+        else setError(err instanceof Error ? err.message : String(err));
+        setLoading(false);
       });
 
     return () => {
       cancelled = true;
       leaving.abort();
     };
-  }, [dataBase64OrUri, file, stored?.id, kind, preParsed]);
+  }, [dataBase64OrUri, file, stored?.id, kind, preParsed, isByPress]);
 
   return (
     <>
       {loading && <div className="gv-muted" style={{ fontSize: 12 }}>Opening…</div>}
+      {waits && (
+        <div className="gv-row-wrap" role="status" style={{ fontSize: 12 }}>
+          <span>Over this connection, this file is only shown with your passkey.</span>
+          <button type="button" className="gv-btn" onClick={() => setByPress(true)}>Show it</button>
+        </div>
+      )}
       {error && (
         <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
           {whyNotDone(`This ${kind.toUpperCase()} can't be shown here`, error)}

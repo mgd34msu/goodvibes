@@ -125,6 +125,19 @@ const TRUSTED_CARD_ENTRY_TRANSPORTS = new Set<PaymentEntryTransport>(['local-cli
 const TRUSTED_APPROVAL_TRANSPORTS = new Set<PaymentEntryTransport>(['local-cli', 'local-webui', 'paired-channel']);
 const CVV_MARKER_REPLY_RE = /(?:^|[^a-z0-9])(?:cvv2?|cvc2?|csc|cid|security[\s_-]*code)(?:$|[^a-z0-9]|(?=\d{3,4}(?:$|[^0-9])))/i;
 const STANDALONE_CODE_PUNCT_RE = /^\d{3,4}[.!?]*$/;
+/** Plain answers to the question whether something is bought. */
+const CONFIRMS_RE = /^(?:yes|approve|approved|confirm|confirmed|go ahead)(?:[,\s]+(?:please|thanks|thank you|go ahead|place (?:the )?order|buy it|do it))?[.!]*$/i;
+const DECLINES_RE = /^(?:deny|denied|decline|declined)\b/i;
+/** These are also said of an order that the bank checks. */
+const STOPS_RE = /^(?:no|cancel|stop|abort)\b/i;
+
+const SEVERAL_WAIT = 'Several purchases are waiting, so nothing was decided. Answer in the app.';
+const NO_CARD_DATA_HERE =
+  'This was not passed on, because it looks like a card number or a security code. Those are only taken in the app, never in a chat service. If it was one, delete the message here. If it was something else, write it in other words.';
+
+/** What the user wrote holds a card number or a security code, or looks like it, where none is taken. */
+class CardDataInReply extends Error {}
+
 const OTP_OR_CVV_DIGITS_RE = /(?<![\d$€£¥₹₩]|\d[.,])\d{3,8}(?!\d|[.,]\d)/g;
 const OTP_GROUPED_DIGITS_RE = /(?<![\d$€£¥₹₩]|\d[.,])(?:\d{3,4}[\s-]\d{3,4}|\d(?:[\s-]\d){2,7})(?!\d|[.,]\d)/g;
 
@@ -202,7 +215,7 @@ export function isAllowedCardEntryTransport(transport: PaymentEntryTransport): b
  */
 export function assertAllowedCardEntryTransport(transport: PaymentEntryTransport): void {
   if (!TRUSTED_CARD_ENTRY_TRANSPORTS.has(transport)) {
-    throw new Error(`Refused sensitive payment card/CVV entry over untrusted transport "${transport}" (must be local-cli or local-webui; remote messaging channels are never permitted for card material).`);
+    throw new CardDataInReply(`Refused sensitive payment card/CVV entry over untrusted transport "${transport}" (must be local-cli or local-webui; remote messaging channels are never permitted for card material).`);
   }
 }
 
@@ -235,6 +248,8 @@ export class PurchaseWindowManager {
       readonly onChanged: () => void;
       /** The user answered, but neither confirmed nor declined. */
       readonly onUnclearAnswer: (windowId: string) => void;
+      /** What the user hears in the chat service they answered in. */
+      readonly onAnsweredByChannel: (win: PurchaseWindowRecord, text: string) => void;
     },
   ) {
     runSchemaMigrations(this.db, 'mod-payments-checkout', MOD_PAYMENTS_CHECKOUT_MIGRATIONS, {
@@ -695,6 +710,11 @@ export class PurchaseWindowManager {
     ).all(Date.now()).map((row) => this.mapWindow(row));
   }
 
+  /** Of those, the ones that "confirm" or "decline" is about. A bank that checks an order isn't answered with that. */
+  listWaitingForDecision(): PurchaseWindowRecord[] {
+    return this.listWaitingForReply().filter(({ id, state }) => state === 'pending_approval' || !this.isOrderSent(id));
+  }
+
   /**
    * Process an owner reply arriving from a trusted channel (e.g. Telegram/CLI/WebUI)
    * against the most recent active pending/security-code purchase window.
@@ -718,10 +738,14 @@ export class PurchaseWindowManager {
     if (params.windowId) {
       active = this.getWindow(params.windowId);
     } else {
-      const candidates = this.listWaitingForReply();
+      const said = stripInvisibleFormatChars(trimmed);
+      const candidates = CONFIRMS_RE.test(said) || DECLINES_RE.test(said) ? this.listWaitingForDecision() : this.listWaitingForReply();
       if (candidates.length > 1 || (params.isOneOfSeveral && candidates.length > 0)) {
         // The answer is for one of them, so none of them has gone unanswered.
         for (const candidate of candidates) this.leaveUnclear(candidate.id);
+        if (params.transport === 'paired-channel' && (CONFIRMS_RE.test(said) || DECLINES_RE.test(said) || STOPS_RE.test(said))) {
+          this.listener?.onAnsweredByChannel(candidates[0]!, SEVERAL_WAIT);
+        }
         return {
           handled: false,
           action: 'ignored',
@@ -743,6 +767,12 @@ export class PurchaseWindowManager {
     this.needsConfirmation(active.id);
     try {
       return await this.readReply(active, trimmed, params.transport);
+    } catch (err) {
+      // Over a chat service nobody else says that it wasn't taken, and the message goes no further.
+      if (params.transport === 'paired-channel') {
+        this.listener?.onAnsweredByChannel(active, err instanceof CardDataInReply ? NO_CARD_DATA_HERE : 'Your answer came too late: this purchase has been decided, or its time ran out. The app shows what became of it.');
+      }
+      throw err;
     } finally {
       this.leaveUnclear(active.id);
     }
@@ -759,14 +789,14 @@ export class PurchaseWindowManager {
     // NEVER forward raw PAN sequences or live card/CVV material to any external classifier or transcript
     const cleanedTrimmed = stripInvisibleFormatChars(trimmed);
     if (hasCardNumber(trimmed)) {
-      throw new Error('Refused raw payment card number in owner reply; card numbers must never be sent via chat replies.');
+      throw new CardDataInReply('Refused raw payment card number in owner reply; card numbers must never be sent via chat replies.');
     }
     // Once the order is sent it is the bank that waits. A code is for its page then, and goes to the agent in the chat.
     const isAtBank = active.state === 'awaiting_security_code' && this.isOrderSent(active.id);
     const isBareSecurityCodeReply = active.state === 'awaiting_security_code' && !isAtBank && /^\d{3,4}$/.test(trimmed);
     const said = [trimmed, ...(cleanedTrimmed !== trimmed ? [cleanedTrimmed] : [])].map((text) => (isAtBank ? joinCode(text) : text));
     if (!isBareSecurityCodeReply && said.some((text) => this.redactor?.containsLiveMaterial(text, active.sessionId))) {
-      throw new Error('Refused live payment card or security code material in owner reply.');
+      throw new CardDataInReply('Refused live payment card or security code material in owner reply.');
     }
 
     // H-7: Build external-LLM reply payloads from invisible-stripped text AND redact both 3-4 digit
@@ -804,11 +834,11 @@ export class PurchaseWindowManager {
           || CVV_MARKER_REPLY_RE.test(cleanedTrimmed)
         )
       ) {
-        throw new Error('Refused security code or CVV marker in owner reply; enter only the bare 3–4 digit code over local-cli or local-webui.');
+        throw new CardDataInReply('Refused security code or CVV marker in owner reply; enter only the bare 3–4 digit code over local-cli or local-webui.');
       }
       // Run deterministic owner abort BEFORE calling System One so "no"/"cancel"/"stop"/"abort"
       // always cancels cleanly even when System One is unavailable or times out. "No code has come" stops nothing.
-      if ((isAtBank ? /^(no|cancel|stop|abort)[\s.!]*$/i : /^(no|cancel|stop|abort)\b/i).test(cleanedTrimmed)) {
+      if ((isAtBank ? /^(no|cancel|stop|abort)[\s.!]*$/i : STOPS_RE).test(cleanedTrimmed)) {
         this.claimTransition(active.id, ['awaiting_security_code'], 'denied', STOPPED_AT_BANK);
         return { handled: true, windowId: active.id, action: 'aborted', evaluatedBy: 'deterministic', reason: 'Owner aborted purchase verification.' };
       }
@@ -853,20 +883,17 @@ export class PurchaseWindowManager {
       || CVV_MARKER_REPLY_RE.test(trimmed)
       || CVV_MARKER_REPLY_RE.test(cleanedApprovalReply)
     ) {
-      throw new Error('Refused security code or CVV marker in purchase approval reply.');
+      throw new CardDataInReply('Refused security code or CVV marker in purchase approval reply.');
     }
 
     // Pending owner approval step — only accept unambiguous plain approvals deterministically;
     // conditional, hedged, or extra-clause replies fall through to System One (or stay pending).
     const hasNegationOrHedge = /\?|\b(no|not|wait|hold|stop|cancel|abort|decline|don't|dont|actually|never\s*mind)\b/i.test(cleanedApprovalReply);
-    if (
-      !hasNegationOrHedge
-      && /^(?:yes|approve|approved|confirm|confirmed|go ahead)(?:[,\s]+(?:please|thanks|thank you|go ahead|place (?:the )?order|buy it|do it))?[.!]*$/i.test(cleanedApprovalReply)
-    ) {
+    if (!hasNegationOrHedge && CONFIRMS_RE.test(cleanedApprovalReply)) {
       this.approvePendingWindow(active.id, CONFIRMED);
       return { handled: true, windowId: active.id, action: 'approved', evaluatedBy: 'deterministic', reason: 'Owner approved purchase.' };
     }
-    if (/^(no|deny|denied|cancel|stop|abort|decline)\b/i.test(cleanedApprovalReply)) {
+    if (STOPS_RE.test(cleanedApprovalReply) || DECLINES_RE.test(cleanedApprovalReply)) {
       this.claimTransition(active.id, ['pending_approval'], 'denied', DECLINED);
       return { handled: true, windowId: active.id, action: 'denied', evaluatedBy: 'deterministic', reason: 'Owner declined purchase.' };
     }

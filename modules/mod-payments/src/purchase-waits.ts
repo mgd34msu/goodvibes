@@ -41,6 +41,11 @@ export interface PurchaseHost {
   /** The bank wants something of the user. They are told in the chat, on their devices and in the channel they are asked in. */
   readonly tellOfBank: (check: BankAsks) => void;
   /**
+   * Tell the user something about a purchase of this session in the chat service they are asked in. With `isAnswer` it is
+   * about what they wrote there; otherwise it is left out where the agent itself answers them.
+   */
+  readonly tellByChannel: (sessionId: string, text: string, isAnswer: boolean) => void;
+  /**
    * The service ended after these orders were sent and before the shop answered. Call it while the service starts, so
    * that the agent has it as the result of its call when it goes on. The user is told once the service has started.
    */
@@ -290,7 +295,7 @@ export class PurchaseWaits {
       windowId: win.id,
       text: asked.text,
       inReply: !isRepeated && waiting.calls.size > 0,
-      isOnlyOne: this.windows.listWaitingForReply().length <= 1,
+      isOnlyOne: this.windows.listWaitingForDecision().length <= 1,
     }).then((answer) => {
       if (waiting.asked !== asked || this.waiting.get(win.id) !== waiting || answer === undefined) return;
       waiting.asked = undefined;

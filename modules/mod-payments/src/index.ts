@@ -39,7 +39,7 @@ import {
   parseMinorUnits,
   stripInvisibleFormatChars,
 } from './money.ts';
-import { isOtherService, receiverOf, sayWhoGetsCard, type CardReceiver } from './payment-services.ts';
+import { isOtherService, receiverOf, sayPageRefused, sayWhoGetsCard, type CardReceiver } from './payment-services.ts';
 import { buysWithoutAnswer, PurchaseWaits, type PurchaseHost } from './purchase-waits.ts';
 
 export interface TokenizedPaymentProfile {
@@ -617,10 +617,15 @@ export function createPaymentsModule(
       windows = new PurchaseWindowManager(db, cardStore, options?.judgmentPort, redactor, {
         onTransition: (win) => {
           waits?.settle(win);
-          if (win.state !== 'awaiting_security_code') endBankCheck(win.id);
+          if (win.state === 'awaiting_security_code') return;
+          const wasAtBank = bankChecks.get(win.id) !== undefined;
+          endBankCheck(win.id);
+          // Not within the change that stopped it, which may still be writing.
+          if (wasAtBank && (win.state === 'denied' || win.state === 'cancelled')) queueMicrotask(() => { tellStoppedAtBank(win); });
         },
         onChanged: () => options?.purchaseHost?.changed(),
         onUnclearAnswer: (windowId) => waits?.leaveUnclear(windowId),
+        onAnsweredByChannel: ({ sessionId }, text) => options?.purchaseHost?.tellByChannel(sessionId, text, true),
       });
     }
     return windows;
@@ -635,6 +640,13 @@ export function createPaymentsModule(
   const busyAtBank = new Set<string>();
   const endBankCheck = (windowId: string): void => {
     if (bankChecks.end(windowId)) options?.browserEngine?.()?.noteBankCheck?.(windowId);
+  };
+  /** The user stopped the order while the bank checked it: the agent mustn't go on with it, and they are told what that means. */
+  const tellStoppedAtBank = (win: PurchaseWindowRecord): void => {
+    const host = options?.purchaseHost;
+    if (!host || host.isEnding()) return;
+    host.goOn(win.sessionId, `The user stopped the payment for ${nameOrder(win)} (${win.summary}) while the bank was checking it. Type and press nothing more on the bank's page, and don't send the order again. Tell the user that it is stopped, and that they must not confirm it with the bank any more.`);
+    host.tellByChannel(win.sessionId, `Stopped: the payment of ${nameOrder(win)}. Don't confirm it with your bank any more. Without that, the shop doesn't get the money.`, false);
   };
   const checkCard = (win: PurchaseWindowRecord): { readonly allowed: boolean; readonly reason: string } =>
     getStore().checkSpendCap(win.profileId, win.amountUsd, new Date(), {
@@ -1210,6 +1222,23 @@ export function createPaymentsModule(
         }
         return [];
       };
+      /**
+       * Why the purchase can't be made where the shop has led to: a page with fields for the card that may not get it. The
+       * user isn't asked about it then.
+       */
+      const whyNotThere = async (sessionId: string, shopDomain: string): Promise<string | undefined> => {
+        const engine = options?.browserEngine?.();
+        const [last] = [...engine?.list?.(sessionId) ?? []].sort((a, b) => b.updatedAt - a.updatedAt);
+        if (!engine?.originOfPage || !engine.observeCheckoutSnapshot || !last) return undefined;
+        const { pageId, url } = last;
+        const page = receiverAt(engine, pageId, sessionId, url, shopDomain);
+        if (!('refused' in page) || page.refused !== 'unknown') return undefined;
+        const isFromShop = engine.originOfPage(pageId, sessionId).sites.some((site) => registrableDomain(site) === registrableDomain(shopDomain));
+        if (!isFromShop) return undefined;
+        const takesCard = await engine.observeCheckoutSnapshot(pageId, sessionId).then(({ asks }) => asks?.includes('card'), () => false)
+          || await engine.framesWithCardFields?.(pageId, sessionId).then((frames) => frames.length > 0, () => false);
+        return takesCard ? sayPageRefused(page, shopDomain) : undefined;
+      };
       /** By purchase, the service that would have got the card when it was not the one the user was asked with. */
       const otherServices = new Map<string, string>();
 
@@ -1266,6 +1295,8 @@ export function createPaymentsModule(
 
         const open = agent && getWindows().findOpenOrder({ merchantDomain: normalizedMerchantDomain, totalMinor: p.totalMinor, currency, summary: p.summary });
         if (open) throw new Error(`Not bought. ${sayOpenOrder(open)}`);
+        const problem = agent && await whyNotThere(sessionId, normalizedMerchantDomain);
+        if (problem) throw new Error(`Not bought. ${problem}`);
         const replaced = p.replacesWindowId ? replaceableWindow(p.replacesWindowId, sessionId) : undefined;
         const host = agent ? options?.purchaseHost : undefined;
         const level = host?.levelOf(sessionId);

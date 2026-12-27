@@ -140,6 +140,9 @@ export function createPurchaseHost(deps: {
       // This is read in another chat or in none.
       deps.tellOfBank({ windowId, sessionId: readIn, text: say(`Confirm it in your banking app, or write what the bank asks for, such as the code it sent you, ${itsChat}.`) });
     },
+    tellByChannel: (sessionId, text, isAnswer) => {
+      if (!isStopped() && (isAnswer || !deps.channelReplies.isInChat(engine.userSessionOf(sessionId)))) tellOwner(sessionId, text);
+    },
     tellCutOffOrders: (orders) => {
       const askedInChats = asked();
       for (const sessionId of new Set(orders.map((order) => order.sessionId))) {

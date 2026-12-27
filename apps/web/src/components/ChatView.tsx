@@ -1,4 +1,4 @@
-import { Fragment, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
+import { Fragment, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type ReactNode } from 'react';
 import {
   ArrowUp,
   Camera,
@@ -144,7 +144,7 @@ import {
 import { MessageRow } from './MessageRow.tsx';
 import { MessagesOnTheWay } from './MessagesOnTheWay.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
-import { MissingTurnRow, OwnTurnRow } from './OwnTurnRow.tsx';
+import { FromHere, MissingTurnRow, OwnTurnRow } from './OwnTurnRow.tsx';
 import type { SettingsSection } from './SettingsModal.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import type { OpenedChat, SentAgain } from './ReadOut.tsx';
@@ -1541,19 +1541,18 @@ export function ChatView(props: {
             </div>
           ) : <div className="gv-lazy-fallback">Loading Chat…</div>
         ) : (() => {
-          const compactionBoundaryIdx = messages.findIndex(
-            (m) => m.role === 'system' && /compaction|compacted|summary/i.test(m.content),
-          );
-          const compactionHandoff = compactionBoundaryIdx >= 0 ? messages[compactionBoundaryIdx]?.content : undefined;
-          const compactionCard = (
+          /** Stands in the place of the summary, and at the beginning when the chat shows none. */
+          const compactionCard = (summary?: MessageRecord): ReactNode => (
             <CompactionRestoreCard
-              key="compaction-restore-inline"
               client={client}
               sessionId={activeSessionId}
               isConnected={connection === 'connected'}
               messageCount={messages.length}
               disabled={isTurnActive}
-              handoffText={compactionHandoff}
+              handoffText={summary?.content}
+              actions={summary && (
+                <FromHere message={summary} isBusy={branchActionBusy} onForkAt={handleForkAtStable} onRequestRewind={handleRequestRewindMsg} />
+              )}
               onRestored={() => {
                 if (activeSessionId && client) {
                   void client.loadSessionDetail(activeSessionId).catch(() => {});
@@ -1566,7 +1565,7 @@ export function ChatView(props: {
           if (isNewChat) {
             return (
               <>
-                {compactionCard}
+                {compactionCard()}
                 <div className="gv-empty-hero">
                   <div className="gv-greeting-row">
                     <span className="gv-hero-gem"><Spark size={26} /></span>
@@ -1621,7 +1620,7 @@ export function ChatView(props: {
               {olderCount === 0 && replyNotes.has(undefined) && (
                 <div className="gv-message-wrap"><ReplyNotes notes={replyNotes.get(undefined)} /></div>
               )}
-              {compactionBoundaryIdx < start && compactionCard}
+              {!messages.some((m) => m.isSummary) && compactionCard()}
               {topSpacerPx > 0 && (
                 <div
                   className="gv-virtual-spacer"
@@ -1642,10 +1641,23 @@ export function ChatView(props: {
                     </Fragment>
                   );
                 }
-                const compactionHere = idx === compactionBoundaryIdx ? compactionCard : undefined;
-                const trailingCard = missingText === undefined
-                  ? compactionHere
-                  : <>{compactionHere}<MissingTurnRow text={missingText} /></>;
+                const trailingCard = missingText === undefined ? undefined : <MissingTurnRow text={missingText} />;
+                if (m.isSummary) {
+                  return (
+                    <div key={m.id} className="gv-message-wrap" data-message-index={idx}>
+                      <article
+                        ref={(el) => handleRegisterMsgRef(m.id, el)}
+                        aria-posinset={idx + 1}
+                        aria-setsize={messages.length}
+                        className={`gv-message ${searchMatchSet.has(m.id) ? 'search-match' : ''}`}
+                      >
+                        {compactionCard(m)}
+                      </article>
+                      <ReplyNotes notes={notes} />
+                      {trailingCard}
+                    </div>
+                  );
+                }
                 if (m.ownTurn) {
                   return (
                     <OwnTurnRow
@@ -1702,7 +1714,7 @@ export function ChatView(props: {
                     turnInjection={turnInjection}
                     notes={notes}
                     client={client}
-                    trailingCompactionCard={trailingCard}
+                    trailingCard={trailingCard}
                     onRegisterRef={handleRegisterMsgRef}
                     onToggleThinking={handleToggleThinking}
                     onToggleTool={handleToggleTool}

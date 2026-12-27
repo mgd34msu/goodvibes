@@ -2,12 +2,9 @@ import { Suspense, useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, FileText } from 'lucide-react';
 import { whyNotDone } from '@goodvibes/client-runtime';
 import { noteText, type OfficeKind, type ParsedDocxDocument, type PptxSlide } from '@goodvibes/documents';
-import {
-  decodeBase64Bytes,
-  readDocument,
-  type DocumentArtifactKind,
-  type ParsedDocumentArtifact,
-} from '../lib/document-parsers.ts';
+import type { DocumentArtifactKind } from '../lib/document-kind.ts';
+import { readDocument, type ParsedDocumentArtifact } from '../lib/document-parsers.ts';
+import { decodeBase64Bytes } from '../lib/file-bytes.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { placeBefore, usePlaceState } from '../lib/page-place.ts';
 import type { ShownPdf, StoredFile } from '../lib/shown-pdf.ts';

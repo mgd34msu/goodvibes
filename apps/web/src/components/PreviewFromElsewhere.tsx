@@ -1,12 +1,13 @@
 /** The page of a dev server on another computer, from the address GoodVibes gives it there. */
 import { useEffect, useRef, useState } from 'react';
 import { isRefused, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { isPasskeyMissing } from '../lib/asking-in-turn.ts';
 import { isLoopbackHostName } from '../lib/desktop-bridge.ts';
 import { CloudflareAsksError, closedAt, letIn, nameOf, PreviewNotReachedError, type OpenedPreview } from '../lib/preview-from-elsewhere.ts';
 import type { FrameSays, PlacedPreview } from '../lib/preview-places.ts';
 import type { ResolvedPreviewUrl } from '../lib/preview-tunnel-client.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { isPasskeyMissing, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
+import { unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
 import type { WayIn } from '../lib/work-deeplink.ts';
 import { FramedPreview } from './PreviewPage.tsx';

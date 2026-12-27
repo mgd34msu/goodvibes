@@ -3,7 +3,7 @@ import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { largeFilePieces, sendLargeFile } from '@goodvibes/client-runtime/large-files';
 import type { AttachmentRecord } from '@goodvibes/contracts';
 import { showOnTheWay, type Sending } from './drafts.ts';
-import { blobAsBase64, safeBase64UrlToUint8Array } from './safe-browser.ts';
+import { blobAsBase64, safeBase64UrlToUint8Array } from './file-bytes.ts';
 
 export { dropLargeFile } from '@goodvibes/client-runtime/large-files';
 

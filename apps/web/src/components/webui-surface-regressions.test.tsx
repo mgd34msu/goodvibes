@@ -6,11 +6,8 @@ import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createInitialClientState, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { RefusedError, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
-import {
-  evaluateAppGlobalShortcut,
-  evaluateChatSearchKeydown,
-  isEditableKeyTarget,
-} from '../lib/keyboard-shortcut-guards.ts';
+import { evaluateChatSearchKeydown } from '../lib/chat-keys.ts';
+import { evaluateAppGlobalShortcut, isEditableKeyTarget } from '../lib/keyboard-shortcut-guards.ts';
 import { savePushDeviceId } from '../lib/push-client.ts';
 import { READ } from '../lib/readings.ts';
 import { StepUpCancelledError, type StepUpChallengePrompt, type StepUpRpcClient } from '../lib/step-up-rpc.ts';

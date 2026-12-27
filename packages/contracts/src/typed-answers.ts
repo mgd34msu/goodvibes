@@ -1,5 +1,4 @@
 /** What a typed answer to a question has to be, said to the person and checked in one place for the apps and the service. */
-import { z } from 'zod';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -20,17 +19,16 @@ export type TextFormat = keyof typeof TEXT_FORMATS;
 
 export const isTextFormat = (value: unknown): value is TextFormat => typeof value === 'string' && Object.hasOwn(TEXT_FORMATS, value);
 
-export const TypedAnswerSchema = z.object({
+export interface TypedAnswer {
   /** Any text without it. */
-  kind: z.enum(['number', 'integer', ...Object.keys(TEXT_FORMATS) as [TextFormat, ...TextFormat[]]]).optional(),
+  readonly kind?: 'number' | 'integer' | TextFormat | undefined;
   /** Of a number, or how many characters a text has. */
-  least: z.number().optional(),
-  most: z.number().optional(),
-  above: z.number().optional(),
-  below: z.number().optional(),
-  multipleOf: z.number().optional(),
-});
-export type TypedAnswer = z.infer<typeof TypedAnswerSchema>;
+  readonly least?: number | undefined;
+  readonly most?: number | undefined;
+  readonly above?: number | undefined;
+  readonly below?: number | undefined;
+  readonly multipleOf?: number | undefined;
+}
 
 function isEmail(val: string): boolean {
   if (val.length === 0 || val.length > 254 || /\s/.test(val)) return false;

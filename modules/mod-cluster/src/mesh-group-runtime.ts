@@ -180,6 +180,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
       state: {
         nodeId: this.nodeId,
         label: this.label,
+        hostName: this.label,
         version: this.version,
         identityPublicPem: nodeKeys.identityPublicPem,
         agreementPublicPem: nodeKeys.agreementPublicPem,
@@ -600,7 +601,8 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
       origin: this.nodeId,
       state: {
         nodeId: candidateNodeId,
-        label: input.candidateLabel,
+        label: this.nameOnLettingIn(candidateNodeId, input.candidateLabel),
+        hostName: input.candidateLabel,
         version: input.candidateVersion,
         identityPublicPem: input.candidatePublicKeys.identityPublicPem,
         agreementPublicPem: input.candidatePublicKeys.agreementPublicPem,

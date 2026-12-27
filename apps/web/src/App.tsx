@@ -5,7 +5,6 @@ import { failedModuleText } from '@goodvibes/contracts/failed-modules';
 import { NOTHING_SHOWN, PLUGIN_QUESTION_IS_OVER } from '@goodvibes/contracts/plugin-screen';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChromeOverlays.tsx';
-import { OpenImport } from './components/ImportButton.tsx';
 import type { ImportStart } from './components/ImportConversations.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
 import type { SettingsSection, UiDensity, UiTheme } from './components/SettingsModal.tsx';
@@ -15,7 +14,7 @@ import {
   useHasCursor, useLastError, usePendingApprovals, usePendingSecretPrompts, usePermissionState, useProjectList, useSessionList,
 } from './lib/client-store.ts';
 import {
-  consumePairingFragment, defaultSameOriginWsUrl, getAppBasePath, HOST_ENV, isDesktopShell, subscribeDesktopMenuEvents,
+  consumePairingFragment, defaultSameOriginWsUrl, HOST_ENV, isDesktopShell, subscribeDesktopMenuEvents,
   type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
@@ -24,6 +23,7 @@ import { hasOpenModal } from './lib/modal-stack-state.ts';
 import type { Renamed } from './lib/new-names.ts';
 import { messageField } from './lib/notice-place.ts';
 import { dropBegunLetter, noteShortcut } from './lib/one-press.ts';
+import { OpenImport } from './lib/open-import.ts';
 import { forgetPlace, pageBefore, placeBefore, usePlaceState } from './lib/page-place.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from './lib/permission-mode-guard.ts';
 import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui-state.ts';
@@ -33,6 +33,7 @@ import { errMsg } from './lib/rpc-helpers.ts';
 import { isInputMethodKey, isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
 import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
 import { keepShareSignIn, setSharePageState, sharePageState } from './lib/share-page.ts';
+import type { ShareRedeemSuccess } from './lib/share-redeem.ts';
 import { sayWhatIsShown } from './lib/shown-here.ts';
 import { isStepUpCancelledError } from './lib/step-up-rpc.ts';
 import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WayIn, type WorkSubTab } from './lib/work-deeplink.ts';
@@ -53,20 +54,6 @@ export interface ExtractedShareLocation {
   readonly token: string;
   readonly cleanedUrl: string;
 }
-
-export interface ShareRedeemSuccess {
-  readonly ok: true;
-  readonly shareId: string;
-  readonly role: string;
-  readonly sessionId: string;
-  readonly roomId?: string | undefined;
-  readonly expiresAt?: number | undefined;
-}
-
-export type ShareRedeemOutcome =
-  | ShareRedeemSuccess
-  | { readonly ok: false; readonly needsPasscode: true; readonly message: string }
-  | { readonly ok: false; readonly needsPasscode?: false | undefined; readonly message: string; readonly code?: string | undefined };
 
 export interface PreservedWorktreeSummary {
   readonly worktreePath: string;
@@ -123,82 +110,6 @@ export function extractShareTokenFromLocation(loc: {
   const qs = searchParams.toString();
   const cleanedUrl = `${loc.pathname || '/'}${qs ? `?${qs}` : ''}${nextHash || '#/chat'}`;
   return { token, cleanedUrl };
-}
-
-/**
- * Redeem a guest share link token against same-origin `POST /api/share/redeem` (JSON body only,
- * `credentials: 'include'` so the scoped `HttpOnly` `gv_session` guest cookie is persisted).
- */
-export async function redeemShareToken(
-  token: string,
-  opts?: {
-    readonly passcode?: string | undefined;
-    readonly apiBaseUrl?: string | undefined;
-    readonly fetchImpl?: ((input: string | URL | Request, init?: RequestInit) => Promise<Response>) | undefined;
-  },
-): Promise<ShareRedeemOutcome> {
-  const fetcher = opts?.fetchImpl ?? fetch;
-  const base = opts?.apiBaseUrl ? opts.apiBaseUrl.replace(/\/+$/, '') : getAppBasePath();
-  const url = `${base}/api/share/redeem`;
-  let resp: Response;
-  try {
-    resp = await fetcher(url, {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        token,
-        ...(opts?.passcode !== undefined ? { passcode: opts.passcode } : {}),
-        includeTicket: true,
-      }),
-    });
-  } catch (err) {
-    return {
-      ok: false,
-      message: `The link could not be opened: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-  let body: Record<string, unknown> = {};
-  try {
-    const parsed: unknown = await resp.json();
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      body = parsed as Record<string, unknown>;
-    }
-  } catch {
-    // Non-JSON response
-  }
-  if (resp.ok && body['ok'] === true && typeof body['sessionId'] === 'string' && body['sessionId'].trim()) {
-    return {
-      ok: true,
-      shareId: typeof body['shareId'] === 'string' ? body['shareId'] : '',
-      role: typeof body['role'] === 'string' ? body['role'] : 'view',
-      sessionId: body['sessionId'].trim(),
-      ...(typeof body['roomId'] === 'string' && body['roomId'].trim() ? { roomId: body['roomId'].trim() } : {}),
-      ...(typeof body['expiresAt'] === 'number' && Number.isFinite(body['expiresAt']) ? { expiresAt: body['expiresAt'] } : {}),
-    };
-  }
-  const code = typeof body['code'] === 'string' ? body['code'] : undefined;
-  const reason = typeof body['reason'] === 'string' ? body['reason'] : undefined;
-  if (
-    resp.status === 403
-    && (code === 'SHARE_PASSCODE_REQUIRED' || code === 'SHARE_INVALID_PASSCODE' || reason === 'passcode_required' || reason === 'invalid_passcode')
-  ) {
-    return {
-      ok: false,
-      needsPasscode: true,
-      message: code === 'SHARE_INVALID_PASSCODE' || reason === 'invalid_passcode'
-        ? 'That passcode is wrong. Try again.'
-        : 'This chat was shared with a passcode.',
-    };
-  }
-  const serverMessage = typeof body['message'] === 'string' && body['message'].trim()
-    ? body['message'].trim()
-    : `The link could not be opened (HTTP ${resp.status}).`;
-  return {
-    ok: false,
-    message: serverMessage,
-    ...(code ? { code } : {}),
-  };
 }
 
 const CHAT_DELETED = 'The chat was deleted.';
@@ -806,6 +717,7 @@ export function App() {
     setShareRedeemBusy(true);
     setShareRedeemError(null);
     try {
+      const { redeemShareToken } = await loadPart(() => import('./lib/share-redeem.ts'));
       const outcome = await redeemShareToken(token, { passcode });
       if (outcome.ok) {
         setSharePasscodePrompt(null);

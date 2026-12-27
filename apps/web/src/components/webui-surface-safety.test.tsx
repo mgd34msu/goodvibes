@@ -5,7 +5,6 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createInitialClientState, type ClientRuntimeState } from '@goodvibes/client-runtime';
 import type { ApprovalRecord, SessionRecord } from '@goodvibes/contracts';
 import {
-  APPROVAL_HOTKEY_GRACE_MS,
   evaluateApprovalHotkey,
   isApprovalCardVisibleInViewport,
   nextApprovalVisibilityState,
@@ -15,6 +14,7 @@ import {
   extractLocalBootstrapNonceFromHtml,
   resolveDaemonConnection,
 } from '../lib/desktop-bridge.ts';
+import { APPROVAL_HOTKEY_GRACE_MS } from '../lib/one-press.ts';
 import { ArtifactsPanel } from './ArtifactsPanel.tsx';
 import { ChatView } from './ChatView.tsx';
 import { ModelPicker } from './ModelPicker.tsx';

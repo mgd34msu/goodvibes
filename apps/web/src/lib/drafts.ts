@@ -16,12 +16,10 @@ import {
   TEXT_PREFIX,
   withFiles,
 } from './kept-drafts.ts';
+import { forgetText, keepFields, keepText } from './keep-written.ts';
 import {
   fieldsOf,
-  forgetText,
   hearWindows,
-  keepFields,
-  keepText,
   keptIn,
   keptText,
   ownCopy,

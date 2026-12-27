@@ -3,12 +3,12 @@ import { useState } from 'react';
 import { Link2 } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { GuestAccessRole, SessionRecord } from '@goodvibes/contracts';
+import { safeCopyText } from '../lib/copy-text.ts';
 import {
   addressForLinks, assessPairingOrigin, isThroughRelay, savePairingOrigin, type PairingOriginPosture,
 } from '../lib/pairing-origin.ts';
 import { useHoldPage, usePlaceState } from '../lib/page-place.ts';
 import { isRead, useListReading } from '../lib/readings.ts';
-import { safeCopyText } from '../lib/safe-browser.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';

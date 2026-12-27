@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { chatsOf, defineModule, firstChars, type GoodVibesModule } from '@goodvibes/contracts';
 import { whyNoAnswer } from '@goodvibes/contracts/no-answer';
 import { ipAddressOf, sshAddressProblem, sshUserProblem } from '@goodvibes/contracts/ssh-names';
-import type { SshHost, SshHostKey, SshRun, SshRunOutput } from '@goodvibes/contracts/ssh-runs';
+import { sshSignInText, type SshHost, type SshHostKey, type SshRun, type SshRunOutput } from '@goodvibes/contracts/ssh-runs';
 import {
   assertNotGoodVibesProductHome,
   isCloudMetadataHost,
@@ -686,7 +686,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
           const { refusal } = chats.ofTool(toolCtx?.sessionId);
           if (refusal !== undefined) return { output: refusal, isError: true };
           const hosts = active.listHosts();
-          return { output: hosts.map((h) => `- ${h.id}: ${h.username}@${h.host}:${h.port} (${h.label})`).join('\n') || '(no SSH hosts)', detail: `${hosts.length} hosts` };
+          return { output: hosts.map((h) => `- ${h.id}: ${sshSignInText(h)} (${h.label})`).join('\n') || '(no SSH hosts)', detail: `${hosts.length} hosts` };
         },
       });
     },

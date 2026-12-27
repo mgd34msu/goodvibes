@@ -11,6 +11,10 @@ export interface SshHost {
   readonly identityFile?: string | undefined;
 }
 
+/** Who signs in where. An IPv6 address has brackets, or the port would read as its last part. */
+export const sshSignInText = ({ username, host, port }: Pick<SshHost, 'username' | 'host' | 'port'>): string =>
+  `${username}@${host.includes(':') ? `[${host}]` : host}:${port}`;
+
 /** What is typed about a host. */
 export type SshHostDraft = Readonly<Record<'label' | 'host' | 'port' | 'username' | 'identityFile', string>>;
 

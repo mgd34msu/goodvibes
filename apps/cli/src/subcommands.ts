@@ -3,6 +3,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 import { isUnknownMethod, nameOfProgram, readWholeList, stateWords, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
+import type { WatchedCheck } from '@goodvibes/client-runtime/check-words';
 import type { TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import {
   aboutDeletingWorkflow,
@@ -79,7 +80,6 @@ import {
   type ListedSshHost,
   type ListedWorkflow,
   type OpenPage,
-  type ReadCheck,
   type TailscaleDevice,
   type WatchedChecks,
 } from './list-lines.ts';
@@ -1692,7 +1692,7 @@ export async function handleExtendedSubcommand(input: {
         return emitUsageError('Usage: goodvibes ci check <id>', output, out, errOut);
       }
       show(
-        await ensureModuleRpc<{ readonly target: WatchedChecks; readonly checks: readonly ReadCheck[] }>(
+        await ensureModuleRpc<{ readonly target: WatchedChecks; readonly checks: readonly WatchedCheck[] }>(
           client, 'mod-ci-watch', 'ci.watch.check', { id: subArgs[1] }, { autoEnable: false },
         ),
         checkLines,

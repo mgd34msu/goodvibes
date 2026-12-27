@@ -395,8 +395,8 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
     if (moving.isTold || moving.isUnderWay) note(moving.sessionId, text, tone);
   };
   const stays = ({ shown: { to, isTakenIn } }: Moving): string => (isTakenIn
-    ? `This chatdoes not move to ${to}. It was being taken in there just then, so look whether it is there as well.`
-    : `This chatdoes not move to ${to}.`);
+    ? `This chat does not move to ${to}. It was being taken in there just then, so look whether it is there as well.`
+    : `This chat does not move to ${to}.`);
 
   const follow = async (wanted: ChatMove, moving: Moving, call: RpcCall | undefined): Promise<MovedChat> => {
     const { to } = wanted;
@@ -407,7 +407,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
     call?.signal.addEventListener('abort', stop, { once: true });
     try {
       const moved = await run(wanted, moving, call);
-      end(moving, [`This chatmoved to ${to}.`, ...moved.warnings].join('\n'));
+      end(moving, [`This chat moved to ${to}.`, ...moved.warnings].join('\n'));
       return moved;
     } catch (err) {
       // The next start says that it is still here.
@@ -417,7 +417,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
         throw moving.stop.signal.reason;
       }
       const why = whyNotTaken(err);
-      end(moving, `This chatcould not move to ${to}: ${why}`, 'error');
+      end(moving, `This chat could not move to ${to}: ${why}`, 'error');
       throw new Error(why);
     } finally {
       shutdown.removeEventListener('abort', stop);
@@ -430,15 +430,15 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
     const { sessionId, to } = wanted;
     assertCanMove(sessionId);
     const before = moves.get(sessionId);
-    if (before?.isUnderWay) throw new Error(`This chatis on its way to ${before.shown.to} already.`);
+    if (before?.isUnderWay) throw new Error(`This chat is on its way to ${before.shown.to} already.`);
     const waits = isWorking(sessionId);
     const moving: Moving = {
       sessionId, stop: new AbortController(), shown: { to, isWaiting: waits }, shownAt: -Infinity, isUnderWay: false, isTold: waits, isThere: false,
     };
     moves.set(sessionId, moving);
-    before?.stop.abort(new StoppedError(`This chatmoves to ${to} now.`));
+    before?.stop.abort(new StoppedError(`This chat moves to ${to} now.`));
     keep();
-    if (waits && before?.shown.to !== to) note(sessionId, `This chatmoves to ${to} as soon as the work in it is finished.`);
+    if (waits && before?.shown.to !== to) note(sessionId, `This chat moves to ${to} as soon as the work in it is finished.`);
     return { waits, moved: follow(wanted, moving, waits ? undefined : call) };
   };
 

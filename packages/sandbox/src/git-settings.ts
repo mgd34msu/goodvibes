@@ -735,24 +735,22 @@ export class GitSettingsCopy {
       const name = basename(this.file);
       const read = (folder: HeldFolder): FileNow => readOpened(folder.open(name, TO_READ));
       // The Git of a person fails while the lock is there, so what takes long comes before that. Mostly nobody changes it meanwhile.
-      let then = read(opened);
-      let text = textFor(then.text);
-      if (text === undefined) return undefined;
-      if (text.equals(then.text)) return { before: then.stamp, now: then };
+      const then = read(opened);
+      const ahead = textFor(then.text);
+      if (ahead === undefined) return undefined;
+      if (ahead.equals(then.text)) return { before: then.stamp, now: then };
       const write = new SettingsWrite(opened, this.file, dirname(dirname(this.folder)));
       let replaced: Replaced | undefined;
       try {
-        write.prepare(text, then.text);
+        write.prepare(ahead, then.text);
         this.whileLocked(this.file, (folder) => {
           const real = read(folder);
-          if (real.stamp !== then.stamp) {
-            then = real;
-            text = textFor(real.text);
-            if (text === undefined) return;
-            write.prepare(text, real.text);
-          }
+          const isAsThen = real.stamp === then.stamp;
+          const text = isAsThen ? ahead : textFor(real.text);
+          if (text === undefined) return;
+          if (!isAsThen) write.prepare(text, real.text);
           write.put(folder);
-          replaced = { before: then.stamp, now: { text, stamp: stampIn(folder, name) } };
+          replaced = { before: real.stamp, now: { text, stamp: stampIn(folder, name) } };
         });
       } finally {
         write.end();

@@ -79,7 +79,7 @@ async function syncSoon(file: string, note: string | null): Promise<void> {
   const next = [note];
   onTheWay.set(file, next);
   while (next.length > 0) {
-    const notes = next.splice(0).filter((one) => one !== null);
+    const notes = next.splice(0).filter((one): one is string => one !== null);
     for (const path of [...notes, file]) {
       try {
         await syncFile(path);
@@ -98,8 +98,8 @@ export class SettingsWrite {
   private readonly note: string;
   /** The new file, until it takes the place of the old one. */
   private waiting: { readonly beside: HeldFolder; readonly name: string } | undefined;
-  private text = Buffer.alloc(0);
-  private before = Buffer.alloc(0);
+  private text: Buffer = Buffer.alloc(0);
+  private before: Buffer = Buffer.alloc(0);
   private hasTexts = false;
   private isHalf = false;
 
@@ -237,7 +237,8 @@ function readIn(folder: HeldFolder, name: string): { readonly text: Buffer; read
 /** Whether a lock is one that GoodVibes has left. It is empty for a moment, and so is Git's: that one goes again by itself. */
 function isLeftLock(folder: HeldFolder, lock: string): boolean {
   const held = readIn(folder, lock);
-  if (held?.text.length !== 0) return held?.text.equals(NOT_EMPTY) === true;
+  if (held === undefined) return false;
+  if (held.text.length > 0) return held.text.equals(NOT_EMPTY);
   if (held.changedAt >= performance.timeOrigin) throw new Error(`${lock} is there: another program may be changing the settings`);
   return true;
 }

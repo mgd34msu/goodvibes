@@ -151,7 +151,7 @@ const SQL = {
         CASE WHEN json_type(entry, '$.lineage') = 'object' THEN json_extract(entry, '$.lineage') END AS lineage
       FROM ${TABLE} WHERE ${['TRUE', ...conditions].join(' AND ')}
       ORDER BY at DESC, id DESC LIMIT $limit
-    ) SELECT selected.id, selected.battery, selected.site,
+    ) SELECT selected.id, selected.at, selected.battery, selected.site,
       selected.context_kind, selected.battery_kind, selected.site_kind, selected.lineage_kind,
       json_extract(selected.lineage, '$.logicalRequestId') AS logical_id,
       json_type(selected.lineage, '$.logicalRequestId') AS logical_kind,
@@ -176,7 +176,7 @@ const OUTCOME_FILTER =
       AND json_tree.key = 'outcome' AND json_tree.type = 'text' AND json_tree.atom = $outcome)`;
 
 /** The condition each query filter puts on a row; the filter's value is bound under the filter's own name. */
-const FILTERS: Readonly<Record<Exclude<keyof DecisionQuery, 'limit'>, string>> = {
+const FILTERS: Readonly<Record<Exclude<keyof DecisionQuery, 'limit' | 'after'>, string>> = {
   battery: equals('battery'),
   site: equals('site'),
   excludeSite: '(site IS NULL OR site <> $excludeSite)',
@@ -192,12 +192,19 @@ function filterFor(query: DecisionQuery): { where: string[]; params: Params } {
     const value = query[name];
     return value === undefined ? [] : [{ name, value }];
   });
-  return { where: active.map(({ name }) => FILTERS[name]), params: Object.fromEntries(active.map(({ name, value }) => [name, value])) };
+  const { after } = query;
+  return {
+    where: [...active.map(({ name }) => FILTERS[name]), ...(after ? [FOLLOWS] : [])],
+    params: { ...Object.fromEntries(active.map(({ name, value }) => [name, value])), ...(after ? { afterAt: after.at, afterId: after.id } : {}) },
+  };
 }
 
+/** Written so that the time index is used. */
+const FOLLOWS = 'at <= $afterAt AND (at < $afterAt OR id < $afterId)';
+
 const DEFAULT_QUERY_LIMIT = 1000;
-// The monitor uses one sentinel row beyond its configured 100k maximum.
-const MAX_QUERY_LIMIT = 100_001;
+/** A longer part of the record is read page by page (`after`). */
+const MAX_QUERY_LIMIT = 100_000;
 
 function validateQueryLimit(raw: number | undefined, context: string): number {
   const limit = raw ?? DEFAULT_QUERY_LIMIT;

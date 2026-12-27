@@ -10,6 +10,7 @@ import type { DecisionLog } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { platformDecisionRegistry } from '@goodvibes/policy';
 import { redactLogText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
+import { Pace } from '@goodvibes/sandbox';
 import {
   clampTokenCount,
   MAX_RECORDED_COST_USD,
@@ -21,7 +22,9 @@ import {
 import {
   computeJudgmentAccuracy,
   computeJudgmentDrift,
+  forEachLogged,
   JudgmentVolumeMonitor,
+  LoggedDecisions,
   validateVolumeBudgets,
   type DriftWindowOptions,
   type JudgmentAccuracySummary,
@@ -147,8 +150,9 @@ export class ObserveService {
     budgets: [],
     intervalMs: 60_000,
     windowMs: 3_600_000,
-    limit: 10_000,
   };
+  /** The two tables of a screen ask at the same time, and are worked out from the same decisions. */
+  private readonly decisionsBeingRead = new Map<number, Promise<LoggedDecisions>>();
 
   constructor(
     private readonly db: Database,
@@ -242,9 +246,9 @@ export class ObserveService {
 
   private loadVolumeSettings(): JudgmentVolumeMonitorSettings | undefined {
     const row = this.db.query<
-      { enabled: number; budgets_json: string; interval_ms: number; window_ms: number; row_limit: number },
+      { enabled: number; budgets_json: string; interval_ms: number; window_ms: number },
       []
-    >('SELECT * FROM mod_observe_volume_budgets WHERE id = 1').get();
+    >('SELECT enabled, budgets_json, interval_ms, window_ms FROM mod_observe_volume_budgets WHERE id = 1').get();
     if (!row) return undefined;
     const budgets: JudgmentVolumeBudget[] = [];
     let corrupted = false;
@@ -266,13 +270,11 @@ export class ObserveService {
     }
     const intervalMs = clampObserveInt(row.interval_ms, 60_000, 1_000, 86_400_000);
     const windowMs = clampObserveInt(row.window_ms, 3_600_000, 1_000, 30 * 86_400_000);
-    const limit = clampObserveInt(row.row_limit, 10_000, 1, 100_000);
     return {
       enabled: row.enabled === 1 && !(corrupted && budgets.length === 0),
       budgets,
       intervalMs,
       windowMs,
-      limit,
     };
   }
 
@@ -619,16 +621,24 @@ export class ObserveService {
 
   // ---- Judgment Accuracy, Drift & Volume Monitors ----
 
-  private queryDecisionEntries(windowHours = 168, limit = 5_000) {
-    const effectiveLimit = clampObserveInt(limit, 5_000, 1, 20_000);
-    const log = this.getDecisionLog?.();
-    if (!log) return { entries: [], truncated: false, entryLimit: effectiveLimit };
+  private readDecisions(windowHours: number): Promise<LoggedDecisions> {
     const hours = clampObserveInt(windowHours, 168, 1, 8760);
-    const since = new Date(Date.now() - hours * 3_600_000).toISOString();
-    const fetched = log.query({ since, limit: effectiveLimit + 1 });
-    const truncated = fetched.length > effectiveLimit;
-    const entries = truncated ? fetched.slice(0, effectiveLimit) : fetched;
-    return { entries, truncated, entryLimit: effectiveLimit };
+    let reading = this.decisionsBeingRead.get(hours);
+    if (!reading) {
+      reading = this.readDecisionsOf(hours).finally(() => this.decisionsBeingRead.delete(hours));
+      this.decisionsBeingRead.set(hours, reading);
+    }
+    return reading;
+  }
+
+  private async readDecisionsOf(hours: number): Promise<LoggedDecisions> {
+    const decisions = new LoggedDecisions();
+    const log = this.getDecisionLog?.();
+    if (log) {
+      const since = new Date(Date.now() - hours * 3_600_000).toISOString();
+      await forEachLogged((page) => log.query(page), { since }, new Pace(), (entry) => decisions.add(entry));
+    }
+    return decisions;
   }
 
   private getRegistryFloors(): Map<string, number> {
@@ -639,18 +649,11 @@ export class ObserveService {
     return map;
   }
 
-  judgmentAccuracy(windowHours = 168): JudgmentAccuracySummary {
-    const { entries, truncated, entryLimit } = this.queryDecisionEntries(windowHours);
-    const summary = computeJudgmentAccuracy(entries, this.getRegistryFloors());
-    return {
-      ...summary,
-      truncated,
-      entryLimit,
-    };
+  async judgmentAccuracy(windowHours = 168): Promise<JudgmentAccuracySummary> {
+    return computeJudgmentAccuracy(await this.readDecisions(windowHours), this.getRegistryFloors());
   }
 
-  judgmentDrift(windowHours = 168, options?: DriftWindowOptions): JudgmentDriftSummary {
-    const { entries, truncated, entryLimit } = this.queryDecisionEntries(windowHours);
+  async judgmentDrift(windowHours = 168, options?: DriftWindowOptions): Promise<JudgmentDriftSummary> {
     const mergedFloors = this.getRegistryFloors();
     const callerFloors = options?.statistical?.accuracyFloors;
     if (callerFloors instanceof Map) {
@@ -669,12 +672,7 @@ export class ObserveService {
         accuracyFloors: mergedFloors,
       },
     };
-    const drift = computeJudgmentDrift(entries, mergedOptions);
-    return {
-      ...drift,
-      truncated,
-      entryLimit,
-    };
+    return computeJudgmentDrift(await this.readDecisions(windowHours), mergedOptions);
   }
 
   configureVolumeMonitor(patch: JudgmentVolumeMonitorSettingsPatch): JudgmentVolumeMonitorSettings {
@@ -689,27 +687,25 @@ export class ObserveService {
       budgets: patch.budgets ?? this.volumeSettings.budgets,
       intervalMs: clampObserveInt(patch.intervalMs, this.volumeSettings.intervalMs, 1_000, 86_400_000),
       windowMs: clampObserveInt(patch.windowMs, this.volumeSettings.windowMs, 1_000, 30 * 86_400_000),
-      limit: clampObserveInt(patch.limit, this.volumeSettings.limit, 1, 100_000),
     };
     this.db.query(`
       INSERT OR REPLACE INTO mod_observe_volume_budgets
-      (id, enabled, budgets_json, interval_ms, window_ms, row_limit)
-      VALUES (1, ?, ?, ?, ?, ?)
+      (id, enabled, budgets_json, interval_ms, window_ms)
+      VALUES (1, ?, ?, ?, ?)
     `).run(
       this.volumeSettings.enabled ? 1 : 0,
       JSON.stringify(this.volumeSettings.budgets),
       this.volumeSettings.intervalMs,
       this.volumeSettings.windowMs,
-      this.volumeSettings.limit,
     );
     this.syncVolumeMonitor();
     return this.volumeSettings;
   }
 
-  checkJudgmentVolume(): {
+  async checkJudgmentVolume(): Promise<{
     readonly alert: JudgmentVolumeAlert;
     readonly settings: JudgmentVolumeMonitorSettings;
-  } {
+  }> {
     if (this.disposed) {
       return {
         alert: { kind: 'unavailable', reason: 'ObserveServiceDisposed' },
@@ -723,8 +719,8 @@ export class ObserveService {
         settings: this.volumeSettings,
       };
     }
-    const alert = this.volumeMonitor.check();
-    return { alert, settings: this.volumeSettings };
+    const settings = this.volumeSettings;
+    return { alert: await this.volumeMonitor.check(), settings };
   }
 
   dispose(): void {
@@ -925,10 +921,9 @@ export function createObserveModule(
         description: 'Set from how many decisions on you are told, and how often this is looked at',
         inputSchema: z.object({
           enabled: z.boolean().optional(),
-          budgets: z.array(volumeBudgetSchema).max(100).optional(),
+          budgets: z.array(volumeBudgetSchema).optional(),
           intervalMs: z.number().int().min(1_000).max(86_400_000).optional(),
           windowMs: z.number().int().min(1_000).max(30 * 86_400_000).optional(),
-          limit: z.number().int().min(1).max(100_000).optional(),
         }),
         handler: async (p) => ({ settings: requireActiveSvc().configureVolumeMonitor(p) }),
       });

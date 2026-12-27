@@ -4,6 +4,7 @@ import { firstChars, isAtServerOf, unrefTimer, type DriverId, type McpNotKept, t
 import {
   canShowMcpPrompt,
   mcpPromptAnswer,
+  mcpPromptRequest,
   orAborted,
   type DriverMcpServerSpec,
   type McpPrompt,
@@ -856,21 +857,25 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       requestedSchema: req.requestedSchema,
       codex: false,
     };
-    // A prompt that approving cannot answer is cancelled: the server may keep a decline.
+    // A prompt that a card cannot answer is cancelled: the server may keep a decline.
     if (!canShowMcpPrompt(prompt)) return { action: 'cancel', wasHandedBackToAgent: true };
+    const callId = `elicit_${req.serverName}_${String(req.requestId)}_${Date.now().toString(36)}`;
+    const askedBy = `${programAsking(driverId)} · ${req.serverName}`;
+    const { summary, questions } = mcpPromptRequest(prompt, callId, askedBy);
     const asked = await engine.askOwner({
       sessionId: call.sessionId,
       turnId: sess.activeTurnId ?? `elicit_${String(req.requestId)}`,
-      callId: `elicit_${req.serverName}_${String(req.requestId)}_${Date.now().toString(36)}`,
+      callId,
       toolName: mcpElicitationGateToolName(req.serverName),
-      riskClass: 'admin',
-      summary: req.message.replace(/\s+/g, ' ').trim() || `${req.serverName} asks for approval`,
-      askedBy: `${programAsking(driverId)} · ${req.serverName}`,
+      riskClass: questions ? 'read' : 'admin',
+      summary,
+      askedBy,
       scopes: ['once'],
+      questions,
       signal: call.signal,
     });
     if (call.signal?.aborted) return { action: 'cancel' };
-    return mcpPromptAnswer(prompt, asked.allowed ? 'once' : 'no');
+    return mcpPromptAnswer(prompt, asked.allowed ? 'once' : 'no', asked.answers);
   };
 
   const createServerElicitationHandler = (serverId: string) =>

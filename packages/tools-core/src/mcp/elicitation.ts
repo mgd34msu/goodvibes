@@ -1,5 +1,4 @@
-import { isIPv6 } from 'node:net';
-import type { PermissionMode } from '@goodvibes/contracts';
+import { isMultipleOf, isTextFormat, matchesFormat, type PermissionMode } from '@goodvibes/contracts';
 import { redactLocalText, roundLongNumbers } from '@goodvibes/redaction';
 import {
   containsOneUseSecretRef,
@@ -37,6 +36,7 @@ const ALLOWED_FIELD_KEYS = new Set([
   'enumNames',
   'const',
   'oneOf',
+  'anyOf',
   'format',
   'minLength',
   'maxLength',
@@ -52,16 +52,12 @@ const ALLOWED_FIELD_KEYS = new Set([
   'default',
 ]);
 const ALLOWED_FIELD_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'array']);
-const ALLOWED_FORMATS = new Set(['email', 'uri', 'uuid', 'date-time', 'date', 'ipv4', 'ipv6']);
-const ALLOWED_ONEOF_ENTRY_KEYS = new Set(['const', 'title', 'description']);
+/** The two ways to list choices with a title of their own: for one choice, and for several inside of `items`. */
+const CHOICE_LISTS = ['oneOf', 'anyOf'] as const;
+const ALLOWED_CHOICE_KEYS = new Set(['const', 'title', 'description']);
 const STRING_ONLY_KEYS = ['minLength', 'maxLength', 'format'] as const;
 const NUMERIC_ONLY_KEYS = ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf'] as const;
 const ARRAY_ONLY_KEYS = ['minItems', 'maxItems', 'uniqueItems', 'items'] as const;
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
-const DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
-const IPV4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 
 /**
  * Canonical policy-gate tool name for MCP elicitation prompts, kept strictly outside
@@ -72,60 +68,8 @@ export function mcpElicitationGateToolName(serverName: string): string {
   return `mcp-elicitation:${serverName}`;
 }
 
-function isValidEmailFormat(val: string): boolean {
-  if (val.length === 0 || val.length > 254) return false;
-  if (/\s/.test(val)) return false;
-  const atIdx = val.indexOf('@');
-  if (atIdx <= 0 || atIdx !== val.lastIndexOf('@')) return false;
-  const local = val.slice(0, atIdx);
-  const domain = val.slice(atIdx + 1);
-  if (local.length > 64 || domain.length < 3) return false;
-  const dotIdx = domain.indexOf('.');
-  if (dotIdx <= 0 || dotIdx === domain.length - 1 || domain.endsWith('.')) return false;
-  return true;
-}
-
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-
-function isRealCalendarDate(yearStr: string, monthStr: string, dayStr: string): boolean {
-  const year = Number.parseInt(yearStr, 10);
-  const month = Number.parseInt(monthStr, 10);
-  const day = Number.parseInt(dayStr, 10);
-  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
-  const dt = new Date(Date.UTC(year, month - 1, day));
-  return dt.getUTCFullYear() === year && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day;
-}
-
-function matchesFormat(val: string, format: string): boolean {
-  switch (format) {
-    case 'email':
-      return isValidEmailFormat(val);
-    case 'uuid':
-      return UUID_RE.test(val);
-    case 'date': {
-      const m = DATE_RE.exec(val);
-      return Boolean(m && isRealCalendarDate(m[1]!, m[2]!, m[3]!));
-    }
-    case 'date-time': {
-      const m = DATETIME_RE.exec(val);
-      return Boolean(m && isRealCalendarDate(m[1]!, m[2]!, m[3]!) && !Number.isNaN(Date.parse(val)));
-    }
-    case 'uri':
-      try {
-        new URL(val);
-        return true;
-      } catch {
-        return false;
-      }
-    case 'ipv4':
-      return IPV4_RE.test(val);
-    case 'ipv6':
-      return isIPv6(val);
-    default:
-      return false;
-  }
 }
 
 function validateFieldSchemaDefinition(key: string, schema: unknown, depth = 0): string | undefined {
@@ -139,29 +83,31 @@ function validateFieldSchemaDefinition(key: string, schema: unknown, depth = 0):
     }
   }
   const hasType = Object.hasOwn(schema, 'type');
-  const hasConstraintOnly = Object.hasOwn(schema, 'const') || Object.hasOwn(schema, 'enum') || Object.hasOwn(schema, 'oneOf');
+  const hasConstraintOnly = ['const', 'enum', ...CHOICE_LISTS].some((sk) => Object.hasOwn(schema, sk));
   const fieldType = typeof schema['type'] === 'string' ? schema['type'] : '';
   if (hasType) {
     if (!ALLOWED_FIELD_TYPES.has(fieldType)) {
       return `Field "${key}" has unsupported schema type "${fieldType}".`;
     }
   } else if (!hasConstraintOnly) {
-    return `Field "${key}" must specify a supported type or enum/const/oneOf constraint.`;
+    return `Field "${key}" must specify a supported type or enum/const/oneOf/anyOf constraint.`;
   }
   if (Object.hasOwn(schema, 'enum') && (!Array.isArray(schema['enum']) || schema['enum'].length === 0)) {
     return `Field "${key}" has malformed enum schema.`;
   }
-  if (Object.hasOwn(schema, 'oneOf')) {
-    if (!Array.isArray(schema['oneOf']) || schema['oneOf'].length === 0) {
-      return `Field "${key}" has malformed oneOf schema.`;
+  for (const list of CHOICE_LISTS) {
+    if (!Object.hasOwn(schema, list)) continue;
+    const entries = schema[list];
+    if (!Array.isArray(entries) || entries.length === 0) {
+      return `Field "${key}" has malformed ${list} schema.`;
     }
-    for (const entry of schema['oneOf']) {
+    for (const entry of entries) {
       if (!isPlainObject(entry) || !Object.hasOwn(entry, 'const')) {
-        return `Field "${key}" oneOf must consist exclusively of const entries.`;
+        return `Field "${key}" ${list} must consist exclusively of const entries.`;
       }
       for (const ek of Object.keys(entry)) {
-        if (!ALLOWED_ONEOF_ENTRY_KEYS.has(ek)) {
-          return `Field "${key}" oneOf entry uses disallowed keyword "${ek}".`;
+        if (!ALLOWED_CHOICE_KEYS.has(ek)) {
+          return `Field "${key}" ${list} entry uses disallowed keyword "${ek}".`;
         }
       }
     }
@@ -201,7 +147,7 @@ function validateFieldSchemaDefinition(key: string, schema: unknown, depth = 0):
     return `Field "${key}" uniqueItems must be a boolean.`;
   }
   if (Object.hasOwn(schema, 'format')) {
-    if (typeof schema['format'] !== 'string' || !ALLOWED_FORMATS.has(schema['format'])) {
+    if (!isTextFormat(schema['format'])) {
       return `Field "${key}" uses unsupported format "${String(schema['format'])}".`;
     }
   }
@@ -289,44 +235,6 @@ export function parseElicitationParams(
   };
 }
 
-function countDecimalPlaces(n: number): number {
-  const s = n.toString().toLowerCase();
-  const [mantissa, expPart] = s.split('e');
-  const dotIdx = mantissa!.indexOf('.');
-  const fracLen = dotIdx >= 0 ? mantissa!.length - dotIdx - 1 : 0;
-  const exp = expPart ? Number.parseInt(expPart, 10) : 0;
-  return Math.max(0, fracLen - exp);
-}
-
-function isMultipleOf(value: number, divisor: number): boolean {
-  if (!Number.isFinite(value) || !Number.isFinite(divisor) || divisor <= 0) return false;
-  if (value === 0) return true;
-  if (Number.isSafeInteger(value) && Number.isSafeInteger(divisor)) {
-    return value % divisor === 0;
-  }
-  const decimals = Math.max(countDecimalPlaces(value), countDecimalPlaces(divisor));
-  if (decimals <= 12) {
-    const scale = 10 ** decimals;
-    const scaledVal = value * scale;
-    const scaledDiv = divisor * scale;
-    if (
-      Math.abs(scaledVal) <= Number.MAX_SAFE_INTEGER
-      && Math.abs(scaledDiv) <= Number.MAX_SAFE_INTEGER
-      && Math.abs(scaledVal - Math.round(scaledVal)) <= 1e-6
-      && Math.abs(scaledDiv - Math.round(scaledDiv)) <= 1e-6
-    ) {
-      const intDiv = Math.round(scaledDiv);
-      return intDiv > 0 && Math.round(scaledVal) % intDiv === 0;
-    }
-  }
-  const ratio = value / divisor;
-  if (!Number.isFinite(ratio)) return false;
-  const nearest = Math.round(ratio);
-  if (nearest === 0) return false;
-  const remainder = Math.abs(value - nearest * divisor);
-  return remainder <= Number.EPSILON * 64 * Math.abs(value);
-}
-
 function validateFieldValue(key: string, given: unknown, schema: Record<string, unknown>): string | undefined {
   const val = roundLongNumbers(given);
   const defErr = validateFieldSchemaDefinition(key, schema);
@@ -349,6 +257,9 @@ function validateFieldValue(key: string, given: unknown, schema: Record<string, 
       return `Field "${key}" must match exactly one oneOf const option (matched ${matchCount}).`;
     }
   }
+  if (Array.isArray(schema['anyOf']) && !schema['anyOf'].some((entry) => (entry as Record<string, unknown>)['const'] === val)) {
+    return `Field "${key}" matches none of the anyOf const options.`;
+  }
 
   const fieldType = typeof schema['type'] === 'string' ? schema['type'] : '';
   if (!fieldType) {
@@ -365,9 +276,8 @@ function validateFieldValue(key: string, given: unknown, schema: Record<string, 
     if (typeof schema['maxLength'] === 'number' && cpLen > schema['maxLength']) {
       return `Field "${key}" longer than maxLength ${schema['maxLength']}.`;
     }
-    if (typeof schema['format'] === 'string') {
-      if (!ALLOWED_FORMATS.has(schema['format'])) return `Field "${key}" uses unsupported format "${schema['format']}".`;
-      if (!matchesFormat(val, schema['format'])) return `Field "${key}" does not match format "${schema['format']}".`;
+    if (isTextFormat(schema['format']) && !matchesFormat(val, schema['format'])) {
+      return `Field "${key}" does not match format "${schema['format']}".`;
     }
     return undefined;
   }

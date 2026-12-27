@@ -65,6 +65,7 @@ export * from './workflow-deleting.ts';
 export * from './worktrees.ts';
 export * from './core-records.ts';
 export * from './tool-output.ts';
+export * from './typed-answers.ts';
 export * from './paged-list.ts';
 export * from './panel-table.ts';
 export * from './plugin-screen.ts';

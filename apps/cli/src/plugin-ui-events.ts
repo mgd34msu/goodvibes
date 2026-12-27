@@ -1,6 +1,7 @@
 import {
+  answerLimitText,
   answerProblem,
-  choiceLimitText,
+  beforeQuestions,
   PLUGIN_SHOWS,
   type ApprovalAnswer,
   type ApprovalQuestion,
@@ -99,17 +100,23 @@ export const HIDDEN_QUESTION_HINT = 'Press Enter on an empty line to type the an
 /** The answers given so far to a card's questions, which are asked one after the other. */
 export type QuestionProgress = Map<string, ApprovalAnswer[]>;
 
-/** One question with its numbered options. */
-export function formatQuestionLines(question: ApprovalQuestion, index: number, total: number): string[] {
-  const position = total > 1 ? `Question ${index + 1} of ${total}: ` : '';
+/** One question of a card with its numbered options, and before the first one what the program says to all of them. */
+export function formatQuestionLines(card: Pick<ApprovalRecord, 'summary' | 'questions'>, index: number): string[] {
+  const { questions = [] } = card;
+  const question = questions[index];
+  if (!question) return [];
+  const before = index === 0 ? beforeQuestions(card) : undefined;
+  const position = questions.length > 1 ? `Question ${index + 1} of ${questions.length}: ` : '';
   return [
-    `${position}${sanitizeDisplayText(question.question)}`,
+    ...(before ? [sanitizeDisplayText(before)] : []),
+    `${position}${question.header ? `${sanitizeDisplayText(question.header)} - ` : ''}${sanitizeDisplayText(question.question)}`,
     ...question.options.map((option, i) => {
       const about = option.description && option.description !== option.label ? ` - ${sanitizeDisplayText(option.description)}` : '';
       return `  ${i + 1}. ${sanitizeDisplayText(option.label)}${about}`;
     }),
     ...(question.multiSelect ? ['Several numbers, separated by commas, choose several.'] : []),
-    ...(choiceLimitText(question) ? [choiceLimitText(question)!] : []),
+    ...(answerLimitText(question) ? [answerLimitText(question)!] : []),
+    ...(question.required === false ? ['An empty line leaves it out.'] : []),
   ];
 }
 

@@ -110,12 +110,13 @@ function sessionRules(toolName: string, proposed: readonly PermissionUpdate[] = 
 
 const answerKey = (prompt: McpPrompt): string => JSON.stringify([prompt.serverName, prompt.message]);
 
-/** What Claude Code takes as a server's answer: a form's values are texts and yes or no. */
+/** What Claude Code takes as a server's answer: a form's values are texts, numbers, yes or no, and lists of texts. */
 function elicitationResult({ action, content }: McpPromptReply): Awaited<ReturnType<OnElicitation>> {
   if (action !== 'accept' || !content) return { action };
-  const values: Record<string, string | boolean> = {};
+  const values: Record<string, string | number | boolean | string[]> = {};
   for (const [name, value] of Object.entries(content)) {
-    if (typeof value === 'string' || typeof value === 'boolean') values[name] = value;
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') values[name] = value;
+    else if (Array.isArray(value)) values[name] = value.filter((one) => typeof one === 'string');
   }
   return { action, content: values };
 }
@@ -260,7 +261,7 @@ export function claudeRequestHandlers(context: ClaudeRequestContext): ClaudeRequ
     if (!outcome.approved) return elicitationResult(mcpPromptAnswer(prompt, 'no'));
     const isForSession = offersSession && outcome.scope === 'session';
     if (isForSession) sessionAnswers.add(answerKey(prompt));
-    return elicitationResult(mcpPromptAnswer(prompt, isForSession ? 'session' : 'once'));
+    return elicitationResult(mcpPromptAnswer(prompt, isForSession ? 'session' : 'once', outcome.answers));
   };
 
   const onUserDialog: OnUserDialog = async ({ dialogKind, payload }, { signal: withdrawn, requestId }) => {

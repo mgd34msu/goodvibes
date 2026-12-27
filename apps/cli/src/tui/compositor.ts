@@ -1406,7 +1406,7 @@ export function buildScreenFrame(
     const questionIndex = state.questionIndex ?? 0;
     const question = a.questions?.[questionIndex];
     const questionWrapped = question
-      ? wrapApprovalText(formatQuestionLines(question, questionIndex, a.questions!.length).join('\n'), availW)
+      ? wrapApprovalText(formatQuestionLines(a, questionIndex).join('\n'), availW)
       : undefined;
     const shownSummary = (questionWrapped ?? summaryWrapped).slice(0, questionWrapped ? remainingAfterNetwork : summaryBudget);
     const shownDetail = detailWrapped.slice(0, detailBudget);

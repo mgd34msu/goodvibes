@@ -197,7 +197,7 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
   // A question card lists its first question; the next ones follow as each is answered.
   const question = approval.questions?.[0];
   const summaryWrapped = wrapApprovalTextLines(
-    question ? formatQuestionLines(question, 0, approval.questions!.length).join('\n') : approval.summary,
+    question ? formatQuestionLines(approval, 0).join('\n') : approval.summary,
     innerW,
     question ? 40 : 8,
   );

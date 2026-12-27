@@ -82,10 +82,11 @@ class DatesScreen extends PagesScreen<Page> {
   private gifts: { readonly of: string; readonly gifts: readonly OccasionGift[] } | undefined;
   private draft: OccasionDraft = NEW_OCCASION;
   private draftOf: string | undefined;
+  /** What was typed for a new date, while another one is being changed. The same goes for `newPlan`. */
+  private newDate: OccasionDraft = NEW_OCCASION;
   private gift: GiftDraft = newGift();
   private plan: PlanDraft = NEW_PLAN;
   private planOf: string | undefined;
-  /** What was typed for a new plan, while another one is being changed. */
   private newPlan: PlanDraft = NEW_PLAN;
 
   constructor(tui: TuiSessionState, private readonly actions: Actions) {
@@ -221,7 +222,7 @@ class DatesScreen extends PagesScreen<Page> {
           label: 'New date',
           run: () => {
             // What was typed for a new date is kept until it is saved
-            if (this.draftOf !== undefined) this.draft = NEW_OCCASION;
+            if (this.draftOf !== undefined) this.draft = this.newDate;
             this.draftOf = undefined;
             this.open({ at: 'date-form' });
           },
@@ -269,6 +270,7 @@ class DatesScreen extends PagesScreen<Page> {
           id: 'change',
           label: 'Change it',
           run: () => {
+            if (this.draftOf === undefined) this.newDate = this.draft;
             this.draft = occasionDraft(date);
             this.draftOf = date.id;
             this.open({ at: 'date-form', date });

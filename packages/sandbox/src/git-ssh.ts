@@ -48,6 +48,9 @@ export function sshOfPerson(folder: string): PersonalSsh {
   return { kind, plain, quiet };
 }
 
+/** For a Git of the person's own that is to ask them nothing. */
+export const quietSsh = (folder: string): Readonly<Record<string, string>> => ({ GIT_SSH_COMMAND: sshOfPerson(folder).quiet });
+
 /** For a call with these arguments. */
 export const sshArgv = (command: string, args: readonly string[]): readonly string[] => ['sh', '-c', `${command} "$@"`, 'ssh', ...args];
 
@@ -85,7 +88,16 @@ export function whatHelpsSsh(said: string, target: SshTarget): string | undefine
   return undefined;
 }
 
-export const OWN_SSH = 'The settings of this repository say themselves what SSH is to be started with ("core.sshCommand"). A command of an agent can have written that, so GoodVibes only takes it from your own settings, and signs in nowhere from here. If it is right, put it there too, with the same value: git config --global core.sshCommand <value>';
+/** The same, for a Git that has gone to a remote of the project in this folder. */
+export function whatHelpsSshFrom(folder: string, said: string): string | undefined {
+  const found = repositoriesFor([folder]);
+  if (typeof found !== 'object') return undefined;
+  const remotes = found.known.filter(({ protocol }) => protocol === 'ssh');
+  const remote = remotes.find((one) => said.includes(partsOf(one).host)) ?? remotes[0];
+  return remote && whatHelpsSsh(said, remote);
+}
+
+export const OWN_SSH ='The settings of this repository say themselves what SSH is to be started with ("core.sshCommand"). A command of an agent can have written that, so GoodVibes only takes it from your own settings, and signs in nowhere from here. If it is right, put it there too, with the same value: git config --global core.sshCommand <value>';
 
 /** Where a remote leads over SSH, by the settings of the person for SSH. */
 export interface SshPlace {

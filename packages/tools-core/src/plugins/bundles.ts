@@ -46,7 +46,7 @@ export {
  * runtime bundle capability guard, and governed marketplace index parser.
  */
 
-export { BundlePinRefusal, fetchAndVerifyBundle, SHA256_HEX_RE } from './bundle-download.ts';
+export { BundlePinRefusal, fetchAndVerifyBundle, isAddressForSsh, SHA256_HEX_RE } from './bundle-download.ts';
 export { fetchCatalog, readCatalogFile } from './catalog-source.ts';
 
 export const RESERVED_GRANT_FILENAME = '.bundle-grant.json';

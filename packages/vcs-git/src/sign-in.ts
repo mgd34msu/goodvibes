@@ -39,7 +39,7 @@ export function explainSsh(stderr: string, reasons: readonly string[]): string {
   return lines.filter((line) => !/^(?:Please make sure you have the correct access rights|and the repository exists\.)$/.test(line)).join('\n').trim();
 }
 
-const NOT_SIGNED_IN =/^fatal: (?:Authentication failed|could not read (?:Username|Password)) /m;
+const NOT_SIGNED_IN = /^fatal: (?:Authentication failed|could not read (?:Username|Password)) /m;
 
 /** What to say in place of Git's own words when the sign-in has failed. Otherwise those are given back. `signIn` is undefined where there was to be none. */
 export function explainSignIn(folder: string, stderr: string, signIn: GitFilterPlan['signIn'], ways: readonly WayToServer[]): string {

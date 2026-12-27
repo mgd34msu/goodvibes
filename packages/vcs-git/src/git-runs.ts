@@ -400,7 +400,7 @@ async function runGitOnce(
   const signInTo = options.allowHttps ? options.signInTo?.filter((address) => !isOverSsh(address)) : undefined;
   const signIn = signInTo && signInFor(safeCwd, repository.layout, signInTo);
   const safetyFlags = [...(!signInTo ? strictFlags : signIn ? withOwnSignIns(strictFlags) : withoutOwnSignIns(strictFlags, safeCwd)), ...overSsh];
-  const env ={ ...plainEnv, ...valuesFor(safetyFlags) };
+  const env = { ...plainEnv, ...valuesFor(safetyFlags) };
   const isInWork = isInWorkFolder(safeCwd);
   if (repository.layout.gitDir !== undefined && !isInWork) clearLeftovers(repository.layout.gitDir, repository.layout.commonDir);
   const keeper = keeperOf(safeCwd, options, needs, repository);

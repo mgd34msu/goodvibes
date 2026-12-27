@@ -11,6 +11,7 @@ import {
   isSignInOver,
   KEEPS_CONVERSATIONS,
   keyHoldLine,
+  mcpLeftOutToolsLine,
   mcpServerNeedLabel,
   mcpServerNextLine,
   mcpServerSignInLine,
@@ -225,6 +226,7 @@ export function buildMcpWorkspaceModal(input: {
     ? `Press Enter to sign in${isForKey ? ', or Ctrl+E to give it a key' : ''}.`
     : isForKey ? `Press Enter to give it ${focused?.needsKey === 'refused' ? 'another' : 'a'} key.` : 'Press Ctrl+X to sign out.';
   const nextLine = focused && mcpServerNextLine(focused);
+  const leftOutLine = mcpLeftOutToolsLine(focused?.leftOutTools);
   const lastError = isFocusedStarting ? undefined : focused?.lastError;
   const frame = beginModal(input.cols, input.rows, {
     title: 'MCP Servers',
@@ -312,6 +314,7 @@ export function buildMcpWorkspaceModal(input: {
             { text: `Used in: ${focused.otherProject ? sanitizeModalInput(focused.otherProject) : mcpProjectText(focused)}`, style: { fg: tokens.textMuted } },
             { text: `${mcpTargetLabel(focused.transport)}: ${redactLocalText(focused.target)}`, style: { fg: tokens.textMuted } },
             { text: `Tools: ${focused.toolCount}`, style: { fg: tokens.textMuted } },
+            ...(leftOutLine ? [{ text: sanitizeModalInput(leftOutLine), style: { fg: tokens.textMuted } }] : []),
             ...(focused.key && !isForKey ? [{ text: `Key: saved, sent in ${sanitizeModalInput(focused.key.header ?? 'Authorization')}`, style: { fg: tokens.textMuted } }] : []),
             ...(focused.variables ? [{ text: `Variables: ${focused.variables.map(({ name }) => sanitizeModalInput(name)).join(', ')}`, style: { fg: tokens.textMuted } }] : []),
             ...(focused.changedTools
@@ -348,6 +351,7 @@ export function buildMcpWorkspaceModal(input: {
     for (const notice of notices) say(noticeLine(notice, tokens));
     if (focused && signInLine) say({ text: sanitizeModalInput(`${focused.id}: ${signInLine}`), style: { fg: signInFg } });
     if (focused && nextLine) say({ text: `${focused.id}: ${nextLine}`, style: { fg: tokens.brand } });
+    if (focused && leftOutLine) say({ text: sanitizeModalInput(`${focused.id}: ${leftOutLine}`), style: { fg: tokens.textMuted } });
     if (focused && lastError) say({ text: sanitizeModalInput(`✕ ${focused.id}: ${redactLocalText(lastError)}`), style: { fg: tokens.error } });
     const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);

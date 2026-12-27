@@ -488,6 +488,7 @@ export function createBunWebsocketHandler(
           outbox.goByReads();
         },
         loadsFilesLater: ws.data.loadsFilesLater,
+        keepsTexts: ws.data.wantsTextsOnce,
         ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
         ...(principal.sessionId ? { sessionId: principal.sessionId } : {}),
         getPrincipalScope: () => toPrincipalIdempotencyScope(ws.data.principal),
@@ -697,6 +698,14 @@ export function createBunWebsocketHandler(
           );
         },
       });
+      const { handlers, stream } = ws.data;
+      if (handlers && textsOnce && stream) {
+        const forgetStream = auth.eventStreams.add(principal, stream, (detail) => {
+          handlers.onLoads(detail.session.id, detail.cursor);
+          textsOnce.loads(detail);
+        });
+        ws.data.handlers = { ...handlers, onClose: () => { forgetStream(); handlers.onClose(); } };
+      }
     },
     message(ws, message) {
       const closeNow = (code: number, reason: string): void => {

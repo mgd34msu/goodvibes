@@ -218,12 +218,23 @@ export const ATTACHMENT_PATH = 'attachment:';
 
 const attachedName = (path: string): string => path.slice(ATTACHMENT_PATH.length).replace(/^[^/]*\/(?=.)/, '');
 
-/** A picture or another file a tool gave, for the conversation. */
-export interface ToolFile {
+/** What a tool brought, once it is kept with the conversation. */
+export interface KeptFile {
+  /** Where commands and outside programs find it. */
+  readonly path: string;
+  /** Of one that is too large to stand in a message; see `AttachmentRecord`. */
+  readonly storedAs?: string | undefined;
+}
+
+/** A picture or another file a tool gave, for the conversation: with its content, or with what a large one is stored as. */
+export type ToolFile = {
   readonly name: string;
   readonly mimeType: string;
-  readonly dataBase64: string;
-}
+  readonly path?: string | undefined;
+} & (
+  | { readonly dataBase64: string }
+  | { readonly dataBase64?: undefined; readonly storedAs: string; readonly sizeBytes: number }
+);
 
 /** What a call does, in the words the user is asked with, and to what. */
 export interface FoundTarget {
@@ -237,6 +248,10 @@ export interface ToolExecutionContext {
   readonly workspaceRoot: string;
   /** Set for a tool that a script calls: the script gets the text, its caller the pictures and files. */
   readonly passFiles?: ((given: Pick<ToolRunOutput, 'images' | 'files'>) => void) | undefined;
+  /** Keeps what a tool brought with the conversation. Without it, a file too large for a message is lost. */
+  readonly keepFile?: ((name: string, bytes: Buffer) => Promise<KeptFile>) | undefined;
+  /** An outside program made the call. What a tool brings then doesn't stand in the chat. */
+  readonly isForProgram?: boolean | undefined;
   /** Gets the answer of an MCP tool as its server gave it, for the page of that tool. */
   readonly passMcpResult?: ((result: unknown) => void) | undefined;
   /** Shows at the call, in one line, how far the tool is, and since when, where the time matters; empty text takes it away. */

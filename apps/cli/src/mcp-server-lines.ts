@@ -2,6 +2,7 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   isMcpServerConnected,
+  mcpLeftOutToolsLine,
   mcpServerAfterCallsLine,
   mcpServerNextLine,
   mcpServerSignInLine,
@@ -24,10 +25,12 @@ export function mcpServerListText(servers: readonly ListedMcpServer[]): string {
   if (servers.length === 0) return 'No MCP server is added yet.\n';
   const lines = servers.flatMap((s) => {
     const next = mcpServerNextLine(s);
+    const leftOut = mcpLeftOutToolsLine(s.leftOutTools);
     return [
       `  ${sanitizeDisplayText(s.id)} (${s.transport === 'stdio' ? 'program' : 'address'}) [${mcpServerStateLabel(s)}] · ${toolCountText(s.toolCount)} · ${sanitizeDisplayText(s.project ?? 'all projects')}`,
       ...(s.lastError && !s.isStarting ? [`    error: ${sanitizeDisplayText(s.lastError)}`] : []),
       ...(next ? [`    ${next}`] : []),
+      ...(leftOut ? [`    ${sanitizeDisplayText(leftOut)}`] : []),
     ];
   });
   return `MCP servers (${servers.length}):\n${lines.join('\n')}\n`;
@@ -87,7 +90,12 @@ function startOutcome(id: string, server: ListedMcpServer | undefined): { readon
   const { needsKey, needsSignIn, afterCalls, lastError } = server;
   if (isMcpServerConnected(server)) {
     const text = mcpServerAfterCallsLine(afterCalls);
-    return { text: text ? `MCP server "${name}": ${text}` : `Connected MCP server "${name}" (${toolCountText(server.toolCount)}).`, isWell: true };
+    if (text) return { text: `MCP server "${name}": ${text}`, isWell: true };
+    const leftOut = mcpLeftOutToolsLine(server.leftOutTools);
+    return {
+      text: [`Connected MCP server "${name}" (${toolCountText(server.toolCount)}).`, ...(leftOut ? [`  ${sanitizeDisplayText(leftOut)}`] : [])].join('\n'),
+      isWell: true,
+    };
   }
   if (needsKey || needsSignIn) return { text: [`MCP server "${name}": ${mcpServerSignInLine(server)}`, ...accessHints(name, server)].join('\n'), isWell: true };
   return {

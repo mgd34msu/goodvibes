@@ -5,6 +5,7 @@ import {
   isMcpServerConnected,
   isMcpServerLeaving,
   isSigningIn,
+  mcpLeftOutToolsLine,
   mcpNotKeptLine,
   mcpServerAfterCallsLine,
   mcpServerNeedLabel,
@@ -159,7 +160,7 @@ export function McpServers({ client, call, isConnected, projects, activeCwd, onN
   });
   const useTools = (id: string): Promise<boolean> => change(async () => {
     const { afterCalls } = await call('mcp.repin', { id }) as { readonly afterCalls?: boolean };
-    return afterCalls ? `"${id}": ${mcpServerAfterCallsLine('change')}` : `All tools of "${id}" are used now.`;
+    return afterCalls ? `"${id}": ${mcpServerAfterCallsLine('change')}` : `The new and changed tools of "${id}" are used now.`;
   });
   const reconnect = async (id: string): Promise<void> => {
     setReconnectingId(id);
@@ -231,6 +232,7 @@ export function McpServers({ client, call, isConnected, projects, activeCwd, onN
               </div>
             );
           }
+          const leftOutLine = mcpLeftOutToolsLine(server.leftOutTools);
           const isUp = isMcpServerConnected(server);
           const isStarting = server.isStarting === true && !isUp;
           const isWaiting = mcpServerNeedLabel(server) !== undefined || isStarting || (!isUp && server.nextRetryAt !== undefined);
@@ -251,6 +253,7 @@ export function McpServers({ client, call, isConnected, projects, activeCwd, onN
                     <div style={{ ...SMALL, color: 'var(--gv-danger, #f87171)', overflowWrap: 'anywhere' }}>{lastError}</div>
                   )}
                   {nextLine && <div className="gv-muted" role="status" style={SMALL}>{nextLine}</div>}
+                  {leftOutLine && <div className="gv-muted" style={{ ...SMALL, overflowWrap: 'anywhere' }}>{leftOutLine}</div>}
                   {changedTools && (
                     <div className="gv-muted" style={SMALL}>
                       {changedTools.length > 0 ? `New or changed tools, not used yet: ${changedTools.join(', ')}` : 'Its tools changed.'}

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  firstChars,
   unrefTimer,
   type EventEnvelope,
   type SessionEvent,
@@ -38,6 +39,8 @@ const DURABLE_CHARS_PER_PAUSE_MS = 2_000;
 
 const MAX_TRACKED_DELTA_STREAMS = 1000;
 const MAX_CLIENT_LIVE_RANGES = 256;
+/** A slow line carries that in a third of a second. */
+const PART_CHARS = 32 * 1024;
 
 function makeSinkStreamKey(
   sessionId: string,
@@ -448,6 +451,13 @@ function pieceIn({ event }: EventEnvelope): Piece | undefined {
 /** What one client was given of the replies that are being written, piece by piece. */
 export class ClientLiveDeltaTracker {
   private readonly ranges = new Map<string, DeliveredRange>();
+  /** The sessions it has loaded, each with the last event that its answer knew of. */
+  private readonly loaded = new Map<string, number>();
+
+  /** The client gets the session as it is after the event `cursor`, with all pieces up to there. */
+  loads(sessionId: string, cursor: number): void {
+    this.loaded.set(sessionId, cursor);
+  }
 
   /**
    * What goes to the client for this event. Of a piece it has already, it only hears that it is stored now. Of one it has
@@ -461,9 +471,26 @@ export class ClientLiveDeltaTracker {
     const [sessionId, turnId, messageId, kind, offset] = piece;
     const has = this.ranges.get(makeClientRangeKey(sessionId, turnId, messageId, kind));
     if (envelope.seq === 0) return has && offset > has.end ? undefined : envelope;
-    if (this.coversRange(...piece)) return ackOf(envelope);
+    if (envelope.seq <= (this.loaded.get(sessionId) ?? 0) || this.coversRange(...piece)) return ackOf(envelope);
     if (!takesRest || !has || offset < has.start || offset >= has.end) return envelope;
     return { ...envelope, event: { ...event, offset: has.end, delta: event.delta.slice(has.end - offset) } };
+  }
+
+  /**
+   * The same for a client that keeps the texts (`texts=once`). It gets a long piece in parts: each but the last as if the
+   * piece were not stored yet, and as long as `isLast` is false the event is to be given once more. So nothing long is on
+   * its way that is not wanted any more when the client loads the session.
+   */
+  partInPlaceOf(envelope: EventEnvelope): { readonly sent: EventEnvelope | undefined; readonly isLast: boolean } {
+    const sent = this.inPlaceOf(envelope, true);
+    if (!sent || sent.seq === 0) return { sent, isLast: true };
+    const { event } = sent;
+    if (
+      (event.type !== 'turn.delta' && event.type !== 'turn.thinking_delta')
+      || event.offset === undefined
+      || event.delta.length <= PART_CHARS
+    ) return { sent, isLast: true };
+    return { sent: { ...sent, seq: 0, event: { ...event, delta: firstChars(event.delta, PART_CHARS) } }, isLast: false };
   }
 
   /** After the event went to the client. */
@@ -548,5 +575,6 @@ export class ClientLiveDeltaTracker {
 
   clear(): void {
     this.ranges.clear();
+    this.loaded.clear();
   }
 }

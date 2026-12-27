@@ -645,7 +645,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     expect(calls.some((c) => c.method === 'PATCH' && c.url.includes('/calendars/team%40group.calendar.google.com/events/ev_team_1'))).toBe(true);
     expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/calendars/team%40group.calendar.google.com/events/ev_team_1'))).toBe(true);
 
-    // MS Graph sends Prefer: outlook.timezone="UTC", converts non-UTC IANA properly (10:00 EDT -> 14:00Z), and rejects NEEDS-ACTION
+    // MS Graph is asked for UTC and for notes as text, converts non-UTC IANA properly (10:00 EDT -> 14:00Z), and rejects NEEDS-ACTION
     store.accounts.registerAccount({
       id: 'ms-tz',
       label: 'MS TZ',
@@ -655,7 +655,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     });
     await store.syncMicrosoftGraphCalendar('ms-tz', 'work', 10);
     const graphCall = calls.find((c) => c.url.includes('graph.microsoft.com/v1.0/me/calendars/work/events'));
-    expect(graphCall?.headers?.['prefer']).toBe('outlook.timezone="UTC"');
+    expect(graphCall?.headers?.['prefer']).toBe('outlook.timezone="UTC", outlook.body-content-type="text"');
     const msEv = store.get(msgraphEventId('work', 'ms_tz_1', 'ms-tz'));
     expect(msEv?.startIso).toBe('2026-06-15T14:00:00.000Z');
     expect(msEv?.endIso).toBe('2026-06-15T15:00:00.000Z');
@@ -812,7 +812,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
       expect(master?.attendees?.find((a) => a.email === 'jane@example.test')?.status).toBe('ACCEPTED');
 
       // exportIcs across the 4-day range MUST emit only ONE RRULE (raw master) + the RECURRENCE-ID override!
-      const exported = store1.exportIcs('2026-06-01T00:00:00Z', '2026-06-05T00:00:00Z', 'work');
+      const { ics: exported } = await store1.exportIcs('2026-06-01T00:00:00Z', '2026-06-05T00:00:00Z', 'work');
       const rruleCount = (exported.match(/^RRULE:/gm) ?? []).length;
       const veventCount = (exported.match(/^BEGIN:VEVENT$/gm) ?? []).length;
       expect(rruleCount).toBe(1);
@@ -942,7 +942,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     }
   });
 
-  test('registerAccount rejects unsafe caldavUrl and CalendarStore.upsert validates exdates, rdates, recurrenceId, and attendee emails', () => {
+  test('registerAccount rejects unsafe caldavUrl and CalendarStore.upsert validates exdates, rdates, recurrenceId, and attendee emails', async () => {
     const db = new Database(':memory:');
     try {
       const secrets = memorySecrets();
@@ -1050,7 +1050,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
       expect(good.exdates).toEqual(['2026-09-08T08:00:00.000Z']);
       expect(good.rdates).toEqual(['2026-09-10T08:00:00.000Z']);
       expect(good.recurrenceId).toBe('2026-09-01T08:00:00.000Z');
-      const ics = store.exportIcs('2026-09-01T00:00:00Z', '2026-09-30T00:00:00Z', 'valid-cal');
+      const { ics } = await store.exportIcs('2026-09-01T00:00:00Z', '2026-09-30T00:00:00Z', 'valid-cal');
       expect(ics).toContain('EXDATE:20260908T080000Z');
       expect(ics).toContain('RDATE:20260910T080000Z');
       expect(ics).toContain('RECURRENCE-ID:20260901T080000Z');
@@ -1327,7 +1327,7 @@ END:VCALENDAR</c:calendar-data>
     expect(parsedWeeks[0]?.endIso).toBe('2026-08-15T00:00:00.000Z');
   });
 
-  test('(Finding 7): RDATE-only recurring events (without RRULE) expand in expandRruleOccurrences(), range(), and exportIcs() with EXDATE & RECURRENCE-ID overrides', () => {
+  test('(Finding 7): RDATE-only recurring events (without RRULE) expand in expandRruleOccurrences(), range(), and exportIcs() with EXDATE & RECURRENCE-ID overrides', async () => {
     const db = new Database(':memory:');
     try {
       const store = new CalendarStore(db);
@@ -1367,7 +1367,7 @@ END:VCALENDAR</c:calendar-data>
       expect(marRange[0]?.title).toBe('Board Check-in (Rescheduled)');
 
       // 3. store.exportIcs() over March includes RDATE-only master AND its RECURRENCE-ID override
-      const ics = store.exportIcs('2026-03-01T00:00:00Z', '2026-03-31T23:59:59Z', 'work');
+      const { ics } = await store.exportIcs('2026-03-01T00:00:00Z', '2026-03-31T23:59:59Z', 'work');
       expect(ics).toContain('UID:rdate-only-1');
       expect(ics).toContain('RDATE:20260315T100000Z,20260322T100000Z,20260420T100000Z');
       expect(ics).toContain('RECURRENCE-ID:20260315T100000Z');
@@ -2527,6 +2527,46 @@ END:VCALENDAR</c:calendar-data>
       expect(caughtMsg).toContain('https://feeds.example.test/[REDACTED]?[REDACTED]');
       expect(caughtMsg).not.toContain(pathSecret);
       expect(caughtMsg).not.toContain(querySecret);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('a feed that has moved is read at its new address from then on, but the old one stays when no calendar is there or it may not be read', async () => {
+    const db = new Database(':memory:');
+    const secrets = new Map<string, string>();
+    const secretStore = {
+      get: (k: string) => secrets.get(k),
+      set: (k: string, v: string) => { secrets.set(k, v); },
+      delete: (k: string) => secrets.delete(k),
+    };
+    const [old, next] = ['https://old.example.test/first-key/a.ics', 'https://new.example.test/second-key/a.ics'];
+    const web = new Map<string, () => Response>();
+    const sendsTo = (location: string, status = 301) => (): Response => new Response(null, { status, headers: { location } });
+    try {
+      const store = new CalendarStore(db, {
+        secretStore,
+        fetchImpl: (async (url: string) => web.get(url)?.() ?? new Response('', { status: 404 })) as unknown as typeof fetch,
+      });
+      const { id } = store.accounts.addSubscription({ label: 'Team', url: old });
+      const address = (): string | undefined => secrets.get(`calendar.subscription.${id}`);
+      const why = (): Promise<string> => store.syncSubscription(id).then(() => 'read', (err: Error) => err.message);
+
+      web.set(old, sendsTo('http://192.168.1.4/second-key/a.ics'));
+      expect(await why()).toContain('sends to another address');
+      expect(await why()).not.toContain('key');
+      web.set(old, sendsTo(next));
+      web.set(next, () => new Response('<html>Sign in</html>'));
+      expect(await why()).toContain('is not a calendar');
+      expect(address()).toBe(old);
+
+      const calendar = ['BEGIN:VCALENDAR', 'BEGIN:VEVENT', 'UID:a', 'SUMMARY:Standup', 'DTSTART:20270105T090000Z', 'DTEND:20270105T093000Z', 'END:VEVENT', 'END:VCALENDAR'].join('\r\n');
+      web.set(next, () => new Response(calendar));
+      web.set(old, sendsTo(next, 302));
+      expect([await why(), address()]).toEqual(['read', old]);
+      web.set(old, sendsTo(next));
+      expect([await why(), address()]).toEqual(['read', next]);
+      expect(store.accounts.listSubscriptions()[0]?.maskedUrl).toBe('https://new.example.test/[REDACTED]');
     } finally {
       db.close();
     }

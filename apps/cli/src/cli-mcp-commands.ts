@@ -678,7 +678,7 @@ export async function handleMcpRepinCommand(input: {
         out(`MCP server "${sanitizeDisplayText(trimmed)}": ${mcpServerAfterCallsLine('change')}\n`);
       } else {
         const pinnedCount = typeof rpcRes['pinnedCount'] === 'number' ? ` (${toolCountText(rpcRes['pinnedCount'])})` : '';
-        out(`All tools of "${sanitizeDisplayText(trimmed)}" are used now${pinnedCount}.\n`);
+        out(`The new and changed tools of "${sanitizeDisplayText(trimmed)}" are used now${pinnedCount}.\n`);
       }
       return 0;
     } catch (err) {

@@ -2,12 +2,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { Pencil, Trash2 } from 'lucide-react';
 import {
-  answeringAddress, answerInvitation, answerOf, deleteEvent, EVENT_ANSWERS, eventDaysInMonth, eventRepeats, eventWhen, exportIcs, invitedLines,
-  loadCalendarEvents, notReadText, repeatProblem, type CalendarEvent, type CalendarStretch, type EventAnswer, type EventDraft, type GoodVibesClient,
+  answeringAddress, answerInvitation, answerOf, CALENDAR_FILE, deleteEvent, EVENT_ANSWERS, eventDaysInMonth, eventRepeats, eventWhen, invitedLines,
+  loadCalendarEvents, notInFileText, notReadText, repeatProblem,
+  type CalendarEvent, type CalendarStretch, type EventAnswer, type EventDraft, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
+import { calendarFiles, saveCalendarFile, useCalendarFile } from '../lib/calendar-file.ts';
 import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
-import { saveFile } from '../lib/save-file.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
@@ -133,14 +134,8 @@ export function CalendarEvents({ client, isConnected, changes, news, accounts, o
       if (!wasThere) onNotify(`"${ev.title}" was already gone`, 'info');
     });
   };
-  const exportAll = (): void => {
-    void run(exportIcs, (ics) => saveFile(
-      'goodvibes-calendar.ics',
-      new Blob([ics], { type: 'text/calendar' }),
-      onNotify,
-      'Exported all events of the calendar',
-    ));
-  };
+  const file = useCalendarFile(client);
+  useEffect(() => () => calendarFiles.seen(client), [client]);
 
   const changeForm = changing && (
     <EventForm
@@ -167,9 +162,16 @@ export function CalendarEvents({ client, isConnected, changes, news, accounts, o
           <button type="button" className="gv-btn" aria-label="Month after" onClick={() => setMonthOffset((o) => o + 1)}>→</button>
           <button type="button" className={`gv-btn ${view === 'month' ? 'gv-btn-accent' : ''}`} onClick={() => setView('month')}>Month</button>
           <button type="button" className={`gv-btn ${view === 'agenda' ? 'gv-btn-accent' : ''}`} onClick={() => setView('agenda')}>Agenda</button>
-          <button type="button" className="gv-btn" onClick={exportAll}>Export as .ics File</button>
+          <button type="button" className="gv-btn" disabled={file?.isReading} onClick={() => { if (client) void saveCalendarFile(client, onNotify); }}>Export as .ics File</button>
         </div>
       </div>
+      {file?.isReading && (
+        <div className="gv-row-wrap" role="status" style={{ fontSize: 12 }}>
+          <span>{CALENDAR_FILE.isRead}</span>
+          <button type="button" className="gv-btn" aria-label={CALENDAR_FILE.stop} onClick={file.stop}>Stop</button>
+        </div>
+      )}
+      {file && file.notRead.length > 0 && <div role="alert" style={WARNING}>{notInFileText(file.notRead)}</div>}
       {view === 'month' && <MonthGrid first={first} events={events} />}
       {events.some(isInvitation) && (
         <input

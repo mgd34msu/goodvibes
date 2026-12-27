@@ -381,7 +381,7 @@ export function handleMcpModalKey(
         const read = await readMcpServers(tui);
         if (tui.closed || tui.hostGen !== hostGen) return;
         showMcpServers(wm, read);
-        wm.statusNotice = res?.afterCalls ? undefined : doneNotice(`All tools of "${cur.id}" are used now`);
+        wm.statusNotice = res?.afterCalls ? undefined : doneNotice(`The new and changed tools of "${cur.id}" are used now`);
       })
       .catch((err: unknown) => {
         wm.statusNotice = failure(err, `The tools of "${cur.id}" could not be read`);

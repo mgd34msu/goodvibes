@@ -44,6 +44,7 @@ import {
   isPathAtOrInside,
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
+import { EventStreams } from './event-streams.ts';
 import type { PreviewTunnelSession, PreviewTunnelTarget } from './preview-tunnel.ts';
 import {
   assertPrincipalCanAccessSession,
@@ -476,6 +477,8 @@ export interface WsData {
   loadsFilesLater?: boolean | undefined;
   /** The client keeps what comes piece by piece and doesn't want it once more (`texts=once`). */
   wantsTextsOnce?: boolean | undefined;
+  /** How the client calls this connection when it loads a session. */
+  stream?: string | undefined;
   allowedOrigin?: string | undefined;
   boundPort?: number | undefined;
   outbox?: WebSocketOutbox | undefined;
@@ -485,6 +488,7 @@ export interface WsData {
   handlers?: {
     readonly onMessage: (raw: string) => Promise<void>;
     readonly onRoom: () => void;
+    readonly onLoads: (sessionId: string, cursor: number) => void;
     readonly onClose: () => void;
   } | undefined;
 }
@@ -1336,6 +1340,7 @@ export interface DaemonAuthDeps {
 }
 
 export interface DaemonAuthManager {
+  readonly eventStreams: EventStreams;
   readonly activeSseClients: Set<ActiveSseClient>;
   readonly activeLiveWsClients: Set<ActiveLiveWsClient>;
   readonly activeDeviceWsEntries: Set<ActiveDeviceWsEntry>;
@@ -2264,6 +2269,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
   };
 
   return {
+    eventStreams: new EventStreams(),
     activeSseClients,
     activeLiveWsClients,
     activeDeviceWsEntries,

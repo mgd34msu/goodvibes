@@ -247,6 +247,30 @@ export function mcpServerNeedLabel(server: McpServerSignIn): string | undefined 
   return needsSignIn ? 'sign-in needed' : undefined;
 }
 
+/** A tool that a server lists and that can't be used, and why, in a few words. One without a name has neither. */
+export interface McpLeftOutTool {
+  readonly name?: string | undefined;
+  readonly why?: string | undefined;
+}
+
+/** All of them in one sentence, those with the same reason together. */
+export function mcpLeftOutToolsLine(tools: readonly McpLeftOutTool[] | undefined): string | undefined {
+  if (!tools?.length) return undefined;
+  const namesByReason = new Map<string, string[]>();
+  let withoutName = 0;
+  for (const { name, why } of tools) {
+    if (name === undefined || why === undefined) {
+      withoutName += 1;
+      continue;
+    }
+    const names = namesByReason.get(why) ?? [];
+    names.push(`"${name}"`);
+    namesByReason.set(why, names);
+  }
+  const groups = [...namesByReason].map(([why, names]) => `${names.join(', ')} (${why})`);
+  return `Tools that can't be used: ${[...groups, ...(withoutName > 0 ? [`${withoutName} without a name`] : [])].join('; ')}.`;
+}
+
 /** How an MCP server stands altogether, as `mcp.servers.list` answers. */
 export interface McpServerStanding extends McpServerSignIn {
   readonly status?: string | undefined;
@@ -256,6 +280,8 @@ export interface McpServerStanding extends McpServerSignIn {
   readonly afterCalls?: McpServerAfterCalls | undefined;
   /** It was stopped, but a program of it is still there: why, as a sentence. */
   readonly notEnded?: string | undefined;
+  /** See `mcpLeftOutToolsLine`. */
+  readonly leftOutTools?: readonly McpLeftOutTool[] | undefined;
 }
 
 export function isMcpServerConnected({ status = 'connected' }: McpServerStanding): boolean {

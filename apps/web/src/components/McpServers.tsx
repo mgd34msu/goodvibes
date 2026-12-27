@@ -84,6 +84,8 @@ function rowsOf({ servers, gone }: Listed): readonly McpServer[] {
 
 function withServers(before: Listed, servers: readonly McpServer[]): Listed {
   const { typedIn } = before;
+  // The first ones that are read: those that are gone still know where they stood before the page was loaded again
+  if (before.servers.length === 0) return { servers, typedIn, gone: before.gone.filter(({ server }) => !serverIn(servers, server.id)) };
   const gone = rowsOf(before).flatMap(({ id }, at) => {
     const server = typedIn.has(id) && !serverIn(servers, id) ? goneIn(before.gone, id) ?? serverIn(before.servers, id) : undefined;
     return server ? [{ server, at }] : [];

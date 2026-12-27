@@ -80,9 +80,12 @@ function choiceOf(field: Field): string | undefined {
 
 /** The tab it stands on. The new page has only the tab that is shown at first. */
 const tabOf = (element: Element): string | null | undefined => element.closest('[data-tab]')?.getAttribute('data-tab');
-/** With the title of the form it is in, since many are called "Name". How many there are is in brackets there, and changes with a search. */
+/**
+ * With the row and the title of the form it is in, since many are called "Name". How many there are is in brackets there, and
+ * changes with a search.
+ */
 const nameOf = (field: Field): string => [
-  tabOf(field), field.closest('.gv-card')?.querySelector('strong, h2, h3, h4')?.textContent?.replace(/ ?\([^)]*\)|\d+/g, ''),
+  tabOf(field), rowOf(field.closest('[data-row]')), field.closest('.gv-card')?.querySelector('strong, h2, h3, h4')?.textContent?.replace(/ ?\([^)]*\)|\d+/g, ''),
   field.localName, field.type, labelOf(field),
 ].join(' ');
 const boxName = (box: Element): string => [tabOf(box), box.localName, box.className].join(' ');
@@ -100,7 +103,7 @@ function atSpot<E extends Element>(spot: Spot, all: readonly E[], name: (element
 
 const fieldsIn = (root: Node): readonly Field[] =>
   (root instanceof Element || root instanceof Document ? [...root.querySelectorAll<Field>('input, textarea, select')] : []);
-const rowOf = (element: Element): string | undefined => (element instanceof HTMLElement ? element.dataset['row'] : undefined);
+const rowOf = (element: Element | null): string | undefined => (element instanceof HTMLElement ? element.dataset['row'] : undefined);
 /** What stands in a box. A tab has no place of its own, what is on it has, and the new page lacks those that aren't open. */
 const partsOf = (box: Element): readonly Element[] => [...box.children].flatMap((part) => {
   if (!(part instanceof HTMLElement && part.matches('.gv-tab-content'))) return [part];

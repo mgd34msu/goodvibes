@@ -1,5 +1,5 @@
 import { firstChars, readableErrorBody } from '@goodvibes/contracts';
-import { NoAnswerError, readBoundedTextStream, wasNeverSent } from '@goodvibes/sandbox';
+import { NoAnswerError, readBoundedTextStream, RedirectLoopError, wasNeverSent } from '@goodvibes/sandbox';
 
 /** Why the events of another calendar did not come, in words for the person. */
 export class CalendarSyncError extends Error {
@@ -68,6 +68,16 @@ export async function refusedChange(who: string, resp: Response, isRead = false)
   if (status === 429 || (status >= 500 && isRead)) return answeredWithError(who, status);
   if (status >= 500) return new CalendarSyncError('other', withDoubt(answeredWithError(who, status).message));
   return new CalendarSyncError('refused', `${who} ${isRead ? 'did not give this event' : 'refused the change'} (HTTP ${status})${reason ? `: ${reason}` : '.'}`);
+}
+
+/** Why the address that the server of a feed sends to was not read. It can be a secret like the first one, so no more than its host is said. */
+export function notReadThere(err: unknown): CalendarSyncError {
+  const who = 'The server of this feed sends to another address';
+  if (err instanceof NoAnswerError) return new CalendarSyncError('unreachable', `${who}, and that one can't be read now. ${err.message}`);
+  const why = err instanceof RedirectLoopError
+    ? 'and from there it never gets to a calendar.'
+    : 'which is not read: feeds are read only from the internet and over an encrypted connection.';
+  return new CalendarSyncError('refused', `${who}, ${why} Look for the new address where you got this one.`);
 }
 
 /** An answer that sends to another address is not followed: the sign-in would go there too. With `from` it says to which one. */

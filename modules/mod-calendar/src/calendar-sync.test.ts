@@ -2532,6 +2532,46 @@ END:VCALENDAR</c:calendar-data>
     }
   });
 
+  test('a feed that has moved is read at its new address from then on, but the old one stays when no calendar is there or it may not be read', async () => {
+    const db = new Database(':memory:');
+    const secrets = new Map<string, string>();
+    const secretStore = {
+      get: (k: string) => secrets.get(k),
+      set: (k: string, v: string) => { secrets.set(k, v); },
+      delete: (k: string) => secrets.delete(k),
+    };
+    const [old, next] = ['https://old.example.test/first-key/a.ics', 'https://new.example.test/second-key/a.ics'];
+    const web = new Map<string, () => Response>();
+    const sendsTo = (location: string, status = 301) => (): Response => new Response(null, { status, headers: { location } });
+    try {
+      const store = new CalendarStore(db, {
+        secretStore,
+        fetchImpl: (async (url: string) => web.get(url)?.() ?? new Response('', { status: 404 })) as unknown as typeof fetch,
+      });
+      const { id } = store.accounts.addSubscription({ label: 'Team', url: old });
+      const address = (): string | undefined => secrets.get(`calendar.subscription.${id}`);
+      const why = (): Promise<string> => store.syncSubscription(id).then(() => 'read', (err: Error) => err.message);
+
+      web.set(old, sendsTo('http://192.168.1.4/second-key/a.ics'));
+      expect(await why()).toContain('sends to another address');
+      expect(await why()).not.toContain('key');
+      web.set(old, sendsTo(next));
+      web.set(next, () => new Response('<html>Sign in</html>'));
+      expect(await why()).toContain('is not a calendar');
+      expect(address()).toBe(old);
+
+      const calendar = ['BEGIN:VCALENDAR', 'BEGIN:VEVENT', 'UID:a', 'SUMMARY:Standup', 'DTSTART:20270105T090000Z', 'DTEND:20270105T093000Z', 'END:VEVENT', 'END:VCALENDAR'].join('\r\n');
+      web.set(next, () => new Response(calendar));
+      web.set(old, sendsTo(next, 302));
+      expect([await why(), address()]).toEqual(['read', old]);
+      web.set(old, sendsTo(next));
+      expect([await why(), address()]).toEqual(['read', next]);
+      expect(store.accounts.listSubscriptions()[0]?.maskedUrl).toBe('https://new.example.test/[REDACTED]');
+    } finally {
+      db.close();
+    }
+  });
+
   test('all calendar.* RPCs require admin riskClass and assertOwnerSession refuses non-owner calendar.range/exportIcs', async () => {
     const db = new Database(':memory:');
     const rpcRisks = new Map<string, string>();

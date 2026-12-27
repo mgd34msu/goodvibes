@@ -2,8 +2,8 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { Cloud } from 'lucide-react';
 import {
-  GOODVIBES_HERE, REMOTE_ACCESS_COMPONENTS, isTunnelOpen, tunnelLine,
-  type CloudflarePart, type CloudflarePlaces, type CloudflareStatus, type Named, type Step,
+  DELETE_EVERYTHING, GOODVIBES_HERE, REMOTE_ACCESS_COMPONENTS, hasStores, isTunnelOpen, made, tunnelLine,
+  type CloudflarePart, type CloudflarePlaces, type CloudflareStatus, type DeployedThing, type Named, type Step,
 } from '../lib/cloudflare.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { useReadings } from '../lib/readings.ts';
@@ -109,11 +109,15 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
     setSwitchingOff(false);
     void act(async () => {
       const done = await call('cloudflare.disable', {
-        ...(isDeleted ? { deleteTunnel: true, deleteDns: true, deleteAccess: true } : {}),
+        ...(isDeleted ? DELETE_EVERYTHING : {}),
         persistConfig: true,
-      }) as { readonly steps: readonly Step[] };
+      }) as { readonly steps: readonly Step[]; readonly remainingDeployed: readonly DeployedThing[] };
       setSteps(toSay(done.steps));
-      return isDeleted ? 'Switched off, and what GoodVibes had made at Cloudflare is deleted.' : 'Switched off. What GoodVibes made at Cloudflare is still there.';
+      if (!isDeleted) return 'Switched off. What GoodVibes made at Cloudflare is still there.';
+      if (made(done.remainingDeployed).length > 0) {
+        throw new Error('Switched off, but not everything that GoodVibes made at Cloudflare is deleted. What stays, and why, stands below.');
+      }
+      return `Switched off, and what GoodVibes had made at Cloudflare is deleted.${configured.operationalToken ? ' Only its key stays, for the next time.' : ''}`;
     }).then(onDone);
   };
 
@@ -147,7 +151,7 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
           </div>
         )}
         {status.deployed.length > 0 && (
-          <Fold name="cloudflare.made" title="What GoodVibes made at Cloudflare">
+          <Fold name="cloudflare.made" title="What GoodVibes has at Cloudflare">
             <ul style={{ ...SMALL, margin: '6px 0 0', paddingLeft: 18, overflowWrap: 'anywhere' }}>
               {status.deployed.map(({ kind, id, message }) => <li key={`${kind}:${id}`}>{message}</li>)}
             </ul>
@@ -207,7 +211,8 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
       <ConfirmDialog
         open={isSwitchingOff}
         title="Switch this off?"
-        message="The tunnel is closed, and GoodVibes can't be reached through Cloudflare any more. What GoodVibes made at Cloudflare can stay there for the next time, or be deleted: the tunnel, the name and who gets in."
+        message={`The tunnel is closed, and GoodVibes can't be reached through Cloudflare any more. What GoodVibes made at Cloudflare can stay there for the next time, or be deleted: the tunnel, the name${
+          hasStores(status.deployed) ? ', who gets in, and the queues and stores with everything in them.' : ' and who gets in.'}`}
         confirmLabel="Switch off"
         danger
         alternative={{ label: 'Switch off and delete', onChoose: () => switchOff(true) }}

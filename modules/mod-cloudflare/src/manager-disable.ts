@@ -921,9 +921,12 @@ export async function disableOperation(
   for (const [kind, isDeleted] of begunKinds) {
     if (!isDeleted) continue;
     const leadsHere = dnsStillPresent || tunnelIngressStillLive || begun.all('dns-record').length > 0 || begun.all('tunnel').length > 0;
-    if (kind === 'access-app' && leadsHere) continue;
     for (const thing of begun.all(kind)) {
       const what = describeBegun(thing);
+      if (kind === 'access-app' && leadsHere) {
+        steps.push({ name: 'delete-begun', status: 'warning', message: `${what} stays, so that GoodVibes is not open to everybody: its DNS record or the tunnel is still there.` });
+        continue;
+      }
       try {
         const wasThere = await removeBegun(await ensureClient(), inUse ? { ...thing, others: [...thing.others ?? [], inUse] } : thing);
         begun.drop(kind, thing.name);

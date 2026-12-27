@@ -3,7 +3,7 @@ import { type BegunThing, BegunThings, describeBegun } from './begun.ts';
 import { DEFAULT_CLOUDFLARE_CONFIG } from './constants.ts';
 import { shownHostname } from './hostnames.ts';
 import { ensureCloudflareStateSchema } from './schema.ts';
-import type { CloudflareControlPlaneConfig, CloudflareProvisionedResources } from './types.ts';
+import type { CloudflareControlPlaneConfig, CloudflareDeployedThing, CloudflareProvisionedResources } from './types.ts';
 
 const STATE_KEY_CONFIG = 'control_plane_config';
 const STATE_KEY_PROVISIONED = 'provisioned_resources';
@@ -296,82 +296,39 @@ export class CloudflareStateStore {
 export function describeDeployedResources(
   record: CloudflareProvisionedResources | null,
   begun: readonly BegunThing[] = [],
-): readonly { readonly kind: string; readonly id: string; readonly message: string }[] {
-  const out = begun.map((thing) => ({
-    kind: thing.kind as string,
+): readonly CloudflareDeployedThing[] {
+  const out: CloudflareDeployedThing[] = begun.map((thing) => ({
+    kind: thing.kind,
     id: thing.name,
     message: `${describeBegun(thing)}${thing.isUnclear ? ': it is not known yet whether it is there' : ', not finished'}`,
   }));
   if (!record) return out;
-  if (record.worker?.name) {
-    out.push({
-      kind: 'worker',
-      id: record.worker.name,
-      message: `The Worker ${record.worker.name}${record.worker.baseUrl ? ` (${record.worker.baseUrl})` : ''}`,
-    });
+  const add = (kind: string, id: string | undefined, what: string, isAdopted?: boolean): void => {
+    if (id) out.push(isAdopted ? { kind, id, message: `${what}, which was there before`, isMade: false } : { kind, id, message: what });
+  };
+  const { worker, queues, tunnel, access, kv, r2, secretsStore } = record;
+  if (worker) add('worker', worker.name, `The Worker ${worker.name}${worker.baseUrl ? ` (${worker.baseUrl})` : ''}`, worker.adopted);
+  if (queues) {
+    add('queue', queues.queueId, `The queue ${queues.queueName}`, queues.queueAdopted);
+    add('dead-letter-queue', queues.deadLetterQueueId, `The queue ${queues.deadLetterQueueName}, for what could not be delivered`, queues.deadLetterQueueAdopted);
   }
-  if (record.queues) {
-    if (record.queues.queueId) {
-      out.push({ kind: 'queue', id: record.queues.queueId, message: `The queue ${record.queues.queueName}` });
-    }
-    if (record.queues.deadLetterQueueId) {
-      out.push({ kind: 'dead-letter-queue', id: record.queues.deadLetterQueueId, message: `The queue ${record.queues.deadLetterQueueName}, for what could not be delivered` });
-    }
+  if (tunnel) {
+    add('tunnel', tunnel.id, `The tunnel ${tunnel.name}`, tunnel.adopted);
+    for (const id of tunnel.retiredTunnelIds ?? []) if (id !== tunnel.id) add('tunnel', id, `An earlier tunnel, ${id}`);
   }
-  if (record.tunnel) {
-    if (record.tunnel.id) {
-      out.push({ kind: 'tunnel', id: record.tunnel.id, message: `The tunnel ${record.tunnel.name}` });
-    }
-    for (const retiredId of record.tunnel.retiredTunnelIds ?? []) {
-      if (retiredId && retiredId !== record.tunnel.id) {
-        out.push({
-          kind: 'tunnel',
-          id: retiredId,
-          message: `An earlier tunnel, ${retiredId}`,
-        });
-      }
-    }
+  if (access) {
+    add('access-application', access.appId, `The sign-in for ${shownHostname(access.hostname)} (Access application)`, access.appAdopted);
+    for (const id of access.retiredAppIds ?? []) if (id !== access.appId) add('access-application', id, `An earlier sign-in (Access application ${id})`);
+    add('access-service-token', access.serviceTokenId, `The service token ${access.serviceTokenId}`, access.serviceTokenAdopted);
+    for (const id of access.retiredServiceTokenIds ?? []) if (id !== access.serviceTokenId) add('access-service-token', id, `An earlier service token, ${id}`);
   }
-  if (record.access) {
-    if (record.access.appId) {
-      out.push({ kind: 'access-application', id: record.access.appId, message: `The sign-in for ${shownHostname(record.access.hostname)} (Access application)` });
-    }
-    for (const retiredId of record.access.retiredAppIds ?? []) {
-      if (retiredId && retiredId !== record.access.appId) {
-        out.push({
-          kind: 'access-application',
-          id: retiredId,
-          message: `An earlier sign-in (Access application ${retiredId})`,
-        });
-      }
-    }
-    if (record.access.serviceTokenId) {
-      out.push({ kind: 'access-service-token', id: record.access.serviceTokenId, message: `The service token ${record.access.serviceTokenId}` });
-    }
-    for (const retiredStId of record.access.retiredServiceTokenIds ?? []) {
-      if (retiredStId && retiredStId !== record.access.serviceTokenId) {
-        out.push({
-          kind: 'access-service-token',
-          id: retiredStId,
-          message: `An earlier service token, ${retiredStId}`,
-        });
-      }
-    }
+  for (const { id, name, target, preview, adopted } of record.dns ?? []) {
+    const shown = shownHostname(name);
+    if (preview) add('preview-name', id ?? name, `The name ${shown}, for the preview of a dev server`);
+    else add('dns-record', id ?? name, adopted ? `The DNS record ${shown}` : `The DNS record ${shown}, which leads to ${target}`, adopted);
   }
-  for (const entry of record.dns ?? []) {
-    const name = shownHostname(entry.name);
-    out.push(entry.preview
-      ? { kind: 'preview-name', id: entry.id ?? entry.name, message: `The name ${name}, for the preview of a dev server` }
-      : { kind: 'dns-record', id: entry.id ?? entry.name, message: `The DNS record ${name}, which leads to ${entry.target}` });
-  }
-  if (record.kv?.namespaceId) {
-    out.push({ kind: 'kv-namespace', id: record.kv.namespaceId, message: `The KV namespace ${record.kv.title}` });
-  }
-  if (record.r2?.bucketName) {
-    out.push({ kind: 'r2-bucket', id: record.r2.bucketName, message: `The R2 bucket ${record.r2.bucketName}` });
-  }
-  if (record.secretsStore?.storeId) {
-    out.push({ kind: 'secrets-store', id: record.secretsStore.storeId, message: `The Secrets Store ${record.secretsStore.storeName}` });
-  }
+  if (kv) add('kv-namespace', kv.namespaceId, `The KV namespace ${kv.title}`, kv.adopted);
+  if (r2) add('r2-bucket', r2.bucketName, `The R2 bucket ${r2.bucketName}`, r2.adopted);
+  if (secretsStore) add('secrets-store', secretsStore.storeId, `The Secrets Store ${secretsStore.storeName}`, secretsStore.adopted);
   return out;
 }

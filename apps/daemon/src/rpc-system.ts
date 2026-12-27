@@ -34,7 +34,7 @@ import {
 import { assertProviderDriverCompatible, type DriverSession } from '@goodvibes/driver-core';
 import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
 import { validateRelayUrl } from './opt-in-ports.ts';
-import { findLocalCalibrationRecord, gateRegistry, platformDecisionRegistry } from '@goodvibes/policy';
+import { findLocalCalibrationRecord, gateRegistry, isRelativePath, platformDecisionRegistry } from '@goodvibes/policy';
 import { redactValue } from '@goodvibes/redaction';
 import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved, ONLY_TO_SAVE } from '@goodvibes/sandbox';
 import {
@@ -224,6 +224,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     refreshJudgmentAndCalibration,
     reloadCalibrationIfDiskChanged,
     computeDecisionDrift,
+    resolveSessionCwd,
     refreshEmbeddingProvidersAsync,
     updatePromptCacheWarming,
     updateTierModels,
@@ -469,18 +470,27 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.scope === 'session' && !p.sessionId?.trim()) {
         throw new Error('A rule for one chat needs that chat (sessionId).');
       }
-      policy.remember({
+      const isRelativeAllow = p.action === 'allow' && p.pathPrefix !== undefined && isRelativePath(p.pathPrefix);
+      const workspaceRoot = p.workspaceRoot
+        ?? (isRelativeAllow && p.scope === 'session' && p.sessionId ? resolveSessionCwd(p.sessionId) : undefined);
+      if (isRelativeAllow && !workspaceRoot) {
+        throw new Error('This rule needs the full path of the folder, because it doesn\'t belong to one project.');
+      }
+      const isKept = policy.remember({
         scope: p.scope,
         toolName: p.toolName,
         action: p.action,
         ...(p.sessionId ? { sessionId: p.sessionId } : {}),
-        ...(p.workspaceRoot ? { workspaceRoot: p.workspaceRoot } : {}),
+        ...(workspaceRoot ? { workspaceRoot } : {}),
         ...(p.commandPrefix ? { commandPrefix: p.commandPrefix } : {}),
         ...(p.pathPrefix ? { pathPrefix: p.pathPrefix } : {}),
         ...(!p.commandPrefix && !p.pathPrefix
           ? { covers: p.toolName.trim() === '*' ? 'every tool' : `every use of ${p.toolName.trim()}` }
           : {}),
       });
+      if (!isKept) {
+        throw new Error('This can\'t be allowed: it covers the whole project, your home folder or the system, or has a * or ? in it. Name one folder, such as src/.');
+      }
       return { rules: policy.listRules() };
     },
   });

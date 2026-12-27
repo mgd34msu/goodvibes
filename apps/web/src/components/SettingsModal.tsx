@@ -125,6 +125,7 @@ export function SettingsModal(props: {
   readonly reducedMotion: boolean;
   readonly reasoningEffort: ReasoningEffort;
   readonly onChangeTheme: (t: UiTheme) => void;
+  readonly onToggleNeonTheme: () => void;
   readonly onChangeDensity: (d: UiDensity) => void;
   readonly onChangeReducedMotion: (v: boolean) => void;
   readonly onChangeReasoningEffort: (e: ReasoningEffort) => void;
@@ -144,6 +145,7 @@ export function SettingsModal(props: {
     reducedMotion,
     reasoningEffort,
     onChangeTheme,
+    onToggleNeonTheme,
     onChangeDensity,
     onChangeReducedMotion,
     onChangeReasoningEffort,
@@ -637,7 +639,7 @@ export function SettingsModal(props: {
                       aria-checked={theme === 'neon'}
                       aria-label="Toggle GoodVibes Neon"
                       className="gv-switch"
-                      onClick={() => onChangeTheme(theme === 'neon' ? 'dark' : 'neon')}
+                      onClick={onToggleNeonTheme}
                     >
                       <span className="gv-switch-thumb" />
                     </button>

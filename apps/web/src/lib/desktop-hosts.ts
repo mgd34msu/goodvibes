@@ -20,7 +20,7 @@ import {
   type TypedHost,
 } from '@goodvibes/client-runtime/hosts';
 import { getDesktopInfo } from './desktop-actions.ts';
-import { HOST_ENV, HOST_OF_WINDOW, invokeTauri, isWindowOpenedToShow, isWindowUsed } from './desktop-bridge.ts';
+import { HOST_ENV, HOST_OF_WINDOW, invokeTauri, isWindowOpenedToShow, isWindowUsed, tellDesktopProblem } from './desktop-bridge.ts';
 import { canKeepSealed, forgetSealed, keepSealed, readSealed } from './relay-pairings.ts';
 import { safeGetSessionStorage, safeSetSessionStorage } from './safe-browser.ts';
 
@@ -52,8 +52,16 @@ export interface HostForm {
   readonly goesThere: boolean;
 }
 
+/** An entry of the list that can't be used, as the desktop app hands it on. */
+export interface LeftOutHost {
+  readonly id: string;
+  readonly why: string;
+  readonly entry: unknown;
+}
+
 export interface HostsView {
   readonly hosts: readonly SavedHost[];
+  readonly leftOut?: readonly LeftOutHost[] | undefined;
   /** The host this window is on. */
   readonly shownId?: string | undefined;
   /** The one that was chosen and is being called. */
@@ -96,7 +104,12 @@ interface StoredHost {
 
 interface StoredHosts {
   readonly hosts: readonly StoredHost[];
+  readonly leftOut?: readonly LeftOutHost[] | undefined;
+  /** Where the list is that couldn't be read. */
+  readonly putAside?: string | undefined;
 }
+
+let saidPutAside: string | undefined;
 
 const KIND_OF_TIER: Readonly<Record<string, RouteKind>> = {
   local: 'loopback', lan: 'lan', tailscale: 'tailnet', public: 'public', ssh: 'ssh', relay: 'relay',
@@ -104,10 +117,15 @@ const KIND_OF_TIER: Readonly<Record<string, RouteKind>> = {
 
 /** Takes over the list, as the answer of the desktop app or as what it tells all its windows. */
 export function takeHosts(stored: unknown): readonly SavedHost[] {
-  const { hosts } = Object(stored) as Partial<StoredHosts>;
+  const { hosts, leftOut, putAside } = Object(stored) as Partial<StoredHosts>;
+  if (putAside && putAside !== saidPutAside) {
+    saidPutAside = putAside;
+    tellDesktopProblem(`The list of your other computers couldn't be read, so it is empty now. What was in it is kept in ${putAside}.`);
+  }
   if (Array.isArray(hosts)) {
     const before = new Map(view.hosts.map((host) => [JSON.stringify(host), host]));
     showHosts({
+      leftOut,
       hosts: (hosts as readonly StoredHost[]).map(({ id, label, url, relayUrl, routeTier, isDefault }) => {
         const host: SavedHost = {
           id,
@@ -122,6 +140,12 @@ export function takeHosts(stored: unknown): readonly SavedHost[] {
     });
   }
   return view.hosts;
+}
+
+/** What an entry that can't be used says of its host. */
+export function hostOfLeftOut({ id, entry }: LeftOutHost): SavedHost {
+  const { label, url, isDefault } = Object(entry) as Partial<StoredHost>;
+  return { id, label: label ? String(label) : id, url: String(url ?? ''), routeTier: 'public', isDefault: isDefault === true };
 }
 
 export const readHosts = async (): Promise<readonly SavedHost[]> => takeHosts(await invokeTauri<StoredHosts>('list_desktop_hosts'));

@@ -71,7 +71,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::PageLoadEvent;
@@ -807,7 +807,17 @@ fn note_shown_hosts(app: &tauri::AppHandle, change: impl FnOnce(&mut ShownHosts)
         shown.marked.clone_from(&marked);
         marked
     };
-    draw_host_menus(app, &load_desktop_hosts_from(&resolve_v4_home()), marked.as_deref());
+    draw_host_menus(app, &read_desktop_hosts(), marked.as_deref());
+}
+
+/// The list, with the place of an earlier one that couldn't be read since this app was started.
+fn read_desktop_hosts() -> DesktopHostsStore {
+    static PUT_ASIDE: Mutex<Option<String>> = Mutex::new(None);
+    let store = load_desktop_hosts_from(&resolve_v4_home());
+    let mut earlier = PUT_ASIDE.lock().unwrap_or_else(PoisonError::into_inner);
+    let put_aside = store.put_aside.or_else(|| earlier.take());
+    earlier.clone_from(&put_aside);
+    DesktopHostsStore { put_aside, ..store }
 }
 
 fn announce_hosts(app: &tauri::AppHandle, store: &DesktopHostsStore) {
@@ -840,7 +850,7 @@ fn choose_host(app: &tauri::AppHandle, host_id: &str) {
 
 #[tauri::command]
 fn list_desktop_hosts() -> DesktopHostsStore {
-    load_desktop_hosts_from(&resolve_v4_home())
+    read_desktop_hosts()
 }
 
 #[tauri::command]
@@ -978,7 +988,7 @@ pub fn run() {
             }
 
             // Native App, Edit, Hosts & View Menus with standard accelerators aligned with WebUI shortcuts
-            let initial_hosts = load_desktop_hosts_from(&resolve_v4_home());
+            let initial_hosts = read_desktop_hosts();
             let menu = build_app_menu(app.handle(), &initial_hosts, None)?;
             let _ = app.set_menu(menu);
             app.on_menu_event(|app_handle, event| {

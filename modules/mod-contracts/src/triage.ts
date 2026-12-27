@@ -61,11 +61,17 @@ export interface ForgeTriageResult {
   readonly triageSessionPolicy: TriageSessionPolicy;
 }
 
-const SAFE_FORGE_REPO_RE = /^[A-Za-z0-9._/-]{1,256}$/;
+/** In no name of an owner, a project or a repository at any of the forges. There are names with spaces, `~`, `+`, parentheses and letters of every script. */
+const IS_IN_NO_NAME = /[\\:*?"<>|;#${},=[\]\p{Cc}\p{Surrogate}]/u;
+/** In no name of another place either. */
+const IS_NO_TEXT = /[\p{Cc}\p{Surrogate}]/u;
 const SAFE_FORGE_NUMBER_RE = /^[A-Za-z0-9._-]{1,64}$/;
+/** What GitHub, GitLab and others write before a number. */
+const NUMBER_SIGN_RE = /^[#!]\s*(?=\S)/;
 const FORBIDDEN_URL_CHARS_RE = /[\s\x00-\x1f\x7f]/;
 
-const isValidForgeRepoSlug = (repo: string): boolean => SAFE_FORGE_REPO_RE.test(repo) && !repo.includes('..');
+const isRepositoryName = (forge: BoardSource, name: string): boolean =>
+  !(forge === 'generic' ? IS_NO_TEXT : IS_IN_NO_NAME).test(name) && !name.split('/').some((part) => part.trim() === '..');
 
 function validateForgeItemUrl(raw: string): string | null {
   if (FORBIDDEN_URL_CHARS_RE.test(raw)) return null;
@@ -137,12 +143,14 @@ export async function triageInboundForgeItem(
 ): Promise<ForgeTriageResult> {
   const { forge, kind, author, body = '', labels = [], comments = [] } = input;
   const repo = input.repo.trim();
-  const number = String(input.number).trim();
+  const number = String(input.number).trim().replace(NUMBER_SIGN_RE, '');
   const givenUrl = input.url?.trim() ?? '';
   const url = givenUrl && validateForgeItemUrl(givenUrl);
-  const isRepoValid = isValidForgeRepoSlug(repo);
+  const isRepoValid = isRepositoryName(forge, repo);
   const isNumberValid = SAFE_FORGE_NUMBER_RE.test(number);
-  const sourceRef = `forge:${forge}:${isRepoValid ? repo : 'invalid-repo'}#${isNumberValid ? number : 'invalid-number'}`;
+  // A name can have spaces, so it can also be a sentence to an agent.
+  const refRepo = isRepoValid && detectPromptInjection(repo) === undefined ? repo : 'invalid-repo';
+  const sourceRef = `forge:${forge}:${refRepo}#${isNumberValid ? number : 'invalid-number'}`;
 
   const parts: ReadonlyArray<readonly [part: string, text: string]> = [
     ['repo', repo],

@@ -1206,9 +1206,21 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
     expect(singlePass.status).toBe('applied');
     expect(singlePass.updatedContent).toBe('bar(cb, $FN, x);\n');
     // Nor does a comma or a comment behind the last argument break what is put behind it
-    for (const [before, after] of [['foo(\n  a,\n  b,\n);\n', 'bar(a,\n  b, 1);\n'], ['foo(\n  a // first\n);\n', 'bar(a, // first\n 1);\n'], ['foo();\n', 'bar(1);\n']] as const) {
+    for (const [before, after] of [
+      ['foo(\n  a,\n  b,\n);\n', 'bar(a,\n  b, 1);\n'],
+      ['foo(\n  a // first\n);\n', 'bar(a, // first\n 1);\n'],
+      ['foo(() => {} // first\n);\n', 'bar(() => {}, // first\n 1);\n'],
+      ['foo();\n', 'bar(1);\n'],
+    ] as const) {
       const added = await computeSingleEdit(before, { path: 'added.ts', find: 'foo($$$ARGS)', replace: 'bar($$$ARGS, 1)', match: { mode: 'ast_pattern' } });
       expect(added.updatedContent).toBe(after);
+    }
+    // A comment at the end of a line stays, and is no part of what the braces before it hold
+    for (const [before, find, replace, after] of [
+      ['const a = b // why\nnext()\n', 'const a = $V', 'const a = wrap($V)', 'const a = wrap(b) // why\nnext()\n'],
+      ['function f() { a(); } // why\n', 'function f() { $$$B }', 'function g() { $$$B }', 'function g() { a(); } // why\n'],
+    ] as const) {
+      expect((await computeSingleEdit(before, { path: 'kept.ts', find, replace, match: { mode: 'ast_pattern' } })).updatedContent).toBe(after);
     }
 
     // 10. P2 #14: REPL JS/TS trailing `//` comment does not trigger SyntaxError

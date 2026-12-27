@@ -157,7 +157,7 @@ const diskOf = (path: string): number | null => statSync(path, { throwIfNoEntry:
 const FOR_TMUX = 'goodvibes-tmux-';
 
 const listOfNames = (folder: string): string => join(folder, 'tmp-names');
-const tmuxFolder = (folder: string): string => join(TMP, `${FOR_TMUX}${Bun.hash(folder).toString(36)}`);
+export const tmuxFolder = (folder: string): string => join(TMP, `${FOR_TMUX}${Bun.hash(folder).toString(36)}`);
 const tmuxLock = (folder: string): string => join(folder, 'tmux');
 
 /** `folder` as `sessionFolder` returns it. */
@@ -247,18 +247,6 @@ export function temporaryPath(folder: string): string {
   } catch {
     return tmp;
   }
-}
-
-/** On macOS: a folder in `/tmp` for the sockets that a session's tmux makes, where the folder of the session has too long a path for them. It goes with the session too. */
-export function tmuxFolderInTmp(folder: string): string {
-  const path = join(TMP, `tmux-goodvibes-${Bun.hash(folder).toString(36)}`);
-  try {
-    mkdirSync(path, { mode: 0o700 });
-    noteInTmp(folder, path);
-  } catch {
-    // It is there already.
-  }
-  return path;
 }
 
 /** What to say of paths that a command wanted to use and something else has. */

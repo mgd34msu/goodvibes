@@ -5,14 +5,14 @@
  * begins and when it ends: what has come up while commands ran belongs to the session of the one that names it, or else to the
  * sessions of all that ran.
  */
-import { appendFileSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { runningIn } from './mac-families.ts';
 import { listensOnMac } from './mac-processes.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { refusedIn } from './refused-names.ts';
-import { noteOnNames, OTHERS_IN_TMP, tmuxFolderInTmp } from './session-folder.ts';
+import { noteOnNames, OTHERS_IN_TMP, tmuxFolder } from './session-folder.ts';
 
 const TMP = '/tmp';
 /** In the folder of a session: what its commands have made in `/tmp`, for after a restart. */
@@ -24,9 +24,11 @@ const withoutPrivate = (path: string): string => path.replace(/^\/private(?=\/tm
 
 /**
  * The names of what GoodVibes itself makes there, for a pattern of any kind: short ways to the folders of sessions, and folders
- * for sockets of its own. All else of its own lies in `TMPDIR`, which can be `/tmp` too.
+ * for sockets of its own. All else of its own lies in `TMPDIR`, which can be `/tmp` too. The folders for tmux aren't among them,
+ * since commands use those.
  */
-export const ofGoodVibes = (): string => (withoutPrivate(tmpdir()) === TMP ? '(gv|goodvibes|agy)-[^/]*' : `gv-(${'[0-9a-f]'.repeat(8)}|(git|ssh)-[^/]*)`);
+export const ofGoodVibes = (): string =>
+  (withoutPrivate(tmpdir()) === TMP ? '((gv|agy)-[^/]*|goodvibes-([^t]|t[^m])[^/]*)' : `gv-(${'[0-9a-f]'.repeat(8)}|(git|ssh)-[^/]*)`);
 const isOfGoodVibes = (name: string): boolean => new RegExp(`^${ofGoodVibes()}$`).test(name);
 
 interface Run {
@@ -37,6 +39,8 @@ interface Run {
   /** What its text names. */
   readonly names: ReadonlySet<string>;
   readonly closed: ReadonlySet<string>;
+  /** The folder in `/tmp` for the sockets of tmux, where the one of its session has too long a path for them. */
+  readonly tmux: string | undefined;
 }
 
 interface Entry {
@@ -53,6 +57,16 @@ const left = new Map<Run, readonly number[]>();
 let entries = new Map<string, Entry>();
 /** The sessions whose lists were read. */
 const read = new Set<string>();
+
+const tmuxSocketIn = (place: string): string => join(place, `tmux-${process.getuid?.() ?? 0}`, 'default');
+
+function ifPossible(act: () => void): void {
+  try {
+    act();
+  } catch {
+    // It stays as it is.
+  }
+}
 
 function idOf(name: string): string {
   const st = lstatSync(join(TMP, name), { bigint: true, throwIfNoEntry: false });
@@ -100,8 +114,12 @@ function look(): void {
 
 function noteLeft(run: Run, before?: readonly number[]): void {
   const pids = runningIn(run.id, before);
-  if (pids.length > 0) left.set(run, pids);
-  else left.delete(run);
+  if (pids.length > 0) {
+    left.set(run, pids);
+    return;
+  }
+  left.delete(run);
+  if (run.tmux !== undefined && ![...running, ...left.keys()].some(({ folder }) => folder === run.folder)) removeTmuxFolder(run.tmux);
 }
 
 /** What the session had there before GoodVibes was started. */
@@ -130,11 +148,22 @@ function readList(folder: string): void {
  * Where a command finds the sockets of tmux, which doesn't go by `TMPDIR`: the person's own one if that is running, unless the
  * session has started one. By the usual name, the person's next terminal would be in the sandbox of the command.
  */
-function tmuxFolder(folder: string, tmp: string): string | undefined {
-  const socketIn = (place: string): string => join(place, `tmux-${process.getuid?.() ?? 0}`, 'default');
+function placeForTmux(folder: string, tmp: string): string | undefined {
   // No path to a socket is longer than 103 bytes.
-  const place = Buffer.byteLength(socketIn(tmp)) < 104 ? tmp : tmuxFolderInTmp(folder);
-  return listensOnMac(socketIn(process.env['TMUX_TMPDIR'] || TMP)) && !listensOnMac(socketIn(place)) ? undefined : place;
+  const isShort = Buffer.byteLength(tmuxSocketIn(tmp)) < 104;
+  const place = isShort ? tmp : tmuxFolder(folder);
+  if (listensOnMac(tmuxSocketIn(process.env['TMUX_TMPDIR'] || TMP)) && !listensOnMac(tmuxSocketIn(place))) return undefined;
+  if (!isShort) ifPossible(() => mkdirSync(place, { mode: 0o700 }));
+  return place;
+}
+
+/** The folder for tmux in `/tmp` is there as long as something of its session runs. A server that listens somewhere else in it keeps it too. */
+function removeTmuxFolder(place: string): void {
+  const socket = tmuxSocketIn(place);
+  if (listensOnMac(socket)) return;
+  ifPossible(() => unlinkSync(socket));
+  ifPossible(() => rmdirSync(dirname(socket)));
+  ifPossible(() => rmdirSync(place));
 }
 
 export interface TmpOnMac {
@@ -162,15 +191,16 @@ export function tmpOnMac(id: string, folder: string, tmp: string, shown: readonl
   const isOurs = (name: string): boolean => entries.get(name)?.owners.has(folder) === true;
   // A command of another session may be about to make what both name.
   const reserved = [...running].flatMap((run) => (run.folder === folder ? [] : [...names].filter((name) => run.names.has(name) && !run.closed.has(name))));
-  const tmux = tmuxFolder(folder, tmp);
+  const forTmux = placeForTmux(folder, tmp);
+  const tmux = forTmux === tmp ? undefined : forTmux;
   const closed = new Set([...entries.keys(), ...reserved].filter((name) => !isOurs(name) && join(TMP, name) !== tmux));
   // It has just been made, and is no other session's.
-  if (tmux?.startsWith(`${TMP}/`) && !entries.has(basename(tmux))) entries.set(basename(tmux), { id: '', owners: new Set() });
+  if (tmux !== undefined && !entries.has(basename(tmux))) entries.set(basename(tmux), { id: '', owners: new Set() });
   return {
     closed,
-    env: tmux === undefined ? {} : { TMUX_TMPDIR: tmux },
+    env: forTmux === undefined ? {} : { TMUX_TMPDIR: forTmux },
     begin: () => {
-      const run: Run = { id, folder, names, closed };
+      const run: Run = { id, folder, names, closed, tmux };
       running.add(run);
       return () => {
         if (!running.has(run)) return;
@@ -180,7 +210,7 @@ export function tmpOnMac(id: string, folder: string, tmp: string, shown: readonl
           // Then the next look tells.
         }
         running.delete(run);
-        if (names.size > 0) noteLeft(run);
+        if (names.size > 0 || tmux !== undefined) noteLeft(run);
       };
     },
     explain: (said) => {

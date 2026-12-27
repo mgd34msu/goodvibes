@@ -1188,7 +1188,7 @@ export function SettingsModal(props: {
                   ) : (
                     <div style={{ maxHeight: 280, overflowY: 'auto' }}>
                       {sessionExposures.map((ex, idx) => (
-                        <div key={`${ex.surface}-${ex.origin}-${idx}`} className="gv-row-between" style={{ fontSize: 12 }}>
+                        <div key={`${ex.surface}-${ex.origin}-${idx}`} className="gv-row-between" style={{ fontSize: 12, alignItems: 'baseline' }}>
                           <span style={LONG_TEXT}><span className="gv-pill">{ex.surface}</span> <code>{ex.origin}</code></span>
                           <span className="gv-muted" style={{ whiteSpace: 'nowrap' }}>{READ_AT.format(ex.at)}</span>
                         </div>

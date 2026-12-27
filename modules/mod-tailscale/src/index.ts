@@ -101,9 +101,12 @@ const hostOf = (hostPort: string): string => hostPort.slice(0, hostPort.lastInde
  */
 async function servedIn(config: Record<string, unknown>, host: () => Promise<string>): Promise<Served[]> {
   const nested = ['Foreground', 'Services'].flatMap((kind) => Object.keys(fieldsOf(config[kind])).map((name) => [kind, name] as const));
-  const all = [await servedInPart(config, [], host)];
+  // The internet gets in at an address when one part says so, also to what another part has open there.
+  const funnels = [config, ...Object.values(fieldsOf(config['Foreground']))].map((part) => fieldsOf(fieldsOf(part)['AllowFunnel']));
+  const isPublic = (hostPort: string): boolean => funnels.some((funnel) => funnel[hostPort] === true);
+  const all = [await servedInPart(config, [], isPublic, host)];
   for (const [kind, name] of nested) {
-    all.push(await servedInPart(fieldsOf(fieldsOf(config[kind])[name]), [kind, name], async () => {
+    all.push(await servedInPart(fieldsOf(fieldsOf(config[kind])[name]), [kind, name], isPublic, async () => {
       const own = await host();
       return kind === 'Services' ? `${name.replace(/^svc:/, '')}${own.replace(/^[^.]*/, '')}` : own;
     }));
@@ -111,9 +114,18 @@ async function servedIn(config: Record<string, unknown>, host: () => Promise<str
   return all.flat();
 }
 
-async function servedInPart(config: Record<string, unknown>, within: readonly string[], host: () => Promise<string>): Promise<Served[]> {
+const isInTerminal = ({ within }: Served): boolean => within[0] === 'Foreground';
+
+/** Those that answer now: as long as a command in a terminal has a port, nothing that stays open by itself answers there. */
+function answering(all: readonly Served[]): Served[] {
+  const inTerminals = new Set(all.filter(isInTerminal).map(({ hostPort }) => hostPort));
+  return all.filter(({ within, hostPort }) => within.length > 0 || !inTerminals.has(hostPort));
+}
+
+async function servedInPart(
+  config: Record<string, unknown>, within: readonly string[], isPublic: (hostPort: string) => boolean, host: () => Promise<string>,
+): Promise<Served[]> {
   const ports = fieldsOf(config['TCP']);
-  const funnel = fieldsOf(config['AllowFunnel']);
   const pages = Object.entries(fieldsOf(config['Web'])).flatMap(([hostPort, site]) => {
     const port = portOf(hostPort);
     const scheme = fieldsOf(ports[port])['HTTP'] === true ? 'http' : 'https';
@@ -124,7 +136,7 @@ async function servedInPart(config: Record<string, unknown>, within: readonly st
         opening: {
           address: new URL(proxy ? path.replace(/\/?$/, '/') : path, `${scheme}://${hostPort}`).href,
           leadsTo: redactLocalText(leadsTo),
-          isPublic: funnel[hostPort] === true,
+          isPublic: isPublic(hostPort),
         },
         off: ['serve', `--${scheme}=${port}`, `--set-path=${path}`, 'off'],
         within,
@@ -140,7 +152,7 @@ async function servedInPart(config: Record<string, unknown>, within: readonly st
   if (forwards.length === 0) return pages;
   const name = await host();
   return [...pages, ...forwards.map(({ port, target, flag }): Served => ({
-    opening: { address: `${name}:${port}`, leadsTo: redactLocalText(target), isPublic: funnel[`${name}:${port}`] === true },
+    opening: { address: `${name}:${port}`, leadsTo: redactLocalText(target), isPublic: isPublic(`${name}:${port}`) },
     off: ['serve', `--${flag}=${port}`, 'off'],
     within,
     hostPort: `${name}:${port}`,
@@ -386,17 +398,20 @@ export class TailscaleService {
   }
 
   async listServed(): Promise<TailscaleOpening[]> {
-    return (await this.served(() => this.ownName())).map(({ opening }) => opening);
+    return answering(await this.served(() => this.ownName())).map(({ opening }) => opening);
   }
 
-  /** Ends one of `listServed` and nothing else: other programs of the person may be open the same way. */
+  /**
+   * Ends one of `listServed` and nothing else: other programs of the person may be open the same way. What waits at this
+   * address for a command in a terminal to end is closed with it, or it would answer there from then on.
+   */
   async serveDisable(address: string): Promise<{ readonly disabled: boolean }> {
     return this.enqueueServe(async () => {
       const own = await this.ownName();
       const isIt = ({ opening }: Served): boolean => opening.address === address;
-      const found = (await this.served(async () => own)).find(isIt);
+      const [found, ...behind] = (await this.served(async () => own)).filter(isIt);
       if (!found) return { disabled: false };
-      if (found.within.length === 0 && (found.path === undefined || hostOf(found.hostPort) === own)) await this.answerTo(found.off);
+      if (behind.length === 0 && found.within.length === 0 && (found.path === undefined || hostOf(found.hostPort) === own)) await this.answerTo(found.off);
       else await this.closeInConfiguration(isIt, async () => own);
       return { disabled: true };
     });
@@ -416,9 +431,9 @@ export class TailscaleService {
     } catch {
       throw new Error('This version of Tailscale can\'t close this address alone. A newer one can: update Tailscale, then close it here.');
     }
-    const found = (await servedIn(config, host)).find(isIt);
-    if (!found) return;
-    takeOut(config, found);
+    const found = (await servedIn(config, host)).filter(isIt);
+    if (found.length === 0) return;
+    for (const one of found) takeOut(config, one);
     const written = await this.runner(['debug', 'localapi', 'POST', 'serve-config', '-'], JSON.stringify(config));
     if (written.timedOut || written.aborted) throw new Error(NO_ANSWER);
     if (written.exitCode !== 0) throw notWritten(written.stdout.trim() || written.stderr.trim(), written.stderr);
@@ -443,9 +458,9 @@ export class TailscaleService {
       } catch {
         return false;
       }
-      const found = (await servedIn(config, host)).find(isIt);
-      if (!found) return false;
-      takeOut(config, found);
+      const found = (await servedIn(config, host)).filter(isIt);
+      if (found.length === 0) return false;
+      for (const one of found) takeOut(config, one);
       let written: Response;
       let said: string;
       try {

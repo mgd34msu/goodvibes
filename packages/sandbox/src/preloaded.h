@@ -7,7 +7,8 @@
  *     -fno-asynchronous-unwind-tables -fno-ident -fvisibility=hidden -fPIC -shared -nostdlib -fuse-ld=lld \
  *     -Wl,--build-id=none -Wl,-z,noexecstack -Wl,-s -o git-steps-x64.so git-steps.c
  *
- * and the same with `--target=aarch64-linux-gnu -mno-outline-atomics` and `-o git-steps-arm64.so`.
+ * and the same with `--target=aarch64-linux-gnu -mno-outline-atomics` and `-o git-steps-arm64.so`. The two of `git-steps.c`, which
+ * are programs as well, need `-Wl,-e,start` before the `-o`.
  */
 typedef unsigned long size;
 
@@ -86,12 +87,9 @@ static size end(char *to, size at) {
 /* The path of this library, from the environment. */
 static const char *own;
 
-/*
- * Takes the variable that `start` begins with out of the environment, and this library too. Not every C library has set
- * `environ` before anything of the program runs, and not every one gives the third value then.
- */
-static void take_out(char **given, const char *start, const char **into) {
-  char **from = environ ? environ : given, **to = from;
+/* Takes the variable that `start` begins with out of these, and this library too. */
+static void take_out_of(char **from, const char *start, const char **into) {
+  char **to = from;
   for (; *from; from++) {
     char *value;
     if ((value = after(*from, start))) { *into = value; continue; }
@@ -106,3 +104,9 @@ static void take_out(char **given, const char *start, const char **into) {
   }
   *to = 0;
 }
+
+/*
+ * The same for the environment of this program. Not every C library has set `environ` before anything of the program runs, and
+ * not every one gives the third value then.
+ */
+static void take_out(char **given, const char *start, const char **into) { take_out_of(environ ? environ : given, start, into); }

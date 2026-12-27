@@ -2,6 +2,7 @@ import { HAS_NO_RIGHT_TO_LINKS } from './git-dir.ts';
 import { BUN_ANSWERS, BUN_CALLS, HELPER } from './mount-helper.ts';
 import { LANDLOCK_HAS_SCOPES, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
 import { KEEP_FOLDER } from './own-bun.ts';
+import { BUN_PROCESS_FILES, SAID_OF_PROCESS } from './process-files.ts';
 import { BUN_SIGNALS } from './signal-answers.ts';
 import { BUN_TREES } from './tree-answers.ts';
 
@@ -57,10 +58,11 @@ const argv = rest.slice(Number(count));
 const plain = (text) => (text.includes("\\") ? text.replace(/\\(.)/g, (_, char) => (char === "n" ? "\n" : char)) : text);
 const written = (text) => text.replace(/[\\\n]/g, (char) => (char === "\n" ? "\\n" : "\\\\"));
 
-let [every, scope, hasRight, databases, shared, names, takenAt, tmux, startsIn, cover, session, hasLauncher] = [(1 << 13) - 1, 0n, false, null];
+let [every, scope, hasRight, databases, shared, memoryFolder, names, takenAt, tmux, startsIn, cover, session, hasLauncher] = [(1 << 13) - 1, 0n, false, null];
 const covered = new Set();
 const [rules, held, outer, pools, gits] = [[], [], [], [], []];
 const WITHOUT_LINKS = /${HAS_NO_RIGHT_TO_LINKS}/;
+const OF_PROCESS = new RegExp(${JSON.stringify(SAID_OF_PROCESS)});
 const env = new Map(environment().map((one) => { const cut = one.indexOf("="); return [one.slice(0, cut), one.slice(cut + 1)]; }));
 env.delete("BUN_BE_BUN");
 // Back to the folder that the shell above has kept.
@@ -85,7 +87,8 @@ const noteHeld = (kind, value) => {
 };
 for (const [kind, value] of readLines(rest.slice(0, Number(count)).join(""))) {
   if (noteHeld(kind, value)) continue;
-  if (kind === "shared") held.push(shared = { path: value, never: new Map(), own: new Map() });
+  if (kind === "shared") held.push(shared = { path: value, never: new Map(), own: new Map(), mark: "" });
+  else if (kind === "memory") held.push(memoryFolder = { path: value, never: new Map(), own: new Map(), mark: "shm/" });
   else if (kind === "above") outer.push([value, ""]);
   else if (kind === "instead") outer.at(-1)[1] = value;
   else if (kind === "names") names = value;
@@ -185,11 +188,11 @@ const giveRights = (sayTo, stores, own) => {
       if (!s.isFolder) holds.add(f.path);
     }
   }
-  for (const [name, id] of own) {
-    const open = call("openat", -100, shared.path + "/" + name, 0x280000 | n.nofollow, 0);
+  for (const [path, id] of own) {
+    const open = call("openat", -100, path, 0x280000 | n.nofollow, 0);
     if (open < 0) continue;
     const now = idOf(open);
-    if (now?.id === id && now.kind !== 0o120000 && give(set, open, RIGHTS.rw[now.kind === 0o040000 ? 0 : 1])) has.add(shared.path + "/" + name);
+    if (now?.id === id && now.kind !== 0o120000 && give(set, open, RIGHTS.rw[now.kind === 0o040000 ? 0 : 1])) has.add(path);
     call("close", open);
   }
   if (env.has("PATH")) env.set("PATH", env.get("PATH").split(":").filter((folder) => isOfUse(folder, has, holds)).join(":"));
@@ -337,14 +340,19 @@ const openNames = () => {
     call("close", list);
   }
 };
-const splitLine = (line) => { const cut = line.indexOf(" "); return [line.slice(0, cut), plain(line.slice(cut + 1))]; };
+// What a thing is known by, the folder it is in, and its name there.
+const splitLine = (line) => {
+  const cut = line.indexOf(" ");
+  const name = plain(line.slice(cut + 1));
+  return [line.slice(0, cut), ...(memoryFolder && name.startsWith("shm/") ? [memoryFolder, name.slice(4)] : [shared, name])];
+};
 const shortenNames = () => {
   if ((stat(names)?.size ?? 0) < 1 << 16) return;
   const list = openNames();
   if (list < 0) return;
   const lines = (readText(names) ?? "").split("\n").slice(0, -1);
   // What another command is just about to make isn't there yet.
-  const right = lines.filter((line, i) => { const [id, name] = splitLine(line); return i >= lines.length - 100 || idOf(shared.path + "/" + name)?.id === id; });
+  const right = lines.filter((line, i) => { const [id, f, name] = splitLine(line); return i >= lines.length - 100 || idOf(f.path + "/" + name)?.id === id; });
   const next = call("open", names + ".next", 0o2001101, 0o600);
   const text = Buffer.from(right.map((line) => line + "\n").join(""), "latin1");
   if (next >= 0 && call("write", next, text, text.length) === text.length) call("rename", names + ".next", names);
@@ -358,14 +366,14 @@ const readNames = () => {
   if (s.size <= namesRead) return;
   const text = readText(names) ?? "";
   const end = text.lastIndexOf("\n") + 1;
-  for (const line of text.slice(namesRead, end).split("\n").slice(0, -1)) { const [id, name] = splitLine(line); shared.own.set(name, id); }
+  for (const line of text.slice(namesRead, end).split("\n").slice(0, -1)) { const [id, f, name] = splitLine(line); f.own.set(name, id); }
   namesRead = end;
 };
 const claim = (f, name, id) => {
   if (!f.own) return true;
   const list = openNames();
   if (list < 0) return false;
-  const line = Buffer.from(id + " " + written(name) + "\n", "latin1");
+  const line = Buffer.from(id + " " + f.mark + written(name) + "\n", "latin1");
   const isWritten = call("write", list, line, line.length) === line.length;
   call("close", list);
   if (isWritten) f.own.set(name, id);
@@ -381,7 +389,8 @@ if (names !== undefined) { shortenNames(); readNames(); }
 if (tmux !== undefined && does("mkdir", tmux, 0o700)) claim(shared, tmux.slice(shared.path.length + 1), idOf(tmux)?.id);
 {
   const stores = pools.map((pool) => [pool.path, namesOf(pool)]);
-  const text = Buffer.from(JSON.stringify([stores, [...(shared?.own ?? [])]]) + "\n", "latin1");
+  const own = [shared, memoryFolder].flatMap((f) => (f ? [...f.own].map(([name, id]) => [f.path + "/" + name, id]) : []));
+  const text = Buffer.from(JSON.stringify([stores, own]) + "\n", "latin1");
   for (let at = 0; at < text.length;) {
     const count = call("write", said, text.subarray(at), text.length - at);
     if (count <= 0) call("exit", 126);
@@ -614,16 +623,16 @@ const isThere = (found) => {
 const toldTaken = new Set();
 const tellTaken = (f, name, path = f.path + "/" + name) => {
   // Everybody shares the last ones.
-  if (!f.own || takenAt === undefined || toldTaken.has(name) || toldTaken.size >= 20 || /^\.[\w-]+-unix$/.test(name)) return;
+  if (!f.own || takenAt === undefined || toldTaken.has(f.mark + name) || toldTaken.size >= 20 || /^\.[\w-]+-unix$/.test(name)) return;
   // The project or another folder of the command can lie in there too.
   const its = [...rules.filter(([kind]) => kind === "ro" || kind === "rw").map(([, path]) => path), ...held.filter(({ own }) => !own).map(({ path }) => path)];
   if (its.some((one) => (path + "/").startsWith(one + "/") || (one + "/").startsWith(path + "/"))) return;
   // Whoever it belongs to: no folder is made where one is, and nothing deleted where nothing is.
   const [number, s] = [request.readInt32LE(16), lstat(path)];
   if ((s ? s.isFolder ? [n.mkdir, n.mkdirat] : [] : [n.unlink, n.unlinkat, n.rmdir]).includes(number)) return;
-  toldTaken.add(name);
+  toldTaken.add(f.mark + name);
   const out = call("open", takenAt, 0o2002101, 0o600);
-  const line = Buffer.from(written(name) + "\n", "latin1");
+  const line = Buffer.from(f.mark + written(name) + "\n", "latin1");
   if (out >= 0) { call("write", out, line, line.length); call("close", out); }
 };
 
@@ -788,8 +797,10 @@ const openHere = (id, folder, at, flags) => {
   if (!text || !hasNew && !terminals.length && !(flags & (3 | n.directory)) && !folderName.test(text) && !(hasWorktrees && text.endsWith("/.git"))) return;
   const open = refer(folder, at, flags, text);
   let path = "/proc/self/fd/" + open;
+  let sandbox;
   const s = open < 0 ? null : stat(path);
   if (!s) return;
+  const whose = s.isFile && flags & 3 ? OF_PROCESS.exec(readlink(path) ?? "")?.[1] : undefined;
   if (s.isFolder) {
     if (flags & 0o103) return;
     const which = folderKey(s);
@@ -799,12 +810,16 @@ const openHere = (id, folder, at, flags) => {
   } else if (s.device) {
     path = terminal(open, s);
     if (!path) return;
+  } else if (whose) {
+    if (!isMine(Number(whose))) return;
+    sandbox = aboveSandboxOf(whose);
   } else {
     const copy = s.isFile ? settingsAt(open, flags & 3) : null;
     if (!copy && (!s.isFile || !(hasWorktrees && !(flags & 3) && isOfWorktree(readlink(path) ?? "")) && !placeOfOpen(open, Boolean(flags & 3)))) return;
     path = copy ?? path;
   }
-  const shown = call("openat", -100, path, flags & ~(n.nofollow | 0o100) | 0x80100, 0);
+  const how = flags & ~(n.nofollow | 0o100) | 0x80100;
+  const shown = sandbox === undefined ? call("openat", -100, path, how, 0) : openInSandbox(sandbox, path, how);
   if (shown < 0) return error;
   if (path.endsWith("/ptmx")) noteTerminal(path, shown);
   return handOver(id, shown, flags);
@@ -1048,7 +1063,7 @@ const actMore = (number, given, how) => {
   }
   return answerSignal(number, false, given);
 };
-${BUN_SIGNALS}
+${BUN_SIGNALS}${BUN_PROCESS_FILES}
 // Landlock has no rights for this. So it is done here, where the command may write.
 const changeMode = (folder, at, mode, flags) => {
   const text = textAt(at);

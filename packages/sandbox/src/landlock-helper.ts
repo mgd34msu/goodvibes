@@ -8,6 +8,7 @@ import { BUN_LANDLOCK, SHELL_WAITS } from './landlock-bun.ts';
 import { BUN_START, HELPER, PERL_ANSWERS, PERL_OPEN } from './mount-helper.ts';
 import { callsForLandlock, LANDLOCK_HAS_SCOPES, LANDLOCK_HAS_SOCKETS, PERL } from './mounts.ts';
 import { LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
+import { PERL_PROCESS_FILES, SAID_OF_PROCESS } from './process-files.ts';
 import { PERL_SIGNALS_WHEN_NEEDED } from './signal-answers.ts';
 import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
 
@@ -24,13 +25,15 @@ import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
  *   hold something closed. It can be made, and is `held` then.
  * - `shared`: a folder that belongs to nobody. What the commands of the session have made there is theirs, by the number
  *   and the time of birth of each thing, as `names` lists them. Everything else is closed. Names that the command wanted
- *   to use and that are taken are written to `taken`.
+ *   to use and that are taken are written to `taken`. `memory` is another one: `/dev/shm`, whose names have `shm/` in front in
+ *   both lists.
  * - `trees`: the folder with the worktrees of a repository. Of all but the command's own, the command has no rights to
  *   anything, so each change comes here (`tree-answers.ts`).
  * - `git`: a Git folder outside the project. In some folders there, no link can be made (`WITHOUT_LINKS`): the command has
  *   every right but that one, and none is made for it here.
  *
- * It is also asked where a signal may go (`signal-answers.ts`).
+ * It is also asked where a signal may go (`signal-answers.ts`). And it opens what a program says about its own processes
+ * (`process-files.ts`).
  *
  * Every other call goes on as if nobody had looked, and Landlock decides. So nothing closed depends on this process.
  *
@@ -52,12 +55,14 @@ export const PERL_LANDLOCK = String.raw`# ${HELPER}
 my ($numbers, $filter, $parts) = splice @ARGV, 0, 3;
 my %n;
 { my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }
-my ($itself, $rights, @rules, @held, @above, @pools, $shared, $names, $names_read, $names_number, $taken, $tmux, $databases, $cover, %covered, $scope, $has_right, $start, @gits, $session, $has_launcher) = ('', (1 << 13) - 1);
+my ($itself, $rights, @rules, @held, @above, @pools, $shared, $memory, $names, $names_read, $names_number, $taken, $tmux, $databases, $cover, %covered, $scope, $has_right, $start, @gits, $session, $has_launcher) = ('', (1 << 13) - 1);
 my $without_links = qr{${HAS_NO_RIGHT_TO_LINKS}};
+my $of_process = qr{${SAID_OF_PROCESS}};
 for (split /\n/, join '', splice @ARGV, 0, $parts) {
   my ($kind, $value) = read_line($_);
   next if note_held($kind, $value);
-  if ($kind eq 'shared') { push @held, $shared = { path => $value, never => {}, own => {} } }
+  if ($kind eq 'shared') { push @held, $shared = { path => $value, never => {}, own => {}, mark => '' } }
+  elsif ($kind eq 'memory') { push @held, $memory = { path => $value, never => {}, own => {}, mark => 'shm/' } }
   elsif ($kind eq 'above') { push @above, [$value, ''] }
   elsif ($kind eq 'instead') { $above[-1][1] = $value }
   elsif ($kind eq 'names') { $names = $value }
@@ -317,11 +322,11 @@ sub rules {
       $holds{$f->{path}} = 1 if !$is_folder;
     }
   }
-  if ($shared) {
-    read_names();
-    my $own = $shared->{own};
+  read_names() if $shared;
+  for my $f (grep { $_ } $shared, $memory) {
+    my $own = $f->{own};
     for (keys %$own) {
-      my ($path, $was) = ("$shared->{path}/$_", $own->{$_});
+      my ($path, $was) = ("$f->{path}/$_", $own->{$_});
       my $open = syscall($n{openat}, -100, $path, 0x280000 | $n{nofollow}, 0);
       next if $open < 0;
       my ($id, $mode) = id_of($open);
@@ -489,10 +494,13 @@ sub shorten_names {
     chomp;
     my ($id, $name) = split / /, $_, 2;
     $name =~ s/\\(.)/$1 eq 'n' ? "\n" : $1/ge;
-    print $out "$_\n" if $sure-- <= 0 || (id_of("$shared->{path}/$name") // '') eq $id;
+    my $f = shared_with($name);
+    print $out "$_\n" if $sure-- <= 0 || (id_of("$f->{path}/$name") // '') eq $id;
   }
   close $out and rename "$names.next", $names;
 }
+# Which folder a name on the list is in. The name is the one there from then on.
+sub shared_with { return $memory && $_[0] =~ s{\Ashm/}{} ? $memory : $shared }
 sub read_names {
   open my $in, '<', $names or return;
   my $number = (stat $in)[1];
@@ -505,13 +513,14 @@ sub read_names {
     $names_read = tell $in;
     my ($id, $name) = split / /, $_, 2;
     $name =~ s/\\(.)/$1 eq 'n' ? "\n" : $1/ge if index($name, '\\') >= 0;
-    $shared->{own}{$name} = $id;
+    my $f = shared_with($name);
+    $f->{own}{$name} = $id;
   }
 }
 sub claim {
   my ($f, $name, $id) = @_;
   return 1 unless $f->{own};
-  (my $text = $name) =~ s/([\\\n])/$1 eq "\n" ? '\\n' : '\\\\'/ge;
+  (my $text = "$f->{mark}$name") =~ s/([\\\n])/$1 eq "\n" ? '\\n' : '\\\\'/ge;
   my $list = open_names();
   $list && syswrite $list, "$id $text\n" or return 0;
   $f->{own}{$name} = $id;
@@ -756,8 +765,9 @@ my %told_taken;
 sub tell_taken {
   my ($f, $name, $path) = @_;
   # Everybody shares the last ones.
-  return if !$f->{own} || !defined $taken || $told_taken{$name} || keys %told_taken >= 20 || $name =~ /\A\.[\w-]+-unix\z/;
+  return if !$f->{own} || !defined $taken || $told_taken{"$f->{mark}$name"} || keys %told_taken >= 20 || $name =~ /\A\.[\w-]+-unix\z/;
   $path //= "$f->{path}/$name";
+  $name = "$f->{mark}$name";
   # The project or another folder of the command can lie in there too.
   my @its = ((map { $_->[0] =~ /\Ar[ow]\z/ ? $_->[1] : () } @rules), (map { $_->{own} ? () : $_->{path} } @held));
   return if grep { index("$path/", "$_/") == 0 || index("$_/", "$path/") == 0 } @its;
@@ -935,6 +945,7 @@ sub open_here {
   my $open = refer($folder, $at, $flags) // return;
   my $path = "/proc/self/fd/$open";
   my @s = stat $path or return;
+  my $sandbox;
   if (-d _) {
     my $which = "$s[0] $s[1]";
     return if $flags & 0103;
@@ -945,10 +956,12 @@ sub open_here {
     }
   } elsif (-c _) { $path = terminal($open, @s) // return }
   elsif (!-f _) { return }
+  elsif ($flags & 3 && (readlink($path) // '') =~ $of_process) { my $who = $1; return unless is_its_process($who); $sandbox = above_sandbox_of($who) }
   elsif (defined(my $copy = settings_at($open, $flags & 3))) { $path = $copy }
   elsif ($has_worktrees && !($flags & 3) && is_of_worktree(readlink($path) // '')) {}
   else { return unless () = place_of_open($open, $flags & 3) }
-  $open = syscall($n{openat}, -100, $path, $flags & ~($n{nofollow} | 0100) | 0x80100, 0);
+  my $how = $flags & ~($n{nofollow} | 0100) | 0x80100;
+  $open = defined $sandbox ? open_in_sandbox($sandbox, $path, $how) : syscall($n{openat}, -100, $path, $how, 0);
   return $! + 0 if $open < 0;
   note_terminal($path, $open) if $path =~ m{/ptmx\z};
   my $value = hand_over($id, $open, $flags);
@@ -1235,7 +1248,7 @@ sub act_more {
   return change_mode($here, @given[0, 1], 0) if defined $n{chmod} && $number == $n{chmod};
   return about_signal($number, 0, @given);
 }
-${PERL_SIGNALS_WHEN_NEEDED}
+${PERL_SIGNALS_WHEN_NEEDED}${PERL_PROCESS_FILES}
 # Landlock has no rights for this. So it is done here, where the command may write.
 sub change_mode {
   my ($folder, $at, $mode, $flags) = @_;

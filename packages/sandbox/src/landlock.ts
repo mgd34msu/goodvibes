@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
 import { ContainmentUnavailableError } from './backends.ts';
-import { otherBrowserFolders } from './browser-profiles.ts';
+import { browserHome, otherBrowserFolders } from './browser-profiles.ts';
 import { DATABASE_SOCKETS, databaseSockets } from './database-sockets.ts';
 import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
@@ -324,7 +324,7 @@ export function buildLandlockWrappedCommand(
     readonly worktrees?: ReadonlyMap<string, string> | undefined;
     /** The Git folders outside the project that the command may write to. */
     readonly gitFolders?: readonly string[] | undefined;
-    /** Only with `helper`: what the commands of a session have in `/tmp`. */
+    /** Only with `helper`: what the commands of a session have in `/tmp` and `/dev/shm`. */
     readonly shared?: SharedTmp | undefined;
   },
 ): string[] {
@@ -441,6 +441,8 @@ export function buildLandlockWrappedCommand(
   // can read of them, such as the command line, is readable.
   // NEVER grant `/dev` root (Landlock traverses mountpoints, which would grant read/list access to
   // `/dev/shm`, `/dev/mqueue`, and `/dev/pts`), only explicit safe character device nodes.
+  // What processors and other devices there are is asked by whatever wants to use them: browsers don't start when they see
+  // that there is a list of graphics cards and can't read it.
   for (const sysRo of [
     '/usr',
     '/lib',
@@ -449,6 +451,8 @@ export function buildLandlockWrappedCommand(
     '/sbin',
     '/etc',
     '/proc',
+    '/sys/devices',
+    '/sys/bus/pci/devices',
     '/dev/null',
     '/dev/zero',
     '/dev/full',
@@ -715,6 +719,7 @@ export function buildLandlockWrappedCommand(
   for (const path of [...(options.gitCommand?.writable ?? []), ...(options.forGit?.writes ?? [])]) rwSet.add(path);
   // Git gives up when it can't open the person's own settings, so it gets others in their place.
   const globalGitSettings = options.forGit?.settings ?? (options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null');
+  const ownBrowserHome = options.ownHome ? {} : browserHome(tmpTarget);
   const withoutLinks = new Set(options.helper ? [] : options.gitFolders?.flatMap(foldersWithoutLinks));
   const config = (): string => JSON.stringify({
     ro: [...roSet],
@@ -725,7 +730,7 @@ export function buildLandlockWrappedCommand(
     abi: options.abiVersion,
     filter: callsForLandlock(options.abiVersion)?.[options.signalHelper ? 'withoutLocal' : 'unanswered'] ?? '',
     tmpdir: tmpTarget,
-    env: { GIT_CONFIG_GLOBAL: globalGitSettings, ...options.gitCommand?.env },
+    env: { GIT_CONFIG_GLOBAL: globalGitSettings, ...ownBrowserHome, ...options.gitCommand?.env },
     ...(options.gitCommand ? { first: options.gitCommand.folder } : {}),
   });
   const grantGitFoldersInFixed = (): void => {
@@ -780,6 +785,7 @@ export function buildLandlockWrappedCommand(
       ...(options.isCheckedCwd ? [['cwd', realCwd] as const] : []),
       ['tmpdir', tmpTarget],
       ['set', `GIT_CONFIG_GLOBAL=${globalGitSettings}`],
+      ...Object.entries(ownBrowserHome).map(([name, value]) => ['set', `${name}=${value}`] as const),
       ...(options.settingsCover
         ? [['cover', options.settingsCover.file] as const, ...[...options.settingsCover.places].filter((path) => existsSync(path)).map((path) => ['covered', path] as const)]
         : []),
@@ -803,6 +809,7 @@ export function buildLandlockWrappedCommand(
             ['shared', options.shared.path] as const,
             ['names', options.shared.names] as const,
             ['taken', options.shared.taken] as const,
+            ...(options.shared.memory ? [['list', options.shared.memory] as const, ['memory', options.shared.memory] as const] : []),
             // The name tmux would take in `/tmp` belongs to the person's own one, if that is running. No path to a socket is
             // longer than 107 bytes.
             Buffer.byteLength(join(tmpTarget, `tmux-${process.getuid?.() ?? 0}`, 'default')) < 108

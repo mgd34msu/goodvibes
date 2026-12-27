@@ -191,15 +191,15 @@ sub tell_foreign {
 
 export const PERL_SIGNALS_WHEN_NEEDED = String.raw`
 my $has_signals;
-sub about_signal {
-  if (!$has_signals++) {
-    # What it uses has to be named here.
-    my @in_use = (\%n, \$asker, \$first, \$scope, \$session, \$taken, \@opened);
-    eval <<'END_OF_SIGNALS' . '; 1' or print STDERR $@;
+sub about_signal { read_signals(); return answer_signal(@_) }
+sub is_its_process { read_signals(); return is_mine(@_) }
+sub read_signals {
+  return if $has_signals++;
+  # What it uses has to be named here.
+  my @in_use = (\%n, \$asker, \$first, \$scope, \$session, \$taken, \@opened);
+  eval <<'END_OF_SIGNALS' . '; 1' or print STDERR $@;
 ${PERL_SIGNALS}
 END_OF_SIGNALS
-  }
-  return answer_signal(@_);
 }
 `;
 

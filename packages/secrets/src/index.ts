@@ -385,9 +385,13 @@ function isStructuredSecretKeyHint(keyHint: string): boolean {
   return false;
 }
 
+/** Whether a secret can have this name. An empty text or a reference to another store, for example, can't be one. */
+export const canBeStoredAs = (key: string): boolean =>
+  SECRET_KEY_RE.test(key) && key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
+
 function validateSecretKey(raw: string): string {
   const key = raw.trim();
-  if (!SECRET_KEY_RE.test(key) || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+  if (!canBeStoredAs(key)) {
     throw new Error(`Invalid secret key format: "${key.slice(0, 32)}"`);
   }
   return key;

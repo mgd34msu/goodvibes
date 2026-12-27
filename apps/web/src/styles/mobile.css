@@ -139,20 +139,12 @@
   .gv-topbar {
     min-height: var(--header-h-phone);
     overflow: hidden;
-    padding: env(safe-area-inset-top, 0px) 10px 0;
-    gap: 8px;
+    padding-inline: 10px;
+    column-gap: 8px;
   }
 
-  /* The title gives way first, and never the button for the list of chats. What finds no room goes to a second line. */
-  .gv-topbar-group:first-child {
-    flex: 1 1 44px;
-    min-width: 44px;
-  }
-  .gv-topbar-group:last-child {
-    flex: 0 1 auto;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-  }
+  /* The title gives way first, but not the whole of it */
+  .gv-topbar-group:first-child { flex-basis: 88px; }
 
   .gv-topbar-secondary {
     display: none;

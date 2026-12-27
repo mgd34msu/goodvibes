@@ -1,7 +1,7 @@
 /** Moving a chat to GoodVibes on another computer, saving it as a file and taking in one from there. */
 import { useEffect, useRef, useState } from 'react';
 import { ArrowRightLeft, Download, Square } from 'lucide-react';
-import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
+import { linkedNow, noLongerLinked, type GoodVibesClient, type LinkedComputer, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import {
   HANDOVER_WORDS as WORDS,
   howFarMoved,
@@ -15,19 +15,13 @@ import {
 } from '@goodvibes/client-runtime/chat-handover';
 import type { SessionRecord } from '@goodvibes/contracts';
 import { saveChatFile, takeInChatFile, useChatFile } from '../lib/chat-files.ts';
-import { isRead, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SecretInput } from './SecretInput.tsx';
-
-interface LinkedComputer {
-  readonly id: string;
-  readonly label: string;
-  readonly enabled: boolean;
-}
 
 /** Stands for a computer that is not linked. */
 const BY_ADDRESS = '';
@@ -47,17 +41,23 @@ function FileLine({ file, does }: { readonly file: ChatFileNow; readonly does: '
   );
 }
 
-export function ChatMove({ client, call, isConnected, session, onNotify }: {
+export function ChatMove({ client, call, isConnected, changes, session, onNotify }: {
   readonly client: GoodVibesClient | null;
   /** Asks for the passkey when the host wants that. */
   readonly call: ProgramRpcCall;
   readonly isConnected: boolean;
+  /** Another number whenever a computer was linked or a link was ended. */
+  readonly changes: number | undefined;
   readonly session: Pick<SessionRecord, 'id' | 'status'>;
   readonly onNotify: Notify;
 }) {
   const { id: sessionId, status } = session;
   const [links, setLinks] = useState<readonly LinkedComputer[]>([]);
-  const [linkId, setLinkId] = useState<string>();
+  /**
+   * The linked computer the chat goes to; `null` for one that isn't linked. It begins with the first one, and is changed
+   * by the person alone: when its link is ended meanwhile, neither another one nor the address takes its place.
+   */
+  const [to, setTo] = useState<LinkedComputer | null>();
   const [address, setAddress] = useState('');
   const [token, setToken] = useState('');
   const [withFiles, setWithFiles] = useState(true);
@@ -70,21 +70,20 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
   const { run } = useClientCalls(client, onNotify);
   const { act, isBusy } = useAct(client, onNotify, () => {
     setLinks([]);
-    setLinkId(undefined);
+    setTo(undefined);
     setToken('');
     setMoveNow(undefined);
   });
   const isOnTheWay = moveNow !== undefined || isBusy;
 
-  const loadLinks = (why?: WhyRead): Promise<void> => read<{ readonly links: readonly LinkedComputer[] }>(
-    'links', 'peers.listLinks', {}, (answer) => setLinks(answer.links.filter(({ enabled }) => enabled)), why,
-  );
+  const loadLinks = (why: WhyRead): void => void read<{ readonly links: readonly LinkedComputer[] }>('links', 'peers.listLinks', { includeRevoked: false }, (answer) => {
+    setLinks(answer.links);
+    setTo((now) => (now === undefined ? answer.links[0] : now));
+  }, why);
   const loadMove = (): Promise<void> => read<{ readonly value: MovesNow | null }>(
     'move', 'settings.get', { key: MOVES_SETTING }, ({ value }) => setMoveNow(value?.[sessionId]),
   );
-  useEffect(() => {
-    if (isConnected) void loadLinks();
-  }, [client, isConnected]);
+  useReadingByItself(client, isConnected, changes, loadLinks);
   useEffect(() => {
     if (!isConnected) return undefined;
     void loadMove();
@@ -93,9 +92,9 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
     return () => clearInterval(timer);
   }, [client, isConnected, sessionId, status, isOnTheWay]);
 
-  // As long as nothing is chosen, the first linked computer is.
-  const chosen = links.find(({ id }) => id === linkId) ?? (linkId === undefined ? links[0] : undefined);
-  const isReady = chosen !== undefined || (address.trim() !== '' && token.trim() !== '');
+  const chosen = linkedNow(links, to);
+  const ended = to && !chosen ? to : undefined;
+  const isReady = chosen !== undefined || (!ended && address.trim() !== '' && token.trim() !== '');
   const move = async (): Promise<void> => {
     const emptied = emptiedSince();
     wasKept.current = false;
@@ -126,25 +125,44 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
       <div className="gv-card gv-dest-stack" style={{ gap: 8 }}>
         <strong className="gv-row"><ArrowRightLeft size={13} /> {WORDS.move}</strong>
         <div className="gv-muted" style={SMALL}>{WORDS.aboutMoving}</div>
-        {!readings['links']?.isOff && <ReadingLine reading={readings['links']} what="Your linked computers" onLoad={() => void loadLinks({ isByPerson: true })} />}
-        {(readings['links']?.isOff || isRead(readings['links'])) && links.length === 0 && (
+        {!readings['links']?.isOff && <ReadingLine reading={readings['links']} what="Your linked computers" onLoad={() => loadLinks({ isByPerson: true })} />}
+        {ended && <div role="status" style={{ ...SMALL, overflowWrap: 'anywhere' }}>{noLongerLinked(ended.label)}</div>}
+        {(readings['links']?.isOff || isRead(readings['links'])) && links.length === 0 && !ended && (
           <div className="gv-muted" style={SMALL}>No computer is linked. You can link one in Places, under Machines, Linked Computers, or give its address here.</div>
         )}
-        {links.length > 0 && (
+        {(links.length > 0 || ended) && (
           <Field label={WORDS.to}>
-            <select className="gv-select" value={chosen?.id ?? BY_ADDRESS} onChange={(event) => setLinkId(event.target.value)}>
+            <select className="gv-select" value={(chosen ?? ended)?.id ?? BY_ADDRESS} onChange={(event) => setTo(links.find(({ id }) => id === event.target.value) ?? null)}>
+              {ended && <option value={ended.id}>{ended.label}</option>}
               {links.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
               <option value={BY_ADDRESS}>{WORDS.notLinked}</option>
             </select>
           </Field>
         )}
-        {!chosen && (
+        {!to && (
           <Field label={WORDS.address}>
-            <input {...AS_TYPED} className="gv-input" placeholder={WORDS.example} value={address} onChange={(event) => setAddress(event.target.value)} />
+            <input
+              {...AS_TYPED}
+              className="gv-input"
+              placeholder={WORDS.example}
+              value={address}
+              onChange={(event) => {
+                setAddress(event.target.value);
+                setTo(null);
+              }}
+            />
           </Field>
         )}
-        <Field label={WORDS.token} help={chosen ? WORDS.aboutToken : undefined}>
-          <SecretInput className="gv-input gv-mono" autoComplete="new-password" value={token} onText={setToken} />
+        <Field label={WORDS.token} help={to ? WORDS.aboutToken : undefined}>
+          <SecretInput
+            className="gv-input gv-mono"
+            autoComplete="new-password"
+            value={token}
+            onText={(text) => {
+              setToken(text);
+              setTo((now) => now ?? null);
+            }}
+          />
         </Field>
         <label className="gv-check-label">
           <input type="checkbox" checked={withFiles} onChange={(event) => setWithFiles(event.target.checked)} />

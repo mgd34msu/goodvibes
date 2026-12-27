@@ -168,6 +168,9 @@ function mapPeerLinkRow(r: PeerLinkRow): PeerLinkRecord {
 }
 
 export class PeerLinkStore {
+  /** Called when a computer is linked or a link is ended. */
+  onListChanged: (() => void) | undefined;
+
   constructor(private readonly db: Database) {
     runSchemaMigrations(this.db, 'mod-peer-links', MOD_PEER_LINKS_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
@@ -218,6 +221,7 @@ export class PeerLinkStore {
       INSERT INTO mod_peer_links (id, label, url, link_origin, mode_ceiling, token_hash, enabled, created_at, revoked_at, allow_insecure_http)
       VALUES (?, ?, ?, ?, ?, ?, 1, ?, NULL, ?)
     `).run(id, label, url, linkOrigin, modeCeiling, tokenHash, createdAt, allowInsecureHttp ? 1 : 0);
+    this.onListChanged?.();
     return {
       link: {
         id,
@@ -345,8 +349,10 @@ export class PeerLinkStore {
   }
 
   revokeLink(linkId: string): boolean {
-    return this.db.query('UPDATE mod_peer_links SET enabled = 0, revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
+    const isRevoked = this.db.query('UPDATE mod_peer_links SET enabled = 0, revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
       .run(Date.now(), linkId).changes > 0;
+    if (isRevoked) this.onListChanged?.();
+    return isRevoked;
   }
 }
 
@@ -386,7 +392,12 @@ export function createPeerLinksModule(
     setup(ctx) {
       const ns = ctx.getStorageNamespace?.();
       ns?.registerOwnedTables(['mod_peer_links']);
-      onStoreReady?.(getStore());
+      const tellOfChange = (): void => ctx.listChanged?.('linkedComputers');
+      const activeStore = getStore();
+      activeStore.onListChanged = tellOfChange;
+      onStoreReady?.(activeStore);
+      // The open pages say that this is switched off, until they read the list again
+      tellOfChange();
       ctx.registerRpc({
         method: 'peers.rpc',
         riskClass: 'admin',

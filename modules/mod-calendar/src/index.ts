@@ -68,7 +68,7 @@ import {
 } from './ics-parts.ts';
 import { createIcsTimeReader, type IcsTime, type IcsTimeReader } from './ics-times.ts';
 import { CUT_RULE, exportEventsToIcs, foldIcsLine, writeIcs, type FileEvent } from './ics-writing.ts';
-import { asSyncError, CalendarSyncError, NotWantedError, partlySynced, refusedSync } from './sync-errors.ts';
+import { asSyncError, CALENDAR_IS_GONE, CalendarSyncError, NotWantedError, partlySynced, refusedSync } from './sync-errors.ts';
 import { accountOf, FIRST_CALENDAR, FROM_ENVIRONMENT, isFirstCalendar, SyncMarks, syncKey, type SyncedCalendar } from './sync-marks.ts';
 import { expandRruleOccurrences, MAX_RRULE_LENGTH, startsOfSeries, type DatedEvent } from './recurrence.ts';
 import {
@@ -2880,7 +2880,7 @@ export class CalendarStore {
     if (!resp.ok) {
       const { text } = await readBoundedTextStream(resp, 64 * 1024);
       if (resp.status === 403 && /rateLimitExceeded|quotaExceeded/i.test(text)) throw refusedSync('Google', 429, whatNow);
-      throw refusedSync('Google', resp.status, whatNow);
+      throw refusedSync('Google', resp.status, whatNow, CALENDAR_IS_GONE);
     }
     const at = Date.parse(resp.headers.get('date') ?? '');
     const data = await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Google') as T;
@@ -3277,7 +3277,7 @@ export class CalendarStore {
       }
       const place = ev.location ? ` (${ev.location})` : '';
       const notes = notesOf(ev);
-      const shownNotes = notes.length > notesRoom ? `${notes.slice(0, notesRoom).trimEnd()}…` : notes;
+      const shownNotes = notes.length > notesRoom ? `${firstChars(notes, notesRoom).trimEnd()}…` : notes;
       isNoteCut ||= shownNotes !== notes;
       const unread = ev.unreadRule ? ` It repeats, but its other dates can't be worked out from its rule: ${ev.rrule}.` : '';
       lines.push(`- ${describeWhen(ev, zone)}: ${ev.cancelled ? 'CANCELLED: ' : ''}${ev.title}${place} [${keptIn ? `in "${keptIn}"` : `id ${id}`}]${unread}${notes && ` Notes: ${shownNotes}`}`);

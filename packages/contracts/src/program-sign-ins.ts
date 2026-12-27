@@ -284,6 +284,21 @@ export interface McpServerStanding extends McpServerSignIn {
   readonly leftOutTools?: readonly McpLeftOutTool[] | undefined;
 }
 
+/**
+ * How often a screen with the servers reads them again although nothing has changed. A server at an address says nothing
+ * when it goes away; reading the list has those asked that were silent for a while.
+ */
+export const MCP_LOOK_EVERY_MS = 30_000;
+
+/** For an open form whose server was removed elsewhere. What was stored for that one is gone. */
+export function mcpServerRemovedText({ id, key, variables = [] }: Pick<McpServerSignIn, 'key'> & {
+  readonly id: string;
+  readonly variables?: readonly McpServerVariable[] | undefined;
+}): string {
+  const again = key ? ' Enter its key again.' : variables.some(({ value }) => value === undefined) ? ' Enter its secret variables again.' : '';
+  return `"${id}" was removed or renamed elsewhere. Saving adds it again.${again}`;
+}
+
 export function isMcpServerConnected({ status = 'connected' }: McpServerStanding): boolean {
   return status === 'connected';
 }

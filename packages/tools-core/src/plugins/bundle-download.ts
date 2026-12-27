@@ -8,6 +8,7 @@ import {
   assertSafePublicHttpsUrl,
   pinnedHttpRequestAnyAddress,
   readBoundedBytesStrict,
+  readServerAddress,
   removeTreeSync,
   requestUntilSilent,
   resolveSafePublicDestination,
@@ -43,6 +44,11 @@ export interface BundleDownloadOptions {
   readonly stop?: AbortSignal | undefined;
 }
 
+/** Where a repository would be got from over SSH. */
+export const isAddressForSsh = (location: string): boolean => /^(?:git\+ssh|ssh\+git|ssh):\/\/|^[^\s/:@]+@[^\s/:]+:/i.test(location.trim());
+
+const ONLY_OVER_HTTPS = 'GoodVibes gets plugins only over HTTPS, and signs in nowhere for them.';
+
 const tooLarge = (): Error => new Error(`It is larger than ${MAX_PLUGIN_BYTES / 1024 / 1024} MB, the most a plugin may have.`);
 
 async function resolveBundleRemoteDestination(
@@ -55,9 +61,10 @@ async function resolveBundleRemoteDestination(
   },
 ): Promise<ResolvedDestination> {
   const trimmed = rawUrl.trim();
+  if (!URL.canParse(trimmed)) throw new BundlePinRefusal(`${ONLY_OVER_HTTPS} Enter an address that begins with https://.`);
   const parsed = new URL(trimmed);
   if (parsed.username || parsed.password) {
-    throw new BundlePinRefusal('Embedded credentials are not allowed in bundle URL.');
+    throw new BundlePinRefusal(`${ONLY_OVER_HTTPS} Enter the address without the user name and the password in it.`);
   }
   if (!allowQuery && (parsed.search || parsed.hash)) {
     throw new BundlePinRefusal('Query parameters and fragments are not allowed in git bundle URL.');
@@ -179,6 +186,11 @@ function whyGitFailed(stderr: string, host: string, ref: string): Error {
 
 /** What `git archive` makes of one state of a repository. */
 async function archiveOfRepository(source: PinnedBundleSource, { dnsLookupFn, allowLocalhostUrl = false, stop }: BundleDownloadOptions): Promise<Uint8Array> {
+  if (isAddressForSsh(source.location)) {
+    const place = readServerAddress(source.location.trim());
+    const instead = place && ` If anybody can read this repository, enter https://${place.host.replace(/:\d+$/, '')}/${place.path.replace(/^\/+/, '')} instead.`;
+    throw new BundlePinRefusal(`${ONLY_OVER_HTTPS}${instead ?? ''}`);
+  }
   const ref = source.ref?.trim() ?? '';
   if (
     !ref

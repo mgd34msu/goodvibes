@@ -23,7 +23,6 @@ import {
   type SessionScopeLookup,
 } from './auth-principals.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
-import { PREVIEW_HTTP_PATH } from './http/preview-proxy.ts';
 import { MAX_HELD_BYTES, rpcParts } from './http/rpc-parts.ts';
 import { refusalOfModuleRoute } from './http/shared.ts';
 import { needsPasskey, passkeyHolder } from './passkey-gate.ts';
@@ -227,7 +226,6 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
           || contentType.includes('application/x-ndjson')
           || contentType.includes('application/octet-stream')
           || transferEncoding.includes('chunked')
-          || pathnameOnly === PREVIEW_HTTP_PATH
         ),
       );
       /** The answer piece by piece: what of it has been read `already`, and then the rest. */
@@ -477,7 +475,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
                 return MAY_ONLY.onlyThere;
               }
               if (resolved.principal.sessionId) {
-                if (pathnameOnly === '/api/preview/http' || pathnameOnly === '/api/preview/tunnel' || pathnameOnly === PIPES_PATH) {
+                if (pathnameOnly === '/api/preview/tunnel' || pathnameOnly === PIPES_PATH) {
                   return whyNot(resolved.principal);
                 }
                 const sessionPathMatch = /^\/api\/sessions\/([^/]+)/.exec(pathnameOnly);

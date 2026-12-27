@@ -1,21 +1,23 @@
-import { begunMention, mentionOf } from '@goodvibes/client-runtime';
-import type { ApprovalRecord, LimitedRights } from '@goodvibes/contracts';
+import { begunMention, mentionOf, typedName, type ApprovalRecord, type LimitedRights } from '@goodvibes/contracts';
 import {
   CORE_SLASH_COMMANDS,
   type SlashCommandDef,
 } from './commands.ts';
 import { hasCommand } from './limited-rights.ts';
-import { UNSAFE_COMPLETION_CHARS_RE, type FilePage } from './mentioned-files.ts';
+import type { FilePage } from './mentioned-files.ts';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
 
 export * from './cli/args-parse.ts';
+
+/** Control characters, and the ones that turn the direction of a text, must not reach the terminal. */
+const UNSAFE_COMPLETION_CHARS_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/;
 
 /** The hits, and the end of the line that one of them stands in for. */
 type Completed = [string[], string];
 
 /**
- * What Tab puts into the line of `--inline`: a file behind an `@`, or a `/slash` command. Names with control characters
- * or ones that turn the direction of a text are left out, so that none of them writes escapes to the terminal.
+ * What Tab puts into the line of `--inline`: a file behind an `@`, or a `/slash` command. None of them writes escapes to
+ * the terminal: `mentionOf` has other signs for those in the name of a file.
  */
 export function createInlineLineCompleter(options: {
   /** Finds files of the project by a part of their path. Missing with `--ssh`. */
@@ -30,8 +32,8 @@ export function createInlineLineCompleter(options: {
   const { findFiles, commands, slashMap, getApprovals, getRights } = options;
   const completeFile = async (typed: string): Promise<Completed> => {
     if (!findFiles) return [[], typed];
-    const { files, total = files.length } = await findFiles(typed.replace(/^"/, ''));
-    const hits = files.filter((path) => !UNSAFE_COMPLETION_CHARS_RE.test(path)).map((path) => `${mentionOf(path)}${path.endsWith('/') ? '' : ' '}`);
+    const { files, total = files.length } = await findFiles(typedName(typed));
+    const hits = files.map((path) => `${mentionOf(path)}${path.endsWith('/') ? '' : ' '}`);
     if (hits.length < 2 || (total <= files.length && hits.every((hit) => hit.startsWith(typed)))) return [hits, typed];
     // With this line among them, what the hits begin with isn't put in the place of what is typed.
     const said = total > files.length ? `The first ${hits.length} of ${total.toLocaleString('en-US')} files.` : `${hits.length} files.`;

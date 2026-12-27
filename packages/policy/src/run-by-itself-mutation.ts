@@ -36,6 +36,7 @@ import {
 import { analyzeSedScript, classifyBsdInPlaceSecondPositional } from './product-reach-interpreters.ts';
 import { parseSearchPath, writesRunByItself } from './run-by-itself.ts';
 import { extractArchiveDirTreeWriteTargets } from './run-by-itself-archive-writers.ts';
+import { namesFor } from './shell-ast/brace-values.ts';
 import { CONTAINER_BUILD_RUNTIMES, extractContainerBuildWriteTargets } from './shell-ast/container-build-flags.ts';
 import { extractNetworkExecWriteTargets } from './shell-ast/walk-network-exec.ts';
 import {
@@ -46,6 +47,7 @@ import {
 } from './shell-ast/index.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
 import type { PolicyRequest } from './policy-types.ts';
+import { inputWithPaths } from './tool-input.ts';
 import { collectCombinedShellAssignments } from './destructive-ops.ts';
 import { readTextFileBounded } from './command-expansion.ts';
 import {
@@ -175,7 +177,7 @@ export function detectRunByItselfMutation(
   ]);
   const searchPath = parseSearchPath(process.env['PATH']);
   const own = ownFolders(stateHomesFor(req.workspaceRoot, [], req.goodvibesHomes ?? [], homeDir, req.sessionId)).flat();
-  const rawExtracted = extractRawInputPaths(req.rawInput);
+  const rawExtracted = extractRawInputPaths(inputWithPaths(req));
   const workingDirSet = new Set(rawExtracted.workingDirs);
   const nonWorkingDirRawPaths = rawExtracted.paths.filter((p) => !workingDirSet.has(p));
 
@@ -195,7 +197,7 @@ export function detectRunByItselfMutation(
   if (cmdsToInspect.length > 0) {
     for (const rawCmd of cmdsToInspect) {
       for (const startCwd of candidateCwds) {
-        const walked = walkShellCommand(rawCmd, { cwd: startCwd, readScripts: true, knownFolders });
+        const walked = walkShellCommand(rawCmd, { cwd: startCwd, readScripts: true, knownFolders, ...namesFor(rawCmd, searchPath) });
         const assignedMap = buildShellAssignedVarMap(
           collectCombinedShellAssignments(walked.assignments, walked.programs),
           process.env,

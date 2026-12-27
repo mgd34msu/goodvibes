@@ -125,6 +125,8 @@ export interface ProviderDiscoveryContext {
   readonly onAbout?: ((models: ReadonlyArray<readonly [model: string, about: ListedAbout]>) => void) | undefined;
   /** At which addresses of its server a model answers, as that list said. */
   readonly endpointsOf?: ((model: string) => readonly string[] | undefined) | undefined;
+  /** Ends the reading of a list. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 /** GitHub Copilot has models of several makers, each in the format of its maker. Its list names where they answer. */
@@ -173,7 +175,7 @@ async function discoverConnectionModels(
   try {
     const listed = await readConnectionModels(
       { address: spec.defaultBaseUrl, format: spec.protocol, key },
-      { fetchImpl: ctx.fetchImpl, dnsLookupFn: ctx.dnsLookupFn },
+      { fetchImpl: ctx.fetchImpl, dnsLookupFn: ctx.dnsLookupFn, signal: ctx.signal },
     );
     const models = listed.map((model) => ({ ...model, id: `${spec.id}/${model.id}` }));
     ctx.onContextWindows?.(models.flatMap(({ id, window }) => (window === undefined ? [] : [[id, window] as const])));
@@ -257,6 +259,7 @@ export async function discoverProviderModelsLive(
         awsCredentials: accessKeyId && secretAccessKey ? { accessKeyId, secretAccessKey, sessionToken } : undefined,
         fetchImpl: ctx.fetchImpl,
         dnsLookupFn: ctx.dnsLookupFn,
+        signal: ctx.signal,
       });
       return someOf(listed.map((m) => m.id));
     }
@@ -271,7 +274,7 @@ export async function discoverProviderModelsLive(
     }
     // Anthropic on Google Vertex live publisher model discovery via ADC/OAuth
     if (spec.id === 'anthropic-vertex') {
-      const { accessToken, projectId, quotaProjectId } = await ctx.vertexAuth.getAccessToken(apiKey, undefined, settingOf(settings, VERTEX_PROJECT));
+      const { accessToken, projectId, quotaProjectId } = await ctx.vertexAuth.getAccessToken(apiKey, ctx.signal, settingOf(settings, VERTEX_PROJECT));
       // The list comes without a project too, but no reply does.
       const project = assertVertexProject(projectId);
       const listFor = (payer: string | undefined): Promise<string[]> => listVertexAnthropicModels({
@@ -281,6 +284,7 @@ export async function discoverProviderModelsLive(
         baseUrlOverride: env['ANTHROPIC_VERTEX_BASE_URL'],
         fetchImpl: ctx.fetchImpl,
         dnsLookupFn: ctx.dnsLookupFn,
+        signal: ctx.signal,
       });
       try {
         return someOf(await listFor(quotaProjectId));
@@ -313,7 +317,7 @@ async function listModelsAt(ctx: ProviderDiscoveryContext, spec: BuiltinProvider
   try {
     const listed = await readConnectionModels(
       { address: assertSafeServiceBaseUrl(address, `The address of ${spec.displayName}`), format: spec.protocol, key },
-      { fetchImpl: ctx.fetchImpl, dnsLookupFn: ctx.dnsLookupFn },
+      { fetchImpl: ctx.fetchImpl, dnsLookupFn: ctx.dnsLookupFn, signal: ctx.signal },
     );
     const models = listed
       .filter(({ id }) => spec.protocol !== 'gemini' || !id.startsWith('embedding'))
@@ -342,8 +346,8 @@ async function discoverSubscriptionModels(
   let entries: Record<string, unknown>[];
   if (spec.id === 'github-copilot') {
     // The session exchange also names the host of the account (GitHub Enterprise, proxies).
-    const session = await ctx.copilotAuth.resolveSession(key);
-    const dest = await resolveSafePublicDestination(session.apiBaseUrl, ctx.dnsLookupFn, { requireHttps: true });
+    const session = await ctx.copilotAuth.resolveSession(key, ctx.signal);
+    const dest = await resolveSafePublicDestination(session.apiBaseUrl, ctx.dnsLookupFn, { requireHttps: true, signal: ctx.signal });
     const listed = await fetchSubscriptionModels(ctx, dest, '/models', {
       'Editor-Version': `GoodVibes/${GOODVIBES_VERSION}`,
       'Editor-Plugin-Version': 'copilot-chat/0.26.0',
@@ -359,10 +363,11 @@ async function discoverSubscriptionModels(
     const rawBaseUrl = (spec.baseUrlEnv && Object.hasOwn(env, spec.baseUrlEnv) ? env[spec.baseUrlEnv]?.trim() : undefined) || spec.defaultBaseUrl;
     const dest = await resolveSafeServiceDestination(rawBaseUrl, `Provider "${spec.id}" baseUrl`, {
       ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}),
+      signal: ctx.signal,
     });
     if (spec.id === 'openai-codex') {
       const refreshToken = await lookupCredentialAsync('OPENAI_CODEX_REFRESH_TOKEN', env, ctx.secretResolverAsync, ctx.secretResolver);
-      const fresh = await ctx.codexAuth.resolveFreshToken({ accessToken: key, ...(refreshToken ? { refreshToken } : {}) });
+      const fresh = await ctx.codexAuth.resolveFreshToken({ accessToken: key, ...(refreshToken ? { refreshToken } : {}) }, ctx.signal);
       const accountId = extractChatGptAccountId(fresh.accessToken);
       const listed = await fetchSubscriptionModels(ctx, dest, `/models?client_version=${GOODVIBES_VERSION}`, {
         authorization: `Bearer ${fresh.accessToken}`,
@@ -398,7 +403,7 @@ async function fetchSubscriptionModels(
     method: 'GET',
     headers: { accept: 'application/json', ...headers },
     signal,
-  }, new URL(`${base}${path}`))));
+  }, new URL(`${base}${path}`)), ctx.signal));
 }
 
 /** Tells apart whose list a provider gave, by the sign-in or the key, the address and the region, without keeping any of them. */

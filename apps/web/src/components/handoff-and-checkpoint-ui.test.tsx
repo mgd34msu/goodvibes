@@ -445,6 +445,7 @@ describe('R424-B3 WebUI Handoff Target Bearer Token & Checkpoint Restore', () =>
             client={client}
             call={(method, params) => client.call(method, params)}
             isConnected
+            changes={undefined}
             session={{ id: 'sess_ho_1', status: 'idle' }}
             onNotify={() => {}}
           />,

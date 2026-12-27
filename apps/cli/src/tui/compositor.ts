@@ -1038,6 +1038,7 @@ export interface CompositorRenderState {
   readonly questionIndex?: number | undefined;
   readonly secretPrompt?: SecretPromptRow | undefined;
   readonly queued: readonly QueuedMessageRecord[];
+  readonly waitsWhilePaused?: boolean | undefined;
   readonly fleetPaneOpen: boolean;
   readonly fleetNodes: ReadonlyArray<Omit<FleetNodeRecord, 'status'> & { readonly status: FleetNodeRecord['status'] | 'paused' }>;
   readonly pluginWidgets?: readonly PluginText[] | undefined;
@@ -1597,8 +1598,9 @@ export function buildScreenFrame(
       .map((q, i) => `#${i + 1} ${truncateDisplay(singleLine(shownMessage(q)), 36)}`)
       .join(' · ');
     openingRows.push({ id: 'waiting', offset: footerPreRows.length });
+    const until = state.waitsWhilePaused ? 'Paused. Resume the chat in Fleet to send' : 'Waiting to be sent';
     footerPreRows.push(
-      fitDisplayWidth(`   ${fg(tokens.accent)}▸ Waiting to be sent (${state.queued.length}):${rst} ${fg(tokens.textMuted)}${preview}${rst}`, cols),
+      fitDisplayWidth(`   ${fg(tokens.accent)}▸ ${until} (${state.queued.length}):${rst} ${fg(tokens.textMuted)}${preview}${rst}`, cols),
     );
   }
 

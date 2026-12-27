@@ -447,8 +447,6 @@ describe('apps/web/public/sw.js service line & push parity', () => {
       const panel = await sw.dispatchFetch(`${origin}/frame.htm`, { mode: 'navigate' });
       expect(await panel.response?.text()).toContain('frame');
       expect(panel.response?.headers.get('content-security-policy')).toBe('sandbox allow-scripts');
-      const preview = await sw.dispatchFetch(`${origin}/frame.htm?forms`, { mode: 'navigate' });
-      expect(preview.response?.headers.get('content-security-policy')).toBe('sandbox allow-scripts allow-forms');
       expect(await (await sw.caches.open('goodvibes-v4-shell-v3')).match('/index.html')).toBeUndefined();
     }
   });

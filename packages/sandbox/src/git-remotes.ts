@@ -6,7 +6,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { settingsIn } from './git-identity.ts';
-import { otherNames, whereTo, type OtherName } from './git-ways.ts';
+import { otherNames, personalSetting, whereTo, type OtherName } from './git-ways.ts';
 import { isTrustedFolder, repositoryAround } from './worktree-git.ts';
 
 /** A repository on a server, as the person's Git goes there. */
@@ -93,7 +93,7 @@ export interface CommandRepositories {
   readonly submodules: () => readonly ServerRepository[];
   /** The other names that the person has for servers. */
   readonly names: readonly OtherName[];
-  /** The repository says itself what SSH is to be started with. */
+  /** The repository says itself what SSH is to be started with, and the person doesn't say the same. */
   readonly hasOwnSsh: boolean;
 }
 
@@ -132,7 +132,9 @@ export function repositoriesFor(folders: readonly string[], clones: readonly str
       if (place && known.some((one) => one.folder === top && isSameServer(one, place))) known.push({ ...place, canPush: true, folder: top, isForFiles: true });
     }
     parents.push({ top, addresses, files });
-    hasOwnSsh ||= files.some((file) => valuesOf(file, /^core\.sshcommand$/).length > 0);
+    const theirs = personalSetting(folder, 'core.sshcommand');
+    // The variable counts more for Git than any setting.
+    hasOwnSsh ||= !process.env['GIT_SSH_COMMAND'] && files.some((file) => valuesOf(file, /^core\.sshcommand$/).some((value) => value !== theirs));
   }
   if (trusted === undefined) return 'not trusted';
   const added = newSubmodules.flatMap((address) => (goesOnFromParent(address) ? parents.flatMap(({ addresses }) => addresses.map((parent) => fromParent(parent, address))) : [address]));

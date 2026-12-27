@@ -1031,6 +1031,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       secretResolver: (k) => secrets.resolveRef(k),
       sessionState: coreToolState,
       whoWatches: () => (live.ciWatchService ? watchPushes : undefined),
+      toolsOf: (sessionId) => tools.list(sessionId),
       readAttachment: (sessionId, idAndName, signal) => readAttachment(sink, dataDir, sessionId, idAndName, signal),
       onDelegate: async (req) => spawnDelegatedSession(req),
       onDelegateWait: async (req) => {
@@ -2280,7 +2281,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ...(answer.answers !== undefined ? { answers: answer.answers } : {}),
               };
             }
-            const extractedTargets = extractHarnessApprovalTargets(req);
+            const extractedTargets = extractHarnessApprovalTargets({ ...req, isOwnAgent: driver.id === 'native' });
             const hasCommands =
               Boolean(req.command?.trim())
               || extractedTargets.commands.length > 0

@@ -55,7 +55,6 @@ export * from './home-assistant.ts';
 export { endSignIn, isPairingToken, isWithCookie, type SignInToEnd } from './sign-out.ts';
 export * from './whole-list.ts';
 export * from './left-alone.ts';
-export * from './mentions.ts';
 export * from './waiting-calls.ts';
 export { StoppedCallError, type WaitingCall } from './answered-call.ts';
 export * from './not-reached.ts';

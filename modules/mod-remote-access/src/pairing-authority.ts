@@ -4,6 +4,7 @@ import { MAY_ONLY, notAllowed } from '@goodvibes/contracts';
 import { runStatements } from '@goodvibes/kernel';
 
 export const NOT_MORE_THAN_IT_HAS = 'A device can\'t give more rights than it has itself.';
+const KEY_NO_LONGER_WORKS = 'This key no longer works. It was ended or replaced meanwhile. Make a new one instead.';
 
 /**
  * Pairing Authority Sync (versioned device & revocation snapshots with integrity digest &
@@ -657,6 +658,8 @@ export class CompanionTokenManager {
   private readonly revokeListeners = new Set<
     (event: { readonly id: string; readonly deviceId: string; readonly reason: 'revoked' | 'rotated' }) => void
   >();
+  /** Called when a token is made, rotated or revoked. */
+  onListChanged: (() => void) | undefined;
 
   constructor(
     private readonly db: Database,
@@ -696,6 +699,12 @@ export class CompanionTokenManager {
   }
 
   mint(input: { readonly surface: string; readonly peerId?: string | undefined }): { readonly record: CompanionTokenRecord; readonly token: string } {
+    const minted = this.insert(input);
+    this.onListChanged?.();
+    return minted;
+  }
+
+  private insert(input: { readonly surface: string; readonly peerId?: string | undefined }): { readonly record: CompanionTokenRecord; readonly token: string } {
     const surface = input.surface.trim() || 'companion';
     const peerId = input.peerId?.trim() || randomBytes(12).toString('hex');
     const id = `cmp_${randomUUID().slice(0, 10)}`;
@@ -736,17 +745,18 @@ export class CompanionTokenManager {
         'SELECT peer_id, surface, revoked_at FROM mod_companion_tokens WHERE id = ?',
       ).get(id);
       if (!existing || existing.revoked_at !== null) {
-        throw new Error(`Active companion token not found: ${id}`);
+        throw new Error(KEY_NO_LONGER_WORKS);
       }
       const updated = this.db.query(
         'UPDATE mod_companion_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL',
       ).run(this.nowFn(), id);
       if (updated.changes !== 1) {
-        throw new Error(`Active companion token not found: ${id}`);
+        throw new Error(KEY_NO_LONGER_WORKS);
       }
-      return this.mint({ surface: existing.surface, peerId: existing.peer_id });
+      return this.insert({ surface: existing.surface, peerId: existing.peer_id });
     })();
     this.notifyRevoked(id, 'rotated');
+    this.onListChanged?.();
     return minted;
   }
 
@@ -755,6 +765,7 @@ export class CompanionTokenManager {
       .run(this.nowFn(), id).changes > 0;
     if (revoked) {
       this.notifyRevoked(id, 'revoked');
+      this.onListChanged?.();
     }
     return revoked;
   }

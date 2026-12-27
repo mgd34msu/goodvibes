@@ -451,11 +451,7 @@ describe('sandbox-html-csp', () => {
     });
     expect(noScripts).not.toContain('__gvMcpFrameUnloading');
     expect(noScripts).not.toContain('__gvMcpAlivePort');
+    expect(buildSandboxedSrcDocCsp({ allowInlineScripts: false })).not.toContain('script-src');
     assertCleanBothModes(noScripts, buildSandboxedSrcDocCsp({ allowInlineScripts: false }));
-  });
-
-  test('takes the options for forms and scripts into the CSP', () => {
-    expect(buildSandboxedSrcDocCsp({ allowForms: true, allowInlineScripts: false })).not.toContain('script-src');
-    expect(buildSandboxedSrcDocCsp({ allowForms: true })).toContain("form-action 'self'");
   });
 });

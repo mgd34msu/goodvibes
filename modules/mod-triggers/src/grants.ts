@@ -944,6 +944,9 @@ export function verifyActionGrant(
   return { ok: true, grant };
 }
 
+/** Says why a command is never run. `stop` ends a check that takes long, and then the command isn't run. */
+export type NeverRunCheck = (command: string, workspaceRoot?: string, stop?: AbortSignal) => string | undefined | Promise<string | undefined>;
+
 /** Runs the command of a trigger to its end. Only `signal` ends it before. */
 export async function executeActionGrant(
   grant: TriggerActionGrant | undefined,
@@ -951,7 +954,7 @@ export async function executeActionGrant(
   options?: {
     readonly pinnedAction?: TriggerApprovedAction | undefined;
     readonly requirePinnedAction?: boolean | undefined;
-    readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
+    readonly isNeverRun?: NeverRunCheck | undefined;
     readonly defaultCwd?: string | (() => string | undefined) | undefined;
     readonly signal?: AbortSignal | undefined;
     readonly useBubblewrap?: boolean | undefined;
@@ -983,12 +986,15 @@ export async function executeActionGrant(
     return { ok: false, refused: true, exitCode: -1, stdout: '', stderr: '', error: err instanceof Error ? err.message : String(err) };
   }
   const displayCmd = [g.command, ...g.args].map(posixSingleQuote).join(' ');
-  let blockedReason = options?.isNeverRun?.(displayCmd, cwd);
+  let blockedReason = await options?.isNeverRun?.(displayCmd, cwd, options.signal);
   if (!blockedReason && options?.isNeverRun) {
     for (const embeddedScript of extractEmbeddedInterpreterScripts(g.command, g.args)) {
-      blockedReason = options.isNeverRun(embeddedScript, cwd);
+      blockedReason = await options.isNeverRun(embeddedScript, cwd, options.signal);
       if (blockedReason) break;
     }
+  }
+  if (options?.signal?.aborted) {
+    return { ok: false, refused: false, exitCode: -1, stdout: '', stderr: '', error: 'The command was stopped' };
   }
   if (blockedReason) {
     return {

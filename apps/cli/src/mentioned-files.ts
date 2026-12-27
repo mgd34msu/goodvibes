@@ -1,6 +1,6 @@
 /** Files that are named with `@` in a message: their names while they are typed, and what of them goes to the agent. */
-import { mentionsIn, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { sentParts, standsInMessage } from '@goodvibes/contracts';
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { mentionsIn, sentParts, standsInMessage } from '@goodvibes/contracts';
 import type { ProjectFiles } from '@goodvibes/daemon';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { bytesOfFile } from '@goodvibes/tools-core';
@@ -13,11 +13,8 @@ import { contextWindowOf } from './waiting-note.ts';
 /** Up to here nobody has to be asked what the model takes. */
 const ALWAYS_FITS_BYTES = 64 * 1024;
 
-/** Control characters, and the ones that turn the direction of a text, must not reach the terminal. */
-export const UNSAFE_COMPLETION_CHARS_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/;
-
 export interface FilePage {
-  /** Paths from the folder; those of folders end with a slash. */
+  /** Paths from the folder; those of folders end with a slash. Not all are fit for the terminal as they are: `listedAs` makes them so. */
   readonly files: readonly string[];
   /** Missing from a service up to 4.4.0, as are the two after it. */
   readonly total?: number | undefined;
@@ -41,10 +38,9 @@ export async function findFilesHere(
   signal: AbortSignal,
 ): Promise<FilePage> {
   const wanted = { query, limit, offset, wait };
-  const page = isOnThisComputer(client)
-    ? await client.call<FilePage>('workspace.files', { cwd: folder, ...wanted }, { signal })
-    : await (await listHere()).find(resolvePathThroughSymlinks(folder), wanted, signal);
-  return { ...page, files: page.files.filter((path) => !UNSAFE_COMPLETION_CHARS_RE.test(path)) };
+  return isOnThisComputer(client)
+    ? client.call<FilePage>('workspace.files', { cwd: folder, ...wanted }, { signal })
+    : (await listHere()).find(resolvePathThroughSymlinks(folder), wanted, signal);
 }
 
 const base64From = async (path: string, from: number, to: number): Promise<string> => (await bytesOfFile(path, from, to)).toString('base64');

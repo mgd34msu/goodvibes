@@ -2315,7 +2315,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
           env: fakeEnv,
         }).reachesProduct,
       ).toBe(false);
-      // systemd-run is in SCHEDULER_COMMANDS (main@0793f5bee parity) and always reaches product
+      // systemd-run is in SCHEDULER_COMMANDS and always reaches product
       expect(
         reachesProductPastGate({
           toolName: 'exec',
@@ -5097,6 +5097,8 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         { field: 'cardCode', value: '456' },
         { name: 'security code', value: '789' },
         { 'user password': 'supersecretpassword' },
+        { args: ['-H', 'Authorization:', 'supersecretpassword'] },
+        { lines: [['-----BEGIN', 'PRIVATE KEY-----'].join(' '), 'supersecretpassword', ['-----END', 'PRIVATE KEY-----'].join(' ')] },
         { a: { b: { c: { d: { e: { f: { g: { h: { i: { j: { k: { l: { m: { cvv: '123' } } } } } } } } } } } } } },
         { file: JSON.stringify({ a: [[[[[[[[[[[[[{ securityCode: '456' }]]]]]]]]]]]]] }, null, 2) },
       ]) {

@@ -139,7 +139,7 @@ export function buildMcpWorkspaceModal(input: {
   readonly statusNotice?: string | undefined;
   readonly programSignIn?: ProgramSignInView | undefined;
   readonly codeDraft?: string | undefined;
-  readonly form?: McpForm & { readonly editingId?: string | undefined; readonly focusedField: number } | undefined;
+  readonly form?: McpForm & { readonly editingId?: string | undefined; readonly removedText?: string | undefined; readonly focusedField: number } | undefined;
   /** Where the cursor stands in what is being typed. */
   readonly cursor?: number | undefined;
   readonly cols: number;
@@ -150,7 +150,8 @@ export function buildMcpWorkspaceModal(input: {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
   if (input.mode === 'form' && input.form) {
     const f = input.form;
-    const notice = input.statusNotice ? noticeLine(input.statusNotice, tokens) : undefined;
+    const said = input.statusNotice ?? f.removedText;
+    const notice = said ? noticeLine(said, tokens) : undefined;
     const fields = mcpFormFields(f);
     const current = fields[f.focusedField];
     const frame = beginModal(input.cols, input.rows, {

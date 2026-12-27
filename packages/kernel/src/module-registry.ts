@@ -181,7 +181,7 @@ const RESERVED_CORE_EXACT_PATHS = new Set<string>([
   '/api/local-session', '/api/browser-session', '/api/ws-ticket', '/api/logout',
   '/api/pair', '/api/auth', '/api/share', '/api/handoff', '/api/backup',
   '/api/plugins/channels', '/api/plugins/panel-html',
-  '/api/preview', '/api/preview/http', '/api/preview/tunnel', '/api/preview/pipes', '/api/webhooks/github',
+  '/api/preview', '/api/preview/tunnel', '/api/preview/pipes', '/api/webhooks/github',
   '/mcp', '/mcp/sse', '/mcp/messages', '/mcp/up',
   '/api/mcp', '/api/mcp/sse', '/api/mcp/messages', '/api/mcp/apps',
   '/v1', '/a2a', '/.well-known', '/.well-known/agent.json',
@@ -202,7 +202,7 @@ const RESERVED_CORE_PROBE_PATHS = [
   '/api/share', '/api/share/redeem', '/api/handoff', '/api/handoff/upload',
   '/api/backup', '/api/backup/export', '/api/backup/import',
   '/api/plugins/channels', '/api/plugins/channels/hook', '/api/plugins/panel-html', '/api/plugins/panel-html/view',
-  '/api/preview', '/api/preview/http', '/api/preview/tunnel', '/api/preview/pipes', '/api/webhooks/github',
+  '/api/preview', '/api/preview/tunnel', '/api/preview/pipes', '/api/webhooks/github',
   '/mcp', '/mcp/sse', '/mcp/messages', '/mcp/up', '/mcp/up/server',
   '/api/mcp', '/api/mcp/sse', '/api/mcp/messages', '/api/mcp/apps', '/api/mcp/apps/res',
   '/v1', '/v1/chat/completions', '/v1/runs', '/v1/runs/run_1',
@@ -429,7 +429,8 @@ export class ModuleRegistry {
     return this.modules.has(moduleId);
   }
 
-  private listChanged(list: ChangingList): void {
+  /** Tells the screens that something in a list is different now. For what doesn't come from a module; those have it in their context. */
+  listChanged(list: ChangingList): void {
     if (!this.onListChanged) return;
     let notice = this.listNotices.get(list);
     if (!notice) {

@@ -242,6 +242,7 @@ import { openProposalScreen } from './proposal-screen.ts';
 import { openQueueScreen } from './queue-screen.ts';
 import { openTriggerScreen } from './trigger-screen.ts';
 import { openRemoteScreen } from './remote-screen.ts';
+import { openRoomScreen } from './room-screen.ts';
 import { openSpeechScreen } from './speech-screen.ts';
 import { openTailscaleScreen } from './tailscale-screen.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
@@ -1073,6 +1074,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'remote',
     'linked',
     'chat-handover',
+    'rooms',
     'tailscale',
     'measurements',
     'outbox',
@@ -1290,6 +1292,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'remote') { openRemoteScreen(tui, actions); return; }
     if (kind === 'linked') { openLinkedScreen(tui, actions); return; }
     if (kind === 'chat-handover') { openHandoverScreen(tui, actions); return; }
+    if (kind === 'rooms') { openRoomScreen(tui, actions); return; }
     if (kind === 'tailscale') { openTailscaleScreen(tui, actions); return; }
     if (kind === 'measurements') { openMeasurementScreen(tui, actions); return; }
     if (kind === 'outbox') { openOutboxScreen(tui, actions); return; }
@@ -2587,6 +2590,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:mcp', label: 'MCP Servers (/mcp)', category: 'Screen', detail: 'Servers that bring tools along: add, change and remove them, and sign in' },
       { id: '__modal:sessions', label: 'Chats (/sessions)', category: 'Screen', detail: 'Open another chat, or begin a new one' },
       { id: '__modal:chat-handover', label: 'Move or Save a Chat', category: 'Screen', detail: 'Move it to GoodVibes on another computer, save it as a file, or take in one from a file' },
+      { id: '__modal:rooms', label: 'Rooms', category: 'Screen', detail: 'Ask several agents in one conversation, each by its name' },
       { id: '__modal:import', label: 'Import Conversations', category: 'Screen', detail: 'Go on in a conversation of Claude Code, Codex, OpenCode, Muse or an ACP agent' },
       { id: '__modal:theme', label: 'Themes (/theme)', category: 'Screen', detail: 'The colors of this app, seen while you choose' },
       { id: '__modal:modules', label: 'Modules (/modules)', category: 'Screen', detail: 'Switch parts of GoodVibes on and off' },
@@ -2628,6 +2632,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:theme') { await openWorkspaceModal('theme'); return; }
     if (picked.id === '__modal:sessions') { await openWorkspaceModal('sessions'); return; }
     if (picked.id === '__modal:chat-handover') { await openWorkspaceModal('chat-handover'); return; }
+    if (picked.id === '__modal:rooms') { await openWorkspaceModal('rooms'); return; }
     if (picked.id === '__modal:import') { await openWorkspaceModal('import'); return; }
     if (picked.id === '__modal:modules') { await openWorkspaceModal('modules'); return; }
     if (picked.id === '__modal:plugins') { await openWorkspaceModal('plugins'); return; }

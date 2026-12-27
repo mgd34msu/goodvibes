@@ -141,6 +141,9 @@ const MOD_CALENDAR_V8_INDEXES = `
   CREATE INDEX idx_calendar_source ON mod_calendar_events(account_id, calendar_id, subscription_id);
 `;
 
+// Where the main calendar of a CalDAV account was when its list was read. After a move the events of the former place go.
+const MOD_CALENDAR_V9_MAIN_ADDRESS = 'ALTER TABLE mod_calendar_lists ADD COLUMN main_address TEXT';
+
 export function hasTable(db: Database, name: string): boolean {
   return db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== null;
 }
@@ -229,6 +232,14 @@ export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CALENDAR_V8_INDEXES,
     up(db: Database): void {
       runStatements(db, MOD_CALENDAR_V8_INDEXES);
+    },
+  },
+  {
+    version: 9,
+    name: 'mod_calendar_v9_address_of_the_main_calendar',
+    checksumSource: MOD_CALENDAR_V9_MAIN_ADDRESS,
+    up(db: Database): void {
+      db.exec(MOD_CALENDAR_V9_MAIN_ADDRESS);
     },
   },
 ];

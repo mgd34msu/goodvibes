@@ -6,7 +6,6 @@ import {
   connectOrFail,
   formatRouteTierBadge,
   HostNotPairedError,
-  keyForAddress,
   removedBy,
   saveTypedHost,
   takeBackPairing,
@@ -164,10 +163,7 @@ async function storeHost(host: SavedHost): Promise<SavedHost> {
 
 const nameOfKey = ({ id }: SavedHost): string => `host:${id}`;
 
-async function readKey(host: SavedHost): Promise<HostKey | undefined> {
-  const kept = await readSealed(nameOfKey(host));
-  return kept === undefined ? undefined : keyForAddress(host, kept as HostKey & { readonly address: string });
-}
+const readKey = async (host: SavedHost): Promise<HostKey | undefined> => await readSealed(nameOfKey(host)) as HostKey | undefined;
 
 async function openStore(): Promise<HostStore<SavedHost>> {
   const name = (await getDesktopInfo())?.computerName;
@@ -180,7 +176,7 @@ async function openStore(): Promise<HostStore<SavedHost>> {
       if (!await canKeepSealed()) throw new Error("The app can't store a key on this computer, so it can't be paired with another one.");
       return async (host, key) => {
         const stored = await storeHost(host);
-        if (!await keepSealed(nameOfKey(stored), { ...key, address: stored.url })) throw new Error("The key for the other computer couldn't be stored.");
+        if (!await keepSealed(nameOfKey(stored), key)) throw new Error("The key for the other computer couldn't be stored.");
         return stored;
       };
     },

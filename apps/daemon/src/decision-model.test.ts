@@ -23,12 +23,13 @@ function startModel() {
   return { address: `http://127.0.0.1:${server.port}`, keys, stop: () => server.stop(true) };
 }
 
-test('a decision model gets the key that was given for its address and never the one of another server', async () => {
+test('a decision model keeps its key at another address, however that is changed, and each server can have one of its own', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'gv-decision-key-'));
   const sink = new EventSink(join(dir, 'goodvibes.db'));
   const secrets = new EncryptedSecretsStore(dir);
   const first = startModel();
   const second = startModel();
+  const third = startModel();
   const live = {} as DaemonLiveServices;
   const { buildJevEvaluatorAsync } = createDaemonJudgmentTools({
     dataDir: dir,
@@ -53,20 +54,30 @@ test('a decision model gets the key that was given for its address and never the
     expect(first.keys).toEqual(['Bearer synthetic-first']);
 
     const settings = new DecisionModel(sink, secrets);
-    await settings.save({ main: { address: second.address, model: '', format: 'decision' } });
+    await settings.save({ main: { address: second.address, model: '', format: 'decision', keyFrom: first.address } });
     await ask();
-    expect(second.keys).toEqual([null]);
+    expect(second.keys).toEqual(['Bearer synthetic-first']);
 
     await settings.save({ main: { address: second.address, model: '', format: 'decision', key: 'synthetic-second' } });
     await ask();
-    expect(second.keys).toEqual([null, 'Bearer synthetic-second']);
+    expect(second.keys).toEqual(['Bearer synthetic-first', 'Bearer synthetic-second']);
 
     await settings.save({ main: { address: first.address, model: '', format: 'decision' } });
     await ask();
     expect(first.keys).toEqual(['Bearer synthetic-first', 'Bearer synthetic-first']);
+
+    // Not in its form, but as a setting.
+    sink.setSetting('decision.baseUrl', third.address);
+    await ask();
+    expect(third.keys).toEqual(['Bearer synthetic-first']);
+
+    await settings.save({ main: { address: third.address, model: '', format: 'decision', key: null } });
+    await ask();
+    expect(third.keys).toEqual(['Bearer synthetic-first', null]);
   } finally {
     first.stop();
     second.stop();
+    third.stop();
     sink.close();
     rmSync(dir, { recursive: true, force: true });
   }

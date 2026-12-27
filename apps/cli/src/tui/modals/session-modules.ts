@@ -168,16 +168,28 @@ export function filterSessionModalEntries(
     .map((x) => x.item);
 }
 
-/** So many rows from the line to search with on, the list has room for a row of its own above it. */
-const LEAST_ROWS_BELOW_SEARCH = 5;
+/** So many rows, with the line to search with, the list itself needs before there is room for others above it. */
+const LEAST_ROWS_OF_LIST = 5;
 
-const HANDOVER = 'Move a chat to GoodVibes on another computer, save it as a file, or take in one from a file.';
+/** The screens about chats that rows above the list lead to. */
+const ABOUT_CHAT_SCREENS = {
+  'chat-handover': {
+    label: 'Move, save or take in a chat…',
+    about: 'Move a chat to GoodVibes on another computer, save it as a file, or take in one from a file.',
+  },
+  rooms: {
+    label: 'Rooms…',
+    about: 'Ask several agents in one conversation. Each answers in a chat of its own.',
+  },
+} as const;
+export type ChatScreen = keyof typeof ABOUT_CHAT_SCREENS;
+export const CHAT_SCREENS = Object.keys(ABOUT_CHAT_SCREENS) as readonly ChatScreen[];
 
 export function buildSessionPickerModal(input: {
   /** Only those that fit the search. */
   readonly sessions: readonly SessionModalEntry[];
-  /** The row that leads to moving, saving and taking in chats stands above them, and is the first one to select. */
-  readonly hasHandoverRow?: boolean | undefined;
+  /** What the rows above them lead to. These are the first ones to select. */
+  readonly screens?: readonly ChatScreen[] | undefined;
   /** How many archived ones there are, when they can be shown instead of the others. */
   readonly archivedCount?: number | undefined;
   readonly isArchive?: boolean | undefined;
@@ -196,17 +208,18 @@ export function buildSessionPickerModal(input: {
 }): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
   const filtered = input.sessions;
-  const firstChat = input.hasHandoverRow ? 1 : 0;
+  const { screens = [] } = input;
+  const firstChat = screens.length;
   const clamped = Math.max(0, Math.min(firstChat + filtered.length - 1, input.selectedIndex));
-  const isHandover = clamped < firstChat;
-  const focused = isHandover ? undefined : filtered[clamped - firstChat];
+  const screen = screens[clamped];
+  const focused = filtered[clamped - firstChat];
   const waitsForSecret = (s: SessionModalEntry): boolean => secretPromptIn(input.secretPrompts ?? [], s.id) !== undefined;
 
   const frame = beginModal(input.cols, input.rows, {
     title: 'Chats',
     hints: [
       ['↑↓', 'move'],
-      ['⏎', isHandover ? 'choose' : 'switch'],
+      ['⏎', screen ? 'choose' : 'switch'],
       ...(focused ? [['ctrl+p', focused.pinned ? 'unpin' : 'pin'], ['ctrl+a', focused.archived ? 'unarchive' : 'archive']] satisfies KitHint[] : []),
       ...(input.archivedCount === undefined ? [] : [['tab', input.isArchive ? 'chats' : 'archived']] satisfies KitHint[]),
       ['ctrl+n', 'new chat'],
@@ -226,10 +239,10 @@ export function buildSessionPickerModal(input: {
     ], frame.r);
   }
 
-  const handoverRow: readonly KitRow[] = input.hasHandoverRow ? [{ label: 'Move, save or take in a chat…', selected: isHandover, hitId: 'session:0', of: 'handover' }] : [];
-  // It stays in sight however far the chats are scrolled, except in a window with hardly any room for them.
-  const isAbove = handoverRow.length > 0 && frame.bottom - frame.top >= LEAST_ROWS_BELOW_SEARCH;
-  const bodyTop = frame.top + 2 + (isAbove ? 1 : 0);
+  const screenRows = screens.map((kind, idx): KitRow => ({ label: ABOUT_CHAT_SCREENS[kind].label, selected: idx === clamped, hitId: `session:${idx}`, of: kind }));
+  // They stay in sight however far the chats are scrolled, except in a window with hardly any room for them.
+  const isAbove = screenRows.length > 0 && frame.bottom - frame.top + 1 >= LEAST_ROWS_OF_LIST + screenRows.length;
+  const bodyTop = frame.top + 2 + (isAbove ? screenRows.length : 0);
   const chats: readonly KitRow[] = filtered.length === 0
     ? [{ label: input.isSearching ? 'Searching…' : input.isArchive ? 'There are no archived chats.' : 'There is no such chat. Ctrl+N begins a new one.', muted: true }]
     : filtered.map((s, idx) => ({
@@ -244,11 +257,11 @@ export function buildSessionPickerModal(input: {
         hitId: `session:${idx + firstChat}`,
         of: s.id,
       }));
-  const rows = isAbove ? chats : [...handoverRow, ...chats];
+  const rows = isAbove ? chats : [...screenRows, ...chats];
 
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   const listX1 = twoCol ? frame.l + Math.floor((frame.r - frame.l + 1) * 0.56) : frame.r;
-  if (isAbove) drawList(frame.canvas, { rows: handoverRow, top: bodyTop - 1, bottom: bodyTop - 1, x0: frame.l, x1: listX1 });
+  if (isAbove) drawList(frame.canvas, { rows: screenRows, top: frame.top + 2, bottom: bodyTop - 1, x0: frame.l, x1: listX1 });
   if (twoCol) {
     const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
     frame.hintRight = scrollCountText(res.above, res.below);
@@ -271,13 +284,13 @@ export function buildSessionPickerModal(input: {
           ...(focused.matches ? [{ text: '' }, { text: `${focused.matches} in messages`, style: { fg: tokens.brand } }] : []),
           ...(focused.excerpt ? [{ text: focused.excerpt, style: { fg: tokens.textMuted } }] : []),
         ]
-      : [{ text: isHandover ? HANDOVER : 'Choose a chat to go to it, or press Ctrl+N for a new one.', style: { fg: tokens.textFaint } }];
+      : [{ text: screen ? ABOUT_CHAT_SCREENS[screen].about : 'Choose a chat to go to it, or press Ctrl+N for a new one.', style: { fg: tokens.textFaint } }];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
     const about = focused?.excerpt ?? (focused && [
       nameOfProgram(focused.driverId), focused.model, focused.branchName, stateWords(focused.status), focused.updatedAt && new Date(focused.updatedAt).toLocaleString(),
     ].filter(Boolean).join(' · '));
-    drawNarrowList(frame, rows, bodyTop, { text: about ?? (isHandover ? HANDOVER : ''), style: { fg: tokens.textMuted } });
+    drawNarrowList(frame, rows, bodyTop, { text: about ?? (screen ? ABOUT_CHAT_SCREENS[screen].about : ''), style: { fg: tokens.textMuted } });
   }
   return finishModal(frame);
 }

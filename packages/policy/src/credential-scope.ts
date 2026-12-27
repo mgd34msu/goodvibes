@@ -280,10 +280,7 @@ export function isBlockedInternalSecretRefKey(key: string): boolean {
   return false;
 }
 
-/**
- * What the name of a key ends with that is for one server only: `<name>:<serverKeyPart(address)>`. Under another address
- * it isn't found, so it isn't sent there, and it is found again when the address is changed back.
- */
+/** What the name of a key ends with where each server can have one of its own: `<name>:<serverKeyPart(address)>`. */
 export function serverKeyPart(address: string): string {
   const { protocol, hostname, port } = new URL(address);
   const part = `${hostname.replace(/[[\]]/g, '')}:${port || (protocol === 'https:' ? '443' : '80')}`;

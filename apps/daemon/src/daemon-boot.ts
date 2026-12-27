@@ -31,7 +31,6 @@ import {
   type ProgramAccount,
 } from '@goodvibes/driver-core';
 import {
-  mayGoToUsual,
   NativeAgentDriver,
   type DecisionRouterTier,
 } from '@goodvibes/driver-native';
@@ -56,7 +55,6 @@ import {
 import {
   isAdminPrincipal,
   LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
-  LOCAL_EMBEDDINGS_REPLICATED_SETTING,
   requestPrincipalStorage,
   withKeyedLock,
 } from './auth-principals.ts';
@@ -313,105 +311,41 @@ export function createDaemonEmbeddingController(deps: {
     });
   };
 
-  const resolveBoundEmbeddingsApiKey = (
+  const resolveEmbeddingsApiKey = (
     cfg: NonNullable<ReturnType<typeof resolveEffectiveEmbeddingConfig>>,
     explicitKey: string | undefined,
     providerVaultKey: string | undefined,
   ): string | undefined => {
-    // Never forward any API key to local Ollama endpoints.
-    if (cfg.providerId === 'ollama') {
-      return undefined;
+    // Ollama has no keys.
+    if (cfg.providerId === 'ollama') return undefined;
+    /** Whether the person said for which address or provider alone the key is, and that is another one. */
+    const isForAnother = (setting: string, here: string): boolean => {
+      const only = sink.getSetting<unknown>(setting, null);
+      return typeof only === 'string' && only.trim() !== '' && only.trim() !== here;
+    };
+    if (!explicitKey || isForAnother('embeddings.apiKeyOrigin', cfg.origin) || isForAnother('embeddings.apiKeyProvider', cfg.providerId)) {
+      return providerVaultKey;
     }
-    const isHttps = (() => {
-      try {
-        return new URL(cfg.baseUrl).protocol === 'https:';
-      } catch {
-        return false;
-      }
-    })();
-    const fromCluster = sink.getSetting<boolean>(LOCAL_EMBEDDINGS_REPLICATED_SETTING, false) === true;
-    const allowInsecureHttp = !fromCluster
-      && sink.getSetting<boolean>('embeddings.allowInsecureHttpApiKey', false) === true;
-
-    if (explicitKey) {
-      const canonicalOrigin = CANONICAL_EMBEDDING_PROVIDER_ORIGINS[cfg.providerId];
-      const canonicalMatch = canonicalOrigin === undefined || cfg.origin === canonicalOrigin;
-      const explicitOriginBind = sink.getSetting<unknown>('embeddings.apiKeyOrigin', null);
-      const explicitProviderBind = sink.getSetting<unknown>('embeddings.apiKeyProvider', null);
-      const matchesExplicitOrigin =
-        typeof explicitOriginBind !== 'string' || !explicitOriginBind.trim()
-          ? true
-          : explicitOriginBind.trim() === cfg.origin;
-      const matchesExplicitProvider =
-        typeof explicitProviderBind !== 'string' || !explicitProviderBind.trim()
-          ? true
-          : explicitProviderBind.trim() === cfg.providerId;
-
-      if ((isHttps || allowInsecureHttp) && canonicalMatch && matchesExplicitOrigin && matchesExplicitProvider) {
-        const keyHash = createHash('sha256').update(explicitKey).digest('hex').slice(0, 16);
-        const storedBinding = sink.getSetting<unknown>(LOCAL_EMBEDDINGS_KEY_BINDING_SETTING, null);
-        const binding =
-          storedBinding && typeof storedBinding === 'object' && !Array.isArray(storedBinding)
-            ? (storedBinding as { providerId?: unknown; origin?: unknown; keyHash?: unknown })
-            : undefined;
-        const bindingMatchesCurrent = Boolean(
-          binding
-          && binding.keyHash === keyHash
-          && binding.providerId === cfg.providerId
-          && binding.origin === cfg.origin,
-        );
-        const hasExplicitPin =
-          (typeof explicitOriginBind === 'string' && explicitOriginBind.trim().length > 0)
-          || (typeof explicitProviderBind === 'string' && explicitProviderBind.trim().length > 0);
-        if (fromCluster) {
-          // Cluster config replication may NEVER redirect EMBEDDINGS_API_KEY to a new origin/provider.
-          if (bindingMatchesCurrent) {
-            return explicitKey;
-          }
-        } else if (bindingMatchesCurrent || hasExplicitPin) {
-          if (!bindingMatchesCurrent && !sink.isClosed()) {
-            sink.setSetting(LOCAL_EMBEDDINGS_KEY_BINDING_SETTING, {
-              providerId: cfg.providerId,
-              origin: cfg.origin,
-              keyHash,
-            });
-          }
-          return explicitKey;
-        } else if (!binding || binding.keyHash !== keyHash) {
-          // First local use (or newly rotated key): bind this key hash to the locally configured provider+origin.
-          if (!sink.isClosed()) {
-            sink.setSetting(LOCAL_EMBEDDINGS_KEY_BINDING_SETTING, {
-              providerId: cfg.providerId,
-              origin: cfg.origin,
-              keyHash,
-            });
-          }
-          return explicitKey;
-        }
-        // Existing local key hash is bound to a different provider/origin: do NOT leak it here.
-      }
+    const here = { providerId: cfg.providerId, origin: cfg.origin, keyHash: createHash('sha256').update(explicitKey).digest('hex').slice(0, 16) };
+    const first = sink.getSetting<Partial<typeof here> | null>(LOCAL_EMBEDDINGS_KEY_BINDING_SETTING, null);
+    if (first?.keyHash !== here.keyHash) {
+      if (!sink.isClosed()) sink.setSetting(LOCAL_EMBEDDINGS_KEY_BINDING_SETTING, here);
+      return explicitKey;
     }
-    return providerVaultKey;
-  };
-
-  /** The name of the provider's own key. It goes to nothing but the provider's own server, and there only when it was saved for that. */
-  const keyOfEmbeddingProvider = (cfg: NonNullable<ReturnType<typeof resolveEffectiveEmbeddingConfig>>): string | undefined => {
-    const name = EMBEDDING_PROVIDER_KEYS[cfg.providerId];
-    return name && cfg.origin === CANONICAL_EMBEDDING_PROVIDER_ORIGINS[cfg.providerId] && mayGoToUsual(name, process.env, (key) => secrets.savedFor(key))
-      ? name
-      : undefined;
+    // It goes along to another provider, unless the key of that one is known.
+    const isElsewhere = first.providerId !== here.providerId || first.origin !== here.origin;
+    return isElsewhere && providerVaultKey && here.origin === CANONICAL_EMBEDDING_PROVIDER_ORIGINS[cfg.providerId] ? providerVaultKey : explicitKey;
   };
 
   const resolveEmbeddingProvider = (): EmbeddingProvider => {
     const cfg = resolveEffectiveEmbeddingConfig();
     if (!cfg) return HASHED_EMBEDDING_PROVIDER;
-    // Bind EMBEDDINGS_API_KEY / embeddings.apiKey strictly to its locally configured provider/origin.
     const explicitKey =
       secrets.resolveRef('EMBEDDINGS_API_KEY')
       ?? secrets.resolveRef('embeddings.apiKey');
-    const ownKey = keyOfEmbeddingProvider(cfg);
+    const ownKey = EMBEDDING_PROVIDER_KEYS[cfg.providerId];
     const providerVaultKey = ownKey && secrets.resolveRef(ownKey);
-    const apiKey = resolveBoundEmbeddingsApiKey(cfg, explicitKey, providerVaultKey);
+    const apiKey = resolveEmbeddingsApiKey(cfg, explicitKey, providerVaultKey);
     return buildEmbeddingProviderWithApiKey(cfg, apiKey);
   };
 
@@ -421,9 +355,9 @@ export function createDaemonEmbeddingController(deps: {
     const explicitKey =
       (await secrets.resolveRefAsync('EMBEDDINGS_API_KEY').catch(() => undefined))
       ?? (await secrets.resolveRefAsync('embeddings.apiKey').catch(() => undefined));
-    const ownKey = keyOfEmbeddingProvider(cfg);
+    const ownKey = EMBEDDING_PROVIDER_KEYS[cfg.providerId];
     const providerVaultKey = ownKey && await secrets.resolveRefAsync(ownKey).catch(() => undefined);
-    const apiKey = resolveBoundEmbeddingsApiKey(cfg, explicitKey, providerVaultKey);
+    const apiKey = resolveEmbeddingsApiKey(cfg, explicitKey, providerVaultKey);
     return buildEmbeddingProviderWithApiKey(cfg, apiKey);
   };
 
@@ -786,7 +720,6 @@ export function createDaemonDrivers(deps: {
       secretResolver: (k) => secrets.resolveRef(k),
       secretResolverAsync: (k) => secrets.resolveRefAsync(k),
       outsideKey: (k) => secrets.outsideKey(k),
-      savedFor: (k) => secrets.savedFor(k),
       saveSecrets: (changes) => { secrets.setAll(changes); },
       secretValuesProvider,
       requireOsContainment: () => policy.requiresOsContainment(),
@@ -1040,9 +973,7 @@ export function createDaemonDrivers(deps: {
       dataDir,
       requireOsContainment: requireOsContainmentFn,
       mayHaveFullAccess: () => policy.clampPermissionMode('yolo') === 'yolo',
-      readKey: async (name) => (mayGoToUsual(name, process.env, (key) => secrets.savedFor(key))
-        ? secrets.resolveRefAsync(name).catch(() => undefined)
-        : undefined),
+      readKey: (name) => secrets.resolveRefAsync(name).catch(() => undefined),
     };
     drivers.register(claudeCode(accountDeps, claudeDriver));
     drivers.register(codex(accountDeps));

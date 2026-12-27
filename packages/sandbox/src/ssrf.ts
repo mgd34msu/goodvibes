@@ -418,6 +418,20 @@ export async function resolveSafeServiceDestination(
   return { url: parsed, addresses };
 }
 
+/** Whether it leads to this computer or the network at home, with every address that was found for it. */
+export const isAtHome = ({ url, addresses }: ResolvedDestination): boolean =>
+  (addresses.length > 0 ? addresses : [url.hostname]).every((host) => isRestrictedHost(host) && !isCloudMetadataHost(host));
+
+/**
+ * The server on the internet that an address about to be saved leads to without encryption, as far as its name can be
+ * looked up now. Whoever connects to the address checks that again.
+ */
+export async function openlyOnInternet(address: string, label: string, dnsLookupFn?: DnsLookupFn): Promise<string | undefined> {
+  if (!/^\s*http:/i.test(address)) return undefined;
+  const dest = await resolveSafeServiceDestination(address, label, { allowQuery: true, ...ONLY_TO_SAVE, ...(dnsLookupFn ? { dnsLookupFn } : {}) });
+  return dest.addresses.length > 0 && !isAtHome(dest) ? dest.url.hostname : undefined;
+}
+
 export async function assertSafeServiceBaseUrlResolved(
   raw: string,
   label: string,
@@ -935,6 +949,8 @@ interface SafePublicOptions {
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly requireHttps?: boolean | undefined;
+  /** The user entered the address, so it can be at home, where it needs no encryption. The internet can't send there. */
+  readonly mayBeAtHome?: boolean | undefined;
   readonly isOpenEnded?: boolean | undefined;
   readonly isPacked?: boolean | undefined;
   /**
@@ -969,7 +985,17 @@ export async function openSafePublic(rawUrl: string, options: SafePublicOptions)
   const fetchFn = options.fetchImpl ?? fetch;
   const usePinnedRealSocket = fetchFn === fetch;
 
-  const resolveDest = async (target: string): Promise<ResolvedDestination> => {
+  const resolveDest = async (target: string, mayBeAtHome: boolean): Promise<ResolvedDestination> => {
+    if (mayBeAtHome) {
+      const asEntered = { allowQuery: true, preserveTrailingSlash: true } as const;
+      const dest = options.dnsLookupFn || usePinnedRealSocket
+        ? await resolveSafeServiceDestination(target, 'the address', { ...asEntered, dnsLookupFn: options.dnsLookupFn, signal })
+        : { url: new URL(assertSafeServiceBaseUrl(target, 'the address', asEntered)), addresses: [] };
+      if (options.requireHttps && dest.url.protocol !== 'https:' && !isAtHome(dest)) {
+        throw new BlockedAddressError(`The address has to begin with https:// because ${dest.url.hostname} is on the internet.`);
+      }
+      return dest;
+    }
     if (options.dnsLookupFn) {
       return resolveSafePublicDestination(target, options.dnsLookupFn, { requireHttps: options.requireHttps, signal });
     }
@@ -980,7 +1006,7 @@ export async function openSafePublic(rawUrl: string, options: SafePublicOptions)
     return resolveSafePublicDestination(target, undefined, { requireHttps: options.requireHttps, signal });
   };
 
-  let current = await resolveDest(rawUrl);
+  let current = await resolveDest(rawUrl, options.mayBeAtHome === true);
   const initialOrigin = current.url.origin;
   const visited = new Set<string>([current.url.toString()]);
   let activeHeaders: Record<string, string> = { ...(options.isPacked ? {} : { 'user-agent': `GoodVibes/${GOODVIBES_VERSION}` }), ...options.headers };
@@ -1009,7 +1035,7 @@ export async function openSafePublic(rawUrl: string, options: SafePublicOptions)
       const location = resp.headers.get('location');
       await resp.body?.cancel().catch(() => {});
       if (!location) return { url: url.toString(), response: new Response(null, { status: resp.status, headers: resp.headers }) };
-      const next = await resolveDest(new URL(location, url).toString()).catch((err: unknown) => {
+      const next = await resolveDest(new URL(location, url).toString(), options.mayBeAtHome === true && isAtHome(current)).catch((err: unknown) => {
         throw err instanceof BlockedAddressError ? new BlockedAddressError(`${url.hostname} sends on to another address. ${err.message}`, { cause: err }) : err;
       });
       const nextKey = next.url.toString();

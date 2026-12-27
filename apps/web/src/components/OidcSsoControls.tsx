@@ -17,8 +17,6 @@ export interface OidcStatusSnapshot {
   readonly issuerUrl?: string | undefined;
   readonly clientId?: string | undefined;
   readonly hasClientSecret?: boolean | undefined;
-  /** Why the stored one isn't used, or that it was removed. */
-  readonly secretProblem?: string | undefined;
   readonly redirectUri?: string | undefined;
   readonly defaultRole?: UserWorkspaceRole | undefined;
   readonly roleClaim?: string | undefined;

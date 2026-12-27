@@ -73,6 +73,7 @@ export * from './usage.ts';
 export * from './workflow-deleting.ts';
 export * from './worktrees.ts';
 export * from './core-records.ts';
+export { compareLines } from './compare-lines.ts';
 export * from './tool-output.ts';
 export * from './typed-answers.ts';
 export * from './paged-list.ts';
@@ -106,22 +107,12 @@ export * from './mail-pieces.ts';
 export * from './saved-keys.ts';
 export {
   assertAddresses,
-  isKeyFor,
-  keysForServers,
-  noteAfter,
-  noteOf,
-  placesOfOlderKeys,
   readEntered,
   savedServerAddress,
-  serverIn,
-  serversIn,
   signInFor,
   usableKey,
-  whyNotSent,
-  type Destination,
   type EnteredKey,
   type EnteredKeys,
-  type KeyDestinations,
 } from './key-servers.ts';
 export { homeAssistantSignIn } from './home-assistant-sign-in.ts';
 export * from './acting-chat.ts';

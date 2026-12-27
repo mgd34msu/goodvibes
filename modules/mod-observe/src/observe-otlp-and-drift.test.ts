@@ -702,51 +702,40 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
     }
   });
 
-  test('the key for the measurements goes only to the server it was entered for', async () => {
+  test('the saved key for the measurements goes along when the address changes', async () => {
     const db = new Database(':memory:');
-    const kept = new Map<string, { readonly value: string; readonly isFor?: string | undefined }>();
+    const kept = new Map<string, string>();
     const sent: Array<readonly [host: string, header: string | null]> = [];
     const fetchImpl = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
       sent.push([new URL(String(input)).host, new Headers(init?.headers).get('authorization')]);
       return new Response('{}');
     }, { preconnect: fetch.preconnect });
     const secretStore = {
-      getAsync: async (key: string) => kept.get(key)?.value,
-      set: (key: string, value: string, isFor?: string) => { kept.set(key, { value, isFor }); },
+      getAsync: async (key: string) => kept.get(key),
+      set: (key: string, value: string) => { kept.set(key, value); },
       delete: (key: string) => kept.delete(key),
       has: (key: string) => kept.has(key),
-      savedFor: (key: string) => kept.get(key)?.isFor,
-      noteFor: (places: Readonly<Record<string, string | undefined>>) => {
-        for (const [key, isFor] of Object.entries(places)) {
-          const entry = kept.get(key);
-          if (entry && entry.isFor === undefined) kept.set(key, { ...entry, isFor });
-        }
-      },
     };
     const send = async (svc: ObserveService): Promise<void> => {
       svc.recordUsage({ sessionId: 's', driverId: 'native', model: 'm', inputTokens: 1, outputTokens: 1 });
       await svc.flushOtlp();
     };
     try {
-      const first = new ObserveService(db, { fetchImpl });
-      first.configureOtlp({ enabled: true, endpoint: 'http://127.0.0.1:4318' });
-      first.dispose();
-      // Saved without its address, as GoodVibes up to 4.4 did.
-      kept.set(OTLP_HEADER_KEY, { value: 'made-up-one' });
-
+      kept.set(OTLP_HEADER_KEY, 'made-up-one');
       const svc = new ObserveService(db, { fetchImpl, secretStore });
+      svc.configureOtlp({ enabled: true, endpoint: 'http://127.0.0.1:4318' });
       await send(svc);
       svc.configureOtlp({ endpoint: 'http://127.0.0.1:4319' });
       await send(svc);
       svc.configureOtlp({ authorization: 'made-up-two' });
       await send(svc);
-      svc.configureOtlp({ endpoint: 'http://127.0.0.1:4318' });
+      svc.configureOtlp({ authorization: null });
       await send(svc);
       expect(sent).toEqual([
         ['127.0.0.1:4318', 'made-up-one'],
-        ['127.0.0.1:4319', null],
+        ['127.0.0.1:4319', 'made-up-one'],
         ['127.0.0.1:4319', 'made-up-two'],
-        ['127.0.0.1:4318', null],
+        ['127.0.0.1:4319', null],
       ]);
       svc.dispose();
     } finally {

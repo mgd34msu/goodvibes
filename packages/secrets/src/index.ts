@@ -25,10 +25,7 @@ import {
   defineModule,
   type DeletedKey,
   type GoodVibesModule,
-  type KeyDestinations,
-  keysForServers,
   type ListedKeys,
-  noteAfter,
   type OutsideKey,
   savedServerAddress,
   type SecretChanges,
@@ -150,8 +147,6 @@ export interface EncryptedSecretsStoreOptions {
   readonly externalRefCacheMaxEntries?: number | undefined;
   /** Optional clock provider (defaults to `Date.now`), useful for deterministic TTL testing. */
   readonly now?: (() => number) | undefined;
-  /** Where the keys of the providers go: each is saved with the servers in force, as the keys known here are. */
-  readonly sentTo?: KeyDestinations | undefined;
 }
 
 export interface EncryptedSecretsStoreAsyncOptions extends Omit<EncryptedSecretsStoreOptions, 'keychainRunner'> {
@@ -258,15 +253,12 @@ export interface EncryptedSecretEntryV2 {
   readonly ciphertext: string;
   readonly scope: CredentialScopeClass;
   readonly updatedAt: number;
-  readonly isFor?: string | undefined;
 }
 
 interface StoredSecretEntry {
   readonly value: string;
   readonly scope: CredentialScopeClass;
   readonly updatedAt: number;
-  /** See `savedFor`. Versions up to 4.4 write none, and drop it from all entries when they change one. */
-  readonly isFor?: string | undefined;
 }
 
 /** Under their names. `undefined` stands for one that isn't there. */
@@ -592,12 +584,7 @@ function readVaultEntries(storePath: string, key: Buffer, keyFails: () => VaultS
     const { scope, updatedAt } = entry;
     if (isEncryptedEntryV2(entry)) {
       try {
-        entries[name] = {
-          value: decryptSecretEntryValue(key, name, entry),
-          scope,
-          updatedAt,
-          ...(typeof entry.isFor === 'string' ? { isFor: entry.isFor } : {}),
-        };
+        entries[name] = { value: decryptSecretEntryValue(key, name, entry), scope, updatedAt };
       } catch {
         throw vaultDamaged(storePath);
       }
@@ -1150,7 +1137,6 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   private readonly externalRefCacheTtlMs: number;
   private readonly externalRefCacheMaxEntries: number;
   private readonly nowFn: () => number;
-  private readonly sentTo: KeyDestinations | undefined;
 
   constructor(
     dataDir: string,
@@ -1171,7 +1157,6 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     const rawMax = options?.externalRefCacheMaxEntries ?? DEFAULT_EXTERNAL_REF_CACHE_MAX_ENTRIES;
     this.externalRefCacheMaxEntries = Math.max(1, Math.min(1024, Math.floor(Number.isFinite(rawMax) ? rawMax : DEFAULT_EXTERNAL_REF_CACHE_MAX_ENTRIES)));
     this.nowFn = options?.now ?? Date.now;
-    this.sentTo = options?.sentTo;
     this.keychain = this.keyStorageMode === 'file' || (this.keyStorageMode !== 'keychain' && this.isKeyKeptInFile())
       ? null
       : (options?.keychain
@@ -1248,7 +1233,6 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       ...(options?.externalRefCacheTtlMs !== undefined ? { externalRefCacheTtlMs: options.externalRefCacheTtlMs } : {}),
       ...(options?.externalRefCacheMaxEntries !== undefined ? { externalRefCacheMaxEntries: options.externalRefCacheMaxEntries } : {}),
       ...(options?.now !== undefined ? { now: options.now } : {}),
-      ...(options?.sentTo !== undefined ? { sentTo: options.sentTo } : {}),
     };
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     try { chmodSync(dataDir, 0o700); } catch { /* ignore */ }
@@ -2196,7 +2180,6 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
         ciphertext: sealed.ciphertext,
         scope: entry.scope,
         updatedAt: entry.updatedAt,
-        ...(entry.isFor === undefined ? {} : { isFor: entry.isFor }),
       };
     }
 
@@ -2307,13 +2290,12 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   /**
    * Several secrets of the service in one write, all of them or none: a token and the address it is sent to never
    * stand there with only one of them changed. `null` removes one, `undefined` leaves it as it is. What is returned puts
-   * back what stood there, for when something that belongs to them could not be saved. `isFor` is saved with each, or
-   * what it has under the name of each: see `savedFor`.
+   * back what stood there, for when something that belongs to them could not be saved.
    */
-  setAll(changes: SecretChanges, isFor?: string | Readonly<Record<string, string>>): () => void {
+  setAll(changes: SecretChanges): () => void {
     const given = Object.entries(changes).flatMap(([key, value]) => (value === undefined ? [] : [[key, value] as const]));
     if (given.length === 0) return () => {};
-    const { before } = this.change(given, 'daemon-needed', isFor);
+    const { before } = this.change(given, 'daemon-needed');
     return () => {
       this.withWriteLock(() => {
         this.syncFromDiskIfChanged(true);
@@ -2322,38 +2304,13 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     };
   }
 
-  /**
-   * Adds what these secrets are for, by name, where it is missing: GoodVibes up to 4.4 saved them without it. They stay
-   * as they are otherwise. All in one write, and none when nothing is missing.
-   */
-  noteFor(places: Readonly<Record<string, string | undefined>>): void {
-    const wanted = Object.entries(places).map(([keyRaw, isFor]) => [validateSecretKey(keyRaw), isFor] as const);
-    const missing = (): StoredSecretEntries => {
-      const entries = new Map<string, StoredSecretEntry>();
-      for (const [key, isFor] of wanted) {
-        if (isFor === undefined) continue;
-        for (const name of [key, this.formerNames.get(key), this.standIns.get(key)?.from]) {
-          const entry = name !== undefined && Object.hasOwn(this.entries, name) ? this.entries[name] : undefined;
-          if (name !== undefined && entry && entry.isFor === undefined) entries.set(name, { ...entry, isFor });
-        }
-      }
-      return entries;
-    };
-    this.syncFromDiskIfChanged();
-    if (missing().size === 0) return;
-    this.withWriteLock(() => {
-      this.syncFromDiskIfChanged(true);
-      this.putAll(missing());
-    });
-  }
-
-  /** Saves the secrets of a backup in one write, each with what it is for, where the backup says it. */
+  /** Saves the secrets of a backup in one write. */
   putFromBackup(entries: ReadonlyArray<Omit<StoredSecretEntry, 'updatedAt'> & { readonly key: string }>): void {
     const updatedAt = Date.now();
-    const restored = new Map(entries.map(({ key: keyRaw, value, scope: requestedScope, isFor }) => {
+    const restored = new Map(entries.map(({ key: keyRaw, value, scope: requestedScope }) => {
       const key = validateSecretKey(keyRaw);
       const { scope } = resolveEffectiveCredentialScope(key, requestedScope);
-      return [key, { value, scope, updatedAt, ...(isFor === undefined ? {} : { isFor }) }] as const;
+      return [key, { value, scope, updatedAt }] as const;
     }));
     this.withWriteLock(() => {
       this.syncFromDiskIfChanged(true);
@@ -2383,35 +2340,21 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     return before;
   }
 
-  /** Adds to a write which servers each key is for whose address can be another one. */
-  private noteServers(after: Map<string, StoredSecretEntry | undefined>): void {
-    const before = (name: string): string | undefined => this.entries[name]?.value;
-    const now = (name: string): string | undefined => (after.has(name) ? after.get(name)?.value : before(name));
-    for (const key of keysForServers(this.sentTo)) {
-      const isNew = after.has(key);
-      const entry = isNew ? after.get(key) : this.entries[key];
-      if (!entry) continue;
-      const isFor = noteAfter(key, { isNew, note: entry.isFor, before, after: now, env: (name) => process.env[name], more: this.sentTo });
-      if (isFor !== undefined && isFor !== entry.isFor) after.set(key, { ...entry, isFor });
-    }
-  }
-
   private change(
     changes: ReadonlyArray<readonly [key: string, value: string | null]>,
     requestedScope?: CredentialScopeClass,
-    isFor?: string | Readonly<Record<string, string>>,
   ): { readonly written: readonly SecretMetadataRecord[]; readonly hasRemoved: boolean; readonly before: StoredSecretEntries } {
     const wanted = changes.map(([keyRaw, value]) => {
       const key = validateSecretKey(keyRaw);
       if (value === '') throw new Error('Secret value cannot be empty');
       const { scope } = resolveEffectiveCredentialScope(key, requestedScope ?? classifyCredentialScope(key)?.scope ?? 'daemon-needed');
-      return { key, value, scope, note: typeof isFor === 'object' ? isFor[keyRaw] : isFor };
+      return { key, value, scope };
     });
     return this.withWriteLock(() => {
       this.syncFromDiskIfChanged(true);
       const updatedAt = Date.now();
       const after = new Map<string, StoredSecretEntry | undefined>();
-      for (const { key, value, scope, note } of wanted) {
+      for (const { key, value, scope } of wanted) {
         for (const name of [key, this.formerNames.get(key)]) {
           if (name === undefined) continue;
           const previous = Object.hasOwn(this.entries, name) ? this.entries[name] : undefined;
@@ -2421,11 +2364,9 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
             value,
             scope: name !== key && previous ? previous.scope : scope,
             updatedAt,
-            ...(note === undefined ? {} : { isFor: note }),
           });
         }
       }
-      if (after.size > 0) this.noteServers(after);
       const before = this.putAll(after);
       const written: SecretMetadataRecord[] = [];
       let hasRemoved = false;
@@ -2469,17 +2410,6 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     const key = validateSecretKey(keyRaw);
     this.syncFromDiskIfChanged();
     return this.entryOf(key)?.value;
-  }
-
-  /**
-   * What this one was saved for: the server it is sent to (all of them, when there are several: see `serversIn`), or the
-   * program it is given to. That is kept elsewhere too, and what is there can be older when the service ended between the
-   * two writes. Whoever sends the secret compares them first. Nothing for one that was saved without it.
-   */
-  savedFor(keyRaw: string): string | undefined {
-    const key = validateSecretKey(keyRaw);
-    this.syncFromDiskIfChanged();
-    return this.entryOf(key)?.isFor;
   }
 
   has(keyRaw: string): boolean {

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { compareLines, type Step } from './compare-lines.ts';
 import type { AttachmentRecord } from './core-records.ts';
 import { cutAt } from './text-piece.ts';
 
@@ -147,51 +148,6 @@ function countChanges(lines: readonly string[]): { readonly added: number; reado
   return { added, removed };
 }
 
-/** Past this many changed lines a block of text is shown as replaced instead of compared line by line. */
-const MAX_COMPARED_CHANGES = 1_000;
-
-type Step = 'same' | 'removed' | 'added';
-
-/** The shortest way from one list of lines to the other (Myers), or undefined when they differ too much. */
-export function compareLines(a: readonly string[], b: readonly string[]): Step[] | undefined {
-  const reach = Math.min(a.length + b.length, MAX_COMPARED_CHANGES);
-  const offset = reach + 1;
-  const furthest = new Int32Array(2 * reach + 3);
-  const history: Int32Array[] = [];
-  for (let d = 0; d <= reach; d += 1) {
-    history.push(furthest.slice(offset - d - 1, offset + d + 2));
-    for (let k = -d; k <= d; k += 2) {
-      const down = k === -d || (k !== d && furthest[offset + k - 1]! < furthest[offset + k + 1]!);
-      let x = down ? furthest[offset + k + 1]! : furthest[offset + k - 1]! + 1;
-      while (x < a.length && x - k < b.length && a[x] === b[x - k]) x += 1;
-      furthest[offset + k] = x;
-      if (x < a.length || x - k < b.length) continue;
-      const steps: Step[] = [];
-      let atA = a.length;
-      let atB = b.length;
-      for (let back = d; back >= 0; back -= 1) {
-        const row = history[back]!;
-        const at = (diagonal: number): number => row[diagonal + back + 1]!;
-        const diagonal = atA - atB;
-        const cameDown = diagonal === -back || (diagonal !== back && at(diagonal - 1) < at(diagonal + 1));
-        const fromA = back === 0 ? 0 : cameDown ? at(diagonal + 1) : at(diagonal - 1);
-        const fromB = back === 0 ? 0 : fromA - (cameDown ? diagonal + 1 : diagonal - 1);
-        while (atA > fromA && atB > fromB) {
-          steps.push('same');
-          atA -= 1;
-          atB -= 1;
-        }
-        if (back === 0) break;
-        steps.push(cameDown ? 'added' : 'removed');
-        atA = fromA;
-        atB = fromB;
-      }
-      return steps.reverse();
-    }
-  }
-  return undefined;
-}
-
 /** Changes to one or more files as one output, or undefined when no file has any. */
 export function diffOutput(files: ReadonlyArray<{ readonly path: string; readonly hunks: string }>): ToolOutput | undefined {
   const changed = files.flatMap((f) => {
@@ -233,8 +189,7 @@ export function diffText(before: string, after: string, firstLine = 1, mask?: (t
   while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end += 1;
   const midA = a.slice(start, a.length - end);
   const midB = b.slice(start, b.length - end);
-  const steps = compareLines(midA, midB)
-    ?? [...midA.map((): Step => 'removed'), ...midB.map((): Step => 'added')];
+  const steps = compareLines(midA, midB);
   const lead = Math.min(context, start);
   const trail = Math.min(context, end);
   const all: Step[] = [

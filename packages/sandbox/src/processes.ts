@@ -23,6 +23,8 @@ export interface SeenProcess {
   readonly parentPid: number;
   readonly groupId: number;
   readonly sessionId?: number | undefined;
+  /** What is typed in its terminal goes to it. A shell puts what it runs behind that with `&`. */
+  readonly isInFront: boolean;
   /** With the number, this names one process: a later one that gets the number has another. */
   readonly startTime: string;
   readonly startedAt: number;
@@ -95,7 +97,7 @@ async function readLinux(pids: readonly number[]): Promise<SeenProcess[]> {
     const [stat, variables = ''] = await Promise.all([readText(`/proc/${pid}/stat`), readText(`/proc/${pid}/environ`)]);
     // The name comes second, in parentheses, and may hold spaces and parentheses itself.
     const fields = stat?.slice(stat.lastIndexOf(')') + 2).split(' ') ?? [];
-    const [state, parent, group, session] = fields;
+    const [state, parent, group, session, , inFront] = fields;
     const ticks = fields[19];
     if (ticks === undefined || state === 'Z' || state === 'X') return undefined;
     return {
@@ -103,6 +105,7 @@ async function readLinux(pids: readonly number[]): Promise<SeenProcess[]> {
       parentPid: Number(parent),
       groupId: Number(group),
       sessionId: Number(session),
+      isInFront: inFront === group,
       startTime: `${boot?.trim()}:${ticks}`,
       startedAt: bootedAt + Number(ticks) * TICK_MS,
       variables,
@@ -132,6 +135,7 @@ async function readMac(pids: readonly number[] | undefined, hasVariables = true)
       parentPid: Number(parts[2]),
       groupId: Number(parts[3]),
       sessionId: sessionOnMac(Number(parts[1])),
+      isInFront: parts[4]!.includes('+'),
       startTime,
       startedAt: Date.parse(`${startTime} UTC`),
       variables: parts[6] ?? '',

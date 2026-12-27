@@ -84,6 +84,7 @@ import type {
   DaemonOptions,
   OptInModuleEntry,
 } from './daemon-context.ts';
+import { registerDeviceAddressRpc } from './device-addresses.ts';
 import { createRepositoryFinder, forgeAddresses } from './forge-addresses.ts';
 import { afterKeys, fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
 import { namesInEnvironment } from './keys-in-environment.ts';
@@ -1273,6 +1274,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       registerProgramAccountRpcs(monitoredCtx, daemonCtx);
       registerSystemRpcs(monitoredCtx, daemonCtx);
       registerAllowedOriginRpcs(monitoredCtx, daemonCtx);
+      registerDeviceAddressRpc(monitoredCtx, daemonCtx);
       registerUsageRpcs(monitoredCtx, daemonCtx);
       daemonCtx.handoffV2?.registerRpcs(monitoredCtx);
       daemonCtx.shareAndRooms?.registerRpcs(monitoredCtx);

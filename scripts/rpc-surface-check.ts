@@ -246,6 +246,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'conversations.import': 'ui',
   'conversations.list': 'ui',
   'conversations.programs': 'ui',
+  'daemon.addresses': 'ui',
   'daemon.boot.status': 'ui',
   'daemon.health': 'ui',
   'daemon.outbox.deadLetters': 'ui',

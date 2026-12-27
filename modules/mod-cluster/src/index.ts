@@ -6,8 +6,10 @@ import { callOtherService, RefusedThereError } from '@goodvibes/client-runtime/o
 import { defineModule, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
+  ANY_ADDRESS,
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
+  isForOthers,
   isRestrictedHost,
   mayHaveArrived,
   requestsToOther,
@@ -38,7 +40,7 @@ import {
   type WsMeshPeerConfig,
 } from './mesh-transport.ts';
 import { createEphemeralClusterSecretStore, LEFT_REASON } from './mesh-types.ts';
-import { ANY_ADDRESS, isForOthers, ownAddresses } from './own-addresses.ts';
+import { ownAddresses } from './own-addresses.ts';
 import { AuthorityEntryIdSchema, MeshPeerIdSchema, MutableAuthorityKindSchema } from './schemas.ts';
 
 export * from './clock.ts';

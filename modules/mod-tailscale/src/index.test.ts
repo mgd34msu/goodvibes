@@ -132,8 +132,8 @@ describe('mod-tailscale', () => {
       }),
       stderr: '',
     }));
-    expect((await svc.originsByCommand(new Set([here, 'http://localhost:4410']))).sort()).toEqual([
-      'http://new', 'http://new.tail.ts.net', 'http://new.tail.ts.net:5000', 'http://new:5000', 'https://new.tail.ts.net',
+    expect((await svc.addressesByCommand(new Set([here, 'http://localhost:4410']))).sort()).toEqual([
+      'http://new.tail.ts.net/', 'http://new.tail.ts.net:5000/', 'http://new/', 'http://new:5000/', 'https://new.tail.ts.net/garden',
     ]);
   });
 

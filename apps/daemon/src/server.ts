@@ -888,6 +888,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     let daemonCtxRef: DaemonContext | undefined;
     const getBoundPort = (): number => cleanupRefs.servers[0]?.port ?? requestedPort;
+    const tailscaleOrigins = managedPolicy?.limits?.allowRemoteAccess === false ? undefined : new TailscaleOrigins(() => new Set(
+      // The desktop app has its page at `tauri.localhost`, where the service doesn't listen
+      [...ownBrowserOrigins(getBoundPort(), host)].filter((one) => !one.endsWith('//tauri.localhost')),
+    ));
     const auth = createDaemonAuthManager({
       host,
       requestedPort,
@@ -903,12 +907,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       getRelayReachabilityController: () => live.relayReachabilityController,
       getBoundPort,
       isDaemonStopped: () => live.daemonStopped,
-      ...(managedPolicy?.limits?.allowRemoteAccess === false ? {} : {
-        // The desktop app has its page at `tauri.localhost`, where the service doesn't listen
-        tailscaleOrigins: new TailscaleOrigins(() => new Set(
-          [...ownBrowserOrigins(getBoundPort(), host)].filter((one) => !one.endsWith('//tauri.localhost')),
-        )),
-      }),
+      tailscaleOrigins,
       isShareLinkActive: (id) => daemonCtxRef?.shareAndRooms?.isShareLinkActive(id) ?? false,
       onSignedOut: (isGone) => { live.mailFiles?.forget(isGone); },
       shareSignIns: {
@@ -1736,6 +1735,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       updates,
       live,
       auth,
+      tailscaleOrigins,
       containment,
       activeDriverSessions,
       idleDriverSessions,

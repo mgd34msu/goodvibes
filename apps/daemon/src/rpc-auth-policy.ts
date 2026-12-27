@@ -310,6 +310,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'conversations.import': ADMIN_FORBIDDEN,
   'conversations.list': ADMIN_FORBIDDEN,
   'conversations.programs': ADMIN_FORBIDDEN,
+  'daemon.addresses': ADMIN_FORBIDDEN,
   'daemon.boot.status': SCOPED_READ_FORBIDDEN,
   'daemon.health': SCOPED_READ_SESSION_FILTERED,
   'daemon.outbox.deadLetters': ADMIN_FORBIDDEN,

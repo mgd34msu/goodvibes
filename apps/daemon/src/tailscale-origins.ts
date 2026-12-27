@@ -4,11 +4,11 @@
  */
 import type { TailscaleService } from '@goodvibes/mod-tailscale';
 
-type Asked = Pick<TailscaleService, 'originsOverSocket' | 'originsByCommand'>;
+type Asked = Pick<TailscaleService, 'addressesOverSocket' | 'addressesByCommand'>;
 
 export class TailscaleOrigins {
   private service: Promise<Asked> | undefined;
-  private found: { readonly turn: number; readonly origins: readonly string[] } = { turn: 0, origins: [] };
+  private found: { readonly turn: number; readonly addresses: readonly string[]; readonly origins: readonly string[] } = { turn: 0, addresses: [], origins: [] };
   /** Counts the questions: an answer never takes the place of one that was asked for later. */
   private turn = 0;
   private running: Promise<void> | undefined;
@@ -22,13 +22,18 @@ export class TailscaleOrigins {
     return this.found.origins;
   }
 
-  /** Brings `known` up to date. */
+  /** Where the web app is opened there, which can be below another page. */
+  get addresses(): readonly string[] {
+    return this.found.addresses;
+  }
+
+  /** Brings `known` and `addresses` up to date. */
   async look(): Promise<void> {
     this.service ??= import('@goodvibes/mod-tailscale').then(({ TailscaleService: Service }) => new Service());
     const service = await this.service;
     const turn = ++this.turn;
-    const origins = await service.originsOverSocket(this.own());
-    if (origins) this.put(turn, origins);
+    const addresses = await service.addressesOverSocket(this.own());
+    if (addresses) this.put(turn, addresses);
     else await this.lookByCommand(service);
   }
 
@@ -42,12 +47,12 @@ export class TailscaleOrigins {
       this.running = this.next;
       this.next = undefined;
       const turn = ++this.turn;
-      this.put(turn, await service.originsByCommand(this.own()).catch(() => []));
+      this.put(turn, await service.addressesByCommand(this.own()).catch(() => []));
     })();
     return this.next;
   }
 
-  private put(turn: number, origins: readonly string[]): void {
-    if (turn > this.found.turn) this.found = { turn, origins };
+  private put(turn: number, addresses: readonly string[]): void {
+    if (turn > this.found.turn) this.found = { turn, addresses, origins: addresses.map((address) => new URL(address).origin) };
   }
 }

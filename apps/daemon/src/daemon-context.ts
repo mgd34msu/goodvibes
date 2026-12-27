@@ -114,6 +114,7 @@ import type { RunningHooks } from './running-hooks.ts';
 import type { ServiceStart } from './service-start.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
 import type { SharedChats } from './shared-chats.ts';
+import type { TailscaleOrigins } from './tailscale-origins.ts';
 import type { Updates } from './updates.ts';
 import type { DaemonUsageHistory } from './usage-history.ts';
 import type { SessionWaits } from './session-waits.ts';
@@ -565,6 +566,8 @@ export interface DaemonContext {
   // Live mutable service handles & runtime collections
   readonly live: DaemonLiveServices;
   readonly auth: DaemonAuthManager;
+  /** Not where GoodVibes may not be reached from other devices. */
+  readonly tailscaleOrigins?: TailscaleOrigins | undefined;
   readonly containment: WorkspaceContainmentTools;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly idleDriverSessions: IdleDriverSessions;

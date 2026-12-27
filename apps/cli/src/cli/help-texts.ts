@@ -243,7 +243,7 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
         does: 'Connect a phone or another computer with a code',
         usage: [
           'goodvibes pair [--origin <address>]         The code is for one device. --origin is the address it reaches',
-          '                                            this computer at, when that is not its own',
+          '                                            this computer at, when that is not one of those shown',
         ],
       },
       {

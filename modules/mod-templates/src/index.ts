@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { chatsOf, defineModule, type GoodVibesModule, MOD_TEMPLATES_DDL, RefusedError } from '@goodvibes/contracts';
+import { chatsOf, defineModule, type GoodVibesModule, MOD_TEMPLATES_DDL, RefusedError, WEBSOCKET_MAX_MESSAGE_CHARS } from '@goodvibes/contracts';
 import { textsInHead } from '@goodvibes/contracts/file-head';
 import { rebuildTableSafely, runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
@@ -111,27 +111,21 @@ export interface TemplateStoreOptions {
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
 }
 
-const MAX_TEMPLATE_INCLUDE_DEPTH = 3;
-const MAX_TEMPLATE_EXPANSIONS = 64;
-const MAX_TEMPLATE_OUTPUT_CHARS = 262_144;
-const MAX_TEMPLATE_NAME_CHARS = 128;
+/** Nobody nests templates so deep. Without an end, a row of thousands would fail the list of all templates too. */
+const MAX_TEMPLATE_INCLUDE_DEPTH = 100;
 const MAX_TEMPLATE_ID_CHARS = 128;
 const MAX_TEMPLATE_PROJECT_ID_CHARS = 256;
-const MAX_STORED_TEMPLATES = 2_000;
-const MAX_POSITIONAL_ARGS = 256;
+/** The most that is listed at once; what follows is asked for with an `offset`. */
 const MAX_LIST_LIMIT = 500;
 const DEFAULT_LIST_LIMIT = 200;
+/** No more is listed at once when the texts come to so much, so that very long ones have room in an answer too. */
+const MAX_LIST_CHARS = 4 * 1024 * 1024;
 
-function joinBoundedArgs(items: readonly string[], startIdx: number, maxChars: number): string {
-  let total = 0;
-  const end = items.length;
-  for (let i = startIdx; i < end; i += 1) {
-    total += items[i]!.length + (i > startIdx ? 1 : 0);
-    if (total > maxChars) {
-      throw new Error(`Rendered template output exceeds maximum size (${maxChars} chars)`);
-    }
+/** A few templates that take each other in many times can become longer than any memory: what no message can hold is given up. */
+function checkLength(chars: number): void {
+  if (chars > WEBSOCKET_MAX_MESSAGE_CHARS) {
+    throw new Error('Filled in, the template is too long to be sent. Take in fewer templates or shorter texts.');
   }
-  return startIdx === 0 ? items.join(' ') : items.slice(startIdx).join(' ');
 }
 
 /**
@@ -148,34 +142,6 @@ export function parseTemplateFrontmatter(raw: string): ParsedTemplateFrontmatter
     ...(argumentHint ? { argumentHint } : {}),
     body: match[2] ?? '',
   };
-}
-
-/**
- * Parse CLI/slash-command template arguments (`key=value` and positional tokens) into a binding record.
- */
-export function parseTemplateArgs(args: readonly string[]): Record<string, string> {
-  const result: Record<string, string> = Object.create(null) as Record<string, string>;
-  let positionalIndex = 1;
-  const positionalTokens: string[] = [];
-
-  for (const arg of args) {
-    const eqIdx = arg.indexOf('=');
-    if (eqIdx > 0) {
-      const key = arg.slice(0, eqIdx);
-      const value = arg.slice(eqIdx + 1);
-      if (key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
-        result[key] = value;
-      }
-    } else {
-      result[String(positionalIndex)] = arg;
-      positionalTokens.push(arg);
-      positionalIndex += 1;
-    }
-  }
-  if (positionalTokens.length > 0) {
-    result['@'] = positionalTokens.join(' ');
-  }
-  return result;
 }
 
 export function extractTemplateVariables(body: string): string[] {
@@ -195,17 +161,12 @@ export function extractTemplateVariables(body: string): string[] {
   return [...vars];
 }
 
-export interface RenderTemplateOptions {
-  readonly resolveTemplate?: ((name: string) => string | null | undefined) | undefined;
-  readonly maxDepth?: number | undefined;
-  readonly rootName?: string | undefined;
-}
+/** The text of a template by its name. */
+type ResolveTemplate = (name: string) => string | null | undefined;
 
-interface ComposeTemplateBudget {
-  expansions: number;
-  readonly maxExpansions: number;
-  outputChars: number;
-  readonly maxOutputChars: number;
+export interface RenderTemplateOptions {
+  readonly resolveTemplate?: ResolveTemplate | undefined;
+  readonly rootName?: string | undefined;
 }
 
 /** Takes in another template by its name. */
@@ -214,47 +175,31 @@ const TEMPLATE_INCLUDE_RE = /\{\{\s*template:([^}{]+)\}\}/g;
 const TEMPLATE_TOKEN_RE =
   /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}|\$\{@:(\d+)\}|\$\{(\d+):-([^}{]*)\}|\$\{([A-Za-z_][A-Za-z0-9_-]*):-([^}{]*)\}|\$([@*])|\$(\d+)/g;
 
-function composeTemplateBody(
-  body: string,
-  resolveTemplate: ((name: string) => string | null | undefined) | undefined,
-  depth: number,
-  maxDepth: number,
-  visiting: Set<string>,
-  budget: ComposeTemplateBudget,
-): string {
-  // 1. Strip optional YAML frontmatter before expanding body (recursive calls receive already-stripped body)
-  const stripped = depth === 0 ? parseTemplateFrontmatter(body).body : body;
-  if (depth === 0) {
-    budget.outputChars = stripped.length;
-    if (budget.outputChars > budget.maxOutputChars) {
-      throw new Error(`Expanded template output exceeds maximum size (${budget.maxOutputChars} chars)`);
+/**
+ * The text without its head and with the templates it takes in, and those that they take in; the values are not in it yet.
+ * One that is taken in several times is put together once and stays in `whole`. `open` are those that are being put together.
+ */
+function composeTemplateBody(raw: string, resolveTemplate: ResolveTemplate, open: Set<string>, whole = new Map<string, string>()): string {
+  const { body } = parseTemplateFrontmatter(raw);
+  let chars = body.length;
+  return body.replace(TEMPLATE_INCLUDE_RE, (match, taken: string) => {
+    const name = taken.trim();
+    if (open.has(name)) throw new Error(`Circular template include detected: "${name}"`);
+    let text = whole.get(name);
+    if (text === undefined) {
+      const found = resolveTemplate(name);
+      if (found === null || found === undefined) return match;
+      if (open.size > MAX_TEMPLATE_INCLUDE_DEPTH) {
+        throw new Error(`The templates take each other in more than ${MAX_TEMPLATE_INCLUDE_DEPTH} deep. Put some of them together.`);
+      }
+      open.add(name);
+      text = composeTemplateBody(found, resolveTemplate, open, whole);
+      open.delete(name);
+      whole.set(name, text);
     }
-  }
-
-  // 2. Recursive `{{template:name}}` inline composition (bounded to maxDepth, cycle-checked, expansion & size budgeted, WITHOUT substituting values)
-  if (!resolveTemplate || depth >= maxDepth) return stripped;
-  return stripped.replace(TEMPLATE_INCLUDE_RE, (match, refName: string) => {
-    const trimmed = refName.trim();
-    if (visiting.has(trimmed)) {
-      throw new Error(`Circular template include detected: "${trimmed}"`);
-    }
-    const refContent = resolveTemplate(trimmed);
-    if (refContent === null || refContent === undefined) return `{{template:${refName}}}`;
-    budget.expansions += 1;
-    if (budget.expansions > budget.maxExpansions) {
-      throw new Error(`Template include expansion limit exceeded (max ${budget.maxExpansions})`);
-    }
-    const refStripped = parseTemplateFrontmatter(refContent).body;
-    budget.outputChars += refStripped.length - match.length;
-    if (budget.outputChars > budget.maxOutputChars) {
-      throw new Error(`Expanded template output exceeds maximum size (${budget.maxOutputChars} chars)`);
-    }
-    visiting.add(trimmed);
-    try {
-      return composeTemplateBody(refStripped, resolveTemplate, depth + 1, maxDepth, visiting, budget);
-    } finally {
-      visiting.delete(trimmed);
-    }
+    chars += text.length - match.length;
+    checkLength(chars);
+    return text;
   });
 }
 
@@ -263,49 +208,12 @@ export function renderTemplateBody(
   values: Readonly<Record<string, string>>,
   options?: RenderTemplateOptions,
 ): string {
-  const rawMaxDepth = options?.maxDepth !== undefined && Number.isFinite(options.maxDepth)
-    ? Math.floor(options.maxDepth)
-    : MAX_TEMPLATE_INCLUDE_DEPTH;
-  const maxDepth = Math.max(1, Math.min(rawMaxDepth, MAX_TEMPLATE_INCLUDE_DEPTH));
-  const visiting = new Set<string>(options?.rootName ? [options.rootName] : []);
-  const budget: ComposeTemplateBudget = {
-    expansions: 0,
-    maxExpansions: MAX_TEMPLATE_EXPANSIONS,
-    outputChars: 0,
-    maxOutputChars: MAX_TEMPLATE_OUTPUT_CHARS,
-  };
-  const composed = composeTemplateBody(body, options?.resolveTemplate, 0, maxDepth, visiting, budget);
+  const composed = composeTemplateBody(body, options?.resolveTemplate ?? (() => null), new Set(options?.rootName ? [options.rootName] : []));
 
-  // Collect positional argument references lazily without allocating joined strings unless used
   const positional: string[] = [];
-  for (
-    let idx = 1;
-    idx <= MAX_POSITIONAL_ARGS && Object.prototype.hasOwnProperty.call(values, String(idx));
-    idx += 1
-  ) {
-    positional.push(values[String(idx)]!);
-  }
-  const hasExplicitAllArgs = Object.prototype.hasOwnProperty.call(values, '@');
-  let cachedAllArgs: string | undefined;
-  const getAllArgs = (): string => {
-    if (cachedAllArgs === undefined) {
-      if (hasExplicitAllArgs) {
-        const rawAll = values['@']!;
-        if (rawAll.length > MAX_TEMPLATE_OUTPUT_CHARS) {
-          throw new Error(`Rendered template output exceeds maximum size (${MAX_TEMPLATE_OUTPUT_CHARS} chars)`);
-        }
-        cachedAllArgs = rawAll;
-      } else {
-        cachedAllArgs = joinBoundedArgs(positional, 0, MAX_TEMPLATE_OUTPUT_CHARS);
-      }
-    }
-    return cachedAllArgs;
-  };
-
+  for (let idx = 1; Object.prototype.hasOwnProperty.call(values, String(idx)); idx += 1) positional.push(values[String(idx)]!);
+  let allArgs = Object.prototype.hasOwnProperty.call(values, '@') ? values['@']! : undefined;
   let renderedChars = composed.length;
-  if (renderedChars > MAX_TEMPLATE_OUTPUT_CHARS) {
-    throw new Error(`Rendered template output exceeds maximum size (${MAX_TEMPLATE_OUTPUT_CHARS} chars)`);
-  }
 
   // Single-pass token substitution over the composed body so substituted values are never re-parsed
   return composed.replace(
@@ -325,8 +233,7 @@ export function renderTemplateBody(
       if (braceKey !== undefined) {
         replacement = Object.prototype.hasOwnProperty.call(values, braceKey) ? values[braceKey]! : full;
       } else if (sliceStartRaw !== undefined) {
-        const start = Math.max(1, Number(sliceStartRaw)) - 1;
-        replacement = joinBoundedArgs(positional, start, MAX_TEMPLATE_OUTPUT_CHARS);
+        replacement = positional.slice(Math.max(1, Number(sliceStartRaw)) - 1).join(' ');
       } else if (posDefaultIdx !== undefined) {
         const val = Object.prototype.hasOwnProperty.call(values, posDefaultIdx) ? values[posDefaultIdx] : undefined;
         replacement = val !== undefined && val.length > 0 ? val : (posFallback ?? '');
@@ -334,14 +241,13 @@ export function renderTemplateBody(
         const val = Object.prototype.hasOwnProperty.call(values, varDefaultKey) ? values[varDefaultKey] : undefined;
         replacement = val !== undefined && val.length > 0 ? val : (varFallback ?? '');
       } else if (allMarker !== undefined) {
-        replacement = getAllArgs();
+        allArgs ??= positional.join(' ');
+        replacement = allArgs;
       } else if (posIdx !== undefined) {
         replacement = Object.prototype.hasOwnProperty.call(values, posIdx) ? values[posIdx]! : '';
       }
       renderedChars += replacement.length - full.length;
-      if (renderedChars > MAX_TEMPLATE_OUTPUT_CHARS) {
-        throw new Error(`Rendered template output exceeds maximum size (${MAX_TEMPLATE_OUTPUT_CHARS} chars)`);
-      }
+      checkLength(renderedChars);
       return replacement;
     },
   );
@@ -416,16 +322,16 @@ export class TemplateStore {
     };
   }
 
-  /** What is to be filled in, also in the templates it takes in. */
+  /** What is to be filled in, also in the templates it takes in. Each of those is looked at once, however often it is taken in. */
   private variablesOf(name: string, body: string, projectId: string | undefined): string[] {
-    try {
-      return extractTemplateVariables(composeTemplateBody(body, (included) => this.load(included, projectId), 0, MAX_TEMPLATE_INCLUDE_DEPTH, new Set([name]), {
-        expansions: 0, maxExpansions: MAX_TEMPLATE_EXPANSIONS, outputChars: 0, maxOutputChars: MAX_TEMPLATE_OUTPUT_CHARS,
-      }));
-    } catch {
-      // It takes itself in or becomes too long, which is said when it is used.
-      return extractTemplateVariables(body);
-    }
+    const seen = new Set([name]);
+    const withTaken = (raw: string, depth: number): string => parseTemplateFrontmatter(raw).body.replace(TEMPLATE_INCLUDE_RE, (_match, taken: string) => {
+      const included = taken.trim();
+      if (depth === MAX_TEMPLATE_INCLUDE_DEPTH || seen.has(included)) return '';
+      seen.add(included);
+      return withTaken(this.load(included, projectId) ?? '', depth + 1);
+    });
+    return extractTemplateVariables(withTaken(body, 0));
   }
 
   /** The templates that take one in go on doing so when it has got another name. */
@@ -464,12 +370,6 @@ export class TemplateStore {
     this.chats.ofCall(input.sessionId);
     const name = input.name.trim();
     if (!name) throw new Error('Template name cannot be empty');
-    if (name.length > MAX_TEMPLATE_NAME_CHARS) {
-      throw new Error(`Template name exceeds maximum length (${MAX_TEMPLATE_NAME_CHARS} chars)`);
-    }
-    if (input.body.length > MAX_TEMPLATE_OUTPUT_CHARS) {
-      throw new Error(`Template body exceeds maximum size (${MAX_TEMPLATE_OUTPUT_CHARS} chars)`);
-    }
     const scope: TemplateScope = input.scope ?? (input.projectId ? 'project' : 'global');
     const projectId = scope === 'project' ? (input.projectId?.trim() || 'default') : '';
     if (projectId.length > MAX_TEMPLATE_PROJECT_ID_CHARS) {
@@ -499,12 +399,6 @@ export class TemplateStore {
     }
     if (before && !isSame && input.updatedAt !== undefined && input.updatedAt !== before.updated_at) {
       throw new RefusedError('CHANGED_SINCE', `The template "${before.name}" was changed after you opened it.`);
-    }
-    if (!before) {
-      const count = this.db.query<{ cnt: number }, []>('SELECT COUNT(*) AS cnt FROM mod_templates').get()?.cnt ?? 0;
-      if (count >= MAX_STORED_TEMPLATES) {
-        throw new Error(`Maximum template limit (${MAX_STORED_TEMPLATES}) reached`);
-      }
     }
     // Always a later one, since it says whether a template was changed
     const updatedAt = Math.max(Date.now(), (before?.updated_at ?? 0) + 1);
@@ -561,9 +455,19 @@ export class TemplateStore {
     }
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const total = this.db.query<{ cnt: number }, Array<string | number>>(`SELECT COUNT(*) AS cnt FROM mod_templates ${whereSql}`).get(...params)?.cnt ?? 0;
-    const rows = this.db.query<RawTemplateRow, Array<string | number>>(
-      `SELECT id, name, scope, project_id, body, updated_at FROM mod_templates ${whereSql} ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?`,
+    // Put in order without their texts, which would take ten times as long
+    const listed = this.db.query<{ at: number }, Array<string | number>>(
+      `SELECT rowid AS at FROM mod_templates ${whereSql} ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?`,
     ).all(...params, limit, opts?.offset ?? 0);
+    const rowAt = this.db.query<RawTemplateRow, [number]>('SELECT id, name, scope, project_id, body, updated_at FROM mod_templates WHERE rowid = ?');
+    const rows: RawTemplateRow[] = [];
+    let chars = 0;
+    for (const { at } of listed) {
+      const row = rowAt.get(at)!;
+      rows.push(row);
+      chars += row.body.length;
+      if (chars > MAX_LIST_CHARS) break;
+    }
     const projectTemplateNames = [...new Set(rows.filter((r) => r.scope === 'project').map((r) => r.name))];
     const globalNames = new Set<string>();
     if (projectTemplateNames.length > 0) {
@@ -619,7 +523,6 @@ export class TemplateStore {
     const rootName = byId?.name ?? nameOrId.trim();
     return renderTemplateBody(body, values, {
       resolveTemplate: (refName) => this.load(refName, effectiveProjectId),
-      maxDepth: MAX_TEMPLATE_INCLUDE_DEPTH,
       rootName,
     });
   }
@@ -681,8 +584,8 @@ export function createTemplatesModule(
           id: z.string().trim().min(1).max(MAX_TEMPLATE_ID_CHARS).optional(),
           replace: z.boolean().optional(),
           updatedAt: z.number().int().optional(),
-          name: z.string().trim().min(1).max(MAX_TEMPLATE_NAME_CHARS),
-          body: z.string().min(1).max(MAX_TEMPLATE_OUTPUT_CHARS),
+          name: z.string().trim().min(1),
+          body: z.string().min(1),
           scope: z.enum(['global', 'project']).optional(),
           projectId: z.string().trim().min(1).max(MAX_TEMPLATE_PROJECT_ID_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
@@ -713,8 +616,8 @@ export function createTemplatesModule(
         riskClass: 'read',
         description: 'Render a template with named variables, positional arguments, and recursive inline template composition',
         inputSchema: z.object({
-          nameOrId: z.string().min(1).max(MAX_TEMPLATE_NAME_CHARS),
-          values: z.record(z.string().max(128), z.string().max(MAX_TEMPLATE_OUTPUT_CHARS)),
+          nameOrId: z.string().min(1),
+          values: z.record(z.string(), z.string()),
           projectId: z.string().trim().min(1).max(MAX_TEMPLATE_PROJECT_ID_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),

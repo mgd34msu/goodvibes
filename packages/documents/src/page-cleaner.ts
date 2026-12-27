@@ -8,14 +8,12 @@ export type UnsafePage =
 /** The page as it may be shown, or why it can't be. */
 export type CleanedPage = { readonly html: string } | { readonly unsafe: string };
 
-/** Its size has been looked at before. */
 export function cleanedPage(page: UnsafePage): CleanedPage {
-  const maxBytes = Number.POSITIVE_INFINITY;
   try {
     return {
       html: page.from === 'mcp-server'
-        ? hardenMcpAppServedHtml(page.html, page.navToken, { maxBytes })
-        : stripDangerousSandboxedHtml(page.html, { maxBytes, styleSheet: page.styleSheet }),
+        ? hardenMcpAppServedHtml(page.html, page.navToken)
+        : stripDangerousSandboxedHtml(page.html, { styleSheet: page.styleSheet }),
     };
   } catch (err) {
     if (err instanceof SandboxedHtmlHardeningError) return { unsafe: err.why };

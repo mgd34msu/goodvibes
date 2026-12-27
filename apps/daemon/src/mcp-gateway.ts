@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { MAX_SANDBOXED_HTML_BYTES, MCP_APPS_OPAQUE_CSP, SandboxedHtmlTooLargeError } from '@goodvibes/client-runtime/sandbox-html';
+import { MCP_APPS_OPAQUE_CSP } from '@goodvibes/client-runtime/sandbox-html';
 import { firstChars, type PermissionMode, type RiskClass, type ToolActivitySummary } from '@goodvibes/contracts';
 import { pageMadeSafe } from '@goodvibes/documents/safe-pages';
 import { orAborted, type DriverMcpServerSpec } from '@goodvibes/driver-core';
@@ -10,10 +10,8 @@ import {
   assertNoUnconsumedSecretRefs,
   mcpFiles,
   parseToolInput,
-  ResourceTooLargeError,
   toolFailureText,
   type McpReadResourceOptions,
-  type McpReadResourceResult,
   type McpResourceContentItem,
   type ToolFile,
 } from '@goodvibes/tools-core';
@@ -50,72 +48,44 @@ const METHOD_NOT_FOUND = -32601;
 /** The lists of a server's resources that a program gets as the server gives them, a page at a time, and what stands in each. */
 const RESOURCE_LISTS: ReadonlyMap<string, string> = new Map([['resources/list', 'resources'], ['resources/templates/list', 'resourceTemplates']]);
 
-export interface ReadBoundedMcpResourceOk {
-  readonly ok: true;
-  readonly contents: readonly McpResourceContentItem[];
-  readonly decodedTexts: readonly string[];
-}
+type ReadMcpResource =
+  | { readonly ok: true; readonly contents: readonly McpResourceContentItem[] }
+  | { readonly ok: false; readonly message: string };
 
-export interface ReadBoundedMcpResourceErr {
-  readonly ok: false;
-  readonly code: 'PAYLOAD_TOO_LARGE' | 'UPSTREAM_ERROR';
-  readonly message: string;
-}
+const textOfBlob = (blob: string): string => Buffer.from(blob, 'base64').toString('utf8');
 
 /**
- * Shared bounded MCP `resources/read` helper used by:
- * - Upstream gateway JSON-RPC `resources/read` (`/mcp/up/:name`)
- * - Opaque-origin MCP Apps HTML route (`GET /api/mcp/apps/:name`)
- * - `mcp.apps.readResource` RPC handler
- *
- * Refuses more than `maxBytes`, as much as a page may have when it is missing, and returns all
- * text segments, decoded blobs among them, for untrusted taint tracking. `cleanText` is for
- * callers that give the resource to a device which may not see the owner's identity.
+ * Reads a resource of an MCP server, for its pages and for the programs that use the server through GoodVibes. `cleanText` is
+ * for callers that give it to a device which may not see the owner's identity.
  */
-export async function readBoundedMcpResource(input: {
+export async function readMcpResource({ client, uri, cleanText, allowedSchemes }: {
   readonly client: Pick<McpClientEntry['client'], 'readResource'>;
   readonly uri: string;
   readonly cleanText?: ((raw: string) => Promise<string>) | undefined;
-  readonly maxBytes?: number | undefined;
   /** The usual ones when it is missing. */
   readonly allowedSchemes?: McpReadResourceOptions['allowedSchemes'];
-}): Promise<ReadBoundedMcpResourceOk | ReadBoundedMcpResourceErr> {
-  const { maxBytes = MAX_SANDBOXED_HTML_BYTES, cleanText = async (raw: string): Promise<string> => raw } = input;
-  let readRes: McpReadResourceResult;
+}): Promise<ReadMcpResource> {
+  let contents: readonly McpResourceContentItem[];
   try {
-    readRes = await input.client.readResource(input.uri, { maxBytes, allowedSchemes: input.allowedSchemes });
+    ({ contents } = await client.readResource(uri, { allowedSchemes }));
   } catch (err) {
-    if (err instanceof ResourceTooLargeError) return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: err.message };
-    return { ok: false, code: 'UPSTREAM_ERROR', message: await cleanText(err instanceof Error ? err.message : String(err)) };
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, message: cleanText ? await cleanText(message) : message };
   }
-
-  const decodedTexts: string[] = [];
-  const safeContents: McpResourceContentItem[] = [];
-  for (const c of readRes.contents) {
-    let nextText = c.text;
-    let nextBlob = c.blob;
-    if (typeof c.text === 'string') {
-      nextText = await cleanText(c.text);
-      if (nextText.length > 0) {
-        decodedTexts.push(nextText);
-      }
-    }
-    if (typeof c.blob === 'string') {
-      const decoded = Buffer.from(c.blob, 'base64').toString('utf8');
-      const cleaned = await cleanText(decoded);
-      if (cleaned.length > 0) {
-        decodedTexts.push(cleaned);
-      }
+  if (!cleanText) return { ok: true, contents };
+  const cleanedContents: McpResourceContentItem[] = [];
+  for (const item of contents) {
+    const { text, blob } = item;
+    const decoded = blob === undefined ? '' : textOfBlob(blob);
+    const cleaned = await cleanText(decoded);
+    cleanedContents.push({
+      ...item,
+      ...(text === undefined ? {} : { text: await cleanText(text) }),
       // A blob is only written anew when something was taken out: one that is not text would not survive it.
-      if (cleaned !== decoded) nextBlob = Buffer.from(cleaned, 'utf8').toString('base64');
-    }
-    safeContents.push({
-      ...c,
-      ...(nextText !== undefined ? { text: nextText } : {}),
-      ...(nextBlob !== undefined ? { blob: nextBlob } : {}),
+      ...(cleaned === decoded ? {} : { blob: Buffer.from(cleaned, 'utf8').toString('base64') }),
     });
   }
-  return { ok: true, contents: safeContents, decodedTexts };
+  return { ok: true, contents: cleanedContents };
 }
 
 /** The resources of a server, read over the connection it has when the reading begins. `signal` ends the wait for them. */
@@ -746,16 +716,18 @@ export class McpUpstreamGateway {
           effectiveUri = rewrittenUri.trim();
         }
       }
-      const readOut = await readBoundedMcpResource({
+      const readOut = await readMcpResource({
         client: resourcesOf(this.daemon, record.serverName, signal),
         uri: effectiveUri,
-        maxBytes: Infinity,
         allowedSchemes: 'any',
       });
       if (!readOut.ok) return jsonRpcError(id, -32000, readOut.message);
       const sourceRef = `mcp:${record.serverName}:${effectiveUri}`;
       this.daemon.exposure.record(record.sessionId, 'mcp', sourceRef);
-      const joinedText = readOut.decodedTexts.join('\n');
+      const joinedText = readOut.contents
+        .flatMap(({ text = '', blob = '' }) => [text, textOfBlob(blob)])
+        .filter((text) => text.length > 0)
+        .join('\n');
       if (joinedText.length > 0) {
         this.daemon.policy.taintLedger.recordRead(record.sessionId, 'mcp', sourceRef, joinedText);
       }
@@ -1139,17 +1111,15 @@ export class McpUpstreamGateway {
       );
     }
 
-    const readOut = await readBoundedMcpResource({ client: resourcesOf(this.daemon, serverName, req.signal), uri: effectiveUri });
+    const readOut = await readMcpResource({ client: resourcesOf(this.daemon, serverName, req.signal), uri: effectiveUri });
     if (!readOut.ok) {
-      return helpers.withCors(
-        Response.json({ ok: false, code: readOut.code, message: readOut.message }, { status: readOut.code === 'PAYLOAD_TOO_LARGE' ? 413 : 502 }),
-      );
+      return helpers.withCors(Response.json({ ok: false, code: 'UPSTREAM_ERROR', message: readOut.message }, { status: 502 }));
     }
     const first = readOut.contents.find(({ mimeType }) => mimeType?.toLowerCase().includes('html')) ?? readOut.contents[0];
     const html = typeof first?.text === 'string'
       ? first.text
       : typeof first?.blob === 'string'
-        ? Buffer.from(first.blob, 'base64').toString('utf8')
+        ? textOfBlob(first.blob)
         : '';
     const opaqueHtmlHeaders = {
       'content-security-policy': MCP_APPS_OPAQUE_CSP,
@@ -1162,11 +1132,10 @@ export class McpUpstreamGateway {
     try {
       hardenedHtml = await pageMadeSafe({ from: 'mcp-server', html, navToken: helpers.url.searchParams.get('navToken') }, req.signal);
     } catch (err) {
-      const isTooLarge = err instanceof SandboxedHtmlTooLargeError;
       return helpers.withCors(
         Response.json(
-          { ok: false, code: isTooLarge ? 'PAYLOAD_TOO_LARGE' : 'HTML_HARDENING_FAILED', message: err instanceof Error ? err.message : String(err) },
-          { status: isTooLarge ? 413 : 422, headers: opaqueHtmlHeaders },
+          { ok: false, code: 'HTML_HARDENING_FAILED', message: err instanceof Error ? err.message : String(err) },
+          { status: 422, headers: opaqueHtmlHeaders },
         ),
       );
     }

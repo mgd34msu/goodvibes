@@ -80,6 +80,7 @@ import {
   SIGN_IN_ITEM,
 } from '../program-models.ts';
 import { Closing } from '../closing.ts';
+import { COPIED_HOME_ABOUT, COPIED_HOME_ENTRY } from '../copied-home.ts';
 import { withMentionedFiles } from '../mentioned-files.ts';
 import { promptsToPick, TypedHistory } from '../prompt-history.ts';
 import { SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
@@ -227,6 +228,7 @@ import { openBoardScreen } from './board-screen.ts';
 import { openCalendarScreen } from './calendar-screen.ts';
 import { openHandoverScreen } from './chat-handover-screen.ts';
 import { openCheckInScreen } from './check-in-screen.ts';
+import { openCopiedHomeScreen } from './copied-home-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
 import { lookForFiles } from './file-search.ts';
 import { openFleetScreen } from './fleet-screen.ts';
@@ -1079,6 +1081,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'tailscale',
     'measurements',
     'outbox',
+    'copied-home',
     'speech',
     'work',
     'mail',
@@ -1297,6 +1300,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'tailscale') { openTailscaleScreen(tui, actions); return; }
     if (kind === 'measurements') { openMeasurementScreen(tui, actions); return; }
     if (kind === 'outbox') { openOutboxScreen(tui, actions); return; }
+    if (kind === 'copied-home') { openCopiedHomeScreen(tui, actions); return; }
     if (kind === 'queue') { openQueueScreen(tui, actions); return; }
     if (kind === 'fleet') { openFleetScreen(tui, actions); return; }
     if (kind === 'speech') { openSpeechScreen(tui, actions); return; }
@@ -2600,6 +2604,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:fleet', label: 'Fleet (/fleet)', category: 'Screen', detail: 'The agents at work: open the chat of one, pause or stop it, tell it something, start another one' },
       { id: '__modal:queue', label: 'Waiting to Be Sent (/queue)', category: 'Screen', detail: 'The messages of this chat that go out when the reply has ended: change or remove them' },
       { id: '__modal:outbox', label: 'Cut Off or Not Delivered', category: 'Screen', detail: 'Replies, messages and notifications that a restart cut off or that failed at every try' },
+      ...(tui.client.getState().copiedHome ? [{ id: '__modal:copied-home', label: COPIED_HOME_ENTRY, category: 'Screen', detail: COPIED_HOME_ABOUT }] : []),
       { id: '__modal:setup', label: 'Setup (/setup)', category: 'Screen', detail: 'Go through what matters at first: model, sign-in, channels, autonomy and more' },
       { id: '__modal:shortcuts', label: 'Keys (/help)', category: 'Help', detail: 'Every key and what it does' },
       ...tui.commands
@@ -2638,6 +2643,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:tailscale') { await openWorkspaceModal('tailscale'); return; }
     if (picked.id === '__modal:measurements') { await openWorkspaceModal('measurements'); return; }
     if (picked.id === '__modal:outbox') { await openWorkspaceModal('outbox'); return; }
+    if (picked.id === '__modal:copied-home') { await openWorkspaceModal('copied-home'); return; }
     if (picked.id === '__modal:speech') { await openWorkspaceModal('speech'); return; }
     if (picked.id === '__modal:forges') { await openWorkspaceModal('forges'); return; }
     if (picked.id === '__modal:jira') { await openWorkspaceModal('jira'); return; }

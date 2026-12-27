@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { createInitialClientState, parseContractCriteria } from '@goodvibes/client-runtime';
+import { createInitialClientState, parseContractCriteria, SignInRefusedError } from '@goodvibes/client-runtime';
 import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
 import { highlightCodeLines, highlightCodeLinesAsync } from '../lib/highlight.ts';
 import { ArtifactsPanel } from './ArtifactsPanel.tsx';
@@ -525,12 +525,12 @@ describe('component parity & defect regression proofs', () => {
     const authGateHtml = renderToStaticMarkup(
       <ConnectionGate
         connection="disconnected"
-        lastError="SSE connection failed (401)"
+        lastError={new SignInRefusedError(new Error('The event stream was answered with HTTP 401'))}
         onReconnect={noop}
       />,
     );
     expect(authGateHtml).toContain('You are not signed in');
-    expect(authGateHtml).not.toContain('SSE connection failed (401)');
+    expect(authGateHtml).not.toContain('HTTP 401');
   });
 
   test('ChatView and WorkView render honest network isolation warnings and never show Offline when networkIsolationUnavailable is true', () => {

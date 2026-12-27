@@ -8,6 +8,8 @@ import { commandWords, isChangeInPython, LONGEST_PATH, OF_SHELL, programOf, refu
 export interface FoldersNotToChange {
   readonly held: ReadonlyMap<string, ClosedNames>;
   readonly canList: (folder: string) => boolean;
+  /** Programs that load a library can do it all the same (see `beside-closed.ts`). */
+  readonly isHelped: boolean;
   /** Where the command starts. */
   readonly cwd: string;
   /** The home folder, as `~` stands for it. */
@@ -105,6 +107,15 @@ function isClosed(path: string, held: FoldersNotToChange['held']): boolean {
   return false;
 }
 
+/** Whether this is closed itself, or can't be renamed or deleted because something in it is. */
+function isRefusedItself(path: string, isChange: boolean, held: FoldersNotToChange['held'], realOf: (path: string) => string | undefined): boolean {
+  if (isClosed(path, held)) return true;
+  const above = realOf(dirname(path));
+  // A link is made, renamed and deleted itself. Everything else is done to what it leads to.
+  const place = above === undefined ? path : join(above, basename(path));
+  return isClosed(isChange ? place : realOf(path) ?? place, held) || (isChange && held.get(dirname(place))?.has(basename(place)) === true);
+}
+
 /**
  * The folder in which this could not be made, renamed or deleted because of what else is in it, or which could not be listed
  * for that. Null when it is a link and that can be the folder of the link as well as what the link leads to, and when a file
@@ -191,7 +202,11 @@ export function explainRefusedChanges(folders: FoldersNotToChange, command: read
     const refused = refusedIn(line, wordsOf);
     const inPython = refused && isChangeInPython(lines, index);
     if (!refused || inPython === false) continue;
+    // These load the library wherever there is one, as do Node and Bun, who say the last one.
+    if (folders.isHelped && (OF_SHELL.test(line) || (STAYING.has(programOf(line)) && programOf(line) !== 'rg') || /, scandir '/.test(line))) continue;
     const isChange = refused.isChange || inPython === true || (STAYING.has(programOf(line)) && !OF_FIND.test(line));
+    // That is refused to every program, and then nothing else is to blame.
+    if (folders.isHelped && refused.names.flat().some((name) => isRefusedItself(resolve(folders.cwd, name), isChange, folders.held, realOf))) continue;
     const isHere = (name: string): boolean => !isAbsolute(name) && name.length < LONGEST_PATH && (isFromStart ??= whetherFromStart(text, wordsOf()))(name, line);
     const isMeantHere = refused.isClear && refused.names.some((ways) => ways.some(isHere));
     for (const ways of refused.names) {
@@ -213,20 +228,24 @@ export function explainRefusedChanges(folders: FoldersNotToChange, command: read
       }
     }
   }
+  // Who can't do it, where a library does it for the others.
+  const without = "programs that don't use the C library of the system, such as those written in Go,";
   if (found.size === 0 && isUnsure) {
-    return [
-      "This can come from the sandbox: directly in a folder that has something closed in it, commands can't make, rename or delete anything, "
-      + "and mostly can't list what is there. In the other folders in it, they can.",
+    return [folders.isHelped
+      ? `This can come from the sandbox: directly in a folder that has something closed in it, ${without} can't make, rename or delete anything. In the other folders in it, they can.`
+      : "This can come from the sandbox: directly in a folder that has something closed in it, commands can't make, rename or delete anything, "
+        + "and mostly can't list what is there. In the other folders in it, they can.",
     ];
   }
-  return [...found].map((folder) => {
+  // One that the person has locked is refused to everything they start.
+  return [...found].filter((folder) => !folders.canList(folder) || isOpenToPerson(folder, constants.W_OK)).map((folder) => {
     const all = closedIn(folder, folders.held);
     const there = all.filter(entryAt);
     const closed = (there.length > 0 ? there : all).map((path) => relative(folder, path));
     const places = closed.length === 1
       ? `${closed[0]} in it is closed to them`
       : `places in it are closed to them, such as ${closed.slice(0, NAMES - 1).join(', ')} and ${closed[Math.min(closed.length, NAMES) - 1]}`;
-    return `In this sandbox, commands can't ${folders.canList(folder) ? '' : 'list what is in, or '}make, rename or delete anything directly in ${folder}, because ${places}. `
+    return `In this sandbox, ${folders.isHelped ? without : 'commands'} can't ${folders.canList(folder) ? '' : 'list what is in, or '}make, rename or delete anything directly in ${folder}, because ${places}. `
       + 'In the other folders in it, they can.';
   });
 }

@@ -88,8 +88,11 @@ export interface CiWatchTarget {
   readonly prNumber?: number | undefined;
   readonly autoRetire: boolean;
   readonly retiredAt?: number | undefined;
-  /** Why it has ended, when that isn't because everything has passed: the branch is gone, or no check ever showed up. */
-  readonly endedBy?: 'gone' | 'no-checks' | undefined;
+  /**
+   * Why it has ended, when that isn't because everything has passed: the branch is gone, no check ever showed up, or the
+   * user has stopped it, and can start it again.
+   */
+  readonly endedBy?: 'gone' | 'no-checks' | 'stopped' | undefined;
   readonly policyRevision: string;
   readonly maxRepairs: number;
   readonly repairAttempts: number;
@@ -629,6 +632,10 @@ export class CiWatchService {
   );
   /** Takes the failures that have waited for the end of a repair. */
   onHeldFailure: ((target: CiWatchTarget, checks: readonly CiCheckRun[]) => void) | undefined;
+  /** Is told when a watch has ended or was removed. */
+  onEnded: (() => void) | undefined;
+  /** Is told when the user has stopped a watch or started it again. */
+  onTurned: ((target: CiWatchTarget) => void) | undefined;
   /** The repairs that count here as attempts and were made by other machines, by watch, since the start. */
   private readonly countedElsewhere = new Map<string, number>();
   /** Why the last look at the forge failed, by watch. */
@@ -703,19 +710,20 @@ export class CiWatchService {
     });
   }
 
+  /** Those that the user has stopped are kept, as they can be started again. */
   private pruneRetiredTargets(): void {
     this.db?.query(`
       DELETE FROM mod_ci_watch_targets
-      WHERE retired_at IS NOT NULL
+      WHERE retired_at IS NOT NULL AND ended_by IS NOT 'stopped'
         AND id NOT IN (
           SELECT id FROM mod_ci_watch_targets
-          WHERE retired_at IS NOT NULL
+          WHERE retired_at IS NOT NULL AND ended_by IS NOT 'stopped'
           ORDER BY retired_at DESC, updated_at DESC, rowid DESC
           LIMIT ?
         )
     `).run(MAX_RETAINED_RETIRED_TARGETS);
     const retired = [...this.targets.values()]
-      .filter((t) => t.retiredAt !== undefined)
+      .filter((t) => t.retiredAt !== undefined && t.endedBy !== 'stopped')
       .sort((a, b) =>
         (b.retiredAt ?? b.updatedAt) - (a.retiredAt ?? a.updatedAt)
         || b.updatedAt - a.updatedAt
@@ -768,7 +776,7 @@ export class CiWatchService {
         ...(r.pr_number !== null ? { prNumber: r.pr_number } : {}),
         autoRetire: r.auto_retire !== 0,
         ...(r.retired_at !== null ? { retiredAt: r.retired_at } : {}),
-        ...(r.ended_by === 'gone' || r.ended_by === 'no-checks' ? { endedBy: r.ended_by } : {}),
+        ...(r.ended_by === 'gone' || r.ended_by === 'no-checks' || r.ended_by === 'stopped' ? { endedBy: r.ended_by } : {}),
         policyRevision: r.policy_revision || 'v1',
         maxRepairs: sanitizeMaxRepairs(r.max_repairs, false),
         repairAttempts: Number.isFinite(r.repair_attempts) ? Math.max(0, Math.trunc(r.repair_attempts)) : 0,
@@ -847,6 +855,7 @@ export class CiWatchService {
     );
     if (target.retiredAt !== undefined) {
       this.pruneRetiredTargets();
+      this.onEnded?.();
     }
   }
 
@@ -1157,6 +1166,36 @@ export class CiWatchService {
     return ended;
   }
 
+  /** The user stops a watch, and can start it again. */
+  stop(id: string): void {
+    const target = this.targets.get(id);
+    if (this.disposed || !target || target.retiredAt !== undefined) return;
+    const { failureWaits: _nothingToRepair, ...rest } = target;
+    const stopped: CiWatchTarget = { ...rest, endedBy: 'stopped', retiredAt: Date.now() };
+    this.targets.set(id, stopped);
+    this.lastErrors.delete(id);
+    this.persist(stopped);
+    this.onTurned?.(stopped);
+  }
+
+  /** The user starts a watch that was stopped. If the branch is watched anew since, that one stays the only one. */
+  startAgain(id: string): void {
+    const target = this.targets.get(id);
+    if (this.disposed || target?.endedBy !== 'stopped') return;
+    const { endedBy: _stopped, retiredAt: _since, ...rest } = target;
+    if (this.list().some((t) => t.forge === rest.forge && t.owner === rest.owner && t.repo === rest.repo && t.ref === rest.ref && t.projectId === rest.projectId)) {
+      this.remove(id);
+      return;
+    }
+    this.bumpTargetMutationRev(id);
+    this.lookedAt.delete(id);
+    // The time for the first checks to show up counts from now on.
+    if (this.waitsSince.has(id)) this.waitsSince.set(id, Date.now());
+    this.targets.set(id, rest);
+    this.persist(rest);
+    this.onTurned?.(rest);
+  }
+
   /** The forge doesn't have the branch. Whoever deletes one may push it anew, so the watch ends when that is so at the next look too. */
   private noteNotThere(target: CiWatchTarget): CiWatchTarget | undefined {
     const { id } = target;
@@ -1208,6 +1247,7 @@ export class CiWatchService {
     }
     this.db?.query('DELETE FROM mod_ci_continuations WHERE watch_id = ?').run(id);
     const delDb = this.db ? this.db.query('DELETE FROM mod_ci_watch_targets WHERE id = ?').run(id).changes > 0 : false;
+    this.onEnded?.();
     return delMem || delDb;
   }
 
@@ -1886,6 +1926,9 @@ export function createCiWatchModule(
         if (disposed || gen !== generation) return;
         publishCiWatchFleetEvent(ctx, target);
         dispatchModuleFailure(target, checks);
+      };
+      svc.onTurned = (target) => {
+        if (!disposed && gen === generation) publishCiWatchFleetEvent(ctx, target);
       };
       options?.onReady?.(svc);
       if (options?.listProjects) void svc.assignProjects(options.listProjects()).catch(() => {});

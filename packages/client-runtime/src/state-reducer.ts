@@ -4,6 +4,7 @@ import type {
   AutonomyLevel,
   ChangingList,
   CheckpointRecord,
+  CopiedHome,
   DriverId,
   DriverStatusRecord,
   EventEnvelope,
@@ -42,6 +43,7 @@ import {
 import { agentRows } from '@goodvibes/contracts/fleet-rows';
 import { NOTHING_SHOWN, pluginScreenAfter } from '@goodvibes/contracts/plugin-screen';
 import type { WaitingCall } from './answered-call.ts';
+import type { NotConnectedError } from './not-reached.ts';
 import { permissionModeToAutonomyLevel } from './runtime-helpers.ts';
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
@@ -97,6 +99,8 @@ export interface ClientRuntimeState {
   readonly approvals: readonly ApprovalRecord[];
   readonly pendingSecretPrompts: readonly OneUseSecretPromptRecord[];
   readonly failedModules?: readonly FailedModule[] | undefined;
+  /** Set when this installation is a copy of one that goes on. */
+  readonly copiedHome?: CopiedHome | undefined;
   /** The questions, lines and widgets of plugins. The service sends all of it anew to each connection. */
   readonly pluginScreen?: PluginScreen | undefined;
   /** This service was told to end, and still works until something is over: for what it waits, as a sentence. */
@@ -160,7 +164,8 @@ export interface ClientRuntimeState {
   readonly resyncEpoch?: number | undefined;
   /** The calls of this client that take long, the oldest first. `GoodVibesClient.stopCall` stops one. */
   readonly waitingCalls?: readonly WaitingCall[] | undefined;
-  readonly lastError?: string | undefined;
+  /** Why the last try to connect failed. */
+  readonly lastError?: NotConnectedError | undefined;
 }
 
 const MAX_DELETED_SESSION_TOMBSTONES = 128;
@@ -452,6 +457,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     approvals: snap.approvals,
     pendingSecretPrompts,
     failedModules: snap.failedModules,
+    copiedHome: snap.copiedHome,
     // With limited rights this connection no longer hears of them.
     pluginScreen: snap.rights ? undefined : state.pluginScreen,
     endsAfter: snap.endsAfter,
@@ -1665,6 +1671,8 @@ export function applySessionEvent(
         ),
       };
     }
+    case 'checkpoints.updated':
+      return { ...state, checkpointsBySession: setOwnRecordEntry(state.checkpointsBySession, ev.sessionId, ev.checkpoints) };
     case 'fleet.upserted':
       return { ...state, fleet: agentRows(upsertById(state.fleet, ev.node)) };
     case 'fleet.removed':
@@ -1688,6 +1696,8 @@ export function applySessionEvent(
       return { ...state, drivers: ev.drivers };
     case 'settings.failed_modules':
       return { ...state, failedModules: ev.failedModules };
+    case 'settings.copied_home':
+      return { ...state, copiedHome: ev.copiedHome };
     case 'service.ending':
       return { ...state, endsAfter: ev.waitsFor };
     default: {

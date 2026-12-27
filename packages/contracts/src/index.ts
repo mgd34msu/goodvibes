@@ -5,6 +5,7 @@ import {
   AttachmentRecordSchema,
   AutonomyLevelSchema,
   CheckpointRecordSchema,
+  CopiedHomeSchema,
   DriverIdSchema,
   DriverStatusRecordSchema,
   FailedModuleSchema,
@@ -50,6 +51,7 @@ export * from './chat-state.ts';
 export * from './code-fence.ts';
 export * from './command-line.ts';
 export * from './connections.ts';
+export * from './copied-home.ts';
 export * from './decision-model.ts';
 export * from './device-removed.ts';
 export * from './error-answers.ts';
@@ -364,6 +366,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('approval.requested'), approval: ApprovalRecordSchema }),
   z.object({ type: z.literal('approval.resolved'), approval: ApprovalRecordSchema }),
   z.object({ type: z.literal('checkpoint.created'), checkpoint: CheckpointRecordSchema }),
+  /** Git has cleared some checkpoints of a chat away, or has them again: all that are there now, the newest first. */
+  z.object({ type: z.literal('checkpoints.updated'), sessionId: z.string(), checkpoints: z.array(CheckpointRecordSchema) }),
   z.object({ type: z.literal('fleet.upserted'), node: FleetNodeRecordSchema }),
   z.object({ type: z.literal('fleet.removed'), nodeId: z.string() }),
   z.object({ type: z.literal('preview.updated'), targets: z.array(PreviewTargetRecordSchema) }),
@@ -382,6 +386,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('settings.program_accounts'), programAccounts: z.array(ProgramAccountSettingsSchema) }),
   z.object({ type: z.literal('settings.driver_statuses'), drivers: z.array(DriverStatusRecordSchema) }),
   z.object({ type: z.literal('settings.failed_modules'), failedModules: z.array(FailedModuleSchema) }),
+  /** What came with a copied installation runs, was stopped, or is gone. */
+  z.object({ type: z.literal('settings.copied_home'), copiedHome: CopiedHomeSchema.optional() }),
   /** GoodVibes was told to end, and still works until something is over: for what it waits, as a sentence. Not stored. */
   z.object({ type: z.literal('service.ending'), waitsFor: z.string() }),
   RoomCreatedEventSchema,
@@ -451,6 +457,8 @@ export const ShellSnapshotSchema = z.object({
   secretPrompts: z.array(OneUseSecretPromptRecordSchema).optional(),
   /** The modules that are switched on and did not start. Only who may switch them gets them. */
   failedModules: z.array(FailedModuleSchema).optional(),
+  /** Of an installation that was copied from one that goes on, and only for who may stop what runs by itself. */
+  copiedHome: CopiedHomeSchema.optional(),
   /** GoodVibes was told to end, and still works until something is over: for what it waits, as a sentence. */
   endsAfter: z.string().optional(),
   fleet: z.array(FleetNodeRecordSchema),
@@ -563,6 +571,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'secret_prompt.resolved':
       return 'approval';
     case 'checkpoint.created':
+    case 'checkpoints.updated':
       return 'checkpoint';
     case 'fleet.upserted':
     case 'fleet.removed':
@@ -577,6 +586,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'settings.program_accounts':
     case 'settings.driver_statuses':
     case 'settings.failed_modules':
+    case 'settings.copied_home':
     case 'service.ending':
       return 'settings';
     case 'room.created':

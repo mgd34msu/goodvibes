@@ -1,5 +1,5 @@
 import { relative } from 'node:path';
-import type { CheckpointRecord } from '@goodvibes/contracts';
+import { CHECKPOINT_IS_GONE, type CheckpointRecord } from '@goodvibes/contracts';
 import { assertSafeWorkspaceDir, makeWorkFolder, Pace, removeTreeSync } from '@goodvibes/sandbox';
 import { findFilesToKeep, findIgnoredNow, foldersOf, foldersOfAll, nameTogether, readCheckpoint } from './checkpoint-notes.ts';
 import { createSafetyCheckpoint, isAtOrIn, storeFiles, type StoredFiles } from './checkpoints.ts';
@@ -119,7 +119,7 @@ export async function restoreHiddenCheckpoint(input: RestoreInput): Promise<Roll
   const top = discoverRepoLayout(cwd).worktreeRoot ?? cwd;
   const below = textName(relative(top, cwd));
   const target = await readCheckpoint(top, input.checkpoint.commitSha, c);
-  if (target === undefined) throw new Error(`The checkpoint ${input.checkpoint.id} is not there any more: its commit ${input.checkpoint.commitSha} was not found in ${top}.`);
+  if (target === undefined) throw new Error(CHECKPOINT_IS_GONE);
 
   // 2. Capture pre-restore safety checkpoint FIRST so every rewind is reversible ("restore-the-restore")
   //    and a file restore that fails partway can be undone.

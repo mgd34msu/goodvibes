@@ -62,6 +62,7 @@ export * from './left-alone.ts';
 export * from './waiting-calls.ts';
 export { StoppedCallError, type WaitingCall } from './answered-call.ts';
 export * from './not-reached.ts';
+export { refusedCode } from './pairing-refused.ts';
 
 export {
   applyEnvelope,

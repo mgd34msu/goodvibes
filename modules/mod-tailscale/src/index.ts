@@ -176,17 +176,22 @@ async function servedInPart(
 }
 
 /**
- * The origins of the pages that come from one of `own`, addresses of a service on this computer, under `name`, which this
- * computer has in the network. Without TLS its devices get there by the first part of that name too.
+ * The addresses at which the pages of `own`, a service on this computer, are open under the name this computer has in the
+ * network. Without TLS its devices get there by the first part of that name too. `status` is the answer to `OWN_STATUS`.
  */
-async function originsIn(config: Record<string, unknown>, name: string, own: ReadonlySet<string>): Promise<string[]> {
+async function addressesIn(config: Record<string, unknown>, status: Record<string, unknown>, own: ReadonlySet<string>): Promise<string[]> {
+  const { BackendState: state = 'Running', Self: self } = status;
+  const { DNSName: fullName } = fieldsOf(self);
+  // What is open stays noted while Tailscale is off
+  if (state !== 'Running' || typeof fullName !== 'string') return [];
+  const name = fullName.replace(/\.$/, '');
   if (name === '') return [];
   const open = answering(await servedIn(config, async () => name));
-  return open.flatMap(({ scheme, handedTo = '', hostPort }) => {
+  return open.flatMap(({ scheme, handedTo = '', hostPort, path = '/' }) => {
     const target = handedTo.includes('://') ? handedTo : `http://${handedTo}`;
     if (hostOf(hostPort) !== name || !URL.canParse(target) || !own.has(new URL(target).origin)) return [];
     const names = scheme === 'http' ? [name, name.replace(/\..*/, '')] : [name];
-    return names.map((one) => new URL(`${scheme}://${one}:${portOf(hostPort)}`).origin);
+    return names.map((one) => Object.assign(new URL(`${scheme}://${one}:${portOf(hostPort)}`), { pathname: path }).href);
   });
 }
 
@@ -283,12 +288,6 @@ const askSocket = (unix: string, what: string, init: BunFetchRequestInit = {}): 
 
 /** How Tailscale stands here, without the other devices. */
 const OWN_STATUS = ['status', '--json', '--peers=false'];
-
-/** The name this computer has in the network by that. */
-const nameIn = (status: Record<string, unknown>): string => {
-  const { DNSName: name } = fieldsOf(status['Self']);
-  return typeof name === 'string' ? name.replace(/\.$/, '') : '';
-};
 
 const runTailscale: TailscaleRunner = async (args, input) => {
   const program = findTailscale();
@@ -479,10 +478,10 @@ export class TailscaleService {
   }
 
   /**
-   * `originsIn` for what Tailscale has open now, over its socket, which takes no time worth naming. Undefined where it answers at
-   * none: `originsByCommand` starts a program for the same.
+   * `addressesIn` for what Tailscale has open now, over its socket, which takes no time worth naming. Undefined where it answers
+   * at none: `addressesByCommand` starts a program for the same.
    */
-  async originsOverSocket(own: ReadonlySet<string>): Promise<string[] | undefined> {
+  async addressesOverSocket(own: ReadonlySet<string>): Promise<string[] | undefined> {
     const asked = this.sockets.filter((socket) => existsSync(socket)).map(async (socket) => {
       const read = async (what: string): Promise<Record<string, unknown>> => {
         const answer = await askSocket(socket, what);
@@ -490,15 +489,15 @@ export class TailscaleService {
         return fieldsOf(await answer.json());
       };
       const [config, status] = await Promise.all([read('serve-config'), read('status?peers=false')]);
-      return originsIn(config, nameIn(status), own);
+      return addressesIn(config, status, own);
     });
     const answers = (await Promise.allSettled(asked)).filter((one) => one.status === 'fulfilled');
     return answers.length === 0 ? undefined : answers.flatMap(({ value }) => value);
   }
 
-  async originsByCommand(own: ReadonlySet<string>): Promise<string[]> {
+  async addressesByCommand(own: ReadonlySet<string>): Promise<string[]> {
     const [config, status] = await Promise.all([this.configuration(), this.answerTo(OWN_STATUS)]);
-    return originsIn(config, nameIn(fieldsOf(JSON.parse(status))), own);
+    return addressesIn(config, fieldsOf(JSON.parse(status)), own);
   }
 
   /**

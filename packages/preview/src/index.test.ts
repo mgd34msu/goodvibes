@@ -117,7 +117,8 @@ function mountPreviewModule(registry: PreviewRegistry): Map<string, PreviewRpcRu
       ...(sessionId ? { sessionId } : {}),
     }),
   };
-  const mod = createPreviewModule(registry, async () => { throw new Error('Nothing is opened here'); });
+  const nothing = async (): Promise<never> => { throw new Error('Nothing is opened here'); };
+  const mod = createPreviewModule(registry, { open: nothing, openPlace: nothing, openHere: nothing });
   void mod.setup(ctx);
   return rpcs;
 }

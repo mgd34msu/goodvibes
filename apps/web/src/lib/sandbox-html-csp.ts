@@ -1,6 +1,6 @@
 /**
- * Client-side CSP and size hardening for the HTML that `McpAppFrame`, `PluginPanelRenderer`, and
- * `preview-tunnel-client` put into an opaque-origin sandboxed frame (`PageFrame`).
+ * Client-side CSP and size hardening for the HTML that `McpAppFrame` and `PluginPanelRenderer`
+ * put into an opaque-origin sandboxed frame (`PageFrame`).
  *
  * Delegates directly to the shared WHATWG HTML5 §13.2 `parse5` implementation in
  * `@goodvibes/client-runtime/sandbox-html` so the pages the web app puts in and the daemon's

@@ -7,11 +7,18 @@
  * Cloudflare leads names here instead of ports. So there each dev server gets a name of its own, and one port is for all.
  *
  * The desktop app opens a port on its own computer instead, and carries what comes there to the dev server (`preview-pipes.ts`).
+ *
+ * A browser can't open one. When its app shows a preview of another computer that it can't go to itself, the page gets an
+ * address of the computer that the app came from. Nothing is there but a service worker, which the browser keeps, and which
+ * hands all that the page asks for to the app (`apps/web/public/preview`).
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { createServer, type Server } from 'node:net';
+import { readFileSync } from 'node:fs';
+import { createServer, type AddressInfo, type Server } from 'node:net';
+import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { isThisComputer, RefusedError } from '@goodvibes/contracts';
+import { PREVIEW_CLOSED_HEADER } from '@goodvibes/contracts/pipes';
 import type { EventSink } from '@goodvibes/kernel';
 import type { ManagedPolicy } from '@goodvibes/policy';
 import type { OpenedPreview } from '@goodvibes/preview';
@@ -42,6 +49,15 @@ export interface OpenPreviewRequest {
   readonly isCarried?: boolean | undefined;
 }
 
+export interface PreviewPlaceRequest {
+  /** The origin of the app. */
+  readonly at: string;
+  /** Which of the addresses that the app has for previews. */
+  readonly nth: number;
+  /** For a preview that may be opened later, when the app can't come here. */
+  readonly isAhead?: boolean | undefined;
+}
+
 /** Where Tailscale takes this port over https, for an app that is opened over https itself. */
 export type PublishPreview = (hostname: string, port: number, httpsPort: number | undefined) => Promise<{ readonly address: string; readonly httpsPort: number } | undefined>;
 
@@ -61,6 +77,8 @@ export interface PreviewGatesDeps {
   readonly getBoundPort: () => number;
   readonly clockNow: () => number;
   readonly publish: PublishPreview;
+  /** Where the files of the web app are. */
+  readonly webDir: string | undefined;
   /** Not there while GoodVibes doesn't use Cloudflare. */
   readonly cloudflare: () => PreviewNamesAtCloudflare | undefined;
 }
@@ -78,6 +96,8 @@ const SHOWN_MS = 5 * 60_000;
 const UNUSED_FOR_MS = 24 * 60 * 60_000;
 /** Whoever comes without a key is let go after this. */
 const STRANGER_MS = 30_000;
+const HERE_LASTS_MS = 10_000;
+const FOR_AN_APP = 'A preview is opened by an app, for the person who uses it.';
 const COOKIE = 'gv_preview_';
 /** Says whose storage this browser has at a name that can go from one dev server to another. */
 const OWNER_COOKIE = `${COOKIE}of`;
@@ -88,7 +108,7 @@ const NOT_FOR_THE_PAGE = new RegExp(`^(?:gv_session|${SHARE_COOKIE}|${OIDC_TX_CO
 const OF_THE_WAY: ReadonlySet<string> = new Set([...FORWARDING_HEADERS, 'cdn-loop']);
 const isOfTheWay = (name: string): boolean => OF_THE_WAY.has(name) || /^(?:x-forwarded-|tailscale-|cf-)/.test(name);
 /** They would hold for every port of this computer, GoodVibes included, or lead the browser past this one. */
-const NOT_FROM_THE_PAGE: ReadonlySet<string> = new Set(['strict-transport-security', 'public-key-pins', 'alt-svc', 'x-frame-options']);
+const NOT_FROM_THE_PAGE: ReadonlySet<string> = new Set(['strict-transport-security', 'public-key-pins', 'alt-svc', 'x-frame-options', PREVIEW_CLOSED_HEADER]);
 
 interface DevServer {
   /** As it is kept. */
@@ -97,7 +117,12 @@ interface DevServer {
   readonly port: number;
   /** `localhost` can be either, and is asked for in this order. */
   readonly hosts: readonly string[];
+  /** There is no dev server here: the address is for previews of other computers, in the app at this origin. */
+  readonly forApp?: string | undefined;
 }
+
+const PLACE = /^place /;
+const placeFor = (app: string, nth: number): DevServer => ({ name: `place ${nth} ${app}`, isSecure: false, port: 0, hosts: [], forApp: app });
 
 /** The way to one dev server, by a port or by a name. */
 interface Gate {
@@ -151,6 +176,14 @@ function ownPage(status: number, text: string, more: string): OwnAnswer {
 }
 
 const HERE = ownPage(200, 'Cloudflare lets this browser through now. You can close this page and go on in GoodVibes.', '<script>parent.postMessage({goodvibesPreview:"here"},"*")</script>');
+
+/** What the app shows, with the page of the dev server in it. */
+const FRAME_PATH = '/.goodvibes/frame';
+const WORKER_PATH = '/.goodvibes/worker.js';
+/** Only the app may show it. */
+const FRAME_RULES = "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors";
+const frameFor = (app: string): string => `<!doctype html><html lang="en" data-app="${escaped(app)}"><head><meta charset="utf-8"><title>Preview</title>`
+  + '<style>html,body,iframe{margin:0;border:0;width:100%;height:100%;display:block;overflow:hidden}</style><script src="/.goodvibes/frame.js" defer></script></head><body></body></html>';
 
 const cookiesFor = (header: string): string => header.split(';').map((one) => one.trim())
   .filter((one) => one !== '' && !NOT_FOR_THE_PAGE.test(one.slice(0, one.includes('=') ? one.indexOf('=') : undefined).trim())).join('; ');
@@ -250,7 +283,7 @@ export class PreviewGates {
   }
 
   async open({ server: asked, at, isLost = false, isCarried = false }: OpenPreviewRequest, login: CallLogin | undefined): Promise<OpenedPreview> {
-    if (!login) throw new RefusedError('FORBIDDEN', 'A preview is opened by an app, for the person who uses it.');
+    if (!login) throw new RefusedError('FORBIDDEN', FOR_AN_APP);
     const url = new URL(asked);
     if (!/^https?:$/.test(url.protocol)) throw new RefusedError('FORBIDDEN', 'Only what a dev server shows over http or https can be a preview.');
     const allowed = validatePreviewTunnelRequest({
@@ -286,6 +319,42 @@ export class PreviewGates {
     };
   }
 
+  /** An address for previews of other computers. Whoever comes there gets nothing but the worker. */
+  async openPlace({ at, nth, isAhead = false }: PreviewPlaceRequest, login: CallLogin | undefined): Promise<Partial<Pick<OpenedPreview, 'address' | 'atCloudflare'>>> {
+    if (!login) throw new RefusedError('FORBIDDEN', FOR_AN_APP);
+    const app = new URL(at);
+    const place = placeFor(app.origin, nth);
+    const cloudflare = app.protocol === 'https:' ? this.deps.cloudflare() : undefined;
+    if (cloudflare && cloudflare.previewNames().hostname === app.hostname) {
+      // An app that can't get there can't get to a preview of its own address either.
+      if (isAhead) return {};
+      const { address, atCloudflare } = await this.atName(cloudflare, place, login, false);
+      return { address, atCloudflare };
+    }
+    return { address: (await this.atPort(place, app)).address };
+  }
+
+  /**
+   * For an app that has come here by an address of its own computer. That can be this one, or the near end of a tunnel. Only
+   * a browser that is here gets to this port, and hears the word.
+   */
+  async openHere(): Promise<{ readonly port: number; readonly word: string }> {
+    const word = secret();
+    const answer: OwnAnswer = { status: 200, headers: [['access-control-allow-origin', '*'], ['cache-control', 'no-store']], body: word };
+    const listener = createServer((client) => {
+      client.on('error', () => {});
+      void answerConnection(client, async () => answer);
+    });
+    await new Promise<void>((resolve, reject) => { listener.once('error', reject).listen({ host: '127.0.0.1', port: 0 }, resolve); });
+    setTimeout(() => {
+      listener.close();
+      this.listeners.delete(listener);
+    }, HERE_LASTS_MS).unref();
+    const { port } = listener.address() as AddressInfo;
+    this.listeners.set(listener, port);
+    return { port, word };
+  }
+
   /** A connection that an app has carried here. */
   take(pipe: string, connection: Duplex): void {
     const gate = this.byPipe.get(pipe);
@@ -309,9 +378,10 @@ export class PreviewGates {
 
   private atPipe(server: DevServer, at: URL): FoundGate {
     const port = portOf(at);
-    if (at.protocol !== 'http:' || !isThisComputer(at.hostname)) throw new RefusedError('FORBIDDEN', 'A preview can only be carried to a port of the computer that the app runs on.');
+    const isThere = isThisComputer(at.hostname);
+    if (!isThere && at.protocol !== 'https:') throw new RefusedError('FORBIDDEN', 'A preview can only be carried to the computer that the app runs on, or to an address with https.');
     // A page there would pass for one of GoodVibes itself.
-    if (port === this.deps.getBoundPort()) throw new RefusedError('PORT_NOT_POSSIBLE', `A preview can't be at port ${port}, because GoodVibes has that number on ${this.deps.computer}.`);
+    if (isThere && port === this.deps.getBoundPort()) throw new RefusedError('PORT_NOT_POSSIBLE', `A preview can't be at port ${port}, because GoodVibes has that number on ${this.deps.computer}.`);
     const known = [...this.byPipe].find(([, { server: { name } }]) => name === server.name);
     const [pipe, gate] = known ?? [secret(), { server, running: 0, usedAt: this.deps.clockNow() }];
     this.byPipe.set(pipe, gate);
@@ -349,8 +419,9 @@ export class PreviewGates {
       const here = await this.portOfNames;
       const now = this.deps.clockNow();
       const usedAt = (name: string): number => Math.max(used.get(name)?.usedAt ?? 0, this.byName.get(name)?.usedAt ?? 0);
+      // Browsers keep the worker of a place, which nobody comes here for.
       const isFree = ({ name }: { readonly name: string }): boolean => !used.has(name)
-        || (!this.byName.get(name)?.running && usedAt(name) < now - (mayChange ? UNUSED_FOR_MS : SHOWN_MS));
+        || (!PLACE.test(used.get(name)!.server) && !this.byName.get(name)?.running && usedAt(name) < now - (mayChange ? UNUSED_FOR_MS : SHOWN_MS));
       const { names } = cloudflare.previewNames();
       const known = names.find(({ name }) => used.get(name)?.server === server.name)
         ?? names.filter(isFree).sort((one, other) => usedAt(one.name) - usedAt(other.name))[0];
@@ -456,11 +527,35 @@ export class PreviewGates {
   private answer(gate: Gate | undefined, asked: AskedRequest): OwnAnswer | PassedOn {
     const [path] = asked.target.split('?');
     if (path === HERE_PATH) return HERE;
+    const app = gate?.server.forApp;
+    if (app !== undefined) return this.fileOfPlace(app, path ?? '');
     const visitor = gate && this.visitorOf(gate, asked.headers);
     if (path === OPEN_PATH) return this.letIn(gate, asked, visitor);
-    if (!visitor) return ownPage(403, 'This preview opens in GoodVibes: choose the dev server there, under “Preview”.', `<script>${TELL_THE_APP}</script>`);
+    if (!visitor) {
+      const page = ownPage(403, 'This preview opens in GoodVibes: choose the dev server there, under “Preview”.', `<script>${TELL_THE_APP}</script>`);
+      return { ...page, headers: [...page.headers, [PREVIEW_CLOSED_HEADER, '1']] };
+    }
     if (this.isFromAnotherPage(visitor, asked.headers)) return { status: 403, headers: [['content-type', 'text/plain']], body: 'Only the preview itself may ask for this.' };
     return this.passOn(visitor, asked);
+  }
+
+  /** The worker has all other files in it, so that what a browser keeps is always of one version. */
+  private fileOfPlace(app: string, path: string): OwnAnswer {
+    const read = (name: string): string => readFileSync(join(this.deps.webDir ?? '', 'preview', name), 'utf8');
+    let [frame, page, worker] = ['', '', ''];
+    try {
+      [frame, page, worker] = [read('frame.js'), read('page.js'), read('worker.js')];
+    } catch {
+      return ownPage(503, 'The files of the web app are not here right now.', '');
+    }
+    const script = [['content-type', 'text/javascript; charset=utf-8'], ['cache-control', 'no-cache']] as const;
+    const files: Readonly<Record<string, OwnAnswer>> = {
+      [FRAME_PATH]: { status: 200, headers: [['content-type', 'text/html; charset=utf-8'], ['cache-control', 'no-cache'], ['content-security-policy', `${FRAME_RULES} ${app}`]], body: frameFor(app) },
+      '/.goodvibes/frame.js': { status: 200, headers: script, body: frame },
+      '/.goodvibes/page.js': { status: 200, headers: script, body: page },
+    };
+    if (path === WORKER_PATH) return { status: 200, headers: [...script, ['service-worker-allowed', '/']], body: `const FILES = ${JSON.stringify(files)};\n${worker}` };
+    return files[path] ?? ownPage(404, 'GoodVibes shows previews of other computers here. They open in the app.', '');
   }
 
   /** The same gate can have two addresses, one of them over https, and the browser sends the cookies of both. */

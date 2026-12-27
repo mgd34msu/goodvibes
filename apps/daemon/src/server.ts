@@ -1509,7 +1509,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       return { ptyId, exited: ended, printed, write, close };
     };
     const previewGates = new PreviewGates({
-      host, sink, auth, managedPolicy, computer, getBoundPort, clockNow,
+      host, sink, auth, managedPolicy, computer, getBoundPort, clockNow, webDir: options.webDistDir,
       publish: overTailscale((method, params) => registry.invoke(method, params), getBoundPort),
       cloudflare: () => live.cloudflareService?.manager,
     });

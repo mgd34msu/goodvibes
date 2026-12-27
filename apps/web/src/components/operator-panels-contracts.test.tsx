@@ -963,10 +963,10 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
 
     const { win, rootEl } = installMiniDom();
     const previewRoot = createRoot(toDomContainer(rootEl));
-    await act(async () => { previewRoot.render(<FramedPreview url="http://127.0.0.1:5173/" isFromService title="Dev server" viewportMode="full" />); });
+    await act(async () => { previewRoot.render(<FramedPreview url="http://127.0.0.1:5173/" title="Dev server" viewportMode="full" />); });
     const preview = rootEl.querySelector('iframe')!;
     expect(preview.getAttribute('src')).toBe('http://127.0.0.1:5173/');
-    expect(preview.getAttribute('sandbox')).toBe('allow-scripts allow-forms');
+    expect(preview.getAttribute('sandbox')).toBe('allow-scripts allow-forms allow-same-origin');
     expect(preview.referrerPolicy).toBe('no-referrer');
     await act(async () => { previewRoot.unmount(); });
 

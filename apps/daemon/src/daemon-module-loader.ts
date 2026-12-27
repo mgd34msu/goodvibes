@@ -1461,7 +1461,11 @@ export async function registerCoreAndBuiltinModules(deps: {
       () => true,
     ),
   );
-  await registry.register(createPreviewModule(preview, (asked) => previewGates.open(asked, requestLoginStorage.getStore())));
+  await registry.register(createPreviewModule(preview, {
+    open: (asked) => previewGates.open(asked, requestLoginStorage.getStore()),
+    openPlace: (asked) => previewGates.openPlace(asked, requestLoginStorage.getStore()),
+    openHere: () => previewGates.openHere(),
+  }));
   const rawFleetModule = createFleetModule(fleet, {
     resolveReadFilter: () => {
       const caller = requestPrincipalStorage.getStore();

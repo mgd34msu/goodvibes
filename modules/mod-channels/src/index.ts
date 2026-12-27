@@ -33,7 +33,7 @@ import {
 import { hasArrivedInDiscord, hasArrivedInSlack, hasArrivedOnNtfy, SLACK_MESSAGE, type Asked } from './arrived.ts';
 import { channelInWords, channelNamed, type NamedChannel } from './named-channel.ts';
 import { AGAIN_AFTER_MS, deliver, pause, type Delivery, type DeliveryOptions, type Route, type Sent } from './outgoing.ts';
-import { asSentence, errorText, LISTEN_SENTENCES, lookedUp, movedText, noAnswerOf, noneSaved, refusalOf, refusalSaid, serviceName } from './refusals.ts';
+import { asSentence, errorText, LISTEN_SENTENCES, lookedUp, mayPass, movedText, noAnswerOf, noneSaved, refusalOf, refusalSaid, serviceName } from './refusals.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { sizeInSlack, SlackNames, toSlack } from './slack-text.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
@@ -74,6 +74,10 @@ export interface ChannelProfile {
   readonly enabled: boolean;
   readonly projectId?: string | undefined;
   readonly listenerActive?: boolean | undefined;
+  /** GoodVibes listens to it or goes on trying to, until it is stopped; only in the list of channels. */
+  readonly listenerBegun?: boolean | undefined;
+  /** It is not known yet whether that works; only in the list of channels. */
+  readonly listenerConnecting?: boolean | undefined;
   /** The names of the secrets it can't listen or answer without and that are not saved; only in the list of channels. */
   readonly missingSecrets?: readonly string[] | undefined;
   /** Why what was written while nothing listened can't be fetched, or what of it was left out; only in the list of channels. */
@@ -303,6 +307,14 @@ const notReadFromManager = (key: string): Error => new Error(`${key} is only a r
 const noAppSecret = (): Error => new Error(noneSaved('app secret for WhatsApp', 'WHATSAPP_APP_SECRET'));
 
 const CHANNEL_IS_GONE = 'This channel no longer exists.';
+
+const TRIED_AGAIN = 'GoodVibes tries again by itself.';
+
+/** Why nothing comes from a channel, in whole sentences. */
+function troubleText(why: string, isTriedAgain: boolean): string {
+  const text = asSentence(why);
+  return isTriedAgain && !text.endsWith(TRIED_AGAIN) ? `${text} ${TRIED_AGAIN}` : text;
+}
 
 const switchedOff = ({ label }: { readonly label: string }): Error => new Error(`The channel "${label}" is switched off.`);
 
@@ -603,6 +615,8 @@ export class ChannelManager implements MessageTaker {
   private readonly retries = new Map<string, ReturnType<typeof setTimeout>>();
   /** The connections that are not there yet. */
   private readonly connecting = new Set<object>();
+  /** The Slack and Discord channels whose connection has neither opened nor failed since it was begun. */
+  private readonly opening = new Set<string>();
   /** The bot of the token that was read last. */
   private telegramBotId: string | undefined;
 
@@ -1038,6 +1052,12 @@ export class ChannelManager implements MessageTaker {
     return connection !== undefined && !this.connecting.has(connection);
   }
 
+  /** Whether the connection to a channel was begun and has neither opened nor failed yet. */
+  isListenerConnecting(channelId: string): boolean {
+    const connection = this.connectionOf(channelId);
+    return connection !== undefined && !this.troubles.has(channelId) && (this.connecting.has(connection) || this.opening.has(channelId));
+  }
+
   /** What listens to a channel, also when it is still connecting. */
   private connectionOf(channelId: string): SlackSocketModeClient | DiscordGatewayClient | NtfySubscriber | undefined {
     return this.slackSockets.get(channelId) ?? this.discordGateways.get(channelId) ?? this.ntfySubscribers.get(channelId);
@@ -1063,6 +1083,8 @@ export class ChannelManager implements MessageTaker {
         const listenProblem = r.enabled === 1 && missingSecrets.length === 0 ? this.troubles.get(r.id) : undefined;
         return {
           ...this.toProfile(r, maskChannelTarget(r.target)),
+          listenerBegun: this.isListenerActive(r.id) || this.connectionOf(r.id) !== undefined || this.retries.has(r.id),
+          listenerConnecting: this.isListenerConnecting(r.id),
           ...(missingSecrets.length > 0 ? { missingSecrets } : {}),
           ...(listenProblem ? { listenProblem } : {}),
           ...(missedProblem ? { missedProblem } : {}),
@@ -1084,7 +1106,10 @@ export class ChannelManager implements MessageTaker {
   }
 
   private setListenerEnabledFlag(channelId: string, enabled: boolean): void {
-    if (!enabled) this.troubles.delete(channelId);
+    if (!enabled) {
+      this.troubles.delete(channelId);
+      this.endRetry(channelId);
+    }
     try {
       this.db.query('UPDATE mod_channel_profiles SET listener_enabled = ? WHERE id = ?').run(enabled ? 1 : 0, channelId);
       this.changed();
@@ -1624,8 +1649,7 @@ export class ChannelManager implements MessageTaker {
       void this.endWithOldToken(id).catch(() => {});
     }
     const begun = (this.beginning.get(id) ?? Promise.resolve(false)).then(async () => {
-      clearTimeout(this.retries.get(id));
-      this.retries.delete(id);
+      this.endRetry(id);
       try {
         if (isTokenNew) await this.endWithOldToken(id);
         const isListening = await this.beginToListen(id);
@@ -1634,11 +1658,7 @@ export class ChannelManager implements MessageTaker {
       } catch (err) {
         if (this.isListenerWanted(id) && !this.isListenerActive(id)) this.noteTrouble(id, err instanceof Error ? err.message : String(err), true);
       }
-      if (!this.isListenerWanted(id)) return false;
-      const delayMs = Math.min(LISTENER_RETRY_MAX_MS, LISTENER_RETRY_MS * 2 ** Math.min(attempt, 5));
-      const retry = setTimeout(() => void this.listen(id, attempt + 1), delayMs);
-      unrefTimer(retry);
-      this.retries.set(id, retry);
+      if (this.isListenerWanted(id)) this.retryLater(id, attempt);
       return false;
     });
     this.beginning.set(id, begun);
@@ -1646,6 +1666,18 @@ export class ChannelManager implements MessageTaker {
       if (this.beginning.get(id) === begun) this.beginning.delete(id);
     });
     return begun;
+  }
+
+  private retryLater(id: string, attempt = 0): void {
+    this.endRetry(id);
+    const retry = setTimeout(() => void this.listen(id, attempt + 1), Math.min(LISTENER_RETRY_MAX_MS, LISTENER_RETRY_MS * 2 ** Math.min(attempt, 5)));
+    unrefTimer(retry);
+    this.retries.set(id, retry);
+  }
+
+  private endRetry(id: string): void {
+    clearTimeout(this.retries.get(id));
+    this.retries.delete(id);
   }
 
   private readableProfile(id: string): ChannelProfile | undefined {
@@ -2757,7 +2789,10 @@ export class ChannelManager implements MessageTaker {
     return out;
   }
 
-  /** Begins a connection that listens to a channel. The error says why that is not possible, and so does the channel then. */
+  /**
+   * Begins a connection that listens to a channel. The error says why that is not possible, and so does the channel then.
+   * When the service can't be reached it is tried again until it can, and not when the service refuses.
+   */
   private async connect<Connection extends { start(): Promise<void>; stop(): void }>(
     connections: Map<string, Connection>,
     starts: ReadonlyMap<string, number>,
@@ -2773,17 +2808,30 @@ export class ChannelManager implements MessageTaker {
       }
       connection.stop();
     };
+    // What was wrong before says nothing about what the user begins now.
+    if (!this.beginning.has(id)) {
+      this.endRetry(id);
+      this.noteTrouble(id);
+    }
     // It is there before it has begun, so that a stop can end that.
     connections.set(id, connection);
     this.connecting.add(connection);
+    if (kind !== 'ntfy') this.opening.add(id);
+    // The next try of one that could not be reached shows nothing new.
+    if (!this.troubles.has(id)) this.onChanged?.();
     try {
       await connection.start();
     } catch (err) {
       giveUp();
       const why = maskChannelTarget(errorText(serviceName(kind), err), [...secrets]);
-      // What the user begins is not tried again by itself.
-      if (!this.disposed && starts.get(id) === start) this.noteTrouble(id, why, this.beginning.has(id) || this.retries.has(id));
-      throw new Error(why);
+      if (this.disposed || starts.get(id) !== start) throw new Error(why);
+      if (!this.beginning.has(id) && mayPass(serviceName(kind), err)) {
+        this.setListenerEnabledFlag(id, true);
+        this.retryLater(id);
+      }
+      const isTriedAgain = this.beginning.has(id) || this.retries.has(id);
+      this.noteTrouble(id, why, isTriedAgain);
+      throw new Error(troubleText(why, isTriedAgain));
     } finally {
       this.connecting.delete(connection);
     }
@@ -2803,8 +2851,11 @@ export class ChannelManager implements MessageTaker {
 
   /** Why nothing comes from a channel that is listened to; without `why`, it comes again. */
   private noteTrouble(channelId: string, why?: string, isTriedAgain = false): void {
-    const text = why === undefined ? undefined : `${asSentence(why)}${isTriedAgain ? ' GoodVibes tries again by itself.' : ''}`;
-    if (this.troubles.get(channelId) === text) return;
+    const text = why === undefined ? undefined : troubleText(why, isTriedAgain);
+    const wasOpening = this.opening.delete(channelId);
+    const before = this.troubles.get(channelId);
+    // One without an earlier reason said "Connecting…" until now.
+    if (before === text && !(wasOpening && before === undefined)) return;
     if (text === undefined) this.troubles.delete(channelId);
     else this.troubles.set(channelId, text);
     this.onChanged?.();
@@ -3780,6 +3831,11 @@ export function createChannelsModule(
         if (chat.refusal !== undefined) throw new Error(chat.refusal);
         return chat.sessionId;
       };
+      /** It may have been stopped again before the service answered, or its connection opens only now. */
+      const begunAs = (channelId: string): { readonly started: boolean; readonly isConnecting: boolean } => ({
+        started: getManager().isListenerActive(channelId),
+        isConnecting: getManager().isListenerConnecting(channelId),
+      });
       ctx.registerRpc({
         method: 'channels.upsertProfile',
         riskClass: 'admin',
@@ -4044,7 +4100,7 @@ export function createChannelsModule(
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession(p.sessionId);
           await getManager().startSlackSocketMode(p.channelId, cleanSessionId, { allowedSenderIds: p.allowedSenderIds });
-          return { started: true };
+          return begunAs(p.channelId);
         },
       });
       ctx.registerRpc({
@@ -4069,7 +4125,7 @@ export function createChannelsModule(
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession(p.sessionId);
           await getManager().startDiscordGateway(p.channelId, cleanSessionId, { allowedSenderIds: p.allowedSenderIds });
-          return { started: true };
+          return begunAs(p.channelId);
         },
       });
       ctx.registerRpc({
@@ -4090,7 +4146,7 @@ export function createChannelsModule(
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession(p.sessionId);
           await getManager().startNtfySubscriber(p.channelId, cleanSessionId);
-          return { started: true };
+          return begunAs(p.channelId);
         },
       });
       ctx.registerRpc({

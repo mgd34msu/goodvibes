@@ -11,7 +11,9 @@ import {
   listeningText,
   missingSecretsText,
   sendToChannel,
+  startListening,
   typedAccountIds,
+  type ChannelListener,
   type ClientRuntimeState,
   type GoodVibesClient,
   type MessagingChannel,
@@ -116,13 +118,16 @@ function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, chang
   readonly typedIds: string | undefined;
   readonly onTypeIds: (next: (now: string | undefined) => string | undefined) => void;
   readonly change: Change;
-  /** The same, while everything else can be pressed on. */
-  readonly save: Change;
+  /** The same, while everything else can be pressed on. Nothing is said when there is nothing to say. */
+  readonly save: (work: () => Promise<string | undefined>) => Promise<boolean>;
   readonly onRemove: () => void;
 }) {
   const { id, kind, label, target, enabled, projectId, accountRequired, quarantineNonOwner } = channel;
   const listener = channelListener(channel);
-  const isListening = channel.listenerActive === true;
+  /** It listens or tries to, which can be stopped. */
+  const isBegun = channel.listenerBegun === true;
+  /** Until the service has answered, which can take long. */
+  const [isStarting, setStarting] = useState(false);
   const state = listeningText(channel);
   const missing = missingSecretsText(channel);
   const isTelegram = kind === 'telegram' && listener !== undefined;
@@ -143,24 +148,34 @@ function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, chang
     setMessage((now) => (now === text ? undefined : now));
     return `Sent to ${label}.`;
   });
-  const listen = (): Promise<boolean> => change(async () => {
-    await call(isListening ? listener!.stop : listener!.start, { channelId: id });
-    return isListening ? `GoodVibes no longer listens to ${label}.` : `GoodVibes listens to ${label} now.`;
+  const stop = ({ stop: method }: ChannelListener): Promise<boolean> => change(async () => {
+    await call(method, { channelId: id });
+    return `GoodVibes no longer listens to ${label}.`;
   });
+  const start = async (by: ChannelListener): Promise<void> => {
+    setStarting(true);
+    await save(async () => (await startListening(call, by, id) ? `GoodVibes listens to ${label} now.` : undefined));
+    setStarting(false);
+  };
 
   return (
     <div className="gv-row-between" style={{ gap: 8, alignItems: 'flex-start', flexWrap: 'wrap' }}>
-      <div style={{ minWidth: 0, flex: 1 }}>
+      <div style={{ minWidth: 0, flex: '1 1 120px' }}>
         <strong>{label}</strong>{' '}
         {enabled && listener && !missing && (
           <span className={`gv-pill ${state === 'listening' ? 'gv-pill-ok' : ''}`}>{state}</span>
         )}
         <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{channelKindName(kind)}, {channelAddress(target)}</div>
       </div>
-      <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
+      <div className="gv-row-wrap">
         {listener && enabled && (
-          <button type="button" className="gv-btn" disabled={isOff} onClick={() => void listen()}>
-            {isListening ? 'Stop listening' : 'Start listening'}
+          <button
+            type="button"
+            className="gv-btn"
+            disabled={isOff || (isStarting && !isBegun)}
+            onClick={() => void (isBegun ? stop(listener) : start(listener))}
+          >
+            {isBegun ? 'Stop listening' : 'Start listening'}
           </button>
         )}
         {enabled && (
@@ -168,25 +183,27 @@ function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, chang
             Send a message…
           </button>
         )}
-        <label className="gv-check-label" style={{ fontSize: 11 }}>
-          <input
-            type="checkbox"
-            aria-label={`${label} is on`}
-            checked={enabled}
-            disabled={isOff}
-            onChange={(event) => {
-              const isOn = event.target.checked;
-              void change(async () => {
-                await changeChannel(call, id, { enabled: isOn });
-                return `${label} is ${isOn ? 'on' : 'off'} now.`;
-              });
-            }}
-          />
-          On
-        </label>
-        <button type="button" className="gv-icon-btn" aria-label={`Delete the channel ${label}`} disabled={isOff} onClick={onRemove}>
-          <Trash2 size={13} />
-        </button>
+        <div className="gv-row" style={{ gap: 6 }}>
+          <label className="gv-check-label" style={{ fontSize: 11 }}>
+            <input
+              type="checkbox"
+              aria-label={`${label} is on`}
+              checked={enabled}
+              disabled={isOff}
+              onChange={(event) => {
+                const isOn = event.target.checked;
+                void change(async () => {
+                  await changeChannel(call, id, { enabled: isOn });
+                  return `${label} is ${isOn ? 'on' : 'off'} now.`;
+                });
+              }}
+            />
+            On
+          </label>
+          <button type="button" className="gv-icon-btn" aria-label={`Delete the channel ${label}`} disabled={isOff} onClick={onRemove}>
+            <Trash2 size={13} />
+          </button>
+        </div>
       </div>
       {[missing, channel.listenProblem, channel.missedProblem].map((problem) => problem && (
         <div key={problem} style={{ flexBasis: '100%' }}><span className="gv-pill gv-pill-warn" style={{ whiteSpace: 'normal' }}>{problem}</span></div>
@@ -276,7 +293,7 @@ function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, chang
             label={label}
             hasAccount={(channel.allowedSenderIds?.length ?? 0) > 0}
             code={channel.accountCode}
-            startLabel={listener && !isListening ? 'Start listening' : undefined}
+            startLabel={listener && !isBegun ? 'Start listening' : undefined}
             onCreateCode={() => void change(async () => {
               await call('channels.createAccountCode', { channelId: id });
               return `There is a new code for ${label}.`;
@@ -325,7 +342,7 @@ export function Channels({ client, call, isConnected, changes, projects, onNotif
   // A channel begins to listen or stops, gets an account through its one-time code, or is changed elsewhere.
   useReadingByItself(client, isConnected, changes, (why) => void readChannels(why));
 
-  const andRead = (work: () => Promise<string>) => async (): Promise<string> => {
+  const andRead = <Said extends string | undefined>(work: () => Promise<Said>) => async (): Promise<Said> => {
     try {
       return await work();
     } finally {
@@ -334,7 +351,9 @@ export function Channels({ client, call, isConnected, changes, projects, onNotif
   };
   const change: Change = (work) => act(andRead(work));
   // Leaving the field saves it, so the press that left it must still count.
-  const save: Change = (work) => run(andRead(work), (said) => onNotify(said, 'success'));
+  const save = (work: () => Promise<string | undefined>): Promise<boolean> => run(andRead(work), (said) => {
+    if (said) onNotify(said, 'success');
+  });
   const waiting = {
     client,
     isConnected,

@@ -13,16 +13,19 @@ import { TypedText } from './TypedText.tsx';
 const LOADED_KEY = 'gv_loaded_build';
 const LOOK_EVERY_MS = 1_000;
 
+const nameOf = (panel: Element): string => {
+  const name = !(panel instanceof HTMLIFrameElement) ? 'the terminal' : panel.title ? `“${panel.title}”` : 'a page';
+  return panel.closest('.gv-inspector') && panel.getClientRects().length === 0 ? `${name} on another tab of the side panel` : name;
+};
+const namesOf = (panels: readonly Element[]): readonly string[] => [...new Set(panels.map(nameOf))];
 const listed = (names: readonly string[]): string => new Intl.ListFormat('en').format(names);
 
 /** A terminal comes back as it was, since it runs in the service. The pages begin anew. */
 function whyHeldUp(panels: readonly Element[]): string {
-  const frames = panels.filter((panel) => panel instanceof HTMLIFrameElement);
-  const pages = [...new Set(frames.map(({ title }) => (title ? `“${title}”` : 'a page')))];
-  const isTerminalOpen = frames.length < panels.length;
-  const open = isTerminalOpen ? [...pages, 'the terminal'] : pages;
+  const open = namesOf(panels);
+  const pages = namesOf(panels.filter((panel) => panel instanceof HTMLIFrameElement));
   const line = `A new version of GoodVibes is ready. It waits as long as ${listed(open)} ${open.length > 1 ? 'are' : 'is'} open.`;
-  return pages.length === 0 ? line : `${line} If you load it now, what is typed ${isTerminalOpen ? `in ${listed(pages)}` : 'there'} is lost.`;
+  return pages.length === 0 ? line : `${line} If you load it now, what is typed ${pages.length < open.length ? `in ${listed(pages)}` : 'there'} is lost.`;
 }
 
 export function NewVersion({ store, isConnected }: { readonly store: ClientStore; readonly isConnected: boolean }) {

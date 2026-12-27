@@ -1,7 +1,7 @@
 /** What the agent's tools for changing files make of the bytes of one, wherever it is. */
 import { diffOutput, diffText, MAX_ATTACHMENT_BYTES, type ToolOutput } from '@goodvibes/contracts';
 import { parseJsonExactly } from '@goodvibes/redaction';
-import { computeSingleEdit, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence, type EditSite } from './edit-match.ts';
+import { computeSingleEdit, exactPlaces, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence, type EditSite } from './edit-match.ts';
 import { decodeFileText, encodeFileText, encodingName, shownFileText, type FileEncoding, type FileText } from './file-text.ts';
 import { keptChange, takeBack, type KeptChange, type PlaceOfChange } from './undo-change.ts';
 
@@ -123,11 +123,12 @@ function editOften({ path, edits }: MultiEditInput, { text: before, encoding }: 
     if (edit.replacement === undefined && edit.replace_base64 === undefined) return `Edit #${i + 1} has no replacement; no edits applied.`;
     const texts = textsOf(edit);
     if (!texts.ok) return `Edit #${i + 1}: ${texts.error} No edits applied.`;
-    const parts = text.split(texts.find);
-    const count = parts.length - 1;
-    if (count === 0) return `Edit #${i + 1} target not found in ${path}; no edits applied.`;
-    if (count > 1 && !edit.replaceAll) return `Edit #${i + 1} matched ${count} times in ${path}; add context or set replaceAll.`;
-    text = parts.join(texts.replace);
+    const { places, put } = exactPlaces(text, texts);
+    if (places.length === 0) return `Edit #${i + 1} target not found in ${path}; no edits applied.`;
+    if (places.length > 1 && !edit.replaceAll) return `Edit #${i + 1} matched ${places.length} times in ${path}; add context or set replaceAll.`;
+    const done = put(places);
+    if ('error' in done) return `Edit #${i + 1}: ${done.error}`;
+    text = done.text;
   }
   return { text, encoding, output: () => `Applied ${edits.length} edits to ${path}`, summary: `${path} (${edits.length} edits)` };
 }
@@ -154,10 +155,11 @@ function notebookIn(path: string, text: string): Notebook | undefined {
   }
 }
 
-function placesIn(text: string, wanted: string): number[] {
-  const places: number[] = [];
-  for (let at = text.indexOf(wanted); at >= 0; at = text.indexOf(wanted, at + wanted.length)) places.push(at);
-  return places;
+/** The notebook as it is saved: indented as the file was, with the same line breaks and the same end. */
+function notebookText(notebook: Notebook, before: string): string {
+  const [, lineBreak = '\n', indentation] = /^\s*\{(\r?\n)([ \t]*)/.exec(before) ?? [];
+  // Within the texts of a notebook every line break is written as `\n`, so these are only the ones between its lines.
+  return JSON.stringify(notebook, null, indentation).replaceAll('\n', lineBreak) + before.slice(before.trimEnd().length);
 }
 
 /** Those of the places that are meant, or why that can't be told. */
@@ -182,24 +184,21 @@ function editCells({ cells }: Notebook, input: EditInput): { readonly output: st
   if (!cell && !target && !find_base64) return 'target, find_base64, or cellIndex is required for notebook edits';
   const texts = textsOf(isWholeCell ? { ...input, target: 'all of it' } : input);
   if (!texts.ok) return texts.error;
-  const { find, replace } = texts;
   if (isWholeCell) {
-    cell.source = linesOf(replace);
+    cell.source = linesOf(texts.replace);
     return { output: `Updated notebook ${path} cell ${cellIndex}`, summary: `${path}[${cellIndex}]` };
   }
-  const all = (cell ? [cell] : cells).flatMap((one) => placesIn(sourceOf(one), find).map((at) => ({ cell: one, at })));
+  const all = (cell ? [cell] : cells).flatMap((one) => {
+    const { places, put } = exactPlaces(sourceOf(one), texts);
+    return places.map((place) => ({ cell: one, place, put }));
+  });
   if (all.length === 0) return cell ? `Target not found in notebook cell ${cellIndex}` : `Target not found in notebook ${path} cells.`;
   const places = chosen(all, input);
   if (typeof places === 'string') return places;
-  for (const one of new Set(places.map((place) => place.cell))) {
-    const source = sourceOf(one);
-    let end = 0;
-    const parts = places.filter((place) => place.cell === one).map(({ at }) => {
-      const part = source.slice(end, at);
-      end = at + find.length;
-      return part;
-    });
-    one.source = linesOf([...parts, source.slice(end)].join(replace));
+  for (const [one, put] of new Map(places.map((found) => [found.cell, found.put]))) {
+    const done = put(places.filter((found) => found.cell === one).map(({ place }) => place));
+    if ('error' in done) return `Cell ${cells.indexOf(one)} of notebook ${path}: ${done.error}`;
+    one.source = linesOf(done.text);
   }
   if (cell) return { output: `Updated notebook ${path} cell ${cellIndex}`, summary: `${path}[${cellIndex}]` };
   const count = `${places.length} replacement${places.length === 1 ? '' : 's'}`;
@@ -211,7 +210,7 @@ async function edit(input: EditInput, { text, encoding }: FileText, isIntended: 
   const notebook = notebookIn(path, text);
   if (notebook) {
     const done = editCells(notebook, input);
-    return typeof done === 'string' ? done : { text: `${JSON.stringify(notebook, null, 1)}\n`, encoding, output: () => done.output, summary: done.summary };
+    return typeof done === 'string' ? done : { text: notebookText(notebook, text), encoding, output: () => done.output, summary: done.summary };
   }
   if (!input.target && !input.find_base64) return 'target or find_base64 is required for non-notebook edits';
   const { status, updatedContent, error, replacements, warnings } = await computeSingleEdit(text, {

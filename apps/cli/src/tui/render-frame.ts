@@ -1,5 +1,5 @@
-import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping, waitsWhilePaused } from '@goodvibes/client-runtime';
-import { listedAgents } from '@goodvibes/client-runtime/agents-at-work';
+import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
+import { listedAgents, waitsWhilePaused } from '@goodvibes/client-runtime/agents-at-work';
 import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, NOTHING_SHOWN, shownMessage } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';

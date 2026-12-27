@@ -140,7 +140,7 @@ import { saveHostHere } from './saved-hosts.ts';
 import { sendMessage, type MessageHooks, type OutgoingMessage } from './send-message.ts';
 import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
-import { asOneMessage, type TakenBackMessage, type TakenBackMessages } from './taken-back.ts';
+import { wholeTurn, type TakenBackMessage, type TakenBackMessages } from './taken-back.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripLongText } from './tui/ansi-sanitize.ts';
 import { listChangedFiles, readChangesAsText } from './tui/git-changes.ts';
 import { writeUntoldEnd, writeUpdate } from './tui/goodvibes-update.ts';
@@ -758,7 +758,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         // Nobody typed what a program went on with by itself, so there is nothing to send again.
-        const undone = turn.typed.length > 0 ? await asOneMessage(ctx.client, turn.typed) : undefined;
+        const undone = turn.typed.length > 0 ? await wholeTurn(ctx.client, turn.typed) : undefined;
         const filesStay = whyFilesStay(ctx);
         const res = await rewind(
           ctx,
@@ -795,7 +795,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         // The files of a single message go along by themselves.
         const last = turn.typed.length === 1 && turn.typed[0] === first
           ? { content: first.content, attachments: [] }
-          : await asOneMessage(ctx.client, turn.typed);
+          : await wholeTurn(ctx.client, turn.typed);
         const said = await sayingItself(ctx, async () => {
           const sent = await sendFrom(ctx, 'turn.send', {
             content: replacement ? withOtherText(last.content, replacement) : last.content,

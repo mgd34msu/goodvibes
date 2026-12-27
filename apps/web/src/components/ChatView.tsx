@@ -32,11 +32,12 @@ import {
   programState,
   secretPromptIn,
   suggestedNextMessage,
-  waitsWhilePaused,
   whyNotDone,
   type ClientRuntimeState,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
+import { waitsWhilePaused } from '@goodvibes/client-runtime/agents-at-work';
+import { failedAtTheEnd } from '@goodvibes/client-runtime/turn-failure';
 import {
   acpSelection,
   beforeQuestions,
@@ -1186,13 +1187,11 @@ export function ChatView(props: {
   };
 
   /**
-   * Sends a message in the place of an earlier one, whose files go along. The service does all of it in one call. So whatever
-   * ends meanwhile, the page or the connection, the message is not lost between two.
+   * Sends an earlier message again, or another text in its place, and its files along. The service does all of it in one call. So
+   * whatever ends meanwhile, the page or the connection, the message is not lost between two.
    */
-  const resend = (
-    { id: messageId, content }: Pick<MessageRecord, 'id' | 'content'>, inCopy: boolean, idempotencyKey = newIdempotencyKey(),
-  ): Promise<Resent> =>
-    callWithStepUp<Resent>('turn.resend', { sessionId: activeSessionId, messageId, content, inCopy }, { idempotencyKey })
+  const resend = (messageId: string, inCopy: boolean, content?: string, idempotencyKey = newIdempotencyKey()): Promise<Resent> =>
+    callWithStepUp<Resent>('turn.resend', { sessionId: activeSessionId, messageId, ...(content === undefined ? {} : { content }), inCopy }, { idempotencyKey })
       .catch((err: unknown) => {
         throw isRpcNotFound(err) ? new Error('GoodVibes on that computer is too old to send a message again. Update it there first.') : err;
       });
@@ -1212,11 +1211,7 @@ export function ChatView(props: {
     branchActionInFlightRef.current = true;
     setBranchActionBusy(true);
     try {
-      const { session: branch, messageId } = await resend(
-        sent ? { id: message.id, content: withOtherText(message.content, sent.text.trim()) } : message,
-        true,
-        sent?.key,
-      );
+      const { session: branch, messageId } = await resend(message.id, true, sent && withOtherText(message.content, sent.text.trim()), sent?.key);
       isSent = true;
       if (sent) endEdited(message.id, sent.text);
       if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
@@ -1283,7 +1278,7 @@ export function ChatView(props: {
       const prompt = known?.findLast((m) => m.role === 'user');
       // The user did not write what stands for a turn the program began by itself.
       if (!prompt || prompt.ownTurn || !isStillActiveSession()) return;
-      await resend(prompt, false);
+      await resend(prompt.id, false);
       if (isStillActiveSession()) {
         onNotify('Trying it again…', 'info');
       } else if (!unmountedRef.current && isSameHost()) {
@@ -1589,7 +1584,7 @@ export function ChatView(props: {
           const liveFailure = activeSessionId && !isTrailingCompletedAssistant && !isActiveSessionMissing
             ? lastFailureBySession[activeSessionId]
             : undefined;
-          const failedTrailing = trailingMsg?.deliveryState === 'failed' ? trailingMsg : undefined;
+          const failedTrailing = trailingMsg?.deliveryState === 'failed' ? trailingMsg : failedAtTheEnd(messages);
           const failedTrailingThinking = failedTrailing
             ? (thinkingByMessage[failedTrailing.id] ?? failedTrailing.thinking)
             : undefined;
@@ -1753,7 +1748,7 @@ export function ChatView(props: {
           const liveFailure = activeSessionId && !isTrailingCompletedAssistant && !isActiveSessionMissing
             ? lastFailureBySession[activeSessionId]
             : undefined;
-          const failedTrailing = trailingMsg?.deliveryState === 'failed' ? trailingMsg : undefined;
+          const failedTrailing = trailingMsg?.deliveryState === 'failed' ? trailingMsg : failedAtTheEnd(messages);
           const failedTrailingThinking = failedTrailing
             ? (thinkingByMessage[failedTrailing.id] ?? failedTrailing.thinking)
             : undefined;

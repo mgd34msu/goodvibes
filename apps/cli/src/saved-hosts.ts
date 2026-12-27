@@ -19,7 +19,11 @@ const storeIn = (dataDir: string): HostStore<SavedHostProfile> => {
     deviceName: `Terminal on ${hostname()}`,
     list: async () => loadSavedHostProfiles(dataDir),
     readKey: (host) => readHostKey(dataDir, host),
-    save: async (host, before) => save({ ...host, ...(before?.tokenRef ? { tokenRef: before.tokenRef } : {}) }),
+    save: async (host, before) => save({
+      ...host,
+      ...(before?.tokenRef ? { tokenRef: before.tokenRef } : {}),
+      ...(before?.url === host.url ? { serviceId: before.serviceId } : {}),
+    }),
     openKeys: async () => {
       const secrets = await openVault(dataDir);
       return async (host, key) => save({ ...host, tokenRef: storeHostKey(secrets, host, key) });

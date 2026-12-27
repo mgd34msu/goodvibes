@@ -706,9 +706,12 @@ export function createBunWebsocketHandler(
       });
       const { handlers, stream } = ws.data;
       if (handlers && textsOnce && stream) {
-        const forgetStream = auth.eventStreams.add(principal, stream, (detail) => {
-          handlers.onLoads(detail.session.id, detail.cursor);
-          textsOnce.loads(detail);
+        const forgetStream = auth.eventStreams.add(principal, stream, {
+          loads: (detail) => {
+            handlers.onLoads(detail.session.id, detail.cursor);
+            textsOnce.loads(detail);
+          },
+          tell: (note) => { ws.data.liveWsClient?.sendCustomEvent(note); },
         });
         ws.data.handlers = { ...handlers, onClose: () => { forgetStream(); handlers.onClose(); } };
       }

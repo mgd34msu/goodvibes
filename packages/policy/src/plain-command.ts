@@ -17,7 +17,7 @@ import { braceValues } from './shell-ast/brace-values.ts';
 import { findDollarParenClose } from './shell-ast/delimiters.ts';
 import { parseCommandASTBounded, type CommandNode, type ShellNode } from './shell-ast/parser.ts';
 import { withTemporaryFolders, type KnownFolders, type TemporaryFolders } from './shell-ast/temporary-folder.ts';
-import { parseShellWord, type ShellWord } from './shell-ast/word-parser.ts';
+import { otherReadings, parseShellWord, type ShellWord } from './shell-ast/word-parser.ts';
 
 interface Reading {
   readonly text: string;
@@ -96,10 +96,69 @@ function withCommand(req: PolicyRequest, change: (written: string) => string): P
   return left.every((command) => command.trim() === plain.trim()) ? next : req;
 }
 
-function readText(command: string, cwd: string | undefined, values: ReadonlyMap<string, string>, depth: number, room: Reading['room']): string {
+/** A text in plain form, and in the same form the commands that ran inside what was set aside of it. */
+interface Plain {
+  readonly text: string;
+  readonly inner: readonly string[];
+}
+
+function readText(...given: Parameters<typeof readParts>): string {
+  const { text, inner } = readParts(...given);
+  return [text, ...inner].join('\n');
+}
+
+function readParts(command: string, cwd: string | undefined, values: ReadonlyMap<string, string>, depth: number, room: Reading['room']): Plain {
+  const asWritten: Plain = { text: command, inner: [] };
   const parsed = depth > 4 || !REPLACEABLE_RE.test(command) ? undefined : parseCommandASTBounded(command);
-  if (!parsed?.ok || !parsed.ast || parsed.endsOtherwise === 'in bash') return command;
-  const { text } = parsed;
+  if (!parsed?.ok || !parsed.ast) return asWritten;
+  const own = readParsed(asWritten, parsed.ast, parsed.text, cwd, values, depth, room);
+  if (parsed.endsOtherwise !== 'in bash') return own;
+  // A line of a commit message can be the end of the here-document for bash. It is only text when every shell has it in one.
+  const { ast } = parsed;
+  const others = otherReadings(command, parsed, false).filter((other) => runsAnythingElse(other, ast))
+    .map((other) => readParts(other, cwd, values, depth, { ...room }));
+  if (others.some(({ text }) => text !== own.text)) return asWritten;
+  return { text: own.text, inner: [...new Set([own, ...others].flatMap(({ inner }) => inner))] };
+}
+
+/** Whether anything comes of it read this way but the commands that `own` begins with too, each at the same place. */
+function runsAnythingElse(other: string, own: ShellNode): boolean {
+  const known = partsOf(own);
+  return untilUnreadable(other)?.some((node, i) => JSON.stringify(node) !== JSON.stringify(known[i]?.node)) ?? true;
+}
+
+const partsOf = (node: ShellNode | undefined) => (node?.kind === 'list' ? node.items : node ? [{ node, operator: undefined }] : []);
+
+/** What a shell carries out before it comes to a line that it can't read, where it ends. Nothing when it can read all of it. */
+function untilUnreadable(text: string): readonly ShellNode[] | undefined {
+  const read = parseCommandASTBounded(text, { readsWhatRuns: true });
+  const parts = partsOf((read.ok ? read.ast : read.runs) ?? undefined);
+  const broken = parts.findIndex(({ node }) => wordsIn(node).some(hasUnreadable));
+  if (read.ok && broken < 0) return undefined;
+  const line = parts.slice(0, broken < 0 ? parts.length : broken);
+  // A line is read as a whole.
+  if (broken >= 0) while (line.length > 0 && line.at(-1)?.operator !== '\n') line.pop();
+  return line.map(({ node }) => node);
+}
+
+/** What stands in `$( )` is read with the line it is in, and what stands in backquotes only when it is carried out. */
+const hasUnreadable = ({ raw, substitutions }: ShellWord): boolean => substitutions.some((inner) => {
+  if (!raw.includes(`$(${inner})`)) return false;
+  const read = parseCommandASTBounded(inner);
+  return read.ok ? read.ast !== null && wordsIn(read.ast).some(hasUnreadable) : read.reason === 'truncated';
+});
+
+function wordsIn(node: ShellNode): readonly ShellWord[] {
+  if (node.kind === 'pipeline') return node.commands.flatMap(wordsIn);
+  if (node.kind === 'list') return node.items.flatMap((item) => wordsIn(item.node));
+  const own = node.redirects.map(({ target }) => target);
+  if (node.kind === 'command') return [...own, ...node.assignments, ...node.words];
+  return [...own, ...(node.kind === 'compound' ? [...node.headerWords ?? [], ...node.body.flatMap(wordsIn)] : wordsIn(node.body))];
+}
+
+function readParsed(
+  asWritten: Plain, ast: ShellNode, text: string, cwd: string | undefined, values: ReadonlyMap<string, string>, depth: number, room: Reading['room'],
+): Plain {
   const words = { text, named: new Map<string, number>() };
   const r: Reading = {
     ...words,
@@ -112,21 +171,21 @@ function readText(command: string, cwd: string | undefined, values: ReadonlyMap<
     asWritten: false,
     room,
   };
-  readNode(parsed.ast, r, false);
+  readNode(ast, r, false);
   const edits = [
     ...Array.from(r.edits, ([word, put]) => ({ at: word.at ?? -1, raw: word.raw, put })),
     ...r.bodies.map(({ at, raw }) => ({ at, raw, put: 'x\n' })),
   ].sort((a, b) => a.at - b.at);
-  if (r.asWritten || (edits.length === 0 && r.inner.length === 0)) return command;
+  if (r.asWritten || (edits.length === 0 && r.inner.length === 0)) return asWritten;
   let out = '';
   let from = 0;
   for (const { at, raw, put } of edits) {
-    if (at < from || !text.startsWith(raw, at)) return command;
+    if (at < from || !text.startsWith(raw, at)) return asWritten;
     out += text.slice(from, at) + put;
     from = at + raw.length;
   }
   out += text.slice(from);
-  return [out, ...r.inner.map((inner) => readText(inner, r.cwd, r.values, depth + 1, room))].join('\n');
+  return { text: out, inner: r.inner.map((inner) => readText(inner, r.cwd, r.values, depth + 1, room)) };
 }
 
 const NAMED_RE = /(?<![\w${])[A-Za-z_]\w*/g;

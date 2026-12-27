@@ -54,7 +54,7 @@ import {
   pagesOnScreen,
   PagesVisit,
   pressOnPage,
-  rowOfHit,
+  selectClicked,
   typeOnPage,
   type PageEditor,
   type Pages,
@@ -76,10 +76,22 @@ interface UsageWindow {
   readonly usedPct?: number | undefined;
 }
 
+interface PageOnPath {
+  readonly page: AccountPage;
+  selectedIndex: number;
+  /** The row that led on to the next page. */
+  leftFrom?: string | undefined;
+  /** A key was pressed or a row clicked there. */
+  isUsed?: boolean | undefined;
+}
+
 export interface ProgramAccountsScreen extends Pages<AccountPage, AccountsVisit> {
   readonly kind: 'program-accounts';
+  readonly path: PageOnPath[];
   answer?: { readonly list: ProgramAccountList; readonly live: readonly ProgramAccountSettings[] | undefined } | undefined;
   readonly statuses: Map<string, ProgramAccountStatus>;
+  /** The programs that were asked how they stand. */
+  readonly asked: Set<string>;
   readonly limits: Map<string, readonly UsageWindow[]>;
   readonly models: Map<string, ProgramModels>;
   /** What is being installed. */
@@ -128,6 +140,7 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
   }
 
   async readStatus(account: ProgramRef): Promise<void> {
+    this.screen.asked.add(keyOf(account));
     await loadProgramAccount(this.call, account, (status) => {
       this.screen.statuses.set(keyOf(account), status);
       this.actions.renderNow();
@@ -139,13 +152,17 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     for (const account of this.accounts) if (account.isOn) void this.readStatus(account).catch(() => {});
   }
 
+  /** Asks those that were added or turned on elsewhere. One that was removed is asked anew when it comes back. */
   readNewStatuses(): void {
-    const before = this.screen.answer?.list.accounts ?? [];
-    for (const account of this.accounts) {
-      if (account.isOn && !before.some((known) => sameProgram(known, account)) && !this.screen.statuses.has(keyOf(account))) {
-        void this.readStatus(account).catch(() => {});
-      }
+    const { asked, statuses } = this.screen;
+    const { accounts } = this;
+    const known = new Set(accounts.map(keyOf));
+    for (const key of [...asked]) {
+      if (known.has(key)) continue;
+      asked.delete(key);
+      statuses.delete(key);
     }
+    for (const account of accounts) if (account.isOn && !asked.has(keyOf(account))) void this.readStatus(account).catch(() => {});
   }
 
   async readLimits({ driverId }: ProgramRef): Promise<void> {
@@ -162,8 +179,20 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
   }
 
   override open(page: AccountPage, selectedIndex = 0): void {
+    const { screen } = this;
+    const { rows } = shownView(this.tui, screen);
+    const from = screen.path.at(-1);
+    if (from) from.leftFrom = rows[screen.selectedIndex]?.id;
     super.open(page, selectedIndex);
     this.readPage(page);
+  }
+
+  /** The row that was chosen there is chosen again, wherever it stands by now. */
+  override back(pages = 1): void {
+    const { screen } = this;
+    const to = screen.path.at(-1 - pages);
+    if (to) to.selectedIndex = placeOf(viewOf(this.tui, screen, to.page), to.leftFrom) ?? to.selectedIndex;
+    super.back(pages);
   }
 
   /** Reads a list for the page; when it can't be read, the notice says why. */
@@ -195,7 +224,10 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     this.load(this.read().then(() => {
       if (this.isOver()) return;
       const at = this.accounts.findIndex(({ driverId, acpAgentId }) => driverId === screen.wanted || (acpAgentId ?? driverId) === screen.wanted);
-      if (at > 0 && screen.path.length === 1 && screen.selectedIndex === 0) screen.selectedIndex = at;
+      if (at > 0 && screen.path.length === 1 && screen.selectedIndex === 0) {
+        screen.selectedIndex = at;
+        screen.underSelection = undefined;
+      }
       screen.wanted = undefined;
       this.readStatuses();
       this.renderNow();
@@ -269,7 +301,11 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
       const account = { driverId: 'acp', acpAgentId: await add() } as const;
       await this.read();
       if (this.isOver()) return;
-      this.back(this.screen.path.length - 1);
+      // The way back leads to the new one.
+      const [list] = this.screen.path;
+      if (list) list.leftFrom = keyOf(account);
+      // The list itself can be shown again by now, with Esc.
+      if (this.screen.path.length > 1) this.back(this.screen.path.length - 1);
       this.open({ at: 'account', account });
       this.say(doneNotice('Added. Sign in next, or change its settings first.'));
     });
@@ -736,9 +772,24 @@ function agentsView(screen: ProgramAccountsScreen, accounts: readonly ProgramAcc
 
 const GONE: View = { title: 'Removed', lines: [{ text: 'This program was removed.' }], rows: [] };
 
+/** Where a row stands on a page; missing when it is no longer there. */
+function placeOf({ rows }: View, id: string | undefined): number | undefined {
+  const at = rows.findIndex((row) => row.id === id);
+  return at < 0 ? undefined : at;
+}
+
+/** The page that is shown. Rows come and go by themselves, so the selection stays on its row and not at its place. */
 function shownView(tui: TuiSessionState, screen: ProgramAccountsScreen): View {
+  const { page, isUsed }: Omit<PageOnPath, 'selectedIndex'> = screen.path.at(-1) ?? { page: { at: 'list' } };
+  const view = viewOf(tui, screen, page);
+  // These begin with rows that come late, such as the sign-in. Whoever has done nothing there yet begins with them.
+  const beginsAtTop = !isUsed && (page.at === 'account' || page.at === 'models');
+  if (!beginsAtTop) screen.selectedIndex = placeOf(view, screen.underSelection?.id) ?? screen.selectedIndex;
+  return view;
+}
+
+function viewOf(tui: TuiSessionState, screen: ProgramAccountsScreen, page: AccountPage): View {
   const accounts = accountsNow(tui, screen);
-  const page: AccountPage = screen.path.at(-1)?.page ?? { at: 'list' };
   if (!('account' in page)) return page.at === 'agents' ? agentsView(screen, accounts) : listView(screen, accounts);
   const account = accounts.find((known) => sameProgram(known, page.account));
   if (!account) return GONE;
@@ -781,6 +832,7 @@ export function openProgramAccounts(tui: TuiSessionState, actions: Actions, want
     path: [{ page: { at: 'list' }, selectedIndex: 0 }],
     selectedIndex: 0,
     statuses: new Map(),
+    asked: new Set(),
     limits: new Map(),
     installs: new Map(),
     models: new Map(),
@@ -800,10 +852,10 @@ export function refreshProgramAccounts(tui: TuiSessionState, actions: Actions): 
   new AccountsVisit(tui, actions, screen).readAll();
 }
 
-/** The service sent the accounts: an agent that was added elsewhere is asked how it stands. */
+/** The service sent the accounts: an agent that was added elsewhere is asked how it stands, whichever page is open. */
 export function noteProgramAccounts(tui: TuiSessionState, actions: Actions): void {
   const screen = tui.activeWorkspaceModal;
-  if (screen?.kind === 'program-accounts' && screen.answer && screen.path.length === 1) new AccountsVisit(tui, actions, screen).readNewStatuses();
+  if (screen?.kind === 'program-accounts' && screen.answer) new AccountsVisit(tui, actions, screen).readNewStatuses();
 }
 
 /** Esc: out of the line that is typed in, then a page back. */
@@ -820,12 +872,19 @@ export function handleProgramAccountsKey(
   nav: ModalNav,
 ): void {
   const visit = new AccountsVisit(tui, actions, screen);
-  if (ev.char === ' ' && !screen.editor && screen.path.at(-1)?.page.at === 'list') {
-    const account = visit.accounts[screen.selectedIndex];
-    if (account) visit.turn(account, !account.isOn);
+  const shown = screen.path.at(-1);
+  if (ev.char === ' ' && !screen.editor && shown?.page.at === 'list') {
+    const row = shownView(tui, screen).rows[screen.selectedIndex];
+    const account = visit.accounts.find((known) => keyOf(known) === row?.id);
+    if (!account) return;
+    // The one that was chosen is gone, and this one took its place.
+    if (tui.rowsOnScreen.hasJustChanged()) visit.say('Press Space again: this just came up');
+    else visit.turn(account, !account.isOn);
     return;
   }
-  if (pressOnPage(screen, () => shownView(tui, screen), visit, ev, nav)) actions.renderNow();
+  if (!pressOnPage(screen, () => shownView(tui, screen), visit, ev, nav)) return;
+  if (shown) shown.isUsed = true;
+  actions.renderNow();
 }
 
 export function pasteIntoProgramAccounts(tui: TuiSessionState, actions: Actions, screen: ProgramAccountsScreen, text: string): void {
@@ -833,8 +892,5 @@ export function pasteIntoProgramAccounts(tui: TuiSessionState, actions: Actions,
 }
 
 export function clickProgramAccount(tui: TuiSessionState, actions: Actions, screen: ProgramAccountsScreen, hitId: string): void {
-  const at = rowOfHit(hitId);
-  if (screen.editor || at === undefined) return;
-  screen.selectedIndex = at;
-  handleProgramAccountsKey(tui, actions, screen, { kind: 'key', name: 'return' }, 'choose');
+  if (selectClicked(screen, hitId)) handleProgramAccountsKey(tui, actions, screen, { kind: 'key', name: 'return' }, 'choose');
 }

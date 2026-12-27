@@ -58,8 +58,8 @@ describe('the text of a running reply', () => {
     const streams = new EventStreams();
     const owner = { kind: 'owner' } as Parameters<EventStreams['add']>[0];
     const [mine, others] = [new TextsOnce(), new TextsOnce()];
-    streams.add(owner, 'mine', (loaded) => mine.loads(loaded));
-    streams.add(owner, 'others', (loaded) => others.loads(loaded));
+    streams.add(owner, 'mine', { loads: (loaded) => mine.loads(loaded), tell: () => {} });
+    streams.add(owner, 'others', { loads: (loaded) => others.loads(loaded), tell: () => {} });
     streams.loads(owner, 'mine', detail);
     const end: EventEnvelope = { seq: 3, eventId: 'end', ts: 3, sessionId: 's', event: { type: 'message.upserted', message: reply(text, 'sent') } };
     expect(mine.inPlaceOf(end)).toMatchObject({ event: { message: { content: '' } }, textsLeftOut: { content: { length: text.length } } });

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { firstChars } from '@goodvibes/contracts';
+import { cantBeRead, firstChars, notEntered, SignInNeededError } from '@goodvibes/contracts';
 import { CALL_LIMIT_MS, withCallLimit } from '@goodvibes/judgment';
 import { browserCredentialPageBattery } from './batteries.ts';
 import type { BrowserControllerHost } from './controller-host.ts';
@@ -163,7 +163,7 @@ export async function fillSecretBatchImpl(
             filled: [],
             typedAny: false,
             failedField: entry.fieldName,
-            reason: `Refused secret fill: value for "${entry.fieldName}" contains an unresolved secret reference.`,
+            reason: `What is saved for "${entry.fieldName}" only says where it is kept, so nothing was typed.`,
           };
         }
       }
@@ -381,6 +381,19 @@ export async function fillSecretBatchImpl(
     });
   }
 
+/** What is saved under a name, also when a password manager keeps it. */
+async function savedSecret(host: BrowserControllerHost, key: string): Promise<string> {
+  let value: string | undefined;
+  try {
+    value = await host.secretResolverAsync?.(key);
+  } catch (err) {
+    throw host.whyNoSecret ? new SignInNeededError(host.whyNoSecret(key)) : err;
+  }
+  value ??= host.secretResolver?.(key);
+  if (value && !UNRESOLVED_BROWSER_SECRET_REF_RE.test(value.trim())) return value;
+  throw new SignInNeededError(host.whyNoSecret?.(key) ?? (value ? cantBeRead(key) : notEntered(key)));
+}
+
   /**
    * Inject an encrypted secret directly into a verified password/credential DOM input without ever
    * echoing plaintext to the model or logs. Enforces strict secret-key allow/denylist,
@@ -497,19 +510,9 @@ export async function secretFillImpl(
       throw new Error('Refused browser.secretFill: checkout/credential page must use https: without URL userinfo.');
     }
     const expectedOrigin = verifiedParsed.origin;
-    let secretVal = host.secretResolverAsync
-      ? await host.secretResolverAsync(trimmedKey)
-      : host.secretResolver?.(trimmedKey);
-    if (secretVal === undefined && host.secretResolverAsync && host.secretResolver) {
-      secretVal = host.secretResolver(trimmedKey);
-    }
-    if (!secretVal) throw new Error(`Secret "${trimmedKey}" is not configured`);
-    if (UNRESOLVED_BROWSER_SECRET_REF_RE.test(secretVal.trim())) {
-      throw new Error(`Refused browser.secretFill: secret "${trimmedKey}" resolved to an unresolved secret reference.`);
-    }
     const res = await host.fillSecretBatch(
       pageId,
-      [{ fieldName: trimmedKey, selector, value: secretVal }],
+      [{ fieldName: trimmedKey, selector, value: await savedSecret(host, trimmedKey) }],
       { requireCredentialInput: true, expectedOrigin },
     );
     if (!res.ok) throw new Error(res.reason ?? `Failed to fill secret "${trimmedKey}" (target must be a password/credential input)`);

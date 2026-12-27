@@ -992,10 +992,7 @@ describe('M12 & M13: ChatView search key guards and App global shortcut modal/co
       },
     });
     const docWith = (present: string[]) => ({
-      querySelector: (sel: string) => {
-        const parts = sel.split(',').map((p) => p.trim());
-        return parts.some((p) => present.includes(p)) ? ({} as Element) : null;
-      },
+      querySelector: (sel: string) => (present.some((one) => sel.includes(one)) ? ({} as Element) : null),
     });
 
     const base = {

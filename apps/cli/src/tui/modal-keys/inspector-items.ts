@@ -33,6 +33,13 @@ const NEW_CHANNEL: ResourceInspectorItem = {
   detailLines: ['Lets you write to GoodVibes from Slack, Discord, Telegram and others, or lets GoodVibes write to you there.'],
 };
 
+const NEW_TEMPLATE: ResourceInspectorItem = {
+  id: 'new',
+  isNew: true,
+  label: 'New template…',
+  detailLines: ['A message to use again. You are asked for whatever stands in double braces, such as {{name}}.'],
+};
+
 /** The last row of the other lists. Skills and workflows are not made here. */
 function newEntryRow(wm: InspectorModal): ResourceInspectorItem[] {
   const entry = wm.isOnlyShown ? undefined : NEW_ENTRIES[wm.resourceKind];
@@ -74,6 +81,7 @@ export function shownItems(wm: InspectorModal): readonly ResourceInspectorItem[]
   const filtered = filterInspectorItems(wm.items, wm.query);
   if (wm.resourceKind === 'schedules') return [...filtered, NEW_SCHEDULE];
   if (wm.resourceKind === 'channels') return [...filtered, NEW_CHANNEL];
+  if (wm.resourceKind === 'templates') return [...filtered, NEW_TEMPLATE];
   if (wm.resourceKind === 'hooks') {
     const { runningHooks = [], hooksThatCannotRun = [], query } = wm;
     return [

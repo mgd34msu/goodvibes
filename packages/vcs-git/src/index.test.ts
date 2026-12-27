@@ -585,6 +585,11 @@ describe('vcs-git', () => {
       expect(await getGitDiff(dir, undefined, 'unstaged')).toBe('');
       await revertHunkChanges(dir, change);
       expect(readFileSync(file).equals(before)).toBe(true);
+
+      // Of a very long change an app has only the beginning.
+      writeFileSync(file, after);
+      await revertHunkChanges(dir, change.slice(0, change.indexOf('\n-x')));
+      expect(readFileSync(file).equals(before)).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

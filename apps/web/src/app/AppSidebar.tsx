@@ -504,6 +504,7 @@ export function AppSidebar(props: AppSidebarProps) {
                 className="gv-input"
                 style={{ width: '100%', padding: '4px 8px', fontSize: 12 }}
                 placeholder="Filter chats..."
+                aria-label="Filter chats"
                 value={filterText}
                 onChange={(e) => onChangeFilterText(e.target.value)}
               />

@@ -2146,6 +2146,7 @@ export function ChatView(props: {
           <textarea
             ref={mention.box}
             data-kept
+            aria-label="Message"
             aria-autocomplete="list"
             aria-controls={markedRow && listId}
             aria-activedescendant={markedRow}

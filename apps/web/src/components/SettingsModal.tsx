@@ -848,7 +848,7 @@ export function SettingsModal(props: {
                 <div className="gv-card">
                   <div className="gv-row-between">
                     <strong>Default Reasoning Effort</strong>
-                    <select className="gv-select" value={reasoningEffort} onChange={(e) => onChangeReasoningEffort(e.target.value as ReasoningChoice)}>
+                    <select className="gv-select" aria-label="Default reasoning effort" value={reasoningEffort} onChange={(e) => onChangeReasoningEffort(e.target.value as ReasoningChoice)}>
                       {REASONING_CHOICES.map((e) => <option key={e} value={e}>{e === 'auto' ? 'auto (up to the model)' : e}</option>)}
                     </select>
                   </div>

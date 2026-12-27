@@ -40,6 +40,7 @@ import {
 import { endpointKind } from '@goodvibes/judgment';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { assertWithinWorkspace, discoverLocalOpenAiRuntimes, ensurePrivateSafeTmpCwd, sessionFolder } from '@goodvibes/sandbox';
+import { canBeStoredAs } from '@goodvibes/secrets';
 import {
   canonicalizeMcpPinEndpoint,
   canonicalToolSchemaHash,
@@ -191,10 +192,10 @@ export function registerProviderRpcs(
     syncClusterSetting,
   } = daemon;
 
-  /** For a name that is looked up with `secrets.resolveRef`. */
+  /** For what is looked up with `secrets.resolveRef`. A plugin can also give a reference to another store there, or nothing. */
   const keyPlaceOf = (name: string): KeyPlace | undefined => {
     const isVariable = isInEnvironment(name);
-    return isVariable || secrets.has(name) ? { name, isVariable } : undefined;
+    return isVariable || (canBeStoredAs(name) && secrets.has(name)) ? { name, isVariable } : undefined;
   };
 
   ctx.registerRpc({

@@ -1473,15 +1473,17 @@ export class DaemonPluginHost {
   async reload(wanted: 'all' | readonly string[] = 'all', only?: string): Promise<readonly PluginRuntimeStatus[]> {
     // What is unloaded while this waits for its turn stays unloaded.
     this.host.want(wanted);
-    return this.enqueueOp(async () => {
+    const reload = await this.enqueueOp(async () => {
       if (this.disposed) {
         throw new Error('DaemonPluginHost has been disposed.');
       }
-      const statuses = await this.host.reload([], only, wanted);
+      const begun = await this.host.beginReload([], only, wanted);
       this.reconcileStaleSkillBundles();
-      this.logWhatDoesNotRun(statuses);
-      return statuses;
+      return begun;
     });
+    const statuses = await reload.statuses;
+    this.logWhatDoesNotRun(statuses);
+    return statuses;
   }
 
   /**

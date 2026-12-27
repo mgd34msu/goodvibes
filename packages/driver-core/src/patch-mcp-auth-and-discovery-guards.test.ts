@@ -171,7 +171,7 @@ describe('driver-core patch targets, MCP SSRF, approval escalation and OAuth cac
     await expect(service.signIns.answer(begun.id, { kind: 'text', text: 'stolen' }, 'device:phone')).rejects.toThrow('another device');
 
     expect(service.isSigningIn('codex', {})).toBe(true);
-    expect(await service.signIns.cancel(begun.id, 'owner')).toBe(true);
+    expect(await service.signIns.cancel(begun.id)).toBe(true);
     expect(service.isSigningIn('codex', {})).toBe(false);
 
     // One that ended without anyone looking holds no message back.

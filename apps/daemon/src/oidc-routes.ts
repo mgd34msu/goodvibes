@@ -29,7 +29,7 @@ import {
   type AuthPrincipal,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import type { HttpRequestHelpers } from './http/shared.ts';
+import { NOT_ITS_ADDRESS, type HttpRequestHelpers } from './http/shared.ts';
 import { rootFrom } from './http/web-page.ts';
 import { saveWithKeys } from './save-with-keys.ts';
 
@@ -533,7 +533,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     if (badRelay) return withCors(badRelay);
     const cookieId = daemon.auth.readCookieValue(req, 'gv_session');
     if (cookieId && !isAllowedForRequest(true)) {
-      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: NOT_ITS_ADDRESS }, { status: 403 }));
     }
     if (cookieId) daemon.auth.endBrowserSession(cookieId);
     const secureAttr = isCookieForHttps ? '; Secure' : '';

@@ -18,6 +18,7 @@
     "./measurements": "./src/measurements.ts",
     "./other-service": "./src/other-service.ts",
     "./outbox": "./src/outbox.ts",
+    "./own-addresses": "./src/own-addresses.ts",
     "./own-keys": "./src/own-keys.ts",
     "./rooms": "./src/rooms.ts",
     "./sandbox-html": "./src/sandbox-html.ts",

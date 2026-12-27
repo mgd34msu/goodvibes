@@ -244,6 +244,49 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
     }
   });
 
+  test('the version that ran last comes back when the newer ones fail, but not with rights that were taken away since', async () => {
+    const { root, ecosystemDir, trustStorePath } = setupEcosystem();
+    const host = new PluginRuntimeHost({
+      ecosystemDir,
+      trustStorePath,
+      allowThirdPartyPlugins: true,
+      useWorker: false,
+      callbacks: { uiPrompt: (_request, over) => new Promise((resolve) => over.addEventListener('abort', () => resolve(undefined))) },
+    });
+    type Tier = 'limited' | 'untrusted';
+    const put = async (version: number, begin: string, runtime = ['register.command'], tier: Tier = 'limited'): Promise<string> => {
+      installBundle(ecosystemDir, trustStorePath, 'renewed', {
+        schemaVersion: 1, id: 'renewed', name: 'Renewed', version: `${version}.0.0`, kind: 'plugin', entry: 'index.js', capabilities: { runtime },
+      }, {
+        'index.js': `exports.activate = async (api) => { ${begin} api.registerCommand('which', 'Version', () => '${version}'); };`,
+      }, tier);
+      await host.reload(['renewed']);
+      return host.invokeCommand('which').then(({ result }) => String(result), () => 'none');
+    };
+    const asks = `await api.ui.confirm('Go on?');`;
+    const fails = `throw new Error('broken');`;
+    const more = ['register.command', 'register.panel'];
+    try {
+      expect(await put(1, '')).toBe('1');
+      expect(await put(2, asks)).toBe('none');
+      expect(await put(3, fails)).toBe('1');
+      expect(host.getStatus()).toMatchObject([{ version: '1.0.0', state: 'error', olderRuns: true }]);
+
+      // Its trust is taken away while the next one asks
+      expect(await put(4, asks)).toBe('none');
+      expect(await put(4, asks, undefined, 'untrusted')).toBe('none');
+      expect(await put(5, fails)).toBe('none');
+
+      // One that may do less fails: the last one, which may do more, stays out
+      expect(await put(6, '', more)).toBe('6');
+      expect(await put(7, asks, more)).toBe('none');
+      expect(await put(8, fails)).toBe('none');
+    } finally {
+      await host.dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test('hook-pack evaluates entry.match predicates and executes prompt and command hooks', async () => {
     const { root, ecosystemDir, trustStorePath } = setupEcosystem();
     try {

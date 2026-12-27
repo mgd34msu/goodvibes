@@ -16,6 +16,7 @@ import {
   type RelayTunnelSocketPort,
   type RelayVerificationCode,
 } from '@goodvibes/relay-protocol';
+import { NotConnectedError } from './not-reached.ts';
 import type { RedeemPairingCodeOverRelayOptions, RelayedPairingRedeemResult } from './relay-pair-redeem.ts';
 
 export const CLIENT_RELAY_PAIRING_PREFIX = RELAY_PAIRING_PREFIX;
@@ -48,7 +49,7 @@ export function validateClientRelayUrl(
     if (options?.allowInsecureWs || isLoopbackRelayHost(parsed.hostname)) {
       return parsed;
     }
-    throw new Error('The address of a relay on another computer has to begin with wss://');
+    throw new NotConnectedError('The address of a relay on another computer has to begin with wss://');
   }
   return parsed;
 }
@@ -128,7 +129,7 @@ async function relayPart<T>(get: () => Promise<T | undefined>): Promise<T> {
     return undefined;
   });
   if (part !== undefined) return part;
-  throw new Error('The part of GoodVibes for connections over a relay is not on this device yet. It loads as soon as the computer this page came from can be reached.', { cause });
+  throw new NotConnectedError('The part of GoodVibes for connections over a relay is not on this device yet. It loads as soon as the computer this page came from can be reached.', cause);
 }
 
 /** Has both parts here before they are needed, so that this device can still be paired when nothing but a relay can be reached. */

@@ -77,6 +77,7 @@ import type { DaemonAuthManager, WorkspaceContainmentTools } from './auth-princi
 import type { DaemonAutoUpdater, DaemonAutoUpdaterOptions } from './auto-updater.ts';
 import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
 import type { CheckoutPlace } from './checkout-update.ts';
+import type { CheckpointLists } from './checkpoint-lists.ts';
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type { McpKeyChange, McpVariableChange } from './mcp-keys.ts';
 import type { PageContexts } from './mcp-pages.ts';
@@ -114,6 +115,7 @@ import type { RunningHooks } from './running-hooks.ts';
 import type { ServiceStart } from './service-start.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
 import type { SharedChats } from './shared-chats.ts';
+import type { TailscaleOrigins } from './tailscale-origins.ts';
 import type { Updates } from './updates.ts';
 import type { DaemonUsageHistory } from './usage-history.ts';
 import type { SessionWaits } from './session-waits.ts';
@@ -566,6 +568,8 @@ export interface DaemonContext {
   // Live mutable service handles & runtime collections
   readonly live: DaemonLiveServices;
   readonly auth: DaemonAuthManager;
+  /** Not where GoodVibes may not be reached from other devices. */
+  readonly tailscaleOrigins?: TailscaleOrigins | undefined;
   readonly containment: WorkspaceContainmentTools;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly idleDriverSessions: IdleDriverSessions;
@@ -577,6 +581,7 @@ export interface DaemonContext {
   readonly programConversations: ProgramConversations;
   readonly programAdditions: ProgramAdditions;
   readonly leftCalls: LeftCalls;
+  readonly checkpointLists: CheckpointLists;
   readonly nextMessages: NextMessages;
   readonly modelChoices: ModelChoices;
   readonly activeSubscriptionFlows: Map<string, ActiveSubscriptionFlow>;

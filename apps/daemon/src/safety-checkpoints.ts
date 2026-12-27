@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { CheckpointRecord } from '@goodvibes/contracts';
+import { CHECKPOINT_IS_GONE, type CheckpointRecord } from '@goodvibes/contracts';
 import type { KeepSafetyCheckpoints } from '@goodvibes/vcs-git';
 import type { EventSink } from '@goodvibes/kernel';
 import type { DaemonContext } from './daemon-context.ts';
@@ -37,9 +37,17 @@ export function sayWithoutCheckpoint(
   }
 }
 
-/** The checkpoints made together with this one, one for each folder. */
-export function checkpointsMadeWith(sink: EventSink, checkpoint: CheckpointRecord): readonly CheckpointRecord[] {
-  if (!checkpoint.groupId) return [checkpoint];
+/** A checkpoint to go back to. Whether it is gone is known once `CheckpointLists` has looked. */
+export function checkpointOf(sink: EventSink, sessionId: string, isIt: (checkpoint: CheckpointRecord) => boolean): CheckpointRecord {
+  const found = sink.listAllCheckpoints(sessionId).find(({ checkpoint }) => isIt(checkpoint));
+  if (!found) throw new Error('This chat has no such checkpoint.');
+  if (found.gone) throw new Error(CHECKPOINT_IS_GONE);
+  return found.checkpoint;
+}
+
+/** The checkpoints made together with this one, one for each folder. `gone` are the folders whose checkpoint Git no longer has. */
+export function checkpointsMadeWith(sink: EventSink, checkpoint: CheckpointRecord): { readonly checkpoints: readonly CheckpointRecord[]; readonly gone: readonly string[] } {
+  if (!checkpoint.groupId) return { checkpoints: [checkpoint], gone: [] };
   // Up to 4.4.0, what several restores had saved could be in one group: those of one restore are close together.
   const distance = (other: CheckpointRecord): number => Math.abs(other.createdAt - checkpoint.createdAt);
   const byFolder = new Map([[checkpoint.repoPath, checkpoint]]);
@@ -47,5 +55,10 @@ export function checkpointsMadeWith(sink: EventSink, checkpoint: CheckpointRecor
     const known = byFolder.get(other.repoPath);
     if (!known || distance(other) < distance(known)) byFolder.set(other.repoPath, other);
   }
-  return [...byFolder.values()];
+  const listed = new Set(sink.listCheckpoints(checkpoint.sessionId).map(({ id }) => id));
+  const all = [...byFolder.values()];
+  return {
+    checkpoints: all.filter(({ id }) => listed.has(id)),
+    gone: all.flatMap(({ id, repoPath }) => (listed.has(id) ? [] : repoPath ?? [])),
+  };
 }

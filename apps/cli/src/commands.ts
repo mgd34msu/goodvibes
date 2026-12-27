@@ -162,6 +162,7 @@ import {
 import { copyToClipboard, formatCopyReceipt } from './tui/selection-clipboard.ts';
 import { getAllTuiThemes, TUI_THEME_IDS, type TuiThemePalette } from './tui/themes.ts';
 import {
+  checkpointsOf,
   formatCheckpointLine,
   formatLeftAlone,
   formatMultiRepoCheckpointList,
@@ -1512,8 +1513,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             await ctx.openWorkspaceModal('checkpoints');
             return;
           }
-          const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
-          ctx.write(formatMultiRepoCheckpointList(cps));
+          ctx.write(formatMultiRepoCheckpointList(await checkpointsOf(ctx.client, ctx.sessionId)));
           return;
         }
         if (args[0] === 'restore' && args[1]) {

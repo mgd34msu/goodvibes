@@ -152,6 +152,9 @@ function filterUse(args: readonly string[]): 'reads' | 'writes' | undefined {
   return READING.has(command) ? 'reads' : WRITING.has(command) ? 'writes' : undefined;
 }
 
+/** Whether Git may pass files through filters. */
+export const usesFilters = (args: readonly string[]): boolean => filterUse(args) !== undefined;
+
 const FILTER_KEYS = ['clean', 'smudge', 'process', 'required'] as const;
 type FilterKey = (typeof FILTER_KEYS)[number];
 type FilterDefinition = { -readonly [K in FilterKey]?: string } & { name: string; scopes: Set<string> };

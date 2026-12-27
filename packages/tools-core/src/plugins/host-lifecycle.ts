@@ -149,6 +149,11 @@ export interface PluginHostLifecycleContext extends PluginHostDispatchContext, H
   readonly replacing: Map<string, readonly string[]>;
   /** Those that end and still save what they want to keep. */
   readonly saving: Map<ActivePluginRecord, Promise<void>>;
+  /**
+   * Of the plugins that don't run, the version that ran last, when it ended only because other files took its place. It
+   * runs again when a newer one doesn't start.
+   */
+  readonly ranLast: Map<string, ActivePluginRecord>;
   resolveRawWorkspaceRoot(): string;
   getStatus(): readonly PluginRuntimeStatus[];
   handlePluginQuarantined(pluginId: string, unloadState: { unloaded: boolean }, reason: string): void;
@@ -273,13 +278,15 @@ async function endBeside(ctx: PluginHostLifecycleContext, pluginId: string): Pro
 }
 
 /**
- * For one that can't go on running. It keeps its files for its end, unless its rights were taken away. It can still be
- * saving afterwards (`ctx.saving`).
+ * For one that can't go on running. Unless its rights were taken away, it keeps its files for its end and stays the one that
+ * ran last. It can still be saving afterwards (`ctx.saving`).
  */
-async function stopPlugin(ctx: PluginHostLifecycleContext, pluginId: string, keepsFiles = true): Promise<void> {
+async function stopPlugin(ctx: PluginHostLifecycleContext, pluginId: string, keepsRights = true): Promise<void> {
   await endBeside(ctx, pluginId);
   const active = ctx.activePlugins.get(pluginId);
-  if (active) void endPlugin(ctx, active, { keepsFiles });
+  if (!keepsRights) ctx.ranLast.delete(pluginId);
+  else if (active && isLiveActive(active)) ctx.ranLast.set(pluginId, active);
+  if (active) void endPlugin(ctx, active, { keepsFiles: keepsRights });
 }
 
 function findToolOwner(
@@ -443,6 +450,7 @@ export async function performPluginReload(
   for (const trackedId of [...ctx.statuses.keys()]) {
     if (!installedIds.has(trackedId)) {
       ctx.statuses.delete(trackedId);
+      ctx.ranLast.delete(trackedId);
     }
   }
 
@@ -602,7 +610,7 @@ export async function performPluginReload(
     // Plan activation using actual `effectiveTier` so Ed25519-verified 'trusted' plugins
     // with approved high-risk capabilities activate cleanly while 'limited' stays restricted.
     const plan = planBundleActivation(manifest, { trustTier: effectiveTier });
-    const isAsTrusted = ctx.activePlugins.get(manifest.id)?.trustTier === effectiveTier;
+    const isAsTrusted = (ctx.activePlugins.get(manifest.id) ?? ctx.ranLast.get(manifest.id))?.trustTier === effectiveTier;
     if (plan.quarantine.required) {
       await stopPlugin(ctx, manifest.id, isAsTrusted);
       if (ctx.isDisposed()) break;
@@ -633,7 +641,10 @@ export async function performPluginReload(
       if (isAskedFor(`plugin:${manifest.id}`)) goingOn.push(onItsWay.overOrAsks);
       continue;
     }
-    await endBeside(ctx, manifest.id);
+    // This one takes its place, so what waits for the plugin goes on waiting.
+    ctx.beside.delete(manifest.id);
+    onItsWay?.end.abort();
+    await onItsWay?.over;
     if (ctx.isDisposed()) break;
 
     const prior = ctx.activePlugins.get(manifest.id);
@@ -649,37 +660,45 @@ export async function performPluginReload(
 
     // If trust tier or granted capabilities were downgraded, tear down the prior
     // higher-privileged instance BEFORE staging so a failed reload can never leave
-    // an old trusted VM or registrations live.
-    const downgraded = prior !== undefined
+    // an old trusted VM or registrations live. For the same reason one that ran last doesn't come back then.
+    const last = prior ?? ctx.ranLast.get(manifest.id);
+    const downgraded = last !== undefined
       && isBundlePrivilegeDowngraded(
-        prior.trustTier,
-        prior.guard.granted,
+        last.trustTier,
+        last.guard.granted,
         effectiveTier,
         plan.activeCapabilities,
       );
     if (downgraded) {
       await stopPlugin(ctx, manifest.id, isAsTrusted);
+      ctx.ranLast.delete(manifest.id);
       if (ctx.isDisposed()) break;
     }
-    // While the one before it ended, a stop found nothing to end.
-    if (stop?.aborted) break;
     if (isStopped(receipt)) continue;
     // One that was stopped just now, or while it was being replaced, can still be saving.
     const stillSaving = [...ctx.saving].flatMap(([one, saved]) => (one.id === manifest.id ? [saved] : []));
-    const older = ctx.activePlugins.get(manifest.id);
-    if (older?.newer?.fingerprint === fingerprint && !isAskedFor(`plugin:${manifest.id}`)) {
-      ctx.statuses.set(manifest.id, buildActivePluginStatus(older));
+    const current = ctx.activePlugins.get(manifest.id);
+    if (current?.newer?.fingerprint === fingerprint && !isAskedFor(`plugin:${manifest.id}`)) {
+      ctx.statuses.set(manifest.id, buildActivePluginStatus(current));
       continue;
     }
-    let hasMadeWay = false as boolean;
-    const makeWay = older && (async (): Promise<void> => {
-      if (ctx.activePlugins.get(manifest.id) !== older) return;
+    const ranLast = ctx.ranLast.get(manifest.id);
+    /** What goes on, or runs again, when this one doesn't start. */
+    const older = current ?? (ranLast?.start.fingerprint === fingerprint ? undefined : ranLast);
+    let hasMadeWay = older !== undefined && !current;
+    /** What needs the plugin waits from now on until one of the two runs. */
+    const holdForBoth = (): void => {
+      ctx.replacing.set(manifest.id, [...(older?.guard.granted.runtime ?? []), ...plan.activeCapabilities.runtime]);
+    };
+    const makeWay = current && (async (): Promise<void> => {
+      if (ctx.activePlugins.get(manifest.id) !== current) return;
       hasMadeWay = true;
-      ctx.replacing.set(manifest.id, [...older.guard.granted.runtime, ...plan.activeCapabilities.runtime]);
-      const saved = endPlugin(ctx, older);
-      setStarting(ctx, manifest, effectiveTier, older.instance.hasDeactivate ? OLDER_SAVES : undefined);
+      ctx.ranLast.set(manifest.id, current);
+      holdForBoth();
+      const saved = endPlugin(ctx, current);
+      setStarting(ctx, manifest, effectiveTier, current.instance.hasDeactivate ? OLDER_SAVES : undefined);
       try { ctx.callbacks.onPluginEnded?.(manifest.id); } catch { /* best-effort */ }
-      if (older.instance.hasDeactivate) goOnBeside();
+      if (current.instance.hasDeactivate) goOnBeside();
       await saved;
     });
     const start = {
@@ -713,9 +732,9 @@ export async function performPluginReload(
       if (stillSaving.length > 0) {
         setStarting(ctx, manifest, effectiveTier, OLDER_SAVES);
         await doneOrAborted(Promise.all(stillSaving), endThis);
-        if (ctx.isDisposed() || endThis.aborted) return;
+        if (ctx.isDisposed()) return;
       }
-      const why = await startPlugin(start, { snapshot }, { end: endThis, onQuestion, makeWay })
+      const why = (endThis.aborted ? undefined : await startPlugin(start, { snapshot }, { end: endThis, onQuestion, makeWay }))
         ?? (stop?.aborted && ctx.activePlugins.get(manifest.id)?.start !== start ? STOPPED_STARTING : undefined);
       if (why === undefined || ctx.isDisposed() || end.signal.aborted) return;
       let reason = why;
@@ -759,6 +778,7 @@ export async function performPluginReload(
       }
     };
     // Nothing waits from here until it can be ended.
+    if (hasMadeWay) holdForBoth();
     ctx.beingLoaded.set(manifest.id, end);
     stop?.addEventListener('abort', onStop, { once: true });
     const started = startOrGoBack().finally(() => {
@@ -770,6 +790,8 @@ export async function performPluginReload(
       try { ctx.callbacks.onPluginSettled?.(manifest.id); } catch { /* best-effort */ }
     });
     if (stillSaving.length > 0) goOnBeside();
+    // The stop came while the one whose place this takes was ended.
+    if (stop?.aborted) onStop();
     await Promise.race([started, letsOthersGo.promise]);
   }
 
@@ -1855,6 +1877,7 @@ export async function performPluginReload(
       }
 
       ctx.activePlugins.set(manifest.id, activeRecord);
+      ctx.ranLast.delete(manifest.id);
       ctx.statuses.set(manifest.id, buildActivePluginStatus(activeRecord));
       return undefined;
     } catch (err) {

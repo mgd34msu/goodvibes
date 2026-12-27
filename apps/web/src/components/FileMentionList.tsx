@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { listedAs, mentionOf, typedName } from '@goodvibes/contracts/mentions';
-import { intoView, keepFocus } from '../lib/list-over-box.ts';
+import { intoView, keepFocus, rowId } from '../lib/list-over-box.ts';
 import { ListEnd } from './ListEnd.tsx';
 
 const PAGE = 50;
@@ -27,12 +27,15 @@ interface Found extends FilePage {
 export type ListKeys = (key: string) => boolean;
 
 /** The files and folders of the project that fit what is typed behind an `@`. */
-export function FileMentionList({ client, folder, begun, keys, onPick, onSend }: {
+export function FileMentionList({ id, client, folder, begun, keys, onRow, onPick, onSend }: {
+  readonly id: string;
   readonly client: GoodVibesClient;
   readonly folder: string;
   /** What is typed, with its quote if it has one. */
   readonly begun: string;
   readonly keys: RefObject<ListKeys | null>;
+  /** Gets the id of the marked row, and nothing when there is none. */
+  readonly onRow: (row: string | undefined) => void;
   readonly onPick: (path: string) => void;
   /** Enter turned out to be for the message. */
   readonly onSend: () => void;
@@ -146,12 +149,20 @@ export function FileMentionList({ client, folder, begun, keys, onPick, onSend }:
     return () => { keys.current = null; };
   });
 
+  const marked = files[index];
+  const row = marked === undefined ? undefined : rowId(id, marked);
+  useEffect(() => {
+    onRow(row);
+    return () => onRow(undefined);
+  }, [row, onRow]);
+
   if (!isOpen) return null;
   return (
-    <div className="gv-slash-popup" role="listbox" aria-label="Files of the project" onMouseDown={keepFocus}>
+    <div id={id} className="gv-slash-popup" role="listbox" aria-label="Files of the project" onMouseDown={keepFocus}>
       {files.map((path, i) => (
         <button
           key={path}
+          id={rowId(id, path)}
           ref={i === index ? intoView : undefined}
           type="button"
           role="option"

@@ -1,4 +1,4 @@
-import { Fragment, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type ReactNode } from 'react';
+import { Fragment, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type ReactNode } from 'react';
 import {
   ArrowUp,
   Camera,
@@ -29,6 +29,7 @@ import {
   isStopping,
   newIdempotencyKey,
   nameOfProgram,
+  NotReachedError,
   programState,
   secretPromptIn,
   suggestedNextMessage,
@@ -106,7 +107,7 @@ import { blobAsBase64 } from '../lib/file-bytes.ts';
 import { droppedFiles, pastedFiles } from '../lib/given-files.ts';
 import { hasSignedOutSince } from '../lib/kept-drafts.ts';
 import { lazy, loadPart } from '../lib/lazy-part.ts';
-import { intoView, keepFocus } from '../lib/list-over-box.ts';
+import { intoView, keepFocus, rowId } from '../lib/list-over-box.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { keepNoticesAbove } from '../lib/notice-place.ts';
 import { missingTurns, ownTurnPlaces, searchFor } from '../lib/own-turns.ts';
@@ -290,7 +291,8 @@ export function ChatView(props: {
   const isLoaded = useIsSessionLoaded(effectiveStore, activeSessionId);
   const isCurrent = useIsSessionCurrent(effectiveStore, activeSessionId);
   const isFirstConnecting = useClientStore(effectiveStore, (known) =>
-    known.cursor === 0 && known.connection !== 'connected' && !(known.connection === 'disconnected' && known.lastError));
+    known.cursor === 0 && (known.connection === 'connecting'
+      || (known.connection !== 'connected' && (!known.lastError || known.lastError instanceof NotReachedError))));
   const storeOlderCount = useOlderMessageCount(effectiveStore, activeSessionId);
   const storeNotes = useSessionNotes(effectiveStore, activeSessionId);
   const storeQueued = useSessionQueued(effectiveStore, activeSessionId);
@@ -433,6 +435,10 @@ export function ChatView(props: {
 
   const [slashIndex, setSlashIndex] = useState(0);
   const mentionKeys = useRef<ListKeys | null>(null);
+  /** The list above the box, whether it has commands or files. */
+  const listId = useId();
+  /** The marked one of the files. */
+  const [fileRow, setFileRow] = useState<string>();
   /** The text at which the person closed the list above the box. */
   const [closedListAt, setClosedListAt] = useState<string>();
 
@@ -944,6 +950,8 @@ export function ChatView(props: {
   useEffect(() => {
     setSlashIndex(0);
   }, [slashMatches.length, composer]);
+  const markedCommand = slashMatches[slashIndex];
+  const markedRow = markedCommand ? rowId(listId, markedCommand.command) : fileRow;
 
   const mention = useBegunMention(composer, setComposer);
 
@@ -2066,12 +2074,15 @@ export function ChatView(props: {
         {isSending && <MessagesOnTheWay sending={draft.sending} files={draft.onTheWay} />}
         <div className="gv-composer">
           {(slashMatches.length > 0 || arePluginCommandsMissing) && (
-            <div className="gv-slash-popup" role="listbox" aria-label="Slash commands" onMouseDown={keepFocus}>
+            <div id={listId} className="gv-slash-popup" role="listbox" aria-label="Slash commands" onMouseDown={keepFocus}>
               {slashMatches.map((item, i) => (
                 <button
                   key={item.command}
+                  id={rowId(listId, item.command)}
                   ref={i === slashIndex ? intoView : undefined}
                   type="button"
+                  role="option"
+                  aria-selected={i === slashIndex}
                   className={`gv-slash-item ${i === slashIndex ? 'active' : ''}`}
                   onClick={() => {
                     if (item.command.endsWith(' ') && composer !== item.command) {
@@ -2098,7 +2109,7 @@ export function ChatView(props: {
 
           {mention.begun !== undefined && client && connection === 'connected' && slashMatches.length === 0 && closedListAt !== composer && (
             <Suspense fallback={null}>
-              <FileMentionList client={client} folder={activeCwd || '.'} begun={mention.begun} keys={mentionKeys} onPick={mention.insert} onSend={() => void handleSend()} />
+              <FileMentionList id={listId} client={client} folder={activeCwd || '.'} begun={mention.begun} keys={mentionKeys} onRow={setFileRow} onPick={mention.insert} onSend={() => void handleSend()} />
             </Suspense>
           )}
 
@@ -2137,6 +2148,10 @@ export function ChatView(props: {
           <textarea
             ref={mention.box}
             data-kept
+            aria-label="Message"
+            aria-autocomplete="list"
+            aria-controls={markedRow && listId}
+            aria-activedescendant={markedRow}
             className={offeredText !== undefined ? 'gv-suggested' : undefined}
             enterKeyHint="enter"
             placeholder={

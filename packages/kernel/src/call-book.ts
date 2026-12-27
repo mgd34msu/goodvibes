@@ -74,6 +74,13 @@ class RunningCall implements RpcCall {
   }
 }
 
+interface CallUnderWay {
+  readonly call: RunningCall;
+  readonly outcome: Promise<RpcOutcome>;
+  /** The client is told of its end and asks for the answer then. Until that it stays here, however large its answer is. */
+  isFetched: boolean;
+}
+
 interface EndedCall {
   outcome: RpcOutcome;
   size: number;
@@ -86,7 +93,7 @@ interface EndedCall {
  */
 export class CallBook {
   private readonly startedAt = performance.now();
-  private readonly running = new Map<string, { readonly call: RunningCall; readonly outcome: Promise<RpcOutcome> }>();
+  private readonly running = new Map<string, CallUnderWay>();
   /** The oldest first. */
   private readonly ended = new Map<string, EndedCall>();
   private keptChars = 0;
@@ -99,14 +106,25 @@ export class CallBook {
     const id = `${scope}\0${callId}`;
     const known = this.running.get(id)?.outcome ?? this.ended.get(id)?.outcome;
     if (known) return Promise.resolve(known);
-    const outcome = work(call);
-    this.running.set(id, { call, outcome });
+    const underWay: CallUnderWay = { call, outcome: work(call), isFetched: false };
+    this.running.set(id, underWay);
     const end = (result: RpcOutcome | undefined): void => {
-      this.running.delete(id);
+      call.goesThrough();
+      if (underWay.isFetched) unrefTimer(setTimeout(() => this.running.delete(id), KEPT_MS));
+      else this.running.delete(id);
       if (result && method.riskClass !== 'read') this.keep(id, result, keptMs(method));
     };
-    outcome.then(end, () => end(undefined));
-    return outcome;
+    underWay.outcome.then(end, () => end(undefined));
+    return underWay.outcome;
+  }
+
+  /** The client of a call under way asks for its answer (`follow`) when `onEnd` has told it of the end. False when it has ended. */
+  letGo(scope: string, callId: string, onEnd: () => void): boolean {
+    const underWay = this.running.get(`${scope}\0${callId}`);
+    if (!underWay) return false;
+    underWay.isFetched = true;
+    underWay.outcome.then(onEnd, onEnd);
+    return true;
   }
 
   /** What became of a call. Waits for its end up to `waitMs`. */
@@ -118,7 +136,9 @@ export class CallBook {
       const later = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), waitMs); });
       const outcome = await Promise.race([running.outcome, later]);
       clearTimeout(timer);
-      return outcome ? { state: 'done', outcome } : { state: 'running', canStop: running.call.canStop };
+      if (!outcome) return { state: 'running', canStop: running.call.canStop };
+      this.running.delete(id);
+      return { state: 'done', outcome };
     }
     const ended = this.ended.get(id);
     if (ended) return { state: 'done', outcome: ended.outcome };

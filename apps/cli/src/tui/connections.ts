@@ -23,7 +23,7 @@ import {
   pagesOnScreen,
   PagesVisit,
   pressOnPage,
-  rowOfHit,
+  selectClicked,
   stillDoing,
   typeOnPage,
   type Pages,
@@ -408,8 +408,5 @@ export function pasteIntoConnection(actions: Actions, screen: ConnectionScreen, 
 }
 
 export function clickConnection(tui: TuiSessionState, actions: Actions, screen: ConnectionScreen, hitId: string): void {
-  const at = rowOfHit(hitId);
-  if (screen.editor || at === undefined) return;
-  screen.selectedIndex = at;
-  handleConnectionKey(tui, actions, screen, { kind: 'key', name: 'return' }, 'choose');
+  if (selectClicked(screen, hitId)) handleConnectionKey(tui, actions, screen, { kind: 'key', name: 'return' }, 'choose');
 }

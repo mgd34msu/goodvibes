@@ -53,6 +53,7 @@ export * from './mail-writing.ts';
 export * from './occasions.ts';
 export * from './check-ins.ts';
 export * from './home-assistant.ts';
+export * from './templates.ts';
 export { endSignIn, isPairingToken, isWithCookie, type SignInToEnd } from './sign-out.ts';
 export * from './whole-list.ts';
 export * from './left-alone.ts';

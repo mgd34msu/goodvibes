@@ -896,6 +896,11 @@ export class ModuleRegistry {
     return this.calls.follow(principalScope, callId, this.rpcMethods.get(method), waitMs);
   }
 
+  /** Keeps the answer of a call under way until its client asks for it, which it does once `onEnd` has told it of the end. False when it has ended. */
+  letGoOfCall(principalScope: string, callId: string, onEnd: () => void): boolean {
+    return this.calls.letGo(principalScope, callId, onEnd);
+  }
+
   /** Stops a call that a client gave an id, also one that isn't here yet. False when its method can't be stopped, or it has ended. */
   stopCall(principalScope: string, callId: string): boolean {
     return this.calls.stop(principalScope, callId);

@@ -42,7 +42,7 @@ import {
   pagesOnScreen,
   PagesVisit,
   pressOnPage,
-  rowOfHit,
+  selectClicked,
   stillDoing,
   typeOnPage,
   type Pages,
@@ -599,8 +599,5 @@ export function typeInChannel(actions: Actions, screen: ChannelScreen, text: str
 }
 
 export function clickChannel(tui: TuiSessionState, actions: Actions, screen: ChannelScreen, hitId: string): void {
-  const at = rowOfHit(hitId);
-  if (screen.editor || at === undefined) return;
-  screen.selectedIndex = at;
-  handleChannelKey(tui, actions, screen, { kind: 'key', name: 'return' }, 'choose');
+  if (selectClicked(screen, hitId)) handleChannelKey(tui, actions, screen, { kind: 'key', name: 'return' }, 'choose');
 }

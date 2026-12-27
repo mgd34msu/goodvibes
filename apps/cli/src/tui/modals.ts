@@ -31,7 +31,6 @@ export {
   buildCompactionModal,
   measureShortcutsModalScroll,
   buildShortcutsHelpModal,
-  type FillableTemplate,
   type ResourceInspectorItem,
   filterInspectorItems,
   buildResourceInspectorModal,

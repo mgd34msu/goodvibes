@@ -1,4 +1,4 @@
-import type { MessagingChannel } from '@goodvibes/client-runtime';
+import type { MessagingChannel, SavedTemplate } from '@goodvibes/client-runtime';
 import type { ListedHook, ScheduleList } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { KeybindingsManager } from '../keybindings.ts';
@@ -414,16 +414,6 @@ export function buildShortcutsHelpModal(input: {
 // 18. Reusable Two-Column Resource Inspector Modal (`/memory`, `/skills`, `/schedules`, etc.)
 // ---------------------------------------------------------------------------
 
-/** A message that was saved to use again. */
-export interface FillableTemplate {
-  readonly id: string;
-  readonly name: string;
-  /** Missing for one of all projects. */
-  readonly projectId?: string | undefined;
-  /** What is to be filled in. */
-  readonly variables: readonly string[];
-}
-
 export interface ListedWorkflow {
   readonly id: string;
   readonly name: string;
@@ -450,7 +440,7 @@ export interface ResourceInspectorItem {
   readonly schedule?: ScheduleList['schedules'][number] | undefined;
   readonly hook?: ListedHook | undefined;
   readonly workflow?: ListedWorkflow | undefined;
-  readonly template?: FillableTemplate | undefined;
+  readonly template?: SavedTemplate | undefined;
   /** Not an entry, but a hook that runs right now. */
   readonly isRunning?: boolean | undefined;
   /** Not an entry, but something to read. */

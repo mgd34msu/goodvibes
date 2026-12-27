@@ -112,6 +112,7 @@ import {
   isUnresolvedSecretRef,
   lookupCredential,
   lookupCredentialAsync,
+  makerOf,
   MAX_COMPLETION_REPAIR_ROUNDS,
   parseLocalEnvEndpoints,
   parseProviderModel,
@@ -1176,17 +1177,15 @@ export class NativeAgentDriver implements AgentDriver {
         let endpoint: NativeProviderEndpoint | undefined;
         let firstReadyIncapable: { ep: NativeProviderEndpoint; model: string } | undefined;
         let firstUnhealthyReady: { ep: NativeProviderEndpoint; model: string } | undefined;
-        let firstUnauthenticated: { ep: NativeProviderEndpoint; model: string } | undefined;
+        let firstWithoutKey: string | undefined;
         let firstEndpointError: unknown;
         /** Which keys the endpoint in use was made with. */
         let keysSeen = this.providerHealth.changes;
-        const noKeyError = (ep: NativeProviderEndpoint, model: string): Error => {
+        const noKeyError = (model: string): Error => {
           const customProviders = this.loadCustomProviders();
-          const id = parseProviderModel(model, new Set(customProviders.map((p) => p.id.toLowerCase()))).provider ?? '';
-          // Without a provider in its name, the kind is the ID of the provider: `claude-sonnet-4-6` is asked at Anthropic.
-          const spec = BUILTIN_PROVIDER_MAP.get(id || ep.kind) ?? customProviders.find((p) => p.id.toLowerCase() === id);
-          const who = spec?.displayName ?? id;
-          return new Error(who ? noKeyYet(who, model, SIGN_IN_PROVIDERS.has(id)) : noProviderFor(model));
+          const id = parseProviderModel(model, new Set(customProviders.map((p) => p.id.toLowerCase()))).provider || makerOf(model);
+          const spec = BUILTIN_PROVIDER_MAP.get(id) ?? customProviders.find((p) => p.id.toLowerCase() === id);
+          return new Error(noKeyYet(spec?.displayName ?? id, model, SIGN_IN_PROVIDERS.has(id)));
         };
         for (const cand of candidateModels) {
           let resolved: { readonly ep: NativeProviderEndpoint; readonly fromCustomResolver: boolean } | undefined;
@@ -1227,7 +1226,7 @@ export class NativeAgentDriver implements AgentDriver {
             if (!firstUnhealthyReady) firstUnhealthyReady = { ep, model: cand };
             continue;
           }
-          if (!firstUnauthenticated) firstUnauthenticated = { ep, model: cand };
+          firstWithoutKey ??= cand;
         }
         if (!endpoint && localAbort.signal.aborted && firstEndpointError instanceof Error) {
           throw firstEndpointError;
@@ -1243,10 +1242,10 @@ export class NativeAgentDriver implements AgentDriver {
         // That no key was entered for another model says nothing about the one that was asked.
         if (!endpoint && (firstEndpointError instanceof KeyForOtherServerError
           || (firstEndpointError instanceof Error && saysKeyNotGiven(firstEndpointError.message)))) throw firstEndpointError;
-        if (!endpoint && firstUnauthenticated) {
+        if (!endpoint && firstWithoutKey !== undefined) {
           const why = isModelChosen || automaticModel ? undefined : await this.modelCatalog.whyNoModel();
           if (why) throw new Error(why);
-          throw noKeyError(firstUnauthenticated.ep, firstUnauthenticated.model);
+          throw noKeyError(firstWithoutKey);
         }
         if (!endpoint) {
           if (firstEndpointError instanceof Error) throw firstEndpointError;
@@ -1262,7 +1261,7 @@ export class NativeAgentDriver implements AgentDriver {
             return undefined;
           });
           if (!now) return false;
-          if (!canReach(now.ep) && !now.fromCustomResolver) throw noKeyError(now.ep, resolvedModel);
+          if (!canReach(now.ep) && !now.fromCustomResolver) throw noKeyError(resolvedModel);
           keysSeen = changes;
           endpoint = now.ep;
           lastWarmEndpoint = { ep: endpoint, model: resolvedModel };

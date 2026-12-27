@@ -263,6 +263,7 @@ export type WorkspaceModalKind =
   | 'chat-handover'
   | 'tailscale'
   | 'measurements'
+  | 'outbox'
   | 'usage'
   | 'help'
   | ResourceInspectorModalKind;

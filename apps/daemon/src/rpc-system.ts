@@ -701,7 +701,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'outbox.resolveUnknown',
     riskClass: 'admin',
-    description: 'Resolve an unknown outbox row by re-queuing or abandoning it',
+    description: 'Resolve an unknown outbox row by re-queuing or abandoning it, or abandon a dead-lettered one',
     inputSchema: z.object({
       id: z.number().int().positive(),
       resolution: z.enum(['requeue', 'abandon']),

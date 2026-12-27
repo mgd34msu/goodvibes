@@ -57,6 +57,9 @@ export function noteAnswers(records: readonly EnvironmentPoolRecord[]): void {
 
 export const hasAnswered = (environmentId: string): boolean => answerOf(environmentId) !== undefined;
 
+/** Which service a connection leads to, once it was there. */
+export const serviceAt = (environmentId: string): string | undefined => answerOf(environmentId)?.serviceId;
+
 /** Of one connection, whose computer has removed this device, or of all of them for a sign-out. */
 export function forgetAnswers(environmentId?: string): void {
   answered = environmentId === undefined ? {} : Object.fromEntries(Object.entries(readAnswered()).filter(([id]) => id !== environmentId));
@@ -88,7 +91,7 @@ export function machinesOf(records: readonly EnvironmentPoolRecord[], activeEnvI
     const isListed = isPageOfService || environmentId !== PAGE_ADDRESS || environmentId === activeEnvId
       || records.length === 1 || record.connected || hasAnswered(environmentId);
     if (!isListed) continue;
-    const machineId = record.serviceId ?? answerOf(environmentId)?.serviceId ?? environmentId;
+    const machineId = record.serviceId ?? serviceAt(environmentId) ?? environmentId;
     ways.set(machineId, [...ways.get(machineId) ?? [], record]);
   }
   return [...ways].map(([machineId, all]) => {

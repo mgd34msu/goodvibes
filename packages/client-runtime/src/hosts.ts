@@ -53,9 +53,14 @@ export const neverPaired = (host: NamedHost): HostNotPairedError =>
 export const noLongerPaired = (host: NamedHost): HostNotPairedError =>
   new HostNotPairedError(host, `${quoted(host)} no longer lets this computer in. It needs a new pairing code from there.`);
 
-/** What is said when a host has removed this computer. */
-export const removedBy = (host: Pick<SavedHost, 'label'>): string =>
-  `${quoted(host)} has removed this computer. What was kept here of its chats is deleted. To go there again, it needs a new pairing code from there.`;
+/**
+ * What is said when a host has removed this computer.
+ * @param hasOtherWay this computer can still go to it over another connection, and keeps what was typed for its chats
+ */
+export const removedBy = (host: Pick<SavedHost, 'label'>, hasOtherWay = false): string =>
+  `${quoted(host)} has removed this computer. ${hasOtherWay
+    ? 'There is another way to it, so what you typed there is kept.'
+    : 'What was kept here of its chats is deleted. To go there again, it needs a new pairing code from there.'}`;
 
 /** The key without its address, as long as the host is still at that one. */
 export function keyForAddress(host: NamedHost, { address, ...key }: HostKey & { readonly address?: string | undefined }): HostKey {

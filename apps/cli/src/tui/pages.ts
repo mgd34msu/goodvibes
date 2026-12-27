@@ -239,6 +239,7 @@ export function escapeOnPage<Page, Visit>(screen: Pages<Page, Visit>): boolean {
   } else if (screen.search) {
     screen.search = '';
     screen.selectedIndex = 0;
+    screen.underSelection = MOVED;
   } else {
     return false;
   }

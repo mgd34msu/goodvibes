@@ -76,8 +76,18 @@ interface UsageWindow {
   readonly usedPct?: number | undefined;
 }
 
+interface PageOnPath {
+  readonly page: AccountPage;
+  selectedIndex: number;
+  /** The row that led on to the next page. */
+  leftFrom?: string | undefined;
+  /** A key was pressed or a row clicked there. */
+  isUsed?: boolean | undefined;
+}
+
 export interface ProgramAccountsScreen extends Pages<AccountPage, AccountsVisit> {
   readonly kind: 'program-accounts';
+  readonly path: PageOnPath[];
   answer?: { readonly list: ProgramAccountList; readonly live: readonly ProgramAccountSettings[] | undefined } | undefined;
   readonly statuses: Map<string, ProgramAccountStatus>;
   readonly limits: Map<string, readonly UsageWindow[]>;
@@ -162,8 +172,20 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
   }
 
   override open(page: AccountPage, selectedIndex = 0): void {
+    const { screen } = this;
+    const { rows } = shownView(this.tui, screen);
+    const from = screen.path.at(-1);
+    if (from) from.leftFrom = rows[screen.selectedIndex]?.id;
     super.open(page, selectedIndex);
     this.readPage(page);
+  }
+
+  /** The row that was chosen there is chosen again, wherever it stands by now. */
+  override back(pages = 1): void {
+    const { screen } = this;
+    const to = screen.path.at(-1 - pages);
+    if (to) to.selectedIndex = placeOf(viewOf(this.tui, screen, to.page), to.leftFrom) ?? to.selectedIndex;
+    super.back(pages);
   }
 
   /** Reads a list for the page; when it can't be read, the notice says why. */
@@ -195,7 +217,10 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     this.load(this.read().then(() => {
       if (this.isOver()) return;
       const at = this.accounts.findIndex(({ driverId, acpAgentId }) => driverId === screen.wanted || (acpAgentId ?? driverId) === screen.wanted);
-      if (at > 0 && screen.path.length === 1 && screen.selectedIndex === 0) screen.selectedIndex = at;
+      if (at > 0 && screen.path.length === 1 && screen.selectedIndex === 0) {
+        screen.selectedIndex = at;
+        screen.underSelection = undefined;
+      }
       screen.wanted = undefined;
       this.readStatuses();
       this.renderNow();
@@ -269,6 +294,9 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
       const account = { driverId: 'acp', acpAgentId: await add() } as const;
       await this.read();
       if (this.isOver()) return;
+      // The way back leads to the new one.
+      const [list] = this.screen.path;
+      if (list) list.leftFrom = keyOf(account);
       this.back(this.screen.path.length - 1);
       this.open({ at: 'account', account });
       this.say(doneNotice('Added. Sign in next, or change its settings first.'));
@@ -736,9 +764,24 @@ function agentsView(screen: ProgramAccountsScreen, accounts: readonly ProgramAcc
 
 const GONE: View = { title: 'Removed', lines: [{ text: 'This program was removed.' }], rows: [] };
 
+/** Where a row stands on a page; missing when it is no longer there. */
+function placeOf({ rows }: View, id: string | undefined): number | undefined {
+  const at = rows.findIndex((row) => row.id === id);
+  return at < 0 ? undefined : at;
+}
+
+/** The page that is shown. Rows come and go by themselves, so the selection stays on its row and not at its place. */
 function shownView(tui: TuiSessionState, screen: ProgramAccountsScreen): View {
+  const { page, isUsed }: Omit<PageOnPath, 'selectedIndex'> = screen.path.at(-1) ?? { page: { at: 'list' } };
+  const view = viewOf(tui, screen, page);
+  // These begin with rows that come late, such as the sign-in. Whoever has done nothing there yet begins with them.
+  const beginsAtTop = !isUsed && (page.at === 'account' || page.at === 'models');
+  if (!beginsAtTop) screen.selectedIndex = placeOf(view, screen.underSelection?.id) ?? screen.selectedIndex;
+  return view;
+}
+
+function viewOf(tui: TuiSessionState, screen: ProgramAccountsScreen, page: AccountPage): View {
   const accounts = accountsNow(tui, screen);
-  const page: AccountPage = screen.path.at(-1)?.page ?? { at: 'list' };
   if (!('account' in page)) return page.at === 'agents' ? agentsView(screen, accounts) : listView(screen, accounts);
   const account = accounts.find((known) => sameProgram(known, page.account));
   if (!account) return GONE;
@@ -820,12 +863,19 @@ export function handleProgramAccountsKey(
   nav: ModalNav,
 ): void {
   const visit = new AccountsVisit(tui, actions, screen);
-  if (ev.char === ' ' && !screen.editor && screen.path.at(-1)?.page.at === 'list') {
-    const account = visit.accounts[screen.selectedIndex];
-    if (account) visit.turn(account, !account.isOn);
+  const shown = screen.path.at(-1);
+  if (ev.char === ' ' && !screen.editor && shown?.page.at === 'list') {
+    const row = shownView(tui, screen).rows[screen.selectedIndex];
+    const account = visit.accounts.find((known) => keyOf(known) === row?.id);
+    if (!account) return;
+    // The one that was chosen is gone, and this one took its place.
+    if (tui.rowsOnScreen.hasJustChanged()) visit.say('Press Space again: this just came up');
+    else visit.turn(account, !account.isOn);
     return;
   }
-  if (pressOnPage(screen, () => shownView(tui, screen), visit, ev, nav)) actions.renderNow();
+  if (!pressOnPage(screen, () => shownView(tui, screen), visit, ev, nav)) return;
+  if (shown) shown.isUsed = true;
+  actions.renderNow();
 }
 
 export function pasteIntoProgramAccounts(tui: TuiSessionState, actions: Actions, screen: ProgramAccountsScreen, text: string): void {
@@ -836,5 +886,6 @@ export function clickProgramAccount(tui: TuiSessionState, actions: Actions, scre
   const at = rowOfHit(hitId);
   if (screen.editor || at === undefined) return;
   screen.selectedIndex = at;
+  screen.underSelection = undefined;
   handleProgramAccountsKey(tui, actions, screen, { kind: 'key', name: 'return' }, 'choose');
 }

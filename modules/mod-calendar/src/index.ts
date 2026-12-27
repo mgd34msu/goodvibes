@@ -1972,7 +1972,7 @@ export class CalendarStore {
       throw new Error(`Calendar account "${acc.id}" is not a CalDAV account (provider="${acc.provider}")`);
     }
     if (!acc.caldavUrl?.trim()) throw new Error(noAddressStored(acc));
-    const safeBaseUrl = assertSafeServiceBaseUrl(acc.caldavUrl, 'CalDAV URL', { preserveTrailingSlash: true });
+    const safeBaseUrl = assertSafeServiceBaseUrl(acc.caldavUrl, 'the address of the CalDAV server', { preserveTrailingSlash: true });
     const { credentials: creds, unresolvedFields } = await this.accounts.readCredentialsStrictAsync(acc.id);
     if (unresolvedFields.length > 0) throw new Error(partsNotRead(`the calendar "${acc.label}"`, unresolvedFields));
     const pinnedGlobal = creds ? null : await this.resolvePinnedGlobalCaldavCredsAsync(new URL(safeBaseUrl).origin);
@@ -2498,9 +2498,9 @@ export class CalendarStore {
     if (input.accountId) {
       acc = this.accountAt(input.accountId, 'caldav');
       if (!acc.caldavUrl?.trim()) throw new Error(noAddressStored(acc));
-      const pinnedUrl = assertSafeServiceBaseUrl(acc.caldavUrl, 'CalDAV URL', { preserveTrailingSlash: true });
+      const pinnedUrl = assertSafeServiceBaseUrl(acc.caldavUrl, 'the address of the CalDAV server', { preserveTrailingSlash: true });
       const rawUrl = input.url ?? pinnedUrl;
-      safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
+      safeUrl = await validateCaldavUrl(rawUrl, 'the address of the CalDAV server');
       this.assertSignInIsFor(pinnedUrl, safeUrl, source);
       const { credentials: creds, unresolvedFields } = await this.accounts.readCredentialsStrictAsync(acc.id);
       if (
@@ -2536,7 +2536,7 @@ export class CalendarStore {
         if (!rawUrl) {
           throw new Error(NO_CALDAV_SERVER);
         }
-        safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
+        safeUrl = await validateCaldavUrl(rawUrl, 'the address of the CalDAV server');
         user = explicitUser;
         pass = explicitPass;
       } else if (vaultPassword.present) {
@@ -2552,7 +2552,7 @@ export class CalendarStore {
           );
         }
         const rawUrl = input.url ?? vaultUrl.value;
-        safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
+        safeUrl = await validateCaldavUrl(rawUrl, 'the address of the CalDAV server');
         this.assertSignInIsFor(assertSafeServiceBaseUrl(vaultUrl.value, 'CALDAV_URL', { preserveTrailingSlash: true }), safeUrl, source);
         if (explicitPass === undefined) await this.assertPasswordIsFor(vaultPassword.value, vaultUrl.value);
         const vaultUser = explicitUser !== undefined ? { present: false, value: undefined } : await this.lookupVaultDetailedAsync('CALDAV_USERNAME', false);
@@ -2580,7 +2580,7 @@ export class CalendarStore {
           );
         }
         const rawUrl = input.url ?? envUrl.value;
-        safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
+        safeUrl = await validateCaldavUrl(rawUrl, 'the address of the CalDAV server');
         this.assertSignInIsFor(assertSafeServiceBaseUrl(envUrl.value, 'CALDAV_URL', { preserveTrailingSlash: true }), safeUrl, source);
         const envUser = explicitUser !== undefined ? { present: false, value: undefined } : await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false);
         if (envUser.present && !envUser.value) {
@@ -2607,7 +2607,7 @@ export class CalendarStore {
           }
           if (!resolvedCombinedUrl) throw new Error(notEntered('CALDAV_URL'));
           const rawUrl = input.url ?? resolvedCombinedUrl;
-          safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
+          safeUrl = await validateCaldavUrl(rawUrl, 'the address of the CalDAV server');
           this.assertSignInIsFor(assertSafeServiceBaseUrl(resolvedCombinedUrl, 'CALDAV_URL', { preserveTrailingSlash: true }), safeUrl, source);
           let resolvedUser: string | undefined;
           if (explicitUser === undefined) {
@@ -2634,7 +2634,7 @@ export class CalendarStore {
           if (!rawUrl) {
             throw new Error(NO_CALDAV_SERVER);
           }
-          safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
+          safeUrl = await validateCaldavUrl(rawUrl, 'the address of the CalDAV server');
           if (!configuredGlobalUrl) {
             throw new Error(notEntered('CALDAV_URL'));
           }

@@ -1549,7 +1549,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
 
     // Cloud metadata host MUST still be blocked even with custom fetchImpl
     const metaClient = new McpHttpClient({ id: 'meta', url: 'http://169.254.169.254/mcp', cwd: tmpdir() }, domainHttpFetch);
-    await expect(metaClient.start()).rejects.toThrow(/metadata/i);
+    await expect(metaClient.start()).rejects.toThrow(/never connects/);
 
     // Finding #4 + #9: McpHttpSseClient with domain hostname + 401 OAuth token refresh on start()
     let sseGetCount = 0;

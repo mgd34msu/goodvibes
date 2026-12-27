@@ -5,8 +5,8 @@ import { assertSafeBrowserUrl, BrowserController, createBrowserModule } from './
 
 describe('mod-browser', () => {
   test('blocks unsafe schemes & cloud metadata SSRF, extracts text, and taints session exposure', async () => {
-    expect(() => assertSafeBrowserUrl('file:///etc/passwd')).toThrow(/unsafe/i);
-    expect(() => assertSafeBrowserUrl('http://169.254.169.254/latest/meta-data')).toThrow(/restricted/i);
+    expect(() => assertSafeBrowserUrl('file:///etc/passwd')).toThrow(/instead of file:/);
+    expect(() => assertSafeBrowserUrl('http://169.254.169.254/latest/meta-data')).toThrow(/never connects/);
 
     const exposure = new ExposureTracker();
     const ctrl = new BrowserController(

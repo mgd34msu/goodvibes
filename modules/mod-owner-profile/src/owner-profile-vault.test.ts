@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import type { ModuleContext } from '@goodvibes/contracts';
+import type { ModuleContext, ModuleToolRegistration } from '@goodvibes/contracts';
 import { OwnerProfileStore, createOwnerProfileModule } from './index.ts';
 
 describe('mod-owner-profile', () => {
@@ -47,7 +47,7 @@ describe('mod-owner-profile', () => {
     // Undo soft-deletes the most recent note
     const undone = store.undoNote();
     expect(undone.undoneId).toBe(addrNote.id);
-    expect(store.listNotes().map((n) => n.id)).toEqual([openNote.id]);
+    expect(store.pageOfNotes().notes.map((n) => n.id)).toEqual([openNote.id]);
     db.close();
   });
 
@@ -194,12 +194,13 @@ describe('mod-owner-profile', () => {
     const db = new Database(':memory:');
     try {
       const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
+      const tools: ModuleToolRegistration[] = [];
       const mod = createOwnerProfileModule(db, undefined, {
         isNonOwnerSession: (sid) => sid === 'non-owner',
       });
       await mod.setup({
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
-        registerTool: () => {},
+        registerTool: (tool) => { tools.push(tool); },
         publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
       });
 
@@ -216,11 +217,20 @@ describe('mod-owner-profile', () => {
         disclosure: 'open',
         sessionId: 'owner-sess',
       })) as { id: string };
-      await rpcs.get('owner.notes.add')!({
+      const closed = (await rpcs.get('owner.notes.add')!({
         section: 'addresses',
         text: '42 Secret Lane, Austin TX',
         sessionId: 'owner-sess',
-      });
+      })) as { id: string };
+
+      // The agent reads the open notes with its tool, never a closed one, and nothing at all in a non-owner session
+      const read = async (sessionId: string, input: unknown): Promise<string> =>
+        JSON.stringify(await tools.find(({ name }) => name === 'owner_notes_list')!.execute(input, { sessionId, cwd: '/', workspaceRoot: '/' }));
+      expect(await read('owner-sess', {})).toContain('Prefers morning flights');
+      expect(await read('owner-sess', {})).not.toContain('Secret Lane');
+      expect(await read('owner-sess', { id: closed.id })).not.toContain('Secret Lane');
+      expect(await read('non-owner', {})).toMatch(/led by messages from a channel/);
+      expect(await read('non-owner', { id: note.id })).not.toContain('Prefers morning flights');
 
       // Non-owner session CANNOT mutate owner.update, owner.notes.add, or owner.undo
       await expect(
@@ -264,7 +274,7 @@ describe('mod-owner-profile', () => {
     }
   });
 
-  test('exportMaskValues() returns all closed notes beyond listNotes LIMIT 200', () => {
+  test('however many notes there are, the oldest one counts: an open one for the agent, a closed one for what is left out of an export', () => {
     const db = new Database(':memory:');
     try {
       const store = new OwnerProfileStore(db);
@@ -274,18 +284,16 @@ describe('mod-owner-profile', () => {
         disclosure: 'closed',
       });
       expect(earlyClosed.disclosure).toBe('closed');
-      for (let i = 0; i < 210; i += 1) {
-        store.addNote({
-          section: 'preferences',
-          text: `Open preference note number ${i}`,
-          disclosure: 'open',
-        });
-      }
-      // Sanity check: listNotes() is capped at 200 so earlyClosed is excluded from listNotes()
-      expect(store.listNotes().length).toBe(200);
-      expect(store.listNotes().some((n) => n.id === earlyClosed.id)).toBe(false);
+      store.addNote({ section: 'preferences', text: 'Prefers tea', disclosure: 'open' });
+      for (let i = 0; i < 210; i += 1) store.addNote({ section: 'work', text: `Closed note number ${i}`, disclosure: 'closed' });
 
-      // exportMaskValues() and anonymizeForExport() MUST still include & mask earlyClosed
+      const block = store.buildOwnerContextBlock({ noteBytes: store.bytesToldTo() });
+      expect(block).toContain('[preferences] Prefers tea');
+      expect(block).not.toMatch(/Closed note|Private Vault/);
+      const { notes, total } = store.pageOfNotes({ offset: 200 });
+      expect(total).toBe(212);
+      expect(notes.at(-1)?.id).toBe(earlyClosed.id);
+
       const masks = store.exportMaskValues();
       expect(masks).toContain('999 Private Vault Street, Austin, TX 78701');
       const exported = store.anonymizeForExport('Ship to 999 Private Vault Street, Austin, TX 78701 please.');

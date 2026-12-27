@@ -106,6 +106,10 @@ export function connectionNameOf(address: string): string {
   return (host ?? '').slice(0, MAX_CONNECTION_NAME_CHARS);
 }
 
+/** In the settings opened from a chat: the connection that has its model was removed, or is only on another computer. */
+export const modelFromNowhere = (provider: string): string =>
+  `The model of this chat belongs to "${provider}", which is not set up here. Add it as a connection, or choose another model in the chat.`;
+
 /** What is known about the key of a connection, in a few words. */
 export function connectionKeyLine({ hold, ...key }: Pick<Connection, 'key' | 'keyName' | 'hold'>): string {
   return hold ? `${keyLine(key)}, ${keyHoldLine(hold)}` : keyLine(key);

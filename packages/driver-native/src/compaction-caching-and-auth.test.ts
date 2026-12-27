@@ -7351,7 +7351,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       expect(caughtErr).toBeInstanceOf(Error);
       const msg = (caughtErr as Error).message;
       expect(msg).toContain(missing);
-      expect(msg).not.toMatch(/DNS resolution failed|ENOTFOUND/i);
+      expect(msg).not.toMatch(/could not be looked up|ENOTFOUND/i);
       await sess.stop();
     }
     expect(offlineDnsCalls).toBe(0);
@@ -7383,7 +7383,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     for (const model of ['openai/gpt-4.1', 'anthropic-vertex/claude-sonnet-4']) {
       const sess = await ssrfDriver.startSession({ sessionId: `s-r16-ssrf-${model}`, cwd: '/tmp', model });
       await expect(sess.sendTurn('ssrf check', noopCb, new AbortController().signal))
-        .rejects.toThrow(/blocked|metadata|link-local|private|SSRF|unsafe|forbidden|disallowed/i);
+        .rejects.toThrow(/never connects/);
       await sess.stop();
     }
     expect(ssrfDnsCalls).toBe(0);

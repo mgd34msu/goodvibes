@@ -7,6 +7,7 @@ import {
   CLOUDFLARE_TUNNEL_TOKEN_KEY,
   DEFAULT_CLOUDFLARE_CONFIG,
   DNS_RECORD_COMMENT,
+  TUNNEL_TARGET,
 } from './constants.ts';
 import { discoverAccounts, resolveZone } from './discovery.ts';
 import {
@@ -234,7 +235,7 @@ export async function provisionOperation(
     try {
       validatedInputServiceUrl = await assertSafeServiceBaseUrlResolved(
         rawInputServiceUrl,
-        'tunnelServiceUrl',
+        TUNNEL_TARGET,
         ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : undefined,
       );
     } catch (err) {
@@ -252,7 +253,7 @@ export async function provisionOperation(
     try {
       validatedFallbackServiceUrl = await assertSafeServiceBaseUrlResolved(
         rawConfigServiceUrl,
-        'daemonBaseUrl',
+        TUNNEL_TARGET,
         ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : undefined,
       );
     } catch (err) {

@@ -332,7 +332,7 @@ export async function listBedrockModels(options: {
   const safeRegion = assertValidCloudRegion(options.region);
   const dest = await resolveSafeServiceDestination(
     options.controlPlaneBaseUrl ?? `https://bedrock.${safeRegion}.amazonaws.com`,
-    'Bedrock control plane URL',
+    'the address of Amazon Bedrock',
     { dnsLookupFn: options.dnsLookupFn, signal: options.signal },
   );
   const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
@@ -799,7 +799,7 @@ export async function listVertexAnthropicModels(options: {
   const fetchFn = options.fetchImpl ?? fetch;
   const dest = await resolveSafeServiceDestination(
     resolveVertexBaseUrl(options.region, options.baseUrlOverride),
-    'Vertex AI base URL',
+    'the address of Vertex AI',
     { dnsLookupFn: options.dnsLookupFn, signal: options.signal },
   );
   // Google has this list only here, and answers the models themselves at /v1.

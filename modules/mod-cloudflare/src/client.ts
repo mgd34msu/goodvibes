@@ -4,7 +4,6 @@ import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
   assertSafeServiceBaseUrlResolved,
-  isCloudMetadataHost,
   mayHaveArrived,
   readBoundedTextStrict,
   whyServiceFailed,
@@ -15,6 +14,7 @@ import {
   CLOUDFLARE_API_BASE_URL,
   CLOUDFLARE_API_HOST,
   MAX_CLOUDFLARE_RESPONSE_BYTES,
+  TUNNEL_TARGET,
 } from './constants.ts';
 import { type CloudflareDnsRecordInput, dnsRecordBody, dnsRecordOf, isProxiable, type RawDnsRecord } from './dns-content.ts';
 import {
@@ -263,7 +263,7 @@ export function withTunnelIngressRule(
  * - Validates `http:` / `https:` via `@goodvibes/sandbox`'s `assertSafeServiceBaseUrl`
  *   (blocks cloud metadata IMDS, embedded credentials, query/fragment)
  * - Validates `tcp:` / `ssh:` / `rdp:` / `ws:` / `wss:` URLs, blocking embedded credentials
- *   and cloud metadata hosts via `@goodvibes/sandbox`'s `isCloudMetadataHost`
+ *   and, the same way, cloud metadata hosts
  * - Rejects all other schemes (e.g. `file:`, `unix:`, `ftp:`, etc.)
  */
 export function validateTunnelIngressService(rawService: string): string {
@@ -299,7 +299,7 @@ export function validateTunnelIngressService(rawService: string): string {
 
   if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
     try {
-      return assertSafeServiceBaseUrl(service, 'ingress.service');
+      return assertSafeServiceBaseUrl(service, TUNNEL_TARGET);
     } catch (err) {
       throw new CloudflareControlPlaneError(
         redactLocalText(err instanceof Error ? err.message : String(err)),
@@ -319,14 +319,14 @@ export function validateTunnelIngressService(rawService: string): string {
     }
     if (parsed.username || parsed.password) {
       throw new CloudflareControlPlaneError(
-        'Embedded credentials are not allowed in ingress.service',
+        'The address the tunnel leads to has a user name or password in it. Leave them out.',
         'CLOUDFLARE_INVALID_INGRESS',
         400,
       );
     }
     if (parsed.search !== '' || parsed.hash !== '') {
       throw new CloudflareControlPlaneError(
-        'Query parameters and fragments are not allowed in ingress.service',
+        'The address the tunnel leads to has a ? or # in it. Leave it out with everything behind it.',
         'CLOUDFLARE_INVALID_INGRESS',
         400,
       );
@@ -345,15 +345,8 @@ export function validateTunnelIngressService(rawService: string): string {
         400,
       );
     }
-    if (isCloudMetadataHost(parsed.hostname)) {
-      throw new CloudflareControlPlaneError(
-        `Blocked cloud metadata host in ingress.service: ${redactLocalText(parsed.hostname)}`,
-        'CLOUDFLARE_INVALID_INGRESS',
-        400,
-      );
-    }
     try {
-      assertSafeServiceBaseUrl(`http://${parsed.host}`, 'ingress.service');
+      assertSafeServiceBaseUrl(`http://${parsed.host}`, TUNNEL_TARGET);
     } catch (err) {
       throw new CloudflareControlPlaneError(
         redactLocalText(err instanceof Error ? err.message : String(err)),
@@ -404,10 +397,10 @@ export async function validateTunnelIngressServiceResolved(
   const lookupOpts = options?.dnsLookupFn ? { dnsLookupFn: options.dnsLookupFn } : undefined;
   try {
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return await assertSafeServiceBaseUrlResolved(normalized, 'ingress.service', lookupOpts);
+      return await assertSafeServiceBaseUrlResolved(normalized, TUNNEL_TARGET, lookupOpts);
     }
     if (ALLOWED_NON_HTTP_INGRESS_PROTOCOLS.has(parsed.protocol)) {
-      await assertSafeServiceBaseUrlResolved(`http://${parsed.host}`, 'ingress.service', lookupOpts);
+      await assertSafeServiceBaseUrlResolved(`http://${parsed.host}`, TUNNEL_TARGET, lookupOpts);
       return normalized;
     }
     return normalized;
@@ -425,7 +418,7 @@ export async function validateTunnelIngressServiceResolved(
  */
 export function validatePinnedCloudflareApiBaseUrl(raw?: string): string {
   const candidate = cleanString(raw) || CLOUDFLARE_API_BASE_URL;
-  const normalized = assertSafeServiceBaseUrl(candidate, 'Cloudflare API base');
+  const normalized = assertSafeServiceBaseUrl(candidate, 'the address of Cloudflare');
   const parsed = assertSafePublicHttpsUrl(normalized);
   if (parsed.hostname.toLowerCase() !== CLOUDFLARE_API_HOST) {
     throw new CloudflareControlPlaneError(

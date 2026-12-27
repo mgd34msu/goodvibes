@@ -15,14 +15,16 @@ export interface ItemToKeep {
 }
 
 export interface ItemWithBody extends KeptItem {
-  /** What can be large. It is only read when it is asked for. */
-  readonly body: Uint8Array;
+  /** What can be large, one part behind the other. It is only read when it is asked for. */
+  readonly body: readonly Uint8Array[];
 }
 
 export interface ChatMemory {
   /** What is kept, in the order in which it came. A later value of a name stays in its place. */
   list(sessionId: string, kind: KindOfMemory): readonly KeptItem[];
-  body(sessionId: string, kind: KindOfMemory, name: string): Uint8Array | undefined;
+  /** What came last of all whose names begin like this. */
+  last(sessionId: string, kind: KindOfMemory, beginning: string): KeptItem | undefined;
+  body(sessionId: string, kind: KindOfMemory, name: string): Promise<Uint8Array | undefined>;
   /** All of it or, when it throws, none. */
   keep(sessionId: string, kind: KindOfMemory, items: readonly ItemToKeep[]): void;
   /** The name has to be a new one. */
@@ -32,7 +34,7 @@ export interface ChatMemory {
 
 interface HeldHere {
   readonly value: string;
-  readonly body?: Uint8Array | undefined;
+  readonly body?: readonly Uint8Array[] | undefined;
 }
 
 /** For as long as the program runs, where there is no service that has a database for it. */
@@ -47,8 +49,13 @@ export class ChatMemoryHere implements ChatMemory {
     return [...this.kept.get(ChatMemoryHere.keyOf(sessionId, kind)) ?? []].map(([name, { value }]) => ({ name, value }));
   }
 
-  body(sessionId: string, kind: KindOfMemory, name: string): Uint8Array | undefined {
-    return this.kept.get(ChatMemoryHere.keyOf(sessionId, kind))?.get(name)?.body;
+  last(sessionId: string, kind: KindOfMemory, beginning: string): KeptItem | undefined {
+    return this.list(sessionId, kind).findLast(({ name }) => name.startsWith(beginning));
+  }
+
+  async body(sessionId: string, kind: KindOfMemory, name: string): Promise<Uint8Array | undefined> {
+    const body = this.kept.get(ChatMemoryHere.keyOf(sessionId, kind))?.get(name)?.body;
+    return body && Buffer.concat(body);
   }
 
   keep(sessionId: string, kind: KindOfMemory, items: readonly ItemToKeep[]): void {

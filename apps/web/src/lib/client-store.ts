@@ -5,6 +5,7 @@ import {
   type ConnectionState,
   type GoodVibesClient,
   type MessageHere,
+  type NotConnectedError,
 } from '@goodvibes/client-runtime';
 import type {
   ApprovalRecord,
@@ -205,7 +206,7 @@ export function useConnectionState(store: ClientStore): ConnectionState {
   return useClientStore(store, (s) => s.connection);
 }
 
-export function useLastError(store: ClientStore): string | undefined {
+export function useLastError(store: ClientStore): NotConnectedError | undefined {
   return useClientStore(store, (s) => s.lastError);
 }
 

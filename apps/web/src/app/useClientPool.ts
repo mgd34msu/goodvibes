@@ -11,6 +11,7 @@ import {
 import {
   GoodVibesClient,
   MultiEnvironmentConnectionPool,
+  SignInRefusedError,
   createInitialClientState,
   isWithCookie,
   whenLoaded,
@@ -720,7 +721,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
    * refuses isn't away.
    */
   const isSessionRefused = (connection === 'disconnected' || connection === 'reconnecting')
-    && /\b401\b|unauthorized|authentication failed/i.test(lastError ?? '');
+    && lastError instanceof SignInRefusedError;
   const isRemovedHere = poolEnvironments.find(({ environmentId }) => environmentId === activeEnvId)?.isRemoved === true;
   useEffect(() => {
     noteServiceAway(!signedOut && !isSessionRefused && !isRemovedHere && wasConnectedRef.current && connection !== 'connected');
@@ -807,7 +808,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       || signedOut
       || activeEnvId.startsWith(HOST_ENV)
       || client?.getActiveRoute()?.kind !== 'relay'
-      || !/\b401\b/.test(client.getState().lastError ?? '')
+      || !(client.getState().lastError instanceof SignInRefusedError)
     ) {
       return;
     }

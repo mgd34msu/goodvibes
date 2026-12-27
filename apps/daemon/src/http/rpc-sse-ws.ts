@@ -639,15 +639,16 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     const needsAsyncCfAuth = !syncAuthRes && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
     const finishSseRequest = (authRes: ReturnType<typeof auth.resolveRequestAuth>): Response => {
       if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
+      const refused = (code: string, message: string): Response => withCors(Response.json({ ok: false, code, message }, { status: 403 }));
       if (!isAllowedForRequest(authRes.viaCookie, true)) {
-        return withCors(new Response('Forbidden Origin', { status: 403 }));
+        return refused('FORBIDDEN_ORIGIN', "GoodVibes doesn't answer a page at this address. Open it at one of its own addresses.");
       }
       const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
       if (badRelayCode) return withCors(badRelayCode);
       const ssePresentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
       const principal = authRes.principal;
       const denied = auth.authorizeDaemonRpc(principal, 'shell.snapshot', 'read');
-      if (denied) return withCors(new Response(denied, { status: 403 }));
+      if (denied) return refused('FORBIDDEN', denied);
 
       const compactWireParam = url.searchParams.get('compact')?.trim().toLowerCase();
       const compactWire = compactWireParam === '1' || compactWireParam === 'true';

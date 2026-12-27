@@ -9,7 +9,7 @@ import {
   type RelayTunnelConnection,
   type RelayTunnelDialer,
 } from './relay-client.ts';
-import { whyNotOverRelay } from './host-address.ts';
+import { NotConnectedError, NotReachedError, RELAY_BROKE } from './not-reached.ts';
 import { PairingRefusedError, refusedCode, refusedRelayText } from './pairing-refused.ts';
 import { RELAY_CODE_HEADER } from '@goodvibes/relay-protocol';
 
@@ -119,9 +119,9 @@ export async function redeemPairingCodeOverRelay(
   }, timeoutMs);
 
   const overRelay = <T>(work: Promise<T>): Promise<T> => work.catch((err: unknown) => {
-    if (opts.signal?.aborted) throw err;
-    const why = whyNotOverRelay(err instanceof Error ? err.message : String(err));
-    throw new Error(`The other computer can't be reached over the relay: ${why}.`, { cause: err });
+    const isNotReached = err instanceof NotReachedError;
+    if (opts.signal?.aborted || (err instanceof NotConnectedError && !isNotReached)) throw err;
+    throw new Error(`The other computer can't be reached over the relay: ${(isNotReached && err.why) || RELAY_BROKE}.`, { cause: err });
   });
   let succeeded = false;
   try {
@@ -183,7 +183,7 @@ export async function redeemPairingCodeOverRelay(
     const bodyRecord = isJsonRecord(parsedJson) ? parsedJson : null;
     const said = readTrimmedString(bodyRecord?.['message']) ?? readTrimmedString(bodyRecord?.['error']);
     // It has too much to do or is just ending, so the code wasn't looked at.
-    if (resp.status >= 500) throw new Error(`The other computer answers with HTTP ${resp.status}. Try again in a moment.`);
+    if (resp.status >= 500) throw new Error("GoodVibes on the other computer can't answer right now. Try again in a moment.");
     if (resp.status === 401 && bodyRecord?.['code'] !== 'PAIRING_FAILED') throw refusedRelayText(resp.status);
     if (resp.status < 200 || resp.status >= 300 || bodyRecord?.['ok'] === false) throw refusedCode(resp.status, said);
     if (!bodyRecord) throw notUnderstood();

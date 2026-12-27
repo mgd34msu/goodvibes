@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { act, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { NotReachedError } from '@goodvibes/client-runtime';
 import { subscribeDesktopMenuEvents } from '../lib/desktop-bridge.ts';
 import { showHosts, THIS_COMPUTER } from '../lib/desktop-hosts.ts';
 import { ArtifactsPanel } from './ArtifactsPanel.tsx';
@@ -446,7 +447,7 @@ describe('Desktop Boot Recovery panel in ConnectionGate', () => {
   test('does not render Desktop Boot Recovery panel in non-Tauri browser environments', () => {
     installDom();
     const html = renderToStaticMarkup(
-      <ConnectionGate connection="disconnected" lastError="ECONNREFUSED" onReconnect={() => {}} />,
+      <ConnectionGate connection="disconnected" lastError={new NotReachedError()} onReconnect={() => {}} />,
     );
     expect(html).not.toContain('Service on This Computer');
     expect(html).not.toContain('Restart the Service');
@@ -512,7 +513,7 @@ describe('Desktop Boot Recovery panel in ConnectionGate', () => {
         root.render(
           <ConnectionGate
             connection="disconnected"
-            lastError="Connection refused"
+            lastError={new NotReachedError()}
             onReconnect={(wsUrl, token) => reconnects.push({ wsUrl, token })}
           />,
         );

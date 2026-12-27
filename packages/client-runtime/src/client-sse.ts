@@ -5,7 +5,16 @@ import {
   hasBrowserWindow,
   resolveFetchImpl,
 } from './mobile-adapter.ts';
-import { fromService, isNotReached, NotReachedError, StillStartingError } from './not-reached.ts';
+import {
+  asNotConnected,
+  fromService,
+  isNotReached,
+  NotConnectedError,
+  NotReachedError,
+  SignInRefusedError,
+  SOMETHING_ELSE,
+  StillStartingError,
+} from './not-reached.ts';
 import { deriveHttpBaseUrl, getRouteKey, type ClientRoute } from './routes.ts';
 import { shareHeaders } from './share-sign-in.ts';
 import {
@@ -24,19 +33,24 @@ function buildSseUrl(ctx: ClientTransportContext): string {
   return `${base}${buildRelativeSsePath(ctx.options, ctx.state.cursor)}`;
 }
 
-/** Said by GoodVibes while it stops, or by a proxy in front of it when it isn't there. */
-const AWAY_STATUS: ReadonlySet<number> = new Set([502, 503, 504]);
+/** Said by GoodVibes while it stops, or by a proxy in front of it when it isn't there or has too much to do. */
+const isAway = (status: number): boolean => status === 408 || status === 429 || (status >= 502 && status <= 504) || (status >= 520 && status <= 530);
 
 /** Why there is no stream. While GoodVibes gets ready to start, it says itself what it is doing. */
-async function whyNoStream(ctx: ClientTransportContext, connectGen: number, res: Response): Promise<Error> {
-  if (!AWAY_STATUS.has(res.status)) {
+async function whyNoStream(ctx: ClientTransportContext, connectGen: number, res: Response): Promise<NotConnectedError> {
+  const { status } = res;
+  const cause = new Error(`The event stream was answered with HTTP ${status}`);
+  if (status === 401) {
     const removal = await removalIn(res);
     if (removal) ctx.endAsRemoved(removal, connectGen);
-    return removal ?? new Error(`SSE connection failed (${res.status})`);
+    return removal ?? new SignInRefusedError(cause);
   }
-  const said: unknown = await res.json().catch(() => undefined);
-  const isStarting = typeof said === 'object' && said !== null && 'code' in said && said.code === 'STARTING';
-  return isStarting && 'message' in said && typeof said.message === 'string' ? new StillStartingError(said.message) : new NotReachedError();
+  const { ok, code, message } = Object(await res.json().catch(() => undefined)) as { readonly ok?: unknown; readonly code?: unknown; readonly message?: unknown };
+  const said = ok === false && typeof message === 'string' ? message : undefined;
+  if (said !== undefined && code === 'STARTING') return new StillStartingError(said, cause);
+  if (isAway(status)) return new NotReachedError(cause);
+  if (status >= 500) return new NotConnectedError('GoodVibes answers with an error and is tried again by itself', cause);
+  return new NotConnectedError(said ?? SOMETHING_ELSE, cause);
 }
 
 /**
@@ -187,7 +201,7 @@ export async function connectSse(
       ctx.setState({
         ...ctx.state,
         connection: 'disconnected',
-        lastError: err instanceof Error ? err.message : String(err),
+        lastError: asNotConnected(err),
       });
     }
     throw err;
@@ -237,7 +251,7 @@ export function startSseStreamLoop(
     /** The event can't be taken in. Only its end is still looked for. */
     let isTooLarge = false;
     let receivedValidFrame = false;
-    let streamErrorReason: string | undefined;
+    let streamError: NotConnectedError | undefined;
     let limitTripped = false;
     const markStreamHealthy = (): void => {
       if (receivedValidFrame) return;
@@ -263,7 +277,7 @@ export function startSseStreamLoop(
       if (wasTooLarge) {
         if (type === 'snapshot' && !isOld()) {
           limitTripped = true;
-          throw new Error('The list of sessions is too large to be read');
+          throw new NotConnectedError('The list of your chats is too large to be read here');
         }
         if (canBeSkipped) ctx.skipEvent(seq);
         return;
@@ -350,7 +364,7 @@ export function startSseStreamLoop(
         takeText(decoder.decode(chunk.value, { stream: true }));
       }
     } catch (err) {
-      streamErrorReason = err instanceof Error ? err.message : String(err);
+      streamError = asNotConnected(err);
     } finally {
       if (silenceTimer) clearInterval(silenceTimer);
       if (!abort.signal.aborted) {
@@ -365,7 +379,6 @@ export function startSseStreamLoop(
         ctx.snapshotResyncInFlight = false;
       }
       if (wasCurrent && !ctx.closed) {
-        const failureReason = streamErrorReason ?? 'SSE stream ended';
         // Preserve exponential backoff on limit errors or immediate EOF with no valid frames;
         // reset only if a clean long-lived stream stayed healthy without hitting a limit error.
         if (!limitTripped && (receivedValidFrame || Date.now() - openedAt >= 2_000)) {
@@ -377,7 +390,7 @@ export function startSseStreamLoop(
           && (transportLabel !== 'relay' || ctx.relayTunnel !== null);
         if (shouldMarkRouteFailed) {
           ctx.routeSelector.markFailed(getRouteKey(streamRoute), {
-            reason: failureReason,
+            reason: streamError?.message ?? 'SSE stream ended',
             environmentId: ctx.environmentId,
           });
         }
@@ -388,11 +401,11 @@ export function startSseStreamLoop(
           ctx.setState({
             ...ctx.state,
             connection: 'disconnected',
-            ...(streamErrorReason ? { lastError: streamErrorReason } : {}),
+            ...(streamError ? { lastError: streamError } : {}),
           });
         } else {
-          if (streamErrorReason) {
-            ctx.setState({ ...ctx.state, lastError: streamErrorReason });
+          if (streamError) {
+            ctx.setState({ ...ctx.state, lastError: streamError });
           }
           if (transportLabel === 'relay' || ctx.hasMultiRouteOrRelay()) {
             ctx.scheduleMultiRouteReconnect();
@@ -424,7 +437,7 @@ export function scheduleSseReconnect(ctx: ClientTransportContext): void {
       ctx.setState({
         ...ctx.state,
         connection: 'disconnected',
-        lastError: err instanceof Error ? err.message : String(err),
+        lastError: asNotConnected(err),
       });
       goOnAfterNoStream(ctx, err);
     });

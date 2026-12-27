@@ -76,6 +76,8 @@ sub leads_elsewhere { print STDERR "goodvibes: \"$_[0]\" leads somewhere else by
  *   and if the command makes it all the same, it is deleted (`missing`, `take_away`). `first`: if another program puts another
  *   folder in the place of that one, the new one is `fixed`.
  *
+ * It is the same with submodules, wherever they are: there can be thousands, too many for a folder of the command's own each.
+ *
  * Before Linux 5.5, no call can go on once it has come here. The helper in Perl makes it instead (`make_call`).
  *
  * All of it goes by names read once and folders known by their number, never by what a path leads to a moment later.
@@ -90,7 +92,7 @@ my %n;
 { my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }
 # In a terminal, the shell below gives the command a group of its own. It can only do that from the group the terminal has.
 setpgrp 0, 0 unless ioctl STDIN, 0x540F, my $group = "\0" x 4;
-my ($none, $tmpfs, $mode, $itself) = ('none', 'tmpfs', 'mode=0755', '');
+my ($none, $tmpfs, $mode, $itself, $is_open_inside) = ('none', 'tmpfs', 'mode=0755', '');
 socketpair(my $said, my $say, 1, 1, 0) && pipe(my $told, my $tell) or failed('pipe');
 # CHLD, and PWR: GoodVibes ends, and everything in the sandbox has its time to do that too, not only the command.
 my ($ends, $before) = (pack('Q', 1 << 16 | 1 << 29), "\0" x 8);
@@ -274,7 +276,7 @@ sub attach {
     }
     if ($result != 0) {
       $result = syscall($n{mount}, $what, $at, 0, 20480, 0);
-      close_all($path) if $result == 0 && $kind eq 'ro';
+      if ($result == 0 && $kind eq 'ro') { close_mount($path); $is_open_inside = 1 }
     }
   }
   my $error = $! + 0;
@@ -289,12 +291,16 @@ sub close_mount {
   syscall($n{close}, $open);
 }
 sub make_read_only { my ($at) = @_; return syscall($n{mount}, $none, $at, 0, 4135, 0) == 0 || syscall($n{mount}, $none, $at, 0, 4143, 0) == 0 }
-sub close_all {
-  my ($path) = @_;
-  my @all = mounts_in($path);
-  close_mount($_) for @all;
-  $! = 40;
-  @all or failed($path);
+# What came along with a folder that is read-only: each mount for which that is the nearest one in the list. The command hasn't
+# begun, so this is one look at all of them. There can be thousands, too many to go through them again for each folder.
+sub close_inside {
+  my ($shown_as) = @_;
+  my %all = map { $_ => 1 } mounts_in('');
+  for my $path (grep { index($_, "$host/") != 0 && !$shown_as->{$_} } keys %all) {
+    my $above = $path;
+    ($above) = cut($above) until $shown_as->{$above} || $above eq '/';
+    close_mount($path) if ($shown_as->{$above} // '') eq 'ro';
+  }
 }
 # What is mounted at a path and below it.
 sub mounts_in {
@@ -331,6 +337,7 @@ sub make_mounts {
   close $file;
   attach('bind', $nothing, $null) == 0 or failed($null);
   close_mount($null);
+  my %shown_as;
   while (@mounts) {
     my ($kind, $source, $path) = splice @mounts, 0, 3;
     if ($kind eq 'symlink') {
@@ -342,8 +349,9 @@ sub make_mounts {
       next;
     }
     if ($kind eq 'closed') { close_mount($path); next }
-    if ($kind eq 'devices') { make_devices(); next }
+    if ($kind eq 'devices') { make_devices(); $shown_as{'/dev'} = $kind; next }
     if ($kind eq 'link') {
+      $shown_as{$path} = $kind;
       my ($made, $to) = (syscall($n{open_tree}, -100, $source, 0x80101), open_exactly($path));
       my $is_done = $made >= 0 && $to >= 0 && syscall($n{move_mount}, $made, $itself, $to, $itself, 0x44) == 0;
       for ($made, $to) { syscall($n{close}, $_) if $_ >= 0 }
@@ -352,6 +360,7 @@ sub make_mounts {
       next;
     }
     my $may_be_gone = $kind =~ s/-try\z//;
+    $shown_as{$path} = $kind;
     if (attach($kind, $source, $path) != 0) {
       $! != 40 || $may_be_gone or failed($path);
       $kind eq 'tmpfs' || $may_be_gone || -e $source or failed($source);
@@ -359,6 +368,7 @@ sub make_mounts {
       if (attach($kind, $source, $path) != 0) {
         $may_be_gone or failed($path);
         # Gone again. If it comes back, it is shown then.
+        delete $shown_as{$path};
         my ($above, $name) = cut($path);
         my $in = open_exactly($above);
         next if $in < 0;
@@ -367,6 +377,7 @@ sub make_mounts {
       }
     }
   }
+  close_inside(\%shown_as) if $is_open_inside;
   syscall($n{mount}, $tmpfs, $host, $tmpfs, 7, $mode) == 0 or failed($host);
 }
 `;
@@ -491,7 +502,8 @@ sub answered {
 
 /** The part of the helper in Perl that watches. */
 export const PERL_WATCHER = String.raw`
-my ($calls, $space, $own_space, $view, $whole, @top, %known, %watched, %made_in, %guarded, $asker, $request, %untold, @with_trees, @with_modules, %module_at, $has_own, $has_free, %closed, @asked);
+# A folder of the command's own is in %known by its number, and in %apart_from by the real one it stands in for.
+my ($calls, $space, $own_space, $view, $whole, @top, %known, %apart_from, %watched, %made_in, %guarded, $asker, $request, %untold, @with_trees, @with_modules, %module_at, $has_own, $has_free, %closed, @asked);
 my (@later, $found, $found_in, @shown_roots);
 my $without_links = qr{${IS_WITHOUT_LINKS}};
 # Told when somebody opens a file whose writers are just being looked for.
@@ -562,6 +574,7 @@ sub know {
   my @s = stat $f->{at} or return;
   $f->{disk} = $s[0];
   $known{$s[1]} = $f;
+  $apart_from{$f->{path}} = $f unless $f->{git};
   delete $f->{copy} if $f->{copy} && !hold($f->{copy});
 }
 # A real folder is opened once, and what the command does is done in the one that was opened. A command of another session can
@@ -656,7 +669,7 @@ sub cover_again {
   my $is_first = $c->{is_free} && @shown && "$shown[0] $shown[1]" eq $c->{number};
   # In a folder of the command's own, the old one stays until the new one takes its place, which is closed from the start.
   my ($above, $name) = cut($path);
-  my ($is_apart) = grep { !$_->{git} && $_->{path} eq "$host/real$above" } values %known;
+  my $is_apart = $apart_from{"$host/real$above"};
   # With a new Git folder comes everything else in it as well.
   follow($is_apart) if $is_apart && $is_apart->{locks};
   # 30: read-only.
@@ -1104,8 +1117,9 @@ sub begin_tree {
 sub open_in {
   my ($top, $path) = @_;
   my $how = pack 'Q3', 0x280000, 0, 0x10;
-  my $in = $top =~ /(\d+)\z/ ? $1 + 0 : -1;
-  my $open = syscall($n{openat2}, $in, $path, $how, 24);
+  my ($in, $open) = $top =~ /(\d+)\z/ ? $1 + 0 : -1;
+  # Linux asks for another try when anything was renamed or mounted somewhere while it followed a "..".
+  do { $open = syscall($n{openat2}, $in, $path, $how, 24) } while $open < 0 && $! == 11;
   $open = walk_in($in, $path) if $open < 0 && ($! == 38 || $! == 1);
   return if $open < 0;
   push @opened, $open;
@@ -2109,6 +2123,7 @@ const place = (path, isFolder, isMark) => {
   makeMark(name, isFolder, folder, isMark ? undefined : [0o755, 0o644]);
   call("close", folder);
 };
+let isOpenInside = false;
 const attach = (kind, source, path) => {
   const from = kind === "tmpfs" ? 0 : openInPlace(source);
   const to = from < 0 ? -1 : openInPlace(path);
@@ -2123,7 +2138,7 @@ const attach = (kind, source, path) => {
     }
     if (!isDone) {
       isDone = does("mount", "/proc/self/fd/" + from, "/proc/self/fd/" + to, 0, 20480, 0);
-      if (isDone && kind === "ro") closeAll(path);
+      if (isDone && kind === "ro") { closeMount(path); isOpenInside = true; }
     }
   }
   for (const open of [from, to, tree]) if (open > 0) call("close", open);
@@ -2135,10 +2150,15 @@ const closeMount = (path) => {
   call("close", open);
 };
 const makeReadOnly = (at) => does("mount", "none", at, 0, 4135, 0) || does("mount", "none", at, 0, 4143, 0);
-const closeAll = (path) => {
-  const all = mountsIn(path);
-  all.forEach(closeMount);
-  if (!all.length) leadsElsewhere(path);
+// What came along with a folder that is read-only: each mount for which that is the nearest one in the list. The command hasn't
+// begun, so this is one look at all of them. There can be thousands, too many to go through them again for each folder.
+const closeInside = (shownAs) => {
+  for (const path of new Set(mountsIn(""))) {
+    if (path.startsWith(host + "/") || shownAs.has(path)) continue;
+    let above = path;
+    while (!shownAs.has(above) && above !== "/") [above] = cut(above);
+    if (shownAs.get(above) === "ro") closeMount(path);
+  }
 };
 // What is mounted at a path and below it.
 const mountsIn = (path) => readText("/proc/thread-self/mountinfo").split("\n").filter(Boolean)
@@ -2170,6 +2190,7 @@ const makeMounts = (mounts) => {
   makeFile(nothing);
   if (!attach("bind", host + "/real/dev/null", nothing)) failed(nothing);
   closeMount(nothing);
+  const shownAs = new Map();
   for (let i = 0; i + 2 < mounts.length; i += 3) {
     let [kind, source, path] = mounts.slice(i, i + 3);
     if (kind === "symlink") {
@@ -2181,8 +2202,9 @@ const makeMounts = (mounts) => {
       continue;
     }
     if (kind === "closed") { closeMount(path); continue; }
-    if (kind === "devices") { makeDevices(); continue; }
+    if (kind === "devices") { makeDevices(); shownAs.set("/dev", kind); continue; }
     if (kind === "link") {
+      shownAs.set(path, kind);
       const [made, to] = [call("open_tree", -100, source, 0x80101), openInPlace(path)];
       const isDone = made >= 0 && to >= 0 && does("move_mount", made, "", to, "", 0x44);
       for (const open of [made, to]) if (open >= 0) call("close", open);
@@ -2192,6 +2214,7 @@ const makeMounts = (mounts) => {
     }
     const mayBeGone = kind.endsWith("-try");
     if (mayBeGone) kind = kind.slice(0, -4);
+    shownAs.set(path, kind);
     if (!attach(kind, source, path)) {
       if (error === 40 && !mayBeGone) failed(path);
       const there = kind === "tmpfs" ? null : stat(source);
@@ -2200,6 +2223,7 @@ const makeMounts = (mounts) => {
       if (!attach(kind, source, path)) {
         if (!mayBeGone) failed(path);
         // Gone again. If it comes back, it is shown then.
+        shownAs.delete(path);
         const [above, name] = cut(path);
         const folder = openInPlace(above);
         if (folder < 0) continue;
@@ -2208,6 +2232,7 @@ const makeMounts = (mounts) => {
       }
     }
   }
+  if (isOpenInside) closeInside(shownAs);
   if (!does("mount", "tmpfs", host, "tmpfs", 7, "mode=0755")) failed(host);
 };
 const takeMark = (path) => does("rmdir", path) || does("unlink", path);
@@ -2234,7 +2259,8 @@ rights(1 << 18 | 1 << 19 | 1 << 21);
 call("prctl", 4, 0, 0, 0, 0);
 
 let [changes, mustLook, whole, view, top, space, ownSpace, asker, request] = [-1, false, -1];
-const [known, watched, madeIn, guarded, untold] = [new Map(), new Map(), new Map(), new Map(), new Map()];
+// A folder of the command's own is in "known" by its number, and in "apartFrom" by the real one it stands in for.
+const [known, apartFrom, watched, madeIn, guarded, untold] = [new Map(), new Map(), new Map(), new Map(), new Map(), new Map()];
 const [withTrees, withModules, moduleAt, opened] = [[], [], new Map(), []];
 const closed = new Set();
 let [hasOwn, hasFree, asked] = [false, false, []];
@@ -2308,6 +2334,7 @@ const know = (f) => {
   if (f.isGit) f.at = f.real;
   const s = stat(f.at);
   if (s) known.set(folderKey(s), f);
+  if (s && !f.isGit) apartFrom.set(f.path, f);
   if (f.copy && !hold(f.copy)) delete f.copy;
 };
 // A real folder is opened once, and what the command does is done in the one that was opened. A command of another session can
@@ -2391,7 +2418,7 @@ const coverAgain = (cover, isAgain, numbers) => {
   const shown = stat(seen);
   // In a folder of the command's own, the old one stays until the new one takes its place, which is closed from the start.
   const [above, name] = cut(cover.path);
-  const apart = [...known.values()].find((f) => !f.isGit && f.path === host + "/real" + above);
+  const apart = apartFrom.get(host + "/real" + above);
   const isApart = apart !== undefined;
   // With a new Git folder comes everything else in it as well.
   if (apart?.hasLocks) follow(apart);
@@ -2652,7 +2679,9 @@ const beginTree = (t) => {
 };
 // Opens a path to refer to it, from the top folder of the command or of the whole computer.
 const openIn = (from, path) => {
-  const open = call("openat2", typeof from === "number" ? from : Number(from.slice(14)), path, new BigUint64Array([0x280000n, 0n, 0x10n]), 24);
+  let open;
+  // Linux asks for another try when anything was renamed or mounted somewhere while it followed a "..".
+  do open = call("openat2", typeof from === "number" ? from : Number(from.slice(14)), path, new BigUint64Array([0x280000n, 0n, 0x10n]), 24); while (open < 0 && error === 11);
   if (open >= 0) opened.push(open);
   return open;
 };

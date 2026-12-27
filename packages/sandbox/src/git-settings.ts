@@ -289,6 +289,9 @@ function writeOver(folder: HeldFolder, name: string, text: Buffer, before: Buffe
   }
 }
 
+/** What the folder with a copy is called. */
+export const folderOfCopy = (dir: string, index: number): string => join(dir, `git-${index}`);
+
 export class GitSettingsCopy {
   /** The settings the copy began with, with what has been saved since. */
   private known: Settings | undefined;
@@ -307,8 +310,9 @@ export class GitSettingsCopy {
   /** The file in there that stands for the real one. */
   readonly copy: string;
 
-  constructor(dir: string, readonly index: number, readonly file: string) {
-    this.folder = join(dir, `git-${index}`);
+  /** `isOpen`: the command can write to the folder already, before there is anything in it. */
+  constructor(dir: string, readonly index: number, readonly file: string, private readonly isOpen = false) {
+    this.folder = folderOfCopy(dir, index);
     this.copy = join(this.folder, FILE_NAME);
   }
 
@@ -328,12 +332,12 @@ export class GitSettingsCopy {
     });
   }
 
-  /** Makes the copy for the next command, or leaves the one of the last command if it is still right. */
-  prepare(): boolean {
+  /** Makes the copy for the next command, or leaves the one of the last command if it is still right. `rights` can be for several. */
+  prepare(rights = new FolderRights()): boolean {
     this.isShown = false;
     try {
       this.mode = lstatSync(this.file).mode & 0o7777;
-      this.rights = new FolderRights();
+      this.rights = rights;
       this.rights.note(dirname(this.file));
       if (!this.isRight()) this.write();
     } catch {
@@ -360,10 +364,11 @@ export class GitSettingsCopy {
   }
 
   private write(): void {
-    this.remove();
+    if (!this.isOpen) this.remove();
     const real = this.readReal();
-    mkdirSync(this.folder, { mode: 0o700 });
-    writeFileSync(this.copy, real.text, { mode: 0o600 });
+    if (!this.isOpen) mkdirSync(this.folder, { mode: 0o700 });
+    // Never through a link that the command has put there meanwhile.
+    writeFileSync(this.copy, real.text, { mode: 0o600, flag: 'wx' });
     symlinkSync(`${SHOWN_AT}/${this.index}/${FILE_NAME}`, `${this.folder}.link`);
     writeFileSync(`${this.folder}.before`, real.text, { mode: 0o600 });
     writeFileSync(`${this.folder}.of`, this.file, { mode: 0o600 });
@@ -452,7 +457,7 @@ export class GitSettingsCopy {
   remove(): void {
     // The first one tells the next start that there is something to save. The second line is what `GitFiles` keeps there.
     for (const ending of [
-      '.of', '', '.before', '.link', '.next', '.never', '.hooks',
+      '.of', '', '.before', '.link', '.next', '.never', '.made', '.hooks',
       '.files', '.files.next', '.packed-refs', '.index', '.index.now', '.locks', '.again', '.HEAD', '.trees',
     ]) removeIfPossible(`${this.folder}${ending}`);
   }

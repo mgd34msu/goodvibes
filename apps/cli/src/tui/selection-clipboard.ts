@@ -334,11 +334,11 @@ interface CopyOptions {
 /** The copy that was begun last. */
 let latest: { readonly stopper: AbortController; readonly ended: Promise<unknown> } | undefined;
 
-/** What is being copied, until a program for the clipboard has all of it, by what stops it. */
+/** What is being copied, from the key press until a program for the clipboard has all of it, by what stops it. */
 const onTheWay = new Map<AbortController, Promise<unknown>>();
 
 /** Has the app wait for this copy when it is closed. */
-function followCopy(stopper: AbortController, copy: Promise<unknown>): void {
+export function followCopy(stopper: AbortController, copy: Promise<unknown>): void {
   onTheWay.set(stopper, copy.catch(() => {}).finally(() => onTheWay.delete(stopper)));
 }
 

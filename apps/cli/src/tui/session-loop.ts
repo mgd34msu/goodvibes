@@ -158,7 +158,7 @@ import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts'
 import { openProviderForm } from './provider-form.ts';
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
-import { copyEnded, copyToClipboard, formatCopyReceipt } from './selection-clipboard.ts';
+import { copyEnded, copyToClipboard, followCopy, formatCopyReceipt } from './selection-clipboard.ts';
 import { isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
@@ -3087,14 +3087,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     copying?.abort();
     const own = new AbortController();
     copying = own;
-    void (async () => {
+    followCopy(own, (async () => {
       const text = await tui.selection.getSelectedText(frame.historyLines, own.signal);
       const outcome = text ? await copyToClipboard(text, { writeTerminal: tui.writeStdout, cwd: tui.cwd }) : undefined;
       if (own.signal.aborted) return;
       copying = undefined;
       if (outcome) setTransientStatus(formatCopyReceipt(outcome, text.length));
       else if (saysSo) setTransientStatus('There is no text in what you selected');
-    })().catch((err: unknown) => setTransientStatus(whyNotDone('Could not copy', err)));
+    })().catch((err: unknown) => setTransientStatus(whyNotDone('Could not copy', err))));
   };
 
   /** Said once the chat is there, also when it was asked for once more meanwhile. */
@@ -3596,7 +3596,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.onePress.stopWaiting();
     frameScheduler.dispose();
     clearTimeout(againTimer);
-    copying?.abort();
     cancelActiveOAuthIfAny();
     tui.paletteProbeListener = null;
     if (tui.escapeFlushTimer) { clearTimeout(tui.escapeFlushTimer); tui.escapeFlushTimer = null; }

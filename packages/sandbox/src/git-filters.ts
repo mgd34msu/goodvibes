@@ -284,6 +284,7 @@ function sandboxedScript(
     extraRoBinds: outOfSight(program.shown),
     privateTmpDir: join(sessionFolder, 'tmp'),
     sessionFolder,
+    isAwaited: true,
   });
   const script = `exec ${wrapped.cmd.map(quote).join(' ')} "$@"\n`;
   return { script, release: wrapped.release, keepFor: wrapped.keepFor };

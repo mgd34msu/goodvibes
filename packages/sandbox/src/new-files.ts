@@ -27,11 +27,12 @@ import { GitSettingsCopy, SHOWN_AT } from './git-settings.ts';
 import { GitSteps, STEPS } from './git-steps.ts';
 import { openOrMakeFolder } from './held-folder.ts';
 import { HelperQuestions } from './helper-questions.ts';
+import { KeptRights, permissionsStay } from './kept-rights.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { freeNameBeside, moveToFreeName } from './move-entry.ts';
-import { isStandInContentPath, listStandInRoots } from './paths.ts';
+import { isPathAtOrInside, isStandInContentPath, listStandInRoots } from './paths.ts';
 import { isProcessRunning, processName } from './process-start.ts';
-import { FolderRights, openForOwner, OWNER, removeAllSync, removeIfPossible, whileOpen } from './rights.ts';
+import { FolderRights, openForOwner, OWNER, removeAllSync, removeIfPossible, setMode, whileOpen } from './rights.ts';
 import { MADE, removeMadeFolders, RULES } from './seatbelt-start.ts';
 import { openWorktrees, rightsOfWorktrees, WorktreeCheck } from './worktree-check.ts';
 import { type GitFolder, settingsFileOf, worktreesOf } from './worktree-git.ts';
@@ -84,6 +85,10 @@ const KEPT_NAME = 'mounts';
 const WORKTREES_NAME = 'worktrees.json';
 /** The links that were in its Git folder then. */
 const LINKS_NAME = 'git-links.json';
+/** The permissions of what the command can't change otherwise. */
+const RIGHTS_NAME = 'rights.json';
+/** Those in worktrees, where a helper decides about everything else. */
+const WORKTREE_RIGHTS_NAME = 'worktree-rights.json';
 /** Names the process that goes on with the folders when GoodVibes is killed. */
 const USER_NAME = 'used-by';
 /** Empty folders to show the copies of Git's settings in. */
@@ -283,6 +288,8 @@ export class StandInFolders {
   private readonly written = new Map<string, string>();
   /** The permissions of the real folders when the command started. */
   private readonly modes = new Map<string, number>();
+  /** For each folder that was closed to its owner then: when it was last changed before the command could do that. */
+  private readonly closedAt = new Map<string, number>();
   /** Those of the folders above these ones, which a command can reach where nothing is mounted. */
   private rights = new FolderRights();
   private gitSettings: GitSettingsCopy[] = [];
@@ -291,6 +298,7 @@ export class StandInFolders {
   private gitSteps: GitSteps | undefined;
   private worktrees: WorktreeCheck | undefined;
   private gitLinks: GitLinks | undefined;
+  private keptRights: KeptRights | undefined;
   private questions: HelperQuestions | undefined;
   /** For the submodules that were asked about: the permissions of their worktrees at that moment, by the folder with those. */
   private readonly rightsLater = new Map<string, FolderRights>();
@@ -506,6 +514,22 @@ export class StandInFolders {
     this.write(LINKS_NAME, links.toText());
   }
 
+  /** The same for permissions that nothing keeps the command from changing. */
+  watchRights(rights: KeptRights): void {
+    this.keptRights = rights;
+    this.write(RIGHTS_NAME, rights.toText());
+  }
+
+  /**
+   * Notes the permissions in these folders with worktrees, where a helper lets the command change them. `openWorktrees` gives
+   * them back when it has ended, or the next start does if GoodVibes is killed before.
+   */
+  noteWorktreeRights(folders: readonly string[], rights: FolderRights): void {
+    const places = rights.noted().filter(([path]) => folders.some((folder) => path === dirname(folder) || isPathAtOrInside(path, folder)));
+    const kept = KeptRights.of(places.map(([path]) => [path, 'open'] as const), false);
+    if (kept) this.write(WORKTREE_RIGHTS_NAME, kept.toText());
+  }
+
   /**
    * Notes what is mounted into each folder, puts something there to mount it on, and starts carrying new files over.
    * `protectedPaths` are all paths the command must not write. With `isLeftToHelper`, the helper in the sandbox carries over
@@ -555,11 +579,17 @@ export class StandInFolders {
     this.folders.forEach((folder, i) => {
       this.prepare(folder, wanted.get(this.seenAt.get(folder.path) ?? folder.target)?.points ?? new Map(), before[i]?.links ?? {});
     });
-    for (const [path, mode] of this.modes) if ((mode & OWNER) !== OWNER) chmodSync(path, mode);
+    this.closedAt.clear();
+    for (const [path, mode] of this.modes) {
+      if ((mode & OWNER) === OWNER) continue;
+      chmodSync(path, mode);
+      this.closedAt.set(path, lstatSync(path).ctimeMs);
+    }
     running.add(this);
+    this.keptRights?.begin();
     this.worktrees?.begin();
     this.isLeftToHelper = isLeftToHelper;
-    if (!isLeftToHelper || this.gitSettings.length > 0 || this.worktrees || this.gitLinks) this.lookOften();
+    if (!isLeftToHelper || this.gitSettings.length > 0 || this.worktrees || this.gitLinks || this.keptRights) this.lookOften();
     return mounts.filter((mount) => !linked.has(mount));
   }
 
@@ -585,6 +615,12 @@ export class StandInFolders {
     if (this.written.get(name) !== text) writeFileSync(path, text, { mode: 0o600 });
     this.written.set(name, text);
     return path;
+  }
+
+  /** Deletes such a file. */
+  private forget(name: string): void {
+    this.written.delete(name);
+    removeIfPossible(join(this.dir, name));
   }
 
   /** Brings the mount points and links of a folder to what the next command needs. Nothing else is in it. */
@@ -646,6 +682,7 @@ export class StandInFolders {
 
   /** Brings the real folders up to date with what the command has made, renamed and deleted so far. */
   look(): void {
+    this.keptRights?.look();
     this.gitReports?.look();
     for (const settings of this.gitSettings) settings.look();
     this.worktrees?.look();
@@ -761,6 +798,11 @@ export class StandInFolders {
    * Returns what the person or the model should know, such as a name that was taken twice.
    */
   finish(): readonly string[] {
+    // First of all: everything else is in the home folder.
+    const givenBack = this.keptRights?.finish() ?? [];
+    if (this.keptRights) this.forget(RIGHTS_NAME);
+    this.keptRights = undefined;
+    if (this.written.has(WORKTREE_RIGHTS_NAME)) this.forget(WORKTREE_RIGHTS_NAME);
     this.questions?.finish();
     this.questions = undefined;
     for (const [trees, rights] of this.rightsLater) openWorktrees([trees], rights);
@@ -768,24 +810,21 @@ export class StandInFolders {
     clearInterval(this.timer);
     this.timer = undefined;
     this.isLeftToHelper = false;
-    const given = this.openAgain();
+    const opened = this.openAgain();
     removeIfPossible(join(this.dir, USER_NAME));
     if (running.delete(this)) this.look();
     // The worktrees first: a command that has closed a Git folder has closed it to the others as well.
     const git = [this.worktrees, this.gitLinks, this.gitReports, this.gitSteps, ...this.gitFolders, ...this.gitSettings].filter((each) => each !== undefined);
-    const notes: string[] = git.flatMap((each) => {
+    const notes: string[] = [...givenBack, ...opened.notes, ...git.flatMap((each) => {
       try {
         return each.finish();
       } catch (err) {
         return [`Not all that this command has done with Git could be saved (${messageOf(err)}).`];
       }
-    });
+    })];
     this.gitReports = this.gitSteps = undefined;
-    if (this.gitLinks) {
-      this.gitLinks = undefined;
-      this.written.delete(LINKS_NAME);
-      removeIfPossible(join(this.dir, LINKS_NAME));
-    }
+    if (this.gitLinks) this.forget(LINKS_NAME);
+    this.gitLinks = undefined;
     // Something the command has left running can still write to the folder of a repository, so the next one gets another.
     let isAsBefore = this.key !== null && this.gitFolders.length === 0;
     if (this.worktrees && !this.endWatch(this.worktrees)) isAsBefore = false;
@@ -840,9 +879,9 @@ export class StandInFolders {
         Object.hasOwn(links, name) ? [] : [[name, lstatSync(join(folder.path, name)).isDirectory()] as const]
       ))));
     }
-    for (const [folder, mode] of given) {
+    for (const [folder, mode] of opened.given) {
       try {
-        withRealFolder(folder, (real) => chmodSync(real, mode));
+        if (lstatOrNull(folder)) setMode(folder, mode);
       } catch (err) {
         notes.push(`The permissions of ${folder} could not be changed (${messageOf(err)}).`);
       }
@@ -863,24 +902,35 @@ export class StandInFolders {
 
   /**
    * Opens the folders again that the command has closed to itself. For a folder of the project, that is what the command
-   * wanted: returns the permissions it has given those.
+   * wanted: returns the permissions it has given those. No other real one has changed, and the notes say so.
    */
-  private openAgain(): ReadonlyMap<string, number> {
+  private openAgain(): { readonly given: ReadonlyMap<string, number>; readonly notes: readonly string[] } {
     const given = new Map<string, number>();
+    const others: string[] = [];
     try {
       this.rights.use(this.dir, () => readdirSync(this.dir));
       for (const { path, target } of this.folders) {
-        const mode = openForOwner(path, OWNER) ?? (lstatSync(path, { throwIfNoEntry: false })?.mode ?? 0) & 0o7777;
+        const st = lstatOrNull(path);
+        if (!st) continue;
+        openForOwner(path, OWNER);
+        const mode = st.mode & 0o7777;
         const before = this.modes.get(path);
-        if (!this.inProject.has(path) || before === undefined || mode === before) continue;
+        if (before === undefined) continue;
+        if (!this.inProject.has(path)) {
+          if (mode !== before) others.push(target);
+          continue;
+        }
+        // The command can have opened a closed one and closed it again. The helper has opened the real one with it.
+        const closedAt = this.closedAt.get(path);
+        if (mode === before && (closedAt === undefined || closedAt === st.ctimeMs)) continue;
         given.set(target, mode);
         // What is new has to get in, also when the folder was closed before.
-        if ((before & OWNER) !== OWNER) withRealFolder(target, (real) => chmodSync(real, mode | OWNER));
+        if (closedAt !== undefined) openForOwner(target, OWNER);
       }
     } catch {
       // What can't be carried over because of that says so.
     }
-    return given;
+    return { given, notes: others.length > 0 ? [permissionsStay(others)] : [] };
   }
 
   /** Whether everything about the worktrees is right again. If not, that is tried again, at the latest at the next start. */
@@ -1012,6 +1062,10 @@ export class StandInFolders {
 
   /** Returns what the person should know, or nothing if a Git of the command still works. */
   private static finishAbandonedIn(dir: string): readonly string[] | undefined {
+    const keptRights = KeptRights.abandoned(join(dir, RIGHTS_NAME));
+    keptRights?.look();
+    KeptRights.abandoned(join(dir, WORKTREE_RIGHTS_NAME))?.look();
+    WorktreeCheck.openAbandoned(join(dir, WORKTREES_NAME));
     const gitSettings = [...GitSettingsCopy.leftIn(dir)];
     const gitFolders = GitFolderCopy.leftIn(dir, gitSettings);
     if (!gitFolders) return undefined;
@@ -1034,6 +1088,9 @@ export class StandInFolders {
     if (!left.worktrees) removeIfPossible(join(dir, WORKTREES_NAME));
     left.gitLinks = GitLinks.abandoned(join(dir, LINKS_NAME));
     if (!left.gitLinks) removeIfPossible(join(dir, LINKS_NAME));
+    left.keptRights = keptRights;
+    if (!keptRights) removeIfPossible(join(dir, RIGHTS_NAME));
+    removeIfPossible(join(dir, WORKTREE_RIGHTS_NAME));
     left.gitSettings = gitSettings;
     left.gitFolders = [...gitFolders];
     left.gitReports = new GitReports(dir, left.gitSettings);

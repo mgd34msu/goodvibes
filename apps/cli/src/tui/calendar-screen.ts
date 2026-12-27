@@ -26,6 +26,7 @@ import {
   loadCalendars,
   localDateTimeInput,
   oneCalendarText,
+  REMOVING_CALENDAR,
   repeatProblem,
   syncCalendar,
   syncedText,
@@ -58,7 +59,7 @@ type Page =
   | { readonly at: 'event' | 'delete'; readonly event: CalendarEvent }
   /** Without an event a new one. */
   | { readonly at: 'form'; readonly event?: CalendarEvent | undefined }
-  | { readonly at: 'account'; readonly account: CalendarAccount }
+  | { readonly at: 'account' | 'remove'; readonly account: CalendarAccount }
   /** With an account it is signed in to again. */
   | { readonly at: 'account-form'; readonly again?: CalendarAccount | undefined }
   | { readonly at: 'settings'; readonly calendar: CalendarWithoutAccount }
@@ -304,6 +305,7 @@ class CalendarScreen extends PagesScreen<Page> {
       case 'kind': return this.kindView();
       case 'new-feed': return this.newFeedView();
       case 'account': return this.accountView(this.calendars?.accounts.find(({ id }) => id === page.account.id) ?? page.account);
+      case 'remove': return this.removeView(page.account);
       case 'settings': return this.settingsView(this.calendars?.withoutAccount.find(({ provider }) => provider === page.calendar.provider) ?? page.calendar);
       case 'feed': return this.feedView(this.calendars?.feeds.find(({ id }) => id === page.feed.id) ?? page.feed);
       case 'unfollow': return this.unfollowView(page.feed);
@@ -517,19 +519,29 @@ class CalendarScreen extends PagesScreen<Page> {
             this.open({ at: 'account-form', again: account });
           },
         },
+        { id: 'remove', label: 'Remove it…', isDanger: true, run: () => this.open({ at: 'remove', account }) },
+        ...this.calendarRows(account),
+      ],
+    };
+  }
+
+  private removeView({ id, label }: CalendarAccount): View {
+    return {
+      title: `Remove "${label}"?`,
+      lines: [{ text: REMOVING_CALENDAR }],
+      rows: [
+        { id: 'keep', label: 'Leave it as it is', run: () => this.back() },
         {
-          id: 'disconnect',
-          label: 'Disconnect',
-          detail: 'its events go from your calendar here',
+          id: 'remove',
+          label: 'Remove',
           isDanger: true,
           decides: true,
-          run: () => this.change('Disconnecting', async () => {
-            await this.call('calendar.accounts.remove', { id: account.id });
-            if (this.page.at === 'account') this.back();
-            return `Disconnected ${account.label}`;
+          run: () => this.change('Removing its events', async () => {
+            await this.call('calendar.accounts.remove', { id });
+            if (this.page.at === 'remove') this.back(2);
+            return `Removed ${label}`;
           }),
         },
-        ...this.calendarRows(account),
       ],
     };
   }

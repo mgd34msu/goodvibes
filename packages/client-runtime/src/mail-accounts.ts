@@ -23,6 +23,9 @@ export interface MailAccounts {
   readonly configuredSender?: { readonly address?: string | undefined; readonly problem?: string | undefined } | undefined;
 }
 
+/** What removing a connected mailbox does. */
+export const REMOVING_MAILBOX = 'Its sign-in is deleted. The mails that came from it stay here. Their files that you have not saved open again once it is connected again.';
+
 export const loadMailAccounts = (client: Pick<GoodVibesClient, 'call'>): Promise<MailAccounts> => client.call<MailAccounts>('email.accounts.list', {});
 
 /** What a person fills in to connect a mailbox. */

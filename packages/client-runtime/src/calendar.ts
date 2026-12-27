@@ -223,6 +223,9 @@ export interface CalendarAccountDraft {
 
 export const EMPTY_CALENDAR_ACCOUNT: CalendarAccountDraft = { label: '', provider: 'google-oauth', user: '', url: '', password: '', tokens: NO_TOKENS };
 
+/** What removing a connected account does. */
+export const REMOVING_CALENDAR = 'Its events go from your calendar here, and its sign-in is deleted. Nothing changes in the account itself.';
+
 /** Signing in again to a calendar that is connected: only the secrets are missing. */
 export const calendarAccountAgain = ({ label, provider, emailOrUser, caldavUrl = '' }: CalendarAccount): CalendarAccountDraft => ({
   ...EMPTY_CALENDAR_ACCOUNT, label, provider, user: emailOrUser, url: caldavUrl,

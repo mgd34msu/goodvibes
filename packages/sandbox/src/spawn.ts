@@ -16,6 +16,7 @@ import {
   setBackendSyncProbeRunner,
   type Tried,
 } from './backends.ts';
+import { afterAwake } from './computing-time.ts';
 import { type EarlyProcess, prepareEarlySandbox, useEarlySandbox } from './early-sandbox.ts';
 import {
   buildSanitizedEnv,
@@ -366,7 +367,7 @@ export async function runContained(
   const madeTmpDir = needsPrivateTmp && !options.sessionFolder ? mkdtempSync(join(tmpdir(), 'gv-sb-')) : undefined;
   const privateTmpDir = needsPrivateTmp && options.sessionFolder ? join(options.sessionFolder, 'tmp') : madeTmpDir;
   const tmp = needsPrivateTmp && options.sessionFolder ? temporaryPath(options.sessionFolder) : madeTmpDir;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let callOffLimit: (() => void) | undefined;
   let onAbort: (() => void) | undefined;
   let release: (() => readonly string[]) | undefined;
   let hearPushes: ReturnType<typeof listenForPushes>;
@@ -408,7 +409,6 @@ export async function runContained(
       serversFolder: servers?.folder,
       noOtherPrograms: options.noOtherPrograms,
       isDetached: true,
-      isAwaited: true,
       resourceLimits: options.resourceLimits,
     });
     const wrapped = wantsSandbox ? await afterAskingGit(wrap, options.signal) : wrap();
@@ -458,10 +458,10 @@ export async function runContained(
     }
 
     if (options.timeoutMs && options.timeoutMs > 0) {
-      timer = setTimeout(() => {
+      callOffLimit = afterAwake(options.timeoutMs, () => {
         timedOut = true;
         terminateProcess();
-      }, options.timeoutMs);
+      });
     }
     options.onStart?.(proc.pid);
 
@@ -508,7 +508,7 @@ export async function runContained(
     release?.();
     void hearPushes?.();
     servers?.end();
-    if (timer) clearTimeout(timer);
+    callOffLimit?.();
     if (onAbort) options.signal?.removeEventListener('abort', onAbort);
     if (madeTmpDir) {
       try { removeTreeSync(madeTmpDir); } catch { /* ignore cleanup errors */ }

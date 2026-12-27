@@ -164,7 +164,6 @@ interface PendingEvalWaiter {
   readonly calls: ScriptCalls;
   readonly filesOfNextCall: PythonPtcEvalInput['filesOfNextCall'];
   hostToolCalls: number;
-  readonly timeoutMs: number;
   readonly limit: ScriptClock;
   readonly resolve: (end: ScriptEnd) => void;
   readonly reject: (err: Error) => void;
@@ -693,7 +692,7 @@ export class PythonPtcKernelManager {
         : {};
       active.hostToolCalls += 1;
       const ranMs = (params as Record<string, unknown>)['ranMs'];
-      active.limit.callStarted(active.timeoutMs - (typeof ranMs === 'number' ? ranMs : 0));
+      active.limit.callStarted(typeof ranMs === 'number' ? ranMs : 0);
       session.toolCallCount += 1;
       const passFiles = active.filesOfNextCall?.() ?? active.ctx.passFiles;
       void active.calls.run((call) => this.handleToolCallback(name, args, { ...active.ctx, passFiles }, call)).then(
@@ -898,7 +897,6 @@ export class PythonPtcKernelManager {
         calls: new ScriptCalls(ctx.workspaceRoot, signal),
         filesOfNextCall: input.filesOfNextCall,
         hostToolCalls: 0,
-        timeoutMs,
         limit,
         resolve: (res) => finish(res),
         reject: (err) => finish({ ok: false, error: err.message, toolCalls: session.activeEval?.hostToolCalls ?? 0 }),

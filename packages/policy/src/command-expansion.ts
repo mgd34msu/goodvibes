@@ -6,7 +6,7 @@
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute } from 'node:path';
-import { assertWithinWorkspace, BROWSER_FOLDERS, foldCase, inPlainLetters, isWindowsStylePath, knownBrowserFolders } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, inPlainLetters, isWindowsStylePath } from '@goodvibes/sandbox';
 import {
   cantTell,
   fileChangedBefore,
@@ -447,25 +447,12 @@ export const DESTRUCTIVE_COMMAND_PATTERNS: ReadonlyArray<{ readonly test: (s: st
   },
 ];
 
-/** The folders of browsers that the sandbox closes to commands, as they are named in a command or a path. */
-function browserFolders(): string[] {
-  const byFolder = new Map<string, string[]>();
-  for (const path of BROWSER_FOLDERS) {
-    const folder = path.slice(0, path.lastIndexOf('/') + 1);
-    byFolder.set(folder, [...(byFolder.get(folder) ?? []), path.slice(folder.length)]);
-  }
-  return [...byFolder].map(([folder, inside]) => {
-    const any = `${folder}(?:${inside.join('|')})`.replaceAll('.', '\\.');
-    // A project can have a folder of this name too. Only in the home folder does it hold the data of programs.
-    return folder === 'snap/' ? `(?:~|\\$HOME|\\$\\{HOME\\}|/root|/home/[^/\\s]+)/${any}|${any}/(?:common|current|x?\\d+)` : any;
-  });
-}
-
 /** Folders, and files by their whole name, as patterns. One expression looks for all of them, so that a long text is gone through once. */
 const SENSITIVE_FOLDERS: readonly string[] = [
   '\\.ssh', '\\.aws', '\\.gnupg', '\\.kube', '\\.docker', '\\.azure', '\\.password-store',
   '\\.config/(?:gh|gcloud|op)', '\\.local/share/keyrings',
-  'Library/(?:Keychains|Cookies|Messages|Mail)', 'Google/Chrome', 'BraveSoftware', 'Mozilla/Firefox', ...browserFolders(),
+  'Library/(?:Keychains|Cookies|Messages|Mail|Safari)', 'Library/Application Support/(?:Chromium|Firefox)', 'Google/Chrome', 'BraveSoftware', 'Mozilla/Firefox',
+  '\\.(?:config|cache)/(?:google-chrome|chromium|microsoft-edge)', '\\.(?:cache/)?mozilla',
   'goodvibes\\.db', 'decisions\\.db', 'daemon\\.json', 'secrets\\.enc', 'secrets\\.key', 'backups',
 ];
 const SENSITIVE_FILES: readonly string[] = [
@@ -635,38 +622,20 @@ function segmentMatchesSensitiveGlob(seg: string): boolean {
   return false;
 }
 
-/** Whether this names the folder of a browser that was found where nobody expects one, or something in it. */
-function namesFoundBrowser(text: string): boolean {
-  const folders = knownBrowserFolders();
-  if (folders.size === 0) return false;
-  const home = process.env['HOME']?.trim() || homedir();
-  const lowerText = foldCase(text);
-  return [...folders].some((folder) => {
-    const inHome = folder.startsWith(`${home}/`) ? ['~', '$HOME', '${HOME}'].map((name) => `${name}${folder.slice(home.length)}`) : [];
-    return [folder, ...inHome].some((name) => {
-      const lowerName = foldCase(name);
-      for (let at = lowerText.indexOf(lowerName); at >= 0; at = lowerText.indexOf(lowerName, at + 1)) {
-        if (/^(?:$|[\s/"';|&><)`*?[\]{}])/.test(lowerText.slice(at + lowerName.length, at + lowerName.length + 1))) return true;
-      }
-      return false;
-    });
-  });
-}
-
 /** Whose numbers count in a very long range. */
-const sensitiveNames = (): string[] => [...SENSITIVE_KEY_EXTENSIONS.map((kind) => `.${kind}`), ...knownBrowserFolders()];
+const SENSITIVE_NAMES: readonly string[] = SENSITIVE_KEY_EXTENSIONS.map((kind) => `.${kind}`);
 
 /** What the `{…}` in a path or a command come to. Of many, those of each word for themselves. */
 function withBracesWrittenOut(text: string): readonly string[] {
   if (!hasBraces(text)) return [text];
   const { values, truncated } = expandShellBraces(text, 64);
-  return truncated ? text.split(/\s+/).flatMap((word) => (hasBraces(word) ? braceValues(word, { names: sensitiveNames() }).values : [word])) : values;
+  return truncated ? text.split(/\s+/).flatMap((word) => (hasBraces(word) ? braceValues(word, { names: SENSITIVE_NAMES }).values : [word])) : values;
 }
 
 export function pathMatchesSensitivePattern(asWritten: string): boolean {
   const rawPath = inPlainLetters(asWritten);
   const isSensitive = (path: string): boolean => SENSITIVE_PATH_RE.test(path) || (path.includes('\\') && SENSITIVE_PATH_RE.test(path.replaceAll('\\', '/')));
-  if (isSensitive(rawPath) || namesFoundBrowser(rawPath)) return true;
+  if (isSensitive(rawPath)) return true;
   for (const variant of withBracesWrittenOut(rawPath)) {
     if (variant !== rawPath && isSensitive(variant)) return true;
     if (/[*?[]/.test(variant) || /[@+!*?]\(/.test(variant)) {
@@ -744,7 +713,7 @@ export function expandCommandPathsForSensitiveCheck(
     if (normWd) baseDirs.add(normWd);
   }
   const out = new Set<string>();
-  const names = [...sensitiveNames(), ...ofRules];
+  const names = [...SENSITIVE_NAMES, ...ofRules];
   const addPath = (raw: string, cwd: string, assignedMap: ReadonlyMap<string, readonly string[]>): void => {
     const varExp = expandShellAssignedVars(raw, assignedMap, homeDir, cwd);
     const expandedInputs = [...new Set([raw, ...varExp.values])];

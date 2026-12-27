@@ -354,9 +354,9 @@ export function gitIdentityFolder(home: string, shown: readonly string[], { asSy
  * of the command, as pre-commit and tox do it, opens those, and ends when it can't. So it finds the same there as every other
  * Git: `settings` is that file as the command sees it, or null if there is nothing to find. Null if it can't be written.
  */
-export function gitSettingsCover(home: string, settings: string | null): string | null {
+export function gitSettingsCover(home: string, settings: string | null, all = keptIn(home)): string | null {
   const text = settings === null ? '' : `[include]\n\tpath = ${quoted(inBytes(settings))}\n`;
-  const folder = keptFolder(home, `cover-${hashOf(text)}`, [['config', Buffer.from(text, 'latin1')]]);
+  const folder = all && folderWith(all, `cover-${hashOf(text)}`, [['config', Buffer.from(text, 'latin1')]]);
   return folder && join(folder, 'config');
 }
 

@@ -1,7 +1,7 @@
 import { accessSync, constants, existsSync, readdirSync, utimesSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { closedGitSettings, hashOf, inBytes, keptFolder, keptIn, quoted, systemHooksPath } from './git-identity.ts';
+import { closedGitSettings, folderWith, hashOf, inBytes, keptIn, quoted, systemHooksPath } from './git-identity.ts';
 import { hasSeparateSettings, hooksPathOf, settledStamp, type Submodule } from './worktree-git.ts';
 
 /**
@@ -298,8 +298,8 @@ esac
  * A folder with a `git` that does nothing else, to come before the real one on `PATH`. `repository` is the one that the
  * project would have, and `open` is what `findSettings` needs. Null when no settings are closed, or when it can't be written.
  */
-export function gitThatFindsSettings(home: string, settings: string, repository: Repository, open: ReadonlySet<string>): string | null {
-  const [find, all] = [findSettings(settings, open, home), keptIn(home)];
+export function gitThatFindsSettings(home: string, settings: string, repository: Repository, open: ReadonlySet<string>, all = keptIn(home)): string | null {
+  const find = findSettings(settings, open, home);
   if (find === '' || all === null) return null;
   const filesIn = (own: string, hooks: HooksThatFindGit): readonly OwnFile[] => [...hooks.files, ...lfsThatFindsGit(own), ['git', `#!/bin/sh
 # Git, for a command of GoodVibes.
@@ -321,7 +321,7 @@ ${hooks.lines === '' ? '' : `${FIND_COMMAND}${TELL}${hooks.lines}`}exec "$gv_git
   const text = filesIn(all, hooksFindGit(all, settings, [repository])).map(([path, content]) => `${path}\0${Buffer.from(content).toString('latin1')}`).join('\0');
   const own = join(all, `before-${hashOf(text)}`);
   const hooks = hooksFindGit(own, settings, [repository]);
-  const folder = keptFolder(home, `before-${hashOf(text)}`, filesIn(own, hooks));
+  const folder = folderWith(all, `before-${hashOf(text)}`, filesIn(own, hooks));
   if (folder !== null) hooks.date();
   return folder;
 }

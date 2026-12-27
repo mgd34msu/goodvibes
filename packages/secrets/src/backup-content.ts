@@ -76,8 +76,6 @@ const IS_ABOUT_COMMITS = 'it only says how the last commits went';
 const LEFT_OUT_AT_THE_TOP: ReadonlyMap<string, string> = new Map([
   ['cache', FETCHED_AGAIN],
   [CODE_INDEXES, MADE_AGAIN],
-  // Where the browsers of this computer keep their data.
-  ['browser-folders', MADE_AGAIN],
   // The settings of Git as the sandbox shows them, and what makes the next checkpoint quick.
   ['git-identity', MADE_AGAIN],
   ['checkpoint-indexes', MADE_AGAIN],

@@ -157,7 +157,6 @@ export interface BitbucketForgeServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
-  readonly savedFor?: ((key: string) => string | undefined) | undefined;
   readonly secretStore?: BitbucketSecretStorePort | undefined;
   readonly stop?: AbortSignal | undefined;
 }
@@ -198,8 +197,8 @@ export class BitbucketForgeService {
   }
 
   private get entered(): EnteredKeys {
-    const { vaultSecretResolver, hasVaultKey, savedFor, secretStore } = this.options ?? {};
-    return { env: this.env, saved: vaultSecretResolver ?? ((key) => secretStore?.get?.(key)), isSaved: hasVaultKey, savedFor };
+    const { vaultSecretResolver, hasVaultKey, secretStore } = this.options ?? {};
+    return { env: this.env, saved: vaultSecretResolver ?? ((key) => secretStore?.get?.(key)), isSaved: hasVaultKey };
   }
 
   private access(): Access {

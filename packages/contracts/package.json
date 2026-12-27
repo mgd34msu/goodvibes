@@ -20,6 +20,10 @@
       "types": "./src/code-fence.ts",
       "default": "./src/code-fence.ts"
     },
+    "./compare-lines": {
+      "types": "./src/compare-lines.ts",
+      "default": "./src/compare-lines.ts"
+    },
     "./connections": {
       "types": "./src/connections.ts",
       "default": "./src/connections.ts"

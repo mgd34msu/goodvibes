@@ -249,11 +249,6 @@ describe('Encrypted Home Backup & Import', () => {
     const passphrase = 'correct-horse-battery-staple-test';
 
     const seeded = seedSampleHome(srcHome);
-    // A token whose address was changed afterwards.
-    const srcStore = new EncryptedSecretsStore(srcHome, { keyStorage: 'file' });
-    srcStore.setAll({ LINEAR_API_KEY: 'linear-demo', LINEAR_API_URL: 'https://one.example.test/graphql' });
-    srcStore.setAll({ LINEAR_API_URL: 'https://two.example.test/graphql' });
-    srcStore.dispose();
     const srcMasterKeyHex = readFileSync(join(srcHome, 'secrets.key'), 'utf8').trim();
     const srcMasterKeyRaw = Buffer.from(srcMasterKeyHex, 'hex');
 
@@ -265,7 +260,7 @@ describe('Encrypted Home Backup & Import', () => {
       kdfN: TEST_KDF_N,
     });
 
-    expect(exportRes.secretsExported).toBe(5);
+    expect(exportRes.secretsExported).toBe(3);
     expect(exportRes.includedDatabases).toEqual(['goodvibes.db', 'decisions.db']);
     expect(exportRes.includedFiles).toContain('providers.json');
     expect(exportRes.includedFiles).toContain('keybindings.json');
@@ -294,7 +289,7 @@ describe('Encrypted Home Backup & Import', () => {
       keyStorage: 'file',
     });
 
-    expect(importRes.secretsImported).toBe(5);
+    expect(importRes.secretsImported).toBe(3);
     expect(importRes.restoredDatabases).toEqual(['goodvibes.db', 'decisions.db']);
     expect(importRes.droppedVec0Tables).toContain('mod_memory_vec0_chunks');
     expect(importRes.droppedVec0Tables).toContain('mod_knowledge_vec0_info');
@@ -315,7 +310,6 @@ describe('Encrypted Home Backup & Import', () => {
       expect(targetStore.get('PRIMARY_DEMO_SECRET')).toBe(seeded.rawSecretValue);
       expect(targetStore.get('OP_REF_DEMO')).toBe(seeded.opRefValue);
       expect(targetStore.get('ALIAS_REF_DEMO')).toBe(seeded.internalRefValue);
-      expect([targetStore.get('LINEAR_API_KEY'), targetStore.savedFor('LINEAR_API_KEY')]).toEqual(['linear-demo', 'https://one.example.test']);
     } finally {
       targetStore.dispose();
     }

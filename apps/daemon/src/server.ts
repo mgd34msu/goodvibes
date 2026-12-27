@@ -13,13 +13,14 @@ import {
   MAY_ONLY,
   notAllowed,
   PLUGIN_LOGGED,
+  PROGRAM_NAMES,
   unrefTimer,
   type DriverId,
   type ProjectRecord,
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { ProgramSetups, stopLeftoverPrograms } from '@goodvibes/driver-core';
-import { parseLocalEnvEndpoints, PROVIDER_KEYS_SENT_TO, type DecisionRouterTier } from '@goodvibes/driver-native';
+import { parseLocalEnvEndpoints, type DecisionRouterTier } from '@goodvibes/driver-native';
 import { PausedSessions, type FleetCoordinator } from '@goodvibes/fleet';
 import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import { OWNER_ANSWERS, SqliteDecisionLog } from '@goodvibes/judgment';
@@ -165,7 +166,7 @@ import {
 import { NoRoomForCopyError } from './database-backup.ts';
 import { FailedModules } from './failed-modules.ts';
 import { FinishedTurns } from './finished-turns.ts';
-import { forgeAddresses, serverOfToken } from './forge-addresses.ts';
+import { forgeAddresses } from './forge-addresses.ts';
 import { goBack, leaveEntryToVersionBefore } from './going-back.ts';
 import { getReadyForPages } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
@@ -184,7 +185,6 @@ import { logProblem } from './log-problem.ts';
 import { ModuleStartError } from './module-start.ts';
 import { NewerDataError, newerVersionIn } from './newer-data.ts';
 import { NextMessages } from './next-message.ts';
-import { oidcSecretPlace } from './oidc-routes.ts';
 import { forgetOldDecisions } from './old-decisions.ts';
 import { OwnTurns } from './own-turns.ts';
 import { ProgramActivities } from './program-activity.ts';
@@ -196,7 +196,6 @@ import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
 import { KeptDatabases, makeReadable, whatIsKept } from './kept-database.ts';
 import { mainDatabase, otherDatabases } from './known-databases.ts';
-import { mcpKeyPlaces } from './mcp-keys.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
 import { PageContexts } from './mcp-pages.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
@@ -213,7 +212,7 @@ import { createDaemonRelayManager } from './relay-reachability.ts';
 import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
-import { noteServersOfKeys, noteWhatKeysAreFor } from './save-with-keys.ts';
+import { carryHomeAssistantAddress } from './save-with-keys.ts';
 import { completeServiceEntry } from './service-entry.ts';
 import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
@@ -281,9 +280,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
   const hasOsContainment = (): boolean | Promise<boolean> => untilSandboxIsKnown()?.then(hasOsContainmentBackend) ?? hasOsContainmentBackend();
   const assertDriverAllowedByManagedPolicy = (driverId: DriverId): void => {
     if (!isDriverAllowedByManagedPolicy(driverId, managedPolicy)) {
-      const allowedList = managedPolicy?.limits?.allowedDrivers?.join(', ') ?? 'none';
+      const nameOf = (id: DriverId): string => (id === 'native' ? "GoodVibes' own agent" : PROGRAM_NAMES[id]);
+      const allowed = managedPolicy?.limits?.allowedDrivers?.map(nameOf) ?? [];
       throw new Error(
-        `Managed policy (${managedPolicy!.organization}) prohibits driver "${driverId}" (allowed drivers: ${allowedList}).`,
+        `The managed policy of this computer (${managedPolicy!.organization}) does not allow ${nameOf(driverId)}. It allows ${allowed.length > 0 ? new Intl.ListFormat('en').format(allowed) : 'no agent at all'}.`,
       );
     }
   };
@@ -506,7 +506,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const openVault = (wait?: KeychainWait): Promise<EncryptedSecretsStore> => EncryptedSecretsStore.open(dataDir, {
       keychainRunner: createContainedKeychainRunner(),
       needsKeyAtEveryStart: true,
-      sentTo: PROVIDER_KEYS_SENT_TO,
       ...(options.keyStorage !== undefined ? { keyStorage: options.keyStorage } : {}),
       ...(wait ? { wait } : {}),
     });
@@ -1316,10 +1315,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       stop: (program) => programActivities.closeProgram(program),
     });
     live.outsideKeyListeners.add(() => programAccounts.lookAtReferences());
-    if (!options.checkStartOnly) {
-      noteWhatKeysAreFor(secrets, { ...mcpKeyPlaces(sink.db), ...oidcSecretPlace(sink), ...programAccounts.secretPlaces() });
-      programAccounts.noteWhatReferencesAreFor();
-    }
     const driversBundle = createDaemonDrivers({
       programAccounts,
       options,
@@ -1547,10 +1542,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     cleanupRefs.previewGates = previewGates;
     cleanupRefs.previewPipes = previewPipes;
     const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); }, { isOwnPort: (port) => previewGates.isOwn(port) });
-    if (!options.checkStartOnly) await noteServersOfKeys(sink.db, secrets);
+    if (!options.checkStartOnly) await carryHomeAssistantAddress(sink.db, secrets);
     const github = new GitHubForgeService({
       secretResolver: (k) => secrets.resolveRef(k),
-      savedKeys: { get: (k) => secrets.resolveRef(k, {}), isSaved: (k) => secrets.has(k), savedFor: (k) => serverOfToken(secrets, k) },
+      savedKeys: { get: (k) => secrets.resolveRef(k, {}), isSaved: (k) => secrets.has(k) },
       forgeAddresses: () => forgeAddresses(secrets),
       requireOsContainment: () => policy.requiresOsContainment(),
     });

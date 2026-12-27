@@ -2,7 +2,27 @@
 import { useEffect, useState } from 'react';
 import { MessageSquare, Plus, Users } from 'lucide-react';
 import { nameOfProgram, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
-import { DRIVER_IDS, type DriverId, type RoomMessage, type RoomRecord } from '@goodvibes/contracts';
+import {
+  ABOUT_ROOMS,
+  addAgentTo,
+  agentsIn,
+  agentsWorkIn,
+  askForRoom,
+  createRoom,
+  isInRoom,
+  joinRoom,
+  leaveRoom,
+  loadRooms,
+  programsToAdd,
+  ROOM_NAME_CHARS,
+  roomIsMade,
+  takeAgentOut,
+  withNewest,
+  withOlder,
+  writeInRoom,
+  type RoomPage,
+} from '@goodvibes/client-runtime/rooms';
+import { DRIVER_IDS, type DriverId, type ProjectRecord, type RoomRecord } from '@goodvibes/contracts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { isRead, useListReading, useReadings, type WhyRead } from '../lib/readings.ts';
@@ -14,15 +34,6 @@ import { LongText } from './LongText.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { Tab } from './Tab.tsx';
 
-interface RoomPage {
-  readonly room: RoomRecord;
-  /** The chat an agent answers in, by who it is in the room. */
-  readonly agentChats: Readonly<Record<string, string>>;
-  /** Oldest first. */
-  readonly messages: readonly RoomMessage[];
-  readonly hasOlder: boolean;
-}
-
 interface RoomsProps {
   readonly client: GoodVibesClient | null;
   /** Asks for the passkey when the host wants that. */
@@ -30,32 +41,26 @@ interface RoomsProps {
   readonly isConnected: boolean;
   /** Counts up with everything that happens in a room. */
   readonly changes: number | undefined;
+  readonly projects: readonly ProjectRecord[];
+  /** The project of the open chat. The agents of a new room work there. */
+  readonly projectId: string | undefined;
   readonly onSelectSession?: ((sessionId: string) => void) | undefined;
   readonly onNotify: Notify;
 }
 
-const MESSAGES_AT_ONCE = 50;
 const SHOWN_CHARS = 1_200;
+/** Of the field for a message, before it scrolls. */
+const MOST_ROWS = 8;
 
 const SMALL = { fontSize: 12 } as const;
 
 const timeOf = (at: number): string => new Date(at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
 
-/** The newest messages, with the older ones that are shown already when nothing is missing between them. */
-function withOlder(before: RoomPage | undefined, now: RoomPage): RoomPage {
-  const [first] = now.messages;
-  const at = before && first ? before.messages.findIndex(({ id }) => id === first.id) : -1;
-  return before && at > 0 ? { ...now, messages: [...before.messages.slice(0, at), ...now.messages], hasOlder: before.hasOlder } : now;
-}
-
 export function Rooms(props: RoomsProps) {
-  const { client, call, isConnected, changes, onNotify } = props;
+  const { client, call, isConnected, changes, projects, projectId, onNotify } = props;
   const [chosenId, setChosenId] = usePlaceState<string | undefined>('rooms.chosen', undefined);
   const [title, setTitle] = useState('');
-  const { list, reading, load } = useListReading<RoomRecord>(client, isConnected, changes, async (from, { limit, offset }) => {
-    const { rooms, total } = await from('rooms.list', { limit, offset }) as { readonly rooms: readonly RoomRecord[]; readonly total: number };
-    return { items: rooms, total };
-  });
+  const { list, reading, load } = useListReading<RoomRecord>(client, isConnected, changes, loadRooms);
   const { act, isBusy } = useAct(client, onNotify, () => {
     setChosenId(undefined);
     setTitle('');
@@ -67,12 +72,13 @@ export function Rooms(props: RoomsProps) {
     if (chosenId === undefined && firstId !== undefined) setChosenId(firstId);
   }, [chosenId, firstId]);
 
+  const worksIn = agentsWorkIn(projects, projectId);
   const create = async (): Promise<void> => {
     const emptied = emptiedSince();
     const isMade = await act(async () => {
-      const { room } = await call('rooms.create', { title: title.trim() }) as { readonly room: RoomRecord };
+      const room = await createRoom(call, title, projectId);
       setChosenId(room.id);
-      return `The room "${room.title}" is there. Now add an agent.`;
+      return roomIsMade(room);
     });
     if (isMade) setTitle(emptied(title));
   };
@@ -81,9 +87,7 @@ export function Rooms(props: RoomsProps) {
     <div className="gv-dest-stack" data-testid="rooms">
       <div className="gv-card gv-dest-stack" style={{ gap: 8 }}>
         <strong className="gv-row"><Users size={13} /> Rooms{list.total > 0 ? ` (${list.total})` : ''}</strong>
-        <div className="gv-muted" style={SMALL}>
-          In a room you ask several agents in one conversation: write @ and the name of the one that should answer. Each answers in a chat of its own.
-        </div>
+        <div className="gv-muted" style={SMALL}>{ABOUT_ROOMS}</div>
         <ReadingLine reading={reading} what="The rooms" onLoad={() => void load()} />
         {isRead(reading) && list.total === 0 && <div className="gv-muted" style={SMALL}>There is no room yet.</div>}
         {list.items.length > 0 && (
@@ -110,7 +114,7 @@ export function Rooms(props: RoomsProps) {
             style={{ flex: '1 1 160px', minWidth: 0 }}
             aria-label="Name of a new room"
             placeholder="Name of a new room"
-            maxLength={256}
+            maxLength={ROOM_NAME_CHARS}
             value={title}
             onChange={(event) => setTitle(event.target.value)}
           />
@@ -118,6 +122,7 @@ export function Rooms(props: RoomsProps) {
             <Plus size={12} /> Add the room
           </button>
         </form>
+        {title.trim() && worksIn !== undefined && <div className="gv-muted" style={SMALL}>{worksIn}</div>}
       </div>
       {[...new Set([...list.items.map(({ id }) => id), ...(shownId === undefined ? [] : [shownId])])].map((id) => (
         <Tab key={id} id={id} shown={shownId}><Room {...props} roomId={id} /></Tab>
@@ -126,7 +131,7 @@ export function Rooms(props: RoomsProps) {
   );
 }
 
-function Room({ client, call, isConnected, changes, onSelectSession, onNotify, roomId }: RoomsProps & { readonly roomId: string }) {
+function Room({ client, call, isConnected, changes, projects, onSelectSession, onNotify, roomId }: RoomsProps & { readonly roomId: string }) {
   const [page, setPage] = useState<RoomPage>();
   const [text, setText] = useState('');
   const [newAgent, setNewAgent] = usePlaceState<DriverId | undefined>(`typed.rooms.agent ${roomId}`, undefined);
@@ -134,47 +139,31 @@ function Room({ client, call, isConnected, changes, onSelectSession, onNotify, r
   const { act, isBusy } = useAct(client, onNotify);
   const isOff = isBusy || !isConnected;
 
-  const load = (why?: WhyRead): Promise<void> => read<RoomPage>(
-    'room', 'rooms.get', { roomId, limit: MESSAGES_AT_ONCE }, (now) => setPage((before) => withOlder(before, now)), why,
-  );
+  const load = (why?: WhyRead): Promise<void> =>
+    read<RoomPage>('room', ...askForRoom(roomId), (now) => setPage((before) => withNewest(before, now)), why);
   const loadOlder = (why?: WhyRead): void => {
     const [oldest] = page?.messages ?? [];
     if (!oldest) return;
-    void read<RoomPage>('older', 'rooms.get', { roomId, limit: MESSAGES_AT_ONCE, beforeMessageId: oldest.id }, ({ messages, hasOlder }) => {
-      setPage((before) => (before?.messages[0]?.id === oldest.id ? { ...before, messages: [...messages, ...before.messages], hasOlder } : before));
-    }, why);
+    void read<RoomPage>('older', ...askForRoom(roomId, oldest), (older) => setPage((before) => before && withOlder(before, oldest, older)), why);
   };
   useEffect(() => {
     if (isConnected) void load();
   }, [client, isConnected, changes]);
 
   const { room, agentChats = {}, messages = [], hasOlder = false } = page ?? {};
-  const agents = room?.participants.filter(({ kind }) => kind === 'agent') ?? [];
-  const isInIt = room?.participants.some(({ kind }) => kind !== 'agent') === true;
-  // A second one of the same program would take the place of the first.
-  const programs = DRIVER_IDS.filter((id) => !agents.some(({ driverId }) => driverId === id));
+  const agents = room ? agentsIn(room) : [];
+  const programs = room ? programsToAdd(room) : [];
   const program = programs.find((id) => id === newAgent) ?? programs[0];
+  const worksIn = agentsWorkIn(projects, room?.projectId);
 
-  const change = (method: string, params: Readonly<Record<string, unknown>>, said: string): Promise<boolean> => act(async () => {
-    await call(method, { roomId, ...params });
+  const change = (run: () => Promise<string> | ReturnType<typeof writeInRoom>): Promise<boolean> => act(async () => {
+    const done = await run();
     void load();
-    return said;
+    return done;
   });
-  const post = async (): Promise<void> => {
+  const post = async (to: RoomRecord): Promise<void> => {
     const emptied = emptiedSince();
-    const isPosted = await act(async () => {
-      const { triggeredAgents, notAsked } = await call('rooms.postMessage', { roomId, content: text.trim() }) as {
-        readonly triggeredAgents: ReadonlyArray<{ readonly agentId: string }>;
-        readonly notAsked: ReadonlyArray<{ readonly displayName: string; readonly reason: string }>;
-      };
-      void load();
-      const names = triggeredAgents.map(({ agentId }) => agents.find(({ id }) => id === agentId)?.displayName ?? 'an agent');
-      for (const { displayName, reason } of notAsked) onNotify(`${displayName} did not get the message: ${reason}`, 'error');
-      if (names.length > 0) return `Sent. ${names.join(', ')} ${names.length === 1 ? 'answers in its own chat' : 'answer in their own chats'}.`;
-      if (notAsked.length > 0) return 'Written down.';
-      return agents.length > 0 ? 'Written down. No agent was asked: write @ and its name for that.' : 'Written down.';
-    });
-    if (isPosted) setText(emptied(text));
+    if (await change(() => writeInRoom(call, to, text))) setText(emptied(text));
   };
 
   return (
@@ -183,11 +172,13 @@ function Room({ client, call, isConnected, changes, onSelectSession, onNotify, r
       <ReadingLine reading={readings['room']} what="The messages of this room" onLoad={() => void load({ isByPerson: true })} />
       {room && (
         <>
-          {agents.map(({ id, displayName, driverId }) => {
+          {worksIn !== undefined && <div className="gv-muted" style={SMALL}>{worksIn}</div>}
+          {agents.map((agent) => {
+            const { id, displayName, driverId } = agent;
             const chatId = agentChats[id];
             return (
               <div key={id} className="gv-row-between" style={{ ...SMALL, flexWrap: 'wrap' }}>
-                <span style={{ minWidth: 0 }}><strong>@{displayName}</strong>{driverId && <span className="gv-muted"> {nameOfProgram(driverId)}</span>}</span>
+                <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}><strong>@{displayName}</strong>{driverId && <span className="gv-muted"> {nameOfProgram(driverId)}</span>}</span>
                 <span className="gv-row">
                   {chatId !== undefined && onSelectSession && (
                     <button type="button" className="gv-btn" aria-label={`Open the chat of ${displayName}`} onClick={() => onSelectSession(chatId)}>Open its chat</button>
@@ -197,7 +188,7 @@ function Room({ client, call, isConnected, changes, onSelectSession, onNotify, r
                     className="gv-btn"
                     disabled={isOff}
                     aria-label={`Take ${displayName} out of this room`}
-                    onClick={() => void change('rooms.removeAgent', { participantId: id }, `${displayName} is no longer in this room. Its chat stays.`)}
+                    onClick={() => void change(() => takeAgentOut(call, roomId, agent))}
                   >
                     Take out
                   </button>
@@ -214,7 +205,7 @@ function Room({ client, call, isConnected, changes, onSelectSession, onNotify, r
                 type="button"
                 className="gv-btn"
                 disabled={isOff}
-                onClick={() => void change('rooms.addAgent', { driverId: program }, `${nameOfProgram(program)} is in this room now.`)}
+                onClick={() => void change(() => addAgentTo(call, roomId, program, nameOfProgram(program)))}
               >
                 <Plus size={12} /> Add this agent
               </button>
@@ -222,20 +213,20 @@ function Room({ client, call, isConnected, changes, onSelectSession, onNotify, r
           )}
           <Field label="Message">
             <textarea
-              className="gv-input"
-              rows={2}
+              className="gv-input gv-grows"
+              rows={Math.max(2, text.split('\n', MOST_ROWS).length)}
               placeholder={agents[0] ? `@${agents[0].displayName} …` : ''}
               value={text}
               onChange={(event) => setText(event.target.value)}
             />
           </Field>
           <span className="gv-row-wrap">
-            <button type="button" className="gv-btn gv-btn-accent" disabled={isOff || !text.trim()} onClick={() => void post()}>
+            <button type="button" className="gv-btn gv-btn-accent" disabled={isOff || !text.trim()} onClick={() => void post(room)}>
               <MessageSquare size={12} /> Send
             </button>
-            {isInIt
-              ? <button type="button" className="gv-btn" disabled={isOff} onClick={() => void change('rooms.leave', {}, 'You left the room. It stays in the list.')}>Leave the room</button>
-              : <button type="button" className="gv-btn" disabled={isOff} onClick={() => void change('rooms.join', {}, 'You are in the room.')}>Join the room</button>}
+            {isInRoom(room)
+              ? <button type="button" className="gv-btn" disabled={isOff} onClick={() => void change(() => leaveRoom(call, roomId))}>Leave the room</button>
+              : <button type="button" className="gv-btn" disabled={isOff} onClick={() => void change(() => joinRoom(call, roomId))}>Join the room</button>}
           </span>
           {messages.length === 0
             ? <div className="gv-muted" style={SMALL}>Nothing was written here yet.</div>

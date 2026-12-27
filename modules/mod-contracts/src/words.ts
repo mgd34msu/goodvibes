@@ -1,10 +1,15 @@
 /** What a person reads when something can't be done with a contract or one of its attempts. */
+import { RefusedError } from '@goodvibes/contracts';
 
 export const CANCELLED = 'This contract is cancelled.';
 export const COMPLETED = 'This contract is completed.';
 
-/** Nothing more is done with a contract that is over. */
-export function assertNotOver(status: string): void {
+/** For a contract that was deleted meanwhile, and for an ID that no contract has. */
+export const noSuchContract = (): RefusedError => new RefusedError('CONTRACT_NOT_FOUND', 'There is no such contract here. It may have been deleted.');
+
+/** Nothing more is done with a contract that is over. One without a status is gone. */
+export function assertNotOver(status: string | undefined): void {
+  if (status === undefined) throw noSuchContract();
   if (status === 'cancelled') throw new Error(CANCELLED);
   if (status === 'completed') throw new Error(COMPLETED);
 }

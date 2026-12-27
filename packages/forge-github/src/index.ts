@@ -18,7 +18,6 @@ import {
   serviceMoved,
   ServiceRefusedError,
   SignInNeededError,
-  whyNotSent,
 } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactKnownValues } from '@goodvibes/redaction';
@@ -558,22 +557,18 @@ export class GitHubForgeService {
     }
   }
 
-  /** Which GitHub is asked, and with which token: the first one that was entered for this server. */
+  /** Which GitHub is asked, and with which token. With an address that is saved, a saved token comes before one of the environment. */
   private access(): GitHubAccess {
     if (this.given !== undefined) return { ...this.given, token: this.getToken() };
     const { server, address } = serverInForce(this.savedKeys, process.env);
-    let refusal: string | undefined;
-    for (const key of TOKEN_KEYS) {
-      for (const isSaved of [false, true]) {
+    for (const isSaved of address.isSaved ? [true, false] : [false, true]) {
+      for (const key of TOKEN_KEYS) {
         const token = isSaved ? this.savedToken(key) : this.resolveSafeTokenCandidate(process.env[key]);
-        const why = token !== undefined
-          ? whyNotSent(key, { value: token, isSaved }, address, { env: process.env, savedFor: this.savedKeys?.savedFor })
-          : server.ownHost !== undefined && this.savedKeys?.isSaved(key) ? cantBeRead(key) : undefined;
-        if (token !== undefined && why === undefined) return { ...server, token, variable: isSaved ? undefined : key };
-        if (isSaved) refusal ??= why;
+        if (token !== undefined) return { ...server, token, variable: isSaved ? undefined : key };
       }
     }
-    if (refusal !== undefined) throw new SignInNeededError(refusal);
+    const unread = server.ownHost === undefined ? undefined : TOKEN_KEYS.find((key) => this.savedKeys?.isSaved(key));
+    if (unread !== undefined) throw new SignInNeededError(cantBeRead(unread));
     return { ...server, token: undefined };
   }
 

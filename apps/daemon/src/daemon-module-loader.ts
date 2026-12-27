@@ -84,7 +84,7 @@ import type {
   DaemonOptions,
   OptInModuleEntry,
 } from './daemon-context.ts';
-import { createRepositoryFinder, forgeAddresses, serverOfToken, serverOfTokenAsync } from './forge-addresses.ts';
+import { createRepositoryFinder, forgeAddresses } from './forge-addresses.ts';
 import { afterKeys, fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
 import { namesInEnvironment } from './keys-in-environment.ts';
 import { MailNotices } from './mail-notices.ts';
@@ -107,7 +107,6 @@ import { registerProviderRpcs } from './rpc-providers.ts';
 import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
 import { registerUsageRpcs } from './rpc-usage.ts';
-import { noteWhatKeysAreFor } from './save-with-keys.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
 
@@ -560,8 +559,6 @@ export function populateOptInCatalog(deps: {
     githubForge: github,
     findRepository: createRepositoryFinder(secrets, { requireOsContainment: () => policy.requiresOsContainment() }),
     forgeAddresses: () => forgeAddresses(secrets),
-    serverOfToken: (key) => serverOfToken(secrets, key),
-    serverOfTokenAsync: (key) => serverOfTokenAsync(secrets, key),
     taintLedger: policy.taintLedger,
     judgmentPort: () => live.currentJudgmentPort,
     whyModelFails: () => policy.whyModelFails(),
@@ -570,10 +567,8 @@ export function populateOptInCatalog(deps: {
     screenUntrustedContent: channelBridge.screenUntrustedContent,
     secretPort: {
       get: (k) => secrets.get(k),
-      set: (k, v, isFor) => { secrets.setAll({ [k]: v }, isFor); },
+      set: (k, v) => { secrets.set(k, v, 'daemon-needed'); },
       setAll: (changes) => { secrets.setAll(changes); },
-      savedFor: (k) => secrets.savedFor(k),
-      noteFor: (places) => { noteWhatKeysAreFor(secrets, places); },
       delete: (k) => secrets.delete(k),
       has: (k) => secrets.has(k),
     },

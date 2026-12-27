@@ -126,15 +126,7 @@ interface Replacement {
 }
 
 function replacements(a: readonly string[], b: readonly string[]): Replacement[] {
-  let start = 0;
-  while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
-  let end = 0;
-  while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end += 1;
-  const midA = a.slice(start, a.length - end);
-  const midB = b.slice(start, b.length - end);
-  if (midA.length === 0 && midB.length === 0) return [];
-  const steps = compareLines(midA, midB);
-  if (!steps) return [{ from: start, to: start + midA.length, lines: midB }];
+  const steps = compareLines(a, b);
   const out: Replacement[] = [];
   let atA = 0;
   let atB = 0;
@@ -151,7 +143,7 @@ function replacements(a: readonly string[], b: readonly string[]): Replacement[]
       if (steps[i] === 'removed') atA += 1;
       else atB += 1;
     }
-    out.push({ from: start + fromA, to: start + atA, lines: midB.slice(fromB, atB) });
+    out.push({ from: fromA, to: atA, lines: b.slice(fromB, atB) });
   }
   return out;
 }

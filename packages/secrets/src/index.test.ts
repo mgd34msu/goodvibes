@@ -4,7 +4,6 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { isAtServerOf, placesOfOlderKeys, signInFor, whyNotSent } from '@goodvibes/contracts';
 import { redactLogText } from '@goodvibes/redaction';
 import {
   decryptSecretEntryValue,
@@ -74,77 +73,6 @@ describe('@goodvibes/secrets', () => {
     }
   });
 
-  test('a key says which address it was saved for, and one that was saved without it gets it once', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-'));
-    try {
-      const store = new EncryptedSecretsStore(dir);
-      store.set('mcp.old.headers', 'one');
-      store.setAll({ 'mcp.new.headers': 'two' }, 'https://two.example.test');
-      const before = store.list();
-      const places = { 'mcp.old.headers': 'https://one.example.test', 'mcp.new.headers': 'https://other.example.test', 'mcp.gone.headers': 'https://gone.example.test' };
-      store.noteFor(places);
-      const file = readFileSync(join(dir, 'secrets.enc'), 'utf8');
-      store.noteFor(places);
-      expect(readFileSync(join(dir, 'secrets.enc'), 'utf8')).toBe(file);
-
-      const reopened = new EncryptedSecretsStore(dir);
-      expect(Object.keys(places).map((key) => [reopened.get(key), reopened.savedFor(key)])).toEqual([
-        ['one', 'https://one.example.test'],
-        ['two', 'https://two.example.test'],
-        [undefined, undefined],
-      ]);
-      expect(reopened.list()).toEqual(before);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test('a token keeps the server it was saved for when its address is changed or taken away without a new one', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-'));
-    try {
-      const store = new EncryptedSecretsStore(dir);
-      const goesTo = () => {
-        try {
-          return signInFor('GITLAB_TOKEN', {
-            env: {},
-            saved: (key) => store.get(key),
-            isSaved: (key) => store.has(key),
-            savedFor: (key) => new EncryptedSecretsStore(dir).savedFor(key),
-          }).address;
-        } catch (err) {
-          return (err as Error).message;
-        }
-      };
-      const refused = (server: string) => `The token for GitLab was saved for https://git.example.test and is not sent to ${server}: enter the one for ${server}.`;
-
-      store.setAll({ GITLAB_TOKEN: 'mine', GITLAB_API_BASE: 'https://git.example.test/api/v4' });
-      expect(goesTo()).toBe('https://git.example.test/api/v4');
-      const putBack = store.setAll({ GITLAB_API_BASE: 'https://other.example.test' });
-      expect(goesTo()).toBe(refused('https://other.example.test'));
-      putBack();
-      for (const same of ['https://GIT.example.test/', 'https://git.example.test:443']) {
-        store.set('GITLAB_API_BASE', same);
-        expect(goesTo()).toBe(same);
-      }
-      store.delete('GITLAB_API_BASE');
-      expect(goesTo()).toBe(refused('https://gitlab.com'));
-      store.set('GITLAB_TOKEN', 'for-gitlab-com');
-      expect(goesTo()).toBe('https://gitlab.com');
-
-      // What GoodVibes up to 4.4 saved went to the address in force, which was never one out of the environment.
-      const saved = new Map([['GITHUB_TOKEN', 'one'], ['LINEAR_API_URL', 'https://linear.example.test/graphql']]);
-      const env = new Map([['GITHUB_API_BASE', 'https://ghe.example.test'], ['BITBUCKET_API_BASE', 'https://bb.example.test']]);
-      expect(placesOfOlderKeys((key) => saved.get(key), (key) => env.get(key))).toMatchObject({
-        GITHUB_TOKEN: 'https://github.com',
-        LINEAR_API_KEY: 'https://linear.example.test',
-        GITLAB_TOKEN: 'https://gitlab.com',
-        BITBUCKET_TOKEN: '',
-      });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   test('of a stored address a log shows the server alone, and of the address of a webhook nothing', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-'));
     try {
@@ -158,40 +86,6 @@ describe('@goodvibes/secrets', () => {
       expect(redactLogText(line, { secretValues: store.withServersShown(store.allSecretValuesForRedaction()) })).toBe(
         'https://[REDACTED]@search.example.test:8443/[REDACTED] https://search.example.test:8443/[REDACTED] [REDACTED] mail.example.test [REDACTED]/more',
       );
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test('a key stays with its server, whether that was entered in a form or by hand', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-'));
-    try {
-      const store = new EncryptedSecretsStore(dir);
-      store.setAll({ MATRIX_ACCESS_TOKEN: 'mine', 'channels.target.origin:matrix': 'https://matrix.example.test' });
-      store.set('MATRIX_HOMESERVER_URL', 'https://other.example.test');
-      expect(store.savedFor('MATRIX_ACCESS_TOKEN')).toBe('https://matrix.example.test');
-      store.set('MATRIX_ACCESS_TOKEN', 'for-the-other');
-      expect(store.savedFor('MATRIX_ACCESS_TOKEN')).toBe('https://other.example.test');
-
-      store.setAll({ IRC_PASSWORD: 'mine', IRC_SERVER_URL: 'ircs://irc.example.test:6697' });
-      const server = store.savedFor('IRC_PASSWORD');
-      expect(isAtServerOf('ircs://irc.example.test:6697', server)).toBe(true);
-      expect(isAtServerOf('ircs://other.example.test:6697', server)).toBe(false);
-
-      const goesTo = (key: string, address: string) =>
-        whyNotSent(key, { value: 'mine', isSaved: true }, { value: address, isSaved: true }, { env: {}, savedFor: (name) => store.savedFor(name) }) === undefined;
-      store.setAll({ HOME_ASSISTANT_TOKEN: 'mine', 'homeassistant.address': '{"url":"http://home.example.test:8123","at":1}' });
-      store.set('homeassistant.address', 'http://other.example.test:8123');
-      expect(['http://home.example.test:8123', 'http://other.example.test:8123'].map((to) => goesTo('HOME_ASSISTANT_TOKEN', to))).toEqual([true, false]);
-      store.setAll({ IMAP_PASSWORD: 'mine', IMAP_HOST: 'imap.example.test' });
-      store.set('IMAP_HOST', 'other.example.test');
-      expect(['IMAP.example.test', 'other.example.test'].map((to) => goesTo('IMAP_PASSWORD', to))).toEqual([true, false]);
-      // The one of OpenAI is for its models too, which don't go by the address that is saved for speech.
-      store.set('OPENAI_API_KEY', 'mine');
-      store.set('OPENAI_BASE_URL', 'https://speech.example.test/v1');
-      expect(goesTo('OPENAI_API_KEY', 'https://speech.example.test/v1')).toBe(false);
-      store.set('OPENAI_API_KEY', 'mine');
-      expect(['https://speech.example.test/v1', 'https://api.openai.com/v1'].map((to) => goesTo('OPENAI_API_KEY', to))).toEqual([true, true]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

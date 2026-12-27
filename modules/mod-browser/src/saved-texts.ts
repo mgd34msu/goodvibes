@@ -8,5 +8,5 @@ export interface SavedTexts {
 
 /** Beside a page with a field for a password: what can be typed there, and how. */
 export function describeSaved(names: readonly string[]): string {
-  return names.length === 0 ? '' : `\n\nSaved by the user: ${names.join(', ')}. To type one, give its name as \`saved\` in place of \`text\`.`;
+  return names.length === 0 ? '' : `\n\nSaved by the user: ${names.join(', ')}. To type or paste one, give its name as \`saved\` in place of \`text\`.`;
 }

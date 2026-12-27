@@ -19,6 +19,7 @@
     "./other-service": "./src/other-service.ts",
     "./outbox": "./src/outbox.ts",
     "./own-keys": "./src/own-keys.ts",
+    "./rooms": "./src/rooms.ts",
     "./sandbox-html": "./src/sandbox-html.ts",
     "./tailscale": "./src/tailscale.ts",
     "./turn-failure": "./src/turn-failure.ts",

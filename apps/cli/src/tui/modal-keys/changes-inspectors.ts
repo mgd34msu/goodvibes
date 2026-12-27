@@ -23,7 +23,7 @@ import {
 import { doneNotice, failedNotice, failure, listNotLoaded } from '../modals/notice.ts';
 import { getContextInspectorData } from '../render-frame.ts';
 import { addChannel, openChannel } from '../channel-screen.ts';
-import { openContractChange, showContracts } from '../contract-change.ts';
+import { askToDeleteContract, openContractChange, showContracts } from '../contract-change.ts';
 import { openNewEntry } from '../entry-screen.ts';
 import { openHook } from '../hook-screen.ts';
 import { openSchedule } from '../schedule-screen.ts';
@@ -950,6 +950,10 @@ export function handleInspectorModalKey(
     }
     if (wm.resourceKind === 'workflows') {
       askToDeleteWorkflow(tui, actions, wm, focused);
+      return;
+    }
+    if (focused.contract) {
+      askToDeleteContract(tui, actions, wm, focused.contract);
       return;
     }
     const deletableKinds = new Set(['memory', 'knowledge', 'hooks', 'schedules', 'templates', 'browser']);

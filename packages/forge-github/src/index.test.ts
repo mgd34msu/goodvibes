@@ -637,12 +637,12 @@ describe('forge-github', () => {
     expect(checks[135]).toMatchObject({ name: 'ci/other', status: 'in_progress', conclusion: null });
   });
 
-  test('a saved token goes only to the server it was saved for, which is asked for every page', async () => {
-    const saved = new Map<string, { readonly value?: string; readonly isFor?: string }>();
+  test('the server that is entered is asked for every page, with the saved token', async () => {
+    const saved = new Map<string, { readonly value?: string }>();
     const asked: string[] = [];
     const svc = new GitHubForgeService({
       secretResolver: (key) => saved.get(key)?.value,
-      savedKeys: { get: (key) => saved.get(key)?.value, isSaved: (key) => saved.has(key), savedFor: (key) => saved.get(key)?.isFor },
+      savedKeys: { get: (key) => saved.get(key)?.value, isSaved: (key) => saved.has(key) },
       fetchImpl: async (input, init) => {
         const url = String(input);
         asked.push(`${url} ${new Headers(init?.headers).get('authorization')}`);
@@ -660,27 +660,19 @@ describe('forge-github', () => {
       return [...new Set(asked.map((line) => line.replace(/\/repos\/org\/repo\/commits\/main\/\S*/, '')))];
     };
 
-    saved.set('GITHUB_TOKEN', { value: 'for-github-com', isFor: 'https://github.com' });
-    expect(await askedNow()).toEqual(['https://api.github.com Bearer for-github-com']);
+    saved.set('GITHUB_TOKEN', { value: 'mine' });
+    expect(await askedNow()).toEqual(['https://api.github.com Bearer mine']);
 
-    for (const [entered, askedThere, isFor] of [
-      ['https://ghe.example.test:8443/api/v3/', 'https://ghe.example.test:8443/api/v3', 'https://ghe.example.test:8443'],
-      ['https://octo.ghe.com', 'https://api.octo.ghe.com', 'https://octo.ghe.com'],
-      ['https://ghe.example.test', 'https://ghe.example.test/api/v3', 'https://ghe.example.test'],
+    for (const [entered, askedThere] of [
+      ['https://ghe.example.test:8443/api/v3/', 'https://ghe.example.test:8443/api/v3'],
+      ['https://octo.ghe.com', 'https://api.octo.ghe.com'],
+      ['https://ghe.example.test', 'https://ghe.example.test/api/v3'],
     ] as const) {
-      saved.set('GITHUB_TOKEN', { value: 'for-mine', isFor });
       saved.set('GITHUB_API_BASE', { value: entered });
-      expect(await askedNow()).toEqual([`${askedThere} Bearer for-mine`]);
+      expect(await askedNow()).toEqual([`${askedThere} Bearer mine`]);
     }
 
     asked.length = 0;
-    const isNotSentTo = async (server: string) => {
-      await expect(svc.getChecks('org', 'repo', 'main')).rejects.toThrow(`was saved for https://ghe.example.test and is not sent to ${server}`);
-    };
-    saved.set('GITHUB_API_BASE', { value: 'https://another.example.test' });
-    await isNotSentTo('https://another.example.test');
-    saved.delete('GITHUB_API_BASE');
-    await isNotSentTo('https://github.com');
     saved.set('GITHUB_API_BASE', {});
     await expect(svc.getChecks('org', 'repo', 'main')).rejects.toThrow("can't be read from where it is kept (GITHUB_API_BASE)");
     expect(asked).toEqual([]);

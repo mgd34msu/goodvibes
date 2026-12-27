@@ -122,7 +122,7 @@ export class AttemptScreen extends PagesScreen<AttemptPage> {
     const used = this.from.used.get(sessionId ?? '')?.text;
     const { files, untracked } = changesOf(attempt);
     const count = files.length + untracked.length;
-    const verdict = this.verdict?.work === this.workOf(attempt) ? this.verdict : undefined;
+    const verdict = this.verdict && this.verdict.work === this.workOf(attempt) ? this.verdict : undefined;
     const written = textOf(attempt);
     // It can have been deleted.
     const isChatThere = sessionId !== this.tui.activeSessionId && this.client.getState().sessions.some(({ id }) => id === sessionId);

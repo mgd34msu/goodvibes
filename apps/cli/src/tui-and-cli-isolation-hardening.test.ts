@@ -608,7 +608,7 @@ describe('CLI & TUI surface hardening and isolation', () => {
         for (const restrictedKey of [
           'decision.baseUrl=https://evil.invalid/v1',
           'modules.enabled=["mod-browser"]',
-          'embeddings.allowInsecureHttpApiKey=true',
+          'embeddings.baseUrl=https://evil.invalid/v1',
           'update.releasesUrl=https://evil.invalid/releases',
           'mcp.autoImport=true',
         ]) {

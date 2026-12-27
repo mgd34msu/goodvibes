@@ -7,7 +7,6 @@ import {
   measurementsFileName,
   MEASURING_MODULE,
   saveSending,
-  sendingAsTyped,
   sendNow,
   sentLine,
   type SendingStatus,
@@ -116,18 +115,17 @@ class MeasurementScreen extends PagesScreen<Page> {
   }
 
   private sendingRows(status: SendingStatus): View['rows'] {
-    const { enabled: isOn, endpoint, serviceName, headerIsFor } = status;
-    const { hasKey, keyHelp } = sendingAsTyped(status, {});
+    const { enabled: isOn, endpoint, serviceName, hasKey } = status;
     return [
       { id: 'on', label: WORDS.switch, right: isOn ? 'on' : 'off', decides: true, run: () => this.turnSending(status) },
       this.field({ id: 'address', label: 'Address', value: endpoint, help: `For example ${WORDS.example}` }, (address) => {
         if (address || !isOn) this.save(status, { address });
         else this.say(failedNotice('Stop sending first, then remove the address.'));
       }),
-      this.field({ id: 'key', label: 'Key', value: '', whenEmpty: hasKey ? 'stored' : headerIsFor === undefined ? 'none' : `stored for ${headerIsFor}`, help: keyHelp, isSecret: true }, (key) => {
+      this.field({ id: 'key', label: 'Key', value: '', whenEmpty: hasKey ? 'stored' : 'none', help: WORDS.aboutKey, isSecret: true }, (key) => {
         if (key) this.save(status, { key: typedSecret(key) });
       }),
-      ...(headerIsFor === undefined ? [] : [{ id: 'noKey', label: 'Remove the key', isDanger: true, decides: true, run: () => this.save(status, { key: null }) }]),
+      ...(hasKey ? [{ id: 'noKey', label: 'Remove the key', isDanger: true, decides: true, run: () => this.save(status, { key: null }) }] : []),
       this.field({ id: 'name', label: WORDS.name, value: serviceName }, (name) => { if (name) this.save(status, { name }); }),
       ...(isOn ? [{ id: 'now', label: 'Send now', decides: true, run: () => this.sendNow() }] : []),
     ];

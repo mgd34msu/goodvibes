@@ -6,6 +6,7 @@ import {
   GuestAccessRoleSchema,
   noSuchChat,
   notAllowed,
+  notAskedByReason,
   PermissionModeSchema,
   type DriverId,
   type ModuleContext,
@@ -1124,7 +1125,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           return { agent, driverId, sessionId: agentSessionId };
         }) ?? []);
         if (asked.length > 0 && ready.length === 0) {
-          throw new Error(`Nothing was sent. ${notAsked.map(({ displayName, reason }) => `${displayName} can't take it: ${reason}`).join(' ')}`);
+          throw new Error(`Nothing was sent. ${notAskedByReason(notAsked).map(({ who, reason }) => `${who} can't take it: ${reason}`).join(' ')}`);
         }
 
         daemon.sink.db.query(`

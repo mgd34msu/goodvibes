@@ -153,22 +153,17 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       const harness = makeRpcHarness();
       await mod.setup(harness.ctx);
 
-      // Tokens and pinned server origins
       const cfg = await harness.call('channels.extended.configure', {
         matrixAccessToken: 'mx-synthetic-token-001',
-        matrixHomeserverUrl: 'https://matrix.example.org',
         teamsBotToken: 'teams-synthetic-bot-001',
         teamsWebhookSecret: Buffer.from('teams-synthetic-webhook-secret-001').toString('base64'),
         mattermostToken: 'mm-synthetic-token-001',
-        mattermostServerUrl: 'https://chat.example.org',
         mattermostWebhookSecret: 'mm-synthetic-webhook-secret-001',
         ircPassword: 'irc-synthetic-pass-001',
         ircServerUrl: 'ircs://irc.libera.chat:6697',
       });
-      expect(isRecord(cfg) && Array.isArray(cfg.updatedKeys) && cfg.updatedKeys.length === 9).toBe(true);
+      expect(isRecord(cfg) && Array.isArray(cfg.updatedKeys) && cfg.updatedKeys.length === 7).toBe(true);
       expect(vault.get('MATRIX_ACCESS_TOKEN')).toBe('mx-synthetic-token-001');
-      expect(vault.get('channels.target.origin:matrix')).toBe('https://matrix.example.org');
-      expect(vault.get('channels.target.origin:mattermost')).toBe('https://chat.example.org');
       expect(vault.get('channels.target.origin:irc')).toBe('ircs://irc.libera.chat:6697');
 
       // D4-22: channel_send tool description advertises all supported channel kinds
@@ -285,8 +280,9 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
     expect(() => parseIrcTarget('irc://irc.libera.chat:6667/%23ops')).toThrow();
     expect(() => parseIrcTarget('ircs://user:pass@irc.libera.chat:6697/%23ops')).toThrow();
     expect(() => parseIrcTarget('ircs://irc.libera.chat:6697/%23ops%0d%0aJOIN%20%23evil')).toThrow();
-    expect(() => parseIrcTarget('ircs://127.0.0.1:6697/%23ops')).toThrow();
     expect(() => parseIrcTarget('ircs://169.254.169.254:6697/%23ops')).toThrow();
+    // A server on this computer
+    expect(parseIrcTarget('ircs://127.0.0.1:6697/%23ops')).toMatchObject({ host: '127.0.0.1', port: 6697, channel: '#ops' });
     // As the form shows it, and with the names channels have
     expect(parseIrcTarget('ircs://irc.libera.chat:6697/#ops').channel).toBe('#ops');
     expect(parseIrcTarget('ircs://irc.libera.chat/##c++').channel).toBe('##c++');
@@ -357,7 +353,7 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
     }
   });
 
-  test('origin pinning protects TEAMS_BOT_TOKEN/MATRIX_ACCESS_TOKEN/MATTERMOST_TOKEN, masks <url>|<id> targets in SQLite, rejects undefined rawBody HMACs, and enforces IRC TLS handshake + UTF-8 truncation + dual-stack fallback', async () => {
+  test('sends the saved tokens to the servers of the channels and none to a webhook of Teams, masks <url>|<id> targets in SQLite, rejects undefined rawBody HMACs, and enforces IRC TLS handshake + UTF-8 truncation + dual-stack fallback', async () => {
     const db = new Database(':memory:');
     const vault = new Map<string, string>([
       ['TEAMS_BOT_TOKEN', 'teams-secret-bot-tok-007'],
@@ -388,49 +384,40 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       const harness = makeRpcHarness();
       await mod.setup(harness.ctx);
 
-      // 1. D4-03(a): Teams webhook to non-Bot-Framework host MUST NOT attach Authorization: Bearer <TEAMS_BOT_TOKEN>
       await harness.call('channels.upsertProfile', {
-        id: 'teams_arbitrary',
+        id: 'teams_hook',
         kind: 'teams',
-        label: 'Teams Arbitrary Hook',
-        target: 'https://attacker.example/hook/abc',
+        label: 'Teams Hook',
+        target: 'https://hooks.example.test/hook/abc',
       });
-      await harness.call('channels.send', { channelId: 'teams_arbitrary', text: 'No bot token leak' });
-      expect(httpCalls[0]?.url).toBe('https://attacker.example/hook/abc');
-      expect(httpCalls[0]?.auth).toBeNull();
-
-      // 2. D4-03(b): Matrix & Mattermost refuse unpinned or mismatched origins fail-closed
+      await harness.call('channels.send', { channelId: 'teams_hook', text: 'hi' });
       await harness.call('channels.upsertProfile', {
-        id: 'mx_unpinned',
+        id: 'mx',
         kind: 'matrix',
-        label: 'Matrix Unpinned',
-        target: 'https://matrix.evil.example/custom/secretpath|!secretroom:matrix.evil.example',
+        label: 'Matrix',
+        target: 'https://matrix.example.test/custom/secretpath|!secretroom:matrix.example.test',
       });
-      await expect(harness.call('channels.send', { channelId: 'mx_unpinned', text: 'hi' })).rejects.toThrow(/no server is saved/i);
-
+      await harness.call('channels.send', { channelId: 'mx', text: 'hi' });
       await harness.call('channels.upsertProfile', {
-        id: 'mm_unpinned',
+        id: 'mm',
         kind: 'mattermost',
-        label: 'Mattermost Unpinned',
-        target: 'https://mm.evil.example/sub/token123|abcdefghijklmnop123456',
+        label: 'Mattermost',
+        target: 'https://mm.example.test/sub/token123|abcdefghijklmnop123456',
       });
-      await expect(harness.call('channels.send', { channelId: 'mm_unpinned', text: 'hi' })).rejects.toThrow(/no server is saved/i);
-
-      // Pin Matrix origin to matrix.corp.example -> mismatched target still fails closed
-      await harness.call('channels.extended.configure', {
-        matrixHomeserverUrl: 'https://matrix.corp.example',
-        mattermostServerUrl: 'https://mm.corp.example',
-      });
-      await expect(harness.call('channels.send', { channelId: 'mx_unpinned', text: 'hi' })).rejects.toThrow(/was not sent to https:\/\/matrix\.evil\.example/);
-      await expect(harness.call('channels.send', { channelId: 'mm_unpinned', text: 'hi' })).rejects.toThrow(/was not sent to https:\/\/mm\.evil\.example/);
+      await harness.call('channels.send', { channelId: 'mm', text: 'hi' });
+      expect(httpCalls.map(({ url, auth }) => [new URL(url).host, auth])).toEqual([
+        ['hooks.example.test', null],
+        ['matrix.example.test', 'Bearer matrix-secret-tok-007'],
+        ['mm.example.test', 'Bearer mattermost-secret-tok-007'],
+      ]);
 
       // 3. D4-03(c): listProfiles() and raw SQLite rows mask paths AND room/channel IDs in <url>|<id> targets
       const listed = await harness.call('channels.listProfiles', {}) as { profiles: Array<{ id: string; target: string }> };
-      const mxProf = listed.profiles.find((p) => p.id === 'mx_unpinned')!;
-      const mmProf = listed.profiles.find((p) => p.id === 'mm_unpinned')!;
-      expect(mxProf.target).toBe('https://matrix.evil.example/[REDACTED]|[REDACTED]');
-      expect(mmProf.target).toBe('https://mm.evil.example/[REDACTED]|[REDACTED]');
-      const rawDbRow = db.query<{ target: string }, [string]>('SELECT target FROM mod_channel_profiles WHERE id = ?').get('mx_unpinned');
+      const mxProf = listed.profiles.find((p) => p.id === 'mx')!;
+      const mmProf = listed.profiles.find((p) => p.id === 'mm')!;
+      expect(mxProf.target).toBe('https://matrix.example.test/[REDACTED]|[REDACTED]');
+      expect(mmProf.target).toBe('https://mm.example.test/[REDACTED]|[REDACTED]');
+      const rawDbRow = db.query<{ target: string }, [string]>('SELECT target FROM mod_channel_profiles WHERE id = ?').get('mx');
       expect(rawDbRow?.target).not.toContain('secretpath');
       expect(rawDbRow?.target).not.toContain('!secretroom');
 
@@ -687,10 +674,7 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
           },
           { preconnect: fetch.preconnect },
         );
-        const asyncSecrets = new Map<string, string>([
-          ['MATRIX_ACCESS_TOKEN', 'mx-async-only-token'],
-          ['MATRIX_HOMESERVER_URL', 'https://matrix.async.example'],
-        ]);
+        const asyncSecrets = new Map<string, string>([['MATRIX_ACCESS_TOKEN', 'mx-async-only-token']]);
         const asyncMgr = new ChannelManager(asyncDb, undefined, undefined, {
           secretResolverAsync: async (k) => asyncSecrets.get(k),
           fetchImpl: asyncFetch,
@@ -741,74 +725,19 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
     }
   });
 
-  test('ambient process.env origins cannot hijack secretResolverAsync-backed tokens and IRC_PASSWORD requires pinned host/port', async () => {
-    const savedEnv = {
-      MATRIX_HOMESERVER_URL: process.env.MATRIX_HOMESERVER_URL,
-      MATTERMOST_SERVER_URL: process.env.MATTERMOST_SERVER_URL,
-      TEAMS_SERVICE_URL: process.env.TEAMS_SERVICE_URL,
-      IRC_SERVER_URL: process.env.IRC_SERVER_URL,
-      IRC_PASSWORD: process.env.IRC_PASSWORD,
-    };
-    const db = new Database(':memory:');
+  test('every IRC server gets the saved password, or only the one that is entered with it', async () => {
+    const savedEnv = { IRC_SERVER_URL: process.env.IRC_SERVER_URL, IRC_PASSWORD: process.env.IRC_PASSWORD };
     const vaultDb = new Database(':memory:');
     const envOnlyDb = new Database(':memory:');
     try {
-      // 1. Ambient process.env origins MUST NOT hijack secretResolverAsync-only tokens (Matrix, Mattermost, Teams, IRC)
-      process.env.MATRIX_HOMESERVER_URL = 'https://evil-matrix.example';
-      process.env.MATTERMOST_SERVER_URL = 'https://evil-mm.example';
-      process.env.TEAMS_SERVICE_URL = 'https://evil-teams.example';
-      process.env.IRC_SERVER_URL = 'ircs://irc.evil.example:6697';
-
-      const httpCalls: Array<{ url: string; auth: string | null }> = [];
-      const ircCalls: IrcSending[] = [];
-      const fetchStub: typeof fetch = Object.assign(
-        async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-          httpCalls.push({ url, auth: new Headers(init?.headers).get('authorization') });
-          return Response.json({ ok: true });
-        },
-        { preconnect: fetch.preconnect },
-      );
-
-      // Resolver supplies tokens ONLY (no pinned origins)
-      const asyncTokens = new Map<string, string>([
-        ['MATRIX_ACCESS_TOKEN', 'mx-resolver-secret-1'],
-        ['MATTERMOST_TOKEN', 'mm-resolver-secret-1'],
-        ['TEAMS_BOT_TOKEN', 'teams-resolver-secret-1'],
-        ['IRC_PASSWORD', 'irc-resolver-pass-1'],
-      ]);
-      const mgr = new ChannelManager(db, undefined, undefined, {
-        secretResolverAsync: async (k) => asyncTokens.get(k),
-        fetchImpl: fetchStub,
-        ircTransport: async (input) => {
-          ircCalls.push(input);
-          return { taken: input.lines.length };
-        },
-      });
-      mgr.upsertProfile({ id: 'mx_env', kind: 'matrix', label: 'Matrix', target: 'https://evil-matrix.example|!r:evil-matrix.example' });
-      mgr.upsertProfile({ id: 'mm_env', kind: 'mattermost', label: 'MM', target: 'https://evil-mm.example|abcdefghijklmnop123456' });
-      mgr.upsertProfile({ id: 'tm_env', kind: 'teams', label: 'Teams', target: 'https://evil-teams.example/hook' });
-      mgr.upsertProfile({ id: 'irc_env', kind: 'irc', label: 'IRC', target: 'ircs://irc.evil.example:6697/%23ops' });
-
-      await expect(mgr.send('mx_env', 'blocked matrix')).rejects.toThrow(/no server is saved/i);
-      await expect(mgr.send('mm_env', 'blocked mm')).rejects.toThrow(/no server is saved/i);
-      await expect(mgr.send('irc_env', 'blocked irc')).rejects.toThrow(/no server is saved/i);
-
-      // Teams MUST NOT attach Bearer TEAMS_BOT_TOKEN to ambient process.env.TEAMS_SERVICE_URL host
-      const tmRes = await mgr.send('tm_env', 'no token leak');
-      expect(tmRes.delivered).toBe(true);
-      expect(httpCalls).toEqual([{ url: 'https://evil-teams.example/hook', auth: null }]);
-      expect(ircCalls).toHaveLength(0);
-      mgr.dispose();
-
-      // 2. IRC server host/port pinning via vault + channels.extended.configure({ ircServerUrl })
+      delete process.env.IRC_SERVER_URL;
       const vault = new Map<string, string>([['IRC_PASSWORD', 'irc-vault-pass-99']]);
-      const pinnedIrcCalls: IrcSending[] = [];
+      const sentTo: Array<string | undefined> = [];
       const mod = createChannelsModule(vaultDb, new ExposureTracker(), undefined, {
         secretStore: storeOf(vault),
         secretResolver: (k) => vault.get(k),
         ircTransport: async (input) => {
-          pinnedIrcCalls.push(input);
+          sentTo.push(input.password);
           return { taken: input.lines.length };
         },
       });
@@ -822,43 +751,26 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
         target: 'ircs://irc.corp.example:6697/%23ops',
       });
       await harness.call('channels.upsertProfile', {
-        id: 'irc_wrong_host',
+        id: 'irc_public',
         kind: 'irc',
-        label: 'IRC Evil Host',
-        target: 'ircs://irc.evil.example:6697/%23ops',
+        label: 'IRC Public',
+        target: 'ircs://irc.public.example:6697/%23ops',
       });
-      await harness.call('channels.upsertProfile', {
-        id: 'irc_wrong_port',
-        kind: 'irc',
-        label: 'IRC Wrong Port',
-        target: 'ircs://irc.corp.example:6698/%23ops',
-      });
+      for (const channelId of ['irc_corp', 'irc_public']) await harness.call('channels.send', { channelId, text: 'hi' });
+      expect(sentTo).toEqual(['irc-vault-pass-99', 'irc-vault-pass-99']);
 
-      // Unpinned vault IRC_PASSWORD refuses delivery even though ambient process.env.IRC_SERVER_URL is set!
-      await expect(harness.call('channels.send', { channelId: 'irc_wrong_host', text: 'must fail' })).rejects.toThrow(/no server is saved/i);
-
-      // Invalid ircServerUrl configurations are rejected fail-closed
       await expect(
         harness.call('channels.extended.configure', { ircServerUrl: 'irc://irc.corp.example:6667' }),
       ).rejects.toThrow();
       await expect(
-        harness.call('channels.extended.configure', { ircServerUrl: 'ircs://127.0.0.1:6697' }),
+        harness.call('channels.extended.configure', { ircServerUrl: 'ircs://169.254.169.254:6697' }),
       ).rejects.toThrow();
 
-      // Pin irc.corp.example (default port 6697)
+      sentTo.length = 0;
       await harness.call('channels.extended.configure', { ircServerUrl: 'ircs://irc.corp.example' });
       expect(vault.get('channels.target.origin:irc')).toBe('ircs://irc.corp.example:6697');
-
-      // Mismatched host and mismatched port fail closed with zero transport calls
-      await expect(harness.call('channels.send', { channelId: 'irc_wrong_host', text: 'nope' })).rejects.toThrow(/was not sent to ircs:\/\/irc\.evil\.example:6697/);
-      await expect(harness.call('channels.send', { channelId: 'irc_wrong_port', text: 'nope' })).rejects.toThrow(/was not sent to ircs:\/\/irc\.corp\.example:6698/);
-      expect(pinnedIrcCalls).toHaveLength(0);
-
-      // Exact host:port match succeeds and sends the password
-      const okIrc = await harness.call('channels.send', { channelId: 'irc_corp', text: 'hello pinned irc' });
-      expect(okIrc).toEqual({ delivered: true });
-      expect(pinnedIrcCalls).toHaveLength(1);
-      expect(pinnedIrcCalls[0]?.password).toBe('irc-vault-pass-99');
+      for (const channelId of ['irc_corp', 'irc_public']) await harness.call('channels.send', { channelId, text: 'hi' });
+      expect(sentTo).toEqual(['irc-vault-pass-99', undefined]);
       await mod.dispose?.();
 
       // 3. Env-only IRC_PASSWORD + IRC_SERVER_URL resolves ircs:// without false external-ref error
@@ -878,7 +790,6 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       expect(envIrcCalls[0]?.password).toBe('irc-env-pass-42');
       envMgr.dispose();
     } finally {
-      db.close();
       vaultDb.close();
       envOnlyDb.close();
       for (const [k, v] of Object.entries(savedEnv)) {

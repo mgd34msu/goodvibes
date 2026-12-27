@@ -1,10 +1,12 @@
 import { closeSync, constants, fchmodSync, fstatSync, lstatSync, readdirSync, readFileSync, realpathSync, type Stats } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { shortTitle } from '@goodvibes/contracts';
 import { freeMemory } from './free-memory.ts';
 import { readStart } from './fs-safety.ts';
 import { MEMORY_SHARE } from './git-settings.ts';
 import { openFolder, openInPlace, writeAllSync, type HeldFolder } from './held-folder.ts';
 import { KeptWorktree } from './kept-worktree.ts';
+import { isInOneOf, isPathAtOrInside, isStandInContentPath } from './paths.ts';
 import { FolderRights, giveBackMode, isRefused, openForOwner, OWNER, setMode } from './rights.ts';
 import { hasChanged, submoduleNow, worktreesOf, type GitFolder, type Submodule, type SubmoduleThen } from './worktree-git.ts';
 
@@ -17,6 +19,9 @@ import { hasChanged, submoduleNow, worktreesOf, type GitFolder, type Submodule, 
  * at it while the command runs and when it has ended, and puts right what Git would not have written: `commondir` always
  * says the same, `gitdir` leads to files that lead back here, and `config.worktree` holds nothing the repository doesn't
  * have already. In the Git folder of the repository itself, there is never a `commondir`.
+ *
+ * A worktree that somebody else makes while the command runs can't be closed any more. When a rebase is begun in it that runs a
+ * program, nobody can tell who began it. So it stays as it is, and is told.
  *
  * The rights a command has taken away are given back for that (see `rights.ts`). What can't be put right all the same is
  * said, and tried again before the next command and at the next start of GoodVibes. Until then, no other command takes it
@@ -40,6 +45,45 @@ const plain = (text: Text | null | undefined): string | null => (typeof text ===
 const isSame = (now: Text | null | undefined, before: Text | null | undefined): boolean =>
   (isUnread(now) && isUnread(before) ? now.stamp === before.stamp : (now ?? null) === (before ?? null));
 const bytesOf = (text: string): Buffer => Buffer.from(text, 'latin1');
+
+/** Where a command can write, in real paths. Kept for what comes while it runs. */
+export interface Reach {
+  readonly open: readonly string[];
+  readonly closed: readonly string[];
+  /** Folders of the person that are open as well, and what is closed in those. */
+  readonly around: readonly string[];
+  readonly closedAround: readonly string[];
+}
+
+function mayWriteTo({ open, closed, around, closedAround }: Reach): (path: string) => boolean {
+  const never = new Set(closed);
+  const isIn = (path: string, folders: readonly string[]): boolean => folders.some((folder) => isPathAtOrInside(path, folder));
+  return (path) => !isInOneOf(path, never) && (isIn(path, open) || (isIn(path, around) && !isIn(path, closedAround)));
+}
+
+/** By this folder in the one of a worktree, Git takes a rebase for begun. */
+const REBASE = 'rebase-merge';
+/** In there: the steps that are left, and those that are done. */
+const STEPS = ['git-rebase-todo', 'done'] as const;
+
+/** One that was begun in a worktree which somebody else has made while the command ran. */
+interface Rebase {
+  readonly at: string;
+  /** The folder with the files of the worktree. */
+  readonly top: string;
+  /** What Git runs for it, as far as that can be read. */
+  readonly commands: readonly string[];
+}
+
+/** The commands among the steps of a rebase, as they stand in its files. No other step runs a program. */
+const commandsIn = (steps: string): readonly string[] => Array.from(steps.matchAll(/(?:^|\n)[ \t]*(?:exec|x)[ \t]+([^\n]+)/g), ([, command = '']) => command);
+
+/** One of them to be read by a person. With Landlock alone, `git-command.ts` puts something of its own before each. */
+function commandToRead(inFile: string): string {
+  const command = bytesOf(inFile).toString();
+  const [own = '', path = ''] = /^\[ ! -f '([^']+)' \] \|\| \. '\1'; /.exec(command) ?? [];
+  return shortTitle(command.slice(isStandInContentPath(path) ? own.length : 0).replace(/\p{Cc}/gu, ' ').trim(), 200);
+}
 
 /** What else Git can't do without in the folder of a worktree. */
 const ALSO_NEEDED = ['HEAD', 'index'] as const;
@@ -81,6 +125,7 @@ export interface Worktrees {
   readonly rights: FolderRights;
   /** Submodules without worktrees. A repository can have thousands, so only those that something changes in are looked at. */
   readonly submodules: readonly SubmoduleThen[];
+  readonly reach: Reach;
 }
 
 /** What the sandbox itself keeps as it is: all of a worktree, only its settings, or nothing. */
@@ -277,6 +322,7 @@ interface Noted {
   readonly shared: readonly (readonly [repository: string, text: Text])[];
   readonly modes: readonly (readonly [path: string, mode: number])[];
   readonly since: number;
+  readonly reach: Reach;
   /** Null as long as the command runs. */
   readonly leftWrong: readonly string[] | null;
 }
@@ -312,10 +358,20 @@ export class WorktreeCheck {
   private readonly folders: string[];
   private readonly shared: Map<string, Text | null>;
   private readonly submodules: Set<SubmoduleThen>;
+  private readonly mayWrite: (path: string) => boolean;
+  /**
+   * For worktrees that were made while the command ran, by the number of their folder: where the files are, or null if the command
+   * can change those. Once a place is known it stays, as the command can change what says it.
+   */
+  private readonly newOnes = new Map<string, string | null>();
+  /** The rebases that were begun in those and run something, and what the files with the steps were when they were last read. */
+  private readonly rebases = new Map<string, Rebase>();
+  private readonly stepsSeen = new Map<string, string>();
 
   /** `closed` says what the sandbox itself keeps of a worktree that was there when the command started. `mayDelete`: see `KeptWorktree`. */
   constructor(private readonly worktrees: Worktrees, private readonly closed: (worktree: KnownWorktree) => ClosedPart, mayDelete = false) {
     [this.folders, this.shared, this.submodules] = [[...worktrees.folders], new Map(worktrees.shared), new Set(worktrees.submodules)];
+    this.mayWrite = mayWriteTo(worktrees.reach);
     for (const worktree of worktrees.all) {
       this.known.set(worktree.folder, worktree);
       if (mayDelete && worktree.isOfAnother && worktree.pointer) this.kept.set(worktree.folder, KeptWorktree.open(worktree.folder, worktree.pointer));
@@ -343,8 +399,9 @@ export class WorktreeCheck {
     }
   }
 
-  /** The worktrees of these repositories. `own` are the ones the command works in, and `mayWrite` says what else it can change. */
-  static worktreesIn(repositories: readonly GitFolder[], submodules: readonly Submodule[], own: ReadonlySet<string>, mayWrite: (path: string) => boolean): Worktrees {
+  /** The worktrees of these repositories. `own` are the ones the command works in, and `reach` says what else it can change. */
+  static worktreesIn(repositories: readonly GitFolder[], submodules: readonly Submodule[], own: ReadonlySet<string>, reach: Reach): Worktrees {
+    const mayWrite = mayWriteTo(reach);
     const isWithout = ({ folders, files, mode }: Submodule): boolean => !folders.includes('worktrees') && !files.includes('config.worktree') && (mode & OWNER) === OWNER;
     const folders = [...repositories, ...submodules.filter((git) => !isWithout(git))].map(worktreesOf);
     const isHere = new Set(WorktreeCheck.open.size === 0 ? [] : [...repositories, ...submodules].map(({ path }) => path));
@@ -391,7 +448,7 @@ export class WorktreeCheck {
       const before = text === null ? undefined : others.find((check) => check.isWrongForAll(repository, text));
       return [repository, before ? before.shared.get(repository) ?? null : text];
     }));
-    return { folders, all, shared, rights, submodules: without };
+    return { folders, all, shared, rights, submodules: without, reach };
   }
 
   /** Puts right what is wrong. Until the command has ended, Git may be about to write one of the files. */
@@ -514,6 +571,7 @@ export class WorktreeCheck {
       this.notes.add(`${folder} was put back: it belongs to a worktree that this command can't change.`);
     }
     if (known && this.closed(known) === 'all') return;
+    this.lookForRebase(folder, known);
     if (!isLast && this.seen.get(folder) === stampsIn(folder)) return;
     const closedBefore = this.openFiles(folder, known);
     let wrong: readonly Correction[] = [];
@@ -537,6 +595,52 @@ export class WorktreeCheck {
       for (const name of ['gitdir', 'config.worktree'] as const) this.noteIfLost(join(folder, name), known.texts[name]);
     }
     if (wrong.length === 0) this.seen.set(folder, closedBefore.length > 0 ? stampsIn(folder) : before);
+  }
+
+  /**
+   * Notes a rebase that runs something in a worktree that was made while the command ran, and that the command can't change. The
+   * person or another chat can have begun it, or the command has made it up.
+   */
+  private lookForRebase(folder: string, known: KnownWorktree | undefined): void {
+    // Once the command has ended, it is not about that any more.
+    if (this.leftWrong) return;
+    const number = numberOf(folder);
+    const wasThere = known !== undefined && (known.number === '' || known.number === number);
+    // One without files can just have been in the making when the command started. All others were closed, or are the command's.
+    if (wasThere && (known?.isOwn || known?.pointer !== null)) return;
+    const at = join(folder, REBASE);
+    const begun = lookAtPlace(at);
+    let top = this.newOnes.get(number);
+    if (top === undefined || (top === null && begun)) {
+      const pointer = pointerIn(folder, textOf(join(folder, 'gitdir')));
+      if (pointer === null || ledTo(pointer) !== folder) return;
+      top = this.mayWrite(pointer) ? null : dirname(pointer);
+      this.newOnes.set(number, top);
+    }
+    if (!begun || top === null || (wasThere && begun.ctimeMs < this.worktrees.rights.since)) return;
+    const files = STEPS.map((name) => join(at, name));
+    const stamp = orNull(() => files.map(stampOf).join()) ?? 'closed';
+    if (this.stepsSeen.get(number) === stamp) return;
+    this.stepsSeen.set(number, stamp);
+    // Null if the command has closed the folder.
+    const texts = files.map((file) => orNull(() => textOf(file, Infinity) ?? ''));
+    const commands = texts.flatMap((text) => commandsIn(plain(text) ?? ''));
+    if (commands.length > 0 || texts.some((text) => typeof text !== 'string')) this.rebases.set(number, { at, top, commands });
+  }
+
+  /** What to say about each of them. */
+  private rebaseNotes(): readonly string[] {
+    return Array.from(this.rebases.values(), ({ at, top, commands }) => {
+      const isThere = orNull(() => lstatSync(at)) !== null;
+      const command = commandToRead(commands[0] ?? '');
+      const steps = commands.length === 0
+        ? `GoodVibes ${isThere ? "can't" : 'could not'} read its steps.`
+        : commands.length === 1
+          ? `One of its steps ${isThere ? 'is' : 'was'} to run "${command}".`
+          : `${commands.length} of its steps ${isThere ? 'are' : 'were'} to run commands, such as "${command}".`;
+      return `While this command ran, a rebase was begun in ${top}, a worktree that this command does not work in${isThere ? '' : '. It is over by now'}. ${steps}${
+        isThere ? ' If neither you nor another chat began it, end it there with "git rebase --quit", which runs nothing.' : ''}`;
+    });
   }
 
   /**
@@ -597,9 +701,10 @@ export class WorktreeCheck {
     this.look(true);
     // Another program may have been at work there.
     if (this.failed.size > 0) this.look(true);
-    const notes = [...this.notes, ...[...this.failed].map(([path, err]) =>
+    const notes = [...this.notes, ...this.rebaseNotes(), ...[...this.failed].map(([path, err]) =>
       `What this command has changed in ${path} could not be put right (${err instanceof Error ? err.message : String(err)}), and Git may follow it. It is tried again before the next command.`)];
     this.notes.clear();
+    this.rebases.clear();
     this.leftWrong = new Set(this.failed.keys());
     if (this.failed.size === 0) {
       WorktreeCheck.open.delete(this);
@@ -627,6 +732,7 @@ export class WorktreeCheck {
       shared: [...this.shared].flatMap(([repository, text]) => (text === null ? [] : [[repository, text] as const])),
       modes: this.worktrees.rights.noted(),
       since: this.worktrees.rights.since,
+      reach: this.worktrees.reach,
       leftWrong: this.leftWrong ? [...this.leftWrong] : null,
     };
     return JSON.stringify(noted);
@@ -663,6 +769,7 @@ export class WorktreeCheck {
       shared: new Map([...noted.folders.map((folder) => [dirname(folder), null] as const), ...noted.shared]),
       submodules,
       rights,
+      reach: noted.reach,
     }, ({ folder }) => (goesOn && closed.get(folder)) || 'nothing', goesOn);
     check.leftWrong = noted.leftWrong ? new Set(noted.leftWrong) : undefined;
     check.isLate = true;
@@ -708,6 +815,10 @@ function readNoted(text: string): Noted {
     const [path, value]: readonly unknown[] = Array.isArray(entry) ? entry : [];
     return isText(path) && is(value) ? [[path, value] as const] : [];
   });
+  const reached = (name: keyof Reach): readonly string[] => {
+    const value = valueIn(valueIn(parsed, 'reach'), name);
+    return Array.isArray(value) ? value.filter(isText) : [];
+  };
   return {
     folders: listIn('folders').filter(isText),
     unchanged: Number(valueIn(parsed, 'unchanged') ?? 0),
@@ -726,6 +837,7 @@ function readNoted(text: string): Noted {
     shared: pairsIn('shared', isNoted),
     modes: pairsIn('modes', (value): value is number => typeof value === 'number'),
     since: Number(valueIn(parsed, 'since') ?? 0),
+    reach: { open: reached('open'), closed: reached('closed'), around: reached('around'), closedAround: reached('closedAround') },
     leftWrong: valueIn(parsed, 'leftWrong') === null ? null : listIn('leftWrong').filter(isText),
   };
 }

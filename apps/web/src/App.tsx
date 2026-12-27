@@ -583,6 +583,8 @@ export function App() {
     if (isMobileViewport(960)) {
       setSidebarOpen(false);
     }
+    // On a phone the side panel covers the page
+    if (isMobileViewport(900)) setInspectorOpen(false);
     const targetHash = `#/${dest}`;
     if (window.location.hash !== targetHash) {
       try {

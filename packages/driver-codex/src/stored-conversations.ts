@@ -13,7 +13,7 @@ import {
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import { Pace } from '@goodvibes/sandbox';
-import { positionOf, readAddedTurns } from './added-turns.ts';
+import { positionOf, readAddedTurns, resultsOfCalls } from './added-turns.ts';
 import { CodexRefusalError, type CodexAppServer } from './app-server.ts';
 import { record, words, type Fields } from './fields.ts';
 import { asTyped, putTurn } from './stored-turns.ts';
@@ -69,7 +69,8 @@ export class CodexStoredConversations implements StoredConversations {
     const threadId = left.sessionId;
     const readAt = await writtenAt(words((await this.about(threadId))?.['path']));
     const ofTurns = idsOfTurns(left.turns);
-    return readAddedTurns({ ask: this.ask, threadId, cwd, known, readAt, isKnown: (id) => ofTurns.has(id) });
+    const added = await readAddedTurns({ ask: this.ask, threadId, cwd, known, readAt, isKnown: (id) => ofTurns.has(id) });
+    return left.openCalls?.length ? { ...added, results: await resultsOfCalls(this.ask, threadId, left.openCalls, cwd) } : added;
   }
 
   isOver(): boolean {

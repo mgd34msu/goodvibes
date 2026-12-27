@@ -2,12 +2,21 @@
  * The turns the user has added to a thread in Codex itself. While a program of GoodVibes has the thread open, Codex lets no
  * other write in it: it is asked when it is opened and while it has let go of the thread, or a Codex that only reads.
  */
-import { hasNewTurn, StoredMessages, type AddedMessages, type KnownPosition } from '@goodvibes/driver-core';
+import {
+  hasNewTurn,
+  StoredMessages,
+  type AddedMessages,
+  type DriverCallOutcome,
+  type DriverCallResult,
+  type DriverOpenCall,
+  type KnownPosition,
+} from '@goodvibes/driver-core';
 import { Pace } from '@goodvibes/sandbox';
 import type { Fields } from './fields.ts';
 import { putTurn } from './stored-turns.ts';
 import { newestTurnIn, recordOf } from './thread-record.ts';
-import { time, turnsOf, type AskCodex } from './thread-turns.ts';
+import { records, time, turnsOf, type AskCodex } from './thread-turns.ts';
+import { ENDED_WITH_CODEX, leftCommandResult } from './tool-display.ts';
 
 const endOf = (turn: Fields): number => time(turn['completedAt']) ?? time(turn['startedAt']) ?? 0;
 
@@ -54,6 +63,24 @@ export async function readAddedTurns({
     unfinished: [],
     position: newest ? positionOf(newest, readAt) : { ...known, at: Math.max(known.at, readAt ?? 0) },
   };
+}
+
+/** What became of commands the thread was left with, now that the Codex which ran them has ended. */
+export async function resultsOfCalls(ask: AskCodex, threadId: string, calls: readonly DriverOpenCall[], cwd: string): Promise<readonly DriverCallResult[]> {
+  const turnIds = new Map(calls.map(({ callId, nativeId }) => [callId, nativeId]));
+  const results = new Map<string, DriverCallOutcome>();
+  if (calls.length > 0) {
+    for await (const turn of turnsOf(ask, threadId, { from: 'newest', atFirst: 1 })) {
+      const stored = new Map(records(turn['items']).map((item) => [item['id'], item]));
+      for (const [callId, turnId] of turnIds) {
+        const item = stored.get(callId);
+        // A command Codex had no time to store ended with it.
+        if (item || turnId === turn['id']) results.set(callId, item ? leftCommandResult(item, cwd, true) : ENDED_WITH_CODEX);
+      }
+      if (results.size === turnIds.size) break;
+    }
+  }
+  return calls.map(({ callId }) => ({ callId, ...(results.get(callId) ?? ENDED_WITH_CODEX) }));
 }
 
 /** Whether the thread has gone on since, by Codex' record of it. One that has no record there is read when it is opened. */

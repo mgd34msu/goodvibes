@@ -1981,7 +1981,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                       if (seenThrough !== undefined && !live.daemonStopped) cutOffWork.continueBackgroundWork(ctx.session.id, seenThrough);
                     },
                     onLateResult: ({ callId, status, ...rest }) => {
-                      if (!live.daemonStopped) engine.emitLateToolResult(ctx.session.id, callId, status, rest);
+                      if (live.daemonStopped) return;
+                      engine.emitLateToolResult(ctx.session.id, callId, status, rest);
+                      // Should GoodVibes end now, nobody asks for this result once more.
+                      idleDriverSessions.rememberCurrent(ctx.session.id, driver.id);
                     },
                     onOwnTurn: (turn) => ownTurns.begin(ctx.session.id, driver.id, turn),
                     onUsageOutsideTurn: (usage) => {

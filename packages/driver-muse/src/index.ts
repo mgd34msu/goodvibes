@@ -1762,7 +1762,7 @@ export class MuseAgentDriver implements AgentDriver {
         // Resumed session already retains its history on the agent; avoid duplicating handoff context on Turn 1
         handoffPrefix = '';
         knownTurns.reopened(sessionOpts.resumeKnown);
-        for (const callId of sessionOpts.resumeOpenCalls ?? []) lostCalls.add(callId);
+        for (const { callId } of sessionOpts.resumeOpenCalls ?? []) lostCalls.add(callId);
       }
       museSessionId = (started ? extractParamSessionId(started) : undefined)
         ?? (resumed ? sessionOpts.resumeSessionId : undefined)
@@ -1820,7 +1820,7 @@ export class MuseAgentDriver implements AgentDriver {
       lastHeardAt: () => heardAt,
       commands: () => [COMPACT_COMMAND],
       resumeState: () => (museSessionId
-        ? { sessionId: museSessionId, known: knownTurns.position, openCalls: [...lostCalls, ...left] }
+        ? { sessionId: museSessionId, known: knownTurns.position, openCalls: [...lostCalls, ...left].map((callId) => ({ callId })) }
         : undefined),
       readAdded: async (): Promise<AddedMessages | undefined> => {
         if (closed || disconnected || activeTurn || ownReplies.hasWork) return undefined;

@@ -4,7 +4,7 @@
  */
 import { z } from 'zod';
 import { isWaitRow, partsOf, partTexts, type AttachmentRecord, type MessagePart, type MessageRecord, type ToolActivitySummary } from '@goodvibes/contracts';
-import { boundToolImages, type ContextEditEntry, type ConversationMessage } from '@goodvibes/driver-native';
+import { boundToolImages, fillerBefore, type ContextEditEntry, type ConversationMessage } from '@goodvibes/driver-native';
 import {
   addModelMessages,
   changeModelMessages,
@@ -150,7 +150,8 @@ function* readConversation(sink: EventSink, dataDir: string, sessionId: string, 
     read.add(turnId);
     for (const m of keptTurn(sink, { sessionId, turnId }, messages, parts, messageOf, contentOf)) conversation.push(m);
   }
-  return conversation;
+  // The chat has no filler after a summary.
+  return conversation.flatMap((m, i) => (m.id !== undefined && byId.get(m.id)?.isSummary ? [m, ...fillerBefore(conversation[i + 1])] : [m]));
 }
 
 /** A summary holds the message of this edit, or keeps it as the edit made it. So only undoing the summary changes what the model has of it. */
@@ -266,7 +267,7 @@ function fromStoredMessage(sink: EventSink, m: MessageRecord): ConversationMessa
   if (!m.content.trim() && !m.attachments?.length) return [];
   // An outside program went on by itself. The model still needs something to stand between two replies.
   if (m.ownTurn) return [{ id: m.id, role: 'user', content: `[The user did not write this. ${m.content}]`, written: '' }];
-  return [{ id: m.id, role: m.role, content: m.content, ...(m.attachments?.length ? { attachments: m.attachments } : {}) }];
+  return [{ id: m.id, role: m.isSummary ? 'user' : m.role, content: m.content, ...(m.attachments?.length ? { attachments: m.attachments } : {}) }];
 }
 
 /**
@@ -365,6 +366,7 @@ const MovedMessageSchema = z.object({
     partOf: z.number().optional(),
   })).optional(),
   hadImages: z.boolean().optional(),
+  isFiller: z.boolean().optional(),
 }) satisfies z.ZodType<KeptMessage>;
 
 /** What the model was given in a turn of a session that moves to another machine, or a part of it. */

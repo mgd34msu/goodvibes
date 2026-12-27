@@ -64,6 +64,18 @@ function correctClaudeCodeCosts(db: Database): void {
 /** `UsageLedger` keeps the ledger now, for every user, and has taken over what was in this one. */
 const DROP_LEDGER = 'DROP TABLE mod_usage_ledger';
 
+/** The measurements that wait to be sent. */
+export const MOD_OBSERVE_WAITING_DDL = `
+  CREATE TABLE mod_observe_waiting (
+    id INTEGER PRIMARY KEY,
+    signal TEXT NOT NULL,
+    payload TEXT NOT NULL
+  );
+  CREATE INDEX idx_observe_waiting ON mod_observe_waiting(signal, id);
+`;
+/** 200 was there by itself: neither app lets anybody set it. A program that is away for a day misses more than that. */
+const ROOM_FOR_MORE = 'UPDATE mod_observe_otlp_config SET max_queue_size = 100000 WHERE max_queue_size = 200';
+
 export const MOD_OBSERVE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -85,6 +97,15 @@ export const MOD_OBSERVE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: DROP_LEDGER,
     up(db: Database): void {
       db.exec(DROP_LEDGER);
+    },
+  },
+  {
+    version: 4,
+    name: 'mod_observe_v4_waiting_measurements',
+    checksumSource: `${MOD_OBSERVE_WAITING_DDL}\n${ROOM_FOR_MORE}`,
+    up(db: Database): void {
+      runStatements(db, MOD_OBSERVE_WAITING_DDL);
+      db.exec(ROOM_FOR_MORE);
     },
   },
 ];

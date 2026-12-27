@@ -43,7 +43,7 @@ export async function rewoundCopy(server: OpenCodeServer, input: {
     await discardBody(forked);
     return undefined;
   }
-  const { id } = await readBoundedJsonStrict(forked, MAX_SESSION_JSON_BYTES, 'OpenCode copy') as { readonly id?: unknown };
+  const { id } = await readBoundedJsonStrict(forked, MAX_SESSION_JSON_BYTES, 'OpenCode') as { readonly id?: unknown };
   const sessionId = typeof id === 'string' ? id.trim() : '';
   if (!sessionId) return undefined;
   const encodedCopyId = encodeSafePathSegment(sessionId, 'sessionId');

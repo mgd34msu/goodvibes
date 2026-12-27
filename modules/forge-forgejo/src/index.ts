@@ -205,7 +205,7 @@ export class ForgejoService {
         throw new Error(serviceMoved('Forgejo', resp.status));
       }
       if (!resp.ok) throw await serviceRefusal('Forgejo', resp, (said) => redactKnownValues(said, [token]));
-      const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_FJ_RESPONSE_BYTES, 'Forgejo response');
+      const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_FJ_RESPONSE_BYTES, 'Forgejo');
       return readPage ? readPage(json, resp.headers) : json as T;
     } catch (err) {
       if (err instanceof RefusedError) throw err;

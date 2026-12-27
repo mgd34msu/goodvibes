@@ -15,7 +15,7 @@ async function readCommands(server: OpenCodeServer, path: string): Promise<reado
     await discardBody(resp);
     return [];
   }
-  const body = await readBoundedJsonStrict(resp, MAX_COMMAND_LIST_JSON_BYTES, 'OpenCode commands');
+  const body = await readBoundedJsonStrict(resp, MAX_COMMAND_LIST_JSON_BYTES, 'OpenCode');
   const list = Array.isArray(body) ? body : asRecord(body)?.['data'];
   return Array.isArray(list) ? list : [];
 }

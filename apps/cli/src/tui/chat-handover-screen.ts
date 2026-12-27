@@ -24,7 +24,7 @@ import {
   type MovesNow,
   type WantedMove,
 } from '@goodvibes/client-runtime/chat-handover';
-import { firstChars, typedSecret, unrefTimer, type SessionRecord } from '@goodvibes/contracts';
+import { firstChars, typedSecret, unrefTimer, whyNotIdle, type SessionRecord } from '@goodvibes/contracts';
 import { SAID_ELSEWHERE_MS } from './below-chat.ts';
 import { FilePicker } from './file-picker.ts';
 import { sessionEntries } from './found-chats.ts';
@@ -276,9 +276,9 @@ class HandoverScreen extends PagesScreen<Page> {
   }
 
   private moveView(): View {
-    const { links, problem, chosen, session: { status } } = this;
-    if (status === 'closed' || status === 'suspended') {
-      return { title: WORDS.move, lines: [{ text: 'This chat is closed, so it can\'t move. You can save it as a file.' }], rows: [] };
+    const { links, problem, chosen, session } = this;
+    if (session.status === 'closed' || session.status === 'suspended') {
+      return { title: WORDS.move, lines: [{ text: `${whyNotIdle(session)} You can save it as a file.` }], rows: [] };
     }
     return {
       title: WORDS.move,

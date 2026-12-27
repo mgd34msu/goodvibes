@@ -262,6 +262,7 @@ export type WorkspaceModalKind =
   | 'ssh'
   | 'cluster'
   | 'forges'
+  | 'jira'
   | 'board'
   | 'proposals'
   | 'triggers'

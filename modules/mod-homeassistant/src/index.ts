@@ -48,7 +48,7 @@ export interface HomeAssistantClientOptions {
   readonly taintLedger?: HomeAssistantTaintLedgerPort | undefined;
   readonly secretStore?: HomeAssistantSecretStorePort | undefined;
   /** The server that a saved token was saved for. */
-  readonly serverOfToken?: ((key: string) => string | undefined) | undefined;
+  readonly serverOfToken?: ((key: string) => Promise<string | undefined> | string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly db?: Database | undefined;

@@ -1,9 +1,21 @@
-/** Issues on Jira: first the open ones of the user, then what they look for. */
+/** Issues on Jira: first the open ones of the user, then what they look for, and a new one. */
 import { useId, useRef, useState } from 'react';
-import { filledIn, type AccessField, type GoodVibesClient } from '@goodvibes/client-runtime';
+import {
+  createJiraIssue,
+  JIRA_SIGN_IN,
+  jiraProjectsOf,
+  jiraSignInOf,
+  jiraTypeOf,
+  jqlFor,
+  MY_OPEN_JIRA_ISSUES,
+  readJiraIssues,
+  type GoodVibesClient,
+  type JiraIssue,
+  type JiraIssueTypes,
+} from '@goodvibes/client-runtime';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { takenOut, useKeptForm, useSending } from '../lib/kept-form.ts';
-import { useReadingByItself, type WhyRead } from '../lib/readings.ts';
+import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useForgeList } from '../lib/use-forge-list.ts';
 import { useReturns } from '../lib/use-project-remotes.ts';
@@ -13,42 +25,9 @@ import { ReadingLine } from './ReadingLine.tsx';
 import { SignInDetails } from './SignInDetails.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 
-interface JiraIssue {
-  readonly id: string;
-  readonly key: string;
-  readonly summary: string;
-  readonly status: string;
-  readonly url?: string | undefined;
-}
-
-const SIGN_IN: readonly AccessField[] = [
-  { key: 'JIRA_BASE_URL', label: 'Address of your Jira', help: 'As https://your-team.atlassian.net.' },
-  { key: 'JIRA_EMAIL', label: 'Your email address there', help: 'Leave it empty for a Jira on a server of your own.' },
-  { key: 'JIRA_API_TOKEN', label: 'API token', isSecret: true },
-];
-
-/** A Jira of one's own wants the token alone, so an email address that is saved for another Jira goes with the old address. */
-function signInOf(typed: Readonly<Record<string, string>>): Readonly<Record<string, string | null>> {
-  const entered = filledIn(typed);
-  const { JIRA_BASE_URL: address, JIRA_EMAIL: email } = entered;
-  const isOwn = address !== undefined && URL.canParse(address) && !/\.atlassian\.(?:net|com)$/i.test(new URL(address).hostname);
-  return isOwn && email === undefined ? { ...entered, JIRA_EMAIL: null } : entered;
-}
+const CHANGED: WhyRead = { isByPerson: true, isChanged: true };
 
 const issueId = ({ id }: JiraIssue): string => id;
-
-const MINE = 'assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC';
-
-/** What is looked for, in the language of Jira: that can be typed too, or the key of an issue, or just words. */
-export function jqlFor(typed: string): string {
-  const text = typed.trim();
-  if (text === '') return MINE;
-  if (/^[a-z][a-z0-9_]*-\d+$/i.test(text)) return `key = ${text.toUpperCase()}`;
-  if (/[=~<>]|\b(?:in|not in)\s*\(|\b(?:is|was|changed)\b.*\b(?:empty|null|by|after|before|during|from|to)\b|\border\s+by\b/i.test(text)) return text;
-  // Signs have a meaning of their own in a search for words.
-  const words = text.replace(/[^\p{L}\p{M}\p{N}_.@'-]+/gu, ' ').trim();
-  return words === '' ? MINE : `text ~ "${words}" ORDER BY updated DESC`;
-}
 
 export function JiraIssues({ client, isConnected, hostId, onNotify }: {
   readonly client: GoodVibesClient | null;
@@ -59,22 +38,40 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
   const [typed, type] = useKeptForm(hostId, 'jira');
   const [search, setSearch] = useState('');
   /** What is shown; `presses` counts how often the person asked. */
-  const [asked, setAsked] = useState({ jql: MINE, presses: 0 });
+  const [asked, setAsked] = useState({ jql: MY_OPEN_JIRA_ISSUES, presses: 0 });
   const answered = useRef(0);
-  const { tellError } = useClientCalls(client, onNotify);
+  /** What an issue can be in the projects that were asked, by their keys. */
+  const [typesOf, setTypesOf] = useState<Readonly<Record<string, JiraIssueTypes | undefined>>>({});
+  const [isTypingProject, setTypingProject] = useState(false);
+  const { readings, read } = useReadings(client);
+  const { tellError } = useClientCalls(client, onNotify, () => setTypesOf({}));
   const [isSending, send] = useSending(`${hostId}:jira`, onNotify);
   const suggestions = useId();
   const { jql, presses } = asked;
   const issues = useForgeList<JiraIssue>(issueId, client, `jira ${jql}`);
-  const load = (why: WhyRead): Promise<void> => issues.load(async (from, cursor) => {
-    const { issues: items, nextCursor } = await from.call<{ readonly issues: readonly JiraIssue[]; readonly nextCursor?: string }>('jira.issues.search', { jql, cursor });
-    return { items, nextCursor };
-  }, why);
+  const load = (why: WhyRead): Promise<void> => (
+    issues.load((from, cursor) => readJiraIssues((method, params) => from.call(method, params), jql, cursor), why)
+  );
   useReadingByItself(client, isConnected, undefined, (why) => {
     const isByPerson = answered.current !== presses;
     answered.current = presses;
     void load(isByPerson ? { isByPerson, isChanged: true } : why);
   }, `${jql} ${presses} ${useReturns()}`);
+
+  const projects = jiraProjectsOf(issues.items);
+  const project = typed['project'] ?? (projects.length === 1 ? projects[0] ?? '' : '');
+  const projectKey = project.trim().toUpperCase();
+  /** The project whose types are read. Nobody means the one whose key is only half typed. */
+  const chosenProject = isTypingProject && !projects.includes(projectKey) ? '' : projectKey;
+  const loadTypes = (why: WhyRead): void => {
+    if (chosenProject === '') return;
+    void read<JiraIssueTypes>(chosenProject, 'jira.issueTypes.list', { projectKey: chosenProject }, (types) => setTypesOf((all) => ({ ...all, [chosenProject]: types })), why);
+  };
+  useReadingByItself(client, isConnected, undefined, loadTypes, chosenProject);
+  const loadAll = (): void => {
+    void load(CHANGED);
+    loadTypes(CHANGED);
+  };
 
   if (issues.reading?.isOff) {
     return (
@@ -82,23 +79,25 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
         client={client}
         call={(method, params, options) => client?.call(method, params, options) ?? Promise.resolve()}
         moduleId="tracker-jira"
-        onOn={() => void load({ isByPerson: true, isChanged: true })}
+        onOn={loadAll}
         onError={tellError}
       >
         Jira is switched off.
       </SwitchedOff>
     );
   }
-  const projects = [...new Set(issues.items.map(({ key }) => key.replace(/-\d+$/, '')))];
-  const project = typed['project'] ?? (projects.length === 1 ? projects[0] ?? '' : '');
+  const types = typesOf[projectKey];
+  const typesReading = readings[chosenProject];
+  const issueType = types && jiraTypeOf(types, typed['type']);
+  const parent = typed['parent'] ?? '';
   const title = typed['title'] ?? '';
-  const isReady = project.trim() !== '' && title.trim() !== '';
+  const isReady = projectKey !== '' && title.trim() !== '' && (!issueType?.isSubtask || parent.trim() !== '');
   const isSignInNeeded = issues.reading?.code === 'SIGN_IN_NEEDED';
   const create = (): void => {
     if (!client || !isReady) return;
     const isOut = takenOut({ title });
     void send(async () => {
-      const { key } = await client.call<JiraIssue>('jira.issues.create', { projectKey: project.trim(), summary: title.trim() });
+      const { key } = await createJiraIssue((method, params) => client.call(method, params), { project, title, type: typed['type'], parent }, types);
       type(isOut);
       void load({ isChanged: true });
       return `Created the issue ${key}: ${title.trim()}`;
@@ -126,10 +125,10 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
           />
           <button type="submit" className="gv-btn">Search</button>
         </form>
-        <strong>{jql === MINE ? 'Your Open Issues' : 'Issues Found'}{forgeListCount(issues)}</strong>
+        <strong>{jql === MY_OPEN_JIRA_ISSUES ? 'Your Open Issues' : 'Issues Found'}{forgeListCount(issues)}</strong>
         {/* What helps without a sign-in is the form for it, which is open then. */}
         {issues.reading && <ReadingLine reading={issues.reading} what="The issues" onLoad={isSignInNeeded ? undefined : issues.goOn} />}
-        <ForgeListRows list={{ ...issues, reading: undefined }} noun="issues" none={jql === MINE ? 'No open issue is assigned to you.' : 'No issue fits.'}>
+        <ForgeListRows list={{ ...issues, reading: undefined }} noun="issues" none={jql === MY_OPEN_JIRA_ISSUES ? 'No open issue is assigned to you.' : 'No issue fits.'}>
           {({ key, summary, status, url }) => (
             <button type="button" className="gv-nav-item" style={{ whiteSpace: 'normal' }} disabled={!url} onClick={() => { if (url) void openExternalUrl(url); }}>
               <span style={{ overflowWrap: 'anywhere' }}><strong>{key}</strong> {summary}</span>
@@ -148,6 +147,7 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
           }}
         >
           <strong>New Issue on Jira</strong>
+          {typesReading && !isSignInNeeded && <ReadingLine reading={typesReading} what="The types of issues" onLoad={() => loadTypes({ isByPerson: true })} />}
           <div className="gv-row-wrap">
             <input
               {...AS_TYPED}
@@ -157,10 +157,43 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
               placeholder="Project, as ENG"
               list={suggestions}
               value={project}
-              onChange={(event) => type(() => ({ project: event.target.value }))}
-              onBlur={() => { if (!typed['project']?.trim()) type(() => ({ project: undefined })); }}
+              onChange={(event) => {
+                setTypingProject(true);
+                // Another project has other types and other issues.
+                type(() => ({ project: event.target.value, type: undefined, parent: undefined }));
+              }}
+              onBlur={() => {
+                setTypingProject(false);
+                if (!typed['project']?.trim()) type(() => ({ project: undefined }));
+              }}
             />
             <datalist id={suggestions}>{projects.map((key) => <option key={key} value={key} />)}</datalist>
+            <select
+              className="gv-select"
+              style={{ maxWidth: '100%' }}
+              aria-label="Type of the new issue"
+              value={issueType?.id ?? ''}
+              disabled={!types}
+              onChange={(event) => {
+                const isSubtask = types?.issueTypes.find(({ id }) => id === event.target.value)?.isSubtask;
+                type(() => ({ type: event.target.value, ...(isSubtask ? {} : { parent: undefined }) }));
+              }}
+            >
+              {types
+                ? types.issueTypes.map(({ id, name }) => <option key={id} value={id}>{name}</option>)
+                : <option value="">{chosenProject === '' || typesReading ? 'Type' : 'Loading…'}</option>}
+            </select>
+            {issueType?.isSubtask && (
+              <input
+                {...AS_TYPED}
+                className="gv-input"
+                style={{ width: 190 }}
+                aria-label="Key of the issue it belongs to, such as ENG-12"
+                placeholder="Belongs to, as ENG-12"
+                value={parent}
+                onChange={(event) => type(() => ({ parent: event.target.value }))}
+              />
+            )}
             <input
               className="gv-input"
               style={{ flex: 1, minWidth: 160 }}
@@ -172,15 +205,7 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
             <button type="submit" className="gv-btn gv-btn-accent" disabled={!client || isSending || !isReady}>{isSending ? 'Creating…' : 'Create Issue'}</button>
           </div>
         </form>
-        <SignInDetails
-          client={client}
-          service="Jira"
-          fields={SIGN_IN}
-          isNeeded={isSignInNeeded}
-          toSave={signInOf}
-          onSaved={() => void load({ isByPerson: true, isChanged: true })}
-          onNotify={onNotify}
-        />
+        <SignInDetails client={client} service="Jira" fields={JIRA_SIGN_IN} isNeeded={isSignInNeeded} toSave={jiraSignInOf} onSaved={loadAll} onNotify={onNotify} />
       </div>
     </div>
   );

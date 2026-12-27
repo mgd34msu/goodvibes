@@ -1,6 +1,6 @@
 import type * as net from 'node:net';
 import type * as tls from 'node:tls';
-import { partHasLineBreak, partsNotRead, type PdfQuestion } from '@goodvibes/contracts';
+import { partHasLineBreak, partsNotRead, type OutsideKey, type PdfQuestion } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ReadApart } from '@goodvibes/kernel';
 import type { UntrustedContentLedger } from '@goodvibes/policy';
@@ -83,9 +83,15 @@ export interface EmailTransportOptions {
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+  /** What is known of a key, or of what a reference leads to, that another password manager keeps, without waiting for that one. */
+  readonly outsideKey?: ((key: string) => OutsideKey | undefined) | undefined;
+  /** Calls `listener` when `outsideKey` can say something else than before, until what it returns is called. */
+  readonly onOutsideKeys?: ((listener: () => void) => () => void) | undefined;
   readonly secretStore?: EmailSecretStorePort | undefined;
-  /** The server that a saved password was saved for. */
+  /** The server that a saved password was saved for. Refuses while another password manager has not given its address. */
   readonly serverOfToken?: ((key: string) => string | undefined) | undefined;
+  /** The same for where there is time to wait for that one. */
+  readonly serverOfTokenAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -349,12 +355,6 @@ export function formatDecodedAddressHeader(rawHeader: string): string {
     return `"${escaped}"`;
   }
   return decoded;
-}
-
-export function isBoundedJsonOversizeOrParseError(err: unknown): boolean {
-  if (err instanceof SyntaxError) return true;
-  const msg = err instanceof Error ? err.message : String(err);
-  return /exceeded \d+ byte limit/i.test(msg);
 }
 
 /** A file with its name and kind as they can stand in a mail. How large it may be is up to the mail service it goes out through. */

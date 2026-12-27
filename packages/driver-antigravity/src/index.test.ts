@@ -1,13 +1,17 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AcpSubprocessLike } from '@goodvibes/driver-acp';
+import { writeAntigravitySettings } from './auth.ts';
 import { antigravityEnvironment } from './environment.ts';
 import {
   AntigravityAgentDriver,
+  antigravityProfilePaths,
   normalizeAntigravityModelSlug,
 } from './index.ts';
+import { bringProfileUpToDate } from './profile.ts';
+import { AntigravityRunFolder } from './run-folder.ts';
 import { antigravityLimits } from './usage.ts';
 
 function fakeAgyStub(options?: {
@@ -171,6 +175,36 @@ describe('driver-antigravity (local stub unit tests ONLY — never live agy)', (
     });
     for (const name of ['GEMINI_API_KEY', 'GOOGLE_CLOUD_PROJECT', 'AGY_ACP_ENABLE_OAUTH', 'SSL_CERT_FILE', 'SSH_CONNECTION']) {
       expect(env[name]).toBeUndefined();
+    }
+  });
+
+  test('a link that is put into its folders leads GoodVibes to no file of the person', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'gv-agy-links-'));
+    try {
+      const closed = join(home, 'closed');
+      mkdirSync(closed);
+      writeFileSync(join(closed, 'key'), '{"secret":1}');
+
+      const run = new AntigravityRunFolder(join(home, 'runs'), home);
+      renameSync(run.path, `${run.path}-moved`);
+      symlinkSync(closed, run.path);
+      await run.end();
+      expect(readdirSync(closed)).toEqual(['key']);
+
+      const paths = antigravityProfilePaths(home);
+      bringProfileUpToDate(paths, join(home, '.gemini'));
+      const settings = join(paths.appDataDir, 'settings.json');
+      symlinkSync(join(closed, 'key'), settings);
+      writeAntigravitySettings(paths, { method: 'oauth-personal' });
+      expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ auth: { type: 'oauth-personal' } });
+      expect(readFileSync(join(closed, 'key'), 'utf8')).toBe('{"secret":1}');
+
+      renameSync(paths.appDataDir, `${paths.appDataDir}-moved`);
+      symlinkSync(closed, paths.appDataDir);
+      expect(() => bringProfileUpToDate(paths, join(home, '.gemini'))).toThrow(paths.appDataDir);
+      expect(readdirSync(closed)).toEqual(['key']);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
     }
   });
 

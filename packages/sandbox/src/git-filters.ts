@@ -284,6 +284,7 @@ function sandboxedScript(
     extraRoBinds: outOfSight(program.shown),
     privateTmpDir: join(sessionFolder, 'tmp'),
     sessionFolder,
+    isAwaited: true,
   });
   const script = `exec ${wrapped.cmd.map(quote).join(' ')} "$@"\n`;
   return { script, release: wrapped.release, keepFor: wrapped.keepFor };
@@ -312,7 +313,7 @@ const NOT_SHARED = /^(?:HEAD|commondir|config.*|gitdir|index.*)$/;
  * does: all of it by links, but with settings that GoodVibes has written. A command can change those of the repository at any
  * moment, and Git LFS starts programs that it finds in there. Nothing can be changed in this folder itself.
  */
-function makeCommonFolder(place: PrivateFolder, commonDir: string, settings: readonly string[]): string {
+export function makeCommonFolder(place: PrivateFolder, commonDir: string, settings: readonly string[]): string {
   const folder = place.makeShared('common');
   for (const name of readdirSync(commonDir)) if (!NOT_SHARED.test(name)) symlinkSync(join(commonDir, name), join(folder, name));
   settings.forEach((text, i) => writeFileSync(join(folder, i === 0 ? 'config' : `config.${i}`), Buffer.from(text, 'latin1'), { flag: 'wx', mode: 0o600 }));

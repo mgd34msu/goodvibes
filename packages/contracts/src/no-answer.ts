@@ -52,6 +52,9 @@ export function whyFetchFailed(err: unknown, url: string): string {
   return /[.!?]$/.test(said) ? said : `${said}.`;
 }
 
+/** What came as an answer is something else than was asked for, or broke off. */
+export const sentUnreadable = (who: string, why?: string): string => `${who} sent an answer that can't be read${why ? `: ${why}` : ''}.`;
+
 const SENTENCE = new RegExp([
   String.raw`\bThe address \S{1,300} was not found\.`,
   String.raw`\bThe name \S{1,300} could not be looked up \(`,

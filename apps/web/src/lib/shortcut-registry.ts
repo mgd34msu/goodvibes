@@ -160,7 +160,7 @@ export const SHORTCUT_REGISTRY: readonly ShortcutSpec[] = [
       { key: 'enter', shift: true },
     ],
     displayKeys: 'Enter / Shift+Enter',
-    description: 'Send, or put in the queue while a reply runs / new line',
+    description: 'Send, or put in the queue while a reply runs / new line (on a touch keyboard, Enter is a new line)',
     category: 'Conversation',
     allowInEditable: true,
     allowInTerminal: false,

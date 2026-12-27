@@ -34,6 +34,13 @@ export function ObservabilityOperatorPanel({ client, connected, sessions, onNoti
     if (connected) readSending();
   }, [client, connected, turn]);
   useOnChange([client], () => setSending(undefined));
+  // What waits is sent by itself, and the program that takes it can go away or come back at any time.
+  const isSending = sending?.enabled === true;
+  useEffect(() => {
+    if (!isSending || !connected) return undefined;
+    const timer = setInterval(readSending, 5_000);
+    return () => clearInterval(timer);
+  }, [client, connected, isSending]);
 
   const all = { client, isConnected: connected, call: callWithStepUp, onNotify };
   return (

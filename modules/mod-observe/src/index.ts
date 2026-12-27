@@ -41,6 +41,7 @@ import {
   buildOtlpTracesPayload,
   generateSpanId,
   generateTraceId,
+  MOST_WAITING,
   normalizeSpanId,
   normalizeTraceId,
   OTLP_HEADER_KEY,
@@ -156,6 +157,8 @@ export class ObserveService {
   };
   /** The two tables of a screen ask at the same time, and are worked out from the same decisions. */
   private readonly decisionsBeingRead = new Map<number, Promise<LoggedDecisions>>();
+  /** Why 1Password did not give the key. A new one each time that it may be asked again. */
+  private keyAnswer: { problem?: unknown } = {};
 
   constructor(
     private readonly db: Database,
@@ -182,6 +185,7 @@ export class ObserveService {
     let exporter: OtlpExporter;
     try {
       exporter = new OtlpExporter({
+        db,
         config: savedOtlp,
         fetchImpl: opts.fetchImpl,
         getAuthHeaderAsync,
@@ -190,6 +194,7 @@ export class ObserveService {
     } catch {
       // Fail-safe: never crash ObserveService startup if a persisted OTLP endpoint is corrupted or newly disallowed
       exporter = new OtlpExporter({
+        db,
         config: {
           ...savedOtlp,
           enabled: false,
@@ -222,12 +227,32 @@ export class ObserveService {
     { getOtlpAuthHeader, getOtlpAuthHeaderAsync }: ObserveServiceOptions,
   ): Promise<string | undefined> {
     const store = this.secretStore;
-    if (!store?.has?.(OTLP_HEADER_KEY)) return getOtlpAuthHeaderAsync ? getOtlpAuthHeaderAsync() : getOtlpAuthHeader?.();
+    if (!store?.has?.(OTLP_HEADER_KEY)) return this.askForKey(async () => (getOtlpAuthHeaderAsync ? getOtlpAuthHeaderAsync() : getOtlpAuthHeader?.()));
     const isFor = store.savedFor?.(OTLP_HEADER_KEY);
     if (isFor && !isAtServerOf(goesTo, isFor)) return undefined;
-    const saved = await store.getAsync(OTLP_HEADER_KEY);
+    const saved = await this.askForKey(() => store.getAsync(OTLP_HEADER_KEY));
     if (saved === undefined) throw new Error(cantBeRead(OTLP_HEADER_KEY));
     return saved;
+  }
+
+  /**
+   * What waits is tried again all the time, and 1Password can open a window each time that it is asked while it is locked.
+   * So after it did not give the key, it is asked again when there is something new to send, or when the person wants it.
+   */
+  private async askForKey(ask: () => Promise<string | undefined>): Promise<string | undefined> {
+    const answer = this.keyAnswer;
+    if (answer.problem !== undefined) throw answer.problem;
+    try {
+      return await ask();
+    } catch (err) {
+      answer.problem = err;
+      throw err;
+    }
+  }
+
+  private enqueue(...item: Parameters<OtlpExporter['enqueue']>): void {
+    this.keyAnswer = {};
+    this.otlp.enqueue(...item);
   }
 
   private loadOtlpConfig(): Partial<OtlpConfig> | undefined {
@@ -333,7 +358,7 @@ export class ObserveService {
     }
     const { id, recordedAt } = this.ledger.recordUsage(input);
     if (this.otlp.getConfig().enabled) {
-      this.otlp.enqueue(
+      this.enqueue(
         'metrics',
         this.buildOtlpDeltaMetricsPayload({
           startMs: recordedAt,
@@ -353,7 +378,7 @@ export class ObserveService {
     const more = costUsd - this.ledger.recordCost(id, costUsd);
     if (!this.otlp.getConfig().enabled || !(more > 0)) return;
     const now = Date.now();
-    this.otlp.enqueue('metrics', this.buildOtlpDeltaMetricsPayload({ startMs: now, endMs: now, inputTokens: 0, outputTokens: 0, costUsd: recordedCost(more) }));
+    this.enqueue('metrics', this.buildOtlpDeltaMetricsPayload({ startMs: now, endMs: now, inputTokens: 0, outputTokens: 0, costUsd: recordedCost(more) }));
   }
 
   private buildLogRedactionContext(): ExportRedactionContext {
@@ -433,7 +458,7 @@ export class ObserveService {
     `).run(MAX_PERSISTED_SPANS);
 
     if (!this.disposed && this.otlp.getConfig().enabled) {
-      this.otlp.enqueue(
+      this.enqueue(
         'traces',
         buildOtlpTracesPayload([record], this.otlp.getConfig().serviceName, GOODVIBES_VERSION, redactionCtx),
       );
@@ -498,6 +523,7 @@ export class ObserveService {
       this.otlp.configure(prev);
       throw err;
     }
+    this.keyAnswer = {};
     if (!next.enabled || !next.endpoint) {
       this.otlp.stop();
     } else if (prev.endpoint !== next.endpoint) {
@@ -524,6 +550,7 @@ export class ObserveService {
     if (this.disposed) {
       return { exported: 0, failed: 0, status: this.getOtlpStatus() };
     }
+    this.keyAnswer = {};
     const res = await this.otlp.flush();
     return { ...res, status: this.getOtlpStatus() };
   }
@@ -790,6 +817,7 @@ export function createObserveModule(
       storageNs?.registerOwnedTables([
         'mod_observe_spans',
         'mod_observe_otlp_config',
+        'mod_observe_waiting',
         'mod_observe_volume_budgets',
       ]);
       disposed = false;
@@ -846,7 +874,7 @@ export function createObserveModule(
           serviceName: z.string().min(1).max(128).optional(),
           exportIntervalMs: z.number().int().min(1_000).max(3_600_000).optional(),
           timeoutMs: z.number().int().min(500).max(60_000).optional(),
-          maxQueueSize: z.number().int().min(10).max(2_000).optional(),
+          maxQueueSize: z.number().int().min(10).max(MOST_WAITING).optional(),
           maxRetries: z.number().int().min(0).max(5).optional(),
         }),
         handler: async (p) => {

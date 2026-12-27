@@ -46,6 +46,7 @@ import {
 } from './token-resolvers.ts';
 import {
   CloudflareControlPlaneError,
+  CloudflareUnansweredError,
   cloudflareIsOver,
   type CloudflareDnsRecord,
   type CloudflareProvisionInput,
@@ -264,7 +265,7 @@ export async function provisionOperation(
   }
   const resolvedTunnelServiceUrl = validatedInputServiceUrl || validatedFallbackServiceUrl;
 
-  const rollbackTracker = createRollbackTracker();
+  const rollbackTracker = createRollbackTracker(persist ? ctx.state.begunIn(accountId) : undefined);
   const dnsRecords: CloudflareDnsRecord[] = [];
   const adoptedDnsHostnames = new Set<string>();
   let queuesOutcome:
@@ -474,7 +475,7 @@ export async function provisionOperation(
       const ingressOutcome = await configureTunnelIngress(client, {
         accountId,
         tunnelId: tunnelOutcome.id,
-        created: tunnelOutcome.created,
+        isNew: tunnelOutcome.isNew,
         daemonHostname: daemonHostname || undefined,
         retireHostname: persist && hostnameChanged ? prevDaemonHostname : undefined,
         serviceUrl: tunnelOutcome.serviceUrl || resolvedTunnelServiceUrl || undefined,
@@ -1261,6 +1262,7 @@ export async function provisionOperation(
             updatedAt: ctx.nowFn(),
           });
         }
+        rollbackTracker.begun?.settle();
       });
       transactionCommitted = true;
 
@@ -1518,6 +1520,7 @@ export async function provisionOperation(
     const secretsToRedact = currentDynamicSecrets();
     const rawMsg = err instanceof Error ? err.message : String(err);
     const safeMsg = redactLocalText(rawMsg, secretsToRedact);
+    const isUnclear = err instanceof CloudflareUnansweredError;
     if (!transactionCommitted && input.rollbackOnFailure !== false) {
       if (connectorStarted) {
         await ctx.connector.stop().catch(() => {});
@@ -1527,10 +1530,11 @@ export async function provisionOperation(
       const takenBack = stayed.length > 0
         ? `Not everything that was made for it could be taken back: ${stayed.join(' ')}`
         : rollbackSteps.length > 0
-          ? 'What was made for it was taken back.'
-          : 'Nothing was made for it.';
+          ? `${isUnclear ? 'Everything else that' : 'What'} was made for it was taken back.`
+          : `Nothing ${isUnclear ? 'else ' : ''}was made for it.`;
+      const why = isUnclear && persist ? err.said : safeMsg;
       throw new CloudflareControlPlaneError(
-        redactLocalText(`This could not be set up: ${safeMsg.replace(/\.$/, '')}. ${takenBack}`, secretsToRedact),
+        redactLocalText(`This could not be set up: ${why.replace(/\.$/, '')}. ${takenBack}`, secretsToRedact),
         err instanceof CloudflareControlPlaneError ? err.code : 'CLOUDFLARE_PROVISION_FAILED',
         err instanceof CloudflareControlPlaneError ? err.status : 502,
       );

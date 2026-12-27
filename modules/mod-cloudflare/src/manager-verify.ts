@@ -2,13 +2,12 @@ import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
-  pinnedHttpRequestAnyAddress,
   readBoundedTextStrict,
-  resolveSafePublicDestination,
 } from '@goodvibes/sandbox';
 import { CLOUDFLARE_OPERATIONAL_TOKEN_KEY } from './constants.ts';
 import { cleanString, normalizeHostname, shownHostname } from './hostnames.ts';
 import { describeDeployedResources } from './provisioned.ts';
+import { requestPublic } from './request.ts';
 import {
   extractVaultSecretKey,
   isOperationalTokenExpired,
@@ -104,7 +103,7 @@ export async function statusOperation(ctx: CloudflareManagerRuntimeContext): Pro
     configured,
     config,
     warnings,
-    deployed: describeDeployedResources(record),
+    deployed: describeDeployedResources(record, ctx.state.readBegun()),
     tunnelConnector: connectorStatus,
   };
 }
@@ -165,36 +164,7 @@ export async function verifyOperation(
       if (tokenToSend) {
         headers['authorization'] = `Bearer ${tokenToSend}`;
       }
-      const signal = AbortSignal.timeout(10_000);
-      const usePinnedRealSocket = ctx.fetchImpl === fetch;
-      if (usePinnedRealSocket || ctx.dnsLookupFn) {
-        const dest = await resolveSafePublicDestination(verifiedHealthUrl.toString(), ctx.dnsLookupFn, {
-          requireHttps: true,
-          signal,
-        });
-        if (usePinnedRealSocket) {
-          resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
-            method: 'GET',
-            headers,
-            signal,
-          });
-        } else {
-          resp = await ctx.fetchImpl(dest.url.toString(), {
-            method: 'GET',
-            redirect: 'manual',
-            headers,
-            signal,
-          });
-        }
-      } else {
-        resp = await ctx.fetchImpl(verifiedHealthUrl.toString(), {
-          method: 'GET',
-          redirect: 'manual',
-          headers,
-          signal,
-        });
-      }
-
+      resp = await requestPublic('The Worker', verifiedHealthUrl, { method: 'GET', headers }, ctx);
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
         workerHealth = {

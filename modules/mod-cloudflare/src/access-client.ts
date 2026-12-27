@@ -2,9 +2,7 @@ import { createPublicKey, verify as cryptoVerify, type JsonWebKeyInput, type Key
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
-  pinnedHttpRequestAnyAddress,
   readBoundedTextStrict,
-  resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import {
@@ -25,6 +23,8 @@ import {
   normalizeHostname,
   shownHostname,
 } from './hostnames.ts';
+import { makeOnce, onlyNew, saidBy } from './make.ts';
+import { requestPublic } from './request.ts';
 import {
   CloudflareControlPlaneError,
   type CloudflareAccessAppChanges,
@@ -358,6 +358,38 @@ export function applyAccessPolicyChanges(
   };
 }
 
+/** `before` are the apps that guard the same name already. */
+const makeAccessApp = async (
+  client: CloudflareApiClient,
+  accountId: string,
+  input: CloudflareAccessAppInput,
+  before: readonly CloudflareAccessAppRecord[],
+): Promise<CloudflareAccessAppRecord> => {
+  const domain = assertValidHostname(input.domain);
+  return makeOnce({
+    what: `Access application for ${shownHostname(domain)}`,
+    make: () => client.createAccessApplication(accountId, input),
+    find: async () => {
+      const apps = await client.listAccessApplications(accountId, { domain });
+      return onlyNew(apps.filter((app) => normalizeHostname(app.domain) === domain), before, cleanString(input.name));
+    },
+  });
+};
+
+/** `before` are the policies that the app has already. */
+const makeAccessPolicy = async (
+  client: CloudflareApiClient,
+  accountId: string,
+  appId: string,
+  input: CloudflareAccessPolicyInput,
+  before: readonly CloudflareAccessPolicyRecord[],
+): Promise<CloudflareAccessPolicyRecord> =>
+  makeOnce({
+    what: `Access policy "${input.name}"`,
+    make: () => client.createAccessPolicy(accountId, appId, input),
+    find: async () => onlyNew(await client.listAccessPolicies(accountId, appId), before, input.name),
+  });
+
 export class CloudflareAccessManager {
   constructor(private readonly client: CloudflareApiClient) {}
 
@@ -374,18 +406,21 @@ export class CloudflareAccessManager {
     readonly policies: readonly CloudflareAccessPolicyRecord[];
   }> {
     const validatedPolicies = (input.policies ?? []).map((p) => validateAccessPolicyInput(p));
-    const app = await this.client.createAccessApplication(accountId, input);
+    const app = await makeAccessApp(this.client, accountId, input, await this.client.listAccessApplications(accountId, { domain: input.domain }));
     try {
       const createdPolicies: CloudflareAccessPolicyRecord[] = [];
       for (const policy of validatedPolicies) {
-        createdPolicies.push(await this.client.createAccessPolicy(accountId, app.id, policy));
+        createdPolicies.push(await makeAccessPolicy(this.client, accountId, app.id, policy, createdPolicies));
       }
       return { app, policies: createdPolicies };
     } catch (err) {
-      if (app.id) {
-        await this.client.deleteAccessApplication(accountId, app.id).catch(() => {});
-      }
-      throw err;
+      const isGone = await this.client.deleteAccessApplication(accountId, app.id).then(() => true, () => false);
+      if (isGone || !(err instanceof CloudflareControlPlaneError)) throw err;
+      throw new CloudflareControlPlaneError(
+        `${saidBy(err)}. The Access application for ${app.domain} was made without all of its policies and may still be there: delete it.`,
+        err.code,
+        err.status,
+      );
     }
   }
 
@@ -403,7 +438,7 @@ export class CloudflareAccessManager {
 
   async createPolicy(accountId: string, appId: string, input: CloudflareAccessPolicyInput): Promise<CloudflareAccessPolicyRecord> {
     const validated = validateAccessPolicyInput(input);
-    return this.client.createAccessPolicy(accountId, appId, validated);
+    return makeAccessPolicy(this.client, accountId, appId, validated, await this.client.readAccessPolicies(accountId, appId));
   }
 
   async updatePolicy(
@@ -440,6 +475,7 @@ export class CloudflareAccessManager {
       /** Whether one of GoodVibes' own policies that `policies` doesn't name anymore goes. */
       readonly dropsPolicy?: ((policy: CloudflareAccessPolicyRecord) => boolean) | undefined;
       readonly prefetchedApp?: CloudflareAccessAppRecord | null | undefined;
+      /** Told as soon as the app is there. It deletes the app when something fails afterwards. */
       readonly onAppCreated?: ((app: CloudflareAccessAppRecord) => void) | undefined;
     },
   ): Promise<{
@@ -532,8 +568,9 @@ export class CloudflareAccessManager {
           appMutated = true;
         }
       } else {
-        app = await this.client.createAccessApplication(accountId, { name: appName, domain });
+        app = await makeAccessApp(this.client, accountId, { name: appName, domain }, []);
         created = true;
+        input.onAppCreated?.(app);
       }
     }
 
@@ -570,7 +607,13 @@ export class CloudflareAccessManager {
         } else {
           const place = wanted === undefined || isFree ? wanted : Math.max(...[...places].map((p) => p ?? 0)) + 1;
           ensuredPolicies.push(
-            await this.client.createAccessPolicy(accountId, app.id, { ...settings, ...(place !== undefined ? { precedence: place } : {}) }),
+            await makeAccessPolicy(
+              this.client,
+              accountId,
+              app.id,
+              { ...settings, ...(place !== undefined ? { precedence: place } : {}) },
+              [...existingPolicies, ...ensuredPolicies],
+            ),
           );
           places.add(place);
         }
@@ -590,9 +633,6 @@ export class CloudflareAccessManager {
           }
         }
       }
-      if (created && app.id) {
-        input.onAppCreated?.(app);
-      }
       return {
         app,
         policies: ensuredPolicies,
@@ -601,9 +641,9 @@ export class CloudflareAccessManager {
         ...(!created && previousApp ? { previousApp, previousPolicies: before } : {}),
       };
     } catch (err) {
-      if (created && app.id) {
-        await this.client.deleteAccessApplication(accountId, app.id).catch(() => {});
-      } else if (!created && previousApp) {
+      if (created) {
+        if (!input.onAppCreated) await this.client.deleteAccessApplication(accountId, app.id).catch(() => {});
+      } else if (previousApp) {
         await restoreAccessApplicationState(this.client, accountId, previousApp, before, {
           restoreApp: appMutated,
         }).catch(() => {});
@@ -678,7 +718,7 @@ export async function restoreAccessApplicationState(
           precedence: current.precedence,
         });
       } else {
-        await client.createAccessPolicy(accountId, previousApp.id, policyInputOf(prev));
+        await makeAccessPolicy(client, accountId, previousApp.id, policyInputOf(prev), currentPolicies);
       }
     } catch (err) {
       errors.push(`${current ? 'restore' : 'recreate'} policy "${prev.name}" (${prev.id}): ${err instanceof Error ? err.message : String(err)}`);
@@ -752,14 +792,13 @@ export interface CloudflareAccessJwtVerifierOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly jwksTtlMs?: number | undefined;
   readonly minRefreshIntervalMs?: number | undefined;
-  readonly timeoutMs?: number | undefined;
   readonly nowFn?: (() => number) | undefined;
 }
 
 /**
  * Cryptographic verifier for Cloudflare Access `Cf-Access-Jwt-Assertion` tokens:
  * - Strictly pins JWKS fetches to `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`
- * - Uses `@goodvibes/sandbox` DNS-pinned HTTPS requests (`resolveSafePublicDestination` + `pinnedHttpRequestAnyAddress`)
+ * - Uses `@goodvibes/sandbox` DNS-pinned HTTPS requests (`requestPublic`)
  * - Rejects redirects, oversized JWKS responses, `alg: none`, symmetric algorithms (`HS*`),
  *   untrusted issuers, audience mismatch, expired `exp`, not-yet-valid `nbf`, and invalid signatures
  * - Supports RS256 and ES256 (IEEE P1363 signature encoding per RFC 7515) via `node:crypto`
@@ -770,7 +809,6 @@ export class CloudflareAccessJwtVerifier {
   private readonly dnsLookupFn: DnsLookupFn | undefined;
   private readonly jwksTtlMs: number;
   private readonly minRefreshIntervalMs: number;
-  private readonly timeoutMs: number;
   private readonly nowFn: () => number;
   private readonly jwksCache = new Map<string, CachedJwksEntry>();
   private readonly inFlightJwks = new Map<string, Promise<CachedJwksEntry>>();
@@ -789,10 +827,6 @@ export class CloudflareAccessJwtVerifier {
       && options.minRefreshIntervalMs > 0
         ? Math.max(1_000, Math.floor(options.minRefreshIntervalMs))
         : DEFAULT_ACCESS_JWKS_MIN_REFRESH_INTERVAL_MS;
-    this.timeoutMs =
-      options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
-        ? Math.max(100, Math.floor(options.timeoutMs))
-        : 10_000;
     this.nowFn = options?.nowFn ?? (() => Date.now());
   }
 
@@ -824,22 +858,10 @@ export class CloudflareAccessJwtVerifier {
       throw new CloudflareControlPlaneError('JWKS URL escaped validated team domain', 'CLOUDFLARE_ACCESS_JWKS_ERROR', 502);
     }
 
-    const headers: Record<string, string> = { accept: 'application/json' };
-    const signal = AbortSignal.timeout(this.timeoutMs);
     let resp: Response | undefined;
     try {
-      const usePinnedRealSocket = this.fetchImpl === fetch;
-      if (usePinnedRealSocket || this.dnsLookupFn) {
-        const dest = await resolveSafePublicDestination(verifiedUrl.toString(), this.dnsLookupFn, { requireHttps: true, signal });
-        if (usePinnedRealSocket) {
-          resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'GET', headers, signal });
-        } else {
-          resp = await this.fetchImpl(dest.url.toString(), { method: 'GET', redirect: 'manual', headers, signal });
-        }
-      } else {
-        resp = await this.fetchImpl(verifiedUrl.toString(), { method: 'GET', redirect: 'manual', headers, signal });
-      }
-
+      const { fetchImpl, dnsLookupFn } = this;
+      resp = await requestPublic('Cloudflare', verifiedUrl, { method: 'GET', headers: { accept: 'application/json' } }, { fetchImpl, dnsLookupFn });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
         throw new CloudflareControlPlaneError(

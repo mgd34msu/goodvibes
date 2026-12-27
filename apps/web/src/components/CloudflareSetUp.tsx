@@ -134,7 +134,7 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
         </div>
         <div role="status">{tunnelLine(status)}</div>
         {warnings.map((warning) => <div key={warning} className="gv-banner-warn" style={SMALL}>{warning}</div>)}
-        {(configured.tunnel || status.enabled) && (
+        {(configured.tunnel || status.enabled || status.deployed.length > 0) && (
           <div className="gv-row-wrap">
             {configured.tunnel && !isOpen && <button type="button" className="gv-btn" disabled={isOff} onClick={() => connector(true)}>Open the tunnel</button>}
             {/* After a failure GoodVibes goes on trying to open it. */}

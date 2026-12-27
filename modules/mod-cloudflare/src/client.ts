@@ -5,9 +5,9 @@ import {
   assertSafeServiceBaseUrl,
   assertSafeServiceBaseUrlResolved,
   isCloudMetadataHost,
-  pinnedHttpRequestAnyAddress,
+  mayHaveArrived,
   readBoundedTextStrict,
-  resolveSafePublicDestination,
+  whyServiceFailed,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import {
@@ -28,8 +28,10 @@ import {
   shownAddress,
   shownHostname,
 } from './hostnames.ts';
+import { requestPublic } from './request.ts';
 import {
   CloudflareControlPlaneError,
+  CloudflareUnansweredError,
   type CloudflareAccessAppChanges,
   type CloudflareAccessAppInput,
   type CloudflareAccessAppRecord,
@@ -55,7 +57,6 @@ import {
   type CloudflareZoneRecord,
 } from './types.ts';
 
-const DEFAULT_TIMEOUT_MS = 15_000;
 const HTTP_STATUS_SERVICE_RE = /^http_status:[1-5]\d\d$/;
 const ALLOWED_NON_HTTP_INGRESS_PROTOCOLS: ReadonlySet<string> = new Set(['tcp:', 'ssh:', 'rdp:', 'ws:', 'wss:']);
 const ACCESS_POLICY_PRESERVED_KEYS: ReadonlySet<string> = new Set([
@@ -492,7 +493,6 @@ export class CloudflareApiClient {
   private readonly baseUrl: string;
   private readonly fetchImpl: CloudflareFetchLike;
   private readonly dnsLookupFn: DnsLookupFn | undefined;
-  private readonly timeoutMs: number;
   private readonly getExtraSecrets: (() => readonly string[]) | undefined;
 
   constructor(
@@ -507,10 +507,6 @@ export class CloudflareApiClient {
     this.baseUrl = validatePinnedCloudflareApiBaseUrl(options?.baseUrl);
     this.fetchImpl = options?.fetchImpl ?? fetch;
     this.dnsLookupFn = options?.dnsLookupFn;
-    this.timeoutMs =
-      options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
-        ? Math.max(100, Math.floor(options.timeoutMs))
-        : DEFAULT_TIMEOUT_MS;
     this.getExtraSecrets = options?.getExtraSecrets;
   }
 
@@ -569,39 +565,11 @@ export class CloudflareApiClient {
     };
     const method = init?.method ?? 'GET';
     const serializedBody = init?.body !== undefined ? JSON.stringify(init.body) : undefined;
-    const signal = AbortSignal.timeout(this.timeoutMs);
 
     let resp: Response | undefined;
     try {
-      const usePinnedRealSocket = this.fetchImpl === fetch;
-      if (usePinnedRealSocket || this.dnsLookupFn) {
-        const dest = await resolveSafePublicDestination(verifiedUrl.toString(), this.dnsLookupFn, { requireHttps: true, signal });
-        if (usePinnedRealSocket) {
-          resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
-            method,
-            headers,
-            ...(serializedBody !== undefined ? { body: serializedBody } : {}),
-            signal,
-          });
-        } else {
-          resp = await this.fetchImpl(dest.url.toString(), {
-            method,
-            redirect: 'manual',
-            headers,
-            signal,
-            ...(serializedBody !== undefined ? { body: serializedBody } : {}),
-          });
-        }
-      } else {
-        resp = await this.fetchImpl(verifiedUrl.toString(), {
-          method,
-          redirect: 'manual',
-          headers,
-          signal,
-          ...(serializedBody !== undefined ? { body: serializedBody } : {}),
-        });
-      }
-
+      const { fetchImpl, dnsLookupFn } = this;
+      resp = await requestPublic('Cloudflare', verifiedUrl, { method, headers, body: serializedBody }, { fetchImpl, dnsLookupFn });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
         throw new CloudflareControlPlaneError(
@@ -651,6 +619,9 @@ export class CloudflareApiClient {
       const safeMsg = redactLocalText(err instanceof Error ? err.message : String(err), secrets);
       if (err instanceof CloudflareControlPlaneError) {
         throw new CloudflareControlPlaneError(safeMsg, err.code, err.status);
+      }
+      if (method !== 'GET' && (resp?.ok || mayHaveArrived(err))) {
+        throw new CloudflareUnansweredError(redactLocalText(whyServiceFailed(err, true), secrets), safeMsg);
       }
       throw new CloudflareControlPlaneError(safeMsg, 'CLOUDFLARE_REQUEST_FAILED', 502);
     }
@@ -763,6 +734,12 @@ export class CloudflareApiClient {
       ...(typeof r.value === 'string' ? { value: r.value } : {}),
       ...(Array.isArray(r.policies) ? { policies: r.policies } : {}),
     };
+  }
+
+  /** The keys of this user, unmasked so that their names can be compared. Cloudflare never gives their values with them. */
+  async readUserTokens(): Promise<{ readonly id: string; readonly name: string }[]> {
+    const rows = await this.requestPaginated<{ id?: string; name?: string }>('/user/tokens', { preserveSecretsInResult: true });
+    return rows.map((row) => ({ id: String(row.id ?? ''), name: String(row.name ?? '') }));
   }
 
   async revokeUserToken(tokenId: string): Promise<void> {

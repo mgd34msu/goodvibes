@@ -15,8 +15,10 @@ import {
   validateAccessPolicyInput,
   type CloudflareAccessPoliciesBefore,
 } from './access-client.ts';
+import { type BegunThings, noting } from './begun.ts';
 import { withCatchAllRule, withTunnelIngressRule, type CloudflareApiClient } from './client.ts';
 import { assertValidHostname, cleanString, hostnameBelongsToZone, isPlaceholderHostname, normalizeHostname, shownHostname } from './hostnames.ts';
+import { changeNoted, foundNextTime, freeKeyName, makeKey, makeOnce, mayBeDone, onlyNew } from './make.ts';
 import { assertAllowedCloudflareSecretRef, extractVaultSecretKey, formatVaultSecretRef } from './token-resolvers.ts';
 import {
   CloudflareControlPlaneError,
@@ -85,14 +87,16 @@ export interface UpdatedAccessAppRollbackEntry {
 }
 
 export interface ProvisionRollbackTracker {
-  createdTunnel?: { readonly accountId: string; readonly tunnelId: string } | undefined;
+  /** Missing where nothing is saved. */
+  readonly begun?: BegunThings | undefined;
+  createdTunnel?: { readonly accountId: string; readonly tunnelId: string; readonly name: string } | undefined;
   readonly createdDnsRecords: Array<{ readonly zoneId: string; readonly recordId: string; readonly name: string }>;
   readonly updatedDnsRecords: UpdatedDnsRollbackEntry[];
   readonly adoptedDnsRecords: Array<{ readonly zoneId: string; readonly recordId: string; readonly name: string }>;
   readonly updatedTunnelConfigs: UpdatedTunnelConfigRollbackEntry[];
   createdAccessApp?: { readonly accountId: string; readonly appId: string; readonly hostname?: string | undefined } | undefined;
   readonly updatedAccessApps: UpdatedAccessAppRollbackEntry[];
-  createdAccessServiceToken?: { readonly accountId: string; readonly tokenId: string } | undefined;
+  createdAccessServiceToken?: { readonly accountId: string; readonly tokenId: string; readonly name: string } | undefined;
   readonly createdQueues: Array<{ readonly accountId: string; readonly queueId: string; readonly queueName: string }>;
   readonly createdKvNamespaces: Array<{ readonly accountId: string; readonly namespaceId: string; readonly title: string }>;
   readonly createdR2Buckets: Array<{ readonly accountId: string; readonly bucketName: string }>;
@@ -100,8 +104,9 @@ export interface ProvisionRollbackTracker {
   readonly vaultSecretBackups: VaultSecretRollbackEntry[];
 }
 
-export function createRollbackTracker(): ProvisionRollbackTracker {
+export function createRollbackTracker(begun?: BegunThings): ProvisionRollbackTracker {
   return {
+    begun,
     createdDnsRecords: [],
     updatedDnsRecords: [],
     adoptedDnsRecords: [],
@@ -129,6 +134,7 @@ export async function rollbackProvisionedResources(
   for (const dns of [...tracker.createdDnsRecords].reverse()) {
     try {
       await client.deleteDnsRecord(dns.zoneId, dns.recordId);
+      tracker.begun?.drop('dns-record', dns.name);
       steps.push({
         name: 'rollback-dns-record',
         status: 'ok',
@@ -216,6 +222,7 @@ export async function rollbackProvisionedResources(
     } else {
       try {
         await client.deleteAccessApplication(tracker.createdAccessApp.accountId, tracker.createdAccessApp.appId);
+        tracker.begun?.drop('access-app', appHost);
         steps.push({
           name: 'rollback-access-app',
           status: 'ok',
@@ -262,6 +269,7 @@ export async function rollbackProvisionedResources(
   if (tracker.createdAccessServiceToken) {
     try {
       await client.deleteAccessServiceToken(tracker.createdAccessServiceToken.accountId, tracker.createdAccessServiceToken.tokenId);
+      tracker.begun?.drop('service-token', tracker.createdAccessServiceToken.name);
       steps.push({
         name: 'rollback-access-service-token',
         status: 'ok',
@@ -281,6 +289,7 @@ export async function rollbackProvisionedResources(
   if (tracker.createdTunnel) {
     try {
       await client.deleteTunnel(tracker.createdTunnel.accountId, tracker.createdTunnel.tunnelId);
+      tracker.begun?.drop('tunnel', tracker.createdTunnel.name);
       steps.push({
         name: 'rollback-tunnel',
         status: 'ok',
@@ -299,6 +308,7 @@ export async function rollbackProvisionedResources(
   for (const store of [...tracker.createdSecretsStores].reverse()) {
     try {
       await client.deleteSecretsStore(store.accountId, store.storeId);
+      tracker.begun?.drop('secrets-store', store.storeName);
       steps.push({
         name: 'rollback-secrets-store',
         status: 'ok',
@@ -317,6 +327,7 @@ export async function rollbackProvisionedResources(
   for (const bucket of [...tracker.createdR2Buckets].reverse()) {
     try {
       await client.deleteR2Bucket(bucket.accountId, bucket.bucketName);
+      tracker.begun?.drop('r2', bucket.bucketName);
       steps.push({
         name: 'rollback-r2-bucket',
         status: 'ok',
@@ -335,6 +346,7 @@ export async function rollbackProvisionedResources(
   for (const kv of [...tracker.createdKvNamespaces].reverse()) {
     try {
       await client.deleteKvNamespace(kv.accountId, kv.namespaceId);
+      tracker.begun?.drop('kv', kv.title);
       steps.push({
         name: 'rollback-kv-namespace',
         status: 'ok',
@@ -353,6 +365,7 @@ export async function rollbackProvisionedResources(
   for (const queue of [...tracker.createdQueues].reverse()) {
     try {
       await client.deleteQueue(queue.accountId, queue.queueId);
+      tracker.begun?.drop('queue', queue.queueName);
       steps.push({
         name: 'rollback-queue',
         status: 'ok',
@@ -414,7 +427,7 @@ export async function configureTunnelIngress(
   input: {
     readonly accountId: string;
     readonly tunnelId: string;
-    readonly created: boolean;
+    readonly isNew: boolean;
     readonly daemonHostname?: string | undefined;
     readonly retireHostname?: string | undefined;
     readonly serviceUrl?: string | undefined;
@@ -438,7 +451,7 @@ export async function configureTunnelIngress(
   const retiredHosts = new Set(retireHost && retireHost !== validHost ? [retireHost] : []);
   let previousCfg: CloudflareTunnelConfig | undefined;
 
-  if (!input.created) {
+  if (!input.isNew) {
     try {
       previousCfg = await client.readTunnelConfiguration(input.accountId, input.tunnelId);
     } catch {
@@ -453,22 +466,22 @@ export async function configureTunnelIngress(
   const others = (previousCfg?.ingress ?? []).filter((r) => !isOwnIngressRule(r, retiredHosts));
   const ingress = withTunnelIngressRule(others, { hostname: validHost, service: serviceUrl });
 
-  await client.updateTunnelConfiguration(
-    input.accountId,
-    input.tunnelId,
-    { ...previousCfg, ingress },
-    others.filter((r) => !isOwnIngressRule(r, new Set([validHost]))),
-  );
-  if (input.rollback) {
-    input.rollback.updatedTunnelConfigs.push({
+  await changeNoted(
+    client.updateTunnelConfiguration(
+      input.accountId,
+      input.tunnelId,
+      { ...previousCfg, ingress },
+      others.filter((r) => !isOwnIngressRule(r, new Set([validHost]))),
+    ),
+    () => input.rollback?.updatedTunnelConfigs.push({
       accountId: input.accountId,
       tunnelId: input.tunnelId,
       hostname: shownHostname(validHost),
       previousIngress: previousCfg?.ingress ?? [],
       ...(previousCfg?.warpRouting ? { previousWarpRouting: previousCfg.warpRouting } : {}),
       ...(previousCfg?.otherSettings ? { previousOtherSettings: previousCfg.otherSettings } : {}),
-    });
-  }
+    }),
+  );
   // With rules of the user's own on it the previous hostname stays reachable, with its DNS record and the Access app that guards it.
   const keepsRetiredHost = others.some((r) => retiredHosts.has(normalizeHostname(r.hostname)));
   const retiredHostnameConfirmed = retiredHosts.size > 0 && !keepsRetiredHost;
@@ -540,11 +553,41 @@ export async function persistTunnelTokenToVault(input: {
   return { ref: tokenRef, wroteToVault };
 }
 
+/** What a person calls these. */
+const IN_WORDS = { tunnel: 'tunnel', queue: 'queue', kv: 'KV namespace', r2: 'R2 bucket', 'secrets-store': 'Secrets Store' } as const;
+
+/**
+ * What there is of this name at Cloudflare, or a new one. `created` is true for one GoodVibes made, also when that was an
+ * earlier time that broke off, and `isNew` only for one it made now. No two of a kind can have the same name.
+ */
+async function takeOrMake<T>({ kind, name, begun, find, make }: {
+  readonly kind: keyof typeof IN_WORDS;
+  readonly name: string;
+  readonly begun: BegunThings | undefined;
+  readonly find: () => Promise<T | undefined>;
+  readonly make: () => Promise<T>;
+}): Promise<{ readonly made: T; readonly created: boolean; readonly isNew: boolean }> {
+  const there = await find();
+  if (there) return { made: there, created: begun?.take(kind, name) === true, isNew: false };
+  try {
+    const made = await noting(begun, { kind, name }, () => makeOnce({ what: `${IN_WORDS[kind]} ${name}`, make, find }));
+    return { made, created: true, isNew: true };
+  } catch (err) {
+    if (mayBeDone(err)) throw err;
+    // It can be refused because one of this name came up in the meantime.
+    const other = await find().catch(() => undefined);
+    if (!other) throw err;
+    return { made: other, created: false, isNew: false };
+  }
+}
+
 export interface EnsureTunnelOutcome {
   readonly id: string;
   readonly name: string;
   readonly cnameTarget: string;
   readonly created: boolean;
+  /** Made just now, so no name leads through it yet. */
+  readonly isNew: boolean;
   readonly ingressUpdated: boolean;
   readonly ingressBlocked?: boolean | undefined;
   readonly retiredHostnameConfirmed: boolean;
@@ -596,8 +639,9 @@ export async function ensureTunnel(
     }
   }
 
-  let tunnel: CloudflareTunnelRecord | undefined;
+  let tunnel: CloudflareTunnelRecord;
   let created = false;
+  let isNew = false;
 
   if (cleanString(input.tunnelId)) {
     tunnel = await client.getTunnel(input.accountId, cleanString(input.tunnelId));
@@ -615,13 +659,17 @@ export async function ensureTunnel(
       resourceId: tunnel.id,
     });
   } else {
-    const existing = await client.listTunnels(input.accountId, { name: input.tunnelName, isDeleted: false });
-    tunnel = existing.find((t) => t.name === input.tunnelName && !t.deletedAt);
-    if (!tunnel) {
-      tunnel = await client.createTunnel({ accountId: input.accountId, name: input.tunnelName });
-      created = true;
+    ({ made: tunnel, created, isNew } = await takeOrMake({
+      kind: 'tunnel',
+      name: input.tunnelName,
+      begun: input.rollback?.begun,
+      find: async () => (await client.listTunnels(input.accountId, { name: input.tunnelName, isDeleted: false }))
+        .find((t) => t.name === input.tunnelName && !t.deletedAt),
+      make: () => client.createTunnel({ accountId: input.accountId, name: input.tunnelName }),
+    }));
+    if (created) {
       if (input.rollback && tunnel.id) {
-        input.rollback.createdTunnel = { accountId: input.accountId, tunnelId: tunnel.id };
+        input.rollback.createdTunnel = { accountId: input.accountId, tunnelId: tunnel.id, name: input.tunnelName };
       }
       input.steps.push({
         name: 'zero-trust-tunnel',
@@ -652,7 +700,7 @@ export async function ensureTunnel(
     ingressOutcome = await configureTunnelIngress(client, {
       accountId: input.accountId,
       tunnelId: tunnel.id,
-      created,
+      isNew,
       daemonHostname: input.daemonHostname,
       retireHostname: input.retireHostname,
       serviceUrl: serviceUrl || undefined,
@@ -686,6 +734,7 @@ export async function ensureTunnel(
     name: tunnel.name || input.tunnelName,
     cnameTarget: `${tunnel.id}.cfargotunnel.com`,
     created,
+    isNew,
     ingressUpdated: ingressOutcome.updated,
     ...(ingressOutcome.ingressBlocked ? { ingressBlocked: true } : {}),
     retiredHostnameConfirmed: ingressOutcome.retiredHostnameConfirmed,
@@ -732,10 +781,14 @@ export async function ensureCnameRecord(
   const stepName = input.stepName ?? 'dns-cname';
   const onTheWay = assertValidHostname(input.hostname);
   const hostname = shownHostname(onTheWay);
-  const existing = await client.listDnsRecords(input.zoneId, { type: 'CNAME', name: hostname });
-  const match = existing.find((r) => normalizeHostname(r.name) === onTheWay && r.type === 'CNAME');
+  // A name can have only one.
+  const find = async (): Promise<CloudflareDnsRecord | undefined> =>
+    (await client.listDnsRecords(input.zoneId, { type: 'CNAME', name: hostname })).find((r) => normalizeHostname(r.name) === onTheWay && r.type === 'CNAME');
+  const match = await find();
+  const begun = input.rollback?.begun;
 
   if (match?.id) {
+    begun?.take('dns-record', hostname);
     if (normalizeHostname(match.content) === normalizeHostname(input.target) && match.proxied) {
       const isAdopted = match.comment !== DNS_RECORD_COMMENT;
       if (input.rollback) {
@@ -758,16 +811,16 @@ export async function ensureCnameRecord(
       });
       return null;
     }
-    const updated = await client.updateDnsRecord(input.zoneId, match.id, {
-      type: 'CNAME',
-      name: hostname,
-      content: input.target,
-      proxied: true,
-      ttl: 1,
-      comment: DNS_RECORD_COMMENT,
-    });
-    if (input.rollback) {
-      input.rollback.updatedDnsRecords.push({
+    const updated = await changeNoted(
+      client.updateDnsRecord(input.zoneId, match.id, {
+        type: 'CNAME',
+        name: hostname,
+        content: input.target,
+        proxied: true,
+        ttl: 1,
+        comment: DNS_RECORD_COMMENT,
+      }),
+      () => input.rollback?.updatedDnsRecords.push({
         zoneId: input.zoneId,
         recordId: match.id,
         name: hostname,
@@ -775,8 +828,8 @@ export async function ensureCnameRecord(
         previousProxied: match.proxied,
         ...(match.ttl !== undefined ? { previousTtl: match.ttl } : {}),
         ...(match.comment !== undefined ? { previousComment: match.comment } : {}),
-      });
-    }
+      }),
+    );
     input.steps.push({
       name: stepName,
       status: 'ok',
@@ -786,15 +839,19 @@ export async function ensureCnameRecord(
     return updated;
   }
 
-  const created = await client.createDnsRecord({
-    zoneId: input.zoneId,
-    type: 'CNAME',
-    name: hostname,
-    content: input.target,
-    proxied: true,
-    ttl: 1,
-    comment: DNS_RECORD_COMMENT,
-  });
+  const created = await noting(begun, { kind: 'dns-record', name: hostname, zoneId: input.zoneId }, () => makeOnce({
+    what: `DNS record ${hostname}`,
+    make: () => client.createDnsRecord({
+      zoneId: input.zoneId,
+      type: 'CNAME',
+      name: hostname,
+      content: input.target,
+      proxied: true,
+      ttl: 1,
+      comment: DNS_RECORD_COMMENT,
+    }),
+    find,
+  }));
   if (input.rollback && created.id) {
     input.rollback.createdDnsRecords.push({ zoneId: input.zoneId, recordId: created.id, name: hostname });
   }
@@ -1038,7 +1095,10 @@ export async function ensureAccess(
   //    Always inspect listed service tokens so expired (or deleted) tokens are never silently reused.
   const nowMs = input.nowMs ?? Date.now();
   const configuredServiceTokenId = cleanString(input.accessServiceTokenId);
+  const begun = input.rollback?.begun;
   const listedServiceTokens = await client.listAccessServiceTokens(input.accountId);
+  // The value of one that an earlier time made and did not save is lost, so it is of no use.
+  const lostTokens = listedServiceTokens.filter((st) => st.id !== configuredServiceTokenId && begun?.isLost('service-token', st));
   const expiredTokenIds = new Set<string>();
   let serviceToken: CloudflareAccessServiceTokenRecord | undefined;
 
@@ -1061,7 +1121,7 @@ export async function ensureAccess(
 
   if (!serviceToken) {
     const namedTokens = listedServiceTokens.filter(
-      (st) => st.name === ACCESS_SERVICE_TOKEN_NAME || st.name.startsWith(`${ACCESS_SERVICE_TOKEN_NAME} (`),
+      (st) => !lostTokens.includes(st) && (st.name === ACCESS_SERVICE_TOKEN_NAME || st.name.startsWith(`${ACCESS_SERVICE_TOKEN_NAME} (`)),
     );
     for (const st of namedTokens) {
       if (isAccessServiceTokenExpired(st, nowMs) && !expiredTokenIds.has(st.id)) {
@@ -1080,25 +1140,17 @@ export async function ensureAccess(
   let credentials: CloudflareAccessCredentials | undefined;
   let serviceTokenCreated = false;
   if (!serviceToken) {
-    const existingNames = new Set(listedServiceTokens.map((st) => st.name));
-    let desiredName = ACCESS_SERVICE_TOKEN_NAME;
-    if (existingNames.has(desiredName)) {
-      const dateTag = new Date(nowMs).toISOString().slice(0, 10);
-      desiredName = `${ACCESS_SERVICE_TOKEN_NAME} (${dateTag})`;
-      let suffix = 2;
-      while (existingNames.has(desiredName)) {
-        desiredName = `${ACCESS_SERVICE_TOKEN_NAME} (${dateTag}-${suffix})`;
-        suffix += 1;
-      }
-    }
-    const createdSt = await client.createAccessServiceToken(input.accountId, {
-      name: desiredName,
-      duration: '8760h',
-    });
+    const desiredName = freeKeyName(ACCESS_SERVICE_TOKEN_NAME, listedServiceTokens.map((st) => st.name), nowMs);
+    const createdSt = await noting(begun, { kind: 'service-token', name: desiredName }, () => makeKey({
+      what: `service token ${desiredName}`,
+      make: () => client.createAccessServiceToken(input.accountId, { name: desiredName, duration: '8760h' }),
+      find: async () => onlyNew((await client.listAccessServiceTokens(input.accountId)).filter((st) => st.name === desiredName), [], desiredName),
+      remove: (id) => client.deleteAccessServiceToken(input.accountId, id),
+    }));
     serviceToken = createdSt;
     serviceTokenCreated = true;
     if (input.rollback && createdSt.id) {
-      input.rollback.createdAccessServiceToken = { accountId: input.accountId, tokenId: createdSt.id };
+      input.rollback.createdAccessServiceToken = { accountId: input.accountId, tokenId: createdSt.id, name: desiredName };
     }
     if (createdSt.clientSecret) {
       input.onSecret?.(createdSt.clientSecret);
@@ -1164,6 +1216,8 @@ export async function ensureAccess(
   ];
 
   // 4. Ensure Access App & Policies (never overwrite foreign apps or cross-domain apps!)
+  const { rollback } = input;
+  if (!prefetchedApp) begun?.add({ kind: 'access-app', name: normalizedDomain });
   const ensured = await accessMgr.ensureManagedApp(input.accountId, {
     domain: daemonHostname,
     appId: explicitAppId || undefined,
@@ -1176,7 +1230,32 @@ export async function ensureAccess(
         ? input.allowedEmails !== undefined || input.allowedDomains !== undefined
         : input.policies !== undefined,
     prefetchedApp,
+    ...(rollback
+      ? {
+          onAppCreated: (app: CloudflareAccessAppRecord) => {
+            rollback.createdAccessApp = { accountId: input.accountId, appId: app.id, hostname: daemonHostname };
+          },
+        }
+      : {}),
+  }).catch((err: unknown): never => {
+    if (!begun) throw err;
+    if (!prefetchedApp && !rollback?.createdAccessApp && !mayBeDone(err)) begun.drop('access-app', normalizedDomain);
+    throw foundNextTime(err);
   });
+  // The rules name the new one by now, so these are in no use anymore.
+  for (const st of lostTokens) {
+    try {
+      await client.deleteAccessServiceToken(input.accountId, st.id);
+      begun?.drop('service-token', st.name);
+    } catch (err) {
+      input.steps.push({
+        name: 'zero-trust-access-service-token-lost',
+        status: 'warning',
+        message: `The service token "${st.name}" (${st.id}) is no longer used, but could not be deleted: ${err instanceof Error ? err.message : String(err)}`,
+        resourceId: st.id,
+      });
+    }
+  }
 
   if (ensured.skippedForeignApp) {
     input.steps.push({
@@ -1197,13 +1276,7 @@ export async function ensureAccess(
     };
   }
 
-  if (ensured.app && ensured.created && input.rollback) {
-    input.rollback.createdAccessApp = {
-      accountId: input.accountId,
-      appId: ensured.app.id,
-      hostname: daemonHostname,
-    };
-  } else if (ensured.app && !ensured.created && ensured.previousApp && ensured.previousPolicies && input.rollback) {
+  if (ensured.app && !ensured.created && ensured.previousApp && ensured.previousPolicies && input.rollback) {
     input.rollback.updatedAccessApps.push({
       accountId: input.accountId,
       appId: ensured.app.id,
@@ -1224,7 +1297,7 @@ export async function ensureAccess(
 
   return {
     ...(ensured.app?.id ? { appId: ensured.app.id } : {}),
-    appCreated: Boolean(ensured.created),
+    appCreated: begun?.take('access-app', normalizedDomain) === true || ensured.created,
     ...(ensured.app?.aud ? { aud: ensured.app.aud } : {}),
     serviceTokenId: serviceToken.id,
     serviceTokenCreated,
@@ -1246,55 +1319,31 @@ export async function ensureQueue(
     readonly rollback?: ProvisionRollbackTracker | undefined;
   },
 ): Promise<EnsureQueueOutcome> {
-  const existing = (await client.listQueues(input.accountId)).find((q) => q.queueName === input.queueName);
-  if (existing && existing.queueId) {
-    input.steps.push({
-      name: input.stepName,
-      status: 'ok',
-      message: `Using existing Cloudflare Queue ${input.queueName}.`,
-      resourceId: existing.queueId,
-    });
-    return { ...existing, created: false };
-  }
-
-  try {
-    const created = await client.createQueue(input.accountId, input.queueName);
-    if (!created.queueId) {
-      throw new CloudflareControlPlaneError(
-        `Cloudflare Queue "${input.queueName}" did not include a queueId.`,
-        'CLOUDFLARE_QUEUE_ID_MISSING',
-        502,
-      );
-    }
-    if (input.rollback) {
-      input.rollback.createdQueues.push({
-        accountId: input.accountId,
-        queueId: created.queueId,
-        queueName: created.queueName,
-      });
-    }
-    input.steps.push({
-      name: input.stepName,
-      status: 'ok',
-      message: `Created Cloudflare Queue ${input.queueName}.`,
-      resourceId: created.queueId,
-    });
-    return { ...created, created: true };
-  } catch (err) {
-    const recovered = (await client.listQueues(input.accountId).catch(() => [])).find(
-      (q) => q.queueName === input.queueName && q.queueId,
-    );
-    if (recovered) {
-      input.steps.push({
-        name: input.stepName,
-        status: 'ok',
-        message: `Using existing Cloudflare Queue ${input.queueName} after create retry.`,
-        resourceId: recovered.queueId,
-      });
-      return { ...recovered, created: false };
-    }
-    throw err;
-  }
+  const { made: queue, created } = await takeOrMake({
+    kind: 'queue',
+    name: input.queueName,
+    begun: input.rollback?.begun,
+    find: async () => (await client.listQueues(input.accountId)).find((q) => q.queueName === input.queueName && q.queueId),
+    make: async () => {
+      const made = await client.createQueue(input.accountId, input.queueName);
+      if (!made.queueId) {
+        throw new CloudflareControlPlaneError(
+          `Cloudflare Queue "${input.queueName}" did not include a queueId.`,
+          'CLOUDFLARE_QUEUE_ID_MISSING',
+          502,
+        );
+      }
+      return made;
+    },
+  });
+  if (created) input.rollback?.createdQueues.push({ accountId: input.accountId, queueId: queue.queueId, queueName: input.queueName });
+  input.steps.push({
+    name: input.stepName,
+    status: 'ok',
+    message: `${created ? 'Created' : 'Using existing'} Cloudflare Queue ${input.queueName}.`,
+    resourceId: queue.queueId,
+  });
+  return { ...queue, created };
 }
 
 export async function ensureKvNamespace(
@@ -1308,69 +1357,50 @@ export async function ensureKvNamespace(
   },
 ): Promise<EnsureKvNamespaceOutcome> {
   const configuredId = cleanString(input.configuredNamespaceId);
-  const list = await client.listKvNamespaces(input.accountId);
-  const existing =
-    (configuredId.length > 0 ? list.find((ns) => ns.id === configuredId) : undefined)
-    ?? list.find((ns) => ns.title === input.namespaceName);
-  if (existing && existing.id) {
-    input.steps.push({
-      name: 'kv-namespace',
-      status: 'ok',
-      message: `Using existing KV namespace ${existing.title || input.namespaceName}.`,
-      resourceId: existing.id,
-    });
-    return { ...existing, created: false };
-  }
-
   if (configuredId) {
-    input.steps.push({
-      name: 'kv-namespace',
-      status: 'warning',
-      message: `The KV namespace ${configuredId} is used, though Cloudflare doesn't show it with this key.`,
-      resourceId: configuredId,
-    });
-    return { id: configuredId, title: input.namespaceName, created: false };
+    const list = await client.listKvNamespaces(input.accountId);
+    const existing = list.find((ns) => ns.id === configuredId) ?? list.find((ns) => ns.title === input.namespaceName && ns.id);
+    input.steps.push(existing
+      ? {
+          name: 'kv-namespace',
+          status: 'ok',
+          message: `Using existing KV namespace ${existing.title || input.namespaceName}.`,
+          resourceId: existing.id,
+        }
+      : {
+          name: 'kv-namespace',
+          status: 'warning',
+          message: `The KV namespace ${configuredId} is used, though Cloudflare doesn't show it with this key.`,
+          resourceId: configuredId,
+        });
+    return { ...(existing ?? { id: configuredId, title: input.namespaceName }), created: false };
   }
 
-  try {
-    const created = await client.createKvNamespace(input.accountId, input.namespaceName);
-    if (!created.id) {
-      throw new CloudflareControlPlaneError(
-        `Cloudflare KV namespace "${input.namespaceName}" did not include an id.`,
-        'CLOUDFLARE_KV_ID_MISSING',
-        502,
-      );
-    }
-    if (input.rollback) {
-      input.rollback.createdKvNamespaces.push({
-        accountId: input.accountId,
-        namespaceId: created.id,
-        title: created.title,
-      });
-    }
-    input.steps.push({
-      name: 'kv-namespace',
-      status: 'ok',
-      message: `Created KV namespace ${input.namespaceName}.`,
-      resourceId: created.id,
-    });
-    return { ...created, created: true };
-  } catch (err) {
-    const recoveredList = await client.listKvNamespaces(input.accountId).catch(() => []);
-    const recovered =
-      (configuredId.length > 0 ? recoveredList.find((ns) => ns.id === configuredId && ns.id) : undefined)
-      ?? recoveredList.find((ns) => ns.title === input.namespaceName && ns.id);
-    if (recovered) {
-      input.steps.push({
-        name: 'kv-namespace',
-        status: 'ok',
-        message: `Using existing KV namespace ${recovered.title || input.namespaceName} after create retry.`,
-        resourceId: recovered.id,
-      });
-      return { ...recovered, created: false };
-    }
-    throw err;
-  }
+  const { made: space, created } = await takeOrMake({
+    kind: 'kv',
+    name: input.namespaceName,
+    begun: input.rollback?.begun,
+    find: async () => (await client.listKvNamespaces(input.accountId)).find((ns) => ns.title === input.namespaceName && ns.id),
+    make: async () => {
+      const made = await client.createKvNamespace(input.accountId, input.namespaceName);
+      if (!made.id) {
+        throw new CloudflareControlPlaneError(
+          `Cloudflare KV namespace "${input.namespaceName}" did not include an id.`,
+          'CLOUDFLARE_KV_ID_MISSING',
+          502,
+        );
+      }
+      return made;
+    },
+  });
+  if (created) input.rollback?.createdKvNamespaces.push({ accountId: input.accountId, namespaceId: space.id, title: input.namespaceName });
+  input.steps.push({
+    name: 'kv-namespace',
+    status: 'ok',
+    message: `${created ? 'Created' : 'Using existing'} KV namespace ${input.namespaceName}.`,
+    resourceId: space.id,
+  });
+  return { ...space, created };
 }
 
 export async function ensureR2Bucket(
@@ -1382,45 +1412,22 @@ export async function ensureR2Bucket(
     readonly rollback?: ProvisionRollbackTracker | undefined;
   },
 ): Promise<EnsureR2BucketOutcome> {
-  const existing = (await client.listR2Buckets(input.accountId)).find((b) => b.name === input.bucketName);
-  if (existing && existing.name) {
-    input.steps.push({
-      name: 'r2-bucket',
-      status: 'ok',
-      message: `Using existing R2 bucket ${existing.name}.`,
-      resourceId: existing.name,
-    });
-    return { ...existing, created: false };
-  }
-
-  try {
-    const created = await client.createR2Bucket(input.accountId, input.bucketName);
-    const name = created.name || input.bucketName;
-    if (input.rollback) {
-      input.rollback.createdR2Buckets.push({ accountId: input.accountId, bucketName: name });
-    }
-    input.steps.push({
-      name: 'r2-bucket',
-      status: 'ok',
-      message: `Created R2 bucket ${name}.`,
-      resourceId: name,
-    });
-    return { ...created, name, created: true };
-  } catch (err) {
-    const recovered = (await client.listR2Buckets(input.accountId).catch(() => [])).find(
-      (b) => b.name === input.bucketName,
-    );
-    if (recovered) {
-      input.steps.push({
-        name: 'r2-bucket',
-        status: 'ok',
-        message: `Using existing R2 bucket ${recovered.name} after create retry.`,
-        resourceId: recovered.name,
-      });
-      return { ...recovered, created: false };
-    }
-    throw err;
-  }
+  const { bucketName } = input;
+  const { made: bucket, created } = await takeOrMake({
+    kind: 'r2',
+    name: bucketName,
+    begun: input.rollback?.begun,
+    find: async () => (await client.listR2Buckets(input.accountId)).find((b) => b.name === bucketName),
+    make: () => client.createR2Bucket(input.accountId, bucketName),
+  });
+  if (created) input.rollback?.createdR2Buckets.push({ accountId: input.accountId, bucketName });
+  input.steps.push({
+    name: 'r2-bucket',
+    status: 'ok',
+    message: `${created ? 'Created' : 'Using existing'} R2 bucket ${bucketName}.`,
+    resourceId: bucketName,
+  });
+  return { ...bucket, name: bucketName, created };
 }
 
 export async function ensureSecretsStore(
@@ -1434,73 +1441,61 @@ export async function ensureSecretsStore(
   },
 ): Promise<EnsureSecretsStoreOutcome> {
   const configuredId = cleanString(input.configuredStoreId);
-  const list = await client.listSecretsStores(input.accountId);
-  const existing =
-    (configuredId.length > 0 ? list.find((s) => s.id === configuredId) : undefined)
-    ?? list.find((s) => s.name === input.storeName);
-  if (existing && existing.id) {
-    input.steps.push({
-      name: 'secrets-store',
-      status: 'ok',
-      message: `Using existing Cloudflare Secrets Store ${existing.name || input.storeName}.`,
-      resourceId: existing.id,
-    });
-    return { ...existing, created: false, adopted: true };
-  }
-
   if (configuredId) {
-    input.steps.push({
-      name: 'secrets-store',
-      status: 'warning',
-      message: `The Secrets Store ${configuredId} is used, though Cloudflare doesn't show it with this key.`,
-      resourceId: configuredId,
-    });
-    return { id: configuredId, name: input.storeName, created: false, adopted: true };
+    const list = await client.listSecretsStores(input.accountId);
+    const existing = list.find((s) => s.id === configuredId) ?? list.find((s) => s.name === input.storeName && s.id);
+    input.steps.push(existing
+      ? {
+          name: 'secrets-store',
+          status: 'ok',
+          message: `Using existing Cloudflare Secrets Store ${existing.name || input.storeName}.`,
+          resourceId: existing.id,
+        }
+      : {
+          name: 'secrets-store',
+          status: 'warning',
+          message: `The Secrets Store ${configuredId} is used, though Cloudflare doesn't show it with this key.`,
+          resourceId: configuredId,
+        });
+    return { ...(existing ?? { id: configuredId, name: input.storeName }), created: false, adopted: true };
   }
 
   try {
-    const created = await client.createSecretsStore(input.accountId, input.storeName);
-    if (!created.id) {
-      throw new CloudflareControlPlaneError(
-        `Cloudflare Secrets Store "${input.storeName}" did not return an id.`,
-        'CLOUDFLARE_SECRETS_STORE_ID_MISSING',
-        502,
-      );
-    }
-    if (input.rollback) {
-      input.rollback.createdSecretsStores.push({
-        accountId: input.accountId,
-        storeId: created.id,
-        storeName: created.name,
-      });
-    }
+    const { made: store, created } = await takeOrMake({
+      kind: 'secrets-store',
+      name: input.storeName,
+      begun: input.rollback?.begun,
+      find: async () => (await client.listSecretsStores(input.accountId)).find((s) => s.name === input.storeName && s.id),
+      make: async () => {
+        const made = await client.createSecretsStore(input.accountId, input.storeName);
+        if (!made.id) {
+          throw new CloudflareControlPlaneError(
+            `Cloudflare Secrets Store "${input.storeName}" did not return an id.`,
+            'CLOUDFLARE_SECRETS_STORE_ID_MISSING',
+            502,
+          );
+        }
+        return made;
+      },
+    });
+    if (created) input.rollback?.createdSecretsStores.push({ accountId: input.accountId, storeId: store.id, storeName: input.storeName });
     input.steps.push({
       name: 'secrets-store',
       status: 'ok',
-      message: `Created Cloudflare Secrets Store ${created.name}.`,
-      resourceId: created.id,
+      message: `${created ? 'Created' : 'Using existing'} Cloudflare Secrets Store ${input.storeName}.`,
+      resourceId: store.id,
     });
-    return { ...created, created: true };
+    return { ...store, created, ...(created ? {} : { adopted: true }) };
   } catch (err) {
-    const stores = await client.listSecretsStores(input.accountId).catch(() => []);
-    const exact =
-      (configuredId.length > 0 ? stores.find((s) => s.id === configuredId && s.id) : undefined)
-      ?? stores.find((s) => s.name === input.storeName && s.id);
-    const maxExceeded =
-      err instanceof Error && err.message.toLowerCase().includes('maximum_stores_exceeded') && stores.length === 1
-        ? stores[0]
-        : undefined;
-    const recovered = exact ?? maxExceeded;
-    if (recovered && recovered.id) {
-      const nameMismatch = !exact || recovered.name !== input.storeName;
-      input.steps.push({
-        name: 'secrets-store',
-        status: nameMismatch ? 'warning' : 'ok',
-        message: `Using existing Cloudflare Secrets Store ${recovered.name} after create retry.`,
-        resourceId: recovered.id,
-      });
-      return { ...recovered, created: false, adopted: true };
-    }
-    throw err;
+    if (!(err instanceof Error && err.message.toLowerCase().includes('maximum_stores_exceeded'))) throw err;
+    const [only, ...others] = await client.listSecretsStores(input.accountId).catch(() => []);
+    if (!only?.id || others.length > 0) throw err;
+    input.steps.push({
+      name: 'secrets-store',
+      status: 'warning',
+      message: `The Secrets Store ${only.name} is used, because there can't be another one in this account.`,
+      resourceId: only.id,
+    });
+    return { ...only, created: false, adopted: true };
   }
 }

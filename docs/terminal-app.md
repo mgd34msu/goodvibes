@@ -61,7 +61,7 @@ The folder you start in becomes a project. In a folder below a project you alrea
 | `/queue` | **Waiting to Be Sent** | The messages you wrote while a reply runs or while the chat is paused, in the order in which they go out. Read one whole, change it or take it away. A click on the line above the message box that shows them opens it too |
 | `/theme` (`/themes`) | **Themes** | Choose the colors, seen while you choose: 14 themes (`goodvibes-dark`, `goodvibes-neon`, `dracula`, `nord`, `catppuccin`, `tokyo-night`, `gruvbox`, `solarized-dark`, `solarized-light`, `one-dark`, `monokai`, `rosepine`, `github-dark`, `github-light`) and `auto`, which takes the colors of your terminal |
 | `/effort` | **Reasoning Effort** | How long the model thinks: `none`, `low`, `medium`, `high` or `max`. It stays set. With another agent program, the levels its model has, kept for this conversation and as the last choice for that model |
-| `/cluster` | **Your Machines** | Make a [group of your machines](web-desktop-and-remote.md#multi-machine-cluster-mesh--power-management), let another one in, see how each is linked, connect or disconnect it, say whether it takes work, and take it out |
+| `/cluster` | **Your Machines** | Make a [group of your machines](web-desktop-and-remote.md#multi-machine-cluster-mesh--power-management), let another one in, see how each is linked, connect or disconnect it, rename it, say whether it takes work, and take it out |
 | `/setup` (`/onboarding`) | **Setup** | Choose a provider, a model and a folder, step by step, as when GoodVibes starts for the first time |
 | `/bookmarks` | **Bookmarks** | The parts of chats you kept: read, copy and remove them |
 | `/help` (`/?`) | **Keys** | All keys, and the slash commands |

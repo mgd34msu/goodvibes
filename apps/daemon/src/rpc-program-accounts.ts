@@ -33,7 +33,7 @@ const ChangeSchema = z.object({
 
 export function registerProgramAccountRpcs(
   ctx: ModuleContext,
-  { programAccounts, assertDriverAllowedByManagedPolicy }: DaemonContext,
+  { programAccounts, sink, assertDriverAllowedByManagedPolicy }: DaemonContext,
 ): void {
   ctx.registerRpc({
     method: 'drivers.accounts.list',
@@ -45,7 +45,7 @@ export function registerProgramAccountRpcs(
     }).optional(),
     handler: async (p): Promise<ProgramAccountList> => {
       await programAccounts.readReferences(p?.readAgain === true);
-      return { accounts: programAccounts.list(), machine: hostname(), shortening: programAccounts.shortening() };
+      return { accounts: programAccounts.list(), machine: sink.computerName() ?? hostname(), shortening: programAccounts.shortening() };
     },
   });
 

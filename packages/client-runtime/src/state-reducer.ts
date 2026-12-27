@@ -1211,7 +1211,11 @@ export function applySessionEvent(
     case 'connections.updated':
       return { ...state, connectionChanges: (state.connectionChanges ?? 0) + 1 };
     case 'list.updated':
-      return { ...state, listChanges: { ...state.listChanges, [ev.list]: (state.listChanges?.[ev.list] ?? 0) + 1 } };
+      return {
+        ...state,
+        listChanges: { ...state.listChanges, [ev.list]: (state.listChanges?.[ev.list] ?? 0) + 1 },
+        ...(ev.computerName ? { computerName: ev.computerName } : {}),
+      };
     case 'room.created':
     case 'room.message':
     case 'room.participant.updated':

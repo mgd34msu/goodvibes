@@ -17,14 +17,17 @@ import {
   leaveMachineGroup,
   letMachineIn,
   letOthersReach,
+  LONGEST_MACHINE_NAME,
   MACHINE_GROUP_MODULE,
   MACHINE_GROUP_WORDS as WORDS,
   machineLine,
   makeNewJoinKey,
+  newNameFor,
   readGroupOfAnother,
   readMachines,
   removeEnteredByHand,
   removeMachine,
+  renameMachine,
   requestToJoin,
   stopBeingReachable,
   typedPort,
@@ -357,9 +360,36 @@ class MachineScreen extends PagesScreen<Page> {
           decides: true,
           run: () => this.change('Changing it', () => changeTakesWork(this.call, worker, name)),
         }] : []),
+        { id: 'name', label: WORDS.rename, run: () => this.rename(machine) },
         ...(isThis ? [] : [{ id: 'remove', label: WORDS.remove, isDanger: true, run: () => this.open({ at: 'remove', id }) }]),
       ],
     };
+  }
+
+  private rename(machine: GroupMachine, typed = machine.name): void {
+    this.edit({
+      label: newNameFor(machine.name),
+      help: WORDS.aboutName,
+      before: machine.name,
+      problemOf: (text) => (text.trim().length > LONGEST_MACHINE_NAME ? `At most ${LONGEST_MACHINE_NAME} characters.` : undefined),
+      save: (_, text) => {
+        this.screen.editor = undefined;
+        this.change(`Renaming "${machine.name}"`, async () => {
+          try {
+            return await renameMachine(this.call, machine, text);
+          } catch (err) {
+            if (this.isAt(machine)) this.rename(machine, text);
+            throw err;
+          }
+        });
+      },
+    }, typed);
+  }
+
+  /** Whether its page is shown, with nothing being typed on it. */
+  private isAt({ id }: GroupMachine): boolean {
+    const { page } = this;
+    return !this.isOver() && page.at === 'machine' && page.id === id && !this.screen.editor;
   }
 
   private connect(machine: GroupMachine, address?: string): void {
@@ -380,8 +410,7 @@ class MachineScreen extends PagesScreen<Page> {
           try {
             return await connectMachine(this.call, machine, address);
           } catch (err) {
-            const { page } = this;
-            if (!this.isOver() && page.at === 'machine' && page.id === machine.id && !this.screen.editor) this.connectByAddress(machine, text);
+            if (this.isAt(machine)) this.connectByAddress(machine, text);
             throw err;
           }
         });

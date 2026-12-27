@@ -84,6 +84,7 @@ export type * from './commits.ts';
 export * from './mentions.ts';
 export * from './message-files.ts';
 export * from './message-parts.ts';
+export * from './own-names.ts';
 export * from './own-turn.ts';
 export * from './fleet-rows.ts';
 export * from './recordings.ts';
@@ -404,8 +405,11 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('skill-proposals.updated') }),
   /** A connection to a proxy or model server came, changed or went, or its server was asked. A screen that shows them loads them again. Not stored. */
   z.object({ type: z.literal('connections.updated') }),
-  /** Something in a list of a module came, changed or went. A screen that shows the list reads it again. Not stored. */
-  z.object({ type: z.literal('list.updated'), list: ChangingListSchema }),
+  /**
+   * Something in a list of a module came, changed or went. A screen that shows the list reads it again. With the machines
+   * comes what the computer of the service is called now, as in the snapshot. Not stored.
+   */
+  z.object({ type: z.literal('list.updated'), list: ChangingListSchema, computerName: z.string().optional() }),
   z.object({
     type: z.literal('turn.completed'),
     sessionId: z.string(),

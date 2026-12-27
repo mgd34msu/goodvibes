@@ -4,7 +4,7 @@
  */
 import type { OpenCodeEvent } from './event-stream.ts';
 import { openRequests, readAnswer, readList, type OpenRequests } from './missed.ts';
-import { encodeSafePathSegment, type OpenCodeServer } from './session-controls.ts';
+import { discardBody, encodeSafePathSegment, requestOpenCode, type OpenCodeServer } from './session-controls.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
 
@@ -38,6 +38,14 @@ export function readRunningShells(server: OpenCodeServer, directory: string, sig
 /** A command that runs or has ended; empty when the server has forgotten it. */
 export async function readShell(server: OpenCodeServer, directory: string, id: string, signal: AbortSignal): Promise<Fields> {
   return record(record(await readAnswer(server, `/api/shell/${encodeSafePathSegment(id, 'shellId')}?${inFolder(directory)}`, signal))['data']);
+}
+
+/** Ends a command and lets the server forget it. */
+export async function removeShell(server: OpenCodeServer, directory: string, id: string, signal: AbortSignal): Promise<void> {
+  const response = await requestOpenCode(server, 'DELETE', `/api/shell/${encodeSafePathSegment(id, 'shellId')}?${inFolder(directory)}`, { signal });
+  await discardBody(response);
+  // It can have ended and been removed meanwhile.
+  if (!response.ok && response.status !== 404) throw new Error(`OpenCode did not end its command (${response.status}).`);
 }
 
 /** A part of what a command wrote, and how many bytes all of it has. */

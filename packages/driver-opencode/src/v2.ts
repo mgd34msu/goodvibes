@@ -90,6 +90,7 @@ import {
   readRunningShells,
   readShell,
   readV2MessagesFrom,
+  removeShell,
 } from './v2-missed.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
@@ -809,8 +810,21 @@ class OpenCodeV2Conversation implements DriverSession {
     // Without a reply Stop is for what still runs. That ends with the server; the next message opens
     // the conversation again.
     if (!turn && !this.isClosed && !this.hasBackgroundWork()) return;
+    if (this.input.isShared && !this.isClosed) await this.stopWork(isForced ? LAST_STOP_TIMEOUT_MS : OPENCODE_STOP_LIMIT_MS);
     await this.endServer(isForced);
     if (turn) this.settle(turn, 'cancelled');
+  }
+
+  /** A server the user runs goes on when GoodVibes leaves it, so all this conversation still does there is ended before. */
+  private async stopWork(limitMs: number): Promise<void> {
+    const signal = AbortSignal.any([AbortSignal.timeout(limitMs), this.closing.signal]);
+    const stopSession = (id: string): Promise<void> => tell(this.server, 'POST', sessionPath(id, '/interrupt'), 'OpenCode did not stop', { signal });
+    await Promise.allSettled([...this.work.values()].map(({ id, kind }) => this.left.stop(
+      id,
+      () => (kind === 'shell' ? removeShell(this.server, this.input.sessionOpts.cwd, id, signal) : stopSession(id)),
+    )));
+    // OpenCode would answer the report of each.
+    await stopSession(this.ownId).catch(() => {});
   }
 
   /** Stops the reply of a turn, which settles as `end` when OpenCode has ended it or is gone itself. */

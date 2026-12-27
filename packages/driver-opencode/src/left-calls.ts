@@ -176,6 +176,18 @@ export class OpenCodeLeftCalls {
     }
   }
 
+  /** Ends a command or a helper with `end`. What it wrote is read before: OpenCode forgets that of a command it removes. */
+  async stop(nativeId: string, end: () => Promise<void>): Promise<void> {
+    const calls = [...this.calls].filter(([, call]) => call.nativeId === nativeId && !call.outcome);
+    const stopped = (async () => {
+      const told = isHelper(nativeId) ? { outcome: 'interrupted' } : { status: 'killed' };
+      const outcome = calls.length > 0 ? await outcomeOf(this.input, nativeId, told).catch(() => undefined) : undefined;
+      await end();
+      return outcome === 'running' ? undefined : outcome;
+    })();
+    await Promise.all([stopped, ...calls.map(([callId, call]) => this.setOutcome(callId, call, stopped))]);
+  }
+
   /** Looks for what has ended without a word; `isRunning` is undefined where that isn't known. */
   lookForEnds(isRunning: (nativeId: string, isHelper: boolean) => boolean | undefined): void {
     for (const [callId, call] of this.calls) {

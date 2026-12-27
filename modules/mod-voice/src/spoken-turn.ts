@@ -1,24 +1,39 @@
 import { randomUUID } from 'node:crypto';
-import { lastChars, spokenText } from '@goodvibes/contracts';
+import { codeFence, endsCode, lastChars, mayEndCode, spokenText, type CodeFence } from '@goodvibes/contracts';
 import { NoSpeechServiceError, NoVoiceError } from './providers/voices.ts';
 
-/**
- * Streaming spoken-turn pipeline lifted from v3 `platform/voice/spoken-turn/`:
- * - `StreamingCodeFenceFilter`: strips ``` fenced code blocks across streaming chunk boundaries
- * - `stripMarkdownForSpeech`: the words of one piece of text, in one line
- * - `TtsTextChunker`: accumulates streaming deltas and flushes clean sentence chunks
- * - `StreamingVoiceSessionManager`: bounded 2-slot synthesis pipeline with immediate `interrupt()` (barge-in)
- */
+/** Reading a reply aloud while it is still being written, sentence by sentence. */
 
+/** The start of a line that may still become one that begins a block of code. */
+const MAY_BEGIN_CODE = /^(?: {0,3}> ?)*[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:[-*+]?|\d{1,9}[.)]?|`{1,2}|`{3,}[^`]*|~{1,2}|~{3,}.*)\r?$/;
+
+/** Leaves blocks of code out of a text that comes in pieces. */
 export class StreamingCodeFenceFilter {
-  private inFence = false;
+  private fence: CodeFence | undefined;
   private carry = '';
   private atLineStart = true;
 
   reset(): void {
-    this.inFence = false;
+    this.fence = undefined;
     this.carry = '';
     this.atLineStart = true;
+  }
+
+  /** What is said of a line. */
+  private takeLine(line: string): string {
+    if (this.fence) {
+      const end = endsCode(line, this.fence);
+      if (end) this.fence = undefined;
+      if (end !== 'before') return '';
+    }
+    this.fence = codeFence(line);
+    return this.fence ? `${this.fence.lead} (code omitted) \n` : `${line}\n`;
+  }
+
+  /** Whether the line has to be there as a whole before it is known what it is. */
+  private isHeld(start: string): boolean {
+    if (!this.fence) return MAY_BEGIN_CODE.test(start);
+    return this.fence.quotes > 0 || !start.trim() || mayEndCode(start, this.fence);
   }
 
   push(chunk: string): string {
@@ -35,27 +50,19 @@ export class StreamingCodeFenceFilter {
         cursor = nlIdx + 1;
         const wasLineStart = this.atLineStart;
         this.atLineStart = true;
-        if (wasLineStart && /^[ \t]*```/.test(line)) {
-          this.inFence = !this.inFence;
-          if (this.inFence) out += ' (code omitted) \n';
-          continue;
-        }
-        if (!this.inFence) {
-          out += `${line}\n`;
-        }
+        if (wasLineStart) out += this.takeLine(line);
+        else if (!this.fence) out += `${line}\n`;
       } else {
         const rem = combined.slice(cursor);
         cursor = combined.length;
         if (this.atLineStart) {
-          if (/^[ \t\r]*$/.test(rem) || /^[ \t]*`{1,2}\r?$/.test(rem) || /^[ \t]*```/.test(rem)) {
+          if (this.isHeld(rem)) {
             this.carry = rem;
             break;
           }
           this.atLineStart = false;
         }
-        if (!this.inFence) {
-          out += rem;
-        }
+        if (!this.fence) out += rem;
       }
     }
 
@@ -64,18 +71,15 @@ export class StreamingCodeFenceFilter {
 
   flush(): string {
     const rem = this.carry;
-    const wasLineStart = this.atLineStart;
     this.carry = '';
     this.atLineStart = true;
-    if (!rem || this.inFence) return '';
-    if (wasLineStart && /^[ \t]*```/.test(rem)) return '';
+    if (!rem || codeFence(rem) || (this.fence && endsCode(rem, this.fence) !== 'before')) return '';
     return rem;
   }
 }
 
-export function stripMarkdownForSpeech(raw: string): string {
-  return spokenText(raw.replace(/```[\s\S]*?```/g, ' (code omitted) ')).replace(/\s+/g, ' ').trim();
-}
+/** The words of one piece of text, in one line. */
+export const stripMarkdownForSpeech = (raw: string): string => spokenText(raw).replace(/\s+/g, ' ').trim();
 
 export class TtsTextChunker {
   private readonly fenceFilter = new StreamingCodeFenceFilter();

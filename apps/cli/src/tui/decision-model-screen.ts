@@ -31,6 +31,7 @@ import { DECISION_CHECKS_TITLE, openDecisionChecks } from './decision-check-scre
 import type { SettingsModalEntry } from './modals.ts';
 import { doneNotice, failedNotice } from './modals/notice.ts';
 import { PagesScreen, stillDoing, type Row as PagesRow, type View as PagesView } from './pages.ts';
+import { showThinkingLevel } from './thinking-level.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 /** One of the models: a number is the place of a fallback. */
@@ -102,6 +103,7 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
     if (this.isOver()) return;
     if (this.settings) showInSettings(this.from, this.settings);
     this.tui.activeWorkspaceModal = this.from;
+    showThinkingLevel(this.tui);
     this.renderNow();
   }
 

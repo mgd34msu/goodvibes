@@ -7,7 +7,6 @@ import {
   permissionModeToAutonomyLevel,
   type DriverId,
   type GoodVibesModule,
-  type PermissionMode,
 } from '@goodvibes/contracts';
 import { assertProviderDriverCompatible } from '@goodvibes/driver-core';
 import { HOSTED_BASE_URL } from '@goodvibes/judgment';
@@ -843,17 +842,7 @@ export function createDaemonAuthoritySync(deps: {
       for (const [modId, desiredEnabled] of moduleToggleTargets.entries()) {
         void reconcileReplicatedModuleToggle(modId, desiredEnabled).catch(() => {});
       }
-      if (emitSettingsUpdated && !sink.isClosed()) {
-        sink.commit([{
-          event: {
-            type: 'settings.updated',
-            permissionMode: policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides')),
-            autonomyLevel: policy.clampAutonomyLevel(sink.getAutonomyLevel()),
-            defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
-            providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-          },
-        }]);
-      }
+      if (emitSettingsUpdated && !sink.isClosed()) engine.tellSettings();
 
       // 3. Apply replicated authority revocations for paired devices and SSO/OIDC users
       const doc = cluster.group.getAuthorityDocument();

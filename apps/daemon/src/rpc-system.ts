@@ -1016,15 +1016,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             if (remoteAccessDisabled) {
               await reconcileRelayReachability().catch(() => {});
             }
-            sink.commit([{
-              event: {
-                type: 'settings.updated',
-                permissionMode: policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides')),
-                autonomyLevel: policy.clampAutonomyLevel(sink.getAutonomyLevel()),
-                defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
-                providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-              },
-            }]);
+            engine.tellSettings();
           }
           throw err;
         }
@@ -1034,15 +1026,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         }
         notifySettingChanged('modules.enabled', undefined);
         syncClusterSetting('modules.enabled', undefined);
-        sink.commit([{
-          event: {
-            type: 'settings.updated',
-            permissionMode: policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides')),
-            autonomyLevel: policy.clampAutonomyLevel(sink.getAutonomyLevel()),
-            defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
-            providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-          },
-        }]);
+        engine.tellSettings();
         return { ok: true, deleted };
       }
       const deleted = sink.deleteSetting(p.key);
@@ -1087,19 +1071,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith('remote.relay')) {
         await reconcileRelayReachability();
       }
-      const effectivePermMode = policy.clampPermissionMode(
-        sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
-      );
-      const effectiveAutonomy = policy.clampAutonomyLevel(sink.getAutonomyLevel());
-      sink.commit([{
-        event: {
-          type: 'settings.updated',
-          permissionMode: effectivePermMode,
-          autonomyLevel: effectiveAutonomy,
-          defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
-          providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-        },
-      }]);
+      engine.tellSettings();
       return { ok: true, deleted };
     },
   });
@@ -1167,15 +1139,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
               await reconcileRelayReachability();
             }
           }
-          sink.commit([{
-            event: {
-              type: 'settings.updated',
-              permissionMode: policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides')),
-              autonomyLevel: policy.clampAutonomyLevel(sink.getAutonomyLevel()),
-              defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
-              providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-            },
-          }]);
+          engine.tellSettings();
         }
         if (loopErr !== undefined) {
           throw loopErr;
@@ -1494,15 +1458,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith('remote.relay')) {
         await reconcileRelayReachability();
       }
-      sink.commit([{
-        event: {
-          type: 'settings.updated',
-          permissionMode: policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides')),
-          autonomyLevel: policy.clampAutonomyLevel(sink.getAutonomyLevel()),
-          defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
-          providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-        },
-      }]);
+      engine.tellSettings();
       return { ok: true };
     },
   });
@@ -1613,15 +1569,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             toStop.push(active);
           }
         }
-        sink.commit([{
-          event: {
-            type: 'settings.updated',
-            permissionMode: clampedNextMode,
-            autonomyLevel: clampedNextAutonomy,
-            defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
-            providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-          },
-        }]);
+        engine.tellSettings();
         for (const active of toStop) {
           await active.session.stop().catch(() => {});
         }

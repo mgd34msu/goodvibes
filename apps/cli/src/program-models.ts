@@ -250,9 +250,9 @@ export async function pickModelOptions(ui: {
 /** The thinking levels to choose from in a session, the one in use marked. */
 export async function effortItems(client: Client, session: AnsweredSession): Promise<PickerItem[]> {
   if (!programOf(session)) {
-    const { rights } = client.getState();
+    const { rights, reasoningEffort } = client.getState();
     if (rights) throw new Error(`${limitedLine(rights)} How much GoodVibes' own agent thinks is a setting for all of them.`);
-    return REASONING_EFFORTS.map((level) => ({ id: level, label: level, category: 'Effort' }));
+    return REASONING_EFFORTS.map((level) => ({ id: level, label: `${level}${level === reasoningEffort ? ' ✓' : ''}`, category: 'Effort' }));
   }
   const group = (await loadSessionOptions(client, session))?.groups.find(({ id }) => id === THINKING_OPTION);
   if (group?.blocked) throw new Error(group.blocked);

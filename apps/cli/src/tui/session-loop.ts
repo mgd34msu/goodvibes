@@ -165,6 +165,7 @@ import { copyEnded, copyToClipboard, followCopy, formatCopyReceipt } from './sel
 import { isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
+import { LEVEL_ROW, LEVEL_SETTING, showThinkingLevel, thinkingLevel } from './thinking-level.ts';
 import {
   appendTextToTranscript,
   forgetDeletedSessions,
@@ -1306,7 +1307,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const isEverythingHere = rights === undefined;
       const stored = (key: string): ReturnType<typeof read> => (isEverythingHere ? read(key) : Promise.resolve(undefined));
       const [
-        effortRes,
         compactRes,
         maxToolRoundsRes,
         sandboxRes,
@@ -1324,7 +1324,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         languageRes,
         decisionModel,
       ] = await Promise.all([
-        stored('model.reasoningEffort'),
         stored('context.autoCompactThreshold'),
         stored('agent.maxToolRounds'),
         stored('safety.sandbox'),
@@ -1356,9 +1355,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const optInMods = modRes?.modules?.filter((m) => !m.builtIn);
       const enabledModCount = optInMods?.filter((m) => m.enabled).length;
       const mcpServerCount = mcpRes?.servers?.length;
-      const effortVal = typeof effortRes?.value === 'string' && REASONING_EFFORTS.includes(effortRes.value as (typeof REASONING_EFFORTS)[number])
-        ? effortRes.value
-        : 'medium';
       const compactVal = typeof compactRes?.value === 'number' || typeof compactRes?.value === 'string'
         ? String(compactRes.value)
         : '80';
@@ -1430,13 +1426,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           choices: [...DRIVER_IDS],
         },
         {
-          id: 'cycle:effort',
+          id: LEVEL_ROW,
           category: 'Models',
           label: 'Reasoning Effort',
           description: 'How much models that can think do so. A program keeps the level you pick for it with /effort.',
           kind: 'cycle',
-          settingKey: 'model.reasoningEffort',
-          value: effortVal,
+          settingKey: LEVEL_SETTING,
+          value: thinkingLevel(tui),
           choices: [...REASONING_EFFORTS],
         },
         {
@@ -2029,7 +2025,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const readStringSetting = async (key: string, fallback: string): Promise<string> => String((await stored(key))?.value ?? fallback);
     const [
       sandboxEnabled,
-      reasoningEffort,
       cloudflareDomain,
       automationEnabled,
       setupModulesRes,
@@ -2038,7 +2033,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       advancedMaxToolRounds,
     ] = await Promise.all([
       readBoolSetting('safety.sandbox', true),
-      readStringSetting('model.reasoningEffort', 'medium'),
       readStringSetting('remote.cloudflareHostname', ''),
       readBoolSetting(SCHEDULES_AND_WATCHERS.key, SCHEDULES_AND_WATCHERS.isOnByDefault),
       ask('modules', tui.client.call<{ modules?: Array<{ id?: string; enabled: boolean }> }>('modules.list', {})),
@@ -2081,7 +2075,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         { id: 'devices.enabled', label: 'Paired Devices', kind: 'checklist', description: 'Let the phones and other devices you paired connect', value: isOn('devices.enabled') },
       ],
       'provider-behaviour': [
-        { id: 'model.reasoningEffort', label: 'Reasoning Effort', kind: 'text', description: 'How much models that can think do so. Space or Enter goes on to the next level.', value: reasoningEffort },
+        { id: LEVEL_SETTING, label: 'Reasoning Effort', kind: 'text', description: 'How much models that can think do so. Space or Enter goes on to the next level.', value: thinkingLevel(tui) },
       ],
       advanced: [
         { id: 'context.autoCompactThreshold', label: 'Shorten a Chat at (%)', kind: 'text', description: 'When a chat takes this much of what the model can read at once, it is shortened by itself.', value: advancedCompactPct },
@@ -3235,6 +3229,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     else if (st.listChanges?.models !== prevState.listChanges?.models) void refreshOpenModelList();
     if (reconnectedNow || st.listChanges?.pinnedModels !== prevState.listChanges?.pinnedModels) void followPinnedModels(tui, actions);
     if (st.drivers !== prevState.drivers) noteDriverStatuses(tui, st.drivers);
+    if (st.reasoningEffort !== prevState.reasoningEffort) showThinkingLevel(tui);
     if (!reconnectedNow && st.programAccounts !== prevState.programAccounts) noteProgramAccounts(tui, actions);
     if (reconnectedNow) {
       refreshDecisionModel(tui, actions);

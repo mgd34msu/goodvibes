@@ -16,6 +16,7 @@ import {
   ProgramServerSchema,
   ProjectRecordSchema,
   QueuedMessageRecordSchema,
+  ReasoningEffortSchema,
   SessionRecordSchema,
   ToolActivitySummarySchema,
   TurnUsageSchema,
@@ -454,6 +455,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     type: z.literal('settings.updated'),
     permissionMode: PermissionModeSchema,
     autonomyLevel: AutonomyLevelSchema.optional(),
+    /** How much models that can think do so. Missing while no level was chosen. */
+    reasoningEffort: ReasoningEffortSchema.optional(),
     defaultDriver: DriverIdSchema,
     providerDrivers: z.record(z.string(), DriverIdSchema),
   }),
@@ -518,6 +521,8 @@ export const ShellSnapshotSchema = z.object({
   rights: LimitedRightsSchema.optional(),
   permissionMode: PermissionModeSchema,
   autonomyLevel: AutonomyLevelSchema.optional(),
+  /** As in `settings.updated`. */
+  reasoningEffort: ReasoningEffortSchema.optional(),
   defaultDriver: DriverIdSchema,
   providerDrivers: z.record(z.string(), DriverIdSchema),
   drivers: z.array(DriverStatusRecordSchema),

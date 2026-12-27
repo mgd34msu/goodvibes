@@ -21,12 +21,13 @@ import {
   elsewhereLine,
   fleetNodeStatus,
   nameOfProgram,
-  newIdempotencyKey,
   stateWords,
   type ClientRuntimeState,
   type GoodVibesClient,
+  type ProgramRpcCall,
   type RestoreAnswer,
 } from '@goodvibes/client-runtime';
+import { agentsInOrder, controlAgent, isOnlyWatched, newAgentRequest, tellAgent } from '@goodvibes/client-runtime/agents-at-work';
 import { DRIVER_IDS, firstChars, isBranchName, toBranchName, type DriverId, type StageResult } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
@@ -65,6 +66,8 @@ import { FramedPreview, RelayedPreview } from './PreviewPage.tsx';
 import { RemoveWorktreeDialog, type WorktreeToRemove } from './RemoveWorktreeDialog.tsx';
 import { Tab } from './Tab.tsx';
 import type { PluginPanelDangerRequest } from './PluginPanelRenderer.tsx';
+
+const callOf = (client: GoodVibesClient): ProgramRpcCall => (method, params, options) => client.call(method, params, options);
 
 const BranchCompareDrawer = lazy(() =>
   import('./BranchCompareDrawer.tsx').then((m) => ({ default: m.BranchCompareDrawer })),
@@ -820,32 +823,7 @@ export function InspectorPanels(props: {
                 No agent is working.{showBgServices || !isEverythingHere ? '' : ' What GoodVibes itself runs in the background is behind “Background services”.'}
               </div>
             ) : (
-              (() => {
-                type FleetNode = (typeof visibleFleet)[number];
-                const byId = new Map<string, FleetNode>(visibleFleet.map((n) => [n.id, n]));
-                const childrenByParent = new Map<string, FleetNode[]>();
-                const roots: FleetNode[] = [];
-                for (const n of visibleFleet) {
-                  if (n.parentId && byId.has(n.parentId)) {
-                    const arr = childrenByParent.get(n.parentId) ?? [];
-                    arr.push(n);
-                    childrenByParent.set(n.parentId, arr);
-                  } else {
-                    roots.push(n);
-                  }
-                }
-                const ordered: Array<{ node: FleetNode; depth: number }> = [];
-                const walkTree = (list: readonly FleetNode[], depth: number, visited = new Set<string>()): void => {
-                  for (const n of list) {
-                    if (visited.has(n.id)) continue;
-                    visited.add(n.id);
-                    ordered.push({ node: n, depth });
-                    const kids = childrenByParent.get(n.id);
-                    if (kids) walkTree(kids, Math.min(depth + 1, 4), visited);
-                  }
-                };
-                walkTree(roots, 0);
-                return ordered.map(({ node, depth }) => (
+                agentsInOrder(visibleFleet).map(({ node, depth }) => (
                   <div key={node.id} className="gv-card" style={depth > 0 ? { marginLeft: depth * 14, borderLeft: '2px solid var(--accent)' } : undefined}>
                     <div className="gv-row-between">
                       <strong>{depth > 0 ? '↳ ' : ''}{node.label}</strong>
@@ -874,8 +852,7 @@ export function InspectorPanels(props: {
                           Open Chat
                         </button>
                       )}
-                      {/* A program started elsewhere is only watched: nothing here can pause or stop it. */}
-                      {mayWork && node.status === 'running' && !(node.id.startsWith('obs_') && node.kind === 'external-harness') && (
+                      {mayWork && node.status === 'running' && !isOnlyWatched(node) && (
                         <>
                           <button
                             type="button"
@@ -889,7 +866,7 @@ export function InspectorPanels(props: {
                               const targetLabel = node.label;
                               fleetControlBusyRef.current.add(targetId);
                               setFleetControlBusyById((p) => ({ ...p, [targetId]: 'pause' }));
-                              void reqClient.call('fleet.pause', { nodeId: targetId })
+                              void controlAgent(callOf(reqClient), 'pause', node)
                                 .then(() => {
                                   // The card says how far an agent on another machine has come.
                                   if (isCurrentHost(reqClient, reqHostGen) && !node.hostNodeId) {
@@ -935,7 +912,7 @@ export function InspectorPanels(props: {
                             const targetLabel = node.label;
                             fleetControlBusyRef.current.add(targetId);
                             setFleetControlBusyById((p) => ({ ...p, [targetId]: 'resume' }));
-                            void reqClient.call('fleet.resume', { nodeId: targetId })
+                            void controlAgent(callOf(reqClient), 'resume', node)
                               .then(() => {
                                 if (isCurrentHost(reqClient, reqHostGen) && !node.hostNodeId) {
                                   onNotify(`Resumed ${targetLabel}`, 'success');
@@ -975,11 +952,7 @@ export function InspectorPanels(props: {
                           const targetLabel = node.label;
                           steeringNodeIdsRef.current.add(targetNodeId);
                           setSteeringNodeIds((p) => ({ ...p, [targetNodeId]: true }));
-                          const sendKey = newIdempotencyKey();
-                          void (node.hostNodeId
-                            ? reqClient.call('fleet.steer', { nodeId: node.id, message: steerText }, sendKey)
-                            : reqClient.call('turn.steer', { sessionId: node.sessionId!, content: steerText }, sendKey)
-                          ).then(() => {
+                          void tellAgent(callOf(reqClient), node, steerText).then(() => {
                               if (isCurrentHost(reqClient, reqHostGen)) {
                                 setFleetSteerById((p) => ({ ...p, [targetNodeId]: emptied(written)(p[targetNodeId] ?? '') }));
                                 onNotify(`Sent to ${targetLabel}`, 'info');
@@ -1014,8 +987,7 @@ export function InspectorPanels(props: {
                       </form>
                     )}
                   </div>
-                ));
-              })()
+                ))
             )}
 
             <div className="gv-card">
@@ -1075,29 +1047,18 @@ export function InspectorPanels(props: {
                     if (!activeProjectId || spawningDelegateRef.current) return;
                     const reqClient = client;
                     const reqHostGen = panelHostGenRef.current;
-                    const parsedCaps = delegateRequiredCaps
-                      .split(',')
-                      .map((c) => c.trim())
-                      .filter((c) => c.length > 0);
-                    const placement = otherMachines.machines.length > 0 && (delegateTargetNodeId || parsedCaps.length > 0)
-                      ? {
-                          ...(delegateTargetNodeId ? { nodeId: delegateTargetNodeId } : {}),
-                          ...(parsedCaps.length > 0 ? { requiredCapabilities: parsedCaps } : {}),
-                          fallbackLocal: delegateFallbackLocal,
-                        }
-                      : undefined;
                     spawningDelegateRef.current = true;
                     setSpawningDelegate(true);
                     const emptied = emptiedSince();
                     try {
-                      const { whyHere } = await reqClient.call<{ whyHere?: string }>('delegate.spawn', {
-                        projectId: activeProjectId,
-                        parentSessionId: activeSessionId,
-                        title: delegateTitle.trim(),
-                        prompt: delegatePrompt.trim(),
+                      const { whyHere } = await reqClient.call<{ whyHere?: string }>('delegate.spawn', newAgentRequest({
+                        title: delegateTitle,
+                        task: delegatePrompt,
                         driverId: delegateDriver,
-                        ...(placement ? { placement } : {}),
-                      });
+                        machineId: delegateTargetNodeId,
+                        needs: delegateRequiredCaps,
+                        canRunHere: delegateFallbackLocal,
+                      }, { projectId: activeProjectId, sessionId: activeSessionId }, otherMachines.machines.length > 0));
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setDelegateTitle(emptied(delegateTitle));
                       setDelegatePrompt(emptied(delegatePrompt));
@@ -1829,7 +1790,7 @@ export function InspectorPanels(props: {
           if (!target) return;
           const reqClient = client;
           const reqHostGen = panelHostGenRef.current;
-          void reqClient.call('fleet.stop', { nodeId: target.nodeId }).catch((e) => {
+          void controlAgent(callOf(reqClient), 'stop', { id: target.nodeId, label: target.label }).catch((e) => {
             if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(e);
           });
         }}

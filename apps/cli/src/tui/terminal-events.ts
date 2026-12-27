@@ -61,7 +61,8 @@ import { tableAsRecords } from './markdown-table.ts';
 import { changeMcpField, isMcpSecret, mcpFormFields } from './mcp-form.ts';
 import { afterLeader, keyOfAction } from './modal-key-contexts.ts';
 import { JUST_SHOWN_MS, PRESS_AGAIN_MS } from './one-press.ts';
-import { openChat } from './open-chat.ts';
+import { openFleetScreen } from './fleet-screen.ts';
+import { openChatOfAgent } from './open-chat.ts';
 import { filterPickerItems } from './palette.ts';
 import { clickConnection, pasteIntoConnection } from './connections.ts';
 import { clickProgramAccount, pasteIntoProgramAccounts } from './program-accounts.ts';
@@ -168,23 +169,6 @@ function openFullTable(tui: TuiSessionState, actions: TuiSessionActions, table: 
   };
 }
 
-/** Go to the session of an agent, or back from it. `openedFrom` is what Esc goes back through from there. */
-async function showSession(tui: TuiSessionState, actions: TuiSessionActions, sessionId: string, openedFrom: readonly string[]): Promise<void> {
-  const titleOf = (id: string | undefined): string | undefined => tui.client.getState().sessions.find((x) => x.id === id)?.title;
-  const outcome = await openChat(tui, actions, { id: sessionId, title: titleOf(sessionId) });
-  if (outcome === 'past') return;
-  if (outcome === 'failed') {
-    // There is nothing to go back to any more.
-    if (sessionId === tui.openedFrom.at(-1)) tui.openedFrom.pop();
-    return;
-  }
-  tui.openedFrom.push(...openedFrom);
-  const back = openedFrom.at(-1);
-  const { title } = getActiveSession(tui);
-  const backTitle = titleOf(back);
-  actions.setTransientStatus(back === undefined ? `Back in "${title}"` : `Opened "${title}" · Esc goes back${backTitle ? ` to "${backTitle}"` : ''}`);
-}
-
 /** Do what a row under the failed reply says. */
 function takeWay(tui: TuiSessionState, actions: TuiSessionActions, { way, replyId }: OfferedWay): void {
   tui.workTreeFocus.leaveFocus();
@@ -254,7 +238,7 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
         .catch(() => actions.setTransientStatus(`Could not copy ${named(blk)}`));
     });
   } else if (action.openAgentId) {
-    void showSession(tui, actions, action.openAgentId, [...tui.openedFrom, tui.activeSessionId]);
+    void openChatOfAgent(tui, actions, action.openAgentId, [...tui.openedFrom, tui.activeSessionId]);
   } else if (action.openTable) {
     openFullTable(tui, actions, action.openTable);
   } else if (action.takeWay) {
@@ -784,6 +768,16 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         clickSecretPrompt(tui, actions, hit.id.slice('secret:'.length));
         return;
       }
+      if (hit?.id === 'waiting') {
+        void actions.openWorkspaceModal('queue').catch((err) => {
+          if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
+        });
+        return;
+      }
+      if (hit?.id.startsWith('agent:')) {
+        openFleetScreen(tui, actions, hit.id.slice('agent:'.length) || undefined);
+        return;
+      }
       if (hit?.id.startsWith('approval:')) {
         if (pluginQuestions(tui).length > 0) return;
         const rest = hit.id.slice('approval:'.length);
@@ -1308,7 +1302,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     const startedFrom = tui.openedFrom.at(-1);
     if (startedFrom !== undefined) {
       // An agent works on when its session is left; Ctrl+C is what stops it.
-      void showSession(tui, actions, startedFrom, tui.openedFrom.slice(0, -1));
+      void openChatOfAgent(tui, actions, startedFrom, tui.openedFrom.slice(0, -1));
     } else if (isTurnRunning(tui) || shownBackgroundWork(tui) !== undefined) {
       stopActiveSession(tui, actions.setTransientStatus);
     } else if (tui.fleetPaneOpen) {
@@ -1797,8 +1791,8 @@ export function handleDaemonEvent(
   }
   if (env.event.type === 'session.noted') {
     showKeptNote(tui, env.event.note);
-  } else if (env.event.type === 'queue.deleted') {
-    dropSentPrompt(tui, env.event.itemId);
+  } else if (env.event.type === 'queue.enqueued') {
+    dropSentPrompt(tui, env.event.item.id);
   } else if (env.event.type === 'turn.started') {
     tui.turnStartedAt = Date.now();
   } else if (env.event.type === 'turn.completed' || env.event.type === 'turn.cancelled' || env.event.type === 'turn.failed') {

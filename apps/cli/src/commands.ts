@@ -266,6 +266,8 @@ export type WorkspaceModalKind =
   | 'tailscale'
   | 'measurements'
   | 'outbox'
+  | 'queue'
+  | 'fleet'
   | 'usage'
   | 'help'
   | ResourceInspectorModalKind;
@@ -819,6 +821,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write('The waiting message is changed.\n');
           return;
         }
+        if (args.length === 0 && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('queue');
+          return;
+        }
         const items = ctx.client.getState().queuedBySession[ctx.sessionId] ?? [];
         if (items.length === 0) { ctx.write('No message waits to be sent.\n'); return; }
         for (const [idx, item] of items.entries()) {
@@ -950,6 +956,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['--all'] : []),
       async run(args, ctx) {
         const includeBackground = args.includes('--all');
+        if (!includeBackground && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('fleet');
+          return;
+        }
         const res = await ctx.client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground });
         ctx.write(renderAgentCockpitPane(true, res.nodes, { approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
       },

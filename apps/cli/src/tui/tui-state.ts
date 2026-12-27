@@ -1889,8 +1889,9 @@ export function updateSentPrompt(s: TuiSessionState, sent: SentPrompt, content: 
   sent.messageId = messageId;
   const card = s.transcriptBlocks.find((b): b is CardBlock => b.kind === 'card' && b.sent === sent);
   if (!card) return;
-  if (messageId !== undefined && s.shownMessages.has(messageId)) {
-    // It came back worded differently before its id was known here.
+  const waiting = s.client.getState().queuedBySession[s.activeSessionId] ?? [];
+  if (messageId !== undefined && (s.shownMessages.has(messageId) || waiting.some(({ id }) => id === messageId))) {
+    // It came back worded differently before its id was known here, or waits for the reply to end and stands with the others that do.
     putBlock(s, undefined, (b) => b === card);
     return;
   }
@@ -1898,7 +1899,7 @@ export function updateSentPrompt(s: TuiSessionState, sent: SentPrompt, content: 
   if (withIt !== card.withIt) putBlock(s, { ...card, withIt }, (b) => b === card);
 }
 
-/** A message that was not sent, or waited in the queue and was taken out of it, is no longer shown. */
+/** A message that was not sent, or waits for its turn, is no longer shown in the chat. */
 export function dropSentPrompt(s: TuiSessionState, sent: SentPrompt | string): void {
   const card = s.transcriptBlocks.find((b) => b.kind === 'card' && b.sent && (b.sent === sent || b.sent.messageId === sent));
   if (card) putBlock(s, undefined, (b) => b === card);

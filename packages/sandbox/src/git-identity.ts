@@ -6,7 +6,7 @@ import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { changesLfs, insteadOfFilter } from './command-filters.ts';
-import { relayed, relayProgram } from './git-relay.ts';
+import { relayed, relayedMerge, relayProgram } from './git-relay.ts';
 import { openInPlace } from './held-folder.ts';
 import { isPathAtOrInside, listStandInRoots, resolveRealOrParent } from './paths.ts';
 import { placesClosedToCommands } from './project-places.ts';
@@ -490,18 +490,22 @@ function writeOut(files: readonly string[], home: string, write: (setting: Setti
 
 /** The person's settings for the Git runs of GoodVibes itself, which can't read the files of the person. */
 export interface GitSettings {
-  /** For `GIT_CONFIG_GLOBAL`. */
+  /** For `GIT_CONFIG_GLOBAL`, where something outside of the sandbox starts the programs of the person: Git asks for them, see `makeRelay`. */
   readonly file: string;
-  /** The same without the filters of the person. */
+  /** The same without their filters, where all that Git starts is in the sandbox with it. */
   readonly withoutFilters: string;
+  /** The same without any program, where Git starts none. */
+  readonly withoutPrograms: string;
   /** Folders in which Git finds these files and what they name. */
   readonly folders: readonly string[];
   /** Which list of ignored files each copy is of. The empty name stands for one that is empty, missing or closed to commands. */
   readonly ignoreLists: ReadonlyMap<string, string>;
   /** The folder with the programs of the person's filters, for `relayed`. Null when there are none. */
   readonly filters: string | null;
-  /** Whether they name programs that join two versions of a file. */
-  readonly hasMergePrograms: boolean;
+  /** The programs that join two versions of a file, each byte as one character. The first one is `m1` for `relayedMerge`. */
+  readonly mergePrograms: readonly string[];
+  /** Where Git LFS keeps its files. */
+  readonly lfsStorage: string | undefined;
 }
 
 let lastSettings: { readonly home: string; readonly stamps: ReadonlyMap<string, string>; readonly settings: GitSettings } | undefined;
@@ -531,8 +535,9 @@ export function gitSettings(home = process.env['HOME']?.trim() || homedir()): Gi
   // Git looks for them at their usual place otherwise, and gives up when it may not read them.
   const usualLists = LIST_KINDS.map((kind) => listOf(kind, usualList(kind, home))).join('');
   const programs: string[] = [];
-  let hasMergePrograms = false;
-  const write = (withFilters: boolean) => (setting: Setting, file: string): string | boolean => {
+  const mergePrograms: string[] = [];
+  let lfsStorage: string | undefined;
+  const write = (startedBy: 'relay' | 'git' | null) => (setting: Setting, file: string): string | boolean => {
     if ('fault' in setting) throw new Error(`Git can't read the settings in "${file}": ${setting.fault}`);
     if ('hook' in setting) return false;
     if ('list' in setting) return listOf(setting.list, setting.path);
@@ -541,22 +546,26 @@ export function gitSettings(home = process.env['HOME']?.trim() || homedir()): Gi
       return true;
     }
     const { key, value } = setting;
-    if (/^merge\.[^]+\.driver$/.test(key)) hasMergePrograms = true;
+    if (key === 'lfs.storage' && value) lfsStorage = Buffer.from(value, 'latin1').toString();
+    // What it starts may run code of the project, which has to stay out of the sandbox that Git has for itself.
+    if (startedBy !== 'git' && /^diff\.(?:external|[^]+\.(?:command|textconv))$/.test(key)) return '';
+    if (/^merge\.[^]+\.driver$/.test(key) && value?.trim() && startedBy !== 'git') {
+      return startedBy === null ? '' : lineFor(key, relayedMerge(`m${mergePrograms.push(value)}`));
+    }
     if (!key.startsWith('filter.')) return lineFor(key, value);
-    if (!withFilters) return '';
+    if (startedBy !== 'relay') return '';
     const way = /^filter\.[^]+\.(clean|smudge|process)$/.exec(key)?.[1];
     return lineFor(key, way === undefined || !value?.trim() ? value : relayed(`p${programs.push(relayProgram(value, way === 'process'))}`, way === 'process'));
   };
-  const texts = writeOut(files, home, write(true));
-  const plain = writeOut(files, home, write(false), 'without-');
-  const all: ReadonlyArray<readonly [string, Buffer]> = [
-    ...texts.map((text, i) => [String(i), Buffer.from(`${i === 0 ? usualLists : ''}${text}`, 'latin1')] as const),
-    ...plain.map((text, i) => [`without-${i}`, Buffer.from(`${i === 0 ? usualLists : ''}${text}`, 'latin1')] as const),
-  ];
+  const all = ([['', 'relay'], ['without-', 'git'], ['plain-', null]] as const).flatMap(([prefix, startedBy]) =>
+    writeOut(files, home, write(startedBy), prefix).map((text, i) => [`${prefix}${i}`, Buffer.from(`${i === 0 ? usualLists : ''}${text}`, 'latin1')] as const));
   const folder = keptFolder(home, `git-${hashOf(Buffer.concat(all.flatMap(([, text]) => [text, Buffer.of(0)])))}`, all);
   const filters = programs.length === 0 ? null : keptFolder(home, `filters-${hashOf(programs.join('\0'))}`, programs.map((text, i) => [`p${i + 1}`, Buffer.from(text, 'latin1')]));
   if (folder === null || (programs.length > 0 && filters === null)) throw new Error('the settings for Git could not be written down');
-  const settings: GitSettings = { file: join(folder, '0'), withoutFilters: join(folder, 'without-0'), folders: [folder, ...folders], ignoreLists, filters, hasMergePrograms };
+  const settings: GitSettings = {
+    file: join(folder, '0'), withoutFilters: join(folder, 'without-0'), withoutPrograms: join(folder, 'plain-0'), folders: [folder, ...folders], ignoreLists,
+    filters, mergePrograms, lfsStorage,
+  };
   lastSettings = { home, stamps: stamps.set(join(folder, '0'), stampAt(join(folder, '0'))), settings };
   return settings;
 }

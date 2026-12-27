@@ -10,6 +10,7 @@ import {
   isInWorkFolder,
   makeWorkFolder,
   openFolder,
+  openInPlace,
   openOrMakeFolder,
   Pace,
   removeIfUnfinished,
@@ -36,7 +37,7 @@ import {
   nameText, onNames, placeOf, readGit, textName,
 } from './file-names.ts';
 import { readProjectRemotes, type ForgeAddresses } from './forge-repositories.ts';
-import { HeldFiles } from './held-files.ts';
+import { HeldFiles, readAndClose } from './held-files.ts';
 import { findHunkBytes, HUNK_PLACE, readPatchName, writePatchName, type PatchName } from './hunk-patch.ts';
 import { createFolderLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 import { failedCommit, failedGit } from './not-committed.ts';
@@ -1957,7 +1958,8 @@ async function applyValidatedSingleHunk(
     throw new Error(`${actionLabel} failed: "${path}" is a new file that Git has no copy of. Delete it yourself if you do not want it.`);
   }
   const tmpDir = makeWorkFolder();
-  const patchPath = join(tmpDir, 'patch');
+  // Where Git as a whole runs in the sandbox, its filters can write in there too: so nothing goes through a link.
+  const [patchPath, shownPath] = [join(tmpDir, 'patch'), join(tmpDir, 'shown')];
   let body: Buffer = Buffer.from(bodyLines.join('\n'), 'utf8');
   try {
     if (bodyLines.some((line) => line.includes('\ufffd'))) {
@@ -1966,8 +1968,9 @@ async function applyValidatedSingleHunk(
       for (const mode of shownIn) {
         const paths = oldPath !== null && oldPath !== path ? [oldPath, path] : [path];
         const where = paths.some(isDamagedName) ? [] : ['--', ...paths];
-        const shown = await git(safeCwd, [...DIFF_ARGS, `--output=${patchPath}`, ...DIFF_MODE_ARGS[mode], ...where], { ...c, extraRwBinds: [tmpDir] });
-        found = shown.ok ? findHunkBytes(readFileSync(patchPath), place, bodyLines) : undefined;
+        const shown = await git(safeCwd, [...DIFF_ARGS, `--output=${shownPath}`, ...DIFF_MODE_ARGS[mode], ...where], { ...c, extraRwBinds: [tmpDir] });
+        const bytes = shown.ok ? readAndClose(openInPlace(shownPath)) : undefined;
+        found = bytes && findHunkBytes(bytes, place, bodyLines);
         if (found) break;
       }
       if (!found) throw new Error(`${actionLabel} failed: this change is not there any more. Refresh and pick it again.`);
@@ -1975,7 +1978,7 @@ async function applyValidatedSingleHunk(
     }
     writeFileSync(patchPath, Buffer.concat([
       Buffer.from(`${canonicalOldLine}\n${canonicalNewLine}\n${place}\n`, 'utf8'), body, Buffer.from('\n'),
-    ]));
+    ]), { flag: 'wx' });
     const res = await git(safeCwd, ['apply', ...applyArgs, '--whitespace=nowarn', '--', patchPath], { ...c, extraRoBinds: [tmpDir] });
     if (!res.ok) throw failedGit(safeCwd, actionLabel, res);
   } finally {

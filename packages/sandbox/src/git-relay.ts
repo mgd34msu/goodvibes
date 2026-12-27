@@ -1,14 +1,18 @@
 /**
  * Git runs in a sandbox, but not everything that it starts can run in there with it: the filters of the person fetch files
- * from other computers, a filter of the repository and a hook have a sandbox of their own. So Git starts a small script
- * instead that asks for the program by its name and hands on what goes in and out. Outside, a shell waits for that and
- * starts the program. It starts no others than those that were written down for it, in folders that Git can't reach, and
- * takes what comes from the sandbox as text only.
+ * from other computers, a filter of the repository, a hook and a program that joins two versions of a file have a sandbox of
+ * their own. So Git starts a small script instead that asks for the program by its name and hands on what goes in and out.
+ * Outside, a shell waits for that and starts the program. It starts no others than those that were written down for it, in
+ * folders that Git can't reach, and takes what comes from the sandbox as text only.
+ *
+ * All that goes in or out goes through pipes that are made outside. In the sandbox they can be written to, but nothing can be
+ * made there or put in their place: the shell opens them by their names.
  */
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { makePipe } from './held-folder.ts';
+import { HELPER } from './mount-helper.ts';
 
 /** Tells the script where the folder is. */
 const FOLDER = 'GOODVIBES_RELAY';
@@ -16,11 +20,16 @@ const FOLDER = 'GOODVIBES_RELAY';
 /** A value as one word for the shell. */
 export const quote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 
-/** For the settings of Git, in place of a program: a filter of the person (`p…`), of the repository (`f…`), or a hook (`h…`). */
+/**
+ * For the settings of Git, in place of a program: a filter of the person (`p…`), one from the settings of the computer (`s…`), or
+ * one of the repository (`f…`). A hook is called by its name (`h…`).
+ */
 export const relayed = (name: string, isProcess = false): string => `/bin/sh "$${FOLDER}/ask" ${name}${isProcess ? '' : ' %f'}`;
-const ASKED = /\/bin\/sh "\$GOODVIBES_RELAY\/ask" (f\d+)( %f)?/;
+const ASKED = /\/bin\/sh "\$GOODVIBES_RELAY\/ask" ([fs]\d+)( %f)?/;
 /** What Git finds in place of a hook. */
 export const relayedHook = (name: string): string => `#!/bin/sh\nexec /bin/sh "$${FOLDER}/ask" h${name} "$@"\n`;
+/** The same in place of a program of the person that joins two versions of a file (`m…`). An older Git leaves the last ones as they are. */
+export const relayedMerge = (name: string): string => `/bin/sh "$${FOLDER}/ask" ${name} %O %A %B %L x%P x%S x%X x%Y`;
 
 const CONTENTS = 'c';
 /** What a script in the sandbox starts to get contents from a server, whose name it puts behind it. */
@@ -41,16 +50,40 @@ export const withOwnPrograms = (said: string, own: string): string =>
     }
   });
 
+/** What the safety flags and the environment of our Git runs would otherwise hand down to those of a program in a sandbox of its own. */
+export const NOT_HANDED_DOWN = 'GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_NOSYSTEM GIT_ALLOW_PROTOCOL GIT_NO_LAZY_FETCH GIT_ASKPASS GIT_PAGER GIT_COMMITTER_DATE LANGUAGE';
+
+/** What the names of the pipes for the programs that join files begin with. */
+const JOINS = 'joins/file';
+
 /** What Git tells the programs that it starts, apart from what is known outside, and what it tells only a hook. */
 const TOLD = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_PREFIX'];
 const TOLD_HOOKS = ['GIT_INDEX_FILE', 'GIT_EDITOR', 'GIT_REFLOG_ACTION', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_AUTHOR_DATE'];
 
+/** Reads what is told below `$gv_call`: it sets the variables, and the arguments of the program become those of the shell. */
+const hearing = (more = ''): string => `set --
+exec 5<"$gv_call.told"
+while IFS= read -r gv_line <&5; do
+  gv_name=\${gv_line%%=*} gv_value=\${gv_line#*=}
+  case $gv_value in *\\\\*) gv_value=$(printf '%b' "$gv_value") ;; esac
+  gv_value=\${gv_value%x}
+  case $gv_name in
+    '') set -- "$@" "$gv_value" ;;
+    ${TOLD.join(' | ')}) export "$gv_name=$gv_value" ;;
+    ${more}
+  esac
+done
+exec 5<&-`;
+export const HEAR = hearing();
+
 /**
- * What Git starts. Each call has its own pipes. What is told goes into a file, a line for each, with an "x" at its end that is
- * taken away again: a shell loses the line ends at the end of a text.
+ * What Git starts. For each call there are pipes with a number of its own, and one program after the other takes a number out of
+ * the pipe `free`. What is told is a line for each, with an "x" at its end that is taken away again: a shell loses the line ends at
+ * the end of a text. The programs that join files all have the same pipes, for Git starts one after the other, and there is one for
+ * each version of a file. What comes back begins with a line that says that the program has run: without it, Git learns that it has
+ * failed.
  */
 const ASK = `export LC_ALL=C
-call=$${FOLDER}/$$
 name=$1
 shift
 end='
@@ -65,97 +98,220 @@ tell() {
     *) printf '%s=%sx\\n' "$1" "$2" ;;
   esac
 }
-clear() { rm -f "$call.in" "$call.out" "$call.end" "$call.told"; }
-mkfifo "$call.in" "$call.out" "$call.end" || exit 1
+more= base= ours= theirs= in=
 case $name in
   h*) more='${TOLD_HOOKS.join(' ')}' ;;
-  *) more= ;;
+  m*)
+    base=$1 ours=$2 theirs=$3
+    shift 3
+    set -- "$name" "$@"
+    ;;
 esac
+if [ "$ours" ]; then
+  call=- pipes=$${FOLDER}/${JOINS}
+else
+  call=$(dd bs=16 count=1 2>/dev/null < "$${FOLDER}/pipes/free")
+  [ "$call" ] || exit 129
+  pipes=$${FOLDER}/pipes/$call
+fi
+# The shell outside may be waiting for the other end of one of them.
+trap 'kill $in 2>/dev/null; exec 6<>"$pipes.told" 7<>"$pipes.in" 8<>"$pipes.out" 9<>"$pipes.end"; exit 143' HUP INT TERM
+echo "$call $name" > "$${FOLDER}/pipes/calls"
 {
-  tell PWD "$(pwd -P)"
   for one in ${TOLD.join(' ')} $more; do
     eval "[ -z \\"\\\${$one+x}\\" ] || tell $one \\"\\\${$one-}\\""
   done
   for one; do tell '' "$one"; done
-} > "$call.told" || { clear; exit 1; }
-exec 3<&0 </dev/null
-cat <&3 > "$call.in" 3<&- &
-in=$!
-exec 3<&-
-# The shell outside may be waiting for the other end of one of them.
-trap 'kill "$in" 2>/dev/null; exec 7<>"$call.in" 8<>"$call.out" 9<>"$call.end"; clear; exit 143' HUP INT TERM
-echo "$$ $name" > "$${FOLDER}/calls"
-cat "$call.out"
-read -r code < "$call.end"
+} > "$pipes.told"
+if [ "$ours" ]; then
+  exec </dev/null
+  # They lie in the project. Once they are on their way, nothing is left there, also when all of this is killed.
+  (
+    sent=0
+    cat "$base" > "$pipes.in" || sent=1
+    cat "$ours" > "$pipes.ours" || sent=1
+    cat "$theirs" > "$pipes.theirs" || sent=1
+    rm -f "$base" "$ours" "$theirs"
+    exit "$sent"
+  ) &
+  in=$!
+  # The result goes into a new file, for a command can have put a link in its place.
+  { read -r ran && wait "$in" && set -C && cat > "$ours" || ran=; } < "$pipes.out"
+else
+  exec 3<&0 </dev/null
+  cat <&3 > "$pipes.in" 3<&- &
+  in=$!
+  exec 3<&-
+  cat "$pipes.out"
+  ran=1
+fi
+# To its end, for the next file goes through the same pipes. When Git has ended, nobody says anything any more.
+{ read -r code && ! read -r more; } 2>/dev/null < "$pipes.end"
 kill "$in" 2>/dev/null
-clear
+[ "$code" ] || code=129
+[ "$ran" ] || [ "$code" -gt 128 ] || code=129
+[ -z "$ours" ] || [ "$code" -le 128 ] || rm -f "$base" "$ours" "$theirs"
 exit "$code"
 `;
 
 /**
- * Runs Git and waits for its calls. A hook runs in the foreground, for a shell lets a program that it starts in the
- * background pass over Ctrl+C, and that is how a hook is ended. While a hook runs, Git calls nothing else.
+ * Runs Git and waits for its calls. Two sets of pipes are ready from the start, and there is a new one for each that is taken: a
+ * number that wasn't given out, or a second time, starts nothing. A hook runs in the foreground, for a shell lets a program that it
+ * starts in the background pass over Ctrl+C, and that is how a hook is ended. While a hook runs, Git calls nothing else. For the
+ * programs that join files, only their sandbox is started here, when Git asks for the first one. The two sandboxes have some pipes in
+ * common then, and nothing else.
+ *
+ * What runs outside of any sandbox gets the Git folder and the folder with the files from GoodVibes, and in place of the settings
+ * of the repository those in the folder `common`, see `makeCommonFolder`. It starts in the folder with the files: that is gone
+ * into once, and then looked at whether it is the right one, so it stays the same whatever is at its path later. A program goes by
+ * the paths itself, so it isn't started any more once something else is there.
  */
-const RELAY = `gv_relay=$1 gv_own=$2 gv_filters=$3 gv_hooks=$4 gv_contents=$5 gv_programs=$6 gv_fetches=
-shift 6
+const RELAY = `gv_pipes=$1 gv_own=$2 gv_filters=$3 gv_hooks=$4 gv_contents=$5 gv_programs=$6 gv_git_dir=$7 gv_common=$8 gv_top=$9 gv_joins=\${10} gv_fetches= gv_joiner=
+shift 10
 gv_had_all=\${LC_ALL+x} gv_all=\${LC_ALL-}
-exec 3<>"$gv_relay/calls" 4<"$gv_relay/calls" 5<&0
+exec 3<>"$gv_pipes/calls" 4<"$gv_pipes/calls" 5<&0 6<>"$gv_pipes/free"
 trap : HUP INT QUIT TERM
 (
   trap : HUP INT QUIT TERM
-  "$@" <&5 3>&- 4<&- 5<&-
+  "$@" <&5 3>&- 5<&-
   gv_code=$?
   exit "$gv_code"
-) 4<&- &
+) 4<&- 6>&- &
 gv_git=$!
 echo "$gv_git" > "$gv_filters/git"
 exec 3>&- 5<&- </dev/null
 LC_ALL=C
-gv_run() (
-  gv_call=$gv_relay/$1 gv_file=$2 gv_kind=$3
-  exec 4<&- <"$gv_call.in" >"$gv_call.out"
-  (
-    set --
-    [ "$gv_kind" = hook ] || unset GIT_INDEX_FILE
-    exec 5<"$gv_call.told"
-    while IFS= read -r gv_line <&5; do
-      gv_name=\${gv_line%%=*} gv_value=\${gv_line#*=}
-      case $gv_value in *\\\\*) gv_value=$(printf '%b' "$gv_value") ;; esac
-      gv_value=\${gv_value%x}
-      case $gv_name in
-        '') set -- "$@" "$gv_value" ;;
-        PWD) [ "$gv_value" = "$PWD" ] || cd -- "$gv_value" || exit 1 ;;
-        ${TOLD.join(' | ')}) export "$gv_name=$gv_value" ;;
-        ${TOLD_HOOKS.join(' | ')}) [ "$gv_kind" != hook ] || export "$gv_name=$gv_value" ;;
-      esac
+gv_is_there=1
+if [ "$gv_top" ]; then
+  { cd -P -- "$gv_top" && [ "$PWD" = "$gv_top" ]; } 2>/dev/null || gv_is_there=
+fi
+gv_next=${1e14}
+gv_free=' '
+gv_offer() {
+  gv_next=$((gv_next + 1))
+  gv_free="$gv_free$gv_next "
+  echo "$gv_next" >&6
+}
+gv_offer
+gv_offer
+# What all programs find.
+gv_ready() {
+  unset GIT_CONFIG_GLOBAL ${FOLDER}
+  GIT_CONFIG_PARAMETERS=$(cat "$gv_filters/settings")
+  export PATH="$gv_programs\${PATH:+:$PATH}" GIT_CONFIG_PARAMETERS GIT_NO_LAZY_FETCH=1
+  if [ "$gv_had_all" ]; then LC_ALL=$gv_all; else unset LC_ALL; fi
+}
+# Whoever waits for the other end of one of these pipes goes on, and whoever comes later finds nothing and gives up.
+gv_let_go() {
+  [ -p "$1.end" ] || return 0
+  exec 6<>"$1.told" 7<>"$1.in" 8<>"$1.out" 9<>"$1.end"
+  [ ! -p "$1.ours" ] || exec 3<>"$1.ours" 5<>"$1.theirs"
+  rm -f "$1.told" "$1.in" "$1.ours" "$1.theirs" "$1.out" "$1.end"
+}
+gv_below() {
+  cat "/proc/$1/task/"*/children 2>/dev/null || pgrep -P "$1"
+}
+# Ends all that is below a process.
+gv_end_below() {
+  gv_all= gv_helpers=
+  set -- $(gv_below "$1")
+  while [ "$#" -gt 0 ]; do
+    # So that none of them starts another one meanwhile.
+    kill -STOP "$@" 2>/dev/null
+    gv_level=
+    for gv_each; do
+      # A helper of the sandbox puts things in order and ends by itself.
+      if grep -qa '${HELPER.replace('G', '[G]')}' "/proc/$gv_each/cmdline" 2>/dev/null; then
+        gv_helpers="$gv_helpers $gv_each"
+      else
+        gv_all="$gv_all $gv_each"
+      fi
+      gv_level="$gv_level $(gv_below "$gv_each")"
     done
-    exec 5<&-
-    unset GIT_CONFIG_GLOBAL ${FOLDER}
-    GIT_CONFIG_PARAMETERS=$(cat "$gv_filters/settings")
-    export PATH="$gv_programs\${PATH:+:$PATH}" GIT_CONFIG_PARAMETERS GIT_NO_LAZY_FETCH=1
-    if [ "$gv_had_all" ]; then LC_ALL=$gv_all; else unset LC_ALL; fi
+    set -- $gv_level
+  done
+  [ -z "$gv_all" ] || kill -9 $gv_all 2>/dev/null
+  [ -z "$gv_helpers" ] || kill -CONT $gv_helpers 2>/dev/null
+}
+# The sandbox for the programs that join files, in the background. It can also end before its time, or not begin. This shell passes over
+# a signal, so that what is below it is still found.
+gv_join() {
+  trap : HUP INT QUIT TERM
+  exec 4<&- 6>&-
+  (
+    unset GIT_INDEX_FILE
+    gv_ready
+    exec /bin/sh "$gv_filters/join"
+  )
+  gv_let_go "$gv_joins"
+}
+gv_run() (
+  gv_call=$gv_pipes/$1 gv_file=$2 gv_kind=$3
+  exec 4<&- 6>&-
+  (
+    [ "$gv_kind" = hook ] || unset GIT_INDEX_FILE
+    ${hearing(`${TOLD_HOOKS.join(' | ')}) [ "$gv_kind" != hook ] || export "$gv_name=$gv_value" ;;`)}
+    exec <"$gv_call.in" >"$gv_call.out"
+    gv_ready
+    if [ "$gv_kind" = outside ]; then
+      if [ -z "$gv_is_there" ] || ! [ "$gv_top" -ef . ]; then
+        echo "\\"$gv_top\\" leads somewhere else by now: there is a link in its way that was not there before" >&2
+        exit 1
+      fi
+      export GIT_DIR="$gv_git_dir" GIT_COMMON_DIR="$gv_common" GIT_WORK_TREE="$gv_top"
+    fi
     exec /bin/sh "$gv_file" "$@"
   )
   gv_code=$?
-  exec <&- >&-
   # If Git has been killed, nobody reads this. The shell that Git runs in goes on for a hook only after it.
   case $gv_kind in
-    hook) echo "$gv_code" > "$gv_call.end" & ;;
-    *) echo "$gv_code" > "$gv_call.end" ;;
+    hook) { echo "$gv_code" > "$gv_call.end"; rm -f "$gv_call.told" "$gv_call.in" "$gv_call.out" "$gv_call.end"; } & ;;
+    *)
+      echo "$gv_code" > "$gv_call.end"
+      rm -f "$gv_call.told" "$gv_call.in" "$gv_call.out" "$gv_call.end"
+      ;;
   esac
 )
 gv_serve() {
   while read -r gv_call gv_name <&4; do
-    case $gv_call$gv_name in
-      */*) ;;
-      [0-9]*h*) gv_run "$gv_call" "$gv_hooks/\${gv_name#h}" hook ;;
-      [0-9]*f*) gv_run "$gv_call" "$gv_filters/$gv_name" filter & ;;
-      [0-9]*p*) gv_run "$gv_call" "$gv_own/$gv_name" filter & ;;
-      [0-9]*${CONTENTS})
+    case $gv_name in
+      m*)
+        if [ "$gv_joins" ] && [ -z "$gv_joiner" ]; then
+          gv_join &
+          gv_joiner=$!
+        fi
+        continue
+        ;;
+    esac
+    case $gv_free in *" $gv_call "*) ;; *) continue ;; esac
+    gv_free="\${gv_free%% $gv_call *} \${gv_free#* $gv_call }"
+    # Beside the programs are other files.
+    case $gv_name in
+      h*[!a-z0-9-]* | [!h]*[!a-z0-9]*) gv_name= ;;
+      h*) [ "$gv_hooks" ] || gv_name= ;;
+      ${CONTENTS}) [ "$gv_contents" ] || gv_name= ;;
+    esac
+    case $gv_name in
+      h*) gv_run "$gv_call" "$gv_hooks/\${gv_name#h}" hook ;;
+      p[0-9]*) gv_run "$gv_call" "\${gv_own:-$gv_filters}/$gv_name" outside & ;;
+      s[0-9]*) gv_run "$gv_call" "$gv_filters/$gv_name" outside & ;;
+      ${CONTENTS})
         gv_run "$gv_call" "$gv_contents" contents &
         gv_fetches="$gv_fetches $!"
         ;;
+      f[0-9]*) gv_run "$gv_call" "$gv_filters/$gv_name" filter & ;;
+      *) gv_run "$gv_call" "$gv_filters/none" filter & ;;
     esac
+    [ "$gv_next" ] || continue
+    gv_new=$gv_pipes/$((gv_next + 1))
+    if mkfifo "$gv_new.told" "$gv_new.in" "$gv_new.out" "$gv_new.end"; then
+      gv_offer
+    else
+      # Whoever asks from now on finds nothing and gives up.
+      gv_next=
+      rm -f "$gv_pipes/free"
+      exec 6>&-
+    fi
   done
   wait "$gv_git"
 }
@@ -166,14 +322,20 @@ while kill -0 "$gv_git" 2>/dev/null; do
   gv_serve
   gv_code=$?
 done
-# When Git was killed, what it has asked for waits for the other ends of the pipes.
-for gv_one in "$gv_relay"/*.end; do
-  gv_call=\${gv_one%.end}
-  [ -p "$gv_call.in" ] && [ -p "$gv_call.out" ] && [ -p "$gv_call.end" ] || continue
-  exec 7<>"$gv_call.in" 8<>"$gv_call.out" 9<>"$gv_call.end"
-  rm -f "$gv_call.in" "$gv_call.out" "$gv_call.end"
+# When Git was killed, what it has asked for waits for the other ends of the pipes, or is just about to ask.
+[ "$gv_code" -le 128 ] || rm -f "$gv_pipes/calls" "$gv_pipes/free"
+exec 6>&-
+for gv_one in "$gv_pipes"/*.end; do
+  gv_one=\${gv_one%.end}
+  case $gv_free in *" \${gv_one##*/} "*) ;; *) gv_let_go "$gv_one" ;; esac
 done
-exec 7<&- 8<&- 9<&-
+if [ "$gv_joins" ]; then
+  # Nobody takes any more what a program that joins files is still working on. If its sandbox only begins now, it finds no pipes.
+  [ -z "$gv_joiner" ] || gv_end_below "$gv_joiner"
+  gv_let_go "$gv_joins"
+  [ -z "$gv_joiner" ] || wait "$gv_joiner"
+fi
+exec 3<&- 5<&- 6<&- 7<&- 8<&- 9<&-
 # Nobody takes any more what is still being fetched. As long as that goes on, there is a folder with the number of the process.
 if [ "$gv_fetches" ]; then
   echo > "\${gv_contents%/*}/over"
@@ -190,20 +352,31 @@ const STAY = 'trap : HUP INT QUIT TERM; "$@"; exit "$?"';
 /** The same for files that are for nobody but their owner. */
 const STAY_PRIVATE = `umask 077; ${STAY}`;
 
-/** Folders with the programs. */
+/** Folders with the programs, and what those need that run outside. */
 export interface RelayPlaces {
   /** The filters of the person. */
   readonly own?: string | undefined;
-  /** Those of the repository. It is only for this run of Git. */
+  /** Those of the repository and of the computer, and the programs that join files. It is only for this run of Git. */
   readonly filters: string;
   readonly hooks?: string | undefined;
   /** The script itself that fetches what is missing in a partial clone, see `prepareContents`. */
   readonly contents?: string | undefined;
+  /** The folder with the files, by its real path. */
+  readonly worktree?: string | undefined;
+  readonly gitDir?: string | undefined;
+  /** What stands in for the Git folder that all worktrees share, see `makeCommonFolder`. */
+  readonly common?: string | undefined;
+  /** There are programs that join files. The caller puts what starts their sandbox into the file `join` in `filters`, see `mergeScript`. */
+  readonly joinsFiles?: boolean | undefined;
 }
 
 export interface GitRelay {
-  /** Git reaches this folder in its sandbox and writes to it, but not to what is outside of it. */
+  /** Git reaches this folder in its sandbox, but can't change it. */
   readonly folder: string;
+  /** Folders in it: Git writes to what is in there. */
+  readonly pipes: readonly string[];
+  /** One of them is for the programs that join files, too: where it is, and what the names of the pipes in there begin with. */
+  readonly joins?: { readonly joins: string; readonly call: string } | undefined;
   readonly env: Readonly<Record<string, string>>;
   /** What Git is started with. */
   readonly start: readonly string[];
@@ -226,13 +399,24 @@ const handedOn = (args: readonly string[], filters: string): string => {
 };
 
 /** Makes `folder` anew, for one run of Git, which has these `flags` behind its name. */
-export function makeRelay(folder: string, { own = '', filters, hooks = '', contents = '' }: RelayPlaces, flags: readonly string[]): GitRelay {
-  mkdirSync(folder, { mode: 0o700 });
+export function makeRelay(
+  folder: string,
+  { own = '', filters, hooks = '', contents = '', worktree = '', gitDir = '', common = '', joinsFiles = false }: RelayPlaces,
+  flags: readonly string[],
+): GitRelay {
+  const pipes = join(folder, 'pipes');
+  const joins = joinsFiles ? { joins: join(folder, dirname(JOINS)), call: join(folder, JOINS) } : undefined;
+  const pipeFolders = [pipes, ...(joins ? [joins.joins] : [])];
+  for (const path of [folder, ...pipeFolders]) mkdirSync(path, { mode: 0o700 });
   writeFileSync(join(folder, 'ask'), ASK, { flag: 'wx', mode: 0o600 });
   writeFileSync(join(filters, 'settings'), handedOn(flags, filters), { flag: 'wx', mode: 0o600 });
-  makePipe(join(folder, 'calls'));
+  for (const name of ['calls', 'free']) makePipe(join(pipes, name));
+  for (const call of [...[1, 2].map((n) => join(pipes, String(1e14 + n))), ...(joins ? [joins.call] : [])]) {
+    for (const part of ['told', 'in', 'out', 'end', ...(call === joins?.call ? ['ours', 'theirs'] : [])]) makePipe(`${call}.${part}`);
+  }
   return {
-    folder, env: { [FOLDER]: folder }, number: join(filters, 'git'), start: ['/bin/sh', '-c', RELAY, 'sh', folder, own, filters, hooks, contents, programsOfGit()],
+    folder, pipes: pipeFolders, joins, env: { [FOLDER]: folder }, number: join(filters, 'git'),
+    start: ['/bin/sh', '-c', RELAY, 'sh', pipes, own, filters, hooks, contents, programsOfGit(), gitDir, common, worktree, joins?.call ?? ''],
   };
 }
 

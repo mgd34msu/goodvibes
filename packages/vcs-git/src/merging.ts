@@ -86,8 +86,10 @@ async function mergeFiles(top: string, ours: string, theirs: string, c: VcsConta
   const pieces: Buffer[] = [];
   const res = await git(top, ['merge-tree', '--write-tree', '--name-only', '-z', ours, theirs], { ...c, onOutput: (piece) => pieces.push(Buffer.from(piece)) });
   if (res.exitCode === UNKNOWN_OPTION) return mergeInFolder(top, ours, theirs, c);
-  const [tree = '', ...more] = Buffer.concat(pieces).toString('latin1').split('\0');
-  if (res.ok) return { tree };
+  const said = Buffer.concat(pieces).toString('latin1');
+  // Where Git has no sandbox of its own, what a program says that joins two versions of a file stands before it.
+  const [tree = '', ...more] = said.slice(said.search(new RegExp(`[0-9a-f]{${ours.length}}\\0`)) >>> 0).split('\0');
+  if (res.ok && tree) return { tree };
   if (res.exitCode !== 1 || !tree) return refused(saidBy(res, `Git ended with ${res.exitCode}`));
   const end = more.indexOf('');
   const files = [...new Set(more.slice(0, end).map(nameText))];

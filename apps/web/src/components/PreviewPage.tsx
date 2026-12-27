@@ -11,9 +11,16 @@ interface PreviewPageProps {
   readonly viewportMode: string;
 }
 
-/** One that the browser can load itself. */
-export function FramedPreview({ url, title, viewportMode }: PreviewPageProps & { readonly url: string }) {
+/**
+ * One that the browser can load itself. From a dev server at an address of its own it keeps the rights of that address,
+ * without which it gets no module scripts (Vite) and no storage. They reach nothing of the web app, which has another one.
+ */
+export function FramedPreview({ url, isFromService, title, viewportMode }: PreviewPageProps & {
+  readonly url: string;
+  readonly isFromService: boolean;
+}) {
   const [isThere, setIsThere] = useState(false);
+  const isApart = !isFromService && new URL(url, window.location.href).origin !== window.location.origin;
   return (
     <>
       {!isThere && <div className="gv-card gv-muted" role="status">Loading the page…</div>}
@@ -21,7 +28,7 @@ export function FramedPreview({ url, title, viewportMode }: PreviewPageProps & {
         <iframe
           title={title}
           src={url}
-          sandbox="allow-scripts allow-forms"
+          sandbox={isApart ? 'allow-scripts allow-forms allow-same-origin' : 'allow-scripts allow-forms'}
           referrerPolicy="no-referrer"
           onLoad={() => setIsThere(true)}
           className="gv-preview-iframe"

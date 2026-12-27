@@ -4,6 +4,7 @@ import {
   MAX_KEPT_TURNS,
   type DriverAttachedSize,
   type DriverBackgroundWork,
+  type DriverOpenCall,
   type DriverResumeState,
   type DriverTurnPoint,
   type KnownPosition,
@@ -94,7 +95,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
     const known = parseKnown(resume?.['known']);
     const work = Array.isArray(resume?.['backgroundWork']) ? resume['backgroundWork'].flatMap(parseWork) : [];
     const turns = Array.isArray(resume?.['turns']) ? resume['turns'].flatMap(parseTurn) : [];
-    const openCalls = Array.isArray(resume?.['openCalls']) ? resume['openCalls'].filter((id): id is string => typeof id === 'string') : [];
+    const openCalls = Array.isArray(resume?.['openCalls']) ? resume['openCalls'].flatMap(parseOpenCall) : [];
     if (typeof cwd !== 'string' || typeof hash !== 'string' || typeof sessionId !== 'string') return undefined;
     return {
       ...(typeof place === 'string' ? { place } : {}),
@@ -146,6 +147,12 @@ function parseWork(value: unknown): DriverBackgroundWork[] {
   const { id, kind, label } = value as Record<string, unknown>;
   const isKnown = kind === 'shell' || kind === 'monitor' || kind === 'subagent' || kind === 'task';
   return typeof id === 'string' && typeof label === 'string' && isKnown ? [{ id, kind, label }] : [];
+}
+
+function parseOpenCall(value: unknown): DriverOpenCall[] {
+  if (!value || typeof value !== 'object') return [];
+  const { callId, nativeId } = value as Record<string, unknown>;
+  return typeof callId === 'string' ? [{ callId, ...(typeof nativeId === 'string' ? { nativeId } : {}) }] : [];
 }
 
 function parseTurn(value: unknown): DriverTurnPoint[] {

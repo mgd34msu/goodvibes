@@ -4,7 +4,7 @@
  */
 import type { OpenCodeEvent } from './event-stream.ts';
 import { openRequests, readAnswer, readList, type OpenRequests } from './missed.ts';
-import { encodeSafePathSegment, type OpenCodeServer } from './session-controls.ts';
+import { discardBody, encodeSafePathSegment, requestOpenCode, type OpenCodeServer } from './session-controls.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
 
@@ -40,14 +40,45 @@ export async function readShell(server: OpenCodeServer, directory: string, id: s
   return record(record(await readAnswer(server, `/api/shell/${encodeSafePathSegment(id, 'shellId')}?${inFolder(directory)}`, signal))['data']);
 }
 
+/** Ends a command and lets the server forget it. */
+export async function removeShell(server: OpenCodeServer, directory: string, id: string, signal: AbortSignal): Promise<void> {
+  const response = await requestOpenCode(server, 'DELETE', `/api/shell/${encodeSafePathSegment(id, 'shellId')}?${inFolder(directory)}`, { signal });
+  await discardBody(response);
+  // It can have ended and been removed meanwhile.
+  if (!response.ok && response.status !== 404) throw new Error(`OpenCode did not end its command (${response.status}).`);
+}
+
+/** A part of what a command wrote, and how many bytes all of it has. */
+export interface ShellOutput {
+  readonly text: string;
+  readonly size: number;
+}
+
+export async function readShellOutput(
+  server: OpenCodeServer,
+  directory: string,
+  id: string,
+  { from, bytes }: { readonly from: number; readonly bytes: number },
+  signal: AbortSignal,
+): Promise<ShellOutput | undefined> {
+  const path = `/api/shell/${encodeSafePathSegment(id, 'shellId')}/output?${inFolder(directory)}&cursor=${from}&limit=${bytes}`;
+  const { output, size } = record(record(await readAnswer(server, path, signal))['data']);
+  return typeof output === 'string' ? { text: output, size: typeof size === 'number' ? size : 0 } : undefined;
+}
+
 /** What OpenCode took for this conversation and has not put before the model yet. */
 export async function readInbox(server: OpenCodeServer, sessionId: string, signal: AbortSignal): Promise<readonly OpenCodeEvent[]> {
   const items = await readList(server, `${sessionPath(sessionId)}/inbox`, signal) ?? [];
   return items.map((item) => ({ type: 'session.inbox.enqueued', data: { inboxID: item['id'], item } }));
 }
 
+/** The newest first; none when the server no longer has the conversation. */
+export async function readNewestMessages(server: OpenCodeServer, sessionId: string, limit: number, signal: AbortSignal): Promise<readonly Fields[]> {
+  return await readList(server, `${sessionPath(sessionId)}/message?order=desc&limit=${limit}`, signal) ?? [];
+}
+
 export async function readNewestMessage(server: OpenCodeServer, sessionId: string, signal: AbortSignal): Promise<Fields | undefined> {
-  return (await readList(server, `${sessionPath(sessionId)}/message?order=desc&limit=1`, signal))?.[0];
+  return (await readNewestMessages(server, sessionId, 1, signal))[0];
 }
 
 /** Undefined when the server no longer has it. */

@@ -230,6 +230,7 @@ export { thatStays } from './git-relay.ts';
 export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './own-bun.ts';
 export { inDataFolder, isInWorkFolder, isOwnPlace, makeWorkFolder, PrivateFolder } from './private-folder.ts';
 export { isMacKeychainUnlocked } from './mac-keychain.ts';
+export { findTailscale, TAILSCALE_ENV, TAILSCALE_IN_MAC_APP } from './tailscale-program.ts';
 export { programOnMac, sessionOnMac } from './mac-processes.ts';
 export { isProcessRunning, lockHolder, processName } from './process-start.ts';
 export { everyGitSetting, forgetGitSettings, gitIgnoreFolder, gitSettings, inBytes, isWithoutSystemGitSettings, lineFor, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';

@@ -40,6 +40,8 @@ export interface OpenCodeServer {
 export const OPENCODE_REQUEST_TIMEOUT_MS = 5_000;
 /** How long OpenCode has to end a stopped reply; after that its server is ended. */
 export const OPENCODE_STOP_LIMIT_MS = 10_000;
+/** And how long a server that goes on without GoodVibes has when nobody waits any more. */
+export const OPENCODE_LAST_STOP_MS = 2_000;
 /** How often a server that is ending a reply is asked whether it has. */
 export const OPENCODE_STOP_CHECK_MS = 200;
 /** JavaScript has no longer texts. */
@@ -483,9 +485,10 @@ async function probeOpenCodeGeneration(server: StartedOpenCode, signal: AbortSig
   return undefined;
 }
 
+/** Not for an empty answer: OpenCode 2 has a page at any address, which can come without its content while it starts. */
 async function isJson(response: Response): Promise<boolean> {
   try {
-    await readBoundedJsonStrict(response, MAX_SMALL_JSON_BYTES, 'OpenCode');
+    JSON.parse(await readBoundedTextStrict(response, MAX_SMALL_JSON_BYTES, 'The answer of OpenCode'));
     return true;
   } catch {
     return false;

@@ -450,8 +450,8 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     expect((await callRpc(daemon.url, wsAdminHeaders, 'approval.resolve', { approvalId: 'appr_ws_a', approved: true, scope: 'once' })).status).toBe(200);
 
     // HTTP endpoints reject workspace-scoped admin
-    const proxyResp = await fetch(`${daemon.url}/api/preview/http?port=1234`, { headers: wsAdminHeaders });
-    expect(proxyResp.status).toBe(403);
+    const tunnelResp = await fetch(`${daemon.url}/api/preview/tunnel?port=1234`, { headers: wsAdminHeaders });
+    expect(tunnelResp.status).toBe(403);
     const panelResp = await fetch(`${daemon.url}/api/plugins/panel-html/p1/pan1`, { headers: wsAdminHeaders });
     expect(panelResp.status).toBe(403);
     const mcpAppResp = await fetch(`${daemon.url}/api/mcp/apps/srv?uri=ui://a`, { headers: wsAdminHeaders });

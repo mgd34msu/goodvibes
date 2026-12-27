@@ -40,7 +40,7 @@ beforeAll(async () => {
       ],
     }),
   });
-  daemon = await startDaemon({ port: 0, token: TOKEN, dataDir, writeDiscoveryFile: false, keyStorage: 'file', managedPolicy: null });
+  daemon = await startDaemon({ port: 0, token: TOKEN, dataDir, writeDiscoveryFile: false, keyStorage: 'file', managedPolicy: null, webDistDir: join(import.meta.dir, '../../web/public') });
 });
 
 afterAll(async () => {
@@ -114,4 +114,11 @@ test('the page of a dev server never speaks for GoodVibes, not even where every 
   expect((await rpc('shell.snapshot', {}, { origin: 'https://app.example.com' })).status).toBe(200);
   expect((await rpc('shell.snapshot', {}, { origin: `https://app.example.com:${port}` })).status).toBe(403);
   expect((await rpc('shell.snapshot', {}, { origin: 'https://app-preview-1.example.com' })).status).toBe(403);
+  // An address for the page of a dev server elsewhere, which this computer never asks for anything
+  const { result } = await (await rpc('preview.place', { at: daemon.url, nth: 0 })).json() as { readonly result: { readonly address: string } };
+  const place = new URL(result.address).port;
+  expect(place).not.toBe(String(port));
+  expect((await rpc('shell.snapshot', {}, { origin: `https://app.example.com:${place}` })).status).toBe(403);
+  expect((await fetch(`${result.address}/.goodvibes/frame`)).status).toBe(200);
+  for (const path of ['/', '/api/me', '/.goodvibes/open']) expect((await fetch(result.address + path)).status).toBe(404);
 });

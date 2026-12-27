@@ -1,5 +1,5 @@
 /** The board of a project and the skills that were proposed, from a client. What the service refuses is thrown. */
-import { TAKEN_BY_USER, type BoardCard, type BoardColumn, type IncomingItem, type SkillProposal } from '@goodvibes/contracts/board';
+import { incomingCardLine, TAKEN_BY_USER, type BoardCard, type BoardColumn, type IncomingItem, type SkillProposal } from '@goodvibes/contracts/board';
 import type { ProgramRpcCall } from './program-models.ts';
 
 const CARDS_PER_CALL = 500;
@@ -73,10 +73,14 @@ export async function giveBackBoardCard(call: ProgramRpcCall, card: BoardCard): 
   }));
 }
 
-/** With the chat it is done in, that chat counts as having read the text. */
-export async function putOnBoard(call: ProgramRpcCall, item: IncomingItem, sessionId?: string): Promise<BoardCard> {
-  const { card } = await call('kanban.triage.ingest', { ...item, ...(sessionId ? { sessionId } : {}) }) as { readonly card: BoardCard };
-  return card;
+/** What became of the item, and whether the decision model that is set failed to check it. With the chat it is done in, that chat counts as having read the text. */
+export async function putOnBoard(
+  call: ProgramRpcCall, item: IncomingItem, sessionId?: string,
+): Promise<{ readonly said: string; readonly modelFailed: boolean }> {
+  const { card, notChecked } = await call('kanban.triage.ingest', { ...item, ...(sessionId ? { sessionId } : {}) }) as {
+    readonly card: BoardCard; readonly notChecked?: string;
+  };
+  return { said: incomingCardLine(card, notChecked), modelFailed: notChecked !== undefined };
 }
 
 /** The proposals that were neither taken nor turned down, the newest first. */

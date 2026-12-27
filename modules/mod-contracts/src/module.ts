@@ -7,7 +7,6 @@ import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy'
 import { redactValue } from '@goodvibes/redaction';
 import { registerBoardTools } from './board-tools.ts';
 import { KanbanBoardStore, registerKanbanRpcs } from './kanban.ts';
-import type { ForgeTriageScreener } from './triage.ts';
 import {
   bestOfNSelector,
   composedDeliverableReviewBattery,
@@ -34,6 +33,7 @@ import {
   canonicalizeExistingDir,
   isSafeGitBranchName,
 } from './git-helpers.ts';
+import { doItYourself, noAnswerFrom, withoutModel, type NoAnswer } from './no-answer.ts';
 import {
   buildHostExportRedactionContext,
   isFixRoundBudgetExhausted,
@@ -86,10 +86,11 @@ export function createContractsModule(
     readonly allowWorktreeProvisioning?: (() => boolean) | undefined;
     readonly shouldStripHostPaths?: (() => boolean) | undefined;
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+    /** Without a port: why the decision model that is set can't be asked, one of `JUDGMENT_FAILURE_REASONS`. Undefined when none is set. */
+    readonly whyModelFails?: (() => string | undefined) | undefined;
     readonly hasDecisionId?: ((id: string) => boolean) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
-    readonly screenUntrustedContent?: ForgeTriageScreener | undefined;
     readonly exposure?: ExposureTracker | undefined;
     readonly taintLedger?: UntrustedContentLedger | undefined;
     readonly declaredSecrets?: (() => readonly string[]) | undefined;
@@ -168,6 +169,12 @@ export function createContractsModule(
         }
         return activeEngine;
       };
+      const noModel = (): NoAnswer => withoutModel(options?.whyModelFails?.());
+      /** What the decision model failed with. A contract is not judged any more once the contracts are switched off. */
+      const noAnswer = (error: unknown): NoAnswer => {
+        assertActive();
+        return noAnswerFrom(error);
+      };
       // A port that says how long a call takes ends every request itself, in the time that is set for the decision model.
       const createLinkedController = (
         port: JudgmentPort | undefined,
@@ -229,7 +236,8 @@ export function createContractsModule(
         isAdmin: options?.isAdminCaller,
         shouldStripHostPaths: shouldStripPaths,
         judgmentPort: options?.judgmentPort,
-        screenUntrustedContent: options?.screenUntrustedContent,
+        withoutModel: noModel,
+        signal: activeDisposeController.signal,
         exposure: options?.exposure,
         taintLedger: options?.taintLedger,
         declaredSecrets: options?.declaredSecrets,
@@ -1510,7 +1518,7 @@ export function createContractsModule(
     dispose() {
       disposed = true;
       generation += 1;
-      disposeController?.abort(new Error('Contracts module disposed'));
+      disposeController?.abort(new Error(SWITCHED_OFF));
       disposeController = null;
       engine?.dispose();
       engine = null;

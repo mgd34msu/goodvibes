@@ -48,13 +48,10 @@ export {
   type ReleaseKanbanCardResult,
 } from './kanban.ts';
 export {
-  screenForgeUntrustedText,
   triageInboundForgeItem,
   type ForgeInboundComment,
   type ForgeTriageOptions,
   type ForgeTriageResult,
-  type ForgeTriageScreener,
   type InboundForgeItemInput,
-  type ScreenedUntrustedTextResult,
   type TriageSessionPolicy,
 } from './triage.ts';

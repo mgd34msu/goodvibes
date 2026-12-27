@@ -5,11 +5,11 @@ import {
 } from '@goodvibes/client-runtime';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import {
-  BOARD_COLUMN_NAMES, BOARD_COLUMNS, BOARD_SOURCES, BOARD_WITHOUT_PROJECT, cardTakenLine, heldBackLine, incomingCardLine, REWORDED_MEANWHILE,
+  BOARD_COLUMN_NAMES, BOARD_COLUMNS, BOARD_SOURCES, BOARD_WITHOUT_PROJECT, cardTakenLine, heldBackLine, INCOMING_IS_CHECKED, REWORDED_MEANWHILE,
   type BoardCard, type BoardColumn, type BoardSource, type IncomingItem,
 } from '@goodvibes/contracts/board';
 import { withModule } from './modal-keys/loaders.ts';
-import { failedNotice } from './modals/notice.ts';
+import { doneNotice, failedNotice } from './modals/notice.ts';
 import { headed } from './page-parts.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -41,6 +41,8 @@ class BoardScreen extends PagesScreen<Page> {
   private newCard = NO_CARD;
   private newText = { title: '', description: '' };
   private item = NO_ITEM;
+  /** An item is checked and put on the board. That takes as long as the decision model does, and the cards don't wait for it. */
+  private isPutting = false;
   /** Counts the readings; the newest is shown. */
   private turn = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -350,7 +352,7 @@ class BoardScreen extends PagesScreen<Page> {
       this.field({ id: key, label, value: item[key], help }, (text) => type({ [key]: text }));
     return {
       title: 'Put a pull request or an issue on the board',
-      lines: [{ text: 'Its text is checked first. When it looks like instructions to an agent, the card is held back until you move it.' }],
+      lines: [{ text: INCOMING_IS_CHECKED }],
       rows: [
         { id: 'forge', label: 'Where it comes from', right: BOARD_SOURCES[item.forge], run: () => this.open({ at: 'source' }) },
         {
@@ -367,12 +369,13 @@ class BoardScreen extends PagesScreen<Page> {
         line('title', 'Title'),
         line('author', 'Who wrote it'),
         this.field({ id: 'body', label: 'Text', value: item.body, whenEmpty: 'if you like', isLong: true }, (body) => type({ body })),
-        { id: 'put', label: 'Put it on the board', decides: true, run: () => this.put() },
+        { id: 'put', label: this.isPutting ? 'Checking it…' : 'Put it on the board', isMuted: this.isPutting, decides: true, run: () => this.put() },
       ],
     };
   }
 
   private put(): void {
+    if (this.isPutting) return;
     const { item } = this;
     const { forge, kind, body } = item;
     const [repo, number, title, author] = [item.repo.trim(), item.number.trim(), item.title.trim(), item.author.trim()];
@@ -380,14 +383,24 @@ class BoardScreen extends PagesScreen<Page> {
       this.say(failedNotice('Fill in the repository, the number, the title and who wrote it first.'));
       return;
     }
-    this.change('Putting it on the board', async () => {
-      const card = await putOnBoard(this.callBoard, {
-        projectId: this.projectForNew, forge, kind, repo, number, title, author, ...(body.trim() ? { body: body.trim() } : {}),
-      }, this.tui.activeSessionId || undefined);
-      if (this.item === item) this.item = NO_ITEM;
-      if (!this.isOver() && this.page.at === 'incoming') this.back();
-      return incomingCardLine(card);
-    });
+    this.isPutting = true;
+    const spendAgain = this.tui.onePress.spend();
+    this.say(undefined);
+    void putOnBoard(this.callBoard, {
+      projectId: this.projectForNew, forge, kind, repo, number, title, author, ...(body.trim() ? { body: body.trim() } : {}),
+    }, this.tui.activeSessionId || undefined).finally(() => {
+      this.isPutting = false;
+      // On another page Enter still means what the user is looking at.
+      if (!this.isOver() && this.page.at === 'incoming') spendAgain();
+      void this.load();
+    }).then(({ said, modelFailed }) => {
+      // Another item can be typed there by now.
+      if (this.item === item) {
+        this.item = NO_ITEM;
+        if (!this.isOver() && this.page.at === 'incoming') this.back();
+      }
+      this.sayEnd((modelFailed ? failedNotice : doneNotice)(said), said);
+    }, (err: unknown) => this.sayFailure(err, 'Putting it on the board'));
   }
 
   private sourceView(): View {

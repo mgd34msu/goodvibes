@@ -94,6 +94,7 @@ import {
 } from './principal-isolation.ts';
 import { isPreviewOrigin } from './preview-addresses.ts';
 import { readAllowedRemoteOrigins } from './remote-origins.ts';
+import type { TailscaleOrigins } from './tailscale-origins.ts';
 import {
   isValidWildcardOriginPattern,
   SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES,
@@ -1281,6 +1282,8 @@ export interface DaemonAuthDeps {
   readonly getRelayReachabilityController: () => RelayReachabilityController | null;
   readonly getBoundPort: () => number;
   readonly isDaemonStopped: () => boolean;
+  /** Not where GoodVibes may not be reached from other devices. */
+  readonly tailscaleOrigins?: TailscaleOrigins | undefined;
   readonly getRedactionContext?: (() => ExportRedactionContext) | undefined;
   readonly isShareLinkActive?: ((shareId: string) => boolean) | undefined;
   /** Called when devices are signed out or removed. `isGone` says of a `passkeyHolder` whether it is one of them. */
@@ -1362,6 +1365,12 @@ export interface DaemonAuthManager {
   /** Whether what a client signs in with, and isn't accepted, belongs to a device that was removed. */
   isOfRemovedDevice(presented: { readonly token?: string | undefined; readonly relayCode?: string | undefined }): boolean;
   isFromRemovedDevice(headers: Headers): boolean;
+  /**
+   * To be awaited before a request is answered that comes from a page at `origin`, or that asks `mcpHost` for its MCP server.
+   * Undefined where it can be answered at once.
+   */
+  lookAtTailscale(origin: string | null, mcpHost: string | null): Promise<void> | undefined;
+  /** With those `lookAtTailscale` found. */
   readAllowedRemoteOrigins(): string[];
   extractValidatedHostHeaderHostname(hostHeader: string | null): string | null;
   isAllowedMcpHost(hostHeader: string | null): boolean;
@@ -2088,7 +2097,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     return null;
   };
 
-  const readAllowedOrigins = (): string[] => readAllowedRemoteOrigins(deps.sink);
+  const readAllowedOrigins = (): string[] => [...readAllowedRemoteOrigins(deps.sink), ...deps.tailscaleOrigins?.known ?? []];
 
   const extractValidatedHostHeaderHostname = (hostHeader: string | null): string | null => {
     if (!hostHeader) return null;
@@ -2116,7 +2125,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     return trimmed.slice(0, firstColon) || null;
   };
 
-  const isAllowedMcpHost = (hostHeader: string | null): boolean => {
+  const isAllowedMcpHost = (hostHeader: string | null, remote: readonly string[] = readAllowedOrigins()): boolean => {
     const hostname = extractValidatedHostHeaderHostname(hostHeader);
     if (!hostname) return false;
     if (isLoopbackHostName(hostname)) return true;
@@ -2133,7 +2142,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
         // ignore non-http own origin
       }
     }
-    for (const allowed of readAllowedOrigins()) {
+    for (const allowed of remote) {
       const clean = allowed.trim().toLowerCase().replace(/\/+$/, '');
       if (!clean) continue;
       if (clean.includes('*') && isValidWildcardOriginPattern(clean)) {
@@ -2162,22 +2171,36 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     return false;
   };
 
-  const isAllowedMcpOrigin = (originHeader: string | null): boolean => {
+  const isAllowedMcpOrigin = (originHeader: string | null, remote: readonly string[] = readAllowedOrigins()): boolean => {
     const boundPort = deps.getBoundPort();
     return isAllowedWsOrigin(originHeader, {
       boundPort,
       boundHost: deps.host,
-      allowedRemoteOrigins: readAllowedOrigins(),
+      allowedRemoteOrigins: remote,
       isPreview: (origin) => isPreviewOrigin(deps.sink, origin),
       requireOrigin: false,
     });
+  };
+
+  const lookAtTailscale = (origin: string | null, mcpHost: string | null): Promise<void> | undefined => {
+    const { tailscaleOrigins } = deps;
+    if (!tailscaleOrigins || (origin === null && mcpHost === null) || deps.isDaemonStopped() || deps.sink.isClosed()) return undefined;
+    if (origin !== null) {
+      // Tailscale can't have opened these, and most requests come from this computer
+      if (!/^https?:\/\//i.test(origin) || !URL.canParse(origin)) return undefined;
+      const page = new URL(origin);
+      if (isLoopbackHostName(page.hostname) || isPreviewOrigin(deps.sink, page)) return undefined;
+    }
+    const set = readAllowedRemoteOrigins(deps.sink);
+    const isAllowed = isAllowedMcpOrigin(origin, set) && (mcpHost === null || isAllowedMcpHost(mcpHost, set));
+    return isAllowed ? undefined : tailscaleOrigins.look();
   };
 
   const resolveStepUpWebAuthnExpectations = (
     boundPort: number,
     validatedOrigin: string | null | undefined,
   ): { readonly expectedOrigins: readonly string[]; readonly expectedRpId: string } => {
-    const exactAllowedOrigins = readAllowedOrigins()
+    const exactAllowedOrigins = readAllowedRemoteOrigins(deps.sink)
       .map((o) => o.trim().replace(/\/+$/, ''))
       .filter((o) => o.length > 0 && !o.includes('*') && !(URL.canParse(o) && isPreviewOrigin(deps.sink, new URL(o))));
     const expectedOrigins = new Set<string>();
@@ -2264,6 +2287,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     rejectInvalidPresentedRelayCode,
     isOfRemovedDevice,
     isFromRemovedDevice,
+    lookAtTailscale,
     readAllowedRemoteOrigins: readAllowedOrigins,
     extractValidatedHostHeaderHostname,
     isAllowedMcpHost,

@@ -406,9 +406,29 @@ function collectNamedOptionSpans(before: ReadBefore, outSpans: RedactionSpan[]):
   }
 }
 
+/** `bash -c 'tool --password='\''secret'\'''` */
+function collectInnerQuotedSpans(scan: TextScan, outSpans: RedactionSpan[]): void {
+  const { text } = scan;
+  const opening = `=${QUOTE_IN_QUOTES}`;
+  for (let at = text.indexOf(opening); at !== -1;) {
+    let nameStart = at;
+    while (nameStart > 0 && at - nameStart < MAX_NAME_CHARS && /[\w-]/.test(text[nameStart - 1]!)) nameStart -= 1;
+    const start = at + opening.length;
+    const close = text.indexOf(QUOTE_IN_QUOTES, start);
+    if (close === -1) return;
+    const name = text.slice(nameStart, at).replace(/^-+/, '');
+    const strength = nameStrength(name);
+    const content = text.slice(start, close);
+    const isSecret = strength !== undefined && !isEmptyContent(content) && !/^\[REDACTED/.test(content) && isSecretContent(strength, name, content);
+    if (isSecret && scan.isInQuotes("'", nameStart)) outSpans.push({ start, end: close, replacement: '[REDACTED]', priority: 60 });
+    at = text.indexOf(opening, close + QUOTE_IN_QUOTES.length);
+  }
+}
+
 /** With `code`, a password ends where something begins that a shell runs. */
 export function collectCommandSpans(scan: TextScan, outSpans: RedactionSpan[], code?: ShellCode): void {
   const before = new ReadBefore(scan, code);
   collectProgramSpans(before, outSpans);
   collectNamedOptionSpans(before, outSpans);
+  collectInnerQuotedSpans(scan, outSpans);
 }

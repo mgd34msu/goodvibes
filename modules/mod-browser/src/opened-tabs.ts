@@ -34,12 +34,12 @@ export class OpenedTabs {
     };
   }
 
-  /** The tabs since the last call, once those that are still opening are there. */
-  async take(): Promise<OpenedTabsReport> {
+  /** The tabs since the last call, once those that are still opening are there. One that has closed again is left out. */
+  async take(isOpen: (pageId: string) => boolean): Promise<OpenedTabsReport> {
     if (this.loading.size > 0) await Promise.all(this.loading);
     const tabs = this.tabs;
     this.tabs = [];
-    const newPages = tabs.flatMap((tab) => ('page' in tab
+    const newPages = tabs.flatMap((tab) => ('page' in tab && isOpen(tab.page.pageId)
       ? [{ pageId: tab.page.pageId, title: tab.page.title, url: tab.page.url }]
       : []));
     const failedTabs = tabs.flatMap((tab) => ('failedUrl' in tab ? [tab.failedUrl] : []));

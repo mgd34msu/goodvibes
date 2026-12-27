@@ -190,9 +190,9 @@ const REOPEN_CUT_OFF_ORDERS_SQL = `
   WHERE state = 'aborted_on_boot' AND id IN (SELECT window_id FROM mod_payment_ledger WHERE unconfirmed = 1);
 `;
 
-// `card_goes_to` is the payment service or other host of the shop whose frame takes the card, as the question before the
-// purchase names it; `card_went_to` is the one that got it. Empty when the shop's page itself takes the card, or when it
-// wasn't known yet.
+// `card_goes_to` has the payment services or other hosts of the shop that may take the card, as the question before the
+// purchase names them, with a space between two; `card_went_to` is the one that got it. Empty when the shop's page itself
+// takes the card, or when it wasn't known yet.
 const MOD_PAYMENTS_CHECKOUT_V4_DDL = `
   ALTER TABLE mod_payment_windows ADD COLUMN card_goes_to TEXT;
   ALTER TABLE mod_payment_windows ADD COLUMN card_went_to TEXT;

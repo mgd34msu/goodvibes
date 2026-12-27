@@ -214,6 +214,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'channels.delegated.resolve': ADMIN_FORBIDDEN,
   'channels.discord.startGateway': ADMIN_FORBIDDEN,
   'channels.discord.stopGateway': ADMIN_FORBIDDEN,
+  'channels.dlq.discard': ADMIN_FORBIDDEN,
   'channels.dlq.list': ADMIN_FORBIDDEN,
   'channels.dlq.replay': ADMIN_FORBIDDEN,
   'channels.health.list': ADMIN_FORBIDDEN,

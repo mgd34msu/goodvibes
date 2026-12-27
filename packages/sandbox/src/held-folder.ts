@@ -1,6 +1,6 @@
 import {
-  chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync,
-  renameSync, rmdirSync, symlinkSync, unlinkSync, write, writeSync, type Dirent, type Stats,
+  chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, read as readFile, readdirSync,
+  readlinkSync, renameSync, rmdirSync, symlinkSync, unlinkSync, write, writeSync, type Dirent, type Stats,
 } from 'node:fs';
 import { copyFile, open, readdir } from 'node:fs/promises';
 import { constants as system } from 'node:os';
@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { dlopen, FFIType, read } from 'bun:ffi';
 import { carryOver, onlyRights } from './carry-over.ts';
 import { LIBRARIES } from './connection-checks.ts';
+import { NO_FOLDER, renameIfFree } from './exchange-paths.ts';
 import { DELETION_ROUNDS, removeTree } from './fs-safety.ts';
 import { Pace } from './pace.ts';
 import { leadsElsewhere, resolveRealOrParent } from './paths.ts';
@@ -50,10 +51,15 @@ export interface HeldFolder {
   makeLink(name: EntryName, target: Buffer): void;
   /** Gives a file a second name, which is free, in a folder on the same drive. */
   alsoAs(name: EntryName, other: HeldFolder, to: EntryName): void;
-  /** A copy of a file that nothing else writes to, under a name that is free. Where the drive can, it takes no time and no room. */
-  copyIn(path: string, name: string): Promise<void>;
+  /**
+   * A copy of a file under a name that is free: of an open one, or of one at a path where nothing else writes. Where the drive can,
+   * it takes no time and no room.
+   */
+  copyIn(from: string | number, name: string): Promise<void>;
   /** `other`: the folder it moves to, on the same drive. */
   rename(from: EntryName, to: EntryName, other?: HeldFolder): void;
+  /** The same, but only to a name that nothing has. False when that isn't possible: see `exchange-paths.ts`. */
+  renameIfFree(from: EntryName, to: EntryName, other?: HeldFolder): boolean;
   /** Deletes a file or a link. */
   remove(name: EntryName): void;
   /** Deletes a folder that has nothing in it. */
@@ -80,7 +86,7 @@ const FOR_OTHERS = 0o666;
 /** Without the last one, opening a pipe would wait for who writes to it. */
 export const TO_READ = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
 
-const [writeSome, syncFile] = [promisify(write), promisify(fsync)];
+const [readSome, writeSome, syncFile] = [promisify(readFile), promisify(write), promisify(fsync)];
 
 /** Another program may well put something else in the place of a folder just then. */
 const ATTEMPTS = 10;
@@ -117,8 +123,9 @@ abstract class Held implements HeldFolder {
   abstract target(name: EntryName): Buffer;
   abstract makeLink(name: EntryName, target: Buffer): void;
   abstract alsoAs(name: EntryName, other: HeldFolder, to: EntryName): void;
-  abstract copyIn(path: string, name: string): Promise<void>;
+  abstract copyIn(from: string | number, name: string): Promise<void>;
   abstract rename(from: EntryName, to: EntryName, other?: HeldFolder): void;
+  abstract renameIfFree(from: EntryName, to: EntryName, other?: HeldFolder): boolean;
   abstract remove(name: EntryName): void;
   abstract removeEmpty(name: EntryName): void;
   abstract sync(): void;
@@ -321,8 +328,8 @@ export class FolderByPath extends Held {
     this.do(() => linkSync(placeIn(this.at, name), placeIn(folder.at, to)));
   }
 
-  async copyIn(path: string, name: string): Promise<void> {
-    await copyFile(path, join(this.at, name), constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE).catch((err: unknown) => {
+  async copyIn(from: string | number, name: string): Promise<void> {
+    await copyFile(typeof from === 'number' ? `/proc/self/fd/${from}` : from, join(this.at, name), constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE).catch((err: unknown) => {
       throw this.named(err);
     });
   }
@@ -330,6 +337,11 @@ export class FolderByPath extends Held {
   rename(from: EntryName, to: EntryName, other?: HeldFolder): void {
     const folder = other instanceof FolderByPath ? other : this;
     this.do(() => renameSync(placeIn(this.at, from), placeIn(folder.at, to)));
+  }
+
+  renameIfFree(from: EntryName, to: EntryName, other?: HeldFolder): boolean {
+    const folder = other instanceof FolderByPath ? other : this;
+    return renameIfFree(NO_FOLDER, withEnd(placeIn(this.at, from)), NO_FOLDER, withEnd(placeIn(folder.at, to)));
   }
 
   remove(name: EntryName): void {
@@ -491,9 +503,9 @@ export class FolderByNumber extends Held {
   }
 
   chmod(name: EntryName, mode: number): void {
-    // macOS would change those of the link itself.
+    // macOS would change those of the link itself. Linux refuses that.
     try {
-      closeSync(this.openIn(name, ONLY_THROUGH));
+      if (isMac) closeSync(this.openIn(name, ONLY_THROUGH));
     } catch (err) {
       if (codeOf(err) !== 'EACCES') throw err;
     }
@@ -514,30 +526,39 @@ export class FolderByNumber extends Held {
     this.do('link', name, ({ linkat }, fd, text) => linkat(fd, text, folder.fd, withEnd(to), 0));
   }
 
-  async copyIn(path: string, name: string): Promise<void> {
-    const from = await open(path);
-    try {
-      if ((calls ??= loadCalls()).clone(from.fd, this.fd, Buffer.from(`${name}\0`), 0) === 0) return;
-      // Not every drive can do that.
-      const to = this.open(name, NEW_FILE);
+  async copyIn(from: string | number, name: string): Promise<void> {
+    if (typeof from === 'string') {
+      const file = await open(from);
       try {
-        const piece = Buffer.allocUnsafe(COPIED_AT_ONCE);
-        for (;;) {
-          const { bytesRead } = await from.read(piece, 0, piece.length, null);
-          if (bytesRead === 0) return;
-          writeAllSync(to, piece.subarray(0, bytesRead));
-        }
+        return await this.copyIn(file.fd, name);
       } finally {
-        closeSync(to);
+        await file.close();
+      }
+    }
+    if ((calls ??= loadCalls()).clone(from, this.fd, withEnd(name), 0) === 0) return;
+    // Not every drive can do that.
+    const to = this.open(name, NEW_FILE);
+    try {
+      const piece = Buffer.allocUnsafe(COPIED_AT_ONCE);
+      for (let at = 0; ;) {
+        const { bytesRead } = await readSome(from, piece, 0, piece.length, at);
+        if (bytesRead === 0) return;
+        writeAllSync(to, piece.subarray(0, bytesRead));
+        at += bytesRead;
       }
     } finally {
-      await from.close();
+      closeSync(to);
     }
   }
 
   rename(from: EntryName, to: EntryName, other?: HeldFolder): void {
     const folder = other instanceof FolderByNumber ? other : this;
     this.do('rename', from, ({ renameat }, fd, text) => renameat(fd, text, folder.fd, withEnd(to)));
+  }
+
+  renameIfFree(from: EntryName, to: EntryName, other?: HeldFolder): boolean {
+    const folder = other instanceof FolderByNumber ? other : this;
+    return renameIfFree(this.fd, withEnd(from), folder.fd, withEnd(to));
   }
 
   remove(name: EntryName): void {

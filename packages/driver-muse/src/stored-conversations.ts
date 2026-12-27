@@ -22,7 +22,7 @@ import { putItem } from './stored-items.ts';
 
 /** Takes over a Muse that was just started, ready to be asked. It has ended when this throws. */
 export async function openMuse(program: MuseSubprocessLike, signal: AbortSignal | undefined): Promise<AskedProgram> {
-  const muse = new AskedProgram(program);
+  const muse = new AskedProgram(program, 'Muse');
   try {
     const opened = record(await orAborted(muse.request('initialize', {
       clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: GOODVIBES_VERSION },

@@ -1238,6 +1238,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         );
       }
       const login = { ...liveAuth, relayCode: req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined, isRelayed: reqIsRelayed };
+      const callId = typeof rec['callId'] === 'string' && rec['callId'].length <= 256 ? rec['callId'] : undefined;
       const res = await requestPrincipalStorage.run(livePrincipal, () =>
         requestLoginStorage.run(login, () =>
           requestTransportStorage.run(reqTransport, () =>
@@ -1250,10 +1251,10 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
                     idempotencyKey,
                     (method, riskClass) => auth.authorizeDaemonRpc(livePrincipal, method, riskClass),
                     toPrincipalIdempotencyScope(livePrincipal),
-                    typeof rec['callId'] === 'string' && rec['callId'].length <= 256 ? rec['callId'] : undefined,
+                    callId,
                   );
-                  // A step run for another machine ends when that machine drops the request.
-                  return methodName === 'workflows.executeStep' ? stepCallStorage.run({ signal: req.signal }, invoke) : invoke();
+                  // A step run for another machine ends when that machine drops the request, unless it can ask after it by its name.
+                  return methodName === 'workflows.executeStep' && !callId ? stepCallStorage.run({ signal: req.signal }, invoke) : invoke();
                 }),
               ),
             ),

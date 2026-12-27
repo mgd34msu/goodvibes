@@ -1,5 +1,15 @@
 /** An ACP agent that runs for one errand, a sign-in or a sign-out, and not for a conversation. */
-import { createStderrRingBuffer, drainStream, NdjsonLineBuffer, readJsonLine, sanitizeDriverErrorText, tooLargeText } from '@goodvibes/driver-core';
+import { programEnded } from '@goodvibes/contracts';
+import {
+  createStderrRingBuffer,
+  drainStream,
+  lastWordsRead,
+  NdjsonLineBuffer,
+  readJsonLine,
+  sanitizeDriverErrorText,
+  SHORT_TAIL_CHARS,
+  tooLargeText,
+} from '@goodvibes/driver-core';
 import { stopChildGracefully, TooLargeError } from '@goodvibes/sandbox';
 import type { AcpSubprocessLike } from './index.ts';
 import {
@@ -24,6 +34,7 @@ export class AcpShortRun {
   private hasEnded = false;
   private readonly waiting = new Map<number, Waiting>();
   private readonly errorOutput = createStderrRingBuffer();
+  private readonly errorOutputRead: Promise<void>;
   private readonly closing = new AbortController();
 
   constructor(
@@ -32,7 +43,7 @@ export class AcpShortRun {
     /** Answers a request of the agent; undefined says that GoodVibes does not know it. */
     private readonly onRequest: (method: string, params: Json) => Promise<Json | undefined> = async () => undefined,
   ) {
-    void drainStream(program.stderr, this.errorOutput, this.closing.signal);
+    this.errorOutputRead = drainStream(program.stderr, this.errorOutput, this.closing.signal);
     void this.read();
   }
 
@@ -64,8 +75,7 @@ export class AcpShortRun {
   }
 
   private endedError(): Error {
-    const printed = this.errorOutput.tail().trim();
-    return new Error(printed ? `${this.name} ended by itself. It says: ${sanitizeDriverErrorText(printed)}` : `${this.name} ended by itself.`);
+    return new Error(programEnded(this.name, this.errorOutput.tail(SHORT_TAIL_CHARS)));
   }
 
   private send(message: Json): void {
@@ -91,6 +101,7 @@ export class AcpShortRun {
       this.hasEnded = true;
       await cancel();
       reader.releaseLock();
+      await lastWordsRead(this.errorOutputRead);
       for (const { reject } of this.waiting.values()) reject(this.endedError());
     }
   }

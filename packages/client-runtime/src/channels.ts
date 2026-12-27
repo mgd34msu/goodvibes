@@ -284,8 +284,8 @@ export async function sendToChannel(call: ProgramRpcCall, channelId: string, tex
 export interface UndeliveredMessage {
   readonly id: string;
   readonly channelId: string;
-  /** Where it was to go, without its secrets. */
-  readonly originalTarget: string;
+  /** The address it was to go to, without its secrets. 4.4.0 has kept none for most channels. */
+  readonly originalTarget?: string | undefined;
   readonly text: string;
   readonly errorReason: string;
   readonly createdAt: number;
@@ -322,10 +322,14 @@ function waitingMessages<Message extends { readonly channelId: string }>(all: re
 /** Of one channel, or of all of them. */
 export async function undeliveredMessages(call: ProgramRpcCall, part: WaitingPart, channelId?: string): Promise<WaitingMessages<UndeliveredMessage>> {
   const { items, total } = await call('channels.dlq.list', { status: 'queued', ...(channelId ? { channelId } : {}), ...part }) as {
-    readonly items: readonly UndeliveredMessage[];
+    readonly items: ReadonlyArray<UndeliveredMessage & { readonly originalTarget: string }>;
     readonly total?: number;
   };
-  return waitingMessages(items.map((message) => ({ ...message, originalTarget: channelAddress(message.originalTarget) })), total, channelId);
+  const messages = items.map(({ originalTarget, ...message }): UndeliveredMessage => {
+    const address = channelAddress(originalTarget);
+    return address === '…' ? message : { ...message, originalTarget: address };
+  });
+  return waitingMessages(messages, total, channelId);
 }
 
 /** Of one channel, or of all of them. `isFromBackup` takes only those of a backup, or only those of unknown senders. */
@@ -358,6 +362,11 @@ export async function sendMessageAgain(call: ProgramRpcCall, id: string, toNewAd
   }
   assertDelivered(delivery);
   return true;
+}
+
+/** It is not sent any more, and no longer among those that wait. */
+export async function dropUndelivered(call: ProgramRpcCall, id: string): Promise<void> {
+  await call('channels.dlq.discard', { id });
 }
 
 export async function decideHeldMessage(call: ProgramRpcCall, id: string, decision: 'approved' | 'denied'): Promise<void> {

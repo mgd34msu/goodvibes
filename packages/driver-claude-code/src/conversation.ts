@@ -8,6 +8,7 @@ import {
   firstChars,
   LARGE_CONTEXT,
   ownTurnText,
+  programEnded,
   SPEED_OPTION,
   unrefTimer,
   type AttachmentRecord,
@@ -23,6 +24,7 @@ import {
   idsOfTurns,
   isListedModel,
   isRateLimitOrQuotaError,
+  lastWordsRead,
   limitResetText,
   lostWorkNote,
   MAX_KEPT_TURNS,
@@ -117,7 +119,6 @@ const SILENCE_MS = 10 * 60_000;
 const SWITCH_TIMEOUT_MS = 10_000;
 const RENAME_TIMEOUT_MS = 10_000;
 const MCP_STATUS_TIMEOUT_MS = 2_000;
-const STDERR_TIMEOUT_MS = 1_000;
 const NOTHING_ATTACHED: DriverAttachedSize = { bytes: 0, pages: 0 };
 const NO_CONVERSATION = 'No conversation found with session ID:';
 const NO_MESSAGE = 'No message found with message.uuid of:';
@@ -825,8 +826,8 @@ export class ClaudeConversation implements DriverSession {
   private async ended(running: Running, failure: Error | undefined, isStartFailure: boolean): Promise<void> {
     const wasCurrent = this.running === running;
     if (wasCurrent) this.running = null;
-    // What a program says before it gives up can arrive after it is gone.
-    if (wasCurrent && !running.hasAnswered && !isStartFailure) await answeredWithin(STDERR_TIMEOUT_MS, running.stderrRead);
+    const isCutOff = this.turn?.running === running && !this.turn.stopping;
+    if (wasCurrent && !isStartFailure && (isCutOff || !running.hasAnswered)) await lastWordsRead(running.stderrRead);
     if (!this.closed) void this.end(running);
     const turn = this.turn;
     if (wasCurrent && !turn && !this.closed) isolated(() => { this.setup.session.onProgramGone?.(); });
@@ -855,8 +856,10 @@ export class ClaudeConversation implements DriverSession {
       this.settle(turn, failure);
       return;
     }
-    const why = said ? ` (stderr: ${said})` : failure ? ` (${sanitizeDriverErrorText(failure.message)})` : '';
-    this.settle(turn, new Error(`Claude Code CLI exited before completing turn${why}`));
+    const isGivenUp = failure !== undefined && running.claude?.hasExited() === false;
+    this.settle(turn, new Error(isGivenUp && !said
+      ? `Claude Code could not go on: ${sanitizeDriverErrorText(failure.message)}`
+      : programEnded('Claude Code', said)));
   }
 
   private hear(running: Running): void {
@@ -1904,7 +1907,7 @@ export class ClaudeConversation implements DriverSession {
       // Claude went over to a message of the user without an end of its own reply.
       this.settle(turn, { content: turn.output, cancelled: false });
     } else if (this.running !== own.program) {
-      this.settle(turn, turn.hasBegun ? new Error('Claude Code CLI exited before completing turn') : { content: '', cancelled: false });
+      this.settle(turn, turn.hasBegun ? new Error(programEnded('Claude Code', own.program.stderr.tail())) : { content: '', cancelled: false });
     } else if (!turn.hasBegun) {
       turn.beginTimer = setTimeout(() => this.settle(turn, { content: '', cancelled: false }), BEGIN_WAIT_MS);
       unrefTimer(turn.beginTimer);

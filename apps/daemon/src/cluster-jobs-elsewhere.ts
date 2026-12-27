@@ -2,7 +2,7 @@
  * The agents and workflow steps of this machine that another of the user's machines works on. A Stop, Pause or
  * Resume reaches that machine as soon as it can be reached, and what is still to come is shown until then.
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { firstChars, ownTurnName, unrefTimer, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import type { FleetControlVerb, FleetProcessNode } from '@goodvibes/fleet';
 import type {
@@ -68,10 +68,41 @@ export function newAgentMessageId(): string {
   return `${FROM_AGENT}${randomUUID().slice(0, 12)}`;
 }
 
+/** Begins the id of a step's job that went to a machine over its access token, and not over the link. */
+const OVER_TOKEN = 'wt_';
+export const isOverToken = ({ jobId }: JobLeaseRecord): boolean => jobId.startsWith(OVER_TOKEN);
+
+/** One try of a step on another machine. */
+interface StepTry {
+  readonly runId: string;
+  readonly stepId: string;
+  readonly fencingToken: number;
+}
+
+const idOf = (step: StepTry): string => `${step.runId}_${step.stepId}_${step.fencingToken}`;
+const markOf = (token: string): string => createHash('sha256').update(token).digest('hex').slice(0, 8);
+
+/**
+ * The id of the job for it: also says which way it went, over the link or with an access token. Only that way, and with
+ * the same token, its machine can tell what became of it.
+ */
+export const stepJobId = (step: StepTry, token: string | null): string =>
+  (token === null ? `wf_${idOf(step)}` : `${OVER_TOKEN}${idOf(step)}.${markOf(token)}`);
+
+export const wentWith = (lease: JobLeaseRecord, token: string): boolean => lease.jobId.endsWith(`.${markOf(token)}`);
+
+/** The job of it, whichever way it went. */
+export const jobOfStep = (leases: ClusterJobLeaseManager, step: StepTry): JobLeaseRecord | undefined =>
+  leases.getLease(stepJobId(step, null))
+  ?? leases.listLeases({ sessionId: `workflow:${step.runId}` })
+    .find(({ jobId }) => jobId.slice(0, jobId.lastIndexOf('.')) === `${OVER_TOKEN}${idOf(step)}`);
+
 /** What connects this machine with the others, from when the link is turned on until it is turned off. */
 export interface ClusterLink {
   readonly svc: ClusterService;
   readonly leases: ClusterJobLeaseManager;
+  /** Tells a machine over its access token to stop a step. False when it can't be reached at the moment. */
+  readonly stopOverToken: (lease: JobLeaseRecord) => Promise<boolean>;
 }
 
 export interface AgentElsewhere {
@@ -126,6 +157,10 @@ export class JobsElsewhere {
   private readonly steps = new Map<string, StepElsewhere>();
   /** Since when a machine that can be reached has been asked to stop a job without a word about it. */
   private readonly unansweredSince = new Map<string, number>();
+  /** The jobs whose machine is being told over its access token to stop them. */
+  private readonly beingStopped = new Set<string>();
+  /** Those whose machine could not be reached when it was told last. */
+  private readonly notStopped = new Set<string>();
   private readonly detach: Array<() => void> = [];
   /** The agents here that were given a result just now, by their session. */
   private readonly answered = new Set<string>();
@@ -403,17 +438,32 @@ export class JobsElsewhere {
   }
 
   /** The step may be done there in part or in full; its machine is to leave it when it can be reached again. */
-  stepLost(lease: JobLeaseRecord, canBeStopped = true): Error {
-    if (canBeStopped) {
+  stepLost(lease: JobLeaseRecord): Error {
+    const reason = this.stepLostReason(lease);
+    // One that went there over an access token is only lost when its machine has nothing left of it, or there is no way to it.
+    if (!isOverToken(lease)) {
       this.leases.requestStop(lease.jobId);
       queueMicrotask(() => this.show());
     }
-    return Object.assign(new Error(this.lostReason(lease.workerNodeId, 'this step')), { code: 'REMOTE_STEP_LOST' });
+    return Object.assign(new Error(reason), { code: 'REMOTE_STEP_LOST' });
   }
 
-  private lostReason(nodeId: string, what: string): string {
-    if (this.isRemoved(nodeId)) return `${this.labelOf(nodeId)} is not linked with this machine any more. It worked on ${what}, which may be done there in part or in full, so it was not run again.`;
-    return `${this.labelOf(nodeId)} could not be reached any more while it worked on ${what}. It may be done there in part or in full, so it was not run again.`;
+  private stepLostReason(lease: JobLeaseRecord): string {
+    const { workerNodeId } = lease;
+    if (!isOverToken(lease)) return this.lostReason(lease, 'this step');
+    return this.svc.coordinator.listNodes().some(({ id }) => id === workerNodeId)
+      ? `${this.labelOf(workerNodeId)} can't tell any more what became of this step. It may be done there in part or in full, so it was not run again.`
+      : 'The machine that worked on this step is not in the list of machines any more. The step may be done there in part or in full, so it was not run again.';
+  }
+
+  private lostReason({ jobId, workerNodeId }: JobLeaseRecord, what: string): string {
+    const label = this.labelOf(workerNodeId);
+    const isRemoved = this.isRemoved(workerNodeId);
+    if (this.leases.isUnconfirmed(jobId)) {
+      return `${label} ${isRemoved ? 'is not linked with this machine any more' : 'could not be reached any more'}. It had not said yet whether ${what} arrived there, so it was not run again.`;
+    }
+    if (isRemoved) return `${label} is not linked with this machine any more. It worked on ${what}, which may be done there in part or in full, so it was not run again.`;
+    return `${label} could not be reached any more while it worked on ${what}. It may be done there in part or in full, so it was not run again.`;
   }
 
   /** Its machine has finished the job, and what came of it only arrives when GoodVibes is updated there. */
@@ -447,7 +497,7 @@ export class JobsElsewhere {
     if (this.isClosing() || !this.svc.isPeerReachableOnMesh(nodeId)) return;
     const now = this.daemon.clockNow();
     for (const lease of this.leases.listPendingStops(this.me)) {
-      if (lease.workerNodeId !== nodeId) continue;
+      if (lease.workerNodeId !== nodeId || isOverToken(lease)) continue;
       if (!this.unansweredSince.has(lease.jobId)) this.unansweredSince.set(lease.jobId, now);
       try {
         this.leases.repeatStop(lease, this.svc.group);
@@ -478,12 +528,15 @@ export class JobsElsewhere {
     const toTell = new Set([...this.agents.values()].filter((agent) => agent.wanted).map((agent) => agent.nodeId));
     for (const lease of this.leases.listPendingStops(this.me)) {
       const since = this.unansweredSince.get(lease.jobId);
-      const isOver = this.isRemoved(lease.workerNodeId)
+      const isOver = (!isOverToken(lease) && this.isRemoved(lease.workerNodeId))
         || now - lease.updatedAt > KEPT_STOP_MS
         || (since !== undefined && now - since > UNANSWERED_STOP_MS);
       if (isOver) {
         this.unansweredSince.delete(lease.jobId);
+        this.notStopped.delete(lease.jobId);
         this.leases.settleStop(lease.jobId);
+      } else if (isOverToken(lease)) {
+        void this.stopOverToken(lease);
       } else {
         toTell.add(lease.workerNodeId);
       }
@@ -510,9 +563,13 @@ export class JobsElsewhere {
       step.context.onWaiting?.(undefined);
     } else if (!this.svc.isPeerReachableOnMesh(workerNodeId)) {
       step.heardAt = now;
-      step.context.onWaiting?.(`${this.labelOf(workerNodeId)} can't be reached. This step goes on there when it is back.`);
+      step.context.onWaiting?.(this.awayNotice(workerNodeId));
     }
     if (now - step.heardAt < AFTER_AWAY_MS) this.leases.extendLeases(2 * SWEEP_MS, jobId);
+  }
+
+  awayNotice(nodeId: string): string {
+    return `${this.labelOf(nodeId)} can't be reached. This step goes on there when it is back.`;
   }
 
   /** That machine is not one of the linked ones any more, or this one has left them. */
@@ -527,7 +584,7 @@ export class JobsElsewhere {
     for (const agent of this.agents.values()) this.showAgent(agent);
     for (const lease of this.leases.listPendingStops(this.me)) {
       const label = this.labelOf(lease.workerNodeId);
-      const isReachable = this.svc.isPeerReachableOnMesh(lease.workerNodeId);
+      const isReachable = isOverToken(lease) ? !this.notStopped.has(lease.jobId) : this.svc.isPeerReachableOnMesh(lease.workerNodeId);
       if (!isReachable) this.unansweredSince.delete(lease.jobId);
       this.showStop(lease, isReachable ? `Stopping on ${label}…` : `Stops on ${label} as soon as it can be reached`);
     }
@@ -596,6 +653,29 @@ export class JobsElsewhere {
     });
   }
 
+  /** The same for a step that went to a machine over its access token. */
+  async stopStep(lease: JobLeaseRecord): Promise<void> {
+    const { jobId } = lease;
+    // Its time may have run out while this machine was off.
+    await this.leases.dispatchControl({ jobId, senderNodeId: this.me, action: 'kill', reason: 'fleet.kill' })
+      .catch(() => this.leases.requestStop(jobId));
+    this.show();
+    await this.stopOverToken(lease);
+  }
+
+  private async stopOverToken(lease: JobLeaseRecord): Promise<void> {
+    const { jobId } = lease;
+    if (this.beingStopped.has(jobId)) return;
+    this.beingStopped.add(jobId);
+    const isTold = await this.link.stopOverToken(lease).catch(() => false);
+    this.beingStopped.delete(jobId);
+    if (isTold) this.notStopped.delete(jobId);
+    else this.notStopped.add(jobId);
+    if (this.isClosing()) return;
+    if (isTold) this.leases.settleStop(jobId);
+    else this.show();
+  }
+
   /** The session of the agent was deleted or closed here. */
   private leave(agent: AgentElsewhere): void {
     if (!this.agents.delete(agent.jobId) || this.isClosing()) return;
@@ -612,7 +692,7 @@ export class JobsElsewhere {
       return;
     }
     const runId = lease.sessionId.slice('workflow:'.length);
-    // The id of a step's job is `wf_<run>_<step>_<token>`.
+    // As `stepJobId` puts it together.
     const stepId = lease.jobId.slice(`wf_${runId}_`.length, lease.jobId.lastIndexOf('_'));
     this.workflows()?.setStepWait(runId, stepId, text);
   }
@@ -748,7 +828,7 @@ export class JobsElsewhere {
     const agent = this.current(lease);
     if (!agent) return;
     const isDoneThere = this.leases.isResultHeldBack(lease) === true;
-    const reason = isDoneThere ? this.updateReason(agent.nodeId, false) : this.lostReason(agent.nodeId, 'this');
+    const reason = isDoneThere ? this.updateReason(agent.nodeId, false) : this.lostReason(lease, 'this');
     if (!isDoneThere && !this.isRemoved(agent.nodeId)) this.lost.set(lease.jobId, lease);
     this.settle(agent, 'failed', [agent.text, isDoneThere ? `[${reason}]` : this.lostNotice(agent.nodeId)].filter(Boolean).join('\n\n'), reason);
   }

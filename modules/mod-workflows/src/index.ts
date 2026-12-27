@@ -11,6 +11,7 @@ import {
   failureInWords,
   firstChars,
   projectAskedOrFrom,
+  RefusedError,
   RUNS_KEPT,
   shortTitle,
   StartedFromSchema,
@@ -2846,6 +2847,8 @@ export interface WorkflowsModuleOptions {
   readonly isInterrupted?: ((sessionId: string) => boolean) | undefined;
   /** Waits for a workflow that the reply of a session called. The steps need the places that replies have. */
   readonly whileOthersWork?: (<T>(sessionId: string, wait: () => Promise<T>) => Promise<T>) | undefined;
+  /** GoodVibes ends, and with it what a step was doing. */
+  readonly isEnding?: (() => boolean) | undefined;
 }
 
 const CALL_AGAIN = 'The workflow goes on by itself, but you no longer wait for it. Call workflows_run again with the same workflow and inputs: that waits for this run and does not start another.';
@@ -3108,6 +3111,7 @@ export function createWorkflowsModule(
           sessionScoped: 'forbidden',
         },
         description: 'Execute a single delegated workflow step on a cluster worker node',
+        isAwaitedForDays: true,
         inputSchema: z.object({
           runId: z.string().trim().min(1).max(128),
           workflowId: z.string().trim().min(1).max(128).optional(),
@@ -3125,7 +3129,7 @@ export function createWorkflowsModule(
           /** With it the answer says whether the step has read from outside; an earlier version of GoodVibes gets the output alone. */
           startedFrom: z.record(z.unknown()).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           assertActive();
           const stepDef: WorkflowStepDef = {
             id: p.stepId,
@@ -3146,20 +3150,29 @@ export function createWorkflowsModule(
             ...(p.continueIn ? { continueIn: p.continueIn } : {}),
             priorOutputs,
             ...(p.startedFrom ? { startedFrom: p.startedFrom } : {}),
+            // One without a name ends with its request.
+            ...(call?.hasId ? { signal: call.signal } : {}),
             onReadOutside: () => { exposed = true; },
           };
           const answered = (output: string): string | { output: string; exposed: boolean } =>
             p.startedFrom ? { output, exposed } : output;
-          if (stepDef.kind === 'tool') {
+          const run = async (): Promise<string> => {
+            if (stepDef.kind !== 'tool') return defaultRunner(stepDef, priorOutputs, undefined, stepCtx);
             if (!options?.toolRunner) {
               throw new Error(`Workflow tool step "${p.stepId}" requires a configured toolRunner on this worker`);
             }
             if (!stepDef.toolName) {
               throw new Error(`Workflow tool step "${p.stepId}" is missing toolName`);
             }
-            return answered(await options.toolRunner(stepDef, stepCtx));
+            return options.toolRunner(stepDef, stepCtx);
+          };
+          try {
+            return answered(await run());
+          } catch (err) {
+            // It did not fail by itself. What it had begun may be done, so the machine that waits for it is not to try it again.
+            if (options?.isEnding?.()) throw new RefusedError('CUT_OFF_BY_END', err instanceof Error ? err.message : String(err));
+            throw err;
           }
-          return answered(await defaultRunner(stepDef, priorOutputs, undefined, stepCtx));
         },
       });
       ctx.registerTool?.({

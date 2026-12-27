@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
+import type { TableReads } from '@goodvibes/kernel';
 import type { MailContent } from './mail-content.ts';
 import { sanitizeMimeContentType, sanitizeMimeFilename, type ImapPart } from './mime.ts';
 
@@ -105,15 +106,27 @@ export function keepReceivedAttachments(db: Database, emailId: string, attachmen
   }
 }
 
+const OF_MAILS = `
+  SELECT id, email_id AS emailId, filename, content_type AS contentType, size_bytes AS sizeBytes, created_at AS createdAt,
+    text_at AS textAt, json_extract(remote_place, '$.link') AS link
+  FROM mod_email_attachments WHERE email_id IN (SELECT value FROM json_each(?)) ORDER BY created_at ASC, rowid ASC`;
+
+type RowOfMails = Omit<ListedAttachment, 'textAt' | 'link'> & { readonly textAt: number | null; readonly link: string | null };
+
 /** What the mails with these ids have attached, in the order in which it stands there. */
 export function attachmentsOfMails(db: Database, emailIds: readonly string[]): Map<string, ListedAttachment[]> {
+  return byMail(emailIds.length === 0 ? [] : db.query<RowOfMails, [string]>(OF_MAILS).all(JSON.stringify(emailIds)));
+}
+
+/** The same for mails of a list. */
+export async function attachmentsOfListed(
+  reads: TableReads, emailIds: readonly string[], signal: AbortSignal | undefined,
+): Promise<Map<string, ListedAttachment[]>> {
+  return byMail(emailIds.length === 0 ? [] : await reads.rows<RowOfMails>(OF_MAILS, [JSON.stringify(emailIds)], signal));
+}
+
+function byMail(rows: Iterable<RowOfMails>): Map<string, ListedAttachment[]> {
   const found = new Map<string, ListedAttachment[]>();
-  if (emailIds.length === 0) return found;
-  const rows = db.query<Omit<ListedAttachment, 'textAt' | 'link'> & { readonly textAt: number | null; readonly link: string | null }, [string]>(
-    `SELECT id, email_id AS emailId, filename, content_type AS contentType, size_bytes AS sizeBytes, created_at AS createdAt,
-       text_at AS textAt, json_extract(remote_place, '$.link') AS link
-     FROM mod_email_attachments WHERE email_id IN (SELECT value FROM json_each(?)) ORDER BY created_at ASC, rowid ASC`,
-  ).all(JSON.stringify(emailIds));
   for (const { textAt, link, ...row } of rows) {
     const attachment = { ...row, ...(textAt !== null ? { textAt } : {}), ...(link !== null ? { link } : {}) };
     const list = found.get(row.emailId);

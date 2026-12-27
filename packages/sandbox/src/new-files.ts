@@ -28,7 +28,7 @@ import { GitSteps, STEPS } from './git-steps.ts';
 import { openOrMakeFolder } from './held-folder.ts';
 import { HelperQuestions } from './helper-questions.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
-import { freeNameBeside, moveToFreeName } from './move-entry.ts';
+import { freeNameBeside, moveBeside, moveToFreeName, savedBeside } from './move-entry.ts';
 import { isStandInContentPath, listStandInRoots } from './paths.ts';
 import { isProcessRunning, processName } from './process-start.ts';
 import { FolderRights, openForOwner, OWNER, removeAllSync, removeIfPossible, whileOpen } from './rights.ts';
@@ -193,18 +193,14 @@ function settle(from: OpenFolder, to: OpenFolder, name: string, notes: string[])
   const target = join(to.at, name);
   const st = lstatOrNull(source);
   if (!st) return;
+  if (!lstatOrNull(target) && moveToFreeName(source, to.at, name, st)) return;
   const there = lstatOrNull(target);
-  if (!there) {
-    moveToFreeName(source, to.at, name, st);
-    return;
-  }
   if (st.isDirectory()) {
-    if (there.isSymbolicLink() && linkTargetOrNull(target) === join(from.name, name)) {
+    if (there?.isSymbolicLink() && linkTargetOrNull(target) === join(from.name, name)) {
       unlinkSync(target);
-      moveToFreeName(source, to.at, name, st);
-      return;
+      if (moveToFreeName(source, to.at, name, st)) return;
     }
-    if (there.isDirectory()) {
+    if (there?.isDirectory()) {
       openForOwner(source, OWNER);
       withFolder(source, (sourceAt) => withFolder(target, (targetAt) => {
         const inner = { at: sourceAt, name: join(from.name, name) };
@@ -213,7 +209,7 @@ function settle(from: OpenFolder, to: OpenFolder, name: string, notes: string[])
       rmdirSync(source);
       return;
     }
-  } else if (st.isFile() && there.isFile() && fileId(st) === fileId(there)) {
+  } else if (st.isFile() && there?.isFile() && fileId(st) === fileId(there)) {
     unlinkSync(source);
     return;
   } else if (st.isSymbolicLink() && linkTargetOrNull(source) === linkTargetOrNull(target)) {
@@ -223,9 +219,8 @@ function settle(from: OpenFolder, to: OpenFolder, name: string, notes: string[])
     unlinkSync(source);
     return;
   }
-  const free = freeNameBeside(to.at, name);
-  moveToFreeName(source, to.at, free, st);
-  notes.push(`${join(to.name, name)} already existed, so the new one was saved as ${join(to.name, free)}.`);
+  const beside = moveBeside(name, (as) => moveToFreeName(source, to.at, as, st));
+  notes.push(savedBeside(join(to.name, name), beside));
 }
 
 /** Deletes what the command has made at a protected path below `folder`, unless a link leads to it. Whether there was something. */

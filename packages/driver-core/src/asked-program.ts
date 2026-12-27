@@ -1,6 +1,15 @@
 /** A program that is only asked something, over JSON-RPC with one message to a line. */
+import { programEnded } from '@goodvibes/contracts';
 import { Pace, stopChildGracefully, TooLargeError, type TooLargeMessage } from '@goodvibes/sandbox';
-import { createStderrRingBuffer, drainStream, NdjsonLineBuffer, sanitizeDriverErrorText, tooLargeText } from './index.ts';
+import {
+  createStderrRingBuffer,
+  drainStream,
+  lastWordsRead,
+  NdjsonLineBuffer,
+  sanitizeDriverErrorText,
+  SHORT_TAIL_CHARS,
+  tooLargeText,
+} from './index.ts';
 import { readJsonLine } from './long-json.ts';
 
 type Json = Readonly<Record<string, unknown>>;
@@ -39,19 +48,21 @@ export class ProgramRefusalError extends Error {
 export class AskedProgram {
   private readonly waiting = new Map<number, { readonly resolve: (answer: unknown) => void; readonly reject: (err: Error) => void }>();
   private readonly stderr = createStderrRingBuffer();
+  private readonly stderrRead: Promise<void>;
   private readonly stop = new AbortController();
   private nextId = 1;
   private hasEnded = false;
 
   constructor(
     private readonly program: ProgramStreams,
+    private readonly name: string,
     private readonly on: {
       readonly notice?: (method: string, params: Json) => void;
       /** The answer to a request of the program; without one it is told that the request is not known. */
       readonly request?: (method: string) => Json | undefined;
     } = {},
   ) {
-    void drainStream(program.stderr, this.stderr, this.stop.signal);
+    this.stderrRead = drainStream(program.stderr, this.stderr, this.stop.signal);
     void this.read();
   }
 
@@ -98,8 +109,7 @@ export class AskedProgram {
   }
 
   private goneError(): Error {
-    const tail = this.stderr.tail();
-    return new Error(`The program ended${tail ? `: ${tail}` : '.'}`);
+    return new Error(programEnded(this.name, this.stderr.tail(SHORT_TAIL_CHARS)));
   }
 
   private endWaiting(): void {
@@ -127,6 +137,7 @@ export class AskedProgram {
       this.stderr.append(err instanceof Error ? err.message : String(err));
     } finally {
       this.hasEnded = true;
+      await lastWordsRead(this.stderrRead);
       this.endWaiting();
     }
   }
@@ -134,7 +145,7 @@ export class AskedProgram {
   /** Who waits for what was in it hears why it doesn't come. */
   private leaveOut(line: TooLargeMessage): void {
     const { answers, asks } = line;
-    if (answers !== undefined) this.waiting.get(answers)?.reject(new TooLargeError(tooLargeText('The program', line)));
+    if (answers !== undefined) this.waiting.get(answers)?.reject(new TooLargeError(tooLargeText(this.name, line)));
     if (asks !== undefined) this.send({ id: asks, error: { code: TOO_LARGE_CODE, message: 'The request is too large.' } });
   }
 
@@ -152,7 +163,7 @@ export class AskedProgram {
       else {
         const said = [error['message'], record(error['data'])?.['details']].filter((part) => typeof part === 'string' && part.trim()).join(': ');
         waiting?.reject(new ProgramRefusalError(
-          sanitizeDriverErrorText(said) || 'The program refused the request.',
+          sanitizeDriverErrorText(said) || `${this.name} refused the request.`,
           typeof error['code'] === 'number' ? error['code'] : undefined,
         ));
       }

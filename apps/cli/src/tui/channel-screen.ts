@@ -8,6 +8,7 @@ import {
   channelKindName,
   channelListener,
   decideHeldMessage,
+  dropUndelivered,
   heldMessages,
   listeningText,
   missingSecretsText,
@@ -227,6 +228,13 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
     });
   }
 
+  drop({ id }: UndeliveredMessage, label: string): void {
+    this.settle('Removing it', 1, async () => {
+      await dropUndelivered(this.call, id);
+      return `The message to ${label} won't be sent again`;
+    });
+  }
+
   decide({ id, sender, isFromBackup }: HeldMessage, decision: 'approved' | 'denied'): void {
     const isApproved = decision === 'approved';
     const [doing, done] = isFromBackup
@@ -374,12 +382,15 @@ const deleteView = (channel: MessagingChannel): View => ({
 function waitingView<Message extends { readonly id: string; readonly text: string; readonly createdAt: number }>(
   title: string,
   { rows, total, problem }: RowsView<Message>,
+  { getSize }: TuiSessionState,
   { whenNone, detailOf, page }: {
     readonly whenNone: string;
     readonly detailOf: (message: Message) => string;
     readonly page: 'undelivered-message' | 'held-message';
   },
 ): View {
+  // Leaves room for the address or the sender behind it
+  const textWidth = Math.min(36, Math.floor(getSize().cols * 0.4));
   return {
     title,
     lines: problem !== undefined
@@ -391,7 +402,7 @@ function waitingView<Message extends { readonly id: string; readonly text: strin
     rows: [
       ...(rows ?? []).map((message): Row => ({
         id: message.id,
-        label: clipText(oneLine(message.text), 36),
+        label: clipText(oneLine(message.text), textWidth),
         detail: detailOf(message),
         right: dayOrTime(message.createdAt),
         run: (visit) => visit.open({ at: page, id: message.id }),
@@ -411,9 +422,12 @@ function undeliveredView(message: UndeliveredMessage | undefined, label: string)
     title: `${label}: message that did not arrive`,
     lines: [
       { text: message.errorReason, isWarning: true },
-      { text: `To ${message.originalTarget} · ${writtenAt(message.createdAt)}` },
+      { text: `To ${[label, message.originalTarget, writtenAt(message.createdAt)].filter(Boolean).join(' · ')}` },
     ],
-    rows: [{ id: 'again', label: 'Send again', decides: true, run: (visit) => visit.sendAgain(message, label) }],
+    rows: [
+      { id: 'again', label: 'Send again', decides: true, run: (visit) => visit.sendAgain(message, label) },
+      { id: 'drop', label: "Don't send", decides: true, run: (visit) => visit.drop(message, label) },
+    ],
     written: message,
   };
 }
@@ -422,7 +436,11 @@ function newAddressView(message: UndeliveredMessage | undefined, { label, target
   if (!message) return doneView(label);
   return {
     title: `${label}: send to the new address?`,
-    lines: [{ text: newAddressText(label) }, { text: `Then: ${message.originalTarget}` }, { text: `Now: ${channelAddress(target)}` }],
+    lines: [
+      { text: newAddressText(label) },
+      ...(message.originalTarget === undefined ? [] : [{ text: `Then: ${message.originalTarget}` }]),
+      { text: `Now: ${channelAddress(target)}` },
+    ],
     rows: [
       { id: 'leave', label: 'Leave it as it is', run: (visit) => visit.back() },
       { id: 'there', label: 'Send there', decides: true, run: (visit) => visit.sendAgain(message, label, true) },
@@ -496,13 +514,13 @@ function shownView(screen: ChannelScreen, tui: TuiSessionState): View {
     case 'delete':
       return deleteView(channel);
     case 'undelivered':
-      return waitingView(`${channel.label}: messages that did not arrive`, undelivered, {
+      return waitingView(`${channel.label}: messages that did not arrive`, undelivered, tui, {
         whenNone: 'Every message arrived.',
-        detailOf: ({ originalTarget, errorReason }) => `${originalTarget} · ${errorReason}`,
+        detailOf: ({ originalTarget, errorReason }) => [originalTarget, errorReason].filter(Boolean).join(' · '),
         page: 'undelivered-message',
       });
     case 'held':
-      return waitingView(`${channel.label}: messages waiting for your decision`, held, {
+      return waitingView(`${channel.label}: messages waiting for your decision`, held, tui, {
         whenNone: 'No message is waiting.',
         detailOf: ({ sender, isFromBackup }) => (isFromBackup ? `${sender} · no answer yet` : sender),
         page: 'held-message',

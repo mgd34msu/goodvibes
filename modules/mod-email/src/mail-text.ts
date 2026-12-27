@@ -4,9 +4,6 @@ export const MAX_TEXT_BYTES = 4 * 1024 * 1024;
 /** On a slow line the mails that came in this time are kept and shown before the next ones are fetched. */
 export const KEEP_AFTER_MS = 20_000;
 
-/** A page of a list of mails is much shorter; an answer that never ends stops here. */
-export const MAX_LIST_BYTES = 32 * 1024 * 1024;
-
 /** Why a text is not all there. */
 export type MissingText = 'too-long' | 'refused';
 /** In the note of every text that another try can still bring. */

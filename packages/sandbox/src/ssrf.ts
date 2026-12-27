@@ -512,15 +512,19 @@ export class UnreadableAnswerError extends Error {
   }
 }
 
-/** Read and parse the JSON that `who` answers with, strictly bounded to `maxBytes`. */
-export async function readBoundedJsonStrict(resp: Response, maxBytes: number, who: string): Promise<unknown> {
-  const text = await readBoundedTextStrict(resp, maxBytes, `The answer of ${who}`);
+/** The JSON that `who` answered with. */
+export function jsonOfAnswer(text: string, who: string): unknown {
   if (!text.trim()) return {};
   try {
     return JSON.parse(text) as unknown;
   } catch {
     throw new UnreadableAnswerError(who, text);
   }
+}
+
+/** Read and parse the JSON that `who` answers with, strictly bounded to `maxBytes`. */
+export async function readBoundedJsonStrict(resp: Response, maxBytes: number, who: string): Promise<unknown> {
+  return jsonOfAnswer(await readBoundedTextStrict(resp, maxBytes, `The answer of ${who}`), who);
 }
 
 /**

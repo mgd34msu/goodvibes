@@ -25,6 +25,7 @@ import type {
 import {
   eventWithFilesUpTo,
   getEventDomain,
+  MAY_ONLY,
   MODULE_HTTP_AUTH_MODES,
   MODULE_HTTP_METHODS,
   MODULE_HTTP_SCOPE_PATTERN,
@@ -1356,8 +1357,9 @@ export class KernelWsHub {
         this.sendFrame(client, { kind: 'pong', ts: frame.ts });
         break;
       case 'subscribe': {
-        if (client.adapter.authorize?.('shell.snapshot', 'read')) {
-          this.sendFrame(client, { kind: 'error', code: 'FORBIDDEN', message: 'Insufficient scope for subscription' });
+        const readDenied = client.adapter.authorize?.('shell.snapshot', 'read');
+        if (readDenied) {
+          this.sendFrame(client, { kind: 'error', code: 'FORBIDDEN', message: readDenied });
           return;
         }
         const normalizedDomains = frame.domains && frame.domains.length > 0
@@ -1370,11 +1372,7 @@ export class KernelWsHub {
         }
         const boundSessionId = client.adapter.sessionId?.trim() || undefined;
         if (boundSessionId && frame.sessionId !== undefined && frame.sessionId !== boundSessionId) {
-          this.sendFrame(client, {
-            kind: 'error',
-            code: 'FORBIDDEN',
-            message: 'Session-scoped connection cannot subscribe to another session',
-          });
+          this.sendFrame(client, { kind: 'error', code: 'FORBIDDEN', message: MAY_ONLY.oneChat });
           return;
         }
         if (frame.readReports) {

@@ -3,6 +3,7 @@ import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   defineModule,
+  notAllowed,
   PermissionModeSchema,
   RECORDINGS_CHANGED,
   type GoodVibesModule,
@@ -59,6 +60,7 @@ import {
   requestTransportStorage,
   sanitizeGitRpcOutputForPrincipal,
   toPrincipalKey,
+  whyNot,
   withKeyedLock,
   type DaemonAuthManager,
   type SessionScopeLookup,
@@ -243,24 +245,15 @@ export function createContractWorktreeTools(deps: {
     mergeWorktree: async (input) => {
       if (input.expectedHeadSha !== undefined) {
         const expectedSha = input.expectedHeadSha.trim().toLowerCase();
-        if (!/^[0-9a-f]{7,64}$/.test(expectedSha)) {
-          return {
-            ok: false,
-            conflicted: false,
-            conflictFiles: [],
-            error: `Invalid expectedHeadSha for branch "${input.branchName}"`,
-          };
-        }
         const revRes = await execHardenedGit(input.projectPath, ['rev-parse', '--verify', `${input.branchName}^{commit}`], {
           requireOsContainment: requireGitOsContainment,
         });
-        const actualSha = revRes.ok ? revRes.stdout.trim().toLowerCase() : '';
-        if (!actualSha || actualSha !== expectedSha) {
+        if (!expectedSha || !revRes.ok || revRes.stdout.trim().toLowerCase() !== expectedSha) {
           return {
             ok: false,
             conflicted: false,
             conflictFiles: [],
-            error: `Branch "${input.branchName}" HEAD SHA mismatch before merge (expected ${expectedSha}, got ${actualSha || 'unresolvable'})`,
+            error: `The branch ${input.branchName} changed after its check. Check it again, then take it.`,
           };
         }
       }
@@ -292,11 +285,11 @@ export function createContractWorktreeTools(deps: {
         const safeProjectPath = assertSafeWorkspaceDir(input.projectPath, 'projectPath');
         const safeWorktreePath = assertSafeWorkspaceDir(input.worktreePath, 'worktreePath');
         if (safeWorktreePath === safeProjectPath) {
-          return { valid: false, reason: 'Worktree path cannot be the main repository root' };
+          return { valid: false, reason: 'That is the folder of the project, not a worktree of it.' };
         }
         // Whether it is one of this project is seen in the list below.
         if (!isMarkedProductWorktree(safeWorktreePath)) {
-          return { valid: false, reason: 'Worktree is missing the GoodVibes ownership marker' };
+          return { valid: false, reason: 'GoodVibes didn\'t make this worktree.' };
         }
         const worktrees = await listWorktrees(safeProjectPath, {
           requireOsContainment: requireGitOsContainment,
@@ -310,7 +303,7 @@ export function createContractWorktreeTools(deps: {
           }
         });
         if (!matched || !matched.markedByProduct) {
-          return { valid: false, reason: 'Worktree is not a registered GoodVibes-managed worktree of the project' };
+          return { valid: false, reason: 'This is no worktree of the project that GoodVibes made.' };
         }
         const wtStatus = await getGitStatus(safeWorktreePath, {
           requireOsContainment: requireGitOsContainment,
@@ -333,10 +326,10 @@ export function createContractWorktreeTools(deps: {
           ...(!valid
             ? {
                 reason: !branchMatches
-                  ? `Branch mismatch: expected "${matched.branch}", got "${input.branchName}"`
+                  ? `Its worktree is not on the branch ${input.branchName} any more.`
                   : !shaMatches
-                    ? `Worktree HEAD SHA mismatch between list (${matched.headSha}) and status (${wtStatus.headSha})`
-                    : 'Worktree has no committed HEAD SHA',
+                    ? 'Its worktree changed while it was checked. Check it again.'
+                    : 'Its worktree has no commit yet.',
               }
             : {}),
         };
@@ -1318,9 +1311,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                 riskClass: 'admin',
                 handler: async (input) => {
                   const caller = requestPrincipalStorage.getStore();
-                  if (caller && !isAdminPrincipal(caller)) {
-                    throw new Error(`Forbidden: principal "${toPrincipalKey(caller)}" requires admin scope for git.checkpoint.restore`);
-                  }
+                  if (caller && !isAdminPrincipal(caller)) throw notAllowed(whyNot(caller));
                   const rec = input && typeof input === 'object' ? (input as Record<string, unknown>) : undefined;
                   const cp = rec?.['checkpoint'] && typeof rec['checkpoint'] === 'object'
                     ? (rec['checkpoint'] as Record<string, unknown>)
@@ -1348,27 +1339,23 @@ export async function registerCoreAndBuiltinModules(deps: {
                       ...(sessionWsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path),
                     ]);
                     const requestedDirs = rawCwd ? await resolveCheckpointFolders(rawCwd, sessionFolders, gitOptions) : [];
-                    if (requestedDirs.length === 0) {
-                      throw new Error(`Forbidden: git.checkpoint.restore cwd must match session "${sessionId}" workspace or an attached writable repository`);
-                    }
+                    if (requestedDirs.length === 0) throw notAllowed('The chat doesn\'t work in that folder.');
                     const trackedCp = sink.listCheckpoints(sessionId).find(
                       (c) => c.id === checkpointId && c.sessionId === sessionId && c.commitSha.toLowerCase() === commitSha,
                     );
                     if (!trackedCp) {
-                      throw new Error(`Checkpoint "${checkpointId}" is not a verified checkpoint for session "${sessionId}"`);
+                      throw new Error('This chat has no such checkpoint.');
                     }
                     const checkpointDirs = trackedCp.repoPath
                       ? await resolveCheckpointFolders(trackedCp.repoPath, sessionFolders, gitOptions)
                       : requestedDirs;
                     if (checkpointDirs.length === 0) {
-                      throw new Error(`Forbidden: checkpoint "${checkpointId}" repository is not a writable workspace of session "${sessionId}"`);
+                      throw notAllowed(`This checkpoint is of a folder that the chat doesn't work in any more: ${trackedCp.repoPath ?? rawCwd}`);
                     }
                     const restoreDirs = checkpointDirs.filter((dir) => requestedDirs.some(
                       (asked) => asked === dir || asked.startsWith(`${dir}/`) || dir.startsWith(`${asked}/`),
                     ));
-                    if (restoreDirs.length === 0) {
-                      throw new Error(`Forbidden: git.checkpoint.restore cwd does not match checkpoint "${checkpointId}" repository`);
-                    }
+                    if (restoreDirs.length === 0) throw notAllowed('This checkpoint is of another folder.');
                     const forceFsOnly = rec?.['forceFilesystemOnly'] === true;
                     const explicitRollbackTurns =
                       typeof rec?.['rollbackTurns'] === 'number'

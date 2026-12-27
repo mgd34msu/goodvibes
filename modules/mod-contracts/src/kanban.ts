@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { firstChars, type ModuleContext } from '@goodvibes/contracts';
+import { firstChars, MAY_ONLY, notAllowed, type ModuleContext } from '@goodvibes/contracts';
 import { BOARD_COLUMN_NAMES, BOARD_COLUMNS, heldBackLine } from '@goodvibes/contracts/board';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
@@ -807,7 +807,7 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
       tainted: z.boolean().optional(),
     }),
     handler: async (p) => {
-      if (deps.isPeer()) throw new Error('Peer callers cannot create Kanban cards directly.');
+      if (deps.isPeer()) throw notAllowed(MAY_ONLY.ofOtherComputer);
       return deps.getBoard().createCard({ ...p, wipCap: wipCapFor(p.wipCap) });
     },
   });
@@ -829,13 +829,8 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
       allowQuarantinedOverride: z.boolean().optional(),
     }),
     handler: async (p) => {
-      if (deps.isPeer()) throw new Error('Peer callers cannot mutate Kanban cards.');
-      if (p.allowQuarantinedOverride && !deps.isAdmin?.()) {
-        throw new Error('Only owner/admin callers can override quarantine on a Kanban card.');
-      }
-      if (p.forceLeaseOverride && !deps.isAdmin?.()) {
-        throw new Error('Only owner/admin callers can force-override an active Kanban lease.');
-      }
+      if (deps.isPeer()) throw notAllowed(MAY_ONLY.ofOtherComputer);
+      if ((p.allowQuarantinedOverride || p.forceLeaseOverride) && !deps.isAdmin?.()) throw notAllowed(MAY_ONLY.chats);
       const result = deps.getBoard().moveCard({ ...p, wipCap: wipCapFor(p.wipCap) });
       if (result.ok && shouldRedactExport()) {
         return { ...result, card: redactCardExport(result.card) };
@@ -857,7 +852,7 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
       leaseTtlMs: z.number().int().min(MIN_LEASE_TTL_MS).max(MAX_LEASE_TTL_MS).optional(),
     }),
     handler: async (p) => {
-      if (deps.isPeer()) throw new Error('Peer callers cannot claim Kanban leases.');
+      if (deps.isPeer()) throw notAllowed(MAY_ONLY.ofOtherComputer);
       const result = deps.getBoard().claimCard({ ...p, wipCap: wipCapFor(p.wipCap) });
       if (result.ok && shouldRedactExport()) {
         return { ...result, card: redactCardExport(result.card) };
@@ -879,10 +874,8 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
       force: z.boolean().optional(),
     }),
     handler: async (p) => {
-      if (deps.isPeer()) throw new Error('Peer callers cannot release Kanban leases.');
-      if (p.force && !deps.isAdmin?.()) {
-        throw new Error('Only owner/admin callers can force-release a Kanban lease.');
-      }
+      if (deps.isPeer()) throw notAllowed(MAY_ONLY.ofOtherComputer);
+      if (p.force && !deps.isAdmin?.()) throw notAllowed(MAY_ONLY.chats);
       const result = deps.getBoard().releaseCard({ ...p, wipCap: wipCapFor(p.wipCap) });
       if (result.ok && shouldRedactExport()) {
         return { ...result, card: redactCardExport(result.card) };
@@ -916,7 +909,7 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
       sessionId: z.string().trim().min(1).max(256).optional(),
     }),
     handler: async (p) => {
-      if (deps.isPeer()) throw new Error('Peer callers cannot ingest forge triage items.');
+      if (deps.isPeer()) throw notAllowed(MAY_ONLY.ofOtherComputer);
       return triageInboundForgeItem(deps.getBoard(), p, {
         screenUntrustedContent: deps.screenUntrustedContent,
         judgmentPort: deps.judgmentPort?.(),

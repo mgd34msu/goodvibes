@@ -42,6 +42,30 @@ import {
   type VerifyAttemptResult,
   type WorkContractRecord,
 } from './types.ts';
+import {
+  assertNotOver,
+  BRANCH_NOT_KNOWN,
+  CANCELLED,
+  CHANGED_AFTER_CHECK,
+  CHANGED_AFTER_JUDGING,
+  CHANGED_MEANWHILE,
+  CHANGED_WHILE_CHECKED,
+  COMPLETED,
+  gitFailed,
+  MERGED_NOT_COMPLETED,
+  NO_COMMIT,
+  NO_REPOSITORY,
+  noRoundLeft,
+  noSuchDecision,
+  NOT_COMMITTED,
+  notChecked,
+  notTaken,
+  onOtherBranch,
+  PROJECT_GONE,
+  SWITCHED_OFF,
+  tooManyFiles,
+  WORKTREES_OFF,
+} from './words.ts';
 
 const ANOTHER_PICKED = 'Stopped, because another attempt was picked.';
 
@@ -117,10 +141,7 @@ export async function verifyManagedWorktreeStateImpl(
   > {
     const { attempt } = input;
     if (!attempt.worktreePath || !attempt.branchName || !isSafeGitBranchName(attempt.branchName)) {
-      return {
-        ok: false,
-        reason: `attempt "${attempt.id}" has incomplete or invalid worktree/branch metadata`,
-      };
+      return { ok: false, reason: BRANCH_NOT_KNOWN };
     }
     let safeWorktreePath: string;
     try {
@@ -133,10 +154,7 @@ export async function verifyManagedWorktreeStateImpl(
     }
     const effectiveProvisioner = input.provisioner ?? host.worktreeProvisioner;
     if (input.requireProvisioner && !effectiveProvisioner) {
-      return {
-        ok: false,
-        reason: 'worktree provisioner unavailable',
-      };
+      return { ok: false, reason: WORKTREES_OFF };
     }
     let resolvedHeadSha: string | undefined;
     let projectPath = input.projectPath;
@@ -150,10 +168,7 @@ export async function verifyManagedWorktreeStateImpl(
         };
       }
       if (!projectPath) {
-        return {
-          ok: false,
-          reason: 'cannot verify managed worktree without a registered project path',
-        };
+        return { ok: false, reason: PROJECT_GONE };
       }
       let verified: ContractWorktreeVerification;
       try {
@@ -172,66 +187,25 @@ export async function verifyManagedWorktreeStateImpl(
         return {
           ok: false,
           reason: verified.reason ?? (
-            verified.branch && verified.branch !== attempt.branchName
-              ? `branch mismatch (expected ${attempt.branchName}, got ${verified.branch})`
-              : 'worktree invalid'
+            verified.branch && verified.branch !== attempt.branchName ? onOtherBranch(attempt.branchName, verified.branch) : NO_REPOSITORY
           ),
         };
       }
       if (verified.clean === false) {
-        return {
-          ok: false,
-          reason: verified.reason ?? 'Worktree has uncommitted or untracked changes; commit all changes before verification or merge',
-        };
+        return { ok: false, reason: verified.reason ?? NOT_COMMITTED };
       }
       if (verified.headSha !== undefined) {
-        if (!isValidGitCommitSha(verified.headSha)) {
-          return {
-            ok: false,
-            reason: 'Worktree verification returned invalid HEAD commit SHA',
-          };
-        }
+        if (!isValidGitCommitSha(verified.headSha)) return { ok: false, reason: NO_COMMIT };
         resolvedHeadSha = verified.headSha.trim();
       }
     }
 
     const gitState = await inspectGitWorktreeState(safeWorktreePath, host.isOsContainmentRequired(), projectPath);
-    if (!gitState.isGitRepo) {
-      return {
-        ok: false,
-        reason: gitState.reason ?? 'Worktree is not a valid git repository (.git missing)',
-      };
-    }
-    if (!gitState.clean) {
-      return {
-        ok: false,
-        reason: gitState.reason ?? 'Worktree has uncommitted or untracked changes',
-      };
-    }
-    if (!gitState.headSha) {
-      return {
-        ok: false,
-        reason: gitState.reason ?? 'Missing committed HEAD SHA in worktree',
-      };
-    }
-    if (!gitState.branch) {
-      return {
-        ok: false,
-        reason: `Worktree HEAD is detached (expected branch ${attempt.branchName})`,
-      };
-    }
-    if (gitState.branch !== attempt.branchName) {
-      return {
-        ok: false,
-        reason: `Worktree branch mismatch (expected ${attempt.branchName}, got ${gitState.branch})`,
-      };
-    }
-    if (resolvedHeadSha && resolvedHeadSha !== gitState.headSha) {
-      return {
-        ok: false,
-        reason: `Worktree HEAD SHA mismatch (provisioner reported ${resolvedHeadSha}, git HEAD is ${gitState.headSha})`,
-      };
-    }
+    if (!gitState.isGitRepo) return { ok: false, reason: gitState.reason ?? NO_REPOSITORY };
+    if (!gitState.clean) return { ok: false, reason: gitState.reason ?? NOT_COMMITTED };
+    if (!gitState.headSha) return { ok: false, reason: gitState.reason ?? NO_COMMIT };
+    if (gitState.branch !== attempt.branchName) return { ok: false, reason: onOtherBranch(attempt.branchName, gitState.branch) };
+    if (resolvedHeadSha && resolvedHeadSha !== gitState.headSha) return { ok: false, reason: CHANGED_MEANWHILE };
     resolvedHeadSha = gitState.headSha;
 
     return {
@@ -277,7 +251,7 @@ export async function verifyWorktreeAttemptArtifactsImpl(
       return wtCheck;
     }
     if (!wtCheck.headSha) {
-      return { ok: false, reason: 'Missing committed HEAD SHA in worktree' };
+      return { ok: false, reason: NO_COMMIT };
     }
     const requireContainment = host.isOsContainmentRequired();
     const proof = await verifyGitHeadArtifacts(
@@ -295,10 +269,7 @@ export async function verifyWorktreeAttemptArtifactsImpl(
       || postState.headSha !== wtCheck.headSha
       || postState.branch !== input.attempt.branchName
     ) {
-      return {
-        ok: false,
-        reason: postState.reason ?? 'Worktree state changed during artifact verification (TOCTOU)',
-      };
+      return { ok: false, reason: postState.reason ?? CHANGED_MEANWHILE };
     }
     return {
       ok: true,
@@ -314,16 +285,9 @@ function assertAttemptMayBeJudged(host: ContractVerificationHost, attempt: Contr
     'SELECT status, fix_rounds, max_fix_rounds FROM mod_contracts WHERE id = ?',
   ).get(attempt.contractId);
   if (!current) throw new Error(`Contract not found: ${attempt.contractId}`);
-  if (current.status === 'cancelled') {
-    throw new Error(`Contract "${attempt.contractId}" is cancelled and cannot verify attempts`);
-  }
-  if (current.status === 'completed') {
-    throw new Error(`Contract "${attempt.contractId}" is already completed and cannot verify attempts`);
-  }
+  assertNotOver(current.status);
   if (attempt.verificationStatus === 'failed' && isFixRoundBudgetExhausted(current.status, current.fix_rounds, current.max_fix_rounds)) {
-    throw new Error(
-      `Contract "${attempt.contractId}" has exhausted its fix-round budget (${current.fix_rounds ?? 0}/${current.max_fix_rounds ?? 3})`,
-    );
+    throw new Error(noRoundLeft(current.fix_rounds, current.max_fix_rounds));
   }
 }
 
@@ -342,24 +306,15 @@ export async function verifyAttemptImpl(
     // Reading the files takes a while.
     const expectedContractSnapshot = opts?.expectedContractSnapshot ?? host.captureContractVerificationSnapshot(attempt.contractId) ?? undefined;
     const expectedAttemptEpoch = opts?.expectedAttemptEpoch ?? host.getAttemptEpoch(attempt.id);
-    if (contract.status === 'cancelled') {
-      throw new Error(`Contract "${attempt.contractId}" is cancelled and cannot verify attempts`);
-    }
-    if (contract.status === 'completed') {
-      throw new Error(`Contract "${attempt.contractId}" is already completed and cannot verify attempts`);
-    }
-    if (isPastFixing(contract, attempt)) {
-      throw new Error(
-        `Contract "${attempt.contractId}" has exhausted its fix-round budget (${contract.fixRounds}/${contract.maxFixRounds})`,
-      );
-    }
+    assertNotOver(contract.status);
+    if (isPastFixing(contract, attempt)) throw new Error(noRoundLeft(contract.fixRounds, contract.maxFixRounds));
 
     const explicitFailed = opts?.status === 'failed';
     const explicitPaths = opts?.touchedPaths && opts.touchedPaths.length > 0 ? opts.touchedPaths : undefined;
     const contractPaths = contract.expectedArtifacts.length > 0 ? contract.expectedArtifacts : undefined;
     const digestKeys = opts?.expectedDigests ? Object.keys(opts.expectedDigests) : [];
     if ((opts?.touchedPaths?.length ?? 0) > MAX_PROOF_PATHS || digestKeys.length > MAX_PROOF_PATHS) {
-      throw new Error(`Artifact verification input exceeds maximum allowed count (${MAX_PROOF_PATHS})`);
+      throw new Error(tooManyFiles(MAX_PROOF_PATHS));
     }
     const hasExplicitArtifactInputs = Boolean(explicitPaths || digestKeys.length > 0);
     // Explicit status: 'failed' must NEVER run unverified working-tree artifact checks or
@@ -367,7 +322,7 @@ export async function verifyAttemptImpl(
     if (explicitFailed && hasExplicitArtifactInputs) {
       const combinedCount = new Set([...(contractPaths ?? []), ...(explicitPaths ?? []), ...digestKeys]).size;
       if (combinedCount > MAX_PROOF_PATHS) {
-        throw new Error(`Combined artifact verification paths exceed maximum allowed count (${MAX_PROOF_PATHS})`);
+        throw new Error(tooManyFiles(MAX_PROOF_PATHS));
       }
     }
     const committedChanges = opts?.committedChanges === true && opts.precomputedProof !== undefined;
@@ -377,26 +332,18 @@ export async function verifyAttemptImpl(
           ? [...new Set([...(contractPaths ?? []), ...(explicitPaths ?? []), ...digestKeys])]
           : undefined);
     if (pathsToVerify && pathsToVerify.length > MAX_PROOF_PATHS) {
-      throw new Error(`Combined artifact verification paths exceed maximum allowed count (${MAX_PROOF_PATHS})`);
+      throw new Error(tooManyFiles(MAX_PROOF_PATHS));
     }
 
     const hasWorktreeMeta = attempt.worktreePath !== undefined || attempt.branchName !== undefined;
     if (hasWorktreeMeta && !explicitFailed) {
       if (!attempt.worktreePath || !attempt.branchName || !isSafeGitBranchName(attempt.branchName)) {
-        throw new Error(
-          `Forbidden: attempt "${attempt.id}" has incomplete or invalid worktree/branch metadata and cannot be certified as "passed"`,
-        );
+        throw new Error(notChecked(BRANCH_NOT_KNOWN));
       }
       if ((!pathsToVerify || pathsToVerify.length === 0) && !committedChanges) {
-        throw new Error(
-          `Forbidden: cannot certify worktree-backed attempt "${attempt.id}" as "passed" without verified artifact paths (expectedArtifacts, touchedPaths, or expectedDigests)`,
-        );
+        throw new Error('Say which files are checked: an attempt with a worktree only passes by its files.');
       }
-      if (!isValidGitCommitSha(opts?.verifiedHeadSha) || !opts?.precomputedProof) {
-        throw new Error(
-          `Forbidden: worktree-backed attempt "${attempt.id}" must be verified against committed HEAD blobs via contracts.verifyAttempt / verifyWorktreeAttemptArtifacts`,
-        );
-      }
+      if (!isValidGitCommitSha(opts?.verifiedHeadSha) || !opts?.precomputedProof) throw new Error(notChecked(NO_COMMIT));
     }
 
     const decisionIds = [...new Set((opts?.decisionIds ?? []).filter(Boolean))];
@@ -428,7 +375,7 @@ export async function verifyAttemptImpl(
           verified: false,
           artifacts: proof.artifacts,
           failureCode: 'unknown-decision-id',
-          reason: `Referenced judgment decisionId not found in local decision log: ${unknownDecisionId}`,
+          reason: noSuchDecision(unknownDecisionId),
         };
       }
       if (explicitFailed && proof.verified) {
@@ -448,9 +395,7 @@ export async function verifyAttemptImpl(
       host.db.transaction(() => {
         host.assertContractVerificationSnapshotUnchanged(attempt.contractId, expectedContractSnapshot);
         if (host.getAttemptEpoch(attempt.id) !== expectedAttemptEpoch) {
-          throw new StaleVerificationError(
-            `Attempt "${attempt.id}" state changed concurrently while verification was in flight; re-run verification`,
-          );
+          throw new StaleVerificationError(CHANGED_WHILE_CHECKED);
         }
         assertAttemptMayBeJudged(host, attempt);
         host.db.query(`
@@ -509,14 +454,12 @@ export async function verifyAttemptImpl(
       ? 'failed'
       : (opts?.status ?? 'passed');
     const effectiveSummary = unknownDecisionId !== undefined
-      ? `Referenced judgment decisionId not found in local decision log: ${unknownDecisionId}`
+      ? noSuchDecision(unknownDecisionId)
       : evidenceSummary;
     host.db.transaction(() => {
       host.assertContractVerificationSnapshotUnchanged(attempt.contractId, expectedContractSnapshot);
       if (host.getAttemptEpoch(attempt.id) !== expectedAttemptEpoch) {
-        throw new StaleVerificationError(
-          `Attempt "${attempt.id}" state changed concurrently while verification was in flight; re-run verification`,
-        );
+        throw new StaleVerificationError(CHANGED_WHILE_CHECKED);
       }
       assertAttemptMayBeJudged(host, attempt);
       host.db.query(`
@@ -636,17 +579,17 @@ export async function onPostTurnImpl(
 
       if (hasWorktreeMeta) {
         if (!attempt.worktreePath || !attempt.branchName || !isSafeGitBranchName(attempt.branchName)) {
-          return fail('Worktree verification failed: invalid worktree or branch metadata');
+          return fail(BRANCH_NOT_KNOWN);
         }
-        if (!projectPath) return fail('Worktree verification failed: unresolved project path');
-        if (!host.worktreeProvisioner) return fail('Worktree verification failed: worktree provisioner unavailable');
+        if (!projectPath) return fail(PROJECT_GONE);
+        if (!host.worktreeProvisioner) return fail(WORKTREES_OFF);
         // Auto-stage and commit clean non-ignored edits left in the attempt's isolated worktree
         // so valid agent work is not rejected merely because the agent did not run `git commit`.
         let canonWtPathForCommit: string;
         try {
           canonWtPathForCommit = canonicalizeExistingDir(attempt.worktreePath, 'Contract attempt worktree');
         } catch (err) {
-          return fail(`Worktree verification failed: ${err instanceof Error ? err.message : String(err)}`);
+          return fail(err instanceof Error ? err.message : String(err));
         }
         const autoCommitRes = await autoCommitContractWorktree(
           canonWtPathForCommit,
@@ -656,7 +599,7 @@ export async function onPostTurnImpl(
           projectPath,
         );
         if (!isStillCurrent()) return null;
-        if (!autoCommitRes.ok) return fail(`Worktree auto-commit failed: ${autoCommitRes.reason}`);
+        if (!autoCommitRes.ok) return fail(autoCommitRes.reason);
         const wtCheck = await verifyManagedWorktreeStateImpl(host, {
           projectId: contract.projectId,
           attempt,
@@ -666,7 +609,7 @@ export async function onPostTurnImpl(
         });
         if (!isStillCurrent()) return null;
         if (isContractOver()) return null;
-        if (!wtCheck.ok) return fail(`Worktree verification failed: ${wtCheck.reason}`);
+        if (!wtCheck.ok) return fail(wtCheck.reason);
         verifiedHeadSha = wtCheck.headSha;
         safeWorktreePath = wtCheck.safeWorktreePath;
         let diff: ContractWorktreeDiff;
@@ -678,19 +621,15 @@ export async function onPostTurnImpl(
           });
         } catch (err) {
           if (!isStillCurrent() || isContractOver()) return null;
-          return fail(`Worktree diff failed: ${err instanceof Error ? err.message : String(err)}`);
+          return fail(gitFailed('compare its worktree', err instanceof Error ? err.message : String(err)));
         }
         if (!isStillCurrent() || isContractOver()) return null;
         if (diff.clean === false) {
-          return fail('Worktree verification failed: worktree has uncommitted or untracked changes', diff);
+          return fail(NOT_COMMITTED, diff);
         }
         if (diff.headSha !== undefined) {
-          if (!isValidGitCommitSha(diff.headSha)) {
-            return fail('Worktree verification failed: invalid HEAD commit SHA from diffWorktree', diff);
-          }
-          if (verifiedHeadSha && verifiedHeadSha !== diff.headSha.trim()) {
-            return fail('Worktree verification failed: worktree HEAD changed during diff', diff);
-          }
+          if (!isValidGitCommitSha(diff.headSha)) return fail(NO_COMMIT, diff);
+          if (verifiedHeadSha && verifiedHeadSha !== diff.headSha.trim()) return fail(CHANGED_MEANWHILE, diff);
           verifiedHeadSha = diff.headSha.trim();
         }
         if (!isStillCurrent()) return null;
@@ -733,12 +672,10 @@ export async function onPostTurnImpl(
         const workspaceRoot = attempt.worktreePath
           ? attemptWorkFolder(attempt.worktreePath, attempt.projectFolder)
           : projectPath;
-        if (!workspaceRoot) return fail('Artifact verification failed: unresolved workspace root');
+        if (!workspaceRoot) return fail(PROJECT_GONE);
         let precomputedProof: WorkspaceArtifactProof | undefined;
         if (hasWorktreeMeta) {
-          if (!safeWorktreePath || !verifiedHeadSha) {
-            return fail('Worktree verification failed: missing committed HEAD SHA');
-          }
+          if (!safeWorktreePath || !verifiedHeadSha) return fail(NO_COMMIT);
           const requireContainment = host.isOsContainmentRequired();
           precomputedProof = artifactsToVerify.length === 0
             ? { verified: true, artifacts: [] }
@@ -760,7 +697,7 @@ export async function onPostTurnImpl(
             || postHashState.headSha !== verifiedHeadSha
             || postHashState.branch !== attempt.branchName
           ) {
-            return fail(`Worktree verification failed: ${postHashState.reason ?? 'Worktree state changed during verification (TOCTOU)'}`);
+            return fail(postHashState.reason ?? CHANGED_MEANWHILE);
           }
         }
         try {
@@ -857,86 +794,41 @@ export async function pickWinnerWithMergeImpl(
       readonly expectedHeadSha?: string | undefined;
     },
   ): Promise<PickWinnerResult> {
-    if (host.inFlightWinnerPicks.has(contractId)) {
-      return {
-        ok: false,
-        merged: false,
-        error: `Winner selection is already in progress for contract "${contractId}"`,
-      };
-    }
+    const refused = (error: string): PickWinnerResult => ({ ok: false, merged: false, error });
+    if (host.inFlightWinnerPicks.has(contractId)) return refused('An attempt of this contract is being taken already.');
     host.inFlightWinnerPicks.add(contractId);
     const gen = host.getGeneration();
     try {
       const contract = host.getContract(contractId);
-      if (!contract) return { ok: false, merged: false, error: `Contract not found: ${contractId}` };
-      if (contract.status === 'cancelled') {
-        return { ok: false, merged: false, error: `Contract "${contractId}" is cancelled` };
-      }
-      if (contract.status === 'completed') {
-        return { ok: false, merged: false, error: `Contract "${contractId}" is already completed` };
-      }
+      if (!contract) return refused(`Contract not found: ${contractId}`);
+      if (contract.status === 'cancelled') return refused(CANCELLED);
+      if (contract.status === 'completed') return refused(COMPLETED);
       const target = host.getAttempt(attemptId);
-      if (target?.contractId !== contractId) return { ok: false, merged: false, error: `Attempt "${attemptId}" not found on contract "${contractId}"` };
+      if (target?.contractId !== contractId) return refused('This attempt is not there any more.');
       if (
         target.verificationStatus !== 'passed'
         && isFixRoundBudgetExhausted(contract.status, contract.fixRounds, contract.maxFixRounds)
-      ) {
-        return {
-          ok: false,
-          merged: false,
-          error: `Contract "${contractId}" has exhausted its fix-round budget (${contract.fixRounds}/${contract.maxFixRounds}). Change the contract to give it new rounds.`,
-        };
-      }
-      if (target.verificationStatus === 'failed') {
-        return { ok: false, merged: false, error: `Attempt "${attemptId}" failed verification and cannot be picked as winner` };
-      }
+      ) return refused(noRoundLeft(contract.fixRounds, contract.maxFixRounds));
+      if (target.verificationStatus === 'failed') return refused('This attempt failed its check, so it can\'t be taken.');
       const hasWorktreeMeta = Boolean(target.worktreePath) || Boolean(target.branchName);
-      if (hasWorktreeMeta && (!target.worktreePath || !target.branchName)) {
-        return {
-          ok: false,
-          merged: false,
-          error: `Attempt "${attemptId}" has incomplete worktree/branch metadata`,
-        };
-      }
+      if (hasWorktreeMeta && (!target.worktreePath || !target.branchName)) return refused(notTaken(BRANCH_NOT_KNOWN));
       const requiresVerification = contract.expectedArtifacts.length > 0 || hasWorktreeMeta;
       if (requiresVerification && target.verificationStatus !== 'passed') {
-        return {
-          ok: false,
-          merged: false,
-          error: `Attempt "${attemptId}" has not passed verification (status: ${target.verificationStatus}) and cannot be picked as winner`,
-        };
+        return refused('This attempt hasn\'t passed its check yet, so it can\'t be taken.');
       }
 
       // Always validate any caller-supplied projectPath against the contract's authoritative registered project root
       const resolvedProjectPath = host.resolveAuthoritativeProjectPath(contract.projectId, opts?.projectPath);
 
-      if (hasWorktreeMeta && !host.worktreeProvisioner) {
-        return {
-          ok: false,
-          merged: false,
-          error: `Worktree provisioner is required to merge worktree-backed attempt "${attemptId}"`,
-        };
-      }
+      if (hasWorktreeMeta && !host.worktreeProvisioner) return refused(notTaken(WORKTREES_OFF));
 
       if (target.worktreePath && target.branchName && host.worktreeProvisioner) {
         if (opts?.expectedHeadSha !== undefined && target.verifiedHeadSha !== opts.expectedHeadSha.trim()) {
-          return {
-            ok: false,
-            merged: false,
-            error: `Attempt "${attemptId}" verifiedHeadSha changed after judgment (judged ${opts.expectedHeadSha.trim()}, current ${target.verifiedHeadSha ?? 'none'}); re-judge before merging`,
-          };
+          return refused(CHANGED_AFTER_JUDGING);
         }
         const projectPath = resolvedProjectPath;
-        if (!projectPath) {
-          return {
-            ok: false,
-            merged: false,
-            error: `Project path is required to merge worktree-backed attempt "${attemptId}"`,
-          };
-        }
-        if (!isSafeGitBranchName(target.branchName)) {
-          throw new Error(`Forbidden: invalid git branchName on attempt "${attemptId}"`);
-        }
+        if (!projectPath) return refused(PROJECT_GONE);
+        if (!isSafeGitBranchName(target.branchName)) throw new Error(notTaken(BRANCH_NOT_KNOWN));
         const wtCheck = await verifyManagedWorktreeStateImpl(host, {
           projectId: contract.projectId,
           attempt: target,
@@ -944,56 +836,17 @@ export async function pickWinnerWithMergeImpl(
           provisioner: host.worktreeProvisioner,
           requireProvisioner: true,
         });
-        if (!wtCheck.ok) {
-          throw new Error(`Forbidden: winning attempt worktree/branch failed verification (${wtCheck.reason})`);
-        }
+        if (!wtCheck.ok) throw new Error(notTaken(wtCheck.reason));
         const safeTargetWorktree = wtCheck.safeWorktreePath;
-        if (!wtCheck.headSha) {
-          return {
-            ok: false,
-            merged: false,
-            error: `Worktree verification did not resolve a committed HEAD SHA for attempt "${attemptId}"`,
-          };
-        }
-        if (!target.verifiedHeadSha) {
-          return {
-            ok: false,
-            merged: false,
-            error: `Attempt "${attemptId}" is missing verifiedHeadSha attestation for committed branch tip; re-verify before merging`,
-          };
-        }
-        if (target.verifiedHeadSha !== wtCheck.headSha) {
-          return {
-            ok: false,
-            merged: false,
-            error: `Worktree branch HEAD changed after verification (verified ${target.verifiedHeadSha}, current ${wtCheck.headSha}); re-verify before merging`,
-          };
-        }
-        if (opts?.expectedHeadSha !== undefined && opts.expectedHeadSha.trim() !== wtCheck.headSha) {
-          return {
-            ok: false,
-            merged: false,
-            error: `Worktree branch HEAD changed after judgment (judged ${opts.expectedHeadSha.trim()}, current ${wtCheck.headSha}); re-judge before merging`,
-          };
-        }
+        if (!wtCheck.headSha) return refused(notTaken(NO_COMMIT));
+        if (!target.verifiedHeadSha || target.verifiedHeadSha !== wtCheck.headSha) return refused(CHANGED_AFTER_CHECK);
+        if (opts?.expectedHeadSha !== undefined && opts.expectedHeadSha.trim() !== wtCheck.headSha) return refused(CHANGED_AFTER_JUDGING);
         // Re-check contract and attempt state immediately before mutating the main repo via mergeWorktree
-        if (host.getGeneration() !== gen) {
-          return {
-            ok: false,
-            merged: false,
-            error: `Contract "${contractId}" winner merge aborted: engine disposed`,
-          };
-        }
+        if (host.getGeneration() !== gen) return refused(SWITCHED_OFF);
         const contractNow = host.getContract(contractId);
-        if (!contractNow) {
-          return { ok: false, merged: false, error: `Contract not found: ${contractId}` };
-        }
-        if (contractNow.status === 'cancelled') {
-          return { ok: false, merged: false, error: `Contract "${contractId}" is cancelled` };
-        }
-        if (contractNow.status === 'completed') {
-          return { ok: false, merged: false, error: `Contract "${contractId}" is already completed` };
-        }
+        if (!contractNow) return refused(`Contract not found: ${contractId}`);
+        if (contractNow.status === 'cancelled') return refused(CANCELLED);
+        if (contractNow.status === 'completed') return refused(COMPLETED);
         const freshTarget = host.getAttempt(attemptId);
         if (
           !freshTarget
@@ -1002,13 +855,7 @@ export async function pickWinnerWithMergeImpl(
           || freshTarget.branchName !== target.branchName
           || freshTarget.verifiedHeadSha !== target.verifiedHeadSha
           || (opts?.expectedHeadSha !== undefined && freshTarget.verifiedHeadSha !== opts.expectedHeadSha.trim())
-        ) {
-          return {
-            ok: false,
-            merged: false,
-            error: `Attempt "${attemptId}" is no longer eligible to merge`,
-          };
-        }
+        ) return refused('This attempt changed just now. Look at it again, then take it.');
         const merge = await host.worktreeProvisioner.mergeWorktree({
           projectPath,
           worktreePath: safeTargetWorktree,
@@ -1023,23 +870,13 @@ export async function pickWinnerWithMergeImpl(
             merged: false,
             conflicted: Boolean(merge.conflicted),
             ...(merge.conflictFiles ? { conflictFiles: merge.conflictFiles } : {}),
-            error: merge.error ?? (merge.conflicted ? 'Worktree merge failed due to conflicts' : 'Worktree merge failed'),
+            error: merge.error ?? (merge.conflicted
+              ? 'The work of this attempt and the project changed the same lines.'
+              : 'Git could not bring the work of this attempt into the project.'),
           };
         }
-        if (host.getGeneration() !== gen) {
-          return {
-            ok: false,
-            merged: true,
-            error: `Contract "${contractId}" could not commit winner after merge: engine disposed`,
-          };
-        }
-        const committed = pickWinnerImpl(host, contractId, attemptId, opts?.decisionId);
-        if (!committed) {
-          return {
-            ok: false,
-            merged: true,
-            error: `Contract "${contractId}" could not commit winner after merge`,
-          };
+        if (host.getGeneration() !== gen || !pickWinnerImpl(host, contractId, attemptId, opts?.decisionId)) {
+          return { ok: false, merged: true, error: MERGED_NOT_COMPLETED };
         }
         // Their folders go away below, so nothing may be at work in them any more.
         await host.stopAttempts(contractId, ANOTHER_PICKED, attemptId);
@@ -1112,7 +949,7 @@ export async function verifyExecutionProofImpl(
   }> {
     const digestKeyCount = input.expectedDigests ? Object.keys(input.expectedDigests).length : 0;
     if (input.touchedPaths.length > MAX_PROOF_PATHS || digestKeyCount > MAX_PROOF_PATHS) {
-      throw new Error(`Execution proof input exceeds maximum allowed count (${MAX_PROOF_PATHS})`);
+      throw new Error(tooManyFiles(MAX_PROOF_PATHS));
     }
     const initial = host.db.query<{
       project_id: string;
@@ -1124,12 +961,7 @@ export async function verifyExecutionProofImpl(
       'SELECT project_id, status, fix_rounds, max_fix_rounds, expected_artifacts_json FROM mod_contracts WHERE id = ?',
     ).get(input.contractId);
     if (!initial) throw new Error(`Contract not found: ${input.contractId}`);
-    if (initial.status === 'cancelled') {
-      throw new Error(`Contract "${input.contractId}" is cancelled and cannot verify execution proof`);
-    }
-    if (initial.status === 'completed') {
-      throw new Error(`Contract "${input.contractId}" is already completed and cannot verify execution proof`);
-    }
+    assertNotOver(initial.status);
     const attempt = input.attemptId !== undefined ? host.getAttempt(input.attemptId) : null;
     // Reading the files takes a while.
     const expectedContractSnapshot = input.expectedContractSnapshot ?? host.captureContractVerificationSnapshot(input.contractId) ?? undefined;
@@ -1137,28 +969,20 @@ export async function verifyExecutionProofImpl(
     const isOutOfRounds = (contract: { readonly status: string; readonly fix_rounds: number | null; readonly max_fix_rounds: number | null }): boolean =>
       (!attempt || attempt.verificationStatus === 'failed')
       && isFixRoundBudgetExhausted(contract.status, contract.fix_rounds, contract.max_fix_rounds);
-    if (isOutOfRounds(initial)) {
-      throw new Error(`Contract "${input.contractId}" has exhausted its fix-round budget (${initial.fix_rounds ?? 0}/${initial.max_fix_rounds ?? 3})`);
-    }
+    if (isOutOfRounds(initial)) throw new Error(noRoundLeft(initial.fix_rounds, initial.max_fix_rounds));
 
     if (input.attemptId !== undefined && !attempt) {
       throw new Error(`Attempt not found: ${input.attemptId}`);
     }
     if (attempt && attempt.contractId !== input.contractId) {
-      throw new Error(`Forbidden: attempt "${input.attemptId ?? attempt.id}" does not belong to contract "${input.contractId}"`);
+      throw new Error('That attempt belongs to another contract.');
     }
     const attemptHasWorktree = Boolean(attempt && (attempt.worktreePath !== undefined || attempt.branchName !== undefined));
     if (attempt && attemptHasWorktree) {
       if (!attempt.worktreePath || !attempt.branchName || !isSafeGitBranchName(attempt.branchName)) {
-        throw new Error(
-          `Forbidden: attempt "${attempt.id}" has incomplete or invalid worktree/branch metadata and cannot be certified as "passed"`,
-        );
+        throw new Error(notChecked(BRANCH_NOT_KNOWN));
       }
-      if (!isValidGitCommitSha(input.verifiedHeadSha) || !input.precomputedProof) {
-        throw new Error(
-          `Forbidden: worktree-backed attempt "${attempt.id}" must be verified against committed HEAD blobs via contracts.verifyExecutionProof / verifyWorktreeAttemptArtifacts`,
-        );
-      }
+      if (!isValidGitCommitSha(input.verifiedHeadSha) || !input.precomputedProof) throw new Error(notChecked(NO_COMMIT));
     }
     const authoritativeWorkspaceRoot = host.resolveAuthoritativeWorkspaceRoot(
       initial.project_id,
@@ -1173,7 +997,7 @@ export async function verifyExecutionProofImpl(
     const digestKeys = input.expectedDigests ? Object.keys(input.expectedDigests) : [];
     const pathsToVerify = [...new Set([...expectedArtifacts, ...input.touchedPaths, ...digestKeys])];
     if (pathsToVerify.length > MAX_PROOF_PATHS) {
-      throw new Error(`Combined execution proof paths exceed maximum allowed count (${MAX_PROOF_PATHS})`);
+      throw new Error(tooManyFiles(MAX_PROOF_PATHS));
     }
     let proof = input.precomputedProof ?? await verifyWorkspaceArtifacts(authoritativeWorkspaceRoot, pathsToVerify, input.expectedDigests);
     const decisionIds = [...new Set((input.decisionIds ?? []).filter(Boolean))];
@@ -1184,7 +1008,7 @@ export async function verifyExecutionProofImpl(
             verified: false,
             artifacts: proof.artifacts,
             failureCode: 'unknown-decision-id',
-            reason: `Referenced judgment decisionId not found in local decision log: ${did}`,
+            reason: noSuchDecision(did),
           };
           break;
         }
@@ -1199,23 +1023,14 @@ export async function verifyExecutionProofImpl(
     const committed = host.db.transaction(() => {
       host.assertContractVerificationSnapshotUnchanged(input.contractId, expectedContractSnapshot);
       if (input.attemptId !== undefined && host.getAttemptEpoch(input.attemptId) !== expectedAttemptEpoch) {
-        throw new StaleVerificationError(
-          `Attempt "${input.attemptId}" state changed concurrently while verification was in flight; re-run verification`,
-        );
+        throw new StaleVerificationError(CHANGED_WHILE_CHECKED);
       }
       const current = host.db.query<{ status: string; fix_rounds: number | null; max_fix_rounds: number | null }, [string]>(
         'SELECT status, fix_rounds, max_fix_rounds FROM mod_contracts WHERE id = ?',
       ).get(input.contractId);
       if (!current) throw new Error(`Contract not found: ${input.contractId}`);
-      if (current.status === 'cancelled') {
-        throw new Error(`Contract "${input.contractId}" is cancelled and cannot verify execution proof`);
-      }
-      if (current.status === 'completed') {
-        throw new Error(`Contract "${input.contractId}" is already completed and cannot verify execution proof`);
-      }
-      if (isOutOfRounds(current)) {
-        throw new Error(`Contract "${input.contractId}" has exhausted its fix-round budget (${current.fix_rounds ?? 0}/${current.max_fix_rounds ?? 3})`);
-      }
+      assertNotOver(current.status);
+      if (isOutOfRounds(current)) throw new Error(noRoundLeft(current.fix_rounds, current.max_fix_rounds));
 
       host.db.query(`
         INSERT INTO mod_contract_proofs (

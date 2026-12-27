@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { firstChars, lastChars } from '@goodvibes/contracts';
 import type { Candidate, JsonValue } from '@goodvibes/judgment';
 import { assertSafeWorkspaceDir, assertWithinWorkspace, openInPlace } from '@goodvibes/sandbox';
+import { fileChanged, hashWithoutFile, NO_FILES, noHash, noPlainFile, otherContent, outsideOfFolder, tooManyFiles, twoHashes } from './words.ts';
 
 export type ContractStakes = 'high' | 'critical';
 
@@ -219,7 +220,7 @@ export async function verifyWorkspaceArtifacts(
       verified: false,
       artifacts: [],
       failureCode: 'empty-touched-paths',
-      reason: 'At least one touched artifact path is required for execution proof',
+      reason: NO_FILES,
     };
   }
   if (relPaths.length > MAX_PROOF_PATHS) {
@@ -227,7 +228,7 @@ export async function verifyWorkspaceArtifacts(
       verified: false,
       artifacts: [],
       failureCode: 'too-many-paths',
-      reason: `Touched artifact paths exceed maximum allowed count (${MAX_PROOF_PATHS})`,
+      reason: tooManyFiles(MAX_PROOF_PATHS),
     };
   }
   if (expectedDigests !== undefined && Object.keys(expectedDigests).length > MAX_PROOF_PATHS) {
@@ -235,7 +236,7 @@ export async function verifyWorkspaceArtifacts(
       verified: false,
       artifacts: [],
       failureCode: 'too-many-paths',
-      reason: `expectedDigests exceeds maximum allowed count (${MAX_PROOF_PATHS})`,
+      reason: tooManyFiles(MAX_PROOF_PATHS),
     };
   }
   const lexicalWsRoot = resolve(workspaceRoot);
@@ -289,7 +290,7 @@ export async function verifyWorkspaceArtifacts(
           verified: false,
           artifacts: [],
           failureCode: 'non-regular-file',
-          reason: `Expected digest path must not traverse symlinks: ${rawKey}`,
+          reason: noPlainFile(rawKey),
         };
       }
       const canonicalRelKey = toCanonicalWorkspaceRelPath(root, expectedAbsPath);
@@ -298,7 +299,7 @@ export async function verifyWorkspaceArtifacts(
           verified: false,
           artifacts: [],
           failureCode: 'path-escape',
-          reason: `Invalid expectedDigests path: ${rawKey}`,
+          reason: outsideOfFolder(rawKey),
         };
       }
       if (typeof expectedValue !== 'string' || expectedValue.trim().length === 0) {
@@ -306,7 +307,7 @@ export async function verifyWorkspaceArtifacts(
           verified: false,
           artifacts: [],
           failureCode: 'digest-mismatch',
-          reason: `Invalid expected digest for ${rawKey}: digest must be a non-empty string`,
+          reason: noHash(rawKey),
         };
       }
       const existing = canonicalExpectedDigests.get(canonicalRelKey);
@@ -315,7 +316,7 @@ export async function verifyWorkspaceArtifacts(
           verified: false,
           artifacts: [],
           failureCode: 'digest-mismatch',
-          reason: `Conflicting expected digests for ${canonicalRelKey}`,
+          reason: twoHashes(canonicalRelKey),
         };
       }
       canonicalExpectedDigests.set(canonicalRelKey, { rawKey, digest: expectedValue });
@@ -355,7 +356,7 @@ export async function verifyWorkspaceArtifacts(
         verified: false,
         artifacts,
         failureCode: 'non-regular-file',
-        reason: `Artifact must be a regular non-symlink file: ${rawPath}`,
+        reason: noPlainFile(rawPath),
       };
     }
     const preCanonicalRelPath = toCanonicalWorkspaceRelPath(root, absPath);
@@ -372,7 +373,7 @@ export async function verifyWorkspaceArtifacts(
           verified: false,
           artifacts,
           failureCode: 'toctou-inode-mismatch',
-          reason: `File identity changed during open: ${rawPath}`,
+          reason: fileChanged(rawPath),
         };
       }
       let postOpenAbsPath: string;
@@ -391,7 +392,7 @@ export async function verifyWorkspaceArtifacts(
           verified: false,
           artifacts,
           failureCode: 'toctou-inode-mismatch',
-          reason: `Artifact path resolution changed during open: ${rawPath}`,
+          reason: fileChanged(rawPath),
         };
       }
       const hasher = createHash('sha256');
@@ -419,7 +420,7 @@ export async function verifyWorkspaceArtifacts(
           verified: false,
           artifacts,
           failureCode: 'toctou-modified-during-proof',
-          reason: `Artifact path resolution changed during proof verification: ${rawPath}`,
+          reason: fileChanged(rawPath),
         };
       }
       const afterFdStat = fstatSync(fd, { bigint: true });
@@ -443,7 +444,7 @@ export async function verifyWorkspaceArtifacts(
           verified: false,
           artifacts,
           failureCode: 'toctou-modified-during-proof',
-          reason: `Artifact changed during proof verification: ${rawPath}`,
+          reason: fileChanged(rawPath),
         };
       }
       const sha256 = hasher.digest('hex');
@@ -455,7 +456,7 @@ export async function verifyWorkspaceArtifacts(
             verified: false,
             artifacts,
             failureCode: 'digest-mismatch',
-            reason: `Digest mismatch for ${canonicalRelPath}: expected ${expectedEntry.digest}, got ${sha256}`,
+            reason: otherContent(canonicalRelPath, expectedEntry.digest, sha256),
           };
         }
       }
@@ -481,7 +482,7 @@ export async function verifyWorkspaceArtifacts(
         verified: false,
         artifacts,
         failureCode: 'missing-expected-digest-artifact',
-        reason: `Expected digest artifact was not referenced in touched paths: ${entry.rawKey}`,
+        reason: hashWithoutFile(entry.rawKey),
       };
     }
   }

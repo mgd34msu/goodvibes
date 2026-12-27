@@ -4,6 +4,8 @@ import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import {
   isSwitchOn,
+  MAY_ONLY,
+  notAllowed,
   PermissionModeSchema,
   SCHEDULES_AND_WATCHERS,
   SPEECH_LANGUAGE_SETTING,
@@ -1703,7 +1705,7 @@ export function createDefaultOptInCatalog(deps: {
             handler: async (p) => {
               const caller = deps.getCallerPrincipal?.();
               if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
-                throw new Error('Forbidden: short-lived or continuation credentials cannot modify peer outbound credentials');
+                throw notAllowed(MAY_ONLY.shortTime);
               }
               if (!deps.secretPort) {
                 throw new Error('Encrypted secrets store is unavailable');

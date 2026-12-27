@@ -4,8 +4,8 @@ import {
   DriverIdSchema,
   firstChars,
   GuestAccessRoleSchema,
+  notAllowed,
   PermissionModeSchema,
-  RefusedError,
   type DriverId,
   type ModuleContext,
   type PermissionMode,
@@ -34,6 +34,8 @@ import {
   securityHeaders,
   SHARE_COOKIE,
   toPrincipalKey,
+  whyNot,
+  whyNotThat,
   type AuthPrincipal,
   type BrowserSessionEntry,
 } from './auth-principals.ts';
@@ -56,6 +58,7 @@ const WHY_NOT_OPENED: Readonly<Record<ShareLinkRejectReason, string>> = {
   passcode_required: 'This chat was shared with a passcode.',
   invalid_passcode: 'That passcode is wrong. Try again.',
 };
+const OTHER_PROJECT = 'That chat is in another project than the room.';
 const MAX_ROOM_MESSAGES_RETURNED = 500;
 const MENTION_REGEX = /@([a-zA-Z0-9._-]{1,64})/g;
 
@@ -384,6 +387,23 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     return true;
   };
 
+  const roomFor = (caller: AuthPrincipal | undefined, roomId: string): NonNullable<ReturnType<typeof loadRoomRecord>> => {
+    const loaded = loadRoomRecord(roomId);
+    if (!loaded) throw new Error(`Room not found: ${roomId}`);
+    if (!canPrincipalAccessRoom(caller, loaded.room)) throw notAllowed(whyNotThat(caller));
+    return loaded;
+  };
+
+  const assertMayChangeRooms = (caller: AuthPrincipal | undefined): void => {
+    if (caller?.kind === 'guest' || (caller?.kind === 'user' && caller.role !== 'admin' && caller.role !== 'editor')) {
+      throw notAllowed(whyNot(caller));
+    }
+  };
+
+  const assertMayShare = (caller: AuthPrincipal | undefined): void => {
+    if (caller && !isAdminPrincipal(caller) && !isWorkspaceScopedAdminPrincipal(caller)) throw notAllowed(whyNot(caller));
+  };
+
   const sanitizeRoomOutput = <T>(value: T, caller: AuthPrincipal | undefined): Promise<T> =>
     cleanRpcOutputForPrincipal(
       value,
@@ -615,23 +635,13 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       }),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
-        if (caller && !isAdminPrincipal(caller) && !isWorkspaceScopedAdminPrincipal(caller)) {
-          throw new Error('Forbidden: only owner or admin principals may create share links');
-        }
+        assertMayShare(caller);
         const sess = daemon.sink.getSession(p.sessionId);
         if (!sess) {
           throw new Error(`Session not found: ${p.sessionId}`);
         }
-        assertPrincipalCanAccessSession(caller, sess, 'create share link for session');
-        if (p.roomId) {
-          const loadedRoom = loadRoomRecord(p.roomId);
-          if (!loadedRoom) {
-            throw new Error(`Room not found: ${p.roomId}`);
-          }
-          if (!canPrincipalAccessRoom(caller, loadedRoom.room)) {
-            throw new Error(`Forbidden: principal cannot create share link for room "${p.roomId}"`);
-          }
-        }
+        assertPrincipalCanAccessSession(caller, sess);
+        if (p.roomId) roomFor(caller, p.roomId);
         const createdBy = caller ? toPrincipalKey(caller) : 'owner';
         const created = (await getShareStore()).createShareLink({
           sessionId: p.sessionId,
@@ -660,9 +670,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       }).optional(),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
-        if (caller && !isAdminPrincipal(caller) && !isWorkspaceScopedAdminPrincipal(caller)) {
-          throw new RefusedError('FORBIDDEN', 'Forbidden: only owner or admin principals may list share links');
-        }
+        assertMayShare(caller);
         const all = (await getShareStore()).listShareLinks(p);
         const links = caller?.kind === 'user' && caller.workspaceIds !== undefined
           ? all.filter((l) => {
@@ -684,9 +692,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       }),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
-        if (caller && !isAdminPrincipal(caller) && !isWorkspaceScopedAdminPrincipal(caller)) {
-          throw new Error('Forbidden: only owner or admin principals may revoke share links');
-        }
+        assertMayShare(caller);
         if (!hasShareLinksTable()) {
           return { ok: true, id: p.id, revoked: false };
         }
@@ -700,9 +706,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         }
         if (caller?.kind === 'user' && caller.workspaceIds !== undefined) {
           const s = daemon.sink.getSession(existingRow.session_id);
-          if (!s || !isPrincipalAllowedSession(caller, s)) {
-            throw new Error(`Forbidden: principal cannot revoke share link "${p.id}"`);
-          }
+          if (!s || !isPrincipalAllowedSession(caller, s)) throw notAllowed(whyNotThat(caller));
         }
         const revoked = (await getShareStore()).revokeShareLink(p.id);
         revokedShareIds.add(p.id);
@@ -727,15 +731,8 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       }),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
-        if (caller?.kind === 'guest') {
-          throw new Error('Forbidden: guest principals cannot create rooms');
-        }
-        if (caller?.kind === 'user' && caller.role !== 'admin' && caller.role !== 'editor') {
-          throw new Error(`Forbidden: user role "${caller.role}" cannot create rooms`);
-        }
-        if (p.projectId && !isPrincipalAllowedProject(caller, p.projectId)) {
-          throw new Error(`Forbidden: principal cannot create room in workspace "${p.projectId}"`);
-        }
+        assertMayChangeRooms(caller);
+        if (p.projectId && !isPrincipalAllowedProject(caller, p.projectId)) throw notAllowed(whyNotThat(caller));
         let attachedSessProjectId: string | undefined;
         if (p.sessionId) {
           const sess = daemon.sink.getSession(p.sessionId);
@@ -745,10 +742,8 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           if (sess.status === 'closed') {
             throw new Error(`Session "${p.sessionId}" is closed and cannot be attached to a room`);
           }
-          assertPrincipalCanAccessSession(caller, sess, 'attach session to room');
-          if (p.projectId && sess.projectId !== p.projectId) {
-            throw new Error(`Session "${p.sessionId}" belongs to workspace "${sess.projectId}", not "${p.projectId}"`);
-          }
+          assertPrincipalCanAccessSession(caller, sess);
+          if (p.projectId && sess.projectId !== p.projectId) throw new Error(OTHER_PROJECT);
           attachedSessProjectId = sess.projectId;
         }
         const effectiveProjectId = p.projectId ?? attachedSessProjectId;
@@ -840,11 +835,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       }),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
-        const loaded = loadRoomRecord(p.roomId);
-        if (!loaded) throw new Error(`Room not found: ${p.roomId}`);
-        if (!canPrincipalAccessRoom(caller, loaded.room)) {
-          throw new RefusedError('FORBIDDEN', `Forbidden: principal cannot access room "${p.roomId}"`);
-        }
+        const loaded = roomFor(caller, p.roomId);
         const limit = p.limit ?? 200;
         const newestFirst = daemon.sink.db
           .query<RoomMessageRow, [string, string | null, number]>(`
@@ -884,14 +875,8 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       }),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
-        const loaded = loadRoomRecord(p.roomId);
-        if (!loaded) throw new Error(`Room not found: ${p.roomId}`);
-        if (!canPrincipalAccessRoom(caller, loaded.room)) {
-          throw new Error(`Forbidden: principal cannot join room "${p.roomId}"`);
-        }
-        if (caller?.kind === 'guest' && caller.role === 'view') {
-          throw new Error('Forbidden: view-only guest cannot join room as an active participant');
-        }
+        const loaded = roomFor(caller, p.roomId);
+        if (caller?.kind === 'guest' && caller.role === 'view') throw notAllowed(whyNot(caller));
         const identity = callerToParticipantIdentity(caller);
         const displayName = p.displayName ?? identity.displayName;
         const now = daemon.clockNow();
@@ -935,11 +920,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       }),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
-        const loaded = loadRoomRecord(p.roomId);
-        if (!loaded) throw new Error(`Room not found: ${p.roomId}`);
-        if (!canPrincipalAccessRoom(caller, loaded.room)) {
-          throw new Error(`Forbidden: principal cannot leave room "${p.roomId}"`);
-        }
+        const loaded = roomFor(caller, p.roomId);
         const identity = callerToParticipantIdentity(caller);
         const existing = loaded.participantsWithSessions.find((x) => x.principalId === identity.principalId);
         if (!existing) {
@@ -971,17 +952,8 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       }),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
-        if (caller?.kind === 'guest') {
-          throw new Error('Forbidden: guest principals cannot add agents to a room');
-        }
-        if (caller?.kind === 'user' && caller.role !== 'admin' && caller.role !== 'editor') {
-          throw new Error(`Forbidden: user role "${caller.role}" cannot add agents to a room`);
-        }
-        const loaded = loadRoomRecord(p.roomId);
-        if (!loaded) throw new Error(`Room not found: ${p.roomId}`);
-        if (!canPrincipalAccessRoom(caller, loaded.room)) {
-          throw new Error(`Forbidden: principal cannot modify room "${p.roomId}"`);
-        }
+        assertMayChangeRooms(caller);
+        const loaded = roomFor(caller, p.roomId);
         daemon.assertDriverAllowedByManagedPolicy(p.driverId);
 
         const defaultName = p.driverId === 'claude-code' ? 'claude' : p.driverId;
@@ -996,12 +968,8 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           if (existingSess.status === 'closed') {
             throw new Error(`Session "${backingSessionId}" is closed and cannot be attached to a room agent`);
           }
-          assertPrincipalCanAccessSession(caller, existingSess, 'attach session to room agent');
-          if (loaded.room.projectId && existingSess.projectId !== loaded.room.projectId) {
-            throw new Error(
-              `Forbidden: session "${backingSessionId}" belongs to workspace "${existingSess.projectId}", not room workspace "${loaded.room.projectId}"`,
-            );
-          }
+          assertPrincipalCanAccessSession(caller, existingSess);
+          if (loaded.room.projectId && existingSess.projectId !== loaded.room.projectId) throw new Error(OTHER_PROJECT);
         } else {
           const project = daemon.resolveTargetProject(loaded.room.projectId, 'create room agent session');
           const created = daemon.engine.createSession({
@@ -1061,17 +1029,8 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       }),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
-        if (caller?.kind === 'guest') {
-          throw new Error('Forbidden: guest principals cannot remove agents from a room');
-        }
-        if (caller?.kind === 'user' && caller.role !== 'admin' && caller.role !== 'editor') {
-          throw new Error(`Forbidden: user role "${caller.role}" cannot remove agents from a room`);
-        }
-        const loaded = loadRoomRecord(p.roomId);
-        if (!loaded) throw new Error(`Room not found: ${p.roomId}`);
-        if (!canPrincipalAccessRoom(caller, loaded.room)) {
-          throw new Error(`Forbidden: principal cannot modify room "${p.roomId}"`);
-        }
+        assertMayChangeRooms(caller);
+        const loaded = roomFor(caller, p.roomId);
         const existing = loaded.participantsWithSessions.find(
           (x) =>
             x.kind === 'agent'
@@ -1104,16 +1063,9 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       }),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
-        const loaded = loadRoomRecord(p.roomId);
-        if (!loaded) throw new Error(`Room not found: ${p.roomId}`);
-        if (!canPrincipalAccessRoom(caller, loaded.room)) {
-          throw new Error(`Forbidden: principal cannot post to room "${p.roomId}"`);
-        }
-        if (caller?.kind === 'guest' && caller.role === 'view') {
-          throw new Error('Forbidden: view-only guest cannot post messages to room');
-        }
-        if (caller?.kind === 'user' && caller.role === 'viewer') {
-          throw new Error('Forbidden: viewer user cannot post messages to room');
+        const loaded = roomFor(caller, p.roomId);
+        if ((caller?.kind === 'guest' && caller.role === 'view') || (caller?.kind === 'user' && caller.role === 'viewer')) {
+          throw notAllowed(whyNot(caller));
         }
 
         const now = daemon.clockNow();

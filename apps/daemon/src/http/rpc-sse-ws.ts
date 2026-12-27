@@ -49,6 +49,7 @@ import {
   toPrincipalIdempotencyScope,
   toPrincipalKey,
   validateWorkspaceInUse,
+  whyNot,
   type ActiveSseClient,
   type AuthPrincipal,
   type DeviceAuthKind,
@@ -612,7 +613,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       if (principal.sessionId && requestedSessionFilter && requestedSessionFilter !== principal.sessionId) {
         return withCors(
           Response.json(
-            { ok: false, code: 'FORBIDDEN', message: `Continuation token is scoped to session "${principal.sessionId}"` },
+            { ok: false, code: 'FORBIDDEN', message: whyNot(principal) },
             { status: 403 },
           ),
         );
@@ -645,7 +646,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           if (PEER_DENIED_EVENT_DOMAINS.has(d)) {
             return withCors(
               Response.json(
-                { ok: false, code: 'FORBIDDEN', message: `Peer links cannot subscribe to restricted event domain "${d}"` },
+                { ok: false, code: 'FORBIDDEN', message: whyNot(principal) },
                 { status: 403 },
               ),
             );
@@ -657,7 +658,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           if (RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS.has(d)) {
             return withCors(
               Response.json(
-                { ok: false, code: 'FORBIDDEN', message: `Device lacks admin scope to subscribe to restricted event domain "${d}"` },
+                { ok: false, code: 'FORBIDDEN', message: whyNot(principal) },
                 { status: 403 },
               ),
             );
@@ -956,7 +957,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     }
     const principal = authRes.principal;
     if (principal.kind !== 'owner') {
-      return withCors(new Response('Forbidden: MCP operator endpoint requires owner authentication', { status: 403 }));
+      return withCors(new Response(whyNot(principal), { status: 403 }));
     }
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelayCode) return withCors(badRelayCode);

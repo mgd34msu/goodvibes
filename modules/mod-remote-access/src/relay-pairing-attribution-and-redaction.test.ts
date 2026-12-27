@@ -263,14 +263,14 @@ describe('mod-remote-access', () => {
         deviceId: devA.device.id,
         name: 'Blank Caller',
         relayUrl: 'wss://relay.goodvibes.example/ws',
-      })).rejects.toThrow(/Forbidden/i);
+      })).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       caller = { kind: 'device' };
       await expect(harness.callRpc('relay.pairing.mint', {
         deviceId: devA.device.id,
         name: 'No DeviceId Caller',
         relayUrl: 'wss://relay.goodvibes.example/ws',
-      })).rejects.toThrow(/Forbidden/i);
+      })).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       // Non-owner devA can mint for itself
       caller = { kind: 'device', deviceId: devA.device.id };
@@ -298,25 +298,25 @@ describe('mod-remote-access', () => {
         deviceId: devB.device.id,
         name: 'Other Device',
         relayUrl: 'wss://relay.goodvibes.example/ws',
-      })).rejects.toThrow(/Forbidden/i);
+      })).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       await expect(harness.callRpc('relay.pairing.mint', {
         deviceId: 'dev_ghost_escape',
         name: 'Ghost Device',
         relayUrl: 'wss://relay.goodvibes.example/ws',
-      })).rejects.toThrow(/Forbidden/i);
+      })).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       await expect(harness.callRpc('relay.pairing.mint', {
         deviceId: ownerPair.id,
         name: 'Owner Pair',
         relayUrl: 'wss://relay.goodvibes.example/ws',
-      })).rejects.toThrow(/Forbidden/i);
+      })).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       await expect(harness.callRpc('relay.pairing.mint', {
         deviceId: devBPair.id,
         name: 'Other Pair',
         relayUrl: 'wss://relay.goodvibes.example/ws',
-      })).rejects.toThrow(/Forbidden/i);
+      })).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       expect(svc.relayCodes.list(true).length).toBe(countBeforeRejects);
 
@@ -335,7 +335,7 @@ describe('mod-remote-access', () => {
       });
       svc.revokeDevice(devA.device.id, 'compromised');
       releaseIdentity();
-      await expect(racingMint).rejects.toThrow(/Forbidden|revoked/i);
+      await expect(racingMint).rejects.toMatchObject({ code: 'FORBIDDEN' });
       expect(svc.relayCodes.list(true).length).toBe(countBeforeRejects);
     } finally {
       harness.dispose();

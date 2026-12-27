@@ -14,6 +14,7 @@ import {
   isProgramChoiceKey,
   isPurchaseWait,
   NOT_DONE_ON_DEVICE,
+  notAllowed,
   parseAutonomyLevel,
   PermissionModeSchema,
   permissionModeToAutonomyLevel,
@@ -52,6 +53,7 @@ import {
   SESSION_CEILING_SETTING_PREFIX,
   toPrincipalIdempotencyScope,
   validateWorkspacePath,
+  whyNot,
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
@@ -62,7 +64,7 @@ import { requestForDevice } from './device-requests.ts';
 import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
 import { LentDeviceSchema } from './lent-devices.ts';
-import { lateAnswerLine } from './phone-command-store.ts';
+import { lateAnswerLine, OTHER_DEVICE_ASKED } from './phone-command-store.ts';
 import { ProjectFiles } from './project-files.ts';
 import { PROJECT_PLACES_SETTING } from './project-places.ts';
 import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
@@ -332,7 +334,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       wait: z.boolean().optional(),
     }),
     handler: ({ cwd, query = '', limit = 120, offset = 0, wait = false }, call) =>
-      projectFiles.find(containment.assertContainedInRegisteredProject(cwd, 'workspace.files'), { query, limit, offset, wait }, call?.signal),
+      projectFiles.find(containment.assertContainedInRegisteredProject(cwd), { query, limit, offset, wait }, call?.signal),
   });
 
   ctx.registerRpc({
@@ -461,10 +463,10 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     }),
     handler: async (p) => {
       if (p.scope === 'workspace' && !p.workspaceRoot?.trim()) {
-        throw new Error('workspace-scoped permission rule requires workspaceRoot');
+        throw new Error('A rule for one project needs the folder of it (workspaceRoot).');
       }
       if (p.scope === 'session' && !p.sessionId?.trim()) {
-        throw new Error('session-scoped permission rule requires sessionId');
+        throw new Error('A rule for one chat needs that chat (sessionId).');
       }
       policy.remember({
         scope: p.scope,
@@ -537,10 +539,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({ sessionId: z.string().min(1) }),
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
-      if (caller?.sessionId && caller.sessionId !== p.sessionId) {
-        throw new Error(`Forbidden: continuation token is scoped to session "${caller.sessionId}" and cannot access session "${p.sessionId}"`);
-      }
-      assertPrincipalCanAccessSession(caller, sink.getSession(p.sessionId), 'inspect exposure for session');
+      if (caller?.sessionId && caller.sessionId !== p.sessionId) throw notAllowed(whyNot(caller));
+      assertPrincipalCanAccessSession(caller, sink.getSession(p.sessionId));
       return cleanRpcOutputForPrincipal(
         { sessionId: p.sessionId, exposures: exposure.get(p.sessionId) },
         caller,
@@ -726,19 +726,15 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     }),
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
-      if (caller && !isAdminPrincipal(caller)) {
-        throw new Error('Forbidden: requires admin scope to dispatch phone commands');
-      }
+      if (caller && !isAdminPrincipal(caller)) throw notAllowed(whyNot(caller));
       const request = deviceRequests.send({ deviceId: p.deviceId, command: p.command, args: p.args, lastsMs: p.timeoutMs ?? 15_000 });
       const answered = deviceRequests.waitFor(request);
       return { dispatched: true, ...(p.awaitResult ? await answered : requestForDevice(request)) };
     },
   });
 
-  const assertPhoneCommandCaller = (caller: ReturnType<typeof requestPrincipalStorage.getStore>, action: string): void => {
-    if (caller && (caller.kind === 'guest' || (caller.kind === 'user' && !isAdminPrincipal(caller)))) {
-      throw new Error(`Forbidden: principal cannot ${action}`);
-    }
+  const assertPhoneCommandCaller = (caller: ReturnType<typeof requestPrincipalStorage.getStore>): void => {
+    if (caller && (caller.kind === 'guest' || (caller.kind === 'user' && !isAdminPrincipal(caller)))) throw notAllowed(whyNot(caller));
   };
 
   ctx.registerRpc({
@@ -748,7 +744,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({ deviceId: z.string().min(1).optional() }).optional(),
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
-      assertPhoneCommandCaller(caller, 'list pending phone commands');
+      assertPhoneCommandCaller(caller);
       const targetDeviceId = caller?.kind === 'device' ? caller.deviceId : p?.deviceId;
       const pending = phoneCommandStore.listPending(targetDeviceId, clockNow());
       if (targetDeviceId !== undefined) deviceRequests.seenBy(pending);
@@ -759,10 +755,10 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   /** A device speaks for itself only. */
   const deviceSpokenFor = (deviceId: string): string => {
     const caller = requestPrincipalStorage.getStore();
-    assertPhoneCommandCaller(caller, 'lend a device to the agent');
-    if (caller && isPeerPrincipal(caller)) throw new Error('Forbidden: another computer cannot lend a device to the agent');
+    assertPhoneCommandCaller(caller);
+    if (isPeerPrincipal(caller)) throw notAllowed(whyNot(caller));
     if (caller?.kind === 'device' && !isAdminPrincipal(caller) && caller.deviceId !== deviceId) {
-      throw new Error('Forbidden: a device can only lend itself to the agent');
+      throw notAllowed('From here only this device can be lent to the agent, and no other.');
     }
     return deviceId;
   };
@@ -840,21 +836,14 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     readonly deviceId?: string | undefined;
   }) => {
     const caller = requestPrincipalStorage.getStore();
-    assertPhoneCommandCaller(caller, 'report phone command results');
+    assertPhoneCommandCaller(caller);
     const nowMs = clockNow();
     const stored = phoneCommandStore.get(p.commandId, nowMs);
     if (!stored) throw new Error(lateAnswerLine('expired'));
     const trackedOwnerDeviceId = stored.deviceId;
     if (caller?.kind === 'device') {
-      if (isPeerPrincipal(caller)) {
-        throw new Error(`Forbidden: peer link "${caller.deviceId}" cannot report phone command results`);
-      }
-      if (trackedOwnerDeviceId !== caller.deviceId) {
-        throw new Error(`Forbidden: device "${caller.deviceId}" cannot report result for command owned by "${trackedOwnerDeviceId}"`);
-      }
-      if (p.deviceId !== undefined && p.deviceId !== caller.deviceId) {
-        throw new Error(`Forbidden: device "${caller.deviceId}" cannot report command result as device "${p.deviceId}"`);
-      }
+      if (isPeerPrincipal(caller)) throw notAllowed(whyNot(caller));
+      if (trackedOwnerDeviceId !== caller.deviceId || (p.deviceId ?? caller.deviceId) !== caller.deviceId) throw notAllowed(OTHER_DEVICE_ASKED);
     }
     if (stored.status !== 'pending') throw new Error(lateAnswerLine(stored.status));
     const { record } = phoneCommandStore.recordResult({
@@ -932,9 +921,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
       const restricted = isRestrictedDevicePrincipal(caller);
-      if (restricted && !CHAT_SETTINGS.has(p.key)) {
-        throw new Error(`Forbidden: this device was paired for the chats only, so it can't read the setting "${p.key}".`);
-      }
+      if (restricted && !CHAT_SETTINGS.has(p.key)) throw notAllowed(whyNot(caller));
       const rawValue = sink.getSetting<unknown>(p.key, null);
       return {
         key: p.key,

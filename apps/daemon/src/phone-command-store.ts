@@ -1,6 +1,9 @@
 import type { Database } from 'bun:sqlite';
+import { notAllowed } from '@goodvibes/contracts';
 import type { PhoneCommandResultRecord } from './daemon-context.ts';
 import { ensurePhoneCommandsSchema } from './daemon-migrations.ts';
+
+export const OTHER_DEVICE_ASKED = 'Another device was asked for this.';
 
 export type PhoneCommandStatus = 'pending' | 'completed' | 'failed' | 'expired';
 
@@ -306,11 +309,7 @@ export class PhoneCommandStore {
       throw new Error(`Unknown phone command "${input.commandId}": cannot record result for an unissued command`);
     }
 
-    if (existing.device_id !== input.deviceId) {
-      throw new Error(
-        `Forbidden: device "${input.deviceId}" cannot record result for command "${input.commandId}" owned by "${existing.device_id}"`,
-      );
-    }
+    if (existing.device_id !== input.deviceId) throw notAllowed(OTHER_DEVICE_ASKED);
 
     if (existing.status !== 'pending') {
       throw new Error(lateAnswerLine(normalizeStatus(existing.status)));

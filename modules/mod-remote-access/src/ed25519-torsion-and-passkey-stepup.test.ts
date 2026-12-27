@@ -355,7 +355,7 @@ describe('mod-remote-access', () => {
       });
       svc.revokeDevice(paired.device.id, 'compromised');
       releaseIdentity();
-      await expect(handoffPromise).rejects.toThrow(/revoked minter/i);
+      await expect(handoffPromise).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       const remainingPairCodes = db.query<{ c: number }, [string]>(
         'SELECT COUNT(*) AS c FROM mod_pairing_codes WHERE minted_by = ?',
@@ -380,7 +380,7 @@ describe('mod-remote-access', () => {
       });
       svc.revokeDevice(paired2.device.id, 'stolen');
       releaseIdentity2();
-      await expect(mintPromise).rejects.toThrow(/revoked device/i);
+      await expect(mintPromise).rejects.toThrow(/That device was removed/);
       expect(svc.relayCodes.list(true).length).toBe(0);
 
       svc.relayIdentity.getOrCreate = origGetOrCreate;
@@ -471,16 +471,16 @@ describe('mod-remote-access', () => {
 
       // 1. Non-owner missing deviceId is refused on all three RPCs
       currentCaller = { kind: 'device' };
-      await expect(harness.callRpc('remote.pairingQr', {})).rejects.toThrow(/Forbidden/i);
-      await expect(harness.callRpc('remote.createPairingCode', {})).rejects.toThrow(/Forbidden/i);
-      await expect(harness.callRpc('pairing.handoff.create', { baseUrl: 'https://app.goodvibes.example' })).rejects.toThrow(/Forbidden/i);
+      await expect(harness.callRpc('remote.pairingQr', {})).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      await expect(harness.callRpc('remote.createPairingCode', {})).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      await expect(harness.callRpc('pairing.handoff.create', { baseUrl: 'https://app.goodvibes.example' })).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       // 2. Non-owner with valid deviceId cannot spoof another mintedBy in pairing.handoff.create
       currentCaller = { kind: 'device', deviceId: devA.device.id };
       await expect(harness.callRpc('pairing.handoff.create', {
         baseUrl: 'https://app.goodvibes.example',
         mintedBy: 'dev_someone_else',
-      })).rejects.toThrow(/Forbidden.*spoof/i);
+      })).rejects.toThrow('in its own name');
 
       // 3. Non-owner mints via all three RPCs -> minted_by is FORCED to caller.deviceId
       const qrRes = await harness.callRpc<{ id: string; code: string }>('remote.pairingQr', { baseUrl: 'https://app.goodvibes.example' });
@@ -1095,7 +1095,7 @@ describe('mod-remote-access', () => {
         challenge: beginNull.challenge,
         clientDataJSONBase64Url: base64UrlEncode(nullClientData),
         authenticatorDataBase64Url: base64UrlEncode(nullAuthData),
-      })).rejects.toThrow(/origin/i);
+      })).rejects.toThrow(/for another address/);
 
       // 2. Legitimate tauri://localhost registration MUST succeed
       const beginTauri = await harness.callRpc<{ challenge: string }>('stepup.registration.begin', {
@@ -1186,7 +1186,7 @@ describe('mod-remote-access', () => {
         challenge: beginWrongCase.challenge,
         clientDataJSONBase64Url: base64UrlEncode(wrongCaseClientData),
         authenticatorDataBase64Url: base64UrlEncode(wrongCaseAuthData),
-      })).rejects.toThrow(/origin/i);
+      })).rejects.toThrow(/for another address/);
 
       // 3. Normalized tauri://localhost still succeeds
       const beginTauri = await harness.callRpc<{ challenge: string }>('stepup.registration.begin', {
@@ -1223,7 +1223,7 @@ describe('mod-remote-access', () => {
         challenge: beginNull.challenge,
         clientDataJSONBase64Url: base64UrlEncode(nullClientData),
         authenticatorDataBase64Url: base64UrlEncode(nullAuthData),
-      })).rejects.toThrow(/origin/i);
+      })).rejects.toThrow(/for another address/);
 
       harness.dispose();
     } finally {

@@ -1,34 +1,12 @@
 import { createConnection, type Socket } from 'node:net';
 import type { ManagedPolicy } from '@goodvibes/policy';
+import { whyNot, type AuthPrincipal } from './principal-isolation.ts';
 
 /**
  * Maximum buffered write bytes allowed on either side (TCP or WebSocket) of a PreviewTunnel
  * before immediately tearing down the tunnel to prevent unbounded memory growth.
  */
 export const PREVIEW_TUNNEL_MAX_BACKPRESSURE_BYTES = 1024 * 1024; // 1 MiB
-
-export type PreviewTunnelPrincipal =
-  | { readonly kind: 'owner'; readonly sessionId?: string | undefined }
-  | {
-      readonly kind: 'device';
-      readonly deviceId: string;
-      readonly scopes: readonly string[];
-      readonly peerCeiling?: string | undefined;
-      readonly sessionId?: string | undefined;
-    }
-  | {
-      readonly kind: 'guest';
-      readonly shareId: string;
-      readonly role: string;
-      readonly sessionId: string;
-    }
-  | {
-      readonly kind: 'user';
-      readonly userId: string;
-      readonly role: 'viewer' | 'participant' | 'editor' | 'admin';
-      readonly workspaceIds?: readonly string[] | undefined;
-      readonly sessionId?: string | undefined;
-    };
 
 export interface PreviewTunnelTarget {
   readonly host: '127.0.0.1' | '::1';
@@ -39,7 +17,7 @@ export type PreviewTunnelValidationResult =
   | { readonly ok: true; readonly target: PreviewTunnelTarget }
   | { readonly ok: false; readonly status: number; readonly code: string; readonly message: string };
 
-export function hasPreviewTunnelScope(principal: PreviewTunnelPrincipal | null | undefined): boolean {
+export function hasPreviewTunnelScope(principal: AuthPrincipal | null | undefined): boolean {
   if (!principal) return false;
   if (principal.sessionId !== undefined) return false;
   if (principal.kind === 'owner') return true;
@@ -75,7 +53,7 @@ export function previewTunnelRequiresStepUp(input: {
  * - Restricts target host strictly to `127.0.0.1` or `::1`
  */
 export function validatePreviewTunnelRequest(input: {
-  readonly principal: PreviewTunnelPrincipal | null | undefined;
+  readonly principal: AuthPrincipal | null | undefined;
   readonly rawPort: string | null | undefined;
   readonly rawHost?: string | null | undefined;
   readonly servedPort: number;
@@ -101,7 +79,7 @@ export function validatePreviewTunnelRequest(input: {
       ok: false,
       status: 403,
       code: 'FORBIDDEN',
-      message: 'Preview tunnel requires owner authentication or "terminal:operate" device scope',
+      message: whyNot(input.principal),
     };
   }
 

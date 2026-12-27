@@ -128,13 +128,13 @@ describe('mod-remote-access expiring credential guards and pre-handshake relay c
         caller = restricted;
         await expect(
           harness.callRpc('pairing.authority.sync', validSnap),
-        ).rejects.toThrow(/short-lived or continuation/i);
+        ).rejects.toThrow(/only lasts for a short time/);
         await expect(
           harness.callRpc('pairing.companion.mint', { surface: 'mobile' }),
-        ).rejects.toThrow(/short-lived or continuation/i);
+        ).rejects.toThrow(/only lasts for a short time/);
         await expect(
           harness.callRpc('pairing.companion.rotate', { id: mintedCompanion.record.id }),
-        ).rejects.toThrow(/short-lived or continuation/i);
+        ).rejects.toThrow(/only lasts for a short time/);
         await expect(
           harness.callRpc('pairing.handoff.complete', {
             code: handoff.code,
@@ -145,10 +145,10 @@ describe('mod-remote-access expiring credential guards and pre-handshake relay c
               publicKeyCoseBase64Url: 'pQECAyYgASFYIPtest',
             },
           }),
-        ).rejects.toThrow(/short-lived or continuation/i);
+        ).rejects.toThrow(/only lasts for a short time/);
         await expect(
           harness.callRpc('relay.identity.rotate', {}),
-        ).rejects.toThrow(/short-lived or continuation/i);
+        ).rejects.toThrow(/only lasts for a short time/);
       }
 
       // Permanent owner caller still succeeds across all sibling RPCs

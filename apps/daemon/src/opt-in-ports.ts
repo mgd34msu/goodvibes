@@ -39,7 +39,7 @@ export function isMutatingMethod(httpMethod: string): boolean {
 
 const NEXT_ACTION_GUIDANCE: Readonly<Record<ModRemoteAccess.StepUpNextAction, string>> = {
   sign: 'Mint a challenge for this call (stepup.challenge.mint with its method and path), sign it with a registered passkey, and retry with the x-goodvibes-stepup-assertion header.',
-  'mint-again': 'Mint a fresh challenge for this exact method, path, and principal (stepup.challenge.mint), sign it, and retry.',
+  'mint-again': 'Mint a fresh challenge for exactly this call (stepup.challenge.mint), sign it, and retry.',
   're-sign': 'Sign the challenge again with a passkey registered on this daemon from an allowed origin with user verification.',
   'register-locally': 'Register a passkey while connected directly to the daemon (same network), then retry.',
 };

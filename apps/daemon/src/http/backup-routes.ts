@@ -12,6 +12,7 @@ import {
   isRelayedHttpRequest,
   relayStepUpVerifiedStorage,
   securityHeaders,
+  whyNot,
   type AuthPrincipal,
 } from '../auth-principals.ts';
 import type { DaemonContext } from '../daemon-context.ts';
@@ -256,7 +257,7 @@ export function createBackupRouteHandlers(daemon: DaemonContext): BackupRouteHan
           {
             ok: false,
             code: 'FORBIDDEN',
-            message: 'Backup export requires owner authentication; paired devices, peers, and continuations are not permitted.',
+            message: whyNot(authRes.principal),
           },
           403,
         ),

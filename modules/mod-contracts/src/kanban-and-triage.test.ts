@@ -662,7 +662,7 @@ describe('mod-contracts Kanban CAS & quarantined forge triage', () => {
           status: 'ready',
           forceLeaseOverride: true,
         }),
-      ).rejects.toThrow(/owner\/admin/i);
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       // Lease holder WITH matching leaseToken can move card to review (clearing lease)
       const ownerMove = await harness.call('kanban.cards.move', {
@@ -758,7 +758,7 @@ describe('mod-contracts Kanban CAS & quarantined forge triage', () => {
           status: 'ready',
           allowQuarantinedOverride: true,
         }),
-      ).rejects.toThrow(/owner\/admin/i);
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       // Create + claim a card containing live host home directory paths
       const hostHome = homedir();
@@ -785,7 +785,7 @@ describe('mod-contracts Kanban CAS & quarantined forge triage', () => {
           force: true,
           nextStatus: 'ready',
         }),
-      ).rejects.toThrow(/owner\/admin/i);
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       // kanban.cards.list with omitted isAdminCaller MUST export-redact host paths!
       const noAdminList = await noAdminHarness.call('kanban.cards.list', {

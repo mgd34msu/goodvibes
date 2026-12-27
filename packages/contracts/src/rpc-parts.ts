@@ -74,6 +74,21 @@ export class RefusedError extends Error {
   }
 }
 
+/** What one that may not do everything is told when it is refused. A person reads it where it was asked for. */
+export const MAY_ONLY = {
+  chats: 'This connection may only use the chats.',
+  projects: 'This connection may only use its own projects.',
+  oneChat: 'This connection is for one chat only.',
+  read: 'This connection may only read.',
+  /** Read at the computer that asked. */
+  ofOtherComputer: 'The other computer doesn\'t let this one do that.',
+  shortTime: 'This connection only lasts for a short time, so devices, passkeys and other computers can\'t be changed with it.',
+  onlyThere: 'This can only be done on the computer GoodVibes runs on.',
+  noPasskeyOffer: 'This device can\'t add a passkey now. Offer it one from the computer GoodVibes runs on, then try again.',
+} as const;
+
+export const notAllowed = (why: string): RefusedError => new RefusedError('FORBIDDEN', why);
+
 /**
  * What the service says about a call when its client asks after it (`calls.follow`), because the answer takes long or
  * the connection broke. The client gives each call an id of its own for this.

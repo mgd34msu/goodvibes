@@ -13,6 +13,7 @@ import {
   foldedSearchTerms,
   foldSearchText,
   HandoffSecurityStateSchema,
+  notAllowed,
   PDF_QUESTION,
   PermissionModeSchema,
   holdsEveryTerm,
@@ -85,8 +86,9 @@ import {
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
   shouldStripHostPathsForPrincipal,
-  toPrincipalKey,
   validateWorkspacePath,
+  whyNot,
+  whyNotThat,
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
@@ -115,6 +117,7 @@ const ALWAYS_FITS_BYTES = 64 * 1024;
 /** What GoodVibes sends of a session by `session.receiveHandoff`, in the versions that do so. */
 const SENT_BY_OLDER_MESSAGES = 200;
 const SENT_BY_OLDER_DIFF_CHARS = 64 * 1024;
+const ONLY_FOR_THE_CHAT = 'From here you can allow this once or for this chat, but not for more.';
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
   const {
@@ -168,9 +171,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
 
   const assertSessionScope = (sessionId: string): void => {
     const caller = requestPrincipalStorage.getStore();
-    if (caller?.sessionId && caller.sessionId !== sessionId) {
-      throw new Error(`Forbidden: continuation token is scoped to session "${caller.sessionId}" and cannot access session "${sessionId}"`);
-    }
+    if (caller?.sessionId && caller.sessionId !== sessionId) throw notAllowed(whyNot(caller));
     assertPrincipalCanAccessSession(caller, sink.getSession(sessionId));
   };
 
@@ -225,20 +226,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
 
   const resolveSessionWorktreePath = (projectId: string, rawWorktreePath: string): string => {
     const caller = requestPrincipalStorage.getStore();
-    if (caller?.sessionId !== undefined) {
-      throw new Error(`Forbidden: continuation token scoped to session "${caller.sessionId}" cannot set or mutate worktreePath`);
-    }
-    if (shouldStripHostPathsForPrincipal(caller)) {
-      throw new Error('Forbidden: restricted principal cannot set or mutate worktreePath');
-    }
+    if (caller?.sessionId !== undefined || shouldStripHostPathsForPrincipal(caller)) throw notAllowed(whyNot(caller));
     if (isRestrictedDevicePrincipal(caller) || (caller?.kind === 'user' && caller.workspaceIds !== undefined)) {
       const proj = sink.listProjects().find((pr) => pr.id === projectId);
       if (!proj) {
         throw new Error(`Project not found: ${projectId}`);
       }
-      if (!isPrincipalAllowedProject(caller, proj.id)) {
-        throw new Error(`Forbidden: principal cannot access workspace "${projectId}"`);
-      }
+      if (!isPrincipalAllowedProject(caller, proj.id)) throw notAllowed(whyNotThat(caller));
       const contained = assertWithinWorkspace(proj.path, rawWorktreePath.trim());
       return validateWorkspacePath(contained);
     }
@@ -268,19 +262,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }),
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
-      if (!isPrincipalAllowedProject(caller, p.projectId)) {
-        throw new Error(`Forbidden: principal "${toPrincipalKey(caller!)}" cannot create sessions in workspace "${p.projectId}"`);
-      }
-      if (isRestrictedDevicePrincipal(caller)) {
-        if (shouldStripHostPathsForPrincipal(caller) && p.worktreePath !== undefined) {
-          throw new Error('Forbidden: restricted principal cannot set a custom worktreePath');
-        }
-        if (p.systemPrompt !== undefined) {
-          throw new Error('Forbidden: restricted principal cannot set a custom systemPrompt');
-        }
-        if (p.turnInputParty !== undefined) {
-          throw new Error('Forbidden: restricted principal cannot override turnInputParty');
-        }
+      if (!isPrincipalAllowedProject(caller, p.projectId)) throw notAllowed(whyNotThat(caller));
+      if (
+        isRestrictedDevicePrincipal(caller)
+        && (p.systemPrompt !== undefined || p.turnInputParty !== undefined || (p.worktreePath !== undefined && shouldStripHostPathsForPrincipal(caller)))
+      ) {
+        throw notAllowed(whyNot(caller));
       }
       const requestedDriverId = p.driverId ?? sink.getSetting<DriverId>('drivers.default', 'native');
       assertDriverAllowedByManagedPolicy(requestedDriverId);
@@ -529,11 +516,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (existing.status === 'closed') {
         throw new Error(`Session "${p.sessionId}" is closed and cannot be updated`);
       }
-      if (p.worktreePath !== undefined && caller?.sessionId !== undefined) {
-        throw new Error(`Forbidden: continuation token scoped to session "${caller.sessionId}" cannot mutate session worktreePath`);
-      }
-      if (p.worktreePath !== undefined && shouldStripHostPathsForPrincipal(caller)) {
-        throw new Error('Forbidden: restricted principal cannot set a custom worktreePath');
+      if (p.worktreePath !== undefined && (caller?.sessionId !== undefined || shouldStripHostPathsForPrincipal(caller))) {
+        throw notAllowed(whyNot(caller));
       }
       // A reply ends as it began; another program or model starts with the next message.
       const isAnswering = existing.status !== 'idle' || Boolean(existing.activeTurnId);
@@ -699,9 +683,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     { sessionId, upToMessageId, restoreWorkspace }: { readonly sessionId: string; readonly upToMessageId: string | null; readonly restoreWorkspace?: boolean | undefined },
   ) => {
     const caller = requestPrincipalStorage.getStore();
-    if (restoreWorkspace === true && caller && !isAdminPrincipal(caller)) {
-      throw new Error('Forbidden: restoring workspace checkpoints with a rewind requires owner or admin authorization');
-    }
+    if (restoreWorkspace === true && caller && !isAdminPrincipal(caller)) throw notAllowed(whyNot(caller));
     const targetSession = sink.getSession(sessionId);
     if (!targetSession) throw new Error(`Session not found: ${sessionId}`);
     if (targetSession.status !== 'idle' || targetSession.activeTurnId) {
@@ -795,7 +777,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
       if ((p.worktreePath || p.forceDeleteWorktree) && caller && !isAdminPrincipal(caller)) {
-        throw new Error('Forbidden: a worktree with unmerged work is only thrown away on a connection with full rights (admin scope). Do it on the computer GoodVibes runs on.');
+        throw notAllowed(`A worktree with unmerged work can't be thrown away from here. ${whyNot(caller)}`);
       }
       const existingBeforeDelete = sink.getSession(p.sessionId);
       if (p.forceDeleteWorktree === true && !existingBeforeDelete && !p.worktreePath) {
@@ -1177,9 +1159,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
-      if (p.inCopy && caller?.sessionId !== undefined) {
-        throw new Error(`Forbidden: continuation token scoped to session "${caller.sessionId}" cannot copy it`);
-      }
+      if (p.inCopy && caller?.sessionId !== undefined) throw notAllowed(whyNot(caller));
       const session = sink.getSession(p.sessionId);
       if (!session) throw new Error(`Session not found: ${p.sessionId}`);
       const messages = sink.listMessages(p.sessionId);
@@ -1406,37 +1386,20 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
       const approval = sink.getApproval(p.approvalId);
+      const isBeyondTheChat = p.scope === 'always' || p.scope === 'workspace';
       if (caller?.sessionId) {
-        if (!approval || approval.sessionId !== caller.sessionId) {
-          throw new Error(
-            `Forbidden: continuation token is scoped to session "${caller.sessionId}" and cannot resolve approval "${p.approvalId}"`,
-          );
-        }
-        if (p.scope === 'always' || p.scope === 'workspace') {
-          throw new Error(
-            `Forbidden: single-session continuation token scoped to session "${caller.sessionId}" cannot widen approval scope to "${p.scope}" (only "once" or "session" is permitted)`,
-          );
-        }
+        if (!approval || approval.sessionId !== caller.sessionId) throw notAllowed(whyNot(caller));
+        if (isBeyondTheChat) throw notAllowed(ONLY_FOR_THE_CHAT);
       }
       if (!approval) {
         throw new Error(`Approval not found: ${p.approvalId}`);
       }
       if (caller?.kind === 'user' && caller.workspaceIds !== undefined) {
         const approvalSess = sink.getSession(approval.sessionId);
-        if (!approvalSess || !isPrincipalAllowedSession(caller, approvalSess)) {
-          throw new Error(`Forbidden: principal "${toPrincipalKey(caller)}" cannot resolve approval "${p.approvalId}"`);
-        }
-        if (p.scope === 'always' || p.scope === 'workspace') {
-          throw new Error(
-            `Forbidden: workspace-scoped principal "${toPrincipalKey(caller)}" cannot widen approval scope to "${p.scope}" (only "once" or "session" is permitted)`,
-          );
-        }
+        if (!approvalSess || !isPrincipalAllowedSession(caller, approvalSess)) throw notAllowed(whyNotThat(caller));
+        if (isBeyondTheChat) throw notAllowed(ONLY_FOR_THE_CHAT);
       }
-      if (p.sessionId !== undefined && p.sessionId.trim() !== approval.sessionId) {
-        throw new Error(
-          `Forbidden: approval "${p.approvalId}" belongs to session "${approval.sessionId}", not "${p.sessionId.trim()}"`,
-        );
-      }
+      if (p.sessionId !== undefined && p.sessionId.trim() !== approval.sessionId) throw notAllowed('This question belongs to another chat.');
       if (approval.status !== 'pending') {
         throw new Error(`Approval "${p.approvalId}" is not pending (status: ${approval.status})`);
       }
@@ -1527,7 +1490,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       for (const cp of p.singleRepoOnly === true ? [checkpoint] : checkpointsMadeWith(sink, checkpoint)) {
         const dirs = await resolveCheckpointFolders(cp.repoPath ?? primaryCwd, sessionFolders, { requireOsContainment: requireOs });
         if (dirs.length === 0) {
-          throw new Error(`Forbidden: checkpoint "${cp.id}" repository is not a writable workspace of session "${p.sessionId}"`);
+          throw notAllowed(`This checkpoint is of a folder that the chat doesn't work in any more: ${cp.repoPath ?? primaryCwd}`);
         }
         resolvedEntries.push(...dirs.map((dir) => ({ cwd: dir, checkpoint: cp })));
       }
@@ -1640,11 +1603,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const caller = requestPrincipalStorage.getStore();
       const isNonAdminOrPeer = isRestrictedDevicePrincipal(caller);
       const hideTopology = isNonAdminOrPeer || shouldStripHostPathsForPrincipal(caller);
-      if (isNonAdminOrPeer && p.worktree === true) {
-        throw new Error('Forbidden: non-admin paired devices and peer links cannot create host Git worktrees via delegate.spawn');
-      }
-      if (hideTopology && (p.targetNodeId !== undefined || p.placement !== undefined)) {
-        throw new Error('Forbidden: restricted or workspace-scoped principals cannot specify remote cluster placement in delegate.spawn');
+      if (
+        (isNonAdminOrPeer && p.worktree === true)
+        || (hideTopology && (p.targetNodeId !== undefined || p.placement !== undefined))
+      ) {
+        throw notAllowed(whyNot(caller));
       }
       const sanitizedReq = hideTopology
         ? { ...p, worktree: false, targetNodeId: undefined, placement: undefined }
@@ -1994,7 +1957,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           ),
         );
         if (isSyntheticSystemId || matchesStoredSystem || matchesLiveSystem) {
-          throw new Error('Forbidden: session.contextEdit cannot omit or rewrite system messages');
+          throw notAllowed('The instructions of GoodVibes itself can\'t be left out or changed.');
         }
       }
       const hydratedNonSystemMessages = storedMessages.filter(
@@ -2075,12 +2038,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p, call) => {
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
-      if (caller?.sessionId) {
-        throw new Error('Forbidden: single-session continuation tokens cannot invoke session.handoff');
-      }
-      if (caller && !isAdminPrincipal(caller)) {
-        throw new Error(`Forbidden: principal "${toPrincipalKey(caller)}" requires admin scope for session.handoff`);
-      }
+      if (caller && (caller.sessionId || !isAdminPrincipal(caller))) throw notAllowed(whyNot(caller));
       const { moves } = daemon.handoffV2!;
       if (p.stay) return { ok: moves.cancel(p.sessionId), handedOff: false };
       if (p.peerId && p.linkId && p.peerId !== p.linkId) {
@@ -2138,9 +2096,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
 
       if (!resolvedToken) {
-        throw new Error(
-          'session.handoff with targetUrl requires a non-empty targetBearerToken (or bearerToken) to authenticate against the target daemon',
-        );
+        throw new Error('The other computer needs a token of its own to take this chat (targetBearerToken).');
       }
       const find = async (signal?: AbortSignal): Promise<PlaceOfComputer> => {
         if (!resolvedLinkId) return resolveSafeServiceDestination(p.targetUrl!, 'session handoff target URL', { signal });

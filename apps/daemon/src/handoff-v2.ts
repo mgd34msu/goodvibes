@@ -5,7 +5,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { unrefTimer, type ModuleContext } from '@goodvibes/contracts';
+import { notAllowed, unrefTimer, type ModuleContext } from '@goodvibes/contracts';
 import { redactExportText } from '@goodvibes/redaction';
 import {
   buildDefaultExportRedactionContext,
@@ -16,6 +16,7 @@ import {
   requestPrincipalStorage,
   securityHeaders,
   toPrincipalKey,
+  whyNot,
   type AuthPrincipal,
   type ResolvedRequestAuth,
 } from './auth-principals.ts';
@@ -60,24 +61,10 @@ export interface DaemonHandoffV2Service {
 
 function assertCanReceiveHandoff(principal: AuthPrincipal | undefined): void {
   if (!principal) return;
-  if (principal.sessionId) {
-    throw new Error('Forbidden: continuation tokens cannot invoke chunked handoff endpoints');
-  }
-  if (principal.kind === 'guest') {
-    throw new Error('Forbidden: guest principals cannot invoke chunked handoff endpoints');
-  }
-  if (principal.kind === 'user' && principal.role !== 'admin' && principal.role !== 'editor') {
-    throw new Error(`Forbidden: user "${principal.userId}" lacks write permission for chunked handoff`);
-  }
-  if (principal.kind === 'device') {
-    const hasWrite =
-      principal.scopes.includes('admin')
-      || principal.scopes.includes('session:write')
-      || principal.scopes.includes('*');
-    if (!hasWrite) {
-      throw new Error(`Forbidden: device "${principal.deviceId}" lacks "session:write" scope for chunked handoff`);
-    }
-  }
+  const mayWrite = principal.kind === 'user'
+    ? principal.role === 'admin' || principal.role === 'editor'
+    : principal.kind !== 'device' || ['admin', 'session:write', '*'].some((scope) => principal.scopes.includes(scope));
+  if (principal.sessionId || principal.kind === 'guest' || !mayWrite) throw notAllowed(whyNot(principal));
 }
 
 export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHandoffV2Service {
@@ -100,9 +87,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
     const principalKey = senderKey();
     const transfer = transfers.get(transferId);
     if (!transfer) throw new Error('Nothing is known here of this chat. Send it again.');
-    if (transfer.principalKey !== principalKey) {
-      throw new Error(`Forbidden: principal "${principalKey}" does not own handoff transfer "${transferId}"`);
-    }
+    if (transfer.principalKey !== principalKey) throw notAllowed('This chat is being sent from somewhere else.');
     return transfer;
   };
 
@@ -277,11 +262,11 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         assertCanReceiveHandoff(principal);
         return null;
       } catch (err) {
-        return refuse(403, 'FORBIDDEN', err instanceof Error ? err.message : 'Forbidden');
+        return refuse(403, 'FORBIDDEN', err instanceof Error ? err.message : String(err));
       }
     };
-    const notAllowed = forbidden(authRes.principal);
-    if (notAllowed) return notAllowed;
+    const notFromHere = forbidden(authRes.principal);
+    if (notFromHere) return notFromHere;
 
     let liveAuth: ResolvedRequestAuth = authRes;
     const recheckAuthContinuity = async (): Promise<Response | null> => {

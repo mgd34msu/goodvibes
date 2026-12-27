@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { hostname } from 'node:os';
 import { z } from 'zod';
-import { defineModule, RefusedError, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, MAY_ONLY, notAllowed, RefusedError, type GoodVibesModule } from '@goodvibes/contracts';
 import { runStatements } from '@goodvibes/sandbox';
 import {
   canonicalNativePushEndpoint,
@@ -30,7 +30,7 @@ import {
 } from './handoff-posture.ts';
 import {
   CompanionTokenManager, expandEffectiveScopeSet, MOD_REMOTE_ACCESS_OWNED_TABLES,
-  NativeContinuationStore, PairingAuthorityStore, type PairingAuthoritySnapshot,
+  NativeContinuationStore, NOT_MORE_THAN_IT_HAS, PairingAuthorityStore, type PairingAuthoritySnapshot,
 } from './pairing-authority.ts';
 import { PushNotifier, type Notice, type NoticeHooks, type PushDispatcherFn, type PushMessage } from './push-notifier.ts';
 import type { PushRequestOptions } from './push-service.ts';
@@ -42,7 +42,7 @@ import {
   probeRelayReachability,
   type RelayReachabilitySnapshot,
 } from './relay-reachability.ts';
-import { PASSKEY_NOT_OFFERED, PASSKEY_NOT_OVER_RELAY, StepUpService } from './step-up-service.ts';
+import { PASSKEY_NOT_OVER_RELAY, StepUpService } from './step-up-service.ts';
 import { decodeCosePublicKey } from './step-up-webauthn.ts';
 
 export * from './handoff-posture.ts';
@@ -94,6 +94,10 @@ export const VAPID_KEYPAIR_SECRET_KEY = 'push.vapid.keypair';
  * included. A device can still never hand out more than it has itself.
  */
 export const DEFAULT_PAIRING_SCOPES = ['session:read', 'session:write', 'admin'] as const;
+
+const NOT_PAIRED_ANY_MORE = 'This device isn\'t paired any more. Pair it again on the computer GoodVibes runs on.';
+const CODE_OF_REMOVED_DEVICE = 'The device this pairing code was made on was removed. Make a new one.';
+const OWN_RELAY_CODES ='A paired device only has to do with its own codes for the relay, and those of devices it pairs.';
 
 /** The reason that stands with a pairing which the device ended itself. */
 export const SIGNED_OUT = 'signed out';
@@ -414,21 +418,13 @@ export class RemoteAccessService {
     let cleanCaller: string | undefined;
     if (callerDeviceId !== undefined) {
       cleanCaller = callerDeviceId.trim();
-      if (!cleanCaller) {
-        throw new Error('Forbidden: paired device caller lacks a valid deviceId');
-      }
-      if (this.isMinterRevoked(cleanCaller)) {
-        throw new Error(`Forbidden: revoked device "${cleanCaller}" cannot mint relay codes`);
-      }
       const callerRow = this.db.query<{ id: string; revoked_at: number | null }, [string]>(
         'SELECT id, revoked_at FROM mod_paired_devices WHERE id = ?',
       ).get(cleanCaller);
-      if (!callerRow || callerRow.revoked_at !== null) {
-        throw new Error(`Forbidden: active paired device "${cleanCaller}" not found`);
-      }
+      if (!callerRow || callerRow.revoked_at !== null || this.isMinterRevoked(cleanCaller)) throw notAllowed(NOT_PAIRED_ANY_MORE);
     }
     if (this.isMinterRevoked(clean)) {
-      throw new Error(`Refused minting relay code for revoked device "${clean}"`);
+      throw new Error('That device was removed, so it gets no code for the relay.');
     }
     if (clean.startsWith('pair_')) {
       const now = this.nowFn();
@@ -436,16 +432,14 @@ export class RemoteAccessService {
         'SELECT consumed_at, expires_at, minted_by FROM mod_pairing_codes WHERE id = ?',
       ).get(clean);
       if (!pairRow || pairRow.consumed_at !== null || pairRow.expires_at <= now) {
-        throw new Error(`Refused minting relay code for invalid, consumed, or expired pairing code "${clean}"`);
+        throw new Error('This pairing code was used already or is too old. Make a new one.');
       }
       if (pairRow.minted_by && this.isMinterRevoked(pairRow.minted_by)) {
-        throw new Error(`Refused minting relay code for pairing code "${clean}" whose minter "${pairRow.minted_by}" is revoked`);
+        throw new Error(CODE_OF_REMOVED_DEVICE);
       }
-      if (cleanCaller !== undefined && pairRow.minted_by !== cleanCaller) {
-        throw new Error(`Forbidden: paired device "${cleanCaller}" cannot mint relay code for pairing code "${clean}"`);
-      }
+      if (cleanCaller !== undefined && pairRow.minted_by !== cleanCaller) throw notAllowed(OWN_RELAY_CODES);
     } else if (cleanCaller !== undefined && clean !== cleanCaller) {
-      throw new Error(`Forbidden: paired device "${cleanCaller}" may only mint relay codes for itself or its own active pairing codes`);
+      throw notAllowed(OWN_RELAY_CODES);
     }
   }
 
@@ -464,7 +458,7 @@ export class RemoteAccessService {
     readonly deleteAttemptKey?: string | undefined;
   } {
     if (input.mintedBy && this.isMinterRevoked(input.mintedBy)) {
-      throw new Error(`Refused creating pairing code for revoked minter "${input.mintedBy}"`);
+      throw notAllowed(NOT_PAIRED_ANY_MORE);
     }
     let deleteAttemptKey: string | undefined;
     if (input.trimmedAttempt) {
@@ -550,7 +544,7 @@ export class RemoteAccessService {
     const offersKey = input.offers ? [...new Set(input.offers)].sort().join('\0') : '';
     const mintedBy = input.mintedBy?.trim() || undefined;
     if (mintedBy && this.isMinterRevoked(mintedBy)) {
-      throw new Error(`Refused creating pairing code for revoked minter "${mintedBy}"`);
+      throw notAllowed(NOT_PAIRED_ANY_MORE);
     }
     const trimmedAttempt = input.attemptId?.trim() || undefined;
     const committed = this.db.transaction(() => this.createPairingCodeTx({
@@ -619,7 +613,7 @@ export class RemoteAccessService {
       throw new Error('Pairing code is invalid, expired, or already used');
     }
     if (consumed.minted_by && this.isMinterRevoked(consumed.minted_by)) {
-      throw new Error(`Pairing code minter "${consumed.minted_by}" has been revoked`);
+      throw new Error(CODE_OF_REMOVED_DEVICE);
     }
     const scopes = JSON.parse(consumed.scopes_json) as string[];
     const offers = consumed.offers_json ? (JSON.parse(consumed.offers_json) as HandoffOfferKind[]) : [];
@@ -702,7 +696,7 @@ export class RemoteAccessService {
     const scopesKey = [...scopes].sort().join('\0');
     const mintedBy = input.mintedBy?.trim() || undefined;
     if (mintedBy && this.isMinterRevoked(mintedBy)) {
-      throw new Error(`Refused creating pairing handoff for revoked minter "${mintedBy}"`);
+      throw notAllowed(NOT_PAIRED_ANY_MORE);
     }
     const offersKey = [...offers].sort().join('\0');
     const trimmedAttempt = input.attemptId?.trim() || undefined;
@@ -949,9 +943,7 @@ export class RemoteAccessService {
     const all = this.relayCodes.list(includeRevoked);
     if (callerDeviceId === undefined) return all;
     const cleanCaller = callerDeviceId.trim();
-    if (!cleanCaller) {
-      throw new Error('Forbidden: paired device caller lacks a valid deviceId');
-    }
+    if (!cleanCaller) throw notAllowed(NOT_PAIRED_ANY_MORE);
     const ownedPairRows = includeRevoked
       ? this.db.query<{ id: string }, [string]>(
           'SELECT id FROM mod_pairing_codes WHERE minted_by = ?',
@@ -972,9 +964,7 @@ export class RemoteAccessService {
       return this.relayCodes.revoke(id);
     }
     const cleanCaller = callerDeviceId.trim();
-    if (!cleanCaller) {
-      throw new Error('Forbidden: paired device caller lacks a valid deviceId');
-    }
+    if (!cleanCaller) throw notAllowed(NOT_PAIRED_ANY_MORE);
     return this.db.transaction(() => {
       const row = this.db.query<{ id: string; device_id: string }, [string]>(
         'SELECT id, device_id FROM mod_relay_codes WHERE id = ?',
@@ -987,9 +977,7 @@ export class RemoteAccessService {
         ).get(row.device_id);
         allowed = pairRow?.minted_by === cleanCaller;
       }
-      if (!allowed) {
-        throw new Error(`Forbidden: paired device "${cleanCaller}" may only revoke its own relay codes`);
-      }
+      if (!allowed) throw notAllowed(OWN_RELAY_CODES);
       return this.relayCodes.revoke(id);
     })();
   }
@@ -1585,36 +1573,25 @@ export function createRemoteAccessModule(
     }
     return service;
   };
-  const assertOwnerOnly = (action: string): void => {
+  const assertOwnerOnly = (): void => {
     const caller = getCallerPrincipal?.();
-    if (caller && caller.kind !== 'owner') {
-      throw new RefusedError('FORBIDDEN', `Forbidden: only the local owner may ${action}`);
-    }
+    if (caller && caller.kind !== 'owner') throw notAllowed(MAY_ONLY.onlyThere);
   };
   const requireCallerDeviceId = (caller: RemoteAccessCallerPrincipal): string => {
     const callerDeviceId = caller.deviceId?.trim();
-    if (!callerDeviceId || callerDeviceId === 'owner') {
-      throw new RefusedError('FORBIDDEN', 'Forbidden: paired device caller lacks a valid deviceId');
-    }
+    // A sign-in has none
+    if (!callerDeviceId || callerDeviceId === 'owner') throw notAllowed(MAY_ONLY.onlyThere);
     return callerDeviceId;
   };
-  const assertNonContinuationCaller = (action: string): RemoteAccessCallerPrincipal | undefined => {
+  const assertNonContinuationCaller = (): RemoteAccessCallerPrincipal | undefined => {
     const caller = getCallerPrincipal?.();
-    if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
-      throw new RefusedError('FORBIDDEN', `Forbidden: short-lived or continuation credentials cannot ${action}`);
-    }
+    if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) throw notAllowed(MAY_ONLY.shortTime);
     return caller;
   };
-  const assertDeviceAccess = (
-    targetDeviceId: string,
-    resourceLabel = 'push subscriptions',
-  ): RemoteAccessCallerPrincipal | undefined => {
+  const assertDeviceAccess = (targetDeviceId: string): RemoteAccessCallerPrincipal | undefined => {
     const caller = getCallerPrincipal?.();
-    if (caller && caller.kind !== 'owner') {
-      const callerDeviceId = requireCallerDeviceId(caller);
-      if (callerDeviceId !== targetDeviceId.trim()) {
-        throw new RefusedError('FORBIDDEN', `Forbidden: paired devices may only manage ${resourceLabel} for their own deviceId`);
-      }
+    if (caller && caller.kind !== 'owner' && requireCallerDeviceId(caller) !== targetDeviceId.trim()) {
+      throw notAllowed('A paired device can only change what belongs to itself. Do it on the computer GoodVibes runs on.');
     }
     return caller;
   };
@@ -1623,9 +1600,7 @@ export function createRemoteAccessModule(
     if (caller && caller.kind !== 'owner') {
       const callerDeviceId = requireCallerDeviceId(caller);
       const requested = requestedMintedBy?.trim();
-      if (requested && requested !== callerDeviceId) {
-        throw new Error(`Forbidden: paired device "${callerDeviceId}" cannot spoof mintedBy "${requested}"`);
-      }
+      if (requested && requested !== callerDeviceId) throw notAllowed('A paired device can only pair another one in its own name.');
       return callerDeviceId;
     }
     return requestedMintedBy?.trim() || undefined;
@@ -1640,14 +1615,10 @@ export function createRemoteAccessModule(
     }
     const callerDeviceId = requireCallerDeviceId(caller);
     const dbInfo = getService().getDeviceScopes(callerDeviceId);
-    if (dbInfo.revoked) {
-      throw new Error(`Forbidden: revoked device "${callerDeviceId}" cannot mint pairing codes`);
-    }
+    if (dbInfo.revoked) throw notAllowed(NOT_PAIRED_ANY_MORE);
     let effectiveCallerScopes: readonly string[] | undefined = caller.scopes;
     if (effectiveCallerScopes === undefined) {
-      if (!dbInfo.active || !dbInfo.scopes) {
-        throw new Error(`Forbidden: paired device "${callerDeviceId}" scopes could not be verified`);
-      }
+      if (!dbInfo.active || !dbInfo.scopes) throw notAllowed(NOT_PAIRED_ANY_MORE);
       effectiveCallerScopes = dbInfo.scopes;
     }
     const effectiveCallerScopesSet = expandEffectiveScopeSet(effectiveCallerScopes);
@@ -1656,18 +1627,11 @@ export function createRemoteAccessModule(
       if (normalized.length === 0) {
         throw new Error('Pairing code must specify at least one scope');
       }
-      const disallowed = normalized.filter((s) => !effectiveCallerScopesSet.has(s));
-      if (disallowed.length > 0) {
-        throw new Error(`Forbidden: requested pairing scopes exceed caller scopes: ${disallowed.join(', ')}`);
-      }
+      if (!normalized.every((s) => effectiveCallerScopesSet.has(s))) throw notAllowed(NOT_MORE_THAN_IT_HAS);
       return normalized;
     }
     const narrowed = defaultScopes.filter((s) => effectiveCallerScopesSet.has(s));
-    if (narrowed.length === 0) {
-      throw new Error(
-        `Forbidden: caller scopes do not permit default pairing scopes (${defaultScopes.join(', ')})`,
-      );
-    }
+    if (narrowed.length === 0) throw notAllowed(NOT_MORE_THAN_IT_HAS);
     return narrowed;
   };
   return defineModule({
@@ -1745,7 +1709,7 @@ export function createRemoteAccessModule(
           scopes: z.array(z.string().min(1)).optional(),
         }).optional(),
         handler: async (p) => {
-          assertNonContinuationCaller('mint pairing QR codes');
+          assertNonContinuationCaller();
           const mintedBy = resolvePairingMintedBy();
           const effectiveScopes = resolvePairingScopesForCaller(p?.scopes, DEFAULT_PAIRING_SCOPES);
           return getService().createPairingQr({
@@ -1762,7 +1726,7 @@ export function createRemoteAccessModule(
         description: 'Mint a short-lived one-time device pairing code',
         inputSchema: z.object({ scopes: z.array(z.string().min(1)).optional(), ttlMs: z.number().int().positive().optional() }).optional(),
         handler: async (p) => {
-          assertNonContinuationCaller('mint pairing codes');
+          assertNonContinuationCaller();
           const mintedBy = resolvePairingMintedBy();
           const effectiveScopes = resolvePairingScopesForCaller(p?.scopes, DEFAULT_PAIRING_SCOPES);
           return getService().createPairingCode({
@@ -1800,7 +1764,7 @@ export function createRemoteAccessModule(
         description: 'Verify a paired device bearer token',
         inputSchema: z.object({ deviceId: z.string().min(1), bearerToken: z.string().min(1) }),
         handler: async (p) => {
-          assertDeviceAccess(p.deviceId, 'paired devices');
+          assertDeviceAccess(p.deviceId);
           return getService().verifyDeviceToken(p.deviceId, p.bearerToken);
         },
       });
@@ -1810,7 +1774,7 @@ export function createRemoteAccessModule(
         description: 'Revoke a paired device and remove its push subscriptions, relay codes, and continuations',
         inputSchema: z.object({ deviceId: z.string().min(1), reason: z.string().optional() }),
         handler: async (p) => {
-          assertDeviceAccess(p.deviceId, 'paired devices');
+          assertDeviceAccess(p.deviceId);
           const revoked = getService().revokeDevice(p.deviceId, p.reason);
           if (revoked) {
             options?.onRelayCodeRevoked?.({ deviceId: p.deviceId });
@@ -1842,7 +1806,7 @@ export function createRemoteAccessModule(
           auth: z.string().min(8).optional(),
         }),
         handler: async (p) => {
-          const caller = assertDeviceAccess(p.deviceId, 'push subscriptions');
+          const caller = assertDeviceAccess(p.deviceId);
           const platform = p.platform ?? 'webpush';
           if (platform === 'webpush' && caller && caller.kind !== 'owner' && (!p.p256dh?.trim() || !p.auth?.trim())) {
             throw new Error('Paired devices must supply RFC 8291 p256dh and auth encryption keys when registering push subscriptions');
@@ -1862,7 +1826,7 @@ export function createRemoteAccessModule(
           topic: z.string().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertDeviceAccess(p.deviceId, 'push subscriptions');
+          assertDeviceAccess(p.deviceId);
           return getService().unregisterPushSubscription(p);
         },
       });
@@ -1882,7 +1846,7 @@ export function createRemoteAccessModule(
           data: z.record(z.string(), z.unknown()).optional(),
         }),
         handler: async (p) => {
-          assertDeviceAccess(p.deviceId, 'push notifications');
+          assertDeviceAccess(p.deviceId);
           return getService().dispatchPush(p);
         },
       });
@@ -1892,7 +1856,7 @@ export function createRemoteAccessModule(
         description: 'Rename an active paired remote device',
         inputSchema: z.object({ deviceId: z.string().min(1), name: z.string().trim().min(1) }),
         handler: async (p) => {
-          assertDeviceAccess(p.deviceId, 'paired devices');
+          assertDeviceAccess(p.deviceId);
           return { renamed: getService().renameDevice(p.deviceId, p.name) };
         },
       });
@@ -1912,8 +1876,8 @@ export function createRemoteAccessModule(
         description: 'Rotate the daemon persistent E2EE relay identity keypair in encrypted secret storage',
         inputSchema: z.object({}).optional(),
         handler: async () => {
-          assertOwnerOnly('rotate the daemon relay identity');
-          assertNonContinuationCaller('rotate the daemon relay identity');
+          assertOwnerOnly();
+          assertNonContinuationCaller();
           const id = await getService().relayIdentity.rotate();
           options?.onRelayIdentityRotated?.();
           return { rendezvousId: id.rendezvousId, publicKeyBase64Url: id.publicKeyBase64Url };
@@ -1930,7 +1894,7 @@ export function createRemoteAccessModule(
           label: z.string().optional(),
         }),
         handler: async (p) => {
-          const caller = assertNonContinuationCaller('mint relay access codes');
+          const caller = assertNonContinuationCaller();
           let callerDeviceId: string | undefined;
           if (caller && caller.kind !== 'owner') {
             callerDeviceId = requireCallerDeviceId(caller);
@@ -2033,12 +1997,12 @@ export function createRemoteAccessModule(
         }),
         handler: async (p) => {
           const svc = getService();
-          const caller = assertNonContinuationCaller('register passkey credentials');
+          const caller = assertNonContinuationCaller();
           const policy = options?.resolveWebAuthnPolicy?.();
           let effectiveRpId: string;
           if (policy) {
             if (p.rpId !== undefined && p.rpId.trim().toLowerCase() !== policy.rpId.toLowerCase()) {
-              throw new Error(`Forbidden: rpId "${p.rpId}" does not match daemon WebAuthn policy ("${policy.rpId}")`);
+              throw new Error(`Passkeys for GoodVibes are made at ${policy.rpId}. Open it there to add one.`);
             }
             effectiveRpId = policy.rpId;
           } else {
@@ -2051,7 +2015,7 @@ export function createRemoteAccessModule(
           if (caller && caller.kind !== 'owner') {
             const callerDeviceId = requireCallerDeviceId(caller);
             if (!svc.stepUp.hasValidRegistrationOffer(callerDeviceId)) {
-              throw new Error(PASSKEY_NOT_OFFERED);
+              throw notAllowed(MAY_ONLY.noPasskeyOffer);
             }
             return svc.stepUp.mintRegistrationChallenge({
               principalId: callerDeviceId,
@@ -2085,13 +2049,13 @@ export function createRemoteAccessModule(
         }),
         handler: async (p) => {
           const svc = getService();
-          const caller = assertNonContinuationCaller('register passkey credentials');
+          const caller = assertNonContinuationCaller();
           const isNonOwner = Boolean(caller && caller.kind !== 'owner');
           let callerDeviceId: string | undefined;
           if (isNonOwner && caller) {
             callerDeviceId = requireCallerDeviceId(caller);
             if (!svc.stepUp.hasValidRegistrationOffer(callerDeviceId)) {
-              throw new Error(PASSKEY_NOT_OFFERED);
+              throw notAllowed(MAY_ONLY.noPasskeyOffer);
             }
           }
           const policy = options?.resolveWebAuthnPolicy?.();
@@ -2127,7 +2091,7 @@ export function createRemoteAccessModule(
             if (p.expectedOrigin !== undefined) {
               const normalizedSupplied = normalizeWebAuthnOrigin(validateHttpBaseUrl(p.expectedOrigin));
               if (!normalizedSupplied || !normalizedAllowed.includes(normalizedSupplied)) {
-                throw new Error(`Forbidden: expectedOrigin "${normalizedSupplied ?? p.expectedOrigin}" is not permitted by daemon WebAuthn policy`);
+                throw new Error(`A passkey can't be added at ${normalizedSupplied ?? p.expectedOrigin}. Open GoodVibes at ${normalizedAllowed.join(' or ')} for that.`);
               }
               effectiveExpectedOrigin = normalizedSupplied;
             } else {
@@ -2169,10 +2133,8 @@ export function createRemoteAccessModule(
         }),
         handler: async (p) => {
           const svc = getService();
-          const caller = assertNonContinuationCaller('register passkey credentials');
-          if (caller && caller.kind !== 'owner') {
-            throw new Error('Forbidden: paired devices must complete the WebAuthn registration ceremony (stepup.registration.begin / stepup.registration.complete)');
-          }
+          const caller = assertNonContinuationCaller();
+          if (caller && caller.kind !== 'owner') throw notAllowed(MAY_ONLY.onlyThere);
           return svc.stepUp.registerCredential({
             ...p,
             viaRelay: options?.isRelayedCaller?.() ?? false,
@@ -2281,14 +2243,12 @@ export function createRemoteAccessModule(
           includeQr: z.boolean().optional(),
         }),
         handler: async (p) => {
-          const caller = assertNonContinuationCaller('create pairing handoffs');
+          const caller = assertNonContinuationCaller();
           const mintedBy = resolvePairingMintedBy(p.mintedBy);
           const effectiveScopes = resolvePairingScopesForCaller(p.scopes, DEFAULT_PAIRING_SCOPES);
           let effectiveOffers = p.offers;
           if (caller && caller.kind !== 'owner') {
-            if (p.offers?.includes('passkey')) {
-              throw new Error('Forbidden: paired devices cannot mint passkey pairing handoff offers');
-            }
+            if (p.offers?.includes('passkey')) throw notAllowed('A passkey can only be offered from the computer GoodVibes runs on.');
             if (!p.offers || p.offers.length === 0) {
               effectiveOffers = ['notifications'];
             }
@@ -2318,10 +2278,8 @@ export function createRemoteAccessModule(
         handler: async (p) => {
           const caller = getCallerPrincipal?.();
           if (p.passkey !== undefined) {
-            assertNonContinuationCaller('register passkey credentials');
-            if (caller && caller.kind !== 'owner') {
-              throw new Error('Forbidden: paired devices must complete the WebAuthn registration ceremony (stepup.registration.begin / stepup.registration.complete)');
-            }
+            assertNonContinuationCaller();
+            if (caller && caller.kind !== 'owner') throw notAllowed(MAY_ONLY.onlyThere);
           }
           return getService().completePairingHandoff({
             ...p,
@@ -2375,7 +2333,7 @@ export function createRemoteAccessModule(
         description: 'Export an integrity-hashed versioned pairing authority snapshot for cluster/companion sync',
         inputSchema: z.object({ includeTokenHashes: z.boolean().optional() }).optional(),
         handler: async (p) => {
-          assertOwnerOnly('export pairing authority snapshots');
+          assertOwnerOnly();
           return getService().authority.exportSnapshot({ includeTokenHashes: p?.includeTokenHashes });
         },
       });
@@ -2414,8 +2372,8 @@ export function createRemoteAccessModule(
           signature: z.string().min(64).optional(),
         }),
         handler: async (p) => {
-          assertOwnerOnly('apply pairing authority snapshots');
-          assertNonContinuationCaller('apply pairing authority snapshots');
+          assertOwnerOnly();
+          assertNonContinuationCaller();
           const res = getService().authority.applySnapshot(
             p as PairingAuthoritySnapshot,
             options?.trustedAuthorityIds !== undefined
@@ -2434,8 +2392,8 @@ export function createRemoteAccessModule(
         description: 'Mint a companion operator token for a peer surface',
         inputSchema: z.object({ surface: z.string().min(1), peerId: z.string().optional() }),
         handler: async (p) => {
-          assertOwnerOnly('mint companion operator tokens');
-          assertNonContinuationCaller('mint companion operator tokens');
+          assertOwnerOnly();
+          assertNonContinuationCaller();
           return getService().companionTokens.mint(p);
         },
       });
@@ -2445,8 +2403,8 @@ export function createRemoteAccessModule(
         description: 'Atomically rotate an active companion operator token',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
-          assertOwnerOnly('rotate companion operator tokens');
-          assertNonContinuationCaller('rotate companion operator tokens');
+          assertOwnerOnly();
+          assertNonContinuationCaller();
           return getService().companionTokens.rotate(p.id);
         },
       });
@@ -2456,7 +2414,7 @@ export function createRemoteAccessModule(
         description: 'Revoke a companion operator token',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
-          assertOwnerOnly('revoke companion operator tokens');
+          assertOwnerOnly();
           return { revoked: getService().companionTokens.revoke(p.id) };
         },
       });
@@ -2466,7 +2424,7 @@ export function createRemoteAccessModule(
         description: 'List companion operator tokens (metadata only)',
         inputSchema: z.object({ includeRevoked: z.boolean().optional() }).optional(),
         handler: async (p) => {
-          assertOwnerOnly('list companion operator tokens');
+          assertOwnerOnly();
           return { tokens: getService().companionTokens.list(p?.includeRevoked ?? false) };
         },
       });
@@ -2483,12 +2441,10 @@ export function createRemoteAccessModule(
           ttlMs: z.number().int().positive().optional(),
         }),
         handler: async (p) => {
-          const caller = assertDeviceAccess(p.deviceId, 'continuation tokens');
-          if (caller && caller.kind !== 'owner' && p.deviceId.trim() === 'local-owner') {
-            throw new Error('Forbidden: only the local owner may mint local-owner continuation tokens');
-          }
+          const caller = assertDeviceAccess(p.deviceId);
+          if (caller && caller.kind !== 'owner' && p.deviceId.trim() === 'local-owner') throw notAllowed(MAY_ONLY.onlyThere);
           if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
-            throw new Error('Forbidden: continuation tokens cannot mint further continuation tokens');
+            throw notAllowed('This connection only lasts for a short time, so nothing can be passed on from it.');
           }
           return getService().continuations.mint({
             ...p,

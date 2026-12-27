@@ -214,7 +214,7 @@ describe('regressions', () => {
         headless: true,
       });
       expect(launchRes.ok).toBe(false);
-      expect(launchRes.message ?? '').toMatch(/lacks "admin" scope required for "browser\.launch"/i);
+      expect(launchRes.message ?? '').toMatch(/may only use the chats/);
       expect(existsSync(markerPath)).toBe(false);
 
       // Verify browser.launch IS still reachable by admin/owner (non-existent binary fails inside mod-browser, not auth gate)
@@ -223,7 +223,7 @@ describe('regressions', () => {
         headless: true,
       });
       expect(ownerLaunch.ok).toBe(false);
-      expect(ownerLaunch.message ?? '').not.toMatch(/lacks "admin" scope/i);
+      expect(ownerLaunch.message ?? '').not.toMatch(/may only/);
       expect(existsSync(markerPath)).toBe(false);
     } finally {
       await daemon.stop();

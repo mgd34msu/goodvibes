@@ -152,7 +152,7 @@ describe('Claude Code post-approval updatedInput re-validation', () => {
     const byId = getControlResponseMap(responses);
     for (const id of ['r_arr', 'r_null', 'r_str']) {
       expect(byId.get(id)?.['behavior']).toBe('deny');
-      expect(String(byId.get(id)?.['message'] ?? '')).toMatch(/non-object updatedInput/i);
+      expect(String(byId.get(id)?.['message'] ?? '')).toMatch(/is no list of fields/);
       expect(byId.get(id)?.['updatedInput']).toBeUndefined();
     }
   });
@@ -326,10 +326,10 @@ describe('Claude Code post-approval updatedInput re-validation', () => {
       expect(byId.get(deniedId)?.['behavior']).toBe('deny');
       expect(byId.get(deniedId)?.['updatedInput']).toBeUndefined();
     }
-    expect(String(byId.get('r_unverif_nested')?.['message'] ?? '')).toMatch(/unverifiable/i);
-    expect(String(byId.get('r_esc_read_write')?.['message'] ?? '')).toMatch(/escalated risk class/i);
-    expect(String(byId.get('r_esc_read_exec')?.['message'] ?? '')).toMatch(/escalated risk class/i);
-    expect(String(byId.get('r_esc_bash_write')?.['message'] ?? '')).toMatch(/escalated risk class/i);
+    expect(String(byId.get('r_unverif_nested')?.['message'] ?? '')).toMatch(/can't be checked/i);
+    for (const id of ['r_esc_read_write', 'r_esc_read_exec', 'r_esc_bash_write']) {
+      expect(String(byId.get(id)?.['message'] ?? '')).toMatch(/more than was allowed/i);
+    }
 
     expect(byId.get('r_ok_read')?.['behavior']).toBe('allow');
     expect(byId.get('r_ok_read')?.['updatedInput']).toEqual({ file_path: '/tmp/b.ts' });

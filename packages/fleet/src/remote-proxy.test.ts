@@ -286,14 +286,14 @@ describe('FleetCoordinator remote proxy & guest/non-owner principal isolation', 
           principalKind: 'guest',
           allowedSessionIds: ['sess_shared_room'],
         }),
-      ).toThrow(/guest/i);
+      ).toThrow('may only');
       expect(() =>
         assertPrincipalCanControlNode('owner_private', privateNode, {
           principalKind: 'user',
           principalRole: 'editor',
           allowedSessionIds: ['sess_shared_room'],
         }),
-      ).toThrow(/allowed sessions/i);
+      ).toThrow('may only use its own projects');
       expect(() =>
         assertPrincipalCanControlNode('shared_room', sharedNode, {
           principalKind: 'user',

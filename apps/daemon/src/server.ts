@@ -9,6 +9,8 @@ import {
   firstChars,
   isSwitchOn,
   LOOK_FOR_UPDATES,
+  MAY_ONLY,
+  notAllowed,
   PLUGIN_LOGGED,
   unrefTimer,
   type DriverId,
@@ -925,7 +927,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         const eid = explicitProjectId.trim();
         const found = projects.find((p) => p.id === eid);
         if (!found) {
-          if (allProjects.some((p) => p.id === eid)) throw new Error(`Forbidden: principal cannot access workspace "${eid}" (${contextLabel})`);
+          if (allProjects.some((p) => p.id === eid)) throw notAllowed(MAY_ONLY.projects);
           throw new Error(`Project not found: ${explicitProjectId} (${contextLabel})`);
         }
         return found;

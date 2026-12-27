@@ -4,6 +4,7 @@ import {
   defineModule,
   DriverIdSchema,
   firstChars,
+  notAllowed,
   type DriverId,
   type FleetNodeRecord,
   type GoodVibesModule,
@@ -20,6 +21,8 @@ import {
   isPeerVisibleFleetNode,
   isRemoteFleetNode,
   isRestrictedFleetFilter,
+  notInFleet,
+  notItsChat,
   RESERVED_OBSERVED_ID_RE,
   RESERVED_SERVICE_ID_RE,
   sessionAllowedByList,
@@ -121,6 +124,7 @@ const RESERVED_ENGINE_MANAGED_ID_RE = /^(?:session:|turn_|sub_|svc_)/i;
 const MAX_LIVE_FLEET_NODES = 256;
 const MAX_LIVE_FLEET_NODES_PER_SESSION = 32;
 const MAX_LIVE_FLEET_NODES_PER_PRINCIPAL = 32;
+const tooManyAtWork = (most: number, where: string): string => `${most} are at work ${where} already. Clear those that are done first.`;
 const MAX_FLEET_LABEL_CHARS = 200;
 const MAX_CONTROL_FAILURE_CHARS = 300;
 
@@ -2382,79 +2386,63 @@ export function createFleetModule(
             throw new Error('Only background-service fleet nodes may set isBackgroundService=true');
           }
           const readFilter = options?.resolveReadFilter?.();
-          if (isGuestPrincipalFilter(readFilter)) {
-            throw new Error('Forbidden: guest principals cannot register fleet nodes');
-          }
           const isRestrictedCaller = isRestrictedFleetFilter(readFilter);
-          if (isRestrictedCaller && (p.kind === 'background-service' || p.kind === 'external-harness')) {
-            throw new Error(`Forbidden: only admin principals may register ${p.kind} fleet nodes`);
-          }
-          if (isRestrictedCaller && p.state === 'awaiting-approval') {
-            throw new Error('Forbidden: only admin principals may register fleet nodes in awaiting-approval state');
-          }
           const existing = p.id !== undefined ? fleet.getProcessNode(p.id) : undefined;
-          if (existing && isRestrictedCaller && isHostGlobalFleetNode(existing)) {
-            throw new Error(`Forbidden: only admin principals may update ${existing.kind} fleet nodes`);
+          if (
+            isGuestPrincipalFilter(readFilter)
+            || (isRestrictedCaller && (
+              p.kind === 'background-service' || p.kind === 'external-harness' || p.state === 'awaiting-approval'
+              || (existing && isHostGlobalFleetNode(existing))
+            ))
+          ) {
+            throw notInFleet(readFilter);
           }
           if (isNonOwnerUserPrincipalFilter(readFilter)) {
             const hasScope = readFilter?.sessionId !== undefined || readFilter?.allowedSessionIds !== undefined;
-            if (!hasScope || !p.sessionId) {
-              throw new Error('Forbidden: this sign-in can only add what runs in one of its chats');
-            }
+            if (!hasScope || !p.sessionId) throw notAllowed('This connection can only add what runs in one of its chats.');
           }
           const parentNode = p.parentId !== undefined ? fleet.getProcessNode(p.parentId) : undefined;
           if (
             isRestrictedCaller && p.parentId !== undefined
             && (RESERVED_OBSERVED_ID_RE.test(p.parentId) || RESERVED_SERVICE_ID_RE.test(p.parentId) || (parentNode && isHostGlobalFleetNode(parentNode)))
           ) {
-            throw new Error('Forbidden: restricted principals cannot attach fleet nodes to host-global or service parents');
+            throw notInFleet(readFilter);
           }
           const parentSidFromId =
             p.parentId !== undefined && p.parentId.startsWith('session:') && p.parentId.length > 'session:'.length
               ? p.parentId.slice('session:'.length)
               : undefined;
           if (readFilter?.allowedSessionIds !== undefined) {
-            if (!sessionAllowedByList(p.sessionId, readFilter.allowedSessionIds)) {
-              throw new Error('Forbidden: principal may only register fleet nodes within allowed sessions');
-            }
-            if (existing && !sessionAllowedByList(existing.sessionId, readFilter.allowedSessionIds)) {
-              throw new Error('Forbidden: cannot update fleet node outside caller allowed sessions');
+            if (
+              !sessionAllowedByList(p.sessionId, readFilter.allowedSessionIds)
+              || (existing && !sessionAllowedByList(existing.sessionId, readFilter.allowedSessionIds))
+            ) {
+              throw notItsChat(readFilter);
             }
             if (p.parentId !== undefined) {
               const parentAllowed = parentNode
                 ? sessionAllowedByList(parentNode.sessionId, readFilter.allowedSessionIds)
                   && (!isRestrictedCaller || !isHostGlobalFleetNode(parentNode))
                 : parentSidFromId !== undefined && sessionAllowedByList(parentSidFromId, readFilter.allowedSessionIds);
-              if (!parentAllowed) {
-                throw new Error('Forbidden: parentId must reference a fleet node or session within allowed sessions');
-              }
+              if (!parentAllowed) throw notItsChat(readFilter);
             }
           }
           if (readFilter?.sessionId !== undefined) {
-            if (p.sessionId !== readFilter.sessionId) {
-              throw new Error('Forbidden: session-scoped principal may only register fleet nodes bound to its own session');
-            }
-            if (existing && existing.sessionId !== readFilter.sessionId) {
-              throw new Error('Forbidden: cannot update fleet node outside caller session scope');
-            }
+            if (p.sessionId !== readFilter.sessionId || (existing && existing.sessionId !== readFilter.sessionId)) throw notItsChat(readFilter);
             if (p.parentId !== undefined) {
               const parentAllowed = parentNode
                 ? parentNode.sessionId === readFilter.sessionId && !isHostGlobalFleetNode(parentNode)
                 : parentSidFromId === readFilter.sessionId;
-              if (!parentAllowed) {
-                throw new Error('Forbidden: parentId must reference a fleet node or session within caller session scope');
-              }
+              if (!parentAllowed) throw notItsChat(readFilter);
             }
           }
           if (readFilter?.isPeer === true) {
-            if (!p.sessionId) {
-              throw new Error('Forbidden: peer principals must bind registered fleet nodes to a sessionId');
-            }
-            if (existing && !isPeerVisibleFleetNode(existing)) {
-              throw new Error('Forbidden: peer principals may only update session-bound non-host fleet nodes');
-            }
-            if (p.parentId !== undefined && (RESERVED_OBSERVED_ID_RE.test(p.parentId) || RESERVED_SERVICE_ID_RE.test(p.parentId) || (parentNode && !isPeerVisibleFleetNode(parentNode)))) {
-              throw new Error('Forbidden: peer principals may only attach fleet nodes to session-bound non-host parents');
+            if (!p.sessionId) throw notAllowed('Another computer can only add what runs in a chat (sessionId).');
+            if (
+              (existing && !isPeerVisibleFleetNode(existing))
+              || (p.parentId !== undefined && (RESERVED_OBSERVED_ID_RE.test(p.parentId) || RESERVED_SERVICE_ID_RE.test(p.parentId) || (parentNode && !isPeerVisibleFleetNode(parentNode))))
+            ) {
+              throw notInFleet(readFilter);
             }
           }
           if (p.kind === 'session' && !existing) {
@@ -2466,22 +2454,18 @@ export function createFleetModule(
           if (!existing) {
             const allLiveNodes = fleet.listNodes(true);
             if (allLiveNodes.length >= MAX_LIVE_FLEET_NODES) {
-              throw new Error(`Maximum live fleet nodes (${MAX_LIVE_FLEET_NODES}) reached; clean finished nodes first`);
+              throw new Error(tooManyAtWork(MAX_LIVE_FLEET_NODES, 'here'));
             }
             if (p.sessionId !== undefined) {
               const sessionNodeCount = allLiveNodes.filter((n) => n.sessionId === p.sessionId).length;
               if (sessionNodeCount >= MAX_LIVE_FLEET_NODES_PER_SESSION) {
-                throw new Error(
-                  `Maximum live fleet nodes per session (${MAX_LIVE_FLEET_NODES_PER_SESSION}) reached for session "${p.sessionId}"; clean finished nodes first`,
-                );
+                throw new Error(tooManyAtWork(MAX_LIVE_FLEET_NODES_PER_SESSION, 'for this chat'));
               }
             }
             if (principalBucket !== undefined) {
               const principalNodes = getLivePrincipalNodes(principalBucket);
               if (principalNodes.size >= MAX_LIVE_FLEET_NODES_PER_PRINCIPAL) {
-                throw new Error(
-                  `Maximum live fleet nodes per principal (${MAX_LIVE_FLEET_NODES_PER_PRINCIPAL}) reached; clean finished nodes first`,
-                );
+                throw new Error(tooManyAtWork(MAX_LIVE_FLEET_NODES_PER_PRINCIPAL, 'from this connection'));
               }
             }
           }
@@ -2565,9 +2549,7 @@ export function createFleetModule(
         inputSchema: z.object({}).optional(),
         handler: async () => {
           const readFilter = options?.resolveReadFilter?.();
-          if (isRestrictedFleetFilter(readFilter)) {
-            throw new Error('Forbidden: only admin principals may clean finished fleet nodes');
-          }
+          if (isRestrictedFleetFilter(readFilter)) throw notInFleet(readFilter);
           return { cleaned: fleet.cleanFinishedNodes() };
         },
       });

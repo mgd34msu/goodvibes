@@ -5,7 +5,7 @@ import type { NetworkInterfaceInfo } from 'node:os';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { defineModule, getEventDomain, ledFromChannel, type EventEnvelope } from '@goodvibes/contracts';
+import { defineModule, getEventDomain, ledFromChannel, MAY_ONLY, type EventEnvelope } from '@goodvibes/contracts';
 import type { AgentDriver, DriverMcpServerSpec, DriverSessionOptions } from '@goodvibes/driver-core';
 import { describeSummary, NativeAgentDriver, ProviderHttpError, type CompactableMessage } from '@goodvibes/driver-native';
 import { isoTime, SqliteDecisionLog } from '@goodvibes/judgment';
@@ -2716,7 +2716,7 @@ describe('origin and transport security', () => {
         worktreePath: outsideDir,
       });
       expect(peerCreateWt.ok).toBe(false);
-      expect(peerCreateWt.message ?? '').toMatch(/forbidden|worktreePath/i);
+      expect(peerCreateWt.message ?? '').toBe(MAY_ONLY.ofOtherComputer);
 
       const peerCreatePrompt = await callRpc(daemon.url, peerToken, 'session.create', {
         projectId: proj.id,
@@ -2724,7 +2724,7 @@ describe('origin and transport security', () => {
         systemPrompt: 'Override instructions',
       });
       expect(peerCreatePrompt.ok).toBe(false);
-      expect(peerCreatePrompt.message ?? '').toMatch(/forbidden|systemPrompt/i);
+      expect(peerCreatePrompt.message ?? '').toBe(MAY_ONLY.ofOtherComputer);
 
       const peerCreateParty = await callRpc(daemon.url, peerToken, 'session.create', {
         projectId: proj.id,
@@ -2732,7 +2732,7 @@ describe('origin and transport security', () => {
         turnInputParty: { party: 'owner' },
       });
       expect(peerCreateParty.ok).toBe(false);
-      expect(peerCreateParty.message ?? '').toMatch(/forbidden|turnInputParty/i);
+      expect(peerCreateParty.message ?? '').toBe(MAY_ONLY.ofOtherComputer);
 
       // Valid peer session.create succeeds, and peer session.update with worktreePath is rejected
       const peerCreated = await callRpc<{ id: string }>(daemon.url, peerToken, 'session.create', {
@@ -2747,7 +2747,7 @@ describe('origin and transport security', () => {
         worktreePath: outsideDir,
       });
       expect(peerUpdWt.ok).toBe(false);
-      expect(peerUpdWt.message ?? '').toMatch(/forbidden|worktreePath/i);
+      expect(peerUpdWt.message ?? '').toBe(MAY_ONLY.ofOtherComputer);
 
       // 2. Non-admin paired device (no '*' or 'admin' scope) cannot escape project.path via worktreePath
       const codeRes = await callRpc<{ code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', {
@@ -3558,7 +3558,7 @@ describe('origin and transport security', () => {
       for (const devTok of [rwToken, starToken]) {
         const outsideFiles = await callRpc(daemon.url, devTok, 'workspace.files', { cwd: outsideDir });
         expect(outsideFiles.ok).toBe(false);
-        expect(outsideFiles.message ?? '').toMatch(/forbidden|registered project/i);
+        expect(outsideFiles.message ?? '').toMatch(/in none of the projects/);
 
         const projFiles = await callRpc<{ files: string[] }>(daemon.url, devTok, 'workspace.files', { cwd: projDir });
         expect(projFiles.ok).toBe(true);
@@ -3698,7 +3698,7 @@ describe('origin and transport security', () => {
         restoreWorkspace: true,
       });
       expect(peerRestore.ok).toBe(false);
-      expect(peerRestore.message ?? '').toMatch(/forbidden|restore/i);
+      expect(peerRestore.message ?? '').toBe(MAY_ONLY.ofOtherComputer);
       expect(readFileSync(trackedFile, 'utf8')).toBe('v3-owner-precious-edit\n');
       expect(daemon.sink.listMessages(sess.id).length).toBe(msgs.length);
 
@@ -3709,7 +3709,7 @@ describe('origin and transport security', () => {
         restoreWorkspace: true,
       });
       expect(devRestore.ok).toBe(false);
-      expect(devRestore.message ?? '').toMatch(/forbidden|restore/i);
+      expect(devRestore.message ?? '').toMatch(/may only use the chats/);
       expect(readFileSync(trackedFile, 'utf8')).toBe('v3-owner-precious-edit\n');
 
       // 3. Peer link rewind WITHOUT restoreWorkspace succeeds and leaves the session's level alone
@@ -4141,7 +4141,7 @@ describe('origin and transport security', () => {
         extraEndpoints: [{ baseUrl: 'http://127.0.0.1:1/v1' }],
       });
       expect(deniedExtra.ok).toBe(false);
-      expect(deniedExtra.message ?? '').toMatch(/forbidden|network/i);
+      expect(deniedExtra.message ?? '').toMatch(/may only/);
 
       // 2. Read-only device still allowed default local discovery (no extraEndpoints)
       const okDefault = await callRpc<{ runtimes: unknown[] }>(daemon.url, readOnlyToken, 'providers.discoverLocal', {
@@ -4358,7 +4358,7 @@ describe('origin and transport security', () => {
             { method: 'github.commit', params: { cwd: outsideRepo, message: 'unauthorized outside gh commit' } },
           ];
           for (const chk of outsideChecks) {
-            const why = devTok === starToken && chk.method.endsWith('.commit') ? /lacks "exec" scope/ : /forbidden|registered project/i;
+            const why = devTok === starToken && chk.method.endsWith('.commit') ? /may only use the chats/ : /in none of the projects/;
             const httpRes = await callRpc(daemon.url, devTok, chk.method, chk.params);
             expect(httpRes.ok).toBe(false);
             expect(httpRes.message ?? '').toMatch(why);
@@ -4495,7 +4495,7 @@ describe('origin and transport security', () => {
       const err1 = await err1Wait;
       await pong1Wait;
       expect(err1['code']).toBe('FORBIDDEN');
-      expect(String(err1['message'] ?? '')).toMatch(/restricted event domains/i);
+      expect(err1['message']).toBe(MAY_ONLY.ofOtherComputer);
       expect(received.some((f) => f['kind'] === 'snapshot')).toBe(false);
 
       // 2. Multi-chunk split restricted subscribe (`domains: ["preview"]`) -> FORBIDDEN, still NO snapshot
@@ -4819,12 +4819,12 @@ describe('origin and transport security', () => {
       });
       expect(evalRes.status).toBe(403);
       expect(evalRes.body.ok).toBe(false);
-      expect(evalRes.body.message ?? '').toMatch(/lacks "admin" scope required for "browser\.evaluate"/i);
+      expect(evalRes.body.message ?? '').toMatch(/may only/);
 
       const launchRes = await rawRpc(deviceToken, 'browser.launch', { headless: true });
       expect(launchRes.status).toBe(403);
       expect(launchRes.body.ok).toBe(false);
-      expect(launchRes.body.message ?? '').toMatch(/lacks "admin" scope required for "browser\.launch"/i);
+      expect(launchRes.body.message ?? '').toMatch(/may only/);
 
       // Owner passes auth gate on browser.evaluate (fails inside mod-browser with unknown page, NOT 403)
       const ownerEval = await rawRpc(daemon.token, 'browser.evaluate', {
@@ -4832,7 +4832,7 @@ describe('origin and transport security', () => {
         expression: '1 + 1',
       });
       expect(ownerEval.status).not.toBe(403);
-      expect(ownerEval.body.message ?? '').not.toMatch(/lacks "admin" scope/i);
+      expect(ownerEval.body.message ?? '').not.toMatch(/may only/);
 
       // 1b. Area 6 R30 P2-1 & R31 P1-1/P1-3: promoted payments & browser page-access RPCs require 'admin' scope (HTTP 403)
       const adminCases: Array<[string, Record<string, unknown>]> = [
@@ -4857,7 +4857,7 @@ describe('origin and transport security', () => {
         const res = await rawRpc(deviceToken, method, params);
         expect(res.status).toBe(403);
         expect(res.body.ok).toBe(false);
-        expect(res.body.message ?? '').toMatch(new RegExp(`lacks "admin" scope required for "${method.replace(/\./g, '\\.')}"`, 'i'));
+        expect(res.body.message ?? '').toMatch(/may only/);
       }
 
       // Positive control: owner can invoke reclassified System One RPC
@@ -4943,7 +4943,7 @@ describe('origin and transport security', () => {
         const res = await rawRpc(deviceToken, method, params);
         expect(res.status).toBe(403);
         expect(res.body.ok).toBe(false);
-        expect(res.body.message ?? '').toMatch(new RegExp(`lacks "admin" scope required for "${method.replace(/\./g, '\\.')}"`, 'i'));
+        expect(res.body.message ?? '').toMatch(/may only/);
       }
 
       // Positive control: owner loopback token retains full admin access
@@ -5069,7 +5069,7 @@ describe('origin and transport security', () => {
       expect(anonDeniedResp.status).toBe(403);
       const anonDeniedBody = (await anonDeniedResp.json()) as { ok: boolean; message?: string };
       expect(anonDeniedBody.ok).toBe(false);
-      expect(anonDeniedBody.message ?? '').toMatch(/lacks "admin" scope required for "owner\.anonymize"/i);
+      expect(anonDeniedBody.message ?? '').toMatch(/may only/);
 
       // Positive control: owner loopback token can call owner.anonymize
       const anonOwner = await callRpc<{ anonymized: string }>(daemon.url, daemon.token, 'owner.anonymize', {
@@ -5442,7 +5442,7 @@ describe('origin and transport security', () => {
         const body = (await resp.json()) as { ok: boolean; message?: string };
         expect(resp.status).toBe(403);
         expect(body.ok).toBe(false);
-        expect(body.message ?? '').toMatch(new RegExp(`lacks "admin" scope required for "${method.replace(/\./g, '\\.')}"`, 'i'));
+        expect(body.message ?? '').toMatch(/may only/);
       }
 
       // 5. P2-2: Non-owner session with EMPTY taintLedger is unconditionally refused on all 4 payment mutation/checkout RPCs
@@ -5623,7 +5623,7 @@ describe('origin and transport security', () => {
         const res = await rawRpc(deviceToken, method, params);
         expect(res.status, `${method} must return HTTP 403`).toBe(403);
         expect(res.body.ok).toBe(false);
-        expect(res.body.message ?? '').toMatch(/lacks "admin" scope/i);
+        expect(res.body.message ?? '').toMatch(/may only/);
       }
 
       // 2. P2-3: All 5 remaining hook lifecycle stages fire live when registered
@@ -5828,7 +5828,7 @@ describe('origin and transport security', () => {
         const res = await rawRpc(deviceToken, method, params);
         expect(res.status, `${method} must return 403`).toBe(403);
         expect(res.body.ok).toBe(false);
-        expect(res.body.message ?? '').toMatch(new RegExp(`lacks "admin" scope required for "${method.replace(/\./g, '\\.')}"`, 'i'));
+        expect(res.body.message ?? '').toMatch(/may only/);
       }
 
       // scoped voice status & spoken-TTS read RPCs are allowed for paired devices with session:read

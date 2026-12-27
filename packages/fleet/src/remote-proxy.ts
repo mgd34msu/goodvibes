@@ -1,4 +1,4 @@
-import type { DriverId, FleetNodeRecord } from '@goodvibes/contracts';
+import { MAY_ONLY, notAllowed, type DriverId, type FleetNodeRecord, type RefusedError } from '@goodvibes/contracts';
 
 export type ProcessState =
   | 'running'
@@ -117,7 +117,15 @@ export interface FleetReadFilterOptions {
   readonly principalKey?: string | undefined;
   /** What takes this machine's paths and the owner's details out of the text for devices with limited rights. */
   readonly redactText?: ((text: string) => string) | undefined;
+  /** What a person reads who may not do something here. */
+  readonly whyNot?: string | undefined;
 }
+
+export const notInFleet = (filter: FleetReadFilterOptions | undefined): RefusedError => notAllowed(filter?.whyNot ?? MAY_ONLY.chats);
+
+/** For what runs in a chat that isn't among those of the caller. */
+export const notItsChat = (filter: FleetReadFilterOptions): RefusedError =>
+  filter.sessionId === undefined ? notAllowed(MAY_ONLY.projects) : notInFleet(filter);
 
 export const RESERVED_OBSERVED_ID_RE = /^obs_/i;
 export const RESERVED_SERVICE_ID_RE = /^svc_/i;
@@ -354,33 +362,24 @@ export function assertPrincipalCanControlNode(
   readFilter: FleetReadFilterOptions | undefined,
 ): void {
   if (!readFilter) return;
-  if (isGuestPrincipalFilter(readFilter)) {
-    throw new Error('Forbidden: guest principals cannot control fleet nodes');
-  }
   const isRestrictedCaller = isRestrictedFleetFilter(readFilter);
-  if (isRestrictedCaller && (RESERVED_OBSERVED_ID_RE.test(nodeId) || RESERVED_SERVICE_ID_RE.test(nodeId))) {
-    throw new Error('Forbidden: only admin principals may control host-observed or background-service fleet nodes');
+  if (
+    isGuestPrincipalFilter(readFilter)
+    || (isRestrictedCaller && (RESERVED_OBSERVED_ID_RE.test(nodeId) || RESERVED_SERVICE_ID_RE.test(nodeId)))
+  ) {
+    throw notInFleet(readFilter);
   }
   if (!target) return;
-  if (isRestrictedCaller && isHostGlobalFleetNode(target)) {
-    throw new Error(`Forbidden: only admin principals may control ${target.kind} fleet nodes`);
-  }
+  if (isRestrictedCaller && isHostGlobalFleetNode(target)) throw notInFleet(readFilter);
   if (isNonOwnerUserPrincipalFilter(readFilter)) {
     const hasExplicitScope = readFilter.sessionId !== undefined || readFilter.allowedSessionIds !== undefined;
-    if (!hasExplicitScope || !target.sessionId) {
-      throw new Error('Forbidden: this sign-in can only control what runs in its chats');
-    }
-  }
-  if (readFilter.sessionId !== undefined && target.sessionId !== readFilter.sessionId) {
-    throw new Error('Forbidden: session-scoped principal may only control fleet nodes bound to its own session');
+    if (!hasExplicitScope || !target.sessionId) throw notAllowed('This connection can only control what runs in its chats.');
   }
   if (
-    readFilter.allowedSessionIds !== undefined
-    && !sessionAllowedByList(target.sessionId, readFilter.allowedSessionIds)
+    (readFilter.sessionId !== undefined && target.sessionId !== readFilter.sessionId)
+    || (readFilter.allowedSessionIds !== undefined && !sessionAllowedByList(target.sessionId, readFilter.allowedSessionIds))
   ) {
-    throw new Error('Forbidden: principal may only control fleet nodes within allowed sessions');
+    throw notItsChat(readFilter);
   }
-  if (readFilter.isPeer === true && !isPeerVisibleFleetNode(target)) {
-    throw new Error('Forbidden: peer principals may only control session-bound non-host fleet nodes');
-  }
+  if (readFilter.isPeer === true && !isPeerVisibleFleetNode(target)) throw notInFleet(readFilter);
 }

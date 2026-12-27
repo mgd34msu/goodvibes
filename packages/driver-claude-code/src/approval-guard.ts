@@ -1,5 +1,5 @@
 import { stripVTControlCharacters } from 'node:util';
-import { ledSoOnly, type RiskClass } from '@goodvibes/contracts';
+import { ledSoOnly, notRunUnchecked, type RiskClass } from '@goodvibes/contracts';
 import {
   extractHarnessApprovalTargets,
   hasHarnessWritePayload,
@@ -189,7 +189,7 @@ export function evaluateClaudeCanUseToolRequest(params: {
   });
   let unverifiableReason = extracted.unverifiableReason;
   if (params.rawInputUnknown !== undefined && !parsedInput) {
-    unverifiableReason = 'Claude can_use_tool input is not a plain object';
+    unverifiableReason = 'its input is no list of fields.';
   }
   const targetPaths = [...new Set([...extracted.targetPaths, ...extractTargetPathsFromToolInput(toolInput)])];
   const cmd = extracted.primaryCommand;
@@ -234,7 +234,7 @@ export function evaluateClaudeCanUseToolRequest(params: {
     params.isNonOwnerSession && (riskClass !== 'read' || Boolean(unverifiableReason));
   const hardDenyReason = driverHardDeny
     ? (unverifiableReason
-      ? `Blocked unverifiable tool input: ${unverifiableReason}`
+      ? notRunUnchecked(unverifiableReason)
       : ledSoOnly('read'))
     : undefined;
 
@@ -258,11 +258,11 @@ export function validateClaudeUpdatedToolInput(params: {
   | { readonly ok: false; readonly denyReason: string } {
   const parsedUpdated = asPlainRecord(params.updatedInput);
   if (!parsedUpdated) {
-    return { ok: false, denyReason: 'Blocked invalid non-object updatedInput' };
+    return { ok: false, denyReason: notRunUnchecked('the input it was changed to is no list of fields.') };
   }
   const clonedUpdated = cloneStrictPlainValue(parsedUpdated, new WeakSet<object>(), 0);
   if (!clonedUpdated.ok) {
-    return { ok: false, denyReason: `Blocked invalid updatedInput: ${clonedUpdated.reason}` };
+    return { ok: false, denyReason: notRunUnchecked(`the input it was changed to ${clonedUpdated.reason}.`) };
   }
   const safeUpdated = clonedUpdated.value as Record<string, unknown>;
   const updatedExtracted = extractHarnessApprovalTargets({
@@ -284,10 +284,10 @@ export function validateClaudeUpdatedToolInput(params: {
 
   if (postUpdateHardDeny) {
     const denyReason = updatedUnverifiableReason
-      ? `Blocked unverifiable rewritten tool input: ${updatedUnverifiableReason}`
+      ? notRunUnchecked(updatedUnverifiableReason)
       : params.isNonOwnerSession && updatedRiskClass !== 'read'
         ? ledSoOnly('read')
-        : `Blocked rewritten tool input: escalated risk class from "${params.initialRiskClass}" to "${updatedRiskClass}"`;
+        : 'With the input it was changed to, this would do more than was allowed, so it was not run.';
     return { ok: false, denyReason };
   }
 

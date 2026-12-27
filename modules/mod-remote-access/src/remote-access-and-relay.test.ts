@@ -890,7 +890,7 @@ describe('mod-remote-access', () => {
         principalId: 'op-2',
         targetSurface: 'desktop',
         scopes: ['admin'], // exceeds child's ['session:read']
-      })).toThrow(/exceed parent device scopes/i);
+      })).toThrow(/more rights than it has/);
 
       const cont1 = replica.continuations.mint({
         deviceId: parent.device.id,
@@ -903,7 +903,7 @@ describe('mod-remote-access', () => {
       expect(redeemedCont.sessionId).toBe('sess-42');
       expect(redeemedCont.scopes).toEqual(['session:read']);
       // Replay of continuation fails
-      expect(() => replica.continuations.redeem(cont1.continuationToken)).toThrow(/invalid|expired|already used/i);
+      expect(() => replica.continuations.redeem(cont1.continuationToken)).toThrow(/used already/);
 
       // Mint a second pending continuation to prove synced revocation invalidates it!
       const contPending = replica.continuations.mint({
@@ -1240,7 +1240,7 @@ describe('mod-remote-access', () => {
           deviceId: devA.device.id,
           name: 'Revoked Device',
           relayUrl: 'wss://relay.example.test/ws',
-        })).rejects.toThrow(/revoked/i);
+        })).rejects.toThrow(/That device was removed/);
 
         // P2-8: pairing.guidedHttps & inspectGuidedHttps reject shell metacharacters in host
         await expect(inspectGuidedHttps({ host: 'evil.local; rm -rf /' })).rejects.toThrow(/invalid/i);
@@ -2078,9 +2078,9 @@ describe('mod-remote-access', () => {
           code: unconsumedHandoff.code,
           deviceName: 'LateChild',
           principalId: 'owner',
-        })).toThrow(/invalid|expired|already used|revoked/i);
-        expect(() => svcA.createPairingCode({ mintedBy: devA.device.id })).toThrow(/revoked/i);
-        expect(() => svcA.assertRelayCodeTargetValid(devA.device.id)).toThrow(/revoked/i);
+        })).toThrow(/invalid|expired|already used|was removed/i);
+        expect(() => svcA.createPairingCode({ mintedBy: devA.device.id })).toThrow(/isn't paired any more/);
+        expect(() => svcA.assertRelayCodeTargetValid(devA.device.id)).toThrow(/was removed/);
 
         // Tombstone-only device on Node B: mint unconsumed pairing code with mintedBy = devA.device.id on Node B BEFORE sync
         const codeOnB = svcB.createPairingCode({ mintedBy: devA.device.id, attemptId: 'att-b-1' });
@@ -2093,8 +2093,8 @@ describe('mod-remote-access', () => {
         expect(syncRes.applied).toBe(true);
         expect(svcB.relayCodes.verify(rcOnB.code).valid).toBe(false);
         expect(() => svcB.redeemPairingCode({ code: codeOnB.code, deviceName: 'Sneaky', principalId: 'owner' })).toThrow();
-        expect(() => svcB.createPairingCode({ mintedBy: devA.device.id })).toThrow(/revoked/i);
-        expect(() => svcB.assertRelayCodeTargetValid(devA.device.id)).toThrow(/revoked/i);
+        expect(() => svcB.createPairingCode({ mintedBy: devA.device.id })).toThrow(/isn't paired any more/);
+        expect(() => svcB.assertRelayCodeTargetValid(devA.device.id)).toThrow(/was removed/);
       } finally {
         svcA.dispose();
         svcB.dispose();
@@ -2235,7 +2235,7 @@ describe('mod-remote-access', () => {
           credentialId: 'bad-offcurve',
           publicKeyCoseBase64Url: base64UrlEncode(encodeCoseP256PublicKey(offCurveP256)),
           label: 'Bogus Key',
-        })).toThrow(/valid point|malformed-cose-key/i);
+        })).toThrow(/can't be read/);
       } finally {
         svc.dispose();
         db.close();
@@ -2839,7 +2839,7 @@ describe('mod-remote-access', () => {
           credentialId: 'denied-cred',
           publicKeyCoseBase64Url: cose1,
           label: 'Denied',
-        })).rejects.toThrow(/WebAuthn registration ceremony/i);
+        })).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
         // Device WITH offer MUST use real WebAuthn ceremony (raw stepup.credentials.register is always forbidden!)
         currentCaller = { kind: 'device', deviceId: redeemedWithOffer.device.id };
@@ -2847,7 +2847,7 @@ describe('mod-remote-access', () => {
           credentialId: 'offered-phone-cred',
           publicKeyCoseBase64Url: cose1,
           label: 'Paired Phone Passkey',
-        })).rejects.toThrow(/WebAuthn registration ceremony/i);
+        })).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
         const regBegin = await rpcs.get('stepup.registration.begin')!.handler({
           principalId: redeemedWithOffer.device.id,
@@ -3259,7 +3259,7 @@ describe('mod-remote-access', () => {
             clientDataJSONBase64Url: attA.clientDataJSONBase64Url,
             attestationObjectBase64Url: attA.attestationObjectBase64Url,
           },
-        })).toThrow(/Forbidden/i);
+        })).toThrow(/passkey/i);
         expect(() => svc!.stepUp.completeRegistration({
           challenge: offeredCh.challenge,
           expectedOrigin: 'https://daemon.example.test',
@@ -3268,7 +3268,7 @@ describe('mod-remote-access', () => {
             clientDataJSONBase64Url: attA.clientDataJSONBase64Url,
             attestationObjectBase64Url: attA.attestationObjectBase64Url,
           },
-        })).toThrow(/Forbidden/i);
+        })).toThrow(/passkey/i);
 
         // Owner challenge CANNOT be completed by a paired device
         const ownerCh = svc!.stepUp.mintRegistrationChallenge({
@@ -3285,7 +3285,7 @@ describe('mod-remote-access', () => {
             clientDataJSONBase64Url: attOwner.clientDataJSONBase64Url,
             attestationObjectBase64Url: attOwner.attestationObjectBase64Url,
           },
-        })).toThrow(/Forbidden/i);
+        })).toThrow(/passkey/i);
 
         // RPC policy enforcement: mismatched rpId & untrusted expectedOrigin & UV=false for non-owner all refused!
         currentCaller = { kind: 'device', deviceId: 'dev_A' };
@@ -3293,14 +3293,14 @@ describe('mod-remote-access', () => {
           principalId: 'dev_A',
           rpId: 'evil.example',
           label: 'Evil RP',
-        })).rejects.toThrow(/WebAuthn policy/i);
+        })).rejects.toThrow(/passkey/i);
 
         await expect(rpcs.get('stepup.registration.complete')!.handler({
           challenge: offeredCh.challenge,
           expectedOrigin: 'https://evil.example',
           clientDataJSONBase64Url: attA.clientDataJSONBase64Url,
           attestationObjectBase64Url: attA.attestationObjectBase64Url,
-        })).rejects.toThrow(/WebAuthn policy/i);
+        })).rejects.toThrow(/passkey/i);
 
         // Non-owner cannot bypass UV by passing requireUserVerification: false
         currentCaller = { kind: 'device', deviceId: 'dev_B' };
@@ -3315,7 +3315,7 @@ describe('mod-remote-access', () => {
           clientDataJSONBase64Url: attNoUv.clientDataJSONBase64Url,
           attestationObjectBase64Url: attNoUv.attestationObjectBase64Url,
           requireUserVerification: false,
-        })).rejects.toThrow(/user-not-verified|user verified/i);
+        })).rejects.toThrow(/make sure that it is you/);
 
         // Rightful dev_A completes offeredCh using server policy origin (omitting expectedOrigin!)
         currentCaller = { kind: 'device', deviceId: 'dev_A' };

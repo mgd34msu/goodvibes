@@ -26,6 +26,7 @@ import { join, resolve } from 'node:path';
 export const COMPILED_WORKER_ENTRYPOINTS = [
   'packages/tools-core/src/plugins/plugin-worker-entry.ts',
   'packages/tools-core/src/codemode/sandbox-worker.ts',
+  'packages/tools-core/src/codemode/transpile-worker-entry.ts',
   'packages/tools-core/src/change-worker-entry.ts',
   'packages/tools-core/src/repl/prepare-worker-entry.ts',
   'packages/tools-core/src/code-index/index-search-worker-entry.ts',
@@ -46,6 +47,7 @@ export const COMPILED_WORKER_ENTRYPOINTS = [
 export const EXPECTED_BUNDLED_WORKER_PATHS = [
   'packages/tools-core/src/plugins/plugin-worker-entry.js',
   'packages/tools-core/src/codemode/sandbox-worker.js',
+  'packages/tools-core/src/codemode/transpile-worker-entry.js',
   'packages/tools-core/src/change-worker-entry.js',
   'packages/tools-core/src/repl/prepare-worker-entry.js',
   'packages/tools-core/src/code-index/index-search-worker-entry.js',

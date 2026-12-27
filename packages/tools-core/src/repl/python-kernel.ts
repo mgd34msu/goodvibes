@@ -48,7 +48,6 @@ import { PythonVariables, type PythonProgram, type WhyGone } from './python-vari
 
 export { PTC_FRAME_PREFIX };
 export const DEFAULT_PTC_EVAL_TIMEOUT_MS = 60_000;
-export const MAX_PTC_CODE_BYTES = 256 * 1024;
 
 const FORBIDDEN_RECURSIVE_TOOLS = new Set(['python_ptc', 'codemode']);
 
@@ -360,9 +359,6 @@ export class PythonPtcKernelManager {
 
   async eval(input: PythonPtcEvalInput, ctx: ToolExecutionContext): Promise<PythonPtcEvalResult> {
     assertNoUnconsumedSecretRefs({ code: input.code, bindings: input.bindings }, 'python_ptc input');
-    if (Buffer.byteLength(input.code, 'utf8') > MAX_PTC_CODE_BYTES) {
-      return notRun(`Python PTC code exceeds maximum size (${MAX_PTC_CODE_BYTES} bytes).`);
-    }
 
     for (let attempt = 0; attempt < 4; attempt += 1) {
       if (ctx.signal.aborted) return notRun(ABORTED, true);

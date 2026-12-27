@@ -2,9 +2,12 @@
  * The MCP servers `agy` starts by itself for a profile. A prompt gets the tools of those that are up when
  * it begins and never learns of the others, so the first one waits for them.
  */
-import { readdirSync, readFileSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { askLocalPort } from '@goodvibes/driver-core';
+import { TO_READ } from '@goodvibes/sandbox';
+import { readOwnFile } from './own-folder.ts';
+import type { AntigravityProfilePaths } from './profile.ts';
 
 const WAIT_LIMIT_MS = 10_000;
 /** The answer comes from this machine and costs next to nothing, so it is asked for often. */
@@ -21,14 +24,23 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
-/** Whether there is such a file, and what is in it when that can be read. */
+/**
+ * Whether there is such a file, and what is in it when that can be read. It may be a link, as `agy` follows one too. Of what
+ * is in there, only the names of the servers are taken.
+ */
 function readJson(path: string): { readonly exists: boolean; readonly content?: Record<string, unknown> | undefined } {
   let text: string;
+  let fd: number | undefined;
   try {
-    text = readFileSync(path, 'utf8');
+    fd = openSync(path, TO_READ);
+    // From a pipe, one would wait for good.
+    if (!fstatSync(fd).isFile()) return { exists: true };
+    text = readFileSync(fd, 'utf8');
   } catch (err) {
     const code = err instanceof Error && 'code' in err ? err.code : undefined;
     return { exists: code !== 'ENOENT' && code !== 'ENOTDIR' };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
   try {
     return { exists: true, content: asRecord(JSON.parse(text.replace(/^\uFEFF/, ''))) };
@@ -71,8 +83,9 @@ export function profileMcpServerNames(geminiDir: string): ReadonlySet<string> {
 }
 
 /** The port on this machine where the running `agy` says what its servers are doing. */
-function portInLog(logFile: string): number | undefined {
-  const line = /server\.go.*Language server listening on random port at (\d{1,5}) for HTTP(?!S)/.exec(readFileSync(logFile, 'utf8'));
+function portInLog({ profileDir }: Pick<AntigravityProfilePaths, 'profileDir'>, logFile: string): number | undefined {
+  const log = readOwnFile(profileDir, logFile)?.toString('utf8') ?? '';
+  const line = /server\.go.*Language server listening on random port at (\d{1,5}) for HTTP(?!S)/.exec(log);
   const port = Number(line?.[1]);
   return port >= 1 && port <= 65_535 ? port : undefined;
 }
@@ -109,10 +122,14 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /** Waits until each of the profile's servers has started or failed. Whatever goes wrong only ends the wait. */
-export async function profileMcpServersSettled(geminiDir: string, logFile: string, stopped: AbortSignal): Promise<void> {
+export async function profileMcpServersSettled(
+  paths: Pick<AntigravityProfilePaths, 'profileDir' | 'geminiDir'>,
+  logFile: string,
+  stopped: AbortSignal,
+): Promise<void> {
   try {
-    const names = [...profileMcpServerNames(geminiDir)];
-    const port = names.length > 0 ? portInLog(logFile) : undefined;
+    const names = [...profileMcpServerNames(paths.geminiDir)];
+    const port = names.length > 0 ? portInLog(paths, logFile) : undefined;
     if (port === undefined) return;
     const signal = AbortSignal.any([stopped, AbortSignal.timeout(WAIT_LIMIT_MS)]);
     while (!signal.aborted) {

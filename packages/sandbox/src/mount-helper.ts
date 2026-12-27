@@ -567,7 +567,7 @@ sub close_found {
 # for a folder that many are in.
 sub cover_again {
   my ($c, $is_again, $numbers) = @_;
-  my ($path, $open, $at) = ($c->{path}, -1);
+  my ($path, $open, $at, %way) = ($c->{path}, -1);
   for (0 .. ($is_again ? 1000 : 0)) {
     my $is_closed;
     $at = "$host/real$c->{root}";
@@ -580,11 +580,11 @@ sub cover_again {
       $at .= "/$_";
     }
     $open = open_exactly($at);
-    last unless ($is_closed || $open < 0 && $! == 13) && $is_again && open_way($c);
+    last unless ($is_closed || $open < 0 && $! == 13) && $is_again && open_way($c, \%way);
     syscall($n{close}, $open) if $open >= 0;
     $open = -1;
   }
-  return if $open < 0;
+  return close_way(\%way) if $open < 0;
   my @s = stat "/proc/self/fd/$open";
   my $is_folder = -d _;
   my $seen = "$view$path";
@@ -598,22 +598,34 @@ sub cover_again {
   show($c->{fixed} ? $open : $is_folder ? "$host/empty" : "$host/real/dev/null", $path, 1, $is_apart) unless $is_covered;
   # Under another name it stays out of reach, as it may get its old one back. It is held, so that nothing else has its number.
   syscall($n{close}, $open) unless $is_apart && !$closed{"$s[0] $s[1]"}++;
+  close_way(\%way);
 }
 # The command can close a folder on the way to itself, and to this process with that. What could be read before is opened
-# again. Returns how many have been.
+# again. Returns how many have been, and notes in $way for each what it had, and what it has now.
 sub open_way {
-  my ($c) = @_;
+  my ($c, $way) = @_;
   my ($at, $done) = ("$host/real$c->{root}", 0);
   for (split m{/}, substr $c->{path}, 1 + length $c->{root}) {
     my $open = open_exactly($at);
     last if $open < 0;
-    my $mode = (stat "/proc/self/fd/$open")[2];
+    my $mode = (stat "/proc/self/fd/$open")[2] & 07777;
     my $more = ($c->{was_open}{$at} ? 0500 : 0100) & ~$mode;
-    $done += chmod(($mode | $more) & 07777, "/proc/self/fd/$open") if $more;
+    if ($more && chmod $mode | $more, "/proc/self/fd/$open") { $way->{$at} = [$mode, $mode | $more]; $done += 1 }
     syscall($n{close}, $open);
     $at .= "/$_";
   }
   return $done;
+}
+# Closes these again as the command had, unless it has changed them since. What is in a folder comes first.
+sub close_way {
+  my ($way) = @_;
+  for my $at (sort { length $b <=> length $a } keys %$way) {
+    my $open = open_exactly($at);
+    next if $open < 0;
+    my ($before, $opened) = @{$way->{$at}};
+    chmod $before, "/proc/self/fd/$open" if ((stat "/proc/self/fd/$open")[2] & 07777) == $opened;
+    syscall($n{close}, $open);
+  }
 }
 # The command has opened a folder of the project that was closed: so is the real one, before anything is made there.
 sub open_project {
@@ -1900,6 +1912,7 @@ const closeFound = () => {
 // Every folder on the way is watched, because one of them may be replaced as well. The numbers of the watches save the call
 // for a folder that many are in.
 const coverAgain = (cover, isAgain, numbers) => {
+  const way = new Map();
   let open = -1;
   for (let i = isAgain ? 1000 : 0; i >= 0; i -= 1) {
     let [at, isClosed] = [host + "/real" + cover.root, false];
@@ -1915,11 +1928,11 @@ const coverAgain = (cover, isAgain, numbers) => {
       at += "/" + part;
     }
     open = openExactly(at);
-    if (!(isClosed || (open < 0 && error === 13)) || !isAgain || !openWay(cover)) break;
+    if (!(isClosed || (open < 0 && error === 13)) || !isAgain || !openWay(cover, way)) break;
     if (open >= 0) call("close", open);
     open = -1;
   }
-  if (open < 0) return;
+  if (open < 0) return closeWay(way);
   const s = stat("/proc/self/fd/" + open);
   const seen = view + cover.path;
   const shown = stat(seen);
@@ -1932,21 +1945,34 @@ const coverAgain = (cover, isAgain, numbers) => {
   // Under another name it stays out of reach, as it may get its old one back. It is held, so that nothing else has its number.
   if (isApart && !closed.has(folderKey(s))) closed.add(folderKey(s));
   else call("close", open);
+  closeWay(way);
 };
 // The command can close a folder on the way to itself, and to this process with that. What could be read before is opened
-// again. Returns whether something was closed.
-const openWay = (cover) => {
+// again. Returns whether something was closed, and notes in way for each what it had, and what it has now.
+const openWay = (cover, way) => {
   let [at, isDone] = [host + "/real" + cover.root, false];
   for (const part of cover.path.slice(1 + cover.root.length).split("/")) {
     const open = openExactly(at);
     if (open < 0) break;
     const { permissions } = stat("/proc/self/fd/" + open);
     const more = (cover.wasOpen.has(at) ? 0o500 : 0o100) & ~permissions;
-    if (more) isDone = does("chmod", "/proc/self/fd/" + open, permissions | more) || isDone;
+    if (more && does("chmod", "/proc/self/fd/" + open, permissions | more)) {
+      way.set(at, [permissions, permissions | more]);
+      isDone = true;
+    }
     call("close", open);
     at += "/" + part;
   }
   return isDone;
+};
+// Closes these again as the command had, unless it has changed them since. What is in a folder comes first.
+const closeWay = (way) => {
+  for (const [at, [before, opened]] of [...way].sort(([a], [b]) => b.length - a.length)) {
+    const open = openExactly(at);
+    if (open < 0) continue;
+    if (stat("/proc/self/fd/" + open).permissions === opened) does("chmod", "/proc/self/fd/" + open, before);
+    call("close", open);
+  }
 };
 // The command has opened a folder of the project that was closed: so is the real one, before anything is made there.
 const openProject = () => {

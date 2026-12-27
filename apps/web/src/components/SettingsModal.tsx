@@ -450,7 +450,7 @@ export function SettingsModal(props: {
       const parsed = typeof raw === 'number'
         ? raw
         : (typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN);
-      setStoredToolRounds(Number.isInteger(parsed) && parsed >= 0 && parsed <= 1000 ? String(parsed) : '200');
+      setStoredToolRounds(Number.isInteger(parsed) && parsed >= 0 ? String(parsed) : '200');
     });
     void refreshUsage();
     return () => {

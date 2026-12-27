@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -81,5 +81,24 @@ describe("GoodVibes' own copy of agy", () => {
 
     await new AntigravityOwnCopy(dir, works('1.6.0'), google('1.6.0', second)).fetch(quietly());
     expect(inUse().equals(second)).toBe(true);
+  });
+
+  test('is not written to where a link leads that was put into its folder', async () => {
+    const dir = join(root, 'linked');
+    const mine = join(root, 'mine');
+    mkdirSync(mine);
+    writeFileSync(join(mine, 'key'), 'secret');
+    mkdirSync(join(dir, 'new-1.6.0'), { recursive: true });
+    for (const name of ['download', 'agy']) symlinkSync(join(mine, 'key'), join(dir, 'new-1.6.0', name));
+    const fetched = async (version: string): Promise<string> => {
+      const copy = new AntigravityOwnCopy(dir, works(version), google(version, Buffer.from(version)));
+      await copy.fetch(quietly());
+      return readFileSync(copy.path() ?? '', 'utf8');
+    };
+    expect(await fetched('1.6.0')).toBe('1.6.0');
+    symlinkSync(mine, join(dir, 'new-1.7.0'));
+    expect(await fetched('1.7.0')).toBe('1.7.0');
+    expect(readdirSync(mine)).toEqual(['key']);
+    expect(readFileSync(join(mine, 'key'), 'utf8')).toBe('secret');
   });
 });

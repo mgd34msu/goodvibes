@@ -71,6 +71,7 @@ The menu also opens **Purchases**, which shows [what the agent buys](autonomy-an
 
 - **Move or Save a Chat**: [Move a chat](web-desktop-and-remote.md#moving-and-saving-a-chat) to another computer, save it as a file in your Downloads folder, or take one in from a file. You see how far it is, and can stop it. It goes on when you close the page.
 - **Pull Requests and Issues**: Those of the open project at GitHub, GitLab, Forgejo, Bitbucket and Azure DevOps, with the checks of its branch, except at Azure DevOps. Open or review one, make a new one, enter the token for the service, or look at another repository.
+- **Issues on Jira**: Your open issues, and others that you look for with words, a key or JQL. Make a new one of any type its project has, also a subtask, and enter the address and the token for your Jira.
 - **Board**: What is to be done, being done and finished. Put a card on it, or a pull request or an issue, move it to another column, change its text, take one or give it back, and delete it. What the agent puts there or changes shows up by itself.
 - **Check-ins**: A journal of your days. Write how you are, read what you wrote before, back to the first entry, and delete what you don't want to keep. It is also in the settings, under Workspace.
 - **Proposed Skills**: What GoodVibes would like to keep as a skill. Read it, take it or turn it down.

@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { chatsOf, defineModule, firstChars, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, homeAssistantSignIn, ledFromChannel, readableErrorBody, type SecretChanges, StoppedError } from '@goodvibes/contracts';
+import { chatsOf, defineModule, firstChars, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, homeAssistantSignIn, ledFromChannel, readableErrorBody, type SecretChanges, shortTitle, StoppedError } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -99,6 +99,8 @@ const IN_BETWEEN_STATUS: ReadonlySet<number> = new Set([408, 502, 503, 504, 520,
 /** More than any reason why a request is refused. */
 const MAX_HA_REASON_BYTES = 64 * 1024;
 const MAX_ADDRESS_CHARS = 300;
+/** More than any action needs that is still read before it is approved. */
+const MAX_ACTION_CHARS = 2_000;
 /** Devices the agent gets at a time. */
 const AGENT_DEVICE_ROWS = 60;
 /** Home Assistant tells which room a device is in only through a template. */
@@ -364,6 +366,23 @@ function assertSafeHaEntityId(val: string): string {
   return val;
 }
 
+/** An action with everything it is given: what the user approves on a card is exactly this. */
+function actionLine({ domain = '', service = '', data = {} }: { readonly domain?: string; readonly service?: string; readonly data?: Record<string, unknown> }): string {
+  const given = Object.entries(data).map(([name, value]) => {
+    if (name === 'entity_id') return [value].flat().join(', ');
+    // With spaces, so that a card can break its lines.
+    return `${name} ${typeof value === 'string' ? value : JSON.stringify(value, null, 1).replace(/\n\s*/g, ' ')}`;
+  });
+  return shortTitle(`Home Assistant ${domain}.${service}${given.length > 0 ? `: ${given.join(', ')}` : ''}`, MAX_ACTION_CHARS);
+}
+
+/** Where the user can still run an action that a level started without asking them. The form for it takes a device and nothing else. */
+function whereToConfirm(data: Record<string, unknown>): string {
+  return Object.entries(data).every(([name, value]) => name === 'entity_id' && typeof value === 'string')
+    ? 'They can run it themselves: in the web app under Personal, Home Assistant, Something Else, or in the terminal app under Home Assistant in the menu, Run another action.'
+    : "With these details it can't be entered in the apps. It runs when the user is asked about exactly this call and approves it. Low autonomy asks them, unless a rule they saved lets it through.";
+}
+
 /** Why Home Assistant refused a request, in its own words where it gives some. */
 async function refusalOf(resp: Response): Promise<Error> {
   const said = readableErrorBody((await readBoundedTextStream(resp, MAX_HA_REASON_BYTES)).text);
@@ -553,7 +572,7 @@ export class HomeAssistantClient {
       || (GENERIC_ACTUATION_HA_SERVICES.has(key) && targetsPhysicalSecurityEntity(data));
     if (isPhysicalSecurityCall && ownerConfirmedPhysicalSecurity !== true) {
       throw new Error(
-        `"${key}" of Home Assistant can open, unlock or switch off something that protects the home, directly or through what it starts. It only runs once you confirm it.`,
+        `"${key}" of Home Assistant can open, unlock or switch off something that protects the home, directly or through what it starts. It only runs once the user confirms it. ${whereToConfirm(data)}`,
       );
     }
   }
@@ -1190,19 +1209,19 @@ export function createHomeAssistantModule(
           data: z.record(z.string(), z.unknown()).optional(),
           returnResponse: z.boolean().optional(),
         }),
-        activityLabel: (i) =>
-          `Home Assistant ${(i as { domain?: string; service?: string }).domain ?? ''}.${(i as { service?: string }).service ?? ''}`.slice(0, 120),
+        activityLabel: (i) => actionLine(i as Parameters<typeof actionLine>[0]),
         execute: async (i, toolCtx) => {
           const active = activeClient();
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
             return { output: ledFromChannel(YOUR_HOME), isError: true };
           }
           const p = i as { domain: string; service: string; data?: Record<string, unknown>; returnResponse?: boolean };
-          // LLM tool calls can never self-confirm physical-security actuation; only explicit allowlist or owner RPC can.
           const name = `${p.domain}.${p.service}`;
           try {
             const answer = await active.callService(p.domain, p.service, p.data ?? {}, {
               returnResponse: p.returnResponse,
+              // Only the user can confirm what opens or unlocks something, never the agent or the level.
+              ownerConfirmedPhysicalSecurity: toolCtx.confirmedByUser,
               signal: toolCtx.signal,
               onWaiting: (since) => toolCtx.onProgress?.('Waiting until Home Assistant is done', since),
             }, toolCtx.sessionId);

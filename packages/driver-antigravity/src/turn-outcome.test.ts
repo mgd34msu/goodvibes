@@ -11,7 +11,7 @@ const root = mkdtempSync(join(tmpdir(), 'gv-agy-outcome-'));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 const geminiDir = join(root, 'gemini');
 const appDataDir = join(geminiDir, 'antigravity-acp');
-const paths = { geminiDir, appDataDir };
+const paths = { profileDir: root, geminiDir, appDataDir };
 
 const MESSAGE = 14;
 const ANSWER = 15;

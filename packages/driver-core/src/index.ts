@@ -205,6 +205,8 @@ export interface DriverApprovalOutcome {
   readonly reason?: string | undefined;
   /** The user said no; it is missing when something else refused. */
   readonly deniedByUser?: true | undefined;
+  /** The user approved exactly this call; it is missing when something else let it run. */
+  readonly confirmedByUser?: true | undefined;
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
   readonly additionalContext?: string | undefined;
   readonly isolateNetwork?: boolean | undefined;

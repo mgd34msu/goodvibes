@@ -92,7 +92,7 @@ import {
   useThinkingByMessage,
 } from '../lib/client-store.ts';
 import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
-import { captureDesktopScreenshot, type DesktopScreenshotResult } from '../lib/desktop-actions.ts';
+import { captureDesktopScreenshot } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, noteAnswered, settleSending, useDraft, type DraftFile, type Edited, type Sending } from '../lib/drafts.ts';
 import { droppedFiles, pastedFiles } from '../lib/given-files.ts';
@@ -336,7 +336,7 @@ export function ChatView(props: {
     if (activeSessionId && !isLoading) dropArrived(activeSessionId, { messages, queued }, shownMessage);
   }, [activeSessionId, isLoading, messages, queued]);
   const [capturingScreenshot, setCapturingScreenshot] = useState(false);
-  const [pendingScreenshot, setPendingScreenshot] = useState<DesktopScreenshotResult | null>(null);
+  const [pendingScreenshot, setPendingScreenshot] = useState<File | null>(null);
   const [dragging, setDragging] = useState(false);
   const editedRef = useRef(edited);
   editedRef.current = edited;
@@ -2185,14 +2185,9 @@ export function ChatView(props: {
                   onClick={() => {
                     if (capturingScreenshot) return;
                     setCapturingScreenshot(true);
-                    void captureDesktopScreenshot('region')
-                      .then((shot) => {
-                        if (unmountedRef.current) return;
-                        if (shot) {
-                          setPendingScreenshot(shot);
-                        } else {
-                          onNotify('No picture was taken', 'info');
-                        }
+                    void captureDesktopScreenshot()
+                      .then((picture) => {
+                        if (!unmountedRef.current) setPendingScreenshot(picture);
                       })
                       .catch((err) => {
                         if (!unmountedRef.current) onNotify(errMsg(err), 'error');
@@ -2499,23 +2494,9 @@ export function ChatView(props: {
             open
             screenshot={pendingScreenshot}
             onClose={() => setPendingScreenshot(null)}
-            onAttach={(annotatedDataUrl) => {
-              const commaIdx = annotatedDataUrl.indexOf(',');
-              const dataBase64 = commaIdx >= 0 ? annotatedDataUrl.slice(commaIdx + 1) : annotatedDataUrl;
-              const approxBytes = Math.floor((dataBase64.length * 3) / 4);
-              const name = `screenshot-${Date.now()}.png`;
-              setAttachments((prev) => [
-                ...prev,
-                {
-                  id: `shot_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                  name,
-                  mimeType: 'image/png',
-                  sizeBytes: approxBytes,
-                  dataBase64,
-                },
-              ]);
+            onAttach={(picture) => {
               setPendingScreenshot(null);
-              onNotify(`Attached ${name}`, 'success');
+              void ingestFiles([picture]);
             }}
           />
         </Suspense>

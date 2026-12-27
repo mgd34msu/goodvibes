@@ -17,13 +17,6 @@ export interface DesktopInfo {
   readonly computerName?: string | null | undefined;
 }
 
-export interface DesktopScreenshotResult {
-  readonly dataUrl: string;
-  readonly width?: number | undefined;
-  readonly height?: number | undefined;
-  readonly bytes: number;
-}
-
 export interface DesktopSpeechResult {
   readonly available: boolean;
   readonly text?: string | undefined;
@@ -193,26 +186,12 @@ export async function closeDesktopPreviewWindow(): Promise<boolean> {
   }
 }
 
-export async function captureDesktopScreenshot(
-  mode: 'region' | 'screen' = 'region',
-): Promise<DesktopScreenshotResult | null> {
-  if (!isTauriDesktop()) return null;
-  const raw = await invokeTauri<unknown>('capture_desktop_screenshot', { mode });
-  if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Record<string, unknown>;
-  const dataUrl = typeof obj['dataUrl'] === 'string' ? obj['dataUrl'] : '';
-  const bytes = typeof obj['bytes'] === 'number' ? obj['bytes'] : 0;
-  if (!dataUrl.startsWith('data:image/png;base64,') || !Number.isFinite(bytes) || bytes <= 0) {
-    return null;
-  }
-  const width = typeof obj['width'] === 'number' && Number.isFinite(obj['width']) ? obj['width'] : undefined;
-  const height = typeof obj['height'] === 'number' && Number.isFinite(obj['height']) ? obj['height'] : undefined;
-  return {
-    dataUrl,
-    ...(width !== undefined ? { width } : {}),
-    ...(height !== undefined ? { height } : {}),
-    bytes,
-  };
+/** A picture of the part of the screen that the person chooses, or nothing when they give it up. */
+export async function captureDesktopScreenshot(): Promise<File | null> {
+  // As plain numbers when WebKit takes no bytes from the app
+  const bytes = await invokeTauri<ArrayBuffer | readonly number[]>('capture_desktop_screenshot', { mode: 'region' });
+  const picture = new Uint8Array(bytes ?? []);
+  return picture.length > 0 ? new File([picture], `screenshot-${Date.now()}.png`, { type: 'image/png' }) : null;
 }
 
 function speechResultOf(raw: unknown): DesktopSpeechResult | null {

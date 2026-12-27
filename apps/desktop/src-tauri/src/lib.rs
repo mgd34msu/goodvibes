@@ -38,10 +38,9 @@ pub use hosts::{
 };
 pub use installed::{daemon_binary_candidates, newest_first};
 pub use media::{
-    build_screenshot_result_from_bytes, encode_base64, parse_png_dimensions,
-    parse_screenshot_mode, read_bounded_png_file, resolve_whisper_model_candidates,
-    select_screenshot_backend, select_speech_backend, DesktopSpeechResult, ScreenshotBackend,
-    ScreenshotCaptureResult, ScreenshotMode, SpeechBackendPlan, MAX_SCREENSHOT_BYTES,
+    parse_screenshot_mode, resolve_whisper_model_candidates, select_screenshot_backend,
+    select_speech_backend, DesktopSpeechResult, ScreenshotBackend, ScreenshotMode,
+    SpeechBackendPlan,
 };
 pub use preview_window::{
     format_preview_window_title, validate_preview_window_url, PREVIEW_WINDOW_LABEL,
@@ -291,15 +290,17 @@ async fn close_preview_window(app: tauri::AppHandle) -> Result<bool, String> {
         .map_err(|e| format!("Failed to join close preview window task: {e}"))?
 }
 
+/// The bytes of a PNG, and none when the person gave it up.
 #[tauri::command]
 async fn capture_desktop_screenshot(
     mode: Option<String>,
-) -> Result<ScreenshotCaptureResult, String> {
+) -> Result<tauri::ipc::Response, String> {
     tauri::async_runtime::spawn_blocking(move || {
         capture_desktop_screenshot_blocking(mode.as_deref())
     })
     .await
-    .map_err(|e| format!("Failed to join screenshot capture task: {e}"))?
+    .map_err(|e| format!("The picture of the screen could not be taken: {e}"))?
+    .map(|picture| tauri::ipc::Response::new(picture.unwrap_or_default()))
 }
 
 #[tauri::command]

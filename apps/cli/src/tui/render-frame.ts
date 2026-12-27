@@ -215,7 +215,7 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.selectedIndex}|${wm.entries.length}|${wm.entries[0]?.snapshotId ?? ''}`;
     case 'changes': {
       const f = wm.files[wm.selectedIndex];
-      return `${base}|${wm.scope}|${wm.selectedIndex}|${wm.diffScrollOffset}|${wm.files.length}|${wm.isLoading ? 1 : 0}${wm.problem ?? ''}|${keyOf(wm.files)}:${f?.path ?? ''}:${f?.isCut ? 1 : 0}:${f?.reviewed ? 1 : 0}|${wm.recentCommits.length}|${wm.commentMode ? `c:${wm.commentDraft}` : ''}|${wm.commitMode ? `g:${wm.commitDraft}` : ''}|${wm.statusNotice ?? ''}|${wm.commitRun ? `${wm.commitRun.hook}${wm.commitRun.isStopping}` : ''}|${wm.commitReport ? keyOf(wm.commitReport) : ''}|${wm.commitState ? keyOf(wm.commitState) : ''}`;
+      return `${base}|${wm.scope}|${wm.selectedIndex}|${wm.diffScrollOffset}|${wm.files.length}|${wm.isLoading ? 1 : 0}${wm.problem ?? ''}|${keyOf(wm.files)}:${f?.path ?? ''}:${f?.isCut ? 1 : 0}:${f?.reviewed ? 1 : 0}|${wm.recentCommits ? keyOf(wm.recentCommits) : ''}|${wm.commentMode ? `c:${wm.commentDraft}` : ''}|${wm.commitMode ? `g:${wm.commitDraft}` : ''}|${wm.statusNotice ?? ''}|${wm.commitRun ? `${wm.commitRun.hook}${wm.commitRun.isStopping}` : ''}|${wm.commitReport ? keyOf(wm.commitReport) : ''}|${wm.commitState ? keyOf(wm.commitState) : ''}`;
     }
     case 'bookmarks': {
       const list = s.bookmarks.list();

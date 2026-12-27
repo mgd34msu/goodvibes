@@ -76,6 +76,7 @@ import {
   sameStringRecord,
   storedMcpSignIn,
   valueContainsMcpSecretRef,
+  withdrawMcpTools,
 } from './mcp-manager.ts';
 import { pagesOf } from './mcp-pages.ts';
 import { mcpSignInKey, registerMcpSignInRpcs } from './mcp-sign-ins.ts';
@@ -645,7 +646,7 @@ export function registerProviderRpcs(
     // Before the calls that wait for it go on: they find it gone.
     const entry = mcpClients.get(id);
     mcpClients.delete(id);
-    for (const name of entry?.toolNames ?? []) tools.unregister(name);
+    withdrawMcpTools(tools, entry);
     daemon.cancelMcpReconnect?.(id);
     daemon.mcpServerStates?.delete(id);
     endPendingMcpSignIns(pendingMcpOAuthFlows, id, 'The server was removed.');

@@ -7,6 +7,7 @@ import { fileSizeText, firstChars, MAX_ATTACHMENT_BYTES } from '@goodvibes/contr
 import { mediaTypeOf } from '@goodvibes/documents/pictures';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import type { KeptFile, ReadImage, ToolExecutionContext, ToolFile } from '../index.ts';
+import { parseMcpReadResourceResult } from './app-resources.ts';
 
 export interface McpToolResult {
   readonly isError: boolean;
@@ -81,7 +82,15 @@ async function keepWith({ keepFile }: Keeper, name: string, bytes: Buffer): Prom
   }
 }
 
-export async function readMcpToolResult(toolName: string, raw: unknown, keeper: Keeper = {}): Promise<McpToolResult> {
+/** What is at an address of a server that the agent asked for. */
+export async function readMcpResource(address: string, raw: unknown, keeper?: Keeper): Promise<McpToolResult> {
+  const { contents } = parseMcpReadResourceResult(address, raw, { allowedSchemes: 'any' });
+  const read = await readMcpToolResult('resource', { content: contents.map((resource) => ({ type: 'resource', resource })) }, keeper, address);
+  return read.text || read.files.length > 0 ? read : { ...read, text: '[There is nothing in it.]' };
+}
+
+/** `address`: what was asked for, when it is what a server has at an address and no tool gave it. */
+export async function readMcpToolResult(toolName: string, raw: unknown, keeper: Keeper = {}, address?: string): Promise<McpToolResult> {
   const result = asRecord(raw);
   const texts: string[] = [];
   const images: ReadImage[] = [];
@@ -155,10 +164,10 @@ export async function readMcpToolResult(toolName: string, raw: unknown, keeper: 
       }
       case 'resource': {
         const uri = textOf(resource['uri']);
-        // A page of the server's own app is drawn by a screen, its code says nothing to a model.
-        if (uri.startsWith('ui://')) texts.push(`[Page of the tool: ${uri}]`);
+        // A page of the server's own app is drawn by a screen, its code says nothing to a model that didn't ask for it.
+        if (uri.startsWith('ui://') && address === undefined) texts.push(`[Page of the tool: ${uri}]`);
         else if (typeof resource['blob'] === 'string') await addFile('file', resource['blob'], mimeType, nameIn(uri));
-        else texts.push(`${uri ? `[File: ${uri}]\n` : ''}${textOf(resource['text'])}`);
+        else texts.push(`${uri && uri !== address ? `[File: ${uri}]\n` : ''}${textOf(resource['text'])}`);
         break;
       }
       default:

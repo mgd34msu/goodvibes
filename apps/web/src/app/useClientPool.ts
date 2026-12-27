@@ -11,6 +11,7 @@ import {
 import {
   GoodVibesClient,
   MultiEnvironmentConnectionPool,
+  NotReachedError,
   SignInRefusedError,
   createInitialClientState,
   isWithCookie,
@@ -162,6 +163,8 @@ export interface UseClientPoolResult {
   readonly clientOfMachine: (envId: string) => GoodVibesClient | null;
   readonly signedOut: boolean;
   readonly activePhoneExecutor: PhoneNodeExecutor | undefined;
+  /** Has the page find its connection as when it was loaded, for one that a share link did not let in. */
+  readonly startAgain: () => void;
   /** `shareLink`: a share link has let the page in. */
   readonly handleReconnect: (wsUrl: string, token: string, shareLink?: boolean) => void;
   readonly handleReconnectRelay: (
@@ -223,6 +226,12 @@ const addressOf = (pairing: Pairing): string => ('relay' in pairing ? '' : pairi
 function dial(pool: MultiEnvironmentConnectionPool, envId: string, routes: readonly ClientRoute[]): void {
   void cookieIsFree(routes.map(({ url }) => normalizeHttpBaseUrl(url)))
     .then(() => pool.connectEnvironment(envId))
+    .then(async () => {
+      // A first connection is tried once. One that is resumed is tried until it is there.
+      const client = pool.getClient(envId);
+      const { connection, lastError } = client?.getState() ?? {};
+      if (connection === 'disconnected' && lastError instanceof NotReachedError && !client?.isClosed) await client?.resume();
+    })
     .catch(() => {});
 }
 
@@ -447,6 +456,12 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     })));
   }, [activeEnvIdRef]);
 
+  const [startNth, setStartNth] = useState(0);
+  const startAgain = useCallback((): void => {
+    manualRemoteOverrideRef.current = false;
+    setStartNth((nth) => nth + 1);
+  }, []);
+
   // Initial daemon bootstrap on mount
   useEffect(() => {
     let active = true;
@@ -570,6 +585,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     listPairings,
     rawClientRef,
     setBlockedExternalNotice,
+    startNth,
   ]);
 
   // Listen for local phone-node bind/unbind changes so daemon command dispatch attaches immediately
@@ -1385,6 +1401,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     clientOfMachine,
     signedOut,
     activePhoneExecutor,
+    startAgain,
     handleReconnect,
     handleReconnectRelay,
     handleSwitchPoolEnvironment,

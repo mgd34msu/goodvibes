@@ -1,4 +1,3 @@
-import { lastChars } from '@goodvibes/contracts';
 import type {
   AgentRunRecord,
   ApprovalRecord,
@@ -51,10 +50,6 @@ export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'rec
 export interface SessionRewindWatermark {
   readonly clearedAtCursor?: number | undefined;
   readonly upToRewinds?: readonly { readonly cursor: number; readonly upToMessageId: string }[] | undefined;
-}
-
-export interface ApplyEventOptions {
-  readonly trackPtyOutputInState?: boolean | undefined;
 }
 
 export interface SessionSuspensionSummary {
@@ -118,8 +113,6 @@ export interface ClientRuntimeState {
   readonly olderMessagesBySession?: Readonly<Record<string, number>> | undefined;
   readonly queuedBySession: Readonly<Record<string, readonly QueuedMessageRecord[]>>;
   readonly checkpointsBySession: Readonly<Record<string, readonly CheckpointRecord[]>>;
-  readonly ptyOutputById: Readonly<Record<string, string>>;
-  readonly ptyTotalLenById: Readonly<Record<string, number>>;
   readonly thinkingByMessage: Readonly<Record<string, string>>;
   readonly lastUsageBySession: Readonly<Record<string, TurnUsage>>;
   /** The agents and workflow steps each opened session's replies started, as they were when it was opened. */
@@ -166,18 +159,13 @@ export interface ClientRuntimeState {
   readonly resyncSessionIds?: readonly string[] | undefined;
   /** Monotonic counter incremented whenever a snapshot replaces state after a gap. */
   readonly resyncEpoch?: number | undefined;
-  /** Wire protocol major version advertised by the connected daemon (defaults to 1 for older v4 daemons). */
-  readonly daemonProtocolVersion?: number | undefined;
   /** The calls of this client that take long, the oldest first. `GoodVibesClient.stopCall` stops one. */
   readonly waitingCalls?: readonly WaitingCall[] | undefined;
-  /** Non-blocking warning emitted if the daemon advertises an incompatible future major protocol version. */
-  readonly protocolWarning?: string | undefined;
   /** Why the last try to connect failed. */
   readonly lastError?: NotConnectedError | undefined;
 }
 
 const MAX_DELETED_SESSION_TOMBSTONES = 128;
-const MAX_TRACKED_PTYS = 64;
 
 function hasOwn(record: Readonly<Record<string, unknown>> | undefined, key: string): boolean {
   return record !== undefined && Object.prototype.hasOwnProperty.call(record, key);
@@ -330,8 +318,6 @@ export function createInitialClientState(): ClientRuntimeState {
     messagesBySession: {},
     queuedBySession: {},
     checkpointsBySession: {},
-    ptyOutputById: {},
-    ptyTotalLenById: {},
     thinkingByMessage: {},
     lastUsageBySession: {},
     resyncEpoch: 0,
@@ -477,8 +463,6 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     ...(prevSwitchedAt && !isAfterGap ? { switchedAtCursorBySession: prevSwitchedAt } : {}),
     queuedBySession,
     checkpointsBySession,
-    ptyOutputById: {},
-    ptyTotalLenById: {},
     thinkingByMessage,
     lastUsageBySession,
     ...(suspendedBySession ? { suspendedBySession } : {}),
@@ -929,11 +913,7 @@ function mergeDeltaText(existing: string, delta: string, offset?: number, isEphe
   return existing + delta;
 }
 
-export function applyEnvelope(
-  state: ClientRuntimeState,
-  env: EventEnvelope,
-  options?: ApplyEventOptions,
-): ClientRuntimeState {
+export function applyEnvelope(state: ClientRuntimeState, env: EventEnvelope): ClientRuntimeState {
   if (!env || !env.event || typeof (env.event as { type?: unknown }).type !== 'string') {
     return state;
   }
@@ -944,10 +924,10 @@ export function applyEnvelope(
   const eventTs = typeof env.ts === 'number' && Number.isFinite(env.ts) ? env.ts : undefined;
   if (seq === 0) {
     // Ephemeral live streaming delta or custom broadcast event (does not advance durable cursor)
-    return applySessionEvent(state, env.event, true, undefined, eventTs, options);
+    return applySessionEvent(state, env.event, true, undefined, eventTs);
   }
   if (seq <= state.cursor) return state;
-  const next = applySessionEvent(state, env.event, false, seq, eventTs, options);
+  const next = applySessionEvent(state, env.event, false, seq, eventTs);
   const loadedUpTo = env.sessionId === undefined ? undefined : getOwn(state.loadedUpToBySession, env.sessionId);
   return { ...(loadedUpTo !== undefined && seq <= loadedUpTo ? withLoadedSession(next, state, env.sessionId!) : next), cursor: seq };
 }
@@ -958,12 +938,11 @@ export function applySessionEvent(
   isEphemeral = false,
   eventSeq?: number,
   eventTs?: number,
-  options?: ApplyEventOptions,
 ): ClientRuntimeState {
   const effectiveTs = typeof eventTs === 'number' && Number.isFinite(eventTs) ? eventTs : Date.now();
   if ('division' in ev && ev.division) {
     const { division, ...piece } = ev;
-    const next = applySessionEvent(state, piece, isEphemeral, eventSeq, eventTs, options);
+    const next = applySessionEvent(state, piece, isEphemeral, eventSeq, eventTs);
     const messages = getOwn(next.messagesBySession, ev.sessionId);
     if (!messages) return next;
     return {
@@ -981,7 +960,7 @@ export function applySessionEvent(
       if (ev.agent && ev.session.parentSessionId) {
         const { agent: _agent, ...created } = ev;
         const part: MessagePart = { kind: 'agent', sessionId: ev.session.id };
-        return putInReply(applySessionEvent(state, created, isEphemeral, eventSeq, eventTs, options), ev.session.parentSessionId, part, effectiveTs, eventSeq);
+        return putInReply(applySessionEvent(state, created, isEphemeral, eventSeq, eventTs), ev.session.parentSessionId, part, effectiveTs, eventSeq);
       }
       if (hasOwn(state.deletedAtCursorBySession, ev.session.id)) {
         const restDeleted = deleteOwnRecordEntry(state.deletedAtCursorBySession!, ev.session.id);
@@ -1688,48 +1667,14 @@ export function applySessionEvent(
         ),
       };
     }
+    case 'checkpoints.updated':
+      return { ...state, checkpointsBySession: setOwnRecordEntry(state.checkpointsBySession, ev.sessionId, ev.checkpoints) };
     case 'fleet.upserted':
       return { ...state, fleet: agentRows(upsertById(state.fleet, ev.node)) };
     case 'fleet.removed':
       return { ...state, fleet: state.fleet.filter((n) => n.id !== ev.nodeId) };
     case 'preview.updated':
       return { ...state, previews: ev.targets };
-    case 'pty.output': {
-      if (!options?.trackPtyOutputInState) {
-        return state;
-      }
-      const prev = getOwn(state.ptyOutputById, ev.ptyId) ?? '';
-      const next = lastChars(prev + ev.chunk, 64 * 1024);
-      const prevTotal = getOwn(state.ptyTotalLenById, ev.ptyId) ?? 0;
-      const nextOut = deleteOwnRecordEntry(state.ptyOutputById, ev.ptyId);
-      const nextLen = deleteOwnRecordEntry(state.ptyTotalLenById, ev.ptyId);
-      defineOwnProp(nextOut, ev.ptyId, next);
-      defineOwnProp(nextLen, ev.ptyId, prevTotal + ev.chunk.length);
-      const ptyKeys = Object.keys(nextOut);
-      if (ptyKeys.length > MAX_TRACKED_PTYS) {
-        const overflow = ptyKeys.length - MAX_TRACKED_PTYS;
-        for (let i = 0; i < overflow; i += 1) {
-          const evicted = ptyKeys[i]!;
-          delete nextOut[evicted];
-          delete nextLen[evicted];
-        }
-      }
-      return {
-        ...state,
-        ptyOutputById: nextOut,
-        ptyTotalLenById: nextLen,
-      };
-    }
-    case 'pty.exited': {
-      if (!options?.trackPtyOutputInState && !hasOwn(state.ptyOutputById, ev.ptyId) && !hasOwn(state.ptyTotalLenById, ev.ptyId)) {
-        return state;
-      }
-      return {
-        ...state,
-        ptyOutputById: deleteOwnRecordEntry(state.ptyOutputById, ev.ptyId),
-        ptyTotalLenById: deleteOwnRecordEntry(state.ptyTotalLenById, ev.ptyId),
-      };
-    }
     case 'settings.updated':
       return {
         ...state,

@@ -52,7 +52,7 @@ function hasStructuralChange(prev: ClientRuntimeState, next: ClientRuntimeState)
  * Granular reactive store wrapping a live `GoodVibesClient` instance.
  *
  * - Coalesces high-frequency streaming deltas (`messagesBySession`, `thinkingByMessage`,
- *   `ptyOutputById`, `cursor`) behind a single `requestAnimationFrame` flush so rapid token
+ *   `cursor`) behind a single `requestAnimationFrame` flush so rapid token
  *   streams never trigger cascading root re-renders.
  * - Flushes structural state transitions (`connection`, `sessions`, `approvals`, `fleet`,
  *   `permissionMode`, etc.) immediately so UI gates and approval cards stay responsive.

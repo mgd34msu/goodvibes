@@ -432,6 +432,7 @@ export function ModelPicker(props: {
         <button
           type="button"
           className={`gv-nav-item ${isSelected ? 'active' : ''}`}
+          aria-current={isSelected ? 'true' : undefined}
           style={{ flex: 1, minWidth: 0 }}
           onClick={() => recordAndSelectModel(qualified)}
         >
@@ -493,6 +494,7 @@ export function ModelPicker(props: {
                   key={p.id}
                   type="button"
                   className={`gv-nav-item ${activeProvider?.id === p.id ? 'active' : ''}`}
+                  aria-current={activeProvider?.id === p.id ? 'true' : undefined}
                   onClick={() => setSelectedProviderId(p.id)}
                 >
                   <span className="gv-truncate">{resolveProviderDisplayName(p)}</span>
@@ -588,6 +590,7 @@ export function ModelPicker(props: {
                     <button
                       type="button"
                       className={`gv-nav-item ${isSelected ? 'active' : ''}`}
+                      aria-current={isSelected ? 'true' : undefined}
                       style={{ flex: 1, minWidth: 0 }}
                       onClick={() => recordAndSelectModel(qualified)}
                     >
@@ -655,6 +658,7 @@ export function ModelPicker(props: {
                   key={eff}
                   type="button"
                   className={`gv-btn ${reasoningEffort === eff ? 'gv-btn-accent' : ''}`}
+                  aria-pressed={reasoningEffort === eff}
                   onClick={() => onChangeReasoningEffort(eff)}
                 >
                   {eff}

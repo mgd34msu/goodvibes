@@ -203,6 +203,7 @@ export function AutonomySlider(props: {
                   type="button"
                   disabled={props.disabled}
                   className={`gv-autonomy-stop-btn ${stop.level === displayedLevel ? 'active' : ''}`}
+                  aria-pressed={stop.level === displayedLevel}
                   onClick={() => commitLevel(stop.level)}
                 >
                   {stop.shortLabel}

@@ -44,7 +44,7 @@ import { reclampSessionCeilingForLiveGlobal } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { McpUpstreamGateway } from './mcp-gateway.ts';
 import { mcpServersOfValue } from './mcp-manager.ts';
-import { keepInSession, sayWithoutCheckpoint } from './safety-checkpoints.ts';
+import { checkpointsMadeWith, keepInSession, sayWithoutCheckpoint } from './safety-checkpoints.ts';
 
 // ---------------------------------------------------------------------------
 // Core Execution Runtime Services & Reserved HTTP Route Guard
@@ -123,6 +123,8 @@ export interface DaemonExecutionRuntime {
     readonly firstRemovedTurnId: string;
   }) => Promise<{
     readonly workspaceRestored: boolean;
+    /** The folders that stay as they are since Git no longer has their checkpoint. */
+    readonly gone?: readonly string[] | undefined;
     /** What the restore left alone because it is, or belongs to, another repository inside the project. */
     readonly leftAlone?: readonly string[] | undefined;
     /** What stays since it can have been there at the checkpoint, which does not hold it. */
@@ -400,7 +402,11 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     });
 
     if (gitRepos.length === 0) return [];
-    const turnNumber = daemon.sink.listCheckpoints(sessionId).length + 1;
+    const turnNumber = daemon.sink.nextCheckpointNumber(sessionId);
+    const clearUp = async (folder: string): Promise<void> => {
+      const { brokenRefs } = await pruneHiddenCheckpoints(folder, { requireOsContainment: requireOs });
+      if (brokenRefs.length > 0 && !daemon.live.daemonStopped && !daemon.sink.isClosed()) daemon.sink.noteBrokenCheckpoints(brokenRefs);
+    };
 
     if (gitRepos.length === 1) {
       const single = gitRepos[0]!;
@@ -422,7 +428,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
           repoPath: single.cwd,
           ...(single.projectId ? { projectId: single.projectId } : {}),
         });
-        void pruneHiddenCheckpoints(single.cwd, { requireOsContainment: requireOs }).catch(() => {});
+        void clearUp(single.cwd).catch(() => {});
       }
       return [cp];
     }
@@ -440,7 +446,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
       for (const cp of group.checkpoints) {
         daemon.sink.recordCheckpoint(cp);
         if (cp.repoPath) {
-          void pruneHiddenCheckpoints(cp.repoPath, { requireOsContainment: requireOs }).catch(() => {});
+          void clearUp(cp.repoPath).catch(() => {});
         }
       }
     }
@@ -453,10 +459,11 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
   }) => {
     const sess = daemon.sink.getSession(sessionId);
     if (!sess) return { workspaceRestored: false };
-    const allCps = daemon.sink.listCheckpoints(sessionId);
-    const matchingTurnCps = allCps.filter((c) => c.turnId === firstRemovedTurnId);
+    await daemon.checkpointLists.look(sessionId);
+    const ofTurn = daemon.sink.listAllCheckpoints(sessionId).filter(({ checkpoint }) => checkpoint.turnId === firstRemovedTurnId);
+    const matchingTurnCps = ofTurn.flatMap(({ checkpoint, gone }) => (gone ? [] : [checkpoint]));
     if (matchingTurnCps.length === 0) {
-      return { workspaceRestored: false };
+      return { workspaceRestored: false, gone: ofTurn.flatMap(({ checkpoint }) => checkpoint.repoPath ?? []) };
     }
     const primaryCwd = daemon.resolveSessionCwd(sessionId);
     const requireOs = (): boolean => daemon.policy.requiresOsContainment();
@@ -474,20 +481,19 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     };
 
     // If this turn produced a multi-repo checkpoint group, perform atomic two-phase restore across ALL repos
-    const firstWithGroup = matchingTurnCps.find((c) => Boolean(c.groupId));
-    const groupCps = firstWithGroup?.groupId ? daemon.sink.listCheckpointsByGroup(sessionId, firstWithGroup.groupId) : [];
-    const targetCps = groupCps.length > 1 ? groupCps : [matchingTurnCps[0]!];
+    const target = matchingTurnCps.find((c) => Boolean(c.groupId)) ?? matchingTurnCps[0]!;
+    const { checkpoints, gone } = checkpointsMadeWith(daemon.sink, target);
     const entries: Array<{ readonly cwd: string; readonly checkpoint: CheckpointRecord }> = [];
-    for (const cp of targetCps) entries.push(...(await placesOf(cp)));
+    for (const cp of checkpoints) entries.push(...(await placesOf(cp)));
     if (entries.length === 0) {
       return { workspaceRestored: false };
     }
     const options = { keepSafetyCheckpoints: keepInSession(daemon, sessionId), requireOsContainment: requireOs };
-    const restoring = entries.length > 1 || groupCps.length > 1
-      ? restoreMultiRepoCheckpointGroup({ ...options, groupId: firstWithGroup?.groupId ?? entries[0]!.checkpoint.id, entries })
+    const restoring = entries.length > 1 || checkpoints.length > 1
+      ? restoreMultiRepoCheckpointGroup({ ...options, groupId: target.groupId ?? target.id, entries })
       : restoreHiddenCheckpoint({ ...options, ...entries[0]! });
     const restored = await restoring.finally(() => daemon.registry.listChanged('git'));
-    return { workspaceRestored: true, leftAlone: restored.leftAlone, notRemoved: restored.notRemoved, unreadable: restored.unreadable };
+    return { workspaceRestored: true, gone, leftAlone: restored.leftAlone, notRemoved: restored.notRemoved, unreadable: restored.unreadable };
   };
 
   const cleanupSessionResources: DaemonExecutionRuntime['cleanupSessionResources'] = async (

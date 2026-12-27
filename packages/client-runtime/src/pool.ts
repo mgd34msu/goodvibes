@@ -73,8 +73,6 @@ export interface MultiEnvironmentConnectionPoolOptions {
     'environmentId' | 'routes' | 'routeSelector' | 'wsUrl' | 'httpBaseUrl'
   > | undefined;
   readonly routeSelector?: MultiRouteSelector | undefined;
-  readonly clientFactory?: ((options: GoodVibesClientOptions) => GoodVibesClient) | undefined;
-  readonly skipPowerStates?: readonly EnvironmentPowerState[] | undefined;
 }
 
 interface PoolEntry {
@@ -93,14 +91,6 @@ interface PoolEntry {
   suspendedForPower: boolean;
   client: GoodVibesClient;
   unsubState: () => void;
-}
-
-function disposePoolClient(client: GoodVibesClient): void {
-  if (typeof client.dispose === 'function') {
-    client.dispose();
-  } else {
-    client.disconnect();
-  }
 }
 
 function arePubKeysEqual(a: Uint8Array | string | undefined, b: Uint8Array | string | undefined): boolean {
@@ -194,13 +184,10 @@ function areAllRoutesBoundToPrev(
   );
 }
 
-const DEFAULT_SKIP_POWER_STATES: readonly EnvironmentPowerState[] = ['sleeping', 'offline'];
-
 export class MultiEnvironmentConnectionPool {
   private readonly entries = new Map<string, PoolEntry>();
   private readonly listeners = new Set<(records: readonly EnvironmentPoolRecord[]) => void>();
   private readonly routeSelector: MultiRouteSelector;
-  private readonly skipPowerStates: ReadonlySet<EnvironmentPowerState>;
   private disposed = false;
 
   private readonly options: MultiEnvironmentConnectionPoolOptions;
@@ -208,11 +195,6 @@ export class MultiEnvironmentConnectionPool {
   constructor(options?: MultiEnvironmentConnectionPoolOptions) {
     this.options = options ?? {};
     this.routeSelector = this.options.routeSelector ?? new MultiRouteSelector();
-    this.skipPowerStates = new Set(this.options.skipPowerStates ?? DEFAULT_SKIP_POWER_STATES);
-  }
-
-  getRouteSelector(): MultiRouteSelector {
-    return this.routeSelector;
   }
 
   get isDisposed(): boolean {
@@ -226,7 +208,7 @@ export class MultiEnvironmentConnectionPool {
   }
 
   private isSkippedPowerState(state: EnvironmentPowerState): boolean {
-    return this.skipPowerStates.has(state);
+    return state === 'sleeping' || state === 'offline';
   }
 
   private emitSnapshot(): void {
@@ -255,9 +237,8 @@ export class MultiEnvironmentConnectionPool {
     const hasExplicitRelay = Object.prototype.hasOwnProperty.call(node, 'relay') || node.clearRelay === true;
     const mergedRelay = node.clearRelay ? undefined : (hasExplicitRelay ? node.relay : base.relay);
     const dedupedRoutes = dedupeClientRoutes(node.routes);
-    const factory = this.options.clientFactory ?? ((opts: GoodVibesClientOptions) => new GoodVibesClient(opts));
     const { token: _baseToken, relay: _baseRelay, ...restBase } = base;
-    return factory({
+    return new GoodVibesClient({
       ...restBase,
       environmentId: node.environmentId,
       routeSelector: this.routeSelector,
@@ -373,7 +354,7 @@ export class MultiEnvironmentConnectionPool {
         // so external references or state listeners on the old client can NEVER dial the new host
         // with the previous credentials.
         existing.unsubState();
-        disposePoolClient(existing.client);
+        existing.client.dispose();
         this.routeSelector.setRoutes(dedupedRoutes, envId);
         const nextClient = this.createClientForEntry({
           environmentId: envId,
@@ -468,7 +449,7 @@ export class MultiEnvironmentConnectionPool {
     const existing = this.entries.get(envId);
     if (!existing) return false;
     existing.unsubState();
-    disposePoolClient(existing.client);
+    existing.client.dispose();
     this.entries.delete(envId);
     this.routeSelector.removeEnvironment(envId);
     this.emitSnapshot();
@@ -621,25 +602,6 @@ export class MultiEnvironmentConnectionPool {
     }
   }
 
-  async connectAll(): Promise<Readonly<Record<string, EnvironmentOperationOutcome>>> {
-    this.assertNotDisposed();
-    const results: Record<string, EnvironmentOperationOutcome> = {};
-    const tasks: Promise<void>[] = [];
-    for (const entry of this.entries.values()) {
-      if (this.isSkippedPowerState(entry.powerState)) {
-        results[entry.environmentId] = { ok: false, skipped: true };
-        continue;
-      }
-      tasks.push(
-        this.connectEnvironment(entry.environmentId).then((res) => {
-          results[entry.environmentId] = res;
-        }),
-      );
-    }
-    await Promise.all(tasks);
-    return results;
-  }
-
   /**
    * Resume only environments that were previously active/connected and not explicitly closed or sleeping.
    * Never dials unsolicited connections to idle background cluster nodes registered with `autoConnect: false`.
@@ -693,20 +655,12 @@ export class MultiEnvironmentConnectionPool {
     return results;
   }
 
-  /**
-   * Alias of `resumeActive()` so tab visibility / `online` wake handlers never dial unsolicited
-   * WebSockets to idle background cluster nodes that were never activated.
-   */
-  async resumeAll(opts?: GoodVibesResumeOptions): Promise<Readonly<Record<string, EnvironmentOperationOutcome>>> {
-    return this.resumeActive(opts);
-  }
-
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     for (const entry of this.entries.values()) {
       entry.unsubState();
-      disposePoolClient(entry.client);
+      entry.client.dispose();
     }
     this.entries.clear();
     this.listeners.clear();

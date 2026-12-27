@@ -1,4 +1,7 @@
-/** Reaching this computer from other devices, as pages of the terminal app: connecting one with a code, the paired ones, and the relay. */
+/**
+ * Reaching this computer from other devices, as pages of the terminal app: connecting one with a code, the paired ones, the
+ * relay, and the addresses of the person's own web server.
+ */
 import {
   aboutEndingCode,
   aboutRemovingDevice,
@@ -29,6 +32,14 @@ import {
   type RelayStatus,
 } from '@goodvibes/client-runtime';
 import {
+  aboutRemovingAddress,
+  addOwnAddress,
+  OWN_ADDRESS_WORDS,
+  readOwnAddresses,
+  removeOwnAddress,
+  type OwnAddress,
+} from '@goodvibes/client-runtime/own-addresses';
+import {
   aboutEndingAccessKey,
   aboutRemovingPasskey,
   ACCESS_KEY_WORDS,
@@ -53,12 +64,13 @@ import { PagesScreen, type ChangeKind, type View as PagesView } from './pages.ts
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 type Page =
-  | { readonly at: 'start' | 'pair' | 'passkeys' | 'keys' }
+  | { readonly at: 'start' | 'pair' | 'addresses' | 'passkeys' | 'keys' }
   /** `gone` stands there once the code or key is no longer shown. `key` is the one that is shown, when it is a key. */
   | { readonly at: 'made'; readonly title: string; readonly gone: string; readonly key?: AccessKey | undefined }
   | { readonly at: 'device' | 'remove'; readonly device: PairedDevice }
   | { readonly at: 'takeBack'; readonly lent: LentDevice }
   | { readonly at: 'endCode'; readonly code: RelayCode }
+  | { readonly at: 'removeAddress'; readonly address: string }
   | { readonly at: 'removePasskey'; readonly passkey: Passkey }
   | { readonly at: 'key' | 'newKey' | 'endKey'; readonly key: AccessKey };
 type View = PagesView<unknown>;
@@ -94,6 +106,9 @@ class RemoteScreen extends PagesScreen<Page> {
   private address: string;
   private mayDoAll = true;
   private made: Made | undefined;
+  /** Those of the person's own web server. */
+  private addresses: readonly OwnAddress[] | undefined;
+  private addressesProblem: string | undefined;
   private passkeys: readonly Passkey[] | undefined;
   private passkeysProblem: string | undefined;
   /** The keys other programs reach GoodVibes with. */
@@ -101,7 +116,7 @@ class RemoteScreen extends PagesScreen<Page> {
   private keysProblem: string | undefined;
   /** Only the computer GoodVibes runs on shows them. */
   private areKeysElsewhere = false;
-  private readonly turns = { devices: 0, relay: 0, lent: 0, passkeys: 0, keys: 0 };
+  private readonly turns = { devices: 0, relay: 0, lent: 0, addresses: 0, passkeys: 0, keys: 0 };
   private relayTimer: ReturnType<typeof setTimeout> | undefined;
   private madeTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -124,6 +139,7 @@ class RemoteScreen extends PagesScreen<Page> {
     // The codes and the passkeys of a device end with it.
     void this.loadRelay();
     void this.loadPasskeys();
+    void this.loadAddresses();
     void this.loadKeys();
   }
 
@@ -136,6 +152,7 @@ class RemoteScreen extends PagesScreen<Page> {
   override onChanges(kind?: ChangeKind): void {
     if (kind === undefined || kind === 'devices') this.loadAll();
     else if (kind === 'accessKeys') void this.loadKeys();
+    else if (kind === 'allowedOrigins') void this.loadAddresses();
   }
 
   private async read<T>(
@@ -149,6 +166,13 @@ class RemoteScreen extends PagesScreen<Page> {
       (why: unknown) => ({ answer: undefined, problem: whyNotLoaded(why), err: why }),
     );
     if (turn === this.turns[part]) this.keepingRows(() => put(answer, problem, err));
+  }
+
+  private loadAddresses(): Promise<void> {
+    return this.read('addresses', () => readOwnAddresses(this.call), (answer, problem) => {
+      this.addressesProblem = problem;
+      this.addresses = answer ?? this.addresses;
+    });
   }
 
   private loadPasskeys(): Promise<void> {
@@ -219,7 +243,7 @@ class RemoteScreen extends PagesScreen<Page> {
   }
 
   /** Back to the list that was changed. */
-  private toList(at: 'passkeys' | 'keys'): void {
+  private toList(at: 'addresses' | 'passkeys' | 'keys'): void {
     const { path } = this.screen;
     const pages = path.length - 1 - path.findIndex(({ page }) => page.at === at);
     if (!this.isOver() && pages > 0 && pages < path.length) this.back(pages);
@@ -268,6 +292,8 @@ class RemoteScreen extends PagesScreen<Page> {
           return said;
         }),
       });
+      case 'addresses': return this.addressesView();
+      case 'removeAddress': return this.removeAddressView(page.address);
       case 'passkeys': return this.passkeysView();
       case 'removePasskey': return askFirst({
         title: `Remove the passkey "${page.passkey.label}"?`,
@@ -306,6 +332,61 @@ class RemoteScreen extends PagesScreen<Page> {
         }),
       });
     }
+  }
+
+  private addressesView(): View {
+    return {
+      title: OWN_ADDRESS_WORDS.title,
+      lines: [{ text: OWN_ADDRESS_WORDS.about }],
+      rows: [
+        ...(this.addresses ?? []).map(({ address, isPreview }) => ({
+          id: `address:${address}`,
+          label: `Remove ${address}`,
+          detail: isPreview ? OWN_ADDRESS_WORDS.isPreview : undefined,
+          isDanger: true,
+          run: () => this.open({ at: 'removeAddress', address }),
+        })),
+        {
+          id: 'add',
+          label: 'Add an address…',
+          run: () => this.edit({
+            label: OWN_ADDRESS_WORDS.field,
+            help: `For example ${OWN_ADDRESS_WORDS.example}`,
+            before: '',
+            enter: 'add it',
+            save: (_, text) => {
+              if (!text.trim()) return;
+              const { editor } = this.screen;
+              this.change('Adding it', async () => {
+                const said = await addOwnAddress(this.call, text);
+                // What was typed stays when it isn't taken
+                if (this.screen.editor === editor) this.screen.editor = undefined;
+                return said;
+              });
+            },
+          }),
+        },
+      ],
+    };
+  }
+
+  private removeAddressView(address: string): View {
+    const title = 'Remove this address?';
+    // It can have been removed elsewhere while it is asked about here
+    if (this.addresses && !this.addresses.some((one) => one.address === address)) {
+      return { title, lines: [{ text: `${address} is no longer in the list.`, isWarning: true }], rows: [] };
+    }
+    return askFirst({
+      title,
+      about: aboutRemovingAddress(address),
+      label: 'Remove it',
+      back: () => this.back(),
+      act: () => this.change('Removing it', async () => {
+        const said = await removeOwnAddress(this.call, address);
+        this.toList('addresses');
+        return said;
+      }),
+    });
   }
 
   private passkeysView(): View {
@@ -380,12 +461,13 @@ class RemoteScreen extends PagesScreen<Page> {
   private readonly nameOf = ({ deviceId, name }: RelayCode): string => this.devices?.find(({ id }) => id === deviceId)?.name ?? name;
 
   private startView(): View {
-    const { devices, devicesProblem, lent, lentProblem, relay, relayProblem, passkeys, passkeysProblem, keys, keysProblem } = this;
+    const { devices, devicesProblem, lent, lentProblem, relay, relayProblem, addresses, addressesProblem, passkeys, passkeysProblem, keys, keysProblem } = this;
     const { enabled: isOn = false, relayUrl = '', words } = relay?.status ?? {};
     const reads = [
       [devices, devicesProblem, 'The paired devices', () => this.loadDevices()],
       [lent, lentProblem, 'The devices the agent may use', () => this.loadLent()],
       [relay, relayProblem, 'The relay', () => this.loadRelay()],
+      [addresses, addressesProblem, 'The addresses of your own web server', () => this.loadAddresses()],
       [passkeys, passkeysProblem, 'Your passkeys', () => this.loadPasskeys()],
       [keys ?? this.areKeysElsewhere, keysProblem, 'The keys for other programs', () => this.loadKeys()],
     ] as const;
@@ -426,6 +508,9 @@ class RemoteScreen extends PagesScreen<Page> {
         ...headed('Codes for the relay', (relay?.codes ?? []).map((code) => ({
           id: `code:${code.id}`, label: `End the code of "${this.nameOf(code)}"`, isDanger: true, run: () => this.open({ at: 'endCode', code }),
         }))),
+        ...headed('Through your own web server', [
+          { id: 'addresses', label: 'Its addresses…', right: countOf(addresses), run: () => this.open({ at: 'addresses' }) },
+        ]),
         ...headed('Passkeys and keys', [
           { id: 'passkeys', label: 'Passkeys…', right: countOf(passkeys), run: () => this.open({ at: 'passkeys' }) },
           { id: 'keys', label: 'Keys for other programs…', right: countOf(keys), run: () => this.open({ at: 'keys' }) },

@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Suspense, useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { AlertTriangle, Camera, KeyRound, Keyboard, Play, Search, ShieldCheck, X } from 'lucide-react';
 import { lazy } from '../lib/lazy-part.ts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
@@ -39,6 +39,7 @@ import {
   subscribeDesktopDaemonEvents,
   validateDaemonWsUrl,
 } from '../lib/desktop-bridge.ts';
+import { rowId } from '../lib/list-over-box.ts';
 import { savePushDeviceId } from '../lib/push-client.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
@@ -114,6 +115,7 @@ export function CommandPalette(props: {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const found = useChatSearch(props.open ? props.client : null, query);
+  const listId = useId();
   const listRef = useRef<HTMLDivElement | null>(null);
   const movedByKey = useRef(false);
   const portalTarget = useModalPortalTarget();
@@ -188,6 +190,20 @@ export function CommandPalette(props: {
   const pointedAt = (idx: number) => ({ movementX, movementY }: { readonly movementX: number; readonly movementY: number }): void => {
     if (movementX !== 0 || movementY !== 0) setActiveIndex(idx);
   };
+  const idAt = (idx: number): string | undefined => {
+    const of = chats[idx]?.sessionId ?? (idx < actionsAt ? 'more' : filteredActions[idx - actionsAt]?.id);
+    return of && rowId(listId, of);
+  };
+  const rowAt = (idx: number) => ({
+    id: idAt(idx),
+    type: 'button',
+    role: 'option',
+    'aria-selected': activeIndex === idx,
+    className: `gv-palette-item ${activeIndex === idx ? 'active' : ''}`,
+    style: activeIndex === idx ? { background: 'var(--bg-hover, rgba(255,255,255,0.08))' } : undefined,
+    onPointerMove: pointedAt(idx),
+    onClick: () => executeIndex(idx),
+  } as const);
 
   const modal = (
     <div ref={backdropRef} className="gv-modal-backdrop" onClick={() => props.onClose()}>
@@ -197,6 +213,11 @@ export function CommandPalette(props: {
           <input
             autoFocus
             className="gv-palette-input"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={totalItems > 0}
+            aria-controls={listId}
+            aria-activedescendant={idAt(activeIndex)}
             placeholder="Search chats and actions"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -221,34 +242,20 @@ export function CommandPalette(props: {
           <kbd className="gv-kbd">Esc</kbd>
         </div>
 
-        <div ref={listRef} className="gv-palette-list">
+        <div ref={listRef} id={listId} className="gv-palette-list" role="listbox" aria-label="Chats and actions">
           {q && found.problem && <div role="alert" style={{ color: 'var(--warn)', padding: '4px 10px' }}>{found.problem}</div>}
           {q && found.query !== q && chats.length === 0 && <div role="status" className="gv-section-label">Searching chats…</div>}
           {chats.length > 0 && (
             <>
               <div className="gv-section-label">{q ? `Matching Chats (${chats.length + chatsLeft})` : 'Recent Chats'}</div>
               {chats.map((r, idx) => (
-                <button
-                  key={r.sessionId}
-                  type="button"
-                  className={`gv-palette-item ${activeIndex === idx ? 'active' : ''}`}
-                  style={activeIndex === idx ? { background: 'var(--bg-hover, rgba(255,255,255,0.08))' } : undefined}
-                  onPointerMove={pointedAt(idx)}
-                  onClick={() => executeIndex(idx)}
-                >
+                <button key={r.sessionId} {...rowAt(idx)}>
                   <span><strong>{r.title || r.sessionId}</strong>{r.excerpt && <> — <span className="gv-muted">{r.excerpt}</span></>}</span>
                   <span className="gv-pill">{r.pill}</span>
                 </button>
               ))}
               {chatsLeft > 0 && (
-                <button
-                  type="button"
-                  className={`gv-palette-item ${activeIndex === chats.length ? 'active' : ''}`}
-                  style={activeIndex === chats.length ? { background: 'var(--bg-hover, rgba(255,255,255,0.08))' } : undefined}
-                  onPointerMove={pointedAt(chats.length)}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => executeIndex(chats.length)}
-                >
+                <button {...rowAt(chats.length)} onMouseDown={(e) => e.preventDefault()}>
                   <span className="gv-muted">Show more ({chatsLeft} left)</span>
                 </button>
               )}
@@ -256,22 +263,12 @@ export function CommandPalette(props: {
           )}
 
           <div className="gv-section-label">Actions ({filteredActions.length})</div>
-          {filteredActions.map((a, idx) => {
-            const globalIdx = actionsAt + idx;
-            return (
-              <button
-                key={a.id}
-                type="button"
-                className={`gv-palette-item ${activeIndex === globalIdx ? 'active' : ''}`}
-                style={activeIndex === globalIdx ? { background: 'var(--bg-hover, rgba(255,255,255,0.08))' } : undefined}
-                onPointerMove={pointedAt(globalIdx)}
-                onClick={() => executeIndex(globalIdx)}
-              >
-                <span>{a.label} <span className="gv-muted">· {a.group}</span></span>
-                {a.shortcut && <kbd className="gv-kbd">{a.shortcut}</kbd>}
-              </button>
-            );
-          })}
+          {filteredActions.map((a, idx) => (
+            <button key={a.id} {...rowAt(actionsAt + idx)}>
+              <span>{a.label} <span className="gv-muted">· {a.group}</span></span>
+              {a.shortcut && <kbd className="gv-kbd">{a.shortcut}</kbd>}
+            </button>
+          ))}
         </div>
         <div className="gv-row-between gv-muted" style={{ padding: '6px 12px', fontSize: 11, borderTop: '1px solid var(--border)' }}>
           <span>↑↓ choose · Enter open · Esc close</span>
@@ -1044,13 +1041,13 @@ export function ConnectionGate(props: {
           {/* Not loaded later: this view opens when the service that would send it is away. */}
           <OidcSsoLoginButton daemonUrl={wsUrl} />
           <div className="gv-segmented" role="group" aria-label="How to connect">
-            <button type="button" className={`gv-segmented-btn ${mode === 'direct' ? 'active' : ''}`} onClick={() => setMode('direct')}>
+            <button type="button" className={`gv-segmented-btn ${mode === 'direct' ? 'active' : ''}`} aria-pressed={mode === 'direct'} onClick={() => setMode('direct')}>
               Access Token
             </button>
-            <button type="button" className={`gv-segmented-btn ${mode === 'pair' ? 'active' : ''}`} onClick={() => setMode('pair')}>
+            <button type="button" className={`gv-segmented-btn ${mode === 'pair' ? 'active' : ''}`} aria-pressed={mode === 'pair'} onClick={() => setMode('pair')}>
               Pairing Code
             </button>
-            <button type="button" className={`gv-segmented-btn ${mode === 'relay' ? 'active' : ''}`} onClick={() => setMode('relay')}>
+            <button type="button" className={`gv-segmented-btn ${mode === 'relay' ? 'active' : ''}`} aria-pressed={mode === 'relay'} onClick={() => setMode('relay')}>
               Relay
             </button>
           </div>
@@ -1458,6 +1455,7 @@ export function PluginPromptModal(props: {
               key={choice}
               type="button"
               className={`gv-btn ${selectedChoice === choice ? 'gv-btn-accent' : ''}`}
+              aria-pressed={selectedChoice === choice}
               style={{ flex: 'none', justifyContent: 'flex-start', textAlign: 'left', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}
               disabled={submitting}
               onClick={() => setSelectedChoice(choice)}

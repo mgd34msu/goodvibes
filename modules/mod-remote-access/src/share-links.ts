@@ -51,6 +51,14 @@ const MOD_SHARE_LINKS_V2_DDL = `
   ) WITHOUT ROWID;
 `;
 
+/** Each time a link was opened. A browser that got no answer asks again, and that is the same opening. */
+const MOD_SHARE_LINKS_V3_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_share_link_openings (
+    opening_hash TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+  ) WITHOUT ROWID;
+`;
+
 const MOD_SHARE_LINKS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -67,6 +75,14 @@ const MOD_SHARE_LINKS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_SHARE_LINKS_V2_DDL,
     up(db: Database): void {
       db.exec(MOD_SHARE_LINKS_V2_DDL);
+    },
+  },
+  {
+    version: 3,
+    name: 'mod_share_links_v3_openings',
+    checksumSource: MOD_SHARE_LINKS_V3_DDL,
+    up(db: Database): void {
+      db.exec(MOD_SHARE_LINKS_V3_DDL);
     },
   },
 ];
@@ -298,6 +314,7 @@ export class ShareLinkStore {
     presentedHash: string,
     passcode: string | undefined,
     now: number,
+    isCounted = false,
   ): ShareLinkRejectReason | null {
     if (!row || !constantTimeEqualHex(presentedHash, row.token_hash)) {
       return 'not_found';
@@ -308,7 +325,7 @@ export class ShareLinkStore {
     if (row.expires_at <= now) {
       return 'expired';
     }
-    if (row.uses_count >= row.max_uses) {
+    if (!isCounted && row.uses_count >= row.max_uses) {
       return 'exhausted';
     }
     if (row.passcode_hash !== null) {
@@ -343,6 +360,8 @@ export class ShareLinkStore {
   redeemShareLink(input: {
     readonly token: string;
     readonly passcode?: string | undefined;
+    /** Made by the browser, and the same when it asks again for want of an answer. Then the link counts as opened once. */
+    readonly openingId?: string | undefined;
   }): ShareLinkRedeemResult {
     const trimmed = input.token.trim();
     if (!trimmed) return { ok: false, reason: 'not_found' };
@@ -357,10 +376,14 @@ export class ShareLinkStore {
          WHERE token_hash = ?
          LIMIT 1`,
       ).get(presentedHash);
-      const rejectReason = this.checkRowEligibility(row ?? null, presentedHash, input.passcode, now);
+      const opening = row && input.openingId ? sha256Hex(`${row.id} ${input.openingId}`) : undefined;
+      const isCounted = opening !== undefined
+        && this.db.query('SELECT 1 FROM mod_share_link_openings WHERE opening_hash = ?').get(opening) !== null;
+      const rejectReason = this.checkRowEligibility(row ?? null, presentedHash, input.passcode, now, isCounted);
       if (rejectReason !== null || !row) {
         return { ok: false, reason: rejectReason ?? 'not_found' };
       }
+      if (isCounted) return { ok: true, link: mapShareLinkRow(row) };
 
       const updated = this.db.query<ShareLinkRow, [string, number]>(
         `UPDATE mod_share_links
@@ -371,6 +394,10 @@ export class ShareLinkStore {
       ).get(row.id, now);
       if (!updated) {
         return { ok: false, reason: 'exhausted' };
+      }
+      if (opening !== undefined) {
+        this.db.query('DELETE FROM mod_share_link_openings WHERE expires_at <= ?').run(now);
+        this.db.query('INSERT INTO mod_share_link_openings (opening_hash, expires_at) VALUES (?, ?)').run(opening, updated.expires_at);
       }
       return { ok: true, link: mapShareLinkRow(updated) };
     })();

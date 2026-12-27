@@ -98,6 +98,7 @@ import { PurchaseChats } from './purchase-chats.ts';
 import { createPurchaseHost } from './purchase-host.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
+import { registerAllowedOriginRpcs } from './rpc-allowed-origins.ts';
 import { registerConnectionRpcs } from './rpc-connections.ts';
 import { registerDecisionModelRpcs } from './rpc-decision-model.ts';
 import { registerConversationRpcs } from './rpc-conversations.ts';
@@ -107,6 +108,7 @@ import { registerProviderRpcs } from './rpc-providers.ts';
 import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
 import { registerUsageRpcs } from './rpc-usage.ts';
+import { checkpointOf } from './safety-checkpoints.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
 
@@ -1270,6 +1272,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       registerProgramSignInRpcs(monitoredCtx, daemonCtx);
       registerProgramAccountRpcs(monitoredCtx, daemonCtx);
       registerSystemRpcs(monitoredCtx, daemonCtx);
+      registerAllowedOriginRpcs(monitoredCtx, daemonCtx);
       registerUsageRpcs(monitoredCtx, daemonCtx);
       daemonCtx.handoffV2?.registerRpcs(monitoredCtx);
       daemonCtx.shareAndRooms?.registerRpcs(monitoredCtx);
@@ -1308,6 +1311,7 @@ export async function registerCoreAndBuiltinModules(deps: {
     },
     isSandboxOff: daemonCtx.isSandboxOff,
     forgeAddresses: () => forgeAddresses(secrets),
+    nextCheckpointNumber: (sessionId) => sink.nextCheckpointNumber(sessionId),
   });
   await registry.register(
     containment.wrapModuleWithWorkspaceContainment(
@@ -1359,14 +1363,10 @@ export async function registerCoreAndBuiltinModules(deps: {
                       ...(expectedCwd ? [expectedCwd] : []),
                       ...(sessionWsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path),
                     ]);
-                    const trackedCp = sink.listCheckpoints(sessionId).find(
-                      (c) => c.id === checkpointId && c.sessionId === sessionId && c.commitSha.toLowerCase() === commitSha,
-                    );
                     const requestedDirs = rawCwd ? await resolveCheckpointFolders(rawCwd, sessionFolders, gitOptions) : [];
                     if (requestedDirs.length === 0) throw notAllowed('The chat doesn\'t work in that folder.');
-                    if (!trackedCp) {
-                      throw new Error('This chat has no such checkpoint.');
-                    }
+                    await daemonCtx.checkpointLists.look(sessionId);
+                    const trackedCp = checkpointOf(sink, sessionId, (c) => c.id === checkpointId && c.commitSha.toLowerCase() === commitSha);
                     const checkpointDirs = trackedCp.repoPath
                       ? await resolveCheckpointFolders(trackedCp.repoPath, sessionFolders, gitOptions)
                       : requestedDirs;

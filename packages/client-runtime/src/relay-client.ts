@@ -14,7 +14,6 @@ import {
   type RelayTunnelRequestInput,
   type RelayTunnelResponse,
   type RelayTunnelSocketPort,
-  type RelayTunnelStreamCallbacks,
   type RelayVerificationCode,
 } from '@goodvibes/relay-protocol';
 import { NotConnectedError } from './not-reached.ts';
@@ -56,7 +55,6 @@ export function validateClientRelayUrl(
 }
 
 export type ClientRelaySocket = RelayTunnelSocketPort;
-export type ClientTunnelStreamCallbacks = RelayTunnelStreamCallbacks;
 export type ClientTunnelRequestInput = RelayTunnelRequestInput;
 export type ClientTunnelResponse = RelayTunnelResponse;
 

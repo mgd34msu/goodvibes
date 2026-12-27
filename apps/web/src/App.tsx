@@ -8,6 +8,7 @@ import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChrom
 import type { ImportStart } from './components/ImportConversations.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
 import type { SettingsSection, UiDensity, UiTheme } from './components/SettingsModal.tsx';
+import { ShareLinkWaits } from './components/ShareLinkWaits.tsx';
 import { Tab } from './components/Tab.tsx';
 import { aboutToChange, tellOfClicks } from './lib/click-place.ts';
 import {
@@ -33,7 +34,9 @@ import { hasDestination, mayDoEverything } from './lib/rights.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
 import { isInputMethodKey, isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
 import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
-import { keepShareSignIn, setSharePageState, sharePageState } from './lib/share-page.ts';
+import {
+  forgetShareLink, keepShareLink, keepShareSignIn, keptShareLink, setSharePageState, sharePageState, type ShareLinkToOpen,
+} from './lib/share-page.ts';
 import type { ShareRedeemSuccess } from './lib/share-redeem.ts';
 import { sayWhatIsShown } from './lib/shown-here.ts';
 import { isStepUpCancelledError } from './lib/step-up-rpc.ts';
@@ -113,6 +116,18 @@ export function extractShareTokenFromLocation(loc: {
   return { token, cleanedUrl };
 }
 
+/** Takes the link that is opened out of the address. */
+function takeShareLink(): ShareLinkToOpen | undefined {
+  const extracted = extractShareTokenFromLocation(window.location);
+  if (!extracted) return undefined;
+  try {
+    window.history.replaceState(null, '', extracted.cleanedUrl);
+  } catch {
+    // Restricted history API
+  }
+  return keepShareLink(extracted.token);
+}
+
 const CHAT_DELETED = 'The chat was deleted.';
 
 /**
@@ -156,7 +171,7 @@ const ConnectionGate = lazy(() => import('./components/Overlays.tsx').then((m) =
 const DateReminders = lazy(() => import('./components/DateReminders.tsx').then((m) => ({ default: m.DateReminders })));
 const DesktopHosts = lazy(() => import('./components/DesktopHosts.tsx').then((m) => ({ default: m.DesktopHosts })));
 const PluginPromptModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.PluginPromptModal })));
-const SharePasscode = lazy(() => import('./components/SharePasscode.tsx').then((m) => ({ default: m.SharePasscode })));
+const ShareLinkOpening = lazy(() => import('./components/ShareLinkOpening.tsx').then((m) => ({ default: m.ShareLinkOpening })));
 const ShortcutsModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ShortcutsModal })));
 const StepUpVerificationModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.StepUpVerificationModal })));
 const LazySignedOutGate = lazy(() => import('./app/SignedOutGate.tsx').then((m) => ({ default: m.SignedOutGate })));
@@ -229,28 +244,18 @@ export function App() {
     if (parsed) initialPairPendingRef.current = true;
     return parsed;
   });
-  const [pendingShareToken, setPendingShareToken] = useState<string | null>(() => {
-    if (typeof window === 'undefined') return null;
-    const extracted = extractShareTokenFromLocation(window.location);
-    if (!extracted) {
-      // Loaded anew before the link was checked, which is no longer in the address.
-      if (sharePageState() === 'opened') setSharePageState(undefined);
-      return null;
+  const [shareLink, setShareLink] = useState<ShareLinkToOpen | undefined>(() => {
+    if (typeof window === 'undefined') return undefined;
+    // The page can have been loaded anew before the link was open.
+    const link = takeShareLink() ?? keptShareLink();
+    if (link) {
+      initialPairPendingRef.current = true;
+      setSharePageState('opened');
+    } else if (sharePageState() === 'opened') {
+      setSharePageState(undefined);
     }
-    try {
-      window.history.replaceState(null, '', extracted.cleanedUrl);
-    } catch {
-      // Restricted history API
-    }
-    initialPairPendingRef.current = true;
-    setSharePageState('opened');
-    return extracted.token;
+    return link;
   });
-  const [sharePasscodePrompt, setSharePasscodePrompt] = useState<{
-    readonly token: string;
-    readonly message: string;
-  } | null>(null);
-  const [shareRedeemBusy, setShareRedeemBusy] = useState(false);
   const [shareRedeemError, setShareRedeemError] = useState<string | null>(null);
   const [guestShareBanner, setGuestShareBanner] = useState<ShareRedeemSuccess | null>(null);
   const [blockedExternalNotice, setBlockedExternalNotice] = useState<ResolvedDaemonConnection['blockedExternalWs']>(undefined);
@@ -399,7 +404,8 @@ export function App() {
     setConfirmDeleteId(null);
     setPreservedWorktreeConfirm(null);
     setGuestShareBanner(null);
-    setSharePasscodePrompt(null);
+    forgetShareLink();
+    setShareLink(undefined);
     setShareRedeemError(null);
     pendingGuestSessionIdRef.current = null;
     setConfirmYoloPending(null);
@@ -423,6 +429,7 @@ export function App() {
     clientOfMachine,
     signedOut,
     activePhoneExecutor,
+    startAgain,
     handleReconnect,
     handleReconnectRelay,
     handleSwitchPoolEnvironment,
@@ -460,7 +467,7 @@ export function App() {
     activePluginPageKey,
   });
 
-  // Granular slices: App never subscribes to `messagesBySession`, `thinkingByMessage`, `ptyOutputById`, or numeric `cursor`
+  // Granular slices: App never subscribes to `messagesBySession`, `thinkingByMessage` or the numeric `cursor`
   const connection = useConnectionState(clientStore);
   const rights = useClientStore(clientStore, (state) => state.rights);
   const isEverythingHere = mayDoEverything(rights);
@@ -708,58 +715,34 @@ export function App() {
     notify,
   });
 
-  /** The link this page was opened with doesn't let it in. It goes on as any other page. */
-  const leaveShareLink = useCallback((): void => {
+  /** Nothing is open with the link that this page was opened with. It goes on as any other page. */
+  const leaveShareLink = (): void => {
+    forgetShareLink();
+    setShareLink(undefined);
     initialPairPendingRef.current = false;
-    if (sharePageState() === 'opened') setSharePageState(undefined);
-    setSharePasscodePrompt(null);
-  }, []);
+    if (sharePageState() !== 'opened') return;
+    setSharePageState(undefined);
+    startAgain();
+  };
 
-  // Redeem guest share links (`#/share/<token>`, `?share=<token>`) via JSON POST
-  const submitShareRedeem = useCallback(async (token: string, passcode?: string): Promise<void> => {
-    setShareRedeemBusy(true);
-    setShareRedeemError(null);
-    try {
-      const { redeemShareToken } = await loadPart(() => import('./lib/share-redeem.ts'));
-      const outcome = await redeemShareToken(token, { passcode });
-      if (outcome.ok) {
-        setSharePasscodePrompt(null);
-        setGuestShareBanner(outcome);
-        pendingGuestSessionIdRef.current = outcome.sessionId;
-        if (outcome.expiresAt !== undefined) keepShareSignIn(outcome.expiresAt);
-        handleReconnect(defaultSameOriginWsUrl(), '', true);
-        setActiveSessionId(outcome.sessionId);
-        setDestination('chat');
-      } else if (outcome.needsPasscode) {
-        setSharePasscodePrompt({ token, message: outcome.message });
-      } else {
-        leaveShareLink();
-        setShareRedeemError(outcome.message);
-        notify(outcome.message, 'error');
-      }
-    } finally {
-      setShareRedeemBusy(false);
-    }
-  }, [handleReconnect, leaveShareLink, notify]);
-
-  useEffect(() => {
-    if (!pendingShareToken) return;
-    const token = pendingShareToken;
-    setPendingShareToken(null);
-    void submitShareRedeem(token);
-  }, [pendingShareToken, submitShareRedeem]);
+  const onShareLinkOpened = (opened: ShareRedeemSuccess): void => {
+    forgetShareLink();
+    setShareLink(undefined);
+    setGuestShareBanner(opened);
+    pendingGuestSessionIdRef.current = opened.sessionId;
+    if (opened.expiresAt !== undefined) keepShareSignIn(opened.expiresAt);
+    handleReconnect(defaultSameOriginWsUrl(), '', true);
+    setActiveSessionId(opened.sessionId);
+    setDestination('chat');
+  };
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
     const onShareHash = (): void => {
-      const extracted = extractShareTokenFromLocation(window.location);
-      if (!extracted) return;
-      try {
-        window.history.replaceState(null, '', extracted.cleanedUrl);
-      } catch {
-        // Restricted history API
-      }
-      setPendingShareToken(extracted.token);
+      const link = takeShareLink();
+      if (!link) return;
+      setShareRedeemError(null);
+      setShareLink(link);
     };
     window.addEventListener('hashchange', onShareHash);
     return () => window.removeEventListener('hashchange', onShareHash);
@@ -1218,7 +1201,7 @@ export function App() {
         if (
           confirmDeleteId !== null
           || preservedWorktreeConfirm !== null
-          || sharePasscodePrompt !== null
+          || shareLink !== undefined
           || confirmYoloPending !== null
           || confirmDenyApproval !== null
           || paletteOpen
@@ -1245,7 +1228,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, openSettingsTab, paletteOpen, pluginQuestion, preservedWorktreeConfirm, settingsOpen, sharePasscodePrompt, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
+  }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, openSettingsTab, paletteOpen, pluginQuestion, preservedWorktreeConfirm, settingsOpen, shareLink, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
 
   const paletteContext: AppPaletteContext = useMemo(() => ({
     rights,
@@ -1369,12 +1352,17 @@ export function App() {
         </div>
       )}
 
-      {sharePasscodePrompt && (
-        <Suspense fallback={null}>
-          <SharePasscode
-            message={sharePasscodePrompt.message}
-            isOpening={shareRedeemBusy}
-            onOpen={(passcode) => void submitShareRedeem(sharePasscodePrompt.token, passcode)}
+      {shareLink && (
+        <Suspense fallback={<ShareLinkWaits onCancel={leaveShareLink} />}>
+          <ShareLinkOpening
+            key={shareLink.openingId}
+            link={shareLink}
+            onOpened={onShareLinkOpened}
+            onRefused={(why) => {
+              leaveShareLink();
+              setShareRedeemError(why);
+              notify(why, 'error');
+            }}
             onCancel={leaveShareLink}
           />
         </Suspense>

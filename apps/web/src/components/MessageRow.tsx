@@ -460,6 +460,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
           <textarea
             data-kept
             className="gv-input"
+            aria-label="Your message"
             rows={3}
             value={editingText}
             readOnly={branchActionBusy}

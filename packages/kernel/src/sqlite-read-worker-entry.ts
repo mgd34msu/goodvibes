@@ -26,6 +26,7 @@ import { UNINDEXED_ROWS } from '@goodvibes/sandbox';
 import { readApprovalExtra } from './approval-extra.ts';
 import { findChats, foundTexts } from './chat-search.ts';
 import {
+  CHECKPOINTS_OF_CHAT_SQL,
   listAllSessionWorkspacesBySessionInDb,
   listSessionWorkspacesInDb,
   readMessagesInDb,
@@ -423,7 +424,7 @@ function executeSessionDetail(
 
     const checkpoints: CheckpointRecord[] = queryAllFinalize<RawCheckpointRowWithGroup>(
       db,
-      'SELECT * FROM checkpoints WHERE session_id = ? ORDER BY created_at DESC',
+      CHECKPOINTS_OF_CHAT_SQL,
       [sessionId],
     ).map(rowToCheckpointWithGroup);
 

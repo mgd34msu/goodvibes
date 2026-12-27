@@ -60,6 +60,7 @@ import {
   CHAT_OF_OTHER_PROJECT,
   COMPLETED,
   noRoundLeft,
+  noSuchContract,
   notChecked,
   onOtherBranch,
   PASSED_NEEDS_CHECK,
@@ -142,8 +143,8 @@ export function createContractsModule(
       kind: 'tool-pack',
       description: 'Durable goal contracts, stakes-tiered autonomous acceptance, Best-of-N selector judging, citation verification, amendments, execution-proof attestation, and CAS Kanban triage',
       capabilities: [
-        'contracts.create', 'contracts.list', 'contracts.detail', 'contracts.attempts.list', 'contracts.updateStatus', 'contracts.run', 'contracts.amend',
-        'contracts.checks.list', 'contracts.proofs.list', 'contracts.tasks.add', 'contracts.tasks.update',
+        'contracts.create', 'contracts.list', 'contracts.detail', 'contracts.attempts.list', 'contracts.updateStatus', 'contracts.run', 'contracts.amend', 'contracts.delete',
+        'contracts.checks.list', 'contracts.proofs.list', 'contracts.tasks.add', 'contracts.tasks.update', 'contracts.tasks.delete',
         'contracts.attempts.add', 'contracts.attempts.pickWinner', 'contracts.attempts.judgeBestOfN',
         'contracts.verifyAttempt', 'contracts.judgeDeliverable', 'contracts.judgeGroup',
         'contracts.verifyCitations', 'contracts.verifyExecutionProof',
@@ -282,7 +283,7 @@ export function createContractsModule(
         inputSchema: z.object({ contractId: z.string().min(1) }),
         handler: async (p) => {
           const d = assertActive().openContract(p.contractId);
-          if (!d) throw new Error(`Contract not found: ${p.contractId}`);
+          if (!d) throw noSuchContract();
           return shouldStripPaths() ? { ...sanitizeContractDetailForPeer(d), nextAttempts: d.nextAttempts } : d;
         },
       });
@@ -303,18 +304,29 @@ export function createContractsModule(
         inputSchema: z.object({ contractId: z.string().min(1), status: z.enum(['draft', 'running', 'verifying', 'failed', 'cancelled']) }),
         handler: async (p) => {
           const eng = assertActive();
-          const updated = eng.updateStatus(p.contractId, p.status);
-          if (updated && p.status === 'cancelled') await eng.stopAttempts(p.contractId, 'Stopped, because the contract was cancelled.');
-          return { updated };
+          return {
+            updated: p.status === 'cancelled'
+              ? await eng.cancel(p.contractId, 'Stopped, because the contract was cancelled.')
+              : eng.updateStatus(p.contractId, p.status),
+          };
         },
+      });
+      ctx.registerRpc({
+        method: 'contracts.delete',
+        riskClass: 'write',
+        description: 'Delete a work contract with its tasks, attempts and checks. Attempts at work are stopped first, and their chats stay',
+        inputSchema: z.object({ contractId: z.string().min(1) }),
+        handler: async (p) => ({ deleted: await assertActive().deleteContract(p.contractId) }),
       });
       ctx.registerRpc({
         method: 'contracts.amend',
         riskClass: 'write',
-        description: 'Apply owner-driven criteria amendment (add/reword/drop) preserving verbatim readings and resetting fixRounds',
+        description: 'Change a contract: its title, its goal and its criteria (add/reword/drop). Criteria that stay the same keep their readings, and it gets new rounds',
         inputSchema: z.object({
           contractId: z.string().min(1),
           instruction: z.string().trim().min(1),
+          title: z.string().trim().min(1).optional(),
+          goal: z.string().trim().min(1).optional(),
           add: z.array(z.string()).optional(),
           dropIds: z.array(z.string()).optional(),
           reword: z.record(z.string()).optional(),
@@ -364,8 +376,8 @@ export function createContractsModule(
           const eng = assertActive();
           if (p.sessionId !== undefined && options?.getSessionProjectId) {
             const contract = eng.getContract(p.contractId);
-            if (!contract) throw new Error(`Contract not found: ${p.contractId}`);
-            const sessProjectId = options.getSessionProjectId(p.sessionId)?.trim();
+            if (!contract) throw noSuchContract();
+            const sessProjectId =options.getSessionProjectId(p.sessionId)?.trim();
             if (!sessProjectId || sessProjectId !== contract.projectId) throw new Error(CHAT_OF_OTHER_PROJECT);
           }
           return eng.addTask(p);
@@ -374,13 +386,22 @@ export function createContractsModule(
       ctx.registerRpc({
         method: 'contracts.tasks.update',
         riskClass: 'write',
-        description: 'Update a contract task status and deliverable evidence',
+        description: 'Change a task of a contract: its title, the tasks it comes after, its status and the evidence for it',
         inputSchema: z.object({
           taskId: z.string().min(1),
-          status: z.enum(['pending', 'running', 'completed', 'failed', 'skipped']),
+          title: z.string().trim().min(1).optional(),
+          dependsOn: z.array(z.string()).optional(),
+          status: z.enum(['pending', 'running', 'completed', 'failed', 'skipped']).optional(),
           evidence: z.string().optional(),
         }),
         handler: async (p) => ({ updated: assertActive().updateTask(p) }),
+      });
+      ctx.registerRpc({
+        method: 'contracts.tasks.delete',
+        riskClass: 'write',
+        description: 'Delete a task of a contract. The tasks after it no longer wait for it',
+        inputSchema: z.object({ taskId: z.string().min(1) }),
+        handler: async (p) => ({ deleted: assertActive().deleteTask(p.taskId) }),
       });
       ctx.registerRpc({
         method: 'contracts.attempts.add',
@@ -404,7 +425,7 @@ export function createContractsModule(
         handler: async (p) => {
           const eng = assertActive();
           const contract = eng.getContract(p.contractId);
-          if (!contract) throw new Error(`Contract not found: ${p.contractId}`);
+          if (!contract) throw noSuchContract();
           assertNotOver(contract.status);
           if (p.sessionId !== undefined && options?.getSessionProjectId) {
             const sessProjectId = options.getSessionProjectId(p.sessionId)?.trim();
@@ -550,7 +571,7 @@ export function createContractsModule(
         handler: async (p) => {
           const eng = assertActive();
           const detail = eng.getContractDetail(p.contractId);
-          if (!detail) throw new Error(`Contract not found: ${p.contractId}`);
+          if (!detail) throw noSuchContract();
           const { contract } = detail;
           assertNotOver(contract.status);
           if (isFixRoundBudgetExhausted(contract.status, contract.fixRounds, contract.maxFixRounds)) {
@@ -583,8 +604,7 @@ export function createContractsModule(
           }> = [];
           for (const cand of candidates) {
             if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
-            const freshStatus = eng.getContract(p.contractId)?.status;
-            if (freshStatus) assertNotOver(freshStatus);
+            assertNotOver(eng.getContract(p.contractId)?.status);
             const preAttempt = eng.addAttempt({
               contractId: p.contractId,
               label: cand.label,
@@ -607,13 +627,13 @@ export function createContractsModule(
                 if (disposed || gen !== generation) {
                   throw new Error(SWITCHED_OFF);
                 }
-                assertNotOver(eng.getContract(p.contractId)?.status ?? 'cancelled');
+                assertNotOver(eng.getContract(p.contractId)?.status);
                 const updatedWt = eng.updateAttempt(preAttempt.id, {
                   worktreePath: provisionedWorktree.worktreePath,
                   projectFolder: provisionedWorktree.projectFolder,
                   branchName: provisionedWorktree.branchName,
                 });
-                if (!updatedWt) throw new Error(eng.getContract(p.contractId)?.status === 'completed' ? COMPLETED : CANCELLED);
+                if (!updatedWt) assertNotOver(eng.getContract(p.contractId)?.status);
               }
               const workFolder = provisionedWorktree
                 ? attemptWorkFolder(provisionedWorktree.worktreePath, provisionedWorktree.projectFolder)
@@ -649,7 +669,7 @@ export function createContractsModule(
               spawnedSessionId = spawned.sessionId;
               if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
               const bound = eng.bindAttemptSession(preAttempt.id, spawned.sessionId, `Running in session ${spawned.sessionId}`);
-              if (!bound) throw new Error(eng.getContract(p.contractId)?.status === 'completed' ? COMPLETED : CANCELLED);
+              if (!bound) assertNotOver(eng.getContract(p.contractId)?.status);
               await eng.flushPendingPostTurn(spawned.sessionId);
               if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
               launched.push({
@@ -703,7 +723,7 @@ export function createContractsModule(
         handler: async (p) => {
           const eng = assertActive();
           const detail = eng.getContractDetail(p.contractId);
-          if (!detail) throw new Error(`Contract not found: ${p.contractId}`);
+          if (!detail) throw noSuchContract();
           const { contract } = detail;
           assertNotOver(contract.status);
           if (p.projectPath !== undefined) {
@@ -796,7 +816,7 @@ export function createContractsModule(
             const fresh = eng.getContract(p.contractId);
             if (!fresh || fresh.status === 'cancelled') {
               selection.recordAction('best-of-n:cancelled');
-              throw new Error(CANCELLED);
+              throw fresh ? new Error(CANCELLED) : noSuchContract();
             }
             if (fresh.status === 'completed') {
               selection.recordAction('best-of-n:completed');
@@ -804,6 +824,7 @@ export function createContractsModule(
             }
             if (
               JSON.stringify(fresh.criteria) !== criteriaSnapshot
+              || fresh.goal !== contract.goal
               || fresh.stakes !== stakesSnapshot
             ) {
               selection.recordAction('judge:stale-amended');
@@ -905,7 +926,7 @@ export function createContractsModule(
           let contract: WorkContractRecord | null = null;
           if (p.contractId) {
             contract = eng.getContract(p.contractId);
-            if (!contract) throw new Error(`Contract not found: ${p.contractId}`);
+            if (!contract) throw noSuchContract();
             assertNotOver(contract.status);
           }
           const criteriaSnapshot = contract ? JSON.stringify(contract.criteria) : undefined;
@@ -947,7 +968,7 @@ export function createContractsModule(
             let checkId: string | undefined;
             if (p.contractId && contract) {
               const fresh = eng.getContract(p.contractId);
-              if (!fresh) throw new Error(CANCELLED);
+              if (!fresh) throw noSuchContract();
               assertNotOver(fresh.status);
               if (
                 criteriaSnapshot !== undefined
@@ -1012,9 +1033,7 @@ export function createContractsModule(
         handler: async (p) => {
           const eng = assertActive();
           if (p.contractId) {
-            const contract = eng.getContract(p.contractId);
-            if (!contract) throw new Error(`Contract not found: ${p.contractId}`);
-            assertNotOver(contract.status);
+            assertNotOver(eng.getContract(p.contractId)?.status);
           }
           const port = options?.judgmentPort?.();
           const decisionIds: string[] = [];
@@ -1087,7 +1106,7 @@ export function createContractsModule(
           };
           if (p.contractId) {
             const contract = eng.getContract(p.contractId);
-            if (!contract) throw new Error(CANCELLED);
+            if (!contract) throw noSuchContract();
             assertNotOver(contract.status);
             eng.recordCheck({
               contractId: p.contractId,
@@ -1186,18 +1205,14 @@ export function createContractsModule(
         }),
         handler: async (p) => {
           const eng = assertActive();
+          const contract = p.contractId ? eng.getContract(p.contractId) : null;
+          if (p.contractId) assertNotOver(contract?.status);
           const attempt = p.attemptId === undefined ? undefined : eng.getAttempt(p.attemptId);
           if (p.attemptId !== undefined && attempt?.contractId !== p.contractId) throw new Error(`Contract attempt not found: ${p.attemptId}`);
           const { summary = '', evidence = '' } = p;
           const deliverable: JudgedDeliverable = attempt
             ? deliverableOf(attempt)
             : { summary, evidence, observedToolResults: p.observedToolResults ?? [evidence], finalAnswer: p.finalAnswer ?? summary };
-          let contract: WorkContractRecord | null = null;
-          if (p.contractId) {
-            contract = eng.getContract(p.contractId);
-            if (!contract) throw new Error(`Contract not found: ${p.contractId}`);
-            assertNotOver(contract.status);
-          }
           const criteriaSnapshot = contract ? JSON.stringify(contract.criteria) : undefined;
           const stakesSnapshot = contract ? contract.stakes : undefined;
           // When bound to a contract, ALWAYS evaluate against the persisted contract criteria (never caller-forged criteria)
@@ -1275,7 +1290,7 @@ export function createContractsModule(
                 if (!fresh || fresh.status === 'cancelled') {
                   critRun.recordAction('deliverable:cancelled');
                   finalRun.recordAction('final-answer:cancelled');
-                  throw new Error(CANCELLED);
+                  throw fresh ? new Error(CANCELLED) : noSuchContract();
                 }
                 if (fresh.status === 'completed') {
                   critRun.recordAction('deliverable:completed');
@@ -1361,7 +1376,7 @@ export function createContractsModule(
               const fresh = eng.getContract(p.contractId);
               if (!fresh || fresh.status === 'cancelled') {
                 run.recordAction('deliverable:cancelled');
-                throw new Error(CANCELLED);
+                throw fresh ? new Error(CANCELLED) : noSuchContract();
               }
               if (fresh.status === 'completed') {
                 run.recordAction('deliverable:completed');
@@ -1449,11 +1464,13 @@ export function createContractsModule(
       ctx.registerTool?.({
         name: 'contract_change',
         description:
-          'Change a work contract: add, reword or drop its acceptance criteria. It gets new rounds, so one that has used up its rounds can run again. Attempts that passed are judged again by new or reworded criteria. contract_list shows the ids of the contracts and of their criteria.',
+          'Change a work contract: its title, its goal, or its acceptance criteria (add, reword or drop them). It gets new rounds, so one that has used up its rounds can run again. Attempts that passed are judged again by new or reworded criteria. contract_list shows the ids of the contracts and of their criteria.',
         riskClass: 'write',
         inputSchema: z.object({
           contractId: z.string().trim().min(1),
           instruction: z.string().trim().min(1).describe('Why the contract is changed'),
+          title: z.string().trim().min(1).optional(),
+          goal: z.string().trim().min(1).optional(),
           add: z.array(z.string().trim().min(1)).optional(),
           reword: z.record(z.string().trim().min(1)).optional().describe('New text by the id of the criterion'),
           dropIds: z.array(z.string().min(1)).optional(),
@@ -1477,7 +1494,7 @@ export function createContractsModule(
           const contract = eng.getContract(change.contractId)!;
           return {
             output: [
-              notes.length > 0 ? notes.join('\n') : 'The criteria stayed the same.',
+              notes.length > 0 ? notes.join('\n') : 'It stayed as it was.',
               `It has ${contract.maxFixRounds} new rounds. Status: ${contract.status}.`,
             ].join('\n'),
             detail: contract.title,

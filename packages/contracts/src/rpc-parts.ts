@@ -58,6 +58,7 @@ export type RefusalCode =
   | 'CHANGED_SINCE'
   | 'CHANNEL_MOVED'
   | 'CHAT_FILES_MISSING'
+  | 'CONTRACT_NOT_FOUND'
   | 'CUT_OFF_BY_END'
   | 'FORBIDDEN'
   | 'NAME_TAKEN'

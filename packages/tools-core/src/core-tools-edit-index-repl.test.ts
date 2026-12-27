@@ -595,14 +595,17 @@ describe('CodeIndexStore, embeddings, and sqlite-vec-loader hardening', () => {
         let rerankCalls = 0;
         const rerankPort = makeFixedJudgmentPort(() => {
           rerankCalls += 1;
-          return { type: 'noul', noul: 0.75 };
+          return { type: 'noul', noul: 0.1 };
         });
 
         const lexRes = await store.search('targetFn', { limit: 25, judgmentPort: rerankPort });
         expect(lexRes.retrieval).toBe('lexical');
         expect(lexRes.hits.length).toBeLessThanOrEqual(25);
         expect(rerankCalls).toBeGreaterThan(0);
-        expect(rerankCalls).toBeLessThanOrEqual(32);
+        expect(rerankCalls).toBeLessThanOrEqual(20);
+        // A model that finds none of the best ones right does not put those first that it was not asked about.
+        const byWords = await store.search('targetFn', { limit: 25 });
+        expect(lexRes.hits.map(({ chunkId }) => chunkId)).toEqual(byWords.hits.map(({ chunkId }) => chunkId));
 
         const nanLex = await store.search('targetFn', { limit: Number.NaN });
         expect(nanLex.retrieval).toBe('lexical');

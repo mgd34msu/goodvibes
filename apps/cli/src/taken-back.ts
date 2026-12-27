@@ -1,6 +1,7 @@
 /** Messages that were taken out of their chat with `/undo`, with what was attached to them. */
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { NAMED_FILE, sentParts, type AttachmentRecord, type MessageRecord } from '@goodvibes/contracts';
+import type { AttachmentRecord, MessageRecord } from '@goodvibes/contracts';
+import { asOneMessage } from '@goodvibes/contracts/message-files';
 
 export interface TakenBackMessage {
   readonly content: string;
@@ -23,19 +24,5 @@ export class TakenBackMessages {
 }
 
 /** The messages of one turn as one, with the contents of their files: the service drops those together with the messages. */
-export async function asOneMessage(client: Pick<GoodVibesClient, 'wholeMessage'>, messages: readonly MessageRecord[]): Promise<TakenBackMessage> {
-  const whole = await Promise.all(messages.map((message) => client.wholeMessage(message)));
-  const parts = whole.map(({ content }) => sentParts(content));
-  // Two of them can name the same file.
-  const named = new Map(parts.flatMap(({ files }) => files.map(({ name, block }) => [name, block] as const)));
-  const attachments = new Map(whole.flatMap(({ attachments: files = [] }) => files.map((file) => {
-    if (file.id.startsWith(NAMED_FILE)) return [`${NAMED_FILE}${file.name}`, file] as const;
-    // Pictures of two messages can have the same id.
-    const id = crypto.randomUUID();
-    return [id, { ...file, id }] as const;
-  })));
-  return {
-    content: [...parts.flatMap(({ outputs }) => outputs.map(({ block }) => block)), ...parts.map(({ text }) => text), ...named.values()].join('\n\n'),
-    attachments: [...attachments.values()],
-  };
-}
+export const wholeTurn = async (client: Pick<GoodVibesClient, 'wholeMessage'>, messages: readonly MessageRecord[]): Promise<TakenBackMessage> =>
+  asOneMessage(await Promise.all(messages.map((message) => client.wholeMessage(message))));

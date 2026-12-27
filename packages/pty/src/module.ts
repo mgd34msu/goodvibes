@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import { untilSandboxIsKnown } from '@goodvibes/sandbox';
+import { afterAskingGit, untilSandboxIsKnown } from '@goodvibes/sandbox';
 import { type PtyAccessContext, PtyManager } from './manager.ts';
 
 export interface CreatePtyModuleOptions {
@@ -34,7 +34,7 @@ export function createPtyModule(manager: PtyManager, options?: CreatePtyModuleOp
         }),
         handler: async (p) => {
           await untilSandboxIsKnown();
-          return manager.create(p, caller());
+          return afterAskingGit(() => manager.create(p, caller()));
         },
       });
       ctx.registerRpc({

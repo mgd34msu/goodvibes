@@ -916,6 +916,8 @@ sub remove_folder {
   my ($path) = @_;
   my ($pool, $was) = @{$given{(id_of($path))[0] // ''} or return};
   my $mode = (lstat $path)[2] & 07777;
+  # One that is closed for writing can't be moved to another folder, so it is deleted.
+  return unless $mode & 0200;
   my $aside = "$pool->{path}/r$$-$was";
   my $has_some = has_some($path);
   return $has_some ? 39 : undef unless defined $has_some && !$has_some;

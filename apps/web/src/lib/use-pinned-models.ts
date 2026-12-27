@@ -8,6 +8,7 @@ import { isRefused, isUnknownMethod, notPinned, pinModel, whyNotDone, withPin, t
 import type { PinnedModels } from '@goodvibes/contracts';
 import { safeGetLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
 import { quietly } from './step-up-rpc.ts';
+import { whenBack } from './when-back.ts';
 
 const KEPT_KEYS = { pinned: 'gv_pinned_models', recent: 'gv_recent_models' } as const;
 /** The computers that have what this browser kept. */
@@ -76,9 +77,11 @@ export function usePinnedModels(client: GoodVibesClient | null, isShown: boolean
     const leave = client.subscribeEvents?.(({ event }) => {
       if (event.type === 'list.updated' && event.list === 'pinnedModels') void read();
     });
+    const stopLooking = whenBack(client, () => void read());
     return () => {
       turn.current += 1;
       leave?.();
+      stopLooking();
     };
   }, [client, isShown, read]);
 

@@ -41,6 +41,7 @@ import { assertLeadsWhereAdded } from './project-places.ts';
 import { temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
 import { hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
+import { QuestionToGit, withAnswers } from './worktree-git.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
 // Register the sole Bun.spawnSync probe runner used by backend detection (`backends.ts`)
@@ -295,6 +296,42 @@ const startEarlySandbox = (cmd: readonly string[]): EarlyProcess =>
   startExpendable(() => Bun.spawn([...cmd], { cwd: '/', env: {}, stdio: ['pipe', 'pipe', 'pipe'], detached: true }));
 
 /**
+ * For whoever prepares a command for the sandbox and can wait. What Git has to be asked about the folders first, it is asked beside
+ * everything else, and `prepare` begins anew with the answer: so it leaves nothing behind when it throws. Without this, everything
+ * waits for Git. When `signal` ends the question, the command is prepared as if Git couldn't say it.
+ */
+export async function afterAskingGit<T>(prepare: () => T, signal?: AbortSignal): Promise<T> {
+  const answers = new Map<string, boolean>();
+  for (;;) {
+    let question: QuestionToGit;
+    try {
+      return withAnswers(answers, prepare);
+    } catch (err) {
+      if (!(err instanceof QuestionToGit)) throw err;
+      question = err;
+    }
+    const { exitCode, stdout } = await runContained(['git', ...question.args], {
+      cwd: '/', isWorkFolder: true, signal, replaceEnv: true, env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', HOME: '/' }, boundary: 'host-allowed', maxOutputBytes: 1,
+    }).catch(() => ({ exitCode: -1, stdout: '' }));
+    answers.set(question.about, question.answered(exitCode, stdout !== ''));
+  }
+}
+
+/**
+ * The same for whoever can wait now, but not in the moment the program starts, which is in the sandbox with these folders. GoodVibes
+ * then knows what Git says about them, unless its index has changed again by the start.
+ */
+export async function askGitBeforehand(
+  { cwd, extraRwBinds, extraRoBinds, readOnlyCwd, sessionFolder }: Pick<ContainedProcessOptions, 'cwd' | 'extraRwBinds' | 'extraRoBinds' | 'readOnlyCwd' | 'sessionFolder'>,
+  signal?: AbortSignal,
+): Promise<void> {
+  await untilSandboxIsKnown();
+  const ask = () => wrapContainedCommand([], { cwd, extraRwBinds, extraRoBinds, readOnlyCwd, sessionFolder, useBubblewrap: true, isOnlyToAsk: true });
+  // Whatever is wrong with the folders, the start says it.
+  await afterAskingGit(ask, signal).catch(() => {});
+}
+
+/**
  * Run a subprocess through GoodVibes's contained execution layer:
  * - enforces workspace root containment when provided
  * - strips ambient secret environment variables unless explicitly allowlisted
@@ -352,7 +389,7 @@ export async function runContained(
         ? stripDynamicLinkerEnv(given, options.allowDangerousEnvKeys)
         : buildSanitizedEnv(process.env, given, options.allowSecretEnvKeys, options.allowDangerousEnvKeys);
 
-    const wrapped = wrapContainedCommand(argv, {
+    const wrap = () => wrapContainedCommand(argv, {
       cwd,
       isCheckedCwd: true,
       withoutSystemGitSettings: isWithoutSystemGitSettings(env),
@@ -374,6 +411,7 @@ export async function runContained(
       isAwaited: true,
       resourceLimits: options.resourceLimits,
     });
+    const wrapped = wantsSandbox ? await afterAskingGit(wrap, options.signal) : wrap();
     const { cmd, sandboxedWithBwrap, processesAbove, sandboxBackend, containmentStatus, containmentWarning } = wrapped;
     release = wrapped.release;
     hearPushes = listenForPushes(wrapped, options.pushesOf, env);

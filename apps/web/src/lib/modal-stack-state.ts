@@ -43,6 +43,9 @@ export function getTopmostEntry(): ModalStackEntry | null {
 /** The dialog that lies on top of the others, if one is open. */
 export const openDialog = (): HTMLElement | null => getTopmostEntry()?.getDialog() ?? null;
 
+/** Whether this is what lies around an open dialog, where a press closes it. */
+export const isAroundDialog = (el: Element): boolean => modalStack.some((entry) => entry.getBackdrop() === el);
+
 export function isElementHiddenOrInert(el: HTMLElement, boundary: HTMLElement | null): boolean {
   let cur: HTMLElement | null = el;
   while (cur && cur !== boundary) {

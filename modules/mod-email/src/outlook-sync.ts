@@ -1,6 +1,6 @@
 /** Mails from the inbox of Outlook: those that came in since the last time, and those further down. */
 import { PageTrail } from '@goodvibes/contracts';
-import { readBoundedJsonStrict } from '@goodvibes/sandbox';
+import { readFittingJson } from '@goodvibes/sandbox';
 import {
   mailApi,
   OUTLOOK_MAILBOX,
@@ -13,7 +13,7 @@ import {
 import { addressHeader, replyAddresses } from './headers-and-attachments.ts';
 import type { WrittenText } from './mail-content.ts';
 import { notGiven } from './mail-handover.ts';
-import { cutText, KEEP_AFTER_MS, MailTextError, MAX_LIST_BYTES, MAX_TEXT_BYTES, readLongTextJson, type MissingText } from './mail-text.ts';
+import { cutText, KEEP_AFTER_MS, MailTextError, MAX_TEXT_BYTES, readLongTextJson, type MissingText } from './mail-text.ts';
 import { fetchInTurn, STEP_MAILS, type FetchedMail, type WalkStep, type WalkWish } from './mail-walks.ts';
 import type { FoundMail } from './old-mails.ts';
 import { buildContainedUrl, isSafeRemotePathSegment } from './pinned-transport.ts';
@@ -72,7 +72,7 @@ async function listInbox(
 ): Promise<{ readonly mails: readonly OutlookMail[]; readonly nextLink?: string | undefined }> {
   const resp = await request(url, signal);
   if (!resp.ok) throw await notGiven('Outlook', 'the list of mails', resp);
-  const page = (await readBoundedJsonStrict(resp, MAX_LIST_BYTES, 'Outlook')) as {
+  const page = (await readFittingJson(resp, 'Outlook')) as {
     readonly value?: readonly OutlookMail[];
     readonly '@odata.nextLink'?: unknown;
   };

@@ -151,6 +151,57 @@ const smallFile = (path: string): string | null => {
 export const hasSeparateSettings = (project: string): boolean =>
   /^\s*(?:\[[^\]\n]*\]\s*)?worktreeconfig\b(?!\s*=\s*(?:false|no|off|0)\b)/im.test(readFileSync(join(project, 'config'), 'utf8'));
 
+const endOfLine = (text: string, from: number): number => {
+  const end = text.indexOf('\n', from);
+  return end === -1 ? text.length : end;
+};
+
+const ESCAPED: Readonly<Record<string, string>> = { n: '\n', t: '\t', b: '\b' };
+
+/** What Git takes for the value of a setting: without quotation marks, a comment, or the spaces around it. `from` is behind the `=`. */
+function valueAt(text: string, from: number): { readonly value: string; readonly end: number } {
+  let [value, kept, isQuoted, at] = ['', 0, false, from];
+  for (; at < text.length && text[at] !== '\n'; at += 1) {
+    const char = text[at] ?? '';
+    if (!isQuoted && (char === '#' || char === ';')) return { value: value.slice(0, kept), end: endOfLine(text, at) };
+    if (!isQuoted && /\s/.test(char)) {
+      if (value !== '') value += char;
+      continue;
+    }
+    if (char === '"') isQuoted = !isQuoted;
+    else if (char === '\\') {
+      at += 1;
+      const next = text[at] ?? '';
+      // At the end of a line it goes on in the next one.
+      if (next === '\n') continue;
+      value += ESCAPED[next] ?? next;
+    } else value += char;
+    kept = value.length;
+  }
+  return { value: value.slice(0, kept), end: at };
+}
+
+/** The last value of a setting of the section `core` in the text of a settings file. */
+function lastInCore(text: string, name: string): string | undefined {
+  let last: string | undefined;
+  for (const { 0: section, index } of text.matchAll(/^\ufeff?[ \t]*\[core\]/gim)) {
+    // A setting can stand on the line of its section as well.
+    for (let at = index + section.length; at < text.length && text[at] !== '[';) {
+      if (/\s/.test(text[at] ?? '')) {
+        at += 1;
+        continue;
+      }
+      const line = text.slice(at, endOfLine(text, at));
+      const [before = '', key = ''] = /^([\w-]*)[ \t]*/.exec(line) ?? [];
+      const isSet = line[before.length] === '=';
+      const { value, end } = isSet ? valueAt(text, at + before.length + 1) : { value: 'true', end: at + line.length };
+      if (key.toLowerCase() === name) last = value;
+      at = end;
+    }
+  }
+  return last;
+}
+
 /**
  * A setting of the section `core` of a Git folder. Git moves the first two to `config.worktree` when it starts to use that file.
  * `worktree` is the folder in there of a linked worktree that it is about.
@@ -158,10 +209,8 @@ export const hasSeparateSettings = (project: string): boolean =>
 export function coreSetting(own: string, name: 'worktree' | 'bare' | 'hookspath', worktree = own): string | null {
   const separate = join(worktree, 'config.worktree');
   for (const file of [...(hasSeparateSettings(own) && existsSync(separate) ? [separate] : []), join(own, 'config')]) {
-    const sections = readFileSync(file, 'utf8').matchAll(/^[ \t]*\[core\][^\n]*\n((?:(?!\s*\[)[^\n]*(?:\n|$))*)/gim);
-    // The last one counts.
-    const value = [...sections].flatMap(([, core = '']) => [...core.matchAll(new RegExp(`^\\s*${name}\\s*=\\s*(.*?)\\s*$`, 'gim'))]).at(-1)?.[1];
-    if (value) return value.replace(/^"(.*)"$/, '$1').replace(/\\(["\\])/g, '$1');
+    const value = lastInCore(readFileSync(file, 'utf8').replaceAll('\r\n', '\n'), name);
+    if (value) return value;
   }
   return null;
 }
@@ -506,13 +555,81 @@ export function gitFoldersToShow(
   return { folders: [...new Set([commonDir, gitDir])], fixed: fixedParts(commonDir, gitDir) ?? [] };
 }
 
-/** Whether Git keeps one of these files. If it can't say, it counts as yes. */
-function keepsAny(top: string, paths: readonly string[]): boolean {
-  const res = runBackendSyncProbe(
-    ['env', '-i', `PATH=${process.env['PATH'] ?? '/usr/bin:/bin'}`, 'HOME=/', 'git', '-C', top, '--literal-pathspecs', '-c', 'core.fsmonitor=false', 'ls-files', '-z', '--', ...paths],
+/** Whether Git keeps any of some files. It counts as long as the index has this stamp, and only for a moment when a change might not tell. */
+interface KeptAnswer {
+  readonly stamp: string;
+  readonly isSettled: boolean;
+  readonly answeredAt: number;
+  readonly isAny: boolean;
+}
+
+const keptAnswers = new Map<string, KeptAnswer>();
+
+/** Thrown where a command is prepared for somebody who can wait (`withAnswers`): Git has to be asked first whether it keeps one of these files. */
+export class QuestionToGit extends Error {
+  readonly args: readonly string[];
+
+  constructor(
+    top: string,
+    paths: readonly string[],
+    /** The same for the same question. */
+    readonly about: string,
+    private readonly stamp: string | undefined,
+    private readonly isSettled: boolean,
+  ) {
+    super(`Git has not said yet which files it keeps in ${top}.`);
+    this.args = ['-C', top, '--literal-pathspecs', '-c', 'core.fsmonitor=false', 'ls-files', '-z', '--', ...paths];
+  }
+
+  /** If Git can't say, it counts as yes, and it is asked again the next time. */
+  answered(exitCode: number, hasNamedAny: boolean): boolean {
+    if (exitCode !== 0) return true;
+    if (this.stamp !== undefined) keptAnswers.set(this.about, { stamp: this.stamp, isSettled: this.isSettled, answeredAt: performance.now(), isAny: hasNamedAny });
+    return hasNamedAny;
+  }
+}
+
+/** By `about`. While something is prepared for somebody who can wait. */
+let answersSoFar: ReadonlyMap<string, boolean> | undefined;
+
+/** Runs `prepare`, which throws a `QuestionToGit` instead of holding up everything else until Git has answered. */
+export function withAnswers<T>(answers: ReadonlyMap<string, boolean>, prepare: () => T): T {
+  const before = answersSoFar;
+  answersSoFar = answers;
+  try {
+    return prepare();
+  } finally {
+    answersSoFar = before;
+  }
+}
+
+/** The index of a worktree. Null when there is none, and undefined when it can't be looked at. */
+function indexIn(own: string): BigIntStats | null | undefined {
+  try {
+    return statSync(join(own, 'index'), { bigint: true, throwIfNoEntry: false }) ?? null;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether Git keeps one of these files of the worktree at `top`, whose own Git folder is `own`. */
+function keepsAny(own: string, top: string, paths: readonly string[]): boolean {
+  const about = [own, ...paths].join('\0');
+  const answer = answersSoFar?.get(about);
+  if (answer !== undefined) return answer;
+  const index = indexIn(own);
+  // Nothing was ever added.
+  if (index === null) return false;
+  const stamp = index && stampOf(index);
+  const known = keptAnswers.get(about);
+  if (known && known.stamp === stamp && (known.isSettled || performance.now() - known.answeredAt < TIMES_APART_MS)) return known.isAny;
+  const question = new QuestionToGit(top, paths, about, stamp, index !== undefined && isSettled(index));
+  if (answersSoFar) throw question;
+  const { exitCode, stdout } = runBackendSyncProbe(
+    ['env', '-i', `PATH=${process.env['PATH'] ?? '/usr/bin:/bin'}`, 'HOME=/', 'git', ...question.args],
     { stdout: 'pipe', stderr: 'ignore' },
   );
-  return res.exitCode !== 0 || res.stdout.length > 0;
+  return question.answered(exitCode, stdout.length > 0);
 }
 
 /** What Git needs besides the folders a command is shown, so that it works in each of them. */
@@ -552,7 +669,7 @@ export function gitAccessFor(options: {
     if (!isShown(top) && !around.has(top)) {
       // A repository that keeps something covered would give it away from its history, and take it for deleted.
       const covered = options.hidden.filter((path) => isPathStrictlyInside(path, top) && existsSync(path));
-      if (covered.length > 0 && keepsAny(top, covered)) continue;
+      if (covered.length > 0 && keepsAny(git.own, top, covered)) continue;
       around.add(top);
     }
     if (isShown(git.project) || folders.get(git.project)?.writable) continue;

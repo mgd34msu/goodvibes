@@ -1,9 +1,8 @@
 /** Finds mails in Gmail and Outlook, what they have attached, and the files themselves. */
-import { readBoundedJsonStrict } from '@goodvibes/sandbox';
+import { readFittingJson } from '@goodvibes/sandbox';
 import type { GmailMessagePart } from './gmail.ts';
 import { readFile, readFileInJson } from './large-answers.ts';
 import { readMailContent, type MailPart, type WrittenText } from './mail-content.ts';
-import { MAX_LIST_BYTES } from './mail-text.ts';
 import { buildContainedUrl } from './pinned-transport.ts';
 import { placedAttachments, receivedAttachment, type AttachmentPlace, type ReceivedAttachment } from './received-attachments.ts';
 
@@ -31,7 +30,7 @@ export function mailApi(service: 'Gmail' | 'Outlook', request: AccountRequest, s
   return {
     json: async (url) => {
       const resp = await ask(url);
-      return resp && readBoundedJsonStrict(resp, MAX_LIST_BYTES, service);
+      return resp && readFittingJson(resp, service);
     },
     file: async (url, standsIn) => {
       const resp = await ask(url);

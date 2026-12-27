@@ -1,5 +1,5 @@
 import { closeSync, constants, fchmodSync, fstatSync, readFileSync } from 'node:fs';
-import { carryOver, openFolder, TO_READ, unfinishedName, type EntryName, type HeldFolder } from '@goodvibes/sandbox';
+import { carryOver, carryWhole, openFolder, TO_READ, unfinishedName, type EntryName, type HeldFolder } from '@goodvibes/sandbox';
 import { entryName, folderOf, placeOf } from './file-names.ts';
 
 const lastPart = (name: string): EntryName => entryName(name.slice(name.lastIndexOf('/') + 1));
@@ -44,12 +44,19 @@ function makeNew(folder: HeldFolder): number {
   }
 }
 
-/** Copies a file or a link that lies on another disk, under a name that is free. */
+/** Copies a file or a link that lies on another disk, under a name that is free, with all that belongs to it. */
 async function copyFrom(made: HeldFolder, entry: EntryName, folder: HeldFolder, to: string): Promise<void> {
   const fd = openFile(made, entry);
   if (fd === undefined) return folder.makeLink(to, made.target(entry));
   try {
+    const st = fstatSync(fd, { bigint: true });
     await folder.copyIn(byNumber(fd), to);
+    const copy = folder.open(to, TO_READ);
+    try {
+      carryWhole(fd, copy, st);
+    } finally {
+      closeSync(copy);
+    }
   } finally {
     closeSync(fd);
   }

@@ -659,6 +659,7 @@ function makeMockClient(
     getActiveRoute: () => ({ url: routeUrl, httpBaseUrl: 'https://phone.tailnet.ts.net' }),
     onEvent: () => noop,
     subscribe: () => noop,
+    subscribeState: () => noop,
     getState: () => EMPTY_STATE,
     openDrivers: async () => {},
   } as unknown as GoodVibesClient;
@@ -731,7 +732,7 @@ describe('H2 & L11: Plugin providers without displayName & ModelPicker search fi
         fireInputChange(searchInput, 'zzzzz-no-match');
         await flushMicrotasks();
       });
-      expect(doc.body.textContent).toContain('No preset models listed');
+      expect(doc.body.textContent).toContain('No provider and no model has "zzzzz-no-match" in its name.');
       expect(doc.body.textContent).not.toContain('anthropic/claude-sonnet-4');
       expect(doc.body.textContent).not.toContain('groq/llama-3.3-70b-versatile');
     } finally {

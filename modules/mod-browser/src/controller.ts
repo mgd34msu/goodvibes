@@ -887,8 +887,16 @@ export class BrowserController {
       throw new Error('Refused checkout submit: the frame with the button shows another page by now than the one that was looked at. Nothing was pressed. Look at the page again with browser_snapshot.');
     }
     const press: OrderPress = { frame: frame && { url: frame.url, mark }, mayBePressed: false };
-    const control = this.controlSnapshots.get(pageId)?.controls.find((each) => each.ref === ref);
+    const controls = this.controlSnapshots.get(pageId)?.controls ?? [];
+    const control = controls.find((each) => each.ref === ref);
     const kind = control && buttonKind(control);
+    // A shop can keep a hidden button for each way to pay, or a second one for phones. The order goes out with the one that shows.
+    if (!frame && control?.place === 'hidden') {
+      const seen = controls.filter((each) => each.place !== 'hidden' && each.frame === undefined && buttonKind(each) === 'order');
+      if (seen.length > 0) {
+        throw new Error(`Refused checkout submit: ${ref} can't be seen on the page, so it was not pressed. The page shows ${seen.map((each) => `${each.ref} "${each.name}"`).join(', ')} for the order. Name that one.`);
+      }
+    }
     try {
       return { ...await this.actRefInternal(pageId, { ref, action: 'click', confirmed: true }, paymentActionToken, pinnedOrigin, press), ...(kind ? { kind } : {}) };
     } catch (err) {

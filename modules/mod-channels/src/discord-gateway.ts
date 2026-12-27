@@ -9,7 +9,7 @@ import {
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
 import { discordSaid, type Said } from './arrived-files.ts';
-import { asSentence, errorText, listenRefused, LISTEN_SENTENCES, movedText, notOpenedText, refusalOf } from './refusals.ts';
+import { asSentence, errorText, listenRefused, LISTEN_SENTENCES, movedText, notOpenedText, refusalOf, TokenRefusedError } from './refusals.ts';
 import { socketAddress } from './socket-address.ts';
 
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -34,7 +34,7 @@ const DISCORD_RECONNECT_MAX_MS = 60_000;
 const DISCORD_HEARTBEAT_MIN_MS = 5_000;
 const DISCORD_HEARTBEAT_MAX_MS = 120_000;
 
-class DiscordFatalAuthError extends Error {
+class DiscordFatalAuthError extends TokenRefusedError {
   readonly status: number;
   constructor(status: number, message: string) {
     super(message);

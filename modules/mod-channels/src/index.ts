@@ -33,7 +33,7 @@ import {
 import { hasArrivedInDiscord, hasArrivedInSlack, hasArrivedOnNtfy, SLACK_MESSAGE, type Asked } from './arrived.ts';
 import { channelInWords, channelNamed, type NamedChannel } from './named-channel.ts';
 import { AGAIN_AFTER_MS, deliver, pause, type Delivery, type DeliveryOptions, type Route, type Sent } from './outgoing.ts';
-import { asSentence, errorText, LISTEN_SENTENCES, lookedUp, mayPass, movedText, noAnswerOf, noneSaved, refusalOf, refusalSaid, serviceName } from './refusals.ts';
+import { asSentence, errorText, LISTEN_SENTENCES, lookedUp, mayPass, movedText, noAnswerOf, noneSaved, refusalOf, refusalSaid, serviceName, TokenRefusedError } from './refusals.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { sizeInSlack, SlackNames, toSlack } from './slack-text.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
@@ -1661,6 +1661,7 @@ export class ChannelManager implements MessageTaker {
         // The user is starting it, and it is not known yet whether that works.
         if (isListening || !this.connectionOf(id)) return isListening;
       } catch (err) {
+        if (err instanceof TokenRefusedError) return false;
         if (this.isListenerWanted(id) && !this.isListenerActive(id)) this.noteTrouble(id, err instanceof Error ? err.message : String(err), true);
       }
       if (this.isListenerWanted(id)) this.retryLater(id, attempt);
@@ -2834,9 +2835,10 @@ export class ChannelManager implements MessageTaker {
         this.setListenerEnabledFlag(id, true);
         this.retryLater(id);
       }
-      const isTriedAgain = this.beginning.has(id) || this.retries.has(id);
+      const isRefused = err instanceof TokenRefusedError;
+      const isTriedAgain = !isRefused && (this.beginning.has(id) || this.retries.has(id));
       this.noteTrouble(id, why, isTriedAgain);
-      throw new Error(troubleText(why, isTriedAgain));
+      throw new (isRefused ? TokenRefusedError : Error)(troubleText(why, isTriedAgain));
     } finally {
       this.connecting.delete(connection);
     }

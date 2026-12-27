@@ -371,13 +371,41 @@ describe('mod-occasions', () => {
     }
   });
 
-  test('only the RPCs that change something ask for the passkey, OccasionStore & RPCs refuse isNonOwnerSession, and ticker option cleans up on dispose', async () => {
+  test('a reminder is brought up each morning until the user was told of it, and stays due until it is acknowledged', () => {
+    const db = new Database(':memory:');
+    const store = new OccasionStore(db, { getTimeZone: () => 'America/New_York' });
+    try {
+      const { id } = store.save({ title: 'Birthday of Ann', kind: 'birthday', month: 5, day: 20 });
+      const lookAt = (iso: string): string[] => {
+        const stages: string[] = [];
+        store.look((due) => stages.push(...due.map((d) => d.cadenceStage)), Date.parse(iso));
+        return stages;
+      };
+      expect(lookAt('2027-05-06T04:00:00Z')).toEqual([]);
+      expect(lookAt('2027-05-06T12:00:00Z')).toEqual(['plan_gift']);
+      expect(lookAt('2027-05-06T12:01:00Z')).toEqual([]);
+      // Nobody was told that day, and the computer was asleep at eight
+      expect(lookAt('2027-05-07T18:20:00Z')).toEqual(['plan_gift']);
+      store.noteGiven([{ occasionId: id, year: 2027, stage: 'plan_gift' }]);
+      expect(lookAt('2027-05-08T12:00:00Z')).toEqual([]);
+
+      const dueAt = (iso: string): string[] => store.sweepDue(14, new Date(iso)).map((d) => d.cadenceStage);
+      expect(dueAt('2027-05-08T12:00:00Z')).toEqual(['plan_gift']);
+      store.acknowledgeReminder({ occasionId: id, year: 2027, stage: 'plan_gift' });
+      expect(dueAt('2027-05-08T12:00:00Z')).toEqual([]);
+      expect(dueAt('2027-05-13T12:00:00Z')).toEqual(['order_gift']);
+    } finally {
+      store.dispose();
+      db.close();
+    }
+  });
+
+  test('only the RPCs that change something ask for the passkey, and OccasionStore & RPCs refuse isNonOwnerSession', async () => {
     const db = new Database(':memory:');
     const rpcRisks = new Map<string, string>();
     const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
     const mod = createOccasionsModule(db, {
       isNonOwnerSession: (sid) => sid === 'sess-peer-r33',
-      tickerIntervalMs: 60_000,
       onDue: () => {},
     });
     try {
@@ -390,8 +418,9 @@ describe('mod-occasions', () => {
         publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
       });
 
-      // Whatever isn't 'read' asks for the passkey, so that one change asks once and not again for the lists after it
-      const changing = [...rpcRisks].filter(([, risk]) => risk !== 'read').map(([method]) => method);
+      // Whatever isn't 'read' asks for the passkey, so that one change asks once and not again for the lists after it.
+      // Only that a reminder is shown never asks.
+      const changing = [...rpcRisks].filter(([method, risk]) => risk !== 'read' && method !== 'occasions.shown').map(([method]) => method);
       expect(changing.sort()).toEqual([
         'occasions.ack', 'occasions.classify', 'occasions.delete', 'occasions.edit', 'occasions.gifts.add',
         'occasions.plans.delete', 'occasions.plans.save', 'occasions.save',

@@ -14,6 +14,11 @@ export type NoticeAbout =
   | 'memories'
   | 'decisions';
 
+function partsOf(about: string): { readonly kind: string; readonly id: string } {
+  const at = about.indexOf(':');
+  return { kind: at === -1 ? about : about.slice(0, at), id: about.slice(at + 1) };
+}
+
 const UNDELIVERED = 'push.notify';
 
 const UndeliveredSchema = z.object({
@@ -28,24 +33,26 @@ const UndeliveredSchema = z.object({
 export class DeviceNotices implements NoticeHooks {
   constructor(
     private readonly sink: EventSink,
-    private readonly live: Pick<DaemonLiveServices, 'remoteAccessService' | 'ciWatchService'>,
+    private readonly live: Pick<DaemonLiveServices, 'remoteAccessService' | 'ciWatchService' | 'dateReminders'>,
     private readonly requests: Pick<PhoneCommandStore, 'get'>,
     private readonly now: () => number,
   ) {}
 
   readonly isStillSo = ({ about, createdAt }: { readonly about: string; readonly createdAt: number }): boolean => {
-    const at = about.indexOf(':');
-    const kind = at === -1 ? about : about.slice(0, at);
-    const id = about.slice(at + 1);
+    const { kind, id } = partsOf(about);
     switch (kind) {
       case 'approval': return this.sink.getApproval(id)?.status === 'pending';
       case 'chat': return this.isLastWord(id, createdAt);
       case 'ci': return this.live.ciWatchService?.get(id)?.lastStatus === 'failing';
       case 'request': return this.requests.get(id, this.now())?.status === 'pending';
-      // They are counted in days.
-      case 'dates': return new Date(createdAt).toDateString() === new Date(this.now()).toDateString();
+      case 'dates': return this.live.dateReminders?.areStillSo(id, createdAt) === true;
       default: return true;
     }
+  };
+
+  readonly onArrived = ({ about }: { readonly about: string }): void => {
+    const { kind, id } = partsOf(about);
+    if (kind === 'dates') this.live.dateReminders?.given(id);
   };
 
   readonly onUndelivered = ({ reason, attempts, ...notice }: UndeliveredNotice): void => {

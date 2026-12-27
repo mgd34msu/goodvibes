@@ -88,6 +88,7 @@ import {
   type ScreenFrame,
 } from './compositor.ts';
 import type { ContextUse } from './context-use.ts';
+import { DateReminders } from './date-reminders.ts';
 import { EnteredLines, type EnteredLine } from './entered-lines.ts';
 import type { FileSearch } from './file-search.ts';
 import { failedReplyRows } from './failure-card.ts';
@@ -859,6 +860,7 @@ export interface TuiSessionState extends KeptChats {
   sayingItself: number;
   /** The usage history as the machines last gave it, also while its screen is closed. */
   readonly usage: UsageHistories;
+  readonly dateReminders: DateReminders;
   /** What sessions used since they began, in a few words, and the one this was asked for after its last reply. */
   readonly conversationTotals: { askedFor: string | undefined; readonly known: Map<string, string> };
 }
@@ -1178,6 +1180,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     retriedReply: undefined,
     sayingItself: 0,
     usage: new UsageHistories(),
+    dateReminders: new DateReminders(),
     conversationTotals: { askedFor: undefined, known: new Map() },
   };
 

@@ -36,6 +36,7 @@ import type { HookChainEngine } from '@goodvibes/mod-hooks';
 import type { KnowledgeGraphStore, TurnInjectionHistory } from '@goodvibes/mod-knowledge';
 import type { MemoryModuleHandle } from '@goodvibes/mod-memory';
 import type { ObserveService } from '@goodvibes/mod-observe';
+import type { OutsideReminders } from '@goodvibes/mod-occasions';
 import type { OwnerProfileStore } from '@goodvibes/mod-owner-profile';
 import type { CardMaterialRedactor } from '@goodvibes/redaction';
 import type { PaymentsRuntimeHandle } from '@goodvibes/mod-payments';
@@ -448,6 +449,8 @@ export interface DaemonLiveServices {
   voice: VoiceService | null;
   /** Which files of mails are open on which device, while the email module is on. */
   mailFiles: FileOpenings | null;
+  /** What devices are told of the dates to remember; null when that module has not been on yet. */
+  dateReminders: OutsideReminders | null;
   /** On registered SSH hosts. */
   areSshCommandsRunning: boolean;
   readonly optInRuntimes: DaemonOptInRuntimes;

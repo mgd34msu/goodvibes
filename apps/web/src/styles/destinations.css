@@ -119,6 +119,10 @@
   line-height: 1.45;
 }
 
+.gv-reminders { flex: none; max-height: 30dvh; overflow-y: auto; margin: 8px 12px 0; padding: 8px 8px 8px 14px; gap: 6px; font-size: var(--text-sm); }
+.gv-reminders .gv-btn { flex: none; }
+.gv-reminders span { min-width: 0; overflow-wrap: anywhere; }
+
 /* Calendar grid */
 .gv-cal-grid {
   display: grid;

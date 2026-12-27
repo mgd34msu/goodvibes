@@ -39,6 +39,8 @@ export interface UndeliveredNotice extends Notice {
 export interface NoticeHooks {
   /** Whether what it tells about is still so. */
   readonly isStillSo?: ((notice: { readonly about: string; readonly createdAt: number }) => boolean) | undefined;
+  /** Hears of one that a device got, once for each place it is told at. */
+  readonly onArrived?: ((notice: { readonly about: string }) => void) | undefined;
   /** Hears of one that did not arrive and is not tried again. */
   readonly onUndelivered?: ((notice: UndeliveredNotice) => void) | undefined;
 }
@@ -284,6 +286,7 @@ export class PushNotifier {
       if (outcome === 'arrived') {
         this.db.query('UPDATE mod_waiting_pushes SET is_told = 1 WHERE id = ? AND device_id = ?').run(id, deviceId);
         this.goOnAt(placeId);
+        this.deps.onArrived?.({ about: row.about });
       } else if (outcome === 'gone' && this.placesOf(deviceId).length === 0) {
         this.giveUp(row, NO_MORE_THERE, row.attempts + 1);
       }

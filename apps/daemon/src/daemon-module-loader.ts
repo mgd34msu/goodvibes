@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
+import { reminderText } from '@goodvibes/client-runtime';
 import {
   defineModule,
   notAllowed,
@@ -1082,22 +1083,17 @@ export function populateOptInCatalog(deps: {
       return () => live.secretListeners.delete(listener);
     },
     messageSharing,
-    onOccasionDue: (due) => {
-      if (live.daemonStopped || sink.isClosed() || due.length === 0) return;
-      const lines = due.map(({ title, month, day, daysUntil, cadenceStage }) => {
-        const date = new Intl.DateTimeFormat('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' }).format(Date.UTC(2024, month - 1, day));
-        const when = daysUntil === 0 ? 'today' : daysUntil === 1 ? 'tomorrow' : `in ${daysUntil} days, on ${date}`;
-        const gift = cadenceStage === 'plan_gift' ? ' Time to think of a gift.' : cadenceStage === 'order_gift' ? ' Time to get the gift.' : '';
-        return `${title} is ${when}.${gift}`;
-      });
+    onOccasionDue: (due, reminders) => {
+      if (live.daemonStopped || sink.isClosed()) return;
       channelBridge.dispatchScopedPush({
         title: due.length === 1 ? 'A date is coming up' : `${due.length} dates are coming up`,
-        body: lines.join(' '),
+        body: due.map(reminderText).join(' '),
         data: { kind: 'occasion-due' },
-        about: `dates:${due.map(({ id }) => id).join(',')}`,
+        about: `dates:${reminders}`,
         requiredAnyScopes: ['admin'],
       });
     },
+    onDateReminders: (reminders) => { live.dateReminders = reminders; },
     resolveEntryTransport: () => {
       const currentTransport = requestTransportStorage.getStore();
       if (currentTransport) {

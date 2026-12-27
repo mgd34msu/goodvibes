@@ -90,7 +90,7 @@
     top: calc(var(--header-h-phone) + env(safe-area-inset-top, 0px));
     bottom: 0;
     height: auto;
-    width: min(94vw, 420px);
+    width: min(94vw, var(--inspector-width));
     z-index: 890;
     padding-bottom: env(safe-area-inset-bottom, 0px);
     box-shadow: var(--shadow);

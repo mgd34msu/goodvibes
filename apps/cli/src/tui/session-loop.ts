@@ -77,6 +77,7 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
+import { Closing } from '../closing.ts';
 import { withMentionedFiles } from '../mentioned-files.ts';
 import { promptsToPick, TypedHistory } from '../prompt-history.ts';
 import { SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
@@ -157,8 +158,7 @@ import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts'
 import { openProviderForm } from './provider-form.ts';
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
-import { JUST_SHOWN_MS } from './one-press.ts';
-import { copyEnded, copyToClipboard, formatCopyReceipt, stopCopying } from './selection-clipboard.ts';
+import { copyEnded, copyToClipboard, followCopy, formatCopyReceipt } from './selection-clipboard.ts';
 import { isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
@@ -3087,14 +3087,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     copying?.abort();
     const own = new AbortController();
     copying = own;
-    void (async () => {
+    followCopy(own, (async () => {
       const text = await tui.selection.getSelectedText(frame.historyLines, own.signal);
       const outcome = text ? await copyToClipboard(text, { writeTerminal: tui.writeStdout, cwd: tui.cwd }) : undefined;
       if (own.signal.aborted) return;
       copying = undefined;
       if (outcome) setTransientStatus(formatCopyReceipt(outcome, text.length));
       else if (saysSo) setTransientStatus('There is no text in what you selected');
-    })().catch((err: unknown) => setTransientStatus(whyNotDone('Could not copy', err)));
+    })().catch((err: unknown) => setTransientStatus(whyNotDone('Could not copy', err))));
   };
 
   /** Said once the chat is there, also when it was asked for once more meanwhile. */
@@ -3596,7 +3596,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.onePress.stopWaiting();
     frameScheduler.dispose();
     clearTimeout(againTimer);
-    copying?.abort();
     cancelActiveOAuthIfAny();
     tui.paletteProbeListener = null;
     if (tui.escapeFlushTimer) { clearTimeout(tui.escapeFlushTimer); tui.escapeFlushTimer = null; }
@@ -3625,17 +3624,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       process.stdin.pause();
     }
     process.stdout.off('resize', onResize);
-    const closingSince = Date.now();
-    /** Ctrl+C is often pressed twice, and a shell passes on that its window was closed: neither cuts off what is still to be written. */
-    const endNow = (): void => {
-      if (Date.now() - closingSince < JUST_SHOWN_MS) return;
-      stopCopying();
-      process.exit(130);
-    };
-    const isClosingAlready = (): void => {};
-    process.on('SIGINT', endNow);
-    process.on('SIGTERM', endNow);
-    process.on('SIGHUP', isClosingAlready);
+    const closing = deps.closing ?? new Closing((text) => { process.stderr.write(text); });
+    closing.begin();
     process.off('SIGINT', onSigint);
     process.off('SIGTERM', onSigterm);
     process.off('SIGHUP', onSighup);
@@ -3647,15 +3637,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     typedHistory.finish();
     tui.lines.close();
     for (const { stop } of tui.typedCommands.values()) stop();
-    await tui.lines.settled();
+    await closing.waitFor(tui.lines.settled());
     // What still waits for a connection is in the input again the next time
     await stopSending(tui.client);
-    await answerSoon(tui.client, Promise.all(tui.notesOnTheWay));
-    // Without the app the program for the clipboard would only get a part of the text
-    await copyEnded(() => { process.stderr.write('What you copied is still being put on the clipboard. Ctrl+C stops that.\n'); });
+    await closing.waitFor(answerSoon(tui.client, Promise.all(tui.notesOnTheWay)));
+    await closing.waitFor(copyEnded());
     keepAllUnsent(tui, kept);
-    process.off('SIGINT', endNow);
-    process.off('SIGTERM', endNow);
-    process.off('SIGHUP', isClosingAlready);
+    if (!deps.closing) closing.end();
   });
 }

@@ -1,5 +1,4 @@
 export type ShortcutScope = 'global' | 'chat' | 'modal' | 'approval';
-export type ShortcutCategory = 'Navigation' | 'Conversation' | 'Windows and panels' | 'Approvals';
 
 export interface ShortcutChord {
   readonly key: string;
@@ -14,7 +13,6 @@ export interface ShortcutSpec {
   readonly chords: readonly ShortcutChord[];
   readonly displayKeys: string;
   readonly description: string;
-  readonly category: ShortcutCategory;
   readonly allowInEditable: boolean;
   readonly allowInTerminal: boolean;
 }
@@ -37,6 +35,13 @@ export interface ShortcutCollision {
 
 export const TERMINAL_SURFACE_SELECTOR = '.gv-xterm-host, [data-terminal-surface="true"]';
 
+/** Also an iPhone or iPad: their browsers name the Mac too, and their keyboards have the same keys. */
+const isMac = typeof navigator !== 'undefined' && /Mac/.test(navigator.userAgent);
+/** What the key of `mod` is called on this device. In a terminal it is Ctrl everywhere. */
+export const MOD_KEY = isMac ? 'Cmd' : 'Ctrl';
+/** What the key of `alt` is called on this device. */
+export const ALT_KEY = isMac ? 'Option' : 'Alt';
+
 /**
  * Single declarative source of truth for every keyboard shortcut across the WebUI.
  * Both runtime dispatch (`keyboard-shortcut-guards.ts`) and `ShortcutsModal` read from this table.
@@ -49,9 +54,8 @@ export const SHORTCUT_REGISTRY: readonly ShortcutSpec[] = [
       { key: 'k', mod: true },
       { key: 'p', mod: true },
     ],
-    displayKeys: 'Ctrl/Cmd + K / P',
+    displayKeys: `${MOD_KEY} + K / P`,
     description: 'Find an action, or search all chats',
-    category: 'Navigation',
     allowInEditable: true,
     allowInTerminal: false,
   },
@@ -59,9 +63,8 @@ export const SHORTCUT_REGISTRY: readonly ShortcutSpec[] = [
     id: 'inspector',
     scope: 'global',
     chords: [{ key: 'j', mod: true }],
-    displayKeys: 'Ctrl/Cmd + J',
+    displayKeys: `${MOD_KEY} + J`,
     description: 'Show or hide the side panel (fleet, changes, terminal, preview)',
-    category: 'Windows and panels',
     allowInEditable: true,
     allowInTerminal: false,
   },
@@ -69,9 +72,8 @@ export const SHORTCUT_REGISTRY: readonly ShortcutSpec[] = [
     id: 'new_chat',
     scope: 'global',
     chords: [{ key: 'n', alt: true }],
-    displayKeys: 'Alt + N',
+    displayKeys: `${ALT_KEY} + N`,
     description: 'New chat',
-    category: 'Conversation',
     allowInEditable: true,
     allowInTerminal: false,
   },
@@ -79,9 +81,8 @@ export const SHORTCUT_REGISTRY: readonly ShortcutSpec[] = [
     id: 'artifacts',
     scope: 'global',
     chords: [{ key: 'a', mod: true, shift: true }],
-    displayKeys: 'Ctrl/Cmd + Shift + A',
+    displayKeys: `${MOD_KEY} + Shift + A`,
     description: 'Files of this chat',
-    category: 'Windows and panels',
     allowInEditable: true,
     allowInTerminal: false,
   },
@@ -89,9 +90,8 @@ export const SHORTCUT_REGISTRY: readonly ShortcutSpec[] = [
     id: 'chat_search',
     scope: 'chat',
     chords: [{ key: 'f', mod: true }],
-    displayKeys: 'Ctrl/Cmd + F',
+    displayKeys: `${MOD_KEY} + F`,
     description: 'Search in this chat',
-    category: 'Conversation',
     allowInEditable: true,
     allowInTerminal: false,
   },
@@ -99,9 +99,8 @@ export const SHORTCUT_REGISTRY: readonly ShortcutSpec[] = [
     id: 'sidebar',
     scope: 'global',
     chords: [{ key: 'b', mod: true }],
-    displayKeys: 'Ctrl/Cmd + B',
+    displayKeys: `${MOD_KEY} + B`,
     description: 'Show or hide the list of chats',
-    category: 'Navigation',
     allowInEditable: true,
     allowInTerminal: false,
   },
@@ -109,9 +108,8 @@ export const SHORTCUT_REGISTRY: readonly ShortcutSpec[] = [
     id: 'settings',
     scope: 'global',
     chords: [{ key: ',', mod: true }],
-    displayKeys: 'Ctrl/Cmd + ,',
+    displayKeys: `${MOD_KEY} + ,`,
     description: 'Settings',
-    category: 'Windows and panels',
     allowInEditable: true,
     allowInTerminal: false,
   },
@@ -119,9 +117,8 @@ export const SHORTCUT_REGISTRY: readonly ShortcutSpec[] = [
     id: 'steer_turn',
     scope: 'chat',
     chords: [{ key: 'enter', mod: true }],
-    displayKeys: 'Ctrl/Cmd + Enter',
+    displayKeys: `${MOD_KEY} + Enter`,
     description: 'Send into the running reply at once',
-    category: 'Conversation',
     allowInEditable: true,
     allowInTerminal: false,
   },
@@ -132,9 +129,8 @@ export const SHORTCUT_REGISTRY: readonly ShortcutSpec[] = [
       { key: 'arrowup', alt: true },
       { key: 'arrowdown', alt: true },
     ],
-    displayKeys: 'Alt + ↑ / ↓',
+    displayKeys: `${ALT_KEY} + ↑ / ↓`,
     description: 'More or less thinking, for an outside program',
-    category: 'Conversation',
     allowInEditable: true,
     allowInTerminal: false,
   },
@@ -149,7 +145,6 @@ export const SHORTCUT_REGISTRY: readonly ShortcutSpec[] = [
     ],
     displayKeys: 'y / a / w / n',
     description: 'Answer what the agent asks: once, in this chat, in this project, no',
-    category: 'Approvals',
     allowInEditable: false,
     allowInTerminal: false,
   },
@@ -162,7 +157,6 @@ export const SHORTCUT_REGISTRY: readonly ShortcutSpec[] = [
     ],
     displayKeys: 'Enter / Shift+Enter',
     description: 'Send, or put in the queue while a reply runs / new line (on a touch keyboard, Enter is a new line)',
-    category: 'Conversation',
     allowInEditable: true,
     allowInTerminal: false,
   },
@@ -172,7 +166,6 @@ export const SHORTCUT_REGISTRY: readonly ShortcutSpec[] = [
     chords: [{ key: 'escape' }],
     displayKeys: 'Esc',
     description: 'Close a window, or stop the reply',
-    category: 'Windows and panels',
     allowInEditable: false,
     allowInTerminal: false,
   },
@@ -182,7 +175,6 @@ export const SHORTCUT_REGISTRY: readonly ShortcutSpec[] = [
     chords: [{ key: '?' }],
     displayKeys: '?',
     description: 'This list',
-    category: 'Windows and panels',
     allowInEditable: false,
     allowInTerminal: false,
   },

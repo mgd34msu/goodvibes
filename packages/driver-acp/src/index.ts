@@ -83,7 +83,6 @@ import {
   acpUnfinishedReason,
   antigravityTakesPromptsWhileBusy,
   asRecord,
-  extractAcpPlainText,
   mapAcpKindToRiskClass,
   mapAcpUsage,
   messageChunkText,

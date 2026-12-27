@@ -3,22 +3,25 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
+import { domainToASCII } from 'node:url';
 import { z } from 'zod';
 import { chatsOf, defineModule, firstChars, type GoodVibesModule } from '@goodvibes/contracts';
-import type { SshHost, SshHostKey, SshRun, SshRunOutput } from '@goodvibes/contracts/ssh-runs';
+import { whyNoAnswer } from '@goodvibes/contracts/no-answer';
+import { ipAddressOf, sshAddressProblem, sshUserProblem } from '@goodvibes/contracts/ssh-names';
+import { sshSignInText, type SshHostInList, type SshHostKey, type SshRun, type SshRunOutput } from '@goodvibes/contracts/ssh-runs';
 import {
   assertNotGoodVibesProductHome,
   isCloudMetadataHost,
-  resolveSafeServiceDestination,
+  lookUpName,
   sessionFolder,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
-import { SshCommands, type SshRunner, type SshTarget } from './commands.ts';
+import { inOption, SshCommands, type SshRunner, type SshTarget } from './commands.ts';
 import { HostKeys, nameInSsh } from './host-keys.ts';
 
 export type { SshRunner } from './commands.ts';
 
-export interface SshHostProfile extends SshHost {
+export interface SshHostProfile extends SshHostInList {
   readonly createdAt: number;
 }
 
@@ -80,58 +83,58 @@ const stateOf = ({ state, ending = 'ended' }: SshRun): string => (state === 'end
 const keyNote = ({ hostKey }: SshRun): string =>
   hostKey ? '\nOnly the user can trust the key, in GoodVibes under SSH Hosts. Tell them. Then the command can be run again.' : '';
 
-const SAFE_HOST_RE = /^(?:[A-Za-z0-9][A-Za-z0-9._:-]{0,252}|:[A-Fa-f0-9:.]{1,44})$/;
-const SAFE_USER_RE = /^[A-Za-z_][A-Za-z0-9._-]{0,63}$/;
+const NOT_IN_LIST = 'This SSH host is not in the list any more.';
+const SWITCHED_OFF = 'SSH Hosts was switched off meanwhile, or GoodVibes stopped.';
 
-function validateSshHost(raw: string): string {
+/**
+ * The names by which a host is looked up. One with letters beyond a to z has another name on the internet, and its own in
+ * /etc/hosts and in the networks of many companies.
+ */
+function namesOf(host: string): readonly string[] {
+  const own = host.toLowerCase();
+  return [...new Set([domainToASCII(own) || own, own])];
+}
+
+const neverThere = (host: string): Error => new Error(`GoodVibes never connects to ${host}, because cloud providers hand out access keys at its address.`);
+
+function checkedHost(raw: string): string {
   const host = raw.trim();
-  if (!SAFE_HOST_RE.test(host) || host.startsWith('-')) {
-    throw new Error(`Invalid SSH hostname: "${host}"`);
-  }
-  const urlHostInput = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
-  let canonical: string;
-  try {
-    canonical = new URL(`http://${urlHostInput}/`).hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  } catch {
-    throw new Error(`Invalid SSH hostname: "${host}"`);
-  }
-  if (isCloudMetadataHost(canonical)) {
-    throw new Error(`Blocked cloud metadata SSH host: ${canonical}`);
-  }
+  const problem = sshAddressProblem(host);
+  if (problem !== undefined) throw new Error(problem);
+  const address = ipAddressOf(host);
+  if ((address === undefined ? namesOf(host) : [address]).some(isCloudMetadataHost)) throw neverThere(host);
   return host;
 }
 
-async function resolveSafeSshTarget(host: string, port: number, dnsLookupFn?: DnsLookupFn, signal?: AbortSignal): Promise<readonly string[]> {
-  const urlHostInput = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
-  const dest = await resolveSafeServiceDestination(`http://${urlHostInput}:${port}/`, 'SSH host', {
-    ...(dnsLookupFn ? { dnsLookupFn } : {}),
-    signal,
+/** The addresses at which a host is reached. */
+async function addressesOf(host: string, lookUp: DnsLookupFn = lookUpName, signal?: AbortSignal): Promise<readonly string[]> {
+  const address = ipAddressOf(host);
+  if (address !== undefined) return [address];
+  if (host.toLowerCase() === 'localhost') return ['127.0.0.1', '::1'];
+  const found = await Promise.any(namesOf(host).map(async (name) => {
+    const records = await lookUp(name, signal);
+    if (records.length === 0) throw Object.assign(new Error('There is no address for this name.'), { code: 'ENODATA' });
+    return records;
+  })).catch((err: unknown) => {
+    const why: unknown = err instanceof AggregateError ? err.errors[0] : err;
+    if (!(why instanceof Error && 'code' in why && typeof why.code === 'string')) throw why;
+    throw new Error(whyNoAnswer(why.code, { hostname: host, origin: host, protocol: 'ssh:' }, true), { cause: why });
   });
-  // Defense in depth: verify every resolved IP against cloud metadata blocks.
-  const uniqueAddrs: string[] = [];
-  const seen = new Set<string>();
-  for (const addr of dest.addresses) {
-    if (isCloudMetadataHost(addr)) {
-      throw new Error(`Blocked SSH host "${host}" resolving to cloud metadata IP ${addr}`);
-    }
-    const key = addr.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      uniqueAddrs.push(addr);
-    }
-  }
-  if (uniqueAddrs.length === 0) {
-    throw new Error(`Blocked SSH host "${host}": DNS resolution returned no addresses`);
-  }
-  return uniqueAddrs;
+  const addresses = [...new Set(found.map((record) => record.address))];
+  if (addresses.some(isCloudMetadataHost)) throw neverThere(host);
+  return addresses;
 }
 
-function validateSshUser(raw: string): string {
+function checkedUser(raw: string): string {
   const user = raw.trim();
-  if (!SAFE_USER_RE.test(user)) {
-    throw new Error(`Invalid SSH username: "${user}"`);
-  }
+  const problem = sshUserProblem(user);
+  if (problem !== undefined) throw new Error(problem);
   return user;
+}
+
+function checkedPort(port: number): number {
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('The port is a number from 1 to 65535.');
+  return port;
 }
 
 function escapesDir(rel: string): boolean {
@@ -140,16 +143,13 @@ function escapesDir(rel: string): boolean {
 
 function validateIdentityFile(raw: string, homeDir?: string): string {
   const path = raw.trim();
-  if (!path || path.startsWith('-') || /[\r\n\0]/.test(path)) {
-    throw new Error('Invalid SSH identityFile path');
+  if (/[\r\n\0]/.test(path) || (!path.startsWith('/') && !path.startsWith('~/')) || path.split(/[\\/]/).includes('..')) {
+    throw new Error('The key file needs its whole path, such as ~/.ssh/id_ed25519.');
   }
-  if (!path.startsWith('/') && !path.startsWith('~/')) {
-    throw new Error('SSH identityFile must be an absolute path or start with "~/"');
-  }
-  const segments = path.split(/[\\/]/);
-  if (segments.includes('..')) {
-    throw new Error('SSH identityFile path must not contain ".." traversal segments');
-  }
+  // ssh puts the value of a variable in its place, and has no way to write the characters themselves
+  if (path.includes('${')) throw new Error('The path of the key file can\'t have "${" in it, because ssh reads something else there.');
+  const outside = (): Error => new Error('The key file has to be in ~/.ssh.');
+  const missing = (): Error => new Error(`There is no key file ${path}.`);
   const rawHome = resolve(homeDir ?? (process.env['HOME']?.trim() || homedir()));
   let realHome = rawHome;
   try {
@@ -160,68 +160,32 @@ function validateIdentityFile(raw: string, homeDir?: string): string {
   const lexicalPath = path.startsWith('~/')
     ? resolve(rawHome, path.slice(2))
     : resolve(path);
-  assertNotGoodVibesProductHome(lexicalPath, 'SSH identityFile');
   const candidateSshDirs = rawHome === realHome
     ? [resolve(rawHome, '.ssh')]
     : [resolve(rawHome, '.ssh'), resolve(realHome, '.ssh')];
-  let matchedSshDir: string | undefined;
-  let relFromSsh = '';
-  for (const candidate of candidateSshDirs) {
-    const rel = relative(candidate, lexicalPath);
-    if (!escapesDir(rel)) {
-      matchedSshDir = candidate;
-      relFromSsh = rel;
-      break;
-    }
-  }
-  if (!matchedSshDir) {
-    throw new Error('SSH identityFile must reside inside ~/.ssh');
-  }
-  const sshDir = matchedSshDir;
-  let sshDirReal: string;
-  try {
-    const dirStat = lstatSync(sshDir);
-    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-      throw new Error('SSH directory ~/.ssh must be a regular directory (symlinks are not permitted)');
-    }
-    sshDirReal = realpathSync(sshDir);
-  } catch (err) {
-    if (err instanceof Error && err.message.includes('symlinks are not permitted')) throw err;
-    throw new Error('SSH identityFile requires an accessible ~/.ssh directory');
-  }
-  // Walk every component inside ~/.ssh to reject symlinks anywhere in the path
-  let cur = sshDir;
-  const relParts = relFromSsh.split(/[\\/]/).filter(Boolean);
-  for (let i = 0; i < relParts.length; i += 1) {
-    cur = join(cur, relParts[i]!);
-    let st: ReturnType<typeof lstatSync>;
+  const sshDir = candidateSshDirs.find((dir) => !escapesDir(relative(dir, lexicalPath)));
+  if (sshDir === undefined) throw outside();
+  assertNotGoodVibesProductHome(lexicalPath, 'the key file');
+  const found = <T>(look: () => T): T => {
     try {
-      st = lstatSync(cur);
+      return look();
     } catch {
-      throw new Error('SSH identityFile must exist as a regular file inside ~/.ssh');
+      throw missing();
     }
-    if (st.isSymbolicLink()) {
-      throw new Error('SSH identityFile must not traverse or reference symbolic links');
-    }
-    if (i < relParts.length - 1) {
-      if (!st.isDirectory()) {
-        throw new Error('SSH identityFile parent path is not a directory');
-      }
-    } else if (!st.isFile()) {
-      throw new Error('SSH identityFile must be a regular file inside ~/.ssh');
-    }
+  };
+  if (found(() => lstatSync(sshDir)).isSymbolicLink()) {
+    throw new Error('The folder ~/.ssh is a link on this computer. Key files are only taken from it when it is a folder itself.');
   }
-  let realPath: string;
-  try {
-    realPath = realpathSync(lexicalPath);
-  } catch {
-    throw new Error('SSH identityFile must exist as a regular file inside ~/.ssh');
+  // No part of the way may be a link, which could lead anywhere by the time the key is used
+  let at = sshDir;
+  for (const part of relative(sshDir, lexicalPath).split(/[\\/]/).filter(Boolean)) {
+    at = join(at, part);
+    if (found(() => lstatSync(at)).isSymbolicLink()) throw new Error(`${path} is a link or leads over one. The key file itself has to be in ~/.ssh.`);
   }
-  assertNotGoodVibesProductHome(realPath, 'SSH identityFile');
-  const relReal = relative(sshDirReal, realPath);
-  if (escapesDir(relReal)) {
-    throw new Error('SSH identityFile resolves outside ~/.ssh');
-  }
+  if (!found(() => lstatSync(lexicalPath)).isFile()) throw new Error(`${path} is not a file.`);
+  const realPath = found(() => realpathSync(lexicalPath));
+  assertNotGoodVibesProductHome(realPath, 'the key file');
+  if (escapesDir(relative(found(() => realpathSync(sshDir)), realPath))) throw outside();
   return realPath;
 }
 
@@ -232,6 +196,11 @@ export class SshService {
   private readonly isDefaultRunner: boolean;
   /** Which chats may use the hosts. */
   readonly chats: ReturnType<typeof chatsOf>;
+  /** The keys that hosts have shown and nobody has trusted, by the name of the host in ssh, so that every window shows them. */
+  private readonly unknownKeys = new Map<string, SshHostKey>();
+  /** Counts how often one was trusted or forgotten. */
+  private keyDecisions = 0;
+  onListChanged: (() => void) | undefined;
 
   constructor(
     private readonly db: Database,
@@ -260,9 +229,7 @@ export class SshService {
   }
 
   private assertNotDisposed(): void {
-    if (this.disposed) {
-      throw new Error('SSH service disposed');
-    }
+    if (this.disposed) throw new Error(SWITCHED_OFF);
   }
 
   private hasSessionsTable(): boolean {
@@ -309,13 +276,10 @@ export class SshService {
     this.chats.ofCall(input.sessionId);
     const id = input.id?.trim() || `ssh_${randomUUID().slice(0, 10)}`;
     const label = input.label.trim();
-    if (!label) throw new Error('SSH host label cannot be empty');
-    const host = validateSshHost(input.host);
-    const username = validateSshUser(input.username);
-    const port = input.port ?? 22;
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      throw new Error(`Invalid SSH port: ${port}`);
-    }
+    if (!label) throw new Error('The host still needs a name.');
+    const host = checkedHost(input.host);
+    const username = checkedUser(input.username);
+    const port = checkedPort(input.port ?? 22);
     const identityFile = input.identityFile !== undefined ? validateIdentityFile(input.identityFile, this.options?.homeDir) : undefined;
     const now = Date.now();
     const row = this.db.query<{ created_at: number }, [string, string, string, number, string, string | null, number]>(`
@@ -329,7 +293,8 @@ export class SshService {
         identity_file = excluded.identity_file
       RETURNING created_at
     `).get(id, label, host, port, username, identityFile ?? null, now)!;
-    return {
+    this.onListChanged?.();
+    return this.withKey({
       id,
       label,
       host,
@@ -337,7 +302,12 @@ export class SshService {
       username,
       ...(identityFile !== undefined ? { identityFile } : {}),
       createdAt: row.created_at,
-    };
+    });
+  }
+
+  private withKey(host: SshHostProfile): SshHostProfile {
+    const hostKey = this.unknownKeys.get(nameInSsh(host.host, host.port));
+    return hostKey ? { ...host, hostKey } : host;
   }
 
   listHosts(): SshHostProfile[] {
@@ -345,7 +315,7 @@ export class SshService {
     return this.db.query<
       { id: string; label: string; host: string; port: number; username: string; identity_file: string | null; created_at: number },
       []
-    >('SELECT * FROM mod_ssh_hosts ORDER BY created_at DESC').all().map((r) => ({
+    >('SELECT * FROM mod_ssh_hosts ORDER BY created_at DESC').all().map((r) => this.withKey({
       id: r.id,
       label: r.label,
       host: r.host,
@@ -359,7 +329,9 @@ export class SshService {
   deleteHost(id: string, sessionId?: string): boolean {
     this.assertNotDisposed();
     this.chats.ofCall(sessionId);
-    return this.db.query('DELETE FROM mod_ssh_hosts WHERE id = ?').run(id).changes > 0;
+    const isDeleted = this.db.query('DELETE FROM mod_ssh_hosts WHERE id = ?').run(id).changes > 0;
+    if (isDeleted) this.onListChanged?.();
+    return isDeleted;
   }
 
   /** Runs a command until it is done, or until `signal` stops it. */
@@ -389,7 +361,33 @@ export class SshService {
   async unknownKeyOf(hostId: string, signal?: AbortSignal): Promise<SshHostKey | undefined> {
     this.assertNotDisposed();
     this.chats.ofCall();
-    return this.keys.check(await this.targetOf(hostId, signal), signal);
+    const target = await this.targetOf(hostId, signal);
+    let key: SshHostKey | undefined;
+    // What was compared with the keys that were known before is worth nothing after one was trusted or forgotten
+    for (let before = -1; before !== this.keyDecisions;) {
+      before = this.keyDecisions;
+      key = await this.keys.check(target, signal);
+    }
+    this.putKey(target.knownAs, key);
+    return key;
+  }
+
+  private putKey(knownAs: string, key: SshHostKey | undefined): void {
+    if (key) this.unknownKeys.set(knownAs, key);
+    else this.unknownKeys.delete(knownAs);
+    this.onListChanged?.();
+  }
+
+  /** The hosts with the keys that nobody has trusted. That can also have been done in a terminal since they were shown. */
+  async hostsWithKeys(): Promise<SshHostProfile[]> {
+    await Promise.all(this.listHosts().map(async ({ label, host, port, hostKey }) => {
+      if (!hostKey) return;
+      const now = await this.keys.compareAgain({ host: label, knownAs: hostKey.name, port }, hostKey.key);
+      // One that was trusted, forgotten or shown meanwhile is newer
+      if (this.unknownKeys.get(hostKey.name) !== hostKey || JSON.stringify(now) === JSON.stringify(hostKey)) return;
+      this.putKey(hostKey.name, now);
+    }));
+    return this.listHosts();
   }
 
   /** From now on a host is known by this key, which the person has seen. */
@@ -399,7 +397,9 @@ export class SshService {
     const host = this.hostKnownAs(hostId);
     if (name !== host.knownAs) throw new Error(`The address of ${host.host} has changed since it showed this key.`);
     await this.keys.trust(host, key);
+    this.keyDecisions += 1;
     this.commands.updateHostKeys(host.knownAs, () => undefined);
+    this.putKey(host.knownAs, undefined);
   }
 
   /** Forgets the keys that are known for a host, which is a new one then. */
@@ -408,7 +408,10 @@ export class SshService {
     this.chats.ofCall();
     const host = this.hostKnownAs(hostId);
     await this.keys.forget(host);
+    this.keyDecisions += 1;
     this.commands.updateHostKeys(host.knownAs, (key) => ({ ...key, known: [] }));
+    const shown = this.unknownKeys.get(host.knownAs);
+    this.putKey(host.knownAs, shown && { ...shown, known: [] });
   }
 
   /** What the person calls a host. */
@@ -418,7 +421,7 @@ export class SshService {
 
   private hostKnownAs(hostId: string): { readonly host: string; readonly knownAs: string } {
     const row = this.db.query<{ label: string; host: string; port: number }, [string]>('SELECT label, host, port FROM mod_ssh_hosts WHERE id = ?').get(hostId);
-    if (!row) throw new Error(`Unknown SSH host: ${hostId}`);
+    if (!row) throw new Error(NOT_IN_LIST);
     return { host: row.label, knownAs: nameInSsh(row.host, row.port) };
   }
 
@@ -426,9 +429,8 @@ export class SshService {
   async start(input: SshCommandInput, stop?: AbortSignal, shownOfEach?: number): Promise<SshRun> {
     this.assertNotDisposed();
     const sessionId = this.chats.ofCall(input.sessionId);
-    if (/[\0]/.test(input.command) || !input.command.trim()) {
-      throw new Error('SSH command cannot be empty or contain NUL bytes');
-    }
+    if (!input.command.trim()) throw new Error('The command is empty.');
+    if (input.command.includes('\0')) throw new Error('The command has a zero byte in it, which no command can have.');
     const target = await this.targetOf(input.hostId, stop);
     const { dataDir } = this.options ?? {};
     // The commands and tools of the conversation can read what is in there. Without one, it goes with the next start.
@@ -448,18 +450,16 @@ export class SshService {
       { id: string; label: string; host: string; port: number; username: string; identity_file: string | null },
       [string]
     >('SELECT id, label, host, port, username, identity_file FROM mod_ssh_hosts WHERE id = ?').get(hostId);
-    if (!r) throw new Error(`Unknown SSH host: ${hostId}`);
-    const host = validateSshHost(r.host);
-    const username = validateSshUser(r.username);
-    if (!Number.isInteger(r.port) || r.port < 1 || r.port > 65535) {
-      throw new Error(`Invalid persisted SSH port: ${r.port}`);
-    }
+    if (!r) throw new Error(NOT_IN_LIST);
+    const host = checkedHost(r.host);
+    const username = checkedUser(r.username);
+    checkedPort(r.port);
     const identityFile = r.identity_file !== null ? validateIdentityFile(r.identity_file, this.options?.homeDir) : undefined;
 
     // Fail-closed DNS resolution & IP pinning whenever executing real `ssh` or when a custom dnsLookupFn is provided.
     let addresses: readonly string[] = [host];
     if (this.isDefaultRunner || this.options?.dnsLookupFn) {
-      addresses = await resolveSafeSshTarget(host, r.port, this.options?.dnsLookupFn, stop);
+      addresses = await addressesOf(host, this.options?.dnsLookupFn, stop);
     }
     const hostKeyAlias = await this.keys.nameFor(host, r.port);
     this.assertNotDisposed();
@@ -480,9 +480,7 @@ export class SshService {
       '-o', 'ForwardX11=no',
       '-p', String(r.port),
     ];
-    if (identityFile) {
-      options.push('-i', identityFile);
-    }
+    if (identityFile) options.push('-o', `IdentityFile=${inOption(identityFile)}`);
     return {
       hostId: r.id,
       host: r.label,
@@ -520,9 +518,10 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
       const ns = ctx.getStorageNamespace?.();
       ns?.registerOwnedTables(['mod_ssh_hosts']);
       const activeService = getService();
+      activeService.onListChanged = () => ctx.listChanged?.('sshHosts');
       const assertActive = (): SshService => {
         if (disposed || gen !== generation || !service) {
-          throw new Error('SSH module disposed');
+          throw new Error(SWITCHED_OFF);
         }
         return activeService;
       };
@@ -536,7 +535,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
           label: z.string().trim().min(1).max(200),
           host: z.string().trim().min(1).max(255),
           port: z.number().int().min(1).max(65535).optional(),
-          username: z.string().trim().min(1).max(64),
+          username: z.string().trim().min(1).max(1_000),
           identityFile: z.string().trim().min(1).max(1024).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
@@ -552,7 +551,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
           chats.ofCall(p?.sessionId);
-          return { hosts: assertActive().listHosts() };
+          return { hosts: await assertActive().hostsWithKeys() };
         },
       });
       ctx.registerRpc({
@@ -732,7 +731,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
           const { refusal } = chats.ofTool(toolCtx?.sessionId);
           if (refusal !== undefined) return { output: refusal, isError: true };
           const hosts = active.listHosts();
-          return { output: hosts.map((h) => `- ${h.id}: ${h.username}@${h.host}:${h.port} (${h.label})`).join('\n') || '(no SSH hosts)', detail: `${hosts.length} hosts` };
+          return { output: hosts.map((h) => `- ${h.id}: ${sshSignInText(h)} (${h.label})`).join('\n') || '(no SSH hosts)', detail: `${hosts.length} hosts` };
         },
       });
     },

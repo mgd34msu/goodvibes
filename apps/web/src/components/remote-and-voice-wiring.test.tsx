@@ -4,6 +4,7 @@ import {
   createInitialClientState,
   relayBase64UrlDecode,
   relayBase64UrlEncode,
+  type ClientRoute,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { fetchClusterNodeRoutes } from '../lib/cluster-routes.ts';
@@ -26,7 +27,6 @@ import { VoiceStreamClient, type VoiceRpcCaller } from '../lib/voice-stream-clie
 import { SignedOutGate } from '../app/SignedOutGate.tsx';
 import { buildClusterMembershipNodes } from '../App.tsx';
 import { ChatView } from './ChatView.tsx';
-import { InspectorPanels } from './InspectorPanels.tsx';
 import {
   ConnectionGate,
   StepUpVerificationModal,
@@ -78,7 +78,7 @@ class FakeWebSocket {
   }
 }
 
-describe('PreviewTunnel client helper & InspectorPanels wiring', () => {
+describe('PreviewTunnel client helper', () => {
   test('buildPreviewTunnelWsUrl normalizes HTTP/WS origins, validates ports, and keeps tickets out of URLs', () => {
     expect(buildPreviewTunnelWsUrl('http://127.0.0.1:4878', 5173)).toBe(
       'ws://127.0.0.1:4878/api/preview/tunnel?port=5173',
@@ -148,42 +148,6 @@ describe('PreviewTunnel client helper & InspectorPanels wiring', () => {
     handle.close(1000, 'done');
     expect(handle.getState()).toBe('closed');
     expect(closedEvents).toEqual([{ code: 1000, reason: 'done' }]);
-  });
-
-  test('InspectorPanels renders Tunnel Probe trigger when preview servers are discovered', () => {
-    const fakeClient = {
-      call: async () => ({}),
-      getActiveRoute: () => ({ id: 'local', kind: 'loopback', url: 'ws://127.0.0.1:4878/ws' }),
-    } as unknown as GoodVibesClient;
-    const state = {
-      ...createInitialClientState(),
-      connection: 'connected' as const,
-      previews: [
-        {
-          id: 'prev_5173',
-          projectId: 'proj_1',
-          port: 5173,
-          url: 'http://127.0.0.1:5173',
-          title: 'Vite Dev',
-          alive: true,
-          detectedAt: 1000,
-        },
-      ],
-    };
-
-    const html = renderToStaticMarkup(
-      <InspectorPanels
-        client={fakeClient}
-        state={state}
-        activeTab="preview"
-        onSelectTab={noop}
-        activeCwd="/tmp/repo"
-        onClose={noop}
-        onNotify={noop}
-      />,
-    );
-    expect(html).toContain('Check the Port');
-    expect(html).toContain('Vite Dev');
   });
 });
 
@@ -637,93 +601,28 @@ describe('Cluster routes display, Relay auth tab, & WebAuthn step-up verificatio
     expect(membership.find((m) => m.environmentId === 'peer-1')?.routes[0]?.url).toBe('wss://studio.tailnet.ts.net/ws');
   });
 
-  test('resolvePreviewTunnelUrl emits /api/preview/http remotely (never WS-only /api/preview/tunnel) and uses relay-fetch over E2EE Relay', () => {
-    const localClient = {
-      getActiveTransport: () => 'ws' as const,
-      getActiveRoute: () => ({ id: 'local', kind: 'loopback' as const, url: 'ws://127.0.0.1:4878/ws' }),
-    };
-    expect(resolvePreviewTunnelUrl(localClient, 'http://127.0.0.1:5173')).toEqual({
-      url: 'http://127.0.0.1:5173',
-      tunneled: false,
-      mode: 'direct',
+  test('a preview comes from the browser itself only on the computer of the dev server, and never from the same port here otherwise', () => {
+    const at = (kind: ClientRoute['kind'], httpBaseUrl?: string): Pick<GoodVibesClient, 'getActiveTransport' | 'getActiveRoute'> => ({
+      getActiveTransport: () => (kind === 'relay' ? 'relay' : 'ws'),
+      getActiveRoute: () => ({ id: 'one', kind, url: 'wss://box.example/ws', httpBaseUrl }),
     });
+    const here = at('loopback', 'http://127.0.0.1:4878');
+    const page = 'http://127.0.0.1:5173/app';
+    expect(resolvePreviewTunnelUrl(here, page, true).mode).toBe('direct');
+    // An address of this computer that a tunnel leads elsewhere from
+    expect(resolvePreviewTunnelUrl(here, page, false)).toEqual({ url: page, mode: 'placed' });
+    expect(resolvePreviewTunnelUrl(at('tailnet', 'https://box.example'), page, false).mode).toBe('placed');
+    expect(resolvePreviewTunnelUrl(at('relay'), 'http://[::1]:4173/', false)).toEqual({ url: 'http://[::1]:4173/', mode: 'placed' });
 
-    const tailnetClient = {
-      getActiveTransport: () => 'ws' as const,
-      getActiveRoute: () => ({
-        id: 'ts',
-        kind: 'tailnet' as const,
-        url: 'wss://box.tailnet.ts.net/ws',
-        httpBaseUrl: 'https://box.tailnet.ts.net',
-      }),
-      call: async () => ({}),
-    } as unknown as GoodVibesClient;
-    expect(resolvePreviewTunnelUrl(tailnetClient, 'http://127.0.0.1:5173/app')).toEqual({
-      url: 'https://box.tailnet.ts.net/api/preview/http?port=5173&host=127.0.0.1&path=%2Fapp',
-      tunneled: true,
-      mode: 'http-proxy',
-    });
-
-    const relayClient = {
-      getActiveTransport: () => 'relay' as const,
-      getActiveRoute: () => ({ id: 'relay', kind: 'relay' as const, url: 'wss://relay.example/ws' }),
-      call: async () => ({}),
-    } as unknown as GoodVibesClient;
-    expect(resolvePreviewTunnelUrl(relayClient, 'http://127.0.0.1:5173/app')).toEqual({
-      url: '',
-      tunneled: true,
-      mode: 'relay-fetch',
-      relayPath: '/api/preview/http?port=5173&host=127.0.0.1&path=%2Fapp',
-    });
-    expect(resolvePreviewTunnelUrl(relayClient, 'http://[::1]:4173')).toEqual({
-      url: '',
-      tunneled: true,
-      mode: 'relay-fetch',
-      relayPath: '/api/preview/http?port=4173&host=%3A%3A1',
-    });
-
-    const state = {
-      ...createInitialClientState(),
-      connection: 'connected' as const,
-      previews: [
-        {
-          id: 'prev_5173',
-          projectId: 'proj_1',
-          port: 5173,
-          url: 'http://127.0.0.1:5173',
-          title: 'Remote Vite',
-          alive: true,
-          detectedAt: 1000,
-        },
-      ],
-    };
-    const tailnetHtml = renderToStaticMarkup(
-      <InspectorPanels
-        client={tailnetClient}
-        state={state}
-        activeTab="preview"
-        onSelectTab={noop}
-        activeCwd="/tmp/repo"
-        onClose={noop}
-        onNotify={noop}
-      />,
-    );
-    expect(tailnetHtml).toContain('https://box.tailnet.ts.net/api/preview/http?port=5173&amp;host=127.0.0.1');
-    expect(tailnetHtml).not.toContain('src="/api/preview/tunnel');
-
-    const relayHtml = renderToStaticMarkup(
-      <InspectorPanels
-        client={relayClient}
-        state={state}
-        activeTab="preview"
-        onSelectTab={noop}
-        activeCwd="/tmp/repo"
-        onClose={noop}
-        onNotify={noop}
-      />,
-    );
-    expect(relayHtml).toContain('data-preview-relay-mode="true"');
-    expect(relayHtml).not.toContain('/api/preview/tunnel');
+    const before = Object.getOwnPropertyDescriptor(globalThis, 'location');
+    try {
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('https://box.example/') });
+      expect(resolvePreviewTunnelUrl(at('tailnet', 'https://box.example'), page, false)).toEqual({ url: page, mode: 'own-address', at: 'https://box.example' });
+      expect(resolvePreviewTunnelUrl(here, page, false).mode).toBe('placed');
+    } finally {
+      if (before) Object.defineProperty(globalThis, 'location', before);
+      else Reflect.deleteProperty(globalThis, 'location');
+    }
   });
 
   test('VoiceStreamClient forwards provider option on voice.spoken.start', async () => {

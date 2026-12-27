@@ -9,7 +9,7 @@ import {
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
 import { discordSaid, type Said } from './arrived-files.ts';
-import { asSentence, errorText, listenRefused, LISTEN_SENTENCES, movedText, notOpenedText, refusalOf } from './refusals.ts';
+import { asSentence, errorText, listenRefused, LISTEN_SENTENCES, movedText, notOpenedText, refusalOf, TokenRefusedError } from './refusals.ts';
 import { socketAddress } from './socket-address.ts';
 
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -34,7 +34,7 @@ const DISCORD_RECONNECT_MAX_MS = 60_000;
 const DISCORD_HEARTBEAT_MIN_MS = 5_000;
 const DISCORD_HEARTBEAT_MAX_MS = 120_000;
 
-class DiscordFatalAuthError extends Error {
+class DiscordFatalAuthError extends TokenRefusedError {
   readonly status: number;
   constructor(status: number, message: string) {
     super(message);
@@ -103,7 +103,7 @@ export class DiscordGatewayClient {
   private startGen = 0;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private initialHeartbeatTimer: ReturnType<typeof setTimeout> | null = null;
-  private helloTimer: ReturnType<typeof setTimeout> | null = null;
+  private answerTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSeq: number | null = null;
   private sessionId: string | null = null;
@@ -255,9 +255,9 @@ export class DiscordGatewayClient {
     }
     this.ws = ws;
     // Nothing can be seen arriving before it is open, and then before the first word of Discord.
-    this.startHelloTimeout(gen, ws);
+    this.startAnswerTimeout(gen, ws);
     ws.addEventListener('open', () => {
-      if (this.ws === ws) this.startHelloTimeout(gen, ws);
+      if (this.ws === ws) this.startAnswerTimeout(gen, ws);
     });
 
     ws.addEventListener('message', (ev) => {
@@ -269,7 +269,7 @@ export class DiscordGatewayClient {
 
     ws.addEventListener('close', (ev) => {
       if (this.ws !== ws) return;
-      this.clearHelloTimeout();
+      this.clearAnswerTimeout();
       this.clearHeartbeat();
       this.ws = null;
       const { code = 1000, reason } = ev as CloseEvent;
@@ -313,7 +313,7 @@ export class DiscordGatewayClient {
 
     // Op 10: Hello
     if (pkt.op === 10) {
-      this.clearHelloTimeout();
+      this.clearAnswerTimeout();
       const helloData = (pkt.d && typeof pkt.d === 'object' && !Array.isArray(pkt.d))
         ? (pkt.d as { heartbeat_interval?: number })
         : undefined;
@@ -340,6 +340,8 @@ export class DiscordGatewayClient {
           },
         });
       }
+      // It can go on answering the heartbeat and never say that the bot is signed in, which messages need.
+      if (this.ws) this.startAnswerTimeout(this.startGen, this.ws);
       return;
     }
 
@@ -375,6 +377,9 @@ export class DiscordGatewayClient {
 
     // Op 0: Dispatch
     if (pkt.op === 0) {
+      if (pkt.t === 'READY' || pkt.t === 'RESUMED') this.clearAnswerTimeout();
+      // Before it says RESUMED, everything that was missed arrives.
+      else if (this.ws && !this.currentConnectionEstablished) this.startAnswerTimeout(this.startGen, this.ws);
       if (pkt.t === 'READY') {
         const d = (pkt.d && typeof pkt.d === 'object' && !Array.isArray(pkt.d))
           ? (pkt.d as { session_id?: unknown; resume_gateway_url?: unknown; user?: { id?: unknown } | null })
@@ -400,21 +405,21 @@ export class DiscordGatewayClient {
     }
   }
 
-  private startHelloTimeout(gen: number, wsRef: WebSocket): void {
-    this.clearHelloTimeout();
-    this.helloTimer = setTimeout(() => {
-      this.helloTimer = null;
+  private startAnswerTimeout(gen: number, wsRef: WebSocket): void {
+    this.clearAnswerTimeout();
+    this.answerTimer = setTimeout(() => {
+      this.answerTimer = null;
       if (this.stopped || gen !== this.startGen || this.ws !== wsRef) return;
       this.options.onStateChange?.('error', 'Discord did not answer for a minute.');
       this.forceReconnectSocket(4000, false);
     }, SILENCE_MS);
-    unrefTimer(this.helloTimer);
+    unrefTimer(this.answerTimer);
   }
 
-  private clearHelloTimeout(): void {
-    if (this.helloTimer) {
-      clearTimeout(this.helloTimer);
-      this.helloTimer = null;
+  private clearAnswerTimeout(): void {
+    if (this.answerTimer) {
+      clearTimeout(this.answerTimer);
+      this.answerTimer = null;
     }
   }
 
@@ -461,7 +466,7 @@ export class DiscordGatewayClient {
   }
 
   private forceReconnectSocket(code = 4000, preserveSession = false): void {
-    this.clearHelloTimeout();
+    this.clearAnswerTimeout();
     this.clearHeartbeat();
     const sock = this.ws;
     const failedResumeAttempt = (this.usedResumeUrl || this.attemptedResumeHandshake) && !this.currentConnectionEstablished;
@@ -533,7 +538,7 @@ export class DiscordGatewayClient {
     this.reconnectAttempts = 0;
     try { this.bootstrapAbort?.abort(); } catch { /* ignore */ }
     this.bootstrapAbort = null;
-    this.clearHelloTimeout();
+    this.clearAnswerTimeout();
     this.clearHeartbeat();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);

@@ -115,6 +115,7 @@ import { mayDoEverything } from '../lib/rights.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { blobAsBase64, isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import { saveFile } from '../lib/save-file.ts';
+import { MOD_KEY } from '../lib/shortcut-registry.ts';
 import { isPasskeyMissing, isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { isTouchEnter, useTouch } from '../lib/touch-keyboard.ts';
 import {
@@ -1036,7 +1037,7 @@ export function ChatView(props: {
           ? await reqClient.call<ProgramCommands>('session.commands', { sessionId: writtenIn }).catch(() => undefined)
           : undefined;
         if (!own?.program) {
-          failure = `There is no command "${raw.split(/\s+/)[0]}". ${isTouch ? 'Search' : 'Ctrl+K'} finds every action.`;
+          failure = `There is no command "${raw.split(/\s+/)[0]}". ${isTouch ? 'Search' : `${MOD_KEY}+K`} finds every action.`;
           return sid;
         }
         if (isHere()) scroll.toEnd();
@@ -1934,7 +1935,7 @@ export function ChatView(props: {
         <section className="gv-queued-tray" aria-label="Messages waiting to be sent">
           <div className="gv-row-between">
             <strong>Waiting to Be Sent ({queued.length}), in this order</strong>
-            <span className="gv-muted" style={{ fontSize: 12 }}>{isTouch ? 'Send Now' : 'Ctrl+Enter'} sends a message into the running reply instead</span>
+            <span className="gv-muted" style={{ fontSize: 12 }}>{isTouch ? 'Send Now' : `${MOD_KEY}+Enter`} sends a message into the running reply instead</span>
           </div>
           {queued.map((item, idx) => {
             const changed = edited[item.id]?.text;
@@ -2125,7 +2126,7 @@ export function ChatView(props: {
             enterKeyHint="enter"
             placeholder={
               isTurnActive
-                ? isTouch ? 'The arrow sends it after this reply, Send Now into it' : 'Enter sends it after this reply, Ctrl+Enter into it'
+                ? isTouch ? 'The arrow sends it after this reply, Send Now into it' : `Enter sends it after this reply, ${MOD_KEY}+Enter into it`
                 : isNewChat
                   ? 'Ask GoodVibes anything'
                   : offeredText ?? 'Reply to GoodVibes'
@@ -2277,7 +2278,7 @@ export function ChatView(props: {
                 <button
                   type="button"
                   className="gv-icon-btn"
-                  title={withKey('Search in this chat', 'Ctrl+F')}
+                  title={withKey('Search in this chat', `${MOD_KEY}+F`)}
                   aria-label="Search in this chat"
                   onClick={() => setSearchOpen((v) => !v)}
                 >
@@ -2397,7 +2398,7 @@ export function ChatView(props: {
                       className="gv-btn"
                       style={{ padding: '4px 9px', fontSize: 12 }}
                       disabled={!composer.trim() && attachments.length === 0}
-                      title={withKey('Send it into the running reply', 'Ctrl+Enter')}
+                      title={withKey('Send it into the running reply', `${MOD_KEY}+Enter`)}
                       onClick={() => void handleSend(true)}
                     >
                       <Zap size={13} /> Send Now

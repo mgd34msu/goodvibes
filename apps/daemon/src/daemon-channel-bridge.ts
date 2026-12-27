@@ -652,6 +652,15 @@ export function createDaemonChannelBridge(deps: {
         wasAlreadyChannelBound = true;
       }
     }
+    // A code for the user's bank belongs where the purchase was made, also when it is written in another chat.
+    const forBank = fromOutside ? undefined : live.activePaymentsHandle?.chatForCode(text, targetSessionId);
+    if (forBank === 'several') {
+      channelReplies.tellNotTaken(chat, 'Several payments are waiting for their bank, and this could be for any of them. Write it in the app, in the chat of the purchase.');
+      return true;
+    }
+    const purchaseChat = forBank && sink.getSession(forBank.chat);
+    const isForBank = purchaseChat !== undefined && purchaseChat.status !== 'closed';
+    if (isForBank) targetSessionId = purchaseChat.id;
     if (!targetSessionId) {
       let project: ProjectRecord | undefined;
       try {
@@ -720,10 +729,12 @@ export function createDaemonChannelBridge(deps: {
         if (!postStopSess || postStopSess.status === 'closed') return false;
       }
       if (!fromOutside) {
-        await sharedChats.bringUp(lockedTargetSessionId, chat, { isNew: isNewlyBoundSession, messageId: msg.id });
+        // What else was said there is for the session the channel goes on in.
+        if (!isForBank) await sharedChats.bringUp(lockedTargetSessionId, chat, { isNew: isNewlyBoundSession, messageId: msg.id });
         assertNotEnding();
         const status = sink.getSession(lockedTargetSessionId)?.status;
         if (status === undefined || status === 'closed') return false;
+        live.activePaymentsHandle?.wroteForBank(lockedTargetSessionId, text);
       }
       channelReplies.answerIn(lockedTargetSessionId, chat, () => engine.sendMessage(
         lockedTargetSessionId,

@@ -42,10 +42,16 @@ export function partlySynced(who: string): CalendarSyncError {
   return new CalendarSyncError('other', `${who} gave only a part of the events of this calendar.`);
 }
 
-/** What the status of an answer means for a sync. `whatNow` says what the person can do when it is a refusal. */
-export function refusedSync(who: string, status: number, whatNow: string): CalendarSyncError {
+/** What the person can do about a calendar of an account that is not there. A new sign-in would not bring it back. */
+export const CALENDAR_IS_GONE = 'It was deleted there, or is not shared with this account any more. Turn it off in the list of its calendars.';
+
+/**
+ * What the status of an answer means for a sync. `whatNow` says what the person can do when it is a refusal, and
+ * `whenGone` when the calendar does not exist.
+ */
+export function refusedSync(who: string, status: number, whatNow: string, whenGone = whatNow): CalendarSyncError {
   if (status === 401 || status === 403) return new CalendarSyncError('refused', `${who} does not accept the sign-in (HTTP ${status}). ${whatNow}`);
-  if (status === 404 || status === 410) return new CalendarSyncError('refused', `${who} says that this calendar does not exist (HTTP ${status}). ${whatNow}`);
+  if (status === 404 || status === 410) return new CalendarSyncError('refused', `${who} says that this calendar does not exist (HTTP ${status}). ${whenGone}`);
   return answeredWithError(who, status);
 }
 

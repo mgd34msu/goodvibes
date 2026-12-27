@@ -1,4 +1,4 @@
-/** A page of a plugin, of an MCP server or of a relayed preview, kept apart from the web app, in which its own scripts run. */
+/** A page of a plugin or of an MCP server, kept apart from the web app, in which its own scripts run. */
 import { useEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { getAppBasePath } from '../lib/desktop-bridge.ts';
 
@@ -6,7 +6,6 @@ export interface PageFrameProps {
   /** The page as `hardenSandboxedSrcDocHtml` gives it. */
   readonly html: string;
   readonly title: string;
-  readonly allowForms?: boolean | undefined;
   readonly frameRef?: RefObject<HTMLIFrameElement | null> | undefined;
   /** Called once, when the page is there. */
   readonly onLoad?: (() => void) | undefined;
@@ -16,6 +15,8 @@ export interface PageFrameProps {
   readonly style?: CSSProperties | undefined;
   readonly panelId?: string | undefined;
 }
+
+const SANDBOX = 'allow-scripts';
 
 /**
  * The page is shown in `public/frame.htm`, which has a rule of its own. When this browser keeps that file, it comes from
@@ -33,14 +34,13 @@ async function isFramePageKept(url: string): Promise<boolean> {
   }
 }
 
-function Frame({ html, title, allowForms, frameRef, onLoad, onLeft, className, style, panelId }: PageFrameProps) {
+function Frame({ html, title, frameRef, onLoad, onLeft, className, style, panelId }: PageFrameProps) {
   const [isKept, setIsKept] = useState<boolean | null>(null);
   const ownRef = useRef<HTMLIFrameElement | null>(null);
   const loads = useRef(0);
   const left = useRef(onLeft);
   left.current = onLeft;
   const url = `${getAppBasePath()}/frame.htm`;
-  const sandbox = allowForms ? 'allow-scripts allow-forms' : 'allow-scripts';
 
   useEffect(() => {
     let isGone = false;
@@ -65,7 +65,7 @@ function Frame({ html, title, allowForms, frameRef, onLoad, onLeft, className, s
       port = channel.port1;
       // The page is left as well when the frame is taken away.
       port.onmessage = () => { if (ownRef.current) left.current(); };
-      frame.setAttribute('sandbox', sandbox);
+      frame.setAttribute('sandbox', SANDBOX);
       frame.contentWindow.postMessage({ framePage: html }, '*', [channel.port2]);
     };
     window.addEventListener('message', onMessage);
@@ -73,7 +73,7 @@ function Frame({ html, title, allowForms, frameRef, onLoad, onLeft, className, s
       window.removeEventListener('message', onMessage);
       port?.close();
     };
-  }, [html, isKept, sandbox]);
+  }, [html, isKept]);
 
   if (isKept === null) return null;
   return (
@@ -85,8 +85,8 @@ function Frame({ html, title, allowForms, frameRef, onLoad, onLeft, className, s
       }}
       title={title}
       data-plugin-panel-iframe={panelId}
-      {...(isKept ? {} : { sandbox })}
-      src={allowForms ? `${url}?forms` : url}
+      {...(isKept ? {} : { sandbox: SANDBOX })}
+      src={url}
       referrerPolicy="no-referrer"
       onLoad={() => {
         // The first is the empty page, the second the one that was put into it.

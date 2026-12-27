@@ -7,10 +7,10 @@ export const TRIGGER_EVENTS: Readonly<Record<string, string>> = {
   'turn.failed': 'When an answer fails',
   'approval.requested': 'When GoodVibes needs a decision from you',
   'checkpoint.created': 'When a checkpoint is made',
+  'watcher.changed': 'When something changes that is watched',
 };
 
-const WAITS_FOR: Readonly<Record<string, string>> = { ...TRIGGER_EVENTS, 'watcher.changed': 'When something changes that is watched' };
-export const triggerEventText = (eventType: string): string => WAITS_FOR[eventType] ?? eventType;
+export const triggerEventText = (eventType: string): string => TRIGGER_EVENTS[eventType] ?? eventType;
 
 const HAS_HAPPENED: Readonly<Record<string, string>> = {
   'turn.completed': 'An answer was finished',

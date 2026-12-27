@@ -3,6 +3,7 @@ import { stateWords } from '@goodvibes/client-runtime';
 import { WATCHED_BRANCH_WORDS, watchedCheckWords, watchEndText, type WatchedCheck, type WatchEnd } from '@goodvibes/client-runtime/check-words';
 import { tailscaleText, type TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import { firstChars, hookText, SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedHook, type ScheduleList } from '@goodvibes/contracts';
+import { sshSignInText } from '@goodvibes/contracts/ssh-runs';
 import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
 import { sanitizeDisplayText as clean, stripAllAnsi } from './tui/ansi-sanitize.ts';
 
@@ -175,8 +176,8 @@ export const tailscaleDeviceLines = (devices: readonly TailscaleDevice[]): strin
 export interface ListedSshHost { readonly id: string; readonly label: string; readonly username: string; readonly host: string; readonly port: number }
 
 export const sshHostLines = (hosts: readonly ListedSshHost[]): string =>
-  linesOf(hosts, 'There are none yet. Add one in the web app under Places, Machines, SSH Hosts.', ({ id, label, username, host, port }) => [
-    id, `${label} (${username}@${host}:${port})`,
+  linesOf(hosts, 'There are none yet. Add one in the web app under Places, Machines, SSH Hosts.', (host) => [
+    host.id, `${host.label} (${sshSignInText(host)})`,
   ]);
 
 export interface ListedMachine { readonly id: string; readonly label: string; readonly online: boolean; readonly draining: boolean }

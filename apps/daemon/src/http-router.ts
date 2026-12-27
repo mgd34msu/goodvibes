@@ -26,7 +26,7 @@ import {
   LOCAL_BOOTSTRAP_META_NAME,
   type HttpRequestContext,
 } from './http/loopback-uid.ts';
-import { createPreviewRouteHandlers, PREVIEW_HTTP_PATH } from './http/preview-proxy.ts';
+import { createPreviewRouteHandlers } from './http/preview-proxy.ts';
 import { createRpcSseWsHandlers } from './http/rpc-sse-ws.ts';
 import {
   createHttpRequestHelpers,
@@ -581,9 +581,6 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     if (url.pathname === '/api/preview/tunnel' && req.method === 'GET') {
       return previewRoutes.handlePreviewTunnelUpgrade(req, httpCtx, helpers);
     }
-    if (url.pathname === PREVIEW_HTTP_PATH && req.method === 'GET') {
-      return previewRoutes.handlePreviewHttpProxy(req, httpCtx, helpers);
-    }
     if (url.pathname === PIPES_PATH) {
       return previewRoutes.handlePreviewPipes(req, httpCtx, helpers);
     }
@@ -667,12 +664,12 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         const response = await answerRequest(req, httpCtx);
         if (!response) return response;
         // The limit stays with the connection, which may be kept for further requests. A backup goes as fast as the other
-        // side can write it to its disk, a page of a dev server as fast as that one makes it.
-        const isOfAnySize = response.headers.has(BACKUP_BYTES_HEADER) || req.url.includes(PREVIEW_HTTP_PATH);
-        const mayBeSilent = isOfAnySize || req.url.includes(PIPES_PATH) || response.headers.get('content-type')?.startsWith('text/event-stream');
+        // side can write it to its disk.
+        const isBackup = response.headers.has(BACKUP_BYTES_HEADER);
+        const mayBeSilent = isBackup || req.url.includes(PIPES_PATH) || response.headers.get('content-type')?.startsWith('text/event-stream');
         srv.timeout(req, mayBeSilent ? 0 : IDLE_SECONDS);
         if (!mayBeSilent) keptWhileRead(httpCtx, (seconds = IDLE_SECONDS) => srv.timeout(req, seconds));
-        return isOfAnySize ? heldForSlowClient(response, httpCtx) : response;
+        return isBackup ? heldForSlowClient(response, httpCtx) : response;
       },
       websocket: rpcSseWs.createBunWebsocketHandler(),
     });

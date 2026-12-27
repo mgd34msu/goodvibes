@@ -149,6 +149,18 @@ export class CardMaterialStore {
     };
   }
 
+  /** Whether a text is the number of the card, its CVV or the date it expires. */
+  isOfCard(profileId: string, text: string): boolean {
+    if (!/^[\d\s./-]+$/.test(text)) return false;
+    const card = this.readForFill(profileId);
+    if (!card) return false;
+    const digits = text.replace(/\D+/g, '');
+    const year = String(card.expYear);
+    const expiry = [String(card.expMonth), String(card.expMonth).padStart(2, '0')]
+      .flatMap((month) => [year, year.slice(-2)].flatMap((each) => [month + each, each + month]));
+    return [normalizeDigits(card.number), card.securityCode, ...expiry].includes(digits);
+  }
+
   summarize(profileId: string): CardMaterialSummary {
     const mat = this.readForFill(profileId);
     if (!mat) {

@@ -67,18 +67,6 @@ export const NEW_ENTRIES: Partial<Record<ResourceInspectorModalKind, NewEntry>> 
       return { id, said: `Saved "${title}"` };
     },
   },
-  templates: {
-    row: 'New template…',
-    title: 'New template',
-    about: 'A message to use again. You are asked for whatever stands in double braces, such as {{name}}.',
-    parts: [{ id: 'name', label: 'Name' }, { id: 'body', label: 'Message', isLong: true }],
-    make: 'Save it',
-    making: 'Saving…',
-    async run(tui, { name = '', body = '' }) {
-      const { id } = await callAutoEnableRpc<{ id: string }>(tui, 'mod-templates', 'templates.save', { name, body });
-      return { id, said: `Saved "${name}"` };
-    },
-  },
   browser: {
     row: 'Open a page…',
     title: 'Open a page',

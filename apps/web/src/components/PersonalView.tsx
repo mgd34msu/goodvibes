@@ -33,10 +33,11 @@ import { isPurchaseWait, PURCHASE_WAIT } from '@goodvibes/contracts';
 import type { Asker } from '../lib/asking-in-turn.ts';
 import { OwnChanges } from '../lib/own-changes.ts';
 import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
-import { countOf, insteadOf, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, insteadOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
+import { useIsThere } from '../lib/use-on-change.ts';
 import { CalendarEvents } from './CalendarEvents.tsx';
 import { CalendarSources, withoutSecrets, type TypedCalendarSource } from './CalendarSources.tsx';
 import { CardBudget } from './CardBudget.tsx';
@@ -198,7 +199,10 @@ export function PersonalView(props: {
     readonly run: () => Promise<void>;
   } | null>(null);
   const payCheckGenRef = useRef(0);
-  const mountedRef = useRef(true);
+  const isThere = useIsThere(() => {
+    hostGenRef.current += 1;
+    payCheckGenRef.current += 1;
+  });
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
   const activeTabRef = useRef<PersonalTab>(tab);
@@ -206,19 +210,10 @@ export function PersonalView(props: {
   const prevClientRef = useRef<GoodVibesClient | null>(client);
   const hostGenRef = useRef(0);
   const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
-    mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+    isThere.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
   };
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      hostGenRef.current += 1;
-      payCheckGenRef.current += 1;
-    };
-  }, []);
 
   const runGuardedMutation = async <T = unknown>(
     fn: (reqClient: GoodVibesClient) => Promise<T>,
@@ -318,6 +313,8 @@ export function PersonalView(props: {
     return () => {};
   };
   const { readings, load, note } = useReadings(client);
+  /** Whether a part was read and nothing in it may have changed since, so that "there are none" is true. */
+  const isUpToDate = (part: string): boolean => isRead(readings[part]) && readings[part]?.waits === undefined;
   const loadTab = async (expectedTab: PersonalTab = tab, why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => {
     if (activeClientRef.current !== client || activeTabRef.current !== expectedTab) return;
     await Promise.all([
@@ -339,12 +336,13 @@ export function PersonalView(props: {
   }), why);
 
   useEffect(() => {
-    setConfirmAction(null);
-    if (tab !== 'payments') {
+    payCheckGenRef.current += 1;
+    // None of this stays on a tab or a page that isn't shown
+    return () => {
+      setConfirmAction(null);
       setCardVaultNumber('');
       setCardVaultCvv('');
-    }
-    payCheckGenRef.current += 1;
+    };
   }, [tab]);
   // It may have been switched on elsewhere, and the page finds out by itself.
   useEffect(() => {
@@ -615,7 +613,7 @@ export function PersonalView(props: {
                 <strong>Purchases{purchasesWaiting > 0 ? ` (${purchasesWaiting} waiting for you)` : ''}</strong>
                 <ReadingLine reading={readings['purchases']} what="The purchases" onLoad={() => void loadPurchases({ isByPerson: true })} />
                 {purchaseList?.purchases && (purchaseList.purchases.length === 0 ? (
-                  <div className="gv-muted" style={{ fontSize: 12 }}>The agent has bought nothing yet.</div>
+                  isUpToDate('purchases') && <div className="gv-muted" style={{ fontSize: 12 }}>The agent has bought nothing yet.</div>
                 ) : (
                   purchaseList.purchases.map((purchase) => {
                     const note = purchaseNote(purchase);
@@ -938,7 +936,7 @@ export function PersonalView(props: {
                   </button>
                 </div>
                 {ownerNotes.length === 0 ? (
-                  <div className="gv-muted" style={{ fontSize: 12 }}>There are no notes yet.</div>
+                  isUpToDate('profile') && <div className="gv-muted" style={{ fontSize: 12 }}>There are no notes yet.</div>
                 ) : (
                   ownerNotes.map((n) => (
                     <div key={n.id} className="gv-row-between" data-row={n.id} style={{ fontSize: 12, gap: 6 }}>

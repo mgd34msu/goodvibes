@@ -5229,10 +5229,11 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
 
     // Default constructor uses ~/.goodvibes/v4/browser/profiles under the test's sandboxed HOME!
     const mgr = new ManagedChromiumManager();
-    // Open pages with their forms, as an earlier version let Chromium keep them
-    const keptPages = join(homedir(), '.goodvibes/v4/browser/profiles/default/Default/Sessions');
-    mkdirSync(keptPages, { recursive: true });
-    writeFileSync(join(keptPages, 'Session_1'), 'a filled in checkout');
+    // The empty file with which version 4.4.0 kept Chromium from remembering open pages and their forms
+    const profile = join(homedir(), '.goodvibes/v4/browser/profiles/default/Default');
+    mkdirSync(profile, { recursive: true });
+    writeFileSync(join(profile, 'Sessions'), '');
+    writeFileSync(join(profile, 'Web Data'), 'what was typed into forms');
     try {
       const ver = await mgr.verifyBinary(stubPath);
       expect(ver.ok).toBe(true);
@@ -5246,8 +5247,9 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       expect(status.running).toBe(true);
       expect(status.cdpConnected).toBe(true);
       expect(status.profileDir).toContain('.goodvibes/v4/browser/profiles/default');
-      // A file holds the place of the folder, so Chromium can't write a filled in card there
-      expect(readFileSync(keptPages, 'utf8')).toBe('');
+      // Chromium can keep open pages again, and what it remembers of forms is left alone
+      expect(existsSync(join(profile, 'Sessions'))).toBe(false);
+      expect(readFileSync(join(profile, 'Web Data'), 'utf8')).toBe('what was typed into forms');
       expect(existsSync(captureFile)).toBe(true);
 
       const captured = JSON.parse(readFileSync(captureFile, 'utf8')) as {

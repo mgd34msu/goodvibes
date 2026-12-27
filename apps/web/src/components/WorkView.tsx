@@ -17,6 +17,7 @@ import { mayDoEverything } from '../lib/rights.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useIsShown, useIsThere, useOnNew } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 import {
@@ -180,7 +181,13 @@ export function WorkView(props: {
   const contractsGenRef = useRef(0);
   const detailGenRef = useRef(0);
   const approvalCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
-  const mountedRef = useRef(true);
+  const isThere = useIsThere(() => {
+    hostGenRef.current += 1;
+    contractsGenRef.current += 1;
+    detailGenRef.current += 1;
+  });
+  /** What is loaded again when the page is opened need not be loaded while another one is. */
+  const isShown = useIsShown();
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
   const activeSubTabRef = useRef<WorkSubTab>(subTab);
@@ -193,17 +200,7 @@ export function WorkView(props: {
   const hostChangedSinceEffect = prevClientRef.current !== client;
   const selectedContractChanges = selectedContractId ? state.contractChanges?.[selectedContractId] : undefined;
   const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
-    mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      hostGenRef.current += 1;
-      contractsGenRef.current += 1;
-      detailGenRef.current += 1;
-    };
-  }, []);
+    isThere.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
 
   useEffect(() => {
     if (prevClientRef.current !== client) {
@@ -235,13 +232,13 @@ export function WorkView(props: {
     }
   }, [client]);
 
-  useEffect(() => {
+  useOnNew([requestedTab, requestedSeq, focusApprovalId], () => {
     if (requestedTab) {
       setSubTab(requestedTab);
     } else if (focusApprovalId) {
       setSubTab('approvals');
     }
-  }, [requestedTab, requestedSeq, focusApprovalId]);
+  });
 
   useEffect(() => {
     if (subTab === 'approvals' && focusApprovalId) {
@@ -251,7 +248,7 @@ export function WorkView(props: {
 
   const loadContracts = async (): Promise<void> => {
     const reqClient = client;
-    if (!reqClient || activeClientRef.current !== reqClient || activeSubTabRef.current !== 'contracts') return;
+    if (!reqClient || !isShown.current || activeClientRef.current !== reqClient || activeSubTabRef.current !== 'contracts') return;
     const reqHostGen = hostGenRef.current;
     const reqGen = ++contractsGenRef.current;
     const isWanted = (): boolean =>
@@ -289,7 +286,7 @@ export function WorkView(props: {
 
   const loadContractDetail = async (contractId: string): Promise<void> => {
     const reqClient = client;
-    if (!reqClient || activeClientRef.current !== reqClient || selectedContractIdRef.current !== contractId) return;
+    if (!reqClient || !isShown.current || activeClientRef.current !== reqClient || selectedContractIdRef.current !== contractId) return;
     const reqHostGen = hostGenRef.current;
     const reqGen = ++detailGenRef.current;
     const isWanted = (): boolean =>

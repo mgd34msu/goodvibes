@@ -301,7 +301,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       stopBrowserVoiceResources();
       voiceStreamRef.current?.dispose();
       voiceStreamRef.current = null;
-      if (!unmountedRef.current) setSpeakingActive(false);
+      setSpeakingActive(false);
     };
   }, [client]);
 

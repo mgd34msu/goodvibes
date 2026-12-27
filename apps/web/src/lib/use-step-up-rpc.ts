@@ -71,18 +71,15 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
       }
       if (cancelled.length === 0) return;
       queueRef.current = kept;
-      if (!unmountedRef.current) {
-        setPending(kept[0] ?? null);
-      }
+      setPending(kept[0] ?? null);
       for (const entry of cancelled) {
         entry.reject(new StepUpCancelledError(reason));
       }
       return;
     }
     const cancelled = queue.splice(0, queue.length);
-    if (!unmountedRef.current) {
-      setPending(null);
-    }
+    // Also when the view is only hidden: the question must not stand there when it is shown again
+    setPending(null);
     for (const entry of cancelled) {
       entry.reject(new StepUpCancelledError(reason));
     }

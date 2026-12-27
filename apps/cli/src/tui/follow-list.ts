@@ -5,6 +5,7 @@ import type { ResourceInspectorModalKind } from '../commands.ts';
 import { EntryScreen } from './entry-screen.ts';
 import { HookScreen } from './hook-screen.ts';
 import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts';
+import { TemplateScreen } from './template-screen.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { WorkflowScreen } from './workflow-screen.ts';
 
@@ -24,7 +25,7 @@ const underWay = new WeakMap<InspectorModal, { isDue: boolean }>();
 /** The list that is open, also below a page of one of its entries. */
 function openList({ activeWorkspaceModal: open }: TuiSessionState): InspectorModal | undefined {
   if (open?.kind === 'inspector') return open;
-  return open instanceof HookScreen || open instanceof EntryScreen || open instanceof WorkflowScreen ? open.list : undefined;
+  return open instanceof HookScreen || open instanceof EntryScreen || open instanceof WorkflowScreen || open instanceof TemplateScreen ? open.list : undefined;
 }
 
 function hasChanged(kind: ResourceInspectorModalKind, sessionId: string, now: ClientRuntimeState, before: ClientRuntimeState): boolean {

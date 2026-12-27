@@ -197,6 +197,11 @@ export function useChatScroll(params: {
     seenRef.current = { top: box.scrollTop, height: box.scrollHeight, view: box.clientHeight };
   }, [look, rowsRef]);
 
+  // Not every browser puts the box back when the chat is shown again after another page
+  useLayoutEffect(() => {
+    if (boxRef.current && seenRef.current.top > 0) boxRef.current.scrollTop = seenRef.current.top;
+  }, []);
+
   useLayoutEffect(() => {
     const before = shownRef.current;
     const place = placeRef.current;

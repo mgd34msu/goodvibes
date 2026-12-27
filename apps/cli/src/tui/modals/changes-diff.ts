@@ -252,6 +252,7 @@ export function buildChangesModal(input: {
   readonly files: readonly ChangedFileEntry[];
   readonly selectedIndex: number;
   readonly diffScrollOffset?: number | undefined;
+  /** Undefined until they are known. */
   readonly recentCommits?: readonly string[] | undefined;
   readonly commentDraft?: string | undefined;
   readonly commitDraft?: string | undefined;
@@ -341,7 +342,7 @@ export function buildChangesModal(input: {
         detail.push({ text: 'Recent commits', style: { fg: tokens.text, bold: true } });
         detail.push({ text: '' });
         for (const c of input.recentCommits.slice(0, 6)) detail.push({ text: c, style: { fg: tokens.textMuted } });
-      } else if (!input.isLoading) {
+      } else if (input.recentCommits && !input.isLoading) {
         detail.push({ text: 'There are no commits yet.', style: { fg: tokens.textFaint } });
       }
       insetLines(frame.canvas, p, p.l, p.top, detail);

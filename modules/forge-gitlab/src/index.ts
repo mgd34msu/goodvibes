@@ -144,7 +144,7 @@ function validateGitLabBaseUrl(raw: string): string {
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
     throw new SignInNeededError(cantBeRead('GITLAB_API_BASE'));
   }
-  const safe = assertSafeServiceBaseUrl(raw, 'GitLab API base');
+  const safe = assertSafeServiceBaseUrl(raw, 'the address of GitLab');
   const parsed = new URL(safe);
   if (parsed.protocol === 'http:') {
     const host = parsed.hostname;
@@ -189,7 +189,7 @@ export class GitLabForgeService {
   private async resolveDestination(rawBase: string): Promise<ResolvedDestination> {
     const safeBase = validateGitLabBaseUrl(rawBase);
     if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
-      return resolveSafeServiceDestination(safeBase, 'GitLab API base', {
+      return resolveSafeServiceDestination(safeBase, 'the address of GitLab', {
         ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
         signal: this.options?.stop,
       });

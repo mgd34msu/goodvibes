@@ -3,10 +3,11 @@
  *
  * A command is kept by its first two words where those are harmless, otherwise as exactly that command;
  * a web page by its site; a file by its real path; any other tool by its target, or by the tool where it has none.
+ * What runs on an SSH host is kept for that host.
  */
 
 import { createHash } from 'node:crypto';
-import { shortTitle } from '@goodvibes/contracts';
+import { shortTitle, type CallHost } from '@goodvibes/contracts';
 import { homedir } from 'node:os';
 import { relative } from 'node:path';
 import { isLongNumber } from '@goodvibes/redaction';
@@ -32,6 +33,8 @@ export interface KeptAnswer {
   readonly pathPrefix?: string | undefined;
   /** Stands for exactly one command, site, file or target. */
   readonly matchKey?: string | undefined;
+  /** The address of the SSH host the command runs on, the only one it counts for. */
+  readonly host?: string | undefined;
 }
 
 const MAX_COVERS_CHARS = 160;
@@ -230,13 +233,22 @@ function byWordsOrPath(req: PolicyRequest): KeptAnswer | undefined {
 }
 
 /**
- * What a longer answer to the card for this request covers.
+ * What a longer answer to the card for this request covers, and with `host` only there.
  * A card a fixed rule caused is kept as exactly this, so the rule still speaks up about anything else.
  */
 export function keptAnswerFor(
   req: PolicyRequest,
   cause: { readonly fixedRule: boolean; readonly deletes: readonly string[] },
+  host?: CallHost,
 ): KeptAnswer {
+  const answer = keptAnywhere(req, cause);
+  if (!host) return answer;
+  const { covers, listedAs } = answer;
+  const there = `on ${shorten(host.name)}`;
+  return { ...answer, host: host.address, covers: `${covers} ${there}`, listedAs: listedAs && `${there} ${listedAs}` };
+}
+
+function keptAnywhere(req: PolicyRequest, cause: Parameters<typeof keptAnswerFor>[1]): KeptAnswer {
   const same = sameThing(req, cause.deletes);
   if (cause.fixedRule || cause.deletes.length > 0) return same;
   const wider = byWordsOrPath(req);

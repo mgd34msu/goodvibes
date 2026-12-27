@@ -544,7 +544,7 @@ export class OperatorMcpServer {
       }
       const parsed = parseToolInput(tool.inputSchema, rec.arguments ?? {});
       if (!parsed.success) {
-        return this.fail(id, MCP_ERROR_CODES.INVALID_PARAMS, `Invalid arguments for ${tool.name}: ${parsed.error.message}`);
+        return this.fail(id, MCP_ERROR_CODES.INVALID_PARAMS, `Invalid arguments for ${tool.name}: ${parsed.problem}`);
       }
       const sessionId = ctx?.sessionId ?? this.defaultSessionId;
       if (ctx?.signal?.aborted) {

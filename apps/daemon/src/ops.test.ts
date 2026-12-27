@@ -315,7 +315,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       });
       const ssrfRes = await ssrfUpdater.checkNow();
       expect(ssrfRes.status).toBe('error');
-      if (ssrfRes.status === 'error') expect(ssrfRes.error).toContain('restricted IP');
+      if (ssrfRes.status === 'error') expect(ssrfRes.error).toContain('never connects there');
 
       // Plaintext HTTP and loopback/RFC1918 feeds are strictly refused
       const httpUpdater = new DaemonAutoUpdater({
@@ -328,7 +328,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       });
       const httpRes = await httpUpdater.checkNow();
       expect(httpRes.status).toBe('error');
-      if (httpRes.status === 'error') expect(httpRes.error).toContain('HTTPS is required');
+      if (httpRes.status === 'error') expect(httpRes.error).toContain('has to begin with https://');
 
       const redirectUpdater = new DaemonAutoUpdater({
         enabled: true,
@@ -340,7 +340,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       });
       const redirRes = await redirectUpdater.checkNow();
       expect(redirRes.status).toBe('error');
-      if (redirRes.status === 'error') expect(redirRes.error).toMatch(/private or metadata|HTTPS is required/i);
+      if (redirRes.status === 'error') expect(redirRes.error).toMatch(/never connects/);
 
       const ghBinPath = join(dir, 'gh-goodvibes');
       writeFileSync(ghBinPath, 'v4.0.0-gh', 'utf8');

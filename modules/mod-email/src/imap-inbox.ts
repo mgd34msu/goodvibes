@@ -5,7 +5,14 @@ import { stripHtmlToText } from '@goodvibes/documents/html-text';
 import { redactKnownValues } from '@goodvibes/redaction';
 import { Pace } from '@goodvibes/sandbox';
 import { assertSignInIsRead, sanitizeInboundHeader } from './headers-and-attachments.ts';
-import { parseImapFetchItems, parseImapSelectMetadata, quoteImapString, withLiteral, type ImapSelectMetadata } from './imap-protocol.ts';
+import {
+  parseImapFetchItems,
+  parseImapSelectMetadata,
+  parseSearchedUids,
+  quoteImapString,
+  withLiteral,
+  type ImapSelectMetadata,
+} from './imap-protocol.ts';
 import {
   fetchWholeText,
   FIRST_TEXT_BYTES,
@@ -477,7 +484,7 @@ async function searchInbox(io: Reader, range: string, words: readonly string[], 
   const { chunks, isOk, status } = await answerTo(io, 'A2S', pass);
   if (!isOk && others.length > 0) return searchInAscii();
   if (!isOk) throw new Error(refusedByServer('did not search the inbox', status));
-  return chunks.flatMap(({ line: found }) => /^\*\s+SEARCH\b([\d\s]*)/i.exec(found)?.[1]?.match(/\d+/g) ?? []).map(Number);
+  return parseSearchedUids(chunks.map((chunk) => chunk.line));
 }
 
 const FIRST_WINDOW = 500;

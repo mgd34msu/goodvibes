@@ -105,6 +105,11 @@ export function parseImapSelectMetadata(lines: readonly string[]): ImapSelectMet
   };
 }
 
+/** The numbers in the answer to a `UID SEARCH`. */
+export function parseSearchedUids(lines: readonly string[]): number[] {
+  return lines.flatMap((line) => /^\*\s+SEARCH\b([\d\s]*)/i.exec(line)?.[1]?.match(/\d+/g) ?? []).map(Number);
+}
+
 /** The size in `{N}` or `{N+}` at `pos`, and where that ends; null when nothing like it stands there. */
 export function readImapLiteralSize(buf: Buffer, pos: number): { readonly size: number; readonly end: number } | null {
   if (buf[pos] !== 0x7b) return null; // '{'

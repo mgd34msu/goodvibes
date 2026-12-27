@@ -282,7 +282,7 @@ describe('MCP project config secret-ref blocking, pin canonicalization, and OAut
           redirectUri: badRedirect,
         });
         expect(oauthRes.ok).toBe(false);
-        expect(rpcErrorMessage(oauthRes)).toMatch(/redirect_uri/i);
+        expect(rpcErrorMessage(oauthRes)).toMatch(/redirect_uri|the address to return to after signing in/i);
       }
     } finally {
       await daemon.stop();

@@ -119,7 +119,7 @@ function validateBitbucketBaseUrl(raw: string): string {
     throw new SignInNeededError(cantBeRead('BITBUCKET_API_BASE'));
   }
   if (!URL.canParse(raw.trim())) throw new SignInNeededError(hasToLookLike('BITBUCKET_API_BASE'));
-  const safe = assertSafeServiceBaseUrl(raw, 'Bitbucket address');
+  const safe = assertSafeServiceBaseUrl(raw, 'the address of Bitbucket');
   const parsed = new URL(safe);
   if (parsed.protocol === 'http:') {
     const host = parsed.hostname;
@@ -209,7 +209,7 @@ export class BitbucketForgeService {
 
   private async resolveDestination(base: string): Promise<ResolvedDestination> {
     if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
-      return resolveSafeServiceDestination(base, 'Bitbucket address', { dnsLookupFn: this.options?.dnsLookupFn, signal: this.options?.stop });
+      return resolveSafeServiceDestination(base, 'the address of Bitbucket', { dnsLookupFn: this.options?.dnsLookupFn, signal: this.options?.stop });
     }
     return { url: new URL(base), addresses: [] };
   }

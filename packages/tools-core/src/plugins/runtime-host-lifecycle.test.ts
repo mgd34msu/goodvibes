@@ -907,7 +907,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
     // Direct helper coverage (timeout, header stripping, SSRF, domain allowlist, method allowlist)
     expect(() =>
       normalizeAndValidatePluginFetchRequest('plug-x', 'http://127.0.0.1:4242/rpc'),
-    ).toThrow(/private or metadata|Blocked/i);
+    ).toThrow(/127\.0\.0\.1 is this computer/);
     expect(() =>
       normalizeAndValidatePluginFetchRequest('plug-x', 'https://example.com/x', { method: 'TRACE' }),
     ).toThrow(/method/i);
@@ -980,7 +980,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
         ).rejects.toThrow(/method/i);
         await expect(
           cmd.execute(JSON.stringify({ url: 'http://169.254.169.254/latest/meta-data/' }), () => {}),
-        ).rejects.toThrow(/private or metadata|Blocked/i);
+        ).rejects.toThrow(/never connects/);
         expect(directCalls).toBe(0);
       } finally {
         inst.dispose();

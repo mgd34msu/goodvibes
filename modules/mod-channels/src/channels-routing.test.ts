@@ -339,7 +339,7 @@ describe('mod-channels', () => {
     // P2-1 #3 & P3-1: ntfy start propagates HTTP 401 and blocks SSRF even with injected fetchImpl
     const ntfyFail = mgr.upsertProfile({ id: 'ch_ntfy_fail', kind: 'ntfy', label: 'Fail', target: 'https://ntfy.example.test/fail' });
     await expect(mgr.startNtfySubscriber(ntfyFail.id)).rejects.toThrow(/HTTP 401/i);
-    await expect(publishNtfy({ topicUrl: 'http://169.254.169.254/latest/meta-data', message: 'x', fetchImpl: fakeFetch })).rejects.toThrow(/private or metadata/i);
+    await expect(publishNtfy({ topicUrl: 'http://169.254.169.254/latest/meta-data', message: 'x', fetchImpl: fakeFetch })).rejects.toThrow(/never connects/);
 
     // P2-3 & P3: ingestWhatsAppWebhook handles malformed JSON cleanly & ingests valid signed webhook end-to-end
     const waProf = mgr.upsertProfile({ id: 'ch_wa', kind: 'whatsapp', label: 'WA', target: '100:15551234567' });
@@ -1298,7 +1298,7 @@ describe('mod-channels', () => {
         },
         onMessage: () => {},
       });
-      await expect(discordRebindLoopback.start()).rejects.toThrow(/restricted IP/i);
+      await expect(discordRebindLoopback.start()).rejects.toThrow(/leads to 127\.0\.0\.1, which is this computer/);
       expect(wsOpened).toBe(false);
 
       const discordRebindImds = new DiscordGatewayClient({
@@ -1311,7 +1311,7 @@ describe('mod-channels', () => {
         },
         onMessage: () => {},
       });
-      await expect(discordRebindImds.start()).rejects.toThrow(/restricted IP/i);
+      await expect(discordRebindImds.start()).rejects.toThrow(/never connects there/);
       expect(wsOpened).toBe(false);
 
       // 2. P1-2: SlackSocketModeClient rejects wss:// URL resolving to 127.0.0.1 or 169.254.169.254 BEFORE opening WebSocket
@@ -1325,7 +1325,7 @@ describe('mod-channels', () => {
         },
         onEvent: () => {},
       });
-      await expect(slackRebind.start()).rejects.toThrow(/restricted IP/i);
+      await expect(slackRebind.start()).rejects.toThrow(/never connects there/);
       expect(wsOpened).toBe(false);
 
       // 3. P1-2: Home Assistant channel send uses default fetch via pinnedHttpRequestAnyAddress
@@ -2428,7 +2428,7 @@ describe('mod-channels', () => {
         db.query(
           'INSERT INTO mod_channel_profiles (id, kind, label, target, enabled, created_at) VALUES (?, ?, ?, ?, 1, ?)',
         ).run(item.id, item.kind, `Legacy ${item.kind}`, item.url, now);
-        await expect(mgr.send(item.id, 'Sensitive alert')).rejects.toThrow(/HTTPS is required/i);
+        await expect(mgr.send(item.id, 'Sensitive alert')).rejects.toThrow(/has to begin with https:/);
       }
       expect(sentUrls.length).toBe(0);
 

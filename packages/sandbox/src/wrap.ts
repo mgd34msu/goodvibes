@@ -64,6 +64,7 @@ import { withNamedGits } from './git-command.ts';
 import type { GitPush } from './git-reports.ts';
 import type { GitSettingsCopy } from './git-settings.ts';
 import { closedInWorktree } from './kept-worktree.ts';
+import { tmpOnMac } from './mac-tmp.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { explainRefusedChanges, explainRefusedSettings, type FoldersNotToChange } from './refused-changes.ts';
@@ -1588,6 +1589,8 @@ export function wrapContainedCommand(
         ? options.privateTmpDir.trim()
         : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
       const id = options.id ?? randomUUID();
+      gitCopies?.noteSandbox(id);
+      const inTmp = sessionFolder ? tmpOnMac(id, sessionFolder, effectivePrivateTmpDir, shownFolders, argv) : undefined;
       const { args, end } = startSeatbelt(rawHome, buildSeatbeltRules(realCwd, Boolean(options.isolateNetwork), rawHome, effectivePrivateTmpDir, {
         id,
         extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.flatMap((git) => (git.writable ? closedIn(git) : []))],
@@ -1609,8 +1612,10 @@ export function wrapContainedCommand(
         ownHome,
         ownProfile,
         isSessionTmp,
+        closedInTmp: inTmp?.closed,
         readOnlyCwd: options.readOnlyCwd,
       }));
+      const endInTmp = inTmp?.begin();
       return applyPostWrapResourceLimits(
         {
           cmd: [
@@ -1618,7 +1623,7 @@ export function wrapContainedCommand(
             ...args,
             '--',
             ...seatbeltStart(options.isCheckedCwd ? realCwd : undefined, {
-              GIT_CONFIG_GLOBAL: gitSettingsFile, ...(ownHome ? {} : browserHome(effectivePrivateTmpDir)), ...gitCommand?.env,
+              GIT_CONFIG_GLOBAL: gitSettingsFile, ...(ownHome ? {} : browserHome(effectivePrivateTmpDir)), ...gitCommand?.env, ...inTmp?.env,
             }, gitCommand?.folder, seatbeltRoFiles),
             ...start,
             ...command,
@@ -1626,8 +1631,10 @@ export function wrapContainedCommand(
           ...release,
           release: onlyOnce(() => {
             end();
+            endInTmp?.();
             return release.release?.() ?? [];
           }),
+          ...(inTmp ? { explain: (said: string) => [...(release.explain?.(said) ?? []), ...inTmp.explain(said)] } : {}),
           id,
           sandboxedWithBwrap: false,
           sandboxBackend: 'seatbelt',

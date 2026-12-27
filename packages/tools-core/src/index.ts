@@ -386,6 +386,8 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly writesPath?: boolean | undefined;
   /** Why a session doesn't get the tool, or with an input why not this call. */
   readonly whyWithheld?: ((sessionId: string, input?: unknown) => string | undefined) | undefined;
+  /** For a tool with commands that run on SSH hosts: on which one this call does. */
+  readonly hostOf?: ModuleToolRegistration['hostOf'];
   /** Finds out what only another computer knows, so that the call is described and judged by it. The call does without when it fails. */
   readonly beforeJudging?: ((input: unknown, signal: AbortSignal | undefined) => Promise<void>) | undefined;
   /**
@@ -1752,6 +1754,7 @@ export class ToolRegistry {
       ...(reg.isRepeatable ? { isRepeatable: true } : {}),
       ...(reg.writesPath ? { writesPath: true } : {}),
       ...(reg.whyWithheld ? { whyWithheld: reg.whyWithheld } : {}),
+      hostOf: reg.hostOf,
       describeActivity: (input, { sessionId, workspaceRoot } = {}) => {
         const path = reg.writesPath ? (input as { readonly path?: unknown }).path : undefined;
         const findFile = (name: string): FoundFile | undefined => (sessionId === undefined || workspaceRoot === undefined ? undefined

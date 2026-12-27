@@ -1,13 +1,14 @@
 import {
   assertSafeServiceBaseUrl,
   BlockedAddressError,
+  CloudAddressError,
   pinnedHttpRequestAnyAddress,
   resolveSafeServiceDestination,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import { APIConnectionError, APIError, APIUserAbortError, TypeSafeError, type Fetch, type SystemOneRequest, type SystemOneResult, type Questions } from './wire-types.ts';
 import type { JudgmentConfig } from './config.ts';
-import { JudgmentContextLimitError, JudgmentError } from './errors.ts';
+import { JUDGMENT_FAILURE_REASONS, JudgmentContextLimitError, JudgmentError } from './errors.ts';
 import { recordingRequestIds } from './request-id.ts';
 import { interruptible, transientStatus } from './retry.ts';
 
@@ -123,6 +124,13 @@ export class PreparedBody {
   constructor(readonly text: string) {}
 }
 
+const LABEL = 'the address of the decision model';
+
+function refusedAddress(err: unknown): JudgmentError {
+  const reason = err instanceof CloudAddressError ? 'cloud-address' : 'target-configuration';
+  return new JudgmentError('invalid-request', JUDGMENT_FAILURE_REASONS[reason], { reason });
+}
+
 /** One wire request, owned by the caller's cancellation/deadline signal. */
 export async function requestWithoutDeadline(
   config: JudgmentConfig, method: 'GET' | 'POST', path: string, signal: AbortSignal,
@@ -136,20 +144,20 @@ export async function requestWithoutDeadline(
   const useRealSocket = !config.fetch || config.fetch === globalThis.fetch;
   let pinnedDest: ResolvedDestination | undefined;
   try {
-    assertSafeServiceBaseUrl(url, 'judgment endpoint');
-  } catch {
-    throw new JudgmentError('invalid-request', 'Blocked unsafe judgment endpoint');
+    assertSafeServiceBaseUrl(url, LABEL);
+  } catch (err) {
+    throw refusedAddress(err);
   }
   if (useRealSocket || config.dnsLookupFn !== undefined) {
     try {
       signal.throwIfAborted();
-      pinnedDest = await resolveSafeServiceDestination(url, 'judgment endpoint', {
+      pinnedDest = await resolveSafeServiceDestination(url, LABEL, {
         ...(config.dnsLookupFn ? { dnsLookupFn: config.dnsLookupFn } : {}),
         signal,
       });
     } catch (err) {
       if (signal.aborted) throw new APIUserAbortError(undefined, { cause: err });
-      if (err instanceof BlockedAddressError) throw new JudgmentError('invalid-request', 'Blocked unsafe judgment endpoint');
+      if (err instanceof BlockedAddressError) throw refusedAddress(err);
       throw new APIConnectionError("the name of the decision model's server was not found", { cause: err });
     }
   }

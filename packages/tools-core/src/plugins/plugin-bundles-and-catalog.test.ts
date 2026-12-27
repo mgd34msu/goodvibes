@@ -709,7 +709,7 @@ describe('Git plugin bundle shallow-fetch fallback & security invariants', () =>
           { kind: 'git', location: 'https://rebind-git.example.test/org/plugin.git', ref: 'main', sha256: expectedSha256 },
           { dnsLookupFn: async () => [{ address: '127.0.0.1' }] },
         ),
-      ).rejects.toThrow(/restricted IP/i);
+      ).rejects.toThrow(/leads to 127\.0\.0\.1, which is this computer/);
 
       // 6. Refspec & option injection payloads are refused
       for (const badRef of ['main:refs/heads/pwn', '+main', '--upload-pack=id', 'main..HEAD', 'HEAD@{0}']) {

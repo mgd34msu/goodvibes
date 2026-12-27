@@ -829,7 +829,7 @@ export function buildProvidersModal(input: {
           style: { fg: tokens.textMuted },
         }, ...(focused.settings ?? []).map((setting) => ({
           text: sanitizeDisplayText(`${setting.label}: ${providerSettingLine(setting)}`),
-          style: { fg: setting.value === undefined ? tokens.warning : tokens.textMuted },
+          style: { fg: setting.value === undefined || setting.problem ? tokens.warning : tokens.textMuted },
         })));
       } else if (focused.localOnly) {
         lines.push({ text: 'It runs on this computer and needs no key.', style: { fg: tokens.textMuted } });

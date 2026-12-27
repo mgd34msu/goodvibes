@@ -317,7 +317,7 @@ function someOf(models: string[]): string[] {
 async function listModelsAt(ctx: ProviderDiscoveryContext, spec: BuiltinProviderSpec, address: string, key: string | undefined): Promise<string[]> {
   try {
     const listed = await readConnectionModels(
-      { address: assertSafeServiceBaseUrl(address, `The address of ${spec.displayName}`), format: spec.protocol, key },
+      { address: assertSafeServiceBaseUrl(address, `the address of ${spec.displayName}`), format: spec.protocol, key },
       { fetchImpl: ctx.fetchImpl, dnsLookupFn: ctx.dnsLookupFn, signal: ctx.signal },
     );
     const models = listed
@@ -363,7 +363,7 @@ async function discoverSubscriptionModels(
         && asRecord(m['policy'])?.['state'] !== 'disabled';
     });
   } else {
-    const dest = await resolveSafeServiceDestination(addressOf(spec, env), `Provider "${spec.id}" baseUrl`, {
+    const dest = await resolveSafeServiceDestination(addressOf(spec, env), `the address of ${spec.displayName}`, {
       ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}),
       signal: ctx.signal,
     });
@@ -543,7 +543,7 @@ export async function resolveLiveProviderEndpoint(
     if (ep && !deferBaseUrlValidation) {
       const willConnect = canReach(ep) || hasBedrockSigV4 || fromCustomResolver;
       if (willConnect) {
-        const dest = await resolveSafeServiceDestination(ep.baseUrl, `Provider endpoint for "${model}"`, {
+        const dest = await resolveSafeServiceDestination(ep.baseUrl, `the address for the model ${model}`, {
           ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}),
           signal,
         });
@@ -554,7 +554,7 @@ export async function resolveLiveProviderEndpoint(
           ...(dest.addresses.length > 0 ? { resolvedAddresses: dest.addresses } : {}),
         };
       } else {
-        const safeBase = assertSafeServiceBaseUrl(ep.baseUrl, `Provider endpoint for "${model}"`);
+        const safeBase = assertSafeServiceBaseUrl(ep.baseUrl, `the address for the model ${model}`);
         ep = { ...ep, baseUrl: safeBase };
       }
     }
@@ -591,12 +591,12 @@ export async function resolveLiveProviderEndpoint(
       const hasAdcConfig = Boolean(env['GOOGLE_APPLICATION_CREDENTIALS']?.trim())
         || existsSync(resolveWellKnownAdcPath(env));
       if (!ep.apiKey && !hasAdcConfig) {
-        const syntaxSafeBase = assertSafeServiceBaseUrl(rawVertexBase, 'Vertex AI base URL');
+        const syntaxSafeBase = assertSafeServiceBaseUrl(rawVertexBase, 'the address of Vertex AI');
         return { ep: { ...ep, baseUrl: syntaxSafeBase, vertexRegion: region }, fromCustomResolver: false };
       }
       const vertexDest = await resolveSafeServiceDestination(
         rawVertexBase,
-        'Vertex AI base URL',
+        'the address of Vertex AI',
         { ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}), signal },
       );
       const vertexBase = `${vertexDest.url.origin}${vertexDest.url.pathname.replace(/\/$/, '')}`;
@@ -739,7 +739,7 @@ function withStatus(
     : read.map((setting): ProviderSetting => (setting.key === VERTEX_PROJECT ? { ...setting, value: signedInTo, from: 'sign-in' } : setting));
   const forOther: KeysAtHand['held'] = key || !keptBack ? undefined : { name: keptBack.name, hold: { why: 'other-server', problem: keptBack.problem } };
   const held = keys?.held ?? forOther;
-  const configured = keys?.isAwaited || (hasAccess && settings.every(({ value }) => value !== undefined));
+  const configured = keys?.isAwaited || (hasAccess && settings.every(({ value, problem }) => value !== undefined && problem === undefined));
   const place = keyPlace ?? (held && (held.name === spec.apiKeyEnv || held.name === spec.altApiKeyEnv) ? placeOf(env, held.name) : undefined);
   return {
     ...spec,

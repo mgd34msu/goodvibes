@@ -15,6 +15,8 @@ export interface ProviderSetting {
   readonly value?: string | undefined;
   /** Where that comes from: typed in, out of the sign-in on this computer, what is used without one, or a variable. */
   readonly from?: 'entered' | 'sign-in' | 'usual' | { readonly variable: string } | undefined;
+  /** Why it can't be that one, in a sentence. */
+  readonly problem?: string | undefined;
 }
 
 /** What signs in at such a provider now: a key, or the sign-in on this computer. Missing when there is neither. */
@@ -54,20 +56,26 @@ export function onlyMissing({ settings = [], access }: {
   readonly settings?: readonly ProviderSetting[] | undefined;
   readonly access?: ProviderAccess | undefined;
 }): string | undefined {
-  const missing = access && settings.find(({ value }) => value === undefined);
-  return missing && `${missing.label} is missing`;
+  if (!access) return undefined;
+  const missing = settings.find(({ value }) => value === undefined);
+  if (missing) return `${missing.label} is missing`;
+  const wrong = settings.find(({ problem }) => problem !== undefined);
+  return wrong && `${wrong.label} is not right`;
 }
 
 /** What was typed in for it, for the field in which it is changed. */
 export const enteredValue = ({ value, from }: ProviderSetting): string => (from === 'entered' ? value ?? '' : '');
 
 /** Which one is used and why, in one line. */
-export function providerSettingLine({ key, value, from }: ProviderSetting): string {
+export function providerSettingLine({ key, value, from, problem }: ProviderSetting): string {
   if (value === undefined) return 'Still missing.';
   if (typeof from === 'object') {
-    const used = `Used now: ${value}, from ${from.variable} where GoodVibes was started.`;
+    const used = problem
+      ? `${problem} It comes from ${from.variable} where GoodVibes was started.`
+      : `Used now: ${value}, from ${from.variable} where GoodVibes was started.`;
     return from.variable === key ? `${used} What you enter here counts once GoodVibes is started without it.` : used;
   }
+  if (problem) return problem;
   switch (from) {
     case 'sign-in': return `Used now: ${value}, from the sign-in on this computer.`;
     case 'usual': return `Used now: ${value}, because none is entered.`;

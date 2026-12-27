@@ -115,6 +115,22 @@ export interface VariableChange {
   readonly isSecret?: boolean | undefined;
 }
 
+/** The program of a chat is an ACP agent that was removed, or never was here. */
+export const noAgentHere = (agent: string): string => `The ACP agent "${agent}" is not set up here.`;
+
+/** The same for a message that such an agent was to answer. */
+export const noAgentFor = (agent: string): string => `${noAgentHere(agent)} Choose another program for this chat, or add the agent under Settings → Providers.`;
+
+/** The same in the settings opened from its chat. */
+export const agentToAddAgain = (agent: string): string => `${noAgentHere(agent)} Add it again, or choose another program for the chat.`;
+
+export const saysNoAgent = (text: string): boolean => /^The ACP agent "[^"\n]{1,100}" is not set up here\. /.test(text);
+
+/** The agent is none of those there are. They have small letters only, also where a chat names one otherwise. */
+export function isAgentGone({ driverId, acpAgentId }: ProgramRef, accounts: readonly ProgramRef[]): boolean {
+  return driverId === 'acp' && acpAgentId !== undefined && !accounts.some((account) => account.acpAgentId === acpAgentId.toLowerCase());
+}
+
 export function sameProgram(a: ProgramRef, b: ProgramRef): boolean {
   return programKey(a.driverId, a.acpAgentId) === programKey(b.driverId, b.acpAgentId);
 }

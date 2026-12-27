@@ -7,10 +7,10 @@ import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { EmailAccountRegistry } from './accounts.ts';
 import { syncGmail } from './gmail-sync.ts';
 import { inMemory } from './headers-and-attachments.ts';
+import { withDrafts } from './imap-drafts.ts';
 import {
   EmailService,
   InboundMailSupervisor,
-  appendDraftViaImap,
   buildImapAppendHeader,
   composeRfc5322Message,
   createEmailModule,
@@ -449,7 +449,7 @@ describe('mod-email', () => {
           tokenEndpoint: 'http://169.254.169.254/latest/meta-data',
           credentials: { refreshToken: 'r', clientId: 'c', expiresAt: 0 },
         }),
-      ).toThrow(/private or metadata/i);
+      ).toThrow(/never connects/);
       expect(() =>
         svc.accounts.registerAccount({
           id: 'plain-http-oauth',
@@ -459,13 +459,13 @@ describe('mod-email', () => {
           tokenEndpoint: 'http://oauth.example.com/token',
           credentials: { refreshToken: 'r', clientId: 'c', expiresAt: 0 },
         }),
-      ).toThrow(/HTTPS is required/i);
+      ).toThrow(/has to begin with https:/);
       // Even if a persisted DB row contains a plaintext http:// tokenEndpoint, resolveFreshAccessToken still rejects it!
       db.query(
         'INSERT INTO mod_email_accounts (id, label, provider, email_address, token_endpoint, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
       ).run('persisted-http-oauth', 'Persisted', 'gmail-oauth', 'persisted@example.test', 'http://oauth.example.com/token', Date.now(), Date.now());
       secrets.set('email.account.persisted-http-oauth', JSON.stringify({ refreshToken: 'r', clientId: 'c', expiresAt: 0 }));
-      await expect(svc.accounts.resolveFreshAccessToken('persisted-http-oauth')).rejects.toThrow(/HTTPS is required/i);
+      await expect(svc.accounts.resolveFreshAccessToken('persisted-http-oauth')).rejects.toThrow(/has to begin with https:/);
 
       // IMAP sync via registered account: decodes RFC2047 + QP, preserves `)` and `* 99 FETCH` in literal body, saves UID cursor!
       svc.accounts.registerAccount({
@@ -1160,7 +1160,7 @@ describe('mod-email', () => {
           imapHost: '169.254.169.254',
           imapPort: 993,
         }),
-      ).toThrow(/metadata/i);
+      ).toThrow(/never connects/);
 
       expect(() =>
         svc.accounts.registerAccount({
@@ -1170,7 +1170,7 @@ describe('mod-email', () => {
           smtpHost: 'metadata.google.internal',
           smtpPort: 587,
         }),
-      ).toThrow(/metadata/i);
+      ).toThrow(/never connects/);
 
       expect(() =>
         svc.accounts.registerAccount({
@@ -1219,7 +1219,7 @@ describe('mod-email', () => {
           imapHost: '169.254.169.254',
           imapPort: 993,
         }),
-      ).rejects.toThrow(/metadata/i);
+      ).rejects.toThrow(/never connects/);
 
       await expect(
         call('email.accounts.register', {
@@ -1229,7 +1229,7 @@ describe('mod-email', () => {
           smtpHost: 'metadata.google.internal',
           smtpPort: 587,
         }),
-      ).rejects.toThrow(/metadata/i);
+      ).rejects.toThrow(/never connects/);
 
       await expect(
         call('email.accounts.register', {
@@ -2134,7 +2134,7 @@ describe('mod-email', () => {
           body: 'hi',
           dnsLookupFn: async () => [{ address: '169.254.169.254' }],
         }),
-      ).rejects.toThrow(/cloud metadata/i);
+      ).rejects.toThrow(/never connects/);
       expect(smtpAcceptedConnection).toBe(false);
 
       // Valid loopback host connects cleanly via pinned lookup (and then stops cleanly on missing STARTTLS)
@@ -2334,20 +2334,19 @@ describe('mod-email', () => {
       ).rejects.toThrow(/longer answer than can be read/i);
       expect(smtpByteSock?.destroyed).toBe(true);
 
+      // This server takes the draft without saying its number
       expect(
-        await appendDraftViaImap({
+        await withDrafts({
           host: 'imap.example.test',
           port: imapPort,
           user: 'me@example.test',
           pass: 'pw',
-          mailbox: 'Drafts',
-          mail: await composeRfc5322Message({ from: 'me@example.test', to: 'you@example.test', subject: 'Draft', body: 'Body' }),
           socketFactory: () => new Promise<net.Socket>((resolve, reject) => {
             const s = net.connect({ host: '127.0.0.1', port: imapPort }, () => resolve(s));
             s.once('error', reject);
           }),
-        }),
-      ).toEqual({ mailbox: 'Drafts', appended: true });
+        }, async (drafts) => drafts.put('Drafts', await composeRfc5322Message({ from: 'me@example.test', to: 'you@example.test', subject: 'Draft', body: 'Body' }))),
+      ).toBeUndefined();
     } finally {
       smtpFloodServer.close();
       smtpByteFloodServer.close();
@@ -2355,7 +2354,7 @@ describe('mod-email', () => {
     }
   });
 
-  test('email.drafts.save riskClass is network, email.attachments.list taints session on inbox emails, and appendDraftViaImap redacts error responses', async () => {
+  test('email.drafts.save riskClass is network, email.attachments.list taints session on inbox emails, and a refused draft shows no password', async () => {
     const db = new Database(':memory:');
     const exposure = new ExposureTracker();
     const taintLedger = new UntrustedContentLedger();
@@ -2461,24 +2460,22 @@ describe('mod-email', () => {
       expect(exposure.isExposed('sess-r21-sent')).toBe(false);
       expect(taintLedger.getSources('sess-r21-sent').length).toBe(0);
 
-      // P3-3: appendDraftViaImap hides the password of the account in both continuation rejection and tagged APPEND errors
-      const connectErrImap = () => new Promise<net.Socket>((resolve, reject) => {
-        const s = net.connect({ host: '127.0.0.1', port: imapErrPort }, () => resolve(s));
-        s.once('error', reject);
-      });
+      // P3-3: the password of the account is hidden in both continuation rejection and tagged APPEND errors
+      const putDraft = () => withDrafts({
+        host: 'imap.example.test',
+        port: imapErrPort,
+        user: 'me@example.test',
+        pass: secretPass,
+        socketFactory: () => new Promise<net.Socket>((resolve, reject) => {
+          const s = net.connect({ host: '127.0.0.1', port: imapErrPort }, () => resolve(s));
+          s.once('error', reject);
+        }),
+      }, async (drafts) => drafts.put('Drafts', await composeRfc5322Message({ from: 'me@example.test', to: 'you@example.test', subject: 'Draft', body: 'Body' })));
 
       mode = 'reject-cont';
       let contErr = '';
       try {
-        await appendDraftViaImap({
-          host: 'imap.example.test',
-          port: imapErrPort,
-          user: 'me@example.test',
-          pass: secretPass,
-          mailbox: 'Drafts',
-          mail: await composeRfc5322Message({ from: 'me@example.test', to: 'you@example.test', subject: 'Draft', body: 'Body' }),
-          socketFactory: connectErrImap,
-        });
+        await putDraft();
       } catch (err) {
         contErr = err instanceof Error ? err.message : String(err);
       }
@@ -2489,15 +2486,7 @@ describe('mod-email', () => {
       mode = 'fail-append';
       let failErr = '';
       try {
-        await appendDraftViaImap({
-          host: 'imap.example.test',
-          port: imapErrPort,
-          user: 'me@example.test',
-          pass: secretPass,
-          mailbox: 'Drafts',
-          mail: await composeRfc5322Message({ from: 'me@example.test', to: 'you@example.test', subject: 'Draft', body: 'Body' }),
-          socketFactory: connectErrImap,
-        });
+        await putDraft();
       } catch (err) {
         failErr = err instanceof Error ? err.message : String(err);
       }

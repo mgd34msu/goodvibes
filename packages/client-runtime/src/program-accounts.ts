@@ -1,6 +1,8 @@
 /** The accounts of the outside programs from a client: what is set for each, and why one takes no message. */
 import {
   isAccountOn,
+  isAgentGone,
+  noAgentHere,
   PUBLIC_AGENTS_URL,
   sameProgram,
   type AccountChange,
@@ -69,7 +71,7 @@ export function accountTrouble(
   projectId: string | undefined,
 ): string | undefined {
   const account = accounts?.find((known) => sameProgram(known, program));
-  if (!account) return undefined;
+  if (!account) return accounts && program.acpAgentId && isAgentGone(program, accounts) ? noAgentHere(program.acpAgentId) : undefined;
   if (!account.isOn) return `${account.name} is off.`;
   if (!isAccountOn(account, projectId)) return `${account.name} is off in this project.`;
   return account.problem && `${account.name} cannot be used. ${account.problem}`;

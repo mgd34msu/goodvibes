@@ -18,7 +18,7 @@ import {
   OUT_OF_MEMORY,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
-  removeTreeSync,
+  removeIfPossible,
   resolvePathThroughSymlinks,
   resolveSafeServiceDestination,
   signalCommand,
@@ -869,7 +869,7 @@ async function resolveSseEndpointDestination(
       `The MCP server at ${base.origin} wants its messages at another address, and yours only go to it: ${resolved.origin}${resolved.pathname}`,
     );
   }
-  return resolveSafeServiceDestination(resolved.toString(), 'MCP server message address', {
+  return resolveSafeServiceDestination(resolved.toString(), 'the address for messages to the MCP server', {
     allowQuery: true,
     preserveTrailingSlash: true,
     ...(dnsLookupFn
@@ -997,8 +997,7 @@ export class McpStdioPluginClient extends McpClientBase {
     const makeTmpDir = (): string => mkdtempSync(join(tmpdir(), 'gv-mcp-'));
     let mcpTmpDir = sessionFolder ? undefined : makeTmpDir();
     const removeTmpDir = (): void => {
-      if (!mcpTmpDir) return;
-      try { removeTreeSync(mcpTmpDir); } catch { /* ignore */ }
+      if (mcpTmpDir) removeIfPossible(mcpTmpDir);
       mcpTmpDir = undefined;
     };
     let release: (() => readonly string[]) | undefined;
@@ -1342,7 +1341,7 @@ export class McpHttpSseClient extends McpClientBase {
     this.sseAbort?.abort();
     const abort = new AbortController();
     this.sseAbort = abort;
-    const sseDest = await resolveSafeServiceDestination(raw, `MCP server "${this.config.id}" URL`, {
+    const sseDest = await resolveSafeServiceDestination(raw, `the address of the MCP server "${this.config.id}"`, {
       allowQuery: true,
       preserveTrailingSlash: true,
       ...(this.config.dnsLookupFn
@@ -1592,7 +1591,7 @@ export class McpHttpSseClient extends McpClientBase {
       throw new Error(`MCP server "${this.config.id}" is not started`);
     }
     const signal = AbortSignal.any([abort.signal, tooLate]);
-    const dest = await resolveSafeServiceDestination(endpoint, `MCP server "${this.config.id}" endpoint`, {
+    const dest = await resolveSafeServiceDestination(endpoint, `the address for messages to the MCP server "${this.config.id}"`, {
       allowQuery: true,
       preserveTrailingSlash: true,
       ...(this.config.dnsLookupFn
@@ -1796,7 +1795,7 @@ export class McpHttpClient extends McpClientBase {
   private async resolveDestination(signal: AbortSignal): Promise<ResolvedDestination> {
     const raw = this.config.url?.trim();
     if (!raw) throw new Error(`MCP server "${this.config.id}" url is empty`);
-    return resolveSafeServiceDestination(raw, `MCP server "${this.config.id}" URL`, {
+    return resolveSafeServiceDestination(raw, `the address of the MCP server "${this.config.id}"`, {
       allowQuery: true,
       preserveTrailingSlash: true,
       ...(this.config.dnsLookupFn

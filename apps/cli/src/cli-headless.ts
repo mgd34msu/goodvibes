@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { approvalChoices, isNotReached, isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { addCosts, ApprovalAnswerSchema, firstChars, NOTHING_SHOWN, pluginScreenAfter, PURCHASE_TOOL, saysKeyIsForOther, saysKeyNotGiven, saysNoKeyYet, saysNoProvider, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type PluginQuestion, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
+import { addCosts, ApprovalAnswerSchema, firstChars, NOTHING_SHOWN, pluginScreenAfter, PURCHASE_TOOL, saysKeyIsForOther, saysKeyNotGiven, saysNoAgent, saysNoKeyYet, saysNoProvider, saysProviderSetting, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type PluginQuestion, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { runningService } from './cli-daemon-bootstrap.ts';
 import {
@@ -506,6 +506,8 @@ export function classifyTurnFailureStopReason(errorMessage: string): HeadlessSto
     || saysKeyNotGiven(errorMessage)
     || saysKeyIsForOther(errorMessage)
     || saysNoProvider(errorMessage)
+    || saysNoAgent(errorMessage)
+    || saysProviderSetting(errorMessage)
     || lower.includes(' refused the key')
     || lower.includes(' refused the sign-in')
     || lower.includes('preflight')

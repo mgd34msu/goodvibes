@@ -38,7 +38,7 @@ export async function resolveSafeMailDestination(
 ): Promise<{ readonly host: string; readonly addresses: readonly string[] }> {
   const clean = host.trim();
   if (!clean || /[\s/\\@:?#]/.test(clean)) throw notAMailServer(clean, label);
-  const dest = await resolveSafeServiceDestination(`https://${clean}`, `${label} host`, {
+  const dest = await resolveSafeServiceDestination(`https://${clean}`, `the address of the ${label} server`, {
     ...(dnsLookupFn ? { dnsLookupFn } : {}),
     signal,
   });

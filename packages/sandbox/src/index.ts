@@ -6,9 +6,11 @@ export {
   assertSafeServiceBaseUrl,
   assertSafeServiceBaseUrlResolved,
   BlockedAddressError,
+  CloudAddressError,
   isCloudMetadataHost,
   isRestrictedHost,
   NoAnswerError,
+  onlyToTheInternet,
   ONLY_TO_SAVE,
   openSafePublic,
   pinnedHttpRequest,
@@ -254,7 +256,7 @@ export { memoryBelow } from './memory-use.ts';
 export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';
 export { answerConnection, headerOf, type AskedRequest, type HeaderLines, type OwnAnswer, type PassedOn } from './passed-on.ts';
 export { pinnedHttp2Request } from './http2-request.ts';
-export { isRefused } from './rights.ts';
+export { isRefused, removeIfPossible } from './rights.ts';
 export { requestUntilSilent, SILENCE_MS } from './until-silent.ts';
 export { mayHaveArrived, requestFromService, requestsToOther, whyServiceFailed } from './service-request.ts';
 export {

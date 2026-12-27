@@ -263,6 +263,7 @@ export {
   hasRoom,
   IncomingMessage,
   KeptInMemory,
+  readFittingJson,
   readFittingText,
   SseFrameParser,
   type ParsedSseEvent,

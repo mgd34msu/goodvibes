@@ -1,5 +1,5 @@
 import { PageTrail, readUtf8Or } from '@goodvibes/contracts';
-import { readBoundedJsonStrict } from '@goodvibes/sandbox';
+import { readBoundedJsonStrict, readFittingJson } from '@goodvibes/sandbox';
 import type { AccountRequest } from './api-attachments.ts';
 import type { EmailFolder } from './headers-and-attachments.ts';
 import { extractCanonicalEmailAddress } from './inbound-supervisor.ts';
@@ -8,7 +8,6 @@ import { notGiven } from './mail-handover.ts';
 import {
   cutText,
   MailTextError,
-  MAX_LIST_BYTES,
   MAX_TEXT_BYTES,
   noteMissing,
   readLongTextJson,
@@ -243,8 +242,7 @@ export async function fetchGmailMail(
         await metaResp.body?.cancel().catch(() => {});
         return metaResp.status === 404 ? 'gone' : 'failed';
       }
-      // The header of a mail to thousands of people is long.
-      mail = (await readBoundedJsonStrict(metaResp, MAX_LIST_BYTES, 'Gmail')) as GmailMessageJson;
+      mail = (await readFittingJson(metaResp, 'Gmail')) as GmailMessageJson;
     } catch {
       return 'failed';
     }
@@ -287,7 +285,7 @@ async function* gmailPages(
       maxResults: String(LIST_PAGE_SIZE), ...list, ...(pageToken ? { pageToken } : {}),
     })}`);
     if (!resp.ok) throw await notGiven('Gmail', of === 'drafts' ? 'the list of drafts' : 'the list of mails', resp);
-    const page = (await readBoundedJsonStrict(resp, MAX_LIST_BYTES, 'Gmail')) as GmailPage;
+    const page = (await readFittingJson(resp, 'Gmail')) as GmailPage;
     pageToken = page.nextPageToken;
     yield page;
     if (!pageToken) return;

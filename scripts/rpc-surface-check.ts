@@ -127,6 +127,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'channels.delegated.resolve': 'admin',
   'channels.discord.startGateway': 'internal',
   'channels.discord.stopGateway': 'internal',
+  'channels.dlq.discard': 'admin',
   'channels.dlq.list': 'admin',
   'channels.dlq.replay': 'admin',
   'channels.extended.configure': 'ui',

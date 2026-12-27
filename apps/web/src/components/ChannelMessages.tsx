@@ -2,6 +2,7 @@
 import { useState, type ReactNode } from 'react';
 import {
   decideHeldMessage,
+  dropUndelivered,
   heldMessages,
   sendMessageAgain,
   undeliveredMessages,
@@ -148,6 +149,10 @@ export function UndeliveredMessages(props: PanelProps) {
       onNotify(`Sent to ${channelName(message.channelId)}`, 'success');
     }).finally(() => load({ isChanged: true }));
   };
+  const drop = ({ id, channelId }: UndeliveredMessage): void => {
+    void run((c) => dropUndelivered(callOf(c), id), () => onNotify(`The message to ${channelName(channelId)} won't be sent`, 'success'))
+      .finally(() => load({ isChanged: true }));
+  };
   return (
     <div className="gv-card" data-testid="channel-dlq-panel">
       <div className="gv-row-between">
@@ -158,11 +163,14 @@ export function UndeliveredMessages(props: PanelProps) {
         {(message) => (
           <div key={message.id} className="gv-row-between" style={{ gap: 8, fontSize: 12 }}>
             <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-              <strong>{channelName(message.channelId)}</strong> · <span className="gv-muted">{message.originalTarget} · {new Date(message.createdAt).toLocaleString()}</span>
+              <strong>{channelName(message.channelId)}</strong> · <span className="gv-muted">{message.originalTarget && `${message.originalTarget} · `}{new Date(message.createdAt).toLocaleString()}</span>
               <div>{message.errorReason}</div>
               <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><LongText text={message.text} chars={TEXT_CHARS} /></div>
             </div>
-            <button type="button" className="gv-btn gv-btn-accent" style={{ flexShrink: 0 }} onClick={() => sendAgain(message)}>Send Again</button>
+            <div className="gv-row" style={{ gap: 4, flexShrink: 0 }}>
+              <button type="button" className="gv-btn gv-btn-accent" onClick={() => sendAgain(message)}>Send Again</button>
+              <button type="button" className="gv-btn" onClick={() => drop(message)}>Don't Send</button>
+            </div>
           </div>
         )}
       </WaitingList>

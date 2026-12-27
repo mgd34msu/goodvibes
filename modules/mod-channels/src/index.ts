@@ -16,7 +16,7 @@ import { MOD_CHANNELS_PROFILES_MIGRATIONS } from './migrations.ts';
 import { DiscordGatewayClient } from './discord-gateway.ts';
 import { albumSaid, ArrivedFileSchema, contentOf, FileLaterError, inWords, ntfySaid, slackSaid, type ArrivedFile, type FileAsking, type Said } from './arrived-files.ts';
 export type { ArrivedFile } from './arrived-files.ts';
-import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hashChannelTarget, type ChannelHealthAnnouncement } from './dlq-health.ts';
+import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hashChannelTarget, type ChannelDeadLetterRecord, type ChannelHealthAnnouncement } from './dlq-health.ts';
 import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeassistant-chat.ts';
 import { AccountCodeUsedError, AccountNotAddedError, DuplicateMessageError, accountCodeIn, accountId, isDroppedInbound, isKnownAccount, needsKnownAccount, newAccountCode } from './own-accounts.ts';
 import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-marks.ts';
@@ -3294,7 +3294,7 @@ export class ChannelManager implements MessageTaker {
   keepUndelivered(channelId: string, text: string, errorReason: string): void {
     const target = this.getRawProfile(channelId)?.target;
     if (target === undefined) return;
-    this.dlq.enqueue({ channelId, maskedTarget: maskChannelTarget(target, extractTargetSecrets(target)), rawTarget: target, text, errorReason });
+    this.dlq.enqueue({ channelId, maskedTarget: maskChannelTarget(target), rawTarget: target, text, errorReason });
     this.onChanged?.();
   }
 
@@ -3368,7 +3368,7 @@ export class ChannelManager implements MessageTaker {
       if (isKept && !(isCutShort && opts.onMessage)) {
         this.dlq.enqueue({
           channelId: profile.id,
-          maskedTarget: maskChannelTarget(profile.target, errorSecrets),
+          maskedTarget: maskChannelTarget(profile.target),
           rawTarget: profile.target,
           text: rest,
           errorReason: error,
@@ -3657,11 +3657,8 @@ export class ChannelManager implements MessageTaker {
     return finalize(record(delivery));
   }
 
-  /**
-   * Sends a message that did not arrive once more. When the channel has another address than when it was written, it
-   * goes there only with `toCurrent`: the person may have meant it for whoever was at the former one.
-   */
-  async replayDeadLetter(dlqId: string, options?: { readonly toCurrent?: boolean | undefined; readonly stop?: AbortSignal | undefined }): Promise<Delivery> {
+  /** A message that did not arrive and that the user can still decide on. */
+  private waitingDeadLetter(dlqId: string): ChannelDeadLetterRecord {
     if (this.disposed) {
       throw new Error('ChannelManager has been disposed');
     }
@@ -3672,6 +3669,21 @@ export class ChannelManager implements MessageTaker {
     if (!item || item.status !== 'queued') {
       throw new Error('This message was already sent, or it is no longer kept.');
     }
+    return item;
+  }
+
+  /** A message that did not arrive is not to be sent any more. */
+  discardDeadLetter(dlqId: string): void {
+    this.dlq.discard(this.waitingDeadLetter(dlqId).id);
+    this.onChanged?.();
+  }
+
+  /**
+   * Sends a message that did not arrive once more. When the channel has another address than when it was written, it
+   * goes there only with `toCurrent`: the person may have meant it for whoever was at the former one.
+   */
+  async replayDeadLetter(dlqId: string, options?: { readonly toCurrent?: boolean | undefined; readonly stop?: AbortSignal | undefined }): Promise<Delivery> {
+    const item = this.waitingDeadLetter(dlqId);
     const profile = this.getRawProfile(item.channelId);
     if (!profile) throw new Error(CHANNEL_IS_GONE);
     if (hashChannelTarget(profile.target) !== item.originalTargetHash && !options?.toCurrent) {
@@ -3805,7 +3817,7 @@ export function createChannelsModule(
       capabilities: [
         'channels.upsertProfile', 'channels.listProfiles', 'channels.removeProfile', 'channels.createAccountCode', 'channels.receiveInbound', 'channels.pollTelegram',
         'channels.telegram.startPolling', 'channels.telegram.stopPolling',
-        'channels.send', 'channels.dlq.list', 'channels.dlq.replay', 'channels.health.list',
+        'channels.send', 'channels.dlq.list', 'channels.dlq.replay', 'channels.dlq.discard', 'channels.health.list',
         'channels.delegated.list', 'channels.delegated.resolve', 'channels.homeassistant.turn',
         'channels.slack.startSocket', 'channels.slack.stopSocket', 'channels.slack.verifyWebhook',
         'channels.discord.startGateway', 'channels.discord.stopGateway',
@@ -3963,6 +3975,17 @@ export function createChannelsModule(
         handler: async (p, call) => {
           assertOwnerSession();
           return outcomeOf(await getManager().replayDeadLetter(p.id, { toCurrent: p.toCurrent, stop: call?.signal }));
+        },
+      });
+      ctx.registerRpc({
+        method: 'channels.dlq.discard',
+        riskClass: 'admin',
+        description: 'Take a message that did not arrive out of those that wait to be sent again, so that it is never sent',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => {
+          assertOwnerSession();
+          getManager().discardDeadLetter(p.id);
+          return { discarded: true };
         },
       });
       ctx.registerRpc({

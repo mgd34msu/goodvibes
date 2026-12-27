@@ -1,5 +1,5 @@
 /** Rooms, conversations that several agents are asked from: how the apps read and change them, and what they say about it. */
-import { DRIVER_IDS, type DriverId, type RoomMessage, type RoomParticipant, type RoomRecord } from '@goodvibes/contracts';
+import { DRIVER_IDS, notAskedByReason, type DriverId, type NotAsked, type RoomMessage, type RoomParticipant, type RoomRecord } from '@goodvibes/contracts';
 import type { ProgramRpcCall } from './program-models.ts';
 
 export const ABOUT_ROOMS = 'In a room you ask several agents in one conversation: write @ and the name of the one that should answer. Each answers in a chat of its own.';
@@ -26,10 +26,12 @@ export async function loadRooms(
   return { items: rooms, total };
 }
 
-/** A room with its newest messages, or with those before one of them. */
-export async function loadRoom(call: ProgramRpcCall, roomId: string, before?: RoomMessage): Promise<RoomPage> {
-  return await call('rooms.get', { roomId, limit: MESSAGES_AT_ONCE, ...(before ? { beforeMessageId: before.id } : {}) }) as RoomPage;
-}
+/** Asks for a room with its newest messages, or with those before one of them. The answer is a `RoomPage`. */
+export const askForRoom = (roomId: string, before?: RoomMessage): readonly [method: string, params: Record<string, unknown>] =>
+  ['rooms.get', { roomId, limit: MESSAGES_AT_ONCE, ...(before ? { beforeMessageId: before.id } : {}) }];
+
+export const loadRoom = async (call: ProgramRpcCall, roomId: string, before?: RoomMessage): Promise<RoomPage> =>
+  await call(...askForRoom(roomId, before)) as RoomPage;
 
 /** The newest messages, with the older ones that are shown already when nothing is missing between them. */
 export function withNewest(before: RoomPage | undefined, now: RoomPage): RoomPage {
@@ -85,7 +87,7 @@ export async function joinRoom(call: ProgramRpcCall, roomId: string): Promise<st
 export async function writeInRoom(call: ProgramRpcCall, room: RoomRecord, text: string): Promise<{ readonly said: string; readonly isPartly: boolean }> {
   const { triggeredAgents, notAsked } = await call('rooms.postMessage', { roomId: room.id, content: text.trim() }) as {
     readonly triggeredAgents: ReadonlyArray<{ readonly agentId: string }>;
-    readonly notAsked: ReadonlyArray<{ readonly displayName: string; readonly reason: string }>;
+    readonly notAsked: readonly NotAsked[];
   };
   const agents = agentsIn(room);
   const names = triggeredAgents.map(({ agentId }) => agents.find(({ id }) => id === agentId)?.displayName ?? 'an agent');
@@ -93,7 +95,7 @@ export async function writeInRoom(call: ProgramRpcCall, room: RoomRecord, text: 
     ? `Sent. ${names.join(', ')} ${names.length === 1 ? 'answers in its own chat' : 'answer in their own chats'}.`
     : agents.length > 0 && notAsked.length === 0 ? 'Written down. No agent was asked: write @ and its name for that.' : 'Written down.';
   return {
-    said: [said, ...notAsked.map(({ displayName, reason }) => `${displayName} did not get the message: ${reason}`)].join(' '),
+    said: [said, ...notAskedByReason(notAsked).map(({ who, reason }) => `${who} did not get the message: ${reason}`)].join(' '),
     isPartly: notAsked.length > 0,
   };
 }

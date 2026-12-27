@@ -123,6 +123,15 @@ const MOD_CALENDAR_V6_ACCOUNTS = `
   INSERT OR IGNORE INTO mod_calendar_lists (source, read_at) SELECT id, 0 FROM mod_calendar_accounts;
 `;
 
+// Which times of a calendar are here. Those at Google and Microsoft are read again once: past events were left out before.
+const MOD_CALENDAR_V7_KEPT = `
+  ALTER TABLE mod_calendar_sync_marks ADD COLUMN kept_json TEXT;
+  UPDATE mod_calendar_sync_marks SET mark = NULL WHERE source = '@google';
+`;
+const MOD_CALENDAR_V7_ACCOUNTS = `
+  UPDATE mod_calendar_sync_marks SET mark = NULL WHERE source IN (SELECT id FROM mod_calendar_accounts WHERE provider <> 'caldav');
+`;
+
 export function hasTable(db: Database, name: string): boolean {
   return db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== null;
 }
@@ -194,6 +203,15 @@ export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db: Database): void {
       runStatements(db, `${MOD_CALENDAR_V6_CALENDARS_DDL}\n${MOD_CALENDAR_V6_MARKS}`);
       if (hasTable(db, 'mod_calendar_accounts')) runStatements(db, MOD_CALENDAR_V6_ACCOUNTS);
+    },
+  },
+  {
+    version: 7,
+    name: 'mod_calendar_v7_times_that_are_kept',
+    checksumSource: `${MOD_CALENDAR_V7_KEPT}\n${MOD_CALENDAR_V7_ACCOUNTS}`,
+    up(db: Database): void {
+      runStatements(db, MOD_CALENDAR_V7_KEPT);
+      if (hasTable(db, 'mod_calendar_accounts')) runStatements(db, MOD_CALENDAR_V7_ACCOUNTS);
     },
   },
 ];

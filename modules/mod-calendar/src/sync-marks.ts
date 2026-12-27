@@ -1,5 +1,6 @@
 /** How far each other calendar was read, so that a sync with nothing new costs one small request. */
 import type { Database } from 'bun:sqlite';
+import type { Stretch } from './stretches.ts';
 
 /** A calendar the owner has at Google, Microsoft or a CalDAV server. */
 export interface SyncedCalendar {
@@ -13,10 +14,12 @@ export interface SyncedCalendar {
 export interface SyncMark {
   /** What the other side is asked with for what has changed since. */
   readonly mark: string | null;
-  /** When all of it was read. */
+  /** When it was read. */
   readonly readAt: number;
   /** When it was last seen to be in step. */
   readonly syncedAt: number | null;
+  /** The times in which everything it has is here and kept up to date. */
+  readonly kept: readonly Stretch[];
 }
 
 /** The calendars that are set up through secrets or environment values instead of an account. No account can have such an id. */
@@ -40,18 +43,22 @@ export class SyncMarks {
   constructor(private readonly db: Database) {}
 
   get({ source, calendarId, address }: SyncedCalendar): SyncMark | null {
-    return this.db.query<SyncMark, [string, string, string]>(
-      `SELECT mark, read_at AS readAt, synced_at AS syncedAt FROM mod_calendar_sync_marks
+    const row = this.db.query<Omit<SyncMark, 'kept'> & { readonly keptJson: string | null }, [string, string, string]>(
+      `SELECT mark, read_at AS readAt, synced_at AS syncedAt, kept_json AS keptJson FROM mod_calendar_sync_marks
         WHERE source = ? AND calendar_id = ? AND address = ?`,
     ).get(source, calendarId, address);
+    if (!row) return null;
+    const { keptJson, ...mark } = row;
+    return { ...mark, kept: (JSON.parse(keptJson ?? '[]') as Array<[number, number]>).map(([fromMs, toMs]) => ({ fromMs, toMs })) };
   }
 
-  /** All of the calendar was read. An older mark can stay: with it, at most too much counts as changed. */
-  wasRead(calendar: SyncedCalendar, mark = this.get(calendar)?.mark ?? null, at = Date.now()): void {
+  /** The calendar was read, in the times that are `kept`. An older mark can stay: with it, at most too much counts as changed. */
+  wasRead(calendar: SyncedCalendar, kept: readonly Stretch[], mark = this.get(calendar)?.mark ?? null, at = Date.now()): void {
     this.db.query(
-      `INSERT INTO mod_calendar_sync_marks (source, calendar_id, address, mark, read_at, synced_at) VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT (source, calendar_id, address) DO UPDATE SET mark = excluded.mark, read_at = excluded.read_at, synced_at = excluded.synced_at`,
-    ).run(calendar.source, calendar.calendarId, calendar.address, mark, at, at);
+      `INSERT INTO mod_calendar_sync_marks (source, calendar_id, address, mark, read_at, synced_at, kept_json) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (source, calendar_id, address)
+        DO UPDATE SET mark = excluded.mark, read_at = excluded.read_at, synced_at = excluded.synced_at, kept_json = excluded.kept_json`,
+    ).run(calendar.source, calendar.calendarId, calendar.address, mark, at, at, JSON.stringify(kept.map(({ fromMs, toMs }) => [fromMs, toMs])));
   }
 
   /** The other side has nothing new. */

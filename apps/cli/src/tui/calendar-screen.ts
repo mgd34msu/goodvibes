@@ -25,6 +25,7 @@ import {
   loadCalendarEvents,
   loadCalendars,
   localDateTimeInput,
+  notReadText,
   oneCalendarText,
   REMOVING_CALENDAR,
   repeatProblem,
@@ -39,6 +40,7 @@ import {
   type CalendarAccountDraft,
   type CalendarEvent,
   type CalendarFeed,
+  type CalendarNotRead,
   type Calendars,
   type CalendarSyncState,
   type CalendarWithoutAccount,
@@ -74,6 +76,9 @@ interface Month {
   readonly events?: readonly CalendarEvent[] | undefined;
   readonly days: readonly Row[];
   readonly hasEventToday?: boolean | undefined;
+  /** Connected calendars are still asked for more of it. */
+  readonly isPartial?: boolean | undefined;
+  readonly notRead?: readonly CalendarNotRead[] | undefined;
   readonly problem?: string | undefined;
 }
 
@@ -149,21 +154,22 @@ class CalendarScreen extends PagesScreen<Page> {
     this.actions.closeModal(null);
   }
 
-  /** Reads the month that is shown. */
-  private async load(): Promise<void> {
+  /** Reads the month that is shown: what is here, and then what connected calendars have besides. Nothing waits for that. */
+  private async load(isWhole = false): Promise<void> {
     const { first } = this.month;
     const isShown = (): boolean => !this.isOver() && this.month.first === first;
     try {
-      const events = await withModule(this.tui, MODULE, () => (
-        loadCalendarEvents(this.client, first.toISOString(), new Date(monthAt(first, 1).getTime() - 1).toISOString())
+      const { events, isPartial, notRead } = await withModule(this.tui, MODULE, () => (
+        loadCalendarEvents(this.client, first.toISOString(), new Date(monthAt(first, 1).getTime() - 1).toISOString(), isWhole)
       ));
       if (!isShown()) return;
       const isFirstLook = this.month.events === undefined;
-      this.keepingRows(() => { this.month = this.monthOf(first, events); });
+      this.keepingRows(() => { this.month = { ...this.monthOf(first, events), isPartial, notRead: isPartial ? this.month.notRead : notRead }; });
       if (isFirstLook) this.toNextEvent();
+      if (isPartial) void this.load(true);
     } catch (err) {
       const problem = whyNotLoaded(err);
-      if (isShown()) this.keepingRows(() => { this.month = { ...this.month, problem }; });
+      if (isShown()) this.keepingRows(() => { this.month = { ...this.month, isPartial: false, problem }; });
     }
   }
 
@@ -318,14 +324,16 @@ class CalendarScreen extends PagesScreen<Page> {
   }
 
   private monthView(): View {
-    const { first, events, days, hasEventToday, problem } = this.month;
+    const { first, events, days, hasEventToday, isPartial = events === undefined, notRead = [], problem } = this.month;
     const isThisMonth = first.getTime() === thisMonth().getTime();
-    const count = events ? ` · ${events.length} event${events.length === 1 ? '' : 's'}` : problem === undefined ? ' · Loading…' : '';
+    const areAllHere = !isPartial && notRead.length === 0;
+    const count = events && (events.length > 0 || areAllHere) ? ` · ${events.length} event${events.length === 1 ? '' : 's'}` : '';
     return {
       title: '',
       lines: [
-        { text: `${MONTH.format(first)}${count}` },
-        ...(events && isThisMonth && !hasEventToday ? [{ text: `Nothing today, ${DAY.format(new Date())}.` }] : []),
+        { text: `${MONTH.format(first)}${count}${isPartial && problem === undefined ? ' · Loading…' : ''}` },
+        ...(events && areAllHere && isThisMonth && !hasEventToday ? [{ text: `Nothing today, ${DAY.format(new Date())}.` }] : []),
+        ...notRead.map((missing) => ({ text: notReadText(missing), isWarning: true })),
         ...(problem === undefined ? [] : [{ text: whyNotDone('The events could not be loaded', problem), isWarning: true }]),
       ],
       rows: [

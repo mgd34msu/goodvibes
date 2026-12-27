@@ -73,6 +73,7 @@ export * from './usage.ts';
 export * from './workflow-deleting.ts';
 export * from './worktrees.ts';
 export * from './core-records.ts';
+export { compareLines } from './compare-lines.ts';
 export * from './tool-output.ts';
 export * from './typed-answers.ts';
 export * from './paged-list.ts';

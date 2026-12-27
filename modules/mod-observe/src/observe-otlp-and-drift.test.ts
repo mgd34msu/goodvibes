@@ -637,7 +637,8 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
       });
       redirectExporter.enqueue('metrics', { resourceMetrics: [] });
       const redirRes = await redirectExporter.flush();
-      expect(redirRes).toEqual({ exported: 0, failed: 1 });
+      expect(redirRes).toEqual({ exported: 0, failed: 0 });
+      expect(redirectExporter.status().queuedItems).toBe(1);
       expect(redirectExporter.status().lastError).toBe(`127.0.0.1:${server.port} sends to another address (HTTP 302). Enter that one instead.`);
       expect(redirectHits).toBe(1);
       expect(received.filter((r) => r.path === '/ok/v1/metrics')).toHaveLength(1);
@@ -664,7 +665,7 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
       });
       rebindExporter.enqueue('metrics', { resourceMetrics: [] });
       const rebindRes = await rebindExporter.flush();
-      expect(rebindRes).toEqual({ exported: 0, failed: 1 });
+      expect(rebindRes).toEqual({ exported: 0, failed: 0 });
       expect(lookupCount).toBe(2);
       expect(rebindHits).toBe(1);
       expect(rebindExporter.status().lastError).toMatch(/metadata|blocked/i);

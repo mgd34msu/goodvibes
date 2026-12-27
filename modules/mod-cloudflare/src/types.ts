@@ -23,6 +23,13 @@ export class CloudflareControlPlaneError extends Error {
   }
 }
 
+/** Nothing is begun any more once this is over, and what had been begun ends with it. */
+export const cloudflareIsOver = (): CloudflareControlPlaneError => new CloudflareControlPlaneError(
+  'This was not done, because Cloudflare was switched off in GoodVibes in the meantime, or GoodVibes is stopping.',
+  'CLOUDFLARE_MANAGER_DISPOSED',
+  409,
+);
+
 export type CloudflareProvisionStepStatus = 'ok' | 'skipped' | 'warning';
 
 export interface CloudflareProvisionStep {

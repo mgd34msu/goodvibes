@@ -8,6 +8,7 @@ import { assertValidDnsRecordName, normalizeHostname } from './hostnames.ts';
 import { CloudflareControlPlaneManager, type CloudflareManagerOptions } from './manager.ts';
 import {
   CloudflareControlPlaneError,
+  cloudflareIsOver,
   type CloudflareAccessPolicyChanges,
   type CloudflareAccessPolicyInput,
   type CloudflareDnsRecord,
@@ -237,13 +238,7 @@ export function createCloudflareModule(
   let disposed = false;
 
   const getService = (): CloudflareService => {
-    if (disposed) {
-      throw new CloudflareControlPlaneError(
-        'mod-cloudflare has been disposed',
-        'CLOUDFLARE_MANAGER_DISPOSED',
-        409,
-      );
-    }
+    if (disposed) throw cloudflareIsOver();
     if (!activeService) {
       const mOpts = options?.managerOptions;
       activeService = new CloudflareService(mOpts?.fetchImpl ?? fetch, mOpts?.env ?? process.env, {

@@ -19,6 +19,7 @@ import {
 } from './token-resolvers.ts';
 import {
   CloudflareControlPlaneError,
+  cloudflareIsOver,
   type CloudflareAccessJwtVerifyResult,
   type CloudflareControlPlaneStatus,
   type CloudflareTunnelConnectorStatus,
@@ -249,13 +250,7 @@ export async function startConnectorOperation(
   ctx: CloudflareManagerRuntimeContext,
   input?: { readonly tunnelId?: string | undefined; readonly token?: string | undefined },
 ): Promise<CloudflareTunnelConnectorStatus> {
-  if (ctx.isDisposed()) {
-    throw new CloudflareControlPlaneError(
-      'Cannot start cloudflared connector after CloudflareControlPlaneManager has been disposed.',
-      'CLOUDFLARE_MANAGER_DISPOSED',
-      409,
-    );
-  }
+  if (ctx.isDisposed()) throw cloudflareIsOver();
   const config = ctx.state.readConfig();
   const provisioned = ctx.state.readProvisioned();
   const sameAccountProvisioned =
@@ -289,13 +284,7 @@ export async function startConnectorOperation(
   }
   const tunnelId = cleanString(input?.tunnelId) || config.tunnelId;
   const token = cleanString(input?.token) || (await resolveTunnelToken(buildTokenResolverContext(ctx))).value || '';
-  if (ctx.isDisposed()) {
-    throw new CloudflareControlPlaneError(
-      'Cannot start cloudflared connector after CloudflareControlPlaneManager has been disposed.',
-      'CLOUDFLARE_MANAGER_DISPOSED',
-      409,
-    );
-  }
+  if (ctx.isDisposed()) throw cloudflareIsOver();
   if (!tunnelId || !token) {
     throw new CloudflareControlPlaneError(
       'There is no tunnel yet, or its key is not saved here. Set up Cloudflare first.',

@@ -45,6 +45,7 @@ import {
 } from './token-resolvers.ts';
 import {
   CloudflareControlPlaneError,
+  cloudflareIsOver,
   type CloudflareDnsRecord,
   type CloudflareProvisionInput,
   type CloudflareProvisionResult,
@@ -62,13 +63,7 @@ export async function provisionOperation(
   ctx: CloudflareManagerRuntimeContext,
   input: CloudflareProvisionInput,
 ): Promise<CloudflareProvisionResult> {
-  if (ctx.isDisposed() && input.startConnector) {
-    throw new CloudflareControlPlaneError(
-      'Cannot start cloudflared connector after CloudflareControlPlaneManager has been disposed.',
-      'CLOUDFLARE_MANAGER_DISPOSED',
-      409,
-    );
-  }
+  if (ctx.isDisposed() && input.startConnector) throw cloudflareIsOver();
   const steps: CloudflareProvisionStep[] = [];
   const components = resolveComponents({
     workers: false,
@@ -836,26 +831,14 @@ export async function provisionOperation(
           message: `The tunnel was not opened, because Cloudflare asks for no sign-in at ${daemonHostname || 'the name on the internet'}.`,
         });
       } else {
-        if (ctx.isDisposed()) {
-          throw new CloudflareControlPlaneError(
-            'Cannot start cloudflared connector after CloudflareControlPlaneManager has been disposed.',
-            'CLOUDFLARE_MANAGER_DISPOSED',
-            409,
-          );
-        }
+        if (ctx.isDisposed()) throw cloudflareIsOver();
         const tokenForConnector =
           tunnelOutcome.connectorToken
           ?? tunnelOutcome.token
           ?? (await resolveTunnelToken(buildTokenResolverContext(ctx), tunnelTokenRef)).value;
         addDynamicSecret(tokenForConnector);
         if (tokenForConnector) {
-          if (ctx.isDisposed()) {
-            throw new CloudflareControlPlaneError(
-              'Cannot start cloudflared connector after CloudflareControlPlaneManager has been disposed.',
-              'CLOUDFLARE_MANAGER_DISPOSED',
-              409,
-            );
-          }
+          if (ctx.isDisposed()) throw cloudflareIsOver();
           connectorStatus = await ctx.connector.start({ tunnelId: tunnelOutcome.id, token: tokenForConnector });
           connectorStarted = true;
         }

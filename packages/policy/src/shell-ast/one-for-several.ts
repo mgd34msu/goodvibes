@@ -35,19 +35,36 @@ export const isSameStart = (one: World, other: World, names: readonly string[]):
   && names.every((name) => isSameVariable(one.variables.peek(name), other.variables.peek(name)));
 
 export class OneForSeveral {
+  /** What two texts came to: the same ones meet again and again. */
+  private readonly pairs = new Map<string, Map<string, Map<string, string>>>();
+
   constructor(private readonly texts: PossibleTexts, private readonly around: Outside) {}
 
   /** Everything that one of the two can be, where these variables are different. */
   ofBoth(one: World, other: World, variables: readonly string[]): World {
     const worlds = [one, other];
     const both = other.copy();
-    both.args = this.list(worlds.map(({ args, ways }) => args?.map((arg) => this.texts.under(arg, ways))));
-    both.input = this.one(worlds, ({ input }) => input);
-    both.inputPath = this.one(worlds, ({ inputPath }) => inputPath);
-    both.atEnd = this.texts.eachOnce(worlds.map(({ atEnd, ways }) => atEnd.map((action) => this.texts.under(action, ways))));
+    // What is the same in both stays as it is, unless it is only for one of the ways.
+    const isAnyWay = worlds.every(({ ways }) => ways.size === 0);
+    const stays = (text: string): boolean => isAnyWay || !hasPlaces(text);
+    const text = (of: (world: World) => string | undefined): string | undefined => {
+      const own = of(other);
+      return of(one) === own && stays(own ?? '') ? own && this.texts.reduced(own, 'everything') : this.one(worlds, of);
+    };
+    const { args, atEnd } = other;
+    if (args && isSameList(one.args, args) && args.every(stays)) both.args = this.allReduced(args);
+    else both.args = this.list(worlds.map(({ args, ways }) => args?.map((arg) => this.texts.under(arg, ways))));
+    both.input = text(({ input }) => input);
+    both.inputPath = text(({ inputPath }) => inputPath);
+    if (!isSameList(one.atEnd, atEnd) || !atEnd.every(stays)) both.atEnd = this.texts.eachOnce(worlds.map(({ atEnd, ways }) => atEnd.map((action) => this.texts.under(action, ways))));
     for (const name of variables) both.put(name, this.variable(name, worlds));
-    both.printed = this.one(worlds, ({ printed }) => printed) ?? '';
+    both.printed = text(({ printed }) => printed) ?? '';
     return both;
+  }
+
+  private allReduced(texts: readonly string[]): readonly string[] {
+    const after = texts.map((text) => this.texts.reduced(text, 'everything'));
+    return isSameList(after, texts) ? texts : after;
   }
 
   /** The same for one variable, as far as it was set there. */
@@ -84,6 +101,19 @@ export class OneForSeveral {
   }
 
   private wide(texts: readonly string[], isOfWords: boolean, kept: Kept = 'worst'): string {
+    if (texts.length !== 2) return this.asOne(texts, isOfWords, kept);
+    const [one = '', other = ''] = texts;
+    const of = `${kept}${isOfWords}${this.texts.keepsFew}`;
+    const pairs = this.pairs.get(of) ?? new Map<string, Map<string, string>>();
+    this.pairs.set(of, pairs);
+    const others = pairs.get(one) ?? new Map<string, string>();
+    pairs.set(one, others);
+    const known = others.get(other) ?? this.asOne(texts, isOfWords, kept);
+    others.set(other, known);
+    return known;
+  }
+
+  private asOne(texts: readonly string[], isOfWords: boolean, kept: Kept): string {
     this.around.spend(0, texts.reduce((chars, text) => chars + text.length, 0));
     const all = [...new Set(texts.map((text) => this.texts.reduced(text, 'everything')))];
     // What is always the same stays as it is.

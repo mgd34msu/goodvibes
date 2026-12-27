@@ -40,13 +40,20 @@ export class Asked<T> {
   }
 }
 
+/** What a name means where it wasn't given a meaning of its own, for a function with these variables. That can become more at any time. */
+export interface Otherwise<T> {
+  readonly outer: World['outer'];
+  readonly of: (name: string) => T | undefined;
+}
+
+/** The newest ones first, each layer for more of them than the one before, so that little is copied for one that is new. */
+type Layers<T> = ReadonlyArray<ReadonlyMap<string, T | undefined>>;
+const MOST_IN_LAYERS = [8, 64, 512, Infinity];
+const NO_LAYER: ReadonlyMap<string, never> = new Map();
+
 /** Never changed: `with` gives new ones, which share with the old ones what stays. */
 export class Named<T> {
-  constructor(
-    private readonly base: ReadonlyMap<string, T | undefined> = new Map(),
-    private readonly newer: ReadonlyMap<string, T | undefined> = new Map(),
-    private readonly asked?: Asked<T>,
-  ) {}
+  constructor(private readonly layers: Layers<T> = [], private readonly asked?: Asked<T>, readonly otherwise?: Otherwise<T>) {}
 
   get(name: string): T | undefined {
     const meaning = this.peek(name);
@@ -56,42 +63,82 @@ export class Named<T> {
 
   /** The same without writing down that somebody asked. */
   peek(name: string): T | undefined {
-    return this.newer.has(name) ? this.newer.get(name) : this.base.get(name);
+    return this.own(name) ?? this.otherwise?.of(name);
+  }
+
+  /** The meaning that it was given here. */
+  own(name: string): T | undefined {
+    for (const layer of this.layers) {
+      const meaning = layer.get(name);
+      if (meaning !== undefined || layer.has(name)) return meaning;
+    }
+    return undefined;
   }
 
   with(name: string, value: T | undefined): Named<T> {
     this.asked?.given.add(name);
-    const newer = new Map(this.newer).set(name, value);
-    return newer.size < Math.max(64, this.base.size / 4) ? new Named(this.base, newer, this.asked) : new Named(new Map([...this.base, ...newer]), new Map(), this.asked);
+    return this.changed([[name, value]]);
   }
 
-  /** The same with several of them, which nobody has asked for. */
-  withAll(values: Iterable<readonly [string, T | undefined]>): Named<T> {
-    const newer = new Map(this.newer);
-    for (const [name, value] of values) if ((newer.has(name) ? newer.get(name) : this.base.get(name)) !== value) newer.set(name, value);
-    return new Named(this.base, newer, this.asked);
+  /** The same, with these as if they had never been given a meaning here. */
+  without(names: Iterable<string>): Named<T> {
+    const own = [...names].filter((name) => this.own(name) !== undefined);
+    return own.length > 0 ? this.changed(own.map((name) => [name, undefined])) : this;
   }
 
-  only(isIn: (value: T) => boolean): Named<T> {
-    return new Named(new Map(this.all().filter(([, value]) => isIn(value))), new Map(), this.asked);
+  private changed(changes: ReadonlyArray<readonly [string, T | undefined]>): Named<T> {
+    const newest = new Map(this.layers[0]);
+    for (const [name, value] of changes) newest.set(name, value);
+    let at = 0;
+    let all = newest;
+    while (all.size > MOST_IN_LAYERS[at]!) {
+      at += 1;
+      const before = this.layers[at];
+      if (!before) continue;
+      const newer = all;
+      all = new Map(before);
+      for (const [name, value] of newer) all.set(name, value);
+    }
+    return new Named([...Array.from({ length: at }, () => NO_LAYER), all, ...this.layers.slice(at + 1)], this.asked, this.otherwise);
+  }
+
+  only(isIn: (value: T, name: string) => boolean, otherwise?: Otherwise<T>): Named<T> {
+    return this.of(this.all().filter(([name, value]) => isIn(value, name)), otherwise);
+  }
+
+  /** Of the meanings given here only these. */
+  onlyThese(names: readonly string[]): Named<T> {
+    return this.of(names.map((name) => [name, this.own(name)]), this.otherwise);
+  }
+
+  private of(names: ReadonlyArray<readonly [string, T | undefined]>, otherwise?: Otherwise<T>): Named<T> {
+    return new Named([NO_LAYER, NO_LAYER, NO_LAYER, new Map(names)], this.asked, otherwise);
+  }
+
+  for(otherwise: Otherwise<T>): Named<T> {
+    return new Named(this.layers, this.asked, otherwise);
   }
 
   get size(): number {
-    return this.base.size + this.newer.size;
+    return this.layers.reduce((sum, { size }) => sum + size, 0);
   }
 
   all(): Array<readonly [string, T]> {
-    return [...new Map([...this.base, ...this.newer])].flatMap(([name, value]) => (value === undefined ? [] : [[name, value] as const]));
+    return [...new Map(this.layers.toReversed().flatMap((layer) => [...layer]))].flatMap(([name, value]) => (value === undefined ? [] : [[name, value] as const]));
   }
 
-  /** The names that can stand for something else in one of the others. */
+  /** The names that were given another meaning in one of the others. */
   differing(others: readonly Named<T>[]): string[] {
     if (others.every((other) => other === this)) return [];
-    const isOneBase = others.every(({ base }) => base === this.base);
-    const names = new Set([this, ...others].flatMap(({ base, newer }) => [...isOneBase ? [] : base.keys(), ...newer.keys()]));
+    const names = new Set<string>();
+    // What stands in a layer that all of them share is the same in all of them.
+    MOST_IN_LAYERS.forEach((_, at) => {
+      if (others.every(({ layers }) => layers[at] === this.layers[at])) return;
+      for (const { layers } of [this, ...others]) for (const name of layers[at]?.keys() ?? []) names.add(name);
+    });
     return [...names].filter((name) => {
-      const own = this.peek(name);
-      return others.some((other) => other.peek(name) !== own);
+      const own = this.own(name);
+      return others.some((other) => other.own(name) !== own);
     });
   }
 }
@@ -108,8 +155,6 @@ export function namesOf(...all: ReadonlyArray<Names | undefined>): Names {
 }
 export const countOf = (names: Names): number => KINDS_OF_NAMES.reduce((sum, kind) => sum + names[kind].size, 0);
 export type AskedFor = { readonly variables: Asked<Variable> } & { readonly [K in (typeof NAMES_OF_TEXTS)[number]]: Asked<string> };
-
-const NO_NAMES: ReadonlySet<string> = new Set();
 
 /** How things stand when a command begins. */
 export class World {
@@ -137,16 +182,12 @@ export class World {
   isAllExported = false;
   isElsewhere = false;
   isFolderFromValue = false;
-  /** The variables that mean here exactly what they were set to last, where others can be what they were set to anywhere. */
-  here: ReadonlySet<string> = NO_NAMES;
-  /** After how many changes to what the others can be it was looked up here. Without a number that has to be done first. */
-  asOf: number | undefined;
 
   constructor(asked: AskedFor) {
-    this.variables = new Named(undefined, undefined, asked.variables);
-    this.functions = new Named(undefined, undefined, asked.functions);
-    this.aliases = new Named(undefined, undefined, asked.aliases);
-    this.files = new Named(undefined, undefined, asked.files);
+    this.variables = new Named([], asked.variables);
+    this.functions = new Named([], asked.functions);
+    this.aliases = new Named([], asked.aliases);
+    this.files = new Named([], asked.files);
   }
 
   copy(): World {
@@ -164,7 +205,6 @@ export class World {
     child.variables = this.variables.only(({ isExported }) => isExported);
     child.outer = undefined;
     child.args = [];
-    child.asOf = undefined;
     return child;
   }
 }

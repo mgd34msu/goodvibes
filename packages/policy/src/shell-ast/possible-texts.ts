@@ -113,6 +113,8 @@ const IDLE_COMMANDS = ` ${UNKNOWN} ; `;
 const IDLE_COMMANDS_RE = /^[\uE000\uE001\s-]*(?:;[\uE000\uE001\s;-]*|\n\s*[\uE000\uE001;-][\uE000\uE001\s;-]*)$/;
 /** For each word of a command that matters: it is set for what comes later, stands in front of a program, is the name of something, … */
 const KINDS_OF_WORDS = ['set', 'front', 'called', 'program', 'does', 'what'] as const;
+/** A blank, a word of which nothing is known, one that is said once, one with which something else begins, or any other. */
+type InOrder = 'between' | 'idle' | 'once' | 'beginning' | 'other';
 /** How much something does, and with what. */
 interface Behind {
   readonly does: Set<string>;
@@ -343,6 +345,10 @@ export class PossibleTexts {
   /** What is kept of a text and what a word is read as, for as long as no name comes to those that are known. */
   private readonly worst = new Map<string, readonly string[]>();
   private readonly asRead = new Map<string, string>();
+  private readonly worstWord = new Map<string, string>();
+  /** Which words are told, whatever else there is. */
+  private readonly told = new Map<string, boolean>();
+  private readonly inOrder = new Map<string, InOrder>();
   private answered = 0;
   private namesThen = 0;
   private meetings = 0;
@@ -675,6 +681,9 @@ export class PossibleTexts {
     if (namesSoFar !== this.namesThen || this.answered > MAX_ANSWERED_CHARS) {
       this.worst.clear();
       this.asRead.clear();
+      this.worstWord.clear();
+      this.told.clear();
+      this.inOrder.clear();
       this.answered = 0;
       this.namesThen = namesSoFar;
     }
@@ -1120,7 +1129,8 @@ export class PossibleTexts {
       const worst = this.worstOf(words) || UNKNOWN;
       return [IDLE_COMMANDS_RE.test(worst) ? IDLE_COMMANDS : worst];
     }
-    return [...new Set([...names].map((name) => this.worstOf(words.map((word) => (word === name || !names.has(word) ? word : UNKNOWN)))))];
+    const [sorts, isName] = [words.map((word) => this.sortInOrder(word)), words.map((word) => names.has(word))];
+    return [...new Set([...names].map((name) => this.worstOf(words, sorts, (word, i) => isName[i] === true && word !== name)))];
   }
 
   private kindOf(text: string, kept: Kept): string {
@@ -1159,33 +1169,46 @@ export class PossibleTexts {
     return [...commands.values()].flatMap((command, i) => (i === 0 ? command : [';', ...command]));
   }
 
-  /** Words of which nothing is known count as one, and a name or what stands for a value counts once between two that matter. */
-  private worstOf(words: readonly string[]): string {
+  /** What such a word means for those behind it. How much a program does and with what is said once. */
+  private sortInOrder(word: string): InOrder {
+    return this.foundOut(this.inOrder, word, () => {
+      if (word === ' ' || word === '\n') return 'between';
+      if (word === UNKNOWN || word === UNKNOWN_WORDS || word === '-') return 'idle';
+      if (word.startsWith('-') || (this.isTold(word) && !IS_A_PROGRAM_RE.test(word))) return 'once';
+      return word === ';' || this.isTold(word) || this.around.hasOwnWay(word) ? 'beginning' : 'other';
+    });
+  }
+
+  /**
+   * Words of which nothing is known count as one, and a name or what stands for a value counts once between two that matter. Those that
+   * are left out aren't known either.
+   */
+  private worstOf(words: readonly string[], sorts?: readonly InOrder[], isLeftOut?: (word: string, i: number) => boolean): string {
     const seen = new Set<string>();
-    // How much a program does and with what is said once.
     const told = new Set<string>();
     let out = '';
     let gap = '';
     let idle = '';
-    for (const word of words) {
-      if (word === ' ' || word === '\n') {
+    for (let i = 0; i < words.length; i += 1) {
+      const isUnknown = isLeftOut?.(words[i]!, i) === true;
+      const word = isUnknown ? UNKNOWN : words[i]!;
+      const sort = isUnknown ? 'idle' : sorts?.[i] ?? this.sortInOrder(word);
+      if (sort === 'between') {
         gap = word === '\n' || gap === '\n' ? '\n' : ' ';
         if (word === '\n') told.clear();
         continue;
       }
-      if (word === UNKNOWN || word === UNKNOWN_WORDS || word === '-') {
+      if (sort === 'idle') {
         if (idle === '') out += gap;
         if (idle === '' || gap === ' ') gap = '';
         idle = idle === '' || idle === word ? word : UNKNOWN;
         continue;
       }
       if (seen.has(word) || told.has(word)) continue;
-      const isSaidOnce = word.startsWith('-') || (this.isTold(word) && !IS_A_PROGRAM_RE.test(word));
-      const isBeginning = !isSaidOnce && (word === ';' || this.isTold(word) || this.around.hasOwnWay(word));
-      if (isSaidOnce || isBeginning) seen.clear();
-      else seen.add(word);
-      if (isSaidOnce) told.add(word);
-      else if (isBeginning) told.clear();
+      if (sort === 'other') seen.add(word);
+      else seen.clear();
+      if (sort === 'once') told.add(word);
+      else if (sort === 'beginning') told.clear();
       out += `${idle}${gap}${word}`;
       gap = '';
       idle = '';
@@ -1194,6 +1217,10 @@ export class PossibleTexts {
   }
 
   private worstOfWord(given: string): string {
+    return this.foundOut(this.worstWord, given, () => this.whatMattersIn(given));
+  }
+
+  private whatMattersIn(given: string): string {
     const word = given.replace(/\*{2,}/g, '*').replace(/([^\w\s.-]|_)\1{2,}/g, '$1');
     if (/^--?[a-z][a-z-]*$|^-$/i.test(word)) {
       if (FIND_DOES_RE.test(word)) return word;
@@ -1452,7 +1479,7 @@ export class PossibleTexts {
 
   /** Whether such a word is always kept: a program that is never run with something big, or that. */
   private isTold(word: string): boolean {
-    return IS_A_PROGRAM_RE.test(word) || DOES_MOST_RE.test(word) || this.around.bigFolders.test(word) || HOLDS_A_DEVICE_RE.test(word) || (NAMED_INSIDE_RE.test(word) && MATTERS_RE.test(word));
+    return this.foundOut(this.told, word, () => IS_A_PROGRAM_RE.test(word) || DOES_MOST_RE.test(word) || this.around.bigFolders.test(word) || HOLDS_A_DEVICE_RE.test(word) || (NAMED_INSIDE_RE.test(word) && MATTERS_RE.test(word)));
   }
 
   /** Each of its lines or words is there or not. */
@@ -1545,7 +1572,9 @@ export class PossibleTexts {
       known.set(mark, after);
       return after;
     }));
-    return go(text);
+    const after = known.get(text) ?? go(text);
+    known.set(text, after);
+    return after;
   }
 
   /** What several texts can come to together. Nothing when that is very much. */

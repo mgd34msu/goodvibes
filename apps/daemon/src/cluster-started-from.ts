@@ -46,14 +46,14 @@ const placesOf = (exposures: readonly ConversationExposure[]): StartedFrom['expo
   exposures.map(({ surface, origin }) => ({ surface, origin: firstChars(origin, MAX_ORIGIN_CHARS) }));
 
 /** `sessionId` stands here for the agent, and has taken over what the session that started it had read. */
-export function startedFrom(daemon: ClusterBridgeDaemonPort, sessionId: string, parentSessionId: string | undefined): StartedFrom {
+export function startedFrom(daemon: ClusterBridgeDaemonPort, sessionId: string): StartedFrom {
   const own = daemon.engine.getSessionOverrides(sessionId);
   return {
     exposure: placesOf(daemon.exposure.get(sessionId)),
     ...(own?.turnInputParty ? { turnInputParty: own.turnInputParty } : {}),
     ...chosenIn(own),
     isTriggerOrigin: daemon.isTriggerOrigin(sessionId),
-    isInteractiveOwner: parentSessionId !== undefined && daemon.engine.isSessionInteractiveOwner(parentSessionId),
+    isInteractiveOwner: daemon.isAnsweredByUser(sessionId),
   };
 }
 
@@ -90,7 +90,7 @@ export function stepStartedFrom(daemon: ClusterBridgeDaemonPort, context: Workfl
     ...(turnInputParty ? { turnInputParty } : {}),
     ...chosen,
     isTriggerOrigin: true,
-    isInteractiveOwner: !caller || !daemon.isTriggerOrigin(caller) || engine.isSessionInteractiveOwner(caller),
+    isInteractiveOwner: !caller || !daemon.isUnattended(caller),
     level: { permissionMode, autonomyLevel },
   };
 }
@@ -117,14 +117,14 @@ export function textsWithin({ sources, incomplete }: ReadTexts, bytes: number): 
 
 /** Holds the session on this machine to it, before the work begins. */
 export function holdToStartedFrom(
-  daemon: Pick<ClusterBridgeDaemonPort, 'exposure' | 'engine' | 'policy' | 'markTriggerOrigin' | 'narrowSessionCeiling'>,
+  daemon: Pick<ClusterBridgeDaemonPort, 'exposure' | 'policy' | 'markTriggerOrigin' | 'markAnsweredByUser' | 'narrowSessionCeiling'>,
   sessionId: string,
   { exposure, isTriggerOrigin, isInteractiveOwner, turnInputParty, level, reasoningEffort, systemPrompt, texts }: StartedFrom,
 ): void {
   for (const { surface, origin } of exposure) daemon.exposure.record(sessionId, surface, origin);
   if (texts) keepReadTexts(daemon, sessionId, texts);
   if (isTriggerOrigin) daemon.markTriggerOrigin(sessionId);
-  if (isInteractiveOwner) daemon.engine.setSessionInteractiveOwner(sessionId, true);
+  if (isInteractiveOwner) daemon.markAnsweredByUser(sessionId);
   if (turnInputParty || level || reasoningEffort || systemPrompt) {
     daemon.narrowSessionCeiling(sessionId, undefined, { ...level, turnInputParty, reasoningEffort, systemPrompt });
   }

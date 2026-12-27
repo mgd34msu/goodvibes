@@ -115,6 +115,7 @@ test('A chat that waits for a cut-off reply of the own agent gets it, or hears t
     const prompts = boot(name, () => {}, {
       goOn: (_sessionId, _cutOff, send) => send(),
       tellCutOff: (sessionId) => { told.push(sessionId); },
+      tellWorkEnded: () => {},
     });
     expect([prompts.length, told.length]).toEqual([...expected]);
   }

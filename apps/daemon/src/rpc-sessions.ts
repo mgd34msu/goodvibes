@@ -753,7 +753,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertSessionScope(p.sessionId);
       const { sessionId, upToMessageId = null, restoreWorkspace } = p;
       return engine.whileNoTurnBegins(sessionId, () => readyToRewind({ sessionId, upToMessageId, restoreWorkspace }), (restored) => (
-        { ok: true, removedMessages: sink.rewindSessionMessages(sessionId, upToMessageId), workspaceRestored: false, ...restored }));
+        { ok: true, removedMessages: engine.takeBackTo(sessionId, upToMessageId), workspaceRestored: false, ...restored }));
     }),
   });
 

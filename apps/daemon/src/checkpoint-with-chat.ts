@@ -24,7 +24,7 @@ export interface WayBack<T> {
  * of the session.
  */
 export async function goBackInChat<T extends { readonly driverRolledBack: boolean }>(
-  daemon: Pick<DaemonContext, 'engine' | 'sink' | 'live' | 'policy' | 'registry' |'activeDriverSessions' | 'idleDriverSessions' | 'nativeDriver'>,
+  daemon: Pick<DaemonContext, 'engine' | 'sink' | 'live' | 'policy' | 'registry' | 'activeDriverSessions' | 'idleDriverSessions' | 'nativeDriver'>,
   sessionId: string,
   asked: { readonly rollbackTurns?: number | undefined; readonly forceFilesystemOnly?: boolean | undefined },
   find: () => Promise<WayBack<T>>,
@@ -61,7 +61,7 @@ export async function goBackInChat<T extends { readonly driverRolledBack: boolea
     }
     if (!sink.isClosed() && !sink.getSession(sessionId)) return { ...restored, onlyFiles: 'This chat was deleted meanwhile' };
     if (!takenBack) return restored;
-    sink.rewindSessionMessages(sessionId, takenBack.keepUpTo);
+    engine.takeBackTo(sessionId, takenBack.keepUpTo);
     const program = restored.driverRolledBack ? activeDriverSessions.get(sessionId) : undefined;
     if (program) {
       program.seenThrough = sink.lastMessage(sessionId)?.id;

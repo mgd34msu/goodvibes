@@ -957,6 +957,7 @@ export class SessionEngine {
     if (after !== undefined && (session.status !== 'idle' || session.activeTurnId)) {
       throw new Error(`Cannot replace a message while the session is "${session.status}"`);
     }
+    if (after !== undefined) this.dropIfTakenBack(sessionId, after);
 
     // If a turn is running, suspended, or none may begin now, atomically enqueue — visible to EVERY client immediately.
     if (session.status === 'running' || session.status === 'waiting_approval' || session.status === 'suspended' || !this.mayTurnBegin(sessionId)) {
@@ -1199,6 +1200,21 @@ export class SessionEngine {
     }]);
     this.lifecycleHooks?.onPausedTurnDropped?.({ sessionId });
     return true;
+  }
+
+  /** Takes everything after a message out of an idle session, with null all of it, and says how many messages these were. */
+  takeBackTo(sessionId: string, upToMessageId: string | null): number {
+    this.dropIfTakenBack(sessionId, upToMessageId);
+    return this.sink.rewindSessionMessages(sessionId, upToMessageId);
+  }
+
+  /** What a pause cut off does not go on when its reply is taken out of the session. */
+  private dropIfTakenBack(sessionId: string, upToMessageId: string | null): void {
+    const turnId = this.pausedTurns.get(sessionId)?.turnId;
+    if (turnId === undefined) return;
+    const messages = this.sink.listMessages(sessionId);
+    const kept = messages.slice(0, messages.findIndex(({ id }) => id === upToMessageId) + 1);
+    if (!kept.some((message) => message.turnId === turnId && message.role === 'assistant')) this.dropPausedTurn(sessionId);
   }
 
   /** How often a turn of this session was stopped: a steer given before a Stop never starts work after it. */

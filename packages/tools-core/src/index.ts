@@ -958,7 +958,12 @@ export function createBuiltinCoreTools(options?: {
       }
       try {
         const found = await readToChange(inspected, rel, 'restore');
-        const restored = await restore(rel, await keptEdits.toTakeBack(ctx.sessionId, name, noted, found?.bytes), found?.bytes, ctx.signal);
+        const toTakeBack = await keptEdits.toTakeBack(ctx.sessionId, name, noted, found?.bytes);
+        if (!toTakeBack) {
+          forget();
+          return { ok: true, output: `${rel} is already as it was before its last edit`, summary: rel };
+        }
+        const restored = await restore(rel, toTakeBack, found?.bytes, ctx.signal);
         if (typeof restored === 'string') return { ok: false, output: '', error: restored };
         const { bytes, isLater, shown } = restored;
         await putFile(ctx, entry.path, { bytes, label: rel, action: 'restore', signal: ctx.signal, found: found?.stat });

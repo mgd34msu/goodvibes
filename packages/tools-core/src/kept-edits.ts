@@ -15,7 +15,7 @@ const MOST_STEPS = 100;
  * What a change took out of its file and what it put in are stored one behind the other, each compressed. When it did not
  * find the file as the edit before had left it, the whole file is stored instead of what it took out.
  */
-interface StoredChange extends Pick<KeptChange, 'start' | 'rest' | 'afterHash'> {
+interface StoredChange extends Pick<KeptChange, 'start' | 'rest' | 'beforeHash' | 'afterHash'> {
   /** How many of the stored bytes are the first of the two. */
   readonly first: number;
   /** The edit before. The whole file is stored so many `steps` before, and what they changed since comes to so many bytes. */
@@ -65,23 +65,25 @@ export class KeptEdits {
         this.memory.keep(sessionId, 'edits', [{ name, value: valueOf(change) }]);
         return;
       }
-      const { start, rest, before, added, afterHash } = change;
+      const { start, rest, before, added, beforeHash, afterHash } = change;
       const removed = before.subarray(start, before.byteLength - rest);
       const since = this.stepAfter(this.last(sessionId, path), change, removed.byteLength + added.byteLength);
       // The compressing is done beside everything else.
       const [first, second] = await Promise.all([since ? removed : before, added].map((bytes) => Bun.zstdCompress(bytes, { level: 1 })));
       await this.memory.keepWithBody(sessionId, 'edits', {
-        name, value: valueOf({ start, rest, afterHash, first: first!.byteLength, since }), body: [first!, second!],
+        name, value: valueOf({ start, rest, beforeHash, afterHash, first: first!.byteLength, since }), body: [first!, second!],
       });
     });
   }
 
-  /** What is needed to take an edit out of its file as it is `now`. Without that the file is gone. */
-  async toTakeBack(sessionId: string, name: string, change: StoredChange, now: Bytes | undefined): Promise<ChangeToTakeBack> {
-    const { start, rest, since, afterHash } = change;
+  /** What is needed to take an edit out of its file as it is `now`, or undefined when that is as it was before the edit. Without `now` the file is gone. */
+  async toTakeBack(sessionId: string, name: string, change: StoredChange, now: Bytes | undefined): Promise<ChangeToTakeBack | undefined> {
+    const { start, rest, since, beforeHash, afterHash } = change;
+    const hash = now && hashOf(now);
+    if (hash === beforeHash) return undefined;
     const { first, added } = await this.bytesOf(sessionId, name, change);
-    const isLast = now !== undefined && hashOf(now) === afterHash;
-    const before = !since ? [first] : isLast ? changedAt([now], change, first) : await this.fileAfter(sessionId, since.name);
+    const isLast = hash === afterHash;
+    const before = !since ? [first] : now && isLast ? changedAt([now], change, first) : await this.fileAfter(sessionId, since.name);
     return { start, rest, before, added, isLast };
   }
 

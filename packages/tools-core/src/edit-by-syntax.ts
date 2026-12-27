@@ -1,8 +1,9 @@
+import { firstChars } from '@goodvibes/contracts';
 import type { AstGrepNodeLike } from './code-scopes.ts';
 
 /**
- * The new text of an edit by syntax: the replacement with the code that its placeholders stand for. What the match has at the end of a line
- * without the target naming it stays, such as a semicolon or a comment.
+ * The new text of an edit by syntax: the replacement with the code that its placeholders stand for. What the match has at its end
+ * without the target naming it stays, such as a semicolon, a comment or an `else`.
  */
 
 type Parse = (source: string) => AstGrepNodeLike;
@@ -207,18 +208,20 @@ function closed(comment: string, rest: string, isInLine: boolean): string {
 }
 
 /** How much of a text can't be read as code. What the parser puts in for something missing is empty. */
-const mistakesIn = (text: string, parse: Parse): number => parse(text).findAll({ rule: { any: [{ kind: 'ERROR' }, { regex: '^$' }] } }).length;
+const mistakesIn = (root: AstGrepNodeLike): number => root.findAll({ rule: { any: [{ kind: 'ERROR' }, { regex: '^$' }] } }).length;
 
 /** Lets the statement that stands there now go on as the one in the file does, or tells that it can't. */
 function withRest(text: string, { rest, isElse }: LeftOut, kind: unknown, parse: Parse): string | undefined {
-  const statements = parse(text).children().filter((child) => child.kind() !== 'comment');
+  const root = parse(text);
+  const statements = root.children().filter((child) => child.kind() !== 'comment');
   const statement = statements.find((child) => child.kind() === kind) ?? (statements.length === 1 ? statements[0] : undefined);
   if (!statement) return undefined;
   const end = codeEndOf(text, statement);
   // Before an `else` the semicolon belongs to the statement in front of it.
   const at = isElse ? end : text.slice(0, end).replace(/\s*;$/, '').length;
   const longer = `${text.slice(0, at)}${rest}${text.slice(at)}`;
-  return mistakesIn(longer, parse) > mistakesIn(text, parse) ? undefined : longer;
+  const mistakes = mistakesIn(parse(longer));
+  return mistakes > 0 && mistakes > mistakesIn(root) ? undefined : longer;
 }
 
 /** Puts the ending at what stands there now: a semicolon at the code, unless that takes none, such as a block, and comments behind everything. */
@@ -264,7 +267,8 @@ export function aboutUnnamedCode(texts: readonly NewText[]): string[] {
   const all = (parts: readonly string[]): string => [...new Set(parts)].map((part) => `\`${part}\``).join(', ');
   const [kept, gone] = [all(texts.flatMap((one) => one.kept || [])), all(texts.flatMap((one) => one.gone))];
   return [
-    ...(kept ? [`The code goes on behind what the target names. This was kept behind the new text: ${kept}`] : []),
+    // That is in the file, so its beginning is enough. What is gone is told in full.
+    ...(kept ? [`The code goes on behind what the target names. This was kept behind the new text: ${firstChars(kept, 300)}${kept.length > 300 ? ' …' : ''}`] : []),
     ...(gone ? [`The code had more in it than the target names. This is gone from the file now, so put it back if it is still needed: ${gone}`] : []),
   ];
 }

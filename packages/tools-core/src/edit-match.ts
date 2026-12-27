@@ -1310,13 +1310,11 @@ async function computeAstPatternEdit(
     };
   }
 
-  const newText = newTextBySyntax(target, replace, parse);
-  const newTexts = new Map<EditMatchSpan, NewText>();
+  const nodeOf = new Map<EditMatchSpan, AstGrepNodeLike>();
   const rawSpans: EditMatchSpan[] = nodes.map((n) => {
     const { start, end } = n.range();
-    const own = newText(content, n);
-    const span: EditMatchSpan = { start: start.index, end: end.index, text: n.text(), replacement: own.text };
-    newTexts.set(span, own);
+    const span: EditMatchSpan = { start: start.index, end: end.index, text: n.text() };
+    nodeOf.set(span, n);
     return span;
   });
   const hinted = applyEditHints(content, rawSpans, hints, scopes);
@@ -1331,8 +1329,16 @@ async function computeAstPatternEdit(
   if (!sel.ok) {
     return { status: sel.status, replacements: 0, warnings, error: sel.error };
   }
-  warnings.push(...aboutUnnamedCode(sel.selected.flatMap((span) => newTexts.get(span) ?? [])));
-  return { status: 'applied', updatedContent: put(sel.selected), replacements: sel.selected.length, warnings };
+  const newText = newTextBySyntax(target, replace, parse);
+  const newTexts: NewText[] = [];
+  const pace = new Pace();
+  for (const span of sel.selected) {
+    newTexts.push(newText(content, nodeOf.get(span)!));
+    if (pace.isDue()) await pace.rest();
+  }
+  warnings.push(...aboutUnnamedCode(newTexts));
+  const updatedContent = put(sel.selected.map((span, i) => ({ ...span, replacement: newTexts[i]!.text })));
+  return { status: 'applied', updatedContent, replacements: sel.selected.length, warnings };
 }
 
 function findSymbolLines(content: string): Array<{ readonly name: string; readonly lineIdx: number; readonly signature: string }> {

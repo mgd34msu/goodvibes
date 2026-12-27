@@ -1,4 +1,4 @@
-import type { ForgeId, RepositoryFinder, RepositoryNames } from '@goodvibes/contracts';
+import { SignInNeededError, whyNotRead, type ForgeId, type RepositoryFinder, type RepositoryNames } from '@goodvibes/contracts';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import { type ForgeAddresses, readProjectRemotes, type VcsContainmentOptions } from '@goodvibes/vcs-git';
 
@@ -16,10 +16,29 @@ export function forgeAddresses(secrets: Keys): ForgeAddresses {
   };
 }
 
-/** The server that a stored token is for. Its address can be stored as a reference such as `op://…`. */
-export function serverOfToken(secrets: Pick<EncryptedSecretsStore, 'resolveRef' | 'savedFor'>, key: string): string | undefined {
+/**
+ * The server that a stored token is for. Its address can be stored as a reference such as `op://…`: this refuses until the
+ * password manager has given it, and says that the server isn't known when that one doesn't.
+ */
+export function serverOfToken(secrets: Pick<EncryptedSecretsStore, 'outsideKey' | 'resolveRef' | 'savedFor'>, key: string): string | undefined {
   const isFor = secrets.savedFor(key);
-  return isFor && !/^https?:/i.test(isFor) ? secrets.resolveRef(isFor, {}) ?? isFor : isFor;
+  if (!isFor || /^https?:/i.test(isFor)) return isFor;
+  const kept = secrets.outsideKey(isFor, {});
+  if (!kept) return isFor.includes('://') ? secrets.resolveRef(isFor, {}) ?? isFor : isFor;
+  if (kept.value === undefined && kept.problem === undefined) throw new SignInNeededError(whyNotRead(key, kept));
+  return kept.value ?? '';
+}
+
+/** The same for where there is time to wait for the password manager. */
+export async function serverOfTokenAsync(
+  secrets: Pick<EncryptedSecretsStore, 'outsideKey' | 'resolveRef' | 'resolveRefAsync' | 'savedFor'>,
+  key: string,
+): Promise<string | undefined> {
+  const isFor = secrets.savedFor(key);
+  const kept = isFor ? secrets.outsideKey(isFor, {}) : undefined;
+  // When it doesn't give the address, it is noted why.
+  if (isFor && kept && kept.value === undefined) await secrets.resolveRefAsync(isFor, {}).catch(() => undefined);
+  return serverOfToken(secrets, key);
 }
 
 /** The repository of a folder at the server that the calls of a forge go to. A key is never sent to where a remote leads. */

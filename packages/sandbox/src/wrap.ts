@@ -1640,7 +1640,7 @@ export function wrapContainedCommand(
         {
           cmd,
           ...release,
-          explain: (said: string) => [...(release.explain?.(said) ?? []), ...notToChange.flatMap((folders) => explainRefusedChanges(folders, said))],
+          explain: (said: string) => [...(release.explain?.(said) ?? []), ...notToChange.flatMap((folders) => explainRefusedChanges(folders, argv, said))],
           sandboxedWithBwrap: false,
           processesAbove: landlockHelper ? processesOfHelper(landlockHelper, cmd) : 0,
           sandboxBackend: 'landlock',

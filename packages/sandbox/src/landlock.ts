@@ -809,7 +809,7 @@ export function buildLandlockWrappedCommand(
   }
   configs.push(config());
   options.gitCommand?.setRights?.({ held, writable: rwSet });
-  options.tellFolders?.({ held, canList: (folder) => isInOneOf(folder, roSet) || isInOneOf(folder, rwSet), cwd: realCwd });
+  options.tellFolders?.({ held, canList: (folder) => isInOneOf(folder, roSet) || isInOneOf(folder, rwSet), cwd: realCwd, home: realHome });
   const all = configs.at(-1) ?? '';
   // Without a file, a command that writes to the folders of the person or of submodules gets an error.
   const configJson = Buffer.byteLength(all) < MAX_CONFIG_BYTES

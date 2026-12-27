@@ -13,13 +13,15 @@ import { isLfsFilter } from './command-filters.ts';
 import { explainHookName, inBytes, type GitSettings } from './git-identity.ts';
 import { lfsScript, LfsSandbox, type LfsPlaces } from './git-lfs.ts';
 import { JOINING, mergeScript } from './git-merges.ts';
+import { questionsAbout, UNKNOWN_TO_GIT } from './git-questions.ts';
 import { makeRelay, relayed, relayProgram, settingsForPerson, withOwnPrograms, type GitRelay, type RelayPlaces } from './git-relay.ts';
 import { prepareSignIn, type GitSignIn, type SignInSource } from './git-sign-in.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { PrivateFolder } from './private-folder.ts';
 import { outOfSight, temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
-import { runContained, untilSandboxIsKnown } from './spawn.ts';
+import { untilSandboxIsKnown } from './spawn.ts';
+import { withinLimit } from './within-limit.ts';
 import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 
 /**
@@ -71,6 +73,8 @@ export interface GitFilterInput {
   readonly signIn?: SignInSource | undefined;
   /** For the user's own filters, which can need something from a server too. Undefined where they don't sign in. */
   readonly person?: (() => AsPerson | undefined) | undefined;
+  /** Whoever asked for it no longer wants it. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 /** For Git LFS, when it is a filter of the person or of the computer: see `LfsSandbox`. */
@@ -137,11 +141,8 @@ export async function runGitAlsoOutsideSparse<T extends { readonly exitCode: num
   const at = commandAt(args);
   if ((args[at] !== 'add' && args[at] !== 'rm') || !canLeaveOutFiles(gitDirOf())) return run(args);
   const res = await run([...args.slice(0, at + 1), '--sparse', ...args.slice(at + 1)]);
-  return res.exitCode === UNKNOWN_OPTION ? run(args) : res;
+  return res.exitCode === UNKNOWN_TO_GIT ? run(args) : res;
 }
-
-/** What Git exits with when it doesn't know an option. */
-const UNKNOWN_OPTION = 129;
 
 function filterUse(args: readonly string[]): 'reads' | 'writes' | undefined {
   const i = commandAt(args);
@@ -155,20 +156,14 @@ const FILTER_KEYS = ['clean', 'smudge', 'process', 'required'] as const;
 type FilterKey = (typeof FILTER_KEYS)[number];
 type FilterDefinition = { -readonly [K in FilterKey]?: string } & { name: string; scopes: Set<string> };
 
+/** Git LFS packages of several systems put their filter into the settings of the computer, so those count too. */
 async function readFilterDefinitions(
-  cwd: string,
-  env: Readonly<Record<string, string>>,
+  { cwd, env, signal }: Pick<GitFilterInput, 'cwd' | 'env' | 'signal'>,
   scope: readonly string[],
 ): Promise<FilterDefinition[]> {
-  const readEnv: Record<string, string> = { ...env };
-  // Git LFS packages of several systems put their filter into the settings of the computer, which are off otherwise.
-  if (!process.env['GIT_CONFIG_NOSYSTEM']) delete readEnv['GIT_CONFIG_NOSYSTEM'];
-  const res = await runContained(
-    ['git', '--no-pager', 'config', ...scope, '--null', '--show-scope', '--get-regexp', '^filter\\.'],
-    { cwd, workspaceRoot: cwd, timeoutMs: 10_000, env: readEnv, replaceEnv: true, boundary: 'host-allowed' },
-  );
+  const { exitCode, fields, why } = await questionsAbout(cwd, env, signal)('config', ...scope, '--null', '--show-scope', '--get-regexp', '^filter\\.');
+  if (exitCode > 1 && exitCode !== UNKNOWN_TO_GIT) throw new Error(`The filters of this repository could not be found: ${why}`);
   const found = new Map<string, FilterDefinition>();
-  const fields = res.exitCode === 0 ? res.stdout.split('\0') : [];
   for (let i = 0; i + 1 < fields.length; i += 2) {
     const entryScope = fields[i]!;
     const entry = fields[i + 1]!;
@@ -189,13 +184,15 @@ async function readFilterDefinitions(
 
 let systemFilters: { readonly at: number; readonly any: Promise<boolean> } | undefined;
 
-/** Whether the computer's own Git settings name filters. Asked at most once a minute. */
-function hasSystemFilters(cwd: string, env: Readonly<Record<string, string>>): Promise<boolean> {
+/** Whether the computer's own Git settings name filters. Asked at most once a minute, for all repositories, so in none of them. */
+function hasSystemFilters({ env, signal }: Pick<GitFilterInput, 'env' | 'signal'>): Promise<boolean> {
   const now = Date.now();
   if (!systemFilters || now - systemFilters.at > 60_000) {
-    systemFilters = { at: now, any: readFilterDefinitions(cwd, env, ['--system']).then((defs) => defs.length > 0, () => false) };
+    const asked = { at: now, any: readFilterDefinitions({ cwd: '/', env }, ['--system']).then((defs) => defs.length > 0) };
+    systemFilters = asked;
+    asked.any.catch(() => { if (systemFilters === asked) systemFilters = undefined; });
   }
-  return systemFilters.any;
+  return withinLimit(systemFilters.any, signal);
 }
 
 const isTrue = (value: string | undefined): boolean => value !== undefined && /^(?:true|yes|on|[1-9]\d*)$/i.test(value.trim());
@@ -414,7 +411,7 @@ async function planFilters(input: GitFilterInput): Promise<PlannedFilters> {
   // On a computer without a sandbox. Elsewhere the relay sees to it.
   const alone = input.relay || contained ? undefined : input.person?.();
   const person = alone && /^\[filter "/m.test(alone.settings) ? alone : undefined;
-  if (input.repoFilters.length === 0 && !input.repoLfsPrograms && !contained && !person && !(await hasSystemFilters(cwd, env))) {
+  if (input.repoFilters.length === 0 && !input.repoLfsPrograms && !contained && !person && !(await hasSystemFilters(input))) {
     return { plan: none };
   }
 
@@ -465,7 +462,7 @@ export GIT_WORK_TREE=${quote(worktree)}
 `);
   };
   const isolateNetwork = hasNetworkIsolationBackend();
-  for (const def of await readFilterDefinitions(cwd, env, [])) {
+  for (const def of await readFilterDefinitions(input, [])) {
     const usesLfs = /\blfs\b/.test(`${def.clean ?? ''} ${def.smudge ?? ''} ${def.process ?? ''}`);
     const fromRepo = [...def.scopes].some((scope) => scope !== 'global' && scope !== 'system')
       || (input.repoLfsPrograms && usesLfs);

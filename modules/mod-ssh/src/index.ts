@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { chatsOf, defineModule, firstChars, type GoodVibesModule } from '@goodvibes/contracts';
-import type { SshHost, SshHostKey, SshRun, SshRunOutput } from '@goodvibes/contracts/ssh-runs';
+import type { SshHostInList, SshHostKey, SshRun, SshRunOutput } from '@goodvibes/contracts/ssh-runs';
 import {
   assertNotGoodVibesProductHome,
   isCloudMetadataHost,
@@ -18,7 +18,7 @@ import { HostKeys, nameInSsh } from './host-keys.ts';
 
 export type { SshRunner } from './commands.ts';
 
-export interface SshHostProfile extends SshHost {
+export interface SshHostProfile extends SshHostInList {
   readonly createdAt: number;
 }
 
@@ -232,6 +232,11 @@ export class SshService {
   private readonly isDefaultRunner: boolean;
   /** Which chats may use the hosts. */
   readonly chats: ReturnType<typeof chatsOf>;
+  /** The keys that hosts have shown and nobody has trusted, by the name of the host in ssh, so that every window shows them. */
+  private readonly unknownKeys = new Map<string, SshHostKey>();
+  /** Counts how often one was trusted or forgotten. */
+  private keyDecisions = 0;
+  onListChanged: (() => void) | undefined;
 
   constructor(
     private readonly db: Database,
@@ -329,7 +334,8 @@ export class SshService {
         identity_file = excluded.identity_file
       RETURNING created_at
     `).get(id, label, host, port, username, identityFile ?? null, now)!;
-    return {
+    this.onListChanged?.();
+    return this.withKey({
       id,
       label,
       host,
@@ -337,7 +343,12 @@ export class SshService {
       username,
       ...(identityFile !== undefined ? { identityFile } : {}),
       createdAt: row.created_at,
-    };
+    });
+  }
+
+  private withKey(host: SshHostProfile): SshHostProfile {
+    const hostKey = this.unknownKeys.get(nameInSsh(host.host, host.port));
+    return hostKey ? { ...host, hostKey } : host;
   }
 
   listHosts(): SshHostProfile[] {
@@ -345,7 +356,7 @@ export class SshService {
     return this.db.query<
       { id: string; label: string; host: string; port: number; username: string; identity_file: string | null; created_at: number },
       []
-    >('SELECT * FROM mod_ssh_hosts ORDER BY created_at DESC').all().map((r) => ({
+    >('SELECT * FROM mod_ssh_hosts ORDER BY created_at DESC').all().map((r) => this.withKey({
       id: r.id,
       label: r.label,
       host: r.host,
@@ -359,7 +370,9 @@ export class SshService {
   deleteHost(id: string, sessionId?: string): boolean {
     this.assertNotDisposed();
     this.chats.ofCall(sessionId);
-    return this.db.query('DELETE FROM mod_ssh_hosts WHERE id = ?').run(id).changes > 0;
+    const isDeleted = this.db.query('DELETE FROM mod_ssh_hosts WHERE id = ?').run(id).changes > 0;
+    if (isDeleted) this.onListChanged?.();
+    return isDeleted;
   }
 
   /** Runs a command until it is done, or until `signal` stops it. */
@@ -389,7 +402,33 @@ export class SshService {
   async unknownKeyOf(hostId: string, signal?: AbortSignal): Promise<SshHostKey | undefined> {
     this.assertNotDisposed();
     this.chats.ofCall();
-    return this.keys.check(await this.targetOf(hostId, signal), signal);
+    const target = await this.targetOf(hostId, signal);
+    let key: SshHostKey | undefined;
+    // What was compared with the keys that were known before is worth nothing after one was trusted or forgotten
+    for (let before = -1; before !== this.keyDecisions;) {
+      before = this.keyDecisions;
+      key = await this.keys.check(target, signal);
+    }
+    this.putKey(target.knownAs, key);
+    return key;
+  }
+
+  private putKey(knownAs: string, key: SshHostKey | undefined): void {
+    if (key) this.unknownKeys.set(knownAs, key);
+    else this.unknownKeys.delete(knownAs);
+    this.onListChanged?.();
+  }
+
+  /** The hosts with the keys that nobody has trusted. That can also have been done in a terminal since they were shown. */
+  async hostsWithKeys(): Promise<SshHostProfile[]> {
+    await Promise.all(this.listHosts().map(async ({ label, host, port, hostKey }) => {
+      if (!hostKey) return;
+      const now = await this.keys.compareAgain({ host: label, knownAs: hostKey.name, port }, hostKey.key);
+      // One that was trusted, forgotten or shown meanwhile is newer
+      if (this.unknownKeys.get(hostKey.name) !== hostKey || JSON.stringify(now) === JSON.stringify(hostKey)) return;
+      this.putKey(hostKey.name, now);
+    }));
+    return this.listHosts();
   }
 
   /** From now on a host is known by this key, which the person has seen. */
@@ -399,7 +438,9 @@ export class SshService {
     const host = this.hostKnownAs(hostId);
     if (name !== host.knownAs) throw new Error(`The address of ${host.host} has changed since it showed this key.`);
     await this.keys.trust(host, key);
+    this.keyDecisions += 1;
     this.commands.updateHostKeys(host.knownAs, () => undefined);
+    this.putKey(host.knownAs, undefined);
   }
 
   /** Forgets the keys that are known for a host, which is a new one then. */
@@ -408,7 +449,10 @@ export class SshService {
     this.chats.ofCall();
     const host = this.hostKnownAs(hostId);
     await this.keys.forget(host);
+    this.keyDecisions += 1;
     this.commands.updateHostKeys(host.knownAs, (key) => ({ ...key, known: [] }));
+    const shown = this.unknownKeys.get(host.knownAs);
+    this.putKey(host.knownAs, shown && { ...shown, known: [] });
   }
 
   /** What the person calls a host. */
@@ -520,6 +564,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
       const ns = ctx.getStorageNamespace?.();
       ns?.registerOwnedTables(['mod_ssh_hosts']);
       const activeService = getService();
+      activeService.onListChanged = () => ctx.listChanged?.('sshHosts');
       const assertActive = (): SshService => {
         if (disposed || gen !== generation || !service) {
           throw new Error('SSH module disposed');
@@ -552,7 +597,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
           chats.ofCall(p?.sessionId);
-          return { hosts: assertActive().listHosts() };
+          return { hosts: await assertActive().hostsWithKeys() };
         },
       });
       ctx.registerRpc({

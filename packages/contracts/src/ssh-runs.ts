@@ -26,6 +26,15 @@ export const SSH_HOST_FIELDS: ReadonlyArray<{ readonly id: keyof SshHostDraft; r
 export const sshHostDraftOf = ({ label, host, port, username, identityFile = '' }: SshHost): SshHostDraft =>
   ({ label, host, port: String(port), username, identityFile });
 
+/** What is filled in about a host that was changed elsewhere meanwhile: what was typed here stays, the rest is as it is now. */
+export function sshHostDraftAfter(draft: SshHostDraft, before: SshHostDraft, now: SshHostDraft): SshHostDraft {
+  const changed = SSH_HOST_FIELDS.filter(({ id }) => draft[id] === before[id] && draft[id] !== now[id]);
+  return changed.length === 0 ? draft : { ...draft, ...Object.fromEntries(changed.map(({ id }) => [id, now[id]])) };
+}
+
+export const sshHostRemovedText = (host: string): string =>
+  `"${host}" was removed while you were changing it. If you save your changes, it is in the list again.`;
+
 /** What `ssh.hosts.upsert` takes, or what is still wrong with it. */
 export function sshHostOf(draft: SshHostDraft): { readonly problem: string; readonly input?: undefined } | { readonly input: Omit<SshHost, 'id'>; readonly problem?: undefined } {
   const [label, host, port, username, identityFile] = [draft.label, draft.host, draft.port, draft.username, draft.identityFile].map((text) => text.trim());
@@ -50,6 +59,24 @@ export interface SshHostKey extends SshKey {
   /** What is known instead, and where that stands. Empty when the host is new. */
   readonly known: ReadonlyArray<SshKey & { readonly file: string; readonly line: number; readonly isOwn: boolean }>;
 }
+
+/** A host as it stands in the list. */
+export interface SshHostInList extends SshHost {
+  /** The key it has shown and nobody has trusted. */
+  readonly hostKey?: SshHostKey | undefined;
+}
+
+/** The list after a host was saved. */
+export const withSshHost = (hosts: readonly SshHostInList[], saved: SshHostInList): readonly SshHostInList[] =>
+  hosts.some(({ id }) => id === saved.id) ? hosts.map((host) => (host.id === saved.id ? saved : host)) : [saved, ...hosts];
+
+/** The list after one of its hosts was connected to: it has shown this key, or, without one, a key that is known. */
+export const withShownSshKey = (hosts: readonly SshHostInList[], { host, port }: SshHost, hostKey: SshHostKey | undefined): readonly SshHostInList[] =>
+  hosts.map((one) => (one.host === host && one.port === port ? { ...one, hostKey } : one));
+
+/** The list after the key that is shown under this name was trusted, without one then, or the old one there was forgotten. */
+export const withSshKey = (hosts: readonly SshHostInList[], name: string, hostKey: SshHostKey | undefined): readonly SshHostInList[] =>
+  hosts.map((host) => (host.hostKey?.name === name ? { ...host, hostKey } : host));
 
 const inWords = ({ kind, fingerprint }: SshKey): string => `${kind} ${fingerprint}`;
 

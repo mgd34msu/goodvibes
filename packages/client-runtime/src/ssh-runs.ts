@@ -64,8 +64,8 @@ async function aboutKey<T>(client: Caller, method: string, params: Readonly<Reco
 }
 
 /** Connects to a host. Gives back the key it shows when that isn't one that is known for it, and fails when it can't be reached. */
-export const checkSshHost = async (client: Caller, hostId: string, signal?: AbortSignal): Promise<SshHostKey | undefined> =>
-  (await aboutKey<{ readonly hostKey?: SshHostKey }>(client, 'ssh.hosts.check', { hostId }, { isRepeatable: true, isShown: true, signal })).hostKey;
+export const checkSshHost = async (client: Caller, hostId: string): Promise<SshHostKey | undefined> =>
+  (await aboutKey<{ readonly hostKey?: SshHostKey }>(client, 'ssh.hosts.check', { hostId }, { isRepeatable: true, isShown: true })).hostKey;
 
 /** From now on the host is known by the key it has shown. */
 export const trustSshKey = (client: Caller, hostId: string, { name, key }: SshHostKey): Promise<unknown> =>

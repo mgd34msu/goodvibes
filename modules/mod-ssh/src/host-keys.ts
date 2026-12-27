@@ -102,6 +102,11 @@ export class HostKeys {
     return undefined;
   }
 
+  /** How it stands now with a key that a host has shown before. Nothing for one that is known or revoked since. */
+  async compareAgain(target: Pick<SshTarget, 'host' | 'knownAs' | 'port'>, key: string): Promise<SshHostKey | undefined> {
+    return this.compared(target, key, await this.known(target.knownAs)).catch(() => undefined);
+  }
+
   /** From now on this key is the one by which the host is known. */
   async trust({ host, knownAs }: Pick<SshTarget, 'host' | 'knownAs'>, key: string): Promise<void> {
     if (!shownAs(key)) throw new Error('This is not the key of a host.');
@@ -141,7 +146,7 @@ export class HostKeys {
     if (left) throw new Error(`The key of ${host} could not be removed from ${left.file}, line ${left.line}.`);
   }
 
-  private async compared({ host, knownAs, port }: SshTarget, key: string, known: readonly KnownKey[]): Promise<SshHostKey | undefined> {
+  private async compared({ host, knownAs, port }: Pick<SshTarget, 'host' | 'knownAs' | 'port'>, key: string, known: readonly KnownKey[]): Promise<SshHostKey | undefined> {
     const shown = shownAs(key);
     if (!shown) throw new Error(`${host} shows a key that ssh doesn't describe.`);
     // One on another port is also known by the key of its name alone.

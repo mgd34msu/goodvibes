@@ -86,6 +86,13 @@ describe('pty', () => {
     // A CSI and a charset sequence split in the middle go out whole; one cut off at the end is dropped
     expect(strip('top\n\x1b[1', 'A\x1b[21', 'Gx')).toEqual(['top\n', '\x1b[1A', '\x1b[21Gx']);
     expect(sanitizeTerminalOutput(strip('hello\x1b(', 'B world\x1b[38;5').join(''))).toBe('hello world');
+
+    // Of all control strings only links to web addresses go out, and nothing else inside of one
+    const link = '\x1b]8;id=1;https://example.com/a;b\x1b\\text\x1b]8;;\x1b\\';
+    expect(strip('\x1b]8;id=1;https://exam', 'ple.com/a;b\x07text\x1b', ']8;;\x1b', '\\').join('')).toBe(link);
+    expect(sanitizeTerminalOutput(link)).toBe('text');
+    expect(strip('\x1b]8;;file:///etc/passwd\x07text\x1b]8;;\x07').join('')).toBe('text');
+    expect(strip('\x1b]8;;https://a.example/\x1b]52;c;c2VjcmV0\x07A\x1b]8;;https://a.example/\x9d52;c;c2VjcmV0\x07B').join('')).toBe('AB');
   });
 
   test('supports pipe fallback, preserves buffer after natural process exit, and enforces 16-session cap', async () => {

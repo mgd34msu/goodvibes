@@ -1,3 +1,5 @@
+import { lastChars } from '@goodvibes/contracts';
+
 interface VtScreenState {
   rows: string[][];
   row: number;
@@ -15,6 +17,10 @@ export interface EscapeStripState {
   inDangerousEscapeIsOsc?: boolean | undefined;
   dangerousEscapeSawEsc?: boolean | undefined;
   inC1Csi?: boolean | undefined;
+  /** What an OSC has said so far, for as long as it can be a link (OSC 8). */
+  pendingLink?: string | undefined;
+  /** The text that follows belongs to a link. */
+  isLinkOpen?: boolean | undefined;
 }
 
 const DANGEROUS_ESCAPE_RE = /\x1b\][\s\S]*?(?:\x07|\x1b\\|\x9c|$)|\x1b[PX^_][\s\S]*?(?:\x1b\\|\x9c|$)|[\x90\x98\x9d\x9e\x9f][\s\S]*?(?:\x9c|\x07|\x1b\\|$)/g;
@@ -24,9 +30,40 @@ const UNSAFE_CTRL_RE = /[\x00-\x07\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
 const MAX_VT_LINE_TRACK_CHARS = 8 * 1024;
 const MAX_SANITIZE_VT_SCREEN_ROWS = 16_384;
 const MAX_PENDING_CSI_BYTES = 64;
+const LINK = '8;';
+/** Far above any address: a sequence that never ends isn't kept in memory. */
+const MAX_LINK_CHARS = 64 * 1024;
 
 function isDangerousC1Introducer(ch: string): boolean {
   return ch === '\x9d' || ch === '\x90' || ch === '\x98' || ch === '\x9e' || ch === '\x9f';
+}
+
+/** One more character of an OSC. Nothing is left as soon as it can't be a link any more. */
+function readLink(read: string | undefined, ch: string, code: number): string | undefined {
+  if (read === undefined || read.length >= MAX_LINK_CHARS) return undefined;
+  const isPart = read.length < LINK.length ? ch === LINK[read.length] : code >= 0x20 && (code < 0x7f || code > 0x9f);
+  return isPart ? read + ch : undefined;
+}
+
+/** What goes out of an OSC that has ended: the beginning of a link to a web address, or the end of the one before. */
+function takeLink(state: EscapeStripState): string {
+  const read = state.pendingLink;
+  state.pendingLink = undefined;
+  if (!read?.startsWith(LINK)) return '';
+  const address = read.indexOf(';', LINK.length) + 1;
+  const isWeb = address > 0 && /^https?:\/\//i.test(read.slice(address, address + 8));
+  if (!isWeb && !state.isLinkOpen) return '';
+  state.isLinkOpen = isWeb;
+  return isWeb ? `\x1b]${read}\x1b\\` : '\x1b]8;;\x1b\\';
+}
+
+/** The last characters of what was sent on. A link whose sequence would be cut in two goes as a whole: the rest of it would stand there as text. */
+export function lastOutput(text: string, maxChars: number): string {
+  const kept = lastChars(text, maxChars);
+  const start = text.length - kept.length;
+  const link = start > 0 ? text.lastIndexOf(`\x1b]${LINK}`, start - 1) : -1;
+  const end = link < 0 ? -1 : text.indexOf('\x1b\\', link) + 2;
+  return end > start ? text.slice(end) : kept;
 }
 
 function isUnsafeStreamingCtrlCode(code: number): boolean {
@@ -45,7 +82,7 @@ function isUnsafeStreamingCtrlCode(code: number): boolean {
  * (OSC 52 clipboard/title injection, DCS/APC/PM/SOS payloads, and their 8-bit C1 forms
  * including `\x90` DCS, `\x98` SOS, `\x9b` CSI, `\x9c` ST, `\x9d` OSC, `\x9e` PM, `\x9f` APC)
  * even when split arbitrarily across chunk boundaries or preceded by a stray ESC (`\x1b\x9d...`),
- * while preserving printable text and benign 7-bit SGR codes.
+ * while preserving printable text, benign 7-bit SGR codes and links to web addresses (OSC 8).
  */
 export function stripDangerousTerminalEscapesStreaming(
   state: EscapeStripState,
@@ -114,8 +151,11 @@ export function stripDangerousTerminalEscapesStreaming(
         state.dangerousEscapeSawEsc = false;
         state.inDangerousEscape = false;
         state.inDangerousEscapeIsOsc = false;
-        if (ch !== '\\') {
+        if (ch === '\\') {
+          out += takeLink(state);
+        } else {
           // The next escape sequence starts here, as in every terminal: one that was never closed hides nothing after it.
+          state.pendingLink = undefined;
           state.pendingEsc = true;
           i -= 1;
         }
@@ -125,10 +165,13 @@ export function stripDangerousTerminalEscapesStreaming(
       if (ch === '\x9c' || ch === '\x18' || ch === '\x1a' || (ch === '\x07' && state.inDangerousEscapeIsOsc !== false)) {
         state.inDangerousEscape = false;
         state.inDangerousEscapeIsOsc = false;
+        if (ch === '\x9c' || ch === '\x07') out += takeLink(state);
+        else state.pendingLink = undefined;
       } else if (ch === '\x1b') {
         state.dangerousEscapeSawEsc = true;
-      } else if (isDangerousC1Introducer(ch)) {
-        state.inDangerousEscapeIsOsc = ch === '\x9d';
+      } else {
+        if (isDangerousC1Introducer(ch)) state.inDangerousEscapeIsOsc = ch === '\x9d';
+        state.pendingLink = readLink(state.pendingLink, ch, code);
       }
       continue;
     }
@@ -139,6 +182,7 @@ export function stripDangerousTerminalEscapesStreaming(
         state.inDangerousEscape = true;
         state.inDangerousEscapeIsOsc = ch === ']';
         state.dangerousEscapeSawEsc = false;
+        state.pendingLink = ch === ']' ? '' : undefined;
         continue;
       }
       if (ch === '[') {

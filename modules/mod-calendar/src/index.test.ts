@@ -3,7 +3,8 @@ import { describe, expect, test } from 'bun:test';
 import type { ModuleContext, ModuleToolRegistration } from '@goodvibes/contracts';
 import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { CalendarAccountRegistry } from './accounts.ts';
-import { discoverCaldavCalendars, patchAttendeePartstatInIcs, reportCaldavEvents } from './caldav.ts';
+import { patchAttendeePartstatInIcs, reportCaldavEvents } from './caldav.ts';
+import { findCaldavCalendars } from './caldav-finding.ts';
 import { CalendarStore, createCalendarModule, removeDateFromIcs } from './index.ts';
 
 describe('mod-calendar', () => {
@@ -58,7 +59,7 @@ describe('mod-calendar', () => {
 
       // 2. Direct CalDAV calls to public http:// host or internal http:// hostname resolving to public IP fail closed
       await expect(
-        discoverCaldavCalendars({
+        findCaldavCalendars({
           baseUrl: 'http://caldav.example.com/dav/',
           username: 'alice',
           password: 'pw',

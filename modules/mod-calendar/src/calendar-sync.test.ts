@@ -6,7 +6,6 @@ import {
   CalendarStore,
   createCalendarModule,
   deleteCaldavEvent,
-  discoverCaldavCalendars,
   expandRruleOccurrences,
   exportEventsToIcs,
   foldIcsLine,
@@ -25,6 +24,7 @@ import {
   type CaldavResource,
   type CalendarSecretStorePort,
 } from './index.ts';
+import { findCaldavCalendars } from './caldav-finding.ts';
 
 function memorySecrets(): CalendarSecretStorePort & { readonly map: Map<string, string> } {
   const map = new Map<string, string>();
@@ -123,8 +123,8 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
       return new Response('ok', { status: 200 });
     }) as typeof fetch;
 
-    const cals = await discoverCaldavCalendars({ baseUrl: 'https://dav.acme.test/u/', username: 'u', password: 'p', fetchImpl: fakeFetch });
-    expect(cals).toEqual([{ href: '/cal/work/', displayName: 'Work' }]);
+    const cals = await findCaldavCalendars({ baseUrl: 'https://dav.acme.test/u/', username: 'u', password: 'p', fetchImpl: fakeFetch });
+    expect(cals).toEqual([{ url: 'https://dav.acme.test/cal/work/', name: 'Work', isAsked: false }]);
 
     const exposure = new ExposureTracker();
     const taintLedger = new UntrustedContentLedger();
@@ -155,6 +155,35 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     expect(sawPutIfMatch).toBe('"etag-1"');
     expect(putRes.etag).toBe('"etag-2"');
     db.close();
+  });
+
+  test('a CalDAV server can name another one for its calendars, and the password goes there only when both have the same owner', async () => {
+    const calendars = 'xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"';
+    const find = async (address: string, home: string): Promise<{ readonly found: readonly string[] | string; readonly signedInAt: readonly string[] }> => {
+      const signedInAt = new Set<string>();
+      const fetchImpl = (async (url: string, init: RequestInit) => {
+        const { host, pathname } = new URL(url);
+        if (new Headers(init.headers).has('authorization')) signedInAt.add(host);
+        const says = pathname === '/home/'
+          ? '<d:displayname>Work</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype>'
+          : `<c:calendar-home-set><d:href>${home}</d:href></c:calendar-home-set>`;
+        return new Response(`<d:multistatus ${calendars}><d:response><d:href>${pathname === '/home/' ? '/home/work/' : pathname}</d:href><d:propstat><d:prop>${says}</d:prop></d:propstat></d:response></d:multistatus>`, { status: 207 });
+      }) as unknown as typeof fetch;
+      const found = await findCaldavCalendars({ baseUrl: address, username: 'me', password: 'pw', fetchImpl })
+        .then((all) => all.map(({ url }) => url), (err: Error) => err.message);
+      return { found, signedInAt: [...signedInAt] };
+    };
+    expect(await find('https://dav.acme.example/', 'https://p42.acme.example/home/'))
+      .toEqual({ found: ['https://p42.acme.example/home/work/'], signedInAt: ['dav.acme.example', 'p42.acme.example'] });
+    for (const [address, home] of [
+      ['https://dav.acme.example/', 'https://dav.evil.example/home/'],
+      ['https://dav.acme.example/', 'http://p42.acme.example/home/'],
+      ['https://acme.co.uk/', 'https://evil.co.uk/home/'],
+    ] as const) {
+      const { found, signedInAt } = await find(address, home);
+      expect(found).toContain(`sends to another address: ${home}`);
+      expect(signedInAt).toEqual([new URL(address).host]);
+    }
   });
 
   test('CalendarAccountRegistry OAuth refresh & ETag ICS subscriptions mask secrets and support HTTP 304', async () => {
@@ -590,7 +619,12 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
         return new Response('', { status: 204, headers: { etag: '"e2"' } });
       }
       if (method === 'PROPFIND') {
-        return new Response('<d:multistatus xmlns:d="DAV:"></d:multistatus>', { status: 207 });
+        return new Response(
+          `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+             <d:response><d:href>/cal/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype></d:prop></d:propstat></d:response>
+           </d:multistatus>`,
+          { status: 207 },
+        );
       }
       return new Response('not found', { status: 404 });
     }) as typeof fetch;

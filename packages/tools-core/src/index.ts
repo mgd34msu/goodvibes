@@ -7,6 +7,7 @@ import type { FoundFile, ModuleToolRegistration, RiskClass, ToolOutput } from '@
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import {
+  afterAskingGit,
   assertSafeWorkspaceDir,
   assertWithinAnyWorkspace,
   assertWithinWorkspace,
@@ -1427,9 +1428,10 @@ export function createBuiltinCoreTools(options?: {
       const servers = containment.useSandbox && !containment.isolateNetwork ? await openGitServers(gitServersFor(cmd, safeCwd, wsRoots.allRoots)) : undefined;
       // Many can be started at once, and everything else has its turn between two of them.
       await rest();
+      const cancelled = { ok: false, output: '', error: 'Command cancelled.', summary: 'cancelled' };
       if (ctx.signal.aborted) {
         servers?.end();
-        return { ok: false, output: '', error: 'Command cancelled.', summary: 'cancelled' };
+        return cancelled;
       }
       const id = `bg_${randomUUID().slice(0, 8)}`;
       const folder = sessionState.folderOf(ctx.sessionId);
@@ -1442,7 +1444,7 @@ export function createBuiltinCoreTools(options?: {
       let mark: ProgramMark;
       let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
       try {
-        wrapped = wrapContainedCommand(resolveShellCommandArgv(cmd), {
+        wrapped = await afterAskingGit(() => wrapContainedCommand(resolveShellCommandArgv(cmd), {
           cwd: safeCwd,
           isCheckedCwd: true,
           useBubblewrap: containment.useSandbox,
@@ -1454,8 +1456,13 @@ export function createBuiltinCoreTools(options?: {
           ...(folder ? { sessionFolder: folder, privateTmpDir } : {}),
           serversFolder: servers?.folder,
           isDetached: true,
-        });
+        }), ctx.signal);
         release = wrapped.release;
+        if (ctx.signal.aborted) {
+          release?.();
+          servers?.end();
+          return cancelled;
+        }
         // With bwrap the folder of the session is `/tmp`.
         const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : folder ? temporaryPath(folder) : tmpdir();
         const commandEnv = buildSanitizedEnv(env, { ...sshAgentFor(wrapped.containmentStatus, env), TMPDIR: tmp, TEMP: tmp, TMP: tmp });

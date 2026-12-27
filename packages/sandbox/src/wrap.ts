@@ -272,6 +272,8 @@ export function wrapContainedCommand(
     readonly resourceLimits?: ContainmentResourceLimits | undefined;
     /** The id the caller has for the command already. */
     readonly id?: string | undefined;
+    /** For `askGitBeforehand`: goes only as far as it may have to ask Git something, and wraps nothing. */
+    readonly isOnlyToAsk?: boolean | undefined;
   },
 ): WrappedCommand {
   const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
@@ -402,6 +404,7 @@ export function wrapContainedCommand(
       open: ownFolders,
       asksAboutSubmodules: () => isHelped() && StandInFolders.areUsable(rawHome),
     });
+    if (options.isOnlyToAsk) return { cmd: onHost, sandboxedWithBwrap: false, processesAbove: 0, sandboxBackend: 'none', containmentStatus: 'host' };
     // Where no helper decides what a command does in them, there can be thousands to open to it.
     const [gitFolders, submodules]: readonly [readonly GitFolder[], readonly Submodule[]] = allSubmodules.length > 0 && isHelped()
       ? [[...folders, ...allSubmodules], []]

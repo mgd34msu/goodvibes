@@ -4,6 +4,7 @@ import { foldSearchText } from '@goodvibes/contracts';
 import { runStatements, searchedWords, TableReads, type IndexedTexts, type ReadApart, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { doInSteps } from '@goodvibes/sandbox';
 import type { EmailFolder } from './headers-and-attachments.ts';
+import { TEXT_PIECES } from './long-texts.ts';
 
 const MAIL_TEXTS: IndexedTexts = { table: 'mod_emails', index: 'mod_emails_fts', text: 'body' };
 
@@ -80,9 +81,23 @@ export async function pageOfMails(reads: TableReads, { folder, query = '', limit
   const files = await reads.rows<{ r: number; name: string }>(
     'SELECT m.rowid AS r, a.filename AS name FROM mod_email_attachments a JOIN mod_emails m ON m.id = a.email_id', [], signal,
   );
-  const wanted: Array<{ readonly folded: string; readonly rows: Set<number> }> = [];
-  for (const word of words) wanted.push({ folded: foldSearchText(word), rows: await reads.rowsWithWord(MAIL_TEXTS, word, signal) });
+  /** The pieces of long texts, which stand beside their mails. */
+  const pieces = [...await reads.rows<{ r: number; piece: number }>(
+    'SELECT m.rowid AS r, p.piece FROM mod_emails m JOIN mod_email_text_pieces p ON p.text_id = m.text_rest WHERE m.text_rest IS NOT NULL', [], signal,
+  )];
+  const wanted: Array<{ readonly folded: string; readonly rows: Set<number>; readonly pieces: ReadonlySet<number> }> = [];
+  for (const word of words) {
+    wanted.push({
+      folded: foldSearchText(word),
+      rows: await reads.rowsWithWord(MAIL_TEXTS, word, signal),
+      pieces: pieces.length > 0 ? await reads.rowsWithWord(TEXT_PIECES, word, signal) : new Set<number>(),
+    });
+  }
   return doInSteps((function* () {
+    for (const { r, piece } of pieces) {
+      for (const word of wanted) if (word.pieces.has(piece)) word.rows.add(r);
+      yield;
+    }
     for (const { r, name } of files) {
       const folded = foldSearchText(name);
       for (const word of wanted) if (folded.includes(word.folded)) word.rows.add(r);

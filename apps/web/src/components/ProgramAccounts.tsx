@@ -3,7 +3,9 @@ import { useState, type ReactNode } from 'react';
 import { Plus, SlidersHorizontal } from 'lucide-react';
 import { changeProgramAccount, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
+  agentToAddAgain,
   isAccountOn,
+  isAgentGone,
   programKey,
   runningLine,
   sameProgram,
@@ -32,9 +34,11 @@ export function ProgramAccounts(props: {
   /** As the service last sent them. */
   readonly live: readonly ProgramAccountSettings[] | undefined;
   readonly project: AccountProject | undefined;
+  /** What the settings were opened for, when it is a program. */
+  readonly wanted: ProgramRef | undefined;
   readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, live, project, onNotify } = props;
+  const { client, live, project, wanted, onNotify } = props;
   const { accounts, shortening, machine, problem, read } = useProgramAccounts(client, live);
   const [absent, setAbsent] = useState<ReadonlySet<string>>(new Set());
   const [openedRef, setOpened] = useState<ProgramRef>();
@@ -116,6 +120,14 @@ export function ProgramAccounts(props: {
       </div>
       {problem && !accounts && <span role="alert" style={{ color: 'var(--warn)', fontSize: 12 }}>{problem}</span>}
       {all.map(card)}
+      {wanted?.acpAgentId && accounts && isAgentGone(wanted, accounts) && (
+        <div className="gv-card" data-row={keyOf(wanted)}>
+          <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <span style={{ color: 'var(--warn)', fontSize: 12, flex: '1 1 200px', overflowWrap: 'anywhere' }}>{agentToAddAgain(wanted.acpAgentId)}</span>
+            <button type="button" className="gv-btn" onClick={() => setAdding(true)}><Plus size={12} /> Add it again</button>
+          </div>
+        </div>
+      )}
       {notFound.length > 0 && (
         <div className="gv-card">
           <span className="gv-muted" style={{ fontSize: 12 }}>Not found on this computer. Open one to install it or to say where it is.</span>

@@ -22,11 +22,14 @@ import {
 import {
   ACCOUNT_STATE_LABELS,
   accountNameProblem,
+  agentToAddAgain,
   fieldProblem,
   isAccountOn,
+  isAgentGone,
   movedOrder,
   programAccountLine,
   programKey,
+  programOfKey,
   runningLine,
   sameProgram,
   SAVED_FOR_OTHER,
@@ -224,9 +227,13 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     const { screen } = this;
     this.load(this.read().then(() => {
       if (this.isOver()) return;
-      const at = this.accounts.findIndex(({ driverId, acpAgentId }) => driverId === screen.wanted || (acpAgentId ?? driverId) === screen.wanted);
-      if (at > 0 && screen.path.length === 1 && screen.selectedIndex === 0) {
-        screen.selectedIndex = at;
+      const { wanted } = screen;
+      const at = this.accounts.findIndex(({ driverId, acpAgentId }) => driverId === wanted || (acpAgentId ?? driverId) === wanted);
+      const isGone = wanted !== undefined && !programOfKey(wanted) && isAgentGone({ driverId: 'acp', acpAgentId: wanted }, this.accounts);
+      if (isGone) this.say(agentToAddAgain(wanted));
+      if ((at > 0 || isGone) && screen.path.length === 1 && screen.selectedIndex === 0) {
+        // Behind the last program stands the row that adds one.
+        screen.selectedIndex = isGone ? this.accounts.length : at;
         screen.underSelection = undefined;
       }
       screen.wanted = undefined;

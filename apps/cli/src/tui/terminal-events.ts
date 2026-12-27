@@ -1,5 +1,6 @@
 import {
   AUTONOMY_LEVELS,
+  isAgentGone,
   pastedSecret,
   unrefTimer,
   type ApprovalScope,
@@ -199,10 +200,10 @@ function takeWay(tui: TuiSessionState, actions: TuiSessionActions, { way, replyI
   const provider = model?.includes('/') ? model.split('/', 1)[0] : undefined;
   if (way === 'model') open('model');
   else if (way === 'permissions') open('permissions');
-  else if (way === 'sign-in' && program) open('providers', { initialQuery: programName, initialTab: 'subscriptions', signInTo: program });
-  else if (way === 'sign-in') open('providers', { initialQuery: provider, autoConfigure: true });
-  else if (program) open('program-accounts', { initialQuery: programName });
-  else open('providers', { initialQuery: provider, opensConnection: true });
+  else if (way === 'sign-in' && program && !isAgentGone(program, tui.client.getState().programAccounts ?? [program])) {
+    open('providers', { initialQuery: programName, initialTab: 'subscriptions', signInTo: program });
+  } else if (program) open('program-accounts', { initialQuery: programName });
+  else open('providers', { initialQuery: provider, opensConnection: true, autoConfigure: way === 'sign-in' });
 }
 
 /** Carry out what a key or click on the selected row asks for. False when it is not for the row at all. */

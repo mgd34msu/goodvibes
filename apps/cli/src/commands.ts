@@ -283,7 +283,10 @@ export interface WorkspaceModalOptions {
   readonly initialQuery?: string | undefined;
   readonly initialTab?: string | undefined;
   readonly autoConfigure?: boolean | undefined;
-  /** The provider that is looked for is opened when it is a connection of one's own; the others are only shown. */
+  /**
+   * The provider that is looked for is the one of a chat's model. It is opened when it is a connection of one's own; the
+   * others are only shown, and one that is gone can be added again.
+   */
   readonly opensConnection?: boolean | undefined;
   /** A program whose sign-in starts with the screen. */
   readonly signInTo?: ProgramRef | undefined;

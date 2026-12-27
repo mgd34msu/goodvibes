@@ -57,6 +57,7 @@ import { listNotes, readAgentRuns, withTranscript } from './transcript.ts';
 import { PluginValues } from './plugin-values.ts';
 import { StepwiseWrites } from './stepwise-writes.ts';
 import { bringsVeryLongText, eventToStore } from './stored-events.ts';
+import { readHere, type TableQuery } from './table-reads.ts';
 import { hasTextsToMend, mendTexts, tornTexts } from './torn-texts.ts';
 import { keepTextsWhole } from './whole-texts.ts';
 import { wordsOf, type NextWord } from './word-index.ts';
@@ -3002,16 +3003,16 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   /** The rows of texts and numbers that a query of a module finds, read in the thread for those, or here when there is none. */
-  async readApart<Row>(sql: string, params: readonly SQLQueryBindings[], signal?: AbortSignal): Promise<Iterable<Row>> {
+  async readApart<Row>(query: TableQuery, signal?: AbortSignal): Promise<Iterable<Row>> {
     if (this.closed) throw new Error('EventSink is closed');
     if (this.moduleWorker) {
       try {
-        return await this.moduleWorker.rows<Row>(sql, params, signal);
+        return await this.moduleWorker.rows<Row>(query, signal);
       } catch (err) {
         if (signal?.aborted || this.moduleWorker.isClosed()) throw err;
       }
     }
-    return this.db.query<Row, SQLQueryBindings[]>(sql).all(...params);
+    return readHere<Row>(this.db, query);
   }
 
   /**

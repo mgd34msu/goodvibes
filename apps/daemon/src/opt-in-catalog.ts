@@ -1333,6 +1333,7 @@ export function createDefaultOptInCatalog(deps: {
         onOpenings: deps.onMailFilesReady,
         writeLarge: deps.writeLarge,
         writeInSteps: deps.writeInSteps,
+        readApart: deps.readApart,
       });
     }),
     entry('mod-calendar', async () => {

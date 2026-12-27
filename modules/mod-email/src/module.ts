@@ -142,9 +142,11 @@ export function createEmailModule(
           previewChars: z.number().int().nonnegative().optional(),
           sessionId: z.string().trim().min(1).optional(),
         }).optional(),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sessionId = chats.ofCall(p?.sessionId);
-          return { ...getService().page({ ...p, limit: p?.limit ?? 50, sessionId }), missing: getService().older.missingIn({ ...p }) };
+          // Looked at before the list, or mails that come in meanwhile would be in neither
+          const missing = getService().older.missingIn({ ...p });
+          return { ...await getService().page({ ...p, limit: p?.limit ?? 50, sessionId }, call?.signal), missing };
         },
       });
       ctx.registerRpc({

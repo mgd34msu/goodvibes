@@ -256,13 +256,35 @@ export async function endDesktopSpeech(): Promise<void> {
 /** So much of a file goes to the desktop app at once. */
 const FILE_PIECE_BYTES = 1_500_000;
 
+declare global {
+  interface Window {
+    /** How many files this page is saving with the desktop app, which doesn't start again meanwhile. */
+    goodvibesSaves?: number;
+  }
+}
+
 /** Puts a file into the Downloads folder and returns where it is. */
 export async function saveWithDesktopApp(name: string, content: Blob): Promise<string> {
+  window.goodvibesSaves = (window.goodvibesSaves ?? 0) + 1;
+  try {
+    return await sendInPieces(name, content);
+  } finally {
+    window.goodvibesSaves -= 1;
+  }
+}
+
+async function sendInPieces(name: string, content: Blob): Promise<string> {
   let file: number | undefined;
+  const send = (piece: string | null, isLast: boolean) =>
+    invokeTauri<{ file: number; path: string | null }>('save_file_piece', { file, name, piece, isLast });
   for (let start = 0; ; start += FILE_PIECE_BYTES) {
     const isLast = start + FILE_PIECE_BYTES >= content.size;
-    const piece = await blobAsBase64(content.slice(start, start + FILE_PIECE_BYTES), name);
-    const saved = await invokeTauri<{ file: number; path: string | null }>('save_file_piece', { file, name, piece, isLast });
+    const piece = await blobAsBase64(content.slice(start, start + FILE_PIECE_BYTES), name).catch(async (err: unknown) => {
+      // What the app has of it goes
+      if (file !== undefined) await send(null, true).catch(() => {});
+      throw err;
+    });
+    const saved = await send(piece, isLast);
     if (saved?.path) return saved.path;
     if (!saved || isLast) throw new Error(`"${name}" could not be saved`);
     file = saved.file;

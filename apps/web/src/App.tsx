@@ -276,7 +276,7 @@ export function App() {
   const [hostEpoch, setHostEpoch] = useState<number>(1);
   const [activeClientState, setActiveClientState] = useState<GoodVibesClient | null>(null);
   const [wantedDestination, setDestination] = useState<Destination>(readHashDestination);
-  const [placesInitialTab, setPlacesInitialTab] = useState<TabDeepLinkRequest<'mcp' | 'phone'> | undefined>(() => {
+  const [placesInitialTab, setPlacesInitialTab] = useState<TabDeepLinkRequest<'mcp' | 'phone' | 'tailscale'> | undefined>(() => {
     const rawHash = typeof window !== 'undefined' ? window.location.hash : '';
     return normalizeDeepLinkPath(rawHash).split('?')[0] === 'phone' ? { tab: 'phone', seq: 1 } : undefined;
   });
@@ -1870,6 +1870,11 @@ export function App() {
                   onOpenPluginPage={(key) => {
                     setInspectorOpen(false);
                     openPluginPage(key);
+                  }}
+                  onOpenTailscale={() => {
+                    setInspectorOpen(false);
+                    navigate('places');
+                    setPlacesInitialTab({ tab: 'tailscale', seq: ++deepLinkSeqRef.current });
                   }}
                   activeCwd={activeCwd}
                   activeProjectId={activeProject?.id}

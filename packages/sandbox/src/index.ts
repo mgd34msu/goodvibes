@@ -235,6 +235,7 @@ export { unsentTo } from './connection-checks.ts';
 export { computingTime } from './computing-time.ts';
 export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.ts';
 export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';
+export { answerConnection, headerOf, type AskedRequest, type HeaderLines, type OwnAnswer, type PassedOn } from './passed-on.ts';
 export { pinnedHttp2Request } from './http2-request.ts';
 export { isRefused } from './rights.ts';
 export { requestUntilSilent, SILENCE_MS } from './until-silent.ts';

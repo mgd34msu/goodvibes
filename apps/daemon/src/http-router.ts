@@ -243,7 +243,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         headers: {
           'content-type': 'text/html; charset=utf-8',
           'content-length': String(Buffer.byteLength(html, 'utf8')),
-          ...pageHeaders(),
+          ...pageHeaders(req.headers.get('host')),
           'cache-control': isSignedIn ? 'no-store' : 'no-cache',
         },
       });

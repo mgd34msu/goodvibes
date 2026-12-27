@@ -59,6 +59,7 @@ export type RefusalCode =
   | 'CHAT_FILES_MISSING'
   | 'FORBIDDEN'
   | 'NEEDS_CLIENT_ID'
+  | 'NEEDS_HTTPS'
   | 'NO_ADDRESS'
   | 'NO_TAILSCALE'
   | 'NOT_ON_THIS_SERVER'

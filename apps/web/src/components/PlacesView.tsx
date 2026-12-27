@@ -42,12 +42,14 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
   readonly state: ClientRuntimeState;
   readonly activeProjectId?: string | undefined;
   readonly activeCwd?: string | undefined;
-  readonly initialTab?: PlacesTab | TabDeepLinkRequest<PlacesTab> | undefined;
+  /** Tailscale is one of the pages about the machines. */
+  readonly initialTab?: PlacesTab | TabDeepLinkRequest<PlacesTab | 'tailscale'> | undefined;
   readonly phoneExecutor?: PhoneNodeExecutor | undefined;
   readonly connections?: AppConnections | undefined;
   readonly onNotify: Notify;
 }) {
-  const { tab: wanted, seq } = resolveTabDeepLink(initialTab);
+  const { tab: asked, seq } = resolveTabDeepLink<PlacesTab | 'tailscale'>(initialTab);
+  const wanted = asked === 'tailscale' ? 'infra' : asked;
   const [wantedTab, setTab] = usePlaceState<PlacesTab>('places', wanted ?? 'mcp');
   const isEverythingHere = mayDoEverything(state.rights);
   // The only page here that is about the device itself, not about what GoodVibes is connected to
@@ -112,7 +114,7 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
           <PowerControls {...part} />
         </Suspense>
       </Tab>
-      <Tab id="infra" shown={tab}><InfraView {...part} state={state} connections={connections} /></Tab>
+      <Tab id="infra" shown={tab}><InfraView {...part} state={state} connections={connections} tailscaleAsked={asked === 'tailscale' ? seq : undefined} /></Tab>
       <StepUpVerificationModal open={pendingPrompt !== null} prompt={pendingPrompt} client={client} onCancel={handleCancel} onVerified={handleVerified} />
     </div>
   );

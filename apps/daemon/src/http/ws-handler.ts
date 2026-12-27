@@ -22,6 +22,7 @@ import {
   isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
   PEER_DENIED_EVENT_DOMAINS,
+  requestLoginStorage,
   requestOriginStorage,
   requestPrincipalStorage,
   requestRelayedStorage,
@@ -687,11 +688,15 @@ export function createBunWebsocketHandler(
               : ws.data.isRelayed === true
                 ? (ws.data.transport === 'paired-channel' ? 'paired-channel' : 'remote-unpaired')
                 : (ws.data.transport ?? 'remote-unpaired');
+          const { rawToken, authSource, cookieId, presentedRelayCode: relayCode } = ws.data;
+          const isRelayed = ws.data.isRelayed === true;
           return requestPrincipalStorage.run(livePrincipal, () =>
-            requestTransportStorage.run(liveTransport, () =>
-              requestRpcTransportStorage.run('ws', () =>
-                requestRelayedStorage.run(ws.data.isRelayed === true, () =>
-                  requestOriginStorage.run(ws.data.allowedOrigin ?? null, fn),
+            requestLoginStorage.run({ principal: livePrincipal, rawToken, authSource, cookieId, relayCode, isRelayed }, () =>
+              requestTransportStorage.run(liveTransport, () =>
+                requestRpcTransportStorage.run('ws', () =>
+                  requestRelayedStorage.run(isRelayed, () =>
+                    requestOriginStorage.run(ws.data.allowedOrigin ?? null, fn),
+                  ),
                 ),
               ),
             ),

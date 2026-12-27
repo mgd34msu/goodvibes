@@ -43,8 +43,10 @@ export interface PreviewTunnelClientHandle {
 export interface ResolvedPreviewUrl {
   readonly url: string;
   readonly tunneled: boolean;
-  readonly mode: 'direct' | 'http-proxy' | 'relay-fetch';
+  readonly mode: 'direct' | 'own-address' | 'http-proxy' | 'relay-fetch';
   readonly relayPath?: string | undefined;
+  /** Where the app reaches the computer that gives the dev server an address of its own. */
+  readonly at?: string | undefined;
 }
 
 export interface RelayedPreviewDocument {
@@ -202,7 +204,8 @@ export function buildPreviewHttpProxyPath(target: {
 /**
  * Resolve a preview target URL for direct local, remote direct, or E2EE Relay daemon connections:
  * - Local loopback: direct target URL (`mode: 'direct'`).
- * - Remote direct (LAN/Tailnet/Public/SSH): daemon HTTP preview proxy `/api/preview/http?port=<p>&host=<h>` (`mode: 'http-proxy'`).
+ * - Remote direct, and the web app is that computer's too: an address of its own there (`mode: 'own-address'`, see `PreviewFromElsewhere`).
+ * - Remote direct otherwise: daemon HTTP preview proxy `/api/preview/http?port=<p>&host=<h>` (`mode: 'http-proxy'`).
  * - E2EE Relay: NEVER emits WebSocket-only `/api/preview/tunnel` or `window.location.origin`; returns
  *   `mode: 'relay-fetch'` with `relayPath: '/api/preview/http?port=<p>&host=<h>'` for `fetchRelayedPreviewDocument()`.
  */
@@ -236,6 +239,12 @@ export function resolvePreviewTunnelUrl(
   }
   const daemonBase = resolveDaemonBaseUrlForPreviewTunnel(client);
   if (daemonBase) {
+    // Only next to a page of the same computer does every browser keep the cookie of the preview.
+    if (new URL(daemonBase).hostname === globalThis.location?.hostname) {
+      const there = new URL(trimmed);
+      there.hostname = target.host === '::1' ? '[::1]' : target.host;
+      return { url: there.href, tunneled: true, mode: 'own-address', at: new URL(daemonBase).origin };
+    }
     try {
       return {
         url: new URL(proxyPath.replace(/^\/+/, ''), `${daemonBase.replace(/\/+$/, '')}/`).toString(),

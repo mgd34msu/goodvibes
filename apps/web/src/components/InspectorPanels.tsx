@@ -63,6 +63,7 @@ import { ListEnd } from './ListEnd.tsx';
 import { MachineChoice, MachinesLine } from './MachineChoice.tsx';
 import { McpServerPages } from './McpServerPages.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
+import { PreviewFromElsewhere } from './PreviewFromElsewhere.tsx';
 import { FramedPreview, RelayedPreview } from './PreviewPage.tsx';
 import { RemoveWorktreeDialog, type WorktreeToRemove } from './RemoveWorktreeDialog.tsx';
 import { Tab } from './Tab.tsx';
@@ -143,6 +144,7 @@ export function InspectorPanels(props: {
   readonly initialPluginPanelKey?: string | undefined;
   readonly onSelectPluginPanelKey?: ((key: string) => void) | undefined;
   readonly onOpenPluginPage?: ((panelKey: string) => void) | undefined;
+  readonly onOpenTailscale?: (() => void) | undefined;
   /** Goes up when the user has decided whether they trust a folder. */
   readonly trustChanges?: number | undefined;
   readonly onTrustFolder?: ((folder: string) => Promise<void>) | undefined;
@@ -162,6 +164,7 @@ export function InspectorPanels(props: {
     initialPluginPanelKey,
     onSelectPluginPanelKey,
     onOpenPluginPage,
+    onOpenTailscale,
     trustChanges = 0,
     onTrustFolder,
   } = props;
@@ -234,6 +237,7 @@ export function InspectorPanels(props: {
   const lookRef = useRef(0);
   const [selectedPreviewUrl, setSelectedPreviewUrl] = useState<string>('');
   const [previewNonce, setPreviewNonce] = useState(0);
+  const [shownPreviewAddress, setShownPreviewAddress] = useState<string>();
   const isOnThisComputer = useIsOnThisComputer();
   const [previewWindowOpen, setPreviewWindowOpen] = useState(false);
   useEffect(() => (isOnThisComputer ? followDesktopPreviewWindow(setPreviewWindowOpen) : undefined), [isOnThisComputer]);
@@ -669,6 +673,7 @@ export function InspectorPanels(props: {
   const effectivePreviewUrl = resolvedPreview?.url ?? currentPreview?.url ?? '';
   const isRelayedPreview = resolvedPreview?.mode === 'relay-fetch';
   const externalPreviewUrl = (() => {
+    if (resolvedPreview?.mode === 'own-address') return shownPreviewAddress ?? '';
     if (!effectivePreviewUrl || isRelayedPreview) return '';
     if (resolvedPreview?.tunneled && effectivePreviewUrl.startsWith('/')) {
       const base = resolveDaemonBaseUrlForPreviewTunnel(client);
@@ -1405,7 +1410,7 @@ export function InspectorPanels(props: {
                       <option key={p.id} value={p.url}>{p.title} ({p.url})</option>
                     ))}
                   </select>
-                  {currentPreview && currentPreviewTarget && !isRelayedPreview && (
+                  {currentPreview && currentPreviewTarget && !isRelayedPreview && resolvedPreview?.mode !== 'own-address' && (
                     <button
                       type="button"
                       className={`gv-btn ${tunnelState === 'open' || tunnelState === 'connecting' ? 'gv-btn-accent' : ''}`}
@@ -1526,6 +1531,19 @@ export function InspectorPanels(props: {
                       relayPath={resolvedPreview.relayPath}
                       title={currentPreview.title}
                       viewportMode={viewportMode}
+                    />
+                  ) : resolvedPreview?.at !== undefined ? (
+                    <PreviewFromElsewhere
+                      key={effectivePreviewUrl}
+                      client={client}
+                      at={resolvedPreview.at}
+                      url={effectivePreviewUrl}
+                      title={currentPreview.title}
+                      viewportMode={viewportMode}
+                      isConnected={state.connection === 'connected'}
+                      reloads={previewNonce}
+                      onShown={setShownPreviewAddress}
+                      onOpenTailscale={isEverythingHere ? onOpenTailscale : undefined}
                     />
                   ) : (
                     <FramedPreview

@@ -1,6 +1,6 @@
 /** Mails from Gmail: those that came in or were moved since the last time, and those further down. */
 import { PageTrail } from '@goodvibes/contracts';
-import { readBoundedJsonStrict } from '@goodvibes/sandbox';
+import { readFittingJson } from '@goodvibes/sandbox';
 import {
   fetchGmailMail,
   gmailFolder,
@@ -13,7 +13,7 @@ import {
 } from './gmail.ts';
 import { replyAddresses, type EmailFolder } from './headers-and-attachments.ts';
 import { notGiven } from './mail-handover.ts';
-import { KEEP_AFTER_MS, MAX_LIST_BYTES, noteMissing } from './mail-text.ts';
+import { KEEP_AFTER_MS, noteMissing } from './mail-text.ts';
 import { fetchInTurn, STEP_MAILS, type FetchedMail, type WalkStep, type WalkWish } from './mail-walks.ts';
 import { isSafeRemotePathSegment } from './pinned-transport.ts';
 
@@ -98,7 +98,7 @@ async function readHistory(
       await resp.body?.cancel().catch(() => {});
       return undefined;
     }
-    const page = (await readBoundedJsonStrict(resp, MAX_LIST_BYTES, 'Gmail')) as {
+    const page = (await readFittingJson(resp, 'Gmail')) as {
       readonly historyId?: string;
       readonly nextPageToken?: string;
       readonly history?: ReadonlyArray<{

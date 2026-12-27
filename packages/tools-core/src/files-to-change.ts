@@ -123,9 +123,9 @@ export async function openToChange(ctx: ToolExecutionContext, { tool, input: { p
   if (!found && !isOverwriting) throw new NotChanged(notFound(label));
   return {
     bytes: found ? found.bytes : new Uint8Array(),
-    save: async ({ bytes, kept = 'too large' }) => {
+    save: async ({ bytes, kept = 'unseen' }) => {
       const path = await putFile(ctx, at.fullPath, { bytes, label, action, signal: ctx.signal, found: found?.stat, isAnyway: isOverwriting && isLastTry });
-      return note(path, !found ? 'made' : found.bytes ? kept : 'too large');
+      return note(path, !found ? 'made' : found.bytes ? kept : 'unseen');
     },
   };
 }

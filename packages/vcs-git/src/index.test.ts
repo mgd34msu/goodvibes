@@ -595,6 +595,39 @@ describe('vcs-git', () => {
     }
   });
 
+  test('one change goes where it was shown, also in a file whose lines repeat', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-repeat-'));
+    const run = (...args: string[]): Promise<{ readonly stdout: string }> => runContained(['git', ...args], { cwd: dir, workspaceRoot: dir });
+    const file = join(dir, 'list.txt');
+    const entries = Array.from({ length: 40 }, () => ['{', 'a', 'size 3', 'b', '}']);
+    const before = `${entries.flat().join('\n')}\n`;
+    const notes = 'note\n'.repeat(30);
+    const alone = `${entries.with(10, ['{', 'a', 'size 4', 'b', '}']).flat().join('\n')}\n`;
+    const partOf = async (mode: 'unstaged' | 'staged', nr: number): Promise<string> => {
+      const [names, ...parts] = (await getGitDiff(dir, undefined, mode)).split(/^(?=@@)/m);
+      return names!.slice(names!.indexOf('--- ')) + parts[nr]!;
+    };
+    try {
+      await run('init', '-b', 'main');
+      await run('config', 'user.email', 'test@goodvibes.local');
+      await run('config', 'user.name', 'GoodVibes Test');
+      writeFileSync(file, before);
+      await run('add', '-A');
+      await run('commit', '-m', 'init');
+      writeFileSync(file, notes + alone);
+      await stageHunkChanges(dir, await partOf('unstaged', 1));
+      expect((await run('show', ':list.txt')).stdout).toBe(alone);
+      await run('add', '-A');
+      await unstageHunkChanges(dir, await partOf('staged', 1));
+      expect((await run('show', ':list.txt')).stdout).toBe(notes + before);
+      await run('reset');
+      await revertHunkChanges(dir, await partOf('unstaged', 0));
+      expect(readFileSync(file, 'utf8')).toBe(alone);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('reverting a renamed file brings the old one back, and loses nothing when that is not possible', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-git-rename-'));
     const run = (...args: string[]): Promise<{ readonly stdout: string }> => runContained(['git', ...args], { cwd: dir, workspaceRoot: dir });

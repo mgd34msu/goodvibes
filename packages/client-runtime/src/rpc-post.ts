@@ -1,4 +1,5 @@
 import {
+  ANSWER_LATER_STATUS,
   MAX_RPC_BODY_BYTES,
   RPC_ANSWER_PART_HEADER,
   RPC_PARTS_PATH,
@@ -17,6 +18,8 @@ export interface PostedCall {
   readonly params?: unknown;
   readonly token?: string | undefined;
   readonly callId?: string | undefined;
+  /** The event stream over which the service can say that the call has ended. When it takes long the answer is `ANSWER_LATER_STATUS`. */
+  readonly stream?: string | undefined;
   readonly idempotencyKey?: string | undefined;
   readonly stepUpAssertion?: string | undefined;
   /** Whether the call may be made again when its answer got lost. */
@@ -210,7 +213,7 @@ export async function postRpc(
   call: PostedCall,
   relay: { readonly isConnected: boolean } | null = null,
 ): Promise<PostedAnswer> {
-  const { method, params, callId, stepUpAssertion, onMoved } = call;
+  const { method, params, callId, stream, stepUpAssertion, onMoved } = call;
   /** Waits for a request or its answer. A relay that is still there has a reason of its own when that fails. */
   const over = async <T>(work: Promise<T>): Promise<T> => {
     try {
@@ -319,12 +322,13 @@ export async function postRpc(
   }
 
   const makeCall = async (body: string): Promise<PostedAnswer> => {
-    const answer = await readAnswer(await sendRequest('/api/rpc', {
+    const res = await sendRequest(stream ? `/api/rpc?stream=${stream}` : '/api/rpc', {
       method: 'POST',
       headers: callHeaders,
       body,
       ...(call.signal ? { signal: call.signal } : {}),
-    }), onMoved);
+    });
+    const answer = await readAnswer(res, res.status === ANSWER_LATER_STATUS ? undefined : onMoved);
     const parts = relay ? rpcPartsNamedIn(answer.text) : null;
     if (!parts) return answer;
     const download: Download = { ...parts, callId, text, answer, parts: new Array<Uint8Array | undefined>(parts.count).fill(undefined) };

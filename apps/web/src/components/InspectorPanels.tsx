@@ -28,7 +28,7 @@ import {
   type RestoreAnswer,
 } from '@goodvibes/client-runtime';
 import { agentsInOrder, controlAgent, endedAgents, isOnlyWatched, listedAgents, newAgentRequest, tellAgent } from '@goodvibes/client-runtime/agents-at-work';
-import { DRIVER_IDS, firstChars, isAtWork, isBranchName, mayCall, toBranchName, type DriverId, type FleetNodeRecord, type StageResult } from '@goodvibes/contracts';
+import { DRIVER_IDS, firstChars, isAtWork, isBranchName, mayCall, shortTitle, toBranchName, type DriverId, type FleetNodeRecord, type StageResult } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { resolveClientAuthToken } from '../lib/auth-token.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
@@ -128,6 +128,8 @@ const terminalTab = (terminal: PtySessionView): PtyTabEntry => ({ ...terminal, l
 
 /** So many lines of a part go along with a comment on it. The agent reads the rest itself: a new file is one part. */
 const COMMENTED_LINES = 200;
+/** And so many characters: in a minified file one line can have millions. */
+const COMMENTED_CHARS = 40_000;
 
 /** Keeps what is shown when the same comes again, so that nothing is drawn anew. */
 const unlessSame = <T,>(next: T) => (shown: T | null): T => (shown !== null && JSON.stringify(shown) === JSON.stringify(next) ? shown : next);
@@ -503,9 +505,12 @@ export function InspectorPanels(props: {
   useEffect(() => setDrawnFiles(LIST_PAGE_ROWS), [activeCwd, diffMode]);
   /** The files that did not fit in with the others and were asked for by themselves. */
   const [loadedFiles, setLoadedFiles] = useState<ReadonlyMap<string, ChangedFile>>(new Map());
-  const loadedFilesRef = useRef(loadedFiles);
-  loadedFilesRef.current = loadedFiles;
-  useEffect(() => setLoadedFiles(new Map()), [client, activeCwd, gitChanges?.mode]);
+  /** Their paths, also while the answer is still on its way. */
+  const askedFilesRef = useRef(new Set<string>());
+  useEffect(() => {
+    askedFilesRef.current.clear();
+    setLoadedFiles(new Map());
+  }, [client, activeCwd, gitChanges?.mode]);
   const refreshGitRef = useRef(refreshGit);
   refreshGitRef.current = refreshGit;
   const onSendToChatRef = useRef(onSendToChat);
@@ -575,10 +580,13 @@ export function InspectorPanels(props: {
         if (!isByItself && isCurrentHost(reqClient, reqHostGen) && !isStepUpCancelledError(err)) onNotifyRef.current(errMsg(err), 'error');
       });
   }, []);
-  const handleLoadDiffFile = useCallback((filePath: string) => loadDiffFile(filePath, false), [loadDiffFile]);
+  const handleLoadDiffFile = useCallback((filePath: string) => {
+    askedFilesRef.current.add(filePath);
+    loadDiffFile(filePath, false);
+  }, [loadDiffFile]);
   // Those that are open stay open when the changes are others, and get their new lines a moment later.
   useEffect(() => {
-    for (const path of loadedFilesRef.current.keys()) loadDiffFile(path, true);
+    for (const path of askedFilesRef.current) loadDiffFile(path, true);
   }, [gitChanges, loadDiffFile]);
 
   const handleRequestRevertDiffFile = useCallback((filePath: string) => {
@@ -636,12 +644,13 @@ export function InspectorPanels(props: {
 
   const handleSendHunkComment = useCallback((filePath: string, hunk: ParsedDiffHunk, comment: string) => {
     const lines = hunk.lines.slice(0, COMMENTED_LINES).map((l) => l.text).join('\n');
+    const isTooLong = lines.length > COMMENTED_CHARS;
     const left = hunk.lines.length - COMMENTED_LINES;
     onSendToChatRef.current?.([
       `Review comment on \`${filePath}:${hunk.newStart}\` (${hunk.header}):`,
-      fenced(lines, 'diff'),
-      ...(left > 0 || hunk.isCut
-        ? [`(Only the beginning of this part. The file has the ${hunk.isCut ? 'rest' : `other ${left.toLocaleString('en-US')} lines`}.)`]
+      fenced(firstChars(lines, COMMENTED_CHARS), 'diff'),
+      ...(left > 0 || hunk.isCut || isTooLong
+        ? [`(Only the beginning of this part. The file has the ${hunk.isCut || isTooLong ? 'rest' : `other ${left.toLocaleString('en-US')} lines`}.)`]
         : []),
       comment,
     ].join('\n'));
@@ -1655,7 +1664,7 @@ export function InspectorPanels(props: {
       <ConfirmDialog
         open={confirmRevertHunk !== null}
         title="Take Back This Part?"
-        message={confirmRevertHunk ? `This change of “${confirmRevertHunk.filePath}” is lost:\n\n${confirmRevertHunk.hunk.lines.slice(0, 6).map((l) => l.text).join('\n')}${confirmRevertHunk.hunk.isCut ? '\n… and more' : confirmRevertHunk.hunk.lines.length > 6 ? `\n… and ${(confirmRevertHunk.hunk.lines.length - 6).toLocaleString()} more lines` : ''}` : ''}
+        message={confirmRevertHunk ? `This change of “${confirmRevertHunk.filePath}” is lost:\n\n${confirmRevertHunk.hunk.lines.slice(0, 6).map((l) => shortTitle(l.text, 120)).join('\n')}${confirmRevertHunk.hunk.isCut ? '\n… and more' : confirmRevertHunk.hunk.lines.length > 6 ? `\n… and ${(confirmRevertHunk.hunk.lines.length - 6).toLocaleString()} more lines` : ''}` : ''}
         confirmLabel="Take Back"
         danger
         onCancel={() => setConfirmRevertHunk(null)}

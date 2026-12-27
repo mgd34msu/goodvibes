@@ -1,3 +1,4 @@
+import { formatElapsed } from '@goodvibes/client-runtime';
 import type { MessagePart, MessageRecord, ToolActivitySummary } from '@goodvibes/contracts';
 
 export type ReplyItem =
@@ -60,6 +61,18 @@ export function inOrder({ parts = [], tools = [] }: Reply, content: string): rea
   if (last?.kind === 'text') items[items.length - 1] = { ...last, text: last.text + rest };
   else putText('text:end', rest);
   return [...[...calls.values()].map((tool): ReplyItem => ({ kind: 'call', key: tool.callId, tool })), ...items];
+}
+
+/** What stands above the thinking of a reply: that it goes on, or how long it took. An imported reply doesn't have the time. */
+export function thinkingLine({ parts = [], deliveryState }: Pick<MessageRecord, 'parts' | 'deliveryState'>): string {
+  const last = parts.at(-1);
+  if (deliveryState === 'streaming' && last?.kind === 'thinking' && last.endedAt === undefined) return 'Thinking…';
+  let ms = 0;
+  for (const part of parts) {
+    if (part.kind === 'thinking' && part.startedAt !== undefined && part.endedAt !== undefined) ms += part.endedAt - part.startedAt;
+  }
+  // What came in one piece has no time of its own.
+  return ms < 100 ? 'Thought' : `Thought for ${formatElapsed(ms)}`;
 }
 
 /** The words of a reply as they are read on the screen: those before and after a call stand apart. */

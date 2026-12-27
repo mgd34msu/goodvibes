@@ -20,8 +20,9 @@ export function NoticeRoom() {
         delete dataset['notices'];
         return;
       }
-      dataset['notices'] = box > 0 ? 'box' : 'edge';
+      // Known before the style sheet takes it from the height of a phone's page, which would lose its height and go to its top
       style.setProperty('--gv-notices', `${stack.offsetHeight}px`);
+      dataset['notices'] = box > 0 ? 'box' : 'edge';
       // The list of commands opens from the box itself. A line can stand between that and the notices.
       const field = messageField()?.closest('.gv-composer');
       style.setProperty('--gv-box', `${field ? window.innerHeight - field.getBoundingClientRect().top : 0}px`);

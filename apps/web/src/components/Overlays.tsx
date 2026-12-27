@@ -1304,7 +1304,7 @@ export function ConfirmDialog(props: {
           <strong>{props.title}</strong>
           <button type="button" className="gv-icon-btn" aria-label="Close confirmation dialog" onClick={() => props.onCancel()}><X size={15} /></button>
         </div>
-        <p className="gv-muted" style={{ margin: '0 0 16px', overflowWrap: 'anywhere' }}>{props.message}</p>
+        <p className="gv-muted" style={{ margin: '0 0 16px', overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }}>{props.message}</p>
         {props.children}
         <div className="gv-row" style={{ justifyContent: 'flex-end' }}>
           <button

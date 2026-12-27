@@ -65,6 +65,12 @@ const SUB_TAB_CALLS: PageCalls<WorkSubTab> = {
   contracts: 'contracts.list', automation: 'triggers.list', approvals: 'approval.resolve', fleet: 'all', usage: 'usage.history',
 };
 
+/**
+ * The last press on a notification whose approval was brought into view. Each press does that once, as soon as the approval is
+ * there, also when Work is left and opened again: after that the page stays where somebody reads or answers.
+ */
+let shownNotification: string | undefined;
+
 /** Drawn again only when a chat changes, not with every other change on the page. */
 const ChatRows = memo(function ChatRows({ chats, onSelect }: {
   readonly chats: ClientRuntimeState['sessions'];
@@ -242,10 +248,12 @@ export function WorkView(props: {
   });
 
   useEffect(() => {
-    if (subTab === 'approvals' && focusApprovalId) {
-      approvalCardRefs.current[focusApprovalId]?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
-    }
-  }, [subTab, focusApprovalId, state.approvals]);
+    const card = subTab === 'approvals' && focusApprovalId ? approvalCardRefs.current[focusApprovalId] : undefined;
+    const notification = `${requestedSeq} ${focusApprovalId}`;
+    if (!card || shownNotification === notification) return;
+    shownNotification = notification;
+    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [subTab, focusApprovalId, requestedSeq, state.approvals]);
 
   const loadContracts = async (): Promise<void> => {
     const reqClient = client;

@@ -886,7 +886,7 @@ class Reader {
   }
 
   /** An argument that can be an option or any number of words. Until that is told, what stands behind it can't be read. */
-  private isOpen(arg: string | undefined): arg is string {
+  private isOpen(arg: string | undefined): boolean {
     if (arg === undefined || !hasPlaces(arg)) return false;
     return isList(arg) || (this.canBeOption(arg) && !/^--\w[\w-]*=/.test(arg));
   }

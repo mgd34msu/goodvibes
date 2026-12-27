@@ -176,7 +176,7 @@ export function followDesktopPreviewWindow(tell: (isOpen: boolean) => void): () 
     tell((event as CustomEvent<unknown>).detail === true);
   };
   window.addEventListener('goodvibes:preview-window', take);
-  void invokeTauri<boolean>('is_preview_window_open').then((isOpen) => { if (!isTold) tell(isOpen); }, () => {});
+  void invokeTauri<boolean>('is_preview_window_open').then((isOpen) => { if (!isTold) tell(isOpen === true); }, () => {});
   return () => {
     isTold = true;
     window.removeEventListener('goodvibes:preview-window', take);

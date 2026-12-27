@@ -439,25 +439,31 @@ export class JobsElsewhere {
 
   /** The step may be done there in part or in full; its machine is to leave it when it can be reached again. */
   stepLost(lease: JobLeaseRecord): Error {
+    const reason = this.stepLostReason(lease);
     // One that went there over an access token is only lost when its machine has nothing left of it, or there is no way to it.
     if (!isOverToken(lease)) {
       this.leases.requestStop(lease.jobId);
       queueMicrotask(() => this.show());
     }
-    return Object.assign(new Error(this.stepLostReason(lease)), { code: 'REMOTE_STEP_LOST' });
+    return Object.assign(new Error(reason), { code: 'REMOTE_STEP_LOST' });
   }
 
   private stepLostReason(lease: JobLeaseRecord): string {
     const { workerNodeId } = lease;
-    if (!isOverToken(lease)) return this.lostReason(workerNodeId, 'this step');
+    if (!isOverToken(lease)) return this.lostReason(lease, 'this step');
     return this.svc.coordinator.listNodes().some(({ id }) => id === workerNodeId)
       ? `${this.labelOf(workerNodeId)} can't tell any more what became of this step. It may be done there in part or in full, so it was not run again.`
       : 'The machine that worked on this step is not in the list of machines any more. The step may be done there in part or in full, so it was not run again.';
   }
 
-  private lostReason(nodeId: string, what: string): string {
-    if (this.isRemoved(nodeId)) return `${this.labelOf(nodeId)} is not linked with this machine any more. It worked on ${what}, which may be done there in part or in full, so it was not run again.`;
-    return `${this.labelOf(nodeId)} could not be reached any more while it worked on ${what}. It may be done there in part or in full, so it was not run again.`;
+  private lostReason({ jobId, workerNodeId }: JobLeaseRecord, what: string): string {
+    const label = this.labelOf(workerNodeId);
+    const isRemoved = this.isRemoved(workerNodeId);
+    if (this.leases.isUnconfirmed(jobId)) {
+      return `${label} ${isRemoved ? 'is not linked with this machine any more' : 'could not be reached any more'}. It had not said yet whether ${what} arrived there, so it was not run again.`;
+    }
+    if (isRemoved) return `${label} is not linked with this machine any more. It worked on ${what}, which may be done there in part or in full, so it was not run again.`;
+    return `${label} could not be reached any more while it worked on ${what}. It may be done there in part or in full, so it was not run again.`;
   }
 
   /** Its machine has finished the job, and what came of it only arrives when GoodVibes is updated there. */
@@ -822,7 +828,7 @@ export class JobsElsewhere {
     const agent = this.current(lease);
     if (!agent) return;
     const isDoneThere = this.leases.isResultHeldBack(lease) === true;
-    const reason = isDoneThere ? this.updateReason(agent.nodeId, false) : this.lostReason(agent.nodeId, 'this');
+    const reason = isDoneThere ? this.updateReason(agent.nodeId, false) : this.lostReason(lease, 'this');
     if (!isDoneThere && !this.isRemoved(agent.nodeId)) this.lost.set(lease.jobId, lease);
     this.settle(agent, 'failed', [agent.text, isDoneThere ? `[${reason}]` : this.lostNotice(agent.nodeId)].filter(Boolean).join('\n\n'), reason);
   }

@@ -21,7 +21,9 @@ import {
   assertValidAccessTeamDomain,
   assertValidHostname,
   cleanString,
+  normalizeAddress,
   normalizeHostname,
+  shownHostname,
 } from './hostnames.ts';
 import {
   CloudflareControlPlaneError,
@@ -57,7 +59,8 @@ const CROSS_ORIGIN_SAFE_HEADERS: ReadonlySet<string> = new Set([
   'user-agent',
 ]);
 
-const EMAIL_RE = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
+/** Letters of any language stand before the `@`; what is after it comes as it goes over the internet. */
+const EMAIL_RE = /^[\p{L}\p{M}\p{N}.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/iu;
 const MAX_JWT_CHARS = 16 * 1024;
 const MAX_JWKS_CACHE_ENTRIES = 64;
 const ALLOWED_JWT_ALGS: ReadonlySet<string> = new Set(['RS256', 'ES256']);
@@ -211,7 +214,7 @@ function validatePolicyRule(rule: CloudflareAccessPolicyRule, contextLabel: stri
     );
   }
   if (rule.email !== undefined) {
-    const email = cleanString(rule.email.email).toLowerCase();
+    const email = normalizeAddress(rule.email.email);
     if (!EMAIL_RE.test(email)) {
       throw new CloudflareControlPlaneError(
         `Invalid Access policy email address in ${contextLabel}`,
@@ -450,6 +453,8 @@ export class CloudflareAccessManager {
     readonly previousPolicies?: CloudflareAccessPoliciesBefore | undefined;
   }> {
     const domain = assertValidHostname(input.domain);
+    /** As the apps have it that are read. */
+    const shown = shownHostname(domain);
     const appName = cleanString(input.appName) || ACCESS_APP_NAME;
     const validatedPolicies = (input.policies ?? []).map((p) => validateAccessPolicyInput(p));
     const seenPolicyNames = new Set<string>();
@@ -482,14 +487,14 @@ export class CloudflareAccessManager {
       const existingDomain = normalizeHostname(existingApp.domain);
       if (!existingDomain || existingDomain !== domain) {
         throw new CloudflareControlPlaneError(
-          `Refusing to mutate Cloudflare Access application "${existingApp.id}" in place because its current domain "${existingApp.domain || 'unknown'}" does not match target domain "${domain}".`,
+          `Refusing to mutate Cloudflare Access application "${existingApp.id}" in place because its current domain "${existingApp.domain || 'unknown'}" does not match target domain "${shown}".`,
           'CLOUDFLARE_ACCESS_APP_DOMAIN_MISMATCH',
           409,
         );
       }
       previousApp = existingApp;
       previousPolicies = await this.client.readAccessPolicies(accountId, existingApp.id);
-      if (existingApp.name === appName && existingApp.domain === domain) {
+      if (existingApp.name === appName && existingApp.domain === shown) {
         // Skip redundant PUT when name and domain already match so custom Access app
         // attributes (session_duration, type, allowed_idps, etc.) are never silently reset.
         app = existingApp;
@@ -512,14 +517,14 @@ export class CloudflareAccessManager {
         const matchDomain = normalizeHostname(match.domain);
         if (!matchDomain || matchDomain !== domain) {
           throw new CloudflareControlPlaneError(
-            `Refusing to mutate Cloudflare Access application "${match.id}" in place because its current domain "${match.domain || 'unknown'}" does not match target domain "${domain}".`,
+            `Refusing to mutate Cloudflare Access application "${match.id}" in place because its current domain "${match.domain || 'unknown'}" does not match target domain "${shown}".`,
             'CLOUDFLARE_ACCESS_APP_DOMAIN_MISMATCH',
             409,
           );
         }
         previousApp = match;
         previousPolicies = await this.client.readAccessPolicies(accountId, match.id);
-        if (match.name === appName && match.domain === domain) {
+        if (match.name === appName && match.domain === shown) {
           app = match;
         } else {
           previousApp = await this.client.readAccessApplication(accountId, match.id);

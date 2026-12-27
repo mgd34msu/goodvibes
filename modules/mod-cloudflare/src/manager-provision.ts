@@ -14,6 +14,7 @@ import {
   cleanString,
   normalizeHostname,
   normalizeProvisionHostnames,
+  shownHostname,
 } from './hostnames.ts';
 import {
   ACCOUNT_SCOPED_CONFIG_RESET,
@@ -148,14 +149,15 @@ export async function provisionOperation(
   });
 
   const normalizedDaemonHostname = normalizeHostname(daemonHostname);
-  const prevDaemonHostname = normalizeHostname(
+  const prevNormalizedHostname = normalizeHostname(
     sameAccountConfig?.daemonHostname || sameAccountProvisioned?.tunnel?.hostname || '',
   );
+  const prevDaemonHostname = shownHostname(prevNormalizedHostname);
   const prevAccessHostname = normalizeHostname(
     sameAccountProvisioned?.access?.hostname || sameAccountConfig?.daemonHostname || '',
   );
   const hostnameChanged = Boolean(
-    prevDaemonHostname && normalizedDaemonHostname && prevDaemonHostname !== normalizedDaemonHostname,
+    prevNormalizedHostname && normalizedDaemonHostname && prevNormalizedHostname !== normalizedDaemonHostname,
   );
   const reuseConfiguredAccessAppId = Boolean(
     sameAccountConfig?.accessAppId
@@ -218,7 +220,7 @@ export async function provisionOperation(
   ) {
     throw new CloudflareControlPlaneError(
       existingAccessAppId && existingAccessHostname && normalizedDaemonHostname && existingAccessHostname !== normalizedDaemonHostname
-        ? `Nothing was set up: Cloudflare asks for a sign-in at ${existingAccessHostname}, but not at ${normalizedDaemonHostname}. Set up the sign-in along with it (components.zeroTrustAccess), or take the sign-in away first.`
+        ? `Nothing was set up: Cloudflare asks for a sign-in at ${shownHostname(existingAccessHostname)}, but not at ${daemonHostname}. Set up the sign-in along with it (components.zeroTrustAccess), or take the sign-in away first.`
         : `Nothing was set up: a sign-in was wanted at Cloudflare before, and there is none at ${daemonHostname || 'the name that leads to GoodVibes'}. Set up the sign-in along with it (components.zeroTrustAccess), or take the sign-in away first.`,
       'CLOUDFLARE_ACCESS_NOT_READY',
       409,
@@ -885,7 +887,7 @@ export async function provisionOperation(
         && prevAccessAppId !== effectiveAccessAppId,
     );
     const prevHostnameDnsRecords = (sameAccountProvisioned?.dns ?? []).filter(
-      (r) => normalizeHostname(r.name) === prevDaemonHostname,
+      (r) => normalizeHostname(r.name) === prevNormalizedHostname,
     );
     const prevTunnelIngressRetirementConfirmed = Boolean(
       !prevTunnelId
@@ -1290,7 +1292,7 @@ export async function provisionOperation(
         });
       } else {
         for (const prevRec of sameAccountProvisioned.dns) {
-          if (normalizeHostname(prevRec.name) !== prevDaemonHostname) continue;
+          if (normalizeHostname(prevRec.name) !== prevNormalizedHostname) continue;
           const prevRecId = prevRec.id;
           if (!prevRecId) continue;
           if (prevRec.adopted) {

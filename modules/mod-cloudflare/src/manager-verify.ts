@@ -7,7 +7,7 @@ import {
   resolveSafePublicDestination,
 } from '@goodvibes/sandbox';
 import { CLOUDFLARE_OPERATIONAL_TOKEN_KEY } from './constants.ts';
-import { cleanString, normalizeHostname } from './hostnames.ts';
+import { cleanString, normalizeHostname, shownHostname } from './hostnames.ts';
 import { describeDeployedResources } from './provisioned.ts';
 import {
   extractVaultSecretKey,
@@ -87,7 +87,7 @@ export async function statusOperation(ctx: CloudflareManagerRuntimeContext): Pro
   const statusAccessHost = normalizeHostname(record?.access?.hostname || '');
   if (record?.access?.appId && statusActiveHost && statusAccessHost && statusAccessHost !== statusActiveHost) {
     warnings.push(
-      `Cloudflare asks for a sign-in at ${statusAccessHost}, but not at ${statusActiveHost}, which leads to GoodVibes.`,
+      `Cloudflare asks for a sign-in at ${shownHostname(statusAccessHost)}, but not at ${shownHostname(statusActiveHost)}, which leads to GoodVibes.`,
     );
   }
 
@@ -276,7 +276,7 @@ export async function startConnectorOperation(
   if (accessConfiguredOrAttempted && (!accessAppReady || accessHostnameMismatch)) {
     throw new CloudflareControlPlaneError(
       accessHostnameMismatch
-        ? `The tunnel was not opened: Cloudflare asks for a sign-in at ${accessHostname || 'another name'}, but not at ${activeDaemonHostname}, which leads to GoodVibes.`
+        ? `The tunnel was not opened: Cloudflare asks for a sign-in at ${shownHostname(accessHostname) || 'another name'}, but not at ${shownHostname(activeDaemonHostname)}, which leads to GoodVibes.`
         : 'The tunnel was not opened: Cloudflare asks for no sign-in yet. Set it up again.',
       'CLOUDFLARE_ACCESS_NOT_READY',
       409,

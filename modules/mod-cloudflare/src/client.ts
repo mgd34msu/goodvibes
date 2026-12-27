@@ -25,6 +25,8 @@ import {
   assertValidWorkerName,
   cleanString,
   normalizeHostname,
+  shownAddress,
+  shownHostname,
 } from './hostnames.ts';
 import {
   CloudflareControlPlaneError,
@@ -33,6 +35,7 @@ import {
   type CloudflareAccessAppRecord,
   type CloudflareAccessPolicyInput,
   type CloudflareAccessPolicyRecord,
+  type CloudflareAccessPolicyRule,
   type CloudflareAccessServiceTokenRecord,
   type CloudflareAccountRecord,
   type CloudflareClientOptions,
@@ -156,6 +159,17 @@ function toAccessPolicyRecord(
   };
 }
 
+/** A policy to be looked at, with the names in its rules as people read them. One that is sent back stays as it came. */
+function shownAccessPolicy(policy: CloudflareAccessPolicyRecord): CloudflareAccessPolicyRecord {
+  const shown = (rules: readonly CloudflareAccessPolicyRule[]): readonly CloudflareAccessPolicyRule[] => rules.map((rule) => ({
+    ...rule,
+    ...(typeof rule.email?.email === 'string' ? { email: { ...rule.email, email: shownAddress(rule.email.email) } } : {}),
+    ...(typeof rule.email_domain?.domain === 'string' ? { email_domain: { ...rule.email_domain, domain: shownHostname(rule.email_domain.domain) } } : {}),
+  }));
+  const { include, exclude, require } = policy;
+  return { ...policy, include: shown(include), ...(exclude ? { exclude: shown(exclude) } : {}), ...(require ? { require: shown(require) } : {}) };
+}
+
 /** The settings of an app or policy as Cloudflare takes them back: without the ones it fills in by itself. */
 function writableFields(raw: object): Record<string, unknown> {
   return Object.fromEntries(
@@ -206,6 +220,10 @@ function isCatchAllRule(rule: CloudflareTunnelIngressRule): boolean {
   const host = normalizeHostname(rule.hostname);
   return (!host || host === '*') && !rule.path;
 }
+
+/** With its name as people read it. */
+const shownRule = (rule: CloudflareTunnelIngressRule): CloudflareTunnelIngressRule =>
+  rule.hostname ? { ...rule, hostname: shownHostname(rule.hostname) } : rule;
 
 /** The rules as they are, with an answer for all other requests behind them if they have none. */
 export function withCatchAllRule(ingress: readonly CloudflareTunnelIngressRule[]): CloudflareTunnelIngressRule[] {
@@ -782,15 +800,19 @@ export class CloudflareApiClient {
   async listZones(filter?: { readonly accountId?: string | undefined; readonly name?: string | undefined }): Promise<CloudflareZoneRecord[]> {
     const query: Record<string, string> = {};
     if (filter?.accountId) query['account.id'] = assertCloudflareSlug(filter.accountId, 'accountId');
-    if (filter?.name) query['name'] = assertValidHostname(filter.name);
-    const rows = await this.requestPaginated<{ id?: string; name?: string; status?: string; account?: { id?: string } }>(
+    const zonesOf = (name?: string) => this.requestPaginated<{ id?: string; name?: string; status?: string; account?: { id?: string } }>(
       '/zones',
-      { query },
+      { query: { ...query, name } },
       50,
     );
+    // Cloudflare calls a domain what people call it, `müller.example`, but the names in it what they are on the way, `xn--…`.
+    const name = filter?.name ? assertValidHostname(filter.name) : undefined;
+    const shown = name && shownHostname(name);
+    const found = await zonesOf(shown);
+    const rows = found.length === 0 && name !== shown ? await zonesOf(name) : found;
     return rows.map((z) => ({
       id: String(z.id ?? ''),
-      name: String(z.name ?? ''),
+      name: shownHostname(String(z.name ?? '')),
       ...(typeof z.status === 'string' ? { status: z.status } : {}),
       ...(typeof z.account?.id === 'string' ? { accountId: z.account.id } : {}),
     }));
@@ -803,7 +825,7 @@ export class CloudflareApiClient {
     return {
       ...(nameServers.length > 0 ? { nameServers } : {}),
       id: String(z.id ?? id),
-      name: String(z.name ?? ''),
+      name: shownHostname(String(z.name ?? '')),
       ...(typeof z.status === 'string' ? { status: z.status } : {}),
       ...(typeof z.account?.id === 'string' ? { accountId: z.account.id } : {}),
     };
@@ -880,7 +902,7 @@ export class CloudflareApiClient {
     const ingress = Array.isArray(r.config?.ingress) ? r.config.ingress : [];
     const warp = r.config?.['warp-routing'];
     return {
-      ingress,
+      ingress: ingress.map(shownRule),
       ...(warp && typeof warp.enabled === 'boolean' ? { warpRouting: { enabled: warp.enabled } } : {}),
     };
   }
@@ -923,9 +945,7 @@ export class CloudflareApiClient {
     );
     const warp = r.config?.['warp-routing'] ?? config.warpRouting;
     return {
-      ingress: Array.isArray(r.config?.ingress)
-        ? r.config.ingress
-        : redactValue(config.ingress, 'local', { secretValues: this.secretList() }) as readonly CloudflareTunnelIngressRule[],
+      ingress: (Array.isArray(r.config?.ingress) ? r.config.ingress : this.masked(config.ingress)).map(shownRule),
       ...(warp && typeof warp.enabled === 'boolean' ? { warpRouting: { enabled: warp.enabled } } : {}),
     };
   }
@@ -983,8 +1003,9 @@ export class CloudflareApiClient {
     const extraSecrets = this.secretList();
     for (let i = 0; i < config.ingress.length; i += 1) {
       const rule = config.ingress[i]!;
-      if (unchanged.some((r) => r === rule || isDeepStrictEqual(r, rule))) {
-        normalizedIngress.push(rule);
+      const known = unchanged.find((r) => r === rule || isDeepStrictEqual(r, rule) || isDeepStrictEqual(shownRule(r), rule));
+      if (known) {
+        normalizedIngress.push(known);
         continue;
       }
       if (rule.path !== undefined && !cleanString(rule.path)) {
@@ -1103,7 +1124,8 @@ export class CloudflareApiClient {
     return {
       id: String(app.id ?? fallback?.id ?? ''),
       name: String(app.name ?? fallback?.name ?? ''),
-      domain: String(app.domain ?? fallback?.domain ?? ''),
+      // Behind the name there can be a path.
+      domain: String(app.domain ?? fallback?.domain ?? '').replace(/^[^/]+/, shownHostname),
       ...(typeof app.aud === 'string' ? { aud: app.aud } : {}),
       ...(typeof app.type === 'string' ? { type: app.type } : {}),
       ...(typeof app.session_duration === 'string' ? { sessionDuration: app.session_duration } : {}),
@@ -1117,7 +1139,10 @@ export class CloudflareApiClient {
   async listAccessApplications(accountId: string, filter?: { readonly domain?: string | undefined }): Promise<CloudflareAccessAppRecord[]> {
     const id = assertCloudflareSlug(accountId, 'accountId');
     const query: Record<string, string> = {};
-    if (filter?.domain) query['domain'] = assertValidHostname(filter.domain);
+    const domain = filter?.domain ? assertValidHostname(filter.domain) : undefined;
+    // An app has the spelling its maker gave it, `müller.example` or `xn--…`, so where there are two Cloudflare isn't asked for one.
+    const hasTwoSpellings = domain !== undefined && domain !== shownHostname(domain);
+    if (domain && !hasTwoSpellings) query['domain'] = domain;
     const rows = await this.requestPaginated<{
       id?: string;
       name?: string;
@@ -1131,7 +1156,8 @@ export class CloudflareApiClient {
       `/accounts/${id}/access/apps`,
       { query },
     );
-    return rows.map((app) => this.parseAccessAppRecord(app));
+    const apps = rows.map((app) => this.parseAccessAppRecord(app));
+    return hasTwoSpellings ? apps.filter((app) => normalizeHostname(app.domain) === domain) : apps;
   }
 
   async getAccessApplication(accountId: string, appId: string): Promise<CloudflareAccessAppRecord> {
@@ -1234,7 +1260,7 @@ export class CloudflareApiClient {
       },
     });
     if (isAsked && !(Array.isArray(updated.destinations) && updated.destinations.some(isName))) {
-      throw new CloudflareControlPlaneError(`Cloudflare did not take ${name} into its sign-in`, 'CLOUDFLARE_MALFORMED_RESPONSE', 502);
+      throw new CloudflareControlPlaneError(`Cloudflare did not take ${shownHostname(name)} into its sign-in`, 'CLOUDFLARE_MALFORMED_RESPONSE', 502);
     }
     return wasAsked !== isAsked;
   }
@@ -1321,7 +1347,7 @@ export class CloudflareApiClient {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const aId = assertCloudflareSlug(appId, 'appId');
     const rows = redactAccessPolicyResult(await this.readRawAccessPolicies(accId, aId), this.secretList());
-    return rows.map((p) => toAccessPolicyRecord(p));
+    return rows.map((p) => shownAccessPolicy(toAccessPolicyRecord(p)));
   }
 
   private async readRawAccessPolicies(accId: string, aId: string): Promise<RawAccessPolicy[]> {
@@ -1410,7 +1436,7 @@ export class CloudflareApiClient {
       preserveSecretsInResult: true,
       body: accessPolicyBody(input),
     });
-    return toAccessPolicyRecord(redactAccessPolicyResult(rawP, this.secretList()), { input });
+    return shownAccessPolicy(toAccessPolicyRecord(redactAccessPolicyResult(rawP, this.secretList()), { input }));
   }
 
   /** Replaces the whole policy: `input` needs the `otherSettings` that were read with it, or they are gone. */
@@ -1438,10 +1464,10 @@ export class CloudflareApiClient {
     if (reusable && precedence !== undefined && precedence !== current?.precedence) {
       await this.changePoliciesOfApp(accId, aId, (policies) => policies.map((p) => (p.id === polId ? { ...p, precedence } : p)));
     }
-    return toAccessPolicyRecord(
+    return shownAccessPolicy(toAccessPolicyRecord(
       redactAccessPolicyResult({ ...rawP, ...(reusable ? { reusable, ...(precedence !== undefined ? { precedence } : {}) } : {}) }, this.secretList()),
       { id: polId, input },
-    );
+    ));
   }
 
   /**

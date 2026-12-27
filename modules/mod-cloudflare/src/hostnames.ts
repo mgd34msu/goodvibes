@@ -1,3 +1,4 @@
+import { domainToASCII, domainToUnicode } from 'node:url';
 import { redactLocalText } from '@goodvibes/redaction';
 import { isRestrictedHost } from '@goodvibes/sandbox';
 import { CLOUDFLARE_ACCESS_DOMAIN_SUFFIX } from './constants.ts';
@@ -41,17 +42,41 @@ export function assertValidWorkerName(value: string): string {
   return trimmed;
 }
 
-/** Normalize a hostname string (lowercase, strip trailing dot). */
+/** Each part of a name by itself, as `_dmarc` or `*` can stand before one in any letters. Some keyboards have dots of their own. */
+const eachPart = (name: string, isMeant: RegExp, turn: (part: string) => string): string =>
+  name.split(/[.\u3002\uff0e\uff61]/).map((part) => (isMeant.test(part) && turn(part)) || part).join('.');
+
+/**
+ * A name as it goes over the internet, and as two of them are compared: `Müller.example.` is `xn--mller-kva.example`.
+ * What can't be a name only gets lower case.
+ */
 export function normalizeHostname(raw: string | undefined | null): string {
-  const trimmed = cleanString(raw).toLowerCase().replace(/\.+$/, '');
-  return trimmed;
+  return eachPart(cleanString(raw), /[^\x00-\x7f]/, domainToASCII).toLowerCase().replace(/\.+$/, '');
 }
+
+/** The same name as people read and write it: `xn--mller-kva.example` is `müller.example`. */
+export function shownHostname(raw: string | undefined | null): string {
+  return eachPart(cleanString(raw), /^xn--[\x00-\x7f]*$/i, (part) => domainToUnicode(inSingleBytes(part)));
+}
+
+/** Bun gives `xn--mller-kva` back as it is when the text takes two bytes a letter, as one from `domainToASCII` does. */
+const inSingleBytes = (ascii: string): string => Buffer.from(ascii, 'latin1').toString('latin1');
+
+/** What stands behind the `@` is the name of a computer too. */
+function withHost(address: string, turn: (name: string) => string): string {
+  const at = address.lastIndexOf('@') + 1;
+  return address.slice(0, at) + turn(address.slice(at));
+}
+
+export const normalizeAddress = (address: string): string => withHost(cleanString(address), normalizeHostname).toLowerCase();
+export const shownAddress = (address: string): string => withHost(address, shownHostname);
 
 /**
  * Strictly validate a public Cloudflare hostname for Tunnels, DNS CNAMEs, or Access apps:
  * - rejects empty strings, wildcards (`*`), schemes, ports, paths, spaces, control chars
  * - rejects IPv4/IPv6 literals and restricted/loopback/local/metadata hosts via `@goodvibes/sandbox`
  * - enforces RFC 1123 labels (`[a-z0-9-]`, max 63 chars/label, max 253 total, at least 2 labels)
+ * A name in letters beyond those comes back as it goes over the internet (`normalizeHostname`).
  */
 export function assertValidHostname(raw: string): string {
   return checkedName(raw, (part) => HOSTNAME_LABEL_RE.test(part));
@@ -64,7 +89,7 @@ function checkedName(raw: string, isLabel: (part: string) => boolean): string {
   const normalized = normalizeHostname(trimmed);
   if (IP_LITERAL_RE.test(normalized) || (normalized && isRestrictedHost(normalized))) {
     throw new CloudflareControlPlaneError(
-      `Cloudflare can't lead to "${redactLocalText(normalized)}": it is an address, or a name that only your own network knows.`,
+      `Cloudflare can't lead to "${redactLocalText(trimmed)}": it is an address, or a name that only your own network knows.`,
       'CLOUDFLARE_RESTRICTED_HOSTNAME',
       400,
     );
@@ -76,7 +101,9 @@ function checkedName(raw: string, isLabel: (part: string) => boolean): string {
     && labels.every(isLabel)
     && last !== undefined
     && HOSTNAME_LABEL_RE.test(last)
-    && !NUMERIC_TLD_RE.test(last);
+    && !NUMERIC_TLD_RE.test(last)
+    // What `xn--…` stands for doesn't begin or end with a `-` either.
+    && !/(?:^|\.)-|-(?:\.|$)/.test(shownHostname(normalized));
   if (!isName) throw noName(`"${redactLocalText(trimmed)}" is not a name on the internet. It looks like goodvibes.example.com.`);
   return normalized;
 }
@@ -146,17 +173,17 @@ export function assertValidAccessTeamDomain(raw: string): string {
         400,
       );
     }
-    candidate = parsed.hostname;
+    candidate = shownHostname(parsed.hostname);
   }
 
-  if (!candidate.includes('.')) {
+  if (!normalizeHostname(candidate).includes('.')) {
     candidate = `${candidate}${CLOUDFLARE_ACCESS_DOMAIN_SUFFIX}`;
   }
 
   const normalized = assertValidHostname(candidate);
   if (!normalized.endsWith(CLOUDFLARE_ACCESS_DOMAIN_SUFFIX)) {
     throw new CloudflareControlPlaneError(
-      `Cloudflare Access team domain must end with "${CLOUDFLARE_ACCESS_DOMAIN_SUFFIX}" (got "${redactLocalText(normalized)}")`,
+      `Cloudflare Access team domain must end with "${CLOUDFLARE_ACCESS_DOMAIN_SUFFIX}" (got "${redactLocalText(shownHostname(normalized))}")`,
       'CLOUDFLARE_ACCESS_TEAM_DOMAIN_INVALID',
       400,
     );
@@ -164,7 +191,7 @@ export function assertValidAccessTeamDomain(raw: string): string {
   const teamPrefix = normalized.slice(0, -CLOUDFLARE_ACCESS_DOMAIN_SUFFIX.length);
   if (!teamPrefix || teamPrefix.includes('.') || !HOSTNAME_LABEL_RE.test(teamPrefix)) {
     throw new CloudflareControlPlaneError(
-      `Invalid Cloudflare Access team subdomain "${redactLocalText(teamPrefix)}"`,
+      `Invalid Cloudflare Access team subdomain "${redactLocalText(shownHostname(teamPrefix))}"`,
       'CLOUDFLARE_ACCESS_TEAM_DOMAIN_INVALID',
       400,
     );
@@ -217,6 +244,7 @@ export function isPlaceholderHostname(hostname: string): boolean {
   return PLACEHOLDER_TLDS.has(tld);
 }
 
+/** The names to set up, as people read them: that is how they are kept and shown. */
 export function normalizeProvisionHostnames(input: {
   readonly zoneName: string;
   readonly workerName: string;
@@ -226,15 +254,16 @@ export function normalizeProvisionHostnames(input: {
   readonly needsWorkerHostname: boolean;
   readonly steps: CloudflareProvisionStep[];
 }): { readonly daemonHostname: string; readonly workerHostname: string } {
-  let daemonHostname = normalizeHostname(input.daemonHostname);
-  let workerHostname = normalizeHostname(input.workerHostname);
-  const zoneName = normalizeHostname(input.zoneName);
+  const asRead = (name: string): string => shownHostname(normalizeHostname(name));
+  let daemonHostname = asRead(input.daemonHostname);
+  let workerHostname = asRead(input.workerHostname);
+  const zoneName = asRead(input.zoneName);
 
   if (daemonHostname.includes('*')) assertValidHostname(daemonHostname);
   if (workerHostname.includes('*')) assertValidHostname(workerHostname);
 
   if (zoneName && input.needsDaemonHostname) {
-    const derivedDaemon = deriveZoneHostname('daemon', zoneName);
+    const derivedDaemon = asRead(deriveZoneHostname('daemon', zoneName));
     const daemonBelongsToZone = hostnameBelongsToZone(daemonHostname, zoneName);
     const daemonSourceIsNotUsable =
       !daemonHostname
@@ -266,7 +295,7 @@ export function normalizeProvisionHostnames(input: {
   }
 
   if (zoneName && input.needsWorkerHostname && workerHostname) {
-    const derivedWorker = deriveZoneHostname(input.workerName, zoneName);
+    const derivedWorker = asRead(deriveZoneHostname(input.workerName, zoneName));
     const workerBelongsToZone = hostnameBelongsToZone(workerHostname, zoneName);
     if (isPlaceholderHostname(workerHostname) && !workerBelongsToZone) {
       input.steps.push({
@@ -303,10 +332,10 @@ export function normalizeProvisionHostnames(input: {
   }
 
   if (daemonHostname) {
-    daemonHostname = assertValidHostname(daemonHostname);
+    daemonHostname = asRead(assertValidHostname(daemonHostname));
   }
   if (workerHostname) {
-    workerHostname = assertValidHostname(workerHostname);
+    workerHostname = asRead(assertValidHostname(workerHostname));
   }
 
   return { daemonHostname, workerHostname };

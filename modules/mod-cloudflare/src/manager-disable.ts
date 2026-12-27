@@ -11,7 +11,7 @@ import {
   CLOUDFLARE_WORKER_OPERATOR_TOKEN_KEY,
   WORKER_OPERATOR_TOKEN_SECRET,
 } from './constants.ts';
-import { cleanString, normalizeHostname } from './hostnames.ts';
+import { cleanString, normalizeHostname, shownHostname } from './hostnames.ts';
 import {
   buildTokenResolverContext,
   createClientForToken,
@@ -211,6 +211,7 @@ export async function disableOperation(
   const retiredAppsBlockedByTunnel = new Set<string>();
 
   const hostsToStrip = new Set<string>();
+  const shownHostsToStrip = (): string => [...hostsToStrip].map(shownHostname).join(', ');
   const managedTunnelHost = normalizeHostname(
     sameAccountProvisioned?.tunnel?.hostname || sameAccountConfig?.daemonHostname || '',
   );
@@ -231,7 +232,7 @@ export async function disableOperation(
     const others = current.ingress.filter((r) => !isOwnIngressRule(r, hostsToStrip));
     if (others.length !== current.ingress.length) {
       await api.updateTunnelConfiguration(accountId, tunnelId, { ...current, ingress: withCatchAllRule(others) }, others);
-      onRemoved([...hostsToStrip].join(', '));
+      onRemoved(shownHostsToStrip());
     }
     return others;
   };
@@ -282,7 +283,7 @@ export async function disableOperation(
             steps.push({
               name: 'delete-tunnel-ingress',
               status: 'warning',
-              message: `${[...hostsToStrip].join(', ')} could not be taken out of your tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
+              message: `${shownHostsToStrip()} could not be taken out of your tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
               resourceId: tunnelId,
             });
           }
@@ -315,7 +316,7 @@ export async function disableOperation(
             steps.push({
               name: 'delete-tunnel-ingress',
               status: 'warning',
-              message: `${[...hostsToStrip].join(', ')} could not be taken out of the tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
+              message: `${shownHostsToStrip()} could not be taken out of the tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
               resourceId: tunnelId,
             });
           }
@@ -372,7 +373,7 @@ export async function disableOperation(
             steps.push({
               name: 'delete-retired-tunnel-ingress',
               status: 'warning',
-              message: `${[...hostsToStrip].join(', ')} could not be taken out of the earlier tunnel ${retiredTid}: ${await formatDisableErr(err)}`,
+              message: `${shownHostsToStrip()} could not be taken out of the earlier tunnel ${retiredTid}: ${await formatDisableErr(err)}`,
               resourceId: retiredTid,
             });
           }

@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { DEFAULT_CLOUDFLARE_CONFIG } from './constants.ts';
+import { shownHostname } from './hostnames.ts';
 import { ensureCloudflareStateSchema } from './schema.ts';
 import type { CloudflareControlPlaneConfig, CloudflareProvisionedResources } from './types.ts';
 
@@ -286,7 +287,7 @@ export function describeDeployedResources(
   }
   if (record.access) {
     if (record.access.appId) {
-      out.push({ kind: 'access-application', id: record.access.appId, message: `The sign-in for ${record.access.hostname} (Access application)` });
+      out.push({ kind: 'access-application', id: record.access.appId, message: `The sign-in for ${shownHostname(record.access.hostname)} (Access application)` });
     }
     for (const retiredId of record.access.retiredAppIds ?? []) {
       if (retiredId && retiredId !== record.access.appId) {
@@ -311,9 +312,10 @@ export function describeDeployedResources(
     }
   }
   for (const entry of record.dns ?? []) {
+    const name = shownHostname(entry.name);
     out.push(entry.preview
-      ? { kind: 'preview-name', id: entry.id ?? entry.name, message: `The name ${entry.name}, for the preview of a dev server` }
-      : { kind: 'dns-record', id: entry.id ?? entry.name, message: `The DNS record ${entry.name}, which leads to ${entry.target}` });
+      ? { kind: 'preview-name', id: entry.id ?? entry.name, message: `The name ${name}, for the preview of a dev server` }
+      : { kind: 'dns-record', id: entry.id ?? entry.name, message: `The DNS record ${name}, which leads to ${entry.target}` });
   }
   if (record.kv?.namespaceId) {
     out.push({ kind: 'kv-namespace', id: record.kv.namespaceId, message: `The KV namespace ${record.kv.title}` });

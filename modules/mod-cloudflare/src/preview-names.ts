@@ -7,14 +7,16 @@
 import { untilNameIsKnown } from '@goodvibes/sandbox';
 import { type CloudflareApiClient, withCatchAllRule } from './client.ts';
 import { DNS_RECORD_COMMENT } from './constants.ts';
-import { normalizeHostname } from './hostnames.ts';
+import { normalizeHostname, shownHostname } from './hostnames.ts';
 import { createClientWithSecrets, type CloudflareManagerRuntimeContext } from './manager-token-ops.ts';
 import { isOwnIngressRule } from './resources.ts';
 import { CloudflareControlPlaneError, type CloudflareDnsRecord, type CloudflareProvisionedResources } from './types.ts';
 
 /** The name servers of Cloudflare know a new name after some seconds. */
 const MOST_FOR_NEW_NAME_MS = 20_000;
-/** A part between two dots has at most 63 characters, and the number has to fit in too. */
+/** A part between two dots. */
+const MOST_OF_PART = 63;
+/** The number has to fit in too. */
 const MOST_OF_OWN_PART = 48;
 
 type Kept = NonNullable<CloudflareProvisionedResources['dns']>[number];
@@ -90,7 +92,7 @@ export async function removePreviewNames(
       if (id) await unlessMissing(client.deleteDnsRecord(zoneId, id));
       leadsNowhere.add(normalizeHostname(name));
     } catch (err) {
-      why.push(`The name ${name} stays at Cloudflare: ${messageOf(err)}.`);
+      why.push(`The name ${shownHostname(name)} stays at Cloudflare: ${messageOf(err)}.`);
     }
   }
   if (leadsNowhere.size === 0) return why;
@@ -99,7 +101,7 @@ export async function removePreviewNames(
     if (place.appId) for (const name of leadsNowhere) await unlessMissing(client.setAccessForName(place.accountId, place.appId, name, false));
     keep(ctx, place.accountId, (name) => leadsNowhere.has(name));
   } catch (err) {
-    why.push(`Something of ${[...leadsNowhere].join(', ')} stays at Cloudflare: ${messageOf(err)}.`);
+    why.push(`Something of ${[...leadsNowhere].map(shownHostname).join(', ')} stays at Cloudflare: ${messageOf(err)}.`);
   }
   return why;
 }
@@ -109,8 +111,20 @@ function* namesBeside(hostname: string, zoneName: string): Generator<string> {
   const [own = '', ...parent] = hostname.split('.');
   const isWholeDomain = hostname === normalizeHostname(zoneName);
   for (let nth = 1; ; nth += 1) {
-    yield isWholeDomain ? `preview-${nth}.${hostname}` : `${own.slice(0, MOST_OF_OWN_PART)}-preview-${nth}.${parent.join('.')}`;
+    yield isWholeDomain ? `preview-${nth}.${hostname}` : `${partBeside(own, nth)}.${parent.join('.')}`;
   }
+}
+
+/**
+ * `müller` becomes `müller-preview-1`, and only then what it is on the way: that stands for the part as a whole, and nothing
+ * can go behind it. Letters that are written from right to left can't have others beside them in one part.
+ */
+function partBeside(own: string, nth: number): string {
+  for (const letters = [...shownHostname(own)].slice(0, MOST_OF_OWN_PART); letters.length > 0; letters.pop()) {
+    const part = normalizeHostname(`${letters.join('')}-preview-${nth}`);
+    if (part.length <= MOST_OF_PART && /^[\x00-\x7f]*$/.test(part)) return part;
+  }
+  return `preview-${nth}`;
 }
 
 interface PreparedName {
@@ -134,7 +148,7 @@ export async function preparePreviewName(
   const hostname = hostnameOf(ctx);
   if (!accountId || !tunnel?.id || !zoneId || !hostname) throw notReady('GoodVibes itself has no name at Cloudflare that a preview could have one beside.');
   if (!access?.appId || normalizeHostname(access.hostname) !== hostname) {
-    throw notReady(`Cloudflare asks for no sign-in at ${hostname} that GoodVibes has set up, and without one a preview gets no name there.`);
+    throw notReady(`Cloudflare asks for no sign-in at ${shownHostname(hostname)} that GoodVibes has set up, and without one a preview gets no name there.`);
   }
   const place: Place = { accountId, tunnelId: tunnel.id, appId: access.appId };
   const target = `${tunnel.id}.cfargotunnel.com`;
@@ -142,7 +156,7 @@ export async function preparePreviewName(
   const { ingress } = await client.readTunnelConfiguration(accountId, tunnel.id);
   const own = ingress.find((rule) => isOwnIngressRule(rule, new Set([hostname])));
   if (!own || !URL.canParse(own.service) || !/^https?:$/.test(new URL(own.service).protocol)) {
-    throw notReady(`The tunnel doesn't lead ${hostname} to an address, so it isn't known where a preview could be reached.`);
+    throw notReady(`The tunnel doesn't lead ${shownHostname(hostname)} to an address, so it isn't known where a preview could be reached.`);
   }
   const service = `http://${new URL(own.service).hostname}:${port}`;
 
@@ -198,6 +212,6 @@ export async function preparePreviewName(
         break;
       }
     }
-    throw notReady(`${name} could not be set up at Cloudflare: ${messageOf(err)}.${stays || (undo.length > 0 ? ' What was made for it was taken back.' : '')}`);
+    throw notReady(`${shownHostname(name)} could not be set up at Cloudflare: ${messageOf(err)}.${stays || (undo.length > 0 ? ' What was made for it was taken back.' : '')}`);
   }
 }

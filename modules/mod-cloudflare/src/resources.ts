@@ -16,7 +16,7 @@ import {
   type CloudflareAccessPoliciesBefore,
 } from './access-client.ts';
 import { withCatchAllRule, withTunnelIngressRule, type CloudflareApiClient } from './client.ts';
-import { assertValidHostname, cleanString, hostnameBelongsToZone, isPlaceholderHostname, normalizeHostname } from './hostnames.ts';
+import { assertValidHostname, cleanString, hostnameBelongsToZone, isPlaceholderHostname, normalizeHostname, shownHostname } from './hostnames.ts';
 import { assertAllowedCloudflareSecretRef, extractVaultSecretKey, formatVaultSecretRef } from './token-resolvers.ts';
 import {
   CloudflareControlPlaneError,
@@ -210,7 +210,7 @@ export async function rollbackProvisionedResources(
       steps.push({
         name: 'rollback-access-app',
         status: 'warning',
-        message: `The new sign-in (Access application ${tracker.createdAccessApp.appId}) stays, because ${appHost || 'the name on the internet'} still leads to GoodVibes.`,
+        message: `The new sign-in (Access application ${tracker.createdAccessApp.appId}) stays, because ${shownHostname(appHost) || 'the name on the internet'} still leads to GoodVibes.`,
         resourceId: tracker.createdAccessApp.appId,
       });
     } else {
@@ -463,7 +463,7 @@ export async function configureTunnelIngress(
     input.rollback.updatedTunnelConfigs.push({
       accountId: input.accountId,
       tunnelId: input.tunnelId,
-      hostname: validHost,
+      hostname: shownHostname(validHost),
       previousIngress: previousCfg?.ingress ?? [],
       ...(previousCfg?.warpRouting ? { previousWarpRouting: previousCfg.warpRouting } : {}),
       ...(previousCfg?.otherSettings ? { previousOtherSettings: previousCfg.otherSettings } : {}),
@@ -472,14 +472,15 @@ export async function configureTunnelIngress(
   // With rules of the user's own on it the previous hostname stays reachable, with its DNS record and the Access app that guards it.
   const keepsRetiredHost = others.some((r) => retiredHosts.has(normalizeHostname(r.hostname)));
   const retiredHostnameConfirmed = retiredHosts.size > 0 && !keepsRetiredHost;
+  const [now, before] = [shownHostname(validHost), shownHostname(retireHost)];
   input.steps.push({
     name: 'zero-trust-tunnel-config',
     status: 'ok',
     message: retiredHosts.size === 0
-      ? `Configured Tunnel ingress for ${validHost} -> ${serviceUrl}.`
+      ? `Configured Tunnel ingress for ${now} -> ${serviceUrl}.`
       : keepsRetiredHost
-        ? `Configured Tunnel ingress for ${validHost} -> ${serviceUrl} and removed its rule for ${retireHost}. Your own rules for ${retireHost} stay.`
-        : `Configured Tunnel ingress for ${validHost} -> ${serviceUrl} and retired previous hostname ${retireHost}.`,
+        ? `Configured Tunnel ingress for ${now} -> ${serviceUrl} and removed its rule for ${before}. Your own rules for ${before} stay.`
+        : `Configured Tunnel ingress for ${now} -> ${serviceUrl} and retired previous hostname ${before}.`,
   });
   return { updated: true, retiredHostnameConfirmed, keepsRetiredHostname: keepsRetiredHost };
 }
@@ -729,9 +730,10 @@ export async function ensureCnameRecord(
   },
 ): Promise<EnsureCnameRecordOutcome | null> {
   const stepName = input.stepName ?? 'dns-cname';
-  const hostname = assertValidHostname(input.hostname);
+  const onTheWay = assertValidHostname(input.hostname);
+  const hostname = shownHostname(onTheWay);
   const existing = await client.listDnsRecords(input.zoneId, { type: 'CNAME', name: hostname });
-  const match = existing.find((r) => normalizeHostname(r.name) === hostname && r.type === 'CNAME');
+  const match = existing.find((r) => normalizeHostname(r.name) === onTheWay && r.type === 'CNAME');
 
   if (match?.id) {
     if (normalizeHostname(match.content) === normalizeHostname(input.target) && match.proxied) {
@@ -1006,7 +1008,7 @@ export async function ensureAccess(
     const existingDomain = normalizeHostname(existingApp.domain);
     if (!existingDomain || existingDomain !== normalizedDomain) {
       throw new CloudflareControlPlaneError(
-        `Refusing to mutate Cloudflare Access application "${existingApp.id}" in place because its current domain "${existingApp.domain || 'unknown'}" does not match target domain "${normalizedDomain}".`,
+        `Refusing to mutate Cloudflare Access application "${existingApp.id}" in place because its current domain "${existingApp.domain || 'unknown'}" does not match target domain "${shownHostname(normalizedDomain)}".`,
         'CLOUDFLARE_ACCESS_APP_DOMAIN_MISMATCH',
         409,
       );

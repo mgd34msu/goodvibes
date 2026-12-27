@@ -2,12 +2,12 @@ export * from './batteries.ts';
 export * from './chromium-launcher.ts';
 export * from './history-readers.ts';
 export * from './order-submission.ts';
+export type { SavedTexts } from './saved-texts.ts';
 export * from './secret-fill.ts';
 export * from './snapshot.ts';
 export {
   assertSafeBrowserUrl,
   evaluateCdpInterceptedRequest,
-  isAllowedBrowserSecretKey,
   type BrowserFailureRemediationResult,
   type BrowserFetchLike,
   type BrowserPageSession,

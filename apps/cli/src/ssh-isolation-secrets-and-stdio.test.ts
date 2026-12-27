@@ -29,18 +29,8 @@ function flushMicrotasks(): Promise<void> {
   return new Promise((resolve) => queueMicrotask(() => queueMicrotask(resolve)));
 }
 
-async function waitUntil(
-  predicate: () => boolean,
-  label = 'condition',
-  timeoutMs = 5_000,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await new Promise<void>((resolve) => setImmediate(resolve));
-  }
-  if (predicate()) return;
-  throw new Error(`Timed out waiting for ${label}`);
+async function waitUntil(predicate: () => boolean): Promise<void> {
+  while (!predicate()) await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', () => {
@@ -342,7 +332,7 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
       // Oversized line (> 256 chars) emits JSON-RPC -32600 without closing server
       mcpIn.write(`${'x'.repeat(300)}\n`);
       mcpIn.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' })}\n`);
-      await waitUntil(() => mcpOut.includes('"id":1') && mcpOut.includes('-32600'), 'oversized + ping replies');
+      await waitUntil(() => mcpOut.includes('"id":1') && mcpOut.includes('-32600'));
 
       // Launch a long-running exec tool, wait until it starts, then close stdin (EOF)
       mcpIn.write(`${JSON.stringify({
@@ -351,7 +341,7 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
         method: 'tools/call',
         params: { name: 'exec', arguments: { command: `touch "${flagPath}" && tail -f /dev/null` } },
       })}\n`);
-      await waitUntil(() => existsSync(flagPath), 'exec started flag');
+      await waitUntil(() => existsSync(flagPath));
 
       mcpIn.end();
       const code = await servePromise;

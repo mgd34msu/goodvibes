@@ -1,5 +1,6 @@
 import { firstChars } from '@goodvibes/contracts';
 import type { CardFieldGuard } from './secret-fill.ts';
+import type { BrowserRefAction } from './url-guard.ts';
 
 export interface BrowserControlSnapshot {
   readonly ref: string;
@@ -220,7 +221,7 @@ export function keyPressEvent(spelling: string): Record<string, string | number>
  */
 export function isFormSubmittingAction(
   ctrl: BrowserControlSnapshot,
-  action: 'click' | 'type' | 'select' | 'press' | 'scroll',
+  action: BrowserRefAction,
   key?: string,
 ): boolean {
   if (action === 'click' && ctrl.submits) return true;

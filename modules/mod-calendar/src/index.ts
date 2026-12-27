@@ -3003,9 +3003,10 @@ export class CalendarStore {
     const deleted = new Set<string | null>();
     const trail = new PageTrail();
     let isNew = false;
+    let before = 0;
     let pageToken: string | undefined;
     do {
-      const before = listed.size;
+      before = listed.size;
       const answer = await this.askGoogle<{ items?: Array<{ id?: string; status?: string }>; nextPageToken?: string }>(
         CalendarStore.googleEventsPath(calendar.calendarId), accountId, `${query}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`,
       );

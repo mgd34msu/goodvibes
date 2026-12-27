@@ -20,7 +20,6 @@ import {
   realPathsOf,
   resolveRealOrParent,
 } from './paths.ts';
-import { runLaterPlaces } from './run-later.ts';
 import { foldersOfPerson } from './session-folder.ts';
 
 export interface ProjectPlaces {
@@ -52,9 +51,6 @@ export function takeProjectPlaces(places: PlacesNow): void {
   for (const { led, worktrees, isAgentContained } of places) known.add({ led, worktrees, isAgentContained: () => isAgentContained });
 }
 
-/** The folders that the user has added, by the paths they are known by and where they led then. */
-export const addedFolders = (): readonly string[] => [...known].flatMap(({ led }) => [...led].flat());
-
 function realHomeFolder(): string {
   const home = process.env['HOME']?.trim() || homedir();
   return home ? resolveRealOrParent(home) : '';
@@ -83,12 +79,7 @@ export function placesClosedToCommands(realHome = realHomeFolder()): readonly st
 export function canCommandsWriteTo(folder: string, { butProfiles = false }: { readonly butProfiles?: boolean } = {}): boolean {
   const realHome = realHomeFolder();
   if (!foldersOfPerson(realHome).some((open) => isPathAtOrInside(folder, open))) return false;
-  const system = process.platform === 'darwin' ? 'macos' : 'linux';
-  const closed = [
-    ...closedPlaces(realHome, butProfiles),
-    ...browsersToCome(realHome, system),
-    ...alsoReal(runLaterPlaces(realHome, system).map(({ path }) => path)),
-  ];
+  const closed = [...closedPlaces(realHome, butProfiles), ...browsersToCome(realHome, process.platform === 'darwin' ? 'macos' : 'linux')];
   return !closed.some((place) => isPathAtOrInside(folder, place) || isPathAtOrInside(place, folder));
 }
 

@@ -16,7 +16,7 @@ import {
   sessionFolder,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
-import { SshCommands, type SshRunner, type SshTarget } from './commands.ts';
+import { inOption, SshCommands, type SshRunner, type SshTarget } from './commands.ts';
 import { HostKeys, nameInSsh } from './host-keys.ts';
 
 export type { SshRunner } from './commands.ts';
@@ -434,9 +434,7 @@ export class SshService {
       '-o', 'ForwardX11=no',
       '-p', String(r.port),
     ];
-    if (identityFile) {
-      options.push('-i', identityFile);
-    }
+    if (identityFile) options.push('-o', `IdentityFile=${inOption(identityFile)}`);
     return {
       hostId: r.id,
       host: r.label,

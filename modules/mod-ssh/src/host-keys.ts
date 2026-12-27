@@ -163,7 +163,7 @@ export class HostKeys {
       const { stderr = '' } = await this.run([
         // Of each option ssh takes the first one it is given.
         '-o', 'StrictHostKeyChecking=accept-new',
-        '-o', `UserKnownHostsFile="${inOption(file)}"`,
+        '-o', `UserKnownHostsFile=${inOption(file)}`,
         '-o', 'GlobalKnownHostsFile=/dev/null',
         '-o', 'PreferredAuthentications=none',
         ...sameKinds(known),

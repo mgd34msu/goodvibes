@@ -138,7 +138,7 @@ export class LinearTrackerService {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('Linear', resp.status));
       }
-      const rawText = await readBoundedTextStrict(resp, MAX_LINEAR_RESPONSE_BYTES, 'Linear response');
+      const rawText = await readBoundedTextStrict(resp, MAX_LINEAR_RESPONSE_BYTES, 'The answer of Linear');
       let rawParsed: unknown = {};
       if (rawText.trim()) {
         try {

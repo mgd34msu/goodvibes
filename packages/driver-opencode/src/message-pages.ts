@@ -50,7 +50,7 @@ export async function getFromOpenCode(server: OpenCodeServer, path: string, { qu
     return undefined;
   }
   if (!response.ok) throw new Error(await refusalOf(response));
-  const text = await readBoundedTextStrict(response, maxBytes, 'OpenCode conversations');
+  const text = await readBoundedTextStrict(response, maxBytes, 'The answer of OpenCode');
   return { body: isLongJson(text) ? await parseLongJson(text) : JSON.parse(text), headers: response.headers, bytes: text.length };
 }
 

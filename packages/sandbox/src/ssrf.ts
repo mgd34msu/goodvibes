@@ -2,6 +2,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { pipeline, type Readable } from 'node:stream';
 import { createGunzip, type Gunzip } from 'node:zlib';
+import { fileSizeText } from '@goodvibes/contracts/file-text';
 import { isNeverSentCode, sentUnreadable, whyNoAnswer } from '@goodvibes/contracts/no-answer';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { checkConnectionsTo, takingAt } from './connection-checks.ts';
@@ -465,7 +466,7 @@ export async function* boundedPieces(resp: Response, maxBytes: number, label: st
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => {});
-        throw new TooLargeError(`${label} exceeded ${maxBytes} byte limit`);
+        throw new TooLargeError(`${label} is too large: more than ${fileSizeText(maxBytes)}.`);
       }
       yield value;
       if (pace.isDue()) await pace.rest();
@@ -476,7 +477,7 @@ export async function* boundedPieces(resp: Response, maxBytes: number, label: st
 }
 
 /** Read raw response bytes strictly bounded to `maxBytes`, throwing if exceeded. */
-export async function readBoundedBytesStrict(resp: Response, maxBytes: number, label = 'Response'): Promise<Uint8Array> {
+export async function readBoundedBytesStrict(resp: Response, maxBytes: number, label = 'The answer'): Promise<Uint8Array> {
   const chunks: Uint8Array[] = [];
   let total = 0;
   for await (const piece of boundedPieces(resp, maxBytes, label)) {
@@ -490,7 +491,7 @@ export async function readBoundedBytesStrict(resp: Response, maxBytes: number, l
 }
 
 /** Read a response body strictly bounded to `maxBytes`, throwing if exceeded. */
-export async function readBoundedTextStrict(resp: Response, maxBytes: number, label = 'Response'): Promise<string> {
+export async function readBoundedTextStrict(resp: Response, maxBytes: number, label = 'The answer'): Promise<string> {
   const decoder = new TextDecoder();
   let text = '';
   for await (const piece of boundedPieces(resp, maxBytes, label)) text += decoder.decode(piece, { stream: true });

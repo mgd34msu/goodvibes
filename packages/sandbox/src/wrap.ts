@@ -1151,8 +1151,11 @@ export function wrapContainedCommand(
         if (source) overlayMounts.push({ kind: 'bind', source, path: folder, folder: true });
         else addClosedFolder(folder);
       }
+      // Git looks for the repository in one folder after the other upwards, but by itself never in one on another disk.
+      let isOnTwoDisks = false;
       for (const { overlayDir, sourceDir, realDir } of replacedFolders) {
         const standIn = standIns?.at(overlayDir);
+        if (isGitBound && isPathStrictlyInside(realCwd, overlayDir)) isOnTwoDisks ||= !standIn || pathEntryLstat(standIn)?.dev !== pathEntryLstat(overlayDir)?.dev;
         if (standIn) overlayMounts.push({ kind: 'bind', source: standIn, path: overlayDir, folder: true });
         else addClosedFolder(overlayDir);
         if (!sourceDir || !realDir) continue;
@@ -1379,6 +1382,7 @@ export function wrapContainedCommand(
         ...(settingsAreCovered || forGit?.settings
           ? ['--setenv', 'GIT_CONFIG_GLOBAL', settingsForGit ?? '/dev/null']
           : settingsForGit ? ['--setenv', 'GIT_CONFIG_SYSTEM', settingsForGit] : []),
+        ...(isOnTwoDisks ? ['--setenv', 'GIT_DISCOVERY_ACROSS_FILESYSTEM', '1'] : []),
         ...(options.settingsFolder ? ['HOME', 'XDG_CONFIG_HOME'].flatMap((name) => ['--setenv', name, '/run/goodvibes-settings']) : []),
       ];
 

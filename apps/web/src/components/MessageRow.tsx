@@ -14,7 +14,7 @@ import {
   Volume2,
 } from 'lucide-react';
 import { formatElapsed, progressText, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { AttachmentRecord, FileInMessage, MessageRecord, OutputInMessage, SessionNote, ToolActivitySummary } from '@goodvibes/contracts';
+import { PROGRAM_NAMES, type AttachmentRecord, type FileInMessage, type MessageRecord, type OutputInMessage, type SessionNote, type ToolActivitySummary } from '@goodvibes/contracts';
 import { sentParts } from '@goodvibes/contracts/message-files';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { useActiveClientStore } from '../lib/client-store.ts';
@@ -278,6 +278,8 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     [m.role, content],
   );
   const isStreaming = m.deliveryState === 'streaming';
+  /** The outside program that wrote it. */
+  const program = !m.driverId || m.driverId === 'native' ? undefined : m.driverId === 'acp' ? 'ACP agent' : PROGRAM_NAMES[m.driverId];
   const items = useMemo(() => (m.role === 'user' ? [] : inOrder(m, content)), [m, content]);
   const words = (): string => (m.role === 'user' ? displayContent : wordsOf(m, content));
 
@@ -519,10 +521,10 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
               {bodyNodes}
               {!isGoingOn && <div className="gv-message-meta">
                 <span>
-                  {m.driverId && m.driverId !== 'native' ? m.driverId : ''}
+                  {program}
                   {m.deliveryState !== 'sent' && (
-                    <span className="gv-pill" style={{ marginLeft: m.driverId && m.driverId !== 'native' ? 6 : 0 }}>
-                      {m.deliveryState}
+                    <span className="gv-pill" style={{ marginLeft: program ? 6 : 0 }}>
+                      {isStreaming ? 'running' : m.deliveryState}
                     </span>
                   )}
                 </span>

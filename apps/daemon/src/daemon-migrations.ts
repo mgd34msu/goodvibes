@@ -936,6 +936,14 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       db.exec('ALTER TABLE daemon_workflow_run_sessions ADD COLUMN tool_begun INTEGER');
     },
   },
+  {
+    version: 20,
+    name: 'daemon_answered_by_user_v20',
+    checksumSource: 'A session that a workflow began keeps whether the user answers it.',
+    up(db) {
+      db.exec('ALTER TABLE daemon_session_provenance ADD COLUMN is_answered_by_user INTEGER NOT NULL DEFAULT 0');
+    },
+  },
 ];
 
 export function runDaemonMigrations(sink: EventSink): SchemaMigrationResult {

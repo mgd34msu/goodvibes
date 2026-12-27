@@ -12,6 +12,7 @@ import {
   isPathEqual,
   isWindowsStylePath,
   matchesForbiddenSystemPath,
+  withSlashes,
 } from '@goodvibes/sandbox';
 import { isTooBig } from './command-reasons.ts';
 import { extractTokenPathCandidates } from './short-flag-paths.ts';
@@ -39,10 +40,13 @@ import {
   unquoteShellRuleWord,
 } from './command-expansion.ts';
 
+/** Only in a path of Windows a backslash stands between two names. Elsewhere it is part of one. */
+const inSlashes = (path: string): string => (isWindowsStylePath(path) ? path.replaceAll('\\', '/') : withSlashes(path));
+
 function stripTrailingSlashes(p: string): string {
   if (p.length <= 1) return p;
   if (/^[a-zA-Z]:[\\/]+$/.test(p)) return `${p.slice(0, 2)}/`;
-  return p.replace(/[\\/]+$/, '');
+  return p.slice(0, inSlashes(p).replace(/\/+$/, '').length);
 }
 
 /** A path such as `src/`, which names a place only together with the folder it starts in. */
@@ -141,8 +145,8 @@ export function pathMatchesPrefix(
   prefix: string,
   caseInsensitive = isCaseInsensitivePlatform() || isWindowsStylePath(candidate) || isWindowsStylePath(prefix),
 ): boolean {
-  let c = stripTrailingSlashes(candidate).replace(/\\/g, '/');
-  let p = stripTrailingSlashes(prefix).replace(/\\/g, '/');
+  let c = inSlashes(stripTrailingSlashes(candidate));
+  let p = inSlashes(stripTrailingSlashes(prefix));
   if (caseInsensitive) {
     c = foldCase(c);
     p = foldCase(p);
@@ -248,7 +252,7 @@ function prefixThere(
   const { lex, real } = canonicalizeWorkspaceRoot(workspaceRoot ?? req.workspaceRoot);
   const path = stripTrailingSlashes(normalizeCandidatePath(pathPrefix, real, homeDir) ?? pathPrefix);
   const root = [real, lex].find((one) => pathMatchesPrefix(path, one));
-  const place = root === undefined ? undefined : req.placesThere.get(relative(root, path).replaceAll('\\', '/'));
+  const place = root === undefined ? undefined : req.placesThere.get(withSlashes(relative(root, path)));
   return root === undefined || place === undefined ? pathPrefix : resolve(root, place);
 }
 

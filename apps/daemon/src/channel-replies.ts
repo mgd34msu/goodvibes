@@ -195,6 +195,12 @@ export class ChannelReplies {
     this.say(chat, '[GoodVibes] A restart cut off the reply, and it goes on only when you write again.', sessionId, turnId);
   }
 
+  /** The agent of this session waited for work in the background that is gone, and does not go on: the chat it goes on in is told. */
+  tellWorkEnded(sessionId: string, turnId: string): void {
+    const chat = this.chatOf(sessionId, LATER);
+    if (chat) this.say(chat, "[GoodVibes] The agent's work in the background ended before it was done, and the agent goes on only when you write again.", sessionId, turnId);
+  }
+
   /** Says what had been written of a reply that goes on now, and gives the chat it was to be said in. */
   private sayCutOff(sessionId: string, { to, reply }: CutOffReply): Chat | undefined {
     const asked = this.chatOf(sessionId, to.id);

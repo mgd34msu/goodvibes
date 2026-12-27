@@ -5,8 +5,7 @@
 import { lstatSync, readlinkSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parseSearchPath, pathMatchesSensitivePattern, pathRunsByItself } from '@goodvibes/policy';
-import { assertWithinAnyWorkspace, foldCase, isPathAtOrInside, newFolderBehindLink } from '@goodvibes/sandbox';
-import { withSlashes } from './code-index/file-in-place.ts';
+import { assertWithinAnyWorkspace, foldCase, isPathAtOrInside, newFolderBehindLink, withSlashes } from '@goodvibes/sandbox';
 import {
   canonicalizeRootBestEffort,
   escapesWorkspaceRelative,
@@ -95,7 +94,7 @@ export function whyNotBehindLinks(path: string, { real, isDead }: BehindLinks, r
   if (isDead) return `"${path}" goes through the symbolic link "${shown}", which leads nowhere.`;
   const [root] = roots.filter((one) => isPathAtOrInside(real, one)).sort((a, b) => b.length - a.length);
   if (root === undefined) return `"${path}" leads through a symbolic link to "${real}", which is outside of the workspace.`;
-  return countsByItsName(root, relative(root, real).replaceAll('\\', '/'))
+  return countsByItsName(root, withSlashes(relative(root, real)))
     ? `"${path}" leads through a symbolic link to "${shown}". Name that path itself.`
     : undefined;
 }

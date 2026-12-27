@@ -2,7 +2,7 @@ import { createHash, type Hash } from 'node:crypto';
 import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
-import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir, realPath, withSlashes } from '@goodvibes/sandbox';
 import {
   countCommitsOnlyHere,
   discoverRepoLayout,
@@ -144,15 +144,11 @@ async function hashCommittedFiles(safeWorktreePath: string, shas: readonly strin
 function normalizeCommittedGitRelPath(safeWorktreePath: string, rawPath: string): string | null {
   const trimmed = rawPath.trim();
   if (!trimmed || trimmed.includes('\0')) return null;
-  const normalizedInput = sep === '\\' ? trimmed : trimmed.replace(/\\/g, '/');
-  const candidate = isAbsolute(normalizedInput)
-    ? resolve(normalizedInput)
-    : resolve(safeWorktreePath, normalizedInput);
-  const rel = relative(safeWorktreePath, candidate);
+  const rel = relative(safeWorktreePath, resolve(safeWorktreePath, trimmed));
   if (!rel || rel === '.' || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel)) {
     return null;
   }
-  const posixRel = sep === '\\' ? rel.replace(/\\/g, '/') : rel;
+  const posixRel = withSlashes(rel);
   const segments = posixRel.split('/');
   if (segments.some((s) => s === '' || s === '.' || s === '..' || s === '.git')) {
     return null;
@@ -563,7 +559,7 @@ export function hashableChangedFiles(
     try {
       const st = lstatSync(file);
       // A file reached through a link, or by a spelling only the file system accepts, isn't in the commit by this name.
-      if (st.isFile() && st.size <= QUICKLY_HASHED_BYTES && realpathSync.native(file) === file) files.push(path);
+      if (st.isFile() && st.size <= QUICKLY_HASHED_BYTES && realPath(file) === file) files.push(path);
     } catch {
       // Deleted
     }
@@ -588,7 +584,7 @@ export function findLinkLeadingOut(safeWorktreePath: string, changedPaths: reado
     }
     if (isAbsolute(target) || isOutside(resolve(dirname(link), target))) return true;
     try {
-      return isOutside(realpathSync.native(link));
+      return isOutside(realPath(link));
     } catch {
       return false; // Leads to nothing yet, but stays inside
     }

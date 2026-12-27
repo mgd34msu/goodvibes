@@ -1,10 +1,9 @@
 /** All watchers of the user: what each of them watches, what they have found, and their place in the database. */
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { runSchemaMigrations } from '@goodvibes/kernel';
-import { assertSafeWorkspaceDir, assertWithinWorkspace } from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir, assertWithinWorkspace, realPath } from '@goodvibes/sandbox';
 import { lookAt } from './file-content.ts';
 import { FolderWatches } from './folder-watches.ts';
 import { MOD_WATCHERS_MIGRATIONS } from './migrations.ts';
@@ -108,7 +107,7 @@ function setupOf(record: WatcherRecord): TreeSetup {
       const dir = kind === 'file' ? dirname(place) : place;
       const real = assertWithinWorkspace(workspaceRoot, dir);
       if (!lookAt(real)?.isDirectory()) throw new Error(`There is no folder ${dir}.`);
-      folder = realpathSync(real);
+      folder = realPath(real);
       return folder;
     },
     mayEnter: (dir) => void assertWithinWorkspace(workspaceRoot, dir),
@@ -310,10 +309,10 @@ export class WatcherRegistry {
   noteOwnWrite(absPath: string): void {
     let path = resolve(absPath);
     try {
-      path = realpathSync(path);
+      path = realPath(path);
     } catch {
       try {
-        path = join(realpathSync(dirname(path)), basename(path));
+        path = join(realPath(dirname(path)), basename(path));
       } catch {
         // Its folder is gone as well
       }
@@ -338,7 +337,7 @@ export class WatcherRegistry {
 
   register(input: WatcherRegisterInput): WatcherRecord {
     if (this.closed) throw new Error('WatcherRegistry is closed');
-    const workspaceRoot = realpathSync(assertSafeWorkspaceDir(resolve(input.workspaceRoot)));
+    const workspaceRoot = realPath(assertSafeWorkspaceDir(resolve(input.workspaceRoot)));
     const full = assertWithinWorkspace(workspaceRoot, input.path);
     let kind: WatcherKind = input.kind ?? (input.globPattern ? 'glob' : 'file');
     if (!input.kind && !input.globPattern && lookAt(full)?.isDirectory()) kind = 'directory';

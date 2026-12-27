@@ -626,17 +626,14 @@ pub fn resolve_daemon_discovery_with_env(
         if !trimmed.is_empty() {
             let safe = validate_external_url(trimmed)?;
             if safe.contains('?') || safe.contains('#') {
-                return Err(
-                    "GOODVIBES_DAEMON_URL must be a base origin/path without query strings or fragments"
-                        .to_string(),
-                );
+                return Err("It must not contain \"?\" or \"#\".".to_string());
             }
             let (is_tls, rest) = if let Some(r) = safe.strip_prefix("https://") {
                 (true, r)
             } else if let Some(r) = safe.strip_prefix("http://") {
                 (false, r)
             } else {
-                return Err("GOODVIBES_DAEMON_URL must start with http:// or https://".to_string());
+                return Err("It must begin with http:// or https://.".to_string());
             };
             let (authority, path_tail) = match rest.split_once('/') {
                 Some((auth, path)) => (auth, format!("/{path}")),
@@ -646,7 +643,7 @@ pub fn resolve_daemon_discovery_with_env(
             let loopback = is_loopback_host(&host);
             if !is_tls && !loopback {
                 return Err(format!(
-                    "Refusing plaintext non-loopback GOODVIBES_DAEMON_URL ({host}); use https:// for remote daemons"
+                    "\"{host}\" is another computer, so its address must begin with https://."
                 ));
             }
             let base_path = path_tail.trim_end_matches('/');
@@ -690,13 +687,21 @@ pub fn resolve_daemon_discovery(data_dir: &Path) -> Result<DaemonDiscovery, Stri
     )
 }
 
+/// Why the address in `GOODVIBES_DAEMON_URL` can't be used, when there is one.
+pub(crate) fn why_given_address_fails(data_dir: &Path) -> Option<String> {
+    std::env::var("GOODVIBES_DAEMON_URL").ok().filter(|address| !address.trim().is_empty())?;
+    resolve_daemon_discovery(data_dir)
+        .err()
+        .map(|why| format!("The desktop app can't go to the address in GOODVIBES_DAEMON_URL. {why}"))
+}
+
 /// The process of the service a window was on last.
 static LAST_SERVICE: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn discover_daemon_blocking() -> Result<DaemonDiscovery, String> {
     let disc = resolve_daemon_discovery(&resolve_v4_home())?;
     if !is_daemon_reachable(&disc) {
-        return Err(format!("Local daemon on {}:{} is not reachable yet", disc.host, disc.port));
+        return Err(format!("GoodVibes can't be reached at {} yet.", disc.url));
     }
     LAST_SERVICE.store(disc.pid, Ordering::Relaxed);
     Ok(disc)

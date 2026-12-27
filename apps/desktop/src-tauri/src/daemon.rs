@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 
 use crate::discovery::{
-    home_holder, is_daemon_pid_alive, is_daemon_reachable, is_started_again, resolve_daemon_discovery,
+    home_holder, is_daemon_pid_alive, is_daemon_reachable, is_started_again, resolve_daemon_discovery, why_given_address_fails,
     why_no_room, DaemonDiscovery, HomeHolder,
 };
 use crate::emit_webview_app_event;
@@ -236,10 +236,12 @@ pub fn collect_daemon_boot_diagnostics_in(
         .ok()
         .filter(is_daemon_reachable)
         .is_some();
-    let holder = if daemon_alive { None } else { home_holder(data_dir) };
+    // With an address of its own the app doesn't wait for whoever has the data folder here
+    let why_no_address = why_given_address_fails(data_dir);
+    let holder = if daemon_alive || why_no_address.is_some() { None } else { home_holder(data_dir) };
     DaemonBootDiagnostics {
         log_path: daemon_boot_log_path(data_dir).display().to_string(),
-        last_error,
+        last_error: why_no_address.or(last_error),
         tail_lines: read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES),
         daemon_alive,
         set_aside_in: holder
@@ -503,6 +505,10 @@ pub(crate) fn ensure_local_daemon_and_notify(
     data_dir: &Path,
 ) -> DaemonRestartResult {
     let request = START_REQUESTS.fetch_add(1, Ordering::SeqCst) + 1;
+    // Nothing that is started here would ever be at such an address
+    if let Some(why) = why_given_address_fails(data_dir) {
+        return report_boot_error(app, data_dir, why);
+    }
     let mut notice = WaitingNotice::new(app);
     let mut started: Option<StartedDaemon> = None;
     loop {

@@ -549,15 +549,18 @@ export function AutomationView(props: {
                   className="gv-btn gv-btn-accent"
                   disabled={!grantId.trim() || !grantDesc.trim() || !grantCmd.trim()}
                   onClick={() => {
+                    const id = grantId.trim();
                     const parsedArgs = splitCommandLine(grantArgs);
-                    void runGuardedMutation(
+                    const same = triggerGrants.find((g) => g.id === id);
+                    const add = (): Promise<void> => runGuardedMutation(
                       (c) => c.call('triggers.grants.register', {
-                        id: grantId.trim(),
+                        id,
                         description: grantDesc.trim(),
                         command: grantCmd.trim(),
                         ...(parsedArgs.length > 0 ? { args: parsedArgs } : {}),
                         ...(grantCwd.trim() ? { cwd: grantCwd.trim() } : {}),
                         confirmedBy: 'owner',
+                        ...(same ? { replaces: true } : {}),
                       }),
                       async (_, emptied) => {
                         setGrantId(emptied(grantId));
@@ -566,9 +569,20 @@ export function AutomationView(props: {
                         setGrantArgs(emptied(grantArgs));
                         setGrantCwd(emptied(grantCwd));
                         await loadTab();
-                        onNotify('Added the command', 'success');
+                        onNotify(same ? 'Replaced the command' : 'Added the command', 'success');
                       },
                     );
+                    // With another description only, its triggers go on
+                    const isSameLine = same !== undefined && (same.cwd ?? '') === grantCwd.trim()
+                      && triggerCommandLine(same) === triggerCommandLine({ command: grantCmd.trim(), args: parsedArgs });
+                    if (!same || isSameLine) void add();
+                    else setConfirmAction({
+                      title: 'Replace the Command?',
+                      message: `There is a command "${id}" already (${triggerCommandLine(same)}). Triggers that run it will run nothing until you choose the new one for them.`,
+                      confirmLabel: 'Replace',
+                      danger: true,
+                      run: add,
+                    });
                   }}
                 >
                   Add Command

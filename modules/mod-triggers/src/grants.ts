@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isAbsolute } from 'node:path';
 import { assertSafeWorkspaceDir, ContainmentUnavailableError, runContained } from '@goodvibes/sandbox';
 
 export interface TriggerApprovedAction {
@@ -45,8 +46,8 @@ export interface GrantExecutionResult {
 }
 
 const GRANT_REVISION_RE = /^grant-revision-v1:[0-9a-f]{32}$/;
-const MAX_GRANT_ARGS = 128;
-const MAX_ARG_BYTES = 8192;
+/** Linux starts no program with a longer one. It counts the zero at the end too. */
+const MAX_ARG_BYTES = 128 * 1024 - 1;
 /** Of a longer output the beginning and the end are kept. */
 const MAX_OUTPUT_BYTES = 256 * 1024;
 
@@ -809,22 +810,26 @@ export function validateGrantArgv(
 ): { readonly command: string; readonly args: readonly string[] } {
   const cmd = command.trim();
   if (!cmd) {
-    throw new Error('Action grant command cannot be empty');
+    throw new Error('Enter the program that the command starts.');
   }
   if (/[\0\r\n]/.test(cmd)) {
-    throw new Error('Action grant command cannot contain NUL or newline characters');
+    throw new Error('The name of a program is one line.');
   }
-  if (/[;&|`$<>()]/.test(cmd)) {
-    throw new Error('Action grant command must be a direct executable name or path, never a shell expression');
+  // No shell reads it: such a sign is only right in the path of a program.
+  if (/[;&|`$<>()]/.test(cmd) && !isAbsolute(cmd)) {
+    throw new Error('Enter only a program here, not a line for a shell. For such a line the program is bash, and it is given -c and the line in quotes.');
   }
   const argList = args ?? [];
-  if (!Array.isArray(argList) || argList.length > MAX_GRANT_ARGS) {
-    throw new Error(`Action grant args must contain at most ${MAX_GRANT_ARGS} entries`);
+  if (!Array.isArray(argList)) {
+    throw new Error('What the program is given must be a list of texts.');
   }
   const validated: string[] = [];
   for (const a of argList) {
-    if (typeof a !== 'string' || a.includes('\0') || a.length > MAX_ARG_BYTES) {
-      throw new Error('Invalid action grant argument');
+    if (typeof a !== 'string' || a.includes('\0')) {
+      throw new Error('What the program is given must be text.');
+    }
+    if (Buffer.byteLength(a) > MAX_ARG_BYTES) {
+      throw new Error('A single part of what the program is given can have at most 128 KB. Put a longer script into a file and start that.');
     }
     validated.push(a);
   }
@@ -870,16 +875,16 @@ export function createActionGrant(
 ): TriggerActionGrant {
   const id = input.id.trim();
   if (!id || !/^[a-zA-Z0-9._:-]{1,80}$/.test(id)) {
-    throw new Error('Action grant id must be 1-80 safe identifier characters');
+    throw new Error('The short name of a command can have up to 80 letters, digits, dots, colons, hyphens and underscores.');
   }
   const { command, args } = validateGrantArgv(input.command, input.args);
   const confirmedBy = input.confirmedBy.trim();
   if (!confirmedBy) {
-    throw new Error('An action grant must record who confirmed it');
+    throw new Error('Who confirmed the command is missing.');
   }
   const description = input.description.trim();
   if (!description) {
-    throw new Error('An action grant must carry a description of what it does');
+    throw new Error('Say what the command does.');
   }
   const safeCwd = input.cwd !== undefined && input.cwd.trim().length > 0
     ? assertSafeWorkspaceDir(input.cwd.trim())
@@ -918,24 +923,16 @@ export function verifyActionGrant(
   if (!grant) {
     return { ok: false, reason: 'This command was taken back' };
   }
-  if (!GRANT_REVISION_RE.test(grant.digest)) {
-    return { ok: false, reason: `Action grant "${grant.id}" has an invalid revision digest` };
-  }
-  if (!validApprovedAction(grant.approvedAction)) {
-    return { ok: false, reason: `Action grant "${grant.id}" has a corrupted approval record` };
-  }
+  // The file it is stored in was changed from outside
+  const changed = { ok: false, reason: `What is stored of the command "${grant.id}" is not what you confirmed. Add the command again.` } as const;
+  if (!GRANT_REVISION_RE.test(grant.digest) || !validApprovedAction(grant.approvedAction)) return changed;
   try {
     validateGrantArgv(grant.command, grant.args);
-  } catch (err) {
-    return { ok: false, reason: `Action grant "${grant.id}" failed argv validation: ${err instanceof Error ? err.message : String(err)}` };
+  } catch {
+    return changed;
   }
-  if (!sameAction(grant, grant.approvedAction)) {
-    return { ok: false, reason: `Action grant "${grant.id}" was mutated after confirmation; refusing to fire` };
-  }
-  const recomputed = computeGrantDigest(grant.id, grant.approvedAction);
-  if (grant.digest !== recomputed) {
-    return { ok: false, reason: `Action grant "${grant.id}" content digest mismatch (tampered on disk); refusing to fire` };
-  }
+  if (!sameAction(grant, grant.approvedAction)) return changed;
+  if (grant.digest !== computeGrantDigest(grant.id, grant.approvedAction)) return changed;
   if (grant.digest !== pinnedDigest) {
     return { ok: false, reason: `The command "${grant.id}" was changed since this trigger was given it` };
   }

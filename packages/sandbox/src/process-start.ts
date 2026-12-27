@@ -31,17 +31,24 @@ export function processStartedAt(pid: number): number | undefined {
   return process.platform === 'darwin' ? Date.parse(`${start} UTC`) : Date.now() - uptime() * 1000 + Number(start) * 10;
 }
 
+function hasOpen(pid: number, path: string): boolean {
+  const files = `/proc/${pid}/fd`;
+  try {
+    return readdirSync(files).some((fd) => {
+      try { return readlinkSync(`${files}/${fd}`) === path; } catch { return false; }
+    });
+  } catch {
+    // It has ended, or it is a program of the system, which doesn't show its files.
+    return false;
+  }
+}
+
 /** On Linux the ones that have locked it for writing, which it keeps a list of. */
 function lockersOnLinux(path: string): number[] {
   const { ino } = statSync(path);
   const locks = [...readFileSync('/proc/locks', 'utf8').matchAll(/ WRITE (\d+) \S+:(\d+) /g)];
   // Files on other disks can have the same number.
-  return locks.filter(([, , file]) => file === String(ino)).map(([, pid]) => Number(pid)).filter((pid) => {
-    const files = `/proc/${pid}/fd`;
-    return readdirSync(files).some((fd) => {
-      try { return readlinkSync(`${files}/${fd}`) === path; } catch { return false; }
-    });
-  });
+  return locks.filter(([, , file]) => file === String(ino)).map(([, pid]) => Number(pid)).filter((pid) => hasOpen(pid, path));
 }
 
 function openersOnMac(path: string): number[] {

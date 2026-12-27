@@ -1059,6 +1059,8 @@ export const CLOSED_HOME_SUBPATHS: readonly string[] = [
   // Password managers that are an SSH agent as well have their socket there. Which of them it is stands in `~/.ssh/config`.
   '.1password',
   '.bitwarden-ssh-agent.sock',
+  'snap/bitwarden',
+  '.var/app/com.bitwarden.desktop',
   '.goldwarden-ssh-agent.sock',
   'Library/Group Containers/2BUA8C4S2C.com.1password',
   'Library/Containers/com.bitwarden.desktop',

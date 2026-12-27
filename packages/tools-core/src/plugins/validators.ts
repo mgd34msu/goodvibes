@@ -780,7 +780,7 @@ export function normalizePanelRenderOutput(raw: unknown): PluginPanelRenderedOut
         if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
         const mRec = item as Record<string, unknown>;
         const label = typeof mRec['label'] === 'string' ? mRec['label'].trim() : '';
-        const value = typeof mRec['value'] === 'string' ? mRec['value'] : '';
+        const value = textOfValue(mRec['value'] ?? '');
         if (!label) continue;
         const rawTone = typeof mRec['tone'] === 'string' ? mRec['tone'].trim() : undefined;
         const tone: PluginPanelMetricTone | undefined =

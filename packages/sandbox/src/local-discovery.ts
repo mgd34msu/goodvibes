@@ -97,7 +97,7 @@ export async function discoverOpenAiModels(
 ): Promise<readonly string[]> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const usePinnedRealSocket = fetchImpl === fetch;
-  const dest = await resolveSafeServiceDestination(baseUrl, 'local runtime baseUrl', {
+  const dest = await resolveSafeServiceDestination(baseUrl, 'the address of the model server', {
     dnsLookupFn: options.dnsLookupFn,
     allowUnresolvedDns: !usePinnedRealSocket && !options.dnsLookupFn,
     signal: options.signal,

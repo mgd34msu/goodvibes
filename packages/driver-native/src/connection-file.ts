@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import type { ConnectionFormat } from '@goodvibes/contracts/connections';
 import { serverKeyPart } from '@goodvibes/policy';
-import { assertSafeServiceBaseUrl, isCloudMetadataHost, writeFileAtomic } from '@goodvibes/sandbox';
+import { assertSafeServiceBaseUrl, CloudAddressError, isCloudMetadataHost, writeFileAtomic } from '@goodvibes/sandbox';
 import { BUILTIN_PROVIDER_MAP, type BuiltinProviderSpec } from './provider-catalog.ts';
 import { asRecord } from './wire-shared.ts';
 
@@ -69,7 +69,7 @@ export function addressProblem(address: string): string | undefined {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return 'An address begins with http:// or https://.';
   if (url.username || url.password) return 'An address has no user name or password in it. The key has a field of its own.';
   if (url.search || url.hash) return 'An address has no ? or # in it.';
-  if (isCloudMetadataHost(url.hostname)) return `${url.hostname} gives out the credentials of a cloud machine and is never asked.`;
+  if (isCloudMetadataHost(url.hostname)) return new CloudAddressError(url.hostname).message;
   return undefined;
 }
 
@@ -149,7 +149,7 @@ function readEntries(list: readonly unknown[]): readonly ConnectionEntry[] {
         id,
         displayName: name,
         protocol: format,
-        defaultBaseUrl: assertSafeServiceBaseUrl(address, `Connection "${name}"`),
+        defaultBaseUrl: assertSafeServiceBaseUrl(address, `the address of the connection "${name}"`),
         ...(keyName ? { apiKeyEnv: keyName } : {}),
         defaultModels: models.map((model) => `${id}/${model}`),
         localOnly: entry['localOnly'] === true,

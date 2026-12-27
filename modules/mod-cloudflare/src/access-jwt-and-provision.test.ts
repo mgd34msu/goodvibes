@@ -223,7 +223,7 @@ describe('mod-cloudflare', () => {
         dnsLookupFn: async () => [{ address: '127.0.0.1' }],
         fetchImpl: async () => new Response(JSON.stringify({ keys: [rsaJwk] }), { status: 200 }),
       });
-      await expect(rebindVerifier.verifyJwt(valid, { teamDomain, expectedAud })).rejects.toThrow(/restricted IP 127\.0\.0\.1/i);
+      await expect(rebindVerifier.verifyJwt(valid, { teamDomain, expectedAud })).rejects.toThrow(/leads to 127\.0\.0\.1, which is this computer/);
     });
 
     test('withCloudflareAccess attaches service token ONLY to protected HTTPS origin and strips on cross-origin/HTTP redirects', async () => {
@@ -269,7 +269,7 @@ describe('mod-cloudflare', () => {
     test('pins Cloudflare API v4 to https://api.cloudflare.com/client/v4, blocks 3xx redirects, DNS rebinding, and redacts secrets', async () => {
       const dummyToken = ['cf', 'dummy', 'api', '9876543210'].join('_');
       expect(() => new CloudflareApiClient(dummyToken, { baseUrl: 'https://evil.example.com/client/v4' })).toThrow(/must target https:\/\/api\.cloudflare\.com/i);
-      expect(() => new CloudflareApiClient(dummyToken, { baseUrl: 'http://api.cloudflare.com/client/v4' })).toThrow(/HTTPS is required/i);
+      expect(() => new CloudflareApiClient(dummyToken, { baseUrl: 'http://api.cloudflare.com/client/v4' })).toThrow(/has to begin with https:/);
       expect(() => new CloudflareApiClient(dummyToken, { baseUrl: 'https://api.cloudflare.com/other' })).toThrow(/must start with \/client\/v4/i);
 
       let cancelled = false;
@@ -291,7 +291,7 @@ describe('mod-cloudflare', () => {
         dnsLookupFn: async () => [{ address: '10.0.0.1' }],
         fetchImpl: async () => new Response(JSON.stringify({ success: true, result: [] })),
       });
-      await expect(rebindClient.listAccounts()).rejects.toThrow(/restricted IP 10\.0\.0\.1/i);
+      await expect(rebindClient.listAccounts()).rejects.toThrow(/leads to 10\.0\.0\.1, which is in a private network/);
 
       // Hostname & policy validation
       expect(() => assertValidHostname('*.goodvibes.dev')).toThrow(/has a \* in it/);

@@ -729,7 +729,7 @@ export async function probeLocalLogprobsTarget(
   signal?: AbortSignal,
 ): Promise<LocalLogprobsProbeResult> {
   try {
-    assertSafeServiceBaseUrl(config.endpoint.baseURL, 'openai-logprobs endpoint');
+    assertSafeServiceBaseUrl(config.endpoint.baseURL, 'the address of the decision model');
     validateJudgmentConfig(config);
   } catch (err) {
     return {
@@ -752,7 +752,7 @@ export async function probeLocalLogprobsTarget(
     const useRealSocket = !config.fetch || config.fetch === globalThis.fetch;
     if (useRealSocket || config.dnsLookupFn !== undefined) {
       await interruptible(
-        assertSafeServiceBaseUrlResolved(config.endpoint.baseURL, 'openai-logprobs endpoint', {
+        assertSafeServiceBaseUrlResolved(config.endpoint.baseURL, 'the address of the decision model', {
           ...(config.dnsLookupFn ? { dnsLookupFn: config.dnsLookupFn } : {}),
         }),
         controller.signal,

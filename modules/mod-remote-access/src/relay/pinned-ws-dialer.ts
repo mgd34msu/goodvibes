@@ -4,7 +4,7 @@ import * as tls from 'node:tls';
 import { unrefTimer } from '@goodvibes/contracts';
 import { whyNoAnswer } from '@goodvibes/contracts/no-answer';
 import { redactLocalText } from '@goodvibes/redaction';
-import { isRestrictedHost, lookUpName, resolveSafePublicDestination, type DnsLookupFn } from '@goodvibes/sandbox';
+import { BlockedAddressError, isRestrictedHost, lookUpName, onlyToTheInternet, resolveSafePublicDestination, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
   DEFAULT_MAX_RELAY_MESSAGE_BYTES,
   isLoopbackRelayHost,
@@ -951,13 +951,13 @@ export async function connectRelayWebSocket(
       const lookupFn = options.dnsLookupFn ?? lookUpName;
       const records = await lookupFn(bareHost);
       if (records.length === 0) {
-        throw new Error(`Blocked relay loopback host "${bareHost}": DNS resolution returned no addresses`);
+        throw new Error(`The name ${bareHost} leads to no address.`);
       }
       const verifiedLoopback: string[] = [];
       for (const rec of records) {
         const normalized = normalizePinnedIpAddress(rec.address);
         if (!isLoopbackRelayHost(normalized)) {
-          throw new Error(`Blocked relay loopback host "${bareHost}" resolving to non-loopback IP ${normalized}`);
+          throw new BlockedAddressError(`${bareHost} leads to ${normalized}, which is not this computer.`);
         }
         verifiedLoopback.push(normalized);
       }
@@ -967,9 +967,7 @@ export async function connectRelayWebSocket(
     const validatedPinned: string[] = [];
     for (const addr of options.pinnedAddresses) {
       const normalized = normalizePinnedIpAddress(addr);
-      if (isRestrictedHost(normalized)) {
-        throw new Error(`Blocked pinned relay address "${normalized}": restricted host`);
-      }
+      if (isRestrictedHost(normalized)) throw onlyToTheInternet(bareHost, normalized);
       validatedPinned.push(normalized);
     }
     addresses = validatedPinned;

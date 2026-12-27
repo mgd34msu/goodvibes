@@ -300,7 +300,7 @@ describe('mod-cloudflare access rotation, SSRF, custody, and teardown guards', (
             { service: 'http_status:404' },
           ],
         }),
-      ).rejects.toThrow(/cloud metadata/i);
+      ).rejects.toThrow(/never connects/);
     }
 
     // Intermediate catch-all rule MUST be rejected

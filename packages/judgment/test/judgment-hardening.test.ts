@@ -9,6 +9,7 @@ import {
   defineJudge,
   defineRerank,
   fanOut,
+  JUDGMENT_FAILURE_REASONS,
   JudgmentError,
   judgmentConfigFromEnv,
   noul,
@@ -225,7 +226,7 @@ describe('Judgment Core Hardening (openai-logprobs, composeBatteries, SSRF, cata
         questions: { ok: { type: 'noul', instructions: 'ok?' } },
         signal: new AbortController().signal,
       }),
-    ).rejects.toThrow(/169\.254\.169\.254|metadata|blocked|private|link-local/i);
+    ).rejects.toThrow(/never connects/);
     expect(fetchCalled).toBe(0);
 
     const probe = await probeLocalLogprobsTarget({
@@ -918,7 +919,7 @@ describe('Judgment Core Hardening (openai-logprobs, composeBatteries, SSRF, cata
     }
     expect(metaErr).toBeInstanceOf(JudgmentError);
     expect((metaErr as JudgmentError).kind).toBe('invalid-request');
-    expect((metaErr as JudgmentError).message).toBe('Blocked unsafe judgment endpoint');
+    expect((metaErr as JudgmentError).message).toBe(JUDGMENT_FAILURE_REASONS['cloud-address']);
     expect(metaDnsAttempts).toBe(1);
 
     // 5. probeLocalLogprobsTarget honors caller abort during stalled DNS lookup

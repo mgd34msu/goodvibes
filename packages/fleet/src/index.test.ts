@@ -149,13 +149,17 @@ describe('fleet', () => {
       expect(agg.costUsd).toBeCloseTo(0.015, 6);
 
       // Observed external process detection + sync
-      const psOut = [
-        '1001 /usr/local/bin/claude --print',
-        '1002 /usr/bin/codex exec',
-        '1003 /bin/bash',
-      ].join('\n');
-      const detected = detectObservedExternalProcesses(psOut, new Set());
-      expect(detected.map((d) => d.driverId)).toEqual(['claude-code', 'codex']);
+      const detected = detectObservedExternalProcesses([
+        { pid: 1001, args: ['/usr/local/bin/claude', '--print', 'a password'] },
+        { pid: 1002, args: ['node', '/usr/bin/codex', 'exec', 'a password'] },
+        { pid: 1004, args: ['/Applications/Claude.app/Contents/MacOS/Claude'] },
+        { pid: 1005, args: ['node', '/home/me/Projects/opencode/server.js'] },
+        { pid: 1006, args: ['/bin/bash'] },
+      ], new Set());
+      expect(detected.map((d) => [d.pid, d.driverId, d.command])).toEqual([
+        [1001, 'claude-code', '/usr/local/bin/claude'],
+        [1002, 'codex', '/usr/bin/codex exec'],
+      ]);
       const synced = fleet.syncObservedExternalProcesses(detected);
       expect(synced.length).toBe(2);
       // Removing one observed process archives & removes it

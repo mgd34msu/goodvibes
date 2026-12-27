@@ -27,7 +27,11 @@ export interface GitServersFor {
   /** Whether the permission check has seen that it pushes, and let it. Only asked when there is something to push to. */
   readonly mayPush: () => boolean;
   /** The addresses that it clones from, as they stand in the command. */
-  readonly clones: readonly string[];
+  readonly clones?: readonly string[] | undefined;
+  /** Those that it makes submodules of. */
+  readonly newSubmodules?: readonly string[] | undefined;
+  /** Aliases of the person that its Git has to know: their names, and what they stand for. */
+  readonly aliases?: ReadonlyArray<readonly [name: string, text: string]> | undefined;
   /** Git is named in it, and nothing else in it needs the proxies of the environment as they are. */
   readonly namesGit: boolean;
 }
@@ -192,8 +196,8 @@ const PROXIES = ['https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY', 'all_
  * Only the command can read what is in `folder`, which it finds at `at`. The word is in no other place: every program of the person
  * can see the arguments of a process, and on macOS its environment too.
  */
-function tellGit(env: Record<string, string>, { known, names, hasOwnSsh }: CommandRepositories, { token }: CommandAccess, port: number, folder: string, at: string, namesGit: boolean): void {
-  const settings: (readonly [name: string, value: string])[] = [];
+function tellGit(env: Record<string, string>, { known, names, hasOwnSsh }: CommandRepositories, { token }: CommandAccess, port: number, folder: string, at: string, { namesGit, aliases = [] }: GitServersFor): void {
+  const settings: (readonly [name: string, value: string])[] = aliases.map(([name, value]) => [`alias.${name}`, value]);
   // It would count more than what is said about one server.
   const { GIT_SSL_CAINFO: authority } = env;
   if (authority) settings.push(['http.sslCAInfo', authority]);
@@ -230,13 +234,14 @@ const ASKED = /^[^\n:]+: [^\n]*'(https?:\/\/)(?:[^@'/\n]*@)?([^'/\n]+)':/m;
 const SSH_FAILED = /^(?:fatal: Could not read from remote repository\.|Host key verification failed\.|Bad owner or permissions on |[^\n]+: Permission denied \()/m;
 
 /** For one command, before it starts. Its Git gets nowhere with a sign-in when that fails. */
-export async function openGitServers({ folders, mayPush, clones, namesGit }: GitServersFor): Promise<GitServers> {
+export async function openGitServers(what: GitServersFor): Promise<GitServers> {
+  const { folders, mayPush, clones, newSubmodules, namesGit } = what;
   let access: CommandAccess | undefined;
   let found: ReturnType<typeof repositoriesFor>;
   let port = 0;
   let folder: string | undefined;
   try {
-    found = repositoriesFor(folders, clones);
+    found = repositoriesFor(folders, clones, newSubmodules);
     if (typeof found === 'object') {
       port = await start();
       const pushes = mayPush();
@@ -256,7 +261,7 @@ export async function openGitServers({ folders, mayPush, clones, namesGit }: Git
     folder,
     addTo: (env, { sandboxedWithBwrap, containmentStatus }) => {
       if (!access || folder === undefined || typeof found !== 'object') return;
-      if (containmentStatus === 'active') tellGit(env, found, access, port, folder, sandboxedWithBwrap ? GIT_SERVERS_AT : folder, namesGit);
+      if (containmentStatus === 'active') tellGit(env, found, access, port, folder, sandboxedWithBwrap ? GIT_SERVERS_AT : folder, what);
       else end();
     },
     notes: (said) => {

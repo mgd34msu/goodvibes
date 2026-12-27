@@ -36,7 +36,7 @@ test('the Git of a command signs in to the repository of the project as the pers
     writeFileSync(join(home, '.gitconfig'), `[http]\n\tsslCAInfo = ${join(home, 'authority.pem')}\n[credential]\n\thelper = "!f() { echo username=person; echo password=made-up; }; f"\n`);
     for (const args of [['init', '-q'], ['remote', 'add', 'origin', own]]) Bun.spawnSync(['git', ...args], { cwd: project });
 
-    const servers = await openGitServers({ folders: [project], mayPush: () => false, clones: [], namesGit: true });
+    const servers = await openGitServers({ folders: [project], mayPush: () => false, namesGit: true });
     // As in the sandbox, where the settings of the person are closed.
     const env: Record<string, string> = { PATH: process.env['PATH'] ?? '', HOME: join(home, 'none'), GIT_CONFIG_NOSYSTEM: '1' };
     servers.addTo(env, { sandboxedWithBwrap: false, containmentStatus: 'active' });

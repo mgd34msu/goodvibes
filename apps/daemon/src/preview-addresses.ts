@@ -7,6 +7,7 @@ import type { EventSink } from '@goodvibes/kernel';
 
 const ADDRESSES_SETTING = 'preview.addresses';
 const NAMES_SETTING = 'preview.names';
+const CARRIED_SETTING = 'preview.carried';
 
 const PortSchema = z.number().int().min(1).max(65535);
 const AddressSchema = z.object({
@@ -62,10 +63,18 @@ export function keepUsedPreviewNames(sink: ChangedSettings, { port, names }: Use
   sink.setSetting(NAMES_SETTING, { ...(port === undefined ? {} : { port }), names: Object.fromEntries(names) });
 }
 
+const carriedPreviews = (sink: Settings): readonly string[] => z.array(z.string()).safeParse(sink.getSetting<unknown>(CARRIED_SETTING, [])).data ?? [];
+
+/** `origin` is at a port of another computer, where the desktop app shows a preview of this one. */
+export function keepCarriedPreview(sink: ChangedSettings, origin: string): void {
+  const before = carriedPreviews(sink);
+  if (!before.includes(origin)) sink.setSetting(CARRIED_SETTING, [...before, origin]);
+}
+
 /** A page there is one of a dev server. It never speaks for GoodVibes, whatever the person has allowed in general. */
 export function isPreviewOrigin(sink: Settings, origin: URL): boolean {
   const port = Number(origin.port) || (origin.protocol === 'https:' ? 443 : 80);
   const used = usedPreviewNames(sink);
-  return used.names.has(origin.hostname) || used.port === port
+  return used.names.has(origin.hostname) || used.port === port || carriedPreviews(sink).includes(origin.origin)
     || [...previewAddresses(sink).values()].some((address) => address.port === port || address.httpsPort === port);
 }

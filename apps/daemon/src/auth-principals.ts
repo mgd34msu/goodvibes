@@ -460,8 +460,17 @@ export interface ActiveLiveWsClient {
   readonly sendCustomEvent: (envelope: Readonly<Record<string, unknown>>) => boolean;
 }
 
+/** A socket on which an app carries connections for previews. */
+export interface PreviewSocket {
+  readonly opened: (socket: { readonly send: (bytes: Uint8Array) => number; readonly close: () => void }) => void;
+  readonly said: (message: string | Uint8Array) => void;
+  readonly hasRoom: () => void;
+  readonly closed: () => void;
+}
+
 export interface WsData {
   kind?: 'rpc' | 'preview-tunnel' | undefined;
+  previewSocket?: PreviewSocket | undefined;
   tunnelTarget?: PreviewTunnelTarget | undefined;
   tunnelSession?: PreviewTunnelSession | undefined;
   principal?: AuthPrincipal | undefined;

@@ -1418,6 +1418,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       allowNetworkOnce: z.boolean().optional(),
       reason: z.string().optional(),
       answers: z.array(ApprovalAnswerSchema).optional(),
+      /** The answer was there before the card, so nobody has looked at this call. */
+      inAdvance: z.boolean().optional(),
     }),
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
@@ -1444,6 +1446,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(p.allowNetworkOnce ? { scope: 'once' as const, allowNetworkOnce: true } : p.scope !== undefined ? { scope: p.scope } : {}),
         ...(p.reason !== undefined ? { reason: p.reason } : {}),
         ...(p.answers !== undefined ? { answers: p.answers } : {}),
+        inAdvance: p.inAdvance,
       });
       if (!resolved) {
         throw new Error(`Approval "${p.approvalId}" could not be resolved (not pending)`);

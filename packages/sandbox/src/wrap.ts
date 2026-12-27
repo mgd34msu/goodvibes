@@ -21,11 +21,12 @@ import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from
 import { closedGitSettings, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
 import { GitLinks } from './git-links.ts';
 import { buildLandlockWrappedCommand, submoduleLines } from './landlock.ts';
-import { detectLandlockHelper, processesOfHelper } from './landlock-helper.ts';
+import { detectLandlockHelper, detectSignalHelper, processesOfHelper } from './landlock-helper.ts';
 import { setUpLfsHooks } from './lfs-hooks.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
+import { sessionPart } from './lock-limit.ts';
 import { withCheckedMounts } from './mount-check.ts';
-import { behindShell, detectMountHelper, helperArgs, helperList, type LaterCovers, mountArgs, mountsOf, type Mount, submoduleText } from './mounts.ts';
+import { behindShell, detectMountHelper, helperArgs, helperList, LANDLOCK_HAS_SCOPES, type LaterCovers, mountArgs, mountsOf, type Mount, submoduleText } from './mounts.ts';
 import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 import { IS_COMPILED, throughOwnBun } from './own-bun.ts';
 import { linksInOwnHome } from './own-home.ts';
@@ -110,6 +111,8 @@ export interface WrappedCommand {
   readonly pushes?: readonly GitPush[] | undefined;
   /** The id that the sandbox is known by (see "mac-families.ts"). It is the command's own as well. */
   readonly id?: string | undefined;
+  /** What the command's id has to begin with, for other commands of its session to end what it leaves running. See `sessionPart`. */
+  readonly session?: string | undefined;
 }
 
 function applyPostWrapResourceLimits(
@@ -1542,13 +1545,16 @@ export function wrapContainedCommand(
     const start = closedGit ? [...withFirst(closedGit), ...before] : before;
     if (gitCopies) gitCopies.begin([], [], true);
     else keptRights?.begin();
-    const shared = hasHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined;
+    // Where Landlock itself keeps signals in, it is needed only for what other commands of the session have started.
+    const signalHelper = landlock && !landlockHelper && (sessionFolder || landlock.abiVersion < LANDLOCK_HAS_SCOPES) ? detectSignalHelper(landlock.abiVersion) : null;
+    const ofSession = (hasHelper || signalHelper) && sessionFolder ? sharedTmp(sessionFolder) : undefined;
+    const shared = hasHelper ? ofSession : undefined;
     const release = {
-      ...(gitCopies || keptRights || shared || check || lfsHooks || decided.length > 0
+      ...(gitCopies || keptRights || ofSession || check || lfsHooks || decided.length > 0
         ? {
             release: onlyOnce(() => {
               openWorktrees(decided, rightsBefore);
-              return [...(gitCopies ? [gitCopies] : [keptRights, check, links]).flatMap((each) => each?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(shared ? noteOnTaken(shared) : [])];
+              return [...(gitCopies ? [gitCopies] : [keptRights, check, links]).flatMap((each) => each?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(ofSession ? noteOnTaken(ofSession) : [])];
             }),
           }
         : {}),
@@ -1624,6 +1630,7 @@ export function wrapContainedCommand(
         ? options.privateTmpDir.trim()
         : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
       const notToChange: FoldersNotToChange[] = [];
+      const session = sessionFolder ? sessionPart(sessionFolder) : undefined;
       const cmd = buildLandlockWrappedCommand(command, {
         launcherPath: landlock.launcherPath,
         abiVersion: landlock.abiVersion,
@@ -1640,6 +1647,9 @@ export function wrapContainedCommand(
           ...closedTrees,
         ],
         helper: landlockHelper,
+        signalHelper,
+        session,
+        taken: ofSession?.taken,
         // What a Git can't change in its own folder is told by `git-steps.ts`.
         tellFolders: ({ held, ...more }) => {
           notToChange.push({ ...more, held: new Map([...held].filter(([folder]) => !gitFolders.some((git) => isPathAtOrInside(folder, git.path)))) });
@@ -1672,7 +1682,8 @@ export function wrapContainedCommand(
           ...release,
           explain: (said: string) => [...(release.explain?.(said) ?? []), ...notToChange.flatMap((folders) => explainRefusedChanges(folders, argv, said))],
           sandboxedWithBwrap: false,
-          processesAbove: landlockHelper ? processesOfHelper(landlockHelper, cmd) : 0,
+          session,
+          processesAbove: landlockHelper ? processesOfHelper(landlockHelper, cmd) : signalHelper ? 2 : 0,
           sandboxBackend: 'landlock',
           containmentStatus: 'active',
         },

@@ -387,6 +387,7 @@ export async function executeToolCallRound(
                 readonly aborted?: boolean | undefined;
                 readonly reason?: string | undefined;
                 readonly deniedByUser?: true | undefined;
+                readonly confirmedByUser?: true | undefined;
                 readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
                 readonly additionalContext?: string | undefined;
                 readonly isolateNetwork?: boolean | undefined;
@@ -418,6 +419,7 @@ export async function executeToolCallRound(
                       approved: decision.approved,
                       ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
                       ...(decision.deniedByUser ? { deniedByUser: true } : {}),
+                      ...(decision.confirmedByUser ? { confirmedByUser: true } : {}),
                       ...(decision.updatedInput !== undefined ? { updatedInput: decision.updatedInput } : {}),
                       ...(decision.additionalContext !== undefined ? { additionalContext: decision.additionalContext } : {}),
                       ...(decision.isolateNetwork !== undefined ? { isolateNetwork: decision.isolateNetwork } : {}),
@@ -596,6 +598,7 @@ export async function executeToolCallRound(
                   ...(resolvedRequireOsContainment ? { requireOsContainment: true } : {}),
                   ...(isSandboxOff?.() ? { isSandboxOff: true } : {}),
                   ...(approvalOutcome.isolateNetwork !== undefined ? { isolateNetwork: approvalOutcome.isolateNetwork } : {}),
+                  confirmedByUser: approvalOutcome.confirmedByUser,
                 });
                 if (toolOut.ok) {
                   toolOkByIndex[origIdx] = true;

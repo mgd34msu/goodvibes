@@ -219,42 +219,50 @@ function findActiveFunnelTargetsForPort(raw: unknown, httpsPort: number): string
   return active;
 }
 
+const ANSWER_MS = 15_000;
+
+/** Where Tailscale listens on Linux, on a Synology and on macOS without its app. The apps for macOS and Windows listen elsewhere. */
+const SOCKETS = ['/var/run/tailscale/tailscaled.sock', '/var/packages/Tailscale/var/tailscaled.sock', '/var/run/tailscaled.socket'];
+
+const runTailscale: TailscaleRunner = async (args, input) => {
+  if (Bun.which('tailscale', { PATH: process.env['PATH'] ?? '' }) === null) {
+    throw new RefusedError('NO_TAILSCALE', 'Tailscale is not installed on this computer.');
+  }
+  const kept = new KeptInMemory('The answer of Tailscale');
+  const pieces: Uint8Array[] = [];
+  const tooMuch = new AbortController();
+  const res = await runContained(['tailscale', ...args], {
+    cwd: ensurePrivateSafeTmpCwd('goodvibes-tailscale'),
+    timeoutMs: ANSWER_MS,
+    signal: tooMuch.signal,
+    input: input === undefined ? undefined : Buffer.from(input),
+    // A large network has megabytes of devices
+    onOutput: (piece) => {
+      if (tooMuch.signal.aborted) return;
+      try {
+        kept.add(piece.byteLength);
+        pieces.push(piece);
+      } catch (err) {
+        tooMuch.abort(err);
+      }
+    },
+  });
+  tooMuch.signal.throwIfAborted();
+  return {
+    exitCode: res.exitCode,
+    stdout: Buffer.concat(pieces).toString('utf8'),
+    stderr: res.stderr,
+    timedOut: res.timedOut,
+    aborted: res.aborted,
+  };
+};
+
 export class TailscaleService {
   private serveChain: Promise<void> = Promise.resolve();
 
   constructor(
-    private readonly runner: TailscaleRunner = async (args, input) => {
-      if (Bun.which('tailscale', { PATH: process.env['PATH'] ?? '' }) === null) {
-        throw new RefusedError('NO_TAILSCALE', 'Tailscale is not installed on this computer.');
-      }
-      const kept = new KeptInMemory('The answer of Tailscale');
-      const pieces: Uint8Array[] = [];
-      const tooMuch = new AbortController();
-      const res = await runContained(['tailscale', ...args], {
-        cwd: ensurePrivateSafeTmpCwd('goodvibes-tailscale'),
-        timeoutMs: 15_000,
-        signal: tooMuch.signal,
-        input: input === undefined ? undefined : Buffer.from(input),
-        // A large network has megabytes of devices
-        onOutput: (piece) => {
-          if (tooMuch.signal.aborted) return;
-          try {
-            kept.add(piece.byteLength);
-            pieces.push(piece);
-          } catch (err) {
-            tooMuch.abort(err);
-          }
-        },
-      });
-      tooMuch.signal.throwIfAborted();
-      return {
-        exitCode: res.exitCode,
-        stdout: Buffer.concat(pieces).toString('utf8'),
-        stderr: res.stderr,
-        timedOut: res.timedOut,
-        aborted: res.aborted,
-      };
-    },
+    private readonly runner: TailscaleRunner = runTailscale,
+    private readonly sockets: readonly string[] = runner === runTailscale ? SOCKETS : [],
   ) {}
 
   private enqueueServe<T>(fn: () => Promise<T>): Promise<T> {
@@ -396,6 +404,9 @@ export class TailscaleService {
 
   /** `tailscale serve` only closes what is under the name this computer has now, so this changes the configuration itself. */
   private async closeInConfiguration(isIt: (one: Served) => boolean, host: () => Promise<string>): Promise<void> {
+    for (const socket of this.sockets) {
+      if (await this.closeOverSocket(socket, isIt, host)) return;
+    }
     const read = await this.runner(['debug', 'localapi', 'GET', 'serve-config']);
     if (read.timedOut || read.aborted) throw new Error(NO_ANSWER);
     let config: Record<string, unknown>;
@@ -410,13 +421,51 @@ export class TailscaleService {
     takeOut(config, found);
     const written = await this.runner(['debug', 'localapi', 'POST', 'serve-config', '-'], JSON.stringify(config));
     if (written.timedOut || written.aborted) throw new Error(NO_ANSWER);
-    if (written.exitCode === 0) return;
-    const said = redactLocalText(written.stdout.trim() || written.stderr.trim());
-    if (/\b(?:denied|403)\b/i.test(`${said} ${written.stderr}`)) {
-      throw new Error('Tailscale does not let you change this without administrator rights. "sudo tailscale set --operator=$USER", entered once in a terminal, allows it.');
-    }
-    throw new Error(said ? `Tailscale says: ${said}` : 'Tailscale did not close it and said nothing.');
+    if (written.exitCode !== 0) throw notWritten(written.stdout.trim() || written.stderr.trim(), written.stderr);
   }
+
+  /**
+   * The same without the program of Tailscale, which can't say for which state of the configuration a change is. Here Tailscale
+   * refuses one when another program has changed something since it was read, and it is made anew. False when the address isn't
+   * known here: another Tailscale may run beside this one.
+   */
+  private async closeOverSocket(unix: string, isIt: (one: Served) => boolean, host: () => Promise<string>): Promise<boolean> {
+    const ask = (init: BunFetchRequestInit): Promise<Response> =>
+      fetch('http://local-tailscaled.sock/localapi/v0/serve-config', { ...init, unix, signal: AbortSignal.timeout(ANSWER_MS) });
+    while (true) {
+      let config: Record<string, unknown>;
+      let state: string | null;
+      try {
+        const read = await ask({});
+        state = read.headers.get('etag');
+        if (!read.ok || state === null) return false;
+        config = fieldsOf(await read.json());
+      } catch {
+        return false;
+      }
+      const found = (await servedIn(config, host)).find(isIt);
+      if (!found) return false;
+      takeOut(config, found);
+      let written: Response;
+      let said: string;
+      try {
+        written = await ask({ method: 'POST', headers: { 'if-match': state, 'content-type': 'application/json' }, body: JSON.stringify(config) });
+        said = await written.text();
+      } catch {
+        throw new Error(NO_ANSWER);
+      }
+      if (written.ok) return true;
+      if (written.status !== 412) throw notWritten(said.trim(), String(written.status));
+    }
+  }
+}
+
+function notWritten(answer: string, status: string): Error {
+  const said = redactLocalText(answer);
+  if (/\b(?:denied|403)\b/i.test(`${said} ${status}`)) {
+    return new Error('Tailscale does not let you change this without administrator rights. "sudo tailscale set --operator=$USER", entered once in a terminal, allows it.');
+  }
+  return new Error(said ? `Tailscale says: ${said}` : 'Tailscale did not close it and said nothing.');
 }
 
 /** Devices the agent gets at a time. */

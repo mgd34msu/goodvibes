@@ -14,6 +14,10 @@ export interface MessagingChannel {
   /** Missing when messages go to the project used last. */
   readonly projectId?: string | undefined;
   readonly listenerActive?: boolean | undefined;
+  /** GoodVibes listens to it or goes on trying to, until it is stopped. */
+  readonly listenerBegun?: boolean | undefined;
+  /** It is not known yet whether that works. */
+  readonly listenerConnecting?: boolean | undefined;
   /** The names of the secrets it can't listen or answer without and that are not saved. */
   readonly missingSecrets?: readonly string[] | undefined;
   /** Why what was written while nothing listened can't be fetched, or what of it was left out, in whole sentences. */
@@ -223,8 +227,16 @@ export function channelListener({ kind, target }: Pick<MessagingChannel, 'kind' 
 }
 
 /** While its service can't be reached, nothing comes from a channel, though GoodVibes goes on trying. */
-export const listeningText = ({ listenerActive, listenProblem }: Pick<MessagingChannel, 'listenerActive' | 'listenProblem'>): 'listening' | 'not listening' =>
-  (listenerActive && !listenProblem ? 'listening' : 'not listening');
+export function listeningText({ listenerActive, listenerConnecting, listenProblem }: Pick<MessagingChannel, 'listenerActive' | 'listenerConnecting' | 'listenProblem'>): string {
+  if (listenerConnecting) return 'Connecting…';
+  return listenerActive && !listenProblem ? 'listening' : 'not listening';
+}
+
+/** Begins to listen to a channel. False when it still connects then, or was stopped before the service answered. */
+export async function startListening(call: ProgramRpcCall, { start }: ChannelListener, channelId: string): Promise<boolean> {
+  const { started, isConnecting } = await call(start, { channelId }) as { readonly started: boolean; readonly isConnecting?: boolean };
+  return started && isConnecting !== true;
+}
 
 /** Which secrets a channel still waits for, if any. */
 export function missingSecretsText({ missingSecrets: missing = [] }: Pick<MessagingChannel, 'missingSecrets'>): string | undefined {

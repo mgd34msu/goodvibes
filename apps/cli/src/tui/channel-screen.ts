@@ -13,9 +13,11 @@ import {
   missingSecretsText,
   sendMessageAgain,
   sendToChannel,
+  startListening,
   typedAccountIds,
   undeliveredMessages,
   whyNotDone,
+  type ChannelListener,
   type ChannelSignIn,
   type HeldMessage,
   type MessagingChannel,
@@ -158,8 +160,28 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
     this.save(() => this.call('channels.createAccountCode', { channelId: channel.id }), 'Making a code', said);
   }
 
-  setListening({ id, label }: MessagingChannel, method: string, isOn: boolean): void {
-    this.save(() => this.call(method, { channelId: id }), isOn ? 'Starting' : 'Stopping', isOn ? `GoodVibes listens to ${label}` : `GoodVibes no longer listens to ${label}`);
+  /** The service can take long to answer, and meanwhile everything else goes on, the end of it too. */
+  startListening({ id, label }: MessagingChannel, listener: ChannelListener): void {
+    const { tui, screen } = this;
+    const starting = 'Starting…';
+    this.say(starting);
+    const end = (): void => { if (screen.statusNotice === starting) this.say(undefined); };
+    void startListening(this.call, listener, id).then(async (isListening) => {
+      await reload(tui, screen.list);
+      if (isListening) this.say(doneNotice(`GoodVibes listens to ${label}`));
+      // Whether it connects stands at the channel.
+      else end();
+    }, async (err: unknown) => {
+      // A change can have it read once more at the same moment.
+      if (!await reload(tui, screen.list)) await reload(tui, screen.list);
+      // What stands at the channel goes away there once it is over.
+      if (!this.isOver() && err instanceof Error && channelOf(screen.list, id)?.listenProblem === err.message) end();
+      else this.sayFailure(err);
+    });
+  }
+
+  stopListening({ id, label }: MessagingChannel, { stop }: ChannelListener): void {
+    this.save(() => this.call(stop, { channelId: id }), 'Stopping', `GoodVibes no longer listens to ${label}`);
   }
 
   send({ id, label }: MessagingChannel, text: string): void {
@@ -249,9 +271,8 @@ function accountsRow(channel: MessagingChannel): Row {
 
 function channelView(channel: MessagingChannel, { undelivered, held }: ChannelScreen, tui: TuiSessionState): View {
   const { projects } = tui.client.getState();
-  const { kind, label, target, enabled, projectId, accountRequired, listenerActive, quarantineNonOwner } = channel;
+  const { kind, label, target, enabled, projectId, accountRequired, listenerBegun, quarantineNonOwner } = channel;
   const listener = enabled ? channelListener(channel) : undefined;
-  const isListening = listenerActive === true;
   const isWarning = needsAccount(channel);
   const missing = missingSecretsText(channel);
   const signIn = signInOfChannel(channel);
@@ -296,10 +317,10 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
       ...(listener
         ? [{
             id: 'listen',
-            label: isListening ? 'Stop listening' : 'Start listening',
+            label: listenerBegun ? 'Stop listening' : 'Start listening',
             right: listeningText(channel),
             decides: true,
-            run: (visit: ChannelVisit) => visit.setListening(channel, isListening ? listener.stop : listener.start, !isListening),
+            run: (visit: ChannelVisit) => (listenerBegun ? visit.stopListening(channel, listener) : visit.startListening(channel, listener)),
           }]
         : []),
       ...(enabled

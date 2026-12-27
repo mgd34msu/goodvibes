@@ -119,6 +119,10 @@ export function parseAnsiSegments(input: string): AnsiSegment[] {
   return segments;
 }
 
+/** The text of a note without its colors, which are those of the terminal's own theme, and without empty lines around it. */
+export const plainNote = (text: string): string =>
+  parseAnsiSegments(text).map((segment) => segment.text).join('').replace(/^\n+|\s+$/g, '');
+
 export function AnsiText(props: { readonly text: string }): ReactNode {
   const segments = parseAnsiSegments(props.text);
   return (

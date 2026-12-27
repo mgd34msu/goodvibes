@@ -14,6 +14,7 @@ import {
   type FoldedCode,
   type FullTable,
   type Line,
+  type MessageFile,
   type OfferedWay,
 } from './cell-grid.ts';
 import { paintToolBody, type PaintedBody, type ToolBody } from './code-rows.ts';
@@ -114,17 +115,7 @@ export interface ToolOutputSource {
   readonly plan?: boolean | undefined;
 }
 
-/** A file that a tool call brought to a reply, as the service knows it. */
-export interface ReplyFile {
-  readonly sessionId: string;
-  readonly messageId: string;
-  readonly fileId: string;
-  readonly name: string;
-  readonly mimeType: string;
-  readonly sizeBytes: number;
-}
-
-export type BeadStatus ='running' | 'ok' | 'warn' | 'error' | 'cancelled' | 'bg' | 'waiting';
+export type BeadStatus = 'running' | 'ok' | 'warn' | 'error' | 'cancelled' | 'bg' | 'waiting';
 
 /** What a row says in the turn's columns. */
 export interface RowFacts {
@@ -183,7 +174,7 @@ export type LaneEvent =
       /** The MCP server that this row says needs a sign-in. */
       readonly server?: ProgramServerRef | undefined;
       /** The file this row stands for. */
-      readonly file?: ReplyFile | undefined;
+      readonly file?: MessageFile | undefined;
     }
   | ({ readonly kind: 'spawn'; readonly parent: string; readonly lane: string } & LaneName)
   /** A lane drawn as one row of its parent. */
@@ -411,7 +402,7 @@ export const GUTTER_X = 3;
 
 export interface PaintedWorkTreeBlock {
   readonly id: string;
-  readonly kind: 'turn' | 'lane' | 'bead' | 'table' | 'code' | 'way';
+  readonly kind: 'turn' | 'lane' | 'bead' | 'table' | 'code' | 'way' | 'file';
   readonly startRow: number;
   readonly endRow: number;
   /** What copying it gives. A tool call only has its name here; what it gave back may have to be fetched. */
@@ -420,7 +411,7 @@ export interface PaintedWorkTreeBlock {
   readonly agentId?: string | undefined;
   readonly processId?: string | undefined;
   readonly server?: ProgramServerRef | undefined;
-  readonly file?: ReplyFile | undefined;
+  readonly file?: MessageFile | undefined;
   /** The turn or agent this row is part of; `←` on a closed row folds that. */
   readonly ownerId?: string | undefined;
   /** The calls a shared row stands for, and whether they are listed under it. */
@@ -945,7 +936,7 @@ export interface WorkTreeKeyAction {
   readonly openAgentId?: string | undefined;
   readonly openProcessId?: string | undefined;
   readonly openServer?: ProgramServerRef | undefined;
-  readonly openFile?: ReplyFile | undefined;
+  readonly openFile?: MessageFile | undefined;
   readonly openTable?: FullTable | undefined;
   readonly takeWay?: OfferedWay | undefined;
   /** Code in a reply was folded or unfolded, so replies outside a turn's tree have to be drawn again. */

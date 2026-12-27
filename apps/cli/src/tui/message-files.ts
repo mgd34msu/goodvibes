@@ -1,14 +1,14 @@
-/** The files that tool calls brought to a reply: opened with the desktop's app for them, shown here as text, or saved. */
+/** The files that came with a message, and those that tool calls brought to a reply: opened with the desktop's app for them, shown here as text, or saved. */
 import { createHash } from 'node:crypto';
 import { basename, dirname } from 'node:path';
 import { fileText, firstChars } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
+import type { MessageFile } from './cell-grid.ts';
 import { hasDesktop, openWithDesktop } from './full-table.ts';
 import { plainLines } from './modals/layout.ts';
 import { beginDownload, FOR_THE_DESKTOP, MAX_TEXT_CHARS, placeToOpen } from './received-files.ts';
 import { collapseHome } from './splash.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
-import type { ReplyFile } from './work-tree.ts';
 
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'setTransientStatus'>;
 
@@ -18,7 +18,7 @@ const FETCHING_MS = 60_000;
 /** Those that are fetched right now. A second press doesn't begin again. */
 const onTheWay = new Set<string>();
 
-async function once(tui: TuiSessionState, actions: Actions, file: ReplyFile, use: () => Promise<string | undefined>): Promise<void> {
+async function once(tui: TuiSessionState, actions: Actions, file: MessageFile, use: () => Promise<string | undefined>): Promise<void> {
   const key = `${file.messageId}\0${file.fileId}`;
   if (onTheWay.has(key)) return;
   onTheWay.add(key);
@@ -39,7 +39,7 @@ async function once(tui: TuiSessionState, actions: Actions, file: ReplyFile, use
   }
 }
 
-async function* pieces(tui: TuiSessionState, actions: Actions, { sessionId, messageId, fileId, sizeBytes, ...file }: ReplyFile): AsyncGenerator<Uint8Array> {
+async function* pieces(tui: TuiSessionState, actions: Actions, { sessionId, messageId, fileId, sizeBytes, ...file }: MessageFile): AsyncGenerator<Uint8Array> {
   const { largeFilePieces } = await import('@goodvibes/client-runtime/large-files');
   const name = sanitizeDisplayText(file.name);
   let bytes = 0;
@@ -53,7 +53,7 @@ async function* pieces(tui: TuiSessionState, actions: Actions, { sessionId, mess
 }
 
 /** The text of a file, as much of it as can be read here. Undefined when it holds something else. */
-async function textOf(tui: TuiSessionState, actions: Actions, file: ReplyFile): Promise<string | undefined> {
+async function textOf(tui: TuiSessionState, actions: Actions, file: MessageFile): Promise<string | undefined> {
   const read: Uint8Array[] = [];
   let count = 0;
   for await (const piece of pieces(tui, actions, file)) {
@@ -69,7 +69,7 @@ async function textOf(tui: TuiSessionState, actions: Actions, file: ReplyFile): 
   return `${firstChars(text, MAX_TEXT_CHARS)}\n\n[The file goes on. Save it to read the rest.]`;
 }
 
-export function openReplyFile(tui: TuiSessionState, actions: Actions, file: ReplyFile): void {
+export function openMessageFile(tui: TuiSessionState, actions: Actions, file: MessageFile): void {
   const name = sanitizeDisplayText(file.name);
   const chat = tui.activeSessionId;
   void once(tui, actions, file, async () => {
@@ -103,7 +103,7 @@ export function openReplyFile(tui: TuiSessionState, actions: Actions, file: Repl
   });
 }
 
-export function saveReplyFile(tui: TuiSessionState, actions: Actions, file: ReplyFile): void {
+export function saveMessageFile(tui: TuiSessionState, actions: Actions, file: MessageFile): void {
   void once(tui, actions, file, async () => {
     const coming = await beginDownload(file.name, { isFromOutside: true });
     try {

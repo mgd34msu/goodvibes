@@ -4,12 +4,14 @@
  * included, has a folder `brain/<id>/.system_generated` with the messages it got, the helpers it
  * started and a transcript. A helper counts as at work until these files prove that it is not.
  */
-import { open, readdir, readFile, stat } from 'node:fs/promises';
-import { basename } from 'node:path';
+import { closeSync, fstatSync, readFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import type { AcpHelper, AcpUnseenWork } from '@goodvibes/driver-acp';
+import { Pace, type HeldFolder } from '@goodvibes/sandbox';
+import { findOwnFolder, openFileIn, readEnd } from './own-folder.ts';
 import type { AntigravityProfilePaths } from './profile.ts';
-import { profileEntry } from './session-files.ts';
 
+type Paths = Pick<AntigravityProfilePaths, 'profileDir' | 'appDataDir'>;
 type Json = Readonly<Record<string, unknown>>;
 
 const AGENT_ID = /^[A-Za-z0-9-]{1,64}$/;
@@ -19,7 +21,8 @@ const MAX_MESSAGES = 8_192;
 const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
 /** Helpers of helpers of helpers are looked at, no deeper. */
 const MAX_DEPTH = 4;
-const READS_AT_ONCE = 32;
+/** Beside the messages: which of them the agent has read. */
+const RECEIPTS = 'read.json';
 
 function asRecord(value: unknown): Json | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : null;
@@ -27,12 +30,24 @@ function asRecord(value: unknown): Json | null {
 
 const words = (value: unknown): string => (typeof value === 'string' ? value : '');
 
-/** Throws for a file that is too large or is not a JSON object. */
-async function readJson(path: string): Promise<Json> {
-  if ((await stat(path)).size > MAX_FILE_BYTES) throw new Error('Too large');
-  const value = asRecord(JSON.parse(await readFile(path, 'utf8')));
-  if (!value) throw new Error('Not an object');
-  return value;
+/** Nothing when there is no such file. Throws for one that is too large or is not a JSON object. */
+function readJsonIn(folder: HeldFolder, name: string): Json | undefined {
+  const fd = openFileIn(folder, name);
+  if (fd === undefined) return undefined;
+  try {
+    if (fstatSync(fd).size > MAX_FILE_BYTES) throw new Error('Too large');
+    const value = asRecord(JSON.parse(readFileSync(fd, 'utf8')));
+    if (!value) throw new Error('Not an object');
+    return value;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function jsonFilesIn(folder: HeldFolder, limit: number): Promise<readonly string[]> {
+  const files = (await folder.entries()).map(({ name }) => name).filter((name) => name.endsWith('.json'));
+  if (files.length > limit) throw new Error(`Too many files in ${folder.path}`);
+  return files;
 }
 
 /** A message in an agent's inbox. One without a time counts as newer than every other. */
@@ -102,34 +117,41 @@ type WorkerState = 'working' | 'parked' | 'ended';
 class AgentFiles {
   private readonly messages = new Map<string, Message>();
 
-  constructor(private readonly paths: Pick<AntigravityProfilePaths, 'geminiDir'>, readonly id: string) {}
+  constructor(private readonly paths: Paths, readonly id: string) {}
 
-  private find(kind: 'file' | 'directory', ...segments: readonly string[]): string | undefined {
-    return AGENT_ID.test(this.id) ? profileEntry(this.paths, ['brain', this.id, '.system_generated', ...segments], kind)?.path : undefined;
-  }
-
-  private async list(folder: string, limit: number): Promise<readonly string[]> {
-    const path = this.find('directory', folder);
-    if (!path) return [];
-    const files = (await readdir(path)).filter((name) => name.endsWith('.json'));
-    if (files.length > limit) throw new Error(`Too many files in ${folder}`);
-    return files;
+  /** Reads something in one of the agent's folders; nothing when that isn't there. */
+  private async within<T>(name: string, read: (folder: HeldFolder) => T | Promise<T>): Promise<T | undefined> {
+    const { profileDir, appDataDir } = this.paths;
+    const folder = AGENT_ID.test(this.id)
+      ? findOwnFolder(profileDir, join(appDataDir, 'brain', this.id, '.system_generated', name))
+      : undefined;
+    try {
+      return folder && await read(folder);
+    } finally {
+      folder?.close();
+    }
   }
 
   /** Throws when a message cannot be read: then nothing about the helpers is certain. */
   async inbox(): Promise<readonly Message[]> {
-    const files = (await this.list('messages', MAX_MESSAGES)).filter((name) => name !== 'read.json');
-    const unread = files.filter((name) => !this.messages.has(name));
     let failure: unknown;
-    for (let i = 0; i < unread.length; i += READS_AT_ONCE) {
-      const read = await Promise.allSettled(unread.slice(i, i + READS_AT_ONCE).map(async (name) => {
-        const path = this.find('file', 'messages', name);
-        if (path) this.messages.set(name, toMessage(name, await readJson(path)));
-      }));
-      failure ??= read.find((result) => result.status === 'rejected')?.reason;
-    }
+    const files = await this.within('messages', async (folder) => {
+      const names = (await jsonFilesIn(folder, MAX_MESSAGES)).filter((name) => name !== RECEIPTS);
+      const pace = new Pace();
+      for (const name of names) {
+        if (this.messages.has(name)) continue;
+        try {
+          const json = readJsonIn(folder, name);
+          if (json) this.messages.set(name, toMessage(name, json));
+        } catch (err) {
+          failure ??= err;
+        }
+        if (pace.isDue()) await pace.rest();
+      }
+      return names;
+    });
     if (failure !== undefined) throw failure;
-    return files.flatMap((name) => this.messages.get(name) ?? []);
+    return (files ?? []).flatMap((name) => this.messages.get(name) ?? []);
   }
 
   /** The messages that could be read, whatever is wrong with the others. */
@@ -141,27 +163,30 @@ class AgentFiles {
   async urgentUnread(): Promise<readonly Message[]> {
     const urgent = (await this.inbox()).filter(({ priority }) => priority === 'MESSAGE_PRIORITY_HIGH');
     if (urgent.length === 0) return [];
-    const receipts = this.find('file', 'messages', 'read.json');
-    const read = receipts ? await readJson(receipts) : {};
+    const read = await this.within('messages', (folder) => readJsonIn(folder, RECEIPTS)) ?? {};
     return urgent.filter(({ file, id }) => ![file, basename(file, '.json'), id].some((name) => name && read[name] === true));
   }
 
   async started(): Promise<readonly Started[]> {
-    const files = await this.list('subagents', MAX_HELPERS);
-    const found = await Promise.all(files.map(async (name): Promise<Started | undefined> => {
-      const id = basename(name, '.json');
-      const path = AGENT_ID.test(id) ? this.find('file', 'subagents', name) : undefined;
-      if (!path) return undefined;
-      const { conversationId, state, subagentDescriptor } = await readJson(path);
-      if (conversationId !== undefined && conversationId !== id) return undefined;
-      return { id, role: words(asRecord(subagentDescriptor)?.['role']).trim(), isKilled: state === 'SUBAGENT_STATE_KILLED' };
-    }));
-    return found.filter((helper) => helper !== undefined);
+    return await this.within('subagents', async (folder) => {
+      const found: Started[] = [];
+      const pace = new Pace();
+      for (const name of await jsonFilesIn(folder, MAX_HELPERS)) {
+        const id = basename(name, '.json');
+        const json = AGENT_ID.test(id) ? readJsonIn(folder, name) : undefined;
+        if (json && (json['conversationId'] === undefined || json['conversationId'] === id)) {
+          const role = words(asRecord(json['subagentDescriptor'])?.['role']).trim();
+          found.push({ id, role, isKilled: json['state'] === 'SUBAGENT_STATE_KILLED' });
+        }
+        if (pace.isDue()) await pace.rest();
+      }
+      return found;
+    }) ?? [];
   }
 
   async workers(): Promise<ReadonlyMap<string, WorkerState>> {
-    const path = this.find('file', 'swarm', 'members.json');
-    const members = Object.values(asRecord(path ? (await readJson(path))['members'] : undefined) ?? {});
+    const list = await this.within('swarm', (folder) => readJsonIn(folder, 'members.json'));
+    const members = Object.values(asRecord(list?.['members']) ?? {});
     return new Map(members.flatMap((entry) => {
       const member = asRecord(entry);
       const id = words(member?.['conversation_id']);
@@ -176,21 +201,19 @@ class AgentFiles {
 
   /** The end of the transcript, oldest line first. */
   async transcript(): Promise<Transcript> {
-    const path = this.find('file', 'logs', 'transcript.jsonl');
-    if (!path) return { bytes: 0, lines: [] };
-    const file = await open(path, 'r');
-    try {
-      const { size } = await file.stat();
-      const start = Math.max(0, size - TRANSCRIPT_TAIL_BYTES);
-      const tail = Buffer.alloc(size - start);
-      await file.read(tail, 0, tail.length, start);
-      const lines = tail.toString('utf8').split('\n');
-      // The tail can begin in the middle of a line.
-      if (start > 0) lines.shift();
-      return { bytes: size, lines: lines.flatMap(toTranscriptLine) };
-    } finally {
-      await file.close();
-    }
+    return await this.within('logs', (folder) => {
+      const fd = openFileIn(folder, 'transcript.jsonl');
+      if (fd === undefined) return undefined;
+      try {
+        const { size, end } = readEnd(fd, TRANSCRIPT_TAIL_BYTES);
+        const lines = end.toString('utf8').split('\n');
+        // The end can begin in the middle of a line.
+        if (size > TRANSCRIPT_TAIL_BYTES) lines.shift();
+        return { bytes: size, lines: lines.flatMap(toTranscriptLine) };
+      } finally {
+        closeSync(fd);
+      }
+    }) ?? { bytes: 0, lines: [] };
   }
 }
 
@@ -252,7 +275,7 @@ export class AntigravityHelpers {
   /** The call each helper was started by. It never changes. */
   private readonly startedBy = new Map<string, string>();
 
-  constructor(private readonly paths: Pick<AntigravityProfilePaths, 'geminiDir'>) {}
+  constructor(private readonly paths: Paths) {}
 
   private agent(id: string): AgentFiles {
     let agent = this.agents.get(id);

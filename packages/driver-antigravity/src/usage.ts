@@ -3,24 +3,25 @@
  * sign-in only in the home folder, so it gets a home of its own with a copy of the profile's.
  */
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
 import type { DriverUsageLimits, DriverUsageWindow } from '@goodvibes/driver-core';
-import { removeTreeSync } from '@goodvibes/sandbox';
+import { openFolder, removeTreeSync, type HeldFolder } from '@goodvibes/sandbox';
 import type { AcpSubprocessLike } from '@goodvibes/driver-acp';
 import { ANTIGRAVITY_SIGN_IN_FIRST, usesGoogleAccount, type AntigravityAuthMethod } from './auth.ts';
 import { environmentForLimits } from './environment.ts';
 import { endedWith } from './error.ts';
+import { readFileIn, readOwnFile } from './own-folder.ts';
 import type { AntigravityProfilePaths } from './profile.ts';
-import { profileEntry } from './session-files.ts';
 import { isAntigravityAtLeast, type AntigravityVersion } from './version.ts';
 
 const FIRST_WITH_USAGE: AntigravityVersion = [1, 5, 22];
 const LIMIT_MS = 30_000;
 const KEPT_ANSWER = 256 * 1024;
 const KEPT_ERRORS = 16 * 1024;
+const LOG = 'usage.log';
 
 const PERSONAL_SIGN_IN = 'antigravity-oauth-token';
 const UNIFIED_SIGN_IN = 'antigravity-oauth-token-unified';
@@ -145,12 +146,7 @@ export class AntigravityUsage {
   ) {}
 
   private readFile(name: string): Buffer | undefined {
-    const file = profileEntry(this.paths, [name], 'file');
-    try {
-      return file && readFileSync(file.path);
-    } catch {
-      return undefined;
-    }
+    return readOwnFile(this.paths.profileDir, join(this.paths.appDataDir, name));
   }
 
   private signInFile(): SignInFile | undefined {
@@ -201,18 +197,17 @@ export class AntigravityUsage {
   }
 
   private async ask(signIn: SignInFile, late: AbortSignal): Promise<DriverUsageLimits> {
-    const home = mkdtempSync(join(tmpdir(), 'gv-agy-usage-'));
+    const home = realpathSync(mkdtempSync(join(tmpdir(), 'gv-agy-usage-')));
     let program: AcpSubprocessLike | undefined;
     const end = (): void => program?.kill('SIGKILL');
     late.addEventListener('abort', end, { once: true });
     try {
       late.throwIfAborted();
       const data = join(home, '.gemini', 'antigravity-cli');
-      const log = join(home, 'usage.log');
       mkdirSync(data, { recursive: true, mode: 0o700 });
       writeFileSync(join(data, signIn.name), signIn.content, { mode: 0o600 });
       if (signIn.mark) writeFileSync(join(data, UNIFIED_MARK), signIn.mark, { mode: 0o600 });
-      program = this.start(['--log-file', log, 'usage', '--json'], { cwd: home, env: environmentForLimits(this.env, home) });
+      program = this.start(['--log-file', join(home, LOG), 'usage', '--json'], { cwd: home, env: environmentForLimits(this.env, home) });
       program.stdin.end?.();
       const [exitCode, answer, errors] = await Promise.all([
         program.exited,
@@ -221,7 +216,7 @@ export class AntigravityUsage {
       ]);
       if (late.aborted) throw new Error(`it did not finish within ${LIMIT_MS / 1_000} seconds`);
       if (exitCode === 0) {
-        const email = this.emailInLog(log) ?? this.emailOf(signIn);
+        const email = this.emailInLog(home) ?? this.emailOf(signIn);
         if (email) this.known = { hash: signIn.hash, email };
         return { ...antigravityLimits(answer), ...(email ? { accountEmail: email } : {}) };
       }
@@ -234,11 +229,16 @@ export class AntigravityUsage {
     }
   }
 
-  private emailInLog(log: string): string | undefined {
+  private emailInLog(home: string): string | undefined {
+    let folder: HeldFolder | undefined;
     try {
-      return [...readFileSync(log, 'utf8').matchAll(/server_oauth\.go.*applyAuthResult: email=([^,\s]+), authMethod=/g)].at(-1)?.[1];
+      folder = openFolder(home);
+      const log = readFileIn(folder, LOG)?.toString('utf8') ?? '';
+      return [...log.matchAll(/server_oauth\.go.*applyAuthResult: email=([^,\s]+), authMethod=/g)].at(-1)?.[1];
     } catch {
       return undefined;
+    } finally {
+      folder?.close();
     }
   }
 }

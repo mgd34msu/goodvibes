@@ -1,7 +1,9 @@
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
 use std::fs;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+use std::os::fd::AsRawFd;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
@@ -69,6 +71,7 @@ pub struct SingleInstanceListener {
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
 pub struct SingleInstanceHandle {
+    listener: Arc<std::os::unix::net::UnixListener>,
     sock_path: PathBuf,
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -80,13 +83,16 @@ impl SingleInstanceHandle {
         self.stop_inner();
     }
 
+    /// Whoever starts the app from here on becomes the running one, so what is at `sock_path` later is no longer ours.
     fn stop_inner(&mut self) {
+        let Some(join) = self.join.take() else {
+            return;
+        };
         self.stop.store(true, Ordering::Release);
-        let _ = std::os::unix::net::UnixStream::connect(&self.sock_path);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
         let _ = fs::remove_file(&self.sock_path);
+        // SAFETY: the descriptor belongs to `listener`, which is still there.
+        unsafe { libc::shutdown(self.listener.as_raw_fd(), libc::SHUT_RDWR) };
+        let _ = join.join();
     }
 }
 
@@ -106,10 +112,10 @@ impl SingleInstanceListener {
         use std::io::BufRead;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
-        let listener = self.listener;
-        let sock_path = self.sock_path.clone();
+        let listener = Arc::new(self.listener);
+        let heard = Arc::clone(&listener);
         let join = std::thread::spawn(move || {
-            for incoming in listener.incoming() {
+            for incoming in heard.incoming() {
                 if stop_clone.load(Ordering::Acquire) {
                     break;
                 }
@@ -130,9 +136,9 @@ impl SingleInstanceListener {
                     let _ = stream.flush();
                 }
             }
-            let _ = fs::remove_file(&sock_path);
         });
         SingleInstanceHandle {
+            listener,
             sock_path: self.sock_path,
             stop,
             join: Some(join),
@@ -153,8 +159,12 @@ fn notify_existing_unix_instance(
     stream.flush()?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut ack = [0u8; 16];
-    let _ = stream.read(&mut ack);
-    Ok(())
+    match stream.read(&mut ack) {
+        // It has ended without looking at it
+        Ok(0) => Err(ErrorKind::ConnectionReset.into()),
+        Err(err) if !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Err(err),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
@@ -162,61 +172,34 @@ pub fn try_acquire_single_instance_in(
     data_dir: &Path,
     message: &SingleInstanceMessage,
 ) -> Result<SingleInstanceAcquire, String> {
-    ensure_safe_state_dir(data_dir, "single-instance state dir")?;
+    ensure_safe_state_dir(data_dir)?;
     let sock_path = data_dir.join("desktop-instance.sock");
 
-    if let Ok(meta) = fs::symlink_metadata(&sock_path) {
-        if meta.file_type().is_symlink() || meta.is_dir() {
-            return Err(format!(
-                "Refusing symlink or directory at single-instance socket path {}",
-                sock_path.display()
-            ));
+    let failed = |err: std::io::Error| format!("Another start of the app can't be told apart at {}: {err}", sock_path.display());
+    loop {
+        if fs::symlink_metadata(&sock_path).is_ok_and(|meta| meta.is_symlink() || meta.is_dir()) {
+            return Err(format!("{} must not be a link or a folder.", sock_path.display()));
         }
-    }
-
-    match notify_existing_unix_instance(&sock_path, message) {
-        Ok(()) => return Ok(SingleInstanceAcquire::SecondaryNotified),
-        Err(err) => match err.kind() {
-            std::io::ErrorKind::NotFound => {}
-            std::io::ErrorKind::ConnectionRefused => {
-                // Clean stale socket ONLY when connect fails with ECONNREFUSED and entry is NOT a symlink/dir.
-                if let Ok(meta) = fs::symlink_metadata(&sock_path) {
-                    if meta.file_type().is_symlink() || meta.is_dir() {
-                        return Err(format!(
-                            "Refusing to remove symlink or directory at {}",
-                            sock_path.display()
-                        ));
-                    }
-                    let _ = fs::remove_file(&sock_path);
-                }
+        match notify_existing_unix_instance(&sock_path, message) {
+            Ok(()) => return Ok(SingleInstanceAcquire::SecondaryNotified),
+            Err(err) => match err.kind() {
+                ErrorKind::NotFound => {}
+                // The one before ends just now, and is gone when it is asked again
+                ErrorKind::ConnectionReset | ErrorKind::BrokenPipe => continue,
+                // It was killed, or the computer lost its power
+                ErrorKind::ConnectionRefused => fs::remove_file(&sock_path).map_err(failed)?,
+                _ => return Err(failed(err)),
+            },
+        }
+        match std::os::unix::net::UnixListener::bind(&sock_path) {
+            Ok(listener) => {
+                let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+                return Ok(SingleInstanceAcquire::Primary(SingleInstanceListener { listener, sock_path }));
             }
-            _ => {
-                return Err(format!(
-                    "Single-instance socket check failed for {}: {err}",
-                    sock_path.display()
-                ));
-            }
-        },
-    }
-
-    match std::os::unix::net::UnixListener::bind(&sock_path) {
-        Ok(listener) => {
-            let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
-            Ok(SingleInstanceAcquire::Primary(SingleInstanceListener {
-                listener,
-                sock_path,
-            }))
+            // Another one was faster
+            Err(err) if err.kind() == ErrorKind::AddrInUse => {}
+            Err(err) => return Err(failed(err)),
         }
-        Err(bind_err) if bind_err.kind() == std::io::ErrorKind::AddrInUse => {
-            // Another instance won the bind race — hand off to it.
-            notify_existing_unix_instance(&sock_path, message)
-                .map(|()| SingleInstanceAcquire::SecondaryNotified)
-                .map_err(|e| format!("Failed notifying racing primary instance: {e}"))
-        }
-        Err(bind_err) => Err(format!(
-            "Failed binding single-instance socket {}: {bind_err}",
-            sock_path.display()
-        )),
     }
 }
 

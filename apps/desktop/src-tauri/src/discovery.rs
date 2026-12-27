@@ -52,23 +52,23 @@ pub fn is_loopback_host(host: &str) -> bool {
 /// empty hosts, malformed brackets, or port 0 / non-numeric ports.
 pub(crate) fn parse_authority(authority: &str) -> Result<(String, Option<u16>), String> {
     if authority.is_empty() || authority.contains('@') {
-        return Err("URL authority is empty or contains disallowed userinfo (@)".to_string());
+        return Err("The address must name a computer, without a user name or a password.".to_string());
     }
     let (raw_host, port_opt) = if let Some(after_bracket) = authority.strip_prefix('[') {
         let Some((h, tail)) = after_bracket.split_once(']') else {
-            return Err("Malformed IPv6 bracket in URL authority".to_string());
+            return Err("The bracket in the address isn't closed.".to_string());
         };
         if tail.is_empty() {
             (h, None)
         } else if let Some(p) = tail.strip_prefix(':') {
             (h, Some(p))
         } else {
-            return Err("Unexpected characters after IPv6 bracket in URL authority".to_string());
+            return Err("In the address only a port can follow the bracket.".to_string());
         }
     } else if let Some((h, p)) = authority.rsplit_once(':') {
         // Reject unbracketed IPv6 literals (more than one colon)
         if h.contains(':') {
-            return Err("IPv6 literals must be bracketed".to_string());
+            return Err("An IPv6 address must stand in brackets, such as [::1].".to_string());
         }
         (h, Some(p))
     } else {
@@ -80,19 +80,14 @@ pub(crate) fn parse_authority(authority: &str) -> Result<(String, Option<u16>), 
         || raw_host.ends_with('.')
         || raw_host.contains("..")
     {
-        return Err("URL must include a valid host".to_string());
+        return Err("The name of the computer in the address isn't complete.".to_string());
     }
 
     let port = match port_opt {
-        Some(p_str) => {
-            let parsed = p_str
-                .parse::<u16>()
-                .map_err(|_| "URL contains invalid port".to_string())?;
-            if parsed == 0 {
-                return Err("URL port must be non-zero".to_string());
-            }
-            Some(parsed)
-        }
+        Some(port) => match port.parse::<u16>() {
+            Ok(port) if port > 0 => Some(port),
+            _ => return Err("The port in the address must be a number from 1 to 65535.".to_string()),
+        },
         None => None,
     };
 
@@ -631,17 +626,14 @@ pub fn resolve_daemon_discovery_with_env(
         if !trimmed.is_empty() {
             let safe = validate_external_url(trimmed)?;
             if safe.contains('?') || safe.contains('#') {
-                return Err(
-                    "GOODVIBES_DAEMON_URL must be a base origin/path without query strings or fragments"
-                        .to_string(),
-                );
+                return Err("It must not contain \"?\" or \"#\".".to_string());
             }
             let (is_tls, rest) = if let Some(r) = safe.strip_prefix("https://") {
                 (true, r)
             } else if let Some(r) = safe.strip_prefix("http://") {
                 (false, r)
             } else {
-                return Err("GOODVIBES_DAEMON_URL must start with http:// or https://".to_string());
+                return Err("It must begin with http:// or https://.".to_string());
             };
             let (authority, path_tail) = match rest.split_once('/') {
                 Some((auth, path)) => (auth, format!("/{path}")),
@@ -651,7 +643,7 @@ pub fn resolve_daemon_discovery_with_env(
             let loopback = is_loopback_host(&host);
             if !is_tls && !loopback {
                 return Err(format!(
-                    "Refusing plaintext non-loopback GOODVIBES_DAEMON_URL ({host}); use https:// for remote daemons"
+                    "\"{host}\" is another computer, so its address must begin with https://."
                 ));
             }
             let base_path = path_tail.trim_end_matches('/');
@@ -695,13 +687,21 @@ pub fn resolve_daemon_discovery(data_dir: &Path) -> Result<DaemonDiscovery, Stri
     )
 }
 
+/// Why the address in `GOODVIBES_DAEMON_URL` can't be used, when there is one.
+pub(crate) fn why_given_address_fails(data_dir: &Path) -> Option<String> {
+    std::env::var("GOODVIBES_DAEMON_URL").ok().filter(|address| !address.trim().is_empty())?;
+    resolve_daemon_discovery(data_dir)
+        .err()
+        .map(|why| format!("The desktop app can't go to the address in GOODVIBES_DAEMON_URL. {why}"))
+}
+
 /// The process of the service a window was on last.
 static LAST_SERVICE: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn discover_daemon_blocking() -> Result<DaemonDiscovery, String> {
     let disc = resolve_daemon_discovery(&resolve_v4_home())?;
     if !is_daemon_reachable(&disc) {
-        return Err(format!("Local daemon on {}:{} is not reachable yet", disc.host, disc.port));
+        return Err(format!("GoodVibes can't be reached at {} yet.", disc.url));
     }
     LAST_SERVICE.store(disc.pid, Ordering::Relaxed);
     Ok(disc)

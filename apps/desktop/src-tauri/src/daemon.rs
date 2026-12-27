@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 
 use crate::discovery::{
-    home_holder, is_daemon_pid_alive, is_daemon_reachable, is_started_again, resolve_daemon_discovery,
+    home_holder, is_daemon_pid_alive, is_daemon_reachable, is_started_again, resolve_daemon_discovery, why_given_address_fails,
     why_no_room, DaemonDiscovery, HomeHolder,
 };
 use crate::emit_webview_app_event;
@@ -96,38 +96,25 @@ pub fn daemon_boot_log_path(data_dir: &Path) -> PathBuf {
 /// (`0700` dir / `0600` file on Unix), rotating to `.log.1` when the current file reaches 1 MiB.
 /// Refuses symlinks or non-regular files at `logs/`, `desktop-daemon-boot.log`, and `.log.1`.
 pub fn prepare_daemon_boot_log(data_dir: &Path) -> Result<(PathBuf, fs::File), String> {
-    ensure_safe_state_dir(data_dir, "daemon state dir")?;
+    ensure_safe_state_dir(data_dir)?;
     let logs_dir = data_dir.join("logs");
-    ensure_safe_state_dir(&logs_dir, "daemon logs dir")?;
+    ensure_safe_state_dir(&logs_dir)?;
     let log_path = daemon_boot_log_path(data_dir);
+    let no_file = |path: &Path| {
+        format!("{} must be a file and not a link, so that GoodVibes can write its log there.", path.display())
+    };
+    let failed = |e: std::io::Error| format!("The log {} could not be opened: {e}", log_path.display());
     let existing_meta = match fs::symlink_metadata(&log_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(format!(
-                    "Refusing symlink or non-regular daemon boot log: {}",
-                    log_path.display()
-                ));
-            }
-            Some(meta)
-        }
+        Ok(meta) if meta.is_file() => Some(meta),
+        Ok(_) => return Err(no_file(&log_path)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => {
-            return Err(format!(
-                "Failed inspecting daemon boot log {}: {err}",
-                log_path.display()
-            ));
-        }
+        Err(err) => return Err(failed(err)),
     };
     if let Some(meta) = existing_meta {
         if meta.len() >= DAEMON_BOOT_LOG_MAX_BYTES {
             let rotated = logs_dir.join("desktop-daemon-boot.log.1");
-            if let Ok(rot_meta) = fs::symlink_metadata(&rotated) {
-                if rot_meta.file_type().is_symlink() || rot_meta.is_dir() {
-                    return Err(format!(
-                        "Refusing symlink or directory at rotated daemon boot log: {}",
-                        rotated.display()
-                    ));
-                }
+            if fs::symlink_metadata(&rotated).is_ok_and(|meta| !meta.is_file()) {
+                return Err(no_file(&rotated));
             }
             let _ = fs::rename(&log_path, &rotated);
             #[cfg(unix)]
@@ -146,28 +133,17 @@ pub fn prepare_daemon_boot_log(data_dir: &Path) -> Result<(PathBuf, fs::File), S
     {
         opts.mode(0o600);
     }
-    let file = opts
-        .open(&log_path)
-        .map_err(|e| format!("Failed opening daemon boot log {}: {e}", log_path.display()))?;
-    let post_link_meta = fs::symlink_metadata(&log_path)
-        .map_err(|e| format!("Failed verifying daemon boot log {}: {e}", log_path.display()))?;
-    let file_meta = file
-        .metadata()
-        .map_err(|e| format!("Failed stating opened daemon boot log {}: {e}", log_path.display()))?;
-    if post_link_meta.file_type().is_symlink() || !post_link_meta.is_file() || !file_meta.is_file()
-    {
-        return Err(format!(
-            "Refusing symlink or non-regular daemon boot log: {}",
-            log_path.display()
-        ));
+    let file = opts.open(&log_path).map_err(failed)?;
+    let post_link_meta = fs::symlink_metadata(&log_path).map_err(failed)?;
+    let file_meta = file.metadata().map_err(failed)?;
+    if !post_link_meta.is_file() || !file_meta.is_file() {
+        return Err(no_file(&log_path));
     }
     #[cfg(unix)]
     {
+        // Another file took its place while it was opened
         if file_meta.dev() != post_link_meta.dev() || file_meta.ino() != post_link_meta.ino() {
-            return Err(format!(
-                "Refusing daemon boot log whose path changed during open: {}",
-                log_path.display()
-            ));
+            return Err(no_file(&log_path));
         }
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
@@ -260,10 +236,12 @@ pub fn collect_daemon_boot_diagnostics_in(
         .ok()
         .filter(is_daemon_reachable)
         .is_some();
-    let holder = if daemon_alive { None } else { home_holder(data_dir) };
+    // With an address of its own the app doesn't wait for whoever has the data folder here
+    let why_no_address = why_given_address_fails(data_dir);
+    let holder = if daemon_alive || why_no_address.is_some() { None } else { home_holder(data_dir) };
     DaemonBootDiagnostics {
         log_path: daemon_boot_log_path(data_dir).display().to_string(),
-        last_error,
+        last_error: why_no_address.or(last_error),
         tail_lines: read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES),
         daemon_alive,
         set_aside_in: holder
@@ -323,10 +301,10 @@ fn spawn_daemon_with_log(
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let _ = writeln!(log_file, "[{ts}] Launching local daemon: {label}");
+            let _ = writeln!(log_file, "[{ts}] Starting GoodVibes: {label}");
             let stderr_file = log_file
                 .try_clone()
-                .map_err(|e| format!("Failed cloning daemon boot log handle: {e}"))?;
+                .map_err(|e| format!("The log of GoodVibes could not be written to: {e}"))?;
             (Stdio::from(log_file), Stdio::from(stderr_file))
         }
         None => (Stdio::null(), Stdio::null()),
@@ -336,7 +314,7 @@ fn spawn_daemon_with_log(
         .stdout(stdout)
         .stderr(stderr)
         .spawn()
-        .map_err(|e| format!("Failed to spawn {label}: {e}"))?;
+        .map_err(|e| format!("{label} could not be started: {e}"))?;
     let pid = child.id();
     let end = Arc::new(OnceLock::new());
     let noted = Arc::clone(&end);
@@ -413,7 +391,7 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<StartedDaemon, Stri
         }
     }
 
-    let err = "Could not find `goodvibes-daemon` or `goodvibes` in sibling dir, ~/.goodvibes/bin, ~/.local/bin, or PATH".to_string();
+    let err = "GoodVibes itself isn't installed on this computer, only its desktop app: there is no goodvibes-daemon and no goodvibes beside the app, in ~/.goodvibes/bin, in ~/.local/bin or in the PATH. Install it and try again.".to_string();
     append_daemon_boot_log_line(data_dir, &format!("Boot error: {err}"));
     Err(err)
 }
@@ -527,6 +505,10 @@ pub(crate) fn ensure_local_daemon_and_notify(
     data_dir: &Path,
 ) -> DaemonRestartResult {
     let request = START_REQUESTS.fetch_add(1, Ordering::SeqCst) + 1;
+    // Nothing that is started here would ever be at such an address
+    if let Some(why) = why_given_address_fails(data_dir) {
+        return report_boot_error(app, data_dir, why);
+    }
     let mut notice = WaitingNotice::new(app);
     let mut started: Option<StartedDaemon> = None;
     loop {
@@ -534,7 +516,7 @@ pub(crate) fn ensure_local_daemon_and_notify(
             let diag = collect_daemon_boot_diagnostics_in(data_dir, None);
             return DaemonRestartResult {
                 ok: diag.daemon_alive,
-                message: "The local daemon is being started again".to_string(),
+                message: STARTING_AGAIN.to_string(),
                 url: None,
                 ws_url: None,
                 log_path: diag.log_path,
@@ -551,7 +533,7 @@ pub(crate) fn ensure_local_daemon_and_notify(
         {
             let message = match started {
                 Some(s) => s.message,
-                None => format!("Local daemon is running at {}", disc.url),
+                None => format!("GoodVibes is running at {}", disc.url),
             };
             return report_ready(app, data_dir, disc, message);
         }
@@ -582,7 +564,7 @@ pub(crate) fn ensure_local_daemon_and_notify(
                         .and_then(|line| line.strip_prefix("[goodvibes-daemon] "));
                     let err = why.map(str::to_string).unwrap_or_else(|| {
                         format!(
-                            "The local daemon ended before it could be reached ({}). Its log: {}",
+                            "GoodVibes ended before it could be reached ({}). Its log: {}",
                             s.message,
                             daemon_boot_log_path(data_dir).display()
                         )
@@ -636,11 +618,11 @@ pub fn terminate_live_local_daemon_in(
     };
     append_daemon_boot_log_line(
         data_dir,
-        &format!("Stopping existing local daemon pid {pid} before restart"),
+        &format!("Ending GoodVibes (process {pid}) to start it again"),
     );
 
     if !ask_to_end(pid) && is_daemon_pid_alive(pid) {
-        return Err(format!("The local daemon (process {pid}) could not be asked to end"));
+        return Err(format!("GoodVibes (process {pid}) could not be asked to end."));
     }
     while is_daemon_pid_alive(pid) {
         let ending = home_holder(data_dir)

@@ -55,7 +55,7 @@ fn link_to(file: &Path, state_dir: &Path) -> Option<PathBuf> {
         return Some(link);
     }
     let next = link.with_extension(std::process::id().to_string());
-    ensure_safe_state_dir(state_dir, "data folder").ok()?;
+    ensure_safe_state_dir(state_dir).ok()?;
     fs::create_dir_all(link.parent()?).ok()?;
     std::os::unix::fs::symlink(file, &next).ok()?;
     fs::rename(&next, &link).ok()?;

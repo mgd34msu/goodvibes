@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::Ordering;
 
+use crate::discovery::resolve_v4_home;
 use crate::{outside, sanitize_notification_text, NEXT_WINDOW_SEQ};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,11 +396,13 @@ where
                 });
             }
             return Err(format!(
-                "Found {w_bin} and {r_bin}, but no local GGML Whisper model was found (set GOODVIBES_WHISPER_MODEL or place ggml-base.en.bin in ~/.goodvibes/v4/models/)"
+                "{w_bin} is installed, but it has no model yet. Put one into {}: ggml-base.en.bin for English, or ggml-base.bin for every language. A model in another place can be named in GOODVIBES_WHISPER_MODEL.",
+                resolve_v4_home().join("models").display()
             ));
         }
         return Err(format!(
-            "Found {w_bin}, but no supported audio recorder (arecord, rec, or ffmpeg) is installed"
+            "{w_bin} is installed, but nothing that records from the microphone. Install one of these: {}.",
+            recorder_candidates.join(", ")
         ));
     }
 
@@ -408,7 +411,7 @@ where
     }
 
     Err(
-        "No local OS speech-to-text backend installed (install whisper-cli with a GGML model and arecord/rec/ffmpeg, or use WebUI/mod-voice dictation)"
+        "Nothing on this computer writes down what is said. Install whisper-cli with a model, or set up a speech service in the settings under Voice."
             .to_string(),
     )
 }

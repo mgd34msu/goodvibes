@@ -3,7 +3,6 @@ import {
 } from '@goodvibes/client-runtime';
 import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
-  firstChars,
   permissionModeToAutonomyLevel,
   type ApprovalScope,
   type AttachmentRecord,
@@ -13,6 +12,7 @@ import {
   type SessionRecord,
   type ShellSnapshot,
 } from '@goodvibes/contracts';
+import { withUnseenNamed } from '@goodvibes/kernel';
 import { runContained } from '@goodvibes/sandbox';
 import {
   CLI_VERSION,
@@ -470,7 +470,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           if (curMode === 'plan') {
             throw new Error(`Not run on ${sshTargetDestination}: in plan mode nothing runs there`);
           }
-          const approved = await confirmDirectSshExec(`${sshTargetDestination}: ${firstChars(rawCmd, 80)}`);
+          const approved = await confirmDirectSshExec(`${sshTargetDestination}: ${withUnseenNamed(rawCmd)}`);
           if (!approved) {
             throw new Error(`Not run on ${sshTargetDestination}, as you chose`);
           }

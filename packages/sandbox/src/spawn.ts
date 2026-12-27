@@ -367,6 +367,7 @@ export async function runContained(
       serversFolder: servers?.folder,
       noOtherPrograms: options.noOtherPrograms,
       isDetached: true,
+      isAwaited: true,
       resourceLimits: options.resourceLimits,
     });
     const { cmd, sandboxedWithBwrap, processesAbove, sandboxBackend, containmentStatus, containmentWarning } = wrapped;

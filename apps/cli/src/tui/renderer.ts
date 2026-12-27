@@ -190,7 +190,12 @@ function wrapApprovalTextLines(raw: string, maxWidth: number, maxLines: number):
 }
 
 /** Render an inline terminal approval prompt with single-key shortcuts (`y`/`a`/`w`/`n`/`d`). */
-export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePalette = resolveTuiTheme(), questionHint = QUESTION_HINT): string {
+export function renderApprovalCard(
+  approval: ApprovalRecord,
+  theme: TuiThemePalette = resolveTuiTheme(),
+  questionHint = QUESTION_HINT,
+  questionIndex = 0,
+): string {
   const width = getTerminalWidth();
   const innerW = Math.max(24, width - 4);
   const title = approval.askedBy ? `─ ${sanitizeDisplayText(approval.askedBy)} asks ` : '─ Approval Required ';
@@ -199,13 +204,13 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
   const safeToolName = sanitizeDisplayText(approval.toolName);
   const safeKind = sanitizeDisplayText(approvalKind(approval));
   const headerLine = `│ ${ansiWrap(theme.warning, `[${safeKind}]`)} ${ansiWrap(theme.warning, truncateDisplay(safeToolName, Math.max(12, innerW - safeKind.length - 4)))}`;
-  // A question card lists its first question; the next ones follow as each is answered.
-  const question = approval.questions?.[0];
-  const summaryWrapped = wrapApprovalTextLines(
-    question ? formatQuestionLines(approval, 0).join('\n') : approval.summary,
-    innerW,
-    question ? 40 : 8,
-  );
+  // A question card lists the question that is answered next; the others follow as each is answered.
+  const question = approval.questions?.[questionIndex];
+  // Whatever is typed at a question is its answer, so no key can show the rest of it: it is printed whole.
+  const atMost = (count: number): number => (question ? Infinity : count);
+  const summaryWrapped = question
+    ? { lines: formatQuestionLines(approval, questionIndex).flatMap((line) => wrapAnsiLine(line, innerW)), truncated: false }
+    : wrapApprovalTextLines(approval.summary, innerW, 8);
   const summaryLines = summaryWrapped.lines.map((line) => `│ ${line}`);
   if (summaryWrapped.truncated) {
     summaryLines.push(`│ ${ansiWrap(theme.muted, '… (summary truncated)')}`);
@@ -216,7 +221,7 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
     const labelled = approval.detailKind
       ? `${approvalDetailLabel(approval.detailKind)}: ${approval.detail}`
       : approval.detail;
-    const detailWrapped = wrapApprovalTextLines(labelled, innerW, 20);
+    const detailWrapped = wrapApprovalTextLines(labelled, innerW, atMost(20));
     const detailLines = detailWrapped.lines.map((line) => `│ ${ansiWrap(theme.muted, line)}`);
     if (detailWrapped.truncated) {
       detailLines.push(`│ ${ansiWrap(theme.muted, '… (detail truncated)')}`);
@@ -227,15 +232,15 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
     ...(approval.folder ? [`Folder: ${approval.folder}`] : []),
     ...(approval.reason ? [`Reason: ${approval.reason}`] : []),
   ]) {
-    detailBlock += `${wrapApprovalTextLines(extra, innerW, 4).lines.map((line) => `│ ${ansiWrap(theme.muted, line)}`).join('\n')}\n`;
+    detailBlock += `${wrapApprovalTextLines(extra, innerW, atMost(4)).lines.map((line) => `│ ${ansiWrap(theme.muted, line)}`).join('\n')}\n`;
   }
   const networkText = approvalNetworkText(approval);
   const networkColor = approval.networkIsolated ? theme.accent : theme.warning;
   const networkBlock = networkText
-    ? `${wrapApprovalTextLines(networkText, innerW, 4).lines.map((line) => `│ ${ansiWrap(networkColor, line)}`).join('\n')}\n`
+    ? `${wrapApprovalTextLines(networkText, innerW, atMost(4)).lines.map((line) => `│ ${ansiWrap(networkColor, line)}`).join('\n')}\n`
     : '';
   const coversBlock = approval.covers
-    ? `${wrapApprovalTextLines(`Longer answers cover: ${approval.covers}`, innerW, 4).lines.map((line) => `│ ${ansiWrap(theme.muted, line)}`).join('\n')}\n`
+    ? `${wrapApprovalTextLines(`Longer answers cover: ${approval.covers}`, innerW, atMost(4)).lines.map((line) => `│ ${ansiWrap(theme.muted, line)}`).join('\n')}\n`
     : '';
   const keys = `│ ${question ? questionHint : approvalKeys(approval, theme)}`;
   return `\n${border}\n${headerLine}\n${summaryBlock ? `${summaryBlock}\n` : ''}${detailBlock}${networkBlock}${coversBlock}${keys}\n${footer}\n`;

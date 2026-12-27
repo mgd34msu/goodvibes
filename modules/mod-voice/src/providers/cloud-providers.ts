@@ -1,4 +1,4 @@
-import { cantBeRead, refusal } from '@goodvibes/contracts';
+import { cantBeRead, joinSpoken, refusal } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   pinnedHttpRequestAnyAddress,
@@ -430,7 +430,7 @@ export async function transcribeGoogleCloud(params: {
     }),
     isListening: true,
   }, (resp) => readTranscript(GOOGLE, resp, ({ results }: GoogleAnswer) => (Array.isArray(results)
-    ? results.map((r) => r?.alternatives?.[0]?.transcript).filter((t) => typeof t === 'string' && t).join(' ').trim()
+    ? joinSpoken(results.map((r) => r?.alternatives?.[0]?.transcript).filter((t) => typeof t === 'string'))
     : null)));
   return { text };
 }

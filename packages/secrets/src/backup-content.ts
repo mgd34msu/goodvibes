@@ -8,7 +8,7 @@ import {
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setImmediate as othersFirst } from 'node:timers/promises';
 import { z } from 'zod';
-import { hasUnfinishedName, HOME_REPLACEMENT_NAMES } from '@goodvibes/sandbox';
+import { hasUnfinishedName, HOME_REPLACEMENT_NAMES, isProcessRunning } from '@goodvibes/sandbox';
 import { roomForEntry, validateAndNormalizeTarPath, type ArchiveEntry } from './backup-archive.ts';
 
 /** What GoodVibes works with all the time. A backup has a copy of each that was made in one go. */
@@ -42,18 +42,20 @@ const SEEN = 'seen';
 const MAIL = 'mail';
 /** Dictations that are in no message yet: those of the service, and those of the desktop app. */
 const DICTATIONS: readonly string[] = ['voice-recordings', 'dictation'];
+/** Files that GoodVibes was writing to when it ended, as they were and as they were to be. */
+const FILE_CHANGES = 'file-changes';
 
 export const DURABLE_HOME_DIRS: readonly string[] = [
   'compaction-snapshots', 'ecosystem', 'skills', 'saved-blocks', 'themes', 'archives', 'opened-files', 'unsent-images', 'being-written',
-  'unsent-mails', 'cli-history', 'models', ATTACHMENTS, ...DICTATIONS, ...WORKED_IN,
+  'unsent-mails', 'cli-history', 'models', FILE_CHANGES, ATTACHMENTS, ...DICTATIONS, ...WORKED_IN,
 ];
 
 /** What a version that was undone has left beside a database, with what the version now has no place for. */
 export const isKeptDatabase = (name: string): boolean => /^(?:goodvibes|decisions|usage)\.db\.from-[\w.-]+$/.test(name);
 
-/** What was put aside because it could not be read: a damaged database as it was, or a small file of the terminal app. */
+/** What was put aside because it could not be read: a damaged database as it was, or a small file of the terminal or the desktop app. */
 const isDamaged = (name: string): boolean =>
-  /^(?:(?:goodvibes|decisions|usage)\.db|(?:bookmarks|cli-history|worktree-folds|hosts)\.json)\.corrupt\.[\w.-]+$/.test(name);
+  /^(?:(?:goodvibes|decisions|usage)\.db|(?:bookmarks|cli-history|worktree-folds|hosts)\.json)\.corrupt\.[\w.-]+$|^desktop-hosts\.json\.unreadable(?:-\d+)?$/.test(name);
 
 const FORBIDDEN_TOP_LEVEL_NAMES: ReadonlySet<string> = new Set([
   'daemon.json', 'lifecycle.json', 'locks', 'cache', 'backups', ...HOME_REPLACEMENT_NAMES,
@@ -69,21 +71,34 @@ const MADE_AGAIN = 'GoodVibes makes it again';
 const FETCHED_AGAIN = 'GoodVibes fetches it again';
 const IS_CACHE = 'it is a cache';
 const HOLDS_LOGS = 'it only holds logs';
+const IS_FOR_GIT = 'it only holds what Git needs while it runs';
+const IS_ABOUT_COMMITS = 'it only says how the last commits went';
 const LEFT_OUT_AT_THE_TOP: ReadonlyMap<string, string> = new Map([
   ['cache', FETCHED_AGAIN],
   [CODE_INDEXES, MADE_AGAIN],
   // Where the browsers of this computer keep their data.
   ['browser-folders', MADE_AGAIN],
+  // The settings of Git as the sandbox shows them, and what makes the next checkpoint quick.
+  ['git-identity', MADE_AGAIN],
+  ['checkpoint-indexes', MADE_AGAIN],
   ['backups', 'a backup does not hold other ones'],
   ['plugin-logs', HOLDS_LOGS],
   ['logs', HOLDS_LOGS],
   ['temp', 'it only holds what conversations have in /tmp'],
+  ['new-files', 'it only holds what commands make while they run'],
+  ['git-work', IS_FOR_GIT],
+  ['git-filters', IS_FOR_GIT],
+  ['commit-hooks', IS_FOR_GIT],
+  ['commits', IS_ABOUT_COMMITS],
+  ['begun-commits', IS_ABOUT_COMMITS],
+  ['saved-chats', 'it only holds files that are made of chats until they are fetched, and the chats are in the backup'],
+  ['handoffs', 'it only holds what is packed of chats that move to another computer, and the chats are in the backup'],
 ]);
 
 /** Belongs to the installation that runs, not to what the user has. The keys and passwords are in the backup another way. */
 const isOfThisInstallation = (name: string): boolean =>
   /^(?:owner\.|secrets\.|daemon\.json$|lifecycle\.json$|locks$|tmp$|runtime$|desktop-instance\.sock$|\.salvage-staging-)/i.test(name)
-  || /-(?:wal|shm|journal)$/.test(name)
+  || /-(?:wal|shm|journal)$|\.lock\.sqlite$/.test(name)
   || /\.tmp(?:$|[.-])/.test(name)
   || HOME_REPLACEMENT_NAMES.includes(name)
   || isStageFolder(name);
@@ -337,6 +352,11 @@ export async function lookThroughHome(home: string, withCodeIndexes: boolean): P
     } else if (name === PLUGIN_HOMES) {
       for (const entry of readdirSync(join(home, name), { withFileTypes: true })) {
         if (entry.isDirectory()) await content.folder(`${name}/${entry.name}`, realpathSync(join(home, name, entry.name)), true);
+      }
+    } else if (name === FILE_CHANGES) {
+      // Those that go on now are whole in a moment.
+      for (const entry of readdirSync(join(home, name)).sort()) {
+        if (!isProcessRunning(entry)) await content.folder(`${name}/${entry}`, join(home, name), false);
       }
     } else {
       await content.folder(name, join(home, name), WORKED_IN.includes(name));

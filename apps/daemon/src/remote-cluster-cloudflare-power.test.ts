@@ -323,7 +323,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         expect(peerResp.status).toBe(403);
       }
 
-      // Peer links are also denied read-only power/remote RPCs outside PEER_ALLOWED_READ_METHODS
+      // Peer links are also denied the read-only power/remote RPCs that rpc-auth-policy.ts doesn't allow them
       for (const peerReadDenied of ['power.status', 'remote.vapidKey', 'pairing.posture.get'] as const) {
         const r = await callRpc(
           daemon.url,

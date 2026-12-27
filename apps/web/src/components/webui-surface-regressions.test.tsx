@@ -659,6 +659,7 @@ function makeMockClient(
     getActiveRoute: () => ({ url: routeUrl, httpBaseUrl: 'https://phone.tailnet.ts.net' }),
     onEvent: () => noop,
     subscribe: () => noop,
+    subscribeState: () => noop,
     getState: () => EMPTY_STATE,
     openDrivers: async () => {},
   } as unknown as GoodVibesClient;

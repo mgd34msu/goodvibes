@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronRight, Clock, Cpu, Pin, Search, Sparkles, X } from 'lucide-react';
 import {
-  detailsNotice, isModelMeant, listNotices,rankModels, rankProviders, whyNotDone, whyNotLoaded, type GoodVibesClient, type ModelLists,
+  detailsNotice, isModelMeant, listNotices, rankModels, rankProviders, whyNotDone, whyNotLoaded, type GoodVibesClient, type ModelLists,
 } from '@goodvibes/client-runtime';
 import { REASONING_EFFORTS, type ReasoningEffort } from '@goodvibes/contracts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { mayDoEverything, useRights } from '../lib/rights.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
+import { whenBack } from '../lib/when-back.ts';
 import { ListEnd } from './ListEnd.tsx';
 
 export const PINNED_MODELS_STORAGE_KEY = 'gv_pinned_models';
@@ -258,17 +259,12 @@ export function ModelPicker(props: {
         )
         .finally(() => { if (!isPast()) setIsReading(false); });
     };
-    let isConnected = reqClient.getState?.().connection === 'connected';
-    const unsubState = reqClient.subscribeState?.(({ connection }) => {
-      const isBack = !isConnected && connection === 'connected';
-      isConnected = connection === 'connected';
-      if (isBack && !isWhole) void load(true);
-    });
+    const stopLooking = whenBack(reqClient, () => { if (!isWhole) void load(true); });
     void load();
     return () => {
       cancelled = true;
       unsub?.();
-      unsubState?.();
+      stopLooking();
       discoverGenRef.current += 1;
       setDiscovering(false);
       setIsReading(false);
@@ -553,19 +549,13 @@ export function ModelPicker(props: {
                     if (!reqClient) return;
                     const reqGen = ++discoverGenRef.current;
                     const providerId = activeProvider.id;
-                    // Its models are put together from the lists of all the others.
-                    const isOfAll = providerId === 'multi';
                     const isPast = (): boolean => activeClientRef.current !== reqClient || discoverGenRef.current !== reqGen;
                     setDiscovering(true);
                     setProblem(undefined);
                     try {
-                      const answer = await reqClient.call<CatalogAnswer>('models.refresh', { force: true, ...(isOfAll ? {} : { providerId }) });
+                      const { models, reports, modelsDevProblem, fetchedAt } =
+                        await reqClient.call<CatalogAnswer>('models.refresh', { force: true, providerId });
                       if (isPast()) return;
-                      if (isOfAll) {
-                        applyCatalog(answer);
-                        return;
-                      }
-                      const { models, reports, modelsDevProblem, fetchedAt } = answer;
                       setLists({ reports, modelsDevProblem, fetchedAt });
                       const own = models.filter((m) => m.provider.toLowerCase() === providerId.toLowerCase()).map((m) => m.id);
                       setCatalogByProvider((prev) => ({ ...prev, [providerId.toLowerCase()]: own }));

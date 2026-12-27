@@ -347,7 +347,7 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(badJsonRes.ok).toBe(false);
       expect(badJsonRes.error).toStartWith('SearXNG answered, but not with results');
 
-      // 6. bg_exec: finished jobs do NOT consume the 8-process concurrency cap, injected env is honored, and exposed sessions stay contained
+      // 6. bg_exec: any number of jobs run at once and keep their output after their end, injected env is honored, and exposed sessions stay contained
       const bgTool = reg.get('bg_exec')!;
       const waitUntilExited = async (bgId: string): Promise<string> => {
         const deadline = Date.now() + 5_000;
@@ -358,14 +358,12 @@ for await (const chunk of Bun.stdin.stream()) {
         }
         throw new Error(`Background process ${bgId} did not exit in time`);
       };
-      // Run 9 sequential short-lived jobs (previously job #9 failed permanently because exited jobs were counted!)
-      let lastOutput = '';
-      for (let i = 0; i < 9; i += 1) {
-        const started = await bgTool.execute({ action: 'start', command: `echo job-${i}:$GV_INJECTED_TEST_VAR` }, ctx);
-        expect(started.ok).toBe(true);
-        lastOutput = await waitUntilExited(started.summary!);
+      const jobs = await Promise.all(Array.from({ length: 20 }, (_, i) =>
+        bgTool.execute({ action: 'start', command: `echo job-${i}:$GV_INJECTED_TEST_VAR` }, ctx)));
+      for (const job of jobs) await waitUntilExited(job.summary!);
+      for (const [i, job] of jobs.entries()) {
+        expect((await bgTool.execute({ action: 'output', id: job.summary! }, ctx)).output).toBe(`job-${i}:from-injected-env\n`);
       }
-      expect(lastOutput).toContain('job-8:from-injected-env');
       // web_search above recorded what the session read; bg_exec runs as before
       expect(exposure.isExposed(ctx.sessionId)).toBe(true);
       const exposedBg = await bgTool.execute({ action: 'start', command: 'echo exposed-ok' }, ctx);

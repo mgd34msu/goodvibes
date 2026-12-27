@@ -1,4 +1,4 @@
-import { closeSync, existsSync, lstatSync, readSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -22,11 +22,13 @@ import {
   markForCommand,
   openFolder,
   openGitServers,
+  openInPlace,
   openSafePublic,
   OUT_OF_MEMORY,
   readPieces,
   removeIfUnfinished,
   resolveShellCommandArgv,
+  rest,
   runContained,
   sessionFolder,
   sshAgentFor,
@@ -71,6 +73,7 @@ import { largeFile, type LargeFilePlace } from './large-files.ts';
 import { answerForModel, LongAnswer } from './long-answer.ts';
 import { paceProgress } from './mcp/progress.ts';
 import { writeNewFile } from './new-file.ts';
+import { timeLimit } from './plugins/validators.ts';
 import { createRepoMapTool } from './repo-map.ts';
 import { createGlobTool, createGrepTool } from './search-tools.ts';
 import { HEAD_BYTES, MAX_TEXT_READ_BYTES, showFile, wholeSize } from './shown-file.ts';
@@ -198,13 +201,17 @@ export {
 
 /** What a model gets to see of the output of one command, more of it from the beginning than from the end. */
 export const MAX_EXEC_OUTPUT_BYTES = 32 * 1024;
-/** What `exec` takes in a session on another machine, where a command runs until it ends. */
+const commandLimit = z.number().int().positive().optional()
+  .describe('Ends the command after this many milliseconds. Without it the command runs until it is done.');
+/** What `exec` takes in a session on another machine. */
 export const remoteExecInput = z.object({
   command: z.string().min(1).describe('Shell command to execute'),
   cwd: z.string().optional().describe('Optional working directory inside the workspace'),
-  timeoutMs: z.number().int().positive().optional().describe('Ends the command after this many milliseconds. Without it the command runs until it is done.'),
+  timeoutMs: commandLimit,
 });
 const MAX_BACKGROUND_OUTPUT_BYTES = 64 * 1024;
+/** What ended commands have put out stays in memory up to so many characters in all. That of the earlier ones goes into files. */
+const ENDED_OUTPUTS_IN_MEMORY = 4 * 1024 * 1024;
 /** The results of a search that are longer than this are asked for again. */
 const MAX_KEPT_SEARCH_CHARS = 256 * 1024;
 
@@ -418,8 +425,6 @@ const shortCommand = (command: string): string =>
   (command.length <= MAX_LABEL_COMMAND_CHARS ? command : `${firstChars(command, MAX_LABEL_COMMAND_CHARS - 1)}…`);
 
 export const MAX_CORE_TOOL_STATE_SESSIONS = 128;
-export const MAX_RETAINED_EXITED_BG_PROCESSES_PER_SESSION = 16;
-export const MAX_RETAINED_EXITED_BG_PROCESSES_GLOBAL = 64;
 
 interface TodoItem {
   readonly id: string;
@@ -436,80 +441,109 @@ interface BackgroundProcessRecord {
   readonly proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
   readonly streamAbort: AbortController;
   readonly output: JoinedOutput;
-  exitCode: number | null;
+  readonly exitCode: null;
   stopping: boolean;
   readonly sandboxedWithBwrap: boolean;
   readonly processesAbove: number;
   readonly mark: ProgramMark;
 }
 
+/** What is left of a command in the background that has ended. */
+interface EndedProcessRecord extends Pick<BackgroundProcessRecord, 'id' | 'sessionId' | 'command'> {
+  readonly exitCode: number;
+  /** What it has put out, or the file that holds it. */
+  readonly output: string | { readonly file: string };
+}
+
+function outputOfEnded({ output }: EndedProcessRecord): string {
+  if (typeof output === 'string') return output;
+  try {
+    const fd = openInPlace(output.file);
+    try {
+      return readFileSync(fd, 'utf8');
+    } finally {
+      closeSync(fd);
+    }
+  } catch (err) {
+    return `(what it has put out can't be read any more: ${err instanceof Error ? err.message : String(err)})`;
+  }
+}
+
+function discardFile(file: string): void {
+  try {
+    rmSync(file, { force: true });
+  } catch {
+    // It goes with the folder it is in.
+  }
+}
+
 /** What the built-in tools have of each session, until `clearSession`. */
 export class CoreToolSessionState {
   /** What `todo` and `undo_edit` keep. */
   readonly memory: ChatMemory;
-  readonly bgProcesses = new Map<string, BackgroundProcessRecord>();
+  readonly bgProcesses = new Map<string, BackgroundProcessRecord | EndedProcessRecord>();
   readonly replHistory: ReplHistoryStore;
   readonly maxSessions: number;
-  readonly maxExitedBgGlobal: number;
   /** The folder a session's commands have as `/tmp`. */
   readonly folderOf: (sessionId: string) => string | undefined;
 
   constructor(options?: {
     readonly maxSessions?: number | undefined;
-    readonly maxExitedBgGlobal?: number | undefined;
     readonly folderOf?: ((sessionId: string) => string | undefined) | undefined;
     readonly memory?: ChatMemory | undefined;
   }) {
     this.memory = options?.memory ?? new ChatMemoryHere();
     this.folderOf = options?.folderOf ?? ((sessionId) => sessionFolder(sessionId));
     this.maxSessions = Math.max(1, Math.floor(options?.maxSessions ?? MAX_CORE_TOOL_STATE_SESSIONS));
-    this.maxExitedBgGlobal = Math.max(1, Math.floor(options?.maxExitedBgGlobal ?? MAX_RETAINED_EXITED_BG_PROCESSES_GLOBAL));
     this.replHistory = new ReplHistoryStore(this.maxSessions);
   }
 
-  evictExitedBgProcesses(sessionId?: string): void {
-    if (sessionId !== undefined) {
-      const sessionExited = [...this.bgProcesses.values()].filter((p) => p.sessionId === sessionId && p.exitCode !== null);
-      if (sessionExited.length > MAX_RETAINED_EXITED_BG_PROCESSES_PER_SESSION) {
-        sessionExited.sort((a, b) => a.startedAt - b.startedAt);
-        for (const old of sessionExited.slice(0, sessionExited.length - MAX_RETAINED_EXITED_BG_PROCESSES_PER_SESSION)) {
-          this.bgProcesses.delete(old.id);
-        }
-      }
+  /** It stays in the list until the agent takes it out or the session is gone. */
+  keepEnded({ id, sessionId, command }: BackgroundProcessRecord, exitCode: number, output: string): void {
+    this.bgProcesses.set(id, { id, sessionId, command, exitCode, output });
+    let chars = 0;
+    for (const ended of [...this.bgProcesses.values()].reverse()) {
+      if (ended.exitCode === null || typeof ended.output !== 'string') continue;
+      chars += ended.output.length;
+      if (chars > ENDED_OUTPUTS_IN_MEMORY) this.putAway(ended, ended.output);
     }
-    const allExited = [...this.bgProcesses.values()].filter((p) => p.exitCode !== null);
-    if (allExited.length > this.maxExitedBgGlobal) {
-      allExited.sort((a, b) => a.startedAt - b.startedAt);
-      for (const old of allExited.slice(0, allExited.length - this.maxExitedBgGlobal)) {
-        this.bgProcesses.delete(old.id);
-      }
+  }
+
+  /** Beside what the commands of the session see as `/tmp`, so that it is gone when the session is. */
+  private putAway(ended: EndedProcessRecord, output: string): void {
+    const folder = this.folderOf(ended.sessionId);
+    if (folder === undefined) return;
+    const file = join(folder, `${ended.id}.txt`);
+    try {
+      writeFileSync(file, output, { mode: 0o600, flag: 'wx' });
+      this.bgProcesses.set(ended.id, { ...ended, output: { file } });
+    } catch {
+      // Without room on the disk it stays in memory.
+      discardFile(file);
     }
+  }
+
+  forgetEnded({ id, output }: EndedProcessRecord): void {
+    this.bgProcesses.delete(id);
+    if (typeof output !== 'string') discardFile(output.file);
   }
 
   clearSession(sessionId: string): void {
     this.memory.forget(sessionId);
     this.replHistory.clearSession(sessionId);
-    for (const [id, rec] of [...this.bgProcesses.entries()]) {
-      if (rec.sessionId !== sessionId) continue;
-      if (rec.exitCode === null) {
-        terminateBgProcess(rec);
-      } else {
-        this.bgProcesses.delete(id);
-        activeBgProcessesGlobal.delete(rec);
-      }
-    }
+    this.endBackground((rec) => rec.sessionId === sessionId);
   }
 
   /** When the program ends. What is kept for the chats stays. */
   clearAll(): void {
     this.replHistory.clear();
-    for (const [id, rec] of [...this.bgProcesses.entries()]) {
-      if (rec.exitCode === null) {
-        terminateBgProcess(rec);
-      } else {
-        this.bgProcesses.delete(id);
-        activeBgProcessesGlobal.delete(rec);
-      }
+    this.endBackground(() => true);
+  }
+
+  private endBackground(isMeant: (rec: BackgroundProcessRecord | EndedProcessRecord) => boolean): void {
+    for (const rec of [...this.bgProcesses.values()].filter(isMeant)) {
+      if (rec.exitCode === null) terminateBgProcess(rec);
+      else this.forgetEnded(rec);
     }
   }
 }
@@ -953,11 +987,11 @@ export function createBuiltinCoreTools(options?: {
   }> = {
     name: 'exec',
     riskClass: 'exec',
-    description: 'Execute a shell command inside the workspace through the OS sandbox (bwrap on Linux, Seatbelt on macOS), unless the user has switched the sandbox off, with 4-level stream shaping. It can write to the workspace, the rest of the user\'s folders and the temporary folder, which lasts as long as the session. Keys, sign-ins, shell start files and system folders stay closed: writing there is an error.',
+    description: 'Execute a shell command inside the workspace through the OS sandbox (bwrap on Linux, Seatbelt on macOS), unless the user has switched the sandbox off, with 4-level stream shaping. It runs until it is done, however long that takes, unless it is stopped: start what does not end by itself, such as a server or a watcher, with `bg_exec`. It can write to the workspace, the rest of the user\'s folders and the temporary folder, which lasts as long as the session. Keys, sign-ins, shell start files and system folders stay closed: writing there is an error.',
     inputSchema: z.object({
       command: z.string().min(1).describe('Shell command to execute'),
       cwd: z.string().optional().describe('Optional working directory inside workspace'),
-      timeoutMs: z.number().int().positive().max(600_000).optional().describe('Timeout in milliseconds (default 60000)'),
+      timeoutMs: commandLimit,
       requireSandbox: z.boolean().optional().describe('Fail closed if no OS sandbox backend is available'),
       isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox'),
       verbosity: z.enum(['count_only', 'minimal', 'standard', 'verbose']).optional().describe('Stream output shaping level (default standard)'),
@@ -989,7 +1023,9 @@ export function createBuiltinCoreTools(options?: {
           summary: 'containment unavailable',
         };
       }
-      const timeoutMs = input.timeoutMs ?? 60_000;
+      // Several can be started at once, and everything else has its turn between two of them.
+      await rest();
+      if (ctx.signal.aborted) return { ok: false, output: '', error: 'Command cancelled.', summary: 'cancelled' };
       const startedAt = Date.now();
       const binds = resolveContainedWorkspaceBinds(ctx, cwd, wsRoots);
       const folder = sessionState.folderOf(ctx.sessionId);
@@ -1010,7 +1046,7 @@ export function createBuiltinCoreTools(options?: {
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
           longOutput: { shown: MAX_EXEC_OUTPUT_BYTES, folder: folder ? join(folder, 'tmp') : undefined },
           gitServers: gitServersFor(input.command, cwd, wsRoots.allRoots),
-          timeoutMs,
+          ...timeLimit(input.timeoutMs),
           signal: ctx.signal,
         });
       } catch (err) {
@@ -1086,7 +1122,7 @@ export function createBuiltinCoreTools(options?: {
           ok: false,
           output: rendered,
           error: res.timedOut
-            ? `Command timed out after ${Math.round(timeoutMs / 1000)}s. Increase \`timeoutMs\` or use \`bg_exec\` for long-running processes.${netHint}`
+            ? `It was ended because it took longer than timeoutMs (${input.timeoutMs}). Without timeoutMs it runs until it is done, and with \`bg_exec\` beside your other work.${netHint}`
             : `Exited with code ${res.exitCode}${res.outOfMemory ? `. ${OUT_OF_MEMORY}` : ''}${netHint}`,
           summary: `exit ${res.exitCode}${containment.isolateNetwork ? ' (network isolated)' : ''}${containmentWarning ? ' (unconfined host)' : ''}`,
         };
@@ -1350,27 +1386,24 @@ export function createBuiltinCoreTools(options?: {
         if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
         // What the process says it has written has to be there for the next tool.
         carryOverNewFiles();
+        if (rec.exitCode !== null) return { ok: true, output: outputOfEnded(rec) || '(no output)', summary: `exit ${rec.exitCode}` };
         await rec.output.settled();
-        return { ok: true, output: rec.output.text() || '(no output yet)', summary: rec.exitCode === null ? (rec.stopping ? 'stopping' : 'running') : `exit ${rec.exitCode}` };
+        return { ok: true, output: rec.output.text() || '(no output yet)', summary: rec.stopping ? 'stopping' : 'running' };
       }
       if (input.action === 'stop') {
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
         if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
         if (rec.exitCode !== null) {
-          bgProcesses.delete(rec.id);
-          activeBgProcessesGlobal.delete(rec);
+          sessionState.forgetEnded(rec);
           return { ok: true, output: `Stopped background process ${rec.id}`, summary: rec.id };
         }
-        // Kill the entire process group with SIGKILL escalation, and hold the concurrency slot until the child actually exits
+        // Kill the entire process group with SIGKILL escalation; it stays in the list until the child actually exits
         terminateBgProcess(rec);
         return { ok: true, output: `Stopping background process ${rec.id}`, summary: rec.id };
       }
       const cmd = input.command?.trim();
       if (!cmd) return { ok: false, output: '', error: 'command is required when action="start"' };
       assertNoUnconsumedSecretRefs(input, 'bg_exec tool input');
-      const evictExitedForSession = (sessionId: string): void => {
-        sessionState.evictExitedBgProcesses(sessionId);
-      };
       const containment = resolveToolContainment(ctx, {
         requireSandbox: input.requireSandbox,
         isolateNetwork: input.isolateNetwork,
@@ -1388,12 +1421,11 @@ export function createBuiltinCoreTools(options?: {
       const safeCwd = assertWithinWorkspace(safeWorkspaceRoot, '.');
       const bgBinds = resolveContainedWorkspaceBinds(ctx, safeCwd, wsRoots);
       const servers = containment.useSandbox && !containment.isolateNetwork ? await openGitServers(gitServersFor(cmd, safeCwd, wsRoots.allRoots)) : undefined;
-      // From here on nothing else of the session starts before this one counts.
-      evictExitedForSession(ctx.sessionId);
-      const runningCount = [...bgProcesses.values()].filter((p) => p.sessionId === ctx.sessionId && p.exitCode === null).length;
-      if (runningCount >= 8) {
+      // Many can be started at once, and everything else has its turn between two of them.
+      await rest();
+      if (ctx.signal.aborted) {
         servers?.end();
-        return { ok: false, output: '', error: 'Maximum concurrent background processes (8) reached for this session; stop one first.' };
+        return { ok: false, output: '', error: 'Command cancelled.', summary: 'cancelled' };
       }
       const id = `bg_${randomUUID().slice(0, 8)}`;
       const folder = sessionState.folderOf(ctx.sessionId);
@@ -1477,13 +1509,15 @@ export function createBuiltinCoreTools(options?: {
         hasFinished(mark);
         servers?.end();
         // Bound post-exit stdio drain so detached grandchildren holding inherited stdout/stderr
-        // open cannot hang drainPromise indefinitely and permanently leak the process slot.
+        // open cannot hang drainPromise indefinitely, so that the command would be listed as running for ever.
         // Of a command that was told to end, what it has started may still finish something, and ends at once when nobody reads
         // what it says: `endCommand` says when that is over.
         const drainGraceTimer = rec.stopping ? undefined : setTimeout(() => {
           streamAbort.abort();
         }, 250);
         if (drainGraceTimer) unrefTimer(drainGraceTimer);
+        // Many can end at the same moment.
+        if (!rec.stopping) await rest();
         const notes = [...(code !== 0 && hasRunOut() ? [OUT_OF_MEMORY] : []), ...(release?.() ?? [])];
         if (tell) {
           const { sessionId, command: text, cwd: started, startedAt } = rec;
@@ -1501,13 +1535,9 @@ export function createBuiltinCoreTools(options?: {
           void output.add(Buffer.from(`${said === '' || said.endsWith('\n') ? '' : '\n'}${notes.join('\n')}\n`));
         }
         await output.finish();
-        rec.exitCode = code;
         activeBgProcessesGlobal.delete(rec);
-        if (rec.stopping) {
-          bgProcesses.delete(rec.id);
-        } else {
-          evictExitedForSession(ctx.sessionId);
-        }
+        if (rec.stopping) bgProcesses.delete(rec.id);
+        else sessionState.keepEnded(rec, code, output.text());
       });
       const bgWarning =
         wrapped.containmentWarning?.trim()

@@ -5,6 +5,7 @@ import { z } from 'zod';
 import {
   cantBeRead, defineModule, firstChars, hasLineBreak, isAtServerOf, KEEPS_NO_KEYS, type GoodVibesModule, type KeyPlaces,
 } from '@goodvibes/contracts';
+import { DECISIONS_KEPT_DAYS } from '@goodvibes/contracts/decision-model';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { DecisionLog } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
@@ -124,6 +125,8 @@ function safeParseAttributes(raw: string | null | undefined): Record<string, str
 
 const MAX_OBSERVE_EPOCH_MS = 8_640_000_000_000_000;
 const MAX_DRIFT_WINDOW_MS = 365 * 86_400_000;
+/** Of what is older, only the decisions the user answered are there, and they would say nothing about the others. */
+const DECISIONS_KEPT_HOURS = DECISIONS_KEPT_DAYS * 24;
 
 function normalizeFiniteTimestampMs(value: number, fallbackMs: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallbackMs;
@@ -622,7 +625,7 @@ export class ObserveService {
   // ---- Judgment Accuracy, Drift & Volume Monitors ----
 
   private readDecisions(windowHours: number): Promise<LoggedDecisions> {
-    const hours = clampObserveInt(windowHours, 168, 1, 8760);
+    const hours = clampObserveInt(windowHours, 168, 1, DECISIONS_KEPT_HOURS);
     let reading = this.decisionsBeingRead.get(hours);
     if (!reading) {
       reading = this.readDecisionsOf(hours).finally(() => this.decisionsBeingRead.delete(hours));
@@ -882,7 +885,7 @@ export function createObserveModule(
         method: 'observe.judgment.accuracy',
         riskClass: 'read',
         description: 'Work out how often the decision model was right, and how sure it was',
-        inputSchema: z.object({ windowHours: z.number().int().min(1).max(8760).optional() }).optional(),
+        inputSchema: z.object({ windowHours: z.number().int().min(1).max(DECISIONS_KEPT_HOURS).optional() }).optional(),
         handler: async (p) => requireActiveSvc().judgmentAccuracy(p?.windowHours ?? 168),
       });
       ctx.registerRpc({
@@ -890,8 +893,8 @@ export function createObserveModule(
         riskClass: 'read',
         description: 'Tell whether the decision model answers differently than it used to',
         inputSchema: z.object({
-          windowHours: z.number().int().min(1).max(8760).optional(),
-          windowMs: z.number().int().min(1_000).max(MAX_DRIFT_WINDOW_MS).optional(),
+          windowHours: z.number().int().min(1).max(DECISIONS_KEPT_HOURS).optional(),
+          windowMs:z.number().int().min(1_000).max(MAX_DRIFT_WINDOW_MS).optional(),
           windows: z.number().int().min(1).max(365).optional(),
           minReadings: z.number().int().min(1).max(1_000).optional(),
           accuracyFloors: z.record(z.string(), z.number().finite().min(0).max(1)).optional(),

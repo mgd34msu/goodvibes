@@ -1,6 +1,7 @@
 /** How well the decision model decides: how it was measured, what came of the last decisions, and how many there are. */
 import { useEffect, useState } from 'react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
+import { DECISIONS_ARE_KEPT } from '@goodvibes/contracts/decision-model';
 import { useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -153,7 +154,7 @@ export function DecisionChecks({ client, call, isConnected, onNotify }: {
         <div style={SMALL}>
           {last.total === 0
             ? 'It was not asked for a decision yet.'
-            : `Of the last decisions, ${last.answered} were answered and ${last.failed} failed. You allowed ${last.ownerApproved} yourself, refused ${last.ownerDenied}, and decided ${last.ownerOverrides} differently than it did.`}
+            : `Of the last decisions, ${last.answered} were answered and ${last.failed} failed. You allowed ${last.ownerApproved} yourself, refused ${last.ownerDenied}, and decided ${last.ownerOverrides} differently than it did. ${DECISIONS_ARE_KEPT}`}
         </div>
       )}
       {!isMeasuringOff && (

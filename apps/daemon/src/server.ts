@@ -21,7 +21,7 @@ import { ProgramSetups, stopLeftoverPrograms } from '@goodvibes/driver-core';
 import { parseLocalEnvEndpoints, type DecisionRouterTier } from '@goodvibes/driver-native';
 import { PausedSessions, type FleetCoordinator } from '@goodvibes/fleet';
 import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
-import { SqliteDecisionLog } from '@goodvibes/judgment';
+import { OWNER_ANSWERS, SqliteDecisionLog } from '@goodvibes/judgment';
 import {
   acquireHomeSingleWriterLock,
   clearWaiting,
@@ -184,6 +184,7 @@ import { ModuleStartError } from './module-start.ts';
 import { NewerDataError, newerVersionIn } from './newer-data.ts';
 import { NextMessages } from './next-message.ts';
 import { oidcSecretPlace } from './oidc-routes.ts';
+import { forgetOldDecisions } from './old-decisions.ts';
 import { OwnTurns } from './own-turns.ts';
 import { ProgramActivities } from './program-activity.ts';
 import { ProgramAccounts } from './program-accounts.ts';
@@ -701,7 +702,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       if (!decisionId) return;
       decisionLog.attach(decisionId, {
         kind: 'action',
-        action: approved ? 'owner:approved' : 'owner:denied',
+        action: approved ? OWNER_ANSWERS.approved : OWNER_ANSWERS.denied,
       });
     });
 
@@ -1956,6 +1957,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     unrefTimer(browserSessionSweepTimer);
     cleanupRefs.browserSessionSweepTimer = browserSessionSweepTimer;
     cleanupRefs.idleMaintenanceTimer = startDaemonIdleMaintenanceTimer({ sink, isDaemonIdle, intervalMs: options.idleMaintenanceIntervalMs });
+    forgetOldDecisions({ log: decisionLog, path: decisionsDbPath, dataDir, stop: daemonShutdownAbort.signal });
 
     const httpRouter = createDaemonHttpRouter(daemonCtx);
     cleanupRefs.universalHttpMcp = httpRouter.universalHttpMcp;

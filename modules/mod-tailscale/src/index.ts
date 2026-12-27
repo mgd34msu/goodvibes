@@ -28,6 +28,13 @@ export interface TailscaleOpening {
   readonly isPublic: boolean;
 }
 
+export interface TailscaleOpenings {
+  readonly open: readonly TailscaleOpening[];
+  readonly backendState: string;
+  /** The name this computer has in the network; empty without one. */
+  readonly dnsName: string;
+}
+
 export type TailscaleRunner = (args: readonly string[], input?: string) => Promise<{
   readonly exitCode: number;
   readonly stdout: string;
@@ -441,10 +448,14 @@ export class TailscaleService {
     });
   }
 
+  private async ownStatus(): Promise<{ readonly backendState: string; readonly dnsName: string }> {
+    const { BackendState: state, Self: self } = fieldsOf(JSON.parse(await this.answerTo(OWN_STATUS)));
+    return { backendState: typeof state === 'string' ? state : 'Unknown', dnsName: parsePeer('self', fieldsOf(self)).dnsName };
+  }
+
   /** The name this computer has in the network now. */
   private async ownName(): Promise<string> {
-    const { Self: self } = fieldsOf(JSON.parse(await this.answerTo(OWN_STATUS)));
-    return parsePeer('self', fieldsOf(self)).dnsName;
+    return (await this.ownStatus()).dnsName;
   }
 
   private async configuration(): Promise<Record<string, unknown>> {
@@ -460,8 +471,11 @@ export class TailscaleService {
     return servedIn(await this.configuration(), host);
   }
 
-  async listServed(): Promise<TailscaleOpening[]> {
-    return answering(await this.served(() => this.ownName())).map(({ opening }) => opening);
+  /** With how Tailscale stands now, as `status` says it: a page that asks for this again and again sees by it when to read that too. */
+  async listServed(): Promise<TailscaleOpenings> {
+    const status = this.ownStatus();
+    const [all, own] = await Promise.all([this.served(async () => (await status).dnsName), status]);
+    return { open: answering(all).map(({ opening }) => opening), ...own };
   }
 
   /**
@@ -630,7 +644,7 @@ export function createTailscaleModule(service = new TailscaleService()): GoodVib
         riskClass: 'read',
         description: 'See what on this computer is open to the devices of the Tailscale network, and at which address',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ open: await service.listServed() }),
+        handler: async () => service.listServed(),
       });
       ctx.registerRpc({
         method: 'tailscale.serveDisable',

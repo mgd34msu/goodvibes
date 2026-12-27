@@ -52,7 +52,7 @@ describe('mod-tailscale', () => {
     expect(calls[2]).toEqual(['serve', 'status', '--json']);
     expect(calls[3]).toEqual(['serve', '--bg', '--https=443', '--set-path=/app', 'http://127.0.0.1:4410']);
 
-    expect(await svc.listServed()).toEqual([
+    expect((await svc.listServed()).open).toEqual([
       { address: 'https://workstation.tail.ts.net/', leadsTo: 'http://127.0.0.1:3000', isPublic: false },
       { address: 'https://workstation.tail.ts.net/app/', leadsTo: 'http://127.0.0.1:4410', isPublic: false },
       { address: 'https://workstation.tail.ts.net:8443/notes.txt', leadsTo: '/srv/notes.txt', isPublic: true },
@@ -92,7 +92,7 @@ describe('mod-tailscale', () => {
     });
     const expected = structuredClone(config);
 
-    expect(await svc.listServed()).toHaveLength(6);
+    expect((await svc.listServed()).open).toHaveLength(6);
     await svc.serveDisable('https://old.tail.ts.net/');
     delete expected.Web['old.tail.ts.net:443']!.Handlers['/'];
     expect(config).toEqual(expected);

@@ -401,6 +401,7 @@ function stripLineContinuationsOutsideSingleQuotes(
   if (!input.includes('\\\n') && !input.includes('\\\r\n')) return input;
   const memo = pinParenMemo(input);
   try {
+  let linesBefore = '';
   let out = '';
   let i = 0;
   let unpairedDollar = false;
@@ -879,13 +880,18 @@ function stripLineContinuationsOutsideSingleQuotes(
     if (trackCommands && !/[ \t\n;&|()<>]/.test(ch)) {
       currentWord += ch;
     }
+    if (ch === '\n') {
+      // The end of `out` is looked at for each `#`, which puts all of its parts together.
+      linesBefore += out;
+      out = '';
+    }
     unpairedDollar = ch === '$' ? !unpairedDollar : false;
     i += 1;
   }
   if (overflow && memoHasBudgetExceeded(memo)) {
     overflow.truncated = true;
   }
-  return out;
+  return linesBefore + out;
   } finally {
     unpinParenMemo(memo);
   }

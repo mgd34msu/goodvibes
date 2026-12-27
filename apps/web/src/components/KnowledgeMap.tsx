@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Code2, Network } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { KnowledgeEntry } from './KnowledgeEntry.tsx';
@@ -210,11 +211,11 @@ export function KnowledgeMap(props: {
   const foundRef = useRef(found);
   foundRef.current = found;
   const frameRef = useRef<HTMLDivElement | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = usePlaceState<string | null>('knowledge.selected', null);
   const [searchText, setSearchText] = useState('');
   /** `searchText` after a pause in typing. */
   const [searched, setSearched] = useState('');
-  const [showRawJson, setShowRawJson] = useState(false);
+  const [showRawJson, setShowRawJson] = usePlaceState('knowledge.asText', false);
   const { readings, load } = useReadings(client);
   const [loading, setLoading] = useState(false);
   const [palette, setPalette] = useState<KnowledgeSvgPalette>(readThemePalette);
@@ -223,8 +224,10 @@ export function KnowledgeMap(props: {
 
   useEffect(() => {
     if (prevClientRef.current !== client) {
+      const isFirst = !prevClientRef.current;
       prevClientRef.current = client;
       genRef.current += 1;
+      if (isFirst) return;
       setFound(EMPTY_MAP);
       setSearchText('');
       setSearched('');

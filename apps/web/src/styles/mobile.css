@@ -294,3 +294,8 @@
   .gv-composer-wrap { padding: 8px 12px calc(12px + env(safe-area-inset-bottom, 0px)); }
   .gv-dest-root { padding: 16px 14px calc(20px + env(safe-area-inset-bottom, 0px)); }
 }
+
+/* A finger finds no corner to pull a field larger with, so the field grows with its text */
+@media (pointer: coarse) {
+  .gv-grows { field-sizing: content; min-height: 48px; max-height: 40dvh; }
+}

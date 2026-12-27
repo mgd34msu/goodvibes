@@ -36,6 +36,8 @@ interface RoomsProps {
 
 const MESSAGES_AT_ONCE = 50;
 const SHOWN_CHARS = 1_200;
+/** Of the field for a message, before it scrolls. */
+const MOST_ROWS = 8;
 
 const SMALL = { fontSize: 12 } as const;
 
@@ -226,8 +228,8 @@ function Room({ client, call, isConnected, changes, onSelectSession, onNotify, r
           )}
           <Field label="Message">
             <textarea
-              className="gv-input"
-              rows={2}
+              className="gv-input gv-grows"
+              rows={Math.max(2, text.split('\n', MOST_ROWS).length)}
               placeholder={agents[0] ? `@${agents[0].displayName} …` : ''}
               value={text}
               onChange={(event) => setText(event.target.value)}

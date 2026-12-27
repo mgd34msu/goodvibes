@@ -16,6 +16,8 @@ export interface BuiltinProviderSpec {
   readonly protocol: ProviderProtocol;
   readonly defaultBaseUrl: string;
   readonly baseUrlEnv?: string | undefined;
+  /** Another name for the same address, which counts when the first has none. */
+  readonly altBaseUrlEnv?: string | undefined;
   readonly apiKeyEnv?: string | undefined;
   readonly altApiKeyEnv?: string | undefined;
   /** The names typed in for a connection. What the built-in providers offer comes from their own lists and from models.dev. */
@@ -108,8 +110,8 @@ const PROVIDERS: readonly Omit<BuiltinProviderSpec, 'defaultModels'>[] = [
   { id: 'llama-cpp', displayName: 'llama.cpp Server (Local)', protocol: 'openai', defaultBaseUrl: 'http://127.0.0.1:8080/v1', baseUrlEnv: 'LLAMA_CPP_BASE_URL', apiKeyEnv: 'LLAMA_CPP_API_KEY', localOnly: true },
   { id: 'vllm', displayName: 'vLLM (Local)', protocol: 'openai', defaultBaseUrl: 'http://127.0.0.1:8000/v1', baseUrlEnv: 'VLLM_BASE_URL', apiKeyEnv: 'VLLM_API_KEY', localOnly: true },
   { id: 'github-copilot', displayName: 'GitHub Copilot', protocol: 'openai', defaultBaseUrl: 'https://api.githubcopilot.com', baseUrlEnv: 'GITHUB_COPILOT_BASE_URL', apiKeyEnv: 'GITHUB_COPILOT_TOKEN', altApiKeyEnv: 'COPILOT_GITHUB_TOKEN' },
-  { id: 'amazon-bedrock', displayName: 'Amazon Bedrock (Anthropic Messages)', protocol: 'anthropic', defaultBaseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com', baseUrlEnv: 'BEDROCK_BASE_URL', apiKeyEnv: 'AWS_BEARER_TOKEN_BEDROCK', needsToo: AT_BEDROCK },
-  { id: 'amazon-bedrock-mantle', displayName: 'Amazon Bedrock Mantle', protocol: 'openai', defaultBaseUrl: 'https://bedrock-mantle.us-east-1.api.aws/v1', baseUrlEnv: 'BEDROCK_MANTLE_BASE_URL', apiKeyEnv: 'BEDROCK_MANTLE_API_KEY', altApiKeyEnv: 'AWS_BEARER_TOKEN_BEDROCK', needsToo: AT_BEDROCK },
+  { id: 'amazon-bedrock', displayName: 'Amazon Bedrock (Anthropic Messages)', protocol: 'anthropic', defaultBaseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com', baseUrlEnv: 'BEDROCK_BASE_URL', altBaseUrlEnv: 'AWS_BEDROCK_BASE_URL', apiKeyEnv: 'AWS_BEARER_TOKEN_BEDROCK', needsToo: AT_BEDROCK },
+  { id: 'amazon-bedrock-mantle', displayName: 'Amazon Bedrock Mantle', protocol: 'openai', defaultBaseUrl: 'https://bedrock-mantle.us-east-1.api.aws/v1', baseUrlEnv: 'BEDROCK_MANTLE_BASE_URL', altBaseUrlEnv: 'AWS_BEDROCK_MANTLE_BASE_URL', apiKeyEnv: 'BEDROCK_MANTLE_API_KEY', altApiKeyEnv: 'AWS_BEARER_TOKEN_BEDROCK', needsToo: AT_BEDROCK },
   { id: 'anthropic-vertex', displayName: 'Anthropic on Google Vertex', protocol: 'anthropic', defaultBaseUrl: 'https://aiplatform.googleapis.com/v1', baseUrlEnv: 'ANTHROPIC_VERTEX_BASE_URL', apiKeyEnv: 'GOOGLE_VERTEX_ACCESS_TOKEN', needsToo: AT_VERTEX },
   { id: 'deepseek', displayName: 'DeepSeek', protocol: 'openai', defaultBaseUrl: 'https://api.deepseek.com/v1', baseUrlEnv: 'DEEPSEEK_BASE_URL', apiKeyEnv: 'DEEPSEEK_API_KEY' },
   { id: 'groq', displayName: 'Groq', protocol: 'openai', defaultBaseUrl: 'https://api.groq.com/openai/v1', baseUrlEnv: 'GROQ_BASE_URL', apiKeyEnv: 'GROQ_API_KEY' },

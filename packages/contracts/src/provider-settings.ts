@@ -31,7 +31,7 @@ export interface ProviderStanding {
 }
 
 export const providerStandingLine = ({ keyPlace, hold }: ProviderStanding): string => {
-  const held = hold && (hold.why === 'not-given' ? `${keyHoldLine(hold)}: ${hold.problem}` : keyHoldLine(hold));
+  const held = hold && ('problem' in hold ? `${keyHoldLine(hold)}: ${hold.problem}` : keyHoldLine(hold));
   return [keyPlace && keyPlaceLine(keyPlace), held].filter(Boolean).join(', ');
 };
 

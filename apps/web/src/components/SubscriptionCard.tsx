@@ -28,7 +28,7 @@ export function SubscriptionCard(props: {
           {account?.hold && keyHoldReason(account.hold) && <div style={{ fontSize: 11, overflowWrap: 'anywhere' }}>{keyHoldReason(account.hold)}</div>}
         </div>
         <div className="gv-row-wrap">
-          {account?.configured &&<button type="button" className="gv-btn" onClick={onSignOut}>Sign Out</button>}
+          {(account?.configured || account?.keyPlace) && <button type="button" className="gv-btn" onClick={onSignOut}>Sign Out</button>}
           <button type="button" className="gv-btn gv-btn-accent" onClick={() => void signIn.start()}>
             Sign In with {provider}
           </button>

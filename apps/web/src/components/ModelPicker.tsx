@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronRight, Clock, Cpu, Pin, Search, Sparkles, X } from 'lucide-react';
-import { detailsNotice, isModelMeant, listNotices, rankModels, rankProviders, whyNotLoaded, type GoodVibesClient, type ModelLists } from '@goodvibes/client-runtime';
+import {
+  detailsNotice, isModelMeant, listNotices,rankModels, rankProviders, whyNotDone, whyNotLoaded, type GoodVibesClient, type ModelLists,
+} from '@goodvibes/client-runtime';
 import { REASONING_EFFORTS, type ReasoningEffort } from '@goodvibes/contracts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { mayDoEverything, useRights } from '../lib/rights.ts';
@@ -156,6 +158,21 @@ export function ModelPicker(props: {
     onClose();
   }, [onSelectModel, onClose]);
 
+  /** Takes over the models of all providers. */
+  const applyCatalog = useCallback(({ models, reports, modelsDevProblem, fetchedAt }: CatalogAnswer): void => {
+    setLists({ reports, modelsDevProblem, fetchedAt });
+    if (!Array.isArray(models) || models.length === 0) return;
+    const grouped: Record<string, string[]> = {};
+    for (const m of models) {
+      const pid = m.provider.toLowerCase();
+      const arr = grouped[pid] ?? [];
+      arr.push(m.id);
+      grouped[pid] = arr;
+    }
+    setCatalogByProvider(grouped);
+    setReleaseDates(new Map(models.map(({ id, releaseDate }) => [id, releaseDate])));
+  }, []);
+
   useEffect(() => {
     if (prevClientRef.current !== client) {
       prevClientRef.current = client;
@@ -184,19 +201,6 @@ export function ModelPicker(props: {
     setCustomModel(currentModel);
     setDiscovering(false);
     setProblem(undefined);
-    const applyCatalog = ({ models, reports, modelsDevProblem, fetchedAt }: CatalogAnswer): void => {
-      setLists({ reports, modelsDevProblem, fetchedAt });
-      if (!Array.isArray(models) || models.length === 0) return;
-      const grouped: Record<string, string[]> = {};
-      for (const m of models) {
-        const pid = m.provider.toLowerCase();
-        const arr = grouped[pid] ?? [];
-        arr.push(m.id);
-        grouped[pid] = arr;
-      }
-      setCatalogByProvider(grouped);
-      setReleaseDates(new Map(models.map(({ id, releaseDate }) => [id, releaseDate])));
-    };
     /** Why one of the two could not be read the last time. */
     let refused: unknown;
     const notRead = (err: unknown): null => {
@@ -216,40 +220,55 @@ export function ModelPicker(props: {
         if (provRes && catRes) setProblem(undefined);
       });
     });
-    void read().then(([provRes, catRes]) => {
-      if (cancelled || activeClientRef.current !== reqClient) return;
+    let turn = 0;
+    /** Whether the providers and the models could both be read. */
+    let isWhole = false;
+    const load = async (isAgain = false): Promise<void> => {
+      const own = ++turn;
+      const isPast = (): boolean => cancelled || activeClientRef.current !== reqClient || turn !== own;
+      const [provRes, catRes] = await read();
+      if (isPast()) return;
       const list = provRes?.providers ?? [];
-      setProviders(list);
+      if (provRes) setProviders(list);
       if (catRes) applyCatalog(catRes);
+      isWhole = provRes !== null && catRes !== null;
       setIsLoaded(true);
-      if (!provRes) setProblem(`The providers could not be loaded: ${whyNotLoaded(refused)}`);
-      else if (!catRes && !canRefresh) setProblem(`The models could not be loaded: ${whyNotLoaded(refused)}`);
+      setProblem(!provRes ? `The providers could not be loaded: ${whyNotLoaded(refused)}`
+        : !catRes && !canRefresh ? `The models could not be loaded: ${whyNotLoaded(refused)}` : undefined);
       const currentProv = currentModel.includes('/') ? currentModel.split('/')[0] : undefined;
-      if (currentProv && list.some((p) => p.id === currentProv)) {
-        setSelectedProviderId(currentProv);
-      } else {
-        const ranked = rankProviders(
-          list.map((p) => ({
-            ...p,
-            displayName: resolveProviderDisplayName(p),
-            subscriptionProvider: p.subscriptionProvider ?? SUBSCRIPTION_PROVIDER_IDS.has(p.id.toLowerCase()),
-          })),
-        );
-        setSelectedProviderId(ranked[0]?.id ?? null);
-      }
-      if (canRefresh && (!catRes || catRes.stale)) {
-        setIsReading(true);
-        void reqClient.call<CatalogAnswer>('models.refresh', { force: false }, { isShown: true })
-          .then(
-            (refreshed) => { if (!cancelled) applyCatalog(refreshed); },
-            (err: unknown) => { if (!cancelled && !catRes) setProblem(`The models could not be loaded: ${whyNotLoaded(err)}`); },
-          )
-          .finally(() => { if (!cancelled) setIsReading(false); });
-      }
+      const first = currentProv && list.some((p) => p.id === currentProv) ? currentProv : rankProviders(
+        list.map((p) => ({
+          ...p,
+          displayName: resolveProviderDisplayName(p),
+          subscriptionProvider: p.subscriptionProvider ?? SUBSCRIPTION_PROVIDER_IDS.has(p.id.toLowerCase()),
+        })),
+      )[0]?.id ?? null;
+      setSelectedProviderId((chosen) => (isAgain && chosen ? chosen : first));
+      const isOld = canRefresh && (!catRes || catRes.stale === true);
+      setIsReading(isOld);
+      if (!isOld) return;
+      void reqClient.call<CatalogAnswer>('models.refresh', { force: false }, { isShown: true })
+        .then(
+          (refreshed) => {
+            if (isPast()) return;
+            applyCatalog(refreshed);
+            isWhole = provRes !== null;
+          },
+          (err: unknown) => { if (!isPast() && !catRes) setProblem(`The models could not be loaded: ${whyNotLoaded(err)}`); },
+        )
+        .finally(() => { if (!isPast()) setIsReading(false); });
+    };
+    let isConnected = reqClient.getState?.().connection === 'connected';
+    const unsubState = reqClient.subscribeState?.(({ connection }) => {
+      const isBack = !isConnected && connection === 'connected';
+      isConnected = connection === 'connected';
+      if (isBack && !isWhole) void load(true);
     });
+    void load();
     return () => {
       cancelled = true;
       unsub?.();
+      unsubState?.();
       discoverGenRef.current += 1;
       setDiscovering(false);
       setIsReading(false);
@@ -410,7 +429,7 @@ export function ModelPicker(props: {
 
   /** Which lists are not the ones there are now, and why. */
   const listNotice = activeProvider && listNotices(lists)[activeProvider.id.toLowerCase()];
-  const missing = q && visibleModels.length > 0 ? [] : [problem, listNotice, !q && detailsNotice(lists)].filter(Boolean);
+  const missing = [problem, !(q && visibleModels.length > 0) && listNotice, !q && detailsNotice(lists)].filter(Boolean);
 
   const isAsking = discovering || isReading || !isLoaded;
 
@@ -534,18 +553,24 @@ export function ModelPicker(props: {
                     if (!reqClient) return;
                     const reqGen = ++discoverGenRef.current;
                     const providerId = activeProvider.id;
+                    // Its models are put together from the lists of all the others.
+                    const isOfAll = providerId === 'multi';
                     const isPast = (): boolean => activeClientRef.current !== reqClient || discoverGenRef.current !== reqGen;
                     setDiscovering(true);
                     setProblem(undefined);
                     try {
-                      const { models, reports, modelsDevProblem, fetchedAt } =
-                        await reqClient.call<CatalogAnswer>('models.refresh', { force: true, providerId });
+                      const answer = await reqClient.call<CatalogAnswer>('models.refresh', { force: true, ...(isOfAll ? {} : { providerId }) });
                       if (isPast()) return;
+                      if (isOfAll) {
+                        applyCatalog(answer);
+                        return;
+                      }
+                      const { models, reports, modelsDevProblem, fetchedAt } = answer;
                       setLists({ reports, modelsDevProblem, fetchedAt });
                       const own = models.filter((m) => m.provider.toLowerCase() === providerId.toLowerCase()).map((m) => m.id);
                       setCatalogByProvider((prev) => ({ ...prev, [providerId.toLowerCase()]: own }));
                     } catch (err) {
-                      if (!isPast()) setProblem(`The models could not be refreshed: ${whyNotLoaded(err)}`);
+                      if (!isPast()) setProblem(whyNotDone('The models could not be refreshed', err));
                     } finally {
                       if (activeClientRef.current === reqClient && discoverGenRef.current === reqGen) {
                         setDiscovering(false);

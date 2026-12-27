@@ -520,13 +520,9 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
             <div className="gv-msg-body">
               {bodyNodes}
               {!isGoingOn && <div className="gv-message-meta">
-                <span>
+                <span className="gv-row-wrap">
                   {program}
-                  {m.deliveryState !== 'sent' && (
-                    <span className="gv-pill" style={{ marginLeft: program ? 6 : 0 }}>
-                      {isStreaming ? 'running' : m.deliveryState}
-                    </span>
-                  )}
+                  {m.deliveryState !== 'sent' && <span className="gv-pill">{isStreaming ? 'running' : m.deliveryState}</span>}
                 </span>
                 {actionButtons}
               </div>}

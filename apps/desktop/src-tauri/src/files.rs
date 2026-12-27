@@ -1,7 +1,11 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use crate::{outside, spawn_and_reap};
+use crate::outside;
 
 const FORBIDDEN_SYSTEM_ROOTS: &[&str] = &[
     "/",
@@ -150,42 +154,47 @@ pub fn resolve_open_file_target(path: &str, workspace_root: &str) -> Result<Path
     Ok(canon_target)
 }
 
+/// Whoever opens nothing says so sooner.
+const OPENS_WITHIN: Duration = Duration::from_secs(5);
+
+/// Opens an address, a file or a folder in the program that the user has for it.
+pub(crate) fn open_with_system(what: impl AsRef<OsStr>, option: Option<&str>) -> Result<(), String> {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let failed = |why: String| format!("This computer did not open it: {opener} {why}");
+    let mut child = outside::command(opener)
+        .args(option)
+        .arg(what)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| failed(format!("could not be started ({e})")))?;
+    let begun = Instant::now();
+    // It can stay for as long as the browser that it has started
+    while begun.elapsed() < OPENS_WITHIN {
+        match child.try_wait() {
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(failed(format!("ended with {status}"))),
+            Err(e) => return Err(failed(e.to_string())),
+        }
+    }
+    thread::spawn(move || child.wait());
+    Ok(())
+}
+
 pub(crate) fn reveal_in_file_manager_blocking(
     path: &str,
     workspace_root: &str,
 ) -> Result<(), String> {
     let target = resolve_reveal_target(path, workspace_root)?;
-    #[cfg(target_os = "linux")]
-    let cmd = {
-        let mut c = outside::command("xdg-open");
-        c.arg(&target);
-        c
-    };
-    #[cfg(target_os = "macos")]
-    let cmd = {
-        let mut c = outside::command("open");
-        c.arg("-R").arg(&target);
-        c
-    };
-    spawn_and_reap(cmd).map_err(|e| format!("Failed revealing file in file manager: {e}"))
+    // On a Mac it is the file itself, which is chosen in the window of its folder
+    open_with_system(target, cfg!(target_os = "macos").then_some("-R"))
 }
 
 pub(crate) fn open_workspace_file_blocking(
     path: &str,
     workspace_root: &str,
 ) -> Result<(), String> {
-    let target = resolve_open_file_target(path, workspace_root)?;
-    #[cfg(target_os = "linux")]
-    let cmd = {
-        let mut c = outside::command("xdg-open");
-        c.arg(&target);
-        c
-    };
-    #[cfg(target_os = "macos")]
-    let cmd = {
-        let mut c = outside::command("open");
-        c.arg(&target);
-        c
-    };
-    spawn_and_reap(cmd).map_err(|e| format!("Failed opening workspace file: {e}"))
+    open_with_system(resolve_open_file_target(path, workspace_root)?, None)
 }

@@ -68,6 +68,7 @@ export interface DesktopMenuEventHandlers {
   readonly onOpenSettings?: (() => void) | undefined;
   readonly onToggleInspector?: (() => void) | undefined;
   readonly onSwitchHost?: ((hostId: string) => void) | undefined;
+  readonly onProblem?: ((why: string) => void) | undefined;
 }
 
 export interface ResolvedDaemonConnection {
@@ -86,14 +87,6 @@ declare global {
   interface Window {
     __TAURI_INTERNALS__?: {
       invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
-    };
-    __TAURI__?: {
-      event?: {
-        listen?: (
-          event: string,
-          handler: (ev: { readonly payload?: unknown }) => void,
-        ) => Promise<() => void> | (() => void);
-      };
     };
   }
 }
@@ -116,6 +109,9 @@ export function isLoopbackHostName(host: string): boolean {
   const h = host.toLowerCase().replace(/^\[|\]$/g, '');
   return h === '127.0.0.1' || h === 'localhost' || h === '::1';
 }
+
+/** A page's rules for what it may load can't name `[::1]`, so what listens there is reached as `localhost`. */
+export const reachableHost = (host: string): string => host.replace('[::1]', 'localhost');
 
 /** Validate a daemon HTTP(S) or WS(S) origin strictly (no embedded credentials, no non-HTTP(S)/WS(S) schemes). */
 export function parseSafeDaemonUrl(raw: string): URL | null {
@@ -147,7 +143,6 @@ export function validateDaemonWsUrl(raw: string): DaemonWsUrlValidation {
   }
   const isTls = parsed.protocol === 'https:' || parsed.protocol === 'wss:';
   const isLoopback = isLoopbackHostName(parsed.hostname);
-  const httpOrigin = `${isTls ? 'https:' : 'http:'}//${parsed.host}`;
   const currentOrigin =
     typeof window !== 'undefined' &&
     window.location?.protocol?.startsWith('http') &&
@@ -155,7 +150,9 @@ export function validateDaemonWsUrl(raw: string): DaemonWsUrlValidation {
     window.location.origin !== 'null'
       ? window.location.origin
       : undefined;
-  const isSameOrigin = currentOrigin !== undefined && httpOrigin === currentOrigin;
+  const isSameOrigin = currentOrigin === `${isTls ? 'https:' : 'http:'}//${parsed.host}`;
+  const host = isSameOrigin ? parsed.host : reachableHost(parsed.host);
+  const httpOrigin = `${isTls ? 'https:' : 'http:'}//${host}`;
 
   if (!isTls && !isLoopback && !isSameOrigin) {
     return {
@@ -166,7 +163,7 @@ export function validateDaemonWsUrl(raw: string): DaemonWsUrlValidation {
 
   const cleanPath = parsed.pathname.replace(/\/index\.html?$/i, '').replace(/\/+$/, '');
   const wsPath = cleanPath.endsWith('/ws') ? cleanPath : `${cleanPath}/ws`;
-  const wsUrl = `${isTls ? 'wss:' : 'ws:'}//${parsed.host}${wsPath}`;
+  const wsUrl = `${isTls ? 'wss:' : 'ws:'}//${host}${wsPath}`;
   const basePath = cleanPath.replace(/\/ws$/, '');
   const httpBaseUrl = `${httpOrigin}${basePath}`;
 
@@ -533,99 +530,23 @@ export async function openNewDesktopWindow(route?: string): Promise<boolean> {
   }
 }
 
-function subscribeDesktopEvent(
-  eventName: string,
-  deliver: (raw: unknown) => void,
-  dedupeKey?: (raw: unknown) => string,
-): () => void {
+/** The desktop app tells its pages of something with an event of the window. */
+function followDesktop(heard: Readonly<Record<string, ((detail: never) => void) | undefined>>): () => void {
   if (typeof window === 'undefined') return () => {};
-  let disposed = false;
-  const unsubs: Array<() => void> = [];
-  let hasDual = false;
-  let lastKey = '';
-  let lastAt = 0;
-
-  const fire = (raw: unknown): void => {
-    if (disposed) return;
-    if (hasDual) {
-      const key = dedupeKey ? dedupeKey(raw) : '';
-      const now = Date.now();
-      if (key === lastKey && now - lastAt < 50) return;
-      lastKey = key;
-      lastAt = now;
-    }
-    deliver(raw);
-  };
-
-  if (typeof window.addEventListener === 'function' && typeof window.removeEventListener === 'function') {
-    const onDom = (ev: Event): void => fire((ev as CustomEvent<unknown>).detail);
-    window.addEventListener(eventName, onDom);
-    unsubs.push(() => window.removeEventListener(eventName, onDom));
-  }
-
-  const tauriListen = window.__TAURI__?.event?.listen;
-  if (typeof tauriListen === 'function') {
-    try {
-      const res = tauriListen(eventName, (ev) => fire(ev?.payload));
-      hasDual = true;
-      if (typeof res === 'function') unsubs.push(res);
-      else if (res && typeof res.then === 'function') {
-        void res.then((u) => { if (disposed) u(); else unsubs.push(u); }).catch(() => {});
-      }
-    } catch { /* ignore */ }
-  }
-
-  return () => {
-    disposed = true;
-    for (const u of unsubs) {
-      try { u(); } catch { /* ignore */ }
-    }
-    unsubs.length = 0;
-  };
+  const stops = Object.entries(heard).map(([name, hear]) => {
+    const take = (event: Event): void => hear?.((event as CustomEvent<never>).detail);
+    window.addEventListener(`goodvibes:${name}`, take);
+    return () => window.removeEventListener(`goodvibes:${name}`, take);
+  });
+  return () => { for (const stop of stops) stop(); };
 }
 
-function parseDaemonReadyPayload(raw: unknown): DaemonReadyEvent | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Record<string, unknown>;
-  const wsUrl = typeof obj['wsUrl'] === 'string' ? obj['wsUrl'].trim() : '';
-  const url = typeof obj['url'] === 'string' ? obj['url'].trim() : '';
-  return wsUrl || url ? { url, wsUrl } : null;
-}
-
-function parseDaemonBootErrorPayload(raw: unknown): DaemonBootErrorEvent | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Record<string, unknown>;
-  const message = typeof obj['message'] === 'string' ? obj['message'].trim() : '';
-  const logTail = typeof obj['logTail'] === 'string' ? obj['logTail'] : '';
-  return message || logTail ? { message: message || 'Local daemon failed to start.', logTail } : null;
-}
-
-/** Subscribe to `goodvibes:daemon-ready` and `goodvibes:daemon-boot-error` desktop push events. */
-export function subscribeDesktopDaemonEvents(handlers: DesktopDaemonEventHandlers): () => void {
-  const unsubs: Array<() => void> = [];
-  if (handlers.onReady) {
-    const fn = handlers.onReady;
-    unsubs.push(subscribeDesktopEvent(
-      'goodvibes:daemon-ready',
-      (raw) => { const p = parseDaemonReadyPayload(raw); if (p) fn(p); },
-      (raw) => { const p = parseDaemonReadyPayload(raw); return p ? `${p.wsUrl}|${p.url}` : ''; },
-    ));
-  }
-  if (handlers.onBootError) {
-    const fn = handlers.onBootError;
-    unsubs.push(subscribeDesktopEvent(
-      'goodvibes:daemon-boot-error',
-      (raw) => { const p = parseDaemonBootErrorPayload(raw); if (p) fn(p); },
-      (raw) => { const p = parseDaemonBootErrorPayload(raw); return p ? `${p.message}|${p.logTail}` : ''; },
-    ));
-  }
-  if (handlers.onWaiting) {
-    const fn = handlers.onWaiting;
-    const why = (raw: unknown): string => String((Object(raw) as { readonly message?: unknown }).message ?? '');
-    unsubs.push(subscribeDesktopEvent('goodvibes:daemon-waiting', (raw) => fn(why(raw)), why));
-  }
-  return () => { for (const u of unsubs) u(); };
-}
+/** Hears how the start of this computer's own service goes. */
+export const subscribeDesktopDaemonEvents = (handlers: DesktopDaemonEventHandlers): (() => void) => followDesktop({
+  'daemon-ready': handlers.onReady,
+  'daemon-boot-error': handlers.onBootError,
+  'daemon-waiting': ({ message }: { readonly message: string }) => handlers.onWaiting?.(message),
+});
 
 /**
  * Wait for the local Tauri desktop daemon to become discoverable.
@@ -700,39 +621,18 @@ export async function waitForDesktopDaemon(
   });
 }
 
-function parseSwitchHostPayload(raw: unknown): string | null {
-  if (typeof raw === 'string' && raw.trim()) return raw.trim();
-  if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Record<string, unknown>;
-  const id = typeof obj['hostId'] === 'string'
-    ? obj['hostId'].trim()
-    : typeof obj['host_id'] === 'string'
-      ? obj['host_id'].trim()
-      : '';
-  return id || null;
-}
+/** Hears what is chosen in the menus of the desktop app, and what goes wrong in it that nobody has asked about. */
+export const subscribeDesktopMenuEvents = (handlers: DesktopMenuEventHandlers): (() => void) => followDesktop({
+  'open-settings': () => handlers.onOpenSettings?.(),
+  'toggle-inspector': () => handlers.onToggleInspector?.(),
+  'switch-host': ({ hostId }: { readonly hostId: string }) => handlers.onSwitchHost?.(hostId),
+  problem: handlers.onProblem,
+});
 
-/** Subscribe to `goodvibes:open-settings`, `goodvibes:toggle-inspector`, and `goodvibes:switch-host` native desktop events. */
-export function subscribeDesktopMenuEvents(handlers: DesktopMenuEventHandlers): () => void {
-  const unsubs: Array<() => void> = [];
-  if (handlers.onOpenSettings) {
-    const fn = handlers.onOpenSettings;
-    unsubs.push(subscribeDesktopEvent('goodvibes:open-settings', () => fn()));
-  }
-  if (handlers.onToggleInspector) {
-    const fn = handlers.onToggleInspector;
-    unsubs.push(subscribeDesktopEvent('goodvibes:toggle-inspector', () => fn()));
-  }
-  if (handlers.onSwitchHost) {
-    const fn = handlers.onSwitchHost;
-    unsubs.push(subscribeDesktopEvent(
-      'goodvibes:switch-host',
-      (raw) => { const id = parseSwitchHostPayload(raw); if (id) fn(id); },
-      (raw) => parseSwitchHostPayload(raw) ?? '',
-    ));
-  }
-  return () => { for (const u of unsubs) u(); };
-}
+/** For whatever is wrong with the desktop app where no screen shows it. */
+export const tellDesktopProblem = (why: string): void => {
+  window.dispatchEvent(new CustomEvent('goodvibes:problem', { detail: why }));
+};
 
 /** The page changes its address as soon as it shows something. */
 let isOpenedToShow = typeof window !== 'undefined' && !/^(?:#\/?(?:chat)?)?$/.test(window.location.hash);

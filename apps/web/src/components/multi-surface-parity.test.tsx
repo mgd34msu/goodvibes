@@ -201,10 +201,9 @@ describe('Sign-in link & desktop menu', () => {
       const handlers = listeners.get('goodvibes:switch-host') ?? new Set();
       for (const fn of handlers) {
         fn(new CustomEvent('goodvibes:switch-host', { detail: { hostId: 'gpu-box' } }));
-        fn(new CustomEvent('goodvibes:switch-host', { detail: { host_id: 'mac-studio' } }));
       }
       unsub();
-      expect(switched).toEqual(['gpu-box', 'mac-studio']);
+      expect(switched).toEqual(['gpu-box']);
     } finally {
       Object.defineProperty(globalThis, 'window', { value: prevWin, configurable: true, writable: true });
     }

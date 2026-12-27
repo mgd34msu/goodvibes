@@ -1,15 +1,12 @@
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::fs::{self, OpenOptions};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::Ordering;
 
 use crate::{outside, sanitize_notification_text, NEXT_WINDOW_SEQ};
-
-pub const MAX_SCREENSHOT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenshotMode {
@@ -26,17 +23,6 @@ pub enum ScreenshotBackend {
     ImageMagickImport,
     Scrot,
     MacOsScreencapture,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ScreenshotCaptureResult {
-    pub data_url: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub width: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub height: Option<u32>,
-    pub bytes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -81,22 +67,15 @@ impl PrivateTempDir {
         {
             let mut builder = fs::DirBuilder::new();
             builder.mode(0o700);
-            builder.create(&dir).map_err(|e| {
-                format!(
-                    "Failed creating private temp directory {}: {e}",
-                    dir.display()
-                )
-            })?;
+            builder
+                .create(&dir)
+                .map_err(|e| format!("The folder {} could not be made: {e}", dir.display()))?;
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         }
         #[cfg(not(unix))]
         {
-            fs::create_dir(&dir).map_err(|e| {
-                format!(
-                    "Failed creating private temp directory {}: {e}",
-                    dir.display()
-                )
-            })?;
+            fs::create_dir(&dir)
+                .map_err(|e| format!("The folder {} could not be made: {e}", dir.display()))?;
         }
         Ok(Self { dir })
     }
@@ -111,7 +90,7 @@ impl PrivateTempDir {
         }
         let file = opts
             .open(&path)
-            .map_err(|e| format!("Failed creating private temp file {}: {e}", path.display()))?;
+            .map_err(|e| format!("The file {} could not be made: {e}", path.display()))?;
         #[cfg(unix)]
         {
             let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
@@ -137,101 +116,29 @@ pub fn parse_screenshot_mode(mode: Option<&str>) -> Result<ScreenshotMode, Strin
     }
 }
 
-/// Parse PNG dimensions from an 8-byte PNG signature + 25-byte IHDR header.
-pub fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
-    if bytes.len() < 24 || bytes[0..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
-        return None;
-    }
-    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-    if width == 0 || height == 0 {
-        return None;
-    }
-    Some((width, height))
-}
+const NOT_TAKEN: &str = "The picture of the screen could not be taken";
 
-/// Standard RFC 4648 base64 encoder with zero external crate dependencies.
-pub fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    if input.is_empty() {
-        return String::new();
+/// What a program for pictures of the screen has done: a PNG, or nothing when the person gave it up.
+pub(crate) fn picture_of(
+    mode: ScreenshotMode,
+    is_done: bool,
+    complaint: &str,
+    picture: Vec<u8>,
+) -> Result<Option<Vec<u8>>, String> {
+    if is_done && picture.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok(Some(picture));
     }
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
+    let complaint = sanitize_notification_text(complaint, 200);
+    let words = complaint.to_lowercase();
+    // Most of them say nothing about it, slurp "selection cancelled", and scrot "aborting shot"
+    let is_given_up = is_done || words.is_empty() || words.contains("cancel") || words.contains("abort");
+    if mode == ScreenshotMode::Region && picture.is_empty() && is_given_up {
+        return Ok(None);
     }
-    out
-}
-
-/// Read a screenshot PNG file strictly bounded to `max_bytes`, rejecting symlinks, empty files, or oversized files.
-pub fn read_bounded_png_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("Captured screenshot file missing ({}): {e}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err("Refusing symlink or non-regular screenshot output file".to_string());
-    }
-    if meta.len() == 0 {
-        return Err("Screenshot capture produced an empty file (selection cancelled)".to_string());
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err(format!(
-            "Screenshot exceeds maximum allowed size of {} bytes (got {} bytes)",
-            max_bytes,
-            meta.len()
-        ));
-    }
-    let file = File::open(path)
-        .map_err(|e| format!("Failed opening captured screenshot: {e}"))?;
-    let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("Failed reading captured screenshot: {e}"))?;
-    if buf.is_empty() {
-        return Err("Screenshot capture produced an empty file".to_string());
-    }
-    if buf.len() > max_bytes {
-        return Err(format!(
-            "Screenshot exceeds maximum allowed size of {max_bytes} bytes"
-        ));
-    }
-    Ok(buf)
-}
-
-pub fn build_screenshot_result_from_bytes(bytes: &[u8]) -> Result<ScreenshotCaptureResult, String> {
-    if bytes.is_empty() {
-        return Err("Screenshot capture is empty".to_string());
-    }
-    if bytes.len() > MAX_SCREENSHOT_BYTES {
-        return Err(format!(
-            "Screenshot exceeds maximum allowed size of {MAX_SCREENSHOT_BYTES} bytes (got {} bytes)",
-            bytes.len()
-        ));
-    }
-    let Some((width, height)) = parse_png_dimensions(bytes) else {
-        return Err("Screenshot capture did not produce a valid PNG image".to_string());
-    };
-    let encoded = encode_base64(bytes);
-    Ok(ScreenshotCaptureResult {
-        data_url: format!("data:image/png;base64,{encoded}"),
-        width: Some(width),
-        height: Some(height),
-        bytes: bytes.len(),
+    Err(if complaint.is_empty() {
+        NOT_TAKEN.to_string()
+    } else {
+        format!("{NOT_TAKEN}: {complaint}")
     })
 }
 
@@ -249,7 +156,7 @@ where
             if has_tool("screencapture") {
                 Ok(ScreenshotBackend::MacOsScreencapture)
             } else {
-                Err("macOS 'screencapture' utility was not found in PATH".to_string())
+                Err("The program of macOS for pictures of the screen (screencapture) was not found.".to_string())
             }
         }
         "linux" => {
@@ -285,13 +192,14 @@ where
             if has_tool("gnome-screenshot") {
                 return Ok(ScreenshotBackend::GnomeScreenshot);
             }
-            if has_tool("import") {
-                return Ok(ScreenshotBackend::ImageMagickImport);
-            }
-            if has_tool("scrot") {
-                return Ok(ScreenshotBackend::Scrot);
-            }
+            // These see only black where Wayland draws the screen
             if !is_wayland {
+                if has_tool("import") {
+                    return Ok(ScreenshotBackend::ImageMagickImport);
+                }
+                if has_tool("scrot") {
+                    return Ok(ScreenshotBackend::Scrot);
+                }
                 match mode {
                     ScreenshotMode::Region if has_tool("slurp") && has_tool("grim") => {
                         return Ok(ScreenshotBackend::GrimSlurp);
@@ -302,60 +210,36 @@ where
                     _ => {}
                 }
             }
-            Err(
-                "No supported screenshot capture tool found. Install grim + slurp (Wayland/Hyprland), spectacle (KDE), gnome-screenshot (GNOME), or scrot / imagemagick (X11)."
-                    .to_string(),
-            )
-        }
-        other => Err(format!(
-            "Native screenshot capture is not supported on platform '{other}'"
-        )),
-    }
-}
-
-pub(crate) fn command_exists_in_path(tool: &str) -> bool {
-    if tool.is_empty()
-        || tool.contains('/')
-        || tool.contains('\\')
-        || tool.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return false;
-    }
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(tool);
-        if let Ok(meta) = fs::metadata(&candidate) {
-            if meta.is_file() {
-                #[cfg(unix)]
-                {
-                    if meta.permissions().mode() & 0o111 != 0 {
-                        return true;
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    return true;
-                }
+            Err(if is_wayland {
+                "Install a program for pictures of the screen first: grim and slurp (Hyprland, Sway), Spectacle (KDE) or gnome-screenshot (GNOME)."
+            } else {
+                "Install a program for pictures of the screen first: Spectacle (KDE), gnome-screenshot (GNOME), scrot or ImageMagick."
             }
+            .to_string())
         }
+        _ => Err("Pictures of the screen can't be taken on this system.".to_string()),
     }
-    false
 }
 
-fn is_valid_slurp_geometry(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    !trimmed.is_empty()
-        && trimmed.len() <= 64
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b',' | b' ' | b'x'))
+/// Such as "-1920,0 800x600", because a monitor can stand left of the first one, or above it.
+pub(crate) fn is_part_of_screen(place: &str) -> bool {
+    let is_size = |text: &str| !text.is_empty() && text.bytes().all(|sign| sign.is_ascii_digit());
+    let is_place = |text: &str| is_size(text.strip_prefix('-').unwrap_or(text));
+    place.split_once(' ').is_some_and(|(start, size)| {
+        start.split_once(',').is_some_and(|(x, y)| is_place(x) && is_place(y))
+            && size.split_once('x').is_some_and(|(width, height)| is_size(width) && is_size(height))
+    })
+}
+
+fn output_of(command: &mut Command) -> Result<Output, String> {
+    command.stdin(Stdio::null()).output().map_err(|e| {
+        format!("{} could not be started: {e}", Path::new(command.get_program()).display())
+    })
 }
 
 pub(crate) fn capture_desktop_screenshot_blocking(
     mode_raw: Option<&str>,
-) -> Result<ScreenshotCaptureResult, String> {
+) -> Result<Option<Vec<u8>>, String> {
     let mode = parse_screenshot_mode(mode_raw)?;
     let is_wayland = std::env::var_os("WAYLAND_DISPLAY")
         .map(|v| !v.is_empty())
@@ -367,112 +251,56 @@ pub(crate) fn capture_desktop_screenshot_blocking(
         std::env::consts::OS,
         mode,
         is_wayland,
-        command_exists_in_path,
+        |tool| outside::find(tool).is_some(),
     )?;
 
     let temp_dir = PrivateTempDir::create("shot")?;
     let out_path = temp_dir.create_private_file("capture.png")?;
 
-    let status_res = match backend {
+    let is_region = mode == ScreenshotMode::Region;
+    let mut command = match backend {
         ScreenshotBackend::GrimSlurp => {
-            let slurp_out = outside::command("slurp")
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| format!("Failed launching slurp: {e}"))?;
-            if !slurp_out.status.success() {
-                return Err("Screenshot selection cancelled".to_string());
+            let chosen = output_of(&mut outside::command("slurp"))?;
+            let place = String::from_utf8_lossy(&chosen.stdout).trim().to_string();
+            if !chosen.status.success() || !is_part_of_screen(&place) {
+                let complaint = String::from_utf8_lossy(&chosen.stderr);
+                return picture_of(mode, false, &format!("{complaint} {place}"), Vec::new());
             }
-            let geom = String::from_utf8_lossy(&slurp_out.stdout)
-                .trim()
-                .to_string();
-            if !is_valid_slurp_geometry(&geom) {
-                return Err("Screenshot selection returned invalid geometry".to_string());
-            }
-            outside::command("grim")
-                .args(["-g", &geom])
-                .arg(&out_path)
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| format!("Failed launching grim: {e}"))?
+            let mut grim = outside::command("grim");
+            grim.args(["-g", &place]);
+            grim
         }
-        ScreenshotBackend::GrimFull => outside::command("grim")
-            .arg(&out_path)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("Failed launching grim: {e}"))?,
+        ScreenshotBackend::GrimFull => outside::command("grim"),
         ScreenshotBackend::Spectacle => {
-            let mut cmd = outside::command("spectacle");
-            cmd.args(["-b", "-n"]);
-            match mode {
-                ScreenshotMode::Region => cmd.arg("-r"),
-                ScreenshotMode::Screen => cmd.arg("-f"),
-            };
-            cmd.arg("-o")
-                .arg(&out_path)
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| format!("Failed launching spectacle: {e}"))?
+            let mut spectacle = outside::command("spectacle");
+            spectacle.args(["-b", "-n", if is_region { "-r" } else { "-f" }, "-o"]);
+            spectacle
         }
         ScreenshotBackend::GnomeScreenshot => {
-            let mut cmd = outside::command("gnome-screenshot");
-            if matches!(mode, ScreenshotMode::Region) {
-                cmd.arg("-a");
-            }
-            cmd.arg("-f")
-                .arg(&out_path)
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| format!("Failed launching gnome-screenshot: {e}"))?
+            let mut gnome = outside::command("gnome-screenshot");
+            gnome.args(is_region.then_some("-a")).arg("-f");
+            gnome
         }
         ScreenshotBackend::ImageMagickImport => {
-            let mut cmd = outside::command("import");
-            if matches!(mode, ScreenshotMode::Screen) {
-                cmd.args(["-window", "root"]);
-            }
-            cmd.arg(&out_path)
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| format!("Failed launching import: {e}"))?
+            let mut import = outside::command("import");
+            import.args(if is_region { &[][..] } else { &["-window", "root"] });
+            import
         }
         ScreenshotBackend::Scrot => {
-            let mut cmd = outside::command("scrot");
-            cmd.arg("--overwrite");
-            if matches!(mode, ScreenshotMode::Region) {
-                cmd.arg("-s");
-            }
-            cmd.arg(&out_path)
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| format!("Failed launching scrot: {e}"))?
+            let mut scrot = outside::command("scrot");
+            scrot.arg("--overwrite").args(is_region.then_some("-s"));
+            scrot
         }
         ScreenshotBackend::MacOsScreencapture => {
-            let mut cmd = outside::command("screencapture");
-            match mode {
-                ScreenshotMode::Region => cmd.args(["-i", "-x"]),
-                ScreenshotMode::Screen => cmd.arg("-x"),
-            };
-            cmd.arg(&out_path)
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| format!("Failed launching screencapture: {e}"))?
+            let mut screencapture = outside::command("screencapture");
+            screencapture.args(is_region.then_some("-i")).arg("-x");
+            screencapture
         }
     };
-
-    if !status_res.status.success() {
-        let stderr = sanitize_notification_text(&String::from_utf8_lossy(&status_res.stderr), 200);
-        if stderr.is_empty() {
-            return Err("Screenshot capture cancelled or failed".to_string());
-        }
-        return Err(format!("Screenshot capture failed: {stderr}"));
-    }
-
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(0o600));
-    }
-
-    let bytes = read_bounded_png_file(&out_path, MAX_SCREENSHOT_BYTES)?;
-    build_screenshot_result_from_bytes(&bytes)
+    let done = output_of(command.arg(&out_path))?;
+    // Some programs take the file away before they write it anew
+    let picture = fs::read(&out_path).unwrap_or_default();
+    picture_of(mode, done.status.success(), &String::from_utf8_lossy(&done.stderr), picture)
 }
 
 /// The language somebody speaks, such as "de-DE", or English for anything that is not one.

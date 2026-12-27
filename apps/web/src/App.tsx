@@ -735,7 +735,8 @@ export function App() {
   useEffect(() => subscribeDesktopMenuEvents({
     ...(signedOut ? {} : { onOpenSettings: () => openSettingsTab(), onToggleInspector: toggleInspector }),
     onSwitchHost: (hostId) => void handleSwitchHost(hostId),
-  }), [handleSwitchHost, openSettingsTab, signedOut, toggleInspector]);
+    onProblem: (why) => notify(why, 'error'),
+  }), [handleSwitchHost, notify, openSettingsTab, signedOut, toggleInspector]);
 
   const openPhoneNode = useCallback(() => {
     const seq = ++deepLinkSeqRef.current;

@@ -28,6 +28,7 @@ import {
   KEYS_FOR_SERVERS,
   type ListedKeys,
   noteAfter,
+  type OutsideKey,
   savedServerAddress,
   type SecretChanges,
   type StoredKeys,
@@ -274,7 +275,26 @@ const FINGERPRINT_HEX_16_RE = /^[0-9a-f]{16}$/i;
 const URI_SCHEME_PREFIX_RE = /^([a-zA-Z][a-zA-Z0-9+.-]{0,31}):\/\//;
 const VALID_SCHEME_RE = /^[a-z][a-z0-9+.-]{0,31}$/;
 const RESERVED_INTERNAL_SCHEMES: ReadonlySet<string> = new Set(['secret', 'goodvibes']);
-const KNOWN_FAIL_CLOSED_EXTERNAL_SCHEMES: ReadonlySet<string> = new Set(['op']);
+/** The password managers that references lead to, by the scheme of these. */
+const PASSWORD_MANAGERS: ReadonlyMap<string, string> = new Map([['op', '1Password']]);
+const KNOWN_FAIL_CLOSED_EXTERNAL_SCHEMES: ReadonlySet<string> = new Set(PASSWORD_MANAGERS.keys());
+
+const managerOf = (scheme: string): string => PASSWORD_MANAGERS.get(scheme) ?? `${scheme}://`;
+
+interface OutsideAnswer {
+  readonly value?: string | undefined;
+  readonly problem?: string | undefined;
+  readonly at: number;
+  readonly isShown?: boolean | undefined;
+}
+
+interface OutsideRef {
+  readonly scheme: string;
+  readonly ref: string;
+  /** What stands before it, such as `Bearer `. */
+  readonly prefix: string;
+}
+
 const AUTH_PREFIXED_SECRET_REF_RE = /^((?:Bearer|Basic|Token)\s+)([a-zA-Z][a-zA-Z0-9+.-]{0,31}:\/\/.*)$/i;
 const AUTH_PREFIX_STRIP_RE = /^(?:Bearer|Basic|Token)\s+/i;
 const UNRESOLVED_SECRET_REF_BODY_RE = /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -1108,6 +1128,12 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   /** Which of these are the address of a server, as they were read and as the address alone. */
   private readonly externalAddresses = new Map<string, string>();
   private readonly inFlightExternalRefs = new Map<string, Promise<string | undefined>>();
+  /** What the password managers said last, by reference. `isShown`: `outsideKey` has told of it. */
+  private readonly outsideAnswers = new Map<string, OutsideAnswer>();
+  /** The references `outsideKey` has asked for, until they are answered. */
+  private readonly askedOutside = new Set<string>();
+  /** Hears when `outsideKey` would say something else of a key than it did, and whether that is because the key was given. */
+  onOutsideKey: ((isGiven: boolean) => void) | undefined;
   private cacheGeneration = 0;
   private readonly externalRefCacheTtlMs: number;
   private readonly externalRefCacheMaxEntries: number;
@@ -1639,6 +1665,8 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     this.externalRedactionValues.clear();
     this.externalAddresses.clear();
     this.inFlightExternalRefs.clear();
+    this.outsideAnswers.clear();
+    this.onOutsideKey = undefined;
   }
 
   private isKeychainUsable(): boolean {
@@ -2216,9 +2244,11 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     if (scheme === undefined) {
       this.externalRefCache.clear();
       this.inFlightExternalRefs.clear();
+      this.forgetOutsideAnswers(() => true);
       return;
     }
     const normalized = normalizeExternalScheme(scheme);
+    this.forgetOutsideAnswers((ref) => extractUriScheme(ref) === normalized);
     for (const [key, entry] of this.externalRefCache.entries()) {
       if (entry.scheme === normalized) {
         this.externalRefCache.delete(key);
@@ -2566,6 +2596,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     if (typeof value !== 'string' || value.length === 0) return;
     const refs = new Set<string>();
     this.collectExternalRefsFromValue(value, refs);
+    this.forgetOutsideAnswers((ref) => refs.has(ref));
     for (const ref of refs) {
       this.externalRefCache.delete(ref);
       const scheme = extractUriScheme(ref);
@@ -2857,12 +2888,20 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     const effectiveTtlMs = Math.max(0, Number.isFinite(rawTtl) ? rawTtl : 0);
     const inFlightKey = `${scheme}\0${ref}`;
     const callResolver = async (): Promise<string | undefined> => {
-      const raw = resolver(ref);
-      if (isPromiseLike(raw)) {
-        this.asyncExternalRefResolvers.add(resolver);
-        return await raw;
+      const generation = this.cacheGeneration;
+      const note = (said: Pick<OutsideAnswer, 'value' | 'problem'>): void => {
+        if (generation === this.cacheGeneration && this.externalRefResolvers.get(scheme) === resolver) this.noteOutsideAnswer(ref, said);
+      };
+      try {
+        const raw = resolver(ref);
+        if (isPromiseLike(raw)) this.asyncExternalRefResolvers.add(resolver);
+        const value = await raw;
+        note(value ? { value } : { problem: `${managerOf(scheme)} has nothing there.` });
+        return value;
+      } catch (error) {
+        note({ problem: error instanceof Error ? error.message : String(error) });
+        throw error;
       }
-      return raw;
     };
 
     if (options?.bypassCache) {
@@ -2922,6 +2961,73 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       this.recordExternalRedactionValue(resolved, ref);
     }
     return resolved;
+  }
+
+  private noteOutsideAnswer(ref: string, said: Pick<OutsideAnswer, 'value' | 'problem'>): void {
+    const before = this.outsideAnswers.get(ref);
+    this.outsideAnswers.set(ref, { ...said, at: this.nowFn(), isShown: before?.isShown });
+    if (before?.isShown && (before.value !== said.value || before.problem !== said.problem)) this.onOutsideKey?.(said.value !== undefined);
+  }
+
+  private forgetOutsideAnswers(isMeant: (ref: string) => boolean): void {
+    let wasShown = false;
+    for (const [ref, { isShown }] of this.outsideAnswers) {
+      if (!isMeant(ref)) continue;
+      this.outsideAnswers.delete(ref);
+      wasShown ||= isShown === true;
+    }
+    if (wasShown) this.onOutsideKey?.(false);
+  }
+
+  /**
+   * What is known of a key that another password manager keeps, without waiting for that one, which can want to be
+   * unlocked first. It is asked when nothing is known yet, and again after a while when it did not give the key.
+   * `undefined` for a key that is kept here, and for one that isn't there at all.
+   */
+  outsideKey(refOrEnvKey: string, env: Readonly<Record<string, string | undefined>> = process.env): OutsideKey | undefined {
+    const lead = this.outsideRefOf(refOrEnvKey, env);
+    if (!lead) return undefined;
+    const { scheme, ref, prefix } = lead;
+    const by = managerOf(scheme);
+    const known = this.outsideAnswers.get(ref);
+    if (!known?.isShown) this.outsideAnswers.set(ref, { ...known, at: known?.at ?? Number.NEGATIVE_INFINITY, isShown: true });
+    const resolver = this.externalRefResolvers.get(scheme);
+    if (!resolver) return { by, problem: `The module for ${by} is off. Turn it on under Modules.` };
+    if (known?.value !== undefined) return { by, value: `${prefix}${known.value}` };
+    if (!this.askedOutside.has(ref) && !(known && this.nowFn() - known.at < DEFAULT_EXTERNAL_REF_CACHE_TTL_MS)) {
+      this.askedOutside.add(ref);
+      void this.resolveExternalRefWithCache(scheme, ref, resolver).catch(() => undefined).finally(() => this.askedOutside.delete(ref));
+    }
+    return { by, ...(known?.problem === undefined ? {} : { problem: known.problem }) };
+  }
+
+  /** Where a name or a reference leads outside of this store, on the way that `resolveRefAsync` takes. */
+  private outsideRefOf(refOrEnvKey: string, env: Readonly<Record<string, string | undefined>>): OutsideRef | undefined {
+    const name = refOrEnvKey.trim();
+    const internalKey = extractInternalSecretKey(name)?.trim();
+    if (internalKey !== undefined) return this.followOutside(this.safeGetInternalKey(internalKey), 1, new Set([internalKey]));
+    if (extractUriScheme(name) !== null || AUTH_PREFIXED_SECRET_REF_RE.test(name)) return this.followOutside(name, 0, new Set());
+    const fromEnv = Object.hasOwn(env, name) ? env[name]?.trim() : undefined;
+    if (fromEnv) return this.followOutside(fromEnv, 0, new Set());
+    return SECRET_KEY_RE.test(name) ? this.followOutside(this.get(name), 1, new Set([name])) : undefined;
+  }
+
+  private followOutside(value: string | undefined, depth: number, visited: ReadonlySet<string>): OutsideRef | undefined {
+    const trimmed = value?.trim();
+    if (!trimmed) return undefined;
+    const prefixed = this.parseAuthPrefixedSecretRef(trimmed);
+    if (prefixed) {
+      const inner = this.followOutside(prefixed.ref, depth, visited);
+      return inner && { ...inner, prefix: `${prefixed.prefix}${inner.prefix}` };
+    }
+    const internalKey = extractInternalSecretKey(trimmed)?.trim();
+    if (internalKey !== undefined) {
+      if (!internalKey || depth >= MAX_INTERNAL_REF_DEPTH || visited.has(internalKey)) return undefined;
+      if (depth >= 1 && EncryptedSecretsStore.isDaemonNeededKey(internalKey)) return undefined;
+      return this.followOutside(this.safeGetInternalKey(internalKey), depth + 1, new Set([...visited, internalKey]));
+    }
+    const scheme = extractUriScheme(trimmed);
+    return scheme !== null && this.isExternalSecretRefValue(trimmed) ? { scheme, ref: trimmed, prefix: '' } : undefined;
   }
 
   private async dereferenceIfRegisteredExternalRef(

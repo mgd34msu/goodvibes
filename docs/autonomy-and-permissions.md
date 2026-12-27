@@ -50,7 +50,8 @@ With `mod-payments` and a stored card, the agent buys in the browser by itself, 
 - The spending limit of the payment card counts at every stop, per purchase and per day, together with other open purchases. Above it nothing is bought. A day begins at midnight in the time zone of your profile, or in that of the computer when the profile has none.
 - A rule for a shop, such as up to $50 at `shop.example.com`, limits what `max` and `yolo` buy there without an answer. Above the amount only what you confirm is bought. At the other stops you confirm every purchase, whatever the rules say.
 - The stop that is set when the time is up decides. After an answer that neither confirms nor declines, only a clear one counts.
-- When the shop asks for more in the end than you were asked about, you are asked again.
+- Many shops take the card in a frame of a payment service. The card goes into frames of the shop itself and of Stripe, Shopify, Braintree, Adyen, Square, PayPal, Checkout.com, Mollie, Recurly, Cybersource, Paddle, Spreedly, Chargebee, Authorize.net and Worldpay. The request then names who gets it, such as "The card goes to stripe.com, which takes the payments for this shop." Your list of purchases says who got it, also when the shop showed its card fields only after you had confirmed. In a frame of anybody else nothing is filled in, and the agent tells you to buy there yourself.
+- When the shop asks for more in the end than you were asked about, or another payment service than the one named gets the card, you are asked again.
 - The agent goes on once you have answered or the time is up, also when GoodVibes was restarted in between. A restart starts the time anew.
 - Runs nobody is watching ask you in the same way and wait.
 - When your bank wants to check the payment, you have to confirm it there. The agent tells you in the chat.

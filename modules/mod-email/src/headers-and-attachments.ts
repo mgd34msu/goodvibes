@@ -82,7 +82,6 @@ export interface EmailTransportOptions {
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-  readonly warmSecrets?: (() => Promise<void>) | undefined;
   readonly secretStore?: EmailSecretStorePort | undefined;
   /** The server that a saved password was saved for. */
   readonly serverOfToken?: ((key: string) => string | undefined) | undefined;

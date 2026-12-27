@@ -318,6 +318,8 @@ export interface DriverTurnCallbacks {
   readonly onStartedAnew?: (() => void) | undefined;
   /** The program sends a request again that its model service refused or lost, and waits until then. */
   readonly onRetry?: ((retry: DriverRetry) => void) | undefined;
+  /** What the reply waits for before it can begin, in a sentence; `undefined` once it goes on. */
+  readonly onWaiting?: ((what: string | undefined) => void) | undefined;
   /** The program goes on with another model than the one picked; `model` is its name on the program's list. */
   readonly onModelSwitched?: ((model: string) => void) | undefined;
   /** The model does not have these choices, or the program refused them: the message went without them. */

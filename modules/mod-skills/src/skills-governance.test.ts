@@ -91,7 +91,7 @@ describe('mod-skills', () => {
         GOODVIBES_RELAY_IDENTITY: 'private-jwk',
         MY_FEATURE_FLAG: 'configured-ok',
       };
-      const reg = new SkillRegistry(db, { secretResolver: (k) => vaultMap[k] });
+      const reg = new SkillRegistry(db, { isKeySaved: (k) => k in vaultMap });
 
       // P2-3 & P1-8 #1: upsertSkill defaults to draft; reading draft/disabled/rejected skills is REFUSED!
       const upserted = reg.upsertSkill({
@@ -327,9 +327,9 @@ describe('mod-skills', () => {
       const probedSecrets: string[] = [];
       const probedCommands: string[] = [];
       const reg = new SkillRegistry(db, {
-        secretResolver: (k) => {
+        isKeySaved: (k) => {
           probedSecrets.push(k);
-          return 'configured-value';
+          return true;
         },
       });
       const fakeWhich = (c: string): string | null => {
@@ -337,7 +337,7 @@ describe('mod-skills', () => {
         return `/usr/bin/${c}`;
       };
 
-      // 2. Draft skill MUST NOT probe secretResolver or whichFn in checkReadiness
+      // 2. For a draft, `checkReadiness` asks neither for saved keys nor for commands
       const draftSkill = reg.upsertSkill({
         name: 'oracle-draft',
         body: [
@@ -360,7 +360,7 @@ describe('mod-skills', () => {
       expect(probedSecrets).toEqual([]);
       expect(probedCommands).toEqual([]);
 
-      // 3. Approve skill -> daemon-needed secret is NEVER queried via secretResolver, path commands NEVER passed to whichFn
+      // 3. Once it is approved, keys GoodVibes itself needs are still not asked for, nor commands with a path
       reg.setGovernance(draftSkill.id, { reviewState: 'approved', enabled: true });
       const approvedReport = reg.checkReadiness(draftSkill.id, {}, fakeWhich);
       expect(approvedReport.ready).toBe(false);
@@ -726,9 +726,9 @@ describe('mod-skills', () => {
 
       const probedKeys: string[] = [];
       const reg = new SkillRegistry(db, {
-        secretResolver: (k) => {
+        isKeySaved: (k) => {
           probedKeys.push(k);
-          return 'secret-present';
+          return true;
         },
       });
       const probeSkill = reg.upsertSkill({

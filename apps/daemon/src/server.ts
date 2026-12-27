@@ -1323,6 +1323,13 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       nativeDriver.modelCatalog.onChanged = () => {
         if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'list.updated', list: 'models' });
       };
+      secrets.onOutsideKey = (isGiven) => {
+        nativeDriver.modelCatalog.announce();
+        // The provider can be asked for its models only now.
+        if (isGiven && !live.daemonStopped && process.env['GOODVIBES_TEST_ISOLATED'] !== '1') {
+          void nativeDriver.modelCatalog.refresh({ force: false, includeModelsDev: false }).catch(() => {});
+        }
+      };
     }
     const connections = nativeDriver && new Connections({
       path: join(dataDir, 'providers.json'),

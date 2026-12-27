@@ -48,7 +48,7 @@ export function PreviewFromElsewhere({ client, at, url, title, viewportMode, isC
   const work = useRef<AbortController>(undefined);
   const letInAt = useRef(-Infinity);
   /** Without a `path` a page that is there stays as it is. Only what the person has pressed may ask for the passkey. */
-  const open = useStableCallback((path?: string, isPressed = false): void => {
+  const open = useStableCallback((path?: string, isPressed: boolean = false): void => {
     // What was pressed may be waiting for the passkey.
     if (isBusy && !isPressed) return;
     work.current?.abort();

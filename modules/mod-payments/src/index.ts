@@ -36,6 +36,7 @@ import {
   parseMinorUnits,
   stripInvisibleFormatChars,
 } from './money.ts';
+import { isOtherService, receiverOf, sayWhoGetsCard, type CardReceiver } from './payment-services.ts';
 import { buysWithoutAnswer, PurchaseWaits, type PurchaseHost } from './purchase-waits.ts';
 
 export interface TokenizedPaymentProfile {
@@ -1123,8 +1124,12 @@ export function createPaymentsModule(
         const unconfirmed = getStore().unconfirmedOrders();
         return wins.map((win) => {
           const purchaseId = inFlightSubmitWindows.has(win.id) ? undefined : unconfirmed.get(win.id);
+          const whoGetsCard = win.cardWentTo
+            ? `The card went to ${win.cardWentTo}.`
+            : win.cardGoesTo && win.state === 'pending_approval' ? sayWhoGetsCard(win.cardGoesTo, win.merchantDomain) : undefined;
           return {
             ...asShown(win),
+            ...(whoGetsCard ? { whoGetsCard } : {}),
             ...(win.resolutionNote ? { resolutionNote: forTheUser(win.resolutionNote) } : {}),
             ...(purchaseId ? { unconfirmedPurchaseId: purchaseId } : {}),
           };
@@ -1142,6 +1147,26 @@ export function createPaymentsModule(
         if (win.buysAt === undefined || !host || buysWithoutAnswer(host.levelOf(win.sessionId))) return;
         throw new Error(`Nobody confirmed this purchase, and the autonomy level is lower now. Open it again with payments_window_open and replacesWindowId "${win.id}", so the user is asked.`);
       };
+
+      /** Who gets the card, as the shop's page that was looked at last shows it, of those with a frame that takes a card. */
+      const receiverOnPages = async (sessionId: string, shopDomain: string): Promise<CardReceiver | undefined> => {
+        const engine = options?.browserEngine?.();
+        if (!engine?.list || !engine.framesWithCardFields) return undefined;
+        const pages = engine.list(sessionId)
+          .filter(({ url }) => registrableDomain(url) === registrableDomain(shopDomain))
+          .sort((a, b) => b.updatedAt - a.updatedAt);
+        for (const { pageId } of pages) {
+          const receivers = new Map<string, CardReceiver>();
+          for (const frame of await engine.framesWithCardFields(pageId, sessionId).catch(() => [])) {
+            const receiver = receiverOf(frame, shopDomain);
+            if ('to' in receiver && receiver.to !== shopDomain) receivers.set(receiver.to, receiver);
+          }
+          if (receivers.size > 0) return receivers.size === 1 ? [...receivers.values()][0] : undefined;
+        }
+        return undefined;
+      };
+      /** By purchase, the service that would have got the card when it was not the one the user was asked with. */
+      const otherServices = new Map<string, string>();
 
       const handleWindowOpen = async (
         p: Omit<z.infer<typeof windowOpenSchema>, 'currency'> & { readonly currency?: string | undefined },
@@ -1189,16 +1214,23 @@ export function createPaymentsModule(
         if (p.shippingAddressId && !shippingAddr) {
           throw new Error(`Unknown shipping address: ${p.shippingAddressId}`);
         }
+        const otherService = p.replacesWindowId ? otherServices.get(p.replacesWindowId) : undefined;
+        const receiver = otherService !== undefined
+          ? { to: otherService, isShop: false }
+          : await receiverOnPages(sessionId, normalizedMerchantDomain);
 
-        const open = agent && getWindows().findOpenOrder({ merchantDomain: normalizedMerchantDomain, totalMinor: p.totalMinor, currency, summary: p.summary });
+        const open = agent &&getWindows().findOpenOrder({ merchantDomain: normalizedMerchantDomain, totalMinor: p.totalMinor, currency, summary: p.summary });
         if (open) throw new Error(`Not bought. ${sayOpenOrder(open)}`);
         const replaced = p.replacesWindowId ? replaceableWindow(p.replacesWindowId, sessionId) : undefined;
         const host = agent ? options?.purchaseHost : undefined;
         const level = host?.levelOf(sessionId);
         if (level === 'off') throw new Error('Not bought. Autonomy is Off, so the agent buys nothing.');
+        const goesElsewhere = isOtherService(replaced?.cardGoesTo, receiver);
+        const cardGoesTo = receiver?.to ?? replaced?.cardGoesTo;
         // The same purchase for the same or a lower total was decided on already.
         const decided = agent
           && replaced
+          && !goesElsewhere
           && (replaced.state === 'approved' || replaced.state === 'filled')
           && (replaced.buysAt === undefined || level === undefined || buysWithoutAnswer(level))
           && replaced.expiresAt > Date.now()
@@ -1231,7 +1263,7 @@ export function createPaymentsModule(
         const buysAt = decided ? decided.buysAt : host && Date.now() + host.waitMs();
         const win = db.transaction(() => {
           if (replaced && !isTerminalWindowState(replaced.state)) {
-            getWindows().cancelWindow(replaced.id, 'Opened again with the shop\'s new total.');
+            getWindows().cancelWindow(replaced.id, goesElsewhere ? `Opened again, because the card goes to ${cardGoesTo}.` : 'Opened again with the shop\'s new total.');
           }
           const opened = getWindows().openWindow({
             sessionId,
@@ -1246,6 +1278,7 @@ export function createPaymentsModule(
             ...(shippingAddr ? { shippingAddressId: shippingAddr.id } : {}),
             agentWaits: host !== undefined && !decided,
             ...(buysAt !== undefined ? { buysAt } : {}),
+            ...(cardGoesTo !== undefined ? { cardGoesTo } : {}),
             ...(p.ttlMs !== undefined ? { ttlMs: p.ttlMs } : {}),
           });
           if (shippingAddr) {
@@ -1255,7 +1288,10 @@ export function createPaymentsModule(
             ? getWindows().claimTransition(opened.id, ['pending_approval'], 'approved', `It was approved for ${formatMinorUnits(decided.totalMinor, currency)}, and the total did not go up.`)
             : opened;
         })();
-        if (replaced) clearPartialFillLocksForWindow(replaced.id);
+        if (replaced) {
+          clearPartialFillLocksForWindow(replaced.id);
+          otherServices.delete(replaced.id);
+        }
         return host && waits && !decided ? waits.decide(win, agent?.signal) : win;
       };
 
@@ -1493,6 +1529,7 @@ export function createPaymentsModule(
               redactor.clearFilledCardBinding(p.sessionId, p.pageId);
               markPartialFillFailed(p.windowId, pageKey);
             }
+            if (res.wouldGoTo !== undefined) otherServices.set(p.windowId, res.wouldGoTo);
             // Revert window back to approved so operator/retry isn't stuck in `filling`
             getWindows().recordJournal(p.windowId, p.sessionId, 'fill:refused', withoutCards(res.reason ?? NOT_FILLED_IN, p.sessionId, p.pageId));
             try {
@@ -1502,7 +1539,8 @@ export function createPaymentsModule(
             }
           } else {
             clearPartialFillLocksOnCleanFill(p.windowId, pageKey);
-            getWindows().recordJournal(p.windowId, p.sessionId, 'filled', `Filled: ${res.filled.join(', ')}`);
+            getWindows().noteCardWentTo(p.windowId, res.wentTo);
+            getWindows().recordJournal(p.windowId, p.sessionId, 'filled', `Filled: ${res.filled.join(', ')}${res.wentTo === undefined ? '' : `, in a frame of ${res.wentTo}`}`);
             try {
               getWindows().claimTransition(p.windowId, ['filling'], 'filled', 'The card is filled in. The order was not sent yet.');
             } catch {
@@ -1887,7 +1925,7 @@ export function createPaymentsModule(
       const toolWindowOpenSchema = windowOpenSchema.omit({ sessionId: true, ttlMs: true });
       ctx.registerTool?.({
         name: 'payments_window_open',
-        description: 'Open a purchase once the shop shows the final total with shipping and tax: the card (profileId), the shop, what is bought and the total. Take the values from openWith of payments_checkout_verify. This call asks the user and waits for the answer, which can take minutes. At Max and YOLO the purchase is approved without an answer once the time is up, within the user\'s limits. So don\'t ask the user yourself, neither before it nor after. When it is approved, go on to the end: payments_window_fill_card, then payments_window_submit_order. When it isn\'t, you get the reason. If the shop shows another total later, open it again with that total, the same summary and this window in replacesWindowId.',
+        description: 'Open a purchase once the shop shows the final total with shipping and tax: the card (profileId), the shop, what is bought and the total. Keep the shop\'s page open, on the step with the card fields if it shows the total there: the user is told who gets the card. Take the values from openWith of payments_checkout_verify. This call asks the user and waits for the answer, which can take minutes. At Max and YOLO the purchase is approved without an answer once the time is up, within the user\'s limits. So don\'t ask the user yourself, neither before it nor after. When it is approved, go on to the end: payments_window_fill_card, then payments_window_submit_order. When it isn\'t, you get the reason. If the shop shows another total later, open it again with that total, the same summary and this window in replacesWindowId.',
         riskClass: 'admin',
         inputSchema: toolWindowOpenSchema,
         activityLabel: (input) => `Opening the purchase at ${String((input as { merchantName?: unknown })?.merchantName ?? 'the shop')}`,
@@ -1999,7 +2037,7 @@ export function createPaymentsModule(
       const toolFillCardSchema = checkoutFillCardSchema.omit({ sessionId: true });
       ctx.registerTool?.({
         name: 'payments_window_fill_card',
-        description: 'Fill the card of an approved purchase into the shop\'s payment page. Give the field selectors, also the one for the CVV if the page has it. The card goes only into the page of the shop the purchase was opened for, and you never see the number or the CVV. Then send the order with payments_window_submit_order.',
+        description: 'Fill the card of an approved purchase into the shop\'s payment page. In selectors, name each field by its ref from browser_snapshot, also the one for the CVV if the page has it. Fields in a frame of the shop or of a known payment service such as Stripe are filled in as well. The card goes nowhere else, and you never see the number or the CVV. Then send the order with payments_window_submit_order.',
         riskClass: 'admin',
         inputSchema: toolFillCardSchema,
         activityLabel: () => 'Filling in the card',
@@ -2063,4 +2101,5 @@ export * from './checkout-flow.ts';
 export * from './checkout-repricing.ts';
 export * from './fill-card.ts';
 export * from './money.ts';
+export * from './payment-services.ts';
 export * from './purchase-waits.ts';

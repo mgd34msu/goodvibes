@@ -97,6 +97,7 @@ import type {
   SpawnDelegatedSessionResult,
 } from './daemon-context.ts';
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
+import { fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
 import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
 import { PagesOfTurn } from './mcp-pages.ts';
 import { asDriverChoice } from './model-choices.ts';
@@ -1186,7 +1187,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           ? {
               ...tool,
               execute: async (input, ctx) => {
-                await secrets.warmExternalRefsAsync(undefined, process.env).catch(() => {});
+                await fetchKeys(secrets, READ_AT_ONCE.search);
                 return tool.execute(input, ctx);
               },
             }
@@ -2539,6 +2540,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 status: 'running',
                 startedAt: retryRow?.startedAt ?? Date.now(),
               };
+              engine.emitToolCall(ctx.session.id, ctx.turnId, retryRow);
+            },
+            onWaiting: (what) => {
+              if (!isCurrentTurnActive()) return;
+              endRetry('done');
+              if (what === undefined) return;
+              retryRow = { callId: `waiting-${ctx.turnId}-${++retryRows}`, toolName: 'waiting', label: what, status: 'running', startedAt: Date.now() };
               engine.emitToolCall(ctx.session.id, ctx.turnId, retryRow);
             },
             onModelSwitched: (model) => {

@@ -13,6 +13,8 @@ export interface Purchase {
   readonly expiresAt: number;
   /** When the agent buys it by itself if nobody answers. */
   readonly buysAt?: number | undefined;
+  /** Who gets the card, or got it, when that is not the shop's page itself. */
+  readonly whoGetsCard?: string | undefined;
   /** What became of it. */
   readonly resolutionNote?: string | undefined;
   /** The order was sent, and nobody knows yet whether the shop took it. */
@@ -126,13 +128,15 @@ export function purchaseStateText({ state, unconfirmedPurchaseId }: Purchase): s
 
 export function purchaseNote(purchase: Purchase): string | undefined {
   if (waitsForUser(purchase)) {
-    return purchase.buysAt !== undefined
+    const until = purchase.buysAt !== undefined
       ? `Without an answer the agent buys it by itself at ${clockTime(purchase.buysAt)}.`
       : `Bought only if you confirm it by ${clockTime(purchase.expiresAt)}.`;
+    return purchase.whoGetsCard ? `${purchase.whoGetsCard} ${until}` : until;
   }
-  return purchase.unconfirmedPurchaseId
+  const outcome = purchase.unconfirmedPurchaseId
     ? `${purchase.resolutionNote ?? 'The order was sent.'} It counts toward the limit until it is known whether the shop took it.`
     : purchase.resolutionNote;
+  return [outcome, purchase.whoGetsCard].filter(Boolean).join(' ') || undefined;
 }
 
 export function purchaseActions(purchase: Purchase): PurchaseAction[] {

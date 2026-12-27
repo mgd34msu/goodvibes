@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { shortTitle } from '@goodvibes/contracts';
+import { textsInHead } from '@goodvibes/contracts/file-head';
 import { PLUGIN_HOOK_STAGES, type PluginHookStage } from '@goodvibes/plugin-sdk';
 import { doInSteps, safeRegexOrWhy, type SafeRegex } from '@goodvibes/sandbox';
 import {
@@ -816,6 +817,12 @@ function parseMarkdownFrontmatter(raw: string): {
       continue;
     }
     frontmatter[key] = valRaw.replace(/^["']|["']$/g, '');
+  }
+  const texts = textsInHead(fmBlock);
+  for (const key of ['name', 'description']) {
+    const text = texts.get(key);
+    if (text === undefined) delete frontmatter[key];
+    else frontmatter[key] = text;
   }
   return { frontmatter, body };
 }

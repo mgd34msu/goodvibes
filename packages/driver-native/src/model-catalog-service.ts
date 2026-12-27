@@ -935,7 +935,8 @@ export class ModelCatalogService {
   /** The saved list of a provider, as long as it is the one of the key, the sign-in or the address in use. */
   private savedList(provider: ProviderWithStatus): ProviderModelsCacheFile | undefined {
     const saved = this.loadProviderCacheFromDisk(provider.id);
-    if (saved?.account !== provider.account) return undefined;
+    // While its key is on its way from another password manager, whose list it is can't be told.
+    if (saved?.account !== provider.account && provider.hold?.why !== 'awaited') return undefined;
     return provider.configured || !(provider.isConnection || SUBSCRIPTION_PROVIDERS.has(provider.id.toLowerCase())) ? saved : undefined;
   }
 
@@ -1364,7 +1365,7 @@ export class ModelCatalogService {
   }
 
   /** One provider can take a minute longer than the others, so what comes is told at once; what comes together, once. */
-  private announce(): void {
+  announce(): void {
     if (!this.onChanged || this.announcement || this.isDisposed) return;
     this.announcement = setTimeout(() => {
       this.announcement = undefined;
@@ -1462,7 +1463,9 @@ export class ModelCatalogService {
             return;
           }
           this.withoutList.delete(pid);
-          keep(pid, discovered, this.savedList(spec) ?? prev, mySeq, spec.account);
+          // A key from another password manager is only known by now, or is another one than before.
+          const now = spec.isKeptOutside ? this.options.listProviders().find(({ id }) => id.toLowerCase() === pid) ?? spec : spec;
+          keep(pid, discovered, this.savedList(now) ?? prev, mySeq, now.account);
         } catch (err) {
           if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) {
             return;

@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { chatsOf, defineModule, type GoodVibesModule, MOD_TEMPLATES_DDL } from '@goodvibes/contracts';
+import { textsInHead } from '@goodvibes/contracts/file-head';
 import { rebuildTableSafely, runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_TEMPLATES_V2_REBUILD_SQL = `
@@ -130,14 +131,9 @@ function joinBoundedArgs(items: readonly string[], startIdx: number, maxChars: n
 export function parseTemplateFrontmatter(raw: string): ParsedTemplateFrontmatter {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(raw);
   if (!match) return { body: raw };
-  let description: string | undefined;
-  let argumentHint: string | undefined;
-  for (const line of match[1]!.split(/\r?\n/)) {
-    const descMatch = /^description\s*:\s*(.+)$/.exec(line.trim());
-    if (descMatch) description = descMatch[1]!.trim().replace(/^["']|["']$/g, '');
-    const hintMatch = /^argument-hint\s*:\s*(.+)$/.exec(line.trim());
-    if (hintMatch) argumentHint = hintMatch[1]!.trim().replace(/^["']|["']$/g, '');
-  }
+  const texts = textsInHead(match[1]!);
+  const description = texts.get('description');
+  const argumentHint = texts.get('argument-hint');
   return {
     ...(description ? { description } : {}),
     ...(argumentHint ? { argumentHint } : {}),

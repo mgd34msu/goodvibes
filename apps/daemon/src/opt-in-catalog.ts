@@ -15,6 +15,7 @@ import {
   type ModuleContext,
   type ModuleManifest,
   type PermissionMode,
+  type OutsideKey,
   type ProjectRecord,
   type ProjectResolver,
   type RepositoryFinder,
@@ -70,6 +71,7 @@ import type { ForgeAddresses } from '@goodvibes/vcs-git';
 import { fromMailFile, mailPictureToShow, removeMailFiles } from './attachment-files.ts';
 import { isAdminPrincipal, isHostAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
 import type { OptInModuleEntry } from './daemon-context.ts';
+import { afterKeys, fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
 import { STATIC_MANIFESTS } from './opt-in-manifests.ts';
 import { passkeyHolder } from './passkey-gate.ts';
@@ -520,6 +522,7 @@ export function createDefaultOptInCatalog(deps: {
     resolveRef?: ((refOrEnvKey: string, env?: Readonly<Record<string, string | undefined>>) => string | undefined) | undefined;
     resolveRefAsync?: ((refOrEnvKey: string, env?: Readonly<Record<string, string | undefined>>) => Promise<string | undefined>) | undefined;
     resolveSecretStringAsync?: ((raw: string) => Promise<string | undefined>) | undefined;
+    outsideKey?: ((refOrEnvKey: string, env?: Readonly<Record<string, string | undefined>>) => OutsideKey | undefined) | undefined;
     warmExternalRefsAsync?: ((keys?: readonly string[], env?: Readonly<Record<string, string | undefined>>, options?: { readonly bypassCache?: boolean | undefined }) => Promise<void>) | undefined;
   }) | undefined;
   readonly onOnePasswordReady?: (() => void) | undefined;
@@ -664,13 +667,8 @@ export function createDefaultOptInCatalog(deps: {
       return [];
     }
   };
-  const warmExternalSecrets = async (): Promise<void> => {
-    try {
-      await deps.secretsStore?.warmExternalRefsAsync?.(undefined, process.env);
-    } catch {
-      // Best-effort warming of op:// external refs (both vault and process.env)
-    }
-  };
+  const afterOwnKeys = (names: RegExp, module: GoodVibesModule): GoodVibesModule =>
+    afterKeys(module, () => fetchKeys(deps.secretsStore, names));
   const resolveSecretAsync = async (key: string): Promise<string | undefined> => {
     // Defense-in-depth: never allow opt-in modules to dereference arbitrary internal `secret://` / `goodvibes://` URIs.
     if (isInternalVaultUriRef(key)) return undefined;
@@ -806,33 +804,6 @@ export function createDefaultOptInCatalog(deps: {
         ...(deps.secretPort.has ? { has: (key: string): boolean => deps.secretPort!.has!(key) } : {}),
       }
     : undefined;
-  const wrapModuleWithWarmSecrets = (inner: import('@goodvibes/contracts').GoodVibesModule): import('@goodvibes/contracts').GoodVibesModule => ({
-    manifest: inner.manifest,
-    setup: async (ctx: ModuleContext) => {
-      await inner.setup({
-        ...ctx,
-        registerRpc: (reg) => {
-          ctx.registerRpc({
-            ...reg,
-            handler: async (input, call) => {
-              await warmExternalSecrets();
-              return reg.handler(input, call);
-            },
-          });
-        },
-        registerTool: (tool) => {
-          ctx.registerTool?.({
-            ...tool,
-            execute: async (input, toolCtx) => {
-              await warmExternalSecrets();
-              return tool.execute(input, toolCtx);
-            },
-          });
-        },
-      });
-    },
-    ...(inner.dispose ? { dispose: () => inner.dispose!() } : {}),
-  });
   let lazySharedCardRedactor: CardMaterialRedactor | undefined = deps.sharedCardRedactor;
   const getSharedCardRedactor = async (): Promise<CardMaterialRedactor> => {
     if (!lazySharedCardRedactor) {
@@ -1065,8 +1036,9 @@ export function createDefaultOptInCatalog(deps: {
         gitlabForge ??= new GitLabForgeService(fetch, process.env, savedTokens);
         return gitlabForge;
       };
+      const keysFor = (forge: CiForgeKind): Promise<void> => fetchKeys(deps.secretsStore, READ_AT_ONCE[forge]);
       const multiForgeFetcher: ForgeCheckFetcher = async (target) => {
-        await warmExternalSecrets();
+        await keysFor(target.forge);
         if (target.forge === 'github') {
           return githubForge.getChecks(target.owner, target.repo, target.ref, { sparing: true, verdict: true });
         }
@@ -1120,30 +1092,30 @@ export function createDefaultOptInCatalog(deps: {
       };
       const meaningOfFailure = async ({ forge, owner, repo, check, suiteId, endedAt, job }: ReportedFailure): Promise<FailureVerdict> => {
         if (forge === 'github' && suiteId !== undefined) {
-          await warmExternalSecrets();
+          await keysFor(forge);
           const { means, runOf } = await githubForge.judgeFailedJob(owner, repo, suiteId);
           return { means, run: runOf(check.run, endedAt) };
         }
         if (forge === 'gitlab' && job) {
           if (job.commit === undefined) return { means: 'open' };
-          await warmExternalSecrets();
+          await keysFor(forge);
           return { means: await (await gitlabService()).meaningOfFailedJob(`${owner}/${repo}`, job.commit, job) };
         }
         if (forge !== 'forgejo') return { means: 'failure' };
-        await warmExternalSecrets();
+        await keysFor(forge);
         return { means: await (await forgejoService()).meaningOfFailedJob(owner, repo, check.detailsUrl) };
       };
       const newestCommit = async ({ forge, owner, repo, ref, prNumber }: CiWatchTarget): Promise<string | undefined> => {
         // GitLab names the commit with the pipelines that decide.
         if (forge === 'gitlab') return undefined;
-        await warmExternalSecrets();
+        await keysFor(forge);
         return (forge === 'github' ? githubForge : await forgejoService()).newestCommit(owner, repo, ref, prNumber);
       };
       const askerOf = async (forge: CiForgeKind): Promise<string> => {
-        await warmExternalSecrets();
+        await keysFor(forge);
         return (forge === 'github' ? githubForge : forge === 'gitlab' ? await gitlabService() : await forgejoService()).asker();
       };
-      return wrapModuleWithWarmSecrets(createCiWatchModule(
+      return createCiWatchModule(
         () => new CiWatchService(
           githubForge,
           deps.db,
@@ -1152,7 +1124,7 @@ export function createDefaultOptInCatalog(deps: {
             meaningOfFailure,
             newestCommit,
             marksOfBranches: async (owner, repo, branches) => {
-              await warmExternalSecrets();
+              await keysFor('github');
               return githubForge.marksOfBranches(owner, repo, branches);
             },
             askerOf,
@@ -1169,7 +1141,7 @@ export function createDefaultOptInCatalog(deps: {
           screenUntrustedContent: deps.screenUntrustedContent,
           onReady: deps.onCiWatchReady,
         },
-      ));
+      );
     }),
     entry('mod-workflows', async () => {
       const { createWorkflowsModule, RemoteWorkerDisconnectedError, WorkflowEngine } = await import('@goodvibes/mod-workflows');
@@ -1184,7 +1156,7 @@ export function createDefaultOptInCatalog(deps: {
             writeLarge: deps.writeLarge,
           })
         : deps.db;
-      return wrapModuleWithWarmSecrets(createWorkflowsModule(engineOrDb, deps.workflowStepRunner, {
+      return createWorkflowsModule(engineOrDb, deps.workflowStepRunner, {
         isNonOwnerSession: deps.isNonOwnerSession,
         resolveParentRunId: deps.resolveWorkflowParentRunId,
         writeLarge: deps.writeLarge,
@@ -1198,12 +1170,12 @@ export function createDefaultOptInCatalog(deps: {
         ...(deps.onWorkflowsReady ? { onReady: deps.onWorkflowsReady } : {}),
         autoResumeInterrupted: deps.autoResumeInterruptedWorkflows ?? true,
         whenToolsReady: deps.whenToolsReady,
-      }));
+      });
     }),
     entry('mod-browser', async () => {
       const { BrowserController, createBrowserModule } = await import('@goodvibes/mod-browser');
       const cardFieldGuard = await getSharedCardRedactor();
-      return wrapModuleWithWarmSecrets(createBrowserModule(() => new BrowserController(deps.exposure, fetch, {
+      return createBrowserModule(() => new BrowserController(deps.exposure, fetch, {
         secretResolver: browserSecretResolver,
         secretResolverAsync: resolveBrowserSecretAsync,
         taintLedger: deps.taintLedger,
@@ -1224,7 +1196,7 @@ export function createDefaultOptInCatalog(deps: {
           // Tried again when a browser is needed, and a failure is told there.
           b?.endLeftBrowsers().catch(() => {});
         },
-      }));
+      });
     }),
     entry('mod-skills', async () => {
       const {
@@ -1247,7 +1219,7 @@ export function createDefaultOptInCatalog(deps: {
         return [...new Set(rawRoots.map((r) => resolve(r)))].sort((a, b) => a.localeCompare(b));
       };
       const skillOpts = {
-        secretResolver: deps.secretResolver,
+        isKeySaved: hasVaultKey,
         isNonOwnerSession: deps.isNonOwnerSession,
         isSessionExposed: holdsOutsideText,
         isSessionTainted: (sid: string) => holdsOutsideText(sid) || Boolean(deps.taintLedger?.hasSources(sid)),
@@ -1262,13 +1234,12 @@ export function createDefaultOptInCatalog(deps: {
         ...(deps.dataDir ? { dataDir: deps.dataDir } : {}),
       };
       const skillsReg = new SkillRegistry(deps.db, skillOpts);
-      const inner = wrapModuleWithWarmSecrets(createSkillsModule(skillsReg, skillOpts));
+      const inner = createSkillsModule(skillsReg, skillOpts);
       return {
         manifest: inner.manifest,
         setup: async (ctx: ModuleContext) => {
           await inner.setup(ctx);
           try {
-            await warmExternalSecrets();
             const liveRoots = getSortedProjectRoots();
             // Single-pass deterministic multi-project discovery preserves workspace > user precedence and approved review state
             skillsReg.autoDiscover({
@@ -1300,18 +1271,9 @@ export function createDefaultOptInCatalog(deps: {
     }),
     entry('mod-hooks', async () => {
       const { createHooksModule } = await import('@goodvibes/mod-hooks');
-      return wrapModuleWithWarmSecrets(createHooksModule(
+      return createHooksModule(
         deps.db,
-        (eng) => {
-          if (eng) {
-            const origDispatchAsync = eng.dispatchAsync.bind(eng);
-            eng.dispatchAsync = (async (...args: Parameters<HookChainEngine['dispatchAsync']>) => {
-              await warmExternalSecrets();
-              return origDispatchAsync(...args);
-            }) as HookChainEngine['dispatchAsync'];
-          }
-          deps.onHooksReady?.(eng);
-        },
+        deps.onHooksReady,
         {
           isNeverRun: deps.isNeverRun,
           judgmentPort: deps.judgmentPort,
@@ -1321,7 +1283,7 @@ export function createDefaultOptInCatalog(deps: {
           onWarning: deps.onHookWarning,
           onRun: deps.onHookRun,
         },
-      ));
+      );
     }),
     // Personal Ops & Channels
     entry('mod-email', async () => {
@@ -1330,7 +1292,7 @@ export function createDefaultOptInCatalog(deps: {
       const { answerAboutPdf } = await import('@goodvibes/documents/pdf');
       const { dataDir } = deps;
       if (dataDir) await removeMailFiles(dataDir);
-      return wrapModuleWithWarmSecrets(createEmailModule(deps.db, deps.exposure, undefined, {
+      return createEmailModule(deps.db, deps.exposure, undefined, {
         officeText: officeTextIn,
         ...(dataDir ? {
           pdfAnswer: (attachmentId, fetchFile, question, signal) => fromMailFile(dataDir, attachmentId, fetchFile, (path) => answerAboutPdf(path, question, signal)),
@@ -1344,7 +1306,6 @@ export function createDefaultOptInCatalog(deps: {
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
-        warmSecrets: warmExternalSecrets,
         secretStore: resolvedSecretPort,
         serverOfToken: deps.serverOfToken,
         env: process.env,
@@ -1366,11 +1327,11 @@ export function createDefaultOptInCatalog(deps: {
         onOpenings: deps.onMailFilesReady,
         writeLarge: deps.writeLarge,
         writeInSteps: deps.writeInSteps,
-      }));
+      });
     }),
     entry('mod-calendar', async () => {
       const { createCalendarModule } = await import('@goodvibes/mod-calendar');
-      return wrapModuleWithWarmSecrets(createCalendarModule(deps.db, {
+      return createCalendarModule(deps.db, {
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
@@ -1385,11 +1346,11 @@ export function createDefaultOptInCatalog(deps: {
         onChanged: deps.onCalendarChanged,
         whenStarted: deps.whenStarted,
         onSecretChanged: deps.onSecretChanged,
-      }));
+      });
     }),
     entry('mod-voice', async () => {
       const { createVoiceModule, VoiceService } = await import('@goodvibes/mod-voice');
-      return wrapModuleWithWarmSecrets(createVoiceModule(() => {
+      return createVoiceModule(() => {
         const service = new VoiceService(
           fetch,
           process.env,
@@ -1409,10 +1370,11 @@ export function createDefaultOptInCatalog(deps: {
             hasOnlyItsOwn: () => isRestrictedDevicePrincipal(requestPrincipalStorage.getStore()),
           },
           deps.serverOfToken,
+          (key) => deps.secretsStore?.outsideKey?.(key, hasVaultKey(key) ? {} : process.env),
         );
         deps.onVoiceReady?.(service);
         return service;
-      }));
+      });
     }),
     entry('mod-payments', async () => {
       const { createPaymentsModule } = await import('@goodvibes/mod-payments');
@@ -1436,7 +1398,7 @@ export function createDefaultOptInCatalog(deps: {
     }),
     entry('mod-homeassistant', async () => {
       const { createHomeAssistantModule, HomeAssistantClient } = await import('@goodvibes/mod-homeassistant');
-      return wrapModuleWithWarmSecrets(createHomeAssistantModule(
+      return createHomeAssistantModule(
         () => new HomeAssistantClient(fetch, process.env, undefined, {
           exposure: deps.exposure,
           taintLedger: deps.taintLedger,
@@ -1452,7 +1414,7 @@ export function createDefaultOptInCatalog(deps: {
           isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId,
         },
-      ));
+      );
     }),
     entry('mod-bookmarks', async () => {
       const { createBookmarksModule } = await import('@goodvibes/mod-bookmarks');
@@ -1490,12 +1452,12 @@ export function createDefaultOptInCatalog(deps: {
         import('@goodvibes/mod-channels'),
         import('@goodvibes/mod-homeassistant'),
       ]);
-      return wrapModuleWithWarmSecrets(createChannelsModule(deps.db, deps.exposure, undefined, {
+      return afterOwnKeys(READ_AT_ONCE.channels, createChannelsModule(deps.db, deps.exposure, undefined, {
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
         secretStore: resolvedSecretPort,
-        warmSecrets: warmExternalSecrets,
+        warmSecrets: () => fetchKeys(deps.secretsStore, READ_AT_ONCE.channels),
         resolveHomeAssistantBaseUrl: () => savedAddress(deps.db, vaultSecretResolver(SAVED_ADDRESS)),
         onInboundMessage: deps.onChannelInbound,
         onMessagesLeftOut: deps.onChannelMessagesLeftOut,
@@ -1553,7 +1515,7 @@ export function createDefaultOptInCatalog(deps: {
           },
         },
       });
-      const inner = wrapModuleWithWarmSecrets(createCloudflareModule(cfSvc));
+      const inner = createCloudflareModule(cfSvc);
       return {
         manifest: inner.manifest,
         setup: async (ctx: ModuleContext) => {
@@ -1917,7 +1879,7 @@ export function createDefaultOptInCatalog(deps: {
     }),
     entry('forge-gitlab', async () => {
       const { createGitLabForgeModule, GitLabForgeService } = await import('@goodvibes/forge-gitlab');
-      return wrapModuleWithWarmSecrets(createGitLabForgeModule(
+      return afterOwnKeys(READ_AT_ONCE.gitlab, createGitLabForgeModule(
         new GitLabForgeService(fetch, process.env, savedTokens),
         {
           exposure: deps.exposure,
@@ -1931,7 +1893,7 @@ export function createDefaultOptInCatalog(deps: {
     }),
     entry('forge-forgejo', async () => {
       const { createForgejoModule, ForgejoService } = await import('@goodvibes/forge-forgejo');
-      return wrapModuleWithWarmSecrets(createForgejoModule(
+      return afterOwnKeys(READ_AT_ONCE.forgejo, createForgejoModule(
         new ForgejoService(fetch, process.env, savedTokens),
         {
           exposure: deps.exposure,
@@ -1945,7 +1907,7 @@ export function createDefaultOptInCatalog(deps: {
     }),
     entry('forge-bitbucket', async () => {
       const { createBitbucketForgeModule, BitbucketForgeService } = await import('@goodvibes/forge-bitbucket');
-      return wrapModuleWithWarmSecrets(createBitbucketForgeModule(
+      return afterOwnKeys(READ_AT_ONCE.bitbucket, createBitbucketForgeModule(
         new BitbucketForgeService(fetch, process.env, { ...savedTokens, ...(resolvedSecretPort ? { secretStore: resolvedSecretPort } : {}) }),
         {
           exposure: deps.exposure,
@@ -1959,7 +1921,7 @@ export function createDefaultOptInCatalog(deps: {
     }),
     entry('forge-azure-devops', async () => {
       const { createAzureDevOpsForgeModule, AzureDevOpsForgeService } = await import('@goodvibes/forge-azure-devops');
-      return wrapModuleWithWarmSecrets(createAzureDevOpsForgeModule(
+      return afterOwnKeys(READ_AT_ONCE.azureDevOps, createAzureDevOpsForgeModule(
         new AzureDevOpsForgeService(fetch, process.env, { ...savedTokens, ...(resolvedSecretPort ? { secretStore: resolvedSecretPort } : {}) }),
         {
           exposure: deps.exposure,
@@ -1973,7 +1935,7 @@ export function createDefaultOptInCatalog(deps: {
     }),
     entry('tracker-linear', async () => {
       const { createLinearTrackerModule, LinearTrackerService } = await import('@goodvibes/tracker-linear');
-      return wrapModuleWithWarmSecrets(createLinearTrackerModule(
+      return afterOwnKeys(READ_AT_ONCE.linear, createLinearTrackerModule(
         new LinearTrackerService(fetch, process.env, savedTokens),
         {
           exposure: deps.exposure,
@@ -1986,7 +1948,7 @@ export function createDefaultOptInCatalog(deps: {
     }),
     entry('tracker-jira', async () => {
       const { createJiraTrackerModule, JiraTrackerService } = await import('@goodvibes/tracker-jira');
-      return wrapModuleWithWarmSecrets(createJiraTrackerModule(
+      return afterOwnKeys(READ_AT_ONCE.jira, createJiraTrackerModule(
         new JiraTrackerService(fetch, process.env, savedTokens),
         {
           exposure: deps.exposure,
@@ -2007,7 +1969,7 @@ export function createDefaultOptInCatalog(deps: {
         manifest: inner.manifest,
         setup: async (ctx: ModuleContext) => {
           await inner.setup(ctx);
-          void warmExternalSecrets().then(() => {
+          void Promise.resolve(deps.secretsStore?.warmExternalRefsAsync?.(undefined, process.env)).catch(() => {}).then(() => {
             deps.onOnePasswordReady?.();
           });
         },
@@ -2063,7 +2025,7 @@ export function createDefaultOptInCatalog(deps: {
     }),
     entry('mod-observe', async () => {
       const { createObserveModule } = await import('@goodvibes/mod-observe');
-      return wrapModuleWithWarmSecrets(createObserveModule(
+      return createObserveModule(
         deps.db,
         {
           getExtraSecrets: deps.getSecretsForLogs,
@@ -2074,7 +2036,7 @@ export function createDefaultOptInCatalog(deps: {
           ...(deps.onVolumeAlert ? { onVolumeAlert: deps.onVolumeAlert } : {}),
         },
         deps.onObserveReady,
-      ));
+      );
     }),
   ];
 }

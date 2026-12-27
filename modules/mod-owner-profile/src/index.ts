@@ -2,7 +2,9 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { homedir, userInfo } from 'node:os';
 import { z } from 'zod';
-import { chatsOf, defineModule, type GoodVibesModule, isTimeZone, MOD_OWNER_PROFILE_DDL, unrefTimer } from '@goodvibes/contracts';
+import {
+  chatsOf, defineModule, type GoodVibesModule, isTimeZone, MOD_OWNER_PROFILE_DDL, type ModuleContext, textPiece, unrefTimer,
+} from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactExportText } from '@goodvibes/redaction';
 import { postalAddressBattery, profilePersonLineBattery } from './batteries.ts';
@@ -29,6 +31,67 @@ export interface OwnerProfileNote {
   readonly provenance?: string | undefined;
   readonly deletedAt?: number | undefined;
   readonly createdAt: number;
+}
+
+interface NoteRow {
+  readonly id: string;
+  readonly section: string;
+  readonly text: string;
+  readonly disclosure: string;
+  readonly provenance: string | null;
+  readonly deleted_at: number | null;
+  readonly created_at: number;
+}
+
+interface NoteFilter {
+  readonly section?: OwnerNoteSection | undefined;
+  /** Only those the agent is told, or only those it isn't. */
+  readonly disclosure?: OwnerDisclosurePolicy | undefined;
+  readonly includeDeleted?: boolean | undefined;
+}
+
+const NOTES_PER_CALL = 200;
+const MOST_NOTES_PER_CALL = 1_000;
+/** What the notes may take of the agent's instructions, in bytes. They hold all notes of a person many times over. */
+const MOST_BYTES_TOLD = 100_000;
+/** The same for a model that reads very little at once. */
+const LEAST_BYTES_TOLD = 8_000;
+/** Of a longer note the agent gets the beginning at first, when not all of them have room whole. */
+const LONG_NOTE_CHARS = 2_000;
+const TOOL_ANSWER_CHARS = 40_000;
+const NOTES_TOOL = 'owner_notes_list';
+
+const asNote = (row: NoteRow): OwnerProfileNote => ({
+  id: row.id,
+  section: row.section as OwnerNoteSection,
+  text: row.text,
+  disclosure: row.disclosure as OwnerDisclosurePolicy,
+  ...(row.provenance ? { provenance: row.provenance } : {}),
+  ...(row.deleted_at !== null ? { deletedAt: row.deleted_at } : {}),
+  createdAt: row.created_at,
+});
+
+const asLine = (section: string, text: string): string => `[${section}] ${text}`;
+/** What a line has beside the section and the text, with the line break. */
+const LINE_FRAME_BYTES = 4;
+/** The beginning of a long note, with how the agent reads the rest: with its tool, or in the file that holds all notes. */
+const asShortLine = ({ id, section, text }: OwnerProfileNote, file?: string): string =>
+  asLine(section, textPiece(text, 0, LONG_NOTE_CHARS, (next) => (
+    file === undefined ? `The rest: \`${NOTES_TOOL}\` with id ${id} and offset ${next}.` : `The whole note is in ${file}.`
+  )));
+
+const bytesOf = (notes: readonly { readonly bytes: number }[]): number => notes.reduce((sum, { bytes }) => sum + bytes, 0);
+
+function whereOf({ section, disclosure, includeDeleted }: NoteFilter): { readonly where: string; readonly values: string[] } {
+  const parts = [
+    ...(includeDeleted ? [] : ['deleted_at IS NULL']),
+    ...(section ? ['section = ?'] : []),
+    ...(disclosure ? ['disclosure = ?'] : []),
+  ];
+  return {
+    where: parts.length > 0 ? `WHERE ${parts.join(' AND ')}` : '',
+    values: [...(section ? [section] : []), ...(disclosure ? [disclosure] : [])],
+  };
 }
 
 const POSTAL_ADDRESS_RE = /\b\d{1,6}(?:\s+[A-Za-z0-9.'-]{1,40}){1,6}\s+(?:st|street|ave|avenue|rd|road|blvd|boulevard|dr|drive|ln|lane|ct|court|way|pl|place|pkwy|parkway|cir|circle|hwy|highway|terrace)\b/i;
@@ -446,8 +509,8 @@ export interface OwnerProfileStoreOptions {
 export class OwnerProfileStore {
   /** Called when the profile or a note changes. */
   onListChanged: (() => void) | undefined;
-  /** Which chats may change the profile. */
-  private readonly writers: ReturnType<typeof chatsOf>;
+  /** Which chats may change the profile, and whose agent may read the notes with its tool. */
+  readonly chats: ReturnType<typeof chatsOf>;
 
   constructor(
     private readonly db: Database,
@@ -466,7 +529,7 @@ export class OwnerProfileStore {
       );
     `);
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_owner_notes_section ON mod_owner_profile_notes(section, created_at DESC)');
-    this.writers = chatsOf({
+    this.chats = chatsOf({
       ...options,
       // Without a chat it is the owner who writes.
       isNonOwnerSession: (id) => id !== '' && options?.isNonOwnerSession?.(id) === true,
@@ -507,7 +570,7 @@ export class OwnerProfileStore {
     readonly aliases?: readonly string[] | undefined;
     readonly sessionId?: string | undefined;
   }): OwnerProfile {
-    this.writers.ofCall(input.sessionId);
+    this.chats.ofCall(input.sessionId);
     const stored = this.get();
     const field = (value: string | undefined, kept: string | undefined): string | undefined =>
       value === undefined ? kept : (value.trim() || undefined);
@@ -574,7 +637,7 @@ export class OwnerProfileStore {
     readonly provenance?: string | undefined;
     readonly sessionId?: string | undefined;
   }): OwnerProfileNote {
-    this.writers.ofCall(input.sessionId);
+    this.chats.ofCall(input.sessionId);
     const id = `onote_${randomUUID().slice(0, 10)}`;
     const text = input.text.trim();
     if (!text) throw new Error('Owner note text cannot be empty');
@@ -592,29 +655,73 @@ export class OwnerProfileStore {
     return { id, section: input.section, text, disclosure, ...(provenance ? { provenance } : {}), createdAt };
   }
 
-  listNotes(options?: { readonly section?: OwnerNoteSection | undefined; readonly includeDeleted?: boolean | undefined }): OwnerProfileNote[] {
-    const rows = this.db.query<
-      { id: string; section: string; text: string; disclosure: string; provenance: string | null; deleted_at: number | null; created_at: number },
-      [string | null, string | null]
-    >(
+  /** One page of the notes, the newest first, and how many there are in all. */
+  pageOfNotes(
+    { limit = NOTES_PER_CALL, offset = 0, ...which }: NoteFilter & { readonly limit?: number | undefined; readonly offset?: number | undefined } = {},
+  ): { readonly notes: readonly OwnerProfileNote[]; readonly total: number } {
+    const { where, values } = whereOf(which);
+    const total = this.db.query<{ c: number }, string[]>(`SELECT COUNT(*) AS c FROM mod_owner_profile_notes ${where}`).get(...values)?.c ?? 0;
+    // Sorted without the texts, which can be long
+    const rows = this.db.query<NoteRow, (string | number)[]>(
       `SELECT * FROM mod_owner_profile_notes
-       WHERE (? IS NULL OR section = ?) ${options?.includeDeleted ? '' : 'AND deleted_at IS NULL'}
-       ORDER BY created_at DESC, rowid DESC LIMIT 200`,
-    ).all(options?.section ?? null, options?.section ?? null);
-    return rows.map((r) => ({
-      id: r.id,
-      section: r.section as OwnerNoteSection,
-      text: r.text,
-      disclosure: r.disclosure as OwnerDisclosurePolicy,
-      ...(r.provenance ? { provenance: r.provenance } : {}),
-      ...(r.deleted_at !== null ? { deletedAt: r.deleted_at } : {}),
-      createdAt: r.created_at,
-    }));
+       WHERE rowid IN (SELECT rowid FROM mod_owner_profile_notes ${where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?)
+       ORDER BY created_at DESC, rowid DESC`,
+    ).all(...values, limit, offset);
+    return { notes: rows.map(asNote), total };
+  }
+
+  /** A note the agent is told, by its id. */
+  openNote(id: string): OwnerProfileNote | undefined {
+    const row = this.db.query<NoteRow, [string]>(
+      "SELECT * FROM mod_owner_profile_notes WHERE id = ? AND deleted_at IS NULL AND disclosure = 'open'",
+    ).get(id);
+    return row ? asNote(row) : undefined;
+  }
+
+  /** How long each of the notes is, the newest first. */
+  private lengthsOf(which: NoteFilter): readonly { readonly chars: number; readonly bytes: number }[] {
+    const { where, values } = whereOf(which);
+    return this.db.query<{ chars: number; bytes: number }, string[]>(
+      `SELECT LENGTH(text) AS chars, LENGTH(section) + LENGTH(CAST(text AS BLOB)) + ${LINE_FRAME_BYTES} AS bytes
+       FROM mod_owner_profile_notes ${where} ORDER BY created_at DESC, rowid DESC`,
+    ).all(...values);
+  }
+
+  /** What the notes may take of the instructions of a model that reads `window` tokens at once: with a byte for each, about a quarter of that. */
+  bytesToldTo(window = MOST_BYTES_TOLD): number {
+    return Math.max(LEAST_BYTES_TOLD, Math.min(MOST_BYTES_TOLD, window));
+  }
+
+  /** Whether every note the agent is told stands whole in its instructions, without `room` whatever its model. */
+  hasRoomForAll(room = LEAST_BYTES_TOLD): boolean {
+    return bytesOf(this.lengthsOf({ disclosure: 'open' })) <= room;
+  }
+
+  /**
+   * The notes as lines, the newest first. When they take more than `room` bytes, what is left out is named, and how the
+   * agent reads it: with its tool, or in `file`.
+   */
+  private noteLines(which: NoteFilter, room: number, file?: string): string[] {
+    const lengths = this.lengthsOf(which);
+    const areWhole = bytesOf(lengths) <= room;
+    let left = room;
+    const firstWithoutRoom = areWhole ? -1 : lengths.findIndex(({ chars, bytes }) => {
+      left -= bytes * Math.min(1, LONG_NOTE_CHARS / Math.max(1, chars));
+      return left < 0;
+    });
+    const told = firstWithoutRoom < 0 ? lengths.length : firstWithoutRoom;
+    const lines = this.pageOfNotes({ ...which, limit: told }).notes.map((note) => (areWhole ? asLine(note.section, note.text) : asShortLine(note, file)));
+    if (told === lengths.length) return lines;
+    return [
+      ...lines,
+      `[These are the newest ${told} of ${lengths.length} notes about the user. The others count just as much: unless you know them already, `
+        + `read them ${file === undefined ? `with \`${NOTES_TOOL}\` from offset ${told} on` : `in ${file}`} before you answer.]`,
+    ];
   }
 
   /** Soft-delete the most recent note (or a specific note by ID) for instant `owner.undo`. */
   undoNote(noteId?: string, sessionId?: string): { readonly undoneId: string | null } {
-    this.writers.ofCall(sessionId);
+    this.chats.ofCall(sessionId);
     const targetId = noteId
       ?? this.db.query<{ id: string }, []>(
         'SELECT id FROM mod_owner_profile_notes WHERE deleted_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1',
@@ -637,11 +744,15 @@ export class OwnerProfileStore {
    *   contact PII (`displayName`, `email`, `phone`) or closed notes unless explicitly
    *   requested via `includeIdentity: true` / `includeClosedNotes: true` for direct admin
    *   inspection.
+   * - `noteBytes` is for the agent's instructions: what the notes may take of them. Without it all are there, whole.
+   *   An outside program doesn't have the tool for the others, so it gets the name of the file that holds them all.
    */
   buildOwnerContextBlock(options?: {
     readonly disclosure?: OwnerDisclosurePolicy | undefined;
     readonly includeClosedNotes?: boolean | undefined;
     readonly includeIdentity?: boolean | undefined;
+    readonly noteBytes?: number | undefined;
+    readonly notesFile?: string | undefined;
   }): string {
     const policy = options?.disclosure ?? 'open';
     if (policy === 'closed') {
@@ -660,13 +771,7 @@ export class OwnerProfileStore {
         if (profile.phone) lines.push(`Phone: ${profile.phone}`);
       }
     }
-    const notes = this.listNotes();
-    for (const n of notes) {
-      if (n.disclosure === 'closed' && !options?.includeClosedNotes) {
-        continue;
-      }
-      lines.push(`[${n.section}] ${n.text}`);
-    }
+    lines.push(...this.noteLines(options?.includeClosedNotes ? {} : { disclosure: 'open' }, options?.noteBytes ?? Infinity, options?.notesFile));
     return lines.join('\n');
   }
 
@@ -758,7 +863,7 @@ export class OwnerProfileStore {
     readonly provenance?: string | undefined;
     readonly sessionId?: string | undefined;
   }): Promise<OwnerProfileNote & { readonly classification?: { readonly isProfileFact: boolean; readonly isPostalAddress: boolean; readonly postalAddressUncertain?: boolean | undefined } | undefined }> {
-    this.writers.ofCall(input.sessionId);
+    this.chats.ofCall(input.sessionId);
     const classification = this.options?.judgmentPort?.()
       ? await this.classifyNoteCandidate(input.text)
       : undefined;
@@ -858,6 +963,50 @@ export class OwnerProfileStore {
   }
 }
 
+/** How the agent reads the notes that have no room in its instructions. It never gets one that it isn't told. */
+function registerNotesTool(ctx: ModuleContext, getStore: () => OwnerProfileStore): void {
+  ctx.registerTool?.({
+    name: NOTES_TOOL,
+    description: 'The notes about the user, the newest first. Your instructions hold them as far as there is room, and say when there are more. '
+      + 'The answer says how many there are; offset goes on after those already seen. id reads one note whole.',
+    riskClass: 'read',
+    inputSchema: z.object({
+      offset: z.number().int().nonnegative().optional(),
+      id: z.string().optional().describe('Read this note instead; offset then counts its characters'),
+    }),
+    // It is offered when it has something to add
+    whyWithheld: (_sessionId, input) => (input === undefined && getStore().hasRoomForAll() ? 'Your instructions hold every note about the user.' : undefined),
+    activityLabel: (input) => ((input as { readonly id?: unknown } | undefined)?.id ? 'Reading a note about you' : 'Reading the notes about you'),
+    execute: async (input, toolCtx) => {
+      const store = getStore();
+      const { refusal } = store.chats.ofTool(toolCtx?.sessionId);
+      if (refusal !== undefined) return { output: refusal, isError: true };
+      const { offset = 0, ...asked } = input as { readonly offset?: number; readonly id?: string };
+      const id = asked.id?.trim();
+      if (id) {
+        const note = store.openNote(id);
+        if (!note) return { output: `There is no note with the id ${id}.`, isError: true };
+        return { output: asLine(note.section, textPiece(note.text, offset, TOOL_ANSWER_CHARS)) };
+      }
+      const { notes, total } = store.pageOfNotes({ disclosure: 'open', limit: MOST_NOTES_PER_CALL, offset });
+      if (notes.length === 0) return { output: total === 0 ? 'There are no notes about the user.' : `No more notes, there are ${total}.` };
+      const lines: string[] = [];
+      let room = TOOL_ANSWER_CHARS;
+      for (const note of notes) {
+        const line = `- ${asShortLine(note)}`;
+        room -= line.length + 1;
+        if (room < 0 && lines.length > 0) break;
+        lines.push(line);
+      }
+      const next = offset + lines.length;
+      return {
+        output: `Notes ${offset + 1}-${next} of ${total}, the newest first.${next < total ? ` The next ones: offset ${next}.` : ''}\n\n${lines.join('\n')}`,
+        detail: `${offset + 1}-${next} of ${total} notes`,
+      };
+    },
+  });
+}
+
 export function createOwnerProfileModule(
   db: Database,
   onStoreReady?: (store: OwnerProfileStore | null) => void,
@@ -926,12 +1075,14 @@ export function createOwnerProfileModule(
       ctx.registerRpc({
         method: 'owner.notes.list',
         riskClass: 'admin',
-        description: 'List active sectioned owner profile notes',
+        description: 'List owner profile notes page by page, the newest first, with how many there are',
         inputSchema: z.object({
           section: z.enum(['preferences', 'relationships', 'routines', 'work', 'addresses', 'general']).optional(),
           includeDeleted: z.boolean().optional(),
+          limit: z.number().int().positive().max(MOST_NOTES_PER_CALL).optional(),
+          offset: z.number().int().nonnegative().optional(),
         }).optional(),
-        handler: async (p) => ({ notes: getStore().listNotes(p) }),
+        handler: async (p) => getStore().pageOfNotes(p),
       });
       ctx.registerRpc({
         method: 'owner.undo',
@@ -965,6 +1116,7 @@ export function createOwnerProfileModule(
         inputSchema: z.object({ text: z.string() }),
         handler: async (p) => ({ anonymized: getStore().anonymizeForExport(p.text) }),
       });
+      registerNotesTool(ctx, getStore);
     },
     dispose() {
       onStoreReady?.(null);

@@ -2314,6 +2314,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return Boolean(row);
   }
 
+  /** The settings whose names begin so, by the rest of the name. */
+  settingsBelow(prefix: string): ReadonlyMap<string, unknown> {
+    const rows = this.db
+      .query<{ key: string; value_json: string }, [string, string]>('SELECT key, value_json FROM settings WHERE key > ? AND key < ?')
+      .all(prefix, `${prefix}\u{10FFFF}`);
+    return new Map(rows.map((row) => [row.key.slice(prefix.length), JSON.parse(row.value_json) as unknown]));
+  }
+
   setSetting(key: string, value: unknown): void {
     this.db.query('INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)')
       .run(key, JSON.stringify(value), Date.now());

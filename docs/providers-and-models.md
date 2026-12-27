@@ -64,7 +64,9 @@ Connections are kept in `~/.goodvibes/v4/providers.json` (JSON array or `{ "prov
 
 ### Finding a Model
 
-Opening `/model` shows the providers first: the ones that are ready (with a key or a sign-in), then the others. **Several Providers** holds the models that more than one of them has.
+The models you pinned stand first, then those you chose last for a chat. The service keeps both, so they are the same in the terminal, the web app and the desktop app, and on every machine of a [group](web-desktop-and-remote.md#multi-machine-cluster-mesh--power-management). In the web app, the pin beside a model pins it and takes that back; in the terminal, `→` or a click on **pin** does.
+
+Below them, `/model` shows the providers: the ones that are ready (with a key or a sign-in), then the others. **Several Providers** holds the models that more than one of them has.
 
 - Press `Enter` on a provider to see its models (`Esc` or `←` goes back to the providers).
 - Start typing at any time to search in all of them. What is found stands in three groups:

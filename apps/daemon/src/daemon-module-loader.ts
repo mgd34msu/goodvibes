@@ -577,6 +577,7 @@ export function populateOptInCatalog(deps: {
     onClusterStateMutated: (method) => {
       // Before the group's list takes the place of the one here. The rules of this machine alone would wipe the group's.
       if (method === 'cluster.group.join') authoritySync.bringNeverRunRules();
+      if (method === 'cluster.group.join' || method === 'cluster.group.create') authoritySync.bringModels();
       authoritySync.applyClusterStateToLocal();
       if (method === 'cluster.group.create') {
         if (policy.listNeverRunPatterns().length > 0) {

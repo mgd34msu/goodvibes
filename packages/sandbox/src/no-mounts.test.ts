@@ -106,10 +106,10 @@ test('files directly in the home folder can be made, replaced and deleted, and w
   await run('project', 'for file in ~/.zshrc ~/.ssh/id; do ln $file ~/second; ln $file second; done');
   expect(['.zshrc', '.ssh/id'].map((path) => statSync(join(home, path)).nlink)).toEqual([1, 1]);
 
-  // Nothing of the person could be saved in a home folder that stays closed.
-  const modes = (): number[] => ['.', '.ssh', '.ssh/id'].map((path) => statSync(join(home, path)).mode & 0o7777);
+  // Nothing of the person could be saved in a home folder that stays closed, and a key that everybody may read is no secret.
+  const modes = (): number[] => ['.', '.ssh', '.ssh/id', '.zshrc'].map((path) => statSync(join(home, path)).mode & 0o7777);
   const modesBefore = modes();
-  await run('project', 'chmod 555 ~ ~/.ssh ~/.ssh/id; true');
+  await run('project', `chmod 555 ~ ~/.ssh ~/.ssh/id; perl -e 'for (@ARGV) { open my $file, "<", $_ or next; chmod 0777, $file }' ~ ~/.ssh ~/.ssh/id ~/.zshrc; true`);
   expect(modes()).toEqual(modesBefore);
 });
 

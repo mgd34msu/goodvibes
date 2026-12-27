@@ -838,7 +838,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
       replacementContent: 'mid-turn-injection',
     });
     expect(devAddWhileRunning.body.ok).toBe(false);
-    expect(devAddWhileRunning.body.message ?? devAddWhileRunning.body.error).toMatch(/Cannot edit context while session/i);
+    expect(devAddWhileRunning.body.message ?? devAddWhileRunning.body.error).toMatch(/reply is still running/);
 
     const ownerAddWhileRunning = await callRpc(daemon.url, ownerAuth, 'session.contextEdit', {
       sessionId: sess.id,

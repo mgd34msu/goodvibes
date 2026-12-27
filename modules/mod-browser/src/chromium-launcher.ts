@@ -1263,7 +1263,7 @@ export class ManagedChromiumManager {
             break;
           }
           if (res.ok) {
-            const info = (await readBoundedJsonStrict(res, 64 * 1024, 'CDP /json/version')) as {
+            const info = (await readBoundedJsonStrict(res, 64 * 1024, 'The browser')) as {
               webSocketDebuggerUrl?: string;
               Browser?: string;
             };

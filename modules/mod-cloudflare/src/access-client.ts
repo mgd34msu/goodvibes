@@ -879,7 +879,7 @@ export class CloudflareAccessJwtVerifier {
         );
       }
 
-      const rawText = await readBoundedTextStrict(resp, MAX_ACCESS_JWKS_BYTES, 'Cloudflare Access JWKS');
+      const rawText = await readBoundedTextStrict(resp, MAX_ACCESS_JWKS_BYTES, 'The answer of Cloudflare');
       let parsed: unknown;
       try {
         parsed = JSON.parse(rawText);

@@ -9,7 +9,7 @@ export function* chatAsMarkdown(
   const lines = [`# ${yield* clean(session.title)}`, ''];
   for (const m of messages) {
     if (holdsOnlyStarted(m)) continue;
-    lines.push(`## ${m.role.toUpperCase()}`, '');
+    lines.push(`## ${m.isSummary ? 'SUMMARY FOR THE MODEL' : m.role.toUpperCase()}`, '');
     if (m.thinking) lines.push('<details><summary>Thinking</summary>', '', yield* clean(m.thinking), '', '</details>', '');
     lines.push(yield* clean(m.content), '');
     for (const t of m.tools ?? []) lines.push(`- **${yield* clean(t.toolName)}** (${t.status}): ${yield* clean(t.label)}`);

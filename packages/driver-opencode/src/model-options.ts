@@ -19,7 +19,7 @@ const MAX_AGENTS_JSON_BYTES = 1024 * 1024;
 export async function readAgentOption(server: OpenCodeServer): Promise<readonly ModelOption[]> {
   const response = await requestOpenCode(server, 'GET', '/agent');
   if (!response.ok) throw new Error(`OpenCode did not list its agents (${await refusalOf(response)}).`);
-  const agents = await readBoundedJsonStrict(response, MAX_AGENTS_JSON_BYTES, 'OpenCode agents');
+  const agents = await readBoundedJsonStrict(response, MAX_AGENTS_JSON_BYTES, 'OpenCode');
   const names: string[] = [];
   const choices = (Array.isArray(agents) ? agents : []).flatMap((entry: unknown): ModelChoice[] => {
     if (entry === null || typeof entry !== 'object') return [];

@@ -23,6 +23,7 @@ export {
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   TooLargeError,
+  UnreadableAnswerError,
   wasConnectionLost,
   wasNeverSent,
   type DnsLookupFn,

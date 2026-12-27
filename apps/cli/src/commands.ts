@@ -2051,7 +2051,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'templates',
       category: 'modules',
-      summary: 'Prompt templates: see, fill in or delete one',
+      summary: 'Prompt templates: see, fill in, change or delete one',
       usage: '/templates [list|render <nameOrId> [--project <projectId>] [k=v...]|delete <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'render', 'delete'] : []),
       async run(args, ctx) {

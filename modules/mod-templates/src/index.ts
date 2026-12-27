@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { chatsOf, defineModule, type GoodVibesModule, MOD_TEMPLATES_DDL } from '@goodvibes/contracts';
+import { chatsOf, defineModule, type GoodVibesModule, MOD_TEMPLATES_DDL, RefusedError } from '@goodvibes/contracts';
 import { textsInHead } from '@goodvibes/contracts/file-head';
 import { rebuildTableSafely, runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
@@ -199,6 +199,9 @@ interface ComposeTemplateBudget {
   readonly maxOutputChars: number;
 }
 
+/** Takes in another template by its name. */
+const TEMPLATE_INCLUDE_RE = /\{\{\s*template:([^}{]+)\}\}/g;
+
 const TEMPLATE_TOKEN_RE =
   /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}|\$\{@:(\d+)\}|\$\{(\d+):-([^}{]*)\}|\$\{([A-Za-z_][A-Za-z0-9_-]*):-([^}{]*)\}|\$([@*])|\$(\d+)/g;
 
@@ -221,7 +224,7 @@ function composeTemplateBody(
 
   // 2. Recursive `{{template:name}}` inline composition (bounded to maxDepth, cycle-checked, expansion & size budgeted, WITHOUT substituting values)
   if (!resolveTemplate || depth >= maxDepth) return stripped;
-  return stripped.replace(/\{\{\s*template:([^}{]+)\}\}/g, (match, refName: string) => {
+  return stripped.replace(TEMPLATE_INCLUDE_RE, (match, refName: string) => {
     const trimmed = refName.trim();
     if (visiting.has(trimmed)) {
       throw new Error(`Circular template include detected: "${trimmed}"`);
@@ -416,13 +419,38 @@ export class TemplateStore {
     }
   }
 
+  /** The templates that take one in go on doing so when it has got another name. */
+  private followName(from: string, { id, name, projectId }: { readonly id: string; readonly name: string; readonly projectId: string }): void {
+    // A name with one of these can't be taken in
+    if (/[{}]/.test(name)) return;
+    // In a project that has one of its own by either name, that one is meant
+    const takers = this.db.query<{ id: string; body: string }, [string, string, string, string, string, string]>(`
+      SELECT id, body FROM mod_templates AS taker
+      WHERE id != ? AND instr(body, 'template:') > 0 AND (? = '' OR project_id = ?)
+        AND NOT EXISTS (
+          SELECT 1 FROM mod_templates AS own
+          WHERE own.project_id = taker.project_id AND own.project_id != ? AND own.name IN (?, ?)
+        )
+    `).all(id, projectId, projectId, projectId, from, name);
+    for (const taker of takers) {
+      const body = taker.body.replace(TEMPLATE_INCLUDE_RE, (whole, taken: string) => (taken.trim() === from ? `{{template:${name}}}` : whole));
+      if (body !== taker.body) this.db.query('UPDATE mod_templates SET body = ?, updated_at = updated_at + 1 WHERE id = ?').run(body, taker.id);
+    }
+  }
+
+  /** Refuses to replace another text than the one that is known, unless it is told to. */
   save(input: {
+    /** The one that is changed. */
     readonly id?: string | undefined;
     readonly name: string;
     readonly body: string;
     readonly scope?: TemplateScope | undefined;
     readonly projectId?: string | undefined;
     readonly sessionId?: string | undefined;
+    /** Another template that has this name goes. */
+    readonly replace?: boolean | undefined;
+    /** The `updatedAt` it had when it was opened. */
+    readonly updatedAt?: number | undefined;
   }): TemplateRecord {
     this.chats.ofCall(input.sessionId);
     const name = input.name.trim();
@@ -443,37 +471,45 @@ export class TemplateStore {
       throw new Error(`Template id exceeds maximum length (${MAX_TEMPLATE_ID_CHARS} chars)`);
     }
 
-    const existingByScopeName = this.db.query<{ id: string }, [string, string, string]>(
-      'SELECT id FROM mod_templates WHERE scope = ? AND project_id = ? AND name = ?',
+    const named = this.db.query<RawTemplateRow, [string, string, string]>(
+      'SELECT id, name, scope, project_id, body, updated_at FROM mod_templates WHERE scope = ? AND project_id = ? AND name = ?',
     ).get(scope, projectId, name);
-    if (requestedId && existingByScopeName && existingByScopeName.id !== requestedId) {
-      throw new Error(`Template name "${name}" is already owned by template "${existingByScopeName.id}"`);
+    const id = requestedId || named?.id || `tpl_${randomUUID().slice(0, 10)}`;
+    const before = named?.id === id
+      ? named
+      : this.db.query<RawTemplateRow, [string]>('SELECT id, name, scope, project_id, body, updated_at FROM mod_templates WHERE id = ?').get(id);
+    if (before && (before.scope !== scope || before.project_id !== projectId)) {
+      throw new Error(
+        `Refused cross-scope template update for "${id}": template belongs to scope="${before.scope}" projectId="${before.project_id}"`,
+      );
     }
-
-    const id = requestedId || existingByScopeName?.id || `tpl_${randomUUID().slice(0, 10)}`;
-    const existingById = this.db.query<{ id: string; scope: string; project_id: string }, [string]>(
-      'SELECT id, scope, project_id FROM mod_templates WHERE id = ?',
-    ).get(id);
-    if (existingById) {
-      if (existingById.scope !== scope || existingById.project_id !== projectId) {
-        throw new Error(
-          `Refused cross-scope template update for "${id}": template belongs to scope="${existingById.scope}" projectId="${existingById.project_id}"`,
-        );
-      }
-    } else {
+    // Saved a second time after the answer to the first was lost, nothing is replaced
+    const isSame = before?.name === name && before.body === input.body;
+    if (named && !input.replace && (requestedId ? named.id !== id : !isSame)) {
+      throw new RefusedError('NAME_TAKEN', `There is already a template named "${name}".`);
+    }
+    if (before && !isSame && input.updatedAt !== undefined && input.updatedAt !== before.updated_at) {
+      throw new RefusedError('CHANGED_SINCE', `The template "${before.name}" was changed after you opened it.`);
+    }
+    if (!before) {
       const count = this.db.query<{ cnt: number }, []>('SELECT COUNT(*) AS cnt FROM mod_templates').get()?.cnt ?? 0;
       if (count >= MAX_STORED_TEMPLATES) {
         throw new Error(`Maximum template limit (${MAX_STORED_TEMPLATES}) reached`);
       }
     }
-    const updatedAt = Date.now();
-    this.db.query(`
-      INSERT INTO mod_templates (id, name, scope, project_id, body, updated_at) VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        name = excluded.name,
-        body = excluded.body,
-        updated_at = excluded.updated_at
-    `).run(id, name, scope, projectId, input.body, updatedAt);
+    // Always a later one, since it says whether a template was changed
+    const updatedAt = Math.max(Date.now(), (before?.updated_at ?? 0) + 1);
+    this.db.transaction(() => {
+      if (named && named.id !== id) this.db.query('DELETE FROM mod_templates WHERE id = ?').run(named.id);
+      this.db.query(`
+        INSERT INTO mod_templates (id, name, scope, project_id, body, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          body = excluded.body,
+          updated_at = excluded.updated_at
+      `).run(id, name, scope, projectId, input.body, updatedAt);
+      if (before && before.name !== name) this.followName(before.name, { id, name, projectId });
+    })();
     this.onListChanged?.();
 
     const globalExists = scope === 'project' && Boolean(
@@ -630,9 +666,11 @@ export function createTemplatesModule(
       ctx.registerRpc({
         method: 'templates.save',
         riskClass: 'write',
-        description: 'Save a global or project-scoped prompt template',
+        description: 'Save a global or project-scoped prompt template, or change the one with this id. A name that another one has is refused, unless replace puts this one in its place; with the updatedAt it was read with, one that was changed since is refused too',
         inputSchema: z.object({
           id: z.string().trim().min(1).max(MAX_TEMPLATE_ID_CHARS).optional(),
+          replace: z.boolean().optional(),
+          updatedAt: z.number().int().optional(),
           name: z.string().trim().min(1).max(MAX_TEMPLATE_NAME_CHARS),
           body: z.string().min(1).max(MAX_TEMPLATE_OUTPUT_CHARS),
           scope: z.enum(['global', 'project']).optional(),

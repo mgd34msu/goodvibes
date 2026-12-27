@@ -47,6 +47,7 @@ import {
 import { createContainedKeychainRunner, endSignals, keepLauncher, launchDetachedCommand, removeTreeSync } from '@goodvibes/sandbox';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { withWayOut } from './host-keys.ts';
+import { noteWaitingCommand } from './waiting-note.ts';
 
 export interface DiscoveryFile {
   readonly pid?: number | undefined;
@@ -1626,18 +1627,22 @@ export async function bootstrapDaemonConnection(input: {
   return { wsUrl, token, embeddedDaemon, ephemeralStandaloneDir };
 }
 
-/** Connect to the running daemon (or an embedded daemon when configured), execute one or more RPCs within a single shared session, and disconnect cleanly. */
+/**
+ * Connect to the running daemon (or an embedded daemon when configured), execute one or more RPCs within a single shared session, and disconnect cleanly.
+ * `errOut` gets a line for what takes long, which Ctrl+C stops then.
+ */
 export async function withDaemonRpcSession<T>(
   input: {
     readonly standalone: boolean;
     readonly dataDir: string;
+    readonly errOut: (text: string) => void;
     readonly standaloneDaemonOptions?: DaemonOptions | undefined;
     readonly requireLiveDaemon?: boolean | undefined;
     readonly reconnect?: boolean | undefined;
   },
   fn: (callRpc: <R>(method: string, params: Record<string, unknown>) => Promise<R>) => Promise<T>,
 ): Promise<T> {
-  const { standalone, dataDir, standaloneDaemonOptions, requireLiveDaemon, reconnect } = input;
+  const { standalone, dataDir, errOut, standaloneDaemonOptions, requireLiveDaemon, reconnect } = input;
   if (requireLiveDaemon && !standalone && !standaloneDaemonOptions) {
     if (!await runningService(dataDir)) {
       throw new Error('GoodVibes is not running. Start it with `goodvibes serve`, or add --standalone.');
@@ -1649,6 +1654,7 @@ export async function withDaemonRpcSession<T>(
     standaloneDaemonOptions,
   });
   const client = new GoodVibesClient({ wsUrl: conn.wsUrl, token: conn.token, reconnect: reconnect ?? false, compact: true });
+  noteWaitingCommand(client, errOut);
   try {
     await client.connect();
     return await fn(<R>(method: string, params: Record<string, unknown>) => client.call<R>(method, params));
@@ -1668,6 +1674,7 @@ export async function invokeOneShotDaemonRpc<T>(input: {
   readonly params: Record<string, unknown>;
   readonly standalone: boolean;
   readonly dataDir: string;
+  readonly errOut: (text: string) => void;
   readonly standaloneDaemonOptions?: DaemonOptions | undefined;
   readonly requireLiveDaemon?: boolean | undefined;
   readonly reconnect?: boolean | undefined;

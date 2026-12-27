@@ -461,7 +461,8 @@ export class SshService {
     if (this.isDefaultRunner || this.options?.dnsLookupFn) {
       addresses = await addressesOf(host, this.options?.dnsLookupFn, stop);
     }
-    const hostKeyAlias = await this.keys.nameFor(host, r.port);
+    const hostKeyAlias = await this.keys.nameFor(host, r.port, stop);
+    stop?.throwIfAborted();
     this.assertNotDisposed();
 
     const options: string[] = [

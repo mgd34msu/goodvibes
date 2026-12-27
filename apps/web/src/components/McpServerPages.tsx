@@ -64,12 +64,13 @@ export function McpServerPages({ client, isConnected, changes, sessionId, httpBa
           : (
             <select
               className="gv-select"
+              data-opens-panel
               aria-label="Page to open"
               value={open ? keyOf(open) : ''}
               onChange={(event) => setOpen(pages.find((page) => keyOf(page) === event.target.value))}
             >
               <option value="">Choose a page…</option>
-              {open && !pages.some((page) => keyOf(page) === keyOf(open)) && <option value={keyOf(open)}>{open.uri} ({open.server}, not connected)</option>}
+              {open && !pages.some((page) => keyOf(page) === keyOf(open)) && <option value={keyOf(open)}>{open.title ?? open.uri} ({open.server}, not connected)</option>}
               {pages.map((page) => <option key={keyOf(page)} value={keyOf(page)}>{page.title} ({page.server})</option>)}
             </select>
           )}

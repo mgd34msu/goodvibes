@@ -796,7 +796,7 @@ export function handleProvidersModalKey(
       void signOutOfProgramAccount(tui, actions, wm, focused);
       return;
     }
-    if (!focused.subscriptionProvider && focused.localOnly) {
+    if (focused.localOnly && !focused.keyPlace) {
       wm.statusNotice = `${focused.displayName} runs on this computer and has no key`;
       actions.renderNow();
       return;
@@ -968,10 +968,6 @@ export function handleProvidersModalKey(
       signInToProgram(tui, actions, wm, focused);
     } else if (focused.subscriptionProvider) {
       actions.startSubscriptionAuthFlow(wm, focused.subscriptionProvider);
-    } else if (focused.localOnly) {
-      void actions.openWorkspaceModal('model', { initialQuery: focused.id }).catch((err) => {
-        if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
-      });
     } else {
       // Invalidate any in-flight OAuth start/poll and any concurrent openWorkspaceModal RPC before
       // entering masked `set-key` mode so stale callbacks can never flip `wm.mode` or swap modals mid-keystroke.

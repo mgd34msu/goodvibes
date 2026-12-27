@@ -23,7 +23,7 @@ export interface SavedHost {
 /** What a host is called, and where it is. */
 export type NamedHost = Pick<SavedHost, 'id' | 'label' | 'url'>;
 
-/** What this computer signs in to a saved host with. It was given for one address and goes to no other. */
+/** What this computer signs in to a saved host with. */
 export interface HostKey {
   readonly token: string;
   /** What the other computer calls this one, when the key comes from a pairing. */
@@ -61,12 +61,6 @@ export const removedBy = (host: Pick<SavedHost, 'label'>, hasOtherWay = false): 
   `${quoted(host)} has removed this computer. ${hasOtherWay
     ? 'There is another way to it, so what you typed there is kept.'
     : 'What was kept here of its chats is deleted. To go there again, it needs a new pairing code from there.'}`;
-
-/** The key without its address, as long as the host is still at that one. */
-export function keyForAddress(host: NamedHost, { address, ...key }: HostKey & { readonly address?: string | undefined }): HostKey {
-  if (address === undefined || address === host.url) return key;
-  throw new HostNotPairedError(host, `The address of ${quoted(host)} has changed since this computer was paired with it. It needs a new pairing code from there.`);
-}
 
 /** The code in what was typed or pasted, which may be the whole link that the other computer shows. */
 export function readPairingCode(typed: string): { readonly code: string; readonly address?: string | undefined } {

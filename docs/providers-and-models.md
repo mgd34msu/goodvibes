@@ -22,7 +22,7 @@ A provider has one key or one sign-in; a new one takes its place. Keys are typed
 
 A key can also be in the environment GoodVibes was started with, as `OPENAI_API_KEY` for example. For models, GitHub and web search it comes before a stored one of the same name: the stored one counts once GoodVibes is started without the variable. The apps say so where you enter such a key and after you saved it, and the row of a provider names the variable or says that its key is stored in GoodVibes.
 
-A stored key goes only to the server it was stored for. The address of a provider can be set where GoodVibes is started, as `ANTHROPIC_BASE_URL` for example. When it is another one at a later start, or is gone, the stored key is not sent there: the reply and the row of the provider name both servers until you enter the key for the new one or start GoodVibes with the earlier address again. A model server on this computer is asked without the key then, as most need none. A key in the environment goes to the address in the environment.
+The address of a provider can be set where GoodVibes is started, as `ANTHROPIC_BASE_URL` for example. Its key is used there, whether it is stored or in the environment.
 
 Amazon Bedrock and Anthropic on Google Vertex need more than a key: a region, and Google Vertex also the ID of your Google Cloud project. Both are entered in the same place, under **Set it up** in the web app and with `Enter` in `/providers`. Under each field stands what is used now. What you enter there comes before the variables that other programs read as well (`AWS_REGION`, `GOOGLE_CLOUD_LOCATION`, `GOOGLE_CLOUD_PROJECT` and so on). Without either, the region is `us-east-1` or `global`, and the project is the one of the Google Cloud sign-in on this computer, if you use that and not a token. While the project is missing, or what was entered can't be a project or a region, the provider isn't ready, and its row and a failed reply say why. **Connection Settings** under the reply leads there, in the terminal app **Open the connection's settings**.
 
@@ -34,7 +34,7 @@ A proxy (LiteLLM and others) or a model server of your own is a connection. In t
 - A connection is saved at once, also when its server is off. GoodVibes then reads the list of models of the address. Until that is done the connection says that it is being checked, afterwards how many models it has, or why they could not be read. Type in the names of the models if there is no list.
 - Its models are in the model picker at once, as `<id>/<model>`. The id is made from the name when you add the connection and stays when you change the name.
 - **Test** asks the server whether it answers and takes the key. **Stop** ends a test that takes too long. **Edit** and **Remove** are beside it. Removing one deletes its key. Conversations with its models stay.
-- The key is stored encrypted, not in the file, and belongs to the server it was given for. When you change the address to another server, the key is not sent there, and the form says so. Change it back, and the key is used again.
+- The key is stored encrypted, not in the file. It stays when you change the address.
 
 The agent lists connections with `connections_list`, and adds, changes and removes them with `connections_change`. The second one counts as a network action at your autonomy level.
 

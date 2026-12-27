@@ -95,8 +95,6 @@ The table above is for GoodVibes' own agent. Another program gets its own mode f
 
 GoodVibes does not lock governance to a single vendor. You can point System One at hosted Jev or any self-hosted OpenAI-compatible decision model (`decision.baseUrl`, `decision.model`, `decision.lowStakesBaseUrl`, `decision.fallbacks`). You set its address, model, format and key, and the same for each fallback, under **Settings → Permissions → Decision model** in the web app and under **Decision Model** in `/settings` of the terminal app. The format says how the server is asked: as a decision model, as Laya, or as a chat model in the OpenAI format whose server says how sure it is of each word. **Test** asks it once and says what came of it, in the web app also before you save.
 
-A key belongs to the server it was given for and is sent to no other. With another address you give another key, or none if that server needs none. When you change back, the earlier key is used again.
-
 What the decision model decided is kept on this computer for 30 days, and what you allowed or refused yourself for good. How well it decides is shown under **Settings → Diagnostics → Measurements and decisions** in the web app and under **How well it decides…** on the page of the decision model in the terminal app. There you also set from how many decisions on you want to be told.
 
 The other computers of your group take over the decision model and its fallbacks, but not their keys: give each computer its own. A server that is on one computer alone, such as `localhost`, stays set on that computer only.

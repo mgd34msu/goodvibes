@@ -410,7 +410,7 @@ function accountOf(
   const { id } = spec;
   // A ChatGPT token is renewed every few days; the account inside it stays the same.
   const who = (id === 'openai-codex' ? extractChatGptAccountId(key) : undefined) ?? key;
-  const address = addressSet(spec, env)?.address;
+  const address = addressSet(spec, env);
   const chosen = settings.flatMap(({ key: name, value, from }) => (value === undefined || from === 'usual' ? [] : [`${name}=${value}`]));
   return { account: createHash('sha256').update([id, who, ...(address ? [address] : []), ...chosen].join('\n')).digest('hex').slice(0, 24) };
 }

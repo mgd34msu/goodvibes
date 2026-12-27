@@ -102,6 +102,7 @@ export { globAsData, grepAsData, SEARCH_RULES } from './search-as-data.ts';
 export { globFiles, grepFiles, type FoundFiles, type FoundMatches, type GlobInput, type GrepInput } from './search-tools.ts';
 export { NO_TEMPORARY_FILE } from './session-files.ts';
 export { HEAD_BYTES, showFile, wholeSize } from './shown-file.ts';
+export { readWebPage } from './web-page.ts';
 export { SEARCH_KEYS } from './web-search.ts';
 export { fromColumn, MAX_READ_OUTPUT_CHARS, rangeOf, showFolder, type ReadInput, type SomeLines } from './text-lines.ts';
 

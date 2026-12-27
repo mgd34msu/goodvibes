@@ -5,9 +5,9 @@ import {
   isRestrictedHost,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
-  readFittingText,
   requestUntilSilent,
 } from '@goodvibes/sandbox';
+import { readWebPage } from '@goodvibes/tools-core';
 import { CdpSessionClient } from './cdp-client.ts';
 import { KEPT_TEXT_CHARS } from './controller-actions.ts';
 import type { AttachedChildTarget, BrowserControllerHost } from './controller-host.ts';
@@ -16,7 +16,6 @@ import { PageBoxOpenError } from './page-box.ts';
 import {
   buildPageNetworkGuardScript,
   evaluateCdpInterceptedRequest,
-  extractTitleAndText,
   MAX_REDIRECTS,
   type BrowserPageSession,
 } from './url-guard.ts';
@@ -1428,11 +1427,10 @@ export async function openPageImpl(
     }
 
     if (!resp) throw new Error('Browser request failed');
-    const { title, text } = extractTitleAndText(await readFittingText(resp, 'The page'));
-
     const sanitizedUrl = new URL(currentUrl.toString());
     sanitizedUrl.username = '';
     sanitizedUrl.password = '';
+    const { title, text } = await readWebPage({ response: resp, url: sanitizedUrl.toString() }, stop ?? new AbortController().signal);
 
     const pageId = `page_${randomUUID().slice(0, 10)}`;
     const safeText = host.scrubForPage(text, pageId, normalizedSessionId);
@@ -1440,7 +1438,7 @@ export async function openPageImpl(
       pageId,
       ...(normalizedSessionId !== undefined ? { sessionId: normalizedSessionId } : {}),
       url: host.scrubForPage(sanitizedUrl.toString(), pageId, normalizedSessionId),
-      title: firstChars(host.scrubForPage(title, pageId, normalizedSessionId), 200),
+      title: firstChars(host.scrubForPage(title || 'Untitled page', pageId, normalizedSessionId), 200),
       textExcerpt: firstChars(safeText, KEPT_TEXT_CHARS),
       textLength: safeText.length,
       backend: 'fetch',

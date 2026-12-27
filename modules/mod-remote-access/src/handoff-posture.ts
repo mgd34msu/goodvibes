@@ -603,7 +603,7 @@ export async function detectTailscale(options?: {
   const runner = options?.runner ?? defaultTailscaleRunner(options?.getExtraSecrets);
   let res: TailscaleCommandResult;
   try {
-    res = await runner.runAsync(bin ?? 'tailscale', ['status', '--json']);
+    res = await runner.runAsync(bin ?? 'tailscale', ['status', '--json', '--peers=false']);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === 'ENOENT') {

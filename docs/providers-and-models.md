@@ -12,7 +12,7 @@ GoodVibes v4.4.0 supports **54 built-in native providers**, custom user-defined 
 2. **Parallel live `/models` discovery**: Queries configured providers (OpenAI-compatible `/models`, Anthropic `/v1/models`, Gemini `/v1beta/models`, OpenAI Codex `/codex/models`, AWS Bedrock, Google Vertex AI) and caches per-provider results under `~/.goodvibes/v4/cache/provider-models/`.
    Subscriptions (`openai-codex`, `github-copilot`, `qwen-token-plan`, `xiaomi-token-plan`, `zai-coding`, `kimi-code`, `opencode-go`) show only the models the service lists for your account. When the list cannot be read, you see your account's last list, or the reason and a way to sign in or ask again.
 3. **Local loopback runtime probing**: Discovers running local models on **Ollama** (`127.0.0.1:11434`), **LM Studio** (`127.0.0.1:1234`), **llama.cpp** (`127.0.0.1:8080`), **vLLM** (`127.0.0.1:8000`), and **SGLang** (`127.0.0.1:30000`) (`free` / local tier — never misclassified as paid subscriptions).
-4. **On-demand refresh**: Press `Ctrl+R` inside `/model` or `/providers`, or click **Refresh Live Models** in WebUI / Desktop.
+4. **On-demand refresh**: Press `Ctrl+R` inside `/model` or `/providers`, or click **Refresh** in the model picker of WebUI / Desktop.
 
 A list is read whole, however long it takes, as long as something still comes; the lists of the other providers are there meanwhile. Where one could not be read, the picker shows its last list, or the models GoodVibes knows of, and says why. The same goes for prices and sizes when `models.dev` could not be read.
 
@@ -64,7 +64,9 @@ Connections are kept in `~/.goodvibes/v4/providers.json` (JSON array or `{ "prov
 
 ### Finding a Model
 
-Opening `/model` shows the providers first: the ones that are ready (with a key or a sign-in), then the others. **Several Providers** holds the models that more than one of them has.
+The models you pinned stand first, then those you chose last for a chat. The service keeps both, so they are the same in the terminal, the web app and the desktop app, and on every machine of a [group](web-desktop-and-remote.md#multi-machine-cluster-mesh--power-management). In the web app, the pin beside a model pins it and takes that back; in the terminal, `→` or a click on **pin** does.
+
+Below them, `/model` shows the providers: the ones that are ready (with a key or a sign-in), then the others. **Several Providers** holds the models that more than one of them has.
 
 - Press `Enter` on a provider to see its models (`Esc` or `←` goes back to the providers).
 - Start typing at any time to search in all of them. What is found stands in three groups:

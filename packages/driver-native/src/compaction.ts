@@ -21,6 +21,7 @@ import {
   shortened,
   userMessagesLimit,
   userMessagesSection,
+  withoutFillers,
   withoutUserMessages,
 } from './user-messages.ts';
 
@@ -935,13 +936,13 @@ export function compactSmallWindow(
     throw new NothingToCompactError('Unable to drop older messages without breaking turn structure');
   }
   const cleanTail = units.slice(chosenUnitStart).flat();
-  const droppedCount = nonSystem.length - cleanTail.length;
-  if (droppedCount <= 0 || cleanTail.length === 0) {
+  const dropped = withoutFillers(units.slice(0, chosenUnitStart).flat());
+  if (dropped.length === 0 || cleanTail.length === 0) {
     throw new NothingToCompactError('Unable to drop older messages without breaking turn structure');
   }
-  const written = userMessagesSection(units.slice(0, chosenUnitStart).flat(), userMessagesLimit(contextWindow));
+  const written = userMessagesSection(dropped, userMessagesLimit(contextWindow));
   const notice = [
-    `${COMPACTION_HANDOFF_HEADER}\nDropped ${droppedCount} older message(s) to fit the model's small context window.`,
+    `${COMPACTION_HANDOFF_HEADER}\nDropped ${dropped.length} older message(s) to fit the model's small context window.`,
     ...(written ? [written] : []),
   ].join('\n\n');
   return {
@@ -1246,7 +1247,7 @@ export async function scoreCompactionQuality(input: {
 
   try {
     throwIfCompactionAborted(input.signal);
-    const views = buildJudgedViews(input.sourceMessages, input.compactedMessages);
+    const views = buildJudgedViews(withoutFillers(input.sourceMessages), withoutFillers(input.compactedMessages));
     const [retRun, fidRes] = await Promise.all([
       COMPACTION_RETENTION_BATTERY.run(input.judgmentPort, { source: views.source, compacted: views.compacted }, {
         ...(input.signal ? { signal: input.signal } : {}),
@@ -1336,7 +1337,8 @@ export function extractCumulativeTrackedFiles(
     // Recover tracked files strictly from the `## Tracked Files` section of prior compaction handoffs (user role)
     if (m.role === 'user') {
       const summary = withoutUserMessages(m);
-      const trackedHeaderIdx = summary.indexOf('## Tracked Files');
+      // The last one: what a model wrote or an earlier summary said stands before it.
+      const trackedHeaderIdx = summary.lastIndexOf('## Tracked Files');
       if (trackedHeaderIdx !== -1) {
         const afterHeader = summary.slice(trackedHeaderIdx + '## Tracked Files'.length);
         const nextHeadingIdx = afterHeader.indexOf('\n## ');
@@ -1463,6 +1465,7 @@ function fitSummaryTextToTokenBudget(
   return best;
 }
 
+/** `older` is what a summary is made of, `tail` stays as it is. */
 function partitionForCompaction(
   nonSystem: readonly CompactableMessage[],
   contextWindow: number,
@@ -1473,7 +1476,7 @@ function partitionForCompaction(
   // Reserve both the minimum summary budget AND any assistant bridge turn so `tail` never
   // has to be silently dropped after summarization.
   const maxTailBudget = Math.max(0, bodyBudget - minSummaryReserve - COMPACTION_BRIDGE_RESERVE_TOKENS);
-  if (estimateConversationTokens(tail) <= maxTailBudget) return { older, tail };
+  if (estimateConversationTokens(tail) <= maxTailBudget) return { older: withoutFillers(older), tail };
 
   const units = groupAtomicUnits(tail);
   // What the model cannot do without stays, however long it is.
@@ -1491,13 +1494,28 @@ function partitionForCompaction(
     start += 1;
     skipOrphans();
   }
-  return { older: [...older, ...units.slice(0, start).flat()], tail: units.slice(start).flat() };
+  return { older: withoutFillers([...older, ...units.slice(0, start).flat()]), tail: units.slice(start).flat() };
 }
 
 /** The beginning of a summary: that it is one, and what the user wrote in the messages it stands for. */
 function summaryHead(older: readonly CompactableMessage[], modelWindow: number, availableTokens: number): string[] {
   const written = userMessagesSection(older, Math.min(userMessagesLimit(modelWindow), Math.floor(availableTokens / 2)));
   return [COMPACTION_HANDOFF_HEADER, ...(written ? [written] : [])];
+}
+
+/** The part of a summary with what the ones before it said. */
+const EARLIER_SUMMARY = '## Earlier Summary';
+/** The parts that the next summary writes anew with what is in them. */
+const WRITTEN_ANEW = /^## (?:Tracked Files|Session Lineage)\n/;
+
+/** What the summaries among these messages say, the oldest first: what was said before them stands only there. */
+function earlierSummaries(older: readonly CompactableMessage[]): string {
+  return older
+    .filter(isSummary)
+    .flatMap((m) => stripReinjectedInstructions(withoutUserMessages(m)).split(/\n(?=## )/))
+    .filter((part) => !WRITTEN_ANEW.test(part))
+    .map((part) => part.replace(`${EARLIER_SUMMARY}\n`, '').replace(/^## /, '### ').trim())
+    .join('\n\n');
 }
 
 function formatBoundedReinjectedSection(
@@ -1596,7 +1614,7 @@ export async function compactStructured(
   }
 
   // Select substantive conversation turns (optionally via System One battery within 24-call cap)
-  const convCandidates = older.filter((m) => m.role === 'user' || m.role === 'assistant');
+  const convCandidates = older.filter((m) => (m.role === 'user' || m.role === 'assistant') && !isSummary(m));
   const convLines: string[] = [];
   let convChars = 0;
   const maxConvChars = Math.min(budgets.recentConversationBudget * 4, Math.floor(summaryBudgetCapChars * 0.5));
@@ -1605,7 +1623,7 @@ export async function compactStructured(
   const recentConvCandidates = convCandidates.slice(-24);
   for (let i = recentConvCandidates.length - 1; i >= 0; i -= 1) {
     const m = recentConvCandidates[i]!;
-    const clean = stripReinjectedInstructions(withoutUserMessages(m)).trim();
+    const clean = stripReinjectedInstructions(m.content).trim();
     if (!clean) continue;
     let keep = true;
     if (options.judgmentPort && callsUsed < 12 && clean.length < 4_000) {
@@ -1719,12 +1737,12 @@ export async function compactStructured(
     const depLines: string[] = [];
     let depChars = 0;
     const maxDepChars = Math.min(budgets.olderAgentSummaryBudget * 4, Math.floor(summaryBudgetCapChars * 0.15));
-    const depCandidates = older.filter(
-      (m) => (m.role === 'user' || m.role === 'assistant') && /\b(?:actually|instead|scratch|alias|rename|correction|never|must|do not)\b/i.test(m.content),
+    const depCandidates = convCandidates.filter(
+      (m) => /\b(?:actually|instead|scratch|alias|rename|correction|never|must|do not)\b/i.test(m.content),
     );
     for (const m of depCandidates.slice(-6)) {
       if (callsUsed >= 24) break;
-      const clean = stripReinjectedInstructions(withoutUserMessages(m)).trim();
+      const clean = stripReinjectedInstructions(m.content).trim();
       if (!clean || clean.length >= 4_000) continue;
       throwIfCompactionAborted(options.signal);
       callsUsed += 1;
@@ -1762,6 +1780,14 @@ export async function compactStructured(
   if (options.lineageEntries && options.lineageEntries.length > 0) {
     sections.push(`## Session Lineage\n${options.lineageEntries.slice(-8).join(' -> ')}`);
     included.push('session-lineage');
+  }
+
+  // An earlier summary gets the room the other parts leave, so that the conversation gets shorter each time.
+  const earlierChars = Math.max(summaryBudgetCapChars * 0.5, olderStructuredChars * 0.6 - sections.join('\n\n').length);
+  const earlier = clipHeadTail(earlierSummaries(older), Math.floor(Math.min(budgets.recentConversationBudget * 4, earlierChars)));
+  if (earlier) {
+    sections.splice(reinjectedSection ? 1 : 0, 0, `${EARLIER_SUMMARY}\n${earlier}`);
+    included.push('earlier-summary');
   }
 
   // Fit the structured summary into the budget remaining after `tail` so unsummarized recent
@@ -1915,15 +1941,15 @@ export async function distillConversation(
   const reserved = Math.min(DISTILLER_RESERVED_TOKENS, Math.floor(options.contextWindow / 2));
   const maxTranscriptChars = Math.max(4_000, (options.contextWindow - reserved) * 4);
   const units = groupAtomicUnits(nonSystem);
-  const readCount = units.slice(0, firstUnread(units)).flat().length;
-  const formattedLines = older.map((m, i) => {
+  const unread = new Set(units.slice(firstUnread(units)).flat());
+  const formattedLines = older.map((m) => {
     const text = stripReinjectedInstructions(withoutUserMessages(m));
     // One that was too long to be read is not read by the way of its summary either.
-    const body = i < readCount ? text : clipHeadTail(text, MAX_UNREAD_CHARS);
+    const body = unread.has(m) ? clipHeadTail(text, MAX_UNREAD_CHARS) : text;
     const toolsSuffix = m.toolCalls && m.toolCalls.length > 0
       ? ` [toolCalls: ${m.toolCalls.map((t) => `${t.name}(${firstChars(t.arguments, 300)})`).join(', ')}]`
       : '';
-    return `[${m.role}${m.toolName ? `:${m.toolName}` : ''}] ${body}${toolsSuffix}`;
+    return `[${isSummary(m) ? 'earlier summary' : m.role}${m.toolName ? `:${m.toolName}` : ''}] ${body}${toolsSuffix}`;
   });
 
   // Drop oldest lines first to fit maxTranscriptChars; clip oversized final line so transcript is never empty

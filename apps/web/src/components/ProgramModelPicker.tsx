@@ -4,12 +4,13 @@ import {
   groupProgramModels,
   loadProgramModels,
   unlistedProgramModel,
+  whyNotLoaded,
   type GoodVibesClient,
   type ModelOptionsView,
 } from '@goodvibes/client-runtime';
 import { acpSelection, findProgramModel, THINKING_OPTION, type ProgramModels, type ProgramRef } from '@goodvibes/contracts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
-import { errMsg } from '../lib/rpc-helpers.ts';
+import { whenBack } from '../lib/when-back.ts';
 
 /** The model picker of a conversation an outside program answers: only what that program lists for its account. */
 export function ProgramModelPicker(props: {
@@ -34,10 +35,12 @@ export function ProgramModelPicker(props: {
   const [search, setSearch] = useState('');
   const [typedModel, setTypedModel] = useState(acpSelection(currentModel).model ?? '');
   const loadRef = useRef(0);
+  const isWholeRef = useRef(false);
 
   const load = useCallback((forceRefresh: boolean): void => {
     if (!client) return;
     const turn = ++loadRef.current;
+    isWholeRef.current = false;
     setIsAsking(true);
     setLoadError('');
     void loadProgramModels(
@@ -47,22 +50,26 @@ export function ProgramModelPicker(props: {
         if (loadRef.current !== turn) return;
         setList(next);
         setIsAsking(stillAsking);
+        isWholeRef.current = !stillAsking;
       },
       forceRefresh,
     ).catch((err: unknown) => {
       if (loadRef.current !== turn) return;
-      setLoadError(errMsg(err));
+      setLoadError(whyNotLoaded(err));
       setIsAsking(false);
     });
   }, [client, driverId, acpAgentId]);
 
   useEffect(() => {
     setList(undefined);
+    if (!client) return undefined;
+    const stopLooking = whenBack(client, () => { if (!isWholeRef.current) load(false); });
     load(false);
     return () => {
       loadRef.current += 1;
+      stopLooking();
     };
-  }, [load]);
+  }, [client, load]);
 
   const portalTarget = useModalPortalTarget();
   const backdropRef = useRef<HTMLDivElement | null>(null);

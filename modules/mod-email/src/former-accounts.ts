@@ -5,6 +5,7 @@
 import type { Database } from 'bun:sqlite';
 import type { EmailAccountProvider } from './accounts.ts';
 import { bareSubject, LOCAL_THREAD, localThread, whatMailSays } from './answered-mail.ts';
+import { readWhole, type StoredText } from './long-texts.ts';
 import { dropWalks, takeOverWalks } from './mail-walks.ts';
 
 export interface Mailbox {
@@ -90,13 +91,20 @@ export function takeOverMails(db: Database, former: string, now: string): void {
     }
     // Gmail gives a mail that was sent from here a Message-ID of its own, so its copy there is known by what it says.
     const matched = new Set<string>();
-    for (const sent of db.query<{ id: string; to: string; body: string; twin: string; twinTo: string; twinBody: string }, [string, string]>(
-      `SELECT f.id, f.to_addr AS "to", f.body, n.id AS twin, n.to_addr AS twinTo, n.body AS twinBody
+    const said = new Map<string, string>();
+    const saidIn = (id: string): string => {
+      // All columns: this also runs in a migration before the one that adds `text_rest`
+      const mail = db.query<StoredText & { readonly to_addr: string }, [string]>('SELECT * FROM mod_emails WHERE id = ?').get(id)!;
+      return whatMailSays(mail.to_addr, readWhole(db, mail));
+    };
+    const says = (id: string): string => said.get(id) ?? said.set(id, saidIn(id)).get(id)!;
+    for (const sent of db.query<{ id: string; twin: string }, [string, string]>(
+      `SELECT f.id, n.id AS twin
        FROM mod_emails f JOIN mod_emails n ON n.subject = f.subject
        WHERE f.account_id = ? AND n.account_id = ? AND f.folder = 'sent' AND n.folder = 'sent' AND f.id LIKE 'sent\\_%' ESCAPE '\\' AND n.id LIKE 'ext\\_%' ESCAPE '\\'
        ORDER BY abs(f.received_at - n.received_at)`,
     ).all(former, now)) {
-      if (matched.has(sent.id) || matched.has(sent.twin) || whatMailSays(sent.to, sent.body) !== whatMailSays(sent.twinTo, sent.twinBody)) continue;
+      if (matched.has(sent.id) || matched.has(sent.twin) || says(sent.id) !== says(sent.twin)) continue;
       db.query('UPDATE mod_emails SET thread_id = (SELECT thread_id FROM mod_emails WHERE id = ?) WHERE id = ?').run(sent.id, sent.twin);
       drop(sent.id);
       matched.add(sent.id).add(sent.twin);

@@ -8,6 +8,7 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { endWholeProgram, markForProgram, type NotEnded } from '@goodvibes/driver-core';
 import { isLongNumber, parseJsonExactly, redactKnownValues, roundLongNumbers, secretValuesIn } from '@goodvibes/redaction';
 import {
+  askGitBeforehand,
   assertLeadsWhereAdded,
   assertNotGoodVibesProductHome,
   buildSanitizedEnv,
@@ -944,7 +945,7 @@ export class McpStdioPluginClient extends McpClientBase {
   /** Ends the running program with everything it started, and tidies up when nothing of it is left. */
   private endProgram: () => Promise<void> = async () => {};
   private teardownPromise?: Promise<void> | undefined;
-  /** Ends the wait for the sandbox of a start that is stopped. */
+  /** Ends the wait of a start that is stopped, for the sandbox and what Git says about its folder. */
   private stopWaiting?: (() => void) | undefined;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
@@ -980,9 +981,10 @@ export class McpStdioPluginClient extends McpClientBase {
       if (this.closed) throw new Error(`MCP server "${this.config.id}" stopped during start`);
       if (this.proc) return;
     }
-    const sandbox = untilSandboxIsKnown();
-    if (sandbox) {
-      await Promise.race([sandbox, new Promise<void>((resolve) => { this.stopWaiting = resolve; })]);
+    const isContained = this.config.useBubblewrap !== false || this.config.boundary === 'required' || this.config.isolateNetwork;
+    const known = isContained ? askGitBeforehand(this.config) : untilSandboxIsKnown();
+    if (known) {
+      await Promise.race([known, new Promise<void>((resolve) => { this.stopWaiting = resolve; })]);
       if (this.closed) throw new Error(`MCP server "${this.config.id}" stopped during start`);
       if (this.proc) return;
     }

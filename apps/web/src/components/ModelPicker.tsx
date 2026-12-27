@@ -1,16 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronRight, Clock, Cpu, Pin, Search, Sparkles, X } from 'lucide-react';
-import { detailsNotice, isModelMeant, listNotices, rankModels, rankProviders, whyNotLoaded, type GoodVibesClient, type ModelLists } from '@goodvibes/client-runtime';
+import {
+  detailsNotice, isModelMeant, listNotices, rankModels, rankProviders, whyNotDone, whyNotLoaded, type GoodVibesClient, type ModelLists,
+} from '@goodvibes/client-runtime';
 import { REASONING_EFFORTS, type ReasoningEffort } from '@goodvibes/contracts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { mayDoEverything, useRights } from '../lib/rights.ts';
-import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
+import { usePinnedModels } from '../lib/use-pinned-models.ts';
+import { whenBack } from '../lib/when-back.ts';
 import { ListEnd } from './ListEnd.tsx';
-
-export const PINNED_MODELS_STORAGE_KEY = 'gv_pinned_models';
-export const RECENT_MODELS_STORAGE_KEY = 'gv_recent_models';
-const MAX_RECENT_MODELS = 8;
 
 const SUBSCRIPTION_PROVIDER_IDS = new Set([
   'anthropic',
@@ -51,26 +50,6 @@ export function resolveProviderDisplayName(entry: Pick<ProviderCatalogEntry, 'id
       ? entry.name.trim()
       : '';
   return candidate || entry.id;
-}
-
-function loadStoredModelList(key: string): string[] {
-  const raw = safeGetLocalStorage(key);
-  if (!raw) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const item of parsed) {
-      if (typeof item === 'string' && item.trim() && !seen.has(item.trim())) {
-        seen.add(item.trim());
-        out.push(item.trim());
-      }
-    }
-    return out;
-  } catch {
-    return [];
-  }
 }
 
 function shouldAutoFocusModelSearch(): boolean {
@@ -115,12 +94,13 @@ export function ModelPicker(props: {
   const [releaseDates, setReleaseDates] = useState<ReadonlyMap<string, string | undefined>>(new Map());
   /** Asked for with a press. */
   const [discovering, setDiscovering] = useState(false);
+  /** Whether the service has said what it knows, so that "there is none" is true. */
+  const [isLoaded, setIsLoaded] = useState(false);
   /** Read by itself, because the lists are old. */
   const [isReading, setIsReading] = useState(false);
   const [lists, setLists] = useState<ModelLists>({});
   const [problem, setProblem] = useState<string | undefined>();
-  const [pinnedModels, setPinnedModels] = useState<string[]>(() => loadStoredModelList(PINNED_MODELS_STORAGE_KEY));
-  const [recentModels, setRecentModels] = useState<string[]>(() => loadStoredModelList(RECENT_MODELS_STORAGE_KEY));
+  const { pinned: pinnedModels, recent: recentModels, toggle: togglePinModel, noteChosen, problem: pinProblem } = usePinnedModels(client, open);
   /** Asking the providers anew is for a connection that may do everything. */
   const canRefresh = mayDoEverything(useRights());
   const activeClientRef = useRef<GoodVibesClient | null>(client);
@@ -130,29 +110,28 @@ export function ModelPicker(props: {
 
   const pinnedSet = useMemo(() => new Set(pinnedModels), [pinnedModels]);
 
-  const togglePinModel = useCallback((modelId: string): void => {
+  const recordAndSelectModel = (modelId: string): void => {
     const trimmed = modelId.trim();
     if (!trimmed) return;
-    setPinnedModels((prev) => {
-      const next = prev.includes(trimmed)
-        ? prev.filter((id) => id !== trimmed)
-        : [trimmed, ...prev];
-      safeSetLocalStorage(PINNED_MODELS_STORAGE_KEY, JSON.stringify(next));
-      return next;
-    });
-  }, []);
-
-  const recordAndSelectModel = useCallback((modelId: string): void => {
-    const trimmed = modelId.trim();
-    if (!trimmed) return;
-    setRecentModels((prev) => {
-      const next = [trimmed, ...prev.filter((id) => id !== trimmed)].slice(0, MAX_RECENT_MODELS);
-      safeSetLocalStorage(RECENT_MODELS_STORAGE_KEY, JSON.stringify(next));
-      return next;
-    });
+    noteChosen(trimmed);
     onSelectModel(trimmed);
     onClose();
-  }, [onSelectModel, onClose]);
+  };
+
+  /** Takes over the models of all providers. */
+  const applyCatalog = useCallback(({ models, reports, modelsDevProblem, fetchedAt }: CatalogAnswer): void => {
+    setLists({ reports, modelsDevProblem, fetchedAt });
+    if (!Array.isArray(models) || models.length === 0) return;
+    const grouped: Record<string, string[]> = {};
+    for (const m of models) {
+      const pid = m.provider.toLowerCase();
+      const arr = grouped[pid] ?? [];
+      arr.push(m.id);
+      grouped[pid] = arr;
+    }
+    setCatalogByProvider(grouped);
+    setReleaseDates(new Map(models.map(({ id, releaseDate }) => [id, releaseDate])));
+  }, []);
 
   useEffect(() => {
     if (prevClientRef.current !== client) {
@@ -163,6 +142,7 @@ export function ModelPicker(props: {
       setLists({});
       setSelectedProviderId(null);
       setDiscovering(false);
+      setIsLoaded(false);
     }
   }, [client]);
 
@@ -172,8 +152,6 @@ export function ModelPicker(props: {
       setDiscovering(false);
       return undefined;
     }
-    setPinnedModels(loadStoredModelList(PINNED_MODELS_STORAGE_KEY));
-    setRecentModels(loadStoredModelList(RECENT_MODELS_STORAGE_KEY));
     if (!client) return undefined;
     const reqClient = client;
     let cancelled = false;
@@ -181,22 +159,15 @@ export function ModelPicker(props: {
     setCustomModel(currentModel);
     setDiscovering(false);
     setProblem(undefined);
-    const applyCatalog = ({ models, reports, modelsDevProblem, fetchedAt }: CatalogAnswer): void => {
-      setLists({ reports, modelsDevProblem, fetchedAt });
-      if (!Array.isArray(models) || models.length === 0) return;
-      const grouped: Record<string, string[]> = {};
-      for (const m of models) {
-        const pid = m.provider.toLowerCase();
-        const arr = grouped[pid] ?? [];
-        arr.push(m.id);
-        grouped[pid] = arr;
-      }
-      setCatalogByProvider(grouped);
-      setReleaseDates(new Map(models.map(({ id, releaseDate }) => [id, releaseDate])));
+    /** Why one of the two could not be read the last time. */
+    let refused: unknown;
+    const notRead = (err: unknown): null => {
+      refused = err;
+      return null;
     };
     const read = () => Promise.all([
-      reqClient.call<{ providers: ProviderCatalogEntry[] }>('providers.list', { waitForPlugins: false }).catch(() => null),
-      reqClient.call<CatalogAnswer>('models.catalog', { waitForPlugins: false }).catch(() => null),
+      reqClient.call<{ providers: ProviderCatalogEntry[] }>('providers.list', { waitForPlugins: false }).catch(notRead),
+      reqClient.call<CatalogAnswer>('models.catalog', { waitForPlugins: false }).catch(notRead),
     ]);
     const unsub = reqClient.subscribeEvents?.(({ event }) => {
       if (!changesModels(event)) return;
@@ -204,39 +175,53 @@ export function ModelPicker(props: {
         if (cancelled || activeClientRef.current !== reqClient) return;
         if (provRes?.providers) setProviders(provRes.providers);
         if (catRes) applyCatalog(catRes);
+        if (provRes && catRes) setProblem(undefined);
       });
     });
-    void read().then(([provRes, catRes]) => {
-      if (cancelled || activeClientRef.current !== reqClient) return;
+    let turn = 0;
+    /** Whether the providers and the models could both be read. */
+    let isWhole = false;
+    const load = async (isAgain = false): Promise<void> => {
+      const own = ++turn;
+      const isPast = (): boolean => cancelled || activeClientRef.current !== reqClient || turn !== own;
+      const [provRes, catRes] = await read();
+      if (isPast()) return;
       const list = provRes?.providers ?? [];
-      setProviders(list);
+      if (provRes) setProviders(list);
       if (catRes) applyCatalog(catRes);
+      isWhole = provRes !== null && catRes !== null;
+      setIsLoaded(true);
+      setProblem(!provRes ? `The providers could not be loaded: ${whyNotLoaded(refused)}`
+        : !catRes && !canRefresh ? `The models could not be loaded: ${whyNotLoaded(refused)}` : undefined);
       const currentProv = currentModel.includes('/') ? currentModel.split('/')[0] : undefined;
-      if (currentProv && list.some((p) => p.id === currentProv)) {
-        setSelectedProviderId(currentProv);
-      } else {
-        const ranked = rankProviders(
-          list.map((p) => ({
-            ...p,
-            displayName: resolveProviderDisplayName(p),
-            subscriptionProvider: p.subscriptionProvider ?? SUBSCRIPTION_PROVIDER_IDS.has(p.id.toLowerCase()),
-          })),
-        );
-        setSelectedProviderId(ranked[0]?.id ?? null);
-      }
-      if (canRefresh && (!catRes || catRes.stale)) {
-        setIsReading(true);
-        void reqClient.call<CatalogAnswer>('models.refresh', { force: false }, { isShown: true })
-          .then(
-            (refreshed) => { if (!cancelled) applyCatalog(refreshed); },
-            (err: unknown) => { if (!cancelled && !catRes) setProblem(`The models could not be loaded: ${whyNotLoaded(err)}`); },
-          )
-          .finally(() => { if (!cancelled) setIsReading(false); });
-      }
-    });
+      const first = currentProv && list.some((p) => p.id === currentProv) ? currentProv : rankProviders(
+        list.map((p) => ({
+          ...p,
+          displayName: resolveProviderDisplayName(p),
+          subscriptionProvider: p.subscriptionProvider ?? SUBSCRIPTION_PROVIDER_IDS.has(p.id.toLowerCase()),
+        })),
+      )[0]?.id ?? null;
+      setSelectedProviderId((chosen) => (isAgain && chosen ? chosen : first));
+      const isOld = canRefresh && (!catRes || catRes.stale === true);
+      setIsReading(isOld);
+      if (!isOld) return;
+      void reqClient.call<CatalogAnswer>('models.refresh', { force: false }, { isShown: true })
+        .then(
+          (refreshed) => {
+            if (isPast()) return;
+            applyCatalog(refreshed);
+            isWhole = provRes !== null;
+          },
+          (err: unknown) => { if (!isPast() && !catRes) setProblem(`The models could not be loaded: ${whyNotLoaded(err)}`); },
+        )
+        .finally(() => { if (!isPast()) setIsReading(false); });
+    };
+    const stopLooking = whenBack(reqClient, () => { if (!isWhole) void load(true); });
+    void load();
     return () => {
       cancelled = true;
       unsub?.();
+      stopLooking();
       discoverGenRef.current += 1;
       setDiscovering(false);
       setIsReading(false);
@@ -396,7 +381,26 @@ export function ModelPicker(props: {
   if (!open) return null;
 
   /** Which lists are not the ones there are now, and why. */
-  const missing = [problem, activeProvider && listNotices(lists)[activeProvider.id.toLowerCase()], detailsNotice(lists)].filter(Boolean);
+  const listNotice = activeProvider && listNotices(lists)[activeProvider.id.toLowerCase()];
+  const missing = [problem, !(q && visibleModels.length > 0) && listNotice, !q && detailsNotice(lists)].filter(Boolean);
+
+  const isAsking = discovering || isReading || !isLoaded;
+
+  /** Why there is no model in the list. Nothing where the sentence above it says so. */
+  const whyEmpty = (): string | undefined => {
+    if (!activeProvider) {
+      if (isAsking) return 'Loading the models…';
+      const isKnown = providers.length > 0 && (!problem || Object.keys(catalogByProvider).length > 0);
+      return q && isKnown ? `No provider and no model has "${search.trim()}" in its name.` : undefined;
+    }
+    const name = resolveProviderDisplayName(activeProvider);
+    const isAccount = activeProvider.accountModelsOnly === true;
+    if (!activeProvider.configured && !discovering) return isAccount ? `You are not signed in to ${name}.` : `${name} is not set up yet.`;
+    if (isAsking) return `Asking ${name} for ${isAccount ? 'the models of your account' : 'its models'}…`;
+    const next = canRefresh ? 'Press Refresh to ask again, or type a model below.' : 'You can type a model below.';
+    return listNotice ? next : `${name} gave no list of models. ${next}`;
+  };
+  const emptyText = visibleModels.length === 0 ? whyEmpty() : undefined;
 
   const isUnlisted = activeProvider !== null
     && activeProvider.accountModelsOnly === true
@@ -436,7 +440,7 @@ export function ModelPicker(props: {
 
   const modal = (
     <div ref={backdropRef} className="gv-modal-backdrop" onClick={onClose}>
-      <div ref={dialogRef} tabIndex={-1} className="gv-modal gv-model-picker-modal" role="dialog" aria-modal="true" aria-label="Select Model & Reasoning Effort" onClick={(e) => e.stopPropagation()}>
+      <div ref={dialogRef} tabIndex={-1} className="gv-modal gv-model-picker-modal" role="dialog" aria-modal="true" aria-label="Choose a Model" onClick={(e) => e.stopPropagation()}>
         <div className="gv-row-between" style={{ padding: '12px 16px', borderBottom: '1px solid var(--border)' }}>
           <div className="gv-row">
             <Cpu size={16} />
@@ -502,18 +506,24 @@ export function ModelPicker(props: {
                     if (!reqClient) return;
                     const reqGen = ++discoverGenRef.current;
                     const providerId = activeProvider.id;
+                    // Its models are put together from the lists of all the others.
+                    const isOfAll = providerId === 'multi';
                     const isPast = (): boolean => activeClientRef.current !== reqClient || discoverGenRef.current !== reqGen;
                     setDiscovering(true);
                     setProblem(undefined);
                     try {
-                      const { models, reports, modelsDevProblem, fetchedAt } =
-                        await reqClient.call<CatalogAnswer>('models.refresh', { force: true, providerId });
+                      const answer = await reqClient.call<CatalogAnswer>('models.refresh', { force: true, ...(isOfAll ? {} : { providerId }) });
                       if (isPast()) return;
+                      if (isOfAll) {
+                        applyCatalog(answer);
+                        return;
+                      }
+                      const { models, reports, modelsDevProblem, fetchedAt } = answer;
                       setLists({ reports, modelsDevProblem, fetchedAt });
                       const own = models.filter((m) => m.provider.toLowerCase() === providerId.toLowerCase()).map((m) => m.id);
                       setCatalogByProvider((prev) => ({ ...prev, [providerId.toLowerCase()]: own }));
                     } catch (err) {
-                      if (!isPast()) setProblem(`The models could not be refreshed: ${whyNotLoaded(err)}`);
+                      if (!isPast()) setProblem(whyNotDone('The models could not be refreshed', err));
                     } finally {
                       if (activeClientRef.current === reqClient && discoverGenRef.current === reqGen) {
                         setDiscovering(false);
@@ -521,17 +531,18 @@ export function ModelPicker(props: {
                     }
                   }}
                 >
-                  {discovering ? 'Refreshing...' : 'Refresh Live Models'}
+                  {discovering ? 'Refreshing...' : 'Refresh'}
                 </button>
               )}
             </div>
+            {pinProblem && <div className="gv-banner-warn" role="alert">{pinProblem}</div>}
             <div className="gv-model-list">
               {!q && isUnlisted && (
                 <div className="gv-banner-warn" role="status">
                   This conversation uses <code>{currentModel}</code>, which is not among the models {resolveProviderDisplayName(activeProvider)} lists for your account.
                 </div>
               )}
-              {!q && missing.length > 0 && (
+              {missing.length > 0 && (
                 <div className="gv-muted" role="status" style={{ padding: '4px 10px 8px', fontSize: 12 }}>
                   {missing.map((sentence) => <div key={sentence}>{sentence}</div>)}
                 </div>
@@ -585,21 +596,13 @@ export function ModelPicker(props: {
                 );
               })}
               <ListEnd shown={drawn} hasMore={drawn < visibleModels.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
-              {visibleModels.length === 0 && (
-                <div className="gv-muted" style={{ padding: 10, fontSize: 12 }}>
-                  {!activeProvider?.accountModelsOnly && 'No preset models listed; enter a custom model ID below.'}
-                  {activeProvider?.accountModelsOnly && !activeProvider.configured && (
-                    <span className="gv-row-between">
-                      You are not signed in to {resolveProviderDisplayName(activeProvider)}.
-                      {onSignIn && (
-                        <button type="button" className="gv-btn gv-btn-accent" onClick={() => { onClose(); onSignIn(); }}>Sign in</button>
-                      )}
-                    </span>
-                  )}
-                  {activeProvider?.accountModelsOnly && activeProvider.configured && (
-                    discovering || isReading
-                      ? `Asking ${resolveProviderDisplayName(activeProvider)} for the models of your account...`
-                      : `${resolveProviderDisplayName(activeProvider)} gave no list of models.${canRefresh ? ' Use Refresh Live Models to ask again.' : ''}`
+              {emptyText && (
+                <div className="gv-muted gv-row-between" style={{ padding: 10, fontSize: 12 }}>
+                  {emptyText}
+                  {activeProvider && !activeProvider.configured && onSignIn && (
+                    <button type="button" className="gv-btn gv-btn-accent" onClick={() => { onClose(); onSignIn(); }}>
+                      {activeProvider.accountModelsOnly ? 'Sign in' : 'Settings'}
+                    </button>
                   )}
                 </div>
               )}
@@ -616,7 +619,7 @@ export function ModelPicker(props: {
               <input
                 className="gv-input gv-mono"
                 style={{ flex: 1 }}
-                placeholder="Custom provider/model..."
+                placeholder="Type a model as provider/model"
                 value={customModel}
                 onChange={(e) => setCustomModel(e.target.value)}
               />

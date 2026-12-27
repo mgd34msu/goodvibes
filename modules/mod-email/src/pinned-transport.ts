@@ -10,6 +10,7 @@ import {
   requestUntilSilent,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
+  roomForGrowing,
   SILENCE_MS,
   wasNeverSent,
   type DnsLookupFn,
@@ -22,7 +23,7 @@ export const notAMailServer = (typed: string, kind: string): Error => (
   new Error(`"${firstChars(typed, 120)}" can't be the ${kind} server. Write it like ${kind.toLowerCase()}.example.com.`)
 );
 
-/** The mail server sent more than is taken in one line or one answer. */
+/** The mail server sent more than the free memory has room for, or endless lines about a mail that goes out. */
 export class TooLongAnswerError extends Error {
   constructor() {
     super('The mail server sent a longer answer than can be read');
@@ -271,13 +272,14 @@ async function ask(
 /** So much of what a mail server says is shown. */
 export const MAX_REASON_CHARS = 400;
 
-const MAX_MAIL_LINE_BUFFER = 256 * 1024;
-const MAX_MAIL_UNREAD_BUFFER = 2 * 1024 * 1024;
+/** With so much that is not read yet the server has to wait, until less than the second is left or more is needed. */
+const PAUSE_AT_BYTES = 256 * 1024;
+const GO_ON_BELOW_BYTES = 128 * 1024;
+/** What a server says while a mail goes out to it takes a line or a few. */
 const MAX_SMTP_RESPONSE_BYTES = 256 * 1024;
 const MAX_SMTP_RESPONSE_LINES = 500;
-const MAX_IMAP_RESPONSE_BYTES = 2 * 1024 * 1024;
-const MAX_IMAP_CONTINUATION_LINES = 2000;
-const MAIL_RESUME_WATERMARK = Math.floor(MAX_MAIL_LINE_BUFFER / 2);
+/** What a line takes in the memory besides its text, about. */
+const BYTES_PER_LINE = 64;
 /** A mail is sent in pieces of this size, each of which shows that the server still takes something. */
 const SEND_BYTES = 64 * 1024;
 /** How long a server may take over a mail it has got before it says that it took it (RFC 5321, 4.5.3.2.6). */
@@ -285,8 +287,10 @@ const MAIL_TAKEN_MS = 10 * 60_000;
 
 export interface ImapResponseChunk {
   readonly line: string;
-  readonly literal?: string | undefined;
+  /** What came behind the line, when that ends with its size as `{N}`. */
   readonly literalBytes?: Buffer | undefined;
+  /** The character set the answer names, for a literal that is not UTF-8. */
+  readonly charset?: string | undefined;
 }
 
 /**
@@ -300,7 +304,8 @@ export function setNamedIn(answer: string): string | undefined {
 /**
  * Read SMTP/IMAP protocol responses safely with O(N) chunked buffering, backpressure, abort propagation, and clean
  * listener detachment for STARTTLS. An answer may take as long as it needs, and so may a mail on its way to the server;
- * one that sends nothing and takes nothing for `silenceMs` counts as gone.
+ * one that sends nothing and takes nothing for `silenceMs` counts as gone. An IMAP answer may be as long as the free
+ * memory has room for: one line can hold thousands of receivers or attachments.
  */
 export function createLineSocketReader(
   sock: net.Socket | tls.TLSSocket,
@@ -311,7 +316,8 @@ export function createLineSocketReader(
 ): {
   readSmtpResponse: () => Promise<{ code: number; lines: string[] }>;
   readImapChunksUntilTag: (tag: string) => Promise<ImapResponseChunk[]>;
-  readImapUntilContinuationOrTag: (tag: string) => Promise<{ readonly ready: boolean; readonly lines: string[] }>;
+  /** Waits until the server takes what belongs to a command. When it does not, `line` is its answer. */
+  readImapUntilContinuationOrTag: (tag: string) => Promise<{ readonly ready: boolean; readonly line: string }>;
   sendLine: (line: string) => void;
   /**
    * Sends a whole mail, as fast as the server takes it. It stops when the server ends the connection or answers already,
@@ -328,6 +334,10 @@ export function createLineSocketReader(
   let headIdx = 0;
   let headOffset = 0;
   let queuedBytes = 0;
+  const hasRoom = roomForGrowing();
+  /** Where the search for the end of the line goes on, and how many bytes before that have none. */
+  let searchIdx = 0;
+  let searchedBytes = 0;
   const waiters: Array<() => void> = [];
   let closed = false;
   let aborted = Boolean(options?.signal?.aborted);
@@ -340,7 +350,22 @@ export function createLineSocketReader(
   const notify = (): void => {
     while (waiters.length > 0) waiters.shift()!();
   };
-  const compactQueue = (): void => {
+  const tooLong = (): TooLongAnswerError => {
+    overflowed = true;
+    closed = true;
+    sock.destroy();
+    return new TooLongAnswerError();
+  };
+  /** Counts what is kept of one answer. */
+  const roomForAnswer = (): ((bytes: number) => void) => {
+    const hasRoomForAll = roomForGrowing();
+    let kept = 0;
+    return (bytes) => {
+      kept += bytes;
+      if (!hasRoomForAll(kept)) throw tooLong();
+    };
+  };
+  const wasConsumed = (): void => {
     if (headIdx >= queue.length) {
       queue.length = 0;
       headIdx = 0;
@@ -349,6 +374,8 @@ export function createLineSocketReader(
       queue.splice(0, headIdx);
       headIdx = 0;
     }
+    searchIdx = headIdx;
+    searchedBytes = 0;
   };
   const consumeBytes = (count: number): Buffer => {
     if (count <= 0) return Buffer.alloc(0);
@@ -361,8 +388,8 @@ export function createLineSocketReader(
       if (headOffset >= head.length) {
         headIdx += 1;
         headOffset = 0;
-        compactQueue();
       }
+      wasConsumed();
       return out;
     }
     const out = Buffer.allocUnsafe(count);
@@ -380,24 +407,21 @@ export function createLineSocketReader(
         headOffset = 0;
       }
     }
-    compactQueue();
+    wasConsumed();
     return out;
   };
   const findNewlineOffset = (): number => {
-    let seen = 0;
-    for (let i = headIdx; i < queue.length; i += 1) {
-      const chunk = queue[i]!;
-      const start = i === headIdx ? headOffset : 0;
+    for (; searchIdx < queue.length; searchIdx += 1) {
+      const chunk = queue[searchIdx]!;
+      const start = searchIdx === headIdx ? headOffset : 0;
       const idx = chunk.indexOf(0x0a, start);
-      if (idx !== -1) {
-        return seen + (idx - start);
-      }
-      seen += chunk.length - start;
+      if (idx !== -1) return searchedBytes + (idx - start);
+      searchedBytes += chunk.length - start;
     }
     return -1;
   };
   const maybeResume = (): void => {
-    if (paused && !closed && queuedBytes < MAIL_RESUME_WATERMARK) {
+    if (paused && !closed && queuedBytes < GO_ON_BELOW_BYTES) {
       paused = false;
       sock.resume();
     }
@@ -405,16 +429,14 @@ export function createLineSocketReader(
   const onData = (chunk: Buffer | string): void => {
     const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
     if (buf.length === 0) return;
-    if (queuedBytes + buf.length > MAX_MAIL_UNREAD_BUFFER) {
-      overflowed = true;
-      closed = true;
-      sock.destroy();
+    if (!hasRoom(queuedBytes + buf.length)) {
+      tooLong();
       notify();
       return;
     }
     queue.push(buf);
     queuedBytes += buf.length;
-    if (!paused && queuedBytes >= MAX_MAIL_LINE_BUFFER) {
+    if (!paused && queuedBytes >= PAUSE_AT_BYTES) {
       paused = true;
       sock.pause();
     }
@@ -480,12 +502,6 @@ export function createLineSocketReader(
       if (overflowed) throw new TooLongAnswerError();
       const lfOffset = findNewlineOffset();
       if (lfOffset !== -1) {
-        if (lfOffset > MAX_MAIL_LINE_BUFFER) {
-          overflowed = true;
-          closed = true;
-          sock.destroy();
-          throw new TooLongAnswerError();
-        }
         const rawLine = consumeBytes(lfOffset + 1);
         const lineEnd = rawLine.length >= 2 && rawLine[rawLine.length - 2] === 0x0d
           ? rawLine.length - 2
@@ -495,12 +511,6 @@ export function createLineSocketReader(
         const line = isUtf8(bytes) ? bytes.toString('utf8') : readCharacters(bytes, setNamedIn(bytes.toString('latin1')));
         farewell = /^\* BYE\b(.*)/i.exec(line)?.[1]?.trim() ?? farewell;
         return line;
-      }
-      if (queuedBytes > MAX_MAIL_LINE_BUFFER) {
-        overflowed = true;
-        closed = true;
-        sock.destroy();
-        throw new TooLongAnswerError();
       }
       await waitMore();
     }
@@ -584,11 +594,7 @@ export function createLineSocketReader(
         });
         if (line === undefined) return { code, lines };
         totalBytes += Buffer.byteLength(line, 'utf8') + 2;
-        if (lines.length >= MAX_SMTP_RESPONSE_LINES || totalBytes > MAX_SMTP_RESPONSE_BYTES) {
-          closed = true;
-          sock.destroy();
-          throw new TooLongAnswerError();
-        }
+        if (lines.length >= MAX_SMTP_RESPONSE_LINES || totalBytes > MAX_SMTP_RESPONSE_BYTES) throw tooLong();
         lines.push(line);
         // RFC 5321 §4.2 allows final reply lines with empty text (`250\r\n` with no trailing space).
         const m = /^(\d{3})(?:([ -])|$)/.exec(line);
@@ -601,18 +607,12 @@ export function createLineSocketReader(
     async readImapChunksUntilTag(tag: string) {
       const chunks: ImapResponseChunk[] = [];
       let charset: string | undefined;
-      let totalBytes = 0;
-      const trackBytes = (bytes: number): void => {
-        totalBytes += bytes;
-        if (totalBytes > MAX_IMAP_RESPONSE_BYTES) {
-          closed = true;
-          sock.destroy();
-          throw new TooLongAnswerError();
-        }
-      };
+      const count = roomForAnswer();
+      const pace = new Pace();
       while (true) {
+        if (pace.isDue()) await pace.rest();
         const line = await nextLine();
-        trackBytes(Buffer.byteLength(line, 'utf8') + 2);
+        count(line.length + BYTES_PER_LINE);
         if (line.startsWith(`${tag} `)) {
           chunks.push({ line });
           return chunks;
@@ -620,35 +620,25 @@ export function createLineSocketReader(
         const litMatch = /\{(\d+)\}$/.exec(line);
         if (litMatch) {
           const litBytes = Number.parseInt(litMatch[1]!, 10);
-          if (litBytes > MAX_MAIL_LINE_BUFFER) {
-            closed = true;
-            sock.destroy();
-            throw new TooLongAnswerError();
-          }
-          trackBytes(litBytes);
+          count(litBytes);
           charset = setNamedIn(line) ?? (line.startsWith('* ') ? undefined : charset);
           const literalBytes = litBytes > 0 ? await readExactBytes(litBytes) : Buffer.alloc(0);
-          const literal = isUtf8(literalBytes) ? literalBytes.toString('utf8') : readCharacters(literalBytes, charset);
-          chunks.push({ line, literal, literalBytes });
+          chunks.push({ line, literalBytes, charset });
           continue;
         }
         chunks.push({ line });
       }
     },
     async readImapUntilContinuationOrTag(tag: string) {
-      const lines: string[] = [];
-      let totalBytes = 0;
+      // Before that the server can tell what changed in the mailbox, such as each of many mails that were removed.
+      const count = roomForAnswer();
+      const pace = new Pace();
       while (true) {
+        if (pace.isDue()) await pace.rest();
         const line = await nextLine();
-        totalBytes += Buffer.byteLength(line, 'utf8') + 2;
-        if (lines.length >= MAX_IMAP_CONTINUATION_LINES || totalBytes > MAX_IMAP_RESPONSE_BYTES) {
-          closed = true;
-          sock.destroy();
-          throw new TooLongAnswerError();
-        }
-        lines.push(line);
-        if (line.startsWith('+')) return { ready: true, lines };
-        if (line.startsWith(`${tag} `)) return { ready: false, lines };
+        count(line.length + BYTES_PER_LINE);
+        if (line.startsWith('+')) return { ready: true, line };
+        if (line.startsWith(`${tag} `)) return { ready: false, line };
       }
     },
   };

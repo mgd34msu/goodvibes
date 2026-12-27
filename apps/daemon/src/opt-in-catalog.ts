@@ -1410,6 +1410,7 @@ export function createDefaultOptInCatalog(deps: {
         onChanged: deps.onCalendarChanged,
         whenStarted: deps.whenStarted,
         onSecretChanged: deps.onSecretChanged,
+        writeInSteps: deps.writeInSteps,
       });
     }),
     entry('mod-voice', async () => {

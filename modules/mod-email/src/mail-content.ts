@@ -1,6 +1,13 @@
 /** What a mail says, in the order in which it says it: its texts as one, and where its files stand between them. */
-import { readHtmlMail, stripHtmlToText, TextWithoutMarks, type PageText, type ShownPicture } from '@goodvibes/documents/html-text';
-import { MAX_TEXT_BYTES, noteMissing, type MissingText } from './mail-text.ts';
+import { htmlMailText, TextWithoutMarks, type PageText, type ShownPicture } from '@goodvibes/documents/html-text';
+import { changedInSteps, doInSteps, textPieces } from '@goodvibes/sandbox';
+import { noteMissing, type MissingText } from './mail-text.ts';
+
+/**
+ * So deep parts can lie in each other, as each level is a call within a call. A mail that was forwarded inside of others
+ * again and again has two levels for each time.
+ */
+export const DEEPEST_PART = 400;
 
 /** A part of a mail. Each mail service adds what is needed to fetch it there. */
 export interface MailPart {
@@ -88,10 +95,12 @@ function enrichedAsHtml(written: string): string {
     .replace(/<nl>/gi, '<br>');
 }
 
-function readableText(type: string, written: string): PageText {
-  if (/html/.test(type)) return readHtmlMail(written);
-  const text = /enriched|richtext/.test(type) ? stripHtmlToText(enrichedAsHtml(written)) : written.replace(/\r\n/g, '\n').trim();
-  return { text, pictures: [] };
+/** In steps, for `doInSteps`. */
+function* readableText(type: string, written: string): Generator<void, PageText> {
+  if (/html/.test(type)) return yield* htmlMailText(written);
+  if (/enriched|richtext/.test(type)) return yield* htmlMailText(enrichedAsHtml(written));
+  const text = yield* changedInSteps(written, (piece) => piece.replaceAll('\r\n', '\n'));
+  return { text: text.trim(), pictures: [] };
 }
 
 /** A name as it is compared: without the brackets around it, in small letters, and with the letters `%C3%A9` stands for. */
@@ -200,14 +209,27 @@ function placePictures<P extends MailPart>({ pictures, ...content }: ReadPart<P>
   return { ...content, text: left, files: files.map(({ part }, i) => ({ part, at: places[i]! })) };
 }
 
+/** So many characters are looked through for words in one go, which takes a few milliseconds. */
+const CHARS_AT_ONCE = 64 * 1024;
+
 /** Where the words of a text begin and end, without the addresses its links go to, which not every form of a mail has. */
-function wordsOf(text: string): { readonly starts: readonly number[]; readonly ends: readonly number[] } {
-  const said = text.replace(/<[^\s<>]+>/g, (link) => (/[:@]/.test(link.slice(2, -2)) ? ' '.repeat(link.length) : link));
+interface Words {
+  readonly starts: readonly number[];
+  readonly ends: readonly number[];
+}
+
+function* wordsOf(text: string): Generator<void, Words> {
   const starts: number[] = [];
   const ends: number[] = [];
-  for (const { index, 0: word } of said.matchAll(/[\p{L}\p{N}]+/gu)) {
-    starts.push(index);
-    ends.push(index + word.length);
+  let from = 0;
+  for (const piece of textPieces(text, CHARS_AT_ONCE)) {
+    const said = piece.replace(/<[^\s<>]+>/g, (link) => (/[:@]/.test(link.slice(2, -2)) ? ' '.repeat(link.length) : link));
+    for (const { index, 0: word } of said.matchAll(/[\p{L}\p{N}]+/gu)) {
+      starts.push(from + index);
+      ends.push(from + index + word.length);
+    }
+    from += piece.length;
+    yield;
   }
   return { starts, ends };
 }
@@ -216,31 +238,40 @@ function wordsOf(text: string): { readonly starts: readonly number[]; readonly e
 const WORDS_COMPARED = 12;
 /** So many words of a text are compared for all its files together: a mail with many files must not keep the service busy. */
 const MAX_COMPARISONS = 20_000_000;
+/** After so many words, something else has its turn. */
+const WORDS_AT_ONCE = 10_000;
 
-/** Finds places of other texts in this one, which says the same with other lines and signs. */
+/** Finds places of other texts in this one, which says the same with other lines and signs. All of it is work in steps. */
 class SamePlaces {
-  private readonly words: ReturnType<typeof wordsOf>;
   /** Each different word has its number. */
   private readonly numbers = new Map<string, number>();
-  private readonly here: Int32Array;
+  private readonly here: number[] = [];
   private left = MAX_COMPARISONS;
 
-  constructor(private readonly text: string) {
-    this.words = wordsOf(text);
-    const { starts, ends } = this.words;
-    this.here = Int32Array.from(starts, (start, i) => {
+  private constructor(private readonly text: string, private readonly words: Words) {}
+
+  static* in(text: string): Generator<void, SamePlaces> {
+    const places = new SamePlaces(text, yield* wordsOf(text));
+    yield* places.number();
+    return places;
+  }
+
+  private* number(): Generator<void> {
+    const { here, numbers, text, words: { starts, ends } } = this;
+    for (const [i, start] of starts.entries()) {
       const word = text.slice(start, ends[i]).toLowerCase();
-      const known = this.numbers.get(word);
-      if (known !== undefined) return known;
-      this.numbers.set(word, this.numbers.size);
-      return this.numbers.size - 1;
-    });
+      const number = numbers.get(word) ?? numbers.size;
+      if (number === numbers.size) numbers.set(word, number);
+      here.push(number);
+      if (i % WORDS_AT_ONCE === 0) yield;
+    }
   }
 
   /** The end of this text stands for a place that has nothing like it here. */
-  of(from: string, places: readonly number[]): number[] {
-    const { starts, ends } = wordsOf(from);
-    return places.map((at) => {
+  * of(from: string, places: readonly number[]): Generator<void, number[]> {
+    const { starts, ends } = yield* wordsOf(from);
+    const found: number[] = [];
+    for (const at of places) {
       // The first word behind the place
       let n = 0;
       for (let end = starts.length; n < end;) {
@@ -249,16 +280,17 @@ class SamePlaces {
         else end = middle;
       }
       const number = (i: number): number => (i < 0 || i >= starts.length ? -2 : this.numbers.get(from.slice(starts[i], ends[i]).toLowerCase()) ?? -1);
-      return this.find(
+      found.push(yield* this.find(
         Array.from({ length: Math.min(WORDS_COMPARED, n) }, (_, i) => number(n - 1 - i)),
         Array.from({ length: Math.min(WORDS_COMPARED, starts.length - n) }, (_, i) => number(n + i)),
         n,
-      );
-    });
+      ));
+    }
+    return found;
   }
 
   /** The place with the most of these words in front of it and behind it; of several the one nearest to the word `n`. */
-  private find(before: readonly number[], behind: readonly number[], n: number): number {
+  private* find(before: readonly number[], behind: readonly number[], n: number): Generator<void, number> {
     const { here, text } = this;
     let best = { alike: 0, at: here.length };
     const look = (i: number): void => {
@@ -275,6 +307,7 @@ class SamePlaces {
     for (let away = Math.max(0, n - here.length); away <= last && best.alike < most && this.left > 0; away += 1) {
       look(n - away);
       if (away > 0) look(n + away);
+      if (away % WORDS_AT_ONCE === 0) yield;
     }
     if (best.alike === 0) return text.length;
     // Between the two words, at the end of the line if there is one
@@ -315,12 +348,9 @@ export async function readMailContent<P extends MailPart>(
   mail: P,
   load: (part: P) => Promise<WrittenText | undefined>,
 ): Promise<MailContent<P>> {
-  let length = 0;
-
   const readText = async (part: P): Promise<ReadPart<P>> => {
-    const written = length < MAX_TEXT_BYTES ? await load(part) : { text: '', missing: 'too-long' as const };
-    const { text, pictures } = readableText(part.type, written?.text ?? '');
-    length += text.length;
+    const written = await load(part);
+    const { text, pictures } = await doInSteps(readableText(part.type, written?.text ?? ''));
     const missing = written ? written.missing : 'refused';
     return {
       text: noteMissing(text, missing),
@@ -356,8 +386,8 @@ export async function readMailContent<P extends MailPart>(
         for (const part of added) files.push(atEnd(part));
         continue;
       }
-      samePlaces ??= new SamePlaces(text);
-      const places = samePlaces.of(there.text, there.files.map(({ at }) => at));
+      samePlaces ??= await doInSteps(SamePlaces.in(text));
+      const places = await doInSteps(samePlaces.of(there.text, there.files.map(({ at }) => at)));
       there.files.forEach(({ part }, i) => files.push({ part, at: places[i]! }));
     }
     return { ...shown, files };

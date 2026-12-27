@@ -66,6 +66,7 @@ import { openFleetScreen } from './fleet-screen.ts';
 import { openChatOfAgent } from './open-chat.ts';
 import { filterPickerItems } from './palette.ts';
 import { clickConnection, pasteIntoConnection } from './connections.ts';
+import { togglePin } from './pinned-models.ts';
 import { clickProgramAccount, pasteIntoProgramAccounts } from './program-accounts.ts';
 import { openProgramServer } from './program-sign-in.ts';
 import { getActiveSlashCompletions, renderTuiFrame } from './render-frame.ts';
@@ -547,6 +548,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
               actions.renderNow();
             } else if (hit.id === 'tab:refresh') {
               actions.triggerModelWorkspaceRefresh(tui.activeWorkspaceModal, true);
+            } else if (hit.id === 'tab:pin') {
+              togglePin(tui, actions, tui.activeWorkspaceModal);
             } else if (hit.id.startsWith('model:')) {
               const idx = Number.parseInt(hit.id.slice('model:'.length), 10);
               const flat = resolveModelWorkspaceView(tui.activeWorkspaceModal).flat;

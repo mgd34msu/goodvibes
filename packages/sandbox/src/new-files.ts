@@ -1,10 +1,13 @@
 import {
   accessSync,
   chmodSync,
+  chownSync,
   closeSync,
   constants,
+  futimesSync,
   linkSync,
   lstatSync,
+  lutimesSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -20,21 +23,24 @@ import {
   type Stats,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { giveLinkTimes, setWholeMode } from './carry-over.ts';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type GitCommand } from './git-command.ts';
 import { LaterGitFolders } from './git-later.ts';
 import { type DiskTime, GitLinks } from './git-links.ts';
 import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy, SHOWN_AT, type AfterLook } from './git-settings.ts';
+import { finishSave, isNoteOfSave } from './git-settings-file.ts';
 import { GitSteps, STEPS } from './git-steps.ts';
-import { openOrMakeFolder } from './held-folder.ts';
+import { GIVES_GROUP, openOrMakeFolder } from './held-folder.ts';
 import { HelperQuestions } from './helper-questions.ts';
 import { KeptRights, permissionsStay } from './kept-rights.ts';
 import { rightsInSubmodule } from './landlock.ts';
+import { MOUNT_POINT_TIME } from './mount-helper.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
-import { freeNameBeside, moveBeside, moveToFreeName, savedBeside } from './move-entry.ts';
+import { freeNameBeside, moveBeside, moveToFreeName, nameBeside, savedBeside } from './move-entry.ts';
 import { isPathAtOrInside, isStandInContentPath, listStandInRoots, remembered } from './paths.ts';
 import { isProcessRunning, processName } from './process-start.ts';
-import { FolderRights, openForOwner, OWNER, removeAllSync, removeIfPossible, setMode, whileOpen } from './rights.ts';
+import { FolderRights, modeOf, openForOwner, OWNER, removeAllSync, removeIfPossible, setMode, whileOpen } from './rights.ts';
 import { MADE, removeMadeFolders, RULES } from './seatbelt-start.ts';
 import { openWorktrees, rightsOfWorktrees, WorktreeCheck } from './worktree-check.ts';
 import { closedNamesIn, type GitFolder, settingsFileOf, type Submodule, worktreesOf } from './worktree-git.ts';
@@ -123,29 +129,52 @@ function fileId(st: Stats): string {
 }
 
 /**
- * The permissions of what is only there to have something mounted on it. The entry itself says so, because the helper
- * renames and removes such entries, and because it still has to be known after a crash. Nobody could use a file or folder
- * like that. The folder can be listed, so that it can be deleted like any other.
+ * The permissions of what is only there to have something mounted on it. Nobody could use a file or folder like that. The
+ * folder can be listed, so that it can be deleted like any other. Its time tells it from what the command makes.
  */
 const MOUNT_POINT_MODE = { folder: 0o400, file: 0o100 } as const;
+
+function makeMountPoint(path: string, isFolder: boolean): void {
+  if (isFolder) {
+    mkdirSync(path, { mode: MOUNT_POINT_MODE.folder });
+    lutimesSync(path, MOUNT_POINT_TIME, MOUNT_POINT_TIME);
+    return;
+  }
+  const fd = openSync(path, 'wx', MOUNT_POINT_MODE.file);
+  try {
+    futimesSync(fd, MOUNT_POINT_TIME, MOUNT_POINT_TIME);
+  } finally {
+    closeSync(fd);
+  }
+}
 
 function isMountPoint(path: string): boolean {
   const st = lstatOrNull(path);
   if (st === null) return false;
-  const mode = st.mode & 0o7777;
-  // The helper opens the one of a file for writing now and then, for which it may be written to for a moment.
-  return st.isDirectory() ? mode === MOUNT_POINT_MODE.folder : st.isFile() && st.size === 0 && (mode & ~0o200) === MOUNT_POINT_MODE.file;
+  const isAsMade = st.mtimeMs === MOUNT_POINT_TIME * 1000;
+  // The helper writes to the one of a file now and then, but nobody reads it.
+  return st.isDirectory() ? isAsMade : st.isFile() && st.size === 0 && (isAsMade || st.atimeMs === MOUNT_POINT_TIME * 1000);
+}
+
+/** Deletes a link, or a file or folder with nothing in it. */
+function removeEmpty(path: string): void {
+  const st = lstatOrNull(path);
+  try {
+    if (st?.isDirectory()) rmdirSync(path);
+    else if (st?.isSymbolicLink() || (st?.isFile() && st.size === 0)) unlinkSync(path);
+  } catch {
+    // Not empty.
+  }
 }
 
 /**
- * The permissions of a folder, or null if it doesn't exist. It is an error if nothing can be put into it, unless a command
+ * What the system says of a folder, or null if it doesn't exist. It is an error if nothing can be put into it, unless a command
  * may change that: in the project, it can.
  */
-function modeIfUsable(folder: string, isInProject: boolean): number | null {
+function ifUsable(folder: string, isInProject: boolean): Stats | null {
   const st = lstatOrNull(folder);
-  if (!st) return null;
-  if (!isInProject || st.uid !== process.getuid?.()) accessSync(folder, constants.W_OK | constants.X_OK);
-  return st.mode & 0o7777;
+  if (st && (!isInProject || st.uid !== process.getuid?.())) accessSync(folder, constants.W_OK | constants.X_OK);
+  return st;
 }
 
 function linkTargetOrNull(path: string): string | null {
@@ -179,18 +208,21 @@ function withRealFolder<T>(path: string, use: (at: string) => T): T {
 function removeSecondNames({ path, target }: StandInFolder): void {
   const names = namesIn(path);
   if (names.length === 0) return;
-  try {
-    withRealFolder(target, (real) => {
-      for (const name of names) {
-        for (const at of [path, real]) {
-          const second = join(at, `.${name}.from-command`);
-          const st = lstatOrNull(second);
-          if (!st?.isFile()) continue;
-          const files = [join(path, name), join(real, name)].map(lstatOrNull);
-          if (files.some((file) => file?.isFile() && fileId(file) === fileId(st))) unlinkSync(second);
-        }
+  const removeIn = (folders: readonly string[]): void => {
+    for (const name of names) {
+      for (const at of folders) {
+        const second = join(at, nameBeside(`.${name}`));
+        const st = lstatOrNull(second);
+        if (!st?.isFile()) continue;
+        const files = folders.map((folder) => lstatOrNull(join(folder, name)));
+        if (files.some((file) => file?.isFile() && fileId(file) === fileId(st))) unlinkSync(second);
       }
-    });
+    }
+  };
+  try {
+    // A command that has made nothing in a missing folder leaves none there.
+    if (lstatOrNull(target)) withRealFolder(target, (real) => removeIn([path, real]));
+    else removeIn([path]);
   } catch {
     // The folder can't be reached. Whoever carries the files over says so.
   }
@@ -222,6 +254,7 @@ function settle(from: OpenFolder, to: OpenFolder, name: string, notes: string[])
     unlinkSync(source);
     return;
   } else if (st.isSymbolicLink() && linkTargetOrNull(source) === linkTargetOrNull(target)) {
+    giveLinkTimes(target, lstatSync(source, { bigint: true }));
     unlinkSync(source);
     return;
   } else if (!st.isFile() && !st.isSymbolicLink()) {
@@ -359,9 +392,9 @@ export class StandInFolders {
   private addFolder({ target, seenAt, isInProject, isInGit = false }: StandInPlace): void {
     try {
       const path = join(this.dir, String(this.folders.length));
-      const mode = modeIfUsable(target, isInProject);
+      const real = ifUsable(target, isInProject);
       mkdirSync(path);
-      this.setMode(path, mode);
+      this.giveRights(path, real);
       this.folders.push({ path, target, bound: [], covered: [], links: {}, hidden: [] });
       this.readAt.set(path, lastChange(target));
       this.seenAt.set(path, seenAt);
@@ -373,18 +406,30 @@ export class StandInFolders {
     }
   }
 
-  /** Gives a folder the permissions of the real one. Its owner keeps his until the command starts. */
-  private setMode(path: string, mode: number | null): void {
-    if (mode === null) return;
+  /**
+   * Gives a folder the permissions of the real one, and its group if that is given on to what is new in it. Its owner keeps his
+   * until the command starts.
+   */
+  private giveRights(path: string, real: Stats | null): void {
+    if (!real) return;
+    const mode = modeOf(real);
     this.modes.set(path, mode);
-    if ((lstatSync(path).mode & 0o7777) !== (mode | OWNER)) chmodSync(path, mode | OWNER);
+    const own = lstatSync(path);
+    if ((mode & GIVES_GROUP) !== 0 && own.gid !== real.gid) {
+      try {
+        chownSync(path, own.uid, real.gid);
+      } catch {
+        // The person isn't in this group.
+      }
+    }
+    if (modeOf(own) !== (mode | OWNER)) setWholeMode(path, mode | OWNER);
   }
 
   private canBeUsedAgain(): boolean {
     try {
       for (const { path, target } of this.folders) {
         if (!lstatSync(path).isDirectory()) return false;
-        this.setMode(path, modeIfUsable(target, this.inProject.has(path)));
+        this.giveRights(path, ifUsable(target, this.inProject.has(path)));
         this.readAt.set(path, lastChange(target));
       }
       this.rights = new FolderRights();
@@ -638,15 +683,16 @@ export class StandInFolders {
         .filter((path) => !covered.has(firstPart(path)) && !bound.has(firstPart(path)));
       return { ...f, covered: [...covered], links: Object.fromEntries(links), hidden };
     });
-    // Written before the command starts, so that a crash leaves nothing whose place isn't known.
-    this.write(LIST_NAME, JSON.stringify(this.folders));
     this.folders.forEach((folder, i) => {
       this.prepare(folder, wanted.get(this.seenAt.get(folder.path) ?? folder.target)?.points ?? new Map(), before[i]?.links ?? {});
     });
+    // Written before the command starts, so that a crash leaves nothing whose place isn't known. While mount points are made there is
+    // no list: a crash can leave one that doesn't have its time yet.
+    this.write(LIST_NAME, JSON.stringify(this.folders));
     this.closedAt.clear();
     for (const [path, mode] of this.modes) {
       if ((mode & OWNER) === OWNER) continue;
-      chmodSync(path, mode);
+      setWholeMode(path, mode);
       this.closedAt.set(path, lstatSync(path).ctimeMs);
     }
     running.add(this);
@@ -702,9 +748,8 @@ export class StandInFolders {
     for (const name of Object.keys(links)) if (!isKept(name)) unlinkSync(join(folder.path, name));
     for (const [name, isFolder] of wanted) {
       if (points.has(name)) continue;
-      const path = join(folder.path, name);
-      if (isFolder) mkdirSync(path, { mode: MOUNT_POINT_MODE.folder });
-      else closeSync(openSync(path, 'wx', MOUNT_POINT_MODE.file));
+      if (this.written.has(LIST_NAME)) this.forget(LIST_NAME);
+      makeMountPoint(join(folder.path, name), isFolder);
       points.set(name, isFolder);
     }
     for (const [name, to] of Object.entries(folder.links)) {
@@ -1041,8 +1086,8 @@ export class StandInFolders {
     const note = `${folder.path}.part`;
     try {
       const part = readFileSync(note, 'utf8');
-      if (dirname(part) === folder.target && /^\..*\.from-command$/.test(basename(part)) && lstatOrNull(part)) {
-        withRealFolder(folder.target, (real) => rmSync(join(real, basename(part)), { force: true }));
+      if (/^\..*\.from-command$/.test(basename(part)) && lstatOrNull(part)) {
+        withRealFolder(dirname(part), (real) => rmSync(join(real, basename(part)), { force: true }));
       }
       unlinkSync(note);
     } catch {
@@ -1085,14 +1130,7 @@ export class StandInFolders {
     const known = new Set([...folder.bound, ...folder.covered]);
     for (const name of namesIn(folder.path)) {
       const path = join(folder.path, name);
-      if (!known.has(name) && !isMountPoint(path)) continue;
-      const st = lstatOrNull(path);
-      try {
-        if (st?.isDirectory()) rmdirSync(path);
-        else if (st?.isFile() && st.size === 0) unlinkSync(path);
-      } catch {
-        // Not empty.
-      }
+      if (!lstatOrNull(path)?.isSymbolicLink() && (known.has(name) || isMountPoint(path))) removeEmpty(path);
     }
     for (const [name, to] of Object.entries(folder.links)) {
       const path = join(folder.path, name);
@@ -1104,8 +1142,11 @@ export class StandInFolders {
   static finishAbandoned(homeDir?: string): void {
     for (const root of listStandInRoots(homeDir)) {
       checkedForAbandoned.add(root);
-      for (const id of namesIn(root)) {
-        if (!/^[^-]+-[^-]/.test(id) || isProcessRunning(id)) continue;
+      const ids = namesIn(root);
+      // First of all: what follows needs Git, and that stops at settings that are only half there.
+      for (const id of ids) if (isNoteOfSave(id) && !isProcessRunning(id) && !StandInFolders.finishAbandonedSave(join(root, id))) checkedForAbandoned.delete(root);
+      for (const id of ids) {
+        if (!/^[^-]+-[^-]/.test(id) || isNoteOfSave(id) || isProcessRunning(id)) continue;
         const dir = join(root, id);
         if (id.includes(MADE)) {
           if (removeMadeFolders(dir)) removeIfPossible(dir);
@@ -1132,6 +1173,17 @@ export class StandInFolders {
     }
   }
 
+  /** Returns whether the next command doesn't have to try again. */
+  private static finishAbandonedSave(note: string): boolean {
+    try {
+      finishSave(note);
+      return true;
+    } catch (err) {
+      // The repository is gone, or on a drive that isn't there now. The next start looks again.
+      return err instanceof Error && 'code' in err && err.code === 'ENOENT';
+    }
+  }
+
   /** Returns what the person should know, or nothing if a Git of the command still works. */
   private static finishAbandonedIn(dir: string): readonly string[] | undefined {
     const keptRights = KeptRights.abandoned(join(dir, RIGHTS_NAME));
@@ -1142,16 +1194,17 @@ export class StandInFolders {
     const gitFolders = GitFolderCopy.leftIn(dir, gitSettings);
     if (!gitFolders) return undefined;
     let folders: StandInFolder[] = [];
+    let list: string | undefined;
     try {
-      folders = readFolderList(readFileSync(join(dir, LIST_NAME), 'utf8'), dir);
+      list = lstatOrNull(join(dir, LIST_NAME)) ? readFileSync(join(dir, LIST_NAME), 'utf8') : '';
+      folders = readFolderList(list, dir);
     } catch {
-      // No list: the command never started, so the folders are empty.
+      // Without a whole list, the command never started, so there are only mount points and links in the folders. One that can't be
+      // read doesn't say that.
       for (const name of namesIn(dir)) {
-        try {
-          rmdirSync(join(dir, name));
-        } catch {
-          // Not empty: leave it.
-        }
+        const path = join(dir, name);
+        if (list !== undefined && /^\d+$/.test(name)) for (const one of namesIn(path)) removeEmpty(join(path, one));
+        if (lstatOrNull(path)?.isDirectory()) removeEmpty(path);
       }
     }
     for (const folder of folders) removeSecondNames(folder);

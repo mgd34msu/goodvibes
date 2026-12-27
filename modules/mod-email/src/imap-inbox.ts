@@ -3,8 +3,9 @@ import type * as net from 'node:net';
 import type * as tls from 'node:tls';
 import { stripHtmlToText } from '@goodvibes/documents/html-text';
 import { redactKnownValues } from '@goodvibes/redaction';
+import { Pace } from '@goodvibes/sandbox';
 import { assertSignInIsRead, sanitizeInboundHeader } from './headers-and-attachments.ts';
-import { parseImapFetchItems, parseImapSelectMetadata, quoteImapString, type ImapSelectMetadata } from './imap-protocol.ts';
+import { parseImapFetchItems, parseImapSelectMetadata, quoteImapString, withLiteral, type ImapSelectMetadata } from './imap-protocol.ts';
 import {
   fetchWholeText,
   FIRST_TEXT_BYTES,
@@ -19,7 +20,7 @@ import {
   type ImapMailbox,
 } from './imap.ts';
 import { readMailContent, type WrittenText } from './mail-content.ts';
-import { KEEP_AFTER_MS, noteMissing } from './mail-text.ts';
+import { KEEP_AFTER_MS, noteMissing, type MissingText } from './mail-text.ts';
 import { STEP_MAILS, type WalkStep, type WalkWish } from './mail-walks.ts';
 import { decodeMimeBody, parseBodyStructure, type ImapPart } from './mime.ts';
 import {
@@ -120,7 +121,10 @@ async function fetchRecords(io: Reader, tag: string, command: string, pass: stri
     if (items !== undefined) records.push({ ...parseImapFetchItems(items), position, header, ...(text ? { text } : {}) });
     items = undefined;
   };
-  for (const { line, literal, literalBytes } of chunks) {
+  const pace = new Pace();
+  for (const chunk of chunks) {
+    const { line, literalBytes } = chunk;
+    if (pace.isDue()) await pace.rest();
     const start = /^\*\s+(\d+)\s+FETCH\b/i.exec(line);
     if (start || (!isBehindLiteral && IS_NEWS.test(line))) close();
     if (start) {
@@ -132,20 +136,18 @@ async function fetchRecords(io: Reader, tag: string, command: string, pass: stri
     }
     if (items === undefined) continue;
     const separator = items === '' || isBehindLiteral ? '' : ' ';
-    const part = literal === undefined ? undefined : PART_FOLLOWS.exec(line)?.[1]?.toUpperCase();
-    isBehindLiteral = literal !== undefined && part === undefined;
-    if (part?.startsWith('HEADER')) header = literalBytes ?? literal!;
+    const part = literalBytes && PART_FOLLOWS.exec(line)?.[1]?.toUpperCase();
+    isBehindLiteral = literalBytes !== undefined && part === undefined;
+    if (part?.startsWith('HEADER')) header = literalBytes!;
     else if (part === 'TEXT') text = literalBytes;
-    items += separator + (isBehindLiteral
-      ? line.replace(/\{\d+\+?\}$/, () => quoteImapString(literal!.replace(/[\r\n\0]+/g, ' '), 'literal'))
-      : line);
+    items += separator + (isBehindLiteral ? withLiteral(chunk) : line);
   }
   close();
   return records;
 }
 
 const mailItems = (withStructure: boolean): string => `(UID FLAGS INTERNALDATE ${withStructure ? 'BODYSTRUCTURE ' : ''}`
-  + 'BODY.PEEK[HEADER.FIELDS (FROM TO REPLY-TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE CONTENT-TRANSFER-ENCODING)]<0.32768> '
+  + 'BODY.PEEK[HEADER.FIELDS (FROM TO REPLY-TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] '
   + `BODY.PEEK[TEXT]<0.${FIRST_TEXT_BYTES}>)`;
 
 /** The mails to be fetched, all at once or each by itself. */
@@ -175,9 +177,15 @@ interface ReadMail {
 /** Reads the texts of mails over one connection. */
 class MailReader {
   private asked = 0;
-  private isOverLimit = false;
+  private hasNoRoom = false;
+  private readonly pace = new Pace();
 
   constructor(private readonly inbox: Inbox, private readonly mailbox: ImapMailbox) {}
+
+  /** A mail can have thousands of receivers and files. */
+  private async rest(): Promise<void> {
+    if (this.pace.isDue()) await this.pace.rest();
+  }
 
   /** `isPlain`: the server was not asked for the structure, so a mail with parts shows only its beginning. */
   async read(record: FetchRecord, fetch: string, isPlain: boolean): Promise<ReadMail> {
@@ -190,7 +198,9 @@ class MailReader {
     const id = (name: string): string | undefined => sanitizeInboundHeader(headers.get(name) ?? '') || undefined;
     const contentType = headers.get('content-type') ?? 'text/plain';
     const charset = /charset=["']?([^"';\s]+)/i.exec(contentType)?.[1];
+    await this.rest();
     const structure = record.bodyStructure === undefined ? undefined : parseBodyStructure(record.bodyStructure);
+    await this.rest();
     const encoding = headers.get('content-transfer-encoding') ?? '7bit';
     const start = record.text ?? Buffer.alloc(0);
     const isText = /^text\//i.test(contentType);
@@ -205,7 +215,7 @@ class MailReader {
     const readText = async (part: ImapPart): Promise<WrittenText | undefined> => {
       // The beginning of a mail that is only one text came with its headers.
       if (part === mail) return structure || isText ? readWhole(part, 'TEXT', start, FIRST_TEXT_BYTES) : { text: await decodeMimeBody(start, encoding, charset) };
-      if (this.isOverLimit) return undefined;
+      if (this.hasNoRoom) return undefined;
       // The server stopped sending or the connection broke off. The mails read so far are kept, and the next time goes on
       // with this one; as the very first it is kept without this text, so that it cannot hold up the others.
       const notSent: WrittenText = { text: '', missing: 'refused' };
@@ -220,13 +230,14 @@ class MailReader {
         return piece && await readWhole(part, part.section, piece.bytes, asked);
       } catch (err) {
         if (signal?.aborted) throw err;
-        // An answer beyond the limits ends the connection; the other mails are kept with what came for them.
-        this.isOverLimit = err instanceof TooLongAnswerError;
-        return io.isClosed() && !this.isOverLimit ? notSent : undefined;
+        // An answer the memory has no room for ends the connection; the other mails are kept with what came for them.
+        this.hasNoRoom = err instanceof TooLongAnswerError;
+        return io.isClosed() && !this.hasNoRoom ? notSent : undefined;
       }
     };
     const content = await readMailContent(mail, readText);
-    const isCut = content.missing.some((why) => why !== 'too-long');
+    await this.rest();
+    const isCut = content.missing.includes('refused');
     const attachments = attachmentsInImapMail(content);
     let body = content.text;
     if (content.isUnread && !content.hasText) {
@@ -257,7 +268,7 @@ class MailReader {
         ...(receivedAt !== undefined ? { receivedAt } : {}),
         ...(record.internalDate !== undefined ? { arrivedAt: record.internalDate } : {}),
         ...(attachments.length > 0 ? { attachments } : {}),
-        isIncomplete: content.isUnread || isCut || (isPlain && !isText),
+        isIncomplete: content.isUnread || content.missing.length > 0 || (isPlain && !isText),
       },
     };
   }
@@ -269,22 +280,22 @@ interface FetchedMails {
   readonly isCutShort: boolean;
 }
 
-/** A mail of which the server says nothing, while it sends others. It is asked for again; see old-mails.ts. */
-function unsentMail(inbox: Inbox, user: string, { uid, arrivedAt }: Wanted['each'][number], body: string, isIncomplete: boolean): ImapFetchedMessage {
+/** A mail that did not come, while others did. It is asked for again; see old-mails.ts. */
+function unsentMail(inbox: Inbox, user: string, { uid, arrivedAt }: Wanted['each'][number], why: MissingText): ImapFetchedMessage {
   return {
     ...(uid !== undefined ? { uid } : {}),
     ...(inbox.uidValidity !== undefined ? { uidValidity: inbox.uidValidity } : {}),
     ...(arrivedAt !== undefined ? { receivedAt: arrivedAt, arrivedAt } : {}),
     fromAddr: 'unknown@imap',
     toAddr: user,
-    subject: isIncomplete ? '(no subject)' : '(mail that could not be read)',
-    body,
-    isIncomplete,
+    subject: '(no subject)',
+    body: noteMissing('', why),
+    isIncomplete: true,
   };
 }
 
 /**
- * Mails that did not come in one answer, because of one that is beyond the limits or that the server refuses, each by
+ * Mails that did not come in one answer, because the memory has no room for it or the server refuses one of them, each by
  * itself. Anything else that goes wrong ends it, so that no mail is taken for fetched that was not.
  */
 async function fetchOneByOne(open: () => Promise<Inbox>, first: Inbox, wanted: Wanted, mailbox: ImapMailbox, why: unknown): Promise<FetchedMails> {
@@ -294,7 +305,7 @@ async function fetchOneByOne(open: () => Promise<Inbox>, first: Inbox, wanted: W
   let connection: { readonly inbox: Inbox; readonly reader: MailReader } | undefined;
   let fault: unknown;
   let isCutShort = false;
-  let beyondLimits = 0;
+  let withoutRoom = 0;
   const disconnect = (): void => {
     connection?.inbox.end();
     connection = undefined;
@@ -326,10 +337,10 @@ async function fetchOneByOne(open: () => Promise<Inbox>, first: Inbox, wanted: W
         }
         disconnect();
         if (signal?.aborted || !(err instanceof TooLongAnswerError)) throw err;
-        beyondLimits += 1;
+        withoutRoom += 1;
         if (mail.uid !== undefined) {
-          messages.push(unsentMail(first, user, mail, '[This mail could not be read: what the mail server says about its headers and parts is too large.]', false));
-        } else if (messages.length === 0 && beyondLimits >= 2) {
+          messages.push(unsentMail(first, user, mail, 'no-room'));
+        } else if (messages.length === 0 && withoutRoom >= 2) {
           break;
         }
       }
@@ -341,7 +352,7 @@ async function fetchOneByOne(open: () => Promise<Inbox>, first: Inbox, wanted: W
     disconnect();
   }
   if (messages.length === 0) throw fault ?? why;
-  for (const mail of refused) if (mail.uid !== undefined) messages.push(unsentMail(first, user, mail, noteMissing('', 'refused'), true));
+  for (const mail of refused) if (mail.uid !== undefined) messages.push(unsentMail(first, user, mail, 'refused'));
   return { messages, isCutShort };
 }
 

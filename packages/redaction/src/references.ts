@@ -97,6 +97,11 @@ function namesCredential(name: string): boolean {
 const WORDS_ONLY_RE =
   /^(?:base(?:16|32|58|64)|b64|sha\d{1,3}|md5|utf\d{1,2}|x509|s3|ec2|k8s|auth2|v[1-9]|hs256|rs256|pbkdf2|argon2|r2|d1|[A-Za-z_$])+$/i;
 
+/** One name that says that a value or credential is kept under it: `header`, `apiKey`. */
+function isValueName(code: string): boolean {
+  return WORDS_ONLY_RE.test(code) && (VALUE_NAMES.has(code.toLowerCase()) || namesCredential(code));
+}
+
 /** Text in quotes that is a name and not a value: `"DB_PASSWORD"`, `'x-api-key'`, `"hex"`, `"/run/secrets/db"`. */
 function isNameLiteral(literal: string): boolean {
   const s = literal.trim();
@@ -231,7 +236,7 @@ interface Chain {
   readonly parts: readonly string[];
   readonly called: boolean;
   readonly emptyCall: boolean;
-  /** One of the calls is given a placeholder and nothing else: `read($NAME)`. */
+  /** One of the calls is given a placeholder or the name of a value and nothing else: `read($NAME)`, `bearer(header)`. */
   readonly filledIn: boolean;
   readonly indexed: boolean;
   /** Where the chain ends; `code.length` when a bracket was still open. */
@@ -277,7 +282,7 @@ function readChain(code: string, start: number): Chain | undefined {
     if (open === '(') {
       const given = code.slice(at + optional + 1, i).trim();
       if (given === '') emptyCall = true;
-      else if (placeholderEnd(given, 0) === given.length) filledIn = true;
+      else if (placeholderEnd(given, 0) === given.length || isValueName(given)) filledIn = true;
     }
     at = Math.min(code.length, i + 1);
   }
@@ -313,7 +318,7 @@ function codeAround(site: ValueSite, valueEnd: number): 0 | 1 | 2 {
     if (end > 0 && /[,{([;]/.test(text[end - 1]!)) return next === ',' ? 2 : 1;
   }
   if (next === ',' || next === ';') return 1;
-  if (value.endsWith('`') || (next === '}' && /[({][^(){}]*$/.test(left))) return 1;
+  if (value.endsWith('`') || (/^ {0,2}\}/.test(text.slice(valueEnd, valueEnd + 3)) && /[({][^(){}]*$/.test(left))) return 1;
   return 0;
 }
 

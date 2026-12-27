@@ -1,5 +1,5 @@
 import { relative, resolve } from 'node:path';
-import { channelKindName, channelListener, contractRounds, isUnknownMethod, missingSecretsText, readWholeList, unchangeableReason, whyNotDone, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
+import { channelKindName, channelListener, contractRounds, isUnknownMethod, listeningText, missingSecretsText, readWholeList, unchangeableReason, whyNotDone, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
   firstChars,
   hookEndText,
@@ -240,20 +240,20 @@ function channelItem(channel: MessagingChannel, projects: readonly ProjectRecord
   const project = channelProjectText(channel, projects);
   const accountLines = channelAccountLines(channel);
   const missing = missingSecretsText(channel);
+  const problems = [missing && `${missing}.`, channel.listenProblem, channel.missedProblem].filter((text) => text !== undefined);
   return {
     id,
     label: label || id,
     desc: [channelKindName(kind), ...(code ? [`send ${code}`] : []), project].join(' · '),
-    // Two names would leave no room for the label.
+    // Two names would leave no room for the label. The code of an account can only arrive in one that is listened to.
     right: missingSecretsText({ missingSecrets: channel.missingSecrets?.slice(0, 1) })
-      ?? (needsAccount(channel) ? 'no account' : !enabled ? 'off' : !channelListener(channel) ? 'on' : channel.listenerActive ? 'listening' : 'not listening'),
-    status: missing || channel.missedProblem || needsAccount(channel) ? 'warn' : enabled ? 'ok' : 'off',
+      ?? (needsAccount(channel) && !channel.listenProblem ? 'no account' : !enabled ? 'off' : !channelListener(channel) ? 'on' : listeningText(channel)),
+    status: problems.length > 0 || needsAccount(channel) ? 'warn' : enabled ? 'ok' : 'off',
     channel,
     detailLines: [
-      ...(missing ? [`${missing}.`] : []),
-      ...(channel.missedProblem ? [channel.missedProblem] : []),
+      ...problems,
       ...accountLines,
-      ...(missing || channel.missedProblem || accountLines.length > 0 ? [''] : []),
+      ...(problems.length > 0 || accountLines.length > 0 ? [''] : []),
       projectId ? (project === 'project is gone' ? 'Its project is no longer in GoodVibes.' : `Project: ${project}`) : 'Project: Auto, the one you used last',
       `Service: ${channelKindName(kind)}`,
       `ID: ${id}`,

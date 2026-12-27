@@ -9,7 +9,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
-import { movedText, refusalOf, refusalSaid } from './refusals.ts';
+import { errorText, LISTEN_SENTENCES, movedText, notOpenedText, refusalOf, refusalSaid } from './refusals.ts';
 import { socketAddress } from './socket-address.ts';
 
 export interface SlackSocketEnvelope {
@@ -110,6 +110,8 @@ export class SlackSocketModeClient {
   private healthyTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
   private connected = false;
+  /** Slack has said that it brings what is written, on the connection that is open now. */
+  private isReady = false;
   private lastSignAt: number | undefined;
 
   constructor(
@@ -124,6 +126,7 @@ export class SlackSocketModeClient {
       readonly onEvent: (ev: SlackSocketEvent) => void;
       /** From now on Slack brings what is written, each time the connection begins. */
       readonly onReady?: (() => void) | undefined;
+      /** `error`: it could not connect and tries again; `fatal`: Slack refused it, and it has given up. Both say why. */
       readonly onStateChange?: ((state: 'connected' | 'disconnected' | 'error' | 'fatal', detail?: string) => void) | undefined;
     },
   ) {}
@@ -164,7 +167,7 @@ export class SlackSocketModeClient {
         throw new Error(movedText('Slack', resp.status));
       }
       if (!resp.ok) {
-        const { text } = await refusalOf('Slack', resp);
+        const { text } = await refusalOf('Slack', resp, {}, LISTEN_SENTENCES);
         throw resp.status === 401 || resp.status === 403 ? new SlackFatalAuthError(text) : new Error(text);
       }
       const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'Slack connections.open');
@@ -173,7 +176,7 @@ export class SlackSocketModeClient {
         : {};
       if (!data.ok || typeof data.url !== 'string' || !data.url) {
         const said = typeof data.error === 'string' ? data.error : undefined;
-        const { text } = refusalSaid('Slack', said);
+        const { text } = refusalSaid('Slack', said, LISTEN_SENTENCES);
         throw said !== undefined && SLACK_FATAL_AUTH_ERRORS.has(said) ? new SlackFatalAuthError(text) : new Error(text);
       }
       const parsed = socketAddress('Slack', data.url, ['slack-msgs.com', 'slack.com']);
@@ -290,6 +293,7 @@ export class SlackSocketModeClient {
       this.ws = null;
     }
     this.connected = false;
+    this.isReady = false;
     this.stopped = false;
     const gen = ++this.startGen;
     let wsUrl: string;
@@ -311,7 +315,8 @@ export class SlackSocketModeClient {
     this.connectTimer = setTimeout(() => {
       this.connectTimer = null;
       if (this.stopped || gen !== this.startGen || this.ws !== ws) return;
-      this.forceReconnectSocket('Slack did not answer for a minute.');
+      this.options.onStateChange?.('error', 'Slack did not answer for a minute.');
+      this.forceReconnectSocket('connect timeout');
     }, SILENCE_MS);
     unrefTimer(this.connectTimer);
 
@@ -354,18 +359,14 @@ export class SlackSocketModeClient {
       });
     });
 
-    ws.addEventListener('close', () => {
+    ws.addEventListener('close', (ev) => {
       if (this.ws !== ws) return;
       this.clearConnectionTimers();
       this.connected = false;
       this.ws = null;
+      if (!this.isReady && !this.stopped) this.options.onStateChange?.('error', notOpenedText('Slack', (ev as CloseEvent).reason));
       this.options.onStateChange?.('disconnected');
       if (!this.stopped) this.scheduleReconnect();
-    });
-
-    ws.addEventListener('error', () => {
-      if (this.ws !== ws) return;
-      this.options.onStateChange?.('error', 'WebSocket error');
     });
   }
 
@@ -383,6 +384,7 @@ export class SlackSocketModeClient {
       sendAck(JSON.stringify({ envelope_id: env.envelope_id }));
     }
     if (env.type === 'hello') {
+      this.isReady = true;
       this.reconnectAttempts = 0;
       this.options.onReady?.();
       return;
@@ -440,6 +442,7 @@ export class SlackSocketModeClient {
           this.options.onStateChange?.('fatal', err.message);
           return;
         }
+        this.options.onStateChange?.('error', errorText('Slack', err));
         this.scheduleReconnect();
       });
     }, delay);

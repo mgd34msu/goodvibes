@@ -135,6 +135,9 @@ export class ProgramAdditions {
           lastMessageId,
         }, added.turnEnds);
       });
+    } catch (err) {
+      if (!resume.openCalls?.length || !leftCalls.isGone(chosen, err)) throw err;
+      this.endLostCalls(sessionId, chosen, left);
     } finally {
       this.reading.delete(sessionId);
     }

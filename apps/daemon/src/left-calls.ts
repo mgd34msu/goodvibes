@@ -1,7 +1,7 @@
 /**
  * Calls an outside program goes on with after its reply, a command in the background for example. How they end stands in
  * the rows they have in the session, and in those of its copies. Nobody tells it when the program that ran them is gone, as
- * after a restart: it is asked once a copy is opened.
+ * after a restart: it is asked once the session or a copy is opened, also one the session has gone on without.
  */
 import { ADDRESS_FIELD, programKey, programOfKey, type ProgramRef, type SessionRecord } from '@goodvibes/contracts';
 import {
@@ -80,8 +80,21 @@ export class LeftCalls {
     void rest().then(() => this.look(sessionId)).catch((err: unknown) => { this.report(sessionId, undefined, err); });
   }
 
-  /** The rows of a copy whose calls go on in the program of another session. */
   private async look(sessionId: string): Promise<void> {
+    const { sink, modelChoices, idleDriverSessions: { conversations } } = this.daemon;
+    const session = this.isOver() ? undefined : sink.getSession(sessionId);
+    if (!session) return;
+    // The program an open session has now is asked together with what the user added there, by `ProgramAdditions`.
+    const { driverId, acpAgentId } = modelChoices.programOf(session);
+    const current = session.status === 'closed' ? undefined : programKey(driverId, acpAgentId);
+    for (const { program, conversation } of conversations.withOpenCalls(sessionId)) {
+      if (program !== current && !this.running(sessionId, program)) await this.askStored(sessionId, program, conversation);
+    }
+    await this.lookAtCopied(sessionId);
+  }
+
+  /** The rows of a copy whose calls go on in the program of another session. */
+  private async lookAtCopied(sessionId: string): Promise<void> {
     if (this.isOver()) return;
     const { conversations } = this.daemon.idleDriverSessions;
     const owners = new Map(conversations.copiedCalls(sessionId).map(({ ownerId, program }) => [JSON.stringify([ownerId, program]), { ownerId, program }]));

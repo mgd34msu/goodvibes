@@ -1,7 +1,6 @@
 /**
  * The copies of drafts that were put from here into mailboxes on IMAP servers. A mailbox has one of each draft: once a new
- * one is there, the one before is deleted, and tried again with the next syncs while that fails. The copy of a draft that
- * was sent goes with the next sync, so that nobody sends it a second time from there.
+ * one is there, the one before is deleted, and tried again with the next syncs while that fails. Nothing else deletes one.
  */
 import type { Database } from 'bun:sqlite';
 import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
@@ -18,7 +17,6 @@ const DRAFT_COPIES_DDL = `
     written_at INTEGER NOT NULL,
     uid INTEGER,
     numbering INTEGER,
-    is_own INTEGER NOT NULL,
     is_over INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS idx_email_draft_copies_draft ON mod_email_draft_copies(draft_id);
@@ -37,8 +35,6 @@ export const DRAFT_COPIES_MIGRATION: SchemaMigrationSpec = {
 export interface DraftCopy extends DraftThere {
   readonly draftId: string;
   readonly accountId: string;
-  /** Whether it is in the account of the draft, and was not put into another one on purpose. */
-  readonly isOwn: boolean;
 }
 
 export class DraftCopies {
@@ -60,22 +56,20 @@ export class DraftCopies {
   }
 
   /** It is noted before it is sent, so that it is found when nobody hears whether it arrived. */
-  begin({ messageId, draftId, accountId, mailbox, writtenAt, isOwn }: DraftCopy): void {
-    this.db.query('INSERT INTO mod_email_draft_copies (message_id, draft_id, account_id, mailbox, written_at, is_own) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(messageId, draftId, accountId, mailbox, writtenAt, isOwn ? 1 : 0);
+  begin({ messageId, draftId, accountId, mailbox, writtenAt }: DraftCopy): void {
+    this.db.query('INSERT INTO mod_email_draft_copies (message_id, draft_id, account_id, mailbox, written_at) VALUES (?, ?, ?, ?, ?)')
+      .run(messageId, draftId, accountId, mailbox, writtenAt);
   }
 
   /**
-   * This one is in the mailbox now, and the earlier ones there are to be deleted. When the draft came over from another
-   * account, so is its copy in that one. `names`: the ids that the account has and had here.
+   * This one is in the mailbox now, and the earlier ones in the same account are to be deleted. `names`: the ids that the
+   * account has and had here.
    */
-  arrived({ messageId, draftId, isOwn, number }: DraftCopy, names: readonly string[]): void {
+  arrived({ messageId, draftId, number }: DraftCopy, names: readonly string[]): void {
     this.db.transaction(() => {
       this.db.query('UPDATE mod_email_draft_copies SET uid = ?, numbering = ? WHERE message_id = ?').run(number?.uid ?? null, number?.numbering ?? null, messageId);
-      this.db.query(
-        `UPDATE mod_email_draft_copies SET is_over = 1
-         WHERE draft_id = ? AND message_id <> ? AND (account_id IN (SELECT value FROM json_each(?)) OR (is_own = 1 AND ? = 1))`,
-      ).run(draftId, messageId, JSON.stringify(names), isOwn ? 1 : 0);
+      this.db.query('UPDATE mod_email_draft_copies SET is_over = 1 WHERE draft_id = ? AND message_id <> ? AND account_id IN (SELECT value FROM json_each(?))')
+        .run(draftId, messageId, JSON.stringify(names));
     })();
   }
 
@@ -85,13 +79,11 @@ export class DraftCopies {
 
   /** The copies of a draft in an account, the last one first. */
   private copiesOf(draftId: string, names: readonly string[], isOver: boolean): DraftCopy[] {
-    return this.db.query<Omit<DraftCopy, 'isOwn' | 'number'> & { isOwn: number } & { [K in keyof MailNumber]: number | null }, [string, string, number]>(
-      `SELECT message_id AS messageId, draft_id AS draftId, account_id AS accountId, mailbox, written_at AS writtenAt, uid, numbering, is_own AS isOwn
+    return this.db.query<Omit<DraftCopy, 'number'> & { [K in keyof MailNumber]: number | null }, [string, string, number]>(
+      `SELECT message_id AS messageId, draft_id AS draftId, account_id AS accountId, mailbox, written_at AS writtenAt, uid, numbering
        FROM mod_email_draft_copies WHERE draft_id = ? AND account_id IN (SELECT value FROM json_each(?)) AND is_over = ? ORDER BY rowid DESC`,
     ).all(draftId, JSON.stringify(names), isOver ? 1 : 0)
-      .map(({ uid, numbering, isOwn, ...copy }) => ({
-        ...copy, isOwn: isOwn === 1, ...(uid !== null && numbering !== null ? { number: { uid, numbering } } : {}),
-      }));
+      .map(({ uid, numbering, ...copy }) => ({ ...copy, ...(uid !== null && numbering !== null ? { number: { uid, numbering } } : {}) }));
   }
 
   /** Drafts of which an account may have more copies than one, or one that is to be deleted. */
@@ -134,19 +126,10 @@ export class DraftCopies {
     }
   }
 
-  /** The draft was sent, and none of its copies is to stay in a mailbox. */
-  allOver(draftId: string): void {
-    this.db.query('UPDATE mod_email_draft_copies SET is_over = 1 WHERE draft_id = ?').run(draftId);
-  }
-
-  /**
-   * The draft is gone here. One that was not sent leaves its last copy in the mailbox, also when another draft gets the
-   * same id. A copy can still be on its way.
-   */
-  leave(draftId: string, isSent: boolean): void {
+  /** The draft was sent or deleted here. Its last copy stays in the mailbox, also when another draft gets the same id. */
+  leave(draftId: string): void {
     void this.inTurn(draftId, async () => {
-      if (isSent) this.allOver(draftId);
-      else this.db.query('DELETE FROM mod_email_draft_copies WHERE draft_id = ? AND is_over = 0').run(draftId);
+      this.db.query('DELETE FROM mod_email_draft_copies WHERE draft_id = ? AND is_over = 0').run(draftId);
     }).catch(() => { /* A copy that is still listed does no harm */ });
   }
 }

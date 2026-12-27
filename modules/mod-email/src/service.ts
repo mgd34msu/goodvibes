@@ -1621,9 +1621,7 @@ export class EmailService {
         signal,
       }, async (drafts) => {
         const mailbox = await drafts.folder();
-        const copy = {
-          mailbox, messageId: mail.messageId, writtenAt, draftId, accountId: resolvedAccountId, isOwn: resolvedAccountId === (draft.accountId ?? 'default'),
-        };
+        const copy = { mailbox, messageId: mail.messageId, writtenAt, draftId, accountId: resolvedAccountId };
         this.draftCopies.begin(copy);
         this.draftCopies.arrived({ ...copy, number: await drafts.put(mailbox, mail) }, names);
         // The draft is in the mailbox, whatever becomes of the copy before it
@@ -1832,30 +1830,26 @@ export class EmailService {
     return this.deleteMail(id, 'drafts');
   }
 
-  /**
-   * Takes a draft out that was sent or isn't wanted any more. One that came from Gmail is deleted there too, with
-   * `letGoOfDraft`, and the copies of one that was sent are deleted in their mailboxes with the next syncs.
-   */
-  private takeDraftOut({ id, accountId = 'default', messageId }: MailHead, isSent: boolean): LeftOfMail | undefined {
+  /** Takes a draft out that was sent or isn't wanted any more. One that came from Gmail is deleted there too, with `letGoOfDraft`. */
+  private takeDraftOut({ id, accountId = 'default', messageId }: MailHead): LeftOfMail | undefined {
     return this.db.transaction(() => {
       if (isDraftOfGmail(id)) this.goneDrafts.add({ id, accountId, messageId });
-      if (isSent) this.draftCopies.allOver(id);
       return this.takeOut(id, 'drafts');
     })();
   }
 
   /** Nothing waits for Gmail. */
-  private letGoOfDraft(id: string, left: LeftOfMail | undefined, isSent: boolean): void {
+  private letGoOfDraft(id: string, left: LeftOfMail | undefined): void {
     if (left) this.letGoOf(left);
     if (isDraftOfGmail(id)) this.goneDrafts.deleteThem();
-    if (left) this.draftCopies.leave(id, isSent);
+    if (left) this.draftCopies.leave(id);
   }
 
   /** Deletes a draft, in Gmail as well when it came from there. `stillIn` says that this failed there. */
   async discardDraft(id: string): Promise<{ readonly deleted: boolean; readonly stillIn?: 'Gmail' }> {
     const draft = this.headOf(id);
-    const left = draft?.folder === 'drafts' ? this.takeDraftOut(draft, false) : undefined;
-    this.letGoOfDraft(id, left, false);
+    const left = draft?.folder === 'drafts' ? this.takeDraftOut(draft) : undefined;
+    this.letGoOfDraft(id, left);
     return { deleted: left !== undefined, ...(await this.leftOfDraft(id)) };
   }
 
@@ -2152,7 +2146,7 @@ export class EmailService {
         // Its own copy is here already
         this.addedFiles.drop(this.sentMails.end(messageId));
         await this.withDraftNow(draft, (now, stays) => {
-          if (now && !stays) this.letGoOfDraft(draft.id, this.takeDraftOut(now, true), true);
+          if (now && !stays) this.letGoOfDraft(draft.id, this.takeDraftOut(now));
         });
       } else {
         const here = sending.files.filter(({ id }) => this.findAttachment(id) !== null);
@@ -3170,10 +3164,10 @@ export class EmailService {
         for (const file of files) this.listFile(rowId, copies.get(file.id) ?? file);
         if (needsCopy) this.sentMails.addMissingCopy({ mailId: rowId, writtenAt: mail.writtenAt });
         this.sentMails.end(mail.messageId);
-        return goneDraft && this.takeDraftOut(goneDraft, true);
+        return goneDraft && this.takeDraftOut(goneDraft);
       })();
       // The mail is out, so the answer doesn't wait for Gmail to delete the draft
-      if (goneDraft) this.letGoOfDraft(goneDraft.id, left, true);
+      if (goneDraft) this.letGoOfDraft(goneDraft.id, left);
       this.mailsChanged();
       return {
         ...this.headOf(rowId)!,

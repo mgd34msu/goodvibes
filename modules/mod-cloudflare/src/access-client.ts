@@ -793,6 +793,8 @@ export interface CloudflareAccessJwtVerifierOptions {
   readonly jwksTtlMs?: number | undefined;
   readonly minRefreshIntervalMs?: number | undefined;
   readonly nowFn?: (() => number) | undefined;
+  /** Ends every request, also those under way. */
+  readonly stop?: AbortSignal | undefined;
 }
 
 /**
@@ -810,6 +812,7 @@ export class CloudflareAccessJwtVerifier {
   private readonly jwksTtlMs: number;
   private readonly minRefreshIntervalMs: number;
   private readonly nowFn: () => number;
+  private readonly stop: AbortSignal | undefined;
   private readonly jwksCache = new Map<string, CachedJwksEntry>();
   private readonly inFlightJwks = new Map<string, Promise<CachedJwksEntry>>();
   private cacheGen = 0;
@@ -828,6 +831,7 @@ export class CloudflareAccessJwtVerifier {
         ? Math.max(1_000, Math.floor(options.minRefreshIntervalMs))
         : DEFAULT_ACCESS_JWKS_MIN_REFRESH_INTERVAL_MS;
     this.nowFn = options?.nowFn ?? (() => Date.now());
+    this.stop = options?.stop;
   }
 
   clearCache(): void {
@@ -860,8 +864,8 @@ export class CloudflareAccessJwtVerifier {
 
     let resp: Response | undefined;
     try {
-      const { fetchImpl, dnsLookupFn } = this;
-      resp = await requestPublic('Cloudflare', verifiedUrl, { method: 'GET', headers: { accept: 'application/json' } }, { fetchImpl, dnsLookupFn });
+      const { fetchImpl, dnsLookupFn, stop } = this;
+      resp = await requestPublic('Cloudflare', verifiedUrl, { method: 'GET', headers: { accept: 'application/json' } }, { fetchImpl, dnsLookupFn, stop });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
         throw new CloudflareControlPlaneError(

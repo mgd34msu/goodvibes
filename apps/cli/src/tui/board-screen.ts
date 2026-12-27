@@ -6,7 +6,7 @@ import {
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import {
   BOARD_COLUMN_NAMES, BOARD_COLUMNS, BOARD_SOURCES, BOARD_WITHOUT_PROJECT, cardTakenLine, heldBackLine, INCOMING_IS_CHECKED, REWORDED_MEANWHILE,
-  type BoardCard, type BoardColumn, type BoardSource, type IncomingItem,
+  TEXT_NOT_CHECKED, type BoardCard, type BoardColumn, type BoardSource, type IncomingItem,
 } from '@goodvibes/contracts/board';
 import { withModule } from './modal-keys/loaders.ts';
 import { doneNotice, failedNotice } from './modals/notice.ts';
@@ -174,7 +174,8 @@ class BoardScreen extends PagesScreen<Page> {
             id: `card:${card.id}`,
             label: onOneLine(card.title),
             detail: projectId ? undefined : projectNames.get(card.projectId) ?? card.projectId,
-            right: card.quarantined ? 'held back' : card.hasActiveLease ? 'taken' : undefined,
+            right: card.quarantined ? 'held back'
+              : [...(card.hasActiveLease ? ['taken'] : []), ...(card.unchecked ? ['not checked'] : [])].join(', ') || undefined,
             run: () => this.open({ at: 'card', id: card.id }),
           })));
         }),
@@ -215,7 +216,7 @@ class BoardScreen extends PagesScreen<Page> {
   }
 
   private cardView(card: BoardCard): View {
-    const { id, title, description, status, projectId, quarantined, quarantineReason } = card;
+    const { id, title, description, status, projectId, quarantined, quarantineReason, unchecked } = card;
     const taken = cardTakenLine(card);
     const isTakeable = !taken && !quarantined && status !== 'done' && status !== 'blocked';
     return {
@@ -223,6 +224,7 @@ class BoardScreen extends PagesScreen<Page> {
       lines: [
         { text: `${BOARD_COLUMN_NAMES[status]}, ${this.projectNames.get(projectId) ?? projectId}` },
         ...(quarantined ? [{ text: heldBackLine(quarantineReason), isWarning: true }] : []),
+        ...(unchecked ? [{ text: TEXT_NOT_CHECKED, isWarning: true }] : []),
         ...(taken ? [{ text: taken }] : []),
       ],
       ...(description ? { written: { text: description } } : {}),
@@ -393,13 +395,13 @@ class BoardScreen extends PagesScreen<Page> {
       // On another page Enter still means what the user is looking at.
       if (!this.isOver() && this.page.at === 'incoming') spendAgain();
       void this.load();
-    }).then(({ said, modelFailed }) => {
+    }).then(({ said, inOneLine, modelFailed }) => {
       // Another item can be typed there by now.
       if (this.item === item) {
         this.item = NO_ITEM;
         if (!this.isOver() && this.page.at === 'incoming') this.back();
       }
-      this.sayEnd((modelFailed ? failedNotice : doneNotice)(said), said);
+      this.sayEnd((modelFailed ? failedNotice : doneNotice)(said), inOneLine);
     }, (err: unknown) => this.sayFailure(err, 'Putting it on the board'));
   }
 

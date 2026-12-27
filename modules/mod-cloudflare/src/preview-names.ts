@@ -197,6 +197,8 @@ export async function preparePreviewName(
   if (name === undefined) throw notReady('No name is free for this preview.');
 
   const undo: (() => Promise<unknown>)[] = [];
+  /** Cloudflare gave no clear answer about the record, so it can come up yet. */
+  let mayComeUp = false;
   const isBegunNow = before === undefined;
   if (isBegunNow) keep(ctx, accountId, () => false, [{ zoneId, name, target, preview: { port } }]);
   try {
@@ -223,6 +225,9 @@ export async function preparePreviewName(
         what: `DNS record ${shownHostname(name)}`,
         make: () => client.createDnsRecord({ zoneId, type: 'CNAME', name, content: target, proxied: true, ttl: 1, comment: DNS_RECORD_COMMENT }),
         find,
+      }).catch((err: unknown): never => {
+        mayComeUp = mayBeDone(err);
+        throw err;
       }));
     }
     keep(ctx, accountId, (one) => one === name, [{ id, zoneId, name, target, preview: { port } }]);
@@ -238,6 +243,7 @@ export async function preparePreviewName(
         break;
       }
     }
+    if (mayComeUp) stays ||= ' The next preview looks for it. Everything else that was made for it was taken back.';
     if (isBegunNow && !stays) keep(ctx, accountId, (one) => one === name);
     throw notReady(`${shownHostname(name)} could not be set up at Cloudflare: ${saidBy(err)}.${stays || (undo.length > 0 ? ' What was made for it was taken back.' : '')}`);
   }

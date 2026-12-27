@@ -21,6 +21,7 @@ import {
   isDangerousEnvKey,
   SANDBOX_TLS_OVERRIDE_ENV_KEYS,
   SECRET_ENV_PATTERN,
+  sshAgentFor,
   stripDynamicLinkerEnv,
 } from './env.ts';
 import { removeTreeSync } from './fs-safety.ts';
@@ -28,7 +29,6 @@ import { endCommand, endLeftGroup } from './ending-commands.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
 import type { ForGit } from './git-box.ts';
 import { listenForPushes } from './git-pushes.ts';
-import { quote } from './git-relay.ts';
 import type { GitPush } from './git-reports.ts';
 import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
@@ -37,6 +37,7 @@ import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace
 import { Progress, STUCK_AFTER_MS } from './progress.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { temporaryPath } from './session-folder.ts';
+import { quote } from './shell.ts';
 import { hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
@@ -371,9 +372,10 @@ export async function runContained(
 
     const hasRunOut = watchMemory();
     const mark = options.exactEnv ? {} : markForCommand(wrapped);
+    const keys = options.exactEnv || options.replaceEnv ? {} : sshAgentFor(containmentStatus);
     const start = () => startMarked(mark, (descriptors) => Bun.spawn(cmd, {
       cwd,
-      env: { ...env, ...mark },
+      env: { ...keys, ...env, ...mark },
       stdio: [options.input ?? 'ignore', 'pipe', 'pipe', ...descriptors],
       detached: true,
     }));
@@ -691,6 +693,7 @@ export function spawnContainedProcess(
     const launcher = useSandbox ? undefined : options.launcher;
     // Whoever starts something on the host has its own way to end what that has started.
     const mark = useSandbox && !options.exactEnv ? markForCommand(wrapped) : {};
+    const keys = useSandbox && !options.exactEnv ? sshAgentFor(wrapped.containmentStatus) : {};
     const proc = startIn(safeCwd, () => startExpendable(() => (launcher
       ? startMarked(launcher.mark, (descriptors) => Bun.spawn([...launcher.argv, ...wrapped.cmd], {
           cwd: safeCwd,
@@ -700,7 +703,7 @@ export function spawnContainedProcess(
         }))
       : startMarked(mark, (descriptors) => Bun.spawn([...(options.around ?? []), ...wrapped.cmd], {
           cwd: safeCwd,
-          env: { ...cleanEnv, ...mark },
+          env: { ...keys, ...cleanEnv, ...mark },
           stdio: [options.stdin ?? 'pipe', options.stdout ?? 'pipe', options.stderr ?? 'pipe', ...descriptors],
           detached: true,
         })))));

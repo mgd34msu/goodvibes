@@ -3,11 +3,11 @@
  * soon as it needs it. For that of GoodVibes, the person's own Git does it outside of the sandbox, see `prepareContents`. When
  * that fails, it is said what isn't there, and why.
  */
-import { buildSanitizedEnv, everyGitSetting, forgetGitSettings, isTrustedFolder, lineFor, NOT_STORED, type ContentsSource } from '@goodvibes/sandbox';
-import { firstChars } from '@goodvibes/contracts';
+import { forgetGitSettings, lineFor, NOT_STORED, type ContentsSource } from '@goodvibes/sandbox';
 import { listAllGit, nameText } from './file-names.ts';
-import { commandIn, explainWay, waysOfItsOwn, type DiscoveredRepoLayout, type PartialRepository } from './hardening.ts';
+import { commandIn, explainWay, waysOfItsOwn, type DiscoveredRepoLayout, type PartialRepository, type WayToServer } from './hardening.ts';
 import { pickContainment, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
+import { inOneLine, personFor } from './sign-in.ts';
 
 const NEEDS_CONTENTS = new Set([
   'apply', 'archive', 'checkout', 'checkout-index', 'cherry-pick', 'commit', 'merge', 'merge-recursive', 'merge-tree', 'read-tree', 'rebase', 'reset', 'restore',
@@ -62,22 +62,19 @@ export function handOn(use: (piece: Uint8Array) => void): HandedOn {
   };
 }
 
-/** What the person says to their own Git in the environment about servers and how to get to them. */
-const ABOUT_SERVERS = /^(?:GIT_(?:SSL_|PROXY_SSL_|SSH|HTTP_)\w*|GIT_PROXY_COMMAND|SSL_CERT_(?:FILE|DIR))$/;
 /** The one that fetches keeps what it has got for a moment, and does nothing else with it. */
 const FETCHES = '[fetch]\n\tnegotiationAlgorithm = noop\n\tunpackLimit = 1\n\twriteCommitGraph = false\n[transfer]\n\tunpackLimit = 1\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n';
 
 /**
  * What the person's own Git needs to fetch what is missing: their settings and sign-in, and nothing of the repository but the
- * addresses. A repository can come from anywhere, so that is only for a folder that they trust. A text says why it can't be done.
+ * addresses. A text says why it can't be done.
  */
-export function contentsFor(folder: string, { commonDir, worktreeRoot }: DiscoveredRepoLayout, { servers, hasSha256 }: PartialRepository): ContentsSource | string {
-  if (![commonDir, worktreeRoot].some((path) => path !== undefined && isTrustedFolder(path))) {
-    return 'GoodVibes gets them from the server only in a folder that you trust.';
-  }
+export function contentsFor(folder: string, layout: DiscoveredRepoLayout, { servers, hasSha256 }: PartialRepository): ContentsSource | string {
+  const person = personFor(folder, layout);
+  if (!person) return 'GoodVibes gets them from the server only in a folder that you trust.';
   const remotes = [...new Set(servers.flatMap(({ section, subsection }) => (section === 'remote' && subsection !== undefined ? [subsection] : [])))];
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => ABOUT_SERVERS.test(name)));
   return {
+    ...person,
     remotes,
     config: [
       `[core]\n\trepositoryformatversion = ${hasSha256 ? '1' : '0'}\n\tbare = true\n\thooksPath = /dev/null\n`, hasSha256 ? '[extensions]\n\tobjectFormat = sha256\n' : '', FETCHES,
@@ -87,21 +84,11 @@ export function contentsFor(folder: string, { commonDir, worktreeRoot }: Discove
         return lineFor([section, ...(of === undefined ? [] : [of]), key].join('.'), value);
       }),
     ].join(''),
-    settings: everyGitSetting(folder).map(({ key, value }) => lineFor(key, value)).join(''),
-    env: buildSanitizedEnv(process.env, env, Object.keys(env), Object.keys(env)),
   };
 }
 
-/** These say nothing to anybody. */
-const ALWAYS_SAID = /^(?:Please make sure you have the correct access rights|and the repository exists\.)/;
-
-const inOneLine = (lines: readonly string[]): string => {
-  const said = lines.map((line) => line.trim().replace(/^(?:fatal|error|remote): /, '').replace(/\/\/[^/\s@]+@/g, '//')).filter((line) => line && !ALWAYS_SAID.test(line));
-  return firstChars([...new Set(said)].slice(0, 4).map((line) => line.replace(/[.\s]+$/, '')).join('; '), 600).replace(/[.\s]*$/, '.');
-};
-
 /** Why something could not be fetched: `said` by the Git that was to fetch it, if that has failed, and `stderr` by the one that needed it. */
-export function whyNotFetched(said: string | undefined, stderr: string, folder: string, { ways }: PartialRepository): string {
+export function whyNotFetched(said: string | undefined, stderr: string, folder: string, ways: readonly WayToServer[]): string {
   if (said === undefined) {
     const lines = stderr.split('\n').filter((line) => line.startsWith(NOT_STORED));
     return lines.length > 0

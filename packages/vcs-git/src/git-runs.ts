@@ -16,13 +16,15 @@ import {
 import { closedPlaces, isClosed, isOpenToChanges } from './closed-places.ts';
 import { look, takeIndex, textName, type TakenIndex } from './file-names.ts';
 import {
-  buildHardenedGitArgs, buildHardenedGitEnv, commandIn, follow, GitHardeningError, leavesSubmodules, valuesFor, waysOfPerson, type DiscoveredRepoLayout, type PartialRepository, type RepositoryFilters,
+  buildHardenedGitArgs, buildHardenedGitEnv, commandIn, follow, GitHardeningError, leavesSubmodules, valuesFor, waysOfPerson, withoutOwnSignIns, withOwnSignIns,
+  type DiscoveredRepoLayout, type PartialRepository, type RepositoryFilters,
 } from './hardening.ts';
 import { unquoteGitName } from './hunk-patch.ts';
 import type { GitExecOptions, VcsContainmentOptions } from './index.ts';
 import { clearLeftovers, clearUnfinishedContents } from './leftovers.ts';
 import { contentsFor, explainMissing, handOn, lacksContents, needsContents, whyNotFetched, type HandedOn } from './missing-contents.ts';
 import { settingsOutside } from './settings-outside.ts';
+import { explainFilters, explainSignIn, personFor, signInFor } from './sign-in.ts';
 
 export interface GitExecResult {
   readonly ok: boolean;
@@ -44,7 +46,7 @@ export function isGitContained(opts?: VcsContainmentOptions): boolean {
 }
 
 const NO_REPOSITORY: RepositoryFilters = {
-  layout: { configFiles: [], findSubmoduleConfigFiles: () => new Set(), links: [] }, repoFilters: [], repoLfsPrograms: false, files: [], links: [],
+  layout: { configFiles: [], findSubmoduleConfigFiles: () => new Set(), links: [] }, repoFilters: [], repoLfsPrograms: false, files: [], links: [], ways: [],
 };
 
 /** The flags that keep the settings of a repository from starting programs, and what else they say. */
@@ -374,8 +376,11 @@ export async function runGit(
   const needs = needsOf(args, options);
   // What the person has set for servers counts as it is now.
   if (options.allowHttps) forgetGitSettings();
-  const { safetyFlags, repository } = lookAt(safeCwd, args, options);
-  const env = { ...plainEnv, ...valuesFor(safetyFlags) };
+  const { safetyFlags: strictFlags, repository } = lookAt(safeCwd, args, options);
+  const { signInTo } = options;
+  const signIn = signInTo && signInFor(safeCwd, repository.layout, signInTo);
+  const safetyFlags = !signInTo ? strictFlags : signIn ? withOwnSignIns(strictFlags) : withoutOwnSignIns(strictFlags, safeCwd);
+  const env ={ ...plainEnv, ...valuesFor(safetyFlags) };
   const isInWork = isInWorkFolder(safeCwd);
   if (repository.layout.gitDir !== undefined && !isInWork) clearLeftovers(repository.layout.gitDir, repository.layout.commonDir);
   const keeper = keeperOf(safeCwd, options, needs, repository);
@@ -398,9 +403,13 @@ export async function runGit(
     cwd: safeCwd, safetyFlags, args: [...flags, ...args], env, ...repository, worktree: options.filesWorktree, exactFiles, contained: keeper === 'policy',
     ...(isApart && settings ? {
       relay: { own: settings.filters ?? undefined, hooks: hookRun?.folder, mergePrograms: settings.mergePrograms },
-      settingsOutside: () => settingsOutside(repository.layout, settings.lfsStorage),
     } : {}),
+    settingsOutside: () => settingsOutside(repository.layout, (settings ?? gitSettings()).lfsStorage),
+    // What signs in never sees the repository, so it is no part of what has to stay in the sandbox.
+    ...(keeper === 'policy' && signIn ? { relay: { mergePrograms: [] } } : {}),
     ...(typeof contents === 'object' ? { contents } : {}),
+    signIn,
+    person: () => personFor(safeCwd, repository.layout),
   });
   const run: Run = {
     safeCwd, allowed, options: handed ? { ...options, onOutput: handed.take } : options, repository, elsewhere, links, filters,
@@ -418,7 +427,10 @@ export async function runGit(
     res = await (!settings ? runAsItIs(run)
       : keeper === 'box' || keeper === 'project' ? runInBox(run, settings, keeper === 'box' ? needs ?? READS : undefined)
       : runInSandbox(run, settings, keeper === 'policy'));
-    if (!res.ok) said = filters.contents?.failure();
+    if (!res.ok) {
+      said = filters.contents?.failure();
+      res = { ...res, stderr: signInTo ? explainSignIn(safeCwd, res.stderr, filters.signIn, repository.ways) : explainFilters(safeCwd, res.stderr, repository) };
+    }
   } finally {
     const { commonDir = repository.layout.gitDir } = repository.layout;
     const { contents: fetch } = filters;
@@ -432,7 +444,7 @@ export async function runGit(
   }
   if (res.ok && again?.handed?.hasChanged()) return { ...res, ok: false, exitCode: 1, stderr: 'Something changed in the project while Git was reading it. Try it again.' };
   if (res.ok || !partial || contents === undefined) return res;
-  const explained = await explainMissing(safeCwd, args, stderr, () => (typeof contents === 'string' ? contents : whyNotFetched(said, stderr, safeCwd, partial)), options);
+  const explained = await explainMissing(safeCwd, args, stderr, () => (typeof contents === 'string' ? contents : whyNotFetched(said, stderr, safeCwd, repository.ways)), options);
   return explained === undefined ? res : { ...res, stderr: explained };
 }
 
@@ -520,7 +532,7 @@ async function runInBox(run: Run, settings: GitSettings, needs: Needs | undefine
       pipes: filters.relay?.pipes,
     });
     const res = await runHere([...(filters.relay?.start ?? []), ...boxed.cmd], run, {
-      env: { ...hardenedEnv, ...boxed.env, ...(seesAll ? {} : { GIT_CONFIG_GLOBAL: settingsFor(filters, settings) }), ...(taken ? { GIT_INDEX_FILE: taken.path } : {}) },
+      env: { ...hardenedEnv, ...boxed.env, ...(seesAll ? {} : { GIT_CONFIG_GLOBAL: settingsFor(filters, settings) }), ...(taken ? { GIT_INDEX_FILE: taken.path } : {}), ...filters.relay?.secrets },
     });
     await taken?.putBack();
     return res;
@@ -586,7 +598,8 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
     const sessionFolder = isPolicy ? hookRun?.sessionFolder ?? filters.sessionFolder ?? programs?.makeSessionFolder() : undefined;
     const handle = spawnContainedProcess(['git', ...(sandboxCwd !== safeCwd ? ['-C', safeCwd] : []), ...hardenedArgs], {
       cwd: sandboxCwd,
-      env: hardenedEnv,
+      env: { ...hardenedEnv, ...filters.relay?.secrets },
+      allowSecretEnvKeys: Object.keys(filters.relay?.secrets ?? {}),
       allowDangerousEnvKeys: allowed.filter((key) => key !== 'GIT_CONFIG_GLOBAL'),
       stdin: input ? 'pipe' : 'ignore',
       stdout: 'pipe',

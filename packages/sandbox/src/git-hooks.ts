@@ -8,10 +8,11 @@ import { readTextFileNoFollowSync } from './fs-safety.ts';
 import { pythonEnvironment } from './git-filters.ts';
 import { GIT_FOLDER_VARIABLE } from './git-finds-settings.ts';
 import { explainHookName } from './git-identity.ts';
-import { NOT_HANDED_DOWN, quote, relayedHook, type GitRelay } from './git-relay.ts';
+import { NOT_HANDED_DOWN, relayedHook, type GitRelay } from './git-relay.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { PrivateFolder } from './private-folder.ts';
 import { foldersOfPerson, temporaryPath } from './session-folder.ts';
+import { quote } from './shell.ts';
 import { runContained, unrefTimer } from './spawn.ts';
 import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 

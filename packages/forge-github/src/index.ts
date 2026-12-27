@@ -840,7 +840,7 @@ export class GitHubForgeService {
     }
     const refspec = `refs/heads/${targetBranch}:refs/heads/${targetBranch}`;
     const args = [...pinnedAddresses(pinnedByHostPort.values()), 'push', '--no-verify', '--no-force', '--no-mirror', '--no-follow-tags', '--no-signed', '--', safeRemote, refspec];
-    const res = await execHardenedGit(safeCwd, args, { ...this.containment, allowHttps: true });
+    const res = await execHardenedGit(safeCwd, args, { ...this.containment, allowHttps: true, signInTo: configuredUrls });
     const secrets = this.secretValues();
     if (res.exitCode !== 0) {
       throw new Error(`git push failed: ${redactKnownValues(res.stderr || res.stdout, secrets)}`);

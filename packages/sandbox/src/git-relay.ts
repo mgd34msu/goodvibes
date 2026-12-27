@@ -11,14 +11,13 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
+import { becomePerson, secretsOf, type AsPerson } from './git-as-person.ts';
 import { makePipe } from './held-folder.ts';
 import { HELPER } from './mount-helper.ts';
+import { quote } from './shell.ts';
 
 /** Tells the script where the folder is. */
 const FOLDER = 'GOODVIBES_RELAY';
-
-/** A value as one word for the shell. */
-export const quote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 
 /**
  * For the settings of Git, in place of a program: a filter of the person (`p…`), one from the settings of the computer (`s…`), or
@@ -34,6 +33,10 @@ export const relayedMerge = (name: string): string => `/bin/sh "$${FOLDER}/ask" 
 const CONTENTS = 'c';
 /** What a script in the sandbox starts to get contents from a server, whose name it puts behind it. */
 export const askForContents = `/bin/sh "$${FOLDER}/ask" ${CONTENTS}`;
+
+const SIGN_IN = 'k';
+/** What Git starts in place of a program that signs in. */
+export const askForSignIn = `/bin/sh "$${FOLDER}/ask" ${SIGN_IN}`;
 
 /** The script that is started outside for a filter, which gets the name of the file as its first argument. */
 export const relayProgram = (command: string, isProcess = false): string =>
@@ -164,15 +167,21 @@ exit "$code"
  * What runs outside of any sandbox gets the Git folder and the folder with the files from GoodVibes, and in place of the settings
  * of the repository those in the folder `common`, see `makeCommonFolder`. It starts in the folder with the files: that is gone
  * into once, and then looked at whether it is the right one, so it stays the same whatever is at its path later. A program goes by
- * the paths itself, so it isn't started any more once something else is there.
+ * the paths itself, so it isn't started any more once something else is there. Passwords in the environment are only for what runs
+ * for the person.
  */
 const RELAY = `gv_pipes=$1 gv_own=$2 gv_filters=$3 gv_hooks=$4 gv_contents=$5 gv_programs=$6 gv_git_dir=$7 gv_common=$8 gv_top=$9 gv_joins=\${10} gv_fetches= gv_joiner=
-shift 10
+gv_sign_in=\${11} gv_secrets=\${12} gv_signs_in=
+shift 12
 gv_had_all=\${LC_ALL+x} gv_all=\${LC_ALL-}
 exec 3<>"$gv_pipes/calls" 4<"$gv_pipes/calls" 5<&0 6<>"$gv_pipes/free"
 trap : HUP INT QUIT TERM
+gv_hide() {
+  [ -z "$gv_secrets" ] || unset $gv_secrets
+}
 (
   trap : HUP INT QUIT TERM
+  gv_hide
   "$@" <&5 3>&- 5<&-
   gv_code=$?
   exit "$gv_code"
@@ -240,6 +249,7 @@ gv_join() {
   exec 4<&- 6>&-
   (
     unset GIT_INDEX_FILE
+    gv_hide
     gv_ready
     exec /bin/sh "$gv_filters/join"
   )
@@ -253,13 +263,21 @@ gv_run() (
     ${hearing(`${TOLD_HOOKS.join(' | ')}) [ "$gv_kind" != hook ] || export "$gv_name=$gv_value" ;;`)}
     exec <"$gv_call.in" >"$gv_call.out"
     gv_ready
-    if [ "$gv_kind" = outside ]; then
-      if [ -z "$gv_is_there" ] || ! [ "$gv_top" -ef . ]; then
-        echo "\\"$gv_top\\" leads somewhere else by now: there is a link in its way that was not there before" >&2
-        exit 1
-      fi
-      export GIT_DIR="$gv_git_dir" GIT_COMMON_DIR="$gv_common" GIT_WORK_TREE="$gv_top"
-    fi
+    case $gv_kind in
+      outside)
+        if [ -z "$gv_is_there" ] || ! [ "$gv_top" -ef . ]; then
+          echo "\\"$gv_top\\" leads somewhere else by now: there is a link in its way that was not there before" >&2
+          exit 1
+        fi
+        if [ -e "$gv_filters/person" ]; then
+          . "$gv_filters/person"
+          GIT_CONFIG_PARAMETERS=$(cat "$gv_filters/settings-person")
+          export GIT_CONFIG_PARAMETERS GIT_NO_LAZY_FETCH=1
+        fi
+        export GIT_DIR="$gv_git_dir" GIT_COMMON_DIR="$gv_common" GIT_WORK_TREE="$gv_top"
+        ;;
+      hook | filter) gv_hide ;;
+    esac
     exec /bin/sh "$gv_file" "$@"
   )
   gv_code=$?
@@ -290,6 +308,7 @@ gv_serve() {
       h*[!a-z0-9-]* | [!h]*[!a-z0-9]*) gv_name= ;;
       h*) [ "$gv_hooks" ] || gv_name= ;;
       ${CONTENTS}) [ "$gv_contents" ] || gv_name= ;;
+      ${SIGN_IN}) [ "$gv_sign_in" ] || gv_name= ;;
     esac
     case $gv_name in
       h*) gv_run "$gv_call" "$gv_hooks/\${gv_name#h}" hook ;;
@@ -298,6 +317,10 @@ gv_serve() {
       ${CONTENTS})
         gv_run "$gv_call" "$gv_contents" contents &
         gv_fetches="$gv_fetches $!"
+        ;;
+      ${SIGN_IN})
+        gv_run "$gv_call" "$gv_sign_in" sign-in &
+        gv_signs_in=$!
         ;;
       f[0-9]*) gv_run "$gv_call" "$gv_filters/$gv_name" filter & ;;
       *) gv_run "$gv_call" "$gv_filters/none" filter & ;;
@@ -344,6 +367,10 @@ if [ "$gv_fetches" ]; then
   done
   wait $gv_fetches
 fi
+# The same for a sign-in: the program for it may be waiting for something.
+if [ "$gv_signs_in" ] && [ -e "\${gv_sign_in%/*}/asks" ]; then
+  gv_end_below "$gv_signs_in"
+fi
 exit "$gv_code"
 `;
 
@@ -361,6 +388,10 @@ export interface RelayPlaces {
   readonly hooks?: string | undefined;
   /** The script itself that fetches what is missing in a partial clone, see `prepareContents`. */
   readonly contents?: string | undefined;
+  /** The one that looks for a sign-in, see `prepareSignIn`. */
+  readonly signIn?: string | undefined;
+  /** What runs outside of any sandbox for the person, a filter among it, runs as it would in a terminal: in a folder that they trust. */
+  readonly person?: AsPerson | undefined;
   /** The folder with the files, by its real path. */
   readonly worktree?: string | undefined;
   readonly gitDir?: string | undefined;
@@ -378,6 +409,8 @@ export interface GitRelay {
   /** One of them is for the programs that join files, too: where it is, and what the names of the pipes in there begin with. */
   readonly joins?: { readonly joins: string; readonly call: string } | undefined;
   readonly env: Readonly<Record<string, string>>;
+  /** What has to be in the environment of `start` as well. Git doesn't get it. */
+  readonly secrets: Readonly<Record<string, string>>;
   /** What Git is started with. */
   readonly start: readonly string[];
   /** Once it runs, this file has the number of the process that Git is below. What it has asked for is beside that one. */
@@ -398,11 +431,18 @@ const handedOn = (args: readonly string[], filters: string): string => {
   return args.flatMap((arg, i) => (args[i - 1] === '-c' ? [`'${arg.replace(ASKED, direct).replace(/['!]/g, (c) => `'\\${c}'`)}'`] : [])).join(' ');
 };
 
-/** Makes `folder` anew, for one run of Git, which has these `flags` behind its name. */
+/** Those of the safety flags that keep Git from signing in and from going the way to a server that the person has set. */
+const KEEPS_FROM_SERVERS = /^(?:(?:credential|http|protocol|remote)\.|core\.(?:askpass|gitproxy|sshcommand)=)/i;
+/** What is handed on to the programs of the person, for `GIT_CONFIG_PARAMETERS`: they reach servers as in a terminal. */
+export const settingsForPerson = (flags: readonly string[], filters: string): string =>
+  handedOn(flags.filter((flag, i) => !KEEPS_FROM_SERVERS.test(flags[flag === '-c' ? i + 1 : i] ?? '')), filters);
+
+/** Makes `folder` anew, for one run of Git, which has these `flags` behind its name and `before` as its environment. */
 export function makeRelay(
   folder: string,
-  { own = '', filters, hooks = '', contents = '', worktree = '', gitDir = '', common = '', joinsFiles = false }: RelayPlaces,
+  { own = '', filters, hooks = '', contents = '', signIn = '', person, worktree = '', gitDir = '', common = '', joinsFiles = false }: RelayPlaces,
   flags: readonly string[],
+  before: Readonly<Record<string, string>>,
 ): GitRelay {
   const pipes = join(folder, 'pipes');
   const joins = joinsFiles ? { joins: join(folder, dirname(JOINS)), call: join(folder, JOINS) } : undefined;
@@ -410,13 +450,20 @@ export function makeRelay(
   for (const path of [folder, ...pipeFolders]) mkdirSync(path, { mode: 0o700 });
   writeFileSync(join(folder, 'ask'), ASK, { flag: 'wx', mode: 0o600 });
   writeFileSync(join(filters, 'settings'), handedOn(flags, filters), { flag: 'wx', mode: 0o600 });
+  if (person) {
+    writeFileSync(join(filters, 'settings-person'), settingsForPerson(flags, filters), { flag: 'wx', mode: 0o600 });
+    writeFileSync(join(filters, 'person'), `${becomePerson(person, before, filters)}\n`, { flag: 'wx', mode: 0o600 });
+  }
+  const secrets = person ? secretsOf(person) : {};
   for (const name of ['calls', 'free']) makePipe(join(pipes, name));
   for (const call of [...[1, 2].map((n) => join(pipes, String(1e14 + n))), ...(joins ? [joins.call] : [])]) {
     for (const part of ['told', 'in', 'out', 'end', ...(call === joins?.call ? ['ours', 'theirs'] : [])]) makePipe(`${call}.${part}`);
   }
   return {
-    folder, pipes: pipeFolders, joins, env: { [FOLDER]: folder }, number: join(filters, 'git'),
-    start: ['/bin/sh', '-c', RELAY, 'sh', pipes, own, filters, hooks, contents, programsOfGit(), gitDir, common, worktree, joins?.call ?? ''],
+    folder, pipes: pipeFolders, joins, env: { [FOLDER]: folder }, secrets, number: join(filters, 'git'),
+    start: [
+      '/bin/sh', '-c', RELAY, 'sh', pipes, own, filters, hooks, contents, programsOfGit(), gitDir, common, worktree, joins?.call ?? '', signIn, Object.keys(secrets).join(' '),
+    ],
   };
 }
 

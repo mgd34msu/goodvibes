@@ -70,8 +70,9 @@ function readSummary(summary: string): Carried {
   };
 }
 
-/** What a message says beside the user's messages that a summary carries. */
-export const withoutUserMessages = (m: UserMessage): string => (isSummary(m) ? readSummary(m.content).rest : m.content);
+/** What a message says; of a summary, what it says beside the user's messages and the line that says it is one. */
+export const withoutUserMessages = (m: UserMessage): string =>
+  (isSummary(m) ? readSummary(m.content).rest.replace(COMPACTION_HANDOFF_HEADER, '').trim() : m.content);
 
 const SHORTENED = /\n\[… ([\d,]+) characters are left out here …\]\n/;
 /** What the note about what is missing takes. */

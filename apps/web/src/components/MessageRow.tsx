@@ -14,7 +14,7 @@ import {
   Volume2,
 } from 'lucide-react';
 import { formatElapsed, progressText, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { AttachmentRecord, FileInMessage, MessageRecord, OutputInMessage, SessionNote, ToolActivitySummary } from '@goodvibes/contracts';
+import { PROGRAM_NAMES, type AttachmentRecord, type FileInMessage, type MessageRecord, type OutputInMessage, type SessionNote, type ToolActivitySummary } from '@goodvibes/contracts';
 import { sentParts } from '@goodvibes/contracts/message-files';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { useActiveClientStore } from '../lib/client-store.ts';
@@ -23,7 +23,7 @@ import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-k
 import { lazy } from '../lib/lazy-part.ts';
 import type { OwnTurnPlace } from '../lib/own-turns.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { inOrder, wordsOf } from '../lib/reply-order.ts';
+import { inOrder, thinkingLine, wordsOf } from '../lib/reply-order.ts';
 import { WithFullRights } from '../lib/rights.ts';
 import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
 import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
@@ -278,6 +278,8 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     [m.role, content],
   );
   const isStreaming = m.deliveryState === 'streaming';
+  /** The outside program that wrote it. */
+  const program = !m.driverId || m.driverId === 'native' ? undefined : m.driverId === 'acp' ? 'ACP agent' : PROGRAM_NAMES[m.driverId];
   const items = useMemo(() => (m.role === 'user' ? [] : inOrder(m, content)), [m, content]);
   const words = (): string => (m.role === 'user' ? displayContent : wordsOf(m, content));
 
@@ -373,7 +375,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
             <span className="gv-row">
               {isThinkingExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
               <Brain size={13} />
-              <span>Reasoning ({thinkingText.length} chars)</span>
+              <span>{thinkingLine(m)}</span>
             </span>
             <span className="gv-pill">{isThinkingExpanded ? 'hide' : 'show'}</span>
           </button>
@@ -518,13 +520,9 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
             <div className="gv-msg-body">
               {bodyNodes}
               {!isGoingOn && <div className="gv-message-meta">
-                <span>
-                  {m.driverId && m.driverId !== 'native' ? m.driverId : ''}
-                  {m.deliveryState !== 'sent' && (
-                    <span className="gv-pill" style={{ marginLeft: m.driverId && m.driverId !== 'native' ? 6 : 0 }}>
-                      {m.deliveryState}
-                    </span>
-                  )}
+                <span className="gv-row-wrap">
+                  {program}
+                  {m.deliveryState !== 'sent' && <span className="gv-pill">{isStreaming ? 'running' : m.deliveryState}</span>}
                 </span>
                 {actionButtons}
               </div>}

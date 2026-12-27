@@ -41,6 +41,7 @@ import {
   switchMcpSecret,
 } from '../mcp-form.ts';
 import { copyNotice, doneNotice, failedNotice, failure } from '../modals/notice.ts';
+import { togglePin } from '../pinned-models.ts';
 import { changeProgram } from '../program-setups.ts';
 import { handleSignInKey, signInToMcp, signInToProgram, signOutOfMcp, signOutOfProgramAccount, useProgramServersAgain } from '../program-sign-in.ts';
 import { loadModelsOf, openProviderForm } from '../provider-form.ts';
@@ -537,6 +538,10 @@ export function handleModelModalKey(
     wm.selectedIndex = 0;
     wm.statusNotice = undefined;
     actions.renderNow();
+    return;
+  }
+  if (nav === 'move-right' || ev.name === 'right') {
+    togglePin(tui, actions, wm);
     return;
   }
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {

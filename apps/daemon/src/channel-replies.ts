@@ -32,6 +32,13 @@ interface ChatTurn {
 const LATER = '';
 
 const PLUGIN = 'plugin:';
+/** Stands before a chat that only linked machines have: they write what goes there. */
+export const LINKED = 'linked:';
+
+/** Has the linked machines write a text. It `stays` while the one that has the chat can't be reached. */
+export interface LinkedChats {
+  send(channelId: string, text: string, purchaseId: string | undefined): Promise<'done' | 'stays'>;
+}
 
 /** What one message to the channel of a plugin holds. Those of GoodVibes itself know what their service takes. */
 const PLUGIN_MESSAGE_CHARS = 3_800;
@@ -62,6 +69,7 @@ export class ChannelReplies {
   private readonly sending = new Map<string, Promise<void>>();
   private hasStarted = false;
   private awaitedChanged: (() => void) | undefined;
+  private linkedChats: LinkedChats | undefined;
 
   constructor(
     private readonly engine: SessionEngine,
@@ -76,6 +84,10 @@ export class ChannelReplies {
       const chat = this.chatOf(sessionId, LATER);
       if (chat) this.say(chat, text, sessionId, turnId);
     });
+  }
+
+  sendOver(linkedChats: LinkedChats): void {
+    this.linkedChats = linkedChats;
   }
 
   /** The channels are there now. First goes what GoodVibes had no time to send before it ended. */
@@ -119,10 +131,11 @@ export class ChannelReplies {
     `).all();
     for (const { id, channelId, sessionId, text, isNotice } of texts) {
       const isPlugin = channelId.startsWith(PLUGIN);
-      if (!isPlugin && !channelManager) continue;
+      const isLinked = channelId.startsWith(LINKED);
+      if (!isPlugin && !isLinked && !channelManager) continue;
       this.sink.db.transaction(() => {
-        if (isNotice) {
-          // It was about a chat of the other installation.
+        if (isNotice || isLinked) {
+          // It was about a chat of the other installation, or of a machine that one was linked with.
         } else if (!isPlugin) {
           channelManager?.keepUndelivered(channelId, text, 'It was still to be sent when the backup was made, and may have arrived since.');
         } else if (this.sink.getSession(sessionId)) {
@@ -177,9 +190,9 @@ export class ChannelReplies {
     return this.chatOf(sessionId, LATER) !== undefined;
   }
 
-  /** What GoodVibes has to say in this channel by itself. */
-  tell(channelId: string, text: string): void {
-    this.say({ channelId, sender: '' }, text, '', '');
+  /** What GoodVibes has to say in this channel by itself. A question about a purchase goes out only while that one waits. */
+  tell(channelId: string, text: string, purchaseId = ''): void {
+    this.say({ channelId, sender: '' }, text, '', purchaseId);
   }
 
   /** A message from this chat reaches no session: the chat is told why. */
@@ -339,7 +352,8 @@ export class ChannelReplies {
     this.sendTexts(channelId);
   }
 
-  private sendTexts(channelId: string): void {
+  /** Sends what waits for this channel. */
+  sendTexts(channelId: string): void {
     if (!this.hasStarted || this.sending.has(channelId)) return;
     this.sending.set(channelId, Promise.resolve().then(() => this.sendAll(channelId)));
   }
@@ -352,7 +366,8 @@ export class ChannelReplies {
           if (await this.settleEarlier(channelId)) continue;
           return;
         }
-        const outcome = channelId.startsWith(PLUGIN) ? await this.sendToPlugin(text) : await this.sendToChannel(text);
+        const outcome = channelId.startsWith(PLUGIN) ? await this.sendToPlugin(text)
+          : channelId.startsWith(LINKED) ? await this.sendToLinked(text) : await this.sendToChannel(text);
         if (outcome === 'stays' || this.sink.isClosed()) return;
         if (outcome === 'later') after = text.id;
         else this.sink.db.query('DELETE FROM daemon_channel_texts WHERE id = ?').run(text.id);
@@ -440,6 +455,10 @@ export class ChannelReplies {
       );
     }
     return 'done';
+  }
+
+  private async sendToLinked({ text, channelId, sessionId, turnId }: WaitingText): Promise<Outcome> {
+    return await this.linkedChats?.send(channelId, text, sessionId === '' && turnId !== '' ? turnId : undefined) ?? 'stays';
   }
 
   private async sendToPlugin({ id, text, channelId, sender, sessionId, turnId }: WaitingText): Promise<Outcome> {

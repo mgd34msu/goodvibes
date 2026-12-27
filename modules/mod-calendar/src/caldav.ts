@@ -14,8 +14,7 @@ import {
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
-import { FilesTakenOut } from './ics-files.ts';
-import { inMegabytes, MAX_CALENDAR_BYTES } from './ics-parts.ts';
+import { FilesTakenOut, MAX_ANSWER_BYTES } from './ics-files.ts';
 import { createIcsTimeReader } from './ics-times.ts';
 import { asSyncError, CalendarSyncError, MAX_ADDRESS_CHARS, movedAway, refusedChange, refusedSync, whyRequestFailed } from './sync-errors.ts';
 
@@ -282,8 +281,8 @@ export function kindOfAddress(block: string): 'calendar' | 'folder' | undefined 
   return types.some((type) => hasXmlElement(type, 'collection')) ? 'folder' : undefined;
 }
 
-/** Only an answer that never stops is longer. */
-const MAX_ANSWER_BYTES = 4 * 1024 ** 3;
+/** What one event says without its files is some pages of text. Only one that never stops is longer than this. */
+const MAX_EVENT_MB = 32;
 
 /**
  * The `response` elements of a multistatus answer, each as soon as it has arrived, so that none of the others has to be kept.
@@ -304,7 +303,7 @@ export class ArrivingAnswer {
   constructor(private readonly resp: Response) {}
 
   async *responses(): AsyncGenerator<readonly string[], void, undefined> {
-    const files = new FilesTakenOut('dropped');
+    const files = new FilesTakenOut('droppedFromXml');
     const decoder = new TextDecoder();
     try {
       for await (const bytes of boundedPieces(this.resp, MAX_ANSWER_BYTES, 'The answer of the CalDAV server')) {
@@ -339,8 +338,7 @@ export class ArrivingAnswer {
     const rest = this.depth > 0 ? from : this.at;
     this.text = text.slice(rest);
     this.at -= rest;
-    // One event takes more than a whole calendar may, even without its files.
-    if (this.text.length > MAX_CALENDAR_BYTES) throw new Error(`It has more than ${inMegabytes(MAX_CALENDAR_BYTES)} of text.`);
+    if (this.text.length > MAX_EVENT_MB * 1024 * 1024) throw new Error(`It has more than ${MAX_EVENT_MB} MB of text.`);
     return whole;
   }
 }
@@ -463,7 +461,7 @@ export async function caldavCalendarMark(cfg: CaldavConfig): Promise<string | nu
 }
 
 /** Is handed the events of a calendar as they arrive. */
-export type OnCaldavEvents = (events: readonly CaldavResource[]) => void;
+export type OnCaldavEvents = (events: readonly CaldavResource[]) => void | Promise<void>;
 
 export interface CaldavListing {
   /** The address of every event the server listed, also of one it gave no contents for. */
@@ -530,7 +528,7 @@ class CaldavReading {
         events.push({ href, ...(etag ? { etag } : {}), icsData });
       }
       this.arrived += events.length;
-      if (events.length > 0) this.onEvents(events);
+      if (events.length > 0) await this.onEvents(events);
     }
     const { hasBegun, hasEnded, problem } = answer;
     if (problem === undefined && hasEnded) return { listedHrefs, complete: !cutShort };

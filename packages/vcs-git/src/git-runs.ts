@@ -8,7 +8,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSyn
 import { dirname, join, relative, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import {
-  assertSafeWorkspaceDir, boxGit, buildSanitizedEnv, canGitWriteInSandbox, endGit, forgetGitSettings, gitFoldersToShow, gitSettings, hasGitBox, hasOsContainmentBackend,
+  afterAskingGit, assertSafeWorkspaceDir, boxGit, buildSanitizedEnv, canGitWriteInSandbox, endGit, forgetGitSettings, gitFoldersToShow, gitSettings, hasGitBox, hasOsContainmentBackend,
   isGitDir, isInWorkFolder, isOwnPlace, isPathAtOrInside, isV4GoodVibesWorktreePath, JOINING, leadsElsewhere, makeWorkFolder, matchesForbiddenSystemPath,
   openGitServers, planGitFilters, PrivateFolder, readStreamBounded, removeTreeSync, runContained, spawnContainedProcess, thatStays, type ForGit,
   type GitFilterPlan, type GitServers, type GitSettings, untilSandboxIsKnown,
@@ -641,7 +641,7 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
       links: [...links],
     };
     const sessionFolder = isPolicy ? hookRun?.sessionFolder ?? filters.sessionFolder ?? programs?.makeSessionFolder() : undefined;
-    const handle = spawnContainedProcess(['git', ...(sandboxCwd !== safeCwd ? ['-C', safeCwd] : []), ...hardenedArgs], {
+    const handle = await afterAskingGit(() => spawnContainedProcess(['git', ...(sandboxCwd !== safeCwd ? ['-C', safeCwd] : []), ...hardenedArgs], {
       cwd: sandboxCwd,
       env: { ...hardenedEnv, ...filters.relay?.secrets },
       allowSecretEnvKeys: Object.keys(filters.relay?.secrets ?? {}),
@@ -658,7 +658,7 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
       ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
       ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
       ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
-    });
+    }), signal);
     run.begun(handle.pid);
     for (const folder of [programs, place]) folder?.begun(handle.pid);
 

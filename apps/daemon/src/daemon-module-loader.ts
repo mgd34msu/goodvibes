@@ -95,6 +95,7 @@ import { passkeyHolder } from './passkey-gate.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewGates } from './preview-gates.ts';
 import { folderInWorktree } from './project-places.ts';
+import { PurchaseChats } from './purchase-chats.ts';
 import { createPurchaseHost } from './purchase-host.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
@@ -532,6 +533,15 @@ export function populateOptInCatalog(deps: {
   const mailNotices = new MailNotices(sink, channelBridge, () => messageSharing);
   messageSharing?.addTaker(() => live.channelManager);
   messageSharing?.addTaker(() => mailNotices);
+  const purchaseChats = new PurchaseChats({
+    sink,
+    live,
+    machines: () => messageSharing?.machines(),
+    replies: channelReplies,
+    bringIn: channelBridge.handleChannelInbound,
+  });
+  messageSharing?.answersPurchases(purchaseChats);
+  channelReplies.sendOver(purchaseChats);
 
   for (const entry of createDefaultOptInCatalog({
     db: sink.db,
@@ -577,6 +587,7 @@ export function populateOptInCatalog(deps: {
     onClusterStateMutated: (method) => {
       // Before the group's list takes the place of the one here. The rules of this machine alone would wipe the group's.
       if (method === 'cluster.group.join') authoritySync.bringNeverRunRules();
+      if (method === 'cluster.group.join' || method === 'cluster.group.create') authoritySync.bringModels();
       authoritySync.applyClusterStateToLocal();
       if (method === 'cluster.group.create') {
         if (policy.listNeverRunPatterns().length > 0) {
@@ -596,7 +607,10 @@ export function populateOptInCatalog(deps: {
     sharedCardRedactor,
     optInRuntimes: live.optInRuntimes,
     onBrowserReady: (ctrl) => { live.activeBrowserHandle = ctrl; },
-    onPaymentsReady: (handle) => { live.activePaymentsHandle = handle; },
+    onPaymentsReady: (handle) => {
+      live.activePaymentsHandle = handle;
+      messageSharing?.purchasesChanged();
+    },
     purchaseHost: createPurchaseHost({
       engine,
       sink,
@@ -607,8 +621,11 @@ export function populateOptInCatalog(deps: {
       worksByItself: daemonCtx.worksByItself,
       subscribeSetting,
       started: () => daemonCtx.whenToolsReady([]),
-      isOtherMachineWaiting: async () => await messageSharing?.isReplyAwaitedElsewhere() === true,
-      changed: () => { auth.broadcastCustomEvent({ type: 'purchases.updated' }, { adminOnly: true }); },
+      purchaseChats,
+      changed: () => {
+        messageSharing?.purchasesChanged();
+        auth.broadcastCustomEvent({ type: 'purchases.updated' }, { adminOnly: true });
+      },
       tellOfBank: (bankAsks) => {
         auth.broadcastCustomEvent({ type: 'purchases.updated', bankAsks }, { adminOnly: true });
         channelBridge.dispatchScopedPush({
@@ -764,7 +781,10 @@ export function populateOptInCatalog(deps: {
     },
     onChannelsReady: (mgr) => {
       live.channelManager = mgr;
-      if (!mgr) return;
+      if (!mgr) {
+        messageSharing?.purchasesChanged();
+        return;
+      }
       mgr.onChanged = () => { auth.broadcastCustomEvent({ type: 'channels.updated' }, { adminOnly: true }); };
       channelReplies.sendWaiting();
     },

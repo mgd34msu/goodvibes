@@ -49,6 +49,7 @@ export {
   buildModelWorkspaceProviderSummaries,
   resolveModelWorkspaceView,
   groupModelCatalog,
+  placeModels,
   buildModelWorkspaceModal,
 } from './modals/model-workspace.ts';
 

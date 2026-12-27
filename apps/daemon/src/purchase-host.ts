@@ -7,6 +7,7 @@ import type { ChannelReplies } from './channel-replies.ts';
 import type { CutOffWork } from './cut-off-work.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { answerCutOffCalls } from './model-conversation.ts';
+import type { PurchaseChats } from './purchase-chats.ts';
 
 /** What the chat was told last about each purchase, the question or that the bank asks. */
 const ASKED_IN_CHAT = 'payments.askedInChat';
@@ -27,8 +28,7 @@ export function createPurchaseHost(deps: {
   readonly worksByItself: (sessionId: string) => boolean;
   readonly subscribeSetting: (key: string, listener: () => void) => () => void;
   readonly started: () => Promise<void>;
-  /** Whether a purchase on another machine waits for an answer from the same chat. */
-  readonly isOtherMachineWaiting: () => Promise<boolean>;
+  readonly purchaseChats: Pick<PurchaseChats, 'linkedChats' | 'noteAsked' | 'askedIn' | 'isOneOfSeveral'>;
   readonly changed: () => void;
   /** Tells the apps that are open and the user's devices that the bank checks a payment. */
   readonly tellOfBank: (note: BankAsksNote) => void;
@@ -39,27 +39,34 @@ export function createPurchaseHost(deps: {
     sink.listApprovals(true).filter((card) => card.toolName === PURCHASE_TOOL && card.callId === windowId);
   const asked = (): Readonly<Record<string, string>> =>
     z.record(z.string(), z.string()).safeParse(sink.getSetting<unknown>(ASKED_IN_CHAT, {})).data ?? {};
-  const noteAsked = (windowId: string, question: string): void => {
+  /**
+   * Puts a question in the chat the purchase was asked for in, or else in every chat it can be answered in. When this
+   * machine has none, those are the ones of the machines it is linked with. `toText` gets whether it is the only one there.
+   */
+  const askInChats = (sessionId: string, windowId: string, question: string, isAtBank: boolean, toText: (isOnlyOne: boolean) => string): void => {
+    const askedFrom = deps.channelReplies.channelOf(sessionId);
+    const own = live.channelManager?.ownerChats(askedFrom) ?? [];
+    const chats = own.length > 0 ? own : deps.purchaseChats.linkedChats(askedFrom);
+    if (chats.length === 0) return;
+    const text = toText(!deps.purchaseChats.isOneOfSeveral(chats, isAtBank));
     const others = Object.entries(asked()).filter(([id]) => id !== windowId);
     sink.setSetting(ASKED_IN_CHAT, Object.fromEntries([...others, [windowId, question]].slice(-MAX_ASKED)));
+    // Before the question goes out: whoever gets the answer has to know who waits for it.
+    deps.purchaseChats.noteAsked(windowId, chats);
+    for (const channelId of chats) deps.channelReplies.tell(channelId, text, windowId);
   };
-  /** Writes to the chat the purchase was asked for in, or else to the user's others. False when there is none. */
-  const tellOwner = (sessionId: string, text: string): boolean => {
-    const chats = live.channelManager?.ownerChats(deps.channelReplies.channelOf(sessionId)) ?? [];
-    for (const channelId of chats) deps.channelReplies.tell(channelId, text);
-    return chats.length > 0;
+  /** Says something in the chats a purchase is asked about in. */
+  const tellOwner = (sessionId: string, windowId: string, text: string): void => {
+    const own = live.channelManager?.ownerChats(deps.channelReplies.channelOf(sessionId)) ?? [];
+    for (const channelId of own.length > 0 ? own : deps.purchaseChats.askedIn(windowId)) deps.channelReplies.tell(channelId, text);
   };
-  /**
-   * The question goes to the chat the purchase was asked for in, or else to every chat it can be answered in. One that is
-   * put once more, as after a restart, goes there only if something about it has changed.
-   */
-  const tellInChat = async (sessionId: string, windowId: string, question: string, isOnlyOne: boolean): Promise<void> => {
-    const isClear = isOnlyOne && !await deps.isOtherMachineWaiting();
+  /** A question that is put once more, as after a restart, goes to the chats only if something about it has changed. */
+  const tellInChat = (sessionId: string, windowId: string, question: string, isOnlyOne: boolean): void => {
     if (isStopped() || !openCards(windowId).length) return;
     const { [windowId]: before } = asked();
     if (before === question) return;
-    const text = `${before === undefined ? '' : 'Still open: '}${question} ${isClear ? 'Answer "confirm" or "decline".' : 'Several purchases are waiting, so answer in the app.'}`;
-    if (tellOwner(sessionId, text)) noteAsked(windowId, question);
+    askInChats(sessionId, windowId, question, false, (isOnlyOneThere) =>
+      `${before === undefined ? '' : 'Still open: '}${question} ${isOnlyOne && isOnlyOneThere ? 'Answer "confirm" or "decline".' : 'Several purchases are waiting, so answer in the app.'}`);
   };
   return {
     levelOf: (sessionId) => engine.effectiveAutonomyLevel(sessionId),
@@ -90,7 +97,7 @@ export function createPurchaseHost(deps: {
         scopes: ['once'],
         outlivesTurn: true,
       });
-      void tellInChat(sessionId, windowId, text, isOnlyOne);
+      tellInChat(sessionId, windowId, text, isOnlyOne);
       const answer = await answering;
       if (answer.answered) return answer.allowed ? 'confirmed' : 'declined';
       if (isStopped()) return undefined;
@@ -131,16 +138,15 @@ export function createPurchaseHost(deps: {
       const itsChat = `in the chat "${firstChars(sink.getSession(readIn)?.title ?? '', 80)}"`;
       if (!deps.channelReplies.isInChat(readIn)) {
         const inApp = `in the app, ${itsChat}`;
-        const isTold = tellOwner(sessionId, say(isOnlyOne
+        askInChats(sessionId, windowId, text, true, (isOnlyOneThere) => say(isOnlyOne && isOnlyOneThere
           ? `Confirm it in your banking app, or write the code it sent you here. If it asks for something else, write that ${inApp}.`
           : `Confirm it in your banking app, or write what the bank asks for ${inApp}.`));
-        if (isTold) noteAsked(windowId, text);
       }
       // This is read in another chat or in none.
       deps.tellOfBank({ windowId, sessionId: readIn, text: say(`Confirm it in your banking app, or write what the bank asks for, such as the code it sent you, ${itsChat}.`) });
     },
-    tellByChannel: (sessionId, text, isAnswer) => {
-      if (!isStopped() && (isAnswer || !deps.channelReplies.isInChat(engine.userSessionOf(sessionId)))) tellOwner(sessionId, text);
+    tellByChannel: ({ id, sessionId }, text, isAnswer) => {
+      if (!isStopped() && (isAnswer || !deps.channelReplies.isInChat(engine.userSessionOf(sessionId)))) tellOwner(sessionId, id, text);
     },
     tellCutOffOrders: (orders) => {
       const askedInChats = asked();
@@ -157,7 +163,7 @@ export function createPurchaseHost(deps: {
             engine.addLateReply(readIn, randomUUID(), forUser);
           } else {
             engine.addNote({ sessionId: readIn, id: `order_${windowId}`, text: forUser, tone: 'plain' });
-            if (askedInChats[windowId] !== undefined) tellOwner(sessionId, forUser);
+            if (askedInChats[windowId] !== undefined) tellOwner(sessionId, windowId, forUser);
           }
           noteTold();
         }));

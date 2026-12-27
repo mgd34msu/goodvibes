@@ -13,6 +13,7 @@ import type { DaemonContext } from './daemon-context.ts';
 import type { ChatsHandover } from './daemon-shutdown.ts';
 import { machineName, MeshAsker, type MeshEnvelope } from './mesh-asker.ts';
 import { MeshPaths } from './mesh-paths.ts';
+import type { PurchaseChats, PurchaseMachines } from './purchase-chats.ts';
 import type { ChatMachines } from './shared-chats.ts';
 
 /** An earlier version sends nothing of this kind. */
@@ -21,6 +22,7 @@ const ASK_KIND = 'message.ask';
 const TEXT_KIND = 'message.text';
 const TAKEN_KIND = 'message.taken';
 const PLACES_KIND = 'message.places';
+const PURCHASES_KIND = 'message.purchases';
 const PLACES_SETTING = 'cluster.messagePlaces';
 /** A part of a text that is sure to fit into one envelope. */
 const PART_CHARS = 2_500;
@@ -70,10 +72,20 @@ const AskSchema = z.discriminatedUnion('what', [
   }),
   /** `isOnlyAsked`: to know whether somebody has the message, and not to answer it. */
   AboutSchema.extend({ what: z.literal('claim'), isOnlyAsked: z.boolean().optional() }),
-  z.object({ what: z.literal('reply'), place: DigestSchema, textId: z.string().max(64), isOneOfSeveral: z.boolean() }),
-  /** Nothing but whether it is there, and whether a purchase there waits for an answer. */
+  /** The user has written this in a chat that a purchase there waits in. `channel` is what the chat is called here. */
+  AboutSchema.extend({
+    what: z.literal('reply'),
+    textId: z.string().max(64),
+    sender: z.string().max(MAX_SENDER_CHARS),
+    channel: z.string().max(MAX_SENDER_CHARS),
+    others: z.object({ isToDecide: z.boolean(), isAtBank: z.boolean(), isTold: z.boolean() }).optional(),
+  }),
+  /** Has a text about a purchase written into a chat that only that machine has. */
+  AboutSchema.extend({ what: z.literal('tell'), textId: z.string().max(64) }),
+  /** Nothing but whether it is there. */
   z.object({ what: z.literal('state') }),
 ]);
+export type PurchaseAsk = Extract<z.infer<typeof AskSchema>, { readonly what: 'reply' | 'tell' }>;
 const AnswerSchema = z.object({
   /** It is answered, there or by yet another machine. */
   has: z.boolean().optional(),
@@ -83,8 +95,8 @@ const AnswerSchema = z.object({
   isOnlyNoted: z.boolean().optional(),
   /** One of the machines that are linked has claimed the message at the chat service, so nobody else answers it. */
   isClaimed: z.boolean().optional(),
-  /** A purchase there waits for the user's answer. */
-  awaitsReply: z.boolean().optional(),
+  /** That machine had just begun when it was asked first, and the text went past it. */
+  lacksText: z.boolean().optional(),
 });
 type Answer = z.infer<typeof AnswerSchema>;
 type Ask = Readonly<Record<string, unknown>>;
@@ -142,14 +154,15 @@ function timesAgo({ from, to, since, ...rest }: Times): Times {
 }
 
 /** Whoever brought the message brings it again after the next start. */
-const ENDS = 'GoodVibes is ending';
+export const ENDS = 'GoodVibes is ending';
 
 export class SharedMessages implements MessageSharing {
   private readonly takers: (() => MessageTaker | null | undefined)[] = [];
   private svc: ClusterService | null = null;
   private paths: MeshPaths | null = null;
   private asker: MeshAsker | null = null;
-  private others: ChatMachines | undefined;
+  private others: (ChatMachines & PurchaseMachines) | undefined;
+  private purchases: PurchaseChats | undefined;
   private isStarted = false;
   private startup: Promise<void> | undefined;
   /** What the other machines have set up, also from before a restart. */
@@ -191,9 +204,14 @@ export class SharedMessages implements MessageSharing {
     return this.getDaemon().sharedChats;
   }
 
-  /** The other machines, for what is said in the chats they share; undefined while there is no group. */
-  machines(): ChatMachines | undefined {
+  /** The other machines, for what is said in the chats they share and about purchases; undefined while there is no group. */
+  machines(): (ChatMachines & PurchaseMachines) | undefined {
     return this.others;
+  }
+
+  /** What is written in a chat may be the answer to a question about a purchase. */
+  answersPurchases(purchases: PurchaseChats): void {
+    this.purchases = purchases;
   }
 
   addTaker(taker: () => MessageTaker | null | undefined): void {
@@ -227,6 +245,14 @@ export class SharedMessages implements MessageSharing {
       lookFor: (nodeId) => this.lookFor(nodeId),
       tellMachine: (nodeId, kind, about) => {
         this.send(nodeId, kind, { textId: this.sendText(nodeId, JSON.stringify(about)) });
+      },
+      nodeIds: () => svc.group.listMembers().filter(({ nodeId, revoked }) => !revoked && nodeId !== svc.group.nodeId).map(({ nodeId }) => nodeId),
+      tellPurchases: (nodeId, about) => this.send(nodeId, PURCHASES_KIND, about),
+      askAbout: async (nodeId, about, text) => {
+        for (;;) {
+          const answer = await this.ask(nodeId, () => ({ ...about, textId: this.sendText(nodeId, text) }));
+          if (!answer?.lacksText) return answer?.has;
+        }
       },
     };
     void this.started().then(() => {
@@ -296,6 +322,7 @@ export class SharedMessages implements MessageSharing {
     this.asker?.dispose();
     this.asker = null;
     this.told.clear();
+    this.purchases?.lost();
     this.texts.clear();
     this.leftToEarlier.clear();
     this.lastReplies.clear();
@@ -309,6 +336,7 @@ export class SharedMessages implements MessageSharing {
 
   private lostWay(nodeId: string): void {
     this.told.delete(nodeId);
+    this.purchases?.lost(nodeId);
     for (const key of this.texts.keys()) if (key.startsWith(`${nodeId}\0`)) this.texts.delete(key);
     this.asker?.lost(nodeId);
     void this.chats?.gone(nodeId);
@@ -325,6 +353,10 @@ export class SharedMessages implements MessageSharing {
       return !this.isStarted;
     }
     return this.othersWith(digestOf(place), 'places').length > 0 || this.countEarlier() > 0 || (svc !== null && this.firstUnknown(svc) !== undefined);
+  }
+
+  isAwaited(place: string): boolean {
+    return this.purchases?.isAwaited(place) === true;
   }
 
   countEarlier(): number {
@@ -365,6 +397,12 @@ export class SharedMessages implements MessageSharing {
   placesChanged(): void {
     if (!this.isStarted || !this.svc) return;
     for (const { nodeId } of this.svc.group.listMembers()) if (this.canReach(nodeId) && this.tell(nodeId)) this.chats?.met(nodeId);
+    this.purchasesChanged();
+  }
+
+  /** A purchase here waits for an answer, or doesn't any more, or its question went to other chats than before. */
+  purchasesChanged(): void {
+    if (this.isStarted && this.svc && !this.isEnding) this.purchases?.tell();
   }
 
   settle(message: ArrivedMessage): Promise<boolean> {
@@ -395,17 +433,6 @@ export class SharedMessages implements MessageSharing {
     }
   }
 
-  /** Whether a purchase on another machine waits for an answer from the same chats. */
-  async isReplyAwaitedElsewhere(): Promise<boolean> {
-    const { asker } = this;
-    if (!asker) return false;
-    const accounts = this.digestsHere('accounts');
-    const nodeIds = [...this.knownPlaces()].filter(([nodeId, known]) =>
-      !known.isEarlier && known.accounts.some((account) => accounts.includes(account)) && this.canReach(nodeId)).map(([nodeId]) => nodeId);
-    const answers = await Promise.all(nodeIds.map((nodeId) => asker.ask(nodeId, { what: 'state' })));
-    return answers.some((answer) => AnswerSchema.safeParse(answer).data?.awaitsReply === true);
-  }
-
   receive(arrived: MeshEnvelope): void {
     const { paths } = this;
     this.asker?.heardOf((nodeId) => nodeId === arrived.senderId || paths?.wayTo(nodeId) === arrived.senderId);
@@ -425,6 +452,8 @@ export class SharedMessages implements MessageSharing {
       this.updated.delete(env.senderId);
       this.keepPlaces(env.senderId, places);
       void this.started().then(() => this.chats?.met(env.senderId));
+    } else if (env.kind === PURCHASES_KIND) {
+      this.purchases?.heard(env.senderId, env.payload);
     } else if (env.kind === TEXT_KIND) {
       const part = TextSchema.safeParse(env.payload).data;
       const key = `${env.senderId}\0${part?.textId}`;
@@ -448,7 +477,9 @@ export class SharedMessages implements MessageSharing {
 
   /** There is a way to that machine now. */
   private meet(nodeId: string): void {
-    if (this.isStarted && !this.told.has(nodeId)) this.tell(nodeId);
+    if (!this.isStarted || this.told.has(nodeId)) return;
+    this.tell(nodeId);
+    this.purchasesChanged();
   }
 
   /** Hands a message to the machines that have its place, one after the other, until one has it. */
@@ -559,8 +590,7 @@ export class SharedMessages implements MessageSharing {
         return true;
       }
       claim.isWon = true;
-      const isTaken = await this.isAnsweredElsewhere(svc, message, digest, taker)
-        || await this.takeHere(message, taker, claim.isLast, answers.filter(({ awaitsReply }) => awaitsReply).map(({ nodeId }) => nodeId));
+      const isTaken = await this.isAnsweredElsewhere(svc, message, digest, taker) || await this.takeHere(message, taker, claim.isLast);
       if (isTaken) for (const nodeId of linked) this.send(nodeId, TAKEN_KIND, { place: digest, id: message.id });
       return isTaken;
     }
@@ -613,30 +643,17 @@ export class SharedMessages implements MessageSharing {
     return this.takeHere(message, taker, true);
   }
 
-  /**
-   * Answers it. A message the user wrote to the bot alone may be the answer to a question about a purchase, here or on
-   * one of `waiting`.
-   */
-  private async takeHere({ read, ...arrived }: ArrivedMessage, taker: MessageTaker, isLast: boolean, waiting: readonly string[] = []): Promise<boolean> {
+  /** Answers it. A message the user wrote to the bot alone may be the answer to a question about a purchase, here or elsewhere. */
+  private async takeHere({ read, ...arrived }: ArrivedMessage, taker: MessageTaker, isLast: boolean): Promise<boolean> {
     const said = read ? await read() : arrived;
     if (said === undefined) {
       taker.noteTaken(arrived);
       return true;
     }
     const message = { ...arrived, content: said.content, files: said.files };
-    if (message.isDirect && !message.files && !taker.isTaken(message)) {
-      const isHere = taker.isReplyAwaited?.() === true;
-      const isOneOfSeveral = waiting.length + Number(isHere) > 1;
-      const place = digestOf(message.place);
-      let isReply = isHere && await taker.offerReply?.(message.content, isOneOfSeveral) === true;
-      for (const nodeId of isReply ? [] : waiting) {
-        const answer = await this.ask(nodeId, () => ({ what: 'reply', place, isOneOfSeveral, textId: this.sendText(nodeId, message.content) }));
-        isReply ||= answer?.has === true;
-      }
-      if (isReply) {
-        taker.noteTaken(message);
-        return true;
-      }
+    if (message.isDirect && !message.files && !taker.isTaken(message) && await this.purchases?.isAnswer(message)) {
+      taker.noteTaken(message);
+      return true;
     }
     return taker.take(message, isLast);
   }
@@ -676,13 +693,14 @@ export class SharedMessages implements MessageSharing {
   private async answerTo(nodeId: string, ask: z.infer<typeof AskSchema>): Promise<Answer> {
     // What was answered before a restart is only known once everything has started.
     await this.started();
-    const awaitsReply = this.takers.some((get) => get()?.isReplyAwaited?.() === true) ? { awaitsReply: true } : {};
-    if (ask.what === 'state') return awaitsReply;
-    const here = this.takerOf(ask.place);
-    if (ask.what === 'reply') {
-      const text = this.textOf(nodeId, ask.textId);
-      return { has: text !== undefined && await here?.taker.offerReply?.(text, ask.isOneOfSeveral) === true };
+    if (ask.what === 'state') return {};
+    if (ask.what === 'reply' || ask.what === 'tell') {
+      const { purchases } = this;
+      if (!purchases) return { has: false };
+      const has = await purchases.answerTo(nodeId, ask, this.textOf(nodeId, ask.textId));
+      return has === undefined ? { lacksText: true } : { has };
     }
+    const here = this.takerOf(ask.place);
     if (!here) return { has: false };
     const { taker, place } = here;
     const { id } = ask;
@@ -694,7 +712,7 @@ export class SharedMessages implements MessageSharing {
       if (taker.isTaken({ place, id })) return { has: true };
       return this.claims.has(key) ? { isBusy: true } : {};
     }
-    if (taker.isOnlyNoted?.({ place, id })) return { isOnlyNoted: true, ...awaitsReply };
+    if (taker.isOnlyNoted?.({ place, id })) return { isOnlyNoted: true };
     // Nobody has answered it here, so whoever asks may.
     const isLeftOut = taker.isLeftOut?.({ place, id }) === true;
     if (isLeftOut && ask.what === 'offer') return { has: false };
@@ -720,7 +738,7 @@ export class SharedMessages implements MessageSharing {
     if (claim && (claim.isWon || (this.svc?.group.nodeId ?? '') < nodeId)) return { isBusy: true };
     if (claim) claim.leftTo = nodeId;
     this.leaveTo(nodeId, key);
-    return { ...awaitsReply, ...isClaimed() };
+    return isClaimed();
   }
 
   private leaveTo(nodeId: string, key: string): void {
@@ -736,12 +754,13 @@ export class SharedMessages implements MessageSharing {
     for (;;) {
       const { paths, asker } = this;
       if (!paths || !asker) return undefined;
+      if (paths.mayReach(nodeId)) await this.lookFor(nodeId);
       const way = paths.wayTo(nodeId);
+      // What is sent without a way is lost, and nothing says so.
+      if (way === undefined) return undefined;
       const answer = AnswerSchema.safeParse(await asker.askPatiently(nodeId, about(), { knowsIt: () => !this.isEarlier(nodeId) })).data;
       if (answer) return answer;
-      const isLost = paths.mayReach(nodeId);
-      if (isLost) await this.lookFor(nodeId);
-      if (!paths.canReach(nodeId) || (!isLost && paths.wayTo(nodeId) === way)) return undefined;
+      if (!paths.mayReach(nodeId) && paths.wayTo(nodeId) === way) return undefined;
     }
   }
 

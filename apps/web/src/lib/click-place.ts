@@ -7,7 +7,7 @@
  * is shown that nobody here did, and that counts for as long as nobody could have seen what is new. Whatever else moves
  * the page, a picture or a sidebar, then never keeps a press from counting.
  */
-import { NOTICES_ID, openDialog } from './modal-stack-state.ts';
+import { isAroundDialog, NOTICES_ID, openDialog } from './modal-stack-state.ts';
 
 /** Where a click only puts the cursor. */
 export const FIELD = 'textarea, [contenteditable="true"], input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="file"], [type="range"], [type="color"], [type="hidden"])';
@@ -44,8 +44,15 @@ interface Box {
 /** Where the controls in `page`, or in the dialog that lay over it, stood up to the moment `upTo` for certain. */
 interface Layout {
   readonly page: HTMLElement;
+  readonly pageBox: Box;
+  /** Whether it only says where the dialog stood. */
+  readonly isPlaceOnly: boolean;
+  /** Whether the page is still as it was then. */
+  isHeld: boolean;
   upTo: number;
   readonly boxes: ReadonlyMap<Element, Box>;
+  /** Those of them that belong to a notice, which can't be seen from them any more once it is gone. */
+  readonly inNotices: ReadonlySet<Element>;
 }
 
 /** Those of the last moments since the person here did something, the oldest first. */
@@ -61,8 +68,10 @@ let tell: ((text: string) => void) | undefined;
 
 /** What a press on this belongs to. */
 export const controlOf = (target: EventTarget | null): Element | null => (target instanceof Element ? target.closest(CONTROL) : null);
+/** The same, or what lies around a dialog: a press there does something too, it closes the dialog. */
+const answersTo = (target: EventTarget | null): Element | null =>
+  controlOf(target) ?? (target instanceof Element && isAroundDialog(target) ? target : null);
 const isPartOf = (a: Element, b: Element): boolean => a.contains(b) || b.contains(a);
-const isNotice = (el: Element): boolean => el.closest(`#${NOTICES_ID}`) !== null;
 const isInChat = (node: Node | null): boolean => (node instanceof Element ? node : node?.parentElement)?.closest(CHAT) != null;
 const isAt = ({ left, top, right, bottom }: Box, x: number, y: number, about = 0): boolean =>
   x >= left - about && x < right + about && y >= top - about && y < bottom + about;
@@ -105,38 +114,49 @@ function* controlsIn(part: Element, long = firstLong(part)): Iterable<Element> {
   }
 }
 
-function look(): Layout {
+function look(isPlaceOnly: boolean): Layout {
   const { innerHeight, innerWidth } = window;
   const boxes = new Map<Element, Box>();
   const page = openDialog() ?? document.body;
   const notices = document.getElementById(NOTICES_ID);
-  for (const part of notices && !page.contains(notices) ? [page, notices] : [page]) {
+  for (const part of isPlaceOnly ? [] : notices && !page.contains(notices) ? [page, notices] : [page]) {
     for (const el of controlsIn(part)) {
       const box = el.getBoundingClientRect();
       if (box.width > 0 && box.bottom > 0 && box.top < innerHeight && box.right > 0 && box.left < innerWidth) boxes.set(el, box);
     }
   }
-  return { page, upTo: performance.now(), boxes };
+  const inNotices = new Set(notices?.querySelectorAll(CONTROL));
+  return { page, pageBox: page.getBoundingClientRect(), isPlaceOnly, isHeld: true, upTo: performance.now(), boxes, inNotices };
 }
 
-/** What was seen holds on until the page is changed, if no picture of the page comes in between. */
+/** Does `work` when the page has been drawn as it is now. */
+const onceDrawn = (work: () => void): void => { requestAnimationFrame(() => { requestAnimationFrame(work); }); };
+
+/** What was seen holds on until the page is changed and drawn anew, if no picture of the page comes in between. */
 function holdUntilChanged(layout: Layout): void {
+  const end = (): void => {
+    layout.isHeld = false;
+    observer.disconnect();
+  };
   const observer = new MutationObserver((changes) => {
     if (changes.every(({ target }) => isInChat(target))) return;
+    end();
     layout.upTo = performance.now();
-    observer.disconnect();
+    onceDrawn(() => { layout.upTo = performance.now(); });
   });
   observer.observe(document.body, { childList: true, characterData: true, subtree: true });
-  requestAnimationFrame(() => { requestAnimationFrame(() => observer.disconnect()); });
+  onceDrawn(end);
 }
 
 /** To be called right before the page may change without anything that the person here did. */
 export function aboutToChange(): void {
   const now = performance.now();
-  if (now - lookedAt < LOOK_EVERY_MS || Math.min(now - pressedAt, now - rolledAt) < COMES_OF_IT_MS) return;
   if (document.hidden || !(isMouseHere || fingers?.matches)) return;
-  lookedAt = now;
-  const layout = look();
+  // What comes of a press is no surprise, but a dialog that moves is one. Where that stands takes no time to find.
+  const isPlaceOnly = now - lookedAt < LOOK_EVERY_MS || Math.min(now - pressedAt, now - rolledAt) < COMES_OF_IT_MS;
+  if (isPlaceOnly && (!openDialog() || layouts.at(-1)?.isHeld)) return;
+  if (!isPlaceOnly) lookedAt = now;
+  const layout = look(isPlaceOnly);
   layouts = [...layouts.filter(({ upTo }) => upTo > now - KEPT_MS), layout];
   holdUntilChanged(layout);
 }
@@ -169,11 +189,16 @@ function isBeside(control: Element, el: Element, then: Box): boolean {
 
 /** False when it is certain that something else stood here when the person decided to press. */
 function isMeantFor(control: Element | null, { clientX: x, clientY: y, timeStamp }: PointerEvent): boolean {
-  const before = layouts.find(({ upTo }) => upTo > timeStamp - NOT_SEEN_MS);
-  if (!control || !before || control.matches(FIELD)) return true;
+  if (!control || control.matches(FIELD)) return true;
+  const recent = layouts.filter(({ upTo }) => upTo > timeStamp - NOT_SEEN_MS);
+  // Notices move a dialog, and one can come up or go by itself: beside it is what was beside this same one
+  const wasBeside = ({ page, pageBox, isPlaceOnly }: Layout): boolean => (control.contains(page) ? !isAt(pageBox, x, y) : isPlaceOnly);
+  if (isAroundDialog(control) && !recent.every(wasBeside)) return false;
+  const before = recent.find(({ isPlaceOnly }) => !isPlaceOnly);
+  if (!before) return true;
   const boxes = [...before.boxes];
   const stoodHere = boxes.filter(([, box]) => isAt(box, x, y));
-  const notices = stoodHere.filter(([el]) => isNotice(el));
+  const notices = stoodHere.filter(([el]) => before.inNotices.has(el));
   if (notices.length > 0) return notices.some(([el]) => isSame(el, control));
   if (boxes.some(([el, box]) => isAt(box, x, y, ABOUT_PX) && isSame(el, control))) return true;
   const cameUp = isInChat(control) ? null : control.closest(COMES_UP);
@@ -189,7 +214,7 @@ function noteOwn(): void {
 }
 
 function onPointerDown(event: PointerEvent): void {
-  const control = controlOf(event.target);
+  const control = answersTo(event.target);
   pressed = { control, isMeant: isMeantFor(control, event) };
   // Whoever presses again has seen it.
   noteOwn();
@@ -238,13 +263,13 @@ export function tellOfClicks(say: (text: string) => void): () => void {
 /** Whether this click was meant for something else. Then nobody else may hear of it. */
 export function isForAnother({ detail, target, timeStamp }: MouseEvent): boolean {
   const from = pressed;
+  const clicked = answersTo(target);
   // A key, a screen reader and a test click without a button that went down. Most of those clicks have no number.
-  if (detail === 0 || !from) return false;
+  if (detail === 0 || !from || !clicked) return false;
   pressed = undefined;
   if (from.upAt === undefined || timeStamp - from.upAt > CLICK_COMES_MS) return false;
-  const clicked = controlOf(target);
   // It can have changed while the button or the finger was down, too.
-  if (from.isMeant && (!from.control || !clicked || isSame(from.control, clicked))) return false;
+  if (from.isMeant && (!from.control || isSame(from.control, clicked))) return false;
   tell?.('Press again: this just came up');
   return true;
 }

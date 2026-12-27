@@ -615,6 +615,8 @@ export interface PaymentsRuntimeHandle {
   readonly chatForCode: (text: string, writtenIn: string | undefined) => { readonly chat: string } | 'several' | undefined;
   /** What was typed at a bank, for the logs to hide it. */
   readonly typedAtBank: () => readonly string[];
+  /** Settles when what waited before a restart waits again. An answer before that decides a purchase the agent does not go on with. */
+  readonly askedAgain: Promise<void>;
 }
 
 export function createPaymentsModule(
@@ -662,7 +664,7 @@ export function createPaymentsModule(
         },
         onChanged: () => options?.purchaseHost?.changed(),
         onUnclearAnswer: (windowId) => waits?.leaveUnclear(windowId),
-        onAnsweredByChannel: ({ sessionId }, text) => options?.purchaseHost?.tellByChannel(sessionId, text, true),
+        onAnsweredByChannel: (win, text) => options?.purchaseHost?.tellByChannel(win, text, true),
       });
     }
     return windows;
@@ -683,7 +685,7 @@ export function createPaymentsModule(
     const host = options?.purchaseHost;
     if (!host || host.isEnding()) return;
     host.goOn(win.sessionId, `The user stopped the payment for ${nameOrder(win)} (${win.summary}) while the bank was checking it. Type and press nothing more on the bank's page, and don't send the order again. Tell the user that it is stopped, and that they must not confirm it with the bank any more.`);
-    host.tellByChannel(win.sessionId, `Stopped: the payment of ${nameOrder(win)}. Don't confirm it with your bank any more. Without that, the shop doesn't get the money.`, false);
+    host.tellByChannel(win, `Stopped: the payment of ${nameOrder(win)}. Don't confirm it with your bank any more. Without that, the shop doesn't get the money.`, false);
   };
   const checkCard = (win: PurchaseWindowRecord): { readonly allowed: boolean; readonly reason: string } =>
     getStore().checkSpendCap(win.profileId, win.amountUsd, new Date(), {
@@ -920,8 +922,8 @@ export function createPaymentsModule(
           checkCard,
           cardOf: (profileId) => s.getProfile(profileId),
         }, options.purchaseHost);
-        void waits.resume();
       }
+      const askedAgain = waits?.resume() ?? Promise.resolve();
       options?.onReady?.({
         store: s,
         cardStore,
@@ -931,6 +933,7 @@ export function createPaymentsModule(
         wroteForBank: (sessionId, text) => bankChecks.wrote(sessionId, text),
         chatForCode: (text, writtenIn) => bankChecks.chatForCode(text, writtenIn),
         typedAtBank: () => bankChecks.typedTexts(),
+        askedAgain,
       });
       ctx.registerRpc({
         method: 'payments.registerProfile',

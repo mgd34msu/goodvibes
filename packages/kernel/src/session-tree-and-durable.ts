@@ -55,6 +55,7 @@ export interface RawMessageRowWithTree {
   readonly is_steered?: number | null;
   readonly own_turn_json?: string | null;
   readonly is_summary?: number | null;
+  readonly is_from_elsewhere?: number | null;
   readonly created_at: number;
   readonly updated_at: number;
 }
@@ -102,6 +103,7 @@ export function rowToMessageWithTree(r: RawMessageRowWithTree): MessageRecord {
     ...(r.is_steered ? { isSteered: true } : {}),
     ...(r.own_turn_json ? { ownTurn: JSON.parse(r.own_turn_json) as MessageRecord['ownTurn'] } : {}),
     ...(r.is_summary ? { isSummary: true } : {}),
+    ...(r.is_from_elsewhere ? { isFromElsewhere: true } : {}),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };

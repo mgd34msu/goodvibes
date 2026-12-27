@@ -563,6 +563,7 @@ export class PolicyGate {
     readonly pathPrefix?: string | undefined;
     readonly matchKey?: string | undefined;
     readonly covers?: string | undefined;
+    readonly inAdvance?: boolean | undefined;
     readonly action: 'allow' | 'deny';
   }): boolean {
     if (rule.scope === 'once') return true;
@@ -625,22 +626,35 @@ export class PolicyGate {
    * rule for the first words of a command or a path. A tool the user allowed as a whole counts as well.
    */
   matchKept(req: PolicyRequest, deletes: readonly string[], action: 'allow' | 'deny'): RememberedRule | undefined {
+    return this.findKept(req, deletes, action) ?? (action === 'allow' ? this.matchTool(req, 'allow') : undefined);
+  }
+
+  private findKept(
+    req: PolicyRequest,
+    deletes: readonly string[],
+    action: 'allow' | 'deny',
+    isFromCard = false,
+  ): RememberedRule | undefined {
     const tool = req.toolName.trim().toLowerCase();
     let same: KeptAnswer | undefined;
     for (let i = this.remembered.length - 1; i >= 0; i -= 1) {
       const rule = this.remembered[i]!;
       if (!rule.matchKey || rule.action !== action || rule.toolName.trim().toLowerCase() !== tool) continue;
+      if (isFromCard && rule.inAdvance) continue;
       if (rule.scope === 'session' && rule.sessionId !== req.sessionId) continue;
       if (rule.scope === 'workspace' && !workspaceRootsMatch(rule.workspaceRoot, req.workspaceRoot)) continue;
       same ??= sameThing(req, deletes);
       if (same.matchKey === rule.matchKey) return rule;
     }
-    return action === 'allow' ? this.matchTool(req, 'allow') : undefined;
+    return undefined;
   }
 
-  /** Whether the user allowed exactly this for longer than once. A tool they allowed as a whole, or with any text, doesn't count. */
+  /**
+   * Whether the user allowed exactly this for longer than once, on its card. A tool they allowed as a whole, or with any
+   * text, doesn't count, and neither does an answer that was there before the card.
+   */
   hasConfirmed(req: PolicyRequest, deletes: readonly string[]): boolean {
-    return this.matchKept(req, deletes, 'allow')?.matchKey !== undefined && isKeptAsWhole(req);
+    return this.findKept(req, deletes, 'allow', true) !== undefined && isKeptAsWhole(req);
   }
 
   /** The rules of all packs with this action. A path in one that doesn't allow counts from every folder of the session. */

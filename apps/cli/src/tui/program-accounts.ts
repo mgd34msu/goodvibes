@@ -297,7 +297,8 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
       // The way back leads to the new one.
       const [list] = this.screen.path;
       if (list) list.leftFrom = keyOf(account);
-      this.back(this.screen.path.length - 1);
+      // The list itself can be shown again by now, with Esc.
+      if (this.screen.path.length > 1) this.back(this.screen.path.length - 1);
       this.open({ at: 'account', account });
       this.say(doneNotice('Added. Sign in next, or change its settings first.'));
     });

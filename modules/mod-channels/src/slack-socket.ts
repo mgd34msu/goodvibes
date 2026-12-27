@@ -5,6 +5,7 @@ import {
   readBoundedJsonStrict,
   requestUntilSilent,
   resolveSafePublicDestination,
+  SILENCE_MS,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
@@ -32,7 +33,6 @@ export interface SlackSocketEvent {
 
 const SLACK_RECONNECT_BASE_MS = 3_000;
 const SLACK_RECONNECT_MAX_MS = 60_000;
-const SLACK_CONNECT_TIMEOUT_MS = 15_000;
 const SLACK_IDLE_TIMEOUT_MS = 90_000;
 const SLACK_PING_INTERVAL_MS = 30_000;
 const SLACK_HEALTHY_CONNECTION_MS = 5_000;
@@ -115,7 +115,6 @@ export class SlackSocketModeClient {
   constructor(
     private readonly options: {
       readonly appToken: string;
-      readonly connectTimeoutMs?: number | undefined;
       readonly idleTimeoutMs?: number | undefined;
       readonly pingIntervalMs?: number | undefined;
       readonly healthyConnectionMs?: number | undefined;
@@ -308,15 +307,12 @@ export class SlackSocketModeClient {
     }
     this.ws = ws;
 
-    const rawConnect = this.options.connectTimeoutMs ?? SLACK_CONNECT_TIMEOUT_MS;
-    const connectMs = Number.isFinite(rawConnect) && rawConnect > 0
-      ? Math.min(300_000, Math.max(50, Math.floor(rawConnect)))
-      : SLACK_CONNECT_TIMEOUT_MS;
+    // Nothing can be seen arriving before it is open.
     this.connectTimer = setTimeout(() => {
       this.connectTimer = null;
       if (this.stopped || gen !== this.startGen || this.ws !== ws) return;
-      this.forceReconnectSocket('connect timeout');
-    }, connectMs);
+      this.forceReconnectSocket('Slack did not answer for a minute.');
+    }, SILENCE_MS);
     unrefTimer(this.connectTimer);
 
     ws.addEventListener('open', () => {

@@ -4,6 +4,7 @@ import {
   readBoundedJsonStrict,
   requestUntilSilent,
   resolveSafePublicDestination,
+  SILENCE_MS,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
@@ -23,7 +24,6 @@ const DISCORD_RECONNECT_BASE_MS = 3_000;
 const DISCORD_RECONNECT_MAX_MS = 60_000;
 const DISCORD_HEARTBEAT_MIN_MS = 5_000;
 const DISCORD_HEARTBEAT_MAX_MS = 120_000;
-const DISCORD_HELLO_TIMEOUT_MS = 15_000;
 
 class DiscordFatalAuthError extends Error {
   readonly status: number;
@@ -112,7 +112,6 @@ export class DiscordGatewayClient {
     private readonly options: {
       readonly botToken: string;
       readonly intents?: number | undefined;
-      readonly helloTimeoutMs?: number | undefined;
       readonly fetchImpl?: typeof fetch | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly webSocketFactory?: ((url: string) => WebSocket) | undefined;
@@ -245,7 +244,11 @@ export class DiscordGatewayClient {
       return;
     }
     this.ws = ws;
+    // Nothing can be seen arriving before it is open, and then before the first word of Discord.
     this.startHelloTimeout(gen, ws);
+    ws.addEventListener('open', () => {
+      if (this.ws === ws) this.startHelloTimeout(gen, ws);
+    });
 
     ws.addEventListener('message', (ev) => {
       if (this.ws !== ws) return;
@@ -384,15 +387,11 @@ export class DiscordGatewayClient {
 
   private startHelloTimeout(gen: number, wsRef: WebSocket): void {
     this.clearHelloTimeout();
-    const rawTimeout = this.options.helloTimeoutMs ?? DISCORD_HELLO_TIMEOUT_MS;
-    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
-      ? Math.min(DISCORD_HEARTBEAT_MAX_MS, Math.max(50, Math.floor(rawTimeout)))
-      : DISCORD_HELLO_TIMEOUT_MS;
     this.helloTimer = setTimeout(() => {
       this.helloTimer = null;
       if (this.stopped || gen !== this.startGen || this.ws !== wsRef) return;
       this.forceReconnectSocket(4000, false);
-    }, timeoutMs);
+    }, SILENCE_MS);
     unrefTimer(this.helloTimer);
   }
 

@@ -556,6 +556,7 @@ export function populateOptInCatalog(deps: {
     serverOfTokenAsync: (key) => serverOfTokenAsync(secrets, key),
     taintLedger: policy.taintLedger,
     judgmentPort: () => live.currentJudgmentPort,
+    whyModelFails: () => policy.whyModelFails(),
     secretResolver: (k) => secrets.resolveRef(k),
     secretResolverAsync: (k) => secrets.resolveRefAsync(k),
     screenUntrustedContent: channelBridge.screenUntrustedContent,

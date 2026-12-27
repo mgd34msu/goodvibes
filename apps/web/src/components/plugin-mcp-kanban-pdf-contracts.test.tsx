@@ -788,7 +788,7 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
       'kanban.cards.list': () => ({ cards: [card], total: 1 }),
       'kanban.cards.move': (params) => (params?.['expectedVersion'] === card.version
         ? change({ status: String(params['status']) })
-        : { ok: false, code: 'VERSION_CONFLICT', message: 'Someone changed this card meanwhile.' }),
+        : { ok: false, code: 'VERSION_CONFLICT', message: 'The card was changed meanwhile: it is at version 2, not 1.' }),
       'kanban.cards.claim': (params) => change({ status: 'in_progress', leaseOwner: String(params?.['workerId']), hasActiveLease: true }),
       'kanban.cards.release': () => change({ status: 'ready', leaseOwner: null, hasActiveLease: false }),
     });
@@ -819,7 +819,7 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
     // It was moved elsewhere, and no notice of that came yet
     change({ status: 'backlog' });
     await moveTo('review');
-    expect(notices).toEqual([{ msg: 'Someone changed this card meanwhile.', tone: 'error' }]);
+    expect(notices).toEqual([{ msg: 'The card was changed meanwhile, so this was not done. Look at it and try again.', tone: 'error' }]);
     expect(inColumn('Backlog')).toBe(true);
 
     await moveTo('review');

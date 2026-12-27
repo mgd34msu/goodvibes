@@ -53,7 +53,7 @@ import {
   type Group,
 } from './possible-texts.ts';
 import { SHELL_RESERVED_WORDS, decodeAnsiCBody, findAnsiCQuoteClose, findBacktickClose, unescapeBacktickBody } from './quoting.ts';
-import { upToItsEnd, withoutPacked } from './script-end.ts';
+import { isNumber, partsOfScript, withoutPacked, type End, type ScriptPart } from './script-end.ts';
 import { ShellPattern, type PatternPlace } from './shell-pattern.ts';
 import { printsNothing } from './silent-programs.ts';
 import { AUTOSSH_VALUE_FLAG_CHARS, SSH_VALUE_FLAG_CHARS, consumeSshClusteredFlag } from './ssh-recipients.ts';
@@ -580,6 +580,9 @@ class Reader {
   private readonly endless = new Set<string | ShellNode>();
   /** The texts of scripts that are there already. */
   private readonly scripts = new Set<string | ShellNode>();
+  private readonly partsOfScripts = new Map<string, readonly ScriptPart[]>();
+  /** Something can have been done that lets a script go on behind an `exit` or an `exec`. */
+  private goesOnBehindEnds = false;
   private namesKsh = false;
   nested = 0;
   isLimited = false;
@@ -866,13 +869,35 @@ class Reader {
     if (!node) return world;
     this.noteNames(source);
     const isNew = isFromValue || !parsed.ok;
-    const carriedOut = this.scripts.has(source) ? upToItsEnd(node, source) : node;
     return this.once(isNew ? `\0new\0${source}` : source, world, (start) => this.within(source, start, () => {
       if (isNew) this.inValue += 1;
-      const after = this.all(carriedOut, start);
+      const after = this.scripts.has(source) ? this.upToItsEnd(source, node, start) : this.all(node, start);
       if (isNew) this.inValue -= 1;
       return after;
     }));
+  }
+
+  /** What stands behind the end of a script isn't carried out. */
+  private upToItsEnd(script: string, node: ShellNode, start: World): World {
+    const parts = this.partsOfScripts.get(script) ?? partsOfScript(node);
+    this.partsOfScripts.set(script, parts);
+    let world = start;
+    for (const { node: each, end } of parts) {
+      world = this.all(each, world);
+      if (end && this.isOver(end, world)) break;
+    }
+    return world;
+  }
+
+  /** Whether the script ends there for certain: with a function of that name, or without the command of the shell, it goes on. */
+  private isOver({ name, word, isBehindOthers }: End, world: World): boolean {
+    if (isBehindOthers || this.goesOnBehindEnds || world.functions.get(name) !== undefined || world.aliases.get(name) !== undefined) return false;
+    if (word === undefined || (name === 'exit' && isNumber(word))) return true;
+    const [first = '', ...others] = this.words(word, world);
+    const texts = [...this.texts.textsOf(first, world.ways)].map((text) => text.replaceAll(EMPTY, ''));
+    if (name === 'exec') return texts.every((text) => /^[^-\uE000-\uF8FF]/.test(text));
+    const canBeNothing = !word.startsWith('"');
+    return others.length === 0 && texts.every((text) => /^-?\d{1,18}$/.test(text) || (text === '' && canBeNothing));
   }
 
   /** What was left for the end with `trap`. */
@@ -1715,6 +1740,8 @@ class Reader {
         if (this.isOpen(args[0])) return this.cleared(name, args, 0, world, again);
         const [action = ''] = args[0] === '--' ? args.slice(1) : args;
         this.spend(0, world.atEnd.length);
+        // Before the next command it can still make a function of that name.
+        this.goesOnBehindEnds ||= args.some((arg) => hasPlaces(arg) || /^(?:SIG)?(?:DEBUG|ERR|RETURN)$/i.test(arg));
         if (args.length > 1 && action !== '' && !/^-/.test(action) && !world.atEnd.includes(action)) world.atEnd = [...world.atEnd, action];
         return world;
       }
@@ -1751,6 +1778,11 @@ class Reader {
         }
         return world;
       }
+      case 'enable':
+      case 'disable':
+      case 'shopt':
+        this.goesOnBehindEnds ||= args.some((arg) => hasPlaces(arg) || arg === 'execfail' || (base === 'enable' ? /^-\w*[nfd]/.test(arg) : /^(?:exit|exec)$/.test(arg)));
+        break;
       case 'set': return this.setOptions(args, world);
       case 'shift': {
         if (hasPlaces(args[0] ?? '')) return this.cleared(name, args, 0, world, again);

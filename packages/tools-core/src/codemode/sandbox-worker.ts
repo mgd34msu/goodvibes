@@ -1,6 +1,7 @@
 import type { QuickJSContext, QuickJSDeferredPromise, QuickJSHandle } from 'quickjs-emscripten-core';
 import { unrefTimer } from '@goodvibes/contracts';
 import { fromScriptValue, parseJsonExactly, toScriptValue } from '@goodvibes/redaction';
+import { awakeTime } from '@goodvibes/sandbox/computing-time';
 import { createIsolatedQuickJsModule } from '../quickjs-module.ts';
 import {
   captureQuickJsIntrinsics,
@@ -234,11 +235,21 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
   runtime.setMaxStackSize(256 * 1024);
 
   const interruptView = params.interruptBuf ? new Int32Array(params.interruptBuf) : undefined;
-  /**
-   * Set when the script begins: on a busy computer, what is loaded and set up for it can take longer than the script may.
-   * Not by `Date.now`, which jumps when the computer wakes up or its clock is set.
-   */
+  /** By `awakeTime`, so that a script goes on after the computer has slept. */
   let deadline = Number.POSITIVE_INFINITY;
+  /** `performance.now` is quicker to read and never behind, so the time isn't up before this. */
+  let nextLook = Number.POSITIVE_INFINITY;
+  const timeLeft = (): number => deadline - awakeTime();
+  const startTime = (leftMs: number): void => {
+    deadline = awakeTime() + leftMs;
+    nextLook = performance.now() + leftMs;
+  };
+  const isTimeUp = (): boolean => {
+    if (performance.now() < nextLook) return false;
+    const leftMs = timeLeft();
+    nextLook = performance.now() + leftMs;
+    return leftMs <= 0;
+  };
   let timedOut = false;
   let aborted = false;
   let hostOom = false;
@@ -252,7 +263,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
       if (code === CODEMODE_INTERRUPT_ABORTED) { aborted = true; return true; }
       if (code === CODEMODE_INTERRUPT_TIMEOUT) { timedOut = true; return true; }
     }
-    if (performance.now() >= deadline) {
+    if (isTimeUp()) {
       timedOut = true;
       return true;
     }
@@ -311,9 +322,9 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
 
   /** What the script waits for doesn't count as its time. */
   const pauseTime = (): (() => void) => {
-    const leftMs = deadline - performance.now();
-    deadline = Number.POSITIVE_INFINITY;
-    return () => { deadline = performance.now() + leftMs; };
+    const leftMs = timeLeft();
+    nextLook = Number.POSITIVE_INFINITY;
+    return () => startTime(leftMs);
   };
 
   const waitForCalls = (inCalls: Int32Array): void => {
@@ -996,7 +1007,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       const size = CALL_CHARS + argsChars;
       const inCalls = params.waitsForCalls ? interruptView : undefined;
       if (inCalls) Atomics.add(inCalls, 2, size);
-      const call = async (): Promise<unknown> => params.callTool(name, argsObj, deadline - performance.now(), size);
+      const call = async (): Promise<unknown> => params.callTool(name, argsObj, timeLeft(), size);
       void call().then(
         (res) => arrived(() => settleResolve(res)),
         (err: unknown) => arrived(() => settleReject(err)),
@@ -1066,8 +1077,9 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       return makeStoppedResult();
     }
 
-    // 6. Evaluate guest code and pump async microtasks / host tool promises until settled
-    deadline = performance.now() + Math.max(50, params.timeoutMs);
+    // 6. Evaluate guest code and pump async microtasks / host tool promises until settled.
+    // Its time begins only here: on a busy computer, what is loaded and set up for it can take longer than the script may.
+    startTime(Math.max(50, params.timeoutMs));
     params.onBegun?.();
     const evalRes = ctx.evalCode(params.jsCode, '<codemode>');
     if (evalRes.error) {

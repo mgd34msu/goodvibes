@@ -428,7 +428,7 @@ export function buildBookmarksModal(input: {
   const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
   const focused = filtered[clamped];
   const rows: KitRow[] = filtered.length === 0
-    ? [{ label: 'No bookmarks yet. "Copy, Save or Bookmark" in the menu (Ctrl+K) makes one of a reply.', muted: true }]
+    ? [{ label: 'No bookmarks yet. "Copy, Save or Bookmark" in the menu makes one of a reply.', muted: true }]
     : filtered.map((b, idx) => ({
         label: b.label,
         right: new Date(b.createdAt).toLocaleDateString(),

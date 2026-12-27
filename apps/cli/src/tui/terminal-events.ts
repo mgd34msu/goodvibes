@@ -59,6 +59,7 @@ import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
 import { changeMcpField, isMcpSecret, mcpFormFields } from './mcp-form.ts';
+import { afterLeader, keyOfAction } from './modal-key-contexts.ts';
 import { JUST_SHOWN_MS, PRESS_AGAIN_MS } from './one-press.ts';
 import { openChat } from './open-chat.ts';
 import { filterPickerItems } from './palette.ts';
@@ -1278,7 +1279,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     }
     if (tui.keybindings.isLeaderPending()) {
       tui.keybindings.cancelLeader();
-      actions.setTransientStatus('Left Ctrl+G');
+      actions.setTransientStatus(`Left ${keyOfAction(tui.keybindings, 'leader', 'Ctrl+G')}`);
       return;
     }
     if (tui.workTreeFocus.isFocused()) {
@@ -1326,12 +1327,12 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     tui.pendingYoloConfirmUntil = 0;
   }
   if (resolvedAction === 'leader') {
-    actions.setTransientStatus('Now press e: your editor · m: models · d: changes · c: what the model reads · b: bookmarks · p: MCP servers · s: setup');
+    actions.setTransientStatus(`Now press ${afterLeader(tui.keybindings)}`);
     return;
   }
   // If leader chord was active and the follow-up key was unbound, consume/cancel instead of leaking into composer!
   if (wasLeaderPending && resolvedAction === null) {
-    actions.setTransientStatus(`Nothing is on this key after Ctrl+G: ${ev.name}`);
+    actions.setTransientStatus(`Nothing is on this key after ${keyOfAction(tui.keybindings, 'leader', 'Ctrl+G')}: ${ev.name}`);
     return;
   }
   if (resolvedAction === 'palette.open') {
@@ -1385,7 +1386,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     if (nextLevel === 'yolo' && Date.now() > tui.pendingYoloConfirmUntil) {
       tui.pendingYoloConfirmUntil = Date.now() + 5_000;
       tui.onePress.spend(PRESS_AGAIN_MS);
-      actions.setTransientStatus('Press Shift+Tab again within 5s to switch YOLO! on', 5_000);
+      actions.setTransientStatus(`Press ${keyOfAction(tui.keybindings, 'mode.cycle', 'Shift+Tab')} again within 5s to switch YOLO! on`, 5_000);
       return;
     }
     tui.pendingYoloConfirmUntil = 0;

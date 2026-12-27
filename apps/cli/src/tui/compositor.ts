@@ -17,7 +17,7 @@ import {
 } from './cell-grid.ts';
 import { ComposerBuffer } from './composer.ts';
 import type { KeybindingsManager } from './keybindings.ts';
-import { buildTuiShortcutsHelpLines } from './modal-key-contexts.ts';
+import { buildTuiShortcutsHelpLines, type MainKeys } from './modal-key-contexts.ts';
 import { buildCommandPaletteModal, buildShortcutsHelpModal, buildSurfaceModalLayer } from './modals.ts';
 import type { PlaceOnScreen } from './one-press.ts';
 import { filterPickerItems, type PickerItem } from './palette.ts';
@@ -941,6 +941,7 @@ export interface CompositorHeaderState {
   readonly autonomyLevel?: AutonomyLevel | undefined;
   /** This connection may not change the autonomy level. */
   readonly isLimited?: boolean | undefined;
+  readonly keys?: Pick<MainKeys, 'menu' | 'autonomy'> | undefined;
   readonly gitBranch?: string | undefined;
   readonly gitDirty?: boolean | undefined;
   readonly activeFleetCount: number;
@@ -1735,9 +1736,13 @@ export function buildScreenFrame(
     return `${fg(tokens.textFaint)}Autonomy:${rst} ${bar} ${labelStyled}`;
   };
 
+  const { menu: menuKey, autonomy: autonomyKey } = {
+    menu: (state.header.keys?.menu ?? 'ctrl+k').toLowerCase(),
+    autonomy: (state.header.keys?.autonomy ?? 'shift+tab').toLowerCase(),
+  };
   const leftParts: string[] = [
     renderAutonomySlider(state.header.autonomyLevel),
-    ...(state.header.isLimited ? [] : [renderKeycapPill('shift+tab', tokens, colorOn)]),
+    ...(state.header.isLimited || !autonomyKey ? [] : [renderKeycapPill(autonomyKey, tokens, colorOn)]),
   ];
   if (state.header.pendingApprovals > 0) {
     leftParts.push(`${fg(tokens.error, { bold: true })}! ${state.header.pendingApprovals} approval${state.header.pendingApprovals === 1 ? '' : 's'}${rst}`);
@@ -1772,7 +1777,7 @@ export function buildScreenFrame(
     rightCandidates.push({ priority: 1, rendered: `${fg(tokens.textFaint)}${state.header.conversationTotal}${rst}` });
   }
   rightCandidates.push({ priority: 4, rendered: `${fg(tokens.textFaint)}model ${truncateDisplay(safeModelLabel, 28)}${rst}` });
-  rightCandidates.push({ priority: 5, rendered: `${renderKeycapPill('ctrl+k', tokens, colorOn)} ${fg(tokens.textFaint)}menu${rst}` });
+  rightCandidates.push({ priority: 5, rendered: `${menuKey ? `${renderKeycapPill(menuKey, tokens, colorOn)} ` : ''}${fg(tokens.textFaint)}menu${rst}` });
 
   const leftStr = `   ${leftParts.join('  ')}`;
   const leftWidth = getDisplayWidth(stripAnsi(leftStr));
@@ -2237,7 +2242,7 @@ export function buildScreenFrame(
     const endCol = Math.max(startCol, getDisplayWidth(plainStatus.slice(0, endCharEnd)) - 1);
     footerTargets.push({ id, row: statusRowIdx, startCol, endCol });
   };
-  if (!state.header.isLimited) addFooterRange('autonomy', 'Autonomy:', 'shift+tab');
+  if (!state.header.isLimited) addFooterRange('autonomy', 'Autonomy:', autonomyKey);
   if (safeBranch) {
     const fullBranch = `branch ${safeBranch}${state.header.gitDirty ? ', changed' : ''}`;
     addFooterRange('changes', fullBranch);
@@ -2248,7 +2253,8 @@ export function buildScreenFrame(
   }
   if (state.header.conversationTotal) addFooterRange('usage', state.header.conversationTotal);
   addFooterRange('model', `model ${truncateDisplay(safeModelLabel, 28)}`);
-  addFooterRange('palette', 'ctrl+k', 'menu');
+  if (menuKey) addFooterRange('palette', menuKey, 'menu');
+  else addFooterRange('palette', 'menu');
   if (state.header.activeFleetCount > 0) {
     addFooterRange('fleet', `${state.header.activeFleetCount} agent${state.header.activeFleetCount === 1 ? '' : 's'}`);
   }

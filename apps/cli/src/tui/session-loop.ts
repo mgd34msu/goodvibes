@@ -2721,7 +2721,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const openHistorySearch = async (): Promise<void> => {
     const prompts = [...tui.liveHistory];
     const picked = await openModalPicker({
-      title: 'What You Wrote Before (Ctrl+R)',
+      title: 'What You Wrote Before',
       ...promptsToPick(prompts),
       placeholder: 'Search what you wrote',
     });
@@ -3537,7 +3537,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         if (autonomyLevel) screenHooks.setAutonomyLevel(autonomyLevel, modeOverride);
         void screenHooks.refreshTools();
       }),
-      howToChoose: 'Choose it under Hosts in the menu (Ctrl+K).',
+      howToChoose: 'Choose it under Hosts in the menu.',
     });
   }).finally(async () => {
     tui.closed = true;

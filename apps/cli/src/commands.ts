@@ -490,14 +490,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const usable = commands.filter((c) => hasCommand(rights, c.name));
         if (filter === 'all') {
           const lines = usable.map((c) => `  /${c.name.padEnd(14)} ${c.summary} (${c.usage})`);
-          ctx.write(`All commands (${usable.length}; Ctrl+K searches them too):\n${lines.join('\n')}\n`);
+          ctx.write(`All commands (${usable.length}; /menu searches them too):\n${lines.join('\n')}\n`);
           return;
         }
         const list = filter
           ? usable.filter((c) => c.name === filter || c.aliases?.includes(filter))
           : usable.filter((c) => CORE_SLASH_COMMANDS.has(c.name));
         if (list.length === 0) {
-          ctx.write(`No command matching "${sanitizeDisplayText(filter ?? '')}". Press Ctrl+K (or /menu) to search all actions.\n`);
+          ctx.write(`No command matching "${sanitizeDisplayText(filter ?? '')}". /menu searches the screens and actions.\n`);
           return;
         }
         const lines = list.map((c) => `  /${c.name.padEnd(12)} ${c.summary}`);
@@ -511,7 +511,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'menu',
       aliases: ['palette'],
       category: 'system',
-      summary: 'Open the menu (Ctrl+K)',
+      summary: 'Open the menu',
       usage: '/menu',
       async run(_args, ctx) {
         if (ctx.openPalette) {
@@ -2508,7 +2508,7 @@ async function switchOrPair(
     return await switchHost(target);
   } catch (err) {
     if (!(err instanceof HostNotPairedError)) throw err;
-    if (!lines || dataDir === undefined) throw new Error(`${err.message} Choose it under Hosts in the menu (Ctrl+K) to enter the code.`, { cause: err });
+    if (!lines || dataDir === undefined) throw new Error(`${err.message} Choose it under Hosts in the menu to enter the code.`, { cause: err });
     lines.write(`${err.message} "goodvibes pair" there shows one. Ctrl+C cancels.\n`);
     let host: SavedHostProfile | undefined;
     await lines.untilStopped(async (stopped) => {

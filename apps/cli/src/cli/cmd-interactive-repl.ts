@@ -1748,7 +1748,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         writeInline('\n');
         const prompts = [...liveHistory];
         const picked = await invokePicker({
-          title: 'What You Wrote Before (Ctrl+R)',
+          title: 'What You Wrote Before',
           ...promptsToPick(prompts),
           whenEmpty: 'You have not written anything here yet.',
           placeholder: 'Search what you wrote',

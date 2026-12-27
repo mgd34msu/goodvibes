@@ -6,7 +6,7 @@ import { isIntendedSite } from './edit-match.ts';
 import type { ToolExecutionContext, ToolRunOutput } from './index.ts';
 import { inThread, SMALL_BYTES } from './large-work.ts';
 import { MAX_TEXT_READ_BYTES } from './shown-file.ts';
-import type { KeptChange } from './undo-change.ts';
+import type { ChangeToTakeBack } from './undo-change.ts';
 
 type Bytes = Uint8Array<ArrayBuffer>;
 
@@ -42,16 +42,17 @@ export function whyTooLarge(path: string, sizeBytes: number): string | undefined
 
 type Context = Pick<ToolExecutionContext, 'judgmentPort' | 'signal'>;
 
-async function computeChange(change: FileChange, bytes: Bytes, { judgmentPort, signal }: Context, maxKept: number): Promise<ChangedFile | string> {
+async function computeChange(change: FileChange, bytes: Bytes, { judgmentPort, signal }: Context, isKept: boolean): Promise<ChangedFile | string> {
   const isIntended: IsIntended = judgmentPort && ((site) => isIntendedSite(judgmentPort, site, signal));
-  if (bytes.byteLength + (change.tool === 'write' ? change.input.content.length : 0) <= SMALL_BYTES) return changeBytes(change, bytes, isIntended, maxKept);
-  const answer = await inThread({ change, bytes, maxKept }, signal, isIntended);
+  if (bytes.byteLength + (change.tool === 'write' ? change.input.content.length : 0) <= SMALL_BYTES) return changeBytes(change, bytes, isIntended, isKept);
+  const answer = await inThread({ change, bytes, isKept }, signal, isIntended);
   return 'changed' in answer ? answer.changed : 'The change could not be made.';
 }
 
 /** What a file is to hold when a change is taken back, or why it stays as it is. Without `now` it is gone. */
-export async function restore(path: string, change: KeptChange, now: Bytes | undefined, signal: AbortSignal): Promise<RestoredFile | string> {
-  if ((now?.byteLength ?? 0) + change.bytes <= SMALL_BYTES) return restoreBytes(path, change, now);
+export async function restore(path: string, change: ChangeToTakeBack, now: Bytes | undefined, signal: AbortSignal): Promise<RestoredFile | string> {
+  const size = [...change.before, change.added, ...(now ? [now] : [])].reduce((sum, { byteLength }) => sum + byteLength, 0);
+  if (size <= SMALL_BYTES) return restoreBytes(path, change, now);
   const answer = await inThread({ takeBack: change, path, bytes: now }, signal);
   return 'restored' in answer ? answer.restored : 'The change could not be taken back.';
 }
@@ -59,18 +60,18 @@ export async function restore(path: string, change: KeptChange, now: Bytes | und
 export interface HowToChange {
   /** Gives the file as it is now, or throws a `NotChanged`. After the last try nobody looks at a file any more that is only overwritten. */
   readonly open: (isLastTry: boolean) => Promise<FileToChange>;
-  /** How much memory it may take to keep what was there before, for a file whose changes can be taken back. */
-  readonly maxKept?: number | undefined;
+  /** The change can be taken back. */
+  readonly isKept?: boolean | undefined;
 }
 
 /** When another program is quicker, it is done again on what that has made. */
-export async function changeFile(change: FileChange, { open, maxKept }: HowToChange, ctx: Context): Promise<ToolRunOutput> {
+export async function changeFile(change: FileChange, { open, isKept = false }: HowToChange, ctx: Context): Promise<ToolRunOutput> {
   const failed = (error: string): ToolRunOutput => ({ ok: false, output: '', error });
   for (let tries = 1; ; tries += 1) {
     let file: FileToChange | undefined;
     try {
       file = await open(tries === MOST_TRIES);
-      const changed = await computeChange(change, file.bytes ?? new Uint8Array(), ctx, maxKept ?? 0);
+      const changed = await computeChange(change, file.bytes ?? new Uint8Array(), ctx, isKept);
       if (typeof changed === 'string') return failed(changed);
       ctx.signal.throwIfAborted();
       const { save, bytes } = file;

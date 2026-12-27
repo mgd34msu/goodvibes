@@ -69,7 +69,7 @@ import { openToChange, putFile, readToChange } from './files-to-change.ts';
 import { findForTool, inspectReadPath, notAttached, notOpened, openForTool, openRegularFile, type SessionFiles } from './files-to-read.ts';
 import { aboutGhSignIn } from './gh-sign-in.ts';
 import { gitServersFor } from './git-servers.ts';
-import { KeptEdits, MAX_BYTES_OF_EDITS, MAX_EDITS_KEPT } from './kept-edits.ts';
+import { KeptEdits } from './kept-edits.ts';
 import { largeFile, type LargeFilePlace } from './large-files.ts';
 import { answerForModel, LongAnswer } from './long-answer.ts';
 import { paceProgress } from './mcp/progress.ts';
@@ -731,12 +731,12 @@ export function createBuiltinCoreTools(options?: {
     } catch (err) {
       return `\`undo_edit\` can't take this change back, because it could not be noted: ${err instanceof Error ? err.message : String(err)}`;
     }
-    return change === 'too large' ? 'This change is too large for `undo_edit` to take it back.' : undefined;
+    return change === 'unseen' ? '`undo_edit` can\'t take this change back: the file that was there was too large to be read first.' : undefined;
   };
 
   const change = (what: FileChange, ctx: ToolExecutionContext): Promise<ToolRunOutput> => changeFile(what, {
     open: (isLastTry) => openToChange(ctx, what, isLastTry, (path, changed) => noteChange(ctx.sessionId, path, changed)),
-    maxKept: MAX_BYTES_OF_EDITS,
+    isKept: true,
   }, ctx);
 
   /** What `read` gives of a file it has opened. */
@@ -888,7 +888,7 @@ export function createBuiltinCoreTools(options?: {
         }
         return absPath;
       };
-      const last = actCtx?.sessionId === undefined ? undefined : keptEdits.list(actCtx.sessionId).at(-1);
+      const last = actCtx?.sessionId === undefined ? undefined : keptEdits.last(actCtx.sessionId);
       const target = last && formatTarget(last.path);
       return {
         label: `Undoing edit${target ? ` on ${target}` : ''}`,
@@ -896,10 +896,8 @@ export function createBuiltinCoreTools(options?: {
         ...(target ? { targetPaths: [target] } : {}),
       };
     },
-    async execute(input, ctx) {
-      const edits = keptEdits.list(ctx.sessionId);
-      const whatIsKept = `The last ${MAX_EDITS_KEPT} edits made in this session are kept, ${fileSizeText(MAX_BYTES_OF_EDITS)} of them at most.`;
-      if (edits.length === 0) return { ok: false, output: '', error: `There is no edit to take back. ${whatIsKept}` };
+    execute: (input, ctx) => keptEdits.inTurn(ctx.sessionId, async (): Promise<ToolRunOutput> => {
+      const whatIsKept = 'Only edits made in this session with `write`, `edit` or `multi_edit` can be.';
       let wanted: string | undefined;
       if (input.path) {
         const checkedWanted = inspectWorkspacePath(ctx, input.path, {
@@ -911,8 +909,8 @@ export function createBuiltinCoreTools(options?: {
         }
         wanted = checkedWanted.fullPath;
       }
-      const entry = edits.findLast(({ path }) => wanted === undefined || path === wanted);
-      if (!entry) return { ok: false, output: '', error: `There is no edit of ${input.path} to take back. ${whatIsKept}` };
+      const entry = keptEdits.last(ctx.sessionId, wanted);
+      if (!entry) return { ok: false, output: '', error: `There is no edit ${input.path ? `of ${input.path} ` : ''}to take back. ${whatIsKept}` };
       // Re-validate entry.path is still inside an allowed writable workspace root and non-symlink BEFORE splicing
       let rel = entry.path;
       let inspected: WorkspacePathInspection;
@@ -946,8 +944,8 @@ export function createBuiltinCoreTools(options?: {
         return { ok: false, output: '', error: inspected.error };
       }
       rel = relative(inspected.matchedRoot, entry.path);
-      const forget = (): void => keptEdits.forget(ctx.sessionId, entry.name);
-      const noted = keptEdits.read(ctx.sessionId, entry.name);
+      const { name, change: noted } = entry;
+      const forget = (): void => keptEdits.forget(ctx.sessionId, name);
       if (typeof noted === 'string') {
         forget();
         return {
@@ -955,12 +953,12 @@ export function createBuiltinCoreTools(options?: {
           output: '',
           error: noted === 'made'
             ? `File ${rel} did not exist before write; delete manually if desired.`
-            : `The last edit of ${rel} changed more than is kept, so it can't be taken back.`,
+            : `The last edit of ${rel} can't be taken back, because the file that was there was too large to be read first.`,
         };
       }
       try {
         const found = await readToChange(inspected, rel, 'restore');
-        const restored = await restore(rel, noted, found?.bytes, ctx.signal);
+        const restored = await restore(rel, await keptEdits.toTakeBack(ctx.sessionId, name, noted, found?.bytes), found?.bytes, ctx.signal);
         if (typeof restored === 'string') return { ok: false, output: '', error: restored };
         const { bytes, isLater, shown } = restored;
         await putFile(ctx, entry.path, { bytes, label: rel, action: 'restore', signal: ctx.signal, found: found?.stat });
@@ -975,7 +973,7 @@ export function createBuiltinCoreTools(options?: {
         if (!(err instanceof NotChanged)) throw err;
         return { ok: false, output: '', error: err.message };
       }
-    },
+    }),
   };
 
   const execTool: CoreToolDefinition<{

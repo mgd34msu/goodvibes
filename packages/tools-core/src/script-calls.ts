@@ -5,10 +5,11 @@ import { foldedPathsOverlap, pathsOnDisk } from './path-overlap.ts';
 /** So many calls of one script are at work at once. The next one begins when one of them is over. */
 const CALLS_AT_ONCE = 16;
 
-/** What a call does with the files here. Without paths it can be any of them. */
+/** What a call does with the files here. */
 interface Reach {
   readonly does: 'read' | 'change' | 'command' | 'elsewhere';
-  readonly paths?: readonly string[] | undefined;
+  /** Without paths it can be any of them. They are looked up only when it matters, which is never for a call that is alone. */
+  readonly paths: () => readonly string[] | undefined;
 }
 
 /**
@@ -26,21 +27,26 @@ export interface ScriptCall {
 }
 
 function reachOf({ riskClass }: Pick<CoreToolDefinition, 'riskClass'>, targetPaths: readonly string[] | undefined, folder: string): Reach {
-  if (riskClass === 'exec') return { does: 'command' };
-  if (riskClass === 'network' && !targetPaths?.length) return { does: 'elsewhere' };
-  return { does: riskClass === 'read' ? 'read' : 'change', paths: pathsOnDisk(targetPaths, folder)?.map((path) => path.toLowerCase()) };
+  let found: { readonly paths: readonly string[] | undefined } | undefined;
+  const paths = (): readonly string[] | undefined => {
+    found ??= { paths: pathsOnDisk(targetPaths, folder)?.map((path) => path.toLowerCase()) };
+    return found.paths;
+  };
+  if (riskClass === 'exec') return { does: 'command', paths };
+  if (riskClass === 'network' && !targetPaths?.length) return { does: 'elsewhere', paths };
+  return { does: riskClass === 'read' ? 'read' : 'change', paths };
 }
 
-const overlap = (a: readonly string[], b: readonly string[]): boolean => a.some((one) => b.some((other) => foldedPathsOverlap(one, other)));
+function canMeet(call: Reach, before: Reach): boolean {
+  const [a, b] = [call.paths(), before.paths()];
+  return !a || !b || a.some((one) => b.some((other) => foldedPathsOverlap(one, other)));
+}
 
 /** What two commands do to each other is up to the script, which has started both at once. */
 function waitsFor(call: Reach, before: Reach): boolean {
-  if (before.does === 'change') {
-    if (call.does === 'command') return true;
-    return call.does !== 'elsewhere' && (!before.paths || !call.paths || overlap(before.paths, call.paths));
-  }
+  if (before.does === 'change') return call.does === 'command' || (call.does !== 'elsewhere' && canMeet(call, before));
   // A search through the whole project, or the wait for another agent, holds up no change.
-  return before.does === 'read' && before.paths !== undefined && call.does === 'change' && (!call.paths || overlap(before.paths, call.paths));
+  return before.does === 'read' && call.does === 'change' && before.paths() !== undefined && canMeet(call, before);
 }
 
 /** Lets the calls that one script makes at once work side by side, as far as they don't get in each other's way. */

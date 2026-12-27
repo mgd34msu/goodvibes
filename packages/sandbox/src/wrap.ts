@@ -753,6 +753,8 @@ export function wrapContainedCommand(
       const addCover = (targetPath: string, isDir: boolean, roBindSource?: string): void => {
         if (isProtectedCoverRoot(targetPath) || targetPath === realCwd) return;
         if (seenCovers.has(targetPath)) return;
+        // It can't be made there, not even to mount on.
+        if (isInsideExistingNestedRoDir(targetPath) && pathEntryLstat(targetPath) === null) return;
         seenCovers.add(targetPath);
         const source = roBindSource === undefined ? undefined : resolveRealOrParent(roBindSource);
         const mayBeRead = source !== undefined && (source === roBindSource || !expandedDeniedTargets.some((denied) => isPathAtOrInside(source, denied)));
@@ -898,7 +900,7 @@ export function wrapContainedCommand(
         }
         return false;
       };
-      const isForbiddenOverlaySourceDir = (realDir: string, lexicalCandidate: string): boolean => {
+      const isForbiddenOverlaySourceDir = (realDir: string, lexicalCandidate: string, mayBeReadOnly = false): boolean => {
         const norm = realDir.length > 1 ? realDir.replace(/\/+$/, '') : realDir;
         if (isProtectedCoverRoot(norm) || matchesForbiddenSystemPath(norm)) return true;
         if (
@@ -914,14 +916,14 @@ export function wrapContainedCommand(
         if (isClosedInOtherHome(norm, realHome)) return true;
         if (!isInOneOf(norm, writableBoundRoots)) return true;
         if (!isPathEqual(norm, lexicalCandidate) && isPathAtOrInside(lexicalCandidate, norm)) return true;
-        if (isInsideSensitiveDirCover(norm) || isSensitivePathOrTarget(norm) || isInsideExistingNestedRoDir(norm)) return true;
-        return false;
+        if (isInsideSensitiveDirCover(norm) || isSensitivePathOrTarget(norm)) return true;
+        return !mayBeReadOnly && isInsideExistingNestedRoDir(norm);
       };
-      const resolveOverlaySourceDir = (candidate: string): string | null => {
+      const resolveOverlaySourceDir = (candidate: string, mayBeReadOnly = false): string | null => {
         try {
           const realDir = resolveRealOrParent(candidate);
           const dirSt = statSync(realDir);
-          if (!dirSt.isDirectory() || isForbiddenOverlaySourceDir(realDir, candidate)) return null;
+          if (!dirSt.isDirectory() || isForbiddenOverlaySourceDir(realDir, candidate, mayBeReadOnly)) return null;
           return realDir;
         } catch {
           return null;
@@ -1101,25 +1103,30 @@ export function wrapContainedCommand(
         const standIn = standIns?.at(overlayDir);
         if (standIn) overlayMounts.push({ kind: 'bind', source: standIn, path: overlayDir, folder: true });
         else addClosedFolder(overlayDir);
-        if (!sourceDir || !realDir) continue;
-        const places = sourceDir === overlayDir ? [overlayDir] : [overlayDir, sourceDir];
-        if (places.some((folder) => isInsideExistingNestedRoDir(folder) || isSensitivePathOrTarget(folder))) continue;
+        // A link can lead into a folder that this command only gets to read.
+        const readOnlyDir = sourceDir || isInsideExistingNestedRoDir(overlayDir) ? null : resolveOverlaySourceDir(overlayDir, true);
+        const shownDir = readOnlyDir ?? (realDir && sourceDir);
+        if (!shownDir) continue;
+        const places = shownDir === overlayDir ? [overlayDir] : [overlayDir, shownDir];
+        if (places.some((folder) => (!readOnlyDir && isInsideExistingNestedRoDir(folder)) || isSensitivePathOrTarget(folder))) continue;
         let children: Dirent[] = [];
         try {
-          children = readdirSync(sourceDir, { withFileTypes: true });
+          children = readdirSync(shownDir, { withFileTypes: true });
         } catch {
           children = [];
         }
         for (const child of children) {
           const childMountPath = `${overlayDir}/${child.name}`;
-          const childHostPath = `${sourceDir}/${child.name}`;
+          const childHostPath = `${shownDir}/${child.name}`;
           if (hasOwnMount(childMountPath) || hasOwnMount(childHostPath)) continue;
+          // In a folder that can only be read, nothing is mounted on the way to what is protected in it.
+          if (readOnlyDir && [...coveredSensitiveTargets].some((path) => isPathStrictlyInside(path, childHostPath))) continue;
           // Some file systems don't say in the list what an entry is.
           const childSt = child.isDirectory() || child.isFile() || child.isSymbolicLink() ? child : pathEntryLstat(childHostPath);
           if (!childSt) continue;
           if (childSt.isDirectory() || childSt.isFile() || childSt.isSocket() || childSt.isFIFO()) {
             // `-try`: a temporary file of another program may be gone before the sandbox starts.
-            overlayMounts.push({ kind: 'bind-try', source: childHostPath, path: childMountPath, folder: childSt.isDirectory() });
+            overlayMounts.push({ kind: readOnlyDir ? 'ro-bind-try' : 'bind-try', source: childHostPath, path: childMountPath, folder: childSt.isDirectory() });
           } else if (childSt.isSymbolicLink()) {
             const madeByRunningCommand = newFolderBehindLink(childHostPath);
             if (madeByRunningCommand) {
@@ -1138,9 +1145,9 @@ export function wrapContainedCommand(
             if (safeLink) {
               try {
                 const rawLink = readlinkSync(childHostPath);
-                const linkTarget = sourceDir === overlayDir || isAbsolute(rawLink)
+                const linkTarget = shownDir === overlayDir || isAbsolute(rawLink)
                   ? rawLink
-                  : resolve(sourceDir, rawLink);
+                  : resolve(shownDir, rawLink);
                 overlayMounts.push({ kind: 'symlink', source: linkTarget, path: childMountPath });
               } catch {
                 // Skip unreadable symlink

@@ -196,7 +196,7 @@ export interface InlineReplSessionInput {
   readonly onRemovedByHost: (listener: (removal: RemovalByHost) => void) => void;
   readonly switchInteractiveHost: (
     target: string,
-    onHostSwitched: (nextSid: string | undefined) => Promise<void> | void,
+    onHostSwitched: (nextSid: string) => Promise<void> | void,
   ) => Promise<Awaited<ReturnType<CliMultiHostController['switchHost']>> & { readonly switchedSessionId?: string | undefined }>;
   readonly getEffectiveTheme: (tid?: string, probedMode?: 'light' | 'dark') => TuiThemePalette;
   readonly executeSharedInteractiveLine: (line: string, hooks: ExecuteSharedInteractiveLineHooks) => Promise<void>;
@@ -1284,7 +1284,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     };
 
     /** Clears host-scoped prompts and streaming/tool state without sending Host A's prompt cancels to Host B. */
-    const enterHost = async (nextSid: string | undefined): Promise<void> => {
+    const enterHost = async (nextSid: string): Promise<void> => {
       pendingPluginPrompts.length = 0;
       approvalShownAtById.clear();
       state.activeModeOverride = undefined;
@@ -1296,11 +1296,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       inlineDeltaDedup.reset();
       mdStream.reset();
       followCommits();
-      if (nextSid) {
-        buildCmdContext().setSessionId(nextSid);
-      } else {
-        renderWaitingRequests();
-      }
+      buildCmdContext().setSessionId(nextSid);
       await activeClient.call<{ tools?: unknown[] }>('tools.list', {}).catch(() => null);
     };
 

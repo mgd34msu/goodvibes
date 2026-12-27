@@ -1109,7 +1109,7 @@ export function createOccasionsModule(
       });
       ctx.registerRpc({
         method: 'occasions.list',
-        riskClass: 'admin',
+        riskClass: 'read',
         description: 'List all occasions',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
@@ -1120,7 +1120,7 @@ export function createOccasionsModule(
       });
       ctx.registerRpc({
         method: 'occasions.upcoming',
-        riskClass: 'admin',
+        riskClass: 'read',
         description: 'List upcoming occasions within N days',
         inputSchema: z.object({
           withinDays: z.number().int().min(0).max(366).optional(),
@@ -1138,7 +1138,7 @@ export function createOccasionsModule(
       });
       ctx.registerRpc({
         method: 'occasions.sweepDue',
-        riskClass: 'admin',
+        riskClass: 'read',
         description: 'Return actionable upcoming occasions (excludes owner own milestones and already acknowledged years)',
         inputSchema: z.object({
           withinDays: z.number().int().min(0).max(366).optional(),
@@ -1190,7 +1190,7 @@ export function createOccasionsModule(
       });
       ctx.registerRpc({
         method: 'occasions.gifts.list',
-        riskClass: 'admin',
+        riskClass: 'read',
         description: 'List past gifts recorded for an occasion',
         inputSchema: z.object({
           occasionId: z.string().min(1).max(128),
@@ -1222,7 +1222,7 @@ export function createOccasionsModule(
       });
       ctx.registerRpc({
         method: 'occasions.plans.list',
-        riskClass: 'admin',
+        riskClass: 'read',
         description: 'List saved travel and personal plans',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {

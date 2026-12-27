@@ -34,6 +34,7 @@ import {
 } from './paths.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import { runLaterPlaces } from './run-later.ts';
+import type { FoldersNotToChange } from './refused-changes.ts';
 import { rulesInFile } from './seatbelt-start.ts';
 import { showWay, type SharedTmp } from './session-folder.ts';
 import { closedIn, type GitFolder, worktreesOf } from './worktree-git.ts';
@@ -305,6 +306,8 @@ export function buildLandlockWrappedCommand(
     readonly questions?: ReadonlyMap<string, string> | undefined;
     /** Does what Landlock can't allow. Without it, nothing can be made, deleted or renamed beside something closed. */
     readonly helper?: LandlockHelper | null | undefined;
+    /** Without `helper`: gets the folders in which that is so. */
+    readonly tellFolders?: ((folders: FoldersNotToChange) => void) | undefined;
     /** Only with `helper`: Git folders that are open although they lie in a closed one, except for what is fixed in them. */
     readonly gitFoldersInFixed?: readonly { readonly path: string; readonly fixed: readonly string[] }[] | undefined;
     /**
@@ -806,6 +809,7 @@ export function buildLandlockWrappedCommand(
   }
   configs.push(config());
   options.gitCommand?.setRights?.({ held, writable: rwSet });
+  options.tellFolders?.({ held, canList: (folder) => isInOneOf(folder, roSet) || isInOneOf(folder, rwSet), cwd: realCwd });
   const all = configs.at(-1) ?? '';
   // Without a file, a command that writes to the folders of the person or of submodules gets an error.
   const configJson = Buffer.byteLength(all) < MAX_CONFIG_BYTES

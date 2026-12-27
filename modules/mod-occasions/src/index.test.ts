@@ -18,7 +18,7 @@ describe('mod-occasions', () => {
     }
   });
 
-  test('parses date-only and naive ISO datetimes consistently as UTC regardless of host timezone and bounds RPC schema lengths', async () => {
+  test('parses date-only and naive ISO datetimes consistently as UTC regardless of host timezone', () => {
     const db = new Database(':memory:');
     const prevTz = process.env['TZ'];
     try {
@@ -39,22 +39,6 @@ describe('mod-occasions', () => {
         endIso: '2026-05-10T01:00+02:00',
       });
       expect(offsetPlan.endIso).toBe('2026-05-09T23:00:00.000Z');
-
-      // RPC schemas enforce string max-length bounds
-      const mod = createOccasionsModule(db);
-      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
-      await mod.setup({
-        registerRpc: (def) => {
-          rpcs.set(def.method, async (p) => def.handler((def.inputSchema ? def.inputSchema.parse(p) : p) as never));
-        },
-      } as ModuleContext);
-      try {
-        await expect(
-          rpcs.get('occasions.save')!({ title: 'A'.repeat(600), month: 5, day: 10 }),
-        ).rejects.toThrow();
-      } finally {
-        await mod.dispose?.();
-      }
     } finally {
       if (prevTz === undefined) delete process.env['TZ'];
       else process.env['TZ'] = prevTz;

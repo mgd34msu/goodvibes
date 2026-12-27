@@ -83,6 +83,9 @@ function seenOf(box: HTMLElement): Part {
   };
 }
 
+/** Where a page begins in a box with this room: it stands in the middle, or at the left when it is wider. */
+const leftOf = (width: number, room: number): number => Math.max(0, (room - width) / 2);
+
 /** The pages of a PDF below each other, with their text to be selected and searched. */
 export function PdfViewer({ id, name, file, ask }: ShownPdf) {
   const [pdf] = useState(() => new PdfPages(readOf(file)));
@@ -93,8 +96,8 @@ export function PdfViewer({ id, name, file, ask }: ShownPdf) {
   const [zoom, setZoom] = usePlaceState(zoomName, 1);
   const [current, setCurrent] = useState(1);
   const box = useRef<HTMLDivElement | null>(null);
-  /** What stands at the top of the box: a page, and how far into it. */
-  const place = useRef({ page: 1, into: 0 });
+  /** What stands in the middle of the box: a page, and which point of it, in parts of its width and height. */
+  const place = useRef({ page: 1, across: 0.5, down: 0, isAtTop: true });
 
   const newestAsk = useRef(ask);
   newestAsk.current = ask;
@@ -120,12 +123,18 @@ export function PdfViewer({ id, name, file, ask }: ShownPdf) {
   const look = useCallback((): void => {
     const shown = box.current;
     if (!shown || !layout) return;
-    const top = pageAt(layout, shown.scrollTop);
-    place.current = { page: top, into: (shown.scrollTop - layout.tops[top - 1]!) / layout.heights[top - 1]! };
-    setCurrent(pageAt(layout, shown.scrollTop + shown.clientHeight / 2));
+    const middle = pageAt(layout, shown.scrollTop + shown.clientHeight / 2);
+    const middleWidth = layout.widths[middle - 1]!;
+    place.current = {
+      page: middle,
+      across: (shown.scrollLeft + shown.clientWidth / 2 - leftOf(middleWidth, shown.clientWidth)) / middleWidth,
+      down: (shown.scrollTop + shown.clientHeight / 2 - layout.tops[middle - 1]!) / layout.heights[middle - 1]!,
+      isAtTop: shown.scrollTop <= 0,
+    };
+    setCurrent(middle);
     const seen = seenOf(shown);
     if (seen.width <= 0 || seen.height <= 0) {
-      pdf.want([], [top, top]);
+      pdf.want([], [middle, middle]);
       return;
     }
     const [first, last] = [pageAt(layout, seen.y), pageAt(layout, seen.y + seen.height)];
@@ -133,7 +142,7 @@ export function PdfViewer({ id, name, file, ask }: ShownPdf) {
     const wants: PageWant[] = [];
     for (let page = first; page <= last; page += 1) {
       const [width, height, start] = [layout.widths[page - 1]!, layout.heights[page - 1]!, layout.tops[page - 1]!];
-      const [left, from] = [Math.max(0, seen.x - Math.max(0, (Math.max(shown.clientWidth, width) - width) / 2)), Math.max(0, seen.y - start)];
+      const [left, from] = [Math.max(0, seen.x - leftOf(width, shown.clientWidth)), Math.max(0, seen.y - start)];
       const inView = { x: left, y: from, width: Math.min(width, left + seen.width) - left, height: Math.min(height, seen.y + seen.height - start) - from };
       wants.push(...wantsFor(page, width, height, density, inView));
     }
@@ -159,9 +168,10 @@ export function PdfViewer({ id, name, file, ask }: ShownPdf) {
   useLayoutEffect(() => {
     const shown = box.current;
     if (!shown || !layout) return;
-    const { page, into } = place.current;
-    shown.scrollTop = page === 1 && into <= 0 ? 0 : layout.tops[page - 1]! + into * layout.heights[page - 1]!;
-    shown.scrollLeft = (shown.scrollWidth - shown.clientWidth) / 2;
+    const { page, across, down, isAtTop } = place.current;
+    const width = layout.widths[page - 1]!;
+    shown.scrollTop = isAtTop ? 0 : layout.tops[page - 1]! + down * layout.heights[page - 1]! - shown.clientHeight / 2;
+    shown.scrollLeft = leftOf(width, shown.clientWidth) + across * width - shown.clientWidth / 2;
     look();
   }, [layout, look]);
 

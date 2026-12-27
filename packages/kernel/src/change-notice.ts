@@ -1,5 +1,8 @@
 import { unrefTimer } from '@goodvibes/contracts';
 
+/** The screens that show a list read it again no more often than this. A watched folder can change many times a second. */
+export const LIST_TOLD_EVERY_MS = 1_000;
+
 /** Tells the screens that something they list is different now, once for all that changes in one go. */
 export class ChangeNotice {
   private isDue = false;

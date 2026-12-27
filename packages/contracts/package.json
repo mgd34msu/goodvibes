@@ -28,6 +28,10 @@
       "types": "./src/failed-modules.ts",
       "default": "./src/failed-modules.ts"
     },
+    "./fleet-rows": {
+      "types": "./src/fleet-rows.ts",
+      "default": "./src/fleet-rows.ts"
+    },
     "./hook-runs": {
       "types": "./src/hook-runs.ts",
       "default": "./src/hook-runs.ts"

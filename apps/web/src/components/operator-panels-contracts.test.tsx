@@ -906,7 +906,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
 
     // 1. Mid-flight host switch in the list of what was not delivered ignores Host A completion
     const daemonPanel = (client: SchemaValidatingClient) => (
-      <OutboxList list="failed" client={client} call={(method, params) => client.call(method, params)} isConnected onNotify={() => {}} />
+      <OutboxList list="failed" changes={undefined} client={client} call={(method, params) => client.call(method, params)} isConnected onNotify={() => {}} />
     );
     await act(async () => {
       root.render(daemonPanel(clientA));

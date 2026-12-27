@@ -68,7 +68,7 @@ class ProviderForm extends PagesScreen<'form'> {
     return Object.keys(this.changes()).length > 0;
   }
 
-  private type(key: string, text: string): void {
+  private note(key: string, text: string): void {
     this.typed = { ...this.typed, [key]: text };
   }
 
@@ -81,7 +81,7 @@ class ProviderForm extends PagesScreen<'form'> {
       value: this.typed[key] ?? entered,
       help: [help, providerSettingLine(setting)].filter(Boolean).join(' '),
       whenEmpty: entered ? 'taken out when you save' : providerSettingLine(setting),
-    }, (text) => this.type(key, text));
+    }, (text) => this.note(key, text));
   }
 
   protected view(): View<unknown> {
@@ -92,7 +92,7 @@ class ProviderForm extends PagesScreen<'form'> {
       rows: [
         this.field(
           { id: keyName, label: 'Key', value: typed[keyName] ?? '', help: providerKeyLine(access), whenEmpty: providerKeyLine(access), isSecret: true },
-          (text) => this.type(keyName, typedSecret(text)),
+          (text) => this.note(keyName, typedSecret(text)),
         ),
         ...settings.map((setting) => this.settingRow(setting)),
         { id: 'save', label: 'Save', decides: true, run: () => this.save() },

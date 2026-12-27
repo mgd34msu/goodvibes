@@ -33,13 +33,13 @@ export const hasCommand = (rights: Rights, name: string): boolean =>
 
 const SCREENS: ReadonlySet<string> = new Set<WorkspaceModalKind>([
   'context', 'compaction', 'changes', 'bookmarks', 'model', 'drivers', 'effort', 'settings', 'theme', 'sessions', 'hosts', 'help',
-  'checkpoints', 'worktrees',
+  'checkpoints', 'worktrees', 'queue', 'fleet',
 ]);
 
 export const hasScreen = (rights: Rights, kind: WorkspaceModalKind): boolean => rights === undefined || SCREENS.has(kind);
 
 /** Rows of the menu that don't lead to a screen by its name. */
-const MENU_ROWS: ReadonlySet<string> = new Set(['diff', 'driver', 'blocks', 'fleet', 'shortcuts']);
+const MENU_ROWS: ReadonlySet<string> = new Set(['diff', 'driver', 'blocks', 'shortcuts']);
 
 /** @param isOwnAgent GoodVibes' own agent answers in this chat. How much that thinks is a setting for all chats. */
 export function hasMenuRow(rights: Rights, id: string, isOwnAgent: boolean): boolean {

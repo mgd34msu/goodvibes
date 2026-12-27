@@ -770,7 +770,7 @@ describe('setup signals and budget cancel', () => {
 
     try {
       // (A) `ps --wide`, `ps --flat`, `ps --quiet`
-      for (const flags of [['ps', '--wide'], ['ps', '--flat'], ['ps', '--quiet']]) {
+      for (const flags of [['ps', '--wide', '--all'], ['ps', '--flat', '--all'], ['ps', '--quiet', '--all']]) {
         let psOut = '';
         const code = await runCli({
           argv: flags,

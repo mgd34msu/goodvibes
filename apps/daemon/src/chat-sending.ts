@@ -9,7 +9,7 @@ import { mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isUnknownMethod } from '@goodvibes/client-runtime';
 import { RefusedThereError } from '@goodvibes/client-runtime/other-service';
-import { StoppedError, type RpcCall } from '@goodvibes/contracts';
+import { noSuchChat, StoppedError, type RpcCall } from '@goodvibes/contracts';
 import { removeTree, writeFileAtomic } from '@goodvibes/sandbox';
 import { commitsToCompare, MissingCommitsError, packHandoffRepository, type PackedHandoffRepository } from '@goodvibes/vcs-git';
 import { withKeyedLock } from './auth-principals.ts';
@@ -166,7 +166,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
 
   const assertCanMove = (sessionId: string): void => {
     const session = sink.getSession(sessionId);
-    if (!session) throw new Error(`Session not found: ${sessionId}`);
+    if (!session) throw noSuchChat();
     if (session.status === 'closed' || session.status === 'suspended') {
       throw new Error(whyNotIdle(session));
     }
@@ -253,7 +253,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
     const { signal } = moving.stop;
     const sessions = handoffTree(sink.listSessions(), sessionId);
     const root = sessions[0];
-    if (!root) throw new Error(`Session not found: ${sessionId}`);
+    if (!root) throw noSuchChat();
     const described = await describeHandoffFolders(daemon, sessions, { includeGit });
     signal.throwIfAborted();
 

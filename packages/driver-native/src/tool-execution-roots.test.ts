@@ -53,6 +53,7 @@ describe('what a tool is run with, and what the model gets back', () => {
     const driver = new NativeAgentDriver({
       tools,
       env: { OPENAI_API_KEY: 'test-mw-key' },
+      dnsLookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
       fetchImpl: async () => {
         callNum += 1;
         if (callNum === 1) {
@@ -115,6 +116,7 @@ describe('what a tool is run with, and what the model gets back', () => {
       tools,
       env: { OPENAI_API_KEY: storedKey },
       secretValuesProvider: () => [storedKey],
+      dnsLookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
       fetchImpl: async (_url, init) => {
         sent.push(String(init?.body ?? ''));
         return sent.length === 1 ? openAiToolCallReply([{ id: 'c_echo', name: 'echo_canary', args: {} }]) : openAiTextReply('done');
@@ -155,6 +157,7 @@ describe('what a tool is run with, and what the model gets back', () => {
       const driver = new NativeAgentDriver({
         tools,
         env: optsEnv ?? { OPENAI_API_KEY: 'test-key' },
+        dnsLookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
         fetchImpl: async () => {
           calls += 1;
           return calls === 1

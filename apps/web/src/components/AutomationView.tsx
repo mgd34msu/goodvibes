@@ -16,6 +16,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { WATCHED_BRANCH_WORDS, watchedCheckWords, type WatchedCheck } from '@goodvibes/client-runtime/check-words';
 import { CI_WATCH_NODE_PREFIX, splitCommandLine } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import {
@@ -119,13 +120,6 @@ interface CiTargetView {
   readonly lastError?: string;
 }
 
-interface CiCheckView {
-  readonly name: string;
-  readonly status: string;
-  readonly conclusion: string | null;
-  readonly detailsUrl?: string;
-}
-
 /** Not a possible grant id: stands for a trigger whose command was changed or revoked. */
 const STALE_GRANT = '(none)';
 
@@ -137,23 +131,21 @@ function ciWatchRows(targets: readonly CiTargetView[]): CiTargetView[] {
   return [...targets.filter((t) => !t.retiredAt), ...ended];
 }
 
-function ciStatusText(status: CiTargetView['lastStatus'], checks?: readonly CiCheckView[]): string {
-  if (status !== undefined && status !== 'pending') return status;
-  if (!checks) return 'pending';
-  return checks.length === 0 ? 'no checks yet' : 'not finished';
+function ciStatusText(status: CiTargetView['lastStatus'], checks?: readonly WatchedCheck[]): string {
+  return status !== 'passing' && status !== 'failing' && checks?.length === 0 ? 'no checks yet' : WATCHED_BRANCH_WORDS[status ?? 'pending'];
 }
 
 const firstNames = (names: readonly string[], count: number): string =>
   `${names.slice(0, count).join(', ')}${names.length > count ? ` and ${names.length - count} more` : ''}`;
 
 /** What the last look at a watched branch has found. A commit can have thousands of checks. */
-function CiCheckRows({ checks }: { readonly checks: readonly CiCheckView[] }) {
+function CiCheckRows({ checks }: { readonly checks: readonly WatchedCheck[] }) {
   const [drawn, setDrawn] = useState(LIST_PAGE_ROWS);
   return (
     <div className="gv-long-list" style={{ fontSize: 12, gap: 2, maxHeight: 320 }}>
       {checks.slice(0, drawn).map((check, i) => (
         <div key={`${check.name}:${i}`}>
-          {check.name}: {check.status === 'completed' ? (check.conclusion ?? 'done') : 'not finished'}{' '}
+          {check.name}: {watchedCheckWords(check)}{' '}
           {check.detailsUrl && (
             <button type="button" className="gv-btn" aria-label={`Open ${check.name}`} onClick={() => void openExternalUrl(check.detailsUrl!)}>
               Open
@@ -220,7 +212,7 @@ export function AutomationView(props: {
 
   // CI Watch
   const [ciTargets, setCiTargets] = useState<CiTargetView[]>([]);
-  const [ciChecks, setCiChecks] = useState<Record<string, readonly CiCheckView[]>>({});
+  const [ciChecks, setCiChecks] = useState<Record<string, readonly WatchedCheck[]>>({});
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<{
@@ -810,7 +802,7 @@ export function AutomationView(props: {
                           className="gv-btn"
                           disabled={busyAction !== null}
                           onClick={() => void runGuardedMutation(
-                            (c) => c.call<{ target: CiTargetView; checks?: readonly CiCheckView[] }>('ci.watch.check', { id: t.id }),
+                            (c) => c.call<{ target: CiTargetView; checks?: readonly WatchedCheck[] }>('ci.watch.check', { id: t.id }),
                             async ({ target, checks = [] }) => {
                               setCiChecks((prev) => ({ ...prev, [t.id]: [...checks].sort((a, b) => Number(a.conclusion === 'success') - Number(b.conclusion === 'success')) }));
                               const failed = target.failingChecks ?? [];

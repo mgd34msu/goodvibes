@@ -31,7 +31,7 @@ const LOOKS_AT_A_FILE: ReadonlySet<string> = new Set(['read', 'webfetch']);
 /** The pictures and files a tool of a server gave, in the form its server gave them. */
 export function filesGiven(tool: string, parts: unknown): { readonly content: readonly unknown[] } | undefined {
   if (LOOKS_AT_A_FILE.has(tool) || !Array.isArray(parts)) return undefined;
-  const content = parts.flatMap((entry: unknown) => {
+  const content = parts.flatMap((entry: unknown): readonly object[] => {
     const part = asRecord(entry);
     const [, type = '', data] = /^data:([^;,]*)[^,]*;base64,(.*)$/s.exec(str(part?.['url']) ?? str(part?.['uri']) ?? '') ?? [];
     if (!data) return [];

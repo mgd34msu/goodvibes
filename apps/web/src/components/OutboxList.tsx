@@ -15,6 +15,7 @@ import {
   type OutboxPage,
   type OutboxRow,
 } from '@goodvibes/client-runtime/outbox';
+import { useFollowing } from '../lib/following.ts';
 import { isRead, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -25,8 +26,10 @@ const PAGE_ROWS = 50;
 
 const SMALL = { fontSize: 12 } as const;
 
-export function OutboxList({ list, client, call, isConnected, nameOfChat, onNotify }: {
+export function OutboxList({ list, changes, client, call, isConnected, nameOfChat, onNotify }: {
   readonly list: OutboxListName;
+  /** Another one after each change of these lists in the service. */
+  readonly changes: number | undefined;
   readonly client: GoodVibesClient | null;
   /** Asks for the passkey when the host wants that. */
   readonly call: ProgramRpcCall;
@@ -55,6 +58,7 @@ export function OutboxList({ list, client, call, isConnected, nameOfChat, onNoti
   useEffect(() => {
     if (isConnected) void load();
   }, [client, isConnected]);
+  useFollowing(String(changes), { isShown: isConnected, isHeld: isBusy }, () => load({ isChanged: true }));
 
   const settle = (row: OutboxRow, action: OutboxAction): void => {
     void act(async () => {

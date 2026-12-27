@@ -1,5 +1,6 @@
 /** Dates to remember, the gifts there were for them, and plans: how the apps show, load and save them. */
 import type { GoodVibesClient } from './client.ts';
+import type { ProgramRpcCall } from './program-models.ts';
 
 type Caller = Pick<GoodVibesClient, 'call'>;
 
@@ -88,7 +89,7 @@ export const loadReminders = async (client: Caller): Promise<readonly OccasionRe
   (await client.call<{ due?: readonly OccasionReminder[] }>('occasions.sweepDue', {})).due ?? [];
 
 /** To be called once they are on the screen and somebody is there: then no device has to be told of them any more. */
-export const noteRemindersShown = (client: Caller, reminders: readonly OccasionReminder[]): Promise<unknown> =>
+export const noteRemindersShown = (client: { readonly call: ProgramRpcCall }, reminders: readonly OccasionReminder[]): Promise<unknown> =>
   client.call('occasions.shown', { reminders: reminders.map(reminderOf) });
 
 /** The next reminder of that date still comes. */

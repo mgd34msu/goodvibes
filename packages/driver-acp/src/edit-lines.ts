@@ -3,10 +3,10 @@
  * either may be in the file many times. So the file is read before the step runs: the edit is at the
  * place where the replacement turns that text into the one the file has now.
  */
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { displayPath } from '@goodvibes/driver-core';
-import { isGoodVibesDatabaseFile } from '@goodvibes/sandbox';
+import { isGoodVibesDatabaseFile, TO_READ } from '@goodvibes/sandbox';
 import { asRecord } from './protocol.ts';
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
@@ -28,13 +28,16 @@ const plain = (text: string): string => text.replaceAll('\r\n', '\n');
 /** What a file inside the folder holds now. */
 function textOf(path: string, cwd: string): string | undefined {
   const full = resolve(cwd, path);
-  if (isAbsolute(displayPath(full, cwd))) return undefined;
+  if (isAbsolute(displayPath(full, cwd)) || isGoodVibesDatabaseFile(full)) return undefined;
+  let fd: number | undefined;
   try {
-    const stat = statSync(full);
-    if (!stat.isFile() || stat.size > MAX_FILE_BYTES || isGoodVibesDatabaseFile(full)) return undefined;
-    return plain(readFileSync(full, 'utf8'));
+    fd = openSync(full, TO_READ);
+    const stat = fstatSync(fd);
+    return stat.isFile() && stat.size <= MAX_FILE_BYTES ? plain(readFileSync(fd, 'utf8')) : undefined;
   } catch {
     return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
 }
 

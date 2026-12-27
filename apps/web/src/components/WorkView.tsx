@@ -6,6 +6,7 @@ import {
   type ContractChange as ContractChangeInput, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
+import { listedAgents } from '@goodvibes/client-runtime/agents-at-work';
 import { beforeQuestions, firstChars, type ApprovalAnswer, type ApprovalScope, type DriverId } from '@goodvibes/contracts';
 import { refreshList, type ListPage } from '@goodvibes/contracts/paged-list';
 import { emptiedSince } from '../lib/typed-text.ts';
@@ -109,6 +110,7 @@ export function WorkView(props: {
   const otherMachines = useOtherMachines(
     client, state.connection === 'connected', state.listChanges?.machines, subTab === 'fleet' && state.fleet.some(({ hostNodeId }) => hostNodeId),
   );
+  const agentsAtWork = listedAgents(state.fleet, { ended: false, services: false });
   const [contractsEnabled, setContractsEnabled] = useState(true);
   const [observeEnabled, setObserveEnabled] = useState(true);
   const [contracts, setContracts] = useState<readonly ContractRow[]>([]);
@@ -812,6 +814,7 @@ export function WorkView(props: {
           {isEverythingHere && (
             <OutboxList
               list="cut-off"
+              changes={state.listChanges?.undelivered}
               client={client}
               call={callWithStepUp}
               isConnected={state.connection === 'connected'}
@@ -829,8 +832,8 @@ export function WorkView(props: {
             <ChatRows chats={state.sessions} onSelect={selectChat} />
           </div>
           <div className="gv-card">
-            <strong>Running Agents ({state.fleet.filter((n) => !n.isBackgroundService).length})</strong>
-            {state.fleet.filter((n) => !n.isBackgroundService).map((n) => (
+            <strong>Agents at Work ({agentsAtWork.length})</strong>
+            {agentsAtWork.map((n) => (
               <div key={n.id} className="gv-row-between">
                 <span>
                   {n.label} ({AGENT_WORDS[n.kind]})

@@ -2,7 +2,9 @@ import { randomBytes } from 'node:crypto';
 import { basename, resolve } from 'node:path';
 import { z } from 'zod';
 import {
+  CHAT_IS_CLOSED,
   MAY_ONLY,
+  noSuchChat,
   notAllowed,
   PUBLIC_AGENTS_URL,
   RefusedError,
@@ -160,8 +162,8 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       assertCanMutateSessionWorkspaces();
       assertSessionAccess(p.sessionId, 'session.workspace.attach');
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
-      if (sess.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+      if (!sess) throw noSuchChat();
+      if (sess.status === 'closed') throw new Error(CHAT_IS_CLOSED);
 
       const caller = requestPrincipalStorage.getStore();
       const requiresProjectContainment =
@@ -238,7 +240,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       assertCanMutateSessionWorkspaces();
       assertSessionAccess(p.sessionId, 'session.workspace.detach');
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!sess) throw noSuchChat();
 
       const existingRoots = sink.listSessionWorkspaces(p.sessionId);
       let normalizedCandidate = p.path.trim();
@@ -289,8 +291,8 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionAccess(p.sessionId, 'session.signal');
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
-      if (sess.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+      if (!sess) throw noSuchChat();
+      if (sess.status === 'closed') throw new Error(CHAT_IS_CLOSED);
 
       const payload = p.payload ?? {};
       const recorded = sink.recordTurnSignal({
@@ -347,7 +349,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     handler: async (p) => {
       assertSessionAccess(p.sessionId, 'session.tree');
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!sess) throw noSuchChat();
       return cleanRpcOutputForPrincipal(
         sink.getSessionTree(p.sessionId, p.previewChars),
         requestPrincipalStorage.getStore(),
@@ -367,7 +369,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionAccess(p.sessionId, 'session.branch.switch');
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!sess) throw noSuchChat();
       if (sess.status === 'running' || sess.activeTurnId) {
         throw new Error(`Cannot switch branch while session "${p.sessionId}" is running an active turn`);
       }
@@ -407,7 +409,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionAccess(p.sessionId, 'session.branch.summarize');
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!sess) throw noSuchChat();
 
       const tree = sink.getSessionTree(p.sessionId);
       const targetLeafId = p.leafMessageId?.trim() || tree.activeLeafId;
@@ -658,7 +660,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       if (p.sessionId) {
         targetSess = sink.getSession(p.sessionId);
         if (!targetSess) {
-          throw new Error(`Session not found: ${p.sessionId}`);
+          throw noSuchChat();
         }
         if (targetSess.status === 'closed' || targetSess.status === 'suspended') {
           throw new Error(`Session "${p.sessionId}" is ${targetSess.status} and cannot read MCP App resources`);
@@ -768,7 +770,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       if (p.sessionId) {
         targetSess = sink.getSession(p.sessionId);
         if (!targetSess) {
-          throw new Error(`Session not found: ${p.sessionId}`);
+          throw noSuchChat();
         }
         if (targetSess.status === 'closed' || targetSess.status === 'suspended') {
           throw new Error(`Session "${p.sessionId}" is ${targetSess.status} and cannot invoke MCP App tools`);
@@ -937,7 +939,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       assertSessionAccess(p.sessionId, 'mcp.apps.updateModelContext');
       const sess = sink.getSession(p.sessionId);
       if (!sess) {
-        throw new Error(`Session not found: ${p.sessionId}`);
+        throw noSuchChat();
       }
       if (sess.status === 'closed' || sess.status === 'suspended') {
         throw new Error(`Session "${p.sessionId}" is ${sess.status} and cannot update MCP App model context`);

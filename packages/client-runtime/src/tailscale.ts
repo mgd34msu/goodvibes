@@ -46,6 +46,7 @@ export function tailscaleText({ backendState, self }: TailscaleState): string {
     case 'Running': return self?.dnsName ? `Tailscale is connected. This computer is ${self.dnsName} there.` : 'Tailscale is connected.';
     case 'Stopped': return 'Tailscale is not connected on this computer.';
     case 'NeedsLogin': return 'Nobody is signed in to Tailscale on this computer.';
+    case 'NeedsMachineAuth': return 'This computer still has to be let into your Tailscale network.';
     case 'Starting': return 'Tailscale is starting.';
     default: return 'Tailscale is not running on this computer.';
   }

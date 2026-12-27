@@ -235,6 +235,12 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       const wt = await createWorktree({ repoRoot: dir, branchName: 'feat/secret', worktreePath: join(dir, '.wt') });
       expect(readFileSync(join(wt.path, 'secret.txt'), 'utf8')).toBe('abc\n');
 
+      // It finds no folder open: one that is leads out of its sandbox.
+      await setFilter('tr a-z b-za; { echo ran; for one in /proc/$$/fd/*; do [ -d "$one/" ] && echo "$one"; done; } >> found-open; true', 'tr b-za a-z');
+      writeFileSync(join(dir, 'secret.txt'), 'abd\n', 'utf8');
+      expect((await getGitStatus(dir)).dirty).toBe(true);
+      expect(new Set(readFileSync(join(dir, 'found-open'), 'utf8').trim().split('\n'))).toEqual(new Set(['ran']));
+
       await setFilter('no-such-program-gv', 'no-such-program-gv');
       writeFileSync(join(dir, 'secret.txt'), 'new\n', 'utf8');
       await expect(stageFiles(dir, ['.'])).rejects.toThrow(/secret\.txt.*"crypt".*not installed/);

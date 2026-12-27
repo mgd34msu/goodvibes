@@ -49,15 +49,44 @@ export function writePatchName(start: 'a/' | 'b/', { path, bytes }: PatchName): 
   return `"${start}${escaped}"`;
 }
 
-/** The part of a `@@` line that says where the change is and how many lines it has; what follows it is only there to be read. */
-const HUNK_PLACE = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
+/** Where a change is and how many lines it has, in the old and the new version. With no lines, it is the line in front of it that is named. */
+export interface HunkPlace {
+  readonly oldStart: number;
+  readonly oldCount: number;
+  readonly newStart: number;
+  readonly newCount: number;
+}
+
+/** Reads a `@@` line. What follows the numbers is only there to be read. */
+function readPlace(line: string): HunkPlace | undefined {
+  const [found, oldStart, oldCount = '1', newStart, newCount = '1'] = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line) ?? [];
+  return found === undefined
+    ? undefined
+    : { oldStart: Number(oldStart), oldCount: Number(oldCount), newStart: Number(newStart), newCount: Number(newCount) };
+}
+
+export function writePlace({ oldStart, oldCount, newStart, newCount }: HunkPlace): string {
+  return `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`;
+}
+
+/**
+ * The place of a change that is made without those in front of it. Git begins to look at the number of the version that comes out,
+ * which counts the others in, and in a file whose lines repeat it would find others that are the same.
+ */
+export function placeAlone(place: HunkPlace, isBack: boolean): HunkPlace {
+  const [start, count, otherCount] = isBack ? [place.newStart, place.newCount, place.oldCount] : [place.oldStart, place.oldCount, place.newCount];
+  const before = count === 0 ? start : start - 1;
+  const other = otherCount === 0 ? before : before + 1;
+  return isBack ? { ...place, oldStart: other } : { ...place, newStart: other };
+}
+
 const NO_NEW_LINE = '\\ No newline at end of file';
 
 /** One change of one file, as an app has sent it back. */
 export interface PickedHunk {
   readonly oldName: PatchName | null;
   readonly newName: PatchName | null;
-  readonly place: string;
+  readonly place: HunkPlace;
   /** Its lines, as far as the app has them. */
   readonly shown: string;
   /** Its `@@` line counts more lines than those. */
@@ -84,13 +113,13 @@ export async function readPickedHunk(patch: string): Promise<PickedHunk> {
   if (oldName === undefined || newName === undefined) {
     throw new Error('Hunk patch must begin with valid --- / +++ single-file headers');
   }
-  const [place, oldCount = '1', newCount = '1'] = HUNK_PLACE.exec(nextLine()) ?? [];
+  const place = readPlace(nextLine());
   if (place === undefined) {
     throw new Error('Hunk patch must contain a valid @@ unified hunk header');
   }
   let end = text.length;
   while (end > at && text[end - 1] === '\n') end -= 1;
-  let [oldLines, newLines] = [Number(oldCount), Number(newCount)];
+  let [oldLines, newLines] = [place.oldCount, place.newCount];
   const pace = new Pace();
   let read = 0;
   for (let from = at; from < end; from = text.indexOf('\n', from) + 1 || end) {
@@ -116,13 +145,22 @@ const MARKS: ReadonlySet<number | undefined> = new Set([0x20, 0x2b, 0x2d, 0x5c])
 
 const isSameName = (a: PatchName | null | undefined, b: PatchName | null): boolean => (a && b ? a.bytes.equals(b.bytes) : a === b);
 
+export interface FoundHunk {
+  readonly place: HunkPlace;
+  /** Its lines with their ends, in pieces of any length: put together, 100 MB would hold everything else up. */
+  readonly pieces: readonly Buffer[];
+}
+
 /**
  * Looks a change up in what Git writes, byte for byte, as it comes. Text that is not UTF-8 is damaged on its way to the screen
  * and back, and of a very long change an app has only the beginning. So the change that was picked is found by what the app has
  * of it, and taken from here instead.
  */
 export class HunkFinder {
-  private found: Buffer | undefined;
+  /** The change, at the place where it was picked. */
+  private found: FoundHunk | undefined;
+  /** The same lines at other places. */
+  readonly elsewhere: FoundHunk[] = [];
   /** The beginning of a line that is read once all of it is there. */
   private rest: Buffer = Buffer.alloc(0);
   /** What comes next goes on with a line of which only the beginning counts. */
@@ -131,10 +169,11 @@ export class HunkFinder {
   private isAtNames = false;
   private isOldName = false;
   private isFile = false;
-  /** What there is of the change, once its place was reached. */
-  private kept: Buffer[] | undefined;
+  /** What there is of a change that has as many lines as the one that was picked. */
+  private kept: { readonly place: HunkPlace; readonly pieces: Buffer[] } | undefined;
 
-  constructor(private readonly picked: PickedHunk) {}
+  /** `by` is the version that is the same in this comparison and in the one where the change was picked. */
+  constructor(private readonly picked: PickedHunk, private readonly by: 'oldStart' | 'newStart') {}
 
   take(piece: Uint8Array): void {
     if (this.found) return;
@@ -144,7 +183,7 @@ export class HunkFinder {
     while (at < bytes.length) {
       const end = bytes.indexOf(NEW_LINE, at);
       if (!this.isInLine && (this.isAtNames || !MARKS.has(bytes[at]))) {
-        this.kept?.push(bytes.subarray(from, at));
+        this.kept?.pieces.push(bytes.subarray(from, at));
         this.compare();
         if (this.found || end < 0) break;
         this.read(bytes.toString('utf8', at, end));
@@ -153,12 +192,12 @@ export class HunkFinder {
       this.isInLine = end < 0;
       at = end < 0 ? bytes.length : end + 1;
     }
-    this.kept?.push(bytes.subarray(from, at));
+    this.kept?.pieces.push(bytes.subarray(from, at));
     this.rest = bytes.subarray(at);
   }
 
-  /** The lines of the change, when all has come that Git writes. Undefined when it isn't there. */
-  end(): Buffer | undefined {
+  /** The change, when all has come that Git writes. Undefined when it isn't at its place. */
+  end(): FoundHunk | undefined {
     this.compare();
     return this.found;
   }
@@ -170,22 +209,26 @@ export class HunkFinder {
       this.isFile = false;
     } else if (line.startsWith('@@')) {
       this.isAtNames = false;
-      if (this.isFile && line.startsWith(place)) this.kept = [];
+      const here = this.isFile ? readPlace(line) : undefined;
+      if (here?.oldCount === place.oldCount && here.newCount === place.newCount) this.kept = { place: here, pieces: [] };
     } else if (line.startsWith('--- ')) {
       this.isOldName = isSameName(readPatchName(line, '--- a/'), oldName);
     } else if (line.startsWith('+++ ')) {
-      this.isFile = this.isOldName && isSameName(readPatchName(line, '+++ b/'), newName);
+      // The new name is the one that is staged and in the folder, whatever is compared. The old one can be another in each comparison.
+      this.isFile = isSameName(readPatchName(line, '+++ b/'), newName) && (newName !== null || this.isOldName);
     }
   }
 
   private compare(): void {
     if (!this.kept) return;
-    const { shown, isCut } = this.picked;
-    const kept = Buffer.concat(this.kept);
+    const { shown, isCut, place: wanted } = this.picked;
+    const kept = this.kept;
     this.kept = undefined;
-    const lines = kept.at(-1) === NEW_LINE ? kept.subarray(0, -1) : kept;
+    const length = kept.pieces.reduce((sum, piece) => sum + piece.length, 0);
     // No character has more bytes in the file than in what was sent, where a damaged one has three.
-    const text = new TextDecoder().decode(isCut ? lines.subarray(0, Buffer.byteLength(shown) + 1) : lines);
-    if (isCut ? shown === '' || text.startsWith(`${shown}\n`) : text === shown) this.found = lines;
+    const text = new TextDecoder().decode(Buffer.concat(kept.pieces, isCut ? Math.min(length, Buffer.byteLength(shown) + 1) : length));
+    if (isCut ? shown !== '' && !text.startsWith(`${shown}\n`) : text !== `${shown}\n`) return;
+    if (kept.place[this.by] === wanted[this.by]) this.found = kept;
+    else this.elsewhere.push(kept);
   }
 }

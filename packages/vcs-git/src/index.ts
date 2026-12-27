@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type CheckpointRecord, type GoodVibesModule, isBranchName, type ModuleContext, type WorktreeLoss } from '@goodvibes/contracts';
@@ -38,7 +38,7 @@ import {
 } from './file-names.ts';
 import { readProjectRemotes, type ForgeAddresses } from './forge-repositories.ts';
 import { HeldFiles } from './held-files.ts';
-import { HunkFinder, readPickedHunk, writePatchName, type PatchName } from './hunk-patch.ts';
+import { HunkFinder, placeAlone, readPickedHunk, writePatchName, writePlace, type FoundHunk, type PatchName } from './hunk-patch.ts';
 import { createFolderLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 import { failedCommit, failedGit } from './not-committed.ts';
 import { restoreHiddenCheckpoint } from './restore.ts';
@@ -1000,8 +1000,7 @@ export async function getGitChanges(
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const c = pickContainment(containment);
   const where = wherePaths(safeCwd, file);
-  const isFirst = mode === 'head' && !(await git(safeCwd, ['rev-parse', '--verify', '-q', 'HEAD'], c)).ok;
-  const against = isFirst ? [(await git(safeCwd, ['hash-object', '-t', 'tree', '/dev/null'], c)).stdout.trim()] : DIFF_MODE_ARGS[mode];
+  const against = await comparedIn(mode, safeCwd, c);
   if (mode === 'staged') return readChanges(safeCwd, [...against, ...where], c);
   let anyNew = false;
   /** Folders with a repository of their own, which end with a slash. Git would take in the repository itself. */
@@ -1910,14 +1909,22 @@ function assertSafeRelativePatchPath({ path, exact }: PatchName): string {
   return path;
 }
 
-async function applyValidatedSingleHunk(
-  cwd: string,
-  patch: string,
-  applyArgs: readonly string[],
-  actionLabel: string,
-  shownIn: readonly (keyof typeof DIFF_MODE_ARGS)[],
-  containment?: VcsContainmentOptions,
-): Promise<void> {
+/** What `git diff` compares in a mode. Without a commit yet, that is with nothing. */
+async function comparedIn(mode: keyof typeof DIFF_MODE_ARGS, cwd: string, options: GitExecOptions): Promise<readonly string[]> {
+  if (mode !== 'head' || (await git(cwd, ['rev-parse', '--verify', '-q', 'HEAD'], options)).ok) return DIFF_MODE_ARGS[mode];
+  return [(await git(cwd, ['hash-object', '-t', 'tree', '/dev/null'], options)).stdout.trim()];
+}
+
+interface HunkAction {
+  readonly label: string;
+  readonly applyArgs: readonly string[];
+  /** The comparisons with what is changed by it, and which of their versions is the same wherever the change can have been picked. */
+  readonly modes: readonly (keyof typeof DIFF_MODE_ARGS)[];
+  readonly by: 'oldStart' | 'newStart';
+}
+
+async function applyValidatedSingleHunk(cwd: string, patch: string, action: HunkAction, containment?: VcsContainmentOptions): Promise<void> {
+  const { label: actionLabel, applyArgs, modes, by } = action;
   const c = pickContainment(containment);
   const picked = await readPickedHunk(patch);
   const { oldName, newName, place, shown, isCut } = picked;
@@ -1938,26 +1945,43 @@ async function applyValidatedSingleHunk(
     && !(await listNameBytes(safeCwd, ['ls-files', '--cached', ...(isDamagedName(path) ? [] : ['--', path])], c)).some((known) => known.equals(name.bytes))) {
     throw new Error(`${actionLabel} failed: "${path}" is a new file that Git has no copy of. Delete it yourself if you do not want it.`);
   }
-  let body: Buffer | undefined;
-  if (isCut || shown.includes('\ufffd')) {
-    // Text in another encoding than UTF-8 comes back damaged, and a very long change without its end, so the bytes are taken from Git once more.
+  let found: FoundHunk | undefined;
+  // Text in another encoding than UTF-8 comes back damaged, and a very long change without its end. And from the lines alone Git can't
+  // tell where a change goes when they are in the file more than once. So it is looked up once more; a whole file has only one place.
+  if (isCut || shown.includes('\ufffd') || (oldPath !== null && newPath !== null)) {
     const paths = oldPath !== null && oldPath !== path ? [oldPath, path] : [path];
     const where = paths.some(isDamagedName) ? [] : ['--', ...paths];
-    for (const mode of shownIn) {
-      const finder = new HunkFinder(picked);
-      const res = await git(safeCwd, [...DIFF_ARGS, ...DIFF_MODE_ARGS[mode], ...where], { ...c, onOutput: (piece) => finder.take(piece) });
-      body = res.ok ? finder.end() : undefined;
-      if (body) break;
+    /** When lines were added or removed in front of it since, it is at another place now. */
+    const elsewhere = new Map<number, FoundHunk>();
+    for (const mode of modes) {
+      const compared = await comparedIn(mode, safeCwd, c);
+      const { result: finder } = await compareReadable(safeCwd, c, async (opts) => {
+        const looking = new HunkFinder(picked, by);
+        const res = await git(safeCwd, [...DIFF_ARGS, ...compared, ...where], { ...opts, onOutput: (piece) => looking.take(piece) });
+        if (!res.ok) throw failedGit(safeCwd, actionLabel, res);
+        return looking;
+      });
+      found = finder.end();
+      if (found) break;
+      for (const one of finder.elsewhere) elsewhere.set(one.place[by], one);
     }
-    if (!body) throw new Error(`${actionLabel} failed: this change is not there any more. Refresh and pick it again.`);
+    if (!found && elsewhere.size === 1) [found] = elsewhere.values();
+    if (!found) throw new Error(`${actionLabel} failed: this change is not there any more. Refresh and pick it again.`);
   }
   const tmpDir = makeWorkFolder();
   try {
     const patchPath = join(tmpDir, 'patch');
-    await writeFile(patchPath, Buffer.concat([
-      Buffer.from(`${canonicalOldLine}\n${canonicalNewLine}\n${place}\n`, 'utf8'), body ?? Buffer.from(shown, 'utf8'), Buffer.from('\n'),
-    ]), { flag: 'wx' });
-    const res = await git(safeCwd, ['apply', ...applyArgs, '--whitespace=nowarn', '--', patchPath], { ...c, extraRoBinds: [tmpDir] });
+    const at = writePlace(found ? placeAlone(found.place, applyArgs.includes('--reverse')) : place);
+    const file = await open(patchPath, 'wx');
+    try {
+      await file.writeFile(`${canonicalOldLine}\n${canonicalNewLine}\n${at}\n`);
+      for (const piece of found?.pieces ?? [`${shown}\n`]) await file.writeFile(piece);
+    } finally {
+      await file.close();
+    }
+    // The person can have set that no lines around a change are shown. Git then takes it only when told to go by the numbers.
+    const how = [...applyArgs, ...(found ? ['--unidiff-zero'] : []), '--whitespace=nowarn'];
+    const res = await git(safeCwd, ['apply', ...how, '--', patchPath], { ...c, extraRoBinds: [tmpDir] });
     if (!res.ok) throw failedGit(safeCwd, actionLabel, res);
   } finally {
     removeTreeSync(tmpDir);
@@ -1965,15 +1989,15 @@ async function applyValidatedSingleHunk(
 }
 
 export async function revertHunkChanges(cwd: string, patch: string, containment?: VcsContainmentOptions): Promise<void> {
-  await applyValidatedSingleHunk(cwd, patch, ['--reverse'], 'Hunk revert', ['unstaged', 'head'], containment);
+  await applyValidatedSingleHunk(cwd, patch, { label: 'Hunk revert', applyArgs: ['--reverse'], modes: ['unstaged', 'head'], by: 'newStart' }, containment);
 }
 
 export async function stageHunkChanges(cwd: string, patch: string, containment?: VcsContainmentOptions): Promise<void> {
-  await applyValidatedSingleHunk(cwd, patch, ['--cached'], 'Hunk stage', ['unstaged', 'head'], containment);
+  await applyValidatedSingleHunk(cwd, patch, { label: 'Hunk stage', applyArgs: ['--cached'], modes: ['unstaged'], by: 'newStart' }, containment);
 }
 
 export async function unstageHunkChanges(cwd: string, patch: string, containment?: VcsContainmentOptions): Promise<void> {
-  await applyValidatedSingleHunk(cwd, patch, ['--cached', '--reverse'], 'Hunk unstage', ['staged', 'head'], containment);
+  await applyValidatedSingleHunk(cwd, patch, { label: 'Hunk unstage', applyArgs: ['--cached', '--reverse'], modes: ['staged'], by: 'oldStart' }, containment);
 }
 
 /**

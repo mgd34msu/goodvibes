@@ -154,6 +154,7 @@ interface PendingEvalWaiter {
   readonly ctx: ToolExecutionContext;
   hostToolCalls: number;
   inFlightToolCalls: number;
+  readonly timeoutMs: number;
   readonly limit: ScriptClock;
   readonly resolve: (end: ScriptEnd) => void;
   readonly reject: (err: Error) => void;
@@ -656,7 +657,8 @@ export class PythonPtcKernelManager {
         : {};
       active.hostToolCalls += 1;
       active.inFlightToolCalls += 1;
-      active.limit.callStarted();
+      const ranMs = (params as Record<string, unknown>)['ranMs'];
+      active.limit.callStarted(active.timeoutMs - (typeof ranMs === 'number' ? ranMs : 0));
       session.toolCallCount += 1;
       const callEnded = (): void => {
         active.inFlightToolCalls = Math.max(0, active.inFlightToolCalls - 1);
@@ -848,6 +850,7 @@ export class PythonPtcKernelManager {
         ctx: { ...ctx, signal: AbortSignal.any([ctx.signal, stopped.signal]) },
         hostToolCalls: 0,
         inFlightToolCalls: 0,
+        timeoutMs,
         limit,
         resolve: (res) => finish(res),
         reject: (err) => finish({ ok: false, error: err.message, toolCalls: session.activeEval?.hostToolCalls ?? 0 }),

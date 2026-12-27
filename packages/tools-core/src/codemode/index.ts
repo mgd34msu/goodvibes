@@ -75,6 +75,8 @@ export interface CodemodeSettings {
 const DEFAULT_CODEMODE_TIMEOUT_MS = 120_000;
 const DEFAULT_CODEMODE_MAX_MEMORY_MB = 256;
 const DEFAULT_CODEMODE_MAX_OUTPUT_TOKENS = 8_000;
+/** A script is ended in its own thread when its time is up. When the thread hasn't done that after so much longer, it is stuck. */
+const STUCK_AFTER_MS = 250;
 const MAX_CODEMODE_SCRIPT_BYTES = 256 * 1024;
 const MAX_CLASSIFY_PROMPT_CHARS = 16_384;
 const MAX_CLASSIFY_LABEL_CHARS = 256;
@@ -299,11 +301,11 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         | { type: 'begun' }
         | { type: 'printed'; text: string }
         | { type: 'done'; result: CodemodeExecutionResult }
-        | { type: 'tool-call'; callId: number; name: string; args: Record<string, unknown> };
+        | { type: 'tool-call'; callId: number; name: string; args: Record<string, unknown>; leftMs: number };
 
       if (msg.type === 'begun') {
         if (settled) return;
-        hardLimit = new ScriptClock(timeoutMs + 250, () => {
+        hardLimit = new ScriptClock(timeoutMs + STUCK_AFTER_MS, () => {
           forceStop(CODEMODE_INTERRUPT_TIMEOUT, `codemode execution timed out after ${timeoutMs}ms`, true, false);
         });
         return;
@@ -342,7 +344,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         }
         inFlightToolCalls += 1;
         totalWorkerToolCalls += 1;
-        hardLimit?.callStarted();
+        hardLimit?.callStarted(msg.leftMs + STUCK_AFTER_MS);
         void Promise.resolve()
           .then(() => effectiveCallTool(msg.name, msg.args))
           .then(

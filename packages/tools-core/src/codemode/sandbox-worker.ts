@@ -85,7 +85,8 @@ export interface CodemodeRunParams {
   readonly maxMemoryMb: number;
   readonly interruptBuf?: SharedArrayBuffer | undefined;
   readonly deterministic?: CodemodeDeterministicOptions | undefined;
-  readonly callTool: CodemodeToolCaller;
+  /** `leftMs` is the time the script has left when it makes the call. */
+  readonly callTool: (name: string, args: Record<string, unknown>, leftMs: number) => Promise<unknown>;
   /** Everything the script needs is there, and its time begins. */
   readonly onBegun?: (() => void) | undefined;
   /** Gets what the script prints, in order and while it runs. */
@@ -931,8 +932,9 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
           try { deferred.dispose(); } catch { /* disposed or OOM */ }
         }
       };
+      const leftMs = deadline - Date.now();
       const p = Promise.resolve()
-        .then(() => params.callTool(name, argsObj))
+        .then(() => params.callTool(name, argsObj, leftMs))
         .then((res) => {
           if (disposed || !pendingDeferreds.delete(deferred)) return;
           let unwrapped = res;
@@ -1235,11 +1237,11 @@ if (isWorkerRuntime) {
         maxMemoryMb: msg.maxMemoryMb,
         interruptBuf: msg.interruptBuf,
         ...(msg.deterministic ? { deterministic: msg.deterministic } : {}),
-        callTool: (name, args) =>
+        callTool: (name, args, leftMs) =>
           new Promise<unknown>((resolve, reject) => {
             const callId = nextCallId++;
             pendingCalls.set(callId, { resolve, reject });
-            workerPostMessage({ type: 'tool-call', callId, name, args });
+            workerPostMessage({ type: 'tool-call', callId, name, args, leftMs });
           }),
         onBegun: () => workerPostMessage({ type: 'begun' }),
         onPrinted: (text) => workerPostMessage({ type: 'printed', text }),

@@ -9,9 +9,9 @@ import { ChatMemoryHere, type ChatMemory } from '../chat-memory.ts';
 import { toolFailureText } from '../exec-format.ts';
 import type { CoreToolDefinition, ToolExecutionContext, ToolRegistry } from '../index.ts';
 import { getToolJsonSchema } from '../index.ts';
-import { assertNoPluginImportMacros } from '../plugins/sandbox-worker.ts';
 import { ScriptCalls, type ScriptCall } from '../script-calls.ts';
 import { ScriptClock } from '../script-clock.ts';
+import { askScriptThread, QUICK_CHARS } from '../script-thread.ts';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { keepScriptFiles } from '../tool-files.ts';
 import { readToolInput } from '../tool-input.ts';
@@ -42,7 +42,9 @@ import {
   type CodemodeToolDescriptor,
 } from './sandbox-worker.ts';
 import { StoredValues } from './stored-values.ts';
+import { transpileCodemodeTypeScript } from './transpile.ts';
 
+export { transpileCodemodeTypeScript };
 export {
   canonicalJsonStringify,
   CODEMODE_JOBS_PER_POLL,
@@ -77,11 +79,11 @@ const DEFAULT_CODEMODE_MAX_MEMORY_MB = 256;
 const DEFAULT_CODEMODE_MAX_OUTPUT_TOKENS = 8_000;
 /** A script is ended in its own thread when its time is up. When the thread hasn't done that after so much longer, it is stuck. */
 const STUCK_AFTER_MS = 250;
-const MAX_CODEMODE_SCRIPT_BYTES = 256 * 1024;
 const MAX_CLASSIFY_PROMPT_CHARS = 16_384;
 const MAX_CLASSIFY_LABEL_CHARS = 256;
 
 const BUNDLED_CODEMODE_WORKER_PATH = '/$bunfs/root/packages/tools-core/src/codemode/sandbox-worker.js';
+const BUNDLED_TRANSPILE_WORKER = '/$bunfs/root/packages/tools-core/src/codemode/transpile-worker-entry.js';
 
 function resolveCodemodeWorkerSpecifier(): string | undefined {
   const inBunfs = import.meta.url.includes('/$bunfs/') || import.meta.url.includes('/~BUN/');
@@ -91,25 +93,13 @@ function resolveCodemodeWorkerSpecifier(): string | undefined {
   return new URL('./sandbox-worker.ts', import.meta.url).href;
 }
 
-/**
- * Transpile TypeScript codemode source into an async IIFE while rejecting any `import`, `export`,
- * or Bun import attribute macro declarations BEFORE `Bun.Transpiler` ever parses the code.
- */
-export function transpileCodemodeTypeScript(source: string): string {
-  if (Buffer.byteLength(source, 'utf8') > MAX_CODEMODE_SCRIPT_BYTES) {
-    throw new Error(`Codemode script exceeds maximum size (${MAX_CODEMODE_SCRIPT_BYTES} bytes).`);
-  }
-  const wrapped = `async function __codemode_main__() {\n${source}\n}\n__codemode_main__();\n`;
-  // Triple-parser validation (TypeScript ECMA-262 AST + Bun.Transpiler.scanImports + tree-sitter)
-  // MUST run before Bun.Transpiler.scan()/transformSync(), which otherwise evaluates Bun
-  // `with { type: "macro" }` / `assert { type: "macro" }` imports directly in the host process.
-  assertNoPluginImportMacros(wrapped, '.ts', 'codemode.ts', { forbidAllImportsAndExports: true });
-  const transpiler = new Bun.Transpiler({ loader: 'ts', target: 'browser', macro: {} });
-  const scanned = transpiler.scan(wrapped);
-  if (scanned.imports.length > 0 || scanned.exports.length > 0) {
-    throw new Error('Codemode scripts cannot contain import or export declarations.');
-  }
-  return transpiler.transformSync(wrapped);
+/** Throws when the script may not run, and when `signal` ends it. */
+async function transpile(source: string, signal: AbortSignal): Promise<string> {
+  if (source.length <= QUICK_CHARS) return transpileCodemodeTypeScript(source);
+  const worker = import.meta.url.includes('/$bunfs/') && existsSync(BUNDLED_TRANSPILE_WORKER)
+    ? BUNDLED_TRANSPILE_WORKER
+    : new URL('./transpile-worker-entry.ts', import.meta.url);
+  return askScriptThread<string>(worker, source, signal);
 }
 
 export interface CodemodeOptions {
@@ -150,12 +140,18 @@ const FAILED = { ok: false, images: [], storeUpdates: {} } as const;
  * When `journal` is provided, records tool calls and supports deterministic crash replay.
  */
 export async function runCodemodeSandbox(options: CodemodeOptions): Promise<CodemodeSandboxResult> {
-  const jsCode = transpileCodemodeTypeScript(options.code);
+  const signal = options.signal ?? new AbortController().signal;
+  let jsCode = '';
+  try {
+    jsCode = await transpile(options.code, signal);
+  } catch (err) {
+    if (!signal.aborted) throw err;
+  }
   const timeoutMs = Math.max(50, options.timeoutMs ?? DEFAULT_CODEMODE_TIMEOUT_MS);
   const maxMemoryMb = options.maxMemoryMb ?? DEFAULT_CODEMODE_MAX_MEMORY_MB;
   const initialStore = options.initialStore ?? {};
 
-  if (options.signal?.aborted) {
+  if (signal.aborted) {
     return { ...FAILED, error: 'codemode execution aborted', aborted: true };
   }
 

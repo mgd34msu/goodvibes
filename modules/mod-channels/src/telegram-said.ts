@@ -8,14 +8,15 @@
 import { z } from 'zod';
 import type { ServiceCall } from './answer-marks.ts';
 import { telegramSaid, type Said } from './arrived-files.ts';
+import { AGAIN_AFTER_MS, pause } from './outgoing.ts';
 import { refusalOf } from './refusals.ts';
 
 const AnswerSchema = z.object({ ok: z.boolean(), description: z.string().optional() });
 const NO_PLACE = /no live location/i;
 const NOT_ITS_OWN = /can't be edited/i;
 const NOT_THERE = /not found/i;
-const AT_ONCE = 5;
-const MAX_ASKED = 200;
+export const AT_ONCE = 5;
+export const MAX_ASKED = 200;
 const MAX_KNOWN = 500;
 /** So many are looked at before a message when nothing older is known. */
 const LOOKED_BACK = 20;
@@ -25,25 +26,66 @@ const MAX_MISSED = 20;
 
 export const telegramMessageId = (number: number): string => `telegram_${number}`;
 
-const CopySchema = z.object({ result: z.object({ message_id: z.number() }).passthrough() });
+/** A bot has one row of numbers for all its private chats and small groups: ''. Each supergroup and channel has its own. */
+export const numberRowOf = (chatId: string): string => (/^-?\d+$/.test(chatId) && !chatId.startsWith('-100') ? '' : chatId);
+
+const CopySchema = z.object({
+  result: z.object({ message_id: z.number(), forward_origin: z.object({ date: z.number() }).optional().catch(undefined) }).passthrough(),
+});
 
 /**
- * What a message says that another machine has fetched; undefined when there is nothing in it or it is gone. Telegram
- * gives it out once, but a bot that forwards a message is told what it says. So it is forwarded to its own chat without
- * a sound, and that copy is deleted at once.
+ * What a message says that is only known by its number, and how long ago it was written; undefined when it is gone or
+ * can't be forwarded. Telegram gives a message out once, but a bot that forwards one is told what it says. So it is
+ * forwarded to its own chat without a sound, and that copy is deleted at once.
  */
-export async function saidOnTelegram(chatId: string, number: number, { call, url, signal }: AskTelegram, noteCopy: (number: number) => void): Promise<Said | undefined> {
-  const post = (method: string, body: object): Promise<Response> =>
-    call('POST', `${url}/${method}`, { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
-  const resp = await post('forwardMessage', { chat_id: chatId, from_chat_id: chatId, message_id: number, disable_notification: true });
+export async function readOnTelegram(
+  chatId: string,
+  number: number,
+  ask: AskTelegram,
+  noteCopy: (number: number) => void,
+): Promise<{ readonly said: Said; readonly ageMs: number } | undefined> {
+  const resp = await post(ask, 'forwardMessage', { chat_id: chatId, from_chat_id: chatId, message_id: number, disable_notification: true });
   // It is tried again later.
-  if (resp.status === 429 || resp.status >= 500) throw new Error((await refusalOf('Telegram', resp)).text);
+  if (isForNow(resp)) throw new Error((await refusalOf('Telegram', resp)).text);
   const copy = CopySchema.safeParse(await resp.json()).data?.result;
   if (!copy) return undefined;
   noteCopy(copy.message_id);
-  await post('deleteMessage', { chat_id: chatId, message_id: copy.message_id }).then((deleted) => deleted.body?.cancel()).catch(() => {});
-  const said = telegramSaid(copy);
-  return said.content || said.files ? said : undefined;
+  await deleteOnTelegram(chatId, copy.message_id, ask);
+  const now = Date.parse(resp.headers.get('date') ?? '') || Date.now();
+  return { said: telegramSaid(copy), ageMs: copy.forward_origin ? now - copy.forward_origin.date * 1_000 : 0 };
+}
+
+const ChatSchema = z.object({ ok: z.literal(true), result: z.object({ has_protected_content: z.boolean().optional() }) });
+
+/** Whether `readOnTelegram` works in a chat. Its owner can forbid that messages are forwarded. */
+export async function canReadOnTelegram(chatId: string, ask: AskTelegram): Promise<boolean> {
+  const resp = await post(ask, 'getChat', { chat_id: chatId });
+  if (isForNow(resp)) throw new Error((await refusalOf('Telegram', resp)).text);
+  const chat = ChatSchema.safeParse(await resp.json()).data;
+  return chat !== undefined && chat.result.has_protected_content !== true;
+}
+
+/** What a message says that another machine has fetched; undefined when there is nothing in it. */
+export async function saidOnTelegram(...message: Parameters<typeof readOnTelegram>): Promise<Said | undefined> {
+  const { said } = await readOnTelegram(...message) ?? {};
+  return said?.content || said?.files ? said : undefined;
+}
+
+const post = ({ call, url, signal }: AskTelegram, method: string, body: object): Promise<Response> =>
+  call('POST', `${url}/${method}`, { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
+
+/** Telegram may do it a moment later. */
+const isForNow = ({ status }: Response): boolean => status === 429 || status >= 500;
+
+/** Takes a message of the bot out of a chat. */
+export async function deleteOnTelegram(chatId: string, number: number, ask: AskTelegram): Promise<void> {
+  for (const wait of [...AGAIN_AFTER_MS, undefined]) {
+    const resp = await post(ask, 'deleteMessage', { chat_id: chatId, message_id: number }).catch(() => undefined);
+    await resp?.body?.cancel().catch(() => {});
+    if (wait === undefined || (resp && !isForNow(resp))) return;
+    await pause(wait, [ask.signal]);
+    if (ask.signal.aborted) return;
+  }
 }
 
 const KnownMessageSchema = z.object({
@@ -176,7 +218,8 @@ export class TelegramNumbers {
     });
   }
 
-  private async lookAt(number: number, chatId: string, last: number, { call, url, signal }: AskTelegram): Promise<{ number: number; isByBot: boolean } | undefined> {
+  /** Whether a message with this number stands in the chat. Nothing comes any more with one below `last`. */
+  async lookAt(number: number, chatId: string, last: number, ask: AskTelegram): Promise<{ number: number; isByBot: boolean } | undefined> {
     const known = this.known.get(number);
     if (known) return known.chatId === chatId ? { number, isByBot: false } : undefined;
     const own = this.own.get(number);
@@ -184,9 +227,7 @@ export class TelegramNumbers {
     const key = `${chatId}:${number}`;
     const before = this.looked.get(key);
     if (before !== undefined) return before ? { number, ...before } : undefined;
-    const resp = await call('POST', `${url}/stopMessageLiveLocation`, {
-      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ chat_id: chatId, message_id: number }), signal,
-    });
+    const resp = await post(ask, 'stopMessageLiveLocation', { chat_id: chatId, message_id: number });
     const { ok, description = '' } = AnswerSchema.parse(await resp.json());
     const isByBot = ok || NO_PLACE.test(description);
     if (!isByBot && !NOT_ITS_OWN.test(description)) {

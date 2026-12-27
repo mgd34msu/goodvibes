@@ -124,6 +124,8 @@ export function createDaemonAuthoritySync(deps: {
 
   let unsubClusterTransportBridge: (() => void) | null = null;
   let isApplyingClusterState = false;
+  /** What the group had when it was applied here last. Each of them is another object as soon as something in it changes. */
+  let applied: { readonly settings: unknown; readonly authority: unknown } | undefined;
   /** The group's never-run list that holds here now. */
   let neverRunApplied: SharedConfigEntry | undefined;
 
@@ -143,9 +145,20 @@ export function createDaemonAuthoritySync(deps: {
       detachClusterTransportBridge();
       origAttach(transport);
       // After `origAttach` registers `handleIncomingRaw`, our second listener runs right after every incoming peer frame!
-      unsubClusterTransportBridge = transport.onMessage(() => {
+      // All settings are compared then, so it is only done when the frame has brought something.
+      const unsubscribeFrames = transport.onMessage(() => {
+        const { group } = svc;
+        if (applied?.settings === group.getConfigReplica() && applied.authority === group.getAuthorityDocument()) return;
         applyClusterStateToLocal();
       });
+      // What could not be applied, such as a module that did not start, is tried again as long as another machine is there.
+      const unsubscribeHeartbeats = svc.group.onEnvelope((env) => {
+        if (env.kind === 'node.heartbeat') applyClusterStateToLocal();
+      });
+      unsubClusterTransportBridge = () => {
+        unsubscribeFrames();
+        unsubscribeHeartbeats();
+      };
     };
   };
 
@@ -391,6 +404,7 @@ export function createDaemonAuthoritySync(deps: {
     if (!cluster || !cluster.group.getStatus().inGroup || isApplyingClusterState) return;
     if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
     isApplyingClusterState = true;
+    applied = { settings: cluster.group.getConfigReplica(), authority: cluster.group.getAuthorityDocument() };
     let needsPromptCacheWarmingRefresh = false;
     let needsTierModelsRefresh = false;
     let needsDecisionRefresh = false;

@@ -31,7 +31,6 @@ import {
   runCodemodeSandbox,
   serveOperatorMcp,
   ToolRegistry,
-  transpileCodemodeTypeScript,
   type EmbeddingProvider,
   type McpOAuthTokenRecord,
   type UnpackedBundle,
@@ -650,9 +649,11 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
     }
   });
 
-  test('Codemode locks host callbacks before result marshaling, survives null-proto coercion, enforces script size cap, and hardens codemode_classify', async () => {
-    // L12: pre-parse script byte cap
-    expect(() => transpileCodemodeTypeScript('a'.repeat(300 * 1024))).toThrow(/exceeds maximum size/);
+  test('Codemode locks host callbacks before result marshaling, survives null-proto coercion, reads long scripts as strictly as short ones, and hardens codemode_classify', async () => {
+    const long = `const text: string = '${'a'.repeat(300 * 1024)}';`;
+    const inLong = (code: string) => runCodemodeSandbox({ code: `${long}\n${code}`, toolDescriptors: [], callTool: async () => undefined });
+    expect(await inLong('return text.length;')).toMatchObject({ ok: true, returnValue: 300 * 1024 });
+    await expect(inLong(`const fs = await import('node:fs');`)).rejects.toThrow('Codemode scripts cannot contain import or export declarations.');
 
     // M10 + M11: post-exec getter cannot fire orphan host tool calls / store mutations, and null-proto args do not throw FFI TypeError
     let postExecCalls = 0;

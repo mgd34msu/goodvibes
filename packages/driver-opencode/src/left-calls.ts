@@ -1,13 +1,15 @@
 /**
- * What OpenCode 2 goes on with after the call that began it: commands, and helpers, which work in conversations of their
- * own. The row of such a call gets its result once that has ended.
+ * What OpenCode goes on with after the call that began it: commands, and helpers, which work in conversations of their
+ * own. The row of such a call gets its result once that has ended. OpenCode 1 does this only with helpers.
  */
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { firstChars, type ToolOutput } from '@goodvibes/contracts';
 import { endedWithProgram, type DriverCallOutcome, type DriverCallResult, type DriverOpenCall } from '@goodvibes/driver-core';
-import { readAnswer } from './missed.ts';
-import type { OpenCodeServer } from './session-controls.ts';
+import { readNewestMessageV1 } from './added-messages.ts';
+import { isCutShort, readAnswer } from './missed.ts';
+import { isHelperReport } from './own-messages.ts';
+import type { OpenCodeGeneration, OpenCodeServer } from './session-controls.ts';
 import { finishedCall } from './tool-display.ts';
 import { reasonOf } from './v2.ts';
 import { readNewestMessages, readShell, readShellOutput, type ShellOutput } from './v2-missed.ts';
@@ -27,8 +29,18 @@ const record = (value: unknown): Fields =>
 
 /** OpenCode's id of the command or helper that goes on after a finished call; undefined when nothing does. */
 export function leftBy(metadata: unknown): string | undefined {
-  const { status, shellID, sessionID } = record(metadata);
-  return status === 'running' ? [shellID, sessionID].find((id): id is string => typeof id === 'string') : undefined;
+  // The last two are of OpenCode 1.
+  const { status, shellID, sessionID, background, sessionId } = record(metadata);
+  const ids = status === 'running' ? [shellID, sessionID] : background === true ? [sessionId] : [];
+  return ids.find((id): id is string => typeof id === 'string');
+}
+
+/** What OpenCode 1 writes into a conversation when a helper has ended: which one, and how. */
+function reportIn(part: Fields): { readonly nativeId: string; readonly told: Fields } | undefined {
+  if (!isHelperReport(part)) return undefined;
+  const [, nativeId, state] = /^<task id="([^"]+)" state="([^"]+)">/u.exec(String(part['text'])) ?? [];
+  const said = /\n<task_(?:result|error)>\n([\s\S]*)\n<\/task_(?:result|error)>\n<\/task>\s*$/u.exec(String(part['text']))?.[1];
+  return nativeId === undefined ? undefined : { nativeId, told: { outcome: state, said: said?.replace(/^Subagent failed \(task_id: [^)]*\): /u, '') ?? '' } };
 }
 
 /** A helper has the id of its conversation. */
@@ -38,6 +50,7 @@ const asOutput = (text: string | undefined): { readonly output?: ToolOutput } =>
 
 interface LeftPlace {
   readonly server: OpenCodeServer;
+  readonly generation: OpenCodeGeneration;
   readonly cwd: string;
   /** Where the OpenCode that ran it keeps what its commands write; undefined for one the user runs. */
   readonly storeFolder: string | undefined;
@@ -49,7 +62,8 @@ interface LeftPlace {
  * Rejects when the server cannot be reached.
  */
 async function outcomeOf(place: LeftPlace, nativeId: string, told: Fields = {}): Promise<DriverCallOutcome | 'running' | undefined> {
-  const { server, cwd, signal } = place;
+  const { server, generation, cwd, signal } = place;
+  if (generation === 'v1') return outcomeOfFirstHelper(place, nativeId, told);
   if (isHelper(nativeId)) return outcomeOfHelper(await readNewestMessages(server, nativeId, LAST_MESSAGES, signal), told['outcome']);
   // The event does not name the signal that ended a command.
   const isSaid = typeof told['exit'] === 'number' || (told['status'] !== undefined && told['status'] !== 'exited');
@@ -75,6 +89,22 @@ function outcomeOfHelper(newestFirst: readonly Fields[], told: unknown): DriverC
   if (outcome === 'succeeded') return { ...finishedCall(undefined, text), ...output };
   if (outcome === 'interrupted') return { status: 'cancelled', detail: 'Stopped', ...output };
   return { status: 'error', detail: reasonOf(end?.['error']), ...output };
+}
+
+/** The same in OpenCode 1, whose report of a helper has all of it. */
+async function outcomeOfFirstHelper({ server, cwd, signal }: LeftPlace, nativeId: string, { outcome, said }: Fields): Promise<DriverCallOutcome | undefined> {
+  if (typeof said === 'string') {
+    return outcome === 'completed'
+      ? { ...finishedCall(undefined, said), ...asOutput(said) }
+      : { status: 'error', detail: firstChars(said, 200), ...asOutput(said) };
+  }
+  const newest = await readNewestMessageV1({ server, conversationId: nativeId, cwd, signal });
+  const text = (newest?.parts ?? []).flatMap((part) => (part['type'] === 'text' ? [String(part['text'] ?? '')] : [])).join('\n\n');
+  const { name, data } = record(newest?.info['error']);
+  if (outcome === 'interrupted' || name === 'MessageAbortedError') return { status: 'cancelled', detail: 'Stopped', ...asOutput(text) };
+  if (!newest || isCutShort([newest])) return undefined;
+  if (name !== undefined) return { status: 'error', detail: firstChars(String(record(data)['message'] ?? name), 200), ...asOutput(text) };
+  return { ...finishedCall(undefined, text), ...asOutput(text) };
 }
 
 /** The OpenCode that ran it has ended, and it with that. */
@@ -109,8 +139,11 @@ async function wholeOutput(read: (from: number, bytes: number) => Promise<ShellO
 
 /** What became of calls that were left with an earlier OpenCode, or with one the user runs: there they can still go on. */
 export async function resultsOfLeft(place: LeftPlace, calls: readonly DriverOpenCall[]): Promise<readonly DriverCallResult[]> {
+  const { server, generation, cwd, signal } = place;
   if (calls.length === 0) return [];
-  const active = record(record(await readAnswer(place.server, '/api/session/active', place.signal))['data']);
+  const active = generation === 'v1'
+    ? record(await readAnswer(server, `/session/status?directory=${encodeURIComponent(cwd)}`, signal))
+    : record(record(await readAnswer(server, '/api/session/active', signal))['data']);
   const results = await Promise.all(calls.map(async ({ callId, nativeId = '' }): Promise<DriverCallResult[]> => {
     const outcome = !nativeId ? undefined : nativeId in active ? 'running' : await outcomeOf(place, nativeId);
     return outcome === 'running' ? [] : [{ callId, ...(outcome ?? await lostOutcome(place, nativeId)) }];
@@ -128,6 +161,9 @@ interface LeftCall {
 
 export class OpenCodeLeftCalls {
   private readonly calls = new Map<string, LeftCall>();
+  /** The parts of messages in which OpenCode 1 has reported helpers, and what came before the row of its call. */
+  private readonly reports = new Set<unknown>();
+  private readonly early = new Map<string, Fields>();
 
   constructor(private readonly input: LeftPlace & {
     /** Whether GoodVibes is ending OpenCode, and with it all it runs. */
@@ -158,6 +194,19 @@ export class OpenCodeLeftCalls {
     this.calls.set(callId, call);
     // Its end can have been told before. Of a helper that got a further task, the end of the one before would be found.
     if (!isRunning && !isAgain) this.look(callId, call, !isHelper(nativeId));
+    const told = this.early.get(nativeId);
+    this.early.delete(nativeId);
+    if (told) this.end(nativeId, told);
+  }
+
+  /** Takes a part of a message of the conversation: OpenCode 1 tells only there that a helper has ended. It can send it twice. */
+  note(part: Fields): void {
+    const report = reportIn(part);
+    if (!report || this.reports.has(part['id'])) return;
+    this.reports.add(part['id']);
+    const { nativeId, told } = report;
+    if ([...this.calls.values()].some((call) => call.nativeId === nativeId)) this.end(nativeId, told);
+    else this.early.set(nativeId, told);
   }
 
   /** What has no row yet never gets one. */

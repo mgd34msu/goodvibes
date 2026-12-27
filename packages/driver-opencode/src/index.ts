@@ -37,6 +37,7 @@ import {
   backgroundWorkLabel,
   doneOrAborted,
   lastWordsRead,
+  LEFT_RUNNING,
   orAborted,
   watchReply,
   withAdded,
@@ -71,6 +72,7 @@ import { listOpenCodeCommands, openCodeCommandOf, openCodeLastModel } from './co
 import { openedOrAborted, QUIET_LIMIT_MS, readData, type OpenCodeEvent } from './event-stream.ts';
 import { joinGivenServer, missingServersNote, type GivenServerConversation } from './given-mcp.ts';
 import { checkGivenServer, givenServerBase, openCodeAuthorization, type GivenOpenCodeServer } from './given-server.ts';
+import { leftBy, OpenCodeLeftCalls } from './left-calls.ts';
 import { openCodeMessage, positionOf, type OpenCodeMessage } from './message-pages.ts';
 import { cutReplyError, isCutShort, MISSED_MESSAGES, readMessagesFrom, readOpenRequests, silentError } from './missed.ts';
 import { OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-options.ts';
@@ -452,6 +454,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       // An OpenCode that still connects to servers is waited for beside this. What stays there goes at the next start.
       if (inGiven) await doneOrAborted(inGiven.leave(), AbortSignal.timeout(OPENCODE_REQUEST_TIMEOUT_MS));
       childExitAbort.abort();
+      if (!inGiven) await left.endAll();
     };
 
     let server: OpenCodeServer;
@@ -668,7 +671,25 @@ export class OpenCodeAgentDriver implements AgentDriver {
     /** OpenCode's ids of the messages we sent; their parts are our own words. */
     const userMessageIds = new Set<string>();
     const shellCommands = new OpenCodeShellCommands(sessionOpts.onShellCommand);
+    /** The calls of OpenCode 1 whose helpers go on. */
+    const left = new OpenCodeLeftCalls({
+      server,
+      generation,
+      cwd: sessionOpts.cwd,
+      storeFolder: undefined,
+      signal: childExitAbort.signal,
+      isEnding: () => closed,
+      tell: (result) => {
+        try { sessionOpts.onLateResult?.(result); } catch { /* isolate observer callback error */ }
+      },
+    }, generation === 'v1' ? sessionOpts.resumeOpenCalls ?? [] : []);
+    if (!inGiven) {
+      // What an earlier server of GoodVibes ran ended with it, and this one's ends with this one.
+      left.lookForEnds(() => false);
+      childExitAbort.signal.addEventListener('abort', () => { void left.endAll(); }, { once: true });
+    }
     const notePart = (sessionId: string, part: Readonly<Record<string, unknown>>): void => {
+      if (sessionId === remoteSessionId) left.note(part);
       if (!isEndedCommand(part)) return;
       if (sessionId === remoteSessionId) {
         shellCommands.note(part);
@@ -910,7 +931,10 @@ export class OpenCodeAgentDriver implements AgentDriver {
           const isWritten = asRec(info['time'])?.['completed'] !== undefined;
           processEvent({ type: 'message.updated', properties: { sessionID, info } });
           for (const part of parts) {
-            if (info['role'] === 'user' && typeof info['id'] === 'string') noteUserPart(info['id'], part);
+            if (info['role'] === 'user' && typeof info['id'] === 'string') {
+              noteUserPart(info['id'], part);
+              left.note(part);
+            }
             const isText = part['type'] === 'text' || part['type'] === 'reasoning';
             // What is still being written has no text here yet. It comes whole when it is finished.
             if (isText && (typeof part['id'] !== 'string' || (!isWritten && !isFinishedText(part)))) continue;
@@ -1092,7 +1116,13 @@ export class OpenCodeAgentDriver implements AgentDriver {
             if (steps && st === 'completed') safeInvokeCallback(() => { showTaskList(callbacks, 'tasks', steps); });
           } else if (callId && !turnState?.finishedCalls.has(callId)) {
             if (/^(?:completed|done|error|failed)$/.test(st)) turnState?.finishedCalls.add(callId);
-            if (st === 'completed' || st === 'done') {
+            const helperId = st === 'completed' && toolName === 'task' ? leftBy(stateRec?.['metadata']) : undefined;
+            if (helperId !== undefined) {
+              safeInvokeCallback(() => { callbacks.onToolResult(callId, LEFT_RUNNING.status, LEFT_RUNNING.detail); });
+              left.leave(callId, helperId, { isShown: true, isRunning: true });
+              // Should GoodVibes end within this reply, it asks for the rest afterwards.
+              safeInvokeCallback(() => { sessionOpts.onConversationNamed?.(); });
+            } else if (st === 'completed' || st === 'done') {
               const rawOutput = stringifySafeText(stateRec?.['output']);
               const result = filesGiven(toolName, stateRec?.['attachments']);
               if (result) safeInvokeCallback(() => { callbacks.onMcpCall?.(callId, { toolName, result }); });
@@ -1511,18 +1541,22 @@ export class OpenCodeAgentDriver implements AgentDriver {
       }))).flat();
       if (turnInFlight) return found;
       const isSame = found.length === work.length && found.every(({ id }) => work.some((entry) => entry.id === id));
+      const over = work.filter(({ id }) => !found.some((entry) => entry.id === id));
       work = found;
+      // One that was stopped in OpenCode's own app reports nothing.
+      if (over.length > 0) left.lookForEnds((id) => !over.some((entry) => entry.id === id));
       if (!isSame) {
         try { sessionOpts.onBackgroundWork?.(); } catch { /* isolate observer callback error */ }
       }
       return found;
     };
-    /** Ends the helpers of this conversation, and then its reply: OpenCode would answer the report of each. */
+    /** Ends the helpers of this conversation, and then what it answers itself to one that ended before. */
     const stopWork = async (isForced: boolean): Promise<void> => {
       const signal = AbortSignal.any([AbortSignal.timeout(isForced ? OPENCODE_LAST_STOP_MS : OPENCODE_STOP_LIMIT_MS), childExitAbort.signal]);
-      for (const id of [...work.map((entry) => entry.id).filter((id) => id !== remoteSessionId), remoteSessionId]) {
-        await requestOpenCode(server, 'POST', `/session/${encodeSafePathSegment(id, 'sessionId')}/abort`, { signal }).then(discardBody).catch(() => {});
-      }
+      const stopIn = (id: string): Promise<void> =>
+        requestOpenCode(server, 'POST', `/session/${encodeSafePathSegment(id, 'sessionId')}/abort`, { signal }).then(discardBody).catch(() => {});
+      for (const { id } of work) if (id !== remoteSessionId) await left.stop(id, () => stopIn(id));
+      await stopIn(remoteSessionId);
     };
     /** Keeps `work` as it is in OpenCode, for as long as something goes on. */
     const followWork = async (wasAtWork = false): Promise<void> => {
@@ -1597,6 +1631,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
           await readOneEvent({ type: 'permission.asked', data: properties }, callbacks, signal);
         },
       });
+    }
+
+    // In a server the user runs, helpers can have gone on or ended while GoodVibes was away.
+    if (inGiven && !left.isEmpty) {
+      void askForWork().then((ids) => { if (ids) left.lookForEnds((id) => ids.includes(id)); }).catch(() => {});
     }
 
     const showOwnReply = async (
@@ -1682,7 +1721,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       sessionId: sessionOpts.sessionId,
       isAlive: () => !closed && !hasExited,
       commands: () => commands,
-      resumeState: () => ({ sessionId: remoteSessionId, turns: rewindPoints, known }),
+      resumeState: () => ({ sessionId: remoteSessionId, turns: rewindPoints, known, openCalls: left.openCalls() }),
       readAdded: async (signal) => {
         // A server the user runs tells of it itself.
         if (inGiven || !known || closed || turnInFlight || ownReplies.hasReply || childExitAbort.signal.aborted) return undefined;

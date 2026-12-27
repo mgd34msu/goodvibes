@@ -491,6 +491,7 @@ class OpenCodeV2Conversation implements DriverSession {
     this.knowsReplies = !reopened;
     this.left = new OpenCodeLeftCalls({
       server: input.server,
+      generation: 'v2',
       cwd: sessionOpts.cwd,
       storeFolder: input.storeFolder,
       signal: AbortSignal.any([input.serverExited, this.closing.signal]),

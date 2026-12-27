@@ -161,7 +161,7 @@ export async function readAddedLater(
     server, conversationId: left.sessionId, sessionId, cwd, known, isKnown: (id) => ofTurns.has(id), knowsReplies: false, signal: NEVER,
   });
   if (!left.openCalls?.length) return added;
-  return { ...added, results: await resultsOfLeft({ server, cwd, storeFolder, signal: NEVER }, left.openCalls) };
+  return { ...added, results: await resultsOfLeft({ server, generation, cwd, storeFolder, signal: NEVER }, left.openCalls) };
 }
 
 export function readAddedV1(asked: AddedQuestion): Promise<AddedMessages> {

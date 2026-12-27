@@ -1899,6 +1899,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         openConnection(tui, actions, nextProvModal, named.connection);
         return;
       }
+      if (opts?.opensConnection && named && openProviderForm(tui, actions, nextProvModal, named)) return;
       const adding = providers.find(({ connection }) => connection === 'new');
       if (opts?.opensConnection && initialQuery && !named && adding) {
         nextProvModal.query = '';

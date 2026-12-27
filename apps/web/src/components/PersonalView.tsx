@@ -45,6 +45,7 @@ import { CardCvvField } from './CardCvvField.tsx';
 import { CardExpiryFields, formatExpiry, isCurrentExpiry, NO_EXPIRY } from './CardExpiryFields.tsx';
 import { CheckInsPage } from './CheckInsPage.tsx';
 import { DatesPage, type TypedDates } from './DatesPage.tsx';
+import type { Edited } from './EntryRow.tsx';
 import { EventForm } from './EventForm.tsx';
 import { Field } from './FormField.tsx';
 import { HomePage } from './HomePage.tsx';
@@ -52,7 +53,7 @@ import { MailPage } from './MailPage.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SecretInput } from './SecretInput.tsx';
-import { ShippingAddresses, ShopLimits, type Edited } from './ShopSettings.tsx';
+import { ShippingAddresses, ShopLimits } from './ShopSettings.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 import { Tab } from './Tab.tsx';
 
@@ -978,6 +979,7 @@ export function PersonalView(props: {
               setCalendars(now);
               note('calendar');
             }}
+            onModuleOff={(err) => note('calendar', err)}
             ownerEmail={storedOwner.email ?? ''}
             onNotify={onNotify}
           />

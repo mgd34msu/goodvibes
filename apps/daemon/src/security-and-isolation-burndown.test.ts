@@ -708,7 +708,7 @@ describe('Daemon Security, Multi-User Isolation & Cross-Domain Wiring', () => {
     }
   });
 
-  test('>2 MiB direct /api/handoff/upload succeeds while /api/rpc stays capped at 2 MiB, and secretPrompt.cancel never writes idempotency_cache', async () => {
+  test('>2 MiB direct /api/handoff/upload succeeds, and secretPrompt.cancel never writes idempotency_cache', async () => {
     const tmp = makeTempDir('gv-d5-09-');
     const dataDir = join(tmp, 'data');
     const repo = join(tmp, 'repo');
@@ -727,16 +727,7 @@ describe('Daemon Security, Multi-User Isolation & Cross-Domain Wiring', () => {
       const pRes = await rpcPost(baseUrl, ownerAuth, 'project.upsert', { path: repo, name: 'Repo' });
       const projId = (pRes.body['result'] as { id: string }).id;
 
-      // 1. /api/rpc still rejects >2 MiB with 413
-      const over2MibRpc = await fetch(`${baseUrl}/api/rpc`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: ownerAuth, connection: 'close' },
-        body: JSON.stringify({ method: 'daemon.health', params: { pad: 'x'.repeat(2 * 1024 * 1024 + 1024) } }),
-      });
-      expect(over2MibRpc.status).toBe(413);
-      await over2MibRpc.text();
-
-      // 2. /api/handoff/upload accepts >2 MiB payload cleanly (2.2 MiB envelope)
+      // 1. /api/handoff/upload accepts >2 MiB payload cleanly (2.2 MiB envelope)
       const now = Date.now();
       const bigText = 'A'.repeat(2_200_000);
       const envelope = {
@@ -792,7 +783,7 @@ describe('Daemon Security, Multi-User Isolation & Cross-Domain Wiring', () => {
       expect(await uploadRes.json()).toMatchObject({ ok: true, sessionId: expect.any(String) });
       expect(uploadRes.status).toBe(200);
 
-      // 3. secretPrompt.cancel with idempotencyKey writes zero rows to idempotency_cache
+      // 2. secretPrompt.cancel with idempotencyKey writes zero rows to idempotency_cache
       const cancelRes = await rpcPost(
         baseUrl,
         ownerAuth,

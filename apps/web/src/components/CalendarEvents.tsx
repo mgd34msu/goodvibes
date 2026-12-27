@@ -10,7 +10,8 @@ import type { Asker } from '../lib/asking-in-turn.ts';
 import { calendarFiles, saveCalendarFile, useCalendarFile } from '../lib/calendar-file.ts';
 import type { OwnChanges } from '../lib/own-changes.ts';
 import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
-import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isRead, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
+import { isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
@@ -26,6 +27,8 @@ const NOTHING_SEEN: CalendarStretch = { events: [], isPartial: false, notRead: [
 
 const isInvitation = ({ attendees = [] }: CalendarEvent): boolean => attendees.length > 0;
 const monthName = (date: Date): string => date.toLocaleString(undefined, { month: 'long', year: 'numeric' });
+/** None of this is shown while the calendar is off, so once it is here again, that it was off is out of date. */
+const whileOn = (reading: Reading | undefined): Reading | undefined => (reading?.isOff ? undefined : reading);
 
 function MonthGrid({ first, events }: { readonly first: Date; readonly events: readonly CalendarEvent[] }) {
   const now = new Date();
@@ -49,7 +52,7 @@ function MonthGrid({ first, events }: { readonly first: Date; readonly events: r
   );
 }
 
-export function CalendarEvents({ client, isConnected, own, changes, news, accounts, onCalendars, ownerEmail, onNotify }: {
+export function CalendarEvents({ client, isConnected, own, changes, news, accounts, onCalendars, onModuleOff, ownerEmail, onNotify }: {
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
   readonly own: OwnChanges;
@@ -60,6 +63,8 @@ export function CalendarEvents({ client, isConnected, own, changes, news, accoun
   readonly accounts: ReadonlyArray<{ readonly id: string; readonly emailOrUser: string }>;
   /** The connected calendars and feeds are others after a change. */
   readonly onCalendars: (calendars: Calendars) => void;
+  /** The calendar is switched off, which the page around says in the place of all this. */
+  readonly onModuleOff: (err: unknown) => void;
   readonly ownerEmail: string;
   readonly onNotify: Notify;
 }) {
@@ -92,20 +97,28 @@ export function CalendarEvents({ client, isConnected, own, changes, news, accoun
   const toIso = new Date(after.getTime() - 1).toISOString();
   const asked = `${fromIso} ${toIso}`;
   const rest = `rest ${asked}`;
-  const { readings: { [asked]: reading, [rest]: restReading }, load: loadPart, note } = useReadings(client);
+  const { readings, load: loadPart, note } = useReadings(client);
+  const reading = whileOn(readings[asked]);
+  const restReading = whileOn(readings[rest]);
+  const read = (from: Asker, isNewest: () => boolean, isWhole?: boolean): Promise<CalendarStretch> => (
+    loadCalendarEvents(from, fromIso, toIso, isWhole).catch((err: unknown) => {
+      if (isNewest() && isRpcNotFound(err)) onModuleOff(err);
+      throw err;
+    })
+  );
   /** Shows the events that are here. The connected calendars can take their time for the rest, and nothing that is done here waits for them. */
   const show = ({ events: here, isPartial: isPart }: Pick<CalendarStretch, 'events' | 'isPartial'>, why: WhyRead): void => {
     setSeen((before) => ({ ...before, [asked]: { events: here, isPartial: isPart, notRead: isPart ? before[asked]?.notRead ?? [] : [] } }));
     if (!isPart) return;
     void loadPart(rest, async (from, isNewest) => {
-      const whole = await loadCalendarEvents(from, fromIso, toIso, true);
+      const whole = await read(from, isNewest, true);
       if (!isNewest()) return false;
       setSeen((before) => ({ ...before, [asked]: whole }));
       return true;
     }, why);
   };
   const load = (why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => loadPart(asked, own.reading('calendar', why, async (from, isNewest) => {
-    const here = await loadCalendarEvents(from, fromIso, toIso);
+    const here = await read(from, isNewest);
     if (!isNewest()) return false;
     show(here, why);
     return true;

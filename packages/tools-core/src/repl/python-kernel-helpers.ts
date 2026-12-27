@@ -86,7 +86,7 @@ export function applyPythonPtcUpdatedInput(
   if (!reParsed.success) {
     return {
       ok: false,
-      error: `Invalid rewritten arguments for "${tool.name}": ${reParsed.error.message}`,
+      error: `Invalid rewritten arguments for "${tool.name}": ${reParsed.problem}`,
     };
   }
   const updatedActivity = tool.describeActivity(reParsed.data, {

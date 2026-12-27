@@ -134,8 +134,8 @@ test('a command reaches a database and other programs of this computer by their 
   }
 });
 
-test('without bubblewrap a session keeps its files in /tmp, and neither sees those of others nor leaves any behind', async () => {
-  if (landlock === null || !canRun) return;
+test('without bubblewrap a session keeps its files in /tmp, and neither sees those of others nor leaves any behind on Linux', async () => {
+  if (!canRun) return;
   mkdirSync(join(home, 'project'));
   const theirs = mkdtempSync('/tmp/gv-theirs-');
   const name = basename(theirs);
@@ -147,10 +147,10 @@ test('without bubblewrap a session keeps its files in /tmp, and neither sees tho
     expect(readFileSync(join(theirs, 'secret'), 'utf8')).toBe('secret');
     expect((await run('project', `cat /tmp/${name}-c; rm -f /tmp/${name}-c`, 'two')).stdout).toBe('');
     await removeSessionFolder('one', data());
-    expect(readdirSync('/tmp').filter((entry) => entry.startsWith(name))).toEqual([name]);
+    expect(readdirSync('/tmp').filter((entry) => entry.startsWith(name)).sort()).toEqual(landlock ? [name] : [name, `${name}-a`, `${name}-c`]);
     expect(readdirSync(theirs)).toEqual(['secret']);
   } finally {
-    rmSync(theirs, { recursive: true, force: true });
+    for (const path of [theirs, `${theirs}-a`, `${theirs}-b`, `${theirs}-c`]) rmSync(path, { recursive: true, force: true });
   }
 });
 

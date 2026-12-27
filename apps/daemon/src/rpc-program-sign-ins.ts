@@ -125,9 +125,9 @@ export function registerProgramSignInRpcs(ctx: ModuleContext, daemon: DaemonCont
   ctx.registerRpc({
     method: 'drivers.auth.cancel',
     riskClass: 'admin',
-    description: 'Stop a sign-in to an outside program',
+    description: 'Stop a sign-in to an outside program, also one that another device began',
     inputSchema: SignInIdSchema,
-    handler: async (p) => ({ cancelled: await harnessProviderService.signIns.cancel(p.id, askingDevice()) }),
+    handler: async (p) => ({ cancelled: await harnessProviderService.signIns.cancel(p.id) }),
   });
 
   ctx.registerRpc({

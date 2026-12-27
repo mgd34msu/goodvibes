@@ -1,15 +1,13 @@
 import { basename } from 'node:path';
 import { programState, rankProviders, ruleLine, setupJobLine, type SavedRule } from '@goodvibes/client-runtime';
 import {
-  ACCOUNT_STATE_LABELS,
+  accountStateLabel,
   CONNECTION_FORMAT_NAMES,
   connectionKeyLine,
   connectionStateLine,
   getAutonomyLevelSpec,
   isMcpServerConnected,
   isMcpServerLeaving,
-  isSigningIn,
-  isSignInOver,
   KEEPS_CONVERSATIONS,
   keyHoldLine,
   keyHoldReason,
@@ -29,6 +27,8 @@ import {
   programVersionLine,
   providerKeyLine,
   providerSettingLine,
+  SIGN_IN_ELSEWHERE,
+  signInElsewhere,
   toolCountText,
   updateForTerminal,
   type AutonomyLevel,
@@ -40,7 +40,6 @@ import {
   type ProgramAccountStatus,
   type ProgramRef,
   type ProgramServer,
-  type ProgramServerAction,
   type ProgramServerRef,
   type ProgramSetup,
   type ProgramSignIn,
@@ -225,14 +224,14 @@ export function buildMcpWorkspaceModal(input: {
   const signInLine = focused && mcpServerSignInLine(focused);
   const isForSignIn = focused !== undefined && offersSignIn(focused);
   const isForKey = focused?.needsKey !== undefined;
-  const isElsewhere = focused !== undefined && isSigningIn(focused) && focused.signIn?.isElsewhere === true;
+  const isElsewhere = focused !== undefined && signInElsewhere(focused) !== undefined;
   const isFocusedConnected = focused !== undefined && isMcpServerConnected(focused);
   const isFocusedStarting = focused?.isStarting === true && !isFocusedConnected;
   const isLeaving = focused !== undefined && isMcpServerLeaving(focused);
   /** Its last start failed, and nothing is wanted of the user. */
   const isDown = focused !== undefined && !isFocusedConnected && !isFocusedStarting && !isLeaving && !isForSignIn && !isForKey;
-  const whatToPress = isForSignIn
-    ? `Press Enter to sign in${isForKey ? ', or Ctrl+E to give it a key' : ''}.`
+  const whatToPress = isElsewhere ? CANCEL_ELSEWHERE : isForSignIn
+    ?`Press Enter to sign in${isForKey ? ', or Ctrl+E to give it a key' : ''}.`
     : isForKey ? `Press Enter to give it ${focused?.needsKey === 'refused' ? 'another' : 'a'} key.` : 'Press Ctrl+X to sign out.';
   const nextLine = focused && mcpServerNextLine(focused);
   const leftOutLine = mcpLeftOutToolsLine(focused?.leftOutTools);
@@ -240,9 +239,11 @@ export function buildMcpWorkspaceModal(input: {
   const frame = beginModal(input.cols, input.rows, {
     title: 'MCP Servers',
     hints: [
-      ...(isElsewhere || isFocusedStarting || isLeaving
-        ? []
-        : [['⏎', isForSignIn ? 'sign in' : isForKey ? 'key' : isDown ? 'try again' : 'reconnect']] satisfies KitHint[]),
+      ...(isElsewhere
+        ? [['⏎', 'cancel sign-in']] satisfies KitHint[]
+        : isFocusedStarting || isLeaving
+          ? []
+          : [['⏎', isForSignIn ? 'sign in' : isForKey ? 'key' : isDown ? 'try again' : 'reconnect']] satisfies KitHint[]),
       ...(signInLine && !isForSignIn && !isForKey ? [['ctrl+x', 'sign out']] satisfies KitHint[] : []),
       ...(input.servers.some((s) => s.changedTools) ? [['ctrl+t', 'use changed tools']] satisfies KitHint[] : []),
       ['ctrl+n', 'add'],
@@ -306,7 +307,7 @@ export function buildMcpWorkspaceModal(input: {
               ? [
                   { text: '' },
                   { text: sanitizeModalInput(signInLine), style: { fg: signInFg } },
-                  ...(isElsewhere ? [] : [{ text: whatToPress, style: { fg: tokens.textFaint } }]),
+                  { text: whatToPress, style: { fg: tokens.textFaint } },
                 ]
               : []),
             ...(nextLine && !isDown ? [{ text: '' }, { text: nextLine, style: { fg: tokens.brand } }] : []),
@@ -503,21 +504,20 @@ export function filterProviderModalEntries(
   ];
 }
 
-function isSignInElsewhere({ signIn }: ProgramAccountStatus): boolean {
-  return signIn?.isElsewhere === true && !isSignInOver(signIn);
-}
+const CANCEL_ELSEWHERE = 'Press Enter to cancel it.';
 
 function programAccountLines({ status, method }: ProgramAccountEntry, showsEmail: boolean, tokens: TuiThemeTokens): InsetLine[] {
   const isSignedIn = status.state === 'signed-in';
   const said = (text: string): string => sanitizeDisplayText(text);
-  const offersSignInHere = method !== undefined && !isSignInElsewhere(status);
+  const isElsewhere = signInElsewhere(status) !== undefined;
+  const offersSignInHere = method !== undefined && !isElsewhere;
   return [
     { text: said(method ? `${status.name} (${method.label})` : status.name), style: { fg: tokens.text, bold: true } },
     { text: said(programAccountLine(status)), style: { fg: isSignedIn ? tokens.success : tokens.warning } },
     ...(status.email ? [{ text: showsEmail ? said(status.email) : 'Ctrl+E shows the email.', style: { fg: tokens.textMuted } }] : []),
     ...(method?.description ? [{ text: said(method.description), style: { fg: tokens.textMuted } }] : []),
     { text: '' },
-    ...(isSignInElsewhere(status) ? [{ text: 'A sign-in is running on another device.', style: { fg: tokens.textMuted } }] : []),
+    ...(isElsewhere ? [{ text: CANCEL_ELSEWHERE, style: { fg: tokens.brand } }] : []),
     ...(offersSignInHere ? [{ text: `Press Enter to sign in${isSignedIn ? ' with another account' : ''}.`, style: { fg: tokens.brand } }] : []),
     ...(offersSignInHere ? [{ text: 'Running conversations of this account end then. They go on with your next message.', style: { fg: tokens.textFaint } }] : []),
     ...(status.canSignOut ? [{ text: 'Ctrl+X signs out.', style: { fg: tokens.textFaint } }] : []),
@@ -678,7 +678,7 @@ export function buildProvidersModal(input: {
         : hold
           ? keyHoldLine(hold)
           : p.program
-            ? ACCOUNT_STATE_LABELS[p.program.status.state]
+            ? accountStateLabel(p.program.status)
             : p.subscriptionProvider
               ? (p.configured ? 'signed in' : 'not signed in')
               : p.connection?.check === 'running'
@@ -692,6 +692,11 @@ export function buildProvidersModal(input: {
     rows.push({ label: input.isNotLoaded ? NOT_LOADED : 'No provider here.', muted: true });
   }
 
+  const enterDoes = focused?.program
+    ? signInElsewhere(focused.program.status) ? 'cancel sign-in' : focused.program.method && 'sign in'
+    : focused?.connection
+      ? (focused.connection === 'new' ? 'add' : 'open')
+      : focused && hasOwnSignIn(focused) ? 'sign in' : focused?.settings ? 'set it up' : 'enter a key';
   const hints: KitHint[] = input.mode === 'set-key'
     ? [['⏎', 'save key'], ['esc', 'cancel']]
     : input.mode === 'sign-in' && input.programSignIn
@@ -702,9 +707,7 @@ export function buildProvidersModal(input: {
             : [['⏎', 'send'], ['ctrl+y', 'copy link'], ['esc', 'cancel']])
         : [
             ['↑↓', 'move'],
-            ...(focused?.program && (!focused.program.method || isSignInElsewhere(focused.program.status))
-              ? []
-              : [['⏎', focused?.connection ? (focused.connection === 'new' ? 'add' : 'open') : focused && hasOwnSignIn(focused) ? 'sign in' : focused?.settings ? 'set it up' : 'enter a key'] as const]),
+            ...(enterDoes === undefined ? [] : [['⏎', enterDoes] as const]),
             ['ctrl+o', 'models'],
             ...(focused?.connection || (focused?.program && !focused.program.status.canSignOut)
               ? []
@@ -826,7 +829,7 @@ export function buildProvidersModal(input: {
           style: { fg: tokens.textMuted },
         }, ...(focused.settings ?? []).map((setting) => ({
           text: sanitizeDisplayText(`${setting.label}: ${providerSettingLine(setting)}`),
-          style: { fg: setting.value === undefined ? tokens.warning : tokens.textMuted },
+          style: { fg: setting.value === undefined || setting.problem ? tokens.warning : tokens.textMuted },
         })));
       } else if (focused.localOnly) {
         lines.push({ text: 'It runs on this computer and needs no key.', style: { fg: tokens.textMuted } });
@@ -883,7 +886,9 @@ export function buildProvidersModal(input: {
         const keyPlace = filtered[at]?.keyPlace;
         return keyPlace ? { ...row, desc: `${row.desc ?? ''} · ${keyPlaceLine(keyPlace)}` } : row;
       });
-      const [reason] = focused ? holdReasonLines(focused, tokens) : [];
+      const [reason]: readonly InsetLine[] = focused?.program && signInElsewhere(focused.program.status)
+        ? [{ text: SIGN_IN_ELSEWHERE, style: { fg: tokens.warning } }]
+        : focused ? holdReasonLines(focused, tokens) : [];
       const why = reason ? firstLines(reason.text, innerW, Math.floor((frame.bottom - curTop + 1) / 2)) : [];
       const res = drawList(frame.canvas, { rows: told, top: curTop, bottom: frame.bottom - (why.length > 0 ? why.length + 1 : 0), x0: frame.l, x1: frame.r });
       for (const [at, line] of why.entries()) frame.canvas.put(frame.l, frame.bottom - why.length + 1 + at, line, reason?.style ?? {});
@@ -897,7 +902,9 @@ export function buildProvidersModal(input: {
 export function buildProgramServerModal(input: {
   readonly server: ProgramServerRef;
   readonly known: ProgramServer | undefined;
-  readonly choices: readonly ProgramServerAction[];
+  /** A sign-in to it runs on another device. */
+  readonly isElsewhere?: boolean | undefined;
+  readonly choices: ReadonlyArray<{ readonly id: string; readonly label: string }>;
   readonly selectedIndex: number;
   readonly programSignIn?: ProgramSignInView | undefined;
   readonly codeDraft: string;
@@ -926,7 +933,10 @@ export function buildProgramServerModal(input: {
     ...(input.statusNotice ? [noticeLine(input.statusNotice, tokens)] : []),
     ...(view
       ? programSignInLines(view, input.codeDraft, input.cursor, tokens)
-      : [{ text: programServerNote(input.known, program) ?? `${program} works without this server until you sign in.`, style: { fg: tokens.text } }]),
+      : [{
+          text: input.isElsewhere ? SIGN_IN_ELSEWHERE : programServerNote(input.known, program) ?? `${program} works without this server until you sign in.`,
+          style: { fg: tokens.text },
+        }]),
   ];
   const listHeight = view ? 0 : choices.length + 1;
   const p = inset(frame.canvas, frame.l, frame.top, width, Math.max(1, room - listHeight));

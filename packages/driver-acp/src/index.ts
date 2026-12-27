@@ -25,7 +25,6 @@ import {
   programCommand,
   askQuestions,
   questionRequest,
-  readJsonLine,
   resolveEffectiveHarnessRiskClass,
   resolveHarnessBinary,
   mergeSessionList,
@@ -57,7 +56,7 @@ import {
   type ProgramQuestion,
   type StoredConversations,
 } from '@goodvibes/driver-core';
-import { removeTree, stopChildGracefully, TooLargeError, type spawnContainedProcess, type TooLargeMessage } from '@goodvibes/sandbox';
+import { readJsonLine, removeTree, stopChildGracefully, TooLargeError, type spawnContainedProcess, type TooLargeMessage } from '@goodvibes/sandbox';
 import type { AcpAgentTraits } from './agent-traits.ts';
 import { readClientFile } from './client-files.ts';
 import { acpChildEnvironment, acpConnectionParty } from './connection-party.ts';

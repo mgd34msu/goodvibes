@@ -936,7 +936,7 @@ export class PythonPtcKernelManager {
     if (!parsed.success) {
       return {
         ok: false,
-        error: `Invalid arguments for "${name}": ${parsed.error.message}`,
+        error: `Invalid arguments for "${name}": ${parsed.problem}`,
       };
     }
 

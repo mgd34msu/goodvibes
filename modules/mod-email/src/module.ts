@@ -102,6 +102,7 @@ export function createEmailModule(
         'mod_email_gone_drafts',
         'mod_email_sendings',
         'mod_email_missing_copies',
+        'mod_email_draft_copies',
         'mod_email_expectations',
       ]);
       disposed = false;
@@ -416,7 +417,7 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.drafts.save',
         riskClass: 'admin',
-        description: 'Create or update a local email draft (and sync to IMAP \\Drafts when an IMAP accountId is configured). draftSavedAt and draftFiles are the time and the files of the draft as the writer read it. When it is gone since then, or says something else (draftStays), this one is stored as another draft; filesGone names the files that are nowhere any more',
+        description: 'Create or update a local email draft (and sync to IMAP \\Drafts when an IMAP accountId is configured, where it replaces its earlier copy; earlierCopyStaysBecause says when that one is still there, and it is tried again with the next syncs). draftSavedAt and draftFiles are the time and the files of the draft as the writer read it. When it is gone since then, or says something else (draftStays), this one is stored as another draft; filesGone names the files that are nowhere any more',
         inputSchema: z.object({
           ...OF_EMAIL_TO_KEEP,
           fromAddr: z.string().optional(),
@@ -444,7 +445,7 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.drafts.sync',
         riskClass: 'admin',
-        description: 'Sync a local email draft to the remote IMAP \\Drafts folder via APPEND',
+        description: 'Sync a local email draft to the remote IMAP \\Drafts folder via APPEND, in place of its earlier copy there (earlierCopyStaysBecause says when that one is still there; it is tried again with the next syncs)',
         inputSchema: z.object({
           draftId: z.string().min(1),
           accountId: z.string().min(1).optional(),

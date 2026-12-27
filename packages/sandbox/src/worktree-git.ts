@@ -60,7 +60,7 @@ export const closedNamesIn = (git: GitFolder): readonly string[] =>
   ['config.worktree', ...[...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path))];
 
 /** The folder with the worktrees of a repository. Each one has a folder of its own in there. */
-export const worktreesOf = (git: GitFolder): string => join(git.path, 'worktrees');
+export const worktreesOf = (git: Pick<GitFolder, 'path'>): string => join(git.path, 'worktrees');
 /** The name of the worktree a command works in, among those of the repository, or nothing if it isn't in one. */
 export const ownWorktreeIn = (git: GitFolder): string => (git.onTheWay.length > 0 ? basename(git.onTheWay.at(-1) ?? '') : '');
 
@@ -447,8 +447,14 @@ function describeSubmodule(project: string, path: string, top: string, { own, mo
   return { project, path, top, writable: true, fixed, missing: [join(path, 'commondir')], onTheWay: [], isInFixed: true, folders, files, mode, stamp: own };
 }
 
+/** What `hasChanged` goes by. */
+export type SubmoduleThen = Pick<Submodule, 'path' | 'stamp'>;
+
+/** The submodule with this Git folder, as it is now. */
+export const submoduleNow = (path: string): SubmoduleThen => ({ path, stamp: stampOf(lstatSync(path, { bigint: true })) });
+
 /** Whether anything was made, renamed or deleted directly in it since the command was prepared, or its permissions have changed. */
-export function hasChanged({ path, stamp }: Submodule): boolean {
+export function hasChanged({ path, stamp }: SubmoduleThen): boolean {
   try {
     return stampOf(lstatSync(path, { bigint: true })) !== stamp;
   } catch {

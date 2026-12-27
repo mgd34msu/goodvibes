@@ -33,11 +33,9 @@ import {
 import {
   acpSelection,
   autonomyLevelToPermissionMode,
-  CALL_TOO_LARGE,
   DRIVER_IDS,
   DriverIdSchema,
   listedKeysNotes,
-  MAX_RPC_CALL_BYTES,
   modelSettingKey,
   programVersionLine,
   providerStandingLine,
@@ -68,7 +66,7 @@ import {
   readLiveDiscovery,
   type PersistedPolicyState,
 } from './cli-daemon-bootstrap.ts';
-import { createBoundedStdioLineReader } from './cli-mcp-commands.ts';
+import { createStdioLineReader } from './cli-mcp-commands.ts';
 import { acpAgentLines, shownAcpAgents, type AcpAgentsAnswer } from './list-lines.ts';
 import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import { loadPrograms } from './program-models.ts';
@@ -1144,11 +1142,9 @@ export async function handleAcpCommand(input: {
   readonly parsed: ParsedCliArgs;
   readonly client: GoodVibesClient;
   readonly stdin?: NodeJS.ReadableStream | undefined;
-  readonly maxLineChars?: number | undefined;
   readonly out: (s: string) => void;
 }): Promise<number> {
   const { parsed, client, stdin, out } = input;
-  const maxLineChars = input.maxLineChars ?? MAX_RPC_CALL_BYTES;
   // Protect ACP JSON-RPC stdout framing by diverting stray console logs to stderr
   const origLog = console.log;
   const origInfo = console.info;
@@ -1268,8 +1264,7 @@ export async function handleAcpCommand(input: {
       abortActiveTurns();
       reader.close();
     };
-    const reader = createBoundedStdioLineReader(stdin ?? process.stdin, {
-      maxLineChars,
+    const reader = createStdioLineReader(stdin ?? process.stdin, {
       onLine: (line) => {
         if (acpShuttingDown) return;
         // Dispatch concurrently so `session/cancel` and bidirectional `session/request_permission`
@@ -1279,13 +1274,8 @@ export async function handleAcpCommand(input: {
         });
         inflightLines.add(p);
       },
-      onOversizedLine: (id) => {
-        if (acpShuttingDown) return;
-        out(`${JSON.stringify({
-          jsonrpc: '2.0',
-          id,
-          error: { code: -32600, message: CALL_TOO_LARGE },
-        })}\n`);
+      onTooLarge: (answer) => {
+        if (!acpShuttingDown) out(`${answer}\n`);
       },
       onClose: () => {
         if (drainStarted) return;

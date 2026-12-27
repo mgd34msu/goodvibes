@@ -69,8 +69,10 @@ export async function answerProgramSignIn(call: ProgramRpcCall, id: string, answ
   return await call('drivers.auth.answer', { id, answer }) as ProgramSignIn;
 }
 
-export async function cancelProgramSignIn(call: ProgramRpcCall, id: string): Promise<void> {
-  await call('drivers.auth.cancel', { id });
+/** Whichever device began it. False when it was over already. */
+export async function cancelProgramSignIn(call: ProgramRpcCall, id: string): Promise<boolean> {
+  const { cancelled } = await call('drivers.auth.cancel', { id }) as { cancelled: boolean };
+  return cancelled;
 }
 
 /** The service says when a program does not finish. */

@@ -27,7 +27,7 @@ export interface ParsedDiffFile {
   readonly missingLines?: number | undefined;
 }
 
-/** A longer patch is sent without its end: written as JSON, a call has room for 32 MB. */
+/** A longer patch is sent without its end, which would only take time: the service takes the other lines from Git. */
 const MAX_PATCH_CHARS = 8 * 1024 * 1024;
 
 const QUOTED_NAME = /^"(?:[^"\\]|\\.)*"/;

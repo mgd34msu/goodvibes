@@ -69,6 +69,9 @@ export function AppTopbar(props: AppTopbarProps) {
     onNotify,
   } = props;
   const pwa = usePwaState();
+  const title = destination === 'chat'
+    ? (activeSession?.title ?? 'GoodVibes')
+    : destination[0]!.toUpperCase() + destination.slice(1);
 
   return (
     <header className="gv-topbar">
@@ -82,23 +85,21 @@ export function AppTopbar(props: AppTopbarProps) {
         >
           <PanelLeft size={16} />
         </button>
-        <span className="gv-topbar-title gv-truncate">
-          {destination === 'chat'
-            ? (activeSession?.title ?? 'GoodVibes')
-            : destination[0]!.toUpperCase() + destination.slice(1)}
-        </span>
-        {activeProject && <span className="gv-pill gv-topbar-secondary">{activeProject.name}</span>}
-        {activeSession?.branchName && <span className="gv-pill gv-topbar-secondary">{activeSession.branchName}</span>}
-        {pluginLinesAbove(pluginLines).map(({ pluginId, key, text }) => (
-          <span
-            key={`${pluginId}:${key}`}
-            className="gv-pill gv-topbar-secondary"
-            data-plugin-status-key={`${pluginId}:${key}`}
-            title={`${pluginId} · ${text}`}
-          >
-            {text}
-          </span>
-        ))}
+        <div className="gv-topbar-names">
+          <span className="gv-topbar-title gv-truncate" title={title}>{title}</span>
+          {activeProject && <span className="gv-pill gv-topbar-secondary" title={activeProject.name}>{activeProject.name}</span>}
+          {activeSession?.branchName && <span className="gv-pill gv-topbar-secondary" title={activeSession.branchName}>{activeSession.branchName}</span>}
+          {pluginLinesAbove(pluginLines).map(({ pluginId, key, text }) => (
+            <span
+              key={`${pluginId}:${key}`}
+              className="gv-pill gv-topbar-secondary"
+              data-plugin-status-key={`${pluginId}:${key}`}
+              title={`${pluginId} · ${text}`}
+            >
+              {text}
+            </span>
+          ))}
+        </div>
       </div>
 
       <div className="gv-topbar-group">
@@ -131,6 +132,9 @@ export function AppTopbar(props: AppTopbarProps) {
             <Download size={12} /> <span className="gv-topbar-word">Install</span>
           </button>
         )}
+      </div>
+
+      <div className="gv-topbar-group">
         <Suspense fallback={<span className="gv-autonomy-badge">{autonomyLevel === 'yolo' ? 'YOLO!' : `Auto: ${autonomyLevel}`}</span>}>
           <AutonomySlider
             key={hostMountKey}

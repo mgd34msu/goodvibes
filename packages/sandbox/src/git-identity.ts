@@ -266,33 +266,6 @@ export function withoutPersonalHooks(home = process.env['HOME']?.trim() || homed
   return [...names].flatMap(withoutHook);
 }
 
-/**
- * What the person's settings name that changes what their Git does or runs: the files that these include, whatever the condition,
- * their attributes, and the folders with hooks for every repository and for new ones. A hook folder that isn't given by its full
- * path is another one in every repository.
- */
-export function namedByGitSettings(home: string): readonly { readonly path: string; readonly kind: 'file' | 'dir' }[] {
-  const found = new Map<string, 'file' | 'dir'>([[usualList('attributes', home), 'file']]);
-  const seen = new Set<string>();
-  const look = (file: string): void => {
-    if (seen.has(file)) return;
-    seen.add(file);
-    for (const setting of readSettings(file, home)) {
-      if ('file' in setting) {
-        found.set(setting.file, 'file');
-        look(setting.file);
-      } else if ('list' in setting) {
-        if (setting.list === 'attributes' && setting.path !== '') found.set(setting.path, 'file');
-      } else if ('key' in setting && /^(?:core\.hookspath|init\.templatedir)$/.test(setting.key) && /^[~/]/.test(setting.value ?? '')) {
-        const folder = pathIn(setting.value ?? '', file, home);
-        if (folder !== null) found.set(folder, 'dir');
-      }
-    }
-  };
-  usedSettingsFiles(home).forEach(look);
-  return [...found].map(([path, kind]) => ({ path, kind }));
-}
-
 /** Flags that keep Git from running one hook from its settings, in the same environment. */
 export const withoutHook = (name: string): readonly string[] => name.includes('=')
   // With -c, the name would end at the first "=". That variable is always there, as 0.

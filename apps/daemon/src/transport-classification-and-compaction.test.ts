@@ -15,7 +15,7 @@ import { EncryptedSecretsStore } from '@goodvibes/secrets';
 import { mcpOAuthSecretKey } from '@goodvibes/tools-core';
 import { addSummary } from './conversation-summary.ts';
 import { packPiece } from './left-chat.ts';
-import { createBrowserSecretResolver } from './opt-in-catalog.ts';
+import { createSavedTexts } from './opt-in-catalog.ts';
 import { startDaemon } from './server.ts';
 
 async function callRpc<T = unknown>(
@@ -273,7 +273,7 @@ describe('regressions', () => {
     }
   });
 
-  test('browserSecretResolver is strictly vault-only (ignores process.env), validates key format, and blocks daemon-needed keys case-insensitively', () => {
+  test('everything saved can be typed into pages, and nothing from the variables GoodVibes was started with', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r11-browser-sec-'));
     const prevDbUrl = process.env['DATABASE_URL'];
     const prevPgPass = process.env['PGPASSWORD'];
@@ -284,44 +284,21 @@ describe('regressions', () => {
       const store = new EncryptedSecretsStore(dir);
       store.set('site.shop.password', 'vault-shop-pw-881', 'surface-local');
       store.set('USER_PORTAL_LOGIN', 'vault-portal-login-99', 'surface-local');
-      store.set('OPENAI_API_KEY', 'vault-daemon-only-openai-val', 'daemon-needed');
-      store.set('payments.card.c1', '{"pan":"vault-card"}', 'daemon-needed');
+      store.set('OPENAI_API_KEY', 'vault-openai-val', 'daemon-needed');
 
-      const resolver = createBrowserSecretResolver({ get: (k) => store.get(k) });
+      const saved = createSavedTexts({ get: (k) => store.get(k), names: () => store.list().map(({ key }) => key) });
 
-      // Host process.env vars NOT in vault MUST return undefined (NEVER leak process.env)
-      expect(resolver('DATABASE_URL')).toBeUndefined();
-      expect(resolver('PGPASSWORD')).toBeUndefined();
-      expect(resolver('secret://DATABASE_URL')).toBeUndefined();
+      expect(await saved.find('site.shop.password')).toBe('vault-shop-pw-881');
+      expect(await saved.find('goodvibes://secrets/site.shop.password')).toBe('vault-shop-pw-881');
+      expect(await saved.find('USER_PORTAL_LOGIN')).toBe('vault-portal-login-99');
+      expect(await saved.find('OPENAI_API_KEY')).toBe('vault-openai-val');
 
-      // Allowed vault secrets resolve cleanly with or without GoodVibes secret URI prefixes
-      expect(resolver('site.shop.password')).toBe('vault-shop-pw-881');
-      expect(resolver('secret://site.shop.password')).toBe('vault-shop-pw-881');
-      expect(resolver('goodvibes://secrets/site.shop.password')).toBe('vault-shop-pw-881');
-      expect(resolver('goodvibes://secrets/goodvibes/site.shop.password')).toBe('vault-shop-pw-881');
-      expect(resolver('USER_PORTAL_LOGIN')).toBe('vault-portal-login-99');
+      // Offered are the user's own names, without the keys GoodVibes itself uses
+      expect([...saved.names()].sort()).toEqual(['USER_PORTAL_LOGIN', 'site.shop.password']);
 
-      // daemon-needed credentials blocked case-insensitively
-      expect(resolver('OPENAI_API_KEY')).toBeUndefined();
-      expect(resolver('openai_api_key')).toBeUndefined();
-      expect(resolver('OpenAI_Api_Key')).toBeUndefined();
-      expect(resolver('secret://openai_api_key')).toBeUndefined();
-
-      // Internal vault prefixes blocked case-insensitively
-      expect(resolver('payments.card.c1')).toBeUndefined();
-      expect(resolver('PAYMENTS.CARD.C1')).toBeUndefined();
-      expect(resolver('secret://payments.card.c1')).toBeUndefined();
-
-      // Invalid vault key formats & prototype keys return undefined cleanly (never throw)
-      expect(resolver('')).toBeUndefined();
-      expect(resolver('   ')).toBeUndefined();
-      expect(resolver('foo/bar')).toBeUndefined();
-      expect(resolver('../escape')).toBeUndefined();
-      expect(resolver('has spaces')).toBeUndefined();
-      expect(resolver('__proto__')).toBeUndefined();
-      expect(resolver('constructor')).toBeUndefined();
-      expect(resolver('prototype')).toBeUndefined();
-      expect(resolver('a'.repeat(129))).toBeUndefined();
+      for (const missing of ['DATABASE_URL', 'PGPASSWORD', 'has spaces', '__proto__']) {
+        await expect(saved.find(missing)).rejects.toThrow(/is not entered yet.*Saved are: .*site\.shop\.password/);
+      }
     } finally {
       if (prevDbUrl === undefined) delete process.env['DATABASE_URL'];
       else process.env['DATABASE_URL'] = prevDbUrl;

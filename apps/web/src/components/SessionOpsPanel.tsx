@@ -1,8 +1,9 @@
 /** What can be done with the open chat as a whole, and the rooms. */
 import { ArrowRightLeft, GitBranch, Layers, Link2, Users } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { mayCall } from '@goodvibes/contracts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { mayDoEverything, mayWorkInProjects } from '../lib/rights.ts';
+import { mayDoEverything } from '../lib/rights.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { ChatBranches } from './ChatBranches.tsx';
@@ -33,7 +34,7 @@ export function SessionOpsPanel({ client, state, activeSessionId, onSelectSessio
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const [wantedTab, setTab] = usePlaceState<(typeof TABS)[number][0]>('chat.tools', 'chat');
   const tabs = TABS.filter(([id]) =>
-    id === 'move' ? mayDoEverything(state.rights) : id !== 'links' || mayWorkInProjects(state.rights));
+    id === 'move' ? mayDoEverything(state.rights) : id !== 'links' || mayCall(state.rights, 'share.list'));
   const tab = tabs.some(([id]) => id === wantedTab) ? wantedTab : 'chat';
   const isConnected = state.connection === 'connected';
   const session = state.sessions.find(({ id }) => id === activeSessionId);

@@ -98,10 +98,6 @@ export interface BrowserControllerHost {
   readonly guard: CardFieldGuard;
   readonly chromiumManager: ManagedChromiumManager;
   readonly fetchImpl: BrowserFetchLike;
-  readonly secretResolver?: ((key: string) => string | undefined) | undefined;
-  readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-  /** Says for a person why the two above have nothing for a key. */
-  readonly whyNoSecret?: ((key: string) => string) | undefined;
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -198,7 +194,6 @@ export interface BrowserControllerHost {
       readonly sessionId?: string | undefined;
       readonly secretFieldNames?: readonly string[] | undefined;
       readonly verifyPaymentFields?: boolean | undefined;
-      readonly requireCredentialInput?: boolean | undefined;
       readonly expectedOrigin?: string | undefined;
     },
   ): Promise<SecretFillBatchResult>;

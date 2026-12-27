@@ -93,7 +93,6 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'browser.open': 'ui',
   'browser.remediateFailure': 'agent',
   'browser.screenshot': 'agent',
-  'browser.secretFill': 'agent',
   'browser.shutdown': 'agent',
   'browser.snapshot': 'agent',
   'browser.snapshotControls': 'agent',

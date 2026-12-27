@@ -477,7 +477,7 @@ describe('Daemon integration wiring regressions', () => {
       expect((await rpc(daemon.url, daemon.token, 'settings.set', { key: 'owner.profileMarkdown', value: '# Private owner bio' })).ok).toBe(true);
       const deniedOwnerSetting = await rpc(daemon.url, redeemed.bearerToken, 'settings.get', { key: 'owner.profileMarkdown' });
       expect(deniedOwnerSetting.ok).toBe(false);
-      expect(deniedOwnerSetting.message ?? '').toMatch(/may only use the chats/);
+      expect(deniedOwnerSetting.message ?? '').toMatch(/may only do what it was paired for/);
 
       // Mint a single-use gvcont_ continuation token for WS ticket -> /ws -> WS RPC
       const cont1 = await rpc<{ readonly continuationToken: string }>(daemon.url, daemon.token, 'pairing.continuation.mint', {

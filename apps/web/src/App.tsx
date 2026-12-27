@@ -240,6 +240,7 @@ const AppSidebar = lazy(() => import('./app/AppSidebar.tsx').then((m) => ({ defa
 const LazyCommandPaletteHost = lazy(() => import('./app/LazyCommandPaletteHost.tsx').then((m) => ({ default: m.LazyCommandPaletteHost })));
 const ConfirmDialog = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })));
 const ConnectionGate = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConnectionGate })));
+const DateReminders = lazy(() => import('./components/DateReminders.tsx').then((m) => ({ default: m.DateReminders })));
 const DesktopHosts = lazy(() => import('./components/DesktopHosts.tsx').then((m) => ({ default: m.DesktopHosts })));
 const PluginPromptModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.PluginPromptModal })));
 const ShortcutsModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ShortcutsModal })));
@@ -1670,6 +1671,11 @@ export function App() {
               <div>{failedModules.map((failed) => <div key={failed.id}>{failedModuleText(failed)}</div>)}</div>
               <button type="button" className="gv-btn" onClick={() => openSettingsTab('modules')}>Open Modules</button>
             </div>
+          )}
+          {isAfterStart && (
+            <Suspense fallback={null}>
+              <DateReminders client={activeClientState} store={clientStore} isConnected={connection === 'connected'} onNotify={notify} />
+            </Suspense>
           )}
 
           {workspaceTrustPrompt && connection === 'connected' && (

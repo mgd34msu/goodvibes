@@ -62,6 +62,39 @@ const WHOLE_DAY = new Intl.DateTimeFormat(undefined, { dateStyle: 'long', timeZo
 export const occasionDay = ({ month, day, year }: Pick<Occasion, 'month' | 'day' | 'year'>): string =>
   (year === undefined ? DAY : WHOLE_DAY).format(Date.UTC(year ?? 2024, month - 1, day));
 
+/** A date whose reminder is due, until the user has acknowledged it. */
+export interface OccasionReminder extends Pick<Occasion, 'id' | 'title' | 'month' | 'day'> {
+  readonly daysUntil: number;
+  /** The year it comes in. */
+  readonly targetYear: number;
+  /** Each stage has a reminder of its own. */
+  readonly cadenceStage: string;
+}
+
+export const whenItComes = ({ daysUntil }: Pick<OccasionReminder, 'daysUntil'>): string =>
+  daysUntil === 0 ? 'today' : daysUntil === 1 ? 'tomorrow' : `in ${daysUntil} days`;
+
+export function reminderText(reminder: OccasionReminder): string {
+  const { title, daysUntil, cadenceStage } = reminder;
+  const day = daysUntil > 1 ? `, on ${occasionDay({ month: reminder.month, day: reminder.day })}` : '';
+  const gift = cadenceStage === 'plan_gift' ? ' Time to think of a gift.' : cadenceStage === 'order_gift' ? ' Time to get the gift.' : '';
+  return `${title} is ${whenItComes(reminder)}${day}.${gift}`;
+}
+
+const reminderOf = ({ id, targetYear, cadenceStage }: OccasionReminder): Record<string, unknown> =>
+  ({ occasionId: id, year: targetYear, stage: cadenceStage });
+
+export const loadReminders = async (client: Caller): Promise<readonly OccasionReminder[]> =>
+  (await client.call<{ due?: readonly OccasionReminder[] }>('occasions.sweepDue', {})).due ?? [];
+
+/** To be called once they are on the screen and somebody is there: then no device has to be told of them any more. */
+export const noteRemindersShown = (client: Caller, reminders: readonly OccasionReminder[]): Promise<unknown> =>
+  client.call('occasions.shown', { reminders: reminders.map(reminderOf) });
+
+/** The next reminder of that date still comes. */
+export const acknowledgeReminder = (client: Caller, reminder: OccasionReminder): Promise<unknown> =>
+  client.call('occasions.ack', reminderOf(reminder));
+
 /** The days of a plan, from the first to the last. */
 export function planDays({ startIso, endIso }: Pick<OccasionPlan, 'startIso' | 'endIso'>): string {
   const first = WHOLE_DAY.format(Date.parse(startIso));

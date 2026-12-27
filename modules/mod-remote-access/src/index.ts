@@ -207,6 +207,7 @@ export class RemoteAccessService {
       dnsLookupFn: options?.pushDnsLookupFn,
       requestFn: options?.pushRequestFn,
       isStillSo: options?.isStillSo,
+      onArrived: options?.onArrived,
       onUndelivered: options?.onUndelivered,
     });
     this.relayIdentity = new RelayIdentityStore(options?.secretStore);
@@ -1568,6 +1569,7 @@ export function createRemoteAccessModule(
         isStepUpRequired: options?.isStepUpRequired,
         authoritySigningKey: options?.authoritySigningKey,
         isStillSo: options?.isStillSo,
+        onArrived: options?.onArrived,
         onUndelivered: options?.onUndelivered,
       });
     }

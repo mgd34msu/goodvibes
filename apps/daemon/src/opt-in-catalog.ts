@@ -650,8 +650,8 @@ export function createDefaultOptInCatalog(deps: {
   /** GoodVibes ends, so that a module is not turned off but goes on after the next start. */
   readonly isEnding?: (() => boolean) | undefined;
   readonly onSecretChanged?: ((listener: (key: string) => void) => () => void) | undefined;
-  readonly occasionsTickerIntervalMs?: number | undefined;
-  readonly onOccasionDue?: ((due: ReadonlyArray<import('@goodvibes/mod-occasions').OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: import('@goodvibes/mod-occasions').OccasionCadenceStage }>) => Promise<void> | void) | undefined;
+  readonly onOccasionDue?: ((due: readonly import('@goodvibes/mod-occasions').DueOccasion[], reminders: string) => void) | undefined;
+  readonly onDateReminders?: ((reminders: import('@goodvibes/mod-occasions').OutsideReminders) => void) | undefined;
 }): OptInModuleEntry[] {
   const listVaultKeys = (): readonly string[] => {
     try {
@@ -1443,10 +1443,9 @@ export function createDefaultOptInCatalog(deps: {
         resolveCallerSessionId: deps.resolveCallerSessionId,
         judgmentPort: deps.judgmentPort,
         onChanged: deps.onOccasionsChanged,
-        ...(deps.onOccasionDue ? {
-          tickerIntervalMs: deps.occasionsTickerIntervalMs ?? 3_600_000,
-          onDue: deps.onOccasionDue,
-        } : {}),
+        onDue: deps.onOccasionDue,
+        onOutsideReminders: deps.onDateReminders,
+        whenStarted: deps.whenStarted,
       });
     }),
     entry('mod-channels', async () => {
@@ -1837,6 +1836,7 @@ export function createDefaultOptInCatalog(deps: {
           resolveWebAuthnPolicy: deps.resolveWebAuthnPolicy,
           isStepUpRequired: deps.isStepUpRequired,
           isStillSo: deps.noticeHooks?.isStillSo,
+          onArrived: deps.noticeHooks?.onArrived,
           onUndelivered: deps.noticeHooks?.onUndelivered,
         },
       );

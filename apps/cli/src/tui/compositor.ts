@@ -1000,6 +1000,9 @@ export interface CompositorModalState {
   readonly surfaceLayer?: SurfaceLayer | undefined;
 }
 
+/** One line above the message. Where it is too long, `text` is shortened and `end` stays. */
+export type TroubleLine = string | { readonly text: string; readonly end: string };
+
 export interface CompositorSearchState {
   readonly active: boolean;
   readonly query: string;
@@ -1039,7 +1042,7 @@ export interface CompositorRenderState {
   readonly fleetNodes: ReadonlyArray<Omit<FleetNodeRecord, 'status'> & { readonly status: FleetNodeRecord['status'] | 'paused' }>;
   readonly pluginWidgets?: readonly PluginText[] | undefined;
   /** What stays wrong until somebody does something, and what to do: why no message can be sent now, for example. */
-  readonly troubles?: readonly string[] | undefined;
+  readonly troubles?: readonly TroubleLine[] | undefined;
   /** What GoodVibes works on for long, apart from replies. */
   readonly waiting?: { readonly text: string; readonly key?: RunningKey | undefined } | undefined;
   readonly modal?: CompositorModalState | null | undefined;
@@ -1596,7 +1599,10 @@ export function buildScreenFrame(
   });
 
   for (const trouble of state.troubles ?? []) {
-    footerPreRows.push(fitDisplayWidth(`   ${fg(tokens.warning)}${truncateDisplay(singleLine(sanitizeDisplayText(trouble)), Math.max(12, cols - 6))}${rst}`, cols));
+    const { text, end } = typeof trouble === 'string' ? { text: trouble, end: '' } : trouble;
+    const room = Math.max(12, cols - 6);
+    const start = truncateDisplay(singleLine(sanitizeDisplayText(text)), end ? Math.max(Math.ceil(room / 2), room - getDisplayWidth(end)) : room);
+    footerPreRows.push(fitDisplayWidth(`   ${fg(tokens.warning)}${truncateDisplay(`${start}${end}`, room)}${rst}`, cols));
   }
 
   const pushRunningRow = (glyph: string, phrase: string, elapsed: string, keyShown: RunningKey | undefined): void => {

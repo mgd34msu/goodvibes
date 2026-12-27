@@ -61,7 +61,7 @@ import { foldersAbove, type KeptAs, KeptRights, withEntries } from './kept-right
 import { closedInWorktree, placesInWorktree } from './kept-worktree.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
-import { explainRefusedChanges, type FoldersNotToChange } from './refused-changes.ts';
+import { explainRefusedChanges, explainRefusedSettings, type FoldersNotToChange } from './refused-changes.ts';
 import { runLaterPlaces } from './run-later.ts';
 import { buildSeatbeltRules, seatbeltStart } from './seatbelt.ts';
 import { startSeatbelt } from './seatbelt-start.ts';
@@ -70,7 +70,7 @@ import {
   normalizeContainmentResourceLimits,
 } from './resource-limits.ts';
 import { foldersOfPerson, linksToFolders, noteOnTaken, sessionMounts, sharedTmp } from './session-folder.ts';
-import { closedIn, gitAccessFor, gitFolderView, type GitFolder, ownWorktreeIn, worktreesOf } from './worktree-git.ts';
+import { closedIn, gitAccessFor, gitFolderView, type GitFolder, ownWorktreeIn, settingsFileOf, worktreesOf } from './worktree-git.ts';
 import { openWorktrees, rightsOfWorktrees, WorktreeCheck, type Worktrees } from './worktree-check.ts';
 
 /** Where bubblewrap shows the program of `isOwnBun`. */
@@ -1566,7 +1566,14 @@ export function wrapContainedCommand(
         : {}),
       ...(gitCopies ? { keepFor: (pid: number) => gitCopies.keepFor(pid) } : {}),
       ...(ownGit ? { pushes: ownGit.pushes } : {}),
-      ...(closedSettings.length > 0 ? { explain: (said: string) => explainClosedSettings(closedSettings, said) } : {}),
+      ...(closedSettings.length > 0 || ownGit
+        ? {
+            explain: (said: string) => [
+              ...explainClosedSettings(closedSettings, said),
+              ...(ownGit ? explainRefusedSettings(writableGitFolders.map(settingsFileOf), realCwd, said) : []),
+            ],
+          }
+        : {}),
     };
     if (seatbelt) {
       const seatbeltRoFiles: string[] = [];

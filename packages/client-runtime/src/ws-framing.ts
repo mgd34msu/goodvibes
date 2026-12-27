@@ -39,7 +39,6 @@ function parseWsChunkFrame(value: unknown): WsChunkFrame | null {
 
 export type ClientTransportMode = 'ws' | 'sse' | 'auto';
 export type ActiveClientTransport = 'ws' | 'sse' | 'relay';
-export type ClientStateFlushMode = 'sync' | 'microtask' | 'raf';
 
 export interface ClientAccess {
   readonly wsUrl: string;
@@ -62,10 +61,6 @@ export interface GoodVibesClientOptions extends ShareSignInOptions {
    * pieces of a reply or of what a terminal writes.
    */
   readonly onBeforeNews?: (() => void) | undefined;
-  readonly onProtocolWarning?: ((
-    warning: string,
-    info: { readonly daemonProtocolVersion: number; readonly clientProtocolVersion: number },
-  ) => void) | undefined;
   readonly token?: string | undefined;
   /** Where the daemon is now and its key: both can be others after it restarted. Asked before every new try to connect. */
   readonly renewAccess?: (() => Promise<ClientAccess | null>) | undefined;
@@ -90,8 +85,6 @@ export interface GoodVibesClientOptions extends ShareSignInOptions {
   /** A reply that came piece by piece doesn't come once more at its end. Listeners get with the event what is here of its text. */
   readonly textsOnce?: boolean | undefined;
   readonly heartbeatIntervalMs?: number | undefined;
-  readonly stateFlushMode?: ClientStateFlushMode | undefined;
-  readonly trackPtyOutputInState?: boolean | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly webSocketImpl?: typeof WebSocket | undefined;
 }

@@ -30,18 +30,25 @@ export const loadMailAccounts = (client: Pick<GoodVibesClient, 'call'>): Promise
 
 /** What a person fills in to connect a mailbox. */
 export interface MailAccountDraft {
+  /** Of a connected mailbox whose servers or password are changed. A password left empty stays as it is. */
+  readonly id?: string | undefined;
   readonly label: string;
   readonly provider: MailAccount['provider'];
   readonly address: string;
   readonly imapHost: string;
   readonly smtpHost: string;
+  /** Without one it is the address, or of a connected mailbox the one that is saved. */
+  readonly user: string;
   readonly password: string;
   readonly tokens: AccountTokens;
 }
 
 export const EMPTY_MAIL_ACCOUNT: MailAccountDraft = {
-  label: '', provider: 'imap-smtp', address: '', imapHost: '', smtpHost: '', password: '', tokens: NO_TOKENS,
+  label: '', provider: 'imap-smtp', address: '', imapHost: '', smtpHost: '', user: '', password: '', tokens: NO_TOKENS,
 };
+
+export const mailUserHelp = (isConnected: boolean): string =>
+  (isConnected ? 'Leave it empty to keep the saved one.' : 'Only when your mail server wants another one than the email address.');
 
 const USUAL_IMAP_PORT = 993;
 const USUAL_SMTP_PORT = 587;
@@ -60,9 +67,10 @@ function readServer(typed: string, usualPort: number): { readonly host: string; 
 
 const isPort = (port: number): boolean => port >= 1 && port <= 65_535;
 
-/** Signing in again to a mailbox that is connected: only the secrets are missing. */
-export const mailAccountAgain = ({ label, provider, emailAddress, imapHost, imapPort, smtpHost, smtpPort }: MailAccount): MailAccountDraft => ({
+/** Changing a mailbox that is connected, or signing in to it again: only the secrets are missing. */
+export const mailAccountAgain = ({ id, label, provider, emailAddress, imapHost, imapPort, smtpHost, smtpPort }: MailAccount): MailAccountDraft => ({
   ...EMPTY_MAIL_ACCOUNT,
+  ...(provider === 'imap-smtp' ? { id } : {}),
   label,
   provider,
   address: emailAddress,
@@ -70,8 +78,11 @@ export const mailAccountAgain = ({ label, provider, emailAddress, imapHost, imap
   smtpHost: typedServer(smtpHost, smtpPort, USUAL_SMTP_PORT),
 });
 
-/** What keeps a mailbox from being connected. */
-export function mailAccountProblem({ label, provider, address, imapHost, smtpHost, password, tokens }: MailAccountDraft): string | undefined {
+/** What keeps a mailbox from being connected, or changed. `connected` are those there are. */
+export function mailAccountProblem(
+  { id, label, provider, address, imapHost, smtpHost, password, tokens }: MailAccountDraft, connected: ReadonlyArray<Pick<MailAccount, 'id'>>,
+): string | undefined {
+  if (id !== undefined && !connected.some((account) => account.id === id)) return 'This mailbox is not connected any more';
   if (!label.trim()) return 'Enter a name for it';
   if (!address.trim()) return 'Enter your email address there';
   if (provider !== 'imap-smtp') return tokensProblem(tokens);
@@ -79,13 +90,17 @@ export function mailAccountProblem({ label, provider, address, imapHost, smtpHos
   if (!imap.host) return 'Enter the address of the IMAP server';
   if (!isPort(imap.port)) return 'The port of the IMAP server is a number from 1 to 65535';
   if (!isPort(readServer(smtpHost, USUAL_SMTP_PORT).port)) return 'The port of the SMTP server is a number from 1 to 65535';
-  return password.trim() ? undefined : 'Enter the password';
+  return password.trim() || id !== undefined ? undefined : 'Enter the password';
 }
 
-export async function connectMailbox(client: GoodVibesClient, { label, provider, address, imapHost, smtpHost, password, tokens }: MailAccountDraft): Promise<void> {
+export async function connectMailbox(
+  client: GoodVibesClient, { id, label, provider, address, imapHost, smtpHost, user, password, tokens }: MailAccountDraft,
+): Promise<void> {
+  const username = user.trim() || (id === undefined ? address.trim() : '');
   const imap = readServer(imapHost, USUAL_IMAP_PORT);
   const smtp = readServer(smtpHost, USUAL_SMTP_PORT);
   await client.call('email.accounts.register', {
+    ...(id === undefined ? {} : { id }),
     label: label.trim(),
     provider,
     emailAddress: address.trim(),
@@ -94,7 +109,9 @@ export async function connectMailbox(client: GoodVibesClient, { label, provider,
           imapHost: imap.host,
           imapPort: imap.port,
           ...(smtp.host ? { smtpHost: smtp.host, smtpPort: smtp.port } : {}),
-          credentials: { username: address.trim(), password: password.trim() },
+          ...(username || password.trim()
+            ? { credentials: { ...(username ? { username } : {}), ...(password.trim() ? { password: password.trim() } : {}) } }
+            : {}),
         }
       : signInWith(provider, tokens)),
   });

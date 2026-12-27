@@ -166,6 +166,7 @@ export function RelayPairForm(props: RelayPairFormProps) {
         <button
           type="button"
           className={`gv-segmented-btn ${authMode === 'pair' ? 'active' : ''}`}
+          aria-pressed={authMode === 'pair'}
           data-testid="relay-auth-pair"
           onClick={() => setAuthMode('pair')}
         >
@@ -174,6 +175,7 @@ export function RelayPairForm(props: RelayPairFormProps) {
         <button
           type="button"
           className={`gv-segmented-btn ${authMode === 'token' ? 'active' : ''}`}
+          aria-pressed={authMode === 'token'}
           data-testid="relay-auth-token"
           onClick={() => setAuthMode('token')}
         >

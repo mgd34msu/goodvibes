@@ -76,6 +76,7 @@ import { canonicalizeWorktreePath } from './daemon-boot.ts';
 import type { ChannelReplies } from './channel-replies.ts';
 import { goBackInChat, type PutBackOptions, type WayBack } from './checkpoint-with-chat.ts';
 import { createContractAttemptSessions } from './contract-sessions.ts';
+import { channelsOf, checksOf, registerCopiedHomeRpcs, schedulesOf, watchersOf } from './copied-home.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -84,6 +85,7 @@ import type {
   DaemonOptions,
   OptInModuleEntry,
 } from './daemon-context.ts';
+import { registerDeviceAddressRpc } from './device-addresses.ts';
 import { createRepositoryFinder, forgeAddresses } from './forge-addresses.ts';
 import { afterKeys, fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
 import { namesInEnvironment } from './keys-in-environment.ts';
@@ -98,6 +100,7 @@ import { PurchaseChats } from './purchase-chats.ts';
 import { createPurchaseHost } from './purchase-host.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
+import { registerAllowedOriginRpcs } from './rpc-allowed-origins.ts';
 import { registerConnectionRpcs } from './rpc-connections.ts';
 import { registerDecisionModelRpcs } from './rpc-decision-model.ts';
 import { registerConversationRpcs } from './rpc-conversations.ts';
@@ -107,6 +110,7 @@ import { registerProviderRpcs } from './rpc-providers.ts';
 import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
 import { registerUsageRpcs } from './rpc-usage.ts';
+import { checkpointOf } from './safety-checkpoints.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
 
@@ -505,6 +509,7 @@ export function populateOptInCatalog(deps: {
     releaseDelegatedChild,
     deleteSessionProvenance,
   } = deps;
+  const { copiedHome } = daemonCtx;
 
   /** The run of a workflow whose step a session works on, also as an agent that was started there. */
   const workflowRunOf = (sessionId: string): string | undefined => {
@@ -774,14 +779,23 @@ export function populateOptInCatalog(deps: {
     },
     onChannelsReady: (mgr) => {
       live.channelManager = mgr;
+      copiedHome.has('channels', mgr && channelsOf(mgr));
       if (!mgr) {
         messageSharing?.purchasesChanged();
         return;
       }
-      mgr.onChanged = () => { auth.broadcastCustomEvent({ type: 'channels.updated' }, { adminOnly: true }); };
+      mgr.onChanged = () => {
+        auth.broadcastCustomEvent({ type: 'channels.updated' }, { adminOnly: true });
+        copiedHome.changed();
+      };
       channelReplies.sendWaiting();
     },
-    onWatchersReady: (reg) => { live.watchersRegistry = reg; },
+    onSchedulesReady: (schedules) => { copiedHome.has('schedules', schedules && schedulesOf(schedules)); },
+    onSchedulesChanged: copiedHome.changed,
+    onWatchersReady: (reg) => {
+      live.watchersRegistry = reg;
+      copiedHome.has('watchers', reg && watchersOf(reg));
+    },
     onHooksReady: (eng) => { live.hooksEngine = eng; },
     onHookWarning: (sessionId, warning) => {
       if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.addRuleNote(sessionId, warning);
@@ -1003,7 +1017,11 @@ export function populateOptInCatalog(deps: {
       };
     },
     onTriggersReady: (eng) => { live.triggersEngine = eng; },
-    onCiWatchReady: (svc) => { live.ciWatchService = svc; },
+    onCiWatchReady: (svc) => {
+      live.ciWatchService = svc;
+      if (svc) svc.onEnded = copiedHome.changed;
+      copiedHome.has('checks', svc && checksOf(svc));
+    },
     decisionLog: () => decisionLog,
     onOwnerProfileReady: (st) => { live.ownerProfileStore = st; },
     readSetting: (key) => sink.getSetting<unknown>(key, undefined),
@@ -1270,7 +1288,10 @@ export async function registerCoreAndBuiltinModules(deps: {
       registerProgramSignInRpcs(monitoredCtx, daemonCtx);
       registerProgramAccountRpcs(monitoredCtx, daemonCtx);
       registerSystemRpcs(monitoredCtx, daemonCtx);
+      registerAllowedOriginRpcs(monitoredCtx, daemonCtx);
+      registerDeviceAddressRpc(monitoredCtx, daemonCtx);
       registerUsageRpcs(monitoredCtx, daemonCtx);
+      registerCopiedHomeRpcs(monitoredCtx, daemonCtx.copiedHome);
       daemonCtx.handoffV2?.registerRpcs(monitoredCtx);
       daemonCtx.shareAndRooms?.registerRpcs(monitoredCtx);
       daemonCtx.oidcAuth?.registerRpcs(monitoredCtx);
@@ -1308,6 +1329,7 @@ export async function registerCoreAndBuiltinModules(deps: {
     },
     isSandboxOff: daemonCtx.isSandboxOff,
     forgeAddresses: () => forgeAddresses(secrets),
+    nextCheckpointNumber: (sessionId) => sink.nextCheckpointNumber(sessionId),
   });
   await registry.register(
     containment.wrapModuleWithWorkspaceContainment(
@@ -1359,14 +1381,10 @@ export async function registerCoreAndBuiltinModules(deps: {
                       ...(expectedCwd ? [expectedCwd] : []),
                       ...(sessionWsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path),
                     ]);
-                    const trackedCp = sink.listCheckpoints(sessionId).find(
-                      (c) => c.id === checkpointId && c.sessionId === sessionId && c.commitSha.toLowerCase() === commitSha,
-                    );
                     const requestedDirs = rawCwd ? await resolveCheckpointFolders(rawCwd, sessionFolders, gitOptions) : [];
                     if (requestedDirs.length === 0) throw notAllowed('The chat doesn\'t work in that folder.');
-                    if (!trackedCp) {
-                      throw new Error('This chat has no such checkpoint.');
-                    }
+                    await daemonCtx.checkpointLists.look(sessionId);
+                    const trackedCp = checkpointOf(sink, sessionId, (c) => c.id === checkpointId && c.commitSha.toLowerCase() === commitSha);
                     const checkpointDirs = trackedCp.repoPath
                       ? await resolveCheckpointFolders(trackedCp.repoPath, sessionFolders, gitOptions)
                       : requestedDirs;

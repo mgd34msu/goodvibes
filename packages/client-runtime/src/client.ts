@@ -1,21 +1,14 @@
-import {
-  lastChars,
-  type DaemonProtocolInfo,
-  type EventEnvelope,
-  type MessageRecord,
-  type ProtocolCompatibilityResult,
-  type SessionDetailSnapshot,
-  type WsClientFrame,
-  type WsServerFrame,
+import type {
+  EventEnvelope,
+  MessageRecord,
+  SessionDetailSnapshot,
+  WsClientFrame,
+  WsServerFrame,
 } from '@goodvibes/contracts';
 import { ANSWER_LATER_STATUS, CALL_ENDED, SOCKET_FILES_CHARS, type CallFate } from '@goodvibes/contracts/rpc-parts';
 import { isLoopbackRelayHost } from '@goodvibes/relay-protocol';
 import { callUntilAnswered, resultOf, type CallLine, type CallRequest, type WaitingCall } from './answered-call.ts';
-import {
-  checkProtocolCompatibility,
-  PROTOCOL_VERSION,
-  unrefTimer,
-} from './runtime-helpers.ts';
+import { unrefTimer } from './runtime-helpers.ts';
 import {
   WS_READY_STATE_OPEN,
   hasBrowserWindow,
@@ -43,7 +36,7 @@ import {
 } from './client-transport.ts';
 import { DeviceRemovedError, removalSaidIn } from './device-removed.ts';
 import { LateFiles } from './late-files.ts';
-import { NotReachedError } from './not-reached.ts';
+import { asNotConnected, NotReachedError } from './not-reached.ts';
 import {
   loadRelayTunnel,
   relayDialer,
@@ -112,9 +105,6 @@ import {
   type StateListener,
 } from './ws-framing.ts';
 
-const MAX_PTY_BUFFER_CHARS = 64 * 1024;
-const MAX_PTY_BUFFER_CHUNKS = 64;
-const MAX_BUFFERED_PTYS = 64;
 /** A call over a relay that was silent for longer first asks whether the line still works. */
 const RECENTLY_HEARD_MS = 5_000;
 /** How long a connection may take to answer before another one is tried beside it. */
@@ -154,7 +144,6 @@ export class GoodVibesClient {
   private pendingGapReset = false;
   private readonly deliveredDeltaLen = new Map<string, number>();
   private readonly deliveredThinkingLen = new Map<string, number>();
-  private readonly ptyBuffers = new Map<string, { chunks: string[]; chars: number }>();
   /** Loads of sessions that an event began, with the state the client had then. */
   private readonly loadsAgain = new Map<string, { readonly cursor: number; readonly load: Promise<SessionDetailSnapshot> }>();
   private readonly olderLoads = new Map<string, Promise<boolean>>();
@@ -198,10 +187,6 @@ export class GoodVibesClient {
   private connectingAgain: Promise<boolean> | undefined;
   /** Goes up when sessions asked for before must not be shown any more: after a logout, a disconnect, a change of computer. */
   private sourceEpoch = 0;
-  private stateFlushScheduled = false;
-  private stateFlushPending = false;
-  private stateFlushRafId: number | null = null;
-  private stateFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly transport: ClientTransportContext;
   private readonly options: ClientWireOptions;
 
@@ -307,107 +292,6 @@ export class GoodVibesClient {
 
   getState(): ClientRuntimeState {
     return this.transport.state;
-  }
-
-  /**
-   * Evaluate daemon protocol compatibility from `/health` or WS `hello`/`subscribed` metadata.
-   * Never blocks or disconnects v1 clients/daemons; records a non-blocking warning only when
-   * an incompatible future major protocol version is detected.
-   */
-  inspectDaemonProtocol(info: DaemonProtocolInfo | null | undefined): ProtocolCompatibilityResult {
-    const result = checkProtocolCompatibility(info, PROTOCOL_VERSION);
-    const t = this.transport;
-    const nextWarning = result.compatible ? undefined : result.reason;
-    if (
-      t.state.daemonProtocolVersion !== result.daemonProtocolVersion
-      || t.state.protocolWarning !== nextWarning
-    ) {
-      this.setState({
-        ...t.state,
-        daemonProtocolVersion: result.daemonProtocolVersion,
-        ...(nextWarning !== undefined ? { protocolWarning: nextWarning } : { protocolWarning: undefined }),
-      });
-    }
-    if (!result.compatible) {
-      try {
-        this.options.onProtocolWarning?.(result.reason, {
-          daemonProtocolVersion: result.daemonProtocolVersion,
-          clientProtocolVersion: result.clientProtocolVersion,
-        });
-      } catch {
-        // Isolate observer errors
-      }
-    }
-    return result;
-  }
-
-  /**
-   * Non-blocking `/health` protocol check against the active direct HTTP base URL.
-   * Returns `null` if on a relay route, unconfigured, or unreachable.
-   */
-  async checkHealthProtocol(signal?: AbortSignal): Promise<ProtocolCompatibilityResult | null> {
-    const base = this.resolveCurrentHttpBaseUrl();
-    if (!base) return null;
-    const fetchFn = resolveFetchImpl(this.options.fetchImpl);
-    try {
-      const res = await fetchFn(`${base}/health`, {
-        method: 'GET',
-        ...(hasBrowserWindow() ? { credentials: 'include' as RequestCredentials } : {}),
-        ...(signal ? { signal } : {}),
-      });
-      if (!res.ok) {
-        await res.body?.cancel().catch(() => {});
-        return null;
-      }
-      const parsed: unknown = await res.json().catch(() => null);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return this.inspectDaemonProtocol(undefined);
-      }
-      const rec = parsed as Record<string, unknown>;
-      return this.inspectDaemonProtocol({
-        protocolVersion: typeof rec['protocolVersion'] === 'number' ? rec['protocolVersion'] : undefined,
-        minClientProtocolVersion: typeof rec['minClientProtocolVersion'] === 'number' ? rec['minClientProtocolVersion'] : undefined,
-        version: typeof rec['version'] === 'string' ? rec['version'] : undefined,
-      });
-    } catch {
-      return null;
-    }
-  }
-
-  /** Return the bounded 64 KiB ring-buffered output for `ptyId` without subscribing to React state updates. */
-  getPtyBufferedOutput(ptyId: string): string {
-    const entry = this.ptyBuffers.get(ptyId);
-    if (!entry) return '';
-    if (entry.chunks.length > 1 || entry.chars > MAX_PTY_BUFFER_CHARS) {
-      const compacted = lastChars(entry.chunks.join(''), MAX_PTY_BUFFER_CHARS);
-      entry.chunks = compacted ? [compacted] : [];
-      entry.chars = compacted.length;
-    }
-    return entry.chunks[0] ?? '';
-  }
-
-  private appendPtyOutput(ptyId: string, chunk: string): void {
-    if (!chunk) return;
-    let entry = this.ptyBuffers.get(ptyId);
-    if (!entry) {
-      if (this.ptyBuffers.size >= MAX_BUFFERED_PTYS) {
-        const oldestKey = this.ptyBuffers.keys().next().value;
-        if (oldestKey !== undefined) this.ptyBuffers.delete(oldestKey);
-      }
-      entry = { chunks: [], chars: 0 };
-      this.ptyBuffers.set(ptyId, entry);
-    } else {
-      // Refresh LRU order
-      this.ptyBuffers.delete(ptyId);
-      this.ptyBuffers.set(ptyId, entry);
-    }
-    entry.chunks.push(chunk);
-    entry.chars += chunk.length;
-    if (entry.chunks.length > MAX_PTY_BUFFER_CHUNKS || entry.chars > MAX_PTY_BUFFER_CHARS * 2) {
-      const compacted = lastChars(entry.chunks.join(''), MAX_PTY_BUFFER_CHARS);
-      entry.chunks = compacted ? [compacted] : [];
-      entry.chars = compacted.length;
-    }
   }
 
   get isClosed(): boolean {
@@ -553,8 +437,7 @@ export class GoodVibesClient {
       const reconnectAttempt = this.connect();
       const attemptGen = t.connectGen;
       void reconnectAttempt.catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        scheduleReconnectAfterFailure(t, attemptGen, msg);
+        scheduleReconnectAfterFailure(t, attemptGen, asNotConnected(err));
       });
     }
   }
@@ -569,63 +452,13 @@ export class GoodVibesClient {
     return () => { this.eventListeners.delete(fn); };
   }
 
-  private cancelScheduledStateFlush(): void {
-    if (this.stateFlushRafId !== null) {
-      if (typeof globalThis.cancelAnimationFrame === 'function') {
-        globalThis.cancelAnimationFrame(this.stateFlushRafId);
-      }
-      this.stateFlushRafId = null;
-    }
-    if (this.stateFlushTimer !== null) {
-      clearTimeout(this.stateFlushTimer);
-      this.stateFlushTimer = null;
-    }
-    this.stateFlushScheduled = false;
-  }
-
-  private flushPendingState(): void {
-    this.stateFlushScheduled = false;
-    if (!this.stateFlushPending) return;
-    this.stateFlushPending = false;
-    if (this.transport.disposed) return;
-    const latest = this.transport.state;
-    for (const fn of [...this.listeners]) {
-      if (this.listeners.has(fn)) fn(latest);
-    }
-  }
-
-  private setState(state: ClientRuntimeState, immediate = false): void {
+  private setState(state: ClientRuntimeState): void {
     // The service that answers next is not the one that was ending.
     const next = state.endsAfter !== undefined && state.connection !== 'connected' ? { ...state, endsAfter: undefined } : state;
     if (next.connection !== this.transport.state.connection) this.options.onBeforeNews?.();
     this.transport.state = next;
-    const mode = this.options.stateFlushMode ?? 'sync';
-    if (immediate || mode === 'sync') {
-      this.cancelScheduledStateFlush();
-      this.stateFlushPending = false;
-      for (const fn of [...this.listeners]) {
-        if (this.listeners.has(fn)) fn(next);
-      }
-      return;
-    }
-    this.stateFlushPending = true;
-    if (this.stateFlushScheduled) return;
-    this.stateFlushScheduled = true;
-    if (mode === 'microtask') {
-      queueMicrotask(() => this.flushPendingState());
-      return;
-    }
-    if (typeof globalThis.requestAnimationFrame === 'function') {
-      this.stateFlushRafId = globalThis.requestAnimationFrame(() => {
-        this.stateFlushRafId = null;
-        this.flushPendingState();
-      });
-    } else {
-      this.stateFlushTimer = setTimeout(() => {
-        this.stateFlushTimer = null;
-        this.flushPendingState();
-      }, 16);
-      unrefTimer(this.stateFlushTimer);
+    for (const fn of [...this.listeners]) {
+      if (this.listeners.has(fn)) fn(next);
     }
   }
 
@@ -837,28 +670,12 @@ export class GoodVibesClient {
     const t = this.transport;
     if (frame.kind !== 'pong' && !(frame.kind === 'event' && PIECES.has(frame.envelope?.event?.type))) this.options.onBeforeNews?.();
     switch (frame.kind) {
-      case 'hello':
-      case 'subscribed': {
-        this.inspectDaemonProtocol({
-          protocolVersion: frame.protocolVersion,
-          minClientProtocolVersion: frame.minClientProtocolVersion,
-          version: frame.version,
-        });
-        break;
-      }
       case 'snapshot': {
-        if (frame.protocolVersion !== undefined || frame.minClientProtocolVersion !== undefined) {
-          this.inspectDaemonProtocol({
-            protocolVersion: frame.protocolVersion,
-            minClientProtocolVersion: frame.minClientProtocolVersion,
-          });
-        }
         const isAfterGap = this.pendingGapReset;
         this.pendingGapReset = false;
         t.snapshotResyncInFlight = false;
         this.deliveredDeltaLen.clear();
         this.deliveredThinkingLen.clear();
-        this.ptyBuffers.clear();
         this.loadsAgain.clear();
         this.setState(applyShellSnapshot(t.state, frame.snapshot, isAfterGap));
         if (this.lastOpened !== undefined && this.isBehind(this.lastOpened) && !this.loadsAgain.has(this.lastOpened)) this.loadAgain(this.lastOpened);
@@ -898,45 +715,20 @@ export class GoodVibesClient {
         }
         const { envelope, lacking } = withTextsHere(t.state, frame.envelope);
         const ev = envelope.event;
-        const trackPtyInState = this.options.trackPtyOutputInState === true;
 
-        if (ev.type === 'pty.output') {
+        if (ev.type === 'pty.output' || ev.type === 'pty.exited') {
           if (!isDuplicateDurable) {
-            this.appendPtyOutput(ev.ptyId, ev.chunk);
+            // Whoever shows the terminal hears of it. Nothing of it is in the state, so nothing else is drawn again.
+            if (frame.envelope.seq > t.state.cursor) t.state = { ...t.state, cursor: frame.envelope.seq };
+            this.dispatchEventToListeners(frame.envelope);
           }
-          if (!trackPtyInState) {
-            if (!isDuplicateDurable && frame.envelope.seq > t.state.cursor) {
-              // Advance cursor silently so reconnect `sinceSeq` stays accurate without triggering React re-renders.
-              t.state = { ...t.state, cursor: frame.envelope.seq };
-            }
-            if (!isDuplicateDurable) {
-              this.dispatchEventToListeners(frame.envelope);
-            }
-            break;
-          }
-        } else if (ev.type === 'pty.exited') {
-          if (!isDuplicateDurable) {
-            this.ptyBuffers.delete(ev.ptyId);
-          }
-          if (!trackPtyInState && !getOwn(t.state.ptyOutputById, ev.ptyId) && !getOwn(t.state.ptyTotalLenById, ev.ptyId)) {
-            if (!isDuplicateDurable && frame.envelope.seq > t.state.cursor) {
-              t.state = { ...t.state, cursor: frame.envelope.seq };
-            }
-            if (!isDuplicateDurable) {
-              this.dispatchEventToListeners(frame.envelope);
-            }
-            break;
-          }
+          break;
         }
 
         const prevMessages = ev.type === 'session.deleted' || ev.type === 'session.rewound'
           ? getOwn(t.state.messagesBySession, ev.sessionId)
           : undefined;
-        const eventState = applyEnvelope(
-          t.state,
-          envelope,
-          trackPtyInState ? { trackPtyOutputInState: true } : undefined,
-        );
+        const eventState = applyEnvelope(t.state, envelope);
         const withItsFiles = ev.type === 'message.upserted'
           ? this.withFiles(eventState, ev.message.sessionId)
           : ev.type === 'turn.tool_result' || ev.type === 'turn.files' ? this.withFiles(eventState, ev.sessionId) : eventState;
@@ -999,7 +791,7 @@ export class GoodVibesClient {
         break;
       }
       case 'error':
-        this.setState({ ...t.state, lastError: `${frame.code}: ${frame.message}` });
+        // What it answers to a message it can't use. It says nothing of the connection.
         break;
     }
   }
@@ -1503,7 +1295,7 @@ export class GoodVibesClient {
     if (t.closed || this.sourceEpoch !== epoch) return false;
     const nextState = this.withFiles(applyOlderMessages(t.state, detail, before), sessionId);
     if (nextState === t.state) return false;
-    this.setState(nextState, true);
+    this.setState(nextState);
     return true;
   }
 
@@ -1608,31 +1400,16 @@ export class GoodVibesClient {
           signal,
         }).then(
           async (res) => {
-            if (
-              signal.aborted
+            await res.body?.cancel().catch(() => {});
+            return !res.ok
+              || signal.aborted
               || t.closed
               || t.disposed
               || t.connectGen !== resumeGen
               || t.sseAbort !== activeSseAbort
               || activeSseAbort.signal.aborted
-            ) {
-              await res.body?.cancel().catch(() => {});
-              return { ok: false };
-            }
-            if (!res.ok) {
-              await res.body?.cancel().catch(() => {});
-              return { ok: false };
-            }
-            const parsed: unknown = await res.json().catch(() => null);
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-              const rec = parsed as Record<string, unknown>;
-              this.inspectDaemonProtocol({
-                protocolVersion: typeof rec['protocolVersion'] === 'number' ? rec['protocolVersion'] : undefined,
-                minClientProtocolVersion: typeof rec['minClientProtocolVersion'] === 'number' ? rec['minClientProtocolVersion'] : undefined,
-                version: typeof rec['version'] === 'string' ? rec['version'] : undefined,
-              });
-            }
-            return { ok: true, connection: { kind: 'existing' as const } };
+              ? { ok: false }
+              : { ok: true, connection: { kind: 'existing' as const } };
           },
           () => ({ ok: false }),
         );
@@ -1715,22 +1492,23 @@ export class GoodVibesClient {
         signal: resumeAbort.signal,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
       if (t.activeRaceAbort === abortThisResume) {
         t.activeRaceAbort = null;
       }
       if (!resumeAbort.signal.aborted && !t.closed && !t.disposed && t.connectGen === resumeGen) {
+        const lastError = asNotConnected(err);
         let reconnectGen = resumeGen;
         if (hasLiveTransportForReconnectGuard(t)) {
           // Existing half-open transport failed its wake probe and all replacement routes failed:
           // tear down the confirmed-dead transport so reconnect is not suppressed and state cannot stick in 'connected'.
-          cleanupActiveTransport(t, msg);
+          cleanupActiveTransport(t, lastError.message);
           reconnectGen = t.connectGen;
-          this.setState({ ...t.state, connection: 'disconnected', lastError: msg });
+          this.setState({ ...t.state, connection: 'disconnected', lastError });
         }
-        scheduleReconnectAfterFailure(t, reconnectGen, msg);
+        scheduleReconnectAfterFailure(t, reconnectGen, lastError);
       } else {
-        scheduleReconnectAfterFailure(t, resumeGen, msg);
+        // It was stopped, which is no reason for a person to read
+        scheduleReconnectAfterFailure(t, resumeGen);
       }
       throw err;
     } finally {
@@ -1780,12 +1558,12 @@ export class GoodVibesClient {
           detachRelayTunnel(t, 'sse-open-failed');
         }
         if (!t.closed && !t.disposed && t.connectGen === adoptGen) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const lastError = asNotConnected(err);
           t.routeSelector.markFailed(getRouteKey(conn.route), {
-            reason: msg,
+            reason: lastError.message,
             environmentId: this.environmentId,
           });
-          scheduleReconnectAfterFailure(t, adoptGen, msg);
+          scheduleReconnectAfterFailure(t, adoptGen, lastError);
         }
         throw err;
       }
@@ -1797,16 +1575,16 @@ export class GoodVibesClient {
       try {
         adoptConnectedWebSocket(t, conn.ws, conn.route);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const lastError = asNotConnected(err);
         t.routeSelector.markFailed(getRouteKey(conn.route), {
-          reason: msg,
+          reason: lastError.message,
           environmentId: this.environmentId,
         });
         if (!t.closed && !t.disposed && t.connectGen === adoptGen) {
-          this.setState({ ...t.state, connection: 'disconnected', lastError: msg });
-          scheduleReconnectAfterFailure(t, adoptGen, msg);
+          this.setState({ ...t.state, connection: 'disconnected', lastError });
+          scheduleReconnectAfterFailure(t, adoptGen, lastError);
         }
-        throw err;
+        throw lastError;
       }
       return conn.route;
     }
@@ -1816,16 +1594,16 @@ export class GoodVibesClient {
       try {
         adoptConnectedSse(t, conn.response, conn.abort, conn.route);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const lastError = asNotConnected(err);
         t.routeSelector.markFailed(getRouteKey(conn.route), {
-          reason: msg,
+          reason: lastError.message,
           environmentId: this.environmentId,
         });
         if (!t.closed && !t.disposed && t.connectGen === adoptGen) {
-          this.setState({ ...t.state, connection: 'disconnected', lastError: msg });
-          scheduleReconnectAfterFailure(t, adoptGen, msg);
+          this.setState({ ...t.state, connection: 'disconnected', lastError });
+          scheduleReconnectAfterFailure(t, adoptGen, lastError);
         }
-        throw err;
+        throw lastError;
       }
       return conn.route;
     }
@@ -1851,19 +1629,19 @@ export class GoodVibesClient {
     this.authToken = undefined;
     t.relayOptions = undefined;
     this.boundEndpointKeys = new Set();
-    this.ptyBuffers.clear();
     this.lateFiles.clear();
     this.teardownTransport(reason);
     t.reconnectAttempt = 0;
     t.hasOpenedWsOnce = false;
-    this.setState(next, true);
+    this.setState(next);
   }
 
-  private endAsRemoved({ message, serviceId = this.transport.state.serviceId }: DeviceRemovedError, connectGen: number): void {
+  private endAsRemoved(removal: DeviceRemovedError, connectGen: number): void {
     const t = this.transport;
+    const { message, serviceId = t.state.serviceId } = removal;
     // Of a connection that was replaced since, with another key it may be
     if (t.closed || t.disposed || t.connectGen !== connectGen) return;
-    this.leaveService(message, { ...createInitialClientState(), serviceId, isRemoved: true, lastError: message });
+    this.leaveService(message, { ...createInitialClientState(), serviceId, isRemoved: true, lastError: removal });
   }
 
   private signInToEnd(): SignInToEnd | undefined {
@@ -1890,7 +1668,7 @@ export class GoodVibesClient {
 
   disconnect(): void {
     this.teardownTransport('Client disconnected');
-    this.setState({ ...this.transport.state, connection: 'disconnected' }, true);
+    this.setState({ ...this.transport.state, connection: 'disconnected' });
   }
 
   /**
@@ -1907,10 +1685,9 @@ export class GoodVibesClient {
     this.boundEndpointKeys = new Set();
     t.routeSelector = new MultiRouteSelector();
     t.activeRoute = null;
-    this.ptyBuffers.clear();
     this.lateFiles.clear();
     this.teardownTransport('Client disposed');
-    this.setState({ ...t.state, connection: 'disconnected' }, true);
+    this.setState({ ...t.state, connection: 'disconnected' });
     this.listeners.clear();
     this.eventListeners.clear();
   }

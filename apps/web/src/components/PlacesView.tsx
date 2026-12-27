@@ -122,6 +122,7 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
         <RemoteAccess
           {...part}
           changes={state.listChanges?.devices}
+          addressChanges={state.listChanges?.allowedOrigins}
           accessKeyChanges={state.listChanges?.accessKeys}
           savedKeyChanges={state.listChanges?.savedKeys}
           onError={tellError}

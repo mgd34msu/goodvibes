@@ -66,7 +66,7 @@ import { LentDeviceSchema } from './lent-devices.ts';
 import { lateAnswerLine, OTHER_DEVICE_ASKED } from './phone-command-store.ts';
 import { ProjectFiles } from './project-files.ts';
 import { PROJECT_PLACES_SETTING } from './project-places.ts';
-import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
+import { ALLOWED_ORIGINS_SETTING, originOf, parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
 import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './work-project.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
@@ -1357,7 +1357,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           }
         }
       }
-      if (p.key === 'remote.allowedOrigins') {
+      if (p.key === ALLOWED_ORIGINS_SETTING) {
         if (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string')) {
           throw new Error('remote.allowedOrigins must be an array of origin strings');
         }
@@ -1366,6 +1366,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             throw new Error(`Overbroad wildcard origin refused: "${entry}"`);
           }
         }
+        valueToStore = [...new Set(p.value.map((entry) => originOf(entry) ?? entry))];
       }
       if (p.key === TUNNEL_HOSTNAME_SETTING) {
         if (p.value !== null && typeof p.value !== 'string') {

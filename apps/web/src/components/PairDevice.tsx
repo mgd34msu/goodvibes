@@ -3,9 +3,10 @@ import { useRef, useState, type ReactNode } from 'react';
 import { QrCode } from 'lucide-react';
 import { makePairingCode, PAIRING_WORDS, type GoodVibesClient, type PairingCode, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { usePlaceState } from '../lib/page-place.ts';
-import { addressForLinks, assessPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
+import { assessPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { useLinkAddress } from '../lib/use-link-address.ts';
 import { AS_TYPED, Field, WARNING } from './FormField.tsx';
 import { ShownOnce } from './ShownOnce.tsx';
 
@@ -28,16 +29,18 @@ export function PairDevice({ client, call, onNotify, children }: {
     setTyped(undefined);
     setMade(undefined);
   });
-  const address = typed ?? addressForLinks(client);
+  const known = useLinkAddress(client);
+  const address = typed ?? known;
   const { origin, posture, warning } = assessPairingOrigin(address);
   const drop = (): void => {
     wanted.current += 1;
     setMade(undefined);
   };
   const make = (): Promise<boolean> => act(async () => {
-    const baseUrl = savePairingOrigin(origin, client) ?? origin;
+    // One that was found can be another one the next time
+    if (typed !== undefined) savePairingOrigin(origin, client);
     const turn = ++wanted.current;
-    const code = await makePairingCode(call, baseUrl, mayDoAll);
+    const code = await makePairingCode(call, origin, mayDoAll);
     if (wanted.current === turn) setMade(code);
     return PAIRING_WORDS.code;
   });

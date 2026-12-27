@@ -71,7 +71,15 @@ export interface RawCheckpointRowWithGroup {
   readonly commit_sha: string;
   readonly label: string;
   readonly created_at: number;
+  /**
+   * Why it can't be gone back to. A `cleared` one is not in Git any more, and can be again when its repository was put in
+   * place once more. Of a `broken` one something was lost for good. The row stays: it counts for the number of the next one.
+   */
+  readonly gone?: 'cleared' | 'broken' | null;
 }
+
+/** The checkpoints of a chat that can be gone back to, the newest first. */
+export const CHECKPOINTS_OF_CHAT_SQL = 'SELECT * FROM checkpoints WHERE session_id = ? AND gone IS NULL ORDER BY created_at DESC';
 
 /** Why a reply failed also stands at the end of its text. Up to 4.4.0 both had the answer of the provider as it came. */
 function whyItFailed({ content, error }: RawMessageRowWithTree): Pick<MessageRecord, 'content' | 'error'> {

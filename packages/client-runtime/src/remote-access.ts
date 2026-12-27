@@ -79,7 +79,7 @@ export const PAIRING_WORDS = {
 } as const;
 
 /** Where another device opens this computer, as it was typed or as this app reaches it. Undefined when it is no such address. */
-export function addressForDevices(typed: string): { readonly address: string; readonly warning?: string | undefined } | undefined {
+export function addressForDevices(typed: string): { readonly address: string; readonly isOnlyHere: boolean; readonly warning?: string | undefined } | undefined {
   const text = typed.trim().replace(/^ws(?=s?:\/\/)/i, 'http');
   if (!URL.canParse(text)) return undefined;
   const { protocol, username, password, origin, hostname, pathname } = new URL(text);
@@ -87,8 +87,17 @@ export function addressForDevices(typed: string): { readonly address: string; re
   const isOnlyHere = isLoopbackHostName(hostname) || /^(127\.[\d.]+|0\.0\.0\.0|\[::\]|.*\.localhost)$/i.test(hostname);
   return {
     address: `${origin}${pathname.replace(/\/ws\/?$/i, '').replace(/\/+$/, '')}`,
+    isOnlyHere,
     warning: isOnlyHere ? PAIRING_WORDS.onlyHere : protocol === 'http:' ? PAIRING_WORDS.withoutEncryption : undefined,
   };
+}
+
+/** Where other devices open this computer, the best address first. `reached` is the one this app has it at, which is one of them unless it leads every device to itself. */
+export async function readDeviceAddresses(call: ProgramRpcCall, reached: string): Promise<readonly string[]> {
+  const { addresses } = await call('daemon.addresses', {}) as { readonly addresses: readonly string[] };
+  const own = addressForDevices(reached);
+  if (!own || own.isOnlyHere) return addresses;
+  return [...new Set([...addresses.filter((address) => address.startsWith('https:')), own.address, ...addresses])];
 }
 
 export const aboutRemovingDevice = (name: string): string => `"${name}" is signed out at once, and its codes for the relay end. To use it again, pair it again.`;

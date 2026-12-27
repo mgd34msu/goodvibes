@@ -678,7 +678,7 @@ describe('150ms deterministic resume replacement racing', () => {
 
     // Fire remaining 4850ms probe timeout -> aborts hanging probe and rejects cleanly
     expect(timerHanging.fireAll()).toBe(1);
-    await expect(hangingRaceP).rejects.toThrow(/timed out after 5000ms/i);
+    await expect(hangingRaceP).rejects.toThrow("GoodVibes can't be reached at the moment");
     expect(hangingAborted).toBe(true);
   });
 });
@@ -1063,7 +1063,7 @@ describe('Lossless wire ID compaction and what GoodVibesClient takes in', () => 
 
       // Verify adopted WS has an error listener updating lastError cleanly
       (lanWs as unknown as { emit(t: string, e: unknown): void }).emit('error', {});
-      expect(client.getState().lastError).toBe("GoodVibes can't be reached at the moment");
+      expect(client.getState().lastError?.message).toBe("GoodVibes can't be reached at the moment");
 
       client.disconnect();
     } finally {
@@ -1256,9 +1256,9 @@ describe('Lossless wire ID compaction and what GoodVibesClient takes in', () => 
     expect(envs.map((e) => e.environmentId)).toEqual(['workstation', 'laptop', 'staging']);
     expect(envs.find((e) => e.environmentId === 'laptop')?.powerState).toBe('sleeping');
 
-    // resumeAll() skips sleeping laptop cleanly
+    // resumeActive() skips sleeping laptop cleanly
     const resumeTimer = new FakeResumeTimer();
-    const resumePromise = pool.resumeAll({ resumeReplacementAfterMs: 150, timer: resumeTimer });
+    const resumePromise = pool.resumeActive({ resumeReplacementAfterMs: 150, timer: resumeTimer });
     resumeTimer.fireAll();
     const resumeResults = await resumePromise;
     expect(resumeResults['laptop']?.skipped).toBe(true);
@@ -1449,7 +1449,7 @@ describe('Lossless wire ID compaction and what GoodVibesClient takes in', () => 
     const relayResumeP = relayClient.resume({ resumeReplacementAfterMs: 10, timer: relayTimer });
     await Promise.resolve();
     relayTimer.fireAll();
-    await expect(relayResumeP).rejects.toThrow(/SSE connection failed \(500\)/);
+    await expect(relayResumeP).rejects.toThrow('GoodVibes answers with an error and is tried again by itself');
     expect(closedReason).toBe('sse-open-failed');
     expect(relaySelector.getRouteHealth(getRouteKey(relayRoute))?.consecutiveFailures).toBe(1);
     relayClient.disconnect();

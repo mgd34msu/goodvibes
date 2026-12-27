@@ -118,12 +118,17 @@ describe('ShareLinkStore', () => {
       expect(r1.ok).toBe(true);
       if (r1.ok) expect(r1.link.usesCount).toBe(1);
 
-      const r2 = store.redeemShareLink({ token, passcode: 'correct-horse-42' });
+      const r2 = store.redeemShareLink({ token, passcode: 'correct-horse-42', openingId: 'one-browser' });
       expect(r2.ok).toBe(true);
       if (r2.ok) expect(r2.link.usesCount).toBe(2);
 
       // 3rd redemption is rejected as exhausted
       expect(store.redeemShareLink({ token, passcode: 'correct-horse-42' })).toEqual({ ok: false, reason: 'exhausted' });
+
+      // Only the browser that asks again for want of an answer gets the one it was let in with, and not without the passcode
+      expect(store.redeemShareLink({ token, passcode: 'correct-horse-42', openingId: 'one-browser' })).toEqual(r2);
+      expect(store.redeemShareLink({ token, passcode: 'correct-horse-42', openingId: 'another' })).toEqual({ ok: false, reason: 'exhausted' });
+      expect(store.redeemShareLink({ token, openingId: 'one-browser' })).toEqual({ ok: false, reason: 'passcode_required' });
 
       // Expiry check
       const expLink = store.createShareLink({

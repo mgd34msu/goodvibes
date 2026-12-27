@@ -37,8 +37,8 @@ function isRenamed(...given: Parameters<Rename>): boolean {
  * Has what is at two paths on one disk change places in one step, folders too: at no moment is one of them missing. Says
  * whether that was possible. Nothing has changed when it was not.
  */
-export function exchangePaths(one: string, other: string): boolean {
-  const path = (text: string): Uint8Array => Buffer.from(`${text}\0`);
+export function exchangePaths(one: string | Buffer, other: string | Buffer): boolean {
+  const path = (text: string | Buffer): Uint8Array => (typeof text === 'string' ? Buffer.from(`${text}\0`) : Buffer.concat([text, Buffer.alloc(1)]));
   return isRenamed(NO_FOLDER, path(one), NO_FOLDER, path(other), BOTH_WAYS);
 }
 

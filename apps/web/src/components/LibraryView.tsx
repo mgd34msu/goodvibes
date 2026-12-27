@@ -461,7 +461,7 @@ export function LibraryView(props: {
             ['templates', 'Templates', FileText],
             ['bookmarks', 'Bookmarks', Bookmark],
           ] as const).filter(([id]) => isHere(id)).map(([id, label, Icon]) => (
-            <button key={id} type="button" className={`gv-btn ${tab === id ? 'gv-btn-accent' : ''}`} onClick={() => setTab(id)}>
+            <button key={id} type="button" className={`gv-btn ${tab === id ? 'gv-btn-accent' : ''}`} aria-pressed={tab === id} onClick={() => setTab(id)}>
               <Icon size={13} /> {label}
             </button>
           ))}
@@ -908,7 +908,7 @@ export function LibraryView(props: {
               <div className="gv-card">
                 <strong>Add Bookmark</strong>
                 <input className="gv-input" placeholder="Title" value={bmTitle} onChange={(e) => setBmTitle(e.target.value)} />
-                <input className="gv-input" placeholder="https://..." value={bmUrl} onChange={(e) => setBmUrl(e.target.value)} />
+                <input className="gv-input" placeholder="https://..." aria-label="Address" value={bmUrl} onChange={(e) => setBmUrl(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"

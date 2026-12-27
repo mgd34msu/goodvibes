@@ -1,11 +1,13 @@
-import { createContext, memo, useContext, useMemo, useState } from 'react';
+import { createContext, memo, useContext, useMemo, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Image as ImageIcon } from 'lucide-react';
 import { codeFence, endsCode, type CodeFence } from '@goodvibes/contracts/code-fence';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
-import { HighlightedCodeBlock } from '../lib/syntax.tsx';
+import { LateParts, type LatePart } from '../lib/late-parts.tsx';
+import { markdownParts, withDefinitions, type MarkdownPart, type MarkdownParts } from '../lib/markdown-parts.ts';
+import { CODE_LINE_PX, HighlightedCodeBlock } from '../lib/syntax.tsx';
 
 const SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/=\s]+$/i;
 const SAFE_ATTACHMENT_IMAGE_MIME_RE = /^image\/(?:png|jpeg|jpg|gif|webp|avif|bmp)$/i;
@@ -191,6 +193,8 @@ export function splitStreamingMarkdownBlocks(content: string): StreamingMarkdown
 interface MarkdownRenderMode {
   readonly live: boolean;
   readonly deferHighlight: boolean;
+  /** What a list counts on from that stands at the beginning of a part of a long text. */
+  readonly firstNumber?: number | undefined;
 }
 
 const DEFAULT_RENDER_MODE: MarkdownRenderMode = { live: false, deferHighlight: false };
@@ -243,16 +247,30 @@ const MARKDOWN_COMPONENTS: Components = {
   code({ className, children }) {
     return <MarkdownCode className={className}>{children}</MarkdownCode>;
   },
+  ol({ node, start, className, children }) {
+    return <NumberedList isFirst={node?.position?.start.offset === 0} start={start} className={className}>{children}</NumberedList>;
+  },
 };
+
+function NumberedList({ isFirst, start, className, children }: {
+  readonly isFirst: boolean;
+  readonly start: number | undefined;
+  readonly className: string | undefined;
+  readonly children?: ReactNode;
+}) {
+  const { firstNumber } = useContext(LiveMarkdownContext);
+  return <ol start={isFirst ? firstNumber ?? start : start} className={className}>{children}</ol>;
+}
 
 const MemoMarkdownBlock = memo(function MemoMarkdownBlock(props: {
   readonly content: string;
   readonly live: boolean;
   readonly deferHighlight: boolean;
+  readonly firstNumber?: number | undefined;
 }) {
   const mode = useMemo<MarkdownRenderMode>(
-    () => ({ live: props.live, deferHighlight: props.deferHighlight }),
-    [props.live, props.deferHighlight],
+    () => ({ live: props.live, deferHighlight: props.deferHighlight, firstNumber: props.firstNumber }),
+    [props.live, props.deferHighlight, props.firstNumber],
   );
   return (
     <LiveMarkdownContext.Provider value={mode}>
@@ -267,20 +285,82 @@ const MemoMarkdownBlock = memo(function MemoMarkdownBlock(props: {
   );
 });
 
-export const MarkdownMessage = memo(function MarkdownMessage(props: {
+const heights = new WeakMap<MarkdownPart, number>();
+/** About how high a part gets: its width is that of the chat, or of a phone. */
+function heightOf(part: MarkdownPart): number {
+  const known = heights.get(part);
+  if (known !== undefined) return known;
+  const columns = Math.min(700, (globalThis.innerWidth ?? 1280) - 60) / 7.4;
+  let height = part.language === undefined ? 0 : 58;
+  let chars = 0;
+  let isCode = part.language !== undefined;
+  const endParagraph = (): void => {
+    height += Math.ceil(chars / columns) * 27;
+    chars = 0;
+  };
+  // A picture in the text has a long address.
+  for (const line of part.text.replace(/\]\(data:[^)]*\)/g, '').split('\n')) {
+    if (part.language === undefined && /^ {0,3}(?:```|~~~)/.test(line)) {
+      endParagraph();
+      isCode = !isCode;
+      if (isCode) height += 80;
+    } else if (isCode) height += CODE_LINE_PX;
+    else if (!line.trim()) {
+      endParagraph();
+      height += 12;
+    } else if (/^[ \t]*(?:[-*+|#>]|\d{1,9}[.)])/.test(line)) {
+      endParagraph();
+      chars = line.length;
+      if (line.startsWith('|')) height += 13;
+    } else chars += line.length + 1;
+  }
+  endParagraph();
+  heights.set(part, height);
+  return height;
+}
+
+/** One of the parts of a very long text. */
+const LongMarkdownPart = memo(function LongMarkdownPart({ part, all, isWritten }: {
+  readonly part: MarkdownPart;
+  readonly all: MarkdownParts;
+  readonly isWritten: boolean;
+}) {
+  const text = useMemo(() => withDefinitions(part, all.definitions), [part, all.definitions]);
+  if (part.language !== undefined) {
+    return <HighlightedCodeBlock code={text} language={part.language || undefined} autoDetect={!isWritten} deferHighlight={isWritten} />;
+  }
+  return isWritten && part.firstNumber === undefined
+    ? <GrowingMarkdown content={text} />
+    : <MemoMarkdownBlock content={text} live={isWritten} deferHighlight={isWritten} firstNumber={part.firstNumber} />;
+}, (before, now) => before.part === now.part && before.isWritten === now.isWritten
+  && (before.all.definitions === now.all.definitions || (before.all.definitions.size === 0 && now.all.definitions.size === 0)));
+
+/** Shorter texts are never drawn in parts. */
+const SHORT_CHARS = 10_000;
+
+export const MarkdownMessage = memo(function MarkdownMessage({ content, streaming: isWritten = false }: {
   readonly content: string;
   readonly streaming?: boolean | undefined;
 }) {
-  const isStreaming = Boolean(props.streaming);
-  const split = useMemo(
-    () => (isStreaming ? splitStreamingMarkdownBlocks(props.content) : null),
-    [isStreaming, props.content],
-  );
+  const before = useRef<MarkdownParts>(undefined);
+  const all = useMemo(() => (content.length > SHORT_CHARS ? markdownParts(content, before.current) : undefined), [content]);
+  before.current = all;
+  const late = useMemo(() => (all && (all.parts.length > 1 || all.parts[0]?.language !== undefined)
+    ? all.parts.map((part, i): LatePart => ({
+      key: part.at,
+      text: part.text,
+      height: heightOf(part),
+      goesOn: part.goesOn,
+      content: <LongMarkdownPart part={part} all={all} isWritten={isWritten && i === all.parts.length - 1} />,
+    }))
+    : undefined), [all, isWritten]);
+  if (late) return <LateParts parts={late} isGrowing={isWritten} />;
+  return isWritten ? <GrowingMarkdown content={content} /> : <MemoMarkdownBlock content={content} live={false} deferHighlight={false} />;
+});
 
-  if (!isStreaming || !split) {
-    return <MemoMarkdownBlock content={props.content} live={false} deferHighlight={false} />;
-  }
-
+/** A text that is still being written: what is finished of it isn't read again with every word. */
+function GrowingMarkdown({ content }: { readonly content: string }) {
+  const split = useMemo(() => splitStreamingMarkdownBlocks(content), [content]);
   return (
     <>
       {split.completed.map((block, idx) => (
@@ -295,4 +375,4 @@ export const MarkdownMessage = memo(function MarkdownMessage(props: {
       )}
     </>
   );
-});
+}

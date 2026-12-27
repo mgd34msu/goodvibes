@@ -92,6 +92,7 @@ export function ProgramModelPicker(props: {
       key={key}
       type="button"
       className={`gv-nav-item ${isSelected ? 'active' : ''}`}
+      aria-current={isSelected ? 'true' : undefined}
       onClick={() => select(modelId)}
     >
       <span className="gv-truncate">{label}</span>
@@ -207,6 +208,7 @@ export function ProgramModelPicker(props: {
                       key={row.value ?? ''}
                       type="button"
                       className={`gv-btn ${row.isOn ? 'gv-btn-accent' : ''}`}
+                      aria-pressed={row.isOn}
                       disabled={thinking.blocked !== undefined}
                       title={thinking.blocked ?? row.detail}
                       onClick={() => onChooseOption(thinking.id, row.value)}

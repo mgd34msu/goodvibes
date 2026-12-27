@@ -84,6 +84,7 @@ import {
   type CodemodeJournalEntry,
   type CodemodeRunRecord,
   type CodemodeRunStatus,
+  type CopiedHome,
   type DriverId,
   type DriverStatusRecord,
   type EventEnvelope,
@@ -315,6 +316,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private previewTargets: PreviewTargetRecord[] = [];
   private driverStatuses: DriverStatusRecord[] = [];
   private failedModules: FailedModule[] = [];
+  private copiedHome: CopiedHome | undefined;
   private endsAfter: string | undefined;
   readonly serviceId: string | undefined;
   readonly computerName: () => string | undefined;
@@ -1118,6 +1120,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.failedModules = modules;
   }
 
+  setCopiedHome(copiedHome: CopiedHome | undefined): void {
+    this.copiedHome = copiedHome;
+  }
+
   /** GoodVibes was told to end, and still works until something is over: for what it waits, as a sentence. */
   setEndsAfter(waitsFor: string): void {
     this.endsAfter = waitsFor;
@@ -1775,6 +1781,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         ).run(c.id, c.sessionId, c.turnId ?? null, c.groupId ?? null, c.repoPath ?? null, c.projectId ?? null, c.refName, c.commitSha, c.label, c.createdAt);
         break;
       }
+      case 'checkpoints.updated':
+        this.db.query("UPDATE checkpoints SET gone = CASE WHEN id IN (SELECT value FROM json_each(?)) THEN NULL ELSE COALESCE(gone, 'cleared') END WHERE session_id = ?")
+          .run(JSON.stringify(event.checkpoints.map(({ id }) => id)), event.sessionId);
+        break;
       case 'turn.suspended':
         this.db.query("UPDATE sessions SET status = 'suspended', active_turn_id = NULL, updated_at = ? WHERE id = ? AND status != 'closed'")
           .run(now, event.sessionId);
@@ -1830,6 +1840,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'settings.program_accounts':
       case 'settings.driver_statuses':
       case 'settings.failed_modules':
+      case 'settings.copied_home':
       case 'service.ending':
         break;
     }
@@ -2812,10 +2823,41 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     }));
   }
 
+  /** Those that can be gone back to, the newest first. */
   listCheckpoints(sessionId: string): CheckpointRecord[] {
-    return this.db.query<treeDurable.RawCheckpointRowWithGroup, [string]>(
-      'SELECT * FROM checkpoints WHERE session_id = ? ORDER BY created_at DESC',
-    ).all(sessionId).map(treeDurable.rowToCheckpointWithGroup);
+    return this.db.query<treeDurable.RawCheckpointRowWithGroup, [string]>(treeDurable.CHECKPOINTS_OF_CHAT_SQL)
+      .all(sessionId).map(treeDurable.rowToCheckpointWithGroup);
+  }
+
+  /** Also those that are gone, with why. */
+  listAllCheckpoints(sessionId: string): Array<{ readonly checkpoint: CheckpointRecord; readonly gone: 'cleared' | 'broken' | undefined }> {
+    return this.db.query<treeDurable.RawCheckpointRowWithGroup, [string]>('SELECT * FROM checkpoints WHERE session_id = ? ORDER BY created_at DESC')
+      .all(sessionId).map((row) => ({ checkpoint: treeDurable.rowToCheckpointWithGroup(row), gone: row.gone ?? undefined }));
+  }
+
+  /** The number that the next checkpoint of a chat gets in its name. */
+  nextCheckpointNumber(sessionId: string): number {
+    const made = this.db.query<{ readonly count: number }, [string]>('SELECT COUNT(*) AS count FROM checkpoints WHERE session_id = ?').get(sessionId);
+    return (made?.count ?? 0) + 1;
+  }
+
+  /** Notes which checkpoints Git has and which it has cleared away, by their ids. When the list is another one by that, the apps are told. */
+  noteCheckpoints(sessionId: string, isInGit: ReadonlyMap<string, boolean>): void {
+    const all = this.listAllCheckpoints(sessionId).map(({ checkpoint, gone }) => (
+      { checkpoint, gone, isThere: gone !== 'broken' && (isInGit.get(checkpoint.id) ?? gone === undefined) }));
+    if (all.every(({ isThere, gone }) => isThere === (gone === undefined))) return;
+    const checkpoints = all.flatMap(({ checkpoint, isThere }) => (isThere ? [checkpoint] : []));
+    this.commit([{ sessionId, event: { type: 'checkpoints.updated', sessionId, checkpoints } }]);
+  }
+
+  /** Notes that these checkpoints can never be gone back to again, by their names in Git. */
+  noteBrokenCheckpoints(refNames: readonly string[]): void {
+    const chats = this.db.query<{ readonly id: string }, [string]>(
+      "UPDATE checkpoints SET gone = 'broken' WHERE ref_name IN (SELECT value FROM json_each(?)) RETURNING session_id AS id",
+    ).all(JSON.stringify(refNames));
+    for (const sessionId of new Set(chats.map(({ id }) => id))) {
+      this.commit([{ sessionId, event: { type: 'checkpoints.updated', sessionId, checkpoints: this.listCheckpoints(sessionId) } }]);
+    }
   }
 
   recordCheckpoint(checkpoint: CheckpointRecord): EventEnvelope {
@@ -2927,6 +2969,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       approvals: this.listApprovals(true),
       secretPrompts: [...this.openSecretPrompts.values()],
       failedModules: this.failedModules,
+      copiedHome: this.copiedHome,
       endsAfter: this.endsAfter,
       fleet: [...agentRows(this.listFleetNodes())],
       previews: this.previewTargets,
@@ -3091,6 +3134,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         previews: this.previewTargets,
         secretPrompts: [...this.openSecretPrompts.values()],
         failedModules: this.failedModules,
+        copiedHome: this.copiedHome,
         endsAfter: this.endsAfter,
       };
     } catch (err) {

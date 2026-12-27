@@ -11,3 +11,9 @@ export function intoView(row: HTMLElement | null): void {
   if (row.offsetTop < list.scrollTop) list.scrollTop = row.offsetTop;
   else if (below > list.scrollTop) list.scrollTop = below;
 }
+
+/**
+ * The id of a row, for `aria-activedescendant` of the field that keeps the focus. It comes from what the row stands for and not from its place:
+ * a screen reader reads the marked row when the id changes, and typing puts another row in the first place.
+ */
+export const rowId = (list: string, of: string): string => list + of.replace(/[\s%]/g, (sign) => `%${sign.charCodeAt(0)};`);

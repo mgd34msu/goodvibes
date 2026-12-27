@@ -259,7 +259,7 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt', () => {
 
     out.length = 0;
     await rollbackCmd.run(['cp_b'], ctx);
-    expect(client.calls[0]).toEqual({
+    expect(client.calls.at(-1)).toEqual({
       method: 'git.checkpoint.restore',
       params: { cwd: '/work/repo-b', checkpoint: cpB },
     });

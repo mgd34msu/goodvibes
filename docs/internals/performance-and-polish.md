@@ -65,8 +65,7 @@ At runtime, `apps/daemon/src/daemon-perf.ts` (`CONTROL_PLANE_RPC_BUDGET_MS`) mon
 
 Implemented in `@goodvibes/client-runtime` and verified by `packages/client-runtime/src/performance-and-delta-ack.test.ts`:
 
-- **`stateFlushMode: 'microtask'`**: Coalesces rapid bursts of incoming WebSocket frames into a single `subscribeState` notification per microtask while keeping `subscribeEvents` immediate.
-- **Decoupled PTY output streaming**: High-throughput `pty.output` frames bypass React state reconciliation by default (`0` `subscribeState` notifications) and stream through a bounded `64 KiB` per-PTY ring buffer (`getPtyBufferedOutput`).
+- **Decoupled PTY output streaming**: High-throughput `pty.output` frames bypass React state reconciliation (`0` `subscribeState` notifications). They go to `subscribeEvents` only, and the client keeps no copy of them.
 - **Lag detection & recovery**: Compact `turn.delta_ack` frames advance the client cursor with zero duplicate text payload when caught up, and automatically trigger `session.detail` resynchronization if a live delta was missed.
 
 ## 6. Automated CI Enforcement Matrix

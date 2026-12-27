@@ -63,6 +63,7 @@ import { HistorySize, ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProviderForm } from './ProviderForm.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import {
+  COPIED_HOME_SEARCH,
   SETTINGS_SEARCH_INDEX,
   SETTINGS_SECTION_META,
   sectionMetaFor,
@@ -520,7 +521,7 @@ export function SettingsModal(props: {
   );
 
   const activeMeta = sectionMeta[section];
-  const searchable = SETTINGS_SEARCH_INDEX.filter((entry) => hasSettings(rights, entry.section));
+  const searchable = [...SETTINGS_SEARCH_INDEX, ...(state.copiedHome ? [COPIED_HOME_SEARCH] : [])].filter((entry) => hasSettings(rights, entry.section));
 
   const settingsBackdrop = (
     <div ref={backdropRef} className="gv-modal-backdrop gv-settings-backdrop" onClick={onClose}>
@@ -563,6 +564,7 @@ export function SettingsModal(props: {
                   key={id}
                   type="button"
                   className={`gv-nav-item ${section === id ? 'active' : ''}`}
+                  aria-current={section === id ? 'page' : undefined}
                   style={q && !hasSearchHit ? { opacity: 0.45 } : undefined}
                   onClick={() => setSection(id)}
                 >
@@ -609,6 +611,7 @@ export function SettingsModal(props: {
                       key={e.title}
                       type="button"
                       className={`gv-btn ${section === e.section ? 'gv-btn-accent' : ''}`}
+                      aria-current={section === e.section ? 'page' : undefined}
                       onClick={() => setSection(e.section)}
                     >
                       {sectionMeta[e.section] === SETTINGS_SECTION_META[e.section] ? e.title : sectionMeta[e.section].title}
@@ -631,6 +634,7 @@ export function SettingsModal(props: {
                           key={t}
                           type="button"
                           className={`gv-segmented-btn ${theme === t ? 'active' : ''}`}
+                          aria-pressed={theme === t}
                           onClick={() => onChangeTheme(t)}
                         >
                           {t[0]!.toUpperCase() + t.slice(1)}
@@ -662,8 +666,8 @@ export function SettingsModal(props: {
                   <strong>Spacing, motion and chats</strong>
                   <div className="gv-row-wrap">
                     <div className="gv-segmented" role="group" aria-label="Spacing">
-                      <button type="button" className={`gv-segmented-btn ${density === 'comfortable' ? 'active' : ''}`} onClick={() => onChangeDensity('comfortable')}>Comfortable</button>
-                      <button type="button" className={`gv-segmented-btn ${density === 'compact' ? 'active' : ''}`} onClick={() => onChangeDensity('compact')}>Compact</button>
+                      <button type="button" className={`gv-segmented-btn ${density === 'comfortable' ? 'active' : ''}`} aria-pressed={density === 'comfortable'} onClick={() => onChangeDensity('comfortable')}>Comfortable</button>
+                      <button type="button" className={`gv-segmented-btn ${density === 'compact' ? 'active' : ''}`} aria-pressed={density === 'compact'} onClick={() => onChangeDensity('compact')}>Compact</button>
                     </div>
                     <label className="gv-check-label">
                       <input type="checkbox" checked={reducedMotion} onChange={(e) => onChangeReducedMotion(e.target.checked)} />
@@ -848,7 +852,7 @@ export function SettingsModal(props: {
                 <div className="gv-card">
                   <div className="gv-row-between">
                     <strong>Default Reasoning Effort</strong>
-                    <select className="gv-select" value={reasoningEffort} onChange={(e) => onChangeReasoningEffort(e.target.value as ReasoningChoice)}>
+                    <select className="gv-select" aria-label="Default reasoning effort" value={reasoningEffort} onChange={(e) => onChangeReasoningEffort(e.target.value as ReasoningChoice)}>
                       {REASONING_CHOICES.map((e) => <option key={e} value={e}>{e === 'auto' ? 'auto (up to the model)' : e}</option>)}
                     </select>
                   </div>
@@ -1449,6 +1453,7 @@ export function SettingsModal(props: {
                   connected={state.connection === 'connected'}
                   sessions={state.sessions}
                   undelivered={state.listChanges?.undelivered}
+                  copiedHome={state.copiedHome}
                   onNotify={onNotify}
                 />
               </Suspense>

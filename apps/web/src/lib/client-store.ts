@@ -5,6 +5,7 @@ import {
   type ConnectionState,
   type GoodVibesClient,
   type MessageHere,
+  type NotConnectedError,
 } from '@goodvibes/client-runtime';
 import type {
   ApprovalRecord,
@@ -51,7 +52,7 @@ function hasStructuralChange(prev: ClientRuntimeState, next: ClientRuntimeState)
  * Granular reactive store wrapping a live `GoodVibesClient` instance.
  *
  * - Coalesces high-frequency streaming deltas (`messagesBySession`, `thinkingByMessage`,
- *   `ptyOutputById`, `cursor`) behind a single `requestAnimationFrame` flush so rapid token
+ *   `cursor`) behind a single `requestAnimationFrame` flush so rapid token
  *   streams never trigger cascading root re-renders.
  * - Flushes structural state transitions (`connection`, `sessions`, `approvals`, `fleet`,
  *   `permissionMode`, etc.) immediately so UI gates and approval cards stay responsive.
@@ -205,7 +206,7 @@ export function useConnectionState(store: ClientStore): ConnectionState {
   return useClientStore(store, (s) => s.connection);
 }
 
-export function useLastError(store: ClientStore): string | undefined {
+export function useLastError(store: ClientStore): NotConnectedError | undefined {
   return useClientStore(store, (s) => s.lastError);
 }
 

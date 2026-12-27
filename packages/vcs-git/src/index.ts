@@ -63,6 +63,7 @@ export { mergeWorktreeBranch } from './merging.ts';
 export { listFilesWithGit } from './project-files.ts';
 export { restoreHiddenCheckpoint } from './restore.ts';
 export { findNotedPushes, isPushNoted, type NotedPush } from './pushes.ts';
+export { sendLfsFiles } from './lfs-files.ts';
 export { findRemoteRepository, findRepository, listRemotes, readProjectRemotes, serverAddress, type ForgeAddresses, type GitRemote } from './forge-repositories.ts';
 export interface GitFileStatus {
   readonly path: string;

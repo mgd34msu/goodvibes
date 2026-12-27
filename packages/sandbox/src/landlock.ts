@@ -284,8 +284,8 @@ export function buildLandlockWrappedCommand(
     readonly gitIdentity?: string | undefined;
     /** Only with `helper`: what a program gets when it opens the person's own settings for Git, and where these are. */
     readonly settingsCover?: { readonly file: string; readonly places: ReadonlySet<string> } | undefined;
-    /** Another folder with settings, see `wrapContainedCommand`. */
-    readonly settingsFolder?: string | undefined;
+    /** Other folders with settings, see `wrapContainedCommand`. */
+    readonly settingsFolders?: ReadonlyArray<string | undefined> | undefined;
     /** Files with settings of the person that are closed for writing alone. */
     readonly openSettings?: ReadonlySet<string> | undefined;
     readonly forGit?: ForGit | undefined;
@@ -702,7 +702,7 @@ export function buildLandlockWrappedCommand(
   if (options.ownHome) rwSet.add(options.ownHome);
   if (options.ownProgram) roSet.add(options.ownProgram);
   if (options.gitIdentity) roSet.add(options.gitIdentity);
-  if (options.settingsFolder) roSet.add(options.settingsFolder);
+  for (const folder of options.settingsFolders ?? []) if (folder) roSet.add(folder);
   for (const path of options.openSettings ?? []) roSet.add(path);
   for (const path of [...(options.gitCommand?.readable ?? []), ...(options.forGit?.reads ?? [])]) roSet.add(path);
   for (const path of [...(options.gitCommand?.writable ?? []), ...(options.forGit?.writes ?? [])]) rwSet.add(path);
@@ -809,7 +809,7 @@ export function buildLandlockWrappedCommand(
   }
   configs.push(config());
   options.gitCommand?.setRights?.({ held, writable: rwSet });
-  options.tellFolders?.({ held, canList: (folder) => isInOneOf(folder, roSet) || isInOneOf(folder, rwSet), cwd: realCwd });
+  options.tellFolders?.({ held, canList: (folder) => isInOneOf(folder, roSet) || isInOneOf(folder, rwSet), cwd: realCwd, home: realHome });
   const all = configs.at(-1) ?? '';
   // Without a file, a command that writes to the folders of the person or of submodules gets an error.
   const configJson = Buffer.byteLength(all) < MAX_CONFIG_BYTES

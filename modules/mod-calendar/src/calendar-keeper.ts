@@ -82,6 +82,11 @@ export class CalendarKeeper {
     return this.failures.get(id)?.problem;
   }
 
+  /** Whether something of an account or a feed could not be synced. */
+  hasProblem(id: string): boolean {
+    return [...this.failures.keys()].some((key) => key === id || key.startsWith(`${id}\0`));
+  }
+
   /** Syncs an account or a feed now that was just added or changed. What went wrong with it before does not count any more. */
   begin(id: string): Promise<void> {
     return this.syncNow((key) => key === id || key.startsWith(`${id}\0`));

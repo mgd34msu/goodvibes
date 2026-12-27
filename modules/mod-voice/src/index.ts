@@ -246,7 +246,7 @@ export class VoiceService {
       readonly hasOnlyItsOwn?: (() => boolean) | undefined;
     } = {},
     /** The server that a saved key was saved for. */
-    private readonly savedFor?: (key: string) => string | undefined,
+    private readonly savedFor?: (key: string) => Promise<string | undefined> | string | undefined,
     /** What is known of a key that another password manager keeps, without waiting for that one. */
     private readonly outsideKey?: (key: string) => OutsideKey | undefined,
   ) {
@@ -392,7 +392,8 @@ export class VoiceService {
     if (!key.value) throw await this.nothingFor('OPENAI_API_KEY');
     const address = await this.enteredAsync('OPENAI_BASE_URL');
     if (!address.value && this.env['OPENAI_BASE_URL']?.trim()) throw this.unreadable('OPENAI_BASE_URL');
-    const problem = whyNotSent('OPENAI_API_KEY', key, address, { env: this.env, savedFor: this.savedFor });
+    const isFor = key.isSaved && address.value ? await this.savedFor?.('OPENAI_API_KEY') : undefined;
+    const problem = whyNotSent('OPENAI_API_KEY', key, address, { env: this.env, savedFor: () => isFor });
     if (problem !== undefined) throw new Error(problem);
     return { apiKey: key.value, baseUrl: address.value ?? 'https://api.openai.com/v1' };
   }

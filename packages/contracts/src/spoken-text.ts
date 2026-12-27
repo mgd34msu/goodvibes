@@ -1,8 +1,9 @@
 /**
  * What is said when a message is read aloud: its words, without the signs of Markdown. A link is said by its text, a
  * block of code is left out. Used by the web app for the voice of the browser and by mod-voice for every speech service.
+ * A screen reader gets the code too.
  */
-import { codeFence, endsCode, type CodeFence } from './code-fence.ts';
+import { codeFence, codeOf, endsCode, type CodeFence } from './code-fence.ts';
 
 const PUNCTUATION_RE = /[\p{P}\p{S}]/u;
 const RULE_RE = /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|=+[ \t]*)$/;
@@ -67,18 +68,24 @@ function withoutKeys(text: string): string {
   return out + text.slice(from);
 }
 
-/** Leaves out code and keys. A block of code without an end reaches to the end of the text. */
-function withoutCodeBlocks(text: string): string {
+/** Stands before each line of code. In a line that begins with it, a sign is only a sign. */
+const CODE_LINE = '\uE001';
+
+/** Leaves out keys, and code unless it is wanted. A block of code without an end reaches to the end of the text. */
+function withoutCodeBlocks(text: string, withCode: boolean): string {
   let fence: CodeFence | undefined;
   const lines: string[] = [];
   for (const line of text.split('\n')) {
     if (fence) {
       const end = endsCode(line, fence);
+      if (withCode && !end) lines.push(CODE_LINE + codeOf(line, fence));
       if (end) fence = undefined;
       if (end !== 'before') continue;
     }
     fence = codeFence(line);
-    lines.push(fence ? `${fence.lead}(code omitted)` : line);
+    if (!fence) lines.push(line);
+    else if (!withCode) lines.push(`${fence.lead}(code omitted)`);
+    else if (fence.lead) lines.push(fence.lead);
   }
   return withoutKeys(lines.join('\n'));
 }
@@ -171,11 +178,11 @@ function rowOf(line: string): string {
   return cells && !/[.!?:]$/.test(cells) ? `${cells}.` : cells;
 }
 
-/** The words of a message, in the lines it has. */
-export function spokenText(markdown: string): string {
+/** The words of a message, in the lines it has, and its code when `withCode` asks for it. */
+export function spokenText(markdown: string, withCode = false): string {
   const references = new Set<string>();
   const lines: string[] = [];
-  for (const line of withoutCodeBlocks(markdown.replace(/\r\n?/g, '\n').replace(/[\uE000\uE001]/g, '')).split('\n')) {
+  for (const line of withoutCodeBlocks(markdown.replace(/\r\n?/g, '\n').replace(/[\uE000\uE001]/g, ''), withCode).split('\n')) {
     const reference = REFERENCE_RE.exec(line);
     if (reference) references.add(reference[1]!.toLowerCase());
     else lines.push(line);
@@ -189,6 +196,12 @@ export function spokenText(markdown: string): string {
   };
   let isTable = false;
   for (const [at, whole] of lines.entries()) {
+    if (whole.startsWith(CODE_LINE)) {
+      endBlock();
+      blocks.push(whole.slice(1));
+      isTable = false;
+      continue;
+    }
     const line = whole.replace(QUOTE_RE, '');
     const isRow = line.includes('|');
     if (isRow && !isTable && TABLE_RULE_RE.test(lines[at + 1]?.replace(QUOTE_RE, '') ?? '') && lines[at + 1]!.includes('|')) {

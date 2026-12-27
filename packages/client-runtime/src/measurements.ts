@@ -71,13 +71,26 @@ export async function saveSending(call: ProgramRpcCall, status: SendingStatus, t
   return saved.status;
 }
 
+/** What of the waiting ones could not be sent. */
+function notSentLine(exported: number, failed: number, { enabled, queuedItems, lastError }: SendingStatus): string | undefined {
+  // It was switched off in another window since.
+  if (!enabled) return MEASUREMENT_WORDS.isNotSent;
+  // Without an error, what waits after others were sent was measured meanwhile.
+  const waiting = lastError !== undefined || exported === 0 ? queuedItems : 0;
+  return [
+    ...(failed > 0 ? [`${failed} could not be sent.`] : []),
+    ...(waiting === 1 ? ['1 could not be sent yet. It is tried again by itself.'] : []),
+    ...(waiting > 1 ? [`${waiting} could not be sent yet. They are tried again by themselves.`] : []),
+  ].join(' ') || undefined;
+}
+
 /** Sends what waits. `problem` is there when something could not be sent; why stands in the status. */
 export async function sendNow(call: ProgramRpcCall): Promise<{ readonly status: SendingStatus; readonly said: string; readonly problem?: string | undefined }> {
   const { exported, failed, status } = await call('observe.otlp.flush', {}) as { readonly exported: number; readonly failed: number; readonly status: SendingStatus };
   return {
     status,
     said: exported > 0 ? `Sent ${exported}.` : 'Nothing was waiting.',
-    problem: failed > 0 ? `${failed} could not be sent.` : undefined,
+    problem: notSentLine(exported, failed, status),
   };
 }
 

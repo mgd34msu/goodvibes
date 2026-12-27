@@ -78,6 +78,8 @@ const OWN_PROGRAM_AT = '/run/goodvibes-program';
 const GIT_SETTINGS_AT = '/run/goodvibes-git';
 /** The same for the folder of `gitForClosedFiles`. */
 const CLOSED_GIT_AT = '/run/goodvibes-closed-files';
+/** The same for `serversFolder`. */
+export const GIT_SERVERS_AT = '/run/goodvibes-servers';
 
 /** What Git keeps for the worktrees that a command can't change, or with `isAll: false` just what the sandbox leaves open of it. */
 const rightsOfOthers = (worktrees: Worktrees | null, isAll: boolean): readonly (readonly [path: string, as: KeptAs])[] =>
@@ -196,6 +198,8 @@ export function wrapContainedCommand(
     readonly noOtherPrograms?: boolean | undefined;
     /** A folder of GoodVibes' own that is `HOME` and `XDG_CONFIG_HOME` in `env`: a program finds its settings there. */
     readonly settingsFolder?: string | undefined;
+    /** What the Git of the command needs to have GoodVibes sign in for it, see `openGitServers`. */
+    readonly serversFolder?: string | undefined;
     readonly forGit?: ForGit | undefined;
     /**
      * `argv` begins with `bun` and is a program of GoodVibes: the Bun that GoodVibes is itself runs it. Where that is a
@@ -1303,6 +1307,7 @@ export function wrapContainedCommand(
         ...(gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: GIT_SETTINGS_AT } as const] : []),
         ...(closedGit ? [{ kind: 'ro-bind', source: closedGit, path: CLOSED_GIT_AT } as const] : []),
         ...(options.settingsFolder ? [{ kind: 'ro-bind', source: options.settingsFolder, path: '/run/goodvibes-settings' } as const] : []),
+        ...(options.serversFolder ? [{ kind: 'ro-bind', source: options.serversFolder, path: GIT_SERVERS_AT } as const] : []),
         ...(forGit?.reads ?? []).map((path) => ({ kind: 'ro-bind', source: path, path }) as const),
         ...(forGit?.writes ?? []).map((path) => ({ kind: 'bind', source: path, path, folder: true }) as const),
         ...missingLinks(forGit?.links ?? [], isShown),
@@ -1582,7 +1587,7 @@ export function wrapContainedCommand(
         extraRoFiles: seatbeltRoFiles,
         programFolders,
         ownProgram,
-        settingsFolders: [gitIdentity, options.settingsFolder],
+        settingsFolders: [gitIdentity, options.settingsFolder, options.serversFolder],
         openSettings,
         forGit,
         gitCommand,
@@ -1656,7 +1661,7 @@ export function wrapContainedCommand(
         ownProgram,
         gitIdentity,
         settingsCover: settingsCover === null ? undefined : { file: settingsCover, places: closedGitSettings(realHome) },
-        settingsFolder: options.settingsFolder,
+        settingsFolders: [options.settingsFolder, options.serversFolder],
         openSettings,
         forGit,
         noOtherPrograms: options.noOtherPrograms,
@@ -1665,7 +1670,7 @@ export function wrapContainedCommand(
         {
           cmd,
           ...release,
-          explain: (said: string) => [...(release.explain?.(said) ?? []), ...notToChange.flatMap((folders) => explainRefusedChanges(folders, said))],
+          explain: (said: string) => [...(release.explain?.(said) ?? []), ...notToChange.flatMap((folders) => explainRefusedChanges(folders, argv, said))],
           sandboxedWithBwrap: false,
           processesAbove: landlockHelper ? processesOfHelper(landlockHelper, cmd) : 0,
           sandboxBackend: 'landlock',

@@ -98,7 +98,7 @@ async function readHistory(
       await resp.body?.cancel().catch(() => {});
       return undefined;
     }
-    const page = (await readBoundedJsonStrict(resp, MAX_LIST_BYTES, 'Gmail history')) as {
+    const page = (await readBoundedJsonStrict(resp, MAX_LIST_BYTES, 'Gmail')) as {
       readonly historyId?: string;
       readonly nextPageToken?: string;
       readonly history?: ReadonlyArray<{

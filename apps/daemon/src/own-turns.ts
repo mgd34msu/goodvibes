@@ -40,8 +40,12 @@ export function typedContent(dataDir: string, sessionId: string, text: string, f
   return { content: text || `Attached ${files.map(({ name }) => name).join(', ')}`, attachments: keepLargeFiles(dataDir, sessionId, files) };
 }
 
-/** A message as an outside program reads it that was not there: the user did not say what stands for an own turn. */
-export const asHistory = (message: MessageRecord): MessageRecord => (message.ownTurn ? { ...message, role: 'system' } : message);
+/**
+ * A message as an outside program reads it that was not there: the user did not say what stands for an own turn, and a
+ * summary goes to every model as a message of the user's.
+ */
+export const asHistory = (message: MessageRecord): MessageRecord => (
+  message.ownTurn ? { ...message, role: 'system' } : message.isSummary ? { ...message, role: 'user' } : message);
 
 export class OwnTurns implements OwnTurnOwner {
   /** Those that have not started, by the id their message gets. */

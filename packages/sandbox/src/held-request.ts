@@ -60,7 +60,10 @@ export class Arriving {
     this.waiting.push(part);
     this.waitingBytes += part.byteLength;
     if (this.waitingBytes >= MAX_WAITING_BYTES) this.socket.pause();
-    this.wake();
+    // While Bun 1.3 hands over what came on one connection with TLS, nothing may be written to another one: the rest of what
+    // came is lost then, and the connection breaks off.
+    if (this.socket instanceof TLSSocket) setImmediate(() => this.wake());
+    else this.wake();
   };
 
   /** Nothing is said before the connection stands and the certificate of the other side is known to be right. */

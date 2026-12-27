@@ -1,4 +1,5 @@
 /** What a service says in an answer that refuses a request, and the sentence made of it. */
+import { sentUnreadable } from './no-answer.ts';
 import { firstChars, lastChars } from './text-piece.ts';
 
 export const MAX_ERROR_TEXT_CHARS = 400;
@@ -185,7 +186,7 @@ export function failureInWords(stored: string): string {
       .replace(FORMER_BROKEN, (_, name: string, movedStatus: string | undefined, ended: string | undefined) => {
         const who = FORMER_NAMES[name] ?? name;
         if (movedStatus) return leadsElsewhere(who, Number(movedStatus));
-        return ended ? endedTooSoon(who) : `${who} sent an answer that can't be read.`;
+        return ended ? endedTooSoon(who) : sentUnreadable(who);
       }))
     .join('') + listEnd;
 }

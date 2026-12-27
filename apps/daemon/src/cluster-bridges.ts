@@ -604,40 +604,49 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     if (!svc || !search || !elsewhere) return { whyNone: LINK_IS_OFF };
     if (nodeIds.length === 0) return { whyNone: NONE_FITS };
     const withProject = async (ids: readonly string[], onlyFirst: boolean) => {
-      const { answers, isRecognizable, onlyIn } = await search.ask(ids, project, signal);
+      const { answers, ...about } = await search.ask(ids, project, signal);
       const found: { readonly nodeId: string; readonly projectId: string }[] = [];
       const silent: string[] = [];
+      /** Why machines that answered can't tell. */
+      const failed: string[] = [];
       for (const [i, nodeId] of ids.entries()) {
         const answer = await answers[i]!;
         if (answer === 'missing') continue;
         if ('projectId' in answer) found.push({ nodeId, projectId: answer.projectId });
+        else if (answer.isFinal) failed.push(answer.problem);
         else silent.push(nodeId);
         if (onlyFirst && found.length > 0) break;
       }
-      return { found, silent, isRecognizable, onlyIn };
+      return { ...about, found, silent, failed };
     };
-    const { found, silent, isRecognizable, onlyIn } = await withProject(nodeIds, true);
+    const { found, silent, failed, isRecognizable, onlyIn, unusable } = await withProject(nodeIds, true);
     if (found[0]) return found[0];
     if (signal?.aborted) throw new Error('Cancelled');
+    if (unusable) {
+      const whyNone = unusable.replace(/\.$/, '');
+      if (job.mayRunHere) return { whyNone };
+      throw new Error(`Nothing was started: ${whyNone}.`);
+    }
     const labels = (ids: readonly string[]): string => ids.map((id) => elsewhere.labelOf(id)).join(', ');
+    const why = failed.length > 0 ? ` (${failed.join(' ').replace(/\.$/, '')})` : '';
     // A named machine that says nothing can't be used now, like one that is off.
-    if (job.mayRunHere && silent.length === nodeIds.length) {
-      return { whyNone: `${labels(nodeIds)} did not say whether it has the project "${project.name}"` };
+    if (job.mayRunHere && silent.length + failed.length === nodeIds.length) {
+      return { whyNone: `${labels(nodeIds)} did not say whether it has the project "${project.name}"${why}` };
     }
     if (job.mayRunHere && !job.isNamed) {
-      return { whyNone: `No other machine that ${silent.length > 0 ? 'answered' : 'can take this'} has the project "${project.name}"` };
+      return { whyNone: `No other machine that ${silent.length + failed.length > 0 ? 'answered' : 'can take this'} has the project "${project.name}"${why}` };
     }
     const what = `the project "${project.name}" (here in ${project.path})`;
     if (!isRecognizable) {
       throw new Error(`Nothing was started: the Git repository of "${project.name}" has no commit and no remote, so GoodVibes can't tell which project on another machine is the same.`);
     }
-    let problems: readonly string[] = [];
+    let problems: readonly string[] = failed;
     if (silent.length > 0) {
       job.onWaiting?.(`Waiting until ${labels(silent)} ${silent.length === 1 ? 'says whether it has' : 'say whether they have'} the project "${project.name}".`);
       const later = await search.waitForOneWith(silent, project, signal).finally(() => job.onWaiting?.(undefined));
       if (later.found) return later.found;
       if (signal?.aborted) throw new Error('Cancelled');
-      problems = [...later.problems.values()];
+      problems = [...failed, ...later.problems.values()];
     }
     const where = onlyIn ? ` Without Git it is the same project only in ${onlyIn}, and without Git there too.` : '';
     if (!job.isNamed) {

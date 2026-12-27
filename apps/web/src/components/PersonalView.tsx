@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useReducer, useRef, useState } from 'react';
 import { Calendar, CreditCard, Gift, Heart, Home, Mail, Trash2, User } from 'lucide-react';
 import {
   ADDRESS_FIELDS,
@@ -33,7 +33,7 @@ import { isPurchaseWait, PURCHASE_WAIT } from '@goodvibes/contracts';
 import type { Asker } from '../lib/asking-in-turn.ts';
 import { OwnChanges } from '../lib/own-changes.ts';
 import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
-import { countOf, insteadOf, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, insteadOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
@@ -155,6 +155,7 @@ export function PersonalView(props: {
   const [ownerName, setOwnerName] = useTyped('ownerName', '');
   const [ownerEmail, setOwnerEmail] = useTyped('ownerEmail', '');
   const [ownerTz, setOwnerTz] = useTyped('ownerTz', '');
+  const zonesId = useId();
   /** The profile as stored, so that saving sends only what was changed in the fields. */
   const [storedOwner, setStoredOwner] = useState<{ displayName?: string; email?: string; timezone?: string }>({});
   const storedOwnerRef = useRef(storedOwner);
@@ -278,8 +279,15 @@ export function PersonalView(props: {
   const readTab = async (from: Asker, targetTab: PersonalTab): Promise<() => void> => {
     if (targetTab === 'calendar') {
       // The events load beside this, a month at a time
-      const loaded = await loadCalendars(from);
-      return () => setCalendars(loaded);
+      const [loaded, owner] = await Promise.all([
+        loadCalendars(from),
+        // The own address counts for answering invitations. The profile may be switched off.
+        from.call<{ profile: typeof storedOwner | null }>('owner.get', {}).catch(insteadOf(undefined)),
+      ]);
+      return () => {
+        setCalendars(loaded);
+        if (owner) showOwner(owner.profile ?? {});
+      };
     }
     if (targetTab === 'payments') {
       const [profRes, addrRes, ruleRes, waitRes] = await Promise.all([
@@ -299,7 +307,7 @@ export function PersonalView(props: {
     }
     if (targetTab === 'profile') {
       const [res, notesRes] = await Promise.all([
-        from.call<{ profile: { displayName?: string; email?: string; timezone?: string } | null }>('owner.get', {}),
+        from.call<{ profile: typeof storedOwner | null }>('owner.get', {}),
         from.call<{ notes?: typeof ownerNotes }>('owner.notes.list', {}),
       ]);
       return () => {
@@ -310,6 +318,8 @@ export function PersonalView(props: {
     return () => {};
   };
   const { readings, load, note } = useReadings(client);
+  /** Whether a part was read and nothing in it may have changed since, so that "there are none" is true. */
+  const isUpToDate = (part: string): boolean => isRead(readings[part]) && readings[part]?.waits === undefined;
   const loadTab = async (expectedTab: PersonalTab = tab, why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => {
     if (activeClientRef.current !== client || activeTabRef.current !== expectedTab) return;
     await Promise.all([
@@ -607,7 +617,7 @@ export function PersonalView(props: {
                 <strong>Purchases{purchasesWaiting > 0 ? ` (${purchasesWaiting} waiting for you)` : ''}</strong>
                 <ReadingLine reading={readings['purchases']} what="The purchases" onLoad={() => void loadPurchases({ isByPerson: true })} />
                 {purchaseList?.purchases && (purchaseList.purchases.length === 0 ? (
-                  <div className="gv-muted" style={{ fontSize: 12 }}>The agent has bought nothing yet.</div>
+                  isUpToDate('purchases') && <div className="gv-muted" style={{ fontSize: 12 }}>The agent has bought nothing yet.</div>
                 ) : (
                   purchaseList.purchases.map((purchase) => {
                     const note = purchaseNote(purchase);
@@ -847,7 +857,8 @@ export function PersonalView(props: {
                 </div>
                 <input className="gv-input" placeholder="Name" value={ownerName} onChange={(e) => setOwnerName(e.target.value)} />
                 <input className="gv-input" placeholder="Email" value={ownerEmail} onChange={(e) => setOwnerEmail(e.target.value)} />
-                <input className="gv-input" placeholder="Time zone, such as Europe/Berlin" value={ownerTz} onChange={(e) => setOwnerTz(e.target.value)} />
+                <input className="gv-input" placeholder="Time zone, such as Europe/Berlin" list={zonesId} value={ownerTz} onChange={(e) => setOwnerTz(e.target.value)} />
+                <datalist id={zonesId}>{Intl.supportedValuesOf('timeZone').map((zone) => <option key={zone} value={zone} />)}</datalist>
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -929,7 +940,7 @@ export function PersonalView(props: {
                   </button>
                 </div>
                 {ownerNotes.length === 0 ? (
-                  <div className="gv-muted" style={{ fontSize: 12 }}>There are no notes yet.</div>
+                  isUpToDate('profile') && <div className="gv-muted" style={{ fontSize: 12 }}>There are no notes yet.</div>
                 ) : (
                   ownerNotes.map((n) => (
                     <div key={n.id} className="gv-row-between" data-row={n.id} style={{ fontSize: 12, gap: 6 }}>
@@ -971,7 +982,7 @@ export function PersonalView(props: {
               setCalendars(now);
               note('calendar');
             }}
-            ownerEmail={ownerEmail}
+            ownerEmail={storedOwner.email ?? ''}
             onNotify={onNotify}
           />
         </div>

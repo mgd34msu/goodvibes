@@ -216,8 +216,10 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
 
   test('a file that goes through a filter of the repository is never committed as it is', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-git-filter-'));
-    const stored = async (): Promise<string> =>
-      (await runContained(['git', 'cat-file', '-p', 'HEAD:secret.txt'], { cwd: dir, workspaceRoot: dir })).stdout;
+    const endsEarly = mkdtempSync(join(tmpdir(), 'gv-git-ends-'));
+    const path = process.env['PATH'];
+    const stored = async (at = 'HEAD'): Promise<string> =>
+      (await runContained(['git', 'cat-file', '-p', `${at}:secret.txt`], { cwd: dir, workspaceRoot: dir })).stdout;
     const setFilter = async (clean: string, smudge: string): Promise<void> => {
       await runContained(['git', 'config', 'filter.crypt.clean', clean], { cwd: dir, workspaceRoot: dir });
       await runContained(['git', 'config', 'filter.crypt.smudge', smudge], { cwd: dir, workspaceRoot: dir });
@@ -247,8 +249,15 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       await expect(revertFileChanges(dir, 'secret.txt')).rejects.toThrow(/not installed/);
       expect(readFileSync(join(dir, 'secret.txt'), 'utf8')).toBe('new\n');
       expect(await stored()).toBe('bcd\n');
+
+      // Git is killed when it is asked which filters there are.
+      writeFileSync(join(endsEarly, 'git'), `#!/bin/sh\ncase "$*" in *'^filter'*) kill -9 $$ ;; esac\nPATH='${path}' exec git "$@"\n`, { mode: 0o755 });
+      process.env['PATH'] = `${endsEarly}:${path}`;
+      await expect(stageFiles(dir, ['.'])).rejects.toThrow('The filters of this repository could not be found: Git was ended before it had answered.');
+      expect(await stored('')).toBe('bcd\n');
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      process.env['PATH'] = path;
+      for (const folder of [dir, endsEarly]) rmSync(folder, { recursive: true, force: true });
     }
   });
 

@@ -148,9 +148,9 @@ describe('client-runtime logout credential wipe, WS open guards, and route pool 
     });
     const p2 = client2.connect();
     expect(() => sockets2[0]!.emit('open')).not.toThrow();
-    await expect(p2).rejects.toThrow('sync-socket-reset');
+    await expect(p2).rejects.toMatchObject({ message: "GoodVibes can't be reached at the moment", cause: { message: 'sync-socket-reset' } });
     expect(client2.getState().connection).toBe('disconnected');
-    expect(client2.getState().lastError).toBe('sync-socket-reset');
+    expect(client2.getState().lastError?.message).toBe("GoodVibes can't be reached at the moment");
     expect(sockets2[0]!.closed).toBe(true);
     client2.dispose();
   });

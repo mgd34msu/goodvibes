@@ -537,7 +537,7 @@ describe('GoodVibesClient resume/reconnect invariants and relay WebSocket adapte
     expect(tunnelClosedReason).toBeNull();
     // Fire the existingProbeTimeoutMs deadline -> half-open ping MUST now be aborted and torn down cleanly!
     resumeTimer.fireAll();
-    await expect(resumeP).rejects.toThrow(/All resume connection probes and replacement routes failed/i);
+    await expect(resumeP).rejects.toThrow("GoodVibes can't be reached at the moment");
 
     // Dead tunnel was torn down and reconnect backoff is armed (not stuck in 'connected'!)
     expect(tunnelClosedReason).not.toBeNull();

@@ -1,11 +1,48 @@
 /** What is said when the service of GoodVibes can't be reached. Each browser has other words for it, and so has Bun. */
 export const NOT_REACHED = "GoodVibes can't be reached at the moment";
 
-export class NotReachedError extends Error {
-  constructor(cause?: unknown) {
-    super(NOT_REACHED, { cause });
+/** Why there is no connection to the service, in words for a person. What the program says to itself about it is the cause. */
+export class NotConnectedError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message, { cause });
+    this.name = 'NotConnectedError';
+  }
+}
+
+/** Nobody answers. */
+export class NotReachedError extends NotConnectedError {
+  constructor(
+    cause?: unknown,
+    /** What is known of the reason, for a line that has begun already. */
+    readonly why?: string,
+  ) {
+    super(why === undefined ? NOT_REACHED : `${NOT_REACHED}: ${why}`, cause);
     this.name = 'NotReachedError';
   }
+}
+
+/** The service answers, and doesn't let this device in with what it signs in with. */
+export class SignInRefusedError extends NotConnectedError {
+  constructor(cause?: unknown) {
+    super("GoodVibes doesn't accept this sign-in", cause);
+    this.name = 'SignInRefusedError';
+  }
+}
+
+export const SOMETHING_ELSE = 'Something else than GoodVibes answers at this address';
+export const RELAY_BROKE = 'the connection over its relay broke';
+
+export const asNotConnected = (err: unknown): NotConnectedError => (err instanceof NotConnectedError ? err : new NotReachedError(err));
+
+/** Of what the ways to the service failed with, the one that tells most. */
+export function mostTelling(failures: readonly unknown[]): NotConnectedError {
+  const rank = (err: NotConnectedError): number => {
+    if (err instanceof StillStartingError) return 0;
+    if (err instanceof SignInRefusedError) return 1;
+    if (err instanceof NotReachedError) return err.why === undefined ? 4 : 2;
+    return 3;
+  };
+  return failures.map(asNotConnected).sort((a, b) => rank(a) - rank(b))[0] ?? new NotReachedError();
 }
 
 /** Waits for a request to the service, or for its answer. What was stopped with `signal` keeps the reason for that. */
@@ -44,7 +81,7 @@ export const isOnlyNotWaited = (err: unknown): boolean => textOf(err).startsWith
 export const whyNotDone = (what: string, err: unknown): string => (isOnlyNotWaited(err) ? textOf(err) : `${what}: ${textOf(err)}`);
 
 /** The service has begun to start and says what it is doing. */
-export class StillStartingError extends Error {
+export class StillStartingError extends NotConnectedError {
   override readonly name = 'StillStartingError';
 }
 

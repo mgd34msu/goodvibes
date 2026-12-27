@@ -103,6 +103,7 @@ export const HighlightedCodeBlock = memo(function HighlightedCodeBlock(props: {
             type="button"
             className={`gv-icon-btn ${wrap ? 'active' : ''}`}
             title="Toggle line wrap"
+            aria-pressed={wrap}
             onClick={() => setWrap((w) => !w)}
           >
             <WrapText size={13} />

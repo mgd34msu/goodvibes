@@ -288,6 +288,8 @@ export class RelayTunnelSession {
   private closed = false;
   /** Why it was closed. */
   private closedBy: Error | null = null;
+  /** The same as the relay, the service or this end names it, such as `daemon-offline`. */
+  closedFor: string | undefined;
   private pendingRecvCount = 0;
   private pendingRecvBytes = 0;
   private recvQueue: Promise<void> = Promise.resolve();
@@ -391,7 +393,7 @@ export class RelayTunnelSession {
     });
 
     socket.onClose((_code, reason) => {
-      const end = (): void => this.teardown(new Error(`Relay tunnel closed: ${reason ?? 'disconnected'}`));
+      const end = (): void => this.teardown(new Error(`Relay tunnel closed: ${reason ?? 'disconnected'}`), reason);
       // What came in before is still read, and given to whoever asked for it: the last answer says why the line was closed.
       if (this.pendingRecvCount > 0) void this.recvQueue.then(() => setTimeout(end, 0));
       else end();
@@ -855,7 +857,7 @@ export class RelayTunnelSession {
 
   private failAndClose(err: Error, code: number, reason: string): void {
     if (this.closed) return;
-    this.teardown(err);
+    this.teardown(err, reason);
     try {
       this.socket.close(code, reason);
     } catch {
@@ -1171,10 +1173,11 @@ export class RelayTunnelSession {
     }
   }
 
-  private teardown(err: Error): void {
+  private teardown(err: Error, reason: string | undefined): void {
     if (this.closed) return;
     this.closed = true;
     this.closedBy = err;
+    this.closedFor = reason;
     this.pendingRecvCount = 0;
     this.pendingRecvBytes = 0;
     this.clearHandshakeTimer();

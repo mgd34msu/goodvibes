@@ -1,4 +1,5 @@
 import { GoodVibesClient } from './client.ts';
+import type { NotConnectedError } from './not-reached.ts';
 import type { ConnectionState } from './state-reducer.ts';
 import type {
   ActiveClientTransport,
@@ -45,7 +46,7 @@ export interface EnvironmentPoolRecord {
   readonly activeRoute: ClientRoute | null;
   readonly activeTransport: ActiveClientTransport | null;
   readonly connected: boolean;
-  readonly lastError?: string | undefined;
+  readonly lastError?: NotConnectedError | undefined;
   /** Which service answered. */
   readonly serviceId?: string | undefined;
   /** And what its computer is called. */

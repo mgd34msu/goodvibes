@@ -1,5 +1,5 @@
 import { base64UrlDecode, base64UrlEncode, type RelayCipherSuite } from '@goodvibes/relay-protocol';
-import { isNotReached, NotReachedError, StillStartingError } from './not-reached.ts';
+import { mostTelling } from './not-reached.ts';
 import { unrefTimer } from './runtime-helpers.ts';
 
 /**
@@ -326,10 +326,7 @@ export function raceResumeConnection<T>(
     let remainingCandidates = orderedDialers.length;
     let cancelTimer: (() => void) | null = null;
     let cancelProbeTimeout: (() => void) | null = null;
-    const errors: string[] = [];
-    /** One of the routes said something else than that nobody answers there. */
-    let hasOtherReason = false;
-    let starting: StillStartingError | undefined;
+    const failures: unknown[] = [];
 
     const existingController = new AbortController();
     const candidateControllers = new Map<CandidateDialer<T>, AbortController>();
@@ -392,7 +389,7 @@ export function raceResumeConnection<T>(
         if (!existingController.signal.aborted) {
           existingController.abort(new Error(`Existing connection probe timed out after ${effectiveProbeTimeoutMs}ms`));
         }
-        errors.push(`existing-probe: timed out after ${effectiveProbeTimeoutMs}ms`);
+        failures.push(existingController.signal.reason);
         if (!replacementRaceStarted && orderedDialers.length > 0) {
           startReplacementRace();
         } else {
@@ -411,9 +408,7 @@ export function raceResumeConnection<T>(
         settled = true;
         clearAllTimers();
         cleanupOuterSignal();
-        const detail = errors.length > 0 ? `: ${errors.join('; ')}` : '';
-        const error = new Error(`All resume connection probes and replacement routes failed${detail}`);
-        reject(starting ?? (hasOtherReason ? error : new NotReachedError(error)));
+        reject(mostTelling(failures));
       }
     };
 
@@ -479,9 +474,7 @@ export function raceResumeConnection<T>(
             const errorObj = err instanceof Error ? err : new Error(String(err));
             remainingCandidates -= 1;
             if (!settled && !ctrl.signal.aborted) {
-              errors.push(`${candidate.route.kind}(${candidate.route.url}): ${errorObj.message}`);
-              hasOtherReason ||= !isNotReached(errorObj);
-              if (errorObj instanceof StillStartingError) starting = errorObj;
+              failures.push(errorObj);
               try {
                 options?.onCandidateFailure?.(candidate.route, errorObj);
               } catch {
@@ -548,7 +541,7 @@ export function raceResumeConnection<T>(
           });
           return;
         }
-        errors.push('existing-probe: socket unresponsive');
+        failures.push(new Error('The open connection does not answer'));
         if (!replacementRaceStarted && orderedDialers.length > 0) {
           startReplacementRace();
         } else {
@@ -563,9 +556,8 @@ export function raceResumeConnection<T>(
           cancelProbeTimeout = null;
           fn();
         }
-        const msg = err instanceof Error ? err.message : String(err);
         if (!settled && !wasAlreadyFinished && !existingController.signal.aborted) {
-          errors.push(`existing-probe: ${msg}`);
+          failures.push(err);
         }
         if (!settled && !wasAlreadyFinished && !replacementRaceStarted && orderedDialers.length > 0) {
           startReplacementRace();

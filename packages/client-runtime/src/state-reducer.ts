@@ -42,6 +42,7 @@ import {
 import { agentRows } from '@goodvibes/contracts/fleet-rows';
 import { NOTHING_SHOWN, pluginScreenAfter } from '@goodvibes/contracts/plugin-screen';
 import type { WaitingCall } from './answered-call.ts';
+import type { NotConnectedError } from './not-reached.ts';
 import { permissionModeToAutonomyLevel } from './runtime-helpers.ts';
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
@@ -160,7 +161,8 @@ export interface ClientRuntimeState {
   readonly resyncEpoch?: number | undefined;
   /** The calls of this client that take long, the oldest first. `GoodVibesClient.stopCall` stops one. */
   readonly waitingCalls?: readonly WaitingCall[] | undefined;
-  readonly lastError?: string | undefined;
+  /** Why the last try to connect failed. */
+  readonly lastError?: NotConnectedError | undefined;
 }
 
 const MAX_DELETED_SESSION_TOMBSTONES = 128;

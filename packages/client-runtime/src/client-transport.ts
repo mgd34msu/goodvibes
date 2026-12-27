@@ -18,7 +18,7 @@ import {
   goOnAfterNoStream,
   scheduleSseReconnect,
 } from './client-sse.ts';
-import { isNotReached, NOT_REACHED, NotReachedError, StillStartingError } from './not-reached.ts';
+import { asNotConnected, mostTelling, NOT_REACHED, NotConnectedError, NotReachedError } from './not-reached.ts';
 import {
   relayDialer,
   validateClientRelayUrl,
@@ -281,7 +281,7 @@ export function attachRelayTunnel(
           ctx.setState({
             ...ctx.state,
             connection: 'disconnected',
-            ...(err?.message ? { lastError: err.message } : {}),
+            ...(err ? { lastError: asNotConnected(err) } : {}),
           });
         } else {
           scheduleMultiRouteReconnect(ctx);
@@ -392,6 +392,11 @@ function askIfRemoved(ctx: ClientTransportContext, route: ClientRoute | null): v
     .then(({ removal }) => { if (removal) ctx.endAsRemoved(removal, connectGen); }, () => undefined);
 }
 
+/** Why a socket could not even be begun. */
+const whyNoSocket = (err: unknown): NotConnectedError => (err instanceof Error && err.name === 'SecurityError'
+  ? new NotConnectedError("This browser doesn't let this page connect to that address", err)
+  : asNotConnected(err));
+
 function createWebSocketWithHeaders(
   WsCtor: typeof WebSocket,
   url: string,
@@ -435,7 +440,7 @@ export async function dialWsRoute(
           : new WsCtor(targetUrl);
       tellReads(ws);
     } catch (err) {
-      reject(err instanceof Error ? err : new Error(String(err)));
+      reject(whyNoSocket(err));
       return;
     }
 
@@ -589,7 +594,7 @@ export function adoptConnectedWebSocket(
   });
   ws.addEventListener('error', () => {
     if (ctx.ws !== ws) return;
-    ctx.setState({ ...ctx.state, lastError: NOT_REACHED });
+    ctx.setState({ ...ctx.state, lastError: new NotReachedError() });
   });
   try {
     if (!begun) ctx.sendFrame(subscribeFrame(ctx));
@@ -600,11 +605,11 @@ export function adoptConnectedWebSocket(
       stopHeartbeat(ctx);
     }
     try { ws.close(); } catch { /* ignore */ }
-    const msg = err instanceof Error ? err.message : String(err);
+    const lastError = asNotConnected(err);
     if (!ctx.disposed) {
-      ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: msg });
+      ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
     }
-    throw err;
+    throw lastError;
   }
   if (ctx.ws !== ws || ctx.closed || ctx.disposed) return;
   ctx.hasOpenedWsOnce = true;
@@ -691,19 +696,8 @@ async function connectSpecificRoute(
   }
 }
 
-interface RouteFailure {
-  readonly route: ClientRoute;
-  readonly err: unknown;
-}
-
-/** When none of the routes led to the service: what each of them said, unless that was the same everywhere. */
-function noRouteError(failures: readonly RouteFailure[]): Error {
-  const starting = failures.find(({ err }) => err instanceof StillStartingError)?.err;
-  if (starting instanceof StillStartingError) return starting;
-  const all = failures.map(({ route, err }) => `${route.kind}(${route.url}): ${err instanceof Error ? err.message : String(err)}`);
-  const error = new Error(`All configured routes failed: ${all.join('; ')}`);
-  return failures.every(({ err }) => isNotReached(err)) ? new NotReachedError(error) : error;
-}
+/** What a try that failed says. One that made way for another try says nothing, and the reason before it stays. */
+const reasonIn = (err: unknown): { readonly lastError?: NotConnectedError } => (err instanceof NotConnectedError ? { lastError: err } : {});
 
 export async function connectOrderedRoutes(ctx: ClientTransportContext): Promise<void> {
   const startGen = ctx.connectGen;
@@ -723,7 +717,7 @@ export async function connectOrderedRoutes(ctx: ClientTransportContext): Promise
 
   // Single candidate or explicit SSE mode -> direct sequential dial
   if (candidates.length === 1 || (ctx.options.transport === 'sse' && candidates.every((c) => c.kind !== 'relay'))) {
-    const failures: RouteFailure[] = [];
+    const failures: unknown[] = [];
     for (const candidate of candidates) {
       if (ctx.closed || ctx.connectGen !== startGen) {
         throw new Error('Superseded by disconnect or new connect() call');
@@ -733,18 +727,18 @@ export async function connectOrderedRoutes(ctx: ClientTransportContext): Promise
         ctx.routeSelector.markHealthy(getRouteKey(candidate), ctx.environmentId);
         return;
       } catch (err) {
-        failures.push({ route: candidate, err });
+        failures.push(err);
         ctx.routeSelector.markFailed(getRouteKey(candidate), {
           reason: err instanceof Error ? err.message : String(err),
           environmentId: ctx.environmentId,
         });
       }
     }
-    const combined = noRouteError(failures);
+    const lastError = mostTelling(failures);
     if (!ctx.closed && ctx.connectGen === startGen) {
-      ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: combined.message });
+      ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
     }
-    throw combined;
+    throw lastError;
   }
 
   // Happy Eyeballs tiered race: direct routes get a head start in MultiRouteSelector tier order
@@ -807,7 +801,7 @@ export async function connectOrderedRoutes(ctx: ClientTransportContext): Promise
     let remainingTotal = candidates.length;
     let cancelHeadStartTimer: (() => void) | null = null;
     const controllers = new Map<ClientRoute, AbortController>();
-    const failures: RouteFailure[] = [];
+    const failures: unknown[] = [];
 
     const clearHeadStart = (): void => {
       if (cancelHeadStartTimer) {
@@ -851,7 +845,7 @@ export async function connectOrderedRoutes(ctx: ClientTransportContext): Promise
         settled = true;
         clearRaceRegistration();
         clearHeadStart();
-        reject(noRouteError(failures));
+        reject(mostTelling(failures));
       }
     };
 
@@ -879,7 +873,7 @@ export async function connectOrderedRoutes(ctx: ClientTransportContext): Promise
             remainingTotal -= 1;
             if (isDirect) remainingDirect -= 1;
             if (!settled && !ctrl.signal.aborted && !ctx.closed && ctx.connectGen === startGen) {
-              failures.push({ route, err });
+              failures.push(err);
               ctx.routeSelector.markFailed(getRouteKey(route), {
                 reason: err instanceof Error ? err.message : String(err),
                 environmentId: ctx.environmentId,
@@ -922,11 +916,10 @@ export async function connectOrderedRoutes(ctx: ClientTransportContext): Promise
       startRelayBatch();
     }
   }).catch((err: unknown) => {
-    const errorObj = err instanceof Error ? err : new Error(String(err));
     if (!ctx.closed && ctx.connectGen === startGen) {
-      ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: errorObj.message });
+      ctx.setState({ ...ctx.state, connection: 'disconnected', ...reasonIn(err) });
     }
-    throw errorObj;
+    throw err;
   });
 
   if (ctx.closed || ctx.connectGen !== startGen) {
@@ -938,15 +931,15 @@ export async function connectOrderedRoutes(ctx: ClientTransportContext): Promise
     try {
       adoptConnectedWebSocket(ctx, winner.ws, winner.route);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const lastError = asNotConnected(err);
       ctx.routeSelector.markFailed(getRouteKey(winner.route), {
-        reason: msg,
+        reason: lastError.message,
         environmentId: ctx.environmentId,
       });
       if (!ctx.closed && ctx.connectGen === startGen) {
-        ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: msg });
+        ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
       }
-      throw err;
+      throw lastError;
     }
     return;
   }
@@ -954,15 +947,15 @@ export async function connectOrderedRoutes(ctx: ClientTransportContext): Promise
     try {
       adoptConnectedSse(ctx, winner.response, winner.abort, winner.route);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const lastError = asNotConnected(err);
       ctx.routeSelector.markFailed(getRouteKey(winner.route), {
-        reason: msg,
+        reason: lastError.message,
         environmentId: ctx.environmentId,
       });
       if (!ctx.closed && ctx.connectGen === startGen) {
-        ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: msg });
+        ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
       }
-      throw err;
+      throw lastError;
     }
     return;
   }
@@ -1074,7 +1067,7 @@ function attachSocket(
         : new WsCtor(buildWsUrl(ctx));
     tellReads(ws);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const lastError = whyNoSocket(err);
     const transportPref = ctx.options.transport ?? 'ws';
     if (!singleAttempt && !ctx.closed && transportPref === 'auto' && (!ctx.hasOpenedWsOnce || ctx.reconnectAttempt >= 2)) {
       ctx.activeTransport = 'sse';
@@ -1087,18 +1080,17 @@ function attachSocket(
         () => {
           resolvePending?.();
         },
-        (sseErr) => {
-          const sseMsg = sseErr instanceof Error ? sseErr.message : String(sseErr);
-          const lastError = isNotReached(sseErr) ? NOT_REACHED : `${msg}; SSE fallback failed: ${sseMsg}`;
+        (sseErr: unknown) => {
+          const why = mostTelling([sseErr, lastError]);
           if (rejectPending) {
             if (!ctx.closed && ctx.connectGen === expectedGen) {
-              ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
+              ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: why });
             }
-            rejectPending(sseErr instanceof Error ? sseErr : new Error(sseMsg));
+            rejectPending(why);
             return;
           }
           if (ctx.closed || ctx.connectGen !== expectedGen) return;
-          ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
+          ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: why });
           goOnAfterNoStream(ctx, sseErr);
         },
       );
@@ -1108,12 +1100,12 @@ function attachSocket(
       const rej = ctx.openReject;
       ctx.openResolve = null;
       ctx.openReject = null;
-      ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: msg });
-      rej(err instanceof Error ? err : new Error(msg));
+      ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
+      rej(lastError);
       return;
     }
     if (!ctx.closed && ctx.options.reconnect !== false) {
-      ctx.setState({ ...ctx.state, connection: 'reconnecting', lastError: msg });
+      ctx.setState({ ...ctx.state, connection: 'reconnecting', lastError });
       const delay = computeReconnectDelayMs(ctx);
       ctx.reconnectAttempt += 1;
       const expectedGen = ctx.connectGen;
@@ -1125,7 +1117,7 @@ function attachSocket(
       unrefTimer(ctx.reconnectTimer);
       return;
     }
-    ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: msg });
+    ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
     return;
   }
   ctx.ws = ws;
@@ -1140,7 +1132,7 @@ function attachSocket(
     try {
       ctx.sendFrame(subscribeFrame(ctx));
     } catch (err) {
-      const errorObj = err instanceof Error ? err : new Error(String(err));
+      const lastError = asNotConnected(err);
       if (ctx.ws === ws) {
         ctx.ws = null;
         ctx.snapshotResyncInFlight = false;
@@ -1153,24 +1145,24 @@ function attachSocket(
         ctx.openResolve = null;
         ctx.openReject = null;
         if (!ctx.closed && !ctx.disposed) {
-          ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: errorObj.message });
+          ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
         }
-        rej(errorObj);
+        rej(lastError);
         return;
       }
       if (ctx.closed || ctx.disposed || ctx.options.reconnect === false) {
         if (!ctx.disposed) {
-          ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: errorObj.message });
+          ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
         }
         return;
       }
       if (ctx.activeRoute) {
         ctx.routeSelector.markFailed(getRouteKey(ctx.activeRoute), {
-          reason: errorObj.message,
+          reason: lastError.message,
           environmentId: ctx.environmentId,
         });
       }
-      ctx.setState({ ...ctx.state, connection: 'reconnecting', lastError: errorObj.message });
+      ctx.setState({ ...ctx.state, connection: 'reconnecting', lastError });
       const delay = computeReconnectDelayMs(ctx);
       ctx.reconnectAttempt += 1;
       const scheduledGen = ctx.connectGen;
@@ -1236,17 +1228,17 @@ function attachSocket(
       const expectedGen = ctx.connectGen;
       connectSse(ctx).then(
         () => resolvePending?.(),
-        (err) => {
-          const errorObj = err instanceof Error ? err : new Error(String(err));
+        (err: unknown) => {
+          const lastError = asNotConnected(err);
           if (rejectPending) {
             if (!ctx.closed && ctx.connectGen === expectedGen) {
-              ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: errorObj.message });
+              ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
             }
-            rejectPending(errorObj);
+            rejectPending(lastError);
             return;
           }
           if (ctx.closed || ctx.connectGen !== expectedGen) return;
-          ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: errorObj.message });
+          ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
           goOnAfterNoStream(ctx, err);
         },
       );
@@ -1292,7 +1284,7 @@ function attachSocket(
 
   ws.addEventListener('error', () => {
     if (ctx.ws !== ws || isStreamNext()) return;
-    ctx.setState({ ...ctx.state, lastError: NOT_REACHED });
+    ctx.setState({ ...ctx.state, lastError: new NotReachedError() });
   });
 }
 
@@ -1309,7 +1301,7 @@ export function hasLiveTransportForReconnectGuard(ctx: ClientTransportContext): 
   return false;
 }
 
-export function scheduleSingleWsReconnect(ctx: ClientTransportContext, lastError?: string): void {
+export function scheduleSingleWsReconnect(ctx: ClientTransportContext, lastError?: NotConnectedError): void {
   if (ctx.closed || ctx.disposed || ctx.options.reconnect === false) return;
   if (ctx.reconnectTimer) {
     clearTimeout(ctx.reconnectTimer);
@@ -1344,7 +1336,7 @@ export function scheduleSingleWsReconnect(ctx: ClientTransportContext, lastError
 export function scheduleReconnectAfterFailure(
   ctx: ClientTransportContext,
   expectedGen: number,
-  lastError?: string,
+  lastError?: NotConnectedError,
 ): void {
   if (
     ctx.closed
@@ -1387,7 +1379,7 @@ export function scheduleMultiRouteReconnect(ctx: ClientTransportContext): void {
       ctx.setState({
         ...ctx.state,
         connection: 'disconnected',
-        lastError: err instanceof Error ? err.message : String(err),
+        ...reasonIn(err),
       });
       scheduleMultiRouteReconnect(ctx);
     });

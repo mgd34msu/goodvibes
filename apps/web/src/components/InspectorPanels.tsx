@@ -822,6 +822,7 @@ export function InspectorPanels(props: {
               key={tab}
               type="button"
               className={`gv-tab ${activeTab === tab ? 'active' : ''}`}
+              aria-pressed={activeTab === tab}
               onClick={() => onSelectTab(tab)}
             >
               {tab === 'fleet'
@@ -1147,6 +1148,7 @@ export function InspectorPanels(props: {
                       key={m}
                       type="button"
                       className={`gv-btn ${diffMode === m ? 'gv-btn-accent' : ''}`}
+                      aria-pressed={diffMode === m}
                       style={{ fontSize: 11, padding: '2px 7px' }}
                       onClick={() => { setDiffMode(m); void refreshGit(m); }}
                     >
@@ -1335,6 +1337,7 @@ export function InspectorPanels(props: {
                   key={t.ptyId}
                   type="button"
                   className={`gv-pill ${t.ptyId === activePtyId ? 'active' : ''}`}
+                  aria-pressed={t.ptyId === activePtyId}
                   onClick={() => setActivePtyId(t.ptyId)}
                 >
                   {t.label}{t.running ? '' : ' (ended)'}
@@ -1371,13 +1374,13 @@ export function InspectorPanels(props: {
             <div className="gv-row-between">
               <strong>Preview</strong>
               <div className="gv-row">
-                <button type="button" className={`gv-icon-btn ${viewportMode === 'desktop' ? 'active' : ''}`} title="Full width" aria-label="Full width" onClick={() => setViewportMode('desktop')}>
+                <button type="button" className={`gv-icon-btn ${viewportMode === 'desktop' ? 'active' : ''}`} title="Full width" aria-label="Full width" aria-pressed={viewportMode === 'desktop'} onClick={() => setViewportMode('desktop')}>
                   <Monitor size={14} />
                 </button>
-                <button type="button" className={`gv-icon-btn ${viewportMode === 'tablet' ? 'active' : ''}`} title="Width of a tablet" aria-label="Width of a tablet" onClick={() => setViewportMode('tablet')}>
+                <button type="button" className={`gv-icon-btn ${viewportMode === 'tablet' ? 'active' : ''}`} title="Width of a tablet" aria-label="Width of a tablet" aria-pressed={viewportMode === 'tablet'} onClick={() => setViewportMode('tablet')}>
                   <Tablet size={14} />
                 </button>
-                <button type="button" className={`gv-icon-btn ${viewportMode === 'mobile' ? 'active' : ''}`} title="Width of a phone" aria-label="Width of a phone" onClick={() => setViewportMode('mobile')}>
+                <button type="button" className={`gv-icon-btn ${viewportMode === 'mobile' ? 'active' : ''}`} title="Width of a phone" aria-label="Width of a phone" aria-pressed={viewportMode === 'mobile'} onClick={() => setViewportMode('mobile')}>
                   <Smartphone size={14} />
                 </button>
                 <button

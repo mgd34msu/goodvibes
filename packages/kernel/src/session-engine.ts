@@ -1468,15 +1468,16 @@ export class SessionEngine {
     this.sink.commit([{ event: { type: 'turn.files', sessionId, turnId, attachments: [...attachments] }, sessionId }]);
   }
 
-  /** The end of a call that went on after its reply, for the row it has there. */
+  /** The end of a call that went on after its reply, for the row it has there. Without `ofTurn` it is the newest call of that id. */
   emitLateToolResult(
     sessionId: string,
     callId: string,
     status: 'done' | 'error' | 'cancelled',
     { detail = '', error, output }: { readonly detail?: string | undefined; readonly error?: string | undefined; readonly output?: ToolOutput | undefined },
+    ofTurn?: string,
   ): void {
     if (this.disposed || this.sink.isClosed()) return;
-    const turnId = this.sink.turnOfCall(sessionId, callId);
+    const turnId = this.sink.turnOfCall(sessionId, callId, ofTurn);
     // Without words of its own, the end still replaces what the row said while the call ran.
     if (turnId) this.emitToolResult(sessionId, turnId, callId, status, detail, error, output);
   }

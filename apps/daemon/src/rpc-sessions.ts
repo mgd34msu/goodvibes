@@ -149,6 +149,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     programServers,
     programAccounts,
     programAdditions,
+    leftCalls,
     nextMessages,
     modelChoices,
     getTurnInjectionHistory,
@@ -667,7 +668,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       ...(source.model !== undefined ? { model: source.model } : {}),
       source: 'fork',
     }, stop);
-    const forked = await orAborted(engine.forkSession(source.id, { ...copy, stop }), stop);
+    const forked = await orAborted(leftCalls.copied(source.id, () => engine.forkSession(source.id, { ...copy, stop })), stop);
     call?.goesThrough();
     // At once, before anything can happen in the copy.
     exposure.inherit(source.id, forked.id);
@@ -895,6 +896,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!detail) throw noSuchChat();
       if (p.before === undefined) {
         programAdditions.lookLater(p.sessionId);
+        leftCalls.lookLater(p.sessionId);
         if (p.stream && caller) auth.eventStreams.loads(caller, p.stream, detail);
       }
       const suggestion = nextMessages.after(p.sessionId, detail.messages.at(-1)?.id);

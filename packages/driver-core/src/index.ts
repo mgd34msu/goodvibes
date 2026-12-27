@@ -538,6 +538,8 @@ export interface DriverSession {
   readonly hasInstructions?: boolean | undefined;
   /** How to reopen this conversation in a new session; `undefined` if the program cannot. */
   resumeState?(): DriverResumeState | undefined;
+  /** Every call `onLateResult` can still tell a result of, where the program has more of them than `resumeState` names. */
+  openCalls?(): readonly DriverOpenCall[];
   /** The program can no longer go on with this conversation: the next session begins from the transcript. */
   hasLostConversation?(): boolean;
   /** True while the program still works on something it started and has not reported finished. */

@@ -31,6 +31,29 @@ export interface ReopenableConversation extends DriverConversationScope {
   readonly turnEnds: Readonly<Record<string, string>>;
 }
 
+/** A call that goes on in the program of one session, and has a row in a copy of that session as well. */
+export interface CopiedCall extends DriverConversationScope, DriverOpenCall {
+  readonly turnId: string;
+  /** The session whose program goes on with it. It can be deleted meanwhile. */
+  readonly ownerId: string;
+  /** As `programKey` names it. */
+  readonly program: string;
+  /** What the program calls its conversation; undefined where nobody can say later how the call ended. */
+  readonly conversationId: string | undefined;
+}
+
+interface CopiedCallRow {
+  readonly turn_id: string;
+  readonly call_id: string;
+  readonly native_id: string | null;
+  readonly owner_id: string;
+  readonly program: string;
+  readonly conversation_id: string | null;
+  readonly place: string | null;
+  readonly cwd: string;
+  readonly is_non_owner: number;
+}
+
 /** In place of the newest message the program has, when all it has was said before the first one here. */
 const NOT_TOLD = '';
 
@@ -62,7 +85,7 @@ export function knownPosition({ known }: DriverResumeState, lastMessage: Message
 }
 
 /** Whether the program still has the conversation where it keeps them now. */
-export function hasConversation(place: string | undefined, earlier: ReopenableConversation): boolean {
+export function hasConversation(place: string | undefined, earlier: DriverConversationScope): boolean {
   return earlier.place === undefined || place === undefined || earlier.place === place;
 }
 
@@ -173,6 +196,7 @@ export class DriverConversations {
     sink.subscribe(({ event }) => {
       if (event.type === 'session.deleted' && !sink.isClosed()) {
         sink.db.query('DELETE FROM daemon_driver_conversations WHERE session_id = ?').run(event.sessionId);
+        sink.db.query('DELETE FROM daemon_copied_calls WHERE session_id = ?').run(event.sessionId);
         this.unclaim(event.sessionId);
       }
     });
@@ -318,6 +342,74 @@ export class DriverConversations {
 
   delete(sessionId: string, program: string): void {
     this.sink.db.query('DELETE FROM daemon_driver_conversations WHERE session_id = ? AND program = ?').run(sessionId, program);
+  }
+
+  /** The conversations of a session that were left with calls whose end is still to be told. */
+  withOpenCalls(sessionId: string): ReadonlyArray<{ readonly program: string; readonly conversation: ReopenableConversation }> {
+    return this.sink.db
+      .query<{ program: string; conversation_json: string; last_message_id: string }, [string]>(
+        `SELECT program, conversation_json, last_message_id FROM daemon_driver_conversations
+         WHERE session_id = ? AND json_array_length(conversation_json, '$.resume.openCalls') > 0`,
+      )
+      .all(sessionId)
+      .flatMap((row) => {
+        const conversation = parseConversation(row.conversation_json, row.last_message_id);
+        return conversation ? [{ program: row.program, conversation }] : [];
+      });
+  }
+
+  /** The end of these calls was told: the program is not asked for it any more. */
+  endCalls(sessionId: string, program: string, callIds: readonly string[]): void {
+    const left = this.get(sessionId, program);
+    if (!left?.resume.openCalls?.some(({ callId }) => callIds.includes(callId))) return;
+    const { turnEnds: _same, resume, ...kept } = left;
+    const openCalls = resume.openCalls?.filter(({ callId }) => !callIds.includes(callId));
+    this.set(sessionId, program, { ...kept, resume: { ...resume, openCalls } }, undefined);
+  }
+
+  /** Keeps which calls of the copy `sessionId` go on in the program of another session. */
+  addCopiedCalls(sessionId: string, calls: readonly CopiedCall[]): void {
+    const add = this.sink.db.query(
+      `INSERT OR REPLACE INTO daemon_copied_calls
+         (session_id, turn_id, call_id, native_id, owner_id, program, conversation_id, place, cwd, is_non_owner)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.sink.db.transaction(() => {
+      for (const { turnId, callId, nativeId, ownerId, program, conversationId, place, cwd, isNonOwner } of calls) {
+        add.run(sessionId, turnId, callId, nativeId ?? null, ownerId, program, conversationId ?? null, place ?? null, cwd, isNonOwner ? 1 : 0);
+      }
+    })();
+  }
+
+  /** What `addCopiedCalls` kept for this copy. */
+  copiedCalls(sessionId: string): readonly CopiedCall[] {
+    return this.sink.db
+      .query<CopiedCallRow, [string]>('SELECT * FROM daemon_copied_calls WHERE session_id = ?')
+      .all(sessionId)
+      .map((row) => ({
+        turnId: row.turn_id,
+        callId: row.call_id,
+        nativeId: row.native_id ?? undefined,
+        ownerId: row.owner_id,
+        program: row.program,
+        conversationId: row.conversation_id ?? undefined,
+        place: row.place ?? undefined,
+        cwd: row.cwd,
+        isNonOwner: row.is_non_owner === 1,
+      }));
+  }
+
+  /** The copies that have a row for this call of a session's program. */
+  copiesWith(ownerId: string, program: string, callId: string): ReadonlyArray<{ readonly sessionId: string; readonly turnId: string }> {
+    return this.sink.db
+      .query<{ sessionId: string; turnId: string }, [string, string, string]>(
+        'SELECT session_id AS sessionId, turn_id AS turnId FROM daemon_copied_calls WHERE owner_id = ? AND call_id = ? AND program = ?',
+      )
+      .all(ownerId, callId, program);
+  }
+
+  dropCopiedCall(sessionId: string, turnId: string, callId: string): void {
+    this.sink.db.query('DELETE FROM daemon_copied_calls WHERE session_id = ? AND turn_id = ? AND call_id = ?').run(sessionId, turnId, callId);
   }
 }
 

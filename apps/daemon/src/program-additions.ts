@@ -69,12 +69,20 @@ export class ProgramAdditions {
   }
 
   private askRunning(sessionId: string, entry: ActiveDriverSessionEntry, signal: AbortSignal, isFree: () => boolean): Promise<void> {
-    const { activeDriverSessions, idleDriverSessions } = this.daemon;
+    const { activeDriverSessions, idleDriverSessions, leftCalls } = this.daemon;
     return withKeyedLock(this.asking, sessionId, async () => {
       const { session, seenThrough } = entry;
       if (!session.readAdded || !seenThrough || !isFree()) return;
-      const answer = await session.readAdded(signal);
-      this.endCalls(sessionId, answer?.results);
+      const answer = await session.readAdded(signal).catch((err: unknown) => {
+        // A program that is being ended meanwhile owes no answer.
+        if (activeDriverSessions.get(sessionId) === entry) throw err;
+        return undefined;
+      });
+      if (answer?.results?.length) {
+        leftCalls.tell(sessionId, programKey(session.driverId, entry.acpAgentId), answer.results, () => {
+          idleDriverSessions.rememberCurrent(sessionId, session.driverId);
+        });
+      }
       if (!answer || (answer.messages.length === 0 && isSamePlace(answer.position, session.resumeState?.()?.known))) return;
       const added = await this.asRecords(sessionId, session.driverId, answer);
       if (!isFree() || activeDriverSessions.get(sessionId) !== entry) return;
@@ -91,7 +99,7 @@ export class ProgramAdditions {
 
   /** Without the session's own program, which only a message starts: the one that is there for all questions of this kind. */
   private async askElsewhere(session: SessionRecord, isFree: () => boolean): Promise<void> {
-    const { sink, drivers, idleDriverSessions, modelChoices, programAccounts, programConversations, programSetups } = this.daemon;
+    const { sink, drivers, idleDriverSessions, leftCalls, modelChoices, programAccounts, programConversations, programSetups } = this.daemon;
     const { id: sessionId, driverId } = session;
     const driver = drivers.get(driverId);
     const chosen = modelChoices.programOf(session);
@@ -116,34 +124,32 @@ export class ProgramAdditions {
       const isSame = conversations.get(sessionId, program)?.lastMessageId === left.lastMessageId;
       const lastMessageId = isFree() && isSame ? this.put(sessionId, left.lastMessageId, added) : undefined;
       if (lastMessageId === undefined) return;
-      this.endCalls(sessionId, answer.results);
       const openCalls = resume.openCalls?.filter(({ callId }) => !answer.results?.some((result) => result.callId === callId));
       const { turnEnds: _ends, ...kept } = left;
       // A program that cannot go back begins anew after a rewind.
       const turns = driver.capabilities.rollback ? withAdded(resume.turns ?? [], added.turns, (turn) => turn) : resume.turns;
-      conversations.set(sessionId, program, {
-        ...kept,
-        resume: { ...resume, turns, known: answer.position, openCalls },
-        lastMessageId,
-      }, added.turnEnds);
+      leftCalls.tell(sessionId, program, answer.results ?? [], () => {
+        conversations.set(sessionId, program, {
+          ...kept,
+          resume: { ...resume, turns, known: answer.position, openCalls },
+          lastMessageId,
+        }, added.turnEnds);
+      });
     } finally {
       this.reading.delete(sessionId);
     }
   }
 
-  /** Calls the program went on with after a reply the session shows already. */
-  private endCalls(sessionId: string, results: AddedMessages['results']): void {
-    for (const { callId, status, ...rest } of results ?? []) this.daemon.engine.emitLateToolResult(sessionId, callId, status, rest);
-  }
-
   /** The program has ended, its calls with it, and nobody can say how far they had come. */
-  private endLostCalls(sessionId: string, program: ProgramRef, { turnEnds, resume, ...kept }: ReopenableConversation): void {
-    const { openCalls, ...rest } = resume;
-    if (!openCalls?.length) return;
-    const { idleDriverSessions, programConversations } = this.daemon;
+  private endLostCalls(sessionId: string, program: ProgramRef, { resume }: ReopenableConversation): void {
+    const callIds = (resume.openCalls ?? []).map(({ callId }) => callId);
+    if (callIds.length === 0) return;
+    const { idleDriverSessions, leftCalls, programConversations } = this.daemon;
     const outcome = endedWithProgram(programConversations.nameOf(program));
-    this.endCalls(sessionId, openCalls.map(({ callId }) => ({ callId, ...outcome })));
-    idleDriverSessions.conversations.set(sessionId, programKey(program.driverId, program.acpAgentId), { ...kept, resume: rest }, turnEnds);
+    const key = programKey(program.driverId, program.acpAgentId);
+    leftCalls.tell(sessionId, key, callIds.map((callId) => ({ callId, ...outcome })), () => {
+      idleDriverSessions.conversations.endCalls(sessionId, key, callIds);
+    });
   }
 
   /** The id of the last message the program has now; undefined when the session does not show the one it had last. */
@@ -227,8 +233,10 @@ export class ProgramAdditions {
 
   private report(sessionId: string, err: unknown): void {
     const { sink, live } = this.daemon;
-    if (live.daemonStopped || sink.isClosed()) return;
-    const program = programAsking(sink.getSession(sessionId)?.driverId ?? 'native');
+    const session = live.daemonStopped || sink.isClosed() ? undefined : sink.getSession(sessionId);
+    // It can have been deleted meanwhile, and its program ended.
+    if (!session) return;
+    const program = programAsking(session.driverId);
     console.error(`[goodvibes-daemon] What was added to session ${sessionId} in ${program} could not be read: ${sanitizeDriverErrorText(err)}`);
   }
 }

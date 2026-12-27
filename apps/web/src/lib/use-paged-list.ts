@@ -38,6 +38,8 @@ export interface PagedList<T, A = undefined> extends ListPage<T, A> {
   readonly reloadFrom: (row: number) => Promise<void>;
   /** Reads the list again, as far as it was shown. The answer is that of `search`. */
   readonly reload: () => Promise<boolean>;
+  /** Shows what came of a change until the list is read again: a row that came in at its top, or one that went. Not for a search. */
+  readonly change: (rows: (before: readonly T[]) => readonly T[]) => void;
 }
 
 /** A list that the daemon hands out page by page, with a search field that looks through all of it. */
@@ -154,6 +156,14 @@ export function usePagedList<T extends { readonly id: string }, A = undefined>(
     return run.done;
   }, [readFromStart]);
 
+  const change = useCallback((rows: (before: readonly T[]) => readonly T[]): void => {
+    const before = shownRef.current;
+    const items = rows(before.items);
+    const more = items.length - before.items.length;
+    // The rows behind them have moved by as many places in the service
+    show({ ...before, items, total: before.total + more, read: before.read + more });
+  }, [show]);
+
   const lookFor = useCallback((next: string): void => {
     dropPending();
     isOther.current = true;
@@ -231,6 +241,7 @@ export function usePagedList<T extends { readonly id: string }, A = undefined>(
     readOn,
     reloadFrom,
     reload,
+    change,
   };
 }
 

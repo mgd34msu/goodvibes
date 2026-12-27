@@ -204,6 +204,8 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
   ) => Promise<{ readonly items: readonly T[]; readonly total: number; readonly about?: A | undefined }>,
   /** The person opened this very list with a press, so the first reading may ask for the passkey. */
   isOpenedByPress = false,
+  /** Whether all that has changed was changed on this page, which put it into the list. Nothing is said then when only the passkey is missing. */
+  isAllShown?: () => Promise<boolean>,
 ): ListReading<T, A> {
   const [reading, setReading] = useState<Reading>();
   const now = useRef({
@@ -269,7 +271,8 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
     } catch (err) {
       hasWorked = false;
       now.isLocked ||= isStepUpRequiredError(err);
-      if (turn === now.turn) setReading((before) => readingAfter(before, err, isChanged));
+      const isKnown = isChanged && !isByPerson && isPasskeyMissing(err) && await isAllShown?.() === true;
+      if (turn === now.turn) setReading((before) => (isKnown && before ? before : readingAfter(before, err, isChanged)));
     }
     if (!isByPerson || turn !== now.turn) return hasWorked;
     now.isAsked = false;

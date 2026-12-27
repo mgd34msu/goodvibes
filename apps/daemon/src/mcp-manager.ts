@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
-import { firstChars, isAtServerOf, unrefTimer, type DriverId, type McpNotKept, type PermissionMode } from '@goodvibes/contracts';
+import { firstChars, isAtServerOf, StoppedError, unrefTimer, type DriverId, type McpNotKept, type PermissionMode } from '@goodvibes/contracts';
 import {
   canShowMcpPrompt,
   mcpPromptAnswer,
@@ -608,7 +608,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     if (isStopping()) throw new Error('Daemon shutting down');
     if (stop?.aborted && isBeingStarted(id)) {
       await stopStarting(id);
-      throw new Error(stoppedText(id, `The MCP server "${id}" is saved, but it was not started.`));
+      throw new StoppedError(stoppedText(id, `The MCP server "${id}" is saved, but it was not started.`));
     }
     const entry = mcpClients.get(id);
     if (entry && isUsable(entry.client)) return { id, toolNames: entry.toolNames, digest: entry.client.getToolsDigest() };
@@ -1366,7 +1366,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         if (isStopping()) throw new Error('Daemon shutting down', { cause: err });
         isWanted.throwIfAborted();
         if (cfg.stop?.aborted) {
-          throw new Error(stoppedText(cfg.id, goesOnMeanwhile ? `The MCP server "${cfg.renames ?? cfg.id}" runs on as before.` : ''), { cause: err });
+          throw new StoppedError(stoppedText(cfg.id, goesOnMeanwhile ? `The MCP server "${cfg.renames ?? cfg.id}" runs on as before.` : ''), { cause: err });
         }
         const needs = await orAborted(needsOf(err, client.config, sendsKey(client.config, sentKeyHeader)), end);
         if (!needs || isStopping()) {

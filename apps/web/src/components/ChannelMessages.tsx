@@ -150,7 +150,7 @@ export function UndeliveredMessages(props: PanelProps) {
     }).finally(() => load({ isChanged: true }));
   };
   const drop = ({ id, channelId }: UndeliveredMessage): void => {
-    void run((c) => dropUndelivered(callOf(c), id), () => onNotify(`The message to ${channelName(channelId)} won't be sent`, 'success'))
+    void run((c) => dropUndelivered(callOf(c), id), () => onNotify(`The message to ${channelName(channelId)} won't be sent again`, 'success'))
       .finally(() => load({ isChanged: true }));
   };
   return (

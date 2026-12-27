@@ -231,7 +231,7 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
   drop({ id }: UndeliveredMessage, label: string): void {
     this.settle('Removing it', 1, async () => {
       await dropUndelivered(this.call, id);
-      return `The message to ${label} won't be sent`;
+      return `The message to ${label} won't be sent again`;
     });
   }
 

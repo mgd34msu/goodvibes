@@ -942,24 +942,43 @@ function removeUnfinished(folder: HeldFolder, unfinished: string): void {
   }
 }
 
+/** `isSynced`: it is on the drive before it goes on, which can take long. */
+interface NewContent {
+  readonly bytes: Uint8Array;
+  readonly mode?: number | undefined;
+  readonly isSynced: boolean;
+}
+
 /**
- * Writes a file so that it is there whole or not at all, also after the power has gone. With `mode` it is one of GoodVibes'
- * own. Without, it is the person's: see `putWholeIn`.
+ * Writes what is to take the place of a file, so that nothing but a rename is left to do. It lies in `beside`, a folder on the
+ * same drive. Returns the name that it has until then. With `mode` it is one of GoodVibes' own. Without, it is the person's: see
+ * `putWholeIn`.
  */
-export function writeWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array, mode?: number): void {
-  for (const hear of folderListeners) hear(folder.path);
+export function writeBeside(folder: HeldFolder, name: string, { bytes, mode, isSynced }: NewContent, beside: HeldFolder): string {
+  for (const hear of folderListeners) hear(beside.path);
   const unfinished = unfinishedName(name);
   const isNew = mode === undefined && !folder.has(name);
-  const fd = folder.open(unfinished, NEW_FILE, isNew ? FOR_OTHERS : 0o600);
+  const fd = beside.open(unfinished, NEW_FILE, isNew ? FOR_OTHERS : 0o600);
   try {
     try {
       writeAllSync(fd, bytes);
       if (mode === undefined) takeOver(folder, name, fd, isNew);
       else setMode(fd, mode);
-      fsyncSync(fd);
+      if (isSynced) fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
+  } catch (err) {
+    removeUnfinished(beside, unfinished);
+    throw err;
+  }
+  return unfinished;
+}
+
+/** Writes a file so that it is there whole or not at all, also after the power has gone. `mode`: see `writeBeside`. */
+export function writeWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array, mode?: number): void {
+  const unfinished = writeBeside(folder, name, { bytes, mode, isSynced: true }, folder);
+  try {
     folder.rename(unfinished, name);
   } catch (err) {
     removeUnfinished(folder, unfinished);

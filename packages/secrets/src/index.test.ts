@@ -153,7 +153,7 @@ describe('@goodvibes/secrets', () => {
       const hook = ['https://hooks.example.test', 'services', path].join('/');
       store.setAll({ SEARXNG_URL: `https://ana:${login}@search.example.test:8443/${path}/?token=${query}`, IMAP_HOST: 'mail.example.test', 'hooks.url.one': hook });
       const line = `https://ana:${login}@search.example.test:8443/${path}/?token=${query} https://search.example.test:8443/${path}/?token=${query} ${query} mail.example.test ${hook}/more`;
-      expect(redactLogText(line, { secretValues: store.allSecretValuesForRedaction() })).toBe(
+      expect(redactLogText(line, { secretValues: store.withServersShown(store.allSecretValuesForRedaction()) })).toBe(
         'https://[REDACTED]@search.example.test:8443/[REDACTED] https://search.example.test:8443/[REDACTED] [REDACTED] mail.example.test [REDACTED]/more',
       );
     } finally {

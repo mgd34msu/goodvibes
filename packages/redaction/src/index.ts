@@ -567,7 +567,7 @@ function isNamedLikeSecret(name: string, value: string): boolean {
 }
 
 /** The password and the keys in an address like `postgres://user:…@host/db?api_key=…`, as they are written and as they are read. */
-function secretValuesInAddress(address: string): string[] {
+export function secretValuesInAddress(address: string): string[] {
   if (!address.includes('://') || !URL.canParse(address)) return [];
   const { protocol, username, password, searchParams } = new URL(address);
   // On the web a name without a password is a key; the user name of a database is none.
@@ -576,7 +576,7 @@ function secretValuesInAddress(address: string): string[] {
     ...(password ? [password, new URLSearchParams(`p=${password.replaceAll('+', '%2B')}`).get('p') ?? ''] : []),
     ...(isKey ? [username] : []),
     ...[...searchParams].flatMap(([name, value]) => (isNamedLikeSecret(name, value) ? [value, encodeURIComponent(value)] : [])),
-  ];
+  ].filter(Boolean);
 }
 
 /**
@@ -591,11 +591,11 @@ export function secretValuesIn(named: Readonly<Record<string, string | undefined
 }
 
 /**
- * What stands in a list of known values for the address of a server, whose name is no secret. The name stays readable
- * wherever the address stands in a text; its login, its path and what follows are hidden, and the keys in it everywhere.
+ * What stands in the list of known values of a log for the address of a server, whose name is no secret. The name stays
+ * readable wherever the address stands in a text; its login, its path and what follows are hidden, and the keys in it everywhere.
  */
 export const knownValuesOfAddress = (address: string): string[] =>
-  [...new Set([...readableAddress(address), ...secretValuesInAddress(address.trim())])].filter(Boolean);
+  [...new Set([...readableAddress(address), ...secretValuesInAddress(address.trim())])];
 
 function isBinaryLike(value: object): boolean {
   return ArrayBuffer.isView(value) || value instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer);

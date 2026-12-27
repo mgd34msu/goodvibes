@@ -134,6 +134,8 @@ export interface GateReadingSummary {
 export interface ReadGateActionOptions {
   readonly timeoutMs?: number | undefined;
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+  /** The same without the stored addresses of servers, to say truly why the model wasn't asked. */
+  readonly secretsBesidesServers?: (() => readonly string[]) | undefined;
 }
 
 function hasValidProbability(r?: YesNoReading): boolean {
@@ -484,10 +486,13 @@ function refusedAtHigh(why: string): string {
   return `The decision model decided against this: ${why}. Find another way to reach the goal, or tell the user what you need.`;
 }
 
-function withheldForSecrets(): GateReadingSummary {
+/** `isOnlyAddress`: nothing is held back but the stored address of a server, which is no secret by itself. */
+function withheld(isOnlyAddress: boolean): GateReadingSummary {
   return {
     verdict: 'ask',
-    reason: "This holds a password, a key or a card number, so the decision model wasn't asked.",
+    reason: isOnlyAddress
+      ? "This names the address of a server that is stored with your keys, so the decision model wasn't asked."
+      : "This holds a password, a key or a card number, so the decision model wasn't asked.",
     battery: boundaryBattery.name,
     stakes: 'critical',
     notAsked: true,
@@ -509,9 +514,15 @@ export async function readGateAction(
   const safeTargetPaths = req.targetPaths?.map((p) => redactLocalText(p, secretValues));
   const rawCommands = extractCommandCandidatesFromRawInput(req.rawInput, req.command);
   const safeRawCommands = rawCommands.map((c) => redactLocalText(c, secretValues));
+  const serialized = req.rawInput === undefined ? undefined : safeJsonStringify(req.rawInput);
+  const isOnlyAddress = (): boolean => {
+    const secrets = options.secretsBesidesServers?.();
+    return secrets !== undefined
+      && [req.summary, req.command ?? '', ...(req.targetPaths ?? []), ...rawCommands].every((text) => redactLocalText(text, secrets) === text)
+      && (!serialized?.ok || inputForModel(serialized.text, secrets)?.holdsSecret === false);
+  };
   let safeRawInputJson: string | undefined;
-  if (req.rawInput !== undefined) {
-    const serialized = safeJsonStringify(req.rawInput);
+  if (serialized) {
     const input = serialized.ok ? inputForModel(serialized.text, secretValues) : undefined;
     // Nobody is asked instead of the model at High, so there it gets what is masked, or is told why it gets nothing.
     if (!decidesAlone) {
@@ -526,7 +537,7 @@ export async function readGateAction(
           notAsked: true,
         };
       }
-      if (input.holdsSecret) return withheldForSecrets();
+      if (input.holdsSecret) return withheld(isOnlyAddress());
     }
     safeRawInputJson = input?.text ?? (serialized.ok ? '"[nested too deeply to be shown]"' : '"[could not be read]"');
   }
@@ -537,7 +548,7 @@ export async function readGateAction(
       || (req.command !== undefined && safeCommand !== req.command)
       || Boolean(req.targetPaths && safeTargetPaths && req.targetPaths.some((p, i) => p !== safeTargetPaths[i]))
       || rawCommands.some((c, i) => c !== safeRawCommands[i]);
-    if (hasSensitiveInput) return withheldForSecrets();
+    if (hasSensitiveInput) return withheld(isOnlyAddress());
     if (safeRawInputJson !== undefined && safeRawInputJson.length > MAX_GATE_RAW_INPUT_CHARS) {
       return {
         verdict: 'ask',

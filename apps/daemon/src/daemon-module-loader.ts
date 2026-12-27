@@ -581,6 +581,7 @@ export function populateOptInCatalog(deps: {
       return policy.clampPermissionMode(parsed.success ? parsed.data : 'ask');
     },
     getExtraSecrets: () => secretValuesProvider(),
+    getSecretsForLogs: () => secrets.withServersShown(secretValuesProvider()),
     sharedCardRedactor,
     optInRuntimes: live.optInRuntimes,
     onBrowserReady: (ctrl) => { live.activeBrowserHandle = ctrl; },

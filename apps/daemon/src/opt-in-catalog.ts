@@ -529,6 +529,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly optInRuntimes?: DaemonOptInRuntimes | undefined;
   readonly getHostCeiling?: (() => PermissionMode) | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+  /** The same for logs, traces and support bundles, where the names of the user's own servers can be read. */
+  readonly getSecretsForLogs?: (() => readonly string[]) | undefined;
   readonly onScheduleDue?: ((schedule: ScheduleRecord, ctx?: ScheduleRunContext) => Promise<void> | void) | undefined;
   readonly getTimeZone?: (() => string | undefined) | undefined;
   readonly onWatcherChanges?: ((changes: readonly WatcherChange[]) => Promise<void> | void) | undefined;
@@ -2030,7 +2032,7 @@ export function createDefaultOptInCatalog(deps: {
       return wrapModuleWithWarmSecrets(createObserveModule(
         deps.db,
         {
-          getExtraSecrets: deps.getExtraSecrets,
+          getExtraSecrets: deps.getSecretsForLogs,
           decisionLog: deps.decisionLog,
           getOtlpAuthHeader: () => deps.secretResolver?.('OTEL_EXPORTER_OTLP_AUTH_HEADER'),
           getOtlpAuthHeaderAsync: () => resolveSecretAsync('OTEL_EXPORTER_OTLP_AUTH_HEADER'),

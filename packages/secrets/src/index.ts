@@ -1142,6 +1142,8 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   private readonly outsideAnswers = new Map<string, OutsideAnswer>();
   /** Hears when `outsideKey` would say something else of a key than it did, and whether that is because the key was given. */
   onOutsideKey: ((isGiven: boolean) => void) | undefined;
+  /** Hears when a name comes to those that are stored or goes from them. Another value under the same name changes nothing in the list. */
+  onListChanged: (() => void) | undefined;
   private readonly externalRefCacheTtlMs: number;
   private readonly externalRefCacheMaxEntries: number;
   private readonly nowFn: () => number;
@@ -2127,8 +2129,8 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       } else {
         this.activeStorage = { storage: 'file', hardened: false };
       }
-      this.entries = Object.create(null) as Record<string, StoredSecretEntry>;
       this.lastStoreIdentity = null;
+      this.takeOver(Object.create(null) as Record<string, StoredSecretEntry>);
       return;
     }
 
@@ -2150,13 +2152,30 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     }
 
     this.setCachedMasterKey(key);
-    this.entries = freshEntries;
     this.lastStoreIdentity = id;
+    this.takeOver(freshEntries);
+  }
+
+  /** From now on these are the stored ones, as they were read from the file. */
+  private takeOver(entries: Record<string, StoredSecretEntry>): void {
+    const before = this.entries;
+    this.entries = entries;
+    const names = Object.keys(entries);
+    if (names.length !== Object.keys(before).length || names.some((name) => !Object.hasOwn(before, name))) this.onListChanged?.();
   }
 
   /** Reload from disk whenever another process modified `secrets.enc`. */
   private syncFromDiskIfChanged(alreadyLocked = false): void {
     if (statIdentity(this.storePath) !== this.lastStoreIdentity) this.load(alreadyLocked);
+  }
+
+  /** For when the file has changed: whoever shows the names hears of one that another process, such as the terminal app, stored or deleted. */
+  noticeOthers(): void {
+    try {
+      this.syncFromDiskIfChanged();
+    } catch {
+      // Whoever needs one of the keys is told why it can't be read.
+    }
   }
 
   private persist(): void {
@@ -2354,6 +2373,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       throw err;
     }
     for (const entry of [...before.values(), ...entries.values()]) this.invalidateExternalRefCacheForValue(entry?.value);
+    if ([...entries].some(([name, entry]) => (entry === undefined) !== (before.get(name) === undefined))) this.onListChanged?.();
     return before;
   }
 
@@ -3228,6 +3248,7 @@ export function createSecretsModule(store: EncryptedSecretsStore, options?: {
       capabilities: ['secrets.set', 'secrets.setAll', 'secrets.list', 'secrets.has', 'secrets.delete'],
     },
     setup(ctx) {
+      store.onListChanged = () => ctx.listChanged?.('savedKeys');
       ctx.registerRpc({
         method: 'secrets.set',
         riskClass: 'admin',

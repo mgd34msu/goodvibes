@@ -169,7 +169,8 @@ export function temporaryPath(folder: string): string {
 
 /**
  * What to say with the output of a command that wanted to use names in `/tmp` which something else has. What the helper has
- * to say about the worktrees of a repository is in the same file, and begins with a whole path.
+ * to say about the worktrees of a repository is in the same file, and begins with a whole path. A line with the number and the
+ * name of a program that the command wanted to signal begins with two slashes.
  */
 export function noteOnTaken({ path, taken }: SharedTmp): readonly string[] {
   let text: string;
@@ -180,7 +181,12 @@ export function noteOnTaken({ path, taken }: SharedTmp): readonly string[] {
     return [];
   }
   const lines = text.split('\n').filter(Boolean).map(unescaped);
-  const others = lines.filter((line) => line.startsWith('/'));
+  const programs = lines.flatMap((line) => { const [, pid, name] = /^\/\/(\d+) (.*)$/s.exec(line) ?? []; return pid === undefined ? [] : [name ? `${name} (${pid})` : pid]; });
+  const others = lines.filter((line) => /^\/(?!\/)/.test(line));
+  if (programs.length > 0) {
+    const [was, it] = programs.length === 1 ? ['was', 'it'] : ['were', 'them'];
+    others.push(`${programs.join(', ')} ${was} not started by a command of this session, so this command could not signal ${it}.`);
+  }
   const names = lines.filter((line) => !line.startsWith('/')).map((name) => join(path, name));
   if (names.length === 0) return others;
   const [is, it] = names.length === 1 ? ['belongs', 'it'] : ['belong', 'them'];

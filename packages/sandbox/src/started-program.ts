@@ -8,6 +8,7 @@ import {
   argumentsOf, canReadProcesses, hasVariable, helpsInBun, lookAt, numbersBelow, readWithHolders, saysItHelps, withChildren, type SeenProcess,
   type SeenWithHolders,
 } from './processes.ts';
+import type { WrappedCommand } from './wrap.ts';
 
 /** A process that was started with `detached: true`, so that it leads a process group and a session of its own from the start. */
 export interface OwnGroupProcess {
@@ -22,9 +23,12 @@ export const hasEnded = ({ exitCode, signalCode }: Pick<OwnGroupProcess, 'exitCo
 /** Goes into the environment of a program, and everything it starts inherits it. The value also makes its number, or names its open file. */
 export type ProgramMark = Readonly<Record<string, string>>;
 
-/** For a command. In a sandbox of bubblewrap it needs none: what is in there ends with it by itself. */
-export const markForCommand = ({ sandboxedWithBwrap, id }: { readonly sandboxedWithBwrap: boolean; readonly id?: string | undefined }): ProgramMark =>
-  (sandboxedWithBwrap || !canReadProcesses ? {} : { GOODVIBES_COMMAND_ID: id ?? randomUUID() });
+/**
+ * For a command. In a sandbox of bubblewrap it needs none: what is in there ends with it by itself. `session` is what the
+ * ids of its session begin with, where its sandbox asks for that.
+ */
+export const markForCommand = ({ sandboxedWithBwrap, id, session }: Pick<WrappedCommand, 'sandboxedWithBwrap' | 'id' | 'session'>): ProgramMark =>
+  (sandboxedWithBwrap || !canReadProcesses ? {} : { GOODVIBES_COMMAND_ID: id ?? (session === undefined ? randomUUID() : `${session}-${randomUUID()}`) });
 
 const idIn = (mark: ProgramMark): string | undefined => Object.values(mark)[0];
 

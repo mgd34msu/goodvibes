@@ -594,7 +594,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         ctx.signal.addEventListener('abort', onParentAbort, { once: true });
       }
       const brought = keepScriptFiles(ctx);
-      const subCtx: ToolExecutionContext = { ...ctx, signal: localAbort.signal, passFiles: brought.passFiles };
+      const subCtx: ToolExecutionContext = { ...ctx, signal: localAbort.signal, passFiles: brought.passFiles, confirmedByUser: undefined };
 
       const callTool: CodemodeToolCaller = async (name, args) => {
         if (localAbort.signal.aborted) {

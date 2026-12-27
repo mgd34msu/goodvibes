@@ -225,7 +225,7 @@ export class DoneBefore {
 
   private numberOfVariable(variable: Variable, ways: Ways): number {
     return this.numberWith(variable, ways, () => [
-      `${Number(variable.isExported)}${variable.letters ?? ''}${variable.isReference ? '&' : ''}`, ...[...variable.items].flat(),
+      `${Number(variable.isExported)}${variable.letters ?? ''}`, ...variable.standsFor === undefined ? [] : ['&', variable.standsFor], ...[...variable.items].flat(),
     ]);
   }
 
@@ -234,7 +234,7 @@ export class DoneBefore {
       const own = withoutValue(name);
       const variable = world.variables.peek(own ?? name);
       if (own === undefined) return variable ? this.numberOfVariable(variable, world.ways) : -1;
-      if (variable?.isReference) return this.numberOfVariable(variable, world.ways);
+      if (variable?.standsFor !== undefined) return this.numberOfVariable(variable, world.ways);
       // One that isn't set is like one that is without being handed on.
       const kind = !variable && this.progress.isSetOutside(own) ? '-' : `${Number(variable?.isExported ?? false)}${variable?.letters ?? ''}`;
       return this.numberOfText(`\0${kind}${name === kindAndSize(own) && (variable?.items.size ?? 0) > 1 ? '+' : ''}`);
@@ -276,7 +276,7 @@ export class DoneBefore {
         if (kind !== 'variables') { texts.push(world[kind].peek(name) ?? ''); continue; }
         const own = withoutValue(name);
         const variable = world.variables.peek(own ?? name);
-        if (own === undefined || variable?.isReference) texts.push(...variable?.items.values() ?? []);
+        if (own === undefined || variable?.standsFor !== undefined) texts.push(variable?.standsFor ?? '', ...variable?.items.values() ?? []);
       }
     }
     return texts.filter(hasPlaces).map((text) => this.texts.under(text, world.ways)).filter(hasPlaces);
@@ -296,8 +296,8 @@ export class DoneBefore {
     const after = start.copy();
     for (const name of changed.variables) {
       const variable = end.variables.peek(name);
-      after.put(name, variable && [...variable.items.values()].some(hasPlaces)
-        ? { ...variable, items: new Map([...variable.items].map(([place, text]) => [place, renew(text)])) }
+      after.put(name, variable && [variable.standsFor ?? '', ...variable.items.values()].some(hasPlaces)
+        ? { ...variable, items: new Map([...variable.items].map(([place, text]) => [place, renew(text)])), standsFor: now(variable.standsFor) }
         : variable);
     }
     for (const kind of NAMES_OF_TEXTS) {

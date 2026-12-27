@@ -245,6 +245,31 @@ const CARRIES_OUT_INPUT = new Set([
 const AS_A_SHELL_RE = /^(?:-[a-zA-Z]*[si]|--shell|--login)$/;
 const STARTS_ITSELF_RE =/:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/;
 const NAME_RE = /^[A-Za-z_]\w*$/;
+/** A variable, or one entry of it. */
+const ENTRY_RE = /^([A-Za-z_]\w*)(?:\[([^]+)\])?$/;
+/** bash follows so many names in a row that each stand for the next one. */
+const MOST_REFERENCES = 8;
+/** What a name goes on to when its variable stands for that. Itself: it ends there. Nothing: it leads nowhere. */
+function goesOnTo(from: string, standsFor: string): string {
+  if (standsFor === UNSET || standsFor === '') return from;
+  if (isUnknown(standsFor)) return UNKNOWN;
+  const place = ENTRY_RE.exec(from)?.[2];
+  if (place === undefined) return standsFor;
+  // An entry has no entries itself.
+  return NAME_RE.test(standsFor) ? `${standsFor}[${place}]` : '';
+}
+/** What is known of a variable when it is set, beside its value. */
+interface Setting {
+  readonly isAdded?: boolean | undefined;
+  readonly isExported?: boolean | undefined;
+  readonly letters?: Variable['letters'];
+  /** It is a new one of the function, whatever has that name outside of it. */
+  readonly isNew?: boolean | undefined;
+}
+const NO_ITEMS: ReadonlyMap<string, string> = new Map<string, string>();
+const orNothing = (text: string): string | undefined => (text === UNSET ? undefined : text);
+/** Whether what is declared with it in a function is only there for the function. */
+const canBeOwn = (kind: string, world: World): boolean => kind !== 'export' && kind !== 'readonly' && world.outer !== undefined;
 const NAME_AT_RE = /[A-Za-z_]\w*|[0-9@*#?$!-]/y;
 const LEAVES = new Set(['break', 'return', 'exit', 'continue']);
 const READS = new Set(['read']);
@@ -562,6 +587,8 @@ class Reader {
   inValue = 0;
   /** How many values were put in, and how many before the present command. */
   puts = 0;
+  /** The places of entries that are just worked out. */
+  private readonly openPlaces = new Set<string>();
   private putsBefore = 0;
   tries = 1;
   private piped = 0;
@@ -918,7 +945,8 @@ class Reader {
     const known = each.find((variable) => variable !== undefined);
     if (!known) return undefined;
     const outside = each.includes(undefined) ? this.outside(start, name) : undefined;
-    const items = each.map((variable) => variable?.items ?? new Map([['0', outside ?? UNSET]]));
+    const onlyStandsFor = (variable: Variable | undefined): boolean => variable?.standsFor !== undefined && variable.items.size === 0;
+    const items = each.map((variable) => (onlyStandsFor(variable) ? new Map([['0', '']]) : variable?.items ?? new Map([['0', outside ?? UNSET]])));
     const merged = new Map<string, string>();
     for (const place of new Set(items.flatMap((own) => [...own.keys()]))) {
       const texts = items.map((own) => own.get(place));
@@ -929,7 +957,7 @@ class Reader {
       items: merged,
       isExported: each.some((variable) => (variable ? variable.isExported : outside !== undefined)),
       letters: known.letters,
-      isReference: known.isReference,
+      standsFor: each.every((variable) => variable?.standsFor === undefined) ? undefined : this.texts.either(meeting, each.map((variable) => variable?.standsFor ?? UNSET)),
     };
   }
 
@@ -1222,8 +1250,8 @@ class Reader {
           for (const body of this.bodiesOf(world.functions.get(name))) add(this.writtenIn(body));
         }
         for (const [, name = '', change = ''] of piece.matchAll(NAMED_RE)) {
-          const values = /\d/.test(name) || name === '@' || name === '*' ? world.args : world.variables.get(this.nameOf(world, name))?.items.values();
-          for (const value of values ?? []) {
+          const values = /^\d|^[@*]$/.test(name) ? world.args ?? [] : this.basesOf(world, name).flatMap((each) => [...world.variables.get(each)?.items.values() ?? []]);
+          for (const value of values) {
             // What is left of it when it is cut can be anything that stands in it.
             if (this.texts.any(value, change ? 'letter' : 'part of a name', change ? (part) => /[a-z/]/i.test(part) : isPartOfAName)) return true;
             add(value);
@@ -1479,9 +1507,11 @@ class Reader {
     if (!body || !name) return start;
     const isNamed = !isCounted && NAME_RE.test(name.raw);
     const items = !isNamed ? ['', ''] : joint?.value === 'in' ? words.flatMap(({ raw }) => this.words(raw, start)) : start.args ?? [UNKNOWN];
-    return this.rounds(items, body, start, (item, before) => {
+    // Standing for others, it can't stand for itself: the loop ends there.
+    const end = isNamed && this.kindOf(start, name.raw)?.standsFor !== undefined ? items.indexOf(name.raw) : -1;
+    return this.rounds(end < 0 ? items : items.slice(0, end), body, start, (item, before) => {
       const inside = before.copy();
-      if (isNamed) this.set(inside, name.raw, '0', item.replaceAll(UNKNOWN_WORDS, UNKNOWN));
+      if (isNamed) this.setInLoop(inside, name.raw, item.replaceAll(UNKNOWN_WORDS, UNKNOWN));
       return this.all(body, inside);
     });
   }
@@ -1607,8 +1637,8 @@ class Reader {
     const before = new Map<string, Variable | undefined>();
     for (const { raw } of assignments) {
       const name = /^\w+/.exec(raw)?.[0] ?? '';
-      if (!before.has(name)) before.set(name, world.variables.own(name));
-      this.assign(raw, world, isAlone ? undefined : true);
+      for (const each of isAlone ? [] : this.basesOf(world, name)) if (!before.has(each)) before.set(each, world.variables.own(each));
+      this.assign(raw, world, isAlone ? {} : { isExported: true });
     }
     const after = this.redirected(redirects, world, (inside) => {
       if (!isAlone) return this.run(all, inside);
@@ -1695,9 +1725,11 @@ class Reader {
         const open = args.findIndex(hasPlaces);
         if (open >= 0) return this.cleared(name, args, open, world, again);
         const isFunction = args[0] === '-f';
+        const isItself = args[0]?.startsWith('-') && args[0].includes('n');
         for (const arg of args.filter((each) => !each.startsWith('-'))) {
           if (isFunction) world.functions = world.functions.with(arg, undefined);
-          else if (NAME_RE.test(arg)) this.put(world, arg, { items: new Map(), isExported: false });
+          else if (isItself) this.endReference(arg, world, true);
+          else if (NAME_RE.test(arg)) this.takeAway(world, this.nameOf(world, arg, true));
         }
         return world;
       }
@@ -1720,7 +1752,7 @@ class Reader {
         const into = args.findLast((arg) => NAME_RE.test(arg)) ?? 'MAPFILE';
         const lines = world.input === undefined ? [UNKNOWN] : this.known(world.input).replace(/\n$/, '').split('\n');
         const items = this.itemsOf(lines.map((line) => (hasPlaces(line) ? this.texts.over(line, 'lines', (piece) => piece.replaceAll('\n', BREAK), true) : line)));
-        this.put(world, into, { items, isExported: false });
+        this.setItems(world, into, items, { isExported: false });
         if (world.input !== undefined) world.input = '';
         this.puts += 1;
         return world;
@@ -2222,7 +2254,7 @@ class Reader {
     };
     if (into !== undefined) {
       const pieces = this.texts.entriesOf(this.texts.mapped(line, world.ways, (text) => joined(fieldsOf(text)), true));
-      this.put(world, into, { items: this.itemsOf(pieces), isExported: false });
+      this.setItems(world, into, this.itemsOf(pieces), { isExported: false });
       return;
     }
     if (names.length === 0) this.set(world, 'REPLY', '0', line);
@@ -2236,56 +2268,151 @@ class Reader {
   private declare(kind: string, words: readonly ShellWord[], world: World): World {
     let isExported: boolean | undefined = kind === 'export' ? true : undefined;
     let letters: 'l' | 'u' | undefined;
+    /** `-n`, or `+n`: it isn't one any more. */
     let isReference: boolean | undefined;
     let isFunction = false;
     let after = world;
-    const isOwn = kind !== 'export' && kind !== 'readonly' && world.outer !== undefined;
+    let isOwn = canBeOwn(kind, world);
     for (const { raw } of words) {
       if (/^[-+]\w/.test(raw)) {
         if (raw.startsWith('-')) {
           if (raw.includes('x')) isExported = true;
           letters = raw.includes('l') ? 'l' : raw.includes('u') ? 'u' : letters;
-          isReference ||= raw.includes('n') && kind !== 'export';
+          if (raw.includes('n') && kind !== 'export') isReference = true;
+          if (raw.includes('g')) isOwn = false;
           isFunction ||= /[fF]/.test(raw);
-        } else if (raw.includes('x')) isExported = false;
+        } else {
+          if (raw.includes('x')) isExported = false;
+          if (raw.includes('n')) isReference = false;
+        }
         continue;
       }
       if (isFunction) continue;
       const name = /^[A-Za-z_]\w*/.exec(raw)?.[0];
       if (name === undefined) {
-        after = this.declareWords(kind, this.words(raw, after), after);
+        after = this.declareWords(kind, this.words(raw, after), after, isReference, isOwn);
         continue;
       }
-      const old = isOwn ? this.kindOf(after, name) : after.variables.get(name);
-      if (isOwn && after.outer && !after.outer.has(name)) after.outer = new Map(after.outer).set(name, { variable: old });
-      if (/^[A-Za-z_]\w*(?:\[|\+?=)/.test(raw)) {
-        if (letters !== undefined) this.put(after, name, { items: old?.items ?? new Map(), isExported: old?.isExported ?? false, letters });
-        this.assign(raw, after, isExported, isReference);
-      } else {
-        const outside = old || isOwn ? undefined : this.get(after, name);
-        this.put(after, name, {
-          items: isOwn ? new Map() : old?.items ?? new Map(outside === undefined ? [] : [['0', outside]]),
-          isExported: isExported ?? old?.isExported ?? false,
-          letters: letters ?? old?.letters,
-          isReference: isReference ?? old?.isReference,
-        });
+      const isSet = /^[A-Za-z_]\w*(?:\[|\+?=)/.test(raw);
+      if (isReference === true) {
+        const target = /^\w+\+?=([^]*)$/.exec(raw)?.[1];
+        after = this.declareReference(name, target === undefined ? undefined : this.plain(this.value(target, after)), isOwn, after);
+        continue;
       }
+      const isNew = isOwn && after.outer !== undefined && !after.outer.has(name);
+      if (isNew) this.keepOuter(after, name);
+      const how = { isExported, letters, isNew };
+      if (isSet) this.assign(raw, after, how);
+      else this.declareNames(name, after, how, isOwn);
+      if (isReference === false) this.endReference(name, after);
     }
     return after;
   }
 
-  /** The same for words that came from values. */
-  private declareWords(kind: string, words: readonly string[], world: World): World {
-    const isExported = kind === 'export' ? true : undefined;
-    return words.reduce((before, word) => {
-      if (!isList(word) && !hasPlaces(word.slice(0, Math.max(0, word.indexOf('='))))) {
-        this.setWritten(before, word, isExported);
-        return before;
+  /** From here on the name is the function's own one, and what it was before comes back behind it. */
+  private keepOuter(world: World, name: string): void {
+    world.outer = new Map(world.outer).set(name, { variable: this.kindOf(world, name) });
+  }
+
+  /** `declare NAME` without a value. */
+  private declareNames(given: string, world: World, { isExported, letters, isNew }: Setting, isOwn: boolean): void {
+    for (const name of isNew ? [given] : this.basesOf(world, given)) {
+      const old = isOwn ? this.kindOf(world, name) : world.variables.get(name);
+      const outside = old || isOwn ? undefined : this.outside(world, name);
+      const isKept = !isOwn || (!isNew && (name !== given || old?.standsFor !== undefined));
+      this.put(world, name, {
+        items: !isKept ? NO_ITEMS : old?.items ?? (outside === undefined ? NO_ITEMS : new Map([['0', outside]])),
+        isExported: isExported ?? old?.isExported ?? false,
+        letters: letters ?? old?.letters,
+        standsFor: isNew ? undefined : old?.standsFor,
+      });
+    }
+  }
+
+  /** `declare -n NAME=target`. Without a target it is what the variable holds. */
+  private declareReference(name: string, target: string | undefined, isOwn: boolean, world: World): World {
+    const isItself = (text: string): boolean => ENTRY_RE.exec(text)?.[1] === name;
+    if (target !== undefined && hasPlaces(target) && [...this.texts.textsOf(target, world.ways)].some(isItself)) {
+      return this.settled(target, world, (text, inside) => this.declareReference(name, text, isOwn, inside), () => true);
+    }
+    // In a function that is the one outside of it, which has this name anyway. Elsewhere there is no such thing.
+    if (target !== undefined && isItself(target)) return world;
+    const isNew = isOwn && world.outer !== undefined && !world.outer.has(name);
+    if (isNew) this.keepOuter(world, name);
+    const old = isNew ? undefined : world.variables.get(name);
+    // An array can't be made one.
+    if ((target === undefined && old?.standsFor !== undefined) || (old?.items.size ?? 0) > 1) return world;
+    this.standFor(world, name, target ?? this.known(old?.items.get('0') ?? ''), old);
+    return world;
+  }
+
+  /** Makes a variable stand for what is named like that. What can't be a name leaves it as it was. */
+  private standFor(world: World, name: string, target: string, old: Variable | undefined): void {
+    const names = this.texts.mapped(target, world.ways, (each) => (each === '' || isUnknown(each) || ENTRY_RE.test(each) ? each : UNSET));
+    if (names === UNSET && old) return;
+    this.put(world, name, {
+      items: this.holdsValue(names) ? old?.items ?? NO_ITEMS : NO_ITEMS,
+      isExported: old?.isExported ?? false,
+      letters: old?.letters,
+      standsFor: names === UNSET ? undefined : names,
+    });
+  }
+
+  /** Whether one of the things that it can stand for is a value of its own. */
+  private holdsValue(standsFor: string): boolean {
+    return this.texts.any(standsFor, 'has a value', (piece) => piece.includes(UNSET));
+  }
+
+  /** `declare +n NAME`: it holds the name then. `unset -n NAME`: it is gone. One that stands for nothing else stays as it is. */
+  private endReference(name: string, world: World, isGone = false): void {
+    const variable = world.variables.get(name);
+    if (variable?.standsFor === undefined) return;
+    const own = variable.items.get('0') ?? '';
+    const held = this.texts.mapped(variable.standsFor, world.ways, (each) => (each === UNSET ? own : isGone ? '' : each));
+    this.put(world, name, { ...variable, items: new Map([...variable.items, ['0', held]]), standsFor: undefined });
+  }
+
+  /** What a loop goes round with. A variable that stands for others stands for each of these in turn, as far as it can. */
+  private setInLoop(world: World, name: string, item: string): void {
+    const standsFor = this.kindOf(world, name)?.standsFor;
+    if (standsFor === undefined || this.holdsValue(standsFor)) this.setEntry(world, name, '0', item, {});
+    const old = world.variables.peek(name);
+    if (standsFor === undefined || !old) return;
+    const canBe = (to: string): boolean => isUnknown(to) || (ENTRY_RE.exec(to)?.[1] ?? name) !== name;
+    this.put(world, name, {
+      ...old,
+      standsFor: this.texts.mapped(standsFor, world.ways, (each) => (each === UNSET ? each : this.texts.mapped(item, world.ways, (to) => (canBe(to) ? to : each)))),
+    });
+  }
+
+  /** `unset`: of several only one is taken away. */
+  private takeAway(world: World, names: string): void {
+    for (const each of this.texts.textsOf(names, world.ways)) {
+      const [, name, place] = ENTRY_RE.exec(each) ?? [];
+      if (name === undefined) continue;
+      if (names === each && place === undefined) this.put(world, name, { items: NO_ITEMS, isExported: false });
+      else {
+        const key = place === undefined ? '0' : this.placeOnce(place, world);
+        this.setEntry(world, name, key, this.forOneOf(names, each, '', this.valueOf(world, name, key) ?? UNSET, world), {});
       }
-      return this.settled(word, before, (text, inside) => {
-        for (const each of isList(word) ? wordsOf(text) : [text]) this.setWritten(inside, each, isExported);
-        return inside;
-      }, this.texts.canBePart);
+    }
+  }
+
+  /** The same for words that came from values. */
+  private declareWords(kind: string, words: readonly string[], world: World, areReferences = false, areOwn = canBeOwn(kind, world)): World {
+    const isExported = kind === 'export' ? true : undefined;
+    let [isReference, isOwn] = [areReferences, areOwn];
+    const written = (word: string, inside: World): World => {
+      const [, name = '', value] = /^([A-Za-z_]\w*)(?:=([^]*))?$/.exec(word) ?? [];
+      if (isReference && name !== '') return this.declareReference(name, value, isOwn, inside);
+      if (/^-\w*n/.test(word) && kind !== 'export') isReference = true;
+      if (/^-\w*g/.test(word)) isOwn = false;
+      this.setWritten(inside, word, isExported);
+      return inside;
+    };
+    return words.reduce((before, word) => {
+      if (!isList(word) && !hasPlaces(word.slice(0, Math.max(0, word.indexOf('='))))) return written(word, before);
+      return this.settled(word, before, (text, inside) => (isList(word) ? wordsOf(text) : [text]).reduce((after, each) => written(each, after), inside), this.texts.canBePart);
     }, world);
   }
 
@@ -2296,7 +2423,7 @@ class Reader {
   }
 
   /** `NAME=value`, `NAME+=value`, `NAME[place]=value` or `NAME=(…)`, as it is written. */
-  private assign(raw: string, world: World, isExported?: boolean, isReference?: boolean): void {
+  private assign(raw: string, world: World, how: Setting = {}): void {
     const name = /^[A-Za-z_]\w*/.exec(raw)?.[0] ?? '';
     let at = name.length;
     let key = '0';
@@ -2308,21 +2435,22 @@ class Reader {
     }
     const isAdded = raw[at] === '+';
     const right = raw.slice(at + (isAdded ? 2 : 1));
+    // The same for one entry of an array.
+    if (at > name.length && !how.isNew && this.nameOf(world, name, true) === '') this.put(world, name, { items: NO_ITEMS, isExported: false });
     if (!right.startsWith('(') || !right.endsWith(')')) {
       const value = this.value(right, world);
       if (!hasPlaces(key)) {
-        this.set(world, name, key, value, { isAdded, isExported, isReference });
+        this.set(world, name, key, value, { ...how, isAdded });
         return;
       }
       for (const each of this.texts.textsOf(key, world.ways, ALL_TRIED)) {
         const old = this.get(world, name, each) ?? '';
         const next = isAdded ? this.putTogether([old, value]) : value;
-        this.set(world, name, each, this.texts.mapped(key, world.ways, (one) => (one === each ? next : old)), { isExported, isReference });
+        this.set(world, name, each, this.texts.mapped(key, world.ways, (one) => (one === each ? next : old)), how);
       }
       return;
     }
-    const old = isAdded ? world.variables.get(name) : this.kindOf(world, name);
-    const items = new Map(isAdded ? old?.items ?? [] : []);
+    const items = new Map(isAdded && !how.isNew ? this.itemsIn(world, name) : []);
     let next = [...items.keys()].reduce((after, place) => (/^\d+$/.test(place) ? Math.max(after, Number(place) + 1) : after), 0);
     for (const token of tokenizeShell(right.slice(1, -1)).tokens) {
       if (token.kind !== 'word') continue;
@@ -2340,7 +2468,34 @@ class Reader {
       }
     }
     this.spendOnItems(items.size);
-    this.put(world, name, { items, isExported: isExported ?? old?.isExported ?? false, letters: old?.letters });
+    this.setItems(world, name, items, how);
+  }
+
+  /** What something is added to that nobody has set. Gone through as a whole it can still be set by what comes later. */
+  private get unset(): string {
+    return this.isAsAWhole ? UNKNOWN : '';
+  }
+
+  /** The whole of an array. */
+  private setItems(world: World, given: string, items: ReadonlyMap<string, string>, { isExported, isNew, letters }: Setting): void {
+    // An array ends a circle: it can't stand for something else.
+    const names = isNew ? given : this.nameOf(world, given, true) || given;
+    for (const name of this.texts.textsOf(names, world.ways)) {
+      if (!NAME_RE.test(name)) continue;
+      const old = this.kindOf(world, name);
+      const all = (each: ReadonlyMap<string, string> = NO_ITEMS): string => joined([...each.values()]);
+      this.put(world, name, {
+        items: names === name ? items : new Map([['0', this.forOneOf(names, name, all(items), all(world.variables.get(name)?.items), world, true)]]),
+        isExported: isExported ?? old?.isExported ?? false,
+        letters: letters ?? old?.letters,
+        standsFor: names === name ? undefined : old?.standsFor,
+      });
+    }
+  }
+
+  /** What a variable holds when only that one of several is set. */
+  protected forOneOf(names: string, name: string, value: string, old: string, world: World, asWholeWords = false): string {
+    return this.texts.mapped(names, world.ways, (each) => (each === name ? value : old), asWholeWords);
   }
 
   /** The place in an array that stands in the brackets. */
@@ -2359,30 +2514,41 @@ class Reader {
     }
   }
 
-  private set(
-    world: World,
-    given: string,
-    key: string,
-    value: string,
-    { isAdded = false, isExported, isReference }: { readonly isAdded?: boolean; readonly isExported?: boolean | undefined; readonly isReference?: boolean | undefined } = {},
-  ): void {
-    const name = isReference ? given : this.nameOf(world, given);
-    if (hasPlaces(name)) {
-      const next = isAdded ? this.putTogether([this.known(this.get(world, given, key) ?? UNKNOWN), value]) : value;
-      if (key === '0') this.setByName(world, name, next);
+  private set(world: World, given: string, key: string, value: string, how: Setting = {}): void {
+    const names = how.isNew ? given : this.nameOf(world, given, true);
+    if (names === given) {
+      this.setEntry(world, given, key, value, how);
       return;
     }
-    const isWhole = key === '0' && (this.kindOf(world, name, kindAndSize)?.items.size ?? 0) < 2;
+    const next = how.isAdded ? this.putTogether([this.known(this.get(world, given, key) ?? this.unset, this.unset), value]) : value;
+    for (const each of this.texts.textsOf(names, world.ways)) {
+      const [, name, place] = ENTRY_RE.exec(each) ?? [];
+      // An entry has no entries itself.
+      if (name === undefined || (place !== undefined && key !== '0')) continue;
+      const own = place === undefined ? key : this.placeOnce(place, world);
+      const old = world.variables.get(name)?.items.get(own) ?? (own === '0' ? this.outside(world, name) : undefined) ?? UNSET;
+      this.setEntry(world, name, own, names === each ? next : this.forOneOf(names, each, next, old, world), { ...how, isAdded: false });
+    }
+  }
+
+  /** The same for a variable itself, whatever it stands for. */
+  private setEntry(world: World, name: string, key: string, value: string, { isAdded, isExported, letters: ownLetters, isNew }: Setting): void {
+    const isWhole = isNew || (key === '0' && (this.kindOf(world, name, kindAndSize)?.items.size ?? 0) < 2);
     const old = isWhole ? world.variables.peek(name) : world.variables.get(name);
-    let text = isAdded ? this.putTogether([this.known(this.get(world, name, key) ?? UNKNOWN), value]) : value;
-    if (old?.letters) text = this.texts.over(text, `letters${old.letters}`, old.letters === 'l' ? (piece) => piece.toLowerCase() : (piece) => piece.toUpperCase());
+    let text = isAdded && !isNew ? this.putTogether([this.known(this.valueOf(world, name, key) ?? this.unset, this.unset), value]) : value;
+    const letters = ownLetters ?? old?.letters;
+    if (letters) text = this.texts.over(text, `letters${letters}`, letters === 'l' ? (piece) => piece.toLowerCase() : (piece) => piece.toUpperCase());
     text = text.length > MAX_VALUE_CHARS ? this.gist(text) : this.withFewGists(text);
     if (!isWhole) this.spendOnItems(old?.items.size);
+    const standsFor = isNew || key !== '0' ? undefined : old?.standsFor;
+    // Where nobody has said yet what it stands for, that is what it is given.
+    const names = standsFor === undefined ? undefined
+      : this.texts.mapped(standsFor, world.ways, (each) => (each !== '' ? each : this.texts.mapped(text, world.ways, (to) => (isUnknown(to) || ENTRY_RE.test(to) ? to : ''))));
     this.put(world, name, {
-      items: isWhole ? new Map([['0', text]]) : new Map(old?.items ?? []).set(key, text),
+      items: names !== undefined && !this.holdsValue(names) ? NO_ITEMS : isWhole ? new Map([[key, text]]) : new Map(old?.items ?? []).set(key, text),
       isExported: isExported ?? (world.isAllExported || (old ? old.isExported : this.outside(world, name) !== undefined)),
-      letters: old?.letters,
-      isReference: isReference ?? old?.isReference,
+      letters,
+      standsFor: names,
     });
   }
 
@@ -2390,11 +2556,49 @@ class Reader {
     world.put(name, variable);
   }
 
-  /** The variable that a name stands for. With a place in it, it is one of several. */
-  private nameOf(world: World, name: string): string {
-    const variable = this.kindOf(world, name);
-    const target = variable?.isReference ? variable.items.get('0') : undefined;
-    return target !== undefined && (hasPlaces(target) || NAME_RE.test(target)) ? target : name;
+  /**
+   * What a name stands for: a variable, or one entry of it as `name[place]`. With a place in it, it is one of several. Empty: nothing, it
+   * goes round in a circle or on for longer than bash follows. Who sets an entry sets it in the variable that is named with it.
+   */
+  private nameOf(world: World, name: string, isToSet = false): string {
+    return this.kindOf(world, name)?.standsFor === undefined ? name : this.followed(world, name, isToSet);
+  }
+
+  /** From one to the next, as far as bash goes. */
+  protected followed(world: World, from: string, isToSet: boolean): string {
+    const ends = new Map<string, string>();
+    const endOf = (entry: string, left: number): string => {
+      const key = `${left} ${entry}`;
+      const known = ends.get(key);
+      if (known !== undefined) return known;
+      this.spend(1);
+      const end = this.texts.mapped(this.heldBy(world, entry, isToSet), world.ways, (held) => {
+        const to = goesOnTo(entry, held);
+        if (to === entry || to === '' || to === UNKNOWN) return to;
+        return left === 0 ? '' : endOf(to, left - 1);
+      });
+      ends.set(key, end);
+      return end;
+    };
+    return endOf(from, MOST_REFERENCES);
+  }
+
+  /** What the variable that is named there stands for. */
+  protected heldBy(world: World, entry: string, isToSet: boolean): string {
+    const [, name = '', place] = ENTRY_RE.exec(entry) ?? [];
+    return (isToSet && place !== undefined ? undefined : this.kindOf(world, name)?.standsFor) ?? UNSET;
+  }
+
+  /** The variables that a name can stand for, also where only an entry of one is meant. */
+  private basesOf(world: World, given: string): string[] {
+    const names = this.nameOf(world, given, true);
+    if (names === given) return [given];
+    return [...new Set([...this.texts.textsOf(names, world.ways)].flatMap((each) => ENTRY_RE.exec(each)?.[1] ?? []))];
+  }
+
+  /** What comes of it with each of these names. */
+  protected withEach(names: string, world: World, of: (name: string) => string, asWholeWords = false): string {
+    return this.texts.mapped(names, world.ways, of, asWholeWords);
   }
 
   /** For what is asked about it without its value. */
@@ -2425,12 +2629,43 @@ class Reader {
 
   /** What a variable holds. Nothing when that can't be known. */
   private get(world: World, given: string, key = '0'): string | undefined {
-    const name = this.nameOf(world, given);
-    const orNothing = (text: string): string | undefined => (text === UNSET ? undefined : text);
-    if (hasPlaces(name)) return orNothing(this.texts.mapped(name, world.ways, (each) => (each === given ? UNKNOWN : this.get(world, each, key) ?? UNSET)));
+    const names = this.nameOf(world, given);
+    return names === given ? this.valueOf(world, given, key) : orNothing(this.withEach(names, world, (each) => this.entryOf(world, each, key) ?? UNSET));
+  }
+
+  /** The same for what a name stands for: a variable, or one entry of it. */
+  private entryOf(world: World, entry: string, key: string): string | undefined {
+    if (entry === '') return '';
+    const [, name, place] = ENTRY_RE.exec(entry) ?? [];
+    if (name === undefined) return undefined;
+    if (place === undefined) return this.valueOf(world, name, key);
+    if (key !== '0') return '';
+    if (place !== '@' && place !== '*') return this.valueOf(world, name, this.placeOnce(place, world));
+    return this.putTogether([...world.variables.get(name)?.items.values() ?? []].map((value) => asText(this.texts, value)), ' ');
+  }
+
+  /** The place in the brackets of a name that others stand for. It can ask for what stands for itself. */
+  private placeOnce(raw: string, world: World): string {
+    if (this.openPlaces.has(raw) || this.isSpent) return '';
+    this.openPlaces.add(raw);
+    this.spend(1, raw.length);
+    const place = this.place(raw, world);
+    this.openPlaces.delete(raw);
+    return place;
+  }
+
+  /** The entries of an array. */
+  private itemsIn(world: World, given: string): ReadonlyMap<string, string> {
+    const names = this.nameOf(world, given);
+    const own = (name: string): ReadonlyMap<string, string> => (NAME_RE.test(name) ? world.variables.get(name)?.items ?? NO_ITEMS : NO_ITEMS);
+    return hasPlaces(names) ? new Map([['0', this.withEach(names, world, (name) => joined([...own(name).values()]), true)]]) : own(names);
+  }
+
+  /** What a variable itself holds, whatever it stands for. */
+  private valueOf(world: World, name: string, key: string): string | undefined {
     const variable = world.variables.get(name);
     if (!variable) return key === '0' ? this.outside(world, name) : undefined;
-    if (hasPlaces(key)) return orNothing(this.texts.mapped(key, world.ways, (each) => this.get(world, name, each) ?? UNSET));
+    if (hasPlaces(key)) return orNothing(this.texts.mapped(key, world.ways, (each) => this.valueOf(world, name, each) ?? UNSET));
     if (isUnknown(key)) return undefined;
     const { items } = variable;
     if (this.isListed(items) && /^-?\d+$/.test(key)) return this.nth([...items.values()], Number(key), world) ?? '';
@@ -2679,7 +2914,7 @@ class Reader {
       rest = rest.slice(close + 1);
     }
     if (place === '@' || place === '*' || (place === undefined && (name === '@' || name === '*'))) {
-      const items = world.variables.get(this.nameOf(world, name))?.items ?? new Map<string, string>();
+      const items = this.itemsIn(world, name);
       // One that isn't set in one of the ways has no word there.
       let values = place === undefined ? world.args : [...prefix === '!' ? items.keys() : items.values()].map((value) => (value === UNSET ? UNKNOWN_WORDS : this.known(value, UNKNOWN_WORDS)));
       const part = /^:\s*(\d+)(?::\s*(\d+))?$/.exec(rest);
@@ -2709,12 +2944,16 @@ class Reader {
       if (each === '#') return world.args && (world.args.some((arg) => isList(arg) || arg === UNKNOWN_WORDS) ? undefined : String(world.args.length));
       return NAME_RE.test(each) ? this.get(world, each, key) : undefined;
     };
-    let value = get(name, place === undefined ? undefined : this.place(place, world));
-    if (prefix === '!' && value !== undefined) {
-      value = this.texts.mapped(value, world.ways, (text) => {
+    const names = prefix === '!' && place === undefined ? this.nameOf(world, name) : name;
+    let value = names === name ? get(name, place === undefined ? undefined : this.place(place, world)) : undefined;
+    if (prefix === '!') {
+      const byName = (given: string): string => this.texts.mapped(given, world.ways, (text) => {
         const [, target, key] = /^([A-Za-z_]\w*|\d+)(?:\[([^\]]*)\])?$/.exec(text) ?? [];
         return (target === undefined ? undefined : get(target, key)) ?? UNSET;
       });
+      if (value !== undefined) value = byName(value);
+      // Of one that stands for another it is the name of that.
+      else if (names !== name) value = this.withEach(names, world, (each) => (each === name ? byName(this.valueOf(world, name, '0') ?? UNSET) : each));
     }
     if (prefix === '#') {
       put(value === undefined || this.texts.isMany(value) || this.gistsIn(value) > 0 ? undefined : this.texts.mapped(value, world.ways, (text) => (isUnknown(text) || text === UNSET ? UNSET : String(text.length))));
@@ -3058,6 +3297,36 @@ class AllAtOnce extends Reader {
     this.spend(1);
     const variables = world.variables.only(({ isExported }, name) => isExported || SET_LAST.includes(name), this.otherwise(undefined));
     return Object.assign(world.copy(), { outer: undefined, args: [], variables });
+  }
+
+  /** Every one that can be reached. That one can go round in a circle only counts when nothing else is reached: it can be another each time. */
+  protected override followed(world: World, from: string, isToSet: boolean): string {
+    const ends = new Set<string>();
+    const seen = new Set([from]);
+    let now: readonly string[] = [from];
+    for (let left = MOST_REFERENCES; now.length > 0; left -= 1) {
+      const next: string[] = [];
+      for (const entry of now) {
+        const held = this.texts.textsOf(this.heldBy(world, entry, isToSet), ALL_WAYS);
+        this.spend(held.size);
+        for (const each of held) {
+          const to = goesOnTo(entry, each);
+          if (to === entry || to === UNKNOWN) ends.add(to);
+          else if (to !== '' && left > 0 && !seen.has(to)) next.push(to);
+          seen.add(to);
+        }
+      }
+      now = next;
+    }
+    return ends.size > 0 ? this.texts.eachOf([...ends]) : '';
+  }
+
+  protected override withEach(names: string, _: World, of: (name: string) => string, asWholeWords = false): string {
+    return this.texts.wide([...this.texts.textsOf(names, ALL_WAYS)].map(of), asWholeWords, 'worst');
+  }
+
+  protected override forOneOf(_: string, __: string, value: string, old: string, ___: World, asWholeWords = false): string {
+    return this.texts.wide([value, old], asWholeWords, 'worst');
   }
 
   private withoutThese(world: World, names: ReadonlySet<string>): World {

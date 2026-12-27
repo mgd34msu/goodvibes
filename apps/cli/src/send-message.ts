@@ -144,7 +144,10 @@ async function sendFiles(
   onFiles: MessageHooks['onFiles'],
 ): Promise<readonly AttachmentRecord[]> {
   const inMessage: FileToSend[] = [];
-  for (const file of attachments) if (!file.read && standsInMessage(file.sizeBytes, inMessage)) inMessage.push(file);
+  for (const file of attachments) {
+    // One of a message that is sent again can be with the service already.
+    if (file.storedAs !== undefined || (!file.read && standsInMessage(file.sizeBytes, inMessage))) inMessage.push(file);
+  }
   const large = attachments.filter((file) => !inMessage.includes(file));
   if (large.length === 0) return attachments;
   const { sendLargeFile } = await import('@goodvibes/client-runtime/large-files');

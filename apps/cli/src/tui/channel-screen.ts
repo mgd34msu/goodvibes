@@ -1,6 +1,6 @@
 /**
  * A messaging channel as pages of the terminal app, opened from the list of channels: its project, the accounts that can write there,
- * a message to send, the messages that did not arrive, and what unknown senders wrote.
+ * a message to send, the messages that did not arrive, what unknown senders wrote, and its end.
  */
 import {
   changeChannel,
@@ -50,7 +50,7 @@ import { clipText } from './surface-kit.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 type ChannelPage =
-  | { readonly at: 'channel' | 'project' | 'undelivered' | 'held' }
+  | { readonly at: 'channel' | 'project' | 'undelivered' | 'held' | 'delete' }
   /** A message that did not arrive; the question when its channel has another address by now; what an unknown sender wrote. */
   | { readonly at: 'undelivered-message' | 'new-address' | 'held-message'; readonly id: string };
 
@@ -163,6 +163,15 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
 
   send({ id, label }: MessagingChannel, text: string): void {
     this.save(() => sendToChannel(this.call, id, text), 'Sending', `Sent to ${label}`);
+  }
+
+  remove({ id, label }: MessagingChannel): void {
+    const { screen } = this;
+    if (!this.begins('Deleting it')) return;
+    void this.call('channels.removeProfile', { id }).then(async () => {
+      await reload(this.tui, screen.list);
+      this.leave(doneNotice(`Deleted the channel ${label}`));
+    }, (err: unknown) => this.sayFailure(err)).finally(() => { screen.doing = undefined; });
   }
 
   async readWaiting(): Promise<void> {
@@ -322,9 +331,19 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
             run: (visit: ChannelVisit) => visit.open({ at: 'held' }, held.selectedIndex),
           }]
         : []),
+      { id: 'delete', label: 'Delete it…', isDanger: true, run: (visit) => visit.open({ at: 'delete' }) },
     ],
   };
 }
+
+const deleteView = (channel: MessagingChannel): View => ({
+  title: `Delete the channel ${channel.label}?`,
+  lines: [{ text: 'GoodVibes no longer reads or sends anything there, and its waiting messages are deleted. The service itself keeps what was written.' }],
+  rows: [
+    { id: 'keep', label: 'Leave it as it is', run: (visit) => visit.back() },
+    { id: 'delete', label: 'Delete it', isDanger: true, decides: true, run: (visit) => visit.remove(channel) },
+  ],
+});
 
 function waitingView<Message extends { readonly id: string; readonly text: string; readonly createdAt: number }>(
   title: string,
@@ -448,6 +467,8 @@ function shownView(screen: ChannelScreen, tui: TuiSessionState): View {
   switch (page?.at) {
     case 'project':
       return projectView(channel, screen, tui);
+    case 'delete':
+      return deleteView(channel);
     case 'undelivered':
       return waitingView(`${channel.label}: messages that did not arrive`, undelivered, {
         whenNone: 'Every message arrived.',

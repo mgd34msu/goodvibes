@@ -10,7 +10,7 @@ import type { PhoneCommandStore } from './phone-command-store.ts';
 
 /** Of two about the same, only the later one is still brought to a device that was away. */
 export type NoticeAbout =
-  | `${'approval' | 'chat' | 'ci' | 'request' | 'mail' | 'dates'}:${string}`
+  | `${'approval' | 'bank' | 'chat' | 'ci' | 'request' | 'mail' | 'dates'}:${string}`
   | 'memories'
   | 'decisions';
 
@@ -33,7 +33,7 @@ const UndeliveredSchema = z.object({
 export class DeviceNotices implements NoticeHooks {
   constructor(
     private readonly sink: EventSink,
-    private readonly live: Pick<DaemonLiveServices, 'remoteAccessService' | 'ciWatchService' | 'dateReminders'>,
+    private readonly live: Pick<DaemonLiveServices, 'remoteAccessService' | 'ciWatchService' | 'dateReminders' | 'activePaymentsHandle'>,
     private readonly requests: Pick<PhoneCommandStore, 'get'>,
     private readonly now: () => number,
   ) {}
@@ -42,6 +42,7 @@ export class DeviceNotices implements NoticeHooks {
     const { kind, id } = partsOf(about);
     switch (kind) {
       case 'approval': return this.sink.getApproval(id)?.status === 'pending';
+      case 'bank': return this.live.activePaymentsHandle?.windows.getWindow(id)?.state === 'awaiting_security_code';
       case 'chat': return this.isLastWord(id, createdAt);
       case 'ci': return this.live.ciWatchService?.get(id)?.lastStatus === 'failing';
       case 'request': return this.requests.get(id, this.now())?.status === 'pending';

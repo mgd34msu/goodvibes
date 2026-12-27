@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import {
-  chmodSync, closeSync, copyFileSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync,
-  readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync,
+  chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync,
+  rmSync, statSync, symlinkSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { removeTreeSync, syncDirectoryBestEffort, writeFileAtomic } from './fs-safety.ts';
 import { putAside } from './session-folder.ts';
+import { syncFile, syncTree } from './sync-tree.ts';
 
 /*
  * Replaces files of a GoodVibes home folder in one step: after a crash or a power cut the folder holds either all of the
@@ -65,22 +66,11 @@ function checkTree(from: string, to: string, whole: ReadonlySet<string>): void {
   }
 }
 
-function syncFile(path: string): void {
-  const fd = openSync(path, 'r+');
-  try { fsyncSync(fd); } finally { closeSync(fd); }
-}
-
-function syncTree(dir: string): void {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.isDirectory()) syncTree(join(dir, entry.name));
-    else if (entry.isFile()) syncFile(join(dir, entry.name));
-  }
-  syncDirectoryBestEffort(dir);
-}
-
 /**
  * Puts the prepared files in their places, and takes away the files named in `remove`. A folder in `whole`, named with the
  * ones above it, takes the place of the old one with everything in it. Other folders keep what the new files don't have.
+ *
+ * The prepared files have to be in safety already, see `syncTree`: that can take a while, and here everything waits.
  */
 export function commitHomeReplacement(homeDir: string, remove: readonly string[], whole: readonly string[] = []): void {
   const preparing = join(homeDir, PREPARING);
@@ -88,7 +78,7 @@ export function commitHomeReplacement(homeDir: string, remove: readonly string[]
   checkTree(files, homeDir, new Set(whole.map((name) => join(files, name))));
   for (const name of remove) refuseWhatIsInTheWay(join(homeDir, name), false);
   writeFileAtomic(join(preparing, PLAN), JSON.stringify({ version: 1, remove, whole }));
-  syncTree(preparing);
+  syncDirectoryBestEffort(preparing);
   renameSync(preparing, join(homeDir, READY));
   syncDirectoryBestEffort(homeDir);
   finishHomeReplacement(homeDir);

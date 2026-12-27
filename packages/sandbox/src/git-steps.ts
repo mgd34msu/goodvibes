@@ -2,7 +2,8 @@ import {
   closeSync, constants, fchmodSync, fstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmdirSync, rmSync, symlinkSync,
   unlinkSync, writeFileSync, writeSync, type BigIntStats,
 } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { runBackendSyncProbe } from './backends.ts';
 import forArm64 from './git-steps-arm64.so' with { type: 'file' };
 import forX64 from './git-steps-x64.so' with { type: 'file' };
 import { openPlace } from './held-folder.ts';
@@ -22,6 +23,9 @@ import { isPreloaded, libraryFor } from './preloaded.ts';
  *
  * The same goes for the folder `worktrees` of a repository, where the one of another session's worktree is closed: a new
  * worktree is made there step by step. And when Git cleans a repository, it works with a few files directly in its folder.
+ *
+ * A Git without shared libraries loads none. The same file is a program for it, which starts that Git and sees its calls
+ * (`git-steps-watch.h`). That makes each of them slower, so it is only for those that need it.
  */
 
 /** Which names are closed in a folder that can't be opened to a command as a whole: `later` is a folder that is missing, in which something is. */
@@ -37,6 +41,10 @@ export interface LandlockRights {
 export const STEPS = 'steps';
 /** Names that folder to the library. A Git that changes files has it in any case. */
 export const STEPS_VARIABLE = 'GV_STEPS';
+/** In the `git` that comes before the real one: the library, where that has to start the real one. */
+export const BY_VARIABLE = 'gv_by';
+
+const quoted = (text: string): string => `'${text.replaceAll("'", `'\\''`)}'`;
 
 /** A folder that a question can be about. */
 interface Top {
@@ -135,8 +143,9 @@ function takenBy(fd: number): readonly string[] | null {
 const looked = new Map<string, boolean>();
 
 function canBeHelped(program: string): boolean {
-  const fd = openSync(program, constants.O_RDONLY);
+  let fd: number | undefined;
   try {
+    fd = openSync(program, constants.O_RDONLY);
     const { dev, ino, size, mtimeNs } = fstatSync(fd, { bigint: true });
     const key = `${dev}:${ino}:${size}:${mtimeNs}`;
     let answer = looked.get(key);
@@ -148,8 +157,31 @@ function canBeHelped(program: string): boolean {
   } catch {
     return false;
   } finally {
-    closeSync(fd);
+    if (fd !== undefined) closeSync(fd);
   }
+}
+
+/** Whether the library, started as a program (`git-steps-watch.h`), may see the calls of a Git that doesn't load it. By its path. */
+const watching = new Map<string, boolean>();
+
+function canWatch(library: string): boolean {
+  let answer = watching.get(library);
+  if (answer === undefined) {
+    try {
+      // Without a Git, that is all it says.
+      answer = runBackendSyncProbe([library], { stdout: 'ignore', stderr: 'ignore' }).exitCode === 0;
+    } catch {
+      answer = false;
+    }
+    watching.set(library, answer);
+  }
+  return answer;
+}
+
+/** Whether the calls of this process are seen by the library. */
+function isWatched(pid: number, library: string): boolean {
+  const by = /^TracerPid:\s*(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, 'latin1'))?.[1] ?? '0';
+  return by !== '0' && readlinkSync(`/proc/${by}/exe`) === library;
 }
 
 /** Puts the library into the first of these folders that it can be loaded from. Null if there is none. */
@@ -159,7 +191,7 @@ export function writeStepsLibrary(folders: readonly string[]): string | null {
   for (const folder of folders) {
     const path = join(folder, 'git-steps.so');
     try {
-      writeFileSync(path, readFileSync(library), { mode: 0o600 });
+      writeFileSync(path, readFileSync(library), { mode: 0o700 });
       if (isPreloaded(path)) return path;
     } catch {
       // The next one.
@@ -181,6 +213,8 @@ export class GitSteps {
   readonly folder: string;
   /** What the Gits load. Null if they can't. */
   library: string | null = null;
+  /** The programs that load it, by the paths that a command finds them at. */
+  private loading: readonly string[] = [];
   private here: number | undefined;
   private rights: LandlockRights = { held: new Map(), writable: new Set() };
   private beside: string | null = null;
@@ -212,18 +246,14 @@ export class GitSteps {
   begin(library: string | null): void {
     this.library = library;
     if (library === null) return;
+    this.loading = [...new Set([...(process.env['PATH'] ?? '').split(':').filter(isAbsolute), '/usr/bin'].map((folder) => `${folder}/git`))].filter(canBeHelped);
     this.here = openSync(this.folder, PLACE);
     this.stop = listenIn(this.folder, (name, question) => this.answer(name, question));
   }
 
   /** Whether this Git gets everything done with the library that it isn't allowed to do. */
   canHelp(program: string | null): boolean {
-    if (this.library === null) return false;
-    try {
-      return program === null || canBeHelped(program);
-    } catch {
-      return false;
-    }
+    return this.library !== null && (program === null || canBeHelped(program) || canWatch(this.library));
   }
 
   /**
@@ -239,13 +269,16 @@ export class GitSteps {
    * For the `git` that comes before the real one, where it is about this repository. Where there are worktrees of others, any Git
    * that does more than read can have something to change for one of them. If it does without the library, only that isn't
    * changed: a slash at the end of the folder says so. One that cleans the repository gives up by itself before it begins.
+   * A Git that isn't known to load the library is started by it.
    */
   toShell(real: string): string {
     const { library } = this;
-    const steps = (end: string): string => `'${this.folder.replaceAll("'", `'\\''`)}${end}' LD_PRELOAD="\${LD_PRELOAD:+$LD_PRELOAD:}${library}"`;
+    const steps = (end: string): string => `${quoted(`${this.folder}${end}`)} LD_PRELOAD="\${LD_PRELOAD:+$LD_PRELOAD:}${library}"`;
     const names = this.repositories.some((repository) => repository.real === real && repository.hasOthers) ? '*' : CLEANS.join(' | ');
     const others = library === null ? '' : ` ${names}) [ "$gv_how" = reads ] || export ${STEPS_VARIABLE}=${steps('/')} ;;`;
-    return `  case $gv_name in ${[...CHANGES_FILES].join(' | ')}) export ${STEPS_VARIABLE}=${library === null ? "''" : steps('')} ;;${others} esac\n`;
+    const loading = this.loading.length === 0 ? '' : ` ${this.loading.map(quoted).join(' | ')}) ;;`;
+    return `  case $gv_name in ${[...CHANGES_FILES].join(' | ')}) export ${STEPS_VARIABLE}=${library === null ? "''" : steps('')} ;;${others} esac
+${library === null ? '' : `  case $gv_git in${loading} *) [ -z "\${${STEPS_VARIABLE}-}" ] || ${BY_VARIABLE}=${quoted(library)} ;; esac\n`}`;
   }
 
   /**
@@ -260,6 +293,7 @@ export class GitSteps {
     const loaded = readFileSync(`/proc/${pid}/maps`);
     const has = (library: string | null): boolean => library !== null && loaded.includes(library);
     if ((has(this.library) || (has(this.beside) && tops.every((top) => top.kind === 'files'))) && canBeHelped(program)) return true;
+    if (this.library !== null && isWatched(pid, this.library)) return true;
     const where = tops.every((top) => top.kind === 'worktrees') ?`in ${tops[0]?.path}` : 'directly in the top folder of the repository';
     this.notes.add(`git ${name} was not begun, and nothing is changed: in this sandbox, ${readlinkSync(program)} can't make or delete files ${where}.`);
     return false;

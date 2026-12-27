@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, readdirSync, realpathSync, rmdirSync, rmSync } from 'node:fs';
-import { open, writeFile } from 'node:fs/promises';
+import { existsSync, mkdirSync, readdirSync, realpathSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import type { CredentialScopeClass } from '@goodvibes/policy';
@@ -11,6 +11,7 @@ import {
   endWithout,
   finishHomeReplacement,
   freeSpaceIn,
+  Pace,
   prepareHomeReplacement,
   startThread,
   stopCommand,
@@ -43,7 +44,7 @@ import {
 } from './backup-databases.ts';
 import {
   clearBackupLeftovers, dropStageFolder, expectSpace, makeStageFolder, notEnoughSpace, placeForBackup, saidPlainly, writeBackupFile,
-  writeFully,
+  writeFully, type BackupProgress,
 } from './backup-files.ts';
 import type { DatabaseJob, DatabaseJobName, DatabaseJobReply, DatabaseJobs } from './backup-database-worker-entry.ts';
 import {
@@ -70,7 +71,7 @@ export {
   MAX_BACKUP_HEADER_BYTES,
   NOT_TAKEN_OVER_TABLE,
 };
-export type { LeftOut };
+export type { BackupProgress, LeftOut };
 
 /** Exact vault keys representing host-bound cryptographic identities or connector tokens excluded in `clone` mode. */
 export const CLONE_MODE_EXCLUDED_VAULT_KEYS: ReadonlySet<string> = new Set([
@@ -232,6 +233,7 @@ function workerFile(): string | URL {
 function inThread<Name extends DatabaseJobName>(
   job: DatabaseJob & readonly [Name, unknown],
   signal: AbortSignal | undefined,
+  onProgress?: BackupProgress,
 ): Promise<ReturnType<DatabaseJobs[Name]>> {
   return new Promise((done, failed) => {
     if (signal?.aborted) return failed(signal.reason);
@@ -244,17 +246,17 @@ function inThread<Name extends DatabaseJobName>(
     };
     const stop = (): void => end(() => failed(signal?.reason));
     signal?.addEventListener('abort', stop, { once: true });
-    worker.onmessage = ({ data }: MessageEvent<DatabaseJobReply>) => end(() => {
-      if ('error' in data) failed(Object.assign(new Error(data.error), { code: data.code }));
-      else done(data.result as ReturnType<DatabaseJobs[Name]>);
-    });
+    worker.onmessage = ({ data }: MessageEvent<DatabaseJobReply>) => {
+      if ('progress' in data) return onProgress?.(...data.progress);
+      end(() => {
+        if ('error' in data) failed(Object.assign(new Error(data.error), { code: data.code }));
+        else done(data.result as ReturnType<DatabaseJobs[Name]>);
+      });
+    };
     worker.onerror = (event) => end(() => failed(new Error(event.message || 'The work on a database stopped')));
     worker.postMessage(job);
   });
 }
-
-/** What is being done now, and how many of how many bytes of it are done where that is known. */
-export type BackupProgress = (step: string, done?: number, all?: number) => void;
 
 /** Every key and password in the vault, in the form in which a backup has them. The vault's own key is never in one. */
 async function readVault(dataDir: string, options: EncryptedSecretsStoreAsyncOptions | undefined): Promise<{ readonly data: Buffer; readonly count: number }> {
@@ -355,7 +357,7 @@ export class HomeBackup implements HomeBackupContent {
         const target = join(stage, `${i}.db`);
         try {
           const job = { source, target, isMain: name === 'goodvibes.db', isInUse: options.allowWithoutLock === true, now: createdAt };
-          outboxQuarantined += await inThread(['copy', job], signal);
+          outboxQuarantined += await inThread(['copy', job], signal, options.onProgress);
         } catch (err) {
           throw saidPlainly(err, stage);
         }
@@ -548,52 +550,23 @@ export async function saveEncryptedHomeBackup(
 }
 
 const SMALL_FILE_BYTES = 1024 * 1024;
-const FILES_AT_ONCE = 64;
-const BYTES_AT_ONCE = 32 * SMALL_FILE_BYTES;
 
-/** Writes the files of a backup, many small ones at once: a disk takes about as long to bring one to safety as all that wait for it. */
-class FileWriter {
-  private readonly running = new Set<Promise<void>>();
-  private bytes = 0;
-  private error: unknown;
-
-  async write(path: string, entry: UnpackedEntry): Promise<void> {
-    if (entry.size > SMALL_FILE_BYTES) return this.writeLarge(path, entry);
+/** Writes one file of a backup. It is not in safety then: that takes far less time for all of them together, see `syncTree`. */
+async function writeEntry(path: string, entry: UnpackedEntry, onWritten: (bytes: number) => void): Promise<void> {
+  if (entry.size <= SMALL_FILE_BYTES) {
     const data = await entry.whole();
-    while (this.running.size >= FILES_AT_ONCE || this.bytes > BYTES_AT_ONCE) await Promise.race(this.running);
-    this.throwError();
-    this.bytes += data.byteLength;
-    const act = writeFile(path, data, { mode: entry.mode, flag: 'wx', flush: true })
-      .catch((err: unknown) => { this.error ??= err; })
-      .finally(() => {
-        this.bytes -= data.byteLength;
-        this.running.delete(act);
-      });
-    this.running.add(act);
+    // With thousands of small files, waiting for each would take longer than writing it.
+    writeFileSync(path, data, { mode: entry.mode, flag: 'wx' });
+    return onWritten(data.byteLength);
   }
-
-  private async writeLarge(path: string, entry: UnpackedEntry): Promise<void> {
-    const file = await open(path, 'wx', entry.mode);
-    try {
-      for await (const piece of entry.pieces()) await writeFully(file, piece);
-      await file.sync();
-    } finally {
-      await file.close();
+  const file = await open(path, 'wx', entry.mode);
+  try {
+    for await (const piece of entry.pieces()) {
+      await writeFully(file, piece);
+      onWritten(piece.byteLength);
     }
-  }
-
-  private throwError(): void {
-    if (this.error !== undefined) throw this.error;
-  }
-
-  /** Nothing is being written any more after this. */
-  async settle(): Promise<void> {
-    await Promise.all(this.running);
-  }
-
-  async end(): Promise<void> {
-    await this.settle();
-    this.throwError();
+  } finally {
+    await file.close();
   }
 }
 
@@ -626,7 +599,13 @@ async function unpack(
   let vault: readonly PortableVaultEntry[] = [];
   const restoredDatabases: string[] = [];
   const restoredFiles: string[] = [];
-  const writer = new FileWriter();
+  const pace = new Pace();
+  let done = 0;
+  const onWritten = (written: number): void => {
+    signal?.throwIfAborted();
+    done += written;
+    onProgress?.('Unpacking the backup', done, manifest.bytes ?? packedSize);
+  };
   let bytes = 0;
   let isFirst = true;
   try {
@@ -639,7 +618,8 @@ async function unpack(
         expectSpace(into, manifest.bytes ?? packedSize, 'what is in the backup');
         if (isManifest) continue;
       }
-      onProgress?.('Unpacking the backup', bytes, manifest.bytes ?? packedSize);
+      // `manifest.bytes` counts more than the content.
+      done += roomForEntry(entry.path, 0);
       bytes += entry.size;
       if (manifest.bytes !== undefined && bytes > manifest.bytes) throw new Error('The backup holds more than it says');
       if (entry.path === VAULT_ENTRY) {
@@ -656,15 +636,12 @@ async function unpack(
         continue;
       }
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-      await writer.write(path, entry);
+      await writeEntry(path, entry, onWritten);
+      if (pace.isDue()) await pace.rest();
       (LIVE_DATABASES.some((database) => database === name) ? restoredDatabases : restoredFiles).push(name);
     }
-    await writer.end();
   } catch (err) {
     throw saidPlainly(err, into);
-  } finally {
-    // The folder is deleted after an error.
-    await writer.settle();
   }
   makeLinks(into, manifest);
   return { manifest, vault, restoredDatabases, restoredFiles };
@@ -752,7 +729,7 @@ export async function importEncryptedHomeBackup(
     const { manifest, vault, restoredDatabases, restoredFiles } = await unpack(backup, packedSize, stagedHomeDir, opts.signal, opts.onProgress);
     const isNew = (name: string): boolean => existsSync(join(stagedHomeDir, name));
 
-    // 3. Check the databases and make them ready for this computer
+    // 3. Make the databases ready for this computer
     let main: PreparedMainDatabase = {
       newRuntimeEpoch: 0, outboxQuarantined: 0, droppedVec0Tables: [], rebuiltFtsTables: [], clearedHostBoundTables: [],
     };
@@ -760,16 +737,13 @@ export async function importEncryptedHomeBackup(
       const now = Date.now();
       const isClone = opts.mode === 'clone';
       const isWorkingOn = (name: string): string => {
-        opts.onProgress?.(`Checking ${name} and making it ready`);
+        opts.onProgress?.(`Making ${name} ready`);
         return join(stagedHomeDir, name);
       };
-      for (const name of restoredDatabases) {
-        if (name !== 'goodvibes.db') await inThread(['check', { path: isWorkingOn(name), name }], opts.signal);
-      }
       if (isNew('goodvibes.db')) {
         const path = isWorkingOn('goodvibes.db');
         await opts.checkDatabase?.(path);
-        main = await inThread(['prepare', { path, isClone, now }], opts.signal);
+        main = await inThread(['prepare', { path, isClone, now }], opts.signal, opts.onProgress);
       }
       for (const name of readdirSync(stagedHomeDir)) {
         if (name.startsWith('goodvibes.db.') && isKeptDatabase(name) && !/-(?:wal|shm|journal)$/.test(name)) {
@@ -794,9 +768,14 @@ export async function importEncryptedHomeBackup(
       }
       rmSync(join(stagedHomeDir, 'secrets.lock.sqlite'), { force: true });
     }
-    opts.signal?.throwIfAborted();
+    opts.onProgress?.('Writing everything out to the disk');
+    try {
+      await inThread(['sync', { folder: stagedHomeDir }], opts.signal);
+    } catch (err) {
+      throw saidPlainly(err, stagedHomeDir);
+    }
 
-    // 5. Everything is there and has been checked: replace the old data in one step
+    // 5. Everything is there and in safety: replace the old data in one step
     commitHomeReplacement(resolvedTargetDir, [
       ...REPLACED_HOME_FILES.filter((name) => !isNew(name)),
       ...besideDatabases(resolvedTargetDir, isNew),

@@ -342,7 +342,8 @@ pre.gv-reply-note {
 .gv-dot.done { background: var(--ok); }
 .gv-dot.error { background: var(--bad); }
 
-/* Markdown prose inside chat */
+/* Markdown prose inside chat. A word longer than a line goes on in the next one. */
+.gv-markdown { overflow-wrap: break-word; }
 .gv-markdown p { margin: 0 0 12px; }
 .gv-markdown p:last-child { margin-bottom: 0; }
 .gv-markdown ul, .gv-markdown ol { margin: 0 0 12px; padding-left: 22px; }
@@ -353,6 +354,18 @@ pre.gv-reply-note {
 }
 .gv-markdown table { display: block; margin: 0 0 12px; overflow-x: auto; border-collapse: collapse; }
 .gv-markdown th, .gv-markdown td { padding: 6px 12px; border: 1px solid var(--line); text-align: left; }
+
+/* The parts of a very long text or block of code. What isn't drawn yet has the height it probably gets. While one is drawn, late-parts.tsx keeps the place. */
+[data-holding] { overflow-anchor: none !important; }
+.gv-part { margin-bottom: 12px; }
+.gv-part.goes-on, .gv-part.goes-on > :last-child, .gv-part:last-child { margin-bottom: 0; }
+.gv-part[data-undrawn] {
+  content-visibility: auto;
+  contain-intrinsic-width: 620px;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 /* Syntax-Highlighted Code Blocks (v3 conversation.png style) */
 .gv-codeblock {

@@ -1,4 +1,4 @@
-import { Fragment, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Fragment, memo, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Download, ExternalLink, Eye, Paperclip, X } from 'lucide-react';
 import { MailFileOpening, readMailFile, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { fileSizeText, fileText, mailPieces } from '@goodvibes/contracts';
@@ -16,6 +16,7 @@ import { isStepUpCancelledError, unwrapStepUpRawClient } from '../lib/step-up-rp
 import { PictureFromService, readPage, useIsConnected, type ServicePicture } from './AttachedPicture.tsx';
 import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
+import { textBlocks } from './TextInBlocks.tsx';
 
 const DocumentArtifactViewer = lazy(() =>
   import('./DocumentArtifactViewer.tsx').then((m) => ({ default: m.DocumentArtifactViewer })),
@@ -375,6 +376,11 @@ export function MailAttachments({ client, attachments, pictures, onNotify }: {
   );
 }
 
+/** Not made again with every key pressed in an answer below it. */
+const MailText = memo(function MailText({ text }: { readonly text: string }) {
+  return <pre className="gv-text-blocks" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', font: 'inherit', margin: 0 }}>{textBlocks(text)}</pre>;
+});
+
 /** What an open mail says, with its files where they stand. */
 export function MailContent({ client, body, attachments = [], onNotify }: {
   readonly client: GoodVibesClient | null;
@@ -395,7 +401,7 @@ export function MailContent({ client, body, attachments = [], onNotify }: {
         <div className="gv-code" style={{ maxHeight: '60vh', overflowY: 'auto', display: 'grid', gap: 8 }}>
           {pieces.map(({ text, files }, i) => (
             <Fragment key={i}>
-              {text && <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', font: 'inherit', margin: 0 }}>{text}</pre>}
+              {text && <MailText text={text} />}
               {i < last && show(files)}
             </Fragment>
           ))}

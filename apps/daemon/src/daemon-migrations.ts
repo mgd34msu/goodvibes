@@ -435,6 +435,24 @@ CREATE TABLE IF NOT EXISTS daemon_program_conversations (
 CREATE INDEX IF NOT EXISTS idx_daemon_program_conversations_session ON daemon_program_conversations (session_id);
 `;
 
+/** Calls that go on after their reply and have a row in a copy too: `owner_id` is the session whose program goes on with them. */
+const DAEMON_COPIED_CALLS_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_copied_calls (
+  session_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  call_id TEXT NOT NULL,
+  native_id TEXT,
+  owner_id TEXT NOT NULL,
+  program TEXT NOT NULL,
+  conversation_id TEXT,
+  place TEXT,
+  cwd TEXT NOT NULL,
+  is_non_owner INTEGER NOT NULL,
+  PRIMARY KEY (session_id, turn_id, call_id)
+);
+CREATE INDEX IF NOT EXISTS idx_daemon_copied_calls_owner ON daemon_copied_calls (owner_id, call_id);
+`;
+
 const KNOWN_PROGRAM_CONVERSATIONS_SQL = `
 INSERT OR IGNORE INTO daemon_program_conversations (program, native_id, session_id)
 SELECT program, json_extract(conversation_json, '$.resume.sessionId'), session_id
@@ -942,6 +960,14 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: 'A session that a workflow began keeps whether the user answers it.',
     up(db) {
       db.exec('ALTER TABLE daemon_session_provenance ADD COLUMN is_answered_by_user INTEGER NOT NULL DEFAULT 0');
+    },
+  },
+  {
+    version: 21,
+    name: 'daemon_copied_calls_v21',
+    checksumSource: DAEMON_COPIED_CALLS_DDL,
+    up(db) {
+      runStatements(db, DAEMON_COPIED_CALLS_DDL);
     },
   },
 ];

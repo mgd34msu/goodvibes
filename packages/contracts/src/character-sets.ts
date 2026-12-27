@@ -193,3 +193,26 @@ export function readCharacters(bytes: Uint8Array, name = ''): string {
     return readUnnamed(bytes);
   }
 }
+
+/** So much is read in one go, which takes a few milliseconds. */
+const BYTES_AT_ONCE = 256 * 1024;
+const SPACE = 0x20;
+const LINE_END = 0x0a;
+
+/** Reads the characters of a long text in small steps, for `doInSteps`. `read` is what reads a piece of it. */
+export function* charactersInSteps(
+  bytes: Uint8Array, name = '', read: (bytes: Uint8Array, name: string) => string = readCharacters,
+): Generator<void, string> {
+  // Every set begins anew with a line, and most do behind a space. In these two a letter can hold the byte of either.
+  const isWhole = /^utf-(?:16|32)/.test(characterSet(name) ?? '');
+  const gap = isWrittenInAscii(name) ? LINE_END : SPACE;
+  const pieces: string[] = [];
+  for (let at = 0; at < bytes.length;) {
+    let end = isWhole ? bytes.length : at + BYTES_AT_ONCE;
+    while (end < bytes.length && bytes[end - 1] !== LINE_END && bytes[end - 1] !== gap) end += 1;
+    pieces.push(read(bytes.subarray(at, end), name));
+    at = end;
+    yield;
+  }
+  return pieces.join('');
+}

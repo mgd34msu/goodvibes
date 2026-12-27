@@ -23,7 +23,6 @@ import {
   PURCHASE_WAIT,
   ReasoningEffortSchema,
   SCHEDULES_AND_WATCHERS,
-  SPEECH_LANGUAGE_SETTING,
   type AutonomyLevel,
   type DriverId,
   type ModuleContext,
@@ -71,21 +70,37 @@ import { PROJECT_PLACES_SETTING } from './project-places.ts';
 import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
 import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './work-project.ts';
 
-/** What a device that is there for the chats needs to know. No other setting is shown to it. */
-const CHAT_SETTINGS: ReadonlySet<string> = new Set([
-  'permissions.mode',
-  'autonomy.level',
-  'drivers.default',
-  'drivers.providers',
-  'model.default',
-  'model.reasoningEffort',
-  'display.theme',
-  'display.showThinking',
-  'display.showUsage',
-  'voice.ttsProvider',
-  'voice.ttsVoice',
-  SPEECH_LANGUAGE_SETTING,
-]);
+const ADMIN_ONLY_SETTING_PREFIXES = [
+  'owner.',
+  'cloudflare.',
+  'session.overrides.',
+  'session.ceiling.',
+  'local.',
+  'remote.',
+  'cluster.',
+  'peers.',
+  'peer.',
+  'peer_link.',
+  'embeddings.',
+  'decision.',
+  'mcp.',
+  'v3.',
+  'auth.',
+  'security.',
+  'secrets.',
+  'tailscale.',
+  'update.',
+  'hooks.',
+  'channels.',
+  'email.',
+  'calendar.',
+  'payments.',
+  'push.',
+  'plugins.',
+  'permissions.neverrun',
+  'events.retention.',
+  'sandbox.', 'safety.', 'a2a.', 'kanban.', 'bitbucket.', 'azdo.', 'projects.',
+] as const;
 
 /** Written by the service alone. */
 const SERVICE_SETTINGS: ReadonlySet<string> = new Set([
@@ -104,6 +119,12 @@ const OutboxPageInputSchema = z.object({
   limit: z.number().int().min(1).max(200).optional(),
   cursor: z.string().regex(/^(?:\d{1,16}\.\d{1,16})?$/).optional(),
 }).optional();
+
+function isAdminOnlySettingKey(key: string): boolean {
+  const normalized = key.trim().toLowerCase();
+  if (normalized === 'owner.profilemarkdown' || normalized === 'session.overrides') return true;
+  return ADMIN_ONLY_SETTING_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
 
 const V3_FORBIDDEN_SYSTEM_ROOTS = new Set([
   '/', '/etc', '/usr', '/var', '/bin', '/sbin', '/lib', '/lib64', '/boot', '/root',
@@ -356,8 +377,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         path: resolvedPath,
         status,
         trusted: status === 'trusted',
-        exists: existsSync(folder),
-        home: homedir(),
+        // Whether there is a folder, and the name of the user in the path of the home folder, are for who has full rights.
+        ...(isRestrictedDevicePrincipal(requestPrincipalStorage.getStore()) ? {} : { exists: existsSync(folder), home: homedir() }),
       };
     },
   });
@@ -932,7 +953,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
       const restricted = isRestrictedDevicePrincipal(caller);
-      if (restricted && !CHAT_SETTINGS.has(p.key)) throw notAllowed(whyNot(caller));
+      if (restricted && isAdminOnlySettingKey(p.key)) throw notAllowed(whyNot(caller));
       const rawValue = sink.getSetting<unknown>(p.key, null);
       return {
         key: p.key,
@@ -1634,11 +1655,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'daemon.health',
     riskClass: 'read',
-    description: 'Inspect daemon health along with managed policy summary, vault key storage status, and DB diagnostics; without full rights only the version and how far its events are',
+    description: 'Inspect daemon health along with managed policy summary, vault key storage status, and DB diagnostics',
     inputSchema: z.object({}).optional(),
-    handler: async () => isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())
-      ? { ok: true, version: DAEMON_VERSION, cursor: sink.getCurrentSeq() }
-      : buildDaemonHealthPayload(),
+    handler: async () => buildDaemonHealthPayload(),
   });
 
   ctx.registerRpc({

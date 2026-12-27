@@ -17,9 +17,11 @@ import {
   QueuedMessageRecordSchema,
   SessionNoteSchema,
   SessionRecordSchema,
+  type MessageRecord,
   type SessionRecord,
+  type ToolActivitySummary,
 } from '@goodvibes/contracts';
-import { parseLongJson } from '@goodvibes/driver-core';
+import { LEFT_RUNNING, parseLongJson, WENT_ON } from '@goodvibes/driver-core';
 import { freeSpaceIn, Pace, roomForGrowing } from '@goodvibes/sandbox';
 import type { PackedHandoffRepository } from '@goodvibes/vcs-git';
 import { summariesOf } from './conversation-summary.ts';
@@ -250,7 +252,8 @@ async function writeLines(
       const attachments = written.kind === 'message' ? written.message.attachments : written.kind === 'queued' ? written.queued.attachments : undefined;
       for (const { storedAs, name, sizeBytes } of attachments ?? []) if (storedAs !== undefined) goesAlong(sessionId, storedAs, name, sizeBytes);
       if (written.kind === 'model') for (const hash of filesOfPart(written.part)) goesAlong(sessionId, hash);
-      const line = words ? await words.entry(written) : written;
+      const moved = written.kind === 'message' ? { ...written, message: withoutWork(written.message) } : written;
+      const line = words ? await words.entry(moved) : moved;
       await writer.write(line, line);
     };
     for (const summary of summariesOf(sink, sessionId)) {
@@ -298,6 +301,13 @@ async function writeLines(
     kind: 'end', id, files: all.map(({ sha256, sizeBytes }) => ({ sha256, sizeBytes })), ...(isWhole ? { holdsFiles: true } : {}), warnings: said,
   } satisfies ChatEnd);
   return { id, file: await writer.end(), files: isWhole ? [] : all, messageCount, agentCount: sessions.length - 1, warnings: said };
+}
+
+/** How a call ends that a program goes on with here is not told on the other computer. */
+function withoutWork(message: MessageRecord): MessageRecord {
+  const goesOn = ({ status, detail }: ToolActivitySummary): boolean => status === LEFT_RUNNING.status && detail === LEFT_RUNNING.detail;
+  if (!message.tools?.some(goesOn)) return message;
+  return { ...message, tools: message.tools.map((call) => (goesOn(call) ? { ...call, detail: WENT_ON.detail } : call)) };
 }
 
 /** What is said of a file that did not come along, in the same words on both computers. */

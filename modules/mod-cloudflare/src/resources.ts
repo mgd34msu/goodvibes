@@ -15,7 +15,7 @@ import {
   validateAccessPolicyInput,
   type CloudflareAccessPoliciesBefore,
 } from './access-client.ts';
-import { type BegunThings, noting } from './begun.ts';
+import { type BegunThings, cameUpSince, noting } from './begun.ts';
 import { withCatchAllRule, withTunnelIngressRule, type CloudflareApiClient } from './client.ts';
 import { assertValidHostname, cleanString, hostnameBelongsToZone, isPlaceholderHostname, normalizeHostname, shownHostname } from './hostnames.ts';
 import { changeNoted, foundNextTime, freeKeyName, makeKey, makeOnce, mayBeDone, onlyNew } from './make.ts';
@@ -574,10 +574,10 @@ async function takeOrMake<T>({ kind, name, begun, find, make }: {
     return { made, created: true, isNew: true };
   } catch (err) {
     if (mayBeDone(err)) throw err;
-    // It can be refused because one of this name came up in the meantime.
+    // It can be refused because one of this name came up in the meantime: the one of an earlier time, when that is still noted.
     const other = await find().catch(() => undefined);
     if (!other) throw err;
-    return { made: other, created: false, isNew: false };
+    return { made: other, created: begun?.take(kind, name) === true, isNew: false };
   }
 }
 
@@ -1099,6 +1099,7 @@ export async function ensureAccess(
   const listedServiceTokens = await client.listAccessServiceTokens(input.accountId);
   // The value of one that an earlier time made and did not save is lost, so it is of no use.
   const lostTokens = listedServiceTokens.filter((st) => st.id !== configuredServiceTokenId && begun?.isLost('service-token', st));
+  const unclearTokens = begun?.unclear('service-token') ?? [];
   const expiredTokenIds = new Set<string>();
   let serviceToken: CloudflareAccessServiceTokenRecord | undefined;
 
@@ -1217,7 +1218,7 @@ export async function ensureAccess(
 
   // 4. Ensure Access App & Policies (never overwrite foreign apps or cross-domain apps!)
   const { rollback } = input;
-  if (!prefetchedApp) begun?.add({ kind: 'access-app', name: normalizedDomain });
+  const isNewNote = !prefetchedApp && begun?.add({ kind: 'access-app', name: normalizedDomain }) === true;
   const ensured = await accessMgr.ensureManagedApp(input.accountId, {
     domain: daemonHostname,
     appId: explicitAppId || undefined,
@@ -1239,14 +1240,18 @@ export async function ensureAccess(
       : {}),
   }).catch((err: unknown): never => {
     if (!begun) throw err;
-    if (!prefetchedApp && !rollback?.createdAccessApp && !mayBeDone(err)) begun.drop('access-app', normalizedDomain);
+    if (!prefetchedApp && !rollback?.createdAccessApp) begun.fail('access-app', normalizedDomain, err, { isNew: isNewNote });
     throw foundNextTime(err);
   });
   // The rules name the new one by now, so these are in no use anymore.
-  for (const st of lostTokens) {
+  const lateTokens = begun
+    ? await cameUpSince(begun, unclearTokens, { seen: [...listedServiceTokens, serviceToken], list: () => client.listAccessServiceTokens(input.accountId) })
+    : [];
+  for (const st of [...lostTokens, ...lateTokens]) {
     try {
       await client.deleteAccessServiceToken(input.accountId, st.id);
-      begun?.drop('service-token', st.name);
+      // The note on one of this name is the one on the new one now.
+      if (!serviceTokenCreated || st.name !== serviceToken.name) begun?.drop('service-token', st.name);
     } catch (err) {
       input.steps.push({
         name: 'zero-trust-access-service-token-lost',

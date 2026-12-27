@@ -2,6 +2,7 @@ import { homedir, userInfo } from 'node:os';
 import { basename } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  CALLS_OF_PAGES,
   getEventDomain,
   MAY_ONLY,
   notAllowed,
@@ -366,11 +367,11 @@ export function whyNot(principal: AuthPrincipal | undefined): string {
   if (principal.kind === 'owner') return MAY_ONLY.onlyThere;
   if (principal.kind === 'user') {
     if (principal.role === 'viewer') return MAY_ONLY.read;
-    return principal.role === 'participant' ? 'This connection may only read, and write in rooms.' : MAY_ONLY[limitedRightsOf(principal)];
+    return principal.role === 'participant' ? 'This connection may only read, and write in rooms.' : MAY_ONLY[limitedKindOf(principal)];
   }
   const may = principal.scopes.includes('session:write') || principal.scopes.includes('*')
-    ? 'This device may only use the chats.'
-    : principal.scopes.includes('session:read') ? 'This device may only read the chats.' : 'This device may not do this.';
+    ? 'This device may only do what it was paired for.'
+    : principal.scopes.includes('session:read') ? 'This device may only read.' : 'This device may not do this.';
   return `${may} Do it on the computer GoodVibes runs on, or pair the device again and let it do everything.`;
 }
 
@@ -574,9 +575,14 @@ export function authorizePrincipalRpc(
   return requiredScopes.length > 0 && requiredScopes.every(isHeld) ? { ok: true } : deny('FORBIDDEN_MISSING_SCOPE');
 }
 
-/** For the apps, as `authorizePrincipalRpc` decides about one that may not do everything. */
-const limitedRightsOf = (principal: AuthPrincipal | undefined): LimitedRights =>
+const limitedKindOf = (principal: AuthPrincipal | undefined): LimitedRights['kind'] =>
   principal?.kind === 'user' && principal.role === 'admin' ? 'projects' : 'chats';
+
+/** For the apps, as `authorizePrincipalRpc` decides about one that may not do everything. */
+const limitedRightsOf = (principal: AuthPrincipal): LimitedRights => ({
+  kind: limitedKindOf(principal),
+  may: CALLS_OF_PAGES.filter((call) => authorizePrincipalRpc(principal, call).ok),
+});
 
 /** The folder of a project, or the worktree of a chat. */
 export interface FolderInUse {
@@ -658,7 +664,7 @@ export async function sanitizeSnapshotForPrincipal(
   };
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
   const isRestricted = isRestrictedDevicePrincipal(principal);
-  if (isRestricted) out = { ...out, rights: limitedRightsOf(principal), drivers: [...programsFor(principal, out.drivers)] };
+  if (principal && isRestricted) out = { ...out, rights: limitedRightsOf(principal), drivers: [...programsFor(principal, out.drivers)] };
 
   if (stripPaths) {
     out = {
@@ -728,7 +734,7 @@ export async function sanitizeSnapshotForPrincipal(
 }
 
 /** A sign-in for some projects answers what the agent asks there, once or for the chat: `approval.resolve` refuses it the rest. */
-const isAnswering = (principal: AuthPrincipal | undefined): boolean => limitedRightsOf(principal) === 'projects';
+const isAnswering = (principal: AuthPrincipal | undefined): boolean => limitedKindOf(principal) === 'projects';
 
 const withOwnScopes = (approval: ApprovalRecord): ApprovalRecord =>
   approval.scopes ? { ...approval, scopes: approval.scopes.filter((scope) => scope === 'once' || scope === 'session') } : approval;

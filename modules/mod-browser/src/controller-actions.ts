@@ -693,8 +693,9 @@ export async function actRefInternalImpl(
         });
         return { ok: true, ref: input.ref, action: 'click', control: ctrl };
       case 'type':
-        await typeImpl(host, pageId, rawTargetSelector, input.text ?? '', frame);
-        return { ok: true, ref: input.ref, action: 'type', control: ctrl };
+      case 'paste':
+        await typeImpl(host, pageId, rawTargetSelector, input.text ?? '', frame, input.action === 'paste');
+        return { ok: true, ref: input.ref, action: input.action, control: ctrl };
       case 'select': {
         const val = input.value ?? input.text ?? '';
         const expr = `(() => {
@@ -1113,9 +1114,18 @@ export async function clickInternalImpl(
     return { ok: true, selector: publicSelector };
   }
 
+/**
+ * Fills a field anew. With `isPasted` the page hears of it as of a paste: it can take the text itself, such as a code of which
+ * each digit has a field of its own. In rich text what is pasted goes in where the cursor is.
+ */
 export async function typeImpl(
   host: BrowserControllerHost,
-  pageId: string, selector: string, text: string, frame?: FrameAddress): Promise<{ readonly ok: boolean; readonly selector: string }> {
+  pageId: string,
+  selector: string,
+  text: string,
+  frame?: FrameAddress,
+  isPasted = false,
+): Promise<{ readonly ok: boolean; readonly selector: string }> {
     const { page, cdp } = host.requireCdp(pageId);
     const expr = `(() => {
       ${FIND_ELEMENT_DEEP_HELPER}
@@ -1132,9 +1142,17 @@ export async function typeImpl(
       const isEditableTextInput = tag === 'input'
         && EDITABLE_INPUT_TYPES.has(attrType)
         && (idlType === '' || EDITABLE_INPUT_TYPES.has(idlType));
-      if (tag !== 'textarea' && !isEditableTextInput) return 'non_editable';
+      const isRich = ${isPasted} && el.isContentEditable === true;
+      if (tag !== 'textarea' && !isEditableTextInput && !isRich) return 'non_editable';
+      const text = ${JSON.stringify(text)};
       el.focus();
-      el.value = ${JSON.stringify(text)};
+      ${isPasted ? `if (!isRich) el.select();
+      const clipboardData = new DataTransfer();
+      clipboardData.setData('text/plain', text);
+      const goesOn = el.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true, composed: true }));
+      if (!goesOn || el.ownerDocument.execCommand('insertText', false, text)) return 'ok';
+      if (isRich) return 'rejected';` : ''}
+      el.value = text;
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
       return 'ok';
@@ -1144,6 +1162,7 @@ export async function typeImpl(
     const safeSelector = host.scrubForPage(selector, pageId, page.sessionId);
     if (status === 'hidden') throw new Error(`Refused typing into hidden input "${safeSelector}"`);
     if (status === 'non_editable') throw new Error(`Refused typing into non-editable control "${safeSelector}"`);
+    if (status === 'rejected') throw new Error(`Nothing was pasted: "${safeSelector}" takes no text now.`);
     if (status !== 'ok') throw new Error(`Input not found for selector "${safeSelector}"`);
     return { ok: true, selector: safeSelector };
   }

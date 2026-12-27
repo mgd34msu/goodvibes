@@ -5,7 +5,7 @@ import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runt
 import { lazy } from '../lib/lazy-part.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
-import { mayDoEverything } from '../lib/rights.ts';
+import { pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useOnNew } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -36,6 +36,18 @@ const TABS = [
 
 export type PlacesTab = (typeof TABS)[number][0];
 
+const TAB_CALLS: PageCalls<PlacesTab> = {
+  // The only page here that is about the device itself, not about what GoodVibes is connected to
+  phone: 'all',
+  mcp: 'mcp.servers.list',
+  secrets: 'secrets.list',
+  schedules: 'schedules.list',
+  channels: 'full',
+  remote: 'full',
+  power: 'power.status',
+  infra: 'tailscale.status',
+};
+
 const NO_CONNECTIONS: AppConnections = { poolEnvironments: [], others: [] };
 
 export function PlacesView({ client, state, activeProjectId, activeCwd, initialTab, phoneExecutor, connections = NO_CONNECTIONS, onNotify }: {
@@ -53,9 +65,8 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
   const wayIn = asked === 'tailscale' || asked === 'cloudflare' ? asked : undefined;
   const wanted = asked === 'tailscale' || asked === 'cloudflare' ? 'infra' : asked;
   const [wantedTab, setTab] = usePlaceState<PlacesTab>('places', wanted ?? 'mcp');
-  const isEverythingHere = mayDoEverything(state.rights);
-  // The only page here that is about the device itself, not about what GoodVibes is connected to
-  const tab = isEverythingHere ? wantedTab : 'phone';
+  const tabs = TABS.filter(([id]) => pagesFor(state.rights, TAB_CALLS)(id));
+  const tab = pageFor(state.rights, TAB_CALLS, wantedTab);
   const [areSchedulesOff, setSchedulesOff] = useState(false);
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const { tellError } = useClientCalls(client, onNotify, () => setSchedulesOff(false));
@@ -75,12 +86,12 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
         <div>
           <h2><Globe size={18} /> Places</h2>
           <div className="gv-muted">
-            {isEverythingHere ? 'What GoodVibes is connected to, and from where you reach it.' : 'The device you reach GoodVibes from.'}
+            {tabs.length > 1 ? 'What GoodVibes is connected to, and from where you reach it.' : 'The device you reach GoodVibes from.'}
           </div>
         </div>
-        {isEverythingHere && (
+        {tabs.length > 1 && (
           <div className="gv-row-wrap">
-            {TABS.map(([id, label, Icon]) => (
+            {tabs.map(([id, label, Icon]) => (
               <button key={id} type="button" className={`gv-btn ${tab === id ? 'gv-btn-accent' : ''}`} aria-pressed={tab === id} onClick={() => setTab(id)}>
                 <Icon size={13} /> {label}
               </button>

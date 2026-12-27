@@ -86,6 +86,26 @@ const keptAs = (opened: Opened): string => (opened.kind === 'mail' ? opened.mail
 /** Made once, because that takes longer than drawing a row. */
 const MAIL_TIME = new Intl.DateTimeFormat([], { dateStyle: 'medium', timeStyle: 'short' });
 
+/** So long that more than a few lines are needed for everyone a mail goes to. */
+const isToMany = ({ toAddr }: Mail): boolean => toAddr.length > 400;
+
+/** Who a mail is from and goes to, and when it came. Very many receivers scroll in a few lines, so that the mail stays in view. */
+function MailHead({ mail, isInList }: { readonly mail: Mail; readonly isInList?: boolean }) {
+  const isToShown = isInList ? isOwn(mail) : mail.toAddr !== '';
+  const isScrolled = isToShown && isToMany(mail);
+  return (
+    <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>
+      {[
+        ...(isInList && isOwn(mail) ? [] : [`From: ${mail.fromAddr}`]),
+        ...(isToShown && !isScrolled ? [`To: ${mail.toAddr}`] : []),
+        ...(mail.replyTo && !isInList ? [`Reply to: ${mail.replyTo}`] : []),
+        MAIL_TIME.format(mail.receivedAt),
+      ].join(' · ')}
+      {isScrolled && <div className="gv-mail-receivers">To: {mail.toAddr}</div>}
+    </div>
+  );
+}
+
 interface MailRowActions {
   readonly client: GoodVibesClient | null;
   readonly onOpen: (mail: Mail) => void;
@@ -100,9 +120,7 @@ const MailRow = memo(function MailRow({ mail, client, onOpen, onNotify }: MailRo
         <strong style={{ minWidth: 0 }}>{mail.subject || '(no subject)'}</strong>
         <button type="button" className="gv-btn" aria-label={`Read ${mail.subject || 'mail without a subject'}`} onClick={() => onOpen(mail)}>Read</button>
       </div>
-      <div className="gv-muted" style={{ fontSize: 12 }}>
-        {isOwn(mail) ? `To: ${mail.toAddr}` : `From: ${mail.fromAddr}`} · {MAIL_TIME.format(mail.receivedAt)}
-      </div>
+      <MailHead mail={mail} isInList />
       {remark && <div className="gv-muted">{remark}</div>}
       <div>{mail.body}</div>
       <MailAttachments client={client} attachments={mail.attachments} onNotify={onNotify} />
@@ -124,10 +142,7 @@ function OpenedMail({ mail, isLoading, client, onNotify }: {
   return (
     <article className="gv-dest-stack" aria-label={mail.subject || 'Mail without a subject'}>
       <strong style={{ overflowWrap: 'anywhere' }}>{mail.subject || '(no subject)'}</strong>
-      <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>
-        From: {mail.fromAddr}{mail.toAddr ? ` · To: ${mail.toAddr}` : ''}
-        {mail.replyTo ? ` · Reply to: ${mail.replyTo}` : ''} · {MAIL_TIME.format(mail.receivedAt)}
-      </div>
+      <MailHead mail={mail} />
       {mailRemarks(mail).map((remark) => <div key={remark} className="gv-muted">{remark}</div>)}
       {isLoading
         ? <div className="gv-muted">Loading…</div>

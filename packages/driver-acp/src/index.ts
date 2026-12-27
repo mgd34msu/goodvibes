@@ -1914,6 +1914,7 @@ export class AcpAgentDriver implements AgentDriver {
             openCalls: [...leftCommands.keys()].map((callId) => ({ callId })),
           }
         : undefined),
+      openCalls: () => [...leftCommands.keys(), ...unendedCalls.keys()].map((callId) => ({ callId })),
       hasLostConversation: () => isConversationLost,
       hasBackgroundWork: async () => {
         if (isAtWork || ownReplies?.isWaiting) return true;

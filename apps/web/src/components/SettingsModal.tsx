@@ -18,6 +18,7 @@ import {
   deletedKeyNote,
   DRIVER_IDS,
   KEEPS_CONVERSATIONS,
+  mayCall,
   PERMISSION_MODE_MEANINGS,
   PERMISSION_MODES,
   REASONING_EFFORTS,
@@ -62,9 +63,9 @@ import { HistorySize, ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProviderForm } from './ProviderForm.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import {
-  LIMITED_SECTION_META,
   SETTINGS_SEARCH_INDEX,
   SETTINGS_SECTION_META,
+  sectionMetaFor,
   type DriverUsageEntry,
   type ModuleEntry,
   type NeverRunEntry,
@@ -159,7 +160,9 @@ export function SettingsModal(props: {
   const { rights } = state;
   const isEverythingHere = mayDoEverything(rights);
   const section = hasSettings(rights, wantedSection) ? wantedSection : 'appearance';
-  const sectionMeta = isEverythingHere ? SETTINGS_SECTION_META : LIMITED_SECTION_META;
+  const hasStored = mayCall(rights, 'settings.get');
+  const hasVoice = hasStored && mayCall(rights, 'voice.providers');
+  const sectionMeta = sectionMetaFor({ hasVoice, hasImport: isEverythingHere });
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
@@ -378,13 +381,13 @@ export function SettingsModal(props: {
 
   // The snapshot holds the drivers' status from when this client connected; ask again on opening.
   useEffect(() => {
-    if (!open || !client || state.connection !== 'connected' || !isEverythingHere) return;
+    if (!open || !client || state.connection !== 'connected') return;
     const reqHostGen = hostGenRef.current;
     void client.openDrivers().then(
       () => { if (isCurrentHost(client, reqHostGen)) noteReading('programs'); },
       (err: unknown) => { if (isCurrentHost(client, reqHostGen)) noteReading('programs', err); },
     );
-  }, [open, client, state.connection, isEverythingHere]);
+  }, [open, client, state.connection]);
 
   const readModules = (): void => {
     void read<{ modules: ModuleEntry[] }>('modules', 'modules.list', {}, (r) => setModules(r.modules));
@@ -432,7 +435,7 @@ export function SettingsModal(props: {
     void getDesktopInfo().then((info) => {
       if (!cancelled) setDesktopInfo(info);
     });
-    if (!client || state.connection !== 'connected' || !isEverythingHere) {
+    if (!client || state.connection !== 'connected') {
       return () => {
         cancelled = true;
       };
@@ -442,41 +445,47 @@ export function SettingsModal(props: {
     };
     readProviders();
     const unsubPlugins = onPluginChanged(client, readProviders);
-    readRules();
-    readNeverRun();
-    readVoiceProviders();
-    const choices = voiceChoices.current;
-    void read<{ value: unknown }>('voiceProvider', 'settings.get', { key: 'voice.ttsProvider' }, (r) => {
-      if (voiceChoices.current === choices) setVoicePrefProvider(typeof r.value === 'string' ? r.value : '');
-    });
-    void read<{ value: unknown }>('voiceName', 'settings.get', { key: 'voice.ttsVoice' }, (r) => setStoredVoiceName(typeof r.value === 'string' ? r.value : ''));
-    void read<{ value: unknown }>('voiceLanguage', 'settings.get', { key: SPEECH_LANGUAGE_SETTING }, (r) => {
-      if (voiceChoices.current === choices) setVoiceLanguage(speechLanguage(r.value) ?? '');
-    });
-    void read<{ value: unknown }>('toolRounds', 'settings.get', { key: 'agent.maxToolRounds' }, ({ value: raw }) => {
-      const parsed = typeof raw === 'number'
-        ? raw
-        : (typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN);
-      setStoredToolRounds(Number.isInteger(parsed) && parsed >= 0 ? String(parsed) : '200');
-    });
-    void refreshUsage();
+    if (isEverythingHere) {
+      readRules();
+      readNeverRun();
+    }
+    if (hasVoice) {
+      readVoiceProviders();
+      const choices = voiceChoices.current;
+      void read<{ value: unknown }>('voiceProvider', 'settings.get', { key: 'voice.ttsProvider' }, (r) => {
+        if (voiceChoices.current === choices) setVoicePrefProvider(typeof r.value === 'string' ? r.value : '');
+      });
+      void read<{ value: unknown }>('voiceName', 'settings.get', { key: 'voice.ttsVoice' }, (r) => setStoredVoiceName(typeof r.value === 'string' ? r.value : ''));
+      void read<{ value: unknown }>('voiceLanguage', 'settings.get', { key: SPEECH_LANGUAGE_SETTING }, (r) => {
+        if (voiceChoices.current === choices) setVoiceLanguage(speechLanguage(r.value) ?? '');
+      });
+    }
+    if (hasStored) {
+      void read<{ value: unknown }>('toolRounds', 'settings.get', { key: 'agent.maxToolRounds' }, ({ value: raw }) => {
+        const parsed = typeof raw === 'number'
+          ? raw
+          : (typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN);
+        setStoredToolRounds(Number.isInteger(parsed) && parsed >= 0 ? String(parsed) : '200');
+      });
+    }
+    if (mayCall(rights, 'drivers.usage')) void refreshUsage();
     return () => {
       cancelled = true;
       unsubPlugins();
       usageReqGenRef.current += 1;
     };
-  }, [open, client, state.connection, isEverythingHere]);
+  }, [open, client, state.connection, isEverythingHere, hasVoice, hasStored]);
 
   // The lists of the models change with the keys, and a password manager can have given one by now.
-  useFollowing(String(state.listChanges?.models), { isShown: open && client !== null && state.connection === 'connected' && isEverythingHere }, async () => {
-    if (readings['voiceProviders']?.isOff !== true) readVoiceProviders();
+  useFollowing(String(state.listChanges?.models), { isShown: open && client !== null && state.connection === 'connected' }, async () => {
+    if (hasVoice && readings['voiceProviders']?.isOff !== true) readVoiceProviders();
     await refreshProviders();
   });
 
   // Again when one does not start, or was switched off or repaired somewhere else.
   useEffect(() => {
-    if (open && client && state.connection === 'connected' && isEverythingHere) readModules();
-  }, [open, client, state.connection, state.failedModules, isEverythingHere]);
+    if (open && client && state.connection === 'connected' && mayCall(rights, 'modules.list')) readModules();
+  }, [open, client, state.connection, state.failedModules, rights]);
 
   useEffect(() => {
     if (!open || state.connection !== 'connected' || !activeSessionId || !isEverythingHere) return;
@@ -599,7 +608,7 @@ export function SettingsModal(props: {
                       className={`gv-btn ${section === e.section ? 'gv-btn-accent' : ''}`}
                       onClick={() => setSection(e.section)}
                     >
-                      {isEverythingHere ? e.title : sectionMeta[e.section].title}
+                      {sectionMeta[e.section] === SETTINGS_SECTION_META[e.section] ? e.title : sectionMeta[e.section].title}
                     </button>
                   ))}
                 </div>
@@ -1202,7 +1211,7 @@ export function SettingsModal(props: {
               </div>
             )}</Tab>
 
-            <Tab id="voice" shown={section}>{section === 'voice' && isEverythingHere && (
+            <Tab id="voice" shown={section}>{section === 'voice' && hasVoice && (
               <div className="gv-dest-stack">
                 <div className="gv-card">
                   <div className="gv-row-between">
@@ -1346,7 +1355,7 @@ export function SettingsModal(props: {
                 />
               </div>
             )}</Tab>
-            {section === 'voice' && !isEverythingHere && (
+            {section === 'voice' && !hasVoice && (
               <div className="gv-dest-stack">
                 <WakeWord writer="The speech service GoodVibes uses" onNotify={onNotify} />
               </div>

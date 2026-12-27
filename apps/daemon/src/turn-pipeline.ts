@@ -14,6 +14,7 @@ import {
   MAY_ONLY,
   notAllowed,
   permissionModeToAutonomyLevel,
+  programKey,
   type AttachmentRecord,
   type AutonomyLevel,
   type Cost,
@@ -309,6 +310,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     cutOffWork,
     ownTurns,
     programAdditions,
+    leftCalls,
     nextMessages,
     modelChoices,
     activeTurnPowerReasons,
@@ -1993,11 +1995,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                       void programActivities.refresh(ctx.session.id);
                       if (seenThrough !== undefined && !live.daemonStopped) cutOffWork.continueBackgroundWork(ctx.session.id, seenThrough);
                     },
-                    onLateResult: ({ callId, status, ...rest }) => {
+                    onLateResult: (result) => {
                       if (live.daemonStopped) return;
-                      engine.emitLateToolResult(ctx.session.id, callId, status, rest);
-                      // Should GoodVibes end now, nobody asks for this result once more.
-                      idleDriverSessions.rememberCurrent(ctx.session.id, driver.id);
+                      leftCalls.tell(ctx.session.id, programKey(driver.id, attemptAcpAgentId), [result], () => {
+                        idleDriverSessions.rememberCurrent(ctx.session.id, driver.id);
+                      });
                     },
                     onOwnTurn: (turn) => ownTurns.begin(ctx.session.id, driver.id, turn),
                     onUsageOutsideTurn: (usage) => {

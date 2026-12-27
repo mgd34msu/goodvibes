@@ -1,6 +1,8 @@
 import type { Database } from 'bun:sqlite';
 import { unrefTimer } from '@goodvibes/contracts';
+import { Pace } from '@goodvibes/sandbox';
 import { bareSubject, LOCAL_THREAD, localThread } from './answered-mail.ts';
+import type { HeldText, LongTexts } from './long-texts.ts';
 import { SAYS_MISSING } from './mail-text.ts';
 import { keepReceivedAttachments, type ReceivedAttachment } from './received-attachments.ts';
 
@@ -59,8 +61,10 @@ export interface OldMailLookUp {
 const FIRST_PAUSE_MS = 5 * 60_000;
 const LONGEST_PAUSE_MS = 24 * 60 * 60_000;
 
+/** A long text is not looked through: a mail that waits with one misses something. */
 const OLD_MAIL = `id, uid, message_id AS messageId, received_at AS receivedAt, refusals, reread_tries IS NOT NULL AS isDateWrong,
-  body = '' OR instr(body, char(65533)) > 0 OR instr(body, '${SAYS_MISSING}') > 0 OR reread_tries IS NOT NULL AS isTextBroken`;
+  body = '' OR text_rest IS NOT NULL OR instr(body, char(65533)) > 0 OR instr(body, '${SAYS_MISSING}') > 0
+  OR reread_tries IS NOT NULL AS isTextBroken`;
 
 interface OldMailRow extends Omit<OldMail, 'isTextBroken' | 'isDateWrong'> {
   readonly refusals: number;
@@ -119,8 +123,8 @@ function moveAnswers(
   }
 }
 
-/** Put a stored mail right. No mail counts as new through it or is matched to a wait. */
-function takeOver(db: Database, { id, messageId, isDateWrong }: OldMail, found: FoundMail): void {
+/** Put a stored mail right. No mail counts as new through it or is matched to a wait. `held`: the text that was found. */
+function takeOver(db: Database, { id, messageId, isDateWrong }: OldMail, found: FoundMail, held: HeldText | undefined): void {
   const stored = db.query<{
     folder: string; from: string; to: string; subject: string; flags: string | null; thread: string | null; account: string; inReplyTo: string | null;
   }, [string]>(
@@ -132,16 +136,16 @@ function takeOver(db: Database, { id, messageId, isDateWrong }: OldMail, found: 
   // A draft that was changed here says something else than the one in the account.
   const isOwnVersion = stored.folder === 'drafts' && (stored.flags?.includes('\\\\Draft') ?? false);
   const now: Partial<FoundMail> = isOwnVersion ? {} : found;
-  const { text } = now;
+  const text = isOwnVersion ? undefined : held;
   keepReceivedAttachments(db, id, text === undefined ? found.attachments.map(({ textAt: _, ...attachment }) => attachment) : found.attachments);
   const subject = now.subject || stored.subject || '(no subject)';
   const isThreadOfSubject = !stored.inReplyTo && (stored.thread?.startsWith(LOCAL_THREAD) ?? false);
   const thread = isThreadOfSubject ? localThread(stored.account, bareSubject(subject) || id) : stored.thread;
+  if (text) db.query('UPDATE mod_emails SET body = ?, text_rest = ? WHERE id = ?').run(text.body, text.rest, id);
   db.query(
-    `UPDATE mod_emails SET body = COALESCE(?, body), received_at = COALESCE(?, received_at), from_addr = ?, to_addr = ?,
-       reply_to = ?, subject = ?, thread_id = ? WHERE id = ?`,
+    `UPDATE mod_emails SET received_at = COALESCE(?, received_at), from_addr = ?, to_addr = ?, reply_to = ?, subject = ?, thread_id = ?
+     WHERE id = ?`,
   ).run(
-    text ?? null,
     (isDateWrong ? found.receivedAt : undefined) ?? null,
     now.from || stored.from,
     now.to || stored.to,
@@ -155,34 +159,51 @@ function takeOver(db: Database, { id, messageId, isDateWrong }: OldMail, found: 
   }
 }
 
+/** Where the mails are stored. */
+interface MailStore {
+  readonly db: Database;
+  readonly texts: LongTexts;
+}
+
 /**
  * Keep what the mail server said. A mail it said nothing about is asked for again, each time after a longer pause. When
  * it was asked because somebody `opened` the mail, a refusal makes no pause longer. Returns whether a stored mail was put
  * right.
  */
-export function keepAnswers(db: Database, answers: ReadonlyMap<OldMail, MailAnswer>, why: 'opened' | 'pending'): boolean {
+export async function keepAnswers(
+  { db, texts }: MailStore, answers: ReadonlyMap<OldMail, MailAnswer>, why: 'opened' | 'pending',
+): Promise<boolean> {
   let isAnyChanged = false;
-  db.transaction(() => {
-    for (const [mail, answer] of answers) {
-      if (typeof answer === 'object') {
-        takeOver(db, mail, answer);
-        isAnyChanged = true;
-      }
-      const isMissing = answer === 'refused' || answer === 'interrupted' || (answer !== 'gone' && answer.isIncomplete);
-      if (isMissing && why === 'opened') continue;
-      if (answer === 'interrupted') {
-        // Not first the next time, so that it does not keep the others waiting if it was the mail.
-        db.query('UPDATE mod_emails SET ask_at = ? WHERE id = ? AND refusals IS NOT NULL').run(Date.now() + FIRST_PAUSE_MS, mail.id);
-      } else if (isMissing) {
-        db.query(
-          `UPDATE mod_emails SET refusals = refusals + 1, ask_at = ? + MIN(? * (1 << MIN(refusals, 20)), ?)
-           WHERE id = ? AND refusals IS NOT NULL`,
-        ).run(Date.now(), FIRST_PAUSE_MS, LONGEST_PAUSE_MS, mail.id);
-      } else {
-        db.query('UPDATE mod_emails SET refusals = NULL, ask_at = NULL, reread_tries = NULL WHERE id = ?').run(mail.id);
-      }
+  const keep = db.transaction((mail: OldMail, answer: MailAnswer, held: HeldText | undefined) => {
+    if (typeof answer === 'object') {
+      takeOver(db, mail, answer, held);
+      isAnyChanged = true;
     }
-  })();
+    const isMissing = answer === 'refused' || answer === 'interrupted' || (answer !== 'gone' && answer.isIncomplete);
+    if (isMissing && why === 'opened') return;
+    if (answer === 'interrupted') {
+      // Not first the next time, so that it does not keep the others waiting if it was the mail.
+      db.query('UPDATE mod_emails SET ask_at = ? WHERE id = ? AND refusals IS NOT NULL').run(Date.now() + FIRST_PAUSE_MS, mail.id);
+    } else if (isMissing) {
+      db.query(
+        `UPDATE mod_emails SET refusals = refusals + 1, ask_at = ? + MIN(? * (1 << MIN(refusals, 20)), ?)
+         WHERE id = ? AND refusals IS NOT NULL`,
+      ).run(Date.now(), FIRST_PAUSE_MS, LONGEST_PAUSE_MS, mail.id);
+    } else {
+      db.query('UPDATE mod_emails SET refusals = NULL, ask_at = NULL, reread_tries = NULL WHERE id = ?').run(mail.id);
+    }
+  });
+  const pace = new Pace();
+  for (const [mail, answer] of answers) {
+    const text = typeof answer === 'object' ? answer.text : undefined;
+    const held = text === undefined ? undefined : await texts.keep(text);
+    try {
+      keep(mail, answer, held);
+    } finally {
+      held?.letGo();
+    }
+    if (pace.isDue()) await pace.rest();
+  }
   return isAnyChanged;
 }
 
@@ -200,8 +221,7 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /** Look at the marked mails of a mailbox again. Runs beside its syncs; the next one goes on where this one stopped. */
-export async function lookAtOldMails(job: OldMailLookUp & {
-  readonly db: Database;
+export async function lookAtOldMails(job: OldMailLookUp & MailStore & {
   /** The account as it is written in the stored mails. */
   readonly accountId: string;
   readonly signal: AbortSignal;
@@ -213,7 +233,8 @@ export async function lookAtOldMails(job: OldMailLookUp & {
   while (mails.length > 0 && !isStopped()) {
     const answers = await job.lookUp(mails, job.signal);
     if (isStopped()) return;
-    if (keepAnswers(db, answers, 'pending')) job.onChanged();
+    if (await keepAnswers(job, answers, 'pending')) job.onChanged();
+    if (isStopped()) return;
     // A server that cannot be reached or says nothing about any of them is left alone until the next sync.
     if (answers.size < mails.length || [...answers.values()].every((answer) => answer === 'refused' || answer === 'interrupted')) return;
     mails = nextOldMails(db, accountId, job);

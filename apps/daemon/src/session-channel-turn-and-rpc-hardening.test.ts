@@ -161,10 +161,10 @@ describe('Daemon session, channel, turn, and RPC security hardening', () => {
       expect(safeTheme.ok).toBe(true);
       expect(String(safeTheme.result?.value)).not.toContain(secretVal);
 
-      // What a session has read is shown with the permissions, which a restricted device doesn't have
-      expect((await rpc(daemon.url, devToken, 'exposure.list', { sessionId: sess.result!.id })).ok).toBe(false);
-      const expOwner = await rpc(daemon.url, daemon.token, 'exposure.list', { sessionId: sess.result!.id });
-      expect(JSON.stringify(expOwner.result)).toContain(secretVal);
+      // What the session has read is part of the conversation, on a restricted device too
+      const expDev = await rpc(daemon.url, devToken, 'exposure.list', { sessionId: sess.result!.id });
+      expect(expDev.ok).toBe(true);
+      expect(JSON.stringify(expDev.result)).toContain(secretVal);
 
       // Owner can still call admin RPCs
       expect((await rpc(daemon.url, daemon.token, 'decision.calibration', {})).ok).toBe(true);

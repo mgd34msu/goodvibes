@@ -3698,7 +3698,7 @@ describe('origin and transport security', () => {
         restoreWorkspace: true,
       });
       expect(devRestore.ok).toBe(false);
-      expect(devRestore.message ?? '').toMatch(/may only use the chats/);
+      expect(devRestore.message ?? '').toMatch(/may only do what it was paired for/);
       expect(readFileSync(trackedFile, 'utf8')).toBe('v3-owner-precious-edit\n');
 
       // 3. Peer link rewind WITHOUT restoreWorkspace succeeds and leaves the session's level alone
@@ -4280,7 +4280,7 @@ describe('origin and transport security', () => {
       expect(cpRes.ok).toBe(true);
       const checkpoint = cpRes.result!;
 
-      const rwToken = await pairDevice(['session:read', 'session:write', 'exec'], 'rw-dev');
+      const rwToken = await pairDevice(['session:read', 'session:write'], 'rw-dev');
       const starToken = await pairDevice(['*'], 'star-dev');
       const adminToken = await pairDevice(['admin'], 'admin-dev');
 
@@ -4347,14 +4347,13 @@ describe('origin and transport security', () => {
             { method: 'github.commit', params: { cwd: outsideRepo, message: 'unauthorized outside gh commit' } },
           ];
           for (const chk of outsideChecks) {
-            const why = devTok === starToken && chk.method.endsWith('.commit') ? /may only use the chats/ : /in none of the projects/;
             const httpRes = await callRpc(daemon.url, devTok, chk.method, chk.params);
             expect(httpRes.ok).toBe(false);
-            expect(httpRes.message ?? '').toMatch(why);
+            expect(httpRes.message ?? '').toMatch(/in none of the projects/);
 
             const wsRes = await wsClient.call(chk.method, chk.params);
             expect(wsRes.ok).toBe(false);
-            expect(wsRes.error?.message ?? '').toMatch(why);
+            expect(wsRes.error?.message ?? '').toMatch(/in none of the projects/);
           }
 
           // 1c. Positive control: non-admin git.status inside registeredRepo still works over BOTH /api/rpc and /ws
@@ -5801,8 +5800,7 @@ describe('origin and transport security', () => {
         ['hooks.list', {}],
         ['hooks.traces', { limit: 10 }],
         ['hooks.dispatch', { stage: 'pre-tool', toolName: 'exec' }],
-        // host-mic capture voice.capture.* stays strictly admin-only
-        ['voice.capture.status', {}],
+        // host-mic capture voice.capture.{start,stop,cancel,backends,noiseSuppressionSupport,diagnoseFailure} stay strictly admin-only
         ['voice.capture.start', {}],
         ['voice.capture.stop', { captureId: 'vcap_none' }],
         ['voice.capture.cancel', { captureId: 'vcap_none' }],
@@ -5823,6 +5821,7 @@ describe('origin and transport security', () => {
       // scoped voice status & spoken-TTS read RPCs are allowed for paired devices with session:read
       for (const [method, params] of [
         ['voice.providers', {}],
+        ['voice.capture.status', {}],
         ['voice.spoken.status', {}],
         ['voice.spoken.stripMarkdown', { text: '**hi**' }],
       ] as Array<[string, Record<string, unknown>]>) {

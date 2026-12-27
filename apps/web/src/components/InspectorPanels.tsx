@@ -28,7 +28,7 @@ import {
   type RestoreAnswer,
 } from '@goodvibes/client-runtime';
 import { agentsInOrder, controlAgent, endedAgents, isOnlyWatched, listedAgents, newAgentRequest, tellAgent } from '@goodvibes/client-runtime/agents-at-work';
-import { DRIVER_IDS, firstChars, isAtWork, isBranchName, shortTitle, toBranchName, type DriverId, type FleetNodeRecord, type StageResult } from '@goodvibes/contracts';
+import { DRIVER_IDS, firstChars, isAtWork, isBranchName, mayCall, shortTitle, toBranchName, type DriverId, type FleetNodeRecord, type StageResult } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { resolveClientAuthToken } from '../lib/auth-token.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
@@ -53,7 +53,7 @@ import {
 } from '../lib/preview-tunnel-client.ts';
 import { useOtherMachines } from '../lib/machines.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { hasInspectorTab, mayDoEverything, mayWorkInProjects } from '../lib/rights.ts';
+import { hasInspectorTab, mayDoEverything } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { useNearPreview } from '../lib/use-near-preview.ts';
@@ -176,7 +176,8 @@ export function InspectorPanels(props: {
   } = props;
   const { rights } = state;
   const isEverythingHere = mayDoEverything(rights);
-  const mayWork = mayWorkInProjects(rights);
+  /** Staging, commits and taking changes back. */
+  const mayWork = mayCall(rights, 'git.commit');
   const activeTab = hasInspectorTab(rights, props.activeTab) ? props.activeTab : 'fleet';
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
@@ -894,7 +895,7 @@ export function InspectorPanels(props: {
                           Open Chat
                         </button>
                       )}
-                      {mayWork && isAtWork(node) && !isOnlyWatched(node) && (
+                      {mayCall(rights, 'fleet.stop') && isAtWork(node) && !isOnlyWatched(node) && (
                         <>
                           <button
                             type="button"
@@ -1317,9 +1318,11 @@ export function InspectorPanels(props: {
         {activeTab === 'terminal' && (
           <>
             <div className="gv-row-wrap">
-              <button type="button" className="gv-btn gv-btn-accent" disabled={creatingPty} onClick={() => void createPtyTab()}>
-                <TerminalIcon size={13} /> {creatingPty ? 'Opening…' : 'New Terminal'}
-              </button>
+              {mayCall(rights, 'pty.create') && (
+                <button type="button" className="gv-btn gv-btn-accent" disabled={creatingPty} onClick={() => void createPtyTab()}>
+                  <TerminalIcon size={13} /> {creatingPty ? 'Opening…' : 'New Terminal'}
+                </button>
+              )}
               {ptyTabs.map((t) => (
                 <button
                   key={t.ptyId}
@@ -1350,7 +1353,7 @@ export function InspectorPanels(props: {
               </Suspense>
             ) : (
               <div className="gv-card gv-muted">
-                {ptyProblem || 'No terminal is open. “New Terminal” opens one in the folder of this project.'}
+                {ptyProblem || `No terminal is open.${mayCall(rights, 'pty.create') ? ' “New Terminal” opens one in the folder of this project.' : ''}`}
               </div>
             )}
           </>

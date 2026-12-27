@@ -93,6 +93,7 @@ import type { DeviceNotices } from './device-notices.ts';
 import type { DeviceRequests } from './device-requests.ts';
 import type { FormerSummaries } from './former-summaries.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
+import type { LeftCalls } from './left-calls.ts';
 import type { LentDevices } from './lent-devices.ts';
 import type { ModelChoices } from './model-choices.ts';
 import type { ContextEdits } from './model-conversation.ts';
@@ -569,6 +570,7 @@ export interface DaemonContext {
   readonly ownTurns: OwnTurns;
   readonly programConversations: ProgramConversations;
   readonly programAdditions: ProgramAdditions;
+  readonly leftCalls: LeftCalls;
   readonly nextMessages: NextMessages;
   readonly modelChoices: ModelChoices;
   readonly activeSubscriptionFlows: Map<string, ActiveSubscriptionFlow>;

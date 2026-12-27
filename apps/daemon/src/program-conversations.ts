@@ -299,7 +299,8 @@ export class ProgramConversations {
     void entry.conversations.then((conversations) => conversations.close()).catch(() => {});
   }
 
-  private problem(program: Program, err: unknown): NonNullable<ConversationPage['problem']> {
+  /** Why the program did not say what it was asked. Unless that is `no-answer`, it won't the next time either as things are set. */
+  problem(program: Program, err: unknown): NonNullable<ConversationPage['problem']> {
     const name = this.nameOf(program);
     if (err instanceof ProgramNotInstalledError) return { reason: 'not-installed', message: `${name} is not installed.` };
     if (err instanceof ProgramSignInNeededError) return { reason: 'not-signed-in', message: `${name} is not signed in.` };

@@ -6,6 +6,7 @@ import {
   readTaskList,
   storedAttachment,
   StoredMessages,
+  WENT_ON,
   type StoredConversation,
   type StoredConversationPage,
   type StoredConversations,
@@ -137,7 +138,7 @@ export type LeftInStore = Map<string, string>;
 
 /** Such a call in what OpenCode has stored. Unless it was at work then, the conversation says further on how it ended. */
 function putLeft(said: StoredMessages, left: LeftInStore, callId: string, nativeId: string, at: number | undefined): void {
-  said.result(callId, { status: 'done', detail: 'Went on in the background' }, at);
+  said.result(callId, WENT_ON, at);
   left.set(nativeId, callId);
 }
 

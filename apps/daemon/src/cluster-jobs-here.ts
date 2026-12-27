@@ -210,8 +210,16 @@ export class JobsHere {
   }
 
   /** Has an agent go on that nothing goes on with by itself, or says why it can't: `otherwise` when nothing better is known. */
-  private async goOnWith(job: JobHere, otherwise: string): Promise<void> {
+  private goOnWith(job: JobHere, otherwise: string): Promise<void> {
     job.isCutOff = false;
+    const { agentSessionId } = job;
+    if (agentSessionId === undefined) return this.goOnNow(job, otherwise);
+    return new Promise((resolve) => {
+      this.daemon.engine.whenTurnsMayBegin(agentSessionId, () => resolve(this.goOnNow(job, otherwise)));
+    });
+  }
+
+  private async goOnNow(job: JobHere, otherwise: string): Promise<void> {
     if (job.isOver || this.isClosing()) return;
     const sessionId = job.agentSessionId;
     const session = sessionId === undefined ? undefined : this.daemon.sink.getSession(sessionId);

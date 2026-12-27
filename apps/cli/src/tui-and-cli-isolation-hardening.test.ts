@@ -232,8 +232,7 @@ describe('CLI & TUI surface hardening and isolation', () => {
       // Second `w` after >= 250ms confirms persistent workspace scope, once no more of it comes as from a key held down
       fakeNow += 200;
       ctrl!.feedInput('w');
-      const givenUpAt = performance.now() + 5_000;
-      while (!calls.some((c) => c.method === 'approval.resolve') && performance.now() < givenUpAt) {
+      while (!calls.some((c) => c.method === 'approval.resolve')) {
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
       const resolveCall = calls.find((c) => c.method === 'approval.resolve');

@@ -10,8 +10,8 @@ export function keepInSession(
   sessionId: string,
 ): KeepSafetyCheckpoints {
   return (checkpoints) => {
-    if (live.daemonStopped || sink.isClosed()) throw new Error('Daemon is shutting down');
-    if (!sink.getSession(sessionId)) throw new Error(`Session "${sessionId}" was deleted`);
+    if (live.daemonStopped || sink.isClosed()) throw new Error('GoodVibes is stopping.');
+    if (!sink.getSession(sessionId)) throw new Error('This chat was deleted meanwhile, so the files stay as they are.');
     sink.commit(checkpoints.map((checkpoint) => ({ event: { type: 'checkpoint.created' as const, checkpoint }, sessionId })));
   };
 }

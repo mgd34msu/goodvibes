@@ -2005,26 +2005,12 @@ export async function unstageHunkChanges(cwd: string, patch: string, containment
 }
 
 /**
- * Default number of conversation turns rolled back by `git.checkpoint.restore`
- * when the caller does not specify `rollbackTurns`. Host wrappers (such as
- * `apps/daemon/src/server.ts`) should resolve the exact turn count (or fall back
- * to this constant) and forward it in `input.rollbackTurns` so live driver
- * rollback and SQLite transcript rewind always match.
- */
-export const DEFAULT_CHECKPOINT_ROLLBACK_TURNS = 1;
-
-/**
  * Create the core `vcs-git` module.
  *
- * Event publication contract:
- * `createVcsGitModule` is the single canonical publisher of `checkpoint.created`
- * events via `ctx.publishEvent(...)` for both `git.checkpoint.create` and
- * `git.checkpoint.restore` (when a pre-restore safety checkpoint is minted).
- * Host RPC wrappers (such as `apps/daemon/src/server.ts`) must NOT commit a
- * duplicate `checkpoint.created` event to `EventSink`.
+ * It alone publishes `checkpoint.created` for what `git.checkpoint.create` makes. Its `git.checkpoint.restore` puts only
+ * the files back: the daemon registers a handler of its own for that, which takes the chat back with them.
  */
 export function createVcsGitModule(options?: {
-  readonly rollbackDriverForSession?: ((sessionId: string, turns: number) => Promise<boolean>) | undefined;
   readonly forgeAddresses?: (() => ForgeAddresses) | undefined;
 } & UserCommitOptions & VcsContainmentOptions): GoodVibesModule {
   const containment = pickContainment(options);
@@ -2193,23 +2179,14 @@ export function createVcsGitModule(options?: {
           forceFilesystemOnly: z.boolean().optional(),
           rollbackTurns: z.number().int().positive().max(100).optional(),
         }),
-        handler: async (input) => {
-          const effectiveRollbackTurns = input.rollbackTurns ?? DEFAULT_CHECKPOINT_ROLLBACK_TURNS;
-          // `forceFilesystemOnly` asks for the files alone: the conversation is left as it is.
-          return restoreHiddenCheckpoint({
-            ...containment,
-            cwd: input.cwd,
-            checkpoint: input.checkpoint,
-            keepSafetyCheckpoints: (checkpoints) => {
-              for (const checkpoint of checkpoints) ctx.publishEvent({ type: 'checkpoint.created', checkpoint }, input.checkpoint.sessionId);
-            },
-            ...(input.forceFilesystemOnly !== true && options?.rollbackDriverForSession
-              ? {
-                  rollbackDriver: () => options.rollbackDriverForSession!(input.checkpoint.sessionId, effectiveRollbackTurns),
-                }
-              : {}),
-          });
-        },
+        handler: async (input) => restoreHiddenCheckpoint({
+          ...containment,
+          cwd: input.cwd,
+          checkpoint: input.checkpoint,
+          keepSafetyCheckpoints: (checkpoints) => {
+            for (const checkpoint of checkpoints) ctx.publishEvent({ type: 'checkpoint.created', checkpoint }, input.checkpoint.sessionId);
+          },
+        }),
       });
       ctx.registerRpc({
         method: 'git.stage',

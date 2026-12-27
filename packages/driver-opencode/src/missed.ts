@@ -31,9 +31,16 @@ export function isCutShort(messages: readonly OpenCodeMessage[]): boolean {
   return info['finish'] === 'tool-calls' && calls.length > 0 && calls.every(({ state }) => record(state)['status'] === 'completed');
 }
 
+/** What stands between GoodVibes and the server answers with these when it does not get through to it. */
+const NOT_REACHED: ReadonlySet<number> = new Set([502, 503, 504]);
+
 /** What the server answers, or undefined when it has no such thing. Rejects when the server cannot be reached. */
 export async function readAnswer(server: OpenCodeServer, path: string, signal: AbortSignal): Promise<unknown> {
   const response = await requestOpenCode(server, 'GET', path, { signal: withAnswerLimit(signal) });
+  if (NOT_REACHED.has(response.status)) {
+    await discardBody(response);
+    throw new Error(`OpenCode cannot be reached (${response.status}).`);
+  }
   if (!response.ok || !(response.headers.get('content-type') ?? '').includes('json')) {
     await discardBody(response);
     return undefined;

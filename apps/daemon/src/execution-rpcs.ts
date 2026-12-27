@@ -473,10 +473,6 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const execution = requireExecution();
       execution.syncAcpRegistryFromSink();
       const agents = execution.acpRegistry.listAgents().map(withInstalled);
-      if (isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())) {
-        // Enough to name the agent of a chat. How they are started is for who may set them up.
-        return { agents: agents.map(({ id, displayName, installed }) => ({ id, displayName, installed })) };
-      }
       const persisted = sink.listAcpAgents(false);
       const presets = discoverAcpPresets();
       return { agents, persisted, presets };

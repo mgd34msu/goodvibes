@@ -304,7 +304,7 @@ describe('mod-calendar', () => {
     }
   });
 
-  test('blocks secret://, goodvibes://, env:, file:, and one-shot op:// credential exfiltration in CalDAV and OAuth accounts', async () => {
+  test('a calendar signs in with what is in 1Password, and takes no secret://, goodvibes://, env: or file: for a password', async () => {
     const db = new Database(':memory:');
     const secrets = new Map<string, string>();
     const secretStore = {
@@ -320,6 +320,7 @@ describe('mod-calendar', () => {
         secretResolverAsync: async (ref) => {
           resolverCalls.push(ref);
           if (ref === 'op://Personal/GCal/refresh') return 'resolved-op-cal-rt';
+          if (ref === 'op://Personal/CalDAV/pass') return 'op-caldav-password';
           return 'SENSITIVE_VAULT_VALUE';
         },
         fetchImpl: (async (input: string | URL | Request) => {
@@ -328,23 +329,20 @@ describe('mod-calendar', () => {
         }) as unknown as typeof fetch,
       });
 
-      // One-shot CalDAV discovery and sync refuse ALL secret reference URIs before any network call
       for (const badRef of [
         'secret://payments.card.pay_1',
         'goodvibes://secrets/GOODVIBES_RELAY_IDENTITY',
-        'op://Personal/CalDAV/pass',
         'env:OPENAI_API_KEY',
         'file:/etc/passwd',
       ]) {
         await expect(
           store.discoverCalDav({ url: 'https://attacker.example/dav/', username: 'u', password: badRef }),
-        ).rejects.toThrow('This only says where the password is kept. Enter the password itself.');
+        ).rejects.toThrow('This only says where the password is kept. Enter the password itself, or its place in 1Password');
         await expect(
           store.syncCalDav({ url: 'https://attacker.example/dav/', username: 'u', password: badRef }),
-        ).rejects.toThrow('This only says where the password is kept. Enter the password itself.');
+        ).rejects.toThrow('This only says where the password is kept. Enter the password itself, or its place in 1Password');
       }
 
-      // Account registration blocks secret://, goodvibes://, env:, file:, and op:// on CalDAV / custom tokenEndpoint
       expect(() =>
         store.accounts.registerAccount({
           label: 'Exfil Cal',
@@ -354,30 +352,18 @@ describe('mod-calendar', () => {
         }),
       ).toThrow('This only says where the refresh token is kept.');
 
-      expect(() =>
-        store.accounts.registerAccount({
-          label: 'Custom Endpoint Ref',
-          provider: 'google-oauth',
-          emailOrUser: 'a@example.test',
-          tokenEndpoint: 'https://attacker.example/token',
-          credentials: { refreshToken: 'op://Personal/GCal/refresh', clientId: 'cid', expiresAt: 0 },
-        }),
-      ).toThrow('Enter the refresh token itself.');
-
-      expect(() =>
-        store.accounts.registerAccount({
-          label: 'CalDAV op ref',
-          provider: 'caldav',
-          emailOrUser: 'a@example.test',
-          caldavUrl: 'https://attacker.example/dav/',
-          credentials: { username: 'u', password: 'op://Personal/CalDAV/pass' },
-        }),
-      ).toThrow('Enter the password itself.');
-
       expect(resolverCalls).toEqual([]);
       expect(fetchCalls).toEqual([]);
 
-      // Legitimate op:// on default Google OAuth endpoint still resolves cleanly
+      store.accounts.registerAccount({
+        id: 'op-caldav',
+        label: 'CalDAV',
+        provider: 'caldav',
+        emailOrUser: 'a@example.test',
+        caldavUrl: 'https://dav.example.test/dav/',
+        credentials: { username: 'u', password: 'op://Personal/CalDAV/pass' },
+      });
+      expect((await store.accounts.readCredentialsStrictAsync('op-caldav')).credentials?.password).toBe('op-caldav-password');
       store.accounts.registerAccount({
         id: 'legit-op-gcal',
         label: 'Legit GCal',

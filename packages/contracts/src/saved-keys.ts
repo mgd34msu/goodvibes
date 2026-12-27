@@ -88,6 +88,15 @@ function saidOf(key: string, what: string): string {
 }
 
 export const notEntered = (key: string): string => saidOf(key, 'is not entered yet');
+
+/** `present` without a value: it is kept somewhere it can't be read from now. */
+export type KeyLookUp = (key: string) => Promise<{ readonly present: boolean; readonly value: string | undefined }>;
+
+/** Where the parts of a sign-in are looked for: first where its password is, then at the other place. */
+export async function placesFor(passwordKey: string, saved: KeyLookUp, setAtStart: KeyLookUp): Promise<readonly KeyLookUp[]> {
+  const isSetAtStart = !(await saved(passwordKey)).present && (await setAtStart(passwordKey)).present;
+  return isSetAtStart ? [setAtStart, saved] : [saved, setAtStart];
+}
 export const hasLineBreak = (key: string): string => `The ${nameOf(key)} has a line break in it. Enter it again.`;
 export const cantBeRead = (key: string): string => saidOf(key, "can't be read from where it is kept");
 
@@ -134,7 +143,7 @@ export function partsNotRead(whose: string, parts: readonly string[], kept: read
 export const partHasLineBreak = (part: string): string => `The ${signInPart(part)} has a line break in it. Enter it again.`;
 
 /** What was entered is `env:…`, `secret://…` and the like. */
-export const onlySaysWhere = (part: string, canBeInOnePassword: boolean): string =>
+export const onlySaysWhere = (part: string, canBeInOnePassword = true): string =>
   `This only says where the ${signInPart(part)} is kept. Enter the ${signInPart(part)} itself${canBeInOnePassword ? ', or its place in 1Password (op://…)' : ''}.`;
 
 export const notEncrypted = (tokenKey: string, host: string): string =>

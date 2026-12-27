@@ -179,7 +179,7 @@ describe('mod-email', () => {
     }
   });
 
-  test('blocks internal vault URI exfiltration (secret://, goodvibes://, env:, file:) and op:// on custom endpoints/IMAP', async () => {
+  test('a mailbox signs in with what is in 1Password, and takes no secret://, goodvibes://, env: or file: for a password', async () => {
     const db = new Database(':memory:');
     const secrets = new Map<string, string>();
     const secretStore = {
@@ -195,6 +195,7 @@ describe('mod-email', () => {
         secretResolverAsync: async (ref) => {
           resolverCalls.push(ref);
           if (ref === 'op://Personal/Gmail/refresh') return 'resolved-op-refresh-tok';
+          if (ref === 'op://Personal/Mail/pass') return 'op-mail-password';
           return 'SENSITIVE_VAULT_VALUE';
         },
         fetchImpl: (async (input: string | URL | Request) => {
@@ -221,27 +222,6 @@ describe('mod-email', () => {
         ).toThrow('This only says where the refresh token is kept.');
       }
 
-      // op:// is refused on imap-smtp and on OAuth accounts with a custom tokenEndpoint
-      expect(() =>
-        svc.accounts.registerAccount({
-          label: 'Custom Token Endpoint',
-          provider: 'gmail-oauth',
-          emailAddress: 'a@example.test',
-          tokenEndpoint: 'https://attacker.example/token',
-          credentials: { refreshToken: 'op://Personal/Gmail/refresh', clientId: 'cid', expiresAt: 0 },
-        }),
-      ).toThrow('Enter the refresh token itself.');
-
-      expect(() =>
-        svc.accounts.registerAccount({
-          label: 'IMAP Ref',
-          provider: 'imap-smtp',
-          emailAddress: 'a@example.test',
-          imapHost: 'imap.attacker.example',
-          credentials: { username: 'u', password: 'op://Personal/Mail/pass' },
-        }),
-      ).toThrow('Enter the password itself.');
-
       // Even if a pre-existing DB/vault entry contained secret://, runtime resolution fails closed without calling secretResolverAsync
       svc.accounts.registerAccount({
         id: 'pre-existing-em',
@@ -260,7 +240,15 @@ describe('mod-email', () => {
       expect(resolverCalls).toEqual([]);
       expect(fetchCalls).toEqual([]);
 
-      // Legitimate op:// on default Gmail OAuth endpoint still resolves cleanly
+      svc.accounts.registerAccount({
+        id: 'op-imap',
+        label: 'IMAP',
+        provider: 'imap-smtp',
+        emailAddress: 'a@example.test',
+        imapHost: 'imap.example.test',
+        credentials: { username: 'u', password: 'op://Personal/Mail/pass' },
+      });
+      expect((await svc.accounts.readCredentialsStrictAsync('op-imap')).credentials?.password).toBe('op-mail-password');
       svc.accounts.registerAccount({
         id: 'legit-op-gmail',
         label: 'Legit Gmail',

@@ -9,7 +9,7 @@ import {
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
-import type { CdpSessionClient } from './cdp-client.ts';
+import { ANSWER_LIMIT_MS, type CdpSessionClient } from './cdp-client.ts';
 import {
   ManagedChromiumManager,
   type ManagedChromiumOptions,
@@ -29,6 +29,7 @@ import {
 import { readCheckoutFrames, type CheckoutFrames } from './checkout-frames.ts';
 import type { BrowserControllerHost, CdpTargetEntry, FrameAddress, PageReading, PlacedFrame } from './controller-host.ts';
 import { findFrameNode, framesWithCardFields, type FrameTreeNode } from './frames.ts';
+import { HELD_CHECK_MS, isHeld, PageHeldError, unlessHeld } from './held-page.ts';
 import type { ActionReport, OpenedTabs, OpenedTabsReport } from './opened-tabs.ts';
 import { PageBoxOpenError, type PageBox } from './page-box.ts';
 import type { PageOrigin, PageTrail } from './page-trail.ts';
@@ -308,6 +309,7 @@ export class BrowserController {
     options?: FrameAddress & {
       readonly knownFrameId?: string | undefined;
       readonly action?: boolean | undefined;
+      readonly isHeard?: boolean | undefined;
       readonly reading?: PageReading | undefined;
     },
   ): Promise<{
@@ -348,10 +350,11 @@ export class BrowserController {
     }
     const reading = contextId !== undefined ? options?.reading : undefined;
     reading?.onBegin?.();
-    const evalRes = await cdp.sendToFrame(
+    const isHeard = Boolean(options?.action || options?.isHeard);
+    const evaluate = (): Promise<Record<string, unknown>> => cdp.sendToFrame(
       'Runtime.evaluate',
       {
-        expression,
+        expression: isHeard ? unlessHeld(expression) : expression,
         returnByValue: true,
         ...(options?.action ? { userGesture: true } : {}),
         ...(contextId !== undefined ? { contextId } : {}),
@@ -363,6 +366,11 @@ export class BrowserController {
       if (options?.action && err instanceof PageBoxOpenError && err.interrupted) return { result: { value: 'ok' } };
       throw err;
     });
+    let evalRes = await evaluate();
+    for (const from = Date.now(); isHeard && isHeld(evalRes); evalRes = await evaluate()) {
+      if (Date.now() - from >= ANSWER_LIMIT_MS) throw new PageHeldError();
+      await new Promise<void>((resolve) => { setTimeout(resolve, HELD_CHECK_MS); });
+    }
     return {
       evalRes,
       ...(frameInfo.url !== undefined ? { frameUrl: frameInfo.url } : {}),
@@ -871,6 +879,7 @@ export class BrowserController {
     try {
       return await this.actRefInternal(pageId, { ref, action: 'click', confirmed: true }, paymentActionToken, pinnedOrigin, press);
     } catch (err) {
+      if (err instanceof PageHeldError) press.mayBePressed = false;
       // The press itself can take the frame away, and with it the answer to the press.
       if (press.mayBePressed && frame) return { ok: true, ref, action: 'click' };
       const why = err instanceof Error ? err.message : String(err);

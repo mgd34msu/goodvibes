@@ -551,7 +551,7 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
 
     const buildCmds = [...buildRs.matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1]!);
     const handlerBlock = /generate_handler!\s*\[([\s\S]*?)\]/.exec(libRs)?.[1] ?? '';
-    const handlerCmds = [...handlerBlock.matchAll(/\b([a-z][a-z0-9_]+)\b/g)].map((m) => m[1]!);
+    const handlerCmds = [...handlerBlock.matchAll(/\b([a-z][a-z0-9_]+)\b(?!::)/g)].map((m) => m[1]!);
 
     expect(new Set(handlerCmds)).toEqual(new Set(buildCmds));
     for (const cmd of buildCmds) {

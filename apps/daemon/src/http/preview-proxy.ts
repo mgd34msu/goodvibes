@@ -1,4 +1,5 @@
 import { PLUGIN_PANEL_HTML_SANDBOX_CSP, SandboxedHtmlTooLargeError } from '@goodvibes/client-runtime/sandbox-html';
+import { PIPES_NAME_PREFIX } from '@goodvibes/contracts/pipes';
 import { pageMadeSafe } from '@goodvibes/documents/safe-pages';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
 import { requestHeld } from '@goodvibes/sandbox';
@@ -6,11 +7,13 @@ import {
   authorizePrincipalRpc,
   isRelayedHttpRequest,
   relayStepUpVerifiedStorage,
+  whyNot,
 } from '../auth-principals.ts';
 import type { DaemonContext } from '../daemon-context.ts';
 import type { PanelPage } from '../plugin-loader.ts';
 import { styleSheetVersion } from '../rpc-plugin-admin.ts';
 import {
+  hasPreviewTunnelScope,
   previewTunnelRequiresStepUp,
   validatePreviewTunnelRequest,
 } from '../preview-tunnel.ts';
@@ -38,6 +41,7 @@ export interface PreviewRouteHandlers {
     httpCtx: HttpRequestContext,
     helpers: HttpRequestHelpers,
   ) => Promise<Response>;
+  readonly handlePreviewPipes: (req: Request, httpCtx: HttpRequestContext, helpers: HttpRequestHelpers) => Promise<Response | undefined>;
   readonly handlePluginPanelHtml: (
     req: Request,
     httpCtx: HttpRequestContext,
@@ -46,7 +50,7 @@ export interface PreviewRouteHandlers {
 }
 
 export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRouterState): PreviewRouteHandlers {
-  const { clockNow, managedPolicy, sink, live, auth } = daemon;
+  const { clockNow, managedPolicy, sink, live, auth, previewPipes } = daemon;
 
   const handlePreviewTunnelUpgrade: PreviewRouteHandlers['handlePreviewTunnelUpgrade'] = (req, httpCtx, helpers) => {
     const { url, reqOrigin, allowedCorsOrigin, withCors, isAllowedForRequest, classifyRequestTransport, evaluateHttpRouteStepUp } = helpers;
@@ -350,6 +354,35 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
     }
   };
 
+  const handlePreviewPipes: PreviewRouteHandlers['handlePreviewPipes'] = async (req, httpCtx, { url, withCors, isAllowedForRequest, classifyRequestTransport }) => {
+    if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
+      const name = req.headers.get('sec-websocket-protocol')?.split(',').map((one) => one.trim()).find((one) => one.startsWith(PIPES_NAME_PREFIX));
+      const previewSocket = previewPipes.socketOf(name?.slice(PIPES_NAME_PREFIX.length) ?? '');
+      if (!name || !previewSocket) return withCors(new Response('Unauthorized', { status: 401 }));
+      const isUpgraded = httpCtx.upgradeWs?.(req, { headers: { 'Sec-WebSocket-Protocol': name }, data: { previewSocket } });
+      return isUpgraded ? undefined : withCors(new Response('WebSocket upgrade not supported on this transport', { status: 400 }));
+    }
+    const authRes = await auth.resolveRequestAuthAsync(req);
+    if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
+    if (!isAllowedForRequest(authRes.viaCookie, req.method === 'GET')) {
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+    }
+    const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+    if (badRelayCode) return withCors(badRelayCode);
+    if (!hasPreviewTunnelScope(authRes.principal)) return withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: whyNot(authRes.principal) }, { status: 403 }));
+    const login = {
+      ...authRes,
+      relayCode: req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined,
+      isRelayed: isRelayedHttpRequest(req.headers, classifyRequestTransport(authRes)),
+    };
+    const id = url.searchParams.get('line');
+    if (id === null && req.method === 'POST') return withCors(Response.json({ ok: true, name: previewPipes.nameFor(login) }, { headers: { 'cache-control': 'no-store' } }));
+    if (id === null) return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'It isn’t said which line this is for.' }, { status: 400 }));
+    if (req.method === 'GET') return withCors(previewPipes.begin(id, login, req.signal));
+    if (req.method === 'POST') return withCors(await previewPipes.hear(id, login, req));
+    return withCors(new Response('Method Not Allowed', { status: 405, headers: { allow: 'GET, POST, OPTIONS' } }));
+  };
+
   const handlePluginPanelHtml: PreviewRouteHandlers['handlePluginPanelHtml'] = async (req, _httpCtx, helpers) => {
     const { url, withCors, isAllowedForRequest } = helpers;
     const withPanelHtmlSandbox = (resp: Response): Response => {
@@ -491,6 +524,7 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
   return {
     handlePreviewTunnelUpgrade,
     handlePreviewHttpProxy,
+    handlePreviewPipes,
     handlePluginPanelHtml,
   };
 }

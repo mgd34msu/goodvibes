@@ -27,6 +27,7 @@ import { CalendarSources, withoutSecrets, type TypedCalendarSource } from './Cal
 import { CardBudget } from './CardBudget.tsx';
 import { CardCvvField } from './CardCvvField.tsx';
 import { CardExpiryFields, formatExpiry, isCurrentExpiry, NO_EXPIRY } from './CardExpiryFields.tsx';
+import { CheckInsPage } from './CheckInsPage.tsx';
 import { DatesPage, type TypedDates } from './DatesPage.tsx';
 import { EventForm } from './EventForm.tsx';
 import { Field } from './FormField.tsx';
@@ -61,7 +62,7 @@ const NOTE_ABOUT: Readonly<Record<string, string>> = {
 };
 
 /** These read what they show themselves. */
-const OWN_PAGES: ReadonlySet<PersonalTab> = new Set(['mail', 'occasions', 'home']);
+const OWN_PAGES: ReadonlySet<PersonalTab> = new Set(['mail', 'occasions', 'checkins', 'home']);
 
 const NO_CALENDARS: Calendars = { accounts: [], withoutAccount: [], feeds: [] };
 
@@ -96,7 +97,6 @@ export function PersonalView(props: {
   const [calendars, setCalendars] = useState(NO_CALENDARS);
   const unsavedSourceRef = useTypedRef<TypedCalendarSource>('calendar.source', withoutSecrets);
   const unsavedDatesRef = useTypedRef<TypedDates>('dates');
-  const [checkins, setCheckins] = useState<Array<{ id: string; mood?: string; note: string; createdAt: number }>>([]);
   const [cards, setCards] = useState<Array<{ id: string; label: string; last4: string; expMonth: number; expYear: number; spendLimitUsd: number; hasStoredCard: boolean; hasSecurityCode: boolean }>>([]);
   // What stands on a card is never written down, also not while the page is loaded again
   const [payExpiry, setPayExpiry] = useState(NO_EXPIRY);
@@ -141,8 +141,6 @@ export function PersonalView(props: {
 
   // Quick-add form states
   const unsavedEventRef = useTypedRef<EventDraft>('calendar.event');
-  const [ciNote, setCiNote] = useTyped('ciNote', '');
-  const [ciMood, setCiMood] = useTyped('ciMood', 'focused');
   const [ownerName, setOwnerName] = useTyped('ownerName', '');
   const [ownerEmail, setOwnerEmail] = useTyped('ownerEmail', '');
   const [ownerTz, setOwnerTz] = useTyped('ownerTz', '');
@@ -226,7 +224,6 @@ export function PersonalView(props: {
       setCalendars(NO_CALENDARS);
       unsavedSourceRef.current = undefined;
       unsavedDatesRef.current = undefined;
-      setCheckins([]);
       setCards([]);
       setCardVaultProfileId('');
       setCardVaultExpiry(NO_EXPIRY);
@@ -257,10 +254,6 @@ export function PersonalView(props: {
       // The events load beside this, a month at a time
       const loaded = await loadCalendars(from);
       return () => setCalendars(loaded);
-    }
-    if (targetTab === 'checkins') {
-      const res = await from.call<{ checkins: typeof checkins }>('checkins.list', {});
-      return () => setCheckins(res.checkins ?? []);
     }
     if (targetTab === 'payments') {
       const [profRes, addrRes, ruleRes, waitRes] = await Promise.all([
@@ -325,10 +318,14 @@ export function PersonalView(props: {
     }
     payCheckGenRef.current += 1;
   }, [tab]);
+  // It may have been switched on elsewhere, and the page finds out by itself.
+  useEffect(() => {
+    if (state.connection === 'connected') setPageOff(undefined);
+  }, [tab, state.connection]);
 
   /** Another number whenever the agent, another app or a calendar that was read again changed what this tab shows. */
   const news = tab === 'calendar' ? state.calendarChanges
-    : tab === 'checkins' || tab === 'payments' ? state.listChanges?.[tab]
+    : tab === 'payments' ? state.listChanges?.payments
       : tab === 'profile' ? state.listChanges?.owner : undefined;
   useReadingByItself(client, state.connection === 'connected', news, (why) => void loadTab(tab, why), tab);
 
@@ -400,68 +397,6 @@ export function PersonalView(props: {
       ) : (
         <>
           {!isOwnPage && <ReadingLine reading={readings[tab]} what={PARTS[tab].what} onLoad={() => void loadTab()} />}
-          {tab === 'checkins' && (
-            <div className="gv-dest-grid">
-              <div className="gv-card">
-                <strong>How Are You Today?</strong>
-                <input className="gv-input" aria-label="Mood" placeholder="Mood, such as rested or tired" value={ciMood} onChange={(e) => setCiMood(e.target.value)} />
-                <textarea className="gv-input" rows={3} aria-label="Note" placeholder="What today is about" value={ciNote} onChange={(e) => setCiNote(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={!ciNote.trim()}
-                  onClick={() => void runGuardedMutation(
-                    (c) => own.change(() => c.call<(typeof checkins)[number]>('checkins.record', {
-                      ...(ciMood.trim() ? { mood: ciMood.trim() } : {}),
-                      note: ciNote.trim(),
-                    }), () => ({ checkins: 1 })),
-                    (saved, emptied) => {
-                      setCiNote(emptied(ciNote));
-                      setCheckins(withFirst(saved));
-                      onNotify('Saved the check-in', 'success');
-                    },
-                  )}
-                >
-                  Save Check-In
-                </button>
-              </div>
-              <div className="gv-card">
-                <strong>Recent Check-Ins{countOf(checkins.length)}</strong>
-                {checkins.map((c) => (
-                  <div key={c.id} className="gv-card">
-                    <div className="gv-row-between">
-                      <span className="gv-pill">{c.mood ?? 'note'}</span>
-                      <div className="gv-row">
-                        <span className="gv-muted" style={{ fontSize: 11 }}>{new Date(c.createdAt).toLocaleString()}</span>
-                        <button
-                          type="button"
-                          className="gv-icon-btn"
-                          aria-label="Delete check-in"
-                          onClick={() => setConfirmAction({
-                            title: 'Delete Check-In?',
-                            message: 'Permanently delete this check-in?',
-                            confirmLabel: 'Delete',
-                            danger: true,
-                            run: () => runGuardedMutation(
-                              (reqClient) => own.change(
-                                () => reqClient.call<{ deleted?: boolean }>('checkins.delete', { id: c.id }),
-                                ({ deleted }) => (deleted ? { checkins: 1 } : {}),
-                              ),
-                              () => setCheckins(without(c.id)),
-                            ),
-                          })}
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    </div>
-                    <div>{c.note}</div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
           {tab === 'payments' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
@@ -1043,6 +978,16 @@ export function PersonalView(props: {
           unsaved={unsavedDatesRef}
           onNotify={onNotify}
           onModuleOff={() => setPageOff('occasions')}
+        />
+      </Tab>
+      <Tab id="checkins" shown={shown}>
+        <CheckInsPage
+          client={client}
+          isConnected={state.connection === 'connected'}
+          changes={state.listChanges?.checkins}
+          own={own}
+          onNotify={onNotify}
+          onModuleOff={() => setPageOff('checkins')}
         />
       </Tab>
       <Tab id="home" shown={shown}>

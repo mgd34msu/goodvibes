@@ -4,6 +4,9 @@ import { PageBoxOpenError, readPageBox, type PageBox } from './page-box.ts';
 /** Calls that only the page itself can answer, which it doesn't while a box is open on it. */
 const ANSWERED_BY_THE_PAGE = /^(?:Runtime\.evaluate|Page\.(?:getFrameTree|createIsolatedWorld|captureScreenshot)|Input\.)/;
 
+/** How long the browser may take for an answer. */
+export const ANSWER_LIMIT_MS = 15_000;
+
 const CONNECTION_CLOSED = 'The connection to the browser is closed. Open the page again.';
 
 /** Lightweight Chrome DevTools Protocol (CDP) JSON-RPC client over WebSocket with single-flight connect, flattened session routing, fail-closed disconnect, and leak-free close. */
@@ -278,7 +281,7 @@ export class CdpSessionClient {
         end();
         reject(why);
       };
-      const timer = work ? undefined : setTimeout(() => giveUp(new Error(`The browser did not answer for 15 seconds (${method}).`)), 15_000);
+      const timer = work ? undefined : setTimeout(() => giveUp(new Error(`The browser did not answer for ${ANSWER_LIMIT_MS / 1_000} seconds (${method}).`)), ANSWER_LIMIT_MS);
       if (timer) unrefTimer(timer);
       const stopped = (): void => giveUp(work?.stop?.reason);
       work?.stop?.addEventListener('abort', stopped, { once: true });

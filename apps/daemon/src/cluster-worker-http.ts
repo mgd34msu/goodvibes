@@ -1,103 +1,124 @@
 /** Requests to a machine whose access token was set by hand, which need no link between the machines. */
-import { randomBytes } from 'node:crypto';
-import { MAX_RPC_BODY_BYTES, MAX_RPC_CALL_BYTES, RPC_PARTS_PATH } from '@goodvibes/contracts';
-import type { ClusterNodeRecord } from '@goodvibes/mod-cluster';
+import { createHash } from 'node:crypto';
+import { callOtherService, LostAnswerError, RefusedThereError, type NamedCall } from '@goodvibes/client-runtime/other-service';
+import { MAX_RPC_BODY_BYTES, MAX_RPC_CALL_BYTES } from '@goodvibes/contracts';
+import type { ClusterNodeRecord, JobLeaseRecord } from '@goodvibes/mod-cluster';
 import {
-  freeMemory,
   isCloudMetadataHost,
   isRestrictedHost,
-  pinnedHttpRequestAnyAddress,
-  readBoundedJsonStrict,
+  mayHaveArrived,
+  requestsToOther,
   resolveSafeServiceDestination,
-  wasNeverSent,
+  TooLargeError,
 } from '@goodvibes/sandbox';
 
-const PART_BYTES = 512 * 1024;
+type SendRequest = ReturnType<typeof requestsToOther>;
+
+/** Asked before every request: its address can be corrected, and it can be removed, while a call to it is under way. */
+type FindNode = () => ClusterNodeRecord | undefined;
+
+/** It was removed from the list of machines, so nothing can be asked of it any more. */
+class NotListedError extends Error {}
+
+/** Whether a request may have got there although it ended with this error. An answer that this machine has no memory for has come all the same. */
+const mayBeThere = (err: unknown): boolean => err instanceof TooLargeError || mayHaveArrived(err);
 
 const megabytes = (bytes: number): string => (bytes / (1024 * 1024)).toFixed(1);
 
-/** Calls a method there and returns its result. It may take as long as the connection stands. */
+/** The name of the call that gives a step to such a machine. It is the same after a restart, and is asked for with it then. */
+export const callNameOf = ({ jobId, fencingEpoch }: JobLeaseRecord): string =>
+  createHash('sha256').update(`${jobId} ${fencingEpoch}`).digest('hex');
+
+async function openLine(node: ClusterNodeRecord, signal: AbortSignal | undefined): Promise<SendRequest> {
+  const { url, addresses } = await resolveSafeServiceDestination(node.endpoint, `cluster node "${node.label}" endpoint`, { signal });
+  if (addresses.length === 0) throw new Error(`No address is known for "${node.label}"`);
+  if (url.protocol === 'http:' && !addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))) {
+    throw new Error(`The key of "${node.label}" is not sent to ${url.host} without encryption. Use an address with https://.`);
+  }
+  return requestsToOther({ name: node.label, url, addresses });
+}
+
+/** Makes requests to that machine. After one that failed, its address is looked up again. */
+function lineTo(find: FindNode): SendRequest {
+  let line: Promise<SendRequest> | undefined;
+  return async (path, init) => {
+    const node = find();
+    if (!node) throw new NotListedError('That machine is not in the list of machines any more');
+    line ??= openLine(node, init.signal ?? undefined);
+    try {
+      return await (await line)(path, init);
+    } catch (err) {
+      line = undefined;
+      throw err;
+    }
+  };
+}
+
+/**
+ * Calls a method there and returns its result. It may take any time, also behind a proxy that cuts long requests: the
+ * answer is asked for again until it is there.
+ */
 export async function postToWorker(request: {
-  readonly node: ClusterNodeRecord;
+  readonly find: FindNode;
+  readonly label: string;
   readonly token: string;
   readonly method: string;
   readonly params: Readonly<Record<string, unknown>>;
+  /** Ends the call there too, unless the reason is a `StoppedWaitingError`. */
   readonly signal: AbortSignal | undefined;
+  readonly named?: NamedCall | undefined;
+  /** How long to go on asking when nothing is heard of that machine. */
+  readonly silenceMs: number;
+  /** Hears when nothing is heard of it any more, and when something is again. */
+  readonly onConnection?: ((isThere: boolean) => void) | undefined;
   /** The error for a request that never got through, so that another machine can take it. */
   readonly unreached: (err: unknown) => Error;
   /** The error for one that did, and of which nobody knows what has become. */
   readonly lost: () => Error;
 }): Promise<unknown> {
-  const { node, token, method, params, signal, unreached, lost } = request;
-  let base: string;
-  let addresses: readonly string[];
+  const { find, label, token, method, params, signal, named, silenceMs, onConnection, unreached, lost } = request;
+  const bytes = Buffer.byteLength(JSON.stringify({ method, params }), 'utf8');
+  if (bytes > MAX_RPC_CALL_BYTES) {
+    throw unreached(new Error(
+      `${label} takes at most ${MAX_RPC_CALL_BYTES / (1024 * 1024)} MB at once over its access token, and this has ${megabytes(bytes)} MB. `
+      + 'Link the two machines, which has no such limit.',
+    ));
+  }
   try {
-    const resolved = await resolveSafeServiceDestination(node.endpoint, `cluster node "${node.label}" endpoint`, { signal });
-    if (resolved.url.protocol === 'http:') {
-      const isPrivateTarget = resolved.addresses.length > 0
-        ? resolved.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
-        : isRestrictedHost(resolved.url.hostname) && !isCloudMetadataHost(resolved.url.hostname);
-      if (!isPrivateTarget) {
-        throw new Error(
-          `The key of "${node.label}" is not sent to ${resolved.url.host} without encryption. Use an address with https://.`,
-        );
-      }
-    }
-    base = `${resolved.url.origin}${resolved.url.pathname.replace(/\/+$/, '')}`;
-    addresses = resolved.addresses;
+    return await callOtherService(lineTo(find), {
+      method,
+      params,
+      token,
+      signal,
+      named,
+      silenceMs,
+      onConnection,
+      mayHaveArrived: mayBeThere,
+      isHopeless: (err) => err instanceof TooLargeError || err instanceof NotListedError,
+    });
   } catch (err) {
     // Stopped, it is not for another machine to take over.
-    throw signal?.aborted ? lost() : unreached(err);
-  }
-  if (addresses.length === 0) throw unreached(new Error(`No address is known for "${node.label}"`));
-  const post = (path: string, body: string | Uint8Array, contentType: string): Promise<Response> =>
-    pinnedHttpRequestAnyAddress(new URL(`${base}${path}`), addresses, {
-      method: 'POST', headers: { 'content-type': contentType, authorization: `Bearer ${token}` }, body, signal, isOpenEnded: true,
-    });
-
-  const refusesToken = (): Error => new Error(`${node.label} does not accept the access token stored for it here.`);
-
-  /** Sends a call that does not fit into one request in parts, and returns what stands for it. */
-  const sendParts = async (call: Uint8Array): Promise<string> => {
-    const tooLong = (limit: number, isOlder: boolean): Error => new Error(
-      `${node.label}${isOlder ? ' runs an earlier version of GoodVibes, which' : ''} takes at most ${limit / (1024 * 1024)} MB at once over its access token, `
-      + `and this has ${megabytes(call.byteLength)} MB. ${isOlder ? 'Update GoodVibes there.' : 'Link the two machines, which has no such limit.'}`,
-    );
-    if (call.byteLength > MAX_RPC_CALL_BYTES) throw tooLong(MAX_RPC_CALL_BYTES, false);
-    const id = randomBytes(24).toString('base64url');
-    const count = Math.ceil(call.byteLength / PART_BYTES);
-    for (let part = 0; part < count; part += 1) {
-      const path = `${RPC_PARTS_PATH}?${new URLSearchParams({ id, part: String(part), of: String(count) }).toString()}`;
-      const { status, body, ok } = await post(path, call.subarray(part * PART_BYTES, (part + 1) * PART_BYTES), 'application/octet-stream');
-      await body?.cancel();
-      if (status === 404 || status === 405) throw tooLong(MAX_RPC_BODY_BYTES, true);
-      if (status === 401) throw refusesToken();
-      if (!ok) throw new Error(`${node.label} answered with HTTP ${status}.`);
+    if (signal?.aborted) throw lost();
+    if (err instanceof RefusedThereError) {
+      if (err.status === 401) throw unreached(new Error(`${label} does not accept the access token stored for it here.`));
+      // It was done there and its answer is gone, or the end of GoodVibes there cut it off.
+      if (err.code === 'DONE_ALREADY' || err.code === 'CUT_OFF_BY_END') throw lost();
+      const why = new Error(err.said ?? `${label} refused this: ${err.message}.`);
+      // Of a call that goes in parts nothing runs there before it is whole.
+      throw bytes > MAX_RPC_BODY_BYTES && (err.status ?? 0) < 500 ? unreached(why) : why;
     }
-    return JSON.stringify({ parts: { id, count } });
-  };
-
-  let body = JSON.stringify({ method, params });
-  if (Buffer.byteLength(body, 'utf8') > MAX_RPC_BODY_BYTES) {
-    // Nothing runs there before it is whole.
-    body = await sendParts(new TextEncoder().encode(body)).catch((err: unknown) => { throw unreached(err); });
-  }
-  const resp = await post('/api/rpc', body, 'application/json').catch((err: unknown) => {
     // Another machine may only take the work over when this one never got it, or it would be done twice.
-    throw wasNeverSent(err) ? unreached(err) : lost();
-  });
-  if (resp.status === 401) throw unreached(refusesToken());
-  if (!resp.ok) {
-    const refusal = await readBoundedJsonStrict(resp, 64 * 1024, 'Cluster workflow step response').catch(() => undefined);
-    const reason = refusal && typeof refusal === 'object' && 'message' in refusal ? refusal.message : undefined;
-    throw new Error(typeof reason === 'string' && reason ? reason : `${node.label} answered with HTTP ${resp.status}.`);
+    throw err instanceof LostAnswerError || mayBeThere(err) ? lost() : unreached(err);
   }
-  let answer: unknown;
+}
+
+/** Tells that machine to end the call with this name. False when it can't be reached at the moment. */
+export async function stopThere(find: FindNode, token: string, callId: string): Promise<boolean> {
   try {
-    // What it has written may have any length that this machine has the memory for.
-    answer = await readBoundedJsonStrict(resp, freeMemory() / 4, 'Cluster workflow step response');
-  } catch {
-    throw lost();
+    await callOtherService(lineTo(find), { method: 'calls.stop', params: { callId }, token, mayHaveArrived, silenceMs: 0 });
+    return true;
+  } catch (err) {
+    // One that refuses it would do so every time.
+    return err instanceof RefusedThereError && (err.code !== undefined || err.status === 401);
   }
-  return answer && typeof answer === 'object' && 'result' in answer ? answer.result : answer;
 }

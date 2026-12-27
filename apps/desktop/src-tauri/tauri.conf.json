@@ -39,6 +39,10 @@
         "recommends": ["gstreamer1.0-libav", "gstreamer1.0-plugins-bad"]
       }
     },
+    "macOS": {
+      "signingIdentity": "-",
+      "hardenedRuntime": false
+    },
     "category": "DeveloperTool",
     "shortDescription": "Coding agent and personal assistant",
     "longDescription": "An autonomous coding agent and personal assistant that runs on your own machine, with the models and agent programs of your choice."

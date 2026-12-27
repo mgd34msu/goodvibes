@@ -1,5 +1,6 @@
 import { closeSync, constants, fchmodSync, fstatSync, futimesSync, linkSync, lstatSync, readlinkSync, readSync, symlinkSync, unlinkSync, type Stats } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { firstChars } from '@goodvibes/contracts';
 import { openFolder, TO_READ, writeAllSync, type HeldFolder } from './held-folder.ts';
 import { openForOwner, OWNER, withoutHandle } from './rights.ts';
 import { unfinishedName } from './unfinished-files.ts';
@@ -20,7 +21,16 @@ const hasNoSecondName = (err: unknown): boolean => ['EPERM', 'ENOTSUP', 'EOPNOTS
 /** A socket or pipe is of no use once its command has ended. */
 const isKept = (st: Stats): boolean => st.isFile() || st.isDirectory() || st.isSymbolicLink();
 
-const nameBeside = (name: string, n: number): string => `${name}.from-command${n > 1 ? `-${n}` : ''}`;
+/** No name of a file or folder is longer than this on Linux and macOS. */
+const LONGEST_NAME_BYTES = 255;
+
+/** The `n`th name for something whose own one is taken: without the last letters of a long one, if there is no room for all of it. */
+export function nameBeside(name: string, n = 1): string {
+  const end = `.from-command${n > 1 ? `-${n}` : ''}`;
+  let begin = name;
+  while (Buffer.byteLength(begin) + end.length > LONGEST_NAME_BYTES) begin = firstChars(begin, begin.length - 1);
+  return `${begin}${end}`;
+}
 
 export function freeNameBeside(folder: string, name: string): string {
   for (let n = 1; ; n += 1) {

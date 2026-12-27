@@ -33,7 +33,7 @@ import { HelperQuestions } from './helper-questions.ts';
 import { KeptRights, permissionsStay } from './kept-rights.ts';
 import { rightsInSubmodule } from './landlock.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
-import { freeNameBeside, moveBeside, moveToFreeName, savedBeside } from './move-entry.ts';
+import { freeNameBeside, moveBeside, moveToFreeName, nameBeside, savedBeside } from './move-entry.ts';
 import { isPathAtOrInside, isStandInContentPath, listStandInRoots, remembered } from './paths.ts';
 import { isProcessRunning, processName } from './process-start.ts';
 import { FolderRights, modeOf, openForOwner, OWNER, removeAllSync, removeIfPossible, setMode, whileOpen } from './rights.ts';
@@ -184,7 +184,7 @@ function removeSecondNames({ path, target }: StandInFolder): void {
     withRealFolder(target, (real) => {
       for (const name of names) {
         for (const at of [path, real]) {
-          const second = join(at, `.${name}.from-command`);
+          const second = join(at, nameBeside(`.${name}`));
           const st = lstatOrNull(second);
           if (!st?.isFile()) continue;
           const files = [join(path, name), join(real, name)].map(lstatOrNull);

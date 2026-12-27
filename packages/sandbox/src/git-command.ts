@@ -224,10 +224,11 @@ export class GitFolderCopy {
     try {
       const own = join(trees.at, id);
       if (!lstatOrNull(own)?.isSymbolicLink()) return;
+      const real = join(this.real, 'worktrees', id);
+      const names = readdirSync(real).filter((name) => name !== 'commondir' && !/\.(?:lock|goodvibes)$/.test(name));
       mkdirSync(next, { mode: 0o700 });
       writeFileSync(join(next, 'commondir'), '../..\n', { mode: 0o600 });
-      const real = join(this.real, 'worktrees', id);
-      for (const name of readdirSync(real)) if (name !== 'commondir' && !/\.(?:lock|goodvibes)$/.test(name)) symlinkSync(join(real, name), join(next, name));
+      for (const name of names) symlinkSync(join(real, name), join(next, name));
       // Not every drive can have two change places.
       if (exchangePaths(next, own)) return unlinkSync(next);
       unlinkSync(own);

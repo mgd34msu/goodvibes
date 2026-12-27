@@ -20,7 +20,7 @@ import { inSlices, MAX_CALENDAR_BYTES, NO_TITLE, tooLargeError } from './ics-par
 import type { FileEvent } from './ics-writing.ts';
 import { hasTable } from './migrations.ts';
 import { completeWithSeries, EVER, KEPT_AHEAD_MS, KEPT_BACK_MS, withoutDayAtEnds, type Stretch } from './stretches.ts';
-import { asSyncError, CalendarSyncError, movedAway, notReadThere, partlySynced, refusedChange, refusedSync, whyRequestFailed } from './sync-errors.ts';
+import { asSyncError, CALENDAR_IS_GONE, CalendarSyncError, movedAway, notReadThere, partlySynced, refusedChange, refusedSync, whyRequestFailed } from './sync-errors.ts';
 import { FIRST_CALENDAR } from './sync-marks.ts';
 
 /** A large feed takes its time. It is given up when it sends nothing for a while. */
@@ -1092,7 +1092,7 @@ export class CalendarAccountRegistry {
     let url = firstUrl;
     for (let page = 0; page < maxPages; page += 1) {
       const data = await this.readGraphPage<GraphPage<T>>(request, url, GRAPH_EVENTS_PREFERRED, whatNow);
-      if (!data) throw refusedSync('Microsoft', 410, whatNow);
+      if (!data) throw refusedSync('Microsoft', 410, whatNow, CALENDAR_IS_GONE);
       if (!Array.isArray(data.value)) break;
       const before = items.size;
       for (const item of data.value) items.set(item.id, item);
@@ -1112,7 +1112,7 @@ export class CalendarAccountRegistry {
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       if (resp.status === 410) return null;
-      throw refusedSync('Microsoft', resp.status, whatNow);
+      throw refusedSync('Microsoft', resp.status, whatNow, CALENDAR_IS_GONE);
     }
     const page = (await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Microsoft')) as T;
     this.assertNotDisposed();

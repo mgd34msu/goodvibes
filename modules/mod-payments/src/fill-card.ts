@@ -39,6 +39,8 @@ export interface CheckoutFrame extends FrameOnPage {
   /** Its controls, by the refs they had when the page was looked at last. */
   readonly refs: readonly string[];
   readonly asks?: readonly CheckoutAsk[] | undefined;
+  /** Something can be typed there. */
+  readonly hasField?: boolean | undefined;
 }
 
 export interface CheckoutFrames {
@@ -71,6 +73,7 @@ export interface CheckoutBrowserEngine {
     readonly textExcerpt: string;
     readonly frameTexts?: readonly string[] | undefined;
     readonly asks?: readonly CheckoutAsk[] | undefined;
+    readonly hasField?: boolean | undefined;
     readonly controls: ReadonlyArray<{
       readonly ref: string;
       readonly tag: string;
@@ -110,6 +113,7 @@ export interface CheckoutBrowserEngine {
     /** The texts of the frames that the page itself fills. Those of others come with `checkoutFrames`. */
     readonly frameTexts?: readonly string[] | undefined;
     readonly asks?: readonly CheckoutAsk[] | undefined;
+    readonly hasField?: boolean | undefined;
     readonly controls: ReadonlyArray<{
       readonly ref: string;
       readonly tag: string;
@@ -161,6 +165,31 @@ export interface CheckoutBrowserEngine {
     /** What the button does by its label. */
     readonly kind?: ButtonKind | undefined;
   }>;
+  /**
+   * While the buyer's bank checks a purchase, its pages stay open whatever else is opened, and only `bankStep` types and
+   * presses on the page the bank asks on (`askedOn`). `chat` is where the user answers. Without `check` that is over.
+   */
+  noteBankCheck?(purchaseId: string, check?: { readonly pages: readonly string[]; readonly askedOn?: string | undefined; readonly chat: string }): void;
+  /** Does what the bank asks for, with controls of the last snapshot in its page or frame. */
+  bankStep?(pageId: string, sessionId: string, step: BankStep): Promise<BankStepResult>;
+}
+
+/** What to do at the bank, in this order. */
+export interface BankStep {
+  /** The address of the bank's page or frame when it was looked at. */
+  readonly url: string;
+  readonly field?: { readonly ref: string; readonly text: string } | undefined;
+  /** An option of a list by its text, or without that a choice to be marked. */
+  readonly choice?: { readonly ref: string; readonly option?: string | undefined } | undefined;
+  readonly button?: { readonly ref: string } | undefined;
+}
+
+export interface BankStepResult {
+  readonly isTyped: boolean;
+  readonly isChosen: boolean;
+  readonly isPressed: boolean;
+  /** Why it went no further. */
+  readonly problem?: string | undefined;
 }
 
 export interface ApprovedCheckoutDecision {

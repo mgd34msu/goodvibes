@@ -86,6 +86,13 @@ export function buttonKind(control: { readonly name: string; readonly role?: str
   return LEADS_ON.test(control.name) && !LEADS_BACK.test(control.name) ? 'on' : undefined;
 }
 
+const isTypedInto = ({ tag, inputType }: { readonly tag: string; readonly inputType?: string | undefined }): boolean =>
+  tag === 'input' && TYPED_INTO.includes(inputType || 'text');
+
+/** Whether something can be typed on the page, such as the code of a bank. */
+export const hasField = (controls: readonly { readonly tag: string; readonly inputType?: string | undefined; readonly place?: string | undefined }[]): boolean =>
+  controls.some((each) => each.place !== 'hidden' && (isTypedInto(each) || each.inputType === 'date'));
+
 /** Reads that from the controls that can be seen. */
 export function checkoutAsks(controls: readonly {
   readonly tag: string;
@@ -98,10 +105,9 @@ export function checkoutAsks(controls: readonly {
   const asks = new Set<CheckoutAsk>();
   for (const control of controls) {
     if (control.place === 'hidden') continue;
-    const isField = control.tag === 'input' && TYPED_INTO.includes(control.inputType || 'text');
     const kind = buttonKind(control);
     if (control.cardField) asks.add('card');
-    else if (isField || kind === 'on') asks.add('more');
+    else if (isTypedInto(control) || kind === 'on') asks.add('more');
     else if (kind === 'order') asks.add('order');
   }
   return [...asks];

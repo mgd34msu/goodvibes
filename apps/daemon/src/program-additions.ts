@@ -90,13 +90,15 @@ export class ProgramAdditions {
   }
 
   /** Without the session's own program, which only a message starts: the one that is there for all questions of this kind. */
-  private async askElsewhere({ id: sessionId, driverId, acpAgentId }: SessionRecord, isFree: () => boolean): Promise<void> {
-    const { sink, drivers, idleDriverSessions, programAccounts, programConversations, programSetups } = this.daemon;
+  private async askElsewhere(session: SessionRecord, isFree: () => boolean): Promise<void> {
+    const { sink, drivers, idleDriverSessions, modelChoices, programAccounts, programConversations, programSetups } = this.daemon;
+    const { id: sessionId, driverId } = session;
     const driver = drivers.get(driverId);
-    const left = idleDriverSessions.earlierConversation(sessionId, driverId, acpAgentId);
+    const chosen = modelChoices.programOf(session);
+    const left = idleDriverSessions.earlierConversation(sessionId, driverId, chosen.acpAgentId);
     if (!driver || !left || this.reading.has(sessionId)) return;
-    if (!driver.mayHaveAdded || left.isNonOwner || !hasConversation(programAccounts.conversationPlace({ driverId, acpAgentId }), left)) {
-      this.endLostCalls(sessionId, { driverId, acpAgentId }, left);
+    if (!driver.mayHaveAdded || left.isNonOwner || !hasConversation(programAccounts.conversationPlace(chosen), left)) {
+      this.endLostCalls(sessionId, chosen, left);
       return;
     }
     const last = sink.getMessage(left.lastMessageId);

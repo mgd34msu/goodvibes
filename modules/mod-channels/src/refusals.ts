@@ -178,6 +178,9 @@ export function noAnswerOf(service: string, err: unknown): NoAnswer | undefined 
 /** The service can't do it now, and may do it a moment later. */
 export class NotNowError extends Error {}
 
+/** The service does not take the token. It is not asked again before another one is saved. */
+export class TokenRefusedError extends Error {}
+
 /** Why a service gave GoodVibes nothing to listen to. */
 export const listenRefused = ({ text, reason }: Refusal): Error => (reason === 'tooMany' || reason === 'fault' ? new NotNowError(text) : new Error(text));
 

@@ -26,6 +26,7 @@ import {
   executeActionGrant,
   verifyActionGrant,
   type GrantExecutionResult,
+  type NeverRunCheck,
   type RegisterGrantInput,
   type TriggerActionGrant,
   type TriggerApprovedAction,
@@ -128,7 +129,7 @@ export interface TriggerOriginSessionRecord {
 }
 
 export interface TriggerEngineOptions {
-  readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
+  readonly isNeverRun?: NeverRunCheck | undefined;
   readonly defaultCwd?: string | (() => string | undefined) | undefined;
   readonly projectFolder?: ((projectId: string) => string | undefined) | undefined;
   /** What the commands have as `/tmp`, see `sessionFolder`. */
@@ -274,7 +275,7 @@ const EMPTY_STREAM_STATS: StreamProcessorStats = Object.freeze({
 export class TriggerEngine {
   private readonly streamWatchers = new Map<string, StreamLineProcessor>();
   private readonly activeGrantControllers = new Set<AbortController>();
-  private readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
+  private readonly isNeverRun?: NeverRunCheck | undefined;
   private readonly defaultCwd?: string | (() => string | undefined) | undefined;
   private readonly projectFolder?: ((projectId: string) => string | undefined) | undefined;
   private readonly commandFolder?: (() => string | undefined) | undefined;

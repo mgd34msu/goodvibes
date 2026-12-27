@@ -330,9 +330,8 @@ export interface BrowserPageSession {
   readonly updatedAt: number;
 }
 
-// Reject ALL unresolved external URI schemes (op://, secret://, goodvibes://, vault://, aws-sm://, gcp-sm://, etc.)
-// as well as env: and file: secret references, whether anchored or embedded after whitespace/delimiters.
-export const UNRESOLVED_BROWSER_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-z][a-z0-9+.-]*:\/\/|(?:env|file):)/i;
+/** What only says where a password is kept: `op://…`, `vault://…`, `env:…`, `file:…`. A password can have such signs further on. */
+export const UNRESOLVED_BROWSER_SECRET_REF_RE = /^(?:(?:Bearer|Basic|Token)\s+)?(?:[a-z][a-z0-9+.-]*:\/\/|(?:env|file):)/i;
 
 export function buildPageNetworkGuardScript(params: { readonly blockWebSockets: boolean; readonly guardTag: string }): string {
   return `(() => {

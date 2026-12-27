@@ -8,12 +8,13 @@ import { readTextFileNoFollowSync } from './fs-safety.ts';
 import { pythonEnvironment } from './git-filters.ts';
 import { GIT_FOLDER_VARIABLE } from './git-finds-settings.ts';
 import { explainHookName } from './git-identity.ts';
+import { questionsAbout, UNKNOWN_TO_GIT } from './git-questions.ts';
 import { NOT_HANDED_DOWN, relayedHook, type GitRelay } from './git-relay.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { PrivateFolder } from './private-folder.ts';
 import { foldersOfPerson, temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
-import { runContained, unrefTimer } from './spawn.ts';
+import { unrefTimer } from './spawn.ts';
 import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 
 const homeFolder = (): string => process.env['HOME']?.trim() || homedir();
@@ -52,17 +53,15 @@ export async function findCommitHooks(
   worktree: string,
   gitFolder: string,
   env: Readonly<Record<string, string>>,
+  signal?: AbortSignal,
 ): Promise<CommitHooks> {
-  const readEnv: Record<string, string> = { ...env };
-  // The settings of the computer are off otherwise, and can name the folder as well.
-  if (!process.env['GIT_CONFIG_NOSYSTEM']) delete readEnv['GIT_CONFIG_NOSYSTEM'];
-  const ask = (...args: string[]): ReturnType<typeof runContained> => runContained(['git', '--no-pager', ...args], {
-    cwd: worktree, workspaceRoot: worktree, timeoutMs: 10_000, env: readEnv, replaceEnv: true, boundary: 'host-allowed',
-  });
-  const askSettings = async (...args: string[]): Promise<string[]> => {
-    const res = await ask('config', '--null', ...args);
-    if (res.exitCode > 1) throw new Error(`The hooks of this repository could not be found: ${res.stderr.trim()}`);
-    return res.exitCode === 0 ? res.stdout.split('\0') : [];
+  // The settings of the computer can name the folder as well.
+  const ask = questionsAbout(worktree, env, signal);
+  const notFound = (why: string): Error => new Error(`The hooks of this repository could not be found: ${why}`);
+  const askSettings = async (...args: string[]): Promise<readonly string[]> => {
+    const { exitCode, fields, why } = await ask('config', '--null', ...args);
+    if (exitCode > 1) throw notFound(why);
+    return fields;
   };
 
   let folder: string | undefined;
@@ -81,9 +80,10 @@ export async function findCommitHooks(
   /** Git itself says which ones run and in which order. Older versions, which don't know hooks in the settings, say nothing. */
   const named = async (at: CommitHook): Promise<CommitHookProgram[]> => {
     if (!isSet.has(at)) return [];
-    const res = await ask('hook', 'list', '-z', at);
-    if (res.exitCode === 128) fault ??= explainHookName(res.stderr, worktree).replace(/^fatal: /gm, '').trim();
-    return (res.exitCode === 0 ? res.stdout.split('\0') : []).flatMap((name) => {
+    const { exitCode, fields, why } = await ask('hook', 'list', '-z', at);
+    if (exitCode > UNKNOWN_TO_GIT) throw notFound(why);
+    if (exitCode === 128) fault ??= explainHookName(why, worktree).replace(/^fatal: /gm, '');
+    return fields.flatMap((name) => {
       const command = commands.get(name);
       if (command?.trim() === '') fault ??= `The setting hook.${name}.command is empty.`;
       return command === undefined ? [] : [{ at, setting: { name, command } }];

@@ -83,6 +83,29 @@ describe('mod-templates', () => {
     }
   });
 
+  test('replaces no text of another template, and none that was changed since, unless it is told to', () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new TemplateStore(db);
+      const review = store.save({ name: 'review', body: 'Review {{repo}}' });
+      const { id, updatedAt } = review;
+      expect(() => store.save({ name: 'review', body: 'Another text' })).toThrow(expect.objectContaining({ code: 'NAME_TAKEN' }));
+      expect(store.save({ name: 'review', body: 'Review {{repo}}' }).id).toBe(id);
+      const check = store.save({ name: 'check', body: 'Check it' });
+      expect(() => store.save({ id: check.id, name: 'review', body: 'Check it' })).toThrow(expect.objectContaining({ code: 'NAME_TAKEN' }));
+
+      store.save({ id, name: 'review', body: 'Changed in another app' });
+      expect(() => store.save({ id, name: 'review', body: 'Typed before that', updatedAt })).toThrow(expect.objectContaining({ code: 'CHANGED_SINCE' }));
+      expect(store.load('review')).toBe('Changed in another app');
+      expect(store.load('check')).toBe('Check it');
+
+      store.save({ id: check.id, name: 'review', body: 'Check it', replace: true });
+      expect(store.list().map(({ name, body }) => [name, body])).toEqual([['review', 'Check it']]);
+    } finally {
+      db.close();
+    }
+  });
+
   test('keeps a password in a template and refuses forged/mismatched sessionIds', () => {
     const db = new Database(':memory:');
     const password = ['Zq', 'pass', '1', 'wort'].join('');

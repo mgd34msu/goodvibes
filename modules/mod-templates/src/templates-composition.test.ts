@@ -62,7 +62,7 @@ describe('mod-templates scopes, shadowing, YAML frontmatter, recursive compositi
       // Duplicate name conflict when passing a different explicit id in same scope/project
       expect(() =>
         store.save({ id: 'tpl_other_id', name: 'header', scope: 'project', projectId: 'proj-a', body: 'conflict' }),
-      ).toThrow(/already owned/i);
+      ).toThrow(/already a template named "header"/);
 
       // 2. Recursive {{template:name}} inline composition (respects scope shadowing + stops at depth 3 + survives cycles)
       store.save({ name: 'leaf', scope: 'global', body: '---\ndescription: Leaf\n---\nLeaf({{x}})' });

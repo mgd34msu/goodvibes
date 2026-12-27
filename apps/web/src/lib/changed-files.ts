@@ -59,16 +59,15 @@ function foldersOf(paths: Iterable<string>): Set<string> {
 /** `file` with all of its lines, from a diff of it alone. */
 export function withAllLines(file: ChangedFile, changes: GitChanges): ChangedFile {
   const loaded = parseUnifiedDiff(changes.diff).find((f) => f.path === file.path);
-  const missing = file.additions + file.deletions - (loaded ? loaded.additions + loaded.deletions : 0);
+  // Even alone it can be too long.
+  const count = changes.counts?.find((f) => f.path === file.path);
+  const missing = count && loaded ? count.added + count.removed - loaded.additions - loaded.deletions : 0;
   return {
     ...file,
     lines: loaded?.lines ?? [{ kind: 'meta', text: 'No lines changed.' }],
-    // Even alone it can be too long. The last part then ends too early to be staged or reverted by itself.
-    hunks: missing > 0 ? [] : loaded?.hunks ?? [],
+    hunks: loaded?.hunks ?? [],
     isCut: false,
-    ...(missing > 0 && loaded
-      ? { lines: [...loaded.lines, { kind: 'meta', text: `… ${missing.toLocaleString('en-US')} more changed lines: too long to show all of it` }] }
-      : {}),
+    ...(missing > 0 ? { missingLines: missing } : {}),
   };
 }
 

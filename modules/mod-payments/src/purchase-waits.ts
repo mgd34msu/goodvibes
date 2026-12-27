@@ -175,6 +175,19 @@ export class PurchaseWaits {
     return win.buysAt;
   }
 
+  /** The user changed their limits for shops. Returns the purchases that wait and are asked about another way now. */
+  limitsChanged(): readonly PurchaseWindowRecord[] {
+    const changed = [...this.waiting].flatMap(([windowId, waiting]) => {
+      const { asked } = waiting;
+      const win = this.windows.getWindow(windowId);
+      if (win) this.refresh(win, waiting);
+      const now = waiting.asked === asked ? undefined : this.windows.getWindow(windowId);
+      return now ? [now] : [];
+    });
+    if (changed.length > 0) this.host.changed();
+    return changed;
+  }
+
   /** The user answered without confirming or declining, so it is not bought until they do. */
   leaveUnclear(windowId: string): void {
     const win = this.windows.getWindow(windowId);

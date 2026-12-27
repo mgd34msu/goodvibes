@@ -1,5 +1,6 @@
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { exchangePaths } from './exchange-paths.ts';
 import { GitFiles, isGitAtWork, OpenedFolder, type GitPlaces, type GitUse } from './git-files.ts';
 import { FIND_COMMAND, findSettings, FORGET_COPY, hooksFindGit, type HooksThatFindGit, lfsThatFindsGit, putFirst, TAKE_BACK, TELL, WITH_HOOKS, withHooks } from './git-finds-settings.ts';
 import { lineFor } from './git-identity.ts';
@@ -208,9 +209,32 @@ export class GitFolderCopy {
     mkdirSync(`${this.folder}${TREES}`, { recursive: true, mode: 0o700 });
     const notes = join(`${this.folder}${TREES}`, String(this.linked.size));
     writeFileSync(`${notes}.of`, id, { mode: 0o600 });
+    this.makeRoom(id, `${notes}.folder`);
     const files = GitFiles.make(this.placesOf(id, notes));
     this.linked.set(id, files);
     return files;
+  }
+
+  /**
+   * When a Git has worked in another linked worktree before, a link to the real folder stands where the one for this worktree has to
+   * be. Puts a folder that shows the same in its place, so that no Git that looks through them misses it for a moment.
+   */
+  private makeRoom(id: string, next: string): void {
+    const trees = OpenedFolder.open(this.folder, `${LINKED}/worktrees`, true);
+    try {
+      const own = join(trees.at, id);
+      if (!lstatOrNull(own)?.isSymbolicLink()) return;
+      mkdirSync(next, { mode: 0o700 });
+      writeFileSync(join(next, 'commondir'), '../..\n', { mode: 0o600 });
+      const real = join(this.real, 'worktrees', id);
+      for (const name of readdirSync(real)) if (name !== 'commondir' && !/\.(?:lock|goodvibes)$/.test(name)) symlinkSync(join(real, name), join(next, name));
+      // Not every drive can have two change places.
+      if (exchangePaths(next, own)) return unlinkSync(next);
+      unlinkSync(own);
+      renameSync(next, own);
+    } finally {
+      trees.close();
+    }
   }
 
   /** Whether a Git that was told this uses the folder. */

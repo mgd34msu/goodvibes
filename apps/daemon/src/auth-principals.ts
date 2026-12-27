@@ -515,47 +515,6 @@ export interface CallLogin extends Pick<ResolvedRequestAuth, 'principal' | 'auth
 }
 export const requestLoginStorage = new AsyncLocalStorage<CallLogin>();
 
-export const PEER_ALLOWED_READ_METHODS = new Set([
-  'shell.snapshot',
-  'session.detail',
-  'session.tree',
-  'session.search',
-  'session.export',
-  'tools.list',
-  'drivers.status',
-  'drivers.models',
-  'providers.list',
-  'models.catalog',
-  'fleet.list',
-  'contracts.list',
-  'contracts.detail',
-  'contracts.attempts.list',
-  'autonomy.get',
-]);
-
-export const PEER_ALLOWED_WRITE_METHODS = new Set([
-  'session.create',
-  'session.update',
-  'session.fork',
-  'session.rewind',
-  'session.delete',
-  'session.addFile',
-  'turn.send',
-  'turn.resend',
-  'turn.cancel',
-  'turn.steer',
-  'queue.edit',
-  'queue.delete',
-  'delegate.spawn',
-  'contracts.run',
-  'session.receiveHandoff',
-  'session.handoff.prepare',
-  'session.handoff.files',
-  'session.handoff.commit',
-  'session.handoff.init',
-  'session.handoff.chunk',
-]);
-
 export interface SessionScopeLookup {
   readonly resolveFleetNodeSessionId?: ((nodeId: string) => string | undefined) | undefined;
   readonly hasFleetNode?: ((nodeId: string) => boolean) | undefined;
@@ -1140,47 +1099,6 @@ export function reclampAllSessionCeilingsForLiveGlobal(
   }
   return changed;
 }
-
-export const ADMIN_ONLY_RPC_METHODS = new Set([
-  'git.checkpoint.restore',
-  'session.restoreCheckpoint',
-  'session.handoff',
-  'session.handoff.save',
-  'session.handoff.piece',
-  'phone.dispatch',
-  'git.worktree.create',
-  'git.worktree.inspect',
-  'git.worktree.remove',
-  'browser.launch',
-  'browser.shutdown',
-  'browser.evaluate',
-  'remote.verifyDeviceToken',
-  'plugins.status',
-  'plugins.list',
-  'plugins.reload',
-  'plugins.unload',
-  'plugins.invokeCommand',
-  'plugins.sendChannelMessage',
-  'plugins.respondPrompt',
-  'outbox.listUnknown',
-  'outbox.resolveUnknown',
-  'daemon.outbox.deadLetters',
-  'daemon.outbox.requeue',
-  'onepassword.listItems',
-  'onepassword.verifyRef',
-  'mcp.repin',
-  'mcp.oauthStart',
-  'mcp.oauthComplete',
-  'mcp.servers.signIn',
-  'mcp.servers.signOut',
-]);
-
-export const ADMIN_ONLY_RPC_PREFIXES = [
-  'cluster.',
-  'cloudflare.',
-  'peers.',
-  'onepassword.',
-] as const;
 
 export function withKeyedLock<T>(
   locks: Map<string, Promise<void>>,

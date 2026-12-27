@@ -112,7 +112,7 @@ export function McpServers({ client, call, isConnected, changes, projects, activ
   readonly activeCwd?: string | undefined;
   readonly onNotify: Notify;
 }) {
-  const [listed, setListed] = useState(() => {
+  const [listed, setListed] = useState<Listed>(() => {
     const wasGone = placeBefore<Listed['gone']>('places.mcp.gone') ?? [];
     return { ...NOTHING_LISTED, typedIn: new Set(wasGone.map(({ server }) => server.id)), gone: wasGone };
   });

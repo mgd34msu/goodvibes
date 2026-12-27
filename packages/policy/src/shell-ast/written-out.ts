@@ -54,7 +54,7 @@ import {
 } from './possible-texts.ts';
 import { SHELL_RESERVED_WORDS, decodeAnsiCBody, findAnsiCQuoteClose, findBacktickClose, unescapeBacktickBody } from './quoting.ts';
 import { isNumber, partsOfScript, withoutPacked, type End, type ScriptPart } from './script-end.ts';
-import { ShellPattern, type PatternPlace } from './shell-pattern.ts';
+import { CLASSES, ShellPattern, type Around, type PatternPlace, type PatternSet } from './shell-pattern.ts';
 import { printsNothing } from './silent-programs.ts';
 import { AUTOSSH_VALUE_FLAG_CHARS, SSH_VALUE_FLAG_CHARS, consumeSshClusteredFlag } from './ssh-recipients.ts';
 import { sumIn, type Sum } from './sums.ts';
@@ -151,19 +151,22 @@ const UNKNOWN_WORD = 'gv-unknown';
 const UNKNOWN_FOLDER = `/${UNKNOWN_WORD}`.repeat(8);
 /** These characters without quotes are more than themselves. In a text they stand as a mark then. */
 const LIVE = '*?[]~';
+/** With these it is the other way round: between brackets they are more than themselves, and in quotes a mark stands for them there. */
+const QUOTED_IN_SETS = '-!^';
+const MARKED = `${LIVE}${QUOTED_IN_SETS}`;
 const LIVE_FROM = 0xe010;
 const LIVE_TILDE = String.fromCharCode(LIVE_FROM + LIVE.indexOf('~'));
 const MARKS_RE = /[\uE000-\uE01F]/g;
 /** Without one, a pattern stands for nothing but itself, and is looked for as it is, however long it is. */
 const HAS_MARKS_RE = /[\uE000-\uE01F]/;
-const live = (char: string): string => String.fromCharCode(LIVE_FROM + LIVE.indexOf(char));
+const live = (char: string): string => String.fromCharCode(LIVE_FROM + MARKED.indexOf(char));
 const UNKNOWN_RE = /[\uE000\uE001]/g;
 const isUnknown = (text: string): boolean => text.includes(UNKNOWN) || text.includes(UNKNOWN_WORDS);
 
 /** A text as the shell would read it as a command. */
-const asSource = (text: string): string => text.replace(MARKS_RE, (mark) => LIVE[mark.charCodeAt(0) - LIVE_FROM] ?? UNKNOWN_SOURCE);
+const asSource = (text: string): string => text.replace(MARKS_RE, (mark) => MARKED[mark.charCodeAt(0) - LIVE_FROM] ?? UNKNOWN_SOURCE);
 /** A text by itself. What isn't known stays marked. */
-const plain = (text: string): string => text.replace(/[\uE010-\uE01F]/g, (mark) => LIVE[mark.charCodeAt(0) - LIVE_FROM] ?? '');
+const plain = (text: string): string => text.replace(/[\uE010-\uE01F]/g, (mark) => MARKED[mark.charCodeAt(0) - LIVE_FROM] ?? '');
 /** With `\n` and the like in it. Marks stay. */
 const decoded = (text: string): string => (text.includes('\\') ? text.replace(/[^\uE000-\uF8FF]+/g, (piece) => withoutMarks(decodeAnsiCBody(piece))) : text);
 /** What comes behind it can belong to the last of them. */
@@ -470,30 +473,110 @@ function withFormat(format: string, args: readonly string[], most: number): stri
   return out;
 }
 
+/** A value that is put into a pattern without quotes: its wildcards count, and a `\` in it holds. */
+const asPattern = (value: string): string => (/[\\*?[\]]/.test(value) ? value.replace(/\\([^])|[*?[\]]/g, (all, escaped: string | undefined) => {
+  if (escaped === undefined) return live(all);
+  return QUOTED_IN_SETS.includes(escaped) ? live(escaped) : escaped;
+}) : value);
+/** `[:…:]`, `[=…=]` or `[.….]` in brackets. No name of a class is longer than that. */
+const NAMED_IN_SET_RE = new RegExp(`${live('[')}(?:([:=])([^\\]${live(']')}]{0,60}?)\\1|(\\.)([^]{1,60}?)\\.)${live(']')}`, 'y');
+/** Behind a bracket that is never closed. */
+const OPEN_SET_RE = new RegExp(`${live('*')}|${live('[')}[:.=]`);
+/** Only with a setting of bash, and not in every shell, it stands for something else than for itself. */
+const EXTENDED_RE = new RegExp(`[${live('?')}${live('*')}+@!]\\([^()]*\\)`);
+
+/** What stands in brackets, read from behind the first one on, and where it ends. Nothing when no bracket closes it, `unknown` when it can't be told. */
+function setIn(pattern: string, from: number): { readonly place: PatternSet; readonly end: number } | 'unknown' | undefined {
+  const isNot = /[!^]/.test(pattern[from] ?? '');
+  const first = isNot ? from + 1 : from;
+  const ranges: number[] = [];
+  const classes: RegExp[] = [];
+  let at = first;
+  const named = (): RegExpExecArray | null => {
+    NAMED_IN_SET_RE.lastIndex = at;
+    return NAMED_IN_SET_RE.exec(pattern);
+  };
+  const next = (): number | undefined => {
+    const [whole, , , dot, name = ''] = named() ?? [];
+    if (whole !== undefined) {
+      at += whole.length;
+      // As the end of a range a class doesn't mean anything, and bash looks for the last bracket in more than one way then.
+      return dot !== undefined && [...name].length === 1 ? name.codePointAt(0) : undefined;
+    }
+    const code = pattern.codePointAt(at) ?? 0;
+    at += code > 0xffff ? 2 : 1;
+    return code > 0xffff ? code : plain(String.fromCharCode(code)).charCodeAt(0);
+  };
+  while (at < pattern.length) {
+    if (pattern[at] === live(']') && at > first) return { place: { isNot, ranges, classes }, end: at };
+    const [whole, kind, name = ''] = named() ?? [];
+    if (whole !== undefined && kind !== undefined) {
+      const known = kind === ':' ? CLASSES[plain(name)] : undefined;
+      if (known) classes.push(known);
+      else if (kind === '=' && [...name].length === 1) ranges.push(name.codePointAt(0)!, name.codePointAt(0)!);
+      at += whole.length;
+      continue;
+    }
+    const start = next();
+    let end = start;
+    if (pattern[at] === '-' && at + 1 < pattern.length && pattern[at + 1] !== live(']')) {
+      at += 1;
+      end = next();
+    }
+    if (start === undefined || end === undefined) return 'unknown';
+    ranges.push(start, end);
+  }
+  return undefined;
+}
+
 /** A pattern of the shell, read. Nothing when it can't be told. */
 function shellPattern(pattern: string): ShellPattern | undefined {
   if (isUnknown(pattern)) return undefined;
   let places: PatternPlace[] = [];
   const pieces = [places];
+  const lastClose = pattern.lastIndexOf(live(']'));
+  // Before bash 5 replaces something, it counts how many characters the pattern stands for, and counts these wrongly.
+  let canBeMissed = false;
+  const isOddWhenOpen = OPEN_SET_RE.test(pattern);
   for (let i = 0; i < pattern.length; i += 1) {
     const char = pattern[i]!;
-    if (char === live('*')) pieces.push((places = []));
+    const set = char === live('[') && i < lastClose ? setIn(pattern, i + 1) : undefined;
+    if (set === 'unknown') return undefined;
+    if (char === live('[')) canBeMissed ||= set ? set.place.isNot && pattern[i + 2] === live(']') : pieces.length === 1 && isOddWhenOpen;
+    if (set) {
+      places.push(set.place);
+      i = set.end;
+    } else if (char === live('*')) pieces.push((places = []));
     else if (char === live('?')) places.push('any');
-    else if (char === live('[')) {
-      const close = pattern.indexOf(live(']'), i + 2);
-      const inside = close < 0 ? '' : plain(pattern.slice(i + 1, close));
-      if (close < 0 || inside.includes('[:')) return undefined;
-      const isNot = /^[!^]/.test(inside);
-      const ranges = [...inside.slice(isNot ? 1 : 0).matchAll(/([^])(?:-([^]))?/gu)].flatMap(([, from = '', to = from]) => [from.codePointAt(0)!, to.codePointAt(0)!]);
-      places.push({ isNot, ranges });
-      i = close;
-    } else {
+    else {
       const code = pattern.codePointAt(i)!;
-      places.push(plain(char) === char ? code : plain(char).charCodeAt(0));
+      places.push(code > 0xffff ? code : plain(char).charCodeAt(0));
       if (code > 0xffff) i += 1;
     }
   }
-  return new ShellPattern(pieces);
+  return new ShellPattern(pieces, canBeMissed);
+}
+
+/** In what is put in for a pattern, newer versions of bash put in for `&` what was found. */
+const withFound = (other: string, found: string): string => other.replaceAll('&', () => found);
+/** The same where it comes out of a value: a `\` in front of it holds there. */
+const withFoundAndEscapes = (other: string, found: string): string => other.replace(/\\[\\&]|&/g, (each) => each[1] ?? found);
+
+/** Where the pattern in `${X/…/…}` ends: at the first `/` that isn't written in quotes or in something that is put in. */
+function endOfPattern(raw: string, from: number): number {
+  let isQuoted = false;
+  for (let i = from; i < raw.length; i += 1) {
+    const char = raw[i]!;
+    if (char === '\\') i += 1;
+    else if (char === '"') isQuoted = !isQuoted;
+    else if (char === "'" && !isQuoted) i = (raw.indexOf("'", i + 1) + 1 || raw.length + 1) - 1;
+    else if (char === '/' && !isQuoted) return i;
+    else if (char === '`' || (char === '$' && /[({]/.test(raw[i + 1] ?? ''))) {
+      const close = char === '`' ? findBacktickClose(raw, i + 1) : raw[i + 1] === '(' ? findDollarParenClose(raw, i + 1) : findParamExpansionClose(raw, i + 1, isQuoted);
+      if (close > i) i = close;
+    }
+  }
+  return raw.length;
 }
 
 /**
@@ -2794,6 +2877,8 @@ class Reader {
     this.nestedValues += 1;
     let isQuoted = mode === 'text';
     let listsBefore = words.lists;
+    const hasSets = mode === 'pattern' && raw.includes('[');
+    const inQuotes = (text: string): string => (hasSets ? text.replace(/[-!^]/g, live) : text);
     const put = (value: string | undefined): void => {
       const instead = isQuoted || mode !== 'word' ? UNKNOWN : UNKNOWN_WORDS;
       if (value === undefined || value === UNSET) {
@@ -2808,15 +2893,16 @@ class Reader {
       const own = hasRoom ? value : this.gist(value);
       this.spend(0, own.length);
       const known = this.known(own, instead);
-      if (isQuoted) words.add(known);
+      if (mode === 'pattern') words.add(isQuoted ? known : this.texts.over(known, 'as a pattern', asPattern));
+      else if (isQuoted) words.add(known);
       else words.addValue(known);
     };
     for (let i = 0; i < raw.length;) {
       const char = raw[i]!;
       if (char === '\\') {
         const next = raw[i + 1] ?? '';
-        if (isQuoted && (!ESCAPE_IN_TEXT_RE.test(next) || (mode === 'text' && next === '"'))) words.add(`\\${next}`);
-        else if (next !== '\n') words.add(next);
+        if (isQuoted && (!ESCAPE_IN_TEXT_RE.test(next) || (mode === 'text' && next === '"'))) words.add(`\\${inQuotes(next)}`);
+        else if (next !== '\n') words.add(inQuotes(next));
         i += 2;
       } else if (char === '"' && mode !== 'text') {
         // With nothing between them they are a word, but not around a list that is empty.
@@ -2826,7 +2912,7 @@ class Reader {
         i += 1;
       } else if (char === "'" && !isQuoted) {
         const close = raw.indexOf("'", i + 1);
-        words.add(raw.slice(i + 1, close < 0 ? raw.length : close));
+        words.add(inQuotes(raw.slice(i + 1, close < 0 ? raw.length : close)));
         i = close < 0 ? raw.length : close + 1;
       } else if (char === '`') {
         const close = findBacktickClose(raw, i + 1);
@@ -2865,7 +2951,7 @@ class Reader {
       } else if (isQuoted) {
         const from = i;
         for (i += 1; i < raw.length && !/["$`\\\uE100-\uEFFF]/.test(raw[i]!);) i += 1;
-        words.add(raw.slice(from, i));
+        words.add(inQuotes(raw.slice(from, i)));
       } else if (char === '~' && mode !== 'pattern' && (i === 0 || (mode === 'value' && raw[i - 1] === ':')) && /^(?:[/:]|$)/.test(raw.slice(i + 1, i + 2))) {
         words.add(world.variables.get('HOME') ? this.known(this.get(world, 'HOME') ?? UNKNOWN) : LIVE_TILDE);
         i += 1;
@@ -3033,6 +3119,10 @@ class Reader {
     }
     if (value === undefined) return undefined;
     const anyPartOf = (...texts: readonly string[]): string => this.texts.wide([UNKNOWN, ...texts], false, 'worst');
+    const either = (...texts: readonly string[]): string => {
+      const different = [...new Set(texts)];
+      return different.length > 1 ? this.texts.either(this.texts.meeting(), different) : different[0] ?? '';
+    };
     const kept = (texts: readonly string[], change: (texts: readonly string[]) => string | undefined): string | undefined => {
       // When both can be very many, or it isn't known any more what stands where in it.
       if (texts.length > 1 && (this.gistsIn(texts[0]!) > 0 || (this.isAsAWhole && this.texts.isMany(texts.join(BETWEEN))))) return anyPartOf(...texts.filter((_, i) => i !== 1));
@@ -3043,6 +3133,7 @@ class Reader {
     if (cut) {
       const isFront = cut.startsWith('#');
       return kept([value, this.value(rest.slice(cut.length), world, 'pattern')], ([text = '', given = '']) => {
+        if (EXTENDED_RE.test(given)) return anyPartOf(text);
         if (!HAS_MARKS_RE.test(given)) {
           this.spend(0, given.length);
           if (isFront) return text.startsWith(given) ? text.slice(given.length) : text;
@@ -3050,35 +3141,43 @@ class Reader {
         }
         this.spend(0, text.length + given.length);
         const pattern = shellPattern(given);
-        if (!pattern) return undefined;
+        if (!pattern) return isUnknown(given) ? undefined : anyPartOf(text);
+        if (pattern.hasClasses && isUnknown(text)) return undefined;
         const isLongest = cut.length === 2;
         const left = isFront ? text.slice(pattern.endOfStart(text, isLongest) ?? 0) : text.slice(0, pattern.startOfEnd(text, isLongest) ?? text.length);
         return pattern.isTooMuch ? anyPartOf(text) : left;
       });
     }
     if (rest.startsWith('/')) {
-      const kind = /^\/[/#%]?/.exec(rest)?.[0] ?? '/';
-      const [, from = '', to = ''] = /^([^\\/]*(?:\\[^][^\\/]*)*)(?:\/([^]*))?$/.exec(rest.slice(kind.length)) ?? [];
-      return kept([value, this.value(from, world, 'pattern'), this.value(to, world)], ([text = '', given = '', other = '']) => {
-        if (given === '') return text;
-        if (!HAS_MARKS_RE.test(given)) {
-          this.spend(0, text.length + given.length);
-          if (kind === '/#') return text.startsWith(given) ? other + text.slice(given.length) : text;
-          if (kind === '/%') return text.endsWith(given) ? text.slice(0, text.length - given.length) + other : text;
-          return kind === '//' ? this.putTogether(text.split(given), other) : text.replace(given, () => other);
+      const isEach = rest[1] === '/';
+      const from = rest.slice(isEach ? 2 : 1);
+      const close = endOfPattern(from, from.startsWith('/') ? 1 : 0);
+      const to = from.slice(close + 1);
+      const putsIn = /[&$`\uE100-\uEFFF]/.test(to.replace(/\\[^]|'[^']*'|"[^"$`]*"/g, ''));
+      const isEdge = !isEach && !/^[\\'"]/.test(from);
+      return kept([value, this.value(from.slice(0, close), world, 'pattern'), this.value(to, world)], ([text = '', read = '', other = '']) => {
+        const edge = isEdge ? /^[#%]/.exec(read)?.[0] : undefined;
+        const given = edge ? read.slice(1) : read;
+        if (given === '') {
+          const added = putsIn ? either(other, withFound(other, ''), withFoundAndEscapes(other, '')) : other;
+          return edge === '#' ? added + text : edge === '%' ? text + added : text;
         }
+        if (EXTENDED_RE.test(given)) return anyPartOf(text, other);
         this.spend(0, text.length + given.length);
-        const pattern = shellPattern(given);
-        if (!pattern) return undefined;
-        let changed: string;
-        if (kind === '/#') {
-          const end = pattern.endOfStart(text, true);
-          changed = end === undefined ? text : other + text.slice(end);
-        } else if (kind === '/%') {
-          const start = pattern.startOfEnd(text, true);
-          changed = start === undefined ? text : text.slice(0, start) + other;
-        } else changed = this.putTogether(pattern.around(text, kind === '//'), other);
-        return pattern.isTooMuch ? anyPartOf(text, other) : changed;
+        const pattern = HAS_MARKS_RE.test(given) ? shellPattern(given) : new ShellPattern([given]);
+        if (!pattern) return isUnknown(given) ? undefined : anyPartOf(text, other);
+        if (pattern.hasClasses && isUnknown(text)) return undefined;
+        const start = edge === '#' ? 0 : edge === '%' ? pattern.startOfEnd(text, true) : undefined;
+        const end = edge === '#' ? pattern.endOfStart(text, true) : text.length;
+        const { parts, found }: Around = !edge ? pattern.around(text, isEach)
+          : start === undefined || end === undefined ? { parts: [text], found: [] } : { parts: [text.slice(0, start), text.slice(end)], found: [text.slice(start, end)] };
+        if (pattern.isTooMuch) return anyPartOf(text, other);
+        const changed = this.putTogether(parts, other);
+        if (pattern.canBeMissed && found.length > 0) return anyPartOf(text, other, changed);
+        if (found.length === 0 || !putsIn || !/&|\\\\/.test(other)) return changed;
+        const more = found.reduce((chars, each) => chars + each.length, 0) * (other.split('&').length - 1);
+        if (!this.hasRoomFor(more, text.length + more)) return anyPartOf(text, other);
+        return either(changed, ...[withFound, withFoundAndEscapes].map((put) => parts.map((part, i) => (i === 0 ? part : put(other, found[i - 1]!) + part)).join('')));
       });
     }
     const letters = /^(\^\^?|,,?|@[ULu])/.exec(rest)?.[0];

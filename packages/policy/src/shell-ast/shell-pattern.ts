@@ -4,8 +4,32 @@
  * the time grows with the text alone.
  */
 
-/** One character: this one, one of these (from, to, from, to, …), or any. */
-export type PatternPlace = number | { readonly isNot: boolean; readonly ranges: readonly number[] } | 'any';
+/** What stands in brackets: characters from one to another (from, to, from, to, …), and classes. */
+export interface PatternSet {
+  readonly isNot: boolean;
+  readonly ranges: readonly number[];
+  readonly classes: readonly RegExp[];
+}
+/** One character: this one, one of a set, or any. */
+export type PatternPlace = number | PatternSet | 'any';
+
+/** What `[:…:]` can name. */
+export const CLASSES: Readonly<Record<string, RegExp | undefined>> = {
+  alnum: /[\p{L}\p{N}]/u,
+  alpha: /\p{L}/u,
+  ascii: /[\0-\x7f]/,
+  blank: /[\t \u1680\u2000-\u2006\u2008-\u200a\u205f\u3000]/,
+  cntrl: /\p{Cc}/u,
+  digit: /[0-9]/,
+  graph: /[^\p{Z}\p{C}]/u,
+  lower: /\p{Ll}/u,
+  print: /[^\p{Zl}\p{Zp}\p{C}]/u,
+  punct: /[\p{P}\p{S}]/u,
+  space: /[\t-\r \u1680\u2000-\u2006\u2008-\u200a\u2028\u2029\u205f\u3000]/,
+  upper: /\p{Lu}/u,
+  word: /[\p{L}\p{N}_]/u,
+  xdigit: /[0-9A-Fa-f]/,
+};
 
 /** What stands between two `*`. */
 interface Piece {
@@ -16,6 +40,11 @@ interface Piece {
 interface Found {
   readonly start: number;
   readonly end: number;
+}
+/** What stands around what was found, and that itself, one less. */
+export interface Around {
+  readonly parts: readonly string[];
+  readonly found: readonly string[];
 }
 
 /** Only a piece of thousands of places that nearly fits everywhere in a very long text comes to that. */
@@ -36,18 +65,21 @@ function isAt(place: PatternPlace, char: number): boolean {
   for (let i = 0; i < place.ranges.length; i += 2) {
     if (char >= place.ranges[i]! && char <= place.ranges[i + 1]!) return !place.isNot;
   }
-  return place.isNot;
+  return place.classes.length > 0 && place.classes.some((one) => one.test(String.fromCodePoint(char))) ? !place.isNot : place.isNot;
 }
 
 export class ShellPattern {
   /** It would take too long to tell. What was answered then means nothing. */
   isTooMuch = false;
   private steps = 0;
+  readonly hasClasses: boolean;
   private readonly pieces: readonly Piece[];
 
-  /** The pieces of the pattern between its `*`. */
-  constructor(pieces: readonly (readonly PatternPlace[])[]) {
+  /** The pieces of the pattern between its `*`. As a text, one stands only for itself. `canBeMissed`: not every shell finds what it stands for. */
+  constructor(pieces: readonly (readonly PatternPlace[] | string)[], readonly canBeMissed = false) {
+    this.hasClasses = pieces.some((places) => typeof places !== 'string' && places.some((place) => typeof place === 'object' && place.classes.length > 0));
     this.pieces = pieces.map((places) => {
+      if (typeof places === 'string') return { places: [], text: places };
       const chars = places.filter((place) => typeof place === 'number');
       return { places, text: chars.length < places.length ? undefined : chars.map((char) => String.fromCodePoint(char)).join('') };
     });
@@ -72,9 +104,10 @@ export class ShellPattern {
     return start;
   }
 
-  /** What stands around the first, or around each, that it stands for. */
-  around(text: string, isEach: boolean): readonly string[] {
+  /** What stands around the first, or around each, that it stands for, and what was found between these parts. */
+  around(text: string, isEach: boolean): Around {
     const parts: string[] = [];
+    const found: string[] = [];
     let at = 0;
     do {
       const start = this.first(this.pieces[0]!, text, at, text.length)?.start;
@@ -82,9 +115,11 @@ export class ShellPattern {
       const end = start === undefined ? undefined : this.endOfStart(text, true, start);
       if (start === undefined || end === undefined) break;
       parts.push(text.slice(at, start));
+      found.push(text.slice(start, end));
       at = end;
     } while (isEach && at < text.length);
-    return [...parts, text.slice(at)];
+    parts.push(text.slice(at));
+    return { parts, found };
   }
 
   private endAt({ places, text: wanted }: Piece, text: string, from: number): number | undefined {

@@ -252,6 +252,8 @@ export { listenForPushes } from './git-pushes.ts';
 export type { GitPush } from './git-reports.ts';
 export { endCommand } from './ending-commands.ts';
 export { finishingProcesses, letCommandsFinish, letFinish } from './let-finish.ts';
+export { takeOver, UNIT_GROUPS, withoutService } from './own-scope.ts';
+export { hangUp } from './terminal-end.ts';
 export { carriedWith, hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
 export { forgetOpenFile } from './open-file.ts';
 export {

@@ -8,6 +8,7 @@ import {
   DELETING_LIMIT,
   limitText,
   loadCalendars,
+  loadOwnerNotes,
   NEW_ADDRESS,
   NEW_LIMIT,
   PurchaseList,
@@ -24,6 +25,7 @@ import {
   type EventDraft,
   type GoodVibesClient,
   type LimitDraft,
+  type OwnerNote,
   type PurchaseAnswer,
   type PurchasePage,
   type ShippingAddress,
@@ -33,7 +35,7 @@ import { isPurchaseWait, PURCHASE_WAIT } from '@goodvibes/contracts';
 import type { Asker } from '../lib/asking-in-turn.ts';
 import { OwnChanges } from '../lib/own-changes.ts';
 import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
-import { countOf, insteadOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, insteadOf, isRead, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
@@ -51,6 +53,7 @@ import { Field } from './FormField.tsx';
 import { HomePage } from './HomePage.tsx';
 import { MailPage } from './MailPage.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
+import { OwnerNotes } from './OwnerNotes.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SecretInput } from './SecretInput.tsx';
 import { ShippingAddresses, ShopLimits } from './ShopSettings.tsx';
@@ -68,15 +71,6 @@ const PARTS: Readonly<Record<PersonalTab, { readonly moduleId: string; readonly 
   payments: { moduleId: 'mod-payments', what: 'The cards and addresses', whenOff: 'Cards and purchases are switched off.' },
   home: { moduleId: 'mod-homeassistant', what: 'The devices', whenOff: 'Home Assistant is switched off.' },
   profile: { moduleId: 'mod-owner-profile', what: 'Your details', whenOff: 'Your profile is switched off.' },
-};
-
-const NOTE_ABOUT: Readonly<Record<string, string>> = {
-  preferences: 'What you like',
-  work: 'Work',
-  routines: 'Habits',
-  relationships: 'People',
-  addresses: 'Addresses',
-  general: 'Something else',
 };
 
 /** These read what they show themselves. */
@@ -175,17 +169,9 @@ export function PersonalView(props: {
     ...(ownerEmail.trim() !== (storedOwner.email ?? '') ? { email: ownerEmail.trim() } : {}),
     ...(ownerTz.trim() !== (storedOwner.timezone ?? '') ? { timezone: ownerTz.trim() } : {}),
   };
-  const [ownerNotes, setOwnerNotes] = useState<Array<{
-    readonly id: string;
-    readonly section: 'preferences' | 'relationships' | 'routines' | 'work' | 'addresses' | 'general';
-    readonly text: string;
-    readonly disclosure: 'open' | 'closed';
-    readonly provenance?: string | undefined;
-    readonly createdAt: number;
-  }>>([]);
-  const [ownerNoteSection, setOwnerNoteSection] = usePlaceState<'preferences' | 'relationships' | 'routines' | 'work' | 'addresses' | 'general'>('typed.personal.noteSection', 'preferences');
-  const [ownerNoteText, setOwnerNoteText] = useTyped('noteText', '');
-  const [ownerNoteDisclosure, setOwnerNoteDisclosure] = usePlaceState<'auto' | 'open' | 'closed'>('typed.personal.noteDisclosure', 'auto');
+  const notes = useListReading<OwnerNote>(
+    client, state.connection === 'connected' && tab === 'profile', state.listChanges?.owner, loadOwnerNotes, false, () => own.isAllShown('profile'),
+  );
   const [payLabel, setPayLabel] = useTyped('payLabel', '');
   const [payBrand, setPayBrand] = useTyped('payBrand', 'Visa');
   const [payLast4, setPayLast4] = useState('');
@@ -265,8 +251,6 @@ export function PersonalView(props: {
       setOwnerEmail('');
       setOwnerTz('');
       setStoredOwner({});
-      setOwnerNotes([]);
-      setOwnerNoteText('');
       setPayCheckResult('');
     }
   }, [client]);
@@ -302,14 +286,9 @@ export function PersonalView(props: {
       };
     }
     if (targetTab === 'profile') {
-      const [res, notesRes] = await Promise.all([
-        from.call<{ profile: typeof storedOwner | null }>('owner.get', {}),
-        from.call<{ notes?: typeof ownerNotes }>('owner.notes.list', {}),
-      ]);
-      return () => {
-        showOwner(res.profile ?? {});
-        setOwnerNotes(notesRes.notes ?? []);
-      };
+      // The notes load beside this, page by page
+      const { profile } = await from.call<{ profile: typeof storedOwner | null }>('owner.get', {});
+      return () => showOwner(profile ?? {});
     }
     return () => {};
   };
@@ -318,16 +297,20 @@ export function PersonalView(props: {
   const isUpToDate = (part: string): boolean => isRead(readings[part]) && readings[part]?.waits === undefined;
   const loadTab = async (expectedTab: PersonalTab = tab, why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => {
     if (activeClientRef.current !== client || activeTabRef.current !== expectedTab) return;
+    let isTabShown = false;
     await Promise.all([
       load(expectedTab, own.reading(expectedTab, why, async (from, isNewest) => {
         const show = await readTab(from, expectedTab);
         if (!isNewest()) return false;
         show();
+        isTabShown = true;
         return true;
       }), why),
       // When another card or address is all there is, the purchases are the same
       expectedTab === 'payments' && (why.isByPerson || !why.isChanged) ? loadPurchases(why) : undefined,
     ]);
+    // One after the other, so that the passkey is asked for once. By themselves the notes are read beside the details.
+    if (expectedTab === 'profile' && why.isByPerson && isTabShown) await notes.load(why);
   };
   const loadPurchases = (why: WhyRead, read = () => purchaseList?.read()): Promise<void> => load('purchases', own.reading('purchases', why, async (from) => {
     const now: typeof purchasesReadRef.current = { from };
@@ -407,26 +390,16 @@ export function PersonalView(props: {
     );
   };
 
-  /** Takes back one note about the person, or the last one. */
-  const takeNoteBack = (which: { readonly noteId?: string }, said: (answer: { readonly undoneId?: string | null }) => string): void => {
-    void runGuardedMutation(
-      (c) => own.change(
-        () => c.call<{ undoneId?: string | null }>('owner.undo', which),
-        ({ undoneId }) => (undoneId ? { profile: 1 } : {}),
-      ),
-      (answer) => {
-        setOwnerNotes(without(which.noteId ?? answer.undoneId));
-        onNotify(said(answer), 'info');
-      },
-    );
-  };
-
   const parsedPayLimit = payLimit.trim() ? Number(payLimit) : NaN;
   const payLimitValid = Number.isFinite(parsedPayLimit) && parsedPayLimit > 0;
   const parsedPayCheckAmt = payCheckAmt.trim() ? Number(payCheckAmt) : NaN;
   const payCheckAmtValid = Number.isFinite(parsedPayCheckAmt) && parsedPayCheckAmt > 0;
   const isTabOff = isOwnPage ? pageOff === tab : readings[tab]?.isOff === true;
   const shown = client && isTabOff ? undefined : tab;
+  // One line for both, and first for the details
+  const [shownReading, shownWhat] = tab === 'profile' && isUpToDate('profile')
+    ? [notes.reading, 'The notes about you'] as const
+    : [readings[tab], PARTS[tab].what] as const;
 
   return (
     <div className="gv-dest-root">
@@ -465,7 +438,7 @@ export function PersonalView(props: {
         </SwitchedOff>
       )}
         <>
-          {shown && !isOwnPage && <ReadingLine reading={readings[tab]} what={PARTS[tab].what} onLoad={() => void loadTab()} />}
+          {shown && !isOwnPage && <ReadingLine reading={shownReading} what={shownWhat} onLoad={() => void loadTab()} />}
           <Tab id="payments" shown={shown}>{shown === 'payments' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
@@ -871,93 +844,7 @@ export function PersonalView(props: {
                   Save
                 </button>
               </div>
-              <div className="gv-card" data-testid="owner-notes-panel">
-                <div className="gv-row-between">
-                  <strong>Notes About You{countOf(ownerNotes.length)}</strong>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    onClick={() => takeNoteBack({}, ({ undoneId }) => (undoneId ? 'Took back the last change' : 'There is nothing to take back'))}
-                  >
-                    Undo Last Change
-                  </button>
-                </div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 8, fontSize: 12 }}>
-                  <Field label="The note is about">
-                    <select
-                      className="gv-select"
-                      aria-label="What the note is about"
-                      value={ownerNoteSection}
-                      onChange={(e) => setOwnerNoteSection(e.target.value as typeof ownerNoteSection)}
-                    >
-                      {Object.entries(NOTE_ABOUT).map(([id, about]) => <option key={id} value={id}>{about}</option>)}
-                    </select>
-                  </Field>
-                  <Field label="Tell the agent">
-                    <select
-                      className="gv-select"
-                      aria-label="Whether the agent is told"
-                      disabled={ownerNoteSection === 'addresses'}
-                      value={ownerNoteSection === 'addresses' ? 'closed' : ownerNoteDisclosure}
-                      onChange={(e) => setOwnerNoteDisclosure(e.target.value as typeof ownerNoteDisclosure)}
-                    >
-                      <option value="auto">If it is about what you like</option>
-                      <option value="open">Always</option>
-                      <option value="closed">Never</option>
-                    </select>
-                  </Field>
-                </div>
-                <div className="gv-row" style={{ gap: 6 }}>
-                  <input
-                    className="gv-input"
-                    style={{ flex: 1 }}
-                    aria-label="Note"
-                    placeholder="Something about you"
-                    value={ownerNoteText}
-                    onChange={(e) => setOwnerNoteText(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="gv-btn gv-btn-accent"
-                    disabled={!ownerNoteText.trim()}
-                    onClick={() => void runGuardedMutation(
-                      (c) => own.change(() => c.call<(typeof ownerNotes)[number]>('owner.notes.add', {
-                        section: ownerNoteSection,
-                        text: ownerNoteText.trim(),
-                        ...(ownerNoteDisclosure !== 'auto' ? { disclosure: ownerNoteDisclosure } : {}),
-                      }), () => ({ profile: 1 })),
-                      (added, emptied) => {
-                        setOwnerNoteText(emptied(ownerNoteText));
-                        setOwnerNotes(withFirst(added));
-                        onNotify('Added the note', 'success');
-                      },
-                    )}
-                  >
-                    Add Note
-                  </button>
-                </div>
-                {ownerNotes.length === 0 ? (
-                  isUpToDate('profile') && <div className="gv-muted" style={{ fontSize: 12 }}>There are no notes yet.</div>
-                ) : (
-                  ownerNotes.map((n) => (
-                    <div key={n.id} className="gv-row-between" data-row={n.id} style={{ fontSize: 12, gap: 6 }}>
-                      <div style={{ minWidth: 0 }}>
-                        <span className="gv-pill">{NOTE_ABOUT[n.section] ?? n.section}</span>{' '}
-                        <span className="gv-pill">{n.disclosure === 'open' ? 'the agent is told' : 'the agent is not told'}</span>{' '}
-                        <span>{n.text}</span>
-                      </div>
-                      <button
-                        type="button"
-                        className="gv-btn"
-                        aria-label={`Delete note ${n.text}`}
-                        onClick={() => takeNoteBack({ noteId: n.id }, () => 'Deleted the note')}
-                      >
-                        Delete
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
+              <OwnerNotes client={client} notes={notes} own={own} onNotify={onNotify} />
             </div>
           )}</Tab>
         </>

@@ -114,8 +114,8 @@ import { asHistory } from './own-turns.ts';
 import { CHAT_IS_PAUSED, conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { connectionTools } from './rpc-connections.ts';
 import {
-  attachmentFilesDir, earlierMessages, fileOfConversation, readAttachment, removeAttachmentFiles, tidyAttachmentFiles, withAttachedFiles, withAttachedTexts,
-  withLongTexts,
+  attachmentFilesDir, earlierMessages, fileOfConversation, keepNotesFile, readAttachment, removeAttachmentFiles, tidyAttachmentFiles, withAttachedFiles,
+  withAttachedTexts, withLongTexts,
 } from './attachment-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
 import { noteReadOutside, readableOutputs, workflowSources } from './workflow-sources.ts';
@@ -1381,7 +1381,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   const skillProject = (sessionId: string | undefined): string =>
     (sessionId ? projectFolderOf(sink, sessionId) : undefined) ?? '';
 
-  const buildSystemPromptForSession = async (cwd: string, driverId: DriverId, sessionId?: string): Promise<string> => {
+  /** `window` is how much the model reads at once, in tokens, where that is known. */
+  const buildSystemPromptForSession = async (cwd: string, driverId: DriverId, sessionId?: string, window?: number): Promise<string> => {
     // An outside program has its own instructions and its own tools.
     const parts: string[] = driverId !== 'native' ? [] : [
       [
@@ -1392,14 +1393,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     ];
     const isNonOwner = Boolean(sessionId && engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other');
     const disclosure = 'open';
-    if (live.ownerProfileStore && !isNonOwner) {
-      // Never bulk-inject closed-tier identity/contact PII (displayName, email, phone) into turn system prompts.
-      parts.push(live.ownerProfileStore.buildOwnerContextBlock({
-        disclosure,
-        includeIdentity: false,
-        includeClosedNotes: false,
-      }).trim());
-    }
+    const profile = isNonOwner ? undefined : live.ownerProfileStore;
+    // Never bulk-inject closed-tier identity/contact PII (displayName, email, phone) into turn system prompts.
+    const told = { disclosure, includeIdentity: false, includeClosedNotes: false } as const;
+    const noteBytes = profile?.bytesToldTo(window);
+    // An outside program doesn't have the tool for the notes that have no room in its instructions, and reads them in a file.
+    const allNotes = driverId !== 'native' && profile?.hasRoomForAll(noteBytes) === false ? profile.buildOwnerContextBlock(told) : undefined;
+    const notesFile = sessionId ? keepNotesFile(dataDir, sessionId, allNotes) : undefined;
+    if (profile) parts.push(profile.buildOwnerContextBlock({ ...told, noteBytes, notesFile }).trim());
     if (!isNonOwner) {
       const profileMd = sink.getSetting<string | null>('owner.profileMarkdown', null);
       if (profileMd && profileMd.trim()) {
@@ -1693,7 +1694,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ?? chosen.reasoningEffort
             ?? sink.getSetting<string | undefined>(effortSettingKey(driver.id, acpAgentId), undefined)
             ?? sink.getSetting<string | undefined>('model.reasoningEffort', undefined);
-          const baseSystemPrompt = await buildSystemPromptForSession(cwd, driver.id, ctx.session.id);
+          const window = driver.id === 'native' ? windowOf(effectiveModel) : undefined;
+          const baseSystemPrompt = await buildSystemPromptForSession(cwd, driver.id, ctx.session.id, window);
           const systemPrompt = [baseSystemPrompt, ov?.systemPrompt]
             .filter((s): s is string => Boolean(s && s.trim()))
             .join('\n\n') || undefined;

@@ -13,6 +13,7 @@ import {
   MAY_ONLY,
   notAllowed,
   PLUGIN_LOGGED,
+  PROGRAM_NAMES,
   unrefTimer,
   type DriverId,
   type ProjectRecord,
@@ -279,9 +280,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
   const hasOsContainment = (): boolean | Promise<boolean> => untilSandboxIsKnown()?.then(hasOsContainmentBackend) ?? hasOsContainmentBackend();
   const assertDriverAllowedByManagedPolicy = (driverId: DriverId): void => {
     if (!isDriverAllowedByManagedPolicy(driverId, managedPolicy)) {
-      const allowedList = managedPolicy?.limits?.allowedDrivers?.join(', ') ?? 'none';
+      const nameOf = (id: DriverId): string => (id === 'native' ? "GoodVibes' own agent" : PROGRAM_NAMES[id]);
+      const allowed = managedPolicy?.limits?.allowedDrivers?.map(nameOf) ?? [];
       throw new Error(
-        `Managed policy (${managedPolicy!.organization}) prohibits driver "${driverId}" (allowed drivers: ${allowedList}).`,
+        `The managed policy of this computer (${managedPolicy!.organization}) does not allow ${nameOf(driverId)}. It allows ${allowed.length > 0 ? new Intl.ListFormat('en').format(allowed) : 'no agent at all'}.`,
       );
     }
   };

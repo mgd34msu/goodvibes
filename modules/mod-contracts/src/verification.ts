@@ -56,6 +56,7 @@ import {
   NO_COMMIT,
   NO_REPOSITORY,
   noRoundLeft,
+  noSuchContract,
   noSuchDecision,
   NOT_COMMITTED,
   notChecked,
@@ -73,7 +74,8 @@ export interface ContractVerificationHost {
   readonly db: Database;
   readonly worktreeProvisioner: ContractWorktreeProvisioner | undefined;
   readonly resolveProjectPath: ((projectId: string) => string | undefined) | undefined;
-  readonly inFlightWinnerPicks: Set<string>;
+  /** The contracts of which an attempt is being taken, each with what settles once that has ended. */
+  readonly inFlightWinnerPicks: Map<string, Promise<void>>;
   readonly pendingPostTurns: Map<string, BufferedPostTurn>;
   getGeneration(): number;
   getContract(contractId: string): WorkContractRecord | null;
@@ -284,7 +286,7 @@ function assertAttemptMayBeJudged(host: ContractVerificationHost, attempt: Contr
   const current = host.db.query<{ status: string; fix_rounds: number | null; max_fix_rounds: number | null }, [string]>(
     'SELECT status, fix_rounds, max_fix_rounds FROM mod_contracts WHERE id = ?',
   ).get(attempt.contractId);
-  if (!current) throw new Error(`Contract not found: ${attempt.contractId}`);
+  if (!current) throw noSuchContract();
   assertNotOver(current.status);
   if (attempt.verificationStatus === 'failed' && isFixRoundBudgetExhausted(current.status, current.fix_rounds, current.max_fix_rounds)) {
     throw new Error(noRoundLeft(current.fix_rounds, current.max_fix_rounds));
@@ -302,7 +304,7 @@ export async function verifyAttemptImpl(
     const attempt = host.getAttempt(attemptId);
     if (!attempt) throw new Error(`Contract attempt not found: ${attemptId}`);
     const contract = host.getContract(attempt.contractId);
-    if (!contract) throw new Error(`Contract not found: ${attempt.contractId}`);
+    if (!contract) throw noSuchContract();
     // Reading the files takes a while.
     const expectedContractSnapshot = opts?.expectedContractSnapshot ?? host.captureContractVerificationSnapshot(attempt.contractId) ?? undefined;
     const expectedAttemptEpoch = opts?.expectedAttemptEpoch ?? host.getAttemptEpoch(attempt.id);
@@ -796,11 +798,12 @@ export async function pickWinnerWithMergeImpl(
   ): Promise<PickWinnerResult> {
     const refused = (error: string): PickWinnerResult => ({ ok: false, merged: false, error });
     if (host.inFlightWinnerPicks.has(contractId)) return refused('An attempt of this contract is being taken already.');
-    host.inFlightWinnerPicks.add(contractId);
+    let end = (): void => {};
+    host.inFlightWinnerPicks.set(contractId, new Promise((resolve) => { end = resolve; }));
     const gen = host.getGeneration();
     try {
       const contract = host.getContract(contractId);
-      if (!contract) return refused(`Contract not found: ${contractId}`);
+      if (!contract) return refused(noSuchContract().message);
       if (contract.status === 'cancelled') return refused(CANCELLED);
       if (contract.status === 'completed') return refused(COMPLETED);
       const target = host.getAttempt(attemptId);
@@ -844,7 +847,7 @@ export async function pickWinnerWithMergeImpl(
         // Re-check contract and attempt state immediately before mutating the main repo via mergeWorktree
         if (host.getGeneration() !== gen) return refused(SWITCHED_OFF);
         const contractNow = host.getContract(contractId);
-        if (!contractNow) return refused(`Contract not found: ${contractId}`);
+        if (!contractNow) return refused(noSuchContract().message);
         if (contractNow.status === 'cancelled') return refused(CANCELLED);
         if (contractNow.status === 'completed') return refused(COMPLETED);
         const freshTarget = host.getAttempt(attemptId);
@@ -921,6 +924,7 @@ export async function pickWinnerWithMergeImpl(
       return { ok: true, merged: false };
     } finally {
       host.inFlightWinnerPicks.delete(contractId);
+      end();
     }
   }
 
@@ -960,7 +964,7 @@ export async function verifyExecutionProofImpl(
     }, [string]>(
       'SELECT project_id, status, fix_rounds, max_fix_rounds, expected_artifacts_json FROM mod_contracts WHERE id = ?',
     ).get(input.contractId);
-    if (!initial) throw new Error(`Contract not found: ${input.contractId}`);
+    if (!initial) throw noSuchContract();
     assertNotOver(initial.status);
     const attempt = input.attemptId !== undefined ? host.getAttempt(input.attemptId) : null;
     // Reading the files takes a while.
@@ -1028,7 +1032,7 @@ export async function verifyExecutionProofImpl(
       const current = host.db.query<{ status: string; fix_rounds: number | null; max_fix_rounds: number | null }, [string]>(
         'SELECT status, fix_rounds, max_fix_rounds FROM mod_contracts WHERE id = ?',
       ).get(input.contractId);
-      if (!current) throw new Error(`Contract not found: ${input.contractId}`);
+      if (!current) throw noSuchContract();
       assertNotOver(current.status);
       if (isOutOfRounds(current)) throw new Error(noRoundLeft(current.fix_rounds, current.max_fix_rounds));
 

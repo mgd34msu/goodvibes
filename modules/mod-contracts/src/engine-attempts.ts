@@ -17,7 +17,7 @@ import {
   type PendingSessionAttemptPatch,
   type RawAttemptRow,
 } from './types.ts';
-import { assertNotOver, CHAT_HAS_ATTEMPT, CHAT_OF_OTHER_PROJECT, PASSED_NEEDS_CHECK } from './words.ts';
+import { assertNotOver, CHAT_HAS_ATTEMPT, CHAT_OF_OTHER_PROJECT, noSuchContract, PASSED_NEEDS_CHECK } from './words.ts';
 
 export class ContractAttemptStore {
   private readonly expectedLaunchSessions = new Map<string, { readonly at: number; readonly contractId: string }>();
@@ -60,7 +60,7 @@ export class ContractAttemptStore {
       const exists = this.db.query<{ id: string; project_id: string; status: string; expected_artifacts_json: string | null }, [string]>(
         'SELECT id, project_id, status, expected_artifacts_json FROM mod_contracts WHERE id = ?',
       ).get(input.contractId);
-      if (!exists) throw new Error(`Contract not found: ${input.contractId}`);
+      if (!exists) throw noSuchContract();
       assertNotOver(exists.status);
       const parsedExpected = safeParseJson<unknown>(exists.expected_artifacts_json, []);
       const expectedArtifacts = Array.isArray(parsedExpected)

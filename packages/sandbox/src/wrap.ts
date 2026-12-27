@@ -414,11 +414,13 @@ export function wrapContainedCommand(
     };
     const findWorktrees = (): Worktrees => {
       const repositories = gitFolders.filter((git) => git.writable);
-      const open = [...(options.readOnlyCwd ? [] : [realCwd]), ...(options.extraRwBinds ?? []).map((path) => resolveRealOrParent(path))];
-      const closed = (options.extraRoBinds ?? []).map((path) => resolveRealOrParent(path));
-      const mayWrite = (path: string): boolean => !isInOneOf(path, new Set(closed))
-        && (open.some((folder) => isPathAtOrInside(path, folder)) || (isInOwnFolder(path) && !expandedDeniedTargets.some((denied) => isPathAtOrInside(path, denied))));
-      return WorktreeCheck.worktreesIn(repositories, submodules, new Set(repositories.flatMap((git) => git.onTheWay.slice(-1))), mayWrite);
+      return WorktreeCheck.worktreesIn(repositories, submodules, new Set(repositories.flatMap((git) => git.onTheWay.slice(-1))), {
+        open: [...(options.readOnlyCwd ? [] : [realCwd]), ...(options.extraRwBinds ?? []).map((path) => resolveRealOrParent(path))],
+        closed: (options.extraRoBinds ?? []).map((path) => resolveRealOrParent(path)),
+        around: ownFolders,
+        // Among others GoodVibes' own folder, with the worktrees of the other sessions.
+        closedAround: ownFolders.length > 0 ? expandedDeniedTargets : [],
+      });
     };
     const aroundToShow = around.filter((top) => !isInOwnFolder(top));
     const programPlacesOn = remembered((searchPath) => programPlaces(searchPath, realHome));

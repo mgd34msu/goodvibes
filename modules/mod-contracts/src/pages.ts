@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import type { ListPage } from '@goodvibes/contracts';
 import { rowToAttempt, rowToContract, type ContractAttemptRecord, type RawAttemptRow, type RawContractRow, type WorkContractRecord } from './types.ts';
+import { noSuchContract } from './words.ts';
 
 const ATTEMPTS_PER_PAGE = 50;
 /** Answers and diffs can be long. A page ends after about this many characters, so that the first one is there at once. */
@@ -12,7 +13,7 @@ const charsOf = ({ summary, answer, unified_diff }: RawAttemptRow): number =>
 /** The attempts of a contract from the oldest on. The cursor is the last attempt of the page before. */
 export function attemptsPage(db: Database, contractId: string, cursor: string): ListPage<ContractAttemptRecord> {
   if (cursor && !db.query('SELECT 1 FROM mod_contract_attempts WHERE id = ? AND contract_id = ?').get(cursor, contractId)) {
-    throw new Error(`Contract attempt not found: ${cursor}`);
+    throw db.query('SELECT 1 FROM mod_contracts WHERE id = ?').get(contractId) ? new Error(`Contract attempt not found: ${cursor}`) : noSuchContract();
   }
   const rows = db.query<RawAttemptRow, [string, string, string, number]>(`
     SELECT * FROM mod_contract_attempts

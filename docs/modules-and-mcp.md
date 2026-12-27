@@ -35,7 +35,7 @@ GitHub needs no module. It can also be a GitHub Enterprise Server or a company's
 | `mod-skills` | `@goodvibes/mod-skills` | Workspace & user `SKILL.md` discovery and invocation |
 | `mod-templates` | `@goodvibes/mod-templates` | Reusable parameterized prompt templates (global and per-project) |
 | `mod-bookmarks` | `@goodvibes/mod-bookmarks` | Saved web links with notes and tags. The agent can save links too, and finds each of them by any words of its title, link, tags or note |
-| `mod-owner-profile` | `@goodvibes/mod-owner-profile` | Owner preferences & profile context (stripped on `export` redaction) |
+| `mod-owner-profile` | `@goodvibes/mod-owner-profile` | Your name, email address, time zone and notes about you, on **Personal**. For each note you choose whether the agent is told; it knows all of those, however many there are. Your name, your email address and the notes it isn't told are left out of chats you export |
 
 ### Automation, Browser & Scheduling (5)
 

@@ -333,6 +333,7 @@ function contractItem(contract: ChangeableContract): ResourceInspectorItem {
     label: title,
     desc: id,
     right: status,
+    contract,
     status: status === 'failed' ? 'warn' : ['running', 'verifying', 'completed'].includes(status) ? 'ok' : 'off',
     detailLines: [
       `Status: ${status}, ${contractRounds(contract)}`,
@@ -342,6 +343,7 @@ function contractItem(contract: ChangeableContract): ResourceInspectorItem {
       ...structuredCriteria.map(({ text }) => `- ${text}`),
       '',
       unchangeableReason(contract) ?? 'Press Enter to run or change the contract. A change gives it new rounds.',
+      'Press Ctrl+D to delete it.',
     ],
   };
 }
@@ -654,6 +656,7 @@ async function readResourceInspector(
         title: 'Work Contracts',
         emptyMessage: 'There are no work contracts yet.',
         primaryHint: 'open it',
+        deleteHint: 'delete',
         ...page,
       };
     }

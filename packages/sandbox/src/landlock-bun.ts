@@ -221,6 +221,7 @@ if (n.say) {
 // The command ends with GoodVibes, as it does with bubblewrap.
 if (!filter) { call("prctl", 1, 9, 0, 0, 0); become(0); }
 
+const canHear = openEnds();
 // Tells when something comes to a folder that can't be read as a whole, whoever makes it.
 const changes = call("inotify_init1", 0x80800);
 let hasNew = false;
@@ -239,6 +240,7 @@ const goodvibes = call("pidfd_open", Number(/^PPid:\s*(\d+)/m.exec(readText("/pr
 const pair = new Int32Array(2);
 if (!does("socketpair", 1, 1, 0, pair)) failed("socketpair");
 const command = startOther(all.with(START + 1, numbers + ",say=" + pair[1] + ",above=" + process.pid));
+const [ends, leftEnds] = hearEnds(canHear);
 const said = pair[0];
 call("close", pair[1]);
 call("close", 9);
@@ -1273,7 +1275,7 @@ const sameOpen = (number) => {
   }
   call("close", said);
 }
-const poll = Buffer.alloc(40);
+const poll = Buffer.alloc(56);
 // From now on, every file that is opened is looked at.
 const seeAll = () => {
   if (hasNew) return;
@@ -1281,15 +1283,19 @@ const seeAll = () => {
   poll.writeInt32LE(-1, 32);
   call("close", changes);
 };
-[call("pidfd_open", command, 0), listener, above, goodvibes, hasNew ? -1 : changes].forEach((number, i) => { poll.writeInt32LE(number, 8 * i); poll.writeInt16LE(1, 8 * i + 4); });
-// Bun's other threads take the signal that a process has ended, so it is looked for ended ones twice a second.
-const wait = new BigInt64Array([0n, 500_000_000n]);
+[call("pidfd_open", command, 0), listener, above, goodvibes, hasNew ? -1 : changes, ends, leftEnds].forEach((number, i) => { poll.writeInt32LE(number, 8 * i); poll.writeInt16LE(1, 8 * i + 4); });
+// Where nothing tells that a process has ended, it is looked for ended ones twice a second, and each time the command asks something.
+const wait = ends < 0 ? new BigInt64Array([0n, 500_000_000n]) : 0;
+const soon = new BigInt64Array([0n, 50_000_000n]);
+const [status, signals] = [new Int32Array(1), Buffer.alloc(128)];
 let [isDone, isAlone] = [false, above < 0];
 for (;;) {
-  wait[1] = pending.size ? 50_000_000n : 500_000_000n;
-  const count = call("ppoll", poll, 5, wait, 0, 0);
+  const count = call("ppoll", poll, 7, pending.size ? soon : wait, 0, 0);
   if (count === 0 && pending.size) settleTrees();
-  const [ended, asks, gone, isLeft, tells] = count > 0 ? [6, 14, 22, 30, 38].map((at) => poll.readInt16LE(at)) : [0, 0, 0, 0, 0];
+  const [ended, asks, gone, isLeft, tells, others, left] = count > 0 ? [6, 14, 22, 30, 38, 46, 54].map((at) => poll.readInt16LE(at)) : [0, 0, 0, 0, 0, 0, 0];
+  // Read first, so that one that ends from now on is told of again.
+  if (others) call("read", ends, signals, 128);
+  if (left) call("read", leftEnds, signals, 128);
   if (tells && !hasNew && somethingNew()) seeAll();
   if (asks & 1) { answer(); closeOpened(); }
   else if (asks) poll.writeInt32LE(-1, 8);
@@ -1300,8 +1306,7 @@ for (;;) {
   if (isLeft) poll.writeInt32LE(-1, 24);
   // Whoever ended the first process wants the command to end.
   if ((gone || isLeft) && !isDone) call("kill", command, 9);
-  if (count > 0 && !ended && !gone) continue;
-  const status = new Int32Array(1);
+  if (count > 0 && !ended && !gone && !others && !left && ends >= 0) continue;
   let who;
   while ((who = call("waitpid", -1, status, 1)) > 0) {
     if (who !== command) continue;

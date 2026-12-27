@@ -13,6 +13,14 @@ export interface PatternSet {
 /** One character: this one, one of a set, or any. */
 export type PatternPlace = number | PatternSet | 'any';
 
+/** `+(a|b)` and the like: one of these patterns or none (`?`), any number of them one after the other (`*`), at least one (`+`), one (`@`), or anything else (`!`). */
+export interface PatternList {
+  readonly kind: '?' | '*' | '+' | '@' | '!';
+  readonly options: ReadonlyArray<readonly PatternPart[]>;
+}
+/** `*` by itself stands for anything. */
+export type PatternPart = PatternPlace | '*' | PatternList;
+
 /** What `[:…:]` can name. */
 export const CLASSES: Readonly<Record<string, RegExp | undefined>> = {
   alnum: /[\p{L}\p{N}]/u,
@@ -49,6 +57,8 @@ export interface Around {
 
 /** Only a piece of thousands of places that nearly fits everywhere in a very long text comes to that. */
 const MOST_STEPS = 200_000_000;
+/** So many places in a text are noted for a pattern with lists. */
+const MOST_NOTED = 2_000_000;
 
 const sizeOf = (char: number): number => (char > 0xffff ? 2 : 1);
 
@@ -204,5 +214,175 @@ export class ShellPattern {
       }
     }
     return undefined;
+  }
+}
+
+const isPatternList = (part: PatternPart): part is PatternList => typeof part === 'object' && 'kind' in part;
+/** Places in a text. */
+type Places = ReadonlySet<number>;
+const NOWHERE: Places = new Set();
+
+/**
+ * The same for a pattern with lists in it, which only stand for something with a setting (`extglob`). For each part of the pattern
+ * it is noted where it can end, for all the places together where the one before it can, so nothing is gone through twice.
+ */
+export class PatternWithLists {
+  /** It would take too long to tell. What was answered then means nothing. */
+  isTooMuch = false;
+  /** How many places were noted. */
+  noted = 0;
+  readonly hasClasses: boolean;
+  /** Not every shell finds what it stands for, or not where something is replaced. */
+  readonly canBeMissed: boolean;
+  readonly canBeMissedWithin: boolean;
+  private readonly canBeEmpty = new Map<PatternList, boolean>();
+
+  constructor(private readonly parts: readonly PatternPart[], canBeMissed = false) {
+    const isSome = (own: readonly PatternPart[], is: (part: PatternPart, at: number, all: readonly PatternPart[]) => boolean): boolean =>
+      own.some((part, at) => is(part, at, own) || (isPatternList(part) && part.options.some((option) => isSome(option, is))));
+    this.hasClasses = isSome(parts, (part) => typeof part === 'object' && !isPatternList(part) && part.classes.length > 0);
+    // Behind a `*`, bash doesn't find at the end of the text what can stand for nothing at all.
+    const isMissedBehind = (rest: readonly PatternPart[]): boolean => {
+      const [first] = rest;
+      return first !== undefined && isPatternList(first) && (first.kind === '!' || rest.every((one) => this.isNothing(one)));
+    };
+    const isSkipped = (part: PatternPart): boolean => part === '*' || part === 'any' || (isPatternList(part) && (part.kind === '?' || part.kind === '*'));
+    const restFrom = (own: readonly PatternPart[]): readonly PatternPart[] => own.slice(own.findIndex((part) => !isSkipped(part)) >>> 0);
+    this.canBeMissed = canBeMissed || isSome(parts, (part, at, all) => part === '*' && isMissedBehind(restFrom(all.slice(at + 1))));
+    // Where it replaces something, it looks for it with a `*` in front.
+    const rest = restFrom(parts);
+    this.canBeMissedWithin = this.canBeMissed || (parts.slice(0, parts.length - rest.length).includes('any') && isMissedBehind(rest));
+  }
+
+  /** Where the shortest or the longest beginning that it stands for ends. */
+  endOfStart(text: string, isLongest: boolean, from = 0): number | undefined {
+    return this.furthest(this.behind(this.parts, new Set([from]), text, 1), isLongest);
+  }
+
+  /** Where the shortest or the longest end that it stands for starts. */
+  startOfEnd(text: string, isLongest: boolean): number | undefined {
+    return this.furthest(this.behind(this.parts, new Set([text.length]), text, -1), !isLongest);
+  }
+
+  /** What stands around the first, or around each, that it stands for, and what was found between these parts. */
+  around(text: string, isEach: boolean): Around {
+    const parts: string[] = [];
+    const found: string[] = [];
+    // In nothing at all only what begins with a `*` is found.
+    const starts = text === '' && !this.beginsWithAny ? [] : [...this.behind(this.parts, this.allFrom(text.length, text, -1), text, -1)].sort((one, other) => one - other);
+    let kept = 0;
+    let at = 0;
+    for (const start of starts) {
+      if (start < at || (start === text.length && start > 0)) continue;
+      const end = this.endOfStart(text, true, start);
+      if (end === undefined) break;
+      parts.push(text.slice(kept, start));
+      found.push(text.slice(start, end));
+      kept = end;
+      // Behind nothing the next one isn't looked for at the same place.
+      at = end > start || end >= text.length ? end : end + sizeOf(text.codePointAt(end)!);
+      if (!isEach) break;
+    }
+    parts.push(text.slice(kept));
+    return { parts, found };
+  }
+
+  get beginsWithAny(): boolean {
+    const [first] = this.parts;
+    return first === '*' || (first !== undefined && isPatternList(first) && first.kind === '*');
+  }
+
+  private furthest(places: Places, isLast: boolean): number | undefined {
+    let furthest: number | undefined;
+    for (const place of places) if (furthest === undefined || (isLast ? place > furthest : place < furthest)) furthest = place;
+    return furthest;
+  }
+
+  private note(places: Places): Places {
+    this.noted += places.size + 1;
+    this.isTooMuch ||= this.noted > MOST_NOTED;
+    return this.isTooMuch ? NOWHERE : places;
+  }
+
+  /** This place and all those after it, or before it. */
+  private allFrom(from: number, text: string, step: 1 | -1): Places {
+    const all = new Set<number>([from]);
+    for (let at = from; !this.isTooMuch && (step > 0 ? at < text.length : at > 0);) {
+      at += step * sizeOf(step > 0 ? text.codePointAt(at)! : charBefore(text, at));
+      all.add(at);
+      if (this.noted + all.size > MOST_NOTED) this.isTooMuch = true;
+    }
+    return this.note(all);
+  }
+
+  /** Where all these parts together can end when they begin at one of these places. Backwards it is the other way round. */
+  private behind(parts: readonly PatternPart[], from: Places, text: string, step: 1 | -1): Places {
+    let places = from;
+    for (let i = 0; i < parts.length && places.size > 0; i += 1) places = this.behindOne(parts[step > 0 ? i : parts.length - 1 - i]!, places, text, step);
+    return places;
+  }
+
+  private behindOne(part: PatternPart, from: Places, text: string, step: 1 | -1): Places {
+    if (part === '*') return this.allFrom(this.furthest(from, step < 0)!, text, step);
+    if (!isPatternList(part)) {
+      const places = new Set<number>();
+      for (const at of from) {
+        if (step > 0 ? at >= text.length : at <= 0) continue;
+        const char = step > 0 ? text.codePointAt(at)! : charBefore(text, at);
+        if (isAt(part, char)) places.add(at + step * sizeOf(char));
+      }
+      return this.note(places);
+    }
+    if (part.kind === '!') return this.behindAnythingElse(part, from, text, step);
+    const places = new Set<number>(part.kind === '?' || part.kind === '*' ? from : []);
+    let next = from;
+    do {
+      const more = new Set<number>();
+      for (const option of part.options) {
+        for (const place of this.behind(option, next, text, step)) {
+          if (places.has(place)) continue;
+          places.add(place);
+          more.add(place);
+        }
+      }
+      next = this.note(more);
+    } while (next.size > 0 && (part.kind === '*' || part.kind === '+'));
+    return this.isTooMuch ? NOWHERE : places;
+  }
+
+  /** `!(a|b)`: every place that can't be told by one of these patterns, from one of the places at least. */
+  private behindAnythingElse(part: PatternList, from: Places, text: string, step: 1 | -1): Places {
+    const starts = [...from].sort((one, other) => step * (one - other));
+    const [first] = starts;
+    if (first === undefined) return NOWHERE;
+    const behindIt = (start: number): Places => new Set(part.options.flatMap((option) => [...this.behind(option, new Set([start]), text, step)]));
+    const missing = new Set(behindIt(first));
+    // Nothing at all is something else as well.
+    if (!this.canBeNothing(part)) for (const start of starts) missing.delete(start);
+    for (const start of starts.slice(1)) {
+      const open = [...missing].filter((place) => step * (place - start) >= 0);
+      this.note(missing);
+      if (open.length === 0 || this.isTooMuch) break;
+      const own = behindIt(start);
+      for (const place of open) if (!own.has(place)) missing.delete(place);
+    }
+    const places = new Set(this.allFrom(first, text, step));
+    for (const place of missing) places.delete(place);
+    return this.isTooMuch ? NOWHERE : places;
+  }
+
+  /** Whether one of its patterns stands for nothing at all. */
+  private canBeNothing(list: PatternList): boolean {
+    const known = this.canBeEmpty.get(list);
+    if (known !== undefined) return known;
+    const canBe = list.options.some((option) => option.every((part) => this.isNothing(part)));
+    this.canBeEmpty.set(list, canBe);
+    return canBe;
+  }
+
+  /** Whether this can stand for nothing at all. */
+  private isNothing(part: PatternPart): boolean {
+    if (!isPatternList(part)) return part === '*';
+    return part.kind === '*' || part.kind === '?' || (part.kind === '!' ? !this.canBeNothing(part) : this.canBeNothing(part));
   }
 }

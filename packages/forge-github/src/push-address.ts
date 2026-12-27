@@ -93,7 +93,7 @@ export async function findServer(
   });
   if (!mayBePrivate && addresses.some(isRestrictedHost)) throw refusesPrivate();
   if (kind === 'http' && !addresses.every(isRestrictedHost)) {
-    throw refusal(remote, `its address begins with http://, and ${name} is not in your own network, so others could read on the way what GoodVibes sends and how it signs in. Give the remote the address with https://`);
+    throw refusal(remote, `its address begins with http://, and ${name} is not in your own network, so what GoodVibes sends and how it signs in could be read on the way. Give the remote the address with https://`);
   }
   return addresses;
 }

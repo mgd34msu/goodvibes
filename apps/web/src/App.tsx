@@ -1445,9 +1445,9 @@ export function App() {
   }
 
   /** One of the pages. It stays with what is typed and open there while another one is shown, but not for another computer. */
-  const page = (id: Destination, name: string, content: ReactNode): ReactNode => (
+  const page = (id: Destination, content: ReactNode): ReactNode => (
     <Tab key={`${id} ${hostMountKey}`} id={id} shown={destination}>
-      <Suspense fallback={<div className="gv-lazy-fallback">{`Loading ${name}…`}</div>}>{content}</Suspense>
+      <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>{content}</Suspense>
     </Tab>
   );
   const withState = (draw: (state: ClientRuntimeState) => ReactNode): ReactNode => (
@@ -1642,7 +1642,7 @@ export function App() {
             </Suspense>
           )}
 
-          {page('chat', 'Chat', (
+          {page('chat', (
             <ChatView
               client={clientRef.current}
               clientStore={clientStore}
@@ -1660,11 +1660,11 @@ export function App() {
               onSelectSession={(id, opts) => { selectSession(id, opts); navigate('chat'); }}
               onEnsureSession={ensureSession}
               onOpenSettings={(section, row) => openSettingsTab(section ?? 'harnesses', row)}
-              onOpenInspectorTab={(tab) => openInspector(tab)}
+              onOpenInspectorTab={openInspector}
             />
           ))}
 
-          {page('work', 'Work', withState((state) => (
+          {page('work', withState((state) => (
             <WorkView
               client={clientRef.current}
               hostId={activeEnvId}
@@ -1685,7 +1685,7 @@ export function App() {
             />
           )))}
 
-          {page('library', 'Library', withState((state) => (
+          {page('library', withState((state) => (
             <LibraryView
               client={clientRef.current}
               state={state}
@@ -1695,11 +1695,11 @@ export function App() {
             />
           )))}
 
-          {page('personal', 'Personal', withState((state) => (
+          {page('personal', withState((state) => (
             <PersonalView client={clientRef.current} state={state} hostId={activeEnvId} onNotify={notify} />
           )))}
 
-          {page('places', 'Places', withState((state) => (
+          {page('places', withState((state) => (
             <PlacesView
               client={clientRef.current}
               state={state}
@@ -1718,12 +1718,12 @@ export function App() {
             />
           )))}
 
-          {page('plugins', 'Plugins', withState((state) => (
+          {page('plugins', withState((state) => (
             <PluginPageView
               client={clientRef.current}
               state={state}
               activePluginPageKey={activePluginPageKey}
-              onSelectPluginPageKey={(nextKey) => openPluginPage(nextKey)}
+              onSelectPluginPageKey={openPluginPage}
               onOpenPluginSettings={() => openSettingsTab('plugins')}
               onNotify={notify}
             />
@@ -1732,71 +1732,67 @@ export function App() {
 
         {inspectorOpen && clientRef.current && (
           <Suspense fallback={<aside className="gv-inspector"><div className="gv-lazy-fallback">Loading the Side Panel…</div></aside>}>
-            <ClientStateBridge store={clientStore}>
-              {(state) => (
-                <InspectorPanels
-                  key={hostMountKey}
-                  client={clientRef.current!}
-                  hostId={activeEnvId}
-                  state={state}
-                  activeTab={inspectorTab}
-                  onSelectTab={setInspectorTab}
-                  initialPluginPanelKey={selectedPluginPanelKey}
-                  onSelectPluginPanelKey={setSelectedPluginPanelKey}
-                  onOpenPluginPage={(key) => {
-                    setInspectorOpen(false);
-                    openPluginPage(key);
-                  }}
-                  onOpenWayIn={(tab) => {
-                    setInspectorOpen(false);
-                    navigate('places');
-                    setPlacesInitialTab({ tab, seq: ++deepLinkSeqRef.current });
-                  }}
-                  activeCwd={activeCwd}
-                  activeProjectId={activeProject?.id}
-                  activeSessionId={activeSessionId}
-                  onClose={() => setInspectorOpen(false)}
-                  onNotify={notify}
-                  trustChanges={workspaceTrustChanges}
-                  onTrustFolder={trustFolder}
-                  onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
-                  onSendToChat={(text) => void sendToChat(text)}
-                />
-              )}
-            </ClientStateBridge>
+            {withState((state) => (
+              <InspectorPanels
+                key={hostMountKey}
+                client={clientRef.current!}
+                hostId={activeEnvId}
+                state={state}
+                activeTab={inspectorTab}
+                onSelectTab={setInspectorTab}
+                initialPluginPanelKey={selectedPluginPanelKey}
+                onSelectPluginPanelKey={setSelectedPluginPanelKey}
+                onOpenPluginPage={(key) => {
+                  setInspectorOpen(false);
+                  openPluginPage(key);
+                }}
+                onOpenWayIn={(tab) => {
+                  setInspectorOpen(false);
+                  navigate('places');
+                  setPlacesInitialTab({ tab, seq: ++deepLinkSeqRef.current });
+                }}
+                activeCwd={activeCwd}
+                activeProjectId={activeProject?.id}
+                activeSessionId={activeSessionId}
+                onClose={() => setInspectorOpen(false)}
+                onNotify={notify}
+                trustChanges={workspaceTrustChanges}
+                onTrustFolder={trustFolder}
+                onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
+                onSendToChat={(text) => void sendToChat(text)}
+              />
+            ))}
           </Suspense>
         )}
       </div>
 
       {settingsOpen && (
         <Suspense fallback={null}>
-          <ClientStateBridge store={clientStore}>
-            {(state) => (
-              <SettingsModal
-                key={hostMountKey}
-                open={settingsOpen}
-                initialSection={settingsSection}
-                initialRow={settingsRow}
-                onClose={() => setSettingsOpen(false)}
-                client={clientRef.current}
-                state={state}
-                activeCwd={activeCwd}
-                activeSessionId={activeSessionId}
-                theme={theme}
-                density={density}
-                reducedMotion={reducedMotion}
-                reasoningEffort={reasoningEffort}
-                onChangeTheme={handleSelectTheme}
-                onToggleNeonTheme={toggleNeonTheme}
-                onChangeDensity={setDensity}
-                onChangeReducedMotion={setReducedMotion}
-                onChangeReasoningEffort={handleReasoningEffortChange}
-                onNotify={notify}
-                onOpenPhoneNode={openPhoneNode}
-                onSignOut={handleSignOut}
-              />
-            )}
-          </ClientStateBridge>
+          {withState((state) => (
+            <SettingsModal
+              key={hostMountKey}
+              open={settingsOpen}
+              initialSection={settingsSection}
+              initialRow={settingsRow}
+              onClose={() => setSettingsOpen(false)}
+              client={clientRef.current}
+              state={state}
+              activeCwd={activeCwd}
+              activeSessionId={activeSessionId}
+              theme={theme}
+              density={density}
+              reducedMotion={reducedMotion}
+              reasoningEffort={reasoningEffort}
+              onChangeTheme={handleSelectTheme}
+              onToggleNeonTheme={toggleNeonTheme}
+              onChangeDensity={setDensity}
+              onChangeReducedMotion={setReducedMotion}
+              onChangeReasoningEffort={handleReasoningEffortChange}
+              onNotify={notify}
+              onOpenPhoneNode={openPhoneNode}
+              onSignOut={handleSignOut}
+            />
+          ))}
         </Suspense>
       )}
 

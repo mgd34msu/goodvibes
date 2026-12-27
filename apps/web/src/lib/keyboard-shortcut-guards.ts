@@ -9,10 +9,8 @@ const MODAL_DOM_SELECTOR = '[role="dialog"], [role="alertdialog"], [aria-modal="
 const HIDDEN = '[style*="display: none"]';
 
 /** Whether something is open. What stands on a page behind the one that is shown doesn't count. */
-export function isOnScreen(selector: string, doc: Pick<Document, 'querySelector'>): boolean {
-  const first = doc.querySelector(selector);
-  return Boolean(first && (!first.closest?.(HIDDEN) || doc.querySelector(`:is(${selector}):not(${HIDDEN}, ${HIDDEN} *)`)));
-}
+export const isOnScreen = (selector: string, doc: Pick<Document, 'querySelector'> | null | undefined): boolean =>
+  Boolean(doc?.querySelector?.(`:is(${selector}):not(${HIDDEN}, ${HIDDEN} *)`));
 
 function asHtmlElement(node: unknown): HTMLElement | null {
   if (!node || typeof node !== 'object') return null;
@@ -55,10 +53,7 @@ export function isEditableKeyTarget(target: unknown): boolean {
   return matchesClosest(el, '[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]');
 }
 
-export function hasOpenModalInDom(doc?: Pick<Document, 'querySelector'> | null): boolean {
-  if (!doc || typeof doc.querySelector !== 'function') return false;
-  return isOnScreen(MODAL_DOM_SELECTOR, doc);
-}
+export const hasOpenModalInDom = (doc?: Pick<Document, 'querySelector'> | null): boolean => isOnScreen(MODAL_DOM_SELECTOR, doc);
 
 export type AppGlobalShortcutAction =
   | 'palette'

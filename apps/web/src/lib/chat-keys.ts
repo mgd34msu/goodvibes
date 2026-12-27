@@ -57,7 +57,7 @@ export function evaluateChatSearchKeydown(input: ChatSearchKeyInput): ChatSearch
     if (isEditableKeyTarget(input.target) || isEditableKeyTarget(input.activeElement)) {
       return 'ignore';
     }
-    if (input.doc && typeof input.doc.querySelector === 'function' && isOnScreen(OPEN_POPUP_SELECTOR, input.doc)) {
+    if (isOnScreen(OPEN_POPUP_SELECTOR, input.doc)) {
       return 'ignore';
     }
     return 'close';

@@ -22,7 +22,7 @@ let isMoving = false;
 const isField = (el: Element | null): boolean => el?.matches(FIELD) === true;
 const isDisabled = (el: HTMLElement): boolean => el.matches(':disabled');
 /** It is gone, or on a page or a tab that isn't shown now. */
-const isAway = (el: HTMLElement): boolean => !el.isConnected || el.getClientRects().length === 0;
+const isAway = (el: HTMLElement): boolean => el.getClientRects().length === 0;
 
 /** Whether somebody may still be typing into the field that has gone away. The rest must not land in another one. */
 const isTyping = (): boolean => focused !== null && isField(focused) && !isDisabled(focused) && !hasEndedTyping();

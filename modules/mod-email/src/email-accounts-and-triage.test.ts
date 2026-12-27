@@ -56,8 +56,8 @@ describe('mod-email', () => {
     expect(decodeRfc2047('=?UTF-8?Q?Caf=C3=A9_Receipt?=')).toBe('Café Receipt');
 
     // Transfer encoding decoding
-    expect(decodeMimeBody('SGVsbG8gR29vZFZpYmVz', 'base64', 'utf-8')).toBe('Hello GoodVibes');
-    expect(decodeMimeBody('Price =3D $10=\r\n next line', 'quoted-printable', 'utf-8')).toBe('Price = $10 next line');
+    expect(await decodeMimeBody('SGVsbG8gR29vZFZpYmVz', 'base64', 'utf-8')).toBe('Hello GoodVibes');
+    expect(await decodeMimeBody('Price =3D $10=\r\n next line', 'quoted-printable', 'utf-8')).toBe('Price = $10 next line');
     expect(stripHtmlToText('<div><script>alert(1)</script><p>Hello &amp; <b>world</b></p></div>')).toBe('Hello & world');
 
     // RFC 5322 composer with threading + attachment

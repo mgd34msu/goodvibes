@@ -242,7 +242,7 @@ export async function readStoredImapMails<M extends KnownMail & { readonly isTex
       try {
         const raw = await readSection(connection, uid, part === mail ? 'TEXT' : part.section, MAX_TEXT_BYTES);
         return raw && {
-          text: decodeMimeBody(raw.subarray(0, MAX_TEXT_BYTES), part.encoding, part.charset),
+          text: await decodeMimeBody(raw.subarray(0, MAX_TEXT_BYTES), part.encoding, part.charset),
           ...(raw.length > MAX_TEXT_BYTES ? { missing: 'too-long' as const } : {}),
         };
       } catch (err) {

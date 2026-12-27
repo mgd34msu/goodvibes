@@ -670,7 +670,7 @@ class CalendarScreen extends PagesScreen<Page> {
 
   private connect(again: CalendarAccount | undefined): void {
     const { account } = this;
-    const problem = calendarAccountProblem(account);
+    const problem = calendarAccountProblem(account, this.calendars?.accounts ?? []);
     if (problem !== undefined) {
       this.say(failedNotice(problem));
       return;

@@ -15,6 +15,7 @@ import {
   MAIL_PROVIDERS,
   mailAccountAgain,
   mailAccountProblem,
+  mailUserHelp,
   NEW_AWAITED_MAIL,
   passwordHelp,
   REMOVING_MAILBOX,
@@ -97,7 +98,7 @@ class MailboxesScreen extends PagesScreen<Page> {
 
   private connect(again: MailAccount | undefined): void {
     const { draft } = this;
-    const problem = mailAccountProblem(draft);
+    const problem = mailAccountProblem(draft, this.mailboxes?.accounts ?? []);
     if (problem !== undefined) {
       this.say(failedNotice(problem));
       return;
@@ -271,6 +272,13 @@ class MailboxesScreen extends PagesScreen<Page> {
               this.field(
                 { id: 'smtp', label: 'SMTP server', value: draft.smtpHost, help: SMTP_SERVER_HELP, whenEmpty: 'to send mails' },
                 (smtpHost) => this.fill({ smtpHost }),
+              ),
+              this.field(
+                {
+                  id: 'user', label: 'User name', value: draft.user, help: mailUserHelp(draft.id !== undefined),
+                  whenEmpty: draft.id ? 'stays' : 'the email address',
+                },
+                (user) => this.fill({ user }),
               ),
               this.field(
                 {

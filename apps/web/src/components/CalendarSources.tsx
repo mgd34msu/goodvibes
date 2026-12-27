@@ -97,7 +97,7 @@ export function CalendarSources({ client, changes, accounts, withoutAccount, fee
   const setAccount = (next: CalendarAccountDraft): void => setTyped({ account: next });
   const setFeed = (next: TypedCalendarSource['feed']): void => setTyped({ feed: next });
   const isCalDav = account.provider === 'caldav';
-  const accountProblem = calendarAccountProblem(account);
+  const accountProblem = calendarAccountProblem(account, accounts);
   /** It is one that is connected already. */
   const isChange = account.id !== undefined;
 

@@ -267,8 +267,11 @@ export const calendarAccountAgain = ({ id, label, provider, emailOrUser, caldavU
   ...EMPTY_CALENDAR_ACCOUNT, ...(provider === 'caldav' ? { id } : {}), label, provider, user: emailOrUser, url: caldavUrl,
 });
 
-/** What keeps a calendar from being connected. */
-export function calendarAccountProblem({ label, provider, user, url, tokens }: CalendarAccountDraft): string | undefined {
+/** What keeps a calendar from being connected, or changed. `connected` are those there are. */
+export function calendarAccountProblem(
+  { id, label, provider, user, url, tokens }: CalendarAccountDraft, connected: ReadonlyArray<Pick<CalendarAccount, 'id'>>,
+): string | undefined {
+  if (id !== undefined && !connected.some((account) => account.id === id)) return 'This calendar is not connected any more';
   if (!label.trim()) return 'Enter a name for it';
   if (!user.trim()) return 'Enter your email address or user name there';
   if (provider !== 'caldav') return tokensProblem(tokens);
@@ -282,7 +285,11 @@ export async function connectCalendar(client: Caller, { id, label, provider, use
     provider,
     emailOrUser: user.trim(),
     ...(provider === 'caldav'
-      ? { caldavUrl: url.trim(), ...(password.trim() ? { credentials: { username: user.trim(), password: password.trim() } } : {}) }
+      ? {
+          caldavUrl: url.trim(),
+          // Of a connected one the user name stays, which can be another one than the address.
+          ...(password.trim() ? { credentials: { ...(id === undefined ? { username: user.trim() } : {}), password: password.trim() } } : {}),
+        }
       : signInWith(provider, tokens)),
   });
 }

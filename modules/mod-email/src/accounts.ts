@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { onlySaysWhere, partHasLineBreak, partsNotRead, type OutsideKey } from '@goodvibes/contracts';
+import { onlySaysWhere, partHasLineBreak, partsNotRead, wholeSignIn, type OutsideKey } from '@goodvibes/contracts';
 import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
@@ -369,7 +369,10 @@ export class EmailAccountRegistry {
 
       // Inside the savepoint: when the sign-in can't be saved, the account stays as it was too.
       if (input.credentials) {
-        this.storeCredentials(id, input.credentials);
+        const isSameUser = existing?.provider === input.provider && existing.emailAddress.trim().toLowerCase() === emailAddress.toLowerCase();
+        this.storeCredentials(id, input.provider === 'imap-smtp'
+          ? wholeSignIn(input.credentials, isSameUser ? this.readRawCredentials(id) : undefined, emailAddress)
+          : input.credentials);
         hasNewKeys = true;
       }
       this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);

@@ -123,6 +123,14 @@ const EXAMPLES: Readonly<Record<string, string>> = {
 export const hasToLookLike = (addressKey: string): string =>
   `The ${nameOf(addressKey)} has to look like ${EXAMPLES[addressKey] ?? `https://${(serviceOf(addressKey)?.[1] ?? 'server').toLowerCase().replaceAll(' ', '')}.example.com`}.`;
 
+/** A sign-in with a password as it is saved: what isn't given stays as it was, and a user name nobody ever gave is the address. */
+export function wholeSignIn<T extends { readonly username?: string | undefined; readonly password?: string | undefined }>(
+  given: T, saved: T | null | undefined, address: string,
+): T {
+  const password = given.password?.trim() ? given.password : saved?.password;
+  return { ...given, username: given.username?.trim() || saved?.username || address.trim(), ...(password ? { password } : {}) };
+}
+
 const SIGN_IN_PARTS: Readonly<Record<string, string>> = {
   username: 'user name',
   password: 'password',

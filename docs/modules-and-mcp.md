@@ -60,6 +60,10 @@ GitHub needs no module. It can also be a GitHub Enterprise Server or a company's
 | `mod-homeassistant` | `@goodvibes/mod-homeassistant` | The devices Home Assistant knows, by their rooms, with a switch at each that is only on or off, and every other action of Home Assistant by its name. They are under Personal in the web app and under Settings, Workspace in the terminal; the agent sees them and runs actions too. What can open, unlock or switch off something that protects your home, such as a lock, a garage door, an alarm, a scene or a script, the agent runs only when you approved exactly that on its card. Where your autonomy level shows no card, run it yourself there, under **Something Else** in the web app or **Run another action** in the terminal. Connect it with its address and an access token you make there; only one of an administrator can tell the rooms |
 | `mod-payments` | `@goodvibes/mod-payments` | Payment cards with their CVV, stored encrypted, and [purchases](autonomy-and-permissions.md#purchases) by the agent within the limit you set per card |
 
+#### Changing a Mail or Calendar Server
+
+When your mailbox or CalDAV calendar moves to another server, or gets another password, choose **Change Server or Password** at it in the web app, or **Change its server or password** in the terminal. A password you leave empty stays as it is and works at the new server too. In place of the password you can enter where it is kept, such as `op://Private/Mail/password`. GoodVibes tries a new calendar address right away, and an address or password the server refuses is told in the form.
+
 #### Signing In to Google and Microsoft
 
 A mailbox or calendar at Google or Microsoft takes a refresh token, the client ID it was made for, and the client secret if that client has one. With them GoodVibes keeps itself signed in. An access token alone runs out after about an hour. When a sign-in has ended, both apps say so at the account, and **Sign In Again** takes the new values without losing the mails and events that are there.

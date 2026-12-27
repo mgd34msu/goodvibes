@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import {
   awaitedMailProblem, awaitedMailText, connectMailbox, EMPTY_MAIL_ACCOUNT, forgetAwaitedMail, howAwaitedMailStands, IMAP_SERVER_HELP, MAIL_PROVIDERS,
-  mailAccountAgain, mailAccountProblem, NEW_AWAITED_MAIL, passwordHelp, REMOVING_MAILBOX, SMTP_SERVER_HELP, waitForMail,
+  mailAccountAgain, mailAccountProblem, mailUserHelp, NEW_AWAITED_MAIL, passwordHelp, REMOVING_MAILBOX, SMTP_SERVER_HELP, waitForMail,
   type AwaitedMail, type AwaitedMailDraft, type MailAccount, type MailAccountDraft, type MailAccounts,
 } from '@goodvibes/client-runtime';
 import { countOf, type Reading } from '../lib/readings.ts';
@@ -27,7 +27,7 @@ function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChange
   const [draft, setDraft] = useTypedPlace('typed.mail.account', EMPTY_MAIL_ACCOUNT, ({ provider }) => ({ ...EMPTY_MAIL_ACCOUNT, provider }));
   const [toRemove, setToRemove] = useState<MailAccount>();
   const formRef = useRef<HTMLDivElement>(null);
-  const problem = mailAccountProblem(draft);
+  const problem = mailAccountProblem(draft, accounts);
   /** It is one that is connected already. */
   const isChange = draft.id !== undefined;
   const field = (part: Exclude<keyof MailAccountDraft, 'id' | 'provider' | 'tokens'>, name: string, example?: string, help?: string) => (
@@ -70,6 +70,7 @@ function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChange
           <>
             {field('imapHost', 'IMAP server', 'imap.example.com', IMAP_SERVER_HELP)}
             {field('smtpHost', 'SMTP server, to send mails', 'smtp.example.com', SMTP_SERVER_HELP)}
+            {field('user', 'User name', undefined, mailUserHelp(isChange))}
             {field('password', 'Password or app password', undefined, passwordHelp(isChange))}
           </>
         ) : <TokenFields provider={draft.provider} tokens={draft.tokens} onChange={(tokens) => setDraft({ ...draft, tokens })} />}

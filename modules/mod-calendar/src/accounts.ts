@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
-import { onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, type OutsideKey } from '@goodvibes/contracts';
+import { onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, wholeSignIn, type OutsideKey } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
@@ -345,6 +345,12 @@ function assertExactPathname(url: string, expectedPathname: string, label: strin
   return parsed.toString();
 }
 
+type AccountUser = Pick<CalendarAccountRecord, 'provider' | 'emailOrUser'>;
+
+/** The sign-in that is saved with one fits the other too. */
+export const isSameUser = (a: AccountUser, b: AccountUser): boolean =>
+  a.provider === b.provider && a.emailOrUser.trim().toLowerCase() === b.emailOrUser.trim().toLowerCase();
+
 export class CalendarAccountRegistry {
   private readonly inflightRefresh = new Map<string, Promise<string>>();
   private readonly accountGen = new Map<string, number>();
@@ -463,7 +469,9 @@ export class CalendarAccountRegistry {
         now,
       );
       if (input.credentials) {
-        this.storeCredentials(id, input.credentials);
+        this.storeCredentials(id, input.provider === 'caldav'
+          ? wholeSignIn(input.credentials, existing && isSameUser(existing, input) ? this.readRawCredentials(id) : undefined, input.emailOrUser)
+          : input.credentials);
         hasNewKeys = true;
       }
       this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
@@ -702,6 +710,11 @@ export class CalendarAccountRegistry {
       },
       unresolvedFields,
     };
+  }
+
+  /** Without waiting for the password, which another password manager can keep. */
+  async userNameOf(id: string): Promise<string | undefined> {
+    return this.resolveCredentialFieldAsync((await this.readRawCredentialsAsync(id))?.username);
   }
 
   async readCredentialsAsync(id: string): Promise<CalendarAccountCredentials | null> {

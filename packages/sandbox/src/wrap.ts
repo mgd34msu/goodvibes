@@ -1371,7 +1371,7 @@ export function wrapContainedCommand(
               ...[...new Set([
                 ...[...boundGitFolders, ...boundSubmodules].flatMap((git) => [...git.fixed, ...(git.rebase && existsSync(git.rebase) ? [git.rebase] : []), ...othersIn(git).flatMap(closedInWorktree)]),
                 // In a folder of the command's own, nothing else shows it that.
-                ...closedInGit.filter((path) => { const st = pathEntryLstat(path); return st !== null && (st.isFile() || st.isDirectory()); }),
+                ...closedInGit.filter((path) => { const st = pathEntryLstat(path); return st?.isFile() || st?.isDirectory(); }),
               ])].flatMap((path) => ['--ro-bind', path, path]),
             ])),
         ...mountsOf(cwdIsNestedReadOnly ? [] : [cwdIsReadOnly ? '--ro-bind' : '--bind', realCwd, realCwd]),

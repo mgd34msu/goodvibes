@@ -7,12 +7,11 @@ import {
   sshRunState,
   startSshCommand,
   stopSshCommand,
-  trustKeyAndRun,
   wholeSshOutput,
   type GoodVibesClient,
   type SshRunWindow,
 } from '@goodvibes/client-runtime';
-import type { SshRun } from '@goodvibes/contracts/ssh-runs';
+import type { SshHostKey, SshRun } from '@goodvibes/contracts/ssh-runs';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { usePlaceState } from '../lib/page-place.ts';
 import { saveFile } from '../lib/save-file.ts';
@@ -73,13 +72,14 @@ function RunOutput({ client, isConnected, run, onSave, onProblem }: {
   );
 }
 
-export function SshCommands({ client, isConnected, hosts, runs, onKeyChange, onNotify }: {
+export function SshCommands({ client, isConnected, hosts, runs, onTrustAndRun, onForgetKey, onNotify }: {
   readonly client: GoodVibesClient;
   readonly isConnected: boolean;
   readonly hosts: ReadonlyArray<{ readonly id: string; readonly label: string }>;
   readonly runs: readonly SshRun[];
-  /** The key of a host was trusted here, or its old one forgotten. */
-  readonly onKeyChange: (hostId: string) => void;
+  /** Hands over the command that runs now; the agent runs its own again itself. */
+  readonly onTrustAndRun: (run: SshRun, hostKey: SshHostKey, use: (next: SshRun | undefined) => void) => Promise<unknown>;
+  readonly onForgetKey: (hostId: string, hostKey: SshHostKey) => Promise<unknown>;
   readonly onNotify: Notify;
 }) {
   const [now, setNow] = useState(Date.now);
@@ -92,7 +92,8 @@ export function SshCommands({ client, isConnected, hosts, runs, onKeyChange, onN
     setOpen(undefined);
     setCommand('');
   });
-  const host = hosts.find(({ id }) => id === hostId) ?? hosts[0];
+  // A command that was typed for a host that is removed meanwhile, here or in another window, must not go to the next one
+  const host = hosts.find(({ id }) => id === hostId) ?? (command === '' ? hosts[0] : undefined);
 
   useLayoutEffect(() => {
     setNow(Date.now());
@@ -118,16 +119,30 @@ export function SshCommands({ client, isConnected, hosts, runs, onKeyChange, onN
 
   return (
     <>
-      {host && (
+      {hosts.length > 0 && (
         <form className="gv-row" onSubmit={(event) => { event.preventDefault(); void start(); }}>
-          <select className="gv-select" aria-label="SSH host for the command" value={host.id} onChange={(e) => setHostId(e.target.value)}>
+          <select className="gv-select" aria-label="SSH host for the command" value={host?.id ?? ''} onChange={(e) => setHostId(e.target.value)}>
+            {!host && <option value="">Choose a host</option>}
             {hosts.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
           </select>
-          <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Command for the SSH host" placeholder="uptime" value={command} onChange={(e) => setCommand(e.target.value)} />
-          <button type="submit" className="gv-btn" disabled={isStarting || !command.trim()}>Run</button>
+          <input
+            className="gv-input gv-mono"
+            style={{ flex: 1 }}
+            aria-label="Command for the SSH host"
+            placeholder="uptime"
+            value={command}
+            onChange={(e) => {
+              // It stays with this host when another one comes first in the list
+              if (host) setHostId(host.id);
+              setCommand(e.target.value);
+            }}
+          />
+          <button type="submit" className="gv-btn" disabled={!host || isStarting || !command.trim()}>Run</button>
         </form>
       )}
+      {hosts.length > 0 && !host && <div className="gv-muted" role="status" style={{ fontSize: 12 }}>The host this command was for was removed.</div>}
       {runs.map((run) => {
+        const { hostKey } = run;
         const isOpen = run.id === open;
         return (
           <div key={run.id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -135,7 +150,7 @@ export function SshCommands({ client, isConnected, hosts, runs, onKeyChange, onN
               <div style={{ minWidth: 0, fontSize: 12 }}>
                 <div className="gv-mono gv-truncate" title={run.command}>{run.command}</div>
                 <div className="gv-muted" style={{ overflowWrap: 'anywhere' }}>
-                  {run.host}{run.sessionId === undefined ? '' : ' · started by the agent'} · {run.hostKey ? 'Nothing was run.' : sshRunState(run, now)}
+                  {run.host}{run.sessionId === undefined ? '' : ' · started by the agent'} · {hostKey ? 'Nothing was run.' : sshRunState(run, now)}
                 </div>
               </div>
               <div className="gv-row">
@@ -151,22 +166,19 @@ export function SshCommands({ client, isConnected, hosts, runs, onKeyChange, onN
                   : <button type="button" className="gv-btn" aria-label={`Stop ${run.command}`} disabled={run.state === 'stopping'} onClick={() => void ask((c) => stopSshCommand(c, run.id))}>Stop</button>}
               </div>
             </div>
-            {run.hostKey && (
+            {hostKey && (
               <SshHostKeyNote
-                ask={ask}
-                hostId={run.hostId}
                 host={run.host}
-                hostKey={run.hostKey}
+                hostKey={hostKey}
                 trustLabel={run.sessionId === undefined ? 'Trust this key and run it' : 'Trust this key'}
-                onTrust={() => ask((c) => trustKeyAndRun(c, run), (next) => {
-                  onKeyChange(run.hostId);
+                onTrust={() => onTrustAndRun(run, hostKey, (next) => {
                   if (next) setOpen(next.id);
                   else onNotify(`${run.host} is known by this key now, and the agent can run its command again`, 'success');
                 })}
-                onForgotten={() => onKeyChange(run.hostId)}
+                onForget={() => onForgetKey(run.hostId, hostKey)}
               />
             )}
-            {isOpen && !run.hostKey && (
+            {isOpen && !hostKey && (
               <RunOutput
                 client={client}
                 isConnected={isConnected}

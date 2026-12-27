@@ -7,7 +7,7 @@ import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runt
 import type { ReadPart, WhyRead } from './readings.ts';
 import { isPasskeyMissing } from './step-up-rpc.ts';
 
-const PARTS = ['calendar', 'checkins', 'payments', 'purchases', 'profile'] as const;
+const PARTS = ['calendar', 'checkins', 'payments', 'purchases', 'profile', 'sshHosts'] as const;
 
 type ChangedPart = (typeof PARTS)[number];
 
@@ -18,6 +18,7 @@ const TOLD: Readonly<Record<ChangedPart, (state: ClientRuntimeState) => number |
   payments: (state) => state.listChanges?.payments,
   purchases: (state) => state.purchaseChanges,
   profile: (state) => state.listChanges?.owner,
+  sshHosts: (state) => state.listChanges?.sshHosts,
 };
 
 export class OwnChanges {

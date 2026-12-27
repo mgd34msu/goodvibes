@@ -54,6 +54,8 @@ const TRANSITION_ID_RE = /^[0-9]{1,10}$/;
 const MAX_NAME_CHARS = 255;
 /** The most entries of a list about a project that Jira gives at once. */
 const PAGE_ENTRIES = 200;
+/** What the cursor of a page begins with when it belongs to `jqlIfRefused`. */
+const IF_REFUSED = 'ifRefused:';
 /** What Jira calls the field for the short name of an epic. On a server of one's own there is no epic without it. */
 const EPIC_NAME = 'com.pyxis.greenhopper.jira:gh-epic-label';
 const MAX_JIRA_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -220,22 +222,27 @@ export class JiraTrackerService {
     return [...(await this.pageOfIssues(input)).items];
   }
 
-  /** One page of what the search finds, `maxResults` of it. Without that and a cursor, all of it. */
+  /**
+   * One page of what the search finds, `maxResults` of it. Without that and a cursor, all of it. When Jira doesn't take
+   * `jql`, it is what `jqlIfRefused` finds.
+   */
   async pageOfIssues(input: {
     readonly jql: string;
+    readonly jqlIfRefused?: string | undefined;
     readonly maxResults?: number | undefined;
     readonly cursor?: string | undefined;
   }): Promise<ListPage<JiraIssueRecord>> {
+    const { jqlIfRefused } = input;
     const maxResults = Math.max(1, Math.min(100, Math.floor(Number.isFinite(input.maxResults) ? input.maxResults! : 100)));
     const isOwnServer = await this.isOwnServer();
-    return readListPage(input.cursor ?? (input.maxResults === undefined ? undefined : ''), async (cursor) => {
+    const readPage = async (jql: string, cursor: string): Promise<ListPage<JiraIssueRecord>> => {
       if (isOwnServer && !/^\d{0,9}$/.test(cursor)) throw new Error('Invalid cursor for the issues of Jira');
       const startAt = Number(cursor);
       const data = await this.request<unknown>(isOwnServer ? '/rest/api/2/search' : '/rest/api/3/search/jql', {
         method: 'POST',
         onlyReads: true,
         body: {
-          jql: input.jql.trim(), maxResults, fields: ['summary', 'status'], ...(isOwnServer ? { startAt } : cursor ? { nextPageToken: cursor } : {}),
+          jql: jql.trim(), maxResults, fields: ['summary', 'status'], ...(isOwnServer ? { startAt } : cursor ? { nextPageToken: cursor } : {}),
         },
       });
       const answer = isRecord(data) ? data : {};
@@ -257,6 +264,18 @@ export class JiraTrackerService {
           ? (issues.length > 0 && next < Number(answer['total']) ? String(next) : undefined)
           : answer['isLast'] !== true && typeof answer['nextPageToken'] === 'string' ? answer['nextPageToken'] : undefined,
       };
+    };
+    return readListPage(input.cursor ?? (input.maxResults === undefined ? undefined : ''), async (cursor) => {
+      if (jqlIfRefused === undefined) return readPage(input.jql, cursor);
+      if (!cursor.startsWith(IF_REFUSED)) {
+        try {
+          return await readPage(input.jql, cursor);
+        } catch (err) {
+          if (cursor !== '' || !isRefusal(err, 400)) throw err;
+        }
+      }
+      const page = await readPage(jqlIfRefused, cursor.slice(IF_REFUSED.length));
+      return page.nextCursor === undefined ? page : { ...page, nextCursor: `${IF_REFUSED}${page.nextCursor}` };
     }, (issue) => issue.id);
   }
 
@@ -421,9 +440,10 @@ export function createJiraTrackerModule(
       ctx.registerRpc({
         method: 'jira.issues.search',
         riskClass: 'network',
-        description: 'Search Jira issues with JQL: all that match, or maxResults at a time with cursor (empty for the first page, then nextCursor)',
+        description: 'Search Jira issues with JQL: all that match, or maxResults at a time with cursor (empty for the first page, then nextCursor). When Jira refuses jql, jqlIfRefused is searched',
         inputSchema: z.object({
           jql: z.string().trim().min(1).max(4_096),
+          jqlIfRefused: z.string().trim().min(1).max(8_192).optional(),
           maxResults: z.number().int().min(1).max(100).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),

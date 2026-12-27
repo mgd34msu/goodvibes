@@ -1,39 +1,48 @@
 /** Loads the SSH hosts, and says why they aren't there when they can't be read. */
-import { useState } from 'react';
-import type { SshHost } from '@goodvibes/contracts/ssh-runs';
+import { useMemo, useState } from 'react';
+import type { SshHostInList } from '@goodvibes/contracts/ssh-runs';
+import { OwnChanges } from '../lib/own-changes.ts';
 import { countOf, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SshHosts } from './SshHosts.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 
-export function SshPage({ client, call, isConnected, onNotify }: ScreenPart) {
-  const [hosts, setHosts] = useState<readonly SshHost[]>([]);
-  const { readings, read } = useReadings(client);
+export function SshPage({ client, call, isConnected, changes, onNotify }: ScreenPart & {
+  /** Another number whenever a host was added, changed or removed, or its key was shown or decided on. */
+  readonly changes: number | undefined;
+}) {
+  const [hosts, setHosts] = useState<readonly SshHostInList[]>([]);
+  const own = useMemo(() => new OwnChanges(client), [client]);
+  const { readings, load: loadPart } = useReadings(client);
   const { tellError } = useClientCalls(client, onNotify, () => setHosts([]));
-  const reading = readings['hosts'];
-  const load = (why: WhyRead): Promise<void> => (
-    read<{ readonly hosts: readonly SshHost[] }>('hosts', 'ssh.hosts.list', {}, (answer) => setHosts(answer.hosts), why)
-  );
-  useReadingByItself(client, isConnected, undefined, (why) => void load(why));
+  const reading = readings['sshHosts'];
+  const load = (why: WhyRead): void => void loadPart('sshHosts', own.reading('sshHosts', why, async (from, isNewest) => {
+    const answer = await from.call<{ readonly hosts: readonly SshHostInList[] }>('ssh.hosts.list', {});
+    if (!isNewest()) return false;
+    setHosts(answer.hosts);
+    return true;
+  }), why);
+  useReadingByItself(client, isConnected, changes, load);
 
   if (reading?.isOff) {
     return (
-      <SwitchedOff client={client} call={call} moduleId="mod-ssh" onOn={() => void load({ isByPerson: true })} onError={tellError}>
+      <SwitchedOff client={client} call={call} moduleId="mod-ssh" onOn={() => load({ isByPerson: true })} onError={tellError}>
         Work on other computers over SSH is switched off.
       </SwitchedOff>
     );
   }
   return (
     <>
-      <ReadingLine reading={reading} what="The SSH hosts" onLoad={() => void load({ isByPerson: true })} />
+      <ReadingLine reading={reading} what="The SSH hosts" onLoad={() => load({ isByPerson: true })} />
       {client && reading?.isShown && (
         <SshHosts
           client={client}
           isConnected={isConnected}
           hosts={hosts}
+          own={own}
           heading={`SSH Hosts${countOf(hosts.length)} and Commands`}
-          onChanged={() => load({ isChanged: true })}
+          onHosts={setHosts}
           onNotify={onNotify}
         />
       )}

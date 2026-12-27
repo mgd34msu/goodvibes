@@ -59,6 +59,7 @@ export * from './checkpoints.ts';
 export * from './handoff-bundle.ts';
 export * from './multi-repo-checkpoints.ts';
 export * from './checkpoint-folders.ts';
+export { findCommits } from './commits-here.ts';
 export { mergeWorktreeBranch } from './merging.ts';
 export { listFilesWithGit } from './project-files.ts';
 export { restoreHiddenCheckpoint } from './restore.ts';
@@ -2012,6 +2013,8 @@ export async function unstageHunkChanges(cwd: string, patch: string, containment
  */
 export function createVcsGitModule(options?: {
   readonly forgeAddresses?: (() => ForgeAddresses) | undefined;
+  /** The number of the next checkpoint of a chat. An app can only count those that are still there. */
+  readonly nextCheckpointNumber?: ((sessionId: string) => number) | undefined;
 } & UserCommitOptions & VcsContainmentOptions): GoodVibesModule {
   const containment = pickContainment(options);
   const commits = new UserCommits(containment, options ?? {});
@@ -2156,7 +2159,8 @@ export function createVcsGitModule(options?: {
         description: 'Create a hidden-ref checkpoint without polluting branch history',
         inputSchema: z.object({ cwd: z.string().min(1), sessionId: z.string().min(1), turnNumber: z.number().int().nonnegative(), label: z.string().optional() }),
         handler: async (input) => {
-          const cp = await createHiddenCheckpoint({ ...containment, ...input });
+          const turnNumber = options?.nextCheckpointNumber?.(input.sessionId) ?? input.turnNumber;
+          const cp = await createHiddenCheckpoint({ ...containment, ...input, turnNumber });
           // Single canonical `checkpoint.created` commit via module context (`EventSink`).
           ctx.publishEvent({ type: 'checkpoint.created', checkpoint: cp }, input.sessionId);
           return cp;

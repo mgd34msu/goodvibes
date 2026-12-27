@@ -170,6 +170,7 @@ import { forgeAddresses } from './forge-addresses.ts';
 import { goBack, leaveEntryToVersionBefore } from './going-back.ts';
 import { getReadyForPages } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
+import { CheckpointLists } from './checkpoint-lists.ts';
 import { CutOffWork } from './cut-off-work.ts';
 import { DeviceNotices } from './device-notices.ts';
 import { DeviceRequests } from './device-requests.ts';
@@ -1690,6 +1691,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     let programConversations: ProgramConversations | undefined;
     let programAdditions: ProgramAdditions | undefined;
     let leftCalls: LeftCalls | undefined;
+    let checkpointLists: CheckpointLists | undefined;
     // Assemble typed DaemonContext shared cleanly across MCP manager, Turn pipeline, RPC modules, and HTTP router
     const daemonCtx: DaemonContext = {
       version: DAEMON_VERSION,
@@ -1746,6 +1748,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       get leftCalls() {
         return (leftCalls ??= new LeftCalls(daemonCtx));
+      },
+      get checkpointLists() {
+        return (checkpointLists ??= new CheckpointLists(daemonCtx));
       },
       nextMessages,
       modelChoices,

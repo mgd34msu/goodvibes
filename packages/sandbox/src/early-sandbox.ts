@@ -10,6 +10,7 @@
  */
 import { readFileSync, statSync } from 'node:fs';
 import { unrefTimer } from '@goodvibes/contracts';
+import { isEnding } from './let-finish.ts';
 import type { EarlyStart } from './mounts.ts';
 
 export type EarlyProcess = Bun.Subprocess<'pipe', 'pipe', 'pipe'>;
@@ -76,7 +77,14 @@ export function useEarlySandbox(early: EarlyStart, cwd: string, env: Readonly<Re
 }
 
 /** For when this command has ended. `start` starts a program whose input stays open. */
-export function prepareEarlySandbox({ cmd, begin }: EarlyStart, start: (cmd: readonly string[]) => EarlyProcess): void {
+export function prepareEarlySandbox(early: EarlyStart, start: (cmd: readonly string[]) => EarlyProcess): void {
+  // While GoodVibes itself ends, it waits for everything that it has started.
+  if (isEnding()) return;
+  // What the command has said goes out first.
+  setImmediate(() => prepare(early, start));
+}
+
+function prepare({ cmd, begin }: EarlyStart, start: (cmd: readonly string[]) => EarlyProcess): void {
   if (waiting && isFor(waiting, cmd) && isRunning(waiting.proc)) return;
   // One without a network, say, would be of no use to the commands that have one.
   if (waiting) letGo(waiting);

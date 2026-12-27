@@ -398,8 +398,8 @@ export async function runContained(
     void proc.exited.finally(() => {
       hasFinished(mark);
       servers?.end();
-      // What the command has said goes out first.
-      if (early) setImmediate(() => prepareEarlySandbox(early, startEarlySandbox));
+      // After one that was stopped, GoodVibes itself may be about to end.
+      if (early && !aborted) prepareEarlySandbox(early, startEarlySandbox);
     });
 
     const readerKillController = new AbortController();

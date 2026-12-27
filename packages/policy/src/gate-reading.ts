@@ -401,14 +401,31 @@ const MAX_INPUT_DEPTH = 500;
 
 /** `["-H", "Authorization:", "Bearer …"]`: the value comes in what follows. */
 const HEADER_WITHOUT_VALUE = /\b(?:(?:proxy-)?authorization|(?:set-)?cookie)\s*:\s*$/i;
+const PRIVATE_KEY_BEGINS = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY/;
+const PRIVATE_KEY_ENDS = '-----END ';
+
+/** How far a list has been read, with all lists in it. */
+interface ListReading {
+  /** A private key comes line by line, and its end hasn't come yet. */
+  isInPrivateKey: boolean;
+}
+
+/** Goes on to the next text of a list and says whether it is a line of a private key that began in one before it. */
+function isKeyLine(text: string, list: ListReading): boolean {
+  const wasInKey = list.isInPrivateKey;
+  const end = text.lastIndexOf(PRIVATE_KEY_ENDS);
+  list.isInPrivateKey = PRIVATE_KEY_BEGINS.test(end === -1 ? text : text.slice(end)) || (wasInKey && end === -1);
+  return wasInKey;
+}
 
 /**
- * The input with the values of its key, password and card fields masked, also inside JSON kept as text, and every number
- * that is a secret.
+ * The input with the values of its key, password and card fields masked, also inside JSON kept as text, every number that
+ * is a secret, and every line of a private key in a list.
  */
-function maskSensitiveFields(value: unknown, secretValues: readonly string[], depth = 0): unknown {
+function maskSensitiveFields(value: unknown, secretValues: readonly string[], depth = 0, list?: ListReading): unknown {
   if (depth > MAX_INPUT_DEPTH) throw new RangeError('Nested too deeply');
   if (typeof value === 'string') {
+    if (list && isKeyLine(value, list)) return MASKED_FIELD;
     const trimmed = value.trim();
     if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return value;
     let parsed: unknown;
@@ -426,6 +443,7 @@ function maskSensitiveFields(value: unknown, secretValues: readonly string[], de
   }
   if (value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) {
+    const reading = list ?? { isInPrivateKey: false };
     let isBehindHeader = false;
     return value.map((entry: unknown) => {
       if (isBehindHeader) {
@@ -433,7 +451,7 @@ function maskSensitiveFields(value: unknown, secretValues: readonly string[], de
         if (redactLocalText(header, secretValues) !== header) return MASKED_FIELD;
       }
       isBehindHeader ||= typeof entry === 'string' && HEADER_WITHOUT_VALUE.test(entry);
-      return maskSensitiveFields(entry, secretValues, depth + 1);
+      return maskSensitiveFields(entry, secretValues, depth + 1, reading);
     });
   }
   const entries = Object.entries(value);
@@ -442,7 +460,7 @@ function maskSensitiveFields(value: unknown, secretValues: readonly string[], de
   return Object.fromEntries(entries.map(([key, entry]) => {
     const name = normalizeKeyToken(key);
     const hide = SENSITIVE_STRUCTURED_KEY_TOKENS.has(name) || (namesSecret && SIBLING_VALUE_FIELD_TOKENS.has(name));
-    return [key, hide && hasNonEmptySensitiveValue(entry) ? MASKED_FIELD : maskSensitiveFields(entry, secretValues, depth + 1)];
+    return [key, hide && hasNonEmptySensitiveValue(entry) ? MASKED_FIELD : maskSensitiveFields(entry, secretValues, depth + 1, list)];
   }));
 }
 

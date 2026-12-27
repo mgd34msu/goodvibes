@@ -20,7 +20,7 @@ import {
   type RunningHook,
   type RunningHooksAnswer,
 } from '@goodvibes/contracts/hook-runs';
-import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, isRead, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { quietly } from '../lib/step-up-rpc.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
@@ -220,9 +220,7 @@ export function HooksPanel({ client, isConnected, changes, onNotify, onModuleOff
     'hooks', 'hooks.list', {}, ({ rules }) => setHooks(rules), why,
   );
   useReadingByItself(client, isConnected, changes, (why) => void load(why));
-  useEffect(() => {
-    if (reading?.isOff) onModuleOff();
-  }, [reading]);
+  useModuleOff(reading, onModuleOff);
 
   return (
     <div className="gv-dest-grid">

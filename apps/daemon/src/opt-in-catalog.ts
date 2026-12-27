@@ -76,6 +76,7 @@ import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
 import { STATIC_MANIFESTS } from './opt-in-manifests.ts';
 import { passkeyHolder } from './passkey-gate.ts';
 import { workflowStarters } from './workflow-starters.ts';
+import { workingFolder } from './working-copies.ts';
 
 const BROWSER_SECRET_KEY_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -1170,6 +1171,7 @@ export function createDefaultOptInCatalog(deps: {
         ...(deps.onWorkflowsReady ? { onReady: deps.onWorkflowsReady } : {}),
         autoResumeInterrupted: deps.autoResumeInterruptedWorkflows ?? true,
         whenToolsReady: deps.whenToolsReady,
+        isEnding: deps.isEnding,
       });
     }),
     entry('mod-browser', async () => {
@@ -1218,6 +1220,7 @@ export function createDefaultOptInCatalog(deps: {
         })();
         return [...new Set(rawRoots.map((r) => resolve(r)))].sort((a, b) => a.localeCompare(b));
       };
+      const { dataDir } = deps;
       const skillOpts = {
         isKeySaved: hasVaultKey,
         isNonOwnerSession: deps.isNonOwnerSession,
@@ -1231,7 +1234,10 @@ export function createDefaultOptInCatalog(deps: {
         projectOf: deps.projectFolderOf,
         projectFor: deps.projectFolderFor,
         onProposalsChanged: deps.onSkillProposalsChanged,
-        ...(deps.dataDir ? { dataDir: deps.dataDir } : {}),
+        ...(dataDir ? {
+          dataDir,
+          folderForCommands: (sessionId: string, skillId: string, folder: string, signal?: AbortSignal) => workingFolder(dataDir, sessionId, skillId, folder, signal),
+        } : {}),
       };
       const skillsReg = new SkillRegistry(deps.db, skillOpts);
       const inner = createSkillsModule(skillsReg, skillOpts);

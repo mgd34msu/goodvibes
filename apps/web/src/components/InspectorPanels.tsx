@@ -32,7 +32,7 @@ import { DRIVER_IDS, firstChars, isAtWork, isBranchName, toBranchName, type Driv
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
 import { closeDesktopPreviewWindow, followDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, revealInFileManager } from '../lib/desktop-actions.ts';
-import { isLoopbackHostName, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
+import { isLoopbackHostName, isTauriDesktop, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import { useIsOnThisComputer } from '../lib/desktop-hosts.ts';
 import type { ParsedDiffHunk } from '../lib/diff-parser.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
@@ -241,7 +241,7 @@ export function InspectorPanels(props: {
   const [shownPreviewAddress, setShownPreviewAddress] = useState<string>();
   const isOnThisComputer = useIsOnThisComputer();
   const [previewWindowOpen, setPreviewWindowOpen] = useState(false);
-  useEffect(() => (isOnThisComputer ? followDesktopPreviewWindow(setPreviewWindowOpen) : undefined), [isOnThisComputer]);
+  useEffect(() => (isTauriDesktop() ? followDesktopPreviewWindow(setPreviewWindowOpen) : undefined), []);
   const [viewportMode, setViewportMode] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
   const [tunnelState, setTunnelState] = useState<PreviewTunnelState | 'idle'>('idle');
   const [tunnelPort, setTunnelPort] = useState<number | null>(null);
@@ -673,7 +673,12 @@ export function InspectorPanels(props: {
   const resolvedPreview = currentPreview ? resolvePreviewTunnelUrl(client, currentPreview.url) : null;
   const effectivePreviewUrl = resolvedPreview?.url ?? currentPreview?.url ?? '';
   const isRelayedPreview = resolvedPreview?.mode === 'relay-fetch';
+  const isPreviewElsewhere = resolvedPreview?.mode === 'own-address' || resolvedPreview?.mode === 'own-port';
+  /** What the desktop app can show in a window of its own. */
+  const previewWindowUrl = resolvedPreview?.mode === 'own-port' ? shownPreviewAddress : isOnThisComputer ? currentPreview?.url : undefined;
   const externalPreviewUrl = (() => {
+    // Only the app is let in at its own port, not the browser of this computer.
+    if (resolvedPreview?.mode === 'own-port') return '';
     if (resolvedPreview?.mode === 'own-address') return shownPreviewAddress ?? '';
     if (!effectivePreviewUrl || isRelayedPreview) return '';
     if (resolvedPreview?.tunneled && effectivePreviewUrl.startsWith('/')) {
@@ -1411,7 +1416,7 @@ export function InspectorPanels(props: {
                       <option key={p.id} value={p.url}>{p.title} ({p.url})</option>
                     ))}
                   </select>
-                  {currentPreview && currentPreviewTarget && !isRelayedPreview && resolvedPreview?.mode !== 'own-address' && (
+                  {currentPreview && currentPreviewTarget && !isRelayedPreview && !isPreviewElsewhere && (
                     <button
                       type="button"
                       className={`gv-btn ${tunnelState === 'open' || tunnelState === 'connecting' ? 'gv-btn-accent' : ''}`}
@@ -1447,8 +1452,8 @@ export function InspectorPanels(props: {
                       <ExternalLink size={14} />
                     </button>
                   )}
-                  {isOnThisComputer && currentPreview && (() => {
-                    const parsed = parseSafeDaemonUrl(currentPreview.url);
+                  {currentPreview && previewWindowUrl && (() => {
+                    const parsed = parseSafeDaemonUrl(previewWindowUrl);
                     const isLoopbackPreview = Boolean(
                       parsed
                       && (parsed.protocol === 'http:' || parsed.protocol === 'https:')
@@ -1462,7 +1467,7 @@ export function InspectorPanels(props: {
                           type="button"
                           className="gv-btn"
                           onClick={() => {
-                            void openDesktopPreviewWindow(currentPreview.url, currentPreview.title).then((ok) => {
+                            void openDesktopPreviewWindow(previewWindowUrl, currentPreview.title).then((ok) => {
                               if (!ok) onNotify('The window could not be opened', 'error');
                             });
                           }}
@@ -1533,11 +1538,11 @@ export function InspectorPanels(props: {
                       title={currentPreview.title}
                       viewportMode={viewportMode}
                     />
-                  ) : resolvedPreview?.at !== undefined ? (
+                  ) : isPreviewElsewhere ? (
                     <PreviewFromElsewhere
                       key={effectivePreviewUrl}
                       client={client}
-                      at={resolvedPreview.at}
+                      at={resolvedPreview?.at}
                       url={effectivePreviewUrl}
                       title={currentPreview.title}
                       viewportMode={viewportMode}

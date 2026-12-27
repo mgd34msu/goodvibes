@@ -57,7 +57,7 @@ export interface AskedAcpAgent {
 /** Asks an agent that was just started which conversations it has. It takes the agent over, and ends it. */
 export async function openAcpConversations({ program, name, signal }: AskedAcpAgent): Promise<StoredConversations> {
   const listeners = new Map<string, (update: Json) => void>();
-  const agent = new AskedProgram(program, {
+  const agent = new AskedProgram(program, name, {
     notice: (method, params) => {
       if (method === 'session/update') listeners.get(String(params['sessionId']))?.(asRecord(params['update']) ?? {});
     },

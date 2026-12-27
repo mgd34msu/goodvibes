@@ -105,6 +105,7 @@ import type { ProgramConversations } from './program-conversations.ts';
 import type { ProgramServers } from './program-servers.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
+import type { PreviewPipes } from './preview-pipes.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import type { ProjectPlaces } from './project-places.ts';
 import type { RunningHooks } from './running-hooks.ts';
@@ -544,6 +545,7 @@ export interface DaemonContext {
   readonly fleet: FleetCoordinator;
   readonly pluginHost: DaemonPluginHost;
   readonly pty: PtyManager;
+  readonly previewPipes: PreviewPipes;
   readonly runningHooks: RunningHooks;
   readonly exposure: ExposureTracker;
   /** What the pages of MCP tools want the agent to know. */

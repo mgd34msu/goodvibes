@@ -1,7 +1,7 @@
 /** What stands under a reply that failed: why, and a row for each thing that can be done about it. */
 import { classifyTurnFailure } from '@goodvibes/client-runtime/turn-failure';
 import { failureInWords } from '@goodvibes/contracts';
-import { sanitizeDisplayText } from './ansi-sanitize.ts';
+import { plainLines } from './ansi-sanitize.ts';
 import { stringToLine, type Line, type WayOn } from './cell-grid.ts';
 import { ansiWrap, getThemeTokens, hexToFgSgr, type TuiThemePalette } from './themes.ts';
 import type { TranscriptRow } from './wrap-cache.ts';
@@ -46,10 +46,14 @@ export function failedReplyRows(reply: FailedReply, theme: TuiThemePalette, isPl
   };
   const faint = tokens ? hexToFgSgr(tokens.textFaint) : '';
   const link = tokens ? `${hexToFgSgr(tokens.info)}\x1b[4m` : '';
+  const error = tokens ? hexToFgSgr(tokens.error, { bold: true }) : '';
   const ways = waysOn(reply);
+  // What a program said last keeps its lines.
+  const [reason = '', ...more] = plainLines(failureInWords(reply.reason)).filter((line) => line.trim());
   return [
     '',
-    `  ${ansiWrap(tokens ? hexToFgSgr(tokens.error, { bold: true }) : '', `✕ ${sanitizeDisplayText(failureInWords(reply.reason))}`)}`,
+    `  ${ansiWrap(error, `✕ ${reason.trim()}`)}`,
+    ...more.map((line) => `    ${ansiWrap(error, line)}`),
     ...ways.map(([way, label]) => row(`${ansiWrap(faint, '→')} ${ansiWrap(link, label)}`, way)),
     ...(ways.length > 0 ? [row(ansiWrap(faint, `Click ${ways.length > 1 ? 'one' : 'it'}, or press ${reply.key} and Enter`))] : []),
     '',

@@ -7,6 +7,8 @@ import { useOnChange } from './use-on-change.ts';
 export const LIST_PAGE_ROWS = 100;
 /** A long list is read again in pieces of this size: a phone takes in one of them without holding up what the person does. */
 const MAX_ROWS_PER_CALL = 200;
+/** The same where each call asks for the passkey anew. */
+const MAX_ROWS_PER_PASSKEY = 1_000;
 const TYPING_PAUSE_MS = 150;
 
 interface ListPage<T, A> {
@@ -28,11 +30,16 @@ export interface PagedList<T, A = undefined> extends ListPage<T, A> {
    * asked for meanwhile, so that this is not what the list shows.
    */
   readonly search: (query: string) => Promise<boolean>;
-  readonly loadMore: () => void;
+  /** Reads some more rows, `isByPerson` after a press. */
+  readonly loadMore: (isByPerson?: boolean) => void;
+  /** The same for who wants to know how it ended. The answer is that of `search`. */
+  readonly readOn: () => Promise<boolean>;
   /** Reads the list again from this row on, and some rows more, after something came in there. */
   readonly reloadFrom: (row: number) => Promise<void>;
   /** Reads the list again, as far as it was shown. The answer is that of `search`. */
   readonly reload: () => Promise<boolean>;
+  /** Shows what came of a change until the list is read again: a row that came in at its top, or one that went. Not for a search. */
+  readonly change: (rows: (before: readonly T[]) => readonly T[]) => void;
 }
 
 /** A list that the daemon hands out page by page, with a search field that looks through all of it. */
@@ -43,6 +50,8 @@ export function usePagedList<T extends { readonly id: string }, A = undefined>(
     page: { readonly query: string; readonly limit: number; readonly offset: number },
   ) => Promise<ListPage<T, A>>,
   onError: (err: unknown) => void,
+  /** Whether a call that is made now asks for the passkey. */
+  isAsking: () => boolean = () => false,
 ): PagedList<T, A> {
   const [query, setQueryText] = useState('');
   const [shown, setShown] = useState<ListPage<T, A> & { readonly query: string; readonly read: number }>(
@@ -50,8 +59,8 @@ export function usePagedList<T extends { readonly id: string }, A = undefined>(
   );
   const shownRef = useRef(shown);
   const queryRef = useRef('');
-  const latest = useRef({ client, readPage, onError });
-  latest.current = { client, readPage, onError };
+  const latest = useRef({ client, readPage, onError, isAsking });
+  latest.current = { client, readPage, onError, isAsking };
   // Counts up whenever the list on its way is no longer the one that is wanted
   const generation = useRef(0);
   /** How many rows are to be shown, which may be more than have come yet. */
@@ -92,7 +101,7 @@ export function usePagedList<T extends { readonly id: string }, A = undefined>(
     const known = rowsById(shownRef.current.items);
     let next = before;
     for (let calls = 1; ; calls += 1) {
-      const limit = Math.min(MAX_ROWS_PER_CALL, rowsWanted.current - next.read);
+      const limit = Math.min(latest.current.isAsking() ? MAX_ROWS_PER_PASSKEY : MAX_ROWS_PER_CALL, rowsWanted.current - next.read);
       const page = await read(from, { query: before.query, limit, offset: next.read });
       if (gen !== generation.current) return undefined;
       const rowsRead = next.read + page.items.length;
@@ -147,6 +156,14 @@ export function usePagedList<T extends { readonly id: string }, A = undefined>(
     return run.done;
   }, [readFromStart]);
 
+  const change = useCallback((rows: (before: readonly T[]) => readonly T[]): void => {
+    const before = shownRef.current;
+    const items = rows(before.items);
+    const more = items.length - before.items.length;
+    // The rows behind them have moved by as many places in the service
+    show({ ...before, items, total: before.total + more, read: before.read + more });
+  }, [show]);
+
   const lookFor = useCallback((next: string): void => {
     dropPending();
     isOther.current = true;
@@ -169,27 +186,34 @@ export function usePagedList<T extends { readonly id: string }, A = undefined>(
     }, TYPING_PAUSE_MS);
   }, [lookFor, readFromStart]);
 
-  const reloadFrom = useCallback(async (row: number): Promise<void> => {
+  const readFrom = useCallback(async (row: number): Promise<boolean> => {
     const before = shownRef.current;
-    if (before.query !== queryRef.current.trim()) return;
+    if (before.query !== queryRef.current.trim()) return false;
     rowsWanted.current = Math.max(rowsWanted.current, before.read, row + LIST_PAGE_ROWS);
     const running = reloading.current;
     if (running?.gen === generation.current) {
       running.isAskedAgain = true;
-      await running.done.catch(() => false); // Whoever asked for that hears of it
-      return;
+      return running.done.catch(() => false); // Whoever asked for that hears of it
     }
     const gen = dropPending();
     readingMore.current = true;
     try {
       const next = await readBehind({ ...before, items: before.items.slice(0, row), read: Math.min(row, before.read) }, gen);
       if (next) show(next);
+      return next !== undefined;
     } catch (err) {
-      if (gen === generation.current) latest.current.onError(err);
+      if (gen === generation.current) throw err;
+      return false;
     } finally {
       if (gen === generation.current) readingMore.current = false;
     }
   }, [dropPending, readBehind, show]);
+
+  const readOn = useCallback((): Promise<boolean> => readFrom(shownRef.current.read), [readFrom]);
+
+  const reloadFrom = useCallback(async (row: number): Promise<void> => {
+    await readFrom(row).catch((err: unknown) => latest.current.onError(err));
+  }, [readFrom]);
 
   const loadMore = useCallback((): void => {
     const { read, total } = shownRef.current;
@@ -214,8 +238,10 @@ export function usePagedList<T extends { readonly id: string }, A = undefined>(
     setQuery,
     search,
     loadMore,
+    readOn,
     reloadFrom,
     reload,
+    change,
   };
 }
 

@@ -311,9 +311,9 @@ describe('driver-acp', () => {
     await stdoutReleased;
 
     await expect(session.sendTurn('second', callbacks, new AbortController().signal))
-      .rejects.toThrow(/disconnected.*fatal acp crash between turns/i);
+      .rejects.toThrow('ACP Agent has ended. It said last: fatal acp crash between turns');
     await expect(session.setModel!('next-model'))
-      .rejects.toThrow(/disconnected.*fatal acp crash between turns/i);
+      .rejects.toThrow('ACP Agent has ended. It said last: fatal acp crash between turns');
 
     await session.stop();
     expect(killCount).toBeGreaterThan(0);
@@ -730,17 +730,17 @@ describe('driver-acp', () => {
 
     // 1. Disconnect during model session/set_config_option
     const c1 = makeCrashOnMethod('model_config');
-    await expect(c1.driver.startSession({ sessionId: 's-c1', cwd: '/tmp', model: 'm1' })).rejects.toThrow(/exited|disconnected/i);
+    await expect(c1.driver.startSession({ sessionId: 's-c1', cwd: '/tmp', model: 'm1' })).rejects.toThrow('has ended');
     expect(c1.getKilled()).toBeGreaterThan(0);
 
     // 2. Disconnect during session/set_model fallback after model config error
     const c2 = makeCrashOnMethod('set_model', true);
-    await expect(c2.driver.startSession({ sessionId: 's-c2', cwd: '/tmp', model: 'm1' })).rejects.toThrow(/exited|disconnected/i);
+    await expect(c2.driver.startSession({ sessionId: 's-c2', cwd: '/tmp', model: 'm1' })).rejects.toThrow('has ended');
     expect(c2.getKilled()).toBeGreaterThan(0);
 
     // 3. Disconnect during thought_level session/set_config_option
     const c3 = makeCrashOnMethod('thought_level');
-    await expect(c3.driver.startSession({ sessionId: 's-c3', cwd: '/tmp', model: 'm1', reasoningEffort: 'high' })).rejects.toThrow(/exited|disconnected/i);
+    await expect(c3.driver.startSession({ sessionId: 's-c3', cwd: '/tmp', model: 'm1', reasoningEffort: 'high' })).rejects.toThrow('has ended');
     expect(c3.getKilled()).toBeGreaterThan(0);
 
     // 4. Control: JSON-RPC unsupported error while process stays alive still succeeds

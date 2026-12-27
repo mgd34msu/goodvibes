@@ -1,16 +1,14 @@
-import type { AttachmentRecord } from '@goodvibes/contracts';
+import { filesOfCall, type AttachmentRecord } from '@goodvibes/contracts';
 import { isLost, notesOnLostPages } from '@goodvibes/documents/pages';
 import { drawPdf, readPdf } from '@goodvibes/documents/pdf';
 import { encodedPictures, pictureTypeOf, type EncodedPicture } from '@goodvibes/documents/pictures';
 import type { ReadImage, ToolExecutionContext, ToolFile, ToolRunOutput } from './index.ts';
 import { choosePages, pagesBefore, pagesOfWhole, pagesToDraw, partsOfPages, readWithTool, tokensOfPage, type PagesOfFile } from './pdf-pages.ts';
 
-const idPrefix = (callId: string): string => `${callId.slice(0, 240)}_file`;
-
 /** What a call brought, as attachments of the reply it belongs to. `before` is how many it has there already. */
 export function toolAttachments(callId: string, files: readonly ToolFile[] | undefined, before = 0): AttachmentRecord[] {
   return (files ?? []).map((file, at) => ({
-    id: `${idPrefix(callId)}${before + at + 1}`,
+    id: `${filesOfCall(callId)}${before + at + 1}`,
     name: file.name,
     mimeType: file.mimeType,
     ...(file.dataBase64 === undefined
@@ -31,7 +29,7 @@ export function withFileIds(images: readonly ReadImage[] | undefined, attachment
 /** The pictures and PDFs among the attachments of a reply that one of its calls brought. */
 export function imagesOfCall(callId: string, attachments: readonly AttachmentRecord[] | undefined): ReadImage[] {
   return (attachments ?? []).flatMap(({ id, name, mimeType, dataBase64 }) => (
-    dataBase64 && id.startsWith(idPrefix(callId)) && (mimeType === 'application/pdf' || pictureTypeOf(Buffer.from(dataBase64.slice(0, 172), 'base64')))
+    dataBase64 && id.startsWith(filesOfCall(callId)) && (mimeType === 'application/pdf' || pictureTypeOf(Buffer.from(dataBase64.slice(0, 172), 'base64')))
       ? [{ mimeType, dataBase64, path: name, fileId: id }]
       : []));
 }

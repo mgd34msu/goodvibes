@@ -260,6 +260,9 @@ export interface EventSinkDiagnostics {
 /** Under this key a database says in which run it was closed at the end. The next run then needs no look at the whole file. */
 const CLOSED_IN_RUN = 'closed_in_run';
 
+/** A reply that is over ended when it did, whatever its calls bring after that. */
+const CHANGED_WHILE_RUNNING_SQL = "updated_at = CASE WHEN delivery_state = 'streaming' THEN ? ELSE updated_at END";
+
 /** Whether the last one that wrote to a `goodvibes.db` also closed it. */
 function wasClosedAtTheEnd(db: Database): boolean {
   return db.query(`
@@ -1446,7 +1449,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   private addFiles(reply: { readonly id: string; readonly attachments_json: string | null }, files: readonly AttachmentRecord[], now: number): void {
     const earlier = reply.attachments_json ? JSON.parse(reply.attachments_json) as AttachmentRecord[] : undefined;
-    this.db.query('UPDATE messages SET attachments_json = ?, updated_at = ? WHERE id = ?')
+    this.db.query(`UPDATE messages SET attachments_json = ?, ${CHANGED_WHILE_RUNNING_SQL} WHERE id = ?`)
       .run(JSON.stringify(withToolAttachments(earlier, files)), now, reply.id);
   }
 
@@ -1653,7 +1656,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         if (msgRow?.tools_json) {
           const tools = (JSON.parse(msgRow.tools_json) as ToolActivitySummary[])
             .map((tool) => (tool.callId === event.callId && tool.status === 'running' ? withProgress(tool, event.progress, event.since) : tool));
-          this.db.query('UPDATE messages SET tools_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(tools), now, msgRow.id);
+          this.db.query(`UPDATE messages SET tools_json = ?, ${CHANGED_WHILE_RUNNING_SQL} WHERE id = ?`).run(JSON.stringify(tools), now, msgRow.id);
         }
         break;
       }
@@ -1674,7 +1677,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
               ...(event.error !== undefined ? { error: event.error } : {}),
               ...(event.output !== undefined ? { output: event.output } : {}),
             };
-            this.db.query('UPDATE messages SET tools_json = ?, updated_at = ? WHERE id = ?')
+            this.db.query(`UPDATE messages SET tools_json = ?, ${CHANGED_WHILE_RUNNING_SQL} WHERE id = ?`)
               .run(JSON.stringify(tools), now, msgRow.id);
           }
         }

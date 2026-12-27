@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { fileSizeText, lastChars, unrefTimer } from '@goodvibes/contracts';
+import { fileSizeText, lastChars, unrefTimer, type McpLeftOutTool } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { endWholeProgram, markForProgram, type NotEnded } from '@goodvibes/driver-core';
 import { isLongNumber, parseJsonExactly, redactKnownValues, roundLongNumbers, secretValuesIn } from '@goodvibes/redaction';
@@ -67,7 +67,6 @@ import {
   resolveMcpPinEndpoint,
   toPinnableMcpTool,
   validateMcpServerId,
-  validateMcpToolName,
   type McpToolPinStore,
   type PinnableMcpTool,
 } from './mcp/tool-pinning.ts';
@@ -89,6 +88,7 @@ import {
   type McpToolExposure,
   type McpToolInfo,
 } from './mcp/app-resources.ts';
+import { readToolList, type RawMcpTool, type ToolList } from './mcp/listed-tools.ts';
 import { readMcpToolResult } from './mcp/tool-result.ts';
 import { describeMcpProgress, paceProgress, type CallProgress } from './mcp/progress.ts';
 import { assertNoUnconsumedSecretRefs } from './secret-ref-store.ts';
@@ -108,6 +108,7 @@ export {
   type McpToolDescriptor,
   type McpToolExposure,
   type McpToolInfo,
+  type RawMcpTool,
 };
 
 export interface McpServerConfig {
@@ -161,16 +162,6 @@ export interface McpServerConfig {
 interface PendingRpc {
   readonly resolve: (val: unknown) => void;
   readonly reject: (err: Error) => void;
-}
-
-export interface RawMcpTool {
-  readonly name: string;
-  readonly description?: string | undefined;
-  readonly inputSchema?: Record<string, unknown> | undefined;
-  readonly annotations?: unknown;
-  readonly outputSchema?: unknown;
-  readonly title?: string | undefined;
-  readonly _meta?: unknown;
 }
 
 interface JsonRpcMessage {
@@ -246,45 +237,6 @@ function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function validateRawMcpToolNames(serverId: string, rawTools: readonly RawMcpTool[]): void {
-  validateMcpServerId(serverId);
-  const seen = new Set<string>();
-  for (const tool of rawTools) {
-    if (typeof tool.name !== 'string' || tool.name.length === 0) {
-      throw new Error(`MCP server "${serverId}" returned a tool with an empty or invalid name`);
-    }
-    validateMcpToolName(tool.name);
-    if (tool.description !== undefined && typeof tool.description !== 'string') {
-      throw new Error(`MCP server "${serverId}" tool "${tool.name}" has non-string description`);
-    }
-    if (tool.inputSchema !== undefined && !isPlainJsonObject(tool.inputSchema)) {
-      throw new Error(`MCP server "${serverId}" tool "${tool.name}" has non-object inputSchema`);
-    }
-    if (tool.annotations !== undefined && !isPlainJsonObject(tool.annotations)) {
-      throw new Error(`MCP server "${serverId}" tool "${tool.name}" has non-object annotations`);
-    }
-    if (tool.outputSchema !== undefined && !isPlainJsonObject(tool.outputSchema)) {
-      throw new Error(`MCP server "${serverId}" tool "${tool.name}" has non-object outputSchema`);
-    }
-    if (tool.title !== undefined && typeof tool.title !== 'string') {
-      throw new Error(`MCP server "${serverId}" tool "${tool.name}" has non-string title`);
-    }
-    if (tool._meta !== undefined && !isPlainJsonObject(tool._meta)) {
-      throw new Error(`MCP server "${serverId}" tool "${tool.name}" has non-object _meta`);
-    }
-    if (seen.has(tool.name)) {
-      throw new Error(`MCP server "${serverId}" returned duplicate tool name "${tool.name}"`);
-    }
-    seen.add(tool.name);
-  }
-}
-
-/** The tools of a server, and how many of them its first page holds. */
-interface ToolList {
-  readonly tools: readonly RawMcpTool[];
-  readonly onFirstPage: number;
-}
-
 interface PinnedTools {
   readonly tools: CoreToolDefinition[];
   readonly changed: readonly string[];
@@ -304,7 +256,6 @@ function verifyToolPins(
   pinnedDigest: string | undefined,
   pinStore: McpToolPinStore | undefined,
 ): string {
-  validateRawMcpToolNames(serverId, rawTools);
   const digest = computeToolsDigest(rawTools);
   // GoodVibes 4.3.0 and older made the digest from the first page. The tools of the others are checked one by one.
   const fromOldVersion = pinStore !== undefined && onFirstPage < rawTools.length
@@ -388,83 +339,6 @@ async function handleServerInitiatedRequest(
         message: err instanceof Error ? err.message : String(err),
       },
     };
-  }
-}
-
-function extractToolsArray(res: unknown): RawMcpTool[] {
-  if (!res || typeof res !== 'object' || Array.isArray(res)) return [];
-  const raw = (res as { tools?: unknown }).tools;
-  if (!Array.isArray(raw)) return [];
-  const out: RawMcpTool[] = [];
-  for (const item of raw) {
-    if (!isPlainJsonObject(item)) {
-      throw new Error('MCP server returned a non-object entry in tools/list');
-    }
-    const name = item['name'];
-    const description = item['description'];
-    const inputSchema = item['inputSchema'];
-    const annotations = item['annotations'];
-    const outputSchema = item['outputSchema'];
-    const title = item['title'];
-    const meta = item['_meta'];
-    if (typeof name !== 'string' || name.length === 0) {
-      throw new Error('MCP server returned a tool entry missing a valid string "name"');
-    }
-    if (description !== undefined && typeof description !== 'string') {
-      throw new Error(`MCP tool "${name}" has invalid non-string "description"`);
-    }
-    if (inputSchema !== undefined && !isPlainJsonObject(inputSchema)) {
-      throw new Error(`MCP tool "${name}" has invalid non-object "inputSchema"`);
-    }
-    if (annotations !== undefined && !isPlainJsonObject(annotations)) {
-      throw new Error(`MCP tool "${name}" has invalid non-object "annotations"`);
-    }
-    if (outputSchema !== undefined && !isPlainJsonObject(outputSchema)) {
-      throw new Error(`MCP tool "${name}" has invalid non-object "outputSchema"`);
-    }
-    if (title !== undefined && typeof title !== 'string') {
-      throw new Error(`MCP tool "${name}" has invalid non-string "title"`);
-    }
-    if (meta !== undefined && !isPlainJsonObject(meta)) {
-      throw new Error(`MCP tool "${name}" has invalid non-object "_meta"`);
-    }
-    out.push({
-      name,
-      ...(description !== undefined ? { description } : {}),
-      ...(inputSchema !== undefined ? { inputSchema } : {}),
-      ...(annotations !== undefined ? { annotations } : {}),
-      ...(outputSchema !== undefined ? { outputSchema } : {}),
-      ...(title !== undefined ? { title } : {}),
-      ...(meta !== undefined ? { _meta: meta } : {}),
-    });
-  }
-  return out;
-}
-
-/** Far more than any server has; only one whose list never ends gets there. */
-const MAX_LISTED_TOOLS = 10_000;
-
-async function readToolList(serverId: string, request: (method: string, params: unknown) => Promise<unknown>): Promise<ToolList> {
-  const first = await request('tools/list', {});
-  const tools = extractToolsArray(first);
-  const onFirstPage = tools.length;
-  const names = new Set(tools.map((tool) => tool.name));
-  const cursors = new Set<string>();
-  let page = first;
-  for (;;) {
-    const cursor = isPlainJsonObject(page) ? page['nextCursor'] : undefined;
-    // A server that does not know of pages can answer with the first one again and again.
-    if (typeof cursor !== 'string' || !cursor || cursors.has(cursor)) return { tools, onFirstPage };
-    cursors.add(cursor);
-    page = await request('tools/list', { cursor });
-    for (const tool of extractToolsArray(page)) {
-      if (names.has(tool.name)) continue;
-      names.add(tool.name);
-      tools.push(tool);
-    }
-    if (tools.length > MAX_LISTED_TOOLS || cursors.size > MAX_LISTED_TOOLS) {
-      throw new Error(`MCP server "${serverId}" lists tools without end`);
-    }
   }
 }
 
@@ -560,6 +434,7 @@ abstract class McpClientBase {
   protected life = new AbortController();
   private discoveredToolInfos: readonly McpToolInfo[] = [];
   private offeredTools: readonly PinnableMcpTool[] = [];
+  private leftOutTools: readonly McpLeftOutTool[] = [];
   private toolsChanged = false;
   private isAsking = false;
   private isWaitingForLife = false;
@@ -763,9 +638,15 @@ abstract class McpClientBase {
     return this.offeredTools;
   }
 
+  /** Those of its tools that can't be used, as its list was last read. */
+  getLeftOutTools(): readonly McpLeftOutTool[] {
+    return this.leftOutTools;
+  }
+
   private async readList(): Promise<ToolList> {
     this.toolsChanged = false;
     const list = await readToolList(this.config.id, (method, params) => this.request(method, params));
+    this.leftOutTools = list.leftOut;
     this.isUp = true;
     return list;
   }
@@ -798,7 +679,6 @@ abstract class McpClientBase {
   /** For a server that is known already: the tools that are as they were pinned, and the names of new and changed ones. */
   async listPinnedTools(): Promise<PinnedTools> {
     const { tools, onFirstPage } = await this.readList();
-    validateRawMcpToolNames(this.config.id, tools);
     const check = this.config.pinStore?.verifyOrAutoPin(this.config.id, this.getPinEndpoint(), tools, onFirstPage);
     const changed = (check?.drifted ?? []).map((tool) => tool.toolName);
     const unchanged = tools.filter((tool) => !changed.includes(tool.name));
@@ -889,7 +769,6 @@ function buildCoreTools(
   rawTools: readonly RawMcpTool[],
   callTool: (name: string, args: unknown, ctx: CallContext) => Promise<unknown>,
 ): CoreToolDefinition[] {
-  validateRawMcpToolNames(serverId, rawTools);
   return rawTools.map((t): CoreToolDefinition => {
     const declarability =
       t.inputSchema !== undefined
@@ -2572,6 +2451,10 @@ export class McpHttpClient extends McpClientBase {
 
   override getOfferedTools(): readonly PinnableMcpTool[] {
     return this.legacySseDelegate?.getOfferedTools() ?? super.getOfferedTools();
+  }
+
+  override getLeftOutTools(): readonly McpLeftOutTool[] {
+    return this.legacySseDelegate?.getLeftOutTools() ?? super.getLeftOutTools();
   }
 
   getPinEndpoint(): string {

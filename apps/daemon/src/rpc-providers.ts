@@ -12,6 +12,7 @@ import {
   mcpServerSignInLine,
   notAllowed,
   type DriverId,
+  type McpLeftOutTool,
   type McpServerAfterCalls,
   type McpServerKey,
   type McpServerVariable,
@@ -546,6 +547,8 @@ export function registerProviderRpcs(
         readonly notEnded?: string | undefined;
         readonly toolCount: number;
         readonly tools: readonly string[];
+        /** Those it lists that can't be used; absent when there are none. */
+        readonly leftOutTools?: readonly McpLeftOutTool[] | undefined;
         /** The pages its tools have; absent when it has none. */
         readonly pages?: readonly PageOfServer[] | undefined;
         readonly digest: string;
@@ -579,6 +582,7 @@ export function registerProviderRpcs(
         const key = url ? shownKey(given(id, 'headers', place, entry?.client.config.headers), row?.key_header ?? undefined) : undefined;
         const env = url ? {} : given(id, 'env', place, entry?.client.config.env);
         const pages = pagesOf(entry?.client.getDiscoveredToolInfos() ?? []);
+        const leftOutTools = entry?.client.getLeftOutTools() ?? [];
         servers.push({
           id,
           transport: transport === 'http' || transport === 'sse' ? transport : 'stdio',
@@ -598,6 +602,7 @@ export function registerProviderRpcs(
           attemptCount: connState?.attemptCount ?? 0,
           toolCount: entry?.toolNames.length ?? 0,
           tools: entry?.toolNames ?? [],
+          ...(leftOutTools.length > 0 ? { leftOutTools } : {}),
           ...(pages.length > 0 ? { pages } : {}),
           digest: (entry ? entry.client.getToolsDigest() : row?.expected_digest) ?? '',
         });

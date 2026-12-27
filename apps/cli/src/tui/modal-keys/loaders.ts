@@ -167,6 +167,7 @@ function mapRpcMcpServerEntry(
       : {}),
     ...(typeof srv.nextRetryAt === 'number' ? { nextRetryAt: srv.nextRetryAt } : {}),
     ...(srv.changedTools ? { changedTools: srv.changedTools } : {}),
+    leftOutTools: srv.leftOutTools,
   };
 }
 

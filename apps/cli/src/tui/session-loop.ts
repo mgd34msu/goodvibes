@@ -3098,6 +3098,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   /** Said once the chat is there, also when it was asked for once more meanwhile. */
   let resyncNotice: string | undefined;
   let resyncLines: string | undefined;
+  let resyncsUnderWay = 0;
+  /** Says it now, and once more when the chat is just being loaded, which clears the screen. */
+  const sayAside = (text: string): void => {
+    if (resyncsUnderWay > 0) resyncLines = resyncLines ? `${resyncLines}\n${text}` : text;
+    appendTextToTranscript(tui, text);
+    renderNow();
+  };
   const sayAfterResync = (): void => {
     const [notice, lines] = [resyncNotice, resyncLines];
     resyncNotice = resyncLines = undefined;
@@ -3113,8 +3120,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const switchGen = tui.sessionSwitchGen;
     const targetSid = tui.activeSessionId;
     const seq = ++activeResyncSeq;
+    resyncsUnderWay += 1;
     void tui.client
       .loadSessionDetail(targetSid)
+      .finally(() => { resyncsUnderWay -= 1; })
       .then(() => {
         if (
           tui.closed
@@ -3266,6 +3275,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     forgetSessionsOf(tui, serviceId, sessionIds);
     if (!tui.closed) renderNow();
   };
+  /** What was said of hosts that the window isn't on. It is still to be read when the window goes to the default host. */
+  const saidOfHosts: string[] = [];
   deps.onRemovedByHost?.((removal) => {
     const say = (err: unknown): void => {
       if (tui.closed) return;
@@ -3273,8 +3284,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       renderNow();
     };
     removal.isForgotten.catch(say);
-    if (removal.wasOpen) void leaveHost(removal).catch(say);
-    else if (removal.serviceId) forgetSessionsOf(tui, removal.serviceId);
+    if (removal.wasOpen) {
+      void leaveHost(removal).catch(say);
+      return;
+    }
+    if (removal.serviceId) forgetSessionsOf(tui, removal.serviceId);
+    if (!removal.wasAsked || tui.closed) return;
+    saidOfHosts.push(removal.said);
+    sayAside(removal.said);
   });
 
   /** What came in together is drawn once, right away. */
@@ -3583,7 +3600,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         if (isPromptWaiting) tui.composer.clear();
         const { host, id, modeOverride, autonomyLevel, said } = go();
         screenHooks.resetHostState();
-        enterSwitchedHost(tui, actions, { ...host, switchedSessionId: id }, said);
+        enterSwitchedHost(tui, actions, { ...host, switchedSessionId: id }, [said, ...saidOfHosts].filter(Boolean).join('\n') || undefined);
         if (modeOverride) screenHooks.setModeOverride(modeOverride);
         if (autonomyLevel) screenHooks.setAutonomyLevel(autonomyLevel, modeOverride);
         void screenHooks.refreshTools();

@@ -69,11 +69,10 @@ export function placesClosedToCommands(realHome = realHomeFolder()): readonly st
   ]);
 }
 
-/** Whether commands may write to everything in this folder. It is given by its real path. */
-function isOpenToCommands(folder: string): boolean {
+/** Whether a command of a session may write to everything in this folder, or to this file. It is given by its real path. */
+export function canCommandsWriteTo(folder: string): boolean {
   const realHome = realHomeFolder();
   if (!foldersOfPerson(realHome).some((open) => isPathAtOrInside(folder, open))) return false;
-  if (folder.split('/').includes('.git')) return false;
   const system = process.platform === 'darwin' ? 'macos' : 'linux';
   const closed = [
     ...placesClosedToCommands(realHome),
@@ -118,7 +117,8 @@ export function whyNotThere(folder: string, real: string, isContained?: boolean)
     // A link inside the project, and not the project itself, leads there. Asked from where the project was, so that it can't
     // be exchanged in between.
     if (added !== undefined && inside && isPathEqual(resolveRealOrParent(join(then, inside)), real)) continue;
-    if (isOpenToCommands(real) || !(isContained ?? places.isAgentContained())) continue;
+    const isOpen = !real.split('/').includes('.git') && canCommandsWriteTo(real);
+    if (isOpen || !(isContained ?? places.isAgentContained())) continue;
     if (added === undefined) {
       return new Error(`"${resolve(folder)}" is in a worktree that GoodVibes has made, but a link in it leads to "${real}" now. A command may have put it there, so nothing is read, changed or started there. Delete the link, or go on in a new chat.`);
     }

@@ -4,20 +4,24 @@
  * So Git itself has a sandbox, unless the computer has none. A run that changes nothing in the project gets a small one that
  * takes hardly any time. Any other gets the one of the commands, so it can do no more than they can.
  */
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import {
   assertSafeWorkspaceDir, boxGit, buildSanitizedEnv, canGitWriteInSandbox, endGit, gitFoldersToShow, gitSettings, hasGitBox, hasOsContainmentBackend,
-  isInWorkFolder, isOwnPlace, isPathAtOrInside, isV4GoodVibesWorktreePath, leadsElsewhere, makeWorkFolder, matchesForbiddenSystemPath,
-  placesClosedToCommands, planGitFilters, PrivateFolder, readStreamBounded, removeTreeSync, runContained, spawnContainedProcess, thatStays, type ForGit,
+  isGitDir, isInWorkFolder, isOwnPlace, isPathAtOrInside, isV4GoodVibesWorktreePath, leadsElsewhere, makeWorkFolder, matchesForbiddenSystemPath,
+  planGitFilters, PrivateFolder, readStreamBounded, removeTreeSync, runContained, spawnContainedProcess, thatStays, type ForGit,
   type GitFilterPlan, type GitSettings, untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
+import { closedPlaces, isClosed, isOpenToChanges } from './closed-places.ts';
 import { look, takeIndex, textName, type TakenIndex } from './file-names.ts';
-import { buildHardenedGitArgs, buildHardenedGitEnv, commandIn, leavesSubmodules, type RepositoryFilters } from './hardening.ts';
+import {
+  buildHardenedGitArgs, buildHardenedGitEnv, commandIn, follow, GitHardeningError, leavesSubmodules, valuesFor, type DiscoveredRepoLayout, type RepositoryFilters,
+} from './hardening.ts';
 import { unquoteGitName } from './hunk-patch.ts';
 import type { GitExecOptions, VcsContainmentOptions } from './index.ts';
 import { clearLeftovers } from './leftovers.ts';
+import { explainMissing } from './missing-contents.ts';
 
 export interface GitExecResult {
   readonly ok: boolean;
@@ -39,7 +43,7 @@ export function isGitContained(opts?: VcsContainmentOptions): boolean {
 }
 
 const NO_REPOSITORY: RepositoryFilters = {
-  layout: { configFiles: [], findSubmoduleConfigFiles: () => new Set() }, repoFilters: [], repoLfsPrograms: false, files: [],
+  layout: { configFiles: [], findSubmoduleConfigFiles: () => new Set(), links: [] }, repoFilters: [], repoLfsPrograms: false, files: [], links: [], isPartial: false,
 };
 
 /** The flags that keep the settings of a repository from starting programs, and what else they say. */
@@ -138,14 +142,6 @@ async function findHowToWriteOut(): Promise<readonly string[]> {
   return major === 1 || (major === 2 && minor < 36) ? WRITTEN_OUT_BEFORE : WRITTEN_OUT;
 }
 
-let closed: { readonly at: number; readonly places: readonly string[] } | undefined;
-/** What commands can't read. To find that out takes as long as a short run of Git, and one checkpoint makes ten of them. */
-function closedPlaces(): readonly string[] {
-  if (!closed || Math.abs(Date.now() - closed.at) > 1000) closed = { at: Date.now(), places: placesClosedToCommands() };
-  return closed.places;
-}
-const isClosed = (path: string): boolean => closedPlaces().some((place) => isPathAtOrInside(path, place)) && !isV4GoodVibesWorktreePath(path);
-
 /**
  * What commands can't read in this project, such as the file of a KUBECONFIG, or `~/.ssh` when the home folder is one. A
  * command could read there whatever Git stores, so it is only stored when the user stages it. `top` is a real path.
@@ -193,7 +189,7 @@ export const canWriteAlone = (top: string): boolean => !hasOsContainmentBackend(
 export function findIgnoreList(path: string): string | undefined {
   try {
     const real = realpathSync(path);
-    return hasOsContainmentBackend() && isClosed(real) ? undefined : real;
+    return isClosed(real) ? undefined : real;
   } catch {
     return undefined;
   }
@@ -201,8 +197,11 @@ export function findIgnoreList(path: string): string | undefined {
 
 const isFolderOfObjects = (path: string): boolean => existsSync(join(path, 'info')) && existsSync(join(path, 'pack'));
 
-/** Where a repository finds what others have stored, as it says itself. What commands can't read is not one of them. */
-function alternatesOf(objects: string, found = new Set<string>()): ReadonlySet<string> {
+/**
+ * Where a repository finds what others have stored, as it says itself. What commands can't read is not one of them. `links`
+ * gets the links on the way.
+ */
+function alternatesOf(objects: string, links: Set<string>, found = new Set<string>()): ReadonlySet<string> {
   let lines: readonly string[] = [];
   try {
     lines = readFileSync(join(objects, 'info', 'alternates'), 'utf8').split('\n');
@@ -213,15 +212,80 @@ function alternatesOf(objects: string, found = new Set<string>()): ReadonlySet<s
     const line = written.startsWith('"') ? unquoteGitName(written)?.toString() : written;
     if (!line || line.startsWith('#')) continue;
     try {
-      const path = realpathSync(isAbsolute(line) ? line : join(objects, line));
-      if (found.has(path) || !isFolderOfObjects(path) || isClosed(path)) continue;
+      const path = follow(objects, line, links)?.path;
+      // Git goes on without one that is gone as well.
+      if (path === undefined || found.has(path) || !isFolderOfObjects(path) || isClosed(path)) continue;
       found.add(path);
-      alternatesOf(path, found);
+      alternatesOf(path, links, found);
     } catch {
-      // It is gone. Git goes on without it as well.
+      // It can't be followed, by Git neither.
     }
   }
   return found;
+}
+
+/** What a repository has in another place, behind a link: people keep its Git folder there or some of what is in it, as `repo` of Android does. */
+interface Elsewhere {
+  /** The path that Git goes by. */
+  readonly named: string;
+  readonly real: string;
+  /** What has to be open so that Git can change it. Undefined when commands can't change it. */
+  readonly open: string | undefined;
+}
+
+/** Links in these folders of a Git folder are followed. In `objects`, it is the two that no object is in. */
+const WITH_LINKS = ['', 'info', 'logs', 'refs'];
+const IN_OBJECTS = ['objects/info', 'objects/pack'];
+
+const linkAt = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
+
+function linksInGitFolder(folder: string): string[] {
+  const names = WITH_LINKS.flatMap((part) => {
+    try {
+      // Not every file system says in the list of a folder what each entry is.
+      return readdirSync(join(folder, part), { withFileTypes: true }).flatMap((entry) => (entry.isFile() || entry.isDirectory() ? [] : [join(part, entry.name)]));
+    } catch {
+      return [];
+    }
+  });
+  try {
+    return [...names, ...IN_OBJECTS].filter((name) => linkAt(join(folder, name)));
+  } catch {
+    return [];
+  }
+}
+
+/** Git makes a file anew beside the old one, so the folder has to be open. That is only so for one of Git's own. */
+function openFor(real: string, top: string): string | undefined {
+  const folder = statSync(real).isDirectory() ? real : dirname(real);
+  return (folder === real || isGitDir(folder)) && (isPathAtOrInside(folder, top) || isOpenToChanges(folder)) ? folder : undefined;
+}
+
+/** What commands can't read isn't followed: a command can have put the link there. `links` gets the links on the way. */
+function findElsewhere({ gitDir, commonDir = gitDir, worktreeRoot }: DiscoveredRepoLayout, links: Set<string>): readonly Elsewhere[] {
+  if (gitDir === undefined || commonDir === undefined) return [];
+  const folders = [...new Set([gitDir, commonDir])];
+  const named = [...(worktreeRoot === undefined ? [] : [[worktreeRoot, '.git']] as const), ...folders.flatMap((folder) => linksInGitFolder(folder).map((name) => [folder, name] as const))];
+  return named.flatMap(([folder, name]) => {
+    const path = join(folder, name);
+    if (name === '.git' && !linkAt(path)) return [];
+    const real = follow(folder, name, links)?.path;
+    if (real === undefined || isClosed(real) || (name !== '.git' && folders.some((git) => isPathAtOrInside(real, git)))) return [];
+    return [{ named: path, real, open: openFor(real, worktreeRoot ?? gitDir) }];
+  });
+}
+
+/** What Git writes to for nearly every change. */
+const FOR_CHANGES = ['objects', 'refs', 'reftable', 'logs'];
+
+/** Where a link leads to a place that commands can't change, GoodVibes changes nothing there for them. */
+function assertMayChange({ gitDir, commonDir = gitDir }: DiscoveredRepoLayout, elsewhere: readonly Elsewhere[], stores: readonly string[] | undefined): void {
+  if (gitDir === undefined || commonDir === undefined || stores?.length === 0) return;
+  const needed = [...(stores ?? FOR_CHANGES).map((name) => join(commonDir, name))];
+  const shut = elsewhere.find(({ named, real, open }) => open === undefined && (isPathAtOrInside(gitDir, real) || needed.some((path) => isPathAtOrInside(named, path))));
+  if (shut) {
+    throw new GitHardeningError(`GoodVibes can't change this repository: "${shut.named}" is a link to "${shut.real}", where commands in the sandbox can't change anything. Move that to a folder in your home folder, or put it where the link is.`);
+  }
 }
 
 /** Without those that lie in another one. */
@@ -290,6 +354,9 @@ interface Run {
   readonly allowed: readonly string[];
   readonly options: GitExecOptions;
   readonly repository: RepositoryFilters;
+  readonly elsewhere: readonly Elsewhere[];
+  /** All links that Git goes through. */
+  readonly links: Set<string>;
   readonly begun: (pid: number) => void;
 }
 
@@ -297,11 +364,16 @@ export async function runGit(safeCwd: string, args: readonly string[], options: 
   await untilSandboxIsKnown();
   options.signal?.throwIfAborted();
   const { exactFiles, hookRun } = options;
-  const { env, allowed } = environmentFor(options);
+  const { env: plainEnv, allowed } = environmentFor(options);
   const needs = needsOf(args, options);
   const { safetyFlags, repository } = lookAt(safeCwd, args, options);
-  if (repository.layout.gitDir !== undefined && !isInWorkFolder(safeCwd)) clearLeftovers(repository.layout.gitDir);
+  const env = { ...plainEnv, ...valuesFor(safetyFlags) };
+  const isInWork = isInWorkFolder(safeCwd);
+  if (repository.layout.gitDir !== undefined && !isInWork) clearLeftovers(repository.layout.gitDir);
   const keeper = keeperOf(safeCwd, options, needs, repository);
+  const links = new Set([...repository.layout.links, ...repository.links]);
+  const elsewhere = keeper === undefined || isInWork ? [] : findElsewhere(repository.layout, links);
+  assertMayChange(repository.layout, elsewhere, needs?.stores);
   const settings = keeper === undefined ? undefined : gitSettings();
   const isApart = keeper !== undefined && keeper !== 'policy';
   const flags = [
@@ -314,7 +386,7 @@ export async function runGit(safeCwd: string, args: readonly string[], options: 
     ...(isApart ? { relay: { own: settings?.filters ?? undefined, hooks: hookRun?.folder } } : {}),
   });
   const run: Run = {
-    safeCwd, allowed, options, repository, filters,
+    safeCwd, allowed, options, repository, elsewhere, links, filters,
     hardenedArgs: [...filters.flags, ...flags, ...args],
     hardenedEnv: { ...env, ...filters.env },
     begun: (pid) => {
@@ -323,13 +395,16 @@ export async function runGit(safeCwd: string, args: readonly string[], options: 
       filters.begun(pid);
     },
   };
+  let res: GitExecResult;
   try {
-    if (!settings) return await runAsItIs(run);
-    if (keeper === 'box' || keeper === 'project') return await runInBox(run, settings, keeper === 'box' ? needs ?? READS : undefined);
-    return await runInSandbox(run, settings, keeper === 'policy');
+    res = await (!settings ? runAsItIs(run)
+      : keeper === 'box' || keeper === 'project' ? runInBox(run, settings, keeper === 'box' ? needs ?? READS : undefined)
+      : runInSandbox(run, settings, keeper === 'policy'));
   } finally {
     filters.finish();
   }
+  const why = !res.ok && repository.isPartial ? await explainMissing(safeCwd, args, res.stderr, options) : undefined;
+  return why === undefined ? res : { ...res, stderr: why };
 }
 
 async function runHere(argv: readonly string[], { safeCwd, options, allowed, filters, begun }: Run, more: Partial<Parameters<typeof runContained>[1]>): Promise<GitExecResult> {
@@ -367,14 +442,18 @@ function refreshes(args: readonly string[], { env }: GitExecOptions): boolean {
 
 /** `needs` is undefined when Git may write to all of the project. */
 async function runInBox(run: Run, settings: GitSettings, needs: Needs | undefined): Promise<GitExecResult> {
-  const { safeCwd, options, hardenedArgs, hardenedEnv, filters, repository: { layout, files } } = run;
+  const { safeCwd, options, hardenedArgs, hardenedEnv, filters, elsewhere, links, repository: { layout, files } } = run;
   const { gitDir, commonDir = gitDir } = layout;
   const top = layout.worktreeRoot ?? gitDir ?? safeCwd;
   const { reads, writes, ownReads, ownWrites } = placesOf(options, settings, 'box');
   const isInWork = isInWorkFolder(safeCwd);
   const own = isInWork ? [top] : [];
   const ofProject = isInWork ? [] : [top, options.filesWorktree, gitDir, commonDir];
-  const inGit = commonDir === undefined ? [] : (needs?.stores ?? []).map((name) => join(commonDir, name));
+  const stores = commonDir === undefined ? [] : (needs?.stores ?? []).map((name) => join(commonDir, name));
+  const inGit = [
+    ...stores.filter((path) => !elsewhere.some(({ named }) => named === path)),
+    ...elsewhere.flatMap(({ named, open }) => (open !== undefined && (!needs || stores.some((path) => isPathAtOrInside(named, path))) ? [open] : [])),
+  ];
   let taken: TakenIndex | undefined;
   let workFolder: string | undefined;
   let boxed: ReturnType<typeof boxGit> | undefined;
@@ -389,10 +468,11 @@ async function runInBox(run: Run, settings: GitSettings, needs: Needs | undefine
       seesAll,
       reads: seesAll ? [] : outermost([
         ...(needs ? thoseThere(ofProject) : []), ...reads,
-        ...(commonDir === undefined ? [] : [...alternatesOf(join(commonDir, 'objects')), findIgnoreList(join(commonDir, 'info', 'exclude'))]),
-        ...files.filter((path) => !isOwnPlace(path)),
+        ...(commonDir === undefined ? [] : [...alternatesOf(join(commonDir, 'objects'), links), findIgnoreList(join(commonDir, 'info', 'exclude'))]),
+        ...files.filter((path) => !isOwnPlace(path)), ...elsewhere.map(({ real }) => real),
       ]),
-      writes: outermost([...thoseThere(needs ? inGit : [...ofProject, ...parents]), ...writes]),
+      writes: outermost([...thoseThere(needs ? inGit : [...ofProject, ...inGit, ...parents]), ...writes]),
+      links: [...links],
       ownReads: [...own, ...ownReads],
       ownWrites: [...ownWrites, ...own, ...(workFolder === undefined ? [] : [workFolder]), ...(filters.relay ? [filters.relay.folder] : [])],
     });
@@ -428,7 +508,7 @@ const besides = (sandboxCwd: string, paths: readonly (string | undefined)[]): st
 const JOINING = new Set(['cherry-pick', 'merge', 'merge-recursive', 'merge-tree', 'rebase', 'revert']);
 
 async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean): Promise<GitExecResult> {
-  const { safeCwd, options, allowed, hardenedArgs, hardenedEnv, filters, repository: { layout, files } } = run;
+  const { safeCwd, options, allowed, hardenedArgs, hardenedEnv, filters, elsewhere, links, repository: { layout, files } } = run;
   const { filesWorktree, hookRun, input, signal } = options;
   const { gitDir, commonDir = gitDir, worktreeRoot } = layout;
   // A worktree in the folder of GoodVibes is only open to a program that starts in it, so Git starts there and goes on from
@@ -441,12 +521,16 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
   const git = isPolicy || top === undefined || gitDir === undefined
     ? { folders: [commonDir, gitDir], fixed: [] }
     : gitFoldersToShow(top, gitDir, commonDir, top === sandboxCwd || !isV4GoodVibesWorktreePath(top));
-  const extraRwBinds = besides(sandboxCwd, [safeCwd, worktreeRoot, filesWorktree, ...git.folders, ...writes]);
+  // Where only a link leads there and commands can't change it, Git can't either.
+  const isShut = (path: string | undefined): boolean => path !== undefined && elsewhere.some(({ real, open }) => open === undefined && isPathAtOrInside(path, real));
+  const extraRwBinds = besides(sandboxCwd, [
+    safeCwd, worktreeRoot, filesWorktree, ...git.folders.filter((path) => !isShut(path)), ...elsewhere.map(({ open }) => open), ...writes,
+  ]);
   // What the settings of the repository name is for Git alone, not for a filter or a hook that runs in there with it.
   const ofSettings = isPolicy && (filters.active || hookRun) ? [] : files.filter((path) => !isOwnPlace(path) && !isClosed(path));
-  const ofGit = commonDir === undefined ? [] : [...alternatesOf(join(commonDir, 'objects')), findIgnoreList(join(commonDir, 'info', 'exclude'))];
+  const ofGit = commonDir === undefined ? [] : [...alternatesOf(join(commonDir, 'objects'), links), findIgnoreList(join(commonDir, 'info', 'exclude'))];
   const extraRoBinds = [
-    ...besides(sandboxCwd, [...reads, ...filters.programs, ...(isPolicy ? hookRun?.readable ?? [] : []), ...ofSettings, ...ofGit]
+    ...besides(sandboxCwd, [...reads, ...filters.programs, ...(isPolicy ? hookRun?.readable ?? [] : []), ...ofSettings, ...ofGit, ...git.folders.filter(isShut), ...elsewhere.map(({ real }) => real)]
       .filter((path) => path === undefined || !extraRwBinds.some((folder) => isPathAtOrInside(path, folder)))),
     ...git.fixed,
   ];
@@ -457,6 +541,7 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
       settings: settingsFor(filters, settings)['GIT_CONFIG_GLOBAL'],
       reads: ownReads,
       writes: [...ownWrites, ...(filters.relay ? [filters.relay.folder] : [])],
+      links: [...links],
     };
     const sessionFolder = (isPolicy ? hookRun?.sessionFolder ?? filters.sessionFolder : undefined) ?? programs?.makeSessionFolder();
     const handle = spawnContainedProcess(['git', ...(sandboxCwd !== safeCwd ? ['-C', safeCwd] : []), ...hardenedArgs], {

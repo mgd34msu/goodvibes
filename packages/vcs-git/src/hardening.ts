@@ -1,12 +1,12 @@
-import { accessSync, closeSync, constants as fsConstants, existsSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, type Dirent } from 'node:fs';
+import { accessSync, constants as fsConstants, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, type Dirent, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
-import { freeMemory, isGitDir, isOwnWorktreeSetting, withoutHook, withoutPersonalHooks } from '@goodvibes/sandbox';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { freeMemory, isGitDir, isGitFolderOf, isOwnWorktreeSetting, tooManyLinks, withoutHook, withoutPersonalHooks } from '@goodvibes/sandbox';
+import { isClosed } from './closed-places.ts';
 import { fileStamp, isSettled, readSubmodules, type HashSize, type Submodules } from './index-file.ts';
 
 /** A path fits into this, and nothing else stands in these files. */
 const MAX_GITFILE_BYTES = 8 * 1024;
-const MAX_HEAD_PROBE_BYTES = 255;
 /** To read the settings takes so many times their size. */
 const CONFIG_MEMORY = 16;
 const SMALL_CONFIG_BYTES = 1024 * 1024;
@@ -23,7 +23,8 @@ const SKIP_MODULE_INTERNAL_DIRS: ReadonlySet<string> = new Set([
   'branches',
 ]);
 
-const UTF8_STRICT_DECODER = new TextDecoder('utf-8', { fatal: true });
+/** Without a mark at the start, as Git reads its settings. */
+const READABLE = new TextDecoder('utf-8');
 
 export class GitHardeningError extends Error {
   constructor(message: string) {
@@ -201,6 +202,20 @@ export function buildHardenedGitEnv(
   return out;
 }
 
+/** What a setting of the repository is overruled with, and the variable that has it, see `valuesFor`. */
+const OVERRULED_BY = {
+  '': 'GV_GIT_NOTHING', all: 'GV_GIT_ALL', false: 'GV_GIT_FALSE', never: 'GV_GIT_NEVER', no: 'GV_GIT_NO', none: 'GV_GIT_NONE', true: 'GV_GIT_TRUE',
+} as const;
+
+/** A flag for a setting that wins over what the repository says. */
+const overrule = (name: string, value: keyof typeof OVERRULED_BY): readonly string[] =>
+  // With `-c`, the name would end at its first "=".
+  (name.includes('=') ? [`--config-env=${name}=${OVERRULED_BY[value]}`] : ['-c', `${name}=${value}`]);
+
+/** The variables that these flags take their values from. */
+export const valuesFor = (flags: readonly string[]): Readonly<Record<string, string>> =>
+  (flags.some((flag) => flag.includes('=GV_GIT_')) ? Object.fromEntries(Object.entries(OVERRULED_BY).map(([value, name]) => [name, value])) : {});
+
 interface ParsedConfigEntry {
   readonly section: string;
   readonly subsection: string | undefined;
@@ -208,30 +223,29 @@ interface ParsedConfigEntry {
   readonly value: string;
 }
 
-/** Settings of any size are read, as long as there is the memory for it. */
-function readConfigFile(filePath: string, label: string): string | null {
-  return readBoundedRegularTextFile(filePath, undefined, label, true);
+const reasonOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+const isNotThere = (err: unknown): boolean => ['ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException).code ?? '');
+
+/** What a path leads to, through links as well. Undefined when nothing is there. */
+function lookThrough(path: string): Stats | undefined {
+  try {
+    return statSync(path);
+  } catch (err) {
+    if (isNotThere(err)) return undefined;
+    throw new GitHardeningError(`Git can't be used here: "${path}" can't be opened: ${reasonOf(err)}`);
+  }
 }
 
-function readBoundedRegularTextFile(
-  filePath: string,
-  mostBytes: number | undefined,
-  label: string,
-  allowMissing: boolean,
-): string | null {
-  let st: ReturnType<typeof lstatSync>;
-  try {
-    st = lstatSync(filePath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (allowMissing && code === 'ENOENT') {
-      return null;
-    }
-    throw new GitHardeningError(`Failed to inspect ${label} at "${filePath}": ${err instanceof Error ? err.message : String(err)}`);
-  }
-  if (st.isSymbolicLink() || !st.isFile()) {
-    throw new GitHardeningError(`Refusing non-regular ${label} at "${filePath}"`);
-  }
+/** Settings of any size are read, as long as there is the memory for it. */
+const readConfigFile = (filePath: string, label: string): string | null => readText(filePath, undefined, label);
+
+/** Reads a file of Git's, through a link as Git does. Null when there is none. What isn't in UTF-8 comes as `\ufffd`. */
+function readText(filePath: string, mostBytes: number | undefined, label: string): string | null {
+  const st = lookThrough(filePath);
+  if (st === undefined) return null;
+  if (!st.isFile()) throw new GitHardeningError(`Git can't be used here: "${filePath}" should be a file.`);
+  const real = realpathSync(filePath);
+  if (real !== filePath && isClosed(real)) throw new GitHardeningError(`Git can't be used here: "${filePath}" is a link to "${real}", which is closed to commands in the sandbox. A command may have made that link. If it is right, put the file itself there.`);
   // To ask for the free memory takes longer than to read a small file.
   const maxBytes = mostBytes ?? (st.size < SMALL_CONFIG_BYTES ? SMALL_CONFIG_BYTES : Math.floor(freeMemory() / CONFIG_MEMORY));
   if (st.size > maxBytes) {
@@ -241,7 +255,7 @@ function readBoundedRegularTextFile(
   try {
     buf = readFileSync(filePath);
   } catch (err) {
-    throw new GitHardeningError(`Failed to read ${label} at "${filePath}": ${err instanceof Error ? err.message : String(err)}`);
+    throw new GitHardeningError(`The ${label} "${filePath}" can't be read: ${reasonOf(err)}`);
   }
   if (buf.byteLength > maxBytes) {
     throw new GitHardeningError(`${label} at "${filePath}" exceeds maximum safe size (${buf.byteLength} > ${maxBytes} bytes)`);
@@ -249,37 +263,10 @@ function readBoundedRegularTextFile(
   if (buf.includes(0)) {
     throw new GitHardeningError(`Malformed ${label} at "${filePath}": contains NUL byte`);
   }
-  try {
-    return UTF8_STRICT_DECODER.decode(buf);
-  } catch {
-    throw new GitHardeningError(`Malformed ${label} at "${filePath}": invalid UTF-8`);
-  }
+  return READABLE.decode(buf);
 }
 
-function assertExistingRealDir(dirPath: string, label: string): void {
-  let st: ReturnType<typeof lstatSync>;
-  try {
-    st = lstatSync(dirPath);
-  } catch (err) {
-    throw new GitHardeningError(`Failed to inspect ${label} at "${dirPath}": ${err instanceof Error ? err.message : String(err)}`);
-  }
-  if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new GitHardeningError(`Refusing non-directory ${label} at "${dirPath}"`);
-  }
-}
-
-function inspectGitDirEntry(entryPath: string): 'missing' | 'symlink' | 'dir' | 'file' | 'other' {
-  try {
-    const st = lstatSync(entryPath);
-    if (st.isSymbolicLink()) return 'symlink';
-    if (st.isDirectory()) return 'dir';
-    if (st.isFile()) return 'file';
-    return 'other';
-  } catch {
-    return 'missing';
-  }
-}
-
+/** Whether something is there that lets itself be gone into, or run. */
 function isSearchableEntry(entryPath: string): boolean {
   try {
     accessSync(entryPath, fsConstants.X_OK);
@@ -289,253 +276,82 @@ function isSearchableEntry(entryPath: string): boolean {
   }
 }
 
-function inspectHeadFileStrict(dirPath: string): 'missing' | 'invalid' | 'valid' {
-  const headPath = join(dirPath, 'HEAD');
-  let st: ReturnType<typeof lstatSync>;
-  try {
-    st = lstatSync(headPath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') {
-      return 'missing';
-    }
-    throw new GitHardeningError(
-      `Failed to inspect HEAD at "${headPath}": ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-  if (st.isSymbolicLink()) {
-    throw new GitHardeningError(`Refusing git directory with symlinked HEAD at "${dirPath}"`);
-  }
-  if (st.isDirectory()) {
-    return 'invalid';
-  }
-  if (!st.isFile()) {
-    throw new GitHardeningError(`Refusing non-regular HEAD file at "${headPath}"`);
-  }
-  if (st.size === 0) {
-    return 'invalid';
-  }
-  if (st.size > MAX_GITFILE_BYTES) {
-    throw new GitHardeningError(
-      `HEAD file at "${headPath}" exceeds maximum safe size (${st.size} > ${MAX_GITFILE_BYTES} bytes)`,
-    );
-  }
-  const probeBuf = Buffer.alloc(Math.min(st.size, MAX_HEAD_PROBE_BYTES));
-  let fd: number | undefined;
-  let bytesRead = 0;
-  try {
-    fd = openSync(headPath, 'r');
-    bytesRead = readSync(fd, probeBuf, 0, probeBuf.length, 0);
-  } catch (err) {
-    throw new GitHardeningError(
-      `Failed to read HEAD at "${headPath}": ${err instanceof Error ? err.message : String(err)}`,
-    );
-  } finally {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch { /* ignore */ }
-    }
-  }
-  const prefix = probeBuf.subarray(0, bytesRead).toString('utf8');
-  const headText = prefix.split('\0', 1)[0] ?? '';
-  // Match C Git's `refs.c: validate_headref()` strictly: byte 0 must begin with
-  // `ref:` followed by ASCII sane_ctype whitespace (` `, `\t`, `\r`, `\n`) and `refs/`,
-  // or a 40/64-hex OID at byte 0 (without trimming leading whitespace).
-  return /^ref:[ \t\r\n]*refs\//.test(headText) || /^[0-9a-f]{40}/i.test(headText)
-    ? 'valid'
-    : 'invalid';
+interface Place {
+  /** The folder that the last name of the path is in, by its real path. */
+  readonly folder: string;
+  /** What the path leads to in the end. */
+  readonly path: string;
 }
 
-function resolvePathPosixStrict(
-  baseDir: string,
-  rawPath: string,
-  label: string,
-  options: {
-    readonly allowMissingLeaf: boolean;
-    readonly rejectSymlinkLeaf: boolean;
-    readonly allowHomePrefix?: boolean | undefined;
-  },
-): string | null {
-  if (!rawPath || /[\x00-\x1f\x7f]/.test(rawPath)) {
-    throw new GitHardeningError(`Refusing malformed ${label}: "${rawPath}"`);
-  }
-  if (options.allowHomePrefix && /%\(/.test(rawPath)) {
-    throw new GitHardeningError(`Refusing interpolated ${label}: "${rawPath}"`);
-  }
-  if (process.platform !== 'win32' && rawPath.includes('\\')) {
-    throw new GitHardeningError(`Refusing backslash in POSIX ${label}: "${rawPath}"`);
-  }
-
-  let cur: string;
-  let remainingRaw: string;
-  let isRelativePath = false;
-
-  if (options.allowHomePrefix && rawPath.startsWith('~')) {
-    if (rawPath.startsWith('~/')) {
-      const home = homedir();
-      if (!home || !isAbsolute(home)) {
-        throw new GitHardeningError(`Refusing ${label} "${rawPath}": unable to resolve home directory`);
-      }
-      try {
-        cur = realpathSync(home);
-      } catch (err) {
-        throw new GitHardeningError(
-          `Refusing ${label} "${rawPath}": unable to canonicalize home directory: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-      remainingRaw = rawPath.slice(2);
-    } else {
-      throw new GitHardeningError(`Refusing unverifiable tilde-expanded ${label} "${rawPath}"`);
-    }
-  } else if (isAbsolute(rawPath)) {
-    const parsedRoot = parse(rawPath).root;
-    cur = parsedRoot || '/';
-    remainingRaw = rawPath.slice(cur.length);
-  } else {
-    isRelativePath = true;
-    try {
-      cur = realpathSync(baseDir);
-    } catch (err) {
-      throw new GitHardeningError(
-        `Failed to canonicalize base directory "${baseDir}" for ${label}: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-    remainingRaw = rawPath;
-  }
-
-  const pathSepRe = process.platform === 'win32' ? /[\\/]+/ : /\/+/;
-  const queue: string[] = remainingRaw.split(pathSepRe).filter((seg) => seg.length > 0 && seg !== '.');
-  const hadDotDotInRaw = queue.includes('..');
-  let symlinkHops = 0;
-
-  while (queue.length > 0) {
-    const seg = queue.shift()!;
-    if (seg === '..') {
-      cur = dirname(cur);
-      continue;
-    }
-
-    const candidate = join(cur, seg);
-    let st: ReturnType<typeof lstatSync>;
-    try {
-      st = lstatSync(candidate);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (options.allowMissingLeaf && (code === 'ENOENT' || code === 'ENOTDIR')) {
-        return null;
-      }
-      throw new GitHardeningError(
-        `Failed to inspect ${label} segment "${candidate}": ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-
-    if (st.isSymbolicLink()) {
-      const isLeaf = queue.length === 0;
-      if (isLeaf && options.rejectSymlinkLeaf) {
-        throw new GitHardeningError(`Refusing symlinked ${label} at "${candidate}"`);
-      }
-      // Fail closed on any relative-path symlink traversal or any symlink combined with `..`
-      // so lexical path.resolve() and kernel open(2) resolution can NEVER diverge.
-      if (isRelativePath || hadDotDotInRaw || queue.includes('..')) {
-        throw new GitHardeningError(
-          `Refusing symlinked path traversal in ${label} "${rawPath}" at "${candidate}"`,
-        );
-      }
-      symlinkHops += 1;
-      if (symlinkHops > MAX_SYMLINK_HOPS) {
-        throw new GitHardeningError(`Symlink loop detected while resolving ${label} "${rawPath}"`);
-      }
-      let linkTarget: string;
-      try {
-        linkTarget = readlinkSync(candidate);
-      } catch (err) {
-        throw new GitHardeningError(
-          `Failed to read symlink in ${label} at "${candidate}": ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-      if (!linkTarget || /[\x00-\x1f\x7f]/.test(linkTarget)) {
-        throw new GitHardeningError(`Malformed symlink target in ${label} at "${candidate}"`);
-      }
-      if (process.platform !== 'win32' && linkTarget.includes('\\')) {
-        throw new GitHardeningError(`Refusing backslash in POSIX symlink target for ${label} at "${candidate}"`);
-      }
-      const targetSegs = (isAbsolute(linkTarget) ? linkTarget.slice((parse(linkTarget).root || '/').length) : linkTarget)
-        .split(pathSepRe)
-        .filter((s) => s.length > 0 && s !== '.');
-      if (targetSegs.includes('..')) {
-        throw new GitHardeningError(
-          `Refusing symlink target containing parent traversal in ${label} "${rawPath}" at "${candidate}"`,
-        );
-      }
-      if (isAbsolute(linkTarget)) {
-        cur = parse(linkTarget).root || '/';
-      }
-      queue.unshift(...targetSegs);
-      continue;
-    }
-
-    cur = candidate;
-  }
-
-  return cur;
-}
+/** Whether a name has lost some of its bytes, so that nothing can be found by it any more. */
+const isDamaged = (name: string): boolean => name.includes('\ufffd');
 
 /**
- * Parse a single-line Git path pointer file (`.git` `gitdir: <path>`, `commondir`, or
- * linked-worktree admin `gitdir` back-pointer) matching C Git's trailing-newline-only stripping
- * (`setup.c:read_gitfile_gently` / `strbuf_trim_trailing_newline`), and fail closed on any
- * leading/trailing whitespace or control characters so config discovery can NEVER diverge from
- * C Git's path resolution.
+ * Where a path leads that stands in one of Git's files, `base` being the folder it counts from. Null when nothing is there. As for
+ * Git itself, `..` behind a link is the folder above the one that the link leads to: `realpathSync` takes it by the text
+ * of the path. `links` gets the links on the way.
  */
-export function parseStrictGitPointerPath(
-  content: string,
-  prefix: string | undefined,
-  label: string,
-  filePath: string,
-): string {
-  const line = content.replace(/\r?\n$/, '');
-  let rawTarget: string;
-  if (prefix !== undefined) {
-    if (!line.startsWith(prefix)) {
-      throw new GitHardeningError(`Malformed ${label} at "${filePath}": missing "${prefix}" directive`);
+export function follow(base: string, path: string, links?: Set<string>): Place | null {
+  let hops = 0;
+  const go = (from: string, names: readonly string[]): string => {
+    const left = [...names];
+    let at = from;
+    for (let name = left.shift(); name !== undefined; name = left.shift()) {
+      if (name === '' || name === '.') continue;
+      if (name === '..') {
+        at = dirname(at);
+        continue;
+      }
+      const next = join(at, name);
+      if (!lstatSync(next).isSymbolicLink()) {
+        at = next;
+        continue;
+      }
+      if ((hops += 1) > MAX_SYMLINK_HOPS) throw tooManyLinks(path);
+      links?.add(next);
+      const target = readlinkSync(next);
+      if (isDamaged(target)) throw new Error('it leads through a link to a name that is not in UTF-8');
+      if (isAbsolute(target)) at = '/';
+      left.unshift(...target.split('/'));
     }
-    rawTarget = line.slice(prefix.length);
-  } else {
-    rawTarget = line;
+    return at;
+  };
+  try {
+    if (isDamaged(path)) throw new Error('it is not in UTF-8');
+    const names = path.split('/').filter((name) => name !== '' && name !== '.');
+    const last = names.at(-1);
+    const from = isAbsolute(path) ? '/' : realpathSync(base);
+    if (last === undefined || last === '..') {
+      const there = go(from, names);
+      return { folder: dirname(there), path: there };
+    }
+    const folder = go(from, names.slice(0, -1));
+    return { folder, path: go(folder, [last]) };
+  } catch (err) {
+    if (isNotThere(err)) return null;
+    throw new GitHardeningError(`Git can't be used here: the path "${path}", which one of its files in "${base}" names, can't be followed: ${reasonOf(err)}`);
   }
-  if (!rawTarget) {
-    throw new GitHardeningError(`Malformed ${label} at "${filePath}": empty path`);
-  }
-  if (/^\s|\s$/.test(rawTarget) || /[\x00-\x1f\x7f]/.test(rawTarget)) {
-    throw new GitHardeningError(
-      `Refusing ${label} at "${filePath}" with leading/trailing whitespace or control characters`,
-    );
-  }
-  if (process.platform !== 'win32' && rawTarget.includes('\\')) {
-    throw new GitHardeningError(
-      `Refusing backslash in POSIX ${label} at "${filePath}"`,
-    );
-  }
-  return rawTarget;
 }
 
-function resolveGitCommonDir(gitDir: string): string | null {
-  const commonDirPath = join(gitDir, 'commondir');
-  const commonDirContent = readBoundedRegularTextFile(
-    commonDirPath,
-    MAX_GITFILE_BYTES,
-    'commondir file',
-    true,
-  );
-  if (commonDirContent === null) return null;
-  const commonRel = parseStrictGitPointerPath(commonDirContent, undefined, 'commondir file', commonDirPath);
-  const commonDir = resolvePathPosixStrict(gitDir, commonRel, 'commondir target', {
-    allowMissingLeaf: true,
-    rejectSymlinkLeaf: true,
-  });
-  if (commonDir === null) {
-    throw new GitHardeningError(`Git can't use "${gitDir}": the Git folder of its repository, "${resolve(gitDir, commonRel)}", is not there.`);
+/** The path that stands in a file of Git that leads elsewhere: `.git` with its `prefix`, `commondir`, or the `gitdir` of a worktree. */
+export function parseStrictGitPointerPath(content: string, prefix: string | undefined, label: string, filePath: string): string {
+  // Git takes everything else as it is, also a space at the end.
+  const line = content.replace(/[\r\n]+$/, '');
+  if (!line.startsWith(prefix ?? '') || line.length === (prefix ?? '').length) {
+    throw new GitHardeningError(`The ${label} "${filePath}" doesn't name a folder.`);
   }
-  assertExistingRealDir(commonDir, 'commondir target');
+  return line.slice((prefix ?? '').length);
+}
+
+function resolveGitCommonDir(gitDir: string, links?: Set<string>): string | null {
+  const commonDirPath = join(gitDir, 'commondir');
+  const content = readText(commonDirPath, MAX_GITFILE_BYTES, 'commondir file');
+  if (content === null) return null;
+  const named = parseStrictGitPointerPath(content, undefined, 'commondir file', commonDirPath);
+  const commonDir = follow(gitDir, named, links)?.path;
+  if (commonDir === undefined || !lookThrough(commonDir)?.isDirectory()) {
+    throw new GitHardeningError(`Git can't use "${gitDir}": the Git folder of its repository, "${resolve(gitDir, named)}", is not there.`);
+  }
   return commonDir;
 }
 
@@ -561,28 +377,16 @@ function collectModulesDirConfigFiles(
   scan: ModuleScan,
 ): void {
   const modulesRoot = join(gitDir, 'modules');
-  let rootSt: ReturnType<typeof lstatSync>;
-  try {
-    rootSt = lstatSync(modulesRoot);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') {
-      return;
-    }
-    throw new GitHardeningError(
-      `Failed to inspect submodule modules directory at "${modulesRoot}": ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-  if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
-    throw new GitHardeningError(`Refusing non-directory submodule modules entry at "${modulesRoot}"`);
-  }
-
+  if (!lookThrough(modulesRoot)?.isDirectory()) return;
   const realModulesRoot = canonicalizeDirForCycleCheck(modulesRoot);
   if (scan.completedModulesRoots.has(realModulesRoot)) {
     return;
   }
 
-  const walk = (dir: string): void => {
+  /** What a link has led to: one can lead to a folder that it is in. */
+  const throughLinks = new Set<string>();
+  /** A link can lead to the whole disk, too, so behind one only Git folders are gone into. */
+  const walk = (dir: string, isBehindLink: boolean): void => {
     let entries: Dirent[];
     try {
       entries = readdirSync(dir, { withFileTypes: true });
@@ -594,31 +398,25 @@ function collectModulesDirConfigFiles(
     for (const entry of entries) {
       const { name } = entry;
       const full = join(dir, name);
-      let kind: Pick<Dirent, 'isSymbolicLink' | 'isFile' | 'isDirectory'> = entry;
-      if (!entry.isSymbolicLink() && !entry.isFile() && !entry.isDirectory()) {
-        // Not every file system says in the list of a folder what each entry is.
-        try {
-          kind = lstatSync(full);
-        } catch (err) {
-          throw new GitHardeningError(
-            `Failed to inspect submodule modules entry "${full}": ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      }
-      if (kind.isSymbolicLink()) {
-        throw new GitHardeningError(`Refusing symlink inside submodule modules directory at "${full}"`);
-      }
+      // Not every file system says in the list of a folder what each entry is.
+      const kind = entry.isFile() || entry.isDirectory() ? entry : lookThrough(full);
+      if (kind === undefined) continue;
       if (name === 'commondir' && kind.isFile()) {
         collectGitDirConfigFiles(dir, out, out, scan);
       } else if ((name === 'config' || name === 'config.worktree') && kind.isFile()) {
         out.add(full);
       } else if (kind.isDirectory() && !SKIP_MODULE_INTERNAL_DIRS.has(name)) {
-        walk(full);
+        const isLink = !entry.isDirectory() && lstatSync(full).isSymbolicLink();
+        if ((isLink || isBehindLink) && !isGitDir(full)) continue;
+        const real = isLink ? canonicalizeDirForCycleCheck(full) : full;
+        if (isLink && throughLinks.has(real)) continue;
+        if (isLink) throughLinks.add(real);
+        walk(real, false);
       }
     }
   };
 
-  walk(modulesRoot);
+  walk(realModulesRoot, lstatSync(modulesRoot).isSymbolicLink());
   scan.completedModulesRoots.add(realModulesRoot);
 }
 
@@ -648,68 +446,21 @@ function collectGitDirConfigFiles(
   }
 }
 
-function inspectGitDirectoryStructure(dirPath: string): { readonly isValid: boolean; readonly hasRepoMarkers: boolean } {
-  const headPath = join(dirPath, 'HEAD');
-  const headKind = inspectGitDirEntry(headPath);
-  if (headKind === 'missing' || headKind === 'dir') {
-    return { isValid: false, hasRepoMarkers: false };
+/** Whether a folder without a `.git` looks like a Git folder itself: its settings are read then, whether Git takes it for one or not. */
+function looksLikeGitDir(dirPath: string): boolean {
+  let head: Stats;
+  try {
+    head = lstatSync(join(dirPath, 'HEAD'));
+  } catch {
+    return false;
   }
+  if (head.isDirectory()) return false;
+  if (!head.isFile() && !head.isSymbolicLink()) throw new GitHardeningError(`Git can't be used here: "${join(dirPath, 'HEAD')}" should be a file.`);
   const commonDir = resolveGitCommonDir(dirPath) ?? dirPath;
-  const objectsPath = join(commonDir, 'objects');
-  const refsPath = join(commonDir, 'refs');
-  const reftablePath = join(commonDir, 'reftable');
-  const objectsKind = inspectGitDirEntry(objectsPath);
-  const refsKind = inspectGitDirEntry(refsPath);
-  const reftableKind = inspectGitDirEntry(reftablePath);
-  const objectsPresent = objectsKind === 'dir' || objectsKind === 'symlink';
-  const anyRefStorePresent =
-    refsKind === 'dir'
-    || refsKind === 'symlink'
-    || reftableKind === 'dir'
-    || reftableKind === 'symlink';
-  if (objectsPresent && anyRefStorePresent) {
-    if (
-      headKind === 'symlink'
-      || objectsKind === 'symlink'
-      || refsKind === 'symlink'
-      || reftableKind === 'symlink'
-    ) {
-      throw new GitHardeningError(
-        `Refusing git directory with symlinked HEAD/objects/refs/reftable at "${dirPath}"`,
-      );
-    }
-  }
-  if (headKind === 'symlink' && (objectsPresent || anyRefStorePresent)) {
-    throw new GitHardeningError(
-      `Refusing git directory with symlinked HEAD at "${dirPath}"`,
-    );
-  }
-  // Match C Git's `setup.c:is_git_directory()` strictly:
-  // 1. Both `<commonDir>/objects` AND `<commonDir>/refs` must exist and pass `access(..., X_OK)`
-  //    (real Git reftable repos always maintain a searchable stub `refs/` directory; never treat
-  //    `reftable/` alone without `refs/` as a valid Git directory).
-  // 2. Both `dirPath` and `commonDir` must be searchable (`X_OK`).
-  // If `objects` or `refs` is non-searchable or an executable non-directory file, keep
-  // `isValid: false` so `discoverRepoLayout` continues walking upward to enclosing parent repos
-  // while still inspecting local `config` when `hasRepoMarkers` is true.
-  const objectsSearchable = isSearchableEntry(objectsPath);
-  const refsSearchable = isSearchableEntry(refsPath);
-  if (objectsKind === 'dir' && refsKind === 'dir') {
-    if (!objectsSearchable || !refsSearchable || !isSearchableEntry(dirPath) || !isSearchableEntry(commonDir)) {
-      return { isValid: false, hasRepoMarkers: true };
-    }
-    return { isValid: inspectHeadFileStrict(dirPath) === 'valid', hasRepoMarkers: true };
-  }
-  const objectsLooksGit = objectsKind === 'dir' || (objectsKind === 'file' && objectsSearchable);
-  const refsLooksGit = refsKind === 'dir' || (refsKind === 'file' && refsSearchable);
-  if (objectsLooksGit && refsLooksGit) {
-    return { isValid: false, hasRepoMarkers: true };
-  }
-  return { isValid: false, hasRepoMarkers: false };
-}
-
-function isValidGitDirectory(dirPath: string): boolean {
-  return inspectGitDirectoryStructure(dirPath).isValid;
+  return ['objects', 'refs'].every((name) => {
+    const path = join(commonDir, name);
+    return lookThrough(path)?.isDirectory() || isSearchableEntry(path);
+  });
 }
 
 export interface DiscoveredRepoLayout {
@@ -719,13 +470,25 @@ export interface DiscoveredRepoLayout {
   readonly gitDir?: string | undefined;
   readonly commonDir?: string | undefined;
   readonly worktreeRoot?: string | undefined;
+  /** The links on the way from the folder of the files to these two. */
+  readonly links: readonly string[];
+}
+
+/**
+ * Nothing is read from a Git folder that commands can't read only because the `.git` in `top` leads there: a command can have
+ * changed that. A worktree is named in its Git folder, too.
+ */
+function assertMayLeadTo(top: string, gitDir: string, commonDir = gitDir): void {
+  if ((isClosed(gitDir) || isClosed(commonDir)) && !isGitFolderOf(top, commonDir)) {
+    throw new GitHardeningError(`Git can't be used in "${top}": its .git leads to "${gitDir}", which is closed to commands in the sandbox. A command may have changed that. If it is right, move that folder to another place.`);
+  }
 }
 
 /**
  * The Git folder that the `.git` file in `top` leads to. Git ends at such a file as well when it leads to nothing, as after the
  * repository of a worktree was moved, but says only "(null)".
  */
-function followGitFile(top: string, size: number): { readonly gitDir: string; readonly commonDir: string | undefined } {
+function followGitFile(top: string, size: number, links: Set<string>): { readonly gitDir: string; readonly commonDir: string | undefined } {
   const unusable = (why: string): GitHardeningError => new GitHardeningError(`Git can't be used in "${top}": ${why}`);
   const dotGit = join(top, '.git');
   let raw = '';
@@ -735,13 +498,14 @@ function followGitFile(top: string, size: number): { readonly gitDir: string; re
     throw unusable('its .git file can\'t be read.');
   }
   if (!/^gitdir: [^\r\n\0]/.test(raw)) throw unusable('its .git file doesn\'t say where its Git folder is.');
-  const content = readBoundedRegularTextFile(dotGit, MAX_GITFILE_BYTES, '.git file', false) ?? '';
+  const content = readText(dotGit, MAX_GITFILE_BYTES, '.git file') ?? '';
   const target = parseStrictGitPointerPath(content, 'gitdir: ', '.git file', dotGit);
-  const gitDir = resolvePathPosixStrict(top, target, 'gitdir target', { allowMissingLeaf: true, rejectSymlinkLeaf: true });
-  if (gitDir === null) throw unusable(`its .git file leads to "${resolve(top, target)}", which is not there.`);
-  const common = isSearchableEntry(gitDir) && inspectGitDirEntry(gitDir) === 'dir' ? resolveGitCommonDir(gitDir) : null;
+  const gitDir = follow(top, target, links)?.path;
+  if (gitDir === undefined) throw unusable(`its .git file leads to "${resolve(top, target)}", which is not there.`);
+  const commonDir = (isSearchableEntry(gitDir) && lookThrough(gitDir)?.isDirectory() ? resolveGitCommonDir(gitDir, links) : null) ?? undefined;
   if (!isGitDir(gitDir)) throw unusable(`its .git file leads to "${gitDir}", which is not a Git folder that can be used.`);
-  return { gitDir, commonDir: common ?? undefined };
+  assertMayLeadTo(top, gitDir, commonDir);
+  return { gitDir, commonDir };
 }
 
 export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
@@ -766,44 +530,39 @@ export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
     for (const dir of gitDirs) collectGitDirConfigFiles(dir, new Set(), found, scan);
     return found;
   };
+  const links = new Set<string>();
   let cur = startDir;
   let bareGitDir: string | undefined;
 
   while (true) {
-    const dotGit = join(cur, '.git');
-    let st: ReturnType<typeof lstatSync> | null = null;
-    try {
-      st = lstatSync(dotGit);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-        throw new GitHardeningError(`Failed to inspect .git at "${dotGit}": ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-
-    if (st !== null) {
-      if (st.isSymbolicLink()) {
-        // Git passes over a link to nothing.
-        if (existsSync(dotGit)) throw new GitHardeningError(`Git can't be used in "${cur}": its .git is a link to another place, and GoodVibes doesn't follow one.`);
-      } else if (st.isDirectory()) {
+    let dotGit = join(cur, '.git');
+    // Git passes over a link to nothing.
+    const st = lookThrough(dotGit);
+    if (st !== undefined) {
+      if (st.isDirectory()) {
+        // It can be a link to another place.
+        dotGit = follow(cur, '.git', links)?.path ?? dotGit;
         // Always inspect commondir + config files on `.git/` directories, and only terminate
         // the upward walk when `.git/` is a genuine Git directory (preventing empty/decoy `.git/`
         // subdirectories from masking an enclosing parent repository's `.git/config`).
         // Git passes over one that it can't open as well, such as one that another user has in `/tmp`.
         const isOpen = isSearchableEntry(dotGit);
+        if (isOpen) assertMayLeadTo(cur, dotGit);
         if (isOpen) collect(dotGit);
-        if (isOpen && isValidGitDirectory(dotGit)) {
-          const commonDir = resolveGitCommonDir(dotGit) ?? undefined;
+        if (isOpen && isGitDir(dotGit)) {
+          const commonDir = resolveGitCommonDir(dotGit, links) ?? undefined;
+          assertMayLeadTo(cur, dotGit, commonDir);
           return {
             configFiles: [...collected],
             findSubmoduleConfigFiles,
             gitDir: dotGit,
             ...(commonDir !== undefined ? { commonDir } : {}),
             worktreeRoot: cur,
+            links: [...links],
           };
         }
       } else if (st.isFile()) {
-        const { gitDir, commonDir } = followGitFile(cur, st.size);
+        const { gitDir, commonDir } = followGitFile(cur, st.size, links);
         collect(gitDir);
         return {
           configFiles: [...collected],
@@ -811,21 +570,19 @@ export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
           gitDir,
           ...(commonDir !== undefined ? { commonDir } : {}),
           worktreeRoot: cur,
+          links: [...links],
         };
       } else {
-        throw new GitHardeningError(`Refusing unsupported .git file type at "${dotGit}"`);
+        throw new GitHardeningError(`Git can't be used in "${cur}": its .git is neither a folder nor a file.`);
       }
     }
 
-    const bareCheck = inspectGitDirectoryStructure(cur);
-    if (bareCheck.hasRepoMarkers) {
+    if (looksLikeGitDir(cur)) {
       collect(cur);
       // Do NOT stop early on bare-looking directories without `.git`: keep walking upward so
       // any enclosing ancestor `.git/config` is also inspected and neutralized even if C Git
       // rejects this bare candidate and climbs to an enclosing parent repository.
-      if (bareCheck.isValid && bareGitDir === undefined) {
-        bareGitDir = cur;
-      }
+      if (bareGitDir === undefined && isGitDir(cur)) bareGitDir = cur;
     }
 
     const parent = dirname(cur);
@@ -833,10 +590,11 @@ export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
     cur = parent;
   }
 
-  const bareCommonDir = bareGitDir !== undefined ? (resolveGitCommonDir(bareGitDir) ?? undefined) : undefined;
+  const bareCommonDir = bareGitDir !== undefined ? (resolveGitCommonDir(bareGitDir, links) ?? undefined) : undefined;
   return {
     configFiles: [...collected],
     findSubmoduleConfigFiles,
+    links: [...links],
     ...(bareGitDir !== undefined ? { gitDir: bareGitDir } : {}),
     ...(bareCommonDir !== undefined ? { commonDir: bareCommonDir } : {}),
   };
@@ -849,14 +607,9 @@ export function sharedGitFolder(folder: string): string | undefined {
 }
 
 function submodulesIn(indexPath: string, hashSize: HashSize): Submodules {
-  switch (inspectGitDirEntry(indexPath)) {
-    case 'missing':
-      return new Map();
-    case 'file':
-      break;
-    default:
-      throw new GitHardeningError(`Refusing non-regular git index at "${indexPath}"`);
-  }
+  const index = lookThrough(indexPath);
+  if (index === undefined) return new Map();
+  if (!index.isFile()) throw new GitHardeningError(`Git can't be used here: "${indexPath}" should be a file.`);
   try {
     return readSubmodules(indexPath, hashSize);
   } catch (err) {
@@ -865,19 +618,8 @@ function submodulesIn(indexPath: string, hashSize: HashSize): Submodules {
 }
 
 function assertSafeSubmoduleRelPath(rawPath: string, sourceLabel: string): string {
-  if (
-    !rawPath
-    || /[\x00-\x1f\x7f]/.test(rawPath)
-    || isAbsolute(rawPath)
-    || (process.platform !== 'win32' && rawPath.includes('\\'))
-  ) {
-    throw new GitHardeningError(`Refusing unsafe submodule path "${rawPath}" from ${sourceLabel}`);
-  }
-  const segs = rawPath.split('/');
-  for (const seg of segs) {
-    if (seg === '..' || seg === '.git') {
-      throw new GitHardeningError(`Refusing unsafe submodule path "${rawPath}" from ${sourceLabel}`);
-    }
+  if (!rawPath || isAbsolute(rawPath) || rawPath.split('/').some((part) => part === '..' || part === '.git')) {
+    throw new GitHardeningError(`Git can't be used here: ${sourceLabel} has a submodule at "${rawPath}", which is not a folder in the project.`);
   }
   return rawPath;
 }
@@ -933,7 +675,7 @@ function collectWorktreeSubmodules(
     for (const entry of entries) {
       if (entry.section === 'submodule' && entry.subsection !== undefined) {
         if (OWN_SUBMODULE_SETTINGS.has(entry.key)) {
-          outSubmoduleNames.add(assertNeutralizableSubsection(entry.subsection, 'submodule', gitmodulesPath));
+          outSubmoduleNames.add(readableName(entry.subsection, 'submodule', gitmodulesPath));
         }
         if (entry.key === 'path' && entry.value.trim().length > 0) {
           candidatePaths.add(assertSafeSubmoduleRelPath(entry.value.trim(), gitmodulesPath));
@@ -952,58 +694,21 @@ function collectWorktreeSubmodules(
     const subDir = join(realWorktree, relSubPath);
 
     const subDotGit = join(subDir, '.git');
-    let subSt: ReturnType<typeof lstatSync> | null = null;
-    try {
-      subSt = lstatSync(subDotGit);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-        throw new GitHardeningError(
-          `Failed to inspect submodule .git at "${subDotGit}": ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
-    if (subSt === null) continue;
-    if (subSt.isSymbolicLink()) {
-      throw new GitHardeningError(`Refusing symlinked submodule .git entry at "${subDotGit}"`);
-    }
-    if (subSt.isDirectory()) {
-      collectGitDirConfigFiles(subDotGit, outConfigs, others);
-      collectWorktreeSubmodules(
-        subDir,
-        subDotGit,
-        outConfigs,
-        others,
-        outSubmoduleNames,
-        hashSize,
-        visitedWorktrees,
-      );
-    } else if (subSt.isFile()) {
-      const content = readBoundedRegularTextFile(subDotGit, MAX_GITFILE_BYTES, 'submodule .git file', false);
-      if (content === null) {
-        throw new GitHardeningError(`Unreadable submodule .git file at "${subDotGit}"`);
-      }
-      const rawTarget = parseStrictGitPointerPath(content, 'gitdir: ', 'submodule .git file', subDotGit);
-      const subGitDir = resolvePathPosixStrict(subDir, rawTarget, 'submodule gitdir target', {
-        allowMissingLeaf: true,
-        rejectSymlinkLeaf: true,
-      });
+    const dotGit = lookThrough(subDotGit);
+    if (dotGit === undefined) continue;
+    let subGitDir = canonicalizeDirForCycleCheck(subDotGit);
+    if (dotGit.isFile()) {
+      const content = readText(subDotGit, MAX_GITFILE_BYTES, 'submodule .git file') ?? '';
+      const place = follow(subDir, parseStrictGitPointerPath(content, 'gitdir: ', 'submodule .git file', subDotGit));
       // Nothing is there that Git could run. If it needs the submodule, it says itself what is wrong.
-      if (subGitDir === null) continue;
-      assertExistingRealDir(subGitDir, 'submodule gitdir target');
-      collectGitDirConfigFiles(subGitDir, outConfigs, others);
-      collectWorktreeSubmodules(
-        subDir,
-        subGitDir,
-        outConfigs,
-        others,
-        outSubmoduleNames,
-        hashSize,
-        visitedWorktrees,
-      );
-    } else {
-      throw new GitHardeningError(`Refusing unsupported submodule .git file type at "${subDotGit}"`);
+      if (place === null) continue;
+      subGitDir = place.path;
     }
+    if (!lookThrough(subGitDir)?.isDirectory()) {
+      throw new GitHardeningError(`Git can't be used here: the .git of the submodule "${subDir}" leads to "${subGitDir}", which is not a folder.`);
+    }
+    collectGitDirConfigFiles(subGitDir, outConfigs, others);
+    collectWorktreeSubmodules(subDir, subGitDir, outConfigs, others, outSubmoduleNames, hashSize, visitedWorktrees);
   }
 }
 
@@ -1229,86 +934,66 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
   return entries;
 }
 
-function assertNeutralizableSubsection(subsection: string, section: string, filePath: string): string {
-  if (!subsection || /[=\0\r\n]/.test(subsection)) {
-    throw new GitHardeningError(
-      `Refusing un-neutralizable ${section} subsection name in "${filePath}"`,
-    );
+/** A name that Git can be told on its command line, where all is UTF-8 and one that is not would be another one. */
+function readableName(name: string, section: string, filePath: string): string {
+  if (isDamaged(name)) {
+    throw new GitHardeningError(`Git can't be used here: "${filePath}" has a section [${section} "…"] with a name that is not in UTF-8. Give it another name there.`);
   }
-  return subsection;
+  return name;
 }
 
-const FORBIDDEN_HTTP_TLS_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
-  'sslcainfo',
-  'sslcapath',
-  'sslcert',
-  'sslkey',
-  'sslcerttype',
-  'sslkeytype',
-  'sslcertpasswordprotected',
-  'pinnedpubkey',
-  'sslbackend',
-  'schannelcheckrevoke',
-  'schannelusesslcainfo',
-  'curloptresolve',
-  'sslversion',
-  'sslcipherlist',
-  'proxysslcainfo',
-  'proxysslcert',
-  'proxysslkey',
-  'proxysslcertpasswordprotected',
-  'proxysslverify',
-  'delegation',
-  'emptyauth',
-  'proactiveauth',
+/** What a repository can say about the way to a server, in `http.<key>` and `http.<address>.<key>`, and what it is overruled with. */
+const HTTP_SETTINGS: ReadonlyMap<string, readonly [name: string, value: keyof typeof OVERRULED_BY]> = new Map(([
+  ['proxy', ''], ['sslVerify', 'true'], ['cookieFile', ''], ['extraHeader', ''], ['followRedirects', 'false'], ['delegation', 'none'], ['emptyAuth', 'false'],
+  ['proactiveAuth', 'none'], ['sslVersion', ''], ['sslCipherList', ''], ['sslCertPasswordProtected', 'false'], ['proxySSLCertPasswordProtected', 'false'],
+] as const).map((setting) => [setting[0].toLowerCase(), setting]));
+
+/**
+ * These say which server is the right one, and Git knows no value that takes them back. They only matter to a run that reaches
+ * a server.
+ */
+const TRUST_IN_SERVERS: ReadonlySet<string> = new Set([
+  'sslcainfo', 'sslcapath', 'sslcert', 'sslkey', 'sslcerttype', 'sslkeytype', 'sslbackend', 'pinnedpubkey', 'schannelcheckrevoke', 'schannelusesslcainfo',
+  'curloptresolve', 'proxysslcainfo', 'proxysslcert', 'proxysslkey', 'proxysslverify',
 ]);
 
-function resolveIncludePath(currentConfigPath: string, rawPath: string): string | null {
-  if (/%\(/.test(rawPath)) {
-    throw new GitHardeningError(`Refusing interpolated git config include path: "${rawPath}"`);
+/** Settings of a section with a name that would start a program, and what they are overruled with. Git reads the keys in any case. */
+const PROGRAMS: Readonly<Record<string, Readonly<Record<string, readonly [name: string, value: keyof typeof OVERRULED_BY]>>>> = {
+  branch: { mergeoptions: ['mergeOptions', ''] },
+  credential: { helper: ['helper', ''] },
+  diff: { textconv: ['textconv', ''], command: ['command', ''] },
+  difftool: { cmd: ['cmd', ''] },
+  gpg: { program: ['program', 'false'], defaultkeycommand: ['defaultKeyCommand', ''] },
+  merge: { driver: ['driver', ''] },
+  mergetool: { cmd: ['cmd', ''] },
+  // Pushes name what they push.
+  remote: { mirror: ['mirror', 'false'], proxy: ['proxy', ''], receivepack: ['receivepack', ''], uploadpack: ['uploadpack', ''], vcs: ['vcs', ''] },
+};
+
+/** Where a settings file is that another one names. Null when it isn't there: Git goes on without it. */
+function findIncluded(folder: string, named: string, by: string, links: Set<string>): Place | null {
+  if (/^~[^/]|^%\(/.test(named)) {
+    throw new GitHardeningError(`Git can't be used here: "${by}" includes "${named}", and GoodVibes can't tell where that is. Write the whole path there.`);
   }
-  return resolvePathPosixStrict(dirname(currentConfigPath), rawPath, 'git config include path', {
-    allowMissingLeaf: true,
-    rejectSymlinkLeaf: true,
-    allowHomePrefix: true,
-  });
+  return named.startsWith('~/') ? follow(homedir(), named.slice(2), links) : follow(folder, named, links);
 }
 
 interface ConfigNeutralizationFindings {
+  /** The settings that are overruled, each with its value. */
+  readonly overruled: Map<string, keyof typeof OVERRULED_BY>;
   readonly filters: Set<string>;
-  readonly diffTextconvs: Set<string>;
-  readonly diffCommands: Set<string>;
-  readonly difftoolCommands: Set<string>;
-  readonly mergeDrivers: Set<string>;
-  readonly mergetoolCommands: Set<string>;
-  readonly branchMergeOptions: Set<string>;
   readonly submodules: Set<string>;
-  readonly gpgFormats: Set<string>;
-  readonly gpgDefaultKeyCommands: Set<string>;
   readonly hooks: Set<string>;
-  readonly credentialHelpers: Set<string>;
-  readonly remoteProxies: Set<string>;
-  readonly remoteReceivePacks: Set<string>;
-  readonly remoteUploadPacks: Set<string>;
-  readonly remoteVcs: Set<string>;
-  readonly remoteMirrors: Set<string>;
-  readonly remotePromisors: Set<string>;
-  readonly remotePartialCloneFilters: Set<string>;
-  readonly protocolAllows: Set<string>;
-  readonly httpProxies: Set<string>;
-  readonly httpSslVerifies: Set<string>;
-  readonly httpCookieFiles: Set<string>;
-  readonly httpExtraHeaders: Set<string>;
-  readonly httpFollowRedirects: Set<string>;
-  readonly pagerCommands: Set<string>;
   /** Folders that `core.worktree` names, where Git has set it itself. */
   readonly ownFolders: Set<string>;
   /** The lists of ignored files that `core.excludesFile` names. */
   readonly ignoreLists: Set<string>;
+  /** Links that lead to a settings file. */
+  readonly links: Set<string>;
+  readonly reachesServers: boolean;
   lfsPrograms: boolean;
-  diffExternal: boolean;
-  gpgProgram: boolean;
   objectFormatSha256: boolean;
+  isPartial: boolean;
 }
 
 function isStrictlyInsideWorktree(rootDir: string, candidate: string): boolean {
@@ -1338,10 +1023,8 @@ function assertSafeSubmoduleCoreWorktree(
   if (
     allowedWorktreeRoots.length === 0
     || !trimmed
-    || trimmed.includes('\0')
     || isAbsolute(trimmed)
     || trimmed.startsWith('~')
-    || (process.platform !== 'win32' && trimmed.includes('\\'))
   ) {
     throw new GitHardeningError(
       `Refusing repo-local "core.worktree" override in "${configPath}"`,
@@ -1385,8 +1068,7 @@ function assertOwnCoreWorktree(
   try {
     const realConfigDir = realpathSync(dirname(configPath));
     if (trimmed.startsWith('~')) throw new Error('not a path Git writes');
-    named = resolvePathPosixStrict(realConfigDir, trimmed, 'core.worktree', { allowMissingLeaf: true, rejectSymlinkLeaf: true })
-      ?? resolve(realConfigDir, trimmed);
+    named = follow(realConfigDir, trimmed)?.path ?? resolve(realConfigDir, trimmed);
   } catch {
     throw new GitHardeningError(`Refusing repo-local "core.worktree" override in "${configPath}"`);
   }
@@ -1414,9 +1096,15 @@ interface InspectConfigOptions {
 /** What the check needs of a settings file. Which remote branch belongs to a branch isn't, and that can be nearly all of it. */
 function readConfig(file: string): readonly ParsedConfigEntry[] | null {
   const content = readConfigFile(file, 'git config');
-  return content === null
-    ? null
-    : parseGitConfigStrict(content, file).filter(({ section, key }) => section !== 'branch' || key === 'mergeoptions');
+  if (content === null) return null;
+  let entries: readonly ParsedConfigEntry[];
+  try {
+    entries = parseGitConfigStrict(content, file);
+  } catch (err) {
+    // What is wrong with a file is said with words out of it, and a command can have named any file.
+    throw isClosed(file) ? new GitHardeningError(`Git can't be used here: its settings include "${file}", which is no settings file of Git.`) : err;
+  }
+  return entries.filter(({ section, key }) => section !== 'branch' || key === 'mergeoptions');
 }
 
 const knownConfigs = new Map<string, { readonly stamp: string; readonly entries: readonly ParsedConfigEntry[] }>();
@@ -1427,7 +1115,7 @@ const knownConfigs = new Map<string, { readonly stamp: string; readonly entries:
  */
 function readOwnConfig(file: string): readonly ParsedConfigEntry[] | null {
   const now = Date.now();
-  const st = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  const st = statSync(file, { bigint: true, throwIfNoEntry: false });
   if (!st) return null;
   const stamp = fileStamp(st);
   const known = knownConfigs.get(file);
@@ -1457,43 +1145,42 @@ export const keepsFilesAsUsual = (commonDir: string): boolean =>
 /** The submodules in the user's index, from the top of the repository. */
 export const listSubmodules = (gitDir: string, hashSize: HashSize): Submodules => submodulesIn(join(gitDir, 'index'), hashSize);
 
-function inspectConfigFileRecursive(
-  filePath: string,
+const isOff = (value: string): boolean => /^(?:false|no|off|0*)$/i.test(value.trim());
+
+/** `folder` in `place` is where the file has its name: what it includes is looked for from there, also when it is a link. */
+function inspectConfigFile(
+  { folder, path: file }: Place,
   depth: number,
-  visited: Set<string>,
+  visited: Map<string, string>,
   findings: ConfigNeutralizationFindings,
   options?: InspectConfigOptions,
 ): void {
-  const normalized = resolve(filePath);
-  if (visited.has(normalized)) return;
+  const id = `${folder}\0${file}`;
+  if (visited.has(id)) return;
   if (depth > MAX_INCLUDE_DEPTH) {
-    throw new GitHardeningError(`Git config include depth exceeded limit (${MAX_INCLUDE_DEPTH}) at "${normalized}"`);
+    throw new GitHardeningError(`Git can't be used here: its settings include one file from another more than ${MAX_INCLUDE_DEPTH} times over, the last one being "${file}".`);
   }
 
-  const entries = depth === 0 && options?.opened !== undefined ? readOwnConfig(normalized) : readConfig(normalized);
+  const entries = depth === 0 && options?.opened !== undefined ? readOwnConfig(file) : readConfig(file);
   if (entries === null) {
     return;
   }
-  visited.add(normalized);
+  visited.set(id, file);
 
   for (const entry of entries) {
-    if (entry.section === 'core' && entry.subsection === undefined && (entry.key === 'protecthfs' || entry.key === 'protectntfs')) {
-      const trimmedVal = entry.value.trim();
-      if (trimmedVal.length > 0 && /^(?:false|no|off|0)$/i.test(trimmedVal)) {
-        throw new GitHardeningError(
-          `Refusing repo-local "core.${entry.key}" disable override in "${normalized}"`,
-        );
-      }
+    const program = entry.subsection === undefined ? undefined : PROGRAMS[entry.section]?.[entry.key];
+    if (program !== undefined) {
+      findings.overruled.set(`${entry.section}.${readableName(entry.subsection ?? '', entry.section, file)}.${program[0]}`, program[1]);
     } else if (entry.section === 'core' && entry.subsection === undefined && entry.key === 'worktree') {
       if (options?.isSubmoduleConfig === true && depth === 0) {
-        assertSafeSubmoduleCoreWorktree(normalized, entry.value, options.allowedWorktreeRoots ?? [], options.isNotInPlace ?? false);
+        assertSafeSubmoduleCoreWorktree(file, entry.value, options.allowedWorktreeRoots ?? [], options.isNotInPlace ?? false);
       } else if (options?.opened !== undefined && depth === 0) {
         const separateSettings = entries.some((other) =>
-          other.section === 'extensions' && other.subsection === undefined && other.key === 'worktreeconfig' && !/^(?:false|no|off|0*)$/i.test(other.value.trim()));
-        findings.ownFolders.add(assertOwnCoreWorktree(normalized, entry.value, separateSettings, options.opened));
+          other.section === 'extensions' && other.subsection === undefined && other.key === 'worktreeconfig' && !isOff(other.value));
+        findings.ownFolders.add(assertOwnCoreWorktree(file, entry.value, separateSettings, options.opened));
       } else {
         throw new GitHardeningError(
-          `Refusing repo-local "core.worktree" override in "${normalized}"`,
+          `Refusing repo-local "core.worktree" override in "${file}"`,
         );
       }
     } else if (entry.section === 'core' && entry.subsection === undefined && entry.key === 'excludesfile') {
@@ -1501,174 +1188,45 @@ function inspectConfigFileRecursive(
       if (isAbsolute(path)) findings.ignoreLists.add(path);
     } else if (entry.section === 'filter' && entry.subsection !== undefined) {
       if (entry.key === 'smudge' || entry.key === 'clean' || entry.key === 'process' || entry.key === 'required') {
-        findings.filters.add(assertNeutralizableSubsection(entry.subsection, 'filter', normalized));
+        if (entry.subsection.includes('=')) {
+          throw new GitHardeningError(`Git can't be used here: "${file}" has the filter "${entry.subsection}". GoodVibes can't run one with "=" in its name. Give it another name there and in .gitattributes.`);
+        }
+        findings.filters.add(readableName(entry.subsection, 'filter', file));
       }
     } else if (entry.section === 'lfs' && /^(?:extension|customtransfer)\./i.test(entry.subsection ?? '')) {
       findings.lfsPrograms = true;
     } else if (entry.section === 'hook') {
       if (entry.subsection !== undefined) {
         // Without an event a command never runs, and what is switched off per call stays off whatever the files say.
-        if (entry.key === 'event') findings.hooks.add(entry.subsection);
-      }
-    } else if (entry.section === 'credential') {
-      if (entry.subsection !== undefined && entry.key === 'helper') {
-        findings.credentialHelpers.add(assertNeutralizableSubsection(entry.subsection, 'credential', normalized));
-      }
-    } else if (entry.section === 'diff') {
-      if (entry.subsection !== undefined) {
-        if (entry.key === 'textconv') {
-          findings.diffTextconvs.add(assertNeutralizableSubsection(entry.subsection, 'diff', normalized));
-        } else if (entry.key === 'command') {
-          findings.diffCommands.add(assertNeutralizableSubsection(entry.subsection, 'diff', normalized));
-        }
-      } else if (entry.key === 'external') {
-        findings.diffExternal = true;
-      }
-    } else if (entry.section === 'merge' && entry.subsection !== undefined) {
-      if (entry.key === 'driver') {
-        findings.mergeDrivers.add(assertNeutralizableSubsection(entry.subsection, 'merge', normalized));
-      }
-    } else if (entry.section === 'mergetool' && entry.subsection !== undefined) {
-      if (entry.key === 'cmd') {
-        findings.mergetoolCommands.add(assertNeutralizableSubsection(entry.subsection, 'mergetool', normalized));
-      }
-    } else if (entry.section === 'difftool' && entry.subsection !== undefined) {
-      if (entry.key === 'cmd') {
-        findings.difftoolCommands.add(assertNeutralizableSubsection(entry.subsection, 'difftool', normalized));
-      }
-    } else if (entry.section === 'branch' && entry.subsection !== undefined) {
-      if (entry.key === 'mergeoptions') {
-        findings.branchMergeOptions.add(assertNeutralizableSubsection(entry.subsection, 'branch', normalized));
+        if (entry.key === 'event') findings.hooks.add(readableName(entry.subsection, 'hook', file));
       }
     } else if (entry.section === 'submodule' && entry.subsection !== undefined) {
-      if (entry.key === 'gitdir' && entry.value.trim().length > 0) {
-        throw new GitHardeningError(
-          `Refusing repo-local submodule gitdir override "submodule.${entry.subsection}.gitdir" in "${normalized}"`,
-        );
-      }
       if (OWN_SUBMODULE_SETTINGS.has(entry.key)) {
-        findings.submodules.add(assertNeutralizableSubsection(entry.subsection, 'submodule', normalized));
+        findings.submodules.add(readableName(entry.subsection, 'submodule', file));
       }
     } else if (isObjectFormat(entry)) {
       if (entry.value.trim().toLowerCase() === 'sha256') {
         findings.objectFormatSha256 = true;
       }
-    } else if (entry.section === 'extensions' && entry.subsection === undefined && entry.key === 'submodulepathconfig') {
-      const trimmedVal = entry.value.trim();
-      if (trimmedVal.length > 0 && !/^(?:false|no|off|0)$/i.test(trimmedVal)) {
-        throw new GitHardeningError(
-          `Refusing repo-local submodule path config extension "extensions.submodulePathConfig" in "${normalized}"`,
-        );
-      }
-    } else if (entry.section === 'gpg') {
-      if (entry.key === 'program') {
-        if (entry.subsection !== undefined) {
-          findings.gpgFormats.add(assertNeutralizableSubsection(entry.subsection, 'gpg', normalized));
-        } else {
-          findings.gpgProgram = true;
-        }
-      } else if (entry.key === 'defaultkeycommand' && entry.subsection !== undefined) {
-        findings.gpgDefaultKeyCommands.add(assertNeutralizableSubsection(entry.subsection, 'gpg', normalized));
-      }
-    } else if (entry.section === 'remote' && entry.subsection !== undefined) {
-      if (entry.key === 'proxy') {
-        findings.remoteProxies.add(assertNeutralizableSubsection(entry.subsection, 'remote', normalized));
-      } else if (entry.key === 'receivepack') {
-        findings.remoteReceivePacks.add(assertNeutralizableSubsection(entry.subsection, 'remote', normalized));
-      } else if (entry.key === 'uploadpack') {
-        findings.remoteUploadPacks.add(assertNeutralizableSubsection(entry.subsection, 'remote', normalized));
-      } else if (entry.key === 'vcs') {
-        findings.remoteVcs.add(assertNeutralizableSubsection(entry.subsection, 'remote', normalized));
-      } else if (entry.key === 'mirror') {
-        const sub = assertNeutralizableSubsection(entry.subsection, 'remote', normalized);
-        findings.remoteMirrors.add(sub);
-        const trimmedVal = entry.value.trim();
-        if (trimmedVal.length > 0 && !/^(?:false|no|off|0)$/i.test(trimmedVal)) {
-          throw new GitHardeningError(
-            `Refusing repo-local "remote.${sub}.mirror" override in "${normalized}"`,
-          );
-        }
-      } else if (entry.key === 'push' && entry.value.trim().length > 0) {
-        const sub = assertNeutralizableSubsection(entry.subsection, 'remote', normalized);
-        throw new GitHardeningError(
-          `Refusing repo-local "remote.${sub}.push" refspec override in "${normalized}"`,
-        );
-      } else if (entry.key === 'promisor') {
-        const sub = assertNeutralizableSubsection(entry.subsection, 'remote', normalized);
-        findings.remotePromisors.add(sub);
-        const trimmedVal = entry.value.trim();
-        if (trimmedVal.length > 0 && !/^(?:false|no|off|0)$/i.test(trimmedVal)) {
-          throw new GitHardeningError(
-            `Refusing repo-local promisor remote "remote.${sub}.promisor" in "${normalized}"`,
-          );
-        }
-      } else if (entry.key === 'partialclonefilter') {
-        const sub = assertNeutralizableSubsection(entry.subsection, 'remote', normalized);
-        findings.remotePartialCloneFilters.add(sub);
-        if (entry.value.trim().length > 0) {
-          throw new GitHardeningError(
-            `Refusing repo-local partial-clone filter "remote.${sub}.partialclonefilter" in "${normalized}"`,
-          );
-        }
-      }
-    } else if (entry.section === 'protocol' && entry.key === 'allow') {
-      const trimmedVal = entry.value.trim();
-      if (entry.subsection !== undefined) {
-        const sub = assertNeutralizableSubsection(entry.subsection, 'protocol', normalized);
-        findings.protocolAllows.add(sub);
-        if (sub.toLowerCase() !== sub) {
-          findings.protocolAllows.add(sub.toLowerCase());
-        }
-        if (trimmedVal.length > 0 && trimmedVal.toLowerCase() !== 'never') {
-          throw new GitHardeningError(
-            `Refusing repo-local protocol override "protocol.${sub}.allow" in "${normalized}"`,
-          );
-        }
-      } else if (trimmedVal.length > 0 && trimmedVal.toLowerCase() !== 'never') {
-        throw new GitHardeningError(
-          `Refusing repo-local protocol override "protocol.allow" in "${normalized}"`,
-        );
-      }
+    } else if (entry.section === 'remote' && entry.key === 'promisor') {
+      findings.isPartial ||= !isOff(entry.value);
     } else if (entry.section === 'extensions' && entry.subsection === undefined && entry.key === 'partialclone') {
-      if (entry.value.trim().length > 0) {
-        throw new GitHardeningError(
-          `Refusing repo-local partial-clone extension "extensions.partialClone" in "${normalized}"`,
-        );
-      }
+      findings.isPartial = true;
+    } else if (entry.section === 'protocol' && entry.key === 'allow' && entry.subsection !== undefined) {
+      const name = readableName(entry.subsection, 'protocol', file);
+      for (const one of new Set([name, name.toLowerCase()])) if (!(findings.reachesServers && one === 'https')) findings.overruled.set(`protocol.${one}.allow`, 'never');
     } else if (entry.section === 'http') {
-      if (
-        entry.key === 'curloptresolve'
-        || (FORBIDDEN_HTTP_TLS_OVERRIDE_KEYS.has(entry.key) && entry.value.trim().length > 0)
-      ) {
-        throw new GitHardeningError(
-          `Refusing repo-local HTTP TLS/network override "http${entry.subsection !== undefined ? `.${entry.subsection}` : ''}.${entry.key}" in "${normalized}"`,
-        );
+      const of = entry.subsection === undefined ? 'http' : `http.${readableName(entry.subsection, 'http', file)}`;
+      const overruled = HTTP_SETTINGS.get(entry.key);
+      if (overruled) findings.overruled.set(`${of}.${overruled[0]}`, overruled[1]);
+      if (findings.reachesServers && TRUST_IN_SERVERS.has(entry.key) && (entry.value.trim() !== '' || entry.key === 'curloptresolve')) {
+        throw new GitHardeningError(`GoodVibes can't connect with the settings of this repository: "${of}.${entry.key}" in "${file}" says which server is to be trusted, and GoodVibes only takes that from your own settings. If it is right, put it there: git config --global ${of}.${entry.key} <value>, and take it out here.`);
       }
-      if (entry.subsection !== undefined) {
-        if (entry.key === 'proxy') {
-          findings.httpProxies.add(assertNeutralizableSubsection(entry.subsection, 'http', normalized));
-        } else if (entry.key === 'sslverify') {
-          findings.httpSslVerifies.add(assertNeutralizableSubsection(entry.subsection, 'http', normalized));
-        } else if (entry.key === 'cookiefile') {
-          findings.httpCookieFiles.add(assertNeutralizableSubsection(entry.subsection, 'http', normalized));
-        } else if (entry.key === 'extraheader') {
-          findings.httpExtraHeaders.add(assertNeutralizableSubsection(entry.subsection, 'http', normalized));
-        } else if (entry.key === 'followredirects') {
-          findings.httpFollowRedirects.add(assertNeutralizableSubsection(entry.subsection, 'http', normalized));
-        }
-      }
-    } else if (entry.section === 'pager') {
-      if (entry.subsection !== undefined || !/^[a-z0-9-]+$/i.test(entry.key)) {
-        throw new GitHardeningError(
-          `Refusing non-neutralizable repo-local pager override in "${normalized}"`,
-        );
-      }
-      findings.pagerCommands.add(entry.key.toLowerCase());
+    } else if (entry.section === 'pager' && entry.subsection === undefined) {
+      findings.overruled.set(`pager.${entry.key}`, 'false');
     } else if ((entry.section === 'include' || entry.section === 'includeif') && entry.key === 'path' && entry.value) {
-      const target = resolveIncludePath(normalized, entry.value);
-      if (target !== null) {
-        inspectConfigFileRecursive(target, depth + 1, visited, findings);
-      }
+      const included = findIncluded(folder, entry.value, file, findings.links);
+      if (included !== null) inspectConfigFile(included, depth + 1, visited, findings);
     }
   }
 }
@@ -1680,6 +1238,10 @@ export interface RepositoryFilters {
   readonly repoLfsPrograms: boolean;
   /** Its settings files, and those that they name for Git to read as well. */
   readonly files: readonly string[];
+  /** The links that lead to those. */
+  readonly links: readonly string[];
+  /** Whether it has only a part of what its commits name (`git clone --filter`). Git gets the rest from the server when it needs it, but not for GoodVibes. */
+  readonly isPartial: boolean;
 }
 
 export interface BuildHardenedGitArgsOptions {
@@ -1731,7 +1293,7 @@ export function leavesSubmodules(args: readonly string[]): boolean {
  * or `merge.<name>.driver` entries discovered in `.git/config` (GHSA-7x36-8jrh-v4pw).
  *
  * Fails closed (`GitHardeningError`) if repo-local `.git/config` (or its includes / gitdir
- * pointers) is unreadable, symlinked, non-regular, larger than the memory there is, or malformed.
+ * pointers) is unreadable, non-regular, larger than the memory there is, or malformed.
  */
 export function buildHardenedGitArgs(
   repoRoot: string | undefined,
@@ -1747,46 +1309,23 @@ export function buildHardenedGitArgs(
   if (repoRoot !== undefined) {
     const layout = discoverRepoLayout(repoRoot);
     const findings: ConfigNeutralizationFindings = {
-      filters: new Set<string>(),
-      diffTextconvs: new Set<string>(),
-      diffCommands: new Set<string>(),
-      difftoolCommands: new Set<string>(),
-      mergeDrivers: new Set<string>(),
-      mergetoolCommands: new Set<string>(),
-      branchMergeOptions: new Set<string>(),
-      submodules: new Set<string>(),
-      gpgFormats: new Set<string>(),
-      gpgDefaultKeyCommands: new Set<string>(),
-      hooks: new Set<string>(),
-      credentialHelpers: new Set<string>(),
-      remoteProxies: new Set<string>(),
-      remoteReceivePacks: new Set<string>(),
-      remoteUploadPacks: new Set<string>(),
-      remoteVcs: new Set<string>(),
-      remoteMirrors: new Set<string>(),
-      remotePromisors: new Set<string>(),
-      remotePartialCloneFilters: new Set<string>(),
-      protocolAllows: new Set<string>(),
-      httpProxies: new Set<string>(),
-      httpSslVerifies: new Set<string>(),
-      httpCookieFiles: new Set<string>(),
-      httpExtraHeaders: new Set<string>(),
-      httpFollowRedirects: new Set<string>(),
-      pagerCommands: new Set<string>(),
-      ownFolders: new Set<string>(),
-      ignoreLists: new Set<string>(),
+      overruled: new Map(),
+      filters: new Set(),
+      submodules: new Set(),
+      hooks: new Set(),
+      ownFolders: new Set(),
+      ignoreLists: new Set(),
+      links: new Set(),
+      reachesServers: allowHttpsProtocol,
       lfsPrograms: false,
-      diffExternal: false,
-      gpgProgram: false,
       objectFormatSha256: false,
+      isPartial: false,
     };
-    const visited = new Set<string>();
+    const visited = new Map<string, string>();
+    const inspect = (file: string, options?: InspectConfigOptions): void => inspectConfigFile({ folder: dirname(file), path: file }, 0, visited, findings, options);
     const { worktreeRoot, gitDir, commonDir } = layout;
     const opened = worktreeRoot !== undefined && gitDir !== undefined ? { worktreeRoot, gitDir, commonDir } : undefined;
-    const openedDirs = [gitDir, commonDir].flatMap((dir) => (dir === undefined ? [] : [resolve(dir)]));
-    for (const cfg of layout.configFiles) {
-      inspectConfigFileRecursive(cfg, 0, visited, findings, openedDirs.includes(dirname(resolve(cfg))) ? { opened } : undefined);
-    }
+    for (const file of layout.configFiles) inspect(file, [gitDir, commonDir].includes(dirname(file)) ? { opened } : undefined);
     const allowedWorktreeRoots: string[] = [];
     if (layout.worktreeRoot !== undefined) {
       allowedWorktreeRoots.push(layout.worktreeRoot);
@@ -1814,108 +1353,26 @@ export function buildHardenedGitArgs(
           new Set<string>(),
           submodules,
         );
-        for (const cfg of subConfigs) {
-          inspectConfigFileRecursive(cfg, 0, visited, findings, subConfigOpts);
-        }
+        for (const cfg of subConfigs) inspect(cfg, subConfigOpts);
       }
-      for (const cfg of others) {
-        inspectConfigFileRecursive(cfg, 0, visited, findings, { ...subConfigOpts, isNotInPlace: true });
-      }
+      for (const cfg of others) inspect(cfg, { ...subConfigOpts, isNotInPlace: true });
     }
 
-    for (const name of [...findings.submodules].sort()) {
+    for (const name of findings.submodules) {
       hardenedFlags.push(
-        '-c', `submodule.${name}.ignore=all`,
-        '-c', `submodule.${name}.update=none`,
-        '-c', `submodule.${name}.fetchRecurseSubmodules=no`,
+        ...overrule(`submodule.${name}.ignore`, 'all'), ...overrule(`submodule.${name}.update`, 'none'), ...overrule(`submodule.${name}.fetchRecurseSubmodules`, 'no'),
       );
     }
-    for (const name of [...findings.branchMergeOptions].sort()) {
-      hardenedFlags.push('-c', `branch.${name}.mergeOptions=`);
-    }
-    for (const name of [...findings.filters].sort()) {
+    for (const name of findings.filters) {
       hardenedFlags.push(
-        '-c', `filter.${name}.smudge=`,
-        '-c', `filter.${name}.clean=`,
-        '-c', `filter.${name}.process=`,
-        '-c', `filter.${name}.required=false`,
+        ...overrule(`filter.${name}.smudge`, ''), ...overrule(`filter.${name}.clean`, ''), ...overrule(`filter.${name}.process`, ''), ...overrule(`filter.${name}.required`, 'false'),
       );
     }
-    for (const name of [...findings.hooks].sort()) hardenedFlags.push(...withoutHook(name));
-    for (const name of [...findings.credentialHelpers].sort()) {
-      hardenedFlags.push('-c', `credential.${name}.helper=`);
-    }
-    for (const name of [...findings.diffTextconvs].sort()) {
-      hardenedFlags.push('-c', `diff.${name}.textconv=`);
-    }
-    for (const name of [...findings.diffCommands].sort()) {
-      hardenedFlags.push('-c', `diff.${name}.command=`);
-    }
-    for (const name of [...findings.difftoolCommands].sort()) {
-      hardenedFlags.push('-c', `difftool.${name}.cmd=`);
-    }
-    if (findings.diffExternal) {
-      hardenedFlags.push('-c', 'diff.external=false');
-    }
-    for (const name of [...findings.mergeDrivers].sort()) {
-      hardenedFlags.push('-c', `merge.${name}.driver=`);
-    }
-    for (const name of [...findings.mergetoolCommands].sort()) {
-      hardenedFlags.push('-c', `mergetool.${name}.cmd=`);
-    }
-    if (findings.gpgProgram) {
-      hardenedFlags.push('-c', 'gpg.program=false');
-    }
-    for (const name of [...findings.gpgFormats].sort()) {
-      hardenedFlags.push('-c', `gpg.${name}.program=false`);
-    }
-    for (const name of [...findings.gpgDefaultKeyCommands].sort()) {
-      hardenedFlags.push('-c', `gpg.${name}.defaultKeyCommand=`);
-    }
-    for (const name of [...findings.remoteProxies].sort()) {
-      hardenedFlags.push('-c', `remote.${name}.proxy=`);
-    }
-    for (const name of [...findings.remoteReceivePacks].sort()) {
-      hardenedFlags.push('-c', `remote.${name}.receivepack=`);
-    }
-    for (const name of [...findings.remoteUploadPacks].sort()) {
-      hardenedFlags.push('-c', `remote.${name}.uploadpack=`);
-    }
-    for (const name of [...findings.remoteVcs].sort()) {
-      hardenedFlags.push('-c', `remote.${name}.vcs=`);
-    }
-    for (const name of [...findings.remoteMirrors].sort()) {
-      hardenedFlags.push('-c', `remote.${name}.mirror=false`);
-    }
-    for (const name of [...findings.remotePromisors].sort()) {
-      hardenedFlags.push('-c', `remote.${name}.promisor=false`);
-    }
-    for (const name of [...findings.remotePartialCloneFilters].sort()) {
-      hardenedFlags.push('-c', `remote.${name}.partialclonefilter=`);
-    }
-    for (const name of [...findings.protocolAllows].sort()) {
-      hardenedFlags.push('-c', `protocol.${name}.allow=never`);
-    }
-    for (const name of [...findings.httpProxies].sort()) {
-      hardenedFlags.push('-c', `http.${name}.proxy=`);
-    }
-    for (const name of [...findings.httpSslVerifies].sort()) {
-      hardenedFlags.push('-c', `http.${name}.sslVerify=true`);
-    }
-    for (const name of [...findings.httpCookieFiles].sort()) {
-      hardenedFlags.push('-c', `http.${name}.cookieFile=`);
-    }
-    for (const name of [...findings.httpExtraHeaders].sort()) {
-      hardenedFlags.push('-c', `http.${name}.extraHeader=`);
-    }
-    for (const name of [...findings.httpFollowRedirects].sort()) {
-      hardenedFlags.push('-c', `http.${name}.followRedirects=false`);
-    }
-    for (const cmd of [...findings.pagerCommands].sort()) {
-      hardenedFlags.push('-c', `pager.${cmd}=false`);
-    }
+    for (const name of findings.hooks) hardenedFlags.push(...withoutHook(name));
+    for (const [name, value] of findings.overruled) hardenedFlags.push(...overrule(name, value));
     onRepository?.({
-      layout, repoFilters: [...findings.filters], repoLfsPrograms: findings.lfsPrograms, files: [...visited, ...findings.ignoreLists],
+      layout, repoFilters: [...findings.filters], repoLfsPrograms: findings.lfsPrograms, files: [...visited.values(), ...findings.ignoreLists],
+      links: [...findings.links], isPartial: findings.isPartial,
     });
   }
 

@@ -85,9 +85,13 @@ function useMessageWindow(messages: readonly MessageRecord[], isAtEnd: boolean):
   const start = isWhole ? 0 : Math.max(0, isAtEnd ? lastStart : Math.min(kept.start + moved, lastStart));
   const end = isWhole || isAtEnd ? messages.length : Math.min(messages.length, Math.max(kept.end + moved, start + DRAWN_ROWS));
   const drawn = useMemo(() => ({ start, end }), [start, end]);
+  /** What the page shows. At the end of the chat these are not the kept places, and going to those is a change too. */
+  const shownRef = useRef(drawn);
+  useLayoutEffect(() => { shownRef.current = drawn; }, [drawn]);
   const draw = useCallback((next: MessageWindow): void => {
     const firstId = firstIdRef.current;
-    setKept((now) => (now.start === next.start && now.end === next.end && now.firstId === firstId ? now : { ...next, firstId }));
+    const isShown = shownRef.current.start === next.start && shownRef.current.end === next.end;
+    setKept((now) => (isShown && now.start === next.start && now.end === next.end && now.firstId === firstId ? now : { ...next, firstId }));
   }, []);
   return [drawn, draw];
 }
@@ -243,7 +247,8 @@ export function useChatScroll(params: {
     const box = boxRef.current;
     // Messages may have come in since the person scrolled.
     const { messages } = shownRef.current;
-    if (!box || messages.length <= DRAW_ALL_UP_TO || standsRef.current === 'end') return;
+    // The rows of a message it was told to go to are about to be drawn. A person who scrolls ends that.
+    if (!box || messages.length <= DRAW_ALL_UP_TO || standsRef.current === 'end' || wantedRef.current) return;
     measure();
     const heightAt = (at: number): number => heightsRef.current.get(messages[at]!.id) ?? GUESSED_ROW_PX;
     const inSight = firstInSight(messages, box, rowsRef.current);

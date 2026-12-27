@@ -23,7 +23,7 @@ import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-k
 import { lazy } from '../lib/lazy-part.ts';
 import type { OwnTurnPlace } from '../lib/own-turns.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { inOrder, wordsOf } from '../lib/reply-order.ts';
+import { inOrder, thinkingLine, wordsOf } from '../lib/reply-order.ts';
 import { WithFullRights } from '../lib/rights.ts';
 import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
 import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
@@ -373,7 +373,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
             <span className="gv-row">
               {isThinkingExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
               <Brain size={13} />
-              <span>Reasoning ({thinkingText.length} chars)</span>
+              <span>{thinkingLine(m)}</span>
             </span>
             <span className="gv-pill">{isThinkingExpanded ? 'hide' : 'show'}</span>
           </button>

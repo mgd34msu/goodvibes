@@ -16,7 +16,9 @@ import { MarkdownMessage } from './MarkdownMessage.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 
-export function SkillProposals({ client, call, state, onNotify, onError }: {
+export function SkillProposals({ where, client, call, state, onNotify, onError }: {
+  /** The page they stand on. */
+  readonly where: 'work' | 'library';
   readonly client: GoodVibesClient | null;
   /** Asks to confirm a sign-in when the host wants that. */
   readonly call: ProgramRpcCall;
@@ -28,7 +30,7 @@ export function SkillProposals({ client, call, state, onNotify, onError }: {
     client, state.connection === 'connected', state.skillProposalChanges, loadSkillProposals,
   );
   const [busyId, setBusyId] = useState<string>();
-  const [openId, setOpenId] = usePlaceState<string | undefined>('skills.proposal', undefined);
+  const [openId, setOpenId] = usePlaceState<string | undefined>(`skills.proposal ${where}`, undefined);
   const [reason, setReason] = useState('');
   /** Taken or turned down here, also when the list can't be read again without the passkey. */
   const [settled, setSettled] = useState<ReadonlySet<string>>(new Set());

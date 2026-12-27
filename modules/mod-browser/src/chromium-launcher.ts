@@ -1,4 +1,3 @@
-import { Database, SQLiteError } from 'bun:sqlite';
 import {
   closeSync,
   constants as fsConstants,
@@ -7,13 +6,10 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
   readSync,
   realpathSync,
-  renameSync,
   rmSync,
   statSync,
-  writeFileSync,
 } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
 import { connect as netConnect, createServer as createNetServer, isIP, type Socket } from 'node:net';
@@ -25,7 +21,6 @@ import {
   buildSanitizedEnv,
   ensurePrivateSafeTmpCwd,
   readBoundedJsonStrict,
-  removeTreeSync,
   resolveSafePublicDestination,
   runContained,
   spawnContainedProcess,
@@ -136,74 +131,10 @@ function ensureSafeProfileDirectory(profilesRoot: string, profileName: string): 
   return realProfile;
 }
 
-/**
- * Chromium keeps the open pages in this folder to restore them, with what stands in their forms: a card the agent filled
- * in would lie there in plain text. A file in its place keeps Chromium from writing any of it.
- */
-function blockTabRestoreFiles(profileDir: string): void {
-  const inner = join(profileDir, 'Default');
-  assertNotSymlinkIfExists(inner, 'the profile\'s folder "Default"');
-  const sessions = join(inner, 'Sessions');
-  if (isExistingRegularFile(sessions)) return;
-  removeTreeSync(sessions);
-  mkdirSync(inner, { recursive: true, mode: 0o700 });
-  writeFileSync(sessions, '');
-}
-
-/** Tables of Chromium's "Web Data" that hold what was typed into forms. The others hold sign-ins and search engines. */
-const FORM_TABLE = /^(?:autocomplete|autofill|address|local_|contact_info|credit_cards)/;
-
-/** Empties Chromium's memory of forms. False: that can't be done now, for instance because another program has it open. */
-function forgetForms(file: string): boolean {
-  if (!isExistingRegularFile(file)) return true;
-  try {
-    const db = new Database(file, { readwrite: true });
-    try {
-      db.exec('PRAGMA secure_delete = ON');
-      for (const { name } of db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all()) {
-        if (FORM_TABLE.test(name)) db.exec(`DELETE FROM "${name.replaceAll('"', '""')}"`);
-      }
-      db.exec('VACUUM');
-    } finally {
-      db.close();
-    }
-  } catch (err) {
-    // Chromium can't read a damaged file either and begins a new one.
-    if (!(err instanceof SQLiteError) || !/^SQLITE_(?:CORRUPT|NOTADB)/.test(err.code ?? '')) return false;
-    rmSync(file, { force: true });
-  }
-  return true;
-}
-
-function isJsonObject(value: unknown): value is Readonly<Record<string, unknown>> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/**
- * Chromium remembers what was sent in a form to offer it again, and so the name on a card and the month it runs out.
- * Turned off for this profile, and what it kept so far is deleted first: a stop in between does both again next time.
- */
-function turnOffFormMemory(profileDir: string): void {
-  const inner = join(profileDir, 'Default');
-  assertNotSymlinkIfExists(inner, 'the profile\'s folder "Default"');
-  const file = join(inner, 'Preferences');
-  let preferences: Readonly<Record<string, unknown>> = {};
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
-    if (isJsonObject(parsed)) preferences = parsed;
-  } catch { /* A new profile, or a file that Chromium can't read either. */ }
-  const autofill = isJsonObject(preferences['autofill']) ? preferences['autofill'] : {};
-  if (autofill['profile_enabled'] === false && autofill['credit_card_enabled'] === false) return;
-  if (!['Web Data', 'Account Web Data'].map((name) => forgetForms(join(inner, name))).every(Boolean)) return;
-  mkdirSync(inner, { recursive: true, mode: 0o700 });
-  const fresh = join(inner, 'Preferences.goodvibes');
-  rmSync(fresh, { force: true });
-  writeFileSync(
-    fresh,
-    JSON.stringify({ ...preferences, autofill: { ...autofill, profile_enabled: false, credit_card_enabled: false } }),
-    { mode: 0o600 },
-  );
-  renameSync(fresh, file);
+/** Version 4.4.0 put an empty file where Chromium keeps the open pages and what stands in their forms. Without it, they are kept again. */
+function letOpenPagesBeKept(profileDir: string): void {
+  const sessions = join(profileDir, 'Default', 'Sessions');
+  if (isExistingRegularFile(sessions)) rmSync(sessions, { force: true });
 }
 
 function assertSafeActivePortFilePath(activePortFile: string, profileDir: string): void {
@@ -1114,8 +1045,7 @@ export class ManagedChromiumManager {
     try {
       rmSync(activePortFile, { force: true });
     } catch { /* ignore */ }
-    blockTabRestoreFiles(profileDir);
-    turnOffFormMemory(profileDir);
+    letOpenPagesBeKept(profileDir);
 
     // Never silently attach to a pre-existing process listening on a fixed debugPort!
     if (requestedPort > 0) {

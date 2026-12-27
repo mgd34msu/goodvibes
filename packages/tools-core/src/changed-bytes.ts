@@ -3,7 +3,7 @@ import { diffOutput, diffText, MAX_ATTACHMENT_BYTES, type ToolOutput } from '@go
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { computeSingleEdit, exactPlaces, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence, type EditSite, type SiteDecision } from './edit-match.ts';
 import { decodeFileText, encodeFileText, encodingName, shownFileText, type FileEncoding, type FileText } from './file-text.ts';
-import { keptChange, takeBack, type KeptChange, type PlaceOfChange } from './undo-change.ts';
+import { commonEnds, commonEndsOfTexts, keptChange, takeBack, type ChangeToTakeBack, type KeptChange, type PlaceOfChange } from './undo-change.ts';
 
 export interface WriteInput {
   readonly path: string;
@@ -48,7 +48,7 @@ export interface ChangedFile {
   readonly summary: string;
   readonly shown?: ToolOutput | undefined;
   /** For a file whose changes can be taken back. */
-  readonly kept?: KeptChange | 'too large' | undefined;
+  readonly kept?: KeptChange | undefined;
 }
 
 interface ChangedText extends FileText {
@@ -57,17 +57,6 @@ interface ChangedText extends FileText {
 }
 
 export type IsIntended = ((site: EditSite) => Promise<SiteDecision>) | undefined;
-
-/** How much two texts of these lengths have in common at their beginnings, and at their ends behind that. `isSame`: from there on, and so much of them. */
-function commonEnds(a: number, b: number, isSame: (inA: number, inB: number, size: number) => boolean): PlaceOfChange {
-  const shorter = Math.min(a, b);
-  // Much is compared at once, which takes no time, and then less and less where it is not the same.
-  const sizes = [65_536, 4_096, 256, 16, 1];
-  let [start, rest] = [0, 0];
-  for (const size of sizes) while (start + size <= shorter && isSame(start, start, size)) start += size;
-  for (const size of sizes) while (rest + size <= shorter - start && isSame(a - rest - size, b - rest - size, size)) rest += size;
-  return { start, rest };
-}
 
 function placeOfChange(before: Uint8Array, after: Uint8Array): PlaceOfChange {
   const [first, second] = [before, after].map((one) => Buffer.from(one.buffer, one.byteOffset, one.byteLength)) as [Buffer, Buffer];
@@ -81,7 +70,7 @@ const MOST_COMPARED_CHARS = MAX_ATTACHMENT_BYTES;
 
 /** What changed in a file. */
 function shownChange(path: string, before: string, after: string): ToolOutput | undefined {
-  const common = commonEnds(before.length, after.length, (inA, inB, size) => before.slice(inA, inA + size) === after.slice(inB, inB + size));
+  const common = commonEndsOfTexts(before, after);
   let { start } = common;
   const { rest } = common;
   for (let i = 0; i < LINES_AROUND; i += 1) start = start < 2 ? 0 : before.lastIndexOf('\n', start - 2) + 1;
@@ -233,8 +222,8 @@ async function edit(input: EditInput, { text, encoding }: FileText, isIntended: 
   return { text: updatedContent, encoding, output: () => `Updated ${path} (${replacements} replacement${replacements === 1 ? '' : 's'})${warned}`, summary: path };
 }
 
-/** What a file is to hold after a change, or why it stays as it is. `maxKept`: how much memory it may take to keep what was there before. */
-export async function changeBytes({ tool, input }: FileChange, bytes: Bytes, isIntended: IsIntended, maxKept = 0): Promise<ChangedFile | string> {
+/** What a file is to hold after a change, or why it stays as it is. `isKept`: with what is needed to take the change back. */
+export async function changeBytes({ tool, input }: FileChange, bytes: Bytes, isIntended: IsIntended, isKept = false): Promise<ChangedFile | string> {
   const before = decodeFileText(bytes);
   const changed = tool === 'write' ? overwrite(input, before) : tool === 'edit' ? await edit(input, before, isIntended) : editOften(input, before);
   if (typeof changed === 'string') return changed;
@@ -248,7 +237,7 @@ export async function changeBytes({ tool, input }: FileChange, bytes: Bytes, isI
     output: changed.output(after.byteLength),
     summary: changed.summary,
     shown: shownChange(path, before.text, changed.text),
-    kept: maxKept > 0 ? keptChange(bytes, after, place, maxKept) : undefined,
+    kept: isKept ? keptChange(bytes, after, place) : undefined,
   };
 }
 
@@ -260,11 +249,13 @@ export interface RestoredFile {
 }
 
 /** What a file is to hold when a change is taken back, or why it stays as it is. Without `now` it is gone. */
-export function restoreBytes(path: string, change: KeptChange, now: Bytes | undefined): RestoredFile | string {
+export function restoreBytes(path: string, change: ChangeToTakeBack, now: Bytes | undefined): RestoredFile | string {
   const taken = takeBack(change, now);
-  if (taken === 'gone') return `${path} is gone, and it was too large to be kept as a whole.`;
-  if (taken === 'mixed') {
-    return `The changes made to ${path} since that edit touch the same lines or can't be told apart from it, so nothing was undone. Use \`edit\` to change it back by hand.`;
+  if (typeof taken === 'string') {
+    const why = taken === 'mixed'
+      ? `The changes made to ${path} since that edit touch the same lines`
+      : `${path} was changed since that edit, and there is not enough free memory to tell the changes apart`;
+    return `${why}, so nothing was undone. Use \`edit\` to change it back by hand.`;
   }
   const { content, isLater } = taken;
   const bytes = 'text' in content ? bytesToSave(path, content.text, content.encoding) : content;

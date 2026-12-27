@@ -1,4 +1,5 @@
 import type { ApprovalScope } from '@goodvibes/contracts';
+import { isOnScreen } from './keyboard-shortcut-guards.ts';
 import { APPROVAL_HOTKEY_GRACE_MS } from './one-press.ts';
 
 export type ApprovalHotkeyDecision =
@@ -84,7 +85,7 @@ function isVisibleOverlayElement(el: Element | null | undefined): boolean {
 
 export function hasBlockingApprovalOverlay(doc: Document | null | undefined): boolean {
   if (!doc || typeof doc.querySelector !== 'function') return false;
-  if (doc.querySelector(BLOCKING_OVERLAY_SELECTOR)) return true;
+  if (isOnScreen(BLOCKING_OVERLAY_SELECTOR, doc)) return true;
   const mobileBackdrop = doc.querySelector('.gv-mobile-backdrop');
   if (mobileBackdrop && isVisibleOverlayElement(mobileBackdrop)) return true;
   return false;

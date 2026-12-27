@@ -1,4 +1,5 @@
 import { compareLines } from '@goodvibes/contracts';
+import { freeMemory } from '@goodvibes/sandbox';
 import { decodeFileText, type FileText } from './file-text.ts';
 
 type Bytes = Uint8Array<ArrayBuffer>;
@@ -9,23 +10,60 @@ export interface PlaceOfChange {
   readonly rest: number;
 }
 
-/** What a change of a file took out of it, and what else is needed to take it back when the file is changed further. */
+/** What is needed to take a change of a file back, also when the file is changed further. */
 export interface KeptChange extends PlaceOfChange {
-  readonly removed: Bytes;
+  /** The whole file, as it was. */
+  readonly before: Bytes;
+  /** What is in this place instead. */
+  readonly added: Bytes;
+  readonly beforeHash: string;
   readonly afterHash: string;
-  /** Memory it takes. */
-  readonly bytes: number;
-  readonly added?: Bytes | undefined;
-  /** The whole file, if it isn't large. */
-  readonly before?: Bytes | undefined;
-  /** What stands above and below the change in a large file, so much of it that no other place there is like it. */
-  readonly around?: { readonly above: Bytes; readonly below: Bytes } | undefined;
 }
 
-/** Not kept for a file that the change made, and where it took out more than there is room for. */
-export type NotedChange = KeptChange | 'made' | 'too large';
+/** Nothing is kept for a file that the change made, and for one that was too large to be looked at before it was replaced. */
+export type NotedChange = KeptChange | 'made' | 'unseen';
 
-const hashOf = (bytes: Uint8Array): string => Bun.hash(bytes).toString(36);
+export const hashOf = (bytes: Uint8Array): string => Bun.hash(bytes).toString(36);
+
+export function keptChange(before: Bytes, after: Bytes, { start, rest }: PlaceOfChange): KeptChange {
+  return { start, rest, before, added: after.slice(start, after.byteLength - rest), beforeHash: hashOf(before), afterHash: hashOf(after) };
+}
+
+/** A file as pieces that stand one behind the other. A long one is only put together where nobody waits for that. */
+export type FileInPieces = readonly Bytes[];
+
+function partOf(file: FileInPieces, from: number, to: number): Bytes[] {
+  let at = 0;
+  return file.flatMap((piece) => {
+    const part = piece.subarray(Math.max(0, from - at), Math.max(0, to - at));
+    at += piece.byteLength;
+    return part.byteLength > 0 ? [part] : [];
+  });
+}
+
+/** The same file with something else in this place. */
+export function changedAt(file: FileInPieces, { start, rest }: PlaceOfChange, put: Bytes): FileInPieces {
+  const length = file.reduce((sum, { byteLength }) => sum + byteLength, 0);
+  return [...partOf(file, 0, start), put, ...partOf(file, length - rest, length)];
+}
+
+const whole = (file: FileInPieces): Bytes => (file.length === 1 ? file[0]! : Buffer.concat(file));
+
+/** A change that is to be taken back. */
+export interface ChangeToTakeBack extends PlaceOfChange {
+  /** The file as it was. */
+  readonly before: FileInPieces;
+  readonly added: Bytes;
+  /** The file is as the change left it. */
+  readonly isLast: boolean;
+}
+
+/** In a longer file the place of a change is looked for first. Comparing the lines takes so many times its size in memory. */
+const LONG_FILE_BYTES = 8 * 1024 * 1024;
+const COPIES_TO_COMPARE = 14;
+/** This much on both sides of a change is enough to find it again, or else no amount is. */
+const MOST_AROUND = 4096;
+
 const asBuffer = (bytes: Uint8Array): Buffer => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
 /** How often these bytes are in there, counted up to two. */
@@ -34,51 +72,51 @@ function timesIn(all: Buffer, wanted: Uint8Array): number {
   return first < 0 ? 0 : all.includes(wanted, first + 1) ? 2 : 1;
 }
 
-/** This much on both sides of a change is enough to find it again, or else no amount is. */
-const MOST_AROUND = 4096;
-
-function aroundChange(after: Bytes, { start, rest }: PlaceOfChange): KeptChange['around'] {
+/** The file as it is `now` without a change, when what the change put in stands there with the same around it, and only once. */
+function withoutPlace(now: Bytes, after: Bytes, { start, rest }: PlaceOfChange, removed: Bytes): Bytes | undefined {
   const end = after.byteLength - rest;
   for (let size = 64; size <= MOST_AROUND; size *= 4) {
-    const [from, to] = [Math.max(0, start - size), Math.min(after.byteLength, end + size)];
-    if (timesIn(asBuffer(after), after.subarray(from, to)) === 1) return { above: after.slice(from, start), below: after.slice(end, to) };
+    const from = Math.max(0, start - size);
+    const place = after.subarray(from, end + size);
+    if (timesIn(asBuffer(after), place) > 1) continue;
+    if (timesIn(asBuffer(now), place) !== 1) return undefined;
+    const at = asBuffer(now).indexOf(place) + start - from;
+    return Buffer.concat([now.subarray(0, at), removed, now.subarray(at + end - start)]);
   }
   return undefined;
 }
 
-/** What to keep of a change so that it can be taken back later, within `maxBytes` of memory. */
-export function keptChange(before: Bytes, after: Bytes, place: PlaceOfChange, maxBytes: number): KeptChange | 'too large' {
-  const { start, rest } = place;
-  const removed = before.subarray(start, before.byteLength - rest);
-  const added = after.slice(start, after.byteLength - rest);
-  const common = { start, rest, afterHash: hashOf(after) };
-  if (before.byteLength + added.byteLength <= maxBytes) return { ...common, removed, added, before, bytes: before.byteLength + added.byteLength };
-  if (removed.byteLength > maxBytes) return 'too large';
-  const around = removed.byteLength + added.byteLength + 2 * MOST_AROUND > maxBytes ? undefined : aroundChange(after, place);
-  const others = around ? { added, around } : {};
-  return { ...common, removed: removed.slice(), ...others, bytes: removed.byteLength + (around ? added.byteLength + 2 * MOST_AROUND : 0) };
-}
-
 /** What a file is again without a change, or why that can't be told. `isLater`: it was changed further since, and that stays. */
-export type TakenBack = { readonly content: Bytes | FileText; readonly isLater: boolean } | 'gone' | 'mixed';
+export type TakenBack = { readonly content: Bytes | FileText; readonly isLater: boolean } | 'mixed' | 'no room';
 
-/** Takes a change out of a file as it is `now`, if it is still there. */
-export function takeBack({ start, rest, removed, added, before, around, afterHash }: KeptChange, now: Bytes | undefined): TakenBack {
-  if (!now) return before ? { content: before, isLater: false } : 'gone';
-  const inPlaceOf = (from: number, to: number): Bytes => Buffer.concat([now.subarray(0, from), removed, now.subarray(to)]);
-  if (hashOf(now) === afterHash) return { content: inPlaceOf(start, now.byteLength - rest), isLater: false };
-  if (before && added) {
-    const after = Buffer.concat([before.subarray(0, start), added, before.subarray(before.byteLength - rest)]);
-    const { text, encoding } = decodeFileText(now);
-    const merged = takeBackChange(decodeFileText(before).text, decodeFileText(after).text, text);
-    return merged === null ? 'mixed' : { content: { text: merged, encoding }, isLater: true };
+/** Takes a change out of a file as it is `now`. Without that the file is gone. */
+export function takeBack({ start, rest, before, added, isLast }: ChangeToTakeBack, now: Bytes | undefined): TakenBack {
+  const earlier = whole(before);
+  if (!now || isLast) return { content: earlier, isLater: false };
+  const after = whole(changedAt([earlier], { start, rest }, added));
+  if (after.byteLength > LONG_FILE_BYTES) {
+    const content = withoutPlace(now, after, { start, rest }, earlier.subarray(start, earlier.byteLength - rest));
+    if (content) return { content, isLater: true };
+    if (after.byteLength * COPIES_TO_COMPARE > freeMemory()) return 'no room';
   }
-  if (!added || !around) return 'mixed';
-  const wanted = Buffer.concat([around.above, added, around.below]);
-  if (timesIn(asBuffer(now), wanted) !== 1) return 'mixed';
-  const from = asBuffer(now).indexOf(wanted) + around.above.byteLength;
-  return { content: inPlaceOf(from, from + added.byteLength), isLater: true };
+  const { text, encoding } = decodeFileText(now);
+  const merged = takeBackChange(decodeFileText(earlier).text, decodeFileText(after).text, text);
+  return merged === null ? 'mixed' : { content: { text: merged, encoding }, isLater: true };
 }
+
+/** How much two texts of these lengths have in common at their beginnings, and at their ends behind that. `isSame`: from there on, and so much of them. */
+export function commonEnds(a: number, b: number, isSame: (inA: number, inB: number, size: number) => boolean): PlaceOfChange {
+  const shorter = Math.min(a, b);
+  // Much is compared at once, which takes no time, and then less and less where it is not the same.
+  const sizes = [65_536, 4_096, 256, 16, 1];
+  let [start, rest] = [0, 0];
+  for (const size of sizes) while (start + size <= shorter && isSame(start, start, size)) start += size;
+  for (const size of sizes) while (rest + size <= shorter - start && isSame(a - rest - size, b - rest - size, size)) rest += size;
+  return { start, rest };
+}
+
+export const commonEndsOfTexts = (a: string, b: string): PlaceOfChange =>
+  commonEnds(a.length, b.length, (inA, inB, size) => a.slice(inA, inA + size) === b.slice(inB, inB + size));
 
 /** Lines `from` up to `to` replaced with others. With `from` equal to `to` lines are only added there. */
 interface Replacement {
@@ -132,9 +170,15 @@ function overlap(a: Replacement, b: Replacement): boolean {
  * later changes. Returns null when they concern the same lines.
  */
 function takeBackChange(before: string, after: string, now: string): string | null {
-  const afterLines = after.split('\n');
-  const undo = replacements(afterLines, before.split('\n'));
-  const later = replacements(afterLines, now.split('\n'));
+  // Only the lines between what all three have in common are looked at, as the file can be long.
+  const [undone, further] = [commonEndsOfTexts(after, before), commonEndsOfTexts(after, now)];
+  const [start, end] = [Math.min(undone.start, further.start), after.length - Math.min(undone.rest, further.rest)];
+  const from = start === 0 ? 0 : after.lastIndexOf('\n', start - 1) + 1;
+  const rest = after.length - ((after.indexOf('\n', end) + 1) || after.length);
+  const linesOf = (text: string): string[] => text.slice(from, text.length - rest).split('\n');
+  const afterLines = linesOf(after);
+  const undo = replacements(afterLines, linesOf(before));
+  const later = replacements(afterLines, linesOf(now));
   if (undo.some((u) => later.some((l) => overlap(u, l)))) return null;
   const all = [...undo, ...later].sort((x, y) => x.from - y.from || x.to - y.to);
   const out: string[] = [];
@@ -145,5 +189,5 @@ function takeBackChange(before: string, after: string, now: string): string | nu
     at = change.to;
   }
   for (; at < afterLines.length; at += 1) out.push(afterLines[at] ?? '');
-  return out.join('\n');
+  return `${now.slice(0, from)}${out.join('\n')}${now.slice(now.length - rest)}`;
 }

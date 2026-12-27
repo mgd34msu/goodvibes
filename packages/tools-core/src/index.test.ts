@@ -475,6 +475,16 @@ for await (const chunk of Bun.stdin.stream()) {
       writeFileSync(join(root, 'f'), 'port=2 # mine\n');
       expect((await use('undo_edit', {})).ok).toBe(false);
       expect(bytes()).toBe('port=2 # mine\n');
+
+      const numbers = Array.from({ length: 12 }, (_, i) => i);
+      const lines = numbers.map((i) => `line ${i}\n`).join('');
+      writeFileSync(join(root, 'f'), lines);
+      for (const i of numbers) {
+        await use('edit', { target: `line ${i}\n`, replacement: `new ${i}\n` });
+        if (i === 6 || i === 11) writeFileSync(join(root, 'f'), `mine ${i}\n`, { flag: 'a' });
+      }
+      for (const _ of numbers) expect((await use('undo_edit', {})).ok).toBe(true);
+      expect(bytes()).toBe(`${lines}mine 6\nmine 11\n`);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

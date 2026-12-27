@@ -15,7 +15,7 @@ const LOOK_EVERY_MS = 1_000;
 
 const nameOf = (panel: Element): string => {
   const name = !(panel instanceof HTMLIFrameElement) ? 'the terminal' : panel.title ? `“${panel.title}”` : 'a page';
-  return panel.closest('.gv-inspector') && panel.getClientRects().length === 0 ? `${name} on another tab of the side panel` : name;
+  return panel.getClientRects().length > 0 ? name : `${name} on another ${panel.closest('.gv-inspector') ? 'tab of the side panel' : 'page'}`;
 };
 const namesOf = (panels: readonly Element[]): readonly string[] => [...new Set(panels.map(nameOf))];
 const listed = (names: readonly string[]): string => new Intl.ListFormat('en').format(names);

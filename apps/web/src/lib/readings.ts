@@ -8,7 +8,7 @@ import type { RefusalCode } from '@goodvibes/contracts';
 import { askingInTurn, isPasskeyMissing, type Asker } from './asking-in-turn.ts';
 import { isRpcNotFound } from './rpc-helpers.ts';
 import { isStepUpCancelledError, isStepUpRequiredError, quietly, unwrapStepUpRawClient } from './step-up-rpc.ts';
-import { useOnChange } from './use-on-change.ts';
+import { useIsShown, useOnChange } from './use-on-change.ts';
 import { usePagedList, type PagedList } from './use-paged-list.ts';
 
 export interface Reading {
@@ -106,12 +106,15 @@ export function useReadings(client: GoodVibesClient | null): {
   const [readings, setReadings] = useState<Readings>({});
   const host = useRef({ client, parts: new Map<string, PartUnderWay>() });
   if (host.current.client !== client) host.current = { client, parts: new Map() };
+  const isOnScreen = useIsShown();
   useOnChange([client], () => setReadings({}));
 
   const end = (part: string, err: unknown, isChanged: boolean): void => {
     setReadings((all) => ({ ...all, [part]: err === undefined ? READ : readingAfter(all[part], err, isChanged) }));
   };
-  const load = async (part: string, work: ReadPart, { isByPerson = false, isChanged = false }: WhyRead = {}): Promise<void> => {
+  const load = async (part: string, work: ReadPart, { isByPerson: isPressed = false, isChanged = false }: WhyRead = {}): Promise<void> => {
+    // Who went to another page meanwhile isn't asked for the passkey there
+    const isByPerson = isPressed && isOnScreen.current;
     const at = host.current;
     if (!client || at.client !== client) return;
     const now = at.parts.get(part) ?? { begun: 0, taken: 0, isAsked: false, isDue: false };
@@ -207,6 +210,7 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
   isAllShown?: () => Promise<boolean>,
 ): ListReading<T, A> {
   const [reading, setReading] = useState<Reading>();
+  const isOnScreen = useIsShown();
   const now = useRef({
     client,
     changes,
@@ -246,8 +250,9 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
   );
 
   const read = async (
-    { isByPerson = false, isChanged = false }: WhyRead, start?: () => Promise<boolean>, again = list.reload,
+    { isByPerson: isPressed = false, isChanged = false }: WhyRead, start?: () => Promise<boolean>, again = list.reload,
   ): Promise<boolean> => {
+    const isByPerson = isPressed && isOnScreen.current;
     if (now.isAsked && !start) {
       now.isDue ||= isChanged;
       return false;

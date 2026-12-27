@@ -71,14 +71,15 @@ function ScheduleHistory({ client, isConnected, scheduleId, changes }: {
   );
 }
 
-function NewSchedule({ projects, activeProjectId, defaultTimeZone, onMake }: {
+function NewSchedule({ where, projects, activeProjectId, defaultTimeZone, onMake }: {
+  readonly where: string;
   readonly projects: readonly ProjectRecord[];
   readonly activeProjectId: string | undefined;
   readonly defaultTimeZone: string | undefined;
   /** False when the service did not take it, and what is filled in stays then. */
   readonly onMake: (input: Record<string, unknown>) => Promise<boolean>;
 }) {
-  const [typed, setTyped] = usePlaceState<Partial<ScheduleDraft>>('typed.schedules.new', {});
+  const [typed, setTyped] = usePlaceState<Partial<ScheduleDraft>>(`typed.schedules.new ${where}`, {});
   const [isMaking, setIsMaking] = useState(false);
   const zonesId = useId();
   const draft: ScheduleDraft = { ...EMPTY_SCHEDULE, projectId: activeProjectId, timeZone: defaultTimeZone ?? '', ...typed };
@@ -166,6 +167,8 @@ function NewSchedule({ projects, activeProjectId, defaultTimeZone, onMake }: {
 
 /** Schedules: a new one, and the list of them, each with its switch, its history and a way to delete it. */
 export function SchedulesPanel(props: {
+  /** The page it stands on. Both can have something typed on them. */
+  readonly where: 'work' | 'places';
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
   readonly projects: readonly ProjectRecord[];
@@ -175,9 +178,9 @@ export function SchedulesPanel(props: {
   /** The part of the service that this page needs is turned off. */
   readonly onModuleOff: () => void;
 }) {
-  const { client, isConnected, projects, activeProjectId, fleet, onNotify, onModuleOff } = props;
+  const { where, client, isConnected, projects, activeProjectId, fleet, onNotify, onModuleOff } = props;
   const [listed, setListed] = useState<ScheduleList>();
-  const [openId, setOpenId] = usePlaceState<string | undefined>('schedules.open', undefined);
+  const [openId, setOpenId] = usePlaceState<string | undefined>(`schedules.open ${where}`, undefined);
   const [deleting, setDeleting] = useState<Schedule>();
   const { run, tellError } = useClientCalls(client, onNotify, () => {
     setListed(undefined);
@@ -208,6 +211,7 @@ export function SchedulesPanel(props: {
       />
       <div className="gv-dest-grid">
         <NewSchedule
+          where={where}
           projects={projects}
           activeProjectId={activeProjectId}
           defaultTimeZone={defaultTimeZone}

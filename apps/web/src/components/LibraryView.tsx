@@ -18,6 +18,7 @@ import { countOf, isRead, useListReading, useReadingByItself, useReadings, type 
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-in-place-of-list.ts';
+import { useIsThere } from '../lib/use-on-change.ts';
 import { useStableCallback, type PagedList } from '../lib/use-paged-list.ts';
 import { ConsolidationReceipts } from './ConsolidationReceipts.tsx';
 import { KnowledgeEntry } from './KnowledgeEntry.tsx';
@@ -95,7 +96,13 @@ export function LibraryView(props: {
   const { client, state, activeCwd, onNotify, onInsertPrompt } = props;
   const [tab, setTab] = usePlaceState<LibraryTab>('library', 'memory');
 
-  const [memQuery, setMemQuery] = useState('');
+  /** The search whose similar memories were asked for with a press. What is only typed is looked for by its words, which asks no model. */
+  const [similarTo, setSimilarTo] = useState('');
+  const similarToRef = useRef('');
+  const lookForSimilar = (query: string): void => {
+    similarToRef.current = query;
+    setSimilarTo(query);
+  };
   const [memTitle, setMemTitle] = useState('');
   const [memContent, setMemContent] = useState('');
 
@@ -163,7 +170,11 @@ export function LibraryView(props: {
   const skillReadGenRef = useRef(0);
   const renderModalGenRef = useRef(0);
   const renderingTplRef = useRef(false);
-  const mountedRef = useRef(true);
+  const isThere = useIsThere(() => {
+    hostGenRef.current += 1;
+    skillReadGenRef.current += 1;
+    renderModalGenRef.current += 1;
+  });
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
   const activeTabRef = useRef<LibraryTab>(tab);
@@ -171,7 +182,7 @@ export function LibraryView(props: {
   const prevClientRef = useRef<GoodVibesClient | null>(client);
   const hostGenRef = useRef(0);
   const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
-    mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+    isThere.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
   };
@@ -179,12 +190,16 @@ export function LibraryView(props: {
   /** For each list another number whenever the agent, another app or the service changed something in it. */
   const news: NonNullable<ClientRuntimeState['listChanges']> = state.listChanges ?? {};
   const knowledgeChanges = knowledgeNonce + (news.knowledge ?? 0);
-  const memories = useListReading<MemoryItem>(client, isConnected && tab === 'memory', news.memory, async (call, { query, ...page }) => {
-    const res = await (query ? call('memory.search', { query, ...page }) : call('memory.list', page)) as { readonly memories: readonly MemoryItem[]; readonly total?: number };
+  const memories = useListReading<MemoryItem, { readonly similarTo: string }>(client, isConnected && tab === 'memory', news.memory, async (call, { query, ...page }) => {
+    const isSimilar = query === similarToRef.current;
+    const res = await (query
+      ? call('memory.search', { query, ...page, ...(isSimilar ? {} : { mode: 'lexical' }) })
+      : call('memory.list', page)) as { readonly memories: readonly MemoryItem[]; readonly total?: number };
     // A daemon up to 4.4.0 gives no total: of the list always the first 500, of a search the 100 best
-    return { items: res.memories, total: res.total ?? res.memories.length };
+    return { items: res.memories, total: res.total ?? res.memories.length, about: { similarTo: isSimilar ? query : '' } };
   });
   const memoryList = memories.list;
+  const isSearchingSimilar = similarTo !== '' && memoryList.about?.similarTo !== similarTo && isRead(memories.reading) && !memories.reading?.waits;
   const entries = useListReading<KnowledgeNode>(client, isConnected && tab === 'knowledge', news.knowledge, async (call, page) => {
     const res = await call('knowledge.list', { ...page, bodyChars: NODE_PREVIEW_CHARS }) as { readonly nodes: readonly KnowledgeNode[]; readonly total: number };
     return { items: res.nodes, total: res.total };
@@ -206,17 +221,6 @@ export function LibraryView(props: {
   const { readings, load } = useReadings(client);
   const isTabOff = { memory: memories.reading, knowledge: entries.reading, bookmarks: bookmarks.reading, skills: readings['skills'], templates: readings['templates'] }[tab]?.isOff;
   const shown = client && isTabOff ? undefined : tab;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      hostGenRef.current += 1;
-      skillReadGenRef.current += 1;
-      renderModalGenRef.current += 1;
-      renderingTplRef.current = false;
-    };
-  }, []);
 
   const runGuardedMutation = async <T = unknown>(
     fn: (reqClient: GoodVibesClient) => Promise<T>,
@@ -306,16 +310,14 @@ export function LibraryView(props: {
     else if (tab === 'templates') await readTemplates(why);
     else if (tab === 'bookmarks') await bookmarks.load({ isChanged: true });
     else if (tab === 'knowledge') await loadEntries(why);
-    else {
-      const wanted = memQuery.trim();
-      await memories.load(why, wanted === memoryList.shownQuery ? undefined : () => memoryList.search(wanted));
-    }
+    else await memories.load(why);
   };
 
   useEffect(() => {
-    setConfirmAction(null);
     skillReadGenRef.current += 1;
     if (tab !== 'skills') setHistorySkillId(null);
+    // A question ends when its tab or the page is left
+    return () => setConfirmAction(null);
   }, [tab, state.connection, activeCwd, client]);
   // The other tabs show one list, which reads itself
   useReadingByItself(client, isConnected, news[tab], (why) => {
@@ -478,6 +480,7 @@ export function LibraryView(props: {
                     async (_, emptied) => {
                       setMemTitle(emptied(memTitle));
                       setMemContent(emptied(memContent));
+                      memoryList.setQuery(emptied(memoryList.query));
                       await loadActive();
                       onNotify('Saved memory', 'success');
                     },
@@ -488,10 +491,35 @@ export function LibraryView(props: {
               </div>
 
               <div className="gv-card">
-                <div className="gv-row">
-                  <input className="gv-input" style={{ flex: 1 }} placeholder="Search the memories" value={memQuery} onChange={(e) => setMemQuery(e.target.value)} />
-                  <button type="button" className="gv-btn" onClick={() => void loadActive()}>Search</button>
-                </div>
+                <strong>Memories{countOf(memoryList.total, memoryList.shownQuery && ' found')}</strong>
+                <form
+                  className="gv-row"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    lookForSimilar(memoryList.query.trim());
+                    void memories.load(undefined, () => memoryList.search(memoryList.query));
+                  }}
+                >
+                  <input
+                    className="gv-input"
+                    style={{ flex: 1 }}
+                    placeholder="Search the memories"
+                    aria-label="Search the memories"
+                    value={memoryList.query}
+                    onChange={(e) => {
+                      lookForSimilar('');
+                      memoryList.setQuery(e.target.value);
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    className="gv-btn"
+                    title="Finds the memories that have any of these words or are similar, best match first"
+                    disabled={!memoryList.query.trim() || similarTo === memoryList.query.trim()}
+                  >
+                    {isSearchingSimilar ? 'Searching…' : 'Find Similar'}
+                  </button>
+                </form>
                 <ReadingLine reading={memories.reading} what="The memories" onLoad={memories.load} />
                 <div className="gv-long-list">
                   <EmptyList list={memoryList} isRead={isRead(memories.reading)} of="memories" />

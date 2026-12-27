@@ -46,7 +46,6 @@ import {
   isRestrictedDevicePrincipal,
   isValidWildcardOriginPattern,
   LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
-  LOCAL_EMBEDDINGS_REPLICATED_SETTING,
   reclampAllSessionCeilingsForLiveGlobal,
   requestPrincipalStorage,
   sanitizeSnapshotForPrincipal,
@@ -67,7 +66,7 @@ import { LentDeviceSchema } from './lent-devices.ts';
 import { lateAnswerLine, OTHER_DEVICE_ASKED } from './phone-command-store.ts';
 import { ProjectFiles } from './project-files.ts';
 import { PROJECT_PLACES_SETTING } from './project-places.ts';
-import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
+import { ALLOWED_ORIGINS_SETTING, originOf, parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
 import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './work-project.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
@@ -105,7 +104,6 @@ const ADMIN_ONLY_SETTING_PREFIXES = [
 /** Written by the service alone. */
 const SERVICE_SETTINGS: ReadonlySet<string> = new Set([
   LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
-  LOCAL_EMBEDDINGS_REPLICATED_SETTING,
   DECISION_KEYS_SETTING,
   PROJECT_PLACES_SETTING,
 ]);
@@ -1016,15 +1014,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             if (remoteAccessDisabled) {
               await reconcileRelayReachability().catch(() => {});
             }
-            sink.commit([{
-              event: {
-                type: 'settings.updated',
-                permissionMode: policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides')),
-                autonomyLevel: policy.clampAutonomyLevel(sink.getAutonomyLevel()),
-                defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
-                providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-              },
-            }]);
+            engine.tellSettings();
           }
           throw err;
         }
@@ -1034,15 +1024,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         }
         notifySettingChanged('modules.enabled', undefined);
         syncClusterSetting('modules.enabled', undefined);
-        sink.commit([{
-          event: {
-            type: 'settings.updated',
-            permissionMode: policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides')),
-            autonomyLevel: policy.clampAutonomyLevel(sink.getAutonomyLevel()),
-            defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
-            providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-          },
-        }]);
+        engine.tellSettings();
         return { ok: true, deleted };
       }
       const deleted = sink.deleteSetting(p.key);
@@ -1065,9 +1047,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         await refreshJudgmentAndCalibration();
       }
       if (p.key.startsWith('embeddings.')) {
-        if (p.key === 'embeddings.provider' || p.key === 'embeddings.baseUrl') {
-          sink.deleteSetting(LOCAL_EMBEDDINGS_REPLICATED_SETTING);
-        }
         await refreshEmbeddingProvidersAsync();
       }
       if (p.key.startsWith('promptCache.warming.')) {
@@ -1087,19 +1066,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith('remote.relay')) {
         await reconcileRelayReachability();
       }
-      const effectivePermMode = policy.clampPermissionMode(
-        sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
-      );
-      const effectiveAutonomy = policy.clampAutonomyLevel(sink.getAutonomyLevel());
-      sink.commit([{
-        event: {
-          type: 'settings.updated',
-          permissionMode: effectivePermMode,
-          autonomyLevel: effectiveAutonomy,
-          defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
-          providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-        },
-      }]);
+      engine.tellSettings();
       return { ok: true, deleted };
     },
   });
@@ -1167,15 +1134,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
               await reconcileRelayReachability();
             }
           }
-          sink.commit([{
-            event: {
-              type: 'settings.updated',
-              permissionMode: policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides')),
-              autonomyLevel: policy.clampAutonomyLevel(sink.getAutonomyLevel()),
-              defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
-              providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-            },
-          }]);
+          engine.tellSettings();
         }
         if (loopErr !== undefined) {
           throw loopErr;
@@ -1337,9 +1296,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (SERVICE_SETTINGS.has(p.key)) {
         throw new Error(keptByGoodVibes(p.key));
       }
-      if (p.key === 'embeddings.allowInsecureHttpApiKey' && typeof p.value !== 'boolean') {
-        throw new Error('embeddings.allowInsecureHttpApiKey must be a boolean');
-      }
       if (p.key === 'embeddings.apiKeyOrigin') {
         if (p.value !== null && typeof p.value !== 'string') {
           throw new Error('embeddings.apiKeyOrigin must be a string or null');
@@ -1401,7 +1357,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           }
         }
       }
-      if (p.key === 'remote.allowedOrigins') {
+      if (p.key === ALLOWED_ORIGINS_SETTING) {
         if (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string')) {
           throw new Error('remote.allowedOrigins must be an array of origin strings');
         }
@@ -1410,6 +1366,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             throw new Error(`Overbroad wildcard origin refused: "${entry}"`);
           }
         }
+        valueToStore = [...new Set(p.value.map((entry) => originOf(entry) ?? entry))];
       }
       if (p.key === TUNNEL_HOSTNAME_SETTING) {
         if (p.value !== null && typeof p.value !== 'string') {
@@ -1478,9 +1435,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         await refreshJudgmentAndCalibration();
       }
       if (p.key.startsWith('embeddings.')) {
-        if (p.key === 'embeddings.provider' || p.key === 'embeddings.baseUrl') {
-          sink.deleteSetting(LOCAL_EMBEDDINGS_REPLICATED_SETTING);
-        }
         await refreshEmbeddingProvidersAsync();
       }
       if (p.key.startsWith('promptCache.warming.')) {
@@ -1494,15 +1448,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith('remote.relay')) {
         await reconcileRelayReachability();
       }
-      sink.commit([{
-        event: {
-          type: 'settings.updated',
-          permissionMode: policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides')),
-          autonomyLevel: policy.clampAutonomyLevel(sink.getAutonomyLevel()),
-          defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
-          providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-        },
-      }]);
+      engine.tellSettings();
       return { ok: true };
     },
   });
@@ -1613,15 +1559,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             toStop.push(active);
           }
         }
-        sink.commit([{
-          event: {
-            type: 'settings.updated',
-            permissionMode: clampedNextMode,
-            autonomyLevel: clampedNextAutonomy,
-            defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
-            providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-          },
-        }]);
+        engine.tellSettings();
         for (const active of toStop) {
           await active.session.stop().catch(() => {});
         }

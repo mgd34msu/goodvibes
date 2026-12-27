@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { onlySaysWhere, partHasLineBreak, partsNotRead, type KeyPlaces, type OutsideKey } from '@goodvibes/contracts';
+import { onlySaysWhere, partHasLineBreak, partsNotRead, wholeSignIn, type OutsideKey } from '@goodvibes/contracts';
 import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
@@ -18,12 +18,12 @@ import { buildContainedUrl, notAMailServer, orLost, pinnedEmailHttpsFetch, type 
 
 export type EmailAccountProvider = 'imap-smtp' | 'gmail-oauth' | 'msgraph-oauth';
 
-export interface EmailSecretStorePort extends KeyPlaces {
+export interface EmailSecretStorePort {
   get(key: string): string | undefined;
   getAsync?(key: string): Promise<string | undefined>;
   /** Also of one whose value can't be read from where it is kept. */
   has?(key: string): boolean;
-  set(key: string, value: string, isFor?: string): void;
+  set(key: string, value: string): void;
   delete(key: string): boolean;
 }
 
@@ -54,15 +54,6 @@ export interface EmailAccountCredentials {
 
 /** The ones that count where an account names none. */
 const USUAL_PORTS = { imap: 993, smtp: 587 } as const;
-
-/**
- * Where the sign-in of an account is sent. It is stored with it, for the account itself is stored elsewhere: when the
- * service ends between the two, the new password stands there with the former server, and is not sent to that one.
- */
-function destinationOf(account: Omit<EmailAccountRecord, 'id' | 'label' | 'emailAddress' | 'createdAt' | 'updatedAt'>): string {
-  const { provider, imapHost, imapPort = USUAL_PORTS.imap, smtpHost, smtpPort = USUAL_PORTS.smtp, tokenEndpoint, tenantId } = account;
-  return JSON.stringify([provider, normalizeMailHost(imapHost), imapPort, normalizeMailHost(smtpHost), smtpPort, tokenEndpoint, tenantId?.trim()]);
-}
 
 const DEFAULT_GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const SIGN_IN_AT = { 'gmail-oauth': 'Google', 'msgraph-oauth': 'Microsoft' } as const;
@@ -246,7 +237,6 @@ export class EmailAccountRegistry {
   ) {
     runStatements(this.db, EMAIL_ACCOUNTS_DDL);
     this.db.exec(MAIL_WALKS_DDL);
-    this.secretStore?.noteFor?.(Object.fromEntries(this.listAccounts().map((account) => [`email.account.${account.id}`, destinationOf(account)])));
   }
 
   private mapRow(r: {
@@ -316,34 +306,18 @@ export class EmailAccountRegistry {
     const rawTenantId = input.tenantId?.trim();
     const normalizedTenantId = rawTenantId ? assertSafeTenantId(rawTenantId) : null;
 
-    if (input.credentials) {
-      EmailAccountRegistry.assertSafeCredentialsInput(
-        input.provider,
-        input.credentials,
-        validatedTokenEndpoint !== null,
-      );
-    }
+    if (input.credentials) EmailAccountRegistry.assertSafeCredentialsInput(input.credentials);
 
     const existing = this.getAccount(id);
-    if (existing && input.credentials === undefined) {
-      const changed: string[] = [];
-      if (existing.provider !== input.provider) changed.push('provider');
-      if (normalizeMailHost(existing.imapHost) !== normalizeMailHost(validatedImapHost)) changed.push('imapHost');
-      if (isOtherPort('imap', existing.imapPort, validatedImapPort)) changed.push('imapPort');
-      if (normalizeMailHost(existing.smtpHost) !== normalizeMailHost(validatedSmtpHost)) changed.push('smtpHost');
-      if (isOtherPort('smtp', existing.smtpPort, validatedSmtpPort)) changed.push('smtpPort');
-      if ((existing.tokenEndpoint ?? null) !== validatedTokenEndpoint) changed.push('tokenEndpoint');
-      if ((existing.tenantId?.trim() || null) !== normalizedTenantId) changed.push('tenantId');
-      if (changed.length > 0) {
-        throw new Error(`To change ${changed.join(', ')} of "${existing.label}", enter its sign-in again.`);
-      }
+    // Each kind of mailbox signs in with something else.
+    if (existing && existing.provider !== input.provider && input.credentials === undefined) {
+      throw new Error(`To change the kind of "${existing.label}", enter how it signs in there.`);
     }
 
     const now = Date.now();
     const label = input.label.trim();
     const emailAddress = input.emailAddress.trim();
     const formerKeys = this.secretStore?.get(`email.account.${id}`);
-    const formerPlace = this.secretStore?.savedFor?.(`email.account.${id}`);
     let hasNewKeys = false;
     const savepoint = `sp_reg_email_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.db.exec(`SAVEPOINT ${savepoint}`);
@@ -393,10 +367,12 @@ export class EmailAccountRegistry {
       if (existing && retargeted) this.forgetPosition(id, isSameMailbox(existing, mailbox) ? existing.provider : undefined);
       if (!existing) connectFormer(this.db, { id, ...mailbox });
 
-      // Persist new credentials INSIDE the SQLite savepoint so any secretStore failure rolls back
-      // the SQLite host/endpoint/cursor changes and never retargets old credentials to a new host.
+      // Inside the savepoint: when the sign-in can't be saved, the account stays as it was too.
       if (input.credentials) {
-        this.storeCredentials(id, input.credentials);
+        const isSameUser = existing?.provider === input.provider && existing.emailAddress.trim().toLowerCase() === emailAddress.toLowerCase();
+        this.storeCredentials(id, input.provider === 'imap-smtp'
+          ? wholeSignIn(input.credentials, isSameUser ? this.readRawCredentials(id) : undefined, emailAddress)
+          : input.credentials);
         hasNewKeys = true;
       }
       this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
@@ -406,8 +382,8 @@ export class EmailAccountRegistry {
         this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
       } catch { /* ignore rollback cleanup error */ }
       try {
-        // The account keeps its former server, so the new password must not be sent there.
-        if (hasNewKeys && formerKeys !== undefined) this.secretStore!.set(`email.account.${id}`, formerKeys, formerPlace);
+        // The account keeps its former server, and with it the password of that one.
+        if (hasNewKeys && formerKeys !== undefined) this.secretStore!.set(`email.account.${id}`, formerKeys);
         else if (hasNewKeys) this.secretStore!.delete(`email.account.${id}`);
       } catch { /* what went wrong first is told */ }
       throw err;
@@ -494,11 +470,7 @@ export class EmailAccountRegistry {
   private static readonly ALLOWED_OP_REF_RE = /^op:\/\//i;
   private static readonly AUTH_PREFIXED_OP_REF_RE = /^([A-Za-z][A-Za-z0-9._-]*\s+)(op:\/\/.*)$/i;
 
-  private static assertSafeCredentialsInput(
-    provider: EmailAccountProvider,
-    credentials: EmailAccountCredentials,
-    hasCustomTokenEndpoint: boolean,
-  ): void {
+  private static assertSafeCredentialsInput(credentials: EmailAccountCredentials): void {
     const fields: ReadonlyArray<readonly [string, string | undefined]> = [
       ['username', credentials.username],
       ['password', credentials.password],
@@ -514,11 +486,9 @@ export class EmailAccountRegistry {
       }
       const trimmed = raw.trim();
       if (!trimmed || !EmailAccountRegistry.isUnresolvedSecretRef(trimmed)) continue;
-      // Only 1Password is asked, and only for a sign-in at Google or Microsoft: any other server gets what is typed.
-      const canBeInOnePassword = provider !== 'imap-smtp' && !hasCustomTokenEndpoint;
       const isInOnePassword = !EmailAccountRegistry.DISALLOWED_INTERNAL_OR_LOCAL_REF_RE.test(trimmed)
         && (EmailAccountRegistry.ALLOWED_OP_REF_RE.test(trimmed) || EmailAccountRegistry.AUTH_PREFIXED_OP_REF_RE.test(trimmed));
-      if (!canBeInOnePassword || !isInOnePassword) throw new Error(onlySaysWhere(name, canBeInOnePassword));
+      if (!isInOnePassword) throw new Error(onlySaysWhere(name));
     }
   }
 
@@ -530,19 +500,12 @@ export class EmailAccountRegistry {
   }
 
   private storeCredentials(id: string, credentials: EmailAccountCredentials): void {
-    const account = this.getAccount(id);
-    this.secretStore?.set(`email.account.${id}`, JSON.stringify(credentials), account ? destinationOf(account) : undefined);
-  }
-
-  private isForAccount(id: string): boolean {
-    const savedFor = this.secretStore?.savedFor?.(`email.account.${id}`);
-    const account = savedFor === undefined ? undefined : this.getAccount(id);
-    return !account || savedFor === destinationOf(account);
+    this.secretStore?.set(`email.account.${id}`, JSON.stringify(credentials));
   }
 
   private readRawCredentials(id: string): EmailAccountCredentials | null {
     const raw = this.secretStore?.get(`email.account.${id}`);
-    if (!raw || !this.isForAccount(id)) return null;
+    if (!raw) return null;
     try {
       return JSON.parse(raw) as EmailAccountCredentials;
     } catch {
@@ -553,9 +516,7 @@ export class EmailAccountRegistry {
   /** What is known of the parts of a sign-in that another password manager keeps, without waiting for that one. */
   keysOutside(id: string): readonly OutsideKey[] {
     const { outsideKey } = this;
-    const account = this.getAccount(id);
-    // As when they are read: for any other server nothing is asked.
-    if (!outsideKey || !account || account.provider === 'imap-smtp' || account.tokenEndpoint) return [];
+    if (!outsideKey) return [];
     return Object.values(this.readRawCredentials(id) ?? {}).flatMap((part: unknown) => {
       const kept = typeof part === 'string' ? part.trim() : '';
       const ref = EmailAccountRegistry.ALLOWED_OP_REF_RE.test(kept) ? kept : EmailAccountRegistry.AUTH_PREFIXED_OP_REF_RE.exec(kept)?.[2];
@@ -590,10 +551,7 @@ export class EmailAccountRegistry {
     };
   }
 
-  private async resolveCredentialFieldAsync(
-    value: string | undefined,
-    allowExternalRefs = true,
-  ): Promise<string | undefined> {
+  private async resolveCredentialFieldAsync(value: string | undefined): Promise<string | undefined> {
     if (value === undefined) return undefined;
     const trimmed = value.trim();
     if (!trimmed || /[\r\n\0]/.test(trimmed)) return undefined;
@@ -602,14 +560,14 @@ export class EmailAccountRegistry {
       return undefined;
     }
     if (EmailAccountRegistry.ALLOWED_OP_REF_RE.test(trimmed)) {
-      if (!allowExternalRefs || !this.secretResolverAsync) return undefined;
+      if (!this.secretResolverAsync) return undefined;
       const resolved = (await this.secretResolverAsync(trimmed))?.trim();
       if (!resolved || /[\r\n\0]/.test(resolved) || EmailAccountRegistry.isUnresolvedSecretRef(resolved)) return undefined;
       return resolved;
     }
     const authPrefixed = EmailAccountRegistry.AUTH_PREFIXED_OP_REF_RE.exec(trimmed);
     if (authPrefixed) {
-      if (!allowExternalRefs || !this.secretResolverAsync) return undefined;
+      if (!this.secretResolverAsync) return undefined;
       const resolved = (await this.secretResolverAsync(authPrefixed[2]!))?.trim();
       if (!resolved || /[\r\n\0]/.test(resolved) || EmailAccountRegistry.isUnresolvedSecretRef(resolved)) return undefined;
       return `${authPrefixed[1]!}${resolved}`;
@@ -624,9 +582,6 @@ export class EmailAccountRegistry {
       ? (await this.secretStore.getAsync(key)) ?? this.secretStore.get(key)
       : (this.secretStore?.get(key) ?? (this.secretResolverAsync ? await this.secretResolverAsync(key) : undefined));
     if (!raw) return null;
-    if (!this.isForAccount(id)) {
-      throw new SignInOverError(`The sign-in of "${this.getAccount(id)?.label ?? id}" was saved for another server. Connect the account again to enter it.`);
-    }
     try {
       return JSON.parse(raw) as EmailAccountCredentials;
     } catch {
@@ -658,15 +613,13 @@ export class EmailAccountRegistry {
   }> {
     const parsed = await this.readRawCredentialsAsync(id);
     if (!parsed) return { credentials: null, unresolvedFields: [] };
-    const account = this.getAccount(id);
-    const allowExternalRefs = account !== null && account.provider !== 'imap-smtp' && !account.tokenEndpoint;
     const [username, password, accessToken, refreshToken, clientId, clientSecret] = await Promise.all([
-      this.resolveCredentialFieldAsync(parsed.username, allowExternalRefs),
-      this.resolveCredentialFieldAsync(parsed.password, allowExternalRefs),
-      this.resolveCredentialFieldAsync(parsed.accessToken, allowExternalRefs),
-      this.resolveCredentialFieldAsync(parsed.refreshToken, allowExternalRefs),
-      this.resolveCredentialFieldAsync(parsed.clientId, allowExternalRefs),
-      this.resolveCredentialFieldAsync(parsed.clientSecret, allowExternalRefs),
+      this.resolveCredentialFieldAsync(parsed.username),
+      this.resolveCredentialFieldAsync(parsed.password),
+      this.resolveCredentialFieldAsync(parsed.accessToken),
+      this.resolveCredentialFieldAsync(parsed.refreshToken),
+      this.resolveCredentialFieldAsync(parsed.clientId),
+      this.resolveCredentialFieldAsync(parsed.clientSecret),
     ]);
     const unresolvedFields: string[] = [];
     const check = (name: string, rawVal: unknown, resolvedVal: string | undefined): void => {

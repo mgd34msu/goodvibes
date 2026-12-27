@@ -11,7 +11,7 @@ import {
   afterAskingGit, assertSafeWorkspaceDir, boxGit, buildSanitizedEnv, canGitWriteInSandbox, endGit, forgetGitSettings, gitFoldersToShow, gitSettings, hasGitBox, hasOsContainmentBackend,
   isGitDir, isInWorkFolder, isOwnPlace, isPathAtOrInside, isV4GoodVibesWorktreePath, JOINING, leadsElsewhere, makeWorkFolder, matchesForbiddenSystemPath,
   openGitServers, planGitFilters, PrivateFolder, readStreamBounded, removeTreeSync, runContained, spawnContainedProcess, thatStays, type ForGit,
-  type GitFilterPlan, type GitServers, type GitSettings, untilSandboxIsKnown,
+  type GitFilterPlan, type GitServers, type GitSettings, untilSandboxIsKnown, usesFilters,
 } from '@goodvibes/sandbox';
 import { closedPlaces, isClosed, isOpenToChanges } from './closed-places.ts';
 import { look, takeIndex, textName, type TakenIndex } from './file-names.ts';
@@ -468,7 +468,7 @@ async function runGitOnce(
   let res: GitExecResult | undefined;
   let said: string | undefined;
   try {
-    res = await (!settings ? runAsItIs(run)
+    res = await (!settings ? runAsItIs(run, args, needs)
       : keeper === 'box' || keeper === 'project' ? runInBox(run, settings, keeper === 'box' ? needs ?? READS : undefined)
       : runInSandbox(run, settings, keeper === 'policy'));
     if (!res.ok) {
@@ -530,8 +530,12 @@ async function runHere(argv: readonly string[], { safeCwd, options, allowed, fil
   };
 }
 
-/** On a computer without a sandbox. */
-const runAsItIs = (run: Run): Promise<GitExecResult> => runHere(['git', ...run.hardenedArgs], run, { env: run.hardenedEnv });
+/** On a computer without a sandbox. A Git that starts no other program takes less time without a shell around it. `needs` is as for `runInBox`. */
+function runAsItIs(run: Run, args: readonly string[], needs: Needs | undefined): Promise<GitExecResult> {
+  const startsPrograms = needs === undefined || needs.isAboutRemotes === true || usesFilters(args);
+  const around = startsPrograms ? thatStays() : undefined;
+  return runHere([...around?.start ?? [], 'git', ...run.hardenedArgs], run, { env: run.hardenedEnv, endMark: around?.endMark });
+}
 
 /** Whether Git notes in the index what it finds out about the files, for the next time. */
 function refreshes(args: readonly string[], { env }: GitExecOptions): boolean {
@@ -578,6 +582,7 @@ async function runInBox(run: Run, settings: GitSettings, needs: Needs | undefine
     });
     const res = await runHere([...(filters.relay?.start ?? []), ...boxed.cmd], run, {
       env: { ...hardenedEnv, ...boxed.env, ...(seesAll ? {} : { GIT_CONFIG_GLOBAL: settingsFor(filters, settings) }), ...(taken ? { GIT_INDEX_FILE: taken.path } : {}), ...filters.relay?.secrets },
+      endMark: filters.relay?.endMark,
     });
     await taken?.putBack();
     return res;
@@ -641,6 +646,7 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
       links: [...links],
     };
     const sessionFolder = isPolicy ? hookRun?.sessionFolder ?? filters.sessionFolder ?? programs?.makeSessionFolder() : undefined;
+    const { start, endMark } = filters.relay ?? thatStays();
     const handle = await afterAskingGit(() => spawnContainedProcess(['git', ...(sandboxCwd !== safeCwd ? ['-C', safeCwd] : []), ...hardenedArgs], {
       cwd: sandboxCwd,
       env: { ...hardenedEnv, ...filters.relay?.secrets },
@@ -654,7 +660,7 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
       noOtherPrograms: !isPolicy || !(filters.active || hookRun || programs),
       sessionFolder,
       forGit,
-      around: filters.relay?.start ?? thatStays(),
+      around: start,
       ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
       ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
       ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
@@ -682,8 +688,8 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
         for (const written of [handle.stdin?.write(input), handle.stdin?.end?.()]) void Promise.resolve(written).catch(() => {});
       }
       const [stdoutRes, stderrRes, exitCode] = await Promise.all([
-        readStreamBounded(handle.stdout, maxBytes, readerKillController.signal, options.onOutput),
-        readStreamBounded(handle.stderr, maxBytes, readerKillController.signal),
+        readStreamBounded(handle.stdout, maxBytes, readerKillController.signal, options.onOutput, endMark),
+        readStreamBounded(handle.stderr, maxBytes, readerKillController.signal, undefined, endMark),
         handle.exited,
       ]);
       return {

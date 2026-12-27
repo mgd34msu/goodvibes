@@ -8,6 +8,7 @@ import { forgetTakenLevels, levelFor, noteOnLevel, type AskedLevel } from './thi
 import { callOpenAiCompatible, forgetStreamOptions } from './wire-openai-chat.ts';
 import { callOpenAiResponses, forgetRefusedParts, type ResponsesOptions } from './wire-openai-responses.ts';
 import { stripProviderPrefix, type ParsedLlmResponse } from './wire-shared.ts';
+import { forgetRefusedWishes } from './wished-fields.ts';
 
 type Request = Parameters<typeof callOpenAiResponses>;
 
@@ -32,6 +33,7 @@ export function forgetRefusals(): void {
   forgetTakenLevels();
   forgetStreamOptions();
   forgetRefusedParts();
+  forgetRefusedWishes();
 }
 
 const HAS_NO_SUCH_ADDRESS: ReadonlySet<number> = new Set([403, 404, 405, 410, 501]);

@@ -375,6 +375,8 @@ describe('PlacesView R425 passkey step-up scope and channel listener settings hy
       'relay.codes.list': () => ({ codes: [] }),
       'stepup.credentials.list': () => ({ credentials: [{ credentialId: 'cred_1', label: 'Key', algorithm: 'EdDSA' }] }),
       'pairing.companion.list': () => ({ tokens: [] }),
+      'settings.allowedOrigins.list': () => ({ addresses: [] }),
+      'daemon.addresses': () => ({ addresses: [] }),
       'settings.get': (p) => ({ value: settings.get(String(p?.['key'] ?? '')) }),
       'settings.set': (p) => {
         settings.set(String(p?.['key'] ?? ''), p?.['value']);

@@ -14,6 +14,7 @@ function writeRestrictedExportFile(dest: string, content: string): void {
   }
 }
 import {
+  addressForDevices,
   beginProgramSetup,
   followProgramSetup,
   GoodVibesClient,
@@ -23,6 +24,7 @@ import {
   loadProgramSetups,
   nameOfProgram,
   parseContractCriteria,
+  readDeviceAddresses,
   readUpdate,
   setupJobLine,
   stateWords,
@@ -90,6 +92,12 @@ export interface DoctorDbDiagnostics {
   readonly integrityWarning: string | null;
   readonly healthy: boolean;
 }
+
+/** Said with a pairing code when the service knows of no address for another device. */
+const ONLY_THIS_COMPUTER = 'Only this computer can open this address. For a phone, set up Tailscale or Cloudflare in the web app, under Places, Machines. '
+  + 'In your own network it works without them too: end GoodVibes, then start it with `goodvibes serve --hostname 0.0.0.0`. '
+  + '`goodvibes pair` then shows an address the phone can open.';
+const NO_COMPUTER = 'No other device can open this address. Leave out --origin, and GoodVibes shows those that lead to this computer.';
 
 /** What each `BackendState` of `tailscale status --json` means, besides "Running". */
 const TAILSCALE_STATES: Readonly<Record<string, string>> = {
@@ -996,44 +1004,41 @@ export async function handleDaemonManagementCommand(input: {
   }
 
   if (parsed.command === 'pair' || parsed.command === 'remote') {
-    const tunnel = pairOriginOverride
-      ? null
-      : await client.call<{ value?: unknown }>('settings.get', { key: 'remote.cloudflareHostname' });
-    const baseUrl = pairOriginOverride
-      ?? (typeof tunnel?.value === 'string' && tunnel.value ? `https://${tunnel.value}` : wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, ''));
+    const isNamed = pairOriginOverride !== undefined;
+    const reached = wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '');
+    const found = isNamed ? [] : await readDeviceAddresses((method, params) => client.call(method, params), reached);
+    const baseUrl = pairOriginOverride ?? found[0] ?? reached;
     const qr = await ensureModuleRpc<{ code: string; url: string; ascii: string; expiresAt: number }>(client, 'mod-remote-access', 'remote.pairingQr', {
       baseUrl,
       ttlMs: 300_000,
     });
-    const isLoopbackPairingUrl = (rawUrl: string): boolean => {
-      try {
-        const u = new URL(rawUrl);
-        const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-        return (
-          h === '127.0.0.1'
-          || h === 'localhost'
-          || h === '::1'
-          || h === '0.0.0.0'
-          || h === '::'
-          || h.endsWith('.localhost')
-          || /^127\.\d+\.\d+\.\d+$/.test(h)
-        );
-      } catch {
-        return false;
-      }
-    };
-    const loopbackWarning = isLoopbackPairingUrl(qr.url) || isLoopbackPairingUrl(baseUrl)
-      ? `Warning: the address ${sanitizeDisplayText(baseUrl)} works only on this computer, so a phone can't open it. In the web app, Places, Remote Access makes this computer reachable and shows a code for it. From here, start the service with \`goodvibes daemon --hostname 0.0.0.0\`, or give the address of your tunnel with \`--origin https://...\`.`
-      : undefined;
+    const isOnlyHere = (address: string): boolean => addressForDevices(address)?.isOnlyHere === true;
+    // Who names localhost can have a tunnel there on the other computer. Nobody has anything at 0.0.0.0.
+    const warning = isNamed
+      ? (/^https?:\/\/(0\.0\.0\.0|\[::\])/.test(baseUrl) ? NO_COMPUTER : undefined)
+      : (isOnlyHere(baseUrl) ? ONLY_THIS_COMPUTER : undefined);
+    // The code works at each of them
+    const others = isNamed ? [] : [...new Set([...found, reached])].filter((address) => address !== baseUrl)
+      .map((address) => ({ url: `${address}/#pair=${encodeURIComponent(qr.code)}`, isOnlyHere: isOnlyHere(address) }));
     if (parsed.output === 'json') {
-      out(`${JSON.stringify(loopbackWarning ? { ...qr, warning: loopbackWarning } : qr, null, 2)}\n`);
+      out(`${JSON.stringify({
+        ...qr,
+        ...(others.length > 0 ? { otherUrls: others.map(({ url }) => url) } : {}),
+        ...(warning !== undefined ? { warning } : {}),
+      }, null, 2)}\n`);
     } else {
-      if (loopbackWarning) {
-        errOut(`${loopbackWarning}\n\n`);
-      }
       // Many phones read it only when it is dark on light, whatever the colors of the terminal are.
       const picture = stripAllAnsi(qr.ascii).split('\n').map((line) => (process.stdout.isTTY ? `\x1b[38;5;16;48;5;231m${line}\x1b[0m` : line)).join('\n');
-      out(`Pairing code: ${sanitizeDisplayText(qr.code)} (works once, until ${new Date(qr.expiresAt).toLocaleTimeString()})\nAddress: ${sanitizeDisplayText(qr.url)}\n\n${picture}\n`);
+      out([
+        `Pairing code: ${sanitizeDisplayText(qr.code)} (works once, until ${new Date(qr.expiresAt).toLocaleTimeString()})`,
+        `Address: ${sanitizeDisplayText(qr.url)}`,
+        ...others.map((other) => `${other.isOnlyHere ? 'On this computer' : 'Or'}: ${sanitizeDisplayText(other.url)}`),
+        '',
+        picture,
+        '',
+      ].join('\n'));
+      const note = warning ?? (isNamed ? undefined : addressForDevices(baseUrl)?.warning);
+      if (note !== undefined) errOut(`\n${note}\n`);
     }
     return 0;
   }

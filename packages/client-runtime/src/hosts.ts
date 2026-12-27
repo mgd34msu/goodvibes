@@ -2,8 +2,8 @@
 import { firstChars, isCalledAfter, ownNameBeside, unrefTimer } from '@goodvibes/contracts';
 import { GoodVibesClient } from './client.ts';
 import { askWhyRefused, DeviceRemovedError } from './device-removed.ts';
-import { isLoopbackHostName, normalizeDaemonWsUrl, sameEndpointUrl, whyNobodyThere, whyNotOverRelay } from './host-address.ts';
-import { whyNotDone } from './not-reached.ts';
+import { isLoopbackHostName, normalizeDaemonWsUrl, sameEndpointUrl, whyNobodyThere } from './host-address.ts';
+import { NotReachedError, RELAY_BROKE, SignInRefusedError, SOMETHING_ELSE, StillStartingError, whyNotDone } from './not-reached.ts';
 import { PairingRefusedError, refusedCode } from './pairing-refused.ts';
 import { parseRelayPairingPayload } from './relay-client.ts';
 import { redeemPairingCodeOverRelay } from './relay-pair-redeem.ts';
@@ -23,7 +23,7 @@ export interface SavedHost {
 /** What a host is called, and where it is. */
 export type NamedHost = Pick<SavedHost, 'id' | 'label' | 'url'>;
 
-/** What this computer signs in to a saved host with. It was given for one address and goes to no other. */
+/** What this computer signs in to a saved host with. */
 export interface HostKey {
   readonly token: string;
   /** What the other computer calls this one, when the key comes from a pairing. */
@@ -62,12 +62,6 @@ export const removedBy = (host: Pick<SavedHost, 'label'>, hasOtherWay = false): 
     ? 'There is another way to it, so what you typed there is kept.'
     : 'What was kept here of its chats is deleted. To go there again, it needs a new pairing code from there.'}`;
 
-/** The key without its address, as long as the host is still at that one. */
-export function keyForAddress(host: NamedHost, { address, ...key }: HostKey & { readonly address?: string | undefined }): HostKey {
-  if (address === undefined || address === host.url) return key;
-  throw new HostNotPairedError(host, `The address of ${quoted(host)} has changed since this computer was paired with it. It needs a new pairing code from there.`);
-}
-
 /** The code in what was typed or pasted, which may be the whole link that the other computer shows. */
 export function readPairingCode(typed: string): { readonly code: string; readonly address?: string | undefined } {
   const text = typed.replace(/\s+/g, '');
@@ -92,7 +86,7 @@ async function redeemDirectly(address: string, code: string, device: Device, sig
   });
   const said = await response.json().catch(() => undefined) as
     { readonly ok?: boolean; readonly bearerToken?: string; readonly message?: string; readonly device?: { readonly id?: string } } | undefined;
-  if (typeof said?.ok !== 'boolean') throw new Error('Something else than GoodVibes answers at this address.');
+  if (typeof said?.ok !== 'boolean') throw new Error(`${SOMETHING_ELSE}.`);
   if (!said.ok || !said.bearerToken) throw refusedCode(response.status, said.message);
   return { token: said.bearerToken, deviceId: said.device?.id };
 }
@@ -183,7 +177,7 @@ export async function connectOrFail(client: GoodVibesClient, hostId: string): Pr
     await new Promise<void>((resolve, reject) => {
       stopListening = client.subscribeState(({ connection, lastError, isRemoved, serviceId }) => {
         if (isRemoved) reject(new DeviceRemovedError(serviceId));
-        else if (connection === 'reconnecting' || (connection === 'disconnected' && lastError)) reject(new Error(lastError || 'Host connection failed'));
+        else if (connection === 'reconnecting' || (connection === 'disconnected' && lastError)) reject(lastError ?? new NotReachedError());
       });
       timer = setTimeout(() => {
         answerWithin.set(hostId, Math.min(withinMs * 2, LONGEST_ANSWER_MS));
@@ -207,16 +201,16 @@ export async function whyNoConnection(err: unknown, host: NamedHost, { routes, t
   const said = err instanceof Error ? err : new Error(String(err));
   if (said instanceof HostNotPairedError || said instanceof NoAnswerError) return said;
   if (said instanceof DeviceRemovedError) return refused(said);
-  if (routes.length === 0 || /\b401\b|unauthorized|relay-code-revoked/i.test(said.message)) return refused();
+  if (routes.length === 0 || said instanceof SignInRefusedError) return refused();
+  /** The reason alone, for a line that says already that the host can't be reached. */
+  const reasonOr = (otherwise: string): Error => (said instanceof NotReachedError ? new Error(said.why ?? otherwise, { cause: said }) : said);
   const address = routes.find(({ kind }) => kind !== 'relay')?.httpBaseUrl;
-  if (address === undefined) {
-    const why = whyNotOverRelay(said.message);
-    return why === said.message ? said : new Error(why, { cause: said });
-  }
+  if (address === undefined) return reasonOr(RELAY_BROKE);
   try {
     const { status, removal } = await askWhyRefused(fetch, address, token, AbortSignal.timeout(ANSWER_WITHIN_MS));
     if (status === 401) return refused(removal);
-    return status >= 500 ? new Error(`its address answers with HTTP ${status}`, { cause: err }) : said;
+    if (status >= 500 && !(said instanceof StillStartingError)) return new Error("GoodVibes doesn't answer at its address", { cause: err });
+    return reasonOr('its address answers, but lets no connection through');
   } catch (reason) {
     return new Error(whyNobodyThere(reason), { cause: err });
   }

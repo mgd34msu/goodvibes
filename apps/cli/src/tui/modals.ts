@@ -81,6 +81,8 @@ export {
 
 export {
   buildCommandPaletteModal,
+  CHAT_SCREENS,
+  type ChatScreen,
   type SessionModalEntry,
   filterSessionModalEntries,
   buildSessionPickerModal,

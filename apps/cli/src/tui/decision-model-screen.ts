@@ -22,7 +22,6 @@ import {
   DECISION_FORMATS,
   decisionKeyOf,
   isAtServerOf,
-  keyIsForLine,
   noDecisionKeyLine,
   type DecisionModelSettings,
   type DecisionTarget,
@@ -31,6 +30,7 @@ import { DECISION_CHECKS_TITLE, openDecisionChecks } from './decision-check-scre
 import type { SettingsModalEntry } from './modals.ts';
 import { doneNotice, failedNotice } from './modals/notice.ts';
 import { PagesScreen, stillDoing, type Row as PagesRow, type View as PagesView } from './pages.ts';
+import { showThinkingLevel } from './thinking-level.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 /** One of the models: a number is the place of a fallback. */
@@ -102,6 +102,7 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
     if (this.isOver()) return;
     if (this.settings) showInSettings(this.from, this.settings);
     this.tui.activeWorkspaceModal = this.from;
+    showThinkingLevel(this.tui);
     this.renderNow();
   }
 
@@ -185,11 +186,9 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
         : spot === 'lowStakes' ? 'Empty: the decision model is asked there too.' : 'Example: http://localhost:8080',
       before: before.address,
       isNeeded: typeof spot === 'number',
-    }, (address) => this.change(spot, anotherAddress(address), (now) => {
-      const target = this.target(spot);
-      if (!target) this.back();
-      const isKeyLeft = target !== undefined && decisionKeyOf(now, target) === undefined && decisionKeyOf(now, before) !== undefined;
-      return isKeyLeft ? keyIsForLine(before.address || usual.address) : undefined;
+    }, (address) => this.change(spot, anotherAddress(before, address, spot === 'main' ? usual.address : ''), () => {
+      if (!this.target(spot)) this.back();
+      return undefined;
     }));
   }
 

@@ -20,7 +20,7 @@ import type {
   HarnessProviderService,
   ProgramSetups,
 } from '@goodvibes/driver-core';
-import type { DecisionRouterTier, NativeAgentDriver } from '@goodvibes/driver-native';
+import type { AskedReply, DecisionRouterTier, NativeAgentDriver } from '@goodvibes/driver-native';
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import type { JudgmentAdapterKind, JudgmentPort } from '@goodvibes/judgment';
@@ -77,10 +77,12 @@ import type { DaemonAuthManager, WorkspaceContainmentTools } from './auth-princi
 import type { DaemonAutoUpdater, DaemonAutoUpdaterOptions } from './auto-updater.ts';
 import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
 import type { CheckoutPlace } from './checkout-update.ts';
+import type { CheckpointLists } from './checkpoint-lists.ts';
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type { McpKeyChange, McpVariableChange } from './mcp-keys.ts';
 import type { PageContexts } from './mcp-pages.ts';
 import type { Connections } from './connections.ts';
+import type { CopiedHomeState } from './copied-home.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import type { DriverStatuses } from './driver-statuses.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
@@ -113,6 +115,7 @@ import type { RunningHooks } from './running-hooks.ts';
 import type { ServiceStart } from './service-start.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
 import type { SharedChats } from './shared-chats.ts';
+import type { TailscaleOrigins } from './tailscale-origins.ts';
 import type { Updates } from './updates.ts';
 import type { DaemonUsageHistory } from './usage-history.ts';
 import type { SessionWaits } from './session-waits.ts';
@@ -343,6 +346,8 @@ export interface McpReconnectResult {
 export interface McpClientEntry {
   readonly client: McpStdioPluginClient | McpHttpClient;
   readonly toolNames: string[];
+  /** The tool the agent reads the server's resources with. It is no tool of the server, so neither its pages nor other programs get it. */
+  readonly resourceReader?: string | undefined;
   readonly hasSecretRefCredentials?: boolean | undefined;
   readonly requiresContainment?: boolean | undefined;
   readonly hasExplicitToolsPin?: boolean | undefined;
@@ -550,9 +555,12 @@ export interface DaemonContext {
   readonly pty: PtyManager;
   readonly previewPipes: PreviewPipes;
   readonly runningHooks: RunningHooks;
+  readonly copiedHome: CopiedHomeState;
   readonly exposure: ExposureTracker;
   /** What the pages of MCP tools want the agent to know. */
   readonly pageContexts: PageContexts;
+  /** What programs ask of the replies that are on their way, by the message each one is to. */
+  readonly askedReplies: Map<string, AskedReply>;
   readonly bootRollback: BootRollbackCoordinator;
   readonly autoUpdater: DaemonAutoUpdater;
   readonly updates: Updates;
@@ -560,6 +568,8 @@ export interface DaemonContext {
   // Live mutable service handles & runtime collections
   readonly live: DaemonLiveServices;
   readonly auth: DaemonAuthManager;
+  /** Not where GoodVibes may not be reached from other devices. */
+  readonly tailscaleOrigins?: TailscaleOrigins | undefined;
   readonly containment: WorkspaceContainmentTools;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly idleDriverSessions: IdleDriverSessions;
@@ -571,6 +581,7 @@ export interface DaemonContext {
   readonly programConversations: ProgramConversations;
   readonly programAdditions: ProgramAdditions;
   readonly leftCalls: LeftCalls;
+  readonly checkpointLists: CheckpointLists;
   readonly nextMessages: NextMessages;
   readonly modelChoices: ModelChoices;
   readonly activeSubscriptionFlows: Map<string, ActiveSubscriptionFlow>;

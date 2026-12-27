@@ -3,14 +3,13 @@ import { describe, expect, test } from 'bun:test';
 import {
   createTemplatesModule,
   extractTemplateVariables,
-  parseTemplateArgs,
   parseTemplateFrontmatter,
   renderTemplateBody,
   TemplateStore,
 } from './index.ts';
 
 describe('mod-templates scopes, shadowing, YAML frontmatter, recursive composition & positional args', () => {
-  test('strips YAML frontmatter, supports shell-style positional/default args, and blocks prototype pollution', () => {
+  test('strips YAML frontmatter and supports shell-style positional/default args', () => {
     const raw = [
       '---',
       'description: "Release checklist"',
@@ -26,15 +25,7 @@ describe('mod-templates scopes, shadowing, YAML frontmatter, recursive compositi
 
     expect(extractTemplateVariables(raw)).toEqual(['service', 'region']);
 
-    const parsed = parseTemplateArgs(['staging', 'v4.1.0', 'extra', 'service=daemon', '__proto__=polluted', 'constructor=bad']);
-    expect(parsed['1']).toBe('staging');
-    expect(parsed['2']).toBe('v4.1.0');
-    expect(parsed['@']).toBe('staging v4.1.0 extra');
-    expect(parsed['service']).toBe('daemon');
-    expect(Object.prototype.hasOwnProperty.call(parsed, '__proto__')).toBe(false);
-    expect(Object.prototype.hasOwnProperty.call(parsed, 'constructor')).toBe(false);
-
-    const rendered = renderTemplateBody(raw, parsed);
+    const rendered = renderTemplateBody(raw, { '1': 'staging', '2': 'v4.1.0', '3': 'extra', service: 'daemon' });
     expect(rendered).toBe('Deploy daemon to staging (tag=v4.1.0, region=us-east-1) rest=v4.1.0 extra all=staging v4.1.0 extra');
 
     // Default fallback when positional/named arg missing + prototype-key safety (`toString` must NOT resolve)
@@ -42,7 +33,7 @@ describe('mod-templates scopes, shadowing, YAML frontmatter, recursive compositi
     expect(fallback).toBe('Hi {{toString}} {{1}} anon fallback ');
   });
 
-  test('supports project vs global scopes with shadowing, recursive {{template:name}} bounded to depth 3, conflict errors, and RPCs', async () => {
+  test('supports project vs global scopes with shadowing, recursive {{template:name}}, conflict errors, and RPCs', async () => {
     const db = new Database(':memory:');
     try {
       const store = new TemplateStore(db);
@@ -64,20 +55,19 @@ describe('mod-templates scopes, shadowing, YAML frontmatter, recursive compositi
         store.save({ id: 'tpl_other_id', name: 'header', scope: 'project', projectId: 'proj-a', body: 'conflict' }),
       ).toThrow(/already a template named "header"/);
 
-      // 2. Recursive {{template:name}} inline composition (respects scope shadowing + stops at depth 3 + survives cycles)
+      // 2. Recursive {{template:name}} inline composition (respects scope shadowing + survives cycles)
       store.save({ name: 'leaf', scope: 'global', body: '---\ndescription: Leaf\n---\nLeaf({{x}})' });
       store.save({ name: 'mid', scope: 'global', body: 'Mid->{{template:leaf}}' });
       store.save({ name: 'top', scope: 'global', body: '{{template:header}} Top->{{template:mid}}' });
       expect(store.render('top', { x: 'ok' }, { projectId: 'proj-a' })).toBe('[PROJ-A HEADER] Top->Mid->Leaf(ok)');
 
-      // Depth > 3 non-cyclic chain stops cleanly at depth 3; direct/mutual cycles throw cleanly
+      // A chain is taken in to its end; direct/mutual cycles throw cleanly
       store.save({ name: 'chain5', scope: 'global', body: 'D5' });
       store.save({ name: 'chain4', scope: 'global', body: 'D4({{template:chain5}})' });
       store.save({ name: 'chain3', scope: 'global', body: 'D3({{template:chain4}})' });
       store.save({ name: 'chain2', scope: 'global', body: 'D2({{template:chain3}})' });
       store.save({ name: 'chain1', scope: 'global', body: 'D1({{template:chain2}})' });
-      const deepOut = store.render('chain1', {});
-      expect(deepOut).toBe('D1(D2(D3(D4({{template:chain5}}))))');
+      expect(store.render('chain1', {})).toBe('D1(D2(D3(D4(D5))))');
 
       store.save({ name: 'cycleA', scope: 'global', body: 'A({{template:cycleB}})' });
       store.save({ name: 'cycleB', scope: 'global', body: 'B({{template:cycleA}})' });
@@ -155,7 +145,7 @@ describe('mod-templates scopes, shadowing, YAML frontmatter, recursive compositi
     );
   });
 
-  test('regression: composeTemplateBody rejects Billion Laughs fanout & cycles, preserves non-cyclic diamond reuse, and templates.save caps body at 262_144 chars', () => {
+  test('regression: cycles and templates that multiply each other are given up, reuse without a cycle works', () => {
     const db = new Database(':memory:');
     try {
       const store = new TemplateStore(db);
@@ -169,73 +159,20 @@ describe('mod-templates scopes, shadowing, YAML frontmatter, recursive compositi
         }),
       ).toThrow(/Circular template include detected: "self-loop"/);
 
-      // 2. Multi-level "Billion Laughs" expansion-count fanout (> 64 includes) rejected cleanly
-      store.save({ name: 'bl-leaf', scope: 'global', body: 'X' });
-      store.save({ name: 'bl-mid', scope: 'global', body: '{{template:bl-leaf}}'.repeat(10) });
-      store.save({ name: 'bl-top', scope: 'global', body: '{{template:bl-mid}}'.repeat(10) });
-      expect(() => store.render('bl-top', {})).toThrow(/expansion limit exceeded/i);
+      // 2. What would become longer than any message, from templates or from values, is refused before it is made
+      store.save({ name: 'bl-leaf', scope: 'global', body: '{{x}}'.repeat(10_000) });
+      store.save({ name: 'bl-mid', scope: 'global', body: '{{template:bl-leaf}}'.repeat(100) });
+      store.save({ name: 'bl-top', scope: 'global', body: '{{template:bl-mid}}'.repeat(1_000) });
+      expect(() => store.render('bl-top', {})).toThrow(/too long to be sent/);
+      expect(() => store.render('bl-leaf', { x: 'a'.repeat(100_000) })).toThrow(/too long to be sent/);
+      expect(store.list().find(({ name }) => name === 'bl-top')?.variables).toEqual(['x']);
 
-      // 3. Output-size fanout (> 262_144 chars with <= 64 includes) rejected cleanly
-      store.save({ name: 'big-leaf', scope: 'global', body: 'A'.repeat(30_000) });
-      store.save({ name: 'big-top', scope: 'global', body: '{{template:big-leaf}}'.repeat(10) });
-      expect(() => store.render('big-top', {})).toThrow(/maximum size/i);
-
-      // 4. Non-cyclic diamond / sibling reuse of a small leaf template still works cleanly within budget
+      // 3. Non-cyclic diamond / sibling reuse of a small leaf template
       store.save({ name: 'shared-leaf', scope: 'global', body: '[{{tag}}]' });
       store.save({ name: 'branch-left', scope: 'global', body: 'L({{template:shared-leaf}},{{template:shared-leaf}})' });
       store.save({ name: 'branch-right', scope: 'global', body: 'R({{template:shared-leaf}},{{template:shared-leaf}})' });
       store.save({ name: 'diamond-top', scope: 'global', body: '{{template:branch-left}}+{{template:branch-right}}+{{template:shared-leaf}}' });
       expect(store.render('diamond-top', { tag: 'ok' })).toBe('L([ok],[ok])+R([ok],[ok])+[ok]');
-
-      // 5. templates.save RPC inputSchema enforces .max(262_144) on body
-      let saveSchema: { safeParse: (v: unknown) => { success: boolean } } | undefined;
-      const mod = createTemplatesModule(db);
-      mod.setup({
-        registerRpc: (def) => {
-          if (def.method === 'templates.save') {
-            saveSchema = def.inputSchema as { safeParse: (v: unknown) => { success: boolean } };
-          }
-        },
-        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
-      });
-      expect(saveSchema).toBeDefined();
-      expect(saveSchema!.safeParse({ name: 'at-limit', body: 'x'.repeat(262_144) }).success).toBe(true);
-      expect(saveSchema!.safeParse({ name: 'over-limit', body: 'x'.repeat(262_145) }).success).toBe(false);
-      mod.dispose?.();
-    } finally {
-      db.close();
-    }
-  });
-
-  test('regressions: renderTemplateBody caps variable amplification & oversized root bodies, and TemplateStore.save enforces 262_144-char limit', () => {
-    const db = new Database(':memory:');
-    try {
-      const store = new TemplateStore(db);
-
-      // 1. Oversized root body rejected immediately at depth === 0 even without resolveTemplate
-      expect(() => renderTemplateBody('a'.repeat(262_145), {})).toThrow(/maximum size/i);
-
-      // 2. {{x}} variable amplification exceeding 262_144 chars is rejected cleanly
-      expect(() =>
-        renderTemplateBody('{{x}}'.repeat(60), { x: 'a'.repeat(5_000) }),
-      ).toThrow(/Rendered template output exceeds maximum size \(262144 chars\)/);
-
-      // 3. Positional / $@ amplification exceeding 262_144 chars is rejected cleanly
-      expect(() =>
-        renderTemplateBody('$@'.repeat(60), { '1': 'b'.repeat(5_000) }),
-      ).toThrow(/Rendered template output exceeds maximum size \(262144 chars\)/);
-
-      // 4. Exact boundary (262_144 chars) succeeds; 1 char over throws
-      const exactRendered = renderTemplateBody('{{x}}', { x: 'c'.repeat(262_144) });
-      expect(exactRendered.length).toBe(262_144);
-      expect(() => renderTemplateBody('{{x}}!', { x: 'c'.repeat(262_144) })).toThrow(
-        /Rendered template output exceeds maximum size \(262144 chars\)/,
-      );
-
-      // 5. TemplateStore.save() directly enforces MAX_TEMPLATE_OUTPUT_CHARS matching RPC schema
-      expect(() => store.save({ name: 'oversized-direct', body: 'z'.repeat(262_145) })).toThrow(/maximum size/i);
-      const savedAtLimit = store.save({ name: 'exact-limit-direct', body: 'z'.repeat(262_144) });
-      expect(savedAtLimit.body.length).toBe(262_144);
     } finally {
       db.close();
     }

@@ -12,7 +12,7 @@ import {
   type DriverUsageLimits,
   type RequestTokens,
 } from '@goodvibes/driver-core';
-import { concludedAnswer, type JudgmentPort } from '@goodvibes/judgment';
+import { concludedAnswer, mapLimit, type JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactKnownValues } from '@goodvibes/redaction';
 import { NoAnswerError, type DnsLookupFn } from '@goodvibes/sandbox';
@@ -97,7 +97,7 @@ import {
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
 import { isCallMissing, noteStopped, StoppedByRules, withoutStopped } from './answer-end.ts';
 import { providerName } from './provider-error.ts';
-import { KeyForOtherServerError, type KeySources } from './provider-keys.ts';
+import type { KeySources } from './provider-keys.ts';
 import { ModelFiles, type FileTarget } from './model-files.ts';
 import { askLocalServer, type ModelInputs } from './model-inputs.ts';
 import { callWithModelNames } from './model-tool-names.ts';
@@ -128,6 +128,19 @@ import {
   type WireMessage,
 } from './wire-shared.ts';
 import { HeaderRateLimitTracker } from './usage-probe.ts';
+import {
+  anotherAnswer,
+  answerAs,
+  askForForm,
+  GO_ON_FROM_CUT,
+  MAX_FORM_REPAIRS,
+  WishKeeper,
+  type AskedAnswer,
+  type AskedReply,
+  type LastRequest,
+  type ReplyWishes,
+} from './reply-wishes.ts';
+import { shorter, type WishedFields } from './wished-fields.ts';
 import { callOpenAi, forgetRefusals } from './wire-openai.ts';
 import { callAnthropic } from './wire-anthropic.ts';
 import { callGemini } from './wire-gemini.ts';
@@ -147,7 +160,6 @@ import { loadCustomProviders } from './connection-file.ts';
 
 export {
   connectionKeyName,
-  connectionKeyPart,
   connectionsAsNow,
   nameStoredKey,
   readConnectionFile,
@@ -210,13 +222,14 @@ export {
   type TruncatedToolCallResult,
 } from './wire-shared.ts';
 export { withoutStopped } from './answer-end.ts';
+export { answerFormOf, type AnswerForm } from './answer-form.ts';
+export type { AskedAnswer, AskedReply, ReplyWishes } from './reply-wishes.ts';
 export { resolveAnthropicReasoningParams } from './wire-anthropic.ts';
 export { resolveGeminiThinkingConfig } from './wire-gemini.ts';
 export {
   exchangeCopilotToken,
   listProvidersWithStatus,
 } from './provider-discovery.ts';
-export { mayGoToUsual, PROVIDER_KEYS_SENT_TO } from './provider-keys.ts';
 
 export interface NativeDriverSessionOptions extends Omit<DriverSessionOptions, 'history'> {
   /** What the model was given so far, without the instructions. */
@@ -234,6 +247,8 @@ export interface NativeDriverTurnCallbacks extends DriverTurnCallbacks {
    * been made shorter: with this summary, or only cut.
    */
   readonly onConversation?: ((messages: readonly ConversationMessage[], shortened?: Shortened) => void) | undefined;
+  /** What the program that sent the message asks of the reply beside it. */
+  readonly asked?: AskedReply | undefined;
   /** The model that gave the reply before this one, as it was chosen; missing when that is not kept. */
   readonly lastModel?: string | undefined;
 }
@@ -311,6 +326,9 @@ export interface NativeDriverOptions extends KeySources {
 }
 
 export const DEFAULT_MAX_TOOL_ROUNDS = 200;
+
+/** How many further answers to one message a provider is asked for at a time. */
+const ANSWERS_AT_ONCE = 8;
 
 /** A reply in which so often every tool failed, one round after another, leads nowhere and costs money. */
 const MAX_FAILED_TOOL_ROUNDS = 10;
@@ -418,7 +436,6 @@ export class NativeAgentDriver implements AgentDriver {
       env: options.env,
       ...(options.secretResolver ? { secretResolver: options.secretResolver } : {}),
       ...(options.secretResolverAsync ? { secretResolverAsync: options.secretResolverAsync } : {}),
-      savedFor: options.savedFor,
       fetchImpl: options.fetchImpl,
       ...(options.dnsLookupFn ? { dnsLookupFn: options.dnsLookupFn } : {}),
     });
@@ -610,7 +627,6 @@ export class NativeAgentDriver implements AgentDriver {
       secretResolver: this.options.secretResolver,
       secretResolverAsync: this.options.secretResolverAsync,
       outsideKey: this.options.outsideKey,
-      savedFor: this.options.savedFor,
       fetchImpl: this.options.fetchImpl,
       dnsLookupFn: this.options.dnsLookupFn,
       vertexAuth: this.vertexAuth,
@@ -1050,11 +1066,15 @@ export class NativeAgentDriver implements AgentDriver {
         let toldUpTo = history.length;
         /** When the conversation was made shorter since it was last told. */
         let shortened: Shortened | undefined;
+        const wishes: ReplyWishes = callbacks.asked?.wishes ?? {};
+        const keeper = new WishKeeper(wishes);
+        const typed = callbacks.userText ?? prompt;
+        const told = wishes.form ? `${prompt}\n\n[${wishes.form.note}]` : prompt;
         history.push({
           id: turnUserMessageId,
           role: 'user',
-          content: prompt,
-          ...(callbacks.userText !== undefined && callbacks.userText !== prompt ? { written: callbacks.userText } : {}),
+          content: told,
+          ...(typed === told ? {} : { written: typed }),
           ...(callbacks.attachments && callbacks.attachments.length > 0 ? { attachments: callbacks.attachments } : {}),
         });
         let assistantCommitted = false;
@@ -1240,9 +1260,8 @@ export class NativeAgentDriver implements AgentDriver {
           resolvedModel = firstUnhealthyReady.model;
         }
         // That no key was entered for another model says nothing about the one that was asked.
-        if (!endpoint && (firstEndpointError instanceof KeyForOtherServerError
-          || (firstEndpointError instanceof Error
-            && (saysKeyNotGiven(firstEndpointError.message) || saysProviderSetting(firstEndpointError.message))))) throw firstEndpointError;
+        if (!endpoint && firstEndpointError instanceof Error
+          && (saysKeyNotGiven(firstEndpointError.message) || saysProviderSetting(firstEndpointError.message))) throw firstEndpointError;
         if (!endpoint && firstWithoutKey !== undefined) {
           const why = isModelChosen || automaticModel ? undefined : await this.modelCatalog.whyNoModel();
           if (why) throw new Error(why);
@@ -1312,6 +1331,24 @@ export class NativeAgentDriver implements AgentDriver {
           fullText += chunk;
         };
 
+        /** Writes in the reply, up to where a program wants it to end. */
+        const write = (text: string): string => {
+          const out = keeper.pass(text);
+          if (out) callbacks.onDelta(out);
+          return out;
+        };
+        /** What was held back because the reply might have ended with it. */
+        const writeRest = (): void => {
+          const out = keeper.rest();
+          if (out) callbacks.onDelta(out);
+          unfinishedText += out;
+        };
+        /** Of the text of an answer in several parts, what stands before the next one. */
+        let answerSoFar = '';
+        let formRepairsUsed = 0;
+        let lastRequest: LastRequest & { readonly tools: readonly CoreToolDefinition[] } | undefined;
+        let answer: AskedAnswer | undefined;
+
         /** Ends a reply that could go on, in the reply itself. */
         const sayWhyItStops = (why: string): string => {
           const notice = `[This reply stops here: ${why} Write "continue" to go on.]`;
@@ -1319,6 +1356,7 @@ export class NativeAgentDriver implements AgentDriver {
           const chunk = fullText.length > 0 && !fullText.endsWith('\n\n') ? `${fullText.endsWith('\n') ? '\n' : '\n\n'}${notice}` : notice;
           appendFullText(chunk);
           callbacks.onDelta(chunk);
+          answer = answerAs(keeper, fullText, answerSoFar || fullText, true);
           return notice;
         };
 
@@ -1462,6 +1500,7 @@ export class NativeAgentDriver implements AgentDriver {
             readonly noCacheWrite?: boolean | undefined;
             readonly canRetry?: (() => boolean) | undefined;
             readonly signal?: AbortSignal | undefined;
+            readonly wished?: WishedFields | undefined;
           },
         ): Promise<ParsedLlmResponse> => {
           const messages = withoutStopped(conversation, mdl);
@@ -1473,11 +1512,13 @@ export class NativeAgentDriver implements AgentDriver {
           const callSignal = extra?.signal ?? localAbort.signal;
           const window = this.contextWindows.resolve(mdl);
           const isWindowKnown = window.provenance !== 'fallback' && window.provenance !== 'accepted_floor';
+          const asked = extra?.wished;
+          const wished = asked?.longest === undefined ? asked : { ...asked, longest: shorter(asked.longest, this.modelCatalog.listedLimits(mdl)?.maxOutputTokens) };
           /**
            * Some providers refuse a request that is longer than the window together with its longest answer. The
-           * Anthropic format wants one named; in the others it is named only for a provider that does so.
+           * Anthropic format wants one named; in the others it is named only for a provider or a program that does so.
            */
-          const usualAnswer = ep.kind === 'anthropic' ? Infinity : answerOfProvider.get(mdl);
+          const usualAnswer = ep.kind === 'anthropic' ? Infinity : answerOfProvider.get(mdl) ?? wished?.longest;
           const estimate = (): number => estimateConversationTokens(messages as readonly CompactableMessage[]) + tokensOfTools(toolList);
           const estimatedTokens = usualAnswer === undefined ? 0 : estimate();
           // A provider counts a little differently from one message to the next.
@@ -1506,6 +1547,7 @@ export class NativeAgentDriver implements AgentDriver {
                     maxOutputTokens: this.modelCatalog.listedLimits(mdl)?.maxOutputTokens,
                     thinking: this.modelCatalog.thinkingOf(mdl),
                     maxTokensOverride: longestAnswer,
+                    wished,
                     isWithoutThinking: isThinkingRefused,
                     onThinkingRefused,
                   },
@@ -1527,6 +1569,7 @@ export class NativeAgentDriver implements AgentDriver {
                   extraSecrets,
                   customProviderIds,
                   this.modelCatalog.thinkingOf(mdl),
+                  wished,
                 );
               }
               return callOpenAi(
@@ -1545,6 +1588,7 @@ export class NativeAgentDriver implements AgentDriver {
                   providerId: normProvId,
                   customProviderIds,
                   longestAnswer,
+                  wished,
                   thinking: this.modelCatalog.thinkingOf(mdl),
                   endpoints: this.modelCatalog.inputs.of(mdl).endpoints,
                   onNote: (note) => {
@@ -1559,10 +1603,6 @@ export class NativeAgentDriver implements AgentDriver {
               );
             };
             const response = await ask(roomForAnswer).catch(async (refusal: unknown) => {
-              if (ep.keptBack !== undefined && refusal instanceof ProviderHttpError && (refusal.statusCode === 401 || refusal.statusCode === 403)) {
-                refusal.message = ep.keptBack;
-                throw refusal;
-              }
               const stated = ep.kind === 'google' ? undefined : statedRoomForAnswer(refusal);
               // Without numbers the answer can be the reason only when the request names a long one.
               const room = stated?.room ?? (ep.kind === 'anthropic' && isTooLongWithoutNumbers(refusal) && roomLeft > shortestRoom ? shortestRoom : 0);
@@ -1572,7 +1612,7 @@ export class NativeAgentDriver implements AgentDriver {
                 // A provider that does not take this either means the conversation.
                 throw err instanceof ProviderHttpError && CONTEXT_REFUSAL_STATUSES.has(err.statusCode) ? refusal : err;
               });
-              if (stated && ep.kind !== 'anthropic') answerOfProvider.set(mdl, stated.answer);
+              if (stated && ep.kind !== 'anthropic' && !wished?.longest) answerOfProvider.set(mdl, stated.answer);
               return shorter;
             });
             if (response.usage?.inputTokens && (ep.kind === 'anthropic' || answerOfProvider.has(mdl))) {
@@ -1844,15 +1884,13 @@ export class NativeAgentDriver implements AgentDriver {
             let emittedSemanticSepThisRound = false;
             const llmCallbacks = {
               onDelta: (delta: string) => {
-                if (delta) {
-                  if (needsSemanticRepairSeparator && !emittedSemanticSepThisRound && fullText.length > 0 && !/\s$/.test(fullText)) {
-                    emittedSemanticSepThisRound = true;
-                    callbacks.onDelta('\n\n');
-                  }
-                  deliveredOutput = true;
-                  unfinishedText += delta;
+                if (!delta) return;
+                if (needsSemanticRepairSeparator && !emittedSemanticSepThisRound && fullText.length > 0 && !/\s$/.test(fullText)) {
+                  emittedSemanticSepThisRound = true;
+                  write('\n\n');
                 }
-                callbacks.onDelta(delta);
+                deliveredOutput = true;
+                unfinishedText += write(delta);
               },
               onThinkingDelta: callbacks.onThinkingDelta
                 ? (delta: string) => {
@@ -1861,14 +1899,26 @@ export class NativeAgentDriver implements AgentDriver {
                   }
                 : undefined,
             };
+            const askModel = (ep: NativeProviderEndpoint, mdl: string, messages: readonly ConversationMessage[]): Promise<ParsedLlmResponse> => {
+              if (callbacks.asked) {
+                const isApart = needsSemanticRepairSeparator && fullText.length > 0 && !/\s$/.test(fullText);
+                lastRequest = { messages, tools, left: keeper.left, all: isApart ? `${fullText}\n\n` : fullText, last: answerSoFar };
+              }
+              return keeper.ask(localAbort.signal, llmCallbacks, (callSignal, cbs, wished) =>
+                invokeWithEndpoint(ep, mdl, messages, tools, cbs, { canRetry: () => !deliveredOutput, signal: callSignal, wished }));
+            };
 
             let res: ParsedLlmResponse;
             let recoveredUsageAccounted = false;
             try {
-              res = await invokeWithEndpoint(endpoint, resolvedModel, wireHistory, tools, llmCallbacks, {
-                canRetry: () => !deliveredOutput,
-              });
-              noteOutcome(providerIdFor(resolvedModel, endpoint));
+              if (keeper.left === 0) {
+                // The text before the work took all the program allows.
+                keeper.end = 'length';
+                res = { text: '', toolCalls: [] };
+              } else {
+                res = await askModel(endpoint, resolvedModel, wireHistory);
+                noteOutcome(providerIdFor(resolvedModel, endpoint));
+              }
             } catch (primaryErr) {
               if (isAbortLikeError(primaryErr, localAbort.signal)) {
                 throw primaryErr;
@@ -1920,9 +1970,7 @@ export class NativeAgentDriver implements AgentDriver {
                     };
                     lastWarmEndpoint = { ep: endpoint, model: resolvedModel };
                     try {
-                      recoveredFromPrimary = await invokeWithEndpoint(endpoint, resolvedModel, wireHistory, tools, llmCallbacks, {
-                        canRetry: () => !deliveredOutput,
-                      });
+                      recoveredFromPrimary = await askModel(endpoint, resolvedModel, wireHistory);
                       noteOutcome(primaryProv);
                     } catch (retryErr) {
                       effectivePrimaryErr = retryErr;
@@ -1946,9 +1994,7 @@ export class NativeAgentDriver implements AgentDriver {
                 if (!hasNewKeys) madeKeys?.invalidate();
                 try {
                   if (await renewAccess(endpoint)) {
-                    recoveredFromPrimary = await invokeWithEndpoint(endpoint, resolvedModel, wireHistory, tools, llmCallbacks, {
-                      canRetry: () => !deliveredOutput,
-                    });
+                    recoveredFromPrimary = await askModel(endpoint, resolvedModel, wireHistory);
                     noteOutcome(primaryProv);
                   }
                 } catch (retryErr) {
@@ -2036,14 +2082,7 @@ export class NativeAgentDriver implements AgentDriver {
                       maxTokens: Math.min(limitFor(resolvedModel) ?? Infinity, Math.floor(refusedTokens * 0.9)),
                       beforeCommit: async (compacted) => {
                         refusedTokens = estimateConversationTokens(compacted);
-                        retryResponse = await invokeWithEndpoint(
-                          retryEndpoint,
-                          resolvedModel,
-                          compacted as ConversationMessage[],
-                          tools,
-                          llmCallbacks,
-                          { canRetry: () => !deliveredOutput },
-                        );
+                        retryResponse = await askModel(retryEndpoint, resolvedModel, compacted as ConversationMessage[]);
                       },
                     });
                     const reactiveOutcome = await makeShorter().catch((err: unknown) => {
@@ -2159,9 +2198,7 @@ export class NativeAgentDriver implements AgentDriver {
                   }
                   const fbProv = providerIdFor(fbModel, fbEp);
                   try {
-                    recovered = await invokeWithEndpoint(fbEp, fbModel, wireHistory, tools, llmCallbacks, {
-                      canRetry: () => !deliveredOutput,
-                    });
+                    recovered = await askModel(fbEp, fbModel, wireHistory);
                   } catch (fbErr) {
                     if (isAbortLikeError(fbErr, localAbort.signal)) {
                       throw fbErr;
@@ -2235,6 +2272,13 @@ export class NativeAgentDriver implements AgentDriver {
               accountRoundUsage(res.usage, resolvedModel, activeWireMessageCount, preCallMutationSeq);
             }
 
+            if (keeper.isToRepeat) {
+              // Once in a reply at most, and none of its rounds.
+              pendingRepairContext = activeRepairContext;
+              round -= 1;
+              continue;
+            }
+
             // Ensure tool call IDs are globally unique across all prior rounds in history
             // (local runtimes often reuse `call_0` on every round, which breaks Anthropic/Bedrock/Responses fallback).
             const existingToolCallIds = new Set<string>();
@@ -2253,6 +2297,27 @@ export class NativeAgentDriver implements AgentDriver {
 
             // Response-completion repair loop: handle truncated output (max_tokens/length), malformed tool JSON, or semantic completion defects
             const truncated = isTruncatedStopReason(res.finishReason);
+            // The next answer goes on from one that was cut off, also in a text that may be the end.
+            if (!truncated || res.toolCalls.length > 0 || keeper.end) writeRest();
+
+            if (keeper.end) {
+              const text = unfinishedText;
+              fullText = keeper.written;
+              answer = answerAs(keeper, fullText, answerSoFar + text, false);
+              if (text.trim()) {
+                addAnswer({
+                  id: turnAssistantMessageId,
+                  content: text,
+                  ...(res.thinkingBlocks && res.thinkingBlocks.length > 0 ? { thinkingBlocks: res.thinkingBlocks } : {}),
+                });
+              } else {
+                cleanupOrphanedRepairPrompt();
+                addAnswer({ id: turnAssistantMessageId, content: '' });
+              }
+              sayNote(keeper.why);
+              isComplete = true;
+              break;
+            }
             const hasMalformedToolJson = roundToolCalls.some((tc) => tc.malformedArgs === true);
 
             // Never execute any tool call from a length/max_tokens-truncated assistant response (avoid salvaged partial JSON args).
@@ -2337,6 +2402,7 @@ export class NativeAgentDriver implements AgentDriver {
                 continue;
               }
               appendFullText(res.text);
+              answerSoFar += res.text;
               const thinkingOnlyExhaustion = res.text.length === 0;
               addAnswer({
                 id: nextMessageId(),
@@ -2353,12 +2419,13 @@ export class NativeAgentDriver implements AgentDriver {
                 written: '',
                 content: thinkingOnlyExhaustion
                   ? '[Completion Repair] Your previous response exhausted the token limit during reasoning without producing visible output. Provide a concise, complete answer now.'
-                  : '[Completion Repair] Your previous response was truncated at the token limit. Continue seamlessly from exactly where you stopped without repeating earlier text.',
+                  : GO_ON_FROM_CUT,
               });
               pendingRepairUserMessageId = truncatedRepairId;
               continue;
             }
 
+            writeRest();
             appendFullText(res.text);
 
             if (res.toolCalls.length === 0) {
@@ -2384,11 +2451,33 @@ export class NativeAgentDriver implements AgentDriver {
                 // What the tools did stands in the reply also without a word.
                 if (!fullText.trim() && !toolsExecutedThisTurn) throw new Error(wroteNothing(who));
               }
+              answerSoFar += res.text;
+              answer = answerAs(keeper, fullText, answerSoFar, truncated);
+              /** Whether the program allows another word. */
+              const hasRoom = keeper.left !== 0;
+              if (answer.wrong !== undefined && hasRoom && formRepairsUsed < MAX_FORM_REPAIRS && round + 1 < maxRounds && !localAbort.signal.aborted) {
+                formRepairsUsed += 1;
+                pendingRepairContext = `form-repair-${formRepairsUsed}`;
+                needsSemanticRepairSeparator = true;
+                answerSoFar = '';
+                if (res.text.trim()) {
+                  addAnswer({
+                    id: nextMessageId(),
+                    content: res.text,
+                    ...(res.thinkingBlocks && res.thinkingBlocks.length > 0 ? { thinkingBlocks: res.thinkingBlocks } : {}),
+                  });
+                }
+                const formRepairId = nextMessageId();
+                history.push({ id: formRepairId, turnMessageId: turnAssistantMessageId, role: 'user', written: '', content: askForForm(answer.wrong) });
+                pendingRepairUserMessageId = formRepairId;
+                continue;
+              }
               const written = res.text.trim() ? res.text : fullText;
               // Semantic response-completion verification when a decision model port is configured
               const judgmentPort = resolveJudgmentPort();
               if (
                 judgmentPort
+                && hasRoom
                 && completionRepairsUsed < MAX_COMPLETION_REPAIR_ROUNDS
                 && round + 1 < maxRounds
                 && written.trim().length > 0
@@ -2436,6 +2525,7 @@ export class NativeAgentDriver implements AgentDriver {
                       completionRepairsUsed += 1;
                       pendingRepairContext = `semantic-repair-${completionRepairsUsed}`;
                       needsSemanticRepairSeparator = true;
+                      answerSoFar = '';
                       addAnswer({
                         id: nextMessageId(),
                         content: res.text,
@@ -2490,6 +2580,7 @@ export class NativeAgentDriver implements AgentDriver {
             });
             toolsExecutedThisTurn = true;
             toolRoundsExecuted += 1;
+            answerSoFar = '';
 
             const isReadOnlySession = (): boolean =>
               (this.options.permissionModeOf?.(sessionOpts.sessionId) ?? sessionOpts.permissionMode) === 'plan'
@@ -2531,6 +2622,24 @@ export class NativeAgentDriver implements AgentDriver {
             const baselineTools = lastRoundLiveTools ?? listDirectWireTools();
             pinnedWireTools = [...baselineTools];
             lastToolNames = baselineTools.map((t) => t.name);
+          }
+          if (callbacks.asked && answer && lastRequest) {
+            const from = lastRequest;
+            const usedEndpoint = endpoint;
+            const others = await mapLimit(Array.from({ length: (wishes.answers ?? 1) - 1 }), ANSWERS_AT_ONCE, async () => {
+              try {
+                return await anotherAnswer(wishes, from, localAbort.signal, async (messages, callSignal, cbs, wished) => {
+                  const other = await invokeWithEndpoint(usedEndpoint, resolvedModel, messages, from.tools, cbs, { signal: callSignal, wished });
+                  if (other.usage) countUsage(other.usage, resolvedModel, usedEndpoint);
+                  reportUsage();
+                  return other;
+                });
+              } catch {
+                // The program gets the ones that came.
+                return undefined;
+              }
+            });
+            if (!localAbort.signal.aborted) callbacks.asked.onAnswers([answer, ...others.filter((other) => other !== undefined)]);
           }
           return {
             content: fullText,

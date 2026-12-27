@@ -21,6 +21,7 @@ import {
 import { OperationalTokenStore } from './operational-token-record.ts';
 import {
   keptPreviewNames,
+  nameInUse,
   preparePreviewName,
   previewNames,
   removePreviewNames,
@@ -211,6 +212,10 @@ export class CloudflareControlPlaneManager {
 
   previewNames(): PreviewNames {
     return previewNames(this.ctx);
+  }
+
+  nameInUse(): string | undefined {
+    return nameInUse(this.ctx);
   }
 
   /** Has a name for the preview of a dev server lead to a port here, and waits until it can be asked for. */

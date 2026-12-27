@@ -3,7 +3,7 @@ import { Check, ChevronRight, Clock, Cpu, Pin, Search, Sparkles, X } from 'lucid
 import {
   detailsNotice, isModelMeant, listNotices, providersWithoutList, rankModels, rankProviders, whyNotDone, whyNotLoaded, type GoodVibesClient, type ModelLists,
 } from '@goodvibes/client-runtime';
-import { REASONING_EFFORTS, type ReasoningEffort } from '@goodvibes/contracts';
+import { REASONING_CHOICES, type ReasoningChoice } from '@goodvibes/contracts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { mayDoEverything, useRights } from '../lib/rights.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
@@ -88,9 +88,9 @@ export function ModelPicker(props: {
   readonly onClose: () => void;
   readonly client: GoodVibesClient | null;
   readonly currentModel: string;
-  readonly reasoningEffort: ReasoningEffort;
+  readonly reasoningEffort: ReasoningChoice;
   readonly onSelectModel: (model: string) => void;
-  readonly onChangeReasoningEffort?: ((effort: ReasoningEffort) => void) | undefined;
+  readonly onChangeReasoningEffort?: ((effort: ReasoningChoice) => void) | undefined;
   readonly onSignIn?: (() => void) | undefined;
 }) {
   const { open, onClose, client, currentModel, reasoningEffort, onSelectModel, onChangeReasoningEffort, onSignIn } = props;
@@ -432,6 +432,7 @@ export function ModelPicker(props: {
         <button
           type="button"
           className={`gv-nav-item ${isSelected ? 'active' : ''}`}
+          aria-current={isSelected ? 'true' : undefined}
           style={{ flex: 1, minWidth: 0 }}
           onClick={() => recordAndSelectModel(qualified)}
         >
@@ -493,6 +494,7 @@ export function ModelPicker(props: {
                   key={p.id}
                   type="button"
                   className={`gv-nav-item ${activeProvider?.id === p.id ? 'active' : ''}`}
+                  aria-current={activeProvider?.id === p.id ? 'true' : undefined}
                   onClick={() => setSelectedProviderId(p.id)}
                 >
                   <span className="gv-truncate">{resolveProviderDisplayName(p)}</span>
@@ -588,6 +590,7 @@ export function ModelPicker(props: {
                     <button
                       type="button"
                       className={`gv-nav-item ${isSelected ? 'active' : ''}`}
+                      aria-current={isSelected ? 'true' : undefined}
                       style={{ flex: 1, minWidth: 0 }}
                       onClick={() => recordAndSelectModel(qualified)}
                     >
@@ -650,11 +653,12 @@ export function ModelPicker(props: {
               <strong>3. Reasoning Effort:</strong>
             </div>
             <div className="gv-row-wrap">
-              {REASONING_EFFORTS.map((eff) => (
+              {REASONING_CHOICES.map((eff) => (
                 <button
                   key={eff}
                   type="button"
                   className={`gv-btn ${reasoningEffort === eff ? 'gv-btn-accent' : ''}`}
+                  aria-pressed={reasoningEffort === eff}
                   onClick={() => onChangeReasoningEffort(eff)}
                 >
                   {eff}

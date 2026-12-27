@@ -63,14 +63,14 @@ import {
   verifyWorktreeAttemptArtifactsImpl,
   type ContractVerificationHost,
 } from './verification.ts';
-import { assertNotOver, CHANGED_WHILE_CHECKED, OTHER_FOLDER, PROJECT_GONE } from './words.ts';
+import { assertNotOver, CHANGED_WHILE_CHECKED, noSuchContract, OTHER_FOLDER, PROJECT_GONE } from './words.ts';
 
 export class ContractEngine {
   private readonly pendingSessionPatches = new Map<string, BufferedSessionPatch>();
   private readonly pendingPostTurns = new Map<string, BufferedPostTurn>();
   private readonly attempts: ContractAttemptStore;
   private generation = 0;
-  private readonly inFlightWinnerPicks = new Set<string>();
+  private readonly inFlightWinnerPicks = new Map<string, Promise<void>>();
   private readonly attemptMutationEpoch = new Map<string, number>();
   private readonly attemptWorkQueues = new Map<string, Promise<unknown>>();
   private readonly worktreeProvisioner?: ContractWorktreeProvisioner | undefined;
@@ -208,7 +208,7 @@ export class ContractEngine {
     return this.db.query<
       { id: string; contract_id: string; title: string; depends_on_json: string; status: string; session_id: string | null; evidence: string | null; updated_at: number },
       [string]
-    >('SELECT * FROM mod_contract_tasks WHERE contract_id = ? ORDER BY updated_at ASC, rowid ASC').all(contractId).map((t) => {
+    >('SELECT * FROM mod_contract_tasks WHERE contract_id = ? ORDER BY rowid ASC').all(contractId).map((t) => {
       const depsRaw = safeParseJson<unknown>(t.depends_on_json, []);
       const dependsOn = Array.isArray(depsRaw) ? depsRaw.filter((x): x is string => typeof x === 'string') : [];
       return {
@@ -293,6 +293,29 @@ export class ContractEngine {
     }).immediate();
   }
 
+  /** Calls a contract off with its attempts at work. One that is being taken goes into the project first. False when the contract was over by then. */
+  async cancel(contractId: string, why: string): Promise<boolean> {
+    while (this.inFlightWinnerPicks.has(contractId)) await this.inFlightWinnerPicks.get(contractId);
+    const isCancelled = this.updateStatus(contractId, 'cancelled');
+    if (isCancelled) await this.stopAttempts(contractId, why);
+    return isCancelled;
+  }
+
+  /** The chats of its attempts stay, with their worktrees, and so does its card on the board. */
+  async deleteContract(contractId: string): Promise<boolean> {
+    await this.cancel(contractId, 'Stopped, because the contract was deleted.');
+    return this.db.transaction(() => {
+      this.db.query('UPDATE mod_kanban_cards SET contract_id = NULL WHERE contract_id = ?').run(contractId);
+      this.db.query('DELETE FROM mod_contract_tasks WHERE contract_id = ?').run(contractId);
+      this.db.query('DELETE FROM mod_contract_checks WHERE contract_id = ?').run(contractId);
+      this.db.query('DELETE FROM mod_contract_amendments WHERE contract_id = ?').run(contractId);
+      this.db.query('DELETE FROM mod_contract_proofs WHERE contract_id = ?').run(contractId);
+      this.db.query('DELETE FROM mod_contract_attempts WHERE contract_id = ?').run(contractId);
+      this.noteChange(contractId);
+      return this.db.query('DELETE FROM mod_contracts WHERE id = ?').run(contractId).changes > 0;
+    }).immediate();
+  }
+
   /**
    * Owner-driven structured contract amendment:
    * - Refuses changes when contract is `locked`.
@@ -303,6 +326,8 @@ export class ContractEngine {
   amendContract(input: {
     readonly contractId: string;
     readonly instruction: string;
+    readonly title?: string | undefined;
+    readonly goal?: string | undefined;
     readonly add?: readonly string[] | undefined;
     readonly dropIds?: readonly string[] | undefined;
     readonly reword?: Readonly<Record<string, string>> | undefined;
@@ -316,7 +341,7 @@ export class ContractEngine {
       const currentRow = this.db.query<RawContractRow, [string]>(
         'SELECT * FROM mod_contracts WHERE id = ?',
       ).get(input.contractId);
-      if (!currentRow) throw new Error(`Contract not found: ${input.contractId}`);
+      if (!currentRow) throw noSuchContract();
       const currentContract = rowToContract(currentRow);
       assertNotOver(currentContract.status);
       if (currentContract.locked) throw new Error('This contract is locked and can\'t be changed.');
@@ -325,6 +350,10 @@ export class ContractEngine {
       const notes: string[] = [];
       const after: StructuredCriterion[] = [];
       let criteriaAddedOrReworded = false;
+      const title = input.title?.trim() || currentContract.title;
+      const goal = input.goal?.trim() || currentContract.goal;
+      if (title !== currentContract.title) notes.push(`Renamed: "${currentContract.title}" -> "${title}"`);
+      if (goal !== currentContract.goal) notes.push(`Goal: "${currentContract.goal}" -> "${goal}"`);
 
       for (const crit of before) {
         if (dropSet.has(crit.id)) {
@@ -372,11 +401,11 @@ export class ContractEngine {
       const flatCriteria = after.map((c) => c.text);
       this.db.query(`
         UPDATE mod_contracts
-        SET criteria_json = ?, criteria_structured_json = ?, stakes = ?, fix_rounds = 0,
+        SET title = ?, goal = ?, criteria_json = ?, criteria_structured_json = ?, stakes = ?, fix_rounds = 0,
             status = CASE WHEN status = 'failed' THEN 'stopped' ELSE status END,
             updated_at = ?
         WHERE id = ? AND status NOT IN ('cancelled', 'completed')
-      `).run(JSON.stringify(flatCriteria), JSON.stringify(after), newStakes, now, input.contractId);
+      `).run(title, goal, JSON.stringify(flatCriteria), JSON.stringify(after), newStakes, now, input.contractId);
       if (criteriaAddedOrReworded || stakesChanged) {
         this.db.query(
           "UPDATE mod_contract_attempts SET verification_status = 'pending', verified_head_sha = NULL WHERE contract_id = ? AND verification_status = 'passed'",
@@ -451,9 +480,7 @@ export class ContractEngine {
     const contractRow = this.db.query<{ status: string }, [string]>(
       'SELECT status FROM mod_contracts WHERE id = ?',
     ).get(input.contractId);
-    if (!contractRow) {
-      throw new Error(`Contract not found: ${input.contractId}`);
-    }
+    if (!contractRow) throw noSuchContract();
     if (contractRow.status !== 'completed' || input.allowCompletedReceipt !== true) assertNotOver(contractRow.status);
     const id = `chk_${randomUUID().slice(0, 10)}`;
     const createdAt = Date.now();
@@ -562,6 +589,12 @@ export class ContractEngine {
     );
   }
 
+  /** Those of `ids` that are tasks of the contract. One can have been deleted meanwhile. */
+  private tasksAmong(ids: readonly string[], contractId: string): string[] {
+    const wanted = new Set(ids.map((id) => id.trim()));
+    return this.listTasks(contractId).map(({ id }) => id).filter((id) => wanted.has(id));
+  }
+
   addTask(input: {
     readonly contractId: string;
     readonly title: string;
@@ -569,12 +602,12 @@ export class ContractEngine {
     readonly sessionId?: string | undefined;
   }): ContractTaskRecord {
     const exists = this.db.query<{ id: string; status: string }, [string]>('SELECT id, status FROM mod_contracts WHERE id = ?').get(input.contractId);
-    if (!exists) throw new Error(`Contract not found: ${input.contractId}`);
+    if (!exists) throw noSuchContract();
     assertNotOver(exists.status);
     const id = `tsk_${randomUUID().slice(0, 10)}`;
     const title = input.title.trim();
     if (!title) throw new Error('Task title cannot be empty');
-    const dependsOn = [...new Set((input.dependsOn ?? []).map((d) => d.trim()).filter(Boolean))];
+    const dependsOn = this.tasksAmong(input.dependsOn ?? [], input.contractId);
     const now = Date.now();
     this.db.query(
       'INSERT INTO mod_contract_tasks (id, contract_id, title, depends_on_json, status, session_id, evidence, updated_at) VALUES (?, ?, ?, ?, \'pending\', ?, NULL, ?)',
@@ -591,14 +624,50 @@ export class ContractEngine {
     };
   }
 
-  updateTask(input: { readonly taskId: string; readonly status: ContractTaskStatus; readonly evidence?: string | undefined }): boolean {
+  /** The contract of a task, unless one of the two is gone or the contract is over. */
+  private openContractOf(taskId: string): string | undefined {
     const row = this.db.query<{ contract_id: string; status: string }, [string]>(
       'SELECT t.contract_id, c.status FROM mod_contract_tasks t JOIN mod_contracts c ON c.id = t.contract_id WHERE t.id = ?',
-    ).get(input.taskId);
-    if (!row || isTerminalContractStatus(row.status)) return false;
-    this.noteChange(row.contract_id);
-    return this.db.query('UPDATE mod_contract_tasks SET status = ?, evidence = COALESCE(?, evidence), updated_at = ? WHERE id = ?')
-      .run(input.status, input.evidence ?? null, Date.now(), input.taskId).changes > 0;
+    ).get(taskId);
+    return row && !isTerminalContractStatus(row.status) ? row.contract_id : undefined;
+  }
+
+  updateTask({ taskId, title, dependsOn, status, evidence }: {
+    readonly taskId: string;
+    readonly title?: string | undefined;
+    readonly dependsOn?: readonly string[] | undefined;
+    readonly status?: ContractTaskStatus | undefined;
+    readonly evidence?: string | undefined;
+  }): boolean {
+    const contractId = this.openContractOf(taskId);
+    if (contractId === undefined) return false;
+    this.noteChange(contractId);
+    return this.db.query(`
+      UPDATE mod_contract_tasks
+      SET title = COALESCE(?, title), depends_on_json = COALESCE(?, depends_on_json), status = COALESCE(?, status),
+          evidence = COALESCE(?, evidence), updated_at = ?
+      WHERE id = ?
+    `).run(
+      title?.trim() || null,
+      dependsOn ? JSON.stringify(this.tasksAmong(dependsOn, contractId).filter((id) => id !== taskId)) : null,
+      status ?? null,
+      evidence ?? null,
+      Date.now(),
+      taskId,
+    ).changes > 0;
+  }
+
+  /** The tasks that come after it don't wait for it any more. */
+  deleteTask(taskId: string): boolean {
+    return this.db.transaction(() => {
+      const contractId = this.openContractOf(taskId);
+      if (contractId === undefined) return false;
+      for (const { id, dependsOn } of this.listTasks(contractId)) {
+        if (dependsOn.includes(taskId)) this.updateTask({ taskId: id, dependsOn: dependsOn.filter((one) => one !== taskId) });
+      }
+      this.noteChange(contractId);
+      return this.db.query('DELETE FROM mod_contract_tasks WHERE id = ?').run(taskId).changes > 0;
+    }).immediate();
   }
 
   addAttempt(input: Parameters<ContractAttemptStore['addAttempt']>[0]): ContractAttemptRecord {
@@ -674,7 +743,8 @@ export class ContractEngine {
       amendment_count: number;
     }, [string]>(
       `SELECT criteria_json, stakes,
-              (SELECT COUNT(*) FROM mod_contract_amendments WHERE contract_id = mod_contracts.id) AS amendment_count
+              (SELECT COUNT(*) FROM mod_contract_amendments
+               WHERE contract_id = mod_contracts.id AND before_criteria_json <> after_criteria_json) AS amendment_count
        FROM mod_contracts WHERE id = ?`,
     ).get(contractId);
     if (!row) return null;
@@ -704,7 +774,7 @@ export class ContractEngine {
   ): void {
     if (!snapshot) return;
     if (!this.matchesContractVerificationSnapshot(contractId, snapshot)) {
-      throw new StaleVerificationError(CHANGED_WHILE_CHECKED);
+      throw this.getContract(contractId) ? new StaleVerificationError(CHANGED_WHILE_CHECKED) : noSuchContract();
     }
   }
 

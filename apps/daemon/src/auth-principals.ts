@@ -72,6 +72,7 @@ import {
   registerPrincipalRedactionProvider,
   RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS,
   sanitizeAgentRunsForPrincipal,
+  sanitizeCheckpointsForPrincipal,
   sanitizeDriverStatusesForPrincipal,
   sanitizeEventEnvelopeForPrincipal,
   sanitizeGitRpcOutputForPrincipal,
@@ -125,6 +126,7 @@ export {
   registerPrincipalRedactionProvider,
   RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS,
   sanitizeAgentRunsForPrincipal,
+  sanitizeCheckpointsForPrincipal,
   sanitizeDriverStatusesForPrincipal,
   sanitizeEventEnvelopeForPrincipal,
   sanitizeGitRpcOutputForPrincipal,
@@ -671,6 +673,7 @@ const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
   'session.update',
   'session.delete',
   'session.rewind',
+  'session.checkpoints',
   'session.commands',
   'session.compact',
   'session.contextEdit',
@@ -919,7 +922,6 @@ export function authorizePrincipalSessionScope(
 
 export const SESSION_CEILING_SETTING_PREFIX = 'session.ceiling.';
 export const LOCAL_EMBEDDINGS_KEY_BINDING_SETTING = 'local.embeddings.apiKeyBinding';
-export const LOCAL_EMBEDDINGS_REPLICATED_SETTING = 'local.embeddings.fromCluster';
 
 export interface SessionCeilingRecord {
   readonly permissionCeiling?: PermissionMode | undefined;
@@ -2097,7 +2099,12 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     return null;
   };
 
-  const readAllowedOrigins = (): string[] => [...readAllowedRemoteOrigins(deps.sink), ...deps.tailscaleOrigins?.known ?? []];
+  /** All but those of Tailscale. */
+  const readSetOrigins = (): string[] => {
+    const name = deps.getCloudflareService?.()?.manager.nameInUse();
+    return [...readAllowedRemoteOrigins(deps.sink), ...(name ? [`https://${name}`] : [])];
+  };
+  const readAllowedOrigins = (): string[] => [...readSetOrigins(), ...deps.tailscaleOrigins?.known ?? []];
 
   const extractValidatedHostHeaderHostname = (hostHeader: string | null): string | null => {
     if (!hostHeader) return null;
@@ -2191,7 +2198,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
       const page = new URL(origin);
       if (isLoopbackHostName(page.hostname) || isPreviewOrigin(deps.sink, page)) return undefined;
     }
-    const set = readAllowedRemoteOrigins(deps.sink);
+    const set = readSetOrigins();
     const isAllowed = isAllowedMcpOrigin(origin, set) && (mcpHost === null || isAllowedMcpHost(mcpHost, set));
     return isAllowed ? undefined : tailscaleOrigins.look();
   };
@@ -2200,7 +2207,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     boundPort: number,
     validatedOrigin: string | null | undefined,
   ): { readonly expectedOrigins: readonly string[]; readonly expectedRpId: string } => {
-    const exactAllowedOrigins = readAllowedRemoteOrigins(deps.sink)
+    const exactAllowedOrigins = readSetOrigins()
       .map((o) => o.trim().replace(/\/+$/, ''))
       .filter((o) => o.length > 0 && !o.includes('*') && !(URL.canParse(o) && isPreviewOrigin(deps.sink, new URL(o))));
     const expectedOrigins = new Set<string>();

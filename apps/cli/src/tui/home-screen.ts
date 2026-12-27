@@ -4,6 +4,7 @@ import { foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-t
 import {
   connectHome,
   HOME_ACTION_HELP,
+  HOME_STAYS_HELP,
   HOME_TOKEN_HELP,
   homeAccessProblem,
   homeActionProblem,
@@ -220,10 +221,11 @@ class HomeScreen extends PagesScreen<Page> {
 
   private accessView(): View {
     const { access } = this;
+    const isConnected = this.home?.isConfigured === true;
     const fill = (part: keyof HomeAccess) => (text: string): void => { this.access = { ...this.access, [part]: text }; };
     return {
-      title: this.home?.isConfigured ? 'Change the address or the token' : 'Connect Home Assistant',
-      lines: [{ text: HOME_TOKEN_HELP }],
+      title: isConnected ? 'Change the address or the token' : 'Connect Home Assistant',
+      lines: [...(isConnected ? [{ text: HOME_STAYS_HELP }] : []), { text: HOME_TOKEN_HELP }],
       rows: [
         this.field({ id: 'address', label: 'Address', value: access.address, help: 'Such as http://homeassistant.local:8123.' }, fill('address')),
         this.field({ id: 'token', label: 'Access token', value: access.token, isSecret: true }, fill('token')),
@@ -231,7 +233,7 @@ class HomeScreen extends PagesScreen<Page> {
           id: 'save',
           label: 'Connect',
           run: () => {
-            const problem = homeAccessProblem(access);
+            const problem = homeAccessProblem(access, isConnected);
             if (problem !== undefined) {
               this.say(failedNotice(problem));
               return;

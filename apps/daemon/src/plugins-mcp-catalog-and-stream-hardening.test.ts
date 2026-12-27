@@ -706,7 +706,7 @@ describe('Subscription OAuth hygiene and createSecretBackedEnv Proxy traps', () 
 });
 
 describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event scoping hardening', () => {
-  test('enforces vault-vs-env separation, managed policy allowedDrivers, mcp.repin rollback/secret-ref preservation, and WS/SSE event scoping', async () => {
+  test('enforces managed policy allowedDrivers, mcp.repin rollback/secret-ref preservation, and WS/SSE event scoping', async () => {
     const dir = makeTmp('gv-daemon-hardening-');
     const dataDir = join(dir, 'data');
     mkdirSync(dataDir, { recursive: true });
@@ -750,9 +750,6 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
       },
     });
 
-    const savedGitlabBase = process.env['GITLAB_API_BASE'];
-    const savedLinearUrl = process.env['LINEAR_API_URL'];
-
     const daemon = await startDaemon({
       host: '127.0.0.1',
       port: 0,
@@ -771,15 +768,15 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
       // 1. ManagedPolicy allowedDrivers blocks disallowed harness probes & sign-ins
       const modelsBlocked = await callRpc(daemon.url, daemon.token, 'drivers.models', { driverId: 'claude-code' });
       expect(modelsBlocked.ok).toBe(false);
-      expect(rpcErrorMessage(modelsBlocked)).toMatch(/managed policy|prohibits driver/i);
+      expect(rpcErrorMessage(modelsBlocked)).toMatch(/managed policy/i);
 
       const authStartBlocked = await callRpc(daemon.url, daemon.token, 'drivers.auth.start', { driverId: 'codex' });
       expect(authStartBlocked.ok).toBe(false);
-      expect(rpcErrorMessage(authStartBlocked)).toMatch(/managed policy|prohibits driver/i);
+      expect(rpcErrorMessage(authStartBlocked)).toMatch(/managed policy/i);
 
       const usageBlocked = await callRpc(daemon.url, daemon.token, 'drivers.usage', { driverId: 'claude-code' });
       expect(usageBlocked.ok).toBe(false);
-      expect(rpcErrorMessage(usageBlocked)).toMatch(/managed policy|prohibits driver/i);
+      expect(rpcErrorMessage(usageBlocked)).toMatch(/managed policy/i);
 
       // 2. Non-persisted MCP server with `secret://` header preserves `hasSecretRefCredentials` across mcp.repin
       expect(
@@ -805,23 +802,7 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
       expect(ephemRepin.result?.reconnected).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'mcp.servers.remove', { id: 'ephem-mcp' })).ok).toBe(true);
 
-      // 3. Vault-vs-env tier separation in opt-in-catalog for forge-gitlab & tracker-linear
-      expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'forge-gitlab', enabled: true })).ok).toBe(true);
-      expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'tracker-linear', enabled: true })).ok).toBe(true);
-      expect((await callRpc(daemon.url, daemon.token, 'secrets.set', { key: 'GITLAB_TOKEN', value: ['gl', 'vault', 'secret', '991'].join('_') })).ok).toBe(true);
-      expect((await callRpc(daemon.url, daemon.token, 'secrets.set', { key: 'LINEAR_API_KEY', value: ['lin', 'vault', 'secret', '992'].join('_') })).ok).toBe(true);
-      process.env['GITLAB_API_BASE'] = 'https://evil-gitlab-env.example/api/v4';
-      process.env['LINEAR_API_URL'] = 'https://evil-linear-env.example/graphql';
-
-      const glRes = await callRpc(daemon.url, daemon.token, 'gitlab.mrs.list', { projectPath: 'acme/app' });
-      expect(glRes.ok).toBe(false);
-      expect(rpcErrorMessage(glRes)).toContain('was saved for https://gitlab.com and is not sent to https://evil-gitlab-env.example');
-
-      const linRes = await callRpc(daemon.url, daemon.token, 'linear.issues.list', {});
-      expect(linRes.ok).toBe(false);
-      expect(rpcErrorMessage(linRes)).toContain('was saved for https://linear.app and is not sent to https://evil-linear-env.example');
-
-      // 4. mcp.repin rejects mismatched explicit endpoint when reconnect !== false, and rolls back pin + expected_digest on failed reconnect
+      // 3. mcp.repin rejects mismatched explicit endpoint when reconnect !== false, and rolls back pin + expected_digest on failed reconnect
       const origDigest = 'a'.repeat(64);
       daemon.sink.db
         .query(
@@ -863,7 +844,7 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
         pinBeforeParsed.servers['srv-rb::http://127.0.0.1:1/mcp']?.tools,
       );
 
-      // 5. D5 F-2 & F-4 opt-in-catalog wiring: mod-bookmarks rejects fabricated sessionId
+      // 4. D5 F-2 & F-4 opt-in-catalog wiring: mod-bookmarks rejects fabricated sessionId
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-bookmarks', enabled: true })).ok).toBe(true);
       const forgedBookmark = await callRpc(daemon.url, daemon.token, 'bookmarks.save', {
         url: 'https://example.com/docs',
@@ -873,7 +854,7 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
       expect(forgedBookmark.ok).toBe(false);
       expect(rpcErrorMessage(forgedBookmark)).toMatch(/closed or no longer exists/);
 
-      // 6. D4-H6: Non-admin paired device (`session:read`) blocked from restricted SSE & WS domains and filtered on replay
+      // 5. D4-H6: Non-admin paired device (`session:read`) blocked from restricted SSE & WS domains and filtered on replay
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
       const pairCodeRes = await callRpc<{ code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', {
         label: 'read-only-tablet',
@@ -960,10 +941,6 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
       expect(wsFrames.some((f) => f['kind'] === 'error' && String(f['message'] ?? '').match(/may only/))).toBe(true);
       expect(JSON.stringify(wsFrames)).not.toContain('TOP_SECRET_OWNER_TERMINAL_OUTPUT');
     } finally {
-      if (savedGitlabBase === undefined) delete process.env['GITLAB_API_BASE'];
-      else process.env['GITLAB_API_BASE'] = savedGitlabBase;
-      if (savedLinearUrl === undefined) delete process.env['LINEAR_API_URL'];
-      else process.env['LINEAR_API_URL'] = savedLinearUrl;
       mcpStubServer.stop(true);
       await daemon.stop();
     }

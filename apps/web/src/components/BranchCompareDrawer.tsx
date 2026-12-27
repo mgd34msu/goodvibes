@@ -266,7 +266,7 @@ export function BranchCompareDrawer(props: {
 
   const chatDiff = useMemo(() => {
     if (loadingChat || chatError !== null || otherSiblings.length === 0 || !targetSessionId) {
-      return { rows: [], additions: 0, deletions: 0, truncated: false };
+      return { rows: [], additions: 0, deletions: 0 };
     }
     const format = (msgs: readonly MessageRecord[]): string =>
       msgs.map((m) => `${SPEAKERS[m.role]}: ${shownMessage(m)}`).join('\n\n');
@@ -305,6 +305,7 @@ export function BranchCompareDrawer(props: {
               <button
                 type="button"
                 className={`gv-btn ${mode === 'chat' ? 'gv-btn-accent' : ''}`}
+                aria-pressed={mode === 'chat'}
                 onClick={() => setMode('chat')}
               >
                 Chats
@@ -313,6 +314,7 @@ export function BranchCompareDrawer(props: {
             <button
               type="button"
               className={`gv-btn ${mode === 'git' ? 'gv-btn-accent' : ''}`}
+              aria-pressed={mode === 'git'}
               onClick={() => setMode('git')}
             >
               Git Branches
@@ -360,7 +362,6 @@ export function BranchCompareDrawer(props: {
                 <div className="gv-row" style={{ fontSize: 12 }}>
                   <span className="gv-text-success">+{chatDiff.additions} lines</span>
                   <span className="gv-text-danger">-{chatDiff.deletions} lines</span>
-                  {chatDiff.truncated && <span className="gv-muted">The chats are too long to match line by line: all between the first and the last difference is shown as changed.</span>}
                 </div>
               )}
               <div className="gv-branch-diff-scroll">

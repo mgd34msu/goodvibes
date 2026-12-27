@@ -7,7 +7,7 @@ import { firstChars } from '@goodvibes/contracts';
 import { SAID_ELSEWHERE_MS, sayBelowChat } from './below-chat.ts';
 import { ComposerBuffer } from './composer.ts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
-import { doneNotice, failure, saysAway } from './modals/notice.ts';
+import { doneNotice, failedNotice, failure, saysAway } from './modals/notice.ts';
 import { pageScroll, type PageEditorView, type PageRow, type PageView } from './modals/pages.ts';
 import { JUST_SHOWN_MS } from './one-press.ts';
 import type { TuiSessionState } from './tui-state.ts';
@@ -98,6 +98,12 @@ export function pagesOnScreen<Page, Visit>(screen: Pages<Page, Visit>, view: Vie
     },
     notice: statusNotice,
   };
+}
+
+/** What was done, and with `isPartly` also what was not. */
+interface PartlyDone {
+  readonly said: string;
+  readonly isPartly: boolean;
 }
 
 /** Said when something else is chosen while a screen does one thing after the other. */
@@ -218,10 +224,10 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
   }
 
   /** The same for a text of several lines. */
-  write(editor: Omit<PageEditor<Visit>, 'text' | 'buffer'>): void {
-    this.edit(editor);
+  write(editor: Omit<PageEditor<Visit>, 'text' | 'buffer'>, text = editor.before): void {
+    this.edit(editor, text);
     const buffer = new ComposerBuffer();
-    buffer.setValue(editor.before);
+    buffer.setValue(text);
     if (this.screen.editor) this.screen.editor.buffer = buffer;
     this.renderNow();
   }
@@ -384,6 +390,7 @@ const CHANGES = {
   linkedComputers: ({ listChanges }: ClientRuntimeState) => listChanges?.['linkedComputers'],
   devices: ({ listChanges }: ClientRuntimeState) => listChanges?.['devices'],
   accessKeys: ({ listChanges }: ClientRuntimeState) => listChanges?.['accessKeys'],
+  allowedOrigins: ({ listChanges }: ClientRuntimeState) => listChanges?.['allowedOrigins'],
   sshHosts: ({ listChanges }: ClientRuntimeState) => listChanges?.['sshHosts'],
   triggers: ({ listChanges }: ClientRuntimeState) => listChanges?.['triggers'],
   workflowRuns: ({ listChanges }: ClientRuntimeState) => listChanges?.['workflowRuns'],
@@ -393,6 +400,7 @@ const CHANGES = {
   purchases: ({ purchaseChanges }: ClientRuntimeState) => purchaseChanges,
   board: ({ boardChanges }: ClientRuntimeState) => boardChanges,
   proposals: ({ skillProposalChanges }: ClientRuntimeState) => skillProposalChanges,
+  rooms: ({ roomChanges }: ClientRuntimeState) => roomChanges,
 };
 export type ChangeKind = keyof typeof CHANGES;
 const CHANGE_KINDS = Object.keys(CHANGES) as ChangeKind[];
@@ -524,7 +532,7 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   private doing: string | undefined;
 
   /** Does something that takes a while, once at a time, and says what came of it, also when the screen was closed meanwhile. */
-  protected work(doing: string, work: () => Promise<string>): void {
+  protected work(doing: string, work: () => Promise<string | PartlyDone>): void {
     if (this.doing !== undefined) {
       this.say(this.doing === doing ? `${doing}…` : stillDoing(this.doing));
       return;
@@ -536,7 +544,10 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
       this.doing = undefined;
       spendAgain();
     }).then(
-      (said) => this.sayEnd(doneNotice(said), said),
+      (done) => {
+        const { said, isPartly } = typeof done === 'string' ? { said: done, isPartly: false } : done;
+        this.sayEnd((isPartly ? failedNotice : doneNotice)(said), said);
+      },
       (err: unknown) => this.sayFailure(err, doing),
     );
   }

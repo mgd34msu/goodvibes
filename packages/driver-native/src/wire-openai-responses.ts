@@ -8,6 +8,7 @@ import { computeStablePromptCacheKey } from './prompt-cache.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import { LevelOfRequest, type AskedLevel } from './thinking-levels.ts';
+import { isWishRefused, shorter, wishFor } from './wished-fields.ts';
 import { requestInit, setCopilotHeaders, type OpenAiOptions } from './wire-openai-chat.ts';
 import {
   asRecord,
@@ -140,7 +141,6 @@ export async function callOpenAiResponses(
     stream: true,
     include: ['reasoning.encrypted_content'],
     parallel_tool_calls: true,
-    ...(options.longestAnswer !== undefined ? { max_output_tokens: options.longestAnswer } : {}),
     ...(!options.noCacheWrite && cacheKey ? { prompt_cache_key: cacheKey } : {}),
     ...(tools.length > 0
       ? {
@@ -161,6 +161,10 @@ export async function callOpenAiResponses(
   const asked = `${responsesUrl} ${bareModel}`;
   const level = new LevelOfRequest(asked, firstLevel, options.isLevelUnsure === true);
   const isRefused = (part: string): boolean => REFUSED.has(`${asked} ${part}`);
+  const { wished } = options;
+  let wishedLongest = wishFor(asked, 'max_output_tokens', wished?.longest);
+  bodyObj['max_output_tokens'] = shorter(options.longestAnswer, wishedLongest);
+  bodyObj['temperature'] = wishFor(asked, 'temperature', wished?.temperature);
   const putLevel = (): void => {
     const effort = level.current;
     bodyObj['reasoning'] = effort && { effort, ...(effort === 'none' || isRefused('summary') ? {} : { summary: 'auto' }) };
@@ -186,6 +190,15 @@ export async function callOpenAiResponses(
       isWithoutThinking = true;
       if (bodyObj['instructions'] === undefined) bodyObj['input'] = inputWith(true);
       else putInstructions();
+      return true;
+    }
+    if (isWishRefused(refusal, asked, 'max_output_tokens', wishedLongest)) {
+      wishedLongest = undefined;
+      bodyObj['max_output_tokens'] = options.longestAnswer;
+      return true;
+    }
+    if (bodyObj['temperature'] !== undefined && isWishRefused(refusal, asked, 'temperature', wished?.temperature)) {
+      bodyObj['temperature'] = undefined;
       return true;
     }
     // An account has to be verified before it gets to read what the model thinks.
@@ -240,6 +253,7 @@ export async function callOpenAiResponses(
     () => countedWhenBrokenOff(async (usesNow): Promise<ParsedLlmResponse> => {
       const resp = await request();
       options.onTaken?.(level.taken());
+      wished?.onTaken?.(wishedLongest && shorter(options.longestAnswer, wishedLongest));
 
       let text = '';
       /** All of the answer as it came, each at its place. */

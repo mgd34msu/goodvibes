@@ -682,7 +682,7 @@ sub place_of {
   my $path = path_at($at);
   return defined $path ? place_in($folder, $path) : ();
 }
-sub path_at { my $text = memory($_[0], 4096); return defined $text ? substr $text, 0, index $text, "\0" : undef }
+sub path_at { return text_at($_[0]) }
 # The path to the folder, as this process can follow it, and the name.
 sub cut {
   my ($folder, $path) = @_;
@@ -1314,8 +1314,9 @@ sub move {
   return $error;
 }
 
-# Everything is done in the folders themselves here.
+# Everything is done in the folders themselves here, and nothing can be said of a call before its folder is open.
 sub open_project { return 0 }
+sub is_elsewhere { return 0 }
 sub act_more {
   my ($number, @given) = @_;
   my $here = 0xffffff9c;

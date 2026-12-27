@@ -360,7 +360,7 @@ export function AutomationView(props: {
           ['linear', 'Linear', Layers],
           ['jira', 'Jira', Bell],
         ] as const).filter(([id]) => isHere(id)).map(([id, label, Icon]) => (
-          <button key={id} type="button" className={`gv-btn ${tab === id ? 'gv-btn-accent' : ''}`} onClick={() => setTab(id)}>
+          <button key={id} type="button" className={`gv-btn ${tab === id ? 'gv-btn-accent' : ''}`} aria-pressed={tab === id} onClick={() => setTab(id)}>
             <Icon size={13} /> {label}
           </button>
         ))}

@@ -425,14 +425,21 @@ export function InspectorPanels(props: {
       return `${id} ${status} ${tools.filter(({ finishedAt }) => finishedAt).length}`;
     }).join();
   }, [activeCwd, state.messagesBySession, state.projects, state.sessions]);
+  /** Those that Git has cleared away leave the list in the state by this. */
+  const lookForCheckpoints = async (): Promise<void> => {
+    if (activeSessionId) await unwrapStepUpRawClient(client).call('session.checkpoints', { sessionId: activeSessionId }).catch(() => {});
+  };
   useFollowing(`${workHere} ${state.listChanges?.git}`, {
     isShown: activeTab === 'git' && isConnected,
     // What is being written about a part, or asked about it, stays beside that part.
     isHeld: commentsOpen > 0 || confirmRevertHunk !== null || confirmRevertFilePath !== null,
   }, async () => {
     await askedGitRef.current;
-    await readGit(diffModeRef.current, true);
+    await Promise.all([readGit(diffModeRef.current, true), lookForCheckpoints()]);
   });
+  useEffect(() => {
+    if (activeTab === 'git' && isConnected) void lookForCheckpoints();
+  }, [activeSessionId, activeTab, client, isConnected]);
 
   const listTerminals = async (from: Pick<GoodVibesClient, 'call'>): Promise<void> => {
     const { sessions } = await from.call<{ readonly sessions: readonly PtySessionView[] }>('pty.list', {});
@@ -815,6 +822,7 @@ export function InspectorPanels(props: {
               key={tab}
               type="button"
               className={`gv-tab ${activeTab === tab ? 'active' : ''}`}
+              aria-pressed={activeTab === tab}
               onClick={() => onSelectTab(tab)}
             >
               {tab === 'fleet'
@@ -1140,6 +1148,7 @@ export function InspectorPanels(props: {
                       key={m}
                       type="button"
                       className={`gv-btn ${diffMode === m ? 'gv-btn-accent' : ''}`}
+                      aria-pressed={diffMode === m}
                       style={{ fontSize: 11, padding: '2px 7px' }}
                       onClick={() => { setDiffMode(m); void refreshGit(m); }}
                     >
@@ -1328,6 +1337,7 @@ export function InspectorPanels(props: {
                   key={t.ptyId}
                   type="button"
                   className={`gv-pill ${t.ptyId === activePtyId ? 'active' : ''}`}
+                  aria-pressed={t.ptyId === activePtyId}
                   onClick={() => setActivePtyId(t.ptyId)}
                 >
                   {t.label}{t.running ? '' : ' (ended)'}
@@ -1364,13 +1374,13 @@ export function InspectorPanels(props: {
             <div className="gv-row-between">
               <strong>Preview</strong>
               <div className="gv-row">
-                <button type="button" className={`gv-icon-btn ${viewportMode === 'desktop' ? 'active' : ''}`} title="Full width" aria-label="Full width" onClick={() => setViewportMode('desktop')}>
+                <button type="button" className={`gv-icon-btn ${viewportMode === 'desktop' ? 'active' : ''}`} title="Full width" aria-label="Full width" aria-pressed={viewportMode === 'desktop'} onClick={() => setViewportMode('desktop')}>
                   <Monitor size={14} />
                 </button>
-                <button type="button" className={`gv-icon-btn ${viewportMode === 'tablet' ? 'active' : ''}`} title="Width of a tablet" aria-label="Width of a tablet" onClick={() => setViewportMode('tablet')}>
+                <button type="button" className={`gv-icon-btn ${viewportMode === 'tablet' ? 'active' : ''}`} title="Width of a tablet" aria-label="Width of a tablet" aria-pressed={viewportMode === 'tablet'} onClick={() => setViewportMode('tablet')}>
                   <Tablet size={14} />
                 </button>
-                <button type="button" className={`gv-icon-btn ${viewportMode === 'mobile' ? 'active' : ''}`} title="Width of a phone" aria-label="Width of a phone" onClick={() => setViewportMode('mobile')}>
+                <button type="button" className={`gv-icon-btn ${viewportMode === 'mobile' ? 'active' : ''}`} title="Width of a phone" aria-label="Width of a phone" aria-pressed={viewportMode === 'mobile'} onClick={() => setViewportMode('mobile')}>
                   <Smartphone size={14} />
                 </button>
                 <button

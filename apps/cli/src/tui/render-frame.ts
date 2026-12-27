@@ -3,6 +3,7 @@ import { listedAgents, waitsWhilePaused } from '@goodvibes/client-runtime/agents
 import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, NOTHING_SHOWN, shownMessage } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
+import { copiedHomeNotice } from '../copied-home.ts';
 import { hasCommand } from '../limited-rights.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
@@ -12,7 +13,7 @@ import { shownContextUse } from './context-use.ts';
 import { channelOnScreen } from './channel-screen.ts';
 import { contractChangeOnScreen } from './contract-change.ts';
 import { filesFound } from './file-search.ts';
-import { archivedToShow, hasHandoverRow, isSearching, sessionsCount, shownSessions } from './found-chats.ts';
+import { archivedToShow, isSearching, screenRows, sessionsCount, shownSessions } from './found-chats.ts';
 import { shownConversationTotal } from './conversation-total.ts';
 import { isVersionEntry } from './goodvibes-update.ts';
 import {
@@ -55,6 +56,7 @@ import { countLinkChanges } from './row-group.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
 import { mcpFieldTyped, mcpFormFields } from './mcp-form.ts';
 import { typedHostText } from './modal-keys/hosts.ts';
+import { wrapLines } from './surface-kit.ts';
 import { getThemeTokens, isLightTuiTheme } from './themes.ts';
 import { cursorIn, cursorKey } from './typed-line.ts';
 import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
@@ -625,7 +627,7 @@ function buildWorkspaceModalLayerUncached(
       cols,
       rows,
       sessions: shownSessions(wm),
-      hasHandoverRow: hasHandoverRow(wm),
+      screens: screenRows(wm),
       archivedCount: archivedToShow(wm),
       isArchive: wm.isArchive,
       count: sessionsCount(wm),
@@ -888,6 +890,7 @@ function drawFrame(s: TuiSessionState): void {
       // In a row of its own: a long reason would push it off the screen.
       ...(trouble ? [trouble, 'More in the menu under Accounts of Other Programs.'] : []),
       ...(st.failedModules?.length ? [`More in the menu under Modules. ${st.failedModules.map(failedModuleText).join(' ')}`] : []),
+      ...(st.copiedHome?.isOpen ? wrapLines(copiedHomeNotice(st.copiedHome), Math.max(12, cols - 6)) : []),
       ...s.dateReminders.lines,
     ],
     ...(waiting ? { waiting: { text: waiting.text, key: waiting.stops?.key } } : {}),

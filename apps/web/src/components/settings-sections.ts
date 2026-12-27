@@ -84,6 +84,11 @@ export const SETTINGS_SEARCH_INDEX: ReadonlyArray<{
   { section: 'migration', title: 'Import from GoodVibes 3, desktop app', keywords: 'import v3 migration desktop tauri state dir diagnostics' },
 ];
 
+/** Only where there is something to choose. */
+export const COPIED_HOME_SEARCH: (typeof SETTINGS_SEARCH_INDEX)[number] = {
+  section: 'diagnostics', title: 'Copied installation', keywords: 'copy copied clone installation both computers schedules watches chat listeners stop start here',
+};
+
 export interface ModuleEntry {
   readonly id: string;
   readonly name: string;

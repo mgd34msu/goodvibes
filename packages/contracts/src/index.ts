@@ -5,6 +5,7 @@ import {
   AttachmentRecordSchema,
   AutonomyLevelSchema,
   CheckpointRecordSchema,
+  CopiedHomeSchema,
   DriverIdSchema,
   DriverStatusRecordSchema,
   FailedModuleSchema,
@@ -16,6 +17,7 @@ import {
   ProgramServerSchema,
   ProjectRecordSchema,
   QueuedMessageRecordSchema,
+  ReasoningEffortSchema,
   SessionRecordSchema,
   ToolActivitySummarySchema,
   TurnUsageSchema,
@@ -49,6 +51,7 @@ export * from './chat-state.ts';
 export * from './code-fence.ts';
 export * from './command-line.ts';
 export * from './connections.ts';
+export * from './copied-home.ts';
 export * from './decision-model.ts';
 export * from './device-removed.ts';
 export * from './error-answers.ts';
@@ -73,6 +76,7 @@ export * from './usage.ts';
 export * from './workflow-deleting.ts';
 export * from './worktrees.ts';
 export * from './core-records.ts';
+export { compareLines } from './compare-lines.ts';
 export * from './tool-output.ts';
 export * from './typed-answers.ts';
 export * from './paged-list.ts';
@@ -87,6 +91,7 @@ export type * from './commits.ts';
 export * from './mentions.ts';
 export * from './message-files.ts';
 export * from './message-parts.ts';
+export * from './not-asked.ts';
 export * from './own-names.ts';
 export * from './own-turn.ts';
 export * from './fleet-rows.ts';
@@ -105,22 +110,12 @@ export * from './mail-pieces.ts';
 export * from './saved-keys.ts';
 export {
   assertAddresses,
-  isKeyFor,
-  keysForServers,
-  noteAfter,
-  noteOf,
-  placesOfOlderKeys,
   readEntered,
   savedServerAddress,
-  serverIn,
-  serversIn,
   signInFor,
   usableKey,
-  whyNotSent,
-  type Destination,
   type EnteredKey,
   type EnteredKeys,
-  type KeyDestinations,
 } from './key-servers.ts';
 export { homeAssistantSignIn } from './home-assistant-sign-in.ts';
 export * from './acting-chat.ts';
@@ -140,78 +135,6 @@ export const PROTOCOL_VERSION = 1;
 
 /** Minimum client/daemon protocol major version compatible with this release. */
 export const MIN_COMPATIBLE_PROTOCOL_VERSION = 1;
-
-export interface DaemonProtocolInfo {
-  readonly protocolVersion?: number | undefined;
-  readonly minClientProtocolVersion?: number | undefined;
-  readonly version?: string | undefined;
-}
-
-export type ProtocolCompatibilityResult =
-  | {
-      readonly compatible: true;
-      readonly daemonProtocolVersion: number;
-      readonly clientProtocolVersion: number;
-    }
-  | {
-      readonly compatible: false;
-      readonly daemonProtocolVersion: number;
-      readonly clientProtocolVersion: number;
-      readonly reason: string;
-    };
-
-/**
- * Evaluate wire-protocol compatibility between a client and daemon.
- * - Missing `protocolVersion` (older v4 daemon) is treated as protocol v1 (compatible).
- * - Any matching major version (`1 === 1`, regardless of app semver `4.3.0` vs `4.4.0`) is compatible
- *   with zero warnings and zero blocking.
- * - Only an incompatible future major protocol version returns `{ compatible: false, reason }`.
- */
-export function checkProtocolCompatibility(
-  daemonInfo: DaemonProtocolInfo | null | undefined,
-  clientProtocolVersion: number = PROTOCOL_VERSION,
-): ProtocolCompatibilityResult {
-  const rawDaemonProto = daemonInfo?.protocolVersion;
-  const daemonProtocolVersion =
-    typeof rawDaemonProto === 'number' && Number.isInteger(rawDaemonProto) && rawDaemonProto >= 1
-      ? rawDaemonProto
-      : 1;
-  const rawMinClient = daemonInfo?.minClientProtocolVersion;
-  const daemonMinClientProtocolVersion =
-    typeof rawMinClient === 'number' && Number.isInteger(rawMinClient) && rawMinClient >= 1
-      ? rawMinClient
-      : 1;
-
-  if (daemonMinClientProtocolVersion > clientProtocolVersion) {
-    return {
-      compatible: false,
-      daemonProtocolVersion,
-      clientProtocolVersion,
-      reason: `Daemon requires client protocol v${daemonMinClientProtocolVersion}, but this client supports protocol v${clientProtocolVersion}. Please update your GoodVibes client.`,
-    };
-  }
-  if (daemonProtocolVersion > clientProtocolVersion) {
-    return {
-      compatible: false,
-      daemonProtocolVersion,
-      clientProtocolVersion,
-      reason: `Daemon speaks protocol v${daemonProtocolVersion}, which is newer than this client's protocol v${clientProtocolVersion}. Please update your GoodVibes client.`,
-    };
-  }
-  if (daemonProtocolVersion < MIN_COMPATIBLE_PROTOCOL_VERSION) {
-    return {
-      compatible: false,
-      daemonProtocolVersion,
-      clientProtocolVersion,
-      reason: `Daemon speaks protocol v${daemonProtocolVersion}, which is older than minimum supported protocol v${MIN_COMPATIBLE_PROTOCOL_VERSION}. Please update your GoodVibes daemon.`,
-    };
-  }
-  return {
-    compatible: true,
-    daemonProtocolVersion,
-    clientProtocolVersion,
-  };
-}
 
 // ---------------------------------------------------------------------------
 // Result & Typed Errors
@@ -443,6 +366,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('approval.requested'), approval: ApprovalRecordSchema }),
   z.object({ type: z.literal('approval.resolved'), approval: ApprovalRecordSchema }),
   z.object({ type: z.literal('checkpoint.created'), checkpoint: CheckpointRecordSchema }),
+  /** Git has cleared some checkpoints of a chat away, or has them again: all that are there now, the newest first. */
+  z.object({ type: z.literal('checkpoints.updated'), sessionId: z.string(), checkpoints: z.array(CheckpointRecordSchema) }),
   z.object({ type: z.literal('fleet.upserted'), node: FleetNodeRecordSchema }),
   z.object({ type: z.literal('fleet.removed'), nodeId: z.string() }),
   z.object({ type: z.literal('preview.updated'), targets: z.array(PreviewTargetRecordSchema) }),
@@ -452,6 +377,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     type: z.literal('settings.updated'),
     permissionMode: PermissionModeSchema,
     autonomyLevel: AutonomyLevelSchema.optional(),
+    /** How much models that can think do so. Missing while no level was chosen. */
+    reasoningEffort: ReasoningEffortSchema.optional(),
     defaultDriver: DriverIdSchema,
     providerDrivers: z.record(z.string(), DriverIdSchema),
   }),
@@ -459,6 +386,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('settings.program_accounts'), programAccounts: z.array(ProgramAccountSettingsSchema) }),
   z.object({ type: z.literal('settings.driver_statuses'), drivers: z.array(DriverStatusRecordSchema) }),
   z.object({ type: z.literal('settings.failed_modules'), failedModules: z.array(FailedModuleSchema) }),
+  /** What came with a copied installation runs, was stopped, or is gone. */
+  z.object({ type: z.literal('settings.copied_home'), copiedHome: CopiedHomeSchema.optional() }),
   /** GoodVibes was told to end, and still works until something is over: for what it waits, as a sentence. Not stored. */
   z.object({ type: z.literal('service.ending'), waitsFor: z.string() }),
   RoomCreatedEventSchema,
@@ -516,6 +445,8 @@ export const ShellSnapshotSchema = z.object({
   rights: LimitedRightsSchema.optional(),
   permissionMode: PermissionModeSchema,
   autonomyLevel: AutonomyLevelSchema.optional(),
+  /** As in `settings.updated`. */
+  reasoningEffort: ReasoningEffortSchema.optional(),
   defaultDriver: DriverIdSchema,
   providerDrivers: z.record(z.string(), DriverIdSchema),
   drivers: z.array(DriverStatusRecordSchema),
@@ -526,6 +457,8 @@ export const ShellSnapshotSchema = z.object({
   secretPrompts: z.array(OneUseSecretPromptRecordSchema).optional(),
   /** The modules that are switched on and did not start. Only who may switch them gets them. */
   failedModules: z.array(FailedModuleSchema).optional(),
+  /** Of an installation that was copied from one that goes on, and only for who may stop what runs by itself. */
+  copiedHome: CopiedHomeSchema.optional(),
   /** GoodVibes was told to end, and still works until something is over: for what it waits, as a sentence. */
   endsAfter: z.string().optional(),
   fleet: z.array(FleetNodeRecordSchema),
@@ -638,6 +571,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'secret_prompt.resolved':
       return 'approval';
     case 'checkpoint.created':
+    case 'checkpoints.updated':
       return 'checkpoint';
     case 'fleet.upserted':
     case 'fleet.removed':
@@ -652,6 +586,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'settings.program_accounts':
     case 'settings.driver_statuses':
     case 'settings.failed_modules':
+    case 'settings.copied_home':
     case 'service.ending':
       return 'settings';
     case 'room.created':
@@ -735,15 +670,8 @@ export const WsServerFrameSchema = z.discriminatedUnion('kind', [
     kind: z.literal('hello'),
     protocolVersion: z.number().int().positive().optional(),
     minClientProtocolVersion: z.number().int().positive().optional(),
-    version: z.string().optional(),
     /** Asks the client to tell how much it has read. */
     readReports: z.boolean().optional(),
-  }),
-  z.object({
-    kind: z.literal('subscribed'),
-    protocolVersion: z.number().int().positive().optional(),
-    minClientProtocolVersion: z.number().int().positive().optional(),
-    version: z.string().optional(),
   }),
   z.object({ kind: z.literal('gap'), expectedSeq: z.number().int(), currentSeq: z.number().int() }),
   z.object({ kind: z.literal('pong'), ts: z.number().int() }),

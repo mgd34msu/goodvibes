@@ -17,9 +17,9 @@ import {
  * parser-differential and mXSS bypasses for `<base>` and `<meta http-equiv=...>`.
  */
 
-/** As much as all files of a plugin may have: a page with a map or a 3D library in it has several megabytes. */
-export const MAX_SANDBOXED_HTML_BYTES = 64 * 1024 * 1024;
 const MAX_STRIP_PASSES = 8;
+/** So many pieces of a text are put together at once. */
+const PIECES_AT_ONCE = 1_000;
 const SAFE_REVOKE_TOKEN_RE = /^[A-Za-z0-9_-]{8,128}$/;
 const VALID_MCP_APP_NAV_TOKEN_RE = /^[a-fA-F0-9]{32,128}$/;
 
@@ -44,17 +44,9 @@ export const PLUGIN_PANEL_HTML_SANDBOX_CSP =
 
 export interface HardenSandboxedSrcDocOptions {
   readonly allowInlineScripts?: boolean | undefined;
-  readonly maxBytes?: number | undefined;
   readonly navigationRevokeToken?: string | undefined;
-  /** Comes before the page's own styles, and doesn't count towards its size. */
+  /** Comes before the page's own styles. */
   readonly styleSheet?: string | undefined;
-}
-
-export class SandboxedHtmlTooLargeError extends Error {
-  constructor(readonly byteLength: number, maxBytes: number) {
-    super(`The page is too large: more than ${maxBytes / 1024 / 1024} MB.`);
-    this.name = 'SandboxedHtmlTooLargeError';
-  }
 }
 
 export class SandboxedHtmlHardeningError extends Error {
@@ -408,6 +400,42 @@ export function buildSandboxedSrcDocCsp(options?: Pick<HardenSandboxedSrcDocOpti
 }
 
 /**
+ * Reads a page with `parse5`. That hands on a script word by word, and a text to which millions of words are added one after
+ * the other keeps a part for each of them, which takes many times the room of the script. So they are put together first.
+ */
+function readPage(html: string, scriptingEnabled: boolean): DefaultTreeAdapterTypes.Document {
+  let grows: DefaultTreeAdapterTypes.TextNode | undefined;
+  let pieces: string[] = [];
+  const putTogether = (): void => {
+    if (grows && pieces.length > 0) grows.value += pieces.join('');
+    pieces = [];
+  };
+  const treeAdapter: typeof defaultTreeAdapter = {
+    ...defaultTreeAdapter,
+    insertText(parent, text) {
+      const last = parent.childNodes[parent.childNodes.length - 1];
+      if (!last || !defaultTreeAdapter.isTextNode(last)) {
+        defaultTreeAdapter.insertText(parent, text);
+        return;
+      }
+      if (last !== grows) {
+        putTogether();
+        grows = last;
+      }
+      pieces.push(text);
+      if (pieces.length === PIECES_AT_ONCE) putTogether();
+    },
+    insertTextBefore(parent, text, next) {
+      putTogether();
+      defaultTreeAdapter.insertTextBefore(parent, text, next);
+    },
+  };
+  const doc = parseHtml5(html, { scriptingEnabled, treeAdapter });
+  putTogether();
+  return doc;
+}
+
+/**
  * Strip all `<base>` and `<meta http-equiv=...>` elements from an untrusted HTML document that was not safe after
  * the first reading, using the WHATWG HTML5 §13.2 parser (`parse5`), converging across BOTH `scriptingEnabled: true`
  * and `scriptingEnabled: false` parse trees and failing closed if any forbidden element survives
@@ -418,13 +446,13 @@ function stripUntrustedHtmlToSafeDoc(html: string, primary: boolean): DefaultTre
   let current = html;
 
   for (let pass = 0; pass < MAX_STRIP_PASSES; pass += 1) {
-    const primaryDoc = parseHtml5(current, { scriptingEnabled: primary });
+    const primaryDoc = readPage(current, primary);
     const removedPrimary = stripForbiddenNodesFromParent(primaryDoc);
     // Always serialize with `scriptingEnabled: false` so `<noscript>` text nodes are
     // HTML-escaped and can never decode entities or break out across serialization passes.
     let serialized = serializeHtml5(primaryDoc, { scriptingEnabled: false });
 
-    const secondaryDoc = parseHtml5(serialized, { scriptingEnabled: secondary });
+    const secondaryDoc = readPage(serialized, secondary);
     const removedSecondary = stripForbiddenNodesFromParent(secondaryDoc);
     if (removedSecondary) {
       serialized = serializeHtml5(secondaryDoc, { scriptingEnabled: false });
@@ -432,8 +460,8 @@ function stripUntrustedHtmlToSafeDoc(html: string, primary: boolean): DefaultTre
 
     // Re-parse the serialized HTML under BOTH browser scripting modes to mathematically
     // prove zero `<base>` and zero `<meta http-equiv=...>` survive round-trip (eliminates mXSS).
-    const verifyPrimary = parseHtml5(serialized, { scriptingEnabled: primary });
-    const verifySecondary = parseHtml5(serialized, { scriptingEnabled: secondary });
+    const verifyPrimary = readPage(serialized, primary);
+    const verifySecondary = readPage(serialized, secondary);
     if (countForbiddenNodesInParent(verifyPrimary) === 0 && countForbiddenNodesInParent(verifySecondary) === 0) {
       return verifyPrimary;
     }
@@ -456,14 +484,12 @@ function stripUntrustedHtmlToSafeDoc(html: string, primary: boolean): DefaultTre
  */
 function safePage(
   rawHtml: string,
-  { maxBytes = MAX_SANDBOXED_HTML_BYTES, scriptingEnabled = true }: { readonly maxBytes?: number | undefined; readonly scriptingEnabled?: boolean | undefined },
+  scriptingEnabled: boolean,
   finish: (doc: DefaultTreeAdapterTypes.Document) => string,
 ): string {
-  const byteLength = new TextEncoder().encode(rawHtml).byteLength;
-  if (byteLength > maxBytes) throw new SandboxedHtmlTooLargeError(byteLength, maxBytes);
   const html = rawHtml.startsWith('\uFEFF') ? rawHtml.slice(1) : rawHtml;
   try {
-    const doc = parseHtml5(html, { scriptingEnabled });
+    const doc = readPage(html, scriptingEnabled);
     stripForbiddenNodesFromParent(doc);
     return finish(doc);
   } catch (err) {
@@ -544,13 +570,9 @@ function assertSafeFinalHtml(html: string, options?: AssertSafeFinalHtmlOptions)
  */
 export function stripDangerousSandboxedHtml(
   rawHtml: string,
-  options?: {
-    readonly maxBytes?: number | undefined;
-    /** Comes before the page's own styles, and doesn't count towards its size. */
-    readonly styleSheet?: string | undefined;
-  },
+  options?: Pick<HardenSandboxedSrcDocOptions, 'styleSheet'>,
 ): string {
-  return safePage(rawHtml, { maxBytes: options?.maxBytes }, (doc) => {
+  return safePage(rawHtml, true, (doc) => {
     const styleSheet = options?.styleSheet;
     const place = styleSheet === undefined ? '' : keepPlaceForStyleSheet(findOrCreateHeadElement(doc), 0);
     const finalHtml = serializeHtml5(doc, { scriptingEnabled: false });
@@ -567,14 +589,10 @@ export function stripDangerousSandboxedHtml(
  * - When a valid hex `?navToken` is provided, inserts the byte-0 navigation & liveness
  *   bootstrap `<script>` as the very first child of `<head>`.
  */
-export function hardenMcpAppServedHtml(
-  rawHtml: string,
-  rawNavToken: string | null | undefined,
-  options?: { readonly maxBytes?: number | undefined },
-): string {
+export function hardenMcpAppServedHtml(rawHtml: string, rawNavToken: string | null | undefined): string {
   const trimmedToken = typeof rawNavToken === 'string' ? rawNavToken.trim() : undefined;
   const bootstrapBody = isValidMcpAppNavToken(trimmedToken) ? buildNavRevokeBootstrapScriptBody(trimmedToken) : undefined;
-  return safePage(rawHtml, { maxBytes: options?.maxBytes }, (doc) => {
+  return safePage(rawHtml, true, (doc) => {
     if (bootstrapBody !== undefined) {
       const scriptEl = defaultTreeAdapter.createElement('script', parse5Html.NS.HTML, []);
       defaultTreeAdapter.insertText(scriptEl, bootstrapBody);
@@ -591,9 +609,8 @@ export function hardenMcpAppServedHtml(
 }
 
 /**
- * Client-side CSP and size hardening for the HTML that `McpAppFrame` and `PluginPanelRenderer`
+ * Client-side CSP hardening for the HTML that `McpAppFrame` and `PluginPanelRenderer`
  * put into an opaque-origin sandboxed frame (`PageFrame`):
- * - Refuses more than `MAX_SANDBOXED_HTML_BYTES`.
  * - Strips all untrusted `<base>` and `<meta http-equiv=...>` via `parse5` dual-mode
  *   sanitization and post-serialization verification under BOTH `scriptingEnabled: true`
  *   and `scriptingEnabled: false`.
@@ -614,7 +631,7 @@ export function hardenSandboxedSrcDocHtml(
   }
   const csp = buildSandboxedSrcDocCsp({ allowInlineScripts });
 
-  return safePage(rawHtml, { maxBytes: options?.maxBytes, scriptingEnabled: allowInlineScripts }, (doc) => {
+  return safePage(rawHtml, allowInlineScripts, (doc) => {
     const head = findOrCreateHeadElement(doc);
 
     // Prepend bootstrap <script> first, then prepend CSP <meta> before it, so final <head> order is:
@@ -676,7 +693,7 @@ export function inspectSandboxedHtmlDocument(
   html: string,
   options?: { readonly scriptingEnabled?: boolean | undefined },
 ): SandboxedHtmlInspection {
-  const doc = parseHtml5(html, { scriptingEnabled: options?.scriptingEnabled !== false });
+  const doc = readPage(html, options?.scriptingEnabled !== false);
   let hasDoctype = false;
   let doctypeName: string | null = null;
   let baseElementCount = 0;

@@ -3,9 +3,10 @@
  * to end goes on with such a loop: only a process can be ended.
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { OWN_BUN_ARGS, startExpendable } from '@goodvibes/sandbox';
+import { OWN_BUN_ARGS, Pace, startExpendable } from '@goodvibes/sandbox';
 import type { MediaAnswer, MediaTask, MediaTasks } from './media-worker-entry.ts';
 import { isPacked } from './packed-files.ts';
+import type { UnsafePage } from './page-cleaner.ts';
 
 /** A large file takes much memory while it is read. */
 const MAX_AT_ONCE = 2;
@@ -17,6 +18,8 @@ const TURN_MS = 2_000;
 /** A process that has nothing to do stays for so long: the next page of a PDF comes without waiting for a new one. */
 const KEPT_MS = 5_000;
 const BUNDLED_READER = 'root/packages/documents/src/media-worker-entry.js';
+/** A web page goes there and back in pieces of this length: GoodVibes would stand still while a long one goes over at once. */
+const PIECE_CHARS = 1024 * 1024;
 
 /**
  * What the process runs. It reads every file in a new thread, so that nothing of one file is there for the next, and so that
@@ -26,17 +29,28 @@ const BUNDLED_READER = 'root/packages/documents/src/media-worker-entry.js';
 const HOST = `
 process.on('disconnect', () => process.kill(process.pid, 'SIGKILL'));
 let reader, thread;
+const pieces = [];
 process.on('message', (message) => {
   if (message.reader) {
     reader = typeof message.reader === 'string' ? message.reader : URL.createObjectURL(new Blob([message.reader], { type: 'text/javascript' }));
     return;
   }
+  if (message.piece) {
+    pieces.push(message.piece);
+    return;
+  }
   if (message.task) {
+    if (pieces.length > 0) message.given.html = pieces.splice(0).join('');
     const own = new Worker(reader, { type: 'module' });
     thread = own;
     const answer = (data) => {
       if (thread !== own) return;
       if (!data.wants) thread = undefined;
+      const html = data.result?.html ?? '';
+      if (html.length > ${PIECE_CHARS}) {
+        for (let at = 0; at < html.length; at += ${PIECE_CHARS}) process.send({ piece: html.slice(at, at + ${PIECE_CHARS}) });
+        data.result.html = '';
+      }
       process.send(data);
     };
     own.onmessage = ({ data }) => answer(data);
@@ -137,6 +151,8 @@ class ReadingProcess {
   }
 
   private readonly process: Bun.Subprocess;
+  /** What has come of a long page. */
+  private readonly pieces: string[] = [];
   private files = 0;
   private onAnswer: OnAnswer | undefined;
   private ending: ReturnType<typeof setTimeout> | undefined;
@@ -152,10 +168,11 @@ class ReadingProcess {
       stdout: 'ignore',
       stderr: 'ignore',
       serialization: 'advanced',
-      ipc: (answer: MediaAnswer) => {
-        if ('wants' in answer) {
+      ipc: (answer: MediaAnswer | { readonly piece: string }) => {
+        if ('piece' in answer) this.pieces.push(answer.piece);
+        else if ('wants' in answer) {
           if (isPacked(answer.wants)) this.process.send({ path: answer.wants, file: readFileSync(answer.wants) });
-        } else this.tell(answer);
+        } else this.tell(this.pieces.length > 0 ? { result: { html: this.pieces.splice(0).join('') } } : answer);
       },
       onExit: (_process, exitCode, signal) => {
         const at = ReadingProcess.idle.indexOf(this);
@@ -172,11 +189,30 @@ class ReadingProcess {
     this.process.ref();
     this.files += 1;
     this.onAnswer = onAnswer;
+    if ('html' in given && given.html.length > PIECE_CHARS) {
+      void this.readLong(given, onAnswer);
+      return;
+    }
     try {
       this.process.send({ task, given });
     } catch (err) {
       // It has just ended, and `onExit` tells of it in a moment.
       if (this.files === 1) throw err;
+    }
+  }
+
+  private async readLong({ html, ...page }: UnsafePage, onAnswer: OnAnswer): Promise<void> {
+    const pace = new Pace();
+    try {
+      for (let at = 0; at < html.length; at += PIECE_CHARS) {
+        // Nobody waits for it any more, or the process has ended.
+        if (this.onAnswer !== onAnswer) return;
+        this.process.send({ piece: html.slice(at, at + PIECE_CHARS) });
+        if (pace.isDue()) await pace.rest();
+      }
+      this.process.send({ task: 'page', given: page });
+    } catch {
+      // It has just ended, and `onExit` tells of it in a moment.
     }
   }
 

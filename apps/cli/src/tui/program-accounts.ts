@@ -34,7 +34,6 @@ import {
   programOfKey,
   runningLine,
   sameProgram,
-  SAVED_FOR_OTHER,
   shownFields,
   typedLevels,
   variableNameProblem,
@@ -368,10 +367,6 @@ function listView(screen: ProgramAccountsScreen, accounts: readonly ProgramAccou
   };
 }
 
-/** In the row of a secret that was entered for another address or program. */
-const ENTER_AGAIN = 'enter it again';
-const FOR_OTHER: PageLine = { text: SAVED_FOR_OTHER, isWarning: true };
-
 function fieldRow(account: ProgramAccountSettings, field: AccountField, shortensAt: number | 'off' | undefined): Row {
   const value = account.fields[field.id] ?? '';
   const row = { id: field.id, label: field.label };
@@ -386,14 +381,12 @@ function fieldRow(account: ProgramAccountSettings, field: AccountField, shortens
     const count = value.split('\n').filter(Boolean).length;
     return { ...row, right: count > 0 ? String(count) : 'empty', run: (visit) => visit.open({ at: 'field', account, field: field.id }) };
   }
-  const isForOther = account.fieldsForOther?.includes(field.id) === true;
   if (account.storedFields.includes(field.id) && !value) {
-    return { ...row, right: isForOther ? ENTER_AGAIN : 'stored', run: (visit) => visit.open({ at: 'field', account, field: field.id }) };
+    return { ...row, right: 'stored', run: (visit) => visit.open({ at: 'field', account, field: field.id }) };
   }
   const now = field.id === 'compactAt' && shortensAt !== undefined
     ? ` Now: ${shortensAt === 'off' ? 'it does not shorten by itself' : `at ${shortensAt} tokens`}.`
     : '';
-  if (isForOther) return { ...row, right: ENTER_AGAIN, run: (visit) => visit.edit(fieldEditor(account, field, '', ` ${SAVED_FOR_OTHER}`)) };
   return { ...row, right: value || 'empty', run: (visit) => visit.edit(fieldEditor(account, field, value, now)) };
 }
 
@@ -562,7 +555,7 @@ function fieldView(account: ProgramAccountSettings, field: AccountField): View {
   if (field.kind === 'secret') {
     return {
       title: `${account.name}: ${field.label}`,
-      lines: [{ text: 'A value is stored. It is not shown.' }, ...(account.fieldsForOther?.includes(field.id) ? [FOR_OTHER] : [])],
+      lines: [{ text: 'A value is stored. It is not shown.' }],
       rows: [
         { id: 'replace', label: 'Replace it…', run: (visit) => { visit.back(); visit.edit(fieldEditor(account, field, '')); } },
         { id: 'delete', label: 'Delete it', isDanger: true, decides: true, run: (visit) => set(visit, null) },
@@ -594,10 +587,10 @@ function variablesView(account: ProgramAccountSettings): View {
     title: `${account.name}: environment variables`,
     lines: [{ text: 'The program is started with these. Secret values are stored encrypted and never shown again.' }],
     rows: [
-      ...account.variables.map(({ name, value, isStored, isForOther }): Row => ({
+      ...account.variables.map(({ name, value, isStored }): Row => ({
         id: name,
         label: name,
-        right: isForOther ? ENTER_AGAIN : isStored ? 'stored' : value ?? '',
+        right: isStored ? 'stored' : value ?? '',
         run: (visit) => visit.open({ at: 'variable', account, name }),
       })),
       {
@@ -644,18 +637,12 @@ function newVariableView(account: ProgramAccountSettings, name: string): View {
 
 function variableView(account: ProgramAccountSettings, name: string): View {
   const known = account.variables.find((variable) => variable.name === name);
-  const { value, isSecret = true, isStored, isForOther } = known ?? {};
+  const { value, isSecret = true, isStored } = known ?? {};
   return {
     title: `${account.name}: ${name}`,
-    lines: [...(isStored ? [{ text: 'A value is stored. It is not shown.' }] : []), ...(isForOther ? [FOR_OTHER] : [])],
+    lines: isStored ? [{ text: 'A value is stored. It is not shown.' }] : [],
     rows: !known ? [] : [
-      {
-        id: 'value',
-        label: isStored ? 'Replace the value…' : 'Value…',
-        ...(value ? { right: value } : {}),
-        // Empty for one to be entered again: with Enter on what stands there already nothing would be saved.
-        run: (visit) => visit.edit(valueEditor(account, name, isSecret, isForOther ? '' : value)),
-      },
+      { id: 'value', label: isStored ? 'Replace the value…' : 'Value…', ...(value ? { right: value } : {}), run: (visit) => visit.edit(valueEditor(account, name, isSecret, value)) },
       ...(!isStored && value !== undefined
         ? [{ id: 'secret', label: 'Secret', right: isSecret ? 'yes' : 'no', decides: true, run: (visit: AccountsVisit) => visit.change(account, { variables: [{ name, isSecret: !isSecret }] }) }]
         : []),

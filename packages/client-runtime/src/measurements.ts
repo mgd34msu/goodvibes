@@ -1,5 +1,4 @@
 /** What GoodVibes measures, sent to a program of the person's own or saved as a file, as both apps offer it. */
-import { isAtServerOf, keyIsForLine } from '@goodvibes/contracts/server-address';
 import type { ProgramRpcCall } from './program-models.ts';
 
 export const MEASURING_MODULE = 'mod-observe';
@@ -14,8 +13,7 @@ export interface SendingStatus {
   readonly droppedTotal: number;
   readonly lastExportAt?: number | undefined;
   readonly lastError?: string | undefined;
-  /** The address that the stored key is for. Missing without one. */
-  readonly headerIsFor?: string | undefined;
+  readonly hasKey?: boolean | undefined;
 }
 
 /** What is typed; as it is stored while that is missing. */
@@ -45,20 +43,13 @@ export function sendingAsTyped(status: SendingStatus, { address, name, key }: Ty
   readonly endpoint: string;
   readonly serviceName: string;
   readonly newKey: string | null | undefined;
-  /** Whether the stored key is sent to this address. */
-  readonly hasKey: boolean;
-  readonly keyHelp: string;
   readonly isChanged: boolean;
 } {
-  const endpoint = (address ?? status.endpoint).trim();
   const newKey = key === null ? null : key?.trim() || undefined;
-  const hasKey = isAtServerOf(endpoint, status.headerIsFor);
   return {
-    endpoint,
+    endpoint: (address ?? status.endpoint).trim(),
     serviceName: (name ?? status.serviceName).trim(),
     newKey,
-    hasKey,
-    keyHelp: status.headerIsFor && endpoint && !hasKey && newKey === undefined ? keyIsForLine(status.headerIsFor) : MEASUREMENT_WORDS.aboutKey,
     isChanged: address !== undefined || name !== undefined || newKey !== undefined,
   };
 }

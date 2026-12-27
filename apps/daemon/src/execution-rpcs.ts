@@ -48,7 +48,7 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { readBoundedMcpResource, resourcesOf } from './mcp-gateway.ts';
+import { readMcpResource, resourcesOf } from './mcp-gateway.ts';
 import { callOfPage, folderWithoutChat } from './mcp-pages.ts';
 
 // ---------------------------------------------------------------------------
@@ -728,7 +728,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const redactionCtx = isRestrictedDevicePrincipal(caller)
         ? getPrincipalRedactionContext(caller, buildExportRedactionContext())
         : undefined;
-      const readOut = await readBoundedMcpResource({
+      const readOut = await readMcpResource({
         client: resourcesOf(daemon, p.serverName, signal),
         uri: effectiveUri,
         allowedSchemes: [scheme],

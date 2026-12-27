@@ -6,7 +6,6 @@ describe('computeLineDiff', () => {
     const res = computeLineDiff('a\nb\nc', 'a\r\nb\r\nc');
     expect(res.additions).toBe(0);
     expect(res.deletions).toBe(0);
-    expect(res.truncated).toBe(false);
     expect(res.rows.every((r) => r.kind === 'same')).toBe(true);
   });
 
@@ -14,7 +13,6 @@ describe('computeLineDiff', () => {
     const res = computeLineDiff('alpha\nbeta\ngamma\ndelta', 'alpha\nbeta2\ngamma\nepsilon\ndelta');
     expect(res.deletions).toBe(1);
     expect(res.additions).toBe(2);
-    expect(res.truncated).toBe(false);
     expect(res.rows.filter((r) => r.kind === 'del').map((r) => r.text)).toEqual(['beta']);
     expect(res.rows.filter((r) => r.kind === 'add').map((r) => r.text)).toEqual(['beta2', 'epsilon']);
   });
@@ -29,12 +27,14 @@ describe('computeLineDiff', () => {
     expect(onlyDel.deletions).toBe(2);
   });
 
-  test('falls back cleanly with truncated=true when matrix exceeds cell bound', () => {
-    const bigA = Array.from({ length: 700 }, (_, i) => `left-${i}`).join('\n');
-    const bigB = Array.from({ length: 700 }, (_, i) => `right-${i}`).join('\n');
-    const res = computeLineDiff(bigA, bigB);
-    expect(res.truncated).toBe(true);
-    expect(res.deletions).toBe(700);
-    expect(res.additions).toBe(700);
+  test('finds the lines both have in long texts too, also when thousands differ', () => {
+    const textOf = (own: string): string => Array.from({ length: 9_000 }, (_, i) => (i % 3 === 0 ? `${own} ${i}` : `both ${i}`)).join('\n');
+    const res = computeLineDiff(textOf('left'), textOf('right'));
+    expect(res.deletions).toBe(3_000);
+    expect(res.additions).toBe(3_000);
+    expect(res.rows.filter((r) => r.kind === 'same')).toHaveLength(6_000);
+
+    const other = computeLineDiff('left\n'.repeat(700), 'right\n'.repeat(700));
+    expect([other.deletions, other.additions]).toEqual([700, 700]);
   });
 });

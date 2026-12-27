@@ -7,11 +7,13 @@ export {
   assertSafeServiceBaseUrlResolved,
   BlockedAddressError,
   CloudAddressError,
+  isAtHome,
   isCloudMetadataHost,
   isRestrictedHost,
   NoAnswerError,
   onlyToTheInternet,
   ONLY_TO_SAVE,
+  openlyOnInternet,
   openSafePublic,
   pinnedHttpRequest,
   pinnedHttpRequestAnyAddress,
@@ -57,6 +59,7 @@ export { WrittenFolders } from './written-folders.ts';
 export { freeMemory, hasRoomForText, LONGEST_TEXT, roomForGrowing } from './free-memory.ts';
 export { fetchPublicFile, piecesOfBody } from './public-file.ts';
 export { lookUpName, untilNameIsKnown } from './name-lookup.ts';
+export { ANY_ADDRESS, isForOthers, networkHosts } from './own-network.ts';
 export { askerAt, reasonGiven, serviceRefusal, waitSaid } from './service-refusal.ts';
 export { endThread, startThread } from './busy-threads.ts';
 export { KeptThread } from './kept-thread.ts';
@@ -224,7 +227,7 @@ export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-fi
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 export { isGitDir } from './git-dir.ts';
 export { folderOfGitFolder, gitFoldersToShow, isGitFolderOf, isOwnWorktreeSetting, isTrustedFolder, setTrustedFolderCheck } from './worktree-git.ts';
-export { canLeaveOutFiles, makeCommonFolder, planGitFilters, runGitAlsoOutsideSparse, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
+export { canLeaveOutFiles, makeCommonFolder, planGitFilters, runGitAlsoOutsideSparse, usesFilters, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
 export {
   CommitHookRun, endGit, findCommitHooks, hookLabel, HooksUnderWay, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
 } from './git-hooks.ts';
@@ -235,7 +238,7 @@ export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './own-bun.ts';
 export { inDataFolder, isInWorkFolder, isOwnPlace, makeWorkFolder, PrivateFolder } from './private-folder.ts';
 export { isMacKeychainUnlocked } from './mac-keychain.ts';
 export { findTailscale, TAILSCALE_ENV, TAILSCALE_IN_MAC_APP } from './tailscale-program.ts';
-export { programOnMac, sessionOnMac } from './mac-processes.ts';
+export { inSessionOnMac, programOnMac } from './mac-processes.ts';
 export { isProcessRunning, lockHolder, processName } from './process-start.ts';
 export { everyGitSetting, forgetGitSettings, gitIgnoreFolder, gitSettings, inBytes, isWithoutSystemGitSettings, lineFor, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
 export { inOneLine, noSignIn, ONLY_WHERE_TRUSTED, refusedSignIn, type AsPerson } from './git-as-person.ts';
@@ -281,7 +284,7 @@ export { hangUp } from './terminal-end.ts';
 export { carriedWith, hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
 export { forgetOpenFile } from './open-file.ts';
 export {
-  canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, processorTime, readProcesses, readUntold, readWithHolders, saysItHelps,
+  canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, numbersBelow, processorTime, readProcesses, readUntold, readWithHolders, saysItHelps,
   signalProcesses, stillRunning, withChildren, type SeenProcess,
 } from './processes.ts';
 export {

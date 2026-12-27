@@ -53,6 +53,7 @@ export type RefusalCode =
   | 'CHANGED_SINCE'
   | 'CHANNEL_MOVED'
   | 'CHAT_FILES_MISSING'
+  | 'CONTRACT_NOT_FOUND'
   | 'CUT_OFF_BY_END'
   | 'FORBIDDEN'
   | 'NAME_TAKEN'
@@ -94,6 +95,7 @@ export const notAllowed = (why: string): RefusedError => new RefusedError('FORBI
 export const noSuchChat = (): RefusedError => new RefusedError('SESSION_NOT_FOUND', 'There is no such chat here. It may have been deleted.');
 
 export const CHAT_IS_CLOSED = 'This chat is closed.';
+export const CHECKPOINT_IS_GONE = 'Git no longer has this checkpoint. Your files stay as they are.';
 export const NO_LONGER_WAITS = 'This message no longer waits. It has been sent or removed.';
 
 /**

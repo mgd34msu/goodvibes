@@ -46,7 +46,7 @@ import {
   parseAutonomyLevel,
   PERMISSION_MODES,
   providerStandingLine,
-  REASONING_EFFORTS,
+  REASONING_CHOICES,
   shownMessage,
   splitCommandLine,
   toBranchName,
@@ -162,6 +162,7 @@ import {
 import { copyToClipboard, formatCopyReceipt } from './tui/selection-clipboard.ts';
 import { getAllTuiThemes, TUI_THEME_IDS, type TuiThemePalette } from './tui/themes.ts';
 import {
+  checkpointsOf,
   formatCheckpointLine,
   formatLeftAlone,
   formatMultiRepoCheckpointList,
@@ -270,9 +271,11 @@ export type WorkspaceModalKind =
   | 'remote'
   | 'linked'
   | 'chat-handover'
+  | 'rooms'
   | 'tailscale'
   | 'measurements'
   | 'outbox'
+  | 'copied-home'
   | 'queue'
   | 'fleet'
   | 'usage'
@@ -1190,8 +1193,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'effort',
       category: 'model',
       summary: 'Choose how much the model thinks before it answers',
-      usage: `/effort [<${REASONING_EFFORTS.join('|')}>] (or a level the session's program offers)`,
-      complete: (a) => (a.length <= 1 ? REASONING_EFFORTS : []),
+      usage: `/effort [<${REASONING_CHOICES.join('|')}>] (or a level the session's program offers)`,
+      complete: (a) => (a.length <= 1 ? REASONING_CHOICES : []),
       async run(args, ctx) {
         const eff = args[0];
         if (!eff && ctx.openWorkspaceModal) {
@@ -1510,8 +1513,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             await ctx.openWorkspaceModal('checkpoints');
             return;
           }
-          const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
-          ctx.write(formatMultiRepoCheckpointList(cps));
+          ctx.write(formatMultiRepoCheckpointList(await checkpointsOf(ctx.client, ctx.sessionId)));
           return;
         }
         if (args[0] === 'restore' && args[1]) {

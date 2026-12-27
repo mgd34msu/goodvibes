@@ -502,7 +502,7 @@ export function MailPage(props: {
                 <button ref={newMailRef} type="button" className="gv-btn" onClick={newMail}><PenLine size={13} /> New Mail</button>
               </div>
             </div>
-            <strong>{shownFolder.name}{isRead && ` (${mails.total}${missing?.length ? '+' : ''}${mails.shownQuery && ' found'})`}</strong>
+            <strong>{shownFolder.name}{isRead && (mails.total > 0 || !missing?.length) && ` (${mails.total}${missing?.length ? '+' : ''}${mails.shownQuery && ' found'})`}</strong>
             <input
               className="gv-input"
               placeholder="Search these mails"

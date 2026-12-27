@@ -167,6 +167,12 @@ function unknownOptions(list: ProgramModels, conversation: AnsweredConversation,
   };
 }
 
+/** Sets the level of every conversation without one of its own, as one of `REASONING_CHOICES`. */
+export async function chooseReasoningEffort(call: ProgramRpcCall, choice: string): Promise<void> {
+  const key = 'model.reasoningEffort';
+  await (choice === 'auto' ? call('settings.delete', { key }) : call('settings.set', { key, value: choice }));
+}
+
 /**
  * Sets something for a conversation's model, from the next message on; `null` leaves it to the program.
  * Gives all that is set then.

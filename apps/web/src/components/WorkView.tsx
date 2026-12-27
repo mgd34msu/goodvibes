@@ -2,8 +2,8 @@ import { memo, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { Briefcase, Download, Plus, ShieldAlert } from 'lucide-react';
 import {
   AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvedText, CANDIDATE_COUNTS, CANDIDATE_DRIVERS, contractCandidates,
-  fleetNodeStatus, nameOfProgram, newIdempotencyKey, parseContractCriteria, stateWords, type ChangeableContract, type ClientRuntimeState,
-  type ContractChange as ContractChangeInput, type GoodVibesClient,
+  fleetNodeStatus, isContractOver, isRefused, nameOfProgram, newIdempotencyKey, parseContractCriteria, stateWords, TASK_NOT_CHANGED,
+  type ChangeableContract, type ClientRuntimeState, type ContractChange as ContractChangeInput, type ContractTask, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import { listedAgents } from '@goodvibes/client-runtime/agents-at-work';
@@ -32,6 +32,7 @@ import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { AttemptComparison, type ContractAttemptView } from './AttemptComparison.tsx';
 import { AutomationView } from './AutomationView.tsx';
 import { ContractChange } from './ContractChange.tsx';
+import { ContractTasks, type TaskChange } from './ContractTasks.tsx';
 import { DeletedPaths } from './DeletedPaths.tsx';
 import { ListParts } from './ListParts.tsx';
 import { OutboxList } from './OutboxList.tsx';
@@ -48,14 +49,6 @@ interface ContractRow extends ChangeableContract {
   readonly projectId: string;
   readonly createdAt: number;
   readonly updatedAt: number;
-}
-
-interface ContractTaskRow {
-  readonly id: string;
-  readonly contractId: string;
-  readonly title: string;
-  readonly dependsOn?: readonly string[];
-  readonly status: string;
 }
 
 type AttemptRow = ContractAttemptView;
@@ -124,7 +117,7 @@ export function WorkView(props: {
   const [contracts, setContracts] = useState<readonly ContractRow[]>([]);
   const [hasAllContracts, setHasAllContracts] = useState(true);
   const [selectedContractId, setSelectedContractId] = usePlaceState<string | null>('work.contract', null);
-  const [tasks, setTasks] = useState<ContractTaskRow[]>([]);
+  const [tasks, setTasks] = useState<readonly ContractTask[]>([]);
   const [attempts, setAttempts] = useState<readonly AttemptRow[]>([]);
   const [hasAllAttempts, setHasAllAttempts] = useState(true);
   const [newTitle, setNewTitle] = usePlaceState('typed.work.title', '');
@@ -183,8 +176,12 @@ export function WorkView(props: {
   contractsRef.current = contracts;
   const attemptsRef = useRef(attempts);
   attemptsRef.current = attempts;
-  /** The machine whose contracts are all listed, and the time of their last change when they were. */
-  const listedContractsRef = useRef<{ readonly client: GoodVibesClient; readonly newestChange: number } | undefined>(undefined);
+  /** The machine whose contracts are all listed, the time of their last change when they were, and how often each had changed by then. */
+  const listedContractsRef = useRef<{
+    readonly client: GoodVibesClient; readonly newestChange: number; readonly changes: ClientRuntimeState['contractChanges'];
+  } | undefined>(undefined);
+  /** The contracts that were deleted in this window, which says so by itself. */
+  const deletedHereRef = useRef(new Set<string>());
   const contractsGenRef = useRef(0);
   const detailGenRef = useRef(0);
   const approvalCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -263,6 +260,9 @@ export function WorkView(props: {
     const isWanted = (): boolean =>
       reqGen === contractsGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeSubTabRef.current === 'contracts';
     const listedBefore = listedContractsRef.current;
+    const changes = state.contractChanges;
+    const changedIds = Object.keys(changes ?? {}).filter((id) => changes?.[id] !== listedBefore?.changes?.[id]);
+    const comeIds = new Set<string>();
     let newestChange = 0;
     try {
       await refreshList<ContractRow>({
@@ -270,15 +270,21 @@ export function WorkView(props: {
           const res = await reqClient.call<{ contracts?: ContractRow[]; nextCursor?: string }>('contracts.list', cursor ? { cursor } : {});
           const items = Array.isArray(res?.contracts) ? res.contracts : [];
           if (!cursor) newestChange = items[0]?.updatedAt ?? 0;
+          for (const { id } of items) comeIds.add(id);
           return { items, nextCursor: res?.nextCursor };
         },
         idOf: ({ id }) => id,
         shown: () => contractsRef.current,
-        // The first page has every contract that changed since then, so the others need not come again
-        isAsShown: ({ updatedAt }) => listedBefore?.client === reqClient && updatedAt < listedBefore.newestChange,
+        // The first page has every contract that changed since then, so the others need not come again. One that was deleted is on no page
+        isAsShown: ({ updatedAt }) => listedBefore?.client === reqClient && updatedAt < listedBefore.newestChange
+          && changedIds.every((id) => comeIds.has(id) || !contractsRef.current.some((c) => c.id === id)),
         show: (nextContracts, isWhole) => {
           if (!isWanted()) return false;
-          if (isWhole) listedContractsRef.current = { client: reqClient, newestChange };
+          if (isWhole) {
+            listedContractsRef.current = { client: reqClient, newestChange, changes };
+            const opened = contractsRef.current.find(({ id }) => id === selectedContractIdRef.current);
+            if (opened && !deletedHereRef.current.has(opened.id) && !nextContracts.some(({ id }) => id === opened.id)) onNotify(`"${opened.title}" was deleted.`);
+          }
           setContractsEnabled(true);
           setContracts(nextContracts);
           setHasAllContracts(isWhole);
@@ -305,7 +311,7 @@ export function WorkView(props: {
         const page = await reqClient.call<{ attempts: AttemptRow[]; nextCursor?: string }>('contracts.attempts.list', { contractId, cursor });
         return { items: page.attempts, nextCursor: page.nextCursor };
       }
-      const res = await reqClient.call<{ contract?: ContractRow; tasks?: ContractTaskRow[]; attempts?: AttemptRow[]; nextAttempts?: string }>(
+      const res = await reqClient.call<{ contract?: ContractRow; tasks?: ContractTask[]; attempts?: AttemptRow[]; nextAttempts?: string }>(
         'contracts.detail',
         { contractId },
       );
@@ -331,7 +337,8 @@ export function WorkView(props: {
         },
       });
     } catch (err) {
-      if (isWanted()) notifyRpcErr(err);
+      // Of one that was deleted, the list says so
+      if (isWanted() && !isRefused(err, 'CONTRACT_NOT_FOUND')) notifyRpcErr(err);
     }
   };
 
@@ -379,12 +386,12 @@ export function WorkView(props: {
     }
   };
 
-  const changeContract = async (contractId: string, { instruction, add, reword, dropIds }: ContractChangeInput): Promise<boolean> => {
+  const changeContract = async (contractId: string, { instruction, title, goal, add, reword, dropIds }: ContractChangeInput): Promise<boolean> => {
     const reqClient = client;
     if (!reqClient) return false;
     const reqHostGen = hostGenRef.current;
     try {
-      await callWithStepUp('contracts.amend', { contractId, instruction, add, reword, dropIds }, { idempotencyKey: newIdempotencyKey() });
+      await callWithStepUp('contracts.amend', { contractId, instruction, title, goal, add, reword, dropIds }, { idempotencyKey: newIdempotencyKey() });
       if (!isCurrentHost(reqClient, reqHostGen)) return false;
       await loadContractDetail(contractId);
       if (isCurrentHost(reqClient, reqHostGen)) onNotify('Changed the contract. It has new rounds.', 'success');
@@ -395,7 +402,63 @@ export function WorkView(props: {
     }
   };
 
+  const endContract = async ({ id, title }: ContractRow, how: 'cancel' | 'delete'): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
+    if (how === 'delete') deletedHereRef.current.add(id);
+    try {
+      if (how === 'delete') {
+        await callWithStepUp('contracts.delete', { contractId: id }, { idempotencyKey: newIdempotencyKey() });
+        if (!isCurrentHost(reqClient, reqHostGen)) return;
+        const others = contractsRef.current.filter((contract) => contract.id !== id);
+        setContracts(others);
+        setSelectedContractId((shown) => (shown === id ? others[0]?.id ?? null : shown));
+        onNotify(`Deleted "${title}"`, 'success');
+        return;
+      }
+      const { updated } = await callWithStepUp<{ updated: boolean }>(
+        'contracts.updateStatus', { contractId: id, status: 'cancelled' }, { idempotencyKey: newIdempotencyKey() },
+      );
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
+      await loadContractDetail(id);
+      if (isCurrentHost(reqClient, reqHostGen)) onNotify(updated ? `Cancelled "${title}"` : `"${title}" was over already.`, updated ? 'success' : 'info');
+    } catch (err) {
+      deletedHereRef.current.delete(id);
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+    }
+  };
+
+  /** Whether the task was changed or deleted. */
+  const changeTask = async ({ id, contractId }: ContractTask, change: TaskChange | 'delete'): Promise<boolean> => {
+    const reqClient = client;
+    if (!reqClient) return false;
+    const reqHostGen = hostGenRef.current;
+    try {
+      const { updated, deleted } = await (change === 'delete'
+        ? callWithStepUp<{ updated?: boolean; deleted?: boolean }>('contracts.tasks.delete', { taskId: id }, { idempotencyKey: newIdempotencyKey() })
+        : callWithStepUp<{ updated?: boolean; deleted?: boolean }>('contracts.tasks.update', { taskId: id, ...change }, { idempotencyKey: newIdempotencyKey() }));
+      if (!isCurrentHost(reqClient, reqHostGen)) return false;
+      const isDone = updated === true || deleted === true;
+      if (!isDone) onNotify(TASK_NOT_CHANGED, 'error');
+      await loadContractDetail(contractId);
+      return isDone;
+    } catch (err) {
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+      return false;
+    }
+  };
+
+  const onPicked = useRef(async (): Promise<void> => {});
+  onPicked.current = async () => {
+    if (selectedContractId) await loadContractDetail(selectedContractId);
+    await loadContracts();
+  };
+  /** Always the same function, so that the attempts aren't drawn again with everything else on the page. */
+  const loadPicked = useCallback(() => onPicked.current(), []);
+
   const selectedContract = contracts.find((c) => c.id === selectedContractId);
+  const isSelectedOver =selectedContract !== undefined && isContractOver(selectedContract);
   const projectId = activeProjectId ?? state.projects[0]?.id ?? 'default';
 
   return (
@@ -415,6 +478,7 @@ export function WorkView(props: {
               key={t}
               type="button"
               className={`gv-btn ${subTab === t ? 'gv-btn-accent' : ''}`}
+              aria-pressed={subTab === t}
               onClick={() => setSubTab(t)}
             >
               {t === 'contracts'
@@ -502,6 +566,7 @@ export function WorkView(props: {
                     key={c.id}
                     type="button"
                     className={`gv-nav-item ${selectedContractId === c.id ? 'active' : ''}`}
+                    aria-current={selectedContractId === c.id ? 'true' : undefined}
                     data-row={c.id}
                     onClick={() => setSelectedContractId(c.id)}
                   >
@@ -515,7 +580,7 @@ export function WorkView(props: {
             <div className="gv-card gv-attempts">
               <div className="gv-row-between">
                 <strong>Tasks and Attempts</strong>
-                {selectedContractId && (
+                {selectedContractId && !isSelectedOver && (
                   <div className="gv-row-wrap" style={{ gap: 6 }}>
                     <select
                       aria-label="Number of attempts"
@@ -584,12 +649,13 @@ export function WorkView(props: {
                       key={`criteria:${selectedContract.id}`}
                       contract={selectedContract}
                       onSave={(change) => changeContract(selectedContract.id, change)}
+                      onEnd={(how) => endContract(selectedContract, how)}
                     />
                   )}
-                  <div className="gv-row">
+                  {!isSelectedOver && <div className="gv-row-wrap">
                     <input
                       className="gv-input"
-                      style={{ flex: 1 }}
+                      style={{ flex: '1 1 150px', minWidth: 0 }}
                       placeholder="New task"
                       value={newTaskTitle}
                       onChange={(e) => setNewTaskTitle(e.target.value)}
@@ -644,7 +710,7 @@ export function WorkView(props: {
                     >
                       {addingTask ? 'Adding…' : 'Add Task'}
                     </button>
-                  </div>
+                  </div>}
 
                   <div className="gv-section-label">Tasks ({tasks.length})</div>
                   {tasks.length > 0 && (
@@ -659,7 +725,7 @@ export function WorkView(props: {
                       >
                         {tasks.map((task, idx) => {
                           const x2 = 16 + idx * 160;
-                          return (task.dependsOn ?? []).map((depId) => {
+                          return task.dependsOn.map((depId) => {
                             const depIdx = tasks.findIndex((t) => t.id === depId);
                             if (depIdx < 0 || depIdx === idx) return null;
                             const x1 = 16 + depIdx * 160 + 132;
@@ -702,17 +768,13 @@ export function WorkView(props: {
                       </svg>
                     </div>
                   )}
-                  {tasks.map((task) => (
-                    <div key={task.id} className="gv-row-between" data-row={task.id}>
-                      <span>
-                        <strong>{task.title}</strong>
-                        {(task.dependsOn?.length ?? 0) > 0 && (
-                          <span className="gv-muted" style={{ fontSize: 11 }}> · after {task.dependsOn!.map((id) => tasks.find((t) => t.id === id)?.title ?? id).join(', ')}</span>
-                        )}
-                      </span>
-                      <span className="gv-pill">{task.status}</span>
-                    </div>
-                  ))}
+                  <ContractTasks
+                    key={`tasks:${selectedContractId}`}
+                    tasks={tasks}
+                    isOver={isSelectedOver}
+                    onChange={changeTask}
+                    onDelete={async (task) => { await changeTask(task, 'delete'); }}
+                  />
 
                   <div className="gv-section-label">Attempts ({attempts.length}{hasAllAttempts ? '' : '+'})</div>
                   <AttemptComparison
@@ -724,10 +786,7 @@ export function WorkView(props: {
                     attempts={attempts}
                     chats={state.sessions}
                     onOpenChat={selectChat}
-                    onWinnerPicked={async () => {
-                      await loadContractDetail(selectedContractId);
-                      await loadContracts();
-                    }}
+                    onWinnerPicked={loadPicked}
                     onNotify={onNotify}
                   />
                 </>

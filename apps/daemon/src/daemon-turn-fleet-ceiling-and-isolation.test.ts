@@ -7,7 +7,7 @@ import type { AgentDriver, DriverMcpServerSpec, DriverSession } from '@goodvibes
 import { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import { runContained } from '@goodvibes/sandbox';
 import { createWorktree } from '@goodvibes/vcs-git';
-import { LOCAL_EMBEDDINGS_KEY_BINDING_SETTING, LOCAL_EMBEDDINGS_REPLICATED_SETTING } from './auth-principals.ts';
+import { LOCAL_EMBEDDINGS_KEY_BINDING_SETTING } from './auth-principals.ts';
 import { startDaemon } from './server.ts';
 
 async function callRpc<T = unknown>(
@@ -1009,7 +1009,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
     }
   });
 
-  test('F24: EMBEDDINGS_API_KEY is never sent to Ollama, stays bound to its origin, and is blocked across cluster-replicated origin changes', async () => {
+  test('the saved key for vectors goes along when the address changes, and Ollama gets none', async () => {
     const dir = makeTempDir('gv-c10-f24-');
     const authHeaders1: Array<string | null> = [];
     const authHeaders2: Array<string | null> = [];
@@ -1043,7 +1043,6 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       daemon.secrets.set('EMBEDDINGS_API_KEY', embKey, 'daemon-needed');
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-knowledge', enabled: true })).ok).toBe(true);
 
-      // 1. Ollama provider -> NEVER receives EMBEDDINGS_API_KEY even on loopback
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'embeddings.provider', value: 'ollama' })).ok).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'embeddings.baseUrl', value: `http://127.0.0.1:${embServer1.port}` })).ok).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'embeddings.model', value: 'nomic-embed-text' })).ok).toBe(true);
@@ -1056,47 +1055,31 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       await waitForCondition(() => authHeaders1.length > 0);
       expect(authHeaders1.every((h) => h === null)).toBe(true);
 
-      // 2. Local openai-compatible over plaintext HTTP WITHOUT explicit allowInsecureHttpApiKey -> key withheld
       authHeaders1.length = 0;
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'embeddings.provider', value: 'openai-compatible' })).ok).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'embeddings.baseUrl', value: `http://127.0.0.1:${embServer1.port}/v1` })).ok).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'embeddings.model', value: 'bge-small' })).ok).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'knowledge.upsertNode', {
         space: 'default',
-        slug: 'http-no-optin',
-        title: 'No Opt-In',
+        slug: 'first-address',
+        title: 'First Address',
         body: 'Test body 2',
       })).ok).toBe(true);
       await waitForCondition(() => authHeaders1.length > 0);
-      expect(authHeaders1[0]).toBeNull();
-
-      // 3. Opt in locally for embServer1 -> key binds to embServer1 origin and IS sent
-      authHeaders1.length = 0;
-      expect((await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'embeddings.allowInsecureHttpApiKey', value: true })).ok).toBe(true);
-      expect((await callRpc(daemon.url, daemon.token, 'knowledge.upsertNode', {
-        space: 'default',
-        slug: 'http-bound-1',
-        title: 'Bound Origin 1',
-        body: 'Test body 3',
-      })).ok).toBe(true);
-      await waitForCondition(() => authHeaders1.length > 0);
       expect(authHeaders1[0]).toBe(`Bearer ${embKey}`);
-      const binding = daemon.sink.getSetting<{ origin?: string; providerId?: string } | null>(LOCAL_EMBEDDINGS_KEY_BINDING_SETTING, null);
-      expect(binding?.origin).toBe(`http://127.0.0.1:${embServer1.port}`);
 
-      // 4. Redirecting embeddings.baseUrl to a DIFFERENT origin (embServer2) without rotating key MUST NOT leak embKey!
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'embeddings.baseUrl', value: `http://127.0.0.1:${embServer2.port}/v1` })).ok).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'knowledge.upsertNode', {
         space: 'default',
-        slug: 'http-redirect-2',
-        title: 'Redirected Origin 2',
-        body: 'Test body 4',
+        slug: 'second-address',
+        title: 'Second Address',
+        body: 'Test body 3',
       })).ok).toBe(true);
       await waitForCondition(() => authHeaders2.length > 0);
-      expect(authHeaders2[0]).toBeNull();
+      expect(authHeaders2[0]).toBe(`Bearer ${embKey}`);
 
-      // 5. Direct settings.set on daemon-managed local.embeddings.* keys is refused
-      expect((await callRpc(daemon.url, daemon.token, 'settings.set', { key: LOCAL_EMBEDDINGS_REPLICATED_SETTING, value: false })).ok).toBe(false);
+      // What the service keeps for itself can't be set.
+      expect((await callRpc(daemon.url, daemon.token, 'settings.set', { key: LOCAL_EMBEDDINGS_KEY_BINDING_SETTING, value: null })).ok).toBe(false);
     } finally {
       await daemon.stop();
       embServer1.stop(true);

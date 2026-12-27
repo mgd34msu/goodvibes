@@ -29,6 +29,8 @@ export type TurnInputParty =
 export const MODEL_NEVER_CAPABILITIES: ReadonlySet<string> = new Set([
   'settings.set',
   'settings.delete',
+  'settings.allowedOrigins.add',
+  'settings.allowedOrigins.remove',
   'decision.model.save',
   'autonomy.set',
   'session.setOverrides',

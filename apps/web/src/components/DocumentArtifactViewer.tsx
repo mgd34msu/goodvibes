@@ -236,6 +236,7 @@ function OfficeDocument({ id, kind, dataBase64OrUri, file, stored, preParsed }: 
                   key={`${sheet.name}_${idx}`}
                   type="button"
                   className={`gv-btn ${idx === clampedSheetIdx ? 'gv-btn-accent' : ''}`}
+                  aria-pressed={idx === clampedSheetIdx}
                   onClick={() => setSheetIdx(idx)}
                 >
                   {sheet.name}

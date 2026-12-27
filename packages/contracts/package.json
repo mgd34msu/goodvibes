@@ -20,9 +20,17 @@
       "types": "./src/code-fence.ts",
       "default": "./src/code-fence.ts"
     },
+    "./compare-lines": {
+      "types": "./src/compare-lines.ts",
+      "default": "./src/compare-lines.ts"
+    },
     "./connections": {
       "types": "./src/connections.ts",
       "default": "./src/connections.ts"
+    },
+    "./copied-home": {
+      "types": "./src/copied-home.ts",
+      "default": "./src/copied-home.ts"
     },
     "./decision-model": {
       "types": "./src/decision-model.ts",

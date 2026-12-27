@@ -63,6 +63,7 @@ const SCREENS: { readonly [Kind in WorkspaceModalKind]?: Needs } = {
   settings: 'all',
   theme: 'all',
   sessions: 'all',
+  rooms: 'all',
   hosts: 'all',
   help: 'all',
   checkpoints: 'all',

@@ -201,7 +201,7 @@ describe('Daemon session, channel, turn, and RPC security hardening', () => {
         messages: [{ role: 'user', content: 'hi' }],
       });
       expect(blocked.ok).toBe(false);
-      expect(blocked.error ?? '').toMatch(/prohibits driver "native"/i);
+      expect(blocked.error ?? '').toMatch(/does not allow GoodVibes' own agent\./);
 
       // An explicit allowed driver succeeds
       const devToken = await mintNonAdminDeviceToken(daemon, ['session:read', 'session:write']);

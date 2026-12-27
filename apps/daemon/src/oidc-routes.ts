@@ -2,7 +2,6 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import {
   firstChars,
-  isAtServerOf,
   notAllowed,
   UserWorkspaceRoleSchema,
   type ModuleContext,
@@ -30,7 +29,7 @@ import {
   type AuthPrincipal,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import type { HttpRequestHelpers } from './http/shared.ts';
+import { NOT_ITS_ADDRESS, type HttpRequestHelpers } from './http/shared.ts';
 import { rootFrom } from './http/web-page.ts';
 import { saveWithKeys } from './save-with-keys.ts';
 
@@ -48,8 +47,6 @@ function transactionCookie(redirectUri: string | undefined, state: string, maxAg
 }
 
 const NOT_SET_UP = 'Single sign-on is not switched on here.';
-const SECRET_ELSEWHERE = 'The client secret was saved for another address of the sign-in service. Enter it again.';
-const SECRET_NOT_KEPT = 'The client secret was for the former address, so it was removed. Enter the new one if you have one.';
 
 const escaped = (text: string): string => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
 
@@ -132,10 +129,6 @@ function readStoredConfig(sink: DaemonContext['sink']): StoredOidcConfig | null 
   return StoredOidcConfigSchema.safeParse(raw).data ?? null;
 }
 
-/** Under which name the client secret is stored, and the provider it is used at. */
-export const oidcSecretPlace = (sink: DaemonContext['sink']): Record<string, string | undefined> =>
-  ({ [OIDC_CLIENT_SECRET_KEY]: readStoredConfig(sink)?.issuerUrl });
-
 function constantTimeEqualUtf8(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
   const bufB = Buffer.from(b, 'utf8');
@@ -205,14 +198,6 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     }))
     .sort((a, b) => (b.revokedAt - a.revokedAt) || a.userId.localeCompare(b.userId));
 
-  /** Whether the stored client secret was saved for this provider; `former` is the one it was used at until now. */
-  const isSecretFor = (issuerUrl: string, former = issuerUrl): boolean =>
-    isAtServerOf(issuerUrl, daemon.secrets.savedFor(OIDC_CLIENT_SECRET_KEY) ?? former);
-
-  /** The secret of another provider is not sent to this one. */
-  const secretProblem = (cfg: StoredOidcConfig): string | undefined =>
-    daemon.secrets.get(OIDC_CLIENT_SECRET_KEY) && !isSecretFor(cfg.issuerUrl) ? SECRET_ELSEWHERE : undefined;
-
   const getOidcService = async (): Promise<{ readonly service: OidcSsoService; readonly config: StoredOidcConfig } | null> => {
     const cfg = readStoredConfig(daemon.sink);
     if (!cfg || !cfg.enabled) {
@@ -227,7 +212,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     const { OidcSsoService: OidcSsoServiceCtor } = await import('@goodvibes/mod-remote-access');
     const svc = new OidcSsoServiceCtor(cfg, {
       secrets: {
-        get: (key) => (secretProblem(cfg) ? undefined : daemon.secrets.get(key)),
+        get: (key) => daemon.secrets.get(key),
         set: (key, value) => {
           if (key === OIDC_CLIENT_SECRET_KEY) {
             daemon.secrets.set('oidc.clientSecret', value, 'daemon-needed');
@@ -377,8 +362,6 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     if (badRelay) return withCors(badRelay);
     const active = await getOidcService();
     if (!active) return withCors(notSignedIn(req, url, 'OIDC_NOT_CONFIGURED', NOT_SET_UP, 404));
-    const problem = secretProblem(active.config);
-    if (problem) return withCors(notSignedIn(req, url, 'OIDC_START_FAILED', problem, 409));
     try {
       const started = await active.service.beginAuthorization();
       const maxAgeSec = Math.max(60, Math.floor(OIDC_TRANSACTION_TTL_MS / 1000));
@@ -550,7 +533,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     if (badRelay) return withCors(badRelay);
     const cookieId = daemon.auth.readCookieValue(req, 'gv_session');
     if (cookieId && !isAllowedForRequest(true)) {
-      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: NOT_ITS_ADDRESS }, { status: 403 }));
     }
     if (cookieId) daemon.auth.endBrowserSession(cookieId);
     const secureAttr = isCookieForHttps ? '; Secure' : '';
@@ -583,7 +566,6 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           };
         }
         const openStatus = computeOidcOpenAllowlistStatus(cfg);
-        const problem = secretProblem(cfg);
         return {
           configured: true,
           enabled: cfg.enabled,
@@ -600,8 +582,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           ...(cfg.requireEmailVerified !== undefined ? { requireEmailVerified: cfg.requireEmailVerified } : {}),
           openToAllVerifiedAccounts: openStatus.openToAllVerifiedAccounts,
           ...(openStatus.warning ? { warning: openStatus.warning } : {}),
-          hasClientSecret: hasClientSecret && !problem,
-          ...(problem ? { secretProblem: problem } : {}),
+          hasClientSecret,
           revokedUsersCount: revoked.length,
           ...(canReadRevokedList ? { revokedUsers: revoked } : {}),
         };
@@ -659,14 +640,11 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
         const { OidcSsoService: OidcSsoServiceCtor } = await import('@goodvibes/mod-remote-access');
         new OidcSsoServiceCtor(cfg, { nowFn: daemon.clockNow });
 
-        const stored = daemon.secrets.get(OIDC_CLIENT_SECRET_KEY);
-        const typed = p.clientSecret?.trim();
-        const isElsewhere = stored !== undefined && !isSecretFor(cfg.issuerUrl, prevCfg?.issuerUrl);
-        const secret = p.clearClientSecret ? null : typed || (isElsewhere ? null : stored);
+        const secret = p.clearClientSecret ? null : p.clientSecret?.trim() || undefined;
         saveWithKeys(
           daemon.sink.db,
           () => daemon.sink.setSetting(OIDC_CONFIG_SETTING_KEY, cfg),
-          () => daemon.secrets.setAll({ [OIDC_CLIENT_SECRET_KEY]: secret }, cfg.issuerUrl),
+          () => daemon.secrets.setAll({ [OIDC_CLIENT_SECRET_KEY]: secret }),
         );
         cachedService = null;
         cachedConfigJson = '';
@@ -725,8 +703,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           ...(cfg.allowedEmailDomains ? { allowedEmailDomains: cfg.allowedEmailDomains } : {}),
           openToAllVerifiedAccounts: openStatus.openToAllVerifiedAccounts,
           ...(openStatus.warning ? { warning: openStatus.warning } : {}),
-          hasClientSecret: Boolean(secret),
-          ...(isElsewhere && !typed && !p.clearClientSecret ? { secretProblem: SECRET_NOT_KEPT } : {}),
+          hasClientSecret: Boolean(daemon.secrets.get(OIDC_CLIENT_SECRET_KEY)?.trim()),
         };
       },
     });

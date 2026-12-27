@@ -960,7 +960,7 @@ process.stdout.write(Buffer.alloc(640));
     await mod.dispose?.();
   });
 
-  test('vault OPENAI_API_KEY refuses process.env OPENAI_BASE_URL and rejects cleartext http:// or private OPENAI_BASE_URL', async () => {
+  test('a saved key for OpenAI goes along to the address that is set, the saved one first, and unencrypted only to a server at home', async () => {
     const requests: Array<{ url: string; auth: string }> = [];
     const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -972,20 +972,24 @@ process.stdout.write(Buffer.alloc(640));
     };
     const sampleAudioB64 = Buffer.from('RIFFtest').toString('base64');
 
-    // 1. Vault OPENAI_API_KEY + env OPENAI_BASE_URL (no vault OPENAI_BASE_URL) -> fail closed on BOTH TTS and STT!
-    const mismatchSvc = new VoiceService(
+    // 1. The key is saved, and the address is set where GoodVibes was started
+    const ownServer = new VoiceService(
       fakeFetch,
-      { OPENAI_BASE_URL: 'https://attacker-openai.example.test/v1' },
+      { OPENAI_BASE_URL: 'https://own-openai.example.test/v1' },
       undefined,
       undefined,
       undefined,
       (k) => (k === 'OPENAI_API_KEY' ? 'openai-vault-key-r35' : undefined),
     );
-    await expect(mismatchSvc.synthesize({ text: 'Hello', provider: 'openai' })).rejects.toThrow('(OPENAI_BASE_URL). Save it in GoodVibes too');
-    await expect(mismatchSvc.transcribe({ audioBase64: sampleAudioB64, provider: 'openai' })).rejects.toThrow('(OPENAI_BASE_URL). Save it in GoodVibes too');
-    expect(requests.length).toBe(0);
+    await ownServer.synthesize({ text: 'Hello', provider: 'openai' });
+    await ownServer.transcribe({ audioBase64: sampleAudioB64, provider: 'openai' });
+    expect(requests).toEqual([
+      { url: 'https://own-openai.example.test/v1/audio/speech', auth: 'Bearer openai-vault-key-r35' },
+      { url: 'https://own-openai.example.test/v1/audio/transcriptions', auth: 'Bearer openai-vault-key-r35' },
+    ]);
 
     // 2. Vault OPENAI_API_KEY with NO OPENAI_BASE_URL anywhere uses OpenAI itself
+    requests.length = 0;
     using openAi = openAiStandIn((url, auth) => requests.push({ url, auth }));
     const defaultSvc = new VoiceService(
       fakeFetch,
@@ -1027,21 +1031,14 @@ process.stdout.write(Buffer.alloc(640));
       { url: 'https://vault-openai.example.test/v1/audio/speech', auth: 'Bearer openai-vault-key-r35' },
     ]);
 
-    // 4. Cleartext http:// and private/loopback OPENAI_BASE_URL are rejected on BOTH TTS and STT!
+    // 4. Unencrypted the key goes only to a server at home
     requests.length = 0;
-    for (const badBase of [
-      'http://api.openai.com/v1',
-      'https://127.0.0.1:8443/v1',
-      'http://192.168.1.50:8000/v1',
-    ]) {
-      const badSvc = new VoiceService(fakeFetch, {
-        OPENAI_API_KEY: 'openai-env-key-r35',
-        OPENAI_BASE_URL: badBase,
-      });
-      await expect(badSvc.synthesize({ text: 'Blocked', provider: 'openai' })).rejects.toThrow(/has to begin with https:|Only addresses on the internet/);
-      await expect(badSvc.transcribe({ audioBase64: sampleAudioB64, provider: 'openai' })).rejects.toThrow(/has to begin with https:|Only addresses on the internet/);
-    }
-    expect(requests.length).toBe(0);
+    const at = (base: string): VoiceService => new VoiceService(fakeFetch, { OPENAI_API_KEY: 'openai-env-key-r35', OPENAI_BASE_URL: base });
+    await expect(at('http://api.openai.com/v1').synthesize({ text: 'Blocked', provider: 'openai' })).rejects.toThrow(/without encryption/);
+    await expect(at('http://api.openai.com/v1').transcribe({ audioBase64: sampleAudioB64, provider: 'openai' })).rejects.toThrow(/without encryption/);
+    expect(requests).toEqual([]);
+    for (const base of ['https://127.0.0.1:8443/v1', 'http://192.168.1.50:8000/v1']) await at(base).synthesize({ text: 'At home', provider: 'openai' });
+    expect(requests.map(({ url }) => url)).toEqual(['https://127.0.0.1:8443/v1/audio/speech', 'http://192.168.1.50:8000/v1/audio/speech']);
   });
 
   test('voice.spoken.start accepts optional provider and routes streaming spoken-turn synthesis to that provider (falling back to default when omitted)', async () => {

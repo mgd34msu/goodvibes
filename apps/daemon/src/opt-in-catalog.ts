@@ -14,7 +14,6 @@ import {
   whyNotRead,
   type GoodVibesModule,
   type HookRunWatcher,
-  type KeyPlaces,
   type ModuleContext,
   type ModuleManifest,
   type PermissionMode,
@@ -32,7 +31,7 @@ import type { BrowserController, SavedTexts } from '@goodvibes/mod-browser';
 import type { ChannelInboundMessage, ChannelManager } from '@goodvibes/mod-channels';
 import type { ForgejoService } from '@goodvibes/forge-forgejo';
 import type { GitLabForgeService } from '@goodvibes/forge-gitlab';
-import type { CiCheckRun, CiForgeKind, CiRepairSessions, CiWatchService, CiWatchTarget, FailureVerdict, ForgeCheckFetcher, ReportedFailure } from '@goodvibes/mod-ci-watch';
+import type { CiCheckRun, CiForgeKind, CiRef, CiRepairSessions, CiWatchService, CiWatchTarget, FailureVerdict, ForgeCheckFetcher, ReportedFailure } from '@goodvibes/mod-ci-watch';
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type {
@@ -55,7 +54,7 @@ import type {
   PowerSleepEdgeEvent,
 } from '@goodvibes/mod-power';
 import type { NoticeHooks, RemoteAccessService } from '@goodvibes/mod-remote-access';
-import type { ScheduleRecord, ScheduleRunContext } from '@goodvibes/mod-schedules';
+import type { ScheduleRecord, ScheduleRunContext, ScheduleSwitches } from '@goodvibes/mod-schedules';
 import type { SkillRegistry } from '@goodvibes/mod-skills';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
 import type { VoiceService } from '@goodvibes/mod-voice';
@@ -349,16 +348,15 @@ export function createDefaultOptInCatalog(deps: {
   readonly whyModelFails?: (() => string | undefined) | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-  readonly secretPort?: (KeyPlaces & {
+  readonly secretPort?: {
     get(key: string): string | undefined;
-    set(key: string, value: string, isFor?: string): void;
+    set(key: string, value: string): void;
     setAll(changes: SecretChanges): void;
     delete(key: string): boolean;
     has?(key: string): boolean;
-  }) | undefined;
+  } | undefined;
   readonly secretsStore?: (OnePasswordSecretRefRegistry & {
     list?: (() => readonly { readonly key: string }[]) | undefined;
-    savedFor?: ((key: string) => string | undefined) | undefined;
     resolveRef?: ((refOrEnvKey: string, env?: Readonly<Record<string, string | undefined>>) => string | undefined) | undefined;
     resolveRefAsync?: ((refOrEnvKey: string, env?: Readonly<Record<string, string | undefined>>) => Promise<string | undefined>) | undefined;
     resolveSecretStringAsync?: ((raw: string, options?: { readonly isStillThere?: (() => boolean) | undefined }) => Promise<string | undefined>) | undefined;
@@ -377,6 +375,8 @@ export function createDefaultOptInCatalog(deps: {
   /** The same for logs, traces and support bundles, where the names of the user's own servers can be read. */
   readonly getSecretsForLogs?: (() => readonly string[]) | undefined;
   readonly onScheduleDue?: ((schedule: ScheduleRecord, ctx?: ScheduleRunContext) => Promise<void> | void) | undefined;
+  readonly onSchedulesReady?: ((schedules: ScheduleSwitches | null) => void) | undefined;
+  readonly onSchedulesChanged?: (() => void) | undefined;
   readonly getTimeZone?: (() => string | undefined) | undefined;
   readonly onWatcherChanges?: ((changes: readonly WatcherChange[]) => Promise<void> | void) | undefined;
   readonly onWatchersReady?: ((registry: WatcherRegistry | null) => void) | undefined;
@@ -483,10 +483,6 @@ export function createDefaultOptInCatalog(deps: {
   readonly githubForge?: GitHubForgeService | undefined;
   readonly findRepository?: RepositoryFinder | undefined;
   readonly forgeAddresses?: (() => ForgeAddresses) | undefined;
-  /** For which server a stored token or password is. Refuses while another password manager has not given its address. */
-  readonly serverOfToken?: ((key: string) => string | undefined) | undefined;
-  /** The same for where there is time to wait for that one. */
-  readonly serverOfTokenAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly emailPollIntervalMs?: number | undefined;
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
   readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
@@ -624,15 +620,13 @@ export function createDefaultOptInCatalog(deps: {
     return undefined;
   };
   /** The tokens of the forges and the trackers. */
-  const savedTokens = { vaultSecretResolver, hasVaultKey, savedFor: deps.serverOfToken };
+  const savedTokens = { vaultSecretResolver, hasVaultKey };
   const resolvedSecretPort = deps.secretPort
     ? {
         get: vaultSecretResolver,
         getAsync: vaultSecretResolverAsync,
-        set: (key: string, value: string, isFor?: string): void => { deps.secretPort!.set(key, value, isFor); },
+        set: (key: string, value: string): void => { deps.secretPort!.set(key, value); },
         setAll: (changes: SecretChanges): void => { deps.secretPort!.setAll(changes); },
-        savedFor: (key: string): string | undefined => deps.secretPort!.savedFor?.(key),
-        noteFor: (places: Parameters<NonNullable<KeyPlaces['noteFor']>>[0]): void => { deps.secretPort!.noteFor?.(places); },
         delete: (key: string): boolean => deps.secretPort!.delete(key),
         ...(deps.secretPort.has ? { has: (key: string): boolean => deps.secretPort!.has!(key) } : {}),
       }
@@ -804,6 +798,8 @@ export function createDefaultOptInCatalog(deps: {
     entry('mod-schedules', async () => {
       const { createSchedulesModule } = await import('@goodvibes/mod-schedules');
       return createSchedulesModule(deps.db, {
+        onReady: deps.onSchedulesReady,
+        onChanged: deps.onSchedulesChanged,
         onDue: deps.onScheduleDue,
         resolveProject: deps.resolveProject,
         getTimeZone: deps.getTimeZone,
@@ -929,7 +925,7 @@ export function createDefaultOptInCatalog(deps: {
         await keysFor(forge);
         return { means: await (await forgejoService()).meaningOfFailedJob(owner, repo, check.detailsUrl) };
       };
-      const newestCommit = async ({ forge, owner, repo, ref, prNumber }: CiWatchTarget): Promise<string | undefined> => {
+      const newestCommit = async ({ forge, owner, repo, ref, prNumber }: CiRef): Promise<string | undefined> => {
         // GitLab names the commit with the pipelines that decide.
         if (forge === 'gitlab') return undefined;
         await keysFor(forge);
@@ -1144,8 +1140,6 @@ export function createDefaultOptInCatalog(deps: {
         outsideKey,
         onOutsideKeys: deps.onOutsideKeys,
         secretStore: resolvedSecretPort,
-        serverOfToken: deps.serverOfToken,
-        serverOfTokenAsync: deps.serverOfTokenAsync,
         env: process.env,
         taintLedger: deps.taintLedger,
         judgmentPort: deps.judgmentPort,
@@ -1177,7 +1171,6 @@ export function createDefaultOptInCatalog(deps: {
         outsideKey,
         onOutsideKeys: deps.onOutsideKeys,
         secretStore: resolvedSecretPort,
-        serverOfToken: deps.serverOfTokenAsync,
         exposure: deps.exposure,
         taintLedger: deps.taintLedger,
         isNonOwnerSession: deps.isNonOwnerSession,
@@ -1211,7 +1204,6 @@ export function createDefaultOptInCatalog(deps: {
             device: () => passkeyHolder(requestPrincipalStorage.getStore()),
             hasOnlyItsOwn: () => isRestrictedDevicePrincipal(requestPrincipalStorage.getStore()),
           },
-          deps.serverOfTokenAsync,
           outsideKey,
         );
         deps.onVoiceReady?.(service);
@@ -1248,7 +1240,6 @@ export function createDefaultOptInCatalog(deps: {
           vaultSecretResolverAsync,
           outsideKey,
           secretStore: resolvedSecretPort,
-          serverOfToken: deps.serverOfTokenAsync,
           db: deps.db,
           isKnownSession: resolveEffectiveIsKnownSession(),
         }),
@@ -1804,7 +1795,7 @@ export function createDefaultOptInCatalog(deps: {
     entry('secrets-1password', async () => {
       const { createOnePasswordModule, OnePasswordService } = await import('@goodvibes/secrets-1password');
       const inner = createOnePasswordModule(
-        new OnePasswordService(undefined, process.env, { vaultSecretResolver, listVaultKeys, serverOfToken: deps.serverOfToken }),
+        new OnePasswordService(undefined, process.env, { vaultSecretResolver, listVaultKeys }),
         deps.secretsStore ? { secretsStore: deps.secretsStore } : undefined,
       );
       return {

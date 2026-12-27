@@ -8,6 +8,7 @@ import {
 } from '@goodvibes/client-runtime';
 import type { Asker } from '../lib/asking-in-turn.ts';
 import { calendarFiles, saveCalendarFile, useCalendarFile } from '../lib/calendar-file.ts';
+import { firstWeekday } from '../lib/first-weekday.ts';
 import type { OwnChanges } from '../lib/own-changes.ts';
 import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
@@ -23,10 +24,14 @@ import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 
 const NOTES_CHARS = 300;
+const WEEKDAYS = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
 const NOTHING_SEEN: CalendarStretch = { events: [], isPartial: false, notRead: [] };
 
 const isInvitation = ({ attendees = [] }: CalendarEvent): boolean => attendees.length > 0;
-const monthName = (date: Date): string => date.toLocaleString(undefined, { month: 'long', year: 'numeric' });
+/** The months here are the Gregorian ones. Persian writes its dates in a calendar whose months begin on other days. */
+const monthName = (date: Date): string => date.toLocaleString(undefined, {
+  month: 'long', year: 'numeric', ...(new Intl.DateTimeFormat().resolvedOptions().calendar === 'persian' ? { calendar: 'gregory' } : {}),
+});
 /** None of this is shown while the calendar is off, so once it is here again, that it was off is out of date. */
 const whileOn = (reading: Reading | undefined): Reading | undefined => (reading?.isOff ? undefined : reading);
 
@@ -35,12 +40,13 @@ function MonthGrid({ first, events }: { readonly first: Date; readonly events: r
   const year = first.getFullYear();
   const month = first.getMonth();
   const daysInMonth = new Date(year, month + 1, 0).getDate();
-  const cells: Array<number | null> = [...Array<null>(first.getDay()).fill(null), ...Array.from({ length: daysInMonth }, (_, i) => i + 1)];
+  const begins = firstWeekday();
+  const cells: Array<number | null> = [...Array<null>((first.getDay() - begins + 7) % 7).fill(null), ...Array.from({ length: daysInMonth }, (_, i) => i + 1)];
   const eventDays = new Set(events.filter((ev) => !ev.cancelled).flatMap((ev) => eventDaysInMonth(ev, year, month)));
   const isCurrentMonth = year === now.getFullYear() && month === now.getMonth();
   return (
     <div className="gv-cal-grid">
-      {['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((dow) => (
+      {[...WEEKDAYS.slice(begins), ...WEEKDAYS.slice(0, begins)].map((dow) => (
         <div key={dow} className="gv-cal-head">{dow}</div>
       ))}
       {cells.map((day, idx) => (
@@ -180,8 +186,8 @@ export function CalendarEvents({ client, isConnected, own, changes, news, accoun
           <button type="button" className="gv-btn" aria-label="Month before" onClick={() => setMonthOffset((o) => o - 1)}>←</button>
           <button type="button" className="gv-btn" onClick={() => setMonthOffset(0)}>Today</button>
           <button type="button" className="gv-btn" aria-label="Month after" onClick={() => setMonthOffset((o) => o + 1)}>→</button>
-          <button type="button" className={`gv-btn ${view === 'month' ? 'gv-btn-accent' : ''}`} onClick={() => setView('month')}>Month</button>
-          <button type="button" className={`gv-btn ${view === 'agenda' ? 'gv-btn-accent' : ''}`} onClick={() => setView('agenda')}>Agenda</button>
+          <button type="button" className={`gv-btn ${view === 'month' ? 'gv-btn-accent' : ''}`} aria-pressed={view === 'month'} onClick={() => setView('month')}>Month</button>
+          <button type="button" className={`gv-btn ${view === 'agenda' ? 'gv-btn-accent' : ''}`} aria-pressed={view === 'agenda'} onClick={() => setView('agenda')}>Agenda</button>
           <button type="button" className="gv-btn" disabled={file?.isReading} onClick={() => { if (client) void saveCalendarFile(client, onNotify); }}>Export as .ics File</button>
         </div>
       </div>

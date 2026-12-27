@@ -69,12 +69,13 @@ function orNone<T>(read: () => readonly T[]): readonly T[] {
 const childrenOnLinux = (pid: number): readonly number[] => orNone(() => readdirSync(`/proc/${pid}/task`))
   .flatMap((thread) => orNone(() => readFileSync(`/proc/${pid}/task/${thread}/children`, 'latin1').split(' ').filter(Boolean).map(Number)));
 
-/** The numbers of all that runs below a process at this moment. */
-export function numbersBelow(pid: number): readonly number[] {
-  const below = [pid];
+/** The numbers of all that runs below these processes at this moment, without themselves. What was started comes after what started it. */
+export function numbersBelow(...pids: readonly number[]): readonly number[] {
+  const all = new Set(pids);
+  const own = all.size;
   // It grows on the way.
-  for (const one of below) below.push(...(process.platform === 'darwin' ? childrenOnMac(one) : childrenOnLinux(one)));
-  return below.slice(1);
+  for (const one of all) for (const child of process.platform === 'darwin' ? childrenOnMac(one) : childrenOnLinux(one)) all.add(child);
+  return [...all].slice(own);
 }
 
 /**

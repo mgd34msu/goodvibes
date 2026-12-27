@@ -27,6 +27,7 @@ import {
   findNoForkCmdSubCloseUncached,
   type CommandScanCallbacks,
 } from './delimiter-command-scan.ts';
+import { leaveArray } from './here-documents.ts';
 
 
 export function matchNamedFdPrefixLength(
@@ -332,7 +333,6 @@ export function findArrayLiteralClose(input: string, openParenIndex: number): nu
   if (input[openParenIndex] !== '(') return -1;
   const memo = getParenMemo(input);
   const remainingCloses = getCloseParensRemaining(memo);
-  if (remainingCloses[openParenIndex + 1]! < 1) return -1;
   const scanLimit = Math.max(65_536, input.length * 8);
   if (memo.balancedScanBudgetExceeded || memo.balancedScanSteps > scanLimit) {
     memo.balancedScanBudgetExceeded = true;
@@ -340,6 +340,10 @@ export function findArrayLiteralClose(input: string, openParenIndex: number): nu
   }
   let arrDepth = 1;
   let arrAtWordStart = true;
+  /** Something can't stand in an array. */
+  let isBroken = false;
+  /** The end of the index in front of a value, `[1<<2]=`. */
+  let indexUntil = -1;
   let i = openParenIndex + 1;
   while (i < input.length && arrDepth > 0) {
     memo.balancedScanSteps += 1;
@@ -347,10 +351,18 @@ export function findArrayLiteralClose(input: string, openParenIndex: number): nu
       memo.balancedScanBudgetExceeded = true;
       return -1;
     }
-    if (arrDepth > remainingCloses[i]!) return -1;
+    // It never closes. Whether it breaks off before that still counts.
+    if (arrDepth > remainingCloses[i]! && (isBroken || arrDepth > 1)) return -1;
     const acont = lineContinuationLength(input, i);
     if (acont > 0) { i += acont; continue; }
     const ach = input[i]!;
+    if (!isBroken && arrDepth === 1 && i > indexUntil) {
+      if (ach === '[' && arrAtWordStart) indexUntil = input.indexOf(']', i);
+      else if (';&|'.includes(ach) || (ach === '(' ? !'@+*?!<>'.includes(input[i - 1]!) : '<>'.includes(ach) && input[i + 1] !== '(')) {
+        isBroken = true;
+        leaveArray(input, openParenIndex, i, memo);
+      }
+    }
     if (ach === '#' && arrAtWordStart) {
       const nl = input.indexOf('\n', i);
       if (nl < 0) return -1;

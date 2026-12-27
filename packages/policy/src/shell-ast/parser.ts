@@ -73,6 +73,8 @@ export interface ParseShellResult {
   readonly ok: true;
   readonly ast: ShellNode | null;
   readonly truncated: boolean;
+  /** Where it is read as other commands, see `otherReadings`. */
+  readonly endsOtherwise: 'in bash' | 'in ksh' | undefined;
   /** The input without its line continuations, which each word's `at` counts in. */
   readonly text: string;
 }
@@ -80,6 +82,8 @@ export interface ParseShellResult {
 export interface ParseShellFailure {
   readonly ok: false;
   readonly reason: 'too-deep' | 'node-limit' | 'truncated';
+  /** Where it is read as other commands, see `otherReadings`. */
+  readonly endsOtherwise: 'in bash' | 'in ksh' | undefined;
   /** With `readsWhatRuns` or `readsUnclosed`: the commands a shell carries out before it comes to what can't be read. */
   readonly runs?: ShellNode | undefined;
 }
@@ -107,9 +111,9 @@ function parse(input: string, options: ParseOptions | undefined): ParseShellResu
   const maxNodes = Math.max(32, options?.maxNodes ?? MAX_SHELL_AST_NODES);
   const readsUnclosed = options?.readsUnclosed === true;
   const tellsWhatRuns = readsUnclosed || options?.readsWhatRuns === true;
-  const { tokens: allTokens, truncated, readable, isTooDeep, text } = tokenizeShell(input, maxNodes * 4);
+  const { tokens: allTokens, truncated, readable, isTooDeep, endsOtherwise, text } = tokenizeShell(input, maxNodes * 4);
   if (truncated && !tellsWhatRuns) {
-    return { ok: false, reason: 'truncated' };
+    return { ok: false, reason: 'truncated', endsOtherwise };
   }
   const tokens = truncated && !readsUnclosed ? allTokens.slice(0, readable) : allTokens;
   /** The list that isn't part of anything, and how many of its commands end with their line. A shell carries those out before it reads on. */
@@ -192,8 +196,8 @@ function parse(input: string, options: ParseOptions | undefined): ParseShellResu
       let ends = pos >= tokens.length;
       for (; last >= 0; last -= 1) {
         const before = tokens[last]!;
-        if (before.kind !== 'op' || before.op !== '\n') break;
-        ends = true;
+        if (before.kind !== 'op' || (before.op !== '\n' && before.op !== ';')) break;
+        ends ||= before.op === '\n';
       }
       const operator = last >= 0 ? tokens[last]! : undefined;
       // After one of these the command goes on in the next line.
@@ -768,8 +772,9 @@ function parse(input: string, options: ParseOptions | undefined): ParseShellResu
     return {
       ok: false,
       reason: truncated && !(readsUnclosed && failReason) ? cutBy : failReason ?? 'truncated',
+      endsOtherwise,
       ...(tellsWhatRuns && runs ? { runs } : {}),
     };
   }
-  return { ok: true, ast, truncated: false, text };
+  return { ok: true, ast, truncated: false, endsOtherwise, text };
 }

@@ -98,7 +98,7 @@ function withCommand(req: PolicyRequest, change: (written: string) => string): P
 
 function readText(command: string, cwd: string | undefined, values: ReadonlyMap<string, string>, depth: number, room: Reading['room']): string {
   const parsed = depth > 4 || !REPLACEABLE_RE.test(command) ? undefined : parseCommandASTBounded(command);
-  if (!parsed?.ok || !parsed.ast) return command;
+  if (!parsed?.ok || !parsed.ast || parsed.endsOtherwise === 'in bash') return command;
   const { text } = parsed;
   const words = { text, named: new Map<string, number>() };
   const r: Reading = {
@@ -485,7 +485,7 @@ function readLoopHeader(header: readonly ShellWord[], r: Reading): void {
   const call = words.length === 1 ? /^\$\(([\s\S]*)\)$/.exec(first.raw)?.[1] : undefined;
   if (call !== undefined) {
     const parsed = parseCommandASTBounded(call);
-    if (!parsed.ok || !parsed.ast) return;
+    if (!parsed.ok || !parsed.ast || parsed.endsOtherwise === 'in bash') return;
     const parts = parsed.ast.kind === 'pipeline' ? parsed.ast.commands : [parsed.ast];
     if (/^\s*seq(?: +\d+){1,3}\s*$/.test(call) || listsProjectFiles(parts, { ...r, edits: new Map() })) standsFor(name.raw, 'x', r);
     return;

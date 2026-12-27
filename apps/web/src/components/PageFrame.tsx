@@ -83,7 +83,8 @@ function Frame({ html, title, frameRef, onLoad, onLeft, className, style, panelI
       key={isKept ? 'kept' : 'fetched'}
       ref={(frame) => {
         // There is none while another tab is shown, but the page is still there
-        if (frame) ownRef.current = frame;
+        if (!frame) return;
+        ownRef.current = frame;
         if (frameRef) frameRef.current = frame;
       }}
       title={title}

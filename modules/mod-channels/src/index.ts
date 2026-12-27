@@ -31,6 +31,7 @@ import {
   type OwnMessages, type SeenOnNtfy,
 } from './missed-messages.ts';
 import { hasArrivedInDiscord, hasArrivedInSlack, hasArrivedOnNtfy, SLACK_MESSAGE, type Asked } from './arrived.ts';
+import { channelInWords, channelNamed, type NamedChannel } from './named-channel.ts';
 import { AGAIN_AFTER_MS, deliver, pause, type Delivery, type DeliveryOptions, type Route, type Sent } from './outgoing.ts';
 import { errorText, lookedUp, movedText, noAnswerOf, noneSaved, refusalOf, refusalSaid, serviceName } from './refusals.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
@@ -980,6 +981,12 @@ export class ChannelManager implements MessageTaker {
       ];
       default: return [];
     }
+  }
+
+  /** The channel that an agent names, or what to tell it when that is not one of them. */
+  channelCalled(name: string): NamedChannel | string {
+    const rows = this.db.query<Omit<NamedChannel, 'enabled'> & { readonly enabled: number }, []>('SELECT id, kind, label, enabled FROM mod_channel_profiles ORDER BY created_at, id').all();
+    return channelNamed(rows.map((row) => ({ ...row, enabled: row.enabled === 1 })), name);
   }
 
   private named(id: string): { readonly id: string; readonly label: string } {
@@ -4006,18 +4013,24 @@ export function createChannelsModule(
       });
       ctx.registerTool?.({
         name: 'channel_send',
-        description: 'Send a message through an enabled GoodVibes messaging channel (Slack, Discord, Telegram, WhatsApp, ntfy, Home Assistant, Webhook, Matrix, Teams, Mattermost, IRC).',
+        description: 'Send a message through a messaging channel of the user (Slack, Discord, Telegram, WhatsApp, ntfy, Home Assistant, Webhook, Matrix, Teams, Mattermost, IRC).',
         riskClass: 'network',
-        inputSchema: z.object({ channelId: z.string().min(1), text: z.string().min(1).describe('Of any length. A long text arrives as several messages.') }),
-        activityLabel: (input) => `Sending message to channel ${(input as { channelId?: string }).channelId ?? ''}`,
+        inputSchema: z.object({
+          channel: z.string().trim().min(1).describe('What the user calls the channel, or its service when there is only one of it, such as "telegram". When none fits, the answer lists the channels.'),
+          text: z.string().min(1).describe('Of any length. A long text arrives as several messages.'),
+        }),
+        activityLabel: (input) => `Sending a message to ${(input as { channel?: string } | undefined)?.channel ?? 'a channel'}`,
         execute: async (input, toolCtx) => {
           const { refusal } = chatFor(toolCtx?.sessionId?.trim() || undefined);
           if (refusal !== undefined) return { output: refusal, isError: true };
-          const p = input as { channelId: string; text: string };
-          const { delivered, error, isStopped } = await getManager().send(p.channelId, p.text, { stop: toolCtx?.signal });
-          if (delivered) return { output: `Delivered to ${p.channelId}`, isError: false };
+          const p = input as { channel: string; text: string };
+          const channel = getManager().channelCalled(p.channel);
+          if (typeof channel === 'string') return { output: channel, isError: true };
+          const name = channelInWords(channel);
+          const { delivered, error, isStopped } = await getManager().send(channel.id, p.text, { stop: toolCtx?.signal });
+          if (delivered) return { output: `Delivered to ${name}.`, isError: false };
           const kept = 'What did not arrive is kept in GoodVibes, where the user can send it again, so do not send it once more.';
-          return { output: `Not delivered to ${p.channelId}: ${error}${isStopped ? '' : ` ${kept}`}`, isError: true };
+          return { output: `Not delivered to ${name}: ${error}${isStopped ? '' : ` ${kept}`}`, isError: true };
         },
       });
     },

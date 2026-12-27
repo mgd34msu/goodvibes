@@ -315,6 +315,8 @@ export interface WalkContext {
   noteUnread(reason: string): void;
   noteTooDeep(reason: string): void;
   consumeWalkStep(): boolean;
+  /** So much work is done or comes now, counted in steps. Where nothing may take long, too much of it ends the walk. */
+  noteWork(steps: number): void;
   walkText(text: string, state: WalkState, depth: number, pipedStdin?: boolean): void;
   walkNode(node: ShellNode, state: WalkState, depth: number, pipedStdin?: boolean): void;
   walkProgramWords(

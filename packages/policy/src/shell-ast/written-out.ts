@@ -90,8 +90,8 @@ export interface CarriedOut {
  * has to be checked as a whole afterwards counts for more, each only once.
  */
 const MAX_STEPS = 80_000;
-/** One that starts a script. Those that take longer than that would take far longer still, and are gone through as a whole. */
-const STEPS_FOR_A_SCRIPT = 30_000;
+/** One that starts a script. What takes longer than that is gone through as a whole, which costs less, and what was done until then is lost. */
+const STEPS_FOR_A_SCRIPT = 5_000;
 /** No script of more characters comes to its end that way, so that isn't tried. */
 const LONGEST_IN_STEPS = 100_000;
 const CHARS_A_STEP = 200;
@@ -2626,6 +2626,8 @@ class Reader {
 /** What stands for a function or a text that is carried out: how everybody comes to it, and what comes of it. */
 interface ForEverybody {
   start: World;
+  /** The arguments and inputs that somebody came to it with. */
+  readonly came: Set<string>;
   end: World | undefined;
   round: number;
   isOpen: boolean;
@@ -2636,7 +2638,7 @@ interface Calls {
   readonly each: Set<string>;
 }
 /** A function is gone through for so many different calls by itself. */
-const CALLS_APART = 32;
+const CALLS_APART = 8;
 
 /** What one place of the command puts into a file: in this round and in the one before. */
 interface Piece {
@@ -2915,9 +2917,14 @@ class AllAtOnce extends Reader {
     const calls = this.calls.get(name) ?? { open: 0, each: new Set<string>() };
     this.calls.set(name, calls);
     const key = this.partFor(name, calls, world.args ?? []);
-    const own = this.everybody.get(key) ?? { start: world, end: undefined, round: 0, isOpen: false };
+    const own = this.everybody.get(key) ?? { start: world, came: new Set<string>(), end: undefined, round: 0, isOpen: false };
     this.everybody.set(key, own);
     const start = this.ofBothBeginnings(own.start, Object.assign(world.copy(), { printed: '', isHeard: world.isHeard || own.start.isHeard, atEnd: [] }));
+    const { args, input, inputPath } = own.start;
+    const came = [world.input ?? UNSET, world.inputPath ?? UNSET, ...world.args ?? [UNSET]].join('\0');
+    // It stands for that already. Put together once more it could come out otherwise, and that would never end.
+    if (own.came.has(came)) Object.assign(start, { args, input, inputPath });
+    own.came.add(came);
     start.variables = start.variables.onlyThese(SET_LAST);
     const sets = this.setsOf(key);
     const isKnown = own.round > 0 && own.start.isHeard === start.isHeard && isSameStart(own.start, start, SET_LAST);

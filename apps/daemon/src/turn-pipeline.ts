@@ -332,6 +332,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     runPreSessionHooks,
     markTriggerOrigin,
     isTriggerOrigin,
+    markAnsweredByUser,
+    isUnattended,
     markDelegatedChild,
     releaseDelegatedChild,
     deleteSessionProvenance,
@@ -356,9 +358,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
   /** How much a model of GoodVibes' own agent takes, in tokens. */
   const windowOf = (model: string | undefined): number | undefined => daemon.nativeDriver?.contextWindows.resolve(model ?? 'default').tokens;
-
-  const isAutonomousSession = (sid: string): boolean =>
-    isTriggerOrigin(sid) && !engine.isSessionInteractiveOwner(sid);
 
   const narrowSessionCeiling = (
     sessionId: string,
@@ -594,9 +593,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           policy.taintLedger.inherit(req.parentSessionId, child.id);
           if (isTriggerOrigin(req.parentSessionId)) {
             markTriggerOrigin(child.id, req.parentSessionId);
-          }
-          if (engine.isSessionInteractiveOwner(req.parentSessionId)) {
-            engine.setSessionInteractiveOwner(child.id, true);
           }
         }
         narrowSessionCeiling(child.id, req.parentSessionId);
@@ -1282,7 +1278,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             goodvibesHomes: [dataDir],
             sandboxed: await hasOsContainment() && !isSandboxOff(),
             canIsolateNetwork: await hasOsContainment(),
-            autonomous: isAutonomousSession(ctx.sessionId),
+            autonomous: isUnattended(ctx.sessionId),
             signal: ctx.signal,
           };
           const gate = await call.judged((cardTurn) => engine.gateToolAction({ ...asked, cardTurn }));
@@ -2233,7 +2229,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         };
 
         try {
-          const isTurnAutonomous = isAutonomousSession(ctx.session.id);
+          const isTurnAutonomous = isUnattended(ctx.session.id);
           const evaluateTurnApproval = async (
             req: Parameters<NonNullable<Parameters<DriverSession['sendTurn']>[1]['onApprovalDetailed']>>[0],
             reqSignal?: AbortSignal,
@@ -2830,7 +2826,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
   /** Whether the user answers a step. One from another machine brings that along. */
   const isAnsweredStep = (context: WorkflowStepRunContext | undefined): boolean =>
-    !context?.startedFrom && !(context?.callerSessionId && isAutonomousSession(context.callerSessionId));
+    !context?.startedFrom && !(context?.callerSessionId && isUnattended(context.callerSessionId));
 
   const registerAndInheritWorkflowSession = (
     lineage: WorkflowStepRunContext | undefined,
@@ -2959,7 +2955,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     // Prevent workflow-generated turns from re-triggering `mod-triggers` in a loop
     markTriggerOrigin(sess.id);
     registerAndInheritWorkflowSession(context, sess.id, priorOutputs);
-    if (isAnsweredStep(context)) engine.setSessionInteractiveOwner(sess.id, true);
+    if (isAnsweredStep(context)) markAnsweredByUser(sess.id);
     const { stillToCome, lastReply } = interrupted
       ? leftOff(engine, interrupted)
       : { stillToCome: false, lastReply: undefined };
@@ -3160,7 +3156,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     markTriggerOrigin(sess.id);
     registerAndInheritWorkflowSession(context, sess.id, context.priorOutputs);
     noteToolBegun(sess.id, false);
-    if (isAnsweredStep(context)) engine.setSessionInteractiveOwner(sess.id, true);
+    if (isAnsweredStep(context)) markAnsweredByUser(sess.id);
     const wfWsCtx = daemon.execution?.getSessionWorkspaceContext(sess.id);
     const desc = tool.describeActivity(parsed, { sessionId: sess.id, workspaceRoot: project.path, additionalWorkspaceRoots: wfWsCtx?.additionalWorkspaceRoots });
     const parsedInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
@@ -3219,7 +3215,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       goodvibesHomes: [dataDir],
       sandboxed: await hasOsContainment() && !isSandboxOff(),
       canIsolateNetwork: await hasOsContainment(),
-      autonomous: isAutonomousSession(sess.id),
+      autonomous: isUnattended(sess.id),
       signal: combinedSignal,
     };
     const gate = await engine.gateToolAction(asked).catch((err: unknown) => {

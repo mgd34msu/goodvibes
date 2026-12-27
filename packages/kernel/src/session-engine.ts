@@ -376,7 +376,6 @@ export class SessionEngine {
   private readonly activeTurnEffectIds = new Map<string, number>();
   /** Of the rows at work, those that only wait, with how many answers of the user and how much other work each waits for. */
   private readonly waitingEffects = new Map<number, Readonly<Record<EffectWait, number>>>();
-  private readonly interactiveOwnerSessions = new Set<string>();
   /** The sessions that show the failure of the decision model that lasts now. */
   private readonly modelFailureShown = new Set<string>();
   /** The decision model that is set answers nothing any more. */
@@ -489,30 +488,12 @@ export class SessionEngine {
     };
   }
 
-  /**
-   * Mark or clear whether a session (such as an interactively invoked workflow or subagent)
-   * has an interactive owner present to answer `approval.requested` prompts rather than
-   * failing closed as an unattended background trigger.
-   */
-  setSessionInteractiveOwner(sessionId: string, interactive: boolean): void {
-    if (interactive) {
-      this.interactiveOwnerSessions.add(sessionId);
-    } else {
-      this.interactiveOwnerSessions.delete(sessionId);
-    }
-  }
-
   /** The mode a session's tool calls are judged by. */
   permissionModeOf(sessionId: string | undefined): PermissionMode {
     return this.policy.clampPermissionMode(
       (sessionId ? this.getSessionOverrides(sessionId)?.permissionMode : undefined)
       ?? this.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
     );
-  }
-
-  /** True when the session was explicitly marked as having an interactive owner present. */
-  isSessionInteractiveOwner(sessionId: string): boolean {
-    return this.interactiveOwnerSessions.has(sessionId);
   }
 
   /** How many of a line are at work, without those that only wait. */
@@ -593,7 +574,6 @@ export class SessionEngine {
     this.activeAbortControllers.clear();
     this.activeTurnEffectIds.clear();
     this.waitingEffects.clear();
-    this.interactiveOwnerSessions.clear();
     this.activeToolMeta.clear();
     this.turnsWithExecutedTools.clear();
   }
@@ -918,7 +898,6 @@ export class SessionEngine {
       }
     }
     this.clearToolMetaForSession(sessionId);
-    this.interactiveOwnerSessions.delete(sessionId);
     this.sessionOverrides.delete(sessionId);
     this.sink.deleteSetting(`session.overrides.${sessionId}`);
     this.policy.exposure.clear(sessionId);

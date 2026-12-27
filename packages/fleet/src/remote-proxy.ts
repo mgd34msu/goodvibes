@@ -72,6 +72,7 @@ export interface FleetProcessNode extends FleetNodeRecord {
 export interface ObservedExternalProcess {
   readonly pid: number;
   readonly driverId: DriverId;
+  /** Its path and what it was told to do, such as `/usr/bin/codex exec`: nothing else of what it was started with. */
   readonly command: string;
   readonly label: string;
 }

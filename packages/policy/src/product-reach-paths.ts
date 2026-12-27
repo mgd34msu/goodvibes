@@ -1963,7 +1963,12 @@ export interface StateHomes extends ReadonlyArray<string> {
 export const ownFolders = ({ ownWorktree, ownTemp }: StateHomes): readonly (readonly [written: string, followed: string])[] =>
   [ownWorktree, ownTemp].flatMap((own) => (own ? [own] : []));
 
+/** From the root, without `.`, `..` or a slash too many: then a path is below another one if it begins with it. */
+const isPlainPath = (path: string): boolean => sep === '/' && path.startsWith('/') && !/\/\.{0,2}(?:\/|$)/.test(path);
+
 const isAtOrBelow = (folder: string, path: string): boolean => {
+  // `relative` takes long for a long path.
+  if (isPlainPath(folder) && isPlainPath(path)) return path === folder || path.startsWith(`${folder}/`);
   const rel = relative(folder, path);
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 };
@@ -2055,14 +2060,7 @@ export function pathTouchesOrContainsHome(candidatePath: string, goodvibesHomes:
   const isLinkToOwn = isInOwnFolder(real, goodvibesHomes, real);
   for (const gvHome of goodvibesHomes) {
     for (const target of isLinkToOwn ? [abs] : [abs, real]) {
-      const relFromHome = relative(gvHome, target);
-      const insideHome = relFromHome === '' || (relFromHome !== '..' && !relFromHome.startsWith(`..${sep}`) && !isAbsolute(relFromHome));
-      if (insideHome) return true;
-      if (checkAncestry) {
-        const relToHome = relative(target, gvHome);
-        const isAncestorOfHome = relToHome === '' || (relToHome !== '..' && !relToHome.startsWith(`..${sep}`) && !isAbsolute(relToHome));
-        if (isAncestorOfHome) return true;
-      }
+      if (isAtOrBelow(gvHome, target) || (checkAncestry && isAtOrBelow(target, gvHome))) return true;
     }
   }
   return false;

@@ -177,4 +177,11 @@ export class UsageLedger {
       'SELECT session_id AS sessionId FROM usage_ledger WHERE conversation = ? ORDER BY place DESC LIMIT 1',
     ).get(conversation)?.sessionId;
   }
+
+  /** Those of these sessions in which a reply was given, also when they have been deleted since. */
+  withReplies(sessionIds: readonly string[]): string[] {
+    return this.db.query<{ id: string }, [string]>(
+      'SELECT value AS id FROM json_each(?) WHERE EXISTS (SELECT 1 FROM usage_ledger WHERE session_id = value)',
+    ).all(JSON.stringify(sessionIds)).map(({ id }) => id);
+  }
 }

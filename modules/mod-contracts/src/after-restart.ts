@@ -4,6 +4,9 @@ import type { ContractAttemptSessions, OpenAttempt } from './types.ts';
 
 const STOPPED = 'Stopped by a restart of GoodVibes.';
 
+/** Whether an attempt whose session a restart interrupted goes on there. */
+export const canGoOn = ({ goesOn, worktreePath }: OpenAttempt): boolean => goesOn && (worktreePath === undefined || existsSync(worktreePath));
+
 /**
  * Attempts that were at work when the daemon stopped go on; one that can't says that it stopped. An attempt that had
  * finished, but was not judged any more, is judged now.
@@ -38,8 +41,7 @@ async function pickUp(engine: ContractEngine, sessions: ContractAttemptSessions,
     if (!amended) await engine.onPostTurn({ sessionId, status: session.status, content: session.content });
     return;
   }
-  const folderIsThere = attempt.worktreePath === undefined || existsSync(attempt.worktreePath);
-  if (sessionId !== undefined && session?.at === 'interrupted' && attempt.goesOn && folderIsThere) {
+  if (sessionId !== undefined && session?.at === 'interrupted' && canGoOn(attempt)) {
     sessions.goOn(sessionId);
     return;
   }

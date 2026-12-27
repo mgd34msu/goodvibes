@@ -32,10 +32,12 @@ import type {
 import {
   bytesToHandOver,
   PLUGIN_WORKER_INTERRUPT_RUNNING,
+  PLUGIN_WORKER_LOOKS,
   PLUGIN_WORKER_SYNC_HEADER_BYTES,
   PLUGIN_WORKER_SYNC_PAYLOAD_BYTES,
   type AsyncHostCallPayload,
   type MainToWorkerMessage,
+  type PluginWorkerLogLine,
   type SentByThread,
   type SerializedTierRefusal,
   type SyncBridgeOp,
@@ -63,7 +65,39 @@ function resolveWorkerWorkspaceRoot(): string | undefined {
   return undefined;
 }
 
+/** How long the lines of a log are collected, and how many of them go out one by one in that time. */
+const LOG_BUNDLE_MS = 50;
+const LOG_LINES_AT_ONCE = 100;
+let collectingSince = -Infinity;
+let sentAtOnce = 0;
+let logLines: PluginWorkerLogLine[] = [];
+
+function giveLogLines(): void {
+  if (logLines.length === 0) return;
+  const lines = logLines;
+  logLines = [];
+  post({ type: 'host-log', lines });
+}
+
+/** A line goes out at once, so that it is there whatever the script does next. Of a script that writes without end, a message each would keep the service busy: those go together. */
+function giveLogLine(line: PluginWorkerLogLine): void {
+  const now = performance.now();
+  if (now - collectingSince >= LOG_BUNDLE_MS) {
+    giveLogLines();
+    collectingSince = now;
+    sentAtOnce = 0;
+  }
+  if (sentAtOnce < LOG_LINES_AT_ONCE) {
+    sentAtOnce += 1;
+    post({ type: 'host-log', lines: [line] });
+  } else if (logLines.push(line) === 1) {
+    setImmediate(giveLogLines);
+  }
+}
+
 function post(msg: WorkerToMainMessage, handedOver: ArrayBuffer[] = []): void {
+  // What the script wrote before this is in the log before it
+  if (msg.type !== 'host-log') giveLogLines();
   const given = toScriptValue(msg) as WorkerToMainMessage;
   // It is a copy only when there are some.
   self.postMessage({ msg: given, hasBigInts: given !== msg } satisfies SentByThread, handedOver);
@@ -143,18 +177,15 @@ function callMainSync(req: SyncBridgeOp): unknown {
     ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
   });
 
-  const deadline = performance.now() + 10_000;
   while (true) {
     const status = Atomics.load(syncHeader, 0);
     if (status === reqId) break;
     if (status === -1 || (interruptView && Atomics.load(interruptView, 0) !== PLUGIN_WORKER_INTERRUPT_RUNNING)) {
       throw new Error('Plugin worker interrupted while awaiting host response');
     }
-    const remaining = Math.ceil(deadline - performance.now());
-    if (remaining <= 0) {
-      throw new Error('Plugin worker timed out waiting for synchronous host response');
-    }
-    Atomics.wait(syncHeader, 0, 0, Math.min(200, remaining));
+    // It answers as soon as it gets to it. That it waits is no standstill of this thread.
+    if (interruptView) Atomics.add(interruptView, PLUGIN_WORKER_LOOKS, 1);
+    Atomics.wait(syncHeader, 0, 0, 200);
   }
 
   const len = Atomics.load(syncHeader, 1);
@@ -288,9 +319,7 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
 
     const opts = msg.options;
     const hostCallbacks: BridgedPluginHostCallbacks = {
-      log: (level, text) => {
-        post({ type: 'host-log', level, msg: text });
-      },
+      log: (level, text) => giveLogLine({ level, text }),
       getConfig: (key) => callMainSync({ op: 'getConfig', key }),
       ...(opts.hasHostFsRead
         ? {

@@ -1,6 +1,7 @@
 /**
- * On a narrow page the notices lie over nothing: what would be under them makes room. From here the style sheet knows how
- * high they are, and whether they stand over the message box or at the lower edge.
+ * The notices cover nothing that can be pressed: on a narrow page what would be under them makes room, on a wide one it can be
+ * scrolled clear of them. From here the style sheet knows how high they are, and whether they stand over the message box or
+ * at the lower edge.
  */
 import { useEffect, useRef } from 'react';
 import { messageField, useNoticePlace } from '../lib/notice-place.ts';
@@ -22,8 +23,13 @@ export function NoticeRoom() {
       dataset['notices'] = box > 0 ? 'box' : 'edge';
       style.setProperty('--gv-notices', `${stack.offsetHeight}px`);
       // The list of commands opens from the box itself. A line can stand between that and the notices.
-      const field = messageField()?.closest('.gv-composer')?.getBoundingClientRect();
-      style.setProperty('--gv-box', `${field ? window.innerHeight - field.top : 0}px`);
+      const field = messageField()?.closest('.gv-composer');
+      style.setProperty('--gv-box', `${field ? window.innerHeight - field.getBoundingClientRect().top : 0}px`);
+      // They have the room of the messages, or in a new chat the room below its box
+      const lower = field?.parentElement;
+      const messages = lower?.parentElement?.querySelector('.gv-chat-scroll');
+      const taken = box === 0 ? lower?.getBoundingClientRect().bottom : messages && box + messages.getBoundingClientRect().top;
+      style.setProperty('--gv-notices-room', taken ? `${window.innerHeight - taken}px` : '100dvh');
       style.setProperty('--gv-notices-from', `${box}px`);
     });
     observer.observe(stack);

@@ -4,8 +4,8 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { temporaryFolderOf } from '@goodvibes/sandbox';
 import { getWrapperValueFlags, type WalkedProgram } from './shell-ast/command-walk.ts';
+import { braceValues, tooManyValues } from './shell-ast/brace-values.ts';
 import {
-  expandShellBraces as expandShellBracesUnified,
   shellGlobMatches,
   stripRedirectFdPrefix,
 } from './shell-ast/tokenizer.ts';
@@ -102,6 +102,8 @@ export function isModelNeverCapability(
 export interface ProductReachResult {
   readonly reachesProduct: boolean;
   readonly reason?: string | undefined;
+  /** Nothing in it says that it does. There is more than can be looked at, and the reason says only that. */
+  readonly isTooMuch?: boolean | undefined;
 }
 
 export interface ProductReachInput {
@@ -894,7 +896,6 @@ export const SHELL_GLOB_OR_VAR_RE = /[*?[{$`]|[@+!]\(/;
 export const HARNESS_GLOB_META_RE = /[*?[{]|[@+!]\(/;
 export const HARNESS_DOT_DOT_SEGMENT_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
 export const MAX_HARNESS_BRACE_DEPTH = 3;
-export const MAX_HARNESS_BRACE_VARIANTS = 32;
 export const HARNESS_EXPLICIT_BASE_KEYS: readonly string[] = [
   'path',
   'directory',
@@ -932,9 +933,9 @@ export function substituteHarnessHomeVars(text: string, homeDir: string): string
  * segments cannot cancel brace tokens and every alternative (including
  * absolute, `~`, `file://`, and `..` branches) is checked independently.
  * Returns `null` (fail closed) on unbalanced braces, nesting deeper than
- * `MAX_HARNESS_BRACE_DEPTH`, or cardinality above `MAX_HARNESS_BRACE_VARIANTS`.
+ * `MAX_HARNESS_BRACE_DEPTH`, or when there are too many values to tell where they lead.
  */
-export function expandHarnessBraces(raw: string): string[] | null {
+export function expandHarnessBraces(raw: string, baseDir: string, homes: StateHomes, asGiven = raw): readonly string[] | null {
   if (!raw.includes('{') && !raw.includes('}')) return [raw];
   let depth = 0;
   for (let i = 0; i < raw.length; i += 1) {
@@ -948,8 +949,14 @@ export function expandHarnessBraces(raw: string): string[] | null {
     }
   }
   if (depth !== 0) return null;
-  const res = expandShellBracesUnified(raw, MAX_HARNESS_BRACE_VARIANTS);
-  return res.truncated ? null : [...res.values];
+  return valuesLookedAt(raw, baseDir, homes, asGiven);
+}
+
+function valuesLookedAt(raw: string, baseDir: string, homes: StateHomes, asGiven: string): readonly string[] | null {
+  const { values, isUnclear } = braceValues(raw, { cwd: baseDir, names: homes });
+  if (!isUnclear) return values;
+  homes.tooMany?.set(asGiven.trim(), tooManyValues(asGiven.trim()));
+  return null;
 }
 
 export function expandLeadingTildeWithoutResolve(text: string, homeDir: string): string | null {
@@ -1059,7 +1066,7 @@ export function harnessVariantReachesHomes(
 export function harnessPathReachesHomes(
   raw: string,
   baseDir: string,
-  gvHomes: readonly string[],
+  gvHomes: StateHomes,
   homeDir: string,
   enclosingAncestorCounts: boolean,
 ): boolean {
@@ -1068,14 +1075,14 @@ export function harnessPathReachesHomes(
   if (decoded.length === 0) return false;
   const substituted = substituteHarnessHomeVars(decoded, homeDir);
   if (substituted === null) return true;
-  const variants = expandHarnessBraces(substituted);
+  const variants = expandHarnessBraces(substituted, baseDir, gvHomes, raw);
   if (variants === null) return true;
   return variants.some((variant) =>
     harnessVariantReachesHomes(variant, baseDir, gvHomes, homeDir, enclosingAncestorCounts),
   );
 }
 
-export function expandShellBraces(raw: string): string[] | null {
+function expandShellBraces(raw: string, baseDir: string, homes: StateHomes, asGiven: string): readonly string[] | null {
   if (!raw.includes('{') && !raw.includes('}')) return [raw];
   // Validate balanced non-`${...}` braces and nesting depth before expanding.
   let depth = 0;
@@ -1111,8 +1118,7 @@ export function expandShellBraces(raw: string): string[] | null {
     i += 1;
   }
   if (depth !== 0) return null;
-  const res = expandShellBracesUnified(raw, MAX_HARNESS_BRACE_VARIANTS);
-  return res.truncated ? null : [...res.values];
+  return valuesLookedAt(raw, baseDir, homes, asGiven);
 }
 
 export function substituteShellHomeVars(text: string, homeDir: string): string | null {
@@ -1714,7 +1720,7 @@ function pathReachesHomes(
     if (GOODVIBES_HOME_VAR_RE.test(candidateInput) || PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(candidateInput, gvHomes))) {
       return true;
     }
-    const variants = expandShellBraces(candidateInput);
+    const variants = expandShellBraces(candidateInput, baseDir, gvHomes, raw);
     if (variants === null) {
       const looksPathLike =
         candidateInput.includes('/')
@@ -1950,6 +1956,8 @@ export interface StateHomes extends ReadonlyArray<string> {
   readonly ownTemp?: readonly [written: string, followed: string] | undefined;
   /** Collects the paths that count as leading there only because something in them isn't known before the command runs. */
   readonly unclear?: Set<string> | undefined;
+  /** Collects the words with `{…}` that stand for too many paths to look at each of them, with what is said about it. */
+  readonly tooMany?: Map<string, string> | undefined;
 }
 
 export const ownFolders = ({ ownWorktree, ownTemp }: StateHomes): readonly (readonly [written: string, followed: string])[] =>

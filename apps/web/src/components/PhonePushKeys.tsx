@@ -15,11 +15,13 @@ import { SecretInput } from './SecretInput.tsx';
 const STORED = { apple: 'push.apns.privateKey', google: 'push.fcm.serviceAccountJson' } as const;
 const SMALL = { fontSize: 12 } as const;
 
-export function PhonePushKeys({ client, call, isConnected, devices, onNotify }: {
+export function PhonePushKeys({ client, call, isConnected, changes, devices, onNotify }: {
   readonly client: GoodVibesClient | null;
   /** Asks for the passkey when the host wants that. */
   readonly call: ProgramRpcCall;
   readonly isConnected: boolean;
+  /** Another number whenever a key was saved under a new name, or deleted. */
+  readonly changes: number | undefined;
   /** Those that are paired. */
   readonly devices: ReadonlyArray<{ readonly id: string; readonly name: string }>;
   readonly onNotify: Notify;
@@ -43,7 +45,7 @@ export function PhonePushKeys({ client, call, isConnected, devices, onNotify }: 
       setStored(new Set(secrets.map(({ key }) => key)));
     }, why)
   );
-  useReadingByItself(client, isConnected, undefined, (why) => void readStored(why));
+  useReadingByItself(client, isConnected, changes, (why) => void readStored(why));
 
   const saveApple = (): Promise<boolean> => act(async () => {
     const emptied = emptiedSince();

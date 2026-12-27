@@ -88,7 +88,7 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
         )}
       </div>
       <Tab id="mcp" shown={tab}><McpServers {...part} projects={projects} activeCwd={activeCwd} /></Tab>
-      <Tab id="secrets" shown={tab}><SavedKeys {...part} /></Tab>
+      <Tab id="secrets" shown={tab}><SavedKeys {...part} changes={state.listChanges?.savedKeys} /></Tab>
       <Tab id="schedules" shown={tab}>
         {areSchedulesOff ? (
           <SwitchedOff client={client} call={callWithStepUp} moduleId="mod-schedules" onOn={() => setSchedulesOff(false)} onError={tellError}>Schedules are switched off.</SwitchedOff>
@@ -105,7 +105,9 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
         )}
       </Tab>
       <Tab id="channels" shown={tab}><Channels {...part} changes={state.channelChanges} projects={projects} /></Tab>
-      <Tab id="remote" shown={tab}><RemoteAccess {...part} changes={state.listChanges?.devices} onError={tellError} /></Tab>
+      <Tab id="remote" shown={tab}>
+        <RemoteAccess {...part} changes={state.listChanges?.devices} savedKeyChanges={state.listChanges?.savedKeys} onError={tellError} />
+      </Tab>
       <Tab id="phone" shown={tab}>
         <PhoneNodeView
           {...part}

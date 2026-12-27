@@ -160,7 +160,7 @@ describe('forge-github', () => {
       expect(committed.sha).toMatch(/^[0-9a-f]{40}$/i);
 
       // Local filesystem bare remote and file:// remote must be refused
-      await expect(svc.push(work, 'origin', 'main')).rejects.toThrow(/Refused unsafe git remote protocol/i);
+      await expect(svc.push(work, 'origin', 'main')).rejects.toThrow('GoodVibes doesn\'t push to "origin": its address is a folder on this computer');
 
       // Safe https fetch URL with malicious local pushurl override must also be refused
       await runContained(
@@ -171,7 +171,7 @@ describe('forge-github', () => {
         ['git', 'remote', 'set-url', '--push', 'sneaky', bare],
         { cwd: work, workspaceRoot: work },
       );
-      await expect(svc.push(work, 'sneaky', 'main')).rejects.toThrow(/Refused unsafe git remote protocol/i);
+      await expect(svc.push(work, 'sneaky', 'main')).rejects.toThrow('GoodVibes doesn\'t push to "sneaky": its address is a folder on this computer');
 
       // Push to a failing https remote with embedded credentials must redact credentials from the error
       await runContained(
@@ -350,7 +350,7 @@ describe('forge-github', () => {
       await runContained(['git', 'init', '-b', 'main'], { cwd: repo, workspaceRoot: repo });
       await runContained(['git', 'remote', 'add', 'origin', 'https://github.com./org/repo.git'], { cwd: repo, workspaceRoot: repo });
       const svc = new GitHubForgeService({ token: 'test-token' });
-      await expect(svc.push(repo, 'origin', 'main')).rejects.toThrow(/Refused unsafe git remote protocol/i);
+      await expect(svc.push(repo, 'origin', 'main')).rejects.toThrow('the server in its address is not written as usual: "github.com."');
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
@@ -542,7 +542,7 @@ describe('forge-github', () => {
       for (let i = 0; i < badRemotes.length; i += 1) {
         const remoteName = `bad${i}`;
         await runContained(['git', 'remote', 'add', remoteName, badRemotes[i]!], { cwd: dir, workspaceRoot: dir });
-        await expect(svc.push(dir, remoteName, 'main')).rejects.toThrow(/Refused unsafe git remote protocol or host/i);
+        await expect(svc.push(dir, remoteName, 'main')).rejects.toThrow(`GoodVibes doesn't push to "${remoteName}": `);
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -942,7 +942,7 @@ describe('createForgeGitHubModule RPC surface', () => {
     ).rejects.toThrow(/HTTP 422/);
   });
 
-  test('github.push RPC validates schema, workspace, remote, branch, and blocks unsafe local/non-HTTPS remotes', async () => {
+  test('github.push RPC validates schema, workspace, remote, branch, and refuses a remote that is a folder', async () => {
     const bare = mkdtempSync(join(tmpdir(), 'gv-gh-rpc-bare-'));
     const work = mkdtempSync(join(tmpdir(), 'gv-gh-rpc-work-'));
     try {
@@ -971,7 +971,7 @@ describe('createForgeGitHubModule RPC surface', () => {
         /Refused to use system root/i,
       );
       await expect(rpcs.get('github.push')!.invoke({ cwd: work, remote: 'origin', branch: 'main' })).rejects.toThrow(
-        /Refused unsafe git remote protocol/i,
+        'GoodVibes doesn\'t push to "origin": its address is a folder on this computer',
       );
       await expect(rpcs.get('github.push')!.invoke({ cwd: work, remote: 'nonexistent', branch: 'main' })).rejects.toThrow(
         /Unknown git remote/i,

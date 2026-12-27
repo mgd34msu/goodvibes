@@ -1419,10 +1419,11 @@ export function wrapContainedCommand(
       const variables: Record<string, string> = ownHome ? {} : { ...browserHome('/tmp') };
 
       const withSubmodules = new Set(boundGitFolders.flatMap((git) => (git.submoduleAt ? [git.path] : [])));
-      const questions = helper?.canMake
-        ? standIns?.answerAbout(boundGitFolders, isOfSession, unlessClosed((git, settings) => submoduleText(
+      // Before Linux 5.9, all there is to know about a submodule is in the list, so the helper asks for nothing but to save settings.
+      const questions = helper?.canMove
+        ? standIns?.answerAbout(helper.canMake ? boundGitFolders : [], isOfSession, unlessClosed((git, settings) => submoduleText(
             gitFolderView(git).watched.map((one) => (one.target === git.path ? { ...one, settings: settings?.folder } : one)), settings?.mounts() ?? [],
-          )), isOfSession && boundGitFolders.length > 0 ? (settings) => (settings.look() ? '' : 'again') : undefined)
+          )), isOfSession && boundGitFolders.length + boundSubmodules.length > 0 ? (settings) => (settings.look() ? '' : 'again') : undefined)
         : undefined;
       const { mounts: gitSettings, folders: settingsFolders } = standIns?.showGitSettings(
         helper && isOfSession ? [...boundGitFolders, ...boundSubmodules].map(({ path }) => path) : [], isOfSession && questions !== undefined && withSubmodules.size > 0,
@@ -1501,7 +1502,7 @@ export function wrapContainedCommand(
       ];
       const watched = helper?.canMove && standIns
         ? [
-            ...freeGits.flatMap((view) => view.watched),
+            ...freeGits.flatMap((view) => view.watched).map((one) => ({ ...one, settings: settingsFolders?.get(one.target) })),
             ...gitViews.flatMap((view) => view.watched).map((one) => ({ ...one, settings: settingsFolders?.get(one.target), questions: withSubmodules.has(one.target) ? questions : undefined })),
             ...standIns.watched().map((one) => (one.isInGit ? { ...one, isOfAnother: othersInGit.has(one.target), settings: settingsFolders?.get(one.target) } : one)),
           ]

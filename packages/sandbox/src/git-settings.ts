@@ -491,19 +491,18 @@ export class GitSettingsCopy {
     writeFileSync(next, text, { mode: 0o600 });
     const nextStamp = stampOf(next);
     let isDone = false;
+    // Before the lock: a Git of the command that finds it gives up.
+    const beside = openFolder(dirname(next));
     try {
       this.whileLocked(this.copy, (folder, hasLock) => {
         if (stampOf(this.copy) !== stamp || !hasLock()) return;
-        const beside = openFolder(dirname(next));
-        try {
-          beside.rename(basename(next), FILE_NAME, folder);
-          isDone = true;
-        } finally {
-          beside.close();
-        }
+        beside.rename(basename(next), FILE_NAME, folder);
+        isDone = true;
       });
     } catch {
       // A program has the lock.
+    } finally {
+      beside.close();
     }
     return isDone ? nextStamp : null;
   }

@@ -12,6 +12,9 @@
       "path": "../../packages/contracts"
     },
     {
+      "path": "../../packages/documents"
+    },
+    {
       "path": "../../packages/kernel"
     },
     {

@@ -161,7 +161,9 @@ function graphCalendarPath(calendarId: string): string {
   return new URL(assertExactPathname(`https://graph.microsoft.com${path}`, path, 'Microsoft Graph calendarId')).pathname;
 }
 
-const GRAPH_EVENT_FIELDS = '$select=id,type,seriesMasterId,subject,start,end,isAllDay,isCancelled,location,bodyPreview,organizer,attendees';
+const GRAPH_EVENT_FIELDS = '$select=id,type,seriesMasterId,subject,start,end,isAllDay,isCancelled,location,body,organizer,attendees';
+/** The times in UTC, and what was written for an event as text. */
+const GRAPH_EVENTS_PREFERRED = 'outlook.timezone="UTC", outlook.body-content-type="text"';
 /** What a calendar file needs besides. */
 const GRAPH_FILE_FIELDS = 'iCalUId,recurrence,originalStart,originalStartTimeZone';
 /** One less than Outlook answers at a time, so that something else can be asked meanwhile. */
@@ -1078,7 +1080,7 @@ export class CalendarAccountRegistry {
     let complete = false;
     let url = firstUrl;
     for (let page = 0; page < maxPages; page += 1) {
-      const data = await this.readGraphPage<GraphPage<T>>(request, url, 'outlook.timezone="UTC"', whatNow);
+      const data = await this.readGraphPage<GraphPage<T>>(request, url, GRAPH_EVENTS_PREFERRED, whatNow);
       if (!data) throw refusedSync('Microsoft', 410, whatNow);
       if (!Array.isArray(data.value)) break;
       const before = items.size;
@@ -1284,7 +1286,7 @@ export class CalendarAccountRegistry {
   private async readGraphSeries(request: SignedRequest, seriesId: string, calendarId: string): Promise<GraphSeriesPayload | null> {
     const fields = `${GRAPH_EVENT_FIELDS},${GRAPH_FILE_FIELDS}`;
     const url = `${CalendarAccountRegistry.graphEventUrl(seriesId, calendarId)}?${fields},exceptionOccurrences,cancelledOccurrences&$expand=exceptionOccurrences`;
-    const resp = await request(url, { headers: { accept: 'application/json', prefer: 'outlook.timezone="UTC"' } });
+    const resp = await request(url, { headers: { accept: 'application/json', prefer: GRAPH_EVENTS_PREFERRED } });
     this.assertNotDisposed();
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});

@@ -975,7 +975,7 @@ class Reader {
     return hasPlaces(text) ? this.texts.over(text, `known${instead}`, (piece) => piece.replaceAll(UNSET, instead)) : text;
   }
 
-  private plain(text: string): string {
+  protected plain(text: string): string {
     return hasPlaces(text) ? this.texts.over(text, 'plain', plain) : plain(text);
   }
 

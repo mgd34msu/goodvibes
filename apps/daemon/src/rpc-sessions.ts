@@ -2188,7 +2188,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           daemon.narrowSessionCeiling(p.sessionId, undefined, { permissionMode: 'plan' });
         }
         daemon.execution?.mcpGateway.revokeBySession(p.sessionId);
-        await daemon.execution?.pythonPtc.teardownSession(p.sessionId).catch(() => {});
+        await daemon.execution?.pythonPtc.teardownSession(p.sessionId, { why: 'moved' }).catch(() => {});
         await evictCachedDriver(p.sessionId);
       };
 

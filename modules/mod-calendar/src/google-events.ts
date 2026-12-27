@@ -1,4 +1,5 @@
 /** Events as Google gives them, read into those of this calendar. */
+import { stripHtmlToText } from '@goodvibes/documents/html-text';
 import { isSafeAttendeeEmail, type RsvpStatus } from './caldav.ts';
 import { NO_TITLE } from './ics-parts.ts';
 import type { FileEvent } from './ics-writing.ts';
@@ -58,6 +59,13 @@ export const readGoogleTime = ({ dateTime, date }: GoogleTime = {}): number =>
 const statusOf = (said?: string): RsvpStatus =>
   said === 'accepted' ? 'ACCEPTED' : said === 'declined' ? 'DECLINED' : said === 'tentative' ? 'TENTATIVE' : 'NEEDS-ACTION';
 
+/** `<` and `&` where they begin neither a tag nor an entity, as in `<https://shop.example>`, `a < b` and `?id=1&region=2`. */
+const PLAIN_SIGN = /<(?!\/?[a-z][a-z\d-]*(?:\s[^<>]*|\/)?>|!--)|&(?!(?:[a-z][a-z\d]*|#\d+|#x[\da-f]+);)/gi;
+
+/** What was written for an event. Google keeps text and HTML in the same place, and doesn't say which one it is. */
+const notesOf = (description: string): string =>
+  stripHtmlToText(description.replace(PLAIN_SIGN, (sign) => (sign === '<' ? '&lt;' : '&amp;')), { keepsLines: true });
+
 /** Undefined when it has no time that can be read. */
 export function readGoogleItem(item: GoogleItem): Omit<CalendarEventRecord, 'id' | 'calendarId'> | undefined {
   const { start, end } = item;
@@ -69,6 +77,7 @@ export function readGoogleItem(item: GoogleItem): Omit<CalendarEventRecord, 'id'
     typeof email === 'string' && isSafeAttendeeEmail(email)
       ? [{ email: email.trim(), ...(displayName ? { name: displayName } : {}), status: statusOf(responseStatus) }]
       : []));
+  const notes = notesOf(item.description ?? '');
   return {
     title: item.summary?.trim() || NO_TITLE,
     startIso: new Date(startMs).toISOString(),
@@ -76,7 +85,7 @@ export function readGoogleItem(item: GoogleItem): Omit<CalendarEventRecord, 'id'
     ...(start?.dateTime ? {} : { allDay: true }),
     ...(start?.timeZone ? { timeZone: start.timeZone } : {}),
     ...(item.location ? { location: item.location } : {}),
-    ...(item.description ? { notes: item.description } : {}),
+    ...(notes ? { notes } : {}),
     ...(item.organizer?.email ? { organizer: item.organizer.email } : {}),
     ...(attendees.length > 0 ? { attendees } : {}),
     ...(item.etag ? { etag: item.etag } : {}),

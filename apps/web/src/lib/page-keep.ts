@@ -80,9 +80,9 @@ function choiceOf(field: Field): string | undefined {
 
 /** The tab it stands on. The new page has only the tab that is shown at first. */
 const tabOf = (element: Element): string | null | undefined => element.closest('[data-tab]')?.getAttribute('data-tab');
-/** With the title of the form it is in, since many are called "Name". */
+/** With the title of the form it is in, since many are called "Name". How many there are is in brackets there, and changes with a search. */
 const nameOf = (field: Field): string => [
-  tabOf(field), field.closest('.gv-card')?.querySelector('strong, h2, h3, h4')?.textContent?.replace(/\d+/g, ''),
+  tabOf(field), field.closest('.gv-card')?.querySelector('strong, h2, h3, h4')?.textContent?.replace(/ ?\([^)]*\)|\d+/g, ''),
   field.localName, field.type, labelOf(field),
 ].join(' ');
 const boxName = (box: Element): string => [tabOf(box), box.localName, box.className].join(' ');
@@ -209,7 +209,8 @@ const putHere = new Map<Field, string>();
 /** Whether a field holds again what it did. Text is put back, unless somebody has typed something else there since. */
 function isBack({ value, choice, ...spot }: FilledField, fields: readonly Field[]): boolean {
   const field = value === undefined ? undefined : atSpot(spot, fields, nameOf);
-  if (!field || value === undefined) return false;
+  // What is typed into one field can have others drawn anew. The new ones are found the next time.
+  if (!field?.isConnected || value === undefined) return false;
   if (stateOf(field) !== value) {
     if (choice !== undefined || field.disabled) return false;
     if (fieldsBefore.has(field) && putHere.get(field) !== value) return false;
@@ -219,7 +220,7 @@ function isBack({ value, choice, ...spot }: FilledField, fields: readonly Field[
     noteField(field, '');
   }
   putHere.set(field, value);
-  return stateOf(field) === value;
+  return field.isConnected && stateOf(field) === value;
 }
 
 let hasBegun = false;

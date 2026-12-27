@@ -3,11 +3,13 @@ import { type BegunThing, BegunThings, describeBegun } from './begun.ts';
 import { DEFAULT_CLOUDFLARE_CONFIG } from './constants.ts';
 import { shownHostname } from './hostnames.ts';
 import { ensureCloudflareStateSchema } from './schema.ts';
-import type { CloudflareControlPlaneConfig, CloudflareProvisionedResources } from './types.ts';
+import type { CloudflareControlPlaneConfig, CloudflareDeployedThing, CloudflareProvisionedResources } from './types.ts';
 
 const STATE_KEY_CONFIG = 'control_plane_config';
 const STATE_KEY_PROVISIONED = 'provisioned_resources';
 const STATE_KEY_BEGUN = 'begun_things';
+const STATE_KEY_ELSEWHERE = 'provisioned_elsewhere';
+const STATE_KEY_ACCOUNT_NAMES = 'account_names';
 
 export interface StoredTunnelRow {
   readonly id: string;
@@ -31,7 +33,7 @@ export class CloudflareStateStore {
   private schemaReady = false;
   private memConfig: CloudflareControlPlaneConfig = { ...DEFAULT_CLOUDFLARE_CONFIG };
   private memProvisioned: CloudflareProvisionedResources | null = null;
-  private memBegun: readonly BegunThing[] = [];
+  private memNotes: ReadonlyMap<string, unknown> = new Map();
   private readonly memTunnels = new Map<string, StoredTunnelRow>();
 
   constructor(private readonly db?: Database) {}
@@ -48,14 +50,14 @@ export class CloudflareStateStore {
     }
     const prevConfig = { ...this.memConfig };
     const prevProvisioned = this.memProvisioned ? structuredClone(this.memProvisioned) : null;
-    const prevBegun = this.memBegun;
+    const prevNotes = this.memNotes;
     const prevTunnels = new Map(this.memTunnels);
     try {
       return fn();
     } catch (err) {
       this.memConfig = prevConfig;
       this.memProvisioned = prevProvisioned;
-      this.memBegun = prevBegun;
+      this.memNotes = prevNotes;
       this.memTunnels.clear();
       for (const [k, v] of prevTunnels) {
         this.memTunnels.set(k, v);
@@ -151,8 +153,7 @@ export class CloudflareStateStore {
     patch: Partial<Omit<CloudflareProvisionedResources, 'version' | 'updatedAt'>> & { readonly accountId: string },
   ): CloudflareProvisionedResources {
     const prev = this.readProvisioned();
-    const sameAccount = prev && prev.accountId === patch.accountId ? prev : null;
-    const base: CloudflareProvisionedResources = sameAccount ?? {
+    const base: CloudflareProvisionedResources = this.readProvisionedIn(patch.accountId) ?? {
       version: 1,
       accountId: patch.accountId,
       updatedAt: 0,
@@ -172,8 +173,102 @@ export class CloudflareStateStore {
       accountId: patch.accountId,
       updatedAt: Date.now(),
     };
+    // What the account that was used before holds is still there.
+    if (prev && prev.accountId !== patch.accountId) this.writeElsewhere([...this.readElsewhere().filter((record) => record.accountId !== prev.accountId), prev]);
     this.replaceProvisioned(next);
+    if (this.readElsewhere().some((record) => record.accountId === patch.accountId)) {
+      this.writeElsewhere(this.readElsewhere().filter((record) => record.accountId !== patch.accountId));
+    }
     return next;
+  }
+
+  /** What GoodVibes has in the accounts that it used before. */
+  private readElsewhere(): readonly CloudflareProvisionedResources[] {
+    const records = this.readNote(STATE_KEY_ELSEWHERE);
+    return Array.isArray(records) ? records as CloudflareProvisionedResources[] : [];
+  }
+
+  private writeElsewhere(records: readonly CloudflareProvisionedResources[]): void {
+    const kept = records.filter((record) => describeDeployedResources(record).length > 0);
+    this.writeNote(STATE_KEY_ELSEWHERE, kept.length > 0 ? kept : undefined);
+  }
+
+  /** The record of each account that has one, that of the account in use first. */
+  readAllProvisioned(): readonly CloudflareProvisionedResources[] {
+    const record = this.readProvisioned();
+    return [...(record ? [record] : []), ...this.readElsewhere()];
+  }
+
+  readProvisionedIn(accountId: string): CloudflareProvisionedResources | null {
+    return this.readAllProvisioned().find((record) => record.accountId === accountId) ?? null;
+  }
+
+  /** Writes what is left in this account. */
+  replaceProvisionedIn(accountId: string, record: CloudflareProvisionedResources | null): void {
+    if (this.readProvisioned()?.accountId === accountId) this.replaceProvisioned(record);
+    else this.writeElsewhere([...this.readElsewhere().filter((other) => other.accountId !== accountId), ...(record ? [record] : [])]);
+  }
+
+  /** Keeps what the accounts are called, to be able to name one that the key no longer reaches. */
+  noteAccounts(accounts: readonly { readonly id: string; readonly name: string }[]): void {
+    const known = this.accountNames();
+    const news = accounts.filter(({ id, name }) => id && name && name !== id && known[id] !== name);
+    if (news.length > 0) this.writeNote(STATE_KEY_ACCOUNT_NAMES, { ...known, ...Object.fromEntries(news.map(({ id, name }) => [id, name])) });
+  }
+
+  private accountNames(): Readonly<Record<string, string>> {
+    const names = this.readNote(STATE_KEY_ACCOUNT_NAMES);
+    return names !== null && typeof names === 'object' ? names as Record<string, string> : {};
+  }
+
+  /** For a person. */
+  placeOf(accountId: string, isInUse: boolean): string {
+    const name = this.accountNames()[accountId];
+    if (name) return `in the account "${name}"`;
+    return isInUse ? 'in your account' : 'in another account';
+  }
+
+  /** What GoodVibes made or uses at Cloudflare in all accounts. What is in another than this one says so. */
+  deployedThings(accountId: string, records = this.readAllProvisioned()): readonly CloudflareDeployedThing[] {
+    const begun = this.readBegun();
+    const ids = [...new Set([...records, ...begun].map((of) => of.accountId))];
+    const inUse = accountId || (ids.length === 1 ? ids[0] : undefined);
+    return ids.flatMap((id) => describeDeployedResources(
+      records.find((record) => record.accountId === id) ?? null,
+      begun.filter((thing) => thing.accountId === id),
+      id === inUse ? '' : `, ${this.placeOf(id, false)}`,
+    ));
+  }
+
+  private readNote(key: string): unknown {
+    if (!this.db) return this.memNotes.get(key);
+    this.ensureSchema();
+    const row = this.db
+      .query<{ value_json: string }, [string]>('SELECT value_json FROM mod_cloudflare_state WHERE key = ?')
+      .get(key);
+    if (!row) return undefined;
+    try {
+      return JSON.parse(row.value_json) as unknown;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private writeNote(key: string, value: unknown): void {
+    if (!this.db) {
+      this.memNotes = new Map([...this.memNotes, [key, value]]);
+      return;
+    }
+    this.ensureSchema();
+    if (value === undefined) {
+      this.db.query('DELETE FROM mod_cloudflare_state WHERE key = ?').run(key);
+      return;
+    }
+    this.db
+      .query(
+        'INSERT INTO mod_cloudflare_state (key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at',
+      )
+      .run(key, JSON.stringify(value), Date.now());
   }
 
   /** What GoodVibes began to make in this account and has in no record yet. */
@@ -182,35 +277,12 @@ export class CloudflareStateStore {
   }
 
   readBegun(): readonly BegunThing[] {
-    if (!this.db) return this.memBegun;
-    this.ensureSchema();
-    const row = this.db
-      .query<{ value_json: string }, [string]>('SELECT value_json FROM mod_cloudflare_state WHERE key = ?')
-      .get(STATE_KEY_BEGUN);
-    if (!row) return [];
-    try {
-      const parsed = JSON.parse(row.value_json) as unknown;
-      return Array.isArray(parsed) ? parsed as BegunThing[] : [];
-    } catch {
-      return [];
-    }
+    const things = this.readNote(STATE_KEY_BEGUN);
+    return Array.isArray(things) ? things as BegunThing[] : [];
   }
 
   writeBegun(things: readonly BegunThing[]): void {
-    if (!this.db) {
-      this.memBegun = things;
-      return;
-    }
-    this.ensureSchema();
-    if (things.length === 0) {
-      this.db.query('DELETE FROM mod_cloudflare_state WHERE key = ?').run(STATE_KEY_BEGUN);
-      return;
-    }
-    this.db
-      .query(
-        'INSERT INTO mod_cloudflare_state (key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at',
-      )
-      .run(STATE_KEY_BEGUN, JSON.stringify(things), Date.now());
+    this.writeNote(STATE_KEY_BEGUN, things.length > 0 ? things : undefined);
   }
 
   upsertTunnel(row: StoredTunnelRow): void {
@@ -292,82 +364,45 @@ export class CloudflareStateStore {
   }
 }
 
-/** One summary line per resource currently deployed in Cloudflare. */
+/** One summary line per resource currently deployed in Cloudflare. `where` is said of each: `, in the account "Club"`. */
 export function describeDeployedResources(
   record: CloudflareProvisionedResources | null,
   begun: readonly BegunThing[] = [],
-): readonly { readonly kind: string; readonly id: string; readonly message: string }[] {
-  const out = begun.map((thing) => ({ kind: thing.kind as string, id: thing.name, message: `${describeBegun(thing)}, not finished` }));
+  where = '',
+): readonly CloudflareDeployedThing[] {
+  const out: CloudflareDeployedThing[] = begun.map((thing) => ({
+    kind: thing.kind,
+    id: thing.name,
+    message: `${describeBegun(thing)}${where}${thing.isUnclear ? ': it is not known yet whether it is there' : ', not finished'}`,
+  }));
   if (!record) return out;
-  if (record.worker?.name) {
-    out.push({
-      kind: 'worker',
-      id: record.worker.name,
-      message: `The Worker ${record.worker.name}${record.worker.baseUrl ? ` (${record.worker.baseUrl})` : ''}`,
-    });
+  const add = (kind: string, id: string | undefined, name: string, isAdopted?: boolean): void => {
+    const what = `${name}${where}`;
+    if (id) out.push(isAdopted ? { kind, id, message: `${what}, which was there before`, isMade: false } : { kind, id, message: what });
+  };
+  const { worker, queues, tunnel, access, kv, r2, secretsStore } = record;
+  if (worker) add('worker', worker.name, `The Worker ${worker.name}${worker.baseUrl ? ` (${worker.baseUrl})` : ''}`, worker.adopted);
+  if (queues) {
+    add('queue', queues.queueId, `The queue ${queues.queueName}`, queues.queueAdopted);
+    add('dead-letter-queue', queues.deadLetterQueueId, `The queue ${queues.deadLetterQueueName}, for what could not be delivered`, queues.deadLetterQueueAdopted);
   }
-  if (record.queues) {
-    if (record.queues.queueId) {
-      out.push({ kind: 'queue', id: record.queues.queueId, message: `The queue ${record.queues.queueName}` });
-    }
-    if (record.queues.deadLetterQueueId) {
-      out.push({ kind: 'dead-letter-queue', id: record.queues.deadLetterQueueId, message: `The queue ${record.queues.deadLetterQueueName}, for what could not be delivered` });
-    }
+  if (tunnel) {
+    add('tunnel', tunnel.id, `The tunnel ${tunnel.name}`, tunnel.adopted);
+    for (const id of tunnel.retiredTunnelIds ?? []) if (id !== tunnel.id) add('tunnel', id, `An earlier tunnel, ${id}`);
   }
-  if (record.tunnel) {
-    if (record.tunnel.id) {
-      out.push({ kind: 'tunnel', id: record.tunnel.id, message: `The tunnel ${record.tunnel.name}` });
-    }
-    for (const retiredId of record.tunnel.retiredTunnelIds ?? []) {
-      if (retiredId && retiredId !== record.tunnel.id) {
-        out.push({
-          kind: 'tunnel',
-          id: retiredId,
-          message: `An earlier tunnel, ${retiredId}`,
-        });
-      }
-    }
+  if (access) {
+    add('access-application', access.appId, `The sign-in for ${shownHostname(access.hostname)} (Access application)`, access.appAdopted);
+    for (const id of access.retiredAppIds ?? []) if (id !== access.appId) add('access-application', id, `An earlier sign-in (Access application ${id})`);
+    add('access-service-token', access.serviceTokenId, `The service token ${access.serviceTokenId}`, access.serviceTokenAdopted);
+    for (const id of access.retiredServiceTokenIds ?? []) if (id !== access.serviceTokenId) add('access-service-token', id, `An earlier service token, ${id}`);
   }
-  if (record.access) {
-    if (record.access.appId) {
-      out.push({ kind: 'access-application', id: record.access.appId, message: `The sign-in for ${shownHostname(record.access.hostname)} (Access application)` });
-    }
-    for (const retiredId of record.access.retiredAppIds ?? []) {
-      if (retiredId && retiredId !== record.access.appId) {
-        out.push({
-          kind: 'access-application',
-          id: retiredId,
-          message: `An earlier sign-in (Access application ${retiredId})`,
-        });
-      }
-    }
-    if (record.access.serviceTokenId) {
-      out.push({ kind: 'access-service-token', id: record.access.serviceTokenId, message: `The service token ${record.access.serviceTokenId}` });
-    }
-    for (const retiredStId of record.access.retiredServiceTokenIds ?? []) {
-      if (retiredStId && retiredStId !== record.access.serviceTokenId) {
-        out.push({
-          kind: 'access-service-token',
-          id: retiredStId,
-          message: `An earlier service token, ${retiredStId}`,
-        });
-      }
-    }
+  for (const { id, name, target, preview, adopted } of record.dns ?? []) {
+    const shown = shownHostname(name);
+    if (preview) add('preview-name', id ?? name, `The name ${shown}, for the preview of a dev server`);
+    else add('dns-record', id ?? name, adopted ? `The DNS record ${shown}` : `The DNS record ${shown}, which leads to ${target}`, adopted);
   }
-  for (const entry of record.dns ?? []) {
-    const name = shownHostname(entry.name);
-    out.push(entry.preview
-      ? { kind: 'preview-name', id: entry.id ?? entry.name, message: `The name ${name}, for the preview of a dev server` }
-      : { kind: 'dns-record', id: entry.id ?? entry.name, message: `The DNS record ${name}, which leads to ${entry.target}` });
-  }
-  if (record.kv?.namespaceId) {
-    out.push({ kind: 'kv-namespace', id: record.kv.namespaceId, message: `The KV namespace ${record.kv.title}` });
-  }
-  if (record.r2?.bucketName) {
-    out.push({ kind: 'r2-bucket', id: record.r2.bucketName, message: `The R2 bucket ${record.r2.bucketName}` });
-  }
-  if (record.secretsStore?.storeId) {
-    out.push({ kind: 'secrets-store', id: record.secretsStore.storeId, message: `The Secrets Store ${record.secretsStore.storeName}` });
-  }
+  if (kv) add('kv-namespace', kv.namespaceId, `The KV namespace ${kv.title}`, kv.adopted);
+  if (r2) add('r2-bucket', r2.bucketName, `The R2 bucket ${r2.bucketName}`, r2.adopted);
+  if (secretsStore) add('secrets-store', secretsStore.storeId, `The Secrets Store ${secretsStore.storeName}`, secretsStore.adopted);
   return out;
 }

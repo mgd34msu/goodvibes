@@ -70,7 +70,6 @@ import { closedInWorktree, placesInWorktree } from './kept-worktree.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { explainRefusedChanges, explainRefusedSettings, type FoldersNotToChange } from './refused-changes.ts';
-import { runLaterPlaces } from './run-later.ts';
 import { buildSeatbeltRules, seatbeltStart } from './seatbelt.ts';
 import { startSeatbelt } from './seatbelt-start.ts';
 import {
@@ -272,6 +271,8 @@ export function wrapContainedCommand(
     readonly resourceLimits?: ContainmentResourceLimits | undefined;
     /** The id the caller has for the command already. */
     readonly id?: string | undefined;
+    /** For `askGitBeforehand`: goes only as far as it may have to ask Git something, and wraps nothing. */
+    readonly isOnlyToAsk?: boolean | undefined;
   },
 ): WrappedCommand {
   const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
@@ -352,11 +353,6 @@ export function wrapContainedCommand(
       });
     const expandedProductHomes = expandBwrapTargets(productHomes);
     const expandedDeniedTargets = expandBwrapTargets(deniedHomeTargets);
-    // Only the start files that aren't closed as a whole: a cover to read from would open them again.
-    const closed = new Set(expandedDeniedTargets);
-    const isClosed = (path: string): boolean => isInOneOf(path, closed);
-    const runLater = runLaterPlaces(realHome, seatbelt ? 'macos' : 'linux', options.extraRwBinds).filter(({ path }) => !isClosed(path));
-    const expandedWriteDeniedTargets = [...expandedDeniedTargets, ...expandBwrapTargets(runLater.map(({ path }) => path))];
     const isWorktreeExemptProductHome = (d: string, target: string, isV4Wt: boolean): boolean =>
       isV4Wt
       && expandedProductHomes.some((ph) => isPathEqual(d, ph))
@@ -402,6 +398,7 @@ export function wrapContainedCommand(
       open: ownFolders,
       asksAboutSubmodules: () => isHelped() && StandInFolders.areUsable(rawHome),
     });
+    if (options.isOnlyToAsk) return { cmd: onHost, sandboxedWithBwrap: false, processesAbove: 0, sandboxBackend: 'none', containmentStatus: 'host' };
     // Where no helper decides what a command does in them, there can be thousands to open to it.
     const [gitFolders, submodules]: readonly [readonly GitFolder[], readonly Submodule[]] = allSubmodules.length > 0 && isHelped()
       ? [[...folders, ...allSubmodules], []]
@@ -432,7 +429,7 @@ export function wrapContainedCommand(
       const open = [...(options.readOnlyCwd ? [] : [realCwd]), ...(options.extraRwBinds ?? []).map((path) => resolveRealOrParent(path))];
       const closed = (options.extraRoBinds ?? []).map((path) => resolveRealOrParent(path));
       const mayWrite = (path: string): boolean => !isInOneOf(path, new Set(closed))
-        && (open.some((folder) => isPathAtOrInside(path, folder)) || (isInOwnFolder(path) && !expandedWriteDeniedTargets.some((denied) => isPathAtOrInside(path, denied))));
+        && (open.some((folder) => isPathAtOrInside(path, folder)) || (isInOwnFolder(path) && !expandedDeniedTargets.some((denied) => isPathAtOrInside(path, denied))));
       return WorktreeCheck.worktreesIn(repositories, submodules, new Set(repositories.flatMap((git) => git.onTheWay.slice(-1))), mayWrite);
     };
     const aroundToShow = around.filter((top) => !isInOwnFolder(top));
@@ -635,9 +632,8 @@ export function wrapContainedCommand(
           return false;
         }
         if (realHome && (norm === realHome || !escapesRelative(relative(norm, realHome)))) return false;
-        const blockedTargets = isWritable ? expandedWriteDeniedTargets : expandedDeniedTargets;
         if (
-          blockedTargets.some((d) => {
+          expandedDeniedTargets.some((d) => {
             if (isWorktreeExemptProductHome(d, norm, allowV4WorktreeRo && !isWritable)) {
               return false;
             }
@@ -680,7 +676,7 @@ export function wrapContainedCommand(
         extraRwBindsArgs.push('--bind', folder, folder);
       }
       const isInOpenFolder = (path: string): boolean => isInOwnFolder(path)
-        && !expandedWriteDeniedTargets.some((denied) => isPathAtOrInside(path, denied) || isPathAtOrInside(denied, path));
+        && !expandedDeniedTargets.some((denied) => isPathAtOrInside(path, denied) || isPathAtOrInside(denied, path));
       for (const rawRw of options.extraRwBinds ?? []) {
         if (!rawRw || !existsSync(rawRw)) continue;
         const absRw = resolve(rawRw);
@@ -717,23 +713,18 @@ export function wrapContainedCommand(
       });
 
       // Cover sensitive $HOME subpaths (including ~/.goodvibes, ~/.ssh, ~/.aws, ~/.cargo/credentials*,
-      // browser profiles/caches, shell history, shell rc files, etc.) across ALL bound roots (realCwd,
+      // browser profiles/caches, shell history, etc.) across ALL bound roots (realCwd,
       // auto-bound RO dirs, extraRoBinds, extraRwBinds), emitted LAST after all binds.
-      // For high-risk credential directories AND persistence/credential dotfiles under writable bound roots,
+      // For high-risk credential directories and files under writable bound roots,
       // cover even when absent on host (and cover dangling symlink targets via lstat) so a process launched
-      // in $HOME cannot plant ~/.ssh/authorized_keys, ~/.bash_profile, ~/.gitconfig, or follow a dangling symlink!
+      // in $HOME cannot plant ~/.ssh/authorized_keys, ~/.gitconfig, or follow a dangling symlink!
       const ALWAYS_COVER_HOME_DIRS = new Set([
         '.ssh', '.aws', '.gnupg', '.goodvibes', '.kube', '.docker',
         '.azure', '.config/gh', '.config/gcloud', '.config/op', '.password-store',
-        '.config/fish', '.config/direnv', '.config/autostart', '.config/systemd', '.config/environment.d',
         '.local/share/keyrings',
-        'Library/LaunchAgents',
         HARNESS_PROFILES,
       ]);
       const ALWAYS_COVER_HOME_FILES = new Set([
-        '.bashrc', '.zshrc', '.profile', '.bash_profile', '.zprofile',
-        '.zshenv', '.zlogin', '.zlogout', '.bash_login', '.bash_logout', '.bash_aliases',
-        '.envrc', '.direnvrc',
         '.gitconfig', '.npmrc', '.netrc', '.git-credentials', '.pypirc',
         '.yarnrc', '.yarnrc.yml',
         '.gem/credentials',
@@ -800,20 +791,13 @@ export function wrapContainedCommand(
       }
       const sensitiveCovers: string[] = [];
       const seenCovers = new Set<string>();
-      /** Folders that are there and can only be read. Nothing can be made in them, not even something to mount on. */
-      const readOnlyCovers = new Set<string>();
-      const addCover = (targetPath: string, isDir: boolean, roBindSource?: string): void => {
+      const addCover = (targetPath: string, isDir: boolean): void => {
         if (isProtectedCoverRoot(targetPath) || targetPath === realCwd) return;
         if (seenCovers.has(targetPath)) return;
         // It can't be made there, not even to mount on.
         if (isInsideExistingNestedRoDir(targetPath) && pathEntryLstat(targetPath) === null) return;
         seenCovers.add(targetPath);
-        const source = roBindSource === undefined ? undefined : resolveRealOrParent(roBindSource);
-        const mayBeRead = source !== undefined && (source === roBindSource || !expandedDeniedTargets.some((denied) => isPathAtOrInside(source, denied)));
-        if (mayBeRead) {
-          sensitiveCovers.push('--ro-bind', source, targetPath);
-          if (isDir) readOnlyCovers.add(targetPath);
-        } else if (isDir) sensitiveCovers.push('--tmpfs', targetPath);
+        if (isDir) sensitiveCovers.push('--tmpfs', targetPath);
         else sensitiveCovers.push('--ro-bind', '/dev/null', targetPath);
       };
 
@@ -830,8 +814,6 @@ export function wrapContainedCommand(
         readonly target: string;
         readonly alwaysCoverDir: boolean;
         readonly alwaysCoverFile: boolean;
-        /** When true (e.g. ~/.cargo/config.toml), existing files are bound read-only instead of hidden with /dev/null. */
-        readonly readOnlyCover?: boolean | undefined;
       }
       const sensitiveSpecMap = new Map<string, BwrapSensitiveSpec>();
       const upsertSpec = (entry: BwrapSensitiveSpec): void => {
@@ -839,13 +821,10 @@ export function wrapContainedCommand(
         if (!prev) {
           sensitiveSpecMap.set(entry.target, entry);
         } else {
-          // A full read+write deny always dominates a read-only cover on the same path.
-          const readOnlyCover = Boolean(prev.readOnlyCover && entry.readOnlyCover);
           sensitiveSpecMap.set(entry.target, {
             target: entry.target,
             alwaysCoverDir: prev.alwaysCoverDir || entry.alwaysCoverDir,
             alwaysCoverFile: prev.alwaysCoverFile || entry.alwaysCoverFile,
-            ...(readOnlyCover ? { readOnlyCover: true } : {}),
           });
         }
       };
@@ -861,7 +840,6 @@ export function wrapContainedCommand(
               target: resolved,
               alwaysCoverDir: spec.alwaysCoverDir,
               alwaysCoverFile: spec.alwaysCoverFile || (danglingSymlink && !spec.alwaysCoverDir),
-              ...(spec.readOnlyCover ? { readOnlyCover: true } : {}),
             });
           }
         } catch {
@@ -885,20 +863,6 @@ export function wrapContainedCommand(
           target: envEntry.path,
           alwaysCoverDir: envEntry.kind === 'dir',
           alwaysCoverFile: envEntry.kind === 'file',
-        });
-      }
-      for (const { path, kind } of runLater) {
-        let leadsToClosed = true;
-        try {
-          leadsToClosed = isClosed(resolveRealOrParent(path));
-        } catch {
-          // A link that leads to itself.
-        }
-        addSpec({
-          target: path,
-          alwaysCoverDir: kind === 'dir',
-          alwaysCoverFile: kind === 'file',
-          readOnlyCover: !leadsToClosed,
         });
       }
       for (const prodHome of productHomes) {
@@ -1242,12 +1206,12 @@ export function wrapContainedCommand(
 
       const notThereYet = new Set<string>();
       for (const spec of sensitiveSpecs) {
-        const { target, alwaysCoverDir, alwaysCoverFile, readOnlyCover } = spec;
+        const { target, alwaysCoverDir, alwaysCoverFile } = spec;
         if (!isStrictlyInsideAnyRoot(target, hostBoundRoots)) continue;
         const st = pathEntryLstat(target);
         if (!st) {
           if (!isStrictlyInsideAnyRoot(target, writableBoundRoots)) continue;
-          if (isInsideExistingNestedRoDir(target) || isInOneOf(target, readOnlyCovers)) continue;
+          if (isInsideExistingNestedRoDir(target)) continue;
           if (hasUncoveredSymlinkAncestor(target)) continue;
           const parentSt = pathEntryLstat(dirname(target));
           const parentCanHoldChild =
@@ -1269,7 +1233,6 @@ export function wrapContainedCommand(
               realTarget !== target
               && !realTargetIsProtectedOrHomeAncestor
               && isStrictlyInsideAnyRoot(realTarget, writableBoundRoots)
-              && !isInOneOf(realTarget, readOnlyCovers)
               && !pathEntryLstat(realTarget)?.isSymbolicLink()
             ) {
               const realParentSt = pathEntryLstat(dirname(realTarget));
@@ -1282,9 +1245,8 @@ export function wrapContainedCommand(
         }
         try {
           if (st.isDirectory() || st.isFile()) {
-            const roSrc = readOnlyCover && (st.isFile() || st.isDirectory()) ? target : undefined;
             if (!hasUncoveredSymlinkAncestor(target)) {
-              addCover(target, st.isDirectory(), roSrc);
+              addCover(target, st.isDirectory());
             }
             const realTarget = resolveRealOrParent(target);
             const realTargetIsProtectedOrHomeAncestor =
@@ -1296,13 +1258,12 @@ export function wrapContainedCommand(
               && isStrictlyInsideAnyRoot(realTarget, hostBoundRoots)
               && (!pathEntryLstat(realTarget)?.isSymbolicLink() || isInsideAnyOverlay(realTarget))
             ) {
-              addCover(realTarget, st.isDirectory(), readOnlyCover && (st.isFile() || st.isDirectory()) ? realTarget : undefined);
+              addCover(realTarget, st.isDirectory());
             }
           } else if (st.isSymbolicLink()) {
             // If parent directory was overlaid with `--tmpfs`, cover the symlink path itself on tmpfs so
             // neither writes nor `rm -f <dotfile> && echo evil > <dotfile>` can succeed or persist!
             let coverDirOnOverlay = alwaysCoverDir;
-            let overlayRoSrc: string | undefined;
             const realTarget = resolveRealOrParent(target);
             const targetIsProtectedOrHomeAncestor =
               isProtectedCoverRoot(realTarget)
@@ -1313,16 +1274,13 @@ export function wrapContainedCommand(
               try {
                 const targetStat = statSync(realTarget);
                 coverDirOnOverlay = targetStat.isDirectory();
-                if (readOnlyCover && (targetStat.isFile() || targetStat.isDirectory())) {
-                  overlayRoSrc = realTarget;
-                }
                 const realLstat = pathEntryLstat(realTarget);
                 if (
                   (targetStat.isDirectory() || targetStat.isFile())
                   && (realInsideBound || realInRoSystem)
                   && (!realLstat?.isSymbolicLink() || isInsideAnyOverlay(realTarget))
                 ) {
-                  addCover(realTarget, targetStat.isDirectory(), readOnlyCover && (targetStat.isFile() || targetStat.isDirectory()) ? realTarget : undefined);
+                  addCover(realTarget, targetStat.isDirectory());
                 }
               } catch {
                 // Dangling symlink pointing inside a writable bound root: cover resolved target so writes fail closed
@@ -1335,22 +1293,13 @@ export function wrapContainedCommand(
               }
             }
             if (isDirectChildOfOverlay(target)) {
-              addCover(target, coverDirOnOverlay, overlayRoSrc);
+              addCover(target, coverDirOnOverlay);
             }
           }
         } catch {
           // Skip unreadable entry
         }
       }
-
-      const openInCovers = runLater.flatMap(({ path, open }) => open.flatMap((folder): readonly Mount[] => {
-        const source = resolveRealOrParent(folder);
-        if (!isStrictlyInsideAnyRoot(folder, writableBoundRoots) || isInsideExistingNestedRoDir(source)) return [];
-        if (expandedDeniedTargets.some((denied) => isPathAtOrInside(denied, source) || isPathAtOrInside(source, denied))) return [];
-        return [[path, folder], [dirname(source), source]]
-          .flatMap(([cover = '', at = '']) => (seenCovers.has(cover) ? [{ kind: 'bind', source, path: at, folder: true } as const] : []))
-          .filter((mount, i, all) => all.findIndex((other) => other.path === mount.path) === i);
-      }));
 
       const protectedPaths = [...coveredSensitiveTargets,...postRwRoBindPaths, ...effectiveNonexistentNestedRoPaths, ...closedInGit]
         .filter((path) => !notThereYet.has(path));
@@ -1388,12 +1337,9 @@ export function wrapContainedCommand(
       const settingsForGit = forGit?.settings ?? (gitIdentity ? join(GIT_SETTINGS_AT, '0') : null);
       const settingsCover = settingsAreCovered && realHome !== '' ? gitSettingsCover(realHome, settingsForGit) : null;
       const closedSettings = settingsCover === null ? new Set<string>() : closedGitSettings(realHome);
-      // A device can't be opened there, and a program that finds a file it can't read says so or gives up.
-      const nothingYet = realHome === '' ? null : gitSettingsCover(realHome, null);
-      const readable = new Set(sensitiveSpecs.filter((spec) => spec.readOnlyCover && spec.alwaysCoverFile).map(({ target }) => target));
       const covers = mountsOf([...postRwRoBinds, ...sensitiveCovers]).map((mount) => {
         if (mount.source !== '/dev/null') return mount;
-        const source = closedSettings.has(mount.path) ? settingsCover : readable.has(mount.path) ? nothingYet : null;
+        const source = closedSettings.has(mount.path) ? settingsCover : null;
         return source === null ? mount : { ...mount, source };
       });
       const settingsMounts: readonly Mount[] = [
@@ -1432,7 +1378,7 @@ export function wrapContainedCommand(
       const replacedFiles = new Set(gitSettings.map(({ path }) => path));
 
       const databases = options.isolateNetwork ? [] : databaseMounts(sessionFolder ? join(sessionFolder, 'tmp') : undefined);
-      let mounts: readonly Mount[] = [...boundFolders, ...overlayMounts, ...covers, ...openInCovers, ...pointers, ...settingsMounts, ...profileMounts, ...databases];
+      let mounts: readonly Mount[] = [...boundFolders, ...overlayMounts, ...covers, ...pointers, ...settingsMounts, ...profileMounts, ...databases];
       const tmpArgs = sessionFolder || helper ? [] : ['--tmpfs', '/tmp'];
       if (sessionFolder || helper) {
         mounts = [
@@ -1441,7 +1387,6 @@ export function wrapContainedCommand(
           ...gitSettings,
           ...overlayMounts,
           ...covers,
-          ...openInCovers,
           ...pointers,
           ...settingsMounts,
           ...profileMounts,
@@ -1601,7 +1546,7 @@ export function wrapContainedCommand(
     const withSubmodules = hasHelper ? gitFolders.filter((git) => git.submoduleAt) : [];
     const isOfProject = (path: string): boolean => realCwd !== realHome && isPathAtOrInside(path, realCwd);
     const rightsToKeep = (): Map<string, KeptAs> => {
-      const places = expandedWriteDeniedTargets.filter((path) => pathEntryLstat(path) !== null);
+      const places = expandedDeniedTargets.filter((path) => pathEntryLstat(path) !== null);
       return new Map<string, KeptAs>([
         ...foldersAbove(realHome, places, isOfProject).map((path) => [path, 'whole'] as const),
         // With Landlock alone, it can do that with what is closed as well.
@@ -1609,7 +1554,7 @@ export function wrapContainedCommand(
           ? [
               ...places.map((path) => [path, 'whole'] as const),
               ...[...gitFolders, ...submodules].flatMap((git) => git.fixed.map((path) => [path, isOfProject(path) ? 'open' : 'whole'] as const)),
-              ...places.filter(isClosed).flatMap((path) => withEntries(path)).map((path) => [path, 'no more'] as const),
+              ...places.flatMap((path) => withEntries(path)).map((path) => [path, 'no more'] as const),
             ]
           : []),
         ...rightsOfOthers(worktrees, isAlone),

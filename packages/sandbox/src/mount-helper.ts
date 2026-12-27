@@ -12,6 +12,13 @@ export const HELPER = 'A helper of GoodVibes.';
 export const QUESTIONS = 'questions';
 /** After the path of such a copy: what a program is to read instead (see `lookAndPutRealFirst` in `git-settings.ts`). */
 export const ASIDE = '.aside';
+/**
+ * What GoodVibes puts into a folder of the command's own only to mount something on it has this time, in seconds since 1970: that
+ * is when it was last read and changed. The entry itself says so, because the helpers rename and remove such entries, and because
+ * it still has to be known after a crash. Its permissions can't say it, as a command can make files and folders with any of them.
+ * The number has no meaning. Every disk can keep it, also one that only knows even seconds since 1980.
+ */
+export const MOUNT_POINT_TIME = 611_953_274;
 
 /**
  * How a helper in Perl opens the paths it was given. They were checked some time ago, and a command may have put a link in the
@@ -300,13 +307,16 @@ sub place {
   make_mark($name, $folder, $in, $is_mark ? () : (0755, 0644));
   syscall($n{close}, $in);
 }
-# In a folder of the command's own, it has permissions that tell it from what the command makes (MOUNT_POINT_MODE).
+# In a folder of the command's own, it has a time that tells it from what the command makes, and nobody can use it.
 sub make_mark {
   my ($path, $folder, $in, $for_folder, $for_file) = @_;
   $in //= -100;
-  return syscall($n{mkdirat}, $in, $path, $for_folder // 0400) == 0 if $folder;
+  my $times = pack 'q4', (${MOUNT_POINT_TIME}, 0) x 2;
+  return syscall($n{mkdirat}, $in, $path, $for_folder // 0400) == 0 && (defined $for_folder || syscall($n{utimensat}, $in, $path, $times, 0x100) == 0) if $folder;
   my $open = syscall($n{openat}, $in, $path, 0300, $for_file // 0100);
-  return $open >= 0 && syscall($n{close}, $open) == 0;
+  my $is_done = $open >= 0 && (defined $for_file || syscall($n{utimensat}, $open, 0, $times, 0) == 0);
+  syscall($n{close}, $open) if $open >= 0;
+  return $is_done;
 }
 sub attach {
   my ($kind, $source, $path) = @_;
@@ -1306,8 +1316,12 @@ sub make_scratch {
 }
 sub tell_kept { print STDERR "goodvibes: $_[0]\n" }
 
-# One is open for writing for a moment, see tell_written.
-sub is_mark { my ($mode, $size) = @_[2, 7]; return defined $mode && ($mode == 0040400 || ($mode & ~0200) == 0100100 && !$size) }
+# Whether a "stat" is of something made by make_mark. The one for a file can have been written to since then (tell_written).
+sub is_mark {
+  my ($mode, $size, $read, $changed) = @_[2, 7 .. 9];
+  my $is_as_made = defined $mode && $changed == ${MOUNT_POINT_TIME};
+  return $is_as_made && $mode >> 12 == 4 || defined $mode && $mode >> 12 == 8 && !$size && ($is_as_made || $read == ${MOUNT_POINT_TIME});
+}
 sub mark { my @s = lstat $_[0]; return @s ? is_mark(@s) ? 1 : 0 : undef }
 sub take_mark { return rmdir $_[0] || unlink $_[0] }
 
@@ -1395,9 +1409,15 @@ sub remove_there {
   ask_to_save($copy) if $copy && $name eq 'config.lock' && !$error;
   return $error;
 }
-# Has GoodVibes save what the command has written to its copy. When another program puts new settings in the place of the real
-# ones, a command sees those until the link is there again (cover_settings), and would leave out what isn't saved yet.
-sub ask_to_save { my ($copy) = @_; ask($copy->{path} =~ s{[^/]+\z}{${QUESTIONS}}r, substr $copy->{path}, length "$host/real") }
+# Has GoodVibes save what the command has written to its copy. When GoodVibes or another program puts new settings in the place of
+# the real ones, a command sees those until the link is there again (cover_settings), and would leave out what isn't saved yet. So
+# the link is there before the command goes on.
+sub ask_to_save {
+  my ($copy) = @_;
+  ask($copy->{path} =~ s{[^/]+\z}{${QUESTIONS}}r, substr $copy->{path}, length "$host/real");
+  # There are never more than 16384 changes.
+  for (1 .. 64) { read_changes() or last }
+}
 
 # Before Linux 5.9: what Git has in its folder for the worktree of another session stays there.
 sub all_stays {
@@ -1879,7 +1899,7 @@ sub renew {
 sub put_new {
   my ($f, $name, $source, $is_folder, $is_free, $is_closed) = @_;
   my ($here, $next) = ("$f->{at}/$name", "$f->{at}/.goodvibes-next");
-  make_mark($next, $is_folder) or return;
+  make_mark($next, $is_folder) or return take_mark($next);
   # It may be gone again.
   show($source, "$f->{seen}/.goodvibes-next", $is_closed) or return take_mark($next);
   delete $f->{put}{$name};
@@ -2309,10 +2329,13 @@ const fields = (from, to) => {
   const part = text.slice(from, to);
   return part === "" ? [] : part.slice(0, -1).split("\0");
 };
-const makeMark = (path, isFolder, folder = -100, modes = [0o400, 0o100]) => {
-  if (isFolder) return does("mkdirat", folder, path, modes[0]);
-  const open = call("openat", folder, path, 0o300, modes[1]);
-  return open >= 0 && does("close", open);
+const makeMark = (path, isFolder, folder = -100, modes) => {
+  const times = new BigInt64Array([${MOUNT_POINT_TIME}n, 0n, ${MOUNT_POINT_TIME}n, 0n]);
+  if (isFolder) return does("mkdirat", folder, path, modes?.[0] ?? 0o400) && (modes !== undefined || does("utimensat", folder, path, times, 0x100));
+  const open = call("openat", folder, path, 0o300, modes?.[1] ?? 0o100);
+  const isDone = open >= 0 && (modes !== undefined || does("futimens", open, times));
+  if (open >= 0) call("close", open);
+  return isDone;
 };
 const makeFile = (path) => { const open = call("open", path, 0o101, 0o666); if (open >= 0) call("close", open); };
 /** The folder something lies in, and its name there. */
@@ -2966,9 +2989,12 @@ const makeScratch = (t, name, text) => {
 };
 const tellKept = (text) => { const all = Buffer.from("goodvibes: " + text + "\n", "latin1"); call("write", 2, all, all.length); };
 
+// Whether this is something made by makeMark. The one for a file can have been written to since then (tellWritten).
+const isMarkAt = (s) => {
+  const [wasRead, isAsMade] = [0, 16].map((at) => s.times.readBigInt64LE(at) === ${MOUNT_POINT_TIME}n);
+  return isAsMade && s.isFolder || s.isFile && !s.size && (isAsMade || wasRead);
+};
 /** Whether there is a mark (true), something else (false) or nothing (undefined). */
-// One is open for writing for a moment, see tellWritten.
-const isMarkAt = (s) => (s.isFolder ? s.permissions === 0o400 : s.isFile && (s.permissions & ~0o200) === 0o100 && !s.size);
 const mark = (path) => { const s = lstat(path); return s ? isMarkAt(s) : undefined; };
 
 // Whether there is a real entry under this name (true), one of the command's own (false), or none. What another program has
@@ -3056,9 +3082,14 @@ const remove = (folder, at, flags) => {
   if (copy && name === "config.lock" && !result) askToSave(copy);
   return result;
 };
-// Has GoodVibes save what the command has written to its copy. When another program puts new settings in the place of the real
-// ones, a command sees those until the link is there again (coverSettings), and would leave out what isn't saved yet.
-const askToSave = (copy) => { ask(copy.path.replace(/[^/]+$/, "${QUESTIONS}"), copy.path.slice((host + "/real").length)); };
+// Has GoodVibes save what the command has written to its copy. When GoodVibes or another program puts new settings in the place of
+// the real ones, a command sees those until the link is there again (coverSettings), and would leave out what isn't saved yet. So
+// the link is there before the command goes on.
+const askToSave = (copy) => {
+  ask(copy.path.replace(/[^/]+$/, "${QUESTIONS}"), copy.path.slice((host + "/real").length));
+  // There are never more than 16384 changes.
+  for (let i = 0; i < 64 && readChanges(); i += 1);
+};
 
 // Before Linux 5.9: what Git has in its folder for the worktree of another session stays there.
 const allStays = (f, isReal) => {
@@ -3520,7 +3551,7 @@ const renew = (f, name, isReplaced = false) => {
 };
 const putNew = (f, name, source, isFolder, own, isClosed = false) => {
   const [here, next] = [f.at + "/" + name, f.at + "/.goodvibes-next"];
-  if (!makeMark(next, isFolder)) return;
+  if (!makeMark(next, isFolder)) { takeMark(next); return; }
   // It may be gone again.
   if (!show(source, f.seen + "/.goodvibes-next", isClosed)) { takeMark(next); return; }
   f.put.delete(name);

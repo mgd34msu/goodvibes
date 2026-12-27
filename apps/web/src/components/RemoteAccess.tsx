@@ -37,7 +37,7 @@ export function RemoteAccess({ client, call, isConnected, changes, accessKeyChan
   if (reading?.isRefused) {
     return (
       <div className="gv-card gv-muted" style={{ fontSize: 12 }}>
-        This device may only use the chats. Devices are paired and changed on the computer GoodVibes runs on, or on a device that may do everything.
+        This device may only do what it was paired for. Devices are paired and changed on the computer GoodVibes runs on, or on a device that may do everything.
       </div>
     );
   }

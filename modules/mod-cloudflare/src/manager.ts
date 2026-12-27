@@ -28,6 +28,7 @@ import {
   type PreviewNames,
 } from './preview-names.ts';
 import { CloudflareStateStore } from './provisioned.ts';
+import { RequestCutError } from './request.ts';
 import { buildTokenRequirements, resolveComponents } from './token-resolvers.ts';
 import { CloudflareTunnelConnector, type CloudflareTunnelConnectorOptions } from './tunnel-connector.ts';
 import {
@@ -74,7 +75,7 @@ export class CloudflareControlPlaneManager {
 
   private readonly ctx: CloudflareManagerRuntimeContext;
   private writeChain: Promise<void> = Promise.resolve();
-  private disposed = false;
+  private readonly over = new AbortController();
 
   constructor(options: CloudflareManagerOptions = {}) {
     this.state = new CloudflareStateStore(options.db);
@@ -87,6 +88,7 @@ export class CloudflareControlPlaneManager {
       fetchImpl,
       dnsLookupFn: options.dnsLookupFn,
       nowFn,
+      stop: this.over.signal,
     });
     this.connector = new CloudflareTunnelConnector({
       baseEnv: env,
@@ -106,7 +108,8 @@ export class CloudflareControlPlaneManager {
       allowEnvFallback: options.allowEnvFallback ?? true,
       getExtraSecrets: options.getExtraSecrets,
       nowFn,
-      isDisposed: () => this.disposed,
+      isDisposed: () => this.over.signal.aborted,
+      stop: this.over.signal,
     };
   }
 
@@ -162,7 +165,7 @@ export class CloudflareControlPlaneManager {
   async discover(input?: CloudflareDiscoverInput): Promise<CloudflareDiscoverResult> {
     const { client } = await this.createClient(input);
     const config = this.state.readConfig();
-    return discoverAccountResources(client, {
+    const found = await discoverAccountResources(client, {
       accountId: input?.accountId,
       configuredAccountId: config.accountId,
       zoneId: input?.zoneId,
@@ -171,6 +174,8 @@ export class CloudflareControlPlaneManager {
       configuredZoneName: config.zoneName,
       includeResources: input?.includeResources,
     });
+    if (!this.over.signal.aborted) this.state.noteAccounts(found.accounts);
+    return found;
   }
 
   /**
@@ -263,7 +268,7 @@ export class CloudflareControlPlaneManager {
   }
 
   async dispose(): Promise<void> {
-    this.disposed = true;
+    if (!this.over.signal.aborted) this.over.abort(new RequestCutError());
     await this.connector.stop().catch(() => {});
     await this.enqueueWrite(async () => {
       await this.connector.dispose();

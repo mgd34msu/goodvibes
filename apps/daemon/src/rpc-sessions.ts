@@ -34,6 +34,7 @@ import {
   withFilesUpTo,
   withValue,
   type AttachmentRecord,
+  type CheckpointRecord,
   type DriverId,
   type ModuleContext,
   type PermissionMode,
@@ -86,6 +87,7 @@ import {
   isPrincipalAllowedProject,
   isPrincipalAllowedSession,
   isRestrictedDevicePrincipal,
+  isSessionScopedPrincipal,
   linkSessionLimit,
   reclampSessionCeilingForLiveGlobal,
   cleanRpcOutputForPrincipal,
@@ -105,9 +107,9 @@ import { addPiece, attachFromDisk, readPiece, storedFiles } from './arriving-fil
 import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.ts';
 import { chatAsJson, chatAsMarkdown } from './chat-export.ts';
 import { changeLevelOf } from './chat-level.ts';
+import { goBackInChat, type PutBackOptions } from './checkpoint-with-chat.ts';
 import { cleanValue } from './clean-messages.ts';
 import { NOT_KEPT, stateOf, storeSummary, summariesOf, summaryCalled, undoSummaries } from './conversation-summary.ts';
-import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { findCleanedChats } from './found-chats.ts';
 import { goneChats } from './gone-chats.ts';
 import { applyArrivedSecurity } from './handoff-security.ts';
@@ -117,8 +119,9 @@ import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
 import type { PlaceOfComputer } from './other-computer.ts';
+import { noteChosenModel } from './pinned-models.ts';
 import { refusedByHook, refusedByPlugin } from './refused-by-hook.ts';
-import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
+import { checkpointsMadeWith } from './safety-checkpoints.ts';
 import { roomForTexts } from './texts-in-window.ts';
 import { withoutHeld, withoutHeldTexts } from './texts-once.ts';
 import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
@@ -570,6 +573,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(nextModel !== undefined ? { model: nextModel } : {}),
         ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
       });
+      const chosen = p.model?.trim();
+      // A sign-in for one chat doesn't see which models were chosen, so what it chooses doesn't count either.
+      if (chosen && chosen.toLowerCase() !== 'auto' && nextDriverId === 'native' && !isSessionScopedPrincipal(caller)) noteChosenModel(daemon, chosen);
       if (p.title !== undefined && updated.title !== existing.title) {
         // One that does not run, or cannot be told, gets the title with its next start or message.
         void activeDriverSessions.get(p.sessionId)?.session.setTitle?.(updated.title).catch(() => {});
@@ -702,7 +708,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
 
   /**
    * Makes a session ready to lose everything after a message, with null all of it, which the caller then does without a wait.
-   * Gives what became of the files that were to be restored.
+   * No turn may begin in it until then. Gives what became of the files that were to be restored.
    */
   const readyToRewind = async (
     { sessionId, upToMessageId, restoreWorkspace }: { readonly sessionId: string; readonly upToMessageId: string | null; readonly restoreWorkspace?: boolean | undefined },
@@ -730,12 +736,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     if (live.daemonStopped || sink.isClosed()) {
       throw new Error('GoodVibes is stopping.');
     }
-    const liveSess = sink.getSession(sessionId);
-    if (!liveSess) {
-      throw new Error('This chat was deleted meanwhile');
-    }
-    if (liveSess.status !== 'idle' || liveSess.activeTurnId) {
-      throw new Error(whyNotIdle(liveSess));
+    if (!sink.getSession(sessionId)) {
+      throw new Error('This chat was deleted meanwhile.');
     }
     return restored;
   };
@@ -756,8 +758,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const { sessionId, upToMessageId = null, restoreWorkspace } = p;
-      const restored = await readyToRewind({ sessionId, upToMessageId, restoreWorkspace });
-      return { ok: true, removedMessages: sink.rewindSessionMessages(sessionId, upToMessageId), workspaceRestored: false, ...restored };
+      return engine.whileNoTurnBegins(sessionId, () => readyToRewind({ sessionId, upToMessageId, restoreWorkspace }), (restored) => (
+        { ok: true, removedMessages: engine.takeBackTo(sessionId, upToMessageId), workspaceRestored: false, ...restored }));
     }),
   });
 
@@ -1216,8 +1218,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const copy = await forkSession(session, { title: `${session.title} (branch)`, upToMessageId }, call);
         return { ...send(copy.id), session: sanitizeSessionRecordForPrincipal(copy, caller, buildExportRedactionContext()) };
       }
-      const restored = await readyToRewind({ sessionId: p.sessionId, upToMessageId, restoreWorkspace: p.restoreWorkspace });
-      return { ...send(p.sessionId, upToMessageId), ...(restored ? { restored } : {}) };
+      const { sessionId, restoreWorkspace } = p;
+      return engine.whileNoTurnBegins(sessionId, () => readyToRewind({ sessionId, upToMessageId, restoreWorkspace }), (restored) => (
+        { ...send(sessionId, upToMessageId), ...(restored ? { restored } : {}) }));
     }, p.inCopy ? call?.signal : undefined),
   });
 
@@ -1529,113 +1532,51 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }),
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
-      const sess = sink.getSession(p.sessionId);
-      if (!sess) throw noSuchChat();
-      if (sess.status !== 'idle' || sess.activeTurnId) {
-        throw new Error(whyNotIdle(sess));
-      }
-      const primaryCwd = resolveSessionCwd(p.sessionId);
-      if (!primaryCwd) throw new Error(`Session "${p.sessionId}" has no workspace directory`);
-      const checkpoint = sink.listCheckpoints(p.sessionId).find((c) => c.id === p.checkpointId);
-      if (!checkpoint) throw new Error(`Checkpoint not found: ${p.checkpointId}`);
-      const requireOs = (): boolean => policy.requiresOsContainment();
+      return goBackInChat(daemon, p.sessionId, p, async () => {
+        const primaryCwd = resolveSessionCwd(p.sessionId);
+        if (!primaryCwd) throw new Error('The project of this chat is no longer in GoodVibes.');
+        const checkpoint = sink.listCheckpoints(p.sessionId).find((c) => c.id === p.checkpointId);
+        if (!checkpoint) throw new Error('This chat has no such checkpoint.');
 
-      const wsCtx = daemon.execution?.getSessionWorkspaceContext(p.sessionId);
-      const sessionFolders = resolveSessionGitFolders(
-        [primaryCwd, ...(wsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path)],
-      );
+        const wsCtx = daemon.execution?.getSessionWorkspaceContext(p.sessionId);
+        const sessionFolders = resolveSessionGitFolders(
+          [primaryCwd, ...(wsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path)],
+        );
 
-      const resolvedEntries: Array<{ readonly cwd: string; readonly checkpoint: import('@goodvibes/contracts').CheckpointRecord }> = [];
-      for (const cp of p.singleRepoOnly === true ? [checkpoint] : checkpointsMadeWith(sink, checkpoint)) {
-        const dirs = await resolveCheckpointFolders(cp.repoPath ?? primaryCwd, sessionFolders, { requireOsContainment: requireOs });
-        if (dirs.length === 0) {
-          throw notAllowed(`This checkpoint is of a folder that the chat doesn't work in any more: ${cp.repoPath ?? primaryCwd}`);
+        const entries: Array<{ readonly cwd: string; readonly checkpoint: CheckpointRecord }> = [];
+        for (const cp of p.singleRepoOnly === true ? [checkpoint] : checkpointsMadeWith(sink, checkpoint)) {
+          const dirs = await resolveCheckpointFolders(cp.repoPath ?? primaryCwd, sessionFolders, { requireOsContainment: () => policy.requiresOsContainment() });
+          if (dirs.length === 0) {
+            throw notAllowed(`This checkpoint is of a folder that the chat doesn't work in any more: ${cp.repoPath ?? primaryCwd}`);
+          }
+          entries.push(...dirs.map((dir) => ({ cwd: dir, checkpoint: cp })));
         }
-        resolvedEntries.push(...dirs.map((dir) => ({ cwd: dir, checkpoint: cp })));
-      }
-      const cwd = resolvedEntries[0]!.cwd;
 
-      const priorMsgs = sink.listMessages(p.sessionId);
-      const takenBack = p.forceFilesystemOnly === true
-        ? undefined
-        : turnsToTakeBack(priorMsgs, p.rollbackTurns === undefined ? checkpoint : { turns: p.rollbackTurns });
-      // Undefined when only the files go back.
-      const turns = p.forceFilesystemOnly === true ? undefined : takenBack?.turns ?? p.rollbackTurns;
-
-      const ds = activeDriverSessions.get(p.sessionId);
-      const rollbackDriverFn = turns !== undefined && ds?.session.rollback
-        ? () => ds.session.rollback!(turns, firstPromptOfLastTurns(priorMsgs, turns))
-        : undefined;
-
-      const keepSafetyCheckpoints = keepInSession({ sink, live }, p.sessionId);
-      let driverRolledBack = false;
-      let responsePayload: Record<string, unknown>;
-
-      if (resolvedEntries.length > 1) {
-        const multiRes = await restoreMultiRepoCheckpointGroup({
-          groupId: checkpoint.groupId ?? checkpoint.id,
-          entries: resolvedEntries,
-          rollbackDriver: rollbackDriverFn,
-          keepSafetyCheckpoints,
-          requireOsContainment: requireOs,
-        });
-        driverRolledBack = multiRes.driverRolledBack;
-        const primaryEntry = multiRes.restored.find((r) => r.checkpoint.id === checkpoint.id) ?? multiRes.restored[0]!;
-        const primarySafety = multiRes.safetyCheckpoints[0];
-        responsePayload = {
-          ok: true,
-          ...primaryEntry.result,
-          driverRolledBack: multiRes.driverRolledBack,
-          ...(primarySafety ? { safetyCheckpointId: primarySafety.id, safetyCheckpoint: primarySafety } : {}),
-          groupId: multiRes.groupId,
-          restoredRepos: multiRes.restored.map((r) => r.cwd),
-          restoredCheckpoints: multiRes.restored.map((r) => ({
-            checkpointId: r.checkpoint.id,
-            repoPath: r.cwd,
-            restoredCommitSha: r.result.restoredCommitSha,
-          })),
-          safetyCheckpoints: multiRes.safetyCheckpoints,
-          leftAlone: multiRes.leftAlone,
-          notRemoved: multiRes.notRemoved,
-          unreadable: multiRes.unreadable,
+        const putBack = async (options: PutBackOptions) => {
+          if (entries.length === 1) return { ok: true, ...await restoreHiddenCheckpoint({ ...options, cwd: entries[0]!.cwd, checkpoint }) };
+          const multiRes = await restoreMultiRepoCheckpointGroup({ ...options, groupId: checkpoint.groupId ?? checkpoint.id, entries });
+          const primaryEntry = multiRes.restored.find((r) => r.checkpoint.id === checkpoint.id) ?? multiRes.restored[0]!;
+          const primarySafety = multiRes.safetyCheckpoints[0];
+          return {
+            ok: true,
+            ...primaryEntry.result,
+            driverRolledBack: multiRes.driverRolledBack,
+            ...(primarySafety ? { safetyCheckpointId: primarySafety.id, safetyCheckpoint: primarySafety } : {}),
+            groupId: multiRes.groupId,
+            restoredRepos: multiRes.restored.map((r) => r.cwd),
+            restoredCheckpoints: multiRes.restored.map((r) => ({
+              checkpointId: r.checkpoint.id,
+              repoPath: r.cwd,
+              restoredCommitSha: r.result.restoredCommitSha,
+            })),
+            safetyCheckpoints: multiRes.safetyCheckpoints,
+            leftAlone: multiRes.leftAlone,
+            notRemoved: multiRes.notRemoved,
+            unreadable: multiRes.unreadable,
+          };
         };
-      } else {
-        const result = await restoreHiddenCheckpoint({
-          cwd,
-          checkpoint,
-          rollbackDriver: rollbackDriverFn,
-          keepSafetyCheckpoints,
-          requireOsContainment: requireOs,
-        });
-        driverRolledBack = result.driverRolledBack;
-        responsePayload = { ok: true, ...result };
-      }
-
-      if (live.daemonStopped || sink.isClosed()) {
-        throw new Error('GoodVibes is stopping.');
-      }
-      const liveSess = sink.getSession(p.sessionId);
-      if (!liveSess) {
-        throw new Error('This chat was deleted meanwhile');
-      }
-      if (liveSess.status !== 'idle' || liveSess.activeTurnId) {
-        throw new Error(whyNotIdle(liveSess));
-      }
-      const shouldEvictDriverSession = turns !== undefined && !driverRolledBack;
-      const liveDs = activeDriverSessions.get(p.sessionId);
-      const closing = shouldEvictDriverSession ? idleDriverSessions.closeOf(p.sessionId) : undefined;
-      if (takenBack) {
-        sink.rewindSessionMessages(p.sessionId, takenBack.keepUpTo);
-        if (driverRolledBack && liveDs) {
-          liveDs.seenThrough = sink.lastMessage(p.sessionId)?.id;
-          idleDriverSessions.remember(p.sessionId, liveDs);
-        }
-      }
-      if (shouldEvictDriverSession) {
-        await closing;
-        await nativeDriver?.evictSession(p.sessionId).catch(() => {});
-      }
-      return responsePayload;
+        return { checkpoint, putBack };
+      });
     }),
   });
 

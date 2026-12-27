@@ -29,7 +29,7 @@ const AT_ONCE_BYTES = 1024 * 1024;
 /** Does one small piece of `writes` after the other, with everything else going on in between. */
 export type WriteInSteps = (writes: Iterator<void>) => Promise<void>;
 
-const inTurn = (db: Database): WriteInSteps => async (writes) => {
+export const inTurn = (db: Database): WriteInSteps => async (writes) => {
   const pace = new Pace();
   for (let isDone = false; !isDone; await pace.rest()) {
     db.transaction(() => {

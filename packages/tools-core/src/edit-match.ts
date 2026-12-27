@@ -4,6 +4,7 @@ import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judg
 import { compileSafeRegex, doInSteps, Pace, type SafeRegex } from '@goodvibes/sandbox';
 import { editTargetBattery, whyNoAnswer } from './batteries.ts';
 import { AST_GREP_LANG_BY_EXTENSION, findNamedScopes, loadAstGrep, type AstGrepNodeLike, type CodeRange, type NamedScopes } from './code-scopes.ts';
+import { aboutUnnamedCode, newTextBySyntax, unknownPlaceholders, withEveryName, type NewText } from './edit-by-syntax.ts';
 import { fittedToPlaces, type SameIn } from './edit-indentation.ts';
 import { EditedFile, withPlainBreaks } from './edit-line-breaks.ts';
 
@@ -1248,55 +1249,6 @@ function collapseOutermostSpans(spans: readonly EditMatchSpan[]): { readonly spa
   return { spans: kept, collapsed };
 }
 
-/** `$NAME` stands for one part of the code and `$$$NAME` for several. What `$$$` alone or a name with `_` in front stands for isn't kept. */
-const PLACEHOLDER_RE = /\$\$\$(?:([A-Z_][A-Z0-9_]*)(?!\w)|(?![\w{]))|\$([A-Z_][A-Z0-9_]*)(?!\w)/g;
-
-const placeholdersIn = (text: string): ReadonlySet<string> => new Set([...text.matchAll(PLACEHOLDER_RE)].map(([whole]) => whole));
-
-/** The placeholders of the new text that the target keeps nothing for. One that is in the file itself is text and stays as it is written. */
-function unknownPlaceholders(content: string, nodes: readonly AstGrepNodeLike[], find: string, template: string): string[] {
-  const inTarget = placeholdersIn(find);
-  const kept = new Set([...inTarget].map((whole) => whole.replace(/^\$+/, '')).filter((name) => name !== '' && !name.startsWith('_')));
-  const unknown = [...placeholdersIn(template)].filter((whole) => !kept.has(whole.replace(/^\$+/, '')));
-  if (unknown.length === 0) return unknown;
-  const inFile = placeholdersIn(content);
-  return unknown.filter((whole) => !inFile.has(whole) || (inTarget.has(whole) && !nodes.some((node) => placeholdersIn(node.text()).has(whole))));
-}
-
-/** The new text with what its placeholders stand for. Between the parts of a list there is one comma, wherever a placeholder for several stands in it. */
-function fillTemplate(content: string, node: AstGrepNodeLike, find: string, template: string): string {
-  const lists = new Set([...find.matchAll(PLACEHOLDER_RE)].map(([, many]) => many));
-  let out = '';
-  let at = 0;
-  // What was put in is never looked through for placeholders again.
-  for (const { 0: whole, 1: many, 2: one, index } of template.matchAll(PLACEHOLDER_RE)) {
-    out += template.slice(at, index);
-    at = index + whole.length;
-    const name = many ?? one;
-    if (name === undefined || !lists.has(name)) {
-      out += (name === undefined ? null : node.getMatch(name))?.text() ?? whole;
-      continue;
-    }
-    const parts = node.getMultipleMatches(name);
-    const end = parts.at(-1);
-    const [comma = '', space = ''] = /^\s*,(\s*)/.exec(template.slice(at)) ?? [];
-    if (!end) {
-      if (comma) at += comma.length;
-      else if (out.trimEnd().endsWith(',')) out = out.trimEnd().slice(0, -1);
-      continue;
-    }
-    at += comma.length - space.length;
-    const last = parts.findLast((part) => part.kind() !== 'comment');
-    const isLineComment = end.kind() === 'comment' && end.text().startsWith('//');
-    const [from, to] = [parts[0]!.range().start.index, end.range().end.index];
-    // In a line comment the comma would be lost, and so would what comes next.
-    const commaAt = isLineComment && last ? last.range().end.index : to;
-    out += `${content.slice(from, commaAt)}${comma && last && last.kind() !== ',' ? ',' : ''}${content.slice(commaAt, to)}`;
-    if (isLineComment && !/^[^\S\n]*(?:\n|$)/.test(template.slice(at) || content.slice(node.range().end.index))) out += '\n';
-  }
-  return out + template.slice(at);
-}
-
 /** On its own, CSS only knows a declaration with its semicolon. */
 function cssDeclarations(root: AstGrepNodeLike, find: string): AstGrepNodeLike[] {
   try {
@@ -1305,35 +1257,6 @@ function cssDeclarations(root: AstGrepNodeLike, find: string): AstGrepNodeLike[]
     // The pattern is something else.
     return [];
   }
-}
-
-/** The semicolon of the match and a comment before it, where the pattern names neither. */
-function unnamedEnding(content: string, node: AstGrepNodeLike, find: string): string {
-  const pattern = find.trimEnd();
-  if (pattern.endsWith(';')) return '';
-  const end = node.range().end.index;
-  const isCaptured = [...find.matchAll(PLACEHOLDER_RE)].some(([, many, one]) => {
-    const last = many === undefined ? node.getMatch(one ?? '') : node.getMultipleMatches(many).at(-1);
-    return last?.range().end.index === end;
-  });
-  if (isCaptured) return '';
-  let parts = node.children();
-  while (parts.length > 0 && parts.at(-1)?.kind() !== ';') parts = parts.at(-1)?.children() ?? [];
-  const before = parts.slice(0, -1).findLast((part) => part.kind() !== 'comment' || pattern.endsWith(part.text()));
-  return before ? content.slice(before.range().end.index, end) : '';
-}
-
-/** Puts the ending at what stands there now, unless that takes no semicolon, such as a block. */
-function withEnding(text: string, ending: string, parse: (source: string) => AstGrepNodeLike): string {
-  if (!ending) return text;
-  let end = 0;
-  let last: AstGrepNodeLike | undefined = parse(text);
-  while ((last = last.children().findLast((part) => part.kind() !== 'comment'))) end = last.range().end.index;
-  if (end === 0) return text;
-  const body = text.slice(0, end).replace(/\s*;$/, '');
-  const ended = parse(`${body};`).children().at(-1);
-  const takesSemicolon = ended?.kind() !== 'empty_statement' && ended?.text() !== ';';
-  return `${body}${takesSemicolon ? ending : ending.slice(0, -1).trimEnd()}${text.slice(end)}`;
 }
 
 function substituteRegexCaptures(match: readonly (string | undefined)[], replaceTemplate: string): string {
@@ -1366,11 +1289,12 @@ async function computeAstPatternEdit(
     return null;
   }
   const parse = (source: string): AstGrepNodeLike => astGrep.parse(astGrep.Lang[langKey], source).root();
+  const target = withEveryName(find, parse);
   let nodes: AstGrepNodeLike[];
   try {
     const root = parse(content);
-    nodes = root.findAll(find);
-    if (nodes.length === 0 && langKey === 'Css') nodes = cssDeclarations(root, find);
+    nodes = root.findAll(target);
+    if (nodes.length === 0 && langKey === 'Css') nodes = cssDeclarations(root, target);
   } catch (err) {
     warnings.push(`ast_pattern could not read the target (${err instanceof Error ? err.message : String(err)}), ${instead}.`);
     return null;
@@ -1386,14 +1310,12 @@ async function computeAstPatternEdit(
     };
   }
 
+  const nodeOf = new Map<EditMatchSpan, AstGrepNodeLike>();
   const rawSpans: EditMatchSpan[] = nodes.map((n) => {
-    const r = n.range();
-    return {
-      start: r.start.index,
-      end: r.end.index,
-      text: n.text(),
-      replacement: withEnding(fillTemplate(content, n, find, replace), unnamedEnding(content, n, find), parse),
-    };
+    const { start, end } = n.range();
+    const span: EditMatchSpan = { start: start.index, end: end.index, text: n.text() };
+    nodeOf.set(span, n);
+    return span;
   });
   const hinted = applyEditHints(content, rawSpans, hints, scopes);
   if (rawSpans.length > 0 && hinted.length === 0) {
@@ -1407,7 +1329,16 @@ async function computeAstPatternEdit(
   if (!sel.ok) {
     return { status: sel.status, replacements: 0, warnings, error: sel.error };
   }
-  return { status: 'applied', updatedContent: put(sel.selected), replacements: sel.selected.length, warnings };
+  const newText = newTextBySyntax(target, replace, parse);
+  const newTexts: NewText[] = [];
+  const pace = new Pace();
+  for (const span of sel.selected) {
+    newTexts.push(newText(content, nodeOf.get(span)!));
+    if (pace.isDue()) await pace.rest();
+  }
+  warnings.push(...aboutUnnamedCode(newTexts));
+  const updatedContent = put(sel.selected.map((span, i) => ({ ...span, replacement: newTexts[i]!.text })));
+  return { status: 'applied', updatedContent, replacements: sel.selected.length, warnings };
 }
 
 function findSymbolLines(content: string): Array<{ readonly name: string; readonly lineIdx: number; readonly signature: string }> {

@@ -70,7 +70,7 @@ test('only a program that the service did not start is one of the user', async (
 });
 
 test('macOS: the numbers of the jobs tell what the service has started', () => {
-  const process = (name: string, parent: number, job: bigint | undefined, session = 1): ProcessFacts => ({ name, parent, session, job });
+  const process = (_name: string, parent: number, job: bigint | undefined, session = 1): ProcessFacts => ({ parent, session, job });
   const processes = new Map<number, ProcessFacts>([
     [100, process('goodvibes', 1, 7n)],
     [101, process('curl', 100, 7n)],
@@ -94,7 +94,8 @@ test('macOS: the numbers of the jobs tell what the service has started', () => {
     })),
     { marking: null, service, darwinProcess: (pid) => processes.get(pid) ?? null },
   ).holders.map((holder) => holder === 'users');
-  expect(areUsers([200, 103, 104])).toEqual([true, true, true]);
-  expect(areUsers([100, 101, 102, 300, 400, 999, undefined])).toEqual(Array<boolean>(7).fill(false));
+  // The curl in 300 came in through SSH, as a browser on another computer does through a tunnel.
+  expect(areUsers([200, 103, 104, 300])).toEqual([true, true, true, true]);
+  expect(areUsers([100, 101, 102, 400, 999, undefined])).toEqual(Array<boolean>(6).fill(false));
   expect(areUsers([502, 503], 501)).toEqual([true, false]);
 });

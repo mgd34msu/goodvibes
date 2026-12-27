@@ -7,13 +7,13 @@ import {
 } from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import { listedAgents } from '@goodvibes/client-runtime/agents-at-work';
-import { beforeQuestions, firstChars, type ApprovalAnswer, type ApprovalScope, type DriverId } from '@goodvibes/contracts';
+import { beforeQuestions, firstChars, mayCall, type ApprovalAnswer, type ApprovalScope, type DriverId } from '@goodvibes/contracts';
 import { refreshList, type ListPage } from '@goodvibes/contracts/paged-list';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { useOtherMachines } from '../lib/machines.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { mayDoEverything } from '../lib/rights.ts';
+import { mayDoEverything, pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -61,8 +61,9 @@ interface ContractTaskRow {
 type AttemptRow = ContractAttemptView;
 
 const SUB_TABS: readonly WorkSubTab[] = ['contracts', 'automation', 'approvals', 'fleet', 'usage'];
-/** For an admin of some projects. */
-const LIMITED_SUB_TABS: readonly WorkSubTab[] = ['approvals', 'fleet'];
+const SUB_TAB_CALLS: PageCalls<WorkSubTab> = {
+  contracts: 'contracts.list', automation: 'triggers.list', approvals: 'approval.resolve', fleet: 'all', usage: 'usage.history',
+};
 
 /**
  * The last press on a notification whose approval was brought into view. Each press does that once, as soon as the approval is
@@ -112,8 +113,8 @@ export function WorkView(props: {
   const { tab: requestedTab, seq: requestedSeq } = resolveTabDeepLink(initialTab);
   const [wantedSubTab, setSubTab] = usePlaceState<WorkSubTab>('work', () => requestedTab ?? (focusApprovalId ? 'approvals' : 'contracts'));
   const isEverythingHere = mayDoEverything(state.rights);
-  const subTabs = isEverythingHere ? SUB_TABS : LIMITED_SUB_TABS;
-  const subTab = subTabs.includes(wantedSubTab) ? wantedSubTab : 'approvals';
+  const subTabs = SUB_TABS.filter(pagesFor(state.rights, SUB_TAB_CALLS));
+  const subTab = pageFor(state.rights, SUB_TAB_CALLS, wantedSubTab);
   const otherMachines = useOtherMachines(
     client, state.connection === 'connected', state.listChanges?.machines, subTab === 'fleet' && state.fleet.some(({ hostNodeId }) => hostNodeId),
   );
@@ -403,9 +404,9 @@ export function WorkView(props: {
         <div>
           <h2><Briefcase size={18} /> Work</h2>
           <div className="gv-muted">
-            {isEverythingHere
-              ? 'Contracts that several agents try, automations, what waits for your answer, running agents and what they used.'
-              : 'What waits for your answer, and the running agents.'}
+            {subTabs.includes('contracts')
+              ? `Contracts that several agents try, automations,${subTabs.includes('approvals') ? ' what waits for your answer,' : ''} running agents and what they used.`
+              : `${subTabs.includes('approvals') ? 'What waits for your answer, the' : 'The'} running agents and what they used.`}
           </div>
         </div>
         <div className="gv-row-wrap">
@@ -859,7 +860,7 @@ export function WorkView(props: {
           <Suspense fallback={<div className="gv-card gv-muted">Loading the usage history…</div>}>
             <UsagePage machines={usageMachines} onOpenConversation={onOpenConversation} onNotify={onNotify} />
           </Suspense>
-          {!observeEnabled ? (
+          {!mayCall(state.rights, 'support.bundle') ? null : !observeEnabled ? (
             <div className="gv-card">
               <strong>The file for support needs the module “Measurements”, which is switched off.</strong>
               <button type="button" className="gv-btn gv-btn-accent" onClick={() => void enableMod('mod-observe')}>

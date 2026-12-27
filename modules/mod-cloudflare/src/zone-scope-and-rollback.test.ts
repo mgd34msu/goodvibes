@@ -502,7 +502,7 @@ describe('mod-cloudflare', () => {
     expect(redirectRes.workerHealth?.status).toBe(302);
   });
 
-  test('status() hides provisioned resources on account mismatch and new tunnel overwrites stale vault token', async () => {
+  test('status() lists what there is in an earlier account and new tunnel overwrites stale vault token', async () => {
     const vault = createInMemoryVault();
     const staleToken = ['old', 'stale', 'tun', '0001'].join('_');
     const freshToken = ['new', 'fresh', 'tun', '0002'].join('_');
@@ -542,7 +542,7 @@ describe('mod-cloudflare', () => {
     });
 
     const st = await mgr.status();
-    expect(st.deployed).toEqual([]);
+    expect(st.deployed).toEqual([{ kind: 'tunnel', id: 'tun_old', message: 'The tunnel old-tunnel, in another account' }]);
     expect(st.configured.tunnel).toBe(false);
 
     // Creating a new tunnel overwrites stale vault tunnel token even when tunnelTokenRef was pre-configured
@@ -551,6 +551,8 @@ describe('mod-cloudflare', () => {
       components: { zeroTrustTunnel: true, dns: false, zeroTrustAccess: false },
     });
     expect(vault.data.get(CLOUDFLARE_TUNNEL_TOKEN_KEY)).toBe(freshToken);
+    // What there is in the earlier account is not forgotten.
+    expect((await mgr.status()).deployed.map(({ id }) => id)).toEqual(['tun_new', 'tun_old']);
   });
 
   test('enforces riskClass === "admin" on tunnels.list, dns.list, workers.list, and cloudflare_tunnels tool', async () => {

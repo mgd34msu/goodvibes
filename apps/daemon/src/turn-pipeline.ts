@@ -68,7 +68,7 @@ import {
   type EndedCommand,
 } from '@goodvibes/tools-core';
 import {
-  assertLeadsWhereAdded, escapesRelative, notesOnChanges, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
+  askGitBeforehand, assertLeadsWhereAdded, escapesRelative, notesOnChanges, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
   untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import {
@@ -1662,6 +1662,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           queryHint: ctx.prompt,
           signal: ctx.signal,
         });
+        // Only then is another program in a sandbox, and it starts in one go.
+        if (driver.id !== 'native' && policy.requiresOsContainment()) {
+          const folders = daemon.execution?.getSessionWorkspaceContext(ctx.session.id);
+          await askGitBeforehand({
+            cwd,
+            extraRwBinds: folders?.additionalWorkspaceRoots,
+            extraRoBinds: folders?.readOnlyWorkspaceRoots,
+            sessionFolder: sessionFolder(ctx.session.id, dataDir),
+          }, ctx.signal);
+        }
         if (live.daemonStopped || sink.isClosed() || ctx.signal.aborted || !sink.getSession(ctx.session.id)) {
           throw new Error(`Daemon stopped, session deleted, or turn aborted before driver start: ${ctx.session.id}`);
         }

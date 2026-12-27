@@ -1,4 +1,4 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
+import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -304,6 +304,14 @@ interface PendingApproval extends PendingApprovalFields {
   readonly detachAbort: () => void;
 }
 
+/** What comes to a session while no turn begins in it. */
+interface HeldSession {
+  /** Done as soon as turns may begin again, before its queue goes on. */
+  readonly waiting: (() => void)[];
+  /** The messages sent to it, by id. */
+  readonly sent: string[];
+}
+
 /** The title of a session nobody has named. */
 export const UNNAMED_SESSION = 'New chat';
 
@@ -323,6 +331,8 @@ export class SessionEngine {
   private readonly stops = new Map<string, number>();
   /** The turns that are being stopped for messages, with the ids of these messages. */
   private readonly steeredTurns = new Map<string, readonly string[]>();
+  /** The sessions in which no turn begins now: `whileNoTurnBegins`. */
+  private readonly held = new Map<string, HeldSession>();
   private readonly pausedTurns: PausedTurns;
   private readonly outboxHandlers = new Map<
     string,
@@ -947,9 +957,10 @@ export class SessionEngine {
     if (after !== undefined && (session.status !== 'idle' || session.activeTurnId)) {
       throw new Error(`Cannot replace a message while the session is "${session.status}"`);
     }
+    if (after !== undefined) this.dropIfTakenBack(sessionId, after);
 
-    // If a turn is running, suspended, or the session is paused, atomically enqueue — visible to EVERY client immediately.
-    if (session.status === 'running' || session.status === 'waiting_approval' || session.status === 'suspended' || this.isSessionPaused?.(sessionId)) {
+    // If a turn is running, suspended, or none may begin now, atomically enqueue — visible to EVERY client immediately.
+    if (session.status === 'running' || session.status === 'waiting_approval' || session.status === 'suspended' || !this.mayTurnBegin(sessionId)) {
       const existingQueue = this.sink.listQueued(sessionId);
       const item: QueuedMessageRecord = {
         id: options?.messageId ?? randomUUID(),
@@ -961,6 +972,7 @@ export class SessionEngine {
         createdAt: Date.now(),
       };
       this.sink.enqueueQueuedMessage(item, options?.attachments, after === undefined ? [] : [this.sink.rewindEntry(sessionId, after)]);
+      this.held.get(sessionId)?.sent.push(item.id);
       // A person who writes here waits only for this chat, so its turn no longer waits for others.
       if (!beganByItself && this.sink.takeOutOfWorkLine(sessionId)) void this.drainOutbox();
       return { queued: true, messageId: item.id };
@@ -989,9 +1001,56 @@ export class SessionEngine {
     continuation: TurnContinuation,
   ): boolean {
     const session = this.sink.getSession(sessionId);
-    if (session?.status !== 'idle' || session.activeTurnId || this.isSessionPaused?.(sessionId) || this.isSessionTerminated?.(sessionId)) return false;
+    if (session?.status !== 'idle' || session.activeTurnId || !this.mayTurnBegin(sessionId) || this.isSessionTerminated?.(sessionId)) return false;
     this.startTurnInternal(session, content, undefined, explicitOwnerTurn, undefined, continuation, undefined, undefined, beganByItself);
     return true;
+  }
+
+  private mayTurnBegin(sessionId: string): boolean {
+    return !this.held.has(sessionId) && !this.isSessionPaused?.(sessionId);
+  }
+
+  /**
+   * Does `work` with the session while no turn begins in it, by whatever that would be. `last` ends it, with what `work`
+   * gave and without a wait. A message that is sent meanwhile waits in the queue, and its turn begins after that.
+   */
+  async whileNoTurnBegins<T, R>(sessionId: string, work: () => Promise<T>, last: (done: T) => R): Promise<R> {
+    while (this.held.has(sessionId)) await new Promise<void>((resolve) => { this.whenTurnsMayBegin(sessionId, resolve); });
+    const held: HeldSession = { waiting: [], sent: [] };
+    this.held.set(sessionId, held);
+    try {
+      const done = await work();
+      this.held.delete(sessionId);
+      return last(done);
+    } finally {
+      this.held.delete(sessionId);
+      this.letTurnsBegin(sessionId, held);
+    }
+  }
+
+  /** Whether `whileNoTurnBegins` goes on for this session. */
+  isHeld(sessionId: string): boolean {
+    return this.held.has(sessionId);
+  }
+
+  /** Does it at once, or as soon as `whileNoTurnBegins` is over for this session, before its queue goes on. */
+  whenTurnsMayBegin(sessionId: string, goOn: () => void): void {
+    const held = this.held.get(sessionId);
+    if (held) held.waiting.push(AsyncResource.bind(goOn));
+    else goOn();
+  }
+
+  private letTurnsBegin(sessionId: string, { waiting, sent }: HeldSession): void {
+    for (const goOn of waiting) {
+      try { goOn(); } catch { /* it takes nothing from what was done before it, nor from the others */ }
+    }
+    // While GoodVibes starts, what a restart cut off is first, and then all queues go on.
+    if (sent.length === 0 || this.bootDrainDeferred || this.disposed || this.sink.isClosed() || this.drainSessionQueue(sessionId)) return;
+    // One that the user has stopped does not go on by itself, but takes what is sent to it.
+    const session = this.sink.getSession(sessionId);
+    if (session?.status !== 'idle' || !this.mayTurnBegin(sessionId)) return;
+    const next = this.sink.listQueued(sessionId).find(({ id, ownTurn }) => !ownTurn && sent.includes(id));
+    if (next) this.startTurnInternal(session, next.content, next.id, false, next.attachments);
   }
 
   /**
@@ -1006,7 +1065,7 @@ export class SessionEngine {
     if (known) return { turnId: known.turnId };
     const queued = this.sink.listQueued(sessionId);
     if (queued.some((item) => item.id === messageId)) return {};
-    if (session.status === 'idle' && !session.activeTurnId && !this.isSessionPaused?.(sessionId)) {
+    if (session.status === 'idle' && !session.activeTurnId && this.mayTurnBegin(sessionId)) {
       return this.startTurnInternal(session, content, undefined, false, undefined, undefined, request);
     }
     const last = queued.at(-1);
@@ -1019,6 +1078,7 @@ export class SessionEngine {
       position: last ? last.position + 1 : 0,
       createdAt: Date.now(),
     }, request.attachments);
+    this.held.get(sessionId)?.sent.push(messageId);
     return {};
   }
 
@@ -1034,7 +1094,7 @@ export class SessionEngine {
     const trimmed = content.trim();
     if (!trimmed) throw new Error('Steer content cannot be empty');
 
-    if (session.status === 'idle' && !this.isSessionPaused?.(sessionId)) {
+    if (session.status === 'idle' && this.mayTurnBegin(sessionId)) {
       const explicitOwnerTurn = options?.explicitOwnerTurn ?? true;
       const { userMessageId } = this.startTurnInternal(session, trimmed, undefined, explicitOwnerTurn, attachments);
       return { messageId: userMessageId, steered: false };
@@ -1051,6 +1111,7 @@ export class SessionEngine {
     };
     // Event-sourced steer: queue.enqueued at position 0 shifts existing queued items atomically in EventSink
     this.sink.enqueueQueuedMessage(item, attachments);
+    this.held.get(sessionId)?.sent.push(item.id);
     const pausedTurn = this.pausedTurns.get(sessionId);
     if (pausedTurn) this.pausedTurns.set(sessionId, { ...pausedTurn, instructionId: item.id });
     const { activeTurnId } = session;
@@ -1139,6 +1200,21 @@ export class SessionEngine {
     }]);
     this.lifecycleHooks?.onPausedTurnDropped?.({ sessionId });
     return true;
+  }
+
+  /** Takes everything after a message out of an idle session, with null all of it, and says how many messages these were. */
+  takeBackTo(sessionId: string, upToMessageId: string | null): number {
+    this.dropIfTakenBack(sessionId, upToMessageId);
+    return this.sink.rewindSessionMessages(sessionId, upToMessageId);
+  }
+
+  /** What a pause cut off does not go on when its reply is taken out of the session. */
+  private dropIfTakenBack(sessionId: string, upToMessageId: string | null): void {
+    const turnId = this.pausedTurns.get(sessionId)?.turnId;
+    if (turnId === undefined) return;
+    const messages = this.sink.listMessages(sessionId);
+    const kept = messages.slice(0, messages.findIndex(({ id }) => id === upToMessageId) + 1);
+    if (!kept.some((message) => message.turnId === turnId && message.role === 'assistant')) this.dropPausedTurn(sessionId);
   }
 
   /** How often a turn of this session was stopped: a steer given before a Stop never starts work after it. */
@@ -1735,6 +1811,10 @@ export class SessionEngine {
    */
   drainSessionQueue(sessionId: string): boolean {
     if (this.disposed || this.sink.isClosed()) return false;
+    if (this.held.has(sessionId)) {
+      this.whenTurnsMayBegin(sessionId, () => { this.drainSessionQueue(sessionId); });
+      return false;
+    }
     if (this.isSessionPaused?.(sessionId)) return false;
     if (this.isSessionTerminated?.(sessionId)) return false;
     const session = this.sink.getSession(sessionId);
@@ -2366,6 +2446,7 @@ export class SessionEngine {
         sessionId: pending.sessionId,
         workspaceRoot: pending.workspaceRoot,
         toolName: pending.toolName,
+        ...(options?.inAdvance ? { inAdvance: true } : {}),
         action: effectiveApproved ? 'allow' : 'deny',
       });
     }

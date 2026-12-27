@@ -92,12 +92,12 @@ export class CutOffWork {
     this.cutOff = new Map(cutOff.map((turn) => [turn.sessionId, turn]));
     for (const turn of cutOff) {
       // All or nothing: when GoodVibes ends in the middle of it, the next start does it all again.
-      this.sink.db.transaction(() => {
+      this.engine.whenTurnsMayBegin(turn.sessionId, this.sink.db.transaction(() => {
         if (turn.asked !== undefined) this.noteAsked(turn, turn.asked);
         if (this.jobs.stateOf(turn.sessionId) === 'open') return;
         this.continueReply(turn);
         this.settle(turn.sessionId);
-      })();
+      }));
     }
     for (const sessionId of [...this.toSay.keys()]) this.sayTo(sessionId);
     this.jobs.goOn();
@@ -150,6 +150,10 @@ export class CutOffWork {
 
   /** The program of a session that waits for its background work is gone, and the work with it. `isStopped`: because GoodVibes was stopped. */
   continueBackgroundWork(sessionId: string, lastMessageId: string, isStopped = false): void {
+    this.engine.whenTurnsMayBegin(sessionId, () => this.continueBackgroundWorkNow(sessionId, lastMessageId, isStopped));
+  }
+
+  private continueBackgroundWorkNow(sessionId: string, lastMessageId: string, isStopped: boolean): void {
     const session = this.idleSession(sessionId);
     if (!session) return;
     const [last, ...since] = this.sink.newestMessages(sessionId, (message) => message.id === lastMessageId);

@@ -778,8 +778,8 @@ const isPlain = (path) => {
 const removeFolder = (path) => {
   const [pool, was] = givenAt(path) ?? [];
   const s = pool ? lstat(path) : null;
-  // One that can't be listed is left to the kernel.
-  if (!s || !(s.permissions & 0o400)) return;
+  // One that can't be listed is left to the kernel, and so is one that is closed for writing: it can't be moved to another folder.
+  if (!s || (s.permissions & 0o600) !== 0o600) return;
   if (namesIn(path).length) return 39;
   const aside = pool.path + "/r" + process.pid + "-" + was;
   const result = renameWith(path, aside, 1);

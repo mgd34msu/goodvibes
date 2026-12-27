@@ -17,9 +17,6 @@ import { darwinOpenFiles, darwinProcess, type LoopbackTcpSocketRecord } from './
 const HIGHEST_MARK = 2n ** 62n;
 const FOLDERS = 2n ** 32n;
 
-/** Programs that let someone in over SSH. What runs below them may have come from a command that connects to this computer itself. */
-const SSH_SERVICES = /^(?:sshd|sshd-session|sshd-auth|dropbear)$/;
-
 /** Everything that is started carries the mark. `around` is the mark that this process was itself started with. */
 export interface Marking {
   readonly around: bigint | null;
@@ -60,7 +57,6 @@ export function markWhatIsStarted(dataDir: string): void {
 }
 
 export interface ProcessFacts {
-  readonly name: string;
   readonly parent: number;
   /** The process that began its session. */
   readonly session: number;
@@ -73,10 +69,9 @@ export type ProcessLookup = (pid: number) => ProcessFacts | null;
 function linuxProcess(pid: number): ProcessFacts | null {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    const nameEnd = stat.lastIndexOf(')');
-    const [, parent, , session] = stat.slice(nameEnd + 2).split(' ').map(Number);
+    const [, parent, , session] = stat.slice(stat.lastIndexOf(')') + 2).split(' ').map(Number);
     if (!Number.isInteger(parent) || !Number.isInteger(session)) return null;
-    return { name: stat.slice(stat.indexOf('(') + 1, nameEnd), parent: parent!, session: session! };
+    return { parent: parent!, session: session! };
   } catch {
     return null;
   }
@@ -127,18 +122,6 @@ function linuxHolders(inodes: ReadonlySet<string>, part: Part): { readonly holde
   return { holders, processes: pids.length };
 }
 
-/** Whether a login over SSH started it, even when its parents have ended: it stays in the group of the login or of the SSH service. */
-function isOfSshLogin(pid: number): boolean {
-  try {
-    const group = readFileSync(`/proc/${pid}/cgroup`, 'utf8');
-    if (/[/.](?:sshd?|dropbear)(?:@[^/\n]*)?(?:\.service)?(?:\/|$)/m.test(group)) return true;
-    const login = /\/session-(\w+)\.scope/.exec(group)?.[1];
-    return login !== undefined && /^SERVICE=(?:sshd|dropbear)$/m.test(readFileSync(`/run/systemd/sessions/${login}`, 'utf8'));
-  } catch {
-    return false;
-  }
-}
-
 /** The process and those above it, as far as the system shows them. */
 function withParents(pid: number, about: ProcessLookup): Map<number, ProcessFacts> {
   const line = new Map<number, ProcessFacts>();
@@ -172,23 +155,16 @@ export interface HolderOptions {
   readonly darwinProcess?: ProcessLookup | undefined;
 }
 
-function isUsersOnLinux(
-  pid: number,
-  line: ReadonlyMap<number, ProcessFacts>,
-  isInTerminal: boolean,
-  service: number,
-  marking: Marking | null,
-): boolean {
+function isUsersOnLinux(pid: number, isInTerminal: boolean, service: number, marking: Marking | null): boolean {
   const limit = lockLimit(pid);
   if (!marking || limit === undefined) return false;
   if (isInTerminal) return limit === lockLimit(service);
-  if (limit !== null && limit !== marking.around) return false;
-  return ![...line.values()].some(({ name }) => SSH_SERVICES.test(name)) && !isOfSshLogin(pid);
+  return limit === null || limit === marking.around;
 }
 
 function isUsersOnDarwin(line: ReadonlyMap<number, ProcessFacts>, isInTerminal: boolean, service: number, about: ProcessLookup): boolean {
   if (isInTerminal) return true;
-  if (line.has(service) || [...line.values()].some(({ name }) => SSH_SERVICES.test(name))) return false;
+  if (line.has(service)) return false;
   const [top, facts] = [...line].at(-1)!;
   const servicesLine = [...withParents(service, about)];
   const job = servicesLine[0]?.[1].job;
@@ -199,7 +175,7 @@ function isUsersOnDarwin(line: ReadonlyMap<number, ProcessFacts>, isInTerminal: 
 
 const isOnDarwin = (options: HolderOptions): boolean => options.darwinProcess !== undefined || process.platform === 'darwin';
 
-/** Programs of the user are not the service, nothing it has started, and nothing that came in over SSH. */
+/** Programs of the user are not the service, and nothing it has started. */
 function isUsersProgram(pid: number, terminals: readonly number[], options: HolderOptions): boolean {
   const service = options.service ?? process.pid;
   if (pid === service) return false;
@@ -208,7 +184,7 @@ function isUsersProgram(pid: number, terminals: readonly number[], options: Hold
   const line = withParents(pid, about);
   if (line.size === 0) return false;
   const isInTerminal = [...line].some(([at, { session }]) => terminals.includes(at) || terminals.includes(session));
-  return isDarwin ? isUsersOnDarwin(line, isInTerminal, service, about) : isUsersOnLinux(pid, line, isInTerminal, service, options.marking);
+  return isDarwin ? isUsersOnDarwin(line, isInTerminal, service, about) : isUsersOnLinux(pid, isInTerminal, service, options.marking);
 }
 
 /** The files with such a name that programs of the user have open. */

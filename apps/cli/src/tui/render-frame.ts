@@ -201,7 +201,7 @@ function computeWorkspaceModalCacheKey(
   rows: number,
   isLight: boolean,
 ): string {
-  const base = `${wm.kind}|${cols}x${rows}|${s.themeId}|${isLight ? 1 : 0}|${s.client.getState().rights ?? ''}|${cursorKey(wm)}`;
+  const base = `${wm.kind}|${cols}x${rows}|${s.themeId}|${isLight ? 1 : 0}|${s.client.getState().rights?.may.join() ?? ''}|${cursorKey(wm)}`;
   switch (wm.kind) {
     case 'context': {
       const msgs = s.client.getState().messagesBySession[s.activeSessionId] ?? [];
@@ -430,6 +430,7 @@ function buildWorkspaceModalLayerUncached(
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       lists: wm.lists,
       isLimited: s.client.getState().rights !== undefined,
+      canPin: wm.places !== undefined,
       isLight,
       tokens,
     });

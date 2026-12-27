@@ -483,9 +483,10 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
       return { workspaceRestored: false };
     }
     const options = { keepSafetyCheckpoints: keepInSession(daemon, sessionId), requireOsContainment: requireOs };
-    const restored = entries.length > 1 || groupCps.length > 1
-      ? await restoreMultiRepoCheckpointGroup({ ...options, groupId: firstWithGroup?.groupId ?? entries[0]!.checkpoint.id, entries })
-      : await restoreHiddenCheckpoint({ ...options, ...entries[0]! });
+    const restoring = entries.length > 1 || groupCps.length > 1
+      ? restoreMultiRepoCheckpointGroup({ ...options, groupId: firstWithGroup?.groupId ?? entries[0]!.checkpoint.id, entries })
+      : restoreHiddenCheckpoint({ ...options, ...entries[0]! });
+    const restored = await restoring.finally(() => daemon.registry.listChanged('git'));
     return { workspaceRestored: true, leftAlone: restored.leftAlone, notRemoved: restored.notRemoved, unreadable: restored.unreadable };
   };
 

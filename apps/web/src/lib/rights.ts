@@ -1,6 +1,6 @@
-/** What is shown on a connection that may not do everything. GoodVibes refuses the rest there, so none of it is offered. */
+/** What is shown on a connection that may not do everything: the pages GoodVibes answers there, and none that it refuses. */
 import { useSyncExternalStore, type ReactNode } from 'react';
-import type { LimitedRights } from '@goodvibes/contracts';
+import { mayCall, type LimitedRights, type PageNeeds } from '@goodvibes/contracts';
 import type { Destination } from '../app/routes-and-cluster.ts';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import type { SettingsSection } from '../components/settings-sections.ts';
@@ -24,24 +24,40 @@ export const mayDoEverything = (rights: Rights): boolean => rights === undefined
 /** For a part of a row or a card that only such a connection can use. */
 export const WithFullRights = ({ children }: { readonly children: ReactNode }): ReactNode => (mayDoEverything(useRights()) ? children : null);
 
-/** Commits, staging and taking changes back, and pausing or ending agents. */
-export const mayWorkInProjects = (rights: Rights): boolean => rights !== 'chats';
+/** What fills each page of a row. One without a call has something for every connection, or only for one with full rights. */
+export type PageCalls<Id extends string> = Readonly<Record<Id, PageNeeds | 'all' | 'full'>>;
 
-/** Places has the page of the device itself. */
+/** Tells which pages of a row a connection may use. */
+export function pagesFor<Id extends string>(rights: Rights, calls: PageCalls<Id>): (id: Id) => boolean {
+  return (id) => {
+    const call = calls[id];
+    return call === 'all' || mayDoEverything(rights) || (call !== 'full' && mayCall(rights, call));
+  };
+}
+
+/** The page to show: the one that was chosen, or the first one the connection may use. */
+export function pageFor<Id extends string>(rights: Rights, calls: PageCalls<Id>, chosen: Id): Id {
+  const isHere = pagesFor(rights, calls);
+  return isHere(chosen) ? chosen : (Object.keys(calls) as Id[]).find(isHere) ?? chosen;
+}
+
+const LIBRARY = ['memory.list', 'knowledge.list', 'templates.list'] as const satisfies readonly PageNeeds[];
+
+/** Work lists the agents, and Places has the page of the device itself. */
 export function hasDestination(rights: Rights, destination: Destination): boolean {
-  if (mayDoEverything(rights) || destination === 'chat' || destination === 'places') return true;
-  return destination === 'work' && mayWorkInProjects(rights);
+  if (destination === 'library') return LIBRARY.some((call) => mayCall(rights, call));
+  if (destination === 'plugins') return mayCall(rights, 'plugins.listPanels');
+  return destination !== 'personal' || mayDoEverything(rights);
 }
 
-export function hasInspectorTab(rights: Rights, tab: InspectorTab): boolean {
-  return mayDoEverything(rights) || tab === 'fleet' || tab === 'git' || tab === 'ops';
-}
+export const hasInspectorTab = (rights: Rights, tab: InspectorTab): boolean =>
+  pagesFor<InspectorTab>(rights, {
+    fleet: 'all', git: 'all', ops: 'all', terminal: 'pty.list', preview: 'preview.list', plugins: 'plugins.listPanels',
+  })(tab);
 
 const COMMANDS: Readonly<Record<string, (rights: Rights) => boolean>> = {
-  '/work': (rights) => hasDestination(rights, 'work'),
   '/library': (rights) => hasDestination(rights, 'library'),
   '/personal': (rights) => hasDestination(rights, 'personal'),
-  '/places': mayDoEverything,
   '/terminal': (rights) => hasInspectorTab(rights, 'terminal'),
   '/preview': (rights) => hasInspectorTab(rights, 'preview'),
   '/plugins': (rights) => hasInspectorTab(rights, 'plugins'),
@@ -50,11 +66,21 @@ const COMMANDS: Readonly<Record<string, (rights: Rights) => boolean>> = {
   '/mode': mayDoEverything,
 };
 
-/** A command of the app itself. Those that aren't named above are for the chat. */
+/** A command of the app itself. Those that aren't named above are for every connection. */
 export const hasAppCommand = (rights: Rights, command: string): boolean => COMMANDS[command.trim()]?.(rights) ?? true;
 
-/** Only what this browser or this desktop app sets for itself. */
 export function hasSettings(rights: Rights, section: SettingsSection): boolean {
-  if (mayDoEverything(rights) || section === 'appearance' || section === 'voice') return true;
-  return section === 'migration' && isDesktopShell();
+  if (section === 'migration') return mayDoEverything(rights) || isDesktopShell();
+  return pagesFor<Exclude<SettingsSection, 'migration'>>(rights, {
+    appearance: 'all',
+    // The wake word is this browser's own.
+    voice: 'all',
+    harnesses: 'drivers.usage',
+    providers: 'providers.list',
+    modules: 'modules.list',
+    diagnostics: 'daemon.status',
+    permissions: 'full',
+    remote: 'full',
+    plugins: 'full',
+  })(section);
 }

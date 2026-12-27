@@ -1,7 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { cantBeRead, firstChars, notEntered, SignInNeededError } from '@goodvibes/contracts';
-import { CALL_LIMIT_MS, withCallLimit } from '@goodvibes/judgment';
-import { browserCredentialPageBattery } from './batteries.ts';
+import { firstChars } from '@goodvibes/contracts';
 import type { BrowserControllerHost } from './controller-host.ts';
 import {
   discoverLocalBrowserProfiles,
@@ -19,10 +17,8 @@ import {
 } from './secret-fill.ts';
 import { FIND_ELEMENT_DEEP_HELPER, SEEN_HELPER } from './snapshot.ts';
 import {
-  isAllowedBrowserSecretKey,
   parsePinnedHttpsOrigin,
   UNRESOLVED_BROWSER_SECRET_REF_RE,
-  validateExpectedSite,
   type BrowserPageSession,
 } from './url-guard.ts';
 
@@ -88,7 +84,6 @@ export async function fillSecretBatchImpl(
       readonly sessionId?: string | undefined;
       readonly secretFieldNames?: readonly string[] | undefined;
       readonly verifyPaymentFields?: boolean | undefined;
-      readonly requireCredentialInput?: boolean | undefined;
       readonly expectedOrigin?: string | undefined;
     },
   ): Promise<SecretFillBatchResult> {
@@ -155,7 +150,6 @@ export async function fillSecretBatchImpl(
         ? new Set(sessionIdOrOpts.secretFieldNames)
         : null;
       const verifyPaymentFields = typeof sessionIdOrOpts === 'object' && Boolean(sessionIdOrOpts?.verifyPaymentFields);
-      const requireCredentialInput = typeof sessionIdOrOpts === 'object' && Boolean(sessionIdOrOpts?.requireCredentialInput);
       for (const entry of entries) {
         if (UNRESOLVED_BROWSER_SECRET_REF_RE.test(entry.value.trim())) {
           return {
@@ -249,14 +243,6 @@ export async function fillSecretBatchImpl(
             if (!allowedTypes.includes(type)) return false;
           }
           if (unsafeMetaRe.test(meta)) return false;
-        }
-        if (${JSON.stringify(requireCredentialInput)}) {
-          if (tag !== 'input') return false;
-          if (role === 'searchbox') return false;
-          if (!allowedBaseTypes.includes(type)) return false;
-          if (unsafeMetaRe.test(meta)) return false;
-          const isCred = type === 'password' || /(?:^|[^a-z0-9])(?:password|one[-_\\s]?time[-_\\s]?code|otp|token|secret|passcode)(?:$|[^a-z0-9])/i.test(ac + ' ' + meta);
-          if (!isCred) return false;
         }
       `;
       };
@@ -379,144 +365,6 @@ export async function fillSecretBatchImpl(
         throw err;
       }
     });
-  }
-
-/** What is saved under a name, also when a password manager keeps it. */
-async function savedSecret(host: BrowserControllerHost, key: string): Promise<string> {
-  let value: string | undefined;
-  try {
-    value = await host.secretResolverAsync?.(key);
-  } catch (err) {
-    throw host.whyNoSecret ? new SignInNeededError(host.whyNoSecret(key)) : err;
-  }
-  value ??= host.secretResolver?.(key);
-  if (value && !UNRESOLVED_BROWSER_SECRET_REF_RE.test(value.trim())) return value;
-  throw new SignInNeededError(host.whyNoSecret?.(key) ?? (value ? cantBeRead(key) : notEntered(key)));
-}
-
-  /**
-   * Inject an encrypted secret directly into a verified password/credential DOM input without ever
-   * echoing plaintext to the model or logs. Enforces strict secret-key allow/denylist,
-   * `browserCredentialPageBattery` legitimacy verification, and password/credential target input verification.
-   */
-export async function secretFillImpl(
-  host: BrowserControllerHost,
-  
-    pageId: string,
-    selector: string,
-    secretKey: string,
-    options: { readonly expectedSite: string },
-  ): Promise<{ readonly ok: boolean; readonly selector: string; readonly secretKey: string }> {
-    const trimmedKey = secretKey.trim();
-    if (!isAllowedBrowserSecretKey(trimmedKey)) {
-      throw new Error(`Refused browser.secretFill for restricted internal/infrastructure secret "${trimmedKey}" — internal vault credentials, relay keys, MCP tokens, and cloud/provider API keys cannot be filled via generic browser.secretFill.`);
-    }
-    const { page } = host.requireCdp(pageId);
-    if (!options || typeof options.expectedSite !== 'string') {
-      throw new Error('Refused browser.secretFill: expectedSite is required and must be a canonical multi-label hostname.');
-    }
-    const expectedSite = validateExpectedSite(options.expectedSite);
-    const liveUrl = await host.getLivePageUrl(pageId);
-    if (liveUrl === undefined || !host.pages.has(pageId)) {
-      throw new Error(`Refused browser.secretFill: browser page "${pageId}" is closed.`);
-    }
-    let liveParsed: URL;
-    try {
-      liveParsed = new URL(liveUrl);
-    } catch {
-      throw new Error('Refused browser.secretFill: checkout/credential page must use https: without URL userinfo.');
-    }
-    if (
-      liveParsed.protocol !== 'https:'
-      || liveParsed.username
-      || liveParsed.password
-      || !liveParsed.origin
-      || liveParsed.origin === 'null'
-    ) {
-      throw new Error('Refused browser.secretFill: checkout/credential page must use https: without URL userinfo.');
-    }
-    const currentHost = liveParsed.hostname.toLowerCase();
-    const currentOrigin = liveParsed.origin;
-    if (!currentHost || (currentHost !== expectedSite && !currentHost.endsWith(`.${expectedSite}`))) {
-      throw new Error(`Refused browser.secretFill: current page host "${currentHost}" does not match expected site "${expectedSite}".`);
-    }
-    let verifiedUrl = liveUrl;
-    const port = host.judgmentPort?.();
-    if (port) {
-      const livePage = host.pages.get(pageId) ?? page;
-      const safeLiveUrl = host.scrubForPage(liveUrl, pageId, livePage.sessionId);
-      const safeLiveTitle = host.scrubForPage(livePage.title, pageId, livePage.sessionId);
-      let credRun: Awaited<ReturnType<typeof browserCredentialPageBattery.run>> | undefined;
-      try {
-        credRun = await withCallLimit(port, CALL_LIMIT_MS, undefined, (signal) => browserCredentialPageBattery.run(
-          port,
-          { url: safeLiveUrl, title: safeLiveTitle, expectedSite },
-          { site: 'mod-browser.credential-page', signal },
-        ));
-      } catch {
-        // Without an answer the site the caller named decides, as when no decision model is set
-      }
-      if (credRun && !(credRun.readings.legitimate_surface.outcome === 'act' && credRun.readings.legitimate_surface.verdict === 'yes')) {
-        throw new Error(`Refused browser.secretFill: the decision model could not make sure that "${safeLiveUrl}" is a real sign-in or payment page of "${expectedSite}".`);
-      }
-      const postUrl = await host.getLivePageUrl(pageId);
-      if (postUrl === undefined || !host.pages.has(pageId)) {
-        throw new Error(`Refused browser.secretFill: browser page "${pageId}" is closed.`);
-      }
-      let postParsed: URL;
-      try {
-        postParsed = new URL(postUrl);
-      } catch {
-        throw new Error('Refused browser.secretFill: checkout/credential page must use https: without URL userinfo.');
-      }
-      if (
-        postParsed.protocol !== 'https:'
-        || postParsed.username
-        || postParsed.password
-        || !postParsed.origin
-        || postParsed.origin === 'null'
-      ) {
-        throw new Error('Refused browser.secretFill: checkout/credential page must use https: without URL userinfo.');
-      }
-      const postHost = postParsed.hostname.toLowerCase();
-      const postOrigin = postParsed.origin;
-      if (
-        !postHost
-        || !postOrigin
-        || postOrigin === 'null'
-        || postHost !== currentHost
-        || (currentOrigin && postOrigin !== currentOrigin)
-        || (postHost !== expectedSite && !postHost.endsWith(`.${expectedSite}`))
-      ) {
-        throw new Error(
-          `Refused browser.secretFill: page host "${postHost || 'unknown'}" drifted from "${currentHost || expectedSite}" after credential verification.`,
-        );
-      }
-      verifiedUrl = postUrl;
-    }
-    let verifiedParsed: URL;
-    try {
-      verifiedParsed = new URL(verifiedUrl);
-    } catch {
-      throw new Error('Refused browser.secretFill: checkout/credential page must use https: without URL userinfo.');
-    }
-    if (
-      verifiedParsed.protocol !== 'https:'
-      || verifiedParsed.username
-      || verifiedParsed.password
-      || !verifiedParsed.origin
-      || verifiedParsed.origin === 'null'
-    ) {
-      throw new Error('Refused browser.secretFill: checkout/credential page must use https: without URL userinfo.');
-    }
-    const expectedOrigin = verifiedParsed.origin;
-    const res = await host.fillSecretBatch(
-      pageId,
-      [{ fieldName: trimmedKey, selector, value: await savedSecret(host, trimmedKey) }],
-      { requireCredentialInput: true, expectedOrigin },
-    );
-    if (!res.ok) throw new Error(res.reason ?? `Failed to fill secret "${trimmedKey}" (target must be a password/credential input)`);
-    return { ok: true, selector, secretKey: trimmedKey };
   }
 
 export async function screenshotImpl(

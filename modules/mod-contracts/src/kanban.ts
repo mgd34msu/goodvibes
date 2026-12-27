@@ -34,6 +34,8 @@ export interface KanbanCardRecord {
   readonly tainted: boolean;
   readonly quarantined: boolean;
   readonly quarantineReason: string | null;
+  /** The decision model that is set did not check its text, because it failed. */
+  readonly unchecked: boolean;
   readonly exposed: boolean;
   readonly turnInputParty: 'owner' | 'other' | null;
   readonly createdAt: number;
@@ -57,6 +59,7 @@ interface RawKanbanCardRow {
   readonly tainted: number;
   readonly quarantined: number;
   readonly quarantine_reason: string | null;
+  readonly unchecked: number;
   readonly exposed: number;
   readonly turn_input_party: string | null;
   readonly created_at: number;
@@ -82,6 +85,7 @@ export interface CreateKanbanCardInput {
   readonly tainted?: boolean | undefined;
   readonly quarantined?: boolean | undefined;
   readonly quarantineReason?: string | null | undefined;
+  readonly unchecked?: boolean | undefined;
   readonly exposed?: boolean | undefined;
   readonly turnInputParty?: 'owner' | 'other' | null | undefined;
 }
@@ -258,6 +262,7 @@ function rowToCard(row: RawKanbanCardRow, now: number): KanbanCardRecord {
     tainted: row.tainted === 1,
     quarantined: row.quarantined === 1,
     quarantineReason: row.quarantine_reason,
+    unchecked: row.unchecked === 1,
     exposed: row.exposed === 1,
     turnInputParty: party,
     createdAt: row.created_at,
@@ -385,9 +390,9 @@ export class KanbanBoardStore {
         `INSERT INTO mod_kanban_cards (
            id, project_id, contract_id, title, description, status, priority, wip_group,
            lease_owner, lease_token, lease_expires_at, version, source_ref,
-           tainted, quarantined, quarantine_reason, exposed, turn_input_party,
+           tainted, quarantined, quarantine_reason, unchecked, exposed, turn_input_party,
            created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         id,
         projectId,
@@ -401,6 +406,7 @@ export class KanbanBoardStore {
         tainted ? 1 : 0,
         quarantined ? 1 : 0,
         quarantineReason,
+        input.unchecked ? 1 : 0,
         exposed ? 1 : 0,
         turnInputParty,
         now,

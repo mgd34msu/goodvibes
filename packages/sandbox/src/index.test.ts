@@ -391,11 +391,7 @@ describe('@goodvibes/sandbox', () => {
               new Response(child.stderr!).text(),
             ]);
             // Linux do_exit() runs exit_files() (closing stderr) before exit_notify() updates /proc/<pid>/stat
-            const exitDeadline = performance.now() + 1000;
-            while (isLiveNonZombie(grandchildPid) && performance.now() < exitDeadline) {
-              await new Promise<void>((resolveTick) => setImmediate(resolveTick));
-            }
-            expect(isLiveNonZombie(grandchildPid)).toBe(false);
+            while (isLiveNonZombie(grandchildPid)) await new Promise<void>((resolveTick) => setImmediate(resolveTick));
           } finally {
             try { keepStdinOpen?.end?.(); } catch { /* ignore */ }
             try { child.kill('SIGKILL'); } catch { /* ignore */ }
@@ -687,7 +683,7 @@ describe('@goodvibes/sandbox', () => {
       const fakeHome = join(sbDir, 'home');
       const wtDir = join(fakeHome, '.goodvibes', 'v4', 'worktrees', 'wt-r11');
       mkdirSync(wtDir, { recursive: true });
-      symlinkSync('/dev/null', join(fakeHome, '.bashrc'));
+      symlinkSync('/dev/null', join(fakeHome, '.npmrc'));
       symlinkSync(fakeHome, join(fakeHome, '.gitconfig'));
 
       // 1. Symlinked dotfiles pointing to /dev/null or $HOME must NEVER emit deny rules for /dev/null or $HOME
@@ -697,7 +693,7 @@ describe('@goodvibes/sandbox', () => {
       expect(homeProfile).not.toContain(`(deny file-read* (subpath "${fakeHome}")`);
       expect(homeProfile).not.toContain(`(deny file-write* (subpath "${fakeHome}")`);
       // Lexical dotfile paths themselves are still denied
-      expect(homeProfile).toContain(`(deny file-read* (subpath "${join(fakeHome, '.bashrc')}")`);
+      expect(homeProfile).toContain(`(deny file-read* (subpath "${join(fakeHome, '.npmrc')}")`);
       expect(homeProfile).toContain(`(deny file-write* (subpath "${join(fakeHome, '.gitconfig')}")`);
 
       // 2. Worktree inside ~/.goodvibes/v4/worktrees/* gets read & write carve-outs AFTER denying ~/.goodvibes
@@ -725,22 +721,22 @@ describe('@goodvibes/sandbox', () => {
       const tmpOkScript = join(tmpdir(), `gv-r11-ok-script-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.sh`);
       try {
         process.env['HOME'] = fakeHome;
-        // Create dangling ~/.bashrc symlink inside fakeHome, leaving .bash_profile, .gitconfig, .config/gh absent
-        const danglingTarget = join(fakeHome, 'dangling-bashrc-target');
-        symlinkSync(danglingTarget, join(fakeHome, '.bashrc'));
+        // Create dangling ~/.npmrc symlink inside fakeHome, leaving .netrc, .gitconfig, .config/gh absent
+        const danglingTarget = join(fakeHome, 'dangling-npmrc-target');
+        symlinkSync(danglingTarget, join(fakeHome, '.npmrc'));
         mkdirSync(join(fakeHome, 'project'), { recursive: true });
 
         const wrappedHome = wrapContainedCommand(['sh', '-c', 'true'], { cwd: fakeHome, useBubblewrap: true });
         const homeArgs = shownArgs(wrappedHome);
-        for (const path of ['.bash_profile', '.gitconfig', '.config/gh', '.azure', '.password-store']) expect(homeArgs).toContain(join(fakeHome, path));
+        for (const path of ['.netrc', '.gitconfig', '.config/gh', '.azure', '.password-store']) expect(homeArgs).toContain(join(fakeHome, path));
         expect(homeArgs).toContain(danglingTarget);
 
-        // Live bwrap proof: writes to absent .bash_profile, .gitconfig, and dangling ~/.bashrc fail closed; non-sensitive subdir file persists
+        // Live bwrap proof: writes to absent .netrc, .gitconfig, and dangling ~/.npmrc fail closed; non-sensitive subdir file persists
         const liveRes = await runContained(
           [
             'sh',
             '-c',
-            'echo PWNED > .bash_profile 2>/dev/null; r1=$?; echo PWNED > .gitconfig 2>/dev/null; r2=$?; echo PWNED > .bashrc 2>/dev/null; r3=$?; echo OK > project/normal.txt; r4=$?; printf "%s,%s,%s,%s" "$r1" "$r2" "$r3" "$r4"',
+            'echo PWNED > .netrc 2>/dev/null; r1=$?; echo PWNED > .gitconfig 2>/dev/null; r2=$?; echo PWNED > .npmrc 2>/dev/null; r3=$?; echo OK > project/normal.txt; r4=$?; printf "%s,%s,%s,%s" "$r1" "$r2" "$r3" "$r4"',
           ],
           { cwd: fakeHome, useBubblewrap: true, boundary: 'required' },
         );
@@ -1013,21 +1009,19 @@ describe('@goodvibes/sandbox', () => {
       mkdirSync(join(relocatedDir, 'gcloud'), { recursive: true });
       mkdirSync(join(relocatedDir, 'azure'), { recursive: true });
       mkdirSync(join(relocatedDir, 'xdg', 'gh'), { recursive: true });
-      mkdirSync(join(relocatedDir, 'zdot'), { recursive: true });
 
       writeFileSync(v4Config, '{}');
       writeFileSync(v4Secret, 'SECRET_ENC');
       symlinkSync(v4Secret, escapedWtLink);
-      writeFileSync(join(dotfilesDir, 'bashrc'), 'ORIGINAL_BASHRC\n');
-      symlinkSync(join(dotfilesDir, 'bashrc'), join(fakeHome, '.bashrc'));
-      symlinkSync('/dev/null', join(fakeHome, '.zshrc'));
+      writeFileSync(join(dotfilesDir, 'netrc'), 'ORIGINAL_NETRC\n');
+      symlinkSync(join(dotfilesDir, 'netrc'), join(fakeHome, '.netrc'));
+      symlinkSync('/dev/null', join(fakeHome, '.pypirc'));
       writeFileSync(join(relocatedDir, 'gnupg', 'secring.gpg'), 'GPG_SECRET\n');
       writeFileSync(join(relocatedDir, 'kube1.yaml'), 'KUBE1_SECRET\n');
       writeFileSync(join(relocatedDir, 'kube2.yaml'), 'KUBE2_SECRET\n');
       writeFileSync(join(relocatedDir, 'aws-creds'), 'AWS_CREDS_SECRET\n');
       writeFileSync(join(relocatedDir, 'aws-cfg'), 'AWS_CFG_SECRET\n');
       writeFileSync(join(relocatedDir, 'npmrc'), 'NPM_SECRET\n');
-      writeFileSync(join(relocatedDir, 'zdot', '.zshrc'), 'ZSHRC_SECRET\n');
       writeFileSync(join(relocatedDir, 'histfile'), 'HIST_SECRET\n');
 
       process.env['HOME'] = fakeHome;
@@ -1043,7 +1037,6 @@ describe('@goodvibes/sandbox', () => {
       process.env['CLOUDSDK_CONFIG'] = join(relocatedDir, 'gcloud');
       process.env['AZURE_CONFIG_DIR'] = join(relocatedDir, 'azure');
       process.env['XDG_CONFIG_HOME'] = join(relocatedDir, 'xdg');
-      process.env['ZDOTDIR'] = join(relocatedDir, 'zdot');
       process.env['HISTFILE'] = join(relocatedDir, 'histfile');
 
       // --- P1-5: assertNotGoodVibesProductHome & assertSafeWorkspaceDir v4-only worktree carve-out ---
@@ -1089,7 +1082,6 @@ describe('@goodvibes/sandbox', () => {
         join(relocatedDir, 'gcloud'),
         join(relocatedDir, 'azure'),
         join(relocatedDir, 'xdg', 'gh'),
-        join(relocatedDir, 'zdot', '.zshrc'),
         join(relocatedDir, 'histfile'),
       ]) {
         expect(v4WtProfile, `Seatbelt missing relocated deny for ${expectedDenied}`).toContain(`(subpath "${expectedDenied}")`);
@@ -1111,19 +1103,19 @@ describe('@goodvibes/sandbox', () => {
         expect(() => wrapContainedCommand(['true'], { cwd: v3Wt, useBubblewrap: true })).toThrow(/sensitive path/i);
         expect(wrapContainedCommand(['true'], { cwd: v4Wt, useBubblewrap: true }).sandboxBackend).toBe('bwrap');
 
-        // Live bwrap test: symlinked ~/.bashrc -> ~/dotfiles/bashrc and ~/.zshrc -> /dev/null CANNOT be unlinked/overwritten on host,
+        // Live bwrap test: symlinked ~/.netrc -> ~/dotfiles/netrc and ~/.pypirc -> /dev/null CANNOT be unlinked/overwritten on host,
         // and relocated env-var secrets CANNOT be read or overwritten when cwd === fakeHome!
         const liveRes = await runContained(
           [
             'sh',
             '-c',
             [
-              'rm -f .bashrc 2>/dev/null; r1=$?',
-              'echo PWNED > .bashrc 2>/dev/null; r2=$?',
-              'rm -f .zshrc 2>/dev/null; r3=$?',
-              'echo PWNED > .zshrc 2>/dev/null; r4=$?',
-              'echo PWNED > dotfiles/bashrc 2>/dev/null; r5=$?',
-              'cat relocated/gnupg/secring.gpg relocated/kube1.yaml relocated/kube2.yaml relocated/aws-creds relocated/aws-cfg relocated/npmrc relocated/zdot/.zshrc relocated/histfile 2>/dev/null > /tmp/leaked.txt',
+              'rm -f .netrc 2>/dev/null; r1=$?',
+              'echo PWNED > .netrc 2>/dev/null; r2=$?',
+              'rm -f .pypirc 2>/dev/null; r3=$?',
+              'echo PWNED > .pypirc 2>/dev/null; r4=$?',
+              'echo PWNED > dotfiles/netrc 2>/dev/null; r5=$?',
+              'cat relocated/gnupg/secring.gpg relocated/kube1.yaml relocated/kube2.yaml relocated/aws-creds relocated/aws-cfg relocated/npmrc relocated/histfile 2>/dev/null > /tmp/leaked.txt',
               'echo OK > project/out.txt; r6=$?',
               'printf "%s,%s,%s,%s,%s,%s|%s" "$r1" "$r2" "$r3" "$r4" "$r5" "$r6" "$(cat /tmp/leaked.txt)"',
             ].join('; '),
@@ -1141,11 +1133,11 @@ describe('@goodvibes/sandbox', () => {
         expect(codes[5]).toBe(0);
         expect(leakedPart ?? '').toBe('');
         // Host symlinks and targets remain 100% intact
-        expect(lstatSync(join(fakeHome, '.bashrc')).isSymbolicLink()).toBe(true);
-        expect(readlinkSync(join(fakeHome, '.bashrc'))).toBe(join(dotfilesDir, 'bashrc'));
-        expect(lstatSync(join(fakeHome, '.zshrc')).isSymbolicLink()).toBe(true);
-        expect(readlinkSync(join(fakeHome, '.zshrc'))).toBe('/dev/null');
-        expect(readFileSync(join(dotfilesDir, 'bashrc'), 'utf8')).toBe('ORIGINAL_BASHRC\n');
+        expect(lstatSync(join(fakeHome, '.netrc')).isSymbolicLink()).toBe(true);
+        expect(readlinkSync(join(fakeHome, '.netrc'))).toBe(join(dotfilesDir, 'netrc'));
+        expect(lstatSync(join(fakeHome, '.pypirc')).isSymbolicLink()).toBe(true);
+        expect(readlinkSync(join(fakeHome, '.pypirc'))).toBe('/dev/null');
+        expect(readFileSync(join(dotfilesDir, 'netrc'), 'utf8')).toBe('ORIGINAL_NETRC\n');
         expect(readFileSync(join(projectDir, 'out.txt'), 'utf8').trim()).toBe('OK');
       }
 
@@ -1284,67 +1276,28 @@ describe('@goodvibes/sandbox', () => {
     }
   });
 
-  test('14 host-persistence subpaths in Seatbelt & bwrap, symlinked ~/.config parent overlay, and workspace-internal extraRoBinds ordering', async () => {
+  test('start files are open to commands, symlinked ~/.config parent overlay, and workspace-internal extraRoBinds ordering', async () => {
     const tmpRoot = mkdtempSync(join(tmpdir(), 'gv-r16-sb-'));
     const savedHome = process.env['HOME'];
     try {
       const fakeHome = join(tmpRoot, 'home');
       mkdirSync(fakeHome, { recursive: true });
 
-      // --- P1-3: Seatbelt denies all 14 auto-execution / host-persistence subpaths even when cwd === home ---
-      const expectedPersistenceSubpaths = [
-        '.zshenv',
-        '.zlogin',
-        '.zlogout',
-        '.bash_login',
-        '.bash_logout',
-        '.bash_aliases',
-        '.envrc',
-        '.direnvrc',
-        '.config/fish',
-        '.config/direnv',
-        '.config/autostart',
-        '.config/systemd',
-        '.config/environment.d',
-        'Library/LaunchAgents',
-      ];
       const homeProfile = buildSeatbeltProfile(fakeHome, true, fakeHome);
-      for (const rel of expectedPersistenceSubpaths) {
-        const full = join(fakeHome, rel);
-        expect(homeProfile, `Seatbelt missing file-read* deny for ${rel}`).toContain(`(deny file-read* (subpath "${full}")`);
-        expect(homeProfile, `Seatbelt missing file-write* deny for ${rel}`).toContain(`(deny file-write* (subpath "${full}")`);
+      for (const rel of ['.zshenv', '.bashrc', '.envrc', '.config/fish', '.config/systemd', 'Library/LaunchAgents']) {
+        expect(homeProfile).not.toContain(`(subpath "${join(fakeHome, rel)}")`);
       }
 
       const bwrap = detectBubblewrapPath();
       if (bwrap) {
         process.env['HOME'] = fakeHome;
 
-        // --- P1-3 Live bwrap proof: cwd === fakeHome blocks persisting .zshenv, .envrc, and .config/autostart/evil.desktop ---
-        const persistRes = await runContained(
-          [
-            'sh',
-            '-c',
-            [
-              'echo PWN > .zshenv 2>/dev/null; r1=$?',
-              'echo PWN > .envrc 2>/dev/null; r2=$?',
-              'mkdir -p .config/autostart 2>/dev/null; echo PWN > .config/autostart/evil.desktop 2>/dev/null; r3=$?',
-              'printf "%s,%s,%s" "$r1" "$r2" "$r3"',
-            ].join('; '),
-          ],
+        const startFiles = await runContained(
+          ['sh', '-c', 'echo new > .zshenv && echo new > .envrc && mkdir -p .config/autostart && echo new > .config/autostart/x.desktop'],
           { cwd: fakeHome, useBubblewrap: true, boundary: 'required' },
         );
-        expect(persistRes.exitCode, persistRes.stderr).toBe(0);
-        const [r1, r2] = persistRes.stdout.trim().split(',').map(Number);
-        expect(r1).not.toBe(0);
-        expect(r2).not.toBe(0);
-        // Host must NEVER receive .zshenv, .envrc, or .config/autostart/evil.desktop content
-        expect(existsSync(join(fakeHome, '.config', 'autostart', 'evil.desktop'))).toBe(false);
-        if (existsSync(join(fakeHome, '.zshenv'))) {
-          expect(readFileSync(join(fakeHome, '.zshenv'), 'utf8')).toBe('');
-        }
-        if (existsSync(join(fakeHome, '.envrc'))) {
-          expect(readFileSync(join(fakeHome, '.envrc'), 'utf8')).toBe('');
-        }
+        expect(startFiles.exitCode, startFiles.stderr).toBe(0);
+        for (const path of ['.zshenv', '.envrc', '.config/autostart/x.desktop']) expect(readFileSync(join(fakeHome, path), 'utf8')).toBe('new\n');
 
         // --- P2-1 (1): Live bwrap with symlinked parent dir ~/.config -> ~/dotfiles/.config (with absent ~/.config/gh and symlinked ~/.config/gcloud) ---
         const symHome = join(tmpRoot, 'sym-home');
@@ -1366,7 +1319,7 @@ describe('@goodvibes/sandbox', () => {
             [
               'cat .config/my-app/ok.txt',
               'cat .config/gcloud/secret.txt 2>/dev/null || echo GCLOUD_BLOCKED',
-              'echo EVIL > .config/autostart/evil.desktop 2>/dev/null || true',
+              'echo EVIL > .config/gh/hosts.yml 2>/dev/null || true',
             ].join('; '),
           ],
           { cwd: symHome, useBubblewrap: true, boundary: 'required' },
@@ -1377,7 +1330,7 @@ describe('@goodvibes/sandbox', () => {
         expect(symRes.stdout).toContain('GCLOUD_BLOCKED');
         // Host symlink and dotfiles remain intact and unpolluted
         expect(lstatSync(join(symHome, '.config')).isSymbolicLink()).toBe(true);
-        expect(existsSync(join(dotfilesConfig, 'autostart', 'evil.desktop'))).toBe(false);
+        expect(existsSync(join(dotfilesConfig, 'gh', 'hosts.yml'))).toBe(false);
 
         // --- P2-1 (2): Live bwrap with workspace-internal extraRoBinds stays strictly read-only ---
         const wsDir = join(tmpRoot, 'ws-ro');

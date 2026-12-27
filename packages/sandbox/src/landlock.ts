@@ -37,8 +37,8 @@ import {
   rememberedRealPaths,
 } from './paths.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
-import { runLaterPlaces } from './run-later.ts';
 import type { FoldersNotToChange } from './refused-changes.ts';
+import { toolPlaces } from './run-later.ts';
 import { rulesInFile } from './seatbelt-start.ts';
 import { showWay, type SharedTmp } from './session-folder.ts';
 import { closedIn, closedNamesIn, type GitFolder, type Submodule, worktreesOf } from './worktree-git.ts';
@@ -433,7 +433,6 @@ export function buildLandlockWrappedCommand(
     ...movedProfiles(realHome),
     ...otherBrowserFolders(realHome, [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? [])]),
   ];
-  const runLater = runLaterPlaces(realHome, 'linux', options.extraRwBinds);
   const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
   const deniedTargets = [
     ...(realHome ? closedInHome(realHome).map((s) => join(realHome, s)) : []),
@@ -459,7 +458,6 @@ export function buildLandlockWrappedCommand(
     });
   const expandedProductHomes = expandLandlockTargets(productHomes);
   const expandedDenied = expandLandlockTargets(deniedTargets);
-  const expandedWriteDenied = [...expandedDenied, ...expandLandlockTargets(runLater.map(({ path }) => path))];
   const isWorktreeExemptProductHome = (d: string, target: string, isV4Wt: boolean): boolean =>
     isV4Wt
     && expandedProductHomes.some((ph) => isPathEqual(d, ph))
@@ -478,14 +476,11 @@ export function buildLandlockWrappedCommand(
   const withoutProductHomes = (paths: readonly string[]): FolderSet => new FolderSet(paths.filter((path) => !expandedProductHomes.some((home) => isPathEqual(path, home))));
   const denied = new FolderSet(expandedDenied);
   const deniedButHomes = withoutProductHomes(expandedDenied);
-  const writeDenied = new FolderSet(expandedWriteDenied);
-  const writeDeniedButHomes = withoutProductHomes(expandedWriteDenied);
   // They close no folder that they would lie in, because there is nothing in it to protect yet. But none is opened as a whole.
   const toCome = browsersToCome(realHome, 'linux');
   const browsers = new FolderSet(toCome);
   const overlapsDenied = (candidate: string, allowV4WorktreeRo = false): boolean =>
     isIn(denied, deniedButHomes, candidate, allowV4WorktreeRo) || denied.hasOneIn(candidate);
-  const overlapsWriteDenied = (candidate: string): boolean => writeDenied.holds(candidate) || writeDenied.hasOneIn(candidate);
 
   const isSafeLandlockExtra = (candidate: string, isWritable: boolean, allowV4WorktreeRo = false): boolean => {
     const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
@@ -508,7 +503,7 @@ export function buildLandlockWrappedCommand(
       return false;
     }
     if (realHome && (norm === realHome || !escapesRelative(relative(norm, realHome)))) return false;
-    if (isWritable ? overlapsWriteDenied(norm) : overlapsDenied(norm, allowV4WorktreeRo)) return false;
+    if (overlapsDenied(norm, !isWritable && allowV4WorktreeRo)) return false;
     if (isWritable && (norm === '/opt' || norm.startsWith('/opt/') || norm === '/nix' || norm.startsWith('/nix/'))) {
       return false;
     }
@@ -658,13 +653,10 @@ export function buildLandlockWrappedCommand(
   const cwdIsReadOnly =
     Boolean(options.readOnlyCwd)
     || safeExtraRoPaths.some((ro) => isPathAtOrInside(realCwd, ro));
-  // Keep existing write-only-denied toolchain/config paths readable in Landlock while strictly excluded from rwSet
-  // and refusing forbidden system roots (`/proc`, `/sys`, `/run`, `/dev/shm`, `/tmp`, `/var/tmp`, foreign homes).
-  // The others only where the command can read what lies around them.
-  const attached = (options.extraRwBinds ?? []).filter((path) => path.trim() !== '').map((path) => resolveRealOrParent(path));
-  const shown = [realCwd, ...attached, ...(options.ownFolders ?? [])];
-  for (const { path: roToolchain, isOfTools } of runLater) {
-    if (!existsSync(roToolchain) || !(isOfTools || shown.some((folder) => isPathAtOrInside(roToolchain, folder)))) continue;
+  // The person's programs can be started wherever the command runs, unless they are in a forbidden place (`/proc`, `/sys`, `/run`,
+  // `/dev/shm`, `/tmp`, `/var/tmp`, foreign homes).
+  for (const roToolchain of toolPlaces(realHome)) {
+    if (!existsSync(roToolchain)) continue;
     try {
       const realRoToolchain = resolveRealOrParent(roToolchain);
       if (isSafeLandlockExtra(roToolchain, false) && isSafeLandlockExtra(realRoToolchain, false)) {
@@ -677,11 +669,11 @@ export function buildLandlockWrappedCommand(
 
   const effectiveRoExclusions = cwdIsReadOnly ? [...safeExtraRoPaths, realCwd] : safeExtraRoPaths;
   const rwSet = new Set<string>();
-  const rwExclusions = [...expandedWriteDenied, ...effectiveRoExclusions];
+  const rwExclusions = [...expandedDenied, ...effectiveRoExclusions];
   const readOnly = new FolderSet(effectiveRoExclusions);
   const isAtOrInsideAnyExclusion = (candidate: string, isV4Wt: boolean): boolean =>
-    readOnly.holds(candidate) || isIn(writeDenied, writeDeniedButHomes, candidate, isV4Wt);
-  const hasStrictExclusionInside = (rootDir: string): boolean => [readOnly, writeDenied, browsers].some((closed) => closed.hasOneIn(rootDir));
+    readOnly.holds(candidate) || isIn(denied, deniedButHomes, candidate, isV4Wt);
+  const hasStrictExclusionInside = (rootDir: string): boolean => [readOnly, denied, browsers].some((closed) => closed.hasOneIn(rootDir));
   const held: Held = new Map();
   const worktrees = options.worktrees ?? new Map<string, string>();
   /** Whether this is the folder of a worktree that isn't the command's own. */
@@ -722,7 +714,7 @@ export function buildLandlockWrappedCommand(
       // Fail closed: never grant union-additive RW to a root that still contains excluded subtrees.
       return;
     }
-    hold(held, worktrees, rootDir, [...effectiveRoExclusions, ...toCome, ...expandedWriteDenied.filter((d) => !isWorktreeExemptProductHome(d, rootDir, isV4Wt))]);
+    hold(held, worktrees, rootDir, [...effectiveRoExclusions, ...toCome, ...expandedDenied.filter((d) => !isWorktreeExemptProductHome(d, rootDir, isV4Wt))]);
     // Landlock rules are strictly union-additive along the path hierarchy: when a writable root
     // contains a sensitive path or nested read-only root, grant RW only to non-excluded sibling
     // subtrees (recursing down intermediate directories containing excluded descendants).
@@ -808,13 +800,6 @@ export function buildLandlockWrappedCommand(
     }
   }
 
-  const openIn = (roots: readonly string[]): void => {
-    for (const folder of runLater.flatMap(({ open }) => open).map((path) => resolveRealOrParent(path))) {
-      if (roots.some((root) => isPathStrictlyInside(folder, root)) && !overlapsDenied(folder) && !readOnly.holds(folder) && !readOnly.hasOneIn(folder)) rwSet.add(folder);
-    }
-  };
-  openIn(cwdIsReadOnly ? attached : [realCwd, ...attached]);
-
   if (options.ownHome) rwSet.add(options.ownHome);
   for (const path of options.ownProfile?.reads ?? []) if (existsSync(path)) roSet.add(resolveRealOrParent(path));
   for (const path of options.ownProfile?.writes ?? []) if (existsSync(path)) rwSet.add(resolveRealOrParent(path));
@@ -865,7 +850,6 @@ export function buildLandlockWrappedCommand(
   for (const folder of options.ownFolders ?? []) {
     const readable = new Set(roSet);
     grantRwExcludingSubtrees(folder, false);
-    openIn([folder]);
     grantRo(folder, false);
     for (const path of rwSet) if (!readable.has(path)) roSet.delete(path);
   }

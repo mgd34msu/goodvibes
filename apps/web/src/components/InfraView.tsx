@@ -4,6 +4,7 @@ import { Cloud, Globe, KeyRound, Link2, Mic, Network, Server, Terminal } from 'l
 import type { ClientRuntimeState, EnvironmentPoolRecord } from '@goodvibes/client-runtime';
 import { lazy } from '../lib/lazy-part.ts';
 import { usePlaceState } from '../lib/page-place.ts';
+import { pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import type { ScreenPart } from '../lib/use-client-calls.ts';
 import { useOnNew } from '../lib/use-on-change.ts';
 import type { WayIn } from '../lib/work-deeplink.ts';
@@ -32,6 +33,17 @@ const PAGES = [
   ['onepassword', '1Password', KeyRound],
 ] as const;
 
+const PAGE_CALLS: PageCalls<(typeof PAGES)[number][0]> = {
+  machines: 'full',
+  ssh: 'full',
+  links: 'full',
+  tailscale: 'tailscale.status',
+  cloudflare: 'full',
+  browser: 'full',
+  voice: 'voice.providers',
+  onepassword: 'full',
+};
+
 /** The connections of this app, as the start page holds them. */
 export interface AppConnections {
   readonly poolEnvironments: readonly EnvironmentPoolRecord[];
@@ -47,7 +59,8 @@ export function InfraView({ state, connections, asked, ...part }: ScreenPart & {
   /** Where somebody was led to, with another number each time. */
   readonly asked?: { readonly page: WayIn; readonly seq?: number | undefined } | undefined;
 }) {
-  const [page, setPage] = usePlaceState<(typeof PAGES)[number][0]>('infra', 'machines');
+  const [wantedPage, setPage] = usePlaceState<(typeof PAGES)[number][0]>('infra', 'machines');
+  const page = pageFor(state.rights, PAGE_CALLS, wantedPage);
   useOnNew([asked?.seq], () => {
     if (asked) setPage(asked.page);
   });
@@ -55,7 +68,7 @@ export function InfraView({ state, connections, asked, ...part }: ScreenPart & {
   return (
     <div className="gv-dest-stack">
       <div className="gv-row-wrap" role="group" aria-label="Machines and what is on them">
-        {PAGES.map(([id, label, Icon]) => (
+        {PAGES.filter(([id]) => pagesFor(state.rights, PAGE_CALLS)(id)).map(([id, label, Icon]) => (
           <button key={id} type="button" className={`gv-btn ${page === id ? 'gv-btn-accent' : ''}`} aria-pressed={page === id} onClick={() => setPage(id)}>
             <Icon size={13} /> {label}
           </button>

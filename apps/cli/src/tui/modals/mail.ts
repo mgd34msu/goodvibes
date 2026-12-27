@@ -19,7 +19,7 @@ import {
   type KitRow,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
-import { textRows } from './layout.ts';
+import { longTextRows } from './long-rows.ts';
 
 export const MAIL_FOLDERS = [
   { id: 'inbox', name: 'Inbox', whenEmpty: 'No received mail yet. Email accounts are connected under Mailboxes.' },
@@ -98,6 +98,8 @@ export interface MailScreen {
   saidOfTyped?: readonly string[] | undefined;
   /** Whether something was written for this mail, or without an id as a new one, that is not sent yet. */
   readonly hasUnsent: (mailId?: string) => boolean;
+  /** More rows of the text of this mail are there. Says whether it is still open. */
+  readonly drawAgain: (mailId: string) => boolean;
 }
 
 /** What can be done with an open mail, and its files. */
@@ -176,8 +178,8 @@ function openedParts(screen: MailScreen, opened: OpenedMail, { cols, rows }: Dra
   const notices = noticeRows(screen, layout.innerWidth, body);
   const used = head.length + listRows + notices.length + (head.length + listRows > 0 ? 1 : 0);
   const room = Math.max(1, body - used);
-  const text = shownFile?.text ?? (isLoading ? 'Loading…' : mail.body.trim() ? mailTextWithFiles(mail.body, mail.attachments ?? []) : 'This mail has no text.');
-  const lines = isLoading ? [text] : textRows(shownFile ?? mail, text, layout.innerWidth);
+  const text = (): string => shownFile?.text ?? (/\S/.test(mail.body) ? mailTextWithFiles(mail.body, mail.attachments ?? []) : 'This mail has no text.');
+  const lines = isLoading && !shownFile ? ['Loading…'] : longTextRows(shownFile ?? mail, text, layout.innerWidth, () => screen.drawAgain(mail.id));
   return { head, choices, listRows, notices, room, lines, maxScroll: Math.max(0, lines.length - room) };
 }
 

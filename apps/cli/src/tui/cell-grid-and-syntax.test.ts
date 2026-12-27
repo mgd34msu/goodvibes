@@ -537,7 +537,7 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
 
     const sections = groupModelCatalog(
       [
-        { id: 'claude-sonnet-4', provider: 'anthropic', family: 'claude', pricingTier: 'standard', qualityTier: 'frontier', available: true, pinned: true },
+        { id: 'claude-sonnet-4', provider: 'anthropic', family: 'claude', pricingTier: 'standard', qualityTier: 'frontier', available: true, pinRank: 0 },
         { id: 'llama3', provider: 'ollama', family: 'llama', pricingTier: 'free', qualityTier: 'fast', available: true },
       ],
       { groupBy: 'pricingTier', categoryFilter: 'all', availableOnly: true },

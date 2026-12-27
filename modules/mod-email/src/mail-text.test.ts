@@ -1,23 +1,24 @@
 import { expect, test } from 'bun:test';
 import { readLongTextJson } from './mail-text.ts';
 
-test('a mail is read letter for letter in whatever pieces it comes, and a text over the limit is only shorter', async () => {
-  const mail = { id: 'm1', text: 'Grüße 😀 "quoted" \\ C:\\path\\\n\u0001 end', others: ['', '\\', '"'] };
-  const bytes = new TextEncoder().encode(JSON.stringify(mail));
+test('a mail is read letter for letter in whatever pieces it comes, also a text that is read while it arrives', async () => {
+  const short = 'Grüße 😀 "quoted" \\ C:\\path\\\n\u0001 end';
   const wrong: string[] = [];
-  for (let size = 1; size <= 9; size += 1) {
-    for (let limit = 'others'.length; limit <= bytes.length; limit += 1) {
-      const answer = new Response(new ReadableStream<Uint8Array>({
-        start(controller) {
-          for (let at = 0; at < bytes.length; at += size) controller.enqueue(bytes.slice(at, at + size));
-          controller.close();
-        },
-      }));
-      const read = (await readLongTextJson(answer, limit)) as typeof mail;
-      const isWhole = read.text === mail.text;
-      const isBeginning = read.text !== '' && mail.text.startsWith(read.text) && !read.text.includes('\ufffd');
-      if (limit >= 60 ? !isWhole : !isBeginning) wrong.push(`pieces of ${size}, limit ${limit}: ${read.text}`);
-      if (read.others.join('|') !== mail.others.join('|')) wrong.push(`pieces of ${size}, limit ${limit}: ${read.others.join('|')}`);
+  const read = async (json: string, size: number): Promise<unknown> => {
+    const bytes = new TextEncoder().encode(json);
+    return readLongTextJson(new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let at = 0; at < bytes.length; at += size) controller.enqueue(bytes.slice(at, at + size));
+        controller.close();
+      },
+    })), 'The mail service');
+  };
+  const escaped = (json: string): string => json.replace(/[^\0-\x7f]/g, (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  // A long one is read in parts of 64 KB, which can end anywhere in it
+  for (const { times, sizes } of [{ times: 1, sizes: [1, 2, 3, 4, 5, 6, 7, 8, 9] }, { times: 9_000, sizes: [1_021, 16_384, 65_537] }]) {
+    const mail = { id: 'm1', text: short.repeat(times), others: ['', '\\', '"', { deep: `${short.repeat(times)}!` }] };
+    for (const json of [JSON.stringify(mail), escaped(JSON.stringify(mail))]) {
+      for (const size of sizes) if (!Bun.deepEquals(await read(json, size), mail)) wrong.push(`${times} times in pieces of ${size}`);
     }
   }
   expect(wrong).toEqual([]);

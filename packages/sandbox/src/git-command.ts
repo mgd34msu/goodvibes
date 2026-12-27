@@ -468,10 +468,11 @@ case $gv_name in
     ;;
 esac
 case $gv_name in
-  '' | init | clone | help | submodule | sparse-checkout) ${AS_CALLED} ;;
+  '' | init | clone | help | submodule) ${AS_CALLED} ;;
+  sparse-checkout) gv_how=real ;;
   ${READS.join(' | ')}) gv_how=reads ;;
   config) case "$*" in *branch.*) gv_how=common ;; *) gv_how=reads ;; esac ;;
-  worktree) case " $* " in *' add '*) gv_how=common ;; *' remove '*) gv_how=real ;; *) ${AS_CALLED} ;; esac ;;
+  worktree) case " $* " in *' add '*) gv_how=common ;; *) gv_how=real ;; esac ;;
   remote) case " $* " in *' update '* | *' prune '*) ;; *) gv_how=reads ;; esac ;;
   stash) case " $* " in *' stash list '* | *' stash show '*) gv_how=reads ;; esac ;;
   reflog) case " $* " in *' expire '* | *' delete '* | *' drop '*) ;; *) gv_how=reads ;; esac ;;
@@ -617,7 +618,7 @@ export function watchGits(copies: readonly GitFolderCopy[], steps: GitSteps): Gi
         const valueOf = (name: string): string | undefined => variables.find((variable) => variable.startsWith(`${name}=`))?.slice(name.length + 1);
         const [gitDir, commonDir, called] = [valueOf('GIT_DIR'), valueOf('GIT_COMMON_DIR'), calledAs(read('cmdline'))];
         for (const copy of copies) {
-          if (copy.isFor(gitDir, commonDir) && !steps.mayGoOn(pid, called.name, valueOf(STEPS_VARIABLE) !== undefined, copy.real)) return true;
+          if (copy.isFor(gitDir, commonDir) && !steps.mayGoOn(pid, called.name, valueOf(STEPS_VARIABLE), copy.real)) return true;
           const mayGoOn = copy.letBegin(pid, gitDir, commonDir, (own) => useOf(called, own, copy.real), isLast);
           if (mayGoOn !== undefined) return mayGoOn;
         }
@@ -750,7 +751,7 @@ if [ -f "$gv_own/commondir" ]; then
 fi
 ${isAlone ? `\n${IS_CHANGE}` : ''}
 gv_copy=
-${copies.map((copy, i) => copy.toShell(settings[i] ?? person, steps?.toShell() ?? '')).join('\n')}
+${copies.map((copy, i) => copy.toShell(settings[i] ?? person, steps?.toShell(copy.real) ?? '')).join('\n')}
 [ -n "$gv_copy" ] || ${AS_CALLED}
 export GIT_TRACE2_PARENT_NAME=${BY_NAME}
 case \${GIT_CONFIG_GLOBAL-} in ${quoted(person)} | ${quoted(join(own, WITH_HOOKS))}) export GIT_CONFIG_GLOBAL="$gv_settings" ;; esac

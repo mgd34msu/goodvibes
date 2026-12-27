@@ -20,6 +20,9 @@ import { isPathAtOrInside } from './paths.ts';
  * for is done for the names that are open to the command, as with Bubblewrap. The command can ask as well, so nothing is
  * taken for granted about a question: it can only be about the files of its own repositories, each folder on the way is opened
  * from the top one without following a link, and what is closed is closed here too.
+ *
+ * The same goes for the folder `worktrees` of a repository, where the one of another session's worktree is closed: a new
+ * worktree is made there step by step.
  */
 
 /** Which names are closed in a folder that can't be opened to a command as a whole: `later` is a folder that is missing, in which something is. */
@@ -66,7 +69,7 @@ const errorNumber = (err: unknown): number => {
 let ownUmask: number | undefined;
 const umaskHere = (): number => ownUmask ??= Number.parseInt(/^Umask:\s*([0-7]+)/m.exec(readFileSync('/proc/self/status', 'latin1'))?.[1] ?? '22', 8);
 
-/** The top folder of a worktree. */
+/** A folder that a question can be about: the top one of a worktree, or the one in which a repository keeps what belongs to each. */
 interface Top {
   readonly path: string;
   readonly letters: string;
@@ -74,6 +77,7 @@ interface Top {
   readonly ignoresCase: boolean;
   /** The folder of its repository. */
   readonly real: string;
+  readonly isForWorktrees: boolean;
 }
 
 /** Where a command may change something: a folder that is open, and the name in it. */
@@ -81,13 +85,28 @@ interface Place {
   readonly at: string;
   readonly path: string;
   readonly top: Top;
+  /** In the folder of a worktree that the command can't change. */
+  readonly isOfAnother: boolean;
   readonly close: () => void;
+}
+
+/**
+ * What Git changes for a worktree from another one: its `HEAD` when a branch gets another name, and its history when old entries
+ * go. It locks each file for that with a new one, which then takes its place. And `git worktree lock` says in a file why the
+ * worktree stays. `inside` is the path in the folder of that worktree.
+ */
+function isUpkeep(inside: string, what: string, isTo: boolean): boolean {
+  const isHistory = /^(?:logs|refs)\//.test(inside);
+  const isLock = inside === 'HEAD.lock' || (isHistory && inside.endsWith('.lock'));
+  if (what === 'new' || what === 'file' || what === 'there') return isHistory || isLock || inside === 'locked';
+  if (what === 'rename' && isTo) return !isLock && (isHistory || inside === 'HEAD');
+  return isLock ? what === 'unlink' || what === 'rename' : what === 'unlink' && inside === 'locked';
 }
 
 /** These make, rename or delete files that are checked out. */
 const CHANGES_FILES: ReadonlySet<string> = new Set([
-  'am', 'apply', 'bisect', 'checkout', 'checkout-index', 'cherry-pick', 'clean', 'merge', 'mergetool', 'mv', 'pull', 'read-tree', 'rebase', 'reset', 'restore', 'revert', 'rm', 'stash', 'switch',
-  'worktree',
+  'am', 'apply', 'bisect', 'checkout', 'checkout-index', 'cherry-pick', 'clean', 'merge', 'mergetool', 'mv', 'pull', 'read-tree', 'rebase', 'reset', 'restore', 'revert', 'rm', 'sparse-checkout', 'stash',
+  'switch', 'worktree',
 ]);
 
 /** By other names for the same, which the library doesn't stand before. */
@@ -192,8 +211,8 @@ export class GitSteps {
   private readonly notes = new Set<string>();
   private stop: (() => void) | undefined;
 
-  /** `real` is the folder of a repository, and `top` one with its files. */
-  constructor(dir: string, private readonly repositories: readonly { readonly real: string; readonly top: string }[]) {
+  /** `real` is the folder of a repository, and `top` one with its files. `hasOthers`: it has worktrees that the command can't change. */
+  constructor(dir: string, private readonly repositories: readonly { readonly real: string; readonly top: string; readonly hasOthers: boolean }[]) {
     this.folder = join(dir, STEPS);
     mkdirSync(this.folder, { mode: 0o700 });
   }
@@ -239,22 +258,31 @@ export class GitSteps {
     this.rights = rights;
   }
 
-  /** For the `git` that comes before the real one, where it is about one of the repositories. */
-  toShell(): string {
-    const steps = this.library === null ? "''" : `'${this.folder.replaceAll("'", `'\\''`)}' LD_PRELOAD="\${LD_PRELOAD:+$LD_PRELOAD:}${this.library}"`;
-    return `  case $gv_name in ${[...CHANGES_FILES].join(' | ')}) export ${STEPS_VARIABLE}=${steps} ;; esac\n`;
+  /**
+   * For the `git` that comes before the real one, where it is about this repository. Where there are worktrees of others, any Git
+   * that does more than read can have something to change for one of them. If it does without the library, only that isn't
+   * changed: a slash at the end of the folder says so.
+   */
+  toShell(real: string): string {
+    const { library } = this;
+    const steps = (end: string): string => `'${this.folder.replaceAll("'", `'\\''`)}${end}' LD_PRELOAD="\${LD_PRELOAD:+$LD_PRELOAD:}${library}"`;
+    const others = library !== null && this.repositories.some((repository) => repository.real === real && repository.hasOthers)
+      ? ` *) [ "$gv_how" = reads ] || export ${STEPS_VARIABLE}=${steps('/')} ;;` : '';
+    return `  case $gv_name in ${[...CHANGES_FILES].join(' | ')}) export ${STEPS_VARIABLE}=${library === null ? "''" : steps('')} ;;${others} esac\n`;
   }
 
   /**
    * Whether a Git may go on that was called with this name, in the repository with this folder. It has started, and has
-   * changed nothing yet. Without the library it would stop halfway. `isMarked`: it has the variable, whatever its name is.
+   * changed nothing yet. Without the library it would stop halfway. `mark`: the variable, if it has it, whatever its name is.
    */
-  mayGoOn(pid: number, name: string, isMarked: boolean, real: string): boolean {
-    if (!isMarked && !CHANGES_FILES.has(name)) return true;
-    if (!this.findTops().some((top) => top.real === real)) return true;
+  mayGoOn(pid: number, name: string, mark: string | undefined, real: string): boolean {
+    if ((mark === undefined || mark.endsWith('/')) && !CHANGES_FILES.has(name)) return true;
+    const tops = this.findTops().filter((top) => top.real === real && (!top.isForWorktrees || name === 'worktree'));
+    if (tops.length === 0) return true;
     const program = `/proc/${pid}/exe`;
     if (this.library !== null && readFileSync(`/proc/${pid}/maps`).includes(this.library) && canBeHelped(program)) return true;
-    this.notes.add(`git ${name} was not begun, and nothing is changed: in this sandbox, ${readlinkSync(program)} can't make or delete files directly in the top folder of the repository.`);
+    const where = tops.every((top) => top.isForWorktrees) ? `in ${tops[0]?.path}` : 'directly in the top folder of the repository';
+    this.notes.add(`git ${name} was not begun, and nothing is changed: in this sandbox, ${readlinkSync(program)} can't make or delete files ${where}.`);
     return false;
   }
 
@@ -281,17 +309,22 @@ export class GitSteps {
   /** Whether it is done. Throws what the system says. */
   private act(name: string, what: string, mode: number, umask: number, first: string, second: string): boolean {
     const places: Place[] = [];
-    const at = (path: string, isNewFolder = false): Place | null => {
-      const place = this.placeOf(path, isNewFolder);
+    const at = (path: string, isTo = true): Place | null => {
+      const place = this.placeOf(path, what, isTo);
       if (place) places.push(place);
       return place;
     };
     try {
-      const to = at(what === 'link' || what === 'rename' ? second : first, what === 'folder');
+      const to = at(what === 'link' || what === 'rename' ? second : first);
       if (!to) return false;
       const path = bytesOf(to.at);
       switch (what) {
+        // Git writes into a file that is there already only among its own. Anything else has its new content under another name first.
+        case 'there':
+          return to.top.isForWorktrees && this.openFile(name, to);
         case 'file':
+          return statOf(to.at) ? to.top.isForWorktrees && this.openFile(name, to) : this.makeFile(name, to, mode, umask, first);
+        case 'new':
           return this.makeFile(name, to, mode, umask, first);
         case 'folder':
           mkdirSync(path, { mode });
@@ -307,8 +340,9 @@ export class GitSteps {
           symlinkSync(bytesOf(first), path);
           return true;
         case 'rename': {
-          const from = at(first);
+          const from = at(first, false);
           if (!from) return false;
+          if ((from.isOfAnother || to.isOfAnother) && (dirname(from.path) !== dirname(to.path) || !statOf(from.at)?.isFile())) return false;
           renameSync(bytesOf(from.at), path);
           for (const [path, folder] of [...this.made]) {
             if (!isPathAtOrInside(path, from.path)) continue;
@@ -336,29 +370,37 @@ export class GitSteps {
   }
 
   /** The folder of a path that is open to the command, opened from the top one on, and what the path is called from there. */
-  private placeOf(path: string, isNewFolder: boolean): Place | null {
+  private placeOf(path: string, what: string, isTo = true): Place | null {
     const top = this.findTops().filter(({ letters }) => path.startsWith(`${letters}/`)).sort((a, b) => b.letters.length - a.letters.length)[0];
     if (!top) return null;
     const names = path.slice(top.letters.length + 1).split('/');
     // In a linked worktree, `.git` is a file that says where its repository is.
     if (names[0]?.toLowerCase() === '.git' || names.some((name) => name === '' || name === '.' || name === '..')) return null;
     const last = names.pop() ?? '';
+    // Git makes and deletes nothing but folders directly in there.
+    if (top.isForWorktrees && names.length === 0 && what !== 'folder' && what !== 'rmdir') return null;
     let [shown, fd] = [top.path, top.fd];
+    let isOfAnother = false;
     const close = (): void => {
       if (fd !== top.fd) closeSync(fd);
     };
     try {
       for (const name of names) {
         const child = join(shown, textOf(name));
-        if ((this.isClosed(shown, name, top) && !this.rights.held.has(child)) || this.isRepository(child)) return close(), null;
+        if (this.isClosed(shown, name, top) && !this.rights.held.has(child)) {
+          if (!top.isForWorktrees || shown !== top.path) return close(), null;
+          isOfAnother = true;
+        }
+        if (this.isRepository(child)) return close(), null;
         const next = openSync(bytesOf(`/proc/self/fd/${fd}/${name}`), PLACE);
         close();
         [shown, fd] = [child, next];
       }
       const kind = this.isClosed(shown, last, top);
       const own = join(shown, textOf(last));
-      if ((kind && !(kind === 'later' && isNewFolder)) || this.isRepository(own) || !this.mayChangeIn(shown, fd)) return close(), null;
-      return { at: `/proc/self/fd/${fd}/${last}`, path: own, top, close };
+      if (isOfAnother ? !isUpkeep([...names.slice(1), last].join('/'), what, isTo)
+        : (kind && !(kind === 'later' && what === 'folder')) || this.isRepository(own) || !this.mayChangeIn(shown, fd)) return close(), null;
+      return { at: `/proc/self/fd/${fd}/${last}`, path: own, top, isOfAnother, close };
     } catch (err) {
       close();
       throw err;
@@ -384,11 +426,12 @@ export class GitSteps {
     return this.repositories.some(({ real }) => real === path);
   }
 
-  /** The top folders of the worktrees, where they are held. */
+  /** The top folders of the worktrees and the folders of Git's own for these, where they are held. */
   private findTops(): readonly Top[] {
     if (this.tops) return this.tops;
     const found = new Map<string, string>();
     for (const { real, top } of this.repositories) {
+      found.set(join(real, 'worktrees'), real);
       found.set(top, real);
       try {
         for (const id of readdirSync(join(real, 'worktrees'))) {
@@ -407,8 +450,9 @@ export class GitSteps {
       if (!this.rights.held.has(path)) return [];
       try {
         const fd = openPlace(path);
-        const [own, other] = ['.git', '.GIT'].map((name) => statOf(`/proc/self/fd/${fd}/${name}`));
-        return [{ path, letters: lettersOf(path), fd, ignoresCase: isSame(own, other), real }];
+        const isForWorktrees = path === join(real, 'worktrees');
+        const [own, other] = (isForWorktrees ? ['../objects', '../OBJECTS'] : ['.git', '.GIT']).map((name) => statOf(`/proc/self/fd/${fd}/${name}`));
+        return [{ path, letters: lettersOf(path), fd, ignoresCase: isSame(own, other), real, isForWorktrees }];
       } catch {
         return [];
       }
@@ -425,46 +469,60 @@ export class GitSteps {
     return true;
   }
 
-  /**
-   * Makes a new file, and gives it a second name where the command may write, on the same drive: it can only open it there.
-   * The library takes that name away again. One that is for another program lies there altogether, and `place` leads to it:
-   * that program opens it by its path.
-   */
+  /** Makes a new file and has it opened. One that is for another program lies elsewhere, and `place` leads to it: that program opens it by its path. */
   private makeFile(name: string, place: Place, mode: number, umask: number, path: string): boolean {
     this.tidyUp();
-    const objects = join(place.top.real, 'objects');
     const isLinked = FOR_MERGE_PROGRAMS.test(basename(place.path));
-    const own = isLinked ? Buffer.from(join(objects, `tmp_obj_gvm${name}`)) : bytesOf(place.at);
+    const own = isLinked ? Buffer.from(join(place.top.real, 'objects', `tmp_obj_gvm${name}`)) : bytesOf(place.at);
     const fd = openSync(own, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
-    let second = '';
     try {
       if (umask !== umaskHere()) fchmodSync(fd, mode & ~umask);
-      const file = fstatSync(fd, { bigint: true });
-      const folder = [objects, ...this.rights.writable].find((path) => {
-        const st = statOf(lettersOf(path));
-        return st?.isDirectory() && st.dev === file.dev;
-      });
-      if (folder === undefined) throw new Error('nothing is open to the command on this drive');
-      // Git deletes one with such a name by itself if it is ever left there.
-      second = join(folder, `tmp_obj_gv${name}`);
-      linkSync(own, second);
-      this.seconds.set(name, { at: second, file });
-      if (!isSame(statOf(lettersOf(second)), file)) throw new Error('something else is there now');
-      symlinkSync(second, `/proc/self/fd/${this.here}/${name}.new`);
+      this.giveSecond(name, own, fstatSync(fd, { bigint: true }), place.top);
       if (isLinked) {
         symlinkSync(own, bytesOf(place.at));
         this.linked.set(path, { at: own.toString(), by: Number.parseInt(name, 10) });
       }
       return true;
-    } catch (err) {
+    } catch {
       if (isSame(statOf(own.toString('latin1')), fstatSync(fd, { bigint: true }))) unlinkSync(own);
       this.takeAway(name);
       // Git gets the error that it had already.
-      if (second !== '' || !(err instanceof Error && 'errno' in err)) return false;
-      throw err;
+      return false;
     } finally {
       closeSync(fd);
     }
+  }
+
+  /** Has a file opened that is there. One with more names than this could be one elsewhere as well. */
+  private openFile(name: string, place: Place): boolean {
+    this.tidyUp();
+    const file = statOf(place.at);
+    if (!file?.isFile() || file.nlink !== 1n) return false;
+    try {
+      this.giveSecond(name, bytesOf(place.at), file, place.top);
+      return true;
+    } catch {
+      this.takeAway(name);
+      return false;
+    }
+  }
+
+  /**
+   * Gives a file a second name where the command may write, on the same drive: it can only open it there. The library takes that
+   * name away again.
+   */
+  private giveSecond(name: string, own: Buffer, file: BigIntStats, top: Top): void {
+    const folder = [join(top.real, 'objects'), ...this.rights.writable].find((path) => {
+      const st = statOf(lettersOf(path));
+      return st?.isDirectory() && st.dev === file.dev;
+    });
+    if (folder === undefined) throw new Error('nothing is open to the command on this drive');
+    // Git deletes one with such a name by itself if it is ever left there.
+    const second = join(folder, `tmp_obj_gv${name}`);
+    linkSync(own, second);
+    this.seconds.set(name, { at: second, file });
+    if (!isSame(statOf(lettersOf(second)), file)) throw new Error('something else is there now');
+    symlinkSync(second, `/proc/self/fd/${this.here}/${name}.new`);
   }
 
   private takeAway(name: string): void {
@@ -487,7 +545,7 @@ export class GitSteps {
     for (const [path, { by }] of this.linked) {
       if (isRunning(by)) continue;
       try {
-        const place = this.placeOf(path, false);
+        const place = this.placeOf(path, 'unlink');
         if (place) this.unlinkLinked(path, place);
         place?.close();
       } catch {

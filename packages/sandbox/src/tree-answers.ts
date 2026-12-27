@@ -309,7 +309,9 @@ sub remove_in_tree {
 sub move_in_tree {
   my ($f, $from, $to, $flags) = @_;
   my $path = tree_at($f) . "/$from";
-  return 1 if defined $f->{trees} || $f->{never}{$from} || ($from !~ /\.lock\z/ || -d $path) && is_kept($f->{inside} || $f);
+  my $is_there = lstat $path;
+  return 1 if defined $f->{trees} || $f->{never}{$from}
+    || ($from !~ /\.lock\z/ || $is_there && !-f _ || !defined $f->{inside} && $to ne 'HEAD') && is_kept($f->{inside} || $f);
   return unless $f->{never}{$to};
   lstat $path or return 2;
   return 1 if !-f _ || $flags || !may_wish($f, $to);
@@ -348,6 +350,14 @@ sub read_trees {
   eval <<'END_OF_TREES' . '; 1' or print STDERR $@;
 ${PERL_TREES}
 END_OF_TREES
+}
+# Whether this is a file directly in the folder of a worktree that the command can't change. From another worktree, Git writes to
+# none that is there, and makes only locks, or a file that says why the worktree stays.
+sub is_only_its_own {
+  my ($f, $name) = @_;
+  return 0 if !$f->{in_trees} || defined $f->{trees} || defined $f->{inside} || $name =~ /(?:\.lock|\Alocked)\z/;
+  read_trees();
+  return is_of_another($f);
 }
 `;
 
@@ -437,6 +447,9 @@ const isKept = (t) => {
 };
 // Whether nothing but a file is made there. Git would take a rebase for begun by such a folder, and run what is in it.
 const isShut = (f) => f.trees !== undefined || isOfAnother(f.inside ?? f);
+// Whether this is a file directly in the folder of a worktree that the command can't change. From another worktree, Git writes to
+// none that is there, and makes only locks, or a file that says why the worktree stays.
+const isOnlyItsOwn = (f, name) => Boolean(f.inTrees) && f.trees === undefined && !f.inside && !(name.endsWith(".lock") || name === "locked") && isOfAnother(f);
 // Git changes two of the folders in such a worktree from another one: when a branch gets another name, for example.
 const isClosedTo = (t, rest) => !/^\/(?:logs|refs)(?:\/|$)/.test(rest) && isOfAnother(t);
 const isTakenPlace = (t, path) => namesIn(treeAt(t.above)).some((id) => {
@@ -586,7 +599,8 @@ const removeInTree = (f, name, isFolder) => {
 const moveInTree = (f, from, to, flags) => {
   const path = treeAt(f) + "/" + from;
   const s = lstat(path);
-  if (f.trees !== undefined || f.never.has(from) || ((!from.endsWith(".lock") || s?.isFolder) && isKept(f.inside ?? f))) return 1;
+  if (f.trees !== undefined || f.never.has(from)) return 1;
+  if ((!from.endsWith(".lock") || (s && !s.isFile) || (!f.inside && to !== "HEAD")) && isKept(f.inside ?? f)) return 1;
   if (!f.never.has(to)) return;
   if (!s) return 2;
   if (!s.isFile || flags || !mayWish(f, to) || !takeOver(f, to, wishedText(f, to, path) ?? "")) return 1;

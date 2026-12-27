@@ -453,10 +453,11 @@ export class StandInFolders {
    * The same where nothing can be mounted and nobody helps: a `git` for the command that uses these copies. For each
    * repository, its Git folder, the names in there that a command must not change, and a folder with files of its own.
    * `gitSettings` are the settings of the person for the command, and `openSettings` the person's own files that it can read.
-   * `isAlone`: it can make no file in a folder with something closed in it, such as a Git folder.
+   * `isAlone`: it can make no file in a folder with something closed in it, such as a Git folder. `hasOthers`: a repository
+   * has worktrees that the command can't change.
    */
   makeGitCommand(
-    repositories: readonly { readonly real: string; readonly never: readonly string[]; readonly top: string }[],
+    repositories: readonly { readonly real: string; readonly never: readonly string[]; readonly top: string; readonly hasOthers: boolean }[],
     gitSettings: string,
     openSettings: ReadonlySet<string>,
     isAlone: boolean,

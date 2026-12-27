@@ -68,11 +68,13 @@ export { bytesMoved, Progress, STUCK_AFTER_MS, Unanswered, waitsForDisk } from '
 export { canCloneIn, cloneFile } from './clone-file.ts';
 export { exchangePaths } from './exchange-paths.ts';
 export { writeOut } from './write-out.ts';
+export { syncTree } from './sync-tree.ts';
 export { freeSpaceIn, freeText, isDiskFull, liesInMemory, roomAndWhy, sizeText, waitsForRoom, whyDiskFull, whyNoRoom, withReason } from './free-space.ts';
 export { runStatements } from './sql-statements.ts';
 export {
   fillMessageIndex,
   giveMessageIndexUp,
+  isMessageIndexWhole,
   keepMessageIndex,
   leaveOutOfIndex,
   leftOutOfIndex,

@@ -2,7 +2,7 @@
  * Shared memoization cache, scan-depth guard, and close-delimiter suffix counters
  * for POSIX shell delimiter scanning.
  */
-
+import type { HeredocEnd, HeredocLines } from './here-documents.ts';
 
 export const MAX_PAREN_SCAN_DEPTH = 32;
 export const MAX_PAREN_MEMO_ENTRIES = 16;
@@ -32,6 +32,11 @@ export interface ParenMemo {
   endsOtherwise: 'in bash' | 'in ksh' | undefined;
   /** Where other shells end one within a line, while it is read as they do. */
   readonly ends: Set<number>;
+  /** For each kind of here-document the last search for its end: where it began, and what was found. */
+  readonly heredocEnds: Map<string, { readonly from: number; readonly end: HeredocEnd }>;
+  readonly heredocLines: Map<string, HeredocLines>;
+  /** How many characters were read for that. */
+  heredocSteps: number;
   pins: number;
 }
 
@@ -106,6 +111,9 @@ export function getParenMemo(input: string): ParenMemo {
     depthLimitExceeded: false,
     endsOtherwise: undefined,
     ends: new Set<number>(),
+    heredocEnds: new Map(),
+    heredocLines: new Map(),
+    heredocSteps: 0,
     pins: 0,
   };
   parenMemoCache.set(input, created);

@@ -1,4 +1,3 @@
-import { HAS_NO_RIGHT_TO_LINKS } from './git-dir.ts';
 import { ASIDE, BUN_ANSWERS, BUN_CALLS, HELPER, QUESTIONS } from './mount-helper.ts';
 import { KEEP_FOLDER } from './own-bun.ts';
 import { BUN_PROCESS_FILES, SAID_OF_PROCESS } from './process-files.ts';
@@ -55,8 +54,7 @@ const written = (text) => text.replace(/[\\\n]/g, (char) => (char === "\n" ? "\\
 
 let [every, shared, memoryFolder, names, takenAt, tmux, startsIn, cover, forBun] = [(1 << 13) - 1];
 const covered = new Set();
-const [rules, held, outer, pools, gits] = [[], [], [], [], []];
-const WITHOUT_LINKS = /${HAS_NO_RIGHT_TO_LINKS}/;
+const [rules, held, outer, pools] = [[], [], [], []];
 const OF_PROCESS = new RegExp(${JSON.stringify(SAID_OF_PROCESS)});
 const env = new Map(environment().map((one) => { const cut = one.indexOf("="); return [one.slice(0, cut), one.slice(cut + 1)]; }));
 env.delete("BUN_BE_BUN");
@@ -90,7 +88,6 @@ for (const [kind, value] of readLines(rest.slice(0, Number(count)).join(""))) {
   else if (kind === "cover") cover = value;
   else if (kind === "covered") covered.add(value);
   else if (kind === "cwd") startsIn = value;
-  else if (kind === "git") gits.push(value);
   else if (kind === "tmux") env.set("TMUX_TMPDIR", tmux = value);
   else if (kind === "pool" || kind === "brief") pools.push({ path: value, isBrief: kind === "brief" });
   else if (kind === "abi") every |= (value >= 2 ? 1 << 13 : 0) | (value >= 3 ? 1 << 14 : 0);
@@ -102,17 +99,7 @@ for (const [kind, value] of readLines(rest.slice(0, Number(count)).join(""))) {
 }
 
 // Run, write, read, and shorten a file. Make anything in a folder, and so on. For a folder and for a file.
-const RIGHTS = { ro: [0b1101, 0b101], rw: [every & ~(1 << 11), 1 << 14 | 0b111], pipes: [0b110, 0b110], read: [0b1100, 0b100], list: [0b1000, 0] };
-// In some of Git's folders every right but the one to make links. The others go without the one to make disks, which is of no
-// use to a command: so each kind has a right that the other one lacks, and the kernel lets no folder be moved from one to the
-// other. It could have links in it.
-const allIn = (path, isFolder) => (isFolder && WITHOUT_LINKS.test(inGit(path) ?? "") ? every & ~(1 << 12) : RIGHTS.rw[isFolder ? 0 : 1]);
-// What follows the Git folder in a path, or in there the folder of a worktree. Nothing if it isn't in one.
-const inGit = (path) => {
-  // The one of a submodule lies in another one.
-  const length = Math.max(...gits.map((git) => (path.startsWith(git + "/") ? git.length : 0)), 0);
-  return length ? path.slice(length).replace(/^\/worktrees\/[^/]+(?=\/)/, "") : undefined;
-};
+const RIGHTS = { ro: [0b1101, 0b101], rw: [every, 1 << 14 | 0b111], pipes: [0b110, 0b110], read: [0b1100, 0b100], list: [0b1000, 0] };
 const give = (set, open, which) => {
   const rule = Buffer.alloc(12);
   rule.writeBigUInt64LE(BigInt(which & every), 0);
@@ -154,7 +141,7 @@ const giveRights = (sayTo, stores, own) => {
   for (const [kind, path] of rules) {
     const s = lstat(path);
     if (!s) continue;
-    if (s.isLink || !allow(set, path, kind === "rw" ? allIn(path, s.isFolder) : RIGHTS[kind][s.isFolder ? 0 : 1])) {
+    if (s.isLink || !allow(set, path, RIGHTS[kind][s.isFolder ? 0 : 1])) {
       if (path === startsIn) leadsElsewhere(path);
       continue;
     }
@@ -171,7 +158,7 @@ const giveRights = (sayTo, stores, own) => {
     for (const name of f.own || f.inTrees ? [] : namesIn(f.path)) {
       const path = f.path + "/" + name;
       const s = f.never.has(name) || has.has(path) ? null : lstat(path);
-      if (!s || s.isLink || !allow(set, path, allIn(path, s.isFolder))) continue;
+      if (!s || s.isLink || !allow(set, path, RIGHTS.rw[s.isFolder ? 0 : 1])) continue;
       has.add(path);
       if (!s.isFolder) holds.add(f.path);
     }
@@ -460,7 +447,6 @@ const adoptModule = (f, path, changed) => {
   const its = held.slice(count);
   const m = its[0];
   if (!m) return;
-  if (!gits.includes(m.path)) gits.push(m.path);
   for (const one of its) { Object.assign(one, { module: m, isUnread: f.isUnread }); beginHeld(one); }
   m.asks = f.asks;
   if (m.open === undefined) { forgetModule(m); return; }
@@ -1046,8 +1032,7 @@ const makeFolder = (folder, at, mode) => {
   if (isThere(found)) return 17;
   const next = closed ? held.find((one) => one.path === f.path + "/" + name) : undefined;
   if (closed && !next) return;
-  // The ones in the store have the right to links.
-  const taken = closed || WITHOUT_LINKS.test(gitPlace(found) ?? "") ? undefined : take("d", mode & 0o7777 & ~umask, found);
+  const taken = closed ? undefined : take("d", mode & 0o7777 & ~umask, found);
   if (taken !== undefined) return taken;
   if (!withUmask(umask, () => does("mkdir", path, mode & 0o7777))) return error;
   // The command has no rights there, so what it makes in it is made here too.
@@ -1104,7 +1089,7 @@ const move = (folder, at, toFolder, toAt, flags) => {
   const [isIts, isItsTo] = [isOwn(from), isOwn(to)];
   if (isIts === undefined) return 2;
   if (isItsTo === false) tellTaken(to.f, to.name);
-  if (!isIts || isItsTo === false || stays(from, to) || flags & 2 && stays(to, from)) return;
+  if (!isIts || isItsTo === false) return;
   const [path, pathTo] = [from.dir + "/" + from.name, to.dir + "/" + to.name];
   if (to.f.isCopy && !lstat(path)?.isFile) return;
   if (to.f.own && !claim(to.f, to.name, idOf(path)?.id)) return 5;
@@ -1151,16 +1136,6 @@ const aboutSignal = (number, given, signal) => {
   return /^NSpid:\s*\d+\s+\d/m.test(readText("/proc/" + asker + "/status") ?? "") ? undefined : 3;
 };
 ${BUN_PROCESS_FILES}
-// Where a name in a folder lies in a Git folder.
-const gitPlace = ({ dir, name }) => (gits.length ? inGit(readlink(dir) + "/" + name) : undefined);
-// Whether Git would write through a link of this name. All that it has directly in its folder are files.
-const takesNoLink = (at) => { const place = gitPlace(at); return place !== undefined && (WITHOUT_LINKS.test(place) || !place.slice(1).includes("/")); };
-// Whether something can't be renamed: a link that would come there, or a folder that could bring one along.
-const stays = (from, to) => {
-  const s = gits.length ? lstat(from.dir + "/" + from.name) : null;
-  if (s?.isLink) return takesNoLink(to);
-  return Boolean(s?.isFolder) && WITHOUT_LINKS.test(gitPlace(from) ?? "") !== WITHOUT_LINKS.test(gitPlace(to) ?? "");
-};
 // In a worktree that belongs to another session, there is nothing but files to be made.
 const noMoreThere = (f) => Boolean(f.inTrees) && isShut(f);
 
@@ -1171,7 +1146,7 @@ const makeLink = (folder, at, toFolder, toAt, flags) => {
   const [path, pathTo] = [from.dir + "/" + from.name, to.dir + "/" + to.name];
   const isIts = isOwn(from);
   if (isIts === undefined) return 2;
-  if (!isIts || lstat(path)?.isLink && (flags & 0x400 || takesNoLink(to))) return;
+  if (!isIts || flags & 0x400 && lstat(path)?.isLink) return;
   if (isThere(to)) return 17;
   if (!claim(to.f, to.name, idOf(path)?.id)) return 5;
   return does("link", path, pathTo) ? 0 : error;
@@ -1182,7 +1157,6 @@ const makePointer = (textIsAt, folder, at) => {
   const text = found ? textAt(textIsAt) : null;
   if (text === null || noMoreThere(found.f)) return;
   if (isThere(found)) return 17;
-  if (takesNoLink(found)) return;
   const path = found.dir + "/" + found.name;
   if (!does("symlink", text, path)) return error;
   if (found.f.own) claim(found.f, found.name, idOf(path)?.id);

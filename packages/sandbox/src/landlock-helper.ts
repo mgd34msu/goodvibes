@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { removeTreeSync } from './fs-safety.ts';
-import { HAS_NO_RIGHT_TO_LINKS } from './git-dir.ts';
 import { BUN_LANDLOCK, SHELL_WAITS } from './landlock-bun.ts';
 import { ASIDE, BUN_START, HELPER, PERL_ANSWERS, PERL_OPEN, QUESTIONS } from './mount-helper.ts';
 import { callsForLandlock, PERL } from './mounts.ts';
@@ -28,8 +27,6 @@ import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
  *   both lists.
  * - `trees`: the folder with the worktrees of a repository. Of all but the command's own, the command has no rights to
  *   anything, so each change comes here (`tree-answers.ts`).
- * - `git`: a Git folder outside the project. In some folders there, no link can be made (`WITHOUT_LINKS`): the command has
- *   every right but that one, and none is made for it here.
  *
  * It also opens what a program says about its own processes (`process-files.ts`), and keeps a command that ends programs by a
  * word in their arguments from ending it as well.
@@ -55,8 +52,7 @@ export const PERL_LANDLOCK = String.raw`# ${HELPER}
 my ($numbers, $filter, $parts) = splice @ARGV, 0, 3;
 my %n;
 { my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }
-my ($itself, $rights, @rules, @held, @above, @pools, $shared, $memory, $names, $names_read, $names_number, $taken, $tmux, $cover, %covered, $start, @gits, $for_bun) = ('', (1 << 13) - 1);
-my $without_links = qr{${HAS_NO_RIGHT_TO_LINKS}};
+my ($itself, $rights, @rules, @held, @above, @pools, $shared, $memory, $names, $names_read, $names_number, $taken, $tmux, $cover, %covered, $start, $for_bun) = ('', (1 << 13) - 1);
 my $of_process = qr{${SAID_OF_PROCESS}};
 for (split /\n/, join '', splice @ARGV, 0, $parts) {
   my ($kind, $value) = read_line($_);
@@ -70,7 +66,6 @@ for (split /\n/, join '', splice @ARGV, 0, $parts) {
   elsif ($kind eq 'cover') { $cover = $value }
   elsif ($kind eq 'covered') { $covered{$value} = 1 }
   elsif ($kind eq 'cwd') { $start = $value }
-  elsif ($kind eq 'git') { push @gits, $value }
   elsif ($kind eq 'tmux') { $ENV{TMUX_TMPDIR} = $tmux = $value }
   elsif ($kind eq 'pool' || $kind eq 'brief') { push @pools, { path => $value, brief => $kind eq 'brief' } }
   elsif ($kind eq 'abi') {
@@ -280,14 +275,14 @@ sub rules {
   my $set = syscall($n{landlock_create_ruleset}, $which, 8, 0);
   $set >= 0 or failed('landlock');
   # Run, write, read, and shorten a file. Make anything in a folder, and so on.
-  my %of = (ro => [0b1101, 0b101], rw => [0, 1 << 14 | 0b111], pipes => [0b110, 0b110], read => [0b1100, 0b100], list => [0b1000, 0]);
+  my %of = (ro => [0b1101, 0b101], rw => [$rights, 1 << 14 | 0b111], pipes => [0b110, 0b110], read => [0b1100, 0b100], list => [0b1000, 0]);
   # What the command can run something from, and the folders that hold a file it can run.
   my (%has, %holds);
   for (@rules) {
     my ($kind, $path) = @$_;
     lstat $path or next;
     my ($is_link, $is_folder) = (-l _, -d _);
-    if ($is_link || !allow($set, $path, $is_folder && $kind eq 'rw' ? all_in($path) : $of{$kind}[$is_folder ? 0 : 1])) {
+    if ($is_link || !allow($set, $path, $of{$kind}[$is_folder ? 0 : 1])) {
       leads_elsewhere($path) if defined $start && $path eq $start;
       next;
     }
@@ -300,7 +295,7 @@ sub rules {
   # Another command of the session may just be taking something.
   my @taken;
   for my $pool (@pools) {
-    for (map { @$_ } @$pool{'f', 'd', 'p', 'r'}) { allow($set, "$pool->{path}/$_", /\A(?:r\d+-)?d/ ? all_in('') : $of{rw}[1]) or push @taken, s/\Ar\d+-//r }
+    for (map { @$_ } @$pool{'f', 'd', 'p', 'r'}) { allow($set, "$pool->{path}/$_", $of{rw}[/\A(?:r\d+-)?d/ ? 0 : 1]) or push @taken, s/\Ar\d+-//r }
   }
   # What other commands have made since the list was. Everything that is closed is there by its name.
   for my $f ($say >= 0 ? @held : ()) {
@@ -310,7 +305,7 @@ sub rules {
       my $path = "$f->{path}/$_";
       next if $f->{never}{$_} || $has{$path} || $_ eq '.' || $_ eq '..' || -l $path;
       my $is_folder = -d _;
-      allow($set, $path, $is_folder ? all_in($path) : $of{rw}[1]) or next;
+      allow($set, $path, $of{rw}[$is_folder ? 0 : 1]) or next;
       $has{$path} = 1;
       $holds{$f->{path}} = 1 if !$is_folder;
     }
@@ -324,7 +319,7 @@ sub rules {
       next if $open < 0;
       my ($id, $mode) = id_of($open);
       my $kind = $mode & 0170000;
-      $has{$path} = give($set, $open, $kind == 0040000 ? all_in('') : $of{rw}[1]) if $id eq $was && $kind != 0120000;
+      $has{$path} = give($set, $open, $of{rw}[$kind == 0040000 ? 0 : 1]) if $id eq $was && $kind != 0120000;
       syscall($n{close}, $open);
     }
   }
@@ -361,17 +356,6 @@ sub become {
   exit 127;
 }
 ${PERL_OPEN}
-# Every right to a folder, or in some of Git's every one but to make links. The others go without the one to make disks,
-# which is of no use to a command: so each kind has a right that the other one lacks, and the kernel lets no folder be moved
-# from one to the other. It could have links in it.
-sub all_in { my ($path) = @_; return $rights & ~(1 << ((in_git($path) // '') =~ /$without_links/ ? 12 : 11)) }
-# What follows the Git folder in a path, or in there the folder of a worktree. Nothing if it isn't in one.
-sub in_git {
-  my ($path) = @_;
-  # The one of a submodule lies in another one.
-  my ($length) = sort { $b <=> $a } map { index($path, "$_/") == 0 ? length($_) : () } @gits or return;
-  return substr($path, $length) =~ s{\A/worktrees/[^/]+(?=/)}{}r;
-}
 sub allow {
   my ($set, $path, $which) = @_;
   my $open = open_exactly($path);
@@ -576,7 +560,6 @@ sub adopt_module {
   note_held(read_line($_)) for split /\n/, ask($f->{asks}, $path);
   my @its = @held[$count .. $#held] or return;
   my $m = $its[0];
-  push @gits, $m->{path} unless grep { $_ eq $m->{path} } @gits;
   for (@its) { @$_{'module', 'unread'} = ($m, $f->{unread}); begin_held($_) }
   $m->{asks} = $f->{asks};
   if (!defined $m->{open}) { forget_module($m); return }
@@ -1218,8 +1201,7 @@ sub make_folder {
   my ($path, $umask, $error, $next) = ("$dir/$name", umask_of());
   return 17 if is_there($f, $name, $dir);
   if ($is_closed) { ($next) = grep { $_->{path} eq "$f->{path}/$name" } @held; return unless $next }
-  # The ones in the store have the right to links.
-  elsif ((git_place($dir, $name) // '') !~ /$without_links/) { $error = take('d', $mode & 07777 & ~$umask, $f, $name, $dir) }
+  else { $error = take('d', $mode & 07777 & ~$umask, $f, $name, $dir) }
   return $error if defined $error;
   my $was = umask $umask;
   my $made = mkdir $path, $mode & 07777;
@@ -1292,7 +1274,6 @@ sub move {
   return 2 unless defined $is_own;
   tell_taken($g, $to) if defined $is_own_to && !$is_own_to;
   return if !$is_own || defined $is_own_to && !$is_own_to;
-  return if stays($dir, $from, $to_dir, $to) || $flags & 2 && stays($to_dir, $to, $dir, $from);
   my ($path, $path_to) = ("$dir/$from", "$to_dir/$to");
   if ($g->{is_copy}) { lstat $path; return unless -f _ }
   claim($g, $to, id_of($path)) or return 5 if $g->{own};
@@ -1346,17 +1327,6 @@ sub about_signal {
   return (grep { /^NSpid:\s*\d+\s+\d/ } <$in>) ? undef : 3;
 }
 ${PERL_PROCESS_FILES}
-# Where a name in a folder lies in a Git folder.
-sub git_place { my ($dir, $name) = @_; return @gits ? in_git((readlink($dir) // '') . "/$name") : undef }
-# Whether Git would write through a link of this name. All that it has directly in its folder are files.
-sub takes_no_link { my $place = git_place(@_) // return 0; return $place =~ /$without_links/ || $place !~ m{\A/[^/]+/}s }
-# Whether something can't be renamed: a link that would come there, or a folder that could bring one along.
-sub stays {
-  my ($dir, $from, $to_dir, $to) = @_;
-  return 0 if !@gits || !lstat "$dir/$from";
-  return takes_no_link($to_dir, $to) if -l _;
-  return -d _ && 1 == grep { (git_place(@$_) // '') =~ /$without_links/ } [$dir, $from], [$to_dir, $to];
-}
 # In a worktree that belongs to another session, there is nothing but files to be made.
 sub no_more_there { my ($f) = @_; return 0 unless $f->{in_trees}; read_trees(); return is_shut($f) }
 
@@ -1369,7 +1339,7 @@ sub make_link {
   my ($path, $path_to) = ("$dir/$from", "$to_dir/$to");
   my $is_own = is_own($f, $from, $dir);
   return 2 unless defined $is_own;
-  return if !$is_own || -l $path && ($flags & 0x400 || takes_no_link($to_dir, $to));
+  return if !$is_own || $flags & 0x400 && -l $path;
   return 17 if is_there($g, $to, $to_dir);
   claim($g, $to, id_of($path)) or return 5;
   return link($path, $path_to) ? 0 : $! + 0;
@@ -1381,7 +1351,6 @@ sub make_pointer {
   my $text = path_at($text_at);
   return if !defined $text || no_more_there($f);
   return 17 if is_there($f, $name, $dir);
-  return if takes_no_link($dir, $name);
   my $path = "$dir/$name";
   symlink $text, $path or return $! + 0;
   claim($f, $name, id_of($path)) if $f->{own};

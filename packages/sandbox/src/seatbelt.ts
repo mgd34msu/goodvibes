@@ -261,8 +261,6 @@ export function buildSeatbeltRules(
     readonly worktrees?: readonly KnownWorktree[] | undefined;
     /** Folders in which GoodVibes puts something right after the command, so nothing in there may be locked. */
     readonly neverLocked?: readonly string[] | undefined;
-    /** Git folders in which no link can be made (see `WITHOUT_LINKS`). One that comes there in another way, `GitLinks` takes away. */
-    readonly withoutLinks?: readonly string[] | undefined;
     readonly extraRoFiles?: readonly string[] | undefined;
     /** Folders of the programs on `PATH`: readable, and no more writable than without them. */
     readonly programFolders?: readonly string[] | undefined;
@@ -762,11 +760,6 @@ export function buildSeatbeltRules(
     ...ownPipes.map((p) => `(allow file-write-data (subpath "${p}"))`),
     ...extraRoDenyWriteRules,
     ...worktreeRules(extra?.worktrees ?? []),
-    // The project can lie in a Git folder as well.
-    ...(extra?.withoutLinks ?? []).flatMap((folder) => macPathVariants(folder)).map((folder) => {
-      const own = cwdVariants.filter((shown) => isPathStrictlyInside(shown, folder)).map((shown) => ` (require-not (subpath "${escapeSbplString(shown)}"))`);
-      return `(when (defined? 'vnode-type) (deny file-write-create (require-all (subpath "${escapeSbplString(folder)}") (vnode-type SYMLINK)${own.join('')})))`;
-    }),
     // What is locked (`chflags uchg`), or has an entry in its access list that says so, not even its owner can delete.
     // Older systems have no name of its own for the second.
     ...[...variantsOf(extra?.neverLocked ?? []).map((p) => `(subpath "${p}")`), ...secondFolders.map((each) => `(regex #"${each}/")`)].flatMap((places) => [

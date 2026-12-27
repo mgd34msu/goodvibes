@@ -7,7 +7,6 @@ import { browserHome } from './browser-home.ts';
 import { BUN_SCRIPTS, type BunLists, listsForBun, TAKES_LIBRARY } from './bun-lists.ts';
 import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
-import { foldersWithoutLinks } from './git-dir.ts';
 import type { LandlockRights } from './git-steps.ts';
 import { landlockArgs, type LandlockEntry, type LandlockHelper, landlockText } from './landlock-helper.ts';
 import { IS_COMPILED, LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
@@ -104,11 +103,7 @@ const LANDLOCK_BUN_LAUNCHER = [
   'const OPEN_FLAGS = O_PATH | O_CLOEXEC | O_NOFOLLOW;',
   'const RO_DIR = ((1n << 0n) | (1n << 2n) | (1n << 3n)) & fsAll;',
   'const RO_FILE = ((1n << 0n) | (1n << 2n)) & fsAll;',
-  // In some of Git's folders, every right but the one to make links. The others go without the one to make disks, so that each
-  // kind has a right that the other one lacks: then the kernel lets no folder, with links in it, be moved from one to the other.
-  'const RW_DIR = fsAll & ~(1n << 11n);',
-  'const WITHOUT_LINKS = fsAll & ~(1n << 12n);',
-  'const withoutLinks = new Set(cfg.withoutLinks);',
+  'const RW_DIR = fsAll;',
   'const RW_FILE = ((1n << 0n) | (1n << 1n) | (1n << 2n) | (1n << 14n)) & fsAll;',
   'const pa = new Uint8Array(12);',
   'const paView = new DataView(pa.buffer);',
@@ -133,7 +128,7 @@ const LANDLOCK_BUN_LAUNCHER = [
   '      const st = fstatSync(fd);',
   '      if (st.isSymbolicLink()) continue;',
   '      const isDir = st.isDirectory();',
-  '      addRule(fd, only ?? (p === "/proc" ? READ : isRw ? (isDir ? (withoutLinks.has(p) ? WITHOUT_LINKS : RW_DIR) : RW_FILE) : (isDir ? RO_DIR : RO_FILE)), p);',
+  '      addRule(fd, only ?? (p === "/proc" ? READ : isRw ? (isDir ? RW_DIR : RW_FILE) : (isDir ? RO_DIR : RO_FILE)), p);',
   '      given.add(p);',
   '    } finally {',
   '      libc.close(fd);',
@@ -144,10 +139,10 @@ const LANDLOCK_BUN_LAUNCHER = [
   'const addInside = (groups) => {',
   '  const { openat } = dlopen(libName, { openat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 } }).symbols;',
   '  const FOLDER = OPEN_FLAGS | (constants.O_DIRECTORY ?? (process.arch === "arm64" ? 0o40000 : 0o200000));',
-  '  for (const { at, names, folders, withoutLinks, files } of groups) {',
+  '  for (const { at, names, folders, files } of groups) {',
   '    const above = libc.open(Buffer.from(at + "\\0"), FOLDER);',
   '    if (above < 0) continue;',
-  '    const inEach = [[folders, FOLDER, RW_DIR], [withoutLinks, FOLDER, WITHOUT_LINKS], [files, OPEN_FLAGS, RW_FILE]]',
+  '    const inEach = [[folders, FOLDER, RW_DIR], [files, OPEN_FLAGS, RW_FILE]]',
   '      .flatMap(([all, flags, rights]) => (all || []).map((name) => [Buffer.from(name + "\\0"), flags, rights]));',
   '    const isRight = readlinkSync("/proc/self/fd/" + above) === at;',
   '    for (const name of isRight ? names : []) {',
@@ -260,7 +255,6 @@ function hold(held: Held, worktrees: ReadonlyMap<string, string>, folder: string
 /** What a command may write to directly in the Git folder of a submodule, where no helper does the rest for it. */
 interface OpenInside {
   readonly folders: readonly string[];
-  readonly withoutLinks: readonly string[];
   readonly files: readonly string[];
 }
 
@@ -270,12 +264,9 @@ function openInside(git: Submodule): OpenInside {
   let open = knownOpen.get(git);
   if (!open) {
     const closed = new Set(closedNamesIn(git));
-    const without = new Set(foldersWithoutLinks('.'));
-    // The ones that GoodVibes makes for the command (see `git-later.ts`) are added.
-    const folders = [...new Set([...git.folders, 'logs', 'worktrees'])].filter((name) => !closed.has(name)).sort();
     open = {
-      folders: folders.filter((name) => !without.has(name)),
-      withoutLinks: folders.filter((name) => without.has(name)),
+      // The ones that GoodVibes makes for the command (see `git-later.ts`) are added.
+      folders: [...new Set([...git.folders, 'logs', 'worktrees'])].filter((name) => !closed.has(name)).sort(),
       files: git.files.filter((name) => !closed.has(name)).sort(),
     };
     knownOpen.set(git, open);
@@ -288,7 +279,7 @@ function openInAll(submodules: readonly Submodule[]): readonly (OpenInside & { r
   const groups = new Map<string, OpenInside & { readonly at: string; readonly names: string[] }>();
   for (const git of submodules) {
     const [at, open] = [dirname(git.path), openInside(git)];
-    const key = [at, ...open.folders, '', ...open.withoutLinks, '', ...open.files].join('\0');
+    const key = [at, ...open.folders, '', ...open.files].join('\0');
     const group = groups.get(key);
     if (group) group.names.push(basename(git.path));
     else groups.set(key, { at, names: [basename(git.path)], ...open });
@@ -301,8 +292,8 @@ export function rightsInSubmodule(git: Submodule, hasWorktrees: boolean): Landlo
   const held: Held = new Map();
   hold(held, new Map(), git.path, closedIn(git));
   if (!hasWorktrees) hold(held, new Map(), worktreesOf(git), []);
-  const { folders, withoutLinks, files } = openInside(git);
-  return { held, writable: new Set([...folders, ...withoutLinks, ...files].filter((name) => hasWorktrees || name !== 'worktrees').map((name) => join(git.path, name))) };
+  const { folders, files } = openInside(git);
+  return { held, writable: new Set([...folders, ...files].filter((name) => hasWorktrees || name !== 'worktrees').map((name) => join(git.path, name))) };
 }
 
 /**
@@ -391,8 +382,6 @@ export function buildLandlockWrappedCommand(
      * others are changed through the helper alone.
      */
     readonly worktrees?: ReadonlyMap<string, string> | undefined;
-    /** The Git folders outside the project that the command may write to. */
-    readonly gitFolders?: readonly string[] | undefined;
     /** Without `helper`: the Git folders of submodules that the command may write to, except for what is closed in them. */
     readonly submodules?: readonly Submodule[] | undefined;
     /** Only with `helper`: what the commands of a session have in `/tmp` and `/dev/shm`. */
@@ -789,7 +778,6 @@ export function buildLandlockWrappedCommand(
   // Git gives up when it can't open the person's own settings, so it gets others in their place.
   const globalGitSettings = options.forGit?.settings ?? (options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null');
   const ownBrowserHome = options.ownHome ? {} : browserHome(tmpTarget);
-  const withoutLinks = new Set(options.helper ? [] : options.gitFolders?.flatMap(foldersWithoutLinks));
   const later = options.gitCommand?.later;
   // What can be written to as a whole has nothing in it that is closed for another reason.
   const isOpen = remembered((path) => isSafeLandlockExtra(path, true));
@@ -803,7 +791,6 @@ export function buildLandlockWrappedCommand(
     rw: [...rwSet],
     inside: [...inside.ofCommand, ...(hasSubmodules ? inside.ofSubmodules : [])],
     pipes: options.forGit?.pipes ?? [],
-    withoutLinks: [...rwSet].filter((path) => isInOneOf(path, withoutLinks)),
     ...(options.isCheckedCwd ? { cwd: realCwd } : {}),
     abi: options.abiVersion,
     tmpdir: tmpTarget,
@@ -869,7 +856,6 @@ export function buildLandlockWrappedCommand(
     });
     const list: LandlockEntry[] = [
       ['abi', String(options.abiVersion)],
-      ...(options.gitFolders ?? []).map((path) => ['git', path] as const),
       ...(options.isCheckedCwd ? [['cwd', realCwd] as const] : []),
       ['tmpdir', tmpTarget],
       ['set', `GIT_CONFIG_GLOBAL=${globalGitSettings}`],

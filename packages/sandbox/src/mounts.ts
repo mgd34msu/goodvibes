@@ -140,6 +140,7 @@ const numbersOf = (calls: Calls): string =>
 
 const LEAVE_OR_MOVE = ['unlink', 'rmdir', 'unlinkat', 'rename', 'renameat', 'renameat2'];
 const LINK = ['link', 'linkat'];
+const MAKE_POINTER = ['symlink', 'symlinkat'];
 const MAKE_FOLDER = ['mkdir', 'mkdirat'];
 /** For a folder that is read-only for the command. Of the calls that open a file, only the ones that may make it. */
 const MAKE = [...MAKE_FOLDER, 'creat', 'openat2'];
@@ -194,7 +195,7 @@ function filterFor({ arch, numbers }: Calls, names: readonly string[], openFlags
 export function callsForLandlock(): Readonly<Record<'numbers' | 'filter' | 'reading', string>> | null {
   const calls = CALLS[process.arch];
   if (!calls) return null;
-  const names = [...LEAVE_OR_MOVE, ...MAKE, ...LINK, 'symlink', 'symlinkat', 'mknod', 'mknodat', 'truncate', ...CHANGE_MODE, 'execve', 'execveat', 'bind', ...SEND_SIGNAL];
+  const names = [...LEAVE_OR_MOVE, ...MAKE, ...LINK, ...MAKE_POINTER, 'mknod', 'mknodat', 'truncate', ...CHANGE_MODE, 'execve', 'execveat', 'bind', ...SEND_SIGNAL];
   const changing = constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR | constants.O_DIRECTORY;
   return { numbers: numbersOf(calls), filter: filterFor(calls, names, 'all'), reading: filterFor(calls, names, changing) };
 }
@@ -239,7 +240,7 @@ function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
   const rights = ['CAP_SYS_ADMIN', 'CAP_SETPCAP', 'CAP_SYS_CHROOT', 'CAP_SYS_PTRACE'].flatMap((right) => ['--cap-add', right]);
   const numbers = numbersOf(calls);
   const program = language === 'perl' ? PERL_WATCHER : BUN_HELPER;
-  const making = [...LEAVE_OR_MOVE, ...MAKE, ...CHANGE_MODE, CHANGE_TIMES];
+  const making = [...LEAVE_OR_MOVE, ...MAKE, ...MAKE_POINTER, ...CHANGE_MODE, CHANGE_TIMES];
   const writes = constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR;
   return {
     before: [

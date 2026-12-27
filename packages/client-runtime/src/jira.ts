@@ -52,19 +52,31 @@ export function jiraSignInOf(typed: Readonly<Record<string, string>>): Readonly<
 
 export const MY_OPEN_JIRA_ISSUES = 'assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC';
 
-/** What is looked for, in the language of Jira: that can be typed too, or the key of an issue, or just words. */
-export function jqlFor(typed: string): string {
-  const text = typed.trim();
-  if (text === '') return MY_OPEN_JIRA_ISSUES;
-  if (/^[a-z][a-z0-9_]*-\d+$/i.test(text)) return `key = ${text.toUpperCase()}`;
-  if (/[=~<>]|\b(?:in|not in)\s*\(|\b(?:is|was|changed)\b.*\b(?:empty|null|by|after|before|during|from|to)\b|\border\s+by\b/i.test(text)) return text;
-  // Signs have a meaning of their own in a search for words.
-  const words = text.replace(/[^\p{L}\p{M}\p{N}_.@'-]+/gu, ' ').trim();
-  return words === '' ? MY_OPEN_JIRA_ISSUES : `text ~ "${words}" ORDER BY updated DESC`;
+/** A search in the language of Jira, and the one to make in its place when Jira doesn't take it. */
+export interface JiraSearch {
+  readonly jql: string;
+  readonly jqlIfRefused?: string | undefined;
 }
 
-export async function readJiraIssues(call: ProgramRpcCall, jql: string, cursor: string): Promise<ListPage<JiraIssue>> {
-  const { issues: items, nextCursor } = await call('jira.issues.search', { jql, cursor }) as { readonly issues: readonly JiraIssue[]; readonly nextCursor?: string };
+/**
+ * What is looked for: the language of Jira can be typed, the key of an issue, or just words. Words can look like one of
+ * the others, as "page is empty after reload" and "utf-8" do, and only Jira knows which it is.
+ */
+export function jiraSearchFor(typed: string): JiraSearch {
+  const text = typed.trim();
+  if (/[=~<>]/.test(text)) return { jql: text };
+  // Signs have a meaning of their own in a search for words.
+  const words = text.replace(/[^\p{L}\p{M}\p{N}_.@'-]+/gu, ' ').trim();
+  if (words === '') return { jql: MY_OPEN_JIRA_ISSUES };
+  const inWords = `text ~ "${words}" ORDER BY updated DESC`;
+  if (/^[a-z][a-z0-9_]*-\d+$/i.test(text)) return { jql: `key = ${text.toUpperCase()}`, jqlIfRefused: inWords };
+  return /\b(?:in|not in)\s*\(|\b(?:is|was|changed)\b.*\b(?:empty|null|by|after|before|during|from|to)\b|\border\s+by\b/i.test(text)
+    ? { jql: text, jqlIfRefused: inWords }
+    : { jql: inWords };
+}
+
+export async function readJiraIssues(call: ProgramRpcCall, { jql, jqlIfRefused }: JiraSearch, cursor: string): Promise<ListPage<JiraIssue>> {
+  const { issues: items, nextCursor } = await call('jira.issues.search', { jql, jqlIfRefused, cursor }) as { readonly issues: readonly JiraIssue[]; readonly nextCursor?: string };
   return { items, nextCursor };
 }
 

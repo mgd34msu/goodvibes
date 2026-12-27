@@ -461,8 +461,9 @@ function expandProgramArgCandidates(
       const canSplit = !isWordStrictlySingleTokenQuoted(word);
       choices = [];
       const seenKey = new Set<string>();
+      const isAlone = exp.values.length + (unresolved ? 1 : 0) === 1;
       const pushChoice = (items: ExpandedArgToken[]): void => {
-        const key = items.map((it) => `${it.unresolved ? 'U' : 'C'}:${it.value}`).join('\0');
+        const key = isAlone ? '' : items.map((it) => `${it.unresolved ? 'U' : 'C'}:${it.value}`).join('\0');
         if (seenKey.has(key)) return;
         seenKey.add(key);
         choices.push(items);
@@ -505,6 +506,21 @@ function expandProgramArgCandidates(
   return { combos, truncated };
 }
 
+const WORDS_MATTER: ReadonlySet<string> = new Set(['rm', 'chmod', 'tee', 'dd', 'find']);
+
+/** Without those that stand there a second time: the same words with the same values come out the same, and long values take long. */
+function eachOnce(programs: readonly WalkedProgram[]): readonly WalkedProgram[] {
+  const seen = new Set<string>();
+  return programs.filter((prog) => {
+    if (!WORDS_MATTER.has(prog.program) || !prog.words.some(({ built }) => built)) return true;
+    // `at` is only the place where a word stands.
+    const text = JSON.stringify(prog, (key, value: unknown) => (key === 'at' ? undefined : value));
+    if (seen.has(text)) return false;
+    seen.add(text);
+    return true;
+  });
+}
+
 export function hasCatastrophicRmInPrograms(
   programs: readonly WalkedProgram[],
   defaultCwd: string,
@@ -512,8 +528,7 @@ export function hasCatastrophicRmInPrograms(
 ): boolean {
   const homeDir = process.env['HOME']?.trim() || homedir();
   const assignedMap = buildShellAssignedVarMap(collectCombinedShellAssignments(assignments, programs), process.env);
-  for (const prog of programs) {
-    if (prog.program !== 'rm') continue;
+  for (const prog of eachOnce(programs.filter(({ program }) => program === 'rm'))) {
     const cwd = prog.cwd || defaultCwd;
     const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd);
     if (expanded.truncated) return true;
@@ -600,8 +615,8 @@ function commandsIn(text: string): string[] {
   return withSavedParams
     .replace(/\$\(/g, ' ; ')
     .replace(/[()`]/g, ' ; ')
-    // Within a word they are part of a name.
-    .replace(/(?<![^\s;&|"'])\{(?=\s)|(?<![^\s;&|])\}(?![^\s;&|"'])/g, ' ; ')
+    // Within a word they are part of a name. What stands before the sign is looked at after it, as few places have one.
+    .replace(/\{(?<![^\s;&|"']\{)(?=\s)|\}(?<![^\s;&|]\})(?![^\s;&|"'])/g, ' ; ')
     .replace(/__GV_PARAM_(\d+)__/g, (_, idx: string) => savedParams[Number.parseInt(idx, 10)] ?? '')
     // `\;` ends the command of `find -exec`.
     .split(/\\?(?:&&|\|\||[;|\r\n])/);
@@ -1005,7 +1020,7 @@ export function hasCatastrophicSystemOpInPrograms(
 ): string | undefined {
   const homeDir = process.env['HOME']?.trim() || homedir();
   const assignedMap = buildShellAssignedVarMap(collectCombinedShellAssignments(assignments, programs), process.env);
-  for (const prog of programs) {
+  for (const prog of eachOnce(programs)) {
     const p = prog.program;
     const cwd = prog.cwd || defaultCwd;
     // Check output redirections onto raw block devices (`> /dev/sda`, `>| /dev/sda`, `>> /dev/mmcblk0`, `&> /dev/nvme0n1`, `>& /dev/sda`, `{fd}> /dev/sda`)

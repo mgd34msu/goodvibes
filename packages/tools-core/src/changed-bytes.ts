@@ -155,6 +155,13 @@ function notebookIn(path: string, text: string): Notebook | undefined {
   }
 }
 
+/** The notebook as it is saved: indented as the file was, with the same line breaks and the same end. */
+function notebookText(notebook: Notebook, before: string): string {
+  const [, lineBreak = '\n', indentation] = /^\s*\{(\r?\n)([ \t]*)/.exec(before) ?? [];
+  // Within the texts of a notebook every line break is written as `\n`, so these are only the ones between its lines.
+  return JSON.stringify(notebook, null, indentation).replaceAll('\n', lineBreak) + before.slice(before.trimEnd().length);
+}
+
 /** Those of the places that are meant, or why that can't be told. */
 function chosen<T>(places: readonly T[], { occurrence, replaceAll }: EditInput): readonly T[] | string {
   const wanted = occurrence ?? (replaceAll ? 'all' : undefined);
@@ -203,7 +210,7 @@ async function edit(input: EditInput, { text, encoding }: FileText, isIntended: 
   const notebook = notebookIn(path, text);
   if (notebook) {
     const done = editCells(notebook, input);
-    return typeof done === 'string' ? done : { text: `${JSON.stringify(notebook, null, 1)}\n`, encoding, output: () => done.output, summary: done.summary };
+    return typeof done === 'string' ? done : { text: notebookText(notebook, text), encoding, output: () => done.output, summary: done.summary };
   }
   if (!input.target && !input.find_base64) return 'target or find_base64 is required for non-notebook edits';
   const { status, updatedContent, error, replacements, warnings } = await computeSingleEdit(text, {

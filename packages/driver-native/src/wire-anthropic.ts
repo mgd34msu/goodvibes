@@ -20,7 +20,7 @@ import {
 } from './prompt-cache.ts';
 import { endOfAnswer } from './answer-end.ts';
 import { budgetFor, isLevelRefused, nearestLevel, NO_THINKING, type ListedThinking, type ThinkingLevel } from './listed-thinking.ts';
-import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
+import { brokenOffAnswer, providerName, refusedInProject, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import {
   asRecord,
@@ -743,6 +743,9 @@ async function askAnthropic(
       try {
         resp = await request();
       } catch (error) {
+        if (isVertexAnthropic && endpoint.vertexProjectId && error instanceof ProviderHttpError && error.statusCode === 403) {
+          throw refusedInProject(who, endpoint.vertexProjectId, error);
+        }
         const isRefused = error instanceof ProviderHttpError && (error.statusCode === 401 || error.statusCode === 403);
         if (!isRefused || !endpoint.isConnection || !endpoint.apiKey || hasHeaderCaseInsensitive(endpoint.headers ?? {}, 'authorization')) throw error;
         // Not every proxy for this format takes the key the way Anthropic does.

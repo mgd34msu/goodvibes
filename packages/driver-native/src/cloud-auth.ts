@@ -2,7 +2,7 @@ import { createHash, createHmac, createSign, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { firstChars, readableErrorBody, refusal } from '@goodvibes/contracts';
+import { firstChars, readableErrorBody, refusal, settingMissing, settingWrong } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   pinnedHttpRequestAnyAddress,
@@ -120,7 +120,7 @@ const REGION_RE = /^[a-z0-9-]+$/i;
 export function assertValidCloudRegion(region: string): string {
   const clean = region.trim();
   if (!REGION_RE.test(clean)) {
-    throw new Error(`"${firstChars(clean, 100)}" is not a region. One has only letters, digits and hyphens, for example us-east5. Correct it in the list of providers.`);
+    throw new Error(settingWrong(`"${firstChars(clean, 100)}" is not a region. One has only letters, digits and hyphens, for example us-east5.`));
   }
   return clean.toLowerCase();
 }
@@ -510,10 +510,10 @@ export function projectOfGoogleSignIn(env: Readonly<Record<string, string | unde
 /** The project to use Google Vertex in. Refuses a missing one, and the name of a project where its ID belongs. */
 export function assertVertexProject(id: string | undefined): string {
   if (!id?.trim()) {
-    throw new Error('Google Vertex needs the ID of your Google Cloud project. Enter it in the list of providers.');
+    throw new Error(settingMissing('Google Vertex needs the ID of your Google Cloud project.'));
   }
   if (!/^[a-z0-9][a-z0-9.:-]*$/i.test(id)) {
-    throw new Error(`"${firstChars(id, 100)}" is not the ID of a Google Cloud project. Google shows the ID beside the name of the project, for example my-project-123456. Correct it in the list of providers.`);
+    throw new Error(settingWrong(`"${firstChars(id, 100)}" is not the ID of a Google Cloud project. Google shows the ID beside the name of the project, for example my-project-123456.`));
   }
   return id;
 }

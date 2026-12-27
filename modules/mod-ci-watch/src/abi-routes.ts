@@ -7,6 +7,7 @@ export const MOD_CI_WATCH_OWNED_TABLES = [
   'mod_ci_watch_targets',
   'mod_ci_continuations',
   'mod_ci_known_failures',
+  'mod_ci_watch_pauses',
 ] as const;
 
 export type CiUntrustedContentScreener = (

@@ -2,11 +2,14 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { z } from 'zod';
 import {
+  AskedTooOftenError,
+  askedTooOften,
   BranchNotThereError,
   cantBeRead,
   defineModule,
   eachListPage,
   type GoodVibesModule,
+  inMinutes,
   isBranchName,
   type ListPage,
   notEncrypted,
@@ -21,6 +24,7 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   asItCounts,
+  askerAt,
   assertSafeWorkspaceDir,
   type FailedJobMeans,
   isRestrictedHost,
@@ -34,13 +38,14 @@ import {
   requestFromService,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
+  waitSaid,
   whyServiceFailed,
   type DnsLookupFn,
   type ResolvedDestination,
   type RunOfCheck,
 } from '@goodvibes/sandbox';
 import { commitStaged, execHardenedGit, stageFiles, type VcsContainmentOptions } from '@goodvibes/vcs-git';
-import { type AnswerForMarks, BRANCHES_AT_ONCE, isNeverAnswered, marksIn, questionForMarks } from './branch-marks.ts';
+import { type AnswerForMarks, BRANCHES_AT_ONCE, isNeverAnswered, isOverPoints, marksIn, questionForMarks } from './branch-marks.ts';
 import { ForgeGitHardeningError, pinnedAddresses } from './git-hardening.ts';
 import { GITHUB_COM, type GitHubServer, questionAddress, readGitHubAddress, type SavedKeys, serverInForce } from './server.ts';
 
@@ -397,36 +402,19 @@ function formatPinnedCurloptResolve(
 /** GitHub hides or refuses this; asking less often would not help. */
 class GitHubForbiddenError extends SignInNeededError {}
 
-const inMinutes = (waitMs: number): string => {
-  const minutes = Math.max(1, Math.ceil(waitMs / 60_000));
-  return `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
-};
-
-/** How long GitHub says to wait, in seconds or until a date. */
-function retryAfterMs({ headers }: Response): number | undefined {
-  const said = headers.get('retry-after');
-  if (said === null) return undefined;
-  const waitMs = /^\d+$/.test(said.trim()) ? Number(said) * 1000 : Date.parse(said) - Date.now();
-  return Number.isFinite(waitMs) ? waitMs : undefined;
-}
-
-const isHourSpent = ({ headers }: Response): boolean => headers.get('x-ratelimit-remaining') === '0';
+const isHourSpent = (headers: Headers): boolean => headers.get('x-ratelimit-remaining') === '0';
 
 /**
  * GitHub counts what it is asked in an hour, 60 times without a token and several thousand with one, and how much it is
  * asked at once. Over either limit it answers with 429, or with 403 as for what a token may not do. Any other number is
  * about the request itself, also when that was the last one of the hour.
  */
-const isOverLimit = (resp: Response, said: string | undefined): boolean =>
-  isHourSpent(resp) || resp.headers.has('retry-after') || /\brate limit\b/i.test(said ?? '');
+const isOverLimit = ({ headers }: Response, said: string | undefined): boolean =>
+  isHourSpent(headers) || headers.has('retry-after') || /\brate limit\b/i.test(said ?? '');
 
-function overLimitError(resp: Response, hasToken: boolean): RefusedError {
-  const resetsAt = isHourSpent(resp) ? Number(resp.headers.get('x-ratelimit-reset')) * 1000 : 0;
-  const waitMs = retryAfterMs(resp) ?? (resetsAt > 0 ? resetsAt - Date.now() : undefined);
-  const again = waitMs === undefined ? 'Try again later.' : `It answers again in ${inMinutes(waitMs)}.`;
-  return hasToken || !isHourSpent(resp)
-    ? new RefusedError('SERVICE_REFUSED', `GitHub was asked too often. ${again}`)
-    : new SignInNeededError(`GitHub was asked too often: without a token it answers only 60 times an hour. ${again}`);
+function overLimitError(headers: Headers, hasToken: boolean): AskedTooOftenError {
+  const isForToken = !hasToken && isHourSpent(headers);
+  return new AskedTooOftenError(`${askedTooOften('GitHub')}${isForToken ? ': without a token it answers only 60 times an hour' : ''}`, waitSaid(headers), isForToken);
 }
 
 /** Where the number alone doesn't say it: what the token lacks, an empty repository, issues that are switched off, or a branch without new commits. */
@@ -440,8 +428,8 @@ async function refusalOf(resp: Response, token: string | undefined): Promise<Ref
   const refused = new ServiceRefusedError('GitHub', status, said);
   // A repository can do without issues, and a comment or an issue can be deleted.
   if (status === 410) return new RefusedError('NOT_ON_THIS_SERVER', refused.message);
-  if (status === 429 || (status === 403 && isOverLimit(resp, said))) return overLimitError(resp, hasToken);
-  const waitMs = status >= 500 ? retryAfterMs(resp) : undefined;
+  if (status === 429 || (status === 403 && isOverLimit(resp, said))) return overLimitError(resp.headers, hasToken);
+  const waitMs = status >= 500 && resp.headers.has('retry-after') ? waitSaid(resp.headers) : undefined;
   if (waitMs !== undefined) return new RefusedError(refused.code, `${refused.message} It expects to answer again in ${inMinutes(waitMs)}.`);
   // A server of one's own can ask for a token before it shows anything.
   if (status !== 403 && status !== 404 && !(status === 401 && !hasToken)) return refused;
@@ -979,12 +967,17 @@ export class GitHubForgeService {
     return commits?.[0]?.sha;
   }
 
+  asker(): string {
+    const { apiBaseUrl, token } = this.access();
+    return askerAt(apiBaseUrl, token);
+  }
+
   /**
    * A mark for each of these branches, all of them asked for at once: it is another one as soon as the branch or
-   * anything about its checks has changed. One without a mark has to be asked for by itself: it is no branch there, or
-   * GitHub doesn't tell, as without a token.
+   * anything about its checks has changed. For a name that is no branch there it is undefined, and one that is missing
+   * has to be asked for by itself: GitHub doesn't tell, as without a token.
    */
-  async marksOfBranches(owner: string, repo: string, branches: readonly string[]): Promise<ReadonlyMap<string, string>> {
+  async marksOfBranches(owner: string, repo: string, branches: readonly string[]): Promise<ReadonlyMap<string, string | undefined>> {
     const { token } = this.access();
     if (token === undefined) return new Map();
     const asker = Bun.hash(`${token} ${owner}/${repo}`).toString(36);
@@ -992,15 +985,16 @@ export class GitHubForgeService {
     const parts = Array.from({ length: Math.ceil(branches.length / BRANCHES_AT_ONCE) }, (_, at) => branches.slice(at * BRANCHES_AT_ONCE, (at + 1) * BRANCHES_AT_ONCE));
     const found = await Promise.all(parts.map(async (part) => {
       const body = questionForMarks(safeSlug(owner, 'owner'), safeSlug(repo, 'repo'), part);
-      const { data: answer } = await this.requestJsonWithHeaders<AnswerForMarks>(questionAddress, { method: 'POST', body }, 'GitHub branches')
+      const { data: answer, headers } = await this.requestJsonWithHeaders<AnswerForMarks>(questionAddress, { method: 'POST', body }, 'GitHub branches')
         .catch((err: unknown) => {
           if (err instanceof GitHubForbiddenError) this.withoutMarks.add(asker);
           throw err;
         });
+      if (isOverPoints(answer)) throw overLimitError(headers, true);
       if (isNeverAnswered(answer)) this.withoutMarks.add(asker);
       return marksIn(answer, part);
     }));
-    return new Map(found.flat().map(([branch, mark]) => [branch, `${asker} ${mark}`]));
+    return new Map(found.flat().map(([branch, mark]) => [branch, mark && `${asker} ${mark}`]));
   }
 
   /** The workflow file as it was for the commit of the run, which never changes. */

@@ -18,7 +18,7 @@ When a module that is switched on does not start, GoodVibes runs without it, and
 | `forge-bitbucket` | `@goodvibes/forge-bitbucket` | Bitbucket pull requests, checks of a branch, and issues, at bitbucket.org or on a Bitbucket Data Center, which has no issues |
 | `tracker-linear` | `@goodvibes/tracker-linear` | Linear teams and issues: a list of them, new ones for a team you choose, state updates |
 | `tracker-jira` | `@goodvibes/tracker-jira` | Jira projects, JQL search, issue transitions |
-| `mod-ci-watch` | `@goodvibes/mod-ci-watch` | Continuous CI workflow & check monitoring. A watch ends once everything has passed, when its branch is deleted, or when no check has shown up within a day; until then a branch without checks is looked at less and less often |
+| `mod-ci-watch` | `@goodvibes/mod-ci-watch` | Continuous CI workflow & check monitoring. A watch ends once everything has passed, when its branch is deleted, or when no check has shown up within a day; until then a branch that has failed or has no checks is looked at less and less often while nothing changes there, at least every six hours. Opening the list or a push from GoodVibes starts that anew. When GitHub, GitLab or Forgejo says that it was asked too often, it isn't asked again before the time that it names, and the list says until when. Webhooks count at once all the same |
 | `mod-contracts` | `@goodvibes/mod-contracts` | Verifiable task contracts & acceptance checks |
 | `mod-hooks` | `@goodvibes/mod-hooks` | Lifecycle hooks (`pre-session`, pre/post tool, custom actions) |
 | `mod-observe` | `@goodvibes/mod-observe` | Telemetry, spans and metrics (tier-3 redacted). The [usage history](providers-and-models.md#usage-history) works without it |

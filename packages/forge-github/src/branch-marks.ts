@@ -21,22 +21,26 @@ export function questionForMarks(owner: string, repo: string, branches: readonly
 
 export interface AnswerForMarks {
   readonly data?: { readonly repository?: Readonly<Record<string, unknown>> | null } | null;
-  readonly errors?: ReadonlyArray<{ readonly type?: string; readonly extensions?: { readonly code?: string } }>;
+  readonly errors?: ReadonlyArray<{ readonly type?: string; readonly message?: string; readonly extensions?: { readonly code?: string } }>;
 }
+
+/** For questions like this one GitHub counts points, and says with the usual status that they are spent. */
+export const isOverPoints = ({ errors = [] }: AnswerForMarks): boolean =>
+  errors.some(({ type, message }) => type === 'RATE_LIMITED' || /\brate limit\b/i.test(message ?? ''));
 
 /** The token has no right to this, or the server is too old to know it. */
 const STAYS: ReadonlySet<string | undefined> = new Set(['FORBIDDEN', 'INSUFFICIENT_SCOPES', 'NOT_FOUND', 'undefinedField']);
 
-/** Whether asking again gets no other answer. Over a limit, or when GitHub is too slow just now, it does. */
+/** Whether asking again gets no other answer. When GitHub is too slow just now, it does. */
 export const isNeverAnswered = ({ errors = [] }: AnswerForMarks): boolean =>
   errors.some(({ type, extensions }) => STAYS.has(type) || STAYS.has(extensions?.code));
 
-/** One mark for each branch that is there. */
-export function marksIn({ data, errors = [] }: AnswerForMarks, branches: readonly string[]): Array<readonly [string, string]> {
+/** The mark of each branch, undefined for one that isn't there. */
+export function marksIn({ data, errors = [] }: AnswerForMarks, branches: readonly string[]): Array<readonly [string, string | undefined]> {
   const found = data?.repository;
   if (!found || errors.length > 0) return [];
-  return branches.flatMap((branch, at) => {
+  return branches.map((branch, at) => {
     const commit = found[`b${at}`];
-    return commit ? [[branch, Bun.hash(JSON.stringify(commit)).toString(36)] as const] : [];
+    return [branch, commit ? Bun.hash(JSON.stringify(commit)).toString(36) : undefined] as const;
   });
 }

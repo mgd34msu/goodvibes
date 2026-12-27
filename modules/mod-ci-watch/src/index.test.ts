@@ -26,6 +26,42 @@ describe('mod-ci-watch', () => {
     expect(res.target.failingChecks).toEqual(['unit-tests']);
   });
 
+  test('asks nothing with a token that is over the limit until the time GitHub names, also after a restart', async () => {
+    const db = new Database(':memory:');
+    try {
+      const askedWith: Array<string | null> = [];
+      const fetchImpl: GitHubFetchLike = async (_input, init) => {
+        askedWith.push(new Headers(init?.headers).get('authorization'));
+        return Response.json({ message: 'API rate limit exceeded' }, { status: 403, headers: { 'x-ratelimit-remaining': '0', 'retry-after': '600' } });
+      };
+      let token = 'one';
+      const start = (): CiWatchService => {
+        const github = (): GitHubForgeService => new GitHubForgeService({ fetchImpl, token });
+        return new CiWatchService(github(), db, {
+          forgeCheckFetcher: ({ owner, repo, ref }) => github().getChecks(owner, repo, ref),
+          askerOf: async () => github().asker(),
+        });
+      };
+      const before = start();
+      const first = before.add('acme', 'app', 'main');
+      const second = before.add('acme', 'site', 'main');
+      const refusal = 'GitHub was asked too often. It answers again in 10 minutes.';
+      await expect(before.check(first.id)).rejects.toThrow(refusal);
+      await expect(before.check(second.id)).rejects.toThrow(refusal);
+      before.dispose();
+      const after = start();
+      await expect(after.check(first.id)).rejects.toThrow(refusal);
+      expect((await after.pausedForges()).get('github')?.why).toBe('GitHub was asked too often');
+      expect(askedWith).toEqual(['Bearer one']);
+      token = 'two';
+      await expect(after.check(first.id)).rejects.toThrow(refusal);
+      expect(askedWith).toEqual(['Bearer one', 'Bearer two']);
+      after.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
   test('autoMintFromCommand isolates watches by opts.projectId without overwriting another project watch', async () => {
     const fakeFetch: GitHubFetchLike = async () => new Response(JSON.stringify({
       check_runs: [{ name: 'ci/test', status: 'completed', conclusion: 'failure' }],

@@ -16,7 +16,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
-import { WATCHED_BRANCH_WORDS, watchedCheckWords, watchEndText, type WatchedCheck, type WatchEnd } from '@goodvibes/client-runtime/check-words';
+import { type AskingPause, askingPauseText, WATCHED_BRANCH_WORDS, watchedCheckWords, watchEndText, type WatchedCheck, type WatchEnd } from '@goodvibes/client-runtime/check-words';
 import { CI_WATCH_NODE_PREFIX, splitCommandLine } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import {
@@ -213,6 +213,7 @@ export function AutomationView(props: {
 
   // CI Watch
   const [ciTargets, setCiTargets] = useState<CiTargetView[]>([]);
+  const [ciPauses, setCiPauses] = useState<readonly AskingPause[]>([]);
   const [ciChecks, setCiChecks] = useState<Record<string, readonly WatchedCheck[]>>({});
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -280,6 +281,7 @@ export function AutomationView(props: {
       setWatchers([]);
       setWatcherChanges([]);
       setCiTargets([]);
+      setCiPauses([]);
       setCiChecks({});
     }
   }, [client]);
@@ -299,7 +301,10 @@ export function AutomationView(props: {
         setWatcherChanges(res.recentChanges ?? []);
       }, why);
     } else if (tab === 'ci') {
-      await read<{ targets?: typeof ciTargets }>('ci', 'ci.watch.list', { includeRetired: true }, (res) => setCiTargets(res.targets ?? []), why);
+      await read<{ targets?: typeof ciTargets; pauses?: typeof ciPauses }>('ci', 'ci.watch.list', { includeRetired: true, isOpened: !why.isChanged }, (res) => {
+        setCiTargets(res.targets ?? []);
+        setCiPauses(res.pauses ?? []);
+      }, why);
     } else if (tab !== 'schedules' && tab !== 'hooks') {
       await read<{ modules: ReadonlyArray<{ id: string; enabled: boolean }> }>('modules', 'modules.list', {}, ({ modules }) => {
         if (!modules.find(({ id }) => id === AUTO_MOD[tab])?.enabled) setOffTab(tab);
@@ -776,6 +781,7 @@ export function AutomationView(props: {
               <div className="gv-card">
                 <strong>Watched{countOf(ciTargets.filter((t) => !t.retiredAt).length)}</strong>
                 <ReadingLine reading={readings['ci']} what="The watched checks" onLoad={() => void loadTab({ isByPerson: true })} />
+                {ciPauses.filter(({ until }) => until > Date.now()).map((pause) => <div key={pause.why} role="status" style={{ fontSize: 12 }}>{askingPauseText(pause)}</div>)}
                 {isRead(readings['ci']) && ciTargets.length === 0 && <div className="gv-muted">Nothing is watched yet.</div>}
                 <div className="gv-long-list">
                 {ciWatchRows(ciTargets).map((t) => (

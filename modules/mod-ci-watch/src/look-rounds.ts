@@ -15,10 +15,11 @@ export class LookRounds {
     private readonly onSeen: (seen: CiCheckResult) => void,
   ) {}
 
-  begin(): void {
-    const due = this.service.due().filter(({ id }) => !this.taken.has(id));
-    for (const { id } of due) this.taken.add(id);
-    for (const group of this.service.askedTogether(due)) {
+  async begin(): Promise<void> {
+    const paused = await this.service.pausedForges();
+    if (this.hasEnded) return;
+    for (const group of this.service.dueTogether(({ id, forge }) => paused.has(forge) || this.taken.has(id))) {
+      for (const { id } of group) this.taken.add(id);
       this.waiting.push(() => (group.length > 1 ? this.lookAtMany(group) : this.look(group[0]!.id)));
     }
     this.goOn();
@@ -42,9 +43,14 @@ export class LookRounds {
   }
 
   private async look(id: string, mark?: string): Promise<void> {
+    // The lists show too why a look has failed.
+    const asBefore = (): CiCheckResult | undefined => {
+      const target = this.service.get(id);
+      return target && { target, checks: [], newlyFailing: false };
+    };
     try {
-      const seen = await this.service.check(id, mark);
-      if (!this.hasEnded) this.onSeen(seen);
+      const seen = await this.service.check(id, mark).catch(asBefore);
+      if (seen && !this.hasEnded) this.onSeen(seen);
     } finally {
       this.taken.delete(id);
     }
@@ -54,15 +60,16 @@ export class LookRounds {
   private async lookAtMany(group: readonly CiWatchTarget[]): Promise<void> {
     const marks = await this.service.marksOf(group);
     if (this.hasEnded) return;
-    for (const { id, ref } of group) {
+    for (const target of group) {
+      const { id, ref } = target;
       const mark = marks.get(ref);
       const same = mark === undefined ? undefined : this.service.isAsBefore(id, mark);
-      if (same) {
-        this.taken.delete(id);
-        this.onSeen({ target: same, checks: [], newlyFailing: false });
-      } else {
+      if (!same && this.service.hasToBeLookedAt(target, marks)) {
         this.waiting.push(() => this.look(id, mark));
+        continue;
       }
+      this.taken.delete(id);
+      if (same) this.onSeen({ target: same, checks: [], newlyFailing: false });
     }
   }
 }

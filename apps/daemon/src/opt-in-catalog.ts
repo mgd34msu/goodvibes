@@ -27,7 +27,7 @@ import type { BrowserController } from '@goodvibes/mod-browser';
 import type { ChannelInboundMessage, ChannelManager } from '@goodvibes/mod-channels';
 import type { ForgejoService } from '@goodvibes/forge-forgejo';
 import type { GitLabForgeService } from '@goodvibes/forge-gitlab';
-import type { CiCheckRun, CiRepairSessions, CiWatchService, CiWatchTarget, FailureVerdict, ForgeCheckFetcher, ReportedFailure } from '@goodvibes/mod-ci-watch';
+import type { CiCheckRun, CiForgeKind, CiRepairSessions, CiWatchService, CiWatchTarget, FailureVerdict, ForgeCheckFetcher, ReportedFailure } from '@goodvibes/mod-ci-watch';
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type {
@@ -1112,6 +1112,10 @@ export function createDefaultOptInCatalog(deps: {
         await warmExternalSecrets();
         return (forge === 'github' ? githubForge : await forgejoService()).newestCommit(owner, repo, ref, prNumber);
       };
+      const askerOf = async (forge: CiForgeKind): Promise<string> => {
+        await warmExternalSecrets();
+        return (forge === 'github' ? githubForge : forge === 'gitlab' ? await gitlabService() : await forgejoService()).asker();
+      };
       return wrapModuleWithWarmSecrets(createCiWatchModule(
         () => new CiWatchService(
           githubForge,
@@ -1124,6 +1128,7 @@ export function createDefaultOptInCatalog(deps: {
               await warmExternalSecrets();
               return githubForge.marksOfBranches(owner, repo, branches);
             },
+            askerOf,
             sessions: deps.ciRepairSessions,
             forgeAddresses: deps.forgeAddresses,
           },

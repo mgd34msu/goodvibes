@@ -120,7 +120,8 @@ export type WriteInSteps = (writes: Iterator<void>) => Promise<void>;
 /** Reads the ids of very many entries, with everything else going on meanwhile. */
 type ReadIds = (sql: string, params: (string | number | null)[], signal?: AbortSignal) => Promise<Iterable<{ readonly id: string }>>;
 
-const inTurn = (db: Database): WriteInSteps => async (writes) => {
+/** For who is given no other. */
+export const writeInTurn = (db: Database): WriteInSteps => async (writes) => {
   const pace = new Pace();
   for (let isDone = false; !isDone; await pace.rest()) {
     db.transaction(() => {
@@ -146,7 +147,7 @@ export class EntryVectors {
   constructor(
     private readonly db: Database,
     private readonly tables: VectorTables,
-    { provider = HASHED_EMBEDDING_PROVIDER, writeInSteps = inTurn(db), readIds = async (sql, params) => db.query<{ id: string }, (string | number | null)[]>(sql).all(...params) }: {
+    { provider = HASHED_EMBEDDING_PROVIDER, writeInSteps = writeInTurn(db), readIds = async (sql, params) => db.query<{ id: string }, (string | number | null)[]>(sql).all(...params) }: {
       readonly provider?: EmbeddingProvider | undefined;
       readonly writeInSteps?: WriteInSteps | undefined;
       readonly readIds?: ReadIds | undefined;

@@ -23,7 +23,7 @@ import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answ
 import { inOrder, isSameText, saidInDiscord, saidInSlack, saidOnNtfy, type SaidInChat } from './last-messages.ts';
 import { placeOf, type AnsweringMachine, type ArrivedMessage, type MessageSharing, type MessageTaker, type SaidAround } from './sharing.ts';
 import { saidOnTelegram, telegramMessageId, TelegramNumbers, type AskTelegram, type HeardUpTo } from './telegram-said.ts';
-import { BESIDE_EARLIER_POLL_MS, HURRIED_POLL_MS, TELEGRAM_POLL_MS, TelegramTurn } from './telegram-turn.ts';
+import { BESIDE_EARLIER_POLL_MS, HURRIED_POLL_MS, TELEGRAM_POLL_MS, TELEGRAM_WAIT_S, TelegramTurn } from './telegram-turn.ts';
 import { EarlierFetches, type FetchedUpdate, type TimeSpan } from './earlier-fetches.ts';
 import { HeardChannels } from './heard.ts';
 import {
@@ -201,6 +201,12 @@ const LISTENER_TOKENS = { telegram: 'TELEGRAM_BOT_TOKEN', slack: 'SLACK_APP_TOKE
 const LISTENS_WITH: Readonly<Record<string, ChannelKind>> = {
   TELEGRAM_BOT_TOKEN: 'telegram', SLACK_APP_TOKEN: 'slack', DISCORD_BOT_TOKEN: 'discord', NTFY_ACCESS_TOKEN: 'ntfy', NTFY_SERVER_URL: 'ntfy',
 };
+
+/** Asked for one channel by hand, instead of what is saved for it. */
+interface PollSettings {
+  readonly quarantineNonOwner?: boolean | undefined;
+  readonly allowedSenderIds?: readonly string[] | undefined;
+}
 
 interface WhichReviews {
   readonly state?: DelegatedReviewState | undefined;
@@ -564,6 +570,10 @@ export class ChannelManager implements MessageTaker {
   private readonly updatedAt: number;
   /** When Telegram was asked last, if all that came since then has come here. */
   private telegramAskedAt = 0;
+  /** From when on a request may wait at Telegram again, by the clock of `performance`. */
+  private telegramWaitsFrom = 0;
+  /** The last request that waited there was cut off. */
+  private isTelegramWaitCut = false;
   /** Another machine takes over in a moment. */
   private isHandingOver = false;
   private takingKept: Promise<boolean> | undefined;
@@ -1565,8 +1575,12 @@ export class ChannelManager implements MessageTaker {
     if (kind !== 'telegram' && kind !== 'slack' && kind !== 'discord' && kind !== 'ntfy') return;
     const token = await (kind === 'ntfy' ? this.resolvePinnedNtfyAccessTokenAsync(target) : this.lookupSecretAsync(LISTENER_TOKENS[kind])).catch(() => undefined);
     if (kind === 'telegram') {
-      // Each poll reads the token, so another one needs nothing.
-      if (token || !this.telegramPolling.has(id)) return;
+      if (token) {
+        // Each poll reads the token, so only the one that waits at Telegram now has to end.
+        for (const poll of this.telegramPollControllers.values()) poll.abort();
+        return;
+      }
+      if (!this.telegramPolling.has(id)) return;
       this.stopTelegramPolling(id, { persistStopped: false });
     } else {
       if (this.connectionOf(id)?.isMadeWith(token) !== false) return;
@@ -1770,61 +1784,101 @@ export class ChannelManager implements MessageTaker {
    *   machine, that is set up for its chat; a request made for one channel answers with the messages of all of them.
    * - Messages from non-owner chats can be quarantined into `DelegatedTelegramReviewQueue` when `quarantineNonOwner` is enabled.
    */
-  async pollTelegramUpdates(
-    channelId: string,
-    sessionId?: string,
-    options?: {
-      readonly quarantineNonOwner?: boolean | undefined;
-      readonly allowedSenderIds?: readonly string[] | undefined;
-    },
-  ): Promise<ChannelInboundMessage[]> {
-    if (this.disposed) return [];
+  async pollTelegramUpdates(channelId: string, sessionId?: string, options?: PollSettings): Promise<ChannelInboundMessage[]> {
+    return (await this.pollTelegram(channelId, sessionId, options, false)).ingested;
+  }
+
+  /**
+   * With `canWait`, Telegram lets the request wait until somebody writes. That takes this machine to be the only one that
+   * asks: Telegram ends a request when another one comes. `isAtOnce`: it is to be asked again right away.
+   */
+  private async pollTelegram(channelId: string, sessionId: string | undefined, options: PollSettings | undefined, canWait: boolean): Promise<{
+    readonly ingested: ChannelInboundMessage[];
+    readonly isAtOnce: boolean;
+  }> {
+    const ingested: ChannelInboundMessage[] = [];
+    let isAtOnce = false;
+    const nothing = { ingested, isAtOnce };
+    if (this.disposed) return nothing;
     const profile = this.getRawProfile(channelId);
     if (!profile || profile.kind !== 'telegram') throw new Error(CHANNEL_IS_GONE);
     if (!profile.enabled) throw switchedOff(profile);
     const gen = this.telegramPollGen.get(channelId) ?? 0;
     const isCurrent = (): boolean => !this.disposed && (this.telegramPollGen.get(channelId) ?? 0) === gen;
     const rawToken = await this.lookupSecretAsync('TELEGRAM_BOT_TOKEN');
-    if (!isCurrent()) return [];
+    if (!isCurrent()) return nothing;
     if (!rawToken) throw noTokenSaved('Telegram', 'TELEGRAM_BOT_TOKEN');
     const token = assertValidTelegramToken(rawToken);
     const botId = this.setTelegramBot(token);
     const { sharing } = this.options ?? {};
-    if (this.telegramPollInFlight.size > 0) return [];
+    if (this.telegramPollInFlight.size > 0) return nothing;
     const account = `telegram:${botId}`;
-    const isBesideEarlier = sharing !== undefined && sharing.countEarlier() > 0;
-    const fetchesHere = sharing?.fetchesHere(account) !== false;
-    const isShared = this.places().some((place) => place.startsWith(`${account}:`) && sharing?.isShared(place) === true);
-    if (!fetchesHere || isBesideEarlier) this.telegramAskedAt = 0;
-    if (!isBesideEarlier && !(fetchesHere && isShared)) this.telegramHeard = 'unknown';
-    if (!fetchesHere) this.telegramTurn.leave();
-    if (!fetchesHere && !isBesideEarlier && this.keptUpdates(botId).length === 0) return [];
+    /** What the other machines have to do with it now. */
+    const look = () => {
+      const isBesideEarlier = sharing !== undefined && sharing.countEarlier() > 0;
+      const fetchesHere = sharing?.fetchesHere(account) !== false;
+      const isShared = this.places().some((place) => place.startsWith(`${account}:`) && sharing?.isShared(place) === true);
+      if (!fetchesHere || isBesideEarlier) this.telegramAskedAt = 0;
+      if (!isBesideEarlier && !(fetchesHere && isShared)) this.telegramHeard = 'unknown';
+      if (!fetchesHere) this.telegramTurn.leave();
+      return { isBesideEarlier, fetchesHere, isShared };
+    };
+    const first = look();
+    if (!first.fetchesHere && !first.isBesideEarlier && this.keptUpdates(botId).length === 0) return nothing;
+    const mayWait = (): boolean => canWait && performance.now() >= this.telegramWaitsFrom
+      && !(sharing && (sharing.countEarlier() > 0 || !sharing.fetchesHere(account) || sharing.placeAmongUnreached(account) !== undefined));
     this.telegramPollInFlight.add(channelId);
     const pollAc = new AbortController();
     this.telegramPollControllers.set(channelId, pollAc);
-    const polled: ChannelProfile = {
-      ...profile,
-      ...(options?.allowedSenderIds !== undefined ? { allowedSenderIds: normalizeAllowedSenderIds(options.allowedSenderIds) } : {}),
-      ...(options?.quarantineNonOwner !== undefined ? { quarantineNonOwner: options.quarantineNonOwner } : {}),
+    const take = (album: readonly unknown[]): Promise<boolean> => {
+      const polled: ChannelProfile = {
+        // It may have been changed while the request waited.
+        ...(this.readableProfile(channelId) ?? profile),
+        ...(options?.allowedSenderIds !== undefined ? { allowedSenderIds: normalizeAllowedSenderIds(options.allowedSenderIds) } : {}),
+        ...(options?.quarantineNonOwner !== undefined ? { quarantineNonOwner: options.quarantineNonOwner } : {}),
+      };
+      return this.takeTelegramUpdate(album, { botId, polled, sessionId, isCurrent, ingested });
     };
-    const ingested: ChannelInboundMessage[] = [];
-    const take = (album: readonly unknown[]): Promise<boolean> => this.takeTelegramUpdate(album, { botId, polled, sessionId, isCurrent, ingested });
     const takeKept = (): Promise<boolean> => this.takeKeptUpdates(botId, take);
     try {
-      if (isBesideEarlier) {
+      if (first.isBesideEarlier) {
         await this.pollBesideEarlier({ token, botId, channelId, account, signal: pollAc.signal, isCurrent });
         const isTaken = takeKept();
         // Until it is known who answers one of them, the others must not be missed.
         if (options) await isTaken;
         else isTaken.catch(() => { /* it stays for the next time */ });
-        return ingested;
+        return nothing;
       }
       this.earlierFetches.clear();
-      if (!fetchesHere) await takeKept();
-      while (fetchesHere) {
+      if (!first.fetchesHere) await takeKept();
+      for (;;) {
+        const { isBesideEarlier, fetchesHere, isShared } = look();
+        if (isBesideEarlier || !fetchesHere) break;
         const askedAt = Date.now();
         const offset = this.offsets.getBotOffset(botId, channelId);
-        const updates = await this.askForWhole(token, offset, pollAc.signal, isCurrent);
+        const isWaiting = mayWait();
+        const endWait = isWaiting ? this.watchWait(mayWait, pollAc) : undefined;
+        let updates: readonly unknown[] | undefined;
+        try {
+          updates = await this.askForWhole(token, offset, pollAc.signal, isCurrent, isWaiting ? TELEGRAM_WAIT_S : 0);
+          if (isWaiting) {
+            this.telegramTurn.hasWaited(Date.now());
+            if (updates) this.isTelegramWaitCut = false;
+          }
+        } catch (err) {
+          const isRefused = err instanceof TelegramPollHttpError && [401, 403, 404, 429].includes(err.status);
+          if (!isWaiting || isRefused) throw err;
+          // Whether Telegram can be reached at all shows when it is asked without waiting. When that works and the next one
+          // that waits is cut off too, another program asks for the messages, or something on the way lets no request wait.
+          this.telegramWaitsFrom = performance.now() + (this.isTelegramWaitCut ? TELEGRAM_POLL_MAX_BACKOFF_MS : TELEGRAM_POLL_MS);
+          this.isTelegramWaitCut = true;
+          isAtOnce = true;
+          break;
+        } finally {
+          endWait?.();
+        }
+        // It has waited until its time was over, or until something has changed here.
+        isAtOnce = pollAc.signal.aborted || (isWaiting && Date.now() - askedAt >= TELEGRAM_POLL_MS);
         // Telegram gives nobody any more what comes before the offset.
         if (!updates) break;
         if (isShared) {
@@ -1866,13 +1920,25 @@ export class ChannelManager implements MessageTaker {
           this.offsets.saveBotOffset(botId, channelId, Math.max(...ids) + 1);
         })();
       }
-      return ingested;
+      return { ingested, isAtOnce };
     } finally {
       if (this.telegramPollControllers.get(channelId) === pollAc) {
         this.telegramPollControllers.delete(channelId);
       }
       this.telegramPollInFlight.delete(channelId);
     }
+  }
+
+  /** Ends a request that waits at Telegram when it no longer may, and when the computer has slept: its connection is gone then. */
+  private watchWait(mayWait: () => boolean, request: AbortController): () => void {
+    let lookedAt = Date.now();
+    const timer = setInterval(() => {
+      const hasSlept = Date.now() - lookedAt > 2 * TELEGRAM_POLL_MS;
+      lookedAt = Date.now();
+      if (hasSlept || !mayWait()) request.abort();
+    }, TELEGRAM_POLL_MS);
+    unrefTimer(timer);
+    return () => clearInterval(timer);
   }
 
   /**
@@ -2072,9 +2138,9 @@ export class ChannelManager implements MessageTaker {
   }
 
   /** The messages from this offset on. When the last one is of an album, the rest of that is waited for, so that it comes as one. */
-  private async askForWhole(token: string, offset: number, stopped: AbortSignal, isCurrent: () => boolean): Promise<readonly unknown[] | undefined> {
+  private async askForWhole(token: string, offset: number, stopped: AbortSignal, isCurrent: () => boolean, waitS: number): Promise<readonly unknown[] | undefined> {
     for (let before = 0; ;) {
-      const updates = await this.askTelegram(token, offset, stopped, isCurrent);
+      const updates = await this.askTelegram(token, offset, stopped, isCurrent, before === 0 ? waitS : 0);
       const albums = inAlbums(updates ?? []);
       const last = albums.at(-1);
       if (!updates || !last || albumOf(last[0]) === undefined || last.length === before) return updates;
@@ -2085,11 +2151,11 @@ export class ChannelManager implements MessageTaker {
     }
   }
 
-  /** The messages from this offset on; undefined when the poll was stopped meanwhile. */
-  private async askTelegram(token: string, offset: number, stopped: AbortSignal, isCurrent: () => boolean): Promise<readonly unknown[] | undefined> {
+  /** The messages from this offset on; undefined when the poll was stopped meanwhile. When there are none, Telegram waits for one for up to `waitS`. */
+  private async askTelegram(token: string, offset: number, stopped: AbortSignal, isCurrent: () => boolean, waitS = 0): Promise<readonly unknown[] | undefined> {
     const pollErrorSecrets = [token];
     const fetchImpl = this.options?.fetchImpl ?? fetch;
-    const url = `https://api.telegram.org/bot${token}/getUpdates?offset=${offset}&limit=${TELEGRAM_PAGE}`;
+    const url = `https://api.telegram.org/bot${token}/getUpdates?offset=${offset}&limit=${TELEGRAM_PAGE}${waitS > 0 ? `&timeout=${waitS}` : ''}`;
     let resp: Response;
     try {
       const dest = fetchImpl === fetch ? await resolveSafePublicDestination(url, this.options?.dnsLookupFn, { requireHttps: true, signal: stopped }) : undefined;
@@ -2434,20 +2500,21 @@ export class ChannelManager implements MessageTaker {
           this.telegramPollTimers.delete(channelId);
         }
         if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return;
-        if (this.telegramPollInFlight.has(channelId)) {
+        // One request gets what is written in every chat of the bot, so the other channels only look whether it still runs.
+        if (this.telegramPollInFlight.size > 0) {
           scheduleNext(pauseMs());
           return;
         }
-        // Each poll reads the listed IDs and the review setting as they are saved now.
-        void this.pollTelegramUpdates(channelId, opts?.sessionId).then(
-          () => {
+        // After an error a short request shows sooner that Telegram can be reached again.
+        void this.pollTelegram(channelId, opts?.sessionId, undefined, opts?.intervalMs === undefined && consecutiveFailures === 0).then(
+          ({ isAtOnce }) => {
             if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return;
             if (consecutiveFailures > 0) {
               const alert = this.health.recordSuccess(this.named(channelId), this.healthyPeerChannelIds(channelId));
               if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
             }
             consecutiveFailures = 0;
-            scheduleNext(pauseMs());
+            scheduleNext(isAtOnce ? 0 : pauseMs());
           },
           (err) => {
             if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return;
@@ -2478,11 +2545,14 @@ export class ChannelManager implements MessageTaker {
       this.telegramPollTimers.set(channelId, timer);
     };
 
-    scheduleNext(pauseMs());
+    const begin = (): void => scheduleNext(0);
+    const whenReady = this.options?.sharing?.whenReady?.();
+    if (whenReady) void whenReady.then(begin, begin);
+    else begin();
   }
 
   stopTelegramPolling(channelId: string, opts?: { readonly persistStopped?: boolean | undefined }): boolean {
-    this.telegramPolling.delete(channelId);
+    const wasListening = this.telegramPolling.delete(channelId);
     if (this.telegramPolling.size === 0) this.earlierFetches.clear();
     if (opts?.persistStopped !== false) {
       this.setListenerEnabledFlag(channelId, false);
@@ -2493,11 +2563,9 @@ export class ChannelManager implements MessageTaker {
       this.telegramPollControllers.delete(channelId);
       try { ac.abort(); } catch { /* ignore */ }
     }
-    const existing = this.telegramPollTimers.get(channelId);
-    if (!existing) return Boolean(ac);
-    clearTimeout(existing);
+    clearTimeout(this.telegramPollTimers.get(channelId));
     this.telegramPollTimers.delete(channelId);
-    return true;
+    return wasListening || ac !== undefined;
   }
 
   /** The messages of a verified payload that are for this channel. */

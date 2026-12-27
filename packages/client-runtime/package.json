@@ -9,6 +9,7 @@
     "./agents-at-work": "./src/agents-at-work.ts",
     "./chat-handover": "./src/chat-handover.ts",
     "./check-words": "./src/check-words.ts",
+    "./decision-checks": "./src/decision-checks.ts",
     "./deleted-chats": "./src/deleted-chats.ts",
     "./hosts": "./src/hosts.ts",
     "./large-files": "./src/large-files.ts",

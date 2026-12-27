@@ -183,28 +183,10 @@ export interface DecisionLog {
   /** Optional on older/custom logs. Status and models of the given ids in one
    * read, without questions, answers or notes; an unknown id is left out. */
   summaries?(ids: readonly string[]): readonly DecisionSummary[];
-  /**
-   * Optional on older/custom logs. Deletes up to `rule.batch` entries, with
-   * their notes, that the retention rule no longer keeps, oldest first, and
-   * returns how many went. Call again until it returns less than the batch.
-   */
-  prune?(rule: DecisionRetention): number;
 }
 
-/**
- * How long the decision log keeps an entry: until it is older than `before`
- * or falls outside the newest `maxEntries`, whichever comes first. An entry
- * carrying a truth note is always kept, because calibration and accuracy
- * reports read accuracy against confidence from those.
- */
-export interface DecisionRetention {
-  /** Entries recorded before this time go. */
-  readonly before: string;
-  /** Entries beyond the newest this many go. */
-  readonly maxEntries: number;
-  /** Most entries one call deletes. */
-  readonly batch: number;
-}
+/** The action notes for what the user answered when the decision led to a question. */
+export const OWNER_ANSWERS = { approved: 'owner:approved', denied: 'owner:denied' } as const;
 
 const isPlainObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
   Object.prototype.toString.call(value) === '[object Object]';

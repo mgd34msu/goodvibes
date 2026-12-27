@@ -335,6 +335,10 @@ export class SharedMessages implements MessageSharing {
     return Math.max(0, ...this.earlierMachines().map((nodeId) => this.svc?.earlier.leads.ledUntil(nodeId) ?? 0));
   }
 
+  whenReady(): Promise<void> {
+    return this.started();
+  }
+
   fetchesHere(account: string): boolean {
     // What waits is left there for the next start, or for another machine.
     if (this.isEnding) return false;

@@ -1,5 +1,6 @@
 export { withDecisionLog, recordedJudgmentInputHash, type DecisionLogOptions } from './recording-port.ts';
-export { SqliteDecisionLog, type DecisionLogCarriedForward, type DecisionLogStorage } from './sqlite.ts';
+export { SqliteDecisionLog } from './sqlite.ts';
+export { forgetDecisions } from './forget-thread.ts';
 export { openLog as openDecisionLog, SCHEMA_VERSION as DECISION_LOG_VERSION } from './sqlite-schema.ts';
 export {
   actionOf,
@@ -8,6 +9,7 @@ export {
   readingsOf,
   truthOf,
   isoTime,
+  OWNER_ANSWERS,
   type AnsweredEntry,
   type DecisionEntry,
   type DecisionVolumeEntry,
@@ -22,6 +24,5 @@ export {
   type TokenUsage,
   type DecisionLog,
   type DecisionQuery,
-  type DecisionRetention,
   type NewDecisionEntry,
 } from './types.ts';

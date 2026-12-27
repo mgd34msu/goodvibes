@@ -404,7 +404,9 @@ pre.gv-reply-note {
 
 /* Approvals & Queued Follow-ups (v3 left-accented cards) */
 .gv-approval-tray {
-  flex: none;
+  /* On a small screen it gives way before the message box is pushed out below */
+  flex: 0 1 auto;
+  min-height: 88px;
   padding: 8px 24px 0;
   display: flex;
   flex-direction: column;
@@ -711,6 +713,7 @@ pre.gv-reply-note {
   background: transparent;
   color: var(--text);
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   justify-content: space-between;
   gap: 10px;

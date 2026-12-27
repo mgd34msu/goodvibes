@@ -28,7 +28,10 @@ const WEEKDAYS = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
 const NOTHING_SEEN: CalendarStretch = { events: [], isPartial: false, notRead: [] };
 
 const isInvitation = ({ attendees = [] }: CalendarEvent): boolean => attendees.length > 0;
-const monthName = (date: Date): string => date.toLocaleString(undefined, { month: 'long', year: 'numeric' });
+/** The months here are the Gregorian ones. Persian writes its dates in a calendar whose months begin on other days. */
+const monthName = (date: Date): string => date.toLocaleString(undefined, {
+  month: 'long', year: 'numeric', ...(new Intl.DateTimeFormat().resolvedOptions().calendar === 'persian' ? { calendar: 'gregory' } : {}),
+});
 /** None of this is shown while the calendar is off, so once it is here again, that it was off is out of date. */
 const whileOn = (reading: Reading | undefined): Reading | undefined => (reading?.isOff ? undefined : reading);
 

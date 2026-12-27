@@ -412,6 +412,10 @@ export class HarnessProviderService {
     if (this.isUpdating?.(driverId)) {
       return { ...shared, state: 'unknown', detail: `${shared.name} is being updated.`, methods: [], canSignOut: false };
     }
+    // Before it has something to show, conversations may have to end, or an agent has to start up.
+    if (!await this.signIns.hasBegun(key, ACCOUNT_WAIT_MS)) {
+      return { ...shared, state: 'unknown', isStarting: true, detail: `A sign-in to ${shared.name} is beginning.`, methods: [], canSignOut: false };
+    }
     const under = this.signIns.isUnderway(key);
     // Nothing else may run on the account while it changes.
     const asked = under ? undefined

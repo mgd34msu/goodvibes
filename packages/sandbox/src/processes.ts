@@ -10,11 +10,9 @@ import { childrenOnMac, sessionOnMac } from './mac-processes.ts';
 import { HELPER } from './mount-helper.ts';
 import { openFileIn, openFileOf } from './open-file.ts';
 import { ensurePrivateSafeTmpCwd } from './paths.ts';
+import { STUCK_AFTER_MS } from './progress.ts';
 import { runContained } from './spawn.ts';
 
-const LOOK_MS = 5_000;
-/** `ps` prints the environment of every process of the user. */
-const MAX_LISTING = 32 * 1024 * 1024;
 /** Linux counts the start of a process in hundredths of a second. */
 const TICK_MS = 10;
 
@@ -79,8 +77,22 @@ export function numbersBelow(pid: number): readonly number[] {
   return below.slice(1);
 }
 
-/** For the programs that are asked here, which need no other. */
-const probeFolder = (): string => ensurePrivateSafeTmpCwd('goodvibes-probe');
+/**
+ * What `ps` or `lsof` of macOS says. Throws when that isn't all of it: whoever asks takes what is missing for ended. A busy computer
+ * needs its time for the answer, and `ps` prints the variables of every process of the user.
+ */
+export async function askMac(argv: readonly string[]): Promise<string> {
+  const { stdout, exitCode, timedOut } = await runContained(argv, {
+    cwd: ensurePrivateSafeTmpCwd('goodvibes-probe'),
+    env: { LC_ALL: 'C', TZ: 'UTC' },
+    exactEnv: true,
+    timeoutMs: STUCK_AFTER_MS,
+    maxOutputBytes: Infinity,
+  });
+  // Both end with 1 when they find nothing.
+  if (timedOut || exitCode > 1) throw new Error(`${argv[0]} was ended before it had told about all programs that run`);
+  return stdout;
+}
 
 const readText = (path: string): Promise<string | undefined> => readFile(path, 'latin1').catch(() => undefined);
 
@@ -116,17 +128,10 @@ async function readLinux(pids: readonly number[]): Promise<SeenProcess[]> {
 
 /** `ps` of macOS, whose lines are `pid ppid pgid stat Thu Dec 24 13:48:02 2026 command and variables`. */
 async function readMac(pids: readonly number[] | undefined, hasVariables = true): Promise<SeenProcess[]> {
-  const { stdout } = await runContained(
+  const said = await askMac(
     ['/bin/ps', '-ww', ...(hasVariables ? ['-E'] : []), ...(pids ? ['-p', pids.join(',')] : ['-x']), '-o', 'pid=,ppid=,pgid=,stat=,lstart=,command='],
-    {
-      cwd: probeFolder(),
-      env: { LC_ALL: 'C', TZ: 'UTC' },
-      exactEnv: true,
-      timeoutMs: LOOK_MS,
-      maxOutputBytes: MAX_LISTING,
-    },
   );
-  return stdout.split('\n').flatMap((line): SeenProcess[] => {
+  return said.split('\n').flatMap((line): SeenProcess[] => {
     const parts = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d{4})(?:\s+(.*))?$/.exec(line);
     if (!parts || parts[4]!.startsWith('Z')) return [];
     const startTime = parts[5]!.replace(/\s+/g, ' ');
@@ -184,13 +189,11 @@ async function holdersOnMac(ids: readonly string[]): Promise<Holders> {
     return file?.isFile() && file.size === 0 && file.uid === process.getuid?.() ? [{ id, path, file, pids: new Set<number>() }] : [];
   }))).flat();
   if (files.length === 0) return new Map();
-  const { stdout } = await runContained(
-    ['/usr/sbin/lsof', '-nPw', '-F', 'pDi', '--', ...files.map(({ path }) => path)],
-    { cwd: probeFolder(), env: { LC_ALL: 'C' }, exactEnv: true, timeoutMs: LOOK_MS },
-  );
+  // It asks every disk first. One in the network that doesn't answer is given up after 2 seconds, and not after 15.
+  const said = await askMac(['/usr/sbin/lsof', '-S', '2', '-nPw', '-F', 'pDi', '--', ...files.map(({ path }) => path)]);
   let pid = 0;
   let device = 0;
-  for (const line of stdout.split('\n')) {
+  for (const line of said.split('\n')) {
     const value = Number(line.slice(1));
     if (line.startsWith('p')) pid = value;
     // Its number is signed in one place and not in the other
@@ -231,21 +234,21 @@ export async function processorTime(pid: number): Promise<number | undefined> {
     return Number.isFinite(ticks) ? ticks * TICK_MS : undefined;
   }
   if (process.platform !== 'darwin') return undefined;
-  const { stdout } = await runContained(
-    ['/bin/ps', '-o', 'time=', '-p', String(pid)],
-    { cwd: probeFolder(), env: { LC_ALL: 'C' }, exactEnv: true, timeoutMs: LOOK_MS },
-  );
+  const said = (await askMac(['/bin/ps', '-o', 'time=', '-p', String(pid)])).trim();
   // Minutes and seconds, `123:45.67`; the hours stand apart in some versions.
-  const parts = stdout.trim().split(':').map(Number);
+  const parts = said.split(':').map(Number);
   const seconds = parts.reduce((sum, part) => sum * 60 + part, 0);
-  return stdout.trim() && Number.isFinite(seconds) ? seconds * 1_000 : undefined;
+  return said && Number.isFinite(seconds) ? seconds * 1_000 : undefined;
 }
 
-/** Those that still run, and are not others that got their numbers. */
-export async function stillRunning(processes: readonly SeenProcess[]): Promise<SeenProcess[]> {
+/** Throws when the system doesn't say it. */
+async function seenAgain(processes: readonly SeenProcess[]): Promise<SeenProcess[]> {
   const now = await lookAt(processes.map(({ pid }) => pid));
   return processes.filter((one) => now.some(({ pid, startTime }) => pid === one.pid && startTime === one.startTime));
 }
+
+/** Those that still run, and are not others that got their numbers. All of them when the system doesn't say it. */
+export const stillRunning = (processes: readonly SeenProcess[]): Promise<SeenProcess[]> => seenAgain(processes).catch(() => [...processes]);
 
 /** What a process was started with. macOS puts only spaces between its arguments, and the variables after them. */
 export async function argumentsOf({ pid, variables }: SeenProcess): Promise<readonly string[]> {
@@ -265,9 +268,9 @@ export const saysItHelps = (args: readonly string[]): boolean =>
 /** Whether that helper is one in JavaScript. */
 export const helpsInBun = (args: readonly string[]): boolean => args.slice(1, 6).some((one) => one.includes(`/* ${HELPER}`));
 
-/** Signals each of them that is still the one that was seen. */
+/** Signals each of them that is still the one that was seen. When the system doesn't say that, their numbers may be others' by now. */
 export async function signalProcesses(processes: readonly SeenProcess[], signal: NodeJS.Signals): Promise<void> {
-  for (const { pid } of await stillRunning(processes)) {
+  for (const { pid } of await seenAgain(processes).catch(() => [])) {
     try {
       process.kill(pid, signal);
     } catch {
@@ -286,11 +289,7 @@ export async function isInUnit(pid: number | 'self', unit: string): Promise<bool
 export async function listensOnPort(pids: readonly number[]): Promise<boolean> {
   if (pids.length === 0) return false;
   if (process.platform === 'darwin') {
-    const { stdout } = await runContained(
-      ['/usr/sbin/lsof', '-nP', '-iTCP', '-sTCP:LISTEN', '-a', '-t', '-p', pids.join(',')],
-      { cwd: probeFolder(), env: { LC_ALL: 'C' }, exactEnv: true, timeoutMs: LOOK_MS },
-    );
-    return /\d/.test(stdout);
+    return /\d/.test(await askMac(['/usr/sbin/lsof', '-nP', '-iTCP', '-sTCP:LISTEN', '-a', '-t', '-p', pids.join(',')]));
   }
   const tables = await Promise.all([readText('/proc/net/tcp'), readText('/proc/net/tcp6')]);
   // `0A` is the state of a listening socket; its inode is the tenth field.

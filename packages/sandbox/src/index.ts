@@ -144,8 +144,6 @@ export {
   withSlashes,
 } from './paths.ts';
 export { asTyped, stopCommand } from './stop-command.ts';
-export { BROWSER_FOLDERS } from './browser-folders.ts';
-export { keepBrowserFoldersIn, knownBrowserFolders } from './browser-profiles.ts';
 export {
   assertLeadsWhereAdded,
   canCommandsWriteTo,
@@ -217,7 +215,7 @@ export {
 } from './loopback-peer.ts';
 export { markWhatIsStarted } from './connection-holder.ts';
 export { shortenCrashFile } from './crash-file.ts';
-export { closeRunningBrowsers, getReadyToFindHolders, isUsersConnection } from './holder-thread.ts';
+export { getReadyToFindHolders, isUsersConnection } from './holder-thread.ts';
 export { buildSeatbeltProfile } from './seatbelt.ts';
 export { buildLandlockWrappedCommand } from './landlock.ts';
 export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';

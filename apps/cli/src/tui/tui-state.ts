@@ -303,6 +303,8 @@ export type ActiveWorkspaceModal =
       mode: 'browse' | 'sign-in';
       codeDraft: string;
       programSignIn?: ProgramSignInView | undefined;
+      /** The id of the sign-in to it that runs on another device. */
+      signInElsewhere?: string | undefined;
       statusNotice?: string | undefined;
     }
   | {

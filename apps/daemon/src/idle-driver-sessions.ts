@@ -214,7 +214,7 @@ export class IdleDriverSessions {
   /** Whether a server the agent started still runs, which would end with the program. */
   private async lookForServer(sessionId: string, entry: ActiveDriverSessionEntry): Promise<boolean> {
     const hadServer = entry.hasServer === true;
-    entry.hasServer = await hasServerRunning(sessionId).catch(() => false);
+    entry.hasServer = await hasServerRunning(sessionId).catch(() => hadServer);
     if (entry.hasServer !== hadServer) this.changed(sessionId);
     return entry.hasServer;
   }

@@ -1031,6 +1031,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       secretResolver: (k) => secrets.resolveRef(k),
       sessionState: coreToolState,
       whoWatches: () => (live.ciWatchService ? watchPushes : undefined),
+      toolsOf: (sessionId) => tools.list(sessionId),
       readAttachment: (sessionId, idAndName, signal) => readAttachment(sink, dataDir, sessionId, idAndName, signal),
       onDelegate: async (req) => spawnDelegatedSession(req),
       onDelegateWait: async (req) => {
@@ -1983,7 +1984,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                       if (seenThrough !== undefined && !live.daemonStopped) cutOffWork.continueBackgroundWork(ctx.session.id, seenThrough);
                     },
                     onLateResult: ({ callId, status, ...rest }) => {
-                      if (!live.daemonStopped) engine.emitLateToolResult(ctx.session.id, callId, status, rest);
+                      if (live.daemonStopped) return;
+                      engine.emitLateToolResult(ctx.session.id, callId, status, rest);
+                      // Should GoodVibes end now, nobody asks for this result once more.
+                      idleDriverSessions.rememberCurrent(ctx.session.id, driver.id);
                     },
                     onOwnTurn: (turn) => ownTurns.begin(ctx.session.id, driver.id, turn),
                     onUsageOutsideTurn: (usage) => {

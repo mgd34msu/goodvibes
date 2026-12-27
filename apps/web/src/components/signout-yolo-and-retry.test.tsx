@@ -303,6 +303,7 @@ describe('#2: Gate ALL 3 unguarded yolo permission-mode entry points behind Conf
         reducedMotion={false}
         reasoningEffort="medium"
         onChangeTheme={noop}
+        onToggleNeonTheme={noop}
         onChangeDensity={noop}
         onChangeReducedMotion={noop}
         onChangeReasoningEffort={noop}

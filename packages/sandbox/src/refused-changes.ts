@@ -178,6 +178,17 @@ function folderFor(name: string, line: string, { held, canList, cwd }: FoldersNo
   return isLink && (listed !== undefined || isClosed(target, held)) ? null : folder;
 }
 
+/** Bun says this of a file whose folder it can't list, and of the folder that it works in. */
+const OF_BUN = /^error(?:: Module not found (['"])(\/.+)\1| loading current directory)$/;
+
+/** The folder that Bun couldn't list. Where `bun-lists.ts` can't help it, it says no more than that it finds nothing there. */
+function folderForBun([, , path]: RegExpExecArray, text: string, folders: FoldersNotToChange, realOf: (path: string) => string | undefined): string | undefined {
+  const gone = path === undefined ? foldersGoneTo(text, folders, realOf) : [];
+  const target = path === undefined ? undefined : realOf(path);
+  const folder = path === undefined ? gone[0] ?? folders.cwd : target && dirname(target);
+  return folder !== undefined && gone.length < 2 && folders.held.has(folder) && !folders.canList(folder) ? folder : undefined;
+}
+
 /** The places in a folder that are closed. */
 function closedIn(folder: string, held: ReadonlyMap<string, ClosedNames>): readonly string[] {
   return [...held.get(folder)?.keys() ?? []].flatMap((name) => {
@@ -200,6 +211,9 @@ export function explainRefusedChanges(folders: FoldersNotToChange, command: read
   let goneTo: readonly string[] | undefined;
   const realOf = realPaths();
   for (const line of said.split('\n')) {
+    const ofBun = OF_BUN.exec(line);
+    const unlisted = ofBun && folderForBun(ofBun, text, folders, realOf);
+    if (unlisted) found.add(unlisted);
     const names = new Set(namesIn(line));
     if (names.size === 0) continue;
     const isMeantHere = [...names].some((name) => !isAbsolute(name) && (isFromStart ??= whetherFromStart(text))(name));

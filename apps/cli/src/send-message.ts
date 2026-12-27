@@ -69,6 +69,9 @@ interface Outbox {
   unanswered: readonly UnansweredMessage[];
   /** Ids of messages that were sent and have not shown up here yet. */
   notShown: readonly string[];
+  /** Texts whose sending has not been answered yet. */
+  onTheWay: readonly string[];
+  readonly sentIds: Set<string>;
   last: Promise<unknown>;
 }
 
@@ -87,9 +90,17 @@ function outboxesOf(client: Sender): Outboxes {
 
 function outboxOf(client: Sender, sessionId: string): Outbox {
   const { bySession } = outboxesOf(client);
-  const outbox = bySession.get(sessionId) ?? { unanswered: [], notShown: [], last: Promise.resolve() };
+  const outbox = bySession.get(sessionId) ?? { unanswered: [], notShown: [], onTheWay: [], sentIds: new Set<string>(), last: Promise.resolve() };
   bySession.set(sessionId, outbox);
   return outbox;
+}
+
+/** Whether a message of the person was sent by this app. It can be in the conversation before its sending is answered. */
+export function wasSentHere(client: Sender, { id, sessionId, content }: { readonly id: string; readonly sessionId: string; readonly content: string }): boolean {
+  const outbox = outboxesOf(client).bySession.get(sessionId);
+  if (!outbox) return false;
+  const text = sentParts(content).text.trim();
+  return outbox.sentIds.has(id) || outbox.onTheWay.includes(text) || outbox.unanswered.some((message) => message.text === text);
 }
 
 /** What the person has sent in a conversation, with what waits in its queue, or undefined when it isn't loaded. */
@@ -197,6 +208,7 @@ async function send(
     before: there && [...there.filter(({ content }) => sentParts(content).text === text).map(({ id }) => id), ...outbox.notShown],
   };
   await onBegun?.(sent);
+  outbox.onTheWay = [...outbox.onTheWay, text];
   try {
     const [call, params] = inPlaceOf
       ? ['turn.resend', { ...message, messageId: inPlaceOf.messageId, restoreWorkspace: inPlaceOf.restoreWorkspace }] as const
@@ -207,15 +219,21 @@ async function send(
     });
     if (answer.restored) inPlaceOf?.onRestored(answer.restored);
     outbox.notShown = [...outbox.notShown, answer.messageId];
+    outbox.sentIds.add(answer.messageId);
     return answer;
   } catch (err) {
     // An error of the service itself always has a code
     if (!(err instanceof GoodVibesRpcError) || err.code === undefined) {
       const arrived = arrivedAs(client, sessionId, sent);
-      if (arrived !== undefined) return { messageId: arrived };
+      if (arrived !== undefined) {
+        outbox.sentIds.add(arrived);
+        return { messageId: arrived };
+      }
       outbox.unanswered = [...outbox.unanswered, sent];
     }
     throw err;
+  } finally {
+    outbox.onTheWay = outbox.onTheWay.toSpliced(outbox.onTheWay.indexOf(text), 1);
   }
 }
 

@@ -63,6 +63,7 @@ import type {
   WorkspaceModalKind,
   WorkspaceModalOptions,
 } from '../commands.ts';
+import type { Closing } from '../closing.ts';
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { programOf } from '../program-models.ts';
 import { formatPluginPromptLines, pluginQuestionOver, type QuestionProgress } from '../plugin-ui-events.ts';
@@ -654,6 +655,8 @@ export interface FullScreenTuiDeps {
   /** Every machine whose usage can be shown; without it only the one the terminal works on. */
   readonly usageMachines?: (() => readonly UsageMachine[]) | undefined;
   readonly buildCmdContext?: (() => SlashCommandContext) | undefined;
+  /** Goes on after the app until whoever started it has tidied up. Without it the end of the app is the end. */
+  readonly closing?: Closing | undefined;
   /** Optional testable I/O hooks (defaulting to `process.stdout`/`process.stdin`). */
   readonly writeStdout?: ((ansi: string) => void) | undefined;
   readonly getSize?: (() => { readonly cols: number; readonly rows: number }) | undefined;

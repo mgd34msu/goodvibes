@@ -9,6 +9,7 @@ import {
   receiverAt,
   registrableDomain,
   type ApprovedCheckoutDecision,
+  type BankStep,
   type ButtonKind,
   type CardFieldSelectors,
   type CheckoutAsk,
@@ -18,19 +19,29 @@ import {
   type FillCardResult,
 } from './fill-card.ts';
 import { formatMinorUnits } from './money.ts';
+import type { BankCheck } from './bank-checks.ts';
+import type { BankReading } from './bank-page.ts';
 import {
   ORDER_IS_MISSING,
   ORDER_OUTCOMES,
+  findAgain,
+  shownPage,
   waitForOrderAnswer,
   wholeText,
+  type BankPlace,
+  type Beside,
   type OrderAnswer,
   type OrderAnswerTiming,
   type OrderListReading,
-  type Beside,
   type OrderReading,
+  type PageBefore,
+  type SeenStranger,
+  type SentOrder,
+  type ShownPage,
+  type StrangerPlace,
 } from './order-answer.ts';
 import { findNextStep, type Press, type StepPage } from './next-step.ts';
-import { answeringPlaces, asksOfFrames, placeOfButton, readTotal } from './order-frames.ts';
+import { asksOfFrames, placeAtBank, placeOfButton, placesIn, readTotal } from './order-frames.ts';
 import { readPage } from './page-reading.ts';
 import { isServicePage, sayPageRefused, siteOf } from './payment-services.ts';
 import type { TermsReading } from './terms-check.ts';
@@ -48,7 +59,18 @@ export interface SubmitOrderResult {
   /** The page on which it goes on. */
   readonly pageId?: string | undefined;
   readonly reason: string;
+  /** What the page of the bank shows, or that of somebody else who may be the bank. */
+  readonly bankShows?: string | undefined;
+  /** With `verification_required`: where the bank asks, and since when. For the purchase, not for the agent. */
+  readonly bank?: (BankCheck & { readonly since: number }) | undefined;
+  /** With `unclear`: the order as it was sent, since the bank can still ask. For the purchase as well. */
+  readonly sent?: SentOrder | undefined;
 }
+
+type Purchase = Pick<PurchaseWindowRecord, 'merchantDomain' | 'totalMinor' | 'currency'>;
+
+/** What is to be done at the bank. Whether the user wrote what is typed is looked at before. */
+export type BankAnswer = Omit<BankStep, 'url'> & { readonly pageId: string };
 
 export interface TermsCheck {
   readonly ok: boolean;
@@ -60,26 +82,26 @@ export interface TermsCheck {
   readonly title?: string | undefined;
   readonly frame?: CheckoutFrame | undefined;
   /** What was shown before the order, so that the answer to it can be told from that. */
-  readonly before?: Parameters<typeof waitForOrderAnswer>[0]['before'] & { readonly asks: readonly CheckoutAsk[] } | undefined;
+  readonly before?: PageBefore & { readonly asks: readonly CheckoutAsk[] } | undefined;
   /** The page does not show the approved total. */
   readonly isAboutTotal?: boolean | undefined;
   /** The fields that the card was filled into are empty again. */
   readonly isCardGone?: boolean | undefined;
 }
 
-interface PayPage {
-  readonly url: string;
-  readonly title: string;
-  readonly text: string;
+interface PayPage extends ShownPage {
   readonly isShop: boolean;
   /** It speaks of a payment, as a payment service does. With a payment link that is the shop's page as well. */
   readonly isService: boolean;
-  readonly asks: readonly CheckoutAsk[];
-  readonly isEmpty: boolean;
 }
 
 /** An order that was sent stays sent: when its answer can't be read, what became of it is unclear. */
 const readAnswer = (title: string, text: string, isService?: boolean): Promise<OrderReading | null> => readPage('readOrderAnswer', title, text, isService).catch(() => null);
+
+const besideOf = ({ places, strangers = [] }: Pick<Beside, 'places' | 'strangers'>): Pick<PageBefore, 'elsewhere' | 'strangers'> => ({ elsewhere: places, strangers });
+
+/** What is quoted of a page of a stranger. */
+const SHOWN_CHARS = 1_000;
 
 /**
  * Browser checkout automation driver.
@@ -216,7 +238,7 @@ export class BrowserCheckoutDriver {
         title,
         text: wholeText(snap),
         asks: [...asks, ...asksOfFrames(read.frames)],
-        elsewhere: answeringPlaces(read.frames, approvedDomain),
+        ...besideOf(placesIn(params.pageId, read.frames, approvedDomain)),
       },
       frame,
     };
@@ -238,12 +260,30 @@ export class BrowserCheckoutDriver {
     return pages;
   }
 
+  private isStranger(pageId: string, sessionId: string, url: string, shopDomain: string): boolean {
+    return 'refused' in receiverAt(this.engine, pageId, sessionId, url, shopDomain);
+  }
+
+  /** The open windows that pages have brought up, and those that came out of these. */
+  private windowsFrom(pages: readonly string[], sessionId: string): readonly { readonly pageId: string; readonly url: string }[] {
+    const open = this.engine.list?.(sessionId) ?? [];
+    const found: { readonly pageId: string; readonly url: string }[] = [];
+    const known = new Set(pages);
+    for (let last = -1; last !== found.length;) {
+      last = found.length;
+      for (const page of open) {
+        const openedBy = known.has(page.pageId) ? undefined : this.engine.originOfPage?.(page.pageId, sessionId).openedBy;
+        if (openedBy === undefined || !known.has(openedBy)) continue;
+        known.add(page.pageId);
+        found.push(page);
+      }
+    }
+    return found;
+  }
+
   /** The open windows of the shop and of payment services that a page has brought up. */
   windowsOpenedBy(pages: readonly string[], sessionId: string, shopDomain: string): readonly string[] {
-    return (this.engine.list?.(sessionId) ?? []).flatMap(({ pageId, url }) => {
-      const openedBy = pages.includes(pageId) ? undefined : this.engine.originOfPage?.(pageId, sessionId).openedBy;
-      return openedBy !== undefined && pages.includes(openedBy) && 'to' in receiverAt(this.engine, pageId, sessionId, url, shopDomain) ? [pageId] : [];
-    });
+    return this.windowsFrom(pages, sessionId).filter(({ pageId, url }) => !this.isStranger(pageId, sessionId, url, shopDomain)).map(({ pageId }) => pageId);
   }
 
   /**
@@ -253,24 +293,28 @@ export class BrowserCheckoutDriver {
   private async lookBeside(
     { pageId, sessionId, shopDomain, ledBy }: { readonly pageId: string; readonly sessionId: string; readonly shopDomain: string; readonly ledBy: readonly string[] },
     press?: Press,
-    shown?: Omit<StepPage, 'pageId'>,
+    shown?: ShownPage,
   ): Promise<Beside> {
-    const opened = this.windowsOpenedBy([pageId, ...ledBy], sessionId, shopDomain);
+    const opened = this.windowsFrom([pageId, ...ledBy], sessionId).map((window) => window.pageId);
     const looked = await Promise.all([pageId, ...ledBy, ...opened].filter((id) => this.engine.getPageUrl(id) !== undefined).map(async (id) => {
       const { frames } = await this.readFrames(id, sessionId);
-      const read = id === pageId ? undefined : await this.readPayPage(id, sessionId, shopDomain).catch(() => undefined);
-      const page = read && 'text' in read ? read : undefined;
-      const step = id === pageId ? shown : page && { url: page.url, asks: page.asks, isEmpty: page.isEmpty };
+      const page = id === pageId ? shown : await this.lookAt(id, sessionId).catch(() => undefined);
+      const isStranger = page !== undefined && this.isStranger(id, sessionId, page.url, shopDomain);
+      const inFrames = placesIn(id, frames, shopDomain);
+      const place = page && { id, pageId: id, url: page.url, title: page.title, text: page.text };
       return {
         id,
-        places: [...(page ? [{ id, ...page }] : []), ...answeringPlaces(frames, shopDomain)],
-        steps: step ? [{ ...step, pageId: id, asks: [...step.asks, ...asksOfFrames(frames)] }] : [],
+        // What the page itself says is read apart from this.
+        places: [...(place && id !== pageId && !isStranger ? [{ ...place, isService: isServicePage(place.url) }] : []), ...inFrames.places],
+        strangers: [...(place && isStranger ? [{ ...place, hasField: page.hasField }] : []), ...inFrames.strangers],
+        steps: page && (id === pageId || !isStranger) ? [{ pageId: id, url: page.url, isEmpty: page.isEmpty, asks: [...page.asks, ...asksOfFrames(frames)] }] : [],
       };
     }));
     const stepsOf = (ids: readonly string[]): readonly StepPage[] => looked.flatMap(({ id, steps }) => (ids.includes(id) ? steps : []));
     const windows = stepsOf(opened);
     return {
       places: looked.flatMap(({ places }) => places),
+      strangers: looked.flatMap(({ strangers }) => strangers),
       opened: windows,
       next: press && findNextStep(press, {
         page: stepsOf([pageId])[0],
@@ -372,9 +416,9 @@ export class BrowserCheckoutDriver {
     const shopDomain = decision.approvedDomain;
     const ledBy = this.pagesLeadingTo(pageId, sessionId, shopDomain);
     const from = { pageId, sessionId, shopDomain, ledBy };
-    const before = termsCheck.before ?? { url: '', title: '', text: '', asks: [], elsewhere: [] };
-    const windows = this.windowsOpenedBy([pageId], sessionId, shopDomain);
-    const beside: Beside = ledBy.length > 0 || windows.length > 0 ? await this.lookBeside(from) : { places: before.elsewhere };
+    const before = termsCheck.before ?? { url: '', title: '', text: '', asks: [], elsewhere: [], strangers: [] };
+    const windows = this.windowsFrom([pageId], sessionId).map((window) => window.pageId);
+    const beside: Beside = ledBy.length > 0 || windows.length > 0 ? await this.lookBeside(from) : { places: before.elsewhere, strangers: before.strangers };
     const goesOn = isCardIn ? undefined : beside.opened?.find((page) => windows.includes(page.pageId) && isServicePage(page.url) && (page.isEmpty || page.asks.length > 0));
     if (goesOn) {
       return {
@@ -399,7 +443,9 @@ export class BrowserCheckoutDriver {
       return { status: 'refused', evaluatedBy: 'deterministic', reason: 'Browser engine does not support interactive submit actions.' };
     }
 
-    const scrub = (raw: string): string => this.redactor.redact(redactPaymentCards(raw), sessionId, pageId);
+    const scrub = this.scrubber(sessionId, pageId);
+    const known = [...(this.engine.list?.(sessionId) ?? []).map((page) => ({ id: page.pageId, url: page.url })), ...beside.places, ...beside.strangers ?? []]
+      .map(({ id, url }) => ({ id, url }));
 
     let act: {
       readonly ok: boolean;
@@ -438,27 +484,150 @@ export class BrowserCheckoutDriver {
       isCardIn,
       isServiceAt: isServicePage,
     };
+    // With the card in, it has to be the same purchase that a new button would order.
+    const isSamePurchase = async (id: string): Promise<boolean> => (await this.pageShowsApprovedTerms({ pageId: id, decision }).catch(() => undefined))?.ok === true;
+    return this.readOutcome({
+      order: { pageId, ledBy, known, before: { url: before.url, title: before.title, text: before.text, ...besideOf(beside) } },
+      sessionId,
+      purchase: { merchantDomain: shopDomain, totalMinor: decision.approvedTotalMinor, currency: decision.currency },
+      isCardIn,
+      pressed: { press, url: act.url, title: act.title, isSamePurchase },
+    });
+  }
+
+  /** What became of a purchase that the bank checks. */
+  async readBankCheck(check: BankCheck, sessionId: string, purchase: Purchase): Promise<SubmitOrderResult> {
+    return this.readOutcome({ order: check.order, sessionId, purchase, isCardIn: true, bank: { place: check.place, isAnswered: false } });
+  }
+
+  /** Whether the bank asks by now for an order whose answer left it open. Looks once. */
+  async findBankCheck(order: SentOrder, sessionId: string, purchase: Purchase): Promise<SubmitOrderResult | undefined> {
+    const own = await this.lookAt(order.pageId, sessionId).catch(() => undefined);
+    const { strangers = [] } = await this.lookBeside({ pageId: order.pageId, sessionId, shopDomain: purchase.merchantDomain, ledBy: order.ledBy }, undefined, own);
+    const asking = (await Promise.all(strangers.map(async (place) => ({ place, reading: await this.readBank(place, purchase) }))))
+      .flatMap(({ place, reading }) => {
+        const wasThere = order.before.strangers.some(({ id, url, text }) => id === place.id && url === place.url && text === place.text);
+        return reading === 'asks' && !wasThere ? [place] : [];
+      });
+    const place = asking.find(({ hasField }) => hasField) ?? asking[0];
+    return place && this.askedBy(place, order, Date.now(), this.scrubber(sessionId, order.pageId));
+  }
+
+  private readBank({ title = '', text, hasField }: StrangerPlace, { totalMinor, currency }: Purchase): Promise<BankReading | null> {
+    return readPage('readBankPage', title, text, hasField, { totalMinor, currency }).catch(() => null);
+  }
+
+  private askedBy({ id, pageId, url, title = '', text }: StrangerPlace, order: SentOrder, since: number, scrub: (raw: string) => string, boxes = ''): SubmitOrderResult {
+    return {
+      status: 'verification_required',
+      evaluatedBy: 'deterministic',
+      url: scrub(url),
+      title: scrub(title),
+      pageId,
+      bankShows: scrub(firstChars([boxes, text].filter(Boolean).join('\n'), SHOWN_CHARS)),
+      reason: ORDER_OUTCOMES.verification_required,
+      bank: { order, since, place: { id, pageId, url } },
+    };
+  }
+
+  /**
+   * Types, picks or presses what the bank asks for, and reads what comes of it. Only in a page or a frame that has come up
+   * since the order was sent and isn't the shop's.
+   */
+  async answerBank(check: BankCheck, sessionId: string, purchase: Purchase, answer: BankAnswer, onTyped: () => void): Promise<SubmitOrderResult> {
+    const { order } = check;
+    const { pageId, ...step } = answer;
+    const refuse = (reason: string): SubmitOrderResult => ({ status: 'refused', evaluatedBy: 'deterministic', reason });
+    if (!this.engine.bankStep) return refuse('This browser can\'t type or press on a page of a bank.');
+    const ownPages = [order.pageId, ...order.ledBy];
+    if (!ownPages.includes(pageId) && !this.windowsFrom(ownPages, sessionId).some((window) => window.pageId === pageId)) {
+      return refuse(`Page "${pageId}" is not the one the order was sent on, nor a window that came up from it, so nothing was typed or pressed.`);
+    }
+    const page = await this.lookAt(pageId, sessionId);
+    if (!page) return refuse('The page can\'t be read.');
+    const refs = [step.field, step.choice, step.button].flatMap((each) => each?.ref ?? []);
+    const { frames } = await this.readFrames(pageId, sessionId);
+    const found = placeAtBank({
+      refs,
+      page: { id: pageId, pageId, url: page.url },
+      shopDomain: purchase.merchantDomain,
+      frameOf: (ref) => this.engine.frameOfControl?.(pageId, ref),
+      frames,
+      known: order.known,
+    });
+    if ('refused' in found) return refuse(found.refused);
+    const { place } = found;
+    const from = { pageId: order.pageId, sessionId, shopDomain: purchase.merchantDomain, ledBy: order.ledBy };
+    const own = pageId === order.pageId ? page : await this.lookAt(order.pageId, sessionId).catch(() => undefined);
+    const beside = await this.lookBeside(from, undefined, own);
+    const done = await this.engine.bankStep(pageId, sessionId, { ...step, url: place.url });
+    if (done.isTyped) onTyped();
+    const didAnything = done.isTyped || done.isChosen || done.isPressed;
+    const problem = done.problem === undefined
+      ? undefined
+      : [...(done.isTyped ? ['It was typed.'] : []), ...(done.isChosen ? ['The choice was made.'] : []), done.problem, ...(step.button ? ['The button was not pressed.'] : [])].join(' ');
+    if (!didAnything) return refuse(problem ?? 'Nothing was done.');
+    const res = await this.readOutcome({
+      order: { ...order, before: { url: own?.url ?? '', title: own?.title ?? '', text: own?.text ?? '', ...besideOf(beside) } },
+      sessionId,
+      purchase,
+      isCardIn: true,
+      bank: { place, isAnswered: problem === undefined },
+    });
+    return { ...res, ...(res.bank ? { bank: { ...res.bank, order } } : {}), ...(res.sent ? { sent: order } : {}), reason: problem === undefined ? res.reason : `${problem} ${res.reason}` };
+  }
+
+  /** Waits for the answer to an order that was sent, and reads it. */
+  private async readOutcome({ order, sessionId, purchase, isCardIn, pressed, bank }: {
+    readonly order: SentOrder;
+    readonly sessionId: string;
+    readonly purchase: Purchase;
+    readonly isCardIn: boolean;
+    /** The press that sent it, when that was just now. */
+    readonly pressed?: {
+      readonly press: Press;
+      readonly url?: string | undefined;
+      readonly title?: string | undefined;
+      readonly isSamePurchase: (pageId: string) => Promise<boolean>;
+    } | undefined;
+    readonly bank?: { readonly place?: BankPlace | undefined; readonly isAnswered: boolean } | undefined;
+  }): Promise<SubmitOrderResult> {
+    const { pageId, ledBy } = order;
+    const { merchantDomain, totalMinor, currency } = purchase;
+    const scrub = this.scrubber(sessionId, pageId);
     const answer = await waitForOrderAnswer({
       engine: this.engine,
-      pageId,
-      sessionId: decision.sessionId,
-      before: { ...before, elsewhere: beside.places },
-      ledBy,
+      sessionId,
+      order,
       isCardIn,
-      readElsewhere: (shown) => this.lookBeside(from, press, shown),
+      bank,
+      readElsewhere: (shown) => this.lookBeside({ pageId, sessionId, shopDomain: merchantDomain, ledBy }, pressed?.press, shown),
       isServiceAt: isServicePage,
+      isStrangerAt: (url) => this.isStranger(pageId, sessionId, url, merchantDomain),
       readAnswer,
-      belongsToOrder: (question) => readPage('belongsToApprovedOrder', question, decision.approvedTotalMinor, decision.currency).catch(() => false),
+      readBank: (place) => this.readBank(place, purchase),
+      belongsToOrder: (question) => readPage('belongsToApprovedOrder', question, totalMinor, currency).catch(() => false),
       scrub,
       modelReads: this.judgmentPort?.() !== undefined,
       timing: this.answerTiming,
     });
-    const title = answer.title || scrub(act.title ?? '');
-    const rawResultUrl = answer.url ?? act.url ?? this.engine.getPageUrl(pageId);
+    const title = answer.title || scrub(pressed?.title ?? '');
+    const rawResultUrl = answer.url ?? pressed?.url ?? this.engine.getPageUrl(pageId);
     const url = rawResultUrl ? scrub(rawResultUrl) : undefined;
 
     const elsewhere = answer.elsewhere ?? [];
-    if (!answer.text && elsewhere.length === 0 && answer.refusedQuestion !== undefined) {
+    const strangers = answer.strangers ?? [];
+    const asking = strangers.filter(({ reading }) => reading === 'asks');
+    const known = bank?.place && findAgain(strangers, bank.place);
+    const isWaiting = known !== undefined && known.reading !== 'gaveUp' && known.reading !== 'done';
+    const asksIn = asking.find(({ place }) => place.hasField) ?? asking[0] ?? (isWaiting ? known : undefined);
+    const atBank = (seen: SeenStranger | undefined): SubmitOrderResult => {
+      const since = answer.askedAt ?? Date.now();
+      return seen
+        ? this.askedBy(seen.place, order, since, scrub, answer.boxes)
+        : { status: 'verification_required', evaluatedBy: 'deterministic', url, title, reason: ORDER_OUTCOMES.verification_required, bank: { order, since } };
+    };
+    if (!answer.text && elsewhere.length === 0 && !asksIn && answer.refusedQuestion !== undefined) {
       return {
         status: 'refused',
         evaluatedBy: 'deterministic',
@@ -468,7 +637,8 @@ export class BrowserCheckoutDriver {
       };
     }
     // What shows the outcome by its wording comes first, and the page before what stands beside it.
-    const onPage = { url, title, text: answer.text, reading: answer.reading };
+    const isBanks = asksIn?.place.id === pageId || known?.place.id === pageId;
+    const onPage = { url, title, text: isBanks ? '' : answer.text, reading: answer.reading };
     const inOthers = elsewhere.map(({ place, text, reading }) => (place.title === undefined
       ? { url, title, text, reading }
       : { url: scrub(place.url), title: scrub(place.title), text, reading }));
@@ -485,12 +655,24 @@ export class BrowserCheckoutDriver {
     for (const each of said) {
       const res = await this.judgeAnswer(each);
       // Before the card is in, a code that a page asks for belongs to its sign-in.
-      if (res.status !== 'unclear' && !(nextPage && !isCardIn && res.status === 'verification_required')) return res;
+      if (res.status === 'unclear' || (nextPage && !isCardIn && res.status === 'verification_required')) continue;
+      if (res.status !== 'verification_required') return res;
+      return { ...atBank(asksIn ?? strangers.find(({ place, text }) => text && place.id === pageId)), evaluatedBy: res.evaluatedBy };
     }
-    // With the card in, it has to be the same purchase that the new button would order.
-    const isSamePurchase = async (id: string): Promise<boolean> => (await this.pageShowsApprovedTerms({ pageId: id, decision }).catch(() => undefined))?.ok === true;
-    if (nextPage && next && (!isCardIn || await isSamePurchase(next.pageId))) return nextPage;
-    return { status: 'unclear', evaluatedBy: 'deterministic', url, title, reason: ORDER_OUTCOMES.unclear };
+    if (asksIn) return atBank(asksIn);
+    if (nextPage && next && (!isCardIn || await pressed?.isSamePurchase(next.pageId))) return nextPage;
+    // What a stranger shows without the words of a bank can still be one, in a language that isn't known here.
+    const others = strangers.filter(({ text, reading }) => text && reading === undefined);
+    for (const seen of others) {
+      if ((await this.judgeAnswer({ title: scrub(seen.place.title ?? ''), text: scrub(seen.text) })).status === 'verification_required') return atBank(seen);
+    }
+    const unclear = { status: 'unclear', evaluatedBy: 'deterministic', url, title, sent: order } as const;
+    const hostOf = (each: string): string => new URL(each).hostname;
+    if (bank?.place && !known) return { ...unclear, reason: `The page of the bank at ${hostOf(bank.place.url)} is gone. ${ORDER_OUTCOMES.unclear}` };
+    const ofBank = known ?? others[0];
+    return ofBank
+      ? { ...unclear, reason: `${ORDER_OUTCOMES.unclear} In bankShows is what ${hostOf(ofBank.place.url)} shows.`, bankShows: scrub(firstChars(ofBank.place.text, SHOWN_CHARS)) }
+      : { ...unclear, reason: ORDER_OUTCOMES.unclear };
   }
 
   /**
@@ -536,25 +718,28 @@ export class BrowserCheckoutDriver {
 
   /** Reads a page of the shop, or one of a payment service that the shop led to. */
   private async readPayPage(pageId: string, sessionId: string, shopDomain: string): Promise<PayPage | { readonly problem: string }> {
+    const page = await this.lookAt(pageId, sessionId);
+    if (!page) return { problem: 'The page can\'t be read.' };
+    const domain = registrableDomain(page.url);
+    const isShop = domain !== '' && domain === registrableDomain(shopDomain);
+    if (!isShop && this.isStranger(pageId, sessionId, page.url, shopDomain)) return { problem: `The page is at ${domain || 'an unknown address'}, not at the shop.` };
+    return { ...page, url: this.scrubber(sessionId, pageId)(page.url), isShop, isService: isServicePage(page.url) };
+  }
+
+  private scrubber(sessionId: string, pageId: string): (raw: string) => string {
+    return (raw) => this.redactor.redact(redactPaymentCards(raw), sessionId, pageId);
+  }
+
+  /** A page as it is now, with its texts cleaned of the card. */
+  private async lookAt(pageId: string, sessionId: string): Promise<ShownPage | undefined> {
     this.engine.assertPageOwnedBySession?.(pageId, sessionId);
     const snap = this.engine.observeCheckoutSnapshot
       ? await this.engine.observeCheckoutSnapshot(pageId, sessionId)
       : await this.engine.snapshotControls?.(pageId);
-    if (!snap) return { problem: 'The page can\'t be read.' };
-    const scrub = (raw: string): string => this.redactor.redact(redactPaymentCards(raw), sessionId, pageId);
-    const domain = registrableDomain(snap.url);
-    const isShop = domain !== '' && domain === registrableDomain(shopDomain);
-    if (!isShop && 'refused' in receiverAt(this.engine, pageId, sessionId, snap.url, shopDomain)) return { problem: `The page is at ${domain || 'an unknown address'}, not at the shop.` };
-    const text = scrub(wholeText(snap));
-    return {
-      url: scrub(snap.url),
-      title: scrub(snap.title),
-      text,
-      isShop,
-      isService: isServicePage(snap.url),
-      asks: snap.asks ?? [],
-      isEmpty: !text.trim() && snap.controls.length === 0,
-    };
+    if (!snap) return undefined;
+    const scrub = this.scrubber(sessionId, pageId);
+    const page = shownPage(snap);
+    return { ...page, title: scrub(page.title), text: scrub(page.text) };
   }
 
   /** Asks the decision model, if one is set. When it doesn't answer, the wording decides. */

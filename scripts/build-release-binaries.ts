@@ -5,15 +5,15 @@
  *
  * Compiles every entrypoint with `--root .` alongside ALL runtime Worker
  * entrypoints so QuickJS-WASM plugins, QuickJS-WASM codemode, the SQLite
- * off-thread WAL read worker, the deletion of old decisions, the reader of Claude Code's stored
- * conversations, the readers of attached Office files and pictures, the
+ * off-thread WAL read worker, the deletion of old decisions, the check of long scripts for what is
+ * never run, the reader of Claude Code's stored conversations, the readers of attached Office files and pictures, the
  * usage history, the copies of databases for a backup, the look at who
  * holds a connection, the reader of checkout pages, the changes to files,
  * the search in the code index and the builds of it, and the watch over a
  * start all run inside real OS Worker threads in compiled binaries — and
  * verifies every compiled executable actually embeds:
  *   1. QuickJS WASM (`emscripten-module-*.wasm` + `\x00asm\x01\x00\x00\x00` magic header)
- *   2. All 15 Worker scripts under `/$bunfs/root/...`
+ *   2. All 16 Worker scripts under `/$bunfs/root/...`
  *   3. The target OS/arch `@ast-grep/napi` native `.node` binding
  *
  * Usage:
@@ -31,6 +31,7 @@ export const COMPILED_WORKER_ENTRYPOINTS = [
   'packages/tools-core/src/code-index/index-build-worker-entry.ts',
   'packages/kernel/src/sqlite-read-worker-entry.ts',
   'packages/judgment/src/log/forget-worker-entry.ts',
+  'packages/policy/src/never-run-worker-entry.ts',
   'packages/driver-claude-code/src/history-worker-entry.ts',
   'packages/documents/src/office-text-worker-entry.ts',
   'packages/documents/src/media-worker-entry.ts',
@@ -49,6 +50,7 @@ export const EXPECTED_BUNDLED_WORKER_PATHS = [
   'packages/tools-core/src/code-index/index-build-worker-entry.js',
   'packages/kernel/src/sqlite-read-worker-entry.js',
   'packages/judgment/src/log/forget-worker-entry.js',
+  'packages/policy/src/never-run-worker-entry.js',
   'packages/driver-claude-code/src/history-worker-entry.js',
   'packages/documents/src/office-text-worker-entry.js',
   'packages/documents/src/media-worker-entry.js',

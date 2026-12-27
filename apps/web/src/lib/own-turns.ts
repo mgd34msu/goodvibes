@@ -56,11 +56,28 @@ export function ownTurnPlaces(messages: readonly MessageRecord[], thinking: Read
 }
 
 /** What of a message can be read on the screen, and so be searched. */
-export function shownText(message: MessageRecord): string {
+function shownText(message: MessageRecord): string {
   if (message.role === 'assistant') return wordsOf(message);
   if (message.isSummary) return message.content;
   const detail = message.ownTurn && ownTurnDetail(message.ownTurn);
   return detail === undefined ? shownMessage(message) : `${shownMessage(message)}\n${detail}`;
+}
+
+/**
+ * Finds the messages with `words`, which are in lower case, in a chat that goes on. A message that is still the same one is
+ * not read again, so a reply that comes in costs no more than its own text.
+ */
+export function searchFor(words: string): (messages: readonly MessageRecord[]) => readonly string[] {
+  if (!words) return () => [];
+  const known = new WeakMap<MessageRecord, boolean>();
+  return (messages) => messages.flatMap((message) => {
+    let isFound = known.get(message);
+    if (isFound === undefined) {
+      isFound = shownText(message).toLowerCase().includes(words);
+      known.set(message, isFound);
+    }
+    return isFound ? [message.id] : [];
+  });
 }
 
 /** Says that a turn of the program could not be kept, by the message it would have come after. */

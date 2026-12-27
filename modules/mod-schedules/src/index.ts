@@ -1070,7 +1070,9 @@ export class ScheduleStore {
         if (s.kind === 'at') {
           if (s.runAt === undefined || s.lastRunAt !== undefined || s.runAt > nowMs) continue;
           this.db.query('UPDATE mod_schedules SET enabled = 0 WHERE id = ?').run(s.id);
-          this.addRun(s.id, nowMs, 'skipped', note, s.runAt);
+          // Where it waited for a free place then, the history says so already.
+          const isTold = this.db.query("SELECT 1 FROM mod_schedule_runs WHERE schedule_id = ? AND status = 'skipped' AND COALESCE(due_at, ran_at) >= ?").get(s.id, s.runAt);
+          if (!isTold) this.addRun(s.id, nowMs, 'skipped', note, s.runAt);
           continue;
         }
         this.leaveOutUntil(s, now, fallbackTimeZone);

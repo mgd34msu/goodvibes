@@ -108,6 +108,10 @@
       "types": "./src/provider-settings.ts",
       "default": "./src/provider-settings.ts"
     },
+    "./purchases": {
+      "types": "./src/purchases.ts",
+      "default": "./src/purchases.ts"
+    },
     "./recorder-failure": {
       "types": "./src/recorder-failure.ts",
       "default": "./src/recorder-failure.ts"
@@ -143,6 +147,10 @@
     "./spoken-text": {
       "types": "./src/spoken-text.ts",
       "default": "./src/spoken-text.ts"
+    },
+    "./ssh-names": {
+      "types": "./src/ssh-names.ts",
+      "default": "./src/ssh-names.ts"
     },
     "./ssh-runs": {
       "types": "./src/ssh-runs.ts",

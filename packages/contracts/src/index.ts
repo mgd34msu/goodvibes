@@ -375,7 +375,11 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   /** A messaging channel changed, or has begun or stopped to listen. A screen that shows the channels loads them again. Not stored. */
   z.object({ type: z.literal('channels.updated') }),
   /** A purchase was opened, or something about one changed. A screen that shows the purchases loads them again. Not stored. */
-  z.object({ type: z.literal('purchases.updated') }),
+  z.object({
+    type: z.literal('purchases.updated'),
+    /** The user's bank has begun to check one, and they are told. */
+    bankAsks: z.object({ windowId: z.string(), sessionId: z.string(), text: z.string() }).optional(),
+  }),
   /** Mails came in, were changed or went. A screen that lists them reads its list again. Not stored. */
   z.object({ type: z.literal('mail.updated') }),
   /** Events, connected calendars or feeds changed. A screen that shows the calendar reads it again. Not stored. */

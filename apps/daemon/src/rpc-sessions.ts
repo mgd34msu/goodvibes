@@ -178,6 +178,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   const offerToPurchase = (sessionId: string, text: string): void => {
     if (isAdminPrincipal(requestPrincipalStorage.getStore())) live.activePaymentsHandle?.userWrote(sessionId, text);
   };
+  /** The same for a change of a message that waits, and for what the user writes in answer to a question of the agent. */
+  const noteForBank = (sessionId: string, text: string | undefined): void => {
+    if (text && isAdminPrincipal(requestPrincipalStorage.getStore())) live.activePaymentsHandle?.wroteForBank(sessionId, text);
+  };
 
   const assertSessionScope = (sessionId: string): void => {
     const caller = requestPrincipalStorage.getStore();
@@ -1388,6 +1392,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const hasOthers = attachments.length !== before.length || attachments.some((file, i) => file !== before[i]);
       // Its turn can have come meanwhile.
       if (!engine.editQueuedMessage(p.sessionId, p.itemId, content, hasOthers ? attachments : undefined)) throw new Error(NO_LONGER_WAITS);
+      noteForBank(p.sessionId, p.content);
       return { ok: true };
     }),
   });
@@ -1442,6 +1447,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (approval.status !== 'pending') {
         throw new Error(`Approval "${p.approvalId}" is not pending (status: ${approval.status})`);
       }
+      for (const { text } of p.answers ?? []) noteForBank(approval.sessionId, text);
       const resolved = engine.resolveApproval(p.approvalId, p.approved, {
         ...(p.allowNetworkOnce ? { scope: 'once' as const, allowNetworkOnce: true } : p.scope !== undefined ? { scope: p.scope } : {}),
         ...(p.reason !== undefined ? { reason: p.reason } : {}),

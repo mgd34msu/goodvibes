@@ -43,7 +43,7 @@ import {
 import { isKeptAsWhole, sameThing, type KeptAnswer } from './kept-answers.ts';
 import { hasMalformedRawInputCommands } from './product-reach.ts';
 import { matchRulesFromList, validateAllowPathPrefix, workspaceRootsMatch } from './remembered-rules.ts';
-import { checkNeverRunWithPatterns, evaluatePolicyRequest } from './policy-gate-eval.ts';
+import { checkNeverRunAside, checkNeverRunWithPatterns, evaluatePolicyRequest } from './policy-gate-eval.ts';
 import { remembering } from './shell-ast/remembered.ts';
 
 export class PolicyGate {
@@ -552,6 +552,7 @@ export class PolicyGate {
     return removedMemory || removedPersisted;
   }
 
+  /** False when the rule is refused, because the path it allows would cover too much or names no place. */
   remember(rule: {
     readonly id?: string;
     readonly scope: ApprovalScope;
@@ -563,15 +564,15 @@ export class PolicyGate {
     readonly matchKey?: string | undefined;
     readonly covers?: string | undefined;
     readonly action: 'allow' | 'deny';
-  }): void {
-    if (rule.scope === 'once') return;
+  }): boolean {
+    if (rule.scope === 'once') return true;
     let canonicalPathPrefix = rule.pathPrefix;
     if (rule.action === 'allow' && rule.pathPrefix !== undefined) {
       const homeDir = process.env['HOME']?.trim() || homedir();
       const validated = validateAllowPathPrefix(rule.pathPrefix, rule.workspaceRoot, rule.scope, homeDir);
       if (!validated.ok) {
         // Refuse to store overbroad (`/`, `~`, `$HOME`, workspace-root `.`) or unresolved relative `allow` path prefixes.
-        return;
+        return false;
       }
       canonicalPathPrefix = validated.lexPrefix;
     }
@@ -586,6 +587,7 @@ export class PolicyGate {
     if (stored.scope === 'workspace' || stored.scope === 'always') {
       this.ruleStore?.save(stored);
     }
+    return true;
   }
 
   private matchMemory(
@@ -680,7 +682,12 @@ export class PolicyGate {
     return [...said.values()];
   }
 
-  /** Check whether a shell command violates built-in or owner never-run safety rails (used by both tool policy and command hooks). */
+  /** Says why a shell command is on GoodVibes' or the user's never-run list. Everything else goes on while a long script is read for that. */
+  checkNeverRunAside(command: string, workspaceRoot?: string, stop?: AbortSignal): Promise<string | undefined> {
+    return remembering(() => checkNeverRunAside(stop, this.customNeverRun, this.policyPackNeverRun, command, workspaceRoot));
+  }
+
+  /** The same at once. For what is short: everything else stands still until it is done. */
   checkNeverRun(
     command: string,
     workspaceRoot?: string,

@@ -18,6 +18,7 @@ import { pluginLinesAbove } from '../lib/plugin-ui-state.ts';
 import { applyPwaUpdate, promptPwaInstall, usePwaState } from '../lib/pwa.ts';
 import { mayDoEverything, type Rights } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { MOD_KEY } from '../lib/shortcut-registry.ts';
 import type { Destination } from './routes-and-cluster.ts';
 
 const AutonomySlider = lazy(() =>
@@ -75,7 +76,7 @@ export function AppTopbar(props: AppTopbarProps) {
         <button
           type="button"
           className="gv-icon-btn"
-          title="Toggle sidebar (Ctrl+B)"
+          title={`Toggle sidebar (${MOD_KEY}+B)`}
           aria-label="Toggle sidebar"
           onClick={onToggleSidebar}
         >
@@ -143,7 +144,7 @@ export function AppTopbar(props: AppTopbarProps) {
         <button
           type="button"
           className="gv-icon-btn gv-topbar-secondary"
-          title="Search and actions (Ctrl+K)"
+          title={`Search and actions (${MOD_KEY}+K)`}
           aria-label="Search and actions"
           onClick={onOpenPalette}
         >
@@ -152,7 +153,7 @@ export function AppTopbar(props: AppTopbarProps) {
         <button
           type="button"
           className="gv-icon-btn gv-topbar-secondary"
-          title="Files of this chat (Ctrl+Shift+A)"
+          title={`Files of this chat (${MOD_KEY}+Shift+A)`}
           aria-label="Files of this chat"
           onClick={onOpenArtifacts}
         >
@@ -185,7 +186,7 @@ export function AppTopbar(props: AppTopbarProps) {
         <button
           type="button"
           className={`gv-icon-btn ${inspectorOpen ? 'active' : ''}`}
-          title="Side panel (Ctrl+J)"
+          title={`Side panel (${MOD_KEY}+J)`}
           aria-label="Side panel"
           aria-pressed={inspectorOpen}
           onClick={onToggleInspector}

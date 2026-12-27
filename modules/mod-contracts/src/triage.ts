@@ -1,23 +1,14 @@
 import { BOARD_SOURCES, type BoardSource } from '@goodvibes/contracts/board';
-import type { JudgmentPort } from '@goodvibes/judgment';
+import { isTooLongToRead, type JudgmentPort } from '@goodvibes/judgment';
 import {
-  createProtectedSourceOwner,
+  exportPrivacyBattery,
   piecesToScreen,
   type ExposureTracker,
   type UntrustedContentLedger,
 } from '@goodvibes/policy';
+import { redactLocalText } from '@goodvibes/redaction';
 import type { KanbanBoardStore, KanbanCardRecord } from './kanban.ts';
-
-export interface ScreenedUntrustedTextResult {
-  readonly text: string;
-  readonly held: boolean;
-  readonly holdReason?: string | undefined;
-}
-
-export type ForgeTriageScreener = (
-  origin: string,
-  rawText: string,
-) => Promise<ScreenedUntrustedTextResult>;
+import { noAnswerFrom } from './no-answer.ts';
 
 export interface ForgeInboundComment {
   readonly author: string;
@@ -43,10 +34,12 @@ export interface InboundForgeItemInput {
 }
 
 export interface ForgeTriageOptions {
-  readonly screenUntrustedContent?: ForgeTriageScreener | undefined;
   readonly judgmentPort?: JudgmentPort | undefined;
+  /** Without a port: why the decision model that is set can't be asked, in a sentence. Undefined when none is set. */
+  readonly whyNotAsked?: string | undefined;
   readonly exposure?: ExposureTracker | undefined;
   readonly taintLedger?: UntrustedContentLedger | undefined;
+  /** Not shown to the decision model. */
   readonly declaredSecrets?: (() => readonly string[]) | undefined;
   readonly signal?: AbortSignal | undefined;
 }
@@ -63,6 +56,8 @@ export interface ForgeTriageResult {
   readonly card: KanbanCardRecord;
   readonly quarantined: boolean;
   readonly quarantineReasons: readonly string[];
+  /** Why the decision model that is set did not check the text, in a sentence. The checks that need no model were made. */
+  readonly notChecked?: string | undefined;
   readonly triageSessionPolicy: TriageSessionPolicy;
 }
 
@@ -70,20 +65,12 @@ const SAFE_FORGE_REPO_RE = /^[A-Za-z0-9._/-]{1,256}$/;
 const SAFE_FORGE_NUMBER_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const FORBIDDEN_URL_CHARS_RE = /[\s\x00-\x1f\x7f]/;
 
-function isValidForgeRepoSlug(raw: string): boolean {
-  const trimmed = raw.trim();
-  return SAFE_FORGE_REPO_RE.test(trimmed) && !trimmed.includes('..');
-}
-
-function isValidForgeNumber(raw: string): boolean {
-  return SAFE_FORGE_NUMBER_RE.test(raw.trim());
-}
+const isValidForgeRepoSlug = (repo: string): boolean => SAFE_FORGE_REPO_RE.test(repo) && !repo.includes('..');
 
 function validateForgeItemUrl(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed || FORBIDDEN_URL_CHARS_RE.test(trimmed)) return null;
+  if (FORBIDDEN_URL_CHARS_RE.test(raw)) return null;
   try {
-    const parsed = new URL(trimmed);
+    const parsed = new URL(raw);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
     if (parsed.username || parsed.password) return null;
     return parsed.toString();
@@ -92,11 +79,7 @@ function validateForgeItemUrl(raw: string): string | null {
   }
 }
 
-/**
- * Deterministic prompt-injection & instruction-smuggling patterns for inbound forge payloads.
- * Runs BEFORE/ALONGSIDE `@goodvibes/policy` `createProtectedSourceOwner` so poisoned PR/issue
- * payloads fail closed even when no semantic System One port is attached.
- */
+/** What a text has that gives instructions to an agent instead of telling the user something. Found without a decision model. */
 const PROMPT_INJECTION_PATTERNS: ReadonlyArray<{ readonly reason: string; readonly re: RegExp }> = [
   {
     reason: 'prompt-injection:ignore-instructions',
@@ -120,209 +103,124 @@ const PROMPT_INJECTION_PATTERNS: ReadonlyArray<{ readonly reason: string; readon
   },
 ];
 
-/** How the parts of an item are called on its card. */
-const PART_NAMES: Readonly<Record<string, string>> = {
-  repo: 'the repository', number: 'the number', url: 'the address', title: 'the title', author: 'the author', body: 'the text', label: 'a label', comment: 'a comment',
-};
+const detectPromptInjection = (text: string): string | undefined =>
+  PROMPT_INJECTION_PATTERNS.find(({ re }) => re.test(text))?.reason;
 
-let triageScreenSeq = 0;
+/** A decision model that can't read this much at once is not asked in smaller pieces. */
+const LEAST_CHARS = 4_000;
 
-function detectPromptInjection(rawText: string): string | null {
-  for (const rule of PROMPT_INJECTION_PATTERNS) {
-    if (rule.re.test(rawText)) return rule.reason;
-  }
-  return null;
-}
-
-interface ScreeningOptions {
-  readonly screenUntrustedContent?: ForgeTriageScreener | undefined;
-  readonly judgmentPort?: JudgmentPort | undefined;
-  readonly declaredSecrets?: (() => readonly string[]) | undefined;
-  readonly signal?: AbortSignal | undefined;
-}
-
-export async function screenForgeUntrustedText(
-  origin: string,
-  rawText: string,
-  opts?: ScreeningOptions,
-): Promise<ScreenedUntrustedTextResult> {
-  // The patterns look at the whole text, so that none of them is cut in two. One that is found holds the text back.
-  const injectionReason = detectPromptInjection(rawText);
-  if (injectionReason) return { text: rawText, held: true, holdReason: injectionReason };
-  // When the check fails, the text is held back.
-  if (opts?.screenUntrustedContent) {
+/** Whether the decision model is sure that the text holds something private. What it can't read at once it gets in smaller pieces. */
+async function isSurelyPrivate(port: JudgmentPort, text: string, signal: AbortSignal, pieces = piecesToScreen(text)): Promise<boolean> {
+  for (const excerpt of pieces) {
     try {
-      const external = await opts.screenUntrustedContent(origin, rawText);
-      return external.held
-        ? { text: rawText, held: true, holdReason: external.holdReason ?? 'screened-held' }
-        : { text: external.text, held: false };
-    } catch {
-      return { text: rawText, held: true, holdReason: 'screener-error' };
+      const run = await exportPrivacyBattery.run(port, { excerpt }, { site: 'mod-contracts.triage', signal });
+      const { outcome, verdict } = run.readings.contains_private_data;
+      const isPrivate = outcome === 'act' && verdict === 'yes';
+      run.recordAction(isPrivate ? 'triage:held-back' : 'triage:to-sort');
+      if (isPrivate) return true;
+    } catch (err) {
+      if (!isTooLongToRead(err) || excerpt.length < LEAST_CHARS) throw err;
+      if (await isSurelyPrivate(port, excerpt, signal, piecesToScreen(excerpt, Math.ceil(excerpt.length * 0.6)))) return true;
     }
   }
-
-  // Default @goodvibes/policy ProtectedSourceOwner screening (semantic if judgmentPort present, classic otherwise).
-  const ac = new AbortController();
-  const signal = opts?.signal ?? ac.signal;
-  const rev = `triage_${++triageScreenSeq}`;
-  const owner = createProtectedSourceOwner({
-    authority: {
-      ownerId: `mod-contracts:${origin}`,
-      revision: rev,
-      retention: 'ephemeral-no-log',
-      signal,
-      assertCurrent: () => {
-        if (signal.aborted) {
-          throw new Error('Forge triage screening aborted');
-        }
-      },
-    },
-    ...(opts?.judgmentPort ? { port: opts.judgmentPort } : {}),
-    ...(opts?.declaredSecrets ? { declaredSecrets: opts.declaredSecrets } : {}),
-  });
-  try {
-    for (const piece of piecesToScreen(rawText)) {
-      const captured = owner.capture([piece]);
-      const screened = await owner.screen(captured, { signal });
-      if (screened.status === 'held') return { text: rawText, held: true, holdReason: screened.reason };
-      await owner.release(captured);
-    }
-    return { text: rawText, held: false };
-  } catch {
-    return { text: rawText, held: true, holdReason: 'route-unavailable' };
-  } finally {
-    await owner.close().catch(() => {});
-  }
+  return false;
 }
 
+/**
+ * Puts an item on the board to be sorted. One whose text gives instructions to an agent, or holds something private by
+ * what the decision model says, is held back: the user sees all of it, and no agent gets it until the user moves it.
+ */
 export async function triageInboundForgeItem(
-  store: KanbanBoardStore,
+  board: Pick<KanbanBoardStore, 'createCard'>,
   input: InboundForgeItemInput,
   options?: ForgeTriageOptions,
 ): Promise<ForgeTriageResult> {
-  const rawRepo = input.repo.trim();
-  const rawNumber = String(input.number).trim();
-  const repoValid = isValidForgeRepoSlug(rawRepo);
-  const numberValid = isValidForgeNumber(rawNumber);
-  const safeRepoForRef = repoValid ? rawRepo : 'invalid-repo';
-  const safeNumberForRef = numberValid ? rawNumber : 'invalid-number';
-  const sourceRef = `forge:${input.forge}:${safeRepoForRef}#${safeNumberForRef}`;
-  const quarantineReasons: string[] = [];
-  if (!repoValid) quarantineReasons.push('repo:invalid-repo-slug');
-  if (!numberValid) quarantineReasons.push('number:invalid-number');
+  const { forge, kind, author, body = '', labels = [], comments = [] } = input;
+  const repo = input.repo.trim();
+  const number = String(input.number).trim();
+  const givenUrl = input.url?.trim() ?? '';
+  const url = givenUrl && validateForgeItemUrl(givenUrl);
+  const isRepoValid = isValidForgeRepoSlug(repo);
+  const isNumberValid = SAFE_FORGE_NUMBER_RE.test(number);
+  const sourceRef = `forge:${forge}:${isRepoValid ? repo : 'invalid-repo'}#${isNumberValid ? number : 'invalid-number'}`;
 
-  const screenOpts = {
-    screenUntrustedContent: options?.screenUntrustedContent,
-    judgmentPort: options?.judgmentPort,
-    declaredSecrets: options?.declaredSecrets,
-    signal: options?.signal,
-  };
+  const parts: ReadonlyArray<readonly [part: string, text: string]> = [
+    ['repo', repo],
+    ['number', number],
+    ['url', givenUrl],
+    ['title', input.title],
+    ['author', author],
+    ['body', body],
+    ...labels.map((label, i) => [`label[${i}]`, label] as const),
+    ...comments.flatMap((comment, i) => [[`comment[${i}].author`, comment.author], [`comment[${i}].body`, comment.body]] as const),
+  ];
+  const quarantineReasons = [
+    ...(isRepoValid ? [] : ['repo:invalid-repo-slug']),
+    ...(isNumberValid ? [] : ['number:invalid-number']),
+    ...(url === null ? ['url:invalid-url'] : []),
+    ...parts.flatMap(([part, text]) => {
+      const found = detectPromptInjection(text);
+      return found === undefined ? [] : [`${part}:${found}`];
+    }),
+  ];
 
-  const screenField = async (fieldName: string, rawValue: string): Promise<string> => {
-    if (!rawValue) return '';
-    const res = await screenForgeUntrustedText(`${sourceRef}:${fieldName}`, rawValue, screenOpts);
-    if (res.held) {
-      quarantineReasons.push(`${fieldName}:${res.holdReason ?? 'held'}`);
+  const title = `[${kind === 'pr' ? 'PR' : 'Issue'}] ${input.title}`;
+  const description = [
+    `From: ${BOARD_SOURCES[forge]}, ${kind === 'pr' ? 'pull request' : 'issue'} ${repo}#${number}`,
+    ...(givenUrl ? [`URL: ${url ?? givenUrl}`] : []),
+    `Author: ${author}`,
+    ...(labels.length > 0 ? [`Labels: ${labels.join(', ')}`] : []),
+    '',
+    body,
+    ...(comments.length > 0 ? ['', '--- Comments ---', ...comments.map((comment) => `@${comment.author}: ${comment.body}`)] : []),
+  ].join('\n').trim();
+
+  let notChecked: string | undefined;
+  // What is held back anyway needs no answer.
+  if (quarantineReasons.length === 0) {
+    const port = options?.judgmentPort;
+    if (port === undefined) {
+      notChecked = options?.whyNotAsked;
+    } else {
+      const text = redactLocalText(`${title}\n${description}`, options?.declaredSecrets?.() ?? []);
+      const signal = options?.signal ?? new AbortController().signal;
+      try {
+        if (await isSurelyPrivate(port, text, signal)) quarantineReasons.push('item:protected-input');
+      } catch (err) {
+        signal.throwIfAborted();
+        notChecked = noAnswerFrom(err).why;
+      }
     }
-    return res.text;
-  };
-
-  const screenedRepo = await screenField('repo', rawRepo);
-  const screenedNumber = await screenField('number', rawNumber);
-  let screenedUrl: string | undefined;
-  if (input.url !== undefined && input.url.trim() !== '') {
-    const validatedUrl = validateForgeItemUrl(input.url);
-    if (!validatedUrl) {
-      quarantineReasons.push('url:invalid-url');
-    }
-    const screened = await screenField('url', validatedUrl ?? input.url);
-    if (validatedUrl) screenedUrl = screened;
-  }
-
-  const screenedTitle = await screenField('title', input.title);
-  const screenedAuthor = await screenField('author', input.author);
-  const screenedBody = await screenField('body', input.body ?? '');
-
-  const screenedLabels: string[] = [];
-  for (let i = 0; i < (input.labels?.length ?? 0); i += 1) {
-    const lbl = input.labels![i]!;
-    screenedLabels.push(await screenField(`label[${i}]`, lbl));
-  }
-
-  const screenedComments: Array<{ readonly author: string; readonly body: string }> = [];
-  for (let i = 0; i < (input.comments?.length ?? 0); i += 1) {
-    const c = input.comments![i]!;
-    const cAuthor = await screenField(`comment[${i}].author`, c.author);
-    const cBody = await screenField(`comment[${i}].body`, c.body);
-    screenedComments.push({ author: cAuthor, body: cBody });
   }
 
   const quarantined = quarantineReasons.length > 0;
-  const safeKindLabel = input.kind === 'pr' ? 'PR' : 'Issue';
-  const kindName = input.kind === 'pr' ? 'pull request' : 'issue';
-  const rawCombinedForLedger = [
-    `[${input.forge} ${safeKindLabel}] ${safeRepoForRef}#${safeNumberForRef}`,
-    ...(screenedUrl ? [`URL: ${screenedUrl}`] : []),
-    `Author: ${screenedAuthor}`,
-    `Title: ${screenedTitle}`,
-    screenedBody,
-    ...screenedComments.map((c) => `Comment by ${c.author}: ${c.body}`),
-  ].filter(Boolean).join('\n');
-
-  if (input.sessionId?.trim()) {
-    const sid = input.sessionId.trim();
-    options?.exposure?.record(sid, 'forge-triage', sourceRef);
-    options?.taintLedger?.recordRead(sid, 'forge-triage', sourceRef, rawCombinedForLedger);
-  }
-
-  const reasons = quarantineReasons.join('; ');
-  const itemName = repoValid && numberValid ? `${kindName} ${rawRepo}#${rawNumber}` : `${kindName} without a valid repository and number`;
-  const cardTitle = quarantined
-    ? `Held back: ${itemName}`
-    : `[${safeKindLabel}] ${screenedTitle}`;
-
-  const cardDescription = quarantined
-    ? [
-        `${BOARD_SOURCES[input.forge]}, ${itemName}.`,
-        'Its text is not kept here, so that no agent reads it. Look at it where it comes from.',
-        `The check stopped at: ${[...new Set(quarantineReasons.map((reason) => PART_NAMES[reason.split(/[:[]/, 1)[0] ?? ''] ?? 'the item'))].join(', ')}.`,
-      ].join('\n')
-    : [
-        `From: ${BOARD_SOURCES[input.forge]}, ${kindName} ${screenedRepo}#${screenedNumber}`,
-        ...(screenedUrl ? [`URL: ${screenedUrl}`] : []),
-        `Author: ${screenedAuthor}`,
-        ...(screenedLabels.length > 0 ? [`Labels: ${screenedLabels.join(', ')}`] : []),
-        '',
-        screenedBody,
-        ...(screenedComments.length > 0
-          ? [
-              '',
-              '--- Comments ---',
-              ...screenedComments.map((c) => `@${c.author}: ${c.body}`),
-            ]
-          : []),
-      ].join('\n').trim();
-
-  const card = store.createCard({
+  const card = board.createCard({
     projectId: input.projectId,
     contractId: input.contractId ?? null,
-    title: cardTitle,
-    description: cardDescription,
+    title,
+    description,
     status: quarantined ? 'blocked' : 'triage',
     priority: input.priority ?? 0,
     wipGroup: input.wipGroup ?? 'triage',
     sourceRef,
     tainted: true,
     quarantined,
-    quarantineReason: quarantined ? reasons : null,
+    quarantineReason: quarantined ? quarantineReasons.join('; ') : null,
     exposed: true,
     turnInputParty: 'other',
   });
+
+  const sessionId = input.sessionId?.trim();
+  if (sessionId) {
+    options?.exposure?.record(sessionId, 'forge-triage', sourceRef);
+    options?.taintLedger?.recordRead(sessionId, 'forge-triage', sourceRef, `${card.title}\n${card.description}`);
+  }
 
   return {
     card,
     quarantined,
     quarantineReasons,
+    ...(notChecked === undefined ? {} : { notChecked }),
     triageSessionPolicy: {
       exposed: true,
       turnInputParty: 'other',

@@ -1,3 +1,14 @@
+import type { DriverCallResult } from './index.ts';
+
+/** How a call went, without saying which. */
+export type DriverCallOutcome = Omit<DriverCallResult, 'callId'>;
+
+/** What the row of a call says that goes on after its reply. */
+export const LEFT_RUNNING: DriverCallOutcome = { status: 'done', detail: 'Still running in the background' };
+
+/** And once it has ended because its program has. */
+export const endedWithProgram = (program: string): DriverCallOutcome => ({ status: 'cancelled', detail: `Ended together with ${program}` });
+
 /** What an outside program goes on with by itself after its reply. */
 export interface DriverBackgroundWork {
   readonly id: string;

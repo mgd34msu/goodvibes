@@ -58,6 +58,7 @@ import {
   type ParsedCliArgs,
 } from '../cli-args.ts';
 import type { CliMultiHostController, RemovalByHost } from '../cli-hosts.ts';
+import type { Closing } from '../closing.ts';
 import {
   PARAMETERIZED_SLASH_COMMANDS,
   redactCommandLineForHistory,
@@ -103,13 +104,13 @@ import {
   SIGN_IN_ITEM,
 } from '../program-models.ts';
 import { findFilesHere, withMentionedFiles, writeFilesOf, type FilePage } from '../mentioned-files.ts';
-import { sendMessage, stopSending, unansweredMessage, type MessageHooks } from '../send-message.ts';
+import { sendMessage, stopSending, unansweredMessage, wasSentHere, type MessageHooks } from '../send-message.ts';
 import { placeOfSession, type StartedIn } from '../session-folder.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
 import type { TakenBackMessages } from '../taken-back.ts';
 import { otherMessagesText } from '../tree-and-checkpoints.ts';
 import { InlineViewportRenderer, sanitizeTerminalPlainText } from '../tui/accessible.ts';
-import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
+import { plainLines, sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
 import { createPasteBurstGuard, trackPasteFloodGuard } from '../tui/composer.ts';
 import { describeChangesError, listChangedFiles } from '../tui/git-changes.ts';
 import { emitToolResultImages, type InlineImagePayload } from '../tui/inline-images.ts';
@@ -219,6 +220,8 @@ export interface InlineReplSessionInput {
   readonly typedLines?: TypedLines | undefined;
   /** Told what the window can do as long as nobody uses it. */
   readonly onOpen?: ((window: OpenedWindow) => void) | undefined;
+  /** Begins when the chat is closed. */
+  readonly closing: Closing;
 }
 
 export async function runInlineReplSession(input: InlineReplSessionInput): Promise<number> {
@@ -243,6 +246,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     commands,
     slashMap,
     persistedHistory,
+    closing,
   } = input;
   /** Whether what was written last has ended its line. */
   let isAtLineStart = true;
@@ -469,6 +473,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     }
   };
   let repaintPromptFn: (() => void) | null = null;
+  let inChatSince = performance.now();
+  /** The replies printed as they came, and the messages printed whole. */
+  const printedMessages = new Set<string>();
   /** So many commands are changing which messages the chat shows, and say it themselves. */
   let sayingItself = 0;
   /** What is said about a message that is not in the conversation at once. */
@@ -525,6 +532,14 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       return;
     }
+    if (env.event.type === 'purchases.updated') {
+      const { bankAsks } = env.event;
+      // Its own chat says it itself.
+      if (!bankAsks || bankAsks.sessionId === state.activeSessionId) return;
+      writeInline(`\n${sanitizeDisplayText(bankAsks.text)}\n`);
+      repaintPromptFn?.();
+      return;
+    }
     if (env.event.type === 'secret_prompt.requested') {
       const { prompt } = env.event;
       if (prompt.status !== 'pending' || requestsShown.has(prompt.id) || !secretPromptIn([prompt], state.activeSessionId)) return;
@@ -555,7 +570,26 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (!inlineTurnActive) writeInline('\n');
       writeFiles(env.event.attachments);
       if (!inlineTurnActive) repaintPromptFn?.();
+    } else if (env.event.type === 'message.upserted') {
+      const { message } = env.event;
+      // Both times are those of the computer the service is on.
+      const isNew = env.ts - message.createdAt < performance.now() - inChatSince;
+      if (!isNew || message.deliveryState === 'streaming' || message.ownTurn || message.isSummary || printedMessages.has(message.id)) return;
+      if (message.role === 'user' && wasSentHere(activeClient, message)) return;
+      const text = stripDangerousAnsi(shownMessage(message)).trim();
+      if (!text && !message.attachments?.length) return;
+      printedMessages.add(message.id);
+      const begun = mdStream.flush();
+      if (begun) writeInline(begun);
+      if (message.role === 'assistant') {
+        writeInline(`\n${renderMarkdownAnsi(text, theme, undefined, { accessible: inlineAccessible, inlineImages: false })}\n`);
+      } else {
+        writeInline(`\n${message.role === 'user' ? `${ansiWrap(theme.muted, 'You wrote elsewhere:')}\n` : ''}${plainLines(text).join('\n')}\n`);
+      }
+      writeFiles(message.attachments);
+      if (!inlineTurnActive) repaintPromptFn?.();
     } else if (env.event.type === 'turn.started') {
+      printedMessages.add(env.event.assistantMessageId);
       activeTools.clear();
       streamedRawTurn = false;
       inlineTurnActive = true;
@@ -576,6 +610,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     } else if (env.event.type === 'turn.delta') {
       inlineTurnActive = true;
       streamedRawTurn = true;
+      printedMessages.add(env.event.assistantMessageId);
       const rendered = mdStream.push(env.event.delta);
       if (rendered) writeInline(rendered);
     } else if (env.event.type === 'turn.tool_call') {
@@ -1375,6 +1410,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         activeTools.clear();
         inlineDeltaDedup.reset();
         mdStream.reset();
+        inChatSince = performance.now();
         renderWaitingRequests();
       },
       getTheme: () => getEffectiveTheme(),
@@ -2096,7 +2132,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       const st = activeClient.getState();
       const cur = st.sessions.find((s) => s.id === state.activeSessionId);
-      if (cur?.status === 'running' || cur?.status === 'waiting_approval' || Boolean(cur?.activeTurnId)) {
+      // A reply goes on when its chat is closed
+      if (!closing.hasBegun && (cur?.status === 'running' || cur?.status === 'waiting_approval' || cur?.activeTurnId)) {
         void activeClient.call('turn.cancel', { sessionId: state.activeSessionId }).catch((err: unknown) => {
           writeInlineErr(`\n${failedLine('The reply could not be stopped', err)}`);
           safePrompt();
@@ -2259,6 +2296,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       stopFollowingCommits();
       stopNotingFailedModules();
       process.stdin.off('keypress', onKeypress);
+      closing.begin();
       rl.off('SIGINT', onSigint);
       process.off('SIGINT', onSigint);
       process.off('SIGTERM', onSigterm);
@@ -2383,7 +2421,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       lineAsked?.take(undefined);
       // The hidden field of `--accessible` reads by itself.
       if (typedSecret) runningCommand?.abort();
-      if (isTyped) leave();
+      if (isTyped) {
+        leave();
+        closing.begin();
+        void closing.stopped.then(finishLoop);
+      }
       if (pendingAccessibleLineResolver) {
         const resolve = pendingAccessibleLineResolver;
         pendingAccessibleLineResolver = null;

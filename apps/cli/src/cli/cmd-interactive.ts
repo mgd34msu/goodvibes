@@ -29,6 +29,7 @@ import {
   type createSwitchableGoodVibesClient,
   type RemovalByHost,
 } from '../cli-hosts.ts';
+import type { Closing } from '../closing.ts';
 import {
   buildSlashCommandMap,
   createBuiltinSlashCommands,
@@ -102,6 +103,8 @@ export interface RunInteractiveCliSessionInput {
   readonly typedLines?: TypedLines | undefined;
   /** Moves the window to the default host when that answers in time. */
   readonly followDefaultHost?: ((window: WindowBeforeHost) => Promise<void>) | undefined;
+  /** Begins when the chat is closed. */
+  readonly closing: Closing;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }
@@ -741,6 +744,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       }),
       onRemovedByHost,
       ...(parsed.sshTarget ? {} : { usageMachines: () => usageMachines.list() }),
+      closing: input.closing,
     });
     if (noteAfterExit) out(noteAfterExit);
     return 0;
@@ -776,6 +780,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       typedAhead: input.typedAhead?.handOver(),
       typedLines: input.typedLines,
       onOpen: followDefaultHost,
+      closing: input.closing,
     });
   } finally {
     stopNotingRemovals();

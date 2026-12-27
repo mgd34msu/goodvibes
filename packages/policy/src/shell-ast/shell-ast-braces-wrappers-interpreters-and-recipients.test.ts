@@ -44,8 +44,12 @@ describe('shell-ast braces, named-fd redirects, lexing, wrappers, interpreters, 
     const rmArgBrace = walkShellCommand('rm {-rf,/etc}', { cwd: root });
     expect(rmArgBrace.programs.some((p) => p.program === 'rm' && p.args.includes('-rf') && p.args.includes('/etc'))).toBe(true);
 
-    const capped = walkShellCommand('echo {1..100}', { cwd: root });
-    expect(capped.unreadReasons.length).toBeGreaterThan(0);
+    const long = walkShellCommand('rm {1..100}', { cwd: root });
+    expect(long.unreadReasons).toEqual([]);
+    expect(long.programs[0]?.args.length).toBe(100);
+
+    const tooMany = walkShellCommand(`rm ${'{a,b}'.repeat(14)}`, { cwd: root });
+    expect(tooMany.unreadReasons.length).toBeGreaterThan(0);
 
     const dynBrace = walkShellCommand('{$CMD,arg}', { cwd: root });
     expect(dynBrace.unreadReasons.length).toBeGreaterThan(0);

@@ -36,6 +36,26 @@ const nameOf = ({ protocol, host, path }: SignInFor): string => `${protocol}://$
 
 export const ONLY_NAMED = 'GoodVibes signs in for a command only to the repositories that the remotes of this project name, and to read also to its submodules on the same server and to what "git clone" or "git submodule add" in the command names.';
 
+const start = (argv: readonly string[], env: Readonly<Record<string, string>>, input: string): Bun.Subprocess<Uint8Array, 'pipe', 'pipe'> =>
+  Bun.spawn([...argv], { cwd: '/', env: { ...env }, stdin: Buffer.from(input), stdout: 'pipe', stderr: 'pipe', detached: true });
+
+const end = (proc: Bun.Subprocess): void => { try { process.kill(-proc.pid, 'SIGKILL'); } catch { /* It has ended. */ } };
+
+/** What a program of the person says that they use from this folder. Empty when it fails. `work` is an empty folder for it. */
+export async function runAsPerson(argv: readonly string[], folder: string, work: string, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted();
+  const proc = start(argv, environmentOfPerson(personIn(folder), work), '');
+  const stop = (): void => end(proc);
+  signal?.addEventListener('abort', stop, { once: true });
+  try {
+    const [out, , code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    signal?.throwIfAborted();
+    return code === 0 ? out : '';
+  } finally {
+    signal?.removeEventListener('abort', stop);
+  }
+}
+
 export class CommandAccess {
   /** Whoever has it speaks for the command. */
   readonly token = randomBytes(32).toString('hex');
@@ -48,7 +68,8 @@ export class CommandAccess {
   private submodules: readonly ServerRepository[] | undefined;
   private readonly signIns = new Map<string, Promise<SignIn | string>>();
   private readonly secrets = new Set<string>();
-  private readonly said = new Set<string>();
+  /** For the person or the agent, for the end of the command. */
+  readonly said = new Set<string>();
   private readonly pushes = new Map<string, ServerRepository>();
   private readonly environments = new Map<string, Record<string, string>>();
   private folder: string | undefined;
@@ -58,6 +79,8 @@ export class CommandAccess {
     readonly repositories: CommandRepositories,
     /** The permission check has seen a push in the command. */
     readonly mayPush: boolean,
+    /** GoodVibes has started it for itself, and not for an agent. */
+    readonly isOwn = false,
   ) {}
 
   /** The first repository that fits, and rather one that can be pushed to. */
@@ -137,13 +160,13 @@ export class CommandAccess {
 
   /** Starts a program of the person outside of the sandbox. Which one is never up to the command. */
   start(argv: readonly string[], folder: string, input: string, env: Readonly<Record<string, string>> = {}): Bun.Subprocess<Uint8Array, 'pipe', 'pipe'> {
-    return Bun.spawn([...argv], { cwd: '/', env: { ...this.environmentFor(folder), ...env }, stdin: Buffer.from(input), stdout: 'pipe', stderr: 'pipe', detached: true });
+    return start(argv, { ...this.environmentFor(folder), ...env }, input);
   }
 
   private async askGit(what: 'fill' | 'approve' | 'reject', folder: string, about: string): Promise<{ readonly out: string; readonly said: string; readonly isDone: boolean }> {
     const proc = this.start(['git', 'credential', what], folder, about);
     // Only the question has to end with the command.
-    const stop = (): void => { try { process.kill(-proc.pid, 'SIGKILL'); } catch { /* It has ended. */ } };
+    const stop = (): void => end(proc);
     if (what === 'fill') this.signal.addEventListener('abort', stop, { once: true });
     try {
       const [out, said, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);

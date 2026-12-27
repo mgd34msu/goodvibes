@@ -172,6 +172,8 @@ export interface BuildHardenedGitEnvOptions {
   readonly allowGitIndexFile?: boolean | undefined;
   /** For a run that reaches a remote over HTTPS. */
   readonly allowHttpsProtocol?: boolean | undefined;
+  /** For one that reaches a remote over SSH. */
+  readonly allowSshProtocol?: boolean | undefined;
 }
 
 /**
@@ -195,10 +197,11 @@ export function buildHardenedGitEnv(
     }
   }
   out['GIT_TERMINAL_PROMPT'] = '0';
+  const protocols = [...(options?.allowHttpsProtocol ? ['https'] : []), ...(options?.allowSshProtocol ? ['ssh'] : [])];
   // The settings of the computer can say how servers are reached from here.
-  if (options?.allowHttpsProtocol !== true || isWithoutSystemGitSettings(process.env)) out['GIT_CONFIG_NOSYSTEM'] = '1';
+  if (protocols.length === 0 || isWithoutSystemGitSettings(process.env)) out['GIT_CONFIG_NOSYSTEM'] = '1';
   out['GIT_ASKPASS'] = 'true';
-  out['GIT_ALLOW_PROTOCOL'] = options?.allowHttpsProtocol === true ? 'https' : '';
+  out['GIT_ALLOW_PROTOCOL'] = protocols.join(':');
   out['GIT_NO_LAZY_FETCH'] = '1';
   // Some of what Git says is read here, and all of it stands between texts in English.
   out['LANGUAGE'] = 'C';
@@ -1020,7 +1023,7 @@ export function waysOfItsOwn(folder: string, ways: readonly WayToServer[]): read
 
 /** What the settings of the person and of the computer say about the way to servers, each byte as one character, and the files that they name. */
 export function waysOfPerson(folder: string): { readonly text: string; readonly files: readonly string[] } {
-  const ways = everyGitSetting(folder).filter(({ key }) => /^(?:http\.|remote\.[^]*\.proxy$)/.test(key));
+  const ways = everyGitSetting(folder).filter(({ key }) => /^(?:http\.|remote\.[^]*\.proxy$|url\.[^]*\.(?:push)?insteadof$)/.test(key));
   const files = ways.flatMap(({ key, value }) =>
     (value && /\.(?:proxy)?ssl(?:cainfo|capath|cert|key)$/.test(key) ? [Buffer.from(value, 'latin1').toString().replace(/^~(?=\/)/, process.env['HOME']?.trim() || homedir())] : []));
   return { text: ways.map(({ key, value }) => lineFor(key, value)).join(''), files: files.filter((file) => isAbsolute(file)) };

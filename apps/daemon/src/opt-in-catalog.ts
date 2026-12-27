@@ -510,6 +510,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly exposure: ExposureTracker;
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+  /** Why the decision model that is set gives no answer, one of `JUDGMENT_FAILURE_REASONS`. Undefined while it answers, and when none is set. */
+  readonly whyModelFails?: (() => string | undefined) | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly secretPort?: (KeyPlaces & {
@@ -632,7 +634,9 @@ export function createDefaultOptInCatalog(deps: {
   /** Settles which of the user's machines answers a chat that several have set up. */
   readonly messageSharing?: import('@goodvibes/mod-channels').MessageSharing | undefined;
   readonly screenUntrustedContent?: ((origin: string, rawText: string) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>) | undefined;
-  readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
+  /** Says why a command is never run. `stop` ends a check that takes long, and then the command isn't run. */
+  readonly isNeverRun?: ((command: string, workspaceRoot?: string, stop?: AbortSignal) => Promise<string | undefined>) | undefined;
+  readonly isProgramNeverRun?: ((path: string) => boolean) | undefined;
   readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   readonly requireOsContainment?: (() => boolean) | undefined;
   /** What the user's own hooks and triggers have as `/tmp`, see `sessionFolder`. Undefined where nothing may be written. */
@@ -865,9 +869,6 @@ export function createDefaultOptInCatalog(deps: {
     : undefined;
   const resolveBrowserSecretAsync = browserSecretPort
     ? createBrowserSecretResolverAsync(browserSecretPort)
-    : undefined;
-  const isBrowserNeverRun = deps.isNeverRun
-    ? (command: string): boolean => Boolean(deps.isNeverRun!(command))
     : undefined;
   // Labels saved memories and skill proposals as coming from outside. Nothing is allowed or refused by it.
   const holdsOutsideText = (sessionId: string): boolean =>
@@ -1198,12 +1199,12 @@ export function createDefaultOptInCatalog(deps: {
         runsWithoutAsking: deps.runsWithoutAsking,
         cardFieldGuard,
         startBrowserWhenNeeded: true,
-        ...(isBrowserNeverRun ? { isNeverRun: isBrowserNeverRun } : {}),
+        isNeverRun: deps.isProgramNeverRun,
       }), {
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
-        ...(isBrowserNeverRun ? { isNeverRun: isBrowserNeverRun } : {}),
+        isNeverRun: deps.isProgramNeverRun,
         taintLedger: deps.taintLedger,
         onReady: (b) => {
           activeBrowser = b;
@@ -2020,10 +2021,10 @@ export function createDefaultOptInCatalog(deps: {
         allowWorktreeProvisioning: deps.allowWorktreeProvisioning ?? (() => !isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())),
         requireOsContainment: deps.requireOsContainment,
         judgmentPort: deps.judgmentPort,
+        whyModelFails: deps.whyModelFails,
         hasDecisionId: deps.hasDecisionId,
         isNonOwnerSession: deps.isNonOwnerSession,
         getSessionProjectId: deps.getSessionProjectId,
-        screenUntrustedContent: deps.screenUntrustedContent,
         exposure: deps.exposure,
         taintLedger: deps.taintLedger,
         declaredSecrets: deps.getExtraSecrets,

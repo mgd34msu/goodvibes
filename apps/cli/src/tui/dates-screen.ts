@@ -206,7 +206,7 @@ class DatesScreen extends PagesScreen<Page> {
       id: date.id, label: date.title, detail: OCCASION_KINDS[date.kind], right: occasionDay(date), run: () => this.openDatePage(date),
     }));
     const plans = (all?.plans ?? []).map((plan): Row => ({
-      id: plan.id, label: plan.title, detail: plan.destination, right: planDays(plan), run: () => this.open({ at: 'plan', plan }),
+      id: plan.id, label: plan.title, detail: [planDays(plan), plan.destination].filter(Boolean).join(' · '), run: () => this.open({ at: 'plan', plan }),
     }));
     return {
       title: '',

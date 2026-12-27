@@ -11,6 +11,7 @@ import {
 import { Pace, readIntoRoom, stopOfPluginCall, stopsOfPlugin, Turns, weightOf, type PluginHostCall } from './host-calls.ts';
 import { getActivePluginWorkspaceRoot } from './workspace-context.ts';
 import { FORBIDDEN_DUMP_KEYS, NotPassedOnError } from '../quickjs-values.ts';
+import { textOfValue } from '../script-texts.ts';
 import type { QuickJsVmSession } from './quickjs-bridge.ts';
 import {
   PluginTierRefusalError,
@@ -298,10 +299,10 @@ export function attachPluginHostApis(
     });
   };
 
-  /** What the plugin shows: a text whole, and of anything else what it says about itself. */
+  /** What the plugin shows. A text is whole. */
   const textOf = (valueH: QuickJSHandle | undefined, what: string): string => {
     if (!valueH) return '';
-    return ctx.typeof(valueH) === 'string' ? vm.takeText(valueH, what) : String(vm.dumpVm(valueH) ?? '');
+    return ctx.typeof(valueH) === 'string' ? vm.takeText(valueH, what) : textOfValue(vm.dumpVm(valueH) ?? '');
   };
   const keyOf = (keyH: QuickJSHandle | undefined, what: string): string => {
     const key = textOf(keyH, what);
@@ -395,7 +396,7 @@ export function attachPluginHostApis(
     bridgeQuestion('select', undefined, (promptH, choicesH, optionsH) => {
       const prompt = promptOf(promptH);
       const given = choicesH ? vm.takeSent(choicesH, 'The list of choices') : undefined;
-      const choices = Array.isArray(given) ? given.map(String) : [];
+      const choices = Array.isArray(given) ? given.map(textOfValue) : [];
       return { prompt, choices, optionsH, ask: (call) => options.host?.ui?.select?.(prompt, choices, call) };
     });
     bridgeQuestion('confirm', false, (promptH, optionsH) => {

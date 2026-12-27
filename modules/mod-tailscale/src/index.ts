@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { defineModule, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, RefusedError } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
-import { ensurePrivateSafeTmpCwd, KeptInMemory, runContained } from '@goodvibes/sandbox';
+import { ensurePrivateSafeTmpCwd, findTailscale, KeptInMemory, runContained, TAILSCALE_ENV } from '@goodvibes/sandbox';
 
 export interface TailscalePeer {
   readonly id: string;
@@ -101,9 +101,12 @@ const hostOf = (hostPort: string): string => hostPort.slice(0, hostPort.lastInde
  */
 async function servedIn(config: Record<string, unknown>, host: () => Promise<string>): Promise<Served[]> {
   const nested = ['Foreground', 'Services'].flatMap((kind) => Object.keys(fieldsOf(config[kind])).map((name) => [kind, name] as const));
-  const all = [await servedInPart(config, [], host)];
+  // The internet gets in at an address when one part says so, also to what another part has open there.
+  const funnels = [config, ...Object.values(fieldsOf(config['Foreground']))].map((part) => fieldsOf(fieldsOf(part)['AllowFunnel']));
+  const isPublic = (hostPort: string): boolean => funnels.some((funnel) => funnel[hostPort] === true);
+  const all = [await servedInPart(config, [], isPublic, host)];
   for (const [kind, name] of nested) {
-    all.push(await servedInPart(fieldsOf(fieldsOf(config[kind])[name]), [kind, name], async () => {
+    all.push(await servedInPart(fieldsOf(fieldsOf(config[kind])[name]), [kind, name], isPublic, async () => {
       const own = await host();
       return kind === 'Services' ? `${name.replace(/^svc:/, '')}${own.replace(/^[^.]*/, '')}` : own;
     }));
@@ -111,9 +114,18 @@ async function servedIn(config: Record<string, unknown>, host: () => Promise<str
   return all.flat();
 }
 
-async function servedInPart(config: Record<string, unknown>, within: readonly string[], host: () => Promise<string>): Promise<Served[]> {
+const isInTerminal = ({ within }: Served): boolean => within[0] === 'Foreground';
+
+/** Those that answer now: as long as a command in a terminal has a port, nothing that stays open by itself answers there. */
+function answering(all: readonly Served[]): Served[] {
+  const inTerminals = new Set(all.filter(isInTerminal).map(({ hostPort }) => hostPort));
+  return all.filter(({ within, hostPort }) => within.length > 0 || !inTerminals.has(hostPort));
+}
+
+async function servedInPart(
+  config: Record<string, unknown>, within: readonly string[], isPublic: (hostPort: string) => boolean, host: () => Promise<string>,
+): Promise<Served[]> {
   const ports = fieldsOf(config['TCP']);
-  const funnel = fieldsOf(config['AllowFunnel']);
   const pages = Object.entries(fieldsOf(config['Web'])).flatMap(([hostPort, site]) => {
     const port = portOf(hostPort);
     const scheme = fieldsOf(ports[port])['HTTP'] === true ? 'http' : 'https';
@@ -124,7 +136,7 @@ async function servedInPart(config: Record<string, unknown>, within: readonly st
         opening: {
           address: new URL(proxy ? path.replace(/\/?$/, '/') : path, `${scheme}://${hostPort}`).href,
           leadsTo: redactLocalText(leadsTo),
-          isPublic: funnel[hostPort] === true,
+          isPublic: isPublic(hostPort),
         },
         off: ['serve', `--${scheme}=${port}`, `--set-path=${path}`, 'off'],
         within,
@@ -140,7 +152,7 @@ async function servedInPart(config: Record<string, unknown>, within: readonly st
   if (forwards.length === 0) return pages;
   const name = await host();
   return [...pages, ...forwards.map(({ port, target, flag }): Served => ({
-    opening: { address: `${name}:${port}`, leadsTo: redactLocalText(target), isPublic: funnel[`${name}:${port}`] === true },
+    opening: { address: `${name}:${port}`, leadsTo: redactLocalText(target), isPublic: isPublic(`${name}:${port}`) },
     off: ['serve', `--${flag}=${port}`, 'off'],
     within,
     hostPort: `${name}:${port}`,
@@ -170,7 +182,7 @@ function findActiveFunnelTargetsForPort(raw: unknown, httpsPort: number): string
   }
   const active: string[] = [];
   const visited = new Set<object>();
-  const inspectServeConfig = (obj: Record<string, unknown>, prefix: string): void => {
+  const inspectServeConfig = (obj: Record<string, unknown>): void => {
     if (visited.has(obj)) return;
     visited.add(obj);
     const allowFunnel = obj['AllowFunnel'];
@@ -186,18 +198,18 @@ function findActiveFunnelTargetsForPort(raw: unknown, httpsPort: number): string
         const lastColon = hostPort.lastIndexOf(':');
         if (lastColon < 0) {
           // Unparseable hostPort with Funnel enabled: fail closed.
-          active.push(`${prefix}${hostPort}`);
+          active.push(hostPort);
           continue;
         }
         const portStr = hostPort.slice(lastColon + 1);
         if (!/^\d+$/.test(portStr)) {
           // Empty or non-numeric port with Funnel enabled: fail closed.
-          active.push(`${prefix}${hostPort}`);
+          active.push(hostPort);
           continue;
         }
         const portNum = Number(portStr);
         if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535 || portNum === httpsPort) {
-          active.push(`${prefix}${hostPort}`);
+          active.push(hostPort);
         }
       }
     }
@@ -206,18 +218,29 @@ function findActiveFunnelTargetsForPort(raw: unknown, httpsPort: number): string
       if (typeof foreground !== 'object' || Array.isArray(foreground)) {
         throw new Error(FUNNEL_NOT_UNDERSTOOD);
       }
-      for (const [fgKey, fgConfig] of Object.entries(foreground as Record<string, unknown>)) {
+      for (const fgConfig of Object.values(foreground as Record<string, unknown>)) {
         if (fgConfig === undefined || fgConfig === null) continue;
         if (typeof fgConfig !== 'object' || Array.isArray(fgConfig)) {
           throw new Error(FUNNEL_NOT_UNDERSTOOD);
         }
-        inspectServeConfig(fgConfig as Record<string, unknown>, `${prefix}foreground:${fgKey}:`);
+        inspectServeConfig(fgConfig as Record<string, unknown>);
       }
     }
   };
-  inspectServeConfig(raw as Record<string, unknown>, '');
+  inspectServeConfig(raw as Record<string, unknown>);
   return active;
 }
+
+const USUAL_HTTPS_PORT = 443;
+const LAST_PORT = 65_535;
+const HTTPS_PORTS_ABOVE = 10_000;
+/** For what is at this port of the computer when something else has the usual one, as for a preview. */
+const portBeside = (port: number): number => (port + HTTPS_PORTS_ABOVE > LAST_PORT ? port - HTTPS_PORTS_ABOVE : port + HTTPS_PORTS_ABOVE);
+const portAfter = (port: number): number => (port === LAST_PORT ? HTTPS_PORTS_ABOVE : port + 1);
+
+const isAtPort = ({ within, hostPort }: Served, port: number): boolean => within[0] !== 'Services' && portOf(hostPort) === String(port);
+/** No page over https can be added at its port: a command in a terminal has it, or it speaks something else. */
+const isAlone = (one: Served): boolean => isInTerminal(one) || !one.opening.address.startsWith('https://');
 
 const ANSWER_MS = 15_000;
 
@@ -225,14 +248,14 @@ const ANSWER_MS = 15_000;
 const SOCKETS = ['/var/run/tailscale/tailscaled.sock', '/var/packages/Tailscale/var/tailscaled.sock', '/var/run/tailscaled.socket'];
 
 const runTailscale: TailscaleRunner = async (args, input) => {
-  if (Bun.which('tailscale', { PATH: process.env['PATH'] ?? '' }) === null) {
-    throw new RefusedError('NO_TAILSCALE', 'Tailscale is not installed on this computer.');
-  }
+  const program = findTailscale();
+  if (program === null) throw new RefusedError('NO_TAILSCALE', 'Tailscale is not installed on this computer.');
   const kept = new KeptInMemory('The answer of Tailscale');
   const pieces: Uint8Array[] = [];
   const tooMuch = new AbortController();
-  const res = await runContained(['tailscale', ...args], {
+  const res = await runContained([program, ...args], {
     cwd: ensurePrivateSafeTmpCwd('goodvibes-tailscale'),
+    env: TAILSCALE_ENV,
     timeoutMs: ANSWER_MS,
     signal: tooMuch.signal,
     input: input === undefined ? undefined : Buffer.from(input),
@@ -324,45 +347,59 @@ export class TailscaleService {
     return st.peers;
   }
 
+  /** Without `httpsPort` it gets the usual one, or another where that would take the address of something else. */
   async serveEnable(input: {
     readonly port: number;
     readonly httpsPort?: number | undefined;
     readonly path?: string | undefined;
     readonly allowFunnel?: boolean | undefined;
   }): Promise<{ readonly enabled: boolean; readonly target: string; readonly address?: string | undefined; readonly output: string }> {
-    const httpsPort = input.httpsPort ?? 443;
-    for (const port of [input.port, httpsPort]) {
+    for (const port of [input.port, input.httpsPort ?? USUAL_HTTPS_PORT]) {
       if (!isPort(port)) throw new Error(`${port} is not a port. Ports go from 1 to 65535.`);
     }
     const path = input.path !== undefined ? validateServePath(input.path) : '/';
     const allowFunnel = input.allowFunnel === true;
     const target = `http://127.0.0.1:${input.port}`;
-    const args = ['serve', '--bg', `--https=${httpsPort}`, `--set-path=${path}`, target];
     return this.enqueueServe(async () => {
       const st = await this.status();
       if (st.backendState !== 'Running') throw new Error(notRunning(st.backendState));
-      if (!allowFunnel) {
-        const answer = await this.answerTo(['serve', 'status', '--json']);
-        let parsedServeStatus: unknown;
-        try {
-          parsedServeStatus = JSON.parse(answer);
-        } catch {
-          throw new Error(FUNNEL_NOT_UNDERSTOOD);
-        }
-        const activeFunnel = findActiveFunnelTargetsForPort(parsedServeStatus, httpsPort);
-        if (activeFunnel.length > 0) {
-          throw new Error(
-            `Tailscale Funnel is active for port ${httpsPort} (${activeFunnel.map((t) => redactLocalText(t)).join(', ')}): everybody on the internet would reach GoodVibes there. Switch Funnel off for this port, or choose another one.`,
-          );
-        }
-      }
-      const said = await this.answerTo(args);
       const host = st.self?.dnsName;
+      const answer = await this.answerTo(['serve', 'status', '--json']);
+      let config: unknown;
+      try {
+        config = JSON.parse(answer);
+      } catch {
+        throw new Error(allowFunnel ? NOT_UNDERSTOOD : FUNNEL_NOT_UNDERSTOOD);
+      }
+      const open = await servedIn(fieldsOf(config), async () => host ?? '');
+      const activeFunnelAt = (port: number): string[] => (allowFunnel ? [] : findActiveFunnelTargetsForPort(config, port));
+      const leadsHere = new RegExp(`^http://(?:127\\.0\\.0\\.1|localhost):${input.port}/?$`);
+      const isElsewhere = ({ hostPort, path: at, opening }: Served): boolean => (
+        hostOf(hostPort) === host && at?.replace(/\/$/, '') === path.replace(/\/$/, '') && !leadsHere.test(opening.leadsTo)
+      );
+      const isTaken = (port: number): boolean => (
+        activeFunnelAt(port).length > 0 || open.some((one) => isAtPort(one, port) && (isAlone(one) || isElsewhere(one)))
+      );
+      let httpsPort = input.httpsPort ?? USUAL_HTTPS_PORT;
+      if (input.httpsPort === undefined && isTaken(httpsPort)) {
+        httpsPort = portBeside(input.port);
+        for (let i = 0; i < LAST_PORT && isTaken(httpsPort); i += 1) httpsPort = portAfter(httpsPort);
+      }
+      const activeFunnel = activeFunnelAt(httpsPort);
+      if (activeFunnel.length > 0) {
+        throw new Error(
+          `Tailscale Funnel is active for port ${httpsPort} (${activeFunnel.map((t) => redactLocalText(t)).join(', ')}): everybody on the internet would reach GoodVibes there. Switch Funnel off for this port, or choose another one.`,
+        );
+      }
+      if (open.some((one) => isAtPort(one, httpsPort) && isAlone(one))) {
+        throw new Error(`Port ${httpsPort} is open to your Tailscale devices for something else already. Close that first, or choose another port.`);
+      }
+      const said = await this.answerTo(['serve', '--bg', `--https=${httpsPort}`, `--set-path=${path}`, target]);
       return {
         enabled: true,
         target,
         // Tailscale names it without the slash at its end, and pages find their files next to the address with it.
-        ...(host ? { address: `https://${host}${httpsPort === 443 ? '' : `:${httpsPort}`}${path.replace(/\/?$/, '/')}` } : {}),
+        ...(host ? { address: `https://${host}${httpsPort === USUAL_HTTPS_PORT ? '' : `:${httpsPort}`}${path.replace(/\/?$/, '/')}` } : {}),
         output: redactLocalText(said).trim(),
       };
     });
@@ -386,17 +423,20 @@ export class TailscaleService {
   }
 
   async listServed(): Promise<TailscaleOpening[]> {
-    return (await this.served(() => this.ownName())).map(({ opening }) => opening);
+    return answering(await this.served(() => this.ownName())).map(({ opening }) => opening);
   }
 
-  /** Ends one of `listServed` and nothing else: other programs of the person may be open the same way. */
+  /**
+   * Ends one of `listServed` and nothing else: other programs of the person may be open the same way. What waits at this
+   * address for a command in a terminal to end is closed with it, or it would answer there from then on.
+   */
   async serveDisable(address: string): Promise<{ readonly disabled: boolean }> {
     return this.enqueueServe(async () => {
       const own = await this.ownName();
       const isIt = ({ opening }: Served): boolean => opening.address === address;
-      const found = (await this.served(async () => own)).find(isIt);
+      const [found, ...behind] = (await this.served(async () => own)).filter(isIt);
       if (!found) return { disabled: false };
-      if (found.within.length === 0 && (found.path === undefined || hostOf(found.hostPort) === own)) await this.answerTo(found.off);
+      if (behind.length === 0 && found.within.length === 0 && (found.path === undefined || hostOf(found.hostPort) === own)) await this.answerTo(found.off);
       else await this.closeInConfiguration(isIt, async () => own);
       return { disabled: true };
     });
@@ -416,9 +456,9 @@ export class TailscaleService {
     } catch {
       throw new Error('This version of Tailscale can\'t close this address alone. A newer one can: update Tailscale, then close it here.');
     }
-    const found = (await servedIn(config, host)).find(isIt);
-    if (!found) return;
-    takeOut(config, found);
+    const found = (await servedIn(config, host)).filter(isIt);
+    if (found.length === 0) return;
+    for (const one of found) takeOut(config, one);
     const written = await this.runner(['debug', 'localapi', 'POST', 'serve-config', '-'], JSON.stringify(config));
     if (written.timedOut || written.aborted) throw new Error(NO_ANSWER);
     if (written.exitCode !== 0) throw notWritten(written.stdout.trim() || written.stderr.trim(), written.stderr);
@@ -443,9 +483,9 @@ export class TailscaleService {
       } catch {
         return false;
       }
-      const found = (await servedIn(config, host)).find(isIt);
-      if (!found) return false;
-      takeOut(config, found);
+      const found = (await servedIn(config, host)).filter(isIt);
+      if (found.length === 0) return false;
+      for (const one of found) takeOut(config, one);
       let written: Response;
       let said: string;
       try {

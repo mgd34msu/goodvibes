@@ -1,5 +1,5 @@
 import { redactLocalText } from '@goodvibes/redaction';
-import { ensurePrivateSafeTmpCwd, isRestrictedHost, runContained } from '@goodvibes/sandbox';
+import { ensurePrivateSafeTmpCwd, findTailscale, isRestrictedHost, runContained, TAILSCALE_ENV, TAILSCALE_IN_MAC_APP } from '@goodvibes/sandbox';
 
 /**
  * Multi-offer `#pair=` Handoff, Origin/TLS Posture Classification, Stable Host Resolution,
@@ -540,12 +540,19 @@ export function resolveStableHost(inputs: StableHostInputs): ResolvedStableHost 
   return { host: '127.0.0.1', kind: 'loopback', stable: false };
 }
 
+const findProgram = (bin: string): string | null => (bin === 'tailscale' ? findTailscale() : Bun.which(bin, { PATH: process.env['PATH'] ?? '' }));
+
+/** As it is typed in a terminal, which doesn't find the program in the app for the Mac by its name. */
+const serveCommandOf = (bin: string | null, port: number): string =>
+  `${bin === TAILSCALE_IN_MAC_APP ? bin : 'tailscale'} serve --bg http://127.0.0.1:${port}`;
+
 function defaultTailscaleRunner(getExtraSecrets?: () => readonly string[]): TailscaleCommandRunner {
   return {
     async runAsync(command, args) {
       try {
         const res = await runContained([command, ...args], {
           cwd: ensurePrivateSafeTmpCwd('goodvibes-remote-tailscale'),
+          env: TAILSCALE_ENV,
           timeoutMs: 5_000,
           maxOutputBytes: 256 * 1024,
           boundary: 'host-allowed',
@@ -583,21 +590,20 @@ export async function detectTailscale(options?: {
   const port = normalizeGuidedHttpsPort(options?.port);
   const extraSecrets = options?.getExtraSecrets?.();
   const redact = (s: string): string => redactLocalText(s, extraSecrets);
-  const whichFn = options?.whichFn ?? ((b: string) => Bun.which(b));
-  const bin = whichFn('tailscale');
+  const bin = (options?.whichFn ?? findProgram)('tailscale');
   if (!bin && !options?.runner) {
     return {
       installed: false,
       running: false,
       loggedIn: false,
       tailscaleIps: [],
-      detail: redact('Tailscale binary not found on PATH.'),
+      detail: redact('Tailscale is not installed on this computer.'),
     };
   }
   const runner = options?.runner ?? defaultTailscaleRunner(options?.getExtraSecrets);
   let res: TailscaleCommandResult;
   try {
-    res = await runner.runAsync(bin ?? 'tailscale', ['status', '--json']);
+    res = await runner.runAsync(bin ?? 'tailscale', ['status', '--json', '--peers=false']);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === 'ENOENT') {
@@ -652,7 +658,7 @@ export async function detectTailscale(options?: {
     const safeDns = rawDns ? redact(rawDns) : '';
     const safeIps = ips.map((ip) => redact(ip));
     const httpsUrl = loggedIn && safeDns ? redact(`https://${safeDns}`) : undefined;
-    const serveCommand = redact(`tailscale serve --bg http://127.0.0.1:${port}`);
+    const serveCommand = redact(serveCommandOf(bin, port));
     return {
       installed: true,
       running,
@@ -680,18 +686,19 @@ export async function detectTailscale(options?: {
 
 /** How a phone reaches GoodVibes over HTTPS. GoodVibes itself serves plain HTTP: the certificate is Tailscale's or Cloudflare's. */
 export function detectGuidedHttpsOptions(
-  whichFn: (bin: string) => string | null = (b) => Bun.which(b),
+  whichFn: (bin: string) => string | null = findProgram,
   rawPort?: number,
 ): GuidedHttpsOption[] {
   const port = normalizeGuidedHttpsPort(rawPort);
+  const tailscale = whichFn('tailscale');
   return [
     {
       kind: 'tailscale',
-      available: Boolean(whichFn('tailscale')),
+      available: Boolean(tailscale),
       summary: 'Your Tailscale devices open GoodVibes over HTTPS, with a certificate that every phone accepts.',
       steps: [
         'Turn on MagicDNS and HTTPS Certificates in the admin console of Tailscale.',
-        `Open GoodVibes to your devices under Places, Machines, Tailscale, or run \`tailscale serve --bg http://127.0.0.1:${port}\`.`,
+        `Open GoodVibes to your devices under Places, Machines, Tailscale, or run \`${serveCommandOf(tailscale, port)}\`.`,
       ],
     },
     {
@@ -722,7 +729,7 @@ export async function inspectGuidedHttps(input: {
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
 } = {}): Promise<GuidedHttpsInspection> {
   const port = normalizeGuidedHttpsPort(input.port);
-  const whichFn = input.whichFn ?? ((b: string) => Bun.which(b));
+  const whichFn = input.whichFn ?? findProgram;
   const extraSecrets = input.getExtraSecrets?.();
   const redact = (s: string): string => redactLocalText(s, extraSecrets);
 
@@ -741,7 +748,7 @@ export async function inspectGuidedHttps(input: {
   if (tailscale.installed && tailscale.loggedIn && tailscale.httpsUrl && tailscale.serveCommand) {
     checklist.push(redact(`Tailscale Serve (${tailscale.magicDnsName}): ${tailscale.serveCommand} -> ${tailscale.httpsUrl}`));
   } else if (tailscale.installed) {
-    checklist.push(redact(`Tailscale installed (${tailscale.detail}): sign in, enable MagicDNS, then run tailscale serve --bg http://127.0.0.1:${port}`));
+    checklist.push(redact(`Tailscale installed (${tailscale.detail}): sign in, enable MagicDNS, then run ${serveCommandOf(whichFn('tailscale'), port)}`));
   }
   checklist.push(redact(`In your own network, over plain HTTP: ${builtInCommand}`));
   checklist.push('Away from it: the relay under Places, Remote Access.');

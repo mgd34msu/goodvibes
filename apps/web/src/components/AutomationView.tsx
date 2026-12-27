@@ -16,7 +16,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
-import { WATCHED_BRANCH_WORDS, watchedCheckWords, type WatchedCheck } from '@goodvibes/client-runtime/check-words';
+import { type AskingPause, askingPauseText, WATCHED_BRANCH_WORDS, watchedCheckWords, watchEndText, type WatchedCheck, type WatchEnd } from '@goodvibes/client-runtime/check-words';
 import { CI_WATCH_NODE_PREFIX, splitCommandLine } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import {
@@ -116,6 +116,7 @@ interface CiTargetView {
   readonly lastStatus?: 'pending' | 'passing' | 'failing';
   readonly failingChecks?: readonly string[];
   readonly retiredAt?: number;
+  readonly endedBy?: WatchEnd;
   readonly updatedAt?: number;
   readonly lastError?: string;
 }
@@ -212,6 +213,7 @@ export function AutomationView(props: {
 
   // CI Watch
   const [ciTargets, setCiTargets] = useState<CiTargetView[]>([]);
+  const [ciPauses, setCiPauses] = useState<readonly AskingPause[]>([]);
   const [ciChecks, setCiChecks] = useState<Record<string, readonly WatchedCheck[]>>({});
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -279,6 +281,7 @@ export function AutomationView(props: {
       setWatchers([]);
       setWatcherChanges([]);
       setCiTargets([]);
+      setCiPauses([]);
       setCiChecks({});
     }
   }, [client]);
@@ -298,7 +301,10 @@ export function AutomationView(props: {
         setWatcherChanges(res.recentChanges ?? []);
       }, why);
     } else if (tab === 'ci') {
-      await read<{ targets?: typeof ciTargets }>('ci', 'ci.watch.list', { includeRetired: true }, (res) => setCiTargets(res.targets ?? []), why);
+      await read<{ targets?: typeof ciTargets; pauses?: typeof ciPauses }>('ci', 'ci.watch.list', { includeRetired: true, isOpened: !why.isChanged }, (res) => {
+        setCiTargets(res.targets ?? []);
+        setCiPauses(res.pauses ?? []);
+      }, why);
     } else if (tab !== 'schedules' && tab !== 'hooks') {
       await read<{ modules: ReadonlyArray<{ id: string; enabled: boolean }> }>('modules', 'modules.list', {}, ({ modules }) => {
         if (!modules.find(({ id }) => id === AUTO_MOD[tab])?.enabled) setOffTab(tab);
@@ -543,15 +549,18 @@ export function AutomationView(props: {
                   className="gv-btn gv-btn-accent"
                   disabled={!grantId.trim() || !grantDesc.trim() || !grantCmd.trim()}
                   onClick={() => {
+                    const id = grantId.trim();
                     const parsedArgs = splitCommandLine(grantArgs);
-                    void runGuardedMutation(
+                    const same = triggerGrants.find((g) => g.id === id);
+                    const add = (): Promise<void> => runGuardedMutation(
                       (c) => c.call('triggers.grants.register', {
-                        id: grantId.trim(),
+                        id,
                         description: grantDesc.trim(),
                         command: grantCmd.trim(),
                         ...(parsedArgs.length > 0 ? { args: parsedArgs } : {}),
                         ...(grantCwd.trim() ? { cwd: grantCwd.trim() } : {}),
                         confirmedBy: 'owner',
+                        ...(same ? { replaces: true } : {}),
                       }),
                       async (_, emptied) => {
                         setGrantId(emptied(grantId));
@@ -560,9 +569,20 @@ export function AutomationView(props: {
                         setGrantArgs(emptied(grantArgs));
                         setGrantCwd(emptied(grantCwd));
                         await loadTab();
-                        onNotify('Added the command', 'success');
+                        onNotify(same ? 'Replaced the command' : 'Added the command', 'success');
                       },
                     );
+                    // With another description only, its triggers go on
+                    const isSameLine = same !== undefined && (same.cwd ?? '') === grantCwd.trim()
+                      && triggerCommandLine(same) === triggerCommandLine({ command: grantCmd.trim(), args: parsedArgs });
+                    if (!same || isSameLine) void add();
+                    else setConfirmAction({
+                      title: 'Replace the Command?',
+                      message: `There is a command "${id}" already (${triggerCommandLine(same)}). Triggers that run it will run nothing until you choose the new one for them.`,
+                      confirmLabel: 'Replace',
+                      danger: true,
+                      run: add,
+                    });
                   }}
                 >
                   Add Command
@@ -775,18 +795,21 @@ export function AutomationView(props: {
               <div className="gv-card">
                 <strong>Watched{countOf(ciTargets.filter((t) => !t.retiredAt).length)}</strong>
                 <ReadingLine reading={readings['ci']} what="The watched checks" onLoad={() => void loadTab({ isByPerson: true })} />
+                {ciPauses.filter(({ until }) => until > Date.now()).map((pause) => <div key={pause.why} role="status" style={{ fontSize: 12 }}>{askingPauseText(pause)}</div>)}
                 {isRead(readings['ci']) && ciTargets.length === 0 && <div className="gv-muted">Nothing is watched yet.</div>}
                 <div className="gv-long-list">
                 {ciWatchRows(ciTargets).map((t) => (
                   <div key={t.id} className="gv-row-between" style={{ gap: 8 }}>
                     <div style={{ minWidth: 0 }}>
                       <strong>{t.owner}/{t.repo}</strong> @ <code>{t.ref}</code>{' '}
-                      <span className={`gv-pill ${t.lastStatus === 'passing' ? 'gv-pill-ok' : t.lastStatus === 'failing' ? 'gv-pill-danger' : 'gv-pill-warn'}`}>
-                        {ciStatusText(t.lastStatus, ciChecks[t.id])}
-                      </span>
+                      {(!t.endedBy || t.lastStatus === 'failing') && (
+                        <span className={`gv-pill ${t.lastStatus === 'passing' ? 'gv-pill-ok' : t.lastStatus === 'failing' ? 'gv-pill-danger' : 'gv-pill-warn'}`}>
+                          {ciStatusText(t.lastStatus, ciChecks[t.id])}
+                        </span>
+                      )}
                       {(t.projectId || !t.retiredAt) && <ProjectTag projects={state.projects} projectId={t.projectId} otherwise="repairs open in the project used last" />}
                       <div className="gv-muted" style={{ fontSize: 11 }}>
-                        {t.retiredAt ? `Everything passed, watch ended ${new Date(t.retiredAt).toLocaleString()}` : t.updatedAt ? `As of ${new Date(t.updatedAt).toLocaleString()}` : ''}
+                        {t.retiredAt ? `${watchEndText(t.endedBy)}, watch ended ${new Date(t.retiredAt).toLocaleString()}` : t.updatedAt ? `As of ${new Date(t.updatedAt).toLocaleString()}` : ''}
                       </div>
                       {t.lastError && <div style={{ fontSize: 12 }}>The last look failed: {t.lastError}</div>}
                       {ciChecks[t.id] ? (
@@ -807,8 +830,10 @@ export function AutomationView(props: {
                               setCiChecks((prev) => ({ ...prev, [t.id]: [...checks].sort((a, b) => Number(a.conclusion === 'success') - Number(b.conclusion === 'success')) }));
                               const failed = target.failingChecks ?? [];
                               onNotify(
-                                `${t.owner}/${t.repo} @ ${t.ref}: ${ciStatusText(target.lastStatus, checks)}${failed.length > 0 ? ` (${firstNames(failed, 3)})` : ''}`,
-                                target.lastStatus === 'passing' ? 'success' : target.lastStatus === 'failing' ? 'error' : 'info',
+                                `${t.owner}/${t.repo} @ ${t.ref}: ${target.endedBy
+                                  ? `${watchEndText(target.endedBy)}, so the watch has ended`
+                                  : `${ciStatusText(target.lastStatus, checks)}${failed.length > 0 ? ` (${firstNames(failed, 3)})` : ''}`}`,
+                                target.endedBy ? 'info' : target.lastStatus === 'passing' ? 'success' : target.lastStatus === 'failing' ? 'error' : 'info',
                               );
                               await loadTab();
                             },

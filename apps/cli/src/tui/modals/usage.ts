@@ -9,7 +9,7 @@ import {
 import { USAGE_PERIOD_NAMES, USAGE_PERIODS, type UsageFigures, type UsagePeriod, type UsageRequest } from '@goodvibes/contracts/usage';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
-  beginModal, clipText, drawList, drawTabs, finishModal, fitModalPresetHeight, inset, resolveKitTokens, scrollCountText, wrapLines,
+  beginModal, clipText, drawList, drawPills, finishModal, fitModalPresetHeight, inset, resolveKitTokens, scrollCountText, wrapLines,
   type KitHint, type KitInset, type KitRow, type ModalFrame, type SurfaceCanvas,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
@@ -321,26 +321,6 @@ export function buildUsageModal(screen: UsageScreen, paint: Paint): SurfaceLayer
   return screen.price ? buildPriceForm(screen, screen.price, paint) : buildTables(screen, paint);
 }
 
-/** Rows of pills, each group together; a pill that has no room begins a new row. Gives the row below them. */
-function drawPills(
-  canvas: SurfaceCanvas, y: number, l: number, r: number,
-  groups: ReadonlyArray<ReadonlyArray<{ readonly id: string; readonly label: string; readonly active: boolean }>>,
-): number {
-  let x = l;
-  let row = y;
-  for (const group of groups) {
-    if (x > l) x += 2;
-    for (const pill of group) {
-      if (x > l && x + getDisplayWidth(pill.label) + 2 > r + 1) {
-        x = l;
-        row += 1;
-      }
-      x = drawTabs(canvas, x, row, [pill], r);
-    }
-  }
-  return row + 1;
-}
-
 function drawDetails(
   canvas: SurfaceCanvas, { l, r, top, bottom, bg }: KitInset, details: readonly UsageDetail[], colourOf?: (program: string) => string,
 ): void {
@@ -481,8 +461,9 @@ function buildTables(screen: UsageScreen, { cols, rows, isLight, tokens: given }
 
   if (states.length > 1) {
     const shown = unfinished.slice(0, isTall ? 3 : 1);
-    for (const state of shown) y = say(y, `${state.name}: ${usageMachineLine(state)}`, t.textMuted, 1);
-    if (unfinished.length > shown.length) y = say(y, `${unfinished.length - shown.length} more machines are not ready; see Machines.`, t.textMuted, 1);
+    for (const state of shown) y = say(y, `${state.name}: ${usageMachineLine(state)}`, t.textMuted, 2);
+    const more = unfinished.length - shown.length;
+    if (more > 0) y = say(y, `${more === 1 ? '1 more machine is' : `${more} more machines are`} not ready; see Machines.`, t.textMuted, 1);
   }
   if (machines.length > 0 && states.length === 0) y = say(y, 'No machine is chosen.', t.text, 1);
 

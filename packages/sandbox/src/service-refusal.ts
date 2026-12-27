@@ -1,4 +1,5 @@
-import { firstChars, ServiceRefusedError } from '@goodvibes/contracts';
+import { createHash } from 'node:crypto';
+import { AskedTooOftenError, askedTooOften, firstChars, type RefusedError, ServiceRefusedError } from '@goodvibes/contracts';
 import { readBoundedJsonStrict } from './ssrf.ts';
 
 const MAX_REFUSAL_BYTES = 64 * 1024;
@@ -31,9 +32,32 @@ export async function reasonGiven(service: string, resp: Response, redact: (text
   return said && firstChars(redact(said), MAX_REASON_CHARS);
 }
 
+/** A number so high is a time, in seconds since 1970, and a lower one is how many seconds to wait. */
+const FIRST_TIME = 1_000_000_000;
+
+/** How long a service says to wait before it answers again: `retry-after`, or when its count of the requests begins anew. */
+export function waitSaid(headers: Headers): number | undefined {
+  // The clock of the service can go differently from the one here.
+  const now = Date.parse(headers.get('date') ?? '') || Date.now();
+  const waitOf = (said: string | null | undefined): number => {
+    const number = said && /^\s*\d+\s*$/.test(said) ? Number(said) : undefined;
+    if (number === undefined) return Date.parse(said ?? '') - now;
+    return number < FIRST_TIME ? number * 1000 : number * 1000 - now;
+  };
+  const resets = ['x-ratelimit', 'ratelimit'].map((count) => (/^0*$/.test(headers.get(`${count}-remaining`) ?? '') ? headers.get(`${count}-reset`) : null));
+  const longest = Math.max(0, ...[headers.get('retry-after'), ...resets].map(waitOf).filter(Number.isFinite));
+  return longest > 0 ? longest : undefined;
+}
+
+/** Stands for a token at a server, whose requests are counted together there. */
+export const askerAt = (address: string, token: string | undefined): string =>
+  createHash('sha256').update(JSON.stringify([address, token])).digest('base64url');
+
 /** What to throw when a service refuses. */
-export async function serviceRefusal(service: string, resp: Response, redact: (text: string) => string): Promise<ServiceRefusedError> {
+export async function serviceRefusal(service: string, resp: Response, redact: (text: string) => string): Promise<RefusedError> {
   const said = SAYS_WHY.has(resp.status) ? await reasonGiven(service, resp, redact) : undefined;
   if (!resp.bodyUsed) await resp.body?.cancel().catch(() => {});
-  return new ServiceRefusedError(service, resp.status, said);
+  return resp.status === 429
+    ? new AskedTooOftenError(askedTooOften(service), waitSaid(resp.headers))
+    : new ServiceRefusedError(service, resp.status, said);
 }

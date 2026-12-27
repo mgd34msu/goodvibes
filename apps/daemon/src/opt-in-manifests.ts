@@ -29,7 +29,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
       'knowledge.upsertNode', 'knowledge.link', 'knowledge.list', 'knowledge.search', 'knowledge.getNode', 'knowledge.deleteNode',
       'knowledge.graph', 'knowledge.packet', 'knowledge.aliases.add', 'knowledge.aliases.list',
       'knowledge.aliases.resolve', 'knowledge.browserHistory.discover', 'knowledge.browserHistory.ingest',
-      'knowledge.workPlan.list', 'knowledge.workPlan.commit', 'knowledge.vectorStats', 'knowledge.consolidate', 'knowledge.rank',
+      'knowledge.vectorStats', 'knowledge.consolidate', 'knowledge.rank',
     ],
   },
   'mod-schedules': {
@@ -395,7 +395,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
       'contracts.tasks.update', 'contracts.attempts.add', 'contracts.attempts.list', 'contracts.attempts.pickWinner',
       'contracts.attempts.judgeBestOfN', 'contracts.verifyAttempt', 'contracts.judgeDeliverable',
       'contracts.judgeGroup', 'contracts.verifyCitations', 'contracts.verifyExecutionProof',
-      'kanban.cards.list', 'kanban.cards.create', 'kanban.cards.move',
+      'kanban.cards.list', 'kanban.cards.create', 'kanban.cards.move', 'kanban.cards.edit', 'kanban.cards.delete',
       'kanban.cards.claim', 'kanban.cards.release', 'kanban.triage.ingest',
     ],
   },

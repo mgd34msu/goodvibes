@@ -5,7 +5,7 @@ import { fileText, firstChars } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import type { MessageFile } from './cell-grid.ts';
 import { hasDesktop, openWithDesktop } from './full-table.ts';
-import { plainLines } from './modals/layout.ts';
+import { plainLines } from './ansi-sanitize.ts';
 import { beginDownload, FOR_THE_DESKTOP, MAX_TEXT_CHARS, placeToOpen } from './received-files.ts';
 import { collapseHome } from './splash.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';

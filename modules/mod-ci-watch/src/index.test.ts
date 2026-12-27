@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { BranchNotThereError } from '@goodvibes/contracts';
 import { GitHubForgeService, type GitHubFetchLike } from '@goodvibes/forge-github';
 import { readCommand, resolveGitPushTarget } from './auto-watch.ts';
 import {
@@ -23,6 +24,42 @@ describe('mod-ci-watch', () => {
     const res = await svc.check(t.id);
     expect(res.target.lastStatus).toBe('failing');
     expect(res.target.failingChecks).toEqual(['unit-tests']);
+  });
+
+  test('asks nothing with a token that is over the limit until the time GitHub names, also after a restart', async () => {
+    const db = new Database(':memory:');
+    try {
+      const askedWith: Array<string | null> = [];
+      const fetchImpl: GitHubFetchLike = async (_input, init) => {
+        askedWith.push(new Headers(init?.headers).get('authorization'));
+        return Response.json({ message: 'API rate limit exceeded' }, { status: 403, headers: { 'x-ratelimit-remaining': '0', 'retry-after': '600' } });
+      };
+      let token = 'one';
+      const start = (): CiWatchService => {
+        const github = (): GitHubForgeService => new GitHubForgeService({ fetchImpl, token });
+        return new CiWatchService(github(), db, {
+          forgeCheckFetcher: ({ owner, repo, ref }) => github().getChecks(owner, repo, ref),
+          askerOf: async () => github().asker(),
+        });
+      };
+      const before = start();
+      const first = before.add('acme', 'app', 'main');
+      const second = before.add('acme', 'site', 'main');
+      const refusal = 'GitHub was asked too often. It answers again in 10 minutes.';
+      await expect(before.check(first.id)).rejects.toThrow(refusal);
+      await expect(before.check(second.id)).rejects.toThrow(refusal);
+      before.dispose();
+      const after = start();
+      await expect(after.check(first.id)).rejects.toThrow(refusal);
+      expect((await after.pausedForges()).get('github')?.why).toBe('GitHub was asked too often');
+      expect(askedWith).toEqual(['Bearer one']);
+      token = 'two';
+      await expect(after.check(first.id)).rejects.toThrow(refusal);
+      expect(askedWith).toEqual(['Bearer one', 'Bearer two']);
+      after.dispose();
+    } finally {
+      db.close();
+    }
   });
 
   test('autoMintFromCommand isolates watches by opts.projectId without overwriting another project watch', async () => {
@@ -230,6 +267,37 @@ describe('mod-ci-watch', () => {
       svc = new CiWatchService(undefined, db);
       expect(isTold(3, 1, 'b')).toBe(false);
       expect(isTold(4, 1, 'c')).toBe(true);
+      svc.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('a watch outlives a branch that is deleted and pushed anew, also over a restart, and ends with one that stays deleted', async () => {
+    const db = new Database(':memory:');
+    try {
+      let isThere = true;
+      const open = (): CiWatchService => new CiWatchService(undefined, db, {
+        forgeCheckFetcher: async () => {
+          if (!isThere) throw new BranchNotThereError('GitHub', 'fix');
+          return [{ name: 'ci/test', status: 'in_progress', conclusion: null }];
+        },
+      });
+      let svc = open();
+      const { id } = svc.add('acme', 'app', 'fix', { autoRetire: false });
+      const ended = async (): Promise<string | undefined> => (await svc.check(id).catch(() => undefined))?.target.endedBy;
+      expect(await ended()).toBeUndefined();
+      isThere = false;
+      expect(await ended()).toBeUndefined();
+      isThere = true;
+      expect(await ended()).toBeUndefined();
+      isThere = false;
+      expect(await ended()).toBeUndefined();
+      svc.dispose();
+      svc = open();
+      expect(await ended()).toBeUndefined();
+      expect(await ended()).toBe('gone');
+      expect(svc.list()).toEqual([]);
       svc.dispose();
     } finally {
       db.close();

@@ -8,6 +8,7 @@ import { isLongNumber, parseJsonExactly } from './exact-json.ts';
 import { collectFieldSpans } from './fields.ts';
 import { collectIssuedTokenSpans, collectSecurityCodeSpans, collectUrlLoginSpans, isAsciiAlphaNum } from './fixed-forms.ts';
 import { Identity } from './identity.ts';
+import { findKnownValues, readableAddress } from './known-values.ts';
 import { headerReferenceEnd, isEmptyContent } from './references.ts';
 import { readSentence } from './sentences.ts';
 import { applySpans, mergeSpanIntervals, mergeSpans, overlapsMergedIntervals, type Interval, type RedactionSpan } from './spans.ts';
@@ -40,7 +41,7 @@ export interface ExportRedactionContext {
   readonly secretValues?: readonly string[] | undefined;
 }
 
-const BEARER_SCAN_RE = /\b(Bearer\s+)((?=[A-Za-z0-9._~+/:=-]{8,})[A-Za-z0-9._~+/-]+(?:[:=]+[A-Za-z0-9._~+/-]+)*(?:=+(?![A-Za-z0-9_~+/:=-]))?)/gi;
+const BEARER_SCAN_RE = /\b(Bearer\s+)((?=[A-Za-z0-9._~+/:=-]{8,})[A-Za-z0-9._~+/-](?:[A-Za-z0-9._~+/:=-]*[A-Za-z0-9._~+/-])?(?:=+(?![A-Za-z0-9_~+/:=-]))?)/gi;
 const BASIC_SCAN_RE = /\b(Basic\s+)((?=[A-Za-z0-9+/=]{4,})[A-Za-z0-9+/]+(?:=+(?![A-Za-z0-9+/=-]))?)/gi;
 const TRAILING_AUTH_SCHEME_RE = /(?<![A-Za-z0-9_])(?:Bearer|Basic)$/i;
 const TRAILING_CREDENTIAL_KEY_DELIM_RE =
@@ -309,25 +310,6 @@ function shouldRedactSingleUrlUserinfo(scheme: string, userinfo: string): boolea
   return true;
 }
 
-function findKnownValues(text: string, values: readonly string[]): RedactionSpan[] {
-  const spans: RedactionSpan[] = [];
-  const known = [...new Set(values)].filter((s) => s.length >= 4).sort((a, b) => b.length - a.length);
-  for (const value of known) {
-    for (let at = text.indexOf(value); at !== -1; at = text.indexOf(value, at + value.length)) {
-      spans.push({ start: at, end: at + value.length, replacement: '[REDACTED]', priority: 10 });
-    }
-  }
-  return spans;
-}
-
-/**
- * Hides just the given values: for an answer of a service that may repeat the key GoodVibes itself
- * called it with, where everything else is the real text.
- */
-export function redactKnownValues(text: string, values: readonly (string | undefined)[]): string {
-  return applySpans(text, mergeSpans(text, findKnownValues(text, values.filter((v) => v !== undefined))));
-}
-
 /** What a text is looked through for. In a log, passwords on command lines and in named fields are hidden as well. */
 type Reading = 'text' | 'log';
 
@@ -585,7 +567,7 @@ function isNamedLikeSecret(name: string, value: string): boolean {
 }
 
 /** The password and the keys in an address like `postgres://user:…@host/db?api_key=…`, as they are written and as they are read. */
-function secretValuesInAddress(address: string): string[] {
+export function secretValuesInAddress(address: string): string[] {
   if (!address.includes('://') || !URL.canParse(address)) return [];
   const { protocol, username, password, searchParams } = new URL(address);
   // On the web a name without a password is a key; the user name of a database is none.
@@ -594,7 +576,7 @@ function secretValuesInAddress(address: string): string[] {
     ...(password ? [password, new URLSearchParams(`p=${password.replaceAll('+', '%2B')}`).get('p') ?? ''] : []),
     ...(isKey ? [username] : []),
     ...[...searchParams].flatMap(([name, value]) => (isNamedLikeSecret(name, value) ? [value, encodeURIComponent(value)] : [])),
-  ];
+  ].filter(Boolean);
 }
 
 /**
@@ -607,6 +589,13 @@ export function secretValuesIn(named: Readonly<Record<string, string | undefined
   if (address !== undefined && URL.canParse(address)) out.push(...secretValuesInAddress(address), new URL(address).search.slice(1));
   return out.filter(Boolean);
 }
+
+/**
+ * What stands in the list of known values of a log for the address of a server, whose name is no secret. The name stays
+ * readable wherever the address stands in a text; its login, its path and what follows are hidden, and the keys in it everywhere.
+ */
+export const knownValuesOfAddress = (address: string): string[] =>
+  [...new Set([...readableAddress(address), ...secretValuesInAddress(address.trim())])];
 
 function isBinaryLike(value: object): boolean {
   return ArrayBuffer.isView(value) || value instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer);
@@ -1081,12 +1070,15 @@ export {
   toScriptValue,
   type LongNumber,
 } from './exact-json.ts';
+export { redactKnownValues } from './known-values.ts';
 export { dropLinkTracking, readHistoryUrl } from './links.ts';
 export { cleanLogOutput, hideInLogs } from './log-output.ts';
 export { TextCleaner, type CleanedPlace } from './text-cleaner.ts';
 export {
   CardMaterialRedactor,
+  digitRuns,
   safeDecodePercent,
   type CardFieldGuard,
+  type DigitGroup,
   type LiveCardFillBinding,
 } from './card-redaction.ts';

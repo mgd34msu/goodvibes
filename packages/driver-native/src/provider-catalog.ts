@@ -1,4 +1,4 @@
-import type { ProviderAccess, ProviderSetting, ReasoningEffort } from '@goodvibes/contracts';
+import type { KeyPlace, ProviderAccess, ProviderSetting, ReasoningEffort } from '@goodvibes/contracts';
 
 export type ProviderProtocol = 'openai' | 'anthropic' | 'gemini';
 
@@ -36,6 +36,8 @@ export type ProviderWithStatus = Omit<BuiltinProviderSpec, 'needsToo'> & {
   readonly settings?: readonly ProviderSetting[] | undefined;
   /** Only with `settings`: what it signs in with. */
   readonly access?: ProviderAccess | undefined;
+  /** Where the key is that it is used with. Missing without one, and for a connection. */
+  readonly keyPlace?: KeyPlace | undefined;
   /** Tells keys, sign-ins and addresses apart, so the list of one is never shown for another. */
   readonly account?: string | undefined;
 };

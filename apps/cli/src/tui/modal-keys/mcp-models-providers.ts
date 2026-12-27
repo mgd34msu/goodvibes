@@ -1,4 +1,4 @@
-import { listNotices, providersWithoutList, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
+import { listNotices, providersWithoutList, storeKeys, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import {
   deletedKeyNote,
   hiddenPartLine,
@@ -644,10 +644,10 @@ export function handleProvidersModalKey(
         wm.statusNotice = 'Saving the key…';
         wm.refreshing = true;
         actions.renderNow();
-        void tui.client.call('secrets.set', { key: keyName, value: val })
-          .then(async () => {
+        void storeKeys((method, params) => tui.client.call(method, params), { [keyName]: val })
+          .then(async (note) => {
             if (tui.closed || tui.hostGen !== hostGen) return;
-            await loadModelsOf(tui, actions, wm, targetProv, `Saved the key for ${targetProv.displayName}`);
+            await loadModelsOf(tui, actions, wm, targetProv, `Saved the key for ${targetProv.displayName}`, note);
           })
           .catch((err) => {
             if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {

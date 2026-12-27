@@ -1,8 +1,8 @@
 import type { Database, Statement } from 'bun:sqlite';
 import type { JsonValue } from '../port/types.ts';
-import type { DecisionEntry, DecisionId, DecisionLog, DecisionNote, DecisionQuery, DecisionRetention, DecisionSummary, DecisionTruth, DecisionVolumeEntry, NewDecisionEntry } from './types.ts';
+import { OWNER_ANSWERS, type DecisionEntry, type DecisionId, type DecisionLog, type DecisionNote, type DecisionQuery, type DecisionSummary, type DecisionTruth, type DecisionVolumeEntry, type NewDecisionEntry } from './types.ts';
 import { decisionVolumeRow, type DecisionVolumeRow } from './volume-row.ts';
-import { COLUMNS, META_TABLE, NOTES_TABLE, QUESTIONS_TABLE, TABLE, openLog, openSyncedWriter, rowsOf, type Params } from './sqlite-schema.ts';
+import { COLUMNS, NOTES_TABLE, QUESTIONS_TABLE, TABLE, openLog, openSyncedWriter, rowsOf, type Params } from './sqlite-schema.ts';
 
 /** What reading an entry back needs from its row. */
 interface Row {
@@ -13,22 +13,20 @@ interface Row {
   readonly notes: string;
 }
 
-/** The file's page accounting and vacuum mode, for the retention pass (state/decision-log.ts). */
-export interface DecisionLogStorage {
-  readonly pageSize: number;
-  readonly pageCount: number;
-  readonly freePages: number;
-  /** `incremental`: freed pages go back with `reclaim`; `none`: an older file, until `finishCarryForward` rewrites it once. */
-  readonly vacuum: 'none' | 'full' | 'incremental';
-  /** Rows written before version 6 that still carry their questions in the row. */
-  readonly rowsToCarry: number;
+/** An entry as `forget` goes through them. */
+interface RecordedRow {
+  readonly rowid: number;
+  readonly at: string;
+  readonly id: string;
+  readonly hash: string | null;
+  readonly is_marked: 0 | 1;
 }
 
-/** What carrying an older file forward gave back: its size before and after. */
-export interface DecisionLogCarriedForward {
-  readonly fromBytes: number;
-  readonly toBytes: number;
-}
+/** So much of `forget` is done at once, in about a millisecond. */
+const ENTRIES_OF_A_PIECE = 20;
+const PAGES_OF_A_PIECE = 32;
+/** `forget` moves this many pages from SQLite's log file to the database before a decision written meanwhile would have to, which is at a thousand. */
+const PAGES_IN_LOG_FILE = 250;
 
 /** One row of the payload-free summary read. */
 interface SummaryRow {
@@ -63,8 +61,8 @@ interface StoredEntry {
 }
 
 /** Splits an entry's questions from the rest of it; equal question sets get equal keys. */
-function splitQuestions(entry: NewDecisionEntry | Readonly<Record<string, unknown>>): StoredEntry {
-  const { questions, ...rest } = entry as Readonly<Record<string, unknown>>;
+function splitQuestions(entry: NewDecisionEntry): StoredEntry {
+  const { questions, ...rest } = entry;
   const text = JSON.stringify(questions ?? null);
   return { entry: JSON.stringify(rest), questions: text, hash: Bun.CryptoHasher.hash('sha256', text, 'hex') };
 }
@@ -92,17 +90,9 @@ const SQL = {
   insert: `INSERT INTO ${TABLE} (${INSERT_COLUMNS.join(', ')}) VALUES (${INSERT_COLUMNS.map(param).join(', ')})`,
   /** A question set is written once; every later decision asking it names it by its key. */
   insertQuestions: `INSERT OR IGNORE INTO ${QUESTIONS_TABLE} (hash, questions) VALUES ($hash, $questions)`,
-  /** Rows whose questions have not yet been deduplicated into the questions table. */
-  rowsToCarry: `SELECT id, entry FROM ${TABLE} WHERE questions_hash IS NULL LIMIT $limit`,
-  rowsToCarryCount: `SELECT count(*) AS n FROM ${TABLE} WHERE questions_hash IS NULL`,
-  carryRow: `UPDATE ${TABLE} SET entry = $entry, questions_hash = $hash WHERE id = $id AND questions_hash IS NULL`,
-  /** The question sets a batch of entries names, read before the entries go. */
-  batchQuestionKeys: `SELECT DISTINCT questions_hash AS hash FROM ${TABLE} WHERE questions_hash IS NOT NULL AND id IN (SELECT value FROM json_each($ids))`,
   /** A question set no remaining entry names. */
   deleteOrphanQuestions: `DELETE FROM ${QUESTIONS_TABLE} WHERE hash IN (SELECT value FROM json_each($hashes))
     AND NOT EXISTS (SELECT 1 FROM ${TABLE} WHERE questions_hash = ${QUESTIONS_TABLE}.hash)`,
-  carriedFrom: `SELECT value FROM ${META_TABLE} WHERE key = 'carried_from_bytes'`,
-  forgetCarriedFrom: `DELETE FROM ${META_TABLE} WHERE key = 'carried_from_bytes'`,
   /** A note attaches only to an answered entry; one statement, so it needs no transaction. */
   append: `INSERT INTO ${NOTES_TABLE} (decision_id, kind, payload)
     SELECT $id, $kind, $payload WHERE EXISTS (SELECT 1 FROM ${TABLE} WHERE ${ID_IS} AND status = 'answered')`,
@@ -116,17 +106,11 @@ const SQL = {
     WHERE EXISTS (SELECT 1 FROM ${TABLE} WHERE id = json_extract(note.value, '$.id') AND status = 'answered')
     ORDER BY note.key
     RETURNING decision_id`,
-  /** The entry at a position from the newest, by time then id; the row cap keeps it and every newer one. */
-  nthNewest: `SELECT at, id FROM ${TABLE} ORDER BY at DESC, id DESC LIMIT 1 OFFSET $offset`,
-  count: `SELECT count(*) AS n FROM ${TABLE}`,
-  /**
-   * Entries the retention rule no longer keeps, oldest first: older than
-   * $before, or past the row cap (before the capping entry by time then id, so
-   * entries tied on its time count too). An entry with a truth note always stays.
-   */
-  expired: `SELECT id FROM ${TABLE} WHERE at <= $bound AND (at < $before OR at < $capAt OR (at = $capAt AND id < $capId))
-    AND NOT EXISTS (SELECT 1 FROM ${NOTES_TABLE} WHERE decision_id = ${TABLE}.id AND kind = 'truth')
-    ORDER BY at, id LIMIT $limit`,
+  /** Oldest first, what follows the given one. Read by the time index, which holds the row's number too. */
+  recordedBefore: `SELECT rowid, at, id, questions_hash AS hash,
+      EXISTS (SELECT 1 FROM ${NOTES_TABLE} WHERE decision_id = ${TABLE}.id
+        AND (kind = 'truth' OR (kind = 'action' AND payload IN ('${OWNER_ANSWERS.approved}', '${OWNER_ANSWERS.denied}')))) AS is_marked
+    FROM ${TABLE} WHERE at < $before AND at >= $at AND (at > $at OR rowid > $rowid) ORDER BY at, rowid LIMIT $limit`,
   deleteNotes: `DELETE FROM ${NOTES_TABLE} WHERE decision_id IN (SELECT value FROM json_each($ids))`,
   deleteEntries: `DELETE FROM ${TABLE} WHERE id IN (SELECT value FROM json_each($ids))`,
   /** Looked up by primary key; reads two small fields of the entry, never its questions, answers or notes. */
@@ -151,7 +135,7 @@ const SQL = {
         CASE WHEN json_type(entry, '$.lineage') = 'object' THEN json_extract(entry, '$.lineage') END AS lineage
       FROM ${TABLE} WHERE ${['TRUE', ...conditions].join(' AND ')}
       ORDER BY at DESC, id DESC LIMIT $limit
-    ) SELECT selected.id, selected.battery, selected.site,
+    ) SELECT selected.id, selected.at, selected.battery, selected.site,
       selected.context_kind, selected.battery_kind, selected.site_kind, selected.lineage_kind,
       json_extract(selected.lineage, '$.logicalRequestId') AS logical_id,
       json_type(selected.lineage, '$.logicalRequestId') AS logical_kind,
@@ -176,7 +160,7 @@ const OUTCOME_FILTER =
       AND json_tree.key = 'outcome' AND json_tree.type = 'text' AND json_tree.atom = $outcome)`;
 
 /** The condition each query filter puts on a row; the filter's value is bound under the filter's own name. */
-const FILTERS: Readonly<Record<Exclude<keyof DecisionQuery, 'limit'>, string>> = {
+const FILTERS: Readonly<Record<Exclude<keyof DecisionQuery, 'limit' | 'after'>, string>> = {
   battery: equals('battery'),
   site: equals('site'),
   excludeSite: '(site IS NULL OR site <> $excludeSite)',
@@ -192,12 +176,19 @@ function filterFor(query: DecisionQuery): { where: string[]; params: Params } {
     const value = query[name];
     return value === undefined ? [] : [{ name, value }];
   });
-  return { where: active.map(({ name }) => FILTERS[name]), params: Object.fromEntries(active.map(({ name, value }) => [name, value])) };
+  const { after } = query;
+  return {
+    where: [...active.map(({ name }) => FILTERS[name]), ...(after ? [FOLLOWS] : [])],
+    params: { ...Object.fromEntries(active.map(({ name, value }) => [name, value])), ...(after ? { afterAt: after.at, afterId: after.id } : {}) },
+  };
 }
 
+/** Written so that the time index is used. */
+const FOLLOWS = 'at <= $afterAt AND (at < $afterAt OR id < $afterId)';
+
 const DEFAULT_QUERY_LIMIT = 1000;
-// The monitor uses one sentinel row beyond its configured 100k maximum.
-const MAX_QUERY_LIMIT = 100_001;
+/** A longer part of the record is read page by page (`after`). */
+const MAX_QUERY_LIMIT = 100_000;
 
 function validateQueryLimit(raw: number | undefined, context: string): number {
   const limit = raw ?? DEFAULT_QUERY_LIMIT;
@@ -331,102 +322,43 @@ export class SqliteDecisionLog implements DecisionLog, Disposable {
     if (changes !== 1) throw new RangeError(`decision ${id} cannot take a ${note.kind} note`);
   }
 
-  prune(rule: DecisionRetention): number {
-    if (!Number.isSafeInteger(rule.batch) || rule.batch < 1 || !Number.isSafeInteger(rule.maxEntries) || rule.maxEntries < 1) {
-      throw new RangeError('Decision log retention needs a positive batch and entry cap.');
+  /**
+   * Deletes the entries recorded before a time with their notes, oldest first, and gives their space back to the disk.
+   * What is marked right or wrong stays: entries with a truth note and those the user answered. Each piece is short and
+   * whole by itself, so this can be left after any of them. What was recorded before `from` was gone through earlier.
+   * The disk may take its time with a piece, so this belongs in a thread of its own (`forgetDecisions`).
+   */
+  *forget(before: string, from = ''): Generator<void, void> {
+    this.#db.exec(`PRAGMA wal_autocheckpoint = ${PAGES_IN_LOG_FILE};`);
+    let last = { at: from, rowid: 0 };
+    while (!this.#closed) {
+      const rows = this.#forgetSome(before, last);
+      if (rows.length === 0) break;
+      last = rows.at(-1)!;
+      yield;
     }
-    this.flushNotes();
-    // Exactly the newest `maxEntries` stay under the cap: ties on the capping time are broken by id.
-    // Only a log holding more than the cap looks for the capping entry: that read sorts every row by time and id.
-    const total = rowsOf<{ readonly n: number }>(this.#db, SQL.count)[0]?.n ?? 0;
-    const capped = total > rule.maxEntries ? rowsOf<{ readonly at: string; readonly id: string }>(this.#db, SQL.nthNewest, { offset: rule.maxEntries - 1 })[0] : undefined;
-    return this.#db.transaction(() => {
-      // `bound` is the later of the two cut-offs, so the search walks the time index up to it instead of
-      // reading every row's time out of its entry (a whole-table pass of a large log held the file for long).
-      const capAt = capped?.at ?? '';
-      const ids = rowsOf<{ readonly id: string }>(this.#db, SQL.expired, {
-        bound: capAt > rule.before ? capAt : rule.before, before: rule.before, capAt, capId: capped?.id ?? '', limit: rule.batch,
-      }).map(row => row.id);
-      if (ids.length === 0) return 0;
-      const list = JSON.stringify(ids);
-      const hashes = rowsOf<{ readonly hash: string }>(this.#db, SQL.batchQuestionKeys, { ids: list }).map(row => row.hash);
-      this.#db.query(SQL.deleteNotes).run({ ids: list });
-      this.#db.query(SQL.deleteEntries).run({ ids: list });
-      if (hashes.length > 0) this.#db.query(SQL.deleteOrphanQuestions).run({ hashes: JSON.stringify(hashes) });
-      return ids.length;
-    }).immediate();
+    const freePages = (): number => rowsOf<{ readonly freelist_count: number }>(this.#db, 'PRAGMA freelist_count')[0]?.freelist_count ?? 0;
+    for (let free = Infinity; !this.#closed;) {
+      const left = freePages();
+      if (left === 0 || left >= free) return;
+      free = left;
+      this.#db.query(`PRAGMA incremental_vacuum(${PAGES_OF_A_PIECE})`).all();
+      yield;
+    }
   }
 
-  /**
-   * Moves the questions of up to `batch` rows written before version 6 into the questions table, each row
-   * keeping everything else; returns how many rows it moved. One unsynced transaction per call. An entry
-   * read back is the same before and after (`get`, `query`).
-   */
-  carryForward(batch: number): number {
-    if (!Number.isSafeInteger(batch) || batch < 1) throw new RangeError('Carrying the decision log forward needs a positive batch.');
+  #forgetSome(before: string, last: { readonly at: string; readonly rowid: number }): readonly RecordedRow[] {
     this.flushNotes();
     return this.#db.transaction(() => {
-      const rows = rowsOf<{ readonly id: string; readonly entry: string }>(this.#db, SQL.rowsToCarry, { limit: batch });
-      const questions = this.#db.query(SQL.insertQuestions), carry = this.#db.query(SQL.carryRow);
-      for (const row of rows) {
-        const stored = splitQuestions(JSON.parse(row.entry) as Readonly<Record<string, unknown>>);
-        questions.run({ hash: stored.hash, questions: stored.questions });
-        carry.run({ id: row.id, entry: stored.entry, hash: stored.hash });
-      }
-      return rows.length;
+      const rows = rowsOf<RecordedRow>(this.#db, SQL.recordedBefore, { before, at: last.at, rowid: last.rowid, limit: ENTRIES_OF_A_PIECE });
+      const expired = rows.filter((row) => row.is_marked === 0);
+      if (expired.length === 0) return rows;
+      const ids = JSON.stringify(expired.map((row) => row.id));
+      this.#db.query(SQL.deleteNotes).run({ ids });
+      this.#db.query(SQL.deleteEntries).run({ ids });
+      this.#db.query(SQL.deleteOrphanQuestions).run({ hashes: JSON.stringify([...new Set(expired.map((row) => row.hash))]) });
+      return rows;
     }).immediate();
-  }
-
-  /** The file's pages, free pages, vacuum mode and rows still to carry forward. Reads only SQLite's own counters and one indexed count. */
-  storage(): DecisionLogStorage {
-    const number = (sql: string): number => Number(Object.values(rowsOf<Record<string, number>>(this.#db, sql)[0] ?? {})[0] ?? 0);
-    const mode = number('PRAGMA auto_vacuum');
-    return {
-      pageSize: number('PRAGMA page_size'),
-      pageCount: number('PRAGMA page_count'),
-      freePages: number('PRAGMA freelist_count'),
-      vacuum: mode === 2 ? 'incremental' : mode === 1 ? 'full' : 'none',
-      rowsToCarry: number(SQL.rowsToCarryCount),
-    };
-  }
-
-  /**
-   * Gives up to `pages` free pages back to the file system (a file in incremental vacuum mode); returns how many
-   * went. Each call is one short write that moves pages from the end of the file, never a whole-file rewrite.
-   */
-  reclaim(pages: number): number {
-    if (!Number.isSafeInteger(pages) || pages < 1) throw new RangeError('Reclaiming decision log space needs a positive page count.');
-    this.flushNotes();
-    const before = this.storage().freePages;
-    this.#db.query(`PRAGMA incremental_vacuum(${pages})`).all();
-    return Math.max(0, before - this.storage().freePages);
-  }
-
-  /**
-   * The last step of carrying a file written before version 6 forward, once every row is carried: one rewrite
-   * of the file (VACUUM) that switches it to incremental vacuum mode, so every later pass frees space a batch
-   * at a time. Returns the sizes before carrying forward began and now, once; undefined when this file was not
-   * carried forward or the step already ran. The caller runs it only when the live data is small, because the
-   * rewrite holds the file for as long as copying that data takes.
-   */
-  finishCarryForward(): DecisionLogCarriedForward | undefined {
-    this.flushNotes();
-    const recorded = rowsOf<{ readonly value: string }>(this.#db, SQL.carriedFrom)[0];
-    if (recorded === undefined) return undefined;
-    if (this.storage().vacuum !== 'incremental') {
-      this.#db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
-      this.#db.exec('VACUUM;');
-    }
-    this.#db.query(SQL.forgetCarriedFrom).run();
-    this.#db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-    const now = this.storage();
-    return { fromBytes: Number(recorded.value), toBytes: now.pageCount * now.pageSize };
-  }
-
-  /** Hands the space freed by pruning back from the write-ahead log. */
-  checkpoint(): void {
-    this.flushNotes();
-    this.#db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
   }
 
   get(id: string): DecisionEntry | undefined {

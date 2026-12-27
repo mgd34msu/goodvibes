@@ -2,11 +2,14 @@ import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  AskedTooOftenError,
+  BranchNotThereError,
   defineModule,
   firstChars,
   isBranchName,
   lastChars,
   projectAskedOrFrom,
+  RefusedError,
   StartedFromSchema,
   unrefTimer,
   type GoodVibesModule,
@@ -39,6 +42,8 @@ import {
   type CiUntrustedContentScreener,
 } from './abi-routes.ts';
 import { KnownCiFailures, runAddress, type CiBranch, type CiFailure } from './known-failures.ts';
+import { LookRounds } from './look-rounds.ts';
+import { CiPauses, type CiPause } from './pauses.ts';
 import { PushWatch } from './pushes.ts';
 import { buildCiRepairPrompt, stripUntrustedLogControls, type CiRepairBrief } from './repair-prompt.ts';
 import { failedJobsOf, noteFailures, parseFailedRuns, type FailedRun } from './told-failures.ts';
@@ -64,6 +69,8 @@ export interface CiCheckRun extends GitHubCheckRun {
   readonly mergeRequest?: number | undefined;
   /** The number of the first GitLab pipeline, for one that it or one of those has started. */
   readonly startedBy?: number | undefined;
+  /** Its branch has been deleted, and nothing of it runs any more. Never stored. */
+  readonly isLeftOver?: true | undefined;
 }
 
 export interface CiWatchTarget {
@@ -80,6 +87,8 @@ export interface CiWatchTarget {
   readonly prNumber?: number | undefined;
   readonly autoRetire: boolean;
   readonly retiredAt?: number | undefined;
+  /** Why it has ended, when that isn't because everything has passed: the branch is gone, or no check ever showed up. */
+  readonly endedBy?: 'gone' | 'no-checks' | undefined;
   readonly policyRevision: string;
   readonly maxRepairs: number;
   readonly repairAttempts: number;
@@ -198,6 +207,13 @@ export interface CiWatchServiceOptions {
   readonly meaningOfFailure?: ((failure: ReportedFailure) => Promise<FailureVerdict>) | undefined;
   /** Asks the forge which commit a watched ref is at. */
   readonly newestCommit?: ((target: CiWatchTarget) => Promise<string | undefined>) | undefined;
+  /**
+   * Asks GitHub for a mark of each of these branches at once. It is another one as soon as something about its checks
+   * has changed, and undefined for a branch that isn't there; one that is missing has to be looked at by itself.
+   */
+  readonly marksOfBranches?: ((owner: string, repo: string, branches: readonly string[]) => Promise<ReadonlyMap<string, string | undefined>>) | undefined;
+  /** Stands for the server and the token that a forge is asked with now. A forge counts the requests of each token together. */
+  readonly askerOf?: ((forge: CiForgeKind) => Promise<string>) | undefined;
   readonly onFailure?: ((target: CiWatchTarget, checks: readonly CiCheckRun[]) => Promise<void> | void) | undefined;
   readonly sessions?: CiRepairSessions | undefined;
   /** Where the forges are asked. Only what is pushed there is watched. */
@@ -281,14 +297,15 @@ const FAILING_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled', 'start
 const DEFAULT_MAX_REPAIRS = 3;
 const MAX_RETAINED_CONTINUATIONS = 500;
 const MAX_RETAINED_RETIRED_TARGETS = 200;
-const MAX_ACTIVE_TARGETS = 500;
-const MAX_LOADED_TARGETS = 1_000;
+/** A commit that has had no checks for so long gets none. */
+const WAITS_FOR_CHECKS_MS = 24 * 60 * 60_000;
+/** Where nothing changes, the forge is asked again after a quarter of the time that has gone by, or after this. */
+const LONGEST_BETWEEN_LOOKS_MS = 6 * 60 * 60_000;
 const MAX_CHECK_NAME_CHARS = 256;
 const MAX_CHECK_STATUS_CHARS = 64;
 const MAX_CHECK_URL_CHARS = 2_048;
 const MAX_CHECK_LOG_INPUT_CHARS = 32_768;
 const MAX_PIPELINE_GROUPS_PER_TARGET = 50;
-const MAX_CONCURRENT_POLL_CHECKS = 8;
 const MIN_POLL_INTERVAL_MS = 10_000;
 const MAX_POLL_INTERVAL_MS = 86_400_000;
 
@@ -519,6 +536,11 @@ interface TargetDbRow {
   readonly updated_at: number;
   readonly newest_pipelines_json: string | null;
   readonly failed_runs_json: string | null;
+  readonly waits_since: number | null;
+  readonly was_there: number;
+  readonly ended_by: string | null;
+  readonly quiet_since: number | null;
+  readonly quiet_seen: string | null;
 }
 
 interface ContinuationDbRow {
@@ -555,13 +577,32 @@ export class CiWatchService {
   private readonly newestCommits = new Map<string, string>();
   /** Per watch the commit that the last checks were of. */
   private readonly checkedCommits = new Map<string, string>();
+  /** Since when there have been no checks at all for the commit that a watch waits for. */
+  private readonly waitsSince = new Map<string, number>();
+  /** What the looks at a branch show again and again where nothing runs, and since when: the same failure, or no checks. */
+  private readonly quiet = new Map<string, { readonly since: number; readonly seen: string }>();
+  /** The watches whose branch the forge has had. */
+  private readonly wasThere = new Set<string>();
+  /** Those whose branch it no longer had at the last look. It may have been deleted only to be pushed anew. */
+  private readonly notThere = new Set<string>();
+  /** Per watch when the forge has answered last. */
+  private readonly lookedAt = new Map<string, number>();
+  /**
+   * Per watch the mark that its branch had when its checks were read, see `marksOfBranches`. GitHub's answers can be a
+   * little apart, so the checks are read once more in the next round before the mark stands for them.
+   */
+  private readonly marks = new Map<string, { readonly mark: string; readonly isSettled: boolean }>();
   private nextTargetRowOrder = 1;
   private disposed = false;
   private stateGeneration = 0;
 
+  /** Something else than a look has changed the watch: what a look under way finds is of before. */
   private bumpTargetMutationRev(id: string): number {
     const next = (this.targetMutationRevs.get(id) ?? 0) + 1;
     this.targetMutationRevs.set(id, next);
+    this.marks.delete(id);
+    this.notThere.delete(id);
+    this.quiet.delete(id);
     return next;
   }
 
@@ -573,6 +614,9 @@ export class CiWatchService {
   }
 
   readonly knownFailures: KnownCiFailures;
+  private readonly pauses: CiPauses;
+  /** What `askerOf` has answered last, by forge. */
+  private readonly askers = new Map<CiForgeKind, string>();
   /** Told of the commands that run, it watches what they push. */
   readonly pushes = new PushWatch<AutoMintOptions>((push, folder, options) => this.autoMint(push, folder, options), () => this.forgeAddresses());
   /** Takes the failures that have waited for the end of a repair. */
@@ -592,6 +636,12 @@ export class CiWatchService {
     this.failedRuns,
     this.newestCommits,
     this.checkedCommits,
+    this.waitsSince,
+    this.quiet,
+    this.wasThere,
+    this.notThere,
+    this.lookedAt,
+    this.marks,
     this.countedElsewhere,
     this.lastErrors,
   ];
@@ -613,6 +663,7 @@ export class CiWatchService {
       this.loadFromDb(stored);
     }
     this.knownFailures = new KnownCiFailures(this.db);
+    this.pauses = new CiPauses(this.db);
     void this.takeUpRepairs().catch(() => {});
   }
 
@@ -671,15 +722,12 @@ export class CiWatchService {
 
   private loadFromDb(db: Database): void {
     this.pruneRetiredTargets();
-    const activeRows = db.query<TargetDbRow, [number]>(
-      'SELECT rowid AS _rowid, * FROM mod_ci_watch_targets WHERE retired_at IS NULL ORDER BY updated_at DESC, rowid DESC LIMIT ?',
-    ).all(MAX_LOADED_TARGETS);
-    const remainingCap = Math.max(0, Math.min(MAX_RETAINED_RETIRED_TARGETS, MAX_LOADED_TARGETS - activeRows.length));
-    const retiredRows = remainingCap > 0
-      ? db.query<TargetDbRow, [number]>(
-          'SELECT rowid AS _rowid, * FROM mod_ci_watch_targets WHERE retired_at IS NOT NULL ORDER BY retired_at DESC, updated_at DESC, rowid DESC LIMIT ?',
-        ).all(remainingCap)
-      : [];
+    const activeRows = db.query<TargetDbRow, []>(
+      'SELECT rowid AS _rowid, * FROM mod_ci_watch_targets WHERE retired_at IS NULL ORDER BY updated_at DESC, rowid DESC',
+    ).all();
+    const retiredRows = db.query<TargetDbRow, []>(
+      'SELECT rowid AS _rowid, * FROM mod_ci_watch_targets WHERE retired_at IS NOT NULL ORDER BY retired_at DESC, updated_at DESC, rowid DESC',
+    ).all();
     const rows = [...activeRows, ...retiredRows];
     for (const r of rows) {
       if (typeof r._rowid === 'number' && Number.isFinite(r._rowid)) {
@@ -695,6 +743,9 @@ export class CiWatchService {
       }
       this.newestPipelines.set(r.id, parseNewestPipelines(r.newest_pipelines_json));
       this.failedRuns.set(r.id, parseFailedRuns(r.failed_runs_json));
+      if (r.waits_since !== null) this.waitsSince.set(r.id, r.waits_since);
+      if (r.quiet_since !== null) this.quiet.set(r.id, { since: r.quiet_since, seen: r.quiet_seen ?? '' });
+      if (r.was_there !== 0) this.wasThere.add(r.id);
       this.targets.set(r.id, {
         id: r.id,
         forge: parseForgeKind(r.forge),
@@ -709,6 +760,7 @@ export class CiWatchService {
         ...(r.pr_number !== null ? { prNumber: r.pr_number } : {}),
         autoRetire: r.auto_retire !== 0,
         ...(r.retired_at !== null ? { retiredAt: r.retired_at } : {}),
+        ...(r.ended_by === 'gone' || r.ended_by === 'no-checks' ? { endedBy: r.ended_by } : {}),
         policyRevision: r.policy_revision || 'v1',
         maxRepairs: sanitizeMaxRepairs(r.max_repairs, false),
         repairAttempts: Number.isFinite(r.repair_attempts) ? Math.max(0, Math.trunc(r.repair_attempts)) : 0,
@@ -752,10 +804,11 @@ export class CiWatchService {
     this.bumpTargetRowOrder(target.id);
     const newestPipelines = this.newestPipelines.get(target.id);
     const failedRuns = this.failedRuns.get(target.id);
+    const quiet = this.quiet.get(target.id);
     this.db?.query(`
       INSERT OR REPLACE INTO mod_ci_watch_targets
-      (id, forge, project_id, owner, repo, ref, last_status, failing_checks_json, last_job_log_excerpt, contract_id, pr_number, auto_retire, retired_at, policy_revision, policy_revoked_at, max_repairs, repair_attempts, failure_waits, updated_at, newest_pipelines_json, failed_runs_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (id, forge, project_id, owner, repo, ref, last_status, failing_checks_json, last_job_log_excerpt, contract_id, pr_number, auto_retire, retired_at, policy_revision, policy_revoked_at, max_repairs, repair_attempts, failure_waits, updated_at, newest_pipelines_json, failed_runs_json, waits_since, was_there, ended_by, quiet_since, quiet_seen)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       target.id,
       target.forge,
@@ -778,6 +831,11 @@ export class CiWatchService {
       target.updatedAt,
       newestPipelines?.size ? JSON.stringify(Object.fromEntries(newestPipelines)) : null,
       failedRuns?.length ? JSON.stringify(failedRuns) : null,
+      this.waitsSince.get(target.id) ?? null,
+      this.wasThere.has(target.id) ? 1 : 0,
+      target.endedBy ?? null,
+      quiet?.since ?? null,
+      quiet?.seen ?? null,
     );
     if (target.retiredAt !== undefined) {
       this.pruneRetiredTargets();
@@ -839,13 +897,6 @@ export class CiWatchService {
     if (this.disposed) {
       throw new Error('CiWatchService is disposed');
     }
-    let activeCount = 0;
-    for (const existing of this.targets.values()) {
-      if (existing.retiredAt === undefined) activeCount += 1;
-    }
-    if (activeCount >= MAX_ACTIVE_TARGETS) {
-      throw new Error(`Maximum active CI watch targets (${MAX_ACTIVE_TARGETS}) reached`);
-    }
     const forge: CiForgeKind = parseForgeKind(opts?.forge);
     const safeOwner = validateRepoSlug(owner, 'owner', forge === 'gitlab');
     const safeRepo = validateRepoSlug(repo, 'repo');
@@ -886,10 +937,8 @@ export class CiWatchService {
     };
     this.targets.set(id, target);
     this.bumpTargetMutationRev(id);
+    this.waitsSince.set(id, target.updatedAt);
     this.persist(target);
-    if (this.targets.size > MAX_LOADED_TARGETS) {
-      this.pruneRetiredTargets();
-    }
     return target;
   }
 
@@ -944,6 +993,8 @@ export class CiWatchService {
     if (existing) {
       // Invalidate any in-flight pre-push check(id) so stale pre-push results never overwrite/auto-retire the new push
       this.bumpTargetMutationRev(existing.id);
+      this.waitsSince.set(existing.id, Date.now());
+      this.lookedAt.delete(existing.id);
       // Re-arm status to 'pending' on a new push so a follow-up failure on repair fix #1 fires attempt #2
       // Also clear any stale lastJobLogExcerpt from a prior failing commit.
       if (existing.lastStatus !== 'pending' || existing.lastJobLogExcerpt !== undefined) {
@@ -958,6 +1009,7 @@ export class CiWatchService {
         this.persist(rearmed);
         return { minted: false, target: rearmed, reason: 'Active watch re-armed for new push' };
       }
+      this.persist(existing);
       return { minted: false, target: existing, reason: 'Active watch already exists for this ref' };
     }
     const elsewhere = opts?.watchedElsewhere;
@@ -996,6 +1048,127 @@ export class CiWatchService {
   list(includeRetired = false): CiWatchTarget[] {
     const all = [...this.targets.values()];
     return includeRetired ? all : all.filter((t) => t.retiredAt === undefined);
+  }
+
+  /** Whether to look at a branch by itself now. Where nothing changes that happens less and less often. */
+  isDue(id: string, now = Date.now()): boolean {
+    const quiet = this.quiet.get(id);
+    const lookedAt = this.lookedAt.get(id);
+    if (!quiet || lookedAt === undefined || lookedAt > now || this.notThere.has(id)) return true;
+    return now - lookedAt >= Math.min((now - quiet.since) / 4, LONGEST_BETWEEN_LOOKS_MS);
+  }
+
+  /** What to look at now, those together that one question to GitHub is enough for. With that one the quiet branches cost nothing more. */
+  dueTogether(isLeftOut: (target: CiWatchTarget) => boolean): ReadonlyArray<readonly CiWatchTarget[]> {
+    const groups = new Map<string, CiWatchTarget[]>();
+    for (const target of this.list()) {
+      if (isLeftOut(target)) continue;
+      const key = target.forge === 'github' && this.options?.marksOfBranches ? `${target.owner}/${target.repo}` : target.id;
+      const group = groups.get(key);
+      if (group) group.push(target);
+      else groups.set(key, [target]);
+    }
+    return [...groups.values()].filter((group) => group.some(({ id }) => this.isDue(id) || (group.length > 1 && this.marks.has(id))));
+  }
+
+  /** Somebody looks at the list: from now on the branches where nothing has changed are looked at as often as the others. */
+  listOpened(): void {
+    this.quiet.clear();
+  }
+
+  private async askerOf(forge: CiForgeKind): Promise<string> {
+    // Without a usable token nothing is asked anyway, and the question itself says why.
+    const asker = await this.options?.askerOf?.(forge).catch(() => undefined) ?? forge;
+    const before = this.askers.get(forge);
+    this.askers.set(forge, asker);
+    // With another token or another server there may be more to see.
+    if (before !== undefined && before !== asker) for (const target of this.list()) if (target.forge === forge) this.lookedAt.delete(target.id);
+    return asker;
+  }
+
+  /** Every question to a forge goes through here. `isAnswer` tells whether it was asked and has answered. */
+  private async ask<T>(forge: CiForgeKind, question: () => Promise<T>, isAnswer: (answer: T) => boolean = () => true): Promise<T> {
+    return this.pauses.ask(await this.askerOf(forge), question, isAnswer);
+  }
+
+  /** The forges with running watches that are not asked now, since they were asked too often. */
+  async pausedForges(): Promise<ReadonlyMap<CiForgeKind, CiPause>> {
+    const forges = [...new Set(this.list().map(({ forge }) => forge))];
+    const pauses = await Promise.all(forges.map(async (forge) => [forge, this.pauses.of(await this.askerOf(forge))] as const));
+    return new Map(pauses.flatMap(([forge, pause]) => (pause ? [[forge, pause] as const] : [])));
+  }
+
+  /** The marks of these branches of one repository, as far as GitHub tells them. */
+  async marksOf(targets: readonly CiWatchTarget[]): Promise<ReadonlyMap<string, string | undefined>> {
+    const [first] = targets;
+    const marksOfBranches = this.options?.marksOfBranches;
+    if (!first || !marksOfBranches) return new Map();
+    const branches = [...new Set(targets.map(({ ref }) => ref))];
+    return this.ask('github', () => marksOfBranches(first.owner, first.repo, branches), ({ size }) => size > 0)
+      .catch(() => new Map<string, string | undefined>());
+  }
+
+  /** Whether to look at a branch by itself, with the marks of its repository known. */
+  hasToBeLookedAt({ id, ref }: CiWatchTarget, marks: ReadonlyMap<string, string | undefined>): boolean {
+    // Told as not there, it is looked at once more if it was there before.
+    return marks.get(ref) !== undefined || (marks.has(ref) && this.marks.has(id)) || this.isDue(id);
+  }
+
+  /** The watch as it was looked at just now, if nothing about its checks has changed since they were read. */
+  isAsBefore(id: string, mark: string): CiWatchTarget | undefined {
+    const target = this.targets.get(id);
+    const known = this.marks.get(id);
+    if (!target || target.retiredAt !== undefined || known?.mark !== mark || !known.isSettled) return undefined;
+    const now = Date.now();
+    if (target.autoRetire && this.hasWaitedLong(id, now)) return undefined;
+    const seen: CiWatchTarget = { ...target, updatedAt: now };
+    this.targets.set(id, seen);
+    this.lookedAt.set(id, now);
+    this.lastErrors.delete(id);
+    this.notThere.delete(id);
+    return seen;
+  }
+
+  /** Ends a watch where not everything has passed. */
+  private endFor(endedBy: 'gone' | 'no-checks', target: CiWatchTarget): CiWatchTarget {
+    const now = Date.now();
+    const { failureWaits: _nothingToRepair, ...rest } = target;
+    const ended: CiWatchTarget = { ...rest, endedBy, retiredAt: now, updatedAt: now };
+    this.targets.set(target.id, ended);
+    this.lastErrors.delete(target.id);
+    this.persist(ended);
+    return ended;
+  }
+
+  /** The forge doesn't have the branch. Whoever deletes one may push it anew, so the watch ends when that is so at the next look too. */
+  private noteNotThere(target: CiWatchTarget): CiWatchTarget | undefined {
+    const { id } = target;
+    if (this.wasThere.has(id)) {
+      if (this.notThere.has(id)) return this.endFor('gone', target);
+      this.notThere.add(id);
+    } else if (target.autoRetire && this.hasWaitedLong(id, Date.now())) {
+      return this.endFor('no-checks', target);
+    } else if (!this.waitsSince.has(id) || !this.quiet.has(id)) {
+      const now = Date.now();
+      if (!this.waitsSince.has(id)) this.waitsSince.set(id, now);
+      if (!this.quiet.has(id)) this.quiet.set(id, { since: now, seen: '' });
+      this.persist(target);
+    }
+    return undefined;
+  }
+
+  /** Notes since when a branch where nothing runs shows the same. */
+  private noteQuiet(id: string, checks: readonly CiCheckRun[], status: CiWatchTarget['lastStatus'], now: number): void {
+    if (checks.length > 0 && status === 'pending') {
+      this.quiet.delete(id);
+      return;
+    }
+    const seen = Bun.hash(JSON.stringify(checks.map((check) => JSON.stringify([check.name, check.status, check.conclusion, check.run, check.commit])).sort())).toString(36);
+    if (this.quiet.get(id)?.seen !== seen) this.quiet.set(id, { since: now, seen });
+  }
+
+  private hasWaitedLong(id: string, now: number): boolean {
+    return now - (this.waitsSince.get(id) ?? now) >= WAITS_FOR_CHECKS_MS;
   }
 
   rows(includeRetired?: boolean): CiWatchRow[] {
@@ -1362,7 +1535,11 @@ export class CiWatchService {
       ? (extractFailingJobLogExcerpt(checks) ?? (stillFailing.length > 0 ? latest.lastJobLogExcerpt : undefined))
       : undefined;
     const now = Date.now();
-    const shouldRetire = lastStatus === 'passing' && latest.autoRetire;
+    if (checks.length > 0) this.waitsSince.delete(id);
+    else if (isCompleteSnapshot && !this.waitsSince.has(id)) this.waitsSince.set(id, now);
+    if (isCompleteSnapshot) this.noteQuiet(id, checks, lastStatus, now);
+    const getsNone = isCompleteSnapshot && checks.length === 0 && latest.autoRetire && this.hasWaitedLong(id, now);
+    const shouldRetire = getsNone || (lastStatus === 'passing' && latest.autoRetire);
     const { lastJobLogExcerpt: _droppedExcerpt, failureWaits, ...baseTarget } = latest;
     const waits = lastStatus === 'failing' && (failureWaits === true || (newlyFailing && this.repairAtWork(id) !== undefined));
     const updated: CiWatchTarget = {
@@ -1372,6 +1549,7 @@ export class CiWatchService {
       ...(waits ? { failureWaits: true } : {}),
       ...(jobLogExcerpt !== undefined ? { lastJobLogExcerpt: jobLogExcerpt } : {}),
       ...(shouldRetire ? { retiredAt: now } : {}),
+      ...(getsNone ? { endedBy: 'no-checks' as const } : {}),
       updatedAt: now,
     };
     this.targets.set(id, updated);
@@ -1427,7 +1605,10 @@ export class CiWatchService {
     const { forge, owner, repo, commit } = event;
     const checks = await Promise.all(event.checks.map(async (check) => {
       if (!ask || !isFailingCheck(check)) return check;
-      const { means, run }: FailureVerdict = await ask({ forge, owner, repo, check, ...more }).catch(() => ({ means: 'failure' as const }));
+      const weigh = (): Promise<FailureVerdict> => ask({ forge, owner, repo, check, ...more });
+      // For a job whose commit isn't known nothing can be asked.
+      const isAsked = more?.job === undefined || more.job.commit !== undefined;
+      const { means, run }: FailureVerdict = await (isAsked ? this.ask(forge, weigh, () => false) : weigh()).catch(() => ({ means: 'failure' as const }));
       return asItCounts(run ? { ...check, run } : check, means);
     }));
     if (commit === undefined) return { ...event, checks };
@@ -1444,7 +1625,7 @@ export class CiWatchService {
     if (!ask || commit === target.ref) return true;
     const { isNew } = noteFailures(this.failedRuns.get(target.id) ?? [], checks.filter(isFailingCheck), target.lastStatus === 'failing');
     if (!isNew && this.newestCommits.get(target.id) === commit) return true;
-    const newest = await ask(target).catch(() => undefined);
+    const newest = await this.ask(target.forge, () => ask(target), (answer) => answer !== undefined).catch(() => undefined);
     if (newest === undefined) return true;
     if (!this.disposed && this.targets.has(target.id)) this.newestCommits.set(target.id, newest);
     return newest === commit;
@@ -1536,7 +1717,8 @@ export class CiWatchService {
     return seen.newlyFailing ? { target: seen.target, checks: seen.checks } : undefined;
   }
 
-  async check(id: string): Promise<CiCheckResult> {
+  /** Looks at the checks of a watched branch. `mark` is the one it had just before, see `marksOfBranches`. */
+  async check(id: string, mark?: string): Promise<CiCheckResult> {
     if (this.disposed) throw new Error('CiWatchService is disposed');
     const existing = this.targets.get(id);
     if (!existing) throw new Error(notWatched(id));
@@ -1547,18 +1729,31 @@ export class CiWatchService {
     const isNewestLook = (): boolean => this.targetCheckSeqs.get(id) === myCheckSeq && this.targets.has(id);
     let rawChecks: readonly CiCheckRun[];
     try {
-      if (this.options?.forgeCheckFetcher) {
-        rawChecks = await this.options.forgeCheckFetcher(existing);
-      } else if (existing.forge === 'github') {
-        rawChecks = await this.github.getChecks(existing.owner, existing.repo, existing.ref, { verdict: true });
-      } else {
+      rawChecks = await this.ask(existing.forge, async () => {
+        if (this.options?.forgeCheckFetcher) return this.options.forgeCheckFetcher(existing);
+        if (existing.forge === 'github') return this.github.getChecks(existing.owner, existing.repo, existing.ref, { verdict: true });
         throw new Error(`No forgeCheckFetcher configured for ${existing.forge} target "${existing.id}"`);
-      }
+      });
     } catch (err) {
-      if (isNewestLook()) this.lastErrors.set(id, firstChars(err instanceof Error ? err.message : String(err), 500));
-      throw err;
+      // Nothing was found out about this branch, and the pause is told for all of the forge.
+      if (err instanceof AskedTooOftenError || !isNewestLook()) throw err;
+      // Without a connection, or when the forge has a fault, it is asked again in the next round.
+      if (err instanceof RefusedError && err.code !== 'SERVICE_REFUSED') this.lookedAt.set(id, Date.now());
+      let problem = err;
+      if (err instanceof BranchNotThereError) {
+        const target = this.targets.get(id);
+        const isStillMeant = target && target.retiredAt === undefined && (this.targetMutationRevs.get(id) ?? 0) === startMutationRev;
+        const ended = isStillMeant ? this.noteNotThere(target) : undefined;
+        if (ended) return { target: ended, checks: [], newlyFailing: false };
+        problem = new BranchNotThereError(err.service, err.branch, this.wasThere.has(id));
+      }
+      this.lastErrors.set(id, firstChars(problem instanceof Error ? problem.message : String(problem), 500));
+      throw problem;
     }
-    if (isNewestLook()) this.lastErrors.delete(id);
+    if (isNewestLook()) {
+      this.lastErrors.delete(id);
+      this.lookedAt.set(id, Date.now());
+    }
     if (this.disposed || gen !== this.stateGeneration) {
       throw new Error('CiWatchService disposed or cleared during check');
     }
@@ -1577,11 +1772,27 @@ export class CiWatchService {
       };
     }
     this.targetAppliedCheckSeqs.set(id, myCheckSeq);
+    this.wasThere.add(id);
+    if (mark !== undefined) {
+      const before = this.marks.get(id)?.mark;
+      this.marks.set(id, { mark, isSettled: before === mark });
+      // Also a commit without checks after another one without any is a change.
+      if (before !== undefined && before !== mark) {
+        this.quiet.delete(id);
+        if (this.waitsSince.has(id)) this.waitsSince.set(id, Date.now());
+      }
+    }
     const applied = this.applyCheckResults(id, rawChecks, { complete: true });
     if (applied.newlyFailing) {
       invokeOnFailure(this.options?.onFailure, applied.target, applied.checks, () => !this.disposed);
     }
-    return applied;
+    if (rawChecks.length === 0 || !rawChecks.every(({ isLeftOver }) => isLeftOver)) {
+      this.notThere.delete(id);
+      return applied;
+    }
+    const after = this.targets.get(id);
+    const ended = after && after.retiredAt === undefined ? this.noteNotThere(after) : undefined;
+    return ended ? { ...applied, target: ended } : applied;
   }
 }
 
@@ -1611,7 +1822,13 @@ export function createCiWatchModule(
     return service;
   };
   let poller: ReturnType<typeof setInterval> | null = null;
-  const inFlightChecks = new Set<string>();
+  let rounds: LookRounds | null = null;
+  const endRounds = (): void => {
+    if (poller) clearInterval(poller);
+    rounds?.end();
+    poller = null;
+    rounds = null;
+  };
   let disposed = false;
   let generation = 0;
   return defineModule({
@@ -1636,7 +1853,6 @@ export function createCiWatchModule(
       disposed = false;
       generation += 1;
       const gen = generation;
-      inFlightChecks.clear();
       const svc = getService();
       const assertActive = (): CiWatchService => {
         if (disposed || gen !== generation) {
@@ -1668,40 +1884,19 @@ export function createCiWatchModule(
         if (!options?.onFailure || svc.hasOnFailureCallback()) return;
         dispatchAbiFailure(target, checks);
       };
-      if (poller) { clearInterval(poller); poller = null; }
+      endRounds();
       if (options?.pollIntervalMs !== undefined) {
         if (!Number.isFinite(options.pollIntervalMs)) {
           throw new Error(`Invalid CI watch pollIntervalMs: must be a finite number (got ${String(options.pollIntervalMs)})`);
         }
         if (options.pollIntervalMs >= MIN_POLL_INTERVAL_MS) {
           const safeIntervalMs = Math.min(Math.floor(options.pollIntervalMs), MAX_POLL_INTERVAL_MS);
-          poller = setInterval(() => {
-            if (disposed || gen !== generation) return;
-            const queue = svc.list(false).filter((t) => !inFlightChecks.has(t.id));
-            if (queue.length === 0) return;
-            let cursor = 0;
-            const launchNext = (): void => {
-              while (!disposed && gen === generation && inFlightChecks.size < MAX_CONCURRENT_POLL_CHECKS && cursor < queue.length) {
-                const targetToCheck = queue[cursor]!;
-                cursor += 1;
-                if (inFlightChecks.has(targetToCheck.id)) continue;
-                inFlightChecks.add(targetToCheck.id);
-                void svc.check(targetToCheck.id).then(({ target, checks, newlyFailing }) => {
-                  if (disposed || gen !== generation) return;
-                  publishCiWatchFleetEvent(ctx, target);
-                  if (newlyFailing) {
-                    dispatchModuleFailure(target, checks);
-                  }
-                }).catch(() => {}).finally(() => {
-                  if (gen === generation) {
-                    inFlightChecks.delete(targetToCheck.id);
-                    launchNext();
-                  }
-                });
-              }
-            };
-            launchNext();
-          }, safeIntervalMs);
+          const looks = new LookRounds(svc, ({ target, checks, newlyFailing }) => {
+            publishCiWatchFleetEvent(ctx, target);
+            if (newlyFailing) dispatchModuleFailure(target, checks);
+          });
+          rounds = looks;
+          poller = setInterval(() => void looks.begin().catch(() => {}), safeIntervalMs);
           unrefTimer(poller);
         }
       }
@@ -1737,8 +1932,17 @@ export function createCiWatchModule(
         method: 'ci.watch.list',
         riskClass: 'read',
         description: 'List CI watch targets',
-        inputSchema: z.object({ includeRetired: z.boolean().optional() }).optional(),
-        handler: async (p) => ({ targets: assertActive().rows(p?.includeRetired) }),
+        inputSchema: z.object({
+          includeRetired: z.boolean().optional(),
+          /** Not only read again after a change. */
+          isOpened: z.boolean().optional(),
+        }).optional(),
+        handler: async (p) => {
+          const active = assertActive();
+          if (p?.isOpened) active.listOpened();
+          const pauses = await active.pausedForges();
+          return { targets: active.rows(p?.includeRetired), pauses: [...pauses.values()] };
+        },
       });
       ctx.registerRpc({
         method: 'ci.watch.check',
@@ -1848,8 +2052,7 @@ export function createCiWatchModule(
     dispose() {
       disposed = true;
       generation += 1;
-      if (poller) { clearInterval(poller); poller = null; }
-      inFlightChecks.clear();
+      endRounds();
       options?.onReady?.(null);
       if (typeof serviceOrFactory === 'function') {
         service?.dispose();

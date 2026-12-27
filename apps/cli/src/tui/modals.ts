@@ -4,13 +4,13 @@
 
 export {
   type SurfaceModalBuildOptions,
-  computeModalBodyHeight,
   measureSurfaceModalScroll,
   buildSurfaceModalLayer,
   NARROW_MODAL_BREAKPOINT,
 } from './modals/layout.ts';
 
 export {
+  CHANGES_VIEWS,
   type ChangesViewScope,
   type ChangedFileEntry,
   withReviewComment,
@@ -25,8 +25,6 @@ export {
 
 export {
   type ContextMessageSummary,
-  contextInspectorHeaderLines,
-  computeContextInspectorMaxScrollBack,
   measureContextInspectorScroll,
   buildContextInspectorModal,
   type CompactionHistoryEntry,

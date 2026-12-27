@@ -83,6 +83,7 @@ import type {
 } from './daemon-context.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { createRepositoryFinder, forgeAddresses, serverOfToken } from './forge-addresses.ts';
+import { namesInEnvironment } from './keys-in-environment.ts';
 import { MailNotices } from './mail-notices.ts';
 import { isOutside, ModuleStartError, thrownText } from './module-start.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
@@ -580,6 +581,7 @@ export function populateOptInCatalog(deps: {
       return policy.clampPermissionMode(parsed.success ? parsed.data : 'ask');
     },
     getExtraSecrets: () => secretValuesProvider(),
+    getSecretsForLogs: () => secrets.withServersShown(secretValuesProvider()),
     sharedCardRedactor,
     optInRuntimes: live.optInRuntimes,
     onBrowserReady: (ctrl) => { live.activeBrowserHandle = ctrl; },
@@ -1118,13 +1120,6 @@ export function populateOptInCatalog(deps: {
           about: 'decisions',
           requiredAnyScopes: ['admin'],
         });
-      } else if (alert.kind === 'incomplete-window') {
-        channelBridge.dispatchScopedPush({
-          title: 'Not all decisions could be counted',
-          body: `There were more than ${alert.limit}, so it can't be said whether they are more than you set.`,
-          about: 'decisions',
-          requiredAnyScopes: ['admin'],
-        });
       } else if (alert.kind === 'unavailable') {
         channelBridge.dispatchScopedPush({
           title: 'The decisions could not be counted',
@@ -1263,6 +1258,7 @@ export async function registerCoreAndBuiltinModules(deps: {
         })
         .catch(() => {});
     },
+    namesInEnvironment: () => namesInEnvironment({ nativeDriver, pluginHost: daemonCtx.pluginHost, github, sink }),
   }));
   const rollbackDriverForSession = async (sessionId: string, turns: number): Promise<boolean> => {
     const ds = activeDriverSessions.get(sessionId);

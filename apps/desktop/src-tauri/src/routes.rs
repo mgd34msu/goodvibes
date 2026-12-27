@@ -1,25 +1,26 @@
 use crate::discovery::parse_authority;
 use crate::hosts::is_valid_safe_host_id;
+use crate::preview_window::PREVIEW_WINDOW_LABEL;
+use crate::sanitize_notification_text;
 
-/// Strict allowlist validator for opening external URLs from the desktop shell.
-/// Permits standard query strings (`&`, `%`, `=`, `?`, `#`) while rejecting non-HTTP(S) schemes,
-/// embedded userinfo (`@`), invalid authorities/ports, control characters, whitespace, and shell metacharacters.
+/// A web address that may go to the browser. No shell reads it, so whatever a page can have in its address may stand in it,
+/// but nobody's name or password.
 pub fn validate_external_url(url: &str) -> Result<String, String> {
     let trimmed = url.trim();
     let rest = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
-        .ok_or_else(|| "Only http:// and https:// URLs may be opened externally".to_string())?;
+        .ok_or("Only addresses that begin with http:// or https:// can be opened in the browser.")?;
     let host_part = rest.split(['/', '?', '#']).next().unwrap_or("");
     let _ = parse_authority(host_part)?;
-    if trimmed.chars().any(|c| {
-        c.is_control()
-            || c.is_whitespace()
-            || matches!(c, '"' | '\'' | '`' | '$' | ';' | '|' | '<' | '>' | '^' | '\\')
-    }) {
-        return Err("URL contains unsafe characters".to_string());
+    if host_part.contains('\\') || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("This is no web address.".to_string());
     }
     Ok(trimmed.to_string())
+}
+
+fn leads_nowhere(link: &str) -> String {
+    format!("\"{}\" leads to nothing in GoodVibes.", sanitize_notification_text(link, 200))
 }
 
 fn validate_session_segment(id: &str) -> bool {
@@ -76,7 +77,7 @@ fn validate_host_subroute(sub: &str) -> Result<String, String> {
                     return Ok(format!("/plugins/{pkey}"));
                 }
             }
-            Err(format!("Unsupported host subroute: {trimmed}"))
+            Err(leads_nowhere(trimmed))
         }
     }
 }
@@ -88,7 +89,7 @@ fn validate_host_route_tail(tail: &str) -> Result<String, String> {
         || tail.contains('#')
         || tail.contains('\\')
     {
-        return Err("Host route contains disallowed characters".to_string());
+        return Err(leads_nowhere(tail));
     }
     let trimmed = tail.trim_end_matches('/');
     let (host_id, subroute) = match trimmed.split_once('/') {
@@ -96,7 +97,7 @@ fn validate_host_route_tail(tail: &str) -> Result<String, String> {
         None => (trimmed, ""),
     };
     if !is_valid_safe_host_id(host_id) {
-        return Err(format!("Invalid host route id: {host_id}"));
+        return Err(leads_nowhere(tail));
     }
     let suffix = validate_host_subroute(subroute)?;
     Ok(format!("index.html#/host/{host_id}{suffix}"))
@@ -106,7 +107,7 @@ fn validate_host_route_tail(tail: &str) -> Result<String, String> {
 pub fn validate_window_route(route: Option<&str>) -> Result<String, String> {
     let raw = route.map(str::trim).unwrap_or("");
     if raw.chars().any(|c| c.is_control()) {
-        return Err("Desktop window route contains control characters".to_string());
+        return Err(leads_nowhere(raw));
     }
     match raw {
         "" | "#/chat" | "/chat" | "index.html" => Ok("index.html#/chat".to_string()),
@@ -140,7 +141,7 @@ pub fn validate_window_route(route: Option<&str>) -> Result<String, String> {
             {
                 return validate_host_route_tail(host_tail);
             }
-            Err("Unsupported desktop window route".to_string())
+            Err(leads_nowhere(raw))
         }
     }
 }
@@ -149,11 +150,11 @@ pub fn validate_window_route(route: Option<&str>) -> Result<String, String> {
 pub fn parse_deep_link_route(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.chars().any(|c| c.is_control()) {
-        return Err("Deep link contains disallowed control characters".to_string());
+        return Err(leads_nowhere(trimmed));
     }
     let rest = trimmed
         .strip_prefix("goodvibes://")
-        .ok_or_else(|| "Deep link must use goodvibes:// scheme".to_string())?;
+        .ok_or_else(|| leads_nowhere(trimmed))?;
     let host_or_path = rest.trim_matches('/');
     match host_or_path {
         "" | "chat" => Ok("index.html#/chat".to_string()),
@@ -178,13 +179,13 @@ pub fn parse_deep_link_route(raw: &str) -> Result<String, String> {
             if let Some(host_tail) = host_or_path.strip_prefix("host/") {
                 return validate_host_route_tail(host_tail);
             }
-            Err(format!("Unsupported goodvibes:// deep-link target: {host_or_path}"))
+            Err(leads_nowhere(trimmed))
         }
     }
 }
 
 /// Pick the preferred existing window label: `"main"` if present, otherwise the first live window
-/// in deterministic lexicographical order.
+/// in deterministic lexicographical order. The preview window is none of GoodVibes' own.
 pub fn select_primary_window_label<'a, I>(labels: I) -> Option<&'a str>
 where
     I: IntoIterator<Item = &'a str>,
@@ -194,7 +195,7 @@ where
         if label == "main" {
             return Some(label);
         }
-        if !label.is_empty() && fallback.is_none_or(|cur| label < cur) {
+        if !label.is_empty() && label != PREVIEW_WINDOW_LABEL && fallback.is_none_or(|cur| label < cur) {
             fallback = Some(label);
         }
     }

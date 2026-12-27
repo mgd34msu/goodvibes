@@ -3,11 +3,13 @@ import {
   assertSafePublicHttpsUrlResolved,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
+  requestUntilSilent,
   resolveSafePublicDestination,
+  SILENCE_MS,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
-import { movedText, refusalOf, refusalSaid } from './refusals.ts';
+import { errorText, LISTEN_SENTENCES, movedText, notOpenedText, refusalOf, refusalSaid } from './refusals.ts';
 import { socketAddress } from './socket-address.ts';
 
 export interface SlackSocketEnvelope {
@@ -31,7 +33,6 @@ export interface SlackSocketEvent {
 
 const SLACK_RECONNECT_BASE_MS = 3_000;
 const SLACK_RECONNECT_MAX_MS = 60_000;
-const SLACK_CONNECT_TIMEOUT_MS = 15_000;
 const SLACK_IDLE_TIMEOUT_MS = 90_000;
 const SLACK_PING_INTERVAL_MS = 30_000;
 const SLACK_HEALTHY_CONNECTION_MS = 5_000;
@@ -59,42 +60,6 @@ const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\
 
 function isUnresolvedSecretValue(value: string): boolean {
   return /[\r\n\0]/.test(value) || UNRESOLVED_SECRET_REF_RE.test(value);
-}
-
-async function readBoundedJsonWithAbort(
-  resp: Response,
-  maxBytes: number,
-  label: string,
-  signal: AbortSignal,
-): Promise<unknown> {
-  if (signal.aborted) {
-    await resp.body?.cancel().catch(() => {});
-    throw signal.reason instanceof Error ? signal.reason : new Error(`${label} aborted`);
-  }
-  return new Promise<unknown>((resolve, reject) => {
-    let settled = false;
-    const onAbort = (): void => {
-      if (settled) return;
-      settled = true;
-      void resp.body?.cancel().catch(() => {});
-      reject(signal.reason instanceof Error ? signal.reason : new Error(`${label} aborted`));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    readBoundedJsonStrict(resp, maxBytes, label).then(
-      (val) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        resolve(val);
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      },
-    );
-  });
 }
 
 /**
@@ -145,12 +110,13 @@ export class SlackSocketModeClient {
   private healthyTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
   private connected = false;
+  /** Slack has said that it brings what is written, on the connection that is open now. */
+  private isReady = false;
   private lastSignAt: number | undefined;
 
   constructor(
     private readonly options: {
       readonly appToken: string;
-      readonly connectTimeoutMs?: number | undefined;
       readonly idleTimeoutMs?: number | undefined;
       readonly pingIntervalMs?: number | undefined;
       readonly healthyConnectionMs?: number | undefined;
@@ -160,6 +126,7 @@ export class SlackSocketModeClient {
       readonly onEvent: (ev: SlackSocketEvent) => void;
       /** From now on Slack brings what is written, each time the connection begins. */
       readonly onReady?: (() => void) | undefined;
+      /** `error`: it could not connect and tries again; `fatal`: Slack refused it, and it has given up. Both say why. */
       readonly onStateChange?: ((state: 'connected' | 'disconnected' | 'error' | 'fatal', detail?: string) => void) | undefined;
     },
   ) {}
@@ -188,38 +155,28 @@ export class SlackSocketModeClient {
     try { this.bootstrapAbort?.abort(); } catch { /* ignore */ }
     const ac = new AbortController();
     this.bootstrapAbort = ac;
-    const timer = setTimeout(() => {
-      try { ac.abort(new Error('Slack did not answer within 15 seconds.')); } catch { /* ignore */ }
-    }, 15_000);
-    unrefTimer(timer);
     try {
-      let resp: Response;
-      if (fetchImpl === fetch) {
-        const dest = await resolveSafePublicDestination(openApiUrl, this.options.dnsLookupFn, { requireHttps: true, signal: ac.signal });
-        resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'POST', headers, signal: ac.signal });
-        if (resp.status >= 300 && resp.status < 400) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(movedText('Slack', resp.status));
-        }
-      } else {
-        resp = await fetchImpl(openApiUrl, {
-          method: 'POST',
-          redirect: 'error',
-          headers,
-          signal: ac.signal,
-        });
+      const dest = fetchImpl === fetch
+        ? await resolveSafePublicDestination(openApiUrl, this.options.dnsLookupFn, { requireHttps: true, signal: ac.signal })
+        : undefined;
+      const resp = await requestUntilSilent('Slack', (signal) => (dest
+        ? pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'POST', headers, signal })
+        : fetchImpl(openApiUrl, { method: 'POST', redirect: 'error', headers, signal })), ac.signal);
+      if (dest && resp.status >= 300 && resp.status < 400) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(movedText('Slack', resp.status));
       }
       if (!resp.ok) {
-        const { text } = await refusalOf('Slack', resp);
+        const { text } = await refusalOf('Slack', resp, {}, LISTEN_SENTENCES);
         throw resp.status === 401 || resp.status === 403 ? new SlackFatalAuthError(text) : new Error(text);
       }
-      const rawData = await readBoundedJsonWithAbort(resp, 64 * 1024, 'Slack connections.open', ac.signal);
+      const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'Slack connections.open');
       const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))
         ? (rawData as { ok?: boolean; url?: string; error?: string })
         : {};
       if (!data.ok || typeof data.url !== 'string' || !data.url) {
         const said = typeof data.error === 'string' ? data.error : undefined;
-        const { text } = refusalSaid('Slack', said);
+        const { text } = refusalSaid('Slack', said, LISTEN_SENTENCES);
         throw said !== undefined && SLACK_FATAL_AUTH_ERRORS.has(said) ? new SlackFatalAuthError(text) : new Error(text);
       }
       const parsed = socketAddress('Slack', data.url, ['slack-msgs.com', 'slack.com']);
@@ -229,7 +186,6 @@ export class SlackSocketModeClient {
       }
       return parsed.toString();
     } finally {
-      clearTimeout(timer);
       if (this.bootstrapAbort === ac) this.bootstrapAbort = null;
     }
   }
@@ -337,6 +293,7 @@ export class SlackSocketModeClient {
       this.ws = null;
     }
     this.connected = false;
+    this.isReady = false;
     this.stopped = false;
     const gen = ++this.startGen;
     let wsUrl: string;
@@ -354,15 +311,13 @@ export class SlackSocketModeClient {
     }
     this.ws = ws;
 
-    const rawConnect = this.options.connectTimeoutMs ?? SLACK_CONNECT_TIMEOUT_MS;
-    const connectMs = Number.isFinite(rawConnect) && rawConnect > 0
-      ? Math.min(300_000, Math.max(50, Math.floor(rawConnect)))
-      : SLACK_CONNECT_TIMEOUT_MS;
+    // Nothing can be seen arriving before it is open.
     this.connectTimer = setTimeout(() => {
       this.connectTimer = null;
       if (this.stopped || gen !== this.startGen || this.ws !== ws) return;
+      this.options.onStateChange?.('error', 'Slack did not answer for a minute.');
       this.forceReconnectSocket('connect timeout');
-    }, connectMs);
+    }, SILENCE_MS);
     unrefTimer(this.connectTimer);
 
     ws.addEventListener('open', () => {
@@ -404,18 +359,14 @@ export class SlackSocketModeClient {
       });
     });
 
-    ws.addEventListener('close', () => {
+    ws.addEventListener('close', (ev) => {
       if (this.ws !== ws) return;
       this.clearConnectionTimers();
       this.connected = false;
       this.ws = null;
+      if (!this.isReady && !this.stopped) this.options.onStateChange?.('error', notOpenedText('Slack', (ev as CloseEvent).reason));
       this.options.onStateChange?.('disconnected');
       if (!this.stopped) this.scheduleReconnect();
-    });
-
-    ws.addEventListener('error', () => {
-      if (this.ws !== ws) return;
-      this.options.onStateChange?.('error', 'WebSocket error');
     });
   }
 
@@ -433,6 +384,7 @@ export class SlackSocketModeClient {
       sendAck(JSON.stringify({ envelope_id: env.envelope_id }));
     }
     if (env.type === 'hello') {
+      this.isReady = true;
       this.reconnectAttempts = 0;
       this.options.onReady?.();
       return;
@@ -490,6 +442,7 @@ export class SlackSocketModeClient {
           this.options.onStateChange?.('fatal', err.message);
           return;
         }
+        this.options.onStateChange?.('error', errorText('Slack', err));
         this.scheduleReconnect();
       });
     }, delay);

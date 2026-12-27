@@ -25,7 +25,7 @@ const ON_THIS_COMPUTER = 'Of the program you run yourself.';
 
 /** Each with what it needs, by the names GoodVibes keeps it under. */
 const SERVICES: Readonly<Record<string, { readonly name: string; readonly needs: readonly AccessField[] }>> = {
-  openai: { name: 'OpenAI', needs: [{ key: 'OPENAI_API_KEY', label: 'Key', isSecret: true, help: "The one for OpenAI's models. They use it too." }] },
+  openai: { name: 'OpenAI', needs: [{ key: 'OPENAI_API_KEY', label: 'Key', isSecret: true, help: "It is also the one for OpenAI's models." }] },
   elevenlabs: { name: 'ElevenLabs', needs: [{ key: 'ELEVENLABS_API_KEY', label: 'Key', isSecret: true }] },
   deepgram: { name: 'Deepgram', needs: [{ key: 'DEEPGRAM_API_KEY', label: 'Key', isSecret: true }] },
   google: { name: 'Google Cloud', needs: [{ key: 'GOOGLE_CLOUD_SPEECH_API_KEY', label: 'Key', isSecret: true }] },
@@ -55,8 +55,8 @@ export async function readSpeechServices(call: ProgramRpcCall): Promise<readonly
 }
 
 export async function saveSpeechService(call: ProgramRpcCall, id: string, typed: Readonly<Record<string, string>>): Promise<string> {
-  await storeKeys(call, filledIn(typed));
-  return `Saved for ${speechServiceName(id)}.`;
+  const note = await storeKeys(call, filledIn(typed));
+  return [`Saved for ${speechServiceName(id)}.`, note].filter(Boolean).join(' ');
 }
 
 /** Which service reads aloud, and with which voice. Both are empty as long as nobody has chosen. */

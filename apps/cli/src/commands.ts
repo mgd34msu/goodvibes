@@ -18,6 +18,7 @@ import {
   sendToChannel,
   stateWords,
   StoppedWaitingError,
+  storeKeys,
   unofferedApprovalText,
   versionLine,
   whyNotDone,
@@ -39,10 +40,11 @@ import {
   eachListPage,
   hookTimeoutOf,
   isAtWork,
-  keyHoldLine,
+  listedKeysNotes,
   mcpServerAfterCallsLine,
   parseAutonomyLevel,
   PERMISSION_MODES,
+  providerStandingLine,
   REASONING_EFFORTS,
   shownMessage,
   splitCommandLine,
@@ -52,11 +54,12 @@ import {
   type CheckpointRecord,
   type DriverId,
   type FleetNodeRecord,
-  type KeyHold,
   type ListedHook,
+  type ListedKeys,
   type MessageRecord,
   type PermissionMode,
   type ProgramRef,
+  type ProviderStanding,
   type ScheduleList,
   type SessionRecord,
   type StageResult,
@@ -449,7 +452,7 @@ export function defineCommand(cmd: SlashCommandDef): SlashCommandDef {
   return Object.freeze(cmd);
 }
 
-const SENSITIVE_FLAG_INLINE_RE = /(--(?:[a-z-]+-)?(?:token|api-key|password|passwd|passphrase|secret|private-key))(\s*=\s*|\s+)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)/gi;
+const SENSITIVE_FLAG_INLINE_RE = /(--(?:[a-z-]+-)?(?:token|api-key|password|passwd|passphrase|secret|private-key))(\s*=\s*|\s+)(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'|\S+)/gi;
 
 /**
  * The line as the input history keeps it: a message as it was written, a slash command without the
@@ -471,6 +474,12 @@ export function redactCommandLineForHistory(line: string, registry: ReadonlyMap<
     masked[pos] = '[REDACTED]';
   }
   return masked.join(' ');
+}
+
+/** Stores a key that was typed with the command, and says so. */
+async function storeTyped({ client, write }: SlashCommandContext, key: string, value: string): Promise<void> {
+  const note = await storeKeys((method, params) => client.call(method, params), { [key]: value });
+  write(`${sanitizeDisplayText([`"${key}" is stored encrypted.`, note].filter(Boolean).join(' '))}\n`);
 }
 
 async function callWithAutoEnable<T>(
@@ -1192,7 +1201,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const q = filter.toLowerCase();
-        const res = await ctx.client.call<{ providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; hold?: KeyHold; defaultModels?: readonly string[] }> }>('providers.list', {});
+        const res = await ctx.client.call<{ providers: ReadonlyArray<ProviderStanding & { id: string; displayName?: string; name?: string; configured: boolean; defaultModels?: readonly string[] }> }>('providers.list', {});
         const matched = res.providers.filter((p) => {
           const label = p.displayName ?? p.name ?? p.id;
           return !q || p.id.toLowerCase().includes(q) || label.toLowerCase().includes(q);
@@ -1200,8 +1209,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         for (const p of matched.slice(0, 30)) {
           const label = p.displayName ?? p.name ?? p.id;
           const firstModel = p.defaultModels?.[0] ?? '';
-          const hold = p.hold ? ` · ${keyHoldLine(p.hold)}` : '';
-          ctx.write(`  [${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(label)} (${sanitizeDisplayText(firstModel)})${hold}\n`);
+          const standing = providerStandingLine(p);
+          ctx.write(`  [${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(label)}${firstModel && ` (${sanitizeDisplayText(firstModel)})`}${standing && ` · ${sanitizeDisplayText(standing)}`}\n`);
         }
         if (matched.length > 30) ctx.write(`  ...and ${matched.length - 30} more (use /providers <filter>)\n`);
       },
@@ -1671,8 +1680,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'set', 'delete'] : []),
       async run(args, ctx) {
         if (args[0] === 'set' && args[1] && args[2]) {
-          await ctx.client.call('secrets.set', { key: args[1], value: typedAfter(ctx, args, 2) });
-          ctx.write(`"${sanitizeDisplayText(args[1])}" is stored encrypted.\n`);
+          await storeTyped(ctx, args[1], typedAfter(ctx, args, 2));
           return;
         }
         if (args[0] === 'delete' && args[1]) {
@@ -1681,9 +1689,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`${sanitizeDisplayText(said)}\n`);
           return;
         }
-        const res = await ctx.client.call<{ secrets: Array<{ key: string; scope: string }> }>('secrets.list', {});
+        const res = await ctx.client.call<ListedKeys>('secrets.list', {});
         if (res.secrets.length === 0) { ctx.write('No keys or passwords are stored yet.\n'); return; }
         for (const s of res.secrets) ctx.write(`  ${sanitizeDisplayText(s.key)} (${sanitizeDisplayText(s.scope)})\n`);
+        for (const note of listedKeysNotes(res)) ctx.write(`${sanitizeDisplayText(note)}\n`);
       },
     }),
     defineCommand({
@@ -2199,8 +2208,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         const lower = target.toLowerCase();
         if (args[1]) {
-          await ctx.client.call('secrets.set', { key: target, value: typedAfter(ctx, args, 1) });
-          ctx.write(`"${sanitizeDisplayText(target)}" is stored encrypted.\n`);
+          await storeTyped(ctx, target, typedAfter(ctx, args, 1));
           return;
         }
         const subscription = SUBSCRIPTION_LOGINS[lower];

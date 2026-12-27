@@ -29,15 +29,22 @@ export interface ModelRankOptions {
   readonly recentOrder?: readonly string[] | undefined;
 }
 
+/** `GPT-5`, `gpt_5` and `gpt 5` are the same words. */
+const wordsOf = (text: string): string => text.toLowerCase().replace(/[\s._-]+/g, ' ').trim();
+
 function queryMatchScore(needle: string, id: string, label: string): number {
-  if (!needle) return 0;
-  const q = needle.toLowerCase();
-  const idLower = id.toLowerCase();
-  const labelLower = label.toLowerCase();
-  if (idLower === q || labelLower === q) return 40;
-  if (idLower.startsWith(q) || labelLower.startsWith(q)) return 25;
-  if (idLower.includes(q) || labelLower.includes(q)) return 10;
-  return 0;
+  const typed = wordsOf(needle);
+  if (!typed) return 0;
+  const texts = [wordsOf(id), wordsOf(label)];
+  if (texts.includes(typed)) return 40;
+  if (texts.some((text) => text.startsWith(typed))) return 25;
+  return texts.some((text) => text.includes(typed)) ? 10 : 0;
+}
+
+/** Whether what was typed means this model: a part of one of its names, or of its whole ID once there is a "/" in it. */
+export function isModelMeant(typed: string, { id, provider, names }: { readonly id: string; readonly provider: string; readonly names: readonly string[] }): boolean {
+  const words = wordsOf(typed);
+  return typed.includes('/') ? wordsOf(`${provider}/${id}`).includes(words) : names.some((name) => wordsOf(name).includes(words));
 }
 
 /**
@@ -56,11 +63,8 @@ export function rankProviders<T extends RankableProvider>(
     score += queryMatchScore(needle, p.id, p.displayName ?? p.id);
     return score;
   };
-  return [...providers].sort((a, b) => {
-    const diff = scoreOf(b) - scoreOf(a);
-    if (diff !== 0) return diff;
-    return (a.displayName ?? a.id).localeCompare(b.displayName ?? b.id) || a.id.localeCompare(b.id);
-  });
+  return providers.map((provider) => ({ provider, score: scoreOf(provider) })).sort(({ provider: a, score: ofA }, { provider: b, score: ofB }) =>
+    ofB - ofA || (a.displayName ?? a.id).localeCompare(b.displayName ?? b.id) || a.id.localeCompare(b.id)).map(({ provider }) => provider);
 }
 
 /**
@@ -92,11 +96,9 @@ export function rankModels<T extends RankableModel>(
     score += queryMatchScore(needle, m.id, m.name ?? m.id);
     return score;
   };
-  return [...models].sort((a, b) => {
-    const diff = scoreOf(b) - scoreOf(a);
-    if (diff !== 0) return diff;
-    return (b.releaseDate ?? '').localeCompare(a.releaseDate ?? '')
+  return models.map((model) => ({ model, score: scoreOf(model) })).sort(({ model: a, score: ofA }, { model: b, score: ofB }) =>
+    ofB - ofA
+      || (b.releaseDate ?? '').localeCompare(a.releaseDate ?? '')
       || (a.name ?? a.id).localeCompare(b.name ?? b.id)
-      || a.id.localeCompare(b.id);
-  });
+      || a.id.localeCompare(b.id)).map(({ model }) => model);
 }

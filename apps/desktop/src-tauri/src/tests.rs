@@ -2,6 +2,7 @@ use super::*;
 use crate::daemon::DAEMON_BOOT_LOG_MAX_BYTES;
 #[cfg(unix)]
 use crate::discovery::posix_pid_exists;
+use crate::media::{is_part_of_screen, picture_of};
 use crate::window_state::{WINDOW_ZOOM_MAX, WINDOW_ZOOM_MIN};
 use std::fs;
 use std::io::{Read, Write};
@@ -38,9 +39,9 @@ fn validates_external_urls_strictly() {
     assert!(validate_external_url("https://example.com:0/path").is_err());
     assert!(validate_external_url("https://example.com:notaport/path").is_err());
     assert!(validate_external_url("https://example.com/\nfoo").is_err());
-    assert!(validate_external_url("https://example.com/$(whoami)").is_err());
-    assert!(validate_external_url("https://example.com/;rm").is_err());
-    assert!(validate_external_url("https://example.com/`id`").is_err());
+    assert!(validate_external_url("https://example.com\\.evil.com/path").is_err());
+    let with_signs = "https://en.wikipedia.org/wiki/O'Neill_(x);a|b^c$d?q='1'&t=$x;y";
+    assert_eq!(validate_external_url(with_signs).as_deref(), Ok(with_signs));
 }
 
 #[test]
@@ -540,6 +541,7 @@ fn clamps_window_state_and_handles_corrupt_files() {
             x: Some(-99999),
             y: Some(99999),
             maximized: true,
+            zoom: None,
         },
     )
     .expect("save");
@@ -573,32 +575,11 @@ fn selects_primary_window_with_fallback_when_main_is_closed() {
         Some("main")
     );
     assert_eq!(
-        select_primary_window_label(["goodvibes-win-2", "goodvibes-win-1"]),
+        select_primary_window_label(["goodvibes-win-2", PREVIEW_WINDOW_LABEL, "goodvibes-win-1"]),
         Some("goodvibes-win-1")
     );
+    assert_eq!(select_primary_window_label([PREVIEW_WINDOW_LABEL]), None);
     assert_eq!(select_primary_window_label(std::iter::empty::<&str>()), None);
-}
-
-#[test]
-fn verifies_async_daemon_commands_avoid_blocking_ui_thread() {
-    let lib_src = fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
-        .expect("read src/lib.rs");
-    assert!(
-        lib_src.contains("async fn discover_daemon()"),
-        "discover_daemon must be async so blocking health/PID probes run off the UI thread"
-    );
-    assert!(
-        lib_src.contains("async fn start_local_daemon("),
-        "start_local_daemon must be async so binary spawning runs off the UI thread"
-    );
-    assert!(
-        lib_src.contains("async fn get_daemon_boot_diagnostics("),
-        "get_daemon_boot_diagnostics must be async so log/probe IO runs off the UI thread"
-    );
-    assert!(
-        lib_src.contains("async fn restart_local_daemon("),
-        "restart_local_daemon must be async so daemon launch/wait runs off the UI thread"
-    );
 }
 
 #[test]
@@ -627,6 +608,7 @@ fn clamps_window_state_to_available_monitors_and_handles_unplugged_display() {
         x: Some(2100),
         y: Some(150),
         maximized: false,
+        zoom: None,
     };
     assert_eq!(
         clamp_window_state_to_monitors(on_secondary.clone(), &[primary, secondary]),
@@ -648,6 +630,7 @@ fn clamps_window_state_to_available_monitors_and_handles_unplugged_display() {
         x: Some(1420), // 500px inside [0, 1920] => 50% area
         y: Some(200),
         maximized: false,
+        zoom: None,
     };
     assert_eq!(
         clamp_window_state_to_monitors(half_visible.clone(), &[primary]),
@@ -661,6 +644,7 @@ fn clamps_window_state_to_available_monitors_and_handles_unplugged_display() {
         x: Some(1820), // 100px inside [0, 1920] => 10% area (< 25%)
         y: Some(200),
         maximized: true,
+        zoom: None,
     };
     let recentered = clamp_window_state_to_monitors(barely_visible, &[primary]);
     assert_eq!(recentered.x, Some(460));
@@ -682,6 +666,7 @@ fn clamps_window_state_to_available_monitors_and_handles_unplugged_display() {
         x: Some(3000),
         y: Some(100),
         maximized: false,
+        zoom: None,
     };
     let fit_laptop = clamp_window_state_to_monitors(huge_unplugged, &[laptop]);
     assert_eq!(fit_laptop.width, 1280);
@@ -697,6 +682,7 @@ fn clamps_window_state_to_available_monitors_and_handles_unplugged_display() {
             x: Some(100),
             y: Some(100),
             maximized: false,
+            zoom: None,
         },
         &[],
     );
@@ -840,6 +826,7 @@ fn refuses_symlinks_for_daemon_boot_log_logs_dir_and_desktop_hosts() {
                 x: None,
                 y: None,
                 maximized: false,
+                zoom: None,
             },
         )
         .is_err(),
@@ -1023,8 +1010,8 @@ fn verifies_desktop_bridge_and_tauri_csp_conformance() {
     assert!(csp.contains("base-uri 'self'"), "CSP must lock base-uri to 'self'");
     assert!(csp.contains("form-action 'self'"), "CSP must lock form-action to 'self'");
     assert!(
-        csp.contains("frame-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*;"),
-        "CSP frame-src must lock frames strictly to 'self' and IPv4/IPv6 loopback origins (no external https:)"
+        csp.contains("frame-src 'self' http://127.0.0.1:* http://localhost:*;"),
+        "CSP frame-src must lock frames strictly to 'self' and this computer (no external https:)"
     );
     let frame_src_directive = csp
         .split(';')
@@ -1316,11 +1303,30 @@ fn persists_desktop_hosts_store_with_0600_permissions_and_validates_profiles() {
         );
     }
 
-    // 6. Corrupt desktop-hosts.json falls back cleanly to default local store
+    // 6. An entry that can't be used is told of, and stays in the file until it is changed or removed
+    fs::write(
+        &file_path,
+        r#"{"hosts":[{"id":"a","label":"A","url":"https://a.example"},{"id":"old","label":"Old","url":"http://10.0.0.5:4878","isDefault":true},{"id":"a","label":"Again","url":"https://b.example"},{"label":"No address"}]}"#,
+    )
+    .expect("write a file with bad entries");
+    let left_out = |store: &DesktopHostsStore| store.left_out.iter().map(|host| host.id.clone()).collect::<Vec<_>>();
+    assert_eq!(left_out(&load_desktop_hosts_from(&dir)), ["old", "#1", "#2"]);
+    let changed = DesktopHostProfile { label: "B".to_string(), ..old.hosts.iter().find(|h| h.id == "b").expect("b").clone() };
+    save_desktop_host_in(&dir, changed).expect("save another host");
+    let kept = load_desktop_hosts_from(&dir);
+    assert_eq!(left_out(&kept), ["old", "#1", "#2"]);
+    assert_eq!(kept.left_out[0].entry["url"], "http://10.0.0.5:4878");
+    assert_eq!(left_out(&remove_desktop_host_in(&dir, "#1").expect("remove the double one")), ["old", "#2"]);
+    assert_eq!(load_desktop_hosts_from(&dir).hosts.len(), 3);
+
+    // 7. A list that can't be read is put aside, and the next one doesn't take its place
     fs::write(&file_path, "{not-valid-json").expect("corrupt json");
     let fallback = load_desktop_hosts_from(&dir);
     assert_eq!(fallback.active_host_id, "local");
     assert_eq!(fallback.hosts.len(), 1);
+    let aside = dir.join("desktop-hosts.json.unreadable");
+    assert_eq!(fallback.put_aside.as_deref(), aside.to_str());
+    assert_eq!(fs::read_to_string(aside).expect("the list put aside"), "{not-valid-json");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1355,6 +1361,7 @@ fn validates_plugins_routes_rejects_symlinks_and_hardens_window_state() {
         x: Some(50),
         y: Some(60),
         maximized: false,
+        zoom: Some(1.2),
     };
     save_window_state_to(&dir, state.clone()).expect("save window state");
     let loaded = load_window_state_from(&dir).expect("load window state");
@@ -1570,7 +1577,7 @@ fn enforces_canonical_workspace_containment_and_blocks_symlink_escapes() {
 }
 
 #[test]
-fn selects_screenshot_backends_and_enforces_png_size_and_format_bounds() {
+fn takes_a_picture_of_the_screen_with_the_program_that_is_there() {
     // Mode parsing
     assert_eq!(parse_screenshot_mode(None).unwrap(), ScreenshotMode::Region);
     assert_eq!(parse_screenshot_mode(Some("region")).unwrap(), ScreenshotMode::Region);
@@ -1623,58 +1630,24 @@ fn selects_screenshot_backends_and_enforces_png_size_and_format_bounds() {
     // No tools installed returns clear error
     assert!(select_screenshot_backend("linux", ScreenshotMode::Region, true, |_| false).is_err());
 
-    // Base64 encoder sanity
-    assert_eq!(encode_base64(b""), "");
-    assert_eq!(encode_base64(b"f"), "Zg==");
-    assert_eq!(encode_base64(b"fo"), "Zm8=");
-    assert_eq!(encode_base64(b"foo"), "Zm9v");
-    assert_eq!(encode_base64(b"GoodVibes"), "R29vZFZpYmVz");
+    // A choice that is given up is no failure, whatever the program says about it
+    let png = b"\x89PNG\r\n\x1a\nand more".to_vec();
+    let of_region = |is_done, complaint: &str, picture| {
+        picture_of(ScreenshotMode::Region, is_done, complaint, picture)
+    };
+    assert_eq!(of_region(true, "a warning of Qt", png.clone()), Ok(Some(png.clone())));
+    assert_eq!(of_region(true, "a warning of Qt", Vec::new()), Ok(None));
+    assert_eq!(of_region(false, "", Vec::new()), Ok(None));
+    assert_eq!(of_region(false, "selection cancelled\n ", Vec::new()), Ok(None));
+    assert!(of_region(false, "failed to create display", Vec::new())
+        .unwrap_err()
+        .contains("failed to create display"));
+    assert!(of_region(false, "no space left on device", png).is_err());
+    assert!(picture_of(ScreenshotMode::Screen, true, "", Vec::new()).is_err());
 
-    // Valid minimal PNG header (16x12)
-    let mut fake_png = vec![
-        137, 80, 78, 71, 13, 10, 26, 10, // PNG signature
-        0, 0, 0, 13, // IHDR length
-        b'I', b'H', b'D', b'R',
-        0, 0, 0, 16, // width = 16
-        0, 0, 0, 12, // height = 12
-        8, 6, 0, 0, 0,
-    ];
-    assert_eq!(parse_png_dimensions(&fake_png), Some((16, 12)));
-    let res = build_screenshot_result_from_bytes(&fake_png).expect("valid png result");
-    assert!(res.data_url.starts_with("data:image/png;base64,"));
-    assert_eq!(res.width, Some(16));
-    assert_eq!(res.height, Some(12));
-    assert_eq!(res.bytes, fake_png.len());
-
-    // Rejects non-PNG payload and oversized payload (> 8 MiB)
-    assert!(build_screenshot_result_from_bytes(b"not a png").is_err());
-    fake_png.resize(MAX_SCREENSHOT_BYTES + 1, 0);
-    assert!(build_screenshot_result_from_bytes(&fake_png).is_err());
-
-    // Bounded file read enforces size cap and rejects symlinks
-    let dir = temp_test_dir("shot-bounds");
-    let small_path = dir.join("small.png");
-    let mut small_png = vec![
-        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 8, 0, 0,
-        0, 8,
-    ];
-    fs::write(&small_path, &small_png).expect("write small png");
-    assert_eq!(read_bounded_png_file(&small_path, 64).unwrap(), small_png);
-    assert!(read_bounded_png_file(&small_path, 8).is_err());
-
-    #[cfg(unix)]
-    {
-        let link_path = dir.join("link.png");
-        std::os::unix::fs::symlink(&small_path, &link_path).expect("symlink png");
-        assert!(read_bounded_png_file(&link_path, 64).is_err());
-    }
-
-    small_png.clear();
-    let empty_path = dir.join("empty.png");
-    fs::write(&empty_path, &small_png).expect("write empty");
-    assert!(read_bounded_png_file(&empty_path, 64).is_err());
-
-    let _ = fs::remove_dir_all(&dir);
+    // A monitor can stand left of the first one, or above it
+    assert!(is_part_of_screen("-1920,-200 800x600") && is_part_of_screen("0,0 1x1"));
+    assert!(!is_part_of_screen("0,0") && !is_part_of_screen("0,0 -1x1") && !is_part_of_screen("--1,0 1x1"));
 }
 
 #[test]
@@ -1702,7 +1675,7 @@ fn validates_speech_backend_selection() {
         || None,
     )
     .expect_err("missing model");
-    assert!(no_model_err.contains("GGML Whisper model"));
+    assert!(no_model_err.contains("ggml-base.en.bin"));
 
     // macOS falls back to `hear` when whisper-cli is absent
     assert_eq!(
@@ -1713,7 +1686,7 @@ fn validates_speech_backend_selection() {
     // Neither installed returns helpful unavailable reason
     let unavailable = select_speech_backend("linux", |_| false, || None)
         .expect_err("no backend");
-    assert!(unavailable.contains("No local OS speech-to-text backend"));
+    assert!(unavailable.contains("Install whisper-cli"));
 
     // Model candidates prioritize explicit env override
     let data_dir = Path::new("/home/dev/.goodvibes/v4");

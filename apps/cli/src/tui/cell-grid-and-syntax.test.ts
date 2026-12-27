@@ -227,6 +227,12 @@ describe('web-tree-sitter SyntaxHighlighter, ASCII Mermaid, and Inline Images', 
     expect(renderMermaidBlock(['gantt', 'title Unsupported'], 60)).toBeNull();
     expect(renderMermaidBlock(['flowchart TD', 'A --> B'], 12)).toBeNull();
 
+    // An arrow is drawn only where the chart has one, and a line that isn't understood never goes missing without a word.
+    const split = renderMermaidBlock(['flowchart TD', 'A[Start] --> B[Left] & C[Right]', 'B --> D[Finish]', 'C --> D'], 60)!
+      .map((line) => line.map((c) => c.char).join('').trimEnd());
+    expect(split.filter((row) => /[▼▶]/.test(row)).map((row) => row.trim())).toEqual(['├──▶ Right', '▼', '└──▶ Finish', '▼']);
+    expect(renderMermaidBlock(['flowchart TD', 'A --> B', 'B ==?? C'], 60)).toBeNull();
+
     const md = renderMarkdownAnsi('```mermaid\nflowchart LR\nA[In] --> B[Out]\n```', resolveTuiTheme('goodvibes-dark'), 72);
     expect(md).toContain('mermaid');
     expect(md).toContain('In');
@@ -772,10 +778,10 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
       await controller!.openWorkspaceModal('changes');
       const chg1Frame = controller!.getLastFrame()!;
       const chg1 = chg1Frame.grid.cells.map((r) => r.map((c) => c.char).join('')).join('\n');
-      expect(chg1).toContain('working');
-      expect(chg1).toContain('staged');
+      expect(chg1).toContain('Unstaged');
+      expect(chg1).toContain('Staged');
       expect(chg1).toContain('+function b');
-      // Active `working` tab has bold selected ink; cycling `v` activates `staged` tab
+      // The open view has bold selected ink; `v` leads to the next one
       const findTabBold = (frame: typeof chg1Frame, label: string): boolean => {
         for (const row of frame.grid.cells) {
           const text = row.map((c) => c.char || ' ').join('');
@@ -784,12 +790,12 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
         }
         return false;
       };
-      expect(findTabBold(chg1Frame, 'working')).toBe(true);
-      expect(findTabBold(chg1Frame, 'staged')).toBe(false);
+      expect(findTabBold(chg1Frame, 'Unstaged')).toBe(true);
+      expect(findTabBold(chg1Frame, 'Staged')).toBe(false);
       controller!.feedInput('v');
       const chg2Frame = controller!.getLastFrame()!;
-      expect(findTabBold(chg2Frame, 'staged')).toBe(true);
-      expect(findTabBold(chg2Frame, 'working')).toBe(false);
+      expect(findTabBold(chg2Frame, 'Staged')).toBe(true);
+      expect(findTabBold(chg2Frame, 'Unstaged')).toBe(false);
       controller!.feedInput('\x1b');
 
       // 3. Emit streamed delta + usage + completed and verify `[usage: ...]` is NOT wiped by stream commit!

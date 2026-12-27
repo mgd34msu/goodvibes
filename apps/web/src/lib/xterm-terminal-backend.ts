@@ -38,11 +38,7 @@ class XtermTerminalBackend implements TerminalBackend {
           if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
             if (!window.confirm(`Open external link from terminal?\n\n${safeUrl}`)) return;
           }
-          void openExternalUrl(safeUrl).then((opened) => {
-            if (!opened && !this.disposed) {
-              options.onBlockedHyperlink?.();
-            }
-          });
+          void openExternalUrl(safeUrl);
         },
       },
     });

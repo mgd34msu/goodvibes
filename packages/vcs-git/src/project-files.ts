@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { escapesRelative } from '@goodvibes/sandbox';
 import { readGit } from './file-names.ts';
 import { discoverRepoLayout, type VcsContainmentOptions } from './index.ts';
 import { isRepositoryDir } from './nested-repositories.ts';
@@ -16,7 +17,7 @@ async function submoduleFolders(folder: string, top: string, c: VcsContainmentOp
   const listed = await list(top, ['config', '-z', '--file', '.gitmodules', '--get-regexp', String.raw`^submodule\..*\.path$`], c).catch(() => '');
   return listed.split('\0')
     .map((entry) => relative(folder, join(top, entry.slice(entry.indexOf('\n') + 1))))
-    .filter((path) => path !== '' && !path.startsWith('..') && isRepositoryDir(join(folder, path)));
+    .filter((path) => path !== '' && !escapesRelative(path) && isRepositoryDir(join(folder, path)));
 }
 
 /**

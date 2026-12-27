@@ -1600,7 +1600,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
     expect(sseClient.getMessageEndpoint()).toBe('https://sse.example.com/messages?sessionId=s1');
     await sseClient.stop();
 
-    // Finding #6 + #8: UniversalHttpMcpHandler accepts camelCase Mcp-Param-* headers & bounds replayByPrefix map
+    // Finding #6 + #8: UniversalHttpMcpHandler accepts camelCase Mcp-Param-* headers
     const srvWs = makeTmp('gv-mcp-r2-srv-');
     writeFileSync(join(srvWs, 'a.txt'), 'line1\nline2\n', 'utf8');
     const srvReg = new ToolRegistry();
@@ -1615,7 +1615,6 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
     const handler = createUniversalHttpMcpHandler({
       tools: srvReg,
       workspaceRoot: srvWs,
-      maxReplayEvents: 2,
     });
     try {
       // camelCase Mcp-Param-startLine (lowercased by Fetch Headers to mcp-param-startline) MUST match `startLine`
@@ -1653,67 +1652,6 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       );
       const mismatchJson = (await mismatchResp.json()) as { error?: { code: number } };
       expect(mismatchJson.error?.code).toBe(-32020);
-
-      // Bounded replayByPrefix: initialize session, send 4 SSE POSTs with maxReplayEvents=2 -> oldest prefix evicted
-      const initR = await handler.handle(
-        new Request('http://127.0.0.1:4321/mcp', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'initialize', params: { protocolVersion: '2025-11-25' } }),
-        }),
-      );
-      const sid = initR.headers.get('mcp-session-id')!;
-      expect(sid).toBeTruthy();
-      const postIds: string[] = [];
-      for (let i = 0; i < 4; i += 1) {
-        const ssePost = await handler.handle(
-          new Request('http://127.0.0.1:4321/mcp', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', 'Mcp-Session-Id': sid },
-            body: JSON.stringify({ jsonrpc: '2.0', id: 100 + i, method: 'ping', params: {} }),
-          }),
-        );
-        const frame = await ssePost.text();
-        const idMatch = /^id:\s*(\S+)/m.exec(frame);
-        expect(idMatch?.[1]).toBeTruthy();
-        postIds.push(idMatch![1]!);
-      }
-      // Retained recent prefix replays missed frame when client resumes from `<recentPrefix>:0`
-      const recentPrefix = postIds[3]!.slice(0, postIds[3]!.lastIndexOf(':'));
-      const replayRecent = await handler.handle(
-        new Request('http://127.0.0.1:4321/mcp', {
-          method: 'GET',
-          headers: { Accept: 'text/event-stream', 'Mcp-Session-Id': sid, 'Last-Event-ID': `${recentPrefix}:0` },
-        }),
-      );
-      expect(replayRecent.status).toBe(200);
-      const recentReader = replayRecent.body!.getReader();
-      const firstChunk = await recentReader.read();
-      const replayedText = new TextDecoder().decode(firstChunk.value);
-      expect(replayedText).toContain(`id: ${postIds[3]}`);
-      expect(replayedText).toContain('"id":103');
-      await recentReader.cancel().catch(() => {});
-      recentReader.releaseLock();
-
-      // Evicted oldest prefix replays ZERO frames when client resumes from `<oldestPrefix>:0`
-      const oldestPrefix = postIds[0]!.slice(0, postIds[0]!.lastIndexOf(':'));
-      const replayOld = await handler.handle(
-        new Request('http://127.0.0.1:4321/mcp', {
-          method: 'GET',
-          headers: { Accept: 'text/event-stream', 'Mcp-Session-Id': sid, 'Last-Event-ID': `${oldestPrefix}:0` },
-        }),
-      );
-      expect(replayOld.status).toBe(200);
-      // Close session via DELETE so the SSE stream ends immediately without any clock sleep
-      const delResp = await handler.handle(
-        new Request('http://127.0.0.1:4321/mcp', {
-          method: 'DELETE',
-          headers: { 'Mcp-Session-Id': sid },
-        }),
-      );
-      expect(delResp.status).toBe(204);
-      const evictedBody = await replayOld.text();
-      expect(evictedBody).toBe('');
     } finally {
       handler.close();
     }
@@ -2441,7 +2379,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
     expect(fastAbortRes.aborted).toBe(true);
   });
 
-  test('MCP TTL/replay, QuickJS deadline & guards, REPL, McpHttpClient races, CodeIndex stale binary/size, tar parity, SafeRegex edit (#2, #3, #5-#7, #11-#12)', async () => {
+  test('MCP TTL, QuickJS deadline & guards, REPL, McpHttpClient races, CodeIndex stale binary/size, tar parity, SafeRegex edit (#2, #3, #5-#7, #11-#12)', async () => {
     const ws = makeTmp('gv-r4-ws-');
 
     // #2: a session ends once nothing runs or is open in it for sessionTtlMs, for POST, GET, DELETE and legacy /messages
@@ -2465,9 +2403,17 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       tools: longTools,
       workspaceRoot: ws,
       sessionTtlMs: 5_000,
+      maxSessions: 2,
       now: () => fakeNow,
     });
-    const ping = (sid: string): Promise<Response> => ttlHandler.handle(
+    const begin = (): Promise<Response> => ttlHandler.handle(
+      new Request('http://127.0.0.1:4321/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } }),
+      }),
+    );
+    const ping =(sid: string): Promise<Response> => ttlHandler.handle(
       new Request('http://127.0.0.1:4321/mcp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
@@ -2475,14 +2421,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       }),
     );
     try {
-      const initStreamable = await ttlHandler.handle(
-        new Request('http://127.0.0.1:4321/mcp', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } }),
-        }),
-      );
-      const streamableSid = initStreamable.headers.get('mcp-session-id')!;
+      const streamableSid = (await begin()).headers.get('mcp-session-id')!;
       expect(streamableSid).toBeTruthy();
 
       // A call that takes longer than an idle session may stay runs to its end
@@ -2496,6 +2435,11 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       await longBegun.promise;
       fakeNow += 60_000;
       expect(ttlHandler.getActiveSessionCount()).toBe(1);
+
+      // With as many sessions as there may be, a new one takes the place of an idle one, never of one that works
+      const idleSid = (await begin()).headers.get('mcp-session-id')!;
+      expect((await begin()).status).toBe(200);
+      expect((await ping(idleSid)).status).toBe(404);
       longMayEnd.resolve();
       expect(await (await longCall).text()).toContain('finished');
 

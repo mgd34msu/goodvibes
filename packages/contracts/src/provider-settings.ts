@@ -2,7 +2,9 @@
  * What a provider needs beside its key, such as the project or the region it is used in, as the service and its clients
  * see it. Without zod, so the web app's first load stays small.
  */
+import { keyHoldLine, type KeyHold } from './key-hold.ts';
 import { typedSecret } from './pasted-secret.ts';
+import { keyInEnvironmentNote, type KeyPlace } from './stored-keys.ts';
 
 export interface ProviderSetting {
   /** The name it is stored under. */
@@ -18,13 +20,31 @@ export interface ProviderSetting {
 /** What signs in at such a provider now: a key, or the sign-in on this computer. Missing when there is neither. */
 export type ProviderAccess = 'key' | 'sign-in';
 
-/** What to say beside the field for its key. */
-export function providerKeyLine(access: ProviderAccess | undefined): string {
-  switch (access) {
-    case 'key': return 'There is a key. Leave this empty to keep it.';
-    case 'sign-in': return 'The sign-in on this computer is used. Leave this empty to keep it.';
-    default: return 'Still missing. It is stored encrypted.';
+/** Which key a provider is used with, for its row. */
+export const keyPlaceLine = ({ name, isVariable }: KeyPlace): string =>
+  `${name}, ${isVariable ? 'from where GoodVibes was started' : 'stored in GoodVibes'}`;
+
+/** What the list of providers says of the key of one. */
+export interface ProviderStanding {
+  readonly keyPlace?: KeyPlace | undefined;
+  readonly hold?: KeyHold | undefined;
+}
+
+export const providerStandingLine = ({ keyPlace, hold }: ProviderStanding): string =>
+  [keyPlace && keyPlaceLine(keyPlace), hold && keyHoldLine(hold)].filter(Boolean).join(', ');
+
+/** What to say beside the field for its key, which is stored under `name`. */
+export function providerKeyLine({ access, keyPlace }: {
+  readonly access?: ProviderAccess | undefined;
+  readonly keyPlace?: KeyPlace | undefined;
+}, name: string): string {
+  if (keyPlace?.isVariable) {
+    return keyPlace.name === name
+      ? keyInEnvironmentNote(name)
+      : `${keyPlace.name} from where GoodVibes was started is used. A key you enter here is used instead.`;
   }
+  if (keyPlace || access === 'key') return 'There is a key. Leave this empty to keep it.';
+  return access === 'sign-in' ? 'The sign-in on this computer is used. Leave this empty to keep it.' : 'Still missing. It is stored encrypted.';
 }
 
 /** What alone keeps a provider that has a key or a sign-in from being used. */
@@ -40,9 +60,12 @@ export function onlyMissing({ settings = [], access }: {
 export const enteredValue = ({ value, from }: ProviderSetting): string => (from === 'entered' ? value ?? '' : '');
 
 /** Which one is used and why, in one line. */
-export function providerSettingLine({ value, from }: ProviderSetting): string {
+export function providerSettingLine({ key, value, from }: ProviderSetting): string {
   if (value === undefined) return 'Still missing.';
-  if (typeof from === 'object') return `Used now: ${value}, from ${from.variable} where GoodVibes was started.`;
+  if (typeof from === 'object') {
+    const used = `Used now: ${value}, from ${from.variable} where GoodVibes was started.`;
+    return from.variable === key ? `${used} What you enter here counts once GoodVibes is started without it.` : used;
+  }
   switch (from) {
     case 'sign-in': return `Used now: ${value}, from the sign-in on this computer.`;
     case 'usual': return `Used now: ${value}, because none is entered.`;

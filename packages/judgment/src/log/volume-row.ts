@@ -1,8 +1,9 @@
-import type { DecisionId, DecisionVolumeEntry } from './types.ts';
+import type { DecisionId, DecisionVolumeEntry, IsoTime } from './types.ts';
 
 /** Fixed native result columns only, validated before counters leave SQLite. */
 export interface DecisionVolumeRow {
   readonly id: unknown;
+  readonly at: unknown;
   readonly battery: unknown;
   readonly site: unknown;
   readonly context_kind: unknown;
@@ -30,11 +31,12 @@ function label(value: unknown, kind: unknown): string | undefined {
   return value;
 }
 export function decisionVolumeRow(row: DecisionVolumeRow): DecisionVolumeEntry {
-  if (typeof row.id !== 'string' || row.context_kind !== 'object') invalid();
+  if (typeof row.id !== 'string' || typeof row.at !== 'string' || row.context_kind !== 'object') invalid();
+  const id = row.id as DecisionId, at = row.at as IsoTime;
   const battery = label(row.battery, row.battery_kind), site = label(row.site, row.site_kind);
   const context = Object.freeze({ ...(battery === undefined ? {} : { battery }), ...(site === undefined ? {} : { site }) });
   const missing = row.lineage_kind === null || row.lineage_kind === 'null';
-  if (missing) return Object.freeze({ id: row.id as DecisionId, context, volume: Object.freeze({
+  if (missing) return Object.freeze({ id, at, context, volume: Object.freeze({
     targetAttempts: 0, wireAttempts: 0, unknownDispatchAttempts: 0, callsWithoutAttemptEvidence: 1 as const,
   }) });
   if (row.lineage_kind !== 'object' || row.attempts_kind !== 'array' || count(row.invalid_attempts) !== 0) invalid();
@@ -47,7 +49,7 @@ export function decisionVolumeRow(row: DecisionVolumeRow): DecisionVolumeEntry {
   }
   if (wireAttempts + unknown > attempts) invalid();
   const targetAttempts = count(attempts + omitted), unknownDispatchAttempts = count(unknown + omitted);
-  return Object.freeze({ id: row.id as DecisionId, context, volume: Object.freeze({
+  return Object.freeze({ id, at, context, volume: Object.freeze({
     ...(logicalRequestId === undefined ? {} : { logicalRequestId }), targetAttempts, wireAttempts, unknownDispatchAttempts,
     callsWithoutAttemptEvidence: attempts === 0 && omitted === 0 ? 1 as const : 0 as const,
   }) });

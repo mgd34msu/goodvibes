@@ -10,6 +10,7 @@ import {
   drawList,
   drawTabs,
   finishModal,
+  firstLines,
   fitModalPresetHeight,
   resolveKitTokens,
   scrollCountText,
@@ -18,7 +19,6 @@ import {
   type KitRow,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
-import { wrapAnsiLine } from '../width.ts';
 import { textRows } from './layout.ts';
 
 export const MAIL_FOLDERS = [
@@ -143,10 +143,10 @@ export const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim(
 
 /** The lines between what can be chosen and the text or the list. What was typed gets at most half of the `body` rows, the newest first. */
 function noticeRows({ notice, saidOfTyped = [] }: MailScreen, width: number, body: number): ReadonlyArray<{ readonly text: string; readonly isError: boolean }> {
-  const rowsOf = (text: string): readonly string[] => wrapAnsiLine(oneLine(text), width).slice(0, 5);
+  const ofTyped = saidOfTyped.toReversed().map(oneLine).join('\n');
   return [
-    ...saidOfTyped.toReversed().flatMap(rowsOf).slice(0, Math.floor(body / 2)).map((text) => ({ text, isError: false })),
-    ...(notice ? rowsOf(notice.text).map((text) => ({ text, isError: notice.isError === true })) : []),
+    ...(ofTyped ? firstLines(ofTyped, width, Math.floor(body / 2)).map((text) => ({ text, isError: false })) : []),
+    ...(notice ? firstLines(oneLine(notice.text), width, 5).map((text) => ({ text, isError: notice.isError === true })) : []),
   ];
 }
 
@@ -155,7 +155,7 @@ function openedParts(screen: MailScreen, opened: OpenedMail, { cols, rows }: Dra
   const layout = computeModalFrameLayout(cols, rows, { hints: openedHints(screen, opened), height: fitModalPresetHeight(rows, 'tall'), center: true });
   const { mail, shownFile, isLoading } = opened;
   const body = layout.bottom - layout.top + 1;
-  const wrapped = (lines: readonly string[], most: number): string[] => lines.flatMap((line) => wrapAnsiLine(line, layout.innerWidth).slice(0, most));
+  const wrapped = (lines: readonly string[], most: number): string[] => lines.flatMap((line) => firstLines(line, layout.innerWidth, most));
   const head = shownFile ? [] : [
     ...wrapped([
       `From: ${oneLine(mail.fromAddr)}`,
@@ -256,7 +256,7 @@ export function buildMailModal(screen: MailScreen, options: DrawOptions): Surfac
     y += 1;
   }
   if (problem !== undefined) {
-    for (const line of wrapAnsiLine(whyNotDone('This list could not be loaded', oneLine(problem)), width).slice(0, 5)) {
+    for (const line of firstLines(whyNotDone('This list could not be loaded', oneLine(problem)), width, 5)) {
       frame.canvas.put(frame.l, y, line, { fg: tokens.error, bold: true });
       y += 1;
     }
@@ -278,7 +278,7 @@ export function buildMailModal(screen: MailScreen, options: DrawOptions): Surfac
   const view = rowsInView(screen.mails, Math.max(1, frame.bottom - y + 1));
   const lines = olderLines(screen);
   const linesBefore = (index: number): readonly KitRow[] => lines.filter((line) => line.index === index).flatMap(({ text, isProblem }) => (
-    wrapAnsiLine(oneLine(text), width).slice(0, 5).map((label): KitRow => (
+    firstLines(oneLine(text), width, 5).map((label): KitRow => (
       isProblem ? { label, labelFg: tokens.error, hitId: 'mail-older' } : { label, muted: true }
     ))
   ));

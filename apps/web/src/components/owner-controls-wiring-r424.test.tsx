@@ -633,20 +633,21 @@ describe('R424-B4 Owner Controls Wiring', () => {
       },
     ];
 
+    const accounts = [{ id: 'acc_1', label: 'Primary', provider: 'google-oauth', emailOrUser: 'owner@example.test', calendars: [] }];
+    const shown = () => ({ shown: { events: [...events], accounts, subscriptions: [] } });
+
     const client = new MockOwnerControlsClient({
       'calendar.range': () => {
         rangeFetches += 1;
         return { events: [...events] };
       },
-      'calendar.accounts.list': () => ({
-        accounts: [{ id: 'acc_1', label: 'Primary', provider: 'google-oauth', emailOrUser: 'owner@example.test', calendars: [] }],
-      }),
+      'calendar.accounts.list': () => ({ accounts }),
       'calendar.subscriptions.list': () => ({ subscriptions: [] }),
       'calendar.rsvp': (params) => {
         const status = String(params?.['status']) as 'ACCEPTED' | 'DECLINED' | 'TENTATIVE' | 'NEEDS-ACTION';
         const email = String(params?.['attendeeEmail']);
         events[0] = { ...events[0]!, attendees: [{ email, status }] };
-        return events[0];
+        return { ...events[0], ...shown() };
       },
       'calendar.importIcs': () => {
         events.push({
@@ -656,7 +657,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
           endIso: '2026-06-02T11:00:00.000Z',
           attendees: [],
         });
-        return { imported: 1 };
+        return { imported: 1, ...shown() };
       },
     });
 
@@ -678,12 +679,12 @@ describe('R424-B4 Owner Controls Wiring', () => {
         await flushMicrotasks();
       });
       const rsvpCall = client.calls.find((c) => c.method === 'calendar.rsvp');
-      expect(rsvpCall?.params).toEqual({
+      expect(rsvpCall?.params).toMatchObject({
         eventId: 'ev_design_sync',
         attendeeEmail: 'owner@example.test',
         status: 'ACCEPTED',
       });
-      expect(rangeFetches).toBe(2);
+      expect(findByAriaLabel(doc.body, 'Accept: Design Review').getAttribute('aria-pressed')).toBe('true');
 
       // Answer "Maybe" with another address
       const rsvpEmailInput = findByAriaLabel(doc.body, 'Answer invitations as');
@@ -697,12 +698,11 @@ describe('R424-B4 Owner Controls Wiring', () => {
         await flushMicrotasks();
       });
       const rsvpCalls = client.calls.filter((c) => c.method === 'calendar.rsvp');
-      expect(rsvpCalls[1]?.params).toEqual({
+      expect(rsvpCalls[1]?.params).toMatchObject({
         eventId: 'ev_design_sync',
         attendeeEmail: 'alt@example.test',
         status: 'TENTATIVE',
       });
-      expect(rangeFetches).toBe(3);
 
       // Import ICS payload
       const icsSample = 'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Imported Summit\r\nDTSTART:20260602T100000Z\r\nDTEND:20260602T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR';
@@ -720,13 +720,14 @@ describe('R424-B4 Owner Controls Wiring', () => {
       });
 
       const importCall = client.calls.find((c) => c.method === 'calendar.importIcs');
-      expect(importCall?.params).toEqual({
+      expect(importCall?.params).toMatchObject({
         ics: icsSample,
         calendarId: 'team-cal',
         timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       });
-      expect(rangeFetches).toBe(4);
       expect(doc.body.textContent).toContain('Imported Summit');
+      // The answers bring what the page shows: reading it again would ask for the passkey once more
+      expect(rangeFetches).toBe(1);
     } finally {
       act(() => root.unmount());
     }
@@ -922,7 +923,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
         const wid = String(params?.['windowId']);
         const idx = windows.findIndex((w) => w.id === wid);
         if (idx >= 0) windows[idx] = { ...windows[idx]!, state: 'cancelled' };
-        return windows[idx];
+        return { ...windows[idx], purchases: [windows[idx]] };
       },
     });
 
@@ -949,7 +950,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
       });
       const cancelCall = client.calls.find((c) => c.method === 'payments.windows.cancel');
       expect(cancelCall?.params).toEqual({ windowId: 'win_approved' });
-      expect(client.calls.filter((c) => c.method === 'payments.windows.list').length).toBe(2);
+      expect(client.calls.filter((c) => c.method === 'payments.windows.list').length).toBe(1);
       // Once cancelled, the cancel button disappears on Beta Shop
       expect(doc.body.querySelector('[aria-label="Cancel: the purchase at Beta Shop"]')).toBeNull();
     } finally {

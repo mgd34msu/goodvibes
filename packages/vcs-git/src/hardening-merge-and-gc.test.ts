@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runContained } from '@goodvibes/sandbox';
+import { forgetGitSettings, runContained } from '@goodvibes/sandbox';
 import {
   buildHardenedGitArgs,
   buildHardenedGitEnv,
@@ -234,6 +234,12 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
 
       const wt = await createWorktree({ repoRoot: dir, branchName: 'feat/secret', worktreePath: join(dir, '.wt') });
       expect(readFileSync(join(wt.path, 'secret.txt'), 'utf8')).toBe('abc\n');
+
+      // It finds no folder open: one that is leads out of its sandbox.
+      await setFilter('tr a-z b-za; { echo ran; for one in /proc/$$/fd/*; do [ -d "$one/" ] && echo "$one"; done; } >> found-open; true', 'tr b-za a-z');
+      writeFileSync(join(dir, 'secret.txt'), 'abd\n', 'utf8');
+      expect((await getGitStatus(dir)).dirty).toBe(true);
+      expect(new Set(readFileSync(join(dir, 'found-open'), 'utf8').trim().split('\n'))).toEqual(new Set(['ran']));
 
       await setFilter('no-such-program-gv', 'no-such-program-gv');
       writeFileSync(join(dir, 'secret.txt'), 'new\n', 'utf8');
@@ -1155,17 +1161,27 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
 
       // Those for one address win over those for all, so they are overruled by name
       const push = (): string[] => buildHardenedGitArgs(dir, ['push'], { allowHttpsProtocol: true });
-      writeFileSync(cfgPath, `${baseCfg}\n[http "https://github.com"]\n\tdelegation = always\n\tproactiveAuth = basic\n\tproxy = http://127.0.0.1:1\n\tsslVerify = false\n[http "https://a/?b=c"]\n\temptyAuth = true\n`, 'utf8');
+      writeFileSync(cfgPath, `${baseCfg}\n[http "https://github.com"]\n\tdelegation = always\n\tproactiveAuth = basic\n\tsslVerify = false\n[http "https://a/?b=c"]\n\temptyAuth = true\n`, 'utf8');
       for (const args of [buildHardenedGitArgs(dir, ['status']), push()]) {
-        for (const set of ['delegation=none', 'proactiveAuth=none', 'proxy=', 'sslVerify=true']) expect(args).toContain(`http.https://github.com.${set}`);
+        for (const set of ['delegation=none', 'proactiveAuth=none', 'sslVerify=true']) expect(args).toContain(`http.https://github.com.${set}`);
         expect(args).toContain('--config-env=http.https://a/?b=c.emptyAuth=GV_GIT_FALSE');
       }
 
-      // No value takes these back
-      for (const set of ['sslCAInfo = /ca.pem', 'sslCert = /own.pem', 'sslKeyType = ENG', 'schannelUseSSLCAInfo = false', 'curloptResolve =']) {
+      // These count only when the user has set them as well
+      const own = join(process.env['HOME']!, '.gitconfig');
+      const before = existsSync(own) ? readFileSync(own, 'utf8') : '';
+      for (const set of ['proxy = http://127.0.0.1:1', 'sslCAInfo = /ca.pem', 'sslCert = /own.pem', 'sslKeyType = ENG', 'schannelUseSSLCAInfo = false', 'curloptResolve =']) {
         writeFileSync(cfgPath, `${baseCfg}\n[http]\n\t${set}\n`, 'utf8');
         expect(buildHardenedGitArgs(dir, ['status']).at(-1)).toBe('status');
+        forgetGitSettings();
         expect(push).toThrow(GitHardeningError);
+        writeFileSync(own, `${before}\n[http]\n\t${set}\n`, 'utf8');
+        try {
+          forgetGitSettings();
+          expect(push).not.toThrow();
+        } finally {
+          writeFileSync(own, before, 'utf8');
+        }
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

@@ -1192,8 +1192,7 @@ describe('mod-channels', () => {
       expect(sockets.length).toBe(3);
       const countBeforeStaleReject = scheduled.length;
       rejectDeferredFetch!(new Error('stale reconnect failed'));
-      await Promise.resolve();
-      await Promise.resolve();
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
       expect(scheduled.length).toBe(countBeforeStaleReject);
 
       // 3. Authentic reconnect failure (still same generation) DOES schedule a retry timer
@@ -1202,9 +1201,7 @@ describe('mod-channels', () => {
       const reconnect3 = activeTimers()[0]!;
       fetchMode = 'reject';
       reconnect3.fn();
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
       const activeAfterReject = activeTimers();
       expect(activeAfterReject.length).toBe(1);
       expect(activeAfterReject[0]).not.toBe(reconnect3);
@@ -1964,7 +1961,7 @@ describe('mod-channels', () => {
       // P1-1: channel_send refuses non-owner session without calling outbound
       const sendTool = tools.get('channel_send')!;
       const denied = await sendTool(
-        { channelId: 'ch_valid.r29-1', text: 'Should be blocked' },
+        { channel: 'Owner TG', text: 'Should be blocked' },
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' },
       );
       expect(denied.isError).toBe(true);
@@ -1973,10 +1970,10 @@ describe('mod-channels', () => {
 
       // Positive control: owner session delivers message
       const ok = await sendTool(
-        { channelId: 'ch_valid.r29-1', text: 'Hello owner' },
+        { channel: 'owner tg', text: 'Hello owner' },
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess-owner' },
       );
-      expect(ok.isError).toBe(false);
+      expect(ok).toEqual({ output: 'Delivered to "Owner TG" (Telegram).', isError: false });
       expect(sent).toEqual([{ channelId: 'ch_valid.r29-1', text: 'Hello owner' }]);
 
       await mod.dispose?.();

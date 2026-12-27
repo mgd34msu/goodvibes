@@ -28,6 +28,7 @@
     "allow-remove-desktop-host",
     "allow-show-desktop-host",
     "allow-open-preview-window",
+    "allow-is-preview-window-open",
     "allow-close-preview-window",
     "allow-capture-desktop-screenshot",
     "allow-transcribe-desktop-speech",

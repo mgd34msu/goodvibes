@@ -26,6 +26,25 @@ export const WATCHED_BRANCH_WORDS: Readonly<Record<'pending' | 'passing' | 'fail
   pending: 'not finished', passing: 'passed', failing: 'failed',
 };
 
+/** Why a branch is no longer watched. Without a reason everything has passed. */
+export type WatchEnd = 'gone' | 'no-checks' | undefined;
+
+export const watchEndText = (endedBy: WatchEnd): string =>
+  endedBy === 'gone' ? 'The branch is gone' : endedBy === 'no-checks' ? 'No checks showed up within a day' : 'Everything passed';
+
+/** GitHub or another one was asked too often. `why` has no full stop. */
+export interface AskingPause {
+  readonly why: string;
+  readonly until: number;
+}
+
+const DAY_MS = 24 * 60 * 60_000;
+
+export const askingPauseText = ({ why, until }: AskingPause, now = Date.now()): string => {
+  const end = new Date(until);
+  return `${why}. Nothing is asked there until ${until - now < DAY_MS ? end.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : end.toLocaleString()}.`;
+};
+
 export interface WatchedCheck {
   readonly name: string;
   readonly status: string;

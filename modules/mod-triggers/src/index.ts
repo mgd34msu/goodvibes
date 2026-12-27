@@ -1433,14 +1433,22 @@ export function createTriggersModule(
         riskClass: 'admin',
         description: 'Register an immutable owner-confirmed action grant',
         inputSchema: z.object({
-          id: z.string().trim().min(1).max(80),
-          description: z.string().trim().min(1).max(500),
-          command: z.string().trim().min(1).max(256),
-          args: z.array(z.string().max(8192)).max(128).optional(),
+          id: z.string().trim().min(1),
+          description: z.string().trim().min(1),
+          command: z.string().trim().min(1),
+          args: z.array(z.string()).optional(),
           cwd: z.string().trim().min(1).optional(),
-          confirmedBy: z.string().trim().min(1).max(128),
+          confirmedBy: z.string().trim().min(1),
+          /** The person knows that there is one of this name. The triggers that have it run nothing until they are given the new one. */
+          replaces: z.boolean().optional(),
         }),
-        handler: async (p) => assertActive().registerGrant(p),
+        handler: async ({ replaces, ...command }) => {
+          const engine = assertActive();
+          if (!replaces && engine.getGrant(command.id)) {
+            throw new Error(`There is a command "${command.id}" already. Choose another short name, or take that one back first.`);
+          }
+          return engine.registerGrant(command);
+        },
       });
       ctx.registerRpc({
         method: 'triggers.grants.list',

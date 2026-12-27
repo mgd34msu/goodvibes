@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- macOS shows these when it asks whether GoodVibes may use something, and refuses it without asking when one is missing. -->
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>GoodVibes writes down what you say when you press the microphone, and listens for your wake word when you have turned that on.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>GoodVibes writes down what you say when you press the microphone.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>GoodVibes reads the code that connects another computer, and takes pictures when you lend it this camera.</string>
+</dict>
+</plist>

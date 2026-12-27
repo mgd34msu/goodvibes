@@ -63,10 +63,6 @@ function installFakeWindow(
   opts?: {
     readonly throwingStorage?: boolean;
     readonly tauriInvoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
-    readonly tauriListen?: (
-      event: string,
-      handler: (ev: { readonly payload?: unknown }) => void,
-    ) => Promise<() => void> | (() => void);
   },
 ): {
   readonly replacedUrls: string[];
@@ -114,7 +110,6 @@ function installFakeWindow(
     removeEventListener: eventTarget.removeEventListener.bind(eventTarget),
     dispatchEvent: eventTarget.dispatchEvent.bind(eventTarget),
     ...(opts?.tauriInvoke ? { __TAURI_INTERNALS__: { invoke: opts.tauriInvoke } } : {}),
-    ...(opts?.tauriListen ? { __TAURI__: { event: { listen: opts.tauriListen } } } : {}),
   };
 
   return {
@@ -417,16 +412,8 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
     expect(await abortedPromise).toEqual({ status: 'aborted' });
   });
 
-  test('subscribeDesktopMenuEvents delivers goodvibes:open-settings and goodvibes:toggle-inspector and deduplicates dual channels', () => {
-    const tauriHandlers = new Map<string, (ev: { readonly payload?: unknown }) => void>();
-    const fake = installFakeWindow('tauri://localhost/', {
-      tauriListen: (event, handler) => {
-        tauriHandlers.set(event, handler);
-        return () => {
-          tauriHandlers.delete(event);
-        };
-      },
-    });
+  test('subscribeDesktopMenuEvents hears what is chosen in the menus until it is let go', () => {
+    const fake = installFakeWindow('tauri://localhost/');
 
     let settingsCount = 0;
     let inspectorCount = 0;
@@ -439,17 +426,12 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
       },
     });
 
-    // Dual delivery (Tauri emit + DOM CustomEvent) within same tick triggers once
-    tauriHandlers.get('goodvibes:open-settings')?.({ payload: null });
     fake.dispatchEvent(new CustomEvent('goodvibes:open-settings'));
     expect(settingsCount).toBe(1);
-
     fake.dispatchEvent(new CustomEvent('goodvibes:toggle-inspector'));
-    tauriHandlers.get('goodvibes:toggle-inspector')?.({ payload: null });
     expect(inspectorCount).toBe(1);
 
     unsub();
-    expect(tauriHandlers.size).toBe(0);
     fake.dispatchEvent(new CustomEvent('goodvibes:open-settings'));
     fake.dispatchEvent(new CustomEvent('goodvibes:toggle-inspector'));
     expect(settingsCount).toBe(1);
@@ -491,7 +473,7 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
     expect(isDesktopShell()).toBe(false);
     expect(await openDesktopPreviewWindow('http://127.0.0.1:5173', 'Vite')).toBe(false);
     expect(await closeDesktopPreviewWindow()).toBe(false);
-    expect(await captureDesktopScreenshot('region')).toBeNull();
+    expect(await captureDesktopScreenshot()).toBeNull();
     expect(await transcribeDesktopSpeech()).toBeNull();
     expect(await revealInFileManager('src/index.ts', '/repo')).toBe(false);
     expect(await openWorkspaceFile('src/index.ts', '/repo')).toBe(false);
@@ -503,12 +485,7 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
         if (cmd === 'open_preview_window') return 'goodvibes-preview';
         if (cmd === 'close_preview_window') return true;
         if (cmd === 'capture_desktop_screenshot') {
-          return {
-            dataUrl: 'data:image/png;base64,iVBORw0KGgo=',
-            width: 320,
-            height: 200,
-            bytes: 1024,
-          };
+          return new Uint8Array([1, 2, 3]).buffer;
         }
         if (cmd === 'transcribe_desktop_speech') {
           return {
@@ -539,13 +516,7 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
     expect(await closeDesktopPreviewWindow()).toBe(true);
 
     // Screenshot capture + speech transcription
-    const shot = await captureDesktopScreenshot('region');
-    expect(shot).toEqual({
-      dataUrl: 'data:image/png;base64,iVBORw0KGgo=',
-      width: 320,
-      height: 200,
-      bytes: 1024,
-    });
+    expect(await (await captureDesktopScreenshot())?.bytes()).toEqual(new Uint8Array([1, 2, 3]));
     const speech = await transcribeDesktopSpeech('de-DE');
     expect(speech).toEqual({
       available: true,

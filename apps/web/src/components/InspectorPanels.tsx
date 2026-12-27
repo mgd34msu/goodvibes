@@ -31,8 +31,9 @@ import { agentsInOrder, controlAgent, endedAgents, isOnlyWatched, listedAgents, 
 import { DRIVER_IDS, firstChars, isAtWork, isBranchName, toBranchName, type DriverId, type FleetNodeRecord, type StageResult } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
-import { closeDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, revealInFileManager } from '../lib/desktop-actions.ts';
-import { isDesktopShell, isLoopbackHostName, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
+import { closeDesktopPreviewWindow, followDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, revealInFileManager } from '../lib/desktop-actions.ts';
+import { isLoopbackHostName, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
+import { useIsOnThisComputer } from '../lib/desktop-hosts.ts';
 import type { ParsedDiffHunk } from '../lib/diff-parser.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { fenced } from '../lib/fenced.ts';
@@ -233,7 +234,9 @@ export function InspectorPanels(props: {
   const lookRef = useRef(0);
   const [selectedPreviewUrl, setSelectedPreviewUrl] = useState<string>('');
   const [previewNonce, setPreviewNonce] = useState(0);
+  const isOnThisComputer = useIsOnThisComputer();
   const [previewWindowOpen, setPreviewWindowOpen] = useState(false);
+  useEffect(() => (isOnThisComputer ? followDesktopPreviewWindow(setPreviewWindowOpen) : undefined), [isOnThisComputer]);
   const [viewportMode, setViewportMode] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
   const [tunnelState, setTunnelState] = useState<PreviewTunnelState | 'idle'>('idle');
   const [tunnelPort, setTunnelPort] = useState<number | null>(null);
@@ -1187,7 +1190,7 @@ export function InspectorPanels(props: {
                     <strong>{wt.branch}</strong> {wt.isMain ? '(main)' : ''} · <code>{wt.path}</code>
                   </span>
                   <div className="gv-row" style={{ gap: 4 }}>
-                    {isDesktopShell() && (
+                    {isOnThisComputer && (
                       <button
                         type="button"
                         className="gv-icon-btn"
@@ -1195,7 +1198,7 @@ export function InspectorPanels(props: {
                         aria-label={`Show the worktree ${wt.branch} in the file manager`}
                         onClick={() => {
                           void revealInFileManager(wt.path, wt.path).then((ok) => {
-                            if (!ok) onNotify('This folder is not on this computer', 'error');
+                            if (!ok) onNotify(`The folder of ${wt.branch} could not be shown.`, 'error');
                           });
                         }}
                       >
@@ -1438,7 +1441,7 @@ export function InspectorPanels(props: {
                       <ExternalLink size={14} />
                     </button>
                   )}
-                  {isDesktopShell() && currentPreview && (() => {
+                  {isOnThisComputer && currentPreview && (() => {
                     const parsed = parseSafeDaemonUrl(currentPreview.url);
                     const isLoopbackPreview = Boolean(
                       parsed
@@ -1454,11 +1457,7 @@ export function InspectorPanels(props: {
                           className="gv-btn"
                           onClick={() => {
                             void openDesktopPreviewWindow(currentPreview.url, currentPreview.title).then((ok) => {
-                              if (ok) {
-                                setPreviewWindowOpen(true);
-                              } else {
-                                onNotify('The window could not be opened', 'error');
-                              }
+                              if (!ok) onNotify('The window could not be opened', 'error');
                             });
                           }}
                         >
@@ -1468,11 +1467,7 @@ export function InspectorPanels(props: {
                           <button
                             type="button"
                             className="gv-btn"
-                            onClick={() => {
-                              void closeDesktopPreviewWindow().then(() => {
-                                setPreviewWindowOpen(false);
-                              });
-                            }}
+                            onClick={() => void closeDesktopPreviewWindow()}
                           >
                             <X size={12} /> Close Window
                           </button>
@@ -1536,6 +1531,7 @@ export function InspectorPanels(props: {
                     <FramedPreview
                       key={`${effectivePreviewUrl}-${previewNonce}`}
                       url={effectivePreviewUrl}
+                      isFromService={resolvedPreview?.tunneled === true}
                       title={currentPreview.title}
                       viewportMode={viewportMode}
                     />

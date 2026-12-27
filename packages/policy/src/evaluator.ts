@@ -13,6 +13,8 @@ export interface JudgmentPolicyEvaluatorOptions {
   readonly timeoutMs?: number | undefined;
   /** Optional provider of known stored secret values to withhold before outbound judgment calls. */
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+  /** The same without the stored addresses of servers, which are no secret by themselves. */
+  readonly secretsBesidesServers?: (() => readonly string[]) | undefined;
   /** Optional explicit gate calibration record to apply to the judgment port(s). */
   readonly calibrationRecord?: GateCalibrationRecord | null | undefined;
   /** Optional list of calibration records for per-target `(endpoint, model)` matching. */
@@ -66,6 +68,7 @@ export function createJudgmentPolicyEvaluator(
       const summary = await readGateAction(calibratedPorts, req, {
         timeoutMs,
         secretValuesProvider: options.secretValuesProvider,
+        secretsBesidesServers: options.secretsBesidesServers,
       });
       return {
         verdict: summary.verdict,

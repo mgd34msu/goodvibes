@@ -2,19 +2,22 @@ import {
   actionOf,
   computeBrierScore,
   computeExpectedCalibrationError,
-  computeStatisticalDrift,
   concludedAnswer,
   CONFIDENCE_BIN_FLOORS,
   confidenceBins,
+  countForStatisticalDrift,
   DEFAULT_SWEEP,
+  noStatisticalDriftCounts,
   readingSignal,
   readingsOf,
+  statisticalDriftOf,
   sweep,
   truthOf,
   type AnyReading,
   type ConfidenceBin,
   type DecisionEntry,
   type DecisionLog,
+  type DecisionQuery,
   type DecisionVolumeEntry,
   type FixtureCheck,
   type Outcome,
@@ -23,6 +26,7 @@ import {
   type SweepPoint,
 } from '@goodvibes/judgment';
 import { unrefTimer } from '@goodvibes/contracts';
+import { Pace } from '@goodvibes/sandbox';
 
 export interface LoggedReading {
   readonly id: string;
@@ -55,8 +59,6 @@ export interface JudgmentAccuracySummary {
   readonly answeredEntries: number;
   readonly truthCheckedEntries: number;
   readonly batteries: readonly BatteryAccuracyReport[];
-  readonly truncated?: boolean | undefined;
-  readonly entryLimit?: number | undefined;
 }
 
 export interface DriftWindow {
@@ -82,8 +84,6 @@ export interface JudgmentDriftSummary {
   readonly batteries: readonly BatteryDriftReport[];
   readonly statistical: StatisticalDriftReport;
   readonly anyDrift: boolean;
-  readonly truncated?: boolean | undefined;
-  readonly entryLimit?: number | undefined;
 }
 
 export interface DriftWindowOptions {
@@ -118,7 +118,6 @@ export interface JudgmentVolumeMonitorSettings {
   readonly budgets: readonly JudgmentVolumeBudget[];
   readonly intervalMs: number;
   readonly windowMs: number;
-  readonly limit: number;
 }
 
 export interface JudgmentVolumeMonitorSettingsPatch {
@@ -126,11 +125,9 @@ export interface JudgmentVolumeMonitorSettingsPatch {
   readonly budgets?: readonly JudgmentVolumeBudget[] | undefined;
   readonly intervalMs?: number | undefined;
   readonly windowMs?: number | undefined;
-  readonly limit?: number | undefined;
 }
 export type JudgmentVolumeAlert =
   | { readonly kind: 'budget-exceeded'; readonly breaches: readonly JudgmentVolumeBreach[] }
-  | { readonly kind: 'incomplete-window'; readonly limit: number }
   | { readonly kind: 'unavailable'; readonly reason: string }
   | { readonly kind: 'recovered' };
 
@@ -492,55 +489,64 @@ function summarizeEntryReadings(
   };
 }
 
-export function extractLoggedReadings(entries: readonly DecisionEntry[]): LoggedReading[] {
-  const out: LoggedReading[] = [];
-  for (const entry of entries) {
-    if (entry.status !== 'answered') continue;
-    const atMs = Date.parse(entry.at);
-    const battery = entry.context.battery ?? '(unnamed)';
-    const site = entry.context.site ?? '(unknown)';
-    const model = entry.model ?? entry.requestedModel ?? 'unknown';
-    const rawReadings = readingsOf(entry);
-    const summarized = summarizeEntryReadings(rawReadings, actionOf(entry));
-    if (!summarized) continue;
-    const truth = truthOf(entry);
-    out.push({
-      id: entry.id,
-      battery,
-      site,
-      model,
-      atMs,
-      signal: summarized.signal,
-      outcome: summarized.outcome,
-      got: summarized.got,
-      truthChecks: truth?.checks ?? [],
-    });
+/** What came of one decision; nothing when it was not answered, or its answer says nothing that can be compared. */
+export function loggedReading(entry: DecisionEntry): LoggedReading | undefined {
+  if (entry.status !== 'answered') return undefined;
+  const summarized = summarizeEntryReadings(readingsOf(entry), actionOf(entry));
+  if (!summarized) return undefined;
+  return {
+    id: entry.id,
+    battery: entry.context.battery ?? '(unnamed)',
+    site: entry.context.site ?? '(unknown)',
+    model: entry.model ?? entry.requestedModel ?? 'unknown',
+    atMs: Date.parse(entry.at),
+    signal: summarized.signal,
+    outcome: summarized.outcome,
+    got: summarized.got,
+    truthChecks: truthOf(entry)?.checks ?? [],
+  };
+}
+
+/** What is kept of a reading while a long log is gone through: its entry takes kilobytes. */
+type KeptReading = Pick<LoggedReading, 'atMs' | 'signal' | 'outcome' | 'model'>;
+
+/** What the accuracy and the drift are worked out from. Entries are added as they are read, and not kept. */
+export class LoggedDecisions {
+  total = 0;
+  readonly byBattery = new Map<string, { readonly readings: KeptReading[]; readonly checks: FixtureCheck[] }>();
+  readonly statistical = noStatisticalDriftCounts();
+  /** The same few names come with every entry, each time as a new text. */
+  private readonly models = new Map<string, string>();
+
+  constructor(entries: readonly DecisionEntry[] = []) {
+    for (const entry of entries) this.add(entry);
   }
-  return out;
+
+  add(entry: DecisionEntry): void {
+    this.total += 1;
+    countForStatisticalDrift(this.statistical, entry);
+    const reading = loggedReading(entry);
+    if (!reading) return;
+    const { battery, atMs, signal, outcome, truthChecks } = reading;
+    let ofBattery = this.byBattery.get(battery);
+    if (!ofBattery) this.byBattery.set(battery, ofBattery = { readings: [], checks: [] });
+    let model = this.models.get(reading.model);
+    if (model === undefined) this.models.set(reading.model, model = reading.model);
+    ofBattery.readings.push({ atMs, signal, outcome, model });
+    ofBattery.checks.push(...truthChecks);
+  }
 }
 
 export function computeJudgmentAccuracy(
-  entries: readonly DecisionEntry[],
+  { total, byBattery }: LoggedDecisions,
   floorsByBattery?: ReadonlyMap<string, number>,
 ): JudgmentAccuracySummary {
-  const readings = extractLoggedReadings(entries);
-  const byBattery = new Map<string, LoggedReading[]>();
-  for (const r of readings) {
-    const arr = byBattery.get(r.battery) ?? [];
-    arr.push(r);
-    byBattery.set(r.battery, arr);
-  }
-
   const batteries: BatteryAccuracyReport[] = [];
+  let answeredTotal = 0;
   let truthCheckedTotal = 0;
 
-  for (const [battery, items] of [...byBattery.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    const checks: FixtureCheck[] = [];
-    for (const r of items) {
-      for (const ch of r.truthChecks) {
-        checks.push(ch);
-      }
-    }
+  for (const [battery, { readings, checks }] of [...byBattery.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    answeredTotal += readings.length;
     truthCheckedTotal += checks.length;
     const correctCount = checks.filter((c) => c.correct).length;
     const accuracy = checks.length > 0 ? correctCount / checks.length : null;
@@ -548,7 +554,7 @@ export function computeJudgmentAccuracy(
     const belowFloor = accuracy !== null && floor !== null ? accuracy < floor : false;
     batteries.push({
       battery,
-      totalReadings: items.length,
+      totalReadings: readings.length,
       truthChecks: checks.length,
       correct: correctCount,
       accuracy,
@@ -562,8 +568,8 @@ export function computeJudgmentAccuracy(
   }
 
   return {
-    totalEntries: entries.length,
-    answeredEntries: readings.length,
+    totalEntries: total,
+    answeredEntries: answeredTotal,
     truthCheckedEntries: truthCheckedTotal,
     batteries,
   };
@@ -576,18 +582,20 @@ export function outcomeShift(
   return OUTCOMES.reduce((sum, o) => sum + Math.abs(a[o] - b[o]), 0) / 2;
 }
 
+/** What is counted of the readings in one window. */
+const emptyBucket = () => ({
+  count: 0,
+  signals: 0,
+  mix: { act: 0, confirm: 0, escalate: 0 } as Record<Outcome, number>,
+  /** The first begins at 0, where every signal begins. */
+  bins: CONFIDENCE_BIN_FLOORS.map((from) => ({ from, readings: 0 })),
+  models: new Set<string>(),
+});
+
 export function computeJudgmentDrift(
-  entries: readonly DecisionEntry[],
+  { byBattery, statistical: counts }: LoggedDecisions,
   options: DriftWindowOptions = {},
 ): JudgmentDriftSummary {
-  const readings = extractLoggedReadings(entries);
-  const byBattery = new Map<string, LoggedReading[]>();
-  for (const r of readings) {
-    const list = byBattery.get(r.battery) ?? [];
-    list.push(r);
-    byBattery.set(r.battery, list);
-  }
-
   const outcomeThreshold = typeof options.outcomeShiftThreshold === 'number' && Number.isFinite(options.outcomeShiftThreshold) && options.outcomeShiftThreshold >= 0
     ? options.outcomeShiftThreshold
     : DEFAULT_OUTCOME_SHIFT;
@@ -600,7 +608,7 @@ export function computeJudgmentDrift(
 
   const batteries: BatteryDriftReport[] = [];
 
-  for (const [battery, items] of [...byBattery.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [battery, { readings: items }] of [...byBattery.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     const timed = items.filter((r) => Number.isFinite(r.atMs));
     const skipped = items.length - timed.length;
     if (timed.length === 0) {
@@ -644,12 +652,18 @@ export function computeJudgmentDrift(
       start = Math.floor(first / length) * length;
     }
 
-    const buckets = new Map<number, LoggedReading[]>();
-    for (const r of timed) {
-      const idx = Math.floor((r.atMs - start) / length);
-      const list = buckets.get(idx) ?? [];
-      list.push(r);
-      buckets.set(idx, list);
+    const buckets = new Map<number, ReturnType<typeof emptyBucket>>();
+    for (const { atMs, signal, outcome, model } of timed) {
+      const idx = Math.floor((atMs - start) / length);
+      let bucket = buckets.get(idx);
+      if (!bucket) buckets.set(idx, bucket = emptyBucket());
+      bucket.count += 1;
+      bucket.signals += signal;
+      bucket.mix[outcome] += 1;
+      bucket.models.add(model);
+      let bin = bucket.bins.length - 1;
+      while (bin > 0 && signal < bucket.bins[bin]!.from) bin -= 1;
+      bucket.bins[bin]!.readings += 1;
     }
 
     const sortedIdx = [...buckets.keys()].sort((a, b) => a - b);
@@ -657,30 +671,21 @@ export function computeJudgmentDrift(
     let prevComparable: Omit<DriftWindow, 'changed' | 'reasons'> | undefined;
 
     for (const idx of sortedIdx) {
-      const bucket = buckets.get(idx)!;
+      const { count, signals, mix, bins, models } = buckets.get(idx)!;
       const fromMs = start + idx * length;
       const toMs = fromMs + length;
-      const count = bucket.length;
-      const mix: Record<Outcome, number> = { act: 0, confirm: 0, escalate: 0 };
-      for (const r of bucket) mix[r.outcome] += 1;
       const stats: Omit<DriftWindow, 'changed' | 'reasons'> = {
         from: safeIsoFromMs(fromMs),
         to: safeIsoFromMs(toMs),
         readings: count,
-        meanSignal: bucket.reduce((s, r) => s + r.signal, 0) / count,
-        signalBins: CONFIDENCE_BIN_FLOORS.map((floor, i) => {
-          const next = CONFIDENCE_BIN_FLOORS[i + 1];
-          return {
-            from: floor,
-            readings: bucket.filter((r) => r.signal >= floor && (next === undefined || r.signal < next)).length,
-          };
-        }),
+        meanSignal: signals / count,
+        signalBins: bins,
         outcomeMix: {
           act: mix.act / count,
           confirm: mix.confirm / count,
           escalate: mix.escalate / count,
         },
-        models: [...new Set(bucket.map((r) => r.model))].sort(),
+        models: [...models].sort(),
       };
 
       const reasons: string[] = [];
@@ -716,7 +721,7 @@ export function computeJudgmentDrift(
     });
   }
 
-  const statistical = computeStatisticalDrift(entries, options.statistical);
+  const statistical = statisticalDriftOf(counts, options.statistical);
   return {
     batteries,
     statistical,
@@ -724,58 +729,86 @@ export function computeJudgmentDrift(
   };
 }
 
+type CountedEntry = DecisionVolumeEntry | DecisionEntry;
+
+/** What one entry adds to a count of this kind. */
+function countOf(entry: CountedEntry, kind: VolumeMetricKind): number {
+  if (kind === 'decisions') return 1;
+  if ('volume' in entry) {
+    return kind === 'wireAttempts' ? entry.volume.wireAttempts : entry.volume.unknownDispatchAttempts + entry.volume.callsWithoutAttemptEvidence;
+  }
+  const { lineage } = entry;
+  if (!lineage || (lineage.attempts.length === 0 && !lineage.omittedAttempts)) return kind === 'wireAttempts' ? 0 : 1;
+  return kind === 'wireAttempts'
+    ? lineage.attempts.filter((a) => a.dispatched === true).length
+    : lineage.attempts.filter((a) => a.dispatched === undefined).length + (lineage.omittedAttempts ?? 0);
+}
+
+/** Counts for every limit. What was written of one request several times counts once, with the largest number. */
+class VolumeCount {
+  private readonly ofRequests: ReadonlyArray<Map<string, number>>;
+
+  constructor(private readonly budgets: readonly JudgmentVolumeBudget[]) {
+    this.ofRequests = budgets.map(() => new Map());
+  }
+
+  add(entry: CountedEntry): void {
+    const request = ('volume' in entry ? entry.volume.logicalRequestId : entry.lineage?.logicalRequestId) ?? entry.id;
+    this.budgets.forEach(({ scope, match, kind }, i) => {
+      if (scope !== 'total' && entry.context[scope] !== match) return;
+      const ofRequest = this.ofRequests[i]!;
+      ofRequest.set(request, Math.max(ofRequest.get(request) ?? 0, countOf(entry, kind)));
+    });
+  }
+
+  totals(): number[] {
+    return this.ofRequests.map((ofRequest) => {
+      let total = 0;
+      for (const count of ofRequest.values()) total += count;
+      return total;
+    });
+  }
+}
+
+const breachesOf = (budgets: readonly JudgmentVolumeBudget[], totals: readonly number[]): JudgmentVolumeBreach[] =>
+  budgets.flatMap(({ name, kind, maximum }, i) => {
+    const actual = totals[i] ?? 0;
+    return actual > maximum ? [{ budget: name, kind, actual, maximum }] : [];
+  });
+
 export function evaluateVolumeBreaches(
-  entries: readonly (DecisionVolumeEntry | DecisionEntry)[],
+  entries: readonly CountedEntry[],
   budgets: readonly JudgmentVolumeBudget[],
 ): JudgmentVolumeBreach[] {
-  const breaches: JudgmentVolumeBreach[] = [];
-  for (const budget of budgets) {
-    const countByIdentity = new Map<string, number>();
-    for (const entry of entries) {
-      if (budget.scope === 'battery' && entry.context.battery !== budget.match) continue;
-      if (budget.scope === 'site' && entry.context.site !== budget.match) continue;
-      const identity = ('status' in entry ? entry.lineage?.logicalRequestId : entry.volume.logicalRequestId) ?? entry.id;
-      let entryCount = 0;
-      if (budget.kind === 'decisions') {
-        entryCount = 1;
-      } else if ('volume' in entry && entry.volume) {
-        if (budget.kind === 'wireAttempts') {
-          entryCount = entry.volume.wireAttempts;
-        } else if (budget.kind === 'unknownDispatchAttempts') {
-          entryCount = entry.volume.unknownDispatchAttempts + entry.volume.callsWithoutAttemptEvidence;
-        }
-      } else if ('status' in entry) {
-        const lineage = entry.lineage;
-        if (!lineage || (lineage.attempts.length === 0 && !lineage.omittedAttempts)) {
-          if (budget.kind === 'unknownDispatchAttempts') {
-            entryCount = 1;
-          }
-        } else if (budget.kind === 'wireAttempts') {
-          entryCount = lineage.attempts.filter((a) => a.dispatched === true).length;
-        } else if (budget.kind === 'unknownDispatchAttempts') {
-          entryCount = lineage.attempts.filter((a) => a.dispatched === undefined).length + (lineage.omittedAttempts ?? 0);
-        }
-      }
-      const prev = countByIdentity.get(identity);
-      if (prev === undefined || entryCount > prev) {
-        countByIdentity.set(identity, entryCount);
-      }
-    }
-    let total = 0;
-    for (const c of countByIdentity.values()) total += c;
-    if (total > budget.maximum) {
-      breaches.push({
-        budget: budget.name,
-        kind: budget.kind,
-        actual: total,
-        maximum: budget.maximum,
-      });
-    }
-  }
-  return breaches;
+  const count = new VolumeCount(budgets);
+  for (const entry of entries) count.add(entry);
+  return breachesOf(budgets, count.totals());
 }
 
 export type JudgmentVolumeLog = Pick<DecisionLog, 'query'> & Partial<Pick<DecisionLog, 'queryVolume'>>;
+
+/** So many are read at once, which takes a few milliseconds. */
+const READ_AT_ONCE = 250;
+
+/** Goes through all that a query meets, however much it is, and lets everything else have its turn in between. */
+export async function forEachLogged<T extends { readonly id: string; readonly at: string }>(
+  read: (query: DecisionQuery) => readonly T[],
+  query: DecisionQuery,
+  pace: Pace,
+  use: (entry: T) => void,
+): Promise<void> {
+  let after: T | undefined;
+  for (;;) {
+    const page = read({ ...query, limit: READ_AT_ONCE, ...(after ? { after: { id: after.id, at: after.at } } : {}) });
+    page.forEach(use);
+    after = page.at(-1);
+    if (pace.isDue()) await pace.rest();
+    if (page.length < READ_AT_ONCE) return;
+  }
+}
+
+/** A long time is counted in pieces: what was counted of a piece that is over is remembered, so that a check only reads what is new. */
+const PIECE_MS = 3_600_000;
 
 function failureReason(error: unknown): string {
   if (!(error instanceof Error)) return 'non-error failure';
@@ -812,7 +845,9 @@ export class JudgmentVolumeMonitor {
   private settings: JudgmentVolumeMonitorSettings;
   private timer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
-  private checking = false;
+  private checking: { readonly settings: JudgmentVolumeMonitorSettings; readonly alert: Promise<JudgmentVolumeAlert> } | undefined;
+  /** By the time a piece begins. */
+  private counted = new Map<number, readonly number[]>();
   private lastSignature: string | undefined;
   private latestAlert: JudgmentVolumeAlert | undefined;
   private lastCheckedAt: number | undefined;
@@ -837,7 +872,6 @@ export class JudgmentVolumeMonitor {
       budgets: options.settings?.budgets ?? [],
       intervalMs: clampMonitorInt(options.settings?.intervalMs, 60_000, 1_000, 86_400_000),
       windowMs: clampMonitorInt(options.settings?.windowMs, 3_600_000, 1_000, 30 * 86_400_000),
-      limit: clampMonitorInt(options.settings?.limit, 10_000, 1, 100_000),
     };
   }
 
@@ -851,9 +885,9 @@ export class JudgmentVolumeMonitor {
       budgets: settings.budgets ?? this.settings.budgets,
       intervalMs: clampMonitorInt(settings.intervalMs, this.settings.intervalMs, 1_000, 86_400_000),
       windowMs: clampMonitorInt(settings.windowMs, this.settings.windowMs, 1_000, 30 * 86_400_000),
-      limit: clampMonitorInt(settings.limit, this.settings.limit, 1, 100_000),
     };
     this.settings = next;
+    if (next.budgets !== prev.budgets) this.counted = new Map();
     const shouldRun = next.enabled && next.budgets.length > 0 && !this.disposed;
     const wasRunning = this.timer !== null;
     const intervalChanged = prev.intervalMs !== next.intervalMs;
@@ -865,65 +899,86 @@ export class JudgmentVolumeMonitor {
     return this.settings;
   }
 
-  check(): JudgmentVolumeAlert {
-    if (this.disposed || this.checking) {
-      return this.latestAlert ?? { kind: 'recovered' };
+  /** Never fails. Asked again while it counts, it gives the same answer. */
+  check(): Promise<JudgmentVolumeAlert> {
+    if (this.disposed) return Promise.resolve(this.latestAlert ?? { kind: 'recovered' });
+    const { settings } = this;
+    if (this.checking?.settings !== settings) {
+      const alert: Promise<JudgmentVolumeAlert> = this.checkNow(settings).finally(() => {
+        if (this.checking?.alert === alert) this.checking = undefined;
+      });
+      this.checking = { settings, alert };
     }
-    this.checking = true;
+    return this.checking.alert;
+  }
+
+  private async checkNow(settings: JudgmentVolumeMonitorSettings): Promise<JudgmentVolumeAlert> {
     let alert: JudgmentVolumeAlert;
     try {
       const nowMs = this.now();
       this.lastCheckedAt = nowMs;
-      const query = {
-        since: new Date(nowMs - this.settings.windowMs).toISOString(),
-        until: new Date(nowMs).toISOString(),
-        limit: this.settings.limit + 1,
-      };
-      const entries = this.log.queryVolume ? this.log.queryVolume(query) : this.log.query(query);
-      if (entries.length > this.settings.limit) {
-        alert = { kind: 'incomplete-window', limit: this.settings.limit };
-      } else {
-        const breaches = evaluateVolumeBreaches(entries, this.settings.budgets);
-        alert = breaches.length > 0 ? { kind: 'budget-exceeded', breaches } : { kind: 'recovered' };
-      }
+      const breaches = breachesOf(settings.budgets, await this.count(settings.budgets, nowMs - settings.windowMs, nowMs));
+      alert = breaches.length > 0 ? { kind: 'budget-exceeded', breaches } : { kind: 'recovered' };
     } catch (err) {
       alert = { kind: 'unavailable', reason: failureReason(err) };
     }
+    // With other limits by now, only who asked is told.
+    if (this.disposed || settings !== this.settings) return alert;
 
-    try {
-      if (!this.disposed) {
-        this.latestAlert = alert;
-        const sig = alert.kind === 'budget-exceeded'
-          ? JSON.stringify(alert.breaches.map((b) => [b.budget, b.kind, b.maximum]).sort())
-          : alert.kind;
-        const previous = this.lastSignature;
-        if (sig !== previous) {
-          this.lastSignature = sig;
-          // Do not emit an initial 'recovered' alert on first healthy check
-          if (!(previous === undefined && alert.kind === 'recovered')) {
-            try {
-              this.notify?.(alert);
-            } catch {
-              // Restore previous signature so a transient listener failure retries on the next check
-              this.lastSignature = previous;
-            }
-          }
+    this.latestAlert = alert;
+    const sig = alert.kind === 'budget-exceeded'
+      ? JSON.stringify(alert.breaches.map((b) => [b.budget, b.kind, b.maximum]).sort())
+      : alert.kind;
+    const previous = this.lastSignature;
+    if (sig !== previous) {
+      this.lastSignature = sig;
+      // Do not emit an initial 'recovered' alert on first healthy check
+      if (!(previous === undefined && alert.kind === 'recovered')) {
+        try {
+          this.notify?.(alert);
+        } catch {
+          // Restore previous signature so a transient listener failure retries on the next check
+          this.lastSignature = previous;
         }
       }
-    } catch {
-      // Never let a listener exception break the monitor loop
-    } finally {
-      this.checking = false;
     }
     return alert;
+  }
+
+  /** What each limit counts between these times. */
+  private async count(budgets: readonly JudgmentVolumeBudget[], from: number, until: number): Promise<number[]> {
+    let totals = budgets.map(() => 0);
+    if (budgets.length === 0) return totals;
+    const { counted } = this;
+    for (const start of counted.keys()) {
+      if (start < from) counted.delete(start);
+    }
+    const pace = new Pace();
+    for (let start = from; start < until;) {
+      const end = Math.min(until, (Math.floor(start / PIECE_MS) + 1) * PIECE_MS);
+      // A question asked in a piece is written when it is answered, which may be after its end.
+      const isOver = end - start === PIECE_MS && end + PIECE_MS <= until;
+      let ofPiece = isOver ? counted.get(start) : undefined;
+      if (!ofPiece) {
+        const count = new VolumeCount(budgets);
+        const query = { since: new Date(start).toISOString(), until: new Date(end).toISOString() };
+        await (this.log.queryVolume
+          ? forEachLogged((page) => this.log.queryVolume!(page), query, pace, (entry) => count.add(entry))
+          : forEachLogged((page) => this.log.query(page), query, pace, (entry) => count.add(entry)));
+        ofPiece = count.totals();
+        if (isOver) counted.set(start, ofPiece);
+      }
+      const added = ofPiece;
+      totals = totals.map((total, i) => total + (added[i] ?? 0));
+      start = end;
+    }
+    return totals;
   }
 
   start(): void {
     this.stop();
     if (this.disposed || !this.settings.enabled || this.settings.budgets.length === 0) return;
-    this.timer = setInterval(() => {
-      this.check();
-    }, this.settings.intervalMs);
+    this.timer = setInterval(() => void this.check(), this.settings.intervalMs);
     unrefTimer(this.timer);
   }
 

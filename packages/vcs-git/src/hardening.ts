@@ -1,7 +1,10 @@
 import { accessSync, constants as fsConstants, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, type Dirent, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { freeMemory, isGitDir, isGitFolderOf, isOwnWorktreeSetting, tooManyLinks, withoutHook, withoutPersonalHooks } from '@goodvibes/sandbox';
+import {
+  escapesRelative, everyGitSetting, freeMemory, isGitDir, isGitFolderOf, isOwnWorktreeSetting, isWithoutSystemGitSettings, lineFor, tooManyLinks, withoutHook,
+  withoutPersonalHooks,
+} from '@goodvibes/sandbox';
 import { isClosed } from './closed-places.ts';
 import { fileStamp, isSettled, readSubmodules, type HashSize, type Submodules } from './index-file.ts';
 
@@ -87,7 +90,6 @@ const STATIC_HARDENED_GIT_FLAGS: readonly string[] = [
   '-c', 'gc.auto=0',
   '-c', 'gc.recentObjectsHook=',
   '-c', 'maintenance.auto=false',
-  '-c', 'http.proxy=',
   '-c', 'http.sslVerify=true',
   '-c', 'http.cookieFile=',
   '-c', 'http.extraHeader=',
@@ -193,7 +195,8 @@ export function buildHardenedGitEnv(
     }
   }
   out['GIT_TERMINAL_PROMPT'] = '0';
-  out['GIT_CONFIG_NOSYSTEM'] = '1';
+  // The settings of the computer can say how servers are reached from here.
+  if (options?.allowHttpsProtocol !== true || isWithoutSystemGitSettings(process.env)) out['GIT_CONFIG_NOSYSTEM'] = '1';
   out['GIT_ASKPASS'] = 'true';
   out['GIT_ALLOW_PROTOCOL'] = options?.allowHttpsProtocol === true ? 'https' : '';
   out['GIT_NO_LAZY_FETCH'] = '1';
@@ -216,7 +219,7 @@ const overrule = (name: string, value: keyof typeof OVERRULED_BY): readonly stri
 export const valuesFor = (flags: readonly string[]): Readonly<Record<string, string>> =>
   (flags.some((flag) => flag.includes('=GV_GIT_')) ? Object.fromEntries(Object.entries(OVERRULED_BY).map(([value, name]) => [name, value])) : {});
 
-interface ParsedConfigEntry {
+export interface ParsedConfigEntry {
   readonly section: string;
   readonly subsection: string | undefined;
   readonly key: string;
@@ -970,6 +973,9 @@ const PROGRAMS: Readonly<Record<string, Readonly<Record<string, readonly [name: 
   remote: { mirror: ['mirror', 'false'], proxy: ['proxy', ''], receivepack: ['receivepack', ''], uploadpack: ['uploadpack', ''], vcs: ['vcs', ''] },
 };
 
+/** Where a server is, and who the person is there. */
+const IS_ABOUT_SERVERS = /^(?:remote\.url|url\.insteadof|credential\.(?:username|usehttppath))$/;
+
 /** Where a settings file is that another one names. Null when it isn't there: Git goes on without it. */
 function findIncluded(folder: string, named: string, by: string, links: Set<string>): Place | null {
   if (/^~[^/]|^%\(/.test(named)) {
@@ -990,11 +996,64 @@ interface ConfigNeutralizationFindings {
   readonly ignoreLists: Set<string>;
   /** Links that lead to a settings file. */
   readonly links: Set<string>;
+  readonly servers: ParsedConfigEntry[];
+  readonly ways: WayToServer[];
   readonly reachesServers: boolean;
   lfsPrograms: boolean;
   objectFormatSha256: boolean;
   isPartial: boolean;
 }
+
+const SAYS = { proxy: 'through which proxy to go', trust: 'which server is to be trusted', unchecked: 'that certificates are not checked', signIn: 'how to sign in' };
+
+function aboutServers({ section, subsection, key, value }: ParsedConfigEntry): keyof typeof SAYS | undefined {
+  if (value.trim() === '' && key !== 'curloptresolve') return undefined;
+  switch (section) {
+    case 'core': return key === 'sshcommand' && subsection === undefined ? 'signIn' : undefined;
+    case 'credential': return key === 'helper' ? 'signIn' : undefined;
+    case 'remote': return key === 'proxy' && subsection !== undefined ? 'proxy' : undefined;
+    case 'http':
+      if (key === 'proxy') return 'proxy';
+      if (TRUST_IN_SERVERS.has(key)) return 'trust';
+      if (key === 'sslverify') return isOff(value) ? 'unchecked' : undefined;
+      return key === 'extraheader' || key === 'cookiefile' ? 'signIn' : undefined;
+    default: return undefined;
+  }
+}
+
+/** A setting of the repository about how a server is reached, or which one is the right one. */
+export interface WayToServer {
+  readonly about: keyof typeof SAYS;
+  readonly name: string;
+  readonly value: string;
+  readonly file: string;
+}
+
+/**
+ * Those that the person or the computer doesn't have as well. A command can make a repository with any settings, and nothing here
+ * tells who has written them.
+ */
+export function waysOfItsOwn(folder: string, ways: readonly WayToServer[]): readonly WayToServer[] {
+  if (ways.length === 0) return ways;
+  const own = new Map(everyGitSetting(folder).map(({ key, value }) => [key, value]));
+  return ways.filter(({ name, value }) => {
+    const theirs = own.get(Buffer.from(name).toString('latin1'));
+    return theirs === undefined || Buffer.from(theirs ?? '', 'latin1').toString() !== value;
+  });
+}
+
+/** What the settings of the person and of the computer say about the way to servers, each byte as one character, and the files that they name. */
+export function waysOfPerson(folder: string): { readonly text: string; readonly files: readonly string[] } {
+  const ways = everyGitSetting(folder).filter(({ key }) => /^(?:http\.|remote\.[^]*\.proxy$)/.test(key));
+  const files = ways.flatMap(({ key, value }) =>
+    (value && /\.(?:proxy)?ssl(?:cainfo|capath|cert|key)$/.test(key) ? [Buffer.from(value, 'latin1').toString().replace(/^~(?=\/)/, process.env['HOME']?.trim() || homedir())] : []));
+  return { text: ways.map(({ key, value }) => lineFor(key, value)).join(''), files: files.filter((file) => isAbsolute(file)) };
+}
+
+/** What is wrong with such a setting, and what helps. */
+export const explainWay = (way: WayToServer): string =>
+  `"${way.name}" in "${way.file}" says ${SAYS[way.about]}. A command of an agent can have written that, so GoodVibes only takes it from your own settings. `
+  + `If it is right, put it there too, with the same value: git config --global ${/^[\w./:-]+$/.test(way.name) ? way.name : `'${way.name.replace(/'/g, `'\\''`)}'`} <value>`;
 
 function isStrictlyInsideWorktree(rootDir: string, candidate: string): boolean {
   let realRoot: string;
@@ -1007,8 +1066,7 @@ function isStrictlyInsideWorktree(rootDir: string, candidate: string): boolean {
   return (
     Boolean(rel)
     && rel !== '.'
-    && !rel.startsWith('..')
-    && !isAbsolute(rel)
+    && !escapesRelative(rel)
     && !rel.split(/[\\/]+/).includes('.git')
   );
 }
@@ -1168,6 +1226,11 @@ function inspectConfigFile(
   visited.set(id, file);
 
   for (const entry of entries) {
+    const about = aboutServers(entry);
+    if (about) {
+      const of = entry.subsection === undefined ? entry.section : `${entry.section}.${readableName(entry.subsection, entry.section, file)}`;
+      findings.ways.push({ about, name: `${of}.${entry.key}`, value: entry.value, file });
+    }
     const program = entry.subsection === undefined ? undefined : PROGRAMS[entry.section]?.[entry.key];
     if (program !== undefined) {
       findings.overruled.set(`${entry.section}.${readableName(entry.subsection ?? '', entry.section, file)}.${program[0]}`, program[1]);
@@ -1208,6 +1271,8 @@ function inspectConfigFile(
       if (entry.value.trim().toLowerCase() === 'sha256') {
         findings.objectFormatSha256 = true;
       }
+    } else if (IS_ABOUT_SERVERS.test(`${entry.section}.${entry.key}`)) {
+      findings.servers.push(entry);
     } else if (entry.section === 'remote' && entry.key === 'promisor') {
       findings.isPartial ||= !isOff(entry.value);
     } else if (entry.section === 'extensions' && entry.subsection === undefined && entry.key === 'partialclone') {
@@ -1219,9 +1284,6 @@ function inspectConfigFile(
       const of = entry.subsection === undefined ? 'http' : `http.${readableName(entry.subsection, 'http', file)}`;
       const overruled = HTTP_SETTINGS.get(entry.key);
       if (overruled) findings.overruled.set(`${of}.${overruled[0]}`, overruled[1]);
-      if (findings.reachesServers && TRUST_IN_SERVERS.has(entry.key) && (entry.value.trim() !== '' || entry.key === 'curloptresolve')) {
-        throw new GitHardeningError(`GoodVibes can't connect with the settings of this repository: "${of}.${entry.key}" in "${file}" says which server is to be trusted, and GoodVibes only takes that from your own settings. If it is right, put it there: git config --global ${of}.${entry.key} <value>, and take it out here.`);
-      }
     } else if (entry.section === 'pager' && entry.subsection === undefined) {
       findings.overruled.set(`pager.${entry.key}`, 'false');
     } else if ((entry.section === 'include' || entry.section === 'includeif') && entry.key === 'path' && entry.value) {
@@ -1240,8 +1302,15 @@ export interface RepositoryFilters {
   readonly files: readonly string[];
   /** The links that lead to those. */
   readonly links: readonly string[];
-  /** Whether it has only a part of what its commits name (`git clone --filter`). Git gets the rest from the server when it needs it, but not for GoodVibes. */
-  readonly isPartial: boolean;
+  /** Set when it has only a part of what its commits name (`git clone --filter`). Git gets the rest from the server when it needs it. */
+  readonly partial?: PartialRepository | undefined;
+}
+
+export interface PartialRepository {
+  /** What it says about the addresses of servers. */
+  readonly servers: readonly ParsedConfigEntry[];
+  readonly ways: readonly WayToServer[];
+  readonly hasSha256: boolean;
 }
 
 export interface BuildHardenedGitArgsOptions {
@@ -1303,7 +1372,8 @@ export function buildHardenedGitArgs(
   const hardenedFlags: string[] = [
     ...STATIC_HARDENED_GIT_FLAGS,
     ...withoutPersonalHooks(),
-    ...(allowHttpsProtocol ? ['-c', 'protocol.https.allow=always'] : []),
+    // The proxy that the person has set counts then.
+    ...(allowHttpsProtocol ? ['-c', 'protocol.https.allow=always'] : ['-c', 'http.proxy=']),
   ];
 
   if (repoRoot !== undefined) {
@@ -1316,6 +1386,8 @@ export function buildHardenedGitArgs(
       ownFolders: new Set(),
       ignoreLists: new Set(),
       links: new Set(),
+      servers: [],
+      ways: [],
       reachesServers: allowHttpsProtocol,
       lfsPrograms: false,
       objectFormatSha256: false,
@@ -1326,6 +1398,15 @@ export function buildHardenedGitArgs(
     const { worktreeRoot, gitDir, commonDir } = layout;
     const opened = worktreeRoot !== undefined && gitDir !== undefined ? { worktreeRoot, gitDir, commonDir } : undefined;
     for (const file of layout.configFiles) inspect(file, [gitDir, commonDir].includes(dirname(file)) ? { opened } : undefined);
+    // What a submodule says about its servers doesn't count here.
+    const [servers, ways] = [[...findings.servers], [...findings.ways]];
+    const partial = findings.isPartial ? { servers, ways, hasSha256: findings.objectFormatSha256 } : undefined;
+    if (allowHttpsProtocol) {
+      const mattering = ways.filter(({ about }) => about === 'proxy' || about === 'trust');
+      const [own] = waysOfItsOwn(repoRoot, mattering);
+      if (own) throw new GitHardeningError(`GoodVibes can't connect with the settings of this repository: ${explainWay(own)}`);
+      for (const way of mattering) findings.overruled.delete(way.name);
+    }
     const allowedWorktreeRoots: string[] = [];
     if (layout.worktreeRoot !== undefined) {
       allowedWorktreeRoots.push(layout.worktreeRoot);
@@ -1372,7 +1453,7 @@ export function buildHardenedGitArgs(
     for (const [name, value] of findings.overruled) hardenedFlags.push(...overrule(name, value));
     onRepository?.({
       layout, repoFilters: [...findings.filters], repoLfsPrograms: findings.lfsPrograms, files: [...visited.values(), ...findings.ignoreLists],
-      links: [...findings.links], isPartial: findings.isPartial,
+      links: [...findings.links], partial,
     });
   }
 

@@ -10,12 +10,21 @@ function set(next: number): void {
   for (const listener of listeners) listener();
 }
 
-/** `ref` of what holds the message box: the notices stay above it, so that none lies over its controls. */
+/**
+ * `ref` of what holds the message box: the notices stay above it, so that none lies over its controls. On a wide page they
+ * stand over the messages, above everything that is below those; where a new chat has its box in the middle, at the edge.
+ */
 export function keepNoticesAbove(box: HTMLElement | null): (() => void) | undefined {
   if (!box) return undefined;
   shownBox = box;
-  const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(() => set(box.offsetHeight));
-  observer?.observe(box);
+  const chat = box.parentElement;
+  const messages = chat?.querySelector('.gv-chat-scroll');
+  const measure = (): void => {
+    if (window.innerWidth <= 900 || !messages) set(box.offsetHeight);
+    else set(chat?.dataset['state'] === 'new' ? 0 : Math.round(window.innerHeight - messages.getBoundingClientRect().bottom));
+  };
+  const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(measure);
+  for (const part of [box, messages, chat]) if (part) observer?.observe(part);
   return () => {
     observer?.disconnect();
     if (shownBox === box) shownBox = null;

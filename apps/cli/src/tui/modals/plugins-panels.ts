@@ -1,15 +1,26 @@
 import { whyNotDone } from '@goodvibes/client-runtime';
-import { firstChars, hasMoreRows, NOTHING_SHOWN, pluginLoadAction, pluginStateLabel, type PluginScreen } from '@goodvibes/contracts';
+import {
+  codeFence,
+  codeOf,
+  endsCode,
+  firstChars,
+  hasMoreRows,
+  NOTHING_SHOWN,
+  pluginLoadAction,
+  pluginStateLabel,
+  type CodeFence,
+  type PluginScreen,
+} from '@goodvibes/contracts';
 import type { PluginTrustTier } from '@goodvibes/tools-core';
 import type { RenderedPluginPanelData } from '../../plugin-command.ts';
-import { sanitizeDisplayText } from '../ansi-sanitize.ts';
+import { plainLines, sanitizeDisplayText, stripAllAnsi } from '../ansi-sanitize.ts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
   beginModal,
   clipText,
   drawList,
+  drawNarrowList,
   finishModal,
-  firstLines,
   fitModalPresetHeight,
   inset,
   insetLines,
@@ -18,13 +29,14 @@ import {
   scrollCountText,
   searchRow,
   typedText,
+  wrapLines,
   type InsetLine,
   type KitHint,
   type KitRow,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { getDisplayWidth, wrapAnsiLine } from '../width.ts';
-import { isFailure, noticeLine } from './notice.ts';
+import { isFailure, noticeLine, putNarrowNotice } from './notice.ts';
 import { drawLogEnd, textsOf, type PluginLogView } from './plugin-log.ts';
 
 // ---------------------------------------------------------------------------
@@ -345,9 +357,6 @@ export function buildPluginsManagerModal(input: {
     if (input.log) drawLogEnd(frame.canvas, p, next + 1, input.log);
   } else {
     let curTop = bodyTop;
-    const innerW = Math.max(1, frame.r - frame.l + 1);
-    /** For the notice and for the reason of the selected one, so that the list keeps most of it. */
-    const textRoom = Math.floor((frame.bottom - bodyTop + 1) / 4);
     const banner = input.confirmAction
       ? {
           text: `Stop "${sanitizeDisplayText(input.confirmAction.pluginId)}"? y/n`,
@@ -358,15 +367,11 @@ export function buildPluginsManagerModal(input: {
         : undefined;
     if (trustChoice) {
       curTop += drawList(frame.canvas, { rows: trustChoiceRows(trustChoice, true, tokens), top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r }).rendered + 1;
-    } else if (banner && curTop <= frame.bottom) {
-      for (const line of firstLines(banner.text, innerW, Math.max(1, textRoom))) frame.canvas.put(frame.l, curTop++, line, banner.style);
+    } else if (banner) {
+      curTop = putNarrowNotice(frame, curTop, banner);
     }
     const reason = trustChoice ? undefined : focused?.entryKind === 'plugin' ? focused.plugin.reason : focused?.bundle.reason;
-    const reasonLines = reason ? firstLines(reason, innerW, textRoom) : [];
-    const listBottom = reasonLines.length > 0 ? frame.bottom - reasonLines.length - 1 : frame.bottom;
-    const res = drawList(frame.canvas, { rows, top: curTop, bottom: listBottom, x0: frame.l, x1: frame.r });
-    reasonLines.forEach((line, at) => frame.canvas.put(frame.l, listBottom + 2 + at, line, { fg: tokens.warning }));
-    frame.hintRight = scrollCountText(res.above, res.below);
+    drawNarrowList(frame, rows, curTop, { text: sanitizeDisplayText(reason ?? ''), style: { fg: tokens.warning } });
   }
 
   return finishModal(frame);
@@ -427,13 +432,15 @@ export function extractPanelInteractiveTargets(rendered: RenderedPluginPanelData
   return out;
 }
 
-function wrapSanitizedText(raw: string, maxW: number): string[] {
-  const safe = sanitizeDisplayText(raw);
-  const w = Math.max(4, maxW);
-  if (!safe) return [''];
-  const segs = wrapAnsiLine(safe, w);
+/** A text with the lines and columns it has. */
+const wrapAsWritten = (raw: string, maxW: number): string[] => plainLines(raw).flatMap((line) => {
+  const segs = wrapAnsiLine(line, Math.max(4, maxW));
   return segs.length > 0 ? segs : [''];
-}
+});
+
+/** The rows of a short text, all but the first a little further in. */
+const wrapHanging = (raw: string, maxW: number): string[] =>
+  wrapLines(sanitizeDisplayText(raw), Math.max(4, maxW - 2)).map((line, at) => (at === 0 ? line : `  ${line}`));
 
 /** Where a drawing of a panel ended. */
 export interface PanelReach {
@@ -513,7 +520,7 @@ function buildRenderedPanelContentLines(input: {
     return lines;
   }
   if (error) {
-    for (const seg of wrapSanitizedText(whyNotDone('The page could not be loaded', error), w)) {
+    for (const seg of wrapAsWritten(whyNotDone('The page could not be loaded', error), w)) {
       lines.push({ text: seg, style: { fg: tokens.error, bold: true } });
     }
     return lines;
@@ -524,8 +531,9 @@ function buildRenderedPanelContentLines(input: {
   }
 
   const s = rendered.structured;
-  const titleText = sanitizeDisplayText(s?.title || rendered.title || rendered.id || 'Page of a Plugin');
-  lines.push({ text: clipText(titleText, w), style: { fg: tokens.text, bold: true } });
+  for (const line of wrapLines(sanitizeDisplayText(s?.title || rendered.title || rendered.id || 'Page of a Plugin'), w)) {
+    lines.push({ text: line, style: { fg: tokens.text, bold: true } });
+  }
 
   const targets = extractPanelInteractiveTargets(rendered);
   const clampedTargetIdx = targets.length > 0 ? Math.max(0, Math.min(targets.length - 1, selectedActionIndex)) : -1;
@@ -553,7 +561,7 @@ function buildRenderedPanelContentLines(input: {
   // 2. Summary text
   if (s && typeof s.text === 'string' && s.text.length > 0) {
     renderedAnyWidget = true;
-    for (const seg of wrapSanitizedText(s.text, w)) {
+    for (const seg of wrapAsWritten(s.text, w)) {
       lines.push({ text: seg, style: { fg: tokens.text } });
     }
     lines.push({ text: '' });
@@ -564,8 +572,6 @@ function buildRenderedPanelContentLines(input: {
     renderedAnyWidget = true;
     lines.push({ text: '✦ figures', style: { fg: tokens.primary, bold: true } });
     for (const m of s.metrics) {
-      const label = sanitizeDisplayText(m.label);
-      const val = sanitizeDisplayText(m.value);
       const toneColor = m.tone === 'good'
         ? tokens.success
         : m.tone === 'warn'
@@ -573,7 +579,9 @@ function buildRenderedPanelContentLines(input: {
           : m.tone === 'bad'
             ? tokens.error
             : tokens.text;
-      lines.push({ text: clipText(`  ${label}: ${val}`, w), style: { fg: toneColor, bold: m.tone !== undefined && m.tone !== 'default' } });
+      for (const line of wrapHanging(`${m.label}: ${m.value}`, w - 2)) {
+        lines.push({ text: `  ${line}`, style: { fg: toneColor, bold: m.tone !== undefined && m.tone !== 'default' } });
+      }
     }
     lines.push({ text: '' });
   }
@@ -591,7 +599,10 @@ function buildRenderedPanelContentLines(input: {
       const bar = `${'█'.repeat(filled)}${'░'.repeat(Math.max(0, barWidth - filled))}`;
       const pct = Math.round(ratio * 100);
       const label = sanitizeDisplayText(pr.label);
-      lines.push({ text: clipText(`  ${label}  ${bar}  ${pct}% (${safeVal}/${safeMax})`, w), style: { fg: tokens.info } });
+      const how = `${bar}  ${pct}% (${safeVal}/${safeMax})`;
+      // A long label gets rows of its own, so that the bar and the numbers can be seen.
+      const rows = getDisplayWidth(label) + getDisplayWidth(how) + 4 <= w ? [`${label}  ${how}`] : [...wrapHanging(label, w - 2), how];
+      for (const row of rows) lines.push({ text: clipText(`  ${row}`, w), style: { fg: tokens.info } });
     }
     lines.push({ text: '' });
   }
@@ -634,15 +645,20 @@ function buildRenderedPanelContentLines(input: {
   // 6. Markdown widget
   if (s && typeof s.markdown === 'string' && s.markdown.trim().length > 0) {
     renderedAnyWidget = true;
-    let inFence = false;
+    let fence: CodeFence | undefined;
     for (const rawLine of s.markdown.replace(/\r\n?/g, '\n').split('\n')) {
-      const cleanLine = sanitizeDisplayText(rawLine);
-      if (cleanLine.trimStart().startsWith('```')) {
-        inFence = !inFence;
+      const spacedLine = stripAllAnsi(rawLine).replaceAll('\t', '    ');
+      const end = fence && endsCode(spacedLine, fence);
+      if (end) fence = undefined;
+      if (end === 'with') continue;
+      if (fence) {
+        lines.push({ text: clipText(`  │ ${codeOf(spacedLine, fence)}`, w), style: { fg: tokens.info } });
         continue;
       }
-      if (inFence) {
-        lines.push({ text: clipText(`  │ ${cleanLine}`, w), style: { fg: tokens.info } });
+      const cleanLine = sanitizeDisplayText(rawLine);
+      fence = codeFence(spacedLine);
+      if (fence) {
+        if (fence.lead) lines.push({ text: clipText(fence.lead, w), style: { fg: tokens.text } });
       } else if (/^#{1,3}\s+/.test(cleanLine)) {
         const heading = cleanLine.replace(/^#{1,3}\s+/, '');
         for (const seg of wrapAnsiLine(heading, w)) {
@@ -667,13 +683,9 @@ function buildRenderedPanelContentLines(input: {
     renderedAnyWidget = true;
     for (const sec of s.sections) {
       if (sec.heading && sec.heading.trim()) {
-        lines.push({ text: clipText(`✦ ${sanitizeDisplayText(sec.heading.trim())}`, w), style: { fg: tokens.primary, bold: true } });
+        for (const line of wrapHanging(`✦ ${sec.heading}`, w)) lines.push({ text: line, style: { fg: tokens.primary, bold: true } });
       }
-      for (const rawPara of sec.body.replace(/\r\n?/g, '\n').split('\n')) {
-        for (const seg of wrapSanitizedText(rawPara, Math.max(4, w - 2))) {
-          lines.push({ text: `  ${seg}`, style: { fg: tokens.textMuted } });
-        }
-      }
+      for (const seg of wrapAsWritten(sec.body, w - 2)) lines.push({ text: `  ${seg}`, style: { fg: tokens.textMuted } });
       lines.push({ text: '' });
     }
   }
@@ -739,19 +751,12 @@ function buildRenderedPanelContentLines(input: {
   // 10. Sandboxed uiHtml notice (never render raw HTML in terminal)
   if (s && typeof s.uiHtml === 'string' && s.uiHtml.trim().length > 0) {
     renderedAnyWidget = true;
-    lines.push({
-      text: clipText('The rest of this page is only shown in the web app.', w),
-      style: { fg: tokens.textFaint },
-    });
+    for (const line of wrapLines('The rest of this page is only shown in the web app.', w)) lines.push({ text: line, style: { fg: tokens.textFaint } });
   }
 
   // 11. Raw plain-text fallback
   if (!renderedAnyWidget && typeof rendered.content === 'string' && rendered.content.length > 0) {
-    for (const rawLine of rendered.content.replace(/\r\n?/g, '\n').split('\n')) {
-      for (const seg of wrapSanitizedText(rawLine, w)) {
-        lines.push({ text: seg, style: { fg: tokens.text } });
-      }
-    }
+    for (const seg of wrapAsWritten(rendered.content, w)) lines.push({ text: seg, style: { fg: tokens.text } });
   } else if (!renderedAnyWidget) {
     lines.push({ text: 'This page is empty.', style: { fg: tokens.textFaint } });
   }
@@ -814,7 +819,7 @@ export function buildPanelsModal(input: {
   const noticeLines = (width: number): PanelLine[] => {
     if (!input.statusNotice) return [];
     const { text, style } = noticeLine(input.statusNotice, tokens);
-    return wrapSanitizedText(text, width).map((line) => ({ text: line, style }));
+    return wrapLines(text, width).map((line) => ({ text: line, style }));
   };
   const panelRows: KitRow[] = input.panels.length === 0
     ? [{ label: noneText, muted: true }]

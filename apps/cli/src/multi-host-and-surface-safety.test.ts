@@ -18,7 +18,7 @@ import {
   TerminalInputDecoder,
   type CompositorRenderState,
 } from './tui/compositor.ts';
-import { placeDisplayText } from './tui/mermaid.ts';
+import { placeDisplayText } from './tui/sequence-diagram.ts';
 import { buildSurfaceModalLayer } from './tui/modals.ts';
 import { OscPaletteFilter } from './tui/palette-probe.ts';
 import { renderMarkdownAnsi, StreamingMarkdownRenderer } from './tui/renderer.ts';

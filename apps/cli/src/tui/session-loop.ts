@@ -34,6 +34,7 @@ import {
   type AutonomyLevel,
   type EventEnvelope,
   type KeyHold,
+  type KeyPlace,
   type PermissionMode,
   type ProgramModels,
   type ProgramRef,
@@ -804,6 +805,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           hold?: KeyHold;
           settings?: readonly ProviderSetting[];
           access?: ProviderAccess;
+          keyPlace?: KeyPlace;
           localOnly?: boolean;
           isConnection?: boolean;
           defaultModels?: readonly string[];
@@ -849,6 +851,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         hold: p.hold,
         settings: p.settings,
         access: p.access,
+        keyPlace: p.keyPlace,
         ...(p.localOnly ? { localOnly: true } : {}),
         ...(subKind ? { subscriptionProvider: subKind } : {}),
         defaultModels,
@@ -1814,8 +1817,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         return;
       }
       const curModel = getActiveSession(tui).model;
-      const [catRes, provListRes] = await Promise.all([
-        tui.client.call<RpcModelCatalogResponse>('models.catalog', { waitForPlugins: false }).catch(() => null),
+      const [{ answer: catRes, problem }, provListRes] = await Promise.all([
+        answered('The models', tui.client.call<RpcModelCatalogResponse>('models.catalog', { waitForPlugins: false })),
         tui.client.call<{ providers?: Array<{ id: string; displayName?: string; name?: string }> }>('providers.list', { waitForPlugins: false }).catch(() => null),
       ]);
       if (isStaleOpen()) return;
@@ -1845,7 +1848,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         groupBy: 'provider',
         selectedIndex: 0,
         refreshing: false,
-        lists: modelListsOf(catRes),
+        ...(models.length === 0 && problem !== undefined ? { statusNotice: problem } : {}),
+        lists: modelListsOf(catRes ?? null),
         loadTicket: ticket,
       };
       tui.activeWorkspaceModal = nextModelModal;

@@ -3,6 +3,7 @@ import { act, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { subscribeDesktopMenuEvents } from '../lib/desktop-bridge.ts';
+import { showHosts, THIS_COMPUTER } from '../lib/desktop-hosts.ts';
 import { ArtifactsPanel } from './ArtifactsPanel.tsx';
 import { DesktopShellSettings } from './DesktopShellSettings.tsx';
 import { DiffFileCard } from './DiffFileCard.tsx';
@@ -797,30 +798,25 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
     }
   });
 
-  test('ScreenshotAnnotatorModal renders annotation toolbar and attaches PNG data URL', async () => {
+  test('ScreenshotAnnotatorModal offers what to draw with and attaches the picture as it was when nothing is drawn', async () => {
     const { doc, rootEl } = installDom();
-    const attached: string[] = [];
+    const picture = new File([new Uint8Array(2048)], 'screenshot-1.png', { type: 'image/png' });
+    const attached: File[] = [];
     const root = createRoot(toDomContainer(rootEl));
     try {
       await act(async () => {
         root.render(
           <ScreenshotAnnotatorModal
             open
-            screenshot={{
-              dataUrl: 'data:image/png;base64,iVBORw0KGgo=',
-              width: 640,
-              height: 480,
-              bytes: 2048,
-            }}
+            screenshot={picture}
             onClose={() => {}}
-            onAttach={(url) => attached.push(url)}
+            onAttach={(file) => attached.push(file)}
           />,
         );
         await flushMicrotasks();
       });
 
       expect(doc.body.textContent).toContain('Draw on the Screenshot');
-      expect(doc.body.textContent).toContain('640×480');
       expect(doc.body.textContent).toContain('Box');
       expect(doc.body.textContent).toContain('Arrow');
 
@@ -828,13 +824,13 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
         findButtonByText(doc.body, 'Attach to Chat').click();
         await flushMicrotasks();
       });
-      expect(attached).toEqual(['data:image/png;base64,iVBORw0KGgo=']);
+      expect(attached).toEqual([picture]);
     } finally {
       act(() => root.unmount());
     }
   });
 
-  test('DiffFileCard and ArtifactsPanel show Reveal/Open buttons only in Desktop shell and invoke workspace-contained IPC', async () => {
+  test('DiffFileCard and ArtifactsPanel show Reveal/Open buttons only while the desktop app is on its own computer', async () => {
     // Non-desktop browser hides Reveal/Open buttons
     installDom();
     const webDiffHtml = renderToStaticMarkup(
@@ -864,6 +860,7 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
       calls.push({ cmd, args });
       return undefined;
     });
+    showHosts({ shownId: THIS_COMPUTER });
     const root = createRoot(toDomContainer(rootEl));
     try {
       await act(async () => {
@@ -926,8 +923,14 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
         { cmd: 'reveal_in_file_manager', args: { path: 'src/util.ts', workspaceRoot: '/home/dev/repo' } },
         { cmd: 'open_workspace_file', args: { path: 'src/util.ts', workspaceRoot: '/home/dev/repo' } },
       ]);
+
+      // The files of another computer are not here
+      act(() => showHosts({ shownId: 'server' }));
+      expect(doc.body.textContent).not.toContain('Show in Folder');
+      expect(findElements(doc.body, (el) => el.getAttribute('aria-label') === 'Open src/app.ts')).toHaveLength(0);
     } finally {
       act(() => root.unmount());
+      showHosts({ shownId: undefined });
     }
   });
 });

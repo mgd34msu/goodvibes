@@ -20,7 +20,14 @@ import {
   type CoreToolDefinition,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
-import { BUILTIN_PROVIDER_MAP, SIGN_IN_PROVIDERS, SUBSCRIPTION_PROVIDERS, type BuiltinProviderSpec, type ProviderWithStatus } from './provider-catalog.ts';
+import {
+  BUILTIN_PROVIDER_MAP,
+  BUILTIN_PROVIDERS,
+  SIGN_IN_PROVIDERS,
+  SUBSCRIPTION_PROVIDERS,
+  type BuiltinProviderSpec,
+  type ProviderWithStatus,
+} from './provider-catalog.ts';
 import {
   computeUsageCostUsd,
   ContextWindowRegistry,
@@ -101,6 +108,7 @@ import {
   isAbortLikeError,
   isTruncatedStopReason,
   isUnresolvedSecretRef,
+  lookupCredential,
   lookupCredentialAsync,
   MAX_COMPLETION_REPAIR_ROUNDS,
   parseLocalEnvEndpoints,
@@ -610,6 +618,17 @@ export class NativeAgentDriver implements AgentDriver {
     return loadCustomProviders(this.options.customProvidersPath);
   }
 
+  /** The names the keys of the providers are looked up under, and what else they need. */
+  keyNames(): readonly string[] {
+    const env = this.options.env ?? process.env;
+    // The key that was typed in for a connection comes before the one its file entry names.
+    const connections = this.loadCustomProviders().filter(({ keySecret }) => !lookupCredential(keySecret, env, this.options.secretResolver));
+    return [
+      ...[...BUILTIN_PROVIDERS, ...connections].flatMap(({ apiKeyEnv, altApiKeyEnv, needsToo = [] }) => [apiKeyEnv, altApiKeyEnv, ...needsToo.map(({ key }) => key)]),
+      'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',
+    ].filter((name) => name !== undefined);
+  }
+
   /** Live `/models` discovery for OpenAI-compatible, Anthropic, and Google Gemini provider endpoints. */
   async discoverProviderModels(providerId: string): Promise<string[]> {
     return discoverProviderModelsLive(this.discoveryContext(), providerId);
@@ -1114,7 +1133,8 @@ export class NativeAgentDriver implements AgentDriver {
           const id = parseProviderModel(model, new Set(customProviders.map((p) => p.id.toLowerCase()))).provider ?? '';
           // Without a provider in its name, the kind is the ID of the provider: `claude-sonnet-4-6` is asked at Anthropic.
           const spec = BUILTIN_PROVIDER_MAP.get(id || ep.kind) ?? customProviders.find((p) => p.id.toLowerCase() === id);
-          return new Error(noKeyYet(spec?.displayName ?? id, model, SIGN_IN_PROVIDERS.has(id)));
+          const who = spec?.displayName ?? id;
+          return new Error(who ? noKeyYet(who, model, SIGN_IN_PROVIDERS.has(id)) : noProviderFor(model));
         };
         for (const cand of candidateModels) {
           let resolved: { readonly ep: NativeProviderEndpoint; readonly fromCustomResolver: boolean } | undefined;

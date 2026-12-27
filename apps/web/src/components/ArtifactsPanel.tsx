@@ -2,8 +2,9 @@ import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { Copy, Download, ExternalLink, FileCode2, FolderOpen, Square, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { fileSizeText, fileText, type AttachmentRecord, type MessageRecord } from '@goodvibes/contracts';
+import { codeBlocks } from '@goodvibes/contracts/code-fence';
 import { openWorkspaceFile, revealInFileManager } from '../lib/desktop-actions.ts';
-import { isDesktopShell } from '../lib/desktop-bridge.ts';
+import { useIsOnThisComputer } from '../lib/desktop-hosts.ts';
 import {
   decodeBase64Bytes,
   detectDocumentKind,
@@ -46,7 +47,6 @@ function extractSafeWorkspaceHintPath(hint: string): string | undefined {
 /** Extract fenced code/SVG/JSON/Markdown artifacts AND file attachments from session messages cleanly. */
 export function extractSessionArtifacts(messages: readonly MessageRecord[]): SessionArtifact[] {
   const out: SessionArtifact[] = [];
-  const fenceRe = /```([a-zA-Z0-9_+-]*)(?:[ \t]+([^\n]+))?\n([\s\S]*?)```/g;
   for (const msg of messages) {
     for (const att of Array.isArray(msg.attachments) ? msg.attachments : []) {
       if (!att || typeof att !== 'object') continue;
@@ -66,20 +66,16 @@ export function extractSessionArtifacts(messages: readonly MessageRecord[]): Ses
       });
     }
     if (msg.role !== 'assistant' || typeof msg.content !== 'string' || !msg.content) continue;
-    let match: RegExpExecArray | null;
     let idx = 0;
-    while ((match = fenceRe.exec(msg.content)) !== null) {
-      const lang = (match[1] ?? 'text').toLowerCase() || 'text';
-      const hint = (match[2] ?? '').trim();
-      const body = (match[3] ?? '').replace(/\n$/, '');
-      if (body.trim().length < 8) continue;
+    for (const { lang, note, code, isWhole } of codeBlocks(msg.content)) {
+      if (!isWhole || code.trim().length < 8) continue;
       idx += 1;
-      const hintPath = extractSafeWorkspaceHintPath(hint);
+      const hintPath = extractSafeWorkspaceHintPath(note);
       out.push({
         id: `${msg.id}_art_${idx}`,
-        title: hint || `${lang.toUpperCase()}, piece ${out.length + 1}`,
-        language: lang,
-        content: body,
+        title: note || `${(lang || 'text').toUpperCase()}, piece ${out.length + 1}`,
+        language: lang || 'text',
+        content: code,
         messageId: msg.id,
         isAttachment: false,
         ...(hintPath ? { filePath: hintPath } : {}),
@@ -138,6 +134,7 @@ export function ArtifactsPanel(props: {
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
   const { open, client, messages, isLoading, activeCwd, onClose, onNotify } = props;
+  const isOnThisComputer = useIsOnThisComputer();
   const artifacts = useMemo(() => extractSessionArtifacts(messages), [messages]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [download, setDownload] = useState<{ readonly id: string; readonly percent: number; readonly stop: () => void } | null>(null);
@@ -288,7 +285,7 @@ export function ArtifactsPanel(props: {
                 <div className="gv-artifacts-detail-head">
                   <strong className="gv-artifacts-detail-title" title={active.title}>{active.title}</strong>
                   <div className="gv-artifacts-detail-actions">
-                    {isDesktopShell() && activeCwd && active.filePath && (
+                    {isOnThisComputer && activeCwd && active.filePath && (
                       <>
                         <button
                           type="button"

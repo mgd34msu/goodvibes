@@ -12,13 +12,11 @@ use std::time::{Duration, Instant};
 use crate::discovery::resolve_v4_home;
 use crate::kept_dictations::{mend_wav, Kept, WAV_HEADER_BYTES};
 use crate::media::{
-    command_exists_in_path, resolve_whisper_model_candidates, select_speech_backend,
-    spoken_language, whisper_language, DesktopSpeechResult, SpeechBackendPlan,
+    resolve_whisper_model_candidates, select_speech_backend, spoken_language, whisper_language,
+    DesktopSpeechResult, SpeechBackendPlan,
 };
 use crate::{outside, sanitize_notification_text};
 
-/// `hear` ends when it has understood nothing new for so many seconds.
-const SILENCE_SECS: &str = "5";
 /// After a pause this long, `hear` may begin again with only what was said since.
 const PAUSE: Duration = Duration::from_secs(1);
 /// `hear` writes down the last words a moment after they were said.
@@ -156,7 +154,7 @@ fn start(cmd: &mut Command) -> Result<Child, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Failed spawning command: {e}"))
+        .map_err(|e| format!("{} could not be started: {e}", Path::new(cmd.get_program()).display()))
 }
 
 /// Asks a recorder to end the way Ctrl+C does, so that it finishes its file.
@@ -196,7 +194,7 @@ fn wait_for_end(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("Failed polling command status: {e}"));
+                return Err(format!("The recording could not be followed: {e}"));
             }
         }
         if end.is_none() && microphone.is_asked_to_end() {
@@ -315,9 +313,8 @@ pub(crate) fn dictate_with_hear(
     microphone: &Microphone,
 ) -> DesktopSpeechResult {
     const BACKEND: &str = "macos-hear";
-    let mut child = match start(
-        outside::command(program).args(["-p", "-d", "-t", SILENCE_SECS, "-l", language]),
-    ) {
+    // Without a time of silence after which it would end by itself
+    let mut child = match start(outside::command(program).args(["-p", "-d", "-l", language])) {
         Ok(child) => child,
         Err(reason) => return unavailable(BACKEND, reason),
     };
@@ -337,7 +334,7 @@ pub(crate) fn dictate_with_hear(
     match ended {
         Ok(End::ByItself(status)) if !status.success() => {
             let reason = format!(
-                "macOS speech helper exited with status {status}: {}",
+                "hear has ended by itself ({status}): {}",
                 sanitize_notification_text(&complaint, 200)
             );
             if text.is_empty() {
@@ -367,7 +364,7 @@ fn record_command(recorder: &str) -> Command {
         }
         _ => {
             let (format, device) = if std::env::consts::OS == "macos" {
-                ("avfoundation", ":0")
+                ("avfoundation", ":default")
             } else {
                 ("pulse", "default")
             };
@@ -411,13 +408,13 @@ fn record(
     Err(match (ended, why) {
         // Whoever has spoken into it for so long has to know
         (End::WithoutSound, Some(why)) => Box::new(failed(recorder, why)),
-        (_, why) => broken(why.unwrap_or_else(|| "Audio recording failed".to_string())),
+        (_, why) => broken(why.unwrap_or_else(|| "Nothing was recorded".to_string())),
     })
 }
 
 /// Runs for as long as Whisper needs, or until the person stops it.
 fn transcribe(whisper: &str, model: &Path, kept: &Kept, language: &str) -> DesktopSpeechResult {
-    let failure = |reason: String| failed(whisper, format!("Whisper transcription failed: {reason}"));
+    let failure = |reason: String| failed(whisper, format!("Whisper could not write it down: {reason}"));
     let wav = kept.wav();
     if let Err(e) = mend_wav(&wav) {
         return failure(e.to_string());
@@ -490,7 +487,7 @@ fn keep(kept: &Kept, result: DesktopSpeechResult) -> DesktopSpeechResult {
 fn speech_plan(language: &str) -> Result<SpeechBackendPlan, String> {
     let data_dir = resolve_v4_home();
     let explicit_model = std::env::var("GOODVIBES_WHISPER_MODEL").ok();
-    select_speech_backend(std::env::consts::OS, command_exists_in_path, || {
+    select_speech_backend(std::env::consts::OS, |tool| outside::find(tool).is_some(), || {
         resolve_whisper_model_candidates(&data_dir, explicit_model.as_deref(), language)
             .into_iter()
             .find(|p| fs::metadata(p).map(|m| m.is_file()).unwrap_or(false))

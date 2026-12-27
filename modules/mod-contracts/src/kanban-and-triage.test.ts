@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { homedir } from 'node:os';
 import { describe, expect, test } from 'bun:test';
-import type { EventEnvelope, ModuleContext } from '@goodvibes/contracts';
+import type { EventEnvelope, ModuleContext, ModuleToolRegistration } from '@goodvibes/contracts';
 import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import {
   createContractsModule,
@@ -852,6 +852,44 @@ describe('mod-contracts Kanban CAS & quarantined forge triage', () => {
       expect(adminForceRelease.card.leaseOwner).toBeNull();
 
       await modToggled.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('the agent changes the board whole or not at all, and a chat led from a channel only what came from there in its project', async () => {
+    const db = new Database(':memory:');
+    try {
+      const tools = new Map<string, ModuleToolRegistration>();
+      const projects = new Map([['mine', 'proj_a'], ['led', 'proj_a']]);
+      const mod = createContractsModule(db, {
+        isNonOwnerSession: (sessionId) => sessionId.startsWith('led'),
+        getSessionProjectId: (sessionId) => projects.get(sessionId),
+      });
+      await mod.setup({ ...makeRpcHarness().ctx, registerTool: (tool) => { tools.set(tool.name, tool); } });
+      const board = new KanbanBoardStore(db);
+      const use = async (sessionId: string, name: string, input: unknown): Promise<{ readonly output: string; readonly isError?: boolean | undefined }> => {
+        const tool = tools.get(name)!;
+        return await tool.execute(tool.inputSchema.parse(input), { cwd: '.', workspaceRoot: '.', sessionId });
+      };
+      const own = board.createCard({ projectId: 'proj_a', title: 'Own card' });
+      const elsewhere = board.createCard({ projectId: 'proj_b', title: 'Card of another project' });
+
+      const half = await use('mine', 'board_change', { add: [{ title: 'New' }], change: [{ id: own.id, column: 'done' }], remove: ['kcard_gone'] });
+      expect(half.isError).toBe(true);
+      expect(board.listCards({ projectId: 'proj_a' })).toEqual([own]);
+
+      for (const input of [{ remove: [own.id] }, { change: [{ id: own.id, column: 'done' }] }, { remove: [elsewhere.id] }]) {
+        expect((await use('led', 'board_change', input)).isError).toBe(true);
+      }
+      expect((await use('led', 'board_list', { cardId: elsewhere.id })).output).not.toContain(elsewhere.title);
+      expect((await use('led_without_project', 'board_list', {})).isError).toBe(true);
+      expect((await use('led', 'board_change', { add: [{ title: 'From the channel' }] })).isError).toBeUndefined();
+      const added = board.listCards({ projectId: 'proj_a' }).find((card) => card.id !== own.id)!;
+      expect(added.tainted).toBe(true);
+      expect((await use('led', 'board_change', { remove: [added.id] })).isError).toBeUndefined();
+      expect(board.listCards({})).toHaveLength(2);
+      await mod.dispose?.();
     } finally {
       db.close();
     }

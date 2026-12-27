@@ -8,6 +8,7 @@ import {
   channelAddress,
   channelKindName,
   channelListener,
+  listeningText,
   missingSecretsText,
   sendToChannel,
   typedAccountIds,
@@ -122,6 +123,7 @@ function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, chang
   const { id, kind, label, target, enabled, projectId, accountRequired, quarantineNonOwner } = channel;
   const listener = channelListener(channel);
   const isListening = channel.listenerActive === true;
+  const state = listeningText(channel);
   const missing = missingSecretsText(channel);
   const isTelegram = kind === 'telegram' && listener !== undefined;
   /** What is being written to it, while the field is open. */
@@ -151,7 +153,7 @@ function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, chang
       <div style={{ minWidth: 0, flex: 1 }}>
         <strong>{label}</strong>{' '}
         {enabled && listener && !missing && (
-          <span className={`gv-pill ${isListening ? 'gv-pill-ok' : ''}`}>{isListening ? 'listening' : 'not listening'}</span>
+          <span className={`gv-pill ${state === 'listening' ? 'gv-pill-ok' : ''}`}>{state}</span>
         )}
         <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{channelKindName(kind)}, {channelAddress(target)}</div>
       </div>
@@ -186,7 +188,7 @@ function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, chang
           <Trash2 size={13} />
         </button>
       </div>
-      {[missing, channel.missedProblem].map((problem) => problem && (
+      {[missing, channel.listenProblem, channel.missedProblem].map((problem) => problem && (
         <div key={problem} style={{ flexBasis: '100%' }}><span className="gv-pill gv-pill-warn" style={{ whiteSpace: 'normal' }}>{problem}</span></div>
       ))}
       <div className="gv-dest-stack" style={{ flexBasis: '100%', gap: 4 }}>

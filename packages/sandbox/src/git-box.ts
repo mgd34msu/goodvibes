@@ -9,7 +9,6 @@ import { closeSync, existsSync, fstatSync, realpathSync, statSync } from 'node:f
 import { homedir } from 'node:os';
 import { dirname } from 'node:path';
 import { detectBubblewrapPath, detectLandlockBackend, detectSeatbeltPath, runBackendSyncProbe } from './backends.ts';
-import { FIRST_FREE_NUMBER } from './git-relay.ts';
 import { openPlace } from './held-folder.ts';
 import { detectLandlockHelper } from './landlock-helper.ts';
 import { withCheckedMounts } from './mount-check.ts';
@@ -47,10 +46,8 @@ export interface BoxedGit {
   /** Git, and what it is started through. */
   readonly cmd: readonly string[];
   readonly env: Readonly<Record<string, string>>;
-  /** What it needs open, from `FIRST_FREE_NUMBER` on. */
-  readonly descriptors: readonly number[];
-  /** To be called once it runs, and also when it could not be started. */
-  readonly started: () => void;
+  /** To be called once it has ended, and also when it could not be started: the sandbox is made from folders that are open here. */
+  readonly ended: () => void;
 }
 
 const LINUX_FOLDERS = ['/usr', '/lib', '/lib64', '/bin', '/sbin', '/etc', '/opt', '/nix/store', '/gnu/store', '/dev/urandom', '/dev/random', '/dev/zero'];
@@ -170,22 +167,25 @@ type Launcher = (argv: readonly string[], cwd: string, reach: GitReach) => Omit<
 
 const throughLandlock = (start: (rules: readonly Rule[]) => readonly string[], known: readonly string[]): Launcher => (argv, _cwd, { reads, writes, ownReads = [], ownWrites = [], seesAll = false }) => {
   const held: number[] = [];
-  const started = (): void => {
+  const ended = (): void => {
     for (const fd of held.splice(0)) closeSync(fd);
   };
-  /** By its number in the new process, so it is what was opened, whatever is at its path by then. */
+  /**
+   * By its number in this process, so it is what was opened, whatever is at its path by then. Git and what is started beside it
+   * don't get it: a folder that is open leads out of any sandbox but this one.
+   */
   const hold = (path: string): Place => {
     const fd = openPlace(path);
     held.push(fd);
-    return { path: `/proc/self/fd/${FIRST_FREE_NUMBER + held.length - 1}`, isFolder: fstatSync(fd).isDirectory() };
+    return { path: `/proc/${process.pid}/fd/${fd}`, isFolder: fstatSync(fd).isDirectory() };
   };
   try {
     const system = (seesAll ? ['/'] : findSystemFolders()).map((path) => ({ path, isFolder: !path.startsWith('/dev/') }));
     const own = ownReads.map((path) => ({ path, isFolder: statSync(path).isDirectory() }));
-    const rules = rulesFor([...system, ...own, ...reads.map(hold)],[...ownWrites, ...writes.map((path) => hold(path).path)], known);
-    return { cmd: [...start(rules), ...argv], descriptors: [...held], started };
+    const rules = rulesFor([...system, ...own, ...reads.map(hold)], [...ownWrites, ...writes.map((path) => hold(path).path)], known);
+    return { cmd: [...start(rules), ...argv], ended };
   } catch (err) {
-    started();
+    ended();
     throw err;
   }
 };
@@ -196,7 +196,13 @@ function findLauncher(): Launcher | null {
   if (launcher !== undefined) return launcher;
   const isGood = (start: Launcher): boolean => {
     try {
-      return runBackendSyncProbe(start(['git', '--version'], '/', { reads: [], writes: [] }).cmd, { stdout: 'ignore', stderr: 'ignore' }).exitCode === 0;
+      // With a folder that is held, for not every computer lets a program look at what another one has open.
+      const { cmd, ended } = start(['git', '--version'], '/', { reads: [realpathSync('/usr')], writes: [] });
+      try {
+        return runBackendSyncProbe(cmd, { stdout: 'ignore', stderr: 'ignore' }).exitCode === 0;
+      } finally {
+        ended();
+      }
     } catch {
       return false;
     }
@@ -217,14 +223,13 @@ function findLauncher(): Launcher | null {
   }
   const bwrap = detectBubblewrapPath();
   if (bwrap) {
-    const found: Launcher = (argv, cwd, reach) => ({ cmd: byBubblewrap(bwrap, cwd, reach, argv), descriptors: [], started: () => {} });
+    const found: Launcher = (argv, cwd, reach) => ({ cmd: byBubblewrap(bwrap, cwd, reach, argv), ended: () => {} });
     if (isGood(found)) return (launcher = found);
   }
   const seatbelt = detectSeatbeltPath();
   return (launcher = seatbelt === null ? null : (argv, _cwd, { reads, writes, ownReads = [], ownWrites = [], seesAll = false }) => ({
     cmd: [seatbelt, '-p', seatbeltProfile([...(seesAll ? ['/'] : findSystemFolders()), ...reads, ...ownReads], [...writes, ...ownWrites]), '--', ...argv],
-    descriptors: [],
-    started: () => {},
+    ended: () => {},
   }));
 }
 

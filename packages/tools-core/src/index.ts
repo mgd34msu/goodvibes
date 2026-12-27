@@ -101,6 +101,7 @@ export { globAsData, grepAsData, SEARCH_RULES } from './search-as-data.ts';
 export { globFiles, grepFiles, type FoundFiles, type FoundMatches, type GlobInput, type GrepInput } from './search-tools.ts';
 export { NO_TEMPORARY_FILE } from './session-files.ts';
 export { HEAD_BYTES, showFile, wholeSize } from './shown-file.ts';
+export { SEARCH_KEYS } from './web-search.ts';
 export { fromColumn, MAX_READ_OUTPUT_CHARS, rangeOf, showFolder, type ReadInput, type SomeLines } from './text-lines.ts';
 
 export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
@@ -118,6 +119,7 @@ export * from './code-index/chunking.ts';
 export * from './code-index/store.ts';
 export * from './code-index/multi-root.ts';
 export * from './code-index/entry-vectors.ts';
+export { wordsInText } from './code-index/text-pieces.ts';
 import {
   assertNoUnconsumedSecretRefs,
   createRequestUserSecretTool,

@@ -1,7 +1,9 @@
 /** Whether this machine is the one that answers the messages of a Telegram bot, when others that fetch them too can't be asked. */
 
-/** How often a bot is asked for messages. */
+/** How often a bot is asked for messages, when Telegram can't let the request wait until there is one. */
 export const TELEGRAM_POLL_MS = 5_000;
+/** So long Telegram lets a request wait. When nothing at all comes for a minute, the connection counts as broken. */
+export const TELEGRAM_WAIT_S = 50;
 /** An earlier version asks as often, and whether it answers a message or not, Telegram forgets it at the next time. So this machine is quicker. */
 export const BESIDE_EARLIER_POLL_MS = 2_000;
 /** While such a machine takes over, or a message waits that it may fetch. */
@@ -24,6 +26,11 @@ export class TelegramTurn {
   leave(): void {
     this.isAlone = false;
     this.waiting = undefined;
+  }
+
+  /** A request of this machine has waited at Telegram until now. Telegram ends it when another machine asks meanwhile. */
+  hasWaited(until: number): void {
+    if (this.isAlone) this.askedAt = until;
   }
 
   /**

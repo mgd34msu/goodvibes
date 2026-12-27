@@ -1,7 +1,7 @@
 /** The keys and passwords GoodVibes keeps: a new one, and the names of those it has. */
 import { useState } from 'react';
 import { Trash2 } from 'lucide-react';
-import { deletedKeyNote, typedSecret, type DeletedKey } from '@goodvibes/contracts';
+import { deletedKeyNote, keyInEnvironmentNote, typedSecret, type DeletedKey, type ListedKeys } from '@goodvibes/contracts';
 import { filledIn, storeKeys, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { companyOf } from '../lib/key-company.ts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
@@ -20,7 +20,10 @@ export function SavedKeys({ client, call, isConnected, onNotify }: {
   readonly isConnected: boolean;
   readonly onNotify: Notify;
 }) {
-  const [names, setNames] = useState<readonly string[]>([]);
+  const [{ secrets, inEnvironment = [] }, setListed] = useState<ListedKeys>({ secrets: [] });
+  const names = secrets.map(({ key }) => key);
+  /** Why the one under this name is not used. */
+  const noteOn = (key: string): string | undefined => (inEnvironment.includes(key) ? keyInEnvironmentNote(key) : undefined);
   const [name, setName] = useState('');
   const [text, setText] = useState('');
   /** What was typed beside the key, by the name it is stored under. */
@@ -32,9 +35,7 @@ export function SavedKeys({ client, call, isConnected, onNotify }: {
   const { act, isBusy } = useAct(client, onNotify);
   const isOff = isBusy || !isConnected;
 
-  const readNames = (why: WhyRead): Promise<void> => (
-    read<{ readonly secrets: ReadonlyArray<{ readonly key: string }> }>('keys', 'secrets.list', {}, ({ secrets }) => setNames(secrets.map(({ key }) => key)), why)
-  );
+  const readNames = (why: WhyRead): Promise<void> => read<ListedKeys>('keys', 'secrets.list', {}, setListed, why);
   useReadingByItself(client, isConnected, undefined, (why) => void readNames(why));
 
   const store = (): Promise<boolean> => act(async () => {
@@ -43,12 +44,12 @@ export function SavedKeys({ client, call, isConnected, onNotify }: {
     const value = typedSecret(text);
     const others = filledIn(Object.fromEntries(company.map((field) => [field.key, beside[field.key] ?? ''])));
     const alsoStored = Object.keys(others);
-    await storeKeys(call, { ...others, [key]: value });
+    const note = await storeKeys(call, { ...others, [key]: value });
     setName(emptied(name));
     setText(emptied(text));
     setBeside((now) => (now === beside ? {} : now));
     void readNames({ isChanged: true });
-    return alsoStored.length > 0 ? `${[key, ...alsoStored].join(' and ')} are stored.` : `${key} is stored.`;
+    return [alsoStored.length > 0 ? `${[key, ...alsoStored].join(' and ')} are stored.` : `${key} is stored.`, note].filter(Boolean).join(' ');
   });
   const remove = (key: string): Promise<boolean> => act(async () => {
     const note = deletedKeyNote(key, await call('secrets.delete', { key }) as DeletedKey);
@@ -67,7 +68,7 @@ export function SavedKeys({ client, call, isConnected, onNotify }: {
       >
         <strong>Store a Key or Password</strong>
         <div className="gv-muted" style={{ fontSize: 12 }}>GoodVibes keeps it encrypted and doesn&apos;t show it again.</div>
-        <Field label="Name" help="For example OPENAI_API_KEY or GITHUB_TOKEN">
+        <Field label="Name" help={noteOn(name.trim()) ?? 'For example OPENAI_API_KEY or GITHUB_TOKEN'}>
           <input {...AS_TYPED} className="gv-input gv-mono" value={name} onChange={(event) => setName(event.target.value)} />
         </Field>
         <Field label="Key or password">
@@ -92,7 +93,10 @@ export function SavedKeys({ client, call, isConnected, onNotify }: {
         {isRead(reading) && names.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>Nothing is stored yet.</div>}
         {names.map((key) => (
           <div key={key} className="gv-row-between">
-            <code style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{key}</code>
+            <div style={{ minWidth: 0 }}>
+              <code style={{ overflowWrap: 'anywhere' }}>{key}</code>
+              {noteOn(key) && <div className="gv-muted" style={{ fontSize: 11 }}>{noteOn(key)}</div>}
+            </div>
             <button type="button" className="gv-icon-btn" aria-label={`Delete ${key}`} disabled={isOff} onClick={() => setDeleting(key)}>
               <Trash2 size={13} />
             </button>

@@ -262,7 +262,7 @@ async function readPart({ path, sizeBytes }: FileHere, from: number, most: numbe
 export function whyNotTaken(err: unknown): string {
   if (!(err instanceof RefusedThereError)) {
     const why = err instanceof Error ? err.message : String(err);
-    return isNotReached(err) || err instanceof NoAnswerError ? `${why.replace(/\.?$/, '.')} The session stays here.` : why;
+    return isNotReached(err) || err instanceof NoAnswerError ? `${why.replace(/\.?$/, '.')} The chat stays here.` : why;
   }
   if (err.status === 401) return 'The other computer does not accept this token.';
   return err.said ?? `The other computer refused this: ${err.message}.`;

@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runContained } from '@goodvibes/sandbox';
+import { runContained, setTrustedFolderCheck } from '@goodvibes/sandbox';
 import {
   commitStaged,
   createHiddenCheckpoint,
@@ -171,6 +171,44 @@ describe('resolveGitRepoRoot & inspectWorktreeSafety', () => {
       expect(detachedReport.safeToDelete).toBe(false);
       expect(detachedReport.unmergedCommitsCount).toBe(1);
     } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test('a partial clone gets what it lacks from its server, with the settings of the user and only in a folder that they trust', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'gv-vcs-partial-'));
+    const [origin, work, tree, ssh] = ['origin', 'work', 'tree', 'ssh'].map((name) => join(base, name)) as [string, string, string, string];
+    const settings = join(process.env['HOME']!, '.gitconfig');
+    const before = existsSync(settings) ? readFileSync(settings, 'utf8') : undefined;
+    const run = async (cwd: string, ...args: string[]): Promise<void> => {
+      const res = await runContained(['git', '-c', 'protocol.file.allow=always', ...args], { cwd, workspaceRoot: base });
+      expect({ args, stderr: res.exitCode === 0 ? '' : res.stderr }).toEqual({ args, stderr: '' });
+    };
+    try {
+      mkdirSync(origin);
+      await initRepo(origin);
+      await run(origin, 'config', 'uploadpack.allowFilter', 'true');
+      await run(origin, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+      await run(origin, 'checkout', '-b', 'side');
+      writeFileSync(join(origin, 'side.txt'), 'only on the side\n');
+      await run(origin, 'add', '-A');
+      await run(origin, 'commit', '-m', 'side');
+      await run(origin, 'checkout', 'main');
+      await run(base, 'clone', '--filter=blob:none', `file://${origin}`, work);
+      await run(work, 'config', 'remote.origin.url', `there:${origin}`);
+      writeFileSync(ssh, '#!/bin/sh\nexec /bin/sh -c "$2"\n', { mode: 0o755 });
+      writeFileSync(settings, `${before ?? ''}\n[core]\n\tsshCommand = ${ssh}\n[ssh]\n\tvariant = simple\n`);
+
+      const add = (): Promise<unknown> => createWorktree({ repoRoot: work, branchName: 'gv/partial', worktreePath: tree, baseRef: 'origin/side' });
+      await expect(add()).rejects.toThrow('"side.txt" of origin/side. GoodVibes gets them from the server only in a folder that you trust.');
+      expect(existsSync(tree)).toBe(false);
+      setTrustedFolderCheck(() => true);
+      await add();
+      expect(readFileSync(join(tree, 'side.txt'), 'utf8')).toBe('only on the side\n');
+    } finally {
+      setTrustedFolderCheck(() => false);
+      if (before === undefined) rmSync(settings, { force: true });
+      else writeFileSync(settings, before);
       rmSync(base, { recursive: true, force: true });
     }
   });

@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, ExternalLink, FolderOpen, MessageSquarePlus, RotateCcw } from 'lucide-react';
 import { openWorkspaceFile, revealInFileManager } from '../lib/desktop-actions.ts';
-import { isDesktopShell } from '../lib/desktop-bridge.ts';
+import { useIsOnThisComputer } from '../lib/desktop-hosts.ts';
 import type { ParsedDiffFile, ParsedDiffHunk, ParsedDiffLine } from '../lib/diff-parser.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
 
@@ -69,6 +69,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
   } = props;
 
   // Keep hunk review comment draft local to this card so typing never re-renders sibling diff files
+  const isOnThisComputer = useIsOnThisComputer();
   const [commentingHunkId, setCommentingHunkId] = useState<string | null>(null);
   const [hunkCommentText, setHunkCommentText] = useState('');
   const [scrollTop, setScrollTop] = useState(0);
@@ -130,7 +131,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
           {isNew && <span className="gv-pill" style={{ fontSize: 10 }}>new</span>}
           <span className="gv-text-success" style={{ fontSize: 11 }}>+{file.additions}</span>
           <span className="gv-text-danger" style={{ fontSize: 11 }}>-{file.deletions}</span>
-          {isDesktopShell() && workspaceRoot && (
+          {isOnThisComputer && workspaceRoot && (
             <>
               <button
                 type="button"
@@ -272,7 +273,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                         className="gv-input"
                         style={{ flex: '1 1 230px', minWidth: 0, fontSize: 12 }}
                         aria-label={`What the agent should know about ${file.path}, line ${hunk.newStart}`}
-                        placeholder="What the agent should know about it"
+                        placeholder="What the agent should know"
                         value={hunkCommentText}
                         onChange={(e) => setHunkCommentText(e.target.value)}
                         onKeyDown={(e) => {

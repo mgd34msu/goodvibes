@@ -8,10 +8,12 @@ import {
   effortSettingKey,
   isSignInOver,
   joinCommandLine,
+  keyInEnvironmentNote,
   MAX_PANEL_ROWS_PER_CALL,
   mcpServerSignInLine,
   notAllowed,
   type DriverId,
+  type KeyPlace,
   type McpLeftOutTool,
   type McpServerAfterCalls,
   type McpServerKey,
@@ -62,6 +64,7 @@ import {
 } from './auth-principals.ts';
 import type { ActiveSubscriptionFlow, DaemonContext, McpConnectConfig, McpServerConnectionState } from './daemon-context.ts';
 import { savedMcpFolder } from './daemon-migrations.ts';
+import { isInEnvironment } from './keys-in-environment.ts';
 import { placeOf, savedValues, shownKey, shownNames, shownVariables } from './mcp-keys.ts';
 import {
   endPendingMcpSignIns,
@@ -88,6 +91,9 @@ const MAX_SUBSCRIPTION_FLOWS = 64;
 const TERMINAL_SUBSCRIPTION_FLOW_RETENTION_MS = 5 * 60 * 1000;
 const SIGN_IN_TOO_LATE = 'The sign-in took too long. Start it again.';
 const SIGN_IN_GONE = 'This sign-in is no longer open. Start it again.';
+/** `key` is the name the sign-in is stored under. */
+const signedInTo = (service: string, key: string): string =>
+  [`You are signed in to ${service}.`, isInEnvironment(key) ? keyInEnvironmentNote(key) : ''].filter(Boolean).join(' ');
 
 /** With `false` the answer has what is there now. `plugin.changed` says when a plugin has come up that was still being loaded. */
 const WAIT_FOR_PLUGINS = z.boolean().optional();
@@ -185,6 +191,12 @@ export function registerProviderRpcs(
     syncClusterSetting,
   } = daemon;
 
+  /** For a name that is looked up with `secrets.resolveRef`. */
+  const keyPlaceOf = (name: string): KeyPlace | undefined => {
+    const isVariable = isInEnvironment(name);
+    return isVariable || secrets.has(name) ? { name, isVariable } : undefined;
+  };
+
   ctx.registerRpc({
     method: 'providers.list',
     riskClass: 'read',
@@ -210,12 +222,14 @@ export function registerProviderRpcs(
               return '';
             })
             .filter((s) => s.length > 0);
+          const apiKeyEnv = typeof p.config['apiKeyEnv'] === 'string' ? p.config['apiKeyEnv'].trim() : '';
           return {
             id: p.name,
             name: `${p.name} (plugin:${p.pluginId})`,
             protocol: (typeof p.config['protocol'] === 'string' ? p.config['protocol'] : 'openai-compatible') as 'openai-compatible',
             baseUrl: p.baseURL,
-            apiKeyEnv: typeof p.config['apiKeyEnv'] === 'string' ? p.config['apiKeyEnv'] : '',
+            apiKeyEnv,
+            keyPlace: p.trustTier === 'trusted' ? keyPlaceOf(apiKeyEnv) : undefined,
             defaultModels,
             configured: true,
             pluginId: p.pluginId,
@@ -1697,7 +1711,7 @@ export function registerProviderRpcs(
               nativeDriver?.providerHealth.clearProvider('openai-codex');
               rec.status = 'authorized';
               rec.completedAt = Date.now();
-              rec.message = 'You are signed in to ChatGPT.';
+              rec.message = signedInTo('ChatGPT', 'OPENAI_CODEX_ACCESS_TOKEN');
               void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'openai-codex' }).catch(() => {});
               cleanupSubscriptionFlow(flowId, { graceful: true });
               return new Response(
@@ -1824,7 +1838,7 @@ export function registerProviderRpcs(
               nativeDriver?.providerHealth.clearProvider('github-copilot');
               rec.status = 'authorized';
               rec.completedAt = Date.now();
-              rec.message = 'You are signed in to GitHub Copilot.';
+              rec.message = signedInTo('GitHub Copilot', targetKey);
               cleanupSubscriptionFlow(p.flowId);
               void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'github-copilot' }).catch(() => {});
             } else if (polled.status === 'error') {
@@ -1904,7 +1918,7 @@ export function registerProviderRpcs(
           nativeDriver?.providerHealth.clearProvider('openai-codex');
           rec.status = 'authorized';
           rec.completedAt = Date.now();
-          rec.message = 'You are signed in to ChatGPT.';
+          rec.message = signedInTo('ChatGPT', 'OPENAI_CODEX_ACCESS_TOKEN');
           cleanupSubscriptionFlow(p.flowId);
           void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'openai-codex' }).catch(() => {});
           return { status: 'authorized' as const, provider: rec.provider, message: rec.message };

@@ -16,7 +16,7 @@ export interface Refusal {
 const BODY_BYTES = 16 * 1024;
 const WORDS_CHARS = 200;
 
-const SERVICES: Readonly<Record<string, string>> = {
+export const KIND_NAMES: Readonly<Record<string, string>> = {
   telegram: 'Telegram',
   slack: 'Slack',
   discord: 'Discord',
@@ -24,12 +24,16 @@ const SERVICES: Readonly<Record<string, string>> = {
   ntfy: 'ntfy',
   homeassistant: 'Home Assistant',
   matrix: 'Matrix',
-  teams: 'Teams',
+  teams: 'Microsoft Teams',
   mattermost: 'Mattermost',
-  irc: 'The IRC server',
+  irc: 'IRC',
+  webhook: 'Webhook',
 };
 
-export const serviceName = (kind: string): string => SERVICES[kind] ?? 'The webhook';
+/** What answers for a channel, where its service has no name of its own. */
+const ANSWERING: Readonly<Record<string, string>> = { teams: 'Teams', irc: 'The IRC server', webhook: 'The webhook' };
+
+export const serviceName = (kind: string): string => ANSWERING[kind] ?? KIND_NAMES[kind] ?? 'The webhook';
 
 export const noneSaved = (what: string, name: string): string => `No ${what} is saved (${name}).`;
 
@@ -40,6 +44,12 @@ const SENTENCES: Readonly<Record<Reason, string>> = {
   tooMany: 'got too many requests',
   tooLong: 'did not take the message because it is too long',
   fault: 'has a fault',
+};
+
+/** The same when GoodVibes wants to read what is written there. */
+export const LISTEN_SENTENCES: typeof SENTENCES = {
+  ...SENTENCES,
+  forbidden: 'does not let GoodVibes read there',
 };
 
 /** What Slack answers when the same request may work a moment later. */
@@ -166,3 +176,9 @@ export function noAnswerOf(service: string, err: unknown): NoAnswer | undefined 
 
 /** The error when no answer came, or the message of any other error as it is. */
 export const errorText = (service: string, err: unknown): string => noAnswerOf(service, err)?.text ?? (err instanceof Error ? err.message : String(err));
+
+/** What a service says of itself ends as it likes, and has to end as a sentence before another one. */
+export const asSentence = (text: string): string => (/[.!?…]\s*$/.test(text) ? text.trim() : `${text.trim()}.`);
+
+/** A socket that ended before it could be used. */
+export const notOpenedText = (service: string, why = ''): string => asSentence(`The connection to ${service} could not be opened${why.trim() ? `: ${why}` : ''}`);

@@ -114,6 +114,8 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'bitbucket_checks',
   'bitbucket_issues',
   'bitbucket_prs',
+  'board_change',
+  'board_list',
   'bookmarks_save',
   'bookmarks_search',
   'browser_act',
@@ -144,7 +146,6 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'jira_issues',
   'knowledge_alias_resolve',
   'knowledge_search',
-  'knowledge_work_plan_commit',
   'linear_issues',
   'linear_teams',
   'memory_save',
@@ -1548,6 +1549,13 @@ export class DaemonPluginHost {
   listProviders(): readonly PluginRuntimeProviderRegistration[] {
     if (this.disposed) return [];
     return [...this.providers.values()];
+  }
+
+  /** The names under which the keys of these providers are looked up. */
+  providerKeyNames(): readonly string[] {
+    return this.listProviders().flatMap(({ trustTier, config: { apiKeyEnv } }) => (
+      trustTier === 'trusted' && typeof apiKeyEnv === 'string' && apiKeyEnv.trim() ? [apiKeyEnv.trim()] : []
+    ));
   }
 
   /**

@@ -4,11 +4,11 @@
  * So Git itself has a sandbox, unless the computer has none. A run that changes nothing in the project gets a small one that
  * takes hardly any time. Any other gets the one of the commands, so it can do no more than they can.
  */
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import {
-  assertSafeWorkspaceDir, boxGit, buildSanitizedEnv, canGitWriteInSandbox, endGit, gitFoldersToShow, gitSettings, hasGitBox, hasOsContainmentBackend,
+  assertSafeWorkspaceDir, boxGit, buildSanitizedEnv, canGitWriteInSandbox, endGit, forgetGitSettings, gitFoldersToShow, gitSettings, hasGitBox, hasOsContainmentBackend,
   isGitDir, isInWorkFolder, isOwnPlace, isPathAtOrInside, isV4GoodVibesWorktreePath, leadsElsewhere, makeWorkFolder, matchesForbiddenSystemPath,
   planGitFilters, PrivateFolder, readStreamBounded, removeTreeSync, runContained, spawnContainedProcess, thatStays, type ForGit,
   type GitFilterPlan, type GitSettings, untilSandboxIsKnown,
@@ -16,12 +16,12 @@ import {
 import { closedPlaces, isClosed, isOpenToChanges } from './closed-places.ts';
 import { look, takeIndex, textName, type TakenIndex } from './file-names.ts';
 import {
-  buildHardenedGitArgs, buildHardenedGitEnv, commandIn, follow, GitHardeningError, leavesSubmodules, valuesFor, type DiscoveredRepoLayout, type RepositoryFilters,
+  buildHardenedGitArgs, buildHardenedGitEnv, commandIn, follow, GitHardeningError, leavesSubmodules, valuesFor, waysOfPerson, type DiscoveredRepoLayout, type PartialRepository, type RepositoryFilters,
 } from './hardening.ts';
 import { unquoteGitName } from './hunk-patch.ts';
 import type { GitExecOptions, VcsContainmentOptions } from './index.ts';
-import { clearLeftovers } from './leftovers.ts';
-import { explainMissing } from './missing-contents.ts';
+import { clearLeftovers, clearUnfinishedContents } from './leftovers.ts';
+import { contentsFor, explainMissing, handOn, lacksContents, needsContents, whyNotFetched, type HandedOn } from './missing-contents.ts';
 
 export interface GitExecResult {
   readonly ok: boolean;
@@ -43,7 +43,7 @@ export function isGitContained(opts?: VcsContainmentOptions): boolean {
 }
 
 const NO_REPOSITORY: RepositoryFilters = {
-  layout: { configFiles: [], findSubmoduleConfigFiles: () => new Set(), links: [] }, repoFilters: [], repoLfsPrograms: false, files: [], links: [], isPartial: false,
+  layout: { configFiles: [], findSubmoduleConfigFiles: () => new Set(), links: [] }, repoFilters: [], repoLfsPrograms: false, files: [], links: [],
 };
 
 /** The flags that keep the settings of a repository from starting programs, and what else they say. */
@@ -313,8 +313,8 @@ interface Places {
   readonly ownWrites: readonly string[];
 }
 
-/** What the caller wants shown, and what the settings and the hooks need. */
-function placesOf({ env, extraRoBinds = [], extraRwBinds = [], hookRun, objects = [] }: GitExecOptions, settings: GitSettings, keeper: Keeper): Places {
+/** What the caller wants shown, and what the settings, the hooks and the fetching of contents need. */
+function placesOf({ env, extraRoBinds = [], extraRwBinds = [], hookRun, objects = [] }: GitExecOptions, settings: GitSettings, { contents }: GitFilterPlan, keeper: Keeper): Places {
   const index = env?.['GIT_INDEX_FILE'];
   const reads = realPathsThere([...extraRoBinds, ...objects]);
   const writes = realPathsThere([...extraRwBinds, index === undefined ? undefined : dirname(index)]);
@@ -322,7 +322,9 @@ function placesOf({ env, extraRoBinds = [], extraRwBinds = [], hookRun, objects 
   return {
     reads: reads.filter((path) => !isOwnPlace(path)),
     writes: writes.filter((path) => !isOwnPlace(path)),
-    ownReads: [...settings.folders, ...reads.filter(isOwnPlace), ...(hookRun && keeper !== 'policy' ? [hookRun.asking.folder] : [])],
+    ownReads: [
+      ...settings.folders, ...reads.filter(isOwnPlace), ...(hookRun && keeper !== 'policy' ? [hookRun.asking.folder] : []), ...(contents ? [contents.programs] : []),
+    ],
     ownWrites: outermost([...writes.filter(isOwnPlace), ...(hookRun ? [...hooks, hookRun.indexFolder] : [])]),
   };
 }
@@ -360,22 +362,32 @@ interface Run {
   readonly begun: (pid: number) => void;
 }
 
-export async function runGit(safeCwd: string, args: readonly string[], options: GitExecOptions = {}): Promise<GitExecResult> {
+/** `again` when it runs once more because contents were missing. */
+export async function runGit(
+  safeCwd: string, args: readonly string[], options: GitExecOptions = {}, again?: { readonly handed: HandedOn | undefined },
+): Promise<GitExecResult> {
   await untilSandboxIsKnown();
   options.signal?.throwIfAborted();
   const { exactFiles, hookRun } = options;
   const { env: plainEnv, allowed } = environmentFor(options);
   const needs = needsOf(args, options);
+  // What the person has set for servers counts as it is now.
+  if (options.allowHttps) forgetGitSettings();
   const { safetyFlags, repository } = lookAt(safeCwd, args, options);
   const env = { ...plainEnv, ...valuesFor(safetyFlags) };
   const isInWork = isInWorkFolder(safeCwd);
-  if (repository.layout.gitDir !== undefined && !isInWork) clearLeftovers(repository.layout.gitDir);
+  if (repository.layout.gitDir !== undefined && !isInWork) clearLeftovers(repository.layout.gitDir, repository.layout.commonDir);
   const keeper = keeperOf(safeCwd, options, needs, repository);
   const links = new Set([...repository.layout.links, ...repository.links]);
   const elsewhere = keeper === undefined || isInWork ? [] : findElsewhere(repository.layout, links);
   assertMayChange(repository.layout, elsewhere, needs?.stores);
   const settings = keeper === undefined ? undefined : gitSettings();
   const isApart = keeper !== undefined && keeper !== 'policy';
+  const { partial } = repository;
+  const when = partial ? needsContents(args, options) : false;
+  const handed = again?.handed ?? (when === 'when it says so' && options.onOutput ? handOn(options.onOutput) : undefined);
+  const contents = partial && (when === true || (when && again)) ? contentsOf(safeCwd, repository.layout, partial, keeper, elsewhere) : undefined;
+  if (typeof contents === 'object') delete env['GIT_NO_LAZY_FETCH'];
   const flags = [
     ...(hookRun ? (isApart ? hookRun.asking.flags : hookRun.flags) : exactFiles ? OWN_INDEX_FLAGS : []),
     ...(needs?.stores.includes('refs') && !(needs.stores.includes('logs') && existsSync(join(repository.layout.commonDir ?? repository.layout.gitDir ?? '', 'logs'))) ? WITHOUT_NOTES : []),
@@ -384,27 +396,53 @@ export async function runGit(safeCwd: string, args: readonly string[], options: 
   const filters = await planGitFilters({
     cwd: safeCwd, safetyFlags, args: [...flags, ...args], env, ...repository, worktree: options.filesWorktree, exactFiles, contained: keeper === 'policy',
     ...(isApart ? { relay: { own: settings?.filters ?? undefined, hooks: hookRun?.folder } } : {}),
+    ...(typeof contents === 'object' ? { contents } : {}),
   });
   const run: Run = {
-    safeCwd, allowed, options, repository, elsewhere, links, filters,
+    safeCwd, allowed, options: handed ? { ...options, onOutput: handed.take } : options, repository, elsewhere, links, filters,
     hardenedArgs: [...filters.flags, ...flags, ...args],
     hardenedEnv: { ...env, ...filters.env },
     begun: (pid) => {
       options.onStart?.(pid);
-      hookRun?.begun(pid);
+      hookRun?.begun(pid, filters.relay);
       filters.begun(pid);
     },
   };
-  let res: GitExecResult;
+  let res: GitExecResult | undefined;
+  let said: string | undefined;
   try {
     res = await (!settings ? runAsItIs(run)
       : keeper === 'box' || keeper === 'project' ? runInBox(run, settings, keeper === 'box' ? needs ?? READS : undefined)
       : runInSandbox(run, settings, keeper === 'policy'));
+    if (!res.ok) said = filters.contents?.failure();
   } finally {
+    const { commonDir = repository.layout.gitDir } = repository.layout;
+    const { contents: fetch } = filters;
+    if (fetch && !res?.ok && commonDir !== undefined) await clearUnfinishedContents(commonDir, (name) => name.startsWith(fetch.unfinished)).catch(() => {});
     filters.finish();
   }
-  const why = !res.ok && repository.isPartial ? await explainMissing(safeCwd, args, res.stderr, options) : undefined;
-  return why === undefined ? res : { ...res, stderr: why };
+  const { stderr } = res;
+  if (when === 'when it says so' && !again && lacksContents(stderr) && !options.signal?.aborted) {
+    handed?.startAgain();
+    return runGit(safeCwd, args, options, { handed });
+  }
+  if (res.ok && again?.handed?.hasChanged()) return { ...res, ok: false, exitCode: 1, stderr: 'Something changed in the project while Git was reading it. Try it again.' };
+  if (res.ok || !partial || contents === undefined) return res;
+  const explained = await explainMissing(safeCwd, args, stderr, () => (typeof contents === 'string' ? contents : whyNotFetched(said, stderr, safeCwd, partial)), options);
+  return explained === undefined ? res : { ...res, stderr: explained };
+}
+
+/** Where Git gets what is missing in a partial clone, or why it can't. */
+function contentsOf(
+  cwd: string, layout: DiscoveredRepoLayout, partial: PartialRepository, keeper: Keeper, elsewhere: readonly Elsewhere[],
+): ReturnType<typeof contentsFor> {
+  if (keeper === 'policy') return 'By the rules for this computer, GoodVibes\' own Git runs only inside the sandbox, and it gets nothing from a server there.';
+  try {
+    assertMayChange(layout, elsewhere, ['objects']);
+    return contentsFor(cwd, layout, partial);
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
 }
 
 async function runHere(argv: readonly string[], { safeCwd, options, allowed, filters, begun }: Run, more: Partial<Parameters<typeof runContained>[1]>): Promise<GitExecResult> {
@@ -445,11 +483,11 @@ async function runInBox(run: Run, settings: GitSettings, needs: Needs | undefine
   const { safeCwd, options, hardenedArgs, hardenedEnv, filters, elsewhere, links, repository: { layout, files } } = run;
   const { gitDir, commonDir = gitDir } = layout;
   const top = layout.worktreeRoot ?? gitDir ?? safeCwd;
-  const { reads, writes, ownReads, ownWrites } = placesOf(options, settings, 'box');
+  const { reads, writes, ownReads, ownWrites } = placesOf(options, settings, filters, 'box');
   const isInWork = isInWorkFolder(safeCwd);
   const own = isInWork ? [top] : [];
   const ofProject = isInWork ? [] : [top, options.filesWorktree, gitDir, commonDir];
-  const stores = commonDir === undefined ? [] : (needs?.stores ?? []).map((name) => join(commonDir, name));
+  const stores = commonDir === undefined ? [] : [...new Set([...needs?.stores ?? [], ...(filters.contents ? ['objects'] : [])])].map((name) => join(commonDir, name));
   const inGit = [
     ...stores.filter((path) => !elsewhere.some(({ named }) => named === path)),
     ...elsewhere.flatMap(({ named, open }) => (open !== undefined && (!needs || stores.some((path) => isPathAtOrInside(named, path))) ? [open] : [])),
@@ -477,25 +515,18 @@ async function runInBox(run: Run, settings: GitSettings, needs: Needs | undefine
       ownWrites: [...ownWrites, ...own, ...(workFolder === undefined ? [] : [workFolder]), ...(filters.relay ? [filters.relay.folder] : [])],
     });
     const res = await runHere([...(filters.relay?.start ?? []), ...boxed.cmd], run, {
-      env: { ...hardenedEnv, ...boxed.env, ...(seesAll ? {} : settingsFor(filters, settings)), ...(taken ? { GIT_INDEX_FILE: taken.path } : {}) },
-      open: boxed.descriptors,
-      onStart: (pid) => {
-        boxed?.started();
-        run.begun(pid);
-      },
+      env: { ...hardenedEnv, ...boxed.env, ...(seesAll ? {} : { GIT_CONFIG_GLOBAL: settingsFor(filters, settings) }), ...(taken ? { GIT_INDEX_FILE: taken.path } : {}) },
     });
     await taken?.putBack();
     return res;
   } finally {
-    boxed?.started();
+    boxed?.ended();
     if (workFolder !== undefined) removeTreeSync(workFolder);
   }
 }
 
 /** The settings of the person that Git gets in a sandbox. Their filters are only of use where something outside starts them. */
-const settingsFor = ({ relay }: GitFilterPlan, settings: GitSettings): Readonly<Record<string, string>> => ({
-  GIT_CONFIG_GLOBAL: relay && settings.filters !== null ? settings.file : settings.withoutFilters,
-});
+const settingsFor = ({ relay }: GitFilterPlan, settings: GitSettings): string => (relay && settings.filters !== null ? settings.file : settings.withoutFilters);
 
 /** Git makes the second file of such an index only beside the first one. */
 const hasSharedIndex = (gitDir: string): boolean => readdirSync(gitDir).some((name) => name.startsWith('sharedindex.'));
@@ -516,7 +547,7 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
   const own = [filesWorktree, worktreeRoot].find((path) => path !== undefined && isV4GoodVibesWorktreePath(path) && existsSync(path));
   const sandboxCwd = assertSafeWorkspaceDir(own ?? (isPolicy ? safeCwd : worktreeRoot ?? safeCwd), 'git sandbox working directory');
   for (const path of [safeCwd, worktreeRoot, filesWorktree, gitDir, commonDir]) if (path !== undefined && existsSync(path) && realpathSync(path) !== path) throw leadsElsewhere(path);
-  const { reads, writes, ownReads, ownWrites } = placesOf(options, settings, isPolicy ? 'policy' : 'commands');
+  const { reads, writes, ownReads, ownWrites } = placesOf(options, settings, filters, isPolicy ? 'policy' : 'commands');
   const top = worktreeRoot ?? gitDir;
   const git = isPolicy || top === undefined || gitDir === undefined
     ? { folders: [commonDir, gitDir], fixed: [] }
@@ -529,17 +560,23 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
   // What the settings of the repository name is for Git alone, not for a filter or a hook that runs in there with it.
   const ofSettings = isPolicy && (filters.active || hookRun) ? [] : files.filter((path) => !isOwnPlace(path) && !isClosed(path));
   const ofGit = commonDir === undefined ? [] : [...alternatesOf(join(commonDir, 'objects'), links), findIgnoreList(join(commonDir, 'info', 'exclude'))];
+  const ways = options.allowHttps ? waysOfPerson(safeCwd) : undefined;
   const extraRoBinds = [
-    ...besides(sandboxCwd, [...reads, ...filters.programs, ...(isPolicy ? hookRun?.readable ?? [] : []), ...ofSettings, ...ofGit, ...git.folders.filter(isShut), ...elsewhere.map(({ real }) => real)]
+    ...besides(sandboxCwd, [...reads, ...filters.programs, ...(isPolicy ? hookRun?.readable ?? [] : []), ...ofSettings, ...ofGit, ...(ways?.files.filter((file) => !isClosed(file)) ?? []), ...git.folders.filter(isShut), ...elsewhere.map(({ real }) => real)]
       .filter((path) => path === undefined || !extraRwBinds.some((folder) => isPathAtOrInside(path, folder)))),
     ...git.fixed,
   ];
   // Programs of the person that join two versions of a file see what an agent's commands see.
   const programs = !isPolicy && settings.hasMergePrograms && JOINING.has(commandIn(hardenedArgs)[0]) ? await PrivateFolder.make('git-filters') : undefined;
+  // What Git gets of the person's settings in there leaves out how they reach servers.
+  const place = ways?.text ? await PrivateFolder.make('git-filters') : undefined;
   try {
+    const usual = settingsFor(filters, settings);
+    const withWays = place && ways ? join(place.makeShared('settings'), 'config') : undefined;
+    if (withWays !== undefined && ways) writeFileSync(withWays, Buffer.concat([readFileSync(usual), Buffer.from(ways.text, 'latin1')]), { flag: 'wx', mode: 0o600 });
     const forGit: ForGit = {
-      settings: settingsFor(filters, settings)['GIT_CONFIG_GLOBAL'],
-      reads: ownReads,
+      settings: withWays ?? usual,
+      reads: [...ownReads, ...(withWays === undefined ? [] : [dirname(withWays)])],
       writes: [...ownWrites, ...(filters.relay ? [filters.relay.folder] : [])],
       links: [...links],
     };
@@ -562,14 +599,14 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
       ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
     });
     run.begun(handle.pid);
-    programs?.begun(handle.pid);
+    for (const folder of [programs, place]) folder?.begun(handle.pid);
 
     const maxBytes = options.maxOutputBytes ?? 256 * 1024;
     const readerKillController = new AbortController();
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     const stop = (): void => {
       // Git takes its locks away when it is told itself. The sandbox would take it along at once.
-      if (!endGit(handle.pid)) handle.kill('SIGTERM');
+      if (!endGit(handle.pid, filters.relay)) handle.kill('SIGTERM');
       killTimer = setTimeout(() => {
         handle.kill('SIGKILL');
         readerKillController.abort();
@@ -600,6 +637,6 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
       if (killTimer) clearTimeout(killTimer);
     }
   } finally {
-    programs?.remove();
+    for (const folder of [programs, place]) folder?.remove();
   }
 }

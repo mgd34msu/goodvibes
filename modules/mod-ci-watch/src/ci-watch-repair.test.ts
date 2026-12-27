@@ -12,6 +12,9 @@ import {
   formatFailingCheckSummary,
 } from './index.ts';
 
+/** Until a look that has begun has asked the forge. */
+const asked = (): Promise<void> => new Promise<void>((r) => { setImmediate(r); });
+
 /** The first push that a command in `/repo` shows. */
 const detectCiPushInCommand = (command: string): DetectedCiPush | null => readCommand(command, '/repo').pushes[0] ?? null;
 
@@ -262,6 +265,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       // 2a. Concurrent remove(id) during check() must NOT resurrect the deleted target
       const delTarget = svc.add('acme', 'app', 'feat/deleted');
       const delCheckPromise = svc.check(delTarget.id);
+      await asked();
       expect(svc.remove(delTarget.id)).toBe(true);
       releaseCheck!();
       await expect(delCheckPromise).rejects.toThrow(/Nothing is watched here/);
@@ -272,6 +276,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       // 2b. Concurrent revokeContinuationsForPolicyChange() and beginContinuation() during check() must NOT be reverted
       const liveTarget = svc.add('acme', 'app', 'feat/concurrent', { policyRevision: 'rev-1', maxRepairs: 3 });
       const liveCheckPromise = svc.check(liveTarget.id);
+      await asked();
       svc.revokeContinuationsForPolicyChange(liveTarget.id, 'rev-2');
       const contRes = svc.beginContinuation({
         watchId: liveTarget.id,
@@ -685,6 +690,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
 
       expect(capturedTicks).toHaveLength(1);
       capturedTicks[0]!();
+      await asked();
       // Resolve tMicro so svc.check() queues the outer .then() microtask (while tStalled remains pending),
       // then immediately dispose() BEFORE the outer microtask runs.
       releaseFirstCheck();

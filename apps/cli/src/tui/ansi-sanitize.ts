@@ -1,50 +1,20 @@
 /**
- * Unified fixed-point VT500 ANSI sanitizer for all untrusted content entering
- * CLI, TUI, inline, accessible, and plugin outputs.
+ * VT500 ANSI sanitizer for all untrusted content entering CLI, TUI, inline, accessible, and plugin outputs.
  *
- * Parity with `main@0793f5bee:packages/engine/contracts/src/ansi-sanitize.ts`,
- * extended to also strip Unicode bidirectional override/isolate controls so
- * display strings and OSC 8 URLs cannot spoof rendered text direction.
+ * Unicode bidirectional override/isolate controls go too, so that display strings
+ * and OSC 8 URLs cannot spoof rendered text direction.
+ *
+ * Sequences are read as a terminal reads them, in one pass and however long they are. A line break ends every
+ * one and stays: one that never ends, because an output was cut in the middle of it, would otherwise take all
+ * the text behind it along.
  */
 import { doInSteps } from '@goodvibes/sandbox';
 
-// VT500 Escape-state ignored/executed bytes that remain in Escape state
-// (0x00-0x17 including BEL \x07, 0x19, 0x1c-0x1f, and DEL \x7f).
-const VT500_ESC_IGN = '[\\x00-\\x17\\x19\\x1c-\\x1f\\x7f]*';
-// Single-class unions (zero overlapping quantifiers -> strictly O(n), no ReDoS):
-// - CSI parameter (0x30-0x3f) + intermediate (0x20-0x2f) + VT500 ignored bytes
-const VT500_CSI_BODY = '[\\x00-\\x17\\x19\\x1c-\\x3f\\x7f]*';
-// - nF ESC intermediate (0x20-0x2f) + VT500 ignored bytes
-const VT500_NF_BODY = '[\\x00-\\x17\\x19\\x1c-\\x2f\\x7f]*';
-
-// Blocked 7-bit (\x1b[_^XP]) and 8-bit C1 (DCS/SOS/PM/APC: \x90\x98\x9e\x9f) control strings.
-// Run first on every pass so nested APC/DCS inside an OSC/CSI prefix is stripped before outer evaluation.
-const BLOCKED_CTRL_STRING_RE = new RegExp(
-  `(?:\\x1b${VT500_ESC_IGN}[_^XP]|[\\x90\\x98\\x9e\\x9f])(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_ESC_IGN}\\\\))*(?:\\x07|\\x1b${VT500_ESC_IGN}\\\\|\\x9c|$)`,
-  'g',
-);
-
-// Unified VT500 escape, control, and Unicode bidi override matcher:
-// 1. Control strings (DCS/SOS/PM/APC, 7-bit or C1, terminated or unterminated)
-// 2. OSC (7-bit or C1, terminated or unterminated)
-// 3. CSI (7-bit or C1, terminated or unterminated, with VT500 C0/DEL tolerance)
-// 4. nF / 2-byte / dangling ESC (optional final byte [0-~]? catches every remaining \x1b in O(n))
-// 5. Bare C1 controls (0x80-0x9f)
-// 6. Bare C0 controls (except \t and \n) and DEL (0x7f)
-// 7. Unicode bidi overrides/isolates (U+202A-U+202E, U+2066-U+2069)
-const UNIFIED_TERMINAL_ESCAPE_RE = new RegExp(
-  `(?:\\x1b${VT500_ESC_IGN}[_^XP]|[\\x90\\x98\\x9e\\x9f])(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_ESC_IGN}\\\\))*(?:\\x07|\\x1b${VT500_ESC_IGN}\\\\|\\x9c|$)`
-  + `|(?:\\x1b${VT500_ESC_IGN}\\]|\\x9d)(?:[^\\x07\\x1b\\x9c]|\\x1b(?!${VT500_ESC_IGN}\\\\))*(?:\\x07|\\x1b${VT500_ESC_IGN}\\\\|\\x9c|$)`
-  + `|(?:\\x1b${VT500_ESC_IGN}\\[|\\x9b)${VT500_CSI_BODY}(?:[@-~]|$)`
-  + `|\\x1b${VT500_NF_BODY}[0-~]?`
-  + `|[\\x80-\\x9f]`
-  + `|[\\x00-\\x08\\x0b-\\x1a\\x1c-\\x1f\\x7f]`
-  + `|[\\u202a-\\u202e\\u2066-\\u2069]`,
-  'g',
-);
-
-// Each of the above has one of these in it. Most texts have none, and one look through a text of megabytes is much quicker.
+/** Everything that isn't simply shown. Most texts have none of it, and one look through a text of megabytes is quick. */
 const ANY_CONTROL_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/;
+const NEXT_CONTROL_RE = new RegExp(ANY_CONTROL_RE, 'g');
+/** What a control string can't hold: the signs that end it, or may. */
+const NEXT_STRING_END_RE = /[\n\x07\x1b\x9c]/g;
 
 // Strict allowlist patterns for styled terminal output:
 // - SGR color/attribute sequences without private/intermediate prefixes (excluding SGR conceal 8)
@@ -129,62 +99,57 @@ export function isSafeOsc8Sequence(matched: string): boolean {
   return uri === '' || safeTerminalLink(uri) !== undefined;
 }
 
-function stripRegexWithOffsets(
-  text: string,
-  pattern: RegExp,
-  offsets: number[],
-  allowMatch?: (matched: string) => boolean,
-): { readonly text: string; readonly offsets: number[] } {
-  pattern.lastIndex = 0;
-  let out = '';
-  let lastIndex = 0;
-  let nextOffsets = offsets;
-  let match: RegExpExecArray | null;
-  const removedSpans: Array<{ readonly start: number; readonly end: number }> = [];
-  const preservedSpans: Array<{ readonly start: number; readonly end: number }> = [];
-  while ((match = pattern.exec(text)) !== null) {
-    const matched = match[0];
-    const start = match.index;
-    const end = start + matched.length;
-    if (end === start) {
-      pattern.lastIndex += 1;
-      continue;
-    }
-    if (allowMatch && allowMatch(matched)) {
-      preservedSpans.push({ start, end });
-      continue;
-    }
-    removedSpans.push({ start, end });
-    out += text.slice(lastIndex, start);
-    lastIndex = end;
+/** Within a sequence. A control string is an OSC, DCS, SOS, PM or APC. */
+type BegunState = 'esc' | 'nf' | 'csi' | 'ctrl_string' | 'ctrl_string_esc';
+
+function begunBy(code: number): BegunState | undefined {
+  switch (code) {
+    case 0x1b: return 'esc';
+    case 0x9b: return 'csi';
+    case 0x90: case 0x98: case 0x9d: case 0x9e: case 0x9f: return 'ctrl_string';
+    default: return undefined;
   }
-  const nextText = removedSpans.length === 0 ? text : out + text.slice(lastIndex);
-  if (nextOffsets.length > 0 && (removedSpans.length > 0 || preservedSpans.length > 0)) {
-    const updated: number[] = [];
-    let pIdx = 0;
-    let rIdx = 0;
-    let removedShift = 0;
-    for (const pos of nextOffsets) {
-      while (rIdx < removedSpans.length && removedSpans[rIdx]!.end <= pos) {
-        removedShift += removedSpans[rIdx]!.end - removedSpans[rIdx]!.start;
-        rIdx += 1;
-      }
-      while (pIdx < preservedSpans.length && preservedSpans[pIdx]!.end <= pos) {
-        pIdx += 1;
-      }
-      if (pIdx < preservedSpans.length && pos > preservedSpans[pIdx]!.start && pos < preservedSpans[pIdx]!.end) {
-        updated.push(preservedSpans[pIdx]!.start - removedShift);
-        continue;
-      }
-      if (rIdx < removedSpans.length && pos > removedSpans[rIdx]!.start && pos < removedSpans[rIdx]!.end) {
-        updated.push(removedSpans[rIdx]!.start - removedShift);
-        continue;
-      }
-      updated.push(pos - removedShift);
+}
+
+/** Executed or ignored in the middle of a sequence, which goes on behind it. */
+const isPassedOver = (code: number): boolean => code <= 0x17 || code === 0x19 || (code >= 0x1c && code <= 0x1f) || code === 0x7f;
+
+/** What a sequence is behind this character: `done` when that was its last one, nothing when it ended before it. */
+function goesOn(state: BegunState, code: number): BegunState | 'done' | undefined {
+  if (code === 0x0a) return undefined;
+  if (state === 'ctrl_string') return code === 0x07 || code === 0x9c ? 'done' : code === 0x1b ? 'ctrl_string_esc' : state;
+  if (isPassedOver(code)) return state;
+  if (code < 0x20 || code > 0x7e) return undefined;
+  if (state === 'csi') return code >= 0x40 ? 'done' : state;
+  if (state === 'ctrl_string_esc' && code === 0x5c) return 'done';
+  // The escape in a control string that isn't the end of it begins a sequence of its own.
+  if (code <= 0x2f) return 'nf';
+  if (state === 'nf') return 'done';
+  if (code === 0x5b) return 'csi';
+  return code === 0x5d || code === 0x50 || code === 0x58 || code === 0x5e || code === 0x5f ? 'ctrl_string' : 'done';
+}
+
+/** Where the sequence ends that begins at `start`, or a single sign that isn't shown. */
+function endOfControl(text: string, start: number): number {
+  let state = begunBy(text.charCodeAt(start));
+  let at = start + 1;
+  let escapeAt = at;
+  while (state !== undefined && at < text.length) {
+    if (state === 'ctrl_string') {
+      NEXT_STRING_END_RE.lastIndex = at;
+      const end = NEXT_STRING_END_RE.exec(text);
+      if (!end) return text.length;
+      at = end.index;
+      escapeAt = at;
     }
-    nextOffsets = updated;
+    const next = goesOn(state, text.charCodeAt(at));
+    if (state === 'ctrl_string_esc' && next !== state && !(next === 'done' && text[at] === '\\')) return escapeAt;
+    if (next === undefined) return at;
+    at += 1;
+    if (next === 'done') return at;
+    state = next;
   }
-  return { text: nextText, offsets: nextOffsets };
+  return at;
 }
 
 export interface SanitizeTerminalSegmentOptions {
@@ -196,69 +161,65 @@ export interface SanitizeTerminalSegmentOptions {
   readonly offsets?: readonly number[] | undefined;
 }
 
-/**
- * Fixed-point VT500 terminal escape sanitizer with optional monotonic offset tracking.
- */
+/** Terminal escape sanitizer with optional monotonic offset tracking. An offset within a sequence moves to where that begins. */
 export function sanitizeTerminalSegment(
   segment: string,
   options: SanitizeTerminalSegmentOptions = {},
 ): { readonly text: string; readonly offsets: number[] } {
   const allowSgr = options.allowSgr ?? true;
   const allowOsc8 = options.allowOsc8 ?? false;
+  const offsets = options.offsets ? [...options.offsets] : [];
+  if (!ANY_CONTROL_RE.test(segment)) return { text: segment, offsets };
 
-  let text = segment;
-  let offsets = options.offsets ? [...options.offsets] : [];
-  if (!ANY_CONTROL_RE.test(text)) return { text, offsets };
-  let previous: string;
-  let osc8Open = false;
-  do {
-    previous = text;
-    osc8Open = false;
-    const passAllowFn = allowSgr || allowOsc8
-      ? (matched: string): boolean => {
-          if (allowSgr && isSafeSgrSequence(matched)) return true;
-          if (allowOsc8 && isSafeOsc8Sequence(matched)) {
-            const m = SAFE_OSC8_RE.exec(matched);
-            const uri = m?.[2] ?? '';
-            if (uri === '') {
-              if (!osc8Open) return false;
-              osc8Open = false;
-              return true;
-            }
-            osc8Open = true;
-            return true;
-          }
-          return false;
-        }
-      : undefined;
-    ({ text, offsets } = stripRegexWithOffsets(text, BLOCKED_CTRL_STRING_RE, offsets));
-    ({ text, offsets } = stripRegexWithOffsets(text, UNIFIED_TERMINAL_ESCAPE_RE, offsets, passAllowFn));
-  } while (text !== previous);
-  if (allowOsc8 && osc8Open) {
-    text += '\x1b]8;;\x1b\\';
+  let isLinkOpen = false;
+  const isKept = (sequence: string): boolean => {
+    if (allowSgr && isSafeSgrSequence(sequence)) return true;
+    if (!allowOsc8 || !isSafeOsc8Sequence(sequence)) return false;
+    const opens = SAFE_OSC8_RE.exec(sequence)?.[2] !== '';
+    // Nothing is to be closed.
+    if (!opens && !isLinkOpen) return false;
+    isLinkOpen = opens;
+    return true;
+  };
+
+  let text = '';
+  let copied = 0;
+  let removed = 0;
+  let nextOffset = 0;
+  const moveOffsets = (start: number, end: number): void => {
+    for (; nextOffset < offsets.length && offsets[nextOffset]! < end; nextOffset += 1) {
+      offsets[nextOffset] = Math.min(offsets[nextOffset]!, start) - removed;
+    }
+  };
+  for (NEXT_CONTROL_RE.lastIndex = 0; ;) {
+    const start = NEXT_CONTROL_RE.exec(segment)?.index;
+    if (start === undefined) break;
+    const end = endOfControl(segment, start);
+    NEXT_CONTROL_RE.lastIndex = end;
+    moveOffsets(start, end);
+    if ((allowSgr || allowOsc8) && isKept(segment.slice(start, end))) continue;
+    text += segment.slice(copied, start);
+    copied = end;
+    removed += end - start;
   }
-  return { text, offsets };
+  text += segment.slice(copied);
+  moveOffsets(Infinity, Infinity);
+  return { text: isLinkOpen ? `${text}\x1b]8;;\x1b\\` : text, offsets };
 }
 
-/**
- * Strip dangerous ANSI escape sequences to a fixed point while preserving
- * non-concealing SGR sequences (`\x1b[<params>m`).
- */
+/** Strip dangerous ANSI escape sequences while preserving non-concealing SGR sequences (`\x1b[<params>m`). */
 export function stripDangerousAnsi(input: string): string {
   return sanitizeTerminalSegment(input, { allowSgr: true, allowOsc8: false }).text;
 }
 
-/**
- * Strip dangerous ANSI escape sequences to a fixed point while preserving
- * non-concealing SGR sequences AND verified OSC 8 hyperlinks.
- */
+/** Strip dangerous ANSI escape sequences while preserving non-concealing SGR sequences AND verified OSC 8 hyperlinks. */
 export function sanitizeStyledAnsi(input: string): string {
   return sanitizeTerminalSegment(input, { allowSgr: true, allowOsc8: true }).text;
 }
 
 /**
  * Strip ALL terminal escape sequences (including SGR and OSC 8), C0 controls
- * (except `\t` and `\n`), DEL, C1 controls, and Unicode bidi overrides to a fixed point.
+ * (except `\t` and `\n`), DEL, C1 controls, and Unicode bidi overrides.
  */
 export function stripAllAnsi(input: string): string {
   return sanitizeTerminalSegment(input, { allowSgr: false, allowOsc8: false }).text;
@@ -272,18 +233,18 @@ export function sanitizeDisplayText(input: string): string {
   return stripAllAnsi(input).replace(SINGLE_LINE_CTRL_RE, ' ').replace(/\s+/g, ' ').trim();
 }
 
-type StripperState = 'normal' | 'esc' | 'nf' | 'csi' | 'ctrl_string' | 'ctrl_string_esc';
+/** The lines of a text from outside with the columns they have, without anything that a terminal would act on. */
+export const plainLines = (text: string): readonly string[] => stripAllAnsi(text.replace(/\r\n?/g, '\n'))
+  .replace(/\t/g, '  ')
+  .trimEnd()
+  .split('\n');
 
-function isVt500EscIgnored(code: number): boolean {
-  return (code <= 0x17) || code === 0x19 || (code >= 0x1c && code <= 0x1f) || code === 0x7f;
-}
-
-function isDroppedNormalCode(code: number): boolean {
-  if (code === 0x09 || code === 0x0a) return false; // allow \t and \n
-  if (code <= 0x1f || code === 0x7f) return true;
-  if (code >= 0x80 && code <= 0x9f) return true;
-  if ((code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) return true;
-  return false;
+/** The output of a program with each line as it ended: progress bars write the same line again and again. */
+export function withLinesAsTheyEnded(output: string): string {
+  if (!output.includes('\r')) return output;
+  return output.split('\n')
+    .map((line) => (line.includes('\r') ? line.split('\r').findLast((written) => stripAllAnsi(written) !== '') ?? '' : line))
+    .join('\n');
 }
 
 /**
@@ -292,113 +253,31 @@ function isDroppedNormalCode(code: number): boolean {
  * escape sequences cleanly even when split arbitrarily across chunk boundaries.
  */
 export class StreamingAnsiStripper {
-  private state: StripperState = 'normal';
+  private state: BegunState | undefined;
 
   feed(chunk: string): string {
-    if (this.state === 'normal' && !ANY_CONTROL_RE.test(chunk)) return chunk;
     let out = '';
-    for (let i = 0; i < chunk.length; i += 1) {
-      const ch = chunk[i]!;
-      const code = chunk.charCodeAt(i);
-      switch (this.state) {
-        case 'normal': {
-          if (code === 0x1b) {
-            this.state = 'esc';
-          } else if (code === 0x9b) {
-            this.state = 'csi';
-          } else if (code === 0x90 || code === 0x98 || code === 0x9d || code === 0x9e || code === 0x9f) {
-            this.state = 'ctrl_string';
-          } else if (!isDroppedNormalCode(code)) {
-            out += ch;
-          }
-          break;
-        }
-        case 'esc': {
-          if (code === 0x1b) {
-            // Stay in ESC state on consecutive ESC bytes
-          } else if (isVt500EscIgnored(code)) {
-            // VT500 ignores C0/DEL inside ESC
-          } else if (code === 0x5b) { // '['
-            this.state = 'csi';
-          } else if (code === 0x5d || code === 0x50 || code === 0x58 || code === 0x5e || code === 0x5f) {
-            // ']', 'P', 'X', '^', '_' -> OSC / DCS / SOS / PM / APC
-            this.state = 'ctrl_string';
-          } else if (code >= 0x20 && code <= 0x2f) {
-            this.state = 'nf';
-          } else if (code >= 0x30 && code <= 0x7e) {
-            this.state = 'normal';
-          } else {
-            this.state = 'normal';
-            i -= 1; // reprocess non-ASCII / C1 byte in normal state
-          }
-          break;
-        }
-        case 'nf': {
-          if (code === 0x1b) {
-            this.state = 'esc';
-          } else if (isVt500EscIgnored(code) || (code >= 0x20 && code <= 0x2f)) {
-            // Stay in nF
-          } else if (code >= 0x30 && code <= 0x7e) {
-            this.state = 'normal';
-          } else {
-            this.state = 'normal';
-            i -= 1;
-          }
-          break;
-        }
-        case 'csi': {
-          if (code === 0x1b) {
-            this.state = 'esc';
-          } else if (code === 0x9b) {
-            this.state = 'csi';
-          } else if (code === 0x90 || code === 0x98 || code === 0x9d || code === 0x9e || code === 0x9f) {
-            this.state = 'ctrl_string';
-          } else if (isVt500EscIgnored(code) || (code >= 0x20 && code <= 0x3f)) {
-            // CSI parameter / intermediate / ignored byte
-          } else if (code >= 0x40 && code <= 0x7e) {
-            this.state = 'normal';
-          } else {
-            this.state = 'normal';
-            i -= 1;
-          }
-          break;
-        }
-        case 'ctrl_string': {
-          if (code === 0x07 || code === 0x9c) {
-            this.state = 'normal';
-          } else if (code === 0x1b) {
-            this.state = 'ctrl_string_esc';
-          }
-          break;
-        }
-        case 'ctrl_string_esc': {
-          if (code === 0x5c) { // '\' -> ST
-            this.state = 'normal';
-          } else if (code === 0x1b) {
-            // Stay in ctrl_string_esc
-          } else if (isVt500EscIgnored(code)) {
-            // Ignore VT500 bytes before '\'
-          } else if (code === 0x5b) {
-            this.state = 'csi';
-          } else if (code === 0x5d || code === 0x50 || code === 0x58 || code === 0x5e || code === 0x5f) {
-            this.state = 'ctrl_string';
-          } else if (code >= 0x20 && code <= 0x2f) {
-            this.state = 'nf';
-          } else if (code >= 0x30 && code <= 0x7e) {
-            this.state = 'normal';
-          } else {
-            this.state = 'normal';
-            i -= 1;
-          }
-          break;
-        }
+    let copied = 0;
+    for (let at = 0; ;) {
+      if (this.state === undefined) {
+        NEXT_CONTROL_RE.lastIndex = at;
+        const start = NEXT_CONTROL_RE.exec(chunk)?.index;
+        if (start === undefined) return copied === 0 ? chunk : out + chunk.slice(copied);
+        out += chunk.slice(copied, start);
+        this.state = begunBy(chunk.charCodeAt(start));
+        at = start + 1;
+      } else {
+        if (at >= chunk.length) return out;
+        const next = goesOn(this.state, chunk.charCodeAt(at));
+        this.state = next === 'done' ? undefined : next;
+        if (next !== undefined) at += 1;
       }
+      copied = at;
     }
-    return out;
   }
 
   reset(): void {
-    this.state = 'normal';
+    this.state = undefined;
   }
 }
 

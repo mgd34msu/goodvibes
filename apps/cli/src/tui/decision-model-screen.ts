@@ -1,6 +1,6 @@
 /**
- * The decision model as pages of the terminal app, opened from the settings: where it is, its key, and what is
- * asked when it does not answer. What is typed counts once Enter has saved it.
+ * The decision model as pages of the terminal app, opened from the settings: where it is, its key, what is
+ * asked when it does not answer, and how well it decides. What is typed counts once Enter has saved it.
  */
 import {
   anotherAddress,
@@ -27,6 +27,7 @@ import {
   type DecisionModelSettings,
   type DecisionTarget,
 } from '@goodvibes/contracts';
+import { DECISION_CHECKS_TITLE, openDecisionChecks } from './decision-check-screen.ts';
 import type { SettingsModalEntry } from './modals.ts';
 import { doneNotice, failedNotice } from './modals/notice.ts';
 import { PagesScreen, stillDoing, type Row as PagesRow, type View as PagesView } from './pages.ts';
@@ -71,7 +72,7 @@ export const decisionModelEntry = (settings: DecisionModelSettings | undefined):
   id: DECISION_MODEL_ENTRY,
   category: 'Autonomy',
   label: 'Decision Model',
-  description: 'Decides at Medium and High what the agent may do without asking you. Its address, model, format, key and fallbacks, and a test.',
+  description: 'Decides at Medium and High what the agent may do without asking you. Its address, model, format, key and fallbacks, a test, and how well it decides.',
   kind: 'action',
   value: settings ? whereItIs(settings) : 'Open',
 });
@@ -246,6 +247,13 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
     });
   }
 
+  private openChecks(): void {
+    openDecisionChecks(this.tui, this.renderNow, () => {
+      this.show();
+      void this.read();
+    });
+  }
+
   private targetRows(spot: Spot, settings: DecisionModelSettings, target: DecisionTarget): readonly Row[] {
     const { main, usual } = settings;
     const usualModel = (spot === 'lowStakes' && main.model) || usual.model;
@@ -291,6 +299,7 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
           run: () => this.open({ at: 'fallback', index }),
         })),
         { id: 'add', label: 'Add a fallback…', run: () => this.addFallback(settings) },
+        { id: 'checks', label: `${DECISION_CHECKS_TITLE}…`, run: () => this.openChecks() },
       ],
     };
   }

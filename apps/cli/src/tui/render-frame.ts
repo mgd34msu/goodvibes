@@ -527,7 +527,7 @@ function buildWorkspaceModalLayerUncached(
       cols,
       rows,
       tab: wm.tab,
-      permissionMode: s.activeModeOverride ?? s.client.getState().permissionMode,
+      level: getCurrentAutonomyLevel(s),
       rules: wm.rules,
       neverRun: wm.neverRun,
       exposures: wm.exposures,

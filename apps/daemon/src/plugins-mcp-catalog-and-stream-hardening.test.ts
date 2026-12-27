@@ -911,6 +911,10 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
         },
       ]);
       const seqBefore = Math.max(0, (committed[0]?.seq ?? 1) - 1);
+      // One the device may see, right after it: once that is read, the other would have come
+      daemon.sink.commit([
+        { event: { type: 'project.upserted', project: { id: 'read-up-to-here', name: 'READ_UP_TO_HERE', path: dir, createdAt: 1, updatedAt: 1 } } },
+      ]);
       const sseController = new AbortController();
       const replayResp = await fetch(`${daemon.url}/api/events?sinceSeq=${seqBefore}`, {
         headers: { Authorization: `Bearer ${devToken}`, Origin: daemon.url },
@@ -918,10 +922,16 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
       });
       expect(replayResp.status).toBe(200);
       const reader = replayResp.body!.getReader();
-      const firstChunk = await reader.read();
+      const decoder = new TextDecoder();
+      let sseText = '';
+      while (!sseText.includes('READ_UP_TO_HERE')) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        sseText += decoder.decode(chunk.value, { stream: true });
+      }
       sseController.abort();
       await reader.cancel().catch(() => {});
-      const sseText = new TextDecoder().decode(firstChunk.value ?? new Uint8Array());
+      expect(sseText).toContain('READ_UP_TO_HERE');
       expect(sseText).not.toContain('TOP_SECRET_OWNER_TERMINAL_OUTPUT');
       expect(sseText).not.toContain('pty.output');
 

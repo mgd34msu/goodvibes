@@ -576,8 +576,13 @@ describe('Daemon integration wiring regressions', () => {
         });
         expect(sseRes.status).toBe(200);
         const reader = sseRes.body!.getReader();
-        const firstChunk = await reader.read();
-        const sseText = new TextDecoder().decode(firstChunk.value);
+        const decoder = new TextDecoder();
+        let sseText = '';
+        while (!sseText.includes('"$ids"')) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          sseText += decoder.decode(chunk.value, { stream: true });
+        }
         sseAbort.abort();
         expect(sseText).toContain('event: snapshot');
         expect(sseText).toContain('"$ids"');

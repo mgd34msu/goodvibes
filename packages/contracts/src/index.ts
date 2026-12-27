@@ -42,6 +42,7 @@ import { ReplyDivisionSchema, SessionNoteSchema, WorkflowRunViewSchema } from '.
 
 export * from './branch-names.ts';
 export * from './changing-lists.ts';
+export * from './code-fence.ts';
 export * from './command-line.ts';
 export * from './connections.ts';
 export * from './decision-model.ts';
@@ -98,6 +99,7 @@ export {
   noteAfter,
   placesOfOlderKeys,
   readEntered,
+  savedServerAddress,
   signInFor,
   usableKey,
   whyNotSent,

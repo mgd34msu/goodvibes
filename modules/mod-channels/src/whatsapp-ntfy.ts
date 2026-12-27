@@ -6,12 +6,13 @@ import {
   readBoundedJsonStrict,
   requestUntilSilent,
   resolveSafePublicDestination,
+  SILENCE_MS,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
 import type { Sent } from './outgoing.ts';
 import { whatsAppSaid, type Said } from './arrived-files.ts';
-import { lookedUp, movedText, refusalOf } from './refusals.ts';
+import { errorText, LISTEN_SENTENCES, lookedUp, movedText, refusalOf } from './refusals.ts';
 
 export const MAX_NTFY_LINE_BUFFER_CHARS = 256 * 1024;
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -307,14 +308,15 @@ export class NtfySubscriber {
       readonly fetchImpl?: typeof fetch | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly reconnectDelayMs?: number | undefined;
-      readonly connectTimeoutMs?: number | undefined;
       readonly idleTimeoutMs?: number | undefined;
       /** From when on ntfy sends what it has kept, in seconds, each time the stream begins; without it only what is new. */
       readonly since?: (() => number | undefined) | undefined;
       /** The stream has begun, at this time of the ntfy server in seconds. */
       readonly onOpen?: ((time: number) => void) | undefined;
       /** The server no longer lets it in, and it has given up. */
-      readonly onRefused?: (() => void) | undefined;
+      readonly onRefused?: ((why: string) => void) | undefined;
+      /** The stream could not begin again, and is tried again. */
+      readonly onTrouble?: ((why: string) => void) | undefined;
       readonly onMessage: (ev: NtfyInboundEvent) => void;
     },
   ) {}
@@ -347,17 +349,9 @@ export class NtfySubscriber {
     if (this.stopped || gen !== this.startGen) return null;
     const ac = new AbortController();
     this.abort = ac;
-    const connectTimeoutMs =
-      typeof this.options.connectTimeoutMs === 'number'
-      && Number.isFinite(this.options.connectTimeoutMs)
-      && this.options.connectTimeoutMs > 0
-        ? this.options.connectTimeoutMs
-        : 15_000;
-    let timedOut = false;
-    const connectTimer = setTimeout(() => {
-      timedOut = true;
-      try { ac.abort(new Error(`ntfy stream connect/header timeout after ${connectTimeoutMs}ms`)); } catch { /* ignore */ }
-    }, connectTimeoutMs);
+    // How long the stream may be quiet later is another question: ntfy says something in it from time to time.
+    const silence = new DOMException('ntfy did not answer for a minute', 'TimeoutError');
+    const connectTimer = setTimeout(() => ac.abort(silence), SILENCE_MS);
     unrefTimer(connectTimer);
     const headers: Record<string, string> = {};
     if (accessToken) headers['authorization'] = `Bearer ${accessToken}`;
@@ -376,23 +370,20 @@ export class NtfySubscriber {
       } else {
         resp = await fetchImpl(dest.url.toString(), { redirect: 'error', headers, signal: ac.signal });
       }
-    } catch (err) {
-      if (timedOut) {
-        throw new Error(`ntfy did not answer within ${connectTimeoutMs / 1000} seconds.`);
+      if (this.stopped || gen !== this.startGen) {
+        await resp.body?.cancel().catch(() => {});
+        return null;
       }
-      throw err;
+      if (!resp.ok || !resp.body) {
+        const { text } = await refusalOf('ntfy', resp, {}, LISTEN_SENTENCES);
+        throw resp.status === 401 || resp.status === 403 ? new NtfyFatalAuthError(text) : new Error(text);
+      }
+      return resp;
+    } catch (err) {
+      throw ac.signal.reason === silence ? silence : err;
     } finally {
       clearTimeout(connectTimer);
     }
-    if (this.stopped || gen !== this.startGen) {
-      await resp.body?.cancel().catch(() => {});
-      return null;
-    }
-    if (!resp.ok || !resp.body) {
-      const { text } = await refusalOf('ntfy', resp);
-      throw resp.status === 401 || resp.status === 403 ? new NtfyFatalAuthError(text) : new Error(text);
-    }
-    return resp;
   }
 
   private clearIdleTimer(): void {
@@ -530,10 +521,12 @@ export class NtfySubscriber {
         .catch((err) => {
           if (err instanceof NtfyFatalAuthError) {
             this.stopped = true;
-            this.options.onRefused?.();
+            this.options.onRefused?.(err.message);
             return;
           }
-          if (!this.stopped && gen === this.startGen) this.scheduleReconnect();
+          if (this.stopped || gen !== this.startGen) return;
+          this.options.onTrouble?.(errorText('ntfy', err));
+          this.scheduleReconnect();
         });
     }, delay);
     unrefTimer(this.reconnectTimer);

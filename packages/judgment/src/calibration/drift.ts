@@ -67,18 +67,20 @@ function clamp01(value: number): number {
   return value < 0 ? 0 : value > 1 ? 1 : value;
 }
 
-function compareTimestamps(a: string, b: string): number {
-  const ta = Date.parse(a);
-  const tb = Date.parse(b);
-  const aValid = Number.isFinite(ta);
-  const bValid = Number.isFinite(tb);
-  if (aValid && bValid) {
-    if (ta !== tb) return ta - tb;
-    return a < b ? -1 : a > b ? 1 : 0;
-  }
-  if (aValid) return -1;
-  if (bValid) return 1;
-  return a < b ? -1 : a > b ? 1 : 0;
+/** A time as it was written, and read once: a long log is sorted by it. */
+interface Moment {
+  readonly at: string;
+  readonly ms: number;
+}
+
+const momentOf = (at: string): Moment => ({ at, ms: Date.parse(at) });
+
+function compareMoments(a: Moment, b: Moment): number {
+  const aValid = Number.isFinite(a.ms);
+  const bValid = Number.isFinite(b.ms);
+  if (aValid !== bValid) return aValid ? -1 : 1;
+  if (aValid && a.ms !== b.ms) return a.ms - b.ms;
+  return a.at < b.at ? -1 : a.at > b.at ? 1 : 0;
 }
 
 function assertUnitThreshold(name: string, value: number): number {
@@ -151,6 +153,67 @@ export function computeBrierScore(checks: readonly FixtureCheck[]): number | nul
   return sumSq / checks.length;
 }
 
+interface BatteryCounts {
+  calls: number;
+  /** With the time of their decision, in the order the entries came. */
+  readonly checks: { readonly when: Moment; readonly checks: readonly FixtureCheck[] }[];
+  readonly requestedModels: Set<string>;
+  readonly observedModels: Set<string>;
+  readonly baselineModels: Set<string>;
+  readonly aliasToObserved: Map<string, { readonly requested: string; readonly models: Set<string>; first: Moment }>;
+}
+
+/** What the drift is worked out from: small beside the entries, so that a long log is counted without holding it. */
+export interface StatisticalDriftCounts {
+  readonly byBattery: Map<string, BatteryCounts>;
+  readonly observedModels: Set<string>;
+}
+
+export const noStatisticalDriftCounts = (): StatisticalDriftCounts => ({ byBattery: new Map(), observedModels: new Set() });
+
+/** Adds one entry; they may come in any order. */
+export function countForStatisticalDrift({ byBattery, observedModels }: StatisticalDriftCounts, entry: DecisionEntry): void {
+  if (entry.status !== 'answered') return;
+  const battery = entry.context.battery ?? UNNAMED_BATTERY;
+  let acc = byBattery.get(battery);
+  if (!acc) {
+    acc = {
+      calls: 0,
+      checks: [],
+      requestedModels: new Set(),
+      observedModels: new Set(),
+      baselineModels: new Set(),
+      aliasToObserved: new Map(),
+    };
+    byBattery.set(battery, acc);
+  }
+  const when = momentOf(entry.at);
+  acc.calls += 1;
+  acc.requestedModels.add(entry.requestedModel);
+  acc.observedModels.add(entry.model);
+  observedModels.add(entry.model);
+
+  // What can drift is one configured target, so the entry is filed under the target that answered it: a
+  // fallback's answer is a different model by design, not the same one having changed.
+  const answeredBy = entry.lineage?.attempts.findLast((attempt) => attempt.outcome === 'answered');
+  const aliasKey = answeredBy
+    ? `${answeredBy.endpointIndex}|${answeredBy.endpointKind}|${answeredBy.requestedModel}`
+    : entry.requestedModel;
+  let resolvedForAlias = acc.aliasToObserved.get(aliasKey);
+  if (!resolvedForAlias) {
+    resolvedForAlias = { requested: answeredBy?.requestedModel ?? entry.requestedModel, models: new Set(), first: when };
+    acc.aliasToObserved.set(aliasKey, resolvedForAlias);
+  } else if (compareMoments(when, resolvedForAlias.first) < 0) {
+    resolvedForAlias.first = when;
+  }
+  resolvedForAlias.models.add(entry.model);
+  // The calibrated baseline is the primary's: only its answers (and entries with no lineage) are held to it.
+  if (!answeredBy || answeredBy.endpointIndex === 0) acc.baselineModels.add(entry.model);
+
+  const truth = truthOf(entry);
+  if (truth && truth.checks.length > 0) acc.checks.push({ when, checks: truth.checks });
+}
+
 /**
  * Computes online statistical drift over decision log entries:
  * - Rolling accuracy (overall + earlier half vs recent half)
@@ -163,6 +226,16 @@ export function computeStatisticalDrift(
   entries: readonly DecisionEntry[],
   options: StatisticalDriftOptions = {},
 ): StatisticalDriftReport {
+  const counts = noStatisticalDriftCounts();
+  for (const entry of entries) countForStatisticalDrift(counts, entry);
+  return statisticalDriftOf(counts, options);
+}
+
+/** The same for entries that are counted already. */
+export function statisticalDriftOf(
+  { byBattery, observedModels: allObservedModels }: StatisticalDriftCounts,
+  options: StatisticalDriftOptions = {},
+): StatisticalDriftReport {
   const eceThreshold = assertUnitThreshold('eceAlertThreshold', options.eceAlertThreshold ?? DEFAULT_ECE_THRESHOLD);
   const brierThreshold = assertUnitThreshold('brierAlertThreshold', options.brierAlertThreshold ?? DEFAULT_BRIER_THRESHOLD);
   const dropThreshold = assertUnitThreshold('accuracyDropThreshold', options.accuracyDropThreshold ?? DEFAULT_ACCURACY_DROP_THRESHOLD);
@@ -172,68 +245,13 @@ export function computeStatisticalDrift(
     ? new Set(options.expectedModels)
     : undefined;
 
-  // Sort chronologically oldest-first using parsed epoch time (with deterministic lexical fallback)
-  // so rolling splits compare earlier vs recent accurately across timezone offsets and fractional seconds.
-  const ordered = [...entries].sort((a, b) => compareTimestamps(a.at, b.at));
-
-  interface BatteryAccumulator {
-    calls: number;
-    checks: FixtureCheck[];
-    requestedModels: Set<string>;
-    observedModels: Set<string>;
-    baselineModels: Set<string>;
-    aliasToObserved: Map<string, { readonly requested: string; readonly models: Set<string> }>;
-  }
-
-  const byBattery = new Map<string, BatteryAccumulator>();
-  const allObservedModels = new Set<string>();
-
-  for (const entry of ordered) {
-    if (entry.status !== 'answered') continue;
-    const battery = entry.context.battery ?? UNNAMED_BATTERY;
-    let acc = byBattery.get(battery);
-    if (!acc) {
-      acc = {
-        calls: 0,
-        checks: [],
-        requestedModels: new Set(),
-        observedModels: new Set(),
-        baselineModels: new Set(),
-        aliasToObserved: new Map(),
-      };
-      byBattery.set(battery, acc);
-    }
-    acc.calls += 1;
-    acc.requestedModels.add(entry.requestedModel);
-    acc.observedModels.add(entry.model);
-    allObservedModels.add(entry.model);
-
-    // What can drift is one configured target, so the entry is filed under the target that answered it: a
-    // fallback's answer is a different model by design, not the same one having changed.
-    const answeredBy = entry.lineage?.attempts.findLast((attempt) => attempt.outcome === 'answered');
-    const aliasKey = answeredBy
-      ? `${answeredBy.endpointIndex}|${answeredBy.endpointKind}|${answeredBy.requestedModel}`
-      : entry.requestedModel;
-    let resolvedForAlias = acc.aliasToObserved.get(aliasKey);
-    if (!resolvedForAlias) {
-      resolvedForAlias = { requested: answeredBy?.requestedModel ?? entry.requestedModel, models: new Set() };
-      acc.aliasToObserved.set(aliasKey, resolvedForAlias);
-    }
-    resolvedForAlias.models.add(entry.model);
-    // The calibrated baseline is the primary's: only its answers (and entries with no lineage) are held to it.
-    if (!answeredBy || answeredBy.endpointIndex === 0) acc.baselineModels.add(entry.model);
-
-    const truth = truthOf(entry);
-    if (truth && truth.checks.length > 0) {
-      acc.checks.push(...truth.checks);
-    }
-  }
-
   const batteries: BatteryStatisticalDrift[] = [];
   const allFindings: StatisticalDriftFinding[] = [];
 
   for (const [battery, acc] of [...byBattery.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-    const checks = acc.checks;
+    // Chronologically, oldest first, by parsed epoch time (with deterministic lexical fallback), so that
+    // rolling splits compare earlier vs recent accurately across timezone offsets and fractional seconds.
+    const checks = acc.checks.toSorted((a, b) => compareMoments(a.when, b.when)).flatMap((one) => one.checks);
     const truthChecks = checks.length;
     const rollingAccuracy = truthChecks === 0
       ? null
@@ -257,7 +275,7 @@ export function computeStatisticalDrift(
 
     // 1. Model-alias version shift detection
     let modelAliasShift = false;
-    for (const { requested, models } of acc.aliasToObserved.values()) {
+    for (const { requested, models } of [...acc.aliasToObserved.values()].sort((a, b) => compareMoments(a.first, b.first))) {
       if (models.size > 1) {
         modelAliasShift = true;
         const versions = [...models].sort();

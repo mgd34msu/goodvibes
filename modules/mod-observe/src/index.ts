@@ -5,11 +5,13 @@ import { z } from 'zod';
 import {
   cantBeRead, defineModule, firstChars, hasLineBreak, isAtServerOf, KEEPS_NO_KEYS, type GoodVibesModule, type KeyPlaces,
 } from '@goodvibes/contracts';
+import { DECISIONS_KEPT_DAYS } from '@goodvibes/contracts/decision-model';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { DecisionLog } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { platformDecisionRegistry } from '@goodvibes/policy';
 import { redactLogText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
+import { Pace } from '@goodvibes/sandbox';
 import {
   clampTokenCount,
   MAX_RECORDED_COST_USD,
@@ -21,7 +23,9 @@ import {
 import {
   computeJudgmentAccuracy,
   computeJudgmentDrift,
+  forEachLogged,
   JudgmentVolumeMonitor,
+  LoggedDecisions,
   validateVolumeBudgets,
   type DriftWindowOptions,
   type JudgmentAccuracySummary,
@@ -121,6 +125,8 @@ function safeParseAttributes(raw: string | null | undefined): Record<string, str
 
 const MAX_OBSERVE_EPOCH_MS = 8_640_000_000_000_000;
 const MAX_DRIFT_WINDOW_MS = 365 * 86_400_000;
+/** Of what is older, only the decisions the user answered are there, and they would say nothing about the others. */
+const DECISIONS_KEPT_HOURS = DECISIONS_KEPT_DAYS * 24;
 
 function normalizeFiniteTimestampMs(value: number, fallbackMs: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallbackMs;
@@ -147,8 +153,9 @@ export class ObserveService {
     budgets: [],
     intervalMs: 60_000,
     windowMs: 3_600_000,
-    limit: 10_000,
   };
+  /** The two tables of a screen ask at the same time, and are worked out from the same decisions. */
+  private readonly decisionsBeingRead = new Map<number, Promise<LoggedDecisions>>();
 
   constructor(
     private readonly db: Database,
@@ -242,9 +249,9 @@ export class ObserveService {
 
   private loadVolumeSettings(): JudgmentVolumeMonitorSettings | undefined {
     const row = this.db.query<
-      { enabled: number; budgets_json: string; interval_ms: number; window_ms: number; row_limit: number },
+      { enabled: number; budgets_json: string; interval_ms: number; window_ms: number },
       []
-    >('SELECT * FROM mod_observe_volume_budgets WHERE id = 1').get();
+    >('SELECT enabled, budgets_json, interval_ms, window_ms FROM mod_observe_volume_budgets WHERE id = 1').get();
     if (!row) return undefined;
     const budgets: JudgmentVolumeBudget[] = [];
     let corrupted = false;
@@ -266,13 +273,11 @@ export class ObserveService {
     }
     const intervalMs = clampObserveInt(row.interval_ms, 60_000, 1_000, 86_400_000);
     const windowMs = clampObserveInt(row.window_ms, 3_600_000, 1_000, 30 * 86_400_000);
-    const limit = clampObserveInt(row.row_limit, 10_000, 1, 100_000);
     return {
       enabled: row.enabled === 1 && !(corrupted && budgets.length === 0),
       budgets,
       intervalMs,
       windowMs,
-      limit,
     };
   }
 
@@ -619,16 +624,24 @@ export class ObserveService {
 
   // ---- Judgment Accuracy, Drift & Volume Monitors ----
 
-  private queryDecisionEntries(windowHours = 168, limit = 5_000) {
-    const effectiveLimit = clampObserveInt(limit, 5_000, 1, 20_000);
+  private readDecisions(windowHours: number): Promise<LoggedDecisions> {
+    const hours = clampObserveInt(windowHours, 168, 1, DECISIONS_KEPT_HOURS);
+    let reading = this.decisionsBeingRead.get(hours);
+    if (!reading) {
+      reading = this.readDecisionsOf(hours).finally(() => this.decisionsBeingRead.delete(hours));
+      this.decisionsBeingRead.set(hours, reading);
+    }
+    return reading;
+  }
+
+  private async readDecisionsOf(hours: number): Promise<LoggedDecisions> {
+    const decisions = new LoggedDecisions();
     const log = this.getDecisionLog?.();
-    if (!log) return { entries: [], truncated: false, entryLimit: effectiveLimit };
-    const hours = clampObserveInt(windowHours, 168, 1, 8760);
-    const since = new Date(Date.now() - hours * 3_600_000).toISOString();
-    const fetched = log.query({ since, limit: effectiveLimit + 1 });
-    const truncated = fetched.length > effectiveLimit;
-    const entries = truncated ? fetched.slice(0, effectiveLimit) : fetched;
-    return { entries, truncated, entryLimit: effectiveLimit };
+    if (log) {
+      const since = new Date(Date.now() - hours * 3_600_000).toISOString();
+      await forEachLogged((page) => log.query(page), { since }, new Pace(), (entry) => decisions.add(entry));
+    }
+    return decisions;
   }
 
   private getRegistryFloors(): Map<string, number> {
@@ -639,18 +652,11 @@ export class ObserveService {
     return map;
   }
 
-  judgmentAccuracy(windowHours = 168): JudgmentAccuracySummary {
-    const { entries, truncated, entryLimit } = this.queryDecisionEntries(windowHours);
-    const summary = computeJudgmentAccuracy(entries, this.getRegistryFloors());
-    return {
-      ...summary,
-      truncated,
-      entryLimit,
-    };
+  async judgmentAccuracy(windowHours = 168): Promise<JudgmentAccuracySummary> {
+    return computeJudgmentAccuracy(await this.readDecisions(windowHours), this.getRegistryFloors());
   }
 
-  judgmentDrift(windowHours = 168, options?: DriftWindowOptions): JudgmentDriftSummary {
-    const { entries, truncated, entryLimit } = this.queryDecisionEntries(windowHours);
+  async judgmentDrift(windowHours = 168, options?: DriftWindowOptions): Promise<JudgmentDriftSummary> {
     const mergedFloors = this.getRegistryFloors();
     const callerFloors = options?.statistical?.accuracyFloors;
     if (callerFloors instanceof Map) {
@@ -669,12 +675,7 @@ export class ObserveService {
         accuracyFloors: mergedFloors,
       },
     };
-    const drift = computeJudgmentDrift(entries, mergedOptions);
-    return {
-      ...drift,
-      truncated,
-      entryLimit,
-    };
+    return computeJudgmentDrift(await this.readDecisions(windowHours), mergedOptions);
   }
 
   configureVolumeMonitor(patch: JudgmentVolumeMonitorSettingsPatch): JudgmentVolumeMonitorSettings {
@@ -689,27 +690,25 @@ export class ObserveService {
       budgets: patch.budgets ?? this.volumeSettings.budgets,
       intervalMs: clampObserveInt(patch.intervalMs, this.volumeSettings.intervalMs, 1_000, 86_400_000),
       windowMs: clampObserveInt(patch.windowMs, this.volumeSettings.windowMs, 1_000, 30 * 86_400_000),
-      limit: clampObserveInt(patch.limit, this.volumeSettings.limit, 1, 100_000),
     };
     this.db.query(`
       INSERT OR REPLACE INTO mod_observe_volume_budgets
-      (id, enabled, budgets_json, interval_ms, window_ms, row_limit)
-      VALUES (1, ?, ?, ?, ?, ?)
+      (id, enabled, budgets_json, interval_ms, window_ms)
+      VALUES (1, ?, ?, ?, ?)
     `).run(
       this.volumeSettings.enabled ? 1 : 0,
       JSON.stringify(this.volumeSettings.budgets),
       this.volumeSettings.intervalMs,
       this.volumeSettings.windowMs,
-      this.volumeSettings.limit,
     );
     this.syncVolumeMonitor();
     return this.volumeSettings;
   }
 
-  checkJudgmentVolume(): {
+  async checkJudgmentVolume(): Promise<{
     readonly alert: JudgmentVolumeAlert;
     readonly settings: JudgmentVolumeMonitorSettings;
-  } {
+  }> {
     if (this.disposed) {
       return {
         alert: { kind: 'unavailable', reason: 'ObserveServiceDisposed' },
@@ -723,8 +722,8 @@ export class ObserveService {
         settings: this.volumeSettings,
       };
     }
-    const alert = this.volumeMonitor.check();
-    return { alert, settings: this.volumeSettings };
+    const settings = this.volumeSettings;
+    return { alert: await this.volumeMonitor.check(), settings };
   }
 
   dispose(): void {
@@ -886,7 +885,7 @@ export function createObserveModule(
         method: 'observe.judgment.accuracy',
         riskClass: 'read',
         description: 'Work out how often the decision model was right, and how sure it was',
-        inputSchema: z.object({ windowHours: z.number().int().min(1).max(8760).optional() }).optional(),
+        inputSchema: z.object({ windowHours: z.number().int().min(1).max(DECISIONS_KEPT_HOURS).optional() }).optional(),
         handler: async (p) => requireActiveSvc().judgmentAccuracy(p?.windowHours ?? 168),
       });
       ctx.registerRpc({
@@ -894,8 +893,8 @@ export function createObserveModule(
         riskClass: 'read',
         description: 'Tell whether the decision model answers differently than it used to',
         inputSchema: z.object({
-          windowHours: z.number().int().min(1).max(8760).optional(),
-          windowMs: z.number().int().min(1_000).max(MAX_DRIFT_WINDOW_MS).optional(),
+          windowHours: z.number().int().min(1).max(DECISIONS_KEPT_HOURS).optional(),
+          windowMs:z.number().int().min(1_000).max(MAX_DRIFT_WINDOW_MS).optional(),
           windows: z.number().int().min(1).max(365).optional(),
           minReadings: z.number().int().min(1).max(1_000).optional(),
           accuracyFloors: z.record(z.string(), z.number().finite().min(0).max(1)).optional(),
@@ -925,10 +924,9 @@ export function createObserveModule(
         description: 'Set from how many decisions on you are told, and how often this is looked at',
         inputSchema: z.object({
           enabled: z.boolean().optional(),
-          budgets: z.array(volumeBudgetSchema).max(100).optional(),
+          budgets: z.array(volumeBudgetSchema).optional(),
           intervalMs: z.number().int().min(1_000).max(86_400_000).optional(),
           windowMs: z.number().int().min(1_000).max(30 * 86_400_000).optional(),
-          limit: z.number().int().min(1).max(100_000).optional(),
         }),
         handler: async (p) => ({ settings: requireActiveSvc().configureVolumeMonitor(p) }),
       });

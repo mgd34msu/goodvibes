@@ -20,6 +20,9 @@ export interface SavedKeys {
 
 export const GITHUB_COM: GitHubServer = { apiBaseUrl: 'https://api.github.com', ownHost: undefined };
 
+/** Where it takes one question about many things. */
+export const questionAddress = ({ apiBaseUrl }: GitHubServer): string => `${apiBaseUrl.replace(/\/v3$/, '')}/graphql`;
+
 const ADDRESS = 'GITHUB_API_BASE';
 
 /** Takes an address as it stands in the browser, and the one for programs as well. */

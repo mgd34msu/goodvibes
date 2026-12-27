@@ -45,6 +45,15 @@ export async function moveBoardCard(call: ProgramRpcCall, card: BoardCard, statu
   }));
 }
 
+/** Rewords a card. `card` is as the user last saw it. */
+export async function editBoardCard(call: ProgramRpcCall, card: BoardCard, text: { readonly title: string; readonly description: string }): Promise<BoardCard> {
+  return cardOf(await call('kanban.cards.edit', { cardId: card.id, expectedVersion: card.version, ...text }));
+}
+
+export async function deleteBoardCard(call: ProgramRpcCall, card: BoardCard): Promise<void> {
+  await call('kanban.cards.delete', { cardId: card.id });
+}
+
 /** Takes a card for a while. */
 export async function takeBoardCard(call: ProgramRpcCall, card: BoardCard): Promise<BoardCard> {
   return cardOf(await call('kanban.cards.claim', {

@@ -5,12 +5,15 @@ import {
   CONNECTION_FORMAT_NAMES,
   connectionKeyLine,
   connectionStateLine,
+  getAutonomyLevelSpec,
   isMcpServerConnected,
   isMcpServerLeaving,
   isSigningIn,
   isSignInOver,
   KEEPS_CONVERSATIONS,
   keyHoldLine,
+  keyInEnvironmentNote,
+  keyPlaceLine,
   mcpLeftOutToolsLine,
   mcpServerNeedLabel,
   mcpServerNextLine,
@@ -23,11 +26,14 @@ import {
   programServerNote,
   programSetupAction,
   programVersionLine,
+  providerKeyLine,
   providerSettingLine,
   toolCountText,
   updateForTerminal,
+  type AutonomyLevel,
   type Connection,
   type KeyHold,
+  type KeyPlace,
   type McpServerStanding,
   type McpServerVariable,
   type ProgramAccountStatus,
@@ -49,11 +55,14 @@ import {
   beginModal,
   clipText,
   drawList,
+  drawNarrowList,
+  drawPills,
   drawTabs,
   finishModal,
   firstLines,
   fitModalPresetHeight,
   inset,
+  INSET_PAD_X,
   insetLines,
   resolveKitTokens,
   scrollCountText,
@@ -69,7 +78,7 @@ import {
 import type { TuiThemeTokens } from '../themes.ts';
 import { sanitizeModalInput } from './layout.ts';
 import { dayOrTime } from './mail.ts';
-import { failedNotice, NOT_LOADED, noticeLine } from './notice.ts';
+import { failedNotice, NOT_LOADED, noticeLine, putNarrowNotice } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 5. Two-Column MCP Workspace Modal
@@ -185,14 +194,8 @@ export function buildMcpWorkspaceModal(input: {
         const p = inset(frame.canvas, frame.l, cardTop, innerW, cardH);
         insetLines(frame.canvas, p, p.l, p.top, [notice]);
       } else {
-        const noticeRow = Math.min(frame.bottom, formBottom + 1);
-        const wrapped = wrapLines(notice.text, innerW);
-        let y = noticeRow;
-        for (const wl of wrapped) {
-          if (y > frame.bottom) break;
-          frame.canvas.put(frame.l, y, clipText(wl, innerW), notice.style);
-          y += 1;
-        }
+        firstLines(notice.text, innerW, frame.bottom - formBottom)
+          .forEach((line, at) => frame.canvas.put(frame.l, formBottom + 1 + at, line, notice.style));
       }
     }
     return finishModal(frame);
@@ -398,6 +401,8 @@ export interface ProviderModalEntry {
   /** What it needs beside its key. */
   readonly settings?: readonly ProviderSetting[] | undefined;
   readonly access?: ProviderAccess | undefined;
+  /** Where its key is. */
+  readonly keyPlace?: KeyPlace | undefined;
   readonly localOnly?: boolean | undefined;
   readonly subscriptionProvider?: SubscriptionAuthKind | undefined;
   readonly program?: ProgramAccountEntry | undefined;
@@ -711,31 +716,23 @@ export function buildProvidersModal(input: {
   });
 
   searchRow(frame, frame.top, input.query, 'Search providers', `${foundCount} ${foundCount === 1 ? 'provider' : 'providers'}`);
-  if (frame.top + 2 <= frame.bottom) {
-    drawTabs(
-      frame.canvas,
-      frame.l,
-      frame.top + 2,
-      [
-        { id: 'pfilt:all', label: `all (${providerCount})`, active: input.filter === 'all' },
-        { id: 'pfilt:subscriptions', label: `subscriptions (${subCount})`, active: input.filter === 'subscriptions' },
-        { id: 'pfilt:configured', label: `ready (${configuredCount})`, active: input.filter === 'configured' },
-        { id: 'pfilt:unconfigured', label: `not ready (${providerCount - configuredCount})`, active: input.filter === 'unconfigured' },
-        { id: 'prefresh', label: input.refreshing ? '⟳ loading' : '↻ load again', active: Boolean(input.refreshing) },
-      ],
-      frame.r,
-    );
-  }
-
-  const bodyTop = frame.top + 4;
+  const bodyTop = 1 + drawPills(frame.canvas, frame.top + 2, frame.l, frame.r, [[
+    { id: 'pfilt:all', label: `all (${providerCount})`, active: input.filter === 'all' },
+    { id: 'pfilt:subscriptions', label: `subscriptions (${subCount})`, active: input.filter === 'subscriptions' },
+    { id: 'pfilt:configured', label: `ready (${configuredCount})`, active: input.filter === 'configured' },
+    { id: 'pfilt:unconfigured', label: `not ready (${providerCount - configuredCount})`, active: input.filter === 'unconfigured' },
+    { id: 'prefresh', label: input.refreshing ? '⟳ loading' : '↻ load again', active: Boolean(input.refreshing) },
+  ]]);
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   const keyTarget = input.setKeyTarget ?? focused;
   const buildSubmodeLines = (): InsetLine[] => {
     if (input.mode === 'set-key' && keyTarget) {
+      const { keyPlace } = input.providers.find(({ id }) => id === keyTarget.id) ?? {};
       return [
         { text: `Key for ${keyTarget.displayName ?? keyTarget.id}`, style: { fg: tokens.text, bold: true } },
         { text: '', typed: typedHidden(input.keyDraft, input.cursor), style: { fg: tokens.text } },
         { text: 'It is kept encrypted on this computer.', style: { fg: tokens.textFaint } },
+        ...(keyPlace?.isVariable ? [{ text: providerKeyLine({ keyPlace }, keyTarget.apiKeyEnv ?? ''), style: { fg: tokens.warning } }] : []),
       ];
     }
     if (input.mode === 'sign-in' && input.programSignIn) {
@@ -750,19 +747,16 @@ export function buildProvidersModal(input: {
           ...(oi.userCode ? [{ text: `Code: ${oi.userCode}`, style: { fg: tokens.success, bold: true } }] : []),
         ];
       }
-      const urlDisplay = oi.authorizationUrl
-        ? (oi.authorizationUrl.length > 84 ? `${oi.authorizationUrl.slice(0, 81)}…` : oi.authorizationUrl)
-        : '';
       return [
         { text: 'Sign in on the page that opened in your browser.', style: { fg: tokens.brand, bold: true } },
-        ...(urlDisplay ? [{ text: urlDisplay, style: { fg: tokens.textMuted } }] : []),
+        { text: 'Address or code:', typed: typedHidden(input.codeDraft ?? '', input.cursor), style: { fg: tokens.text } },
         {
           text: oi.localCallbackListening
             ? 'This window notices when you are done. If it does not, paste the address the browser ended on, and press Enter.'
             : 'Then paste the address the browser ended on, and press Enter.',
           style: { fg: tokens.textFaint },
         },
-        { text: 'Address or code:', typed: typedHidden(input.codeDraft ?? '', input.cursor), style: { fg: tokens.text } },
+        ...(oi.authorizationUrl ? [{ text: sanitizeDisplayText(oi.authorizationUrl), style: { fg: tokens.textMuted } }] : []),
       ];
     }
     return [];
@@ -812,10 +806,12 @@ export function buildProvidersModal(input: {
             ? 'You sign in with your ChatGPT account in a browser.'
             : 'You sign in with your GitHub account: with a code that you enter on a page of GitHub.',
           style: { fg: tokens.textMuted },
-        });
+        }, ...(focused.keyPlace?.isVariable ? [{ text: keyInEnvironmentNote(focused.keyPlace.name), style: { fg: tokens.textMuted } }] : []));
       } else if (focused.apiKeyEnv) {
         lines.push({
-          text: `The key can also be in the variable ${focused.apiKeyEnv}${focused.altApiKeyEnv ? ` or ${focused.altApiKeyEnv}` : ''}.`,
+          text: focused.keyPlace
+            ? `Key: ${keyPlaceLine(focused.keyPlace)}.`
+            : `The key can also be in the variable ${focused.apiKeyEnv}${focused.altApiKeyEnv ? ` or ${focused.altApiKeyEnv}` : ''}.`,
           style: { fg: tokens.textMuted },
         }, ...(focused.settings ?? []).map((setting) => ({
           text: sanitizeDisplayText(`${setting.label}: ${providerSettingLine(setting)}`),
@@ -853,13 +849,16 @@ export function buildProvidersModal(input: {
     const innerW = Math.max(1, frame.r - frame.l + 1);
     if (input.statusNotice && curTop <= frame.bottom) {
       const notice = noticeLine(input.statusNotice, tokens);
-      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
-      curTop += 1;
+      for (const line of firstLines(notice.text, innerW, Math.max(1, Math.floor((frame.bottom - curTop + 1) / 2)))) {
+        frame.canvas.put(frame.l, curTop, line, notice.style);
+        curTop += 1;
+      }
     }
     if (submodeLines.length > 0 && curTop <= frame.bottom) {
       const room = frame.bottom - curTop + 1;
+      const lineCount = submodeLines.reduce((count, { text, typed }) => count + wrapLines(text, Math.max(1, innerW - 2 * INSET_PAD_X)).length + (typed ? 1 : 0), 0);
       // The address of a sign-in page can take many rows.
-      const promptH = input.mode === 'sign-in' ? room : Math.min(Math.max(4, submodeLines.length + 2), room);
+      const promptH = input.mode === 'sign-in' ? room : Math.min(Math.max(4, lineCount + 2), room);
       const p = inset(frame.canvas, frame.l, curTop, innerW, promptH);
       insetLines(frame.canvas, p, p.l, p.top, submodeLines);
       const afterPromptTop = curTop + promptH + 1;
@@ -868,7 +867,12 @@ export function buildProvidersModal(input: {
         frame.hintRight = scrollCountText(res.above, res.below);
       }
     } else {
-      const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+      // There is no room for the details beside the list, so the row says where its key is.
+      const told = rows.map((row, at): KitRow => {
+        const keyPlace = filtered[at]?.keyPlace;
+        return keyPlace ? { ...row, desc: `${row.desc ?? ''} · ${keyPlaceLine(keyPlace)}` } : row;
+      });
+      const res = drawList(frame.canvas, { rows: told, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
       frame.hintRight = scrollCountText(res.above, res.below);
     }
   }
@@ -1040,21 +1044,17 @@ export function buildDriversModal(input: {
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
-    let curTop = frame.top;
+    let curTop = input.statusNotice ? putNarrowNotice(frame, frame.top, noticeLine(input.statusNotice, tokens)) : frame.top;
     const innerW = Math.max(1, frame.r - frame.l + 1);
-    if (input.statusNotice && curTop <= frame.bottom) {
-      const notice = noticeLine(input.statusNotice, tokens);
-      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
-      curTop += 1;
+    let left = Math.max(2, Math.floor((frame.bottom - curTop + 1) / 3));
+    for (const { text, style } of setupLines) {
+      for (const line of firstLines(text, innerW, Math.min(left, frame.bottom - curTop))) {
+        frame.canvas.put(frame.l, curTop, line, style);
+        curTop += 1;
+        left -= 1;
+      }
     }
-    // Two lines are enough for the version and what is being done about it.
-    for (const line of setupLines.slice(0, 2)) {
-      if (curTop >= frame.bottom) break;
-      frame.canvas.put(frame.l, curTop, clipText(line.text, innerW), line.style ?? {});
-      curTop += 1;
-    }
-    const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
-    frame.hintRight = scrollCountText(res.above, res.below);
+    drawNarrowList(frame, rows, curTop);
   }
   return finishModal(frame);
 }
@@ -1077,6 +1077,9 @@ export interface NeverRunEntry {
   readonly label?: string | undefined;
 }
 
+/** The name it was given. Without one the service makes one of the pattern, which stands beside it already. */
+const nameOfNeverRun = ({ pattern, label }: NeverRunEntry): string | undefined => (label?.includes(`"${pattern}"`) ? undefined : label);
+
 export interface ExposureEntry {
   readonly surface: string;
   readonly origin: string;
@@ -1085,7 +1088,7 @@ export interface ExposureEntry {
 
 export function buildPermissionsModal(input: {
   readonly tab: PermissionsTab;
-  readonly permissionMode: string;
+  readonly level: AutonomyLevel;
   readonly rules: readonly PermissionRuleEntry[];
   readonly neverRun: readonly NeverRunEntry[];
   readonly exposures: readonly ExposureEntry[];
@@ -1133,7 +1136,7 @@ export function buildPermissionsModal(input: {
             mark: '✕',
             markFg: tokens.error,
             label: n.pattern,
-            desc: n.label,
+            desc: nameOfNeverRun(n),
             right: 'never runs',
             rightFg: tokens.error,
             selected: idx === clamped,
@@ -1173,7 +1176,7 @@ export function buildPermissionsModal(input: {
 
   const frame = beginModal(input.cols, input.rows, {
     title: 'Permissions',
-    sub: `mode: ${input.permissionMode}`,
+    sub: `autonomy: ${getAutonomyLevelSpec(input.level).label}`,
     hints,
     height: fitModalPresetHeight(input.rows, 'tall'),
     center: true,
@@ -1225,9 +1228,10 @@ export function buildPermissionsModal(input: {
     } else if (input.tab === 'never-run') {
       const n = input.neverRun[clamped];
       if (n) {
+        const name = nameOfNeverRun(n);
         lines.push(
           { text: n.pattern, style: { fg: tokens.error, bold: true } },
-          ...(n.label ? [{ text: n.label, style: { fg: tokens.textMuted } }] : []),
+          ...(name ? [{ text: name, style: { fg: tokens.textMuted } }] : []),
           { text: '' },
           { text: 'Press a to add another one, or d to remove it.', style: { fg: tokens.textFaint } },
         );
@@ -1253,13 +1257,8 @@ export function buildPermissionsModal(input: {
     }
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
-    let curTop = bodyTop;
+    const curTop = statusNotice ? putNarrowNotice(frame, bodyTop, noticeLine(statusNotice, tokens)) : bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);
-    if (statusNotice && curTop <= frame.bottom) {
-      const notice = noticeLine(statusNotice, tokens);
-      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
-      curTop += 1;
-    }
     if (input.addingNeverRun && curTop <= frame.bottom) {
       const promptLines: InsetLine[] = [
         { text: 'Command that never runs', style: { fg: tokens.brand, bold: true } },
@@ -1274,8 +1273,15 @@ export function buildPermissionsModal(input: {
         frame.hintRight = scrollCountText(res.above, res.below);
       }
     } else {
-      const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
-      frame.hintRight = scrollCountText(res.above, res.below);
+      const rule = input.tab === 'rules' ? input.rules[clamped] : undefined;
+      const never = input.tab === 'never-run' ? input.neverRun[clamped] : undefined;
+      const read = input.tab === 'exposure' ? input.exposures[clamped] : undefined;
+      drawNarrowList(frame, rows, curTop, {
+        text: rule ? `${rule.toolName}: ${ruleLine(rule)}`
+          : never ? [never.pattern, nameOfNeverRun(never)].filter(Boolean).join(' · ')
+          : read ? `${read.origin} · ${read.surface}` : '',
+        style: { fg: tokens.textMuted },
+      });
     }
   }
   return finishModal(frame);

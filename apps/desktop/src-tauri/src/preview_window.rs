@@ -1,7 +1,7 @@
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::discovery::is_valid_loopback_url;
-use crate::sanitize_notification_text;
+use crate::{sanitize_notification_text, tell_of_preview_window};
 
 pub const PREVIEW_WINDOW_LABEL: &str = "goodvibes-preview";
 
@@ -12,31 +12,18 @@ pub const PREVIEW_WINDOW_LABEL: &str = "goodvibes-preview";
 /// - Valid parsed `tauri::Url`
 pub fn validate_preview_window_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Preview window URL must not be empty".to_string());
-    }
-    if trimmed.chars().any(|c| {
-        c.is_control()
-            || c.is_whitespace()
-            || matches!(c, '"' | '\'' | '`' | '<' | '>' | '\\')
-    }) {
-        return Err("Preview window URL contains disallowed characters".to_string());
-    }
-    if !is_valid_loopback_url(trimmed, &["http://", "https://"]) {
-        return Err(
-            "Preview window URL must be a loopback http:// or https:// URL with an explicit port (127.0.0.1, localhost, or [::1]) without credentials"
-                .to_string(),
-        );
-    }
-    let parsed = tauri::Url::parse(trimmed)
-        .map_err(|e| format!("Invalid preview window URL: {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("Preview window URL must use http:// or https://".to_string());
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("Preview window URL must not contain credentials".to_string());
-    }
-    Ok(parsed.to_string())
+    let is_harmless = !trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '\\'));
+    tauri::Url::parse(trimmed)
+        .ok()
+        .filter(|url| is_harmless && url.username().is_empty() && url.password().is_none())
+        .filter(|_| is_valid_loopback_url(trimmed, &["http://", "https://"]))
+        .map(|url| url.to_string())
+        .ok_or_else(|| {
+            "The preview window shows pages of this computer only, at an address with a port, such as http://localhost:3000."
+                .to_string()
+        })
 }
 
 pub fn format_preview_window_title(title: Option<&str>) -> String {
@@ -55,15 +42,13 @@ pub(crate) fn open_preview_window_blocking(
     url: &str,
     title: Option<&str>,
 ) -> Result<String, String> {
+    let failed = |e: String| format!("The preview window could not be opened: {e}");
     let safe_url = validate_preview_window_url(url)?;
-    let parsed = tauri::Url::parse(&safe_url)
-        .map_err(|e| format!("Invalid preview window URL: {e}"))?;
+    let parsed = tauri::Url::parse(&safe_url).map_err(|e| failed(e.to_string()))?;
     let safe_title = format_preview_window_title(title);
 
     if let Some(existing) = app.get_webview_window(PREVIEW_WINDOW_LABEL) {
-        existing
-            .navigate(parsed)
-            .map_err(|e| format!("Failed navigating preview window: {e}"))?;
+        existing.navigate(parsed).map_err(|e| failed(e.to_string()))?;
         let _ = existing.set_title(&safe_title);
         let _ = existing.unminimize();
         let _ = existing.show();
@@ -76,9 +61,10 @@ pub(crate) fn open_preview_window_blocking(
         .inner_size(1120.0, 760.0)
         .min_inner_size(420.0, 360.0)
         .build()
-        .map_err(|e| format!("Failed creating preview window: {e}"))?;
+        .map_err(|e| failed(e.to_string()))?;
     let _ = win.show();
     let _ = win.set_focus();
+    tell_of_preview_window(app, true);
     Ok(PREVIEW_WINDOW_LABEL.to_string())
 }
 
@@ -88,6 +74,6 @@ pub(crate) fn close_preview_window_blocking(app: &tauri::AppHandle) -> Result<bo
     };
     existing
         .close()
-        .map_err(|e| format!("Failed closing preview window: {e}"))?;
+        .map_err(|e| format!("The preview window could not be closed: {e}"))?;
     Ok(true)
 }

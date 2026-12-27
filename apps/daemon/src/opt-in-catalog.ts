@@ -20,6 +20,7 @@ import {
   type RepositoryFinder,
   type SecretChanges,
 } from '@goodvibes/contracts';
+import { BOARD_WITHOUT_PROJECT } from '@goodvibes/contracts/board';
 import { GitHubForgeService } from '@goodvibes/forge-github';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
 import type { ReadApart } from '@goodvibes/kernel';
@@ -27,7 +28,7 @@ import type { BrowserController } from '@goodvibes/mod-browser';
 import type { ChannelInboundMessage, ChannelManager } from '@goodvibes/mod-channels';
 import type { ForgejoService } from '@goodvibes/forge-forgejo';
 import type { GitLabForgeService } from '@goodvibes/forge-gitlab';
-import type { CiCheckRun, CiRepairSessions, CiWatchService, CiWatchTarget, FailureVerdict, ForgeCheckFetcher, ReportedFailure } from '@goodvibes/mod-ci-watch';
+import type { CiCheckRun, CiForgeKind, CiRepairSessions, CiWatchService, CiWatchTarget, FailureVerdict, ForgeCheckFetcher, ReportedFailure } from '@goodvibes/mod-ci-watch';
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type {
@@ -35,6 +36,7 @@ import type {
   ContractEngine,
   ContractRunLauncherFn,
   ContractWorktreeProvisioner,
+  KanbanBoardStore,
 } from '@goodvibes/mod-contracts';
 import type { HookChainEngine } from '@goodvibes/mod-hooks';
 import type { KnowledgeGraphStore } from '@goodvibes/mod-knowledge';
@@ -529,6 +531,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly optInRuntimes?: DaemonOptInRuntimes | undefined;
   readonly getHostCeiling?: (() => PermissionMode) | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+  /** The same for logs, traces and support bundles, where the names of the user's own servers can be read. */
+  readonly getSecretsForLogs?: (() => readonly string[]) | undefined;
   readonly onScheduleDue?: ((schedule: ScheduleRecord, ctx?: ScheduleRunContext) => Promise<void> | void) | undefined;
   readonly getTimeZone?: (() => string | undefined) | undefined;
   readonly onWatcherChanges?: ((changes: readonly WatcherChange[]) => Promise<void> | void) | undefined;
@@ -887,6 +891,25 @@ export function createDefaultOptInCatalog(deps: {
     deps.exposure.record(info.sessionId, 'mcp', info.origin);
     deps.taintLedger?.recordRead(info.sessionId, 'mcp', info.origin, info.content);
   };
+  let board: KanbanBoardStore | null = null;
+  let knowledge: KnowledgeGraphStore | null = null;
+  /** The tasks that agents saved in the knowledge go onto the board, as soon as both modules are there. */
+  const moveSavedTasksToBoard = (): void => {
+    if (!board || !knowledge) return;
+    const toBoard = board;
+    try {
+      const projects = new Set(deps.listProjects?.().map(({ id }) => id));
+      knowledge.moveSavedTasks((id) => projects.has(id), (tasks) => toBoard.together(() => {
+        for (const { projectId = BOARD_WITHOUT_PROJECT, title, description, column, isFromOutside } of tasks) {
+          toBoard.createCard({
+            projectId, title, description, status: column, wipCap: Number.MAX_SAFE_INTEGER, tainted: isFromOutside, exposed: isFromOutside,
+          });
+        }
+      }));
+    } catch (err) {
+      console.error(`[goodvibes-daemon] The saved tasks could not be moved to the board: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
 
   const createLazyOptInModule = (
     manifest: ModuleManifest,
@@ -973,7 +996,11 @@ export function createDefaultOptInCatalog(deps: {
         getCallerPrincipal: deps.getCallerPrincipal,
         onUntrustedRead: recordUntrustedModuleRead,
         ...(deps.getEmbeddingProvider ? { embeddingProvider: deps.getEmbeddingProvider() } : {}),
-        onReady: deps.onKnowledgeReady,
+        onReady: (store) => {
+          deps.onKnowledgeReady?.(store);
+          knowledge = store;
+          moveSavedTasksToBoard();
+        },
         writeLarge: deps.writeLarge,
         writeInSteps: deps.writeInSteps,
         readApart: deps.readApart,
@@ -1059,6 +1086,7 @@ export function createDefaultOptInCatalog(deps: {
               ...(pl.webUrl ? { detailsUrl: pl.webUrl } : {}),
               ...(pl.mergeRequest !== undefined ? { mergeRequest: pl.mergeRequest } : {}),
               ...(pl.startedBy !== undefined ? { startedBy: pl.startedBy } : {}),
+              ...(pl.isLeftOver ? { isLeftOver: true as const } : {}),
             };
           });
         }
@@ -1111,6 +1139,10 @@ export function createDefaultOptInCatalog(deps: {
         await warmExternalSecrets();
         return (forge === 'github' ? githubForge : await forgejoService()).newestCommit(owner, repo, ref, prNumber);
       };
+      const askerOf = async (forge: CiForgeKind): Promise<string> => {
+        await warmExternalSecrets();
+        return (forge === 'github' ? githubForge : forge === 'gitlab' ? await gitlabService() : await forgejoService()).asker();
+      };
       return wrapModuleWithWarmSecrets(createCiWatchModule(
         () => new CiWatchService(
           githubForge,
@@ -1119,6 +1151,11 @@ export function createDefaultOptInCatalog(deps: {
             forgeCheckFetcher: multiForgeFetcher,
             meaningOfFailure,
             newestCommit,
+            marksOfBranches: async (owner, repo, branches) => {
+              await warmExternalSecrets();
+              return githubForge.marksOfBranches(owner, repo, branches);
+            },
+            askerOf,
             sessions: deps.ciRepairSessions,
             forgeAddresses: deps.forgeAddresses,
           },
@@ -2005,6 +2042,10 @@ export function createDefaultOptInCatalog(deps: {
         declaredSecrets: deps.getExtraSecrets,
         onReady: deps.onContractsReady,
         onBoardChanged: deps.onBoardChanged,
+        onBoardReady: (store) => {
+          board = store;
+          moveSavedTasksToBoard();
+        },
       });
     }),
     entry('mod-power', async () => {
@@ -2025,7 +2066,7 @@ export function createDefaultOptInCatalog(deps: {
       return wrapModuleWithWarmSecrets(createObserveModule(
         deps.db,
         {
-          getExtraSecrets: deps.getExtraSecrets,
+          getExtraSecrets: deps.getSecretsForLogs,
           decisionLog: deps.decisionLog,
           getOtlpAuthHeader: () => deps.secretResolver?.('OTEL_EXPORTER_OTLP_AUTH_HEADER'),
           getOtlpAuthHeaderAsync: () => resolveSecretAsync('OTEL_EXPORTER_OTLP_AUTH_HEADER'),

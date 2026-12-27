@@ -7,6 +7,7 @@ export const MOD_CI_WATCH_OWNED_TABLES = [
   'mod_ci_watch_targets',
   'mod_ci_continuations',
   'mod_ci_known_failures',
+  'mod_ci_watch_pauses',
 ] as const;
 
 export type CiUntrustedContentScreener = (
@@ -143,17 +144,18 @@ export function mapForgejoStatusToCiCheck(status: string): { readonly status: st
 export function publishCiWatchFleetEvent(ctx: ModuleContext, target: CiWatchTarget): void {
   try {
     const status =
-      target.lastStatus === 'failing'
-        ? 'error'
-        : target.lastStatus === 'passing'
-          ? 'done'
+      target.endedBy !== undefined || target.lastStatus === 'passing'
+        ? 'done'
+        : target.lastStatus === 'failing'
+          ? 'error'
           : 'running';
+    const state = target.endedBy === 'gone' ? 'branch gone' : target.endedBy === 'no-checks' ? 'no checks' : target.lastStatus;
     ctx.publishEvent?.({
       type: 'fleet.upserted',
       node: {
         id: CI_WATCH_NODE_PREFIX + target.id,
         kind: 'background-service',
-        label: `CI watch ${target.owner}/${target.repo}@${target.ref} (${target.lastStatus})`,
+        label: `CI watch ${target.owner}/${target.repo}@${target.ref} (${state})`,
         status,
         isBackgroundService: true,
         updatedAt: Date.now(),

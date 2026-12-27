@@ -1,3 +1,4 @@
+import type { KeyPlace } from '@goodvibes/contracts';
 import type { KeyHold } from '@goodvibes/contracts/key-hold';
 import type { ProviderAccess, ProviderSetting } from '@goodvibes/contracts/provider-settings';
 
@@ -105,6 +106,8 @@ export interface ProviderEntry {
   /** What it needs beside its key. */
   readonly settings?: readonly ProviderSetting[] | undefined;
   readonly access?: ProviderAccess | undefined;
+  /** Where its key is. */
+  readonly keyPlace?: KeyPlace | undefined;
   /** A proxy or model server the user added. */
   readonly isConnection?: boolean | undefined;
 }

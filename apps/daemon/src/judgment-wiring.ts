@@ -1,9 +1,11 @@
+import type { KeyPlace } from '@goodvibes/contracts';
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import {
   computeStatisticalDrift,
   createSystemOnePort,
   HOSTED_BASE_URL,
   JudgmentError,
+  OWNER_ANSWERS,
   truthOf,
   withDecisionLog,
   type AnswerWatches,
@@ -23,7 +25,7 @@ import {
 import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import type { DaemonLiveServices, DecisionDriftSummary } from './daemon-context.ts';
-import { adapterOf, decisionEndpoint, DecisionModel, storedFallbacks, type KeyPlace } from './decision-model.ts';
+import { adapterOf, decisionEndpoint, DecisionModel, storedFallbacks } from './decision-model.ts';
 
 export interface DaemonJudgmentDeps {
   readonly dataDir: string;
@@ -253,6 +255,7 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
       const evaluator = createJudgmentPolicyEvaluator(portOrTiers, {
         timeoutMs,
         secretValuesProvider,
+        secretsBesidesServers: () => secrets.withoutServers(secretValuesProvider()),
         dataDir,
         endpoint: safeBaseUrl,
         ...(resolvedLowUrl !== undefined ? { lowEndpoint: resolvedLowUrl } : {}),
@@ -315,14 +318,15 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
         const actions = entry.notes
           .filter((n): n is Extract<typeof n, { kind: 'action' }> => n.kind === 'action')
           .map((n) => n.action);
-        const lastOwner = [...actions].reverse().find((a) => a === 'owner:approved' || a === 'owner:denied');
-        const firstGate = actions.find((a) => a !== 'owner:approved' && a !== 'owner:denied');
-        if (lastOwner === 'owner:approved') ownerApproved += 1;
-        else if (lastOwner === 'owner:denied') ownerDenied += 1;
+        const isOwners = (action: string): boolean => action === OWNER_ANSWERS.approved || action === OWNER_ANSWERS.denied;
+        const lastOwner = actions.findLast(isOwners);
+        const firstGate = actions.find((action) => !isOwners(action));
+        if (lastOwner === OWNER_ANSWERS.approved) ownerApproved += 1;
+        else if (lastOwner === OWNER_ANSWERS.denied) ownerDenied += 1;
         const isActionOverride = Boolean(
           lastOwner && (
-            (lastOwner === 'owner:denied' && (firstGate === 'allow' || firstGate === 'autonomy:act'))
-            || (lastOwner === 'owner:approved' && (firstGate === 'deny' || firstGate?.startsWith('deny:') || firstGate?.startsWith('autonomy:revise')))
+            (lastOwner === OWNER_ANSWERS.denied && (firstGate === 'allow' || firstGate === 'autonomy:act'))
+            || (lastOwner === OWNER_ANSWERS.approved && (firstGate === 'deny' || firstGate?.startsWith('deny:') || firstGate?.startsWith('autonomy:revise')))
           ),
         );
         const truth = truthOf(entry);

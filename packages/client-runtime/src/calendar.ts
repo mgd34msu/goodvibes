@@ -1,6 +1,6 @@
 /** The calendar as the apps show it: when events are, loading them, and what a person writes about one. */
 import { NO_TOKENS, signInWith, tokensProblem, type AccountTokens } from './account-tokens.ts';
-import type { GoodVibesClient } from './client.ts';
+import type { Caller } from './large-files.ts';
 import { whyNotDone } from './not-reached.ts';
 
 /** The dates of an event as the calendar gives them. An all-day event runs from 00:00:00Z of its first date to 23:59:59Z of its last. */
@@ -121,12 +121,12 @@ export function answerOf({ attendees }: CalendarEvent, address: string): EventAn
   return attendees?.find(({ email }) => email.toLowerCase() === address.toLowerCase())?.status;
 }
 
-export async function answerInvitation(client: GoodVibesClient, { id }: CalendarEvent, address: string, status: EventAnswer): Promise<void> {
+export async function answerInvitation(client: Caller, { id }: CalendarEvent, address: string, status: EventAnswer): Promise<void> {
   await client.call('calendar.rsvp', { eventId: id, attendeeEmail: address, status });
 }
 
 /** Deletes an event; of one that repeats this date or the whole series. False when it was gone already. */
-export async function deleteEvent(client: GoodVibesClient, { id }: CalendarEvent, scope?: 'date' | 'series'): Promise<boolean> {
+export async function deleteEvent(client: Caller, { id }: CalendarEvent, scope?: 'date' | 'series'): Promise<boolean> {
   const { deleted } = await client.call<{ deleted?: boolean }>('calendar.delete', { id, ...(scope ? { scope } : {}) });
   return deleted !== false;
 }
@@ -185,12 +185,45 @@ export interface Calendars {
   readonly feeds: readonly CalendarFeed[];
 }
 
-export async function loadCalendars(client: Pick<GoodVibesClient, 'call'>): Promise<Calendars> {
-  const [{ accounts = [], withoutAccount = [] }, { subscriptions = [] }] = await Promise.all([
-    client.call<Partial<Pick<Calendars, 'accounts' | 'withoutAccount'>>>('calendar.accounts.list', {}),
-    client.call<{ subscriptions?: CalendarFeed[] }>('calendar.subscriptions.list', {}),
+type AccountsAnswer = Partial<Pick<Calendars, 'accounts' | 'withoutAccount'>>;
+
+interface FeedsAnswer {
+  readonly subscriptions?: readonly CalendarFeed[] | undefined;
+}
+
+const calendarsIn = ({ accounts = [], withoutAccount = [], subscriptions = [] }: AccountsAnswer & FeedsAnswer): Calendars =>
+  ({ accounts, withoutAccount, feeds: subscriptions });
+
+export async function loadCalendars(client: Caller): Promise<Calendars> {
+  const [accounts, feeds] = await Promise.all([
+    client.call<AccountsAnswer>('calendar.accounts.list', {}),
+    client.call<FeedsAnswer>('calendar.subscriptions.list', {}),
   ]);
-  return { accounts, withoutAccount, feeds: subscriptions };
+  return calendarsIn({ ...accounts, ...feeds });
+}
+
+/** What a page of the calendar shows after a change. */
+export interface CalendarAfter {
+  readonly calendars: Calendars;
+  /** Missing when there are more of them than one answer gives. */
+  readonly events?: Pick<CalendarStretch, 'events' | 'isPartial'> | undefined;
+}
+
+/**
+ * A client for changes of the calendar. Each answer also brings what a page shows after it that has the events of this
+ * stretch of time, so the page has nothing to read again.
+ */
+export function changingCalendar(client: Caller, fromIso: string, toIso: string, take: (after: CalendarAfter) => void): Caller {
+  return {
+    call: async <T>(...[method, params, ...options]: Parameters<Caller['call']>): Promise<T> => {
+      const answer = await client.call<T & { readonly shown?: AccountsAnswer & FeedsAnswer & Partial<Pick<CalendarStretch, 'events' | 'isPartial'>> }>(
+        method, { ...(params as object), shown: { fromIso, toIso, timeZone: deviceTimeZone() } }, ...options,
+      );
+      const { events, isPartial = false } = answer.shown ?? {};
+      if (answer.shown) take({ calendars: calendarsIn(answer.shown), ...(events ? { events: { events, isPartial } } : {}) });
+      return answer;
+    },
+  };
 }
 
 /** How it stands with the events of another calendar, or of all calendars of an account, in words. */
@@ -208,7 +241,7 @@ export function oneCalendarText(calendar: AccountCalendar, account: CalendarSync
 }
 
 /** Switches a calendar of an account on, which takes over its events, or off, which removes them here. */
-export async function turnCalendar(client: Pick<GoodVibesClient, 'call'>, account: WithCalendars, { id, address }: AccountCalendar, isOn: boolean): Promise<void> {
+export async function turnCalendar(client: Caller, account: WithCalendars, { id, address }: AccountCalendar, isOn: boolean): Promise<void> {
   await client.call('calendar.accounts.setCalendar', { id: account.id, calendarId: id, address, isOn });
 }
 
@@ -240,7 +273,7 @@ export function calendarAccountProblem({ label, provider, user, url, tokens }: C
   return url.trim() ? undefined : 'Enter the address of the CalDAV server';
 }
 
-export async function connectCalendar(client: GoodVibesClient, { label, provider, user, url, password, tokens }: CalendarAccountDraft): Promise<void> {
+export async function connectCalendar(client: Caller, { label, provider, user, url, password, tokens }: CalendarAccountDraft): Promise<void> {
   await client.call('calendar.accounts.register', {
     label: label.trim(),
     provider,
@@ -254,13 +287,13 @@ export async function connectCalendar(client: GoodVibesClient, { label, provider
 const SYNC_METHODS = { 'google-oauth': 'calendar.syncGoogle', 'msgraph-oauth': 'calendar.syncMicrosoftGraph', caldav: 'calendar.syncCalDav' } as const;
 
 /** Gets the events of an account now, of all its calendars that are switched on. The number of them. */
-export async function syncCalendar(client: GoodVibesClient, calendar: CalendarAccount | CalendarWithoutAccount): Promise<number> {
+export async function syncCalendar(client: Caller, calendar: CalendarAccount | CalendarWithoutAccount): Promise<number> {
   const { synced = 0 } = await client.call<{ synced?: number }>(SYNC_METHODS[calendar.provider], 'label' in calendar ? { accountId: calendar.id } : {});
   return synced;
 }
 
 /** Gets the events of a feed. The number of them, or undefined when nothing in it has changed. */
-export async function syncFeed(client: GoodVibesClient, { id }: CalendarFeed): Promise<number | undefined> {
+export async function syncFeed(client: Caller, { id }: CalendarFeed): Promise<number | undefined> {
   const { imported = 0, notModified } = await client.call<{ imported?: number; notModified?: boolean }>('calendar.subscriptions.sync', { subscriptionId: id });
   return notModified ? undefined : imported;
 }
@@ -289,7 +322,7 @@ export const notReadText = ({ calendar, problem }: CalendarNotRead): string => w
  * The events in a stretch of time, in the order of their starts: those that are here, which comes at once. Where that is
  * only a part of them, `isWhole` waits for what the connected calendars have besides.
  */
-export async function loadCalendarEvents(client: Pick<GoodVibesClient, 'call'>, fromIso: string, toIso: string, isWhole = false): Promise<CalendarStretch> {
+export async function loadCalendarEvents(client: Caller, fromIso: string, toIso: string, isWhole = false): Promise<CalendarStretch> {
   const events = new Map<string, CalendarEvent>();
   const notRead = new Map<string, CalendarNotRead>();
   let isPartial = false;
@@ -320,7 +353,7 @@ export async function loadCalendarEvents(client: Pick<GoodVibesClient, 'call'>, 
 }
 
 /** Import the text of a calendar file, in several calls when it is too large for one. */
-export async function importIcs(client: GoodVibesClient, ics: string, calendarId: string | undefined): Promise<number> {
+export async function importIcs(client: Caller, ics: string, calendarId: string | undefined): Promise<number> {
   const send = async (text: string, part?: object): Promise<number> => {
     const res = await client.call<{ imported?: number }>('calendar.importIcs', {
       ics: text,
@@ -388,7 +421,7 @@ export function draftProblem(draft: EventDraft): string | undefined {
   return 'problem' in dates ? dates.problem : undefined;
 }
 
-export async function addEvent(client: GoodVibesClient, draft: EventDraft): Promise<void> {
+export async function addEvent(client: Caller, draft: EventDraft): Promise<void> {
   const dates = draftDates(draft);
   if ('problem' in dates) throw new Error(dates.problem);
   const { startIso, endIso, allDay } = dates;
@@ -405,7 +438,7 @@ export async function addEvent(client: GoodVibesClient, draft: EventDraft): Prom
 }
 
 /** Saves what differs from the event. Nothing else is sent, so nothing else changes: with a series, not what its other dates have for themselves. */
-export async function changeEvent(client: GoodVibesClient, ev: CalendarEvent, draft: EventDraft, scope: 'date' | 'series' | undefined): Promise<void> {
+export async function changeEvent(client: Caller, ev: CalendarEvent, draft: EventDraft, scope: 'date' | 'series' | undefined): Promise<void> {
   const was = eventDraft(ev);
   const dates = draftDates(draft);
   if ('problem' in dates) throw new Error(dates.problem);

@@ -14,7 +14,8 @@ import {
   beginModal,
   clipText,
   drawList,
-  drawTabs,
+  drawNarrowList,
+  drawPills,
   finishModal,
   fitModalPresetHeight,
   inset,
@@ -28,8 +29,10 @@ import {
   type KitHint,
   type KitRow,
 } from '../surface-kit.ts';
+import { collapseHome } from '../splash.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { getDisplayWidth } from '../width.ts';
+import { putNarrowNotice } from './notice.ts';
 
 /** The screen as it is open now. */
 export interface ImportScreen {
@@ -159,20 +162,18 @@ export function buildImportModal(input: {
     { id: 'import-all', label: 'All folders', active: screen.isAllFolders },
   ];
   const program = view.programs.find(({ key }) => key === screen.program);
-  const afterFolders = drawTabs(frame.canvas, frame.l, frame.top + 1, folders, frame.r);
-  drawTabs(frame.canvas, afterFolders + 2, frame.top + 1, [
-    { id: 'import-program', label: sanitizeDisplayText(program?.name ?? 'All programs'), active: screen.program !== undefined },
-  ], frame.r);
+  const noticeTop = drawPills(frame.canvas, frame.top + 1, frame.l, frame.r, [
+    folders,
+    [{ id: 'import-program', label: sanitizeDisplayText(program?.name ?? 'All programs'), active: screen.program !== undefined }],
+  ]);
 
   const deleting = view.rows.find(({ key }) => key === screen.deletingKey);
   const notice = deleting
     ? `${deleting.from} deletes "${conversationTitle(deleting)}" for good. Press y to delete it.`
     : screen.notice;
-  if (notice) {
-    frame.canvas.put(frame.l, frame.top + 2, clipText(sanitizeDisplayText(notice), innerWidth), { fg: deleting ? tokens.warning : tokens.accent });
-  }
-
-  const bodyTop = frame.top + 3;
+  const bodyTop = notice
+    ? Math.max(noticeTop + 1, putNarrowNotice(frame, noticeTop, { text: notice, style: { fg: deleting ? tokens.warning : tokens.accent } }))
+    : noticeTop + 1;
   const note = focused ? noteOf(screen, focused) : undefined;
   if (isWide) {
     const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listRight });
@@ -192,14 +193,10 @@ export function buildImportModal(input: {
       : [];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
-    const isRoomBelow = focused !== undefined && frame.bottom - bodyTop >= 4;
-    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: isRoomBelow ? frame.bottom - 2 : frame.bottom, x0: frame.l, x1: frame.r });
-    frame.hintRight = scrollCountText(res.above, res.below);
-    if (focused && isRoomBelow) {
-      frame.canvas.put(frame.l, frame.bottom - 1, folderText(focused.cwd, innerWidth), { fg: tokens.textMuted });
-      const below = [note, additionalFoldersText(focused)].filter(Boolean).join(' · ');
-      if (below) frame.canvas.put(frame.l, frame.bottom, clipText(sanitizeDisplayText(below), innerWidth), { fg: tokens.textFaint });
-    }
+    drawNarrowList(frame, rows, bodyTop, focused && {
+      text: [note, collapseHome(focused.cwd), additionalFoldersText(focused)].filter(Boolean).map((text) => sanitizeDisplayText(text!)).join(' · '),
+      style: { fg: screen.failures.has(focused.key) ? tokens.warning : tokens.textMuted },
+    });
   }
   return finishModal(frame);
 }

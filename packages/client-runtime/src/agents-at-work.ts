@@ -45,12 +45,17 @@ export function agentsInOrder(nodes: readonly FleetNodeRecord[]): ReadonlyArray<
 /** A program started elsewhere is only watched: nothing here can pause or stop it. */
 export const isOnlyWatched = ({ id, kind }: FleetNodeRecord): boolean => id.startsWith('obs_') && kind === 'external-harness';
 
-const NOT_DONE = { pause: 'could not be paused', resume: 'could not be resumed', stop: 'could not be stopped' } as const;
+const CONTROLS = {
+  pause: { method: 'fleet.pause', notDone: 'could not be paused' },
+  resume: { method: 'fleet.resume', notDone: 'could not be resumed' },
+  stop: { method: 'fleet.stop', notDone: 'could not be stopped' },
+} as const;
 
 /** Pauses an agent, lets it go on or stops it. */
-export async function controlAgent(call: ProgramRpcCall, what: keyof typeof NOT_DONE, { id, label }: Pick<FleetNodeRecord, 'id' | 'label'>): Promise<void> {
-  const { ok } = await call(`fleet.${what}`, { nodeId: id }) as { readonly ok: boolean };
-  if (!ok) throw new Error(`"${label}" ${NOT_DONE[what]}. It may have ended already.`);
+export async function controlAgent(call: ProgramRpcCall, what: keyof typeof CONTROLS, { id, label }: Pick<FleetNodeRecord, 'id' | 'label'>): Promise<void> {
+  const { method, notDone } = CONTROLS[what];
+  const { ok } = await call(method, { nodeId: id }) as { readonly ok: boolean };
+  if (!ok) throw new Error(`"${label}" ${notDone}. It may have ended already.`);
 }
 
 /** Tells an agent something in the middle of its work. */

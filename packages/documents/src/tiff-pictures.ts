@@ -1,4 +1,5 @@
 /** Reads the parts of a TIFF that are pictures of their own, or whose compression is made for numbers of a certain kind. */
+import { jpegIn, SCAN } from './jpeg-segments.ts';
 import { isPhoto } from './picture-types.ts';
 import { pixelsIn } from './pixels.ts';
 import { BYTES_IN_LINES, logLuvPart, THREE_BYTES } from './log-luv.ts';
@@ -10,16 +11,21 @@ import {
   OLD_JPEG_AC,
   OLD_JPEG_AT,
   OLD_JPEG_DC,
+  OLD_JPEG_PREDICTORS,
   OLD_JPEG_QUANTIZATION,
   OLD_JPEG_RESTART,
+  OLD_JPEG_SHIFTS,
+  OLD_JPEG_WAY,
   tag,
   type Page,
   type Part,
 } from './tiff-entries.ts';
-import { jpegIn, olderPart, partWithTables, readJpeg, SCAN, type JpegDecoder, type OlderJpeg } from './tiff-jpegs.ts';
+import { olderPart, partWithTables, readJpeg, type JpegDecoder, type OlderJpeg } from './tiff-jpegs.ts';
 import { FLOAT, type NumberKind, type PictureSamples } from './tiff-numbers.ts';
 
 export const OLD_JPEG = 6;
+/** What an older TIFF says of a JPEG that loses nothing. */
+const EXACT_WAY = 14;
 /** The second is that of cameras. */
 const JPEG: ReadonlySet<number> = new Set([7, 34_892]);
 const WEBP: ReadonlySet<number> = new Set([50_001, 34_927]);
@@ -59,22 +65,33 @@ export interface PictureMeaning {
   readonly down: number;
 }
 
-/** Reads the parts of a page, which should have so many pixels. */
-export function pictureReaderOf(Decoder: JpegDecoder, file: Uint8Array, page: Page, meaning: PictureMeaning): (part: Part, columns: number, lines: number) => Promise<PictureSamples> {
-  const { compression, colours, perPixel, kind, across, down } = meaning;
-  const tables = tag(page, JPEG_TABLES);
+/** What the entries of an older TIFF say about the JPEGs of all numbers, or of the ones that are apart from the others. */
+function olderJpegOf(file: Uint8Array, page: Page, { perPixel, kind, across, down }: PictureMeaning, plane: number | undefined): OlderJpeg {
+  const own = (id: number): readonly number[] => {
+    const all = tag(page, id) ?? [];
+    return plane === undefined || all.length < 2 ? all : [all[Math.min(plane, all.length - 1)]!];
+  };
   const headAt = first(page, OLD_JPEG_AT, -1);
-  const older: OlderJpeg = {
-    quantization: tag(page, OLD_JPEG_QUANTIZATION) ?? [],
-    dc: tag(page, OLD_JPEG_DC) ?? [],
-    ac: tag(page, OLD_JPEG_AC) ?? [],
+  return {
+    quantization: own(OLD_JPEG_QUANTIZATION),
+    dc: own(OLD_JPEG_DC),
+    ac: own(OLD_JPEG_AC),
     restartInterval: first(page, OLD_JPEG_RESTART, 0),
     samples: perPixel,
     across: perPixel === 1 ? 1 : across,
     down: perPixel === 1 ? 1 : down,
     headAt: file[headAt] === 0xff && file[headAt + 1] === 0xd8 ? headAt : undefined,
+    exact: first(page, OLD_JPEG_WAY, 1) === EXACT_WAY ? { bits: kind.bits, way: own(OLD_JPEG_PREDICTORS)[0] ?? 1, shift: own(OLD_JPEG_SHIFTS)[0] ?? 0 } : undefined,
   };
-  return async ({ start, size }, columns, lines) => {
+}
+
+/** Reads the parts of a page, which should have so many pixels. `plane` is which number of a pixel a part has when they are apart. */
+export function pictureReaderOf(
+  Decoder: JpegDecoder, file: Uint8Array, page: Page, meaning: PictureMeaning,
+): (part: Part, columns: number, lines: number, plane?: number) => Promise<PictureSamples> {
+  const { compression, colours, perPixel, kind } = meaning;
+  const tables = tag(page, JPEG_TABLES);
+  return async ({ start, size }, columns, lines, plane) => {
     const bytes = file.subarray(start, start + size);
     if (WEBP.has(compression)) {
       const { rgba: numbers, width, height } = await pixelsIn(bytes);
@@ -92,6 +109,6 @@ export function pictureReaderOf(Decoder: JpegDecoder, file: Uint8Array, page: Pa
     }
     return readJpeg(Decoder, JPEG.has(compression)
       ? partWithTables(bytes, tables && Uint8Array.from(tables))
-      : olderPart(file, older, bytes, columns, lines), colours);
+      : olderPart(file, olderJpegOf(file, page, meaning, plane), bytes, columns, lines), colours);
   };
 }

@@ -283,7 +283,7 @@ async function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page, m
     const smallWidth = canBeSmaller ? Math.ceil(partWidth / across) : partWidth;
     const smallLines = canBeSmaller ? Math.ceil(lines / down) : lines;
     if (isPicture) {
-      const picture = whole ?? await pictureOf(part, smallWidth, smallLines);
+      const picture = whole ?? await pictureOf(part, smallWidth, smallLines, isApart ? plane : undefined);
       const isSmaller = canBeSmaller && (picture.width < partWidth || picture.height < lines);
       const share = isSmaller ? { across, down } : { across: 1, down: 1 };
       if (picture.width < Math.ceil(columns / share.across) || picture.height < Math.ceil(shownLines / share.down)) throw damaged();

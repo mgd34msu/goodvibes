@@ -12,10 +12,34 @@ interface ProgramFound {
   readonly signInUnknown?: boolean | undefined;
 }
 
+const isAbsent = ({ id, installed }: ProgramFound): boolean => id !== 'native' && !installed;
+
 /** Whether a program can be used as it is, in a word or two. */
-export function programState({ id, installed, authenticated, signInUnknown }: ProgramFound): string {
-  if (id !== 'native' && !installed) return 'not installed';
+export function programState(program: ProgramFound): string {
+  const { id, authenticated, signInUnknown } = program;
+  if (isAbsent(program)) return 'not installed';
   if (authenticated) return 'ready';
   if (signInUnknown) return 'installed';
   return id === 'native' ? 'no key yet' : 'not signed in';
 }
+
+/** Whether a program is known not to be on the computer of GoodVibes. Nothing is known until the service has looked for them. */
+export const isNotInstalled = (programs: readonly ProgramFound[], id: string): boolean =>
+  programs.some((program) => program.id === id && isAbsent(program));
+
+/** What a list to choose from says of a program. With `mayWorkElsewhere` only what this computer lacks: the other machine can have it. */
+export function stateInList(programs: readonly ProgramFound[], id: string, mayWorkElsewhere = false): string | undefined {
+  if (mayWorkElsewhere) return isNotInstalled(programs, id) ? 'not installed here' : undefined;
+  const program = programs.find((found) => found.id === id);
+  return program && programState(program);
+}
+
+/** The same with the name of the program before it. */
+export function programInList(programs: readonly ProgramFound[], id: string, mayWorkElsewhere = false): string {
+  const state = stateInList(programs, id, mayWorkElsewhere);
+  return state === undefined ? nameOfProgram(id) : `${nameOfProgram(id)} (${state})`;
+}
+
+/** Said when something is to begin with a program that isn't there. */
+export const notInstalled = (id: string): string =>
+  `${id === 'acp' ? 'No ACP agent is installed' : `${nameOfProgram(id)} is not installed`}. Choose another program.`;

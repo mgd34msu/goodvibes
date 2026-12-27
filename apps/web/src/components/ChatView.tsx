@@ -28,9 +28,7 @@ import {
   GoodVibesRpcError,
   isStopping,
   newIdempotencyKey,
-  nameOfProgram,
   NotReachedError,
-  programState,
   secretPromptIn,
   suggestedNextMessage,
   whyNotDone,
@@ -42,7 +40,6 @@ import { failedAtTheEnd } from '@goodvibes/client-runtime/turn-failure';
 import {
   acpSelection,
   beforeQuestions,
-  DRIVER_IDS,
   isAgentGone,
   PROGRAM_NAMES,
   programKey,
@@ -155,6 +152,7 @@ import { MessagesOnTheWay } from './MessagesOnTheWay.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { FromHere, MissingTurnRow, OwnTurnRow } from './OwnTurnRow.tsx';
 import type { SettingsSection } from './SettingsModal.tsx';
+import { ProgramChoice } from './ProgramChoice.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import type { OpenedChat, SentAgain } from './ReadOut.tsx';
 import { ReplyNotes } from './ReplyNotes.tsx';
@@ -603,13 +601,10 @@ export function ChatView(props: {
     sessionId: activeSessionId,
     messages,
     olderCount,
-    wantsAll: isSearching || compareOpen || (placeToFind !== undefined && !isPlaceLoaded),
+    wantsAll: isSearching || (placeToFind !== undefined && !isPlaceLoaded),
     scrollRef: scroll.boxRef,
     isAtEnd: scroll.isAtEnd,
-    onError: (err) => {
-      setCompareOpen(false);
-      notifyRpcErr(err);
-    },
+    onError: notifyRpcErr,
   });
 
   const isTurnActive = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
@@ -1501,7 +1496,7 @@ export function ChatView(props: {
                 className="gv-btn"
                 onClick={() => setCompareOpen(true)}
               >
-                {compareOpen && olderCount > 0 ? 'Loading earlier messages…' : 'Compare Branches'}
+                Compare Branches
               </button>
             </div>
           )}
@@ -2324,13 +2319,13 @@ export function ChatView(props: {
             </div>
 
             <div className="gv-composer-choices">
-              <select
-                aria-label="Program for this chat"
+              <ProgramChoice
+                label="Program for this chat"
+                client={client}
+                programs={drivers}
                 className="gv-composer-harness-select"
                 value={activeDriverId}
-                onFocus={() => { void client?.openDrivers().catch(() => {}); }}
-                onChange={(e) => {
-                  const nextDriver = e.target.value as DriverId;
+                onChange={(nextDriver) => {
                   void (async () => {
                     const sid = activeSessionId ?? await onEnsureSession();
                     if (!sid || !client) return;
@@ -2342,14 +2337,7 @@ export function ChatView(props: {
                     }
                   })();
                 }}
-              >
-                {DRIVER_IDS.map((id) => {
-                  const st = drivers.find((d) => d.id === id);
-                  return (
-                    <option key={id} value={id}>{nameOfProgram(id)}{st ? ` (${programState(st)})` : ''}</option>
-                  );
-                })}
-              </select>
+              />
               {activeDriverId === 'acp' && (
                 <select
                   aria-label="ACP agent"
@@ -2547,7 +2535,7 @@ export function ChatView(props: {
         </Suspense>
       )}
 
-      {compareOpen && olderCount === 0 && (
+      {compareOpen && activeSession && !isLoading && (
         <Suspense fallback={null}>
           <BranchCompareDrawer
             open={compareOpen}
@@ -2555,8 +2543,8 @@ export function ChatView(props: {
             onClose={() => setCompareOpen(false)}
             client={client}
             activeCwd={activeCwd}
+            store={effectiveStore}
             activeSession={activeSession}
-            activeMessages={messages}
             branchSiblings={branchSiblings}
             onSelectSession={onSelectSession}
             onNotify={onNotify}

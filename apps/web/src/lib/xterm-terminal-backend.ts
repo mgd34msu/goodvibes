@@ -28,18 +28,15 @@ class XtermTerminalBackend implements TerminalBackend {
       theme: options.theme,
       linkHandler: {
         allowNonHttpProtocols: false,
-        activate: (_event, text) => {
-          const parsed = parseSafeDaemonUrl(text);
-          if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
-            if (!this.disposed) options.onBlockedHyperlink?.();
-            return;
-          }
-          const safeUrl = parsed.toString();
-          if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-            if (!window.confirm(`Open external link from terminal?\n\n${safeUrl}`)) return;
-          }
-          void openExternalUrl(safeUrl);
+        activate: (event, address) => {
+          // A press that marks a part of the text, or that asks for the menu, isn't meant for the link.
+          if (event.button !== 0 || this.term.hasSelection()) return;
+          if (parseSafeDaemonUrl(address)) void openExternalUrl(address);
+          else options.onBlockedHyperlink?.();
         },
+        // The program chose the text of the link, so where it leads is shown before it is pressed.
+        hover: (_event, address) => { if (this.term.element) this.term.element.title = address; },
+        leave: () => this.term.element?.removeAttribute('title'),
       },
     });
     this.fitAddon = new FitAddon();

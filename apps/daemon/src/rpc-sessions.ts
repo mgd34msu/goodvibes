@@ -2325,7 +2325,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         engine.addNote({
           sessionId: created.id,
           id: `handoff_${created.id}`,
-          text: 'This session comes from an older GoodVibes, which sends the last 200 messages and the first 64 KB of a diff. If there was more, it stayed on the other computer. With the same version on both, all of it goes along.',
+          text: 'This chat comes from an older GoodVibes, which sends the last 200 messages and the first 64 KB of a diff. If there was more, it stayed on the other computer. With the same version on both, all of it goes along.',
           tone: 'plain',
         });
       }

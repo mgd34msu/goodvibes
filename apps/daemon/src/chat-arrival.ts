@@ -284,7 +284,7 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
         caller,
         fileOf: (sha256) => {
           const path = pathOnTheWay(dataDir, sha256);
-          if (path === undefined) throw new Error('The files of the session did not arrive as a whole.');
+          if (path === undefined) throw new Error('The files of the chat did not arrive as a whole.');
           return path;
         },
         isFromFile,
@@ -295,7 +295,7 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
       placeOf = (sentId) => {
         const place = sent.sessions[sentId]?.place;
         const here = place && (at(place) ?? at({ ...place, inside: '' }));
-        if (!here) throw new Error('The session did not arrive as a whole.');
+        if (!here) throw new Error('The chat did not arrive as a whole.');
         return here;
       };
     } else {
@@ -311,7 +311,7 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
       for (const sent of head.sessions) {
         const { id, parentSessionId } = sent.session;
         const parent = sessions.length > 0 && parentSessionId !== undefined ? bySentId.get(parentSessionId) : undefined;
-        if (bySentId.has(id) || (sessions.length > 0 && !parent)) throw new Error('The session did not arrive as a whole.');
+        if (bySentId.has(id) || (sessions.length > 0 && !parent)) throw new Error('The chat did not arrive as a whole.');
         const session = new ArrivingSession(sent, parent ? parent.depth + 1 : 0, parent?.id, placeOf(id));
         sessions.push(session);
         bySentId.set(id, session);
@@ -391,7 +391,7 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
         daemon.engine.addNote({
           sessionId: root.id,
           id: `handoff_${end.id}`,
-          text: `${isFromFile ? 'This session was taken in from a file.' : 'This session moved here from another computer.'}\n${leftBehind.join('\n')}`,
+          text: `${isFromFile ? 'This chat was taken in from a file.' : 'This chat moved here from another computer.'}\n${leftBehind.join('\n')}`,
           tone: 'plain',
         });
       }

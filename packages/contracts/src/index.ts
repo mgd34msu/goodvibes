@@ -40,6 +40,8 @@ import { ChangingListSchema, type ChangingList } from './changing-lists.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { ReplyDivisionSchema, SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
+export * from './approval-questions.ts';
+export * from './autonomy.ts';
 export * from './branch-names.ts';
 export * from './changing-lists.ts';
 export * from './chat-state.ts';
@@ -50,6 +52,7 @@ export * from './decision-model.ts';
 export * from './device-removed.ts';
 export * from './error-answers.ts';
 export * from './failed-modules.ts';
+export * from './fleet-nodes.ts';
 export * from './forge-repositories.ts';
 export * from './hook-runs.ts';
 export * from './key-hold.ts';
@@ -121,6 +124,7 @@ export * from './time-zone.ts';
 export * from './transcript.ts';
 export * from './handoff-and-rooms.ts';
 export * from './execution-schemas.ts';
+export * from './unref-timer.ts';
 
 // ---------------------------------------------------------------------------
 // Wire Protocol Version & Non-Breaking Compatibility Handshake
@@ -965,21 +969,6 @@ export interface GoodVibesModule {
 
 export function defineModule(mod: GoodVibesModule): GoodVibesModule {
   return Object.freeze(mod);
-}
-
-/**
- * Safely calls `.unref()` on a Node/Bun timer handle without requiring
- * `as unknown as { unref?: () => void }` double-casts across cross-runtime code.
- */
-export function unrefTimer(timer: unknown): void {
-  if (
-    typeof timer === 'object' &&
-    timer !== null &&
-    'unref' in timer &&
-    typeof timer.unref === 'function'
-  ) {
-    timer.unref();
-  }
 }
 
 export * from './module-ddl.ts';

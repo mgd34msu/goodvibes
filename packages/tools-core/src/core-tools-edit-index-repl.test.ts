@@ -298,59 +298,35 @@ describe('files with a password in them', () => {
   });
 });
 
-describe('GraphQL REPL bounded parsing, complexity limits, and abort handling', () => {
-  test('rejects quadratic alias bombs, deep nesting, oversized schema SDL, and aborted signals fast', async () => {
+describe('GraphQL REPL', () => {
+  test('checks long and nested queries against a large schema, and ends one that takes long at its time limit or when it is stopped', async () => {
     const ws = makeTempDir('gv-gql-bounds-');
     try {
-      // 1. 20,000 repeated aliases (~100 KB) must abort immediately on maxTokens
-      const aliasBomb = `{ ${'a: f '.repeat(20_000)} }`;
-      const bombRes = await runReplEval({
-        runtime: 'graphql',
-        expression: aliasBomb,
-        bindings: { schema: 'type Query { f: String }' },
-        cwd: ws,
-        workspaceRoot: ws,
-      });
-      expect(bombRes.ok).toBe(false);
-      expect(bombRes.error).toMatch(/tokens|selection/i);
-
-      // 2. Selection count over MAX_GRAPHQL_SELECTIONS (within maxTokens) rejected before validation
-      const manyAliases = `{ ${'a: f '.repeat(350)} }`;
-      const selRes = await runReplEval({
-        runtime: 'graphql',
-        expression: manyAliases,
-        bindings: { schema: 'type Query { f: String }' },
-        cwd: ws,
-        workspaceRoot: ws,
-      });
-      expect(selRes.ok).toBe(false);
-      expect(selRes.error).toMatch(/selection count/i);
-
-      // 3. Deep selection nesting rejected before print/validate
-      const deepQuery = `{ ${'a { '.repeat(64)}f${' }'.repeat(64)} }`;
+      const deepQuery = `{ ${'a { '.repeat(64)}f${' }'.repeat(64)} ${Array.from({ length: 1_000 }, (_, i) => `f${i}`).join(' ')} }`;
+      const largeSchema = `type Query { f: String, a: Query, ${Array.from({ length: 2_000 }, (_, i) => `f${i}: String`).join(' ')} }`;
       const deepRes = await runReplEval({
         runtime: 'graphql',
         expression: deepQuery,
-        bindings: { schema: 'type Query { f: String, a: Query }' },
+        bindings: { schema: largeSchema },
         cwd: ws,
         workspaceRoot: ws,
       });
-      expect(deepRes.ok).toBe(false);
-      expect(deepRes.error).toMatch(/nesting depth/i);
+      expect(deepRes.error).toBeUndefined();
+      expect(deepRes.output).toContain('"valid": true');
 
-      // 4. Oversized schema SDL rejected on maxTokens
-      const hugeSchema = `type Query { ${Array.from({ length: 2_000 }, (_, i) => `f${i}: String`).join(' ')} }`;
-      const schemaRes = await runReplEval({
+      // Each of the fields is compared with each other one. The time limit would come long before that is done.
+      const manyAliases = `{ ${'a: f '.repeat(100_000)} }`;
+      const bombRes = await runReplEval({
         runtime: 'graphql',
-        expression: '{ f0 }',
-        bindings: { schema: hugeSchema },
+        expression: manyAliases,
+        bindings: { schema: 'type Query { f: String }' },
+        timeoutMs: 1,
         cwd: ws,
         workspaceRoot: ws,
       });
-      expect(schemaRes.ok).toBe(false);
-      expect(schemaRes.error).toMatch(/tokens/i);
+      expect(bombRes).toEqual({ ok: false, output: '', error: 'REPL graphql timed out after 1ms' });
 
-      // 5. Pre-aborted signal returns immediately
+      // Pre-aborted signal returns immediately
       const ac = new AbortController();
       ac.abort(new Error('cancelled'));
       const abortRes = await runReplEval({
@@ -363,7 +339,7 @@ describe('GraphQL REPL bounded parsing, complexity limits, and abort handling', 
       expect(abortRes.ok).toBe(false);
       expect(abortRes.error).toMatch(/aborted/i);
 
-      // 6. Normal valid query + schema succeeds cleanly
+      // Normal valid query + schema succeeds cleanly
       const validRes = await runReplEval({
         runtime: 'graphql',
         expression: 'query Ping { ping }',

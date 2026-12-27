@@ -9,11 +9,11 @@
  * never run, the reader of Claude Code's stored conversations, the readers of attached Office files and pictures, the
  * usage history, the copies of databases for a backup, the look at who
  * holds a connection, the reader of checkout pages, the changes to files,
- * the search in the code index and the builds of it, and the watch over a
+ * the preparation of long scripts, the search in the code index and the builds of it, and the watch over a
  * start all run inside real OS Worker threads in compiled binaries — and
  * verifies every compiled executable actually embeds:
  *   1. QuickJS WASM (`emscripten-module-*.wasm` + `\x00asm\x01\x00\x00\x00` magic header)
- *   2. All 16 Worker scripts under `/$bunfs/root/...`
+ *   2. All these Worker scripts under `/$bunfs/root/...`
  *   3. The target OS/arch `@ast-grep/napi` native `.node` binding
  *
  * Usage:
@@ -27,6 +27,7 @@ export const COMPILED_WORKER_ENTRYPOINTS = [
   'packages/tools-core/src/plugins/plugin-worker-entry.ts',
   'packages/tools-core/src/codemode/sandbox-worker.ts',
   'packages/tools-core/src/change-worker-entry.ts',
+  'packages/tools-core/src/repl/prepare-worker-entry.ts',
   'packages/tools-core/src/code-index/index-search-worker-entry.ts',
   'packages/tools-core/src/code-index/index-build-worker-entry.ts',
   'packages/kernel/src/sqlite-read-worker-entry.ts',
@@ -46,6 +47,7 @@ export const EXPECTED_BUNDLED_WORKER_PATHS = [
   'packages/tools-core/src/plugins/plugin-worker-entry.js',
   'packages/tools-core/src/codemode/sandbox-worker.js',
   'packages/tools-core/src/change-worker-entry.js',
+  'packages/tools-core/src/repl/prepare-worker-entry.js',
   'packages/tools-core/src/code-index/index-search-worker-entry.js',
   'packages/tools-core/src/code-index/index-build-worker-entry.js',
   'packages/kernel/src/sqlite-read-worker-entry.js',

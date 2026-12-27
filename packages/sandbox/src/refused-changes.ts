@@ -1,9 +1,9 @@
 import { dlopen, FFIType, type Pointer } from 'bun:ffi';
-import { accessSync, constants, lstatSync, realpathSync, type Stats } from 'node:fs';
+import { accessSync, constants, lstatSync, type Stats } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { ClosedNames } from './git-steps.ts';
-import { remembered } from './paths.ts';
+import { realPath, remembered } from './paths.ts';
 
 /** What is closed in the folders of a command that can make nothing directly in them. */
 export interface FoldersNotToChange {
@@ -71,7 +71,7 @@ function realPaths(): (path: string) => string | undefined {
     const at = join(above, name);
     const entry = entryAt(at);
     try {
-      return entry?.isSymbolicLink() ? realpathSync(at) : entry && at;
+      return entry?.isSymbolicLink() ? realPath(at) : entry && at;
     } catch {
       return undefined;
     }

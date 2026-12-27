@@ -1,6 +1,6 @@
-import { lstatSync, realpathSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { isPathAtOrInside } from '@goodvibes/sandbox';
+import { isPathAtOrInside, realPath } from '@goodvibes/sandbox';
 import type { WorkspacePathInspection } from './multi-workspace.ts';
 
 /** What is said of a path in there that leads to nothing. */
@@ -14,10 +14,10 @@ export function inspectSessionFile(folder: string, path: string, label: string):
   const refused = (reason: 'missing' | 'symlink' | 'directory' | 'not-regular-file', error: string): WorkspacePathInspection =>
     ({ ok: false, reason, error: `"${label}" ${error}` });
   try {
-    const root = realpathSync(folder);
+    const root = realPath(folder);
     const fullPath = resolve(root, `./${path}`);
     if (!isPathAtOrInside(fullPath, root)) return refused('missing', 'is outside the folder for temporary files.');
-    if (realpathSync(fullPath) !== fullPath) return refused('symlink', 'is a symbolic link or lies behind one; refusing to read through symlinks.');
+    if (realPath(fullPath) !== fullPath) return refused('symlink', 'is a symbolic link or lies behind one; refusing to read through symlinks.');
     const stat = lstatSync(fullPath);
     if (stat.isDirectory()) return refused('directory', 'is a directory, not a file.');
     if (!stat.isFile()) return refused('not-regular-file', 'is not a regular file.');

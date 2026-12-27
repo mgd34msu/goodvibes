@@ -1819,6 +1819,8 @@ export class SessionEngine {
     readonly allowed: boolean;
     readonly scope: ApprovalScope;
     readonly reason: string;
+    /** The user said no on the card; it is missing when something else refused, or when the card went away unanswered. */
+    readonly deniedByUser?: true | undefined;
     readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
     readonly additionalContext?: string | undefined;
     readonly isolateNetwork?: boolean | undefined;
@@ -2127,7 +2129,8 @@ export class SessionEngine {
       scope: outcome.scope,
       reason: outcome.approved
         ? (grantedNetworkOnce ? 'Approved once with network by owner.' : 'Approved by owner.')
-        : 'Denied by owner.',
+        : outcome.answered ? 'The user denied this.' : 'It was over before the user answered.',
+      ...(!outcome.approved && outcome.answered ? { deniedByUser: true } : {}),
       ...hookExtras,
       ...(grantedNetworkOnce
         ? { isolateNetwork: false, allowNetworkOnce: true }
@@ -2211,7 +2214,6 @@ export class SessionEngine {
       allowed: outcome.approved,
       ...(outcome.answered ? { answered: true } : {}),
       scope: outcome.scope,
-      reason: outcome.approved ? 'Approved by owner.' : 'Denied by owner.',
       ...(outcome.answers !== undefined ? { answers: outcome.answers } : {}),
     };
   }

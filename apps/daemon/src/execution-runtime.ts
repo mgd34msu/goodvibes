@@ -321,6 +321,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
           action: 'deny',
           reason: gate.reason,
           decidedBy: 'rule',
+          ...(gate.deniedByUser ? { deniedByUser: true } : {}),
         };
       }
       return {

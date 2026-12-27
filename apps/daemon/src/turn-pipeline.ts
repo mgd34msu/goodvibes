@@ -29,6 +29,7 @@ import {
   waitRowId,
 } from '@goodvibes/contracts';
 import {
+  DENIED_BY_YOU,
   detectUnverifiableCommand,
   doneOrAborted,
   extractHarnessApprovalTargets,
@@ -1280,7 +1281,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           };
           const gate = await engine.gateToolAction(asked);
           if (!gate.allowed) {
-            throw new Error(`Codemode sub-tool "${tool.name}" blocked by policy: ${gate.reason}`);
+            throw new Error(gate.deniedByUser ? `The user denied "${tool.name}".` : `Codemode sub-tool "${tool.name}" blocked by policy: ${gate.reason}`);
           }
           const effectiveArgs = gate.updatedInput
             ? readToolInput(tool.inputSchema, gate.updatedInput)
@@ -2338,6 +2339,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               // while external CLIs must stay one-shot so they always call back on subsequent actions.
               scope: driver.id === 'native' ? decision.scope : ('once' as const),
               ...(decision.reason ? { reason: decision.reason } : {}),
+              ...(decision.deniedByUser ? { deniedByUser: true } : {}),
               ...(decision.updatedInput ? { updatedInput: decision.updatedInput } : {}),
               ...(decision.additionalContext ? { additionalContext: decision.additionalContext } : {}),
               ...(decision.allowNetworkOnce === true && decision.isolateNetwork === false
@@ -3205,9 +3207,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       throw err;
     });
     if (!gate.allowed) {
-      settleCall(combinedSignal.aborted ? 'cancelled' : 'error', { error: gate.reason ?? 'denied' });
+      settleCall(combinedSignal.aborted ? 'cancelled' : 'error', { error: gate.deniedByUser ? DENIED_BY_YOU : gate.reason });
       snapshotWorkflowRunExposure(context, sess.id);
-      throw new Error(`Workflow tool "${tool.name}" blocked by policy: ${gate.reason ?? 'denied'}`);
+      throw new Error(gate.deniedByUser ? `The user denied "${tool.name}".` : `Workflow tool "${tool.name}" blocked by policy: ${gate.reason}`);
     }
     const wfToolStartedAt = Date.now();
     const called = {

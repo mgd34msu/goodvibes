@@ -8,6 +8,7 @@ import {
 } from '@goodvibes/client-runtime';
 import type { Asker } from '../lib/asking-in-turn.ts';
 import { calendarFiles, saveCalendarFile, useCalendarFile } from '../lib/calendar-file.ts';
+import { firstWeekday } from '../lib/first-weekday.ts';
 import type { OwnChanges } from '../lib/own-changes.ts';
 import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
@@ -23,6 +24,7 @@ import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 
 const NOTES_CHARS = 300;
+const WEEKDAYS = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
 const NOTHING_SEEN: CalendarStretch = { events: [], isPartial: false, notRead: [] };
 
 const isInvitation = ({ attendees = [] }: CalendarEvent): boolean => attendees.length > 0;
@@ -35,12 +37,13 @@ function MonthGrid({ first, events }: { readonly first: Date; readonly events: r
   const year = first.getFullYear();
   const month = first.getMonth();
   const daysInMonth = new Date(year, month + 1, 0).getDate();
-  const cells: Array<number | null> = [...Array<null>(first.getDay()).fill(null), ...Array.from({ length: daysInMonth }, (_, i) => i + 1)];
+  const begins = firstWeekday();
+  const cells: Array<number | null> = [...Array<null>((first.getDay() - begins + 7) % 7).fill(null), ...Array.from({ length: daysInMonth }, (_, i) => i + 1)];
   const eventDays = new Set(events.filter((ev) => !ev.cancelled).flatMap((ev) => eventDaysInMonth(ev, year, month)));
   const isCurrentMonth = year === now.getFullYear() && month === now.getMonth();
   return (
     <div className="gv-cal-grid">
-      {['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((dow) => (
+      {[...WEEKDAYS.slice(begins), ...WEEKDAYS.slice(0, begins)].map((dow) => (
         <div key={dow} className="gv-cal-head">{dow}</div>
       ))}
       {cells.map((day, idx) => (

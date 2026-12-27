@@ -120,7 +120,7 @@ const REGION_RE = /^[a-z0-9-]+$/i;
 export function assertValidCloudRegion(region: string): string {
   const clean = region.trim();
   if (!REGION_RE.test(clean)) {
-    throw new Error(`"${firstChars(clean, 100)}" is not a region. One has only letters, digits and hyphens, for example us-east5. Enter it under Settings → Providers.`);
+    throw new Error(`"${firstChars(clean, 100)}" is not a region. One has only letters, digits and hyphens, for example us-east5. Correct it in the list of providers.`);
   }
   return clean.toLowerCase();
 }
@@ -353,7 +353,7 @@ export async function listBedrockModels(options: {
         now: options.now,
       });
     }
-    throw new Error('There is no key for Amazon Bedrock yet. Enter it under Settings → Providers.');
+    throw new Error('There is no key for Amazon Bedrock yet. Enter it in the list of providers.');
   };
 
   const fmUrl = `${baseUrl}/foundation-models`;
@@ -510,10 +510,10 @@ export function projectOfGoogleSignIn(env: Readonly<Record<string, string | unde
 /** The project to use Google Vertex in. Refuses a missing one, and the name of a project where its ID belongs. */
 export function assertVertexProject(id: string | undefined): string {
   if (!id?.trim()) {
-    throw new Error('Google Vertex needs the ID of your Google Cloud project. Enter it under Settings → Providers.');
+    throw new Error('Google Vertex needs the ID of your Google Cloud project. Enter it in the list of providers.');
   }
   if (!/^[a-z0-9][a-z0-9.:-]*$/i.test(id)) {
-    throw new Error(`"${firstChars(id, 100)}" is not the ID of a Google Cloud project. Google shows the ID beside the name of the project, for example my-project-123456. Enter it under Settings → Providers.`);
+    throw new Error(`"${firstChars(id, 100)}" is not the ID of a Google Cloud project. Google shows the ID beside the name of the project, for example my-project-123456. Correct it in the list of providers.`);
   }
   return id;
 }
@@ -684,7 +684,7 @@ export class GoogleVertexAuthManager {
     now: number,
   ): Promise<GoogleSignIn> {
     if (!existsSync(adcPath)) {
-      throw new Error(`There is no sign-in for Google Vertex yet. Enter a token under Settings → Providers, or sign in on this computer with "gcloud auth application-default login": GoodVibes then takes the sign-in from ${adcPath}.`);
+      throw new Error(`There is no sign-in for Google Vertex yet. Enter a token in the list of providers, or sign in on this computer with "gcloud auth application-default login": GoodVibes then takes the sign-in from ${adcPath}.`);
     }
     let raw: Record<string, unknown> | null = null;
     try { raw = asRecord(JSON.parse(readFileSync(adcPath, 'utf8'))); } catch { /* no JSON, or it can't be read */ }

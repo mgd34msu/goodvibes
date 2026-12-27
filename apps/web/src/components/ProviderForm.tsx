@@ -14,7 +14,8 @@ export function ProviderForm({ provider, keyName, onSave, onClose }: {
   readonly onSave: (changes: Readonly<Record<string, string | null>>) => Promise<boolean>;
   readonly onClose: () => void;
 }) {
-  const { settings = [], access } = provider;
+  const { settings = [], keyPlace } = provider;
+  const isStacked = settings.length > 0 || Boolean(keyPlace?.isVariable);
   const [typed, setTyped] = useState<Readonly<Record<string, string>>>({});
   const [isSaving, setSaving] = useState(false);
   const newest = useRef(typed);
@@ -31,10 +32,10 @@ export function ProviderForm({ provider, keyName, onSave, onClose }: {
     <SecretInput
       {...AS_TYPED}
       className="gv-input"
-      style={{ flex: '1 1 160px', minWidth: 0 }}
+      style={isStacked ? undefined : { flex: '1 1 160px', minWidth: 0 }}
       autoComplete="new-password"
       aria-label={`Key for ${resolveProviderDisplayName(provider)}`}
-      placeholder={settings.length > 0 ? undefined : 'Stored encrypted'}
+      placeholder={isStacked ? undefined : 'Stored encrypted'}
       value={typed[keyName] ?? ''}
       onText={(text) => setTyped((now) => ({ ...now, [keyName]: text }))}
     />
@@ -44,14 +45,14 @@ export function ProviderForm({ provider, keyName, onSave, onClose }: {
   );
   return (
     <form
-      className={settings.length > 0 ? 'gv-dest-stack' : 'gv-row-wrap'}
-      style={settings.length > 0 ? { gap: 8 } : undefined}
+      className={isStacked ? 'gv-dest-stack' : 'gv-row-wrap'}
+      style={isStacked ? { gap: 8 } : undefined}
       onSubmit={(event) => {
         event.preventDefault();
         void save();
       }}
     >
-      {settings.length === 0 ? key : <Field label="Key" help={providerKeyLine(access)}>{key}</Field>}
+      {isStacked ? <Field label="Key" help={providerKeyLine(provider, keyName)}>{key}</Field> : key}
       {settings.map((setting) => (
         <Field key={setting.key} label={setting.label} help={[setting.help, providerSettingLine(setting)].filter(Boolean).join(' ')}>
           <input
@@ -62,7 +63,7 @@ export function ProviderForm({ provider, keyName, onSave, onClose }: {
           />
         </Field>
       ))}
-      {settings.length > 0 ? <div className="gv-row">{button}</div> : button}
+      {isStacked ? <div className="gv-row">{button}</div> : button}
     </form>
   );
 }

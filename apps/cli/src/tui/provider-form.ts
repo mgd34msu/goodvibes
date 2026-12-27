@@ -12,7 +12,13 @@ type Actions = Pick<TuiSessionActions, 'renderNow' | 'loadProvidersForModal'>;
 
 /** Whether the provider takes what was saved shows when it is asked for its models. */
 export async function loadModelsOf(
-  tui: TuiSessionState, actions: Actions, providers: ProvidersScreen, { id, displayName }: Pick<ProviderModalEntry, 'id' | 'displayName'>, saved: string,
+  tui: TuiSessionState,
+  actions: Actions,
+  providers: ProvidersScreen,
+  { id, displayName }: Pick<ProviderModalEntry, 'id' | 'displayName'>,
+  saved: string,
+  /** What else there is to know of it. */
+  note?: string,
 ): Promise<void> {
   const { client, hostGen } = tui;
   const ticket = ++tui.modelCatalogLoadSeq;
@@ -23,9 +29,9 @@ export async function loadModelsOf(
   const problem = await client.call<RpcModelCatalogResponse>('models.refresh', { force: true, providerId: id }).then(
     (answer) => {
       const notice = listNotices(answer)[id.toLowerCase()];
-      return notice && failedNotice(`${saved}. ${notice}`);
+      return notice && failedNotice([`${saved}.`, note, notice].filter(Boolean).join(' '));
     },
-    (err: unknown) => failure(err, `${saved}, but the models of ${displayName} could not be read`),
+    (err: unknown) => [failure(err, `${saved}, but the models of ${displayName} could not be read`), note].filter(Boolean).join(' '),
   );
   if (tui.closed || tui.hostGen !== hostGen) return;
   const updated = await actions.loadProvidersForModal();
@@ -34,7 +40,7 @@ export async function loadModelsOf(
   providers.providers = updated;
   reconcileProviderSelection(providers, selected ?? id);
   providers.refreshing = false;
-  providers.statusNotice = problem ?? doneNotice(saved);
+  providers.statusNotice = problem ?? doneNotice(note ? `${saved}. ${note}` : saved);
   actions.renderNow();
 }
 
@@ -85,13 +91,15 @@ class ProviderForm extends PagesScreen<'form'> {
   }
 
   protected view(): View<unknown> {
-    const { keyName, typed, provider: { displayName, settings = [], access } } = this;
+    const { keyName, typed, provider } = this;
+    const { displayName, settings = [] } = provider;
+    const keyLine = providerKeyLine(provider, keyName);
     return {
       title: displayName,
       lines: [],
       rows: [
         this.field(
-          { id: keyName, label: 'Key', value: typed[keyName] ?? '', help: providerKeyLine(access), whenEmpty: providerKeyLine(access), isSecret: true },
+          { id: keyName, label: 'Key', value: typed[keyName] ?? '', help: keyLine, whenEmpty: keyLine, isSecret: true },
           (text) => this.note(keyName, typedSecret(text)),
         ),
         ...settings.map((setting) => this.settingRow(setting)),
@@ -111,13 +119,14 @@ class ProviderForm extends PagesScreen<'form'> {
     this.isSaving = true;
     this.say('Saving…');
     this.attempt(async () => {
+      let note: string | undefined;
       try {
-        await storeKeys(this.call, changes);
+        note = await storeKeys(this.call, changes);
       } finally {
         this.isSaving = false;
       }
       this.leave();
-      if (tui.hostGen === this.hostGen) await loadModelsOf(tui, actions, from, provider, savedAccess(provider.displayName, keyName, changes));
+      if (tui.hostGen === this.hostGen) await loadModelsOf(tui, actions, from, provider, savedAccess(provider.displayName, keyName, changes), note);
     });
   }
 }

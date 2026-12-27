@@ -6,7 +6,9 @@ import {
   branchFor,
   FORGE_VERDICTS,
   FORGES,
+  keyFieldHelp,
   loadsByItself,
+  readNamesInEnvironment,
   refusalOf,
   whyNotDone,
   whyNotLoaded,
@@ -150,6 +152,8 @@ class ForgeScreen extends PagesScreen<Page> {
   readonly name = 'Pull Requests and Issues';
   private remotes: ProjectRemotes | undefined;
   private problem: string | undefined;
+  /** The keys that are taken from the environment GoodVibes was started with. */
+  private inEnvironment: readonly string[] = [];
 
   constructor(tui: TuiSessionState, private readonly actions: Actions) {
     super(tui, actions.renderNow, { at: 'start' });
@@ -158,6 +162,7 @@ class ForgeScreen extends PagesScreen<Page> {
   begin(): void {
     this.show();
     void this.load();
+    void readNamesInEnvironment(this.call).then((names) => this.keepingRows(() => { this.inEnvironment = names; }));
   }
 
   protected leave(): void {
@@ -484,10 +489,13 @@ class ForgeScreen extends PagesScreen<Page> {
         text: shown.isElsewhere ? 'What is stored now is for another server and is not sent to this one.' : 'What is left empty stays as it is stored.',
       }],
       rows: [
-        ...forge.signIn.map(({ key, label, isSecret = false, help }) => this.field(
-          { id: key, label, value: signIn[key] ?? '', help, whenEmpty: 'not changed', isSecret },
-          (text) => { shown.signIn = { ...shown.signIn, [key]: isSecret ? typedSecret(text) : text }; },
-        )),
+        ...forge.signIn.map((field) => {
+          const { key, label, isSecret = false } = field;
+          return this.field(
+            { id: key, label, value: signIn[key] ?? '', help: keyFieldHelp(field, this.inEnvironment), whenEmpty: 'not changed', isSecret },
+            (text) => { shown.signIn = { ...shown.signIn, [key]: isSecret ? typedSecret(text) : text }; },
+          );
+        }),
         { id: 'save', label: 'Save', decides: true, run: () => this.saveSignIn(shown) },
       ],
     };
@@ -516,7 +524,7 @@ class ForgeScreen extends PagesScreen<Page> {
       return;
     }
     this.work('Saving', async () => {
-      await forge.saveSignIn(this.callFor(forge), signIn);
+      const note = await forge.saveSignIn(this.callFor(forge), signIn);
       if (shown.signIn === signIn) shown.signIn = {};
       // Which server is set up may be another one now.
       this.remotes = await this.readRemotes().catch(() => this.remotes);
@@ -530,7 +538,7 @@ class ForgeScreen extends PagesScreen<Page> {
           this.look(forge, name);
         }
       }
-      return `Saved the sign-in for ${forge.name}`;
+      return note ? `Saved the sign-in for ${forge.name}. ${note}` : `Saved the sign-in for ${forge.name}`;
     });
   }
 

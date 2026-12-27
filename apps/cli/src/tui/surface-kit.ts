@@ -86,7 +86,7 @@ export const NARROW_MODAL_BREAKPOINT = 90;
 const MAX_MODAL_WIDTH = 124;
 export const MODAL_PAD_X = 4;
 export const MODAL_MARK_INSET = 2;
-const INSET_PAD_X = 2;
+export const INSET_PAD_X = 2;
 const HINT_GAP = 3;
 const HINT_RIGHT_RESERVE = 14;
 

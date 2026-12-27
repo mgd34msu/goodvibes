@@ -20,7 +20,14 @@ import {
   type CoreToolDefinition,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
-import { BUILTIN_PROVIDER_MAP, SIGN_IN_PROVIDERS, SUBSCRIPTION_PROVIDERS, type BuiltinProviderSpec, type ProviderWithStatus } from './provider-catalog.ts';
+import {
+  BUILTIN_PROVIDER_MAP,
+  BUILTIN_PROVIDERS,
+  SIGN_IN_PROVIDERS,
+  SUBSCRIPTION_PROVIDERS,
+  type BuiltinProviderSpec,
+  type ProviderWithStatus,
+} from './provider-catalog.ts';
 import {
   computeUsageCostUsd,
   ContextWindowRegistry,
@@ -101,6 +108,7 @@ import {
   isAbortLikeError,
   isTruncatedStopReason,
   isUnresolvedSecretRef,
+  lookupCredential,
   lookupCredentialAsync,
   MAX_COMPLETION_REPAIR_ROUNDS,
   parseLocalEnvEndpoints,
@@ -608,6 +616,17 @@ export class NativeAgentDriver implements AgentDriver {
   /** Load optional user-defined custom providers from `~/.goodvibes/v4/providers.json`. */
   private loadCustomProviders(): BuiltinProviderSpec[] {
     return loadCustomProviders(this.options.customProvidersPath);
+  }
+
+  /** The names the keys of the providers are looked up under, and what else they need. */
+  keyNames(): readonly string[] {
+    const env = this.options.env ?? process.env;
+    // The key that was typed in for a connection comes before the one its file entry names.
+    const connections = this.loadCustomProviders().filter(({ keySecret }) => !lookupCredential(keySecret, env, this.options.secretResolver));
+    return [
+      ...[...BUILTIN_PROVIDERS, ...connections].flatMap(({ apiKeyEnv, altApiKeyEnv, needsToo = [] }) => [apiKeyEnv, altApiKeyEnv, ...needsToo.map(({ key }) => key)]),
+      'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',
+    ].filter((name) => name !== undefined);
   }
 
   /** Live `/models` discovery for OpenAI-compatible, Anthropic, and Google Gemini provider endpoints. */

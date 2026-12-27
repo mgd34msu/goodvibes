@@ -2,6 +2,8 @@
 import {
   chooseReadingVoice,
   isUnknownMethod,
+  keyFieldHelp,
+  readNamesInEnvironment,
   readReadingVoice,
   readSpeechServices,
   saveSpeechService,
@@ -34,6 +36,8 @@ class SpeechScreen extends PagesScreen<Page> {
   private problem: string | undefined;
   private isOff = false;
   private typed: Readonly<Record<string, string>> = {};
+  /** The keys that are taken from the environment GoodVibes was started with. */
+  private inEnvironment: readonly string[] = [];
   /** Counts the readings; the newest is shown. */
   private turn = 0;
 
@@ -44,6 +48,7 @@ class SpeechScreen extends PagesScreen<Page> {
   begin(): void {
     this.show();
     void this.load();
+    void readNamesInEnvironment(this.call).then((names) => this.keepingRows(() => { this.inEnvironment = names; }));
   }
 
   protected leave(): void {
@@ -168,10 +173,20 @@ class SpeechScreen extends PagesScreen<Page> {
       title: speechServiceName(id),
       lines: needs.length > 1 ? [{ text: 'What is left empty stays as it is stored.' }] : [],
       rows: [
-        ...needs.map(({ key, label, isSecret = false, help }) => this.field(
-          { id: key, label, value: this.typed[key] ?? '', help, whenEmpty: this.services?.some((service) => service.id === id && service.available) ? 'not changed' : 'missing', isSecret },
-          (text) => { this.typed = { ...this.typed, [key]: isSecret ? typedSecret(text) : text }; },
-        )),
+        ...needs.map((field) => {
+          const { key, label, isSecret = false } = field;
+          return this.field(
+            {
+              id: key,
+              label,
+              value: this.typed[key] ?? '',
+              help: keyFieldHelp(field, this.inEnvironment),
+              whenEmpty: this.services?.some((service) => service.id === id && service.available) ? 'not changed' : 'missing',
+              isSecret,
+            },
+            (text) => { this.typed = { ...this.typed, [key]: isSecret ? typedSecret(text) : text }; },
+          );
+        }),
         { id: 'save', label: 'Save', decides: true, run: () => this.save(id) },
       ],
     };

@@ -1550,6 +1550,13 @@ export class DaemonPluginHost {
     return [...this.providers.values()];
   }
 
+  /** The names under which the keys of these providers are looked up. */
+  providerKeyNames(): readonly string[] {
+    return this.listProviders().flatMap(({ trustTier, config: { apiKeyEnv } }) => (
+      trustTier === 'trusted' && typeof apiKeyEnv === 'string' && apiKeyEnv.trim() ? [apiKeyEnv.trim()] : []
+    ));
+  }
+
   /**
    * Resolve a `NativeProviderEndpoint` for a model targeting a plugin-registered provider.
    * Built-in provider prefixes and models are NEVER hijacked by plugin providers; only

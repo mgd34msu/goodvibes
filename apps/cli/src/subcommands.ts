@@ -2,7 +2,17 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync } from
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
-import { isUnknownMethod, nameOfProgram, readWholeList, stateWords, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
+import {
+  isUnknownMethod,
+  nameOfProgram,
+  readNamesInEnvironment,
+  readWholeList,
+  stateWords,
+  storeKeys,
+  whyNotDone,
+  type GoodVibesClient,
+  type ProgramRpcCall,
+} from '@goodvibes/client-runtime';
 import type { WatchedCheck } from '@goodvibes/client-runtime/check-words';
 import type { TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import {
@@ -10,6 +20,8 @@ import {
   deletedKeyNote,
   FOLDER_WITHOUT_PROJECT,
   isAtWork,
+  keyInEnvironmentNote,
+  listedKeysNotes,
   pastedSecret,
   PERMISSION_MODE_MEANINGS,
   scheduleTimeText,
@@ -18,6 +30,7 @@ import {
   type DriverId,
   type FleetNodeRecord,
   type ListedHook,
+  type ListedKeys,
   type PermissionMode,
   type ProjectRecord,
   type ScheduleList,
@@ -250,6 +263,45 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
     'WantedBy=default.target',
     '',
   ].join('\n');
+}
+
+/** `goodvibes auth set` and `goodvibes secrets set`, with the words after that. The key is typed hidden when it is not among them. */
+export async function storeKeyCommand(
+  client: GoodVibesClient,
+  command: 'auth' | 'secrets',
+  [key, ...words]: readonly string[],
+  { readStdin, stdinText, isTty, output, stdin, out, errOut }: {
+    readonly readStdin?: boolean | undefined;
+    readonly stdinText?: string | undefined;
+    readonly isTty: boolean;
+    readonly output: 'text' | 'json' | 'stream-json';
+    readonly stdin?: NodeJS.ReadableStream | undefined;
+    readonly out: (s: string) => void;
+    readonly errOut: (s: string) => void;
+  },
+): Promise<number> {
+  const usage = (): number => emitUsageError(`Usage: goodvibes ${command} set <KEY> [--stdin]. In a terminal you are asked for the value.`, output, out, errOut);
+  if (!key) return usage();
+  const call: ProgramRpcCall = (method, params) => client.call(method, params);
+  const inCommand = words.join(' ').trim();
+  let value = '';
+  if (readStdin) {
+    value = typedSecret(stdinText ?? await new Response(Bun.stdin.stream()).text());
+  } else if (inCommand) {
+    errOut('Warning: a key or password in the command itself stays in the history of your shell, and other programs can read it. Leave <VALUE> out to type it hidden, or give it with --stdin.\n');
+    value = inCommand;
+  } else if (isTty && output === 'text') {
+    if ((await readNamesInEnvironment(call)).includes(key)) out(`${sanitizeDisplayText(keyInEnvironmentNote(key))}\n`);
+    const entered = await readHiddenSecretFromTty(key, out, stdin);
+    if (entered === null) return 130;
+    value = entered;
+  }
+  if (!value) return usage();
+  const note = await storeKeys(call, { [key]: value });
+  out(output === 'json'
+    ? `${JSON.stringify({ ok: true, key, ...(note ? { note } : {}) })}\n`
+    : `${sanitizeDisplayText([`"${key}" is stored encrypted.`, note].filter(Boolean).join(' '))}\n`);
+  return 0;
 }
 
 /** Deletes a key and returns what else there is to say; when none was stored, that is an error. */
@@ -819,29 +871,7 @@ export async function handleExtendedSubcommand(input: {
 
   if (command === 'auth') {
     const action = subArgs[0] ?? 'status';
-    if (action === 'set') {
-      if (!subArgs[1]) {
-        return emitUsageError('Usage: goodvibes auth set <KEY> [--stdin]. In a terminal you are asked for the value.', output, out, errOut);
-      }
-      const positionalVal = subArgs.slice(2).join(' ').trim();
-      let val = '';
-      if (readStdin) {
-        val = typedSecret(stdinText ?? await new Response(Bun.stdin.stream()).text());
-      } else if (positionalVal) {
-        errOut('Warning: a key or password in the command itself stays in the history of your shell, and other programs can read it. Leave <VALUE> out to type it hidden, or give it with --stdin.\n');
-        val = positionalVal;
-      } else if (isTty && output === 'text') {
-        const entered = await readHiddenSecretFromTty(subArgs[1], out, stdin);
-        if (entered === null) return 130;
-        val = entered;
-      }
-      if (!val) {
-        return emitUsageError('Usage: goodvibes auth set <KEY> [--stdin]. In a terminal you are asked for the value.', output, out, errOut);
-      }
-      await client.call('secrets.set', { key: subArgs[1], value: val });
-      out(output === 'json' ? `${JSON.stringify({ ok: true, key: subArgs[1] })}\n` : `"${sanitizeDisplayText(subArgs[1])}" is stored encrypted.\n`);
-      return 0;
-    }
+    if (action === 'set') return storeKeyCommand(client, 'auth', subArgs.slice(1), { readStdin, stdinText, isTty: Boolean(isTty), output, stdin, out, errOut });
     if (action === 'login') {
       const provider = subArgs[1]?.trim() || 'github-copilot';
       if (provider !== 'github-copilot') {
@@ -881,7 +911,7 @@ export async function handleExtendedSubcommand(input: {
       );
       if (output === 'json') printVal(poll);
       else out(poll.status === 'authorized'
-        ? 'You are signed in to GitHub Copilot.\n'
+        ? `${sanitizeDisplayText(poll.message ?? 'You are signed in to GitHub Copilot.')}\n`
         : `You are not signed in to GitHub Copilot: ${sanitizeDisplayText(poll.message || poll.error || (poll.status === 'pending' ? 'the code was not entered yet' : poll.status))}\n`);
       return poll.status === 'authorized' ? 0 : 1;
     }
@@ -909,18 +939,20 @@ export async function handleExtendedSubcommand(input: {
       return emitUsageError(`Unknown auth subcommand "${action}". Usage: goodvibes auth [status|set <KEY>|delete <KEY>|login github-copilot|poll github-copilot <id>]`, output, out, errOut);
     }
     const [secs, provs, drvs] = await Promise.all([
-      client.call<{ secrets: Array<{ key: string; scope: string }> }>('secrets.list', {}),
+      client.call<ListedKeys>('secrets.list', {}),
       client.call<{ providers: Array<{ id: string; configured: boolean; apiKeyEnv?: string }> }>('providers.list', {}),
       client.call<{ drivers: Array<{ id: string; installed: boolean; authenticated: boolean; signInUnknown?: boolean }> }>('drivers.status', {}),
     ]);
     const report = {
       storedSecrets: secs.secrets,
+      inEnvironment: secs.inEnvironment,
       configuredProviders: provs.providers.filter((p) => p.configured).map((p) => p.id),
       drivers: drvs.drivers.map(({ id, installed, authenticated, signInUnknown }) => ({ id, installed, authenticated, ...(signInUnknown ? { signInUnknown } : {}) })),
     };
     if (output === 'json') printVal(report);
     else {
       out(`Stored keys and passwords (${secs.secrets.length}): ${secs.secrets.map((s) => sanitizeDisplayText(s.key)).join(', ') || 'none'}\n`);
+      for (const note of listedKeysNotes(secs)) out(`${sanitizeDisplayText(note)}\n`);
       out(`Providers ready for use (${report.configuredProviders.length}): ${report.configuredProviders.map(sanitizeDisplayText).join(', ') || 'none'}\n`);
       out('Programs:\n');
       for (const d of report.drivers) {

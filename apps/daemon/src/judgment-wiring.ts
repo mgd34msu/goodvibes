@@ -1,3 +1,4 @@
+import type { KeyPlace } from '@goodvibes/contracts';
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import {
   computeStatisticalDrift,
@@ -23,7 +24,7 @@ import {
 import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import type { DaemonLiveServices, DecisionDriftSummary } from './daemon-context.ts';
-import { adapterOf, decisionEndpoint, DecisionModel, storedFallbacks, type KeyPlace } from './decision-model.ts';
+import { adapterOf, decisionEndpoint, DecisionModel, storedFallbacks } from './decision-model.ts';
 
 export interface DaemonJudgmentDeps {
   readonly dataDir: string;

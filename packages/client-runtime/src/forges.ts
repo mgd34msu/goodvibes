@@ -4,6 +4,7 @@ import type { ListPage } from '@goodvibes/contracts/paged-list';
 import { checkWords } from './check-words.ts';
 import type { ProgramRpcCall } from './program-models.ts';
 import { filledIn, type AccessField } from './sign-in-fields.ts';
+import { storeKeys } from './stored-keys.ts';
 
 /** A pull request, an issue or a work item. */
 export interface ForgeItem {
@@ -70,7 +71,8 @@ export interface Forge {
   readonly signIn: readonly AccessField[];
   /** The field of the sign-in for the address of a server of one's own, as it stands in the browser. */
   readonly serverField: string;
-  readonly saveSignIn: (call: ProgramRpcCall, typed: Readonly<Record<string, string>>) => Promise<void>;
+  /** Answers what else there is to know when a key from the environment is used instead. */
+  readonly saveSignIn: (call: ProgramRpcCall, typed: Readonly<Record<string, string>>) => Promise<string | undefined>;
 }
 
 /** How a forge names a repository, and what it answers. */
@@ -153,7 +155,9 @@ function forge({ parts, lists, checks, newPullRequest, review, configure, ...kno
     }),
     saveSignIn: async (call, typed) => {
       const filled = filledIn(typed);
-      await (configure ? call(configure, filled) : call('secrets.setAll', { secrets: filled }));
+      if (!configure) return storeKeys(call, filled);
+      await call(configure, filled);
+      return undefined;
     },
   };
 }

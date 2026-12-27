@@ -11,6 +11,8 @@ import {
   isSignInOver,
   KEEPS_CONVERSATIONS,
   keyHoldLine,
+  keyInEnvironmentNote,
+  keyPlaceLine,
   mcpLeftOutToolsLine,
   mcpServerNeedLabel,
   mcpServerNextLine,
@@ -23,11 +25,13 @@ import {
   programServerNote,
   programSetupAction,
   programVersionLine,
+  providerKeyLine,
   providerSettingLine,
   toolCountText,
   updateForTerminal,
   type Connection,
   type KeyHold,
+  type KeyPlace,
   type McpServerStanding,
   type McpServerVariable,
   type ProgramAccountStatus,
@@ -54,6 +58,7 @@ import {
   firstLines,
   fitModalPresetHeight,
   inset,
+  INSET_PAD_X,
   insetLines,
   resolveKitTokens,
   scrollCountText,
@@ -398,6 +403,8 @@ export interface ProviderModalEntry {
   /** What it needs beside its key. */
   readonly settings?: readonly ProviderSetting[] | undefined;
   readonly access?: ProviderAccess | undefined;
+  /** Where its key is. */
+  readonly keyPlace?: KeyPlace | undefined;
   readonly localOnly?: boolean | undefined;
   readonly subscriptionProvider?: SubscriptionAuthKind | undefined;
   readonly program?: ProgramAccountEntry | undefined;
@@ -732,10 +739,12 @@ export function buildProvidersModal(input: {
   const keyTarget = input.setKeyTarget ?? focused;
   const buildSubmodeLines = (): InsetLine[] => {
     if (input.mode === 'set-key' && keyTarget) {
+      const { keyPlace } = input.providers.find(({ id }) => id === keyTarget.id) ?? {};
       return [
         { text: `Key for ${keyTarget.displayName ?? keyTarget.id}`, style: { fg: tokens.text, bold: true } },
         { text: '', typed: typedHidden(input.keyDraft, input.cursor), style: { fg: tokens.text } },
         { text: 'It is kept encrypted on this computer.', style: { fg: tokens.textFaint } },
+        ...(keyPlace?.isVariable ? [{ text: providerKeyLine({ keyPlace }, keyTarget.apiKeyEnv ?? ''), style: { fg: tokens.warning } }] : []),
       ];
     }
     if (input.mode === 'sign-in' && input.programSignIn) {
@@ -812,10 +821,12 @@ export function buildProvidersModal(input: {
             ? 'You sign in with your ChatGPT account in a browser.'
             : 'You sign in with your GitHub account: with a code that you enter on a page of GitHub.',
           style: { fg: tokens.textMuted },
-        });
+        }, ...(focused.keyPlace?.isVariable ? [{ text: keyInEnvironmentNote(focused.keyPlace.name), style: { fg: tokens.textMuted } }] : []));
       } else if (focused.apiKeyEnv) {
         lines.push({
-          text: `The key can also be in the variable ${focused.apiKeyEnv}${focused.altApiKeyEnv ? ` or ${focused.altApiKeyEnv}` : ''}.`,
+          text: focused.keyPlace
+            ? `Key: ${keyPlaceLine(focused.keyPlace)}.`
+            : `The key can also be in the variable ${focused.apiKeyEnv}${focused.altApiKeyEnv ? ` or ${focused.altApiKeyEnv}` : ''}.`,
           style: { fg: tokens.textMuted },
         }, ...(focused.settings ?? []).map((setting) => ({
           text: sanitizeDisplayText(`${setting.label}: ${providerSettingLine(setting)}`),
@@ -853,13 +864,16 @@ export function buildProvidersModal(input: {
     const innerW = Math.max(1, frame.r - frame.l + 1);
     if (input.statusNotice && curTop <= frame.bottom) {
       const notice = noticeLine(input.statusNotice, tokens);
-      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
-      curTop += 1;
+      for (const line of firstLines(notice.text, innerW, Math.max(1, Math.floor((frame.bottom - curTop + 1) / 2)))) {
+        frame.canvas.put(frame.l, curTop, line, notice.style);
+        curTop += 1;
+      }
     }
     if (submodeLines.length > 0 && curTop <= frame.bottom) {
       const room = frame.bottom - curTop + 1;
+      const lineCount = submodeLines.reduce((count, { text }) => count + wrapLines(text, Math.max(1, innerW - 2 * INSET_PAD_X)).length, 0);
       // The address of a sign-in page can take many rows.
-      const promptH = input.mode === 'sign-in' ? room : Math.min(Math.max(4, submodeLines.length + 2), room);
+      const promptH = input.mode === 'sign-in' ? room : Math.min(Math.max(4, lineCount + 2), room);
       const p = inset(frame.canvas, frame.l, curTop, innerW, promptH);
       insetLines(frame.canvas, p, p.l, p.top, submodeLines);
       const afterPromptTop = curTop + promptH + 1;
@@ -868,7 +882,12 @@ export function buildProvidersModal(input: {
         frame.hintRight = scrollCountText(res.above, res.below);
       }
     } else {
-      const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+      // There is no room for the details beside the list, so the row says where its key is.
+      const told = rows.map((row, at): KitRow => {
+        const keyPlace = filtered[at]?.keyPlace;
+        return keyPlace ? { ...row, desc: `${row.desc ?? ''} · ${keyPlaceLine(keyPlace)}` } : row;
+      });
+      const res = drawList(frame.canvas, { rows: told, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
       frame.hintRight = scrollCountText(res.above, res.below);
     }
   }

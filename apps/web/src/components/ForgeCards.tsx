@@ -15,6 +15,7 @@ import { askingInTurn, type Asker } from '../lib/step-up-rpc.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';
+import { useNamesInEnvironment } from '../lib/use-names-in-environment.ts';
 import { useProjectRemotes, useReturns } from '../lib/use-project-remotes.ts';
 import { ElsewhereLine } from './ElsewhereLine.tsx';
 import { AS_TYPED } from './FormField.tsx';
@@ -193,6 +194,7 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
   const troubles = isShown ? troublesOf(parts) : [];
   const needsSignIn = isElsewhere || troubles.some(({ reading }) => reading.code === 'SIGN_IN_NEEDED');
   const isSigningIn = isSignInOpen ?? needsSignIn;
+  const inEnvironment = useNamesInEnvironment(client, isSigningIn);
 
   if (isElsewhere ? isModuleOff : all.every(({ reading }) => reading?.isOff)) {
     return (
@@ -322,16 +324,17 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
         <div style={{ marginTop: 8 }}>
           <SignInForm
             fields={forge.signIn}
+            inEnvironment={inEnvironment}
             given={isElsewhere && at ? { [forge.serverField]: at.server } : undefined}
             isBusy={isBusy}
             onSave={(entered) => act(async () => {
               if (!client) return '';
-              await forge.saveSignIn(callOf(client), entered);
+              const note = await forge.saveSignIn(callOf(client), entered);
               setSignInOpen(undefined);
               onSignedIn();
               // Another server may have what this one has not.
               if (isShown) load(all, { isByPerson: true, isChanged: true });
-              return `Saved the sign-in for ${forge.name}.`;
+              return [`Saved the sign-in for ${forge.name}.`, note].filter(Boolean).join(' ');
             })}
           />
         </div>

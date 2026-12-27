@@ -333,9 +333,14 @@ function duckDuckGo(query: string, limit: number): SearchService {
   };
 }
 
+/** The names that are asked for below. */
+export const SEARCH_KEYS = [
+  'BRAVE_API_KEY', 'BRAVE_SEARCH_API_KEY', 'TAVILY_API_KEY', 'EXA_API_KEY', 'FIRECRAWL_API_KEY', 'PERPLEXITY_API_KEY', 'SEARXNG_URL',
+] as const;
+
 /** The first service that the person has a key for, in this order. `kind` tells one from another. */
 export function searchServiceFor(
-  secret: (key: string) => string | undefined, query: string, limit: number,
+  secret: (key: (typeof SEARCH_KEYS)[number]) => string | undefined, query: string, limit: number,
 ): { readonly kind: string; readonly service: SearchService } {
   const braveKey = secret('BRAVE_API_KEY') ?? secret('BRAVE_SEARCH_API_KEY');
   if (braveKey) return { kind: 'brave', service: brave(braveKey, query, limit) };

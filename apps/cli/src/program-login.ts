@@ -317,8 +317,8 @@ export async function signInToSubscriptionInLines(client: Client, provider: Subs
         const codeOrUrl = await questions.insist(ADDRESS_QUESTION);
         if (over.signal.aborted || stopped.aborted) return;
         if (codeOrUrl === undefined) return cancel();
-        await client.call('auth.subscription.complete', { flowId, codeOrUrl }).then(
-          () => { over.abort(); say(`Signed in to ${name}.`); },
+        await client.call<{ readonly message?: string }>('auth.subscription.complete', { flowId, codeOrUrl }).then(
+          ({ message }) => { over.abort(); say(message ?? `Signed in to ${name}.`); },
           (err: unknown) => say(errorText(err)),
         );
       }
@@ -335,7 +335,7 @@ export async function signInToSubscriptionInLines(client: Client, provider: Subs
         .catch(() => ({ status: 'pending', message: undefined }));
       if (status === 'pending' || over.signal.aborted) continue;
       over.abort();
-      say(status === 'authorized' ? `Signed in to ${name}.` : message ?? `The sign-in to ${name} did not succeed.`);
+      say(message ?? (status === 'authorized' ? `Signed in to ${name}.` : `The sign-in to ${name} did not succeed.`));
     }
     if (stopped.aborted && !over.signal.aborted) await cancel();
     await typing;

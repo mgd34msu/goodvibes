@@ -2,12 +2,17 @@
  * What was found out while one command is judged, above all where the links in a path lead. The same few folders come up in every
  * line and in every check, and each look at the disk takes longer than the rest of the work on that line.
  */
-export type Memory = Map<string, Map<string, unknown>>;
+export class Memory extends Map<string, Map<string, unknown>> {
+  /** Set while everything else stands still for the work on the command, which then has to break off when it takes long. */
+  isInHaste = false;
+}
 
 let memory: Memory | undefined;
 
+export const isInHaste = (): boolean => memory?.isInHaste === true;
+
 /** What is found out in `run` is known until `run` is over. Work that is done in several steps hands in the same memory each time. */
-export function remembering<T>(run: () => T, own: Memory = memory ?? new Map()): T {
+export function remembering<T>(run: () => T, own: Memory = memory ?? new Memory()): T {
   const before = memory;
   memory = own;
   try {

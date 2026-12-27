@@ -684,7 +684,7 @@ export class PolicyGate {
 
   /** Says why a shell command is on GoodVibes' or the user's never-run list. Everything else goes on while a long script is read for that. */
   checkNeverRunAside(command: string, workspaceRoot?: string, stop?: AbortSignal): Promise<string | undefined> {
-    return remembering(() => checkNeverRunAside(stop, this.customNeverRun, this.policyPackNeverRun, command, workspaceRoot));
+    return checkNeverRunAside(stop, this.customNeverRun, this.policyPackNeverRun, command, workspaceRoot);
   }
 
   /** The same at once. For what is short: everything else stands still until it is done. */
@@ -697,7 +697,7 @@ export class PolicyGate {
   }
 
   evaluate(rawReq: PolicyRequest): Promise<PolicyDecision> {
-    const decided = evaluatePolicyRequest(
+    return evaluatePolicyRequest(
       {
         customNeverRun: this.customNeverRun,
         policyPackNeverRun: this.policyPackNeverRun,
@@ -710,14 +710,9 @@ export class PolicyGate {
         matchTool: (req, action, scope) => this.matchTool(req, action, scope),
         matchKept: (req, deletes, action) => this.matchKept(req, deletes, action),
         matchPolicyPackRules: (req, action, precomputed) => this.matchPolicyPackRules(req, action, precomputed),
+        policyPackWarnings: (req) => this.policyPackWarnings(req),
       },
       rawReq,
     );
-    if (this.policyPackRules.size === 0) return decided;
-    return decided.then((decision) => {
-      if (decision.action === 'deny') return decision;
-      const warnings = this.policyPackWarnings(rawReq);
-      return warnings.length > 0 ? { ...decision, warnings } : decision;
-    });
   }
 }

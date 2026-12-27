@@ -40,6 +40,7 @@ import {
   FleetCoordinator,
   takesNoMessages,
   type FleetRemoteControlHandler,
+  type RunningProgram,
 } from '@goodvibes/fleet';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import { isAcpAgentAllowed, type ExposureTracker, type ManagedPolicy, type PolicyGate } from '@goodvibes/policy';
@@ -1238,7 +1239,7 @@ export function createDaemonFleetCoordinator(deps: {
     if (live.daemonStopped || sink.isClosed() || process.env['GOODVIBES_TEST_ISOLATED'] === '1') return;
     if (process.platform !== 'linux') return;
     try {
-      const lines: string[] = [];
+      const running: RunningProgram[] = [];
       const parents = new Map<number, number>();
       for (const entry of readdirSync('/proc')) {
         if (!/^\d+$/.test(entry)) continue;
@@ -1249,9 +1250,7 @@ export function createDaemonFleetCoordinator(deps: {
           const stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
           const parent = Number.parseInt(stat.slice(stat.lastIndexOf(')') + 1).trim().split(' ')[1] ?? '', 10);
           if (Number.isFinite(parent)) parents.set(pid, parent);
-          const raw = readFileSync(`/proc/${entry}/cmdline`, 'utf8');
-          const cmd = raw.replace(/\0+/g, ' ').trim();
-          if (cmd) lines.push(`${pid} ${cmd}`);
+          running.push({ pid, parent, args: readFileSync(`/proc/${entry}/cmdline`, 'utf8').split('\0') });
         } catch {
           // Process exited or unreadable
         }
@@ -1269,8 +1268,7 @@ export function createDaemonFleetCoordinator(deps: {
           for (const member of chain) own.add(member);
         }
       }
-      const observed = detectObservedExternalProcesses(lines.join('\n'), own);
-      fleet.syncObservedExternalProcesses(observed);
+      fleet.syncObservedExternalProcesses(detectObservedExternalProcesses(running, own));
     } catch {
       // Best-effort process observation
     }

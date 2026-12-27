@@ -1,15 +1,15 @@
 /** What a viewer shows of a PDF: a part of a page as a picture, and where the words stand on it. Loaded only by the worker that does it. */
 import type { PDFiumDocument, PDFiumPage } from '@hyzyla/pdfium';
 import type { PdfPagePart, PdfWords } from './pdf.ts';
-import { opened, wholePage } from './pdf-reader.ts';
+import { FARTHEST, opened, wholePage } from './pdf-reader.ts';
 import { plainPng } from './picture-decoders.ts';
 import type { Picture } from './pictures.ts';
 
 const JPEG_QUALITY = 85;
 /** More than any screen shows of a page. */
 const MAX_PIXELS = 40_000_000;
-/** PDFium leads a line to a wrong place when one of its ends is more pixels away from the picture than this. */
-const MAX_DISTANCE = 50_000;
+/** No JPEG is wider or higher. */
+const MAX_SIDE = 65_535;
 /** What an ordinary sheet has, for a page that does not say its size. */
 const SHEET = [612, 792] as const;
 /** An answer with many pages ends after the page with which it has so many letters. */
@@ -77,7 +77,7 @@ interface Drawing {
 function drawable(asked: Drawing): Drawing {
   const { pageWidth, pageHeight, x, y, width, height } = asked;
   const farthest = Math.max(x, pageWidth - x, y, pageHeight - y);
-  const scale = Math.min(1, MAX_DISTANCE / farthest, Math.sqrt(MAX_PIXELS / (width * height)));
+  const scale = Math.min(1, FARTHEST / farthest, MAX_SIDE / Math.max(width, height), Math.sqrt(MAX_PIXELS / (width * height)));
   const smaller = (side: number): number => Math.max(1, Math.round(side * scale));
   return {
     pageWidth: smaller(pageWidth),

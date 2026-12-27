@@ -29,6 +29,7 @@ import {
   isStopping,
   newIdempotencyKey,
   nameOfProgram,
+  NOT_REACHED,
   programState,
   secretPromptIn,
   suggestedNextMessage,
@@ -290,7 +291,8 @@ export function ChatView(props: {
   const isLoaded = useIsSessionLoaded(effectiveStore, activeSessionId);
   const isCurrent = useIsSessionCurrent(effectiveStore, activeSessionId);
   const isFirstConnecting = useClientStore(effectiveStore, (known) =>
-    known.cursor === 0 && known.connection !== 'connected' && !(known.connection === 'disconnected' && known.lastError));
+    known.cursor === 0 && (known.connection === 'connecting'
+      || (known.connection !== 'connected' && (!known.lastError || known.lastError === NOT_REACHED))));
   const storeOlderCount = useOlderMessageCount(effectiveStore, activeSessionId);
   const storeNotes = useSessionNotes(effectiveStore, activeSessionId);
   const storeQueued = useSessionQueued(effectiveStore, activeSessionId);

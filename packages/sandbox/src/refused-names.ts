@@ -55,14 +55,18 @@ export interface CommandWords {
   readonly all: ReadonlySet<string>;
   /** Those of which a part could be taken for the whole name. */
   readonly odd: ReadonlySet<string>;
+  /** What the shell opens itself, as in `> a`. */
+  readonly opened: ReadonlySet<string>;
 }
 
 const IS_ODD = /[\s'"`‘’“”„«»]/;
 
-export const commandWords = (all: ReadonlySet<string>): CommandWords => ({ all, odd: new Set([...all].filter((word) => IS_ODD.test(word))) });
+export const commandWords = (all: ReadonlySet<string>, opened: ReadonlySet<string> = new Set()): CommandWords =>
+  ({ all, odd: new Set([...all].filter((word) => IS_ODD.test(word))), opened });
 
 export function wordsOfShell(text: string): CommandWords {
-  const all = new Set<string>();
+  const [all, opened] = [new Set<string>(), new Set<string>()];
+  let isOpened = false;
   /** For each open bracket and backtick, whether it stands in double quotes. */
   const around: { readonly mark: string; readonly isQuoted: boolean }[] = [];
   let isQuoted = false;
@@ -73,6 +77,8 @@ export function wordsOfShell(text: string): CommandWords {
     // `of=a`
     const value = word.indexOf('=') + 1;
     if (value > 0) all.add(word.slice(value));
+    if (isOpened) opened.add(word);
+    isOpened = false;
     word = undefined;
   };
   const goIn = (mark: string): void => {
@@ -112,11 +118,13 @@ export function wordsOfShell(text: string): CommandWords {
     else if (letter === ')') {
       end();
       if (around.at(-1)?.mark === '(') isQuoted = around.pop()?.isQuoted === true;
-    } else if (/[\s;&|<>]/.test(letter)) end();
-    else word = (word ?? '') + letter;
+    } else if (/[\s;&|<>]/.test(letter)) {
+      end();
+      isOpened ||= letter === '<' || letter === '>';
+    } else word = (word ?? '') + letter;
   }
   end();
-  return commandWords(all);
+  return commandWords(all, opened);
 }
 
 /** Whether an odd number of backslashes stands before this place. */

@@ -62,17 +62,24 @@ const STAYING = new Set((
   + 'echo printf true pwd sleep date test ['
 ).split(' '));
 
+/** Those of them that show what is in a file, where others can have said something. */
+const SHOWING = new Set('tee dd cat head tail grep rg sort uniq cut tr diff'.split(' '));
+
 /**
  * Says of a name that isn't a full path whether it certainly means something seen from where the command started. After a `cd`,
- * and of a script, `make` or `git`, nobody knows in which folder it was by then. And a name that isn't in the command itself
- * can come from a file that it shows.
+ * and of a script, `make` or `git`, nobody knows in which folder it was by then. And a name that isn't in the command itself,
+ * or that comes in a line of a program that isn't, can come from a file that it shows.
  */
-function whetherFromStart(text: string, { all }: CommandWords): (name: string) => boolean {
+function whetherFromStart(text: string, { all, opened }: CommandWords): (name: string, line: string) => boolean {
   // Quotes are not looked at: at worst, a word in them is taken for a program that isn't known.
-  const programs = text.replace(/[<>]&|&>/g, ' ').split(/[;&|(){}`\n]/).flatMap((part) => part.trim().split(/\s/, 1)).filter((word) => word !== '');
-  if (!programs.every((word) => STAYING.has(word)) || /\s-(?:exec|ok)/.test(text)) return () => false;
+  const programs = new Set(
+    text.replace(/[<>]&|&>|>\|/g, ' ').split(/[;&|(){}`\n]/).flatMap((part) => part.trim().split(/\s/, 1)).filter((word) => word !== ''),
+  );
+  if (![...programs].every((word) => STAYING.has(word)) || /\s-(?:exec|ok)/.test(text)) return () => false;
+  const canShowOthers = [...programs].some((word) => SHOWING.has(word));
   const words = `\0${[...all].join('\0')}`;
-  return (name) => {
+  return (name, line) => {
+    if (OF_SHELL.test(line) ? !opened.has(name) : canShowOthers && !programs.has(programOf(line))) return false;
     // `ls` says `.` when it is given no name, and `mkdir -p a/b` says `a`.
     if (all.has(name) || (name === '.' && all.has('ls')) || words.includes(`\0${name}/`)) return true;
     // `mv x a` says `a/x`.
@@ -173,7 +180,7 @@ export function explainRefusedChanges(folders: FoldersNotToChange, command: read
   const text = isScript ? script : command.join(' ');
   let words: CommandWords | undefined;
   const wordsOf = (): CommandWords => (words ??= isScript ? wordsOfShell(script) : commandWords(new Set(command)));
-  let isFromStart: ((name: string) => boolean) | undefined;
+  let isFromStart: ReturnType<typeof whetherFromStart> | undefined;
   let goneTo: readonly string[] | undefined;
   const realOf = realPaths();
   const lines = said.split('\n');
@@ -185,7 +192,7 @@ export function explainRefusedChanges(folders: FoldersNotToChange, command: read
     const inPython = refused && isChangeInPython(lines, index);
     if (!refused || inPython === false) continue;
     const isChange = refused.isChange || inPython === true || (STAYING.has(programOf(line)) && !OF_FIND.test(line));
-    const isHere = (name: string): boolean => !isAbsolute(name) && name.length < LONGEST_PATH && (isFromStart ??= whetherFromStart(text, wordsOf()))(name);
+    const isHere = (name: string): boolean => !isAbsolute(name) && name.length < LONGEST_PATH && (isFromStart ??= whetherFromStart(text, wordsOf()))(name, line);
     const isMeantHere = refused.isClear && refused.names.some((ways) => ways.some(isHere));
     for (const ways of refused.names) {
       const isKnown = isMeantHere || (refused.isClear && ways.every((way) => isAbsolute(way)));

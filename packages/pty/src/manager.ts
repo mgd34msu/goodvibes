@@ -8,9 +8,11 @@ import {
   assertWithinWorkspace,
   buildSanitizedEnv,
   type ContainmentResourceLimits,
+  hangUp,
   letFinish,
   type SandboxBackend,
   startIn,
+  withoutService,
   wrapContainedCommand,
 } from '@goodvibes/sandbox';
 import {
@@ -138,6 +140,8 @@ interface ActivePty {
   isUnlisted?: boolean | undefined;
   /** A shell that the user opened, not someone they let in. */
   isUsers?: boolean | undefined;
+  /** Such a shell without a sandbox around it. It ends as in any other terminal program: what was started with `nohup` goes on. */
+  isPlain?: boolean | undefined;
   proc: Bun.Subprocess;
   sandboxedWithBwrap: boolean;
   processesAbove: number;
@@ -539,6 +543,7 @@ export class PtyManager {
     const callerSessionId = caller?.sessionId?.trim() || undefined;
     const ownerPrincipalId = caller?.principalId?.trim() || undefined;
     const isNonAdminCaller = caller !== undefined && caller.isAdmin !== true;
+    const isUsers = !program && !isNonAdminCaller && callerSessionId === undefined;
 
     if (isNonAdminCaller && !ownerPrincipalId) {
       throw new Error('You have to sign in before you can open a terminal.');
@@ -614,6 +619,8 @@ export class PtyManager {
       resourceLimits: this.options?.resourceLimits,
     });
     let wrapped = wrap(!input.forcePipe);
+    const isPlain = isUsers && wrapped.containmentStatus !== 'active';
+    const argvOf = (cmd: readonly string[]): readonly string[] => (isPlain ? withoutService(cmd, 'Terminal in GoodVibes') : cmd);
 
     const terminalEnv = { TERM: 'xterm-256color', COLUMNS: String(cols), LINES: String(rows) };
     const env = program
@@ -655,7 +662,7 @@ export class PtyManager {
       // Wrap non-bwrap POSIX pipe-fallback shells in a new session (`setsid`, or `perl`/`python3`
       // `POSIX::setsid()` / `os.setsid()` fallback on macOS/BSD and minimal Linux hosts) so they own
       // a dedicated session/process group and background children can be safely reaped on exit/kill.
-      const wrappedPipe = wrapPipeFallbackWithSetsid(wrapped.cmd, wrapped.sandboxedWithBwrap);
+      const wrappedPipe = wrapPipeFallbackWithSetsid(argvOf(wrapped.cmd), wrapped.sandboxedWithBwrap);
       const startPipe = () => {
         try {
           return startIn(cwd, () => Bun.spawn([...wrappedPipe.argv], { cwd, env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' }));
@@ -741,7 +748,7 @@ export class PtyManager {
         // Use Bun 1.3+ real kernel PTY (`/dev/pts/N`) with live resize & interactive signals
         const ptyDecoder = new TextDecoder();
         nativeDecoder = ptyDecoder;
-        const proc = Bun.spawn(wrapped.cmd, {
+        const proc = Bun.spawn([...argvOf(wrapped.cmd)], {
           cwd,
           env,
           terminal: {
@@ -826,7 +833,8 @@ export class PtyManager {
     }
 
     if (program) entry.isUnlisted = true;
-    else if (!isNonAdminCaller && callerSessionId === undefined) entry.isUsers = true;
+    entry.isUsers = isUsers;
+    entry.isPlain = isPlain;
     this.sessions.set(ptyId, entry);
     if (!program) this.onListChanged?.();
     const onProcessExited = async (code: number): Promise<void> => {
@@ -845,7 +853,8 @@ export class PtyManager {
       // Snapshot session/PGID orphans immediately upon exit (before pipe drain timeout) so
       // both normal-exit cleanup and a concurrent kill() see them with verified starttimes.
       if (
-        !isLinuxRootPidRecycled(rootPid, entry.rootStartTime)
+        !entry.isPlain
+        && !isLinuxRootPidRecycled(rootPid, entry.rootStartTime)
         && entry.isProcessGroupLeader
         && typeof rootPid === 'number'
         && rootPid > 1
@@ -881,72 +890,7 @@ export class PtyManager {
         entry.info = { ...entry.info, running: false, exitCode: code };
         try { entry.terminal?.close(); } catch { /* already closed */ }
         if (!entry.killed) {
-          // Reap any orphaned background descendants that outlived a normal shell exit — on both
-          // native PTYs and setsid-wrapped pipe-fallback shells (Linux and macOS/BSD).
-          const orphanMap = new Map<number, TrackedProcess>();
-          if (entry.exitOrphans) {
-            for (const item of entry.exitOrphans) {
-              orphanMap.set(item.pid, item);
-            }
-          }
-          if (
-            !isLinuxRootPidRecycled(rootPid, entry.rootStartTime)
-            && entry.isProcessGroupLeader
-            && typeof rootPid === 'number'
-            && rootPid > 1
-          ) {
-            for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime)) {
-              if (!orphanMap.has(item.pid)) orphanMap.set(item.pid, item);
-            }
-          }
-          for (const existing of [...orphanMap.values()]) {
-            if (isSameProcessAlive(existing)) {
-              for (const desc of snapshotProcessSubtree(existing.pid, runPosixPsSync, existing.startTime)) {
-                if (!orphanMap.has(desc.pid)) orphanMap.set(desc.pid, desc);
-              }
-            }
-          }
-          const initialOrphans = [...orphanMap.values()];
-          if (initialOrphans.length > 0) {
-            const orphanCleanup = (async () => {
-              signalTrackedProcesses(initialOrphans, 'SIGTERM');
-              const deadline = Date.now() + 250;
-              while (Date.now() < deadline && initialOrphans.some((o) => isSameProcessAlive(o))) {
-                await new Promise<void>((r) => {
-                  const t = setTimeout(r, 25);
-                  unrefTimer(t);
-                });
-              }
-              // Re-scan after the SIGTERM grace window in case an orphan trapped SIGTERM and
-              // spawned a new child before exiting.
-              if (
-                !isLinuxRootPidRecycled(rootPid, entry.rootStartTime)
-                && entry.isProcessGroupLeader
-                && typeof rootPid === 'number'
-                && rootPid > 1
-              ) {
-                for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime)) {
-                  if (!orphanMap.has(item.pid)) orphanMap.set(item.pid, item);
-                }
-              }
-              for (const existing of [...orphanMap.values()]) {
-                if (isSameProcessAlive(existing)) {
-                  for (const desc of snapshotProcessSubtree(existing.pid, runPosixPsSync, existing.startTime)) {
-                    if (!orphanMap.has(desc.pid)) orphanMap.set(desc.pid, desc);
-                  }
-                }
-              }
-              const finalOrphans = [...orphanMap.values()];
-              if (finalOrphans.some((o) => isSameProcessAlive(o))) {
-                signalTrackedProcesses(finalOrphans, 'SIGKILL');
-                await waitForProcessesToExit(finalOrphans, 250);
-              }
-            })().catch(() => {});
-            this.exitingCleanups.add(orphanCleanup);
-            void orphanCleanup.finally(() => {
-              this.exitingCleanups.delete(orphanCleanup);
-            });
-          }
+          if (!entry.isPlain) this.reapOrphans(entry);
           if (this.sessions.has(ptyId)) {
             this.archiveExitedSession(ptyId, entry);
             this.sessions.delete(ptyId);
@@ -961,6 +905,67 @@ export class PtyManager {
       return code;
     });
     return { info: entry.info, ended };
+  }
+
+  /**
+   * Reap any orphaned background descendants that outlived a normal shell exit — on both
+   * native PTYs and setsid-wrapped pipe-fallback shells (Linux and macOS/BSD).
+   */
+  private reapOrphans(entry: ActivePty): void {
+    const rootPid = entry.proc.pid;
+    const orphanMap = new Map<number, TrackedProcess>();
+    if (entry.exitOrphans) {
+      for (const item of entry.exitOrphans) {
+        orphanMap.set(item.pid, item);
+      }
+    }
+    const scan = (): void => {
+      if (
+        !isLinuxRootPidRecycled(rootPid, entry.rootStartTime)
+        && entry.isProcessGroupLeader
+        && typeof rootPid === 'number'
+        && rootPid > 1
+      ) {
+        for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime)) {
+          if (!orphanMap.has(item.pid)) orphanMap.set(item.pid, item);
+        }
+      }
+      for (const existing of [...orphanMap.values()]) {
+        if (isSameProcessAlive(existing)) {
+          for (const desc of snapshotProcessSubtree(existing.pid, runPosixPsSync, existing.startTime)) {
+            if (!orphanMap.has(desc.pid)) orphanMap.set(desc.pid, desc);
+          }
+        }
+      }
+    };
+    scan();
+    const initialOrphans = [...orphanMap.values()];
+    if (initialOrphans.length === 0) return;
+    void this.finishLater((async () => {
+      signalTrackedProcesses(initialOrphans, 'SIGTERM');
+      const deadline = Date.now() + 250;
+      while (Date.now() < deadline && initialOrphans.some((o) => isSameProcessAlive(o))) {
+        await new Promise<void>((r) => {
+          const t = setTimeout(r, 25);
+          unrefTimer(t);
+        });
+      }
+      // Re-scan after the SIGTERM grace window in case an orphan trapped SIGTERM and
+      // spawned a new child before exiting.
+      scan();
+      const finalOrphans = [...orphanMap.values()];
+      if (finalOrphans.some((o) => isSameProcessAlive(o))) {
+        signalTrackedProcesses(finalOrphans, 'SIGKILL');
+        await waitForProcessesToExit(finalOrphans, 250);
+      }
+    })());
+  }
+
+  /** For the end of what a terminal has left, which only `killAll` waits for. */
+  private finishLater(ending: Promise<void>): Promise<void> {
+    const ended = ending.catch(() => {}).finally(() => { this.exitingCleanups.delete(ended); });
+    this.exitingCleanups.add(ended);
+    return ended;
   }
 
   getSessionInfo(ptyId: string, accessContext?: PtyAccessContext): PtySessionInfo | undefined {
@@ -1091,9 +1096,20 @@ export class PtyManager {
 
     const killPromise = (async () => {
       // When GoodVibes itself ends, what runs in it has as long as it goes on working, and can write to it until then.
-      const { proc, sandboxedWithBwrap, processesAbove } = entry;
-      const told = letFinish({ proc, sandboxedWithBwrap, processesAbove, mark: {}, isTerminal: true, onEnd: closeAll });
+      const { proc, sandboxedWithBwrap, processesAbove, isPlain } = entry;
+      const told = letFinish({ proc, sandboxedWithBwrap, processesAbove, mark: {}, isTerminal: true, isPlain, onEnd: closeAll });
       if (told) return told;
+      if (isPlain) {
+        const allEnded = this.finishLater(hangUp(proc.pid, () => {
+          if (entry.terminal) return closeAll();
+          // Only when a real terminal closes does the system tell what is in it. Pipes stay open for its last words: a
+          // program that writes to one nobody reads breaks off.
+          if (!entry.isProcessGroupLeader) return;
+          try { process.kill(-proc.pid, 'SIGHUP'); } catch { /* already exited */ }
+        }).finally(closeAll));
+        // What ran in front may need longer than the shell. The terminal is gone without it.
+        return Promise.race([allEnded, proc.exited.then(() => {}, () => {})]);
+      }
       closePipes();
       const rootPid = entry.proc.pid;
       const rootAliveBefore = isRootProcessStillSame(entry.proc, entry.rootStartTime, entry.exited);
@@ -1215,12 +1231,11 @@ export class PtyManager {
   async killAll(): Promise<void> {
     const activeIds = [...this.sessions.keys()];
     const inflight = [...this.killing.values()].map((k) => k.promise);
-    const exiting = [...this.exitingCleanups];
     await Promise.all([
       ...activeIds.map((id) => this.kill(id, { isAdmin: true })),
       ...inflight,
-      ...exiting,
     ]);
+    await Promise.all(this.exitingCleanups);
     this.exitedSessions.clear();
   }
 }

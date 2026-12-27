@@ -32,6 +32,7 @@ import { HomePage } from './HomePage.tsx';
 import { MailPage } from './MailPage.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
+import { SecretInput } from './SecretInput.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 import { Tab } from './Tab.tsx';
 
@@ -507,11 +508,11 @@ export function PersonalView(props: {
                       ))}
                     </select>
                     <input className="gv-input" data-secret placeholder="Name on the card" value={cardVaultHolder} onChange={(e) => setCardVaultHolder(e.target.value)} />
-                    <input className="gv-input" type="password" autoComplete="off" placeholder="Card number" value={cardVaultNumber} onChange={(e) => setCardVaultNumber(e.target.value.replace(/[^\d\s-]/g, ''))} />
+                    <SecretInput className="gv-input" autoComplete="off" placeholder="Card number" value={cardVaultNumber} onText={(text) => setCardVaultNumber(text.replace(/[^\d\s-]/g, ''))} />
                     <CardExpiryFields cardName="the card to store" value={cardVaultExpiry} onChange={setCardVaultExpiry} />
-                    <div className="gv-row">
-                      <input className="gv-input" type="password" autoComplete="off" placeholder="CVV" maxLength={4} value={cardVaultCvv} onChange={(e) => setCardVaultCvv(e.target.value.replace(/\D/g, '').slice(0, 4))} />
-                      <input className="gv-input" data-secret placeholder="Postal code (optional)" value={cardVaultPostal} onChange={(e) => setCardVaultPostal(e.target.value)} />
+                    <div className="gv-row-wrap">
+                      <SecretInput className="gv-input" style={{ flex: '1 1 80px', minWidth: 0 }} autoComplete="off" placeholder="CVV" maxLength={4} value={cardVaultCvv} onText={(text) => setCardVaultCvv(text.replace(/\D/g, '').slice(0, 4))} />
+                      <input className="gv-input" style={{ flex: '1 1 190px', minWidth: 0 }} data-secret placeholder="Postal code (optional)" value={cardVaultPostal} onChange={(e) => setCardVaultPostal(e.target.value)} />
                     </div>
                     <div className="gv-muted" style={{ fontSize: 12 }}>Most shops ask for the CVV. A card can be stored without it, and it can be added later.</div>
                     <div className="gv-row-wrap">
@@ -855,7 +856,7 @@ export function PersonalView(props: {
               <div className="gv-card">
                 <strong>You</strong>
                 <div className="gv-muted" style={{ fontSize: 12 }}>
-                  The agent is told only your time zone. In exported chats and support bundles your name and address are left out.
+                  The agent is told only your time zone. Your name and address are left out of chats you export and of the file you can save for support.
                 </div>
                 <input className="gv-input" placeholder="Name" value={ownerName} onChange={(e) => setOwnerName(e.target.value)} />
                 <input className="gv-input" placeholder="Email" value={ownerEmail} onChange={(e) => setOwnerEmail(e.target.value)} />

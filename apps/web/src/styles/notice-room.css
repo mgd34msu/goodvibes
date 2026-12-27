@@ -1,0 +1,38 @@
+/* On a narrow page the notices lie over nothing: over the message box the chat makes room for them, else what ends at the lower edge */
+
+@media (max-width: 900px) {
+  .gv-toast-stack {
+    right: 0;
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    margin-bottom: -8px;
+    padding: 8px 16px;
+    max-width: 100vw;
+    max-height: 40dvh;
+    overflow-y: auto;
+  }
+  :is(#root[inert], #root:has(> .gv-shell > .gv-mobile-backdrop)) ~ .gv-toast-stack { bottom: calc(16px + env(safe-area-inset-bottom, 0px)) !important; }
+
+  :root[data-notices] { --gv-notices-edge: calc(var(--gv-notices) + 8px + env(safe-area-inset-bottom, 0px)); }
+  :root[data-notices='edge'] .gv-main { height: calc(100dvh - var(--gv-notices-edge)); }
+  :root[data-notices='box'] .gv-composer-wrap { margin-top: calc(var(--gv-notices) - 4px); }
+  :root[data-notices='box'] .gv-slash-popup {
+    bottom: calc(100% - var(--gv-box) + var(--gv-notices-from) + var(--gv-notices) - 4px);
+    max-height: min(340px, 100dvh - var(--gv-notices-from) - var(--gv-notices) - 60px);
+  }
+  :root[data-notices] :is(.gv-sidebar, .gv-inspector) { bottom: var(--gv-notices-edge); }
+  :root[data-notices] .gv-options-menu { bottom: max(var(--gv-options-bottom), var(--gv-notices-edge)); }
+
+  /* A dialog stays in the middle as long as it ends above them there */
+  :root[data-notices] .gv-modal-backdrop { flex-direction: column; }
+  :root[data-notices] .gv-modal-backdrop::before,
+  :root[data-notices] .gv-modal-backdrop::after { content: ''; flex: 1 1 0; }
+  :root[data-notices] .gv-modal-backdrop::after { min-height: calc(var(--gv-notices-edge) - 20px); }
+  :root[data-notices] :is(.gv-settings-backdrop, .gv-import-backdrop)::after { min-height: var(--gv-notices-edge); }
+  :root[data-notices] .gv-modal-backdrop > * { min-height: 0; overflow-y: auto; }
+  :root[data-notices] .gv-model-picker-modal > .gv-model-col { min-height: 200px; }
+  :root[data-notices] .gv-model-picker-modal > .gv-model-col:has(> .gv-banner-warn) { min-height: 320px; }
+}
+
+@media (max-width: 720px) {
+  :root[data-notices] .gv-options-menu { bottom: var(--gv-notices-edge); max-height: calc(85dvh - var(--gv-notices-edge)); }
+}

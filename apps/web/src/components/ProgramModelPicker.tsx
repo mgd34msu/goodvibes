@@ -124,7 +124,7 @@ export function ProgramModelPicker(props: {
           <Search size={15} />
           <input
             className="gv-palette-input"
-            placeholder={`Search the models of ${programName}...`}
+            placeholder="Search these models"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />

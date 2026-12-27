@@ -266,11 +266,11 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                     </span>
                   </div>
                   {commentingHunkId === hunk.id && (
-                    <div className="gv-row" style={{ padding: '6px 8px', background: 'var(--bg-elevated, rgba(255,255,255,0.03))' }}>
+                    <div className="gv-row-wrap" style={{ padding: '6px 8px', background: 'var(--bg-elevated, rgba(255,255,255,0.03))' }}>
                       <input
                         autoFocus
                         className="gv-input"
-                        style={{ flex: 1, fontSize: 12 }}
+                        style={{ flex: '1 1 230px', minWidth: 0, fontSize: 12 }}
                         aria-label={`What the agent should know about ${file.path}, line ${hunk.newStart}`}
                         placeholder="What the agent should know about it"
                         value={hunkCommentText}

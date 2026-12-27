@@ -31,7 +31,7 @@ export function ProviderForm({ provider, keyName, onSave, onClose }: {
     <SecretInput
       {...AS_TYPED}
       className="gv-input"
-      style={{ flex: 1, minWidth: 0 }}
+      style={{ flex: '1 1 160px', minWidth: 0 }}
       autoComplete="new-password"
       aria-label={`Key for ${resolveProviderDisplayName(provider)}`}
       placeholder={settings.length > 0 ? undefined : 'Stored encrypted'}
@@ -44,7 +44,7 @@ export function ProviderForm({ provider, keyName, onSave, onClose }: {
   );
   return (
     <form
-      className={settings.length > 0 ? 'gv-dest-stack' : 'gv-row'}
+      className={settings.length > 0 ? 'gv-dest-stack' : 'gv-row-wrap'}
       style={settings.length > 0 ? { gap: 8 } : undefined}
       onSubmit={(event) => {
         event.preventDefault();

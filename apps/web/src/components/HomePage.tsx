@@ -12,6 +12,7 @@ import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
+import { SecretInput } from './SecretInput.tsx';
 
 const UNREAD: HomeStates = { states: [], isConfigured: true };
 const NO_ROOMS: HomeRooms = {};
@@ -209,9 +210,9 @@ export function HomePage({ client, isConnected, onNotify, onModuleOff }: {
               className="gv-input" type="url" placeholder="http://homeassistant.local:8123" aria-label="Address of Home Assistant"
               value={access.address} onChange={(e) => setAccess({ ...access, address: e.target.value })}
             />
-            <input
-              className="gv-input" type="password" autoComplete="off" placeholder="Access token" aria-label="Access token of Home Assistant"
-              value={access.token} onChange={(e) => setAccess({ ...access, token: e.target.value })}
+            <SecretInput
+              className="gv-input" autoComplete="off" placeholder="Access token" aria-label="Access token of Home Assistant"
+              value={access.token} onText={(token) => setAccess({ ...access, token })}
             />
             <div className="gv-muted" style={SMALL}>{HOME_TOKEN_HELP}</div>
             <Problem text={access.address.trim() ? accessProblem : undefined} />

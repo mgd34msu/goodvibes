@@ -380,6 +380,7 @@ const CHANGES = {
   calendar: ({ calendarChanges }: ClientRuntimeState) => calendarChanges,
   dates: ({ occasionChanges }: ClientRuntimeState) => occasionChanges,
   machines: ({ listChanges }: ClientRuntimeState) => listChanges?.['machines'],
+  linkedComputers: ({ listChanges }: ClientRuntimeState) => listChanges?.['linkedComputers'],
   devices: ({ listChanges }: ClientRuntimeState) => listChanges?.['devices'],
   sshHosts: ({ listChanges }: ClientRuntimeState) => listChanges?.['sshHosts'],
   triggers: ({ listChanges }: ClientRuntimeState) => listChanges?.['triggers'],

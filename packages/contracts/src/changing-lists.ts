@@ -24,10 +24,14 @@ export const CHANGING_LISTS = [
   'payments',
   /** The user's machines in a group, which of them are linked, and whether this one can be reached. */
   'machines',
+  /** Other computers with GoodVibes that chats can move to: one is linked, or a link is ended. */
+  'linkedComputers',
   /** Those that are paired: one is added, gets another name, or is removed. */
   'devices',
   /** Also the keys they have shown. The commands on them have an event of their own. */
   'sshHosts',
+  /** The names of the stored keys and passwords. Another value under the same name is no change. */
+  'savedKeys',
   /** Those of the providers, and why one of these could not be read. */
   'models',
   /** What someone staged, committed or took back in one of the apps, and the worktrees they made or removed there. */

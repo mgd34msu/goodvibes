@@ -527,7 +527,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     bootTimer.startPhase('sqliteMs');
     // macOS adds `.local` to the name.
     const computer = hostname().replace(/\.local$/i, '');
-    const sink = new EventSink(dbPath, { dataDir, serviceId, computerName: computer });
+    const sink = new EventSink(dbPath, { dataDir, serviceId, computerName: () => live.clusterService?.group.name ?? computer });
     setTrustedFolderCheck((folder) => sink.isWorkspaceTrusted(folder));
     cleanupRefs.sink = sink;
     sink.subscribe(({ event }) => {

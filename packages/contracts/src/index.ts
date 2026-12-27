@@ -81,6 +81,7 @@ export type * from './commits.ts';
 export * from './mentions.ts';
 export * from './message-files.ts';
 export * from './message-parts.ts';
+export * from './own-names.ts';
 export * from './own-turn.ts';
 export * from './fleet-rows.ts';
 export * from './recordings.ts';

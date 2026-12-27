@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { StoppedWaitingError } from '@goodvibes/client-runtime/other-service';
 import {
   DriverIdSchema,
+  isSameName,
   MAX_RPC_BODY_BYTES,
   MAX_RPC_CALL_BYTES,
   permissionModeToAutonomyLevel,
@@ -550,13 +551,15 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     return isClusterNodeAwake(node) ? undefined : `${node.label} takes no new work`;
   };
 
-  /** The id of a machine that was named by it or by its name. */
+  /** The id of a machine that was named by it, by its name, or by what its computer is called if only one is called that. */
   const machineIdOf = (svc: ClusterService, named: string | undefined): string | undefined => {
     if (!named) return undefined;
     const nodes = svc.coordinator.listNodes();
     if (nodes.some(({ id }) => id === named)) return named;
-    const [called, ...others] = nodes.filter(({ label }) => label.toLowerCase() === named.toLowerCase());
-    return called && others.length === 0 ? called.id : named;
+    const called = nodes.find(({ label }) => isSameName(label, named));
+    if (called) return called.id;
+    const [hosted, ...others] = svc.group.listMembers().filter(({ hostName, revoked }) => !revoked && isSameName(hostName, named));
+    return hosted && others.length === 0 ? hosted.nodeId : named;
   };
 
   /** Waits for a machine whose link was just lost, as long as it may be back. */

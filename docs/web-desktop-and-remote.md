@@ -166,6 +166,7 @@ Enable only the remote transport modules you need via `/modules` or **Settings �
 
 - **Cluster Mesh (`mod-cluster`)**: Connects multiple GoodVibes daemons into an authenticated multi-machine mesh featuring:
   - **Places → Machines** in the app, or **Your Machines** in the menu of the terminal app, makes a group, brings other machines into it and shows how each of them is linked. Making it shows the join key once; you need it for every machine that comes in. When the app is connected with both machines, one press brings the new one in. Otherwise the new machine shows a request that you paste on a machine of the group, and that one shows an answer that you paste on the new one.
+  - A machine is called after its computer. When several computers have the same name, the later ones get a number, such as `laptop 2`, and keep it. **Rename…** at a machine, also at the one you use, gives it a name of your own, which every machine of the group then shows. Leave the name empty to call it after its computer again.
   - Cryptographic group membership, sealed envelopes, key-epoch rotation, and revocation handling.
   - Leader election with fencing monotonicity and CRDT-based authority and configuration replication. A machine that joins brings its own `never-run` rules along; from then on the rules of all of them hold on every machine.
   - Every machine of the group takes work from the others by itself, from the moment it joins. **Takes work from the others** at a machine turns that off for all of them, until you turn it on again.

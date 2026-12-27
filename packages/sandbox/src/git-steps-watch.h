@@ -12,22 +12,20 @@
  */
 #if defined(__x86_64__)
 enum {
-  BRK = 12, SIGNAL_MASK = 14, CLONE = 56, WAIT4 = 61, CHDIR = 80, PTRACE = 101, PRCTL = 157, EXIT_GROUP = 231, PIPE2 = 293, RENAMEAT2 = 316, CLOSE_RANGE = 436, OPENAT2 = 437,
+  BRK = 12, SIGNAL_MASK = 14, CLONE = 56, WAIT4 = 61, CHDIR = 80, PTRACE = 101, PRCTL = 157, EXIT_GROUP = 231, PIPE2 = 293, CLOSE_RANGE = 436, OPENAT2 = 437,
   /* Those that take no open folder. */
   OPEN = 2, RENAME = 82, MKDIR = 83, RMDIR = 84, CREAT = 85, UNLINK = 87, SYMLINK = 88,
 };
 /* Which register is which, and how long the instruction for a call is. */
 enum { REGISTERS = 27, RESULT = 10, NUMBER = 10, FIRST = 14, SECOND = 13, THIRD = 12, FOURTH = 7, NEXT = 16, CALL_LENGTH = 2 };
-enum { NOT_A_LINK = 0400000 };
 #define THIS_PROCESSOR 0xc000003eu
 #elif defined(__aarch64__)
 enum {
-  BRK = 214, SIGNAL_MASK = 135, CLONE = 220, WAIT4 = 260, CHDIR = 49, PTRACE = 117, PRCTL = 167, EXIT_GROUP = 94, PIPE2 = 59, RENAMEAT2 = 276, CLOSE_RANGE = 436, OPENAT2 = 437,
+  BRK = 214, SIGNAL_MASK = 135, CLONE = 220, WAIT4 = 260, CHDIR = 49, PTRACE = 117, PRCTL = 167, EXIT_GROUP = 94, PIPE2 = 59, CLOSE_RANGE = 436, OPENAT2 = 437,
   /* There are none here. */
   OPEN = -1, RENAME = -2, MKDIR = -3, RMDIR = -4, CREAT = -5, UNLINK = -6, SYMLINK = -7,
 };
 enum { REGISTERS = 34, RESULT = 0, NUMBER = 8, FIRST = 0, SECOND = 1, THIRD = 2, FOURTH = 3, NEXT = 32, CALL_LENGTH = 4 };
-enum { NOT_A_LINK = 0100000 };
 #define THIS_PROCESSOR 0xc00000b7u
 #endif
 
@@ -278,7 +276,7 @@ static void help_with(const struct step *step, size stack) {
   take_second_name(first);
   if (fd < 0) return;
   end(second, add_number(second, add_process(second, call(GETPID, 0, 0, 0, 0, 0), "/fd/"), (unsigned long)fd));
-  have_opened(who, second, step->flags & ~(unsigned)(MAKE | IF_NEW | NOT_A_LINK), stack);
+  have_opened(who, second, step->flags & ~(unsigned)(MAKE | IF_NEW | NO_LINK), stack);
   call(CLOSE, fd, 0, 0, 0, 0);
 }
 
@@ -362,7 +360,7 @@ __attribute__((noreturn)) static void watch(long first, int say) {
 static int is_watched(char **variables) {
   int ends[2];
   char byte;
-  for (; *variables && !steps; variables++) steps = after(*variables, "GV_STEPS=");
+  asks = value_of(variables, "GV_STEPS=");
   if (call(PIPE2, (long)ends, NOT_FOR_OTHERS, 0, 0, 0) < 0) return 0;
   /* On many computers, only a program above another one may see its calls, unless that one allows it to what stands below. */
   long first = call(GETPID, 0, 0, 0, 0, 0), got = 0;
@@ -383,7 +381,7 @@ __attribute__((noreturn, used)) static void run(char **given) {
   char **arguments = given + 2, **variables = given + count + 2;
   int is_seen = is_watched(variables);
   if (count < 2) leave(!is_seen);
-  if (is_seen) take_out_of(variables, "GV_STEPS=", &steps);
+  if (is_seen) take_out_of(variables, "GV_STEPS=", &asks);
   long result = call(EXECVE, (long)arguments[0], (long)arguments, (long)variables, 0, 0);
   char text[MOST];
   size length = add(text, add(text, 0, arguments[0]), ": this Git could not be started\n");

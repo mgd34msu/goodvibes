@@ -51,14 +51,20 @@ export function allowedOrigins(sink: Settings): string[] {
   return Array.isArray(raw) ? raw.filter((o): o is string => typeof o === 'string') : [];
 }
 
-/** Where GoodVibes may be opened from besides this computer: the allowed origins, and the Cloudflare Tunnel. */
-export function readAllowedRemoteOrigins(sink: Settings): string[] {
-  const origins = allowedOrigins(sink);
+/** The Cloudflare Tunnel that the person runs without GoodVibes. */
+export function tunnelOrigin(sink: Settings): string | undefined {
   const tunnel = sink.getSetting<unknown>(TUNNEL_HOSTNAME_SETTING, null);
-  if (typeof tunnel === 'string' && tunnel.trim()) {
-    try {
-      origins.push(`https://${parseTunnelHostname(tunnel)}`);
-    } catch { /* stored before it was checked, and not a host name */ }
+  if (typeof tunnel !== 'string' || !tunnel.trim()) return undefined;
+  try {
+    return `https://${parseTunnelHostname(tunnel)}`;
+  } catch {
+    // Stored before it was checked, and not a host name
+    return undefined;
   }
-  return origins;
+}
+
+/** Where GoodVibes may be opened from besides this computer, as the settings say. */
+export function readAllowedRemoteOrigins(sink: Settings): string[] {
+  const tunnel = tunnelOrigin(sink);
+  return [...allowedOrigins(sink), ...(tunnel ? [tunnel] : [])];
 }

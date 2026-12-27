@@ -82,6 +82,7 @@ import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type { McpKeyChange, McpVariableChange } from './mcp-keys.ts';
 import type { PageContexts } from './mcp-pages.ts';
 import type { Connections } from './connections.ts';
+import type { CopiedHomeState } from './copied-home.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import type { DriverStatuses } from './driver-statuses.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
@@ -114,6 +115,7 @@ import type { RunningHooks } from './running-hooks.ts';
 import type { ServiceStart } from './service-start.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
 import type { SharedChats } from './shared-chats.ts';
+import type { TailscaleOrigins } from './tailscale-origins.ts';
 import type { Updates } from './updates.ts';
 import type { DaemonUsageHistory } from './usage-history.ts';
 import type { SessionWaits } from './session-waits.ts';
@@ -553,6 +555,7 @@ export interface DaemonContext {
   readonly pty: PtyManager;
   readonly previewPipes: PreviewPipes;
   readonly runningHooks: RunningHooks;
+  readonly copiedHome: CopiedHomeState;
   readonly exposure: ExposureTracker;
   /** What the pages of MCP tools want the agent to know. */
   readonly pageContexts: PageContexts;
@@ -565,6 +568,8 @@ export interface DaemonContext {
   // Live mutable service handles & runtime collections
   readonly live: DaemonLiveServices;
   readonly auth: DaemonAuthManager;
+  /** Not where GoodVibes may not be reached from other devices. */
+  readonly tailscaleOrigins?: TailscaleOrigins | undefined;
   readonly containment: WorkspaceContainmentTools;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly idleDriverSessions: IdleDriverSessions;

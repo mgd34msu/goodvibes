@@ -3,6 +3,7 @@ import { listedAgents, waitsWhilePaused } from '@goodvibes/client-runtime/agents
 import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, NOTHING_SHOWN, shownMessage } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
+import { copiedHomeNotice } from '../copied-home.ts';
 import { hasCommand } from '../limited-rights.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
@@ -55,6 +56,7 @@ import { countLinkChanges } from './row-group.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
 import { mcpFieldTyped, mcpFormFields } from './mcp-form.ts';
 import { typedHostText } from './modal-keys/hosts.ts';
+import { wrapLines } from './surface-kit.ts';
 import { getThemeTokens, isLightTuiTheme } from './themes.ts';
 import { cursorIn, cursorKey } from './typed-line.ts';
 import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
@@ -888,6 +890,7 @@ function drawFrame(s: TuiSessionState): void {
       // In a row of its own: a long reason would push it off the screen.
       ...(trouble ? [trouble, 'More in the menu under Accounts of Other Programs.'] : []),
       ...(st.failedModules?.length ? [`More in the menu under Modules. ${st.failedModules.map(failedModuleText).join(' ')}`] : []),
+      ...(st.copiedHome?.isOpen ? wrapLines(copiedHomeNotice(st.copiedHome), Math.max(12, cols - 6)) : []),
       ...s.dateReminders.lines,
     ],
     ...(waiting ? { waiting: { text: waiting.text, key: waiting.stops?.key } } : {}),

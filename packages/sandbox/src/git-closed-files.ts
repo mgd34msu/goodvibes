@@ -54,7 +54,7 @@ export function closedAmongFiles(closed: Iterable<string>, isThere: (path: strin
  */
 export type NextGit = 'real' | 'own' | 'alone';
 
-const script = (closed: ReadonlyMap<string, readonly string[]>, next: NextGit): string => `#!/bin/sh
+const script = (closed: ReadonlyMap<string, readonly string[]>, next: NextGit, isAlone: boolean): string => `#!/bin/sh
 # Git, for a command of GoodVibes. Files in Git that are closed to commands stay as they are, as if nothing had changed there.
 gv_rest=$PATH:
 gv_git=
@@ -68,7 +68,7 @@ while [ -n "$gv_rest" ]; do
   [ -n "$gv_git" ] || [ ! -f "$gv_one/git" ] || [ ! -x "$gv_one/git" ] || gv_git=$gv_one/git
 done
 PATH=\${gv_path#:}
-${next === 'real' ? 'gv_git=${GV_GIT:-$gv_git}\nunset GV_GIT\n' : ''}if [ -z "$gv_git" ]; then
+${isAlone ? '# A Git without this starts this one again (see "beside-closed.c").\nexport GV_STARTED=1\n' : ''}${next === 'real' ? 'gv_git=${GV_GIT:-$gv_git}\nunset GV_GIT\n' : ''}if [ -z "$gv_git" ]; then
   echo 'git: not found' >&2
   exit 127
 fi
@@ -286,10 +286,13 @@ esac
 exit "$gv_code"
 `;
 
-/** The folder with this `git`, which stays for later. Null when there is no such file, or it can't be written. */
-export function gitForClosedFiles(home: string, closed: ReadonlyMap<string, readonly string[]>, next: NextGit): string | null {
+/**
+ * The folder with this `git`, which stays for later. Null when there is no such file, or it can't be written. With `isAlone`,
+ * Landlock is alone.
+ */
+export function gitForClosedFiles(home: string, closed: ReadonlyMap<string, readonly string[]>, next: NextGit, isAlone = false): string | null {
   if (closed.size === 0) return null;
-  const text = script(closed, next);
+  const text = script(closed, next, isAlone);
   return keptFolder(home, `closed-${hashOf(text)}`, [['git', text, 0o700]]);
 }
 

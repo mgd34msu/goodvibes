@@ -1,5 +1,6 @@
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { exchangePaths } from './exchange-paths.ts';
 import { GitFiles, isGitAtWork, OpenedFolder, type GitPlaces, type GitUse } from './git-files.ts';
 import { FIND_COMMAND, findSettings, FORGET_COPY, hooksFindGit, type HooksThatFindGit, lfsThatFindsGit, putFirst, TAKE_BACK, TELL, WITH_HOOKS, withHooks } from './git-finds-settings.ts';
 import { lineFor } from './git-identity.ts';
@@ -31,9 +32,10 @@ import { coreSetting, folderOfGitFolder, hasSeparateSettings, hooksPathOf } from
  * folder of the repository, GoodVibes does for it (`git-steps.ts`).
  *
  * A Git that is called by its full path comes past all this. Where the text of the command names one, the shell gets a
- * function of that name. For any other, GoodVibes saves afterwards what it could not (see `git-reports.ts`). So that a
- * new branch isn't an error for it, which would leave it halfway, it is told not to have a branch follow another one on
- * its own in these repositories.
+ * function of that name. With Landlock alone any other goes back and starts this one, if it loads the library for that
+ * (`beside-closed.c`). Otherwise GoodVibes saves afterwards what it could not (see `git-reports.ts`). So that a new branch
+ * isn't an error for it, which would leave it halfway, it is told not to have a branch follow another one on its own in these
+ * repositories.
  */
 export interface GitCommand {
   /** Comes first on `PATH`. */
@@ -46,10 +48,20 @@ export interface GitCommand {
   readonly env: Readonly<Record<string, string>>;
   /** Where every Git says that it starts, if it does that at a socket. */
   readonly socket?: string | undefined;
-  /** With Landlock alone it has to know what the command may change. */
-  readonly setRights?: ((rights: LandlockRights) => void) | undefined;
+  /** With Landlock alone it has to know what the command may change, and which library helps its programs with that (`beside-closed.ts`). */
+  readonly setRights?: ((rights: LandlockRights, beside: string | null) => void) | undefined;
   /** What it has pushed. All of it is there once the command has ended. */
   readonly pushes: readonly GitPush[];
+}
+
+/** Whether this shell is `dash` or the one of BusyBox, as `sh` is on Debian, Ubuntu and Alpine. */
+function isSmallShell(shell: string): boolean {
+  const path = Bun.which(shell);
+  try {
+    return path !== null && /^(?:dash|ash|busybox)\b/.test(basename(realpathSync(path)));
+  } catch {
+    return false;
+  }
 }
 
 /** The text of a command for a shell, with a function for each Git that it names by its full path. */
@@ -58,6 +70,11 @@ export function withNamedGits(argv: readonly string[], { folder }: Pick<GitComma
   if (!/^(?:.*\/)?(?:ba)?sh$/.test(shell) || !/^-\w*c$/.test(option)) return argv;
   const named = [...new Set(text.match(/(?<![\w.~$}/-])(?:\/[\w.+-]+)+\/git(?![\w./-])/g) ?? [])].filter(isProgram);
   if (named.length === 0) return argv;
+  // These have no functions with such names, but aliases, from the next line on.
+  if (isSmallShell(shell)) {
+    const aliases = named.map((path) => `alias ${path}=${quoted(`GV_GIT=${path} ${quoted(join(folder, 'git'))}`)}`);
+    return [shell, option, `${aliases.join('; ')}\n${text}`, ...more];
+  }
   // Only Bash can name one like that, and not while it follows the standard. On macOS it is what `sh` is. A newer one doesn't look
   // for such names as long as it does. It goes on without then, but with what the standard changes in what commands do.
   const functions = quoted(named.map((path) => `function ${path} { GV_GIT=${path} ${quoted(join(folder, 'git'))} "$@"; }`).join('; '));
@@ -208,9 +225,33 @@ export class GitFolderCopy {
     mkdirSync(`${this.folder}${TREES}`, { recursive: true, mode: 0o700 });
     const notes = join(`${this.folder}${TREES}`, String(this.linked.size));
     writeFileSync(`${notes}.of`, id, { mode: 0o600 });
+    this.makeRoom(id, `${notes}.folder`);
     const files = GitFiles.make(this.placesOf(id, notes));
     this.linked.set(id, files);
     return files;
+  }
+
+  /**
+   * When a Git has worked in another linked worktree before, a link to the real folder stands where the one for this worktree has to
+   * be. Puts a folder that shows the same in its place, so that no Git that looks through them misses it for a moment.
+   */
+  private makeRoom(id: string, next: string): void {
+    const trees = OpenedFolder.open(this.folder, `${LINKED}/worktrees`, true);
+    try {
+      const own = join(trees.at, id);
+      if (!lstatOrNull(own)?.isSymbolicLink()) return;
+      const real = join(this.real, 'worktrees', id);
+      const names = readdirSync(real).filter((name) => name !== 'commondir' && !/\.(?:lock|goodvibes)$/.test(name));
+      mkdirSync(next, { mode: 0o700 });
+      writeFileSync(join(next, 'commondir'), '../..\n', { mode: 0o600 });
+      for (const name of names) symlinkSync(join(real, name), join(next, name));
+      // Not every drive can have two change places.
+      if (exchangePaths(next, own)) return unlinkSync(next);
+      unlinkSync(own);
+      renameSync(next, own);
+    } finally {
+      trees.close();
+    }
   }
 
   /** Whether a Git that was told this uses the folder. */
@@ -711,7 +752,9 @@ esac
 ${find}${isAlone ? `. ${quoted(join(own, OUTSIDE))}\n` : TAKE_BACK}gv_rest=$PATH:
 gv_git=\${GV_GIT-}
 unset GV_GIT
-while [ -z "$gv_git" ] && [ -n "$gv_rest" ]; do
+${isAlone ? `# A Git without this starts this one again (see "beside-closed.c").
+export GV_STARTED=1
+` : ''}while [ -z "$gv_git" ] && [ -n "$gv_rest" ]; do
   gv_git=\${gv_rest%%:*}/git
   gv_rest=\${gv_rest#*:}
   [ "$gv_git" != ${quoted(join(own, 'git'))} ] && [ -f "$gv_git" ] && [ -x "$gv_git" ] && break
@@ -888,7 +931,7 @@ export function writeGitCommand(
     later: later && { dir, names: later.names },
     env: { ...env, GIT_CONFIG_GLOBAL: join(folder, SETTINGS) },
     socket,
-    setRights: steps ? (rights) => steps.setRights(rights) : undefined,
+    setRights: steps ? (rights, beside) => steps.setRights(rights, beside) : undefined,
     pushes: reports.pushes,
   };
 }

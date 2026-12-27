@@ -105,6 +105,7 @@ export function AppAccountMenu(props: AppAccountMenuProps) {
               key={t}
               type="button"
               className={`gv-segmented-btn ${theme === t ? 'active' : ''}`}
+              aria-pressed={theme === t}
               onClick={() => onSelectTheme(t)}
             >
               {t[0]!.toUpperCase() + t.slice(1)}

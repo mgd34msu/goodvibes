@@ -22,7 +22,7 @@ import {
   LOCAL_BOOTSTRAP_HEADER,
   type HttpRequestContext,
 } from './loopback-uid.ts';
-import { BodyTooLargeError, readBoundedRequestText, tryAgainIn, type HttpRequestHelpers, type HttpRouterState } from './shared.ts';
+import { BodyTooLargeError, NOT_ITS_ADDRESS, readBoundedRequestText, tryAgainIn, type HttpRequestHelpers, type HttpRouterState } from './shared.ts';
 
 const PairRedeemSchema = z.object({
   code: z.string().trim().min(4).max(128),
@@ -127,7 +127,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
     const authRes = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : syncAuthRes;
     if (!authRes) return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
     if (!isAllowedForRequest(authRes.viaCookie)) {
-      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: NOT_ITS_ADDRESS }, { status: 403 }));
     }
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelayCode) return withCors(badRelayCode);
@@ -224,7 +224,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
     const cookieName = signInCookieName(req.headers);
     const cookieId = auth.readCookieValue(req, cookieName);
     if (!isAllowedForRequest(Boolean(cookieId))) {
-      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: NOT_ITS_ADDRESS }, { status: 403 }));
     }
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelayCode) return withCors(badRelayCode);
@@ -345,7 +345,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
     const authRes = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : syncAuthRes;
     if (!authRes) return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
     if (!isAllowedForRequest(authRes.viaCookie)) {
-      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: NOT_ITS_ADDRESS }, { status: 403 }));
     }
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelayCode) return withCors(badRelayCode);
@@ -452,7 +452,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
       return withCors(Response.json({ ok: false, code: 'MODULE_DISABLED', message: 'Remote access module is not enabled' }, { status: 404 }));
     }
     if (!isAllowedWsOrigin(req.headers.get('origin'), originCheckOpts)) {
-      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: NOT_ITS_ADDRESS }, { status: 403 }));
     }
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelayCode) return withCors(badRelayCode);

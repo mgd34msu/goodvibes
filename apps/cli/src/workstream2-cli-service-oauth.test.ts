@@ -615,8 +615,9 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
     }
   });
 
-  test('R423-W2 #5: goodvibes pair warns on loopback URLs and omits warning for reachable origins', async () => {
-    const makePairClient = () => new StubRpcClient(createInitialClientState(), async (method, params) => {
+  test('R423-W2 #5: goodvibes pair shows an address other devices can open, and says when only this computer can', async () => {
+    const makePairClient = (addresses: readonly string[] = []) => new StubRpcClient(createInitialClientState(), async (method, params) => {
+      if (method === 'daemon.addresses') return { addresses };
       if (method === 'remote.pairingQr') {
         const base = typeof params['baseUrl'] === 'string' ? params['baseUrl'] : 'http://127.0.0.1:4878';
         return {
@@ -629,7 +630,7 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
       return { ok: true };
     });
 
-    // 1. Default loopback daemon emits a clear warning once, on stderr
+    // 1. No other device can open it: said once, beside the code
     let loopOut = '';
     let loopErr = '';
     const resLoop = await handleDaemonManagementCommand({
@@ -642,12 +643,10 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
       errOut: (s) => { loopErr += s; },
     });
     expect(resLoop).toEqual({ kind: 'handled', exitCode: 0 });
-    expect(loopOut).toContain('PAIR-1234');
-    expect(loopOut).not.toContain('Warning:');
-    expect(loopErr.match(/works only on this computer/g)).toHaveLength(1);
-    expect(loopErr).toContain('goodvibes daemon --hostname 0.0.0.0');
+    expect(loopOut).toContain('Address: http://127.0.0.1:4878/#pair=PAIR-1234\n\n');
+    expect(loopErr.match(/Only this computer can open this address/g)).toHaveLength(1);
 
-    // 2. JSON output includes `warning` field when loopback
+    // 2. The same in JSON, as `warning`
     let jsonOut = '';
     const resJson = await handleDaemonManagementCommand({
       parsed: parseCliArgs(['pair', '--json']),
@@ -660,24 +659,28 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
     });
     expect(resJson).toEqual({ kind: 'handled', exitCode: 0 });
     const parsedJson = JSON.parse(jsonOut) as { readonly warning?: string };
-    expect(parsedJson.warning).toContain('works only on this computer');
+    expect(parsedJson.warning).toContain('Only this computer can open this address');
 
-    // 3. Reachable remote origin (via --origin or remote wsUrl) emits no loopback warning
-    let remoteOut = '';
-    let remoteErr = '';
-    const resRemote = await handleDaemonManagementCommand({
-      parsed: { ...parseCliArgs(['pair']), subArgs: ['--origin', 'https://my-box.tailnet.ts.net'] },
-      cwd: tmpdir(),
-      wsUrl: 'ws://127.0.0.1:4878/ws',
-      client: makePairClient(),
-      snapshot: { projects: [], sessions: [], approvals: [], fleet: [], previews: [], drivers: [], defaultDriver: 'native', providerDrivers: {}, cursor: 0, permissionMode: 'jev-decides', autonomyLevel: 'medium' },
-      out: (s) => { remoteOut += s; },
-      errOut: (s) => { remoteErr += s; },
-    });
-    expect(resRemote).toEqual({ kind: 'handled', exitCode: 0 });
-    expect(remoteOut).toContain('https://my-box.tailnet.ts.net/#pair=PAIR-1234');
-    expect(remoteOut).not.toContain('Warning:');
-    expect(remoteErr).toBe('');
+    // 3. The best address the service knows for other devices comes first, unless --origin names one
+    for (const [subArgs, shown] of [
+      [[], 'Address: https://my-box.tailnet.ts.net/#pair=PAIR-1234\nOr: http://192.168.1.5:4878/#pair=PAIR-1234\nOn this computer: http://127.0.0.1:4878/#pair=PAIR-1234\n\n'],
+      [['--origin', 'https://gv.example.com'], 'Address: https://gv.example.com/#pair=PAIR-1234\n\n'],
+    ] as const) {
+      let remoteOut = '';
+      let remoteErr = '';
+      const resRemote = await handleDaemonManagementCommand({
+        parsed: { ...parseCliArgs(['pair']), subArgs },
+        cwd: tmpdir(),
+        wsUrl: 'ws://127.0.0.1:4878/ws',
+        client: makePairClient(['https://my-box.tailnet.ts.net', 'http://192.168.1.5:4878']),
+        snapshot: { projects: [], sessions: [], approvals: [], fleet: [], previews: [], drivers: [], defaultDriver: 'native', providerDrivers: {}, cursor: 0, permissionMode: 'jev-decides', autonomyLevel: 'medium' },
+        out: (s) => { remoteOut += s; },
+        errOut: (s) => { remoteErr += s; },
+      });
+      expect(resRemote).toEqual({ kind: 'handled', exitCode: 0 });
+      expect(remoteOut).toContain(shown);
+      expect(remoteErr).toBe('');
+    }
   });
 
   test('R423-W2 #6 (CLI): goodvibes mcp oauth forwards --allow-http and --allow-private-host to mcp.oauthStart and mcp.oauthComplete', async () => {

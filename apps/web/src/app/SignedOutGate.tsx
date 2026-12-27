@@ -1,4 +1,4 @@
-import type { ParsedRelayPairingPayload } from '@goodvibes/client-runtime';
+import type { NotConnectedError, ParsedRelayPairingPayload } from '@goodvibes/client-runtime';
 import { ConnectionGate } from '../components/Overlays.tsx';
 import { Spark } from '../components/Spark.tsx';
 import type { ResolvedDaemonConnection } from '../lib/desktop-bridge.ts';
@@ -8,7 +8,7 @@ export { performSignOutReset, type SignOutResetHooks };
 
 export interface SignedOutGateProps {
   readonly connection: string;
-  readonly lastError?: string | undefined;
+  readonly lastError?: NotConnectedError | undefined;
   readonly initialPairCode?: string | undefined;
   readonly initialDaemonUrl?: string | undefined;
   readonly crossOriginWarning?: boolean | undefined;

@@ -4,6 +4,7 @@
  */
 import { z } from 'zod';
 import { AUTONOMY_LEVELS, PERMISSION_MODES } from './autonomy.ts';
+import { COPIED_PARTS, type CopiedHome } from './copied-home.ts';
 import { SessionWorkspaceRootSchema } from './execution-schemas.ts';
 import type { FailedModule } from './failed-modules.ts';
 import { OWN_TURN_KINDS, OWN_TURN_RESULTS } from './own-turn.ts';
@@ -231,6 +232,12 @@ export const FailedModuleSchema = z.object({
   name: z.string(),
   reason: z.string(),
 }) satisfies z.ZodType<FailedModule>;
+
+export const CopiedHomeSchema = z.object({
+  running: z.array(z.enum(COPIED_PARTS)).readonly(),
+  stopped: z.array(z.enum(COPIED_PARTS)).readonly(),
+  isOpen: z.boolean(),
+}) satisfies z.ZodType<CopiedHome>;
 
 export const ToolActivitySummarySchema = z.object({
   callId: z.string().min(1),

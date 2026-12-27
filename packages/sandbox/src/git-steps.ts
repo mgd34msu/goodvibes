@@ -1,13 +1,13 @@
 import {
-  closeSync, constants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmdirSync, rmSync, symlinkSync,
+  closeSync, constants, fchmodSync, fstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmdirSync, rmSync, symlinkSync,
   unlinkSync, writeFileSync, writeSync, type BigIntStats,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import forArm64 from './git-steps-arm64.so' with { type: 'file' };
 import forX64 from './git-steps-x64.so' with { type: 'file' };
-import { makePipe, openPlace } from './held-folder.ts';
-import { Pace } from './pace.ts';
+import { openPlace } from './held-folder.ts';
+import { bytesOf, DONE, errorNumber, isSame, lettersOf, listenIn, NO, PLACE, statOf, textOf, umaskHere } from './library-questions.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { isPreloaded, libraryFor } from './preloaded.ts';
 
@@ -17,10 +17,9 @@ import { isPreloaded, libraryFor } from './preloaded.ts';
  * would stop there, halfway.
  *
  * So the Gits of a command that change files get a small library (`git-steps.c`). When the system refuses to make, rename or
- * delete something, it asks here, by a named pipe, because such a command may have no sockets before Linux 7. What is asked
- * for is done for the names that are open to the command, as with Bubblewrap. The command can ask as well, so nothing is
- * taken for granted about a question: it can only be about the files of its own repositories, each folder on the way is opened
- * from the top one without following a link, and what is closed is closed here too.
+ * delete something, it asks here (`library-questions.ts`). What is asked for is done for the names that are open to the command,
+ * as with Bubblewrap: it can only be about the files of its own repositories, each folder on the way is opened from the top one
+ * without following a link, and what is closed is closed here too.
  *
  * The same goes for the folder `worktrees` of a repository, where the one of another session's worktree is closed: a new
  * worktree is made there step by step. And when Git cleans a repository, it works with a few files directly in its folder.
@@ -44,38 +43,8 @@ export const STEPS = 'steps';
 export const STEPS_VARIABLE = 'GV_STEPS';
 /** In the `git` that comes before the real one: the library, where that has to start the real one. */
 export const BY_VARIABLE = 'gv_by';
-/** The named pipe for the questions. */
-const QUESTIONS = 'ask';
-/** The answers besides the errors of the system. */
-const [DONE, NO] = [0, 255];
-/** No question is longer, so that nothing gets in between. */
-const LONGEST_QUESTION = 4096;
-/** Something stands between any two questions that is in none of them. */
-const BETWEEN = Buffer.from([0, 0]);
-
-/** A handle on the place of a folder. Node has no name for the first one. */
-const PLACE = 0o10000000 | constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0);
-
-/** Paths are bytes, and need not be text. Here each byte is a letter. */
-const bytesOf = (path: string): Buffer => Buffer.from(path, 'latin1');
-const lettersOf = (path: string): string => Buffer.from(path).toString('latin1');
-/** As everything else names it. */
-const textOf = (letters: string): string => bytesOf(letters).toString();
-
-const statOf = (path: string): BigIntStats | undefined => lstatSync(bytesOf(path), { bigint: true, throwIfNoEntry: false });
 
 const quoted = (text: string): string => `'${text.replaceAll("'", `'\\''`)}'`;
-
-const isSame = (a: BigIntStats | undefined, b: BigIntStats | undefined): boolean => a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
-
-const errorNumber = (err: unknown): number => {
-  const number = err instanceof Error && 'errno' in err && typeof err.errno === 'number' ? Math.abs(err.errno) : NO;
-  return number > DONE && number < NO ? number : NO;
-};
-
-/** The permissions that new files of GoodVibes don't get. Asking the system for them any other way would take them away for a moment. */
-let ownUmask: number | undefined;
-const umaskHere = (): number => ownUmask ??= Number.parseInt(/^Umask:\s*([0-7]+)/m.exec(readFileSync('/proc/self/status', 'latin1'))?.[1] ?? '22', 8);
 
 /** A folder that a question can be about. */
 interface Top {
@@ -248,6 +217,7 @@ export class GitSteps {
   private loading: readonly string[] = [];
   private here: number | undefined;
   private rights: LandlockRights = { held: new Map(), writable: new Set() };
+  private beside: string | null = null;
   private tops: readonly Top[] | undefined;
   /** Folders that were made here: nothing in them is open to the command yet. */
   private readonly made = new Map<string, BigIntStats>();
@@ -276,38 +246,9 @@ export class GitSteps {
   begin(library: string | null): void {
     this.library = library;
     if (library === null) return;
-    this.loading = [...new Set([...(process.env.PATH ?? '').split(':').filter(isAbsolute), '/usr/bin'].map((folder) => `${folder}/git`))].filter(canBeHelped);
+    this.loading = [...new Set([...(process.env['PATH'] ?? '').split(':').filter(isAbsolute), '/usr/bin'].map((folder) => `${folder}/git`))].filter(canBeHelped);
     this.here = openSync(this.folder, PLACE);
-    const questions = join(this.folder, QUESTIONS);
-    // Never one that another command has had: what is left of that could still have it open.
-    makePipe(questions);
-    // Open at both ends, so that it goes on when the last Git has ended.
-    const fd = openSync(questions, constants.O_RDWR | constants.O_NONBLOCK | constants.O_NOFOLLOW);
-    const reader = Bun.file(fd).stream().getReader();
-    let isOver = false;
-    const listen = async (): Promise<void> => {
-      const pace = new Pace();
-      let rest = Buffer.alloc(0);
-      while (!isOver) {
-        const { value, done } = await reader.read();
-        if (done) return;
-        rest = Buffer.concat([rest, value]);
-        for (let cut = rest.indexOf(BETWEEN); cut >= 0 && !isOver; cut = rest.indexOf(BETWEEN)) {
-          // One that isn't as it should be can leave another zero here.
-          if (cut > 0) this.answer(rest.toString('latin1', rest[0] === 0 ? 1 : 0, cut).split('\0'));
-          rest = rest.subarray(cut + BETWEEN.length);
-          if (pace.isDue()) await pace.rest();
-        }
-        // That is no question.
-        if (rest.length > LONGEST_QUESTION) rest = rest.subarray(-1);
-      }
-    };
-    // Nobody waits for an answer once this end is closed.
-    const listening = listen().catch(() => {}).finally(() => closeSync(fd));
-    this.stop = () => {
-      isOver = true;
-      void reader.cancel().catch(() => {}).then(() => listening);
-    };
+    this.stop = listenIn(this.folder, (name, question) => this.answer(name, question));
   }
 
   /** Whether this Git gets everything done with the library that it isn't allowed to do. */
@@ -315,9 +256,13 @@ export class GitSteps {
     return this.library !== null && (program === null || canBeHelped(program) || canWatch(this.library));
   }
 
-  /** What the command may change. Until this is known it gets no help. */
-  setRights(rights: LandlockRights): void {
+  /**
+   * What the command may change. Until this is known it gets no help. `beside`: the library that all its programs load
+   * (`beside-closed.ts`), if there is one. With that one, a Git can change what is checked out as well.
+   */
+  setRights(rights: LandlockRights, beside: string | null): void {
     this.rights = rights;
+    this.beside = beside;
   }
 
   /**
@@ -345,14 +290,17 @@ ${library === null ? '' : `  case $gv_git in${loading} *) [ -z "\${${STEPS_VARIA
     const tops = this.findTops().filter((top) => top.real === real && (top.kind === 'files' || (top.kind === 'worktrees' && name === 'worktree')));
     if (tops.length === 0) return true;
     const program = `/proc/${pid}/exe`;
-    if (this.library !== null && ((readFileSync(`/proc/${pid}/maps`).includes(this.library) && canBeHelped(program)) || isWatched(pid, this.library))) return true;
-    const where = tops.every((top) => top.kind === 'worktrees') ? `in ${tops[0]?.path}` : 'directly in the top folder of the repository';
+    const loaded = readFileSync(`/proc/${pid}/maps`);
+    const has = (library: string | null): boolean => library !== null && loaded.includes(library);
+    if ((has(this.library) || (has(this.beside) && tops.every((top) => top.kind === 'files'))) && canBeHelped(program)) return true;
+    if (this.library !== null && isWatched(pid, this.library)) return true;
+    const where = tops.every((top) => top.kind === 'worktrees') ?`in ${tops[0]?.path}` : 'directly in the top folder of the repository';
     this.notes.add(`git ${name} was not begun, and nothing is changed: in this sandbox, ${readlinkSync(program)} can't make or delete files ${where}.`);
     return false;
   }
 
-  private answer([name = '', what = '', mode = '', umask = '', first = '', second = '']: readonly string[]): void {
-    if (!/^\d{1,10}-\d{1,10}$/.test(name) || this.here === undefined) return;
+  private answer(name: string, [what = '', mode = '', umask = '', first = '', second = '']: readonly string[]): void {
+    if (this.here === undefined) return;
     let answer = NO;
     try {
       if (this.act(name, what, Number(mode) & 0o777, Number(umask) & 0o777, first, second)) answer = DONE;

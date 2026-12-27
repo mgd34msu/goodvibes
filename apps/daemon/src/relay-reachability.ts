@@ -28,7 +28,6 @@ import { callOfRequest, rpcParts } from './http/rpc-parts.ts';
 import { refusalOfModuleRoute } from './http/shared.ts';
 import { needsPasskey, passkeyHolder } from './passkey-gate.ts';
 import { isPreviewOrigin } from './preview-addresses.ts';
-import { readAllowedRemoteOrigins } from './remote-origins.ts';
 
 /** A larger answer goes piece by piece, so that small ones come through in between and it may be of any size. */
 const LARGEST_IN_ONE_PIECE_BYTES = 4 * 1024 * 1024;
@@ -362,11 +361,10 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
       const rawOrigin = reqHeaders
         ? Object.entries(reqHeaders).find(([k]) => k.toLowerCase() === 'origin')?.[1]?.trim() || null
         : null;
-      const remoteOriginList = readAllowedRemoteOrigins(sink);
       const validatedOrigin = rawOrigin && isAllowedWsOrigin(rawOrigin, {
         boundPort,
         boundHost: host,
-        allowedRemoteOrigins: remoteOriginList,
+        allowedRemoteOrigins: auth.readAllowedRemoteOrigins(),
         isPreview: (origin) => isPreviewOrigin(sink, origin),
         requireOrigin: true,
       })

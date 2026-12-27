@@ -117,6 +117,9 @@ export function isLoopbackHostName(host: string): boolean {
   return h === '127.0.0.1' || h === 'localhost' || h === '::1';
 }
 
+/** A page's rules for what it may load can't name `[::1]`, so what listens there is reached as `localhost`. */
+export const reachableHost = (host: string): string => host.replace('[::1]', 'localhost');
+
 /** Validate a daemon HTTP(S) or WS(S) origin strictly (no embedded credentials, no non-HTTP(S)/WS(S) schemes). */
 export function parseSafeDaemonUrl(raw: string): URL | null {
   try {
@@ -147,7 +150,6 @@ export function validateDaemonWsUrl(raw: string): DaemonWsUrlValidation {
   }
   const isTls = parsed.protocol === 'https:' || parsed.protocol === 'wss:';
   const isLoopback = isLoopbackHostName(parsed.hostname);
-  const httpOrigin = `${isTls ? 'https:' : 'http:'}//${parsed.host}`;
   const currentOrigin =
     typeof window !== 'undefined' &&
     window.location?.protocol?.startsWith('http') &&
@@ -155,7 +157,9 @@ export function validateDaemonWsUrl(raw: string): DaemonWsUrlValidation {
     window.location.origin !== 'null'
       ? window.location.origin
       : undefined;
-  const isSameOrigin = currentOrigin !== undefined && httpOrigin === currentOrigin;
+  const isSameOrigin = currentOrigin === `${isTls ? 'https:' : 'http:'}//${parsed.host}`;
+  const host = isSameOrigin ? parsed.host : reachableHost(parsed.host);
+  const httpOrigin = `${isTls ? 'https:' : 'http:'}//${host}`;
 
   if (!isTls && !isLoopback && !isSameOrigin) {
     return {
@@ -166,7 +170,7 @@ export function validateDaemonWsUrl(raw: string): DaemonWsUrlValidation {
 
   const cleanPath = parsed.pathname.replace(/\/index\.html?$/i, '').replace(/\/+$/, '');
   const wsPath = cleanPath.endsWith('/ws') ? cleanPath : `${cleanPath}/ws`;
-  const wsUrl = `${isTls ? 'wss:' : 'ws:'}//${parsed.host}${wsPath}`;
+  const wsUrl = `${isTls ? 'wss:' : 'ws:'}//${host}${wsPath}`;
   const basePath = cleanPath.replace(/\/ws$/, '');
   const httpBaseUrl = `${httpOrigin}${basePath}`;
 

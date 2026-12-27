@@ -2927,6 +2927,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     if (step.kind === 'send') {
       const hostGen = tui.hostGen;
+      let hasFailed = false;
       tui.resolvingApprovalIds.add(card.id);
       void tui.client
         .call('approval.resolve', {
@@ -2935,16 +2936,21 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           ...(step.answers ? { answers: step.answers } : {}),
         })
         .then(() => {
+          tui.questionProgress.delete(card.id);
           if (tui.closed || tui.hostGen !== hostGen) return;
           setTransientStatus(step.approved ? 'Answer sent' : 'Question declined');
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
+          hasFailed = true;
           setTransientStatus(stripAllAnsi(whyNotDone("Your answer didn't arrive", err)));
         })
         .finally(() => {
           if (tui.hostGen !== hostGen) return;
           tui.resolvingApprovalIds.delete(card.id);
+          noteAsked(tui);
+          // The question is still there, and so is what was typed.
+          if (hasFailed && tui.composer.isEmpty() && openQuestionCard(tui)?.id === card.id) tui.composer.setEarlier(rawText);
           renderNow();
         });
     }

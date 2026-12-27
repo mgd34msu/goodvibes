@@ -26,6 +26,14 @@ interface UserMessage {
   readonly written?: string | undefined;
 }
 
+/** What stands between a summary and `next`: not every provider takes two messages of the user in a row. Nobody said it, so no chat shows it. */
+export const fillerBefore = (next: { readonly role: string } | undefined): { role: 'assistant'; content: string; isFiller: true }[] =>
+  (next?.role === 'user' ? [{ role: 'assistant', content: 'Compacted context received. Resuming from current state.', isFiller: true }] : []);
+
+/** How many messages there are for the user. */
+export const messageCount = (messages: readonly { readonly isFiller?: boolean | undefined }[]): number =>
+  messages.reduce((count, { isFiller }) => (isFiller ? count : count + 1), 0);
+
 export const isSummary = (m: UserMessage): boolean =>
   m.role === 'user' && (m.content.startsWith(COMPACTION_HANDOFF_HEADER) || m.content.startsWith(TRIMMED_HANDOFF_HEADER));
 

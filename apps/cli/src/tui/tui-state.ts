@@ -1881,6 +1881,12 @@ function showOwnTurn(s: TuiSessionState, m: MessageRecord): void {
   appendTextToTranscript(s, `\n${ansiWrap(getTuiTheme(s).muted, sanitizeDisplayText(shownMessage(m)))}\n`);
 }
 
+/** Show that the messages before this are shortened for the model; opened, the row shows what the model reads instead. */
+function showSummary(s: TuiSessionState, m: MessageRecord, tree = createTurnTree(m.id)): void {
+  s.shownMessages.add(m.id);
+  putBlock(s, { kind: 'tree', tree, renderedCount: 0 });
+}
+
 /** Show what is about to be sent from here. */
 export function showSentPrompt(s: TuiSessionState, text: string): SentPrompt {
   const sent: SentPrompt = {};
@@ -1925,6 +1931,7 @@ export function syncMessages(s: TuiSessionState): void {
 
 function showMessage(s: TuiSessionState, m: MessageRecord, newest: MessageRecord | undefined, tree?: TurnTree): void {
   if (m.ownTurn) showOwnTurn(s, m);
+  else if (m.isSummary) showSummary(s, m, tree);
   else if (m.role === 'user') showUserMessage(s, m);
   else if (m.role === 'assistant') showReply(s, m, hasEnded(m) || m !== newest, tree);
   else s.shownMessages.add(m.id);

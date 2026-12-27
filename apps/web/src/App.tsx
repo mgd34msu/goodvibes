@@ -23,6 +23,7 @@ import { lazy, loadPart, whenIdle } from './lib/lazy-part.ts';
 import { hasOpenModal } from './lib/modal-stack-state.ts';
 import type { Renamed } from './lib/new-names.ts';
 import { messageField } from './lib/notice-place.ts';
+import { dropBegunLetter } from './lib/one-press.ts';
 import { forgetPlace, pageBefore, placeBefore, usePlaceState } from './lib/page-place.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from './lib/permission-mode-guard.ts';
 import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui-state.ts';
@@ -1261,14 +1262,21 @@ export function App() {
     });
   }, [activeCwd, activeSessionId, callWithStepUp, ensureSession, handleForkSession, handleNewChat, navigate, notify, openInspector, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, rights]);
 
+  /** The key of the last shortcut, for as long as nothing else was pressed. */
+  const shortcutKeyRef = useRef<string | undefined>(undefined);
+
   // Global keyboard shortcuts (Ctrl/Cmd+K/P, Ctrl/Cmd+J, Alt+N, Ctrl/Cmd+B, Ctrl/Cmd+,, Esc, ?)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       if (signedOut || e.defaultPrevented) return;
+      if (!e.repeat) shortcutKeyRef.current = undefined;
+      // Held down, it stays the one press it was, also when a window has opened since: the browser would print on Ctrl+P.
+      else if (shortcutKeyRef.current === e.code) { e.preventDefault(); return; }
       if (hasOpenModal()) return;
       const inInput = isEditableKeyTarget(e.target);
       const action = evaluateAppGlobalShortcut({
         key: e.key,
+        code: e.code,
         ctrlKey: e.ctrlKey,
         metaKey: e.metaKey,
         altKey: e.altKey,
@@ -1280,39 +1288,38 @@ export function App() {
         activeElement: typeof document !== 'undefined' ? document.activeElement : null,
         doc: typeof document !== 'undefined' ? document : null,
       });
-      if (action === 'palette') {
+      if (action !== 'ignore' && action !== 'escape') {
         e.preventDefault();
+        shortcutKeyRef.current = e.code;
+        if (e.key === 'Dead') dropBegunLetter();
+        if (e.repeat) return;
+      }
+      if (action === 'palette') {
         setPaletteOpen((v) => !v);
         return;
       }
       if (action === 'inspector') {
-        e.preventDefault();
         toggleInspector();
         return;
       }
       if (action === 'new_chat') {
-        e.preventDefault();
         void handleNewChat();
         return;
       }
       if (action === 'artifacts') {
-        e.preventDefault();
         setArtifactsOpen((v) => !v);
         return;
       }
       if (action === 'sidebar') {
-        e.preventDefault();
         toggleSidebar();
         return;
       }
       if (action === 'settings') {
-        e.preventDefault();
         if (settingsOpen) setSettingsOpen(false);
         else openSettingsTab();
         return;
       }
       if (action === 'shortcuts') {
-        e.preventDefault();
         setShortcutsOpen((v) => !v);
         return;
       }

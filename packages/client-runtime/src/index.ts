@@ -78,6 +78,7 @@ export {
   type ApplyEventOptions,
   type ClientRuntimeState,
   type ConnectionState,
+  type MessageHere,
   type SessionRewindWatermark,
   type SessionSignalSummary,
   type SessionSuspensionSummary,

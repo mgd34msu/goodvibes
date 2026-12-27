@@ -3,7 +3,7 @@
  * leave the chat in the same step in which they are kept with the summary, so they are always in one of the two. A chat can
  * have thousands of them, so all that takes time is done before that step, and everything else goes on meanwhile.
  */
-import { noSuchChat, type BranchSummaryRecord, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
+import { isInConversation, noSuchChat, type BranchSummaryRecord, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
 import type { CompactableMessage, CompactionSnapshot, ConversationMessage } from '@goodvibes/driver-native';
 import {
   addChatSummary,
@@ -360,7 +360,7 @@ export async function storeSummary(
   const storedOf = (m: CompactableMessage): MessageRecord | undefined => byId.get(m.turnMessageId ?? '') ?? byId.get(m.id ?? '');
   const keptIds = new Set(compacted.flatMap((m) => storedOf(m)?.id ?? []));
   const kept = before.filter((m) => keptIds.has(m.id));
-  const firstKept = kept.findIndex((m) => m.role !== 'system');
+  const firstKept = kept.findIndex(isInConversation);
   const at = firstKept < 0 ? kept.length : firstKept;
   const firstKeptId = kept[firstKept]?.id;
   const summary: MessageRecord[] = [];
@@ -371,13 +371,15 @@ export async function storeSummary(
       if (stored.id === firstKeptId) isBeforeKept = false;
       return m;
     }
-    if (!isBeforeKept) return m;
+    // What else only the model has is said by nobody, and stays out of the chat.
+    if (!isBeforeKept || m.isFiller || summary.length > 0) return m;
     const id = `${summaryId}_${i}`;
     summary.push({
       id,
       sessionId,
-      role: m.role === 'tool' ? 'system' : m.role,
-      content: m.role === 'tool' ? `[Tool result (${m.toolName ?? 'tool'})]: ${m.content}` : m.content,
+      role: 'system',
+      content: m.content,
+      isSummary: true,
       deliveryState: 'sent',
       createdAt: kept[at]?.createdAt ?? now,
       updatedAt: now,

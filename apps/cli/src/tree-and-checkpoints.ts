@@ -10,6 +10,7 @@ export interface SessionTreeNodeSummary {
     readonly id: string;
     readonly role?: string | undefined;
     readonly content?: string | undefined;
+    readonly isSummary?: boolean | undefined;
     readonly createdAt?: number | undefined;
   } | undefined;
   readonly parentId?: string | undefined;
@@ -43,7 +44,7 @@ function normalizeCliTreeNodes(raw: readonly SessionTreeNodeSummary[]): Normaliz
       ...(typeof node.parentId === 'string' ? { parentId: node.parentId } : {}),
       ...(typeof node.branchId === 'string' ? { branchId: node.branchId } : {}),
       ...(typeof role === 'string' ? { role } : {}),
-      ...(typeof content === 'string' ? { content: shownMessage({ role: role ?? 'assistant', content }) } : {}),
+      ...(typeof content === 'string' ? { content: shownMessage({ role: role ?? 'assistant', content, isSummary: node.message?.isSummary }) } : {}),
     });
   }
   return out;

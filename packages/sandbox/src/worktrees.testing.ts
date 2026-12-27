@@ -46,8 +46,8 @@ export async function expectWorktreesToStay(home: string, ask: (cwd: string, arg
   const links = readdirSync(join(home, 'project/.git'), { recursive: true, withFileTypes: true }).filter((entry) => entry.isSymbolicLink());
   expect(links.map(({ name }) => name)).toEqual(['config.worktree']);
 
-  // Nor does it help the command to take the rights away that putting it right needs.
-  const modes = (): number[] => ['', 'own', 'theirs', 'mine'].map((id) => statSync(join(kept, id)).mode & 0o7777);
+  // Nor does it help the command to take the rights away that putting it right needs. Everybody else has theirs back, too.
+  const modes = (): number[] => ['', 'own', 'theirs', 'mine', 'own/commondir', 'theirs/commondir', 'mine/commondir'].map((id) => statSync(join(kept, id)).mode & 0o7777);
   const modesBefore = modes();
   for (const rights of ['555', '000']) {
     await run(`for id in own theirs mine; do for name in commondir gitdir config.worktree; do echo ${home}/evil > ${kept}/$id/$name; done

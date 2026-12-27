@@ -618,8 +618,8 @@ describe('Daemon integration wiring regressions', () => {
         capabilities: { streaming: true, tools: true, steer: true, rollback: false, usageProbe: false },
       }),
       startSession: async (opts: DriverSessionOptions): Promise<DriverSession> => {
-        for (const h of (opts.history ?? []) as ReadonlyArray<{ id?: string }>) {
-          receivedHistoryIds.push(h.id);
+        for (const h of (opts.history ?? []) as ReadonlyArray<{ id?: string; isFiller?: boolean }>) {
+          if (!h.isFiller) receivedHistoryIds.push(h.id);
         }
         return {
           driverId: 'native',
@@ -792,6 +792,8 @@ describe('Daemon integration wiring regressions', () => {
       expect(cmp.result?.compacted).toBe(true);
 
       const afterCompact = daemon.sink.listMessages(s2);
+      // Only the summary is new in the chat, and it is neither the user's nor the agent's
+      expect(afterCompact.flatMap((m) => (m.id.startsWith('m_') ? [] : [[m.role, m.isSummary]]))).toEqual([['system', true]]);
       // Preserved tail tool result MUST NOT be turned into a standalone bogus `role: 'user'` message!
       expect(afterCompact.some((m) => m.role === 'user' && m.content === 'contents of file_5.ts')).toBe(false);
       // Preserved assistant messages still carry their `tools` metadata

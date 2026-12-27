@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DriverId } from '@goodvibes/contracts';
-import { sessionFolder, spawnContainedProcess, type ContainedProcessHandle } from '@goodvibes/sandbox';
+import { isInHarnessProfile, sessionFolder, spawnContainedProcess, type ContainedProcessHandle } from '@goodvibes/sandbox';
 import { resolveHarnessSandboxBinds } from './env.ts';
 import { recordProgram } from './program-ledger.ts';
 import { endRemains, programLaunch, type ProgramIdentity } from './program-remains.ts';
@@ -105,6 +105,14 @@ export function spawnExternalProgram(
     // It sees and writes the home folder like the agent's commands. In a session that may only read, it has just its own
     // folders there, and those of the programs it may start.
     const isHomeOpen = folder !== undefined && !roots?.primaryReadOnly;
+    const reads = [...(isHomeOpen ? [] : binds.extraRoBinds), ...(options.extraRoBinds ?? [])];
+    const writes = [
+      ...binds.extraRwBinds,
+      ...madeFolders(isHomeOpen ? binds.missingFolders.filter(isInHarnessProfile) : binds.missingFolders),
+      ...(options.extraRwBinds ?? []),
+    ];
+    // What GoodVibes keeps for it lies in a folder that is closed otherwise, unlike the folders that the user has chosen.
+    const isOther = (path: string): boolean => !isInHarnessProfile(path);
     handle = spawnContained(argv, {
       ...common,
       id: program.id,
@@ -112,13 +120,9 @@ export function spawnExternalProgram(
       boundary: 'required',
       ...(folder ? { sessionFolder: folder } : {}),
       ...(roots?.primaryReadOnly ? { readOnlyCwd: true } : {}),
-      extraRoBinds: [...new Set([...(isHomeOpen ? [] : binds.extraRoBinds), ...(options.extraRoBinds ?? []), ...(roots?.roRoots ?? [])])],
-      extraRwBinds: [...new Set([
-        ...binds.extraRwBinds,
-        ...(isHomeOpen ? [] : madeFolders(binds.missingFolders)),
-        ...(options.extraRwBinds ?? []),
-        ...(roots?.rwRoots ?? []),
-      ])],
+      extraRoBinds: [...new Set([...reads.filter(isOther), ...(roots?.roRoots ?? [])])],
+      extraRwBinds: [...new Set([...writes.filter(isOther), ...(roots?.rwRoots ?? [])])],
+      ownProfile: { reads: reads.filter(isInHarnessProfile), writes: writes.filter(isInHarnessProfile) },
     });
   } else {
     handle = spawnContained(argv, {

@@ -8,7 +8,7 @@ const MOST_IN_ANSWER_CHARS = 64 * 1024;
 /**
  * Persistent isolated Python 3 REPL bootstrap communicating with the host via
  * nonce-authenticated newline-delimited JSON-RPC 2.0 over duplicated private control FDs, so guest
- * code cannot spoof `eval.result` or bypass host-enforced tool-call quotas.
+ * code cannot spoof `eval.result`.
  *
  * What a script prints goes to the pipe for errors as it is, without a limit and at once, so that it is there also when the
  * script has to be stopped. After each script a mark is written there.
@@ -29,8 +29,8 @@ def _gv_boot():
 
     # A script can put something else in its place.
     now = time.monotonic
-    ctrl_out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8", errors="backslashreplace")
-    ctrl_in = os.fdopen(os.dup(0), "r", encoding="utf-8")
+    ctrl_out = os.dup(1)
+    ctrl_in = os.dup(0)
     printed_fd = os.dup(2)
     nothing = os.open(os.devnull, os.O_RDONLY)
     os.dup2(nothing, 0)
@@ -97,12 +97,12 @@ def _gv_boot():
         try:
             if hasattr(select, "kqueue"):
                 queue = select.kqueue()
-                wanted = [select.kevent(ctrl_in.fileno(), select.KQ_FILTER_READ, select.KQ_EV_ADD | select.KQ_EV_CLEAR)]
+                wanted = [select.kevent(ctrl_in, select.KQ_FILTER_READ, select.KQ_EV_ADD | select.KQ_EV_CLEAR)]
                 while not any(event.flags & select.KQ_EV_EOF for event in queue.control(wanted, 1)):
                     wanted = None
             else:
                 poll = select.poll()
-                poll.register(ctrl_in.fileno(), getattr(select, "POLLRDHUP", 0))
+                poll.register(ctrl_in, getattr(select, "POLLRDHUP", 0))
                 poll.poll()
         except Exception:
             return
@@ -121,14 +121,147 @@ def _gv_boot():
     # That thread holds nothing that a copy of the process would wait for.
     warnings.filterwarnings("ignore", "This process .* is multi-threaded, use of fork", DeprecationWarning)
 
-    init_line = ctrl_in.readline()
-    if not init_line:
+    class _Host:
+        # The way to the host, which all threads of a script can use at once. One of those that wait reads for all of them.
+        def __init__(self):
+            # Set as soon as there are copies of this process, which use the same way and take turns.
+            self.lock_file = None
+            self.start_clock()
+            self.start()
+
+        def start(self):
+            self.guard = _thread.RLock()
+            self.writing = _thread.RLock()
+            # What a thread waits for, with what wakes it
+            self.waiting = {}
+            self.answers = {}
+            self.reader = None
+            self.unread = bytearray()
+            self.searched = 0
+            self.is_gone = False
+            self.last_id = os.getpid() << 20
+
+        def start_clock(self):
+            # The time of the script itself, without what its tools take. The host can't tell the two apart when it is busy.
+            self.clock = {"calls": 0, "ran": 0, "since": now()}
+
+        def start_call(self):
+            with self.guard:
+                clock = self.clock
+                if clock["calls"] == 0:
+                    clock["ran"] += now() - clock["since"]
+                clock["calls"] += 1
+                self.last_id += 1
+                return self.last_id, clock
+
+        def end_call(self, clock):
+            with self.guard:
+                clock["calls"] -= 1
+                clock["since"] = now()
+
+        def before_copy(self):
+            with self.guard:
+                if self.lock_file is None:
+                    import fcntl
+                    import tempfile
+                    self.lockf = fcntl.lockf
+                    self.taken, self.free = fcntl.LOCK_EX, fcntl.LOCK_UN
+                    self.lock_file = os.memfd_create("turns") if hasattr(os, "memfd_create") else tempfile.TemporaryFile()
+                    if self.waiting:
+                        self.lockf(self.lock_file, self.taken)
+
+        def after_copy(self):
+            # The other threads are not in the copy, nor is what they wait for.
+            if self.clock["calls"] > 0:
+                self.clock.update(calls=0, since=now())
+            self.start()
+
+        def read_line(self):
+            while True:
+                end = self.unread.find(b"\\n", self.searched)
+                if end >= 0:
+                    line = self.unread[:end]
+                    del self.unread[:end + 1]
+                    self.searched = 0
+                    return line
+                self.searched = len(self.unread)
+                more = os.read(ctrl_in, 65536)
+                if not more:
+                    return None
+                self.unread += more
+
+        def read_message(self):
+            line = self.read_line()
+            if line is None:
+                self.is_gone = True
+                return
+            try:
+                message = json.loads(line[len(frame_prefix):] if line.startswith(frame_prefix) else line)
+            except ValueError:
+                # The end of an answer that another copy no longer waited for
+                return
+            wanted_by = "script" if message.get("method") == "eval" else message.get("id")
+            with self.guard:
+                wake = self.waiting.get(wanted_by)
+                if wake is not None:
+                    self.answers[wanted_by] = message
+                    if wake.locked():
+                        wake.release()
+
+        def ask(self, key, text):
+            # None when the host is gone
+            me = _thread.get_ident()
+            with self.guard:
+                if self.reader == me:
+                    raise RuntimeError("A signal handler can't call a tool while the script waits for another one")
+                if self.lock_file is not None and not self.waiting:
+                    self.lockf(self.lock_file, self.taken)
+                wake = self.waiting[key] = _thread.allocate_lock()
+                wake.acquire()
+            try:
+                left = memoryview((text + "\\n").encode("utf-8", "backslashreplace"))
+                with self.writing:
+                    while left:
+                        left = left[os.write(ctrl_out, left):]
+                while True:
+                    with self.guard:
+                        if self.reader is None:
+                            self.reader = me
+                    if self.reader == me:
+                        while key not in self.answers and not self.is_gone:
+                            self.read_message()
+                    if key in self.answers or self.is_gone:
+                        return self.answers.get(key)
+                    wake.acquire()
+            finally:
+                with self.guard:
+                    del self.waiting[key]
+                    self.answers.pop(key, None)
+                    if self.reader == me:
+                        self.reader = None
+                    if self.reader is None:
+                        for other, wake in self.waiting.items():
+                            if other not in self.answers:
+                                if wake.locked():
+                                    wake.release()
+                                break
+                    if self.lock_file is not None and not self.waiting:
+                        self.unread.clear()
+                        self.searched = 0
+                        self.lockf(self.lock_file, self.free)
+
+    frame_prefix = ${JSON.stringify(PTC_FRAME_PREFIX)}.encode("utf-8")
+    host = _Host()
+    if hasattr(os, "register_at_fork"):
+        os.register_at_fork(before=host.before_copy, after_in_child=host.after_copy)
+
+    init_line = host.read_line()
+    if init_line is None:
         return
     init_cfg = json.loads(init_line)
     eval_prefix = str(init_cfg["evalPrefix"])
     tool_prefix = str(init_cfg["toolPrefix"])
     printed_mark = str(init_cfg["printedMark"]).encode("utf-8")
-    legacy_prefix = ${JSON.stringify(PTC_FRAME_PREFIX)}
 
     def _to_jsonable(val, depth=0):
         if depth > 16:
@@ -144,9 +277,7 @@ def _gv_boot():
             return {str(k): _to_jsonable(v, depth + 1) for k, v in val.items()}
         return repr(val)
 
-    def _make_tool_bridge(t_prefix, c_in, c_out, to_json):
-        state = {"next_id": 1, "calls": 0, "max_calls": 64, "waiting": 0, "ran": 0, "since": now()}
-
+    def _make_tool_bridge(t_prefix, to_json, host):
         def _call_tool(name, args=None):
             if not isinstance(name, str) or not name.strip():
                 raise ValueError("call_tool requires a non-empty string tool name")
@@ -154,43 +285,23 @@ def _gv_boot():
                 args = {}
             if not isinstance(args, dict):
                 raise ValueError("call_tool args must be a dict")
-            state["calls"] += 1
-            if state["calls"] > state["max_calls"]:
-                raise RuntimeError(f"Python PTC tool call limit ({state['max_calls']}) exceeded")
-            call_id = state["next_id"]
-            state["next_id"] += 1
             args = to_json(args)
-            # The time of the script itself, without what its tools take. The host can't tell the two apart when it is busy.
-            if state["waiting"] == 0:
-                state["ran"] += now() - state["since"]
-            state["waiting"] += 1
+            call_id, clock = host.start_call()
             try:
-                c_out.write(t_prefix + json.dumps({
+                answer = host.ask(call_id, t_prefix + json.dumps({
                     "jsonrpc": "2.0",
                     "id": call_id,
                     "method": "tool.call",
-                    "params": {"name": name, "args": args, "ranMs": round(state["ran"] * 1000)},
-                }, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\\n")
-                c_out.flush()
-                while True:
-                    line = c_in.readline()
-                    if not line:
-                        raise RuntimeError("Host closed Python PTC channel during tool call")
-                    line = line.strip()
-                    if not line:
-                        continue
-                    if line.startswith(legacy_prefix):
-                        line = line[len(legacy_prefix):]
-                    msg = json.loads(line)
-                    if msg.get("id") == call_id:
-                        if "error" in msg and msg["error"] is not None:
-                            err_obj = msg["error"]
-                            err_msg = err_obj.get("message", "Tool call failed") if isinstance(err_obj, dict) else str(err_obj)
-                            raise RuntimeError(err_msg)
-                        return msg.get("result")
+                    "params": {"name": name, "args": args, "ranMs": round(clock["ran"] * 1000)},
+                }, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
             finally:
-                state["waiting"] -= 1
-                state["since"] = now()
+                host.end_call(clock)
+            if answer is None:
+                raise RuntimeError("Host closed Python PTC channel during tool call")
+            error = answer.get("error")
+            if error is not None:
+                raise RuntimeError(error.get("message", "Tool call failed") if isinstance(error, dict) else str(error))
+            return answer.get("result")
 
         class _ToolsProxy:
             def __getattr__(self, tool_name):
@@ -206,14 +317,10 @@ def _gv_boot():
                     return _call_tool(tool_name, payload)
                 return _invoke
 
-        return _call_tool, _ToolsProxy(), state
+        return _call_tool, _ToolsProxy()
 
-    call_tool_fn, tools_proxy, tool_state = _make_tool_bridge(tool_prefix, ctrl_in, ctrl_out, _to_jsonable)
+    call_tool_fn, tools_proxy = _make_tool_bridge(tool_prefix, _to_jsonable, host)
     user_ns = {"__builtins__": __builtins__, "__name__": "__main__", "call_tool": call_tool_fn, "tools": tools_proxy}
-
-    def _send_eval(obj):
-        ctrl_out.write(eval_prefix + json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\\n")
-        ctrl_out.flush()
 
     def _run(code):
         tree = ast.parse(code, filename="<python-ptc>", mode="exec")
@@ -248,17 +355,14 @@ def _gv_boot():
                 return {"ok": False, "error": error}, None
             return {"ok": False, "error": error[:2000] + "\\n[This is the beginning of the error. All of it is at the end of the output.]"}, error
 
-    def _handle_eval(req_id, params):
+    def _handle_eval(params):
         nonlocal is_running
         is_running = True
         if is_stopped:
             _stop()
         code = params.get("code", "")
         bindings = params.get("bindings")
-        max_calls = params.get("maxToolCalls")
-        if isinstance(max_calls, int) and max_calls > 0:
-            tool_state["max_calls"] = max_calls
-        tool_state.update(calls=0, ran=0, since=now())
+        host.start_clock()
         if isinstance(bindings, dict):
             for k, v in bindings.items():
                 if isinstance(k, str) and not (k.startswith("__") and k.endswith("__")) and k not in ("call_tool", "tools"):
@@ -269,26 +373,15 @@ def _gv_boot():
         if too_long is not None:
             own.write("\\n" + too_long)
         own.buffer.write(printed_mark)
-        _send_eval({"jsonrpc": "2.0", "id": req_id, "result": answer})
         is_running = False
+        return answer
 
-    _send_eval({"jsonrpc": "2.0", "method": "ready", "params": {"version": sys.version.split()[0]}})
-
+    says = {"method": "ready", "params": {"version": sys.version.split()[0]}}
     while True:
-        raw_line = ctrl_in.readline()
-        if not raw_line:
+        script = host.ask("script", eval_prefix + json.dumps({"jsonrpc": "2.0", **says}, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
+        if script is None:
             break
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith(legacy_prefix):
-            line = line[len(legacy_prefix):]
-        try:
-            req = json.loads(line)
-        except Exception:
-            continue
-        if req.get("method") == "eval":
-            _handle_eval(req.get("id"), req.get("params") or {})
+        says = {"id": script.get("id"), "result": _handle_eval(script.get("params") or {})}
 
 _gv_boot()
 `.trim();

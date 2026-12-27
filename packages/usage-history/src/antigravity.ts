@@ -3,13 +3,14 @@
  * description. A set of numbers is taken for the tokens of a request only when everything known about such
  * a set holds; otherwise the file is reported as one GoodVibes cannot read.
  */
-import { Database } from 'bun:sqlite';
+import { constants, Database } from 'bun:sqlite';
+import { lstat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { byteFields, protobufFields, type ProtobufField, type ProtobufValue } from '@goodvibes/driver-core/protobuf';
 import { hasTokens, type UsageEntry } from './entry.ts';
 import { databaseFile } from './opencode.ts';
-import { filesBelow } from './record-files.ts';
+import { filesAndLinksBelow } from './record-files.ts';
 import { progressOf, type RecordReader } from './readers.ts';
 
 const VERSION = 1;
@@ -178,11 +179,12 @@ function readConversation(db: Database, conversation: string): Conversation {
 export const antigravityRecords: RecordReader = {
   version: VERSION,
   files: async (root) => {
-    const files = await filesBelow(join(root, 'conversations'), (name) => name.endsWith('.db'));
-    return (await Promise.all(files.map(({ path }) => databaseFile(path)))).filter((file) => file !== undefined);
+    const paths = await filesAndLinksBelow(join(root, 'conversations'), (name) => name.endsWith('.db'));
+    return (await Promise.all(paths.map((path) => databaseFile(path, lstat)))).filter((file) => file !== undefined);
   },
   read: async (file, _known, _store, save) => {
-    const db = new Database(file.path, { readonly: true });
+    // Refuses a link anywhere in the path.
+    const db = new Database(file.path, constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_NOFOLLOW);
     try {
       db.exec(`PRAGMA busy_timeout = ${WAIT_MS}`);
       const tables = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(({ name }) => name));

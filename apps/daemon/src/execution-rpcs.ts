@@ -379,7 +379,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       // Non-destructive branch switch preserves monotonic exposure & taint (never clears exposure/taintLedger)
       const switched = sink.switchSessionBranch(p.sessionId, p.targetLeafId);
 
-      await daemon.execution?.pythonPtc.teardownSession(p.sessionId).catch(() => {});
+      await daemon.execution?.pythonPtc.teardownSession(p.sessionId, { why: 'branch' }).catch(() => {});
 
       // The next turn opens the conversation of this branch.
       const ds = activeDriverSessions.get(p.sessionId);

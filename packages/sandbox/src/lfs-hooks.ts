@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { hasLfsEverywhere, systemHooksPath } from './git-identity.ts';
-import { hooksPathOf, type GitFolder } from './worktree-git.ts';
+import { hasChanged, hooksPathOf, type GitFolder, type Submodule } from './worktree-git.ts';
 
 /**
  * Git LFS sends its files from a hook, before a push. As soon as Git calls it in a repository, it writes its hooks there itself.
@@ -37,10 +37,13 @@ function writeHooks({ path, top }: GitFolder): boolean {
  * For the repositories whose hooks are closed to a command. What it returns is to be called when that has ended, and says what is
  * worth telling. Undefined if there are none.
  */
-export function setUpLfsHooks(folders: readonly GitFolder[]): (() => readonly string[]) | undefined {
-  const closed = folders.filter((git) => git.writable && git.fixed.includes(join(git.path, 'hooks')));
+export function setUpLfsHooks(folders: readonly GitFolder[], submodules: readonly Submodule[]): (() => readonly string[]) | undefined {
+  const closed = [...folders, ...submodules].filter((git) => git.writable && git.fixed.includes(join(git.path, 'hooks')));
   if (closed.length === 0) return undefined;
+  const mayUse = new Set<GitFolder>([...folders, ...submodules.filter((git) => git.folders.includes('lfs'))]);
+  const untouched = new Set(submodules.filter((git) => !mayUse.has(git)));
   const written = (): readonly GitFolder[] => closed.filter((git) => {
+    if (!mayUse.has(git)) return false;
     try {
       return writeHooks(git);
     } catch {
@@ -49,6 +52,11 @@ export function setUpLfsHooks(folders: readonly GitFolder[]): (() => readonly st
     }
   });
   written();
-  return () => written().map(({ path }) => `Git LFS is new in the repository of ${dirname(path)}. Its hooks are set up from now on. If this command has pushed already, `
+  const writtenAfter = (): readonly GitFolder[] => {
+    // Git LFS makes its folder with its first file.
+    for (const git of untouched) if (hasChanged(git)) mayUse.add(git);
+    return written();
+  };
+  return () => writtenAfter().map(({ path }) => `Git LFS is new in the repository of ${dirname(path)}. Its hooks are set up from now on. If this command has pushed already, `
     + 'the files that Git LFS keeps are missing there: git lfs push --all <remote> sends them.');
 }

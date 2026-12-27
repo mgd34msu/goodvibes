@@ -225,10 +225,10 @@ describe('Python PTC security posture respawn, host quota/nonce enforcement & re
     }
   });
 
-  test('enforces host-side maxToolCallsPerEval and blocks forged eval.result frames via sys.__stdout__', async () => {
+  test('blocks forged eval.result frames via sys.__stdout__ and runs the calls of threads side by side', async () => {
     if (!hasPython3) return;
-    const ws = makeTempDir('gv-ptc-quota-');
-    let hostToolExecutions = 0;
+    const ws = makeTempDir('gv-ptc-frames-');
+    const pings: (() => void)[] = [];
 
     const registry = new ToolRegistry();
     const pingTool: CoreToolDefinition<{ n: number }> = {
@@ -238,7 +238,11 @@ describe('Python PTC security posture respawn, host quota/nonce enforcement & re
       inputSchema: z.object({ n: z.number() }),
       describeActivity: () => ({ label: 'ping' }),
       execute: async (input) => {
-        hostToolExecutions += 1;
+        // Over only once four of them are here
+        await new Promise<void>((goOn) => {
+          pings.push(goOn);
+          if (pings.length === 4) for (const go of pings) go();
+        });
         return { ok: true, output: `pong:${input.n}` };
       },
     };
@@ -246,7 +250,6 @@ describe('Python PTC security posture respawn, host quota/nonce enforcement & re
 
     const manager = new PythonPtcKernelManager({
       registry,
-      maxToolCallsPerEval: 2,
       spawnProcess: (argv, opts) =>
         spawnContainedProcess(argv, {
           ...opts,
@@ -257,7 +260,7 @@ describe('Python PTC security posture respawn, host quota/nonce enforcement & re
     });
 
     const ctx: ToolExecutionContext = {
-      sessionId: 'ptc-quota',
+      sessionId: 'ptc-frames',
       workspaceRoot: ws,
       signal: new AbortController().signal,
     };
@@ -274,21 +277,16 @@ describe('Python PTC security posture respawn, host quota/nonce enforcement & re
       expect(rSpoof.ok).toBe(true);
       expect(rSpoof.result).toBe('GENUINE');
 
-      // 2. Guest tampers with call_tool closure state to lift guest-side max_calls,
-      //    host MUST still enforce maxToolCallsPerEval = 2!
-      const tamperCode = [
-        'for cell in (call_tool.__closure__ or ()):',
-        '  v = cell.cell_contents',
-        '  if isinstance(v, dict) and "max_calls" in v:',
-        '    v["max_calls"] = 9999',
-        'res = [call_tool("ping_host", {"n": i}) for i in range(4)]',
-        'res',
-      ].join('\n');
-      const rQuota = await manager.eval({ code: tamperCode }, ctx);
-      expect(rQuota.ok).toBe(false);
-      expect(rQuota.error).toMatch(/tool call limit \(2\) exceeded/i);
-      expect(rQuota.toolCalls).toBe(2);
-      expect(hostToolExecutions).toBe(2);
+      // 2. The calls of its threads are all at work at once, and each thread gets the answer to its own
+      const threads = await manager.eval({
+        code: [
+          'from concurrent.futures import ThreadPoolExecutor',
+          'with ThreadPoolExecutor(4) as pool: res = list(pool.map(lambda n: call_tool("ping_host", {"n": n}), range(4)))',
+          'res',
+        ].join('\n'),
+      }, ctx);
+      expect(threads.result).toEqual(['pong:0', 'pong:1', 'pong:2', 'pong:3']);
+      expect(threads.toolCalls).toBe(4);
     } finally {
       await manager.teardownAll();
     }
@@ -357,11 +355,12 @@ describe('Codemode cross-session replay isolation, Promise.all serialization & g
     expect(journal.listCodemodeJournalEntries(runAId).length).toBe(1);
   });
 
-  test('serializes Promise.all journaled tool calls to prevent seq gaps and cross-call exposure/taint bleed', async () => {
+  test('runs Promise.all journaled tool calls side by side without cross-call exposure/taint bleed, and replays what a crash left of them', async () => {
     const journal = new InMemoryCodemodeJournal();
     const exposure = new ExposureTracker();
     const taintLedger = new UntrustedContentLedger();
     const sessionId = 'sess-cm-parallel';
+    const code = 'Promise.all([tools.slow_fetch({}), tools.fast_read({})])';
 
     let releaseFirst!: () => void;
     const firstGate = new Promise<void>((resolve) => {
@@ -372,7 +371,7 @@ describe('Codemode cross-session replay isolation, Promise.all serialization & g
     const controller = await createCodemodeReplayController({
       journal,
       sessionId,
-      code: 'Promise.all([tools.slow_fetch({}), tools.fast_read({})])',
+      code,
       exposure,
       taintLedger,
       liveCallTool: async (name) => {
@@ -391,16 +390,30 @@ describe('Codemode cross-session replay isolation, Promise.all serialization & g
 
     const p1 = controller.callTool('slow_fetch', {});
     const p2 = controller.callTool('fast_read', {});
-    // Because execution is serialized, fast_read has NOT started before slow_fetch completes
-    await Promise.resolve();
-    expect(order).toEqual(['start:slow_fetch']);
-    releaseFirst();
+    expect(await p2).toBe('local-clean');
+    expect(order).toEqual(['start:slow_fetch', 'start:fast_read', 'end:fast_read']);
 
-    const [r1, r2] = await Promise.all([p1, p2]);
+    // A crash at this moment leaves only the second call in the journal. The first one is made again, the second one isn't.
+    const crashJournal = new InMemoryCodemodeJournal();
+    crashJournal.createCodemodeRun({ id: controller.runId, sessionId, scriptHash: controller.scriptHash });
+    for (const entry of journal.listCodemodeJournalEntries(controller.runId)) crashJournal.appendCodemodeJournalEntry(entry);
+    const madeAgain: string[] = [];
+    const replay = await createCodemodeReplayController({
+      journal: crashJournal,
+      sessionId,
+      code,
+      replayRunId: controller.runId,
+      liveCallTool: async (name) => {
+        madeAgain.push(name);
+        return 'fetched again';
+      },
+    });
+    expect(await Promise.all([replay.callTool('slow_fetch', {}), replay.callTool('fast_read', {})])).toEqual(['fetched again', 'local-clean']);
+    expect(madeAgain).toEqual(['slow_fetch']);
+
+    releaseFirst();
+    expect(await p1).toBe('fetched');
     await controller.complete('completed');
-    expect(r1).toBe('fetched');
-    expect(r2).toBe('local-clean');
-    expect(order).toEqual(['start:slow_fetch', 'end:slow_fetch', 'start:fast_read', 'end:fast_read']);
 
     const entries = journal.listCodemodeJournalEntries(controller.runId);
     expect(entries.map((e) => [e.seq, e.toolName])).toEqual([

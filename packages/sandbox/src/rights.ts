@@ -101,6 +101,11 @@ export class FolderRights {
     }
   }
 
+  /** Notes them for a folder that was looked at already. */
+  noteAs(path: string, mode: number): void {
+    if (!this.modes.has(path)) this.modes.set(path, mode);
+  }
+
   /** Notes those of a file. */
   noteFile(path: string): void {
     this.noteOne(path, false);

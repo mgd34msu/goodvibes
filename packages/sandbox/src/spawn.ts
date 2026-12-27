@@ -16,6 +16,7 @@ import {
   setBackendSyncProbeRunner,
   type Tried,
 } from './backends.ts';
+import { type EarlyProcess, prepareEarlySandbox, useEarlySandbox } from './early-sandbox.ts';
 import {
   buildSanitizedEnv,
   isDangerousEnvKey,
@@ -34,7 +35,7 @@ import { openGitServers, type GitServers, type GitServersFor } from './git-serve
 import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
 import { startExpendable, watchMemory } from './memory-shortage.ts';
-import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn } from './paths.ts';
+import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn, type OwnProfile } from './paths.ts';
 import { Progress, STUCK_AFTER_MS } from './progress.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { temporaryPath } from './session-folder.ts';
@@ -290,6 +291,9 @@ export async function readStreamBounded(
   return { text: new TextDecoder().decode(combined), truncated };
 }
 
+const startEarlySandbox = (cmd: readonly string[]): EarlyProcess =>
+  startExpendable(() => Bun.spawn([...cmd], { cwd: '/', env: {}, stdio: ['pipe', 'pipe', 'pipe'], detached: true }));
+
 /**
  * Run a subprocess through GoodVibes's contained execution layer:
  * - enforces workspace root containment when provided
@@ -387,10 +391,15 @@ export async function runContained(
       stdio: [options.input ?? 'ignore', 'pipe', 'pipe', ...descriptors],
       detached: true,
     }));
-    const proc = startIn(cwd, () => (options.typedByUser ? start() : startExpendable(start)));
+    // Only the agent's commands come one after the other.
+    const early = options.sessionFolder && !options.input && !options.typedByUser ? wrapped.early : undefined;
+    const proc = (early && useEarlySandbox(early, cwd, { ...keys, ...env, ...mark }))
+      ?? startIn(cwd, () => (options.typedByUser ? start() : startExpendable(start)));
     void proc.exited.finally(() => {
       hasFinished(mark);
       servers?.end();
+      // After one that was stopped, GoodVibes itself may be about to end.
+      if (early && !aborted) prepareEarlySandbox(early, startEarlySandbox);
     });
 
     const readerKillController = new AbortController();
@@ -558,6 +567,8 @@ export interface ContainedProcessOptions {
   readonly isolateNetwork?: boolean | undefined;
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
+  /** See `wrapContainedCommand`. */
+  readonly ownProfile?: OwnProfile | undefined;
   readonly readOnlyCwd?: boolean | undefined;
   /** For the agent's own commands: see `wrapContainedCommand`. */
   readonly sessionFolder?: string | undefined;
@@ -693,6 +704,7 @@ export function spawnContainedProcess(
           privateTmpDir,
           extraRoBinds: options.extraRoBinds,
           extraRwBinds: options.extraRwBinds,
+          ownProfile: options.ownProfile,
           readOnlyCwd: options.readOnlyCwd,
           sessionFolder: options.sessionFolder,
           temporaryFolder,

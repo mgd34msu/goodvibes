@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, statSync, type Stats } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, statSync, type Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { browserFoldersIn, isThere } from './browser-folders.ts';
@@ -211,15 +211,22 @@ export function isPathStrictlyInside(candidate: string, ancestor: string, caseIn
   return rel !== '' && !escapesRelative(rel);
 }
 
-/** Whether a path is one of these folders or lies in one. Goes up from the path, so the number of folders costs nothing. */
-export function isInOneOf(path: string, folders: ReadonlySet<string>): boolean {
-  let at = isPlainPath(path) ? path : resolve(path);
-  for (;;) {
+const aboveIt = (path: string): string => path.slice(0, path.lastIndexOf('/')) || '/';
+
+function isAtOrBelow(path: string, folders: ReadonlySet<string>): boolean {
+  if (folders.size === 0) return false;
+  for (let at = path; ; at = aboveIt(at)) {
     if (folders.has(at)) return true;
     if (at === '/') return false;
-    at = at.slice(0, at.lastIndexOf('/')) || '/';
   }
 }
+
+/** Whether a path is one of these folders or lies in one. Goes up from the path, so the number of folders costs nothing. */
+export const isInOneOf = (path: string, folders: ReadonlySet<string>): boolean => isAtOrBelow(isPlainPath(path) ? path : resolve(path), folders);
+
+/** Whether it lies in one of them. */
+export const isStrictlyInOneOf = (path: string, folders: ReadonlySet<string>): boolean =>
+  isAtOrBelow(aboveIt(isPlainPath(path) && !path.endsWith('/') ? path : resolve(path)), folders);
 
 /** Asks only once about each path. */
 export function remembered<T>(ask: (path: string) => T): (path: string) => T {
@@ -233,16 +240,28 @@ export function remembered<T>(ask: (path: string) => T): (path: string) => T {
   };
 }
 
+/** `pathEntryLstat` for the many paths that are asked for while one command is prepared. In a folder that isn't there, nothing is. */
+export function rememberedEntries(): typeof pathEntryLstat {
+  const entries = new Map<string, ReturnType<typeof pathEntryLstat>>();
+  return (path) => {
+    let entry = entries.get(path);
+    if (entry === undefined) entries.set(path, entry = entries.get(aboveIt(path)) === null ? null : pathEntryLstat(path));
+    return entry;
+  };
+}
+
 /**
- * `resolveRealOrParent` for the many paths that are asked for while one command is prepared. Not for macOS: of an entry that is no
- * link, only the folder it lies in can have another real path, but there also its case.
+ * `resolveRealOrParent` for as many. Not for macOS: of an entry that is no link, only the folder it lies in can have another
+ * real path, but there also its case.
  */
-export function rememberedRealPaths(lstat = remembered(pathEntryLstat)): (path: string) => string {
+export function rememberedRealPaths(lstat = rememberedEntries()): (path: string) => string {
   const realOf = remembered((path): string => {
     const name = path.slice(path.lastIndexOf('/') + 1);
     if (!isAbsolute(path) || name === '' || name === '.' || name === '..') return resolveRealOrParent(path);
-    const folder = dirname(path);
-    return lstat(path)?.isSymbolicLink() ? resolveRealOrParent(path) : join(folder === '/' ? folder : realOf(folder), name);
+    const folder = aboveIt(path);
+    const real = folder === '/' ? folder : realOf(folder);
+    if (lstat(path)?.isSymbolicLink()) return resolveRealOrParent(path);
+    return real === '/' ? `/${name}` : `${real}/${name}`;
   });
   return realOf;
 }
@@ -1058,8 +1077,22 @@ export function ensurePrivateSafeTmpCwd(prefix: string): string {
   return verifiedFallback;
 }
 
+/**
+ * What GoodVibes keeps for programs such as Antigravity: their sign-in and settings, and copies of the programs themselves. It
+ * starts them outside the sandbox, and what stands there says what they run. Each program has a folder in it, with one in that
+ * for every profile, such as `antigravity/default`.
+ */
+export const HARNESS_PROFILES = '.cache/goodvibes-harness-profiles';
+
+/** For a program that is started in a sandbox: what belongs to it in `HARNESS_PROFILES`. The rest stays closed to it as well. */
+export interface OwnProfile {
+  readonly reads: readonly string[];
+  readonly writes: readonly string[];
+}
+
 /** Without the folders of browsers, see `closedInHome`. */
 export const CLOSED_HOME_SUBPATHS: readonly string[] = [
+  HARNESS_PROFILES,
   '.ssh',
   // Password managers that are an SSH agent as well have their socket there. Which of them it is stands in `~/.ssh/config`.
   '.1password',
@@ -1127,30 +1160,98 @@ export const CLOSED_HOME_SUBPATHS: readonly string[] = [
 ];
 
 /** Everything in this home folder that commands can't read or write, by its path there. */
-export function closedInHome(home: string): readonly string[] {
-  return [...CLOSED_HOME_SUBPATHS, ...browserFoldersIn(home)];
+export function closedInHome(home: string, has = isThere): readonly string[] {
+  return [...CLOSED_HOME_SUBPATHS, ...browserFoldersIn(home, '', undefined, has)];
+}
+
+export interface MovedProfile {
+  /** The link, by the real path of the folder it is in. */
+  readonly link: string;
+  /** Where it leads, by its real path. */
+  readonly path: string;
+  readonly kind: 'dir';
+  /** How many names of `HARNESS_PROFILES` still follow there: one after the folder of a program, none after a profile. */
+  readonly names: 0 | 1;
+}
+
+/** The real path of `HARNESS_PROFILES`, which need not be there. `undefined` where a link leads to itself. */
+function profilesIn(home: string): string | undefined {
+  try {
+    return resolveRealOrParent(join(home, HARNESS_PROFILES));
+  } catch {
+    return undefined;
+  }
+}
+
+/** What the person has moved out of `HARNESS_PROFILES` and put a link there for, such as to another drive. `home` is a real path. */
+export function movedProfiles(home: string): readonly MovedProfile[] {
+  const top = home !== '' && isThere(join(home, HARNESS_PROFILES)) ? profilesIn(home) : undefined;
+  if (top === undefined) return [];
+  const entriesOf = (folder: string): readonly { readonly link: string; readonly path: string }[] => {
+    let names: string[];
+    try {
+      names = readdirSync(folder);
+    } catch {
+      return [];
+    }
+    return names.flatMap((name) => {
+      try {
+        return [{ link: join(folder, name), path: resolveEntry(folder, name) }];
+      } catch {
+        // A link that leads to itself.
+        return [];
+      }
+    });
+  };
+  const programs = entriesOf(top);
+  const moved = (entries: typeof programs, names: 0 | 1): readonly MovedProfile[] => entries.flatMap(({ link, path }) =>
+    (link === path || isPathAtOrInside(path, top) || isProtectedCoverRoot(path) || isPathAtOrInside(home, path) ? [] : [{ link, path, kind: 'dir', names }]));
+  return [...moved(programs.flatMap(({ path }) => entriesOf(path)), 0), ...moved(programs, 1)];
+}
+
+/** Every path that leads to something in `HARNESS_PROFILES` by the links of the person, the real one first. */
+export function pathsOfProfile(path: string, home: string): readonly string[] {
+  const usual = join(home, HARNESS_PROFILES);
+  const paths = [resolveRealOrParent(path)];
+  // From the inside out: what lies behind one link can be reached through another one above that.
+  for (const { link, path: folder } of [...movedProfiles(home), { link: usual, path: resolveRealOrParent(usual) }]) {
+    paths.push(...paths.filter((one) => isPathAtOrInside(one, folder)).map((one) => join(link, relative(folder, one))));
+  }
+  return [...new Set(paths)];
+}
+
+/** The folder of the profile in `HARNESS_PROFILES` that a path names. Its program can put links in there, also from a sandbox. */
+export function harnessProfileOf(path: string, home = process.env['HOME']?.trim() || homedir()): string | undefined {
+  const top = join(home, HARNESS_PROFILES);
+  const [program, profile] = isPathAtOrInside(path, top) ? relative(top, path).split(/[\\/]/) : [];
+  return program && profile ? join(top, program, profile) : undefined;
+}
+
+/** Whether this really is, or lies in, the folder of one profile in `HARNESS_PROFILES`. */
+export function isInHarnessProfile(path: string): boolean {
+  const home = resolveRealOrParent(process.env['HOME']?.trim() || homedir());
+  const real = resolveRealOrParent(path);
+  const top = profilesIn(home);
+  return [...(top === undefined ? [] : [{ path: top, names: 2 }]), ...movedProfiles(home)].some(({ path: folder, names }) =>
+    isPathAtOrInside(real, folder) && relative(folder, real).split('/').filter(Boolean).length >= names);
 }
 
 /**
  * Where browsers would keep their data that this person hasn't used yet, by its real path. One can be installed while a command
- * runs, and what the command puts there before that would be used by it.
+ * runs, and what the command puts there before that would be used by it. `has` as in `browserFoldersIn`, and `realOf` is
+ * `resolveRealOrParent`: many are in one folder, so what leads there is only looked at once.
  */
-export function browsersToCome(home: string, system: 'macos' | 'linux'): string[] {
+export function browsersToCome(home: string, system: 'macos' | 'linux', has = isThere, realOf = remembered(resolveRealOrParent)): string[] {
   if (home === '') return [];
   const isMoved = ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'CHROME_CONFIG_HOME'].some((name) => process.env[name]);
-  const places = [
-    ...browserFoldersIn(home, '', system).map((path) => `${home}/${path}`),
-    ...(isMoved ? collectRelocatedSensitiveEnvPaths(home, process.env, system).map(({ path }) => path) : []),
-  ];
-  // Many are in one folder, so what leads there is only looked at once.
-  const real = new Map<string, string>();
-  return places.flatMap((path) => {
+  const places = new Set([
+    ...browserFoldersIn(home, '', system, has).map((path) => `${home}/${path}`),
+    ...(isMoved ? collectRelocatedSensitiveEnvPaths(home, process.env, system, has).map(({ path }) => path) : []),
+  ]);
+  return [...places].flatMap((path) => {
     const cut = path.lastIndexOf('/');
-    const folder = path.slice(0, cut);
-    let itsReal = real.get(folder);
-    if (itsReal === undefined) real.set(folder, itsReal = resolveRealOrParent(folder));
-    const place = `${itsReal}${path.slice(cut)}`;
-    return isThere(place) ? [] : [place];
+    const place = `${realOf(path.slice(0, cut))}${path.slice(cut)}`;
+    return has(place) ? [] : [place];
   });
 }
 
@@ -1213,7 +1314,8 @@ export function isProtectedCoverRoot(candidate: string, caseInsensitive = isCase
 
 export function pathEntryLstat(p: string): ReturnType<typeof lstatSync> | null {
   try {
-    return lstatSync(p);
+    // An exception takes far longer than the look itself, and most of what is asked for isn't there.
+    return lstatSync(p, { throwIfNoEntry: false }) ?? null;
   } catch {
     return null;
   }
@@ -1257,22 +1359,18 @@ const ZDOTDIR_SENSITIVE_FILES: readonly string[] = [
  * `AWS_CONFIG_FILE`, `NPM_CONFIG_USERCONFIG`, `GH_CONFIG_DIR`, `CLOUDSDK_CONFIG`,
  * `AZURE_CONFIG_DIR`, `CHROME_USER_DATA_DIR`, `CHROME_CONFIG_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
  * `XDG_CACHE_HOME`, `CARGO_HOME`, `ZDOTDIR`, `HISTFILE`, `SSH_AUTH_SOCK`) so both Linux `bwrap` and macOS Seatbelt deny them.
- * `allBrowsersOf`: see `browserFoldersIn`.
+ * `allBrowsersOf` and `has`: see `browserFoldersIn`.
  */
 export function collectRelocatedSensitiveEnvPaths(
   homeDir: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
   allBrowsersOf?: 'macos' | 'linux',
+  has = isThere,
 ): RelocatedSensitiveEntry[] {
   const realHome = homeDir ? resolveRealOrParent(homeDir) : '';
   const lexHome = homeDir ? resolve(homeDir) : '';
-  const isHomeOrAncestor = (candidate: string): boolean => {
-    for (const h of [lexHome, realHome]) {
-      if (!h) continue;
-      if (candidate === h || !escapesRelative(relative(candidate, h))) return true;
-    }
-    return false;
-  };
+  const homeAndAbove = new FolderSet([lexHome, realHome].filter((home) => home !== ''));
+  const isHomeOrAncestor = (candidate: string): boolean => candidate === lexHome || candidate === realHome || homeAndAbove.hasOneIn(candidate);
   const resolveEnvTarget = (raw: string | undefined): string | null => {
     const trimmed = raw?.trim();
     if (!trimmed) return null;
@@ -1334,7 +1432,7 @@ export function collectRelocatedSensitiveEnvPaths(
     [xdgData, '.local/share'],
     [resolveEnvTarget(env['XDG_CACHE_HOME']), '.cache'],
   ] as const) {
-    if (folder) for (const browser of browserFoldersIn(folder, usual, allBrowsersOf)) add(join(folder, browser), 'dir');
+    if (folder) for (const browser of browserFoldersIn(folder, usual, allBrowsersOf, has)) add(join(folder, browser), 'dir');
   }
   const cargoHome = resolveEnvTarget(env['CARGO_HOME']);
   if (cargoHome) {

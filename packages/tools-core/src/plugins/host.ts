@@ -97,6 +97,8 @@ export class PluginRuntimeHost {
   private readonly capabilitiesToCome = new Map<string, readonly PluginCapability[]>();
   /** Unloaded by the owner, as `kind:id`. They stay so until they are loaded again. */
   private readonly unwanted = new Set<string>();
+  /** What the reloads that wait or go on still have to bring back of these. */
+  private readonly comingBack = new Set<Set<string>>();
   private readonly beingLoaded = new Map<string, AbortController>();
   private readonly beside: PluginHostLifecycleContext['beside'] = new Map();
   private readonly replacing = new Map<string, readonly string[]>();
@@ -349,11 +351,11 @@ export class PluginRuntimeHost {
     return this.reload([]);
   }
 
-  /** What was unloaded may run again with the next reload: all of it, or these. */
-  want(wanted: 'all' | readonly string[]): void {
-    for (const key of this.unwanted) {
-      if (wanted === 'all' || wanted.some((id) => isNamed(key, id))) this.unwanted.delete(key);
-    }
+  /** What was unloaded of all of them, or of these, for a reload that brings it back. What is unloaded until then stays so. */
+  want(wanted: 'all' | readonly string[]): Set<string> {
+    const again = new Set([...this.unwanted].filter((key) => wanted === 'all' || wanted.some((id) => isNamed(key, id))));
+    this.comingBack.add(again);
+    return again;
   }
 
   /** One of them, or all, is to run no more: its loading ends, also before it has begun. Gives which ones, as `kind:id`. */
@@ -365,6 +367,7 @@ export class PluginRuntimeHost {
     const ended: string[] = [];
     for (const [key, state] of states) {
       if (id !== undefined && !isNamed(key, id)) continue;
+      for (const again of this.comingBack) again.delete(key);
       // One that is blocked doesn't run, and says why.
       if (state === 'quarantined' || state === 'disabled') continue;
       this.unwanted.add(key);
@@ -394,26 +397,31 @@ export class PluginRuntimeHost {
     only?: string,
     askedFor: 'all' | readonly string[] = wanted,
   ): Promise<readonly PluginRuntimeStatus[]> {
-    const { statuses } = await this.beginReload(wanted, only, askedFor);
+    const { statuses } = await this.beginReload(this.want(wanted), only, askedFor);
     return statuses;
   }
 
-  /** The same. Settles when the next ones can be loaded, which don't wait until a plugin has saved what it wants to keep. */
+  /**
+   * The same, with what `want` gave. Settles when the next ones can be loaded, which don't wait until a plugin has saved what it
+   * wants to keep. After a `stop` it fails: what is up stays, and the plugin that was starting doesn't.
+   */
   async beginReload(
-    wanted: 'all' | readonly string[],
+    again: Set<string>,
     only: string | undefined,
     askedFor: 'all' | readonly string[],
+    stop?: AbortSignal,
   ): Promise<{ readonly statuses: Promise<readonly PluginRuntimeStatus[]> }> {
-    this.want(wanted);
     const isMeant = (key: string): boolean => only === undefined || isNamed(key, only);
     const isAskedFor = (key: string): boolean => askedFor === 'all' || askedFor.some((id) => isNamed(key, id));
     const run = this.pendingOp.then(async () => {
+      stop?.throwIfAborted();
       const ran = [...this.activePlugins.keys()];
-      const goingOn = await performPluginReload(this.internalCtx, isMeant, isAskedFor);
+      const goingOn = await performPluginReload(this.internalCtx, { isMeant, isAskedFor, again, stop });
       this.tellEnded(ran);
       this.hotReloadWatcher?.syncWatches();
+      stop?.throwIfAborted();
       return { statuses: Promise.all(goingOn).then(() => this.getStatus()) };
-    });
+    }).finally(() => this.comingBack.delete(again));
     this.pendingOp = run.then(
       () => undefined,
       () => undefined,

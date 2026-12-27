@@ -9,6 +9,7 @@ import { collectFieldSpans } from './fields.ts';
 import { collectIssuedTokenSpans, collectSecurityCodeSpans, collectUrlLoginSpans, isAsciiAlphaNum } from './fixed-forms.ts';
 import { Identity } from './identity.ts';
 import { findKnownValues, readableAddress } from './known-values.ts';
+import { hidePasswordsInList } from './lists.ts';
 import { headerReferenceEnd, isEmptyContent } from './references.ts';
 import { readSentence } from './sentences.ts';
 import { applySpans, mergeSpanIntervals, mergeSpans, overlapsMergedIntervals, type Interval, type RedactionSpan } from './spans.ts';
@@ -682,6 +683,17 @@ interface FieldName {
 }
 
 const isForLogs = (tier: RedactionTier): boolean => tier === 'log' || tier === 'telemetry';
+/** Whether passwords are hidden that only the words in front of them show as such. */
+const readsCommands = (tier: RedactionTier): boolean => tier === 'log';
+
+/** The program that the lists in an object are for: `{ command: 'curl', args: [...] }`. */
+function programIn(value: object): string | undefined {
+  for (const key of ['command', 'cmd', 'program', 'executable']) {
+    const field = readOwnSafeDataProperty(value, key);
+    if (field.ok && typeof field.value === 'string') return field.value;
+  }
+  return undefined;
+}
 
 const budgetOf = (tier: RedactionTier, ctx: ExportRedactionContext): RedactionBudget => ({
   nodes: 0,
@@ -840,6 +852,7 @@ function redactParts(
       return '[REDACTED_TRUNCATED]';
     }
     const nextPrefix = tier === 'telemetry' ? [...pathPrefix, '[]'] : pathPrefix;
+    const entries = readsCommands(tier) ? hidePasswordsInList(value, { isSecret: isNamedLikeSecret }) : value;
     const arrOut: unknown[] = [];
     const setSafeIndex = (idx: number, elem: unknown): void => {
       Object.defineProperty(arrOut, idx, {
@@ -849,14 +862,14 @@ function redactParts(
         configurable: true,
       });
     };
-    for (let i = 0; i < value.length; i += 1) {
+    for (let i = 0; i < entries.length; i += 1) {
       if (budget.nodes >= budget.maxNodes) {
         setSafeIndex(arrOut.length, '[REDACTED_TRUNCATED]');
         break;
       }
       let desc: PropertyDescriptor | undefined;
       try {
-        desc = Object.getOwnPropertyDescriptor(value, i);
+        desc = Object.getOwnPropertyDescriptor(entries, i);
       } catch {
         budget.nodes += 1;
         setSafeIndex(arrOut.length, '[REDACTED]');
@@ -923,6 +936,7 @@ function redactParts(
     return [...pathPrefix, ...(isSiblingVal && siblingPrefixes.length > 0 ? siblingPrefixes.flat() : key.split(/[.\[\]\/:]+/).filter(Boolean))];
   };
 
+  const program = readsCommands(tier) ? programIn(value) : undefined;
   const out = Object.create(null) as Record<string, unknown>;
   const nextSuffixByBase = new Map<string, number>();
   for (const k of keys) {
@@ -1002,7 +1016,8 @@ function redactParts(
           safeVal = '[REDACTED_TEXT]';
         }
       } else {
-        safeVal = cleanInner(v, nextPrefixOf(k, isSiblingVal), safeKey);
+        const inner = program !== undefined && Array.isArray(v) ? hidePasswordsInList(v, { isSecret: isNamedLikeSecret, program }) : v;
+        safeVal = cleanInner(inner, nextPrefixOf(k, isSiblingVal), safeKey);
       }
     }
 

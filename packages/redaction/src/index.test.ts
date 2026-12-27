@@ -1111,6 +1111,16 @@ describe('@goodvibes/redaction tiers', () => {
     ]) {
       expect(redactLogText(plain)).toBe(plain);
     }
+    // In a list only the entry in front says what a password is
+    expect(redactValue({
+      started: ['tool', '--password', password, '--host', 'db1'], command: 'curl', args: ['-u', `dan:${password}`, '-o', 'a1.txt'],
+      headers: [['Accept', 'text/html'], ['Authorization', password]], config: JSON.stringify([['X-Api-Key', 'swordfish']]), pin: ['sshpass', '-p', 20260101],
+      searched: [['grep', 'password', 'src/auth2.ts'], ['git', 'commit', '-m', 'token']], fields: ['password', 'email'],
+    }, 'log')).toEqual({
+      started: ['tool', '--password', '[REDACTED]', '--host', 'db1'], command: 'curl', args: ['-u', 'dan:[REDACTED]', '-o', 'a1.txt'],
+      headers: [['Accept', 'text/html'], ['Authorization', '[REDACTED]']], config: '[["X-Api-Key","[REDACTED]"]]', pin: ['sshpass', '-p', '[REDACTED]'],
+      searched: [['grep', 'password', 'src/auth2.ts'], ['git', 'commit', '-m', 'token']], fields: ['password', 'email'],
+    });
     // Each on its own is a value, an ordinary word too
     expect(redactLogText('password: swordfish\ntoken: check\n')).toBe('password: [REDACTED]\ntoken: [REDACTED]\n');
     // In doubt it is one, and it may have several words

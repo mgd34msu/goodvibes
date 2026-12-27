@@ -919,12 +919,7 @@ export class DaemonPluginHost {
         attachedFoldersOf: options.attachedFoldersOf,
         onHookRun: options.onHookRun,
         getConfig: (pluginId, key) => options.readSetting?.(`plugins.${pluginId}.${key}`),
-        checkNeverRun: (command, cwd) => {
-          const policyGate = this.getPolicyGate?.();
-          if (!policyGate) return undefined;
-          const reason = policyGate.checkNeverRun(command, cwd);
-          return reason ? { blocked: true, reason } : undefined;
-        },
+        checkNeverRun: (command, cwd, stop) => this.getPolicyGate?.()?.checkNeverRunAside(command, cwd, stop),
         ...(options.storage
           ? {
               hostStorageGet: (pluginId, key, takeRoom) => options.storage!.get(pluginId, key, takeRoom),

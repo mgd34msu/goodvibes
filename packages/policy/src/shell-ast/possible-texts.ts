@@ -237,6 +237,7 @@ interface Place {
   flat?: ReadonlySet<string>;
   parts?: Parts | null;
   partsRead?: Parts | null;
+  worstPaths?: ReadonlySet<string>;
   meetings?: ReadonlySet<number>;
   /** All that it can be, whatever goes together, one of each kind. Null: that is too much. */
   readonly kinds: Map<Kept, ReadonlySet<string> | null>;
@@ -319,7 +320,7 @@ export interface AroundTexts {
   isValue(name: string): boolean;
   /** The command is gone through as a whole and not step by step: then of what is nested only the kinds are kept. */
   readonly isAsAWhole: boolean;
-  /** Finds the home folder and those above it. */
+  /** Finds the home folder and those above it, and what one of these begins with. */
   readonly bigFolders: RegExp;
 }
 
@@ -339,7 +340,7 @@ export class PossibleTexts {
   /** For a text that stands for the words of several, which these are, and for one that stands for a few texts, which those are. */
   private readonly gatheredIn = new Map<string, Gathered>();
   private readonly fewIn = new Map<string, ReadonlySet<string>>();
-  /** Those that stand for more than a few of which nothing is known. */
+  /** Those that stand for more than a few, of which only the worst paths are still known. */
   private readonly lost = new Set<string>();
   private readonly left = new WeakMap<Ways, Map<string, string>>();
   /** What is kept of a text and what a word is read as, for as long as no name comes to those that are known. */
@@ -1337,13 +1338,34 @@ export class PossibleTexts {
     return this.lostIn([UNKNOWN], false);
   }
 
-  /** What stands for these when nothing is known of them any more, whatever comes to them later. */
+  /** What stands for these when only the worst paths in them are still known, whatever comes to them later. */
   private lostIn(options: readonly string[], asWholeWords: boolean): string {
     const canBe = (what: string, is: (option: string) => boolean): string[] => (options.some(is) ? [what] : []);
     const canBeUnset = canBe(UNSET, (option) => this.any(option, 'unset', (piece) => piece === UNSET));
-    const text = this.oneOf([...canBeUnset, ...canBe('', (option) => option === '' || this.canBeEmpty(option)), UNKNOWN, UNKNOWN_WORDS], asWholeWords, true);
+    const worst = [...new Set(options.flatMap((option) => [...this.worstPathsIn(option)]))].sort();
+    const text = this.oneOf([...canBeUnset, ...canBe('', (option) => option === '' || this.canBeEmpty(option)), UNKNOWN, UNKNOWN_WORDS, ...worst], asWholeWords, true);
     this.lost.add(text);
     return text;
+  }
+
+  /** The whole disk, the home folder and the like, where it can be one of them, or one in its list can be. */
+  private worstPathsIn(text: string): Iterable<string> {
+    if (isLiteral(text)) return NONE;
+    return text.split(BREAK).flatMap((each) => {
+      const pieces = piecesIn(each.replaceAll(EMPTY, ''));
+      const canBeAlone = (i: number): boolean => pieces.every((piece, at) => at === i || (hasPlaces(piece) && this.canBeEmpty(piece)));
+      return pieces.flatMap((piece, i) => (canBeAlone(i) ? [...hasPlaces(piece) ? this.worstPathsOf(this.placeOf(piece)) : this.asWorstPath(piece)] : []));
+    });
+  }
+
+  private worstPathsOf(place: Place): ReadonlySet<string> {
+    return place.worstPaths ??= new Set([...new Set(place.options)].flatMap((option) => [...this.worstPathsIn(option)]));
+  }
+
+  private asWorstPath(text: string): readonly string[] {
+    if (/\s/.test(text) || !this.isTold(text)) return [];
+    const word = this.readWord(text);
+    return word.startsWith('-') || IS_A_PROGRAM_RE.test(word) || !this.isTold(word) ? [] : [word];
   }
 
   /** Whether only words of something in it are still known, and not in which order they stand. */

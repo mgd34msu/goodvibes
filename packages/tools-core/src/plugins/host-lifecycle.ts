@@ -919,7 +919,7 @@ export async function performPluginReload(
             }
             guard.enforce('runtime', 'shell.exec');
             if (ctx.callbacks.hostExec) {
-              const { normalizedOpts } = normalizeAndValidatePluginExecRequest(ctx, pluginId, guard, command, args, opts);
+              const { normalizedOpts } = await normalizeAndValidatePluginExecRequest(ctx, pluginId, guard, command, args, opts, call.signal);
               return ctx.callbacks.hostExec(pluginId, command, args, normalizedOpts, call);
             }
             return defaultHostExec(ctx, pluginId, guard, command, args, opts, call);

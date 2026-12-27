@@ -53,6 +53,7 @@ import {
   type Group,
 } from './possible-texts.ts';
 import { SHELL_RESERVED_WORDS, decodeAnsiCBody, findAnsiCQuoteClose, findBacktickClose, unescapeBacktickBody } from './quoting.ts';
+import { upToItsEnd, withoutPacked } from './script-end.ts';
 import { AUTOSSH_VALUE_FLAG_CHARS, SSH_VALUE_FLAG_CHARS, consumeSshClusteredFlag } from './ssh-recipients.ts';
 import { tokenizeShell, type ShellWord } from './word-parser.ts';
 import { NAMES_OF_TEXTS, World, changedBetween, countOf, kindAndSize, kindOnly, namesOf, type Before, type Names, type Otherwise, type Variable } from './world.ts';
@@ -66,6 +67,8 @@ export interface Surroundings {
   readonly isHarmless: (words: readonly string[], cwd: string) => boolean;
   /** The folders it can begin in. */
   readonly startsIn: readonly string[];
+  /** Told of the work as it is done, in steps. It can break the reading off with an error. */
+  readonly onWork?: ((steps: number) => void) | undefined;
 }
 
 export interface WrittenOut {
@@ -76,7 +79,7 @@ export interface WrittenOut {
 
 export interface CarriedOut {
   readonly found: readonly WrittenOut[];
-  /** Whether nothing was left unread. */
+  /** Whether nothing of the command itself was left unread. */
   readonly isWhole: boolean;
 }
 
@@ -91,6 +94,8 @@ const STEPS_FOR_A_SCRIPT = 30_000;
 /** No script of more characters comes to its end that way, so that isn't tried. */
 const LONGEST_IN_STEPS = 100_000;
 const CHARS_A_STEP = 200;
+/** To find the commands in a text takes longer than to go through it. That is no part of what a command gets at most, as it is done once. */
+const CHARS_PARSED_A_STEP = 40;
 const STEPS_A_CHECK = 40;
 /** None is shorter. */
 const CHARS_A_COMMAND = 2;
@@ -440,6 +445,18 @@ function hasWord(node: ShellNode, wanted: ReadonlySet<string>): boolean {
   }
 }
 
+let bigFolders: { readonly home: string; readonly pattern: RegExp } | undefined;
+/** Finds the home folder and those above it, and what one of these begins with. */
+function bigFoldersFor(home: string): RegExp {
+  if (bigFolders?.home !== home) {
+    const oneOf = (texts: readonly string[]): string => `(?:${texts.map((text) => text.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&')).join('|')})`;
+    const names = ['home', 'Users', 'root', ...home.split('/').filter(Boolean)];
+    const beginnings = ['/home', home].flatMap((path) => Array.from(path, (_, i) => path.slice(0, i + 1))).filter((path) => /[^/]$/.test(path));
+    bigFolders = { home, pattern: new RegExp(`(?:^|[\\s;&|(/])${oneOf(names)}(?:/[*.]*)?(?:$|[\\s;&|)])|^${oneOf(beginnings)}$`) };
+  }
+  return bigFolders.pattern;
+}
+
 class Reader {
   /** The commands that a value has come into, or that stand before what can't be read, by the folder they run in. */
   readonly found = new Map<string, Set<string>>();
@@ -493,8 +510,7 @@ class Reader {
 
   constructor(protected readonly around: Surroundings, private readonly parsed: Parsed, length: number, mostSteps = MAX_STEPS) {
     this.limit = mostSteps + length / CHARS_A_COMMAND;
-    const names = ['home', 'Users', 'root', ...(around.variable('HOME') ?? '').split('/').filter(Boolean)].map((name) => name.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&'));
-    this.bigFolders = new RegExp(`(?:^|[\\s;&|(/])(?:${names.join('|')})(?:/[*.]*)?(?:$|[\\s;&|)])`);
+    this.bigFolders = bigFoldersFor(around.variable('HOME') ?? '');
   }
 
   /** The whole command, as it begins in that folder. */
@@ -581,7 +597,9 @@ class Reader {
   }
 
   spend(steps: number, chars = 0): void {
-    this.steps += steps + chars / CHARS_A_STEP;
+    const work = steps + chars / CHARS_A_STEP;
+    this.steps += work;
+    this.around.onWork?.(work);
   }
 
   /** For a list that is copied. */
@@ -629,6 +647,13 @@ class Reader {
     return hasPlaces(text) ? this.inPieces(this.known(text), world, isFromValue) : this.textAsItIs(text, world, isFromValue);
   }
 
+  private parse(source: string): ReturnType<typeof parseCommandASTBounded> {
+    this.around.onWork?.(source.length / CHARS_PARSED_A_STEP);
+    const parsed = parseCommandASTBounded(source, { maxDepth: MAX_NODE_DEPTH, maxNodes: Math.max(MIN_NODES, source.length), readsWhatRuns: true });
+    this.parsed.set(source, parsed);
+    return parsed;
+  }
+
   private textAsItIs(text: string, world: World, isFromValue: boolean): World {
     this.spend(0, text.length);
     if (this.isSpent) return world;
@@ -636,16 +661,16 @@ class Reader {
     const itself = isFromValue ? STARTS_ITSELF_RE.exec(source)?.[0] : undefined;
     if (itself !== undefined) this.keep(itself, UNKNOWN_FOLDER);
     if (itself !== undefined || !source.trim()) return world;
-    const parsed = this.parsed.get(source) ?? parseCommandASTBounded(source, { maxDepth: MAX_NODE_DEPTH, maxNodes: Math.max(MIN_NODES, source.length), readsWhatRuns: true });
-    this.parsed.set(source, parsed);
+    const parsed = this.parsed.get(source) ?? this.parse(source);
     if (!parsed.ok && parsed.reason !== 'truncated' && !this.scripts.has(source)) this.isCut = true;
     const node = parsed.ok ? parsed.ast : parsed.runs;
     if (!node) return world;
     this.noteNames(source);
     const isNew = isFromValue || !parsed.ok;
+    const carriedOut = this.scripts.has(source) ? upToItsEnd(node, source) : node;
     return this.once(isNew ? `\0new\0${source}` : source, world, (start) => this.within(source, start, () => {
       if (isNew) this.inValue += 1;
-      const after = this.all(node, start);
+      const after = this.all(carriedOut, start);
       if (isNew) this.inValue -= 1;
       return after;
     }));
@@ -1773,7 +1798,7 @@ class Reader {
     const whole = posix.resolve(path.startsWith('/') ? '/' : folder, path);
     if (!this.scriptTexts.has(whole)) {
       const text = this.around.script(whole);
-      this.scriptTexts.set(whole, text === undefined ? undefined : withoutMarks(text));
+      this.scriptTexts.set(whole, text === undefined ? undefined : withoutPacked(withoutMarks(text), (own) => this.parse(own)));
       if (text !== undefined) this.forScripts = this.isAsAWhole ? this.forScripts + text.length / CHARS_A_COMMAND : text.length > LONGEST_IN_STEPS ? -Infinity : Math.min(this.forScripts, STEPS_FOR_A_SCRIPT - MAX_STEPS);
     }
     const text = this.scriptTexts.get(whole);
@@ -3038,7 +3063,8 @@ export function writtenOut(command: string, around: Surroundings, all = false): 
     if (isReadBy(inSteps)) continue;
     // A script does what it does: no command is made of the words in it that isn't there.
     const byItself = { ...around, script: () => undefined };
-    if (inSteps.hasScripts && !isReadBy(new AllAtOnce(around, parsed, command.length, false))) isWhole = false;
+    // Nobody can hand in a script in smaller parts, so one that is too much is judged by what was found in it until then.
+    if (inSteps.hasScripts) isReadBy(new AllAtOnce(around, parsed, command.length, false));
     if (!inSteps.hasScripts || !isReadBy(new Reader(byItself, parsed, command.length))) isWhole = isReadBy(new AllAtOnce(byItself, parsed, command.length, true)) && isWhole;
   }
   return {

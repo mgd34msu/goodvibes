@@ -2,6 +2,7 @@
  * PolicyGate evaluation pipeline and never-run safety-rail verification.
  */
 
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, relative } from 'node:path';
 import { notRunUnchecked, type ApprovalScope, type RiskClass } from '@goodvibes/contracts';
@@ -17,8 +18,8 @@ import { shellQuoteArgv } from './product-reach-paths.ts';
 import { walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
 import { remembering, type Memory } from './shell-ast/remembered.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
-import { detectScriptLanguage, readScriptAsRun } from './shell-ast/walk-paths.ts';
-import { writtenOut } from './shell-ast/written-out.ts';
+import { detectScriptLanguage, foundOnDisk, isStillOnDisk, readScriptAsRun, type OnDisk } from './shell-ast/walk-paths.ts';
+import { writtenOut, type CarriedOut } from './shell-ast/written-out.ts';
 import { stripLldbShellOptions, WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import {
   neverRunAtAll,
@@ -32,6 +33,7 @@ import {
   type RememberedRule,
 } from './policy-types.ts';
 import { findDeletions, type Deletions } from './deletion-paths.ts';
+import { checkInThread } from './never-run-thread.ts';
 import { plainCommand, plainRequest, theOneCommand, withFoldersWrittenOut } from './plain-command.ts';
 import {
   detectUnrecoverableDeletion,
@@ -98,8 +100,20 @@ export interface PolicyGateEvalContext {
   ) => CompiledPolicyPackRule | undefined;
 }
 
-/** Check whether a shell command violates built-in or owner never-run safety rails (used by both tool policy and command hooks). */
-export function checkNeverRunWithPatterns(
+/** Check whether a shell command violates built-in or owner never-run safety rails. Everything else stands still until that is done. */
+export function checkNeverRunWithPatterns(...given: Parameters<typeof checkAsWritten>): string | undefined {
+  const { builtIn, withValues, checkOwn } = checkAsWritten(...given);
+  return builtIn ?? checkFound(withValues, readWithValues(withValues)) ?? checkOwn();
+}
+
+/** The same, but everything else goes on while a long command or script is read. `stop` ends that at once, and then the command isn't run. */
+export async function checkNeverRunAside(stop: AbortSignal | undefined, ...given: Parameters<typeof checkAsWritten>): Promise<string | undefined> {
+  const { builtIn, withValues, checkOwn } = checkAsWritten(...given);
+  return builtIn ?? await checkWithValuesAside(withValues, stop) ?? checkOwn();
+}
+
+/** What can be said of a command as it is written, and the two checks that come after that. */
+function checkAsWritten(
   customNeverRun: readonly CompiledNeverRunPattern[],
   policyPackNeverRun: ReadonlyMap<string, readonly CompiledNeverRunPattern[]>,
   command: string,
@@ -108,14 +122,27 @@ export function checkNeverRunWithPatterns(
   plain = plainCommand(command, resolveCandidateWorkingDirs(workspaceRoot, rawInput).dirs.at(-1)),
   knownFolders?: KnownFolders,
   isOnAnotherMachine = false,
-): string | undefined {
+) {
   const read = readForNeverRun(plain, workspaceRoot, rawInput, knownFolders);
-  const builtIn = checkBuiltInNeverRun(read) ?? checkWithValues(command, read, knownFolders, isOnAnotherMachine);
-  const own = [...customNeverRun, ...[...policyPackNeverRun.values()].flat()];
-  if (builtIn !== undefined || own.length === 0) return builtIn;
-  const isAsWritten = plain === command && !knownFolders;
-  return checkOwnNeverRun(own, isAsWritten ? read : readForNeverRun(command, workspaceRoot, rawInput), workspaceRoot);
+  const withValues: WithValues = {
+    command,
+    // On another machine a command begins in the home folder.
+    startsIn: isOnAnotherMachine ? [homeFolder()] : read.walkedByCwd.map(({ cwd }) => cwd),
+    readsScripts: read.readScripts && !isOnAnotherMachine,
+    isUnread: read.astUnread !== undefined,
+    isOnAnotherMachine,
+    knownFolders,
+  };
+  const checkOwn = (): string | undefined => {
+    const own = [...customNeverRun, ...[...policyPackNeverRun.values()].flat()];
+    if (own.length === 0) return undefined;
+    const isAsWritten = plain === command && !knownFolders;
+    return checkOwnNeverRun(own, isAsWritten ? read : readForNeverRun(command, workspaceRoot, rawInput), workspaceRoot);
+  };
+  return { builtIn: checkBuiltInNeverRun(read), withValues, checkOwn };
 }
+
+const homeFolder = (): string => process.env['HOME']?.trim() || homedir();
 
 type NeverRunReading = ReturnType<typeof readForNeverRun>;
 
@@ -501,34 +528,133 @@ const WHAT_IT_DOES: Readonly<Record<RiskClass, string>> = {
 const LONGEST_SCRIPT = 4 * 1024 * 1024;
 
 /**
- * The same list for what the command comes to: `C="rm -rf /"; $C` is refused as `rm -rf /` is, and so is what a shell carries out
+ * A command that is checked for what it comes to: `C="rm -rf /"; $C` is refused as `rm -rf /` is, and so is what a shell carries out
  * before it comes to something that can't be read. Where a value isn't known, nothing changes. One that goes on for longer than
  * can be read is refused.
  */
-function checkWithValues(
-  command: string,
-  { walkedByCwd, readScripts, astUnread }: NeverRunReading,
-  knownFolders: KnownFolders | undefined,
-  isOnAnotherMachine: boolean,
-): string | undefined {
-  const everything = neverRunAtAll('deleting the whole system or your home folder');
-  const home = process.env['HOME']?.trim() || homedir();
-  const variable = (name: string): string | undefined => {
-    if (name === 'HOME' || isOnAnotherMachine) return name === 'HOME' ? home : undefined;
-    return knownFolders && /^(?:TMPDIR|TEMP|TMP)$/.test(name) ? knownFolders()?.[name] : process.env[name];
-  };
-  const script = (path: string): string | undefined => {
-    const text = readScripts && !isOnAnotherMachine ? readScriptAsRun(path, LONGEST_SCRIPT) : undefined;
-    return text !== undefined && detectScriptLanguage(path, text) === 'shell' ? text : undefined;
-  };
-  const { found, isWhole } = writtenOut(command, {
-    // On another machine a command begins in the home folder.
-    startsIn: isOnAnotherMachine ? [home] : walkedByCwd.map(({ cwd }) => cwd),
-    variable,
-    script,
+interface WithValues {
+  readonly command: string;
+  readonly startsIn: readonly string[];
+  readonly readsScripts: boolean;
+  /** Something in it can't be read as it is written. */
+  readonly isUnread: boolean;
+  readonly isOnAnotherMachine: boolean;
+  readonly knownFolders: KnownFolders | undefined;
+}
+
+/** What it comes to, and what that depends on beside the command: while that stays the same, it doesn't have to be read again. */
+interface Reading extends CarriedOut {
+  readonly variables: ReadonlyMap<string, string | undefined>;
+  /** For each script what stands in it, as a short text for all of it. Nothing where there is none. */
+  readonly scripts: ReadonlyMap<string, string | undefined>;
+  readonly onDisk: OnDisk;
+}
+
+/** A check for the thread. */
+export interface LongCheck {
+  readonly command: Omit<WithValues, 'knownFolders'>;
+  /** What `knownFolders` said, where there is one. */
+  readonly folders: readonly [known: ReturnType<KnownFolders>] | undefined;
+  /** What it came to the last time, if that is still right. */
+  readonly before: Reading | undefined;
+}
+
+export interface LongCheckAnswer {
+  readonly reason: string | undefined;
+  readonly reading: Reading;
+}
+
+function valueFor({ isOnAnotherMachine, knownFolders }: WithValues, name: string): string | undefined {
+  if (name === 'HOME' || isOnAnotherMachine) return name === 'HOME' ? homeFolder() : undefined;
+  return knownFolders && /^(?:TMPDIR|TEMP|TMP)$/.test(name) ? knownFolders()?.[name] : process.env[name];
+}
+
+function scriptFor({ readsScripts }: WithValues, path: string): string | undefined {
+  const text = readsScripts ? readScriptAsRun(path, LONGEST_SCRIPT) : undefined;
+  return text !== undefined && detectScriptLanguage(path, text) === 'shell' ? text : undefined;
+}
+
+const asShortText = (script: string | undefined): string | undefined =>
+  (script === undefined ? undefined : createHash('sha256').update(script).digest('hex'));
+
+/** With `seen` it is written down there what was asked for. */
+function readWithValues(
+  command: WithValues,
+  onWork?: (steps: number) => void,
+  seen?: { readonly variables: Map<string, string | undefined>; readonly scripts: Map<string, string | undefined> },
+): CarriedOut {
+  return writtenOut(command.command, {
+    startsIn: command.startsIn,
+    variable: (name) => {
+      const value = valueFor(command, name);
+      seen?.variables.set(name, value);
+      return value;
+    },
+    script: (path) => {
+      const script = scriptFor(command, path);
+      seen?.scripts.set(path, asShortText(script));
+      return script;
+    },
     isHarmless: namesNothingBig,
-  }, astUnread !== undefined);
+    onWork,
+  }, command.isUnread);
+}
+
+const isStillSo = (command: WithValues, { variables, scripts, onDisk }: Reading): boolean =>
+  [...variables].every(([name, value]) => valueFor(command, name) === value)
+  && isStillOnDisk(onDisk)
+  && [...scripts].every(([path, script]) => asShortText(scriptFor(command, path)) === script);
+
+/** So many steps take some ten milliseconds. What needs more is done in a thread, which takes longer than that to start. */
+const MOST_STEPS_HERE = 2_500;
+/** To check what was found takes about as long for so many characters as one step does. */
+const CHARS_CHECKED_A_STEP = 1;
+
+class TakesLong extends Error {}
+
+/** What long commands and scripts came to, the last one that was read at the end. */
+const readings = new Map<string, Reading>();
+const MOST_READINGS = 50;
+
+async function checkWithValuesAside(command: WithValues, stop: AbortSignal | undefined): Promise<string | undefined> {
+  const { knownFolders, ...others } = command;
+  const key = JSON.stringify(others);
+  const last = readings.get(key);
+  const before = last && isStillSo(command, last) ? last : undefined;
+  let left = MOST_STEPS_HERE;
+  const onWork = (steps: number): void => {
+    left -= steps;
+    if (left < 0) throw new TakesLong();
+  };
+  try {
+    return checkFound(command, before ?? readWithValues(command, onWork), onWork);
+  } catch (err) {
+    if (!(err instanceof TakesLong)) throw err;
+  }
+  const answer = await checkInThread({ command: others, folders: knownFolders && [knownFolders()], before }, stop);
+  if (!answer) return 'It was stopped before it was checked for what is never run.';
+  readings.delete(key);
+  readings.set(key, answer.reading);
+  if (readings.size > MOST_READINGS) readings.delete(readings.keys().next().value ?? '');
+  return answer.reason;
+}
+
+/** What the thread does. */
+export function readToItsEnd({ command: others, folders, before }: LongCheck): LongCheckAnswer {
+  const command: WithValues = { ...others, knownFolders: folders && (() => folders[0]) };
+  const memory: Memory = new Map();
+  return remembering(() => {
+    const seen = { variables: new Map<string, string | undefined>(), scripts: new Map<string, string | undefined>() };
+    const reading = before ?? { ...readWithValues(command, undefined, seen), ...seen, onDisk: foundOnDisk(memory) };
+    return { reading, reason: checkFound(command, reading) };
+  }, memory);
+}
+
+/** What was found is looked at each time: where its paths lead can have changed. */
+function checkFound({ knownFolders }: WithValues, { found, isWhole }: CarriedOut, onWork?: (steps: number) => void): string | undefined {
+  const everything = neverRunAtAll('deleting the whole system or your home folder');
   const check = (text: string, cwd: string): string | undefined => {
+    onWork?.(text.length / CHARS_CHECKED_A_STEP);
     const plain = plainCommand(text, cwd);
     return checkBuiltInNeverRun(readForNeverRun(plain, cwd, undefined, knownFolders))
       ?? (findDeletions({ commands: [text], inlineCode: [], cwd }).refused === everything ? everything : undefined);
@@ -594,14 +720,7 @@ function findRequestedDeletions(req: PolicyRequest): Deletions {
   });
 }
 
-/** `otherNames`: what else the files it uses are called, once that was looked up. */
-async function decide(
-  ctx: PolicyGateEvalContext,
-  rawReq: PolicyRequest,
-  deletions: Deletions,
-  memory: Memory,
-  otherNames?: ReadonlyMap<string, readonly string[]>,
-): Promise<PolicyDecision> {
+async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletions: Deletions, memory: Memory): Promise<PolicyDecision> {
   // Enforce OS-native ManagedPolicy ceilings BEFORE any mode-based fast-paths (e.g. YOLO or Just-Vibes).
   const effectiveMode = applyManagedPolicyToPermissionMode(rawReq.mode, ctx.managedPolicy);
   const req: PolicyRequest = effectiveMode !== rawReq.mode ? { ...rawReq, mode: effectiveMode } : rawReq;
@@ -699,16 +818,20 @@ async function decide(
   const plainOnly = theOneCommand(allRawCommands) === undefined
     ? undefined
     : inPlainForm.command ?? extractCommandCandidatesFromRawInput(inPlainForm.rawInput)[0];
+  // A pause can come with each check, and what is remembered is only at hand until there is one.
+  const neverRunReasonOf = (command: string, plain?: string, folders?: KnownFolders, isElsewhere?: boolean): Promise<string | undefined> => remembering(() =>
+    checkNeverRunAside(req.signal, ctx.customNeverRun, ctx.policyPackNeverRun, command, req.workspaceRoot, req.rawInput, plain, folders, isElsewhere), memory);
+  const noteCandidates = (command: string): void => {
+    for (const expanded of remembering(() => expandShellCommandCandidates(command, req.workspaceRoot, req.rawInput), memory)) {
+      if (!cmdCandidates.includes(expanded)) cmdCandidates.push(expanded);
+    }
+  };
   for (const rawCmd of new Set(allRawCommands)) {
-    const neverRunReason = checkNeverRunWithPatterns(
-      ctx.customNeverRun, ctx.policyPackNeverRun, rawCmd, req.workspaceRoot, req.rawInput, plainOnly, knownFolders, runsOnAnotherMachine(req.toolName),
-    );
+    const neverRunReason = await neverRunReasonOf(rawCmd, plainOnly, knownFolders, runsOnAnotherMachine(req.toolName));
     if (neverRunReason) {
       return { action: 'deny', reason: neverRunReason, decidedBy: 'rule' };
     }
-    for (const expanded of expandShellCommandCandidates(rawCmd, req.workspaceRoot, req.rawInput)) {
-      if (!cmdCandidates.includes(expanded)) cmdCandidates.push(expanded);
-    }
+    noteCandidates(rawCmd);
   }
 
   if (inlineCodeInspections.length > 0) {
@@ -721,19 +844,11 @@ async function decide(
         return { action: 'deny', reason: result.directNeverRunReasons[0]!, decidedBy: 'rule' };
       }
       for (const extractedCmd of result.commands) {
-        const neverRunReason = checkNeverRunWithPatterns(
-          ctx.customNeverRun,
-          ctx.policyPackNeverRun,
-          extractedCmd,
-          req.workspaceRoot,
-          req.rawInput,
-        );
+        const neverRunReason = await neverRunReasonOf(extractedCmd);
         if (neverRunReason) {
           return { action: 'deny', reason: neverRunReason, decidedBy: 'rule' };
         }
-        for (const expanded of expandShellCommandCandidates(extractedCmd, req.workspaceRoot, req.rawInput)) {
-          if (!cmdCandidates.includes(expanded)) cmdCandidates.push(expanded);
-        }
+        noteCandidates(extractedCmd);
       }
       if (activeCustomNeverRun.length > 0) {
         const customHit = checkInlineCodeAgainstCustomNeverRun(code, activeCustomNeverRun);
@@ -752,6 +867,33 @@ async function decide(
   }
 
   if (unnamedDeletion) return unnamedDeletion;
+  const request = { req, deletions, effectiveRiskClass, allRawCommands, cmdCandidates, candidateCwds, writtenOut, inPlainForm, knownFolders };
+  return remembering(() => decideByRules(ctx, request, memory), memory);
+}
+
+/** What `decide` found out about a request that isn't on the never-run list. */
+interface ReadRequest {
+  readonly req: PolicyRequest;
+  readonly deletions: Deletions;
+  readonly effectiveRiskClass: RiskClass;
+  readonly allRawCommands: readonly string[];
+  readonly cmdCandidates: readonly string[];
+  readonly candidateCwds: readonly string[];
+  /** With the temporary folders in it, and that in plain form. */
+  readonly writtenOut: PolicyRequest;
+  readonly inPlainForm: PolicyRequest;
+  readonly knownFolders: KnownFolders | undefined;
+}
+
+/** `otherNames`: what else the files it uses are called, once that was looked up. */
+async function decideByRules(
+  ctx: PolicyGateEvalContext,
+  request: ReadRequest,
+  memory: Memory,
+  otherNames?: ReadonlyMap<string, readonly string[]>,
+): Promise<PolicyDecision> {
+  const { req, deletions, effectiveRiskClass, allRawCommands, cmdCandidates, candidateCwds, writtenOut, inPlainForm, knownFolders } = request;
+  const hasShellCommands = allRawCommands.length > 0;
 
   // 0b. Explicit remembered & policy-pack DENY rules MUST run BEFORE Step 0e (`reachesProductPastGate` -> `ask`)
   //     so an explicit `deny` rule is never downgraded into a user-approvable `ask`. YOLO skips the saved ones, but
@@ -879,7 +1021,7 @@ async function decide(
   const usedPaths = [...expandedTargetPaths, ...expandedCmdPaths];
   if (!otherNames && !runsOnAnotherMachine(req.toolName) && usedPaths.some(hasSeveralNames)) {
     const found = await otherNamesIn([req.workspaceRoot, ...(req.additionalWorkspaceRoots ?? [])], usedPaths);
-    return remembering(() => decide(ctx, rawReq, deletions, memory, found), memory);
+    return remembering(() => decideByRules(ctx, request, memory, found), memory);
   }
   const isSensitiveByItself =
     usedPaths.some((p) => pathMatchesSensitivePattern(p))

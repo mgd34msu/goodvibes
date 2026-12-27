@@ -626,7 +626,9 @@ export function createDefaultOptInCatalog(deps: {
   /** Settles which of the user's machines answers a chat that several have set up. */
   readonly messageSharing?: import('@goodvibes/mod-channels').MessageSharing | undefined;
   readonly screenUntrustedContent?: ((origin: string, rawText: string) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>) | undefined;
-  readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
+  /** Says why a command is never run. `stop` ends a check that takes long, and then the command isn't run. */
+  readonly isNeverRun?: ((command: string, workspaceRoot?: string, stop?: AbortSignal) => Promise<string | undefined>) | undefined;
+  readonly isProgramNeverRun?: ((path: string) => boolean) | undefined;
   readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   readonly requireOsContainment?: (() => boolean) | undefined;
   /** What the user's own hooks and triggers have as `/tmp`, see `sessionFolder`. Undefined where nothing may be written. */
@@ -880,9 +882,6 @@ export function createDefaultOptInCatalog(deps: {
     : undefined;
   const resolveBrowserSecretAsync = browserSecretPort
     ? createBrowserSecretResolverAsync(browserSecretPort)
-    : undefined;
-  const isBrowserNeverRun = deps.isNeverRun
-    ? (command: string): boolean => Boolean(deps.isNeverRun!(command))
     : undefined;
   // Labels saved memories and skill proposals as coming from outside. Nothing is allowed or refused by it.
   const holdsOutsideText = (sessionId: string): boolean =>
@@ -1211,12 +1210,12 @@ export function createDefaultOptInCatalog(deps: {
         runsWithoutAsking: deps.runsWithoutAsking,
         cardFieldGuard,
         startBrowserWhenNeeded: true,
-        ...(isBrowserNeverRun ? { isNeverRun: isBrowserNeverRun } : {}),
+        isNeverRun: deps.isProgramNeverRun,
       }), {
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
-        ...(isBrowserNeverRun ? { isNeverRun: isBrowserNeverRun } : {}),
+        isNeverRun: deps.isProgramNeverRun,
         taintLedger: deps.taintLedger,
         onReady: (b) => {
           activeBrowser = b;

@@ -27,8 +27,6 @@ export function isSameVariable(one: Variable | undefined, other: Variable | unde
     && one.items.size === other.items.size && [...one.items].every(([place, text]) => other.items.get(place) === text);
 }
 
-const isEmptyVariable = ({ items }: Variable): boolean => [...items.values()].every((text) => text === '');
-
 /** Whether a part begins the same: with the same arguments, the same input, and these variables. */
 export const isSameStart = (one: World, other: World, names: readonly string[]): boolean =>
   isSameList(one.args, other.args) && one.input === other.input && one.inputPath === other.inputPath
@@ -74,15 +72,15 @@ export class OneForSeveral {
   }
 
   /**
-   * Adds what these mean now to everything that they ever mean. Whether that is something new. One that was only set to nothing so far
-   * means what it is set to later.
+   * Adds what these mean now to everything that they ever mean. Whether that is something new. A function or a file with nothing in it
+   * adds nothing.
    */
   addTo(all: World, now: World, changed: Names): boolean {
     let isNew = false;
     for (const name of changed.variables) {
       const [known, variable] = [all.variables.peek(name), now.variables.peek(name)];
-      if (!variable || variable === known || (known && isEmptyVariable(variable))) continue;
-      const both = this.variable(name, !known || isEmptyVariable(known) ? [now] : [all, now]);
+      if (!variable || variable === known) continue;
+      const both = this.variable(name, known ? [all, now] : [now]);
       if (isSameVariable(both, known) || isSameVariable(both, this.variable(name, [all]))) continue;
       all.put(name, isSameVariable(both, variable) ? variable : both);
       isNew = true;

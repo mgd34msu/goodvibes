@@ -153,6 +153,7 @@ const AppSidebar = lazy(() => import('./app/AppSidebar.tsx').then((m) => ({ defa
 const LazyCommandPaletteHost = lazy(() => import('./app/LazyCommandPaletteHost.tsx').then((m) => ({ default: m.LazyCommandPaletteHost })));
 const ConfirmDialog = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })));
 const ConnectionGate = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConnectionGate })));
+const CopiedHomeBanner = lazy(() => import('./components/CopiedHome.tsx').then((m) => ({ default: m.CopiedHomeBanner })));
 const DateReminders = lazy(() => import('./components/DateReminders.tsx').then((m) => ({ default: m.DateReminders })));
 const DesktopHosts = lazy(() => import('./components/DesktopHosts.tsx').then((m) => ({ default: m.DesktopHosts })));
 const PluginPromptModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.PluginPromptModal })));
@@ -1534,6 +1535,7 @@ export function App() {
           )}
           {isAfterStart && (
             <Suspense fallback={null}>
+              <CopiedHomeBanner client={activeClientState} store={clientStore} isConnected={connection === 'connected'} onNotify={notify} />
               <DateReminders client={activeClientState} store={clientStore} isConnected={connection === 'connected'} onNotify={notify} />
             </Suspense>
           )}

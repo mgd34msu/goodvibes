@@ -141,6 +141,8 @@ export function mapForgejoStatusToCiCheck(status: string): { readonly status: st
   return { status: 'in_progress', conclusion: null };
 }
 
+const END_WORDS: Readonly<Record<NonNullable<CiWatchTarget['endedBy']>, string>> = { gone: 'branch gone', 'no-checks': 'no checks', stopped: 'stopped' };
+
 export function publishCiWatchFleetEvent(ctx: ModuleContext, target: CiWatchTarget): void {
   try {
     const status =
@@ -149,7 +151,7 @@ export function publishCiWatchFleetEvent(ctx: ModuleContext, target: CiWatchTarg
         : target.lastStatus === 'failing'
           ? 'error'
           : 'running';
-    const state = target.endedBy === 'gone' ? 'branch gone' : target.endedBy === 'no-checks' ? 'no checks' : target.lastStatus;
+    const state = target.endedBy === undefined ? target.lastStatus : END_WORDS[target.endedBy];
     ctx.publishEvent?.({
       type: 'fleet.upserted',
       node: {

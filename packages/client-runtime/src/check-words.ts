@@ -27,10 +27,13 @@ export const WATCHED_BRANCH_WORDS: Readonly<Record<'pending' | 'passing' | 'fail
 };
 
 /** Why a branch is no longer watched. Without a reason everything has passed. */
-export type WatchEnd = 'gone' | 'no-checks' | undefined;
+export type WatchEnd = 'gone' | 'no-checks' | 'stopped' | undefined;
 
-export const watchEndText = (endedBy: WatchEnd): string =>
-  endedBy === 'gone' ? 'The branch is gone' : endedBy === 'no-checks' ? 'No checks showed up within a day' : 'Everything passed';
+const WATCH_ENDS: Readonly<Record<NonNullable<WatchEnd>, string>> = {
+  gone: 'The branch is gone', 'no-checks': 'No checks showed up within a day', stopped: 'You stopped it',
+};
+
+export const watchEndText = (endedBy: WatchEnd): string => (endedBy ? WATCH_ENDS[endedBy] : 'Everything passed');
 
 /** GitHub or another one was asked too often. `why` has no full stop. */
 export interface AskingPause {

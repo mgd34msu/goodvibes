@@ -54,7 +54,7 @@ import type {
   PowerSleepEdgeEvent,
 } from '@goodvibes/mod-power';
 import type { NoticeHooks, RemoteAccessService } from '@goodvibes/mod-remote-access';
-import type { ScheduleRecord, ScheduleRunContext } from '@goodvibes/mod-schedules';
+import type { ScheduleRecord, ScheduleRunContext, ScheduleSwitches } from '@goodvibes/mod-schedules';
 import type { SkillRegistry } from '@goodvibes/mod-skills';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
 import type { VoiceService } from '@goodvibes/mod-voice';
@@ -375,6 +375,8 @@ export function createDefaultOptInCatalog(deps: {
   /** The same for logs, traces and support bundles, where the names of the user's own servers can be read. */
   readonly getSecretsForLogs?: (() => readonly string[]) | undefined;
   readonly onScheduleDue?: ((schedule: ScheduleRecord, ctx?: ScheduleRunContext) => Promise<void> | void) | undefined;
+  readonly onSchedulesReady?: ((schedules: ScheduleSwitches | null) => void) | undefined;
+  readonly onSchedulesChanged?: (() => void) | undefined;
   readonly getTimeZone?: (() => string | undefined) | undefined;
   readonly onWatcherChanges?: ((changes: readonly WatcherChange[]) => Promise<void> | void) | undefined;
   readonly onWatchersReady?: ((registry: WatcherRegistry | null) => void) | undefined;
@@ -796,6 +798,8 @@ export function createDefaultOptInCatalog(deps: {
     entry('mod-schedules', async () => {
       const { createSchedulesModule } = await import('@goodvibes/mod-schedules');
       return createSchedulesModule(deps.db, {
+        onReady: deps.onSchedulesReady,
+        onChanged: deps.onSchedulesChanged,
         onDue: deps.onScheduleDue,
         resolveProject: deps.resolveProject,
         getTimeZone: deps.getTimeZone,

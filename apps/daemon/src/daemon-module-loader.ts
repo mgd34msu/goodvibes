@@ -76,6 +76,7 @@ import { canonicalizeWorktreePath } from './daemon-boot.ts';
 import type { ChannelReplies } from './channel-replies.ts';
 import { goBackInChat, type PutBackOptions, type WayBack } from './checkpoint-with-chat.ts';
 import { createContractAttemptSessions } from './contract-sessions.ts';
+import { channelsOf, checksOf, registerCopiedHomeRpcs, schedulesOf, watchersOf } from './copied-home.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -505,6 +506,7 @@ export function populateOptInCatalog(deps: {
     releaseDelegatedChild,
     deleteSessionProvenance,
   } = deps;
+  const { copiedHome } = daemonCtx;
 
   /** The run of a workflow whose step a session works on, also as an agent that was started there. */
   const workflowRunOf = (sessionId: string): string | undefined => {
@@ -774,14 +776,23 @@ export function populateOptInCatalog(deps: {
     },
     onChannelsReady: (mgr) => {
       live.channelManager = mgr;
+      copiedHome.has('channels', mgr && channelsOf(mgr));
       if (!mgr) {
         messageSharing?.purchasesChanged();
         return;
       }
-      mgr.onChanged = () => { auth.broadcastCustomEvent({ type: 'channels.updated' }, { adminOnly: true }); };
+      mgr.onChanged = () => {
+        auth.broadcastCustomEvent({ type: 'channels.updated' }, { adminOnly: true });
+        copiedHome.changed();
+      };
       channelReplies.sendWaiting();
     },
-    onWatchersReady: (reg) => { live.watchersRegistry = reg; },
+    onSchedulesReady: (schedules) => { copiedHome.has('schedules', schedules && schedulesOf(schedules)); },
+    onSchedulesChanged: copiedHome.changed,
+    onWatchersReady: (reg) => {
+      live.watchersRegistry = reg;
+      copiedHome.has('watchers', reg && watchersOf(reg));
+    },
     onHooksReady: (eng) => { live.hooksEngine = eng; },
     onHookWarning: (sessionId, warning) => {
       if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.addRuleNote(sessionId, warning);
@@ -1003,7 +1014,11 @@ export function populateOptInCatalog(deps: {
       };
     },
     onTriggersReady: (eng) => { live.triggersEngine = eng; },
-    onCiWatchReady: (svc) => { live.ciWatchService = svc; },
+    onCiWatchReady: (svc) => {
+      live.ciWatchService = svc;
+      if (svc) svc.onEnded = copiedHome.changed;
+      copiedHome.has('checks', svc && checksOf(svc));
+    },
     decisionLog: () => decisionLog,
     onOwnerProfileReady: (st) => { live.ownerProfileStore = st; },
     readSetting: (key) => sink.getSetting<unknown>(key, undefined),
@@ -1271,6 +1286,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       registerProgramAccountRpcs(monitoredCtx, daemonCtx);
       registerSystemRpcs(monitoredCtx, daemonCtx);
       registerUsageRpcs(monitoredCtx, daemonCtx);
+      registerCopiedHomeRpcs(monitoredCtx, daemonCtx.copiedHome);
       daemonCtx.handoffV2?.registerRpcs(monitoredCtx);
       daemonCtx.shareAndRooms?.registerRpcs(monitoredCtx);
       daemonCtx.oidcAuth?.registerRpcs(monitoredCtx);

@@ -63,6 +63,7 @@ import { HistorySize, ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProviderForm } from './ProviderForm.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import {
+  COPIED_HOME_SEARCH,
   SETTINGS_SEARCH_INDEX,
   SETTINGS_SECTION_META,
   sectionMetaFor,
@@ -520,7 +521,7 @@ export function SettingsModal(props: {
   );
 
   const activeMeta = sectionMeta[section];
-  const searchable = SETTINGS_SEARCH_INDEX.filter((entry) => hasSettings(rights, entry.section));
+  const searchable = [...SETTINGS_SEARCH_INDEX, ...(state.copiedHome ? [COPIED_HOME_SEARCH] : [])].filter((entry) => hasSettings(rights, entry.section));
 
   const settingsBackdrop = (
     <div ref={backdropRef} className="gv-modal-backdrop gv-settings-backdrop" onClick={onClose}>
@@ -1449,6 +1450,7 @@ export function SettingsModal(props: {
                   connected={state.connection === 'connected'}
                   sessions={state.sessions}
                   undelivered={state.listChanges?.undelivered}
+                  copiedHome={state.copiedHome}
                   onNotify={onNotify}
                 />
               </Suspense>

@@ -274,6 +274,7 @@ export type WorkspaceModalKind =
   | 'tailscale'
   | 'measurements'
   | 'outbox'
+  | 'copied-home'
   | 'queue'
   | 'fleet'
   | 'usage'

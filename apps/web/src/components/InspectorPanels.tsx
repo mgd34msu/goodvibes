@@ -56,6 +56,7 @@ import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, resolveClientAuthToken, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
+import type { WayIn } from '../lib/work-deeplink.ts';
 import { CommitBox } from './CommitBox.tsx';
 import { DiffFileCard } from './DiffFileCard.tsx';
 import { ForgeCards } from './ForgeCards.tsx';
@@ -144,7 +145,7 @@ export function InspectorPanels(props: {
   readonly initialPluginPanelKey?: string | undefined;
   readonly onSelectPluginPanelKey?: ((key: string) => void) | undefined;
   readonly onOpenPluginPage?: ((panelKey: string) => void) | undefined;
-  readonly onOpenTailscale?: (() => void) | undefined;
+  readonly onOpenWayIn?: ((page: WayIn) => void) | undefined;
   /** Goes up when the user has decided whether they trust a folder. */
   readonly trustChanges?: number | undefined;
   readonly onTrustFolder?: ((folder: string) => Promise<void>) | undefined;
@@ -164,7 +165,7 @@ export function InspectorPanels(props: {
     initialPluginPanelKey,
     onSelectPluginPanelKey,
     onOpenPluginPage,
-    onOpenTailscale,
+    onOpenWayIn,
     trustChanges = 0,
     onTrustFolder,
   } = props;
@@ -1543,7 +1544,7 @@ export function InspectorPanels(props: {
                       isConnected={state.connection === 'connected'}
                       reloads={previewNonce}
                       onShown={setShownPreviewAddress}
-                      onOpenTailscale={isEverythingHere ? onOpenTailscale : undefined}
+                      onOpenWayIn={isEverythingHere ? onOpenWayIn : undefined}
                     />
                   ) : (
                     <FramedPreview

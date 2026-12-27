@@ -1503,6 +1503,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const previewGates = new PreviewGates({
       host, sink, auth, managedPolicy, computer, getBoundPort, clockNow,
       publish: overTailscale((method, params) => registry.invoke(method, params), getBoundPort),
+      cloudflare: () => live.cloudflareService?.manager,
     });
     cleanupRefs.previewGates = previewGates;
     const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); }, { isOwnPort: (port) => previewGates.isOwn(port) });

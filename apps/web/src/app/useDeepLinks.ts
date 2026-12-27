@@ -25,6 +25,7 @@ import {
   parseWorkApprovalParams,
   type PendingApprovalDeepLink,
   type TabDeepLinkRequest,
+  type WayIn,
   type WorkSubTab,
 } from '../lib/work-deeplink.ts';
 import type { Destination } from './routes-and-cluster.ts';
@@ -59,7 +60,7 @@ export interface UseDeepLinksParams {
   readonly setDestination: (next: Destination) => void;
   readonly setActiveSessionId: Dispatch<SetStateAction<string | undefined>>;
   readonly setSidebarOpen: Dispatch<SetStateAction<boolean>>;
-  readonly setPlacesInitialTab: Dispatch<SetStateAction<TabDeepLinkRequest<'mcp' | 'phone' | 'tailscale'> | undefined>>;
+  readonly setPlacesInitialTab: Dispatch<SetStateAction<TabDeepLinkRequest<'mcp' | 'phone' | WayIn> | undefined>>;
   readonly setWorkInitialTab: Dispatch<SetStateAction<TabDeepLinkRequest<WorkSubTab> | undefined>>;
   readonly setFocusApprovalId: Dispatch<SetStateAction<string | undefined>>;
   /** Answers whether the window is on that host now. */

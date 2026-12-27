@@ -32,7 +32,7 @@ import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
 import { keepShareSignIn, setSharePageState, sharePageState } from './lib/share-page.ts';
 import { sayWhatIsShown } from './lib/shown-here.ts';
 import { isStepUpCancelledError } from './lib/step-up-rpc.ts';
-import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WorkSubTab } from './lib/work-deeplink.ts';
+import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WayIn, type WorkSubTab } from './lib/work-deeplink.ts';
 import { AppTopbar } from './app/AppTopbar.tsx';
 import { ArtifactsPanelBridge, ClientStateBridge } from './app/ClientStoreBridge.tsx';
 import { performSignOutReset, type SignOutResetHooks } from './app/signout-reset.ts';
@@ -276,7 +276,7 @@ export function App() {
   const [hostEpoch, setHostEpoch] = useState<number>(1);
   const [activeClientState, setActiveClientState] = useState<GoodVibesClient | null>(null);
   const [wantedDestination, setDestination] = useState<Destination>(readHashDestination);
-  const [placesInitialTab, setPlacesInitialTab] = useState<TabDeepLinkRequest<'mcp' | 'phone' | 'tailscale'> | undefined>(() => {
+  const [placesInitialTab, setPlacesInitialTab] = useState<TabDeepLinkRequest<'mcp' | 'phone' | WayIn> | undefined>(() => {
     const rawHash = typeof window !== 'undefined' ? window.location.hash : '';
     return normalizeDeepLinkPath(rawHash).split('?')[0] === 'phone' ? { tab: 'phone', seq: 1 } : undefined;
   });
@@ -1871,10 +1871,10 @@ export function App() {
                     setInspectorOpen(false);
                     openPluginPage(key);
                   }}
-                  onOpenTailscale={() => {
+                  onOpenWayIn={(tab) => {
                     setInspectorOpen(false);
                     navigate('places');
-                    setPlacesInitialTab({ tab: 'tailscale', seq: ++deepLinkSeqRef.current });
+                    setPlacesInitialTab({ tab, seq: ++deepLinkSeqRef.current });
                   }}
                   activeCwd={activeCwd}
                   activeProjectId={activeProject?.id}

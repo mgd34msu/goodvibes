@@ -485,11 +485,13 @@ export interface OpenedPreview {
   /** Where GoodVibes listens for it. */
   readonly port: number;
   readonly computer: string;
+  /** The address is a name at Cloudflare, which asks for its sign-in there before anything else. `new` was added for this. */
+  readonly atCloudflare?: 'new' | 'known' | undefined;
 }
 
 export function createPreviewModule(
   registry: PreviewRegistry,
-  open: (asked: { readonly server: string; readonly at: string }) => Promise<OpenedPreview>,
+  open: (asked: { readonly server: string; readonly at: string; readonly isLost?: boolean | undefined }) => Promise<OpenedPreview>,
 ): GoodVibesModule {
   return defineModule({
     manifest: {
@@ -515,6 +517,7 @@ export function createPreviewModule(
         inputSchema: z.object({
           server: z.string().trim().max(MAX_PREVIEW_URL_LENGTH).url().describe('The dev server as this computer names it, such as http://localhost:5173'),
           at: z.string().trim().max(MAX_PREVIEW_URL_LENGTH).url().describe('Where the app reaches GoodVibes'),
+          isLost: z.boolean().optional().describe('The app has got an address before, and nothing answers there'),
         }),
         handler: open,
       });

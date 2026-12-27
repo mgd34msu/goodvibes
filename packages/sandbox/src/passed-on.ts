@@ -29,6 +29,8 @@ export interface PassedOn {
   readonly failed: (isThere: boolean) => OwnAnswer;
   /** Ends the request, and with it the connection. */
   readonly signal: AbortSignal;
+  /** Hears when the request is over, and for a WebSocket when that is closed. */
+  readonly ended?: (() => void) | undefined;
 }
 
 const CLIENT = new URL('http://client');
@@ -161,6 +163,7 @@ class Connection {
       return await this.passOn(asked, given, rest);
     } finally {
       given.signal.removeEventListener('abort', stop);
+      given.ended?.();
       this.there?.destroy();
       this.there = undefined;
     }

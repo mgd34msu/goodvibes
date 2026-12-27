@@ -7,7 +7,7 @@
  * that also read files, for as long as a name server is silent. So it gets only a part of them, and when it takes longer
  * than name servers do, Bun's own is asked as well. That holds no thread, and it does not go in a circle over silence.
  */
-import { lookup } from 'node:dns/promises';
+import { lookup, Resolver } from 'node:dns/promises';
 import { availableParallelism } from 'node:os';
 import { unrefTimer } from './spawn.ts';
 import { abortReason, withinLimit } from './within-limit.ts';
@@ -127,5 +127,25 @@ export async function lookUpName(name: string, signal?: AbortSignal): Promise<Fo
     question.askers -= 1;
     // Nobody wants to know any more.
     if (question.askers === 0) settle(question, () => {});
+  }
+}
+
+const ASK_FOR_NEW_NAME_MS = 500;
+
+/**
+ * Waits until the name servers of a domain know a name that was just made there. Whoever asks for it before that is told
+ * that there is none, and is not told anything else for up to half an hour. If they can't be asked from here, or not after
+ * `mostMs`, nothing more is waited for.
+ */
+export async function untilNameIsKnown(name: string, nameServers: readonly string[], mostMs: number): Promise<void> {
+  const found = await Promise.all(nameServers.map((server) => lookUpName(server).catch((): FoundAddresses => [])));
+  const servers = found.flat().map(({ address }) => address);
+  if (servers.length === 0) return;
+  const resolver = new Resolver({ timeout: 2_000, tries: 1 });
+  resolver.setServers(servers);
+  const isUnknown = (err: unknown): boolean => err instanceof Error && 'code' in err && (err.code === 'ENOTFOUND' || err.code === 'ENODATA');
+  for (const until = performance.now() + mostMs; performance.now() < until;) {
+    if (!await resolver.resolve4(name).then(() => false, isUnknown)) return;
+    await new Promise((resolve) => { setTimeout(resolve, ASK_FOR_NEW_NAME_MS); });
   }
 }

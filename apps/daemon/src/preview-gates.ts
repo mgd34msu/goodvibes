@@ -3,8 +3,10 @@
  * origin of its own in the browser: its page has storage, finds its scripts, and reaches neither GoodVibes nor another
  * dev server. A port is opened when its dev server is first asked for, and lets in who brings a key that GoodVibes gave to
  * a signed-in app. Everything else goes through to the dev server as it is.
+ *
+ * Cloudflare leads names here instead of ports. So there each dev server gets a name of its own, and one port is for all.
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createServer, type Server, type Socket } from 'node:net';
 import { RefusedError } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
@@ -21,7 +23,7 @@ import {
   type DaemonAuthManager,
 } from './auth-principals.ts';
 import { OIDC_TX_COOKIE_NAME } from './oidc-routes.ts';
-import { keepPreviewAddress, previewAddresses } from './preview-addresses.ts';
+import { keepPreviewAddress, keepUsedPreviewNames, previewAddresses, usedPreviewNames, type UsedPreviewName } from './preview-addresses.ts';
 import { hasPreviewTunnelScope, validatePreviewTunnelRequest } from './preview-tunnel.ts';
 
 export interface OpenPreviewRequest {
@@ -29,10 +31,19 @@ export interface OpenPreviewRequest {
   readonly server: string;
   /** Where the app reaches GoodVibes. */
   readonly at: string;
+  /** The app has got an address before, and nothing answers there. */
+  readonly isLost?: boolean | undefined;
 }
 
 /** Where Tailscale takes this port over https, for an app that is opened over https itself. */
 export type PublishPreview = (hostname: string, port: number, httpsPort: number | undefined) => Promise<{ readonly address: string; readonly httpsPort: number } | undefined>;
+
+/** Cloudflare has names for previews beside the one of GoodVibes itself. All of them lead to one port here. */
+export interface PreviewNamesAtCloudflare {
+  previewNames(): { readonly hostname?: string | undefined; readonly names: readonly { readonly name: string; readonly port: number }[] };
+  /** Has this name, or a new one, lead to `port`. */
+  preparePreviewName(wanted: { readonly port: number; readonly name?: string | undefined }): Promise<{ readonly name: string; readonly isNew: boolean }>;
+}
 
 export interface PreviewGatesDeps {
   readonly host: string;
@@ -43,14 +54,27 @@ export interface PreviewGatesDeps {
   readonly getBoundPort: () => number;
   readonly clockNow: () => number;
   readonly publish: PublishPreview;
+  /** Not there while GoodVibes doesn't use Cloudflare. */
+  readonly cloudflare: () => PreviewNamesAtCloudflare | undefined;
 }
 
-/** The only path here that isn't the dev server's. */
+/** The only paths here that aren't the dev server's. */
 export const OPEN_PATH = '/.goodvibes/open';
+/** Whoever sees this page has got past the sign-in of Cloudflare. */
+export const HERE_PATH = '/.goodvibes/here';
 const KEY_LASTS_MS = 60_000;
+/** At a name there the person may have to sign in before the app can use the key. */
+const KEY_FOR_NAME_LASTS_MS = 10 * 60_000;
+/** So long after its last request a page may still be looked at. */
+const SHOWN_MS = 5 * 60_000;
+/** Whoever can have another name made leaves this one to its dev server for so long, with what its page has stored. */
+const UNUSED_FOR_MS = 24 * 60 * 60_000;
 /** Whoever comes without a key is let go after this. */
 const STRANGER_MS = 30_000;
 const COOKIE = 'gv_preview_';
+/** Says whose storage this browser has at a name that can go from one dev server to another. */
+const OWNER_COOKIE = `${COOKIE}of`;
+const OWNER_LASTS_S = 400 * 24 * 60 * 60;
 /** Browsers keep cookies by the name of a computer, not by the port. So those of GoodVibes come along here too, and those of the sign-in of Cloudflare in front of it. */
 const NOT_FOR_THE_PAGE = new RegExp(`^(?:gv_session|${SHARE_COOKIE}|${OIDC_TX_COOKIE_NAME}|${COOKIE}.*|CF_.*|__cf.*|_cfuvid|cf_(?:clearance|ob_info|use_ob|chl_.*))$`);
 /** What stands in front of GoodVibes says with these who asks and from where. */
@@ -68,10 +92,22 @@ interface DevServer {
   readonly hosts: readonly string[];
 }
 
+/** The way to one dev server, by a port or by a name. */
 interface Gate {
   readonly server: DevServer;
-  readonly port: number;
-  readonly listeners: readonly Server[];
+  /** At Cloudflare. */
+  readonly name?: string | undefined;
+  /** The name has led to another dev server before. */
+  readonly hadOther?: boolean | undefined;
+  /** Requests that are not over, an open WebSocket too. */
+  running: number;
+  usedAt: number;
+}
+
+type GateOf = (headers: HeaderLines) => Gate | undefined;
+
+interface FoundGate extends Pick<OpenedPreview, 'address' | 'port' | 'atCloudflare'> {
+  readonly gate: Gate;
 }
 
 interface Key {
@@ -107,6 +143,8 @@ function ownPage(status: number, text: string, more: string): OwnAnswer {
   };
 }
 
+const HERE = ownPage(200, 'Cloudflare lets this browser through now. You can close this page and go on in GoodVibes.', '<script>parent.postMessage({goodvibesPreview:"here"},"*")</script>');
+
 const cookiesFor = (header: string): string => header.split(';').map((one) => one.trim())
   .filter((one) => one !== '' && !NOT_FOR_THE_PAGE.test(one.slice(0, one.includes('=') ? one.indexOf('=') : undefined).trim())).join('; ');
 
@@ -128,11 +166,35 @@ const withoutFrameRule = (policies: string): string => policies.split(',')
   .map((policy) => policy.split(';').filter((rule) => !/^\s*frame-ancestors\b/i.test(rule)).join(';'))
   .filter((policy) => policy.trim() !== '').join(',');
 
+/**
+ * Notes in the browser whose page stores something at this name. If another page did before, that is deleted. Its cookies
+ * stay: those of GoodVibes would go with them.
+ */
+function ownedBy({ name, server, hadOther }: Gate, headers: HeaderLines): HeaderLines {
+  if (name === undefined) return [];
+  const owner = createHash('sha256').update(server.name).digest('base64url').slice(0, 16);
+  const before = headers.filter(([header]) => header.toLowerCase() === 'cookie').flatMap(([, value]) => value.split(';')).map((one) => one.trim())
+    .filter((one) => one.startsWith(`${OWNER_COOKIE}=`)).map((one) => one.slice(OWNER_COOKIE.length + 1));
+  const isItsOwn = before.length > 0 ? before.every((one) => one === owner) : !hadOther;
+  return [
+    ...(isItsOwn ? [] : [['clear-site-data', '"cache", "storage"'] as const]),
+    ['set-cookie', `${OWNER_COOKIE}=${owner}; Path=/; Max-Age=${OWNER_LASTS_S}; HttpOnly; SameSite=Strict; Secure`],
+  ];
+}
+
 const originOf = (address: string | undefined): string | undefined => (address !== undefined && URL.canParse(address) ? new URL(address).origin : undefined);
 const portOf = ({ port, protocol }: URL): number => Number(port) || (protocol === 'https:' ? 443 : 80);
 
 export class PreviewGates {
-  private readonly gates = new Map<string, Promise<Gate>>();
+  /** Those with a port of their own, by their dev server. */
+  private readonly byPort = new Map<string, Promise<{ readonly gate: Gate; readonly port: number }>>();
+  /** Those with a name at Cloudflare. */
+  private readonly byName = new Map<string, Gate>();
+  /** Where all names lead to, once one was asked for. */
+  private portOfNames: Promise<number> | undefined;
+  /** A name is given to one dev server at a time. */
+  private naming: Promise<unknown> = Promise.resolve();
+  private readonly listeners = new Map<Server, number>();
   private readonly keys = new Map<string, Key>();
   private readonly visitors = new Map<string, Visitor>();
   private readonly connections = new Set<Socket>();
@@ -142,10 +204,10 @@ export class PreviewGates {
 
   /** Whether GoodVibes itself listens there. A preview of that would lead back here. */
   isOwn(port: number): boolean {
-    return port === this.deps.getBoundPort() || [...previewAddresses(this.deps.sink)].some(([server, one]) => one.port === port && this.gates.has(server));
+    return port === this.deps.getBoundPort() || [...this.listeners.values()].includes(port);
   }
 
-  async open({ server: asked, at }: OpenPreviewRequest, login: CallLogin | undefined): Promise<OpenedPreview> {
+  async open({ server: asked, at, isLost = false }: OpenPreviewRequest, login: CallLogin | undefined): Promise<OpenedPreview> {
     if (!login) throw new RefusedError('FORBIDDEN', 'A preview is opened by an app, for the person who uses it.');
     const url = new URL(asked);
     if (!/^https?:$/.test(url.protocol)) throw new RefusedError('FORBIDDEN', 'Only what a dev server shows over http or https can be a preview.');
@@ -167,13 +229,16 @@ export class PreviewGates {
       hosts: host === '[::1]' ? [host] : [host, '[::1]'],
     };
     if (this.isOwn(server.port)) throw new RefusedError('FORBIDDEN', 'GoodVibes itself listens at this port.');
-    const gate = await this.gateFor(server);
-    const address = await this.addressOf(gate, new URL(at));
+    const from = new URL(at);
+    const cloudflare = from.protocol === 'https:' ? this.deps.cloudflare() : undefined;
+    const { gate, address, port, atCloudflare } = cloudflare && cloudflare.previewNames().hostname === from.hostname
+      ? await this.atName(cloudflare, server, login, isLost)
+      : await this.atPort(server, from);
     const now = this.deps.clockNow();
     for (const [key, { until }] of this.keys) if (until < now) this.keys.delete(key);
     const key = secret();
-    this.keys.set(key, { gate, login, address, until: now + KEY_LASTS_MS });
-    return { address, openPath: `${OPEN_PATH}?key=${key}`, port: gate.port, computer: this.deps.computer };
+    this.keys.set(key, { gate, login, address, until: now + (atCloudflare ? KEY_FOR_NAME_LASTS_MS : KEY_LASTS_MS) });
+    return { address, openPath: `${OPEN_PATH}?key=${key}`, port, computer: this.deps.computer, ...(atCloudflare ? { atCloudflare } : {}) };
   }
 
   close(): void {
@@ -182,46 +247,109 @@ export class PreviewGates {
     this.visitors.clear();
     this.keys.clear();
     for (const connection of this.connections) connection.destroy();
-    for (const gate of this.gates.values()) void gate.then(({ listeners }) => { for (const listener of listeners) listener.close(); }, () => {});
-    this.gates.clear();
+    for (const listener of this.listeners.keys()) listener.close();
+    this.listeners.clear();
+    this.byPort.clear();
+    this.byName.clear();
   }
 
-  private gateFor(server: DevServer): Promise<Gate> {
-    const known = this.gates.get(server.name);
-    if (known) return known;
-    const opening = this.openGate(server);
-    this.gates.set(server.name, opening);
-    opening.catch(() => this.gates.delete(server.name));
-    return opening;
+  private async atPort(server: DevServer, at: URL): Promise<FoundGate> {
+    let opening = this.byPort.get(server.name);
+    if (!opening) {
+      const { sink, clockNow } = this.deps;
+      const gate: Gate = { server, running: 0, usedAt: clockNow() };
+      const before = previewAddresses(sink).get(server.name)?.port;
+      opening = this.openPort(before, server.port, () => gate).then((port) => {
+        if (port !== before) keepPreviewAddress(sink, server.name, { port });
+        return { gate, port };
+      });
+      this.byPort.set(server.name, opening);
+      opening.catch(() => this.byPort.delete(server.name));
+    }
+    const { gate, port } = await opening;
+    return { gate, port, address: await this.addressOf(server, port, at) };
   }
 
-  /** At the port this dev server had before, so that its page finds what it has stored. If another program has it now, at the next free one. */
-  private async openGate(server: DevServer): Promise<Gate> {
+  /**
+   * A dev server keeps its name. A new one gets a name that nobody uses, or has one made if this person may change what is
+   * set up at Cloudflare.
+   */
+  private atName(cloudflare: PreviewNamesAtCloudflare, server: DevServer, { principal }: CallLogin, isLost: boolean): Promise<FoundGate> {
+    const mayChange = this.deps.auth.authorizeDaemonRpc(principal, 'cloudflare.provision', 'admin') === null;
+    const turn = this.naming.then(async (): Promise<FoundGate> => {
+      const { port, names: used } = usedPreviewNames(this.deps.sink);
+      this.portOfNames ??= this.openPort(port, server.port, (headers) => this.byName.get(headerOf(headers, 'host')?.toLowerCase() ?? ''));
+      this.portOfNames.catch(() => { this.portOfNames = undefined; });
+      const here = await this.portOfNames;
+      const now = this.deps.clockNow();
+      const usedAt = (name: string): number => Math.max(used.get(name)?.usedAt ?? 0, this.byName.get(name)?.usedAt ?? 0);
+      const isFree = ({ name }: { readonly name: string }): boolean => !used.has(name)
+        || (!this.byName.get(name)?.running && usedAt(name) < now - (mayChange ? UNUSED_FOR_MS : SHOWN_MS));
+      const { names } = cloudflare.previewNames();
+      const known = names.find(({ name }) => used.get(name)?.server === server.name)
+        ?? names.filter(isFree).sort((one, other) => usedAt(one.name) - usedAt(other.name))[0];
+      const isReady = known?.port === here;
+      if (!isReady && !mayChange) throw new RefusedError('NO_NAME_AT_CLOUDFLARE', this.whyNoName(names.length, known));
+      const { name, isNew } = isReady && !(isLost && mayChange) ? { name: known.name, isNew: false }
+        : await cloudflare.preparePreviewName({ port: here, name: known?.name }).catch((err: unknown) => {
+          throw new RefusedError('NO_NAME_AT_CLOUDFLARE', err instanceof Error ? err.message : String(err));
+        });
+      return { gate: this.giveName(name, server, here), port: here, address: `https://${name}`, atCloudflare: isNew ? 'new' : 'known' };
+    });
+    this.naming = turn.catch(() => {});
+    return turn;
+  }
+
+  private whyNoName(count: number, known: { readonly port: number } | undefined): string {
+    const once = 'Open a preview once over Cloudflare on a device that may change the settings of GoodVibes.';
+    if (known) return `The names for previews still lead to port ${known.port} of ${this.deps.computer}, which another program has now, and this device may not change that. ${once}`;
+    if (count === 0) return `Cloudflare has no name for a preview yet, and this device may not add one. ${once}`;
+    return 'All names that Cloudflare has for previews are in use right now, and this device may not add one. Close another preview, then try again.';
+  }
+
+  /** Whoever has the page of the dev server before it open there has to ask for that again. */
+  private giveName(name: string, server: DevServer, port: number): Gate {
+    const { sink, clockNow } = this.deps;
+    const { names } = usedPreviewNames(sink);
+    const before = names.get(name);
+    let gate = this.byName.get(name);
+    if (gate?.server.name !== server.name) {
+      for (const visitor of [...this.visitors.values()]) if (visitor.gate === gate) visitor.end.abort();
+      gate = { server, name, hadOther: before !== undefined && (before.hadOther === true || before.server !== server.name), running: 0, usedAt: 0 };
+      this.byName.set(name, gate);
+    }
+    gate.usedAt = clockNow();
+    const now: UsedPreviewName = { server: server.name, usedAt: gate.usedAt, ...(gate.hadOther ? { hadOther: true } : {}) };
+    keepUsedPreviewNames(sink, { port, names: new Map([...names, [name, now]]) });
+    return gate;
+  }
+
+  /** At the one it was before, so that a page finds what it has stored. If another program has that now, at the next free one. */
+  private async openPort(before: number | undefined, notThis: number, gateOf: GateOf): Promise<number> {
     const { sink, host, getBoundPort } = this.deps;
-    const kept = previewAddresses(sink);
-    const own = kept.get(server.name);
-    const taken = new Set([getBoundPort(), server.port, ...[...kept.values()].map(({ port }) => port)]);
-    for (let port = own?.port ?? getBoundPort() + 1, isOwnPort = own !== undefined; port <= 65535; port = isOwnPort ? getBoundPort() + 1 : port + 1, isOwnPort = false) {
-      if (!isOwnPort && taken.has(port)) continue;
-      const gate: { server: DevServer; port: number; listeners: Server[] } = { server, port, listeners: [] };
+    const taken = new Set([getBoundPort(), notThis, usedPreviewNames(sink).port, ...[...previewAddresses(sink).values()].map(({ port }) => port)]);
+    for (let port = before ?? getBoundPort() + 1, isBefore = before !== undefined; port <= 65535; port = isBefore ? getBoundPort() + 1 : port + 1, isBefore = false) {
+      if (!isBefore && taken.has(port)) continue;
+      const opened: Server[] = [];
+      const undo = (): void => { for (const listener of opened) listener.close(); };
       try {
-        for (const at of needsLocalAddress(host) ? [host, '127.0.0.1'] : [host]) gate.listeners.push(await this.listen(gate, at.replace(/^\[|\]$/g, '')));
+        for (const at of needsLocalAddress(host) ? [host, '127.0.0.1'] : [host]) opened.push(await this.listen(gateOf, port, at.replace(/^\[|\]$/g, '')));
       } catch (err) {
-        for (const listener of gate.listeners) listener.close();
+        undo();
         if (['EADDRINUSE', 'EACCES'].includes((err as NodeJS.ErrnoException).code ?? '')) continue;
         throw err;
       }
       if (this.isClosed) {
-        for (const listener of gate.listeners) listener.close();
+        undo();
         throw new Error('GoodVibes is stopping.');
       }
-      if (port !== own?.port) keepPreviewAddress(sink, server.name, { port });
-      return gate;
+      for (const listener of opened) this.listeners.set(listener, port);
+      return port;
     }
     throw new Error(`No port is free on ${this.deps.computer} for this preview.`);
   }
 
-  private listen(gate: Gate, host: string): Promise<Server> {
+  private listen(gateOf: GateOf, port: number, host: string): Promise<Server> {
     return new Promise((resolve, reject) => {
       const listener = createServer((client) => {
         this.connections.add(client);
@@ -229,13 +357,13 @@ export class PreviewGates {
         client.on('close', () => this.connections.delete(client));
         client.setTimeout(STRANGER_MS, () => client.destroy());
         void answerConnection(client, async (asked) => {
-          const answer = this.answer(gate, asked);
+          const answer = this.answer(gateOf(asked.headers), asked);
           if (!('status' in answer)) client.setTimeout(0);
           return answer;
         });
       });
       listener.once('error', reject);
-      listener.listen({ host, port: gate.port }, () => {
+      listener.listen({ host, port }, () => {
         listener.off('error', reject);
         listener.on('error', () => {});
         resolve(listener);
@@ -243,20 +371,22 @@ export class PreviewGates {
     });
   }
 
-  private async addressOf({ server, port }: Gate, at: URL): Promise<string> {
+  private async addressOf(server: DevServer, port: number, at: URL): Promise<string> {
     if (at.protocol !== 'https:') return `http://${at.hostname}:${port}`;
     const own = previewAddresses(this.deps.sink).get(server.name);
     const published = await this.deps.publish(at.hostname, port, own?.httpsPort);
     if (!published) {
-      throw new RefusedError('NEEDS_HTTPS', 'This page is open over https, and there a browser only shows a preview that has an https address too. Tailscale can give it one: open GoodVibes over the address that Tailscale has for it.');
+      throw new RefusedError('NEEDS_HTTPS', 'This page is open over https, and there a browser only shows a preview that has an https address too. Tailscale and Cloudflare can give it one: open GoodVibes over the address that Tailscale has for it, or over the name at Cloudflare that was set up in GoodVibes.');
     }
     if (published.httpsPort !== own?.httpsPort) keepPreviewAddress(this.deps.sink, server.name, { port, httpsPort: published.httpsPort });
     return published.address;
   }
 
-  private answer(gate: Gate, asked: AskedRequest): OwnAnswer | PassedOn {
-    const visitor = this.visitorOf(gate, asked.headers);
-    if (asked.target.split('?')[0] === OPEN_PATH) return this.letIn(gate, asked, visitor);
+  private answer(gate: Gate | undefined, asked: AskedRequest): OwnAnswer | PassedOn {
+    const [path] = asked.target.split('?');
+    if (path === HERE_PATH) return HERE;
+    const visitor = gate && this.visitorOf(gate, asked.headers);
+    if (path === OPEN_PATH) return this.letIn(gate, asked, visitor);
     if (!visitor) return ownPage(403, 'This preview opens in GoodVibes: choose the dev server there, under “Preview”.', `<script>${TELL_THE_APP}</script>`);
     if (this.isFromAnotherPage(visitor, asked.headers)) return { status: 403, headers: [['content-type', 'text/plain']], body: 'Only the preview itself may ask for this.' };
     return this.passOn(visitor, asked);
@@ -273,7 +403,7 @@ export class PreviewGates {
   }
 
   /** The key holds for one browser. A second one gets nothing with it. Without a key this says whether the browser is still in. */
-  private letIn(gate: Gate, { method, target, headers }: AskedRequest, visitor: Visitor | undefined): OwnAnswer {
+  private letIn(gate: Gate | undefined, { method, target, headers }: AskedRequest, visitor: Visitor | undefined): OwnAnswer {
     const id = new URL(target, 'http://here').searchParams.get('key');
     const key = method === 'POST' && id !== null ? this.keys.get(id) : undefined;
     const app = headerOf(headers, 'origin');
@@ -282,10 +412,10 @@ export class PreviewGates {
       ...(app === undefined ? [] : [['access-control-allow-origin', app], ['access-control-allow-credentials', 'true'], ['vary', 'origin']] as const),
     ];
     if (id === null && visitor) return { status: 200, headers: forTheApp, body: '' };
-    if (id === null || key?.gate !== gate || key.until < this.deps.clockNow()) return { status: 403, headers: forTheApp, body: 'This key is no longer good.' };
+    if (id === null || !gate || key?.gate !== gate || key.until < this.deps.clockNow()) return { status: 403, headers: forTheApp, body: 'This key is no longer good.' };
     this.keys.delete(id);
     const isKnown = visitor?.address === key.address && isSameLogin(visitor.login, key.login);
-    return { status: 200, headers: isKnown ? forTheApp : [...forTheApp, ['set-cookie', this.cookieOf(this.admit(key))]], body: '' };
+    return { status: 200, headers: isKnown ? forTheApp : [...forTheApp, ...ownedBy(gate, headers), ['set-cookie', this.cookieOf(this.admit(key))]], body: '' };
   }
 
   private admit({ gate, login, address }: Key): { readonly id: string; readonly address: string } {
@@ -353,8 +483,11 @@ export class PreviewGates {
   }
 
   private passOn(visitor: Visitor, { headers }: AskedRequest): PassedOn {
-    const { server } = visitor.gate;
-    const { computer } = this.deps;
+    const { gate } = visitor;
+    const { server } = gate;
+    const { computer, clockNow } = this.deps;
+    gate.running += 1;
+    gate.usedAt = clockNow();
     const scheme = server.isSecure ? 'https' : 'http';
     const own = new URL(visitor.address).origin;
     /** What dev servers expect of a browser on this computer, and check. */
@@ -398,6 +531,10 @@ export class PreviewGates {
         ? ownPage(502, `What listens at port ${server.port} of ${computer} gave no answer.`, '')
         : ownPage(502, `Nothing answers at port ${server.port} of ${computer}. Once the dev server runs there, this page opens by itself.`, '<meta http-equiv="refresh" content="2">')),
       signal: visitor.end.signal,
+      ended: () => {
+        gate.running -= 1;
+        gate.usedAt = clockNow();
+      },
     };
   }
 }

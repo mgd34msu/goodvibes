@@ -5,6 +5,8 @@ pub mod files;
 pub mod hosts;
 pub mod installed;
 mod kept_dictations;
+#[cfg(target_os = "linux")]
+mod links;
 pub mod media;
 mod outside;
 pub mod preview_window;
@@ -926,6 +928,9 @@ pub fn run() {
                     *guard = Some(handle);
                 }
             }
+
+            #[cfg(target_os = "linux")]
+            std::thread::spawn(|| links::take_links(&resolve_v4_home()));
 
             let unfinished = read_note(&note_of_files());
             if !unfinished.is_empty() {

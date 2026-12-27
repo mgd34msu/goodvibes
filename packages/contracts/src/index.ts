@@ -600,19 +600,19 @@ export function getEventDomain(event: SessionEvent): EventDomain {
 }
 
 export const WEBSOCKET_CHUNK_CHARS = 64 * 1024;
-/** What goes in one message at most, either way. A browser holds little more than this in one text. */
+/** What the service sends in one message at most: a browser holds little more in one text. What it takes in goes by its free memory. */
 export const WEBSOCKET_MAX_MESSAGE_CHARS = 500 * 1024 * 1024;
 
 export const WEBSOCKET_MAX_CHUNKS = Math.ceil(WEBSOCKET_MAX_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS);
 
-export const WsChunkFrameSchema = z.object({
-  type: z.literal('chunk'),
-  id: z.string().min(1).max(256),
-  index: z.number().int().nonnegative().max(WEBSOCKET_MAX_CHUNKS),
-  final: z.boolean(),
-  data: z.string().max(WEBSOCKET_CHUNK_CHARS),
-});
-export type WsChunkFrame = z.infer<typeof WsChunkFrameSchema>;
+/** One piece of a message that is longer than `WEBSOCKET_CHUNK_CHARS`. */
+export interface WsChunkFrame {
+  readonly type: 'chunk';
+  readonly id: string;
+  readonly index: number;
+  readonly final: boolean;
+  readonly data: string;
+}
 
 export const WsClientFrameSchema = z.discriminatedUnion('kind', [
   z.object({

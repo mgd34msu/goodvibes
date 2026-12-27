@@ -3,11 +3,11 @@
  * for the window it was written in. A window opens with its own again, and takes away from the shared copy only what it
  * holds itself. So two windows on one chat or one form don't lose each other's words. `keep-written.ts` writes into both.
  */
+import { LARGE, sharedText, shareText } from './large-texts.ts';
 import {
   alsoForgotten,
   safeGetLocalStorage,
   safeGetSessionStorage,
-  safeRemoveLocalStorage,
   safeRemoveSessionStorage,
   safeSetLocalStorage,
   safeSetSessionStorage,
@@ -24,14 +24,23 @@ const HAS_FIELDS = /^gv_(?:edited|form):/;
 
 export type Fields = Readonly<Record<string, unknown>>;
 
-/** What was written in this window. */
-export const ownCopy = (key: string): string | null => safeGetSessionStorage(OWN + key);
+/** What has no room in the storage of this window. It is in the shared copy as well, where the next page finds it. */
+const ownLarge = new Map<string, string>();
 
-export function setOwnCopy(key: string, text: string): void {
-  if (text === '' || !safeSetSessionStorage(OWN + key, text)) safeRemoveSessionStorage(OWN + key);
+/** What was written in this window. */
+export function ownCopy(key: string): string | null {
+  const own = safeGetSessionStorage(OWN + key);
+  return own === LARGE ? ownLarge.get(key) ?? sharedText(key) : own;
 }
 
-export const keptText = (key: string): string | null => ownCopy(key) ?? safeGetLocalStorage(key);
+export function setOwnCopy(key: string, text: string): void {
+  ownLarge.delete(key);
+  if (text !== '' && safeSetSessionStorage(OWN + key, text)) return;
+  if (text !== '' && safeSetSessionStorage(OWN + key, LARGE)) ownLarge.set(key, text);
+  else safeRemoveSessionStorage(OWN + key);
+}
+
+export const keptText = (key: string): string | null => ownCopy(key) ?? sharedText(key);
 
 /** What another window had written in the shared copy before this one wrote there. That window can be closed by now. */
 const ASIDE = 'gv_aside:';
@@ -45,7 +54,7 @@ export interface Aside {
 
 export function asideOf(key: string): readonly Aside[] {
   try {
-    const aside: unknown = JSON.parse(safeGetLocalStorage(ASIDE + key) ?? '[]');
+    const aside: unknown = JSON.parse(sharedText(ASIDE + key) ?? '[]');
     return Array.isArray(aside) ? (aside as readonly Aside[]) : [];
   } catch {
     return [];
@@ -53,7 +62,7 @@ export function asideOf(key: string): readonly Aside[] {
 }
 
 export function setAside(key: string, aside: readonly Aside[]): void {
-  if (aside.length === 0 || !safeSetLocalStorage(ASIDE + key, JSON.stringify(aside))) safeRemoveLocalStorage(ASIDE + key);
+  void shareText(ASIDE + key, aside.length === 0 ? '' : JSON.stringify(aside));
 }
 
 export const serviceNote = (key: string): string | undefined => (OF_SESSION.test(key) ? key.replace(OF_SESSION, SERVICE_PREFIX) : undefined);
@@ -134,7 +143,7 @@ export function hearWindows(prefix: string, hear: (key: string, done: unknown) =
 export function shareAgain(key: string): void {
   const own = SHARED_AGAIN.test(key) ? ownCopy(key) : null;
   if (own === null) return;
-  safeSetLocalStorage(key, own);
+  void shareText(key, own);
   const note = key.replace(OF_SESSION, SERVICE_PREFIX);
   const service = ownCopy(note);
   if (note !== key && service !== null) safeSetLocalStorage(note, service);
@@ -145,14 +154,16 @@ if (channel) {
     if (key === FORGOTTEN) return noteHeard();
     if (key === null) return;
     if (newValue === null) return shareAgain(key);
+    // Its text comes a moment later
+    if (newValue === LARGE) return;
     const own = fieldsOf(HAS_FIELDS.test(key) ? ownCopy(key) : null);
     const shared = fieldsOf(newValue);
-    if (Object.keys(own).some((name) => !(name in shared))) safeSetLocalStorage(key, textOf({ ...own, ...shared }));
+    if (Object.keys(own).some((name) => !(name in shared))) void shareText(key, textOf({ ...own, ...shared }));
   });
 }
 
 /** The copies of this window, for the one that takes its place when the desktop app is started again. */
-export const ownCopies = (): string => JSON.stringify(Object.fromEntries(ownNames().map((key) => [key, ownCopy(key)])));
+export const ownCopies = (): string => JSON.stringify(Object.fromEntries(ownNames().map((key) => [key, safeGetSessionStorage(OWN + key)])));
 
 export function takeOwnCopies(copies: string): void {
   for (const [key, text] of Object.entries(fieldsOf(copies))) if (typeof text === 'string') setOwnCopy(key, text);

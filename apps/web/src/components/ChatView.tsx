@@ -590,12 +590,12 @@ export function ChatView(props: {
   const isSearching = searchOpen && searchQuery.trim() !== '';
   useKeptPlace('chat.place', () => ({ chat: activeSessionId, ...scroll.place() }));
   const [isAtPlace, setIsAtPlace] = useState(false);
-  const was = isAtPlace ? undefined : placeBefore<{ readonly chat?: string; readonly id?: string; readonly top?: number }>('chat.place');
+  const was = isAtPlace ? undefined : placeBefore<{ readonly chat?: string; readonly id?: string; readonly top?: number; readonly nth?: number }>('chat.place');
   const placeToFind = was?.chat === activeSessionId ? was?.id : undefined;
   const isPlaceLoaded = placeToFind !== undefined && messages.some(({ id }) => id === placeToFind);
   useEffect(() => {
     if (!isPlaceLoaded || placeToFind === undefined) return;
-    scroll.goTo(placeToFind, '', was?.top);
+    scroll.goTo(placeToFind, '', was?.top, was?.nth);
     setIsAtPlace(true);
   }, [isPlaceLoaded, placeToFind]);
   const history = useChatHistory({

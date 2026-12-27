@@ -108,8 +108,10 @@ const MAX_NESTED_VALUES = 40;
 const MAX_NODE_DEPTH = 200;
 const MAX_DEPTH = 1_000;
 const MIN_NODES = 16_384;
-const MAX_VALUE_CHARS = 1_000_000;
-const MAX_PATTERN_WORK = 2_000_000;
+/** As long as a script can be. Of a longer value is kept what matters in it. */
+const MAX_VALUE_CHARS = 4 * 1024 * 1024;
+/** Enough for one `*` in the longest script. */
+const MAX_PATTERN_WORK = 20_000_000;
 /** How often a loop goes round whose end can't be told. */
 const MAX_ROUNDS = 4;
 /** How often a command is gone through as a whole while something new comes of it, and with how much work. */
@@ -135,7 +137,10 @@ const LIVE = '*?[]~';
 const LIVE_FROM = 0xe010;
 const LIVE_TILDE = String.fromCharCode(LIVE_FROM + LIVE.indexOf('~'));
 const MARKS_RE = /[\uE000-\uE01F]/g;
+/** Without one, a pattern stands for nothing but itself, and is looked for as it is, however long it is. */
+const HAS_MARKS_RE = /[\uE000-\uE01F]/;
 const live = (char: string): string => String.fromCharCode(LIVE_FROM + LIVE.indexOf(char));
+const ENDS_IN_ANYTHING_RE = new RegExp(`${live('*')}+$`);
 const UNKNOWN_RE = /[\uE000\uE001]/g;
 const isUnknown = (text: string): boolean => text.includes(UNKNOWN) || text.includes(UNKNOWN_WORDS);
 
@@ -238,8 +243,8 @@ const IS_NAMED_RE = /^[\w\uE100-\uF7FF]*(?:(?:\[[^\]]*\])?\+?=|\s*\(\s*\))/;
 const IN_A_VALUE_RE = /(?:^|[\s;&|(`])[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=[^\s;&|"']*$/;
 const PART_OF_A_WORD_RE = /[\w\uE100-\uF7FF]/;
 /** What stands in quotes and what is taken as it is, one place, one variable, and what stands between them. Alone at the end: an open quote. */
-const TOKENS_RE = /[\uE100-\uEFFF][\uF000-\uF7FF]|'[^']*'|"(?:[^"`\\$]|\\[^]|\$\w+|\$\{\w+\})*"|\\[^\n]|\$\w+|\$\{\w+\}|[^'"\\$\uE100-\uEFFF]+|[^]/g;
-const QUOTED_RE = /'[^']*'|"(?:[^"\\]|\\[^])*"|\\[^]/g;
+const TOKENS_RE = /[\uE100-\uEFFF][\uF000-\uF7FF]|'[^']*'|"[^"`\\$]*(?:(?:\\[^]|\$\w|\$\{\w+\})[^"`\\$]*)*"|\\[^\n]|\$\w+|\$\{\w+\}|[^'"\\$\uE100-\uEFFF]+|[^]/g;
+const QUOTED_RE = /'[^']*'|"[^"\\]*(?:\\[^][^"\\]*)*"|\\[^]/g;
 
 type Quotes = 'none' | 'single' | 'double' | 'unclear';
 /** Whether quotes are open behind it. */
@@ -382,7 +387,7 @@ type Mode = 'word' | 'value' | 'text' | 'pattern';
 const ESCAPE_IN_TEXT_RE = /[$`"\\\n]/;
 const CONVERSION_RE = /%(?:%|[-+ #0]*\d*(?:\.(\d+))?([A-Za-z])|\([^)]*\)T)/g;
 /** With such a format a value goes in as it is. */
-const PUTS_IN_RE = /^(?:[^%\\]|%%|%s|\\[^xuU0-7c])*$/;
+const PUTS_IN_RE = /^[^%\\]*(?:(?:%%|%s|\\[^xuU0-7c])[^%\\]*)*$/;
 
 /** What `printf` makes of it. */
 function formatted(format: string, args: readonly string[]): string {
@@ -2180,7 +2185,10 @@ class Reader {
     const old = isWhole ? world.variables.peek(name) : world.variables.get(name);
     let text = isAdded ? `${this.known(this.get(world, name, key) ?? UNKNOWN)}${value}` : value;
     if (old?.letters) text = this.texts.over(text, `letters${old.letters}`, old.letters === 'l' ? (piece) => piece.toLowerCase() : (piece) => piece.toUpperCase());
-    if (text.length > MAX_VALUE_CHARS) text = UNKNOWN;
+    if (text.length > MAX_VALUE_CHARS) {
+      this.spend(0, text.length);
+      text = this.texts.wide([text], isList(text), 'worst');
+    }
     if (!isWhole) this.spendOnItems(old?.items.size);
     this.put(world, name, {
       items: isWhole ? new Map([['0', text]]) : new Map(old?.items ?? []).set(key, text),
@@ -2539,9 +2547,10 @@ class Reader {
       });
     }
     if (value === undefined) return undefined;
+    const anyPartOf = (...texts: readonly string[]): string => this.texts.wide([UNKNOWN, ...texts], false, 'worst');
     const kept = (texts: readonly string[], change: (texts: readonly string[]) => string | undefined): string | undefined => {
-      // When both can be very many: any part of it.
-      if (this.isAsAWhole && texts.length > 1 && this.texts.isMany(texts.join(BETWEEN))) return this.texts.wide([UNKNOWN, ...texts.filter((_, i) => i !== 1)], false, 'worst');
+      // When both can be very many.
+      if (this.isAsAWhole && texts.length > 1 && this.texts.isMany(texts.join(BETWEEN))) return anyPartOf(...texts.filter((_, i) => i !== 1));
       const text = this.texts.together(texts, world.ways, (each) => (each[0] === UNSET ? UNSET : change(each) ?? UNSET));
       return text === UNSET ? undefined : text;
     };
@@ -2549,7 +2558,13 @@ class Reader {
     if (cut) {
       const isFront = cut.startsWith('#');
       return kept([value, this.value(rest.slice(cut.length), world, 'pattern')], ([text = '', given = '']) => {
+        if (!HAS_MARKS_RE.test(given)) {
+          this.spend(0, given.length);
+          if (isFront) return text.startsWith(given) ? text.slice(given.length) : text;
+          return text.endsWith(given) ? text.slice(0, text.length - given.length) : text;
+        }
         const pattern = this.pattern(given, cut.length === 2, text.length, isFront ? 0 : 1);
+        if (pattern === null) return anyPartOf(text);
         if (pattern === undefined) return undefined;
         if (isFront) return new RegExp(`^(?:${pattern})([^]*)$`).exec(text)?.[1] ?? text;
         return new RegExp(`^([^]*${cut.length === 2 ? '?' : ''})(?:${pattern})$`).exec(text)?.[1] ?? text;
@@ -2557,10 +2572,18 @@ class Reader {
     }
     if (rest.startsWith('/')) {
       const kind = /^\/[/#%]?/.exec(rest)?.[0] ?? '/';
-      const [, from = '', to = ''] = /^((?:\\[^]|[^\\/])*)(?:\/([^]*))?$/.exec(rest.slice(kind.length)) ?? [];
+      const [, from = '', to = ''] = /^([^\\/]*(?:\\[^][^\\/]*)*)(?:\/([^]*))?$/.exec(rest.slice(kind.length)) ?? [];
       return kept([value, this.value(from, world, 'pattern'), this.value(to, world)], ([text = '', given = '', other = '']) => {
+        if (given === '') return text;
+        if (!HAS_MARKS_RE.test(given)) {
+          this.spend(0, text.length + given.length);
+          if (kind === '/#') return text.startsWith(given) ? other + text.slice(given.length) : text;
+          if (kind === '/%') return text.endsWith(given) ? text.slice(0, text.length - given.length) + other : text;
+          return kind === '//' ? text.replaceAll(given, () => other) : text.replace(given, () => other);
+        }
         const pattern = this.pattern(given, true, text.length, kind === '/#' ? 0 : 1);
-        if (pattern === undefined || pattern === '') return pattern === undefined ? undefined : text;
+        if (pattern === null) return anyPartOf(text, other);
+        if (pattern === undefined) return undefined;
         return text.replace(new RegExp(`${kind === '/#' ? '^' : ''}(?:${pattern})${kind === '/%' ? '$' : ''}`, kind === '//' ? 'g' : ''), () => other);
       });
     }
@@ -2584,11 +2607,13 @@ class Reader {
     });
   }
 
-  /** The pattern as a regular expression for a text of so many characters. Nothing when it can't be told or would take long. */
-  private pattern(pattern: string, isLongest: boolean, chars: number, openEnds: number): string | undefined {
-    const places = pattern.split(live('*')).length - 1 + openEnds;
+  /** The pattern as a regular expression for a text of so many characters. Undefined when it can't be told, null when that would take long. */
+  private pattern(pattern: string, isLongest: boolean, chars: number, openEnds: number): string | undefined | null {
+    if (isUnknown(pattern)) return undefined;
+    // One at the end takes all that is left, and that is done at once.
+    const places = pattern.replace(ENDS_IN_ANYTHING_RE, '').split(live('*')).length - 1 + openEnds;
     const work = Math.max(1, chars) ** places * Math.max(1, pattern.length);
-    if (isUnknown(pattern) || work > MAX_PATTERN_WORK) return undefined;
+    if (work > MAX_PATTERN_WORK) return null;
     this.spend(0, work / 10);
     return patternSource(pattern, isLongest);
   }

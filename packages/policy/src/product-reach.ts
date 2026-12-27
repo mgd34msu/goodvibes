@@ -141,6 +141,7 @@ import {
   worksInHome,
   worksInUnknownFolder,
 } from './command-reasons.ts';
+import { isAboutTooManyValues, namesFor } from './shell-ast/brace-values.ts';
 
 export {
   extractCommandCandidatesFromRawInput,
@@ -1389,7 +1390,12 @@ export function reachesProductPastGate(
   expandedCommands?: readonly string[],
 ): ProductReachResult {
   const unclear = new Set<string>();
-  const result = findReach(asWritten, expandedCommands, unclear);
+  const tooMany = new Map<string, string>();
+  const result = findReach(asWritten, expandedCommands, { unclear, tooMany });
+  // One in the command itself counts when nothing else in it leads there.
+  const word = result.reachesProduct ? [...tooMany.keys()].find((one) => one !== '' && result.reason?.includes(`"${one}"`)) : '';
+  const isTooMuch = word === undefined ? undefined : tooMany.get(word);
+  if (isTooMuch !== undefined) return { reachesProduct: true, isTooMuch: true, reason: isTooMuch };
   const path = [...unclear].find((one) => result.reason?.includes(`"${one}"`));
   return path === undefined ? result : { ...result, reason: leadsNowhereKnown(path) };
 }
@@ -1397,7 +1403,7 @@ export function reachesProductPastGate(
 function findReach(
   asWritten: ProductReachInput,
   expandedCommands: readonly string[] | undefined,
-  unclear: Set<string>,
+  collected: { readonly unclear: Set<string>; readonly tooMany: Map<string, string> },
 ): ProductReachResult {
   const input = {
     ...asWritten,
@@ -1431,7 +1437,7 @@ function findReach(
     homeDir,
     input.sessionId,
   );
-  const gvHomes: StateHomes = Object.assign(homes, { unclear });
+  const gvHomes: StateHomes = Object.assign(homes, collected);
 
   const normalizedToolName = input.toolName.trim().toLowerCase();
   const baseToolName = normalizedToolName.includes(':')
@@ -1489,7 +1495,7 @@ function findReach(
       if (substitutedBase === null) {
         return { reachesProduct: true, reason: leadsNowhereKnown(trimmedBase) };
       }
-      const baseVariants = expandHarnessBraces(substitutedBase);
+      const baseVariants = expandHarnessBraces(substitutedBase, input.workspaceRoot, gvHomes, trimmedBase);
       if (baseVariants === null) {
         return { reachesProduct: true, reason: leadsNowhereKnown(trimmedBase) };
       }
@@ -1614,7 +1620,7 @@ function findReach(
       let reachingScriptPath: string | undefined;
       const walked = walkShellCommand(
         trimmed,
-        { cwd: startBase, env, readScripts: true, knownFolders: input.knownFolders },
+        { cwd: startBase, env, readScripts: true, knownFolders: input.knownFolders, ...namesFor(trimmed, gvHomes) },
         {
           onCode: (info) => {
             if (!info.code.trim()) return;
@@ -1626,8 +1632,11 @@ function findReach(
           },
         },
       );
-      if (walked.tooDeep || walked.scriptTooLarge || walked.unreadReasons.length > 0) {
-        return { reachesProduct: true, reason: whyUnread(walked) };
+      const tooManyValues = walked.unreadReasons.find(isAboutTooManyValues);
+      if (tooManyValues !== undefined) collected.tooMany.set('', tooManyValues);
+      const unreadReasons = walked.unreadReasons.filter((reason) => !isAboutTooManyValues(reason));
+      if (walked.tooDeep || walked.scriptTooLarge || unreadReasons.length > 0) {
+        return { reachesProduct: true, reason: whyUnread({ ...walked, unreadReasons }) };
       }
       if (sawInlineCode) {
         return {

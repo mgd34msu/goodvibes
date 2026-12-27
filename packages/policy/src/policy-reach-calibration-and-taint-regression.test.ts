@@ -281,7 +281,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
         `echo x > //dev/{${brace65},sda}`,
         'shopt -s extglob; echo x > /dev/@(sda)',
         `cd / && rm -rf {${brace65},.}`,
-        `rm -rf ../{${brace65},.}`,
+        `cd ~/project && rm -rf ../{${brace65},.}`,
       ]) {
         expect(
           gate.checkNeverRun(catastrophicCmd, ws),

@@ -1,4 +1,4 @@
-import { closeSync, constants, lchmodSync, lstatSync, openSync, readlinkSync, type Stats } from 'node:fs';
+import { closeSync, constants, lchmodSync, lstatSync, openSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { setWholeMode } from './carry-over.ts';
@@ -233,11 +233,25 @@ export function removeAllSync(path: string): void {
   }
 }
 
-/** The same where it doesn't matter if something is left. Whether nothing is. */
+/** The same for what is GoodVibes' own, also when a command has locked it, and where it doesn't matter if something is left. Whether nothing is. */
 export function removeIfPossible(path: string): boolean {
   try {
     removeAllSync(path);
     return true;
+  } catch {
+    return process.platform === 'darwin' && removeLocked(path);
+  }
+}
+
+function removeLocked(path: string): boolean {
+  try {
+    const folder = openFolder(realpathSync(dirname(path)));
+    try {
+      folder.removeNow(basename(path), 'evenLocked');
+      return true;
+    } finally {
+      folder.close();
+    }
   } catch {
     return false;
   }

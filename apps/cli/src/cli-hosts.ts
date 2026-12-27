@@ -366,7 +366,7 @@ export function removeSavedHostProfile(dataDir: string, id: string): SavedHostPr
  * computer.
  */
 export function keepWhoAnswered(dataDir: string, host: SavedHostProfile, { computerName, serviceId }: Pick<ShellSnapshot, 'computerName' | 'serviceId'>): SavedHostProfile {
-  const own = withOwnName(host, computerName);
+  const own = withOwnName(host, computerName, () => loadSavedHostProfiles(dataDir));
   if (!own && serviceId === host.serviceId) return host;
   const named = { ...(own ?? host), serviceId };
   try {

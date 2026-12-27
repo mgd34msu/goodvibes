@@ -187,6 +187,8 @@ const ALLOWED_SHELL_BASENAMES = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'a
 const BUSYBOX_SH_ALIASES = new Set(['sh', 'ash']);
 /** The user can open as many terminals as the computer carries. */
 const MAX_OPEN_WITH_FEWER_RIGHTS = 4;
+/** The system keeps the columns and the rows of a terminal in 16 bits each. */
+const MAX_KERNEL_SIZE = 65_535;
 const HAS_ENDED = 'This terminal has ended.';
 const MAX_EXITED_PTY_SNAPSHOTS = 32;
 const MAX_EMIT_CHUNK_CHARS = 16 * 1024;
@@ -216,8 +218,6 @@ const SAFE_PTY_ENV_ALLOWLIST = new Set([
   'OSTYPE',
   'DISPLAY',
   'WAYLAND_DISPLAY',
-  'COLUMNS',
-  'LINES',
   'NO_COLOR',
   'FORCE_COLOR',
   'CLICOLOR',
@@ -303,18 +303,13 @@ function validatePtyCwd(rawCwd: string): string {
   return assertSafeWorkspaceDir(resolved, 'the folder of a terminal');
 }
 
-function normalizeDimension(
-  value: number | undefined,
-  fallback: number,
-  min: number,
-  max: number,
-  label: string,
-): number {
+/** The size as it was asked for, since the window goes on with its own: with another one here, lines break in the wrong places. */
+function checkedSize(value: number | undefined, fallback: number, label: string): number {
   if (value === undefined) return fallback;
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
     throw new Error(`A terminal can't have ${String(value)} ${label}.`);
   }
-  return Math.max(min, Math.min(max, Math.floor(value)));
+  return Math.max(1, Math.min(MAX_KERNEL_SIZE, Math.floor(value)));
 }
 
 function getEtcShells(): Set<string> {
@@ -592,8 +587,8 @@ export class PtyManager {
     const cwd = validatePtyCwd(input.cwd);
     const command = program ? program.argv : [validateShell(input.shell)];
     const shell = command[0] ?? '';
-    const cols = normalizeDimension(input.cols, 120, 20, 400, 'columns');
-    const rows = normalizeDimension(input.rows, 32, 5, 200, 'rows');
+    const cols = checkedSize(input.cols, 120, 'columns');
+    const rows = checkedSize(input.rows, 32, 'rows');
 
     let boundWorkspaceRoot: string | undefined;
     if (input.workspaceRoot !== undefined && input.workspaceRoot.trim().length > 0) {
@@ -645,10 +640,12 @@ export class PtyManager {
     const isPlain = isUsers && wrapped.containmentStatus !== 'active';
     const argvOf = (cmd: readonly string[]): readonly string[] => (isPlain ? withoutService(cmd, 'Terminal in GoodVibes') : cmd);
 
-    const terminalEnv = { TERM: 'xterm-256color', COLUMNS: String(cols), LINES: String(rows) };
-    const env = program
+    // Without a size: many programs would keep to it, whatever size the window gets later. A real terminal tells them its own.
+    const terminalEnv = { TERM: 'xterm-256color', COLUMNS: undefined, LINES: undefined };
+    const env: Record<string, string | undefined> = program
       ? { ...program.env, ...terminalEnv }
       : buildSafePtyEnv(process.env, { ...(isNonAdminCaller ? {} : sshAgentFor(wrapped.containmentStatus)), ...terminalEnv }, this.secretValuesProvider?.());
+    const pipeEnv = { ...env, COLUMNS: String(cols), LINES: String(rows) };
 
     // An escape sequence cut off at the end of a stream stays in its state and is never sent on.
     const emitDecoded = (entry: ActivePty, decoded: string, escapeState: EscapeStripState): void => {
@@ -688,7 +685,7 @@ export class PtyManager {
       const wrappedPipe = wrapPipeFallbackWithSetsid(argvOf(wrapped.cmd), wrapped.sandboxedWithBwrap);
       const startPipe = () => {
         try {
-          return startIn(cwd, () => Bun.spawn([...wrappedPipe.argv], { cwd, env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' }));
+          return startIn(cwd, () => Bun.spawn([...wrappedPipe.argv], { cwd, env: pipeEnv, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' }));
         } catch (err) {
           wrapped.release?.();
           throw err;
@@ -999,7 +996,7 @@ export class PtyManager {
     return entry;
   }
 
-  write(ptyId: string, data: string, accessContext?: PtyAccessContext): void {
+  write(ptyId: string, data: string, accessContext?: PtyAccessContext): PtySessionInfo {
     const caller = this.resolveCaller(accessContext);
     const entry = this.sessions.get(ptyId);
     if (!entry) throw new Error(HAS_ENDED);
@@ -1023,6 +1020,7 @@ export class PtyManager {
     } else {
       throw new Error(HAS_ENDED);
     }
+    return entry.info;
   }
 
   resize(ptyId: string, cols: number, rows: number, accessContext?: PtyAccessContext): PtySessionInfo {
@@ -1030,8 +1028,8 @@ export class PtyManager {
     const entry = this.sessions.get(ptyId);
     if (!entry) throw new Error(HAS_ENDED);
     this.assertPtyAccess(entry.info, caller);
-    const safeCols = normalizeDimension(cols, entry.info.cols, 20, 400, 'columns');
-    const safeRows = normalizeDimension(rows, entry.info.rows, 5, 200, 'rows');
+    const safeCols = checkedSize(cols, entry.info.cols, 'columns');
+    const safeRows = checkedSize(rows, entry.info.rows, 'rows');
     if (entry.terminal && entry.info.running && !entry.exited && !entry.killed) {
       try { entry.terminal.resize(safeCols, safeRows); } catch { /* exited */ }
     }

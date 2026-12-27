@@ -145,12 +145,19 @@ export const MACHINE_GROUP_WORDS = {
   connect: 'Connect by address…',
   aboutAddress: 'As this machine reaches it: its name or number in your network, or the end of a tunnel.',
   takesWork: 'Takes work from the others',
+  rename: 'Rename…',
+  aboutName: 'All machines of the group call it that. Leave this empty to call it after its computer again.',
   leave: 'Leave the group…',
   aboutLeaving: 'This machine keeps its chats and settings and no longer gets anything from the group. The others go on without it.',
   remove: 'Remove from the group…',
   enteredByHand: 'Computers that were entered by hand',
   aboutEnteredByHand: 'They get no work, because they aren\'t in your group.',
 } as const;
+
+/** The characters a machine's name may have. */
+export const LONGEST_MACHINE_NAME = 64;
+
+export const newNameFor = (machine: string): string => `New name for "${machine}"`;
 
 /** Said on a machine that is in no group, or that another one has removed from its group. */
 export const aboutNoGroup = ({ machine, removedFrom }: MachineGroup): string => removedFrom === undefined
@@ -226,19 +233,29 @@ export async function requestToJoin(call: ProgramRpcCall): Promise<string> {
 }
 
 export async function answerRequest(call: ProgramRpcCall, request: string, joinKey: string): Promise<{ readonly text: string; readonly machine: string; readonly said: string }> {
-  const { text, label } = await call('cluster.group.admit', { request, joinKey }) as { readonly text: string; readonly label: string };
-  return { text, machine: label, said: `"${label}" may join now. Take it the answer.` };
+  // A service up to 4.5.0 doesn't say what the machine is called in the group.
+  const { text, label, name = label } = await call('cluster.group.admit', { request, joinKey }) as {
+    readonly text: string; readonly label: string; readonly name?: string;
+  };
+  return { text, machine: name, said: `"${label}" may join now${asIn(label, name)}. Take it the answer.` };
 }
+
+/** What is said of a machine that is called otherwise in the group, because another one there has its name. */
+const asIn = (name: string, inGroup: string): string => (inGroup === name ? '' : `, as "${inGroup}"`);
 
 export async function joinWithAnswer(call: ProgramRpcCall, answer: string, joinKey: string): Promise<string> {
   await call('cluster.group.join', { answer, joinKey });
   return 'This machine is in the group now.';
 }
 
-/** Brings a machine into the group in one go, when the app is connected with it and with a machine of the group. */
-async function joinInOneGo(newMachine: ProgramRpcCall, member: ProgramRpcCall, joinKey: string): Promise<void> {
-  const { text } = await answerRequest(member, await requestToJoin(newMachine), joinKey);
+/**
+ * Brings a machine into the group in one go, when the app is connected with it and with a machine of the group. The
+ * answer is what it is called there.
+ */
+async function joinInOneGo(newMachine: ProgramRpcCall, member: ProgramRpcCall, joinKey: string): Promise<string> {
+  const { text, machine } = await answerRequest(member, await requestToJoin(newMachine), joinKey);
   await joinWithAnswer(newMachine, text, joinKey);
+  return machine;
 }
 
 /** Another machine the app is connected with. */
@@ -269,13 +286,13 @@ export async function letMachineIn(call: ProgramRpcCall, newMachine: KnownMachin
   };
   await switchGroups(true);
   try {
-    await joinInOneGo(there, call, joinKey);
+    const inGroup = await joinInOneGo(there, call, joinKey);
+    return `"${newMachine.name}" is in the group now${asIn(newMachine.name, inGroup)}.`;
   } catch (err) {
     if (!(err instanceof Error && isUnknownMethod(err.cause))) throw err;
     await switchGroups(false);
     throw new Error(aboutOlderNewMachine(newMachine.name));
   }
-  return `"${newMachine.name}" is in the group now.`;
 }
 
 /** Without an address wherever it can be reached. */
@@ -288,6 +305,12 @@ export async function connectMachine(call: ProgramRpcCall, { id, name }: GroupMa
 export async function disconnectMachine(call: ProgramRpcCall, { id, name }: GroupMachine): Promise<string> {
   await call('cluster.mesh.disconnectPeer', { peerId: id });
   return `"${name}" is disconnected.`;
+}
+
+/** Without a name it is called after its computer again. */
+export async function renameMachine(call: ProgramRpcCall, { id, name }: GroupMachine, typed: string): Promise<string> {
+  const { name: now } = await call('cluster.group.renameMachine', { id, name: typed.trim() }) as { readonly name: string };
+  return now === name ? `It is still called "${name}".` : `"${name}" is called "${now}" now.`;
 }
 
 export async function changeTakesWork(call: ProgramRpcCall, { id, draining }: WorkingMachine, name: string): Promise<string> {

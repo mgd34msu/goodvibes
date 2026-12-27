@@ -198,7 +198,10 @@ export interface PersistedGroupMaterial {
 
 export interface ClusterMemberView {
   readonly nodeId: string;
+  /** What it is called, unlike any other machine that is in the group. */
   readonly label: string;
+  /** What its computer is called, which others may be too. */
+  readonly hostName: string;
   readonly version: string;
   readonly identityPublicPem: string;
   readonly agreementPublicPem: string;

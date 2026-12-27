@@ -4,12 +4,9 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createInitialClientState } from '@goodvibes/client-runtime';
 import { splitStreamingMarkdownBlocks } from '../components/MarkdownMessage.tsx';
 import { ShortcutsModal } from '../components/Overlays.tsx';
+import { evaluateChatSearchKeydown } from './chat-keys.ts';
 import { ClientStore } from './client-store.ts';
-import {
-  evaluateAppGlobalShortcut,
-  evaluateChatSearchKeydown,
-  isTerminalKeyTarget,
-} from './keyboard-shortcut-guards.ts';
+import { evaluateAppGlobalShortcut, isTerminalKeyTarget } from './keyboard-shortcut-guards.ts';
 import {
   SHORTCUT_REGISTRY,
   TERMINAL_SURFACE_SELECTOR,

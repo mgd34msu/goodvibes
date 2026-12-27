@@ -1,7 +1,8 @@
-import { closeSync, fdatasync, fstatSync, openSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { closeSync, fdatasync, fstatSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { writeFileAtomic } from './fs-safety.ts';
 import { openFolder, TO_READ, writeAllSync, type HeldFolder } from './held-folder.ts';
+import { realPath } from './paths.ts';
 import { folderListeners, writerOf } from './unfinished-files.ts';
 
 const lineOf = (pid: number, folder: string): string => `\n${JSON.stringify([pid, folder])}`;
@@ -70,7 +71,7 @@ export class WrittenFolders {
   private readonly note = (folder: string): void => {
     if (this.own.has(folder)) return;
     try {
-      const line = lineOf(process.pid, realpathSync(folder));
+      const line = lineOf(process.pid, realPath(folder));
       writeAllSync(this.fd, Buffer.from(line));
       this.own.set(folder, line);
       this.sync();

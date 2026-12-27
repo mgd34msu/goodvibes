@@ -4,7 +4,6 @@
 
 import {
   ASSIGNMENT_START_KEYWORDS,
-  consumePendingHeredocs,
   decodeAnsiCBody,
   findAnsiCQuoteClose,
   findBacktickClose,
@@ -15,13 +14,15 @@ import {
   lineContinuationLength,
   skipLineContinuations,
   unescapeBacktickBody,
-  type PendingHeredoc,
 } from './quoting.ts';
+import { consumePendingHeredocs, otherReading, readingAs, ReadsAs, type OtherReading, type PendingHeredoc } from './here-documents.ts';
 import {
   getCloseBracesRemaining,
   memoHasBudgetExceeded,
   pinParenMemo,
   unpinParenMemo,
+  withOwnParenMemos,
+  type ParenMemo,
 } from './delimiter-memo.ts';
 import {
   findArithmeticParenClose,
@@ -43,7 +44,7 @@ import {
   extractUnquotedHeredocSubstitutions,
 } from './substitutions.ts';
 import { hasUnquotedBraceExpansionAt } from './braces-and-globs.ts';
-import { remembered } from './remembered.ts';
+import { Memory, remembered, remembering } from './remembered.ts';
 
 
 export interface ShellWord {
@@ -401,6 +402,7 @@ function stripLineContinuationsOutsideSingleQuotes(
   if (!input.includes('\\\n') && !input.includes('\\\r\n')) return input;
   const memo = pinParenMemo(input);
   try {
+  let linesBefore = '';
   let out = '';
   let i = 0;
   let unpairedDollar = false;
@@ -410,7 +412,7 @@ function stripLineContinuationsOutsideSingleQuotes(
   let afterTime: 'none' | 'time' | 'time-p' = 'none';
   let afterRedirectOp = false;
   let currentWord = '';
-  const pendingHeredocs: Array<{ readonly delimiter: string; readonly stripTabs: boolean }> = [];
+  const pendingHeredocs: PendingHeredoc[] = [];
   const flushStripWord = (): void => {
     if (!currentWord) return;
     if (afterRedirectOp) {
@@ -447,23 +449,10 @@ function stripLineContinuationsOutsideSingleQuotes(
       out += '\n';
       i += 1;
       unpairedDollar = false;
-      const queued = pendingHeredocs.splice(0, pendingHeredocs.length);
-      for (const hd of queued) {
-        let matched = false;
-        while (i < input.length) {
-          const nl = input.indexOf('\n', i);
-          const lineEnd = nl >= 0 ? nl : input.length;
-          const rawLine = input.slice(i, lineEnd);
-          const candidate = hd.stripTabs ? rawLine.replace(/^\t+/, '') : rawLine;
-          out += `${rawLine}${nl >= 0 ? '\n' : ''}`;
-          i = nl >= 0 ? nl + 1 : input.length;
-          if (candidate === hd.delimiter) {
-            matched = true;
-            break;
-          }
-        }
-        if (!matched && overflow) overflow.truncated = true;
-      }
+      const { nextIndex, unterminated } = consumePendingHeredocs(input, i, pendingHeredocs.splice(0, pendingHeredocs.length), memo);
+      out += input.slice(i, nextIndex);
+      i = nextIndex;
+      if (unterminated && overflow) overflow.truncated = true;
       continue;
     }
     if (
@@ -634,7 +623,7 @@ function stripLineContinuationsOutsideSingleQuotes(
         }
         if (delimOut.length > 0) {
           const parsedDelim = parseShellWord(delimOut);
-          pendingHeredocs.push({ delimiter: parsedDelim.value, stripTabs });
+          pendingHeredocs.push({ delimiter: parsedDelim.value, stripTabs, quoted: /['"\\]/.test(delimOut), targetTokenIndex: -1 });
         }
         out += `${stripTabs ? '<<-' : '<<'}${hadSpace ? ' ' : ''}${delimOut}`;
         i = j;
@@ -879,13 +868,18 @@ function stripLineContinuationsOutsideSingleQuotes(
     if (trackCommands && !/[ \t\n;&|()<>]/.test(ch)) {
       currentWord += ch;
     }
+    if (ch === '\n') {
+      // The end of `out` is looked at for each `#`, which puts all of its parts together.
+      linesBefore += out;
+      out = '';
+    }
     unpairedDollar = ch === '$' ? !unpairedDollar : false;
     i += 1;
   }
   if (overflow && memoHasBudgetExceeded(memo)) {
     overflow.truncated = true;
   }
-  return out;
+  return linesBefore + out;
   } finally {
     unpinParenMemo(memo);
   }
@@ -896,7 +890,7 @@ function stripLineContinuationsOutsideSingleQuotes(
  * Tokenize a POSIX shell script/command into operator and word tokens (bounded by `maxTokens`).
  * `text` is the input the words were read from, without its line continuations. When it is `truncated`, the first `readable`
  * tokens are right all the same: those in the lines before the one that can't be read, or all when only a here-document is open
- * to the end or has a mark at its end that not every shell reads the same way.
+ * to the end, has something in it that can't be read, or has a mark at its end that not every shell reads the same way.
  */
 export function tokenizeShell(rawInput: string, maxTokens = 8_192): ShellTokens {
   const last = remembered<{ read?: ShellTokens; maxTokens: number }>('tokens', rawInput, () => ({ maxTokens: 0 }));
@@ -915,12 +909,67 @@ interface ShellTokens {
   readonly readable: number;
   /** A shell can read it. It only has brackets in brackets to a depth at which the search for their ends was given up. */
   readonly isTooDeep: boolean;
+  /** Where a here-document or an array in it ends elsewhere, see `otherReadings`. */
+  readonly endsOtherwise: ParenMemo['endsOtherwise'];
   readonly text: string;
 }
 
-function readTokens(rawInput: string, maxTokens: number): ShellTokens {
+const NONE: readonly string[] = [];
+
+/**
+ * The text as other shells read it, where a here-document or an array in it ends elsewhere for them: written so that it ends there for all.
+ * Empty when they read the same. What only ksh reads otherwise counts where it may be the one that reads it.
+ */
+export function otherReadings(text: string, { endsOtherwise }: Pick<ShellTokens, 'endsOtherwise'>, isForKsh: boolean): readonly string[] {
+  if (!endsOtherwise || (endsOtherwise === 'in ksh' && !isForKsh)) return NONE;
+  return remembered(`other readings ${isForKsh}`, text, () => {
+    const readers: readonly Reader[] = [
+      { rule: 'bash', losesRest: false },
+      { rule: 'bash', losesRest: true },
+      { rule: isForKsh ? 'ksh' : 'older bash', losesRest: false },
+    ];
+    const read = readers.map((reader) => withOwnParenMemos(() => remembering(() => readAs(text, reader), new Memory())));
+    return [...new Set(read.filter((each) => each !== undefined))];
+  });
+}
+
+type Reader = Pick<OtherReading, 'rule' | 'losesRest'>;
+
+function readAs(text: string, reader: Reader): string | undefined {
+  let isOther = false;
+  let settled = '';
+  for (let rest = text; ;) {
+    const reading: OtherReading = { ...reader, whole: rest, settled: 0 };
+    const withEnds = (read: string, ends: Iterable<number>, upTo = read.length): string => {
+      let at = 0;
+      let out = '';
+      for (const end of [...ends].filter((each) => each < upTo).sort((a, b) => a - b)) {
+        out += `${read.slice(at, end)}\n`;
+        at = end;
+        isOther = true;
+      }
+      return out + read.slice(at, upTo);
+    };
+    try {
+      const { text: read, ends } = readingAs(reading, () => readTokens(rest, Infinity));
+      settled += withEnds(read, ends);
+      return isOther ? settled : undefined;
+    } catch (error) {
+      if (!(error instanceof ReadsAs)) throw error;
+      isOther = true;
+      settled += withEnds(error.input, error.ends, reading.settled);
+      rest = error.input.slice(reading.settled, error.from) + error.text + error.input.slice(error.to);
+    }
+  }
+}
+
+function readTokens(rawInput: string, maxTokens: number): ShellTokens & { readonly ends: ReadonlySet<number> } {
   const stripOverflow = { truncated: false };
   const input = stripLineContinuationsOutsideSingleQuotes(rawInput, false, 0, stripOverflow, true);
+  const reading = otherReading();
+  if (reading) reading.whole = input;
+  /** Up to here brackets were looked through for ends that only ksh sees. */
+  let bracketsUntil = -1;
   const memo = pinParenMemo(input);
   try {
   const tokens: ShellToken[] = [];
@@ -932,7 +981,7 @@ function readTokens(rawInput: string, maxTokens: number): ShellTokens {
   let arithCloseIndex = -1;
   let suppressHeredocUntil = -1;
   let i = 0;
-  let truncated = stripOverflow.truncated;
+  let truncated = false;
   let isHeredocUnclear = false;
   let wholeLines = 0;
 
@@ -1036,7 +1085,7 @@ function readTokens(rawInput: string, maxTokens: number): ShellTokens {
       i += 1;
       if (pendingHeredocs.length > 0) {
         const queued = pendingHeredocs.splice(0, pendingHeredocs.length);
-        const consumed = consumePendingHeredocs(input, i, queued);
+        const consumed = consumePendingHeredocs(input, i, queued, memo);
         i = consumed.nextIndex;
         if (consumed.unterminated) isHeredocUnclear = true;
         for (let hi = 0; hi < queued.length; hi += 1) {
@@ -1049,8 +1098,13 @@ function readTokens(rawInput: string, maxTokens: number): ShellTokens {
                 const extraSubs: string[] = [];
                 const extraCurrentShellSubs: string[] = [];
                 const overflow = { truncated: false };
+                const within = pinParenMemo(body);
                 extractUnquotedHeredocSubstitutions(body, extraSubs, overflow, extraCurrentShellSubs);
-                if (overflow.truncated) truncated = true;
+                unpinParenMemo(within);
+                // Only that one command doesn't come about then.
+                if (overflow.truncated) isHeredocUnclear = true;
+                if (within.endsOtherwise === 'in bash') memo.endsOtherwise = 'in bash';
+                for (const end of within.ends) memo.ends.add(consumed.starts[hi]! + end);
                 const mergedCurrentShellSubs = extraCurrentShellSubs.length > 0
                   ? [...(targetTok.word.currentShellSubstitutions ?? []), ...extraCurrentShellSubs]
                   : targetTok.word.currentShellSubstitutions;
@@ -1080,6 +1134,7 @@ function readTokens(rawInput: string, maxTokens: number): ShellTokens {
           }
         }
       }
+      if (reading && suppressHeredocUntil < 0) reading.settled = i;
       continue;
     }
 
@@ -1130,6 +1185,7 @@ function readTokens(rawInput: string, maxTokens: number): ShellTokens {
           }
         }
       }
+      if (reading?.rule === 'ksh' && ch === '(' && i > bracketsUntil) bracketsUntil = findBalancedParenClose(input, i);
       if (!pushToken({ kind: 'op', op: ch })) break;
       i += 1;
       continue;
@@ -1355,7 +1411,8 @@ function readTokens(rawInput: string, maxTokens: number): ShellTokens {
   }
 
   return {
-    tokens, truncated: truncated || isHeredocUnclear, readable: truncated ? wholeLines : tokens.length, isTooDeep: memoHasBudgetExceeded(memo), text: input,
+    tokens, truncated: truncated || isHeredocUnclear || stripOverflow.truncated, readable: truncated ? wholeLines : tokens.length, isTooDeep: memoHasBudgetExceeded(memo),
+    endsOtherwise: memo.endsOtherwise, ends: memo.ends, text: input,
   };
   } finally {
     unpinParenMemo(memo);

@@ -3,10 +3,10 @@ import { ChevronLeft, ChevronRight, Paperclip } from 'lucide-react';
 import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AttachmentRecord } from '@goodvibes/contracts';
 import { pictureTypeOf } from '@goodvibes/documents/picture-types';
+import type { Asker } from '../lib/asking-in-turn.ts';
 import { useActiveClientStore } from '../lib/client-store.ts';
+import { safeAtob } from '../lib/file-bytes.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { safeAtob } from '../lib/safe-browser.ts';
-import type { Asker } from '../lib/step-up-rpc.ts';
 import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
 
 /** So much of a file in base64 says what kind of picture it is. */

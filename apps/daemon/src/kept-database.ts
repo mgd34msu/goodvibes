@@ -1,6 +1,7 @@
-import { Database } from 'bun:sqlite';
+import { Database, constants as sqlite } from 'bun:sqlite';
 import { closeSync, constants, copyFileSync, existsSync, fsyncSync, linkSync, openSync, readdirSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { onSchemaMigrated, runSchemaMigrations, runStatements, type SchemaMigrated } from '@goodvibes/kernel';
 import { isDiskFull, syncDirectoryBestEffort, whyDiskFull } from '@goodvibes/sandbox';
 import { NOT_TAKEN_OVER_TABLE } from '@goodvibes/secrets';
@@ -486,8 +487,35 @@ function filesThatBeginWith(path: string): string[] {
   return readdirSync(dirname(path)).filter((file) => file.startsWith(basename(path))).map((file) => join(dirname(path), file));
 }
 
-const keptFiles = (dbPath: string): string[] =>
-  filesThatBeginWith(keptName(dbPath, '')).filter((file) => !SIDECARS.some((sidecar) => file.endsWith(sidecar)));
+const databasesThatBeginWith = (path: string): string[] =>
+  filesThatBeginWith(path).filter((file) => !SIDECARS.some((sidecar) => file.endsWith(sidecar)));
+
+const keptFiles = (dbPath: string): string[] => databasesThatBeginWith(keptName(dbPath, ''));
+
+/**
+ * Those of these chats that a database beside the one in use still has, so that they can come back: that of a version that
+ * was undone, or a damaged one that `goodvibes db salvage` has kept. All of them when such a one can't be read: nobody knows then.
+ */
+export function chatsBeside(dbPath: string, sessionIds: readonly string[]): ReadonlySet<string> {
+  if (sessionIds.length === 0 || dbPath === ':memory:') return new Set();
+  const ids = JSON.stringify(sessionIds);
+  const chatsIn = (file: string): readonly string[] => {
+    // As one that nobody changes, it is read without SQLite leaving something beside it. What is there already belongs to it.
+    const db = SIDECARS.some((sidecar) => existsSync(`${file}${sidecar}`))
+      ? new Database(file, { readonly: true })
+      : new Database(`${pathToFileURL(file).href}?immutable=1`, sqlite.SQLITE_OPEN_READONLY | sqlite.SQLITE_OPEN_URI);
+    try {
+      return rowsOf<{ id: string }>(db, `SELECT id FROM sessions WHERE id IN (SELECT value FROM json_each(${text(ids)}))`).map(({ id }) => id);
+    } finally {
+      db.close();
+    }
+  };
+  try {
+    return new Set([...keptFiles(dbPath), ...databasesThatBeginWith(`${dbPath}.corrupt.`)].flatMap(chatsIn));
+  } catch {
+    return new Set(sessionIds);
+  }
+}
 
 function removeUnfinished(dbPath: string, except?: string): void {
   // From one that is shared by two databases SQLite still has to see whether the change to the one in place counts.

@@ -2,10 +2,12 @@
  * One key press does one thing. A key that is still held down, or pressed a second time at once, does nothing to what has
  * just come to stand under it, such as the next question after one was answered.
  */
-import { APPROVAL_HOTKEY_GRACE_MS } from './approval-hotkey-guard.ts';
 import { controlOf, FIELD, isForAnother, watchPlaces } from './click-place.ts';
-import { NOTICES_ID } from './modal-portal.ts';
+import { NOTICES_ID } from './modal-stack-state.ts';
 import { messageField } from './notice-place.ts';
+
+/** A key that comes this soon after something new was meant for what stood there before. The letters that answer a question wait as long. */
+export const APPROVAL_HOTKEY_GRACE_MS = 600;
 
 let movedAt = -Infinity;
 let pressedIn: EventTarget | null = null;

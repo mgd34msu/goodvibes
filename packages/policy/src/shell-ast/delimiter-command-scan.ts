@@ -5,7 +5,6 @@
 
 import {
   ASSIGNMENT_START_KEYWORDS,
-  consumePendingHeredocs,
   findAnsiCQuoteClose,
   findBacktickClose,
   getNoForkCmdSubBodyStart,
@@ -13,9 +12,9 @@ import {
   lineContinuationLength,
   skipLineContinuations,
   unquoteHeredocDelimiter,
-  type PendingHeredoc,
 } from './quoting.ts';
 import { enterParenScan, leaveParenScan, type ParenMemo } from './delimiter-memo.ts';
+import { consumeBehindClose, consumePendingHeredocs, type PendingHeredoc } from './here-documents.ts';
 
 export interface CommandScanCallbacks {
   readonly findParamExpansionClose: (input: string, openBraceIndex: number, inDoubleQuotes?: boolean) => number;
@@ -389,7 +388,10 @@ export function findNoForkCmdSubCloseUncached(
     ) {
       const top = caseDepthStack[caseDepthStack.length - 1];
       if (!(top && (top.awaitingIn || top.inPattern))) {
-        if (braceDepth === 1) return i;
+        if (braceDepth === 1) {
+          consumeBehindClose(input, i, pendingHeredocs, memo, '}');
+          return i;
+        }
         const afterClose = skipLineContinuations(input, i + 1);
         const nextCh = input[afterClose];
         if (nextCh === undefined || /[ \t\n;&|()<>{}]/.test(nextCh)) {
@@ -538,7 +540,7 @@ export function findNoForkCmdSubCloseUncached(
       i += 1;
       if (pendingHeredocs.length > 0) {
         const queued = pendingHeredocs.splice(0, pendingHeredocs.length);
-        const consumed = consumePendingHeredocs(input, i, queued);
+        const consumed = consumePendingHeredocs(input, i, queued, memo, '}');
         if (consumed.unterminated) return -1;
         i = consumed.nextIndex;
       }
@@ -1105,7 +1107,10 @@ export function findBalancedParenCloseUncached(
         inDoubleBracket = false;
         doubleBracketParenDepth = -1;
       }
-      if (depth === 0) return i;
+      if (depth === 0) {
+        consumeBehindClose(input, i, pendingHeredocs, memo, ')');
+        return i;
+      }
       // After `f()` empty parentheses, the function body begins at command position (`f() case ...`).
       atCommandStart = !inDoubleBracket && wasEmptyParen;
       atAssignmentPos = atCommandStart;
@@ -1123,7 +1128,7 @@ export function findBalancedParenCloseUncached(
       i += 1;
       if (pendingHeredocs.length > 0) {
         const queued = pendingHeredocs.splice(0, pendingHeredocs.length);
-        const consumed = consumePendingHeredocs(input, i, queued);
+        const consumed = consumePendingHeredocs(input, i, queued, memo, ')');
         if (consumed.unterminated) return -1;
         i = consumed.nextIndex;
       }

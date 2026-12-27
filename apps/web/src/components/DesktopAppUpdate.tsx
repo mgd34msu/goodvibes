@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { Download, RefreshCw } from 'lucide-react';
 import { versionLine } from '@goodvibes/client-runtime';
 import type { UpdateOverview } from '@goodvibes/contracts';
-import { appOnDisk, installAppUpdate, lookForAppUpdate } from '../lib/desktop-app.ts';
+import { appOnDisk } from '../lib/desktop-app.ts';
+import { installAppUpdate, lookForAppUpdate } from '../lib/desktop-app-update.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { tellEnd, type Notify } from '../lib/update-watch.ts';
 

@@ -69,7 +69,7 @@ import { foldersAbove, type KeptAs, KeptRights, withEntries } from './kept-right
 import { closedInWorktree, placesInWorktree } from './kept-worktree.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
-import { explainRefusedChanges, type FoldersNotToChange } from './refused-changes.ts';
+import { explainRefusedChanges, explainRefusedSettings, type FoldersNotToChange } from './refused-changes.ts';
 import { runLaterPlaces } from './run-later.ts';
 import { buildSeatbeltRules, seatbeltStart } from './seatbelt.ts';
 import { startSeatbelt } from './seatbelt-start.ts';
@@ -78,7 +78,7 @@ import {
   normalizeContainmentResourceLimits,
 } from './resource-limits.ts';
 import { foldersOfPerson, linksToFolders, noteOnTaken, sessionMounts, sharedTmp } from './session-folder.ts';
-import { closedIn, closedInOther, closedNamesIn, freeGitFolder, gitAccessFor, gitFolderView, type GitFolder, ownWorktreeIn, type Submodule, worktreesOf } from './worktree-git.ts';
+import { closedIn, closedInOther, closedNamesIn, freeGitFolder, gitAccessFor, gitFolderView, type GitFolder, ownWorktreeIn, settingsFileOf, type Submodule, worktreesOf } from './worktree-git.ts';
 import { openWorktrees, rightsOfWorktrees, WorktreeCheck, type Worktrees } from './worktree-check.ts';
 
 /** Where bubblewrap shows the program of `isOwnBun`. */
@@ -1418,12 +1418,16 @@ export function wrapContainedCommand(
         }));
       const variables: Record<string, string> = ownHome ? {} : { ...browserHome('/tmp') };
 
-      const questions = helper?.canMake
-        ? standIns?.answerAbout(boundGitFolders, isOfSession, unlessClosed((git, settings) => submoduleText(
+      const withSubmodules = new Set(boundGitFolders.flatMap((git) => (git.submoduleAt ? [git.path] : [])));
+      // Before Linux 5.9, all there is to know about a submodule is in the list, so the helper asks for nothing but to save settings.
+      const questions = helper?.canMove
+        ? standIns?.answerAbout(helper.canMake ? boundGitFolders : [], isOfSession, unlessClosed((git, settings) => submoduleText(
             gitFolderView(git).watched.map((one) => (one.target === git.path ? { ...one, settings: settings?.folder } : one)), settings?.mounts() ?? [],
-          )))
+          )), isOfSession && boundGitFolders.length + boundSubmodules.length > 0 ? (settings) => (settings.look() ? '' : 'again') : undefined)
         : undefined;
-      const { mounts: gitSettings, folders: settingsFolders } = standIns?.showGitSettings(helper && isOfSession ? [...boundGitFolders, ...boundSubmodules].map(({ path }) => path) : [], isOfSession && questions !== undefined)
+      const { mounts: gitSettings, folders: settingsFolders } = standIns?.showGitSettings(
+        helper && isOfSession ? [...boundGitFolders, ...boundSubmodules].map(({ path }) => path) : [], isOfSession && questions !== undefined && withSubmodules.size > 0,
+      )
         ?? { mounts: [], folders: undefined };
       const replacedFiles = new Set(gitSettings.map(({ path }) => path));
 
@@ -1496,10 +1500,9 @@ export function wrapContainedCommand(
         '--die-with-parent',
         ...(options.isolateNetwork ? ['--unshare-net'] : []),
       ];
-      const withSubmodules = new Set(boundGitFolders.flatMap((git) => (git.submoduleAt ? [git.path] : [])));
       const watched = helper?.canMove && standIns
         ? [
-            ...freeGits.flatMap((view) => view.watched),
+            ...freeGits.flatMap((view) => view.watched).map((one) => ({ ...one, settings: settingsFolders?.get(one.target) })),
             ...gitViews.flatMap((view) => view.watched).map((one) => ({ ...one, settings: settingsFolders?.get(one.target), questions: withSubmodules.has(one.target) ? questions : undefined })),
             ...standIns.watched().map((one) => (one.isInGit ? { ...one, isOfAnother: othersInGit.has(one.target), settings: settingsFolders?.get(one.target) } : one)),
           ]
@@ -1628,7 +1631,10 @@ export function wrapContainedCommand(
     const rightsBefore = rightsOfWorktrees(decided);
     if (decided.length > 0) gitCopies?.noteWorktreeRights(decided, rightsBefore);
     const gitSettings = hasHelper ? gitCopies?.copyGitSettings(writableGitFolders.map((git) => git.path)) : undefined;
-    const questions = gitCopies?.answerAbout(withSubmodules, isOfSession, unlessClosed((git, settings) => submoduleLines(git, settings?.folder)));
+    const questions = gitCopies?.answerAbout(
+      withSubmodules, isOfSession, unlessClosed((git, settings) => submoduleLines(git, settings?.folder)),
+      withSubmodules.length > 0 || gitSettings?.size ? (settings) => settings.lookAndPutRealFirst() : undefined,
+    );
     // Nothing can stand in the place of a closed file here. So what holds nothing that a command isn't told anyway stays open for
     // reading, and a Git that is started without the variables finds other settings by a script.
     const needsSettings = !hasHelper && !options.noOtherPrograms && realHome !== '';
@@ -1674,7 +1680,14 @@ export function wrapContainedCommand(
         : {}),
       ...(gitCopies ? { keepFor: (pid: number) => gitCopies.keepFor(pid) } : {}),
       ...(ownGit ? { pushes: ownGit.pushes } : {}),
-      ...(closedSettings.length > 0 ? { explain: (said: string) => explainClosedSettings(closedSettings, said) } : {}),
+      ...(closedSettings.length > 0 || ownGit
+        ? {
+            explain: (said: string) => [
+              ...explainClosedSettings(closedSettings, said),
+              ...(ownGit ? explainRefusedSettings(writableGitFolders.map(settingsFileOf), realCwd, said) : []),
+            ],
+          }
+        : {}),
     };
     if (seatbelt) {
       const seatbeltRoFiles: string[] = [];

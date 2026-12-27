@@ -7,7 +7,7 @@ import {
   parseSafeDaemonUrl,
   tellDesktopProblem,
 } from './desktop-bridge.ts';
-import { blobAsBase64 } from './safe-browser.ts';
+import { blobAsBase64 } from './file-bytes.ts';
 
 export interface DesktopInfo {
   readonly version: string;

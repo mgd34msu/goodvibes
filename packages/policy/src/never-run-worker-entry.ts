@@ -1,9 +1,14 @@
-/** The thread that reads a long command or script to its end for what is never run. No conversation may stand still meanwhile. */
-import { readToItsEnd, type LongCheck, type LongCheckAnswer } from './policy-gate-eval.ts';
+/** The thread that reads what is long about a command. No conversation may stand still meanwhile. */
+import type { Answers, Asked } from './never-run-thread.ts';
+import { readToItsEnd } from './policy-gate-eval.ts';
+import { walkForAnother } from './shell-ast/command-walk.ts';
+import { Memory } from './shell-ast/remembered.ts';
 
 declare const self: {
-  onmessage: ((event: MessageEvent<LongCheck>) => void) | null;
-  postMessage(answer: LongCheckAnswer): void;
+  onmessage: ((event: MessageEvent<Asked>) => void) | null;
+  postMessage(answer: Answers[keyof Answers]): void;
 };
 
-self.onmessage = ({ data }) => self.postMessage(readToItsEnd(data));
+const memory = new Memory();
+
+self.onmessage = ({ data }) => self.postMessage(data.kind === 'walk' ? walkForAnother(data.about, memory) : readToItsEnd(data.about, memory));

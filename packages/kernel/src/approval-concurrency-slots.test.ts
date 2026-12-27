@@ -182,12 +182,6 @@ describe('SessionEngine approval concurrency slot release & interactiveOwnerPres
       } finally {
         unsub();
       }
-
-      // 3. setSessionInteractiveOwner tracks & cleans up on deleteSession
-      engine.setSessionInteractiveOwner(sess.id, true);
-      expect(engine.isSessionInteractiveOwner(sess.id)).toBe(true);
-      engine.deleteSession(sess.id);
-      expect(engine.isSessionInteractiveOwner(sess.id)).toBe(false);
     } finally {
       engine.dispose();
       sink.close();

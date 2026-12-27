@@ -3,6 +3,7 @@
  *
  * Re-exports 100% of the tokenizer API decomposed into cohesive submodules:
  * - `./quoting.ts` — keyword/operator constants, ANSI-C & heredoc quoting, line continuations
+ * - `./here-documents.ts` — where here-documents end, and where they do in other shells
  * - `./delimiters.ts` — balanced delimiter matchers & named-FD redirect helpers
  * - `./substitutions.ts` — embedded substitution, arithmetic, array-subscript & transform extractors
  * - `./braces-and-globs.ts` — brace expansion & POSIX glob matching
@@ -52,6 +53,7 @@ export {
 } from './braces-and-globs.ts';
 
 export {
+  otherReadings,
   parseShellWord,
   tokenizeShell,
   type ShellToken,

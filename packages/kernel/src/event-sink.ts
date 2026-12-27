@@ -245,8 +245,8 @@ export interface EventSinkOptions {
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   /** What clients are told the service is called. */
   readonly serviceId?: string | undefined;
-  /** And the computer it runs on. */
-  readonly computerName?: string | undefined;
+  /** And the computer it runs on. A person can give it another name at any time. */
+  readonly computerName?: (() => string) | undefined;
 }
 
 export interface EventSinkDiagnostics {
@@ -290,6 +290,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private readonly checkpointFullfsync: boolean;
   private integrityWarning: string | null = null;
   private isToBeChecked = false;
+  /** The run before did not close the file: it was not stopped, but crashed. */
+  readonly hasCrashedBefore: boolean;
   private runtimeEpoch = 0;
   private fts5Enabled = false;
   private retentionPolicy: EventRetentionPolicy;
@@ -313,7 +315,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private failedModules: FailedModule[] = [];
   private endsAfter: string | undefined;
   readonly serviceId: string | undefined;
-  private readonly computerName: string | undefined;
+  readonly computerName: () => string | undefined;
   /** The secrets agents wait for. The wait doesn't outlive the service, so nothing of it is stored. */
   private readonly openSecretPrompts = new Map<string, OneUseSecretPromptRecord>();
   private eventsSincePrune = 0;
@@ -336,7 +338,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.dataDir = options?.dataDir ?? (dbPath !== ':memory:' ? dirname(dbPath) : undefined);
     this.secretValuesProvider = options?.secretValuesProvider;
     this.serviceId = options?.serviceId;
-    this.computerName = options?.computerName;
+    this.computerName = options?.computerName ?? (() => undefined);
     this.retentionPolicy = options?.retentionPolicy
       ? normalizeEventRetentionPolicy(options.retentionPolicy, this.dataDir)
       : DEFAULT_EVENT_RETENTION_POLICY;
@@ -394,7 +396,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.db.exec(`PRAGMA synchronous = ${this.synchronousMode};`);
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.initSchema();
-    this.isToBeChecked = dbAlreadyExists && !wasClosedAtTheEnd(this.db);
+    this.hasCrashedBefore = dbAlreadyExists && !wasClosedAtTheEnd(this.db);
+    this.isToBeChecked = this.hasCrashedBefore;
     this.bumpRuntimeEpoch();
     this.initFts5();
     const isRead = dbPath !== ':memory:' && this.journalMode === 'wal';
@@ -2377,11 +2380,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.db.query<RawSessionRow, []>('SELECT * FROM sessions ORDER BY updated_at DESC, created_at DESC, id').all().map((r) => rowToSession(r, wsBySession.get(r.id)));
   }
 
-  /** Those of these sessions that were deleted. The others are there, or never were. */
-  deletedSessions(sessionIds: readonly string[]): string[] {
-    return this.db.query<{ id: string }, [string]>(
-      'SELECT id FROM deleted_sessions WHERE id IN (SELECT value FROM json_each(?)) AND id NOT IN (SELECT id FROM sessions)',
-    ).all(JSON.stringify(sessionIds)).map(({ id }) => id);
+  /** Those of these sessions that are not here: the ones that are known to be deleted, and the ones that nothing is known of. */
+  missingSessions(sessionIds: readonly string[]): { readonly deleted: readonly string[]; readonly unknown: readonly string[] } {
+    const missing = this.db.query<{ id: string; was_deleted: number }, [string]>(`
+      SELECT value AS id, EXISTS (SELECT 1 FROM deleted_sessions WHERE id = value) AS was_deleted
+      FROM json_each(?) WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id = value)
+    `).all(JSON.stringify(sessionIds));
+    const those = (wasDeleted: number): string[] => missing.flatMap(({ id, was_deleted }) => (was_deleted === wasDeleted ? [id] : []));
+    return { deleted: those(1), unknown: those(0) };
   }
 
   getSession(id: string): SessionRecord | undefined {
@@ -2882,7 +2888,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return {
       cursor: this.getCurrentSeq(),
       serviceId: this.serviceId,
-      computerName: this.computerName,
+      computerName: this.computerName(),
       permissionMode,
       autonomyLevel,
       defaultDriver: this.getSetting<DriverId>('drivers.default', 'native'),
@@ -3052,7 +3058,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       return {
         ...data,
         serviceId: this.serviceId,
-        computerName: this.computerName,
+        computerName: this.computerName(),
         drivers: this.driverStatuses,
         previews: this.previewTargets,
         secretPrompts: [...this.openSecretPrompts.values()],

@@ -5,7 +5,7 @@ import {
   TAILSCALE_MODULE, TAILSCALE_WORDS as WORDS,
   type TailscaleNetwork, type TailscaleOpening, type TailscaleOpenings,
 } from '@goodvibes/client-runtime/tailscale';
-import { safeCopyText } from '../lib/safe-browser.ts';
+import { safeCopyText } from '../lib/copy-text.ts';
 import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';

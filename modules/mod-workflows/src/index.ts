@@ -2781,6 +2781,21 @@ export class WorkflowEngine {
     return steps.flatMap((s) => (s.kind === 'tool' && s.toolName && !over.has(s.id) ? [s.toolName] : []));
   }
 
+  private interruptedRunIds(): string[] {
+    if (!this.db) return this.runs.filter((r) => r.status === 'interrupted').map((r) => r.runId);
+    return this.db.query<{ run_id: string }, []>(
+      "SELECT run_id FROM mod_workflow_runs WHERE status = 'interrupted' ORDER BY started_at ASC, rowid ASC",
+    ).all().map((r) => r.run_id);
+  }
+
+  /** Whether a step goes on by itself in this session, whose reply a restart cut off. */
+  goesOnIn(sessionId: string): boolean {
+    if (this.disposed) return false;
+    return this.interruptedRunIds().some((runId) => (
+      this.getRunDetail(runId, false)?.results.some((step) => step.status === 'pending' && step.sessionId === sessionId)
+    ));
+  }
+
   /**
    * Resume all interrupted runs side by side, each from the first unfinished DAG frontier using persisted checkpoints.
    * `ready` settles once the tools a run still needs are there.
@@ -2792,19 +2807,14 @@ export class WorkflowEngine {
   ): Promise<WorkflowRunRecord[]> {
     if (this.disposed) return [];
     this.loadFromDb();
-    const interrupted = (): string[] => (this.db
-      ? this.db.query<{ run_id: string }, []>(
-          "SELECT run_id FROM mod_workflow_runs WHERE status = 'interrupted' ORDER BY started_at ASC, rowid ASC",
-        ).all().map((r) => r.run_id)
-      : this.runs.filter((r) => r.status === 'interrupted').map((r) => r.runId));
     if (this.db) {
       const { db } = this;
       onceAfterImport(db, 'workflows', () => {
-        for (const runId of interrupted()) this.markInterruptedRunFailed(runId, AT_WORK_IN_BACKUP);
+        for (const runId of this.interruptedRunIds()) this.markInterruptedRunFailed(runId, AT_WORK_IN_BACKUP);
         db.query('UPDATE mod_workflow_runs SET awaited = 0 WHERE awaited = 1').run();
       });
     }
-    const interruptedIds = interrupted();
+    const interruptedIds = this.interruptedRunIds();
 
     const resumeOne = async (runId: string): Promise<WorkflowRunRecord | null> => {
       if (ready) {

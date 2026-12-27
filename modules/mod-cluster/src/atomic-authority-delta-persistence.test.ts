@@ -220,6 +220,7 @@ describe('single atomic persistence in applySignedAuthorityDelta', () => {
     const charlie = new ClusterGroupRuntime({
       db: dbCharlie,
       nodeId: 'charlie',
+      label: 'Charlie',
       clock,
       secretStore: vaultCharlie.store,
       transport: txCharlie.transport,
@@ -227,6 +228,7 @@ describe('single atomic persistence in applySignedAuthorityDelta', () => {
     const bob1 = new ClusterGroupRuntime({
       db: dbBob1,
       nodeId: 'bob',
+      label: 'Bob-K1',
       clock,
       secretStore: storeBob1,
       transport: txBob1.transport,
@@ -234,6 +236,7 @@ describe('single atomic persistence in applySignedAuthorityDelta', () => {
     const bob2 = new ClusterGroupRuntime({
       db: dbBob2,
       nodeId: 'bob',
+      label: 'Bob-K2',
       clock,
       secretStore: storeBob2,
       transport: txBob2.transport,
@@ -679,6 +682,7 @@ describe('single atomic persistence in applySignedAuthorityDelta', () => {
       const charlie = new ClusterGroupRuntime({
         db: dbCharlie,
         nodeId: 'charlie',
+        label: 'Charlie',
         clock,
         secretStore: storeCharlie,
         transport: txCharlie.transport,
@@ -686,6 +690,7 @@ describe('single atomic persistence in applySignedAuthorityDelta', () => {
       const bob2 = new ClusterGroupRuntime({
         db: dbBob2,
         nodeId: 'bob',
+        label: 'Bob-K2',
         clock,
         secretStore: storeBob2,
         transport: txBob2.transport,

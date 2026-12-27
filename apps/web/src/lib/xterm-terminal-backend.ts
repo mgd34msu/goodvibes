@@ -47,11 +47,11 @@ class XtermTerminalBackend implements TerminalBackend {
   }
 
   get cols(): number {
-    return Math.max(20, this.term.cols);
+    return this.term.cols;
   }
 
   get rows(): number {
-    return Math.max(8, this.term.rows);
+    return this.term.rows;
   }
 
   open(host: HTMLElement): void {

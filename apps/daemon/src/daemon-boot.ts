@@ -40,6 +40,7 @@ import {
   FleetCoordinator,
   takesNoMessages,
   type FleetRemoteControlHandler,
+  type RunningProgram,
 } from '@goodvibes/fleet';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import { isAcpAgentAllowed, type ExposureTracker, type ManagedPolicy, type PolicyGate } from '@goodvibes/policy';
@@ -452,8 +453,14 @@ export interface SessionProvenanceTracker {
   readonly deleteSessionProvenance: (sessionId: string) => void;
   readonly markDelegatedChild: (sessionId: string, depth: number) => void;
   readonly releaseDelegatedChild: (sessionId: string) => void;
+  /** An agent of `parentSessionId` or a copy of it is answered by the user when that one is. */
   readonly markTriggerOrigin: (sessionId: string, parentSessionId?: string) => void;
   readonly isTriggerOrigin: (sessionId: string) => boolean;
+  /** The user started the workflow this session works for, so what it asks goes to them although no person began it. */
+  readonly markAnsweredByUser: (sessionId: string) => void;
+  readonly isAnsweredByUser: (sessionId: string) => boolean;
+  /** Whether nobody can be asked anything in this session. */
+  readonly isUnattended: (sessionId: string) => boolean;
   /** Whether a schedule, a trigger, a workflow or an agent began the session, and not a person, here or in a channel. */
   readonly worksByItself: (sessionId: string) => boolean;
   /** Settles when the reply that a trigger began in this session has ended. */
@@ -472,6 +479,7 @@ export function createSessionProvenanceTracker(deps: {
   const delegatedChildSessions = new Set<string>();
   const delegationDepth = new Map<string, number>();
   const triggerOriginSessions = new Set<string>();
+  const answeredByUser = new Set<string>();
   /** What is to be told when a reply that a trigger began has ended, by its session. */
   const triggerReplies = new Map<string, () => void>();
 
@@ -484,14 +492,16 @@ export function createSessionProvenanceTracker(deps: {
     is_trigger_origin: number;
     is_delegated_child: number;
     delegation_depth: number;
+    is_answered_by_user: number;
   }, []>(
-    'SELECT session_id, is_trigger_origin, is_delegated_child, delegation_depth FROM daemon_session_provenance',
+    'SELECT session_id, is_trigger_origin, is_delegated_child, delegation_depth, is_answered_by_user FROM daemon_session_provenance',
   ).all()) {
     const existingSess = sink.getSession(row.session_id);
     if (!existingSess) continue;
     if (row.is_trigger_origin === 1) {
       triggerOriginSessions.add(row.session_id);
     }
+    if (row.is_answered_by_user === 1) answeredByUser.add(row.session_id);
     if (row.delegation_depth > 0) {
       delegationDepth.set(row.session_id, row.delegation_depth);
     }
@@ -510,6 +520,7 @@ export function createSessionProvenanceTracker(deps: {
       readonly isTriggerOrigin?: boolean | undefined;
       readonly isDelegatedChild?: boolean | undefined;
       readonly delegationDepth?: number | undefined;
+      readonly isAnsweredByUser?: boolean | undefined;
     },
   ): void => {
     if (live.daemonStopped || sink.isClosed()) return;
@@ -518,8 +529,9 @@ export function createSessionProvenanceTracker(deps: {
         is_trigger_origin: number;
         is_delegated_child: number;
         delegation_depth: number;
+        is_answered_by_user: number;
       }, [string]>(
-        'SELECT is_trigger_origin, is_delegated_child, delegation_depth FROM daemon_session_provenance WHERE session_id = ?',
+        'SELECT is_trigger_origin, is_delegated_child, delegation_depth, is_answered_by_user FROM daemon_session_provenance WHERE session_id = ?',
       ).get(sessionId);
       const nextTrigger = patch.isTriggerOrigin !== undefined
         ? (patch.isTriggerOrigin ? 1 : 0)
@@ -530,21 +542,26 @@ export function createSessionProvenanceTracker(deps: {
       const nextDepth = patch.delegationDepth !== undefined
         ? Math.max(0, Math.floor(patch.delegationDepth))
         : (existing?.delegation_depth ?? (delegationDepth.get(sessionId) ?? 0));
+      const nextAnswered = patch.isAnsweredByUser !== undefined
+        ? (patch.isAnsweredByUser ? 1 : 0)
+        : (existing?.is_answered_by_user ?? (answeredByUser.has(sessionId) ? 1 : 0));
       sink.db.query(
-        `INSERT INTO daemon_session_provenance (session_id, is_trigger_origin, is_delegated_child, delegation_depth, updated_at)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO daemon_session_provenance (session_id, is_trigger_origin, is_delegated_child, delegation_depth, is_answered_by_user, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(session_id) DO UPDATE SET
            is_trigger_origin = excluded.is_trigger_origin,
            is_delegated_child = excluded.is_delegated_child,
            delegation_depth = excluded.delegation_depth,
+           is_answered_by_user = excluded.is_answered_by_user,
            updated_at = excluded.updated_at`,
-      ).run(sessionId, nextTrigger, nextDelegated, nextDepth, Date.now());
+      ).run(sessionId, nextTrigger, nextDelegated, nextDepth, nextAnswered, Date.now());
     } catch {
       // Non-fatal if DB closed during shutdown
     }
   };
 
   const deleteSessionProvenance = (sessionId: string): void => {
+    answeredByUser.delete(sessionId);
     if (live.daemonStopped || sink.isClosed()) return;
     try {
       sink.db.query('DELETE FROM daemon_session_provenance WHERE session_id = ?').run(sessionId);
@@ -566,7 +583,9 @@ export function createSessionProvenanceTracker(deps: {
 
   const markTriggerOrigin = (sessionId: string, parentSessionId?: string): void => {
     triggerOriginSessions.add(sessionId);
-    persistSessionProvenance(sessionId, { isTriggerOrigin: true });
+    const isAnswered = parentSessionId !== undefined && answeredByUser.has(parentSessionId);
+    if (isAnswered) answeredByUser.add(sessionId);
+    persistSessionProvenance(sessionId, { isTriggerOrigin: true, ...(isAnswered ? { isAnsweredByUser: true } : {}) });
     if (live.triggersEngine) {
       try {
         live.triggersEngine.markTriggerOriginSession(sessionId, {
@@ -590,6 +609,11 @@ export function createSessionProvenanceTracker(deps: {
     return false;
   };
 
+  const markAnsweredByUser = (sessionId: string): void => {
+    answeredByUser.add(sessionId);
+    persistSessionProvenance(sessionId, { isAnsweredByUser: true });
+  };
+
   const whenTriggerReplyEnded = (sessionId: string): Promise<void> => new Promise((ended) => { triggerReplies.set(sessionId, ended); });
 
   const triggerReplyEnded = (sessionId: string): void => {
@@ -607,6 +631,9 @@ export function createSessionProvenanceTracker(deps: {
     releaseDelegatedChild,
     markTriggerOrigin,
     isTriggerOrigin,
+    markAnsweredByUser,
+    isAnsweredByUser: (sessionId) => answeredByUser.has(sessionId),
+    isUnattended: (sessionId) => !answeredByUser.has(sessionId) && isTriggerOrigin(sessionId),
     worksByItself: (sessionId) => delegationDepth.has(sessionId) || (isTriggerOrigin(sessionId) && !hasOtherParty(sessionId)),
     whenTriggerReplyEnded,
     triggerReplyEnded,
@@ -1238,7 +1265,7 @@ export function createDaemonFleetCoordinator(deps: {
     if (live.daemonStopped || sink.isClosed() || process.env['GOODVIBES_TEST_ISOLATED'] === '1') return;
     if (process.platform !== 'linux') return;
     try {
-      const lines: string[] = [];
+      const running: RunningProgram[] = [];
       const parents = new Map<number, number>();
       for (const entry of readdirSync('/proc')) {
         if (!/^\d+$/.test(entry)) continue;
@@ -1249,9 +1276,7 @@ export function createDaemonFleetCoordinator(deps: {
           const stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
           const parent = Number.parseInt(stat.slice(stat.lastIndexOf(')') + 1).trim().split(' ')[1] ?? '', 10);
           if (Number.isFinite(parent)) parents.set(pid, parent);
-          const raw = readFileSync(`/proc/${entry}/cmdline`, 'utf8');
-          const cmd = raw.replace(/\0+/g, ' ').trim();
-          if (cmd) lines.push(`${pid} ${cmd}`);
+          running.push({ pid, parent, args: readFileSync(`/proc/${entry}/cmdline`, 'utf8').split('\0') });
         } catch {
           // Process exited or unreadable
         }
@@ -1269,8 +1294,7 @@ export function createDaemonFleetCoordinator(deps: {
           for (const member of chain) own.add(member);
         }
       }
-      const observed = detectObservedExternalProcesses(lines.join('\n'), own);
-      fleet.syncObservedExternalProcesses(observed);
+      fleet.syncObservedExternalProcesses(detectObservedExternalProcesses(running, own));
     } catch {
       // Best-effort process observation
     }

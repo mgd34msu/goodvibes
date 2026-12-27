@@ -1,7 +1,7 @@
 import { accessSync, closeSync, constants, existsSync, lstatSync, openSync, readlinkSync, readSync, statSync } from 'node:fs';
 import { firstChars } from '@goodvibes/contracts';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { isCaseInsensitivePlatform, resolvePathThroughSymlinks as throughSymlinks } from '@goodvibes/sandbox';
+import { isCaseInsensitivePlatform, resolvePathThroughSymlinks as throughSymlinks, withSlashes } from '@goodvibes/sandbox';
 import {
   DOES_TOO_MUCH,
   fileChangedBefore,
@@ -37,7 +37,8 @@ import {
   SORT_SHORT_VALUE_CHARS,
 } from './option-flag-specs.ts';
 import type { ShellNode, ShellRedirect } from './parser.ts';
-import { remembered, remembering, type Memory } from './remembered.ts';
+import { lookAtDisk } from './on-disk.ts';
+import { remembered } from './remembered.ts';
 import { withTemporaryFolders } from './temporary-folder.ts';
 import {
   extractCompoundArraySubscripts,
@@ -65,6 +66,9 @@ import {
   type WalkState,
 } from './walk-types.ts';
 
+/** To parse so many characters of a script takes about as long as one step through it. */
+const CHARS_A_STEP = 25;
+
 const MAX_SYMLINK_HOPS = 40;
 /** Nothing with a longer path or name can be there. */
 const MAX_PATH_CHARS = 4096;
@@ -80,21 +84,23 @@ export function resolvePathFollowSymlinks(baseDir: string, rawPath: string): str
   return remembered(`followed from ${baseDir}`, rawPath, () => followSymlinks(baseDir, rawPath));
 }
 
+const lookForLink = lookAtDisk('link at', (path) => {
+  try {
+    const found = lstatSync(path, { throwIfNoEntry: false });
+    return !found ? null : found.isSymbolicLink() ? withSlashes(readlinkSync(path)) : false;
+  } catch {
+    return null;
+  }
+});
+
 /** Where the link leads that stands there. False: something else does. Null: nothing, or it can't be looked at, and then nothing below it can. */
 function linkAt(path: string): string | false | null {
   if (path.length > MAX_PATH_CHARS || path.length - path.lastIndexOf('/') > MAX_NAME_CHARS + 1) return null;
-  return remembered('link at', path, () => {
-    try {
-      const found = lstatSync(path, { throwIfNoEntry: false });
-      return !found ? null : found.isSymbolicLink() ? readlinkSync(path).replace(/\\/g, '/') : false;
-    } catch {
-      return null;
-    }
-  });
+  return lookForLink(path);
 }
 
 function followSymlinks(baseDir: string, rawPath: string): string {
-  const cleaned = rawPath.replace(/\\/g, '/');
+  const cleaned = withSlashes(rawPath);
   const isAbs = cleaned.startsWith('/');
   let current: string;
   if (isAbs) {
@@ -140,9 +146,7 @@ function followSymlinks(baseDir: string, rawPath: string): string {
 const segmentsFromTheEnd = (path: string): string[] => path.split('/').filter((seg) => seg.length > 0 && seg !== '.').reverse();
 
 /** The same path with every link in it followed, as the system does it. */
-export function realPathOf(path: string): string {
-  return remembered('real path of', path, () => realPathInFolder(path) ?? throughSymlinks(path));
-}
+export const realPathOf: (path: string) => string = lookAtDisk('real path of', (path) => realPathInFolder(path) ?? throughSymlinks(path));
 
 /** From what is known of its folder, which most names of a command share. Nothing where the system has to be asked for the whole path. */
 function realPathInFolder(path: string): string | undefined {
@@ -155,23 +159,13 @@ function realPathInFolder(path: string): string | undefined {
   return canBeGoneInto(folder) && real.startsWith('/') && typeof linkAt(real) !== 'string' ? real : undefined;
 }
 
-function canBeGoneInto(folder: string): boolean {
-  return remembered('can be gone into', folder, () => {
-    try { accessSync(folder, constants.X_OK); return true; } catch { return !existsSync(folder); }
-  });
-}
+const canBeGoneInto = lookAtDisk('can be gone into', (folder) => {
+  try { accessSync(folder, constants.X_OK); return true; } catch { return !existsSync(folder); }
+});
 
-/** What was asked of the disk, by the name under which it is remembered. */
-const OF_THE_DISK = { 'link at': linkAt, 'can be gone into': canBeGoneInto, 'real path of': realPathOf };
-const DISK_QUESTIONS = ['link at', 'can be gone into', 'real path of'] as const;
-export type OnDisk = ReadonlyArray<readonly [question: (typeof DISK_QUESTIONS)[number], path: string, answer: unknown]>;
-
-export const foundOnDisk = (memory: Memory): OnDisk =>
-  DISK_QUESTIONS.flatMap((question) => [...memory.get(question) ?? []].map(([path, answer]) => [question, path, answer] as const));
-
-/** Whether all of it is still the same. */
-export const isStillOnDisk = (found: OnDisk): boolean =>
-  remembering(() => found.every(([question, path, answer]) => OF_THE_DISK[question](path) === answer), new Map());
+const isFolder = lookAtDisk('is a folder', (path) => {
+  try { return statSync(path).isDirectory(); } catch { return false; }
+});
 
 type ShellPathClassification =
   | { readonly kind: 'home'; readonly resolved: string }
@@ -278,6 +272,9 @@ export function readLocalScriptBounded(
     };
   }
 }
+
+/** `at` is the most bytes that it may have, a space, and its path. */
+const lookAtScript = lookAtDisk('script', (at) => readLocalScriptBounded(at.slice(at.indexOf(' ') + 1), Number.parseInt(at, 10)));
 
 /** A script as a shell carries it out, which passes over zero bytes: up to so many bytes of it. Nothing for a program of the machine. */
 export function readScriptAsRun(filePath: string, maxBytes: number): string | undefined {
@@ -1815,9 +1812,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       markOpaque: () => { targetState.opaqueWrite = true; },
       resolveDirWord,
       resolveDirPath,
-      isExistingDir: (resolvedPath) => remembered('is a folder', resolvedPath, () => {
-        try { return statSync(resolvedPath).isDirectory(); } catch { return false; }
-      }),
+      isExistingDir: isFolder,
     });
   };
 
@@ -2194,7 +2189,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       visitedScripts.set(visitKey, knownFolders);
     }
     ctx.totalScriptReads += 1;
-    const readRes = readLocalScriptBounded(resolved, maxScriptBytes);
+    const readRes = lookAtScript(`${maxScriptBytes} ${resolved}`);
     if (!readRes.ok) {
       if (propagateCwd) { markOpaqueControlFlow(state); state.mutations += 1; }
       if (readRes.tooLarge !== undefined) {
@@ -2216,6 +2211,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       ? 'shell'
       : (forcedLanguage ?? detectScriptLanguage(resolved, readRes.content));
     if (lang === 'shell') {
+      ctx.noteWork(readRes.content.length / CHARS_A_STEP);
       activeScripts.add(resolved);
       try {
         const prevExited = state.exitedEarly;

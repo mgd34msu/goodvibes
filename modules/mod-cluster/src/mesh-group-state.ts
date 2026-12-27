@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { isCalledAfter, isSameName, ownNameBeside } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CLUSTER_MESH_MIGRATIONS } from './migrations.ts';
@@ -68,6 +69,7 @@ import {
   secretsMatch,
   signWithIdentity,
 } from './group-crypto.ts';
+import { hostNameIn, machineNamePath, withOwnNames, type GivenName } from './machine-names.ts';
 import {
   canonicalJson,
   ClusterKeyring,
@@ -958,12 +960,9 @@ export abstract class ClusterGroupStateBase {
         ? localEntry.state.version
         : null;
     const isVersionCurrent = attestedVersion !== null && compareVersions(this.version, attestedVersion) <= 0;
-    // A name typed in when this machine was added to the group stays.
-    const shownLabel = localEntry.state.label;
-    const label = typeof shownLabel === 'string' && shownLabel.trim() && shownLabel !== this.nodeId && shownLabel !== this.formerLabel
-      ? shownLabel
-      : this.label;
-    if (isVersionCurrent && label === shownLabel) {
+    const hostName = typeof localEntry.state.hostName === 'string' ? localEntry.state.hostName : this.formerLabel ?? this.label;
+    const label = this.ownNameIn(localEntry, hostName);
+    if (isVersionCurrent && label === localEntry.state.label && hostName === this.label) {
       return;
     }
     if (localEntry.revision >= Number.MAX_SAFE_INTEGER) {
@@ -978,6 +977,7 @@ export abstract class ClusterGroupStateBase {
         ...localEntry.state,
         nodeId: this.nodeId,
         label,
+        hostName: this.label,
         version: isVersionCurrent ? attestedVersion : this.version,
         identityPublicPem: this.material.nodeKeys.identityPublicPem,
         agreementPublicPem: this.material.nodeKeys.agreementPublicPem,
@@ -996,6 +996,49 @@ export abstract class ClusterGroupStateBase {
     } else {
       this.pendingLocalVersionBroadcast = true;
     }
+  }
+
+  /**
+   * What this machine stands in the group as, apart from a name the person has given it. That changes with the name of the
+   * computer, and when another machine has the name already; one that was typed in as it was let in stays.
+   */
+  private ownNameIn({ state: { label } }: AuthorityEntry, hostName: string): string {
+    if (typeof label !== 'string' || !label.trim() || label === this.nodeId || (hostName !== this.label && isCalledAfter(hostName, label))) {
+      return ownNameBeside(this.label, this.namesOfOthers(this.nodeId));
+    }
+    return this.givenName(this.nodeId) ? label : this.name;
+  }
+
+  /** What this machine is called: in its group, or after its computer while it is in none. */
+  get name(): string {
+    return this.nameAmong(this.isMemberRevoked(this.nodeId) ? [] : this.listMembers());
+  }
+
+  private nameAmong(members: readonly ClusterMemberView[]): string {
+    return members.find(({ nodeId, revoked }) => nodeId === this.nodeId && !revoked)?.label ?? this.label;
+  }
+
+  /** What a machine that is let in is called: as before, if it was in the group and that name is free. */
+  protected nameOnLettingIn(nodeId: string, hostName: string): string {
+    const others = this.namesOfOthers(nodeId);
+    const former = this.authority && this.listMembersFrom(this.authority).find((member) => member.nodeId === nodeId);
+    return former && former.hostName === hostName && !others.some((name) => isSameName(name, former.label))
+      ? former.label
+      : ownNameBeside(hostName, others);
+  }
+
+  /** What the other machines that are in the group are called now, and what they were called before the person named them. */
+  protected namesOfOthers(nodeId: string): string[] {
+    const stored = this.authority ? this.listMembersFrom(this.authority) : [];
+    return [...this.listMembers(), ...stored].filter((other) => !other.revoked && other.nodeId !== nodeId).map(({ label }) => label);
+  }
+
+  /** The name the person has given a machine, on any machine of the group. */
+  givenName(nodeId: string): GivenName | undefined {
+    const path = machineNamePath(nodeId);
+    const setting = this.heldEdits.get(path) ?? this.configState.entries[path];
+    if (!setting || setting.deleted || typeof setting.value !== 'string' || !setting.value.trim()) return undefined;
+    return { name: setting.value, givenAt: 'queuedAt' in setting ? setting.queuedAt : setting.updatedAt };
   }
 
   protected initElection(): void {
@@ -1801,7 +1844,7 @@ export abstract class ClusterGroupStateBase {
       inGroup: this.material !== null && !isRemoved,
       ...(isRemoved ? { removedFrom: this.material?.groupName } : {}),
       nodeId: this.nodeId,
-      label: this.label,
+      label: this.nameAmong(isRemoved ? [] : members),
       version: this.version,
       groupId: this.material?.groupId ?? null,
       groupName: this.material?.groupName ?? null,
@@ -1887,6 +1930,7 @@ export abstract class ClusterGroupStateBase {
       out.push({
         nodeId: logicalNodeId,
         label: typeof entry.state.label === 'string' ? entry.state.label : logicalNodeId,
+        hostName: hostNameIn(entry.state) ?? logicalNodeId,
         version: typeof entry.state.version === 'string' ? entry.state.version : '0.0.0',
         identityPublicPem: typeof entry.state.identityPublicPem === 'string' ? entry.state.identityPublicPem : '',
         agreementPublicPem: typeof entry.state.agreementPublicPem === 'string' ? entry.state.agreementPublicPem : '',
@@ -1899,7 +1943,7 @@ export abstract class ClusterGroupStateBase {
 
   listMembers(): ClusterMemberView[] {
     if (!this.authority) return [];
-    return this.listMembersFrom(this.authority);
+    return withOwnNames(this.listMembersFrom(this.authority), (nodeId) => this.givenName(nodeId));
   }
 
   protected listActiveAgreementMembersFrom(doc: AuthorityDocument): Array<{ readonly nodeId: string; readonly agreementPublicPem: string }> {

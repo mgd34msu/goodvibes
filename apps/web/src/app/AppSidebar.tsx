@@ -182,13 +182,15 @@ const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionR
   const tappedOpenAt = useRef(-Infinity);
   /** A name that could not be saved comes back with its row, for example after filtering. It must not take the focus then. */
   const isNamedHere = useRef(false);
+  /** A key on a button makes a click as well: that one has no number. */
+  const isTap = (e: MouseEvent): boolean => pressedBy.current === 'touch' && e.detail > 0;
   const openChat = (e: MouseEvent): void => {
-    if (pressedBy.current === 'touch') tappedOpenAt.current = e.timeStamp;
+    if (isTap(e)) tappedOpenAt.current = e.timeStamp;
     onSelectSession(s.id);
   };
   /** A finger presses a button of the open chat only, and not with the second tap that opened it. */
   const handleActionTap = (e: MouseEvent): void => {
-    if (pressedBy.current !== 'touch') return;
+    if (!isTap(e)) return;
     if (isActive && e.timeStamp - tappedOpenAt.current > DOUBLE_TAP_MS) return;
     e.stopPropagation();
     if (!isActive) openChat(e);

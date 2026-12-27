@@ -8,6 +8,7 @@ import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
 import { expandShellBraces, type NumberRange } from './braces-and-globs.ts';
+import { lookAtDisk } from './on-disk.ts';
 import { remembered } from './remembered.ts';
 import { resolvePathFollowSymlinks } from './walk-paths.ts';
 
@@ -110,7 +111,7 @@ function numbersThatMatter(range: NumberRange, front: string, back: string, { cw
 }
 
 /** What stands in a folder and could be meant by a number: links, and other folders. */
-const entriesOf = (folder: string): ReadonlyArray<{ readonly name: string; readonly isLink: boolean }> => remembered('entries with numbers', folder, () => {
+const entriesOf = lookAtDisk('entries with numbers', (folder): ReadonlyArray<{ readonly name: string; readonly isLink: boolean }> => {
   try {
     return readdirSync(folder, { withFileTypes: true })
       .filter((entry) => /\d/.test(entry.name) && (entry.isSymbolicLink() || entry.isDirectory()))

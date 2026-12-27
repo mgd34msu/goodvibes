@@ -34,6 +34,7 @@ import {
   findParamExpansionClose,
   isNoForkCmdSubStart,
   lineContinuationLength,
+  otherReadings,
   parseShellWord,
   skipLineContinuations,
   type ShellWord,
@@ -75,7 +76,9 @@ import {
   type WalkState,
 } from './walk-types.ts';
 import { createPathWalkHelpers } from './walk-paths.ts';
-import { remembered } from './remembered.ts';
+import { foundOnDisk, lookAtDisk, type OnDisk } from './on-disk.ts';
+import { isInHaste, remembered, remembering, type Memory } from './remembered.ts';
+import type { KnownFolders } from './temporary-folder.ts';
 import {
   createWrapperHelpers,
   handleWrapperSpec,
@@ -109,6 +112,10 @@ export {
   matchParallelOption,
 } from './walk-wrappers.ts';
 
+const canBeEntered = lookAtDisk('can be entered', (folder) => {
+  try { accessSync(`${folder}/.`, constants.X_OK); return true; } catch { return false; }
+});
+
 /**
  * Walk every program executed by a shell command string through AST parsing,
  * wrapper unwrapping, nested `-c`/`eval`/`$(...)`/backtick/`find -exec`/`parallel` expansion,
@@ -119,44 +126,111 @@ export function walkShellCommand(
   options: CommandWalkOptions,
   visitor?: CommandWalkVisitor,
 ): CommandWalkSummary {
-  const { cwd, env, maxDepth, isToItsEnd, names } = options;
-  // The same command is asked about again and again while it is judged.
-  const question = JSON.stringify(['walk', cwd, env?.['HOME'], Boolean(env?.['CDPATH']), maxDepth, isToItsEnd, names]);
-  const walks = remembered<Walk[]>(question, command, () => []);
-  let walk = walks.find(({ isAboutScripts, options: { readScripts, knownFolders, maxScriptBytes } }) => !isAboutScripts
-    || (readScripts === options.readScripts && knownFolders === options.knownFolders && maxScriptBytes === options.maxScriptBytes));
+  const own = { ...options, env: { HOME: homeOf(options), CDPATH: options.env?.['CDPATH'] } };
+  const known = walksOf(command, own);
+  let walk = known.find(({ of, walk: { isAboutScripts, usesFolders } }) => !isAboutScripts
+    || (of.readScripts === own.readScripts && of.maxScriptBytes === own.maxScriptBytes && (of.knownFolders === own.knownFolders || (of.knownFolders && !usesFolders))))?.walk;
   if (!walk) {
-    walk = walkOnce(command, options);
-    walks.push(walk);
+    walk = walkOnce(command, own);
+    known.push({ of: own, walk });
   }
-  if (visitor) for (const tell of walk.told) tell(visitor);
+  if (visitor) for (const each of walk.told) tell(visitor, each);
   return walk.summary;
 }
 
+const homeOf = ({ env }: CommandWalkOptions): string => env?.['HOME']?.trim() || homedir();
+
+/** The walks through this command so far, each with who asked for it. The same command is asked about again and again while it is judged. */
+function walksOf(command: string, options: CommandWalkOptions): Array<{ readonly of: CommandWalkOptions; readonly walk: Walk }> {
+  const { cwd, env, maxDepth, isToItsEnd, names } = options;
+  const question = JSON.stringify(['walk', cwd, homeOf(options), Boolean(env?.['CDPATH']), maxDepth, isToItsEnd, names]);
+  return remembered<ReturnType<typeof walksOf>>(question, command, () => []);
+}
+
+/** What a visitor is told. */
+type Told = {
+  readonly [K in keyof CommandWalkVisitor]-?: readonly [on: K, ...about: Parameters<Required<CommandWalkVisitor>[K]>];
+}[keyof CommandWalkVisitor];
+
+function tell(visitor: CommandWalkVisitor, told: Told): void {
+  switch (told[0]) {
+    case 'onProgram': return visitor.onProgram?.(told[1]);
+    case 'onCode': return visitor.onCode?.(told[1]);
+    case 'onStdinCode': return visitor.onStdinCode?.(told[1]);
+    case 'onUnread': return visitor.onUnread?.(told[1]);
+    case 'onLeftOut': return visitor.onLeftOut?.(told[1]);
+    case 'onScriptTooLarge': return visitor.onScriptTooLarge?.(told[1], told[2]);
+    case 'onTooDeep': return visitor.onTooDeep?.(told[1]);
+  }
+}
+
+/** What came of a walk. It can be sent from one thread to another. */
 interface Walk {
-  readonly options: CommandWalkOptions;
   readonly summary: CommandWalkSummary;
-  /** What a visitor is told, in its order. */
-  readonly told: ReadonlyArray<(visitor: CommandWalkVisitor) => void>;
+  /** In its order. */
+  readonly told: readonly Told[];
   readonly isAboutScripts: boolean;
+  /** Whether it asked for the folders for temporary files. */
+  readonly usesFolders: boolean;
+}
+
+/** So many steps take some ten milliseconds. What needs more is done in a thread, which takes longer than that to start. */
+const MOST_STEPS_IN_HASTE = 800;
+
+/** Comes out of a walk that takes long, where nothing may. */
+export class LongWalk extends Error {
+  constructor(readonly command: string, readonly options: CommandWalkOptions) {
+    super('This walk takes long');
+  }
+}
+
+/** A walk for the thread. */
+export interface WalkAsked {
+  readonly command: string;
+  readonly options: Omit<CommandWalkOptions, 'knownFolders'>;
+  /** What `knownFolders` said, where there is one. */
+  readonly folders: readonly [known: ReturnType<KnownFolders>] | undefined;
+}
+
+export interface FinishedWalk {
+  readonly walk: Walk;
+  readonly onDisk: OnDisk;
+}
+
+/** What the thread does. */
+export function walkForAnother({ command, options, folders }: WalkAsked, memory: Memory): FinishedWalk {
+  const walk = remembering(() => walkOnce(command, { ...options, knownFolders: folders && (() => folders[0]) }), memory);
+  return { walk, onDisk: foundOnDisk(memory) };
+}
+
+/** Whoever asks for this walk now gets what the thread found. */
+export function noteWalk({ command, options }: LongWalk, walk: Walk): void {
+  walksOf(command, options).push({ of: options, walk });
 }
 
 function walkOnce(command: string, options: CommandWalkOptions): Walk {
-  const told: Array<(visitor: CommandWalkVisitor) => void> = [];
+  const told: Told[] = [];
   const visitor: Required<CommandWalkVisitor> = {
-    onProgram: (prog) => { told.push((to) => to.onProgram?.(prog)); },
-    onCode: (info) => { told.push((to) => to.onCode?.(info)); },
-    onStdinCode: (info) => { told.push((to) => to.onStdinCode?.(info)); },
-    onUnread: (reason) => { told.push((to) => to.onUnread?.(reason)); },
-    onLeftOut: (reason) => { told.push((to) => to.onLeftOut?.(reason)); },
-    onScriptTooLarge: (path, bytes) => { told.push((to) => to.onScriptTooLarge?.(path, bytes)); },
-    onTooDeep: (reason) => { told.push((to) => to.onTooDeep?.(reason)); },
+    onProgram: (...about) => { told.push(['onProgram', ...about]); },
+    onCode: (...about) => { told.push(['onCode', ...about]); },
+    onStdinCode: (...about) => { told.push(['onStdinCode', ...about]); },
+    onUnread: (...about) => { told.push(['onUnread', ...about]); },
+    onLeftOut: (...about) => { told.push(['onLeftOut', ...about]); },
+    onScriptTooLarge: (...about) => { told.push(['onScriptTooLarge', ...about]); },
+    onTooDeep: (...about) => { told.push(['onTooDeep', ...about]); },
   };
+  let stepsLeft = isInHaste() ? MOST_STEPS_IN_HASTE : Infinity;
+  const noteWork = (steps: number): void => {
+    stepsLeft -= steps;
+    if (stepsLeft < 0) throw new LongWalk(command, options);
+  };
+  let usesFolders = false;
+  const { knownFolders } = options;
   const limits = options.isToItsEnd ? limitsToItsEnd(command.length) : ORDINARY_LIMITS;
   const maxDepth = Math.max(2, options.maxDepth ?? limits.depth);
   const maxScriptBytes = Math.max(1_024, options.maxScriptBytes ?? MAX_SCRIPT_BYTES);
   const readScripts = options.readScripts !== false;
-  const homeDir = options.env?.['HOME']?.trim() || homedir();
+  const homeDir = homeOf(options);
 
   const programs: WalkedProgram[] = [];
   const unreadReasons: string[] = [];
@@ -186,6 +260,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
   };
   const consumeWalkStep = (): boolean => {
     if (ctx.budgetExhausted) return false;
+    noteWork(1);
     ctx.totalWalkSteps += 1;
     if (ctx.totalWalkSteps > limits.steps || programs.length >= limits.programs) {
       ctx.budgetExhausted = true;
@@ -209,7 +284,10 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     allAssignments,
     binaryExecutables,
     visitedScripts,
-    knownFolders: options.knownFolders,
+    knownFolders: knownFolders && (() => {
+      usesFolders = true;
+      return knownFolders();
+    }),
     activeScripts,
     totalScriptReads: 0,
     totalWalkSteps: 0,
@@ -223,6 +301,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     noteUnread,
     noteTooDeep,
     consumeWalkStep,
+    noteWork,
     walkText: (...a) => walkText(...a),
     walkNode: (...a) => walkNode(...a),
     walkProgramWords: (...a) => walkProgramWords(...a),
@@ -254,6 +333,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
   } = pathHelpers;
   const wrapperHelpers = createWrapperHelpers(ctx);
 
+  let namesKsh = false;
   const walkText = (text: string, state: WalkState, depth: number, pipedStdin = false): void => {
     if (!text.trim()) return;
     if (!consumeWalkStep()) return;
@@ -270,7 +350,18 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       ctx.isCutShort = true;
     }
     const node = parsed.ok ? parsed.ast : parsed.runs;
+    namesKsh ||= text.includes('ksh');
+    const others = otherReadings(text, parsed, namesKsh).map((other) => ({ other, own: cloneWalkState(state) }));
     if (node) walkNode(node, state, depth, pipedStdin);
+    for (const { other, own } of others) {
+      walkText(other, own, depth, pipedStdin);
+      mergeConservativeBranchFlags(state, own);
+      mergeFilesystemWrites(state, own);
+      if (!didStateChange(state, own)) continue;
+      markOpaqueControlFlow(state);
+      state.mutations += 1;
+      if (didCwdBuiltinFunctionChange(state, own)) state.cwdBuiltinsOpaque = true;
+    }
   };
 
   /** Whether a `cd` just walked surely worked: it names a folder that is there, and nothing before it in this command could have taken it away. */
@@ -279,12 +370,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     if (command.kind !== 'command' || command.words[0]?.raw !== 'cd' || command.words.length > 2 || command.assignments.length > 0) return false;
     if (before.cwdOpaque || after.cwdOpaque || before.functions.has('cd') || before.aliases.has('cd')) return false;
     if (programs.some((p) => p.program === 'rm' || p.program === 'rmdir' || p.program === 'mv')) return false;
-    try {
-      accessSync(`${after.cwd}/.`, constants.X_OK);
-      return true;
-    } catch {
-      return false;
-    }
+    return canBeEntered(after.cwd);
   };
 
   /** Walks one chain and tells whether the folder is still certain after it. */
@@ -1794,9 +1880,9 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
   );
 
   return {
-    options,
     told,
     isAboutScripts: ctx.isAboutScripts,
+    usesFolders,
     summary: {
       programs,
       unreadReasons,

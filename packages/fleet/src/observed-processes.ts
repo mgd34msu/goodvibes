@@ -1,27 +1,43 @@
 import type { DriverId } from '@goodvibes/contracts';
 import type { ObservedExternalProcess } from './remote-proxy.ts';
 
-interface HarnessMatchSpec {
+/** A program that runs on this machine. */
+export interface RunningProgram {
+  readonly pid: number;
+  /** The process that started it. */
+  readonly parent?: number | undefined;
+  /** What it was started as, and with. */
+  readonly args: readonly string[];
+}
+
+interface AgentProgram {
   readonly driverId: DriverId;
   readonly label: string;
 }
 
-const HARNESS_EXECUTABLES: Readonly<Record<string, HarnessMatchSpec>> = {
-  claude: { driverId: 'claude-code', label: 'Observed Claude Code' },
-  codex: { driverId: 'codex', label: 'Observed Codex' },
-  opencode: { driverId: 'opencode', label: 'Observed OpenCode' },
-  muse: { driverId: 'muse', label: 'Observed Muse' },
-};
+/** By the exact name of the command. `Claude`, `Codex` and `OpenCode` are the desktop apps. */
+const AGENT_PROGRAMS: ReadonlyMap<string, AgentProgram> = new Map([
+  ['claude', { driverId: 'claude-code', label: 'Observed Claude Code' }],
+  ['codex', { driverId: 'codex', label: 'Observed Codex' }],
+  ['opencode', { driverId: 'opencode', label: 'Observed OpenCode' }],
+  ['muse', { driverId: 'muse', label: 'Observed Muse' }],
+]);
 
-const HARNESS_SCRIPT_PATH_PATTERNS: ReadonlyArray<{ readonly re: RegExp; readonly spec: HarnessMatchSpec }> = [
-  { re: /(?:^|[\\/])@anthropic-ai[\\/]claude-code(?:[\\/]|$)/i, spec: HARNESS_EXECUTABLES['claude']! },
-  { re: /(?:^|[\\/])@openai[\\/]codex(?:[\\/]|$)/i, spec: HARNESS_EXECUTABLES['codex']! },
-  { re: /(?:^|[\\/])opencode(?:-ai)?(?:[\\/]|$)/i, spec: HARNESS_EXECUTABLES['opencode']! },
-];
+/** The files of their packages that start a program and are not named as its command. */
+const PACKAGE_FILES = [
+  { file: '/node_modules/@anthropic-ai/claude-code/cli.js', command: 'claude' },
+  { file: '/node_modules/@anthropic-ai/claude-code/cli-wrapper.cjs', command: 'claude' },
+  { file: '/node_modules/@openai/codex/bin/codex.js', command: 'codex' },
+] as const;
 
-const JS_RUNTIME_WRAPPERS = new Set(['node', 'bun', 'deno', 'npx', 'bunx', 'tsx']);
-const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const SAFE_HARNESS_SUBCOMMANDS = new Set([
+const SCRIPT_RUNTIMES: ReadonlySet<string> = new Set(['node', 'nodejs', 'bun', 'deno']);
+/** Options of these runtimes that are followed by their value. */
+const OPTIONS_WITH_VALUE: ReadonlySet<string> = new Set(['-r', '--require', '--import', '--loader', '--cwd', '--env-file']);
+/** With one of these there is no script. */
+const RUNS_GIVEN_TEXT: ReadonlySet<string> = new Set(['-e', '--eval', '-p', '--print', '-pe']);
+
+/** What an agent program can be told to do. Nothing else of what it was started with is kept. */
+const SUBCOMMANDS: ReadonlySet<string> = new Set([
   'exec',
   'chat',
   'run',
@@ -49,193 +65,58 @@ const SAFE_HARNESS_SUBCOMMANDS = new Set([
   'sessions',
 ]);
 
-function tokenizeCommandLine(raw: string): string[] {
-  const tokens: string[] = [];
-  let cur = '';
-  let quote: '"' | "'" | null = null;
-  let escaped = false;
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i]!;
-    if (escaped) {
-      cur += ch;
-      escaped = false;
-      continue;
-    }
-    if (ch === '\\' && quote !== "'") {
-      escaped = true;
-      continue;
-    }
-    if (quote !== null) {
-      if (ch === quote) {
-        quote = null;
-      } else {
-        cur += ch;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (ch === ' ' || ch === '\t') {
-      if (cur.length > 0) {
-        tokens.push(cur);
-        cur = '';
-      }
-      continue;
-    }
-    cur += ch;
-  }
-  if (cur.length > 0) tokens.push(cur);
-  return tokens;
-}
+const nameIn = (path: string): string => path.slice(path.lastIndexOf('/') + 1).replace(/\.exe$/i, '');
 
-function executableBasename(token: string, stripScriptExt = false): string {
-  const trimmed = token.trim();
-  if (!trimmed || trimmed.includes('://')) return '';
-  const lastSep = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
-  let base = (lastSep >= 0 ? trimmed.slice(lastSep + 1) : trimmed).toLowerCase();
-  base = base.replace(/\.(?:exe|cmd|bat)$/i, '');
-  if (stripScriptExt) {
-    base = base.replace(/\.(?:[cm]?js|[cm]?ts)$/i, '');
-  }
-  return base;
-}
+/** Some programs put a title in the place of their path, such as `npm exec @openai/codex`: its first word is their name. */
+const startedAs = (first: string): string => (/^\.{0,2}\//.test(first) ? first : first.split(' ', 1)[0] ?? '');
 
-function matchHarnessFromTokens(tokens: readonly string[]): { readonly spec: HarnessMatchSpec; readonly execIndex: number } | null {
-  let idx = 0;
-  // Skip leading inline KEY=VALUE env assignments
-  while (idx < tokens.length && ENV_ASSIGNMENT_RE.test(tokens[idx]!)) {
-    idx += 1;
+/** Where the script stands that a runtime was given, if it was given one. */
+function scriptAt(args: readonly string[]): number | undefined {
+  for (let at = 1; at < args.length; at += 1) {
+    const arg = args[at]!;
+    if (RUNS_GIVEN_TEXT.has(arg)) return undefined;
+    if (OPTIONS_WITH_VALUE.has(arg)) at += 1;
+    else if (!arg.startsWith('-') && arg !== 'run') return at;
   }
-  if (idx >= tokens.length) return null;
-
-  // Unwrap `env [flags] [KEY=VALUE ...] <cmd>`
-  if (executableBasename(tokens[idx]!) === 'env') {
-    idx += 1;
-    while (idx < tokens.length) {
-      const tok = tokens[idx]!;
-      if (tok === '--') {
-        idx += 1;
-        break;
-      }
-      if (tok === '-u' || tok === '-C' || tok === '-S' || tok === '--unset' || tok === '--chdir') {
-        idx += 2;
-        continue;
-      }
-      if (tok.startsWith('-') || ENV_ASSIGNMENT_RE.test(tok)) {
-        idx += 1;
-        continue;
-      }
-      break;
-    }
-  }
-  if (idx >= tokens.length) return null;
-
-  const execToken = tokens[idx]!;
-  const execBase = executableBasename(execToken);
-  const direct = HARNESS_EXECUTABLES[execBase];
-  if (direct) {
-    return { spec: direct, execIndex: idx };
-  }
-
-  // Unwrap JS runtime launchers (`node`, `bun`, `deno`, `npx`, `bunx`, `tsx`) checking ONLY
-  // the target script/package argument, never arbitrary trailing user flags or prompts.
-  if (JS_RUNTIME_WRAPPERS.has(execBase)) {
-    let argIdx = idx + 1;
-    while (argIdx < tokens.length) {
-      const tok = tokens[argIdx]!;
-      if (tok === '--') {
-        argIdx += 1;
-        break;
-      }
-      if (tok.startsWith('-')) {
-        // Skip flag value for common single-arg runtime flags (e.g. `node -r mod`, `bun --cwd dir`)
-        if (
-          (tok === '-r' || tok === '--require' || tok === '--import' || tok === '--loader' || tok === '--cwd' || tok === '--env-file' || tok === '-e' || tok === '--eval')
-          && !tok.includes('=')
-        ) {
-          argIdx += 2;
-          continue;
-        }
-        argIdx += 1;
-        continue;
-      }
-      if ((execBase === 'bun' || execBase === 'deno') && (tok === 'run' || tok === 'x')) {
-        argIdx += 1;
-        continue;
-      }
-      break;
-    }
-    if (argIdx < tokens.length) {
-      const scriptTok = tokens[argIdx]!;
-      const scriptBase = executableBasename(scriptTok, true);
-      const fromBase = HARNESS_EXECUTABLES[scriptBase];
-      if (fromBase) {
-        return { spec: fromBase, execIndex: argIdx };
-      }
-      for (const pat of HARNESS_SCRIPT_PATH_PATTERNS) {
-        if (pat.re.test(scriptTok)) {
-          return { spec: pat.spec, execIndex: argIdx };
-        }
-      }
-    }
-  }
-
-  return null;
+  return undefined;
 }
 
 /**
- * Produce a leak-safe summary of an observed external process command line:
- * strips all environment variable assignments, CLI flags, flag values, URLs, and arbitrary
- * arguments, keeping only the executable token and at most one safe bare subcommand token.
+ * The command a script belongs to. In a folder for commands it bears its name; elsewhere the name
+ * says nothing, since a project or a file of one's own can be called the same.
  */
-export function sanitizeObservedCommandSummary(rawCmd: string): string {
-  const tokens = tokenizeCommandLine(rawCmd.trim());
-  if (tokens.length === 0) return '';
-  const matched = matchHarnessFromTokens(tokens);
-  const execIdx = matched?.execIndex ?? tokens.findIndex((t) => !ENV_ASSIGNMENT_RE.test(t));
-  if (execIdx < 0 || execIdx >= tokens.length) {
-    return '';
-  }
-  const execTok = tokens[execIdx]!;
-  const nextTok = tokens[execIdx + 1];
-  const isSafeSubcommand = nextTok !== undefined
-    && !ENV_ASSIGNMENT_RE.test(nextTok)
-    && SAFE_HARNESS_SUBCOMMANDS.has(nextTok.toLowerCase());
-  return (isSafeSubcommand ? `${execTok} ${nextTok}` : execTok).slice(0, 120);
+function commandOfScript(script: string): string | undefined {
+  const known = PACKAGE_FILES.find(({ file }) => `/${script}`.endsWith(file));
+  return known?.command ?? /(?:^|\/)\.?bin\/([^/]+)$/.exec(script)?.[1];
 }
 
-/**
- * Parse `ps -eo pid,command` (or `ps -axo pid=,command=`) output to detect
- * external CLI coding harnesses running outside GoodVibes's own process tree.
- * Matches only the actual executable (`argv[0]` or runtime-launched harness script)
- * and strips CLI arguments: what another program was started with is none of ours.
- */
-export function detectObservedExternalProcesses(
-  psOutput: string,
-  excludePids: ReadonlySet<number> = new Set([process.pid]),
-): ObservedExternalProcess[] {
-  const out: ObservedExternalProcess[] = [];
-  for (const rawLine of psOutput.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const m = /^(\d+)\s+(.+)$/.exec(line);
-    if (!m) continue;
-    const pid = Number.parseInt(m[1]!, 10);
-    if (!Number.isInteger(pid) || pid <= 0 || excludePids.has(pid)) continue;
-    const cmd = m[2]!.trim();
-    if (!cmd) continue;
-    const tokens = tokenizeCommandLine(cmd);
-    const matched = matchHarnessFromTokens(tokens);
-    if (matched) {
-      out.push({
-        pid,
-        driverId: matched.spec.driverId,
-        command: sanitizeObservedCommandSummary(cmd),
-        label: `${matched.spec.label} (pid ${pid})`,
-      });
-    }
+interface FoundProgram extends AgentProgram {
+  readonly isScript: boolean;
+  readonly command: string;
+}
+
+function agentProgramOf(args: readonly string[]): FoundProgram | undefined {
+  const own = startedAs(args[0] ?? '');
+  const ownName = nameIn(own);
+  const script = SCRIPT_RUNTIMES.has(ownName) ? scriptAt(args) : undefined;
+  const program = AGENT_PROGRAMS.get(script === undefined ? ownName : commandOfScript(args[script]!) ?? '');
+  if (program === undefined) return undefined;
+  const subcommand = args[(script ?? 0) + 1]?.toLowerCase() ?? '';
+  const path = script === undefined ? own : args[script]!;
+  return { ...program, isScript: script !== undefined, command: SUBCOMMANDS.has(subcommand) ? `${path} ${subcommand}` : path };
+}
+
+/** The agent programs among those that run on this machine, each once. `own` are the processes that belong to GoodVibes. */
+export function detectObservedExternalProcesses(running: Iterable<RunningProgram>, own: ReadonlySet<number> = new Set([process.pid])): ObservedExternalProcess[] {
+  const found = new Map<number, FoundProgram & { readonly parent: number | undefined }>();
+  for (const { pid, parent, args } of running) {
+    const program = own.has(pid) ? undefined : agentProgramOf(args);
+    if (program) found.set(pid, { ...program, parent });
   }
-  return out;
+  return [...found].flatMap(([pid, { driverId, label, command, parent }]) => {
+    // Installed as a package, a program is a script that starts the real one and waits for it.
+    const starter = parent === undefined ? undefined : found.get(parent);
+    if (starter?.isScript && starter.driverId === driverId) return [];
+    return [{ pid, driverId, command, label: `${label} (pid ${pid})` }];
+  });
 }

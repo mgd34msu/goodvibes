@@ -735,9 +735,11 @@ export function buildProvidersModal(input: {
   const keyTarget = input.setKeyTarget ?? focused;
   const buildSubmodeLines = (): InsetLine[] => {
     if (input.mode === 'set-key' && keyTarget) {
-      const { keyPlace } = input.providers.find(({ id }) => id === keyTarget.id) ?? {};
+      const known = input.providers.find(({ id }) => id === keyTarget.id);
+      const keyPlace = known?.keyPlace;
       return [
         { text: `Key for ${keyTarget.displayName ?? keyTarget.id}`, style: { fg: tokens.text, bold: true } },
+        ...(known?.hold?.why === 'other-server' ? holdReasonLines(known, tokens) : []),
         { text: '', typed: typedHidden(input.keyDraft, input.cursor), style: { fg: tokens.text } },
         { text: 'It is kept encrypted on this computer.', style: { fg: tokens.textFaint } },
         ...(keyPlace?.isVariable ? [{ text: providerKeyLine({ keyPlace }, keyTarget.apiKeyEnv ?? ''), style: { fg: tokens.warning } }] : []),
@@ -844,7 +846,7 @@ export function buildProvidersModal(input: {
                 ? 'Press Enter to sign in again, Ctrl+X to sign out, or Ctrl+O for its models.'
                 : 'Press Enter to sign in.')
             : focused.localOnly
-              ? 'Press Ctrl+R to look whether it runs, or Ctrl+O for its models.'
+              ? `Press Ctrl+R to look whether it runs, Enter for a key if it needs one, ${focused.keyPlace ? 'Ctrl+X to remove it, ' : ''}or Ctrl+O for its models.`
               : `Press Enter to ${focused.settings ? 'set it up, Ctrl+X to remove its key' : 'enter a key, Ctrl+X to remove it'}, or Ctrl+O for its models.`,
           style: { fg: tokens.brand },
         },
@@ -881,7 +883,10 @@ export function buildProvidersModal(input: {
         const keyPlace = filtered[at]?.keyPlace;
         return keyPlace ? { ...row, desc: `${row.desc ?? ''} · ${keyPlaceLine(keyPlace)}` } : row;
       });
-      const res = drawList(frame.canvas, { rows: told, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+      const [reason] = focused ? holdReasonLines(focused, tokens) : [];
+      const why = reason ? firstLines(reason.text, innerW, Math.floor((frame.bottom - curTop + 1) / 2)) : [];
+      const res = drawList(frame.canvas, { rows: told, top: curTop, bottom: frame.bottom - (why.length > 0 ? why.length + 1 : 0), x0: frame.l, x1: frame.r });
+      for (const [at, line] of why.entries()) frame.canvas.put(frame.l, frame.bottom - why.length + 1 + at, line, reason?.style ?? {});
       frame.hintRight = scrollCountText(res.above, res.below);
     }
   }

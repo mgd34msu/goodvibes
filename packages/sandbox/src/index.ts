@@ -237,7 +237,7 @@ export { everyGitSetting, forgetGitSettings, gitIgnoreFolder, gitSettings, inByt
 export { inOneLine, noSignIn, ONLY_WHERE_TRUSTED, refusedSignIn, type AsPerson } from './git-as-person.ts';
 export { personIn } from './git-ways.ts';
 export { readServerAddress } from './git-remotes.ts';
-export { placeOfSshRemote, quietSsh, whatHelpsSsh, whatHelpsSshFrom, type SshPlace } from './git-ssh.ts';
+export { placeOfSshRemote, whatHelpsSsh, type SshPlace } from './git-ssh.ts';
 export { openGitServers, type GitServers, type GitServersFor } from './git-servers.ts';
 export { NOT_STORED, UNFINISHED_CONTENTS, type ContentsSource } from './git-contents.ts';
 export type { SignInSource } from './git-sign-in.ts';

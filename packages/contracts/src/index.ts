@@ -134,78 +134,6 @@ export const PROTOCOL_VERSION = 1;
 /** Minimum client/daemon protocol major version compatible with this release. */
 export const MIN_COMPATIBLE_PROTOCOL_VERSION = 1;
 
-export interface DaemonProtocolInfo {
-  readonly protocolVersion?: number | undefined;
-  readonly minClientProtocolVersion?: number | undefined;
-  readonly version?: string | undefined;
-}
-
-export type ProtocolCompatibilityResult =
-  | {
-      readonly compatible: true;
-      readonly daemonProtocolVersion: number;
-      readonly clientProtocolVersion: number;
-    }
-  | {
-      readonly compatible: false;
-      readonly daemonProtocolVersion: number;
-      readonly clientProtocolVersion: number;
-      readonly reason: string;
-    };
-
-/**
- * Evaluate wire-protocol compatibility between a client and daemon.
- * - Missing `protocolVersion` (older v4 daemon) is treated as protocol v1 (compatible).
- * - Any matching major version (`1 === 1`, regardless of app semver `4.3.0` vs `4.4.0`) is compatible
- *   with zero warnings and zero blocking.
- * - Only an incompatible future major protocol version returns `{ compatible: false, reason }`.
- */
-export function checkProtocolCompatibility(
-  daemonInfo: DaemonProtocolInfo | null | undefined,
-  clientProtocolVersion: number = PROTOCOL_VERSION,
-): ProtocolCompatibilityResult {
-  const rawDaemonProto = daemonInfo?.protocolVersion;
-  const daemonProtocolVersion =
-    typeof rawDaemonProto === 'number' && Number.isInteger(rawDaemonProto) && rawDaemonProto >= 1
-      ? rawDaemonProto
-      : 1;
-  const rawMinClient = daemonInfo?.minClientProtocolVersion;
-  const daemonMinClientProtocolVersion =
-    typeof rawMinClient === 'number' && Number.isInteger(rawMinClient) && rawMinClient >= 1
-      ? rawMinClient
-      : 1;
-
-  if (daemonMinClientProtocolVersion > clientProtocolVersion) {
-    return {
-      compatible: false,
-      daemonProtocolVersion,
-      clientProtocolVersion,
-      reason: `Daemon requires client protocol v${daemonMinClientProtocolVersion}, but this client supports protocol v${clientProtocolVersion}. Please update your GoodVibes client.`,
-    };
-  }
-  if (daemonProtocolVersion > clientProtocolVersion) {
-    return {
-      compatible: false,
-      daemonProtocolVersion,
-      clientProtocolVersion,
-      reason: `Daemon speaks protocol v${daemonProtocolVersion}, which is newer than this client's protocol v${clientProtocolVersion}. Please update your GoodVibes client.`,
-    };
-  }
-  if (daemonProtocolVersion < MIN_COMPATIBLE_PROTOCOL_VERSION) {
-    return {
-      compatible: false,
-      daemonProtocolVersion,
-      clientProtocolVersion,
-      reason: `Daemon speaks protocol v${daemonProtocolVersion}, which is older than minimum supported protocol v${MIN_COMPATIBLE_PROTOCOL_VERSION}. Please update your GoodVibes daemon.`,
-    };
-  }
-  return {
-    compatible: true,
-    daemonProtocolVersion,
-    clientProtocolVersion,
-  };
-}
-
 // ---------------------------------------------------------------------------
 // Result & Typed Errors
 // ---------------------------------------------------------------------------
@@ -735,15 +663,8 @@ export const WsServerFrameSchema = z.discriminatedUnion('kind', [
     kind: z.literal('hello'),
     protocolVersion: z.number().int().positive().optional(),
     minClientProtocolVersion: z.number().int().positive().optional(),
-    version: z.string().optional(),
     /** Asks the client to tell how much it has read. */
     readReports: z.boolean().optional(),
-  }),
-  z.object({
-    kind: z.literal('subscribed'),
-    protocolVersion: z.number().int().positive().optional(),
-    minClientProtocolVersion: z.number().int().positive().optional(),
-    version: z.string().optional(),
   }),
   z.object({ kind: z.literal('gap'), expectedSeq: z.number().int(), currentSeq: z.number().int() }),
   z.object({ kind: z.literal('pong'), ts: z.number().int() }),

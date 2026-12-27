@@ -28,6 +28,7 @@ import {
 } from '../index.ts';
 import { LongAnswer } from '../long-answer.ts';
 import { resolveWorkspaceRoots } from '../multi-workspace.ts';
+import { ScriptCalls, type CardTurn, type ScriptCall } from '../script-calls.ts';
 import { ScriptClock } from '../script-clock.ts';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { keepScriptFiles } from '../tool-files.ts';
@@ -47,8 +48,6 @@ import { PythonVariables, type PythonProgram, type WhyGone } from './python-vari
 
 export { PTC_FRAME_PREFIX };
 export const DEFAULT_PTC_EVAL_TIMEOUT_MS = 60_000;
-export const DEFAULT_PTC_MAX_TOOL_CALLS_PER_EVAL = 64;
-export const DEFAULT_PTC_MAX_CONCURRENT_TOOL_CALLS = 1;
 export const MAX_PTC_CODE_BYTES = 256 * 1024;
 
 const FORBIDDEN_RECURSIVE_TOOLS = new Set(['python_ptc', 'codemode']);
@@ -75,6 +74,8 @@ export type PythonPtcPolicyDecision = PolicyDecision & {
 
 export type PythonPtcPolicyEvaluator = (
   request: PolicyRequest,
+  /** For one that shows the card itself. */
+  cardTurn: CardTurn,
 ) => Promise<PythonPtcPolicyDecision> | PythonPtcPolicyDecision;
 
 export type PythonPtcPolicyAskHandler = (
@@ -100,7 +101,6 @@ export interface PythonPtcKernelManagerOptions {
   readonly freeMemory?: (() => number) | undefined;
   readonly memoryBelow?: ((pid: number) => Promise<number>) | undefined;
   readonly defaultEvalTimeoutMs?: number | undefined;
-  readonly maxToolCallsPerEval?: number | undefined;
   readonly pythonBin?: string | undefined;
   /** Defaults to `spawnContainedProcess` from `@goodvibes/sandbox`. */
   readonly spawnProcess?: PythonPtcSpawnProcessFn | undefined;
@@ -115,6 +115,8 @@ export interface PythonPtcEvalInput {
   readonly timeoutMs?: number | undefined;
   readonly requireSandbox?: boolean | undefined;
   readonly isolateNetwork?: boolean | undefined;
+  /** Called for each tool call of the script, for what gets the files it brings. */
+  readonly filesOfNextCall?: (() => NonNullable<ToolExecutionContext['passFiles']>) | undefined;
 }
 
 export interface PythonPtcEvalResult {
@@ -159,8 +161,9 @@ export interface PythonPtcSessionInfo {
 interface PendingEvalWaiter {
   readonly id: number;
   readonly ctx: ToolExecutionContext;
+  readonly calls: ScriptCalls;
+  readonly filesOfNextCall: PythonPtcEvalInput['filesOfNextCall'];
   hostToolCalls: number;
-  inFlightToolCalls: number;
   readonly timeoutMs: number;
   readonly limit: ScriptClock;
   readonly resolve: (end: ScriptEnd) => void;
@@ -247,7 +250,6 @@ export class PythonPtcKernelManager {
   private looking: ReturnType<typeof setInterval> | undefined;
   private scripts = 0;
   private readonly defaultEvalTimeoutMs: number;
-  private readonly maxToolCallsPerEval: number;
   private readonly pythonBin: string;
   private readonly spawnProcess: PythonPtcSpawnProcessFn;
   private readonly folderOf: (sessionId: string) => string | undefined;
@@ -258,7 +260,6 @@ export class PythonPtcKernelManager {
     this.freeMemory = options.freeMemory ?? freeMemory;
     this.memoryBelow = options.memoryBelow ?? memoryBelow;
     this.defaultEvalTimeoutMs = Math.max(100, Math.floor(options.defaultEvalTimeoutMs ?? DEFAULT_PTC_EVAL_TIMEOUT_MS));
-    this.maxToolCallsPerEval = Math.max(1, Math.min(256, Math.floor(options.maxToolCallsPerEval ?? DEFAULT_PTC_MAX_TOOL_CALLS_PER_EVAL)));
     this.pythonBin = options.pythonBin?.trim() || 'python3';
     this.spawnProcess = options.spawnProcess ?? spawnContainedProcess;
     this.folderOf = options.folderOf ?? ((sessionId) => sessionFolder(sessionId));
@@ -665,22 +666,6 @@ export class PythonPtcKernelManager {
         });
         return;
       }
-      if (active.inFlightToolCalls >= DEFAULT_PTC_MAX_CONCURRENT_TOOL_CALLS) {
-        this.writeLocalFrame(session, {
-          jsonrpc: '2.0',
-          id: callId,
-          error: { code: -32003, message: `Python PTC concurrent tool call limit (${DEFAULT_PTC_MAX_CONCURRENT_TOOL_CALLS}) exceeded` },
-        });
-        return;
-      }
-      if (active.hostToolCalls >= this.maxToolCallsPerEval) {
-        this.writeLocalFrame(session, {
-          jsonrpc: '2.0',
-          id: callId,
-          error: { code: -32003, message: `Python PTC tool call limit (${this.maxToolCallsPerEval}) exceeded` },
-        });
-        return;
-      }
       const preContainment = resolveToolContainment(this.withLiveContainment(active.ctx));
       if (
         preContainment.blockedError
@@ -702,17 +687,13 @@ export class PythonPtcKernelManager {
         ? (rawArgs as Record<string, unknown>)
         : {};
       active.hostToolCalls += 1;
-      active.inFlightToolCalls += 1;
       const ranMs = (params as Record<string, unknown>)['ranMs'];
       active.limit.callStarted(active.timeoutMs - (typeof ranMs === 'number' ? ranMs : 0));
       session.toolCallCount += 1;
-      const callEnded = (): void => {
-        active.inFlightToolCalls = Math.max(0, active.inFlightToolCalls - 1);
-        active.limit.callEnded();
-      };
-      void this.handleToolCallback(name, args, active.ctx).then(
+      const passFiles = active.filesOfNextCall?.() ?? active.ctx.passFiles;
+      void active.calls.run((call) => this.handleToolCallback(name, args, { ...active.ctx, passFiles }, call)).then(
         (res) => {
-          callEnded();
+          active.limit.callEnded();
           if (!session.alive) return;
           const postContainment = resolveToolContainment(this.withLiveContainment(active.ctx));
           if (
@@ -738,7 +719,7 @@ export class PythonPtcKernelManager {
           }
         },
         (err: unknown) => {
-          callEnded();
+          active.limit.callEnded();
           if (!session.alive) return;
           const postContainment = resolveToolContainment(this.withLiveContainment(active.ctx));
           if (
@@ -905,11 +886,13 @@ export class PythonPtcKernelManager {
         stop(`Python PTC evaluation timed out after ${timeoutMs}ms and was stopped. The variables of this Python session are gone.`, { timedOut: true });
       });
 
+      const signal = AbortSignal.any([ctx.signal, stopped.signal]);
       session.activeEval = {
         id: reqId,
-        ctx: { ...ctx, signal: AbortSignal.any([ctx.signal, stopped.signal]) },
+        ctx: { ...ctx, signal },
+        calls: new ScriptCalls(ctx.workspaceRoot, signal),
+        filesOfNextCall: input.filesOfNextCall,
         hostToolCalls: 0,
-        inFlightToolCalls: 0,
         timeoutMs,
         limit,
         resolve: (res) => finish(res),
@@ -924,7 +907,6 @@ export class PythonPtcKernelManager {
         params: {
           code: input.code,
           ...(input.bindings !== undefined ? { bindings: input.bindings } : {}),
-          maxToolCalls: this.maxToolCallsPerEval,
         },
       });
     });
@@ -938,6 +920,7 @@ export class PythonPtcKernelManager {
     name: string,
     args: Record<string, unknown>,
     ctx: ToolExecutionContext,
+    call: ScriptCall,
   ): Promise<{ readonly ok: true; readonly output: string } | { readonly ok: false; readonly error: string }> {
     if (!name || FORBIDDEN_RECURSIVE_TOOLS.has(name)) {
       return { ok: false, error: `Refused recursive or invalid tool call "${name}" from Python PTC kernel.` };
@@ -955,13 +938,14 @@ export class PythonPtcKernelManager {
     }
 
     const wsRoots = resolveWorkspaceRoots(ctx);
-    const preCtx = this.withLiveContainment(ctx);
-    const containment = resolveToolContainment(preCtx);
     const activity = tool.describeActivity(parsed.data, {
       sessionId: ctx.sessionId,
       workspaceRoot: ctx.workspaceRoot,
       additionalWorkspaceRoots: wsRoots.additionalRoots,
     });
+    await call.begin(tool, activity.targetPaths);
+    const preCtx = this.withLiveContainment(ctx);
+    const containment = resolveToolContainment(preCtx);
     const mode: PermissionMode =
       typeof this.options.permissionMode === 'function'
         ? this.options.permissionMode(ctx.sessionId)
@@ -992,7 +976,7 @@ export class PythonPtcKernelManager {
       ?? (this.options.policyGate ? (req) => this.options.policyGate!.evaluate(req) : undefined);
 
     if (evaluator) {
-      const decision = await evaluator(policyRequest);
+      const decision = await call.judged(async (cardTurn) => evaluator(policyRequest, cardTurn));
       if (decision.action === 'deny') {
         return {
           ok: false,
@@ -1010,9 +994,11 @@ export class PythonPtcKernelManager {
         askRequest = applied.askRequest;
       }
       if (decision.action === 'ask') {
-        const approved = this.options.onPolicyAsk
-          ? await this.options.onPolicyAsk(askRequest, decision)
-          : false;
+        const { onPolicyAsk } = this.options;
+        const approved = onPolicyAsk !== undefined && await call.judged(async (cardTurn) => {
+          await cardTurn();
+          return onPolicyAsk(askRequest, decision);
+        });
         if (!approved) {
           return {
             ok: false,
@@ -1061,7 +1047,7 @@ export function createPythonPtcTool(
     name: 'python_ptc',
     riskClass: 'exec',
     description:
-      'Execute Python 3 code in a persistent per-session contained kernel with policy-gated host tool callbacks (`call_tool(name, args)` / `tools.<name>(...)`). When variables of earlier scripts are gone, the output says so.',
+      'Execute Python 3 code in a persistent per-session contained kernel with policy-gated host tool callbacks (`call_tool(name, args)` / `tools.<name>(...)`). Threads can call tools side by side. When variables of earlier scripts are gone, the output says so.',
     inputSchema: z.object({
       code: z.string().min(1).describe('Python 3 source code to run in the persistent session kernel'),
       bindings: z.record(z.unknown()).optional().describe('Optional JSON bindings injected into the kernel namespace'),
@@ -1074,7 +1060,7 @@ export function createPythonPtcTool(
       return { label: `Python PTC: ${firstLine}` };
     },
     async execute(input, ctx) {
-      const { passFiles, images, files } = keepScriptFiles(ctx);
+      const brought = keepScriptFiles(ctx);
       const res = await manager.eval(
         {
           code: input.code,
@@ -1082,9 +1068,11 @@ export function createPythonPtcTool(
           timeoutMs: input.timeout_ms,
           requireSandbox: input.requireSandbox,
           isolateNetwork: input.isolateNetwork,
+          filesOfNextCall: brought.nextCall,
         },
-        { ...ctx, passFiles },
+        ctx,
       );
+      const { images, files } = brought.kept();
       return {
         ok: res.ok,
         output: res.output.trimEnd() || '(no output)',

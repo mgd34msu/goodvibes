@@ -87,20 +87,24 @@ export async function mcpFiles({ images, files }: Pick<ToolRunOutput, 'images' |
 
 /** For a tool that runs a script: keeps the pictures and files the script's own calls bring, which it only gets the text of. */
 export function keepScriptFiles(ctx: ToolExecutionContext): {
-  readonly passFiles: NonNullable<ToolExecutionContext['passFiles']>;
-  readonly images: readonly ReadImage[];
-  readonly files: readonly ToolFile[];
+  /** For each call when the script makes it: its files come before those of a later one, also when that ends first. */
+  readonly nextCall: () => NonNullable<ToolExecutionContext['passFiles']>;
+  readonly kept: () => { readonly images: readonly ReadImage[]; readonly files: readonly ToolFile[] };
 } {
-  const images: ReadImage[] = [];
-  const files: ToolFile[] = [];
+  const ofCalls: Pick<ToolRunOutput, 'images' | 'files'>[][] = [];
   return {
-    images,
-    files,
-    passFiles: (given: Pick<ToolRunOutput, 'images' | 'files'>) => {
-      images.push(...(given.images ?? []));
-      files.push(...(given.files ?? []));
-      // A script can be run by another one.
-      ctx.passFiles?.(given);
+    nextCall: () => {
+      const ofCall: Pick<ToolRunOutput, 'images' | 'files'>[] = [];
+      ofCalls.push(ofCall);
+      return (given) => {
+        ofCall.push(given);
+        // A script can be run by another one.
+        ctx.passFiles?.(given);
+      };
+    },
+    kept: () => {
+      const all = ofCalls.flat();
+      return { images: all.flatMap(({ images = [] }) => images), files: all.flatMap(({ files = [] }) => files) };
     },
   };
 }

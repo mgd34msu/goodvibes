@@ -188,6 +188,8 @@ export class OpenCodeLeftCalls {
   /** The parts of messages in which OpenCode 1 has reported helpers, and what came before the row of its call. */
   private readonly reports = new Set<unknown>();
   private readonly early = new Map<string, Fields>();
+  /** Helpers whose end was found before OpenCode 1 reported it. They can have got a further task when it does. */
+  private readonly unreported = new Set<string>();
 
   constructor(private readonly input: LeftPlace & {
     /** Whether GoodVibes is ending OpenCode, and with it all it runs. */
@@ -229,6 +231,7 @@ export class OpenCodeLeftCalls {
     if (!report || this.reports.has(part['id'])) return;
     this.reports.add(part['id']);
     const { nativeId, told } = report;
+    if (this.unreported.delete(nativeId)) return;
     if ([...this.calls.values()].some((call) => call.nativeId === nativeId)) this.end(nativeId, told);
     else this.early.set(nativeId, told);
   }
@@ -280,7 +283,10 @@ export class OpenCodeLeftCalls {
     void (nativeId ? outcomeOf(this.input, nativeId) : Promise.resolve(undefined))
       .then(async (outcome) => {
         const how = outcome ?? (isOver ? await lostOutcome(this.input, nativeId) : 'running');
-        if (how !== 'running' && !call.outcome) await this.setOutcome(callId, call, Promise.resolve(how));
+        if (how === 'running' || call.outcome || this.calls.get(callId) !== call) return;
+        // One that was stopped is not reported.
+        if (this.input.generation === 'v1' && how.status !== 'cancelled') this.unreported.add(nativeId);
+        await this.setOutcome(callId, call, Promise.resolve(how));
       })
       // It is looked for again when the stream of events opens the next time.
       .catch(() => {});

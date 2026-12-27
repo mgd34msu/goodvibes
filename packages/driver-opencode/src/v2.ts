@@ -60,6 +60,7 @@ import {
   answerOpenCodeRequest,
   discardBody,
   encodeSafePathSegment,
+  OPENCODE_LAST_STOP_MS,
   OPENCODE_STOP_CHECK_MS,
   OPENCODE_STOP_LIMIT_MS,
   openCodeFiles,
@@ -95,7 +96,6 @@ import {
 
 type Fields = Readonly<Record<string, unknown>>;
 
-const LAST_STOP_TIMEOUT_MS = 2_000;
 const MAX_ANSWER_BYTES = 8 * 1024 * 1024;
 const MAX_DETAIL_CHARS = 200;
 const MAX_ENDED = 32;
@@ -810,7 +810,7 @@ class OpenCodeV2Conversation implements DriverSession {
     // Without a reply Stop is for what still runs. That ends with the server; the next message opens
     // the conversation again.
     if (!turn && !this.isClosed && !this.hasBackgroundWork()) return;
-    if (this.input.isShared && !this.isClosed) await this.stopWork(isForced ? LAST_STOP_TIMEOUT_MS : OPENCODE_STOP_LIMIT_MS);
+    if (this.input.isShared && !this.isClosed) await this.stopWork(isForced ? OPENCODE_LAST_STOP_MS : OPENCODE_STOP_LIMIT_MS);
     await this.endServer(isForced);
     if (turn) this.settle(turn, 'cancelled');
   }
@@ -880,7 +880,7 @@ class OpenCodeV2Conversation implements DriverSession {
   async stop(): Promise<void> {
     // A server that GoodVibes did not start goes on after this.
     if (this.turn?.sending && this.isAlive()) {
-      await tell(this.server, 'POST', sessionPath(this.ownId, '/interrupt'), 'OpenCode did not stop', { signal: AbortSignal.timeout(LAST_STOP_TIMEOUT_MS) })
+      await tell(this.server, 'POST', sessionPath(this.ownId, '/interrupt'), 'OpenCode did not stop', { signal: AbortSignal.timeout(OPENCODE_LAST_STOP_MS) })
         .catch(() => {});
     }
     await this.endServer(false);

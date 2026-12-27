@@ -97,6 +97,7 @@ import {
   listOpenCodeModels,
   readOpenCodeCallInput,
   OPENCODE_REQUEST_TIMEOUT_MS,
+  OPENCODE_LAST_STOP_MS,
   OPENCODE_STOP_CHECK_MS,
   OPENCODE_STOP_LIMIT_MS,
   openCodeParts,
@@ -1496,18 +1497,17 @@ export class OpenCodeAgentDriver implements AgentDriver {
       return stop;
     };
 
-    const readSession = openCodeSessionReader(server, '/session');
     /** What went on after the last reply, as OpenCode 1 said when it was last asked. */
     let work: readonly DriverBackgroundWork[] = [];
     let workTimer: ReturnType<typeof setTimeout> | undefined;
     const readWork = async (): Promise<readonly DriverBackgroundWork[]> => {
-      const found = await Promise.all((await sessionsAtWork()).map(async (id): Promise<DriverBackgroundWork> => {
+      const found = (await Promise.all((await sessionsAtWork()).map(async (id): Promise<readonly DriverBackgroundWork[]> => {
         const known = work.find((entry) => entry.id === id);
-        if (known) return known;
-        return id === remoteSessionId
-          ? { id, kind: 'task', label: backgroundWorkLabel(undefined, 'a reply to finished work', '') }
-          : { id, kind: 'subagent', label: backgroundWorkLabel((await readSession(id))?.title, 'helper', '') };
-      }));
+        if (known) return [known];
+        if (id === remoteSessionId) return [{ id, kind: 'task', label: backgroundWorkLabel(undefined, 'a reply to finished work', '') }];
+        // In a server the user runs, other conversations can be at work as well.
+        return await helpers.isHelper(id) ? [{ id, kind: 'subagent', label: backgroundWorkLabel(helpers.titleOf(id), 'helper', '') }] : [];
+      }))).flat();
       if (turnInFlight) return found;
       const isSame = found.length === work.length && found.every(({ id }) => work.some((entry) => entry.id === id));
       work = found;
@@ -1515,6 +1515,13 @@ export class OpenCodeAgentDriver implements AgentDriver {
         try { sessionOpts.onBackgroundWork?.(); } catch { /* isolate observer callback error */ }
       }
       return found;
+    };
+    /** Ends the helpers of this conversation, and then its reply: OpenCode would answer the report of each. */
+    const stopWork = async (isForced: boolean): Promise<void> => {
+      const signal = AbortSignal.any([AbortSignal.timeout(isForced ? OPENCODE_LAST_STOP_MS : OPENCODE_STOP_LIMIT_MS), childExitAbort.signal]);
+      for (const id of [...work.map((entry) => entry.id).filter((id) => id !== remoteSessionId), remoteSessionId]) {
+        await requestOpenCode(server, 'POST', `/session/${encodeSafePathSegment(id, 'sessionId')}/abort`, { signal }).then(discardBody).catch(() => {});
+      }
     };
     /** Keeps `work` as it is in OpenCode, for as long as something goes on. */
     const followWork = async (wasAtWork = false): Promise<void> => {
@@ -2257,6 +2264,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
         // Without a reply Stop is for what still runs. That ends with the server; the next message opens
         // the conversation again.
         if (!turnInFlight && !closed && (await readWork().catch(() => [])).length === 0) return;
+        // A server the user runs goes on when GoodVibes leaves it.
+        if (inGiven && !closed) await stopWork(isForced);
         await endServer(isForced);
       },
       rollback: async (_turns: number, firstRemovedUserMessageId?: string) => {

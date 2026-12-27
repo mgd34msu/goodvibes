@@ -1,30 +1,33 @@
 /** A copy of `agy` that GoodVibes fetches from Google for itself, where Google's installer does not work. */
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
-  chmodSync,
-  createReadStream,
+  closeSync,
+  constants,
   existsSync,
-  mkdirSync,
+  fchmodSync,
+  fstatSync,
+  ftruncate,
   mkdtempSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
+  read,
+  write,
 } from 'node:fs';
-import { open, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { Readable } from 'node:stream';
+import { promisify } from 'node:util';
 import { createGunzip } from 'node:zlib';
 import { firstChars, lastChars } from '@goodvibes/contracts';
 import { whyFetchFailed } from '@goodvibes/contracts/no-answer';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { acpInitializeParams, type AcpSubprocessLike } from '@goodvibes/driver-acp';
 import { SERVICE_ENDS, type FetchOptions } from '@goodvibes/driver-core';
-import { freeSpaceIn, isDiskFull, readBoundedJsonStrict, removeTreeSync, requestUntilSilent, sizeText } from '@goodvibes/sandbox';
+import {
+  freeSpaceIn, isDiskFull, readBoundedJsonStrict, removeTreeSync, requestUntilSilent, sizeText, writeWholeIn, type HeldFolder,
+} from '@goodvibes/sandbox';
 import { readLines, stopProgram } from './agy-process.ts';
 import { antigravitySetupEnvironment } from './environment.ts';
 import { AntigravityError } from './error.ts';
+import { isMissing, openOwnFolder, readOwnFile } from './own-folder.ts';
 import { parseAntigravityVersion } from './version.ts';
 
 const MANIFESTS = 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests';
@@ -34,6 +37,15 @@ const PROGRAM = process.platform === 'win32' ? 'agy.exe' : 'agy';
 const ARCHIVED_PROGRAM = 'antigravity';
 /** How the folder of a release begins that isn't ready yet. */
 const BEGUN = 'new-';
+/** In that folder: what has arrived of Google's archive. */
+const ARCHIVE = 'download';
+const VERSION = /^\d+\.\d+\.\d+$/;
+/** Names the version in use. */
+const IN_USE = 'in-use.json';
+
+/** The last one, where there is such a thing: opening a pipe would wait for who reads it. */
+const TO_FILL = constants.O_RDWR | constants.O_CREAT | (constants.O_NONBLOCK ?? 0);
+const NEW_FILE = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL;
 
 /** A list of releases names one release. */
 const MANIFEST_MAX_BYTES = 1024 * 1024;
@@ -109,6 +121,31 @@ function requireSpace(dir: string, bytes: number): void {
   throw new AntigravityError(`There is not enough room on the disk for Antigravity: ${sizeText(missing)} more are needed in ${dir}.`);
 }
 
+const [readSome, writeSome, cutTo] = [promisify(read), promisify(write), promisify(ftruncate)];
+const READ_AT_ONCE = 256 * 1024;
+
+/** Writes all of it, from `from` on or else at the end: a full disk may take only a part. */
+async function writeAll(fd: number, bytes: Uint8Array, from?: number): Promise<void> {
+  for (let at = 0; at < bytes.length;) {
+    at += (await writeSome(fd, bytes, at, bytes.length - at, from === undefined ? null : from + at)).bytesWritten;
+  }
+}
+
+/** What has arrived of the archive, to go on with. Anything else in its place gives way to a new file. */
+function openArchive(folder: HeldFolder): number {
+  try {
+    const fd = folder.open(ARCHIVE, TO_FILL);
+    const info = fstatSync(fd);
+    // With a second name, it may be a file of the person's.
+    if (info.isFile() && info.nlink === 1) return fd;
+    closeSync(fd);
+  } catch {
+    // A link or a folder.
+  }
+  folder.removeNow(ARCHIVE);
+  return folder.open(ARCHIVE, TO_FILL | constants.O_EXCL);
+}
+
 /** The archive as far as it has arrived, also in an earlier try. */
 class PartialArchive {
   bytes = 0;
@@ -118,27 +155,40 @@ class PartialArchive {
   canGoOn = true;
   private hash = createHash('sha512');
 
-  private constructor(private readonly file: FileHandle) {}
+  private constructor(private readonly fd: number) {}
 
-  static async open(path: string): Promise<PartialArchive> {
-    const archive = new PartialArchive(await open(path, existsSync(path) ? 'r+' : 'w+', 0o600));
-    for await (const chunk of createReadStream(path)) {
-      archive.hash.update(chunk as Buffer);
-      archive.bytes += (chunk as Buffer).length;
+  static async open(folder: HeldFolder): Promise<PartialArchive> {
+    const archive = new PartialArchive(openArchive(folder));
+    try {
+      for await (const piece of archive.pieces()) {
+        archive.hash.update(piece);
+        archive.bytes += piece.length;
+      }
+      return archive;
+    } catch (err) {
+      archive.close();
+      throw err;
     }
-    return archive;
+  }
+
+  /** All of it, from the beginning. Not as a stream of the file, which closes it when it is stopped early. */
+  async *pieces(): AsyncGenerator<Buffer> {
+    for (let at = 0; ;) {
+      const { bytesRead, buffer } = await readSome(this.fd, Buffer.allocUnsafe(READ_AT_ONCE), 0, READ_AT_ONCE, at);
+      if (bytesRead === 0) return;
+      at += bytesRead;
+      yield buffer.subarray(0, bytesRead);
+    }
   }
 
   async add(chunk: Uint8Array): Promise<void> {
     this.hash.update(chunk);
-    for (let at = 0; at < chunk.length;) {
-      at += (await this.file.write(chunk, at, chunk.length - at, this.bytes + at)).bytesWritten;
-    }
+    await writeAll(this.fd, chunk, this.bytes);
     this.bytes += chunk.length;
   }
 
   async startAnew(): Promise<void> {
-    await this.file.truncate(0);
+    await cutTo(this.fd, 0);
     this.hash = createHash('sha512');
     this.bytes = 0;
     this.isPieced = false;
@@ -149,8 +199,8 @@ class PartialArchive {
     return this.hash.digest('hex');
   }
 
-  close(): Promise<void> {
-    return this.file.close();
+  close(): void {
+    closeSync(this.fd);
   }
 }
 
@@ -223,28 +273,24 @@ async function fetchWhole(release: AntigravityRelease, archive: PartialArchive, 
   }
 }
 
-async function download(release: AntigravityRelease, file: string, dir: string, fetchImpl: typeof fetch, options: FetchOptions): Promise<void> {
-  const archive = await PartialArchive.open(file);
-  try {
+async function download(release: AntigravityRelease, archive: PartialArchive, dir: string, fetchImpl: typeof fetch, options: FetchOptions): Promise<void> {
+  await fetchWhole(release, archive, dir, fetchImpl, options);
+  if (archive.sum() === release.sha512) return;
+  const wasPieced = archive.isPieced;
+  await archive.startAnew();
+  if (wasPieced) {
+    // The parts do not fit together
     await fetchWhole(release, archive, dir, fetchImpl, options);
     if (archive.sum() === release.sha512) return;
-    const wasPieced = archive.isPieced;
-    await archive.startAnew();
-    if (wasPieced) {
-      // The parts do not fit together
-      await fetchWhole(release, archive, dir, fetchImpl, options);
-      if (archive.sum() === release.sha512) return;
-    }
-    throw new AntigravityError(`The downloaded Antigravity ${release.version} is not the file Google names. Nothing was changed.`);
-  } finally {
-    await archive.close();
   }
+  throw new AntigravityError(`The downloaded Antigravity ${release.version} is not the file Google names. Nothing was changed.`);
 }
 
-/** Takes the program out of Google's archive, a tar file with little else in it. */
-async function unpack(archive: string, program: string, dir: string): Promise<void> {
-  const out = await open(program, 'w', 0o700);
-  const unzipped = createReadStream(archive).pipe(createGunzip());
+/** Takes the program out of Google's archive, a tar file with little else in it, and writes it to `out`. */
+async function unpack(archive: PartialArchive, out: number, dir: string): Promise<void> {
+  const zipped = Readable.from(archive.pieces());
+  const unzipped = zipped.pipe(createGunzip());
+  zipped.on('error', (err) => unzipped.destroy(err));
   /** Bytes that still belong to the file at hand, its filling to a full block included. */
   let inFile = 0;
   /** Those of them that are the program's. */
@@ -259,8 +305,7 @@ async function unpack(archive: string, program: string, dir: string): Promise<vo
           const part = data.subarray(0, inFile);
           if (wanted > 0) {
             const mine = part.subarray(0, wanted);
-            // `write` only returns how much a full disk took.
-            await out.appendFile(mine);
+            await writeAll(out, mine);
             wanted -= mine.length;
           }
           inFile -= part.length;
@@ -285,10 +330,35 @@ async function unpack(archive: string, program: string, dir: string): Promise<vo
     if (isDiskFull(err)) throw new AntigravityError('The disk filled up while Antigravity was unpacked.');
     throw err instanceof AntigravityError ? err : new AntigravityError(`Antigravity could not be unpacked: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
+    zipped.destroy();
     unzipped.destroy();
-    await out.close();
   }
   throw new AntigravityError('There is no program in the archive Google offers.');
+}
+
+/** Downloads a release into its folder, where the program is ready to be started afterwards. */
+async function fetchInto(folder: HeldFolder, release: AntigravityRelease, dir: string, fetchImpl: typeof fetch, options: FetchOptions): Promise<void> {
+  const archive = await PartialArchive.open(folder);
+  try {
+    await download(release, archive, dir, fetchImpl, options);
+    options.onProgress(`Unpacking Antigravity ${release.version}.`);
+    folder.removeNow(PROGRAM);
+    if (!release.url.endsWith('.tar.gz')) {
+      folder.rename(ARCHIVE, PROGRAM);
+      folder.chmod(PROGRAM, 0o755);
+      return;
+    }
+    const program = folder.open(PROGRAM, NEW_FILE, 0o700);
+    try {
+      await unpack(archive, program, dir);
+      fchmodSync(program, 0o755);
+    } finally {
+      closeSync(program);
+    }
+  } finally {
+    archive.close();
+  }
+  folder.removeNow(ARCHIVE);
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -376,20 +446,16 @@ async function requireStart(program: string, version: string, start: Antigravity
 
 /** The copies in one folder: each in a folder named after its version, and a file that names the one in use. */
 export class AntigravityOwnCopy {
-  private readonly inUse: string;
-
   constructor(
     readonly dir: string,
     private readonly start: AntigravityStarter,
     private readonly fetchImpl: typeof fetch = fetch,
-  ) {
-    this.inUse = join(dir, 'in-use.json');
-  }
+  ) {}
 
   private version(): string | undefined {
     try {
-      const { version } = JSON.parse(readFileSync(this.inUse, 'utf8')) as { readonly version?: unknown };
-      return typeof version === 'string' && /^\d+\.\d+\.\d+$/.test(version) ? version : undefined;
+      const version = asRecord(JSON.parse(readOwnFile(this.dir, join(this.dir, IN_USE))?.toString('utf8') ?? 'null'))?.['version'];
+      return typeof version === 'string' && VERSION.test(version) ? version : undefined;
     } catch {
       return undefined;
     }
@@ -408,55 +474,54 @@ export class AntigravityOwnCopy {
   /** Fetches the release Google offers. The copy in use stays when anything goes wrong. */
   async fetch(options: FetchOptions): Promise<void> {
     const release = await offeredAntigravity(this.fetchImpl, options.signal);
-    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    const fresh = join(this.dir, `${BEGUN}${release.version}`);
-    this.removeBegun(fresh);
-    const program = join(fresh, PROGRAM);
-    const archive = join(fresh, 'download');
+    const all = openOwnFolder(this.dir, this.dir, 'make');
     try {
-      mkdirSync(fresh, { recursive: true, mode: 0o700 });
-      await download(release, archive, this.dir, this.fetchImpl, options);
-      options.onProgress(`Unpacking Antigravity ${release.version}.`);
-      if (release.url.endsWith('.tar.gz')) await unpack(archive, program, this.dir);
-      else renameSync(archive, program);
-      chmodSync(program, 0o755);
+      await this.fetchAmong(all, release, options);
+    } finally {
+      all.close();
+    }
+  }
+
+  private async fetchAmong(all: HeldFolder, release: AntigravityRelease, options: FetchOptions): Promise<void> {
+    const { version } = release;
+    const fresh = `${BEGUN}${version}`;
+    // What is left of downloads of other releases.
+    for (const name of all.names()) if (name.startsWith(BEGUN) && name !== fresh) await all.removeAll(name);
+    try {
+      const folder = all.folder(fresh, 'replace', 0o700);
+      try {
+        await fetchInto(folder, release, this.dir, this.fetchImpl, options);
+      } finally {
+        folder.close();
+      }
       options.signal.throwIfAborted();
-      options.onProgress(`Checking that Antigravity ${release.version} starts.`);
-      await requireStart(program, release.version, this.start, options.signal);
-      rmSync(archive, { force: true });
-      const folder = join(this.dir, release.version);
-      removeTreeSync(folder);
-      renameSync(fresh, folder);
+      options.onProgress(`Checking that Antigravity ${version} starts.`);
+      await requireStart(join(this.dir, fresh, PROGRAM), version, this.start, options.signal);
+      await all.removeAll(version);
+      all.rename(fresh, version);
       const before = this.version();
-      this.use(release.version);
-      this.removeOthers([release.version, before]);
+      writeWholeIn(all, IN_USE, Buffer.from(`${JSON.stringify({ version })}\n`), 0o600);
+      // The one before stays until the next, for a conversation that may still run on it.
+      for (const name of all.names()) if (VERSION.test(name) && name !== version && name !== before) await all.removeAll(name);
     } catch (err) {
-      if (!(err instanceof Interrupted) && options.signal.reason !== SERVICE_ENDS) removeTreeSync(fresh);
+      if (!(err instanceof Interrupted) && options.signal.reason !== SERVICE_ENDS) await all.removeAll(fresh);
       throw err;
     }
   }
 
-  /** What is left of downloads of other releases. */
-  private removeBegun(kept: string): void {
-    for (const name of readdirSync(this.dir)) {
-      if (name.startsWith(BEGUN) && join(this.dir, name) !== kept) removeTreeSync(join(this.dir, name));
-    }
-  }
-
-  private use(version: string): void {
-    const file = `${this.inUse}.${randomUUID()}`;
-    writeFileSync(file, `${JSON.stringify({ version })}\n`, { mode: 0o600 });
-    renameSync(file, this.inUse);
-  }
-
-  /** The one before stays until the next, for a conversation that may still run on it. */
-  private removeOthers(kept: readonly (string | undefined)[]): void {
-    for (const name of readdirSync(this.dir)) {
-      if (/^\d+\.\d+\.\d+$/.test(name) && !kept.includes(name)) removeTreeSync(join(this.dir, name));
-    }
-  }
-
+  /** Deletes all copies. The folder itself stays: the person may have moved it to another drive, beside things of their own. */
   remove(): void {
-    removeTreeSync(this.dir);
+    let all: HeldFolder;
+    try {
+      all = openOwnFolder(this.dir);
+    } catch (err) {
+      if (isMissing(err)) return;
+      throw err;
+    }
+    try {
+      for (const name of all.names()) if (VERSION.test(name) || name.startsWith(BEGUN) || name.startsWith(IN_USE)) all.removeNow(name);
+    } finally {
+      all.close();
+    }
   }
 }

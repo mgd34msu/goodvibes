@@ -774,8 +774,22 @@ export function buildLandlockWrappedCommand(
       return { folder, above };
     });
   };
+  /** What Bun needs where nobody answers for these folders: with `helper` in a command without a session, though not for the ones it looks after. */
+  const listsForIt = (): BunLists | null => {
+    if (options.noOtherPrograms) return null;
+    // What else lies above the folders of the person that the command may read is no business of Bun's, and it would stop at a file that it can't read.
+    const isOwn = ({ at, isClosed }: { readonly at: string; readonly isClosed: boolean }): boolean => !isClosed && (options.ownFolders ?? []).some((own) => isPathAtOrInside(at, own));
+    const allAbove = foldersAbove();
+    const unlisted = [
+      ...(options.helper ? [] : [...held.keys()].filter((folder) => !canList(folder))),
+      ...allAbove.flatMap(({ above }) => above.filter(isOwn).map(({ at }) => at)),
+    ];
+    const reached = allAbove.flatMap(({ folder, above }) => (above.every(isOwn) ? [] : [folder]));
+    return unlisted.length > 0 || reached.length > 0 ? listsForBun(rawHome, options.sessionFolder, unlisted, reached) : null;
+  };
   if (options.helper) {
     grantGitFoldersInFixed();
+    const bun = options.shared ? null : listsForIt();
     /** The folders above the ones of the command. They can be listed, but not what else is in them. */
     const entriesAbove = (shared: SharedTmp): readonly LandlockEntry[] => foldersAbove().flatMap(({ folder, above }) => {
       const way = above.some(({ isClosed }) => isClosed) ? showWay(shared.above, folder) : null;
@@ -830,15 +844,16 @@ export function buildLandlockWrappedCommand(
             ...(options.shared.poolInTmp ? [['brief', options.shared.poolInTmp] as const] : []),
           ]
         : []),
+      ...(bun
+        ? [
+            ...bun.readable.map((path) => ['ro', path] as const),
+            ...(takesLibrary ? [['set', `GV_BUN=${bun.place}`] as const, ['preload', bun.library] as const] : [['for-bun', join(bun.place, BUN_SCRIPTS)] as const]),
+          ]
+        : []),
     ];
     return landlockArgs(options.helper, list, [...(options.before ?? []), ...effectiveArgv], options.noOtherPrograms);
   }
-  // What else lies above the folders of the person that the command may read is no business of Bun's, and it would stop at a file that it can't read.
-  const isOwn = ({ at, isClosed }: { readonly at: string; readonly isClosed: boolean }): boolean => !isClosed && (options.ownFolders ?? []).some((own) => isPathAtOrInside(at, own));
-  const allAbove = foldersAbove();
-  const unlisted = [...[...held.keys()].filter((folder) => !canList(folder)), ...allAbove.flatMap(({ above }) => above.filter(isOwn).map(({ at }) => at))];
-  const reached = allAbove.flatMap(({ folder, above }) => (above.every(isOwn) ? [] : [folder]));
-  configs.push(config(unlisted.length > 0 || reached.length > 0 ? listsForBun(rawHome, options.sessionFolder, unlisted, reached) : null));
+  configs.push(config(listsForIt()));
   options.gitCommand?.setRights?.({ held, writable: rwSet });
   options.tellFolders?.({ held, canList, cwd: realCwd, home: realHome });
   const all = configs.at(-1) ?? '';

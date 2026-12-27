@@ -1619,7 +1619,7 @@ describe('origin and transport security', () => {
     }
   });
 
-  test('remote.trustProxy rejects non-boolean values, uses strict === true, and honors case-insensitive X-Forwarded-Proto', async () => {
+  test('remote.trustProxy rejects non-boolean values, and a browser on https keeps the cookie of the sign-in to https', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r2-trustproxy-'));
     const daemon = await startDaemon({
       port: 0,
@@ -1638,22 +1638,11 @@ describe('origin and transport security', () => {
       expect(numRes.ok).toBe(false);
       expect(numRes.message ?? '').toMatch(/boolean/i);
 
-      // Even if legacy/corrupted string 'false' exists in SQLite, strict === true treats it as disabled
-      daemon.sink.setSetting('remote.trustProxy', 'false');
-      const noTrustRes = await fetch(`${daemon.url}/api/browser-session`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${daemon.token}`,
-          'X-Forwarded-Proto': 'HTTPS',
-        },
-      });
-      expect(noTrustRes.status).toBe(200);
-      expect(noTrustRes.headers.get('set-cookie') ?? '').not.toContain('; Secure');
+      const plainRes = await fetch(`${daemon.url}/api/browser-session`, { method: 'POST', headers: { Authorization: `Bearer ${daemon.token}` } });
+      expect(plainRes.status).toBe(200);
+      expect(plainRes.headers.get('set-cookie') ?? '').not.toContain('; Secure');
 
-      // When explicitly set to boolean true, uppercase/mixed-case X-Forwarded-Proto sets '; Secure' on both browser-session and logout
-      const okSet = await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'remote.trustProxy', value: true });
-      expect(okSet.ok).toBe(true);
-
+      // What ends https on this computer, such as Tailscale Serve, is believed without the setting
       const sessionRes = await fetch(`${daemon.url}/api/browser-session`, {
         method: 'POST',
         headers: {

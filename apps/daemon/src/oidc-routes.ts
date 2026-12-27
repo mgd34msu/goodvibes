@@ -364,7 +364,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
   };
 
   const handleOidcStart: DaemonOidcAuthService['handleOidcStart'] = async (req, helpers) => {
-    const { url, isHttpsRequest, withCors } = helpers;
+    const { url, isCookieForHttps, withCors } = helpers;
     if (req.method !== 'GET') {
       return withCors(
         new Response('Method Not Allowed', {
@@ -382,7 +382,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     try {
       const started = await active.service.beginAuthorization();
       const maxAgeSec = Math.max(60, Math.floor(OIDC_TRANSACTION_TTL_MS / 1000));
-      const txCookie = transactionCookie(active.config.redirectUri, started.state, maxAgeSec, isHttpsRequest);
+      const txCookie = transactionCookie(active.config.redirectUri, started.state, maxAgeSec, isCookieForHttps);
       const headers = new Headers({
         location: started.authorizationUrl,
         'cache-control': 'no-store',
@@ -397,9 +397,9 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
   };
 
   const handleOidcCallback: DaemonOidcAuthService['handleOidcCallback'] = async (req, helpers) => {
-    const { url, isHttpsRequest, withCors } = helpers;
-    const secureAttr = isHttpsRequest ? '; Secure' : '';
-    const clearTxCookie = transactionCookie(readStoredConfig(daemon.sink)?.redirectUri, '', 0, isHttpsRequest);
+    const { url, isCookieForHttps, withCors } = helpers;
+    const secureAttr = isCookieForHttps ? '; Secure' : '';
+    const clearTxCookie = transactionCookie(readStoredConfig(daemon.sink)?.redirectUri, '', 0, isCookieForHttps);
     const refuse = (code: string, message: string, status: number): Response =>
       withCors(notSignedIn(req, url, code, message, status, clearTxCookie));
 
@@ -537,7 +537,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
   };
 
   const handleOidcLogout: DaemonOidcAuthService['handleOidcLogout'] = async (req, helpers) => {
-    const { isHttpsRequest, withCors, isAllowedForRequest } = helpers;
+    const { isCookieForHttps, withCors, isAllowedForRequest } = helpers;
     if (req.method !== 'POST') {
       return withCors(
         new Response('Method Not Allowed', {
@@ -553,10 +553,10 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
       return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
     }
     if (cookieId) daemon.auth.endBrowserSession(cookieId);
-    const secureAttr = isHttpsRequest ? '; Secure' : '';
+    const secureAttr = isCookieForHttps ? '; Secure' : '';
     const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
     headers.append('set-cookie', `gv_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureAttr}`);
-    headers.append('set-cookie', transactionCookie(readStoredConfig(daemon.sink)?.redirectUri, '', 0, isHttpsRequest));
+    headers.append('set-cookie', transactionCookie(readStoredConfig(daemon.sink)?.redirectUri, '', 0, isCookieForHttps));
     return withCors(Response.json({ ok: true }, { status: 200, headers }));
   };
 

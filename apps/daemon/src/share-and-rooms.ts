@@ -415,7 +415,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     );
 
   const handleShareRedeem: DaemonShareAndRoomsService['handleShareRedeem'] = async (req, helpers) => {
-    const { url, originCheckOpts, isHttpsRequest, withCors, resolveClientIp } = helpers;
+    const { url, originCheckOpts, isCookieForHttps, withCors, resolveClientIp } = helpers;
     if (req.method !== 'POST') {
       return withCors(
         new Response('Method Not Allowed', {
@@ -592,7 +592,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       }
     }
 
-    const secureAttr = isHttpsRequest ? '; Secure' : '';
+    const secureAttr = isCookieForHttps ? '; Secure' : '';
     return withCors(
       Response.json(
         {

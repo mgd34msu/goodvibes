@@ -74,8 +74,8 @@ export interface WorkflowRemoteStepExecutor<TStep = WorkflowPlacedStepDescriptor
     readonly context: TContext;
   }): Promise<string>;
   /**
-   * After a restart: what has become of a step that was given to a node before it. `undefined` when the
-   * node never got it.
+   * After a restart: what has become of a step that was given to a node before it. `undefined`, or an error as for
+   * `executeRemoteStep`, when the node never got it.
    */
   resumeRemoteStep?(input: {
     readonly runId: string;
@@ -164,7 +164,11 @@ export async function executePlacedWorkflowStep<TStep extends WorkflowPlacedStep
       signal: input.signal,
       context: input.context,
     });
-    if (resumed) return { output: await resumed, executedOnNodeId: nodeId, fencingToken, failedOverFromNodes: [] };
+    try {
+      if (resumed) return { output: await resumed, executedOnNodeId: nodeId, fencingToken, failedOverFromNodes: [] };
+    } catch (err) {
+      if (!isRemoteWorkerDisconnectError(err)) throw err;
+    }
   }
   const placement = input.step.placement;
   const affinity: WorkflowStepAffinity = placement?.affinity ?? (

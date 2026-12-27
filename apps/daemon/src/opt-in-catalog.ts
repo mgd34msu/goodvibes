@@ -1170,6 +1170,7 @@ export function createDefaultOptInCatalog(deps: {
         ...(deps.onWorkflowsReady ? { onReady: deps.onWorkflowsReady } : {}),
         autoResumeInterrupted: deps.autoResumeInterruptedWorkflows ?? true,
         whenToolsReady: deps.whenToolsReady,
+        isEnding: deps.isEnding,
       });
     }),
     entry('mod-browser', async () => {

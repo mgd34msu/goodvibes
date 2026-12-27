@@ -55,6 +55,8 @@ interface Running extends Then {
 }
 
 const KEPT_FOR_A_PART = 64;
+/** What counts of it even for one who doesn't ask for its value. */
+const isMoreThanItsValue = ({ standsFor, kind = '' }: Variable): boolean => standsFor !== undefined || hasPlaces(kind);
 
 export class DoneBefore {
   readonly asked: AskedFor = { variables: new Asked(), functions: new Asked(), aliases: new Asked(), files: new Asked() };
@@ -225,7 +227,7 @@ export class DoneBefore {
 
   private numberOfVariable(variable: Variable, ways: Ways): number {
     return this.numberWith(variable, ways, () => [
-      `${Number(variable.isExported)}${variable.letters ?? ''}`, ...variable.standsFor === undefined ? [] : ['&', variable.standsFor], ...[...variable.items].flat(),
+      `${Number(variable.isExported)}${variable.letters ?? ''}`, variable.kind ?? '', ...variable.standsFor === undefined ? [] : ['&', variable.standsFor], ...[...variable.items].flat(),
     ]);
   }
 
@@ -234,9 +236,9 @@ export class DoneBefore {
       const own = withoutValue(name);
       const variable = world.variables.peek(own ?? name);
       if (own === undefined) return variable ? this.numberOfVariable(variable, world.ways) : -1;
-      if (variable?.standsFor !== undefined) return this.numberOfVariable(variable, world.ways);
+      if (variable && isMoreThanItsValue(variable)) return this.numberOfVariable(variable, world.ways);
       // One that isn't set is like one that is without being handed on.
-      const kind = !variable && this.progress.isSetOutside(own) ? '-' : `${Number(variable?.isExported ?? false)}${variable?.letters ?? ''}`;
+      const kind = !variable && this.progress.isSetOutside(own) ? '-' : `${Number(variable?.isExported ?? false)}${variable?.letters ?? ''}${variable?.kind ?? ''}`;
       return this.numberOfText(`\0${kind}${name === kindAndSize(own) && (variable?.items.size ?? 0) > 1 ? '+' : ''}`);
     }
     const text = world[kind].peek(name);
@@ -276,7 +278,7 @@ export class DoneBefore {
         if (kind !== 'variables') { texts.push(world[kind].peek(name) ?? ''); continue; }
         const own = withoutValue(name);
         const variable = world.variables.peek(own ?? name);
-        if (own === undefined || variable?.standsFor !== undefined) texts.push(variable?.standsFor ?? '', ...variable?.items.values() ?? []);
+        if (variable && (own === undefined || isMoreThanItsValue(variable))) texts.push(variable.standsFor ?? '', variable.kind ?? '', ...variable.items.values());
       }
     }
     return texts.filter(hasPlaces).map((text) => this.texts.under(text, world.ways)).filter(hasPlaces);
@@ -296,8 +298,8 @@ export class DoneBefore {
     const after = start.copy();
     for (const name of changed.variables) {
       const variable = end.variables.peek(name);
-      after.put(name, variable && [variable.standsFor ?? '', ...variable.items.values()].some(hasPlaces)
-        ? { ...variable, items: new Map([...variable.items].map(([place, text]) => [place, renew(text)])), standsFor: now(variable.standsFor) }
+      after.put(name, variable && [variable.standsFor ?? '', variable.kind ?? '', ...variable.items.values()].some(hasPlaces)
+        ? { ...variable, items: new Map([...variable.items].map(([place, text]) => [place, renew(text)])), standsFor: now(variable.standsFor), kind: now(variable.kind) }
         : variable);
     }
     for (const kind of NAMES_OF_TEXTS) {

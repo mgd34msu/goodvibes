@@ -13,7 +13,7 @@ interface Outside {
 }
 
 /** In a longer list the words aren't kept each at its place. */
-const MOST_ITEMS_APART = 256;
+export const MOST_ITEMS_APART = 256;
 /** What all else is looked up from stays as it is. */
 const EXACT = new Set(['PWD', 'OLDPWD', 'HOME', 'IFS']);
 
@@ -24,7 +24,7 @@ const isAnyLength = (words: readonly string[]): boolean => words.length === 1 &&
 export function isSameVariable(one: Variable | undefined, other: Variable | undefined): boolean {
   if (one === other) return true;
   return one !== undefined && other !== undefined && one.isExported === other.isExported && one.letters === other.letters && one.standsFor === other.standsFor
-    && one.items.size === other.items.size && [...one.items].every(([place, text]) => other.items.get(place) === text);
+    && one.kind === other.kind && one.items.size === other.items.size && [...one.items].every(([place, text]) => other.items.get(place) === text);
 }
 
 /** Whether a part begins the same: with the same arguments, the same input, and these variables. */
@@ -166,6 +166,7 @@ export class OneForSeveral {
       letters: each.find(({ variable }) => variable?.letters !== undefined)?.variable?.letters,
       standsFor: each.every(({ variable }) => variable?.standsFor === undefined) ? undefined
         : this.texts.eachOf(each.flatMap(({ world, variable }) => (variable ? [this.texts.under(variable.standsFor ?? UNSET, world.ways)] : []))),
+      kind: each.every(({ variable }) => variable?.kind === undefined) ? undefined : this.texts.eachOf(each.map(({ world, variable }) => this.texts.under(variable?.kind ?? '', world.ways))),
     };
   }
 

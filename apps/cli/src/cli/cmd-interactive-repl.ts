@@ -2186,7 +2186,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (step.kind === 'next') {
           const index = questionProgress.get(card.id)?.length ?? 0;
           const question = card.questions![index]!;
-          writeInline(`\n${formatQuestionLines(question, index, card.questions!.length).join('\n')}\n${questionHint(question)}\n`);
+          writeInline(`\n${formatQuestionLines(card, index).join('\n')}\n${questionHint(question)}\n`);
         } else {
           try {
             await activeClient.call('approval.resolve', {

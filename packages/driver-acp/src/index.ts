@@ -13,6 +13,7 @@ import {
   doneOrAborted,
   drainStream,
   extractHarnessApprovalTargets,
+  formAsQuestions,
   formatHandoffPrefix,
   readOnlyFoldersNote,
   isPathWithinAnyBindRoot,
@@ -57,7 +58,6 @@ import type { AcpAgentTraits } from './agent-traits.ts';
 import { readClientFile } from './client-files.ts';
 import { acpChildEnvironment, acpConnectionParty } from './connection-party.ts';
 import { FilesBeforeEdits } from './edit-lines.ts';
-import { formAsQuestions } from './elicitation-form.ts';
 import { AcpHostError, parseAcpAgentCommandEnv } from './manager.ts';
 import { type AcpHelper, type AcpPromptFailure, OpenTurn } from './open-turn.ts';
 import { AcpPermissionWire } from './permission-wire.ts';
@@ -1184,7 +1184,7 @@ export class AcpAgentDriver implements AgentDriver {
         } else {
           const answers = await askQuestions(
             callbacks,
-            questionRequest({ callId: randomUUID(), toolName: 'elicitation', questions: form.questions }),
+            { ...questionRequest({ callId: randomUUID(), toolName: 'elicitation', questions: form.questions }), summary: form.summary },
             turnSignal,
           ).catch(() => undefined);
           const content = answers ? form.content(answers) : undefined;

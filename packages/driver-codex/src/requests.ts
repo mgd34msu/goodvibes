@@ -62,17 +62,20 @@ export async function answerCodexRequest(
 
 type Scope = NonNullable<DriverApprovalOutcome['scope']>;
 
-/** For how long the user approves; undefined when they decline, and when the turn is over by the time they answer. */
-async function askUser(request: DriverApprovalRequest, { callbacks, over, onSessionApproval }: CodexAskingTurn): Promise<Scope | undefined> {
+/** For how long the user approves, and their answers to questions; undefined when they decline, and when the turn is over by the time they answer. */
+async function askUser(
+  request: DriverApprovalRequest,
+  { callbacks, over, onSessionApproval }: CodexAskingTurn,
+): Promise<{ readonly scope: Scope; readonly answers: DriverApprovalOutcome['answers'] } | undefined> {
   if (over.aborted) return undefined;
   const card = { ...request, signal: over };
   try {
-    const { approved, scope = 'once' }: DriverApprovalOutcome = callbacks.onApprovalDetailed
+    const { approved, scope = 'once', answers }: DriverApprovalOutcome = callbacks.onApprovalDetailed
       ? await callbacks.onApprovalDetailed(card, over)
       : { approved: await callbacks.onApproval(card, over) };
     if (!approved || over.aborted) return undefined;
     if (scope === 'session') onSessionApproval?.();
-    return scope;
+    return { scope, answers };
   } catch {
     return undefined;
   }
@@ -100,8 +103,8 @@ async function answerAction(
   // Codex asks at Full access as well, about commands it takes for dangerous. The level allows those. A
   // request about the network comes from the list the user made for it, so the user decides.
   if (isFullAccessLevel(turn.level) && !(subject === 'command' && isAboutNetwork(params))) return 'accept';
-  const scope = await askUser(approvalRequest(subject, params, turn), turn);
-  return scope === undefined ? 'decline' : scope === 'session' ? 'acceptForSession' : 'accept';
+  const given = await askUser(approvalRequest(subject, params, turn), turn);
+  return !given ? 'decline' : given.scope === 'session' ? 'acceptForSession' : 'accept';
 }
 
 function isAboutNetwork({ networkApprovalContext, proposedNetworkPolicyAmendments: proposed }: Fields): boolean {
@@ -110,10 +113,10 @@ function isAboutNetwork({ networkApprovalContext, proposedNetworkPolicyAmendment
 
 /** This request is answered with what is granted: nothing, or all that was asked for. */
 async function answerPermissions(params: Fields, turn: CodexAskingTurn | undefined): Promise<Fields> {
-  const scope = turn && await askUser(approvalRequest('permissions', params, turn), turn);
+  const given = turn && await askUser(approvalRequest('permissions', params, turn), turn);
   return {
-    permissions: scope === undefined ? {} : record(params['permissions']) ?? {},
-    scope: scope === 'session' ? 'session' : 'turn',
+    permissions: given ? record(params['permissions']) ?? {} : {},
+    scope: given?.scope === 'session' ? 'session' : 'turn',
   };
 }
 
@@ -169,11 +172,13 @@ async function answerServerPrompt(params: Fields, turn: CodexAskingTurn | undefi
   // A server can take a refusal for the user's lasting answer, so a prompt nobody saw is called off instead.
   const calledOff = { action: 'cancel' };
   if (!turn || !canShowMcpPrompt(prompt)) return calledOff;
-  if (isFullAccessLevel(turn.level)) return { ...mcpPromptAnswer(prompt, 'once') };
-  const scope = await askUser(mcpPromptRequest(prompt, randomUUID(), `Codex · ${mcpPromptAppName(prompt)}`), turn);
+  const request = mcpPromptRequest(prompt, randomUUID(), `Codex · ${mcpPromptAppName(prompt)}`);
+  // No level knows the answer to a question.
+  if (isFullAccessLevel(turn.level) && !request.questions) return { ...mcpPromptAnswer(prompt, 'once') };
+  const given = await askUser(request, turn);
   if (turn.over.aborted) return calledOff;
-  if (scope === undefined) return { ...mcpPromptAnswer(prompt, 'no') };
-  return { ...mcpPromptAnswer(prompt, scope === 'workspace' ? 'once' : scope) };
+  if (!given) return { ...mcpPromptAnswer(prompt, 'no') };
+  return { ...mcpPromptAnswer(prompt, given.scope === 'workspace' ? 'once' : given.scope, given.answers) };
 }
 
 // ---------------------------------------------------------------------------

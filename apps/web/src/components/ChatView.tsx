@@ -38,6 +38,7 @@ import {
 } from '@goodvibes/client-runtime';
 import {
   acpSelection,
+  beforeQuestions,
   DRIVER_IDS,
   PROGRAM_NAMES,
   programKey,
@@ -1804,7 +1805,7 @@ export function ChatView(props: {
                     <span className="gv-pill">{app.toolName}</span>
                   </span>
                 </div>
-                {!app.questions && <div>{app.summary}</div>}
+                {(!app.questions || beforeQuestions(app)) && <div>{app.summary}</div>}
                 <DeletedPaths deletes={app.deletes} />
                 {app.detail && app.detailKind && (
                   <div className="gv-muted" style={{ fontSize: 12 }}>{approvalDetailLabel(app.detailKind)}</div>

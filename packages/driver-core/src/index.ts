@@ -88,6 +88,7 @@ export { type DriverOwnTurn, type DriverOwnTurnContent, type DriverTypedMessage 
 export { SILENCE_LIMIT_MS, watchReply, type WatchedReply } from './reply-watch.ts';
 export { folderAfter, ShellCommands, type DriverShellCommand } from './shell-commands.ts';
 export { answerValues, askQuestions, questionRequest } from './questions.ts';
+export { formAsQuestions, type ElicitationForm } from './elicitation-form.ts';
 export {
   canShowMcpPrompt,
   mcpPromptAnswer,

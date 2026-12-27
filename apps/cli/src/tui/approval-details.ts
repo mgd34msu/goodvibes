@@ -26,7 +26,7 @@ export function approvalDetailLines(approval: ApprovalRecord): string[] {
   };
   const { questions } = approval;
   if (questions?.length) {
-    addText('Questions:', questions.flatMap((question, i) => formatQuestionLines(question, i, questions.length)).join('\n'));
+    addText('Questions:', questions.flatMap((_, i) => formatQuestionLines(approval, i)).join('\n'));
   } else {
     addText('Summary:', approval.summary);
   }

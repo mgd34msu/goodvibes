@@ -1,6 +1,6 @@
 /** Hands a mail over to Gmail or Outlook, a large one in pieces. How large it may be is up to them. */
 import { fileSizeText, readableErrorBody, StoppedError } from '@goodvibes/contracts';
-import { Pace, readBoundedJsonStrict, readBoundedTextStream } from '@goodvibes/sandbox';
+import { Pace, readBoundedJsonStrict, readBoundedTextStream, readFittingJson } from '@goodvibes/sandbox';
 import { base64Of, piecesOf, sizeAsText, type ComposedMail, type OutgoingFile } from './mime.ts';
 import { AnswerLostError, type MailRequestInit } from './pinned-transport.ts';
 
@@ -259,7 +259,8 @@ export async function sendWithOutlook(line: MailLine, address: string | undefine
   // waited for, or it would stay there.
   const created = await line.ask(`${OUTLOOK}/messages`, post(message));
   if (!created.ok) throw await refusal('Outlook', 'the mail', created);
-  const { id } = (await readBoundedJsonStrict(created, 32 * 1024 * 1024, 'Outlook')) as { id?: unknown };
+  // The whole mail comes back
+  const { id } = (await readFittingJson(created, 'Outlook')) as { id?: unknown };
   if (typeof id !== 'string' || !id) throw new Error('Outlook did not say where the mail goes');
   const draft = `${OUTLOOK}/messages/${encodeURIComponent(id)}`;
   try {

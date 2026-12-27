@@ -1,6 +1,7 @@
 import {
   accessSync,
   chmodSync,
+  chownSync,
   closeSync,
   constants,
   linkSync,
@@ -20,21 +21,22 @@ import {
   type Stats,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { giveLinkTimes, setWholeMode } from './carry-over.ts';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type GitCommand } from './git-command.ts';
 import { LaterGitFolders } from './git-later.ts';
 import { type DiskTime, GitLinks } from './git-links.ts';
 import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy, SHOWN_AT, type AfterLook } from './git-settings.ts';
 import { GitSteps, STEPS } from './git-steps.ts';
-import { openOrMakeFolder } from './held-folder.ts';
+import { GIVES_GROUP, openOrMakeFolder } from './held-folder.ts';
 import { HelperQuestions } from './helper-questions.ts';
 import { KeptRights, permissionsStay } from './kept-rights.ts';
 import { rightsInSubmodule } from './landlock.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
-import { freeNameBeside, moveBeside, moveToFreeName, savedBeside } from './move-entry.ts';
+import { freeNameBeside, moveBeside, moveToFreeName, nameBeside, savedBeside } from './move-entry.ts';
 import { isPathAtOrInside, isStandInContentPath, listStandInRoots, remembered } from './paths.ts';
 import { isProcessRunning, processName } from './process-start.ts';
-import { FolderRights, openForOwner, OWNER, removeAllSync, removeIfPossible, setMode, whileOpen } from './rights.ts';
+import { FolderRights, modeOf, openForOwner, OWNER, removeAllSync, removeIfPossible, setMode, whileOpen } from './rights.ts';
 import { MADE, removeMadeFolders, RULES } from './seatbelt-start.ts';
 import { openWorktrees, rightsOfWorktrees, WorktreeCheck } from './worktree-check.ts';
 import { closedNamesIn, type GitFolder, settingsFileOf, type Submodule, worktreesOf } from './worktree-git.ts';
@@ -138,14 +140,13 @@ function isMountPoint(path: string): boolean {
 }
 
 /**
- * The permissions of a folder, or null if it doesn't exist. It is an error if nothing can be put into it, unless a command
+ * What the system says of a folder, or null if it doesn't exist. It is an error if nothing can be put into it, unless a command
  * may change that: in the project, it can.
  */
-function modeIfUsable(folder: string, isInProject: boolean): number | null {
+function ifUsable(folder: string, isInProject: boolean): Stats | null {
   const st = lstatOrNull(folder);
-  if (!st) return null;
-  if (!isInProject || st.uid !== process.getuid?.()) accessSync(folder, constants.W_OK | constants.X_OK);
-  return st.mode & 0o7777;
+  if (st && (!isInProject || st.uid !== process.getuid?.())) accessSync(folder, constants.W_OK | constants.X_OK);
+  return st;
 }
 
 function linkTargetOrNull(path: string): string | null {
@@ -183,7 +184,7 @@ function removeSecondNames({ path, target }: StandInFolder): void {
     withRealFolder(target, (real) => {
       for (const name of names) {
         for (const at of [path, real]) {
-          const second = join(at, `.${name}.from-command`);
+          const second = join(at, nameBeside(`.${name}`));
           const st = lstatOrNull(second);
           if (!st?.isFile()) continue;
           const files = [join(path, name), join(real, name)].map(lstatOrNull);
@@ -222,6 +223,7 @@ function settle(from: OpenFolder, to: OpenFolder, name: string, notes: string[])
     unlinkSync(source);
     return;
   } else if (st.isSymbolicLink() && linkTargetOrNull(source) === linkTargetOrNull(target)) {
+    giveLinkTimes(target, lstatSync(source, { bigint: true }));
     unlinkSync(source);
     return;
   } else if (!st.isFile() && !st.isSymbolicLink()) {
@@ -359,9 +361,9 @@ export class StandInFolders {
   private addFolder({ target, seenAt, isInProject, isInGit = false }: StandInPlace): void {
     try {
       const path = join(this.dir, String(this.folders.length));
-      const mode = modeIfUsable(target, isInProject);
+      const real = ifUsable(target, isInProject);
       mkdirSync(path);
-      this.setMode(path, mode);
+      this.giveRights(path, real);
       this.folders.push({ path, target, bound: [], covered: [], links: {}, hidden: [] });
       this.readAt.set(path, lastChange(target));
       this.seenAt.set(path, seenAt);
@@ -373,18 +375,30 @@ export class StandInFolders {
     }
   }
 
-  /** Gives a folder the permissions of the real one. Its owner keeps his until the command starts. */
-  private setMode(path: string, mode: number | null): void {
-    if (mode === null) return;
+  /**
+   * Gives a folder the permissions of the real one, and its group if that is given on to what is new in it. Its owner keeps his
+   * until the command starts.
+   */
+  private giveRights(path: string, real: Stats | null): void {
+    if (!real) return;
+    const mode = modeOf(real);
     this.modes.set(path, mode);
-    if ((lstatSync(path).mode & 0o7777) !== (mode | OWNER)) chmodSync(path, mode | OWNER);
+    const own = lstatSync(path);
+    if ((mode & GIVES_GROUP) !== 0 && own.gid !== real.gid) {
+      try {
+        chownSync(path, own.uid, real.gid);
+      } catch {
+        // The person isn't in this group.
+      }
+    }
+    if (modeOf(own) !== (mode | OWNER)) setWholeMode(path, mode | OWNER);
   }
 
   private canBeUsedAgain(): boolean {
     try {
       for (const { path, target } of this.folders) {
         if (!lstatSync(path).isDirectory()) return false;
-        this.setMode(path, modeIfUsable(target, this.inProject.has(path)));
+        this.giveRights(path, ifUsable(target, this.inProject.has(path)));
         this.readAt.set(path, lastChange(target));
       }
       this.rights = new FolderRights();
@@ -646,7 +660,7 @@ export class StandInFolders {
     this.closedAt.clear();
     for (const [path, mode] of this.modes) {
       if ((mode & OWNER) === OWNER) continue;
-      chmodSync(path, mode);
+      setWholeMode(path, mode);
       this.closedAt.set(path, lstatSync(path).ctimeMs);
     }
     running.add(this);
@@ -1041,8 +1055,8 @@ export class StandInFolders {
     const note = `${folder.path}.part`;
     try {
       const part = readFileSync(note, 'utf8');
-      if (dirname(part) === folder.target && /^\..*\.from-command$/.test(basename(part)) && lstatOrNull(part)) {
-        withRealFolder(folder.target, (real) => rmSync(join(real, basename(part)), { force: true }));
+      if (/^\..*\.from-command$/.test(basename(part)) && lstatOrNull(part)) {
+        withRealFolder(dirname(part), (real) => rmSync(join(real, basename(part)), { force: true }));
       }
       unlinkSync(note);
     } catch {

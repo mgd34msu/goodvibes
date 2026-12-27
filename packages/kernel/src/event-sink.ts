@@ -822,6 +822,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     readonly pathPrefix?: string | undefined;
     readonly matchKey?: string | undefined;
     readonly covers?: string | undefined;
+    readonly inAdvance?: boolean | undefined;
     readonly action: 'allow' | 'deny';
     readonly createdAt: number;
   }> {
@@ -836,6 +837,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         path_prefix: string | null;
         match_key: string | null;
         covers: string | null;
+        in_advance: number | null;
         action: string;
         created_at: number;
       },
@@ -850,6 +852,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       ...(r.path_prefix !== null ? { pathPrefix: r.path_prefix } : {}),
       ...(r.match_key !== null ? { matchKey: r.match_key } : {}),
       ...(r.covers !== null ? { covers: r.covers } : {}),
+      ...(r.in_advance ? { inAdvance: true } : {}),
       action: r.action as 'allow' | 'deny',
       createdAt: r.created_at,
     }));
@@ -865,13 +868,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     readonly pathPrefix?: string | undefined;
     readonly matchKey?: string | undefined;
     readonly covers?: string | undefined;
+    readonly inAdvance?: boolean | undefined;
     readonly action: 'allow' | 'deny';
     readonly createdAt?: number | undefined;
   }): void {
     const id = rule.id ?? `rule_${randomUUID().slice(0, 10)}`;
     this.db.query(`
-      INSERT OR REPLACE INTO permission_rules (id, scope, session_id, workspace_root, tool_name, command_prefix, path_prefix, match_key, covers, action, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT OR REPLACE INTO permission_rules (id, scope, session_id, workspace_root, tool_name, command_prefix, path_prefix, match_key, covers, in_advance, action, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       rule.scope,
@@ -882,6 +886,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       rule.pathPrefix ?? null,
       rule.matchKey ?? null,
       rule.covers ?? null,
+      rule.inAdvance ? 1 : null,
       rule.action,
       rule.createdAt ?? Date.now(),
     );

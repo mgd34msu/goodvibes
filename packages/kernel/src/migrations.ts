@@ -1192,6 +1192,14 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: CORE_V27_TOOL_MEMORY_DDL,
     up: (db) => runStatements(db, CORE_V27_TOOL_MEMORY_DDL),
   },
+  {
+    version: 28,
+    name: 'core_v4_answers_in_advance',
+    checksumSource: '-- additive:permission_rules(in_advance)',
+    up(db) {
+      ensureColumn(db, 'permission_rules', 'in_advance', 'INTEGER');
+    },
+  },
 ];
 
 /**

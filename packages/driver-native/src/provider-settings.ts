@@ -14,12 +14,14 @@ function inForce(
   env: Env,
   entered: ReadonlyMap<string, string | undefined>,
 ): readonly ProviderSetting[] {
-  return needsToo.map(({ key, label, help, variables, usual }): ProviderSetting => {
+  return needsToo.map(({ key, label, help, variables, usual, problemOf }): ProviderSetting => {
     const about = { key, label, help };
     const own = entered.get(key);
-    if (own) return { ...about, value: own, from: inEnvironment(env, key) ? { variable: key } : 'entered' };
-    const variable = variables.find((name) => inEnvironment(env, name));
-    if (variable) return { ...about, value: inEnvironment(env, variable), from: { variable } };
+    if (own) return { ...about, value: own, from: inEnvironment(env, key) ? { variable: key } : 'entered', problem: problemOf(own) };
+    for (const variable of variables) {
+      const value = inEnvironment(env, variable);
+      if (value) return { ...about, value, from: { variable }, problem: problemOf(value) };
+    }
     return usual === undefined ? about : { ...about, value: usual, from: 'usual' };
   });
 }

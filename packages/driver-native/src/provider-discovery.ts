@@ -739,7 +739,7 @@ function withStatus(
     : read.map((setting): ProviderSetting => (setting.key === VERTEX_PROJECT ? { ...setting, value: signedInTo, from: 'sign-in' } : setting));
   const forOther: KeysAtHand['held'] = key || !keptBack ? undefined : { name: keptBack.name, hold: { why: 'other-server', problem: keptBack.problem } };
   const held = keys?.held ?? forOther;
-  const configured = keys?.isAwaited || (hasAccess && settings.every(({ value }) => value !== undefined));
+  const configured = keys?.isAwaited || (hasAccess && settings.every(({ value, problem }) => value !== undefined && problem === undefined));
   const place = keyPlace ?? (held && (held.name === spec.apiKeyEnv || held.name === spec.altApiKeyEnv) ? placeOf(env, held.name) : undefined);
   return {
     ...spec,

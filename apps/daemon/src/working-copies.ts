@@ -339,7 +339,7 @@ export async function workingFolder(dataDir: string, sessionId: string, name: st
 }
 
 export const removeWorkingCopies = (dataDir: string, sessionId: string): Promise<void> =>
-  inFolder(wayToCopies(dataDir), (folder) => folder.removeAll(folderOf(sessionId)));
+  inFolder(wayToCopies(dataDir), (folder) => folder.removeAll(folderOf(sessionId), 'evenLocked'));
 
 /** Removes the copies of sessions that are gone, and what an earlier start of the service left unfinished. */
 export async function removeOldWorkingCopies(dataDir: string, sessionIds: () => ReadonlySet<string>): Promise<void> {
@@ -351,6 +351,6 @@ export async function removeOldWorkingCopies(dataDir: string, sessionIds: () => 
     const removeLeftOvers = async (copies: HeldFolder): Promise<unknown> =>
       Promise.all((await namesIn(copies)).filter(isLeftOver).map((name) => copies.removeAll(name)));
     // What can't be deleted now is tried again at the next start.
-    await Promise.allSettled(names.map((name) => (kept.has(name) ? inFolder([...wayToCopies(dataDir), name], removeLeftOvers) : folder.removeAll(name))));
+    await Promise.allSettled(names.map((name) => (kept.has(name) ? inFolder([...wayToCopies(dataDir), name], removeLeftOvers) : folder.removeAll(name, 'evenLocked'))));
   });
 }

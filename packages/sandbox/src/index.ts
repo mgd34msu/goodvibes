@@ -266,8 +266,8 @@ export { hangUp } from './terminal-end.ts';
 export { carriedWith, hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
 export { forgetOpenFile } from './open-file.ts';
 export {
-  canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, processorTime, readProcesses, readUntold, readWithHolders, signalProcesses,
-  stillRunning, withChildren, type SeenProcess,
+  canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, processorTime, readProcesses, readUntold, readWithHolders, saysItHelps,
+  signalProcesses, stillRunning, withChildren, type SeenProcess,
 } from './processes.ts';
 export {
   keepLauncher,

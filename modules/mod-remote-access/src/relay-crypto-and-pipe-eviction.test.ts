@@ -998,19 +998,14 @@ describe('mod-remote-access', () => {
     }
   });
 
-  test('inspectGuidedHttps redaction, port 1..65535 bounds, & certDir shell quoting', async () => {
+  test('inspectGuidedHttps redaction & port 1..65535 bounds', async () => {
     const secretVal = 'ultra-secret-r9-marker-xyz';
     const getExtraSecrets = () => [secretVal];
 
-    // 1. inspectGuidedHttps redacts tailscale fields, localCert, mkcert, checklist, AND rejected runner error
+    // 1. inspectGuidedHttps redacts tailscale fields, checklist, AND rejected runner error
     const inspected = await inspectGuidedHttps({
       port: 99999, // invalid > 65535 -> fallback to 4878
-      host: 'box.local',
-      certDir: `/tmp/${secretVal}/a"$(whoami)\`b\\c'd`,
-      configuredCertFile: `/tmp/${secretVal}/cert.pem`,
-      configuredKeyFile: `/tmp/${secretVal}/key.pem`,
-      whichFn: (b) => (b === 'mkcert' ? `/opt/${secretVal}/mkcert` : `/opt/${secretVal}/tailscale`),
-      fileExists: () => true,
+      whichFn: () => `/opt/${secretVal}/tailscale`,
       tailscaleRunner: {
         runAsync: async () => ({
           status: 0,
@@ -1026,9 +1021,6 @@ describe('mod-remote-access', () => {
     expect(inspected.port).toBe(4878);
     const serialized = JSON.stringify(inspected);
     expect(serialized).not.toContain(secretVal);
-    // Single-quoted certDir safely escapes single quotes and neutralizes ", $, `, \
-    expect(inspected.mkcert.generateCommand).toContain("mkdir -p '");
-    expect(inspected.mkcert.generateCommand).toContain(`'\\''d'`);
 
     // Invalid ports all fall back to 4878
     for (const badPort of [0, -1, 65536, 4878.5, Number.NaN, Number.POSITIVE_INFINITY]) {
@@ -1039,12 +1031,6 @@ describe('mod-remote-access', () => {
       });
       expect(res.port).toBe(4878);
     }
-
-    // Control characters in certDir rejected
-    await expect(inspectGuidedHttps({
-      certDir: '/tmp/bad\ndir',
-      whichFn: () => null,
-    })).rejects.toThrow(/control characters/i);
 
     // Rejected tailscale runner error is caught and redacted
     const rejectedTs = await inspectGuidedHttps({

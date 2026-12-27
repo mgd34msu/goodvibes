@@ -1248,22 +1248,53 @@ function collapseOutermostSpans(spans: readonly EditMatchSpan[]): { readonly spa
   return { spans: kept, collapsed };
 }
 
-function substituteAstGrepTemplate(content: string, node: AstGrepNodeLike, replaceTemplate: string): string {
-  // Single-pass substitution so `$VAR` occurrences inside captured `$$$ARGS` are never double-substituted.
-  return replaceTemplate.replace(/\$\$\$([A-Z0-9_]+)|\$([A-Z0-9_]+)/g, (full, multiName: string | undefined, singleName: string | undefined) => {
-    if (multiName !== undefined) {
-      const matches = node.getMultipleMatches(multiName);
-      if (matches.length === 0) return '';
-      const start = matches[0]!.range().start.index;
-      const end = matches[matches.length - 1]!.range().end.index;
-      return content.slice(start, end);
+/** `$NAME` stands for one part of the code and `$$$NAME` for several. What `$$$` alone or a name with `_` in front stands for isn't kept. */
+const PLACEHOLDER_RE = /\$\$\$(?:([A-Z_][A-Z0-9_]*)(?!\w)|(?![\w{]))|\$([A-Z_][A-Z0-9_]*)(?!\w)/g;
+
+const placeholdersIn = (text: string): ReadonlySet<string> => new Set([...text.matchAll(PLACEHOLDER_RE)].map(([whole]) => whole));
+
+/** The placeholders of the new text that the target keeps nothing for. One that is in the file itself is text and stays as it is written. */
+function unknownPlaceholders(content: string, nodes: readonly AstGrepNodeLike[], find: string, template: string): string[] {
+  const inTarget = placeholdersIn(find);
+  const kept = new Set([...inTarget].map((whole) => whole.replace(/^\$+/, '')).filter((name) => name !== '' && !name.startsWith('_')));
+  const unknown = [...placeholdersIn(template)].filter((whole) => !kept.has(whole.replace(/^\$+/, '')));
+  if (unknown.length === 0) return unknown;
+  const inFile = placeholdersIn(content);
+  return unknown.filter((whole) => !inFile.has(whole) || (inTarget.has(whole) && !nodes.some((node) => placeholdersIn(node.text()).has(whole))));
+}
+
+/** The new text with what its placeholders stand for. Between the parts of a list there is one comma, wherever a placeholder for several stands in it. */
+function fillTemplate(content: string, node: AstGrepNodeLike, find: string, template: string): string {
+  const lists = new Set([...find.matchAll(PLACEHOLDER_RE)].map(([, many]) => many));
+  let out = '';
+  let at = 0;
+  // What was put in is never looked through for placeholders again.
+  for (const { 0: whole, 1: many, 2: one, index } of template.matchAll(PLACEHOLDER_RE)) {
+    out += template.slice(at, index);
+    at = index + whole.length;
+    const name = many ?? one;
+    if (name === undefined || !lists.has(name)) {
+      out += (name === undefined ? null : node.getMatch(name))?.text() ?? whole;
+      continue;
     }
-    if (singleName !== undefined) {
-      const matched = node.getMatch(singleName);
-      return matched ? matched.text() : full;
+    const parts = node.getMultipleMatches(name);
+    const end = parts.at(-1);
+    const [comma = '', space = ''] = /^\s*,(\s*)/.exec(template.slice(at)) ?? [];
+    if (!end) {
+      if (comma) at += comma.length;
+      else if (out.trimEnd().endsWith(',')) out = out.trimEnd().slice(0, -1);
+      continue;
     }
-    return full;
-  });
+    at += comma.length - space.length;
+    const last = parts.findLast((part) => part.kind() !== 'comment');
+    const isLineComment = end.kind() === 'comment' && end.text().startsWith('//');
+    const [from, to] = [parts[0]!.range().start.index, end.range().end.index];
+    // In a line comment the comma would be lost, and so would what comes next.
+    const commaAt = isLineComment && last ? last.range().end.index : to;
+    out += `${content.slice(from, commaAt)}${comma && last && last.kind() !== ',' ? ',' : ''}${content.slice(commaAt, to)}`;
+    if (isLineComment && !/^[^\S\n]*(?:\n|$)/.test(template.slice(at) || content.slice(node.range().end.index))) out += '\n';
+  }
+  return out + template.slice(at);
 }
 
 /** On its own, CSS only knows a declaration with its semicolon. */
@@ -1281,7 +1312,7 @@ function unnamedEnding(content: string, node: AstGrepNodeLike, find: string): st
   const pattern = find.trimEnd();
   if (pattern.endsWith(';')) return '';
   const end = node.range().end.index;
-  const isCaptured = [...find.matchAll(/\$\$\$([A-Z0-9_]+)|\$([A-Z0-9_]+)/g)].some(([, many, one]) => {
+  const isCaptured = [...find.matchAll(PLACEHOLDER_RE)].some(([, many, one]) => {
     const last = many === undefined ? node.getMatch(one ?? '') : node.getMultipleMatches(many).at(-1);
     return last?.range().end.index === end;
   });
@@ -1342,13 +1373,23 @@ async function computeAstPatternEdit(
     return null;
   }
 
+  const unknown = nodes.length > 0 ? unknownPlaceholders(content, nodes, find, replace) : [];
+  if (unknown.length > 0) {
+    return {
+      status: 'failed',
+      replacements: 0,
+      warnings,
+      error: `The replacement uses ${unknown.join(', ')}, but the target keeps nothing under ${unknown.length === 1 ? 'that name' : 'those names'}, so nothing was changed. Name what is to be kept in the target: $NAME for one part, $$$NAME for several.`,
+    };
+  }
+
   const rawSpans: EditMatchSpan[] = nodes.map((n) => {
     const r = n.range();
     return {
       start: r.start.index,
       end: r.end.index,
       text: n.text(),
-      replacement: withEnding(substituteAstGrepTemplate(content, n, replace), unnamedEnding(content, n, find), parse),
+      replacement: withEnding(fillTemplate(content, n, find, replace), unnamedEnding(content, n, find), parse),
     };
   });
   const hinted = applyEditHints(content, rawSpans, hints, scopes);

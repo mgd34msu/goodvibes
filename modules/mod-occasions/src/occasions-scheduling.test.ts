@@ -371,7 +371,7 @@ describe('mod-occasions', () => {
     }
   });
 
-  test('all occasions.* RPCs require admin riskClass, OccasionStore & RPCs refuse isNonOwnerSession, and ticker option cleans up on dispose', async () => {
+  test('only the RPCs that change something ask for the passkey, OccasionStore & RPCs refuse isNonOwnerSession, and ticker option cleans up on dispose', async () => {
     const db = new Database(':memory:');
     const rpcRisks = new Map<string, string>();
     const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
@@ -390,10 +390,12 @@ describe('mod-occasions', () => {
         publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
       });
 
-      expect(rpcRisks.size).toBe(13);
-      for (const [method, risk] of rpcRisks) {
-        expect(risk, `${method} must require admin`).toBe('admin');
-      }
+      // Whatever isn't 'read' asks for the passkey, so that one change asks once and not again for the lists after it
+      const changing = [...rpcRisks].filter(([, risk]) => risk !== 'read').map(([method]) => method);
+      expect(changing.sort()).toEqual([
+        'occasions.ack', 'occasions.classify', 'occasions.delete', 'occasions.edit', 'occasions.gifts.add',
+        'occasions.plans.delete', 'occasions.plans.save', 'occasions.save',
+      ]);
 
       // Direct OccasionStore enforces isNonOwnerSession
       const directStore = new OccasionStore(db, {

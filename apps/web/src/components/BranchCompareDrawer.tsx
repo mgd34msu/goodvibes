@@ -417,7 +417,7 @@ export function BranchCompareDrawer(props: {
               ) : gitError ? (
                 <div className="gv-banner-warn" role="alert">{gitError}</div>
               ) : gitDiff.files.length === 0 ? (
-                <div className="gv-muted"><code>{baseRef}</code> and <code>{targetRef}</code> are the same.</div>
+                <div className="gv-muted"><code>{targetRef}</code> has no changes that <code>{baseRef}</code> doesn't have.</div>
               ) : (
                 <div className="gv-dest-stack">
                   <div className="gv-muted">{gitDiff.files.length.toLocaleString()} changed file{gitDiff.files.length === 1 ? '' : 's'}</div>

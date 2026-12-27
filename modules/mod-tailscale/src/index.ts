@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { defineModule, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, RefusedError } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
-import { ensurePrivateSafeTmpCwd, KeptInMemory, runContained } from '@goodvibes/sandbox';
+import { ensurePrivateSafeTmpCwd, findTailscale, KeptInMemory, runContained, TAILSCALE_ENV } from '@goodvibes/sandbox';
 
 export interface TailscalePeer {
   readonly id: string;
@@ -225,14 +225,14 @@ const ANSWER_MS = 15_000;
 const SOCKETS = ['/var/run/tailscale/tailscaled.sock', '/var/packages/Tailscale/var/tailscaled.sock', '/var/run/tailscaled.socket'];
 
 const runTailscale: TailscaleRunner = async (args, input) => {
-  if (Bun.which('tailscale', { PATH: process.env['PATH'] ?? '' }) === null) {
-    throw new RefusedError('NO_TAILSCALE', 'Tailscale is not installed on this computer.');
-  }
+  const program = findTailscale();
+  if (program === null) throw new RefusedError('NO_TAILSCALE', 'Tailscale is not installed on this computer.');
   const kept = new KeptInMemory('The answer of Tailscale');
   const pieces: Uint8Array[] = [];
   const tooMuch = new AbortController();
-  const res = await runContained(['tailscale', ...args], {
+  const res = await runContained([program, ...args], {
     cwd: ensurePrivateSafeTmpCwd('goodvibes-tailscale'),
+    env: TAILSCALE_ENV,
     timeoutMs: ANSWER_MS,
     signal: tooMuch.signal,
     input: input === undefined ? undefined : Buffer.from(input),

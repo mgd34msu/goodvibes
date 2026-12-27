@@ -218,8 +218,6 @@ const SAFE_PTY_ENV_ALLOWLIST = new Set([
   'OSTYPE',
   'DISPLAY',
   'WAYLAND_DISPLAY',
-  'COLUMNS',
-  'LINES',
   'NO_COLOR',
   'FORCE_COLOR',
   'CLICOLOR',
@@ -642,10 +640,12 @@ export class PtyManager {
     const isPlain = isUsers && wrapped.containmentStatus !== 'active';
     const argvOf = (cmd: readonly string[]): readonly string[] => (isPlain ? withoutService(cmd, 'Terminal in GoodVibes') : cmd);
 
-    const terminalEnv = { TERM: 'xterm-256color', COLUMNS: String(cols), LINES: String(rows) };
-    const env = program
+    // Without a size: many programs would keep to it, whatever size the window gets later. A real terminal tells them its own.
+    const terminalEnv = { TERM: 'xterm-256color', COLUMNS: undefined, LINES: undefined };
+    const env: Record<string, string | undefined> = program
       ? { ...program.env, ...terminalEnv }
       : buildSafePtyEnv(process.env, { ...(isNonAdminCaller ? {} : sshAgentFor(wrapped.containmentStatus)), ...terminalEnv }, this.secretValuesProvider?.());
+    const pipeEnv = { ...env, COLUMNS: String(cols), LINES: String(rows) };
 
     // An escape sequence cut off at the end of a stream stays in its state and is never sent on.
     const emitDecoded = (entry: ActivePty, decoded: string, escapeState: EscapeStripState): void => {
@@ -685,7 +685,7 @@ export class PtyManager {
       const wrappedPipe = wrapPipeFallbackWithSetsid(argvOf(wrapped.cmd), wrapped.sandboxedWithBwrap);
       const startPipe = () => {
         try {
-          return startIn(cwd, () => Bun.spawn([...wrappedPipe.argv], { cwd, env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' }));
+          return startIn(cwd, () => Bun.spawn([...wrappedPipe.argv], { cwd, env: pipeEnv, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' }));
         } catch (err) {
           wrapped.release?.();
           throw err;

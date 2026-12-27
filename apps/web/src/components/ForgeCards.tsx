@@ -2,7 +2,7 @@
  * What GitHub, GitLab and the like have on one repository, with the forms to send something there. It is the repository
  * of the open project until another one is typed, and its lists load by themselves.
  */
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useId, useRef, useState, type ReactNode } from 'react';
 import {
   branchFor, FORGE_VERDICTS, FORGES, isRefused, type Forge, type ForgeCheck, type ForgeItem, type GoodVibesClient, type NewPullRequest,
   type ProgramRpcCall, type Review,
@@ -17,6 +17,7 @@ import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';
 import { useNamesInEnvironment } from '../lib/use-names-in-environment.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { useProjectRemotes, useReturns } from '../lib/use-project-remotes.ts';
 import { ElsewhereLine } from './ElsewhereLine.tsx';
 import { Fold } from './Fold.tsx';
@@ -135,13 +136,13 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
   const signInPart = useRef<HTMLDetailsElement>(null);
   /** How often something could not be sent without a sign-in. Its fields are below the lists, so they are brought into view. */
   const [refusals, setRefusals] = useState(0);
-  useEffect(() => {
+  useOnChange([refusals], () => {
     const part = signInPart.current;
-    if (refusals === 0 || !part) return;
+    if (!part) return;
     // The button that was pressed would get the focus back, and the view would go with it.
     if (!document.activeElement?.matches('input, textarea, select')) part.querySelector('summary')?.focus({ preventScroll: true });
     part.scrollIntoView({ block: 'nearest' });
-  }, [refusals]);
+  });
   const [isReviewBegun, setReviewBegun] = useState(false);
   const { act, isBusy } = useAct(client, onNotify);
   const { tellError } = useClientCalls(client, onNotify);

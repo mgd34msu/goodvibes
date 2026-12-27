@@ -51,6 +51,7 @@ import {
   type PreviewTunnelState,
 } from '../lib/preview-tunnel-client.ts';
 import { useOtherMachines } from '../lib/machines.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { hasInspectorTab, mayDoEverything, mayWorkInProjects } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, resolveClientAuthToken, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
@@ -179,8 +180,8 @@ export function InspectorPanels(props: {
   };
 
   // Fleet state
-  const [showBgServices, setShowBgServices] = useState(false);
-  const [showEnded, setShowEnded] = useState(false);
+  const [showBgServices, setShowBgServices] = usePlaceState('fleet.services', false);
+  const [showEnded, setShowEnded] = usePlaceState('fleet.ended', false);
   const [fleetSteerById, setFleetSteerById] = useState<Record<string, string>>({});
   const [steeringNodeIds, setSteeringNodeIds] = useState<Record<string, boolean>>({});
   const steeringNodeIdsRef = useRef<Set<string>>(new Set());
@@ -188,10 +189,10 @@ export function InspectorPanels(props: {
   const fleetControlBusyRef = useRef<Set<string>>(new Set());
   const [delegateTitle, setDelegateTitle] = useState('');
   const [delegatePrompt, setDelegatePrompt] = useState('');
-  const [delegateDriver, setDelegateDriver] = useState<DriverId>('native');
-  const [delegateTargetNodeId, setDelegateTargetNodeId] = useState('');
+  const [delegateDriver, setDelegateDriver] = usePlaceState<DriverId>('typed.fleet.program', 'native');
+  const [delegateTargetNodeId, setDelegateTargetNodeId] = usePlaceState('typed.fleet.computer', '');
   const [delegateRequiredCaps, setDelegateRequiredCaps] = useState('');
-  const [delegateFallbackLocal, setDelegateFallbackLocal] = useState(true);
+  const [delegateFallbackLocal, setDelegateFallbackLocal] = usePlaceState('typed.fleet.mayRunHere', true);
   const otherMachines = useOtherMachines(client, state.connection === 'connected', state.listChanges?.machines, activeTab === 'fleet');
   const [spawningDelegate, setSpawningDelegate] = useState(false);
   const spawningDelegateRef = useRef(false);
@@ -202,9 +203,9 @@ export function InspectorPanels(props: {
   /** What changed in `mode`, with the state of the files at that moment. Null until it is here. */
   const [gitChanges, setGitChanges] = useState<GitChangesView | null>(null);
   const [gitChangesError, setGitChangesError] = useState('');
-  const [diffMode, setDiffMode] = useState<'head' | 'unstaged' | 'staged'>('head');
+  const [diffMode, setDiffMode] = usePlaceState<'head' | 'unstaged' | 'staged'>('git.changes', 'head');
   const [worktrees, setWorktrees] = useState<WorktreeView[]>([]);
-  const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
+  const [collapsedFiles, setCollapsedFiles] = usePlaceState<Record<string, boolean>>('git.closedFiles', {});
   const [confirmRevertFilePath, setConfirmRevertFilePath] = useState<{ readonly filePath: string; readonly oldPath?: string; readonly cwd: string } | null>(null);
   const [confirmRevertHunk, setConfirmRevertHunk] = useState<{ readonly filePath: string; readonly hunk: ParsedDiffHunk; readonly cwd: string } | null>(null);
   /** How many of the changed files have a comment being written. */
@@ -221,14 +222,14 @@ export function InspectorPanels(props: {
   const creatingWorktreeRef = useRef(false);
   const [newBranch, setNewBranch] = useState('');
   const [commitMessage, setCommitMessage] = useState('');
-  const [stageAllOnCommit, setStageAllOnCommit] = useState(true);
-  const [branchCompareOpen, setBranchCompareOpen] = useState(false);
+  const [stageAllOnCommit, setStageAllOnCommit] = usePlaceState('typed.git.all', true);
+  const [branchCompareOpen, setBranchCompareOpen] = usePlaceState('git.compare', false);
 
   // Multi-tab PTY terminal state
   const [ptyTabs, setPtyTabs] = useState<PtyTabEntry[]>([]);
   const ptyTabsRef = useRef<PtyTabEntry[]>(ptyTabs);
   ptyTabsRef.current = ptyTabs;
-  const [activePtyId, setActivePtyId] = useState<string | null>(null);
+  const [activePtyId, setActivePtyId] = usePlaceState<string | null>('terminal.shown', null);
   const [ptyProblem, setPtyProblem] = useState('');
   const [creatingPty, setCreatingPty] = useState(false);
   const creatingPtyRef = useRef(false);
@@ -237,13 +238,13 @@ export function InspectorPanels(props: {
   // Live Preview state
   const [look, setLook] = useState<'running' | 'done' | 'failed'>('running');
   const lookRef = useRef(0);
-  const [selectedPreviewUrl, setSelectedPreviewUrl] = useState<string>('');
+  const [selectedPreviewUrl, setSelectedPreviewUrl] = usePlaceState('preview.server', '');
   const [previewNonce, setPreviewNonce] = useState(0);
   const [shownPreviewAddress, setShownPreviewAddress] = useState<string>();
   const isOnThisComputer = useIsOnThisComputer();
   const [previewWindowOpen, setPreviewWindowOpen] = useState(false);
   useEffect(() => (isTauriDesktop() ? followDesktopPreviewWindow(setPreviewWindowOpen) : undefined), []);
-  const [viewportMode, setViewportMode] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
+  const [viewportMode, setViewportMode] = usePlaceState<'desktop' | 'tablet' | 'mobile'>('preview.width', 'desktop');
   const [tunnelState, setTunnelState] = useState<PreviewTunnelState | 'idle'>('idle');
   const [tunnelPort, setTunnelPort] = useState<number | null>(null);
   const [tunnelBytesRx, setTunnelBytesRx] = useState(0);
@@ -823,7 +824,7 @@ export function InspectorPanels(props: {
       </div>
 
       <div className="gv-inspector-body">
-        {activeTab === 'fleet' && (
+        <Tab id="fleet" shown={activeTab}>{activeTab === 'fleet' && (
           <>
             <div className="gv-row-between">
               <strong>Agents at Work</strong>
@@ -1048,9 +1049,9 @@ export function InspectorPanels(props: {
               </div>
             </div>
           </>
-        )}
+        )}</Tab>
 
-        {activeTab === 'git' && (
+        <Tab id="git" shown={activeTab}>{activeTab === 'git' && (
           <>
             <div className="gv-card">
               <div className="gv-row-between">
@@ -1299,7 +1300,7 @@ export function InspectorPanels(props: {
               />
             )}
           </>
-        )}
+        )}</Tab>
 
         {activeTab === 'terminal' && (
           <>
@@ -1319,18 +1320,18 @@ export function InspectorPanels(props: {
               ))}
             </div>
 
-            {activePtyId && !hostChangedSinceEffect ? (
+            {activePtyId && activePty && !hostChangedSinceEffect ? (
               <Suspense fallback={<div className="gv-lazy-fallback">Loading the terminal…</div>}>
                 <XtermTerminal
                   key={`${clientHostKey}:${activePtyId}`}
                   client={client}
                   ptyId={activePtyId}
-                  isNativePty={activePty?.isNativePty}
-                  exitCode={activePty?.exitCode}
+                  isNativePty={activePty.isNativePty}
+                  exitCode={activePty.exitCode}
                   onNotify={onNotify}
                   onSendToChat={onSendToChat}
                   onKill={(ptyId) => {
-                    if (activePty?.running) setConfirmKillPty({ ptyId, label: activePty.label });
+                    if (activePty.running) setConfirmKillPty({ ptyId, label: activePty.label });
                     else void killPtyTab(ptyId);
                   }}
                 />
@@ -1537,7 +1538,7 @@ export function InspectorPanels(props: {
           </>
         )}
 
-        {activeTab === 'plugins' && (
+        <Tab id="plugins" shown={activeTab}>{activeTab === 'plugins' && (
           <>
             <div className="gv-row-between">
               <strong>Panels of Plugins{pluginPanels.panels ? ` (${pluginPanels.panels.length})` : ''}</strong>
@@ -1610,13 +1611,15 @@ export function InspectorPanels(props: {
                 )}
               </>
             )}
-            <McpServerPages
-              client={client}
-              isConnected={state.connection === 'connected'}
-              sessionId={activeSessionId}
-              httpBaseUrl={normalizeHttpBaseUrl(client.getActiveRoute?.()?.httpBaseUrl ?? client.getActiveRoute?.()?.url ?? '') || undefined}
-            />
           </>
+        )}</Tab>
+        {activeTab === 'plugins' && (
+          <McpServerPages
+            client={client}
+            isConnected={state.connection === 'connected'}
+            sessionId={activeSessionId}
+            httpBaseUrl={normalizeHttpBaseUrl(client.getActiveRoute?.()?.httpBaseUrl ?? client.getActiveRoute?.()?.url ?? '') || undefined}
+          />
         )}
 
         <Tab id="ops" shown={activeTab}>

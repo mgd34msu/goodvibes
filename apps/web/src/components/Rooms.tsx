@@ -235,7 +235,7 @@ function Room({ client, call, isConnected, changes, onSelectSession, onNotify, r
                 {messages.toReversed().map(({ id, senderKind, senderDisplayName, content, createdAt }) => (
                   <div key={id} data-row={id}>
                     <div className="gv-muted" style={SMALL}>{senderKind === 'agent' ? senderDisplayName : 'You'}, {timeOf(createdAt)}</div>
-                    <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><LongText text={content} chars={SHOWN_CHARS} /></div>
+                    <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><LongText id={`room ${id}`} text={content} chars={SHOWN_CHARS} /></div>
                   </div>
                 ))}
                 {readings['older']?.problem !== undefined

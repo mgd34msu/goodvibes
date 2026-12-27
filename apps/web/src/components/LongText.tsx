@@ -1,9 +1,14 @@
-import { useState } from 'react';
 import { firstChars } from '@goodvibes/contracts';
+import { usePlaceState } from '../lib/page-place.ts';
 
 /** The beginning of a text that stands in a row, and the whole text at the press of a button when there is more. */
-export function LongText({ text, chars }: { readonly text: string; readonly chars: number }) {
-  const [isWhole, setIsWhole] = useState(false);
+export function LongText({ id, text, chars }: {
+  /** What it is a text of. No other text of the page has the same. */
+  readonly id: string;
+  readonly text: string;
+  readonly chars: number;
+}) {
+  const [isWhole, setIsWhole] = usePlaceState(`text ${id}`, false);
   if (text.length <= chars) return <>{text}</>;
   return (
     <>

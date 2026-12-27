@@ -147,7 +147,7 @@ export function KnowledgePacketPanel(props: {
                   <strong>{node.title}</strong>
                   <span className="gv-pill">About {node.estimatedTokens} tokens</span>
                 </div>
-                <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}><LongText text={node.snippet} chars={260} /></div>
+                <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}><LongText id={`packet ${node.id}`} text={node.snippet} chars={260} /></div>
               </div>
             ))
           )}

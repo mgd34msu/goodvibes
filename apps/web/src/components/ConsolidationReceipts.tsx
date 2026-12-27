@@ -113,13 +113,13 @@ export function ConsolidationReceipts({ client, isConnected, changes, onChanged,
     setDecidingId(undefined);
   };
 
-  const memoryCard = (of: string, memory: Memory | undefined) => memory && (
+  const memoryCard = (proposalId: string, of: string, memory: Memory | undefined) => memory && (
     <div className="gv-card" style={{ padding: 8 }}>
       <div className="gv-row-between">
         <strong>{of}: {memory.title}</strong>
         <span className="gv-pill">{reachOfMemory(memory.scope)}</span>
       </div>
-      <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><LongText text={memory.content} chars={TEXT_CHARS} /></div>
+      <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><LongText id={`memory ${proposalId} ${of}`} text={memory.content} chars={TEXT_CHARS} /></div>
     </div>
   );
 
@@ -158,8 +158,8 @@ export function ConsolidationReceipts({ client, isConnected, changes, onChanged,
                 </div>
                 {(proposal.primary || proposal.secondary) && (
                   <div className="gv-dest-grid" style={{ gap: 8 }}>
-                    {memoryCard('First', proposal.primary)}
-                    {memoryCard('Second', proposal.secondary)}
+                    {memoryCard(proposal.id, 'First', proposal.primary)}
+                    {memoryCard(proposal.id, 'Second', proposal.secondary)}
                   </div>
                 )}
               </div>

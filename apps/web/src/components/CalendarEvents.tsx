@@ -250,7 +250,7 @@ export function CalendarEvents({ client, isConnected, own, changes, news, accoun
             </div>
             {ev.notes?.trim() && (
               <div style={{ fontSize: 12, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-                <LongText text={ev.notes.trim()} chars={NOTES_CHARS} />
+                <LongText id={`event ${ev.id}`} text={ev.notes.trim()} chars={NOTES_CHARS} />
               </div>
             )}
             {changing?.id === ev.id && changeForm}

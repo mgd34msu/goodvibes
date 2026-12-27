@@ -46,7 +46,7 @@ export function WorkflowRunSteps({ client, isConnected, runId, changes, nameOf }
             {where && <div className="gv-muted">{where}</div>}
             {wrote && (
               <div tabIndex={0} style={{ maxHeight: 240, overflowY: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-                <LongText text={wrote} chars={STEP_CHARS} />
+                <LongText id={`step ${runId} ${stepId}`} text={wrote} chars={STEP_CHARS} />
               </div>
             )}
           </div>

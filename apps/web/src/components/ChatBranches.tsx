@@ -153,7 +153,7 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
                   <button type="button" className="gv-btn" disabled={isBusy || !isConnected || status === 'closed'} onClick={() => sumUp(end)}>Sum it up</button>
                 </span>
               </div>
-              {summary && <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><LongText text={summary} chars={300} /></div>}
+              {summary && <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><LongText id={`branch ${end.id}`} text={summary} chars={300} /></div>}
             </div>
           ))}
         </div>

@@ -241,7 +241,7 @@ export function SchedulesPanel(props: {
                     </label>
                   )}
                 </div>
-                <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}><LongText text={s.prompt} chars={PROMPT_CHARS} /></div>
+                <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}><LongText id={`schedule ${s.id}`} text={s.prompt} chars={PROMPT_CHARS} /></div>
                 <div className="gv-row-between">
                   <button type="button" className="gv-btn" aria-expanded={isOpen} aria-label={`History of ${s.name}`} onClick={() => setOpenId(isOpen ? undefined : s.id)}>
                     {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />} History

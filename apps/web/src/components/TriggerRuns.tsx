@@ -39,7 +39,7 @@ function TriggerHistory({ client, isConnected, trigger: { id }, changes }: Shown
               <span>{new Date(firing.firedAt).toLocaleString()}</span>
               <span className={`gv-pill ${isFailedFiring(firing) ? 'gv-pill-warn' : ''}`}>{triggerFiringText(firing.status)}</span>
             </div>
-            <div className="gv-muted" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><LongText text={triggerFiringNote(firing)} chars={NOTE_CHARS} /></div>
+            <div className="gv-muted" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><LongText id={`firing ${firing.id}`} text={triggerFiringNote(firing)} chars={NOTE_CHARS} /></div>
           </div>
         ))}
         <ListEnd shown={firings.items.length} hasMore={firings.hasMore} onMore={firings.loadMore} />

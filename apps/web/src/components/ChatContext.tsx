@@ -163,7 +163,7 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
                 <button type="button" className="gv-btn" style={{ flexShrink: 0 }} disabled={isBusy || !isConnected || status !== 'idle'} onClick={() => void takeBack(edit)}>Take it back</button>
               </div>
               {edit.operation === 'rewrite' && (
-                <div style={{ whiteSpace: 'pre-wrap' }}>It gets: <LongText text={edit.replacementContent || '(nothing)'} chars={200} /></div>
+                <div style={{ whiteSpace: 'pre-wrap' }}>It gets: <LongText id={`edit ${edit.editId}`} text={edit.replacementContent || '(nothing)'} chars={200} /></div>
               )}
               {edit.reason && <div className="gv-muted">{edit.reason}</div>}
             </div>

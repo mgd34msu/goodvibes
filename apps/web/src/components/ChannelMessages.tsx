@@ -92,7 +92,7 @@ export function MessagesOfBackup(props: PanelProps) {
         {(message) => (
           <div style={{ fontSize: 12 }}>
             <strong>{channelName(message.channelId)}</strong> · {message.sender} · <span className="gv-muted">{new Date(message.createdAt).toLocaleString()}</span>
-            <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: '4px 0' }}><LongText text={message.text} chars={TEXT_CHARS} /></div>
+            <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: '4px 0' }}><LongText id={`message ${message.id}`} text={message.text} chars={TEXT_CHARS} /></div>
             <div className="gv-row" style={{ gap: 4 }}>
               <button type="button" className="gv-btn gv-btn-accent" onClick={() => decide(message, 'approved')}>Answer It</button>
               <button type="button" className="gv-btn" onClick={() => decide(message, 'denied')}>Remove</button>
@@ -121,7 +121,7 @@ export function UnknownSenderMessages(props: PanelProps) {
           <div className="gv-row-between" style={{ gap: 8, fontSize: 12 }}>
             <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
               <strong>{message.sender}</strong> · {channelName(message.channelId)} · <span className="gv-muted">{new Date(message.createdAt).toLocaleString()}</span>
-              <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><LongText text={message.text} chars={TEXT_CHARS} /></div>
+              <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><LongText id={`message ${message.id}`} text={message.text} chars={TEXT_CHARS} /></div>
             </div>
             <div className="gv-row" style={{ gap: 4, flexShrink: 0 }}>
               <button type="button" className="gv-btn gv-btn-accent" onClick={() => decide(message, 'approved')}>Approve</button>
@@ -165,7 +165,7 @@ export function UndeliveredMessages(props: PanelProps) {
             <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
               <strong>{channelName(message.channelId)}</strong> · <span className="gv-muted">{message.originalTarget && `${message.originalTarget} · `}{new Date(message.createdAt).toLocaleString()}</span>
               <div>{message.errorReason}</div>
-              <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><LongText text={message.text} chars={TEXT_CHARS} /></div>
+              <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><LongText id={`message ${message.id}`} text={message.text} chars={TEXT_CHARS} /></div>
             </div>
             <div className="gv-row" style={{ gap: 4, flexShrink: 0 }}>
               <button type="button" className="gv-btn gv-btn-accent" onClick={() => sendAgain(message)}>Send Again</button>

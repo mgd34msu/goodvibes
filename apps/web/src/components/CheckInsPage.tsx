@@ -32,7 +32,7 @@ const CheckInRow = memo(function CheckInRow({ checkIn, onDelete }: {
     <div className="gv-card" data-row={checkIn.id}>
       <div className="gv-row-between">
         <span className="gv-pill" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', borderRadius: 'var(--radius-md)' }}>
-          <span><LongText text={checkIn.mood ?? 'note'} chars={MOOD_CHARS} /></span>
+          <span><LongText id={`mood ${checkIn.id}`} text={checkIn.mood ?? 'note'} chars={MOOD_CHARS} /></span>
         </span>
         <div className="gv-row" style={{ flex: 'none' }}>
           <span className="gv-muted" style={{ fontSize: 11 }}>{time}</span>
@@ -41,7 +41,7 @@ const CheckInRow = memo(function CheckInRow({ checkIn, onDelete }: {
           </button>
         </div>
       </div>
-      <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><LongText text={checkIn.note} chars={NOTE_CHARS} /></div>
+      <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><LongText id={`check-in ${checkIn.id}`} text={checkIn.note} chars={NOTE_CHARS} /></div>
     </div>
   );
 });

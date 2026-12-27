@@ -201,8 +201,8 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
   );
 }
 
-function CardText({ text }: { readonly text: string }) {
-  return text ? <div style={{ whiteSpace: 'pre-wrap', fontSize: 12, marginTop: 4 }}><LongText text={text} chars={280} /></div> : null;
+function CardText({ card: { id, description } }: { readonly card: BoardCard }) {
+  return description ? <div style={{ whiteSpace: 'pre-wrap', fontSize: 12, marginTop: 4 }}><LongText id={`card ${id}`} text={description} chars={280} /></div> : null;
 }
 
 function RewordCard({ card, typed, isBusy, onType, onSave, onCancel }: {
@@ -221,7 +221,7 @@ function RewordCard({ card, typed, isBusy, onType, onSave, onCancel }: {
       {(card.title !== from.title || card.description !== from.description) && (
         <div>
           <div role="status" style={{ color: 'var(--warn)' }}>{REWORDED_MEANWHILE}</div>
-          <CardText text={card.description} />
+          <CardText card={card} />
         </div>
       )}
       <div className="gv-row-wrap">
@@ -260,7 +260,7 @@ function Column(props: {
               <strong>{card.title}</strong>
               {projectOf && <div className="gv-muted">{projectOf(card)}</div>}
               {card.quarantined && <div style={{ color: 'var(--warn)' }}>{heldBackLine(card.quarantineReason)}</div>}
-              {form ?? <CardText text={card.description} />}
+              {form ?? <CardText card={card} />}
               {taken && <div className="gv-muted" style={{ marginTop: 4 }}>{taken}</div>}
               <div className="gv-row-wrap" style={{ marginTop: 6 }}>
                 <select

@@ -103,7 +103,7 @@ const isNoAnswer = (err: unknown): boolean =>
 /** The service did it, and has kept no answer so large. Only the one that is on its way can still tell what came of it. */
 const isNotKept = (outcome: RpcOutcome): boolean => !outcome.ok && outcome.code === 'DONE_ALREADY';
 
-function resultOf(outcome: RpcOutcome): unknown {
+export function resultOf(outcome: RpcOutcome): unknown {
   if (outcome.ok) return outcome.result;
   throw new GoodVibesRpcError(outcome.message, { code: outcome.code, status: outcome.status });
 }

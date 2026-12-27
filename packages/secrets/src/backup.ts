@@ -357,7 +357,7 @@ export class HomeBackup implements HomeBackupContent {
         const target = join(stage, `${i}.db`);
         try {
           const job = { source, target, isMain: name === 'goodvibes.db', isInUse: options.allowWithoutLock === true, now: createdAt };
-          outboxQuarantined += await inThread(['copy', job], signal);
+          outboxQuarantined += await inThread(['copy', job], signal, options.onProgress);
         } catch (err) {
           throw saidPlainly(err, stage);
         }

@@ -327,16 +327,19 @@ function renewIndex(db: Database, { baseTable, ftsTable, prefix, cols }: WordInd
   `);
 }
 
-/** Makes the indexes for searches anew that can't stay as they came, which takes many times as long as everything else. Gives their names. */
-function renewIndexes(db: Database, onProgress: BackupProgress | undefined): readonly string[] {
+/**
+ * Makes the indexes for searches anew, all of them or those that can't stay as they came. That takes many times as long as
+ * everything else. Gives their names.
+ */
+function renewIndexes(db: Database, which: 'all' | 'incomplete', onProgress: BackupProgress | undefined): readonly string[] {
   const renewed: string[] = [];
   const step = 'Making the index for searches';
-  if (sqlTableExists(db, 'messages') && !isMessageIndexWhole(db)) {
+  if (sqlTableExists(db, 'messages') && (which === 'all' || !isMessageIndexWhole(db))) {
     renewMessageIndex(db, (done, all) => onProgress?.(step, done, all, 'messages'));
     renewed.push('messages_fts');
   }
   for (const index of WORD_INDEXES) {
-    if (!sqlTableExists(db, index.baseTable) || isIndexWhole(db, index)) continue;
+    if (!sqlTableExists(db, index.baseTable) || (which === 'incomplete' && isIndexWhole(db, index))) continue;
     onProgress?.(step);
     renewIndex(db, index);
     renewed.push(index.ftsTable);
@@ -371,7 +374,7 @@ export function sizeOfSnapshot(source: string): number {
 }
 
 /** Copies a database in one go, also while it is in use, and settles in the copy what was going on. Gives what was put on hold. */
-export function snapshotDatabase({ source, target, isMain, isInUse, now }: Snapshot): number {
+export function snapshotDatabase({ source, target, isMain, isInUse, now }: Snapshot, onProgress?: BackupProgress): number {
   const from = new Database(source);
   try {
     from.exec('PRAGMA busy_timeout = 5000;');
@@ -385,15 +388,24 @@ export function snapshotDatabase({ source, target, isMain, isInUse, now }: Snaps
   try {
     runStatements(db, NOBODY_HAS_IT_YET);
     let quarantined = 0;
-    if (isMain) {
-      db.transaction(() => {
-        quarantined = quarantineOutboxInDb(db, OUTBOX_EXPORT_QUARANTINE_ERROR);
-        noteCutOffSessions(db, now);
-        settleInFlightStateInDb(db, now);
-        if (isInUse) forgetChatQueues(db);
-      })();
+    const settle = db.transaction(() => {
+      quarantined = quarantineOutboxInDb(db, OUTBOX_EXPORT_QUARANTINE_ERROR);
+      noteCutOffSessions(db, now);
+      settleInFlightStateInDb(db, now);
+      if (isInUse) forgetChatQueues(db);
+    });
+    const settleAndVerify = (): void => {
+      if (isMain) settle();
+      verifySqliteIntegrity(db, `the copy of "${source}"`);
+    };
+    try {
+      settleAndVerify();
+    } catch (err) {
+      if (!isMain) throw err;
+      // All the data may be there and only an index for searches be damaged. The copy gets new ones then.
+      try { renewIndexes(db, 'all', onProgress); } catch { throw err; }
+      settleAndVerify();
     }
-    verifySqliteIntegrity(db, `the copy of "${source}"`);
     return quarantined;
   } finally {
     db.close();
@@ -434,7 +446,7 @@ export function prepareMainDatabase(path: string, isClone: boolean, now: number,
     if (isClone) forgetChatQueues(db);
     else holdChatQueues(db);
     const droppedVec0Tables = dropVectorTables(db);
-    const rebuiltFtsTables = renewIndexes(db, onProgress);
+    const rebuiltFtsTables = renewIndexes(db, 'incomplete', onProgress);
     const nodeId = randomUUID();
     const { isRotated, cleared } = isClone ? forgetTheHost(db, nodeId) : { isRotated: false, cleared: [] };
     return {

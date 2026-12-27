@@ -9,7 +9,7 @@ import {
 import type { BackupProgress } from './backup-files.ts';
 
 const JOBS = {
-  copy: (job: Snapshot): number => snapshotDatabase(job),
+  copy: (job: Snapshot, onProgress: BackupProgress): number => snapshotDatabase(job, onProgress),
   prepare: (job: { readonly path: string; readonly isClone: boolean; readonly now: number }, onProgress: BackupProgress): PreparedMainDatabase =>
     prepareMainDatabase(job.path, job.isClone, job.now, onProgress),
   prepareKept: (job: { readonly path: string; readonly isClone: boolean; readonly now: number }): void =>
@@ -46,7 +46,7 @@ const tell: BackupProgress = (...progress) => {
 
 function run([name, job]: DatabaseJob): unknown {
   switch (name) {
-    case 'copy': return JOBS.copy(job);
+    case 'copy': return JOBS.copy(job, tell);
     case 'prepare': return JOBS.prepare(job, tell);
     case 'prepareKept': return JOBS.prepareKept(job);
     case 'sync': return JOBS.sync(job);

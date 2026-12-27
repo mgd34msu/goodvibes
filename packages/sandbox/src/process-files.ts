@@ -16,7 +16,27 @@ const [GET_PARENT, NEW_USER] = ['0xb702', '0x10000000'];
 /** Like `fork`, but with the same open files. The one that starts it waits, and gets no signal when it ends. */
 const [CLONE, ANY_CHILD] = ['0x4400', '0x40000000'];
 
+/**
+ * What the command has started is known by the number it carries (see "lock-limit.ts"), and where there is none, by the
+ * processes above it: when one of those ends, the helper takes its place.
+ */
 export const PERL_PROCESS_FILES = String.raw`
+sub is_its_process {
+  my ($who) = @_;
+  return 0 if $who == $$ || $who == $first;
+  my $number = number_of($$);
+  return 1 if $number >> 48 == 1 && number_of($who) == $number;
+  while ($who > 1) {
+    open my $in, '<', "/proc/$who/stat" or return 0;
+    ($who) = (<$in> // '') =~ /.*\) \S (\d+)/s or return 0;
+    return 1 if $who == $$;
+  }
+  return 0;
+}
+sub number_of {
+  my $limits = "\0" x 16;
+  return syscall($n{prlimit64}, $_[0] + 0, 10, 0, $limits) == 0 ? unpack 'Q', $limits : 0;
+}
 # The sandbox above the one of a process, unless this process is in that.
 sub above_sandbox_of {
   my ($who) = @_;
@@ -49,6 +69,19 @@ sub open_in_sandbox {
 
 /** The same for the helper in JavaScript, sub by sub. Bun can't go on in a second process, so what that does is written in C. */
 export const BUN_PROCESS_FILES = String.raw`
+const first = call("getppid");
+const numberOf = (who) => { const limits = new BigUint64Array(2); return does("prlimit64", who, 10, 0, limits) ? limits[0] : 0n; };
+const isItsProcess = (who) => {
+  if (who === process.pid || who === first) return false;
+  const number = numberOf(process.pid);
+  if (number >> 48n === 1n && numberOf(who) === number) return true;
+  for (let at = who; at > 1;) {
+    const text = readText("/proc/" + at + "/stat") ?? "";
+    at = Number(/^ \S (\d+)/.exec(text.slice(text.lastIndexOf(")") + 1))?.[1] ?? 0);
+    if (at === process.pid) return true;
+  }
+  return false;
+};
 const aboveSandboxOf = (who) => {
   const its = call("open", "/proc/" + who + "/ns/user", 0x80000);
   if (its < 0) return;

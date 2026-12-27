@@ -372,7 +372,6 @@ export class CommitHookRun extends HooksUnderWay {
         forGit: { reads: [], writes: [this.indexFolder] },
         privateTmpDir: join(this.sessionFolder, 'tmp'),
         sessionFolder: this.sessionFolder,
-        isAwaited: true,
       });
       if (wrapped.release) this.releases.push(wrapped.release);
       if (wrapped.keepFor) this.keepFor.push(wrapped.keepFor);

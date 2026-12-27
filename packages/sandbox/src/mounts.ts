@@ -115,25 +115,12 @@ interface Calls {
   /** What the kernel calls this kind of processor in a filter. */
   readonly arch: number;
   readonly numbers: Readonly<Record<string, number>>;
-  /** What programs for the 32-bit kind of the same processor use to connect a socket, for signals, and to change who may use a file. */
-  readonly older: { readonly connect: number; readonly socket: number; readonly socketcall?: number; readonly signals: Readonly<Record<string, number>>; readonly access: Readonly<Record<string, number>> };
 }
-
-/** The same on both kinds of processor. */
-const OLDER_ACCESS: Readonly<Record<string, number>> = {
-  chmod: 15, lchown: 16, fchmod: 94, fchown: 95, chown: 182, lchown32: 198, fchown32: 207, chown32: 212, setxattr: 226, lsetxattr: 227, fsetxattr: 228,
-  removexattr: 235, lremovexattr: 236, fremovexattr: 237, fchmodat2: 452, setxattrat: 463, removexattrat: 466,
-};
 
 /** The numbers of the system calls that the helper makes, and of the ones it is asked about. */
 const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
   x64: {
     arch: 0xc000003e,
-    older: {
-      connect: 362, socket: 359, socketcall: 102,
-      signals: { kill: 37, ioctl: 54, fcntl: 55, rt_sigqueueinfo: 178, fcntl64: 221, tkill: 238, tgkill: 270, rt_tgsigqueueinfo: 335, prlimit64: 340 },
-      access: { ...OLDER_ACCESS, fchownat: 298, fchmodat: 306 },
-    },
     numbers: {
       read: 0, write: 1, open: 2, close: 3, lseek: 8, rt_sigaction: 13, rt_sigprocmask: 14, ioctl: 16, socket: 41, connect: 42, sendmsg: 46, recvmsg: 47, bind: 49, getsockname: 51, socketpair: 53, getsockopt: 55, clone: 56, execve: 59, wait4: 61,
       kill: 62, fcntl: 72, flock: 73, truncate: 76, ftruncate: 77, chdir: 80, fchdir: 81, rename: 82, mkdir: 83, rmdir: 84, creat: 85, link: 86, unlink: 87, symlink: 88, chmod: 90, fchmod: 91, chown: 92, fchown: 93, lchown: 94, umask: 95, setpgid: 109, getppid: 110, getpgid: 121,
@@ -144,11 +131,6 @@ const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
   },
   arm64: {
     arch: 0xc00000b7,
-    older: {
-      connect: 283, socket: 281,
-      signals: { kill: 37, ioctl: 54, fcntl: 55, rt_sigqueueinfo: 178, fcntl64: 221, tkill: 238, tgkill: 268, rt_tgsigqueueinfo: 363, prlimit64: 369 },
-      access: { ...OLDER_ACCESS, fchownat: 325, fchmodat: 333 },
-    },
     numbers: {
       setxattr: 5, lsetxattr: 6, fsetxattr: 7, fgetxattr: 10, llistxattr: 12, flistxattr: 13, removexattr: 14, lremovexattr: 15, fremovexattr: 16, dup3: 24, fcntl: 25, inotify_init1: 26, inotify_add_watch: 27, ioctl: 29, flock: 32, mknodat: 33, mkdirat: 34, unlinkat: 35, symlinkat: 36, linkat: 37, renameat: 38, umount2: 39, mount: 40,
       truncate: 45, ftruncate: 46, faccessat: 48, chdir: 49, fchdir: 50, fchmod: 52, fchmodat: 53, fchownat: 54, fchown: 55, openat: 56, close: 57, pipe2: 59, getdents64: 61, lseek: 62, read: 63, write: 64, ppoll: 73, signalfd4: 74, readlinkat: 78, newfstatat: 79, utimensat: 88,
@@ -163,8 +145,8 @@ const NEW_CALLS: Readonly<Record<string, number>> = {
   landlock_restrict_self: 446, fchmodat2: 452, setxattrat: 463, removexattrat: 466,
 };
 
-const numbersOf = (calls: Calls, more: Readonly<Record<string, number>> = {}): string =>
-  Object.entries({ ...calls.numbers, ...NEW_CALLS, ...more, nofollow: constants.O_NOFOLLOW, directory: constants.O_DIRECTORY }).map(([name, number]) => `${name}=${number}`).join(',');
+const numbersOf = (calls: Calls): string =>
+  Object.entries({ ...calls.numbers, ...NEW_CALLS, nofollow: constants.O_NOFOLLOW, directory: constants.O_DIRECTORY }).map(([name, number]) => `${name}=${number}`).join(',');
 
 const LEAVE_OR_MOVE = ['unlink', 'rmdir', 'unlinkat', 'rename', 'renameat', 'renameat2'];
 const LINK = ['link', 'linkat'];
@@ -174,100 +156,26 @@ const MAKE = [...MAKE_FOLDER, 'creat', 'openat2'];
 const CHANGE_MODE = ['chmod', 'fchmodat', 'fchmodat2'];
 /** Says when a file was changed. Without a path it is for one that is open, and the kernel lets the command do that itself. */
 const CHANGE_TIMES = 'utimensat';
-/** Whatever changes who may use a file, for which Landlock has no rights: see `access-answers.ts`. */
-const CHANGE_ACCESS = [
-  ...CHANGE_MODE, 'fchmod', 'fchown', 'fchownat', 'chown', 'lchown',
-  'fsetxattr', 'setxattr', 'lsetxattr', 'setxattrat', 'fremovexattr', 'removexattr', 'lremovexattr', 'removexattrat',
-];
+/** For another process. Programs send one to a thread of their own all the time, with other calls. */
+const SEND_SIGNAL = ['kill', 'rt_sigqueueinfo', 'pidfd_send_signal'];
 const OPEN: Readonly<Record<string, number>> = { open: 1, openat: 2 };
 /** Opens a path only to refer to it. */
 const O_PATH = 0o10000000;
-const AF_UNIX = 1;
-/** A way to make calls without the kernel asking a filter. */
-const IO_URING_SETUP = 425;
-/** The version of Landlock that has rights for all sockets with a path. */
-export const LANDLOCK_HAS_SOCKETS = 9;
-/** The one that can keep a command's signals, and its sockets without a path, to what the command has started. */
-export const LANDLOCK_HAS_SCOPES = 6;
 
-/**
- * What a filter does about the sockets of other programs. `free`: nothing. `asked`: each connection is asked about, also one
- * of a 32-bit program, and there is no other way to make one. `none`: nobody answers, so no socket for programs on the same
- * computer can be made at all. Two that are connected to each other can.
- */
-type Sockets = 'free' | 'asked' | 'none';
-
-/**
- * What a filter does about signals to other programs. `free`: nothing. `asked`: each one is asked about, and whatever else
- * has the kernel send one. `scoped`: Landlock lets none through but to what the command has started, so only a signal that
- * can be for another command of the session is asked about. `none`: nobody answers.
- *
- * Whoever sets another process a limit, such as for its processor time, can end it as well, and Landlock has nothing for
- * that. So with `none`, a program can set limits only for itself.
- */
-type Signals = 'free' | 'asked' | 'scoped' | 'none';
-
-const [LOAD, IF_EQUAL, IF_AT_LEAST, IF_SET, RETURN] = [0x20, 0x15, 0x35, 0x45, 0x06];
-// The last three are errors: "Permission denied", "Operation not permitted", and as if the kernel didn't know the call, so that
-// programs do without it.
-const [ALLOW, ASK, REFUSE, NOT_PERMITTED, MISSING] = [0x7fff0000, 0x7fc00000, 0x50000 + 13, 0x50000 + 1, 0x50000 + 38];
-/** The second row of numbers for the calls of 64 bits. */
-const X32 = 0x40000000;
-/** Where nobody answers, the process that becomes the command puts its own number in this place: `ffffffff` in the text of a filter. */
-const OWN_NUMBER = 0xffffffff;
-
-const [SCOPED, UNSCOPED] = [['kill', 'rt_sigqueueinfo', 'pidfd_send_signal'], ['tkill', 'tgkill', 'rt_tgsigqueueinfo']];
-/** The ways to say who gets a signal when something comes in: `F_SETOWN` and `F_SETOWN_EX`, `FIOSETOWN` and `SIOCSPGRP`. */
-const OWNERS: Readonly<Record<string, readonly [number, number]>> = { fcntl: [8, 15], fcntl64: [8, 15], ioctl: [0x8901, 0x8902] };
-
-/** The part of a filter about signals, for programs that use these numbers. */
-function signalSteps(signals: Signals, numbers: Readonly<Record<string, number>>): number[][] {
-  if (signals === 'free') return [];
-  const always = signals === 'none' ? [] : signals === 'scoped' ? SCOPED : [...SCOPED, ...UNSCOPED];
-  const setLimit = numbers['prlimit64'];
-  return [
-    ...always.flatMap((name) => { const number = numbers[name]; return number === undefined ? [] : [[IF_EQUAL, 0, 1, number], [RETURN, 0, 0, ASK]]; }),
-    ...(signals === 'asked' ? Object.entries(OWNERS) : []).flatMap(([name, [one, other]]) => {
-      const number = numbers[name];
-      return number === undefined ? [] : [[IF_EQUAL, 0, 5, number], [LOAD, 0, 0, 24], [IF_EQUAL, 1, 0, one], [IF_EQUAL, 0, 1, other], [RETURN, 0, 0, ASK], [RETURN, 0, 0, ALLOW]];
-    }),
-    // Another process, and a new limit: the third argument leads to that, and has two halves.
-    ...(setLimit === undefined ? [] : [
-      [IF_EQUAL, 0, 9, setLimit], [LOAD, 0, 0, 16], [IF_EQUAL, 6, 0, 0], [IF_EQUAL, 5, 0, OWN_NUMBER],
-      [LOAD, 0, 0, 32], [IF_EQUAL, 0, 2, 0], [LOAD, 0, 0, 36], [IF_EQUAL, 1, 0, 0],
-      [RETURN, 0, 0, signals === 'none' ? NOT_PERMITTED : ASK], [RETURN, 0, 0, ALLOW],
-    ]),
-  ];
-}
+const [LOAD, IF_EQUAL, IF_SET, RETURN] = [0x20, 0x15, 0x45, 0x06];
+const [ALLOW, ASK] = [0x7fff0000, 0x7fc00000];
 
 /**
  * A filter that sends these calls to the helper that answers them, and each opening of a file with one of these flags, or
- * every one. With `CHANGE_ACCESS` among them, that also goes for programs that use other numbers. Every other call goes on
- * without a detour.
+ * every one. Every other call goes on without a detour.
  */
-function filterFor({ arch, numbers, older }: Calls, names: readonly string[], openFlags: number | 'all', sockets: Sockets = 'free', signals: Signals = 'free'): string {
+function filterFor({ arch, numbers }: Calls, names: readonly string[], openFlags: number | 'all'): string {
   const all: Readonly<Record<string, number>> = { ...numbers, ...NEW_CALLS };
-  const ask = (some: readonly number[]): number[][] => some.flatMap((number) => [[IF_EQUAL, 0, 1, number], [RETURN, 0, 0, ASK]]);
-  const access = CHANGE_ACCESS.every((name) => names.includes(name)) ? CHANGE_ACCESS.flatMap((name) => all[name] ?? []) : [];
-  const noRing = [[IF_EQUAL, 0, 1, IO_URING_SETUP], [RETURN, 0, 0, MISSING]];
-  const noLocal = (number: number): number[][] => [[IF_EQUAL, 0, 3, number], [LOAD, 0, 0, 16], [IF_EQUAL, 0, 1, AF_UNIX], [RETURN, 0, 0, REFUSE], [LOAD, 0, 0, 0]];
-  const ofOlder = [
-    [LOAD, 0, 0, 0],
-    ...(sockets === 'free' ? [] : [
-      ...noRing,
-      ...(sockets === 'none' ? noLocal(older.socket) : [[IF_EQUAL, 0, 1, older.connect], [RETURN, 0, 0, ASK]]),
-      // The number of the call is the first argument here, and the others are behind the second one.
-      ...(older.socketcall === undefined ? [] : [[IF_EQUAL, 0, 4, older.socketcall], [LOAD, 0, 0, 16], [IF_EQUAL, 0, 1, 3], [RETURN, 0, 0, sockets === 'none' ? REFUSE : ASK], [LOAD, 0, 0, 0]]),
-    ]),
-    ...signalSteps(signals, { ...older.signals, ...NEW_CALLS }),
-    ...ask(access.length > 0 ? Object.values(older.access) : []),
-  ];
-  const steps: number[][] = [[LOAD, 0, 0, 4], [IF_EQUAL, ofOlder.length + 1, 0, arch], ...ofOlder, [RETURN, 0, 0, ALLOW], [LOAD, 0, 0, 0]];
-  if (sockets !== 'free') steps.push([IF_AT_LEAST, 0, 1, X32], [RETURN, 0, 0, MISSING], ...noRing);
-  else if (signals !== 'free') steps.push([IF_EQUAL, 0, 1, X32 + (all['prlimit64'] ?? 0)], [RETURN, 0, 0, MISSING]);
-  if (sockets === 'free') steps.push(...ask(access.map((number) => X32 + number)));
-  if (sockets === 'none') steps.push(...noLocal(all['socket'] ?? -1));
-  steps.push(...signalSteps(signals, all), ...ask(names.flatMap((name) => (name === CHANGE_TIMES ? [] : all[name] ?? []))));
+  const steps: number[][] = [[LOAD, 0, 0, 4], [IF_EQUAL, 1, 0, arch], [RETURN, 0, 0, ALLOW], [LOAD, 0, 0, 0]];
+  for (const name of names) {
+    const number = all[name];
+    if (number !== undefined && name !== CHANGE_TIMES) steps.push([IF_EQUAL, 0, 1, number], [RETURN, 0, 0, ASK]);
+  }
   if (names.includes(CHANGE_TIMES)) {
     // The second argument leads to the path, and has two halves.
     steps.push([IF_EQUAL, 0, 6, all[CHANGE_TIMES] ?? -1], [LOAD, 0, 0, 24], [IF_EQUAL, 0, 2, 0], [LOAD, 0, 0, 28], [IF_EQUAL, 1, 0, 0], [RETURN, 0, 0, ASK], [RETURN, 0, 0, ALLOW]);
@@ -291,29 +199,14 @@ function filterFor({ arch, numbers, older }: Calls, names: readonly string[], op
 
 /**
  * What the helper for Landlock needs on this kind of processor: the numbers, and the filter for all it answers. `reading`
- * lets a file that is only read go by: for a command that reads many and makes none. `sockets` is for one that has no folder
- * to look after, and `unanswered` for one without a helper. `signals` and `withoutLocal` are the two parts for one whose helper
- * is only asked about signals: what that is asked, and what is closed without it, which is nothing where Landlock has rights
- * for all sockets.
+ * lets a file that is only read go by: for a command that reads many and makes none.
  */
-export function callsForLandlock(abiVersion: number): Readonly<Record<'numbers' | 'filter' | 'reading' | 'sockets' | 'unanswered' | 'signals' | 'withoutLocal', string>> | null {
+export function callsForLandlock(): Readonly<Record<'numbers' | 'filter' | 'reading', string>> | null {
   const calls = CALLS[process.arch];
   if (!calls) return null;
-  const isFree = abiVersion >= LANDLOCK_HAS_SOCKETS;
-  const sockets = isFree ? 'free' : 'asked';
-  const signals = abiVersion >= LANDLOCK_HAS_SCOPES ? 'scoped' : 'asked';
-  const older = Object.fromEntries(Object.entries({ ...calls.older.signals, ...calls.older.access, connect: calls.older.connect, pidfd_send_signal: NEW_CALLS['pidfd_send_signal'] ?? 0 }).map(([name, number]) => [`old_${name}`, number]));
-  const names = [...LEAVE_OR_MOVE, ...MAKE, ...LINK, 'symlink', 'symlinkat', 'mknod', 'mknodat', 'truncate', ...CHANGE_ACCESS, 'execve', 'execveat', 'bind', 'connect'];
+  const names = [...LEAVE_OR_MOVE, ...MAKE, ...LINK, 'symlink', 'symlinkat', 'mknod', 'mknodat', 'truncate', ...CHANGE_MODE, 'execve', 'execveat', 'bind', ...SEND_SIGNAL];
   const changing = constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR | constants.O_DIRECTORY;
-  return {
-    numbers: numbersOf(calls, older),
-    filter: filterFor(calls, names, 'all', sockets, signals),
-    reading: filterFor(calls, names, changing, sockets, signals),
-    sockets: filterFor(calls, [...CHANGE_ACCESS, 'bind', 'connect'], 0, sockets, signals),
-    unanswered: filterFor(calls, [], 0, isFree ? 'free' : 'none', 'none'),
-    signals: filterFor(calls, [], 0, 'free', signals),
-    withoutLocal: isFree ? '' : filterFor(calls, [], 0, 'none'),
-  };
+  return { numbers: numbersOf(calls), filter: filterFor(calls, names, 'all'), reading: filterFor(calls, names, changing) };
 }
 
 export interface MountHelper {

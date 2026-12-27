@@ -1,17 +1,15 @@
-import { existsSync, lstatSync, readdirSync, type Dirent } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
 import { ContainmentUnavailableError } from './backends.ts';
 import { browserHome, otherBrowserFolders } from './browser-profiles.ts';
 import { BUN_SCRIPTS, type BunLists, listsForBun, TAKES_LIBRARY } from './bun-lists.ts';
-import { DATABASE_SOCKETS, databaseSockets } from './database-sockets.ts';
 import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
 import { foldersWithoutLinks } from './git-dir.ts';
 import type { LandlockRights } from './git-steps.ts';
-import { landlockArgs, type LandlockEntry, type LandlockHelper, landlockText, type SignalHelper, withSignalHelper } from './landlock-helper.ts';
-import { callsForLandlock, LANDLOCK_HAS_SCOPES, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
+import { landlockArgs, type LandlockEntry, type LandlockHelper, landlockText } from './landlock-helper.ts';
 import { IS_COMPILED, LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
 import {
   assertNotForbiddenSystemCwd,
@@ -95,11 +93,8 @@ const LANDLOCK_BUN_LAUNCHER = [
   'let fsAll = (1n << 13n) - 1n;',
   'if (abi >= 2) fsAll |= 1n << 13n;',
   'if (abi >= 3) fsAll |= 1n << 14n;',
-  '// The sockets of other programs: all with a path, and here the ones without. And signals to other programs.',
-  `if (abi >= ${LANDLOCK_HAS_SOCKETS}) fsAll |= 1n << 16n;`,
-  `const hasScopes = abi >= ${LANDLOCK_HAS_SCOPES};`,
-  'const attr = new BigUint64Array([fsAll, 0n, hasScopes ? 3n : 0n]);',
-  'const rfd = Number(scCreate(444n, ptr(attr), hasScopes ? 24n : 8n, 0));',
+  'const attr = new BigUint64Array([fsAll]);',
+  'const rfd = Number(scCreate(444n, ptr(attr), 8n, 0));',
   'if (rfd < 0) {',
   '  process.stderr.write("landlock-launcher: landlock_create_ruleset failed\\n");',
   '  process.exit(126);',
@@ -108,14 +103,14 @@ const LANDLOCK_BUN_LAUNCHER = [
   'const O_CLOEXEC = 0o2000000;',
   'const O_NOFOLLOW = constants.O_NOFOLLOW ?? (process.arch === "arm64" ? 0o100000 : 0o400000);',
   'const OPEN_FLAGS = O_PATH | O_CLOEXEC | O_NOFOLLOW;',
-  'const RO_DIR = ((1n << 0n) | (1n << 2n) | (1n << 3n) | (1n << 16n)) & fsAll;',
-  'const RO_FILE = ((1n << 0n) | (1n << 2n) | (1n << 16n)) & fsAll;',
+  'const RO_DIR = ((1n << 0n) | (1n << 2n) | (1n << 3n)) & fsAll;',
+  'const RO_FILE = ((1n << 0n) | (1n << 2n)) & fsAll;',
   // In some of Git's folders, every right but the one to make links. The others go without the one to make disks, so that each
   // kind has a right that the other one lacks: then the kernel lets no folder, with links in it, be moved from one to the other.
   'const RW_DIR = fsAll & ~(1n << 11n);',
   'const WITHOUT_LINKS = fsAll & ~(1n << 12n);',
   'const withoutLinks = new Set(cfg.withoutLinks);',
-  'const RW_FILE = ((1n << 0n) | (1n << 1n) | (1n << 2n) | (1n << 14n) | (1n << 16n)) & fsAll;',
+  'const RW_FILE = ((1n << 0n) | (1n << 1n) | (1n << 2n) | (1n << 14n)) & fsAll;',
   'const pa = new Uint8Array(12);',
   'const paView = new DataView(pa.buffer);',
   'const READ = (1n << 2n) | (1n << 3n);',
@@ -187,14 +182,6 @@ const LANDLOCK_BUN_LAUNCHER = [
   '  libc.close(rfd);',
   '  process.stderr.write("landlock-launcher: prctl(PR_SET_NO_NEW_PRIVS) failed\\n");',
   '  process.exit(126);',
-  '}',
-  'if (cfg.filter) {',
-  '  const code = Buffer.from(cfg.filter.replaceAll("ffffffff", Buffer.from(new Uint32Array([process.pid]).buffer).toString("hex")), "hex");',
-  '  const program = new BigUint64Array([BigInt(code.length / 8), BigInt(ptr(code))]);',
-  '  if (libc.prctl(22, 2n, BigInt(ptr(program)), 0n, 0n) !== 0) {',
-  '    process.stderr.write("landlock-launcher: the filter for system calls failed\\n");',
-  '    process.exit(126);',
-  '  }',
   '}',
   'if (Number(scRestrict(446n, rfd, 0)) !== 0) {',
   '  libc.close(rfd);',
@@ -394,12 +381,6 @@ export function buildLandlockWrappedCommand(
     readonly questions?: ReadonlyMap<string, string> | undefined;
     /** Does what Landlock can't allow. Without it, nothing can be made, deleted or renamed beside something closed. */
     readonly helper?: LandlockHelper | null | undefined;
-    /** Without `helper`: answers where a signal may go. */
-    readonly signalHelper?: SignalHelper | null | undefined;
-    /** With one of the helpers: what the ids of the session's commands begin with. */
-    readonly session?: string | undefined;
-    /** With `signalHelper`: the file for what is worth telling, as in `shared`. */
-    readonly taken?: string | undefined;
     /** Without `helper`: gets the folders in which that is so. */
     readonly tellFolders?: ((folders: FoldersNotToChange) => void) | undefined;
     /** Only with `helper`: Git folders that are open although they lie in a closed one, except for what is fixed in them. */
@@ -549,7 +530,6 @@ export function buildLandlockWrappedCommand(
   ]) {
     addRoIfExists(sysRo);
   }
-  for (const path of databaseSockets()) roSet.add(inRealFolder(path));
   if (!options.isolateNetwork && existsSync('/etc/resolv.conf')) {
     try {
       const resolvSt = lstatSync('/etc/resolv.conf');
@@ -829,7 +809,6 @@ export function buildLandlockWrappedCommand(
     withoutLinks: [...rwSet].filter((path) => isInOneOf(path, withoutLinks)),
     ...(options.isCheckedCwd ? { cwd: realCwd } : {}),
     abi: options.abiVersion,
-    filter: callsForLandlock(options.abiVersion)?.[options.signalHelper ? 'withoutLocal' : 'unanswered'] ?? '',
     tmpdir: tmpTarget,
     env: { GIT_CONFIG_GLOBAL: globalGitSettings, ...ownBrowserHome, ...options.gitCommand?.env, ...(bun && takesLibrary ? { GV_BUN: bun.place } : {}) },
     ...(options.gitCommand ? { first: options.gitCommand.folder } : {}),
@@ -891,13 +870,8 @@ export function buildLandlockWrappedCommand(
         return instead ? [['above', at], ['instead', instead]] : [];
       });
     });
-    /** The project itself, or a folder in it, but not one of Git's. */
-    const isOfProject = (folder: string): boolean => isPathAtOrInside(folder, realCwd) && !(realHome && isPathAtOrInside(realHome, folder))
-      && !worktrees.has(folder) && !worktrees.has(join(folder, 'worktrees'));
     const list: LandlockEntry[] = [
       ['abi', String(options.abiVersion)],
-      ['databases', DATABASE_SOCKETS],
-      ...(options.session === undefined ? [] : [['session', options.session] as const]),
       ...(options.gitFolders ?? []).map((path) => ['git', path] as const),
       ...(options.isCheckedCwd ? [['cwd', realCwd] as const] : []),
       ['tmpdir', tmpTarget],
@@ -912,7 +886,6 @@ export function buildLandlockWrappedCommand(
       ...[...held].flatMap(([folder, names]) => [
         ['held', folder] as const,
         ...(isInOneOf(folder, roSet) ? [] : [['unread', ''] as const]),
-        ...(isOfProject(folder) ? [['project', ''] as const] : []),
         ...(options.gitSettings?.has(folder) ? [['settings', options.gitSettings.get(folder) ?? ''] as const] : []),
         ...(worktrees.has(folder) ? [['trees', worktrees.get(folder) ?? ''] as const] : []),
         ...(options.questions?.has(folder) ? [['asks', options.questions.get(folder) ?? ''] as const] : []),
@@ -928,11 +901,7 @@ export function buildLandlockWrappedCommand(
             ['names', options.shared.names] as const,
             ['taken', options.shared.taken] as const,
             ...(options.shared.memory ? [['list', options.shared.memory] as const, ['memory', options.shared.memory] as const] : []),
-            // The name tmux would take in `/tmp` belongs to the person's own one, if that is running. No path to a socket is
-            // longer than 107 bytes.
-            Buffer.byteLength(join(tmpTarget, `tmux-${process.getuid?.() ?? 0}`, 'default')) < 108
-              ? ['set', `TMUX_TMPDIR=${tmpTarget}`] as const
-              : ['tmux', join(options.shared.path, `goodvibes-tmux-${Bun.hash(options.shared.names).toString(36)}`)] as const,
+            ...placeForTmux(tmpTarget, join(options.shared.path, `goodvibes-tmux-${Bun.hash(options.shared.names).toString(36)}`)),
             ['pool', options.shared.pool] as const,
             ...(options.shared.poolInTmp ? [['brief', options.shared.poolInTmp] as const] : []),
           ]
@@ -944,7 +913,7 @@ export function buildLandlockWrappedCommand(
           ]
         : []),
     ];
-    return landlockArgs(options.helper, list, [...(options.before ?? []), ...effectiveArgv], options.noOtherPrograms);
+    return landlockArgs(options.helper, list, [...(options.before ?? []), ...effectiveArgv]);
   }
   configs.push(config(listsForIt()));
   options.gitCommand?.setRights?.({ held, writable: rwSet });
@@ -955,6 +924,23 @@ export function buildLandlockWrappedCommand(
     ? all
     : rulesInFile(rawHome, all) ?? configs.findLast((text) => Buffer.byteLength(text) < MAX_CONFIG_BYTES) ?? all;
   const launcherPath = options.launcherPath?.trim() || process.execPath;
-  const launched = ['/bin/sh', '-c', SHELL_STARTS, 'sh', launcherPath, ...LEAVING_BUN_ARGS, '-e', LANDLOCK_BUN_LAUNCHER, '--', configJson, ...(options.before ?? []), ...effectiveArgv];
-  return options.signalHelper ? withSignalHelper(options.signalHelper, options, launched) : launched;
+  return ['/bin/sh', '-c', SHELL_STARTS, 'sh', launcherPath, ...LEAVING_BUN_ARGS, '-e', LANDLOCK_BUN_LAUNCHER, '--', configJson, ...(options.before ?? []), ...effectiveArgv];
+}
+
+/**
+ * Where a command finds the sockets of tmux: the person's own one if that is running, unless the session has started one. A
+ * command can't make a new one in `/tmp` by the usual name. No path to a socket is longer than 107 bytes.
+ */
+function placeForTmux(tmp: string, inTmp: string): readonly LandlockEntry[] {
+  const socketIn = (folder: string): string => join(folder, `tmux-${process.getuid?.() ?? 0}`, 'default');
+  const place = Buffer.byteLength(socketIn(tmp)) < 108 ? tmp : inTmp;
+  let running = '';
+  try {
+    running = readFileSync('/proc/net/unix', 'utf8');
+  } catch {
+    // Then nothing says so.
+  }
+  const runs = (folder: string): boolean => running.includes(` ${socketIn(folder)}\n`);
+  if (!runs(place) && runs(process.env['TMUX_TMPDIR'] || '/tmp')) return [];
+  return [place === tmp ? ['set', `TMUX_TMPDIR=${tmp}`] : ['tmux', inTmp]];
 }

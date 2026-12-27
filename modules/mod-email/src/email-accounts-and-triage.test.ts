@@ -61,7 +61,7 @@ describe('mod-email', () => {
     expect(stripHtmlToText('<div><script>alert(1)</script><p>Hello &amp; <b>world</b></p></div>')).toBe('Hello & world');
 
     // RFC 5322 composer with threading + attachment
-    const composed = composeRfc5322Message({
+    const composed = await composeRfc5322Message({
       from: 'alice@example.test',
       to: 'bob@example.test',
       subject: 'Re: Invoice',
@@ -77,6 +77,18 @@ describe('mod-email', () => {
     expect(raw).toContain('multipart/mixed');
     expect(raw).toContain('filename="receipt.txt"');
     expect(raw).toContain(Buffer.from('Total $42.00').toString('base64'));
+
+    // A long text is written in pieces of 64 KB, which can end anywhere in it
+    const wrong: number[] = [];
+    for (let before = 0; before < 30; before += 1) {
+      const body = `${'x'.repeat(64 * 1024 - before)} \r\n.a 😀\t\n\r\r=C3 ü \n\n. \r\nThe end`;
+      const pieces = [...(await composeRfc5322Message({ from: 'alice@example.test', to: 'bob@example.test', subject: 'Long', body })).pieces()];
+      const mail = pieces.join('');
+      const text = await decodeMimeBody(mail.slice(mail.indexOf('\r\n\r\n') + 4), 'quoted-printable', 'utf-8');
+      const isInLines = pieces.length > 1 && pieces.slice(0, -1).every((piece) => piece.endsWith('\r\n'));
+      if (!isInLines || text !== body.replace(/\r\n|\r|\n/g, '\r\n')) wrong.push(before);
+    }
+    expect(wrong).toEqual([]);
   });
 
   test('IMAP special-use discovery, UID fetch metadata, and APPEND framing work', () => {
@@ -2333,7 +2345,7 @@ describe('mod-email', () => {
             const s = net.connect({ host: '127.0.0.1', port: imapPort }, () => resolve(s));
             s.once('error', reject);
           }),
-        }, (drafts) => drafts.put('Drafts', composeRfc5322Message({ from: 'me@example.test', to: 'you@example.test', subject: 'Draft', body: 'Body' }))),
+        }, async (drafts) => drafts.put('Drafts', await composeRfc5322Message({ from: 'me@example.test', to: 'you@example.test', subject: 'Draft', body: 'Body' }))),
       ).toBeUndefined();
     } finally {
       smtpFloodServer.close();
@@ -2458,7 +2470,7 @@ describe('mod-email', () => {
           const s = net.connect({ host: '127.0.0.1', port: imapErrPort }, () => resolve(s));
           s.once('error', reject);
         }),
-      }, (drafts) => drafts.put('Drafts', composeRfc5322Message({ from: 'me@example.test', to: 'you@example.test', subject: 'Draft', body: 'Body' })));
+      }, async (drafts) => drafts.put('Drafts', await composeRfc5322Message({ from: 'me@example.test', to: 'you@example.test', subject: 'Draft', body: 'Body' })));
 
       mode = 'reject-cont';
       let contErr = '';

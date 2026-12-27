@@ -5,6 +5,7 @@ import { pageMadeSafe } from '@goodvibes/documents/safe-pages';
 import { orAborted, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
+import { readJsonBytes } from '@goodvibes/sandbox';
 import {
   assertNoUnconsumedSecretRefs,
   mcpFiles,
@@ -34,7 +35,7 @@ import { CallsOfTurn } from './calls-to-servers.ts';
 import type { DaemonContext, McpClientEntry } from './daemon-context.ts';
 import { GatewayCalls, type GatewayCallContext } from './mcp-gateway-calls.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
-import { BodyTooLargeError, readRequestText, UnreadPieces, type HttpRequestHelpers } from './http/shared.ts';
+import { BodyTooLargeError, readRequestPieces, UnreadPieces, type HttpRequestHelpers } from './http/shared.ts';
 import { folderWithoutChat, toolNamed } from './mcp-pages.ts';
 import { projectFolderOf } from './work-project.ts';
 
@@ -919,9 +920,9 @@ export class McpUpstreamGateway {
     if (req.method !== 'POST') {
       return new Response('Method Not Allowed', { status: 405, headers: { allow: 'POST' } });
     }
-    let rawBody: string;
+    let pieces: readonly Uint8Array[];
     try {
-      rawBody = await readRequestText(req);
+      pieces = await readRequestPieces(req);
     } catch (err) {
       if (err instanceof BodyTooLargeError) {
         return Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: err.message }, { status: 413, headers: { connection: 'close' } });
@@ -930,7 +931,7 @@ export class McpUpstreamGateway {
     }
     let rpcBody: unknown;
     try {
-      rpcBody = parseJsonExactly(rawBody);
+      rpcBody = await readJsonBytes(pieces, parseJsonExactly);
     } catch {
       return jsonRpcError(null, -32700, 'Parse error');
     }

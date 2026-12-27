@@ -14,7 +14,7 @@ import {
   decodeIncomingWirePayload,
   detachRelayTunnel,
   endOldStream,
-  WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS,
+  WEBSOCKET_MAX_MESSAGE_CHARS,
   type ActiveClientTransport,
   type ClientTransportContext,
 } from './ws-framing.ts';
@@ -301,7 +301,7 @@ export function startSseStreamLoop(
     };
     const addToLine = (piece: string): void => {
       eventChars += piece.length;
-      if (!isTooLarge && eventChars > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS) {
+      if (!isTooLarge && eventChars > WEBSOCKET_MAX_MESSAGE_CHARS) {
         isTooLarge = true;
         dataLines = [];
         line = [];

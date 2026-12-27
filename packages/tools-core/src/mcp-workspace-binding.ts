@@ -1,4 +1,6 @@
 import { resolve } from 'node:path';
+import { parseJsonExactly } from '@goodvibes/redaction';
+import { noRoomText, readJsonBytes, roomForGrowing } from '@goodvibes/sandbox';
 import type { ToolRunOutput } from './index.ts';
 import { MCP_ERROR_CODES } from './mcp/protocol.ts';
 
@@ -462,17 +464,21 @@ export async function resolveHttpMcpWorkspaceForRequest(params: {
   return { action: 'proceed' };
 }
 
-export type ReadBoundedBodyResult =
-  | { readonly status: 'ok'; readonly text: string }
-  | { readonly status: 'too-large' }
-  | { readonly status: 'aborted' }
-  | { readonly status: 'error' };
+export const wrongBody = (message: string): Response =>
+  Response.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message } }, { status: 400 });
 
-export async function readBoundedRequestBody(req: Request, maxBytes: number): Promise<ReadBoundedBodyResult> {
-  const lenHeader = req.headers.get('content-length');
-  if (lenHeader && Number(lenHeader) > maxBytes) return { status: 'too-large' };
-  if (req.signal.aborted) return { status: 'aborted' };
-  if (!req.body) return { status: 'ok', text: '' };
+/** Stands for the message of a request that brought no JSON. */
+export const NO_JSON = Symbol('no JSON');
+
+/** Reads the message that a request brings, of any size that there is memory for, or says what to answer when it can't be had. */
+export async function readRequestMessage(req: Request): Promise<{ readonly message: unknown } | { readonly refusal: Response }> {
+  const refused = (body: string, status: number): { readonly refusal: Response } => ({ refusal: new Response(body, { status }) });
+  const isGone = (): { readonly refusal: Response } => refused('Client Closed Request', 499);
+  const hasRoom = roomForGrowing();
+  const announced = Number(req.headers.get('content-length') ?? 0);
+  if (announced > 0 && !hasRoom(announced)) return refused(noRoomText(announced), 413);
+  if (req.signal.aborted) return isGone();
+  if (!req.body) return { message: NO_JSON };
   const reader = req.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -486,35 +492,24 @@ export async function readBoundedRequestBody(req: Request, maxBytes: number): Pr
       if (done) break;
       if (req.signal.aborted) {
         await reader.cancel().catch(() => {});
-        return { status: 'aborted' };
+        return isGone();
       }
       if (!value) continue;
       total += value.byteLength;
-      if (total > maxBytes) {
+      if (!hasRoom(total)) {
         await reader.cancel().catch(() => {});
-        return { status: 'too-large' };
+        return refused(noRoomText(total), 413);
       }
       chunks.push(value);
     }
   } catch {
-    if (req.signal.aborted) {
-      return { status: 'aborted' };
-    }
-    return { status: 'error' };
+    return req.signal.aborted ? isGone() : { refusal: wrongBody('Failed to read request body') };
   } finally {
     req.signal.removeEventListener('abort', onAbort);
     reader.releaseLock();
   }
-  if (req.signal.aborted) {
-    return { status: 'aborted' };
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const c of chunks) {
-    merged.set(c, offset);
-    offset += c.byteLength;
-  }
-  return { status: 'ok', text: new TextDecoder().decode(merged) };
+  const message = await readJsonBytes(chunks, parseJsonExactly).catch(() => NO_JSON);
+  return req.signal.aborted ? isGone() : { message };
 }
 
 export function buildWorkspaceRejectionResponse(

@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { charactersInSteps, firstChars, readCharacters } from '@goodvibes/contracts';
+import { charactersInSteps, cutAt, firstChars, readCharacters } from '@goodvibes/contracts';
 import { doAtOnce, doInSteps } from '@goodvibes/sandbox';
 import { readImapLiteralSize } from './imap-protocol.ts';
 import { addressOnTheWay } from './mail-address.ts';
@@ -338,52 +338,71 @@ export async function decodeMimeBody(raw: string | Uint8Array, encoding = '7bit'
   return doInSteps(charactersInSteps(await decodeTransferEncoding(typeof raw === 'string' ? Buffer.from(raw) : raw, encoding), charset));
 }
 
+const [TAB, LINE_FEED, RETURN, SPACE] = [0x09, 0x0a, 0x0d, 0x20];
+const HEX_DIGITS = Buffer.from('0123456789ABCDEF');
+/** So much of a text is written at once, which takes about a millisecond. */
+const CHARS_AT_ONCE = 64 * 1024;
+
 /**
- * Encode text as RFC 2045 quoted-printable wrapped safely to 76 characters per line.
+ * Writes a text as RFC 2045 quoted-printable, with up to 76 characters on a line and in small steps. Each piece begins
+ * with a new line.
  */
-export function encodeQuotedPrintable(text: string): string {
-  const bytes = Buffer.from(text.replace(/\r\n|\r|\n/g, '\r\n'), 'utf8');
-  const lines: string[] = [];
-  let line = '';
-
-  const encodeTrailingSpace = (): void => {
-    if (line.endsWith(' ') || line.endsWith('\t')) {
-      const last = line.charCodeAt(line.length - 1);
-      const hex = `=${last.toString(16).toUpperCase().padStart(2, '0')}`;
-      line = line.slice(0, -1);
-      if (line.length + hex.length > 76) {
-        lines.push(`${line}=`);
-        line = hex;
-      } else {
-        line += hex;
+export function* writeQuotedPrintable(text: string): Generator<void, string[]> {
+  const pieces: string[] = [];
+  /** The last line of a piece, which goes on in the next one. */
+  let begun: Buffer = Buffer.alloc(0);
+  for (let at = 0; ;) {
+    let end = cutAt(text, at + CHARS_AT_ONCE);
+    if (text[end - 1] === '\r' && text[end] === '\n') end += 1;
+    const bytes = Buffer.from(text.slice(at, end));
+    // A byte takes three characters, and the end of a line that goes on takes three for 25 bytes at least
+    const written = Buffer.allocUnsafe(begun.length + bytes.length * 4 + 8);
+    let size = begun.copy(written);
+    let lineStart = 0;
+    const endLine = (goesOn = false): void => {
+      if (goesOn) written[size++] = EQUALS_SIGN;
+      written[size++] = RETURN;
+      written[size++] = LINE_FEED;
+      lineStart = size;
+    };
+    const writeHex = (byte: number): void => {
+      written[size++] = EQUALS_SIGN;
+      written[size++] = HEX_DIGITS[byte >> 4]!;
+      written[size++] = HEX_DIGITS[byte & 15]!;
+    };
+    /** A space at the end of a line could get lost on the way. */
+    const writeLastSpace = (): void => {
+      const last = written[size - 1]!;
+      if (size === lineStart || (last !== SPACE && last !== TAB)) return;
+      size -= 1;
+      if (size - lineStart > 73) endLine(true);
+      writeHex(last);
+    };
+    for (let i = 0; i < bytes.length; i += 1) {
+      const byte = bytes[i]!;
+      if (byte === RETURN || byte === LINE_FEED) {
+        if (byte === RETURN && bytes[i + 1] === LINE_FEED) i += 1;
+        writeLastSpace();
+        endLine();
+        continue;
       }
+      const isItself = byte === TAB || (byte >= SPACE && byte <= 0x7e && byte !== EQUALS_SIGN);
+      if (size - lineStart > (isItself ? 74 : 72)) endLine(true);
+      if (isItself) written[size++] = byte;
+      else writeHex(byte);
     }
-  };
-
-  const flush = (soft: boolean): void => {
-    lines.push(soft ? `${line}=` : line);
-    line = '';
-  };
-
-  for (let i = 0; i < bytes.length; i++) {
-    const b = bytes[i]!;
-    if (b === 0x0d && bytes[i + 1] === 0x0a) {
-      encodeTrailingSpace();
-      flush(false);
-      i += 1;
-      continue;
+    if (end >= text.length) {
+      // The end of the last line is left to what follows the text
+      if (size === lineStart) size = Math.max(0, size - 2);
+      else writeLastSpace();
+      pieces.push(written.toString('latin1', 0, size));
+      return pieces;
     }
-    const token = (b === 0x09 || (b >= 0x20 && b <= 0x7e && b !== 0x3d))
-      ? String.fromCharCode(b)
-      : `=${b.toString(16).toUpperCase().padStart(2, '0')}`;
-    if (line.length + token.length > 75) {
-      flush(true);
-    }
-    line += token;
+    pieces.push(written.toString('latin1', 0, lineStart));
+    begun = written.subarray(lineStart, size);
+    at = end;
+    yield;
   }
-  encodeTrailingSpace();
-  if (line.length > 0 || lines.length === 0) flush(false);
-  return lines.join('\r\n');
 }
 
 function assertSafeHeader(value: string, name: string): string {
@@ -550,9 +569,9 @@ export function isComposedMessageId(messageId: string | undefined): boolean {
 
 /**
  * Compose a complete RFC 5322 message supporting threading (`In-Reply-To`, `References`),
- * `Cc`, optional `multipart/mixed` base64 attachments, and 76-char quoted-printable bodies.
+ * `Cc`, optional `multipart/mixed` base64 attachments, and 76-char quoted-printable bodies. `stop` ends the writing of a long one.
  */
-export function composeRfc5322Message(input: {
+export async function composeRfc5322Message(input: {
   readonly from: string;
   readonly to: string;
   readonly subject: string;
@@ -563,7 +582,7 @@ export function composeRfc5322Message(input: {
   readonly messageId?: string | undefined;
   readonly date?: Date | undefined;
   readonly files?: readonly OutgoingFile[] | undefined;
-}): ComposedMail {
+}, stop?: AbortSignal): Promise<ComposedMail> {
   const messageId = assertSafeHeader(input.messageId ?? `<gv-${randomBytes(12).toString('hex')}@goodvibes.local>`, 'Message-ID');
   const from = assertSafeHeader(input.from, 'From');
   const to = assertSafeHeader(input.to, 'To');
@@ -597,23 +616,24 @@ export function composeRfc5322Message(input: {
   headers.push('MIME-Version: 1.0');
 
   const files = input.files ?? [];
-  const encodedBody = encodeQuotedPrintable(input.body);
+  const [textStart = '', ...textRest] = await doInSteps(writeQuotedPrintable(input.body), stop);
+  const restBytes = textRest.reduce((sum, piece) => sum + piece.length, 0);
 
   if (files.length === 0) {
     headers.push('Content-Type: text/plain; charset=utf-8');
     headers.push('Content-Transfer-Encoding: quoted-printable');
-    const text = `${headers.join('\r\n')}\r\n\r\n${encodedBody}`;
-    return { messageId, files, sizeBytes: Buffer.byteLength(text), pieces: () => [text] };
+    const start = `${headers.join('\r\n')}\r\n\r\n${textStart}`;
+    return { messageId, files, sizeBytes: Buffer.byteLength(start) + restBytes, pieces: () => [start, ...textRest] };
   }
 
   const boundary = `gv_mix_${randomBytes(12).toString('hex')}`;
   headers.push(`Content-Type: multipart/mixed; boundary="${boundary}"`);
-  const start = `${headers.join('\r\n')}\r\n\r\n--${boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n${encodedBody}\r\n`;
-  const parts = files.map((file) => {
+  const start = `${headers.join('\r\n')}\r\n\r\n--${boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n${textStart}`;
+  const parts = files.map((file, i) => {
     const safeName = sanitizeMimeFilename(file.filename);
     const safeType = sanitizeMimeContentType(file.contentType || 'application/octet-stream');
     return {
-      head: `--${boundary}\r\nContent-Type: ${safeType}${mimeFilenameParameter('name', safeName)}\r\nContent-Disposition: attachment${mimeFilenameParameter('filename', safeName)}\r\nContent-Transfer-Encoding: base64\r\n\r\n`,
+      head: `${i === 0 ? '\r\n' : ''}--${boundary}\r\nContent-Type: ${safeType}${mimeFilenameParameter('name', safeName)}\r\nContent-Disposition: attachment${mimeFilenameParameter('filename', safeName)}\r\nContent-Transfer-Encoding: base64\r\n\r\n`,
       file,
     };
   });
@@ -621,9 +641,11 @@ export function composeRfc5322Message(input: {
   return {
     messageId,
     files,
-    sizeBytes: Buffer.byteLength(start) + parts.reduce((sum, { head, file }) => sum + Buffer.byteLength(head) + sizeAsText(file.sizeBytes), 0) + end.length,
+    sizeBytes: Buffer.byteLength(start) + restBytes
+      + parts.reduce((sum, { head, file }) => sum + Buffer.byteLength(head) + sizeAsText(file.sizeBytes), 0) + end.length,
     *pieces() {
       yield start;
+      yield* textRest;
       for (const { head, file } of parts) {
         yield head;
         yield* fileAsText(file);

@@ -261,11 +261,6 @@ export function tmuxFolderInTmp(folder: string): string {
   return path;
 }
 
-/** What GoodVibes has made in `/tmp` for a session is deleted with it. */
-function noteInTmp(folder: string, path: string): void {
-  appendFileSync(sharedTmp(folder).names, `${idOf(path)} ${basename(path)}\n`);
-}
-
 /** What to say of paths that a command wanted to use and something else has. */
 export function noteOnNames(paths: readonly string[], more: string): readonly string[] {
   if (paths.length === 0) return [];

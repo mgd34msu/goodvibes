@@ -3,17 +3,10 @@
  * How that is kept, and what was typed, is in `page-keep.ts`, which isn't needed before.
  */
 import { useInsertionEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { LARGE, sharedText, shareText, untilTextsAreKept } from './large-texts.ts';
 import { NOTICES_ID } from './modal-stack-state.ts';
 import { ownCopies, takeOwnCopies } from './own-copies.ts';
-import {
-  safeGetLocalStorage,
-  safeGetSessionStorage,
-  safeRemoveLocalStorage,
-  safeRemoveSessionStorage,
-  safeSetLocalStorage,
-  safeSetSessionStorage,
-  storedIn,
-} from './safe-browser.ts';
+import { safeGetSessionStorage, safeRemoveSessionStorage, safeSetSessionStorage, storedIn } from './safe-browser.ts';
 
 declare global {
   interface Window {
@@ -22,22 +15,51 @@ declare global {
   }
 }
 
-export const PLACE_KEY = 'gv_page_place';
+const PLACE_KEY = 'gv_page_place';
 /** What a window of the desktop app leaves to the one that takes its place when the app is started again. */
 const leftFor = (nth: number | string): string => `${PLACE_KEY}:${nth}`;
 
+/** Where it goes when it has no room in the storage of this window, which holds that name then. */
+const ELSEWHERE = leftFor(crypto.getRandomValues(new Uint32Array(2)).join('-'));
+function placeElsewhere(): string | undefined {
+  const place = safeGetSessionStorage(PLACE_KEY);
+  return place?.startsWith(LARGE) ? place.slice(LARGE.length) : undefined;
+}
+
+function readPlace(): string | null {
+  const name = placeElsewhere();
+  return name === undefined ? safeGetSessionStorage(PLACE_KEY) : sharedText(name);
+}
+
+/** @returns whether it is kept for the next page of this window, or will be. Nothing is left of it when `place` is empty. */
+export function writePlace(place: string): boolean | Promise<boolean> {
+  const name = placeElsewhere() ?? ELSEWHERE;
+  const isHere = place !== '' && safeSetSessionStorage(PLACE_KEY, place);
+  if (place !== '' && !isHere) {
+    const isNoted = safeSetSessionStorage(PLACE_KEY, LARGE + name);
+    const isKept = shareText(name, place);
+    if (isNoted || isKept === false) return isKept;
+  }
+  void shareText(name, '');
+  if (!isHere) safeRemoveSessionStorage(PLACE_KEY);
+  return isHere || place === '';
+}
+
 const nth = globalThis.window?.goodvibesWindow ?? 0;
-const left = safeGetLocalStorage(leftFor(nth));
-if (left !== null && safeSetSessionStorage(PLACE_KEY, left)) safeRemoveLocalStorage(leftFor(nth));
-const copies = safeGetLocalStorage(leftFor(`own:${nth}`));
+const left = sharedText(leftFor(nth));
+if (left !== null) {
+  void writePlace(left);
+  void shareText(leftFor(nth), '');
+}
+const copies = sharedText(leftFor(`own:${nth}`));
 if (copies !== null) {
   takeOwnCopies(copies);
-  safeRemoveLocalStorage(leftFor(`own:${nth}`));
+  void shareText(leftFor(`own:${nth}`), '');
 }
 
 function read(): Readonly<Record<string, unknown>> | undefined {
   try {
-    return JSON.parse(safeGetSessionStorage(PLACE_KEY) ?? 'null') ?? undefined;
+    return JSON.parse(readPlace() ?? 'null') ?? undefined;
   } catch {
     return undefined;
   }
@@ -83,23 +105,33 @@ export function useTypedRef<T>(name: string, toKeep: (value: T | undefined) => T
   return ref;
 }
 
-const NOTHING_TO_DO = { keep: (): void => {}, forget: (): void => {} };
-let keeper = NOTHING_TO_DO;
-export const keepWith = (keeps: typeof NOTHING_TO_DO): void => { keeper = keeps; };
-/** To be called right before the page is loaded again. */
-export const keepPage = (): void => keeper.keep();
+interface Keeper {
+  /** Gives back whether what is typed is kept, or will be. */
+  readonly keep: () => boolean | Promise<boolean>;
+  readonly forget: () => void;
+}
+let keeper: Keeper = { keep: () => true, forget: () => {} };
+export const keepWith = (keeps: Keeper): void => { keeper = keeps; };
+/**
+ * To be called right before the page is loaded again.
+ * @returns whether what is typed is kept for the next page. It is a promise while that is still being written.
+ */
+export function keepPage(): boolean | Promise<boolean> {
+  const isKept = keeper.keep();
+  return untilTextsAreKept()?.then(() => isKept) ?? isKept;
+}
 /** After signing out, or for another computer: nothing of the page before comes back any more. */
 export function forgetPlace(): void {
   wasOpen.clear();
-  safeRemoveSessionStorage(PLACE_KEY);
-  for (const one of storedIn(leftFor(''))) safeRemoveLocalStorage(leftFor(one));
+  void writePlace('');
+  for (const one of storedIn(leftFor(''))) void shareText(leftFor(one), '');
   keeper.forget();
 }
 
 /** The page can't be drawn, perhaps because of what was open on it. The next one begins without that. */
 export function forgetOpen(): void {
   const kept = read();
-  if (kept) safeSetSessionStorage(PLACE_KEY, JSON.stringify({ filled: kept['filled'], refused: kept['refused'] }));
+  if (kept) void writePlace(JSON.stringify({ filled: kept['filled'], refused: kept['refused'] }));
 }
 
 export const holds = new Map<symbol, () => boolean>();
@@ -146,11 +178,11 @@ export const lastActedAt = (): number => actedAt;
 export function watchTyping(): void {
   // The desktop app ends and starts again. What belongs to one page ends with it, so it is left where the next app finds it.
   window.addEventListener('goodvibes:app-ends', (event) => {
-    keepPage();
-    const kept = safeGetSessionStorage(PLACE_KEY);
+    void keepPage();
     const nextNth = (event as CustomEvent<number>).detail;
-    if (kept !== null) safeSetLocalStorage(leftFor(nextNth), kept);
-    safeSetLocalStorage(leftFor(`own:${nextNth}`), ownCopies());
+    void shareText(leftFor(nextNth), readPlace() ?? '');
+    void shareText(leftFor(`own:${nextNth}`), ownCopies());
+    void writePlace('');
   });
   document.addEventListener('focusin', ({ target }) => {
     if (isField(target)) noteField(target, stateOf(target));

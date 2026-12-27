@@ -87,37 +87,46 @@ export function safeRemoveSessionStorage(key: string): boolean {
   }
 }
 
-/**
- * Runs one request on a store of the browser's database, in a database of its own.
- * Undefined where the browser keeps none, as in some private windows, or when the request fails.
- */
-export function withBrowserStore<T>(
-  database: string,
-  storeName: string,
-  mode: IDBTransactionMode,
-  run: (store: IDBObjectStore) => IDBRequest<T>,
-): Promise<T | undefined> {
+/** Opens a database of the browser with one store. Undefined where the browser keeps none, as in some private windows. */
+export function openBrowserStore(database: string, storeName: string): Promise<IDBDatabase | undefined> {
   return new Promise((resolve) => {
     try {
       const opening = indexedDB.open(database, 1);
       opening.onupgradeneeded = () => opening.result.createObjectStore(storeName);
       opening.onerror = () => resolve(undefined);
-      opening.onsuccess = () => {
-        const db = opening.result;
-        try {
-          const transaction = db.transaction(storeName, mode);
-          const request = run(transaction.objectStore(storeName));
-          transaction.oncomplete = () => { db.close(); resolve(request.result); };
-          transaction.onabort = () => { db.close(); resolve(undefined); };
-        } catch {
-          db.close();
-          resolve(undefined);
-        }
-      };
+      opening.onsuccess = () => resolve(opening.result);
     } catch {
       resolve(undefined);
     }
   });
+}
+
+/** Runs one request on the store of such a database. Undefined when that fails. */
+export function runOnStore<T>(db: IDBDatabase, storeName: string, mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    try {
+      const transaction = db.transaction(storeName, mode);
+      const request = run(transaction.objectStore(storeName));
+      transaction.oncomplete = () => resolve(request.result);
+      transaction.onabort = () => resolve(undefined);
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+
+/** Runs one request in a database of its own, which is only open for it. */
+export async function withBrowserStore<T>(
+  database: string,
+  storeName: string,
+  mode: IDBTransactionMode,
+  run: (store: IDBObjectStore) => IDBRequest<T>,
+): Promise<T | undefined> {
+  const db = await openBrowserStore(database, storeName);
+  if (!db) return undefined;
+  const answer = await runOnStore(db, storeName, mode, run);
+  db.close();
+  return answer;
 }
 
 /**

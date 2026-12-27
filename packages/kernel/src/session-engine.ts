@@ -2022,7 +2022,7 @@ export class SessionEngine {
     };
     const rules = input.cardTurn ? this.policy.listRules() : [];
     let decision = await this.policy.evaluate(policyReq);
-    const isKept = (): boolean => this.policy.matchKept(policyReq, decision.deletes ?? [], 'allow') !== undefined;
+    const isKept = (): boolean => decision.action !== 'deny' && this.policy.matchKept(policyReq, decision.deletes ?? [], 'allow') !== undefined;
     if (
       input.cardTurn
       && (decision.action === 'ask' || (decision.action === 'allow' && hookRequestedAsk && !isKept()))

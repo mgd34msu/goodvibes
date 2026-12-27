@@ -1,12 +1,16 @@
 /** What an MCP server gets to let the user in: a key for an address, variables for a local program. */
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { X } from 'lucide-react';
 import { splitCommandLine } from '@goodvibes/contracts';
 import {
   hiddenPartLine,
+  isVariableTouched,
+  mcpServerRemovedText,
   NEW_VARIABLE,
   variableChanges,
   variableDrafts,
+  variableDraftsAfter,
+  variableDraftsAnew,
   type McpServerSignIn as SignInOfServer,
   type McpServerVariable,
   type McpVariableDraft,
@@ -14,6 +18,7 @@ import {
 import { useRowKeys } from '../lib/row-keys.ts';
 import { useTypedPlace } from '../lib/typed-place.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { SecretInput } from './SecretInput.tsx';
 
@@ -58,23 +63,27 @@ export function McpKeyFields(props: {
 }
 
 /** Without the values typed here, which can be secrets, also those that are not marked so yet. */
-export const variablesToKeep = (drafts: readonly McpVariableDraft[]): readonly McpVariableDraft[] => drafts.map((one) => ({ ...one, value: one.saved?.value ?? '' }));
+export const variablesToKeep = (drafts: readonly McpVariableDraft[]): readonly McpVariableDraft[] => drafts.map((one) => ({ ...one, value: (one.saved ?? one.was)?.value ?? '' }));
 
 export function McpVariableFields(props: {
   readonly drafts: readonly McpVariableDraft[];
   readonly onChange: (drafts: readonly McpVariableDraft[]) => void;
 }) {
   const { drafts, onChange } = props;
-  const rows = useRowKeys(drafts.length);
+  // One that is changed elsewhere can come or go in the middle while something is typed below it.
+  const savedAs = ({ saved, was }: McpVariableDraft): string | undefined => (saved ?? was)?.name;
+  const rows = useRowKeys(drafts.filter((draft) => savedAs(draft) === undefined).length);
+  const placeInRows = (at: number): number => drafts.slice(0, at).filter((draft) => savedAs(draft) === undefined).length;
   const change = (at: number, part: Partial<McpVariableDraft>): void => onChange(drafts.map((one, i) => (i === at ? { ...one, ...part } : one)));
   return (
     <div style={COLUMN}>
       {drafts.map((draft, at) => {
         const name = draft.saved?.name ?? draft.name;
         const called = name || `variable ${at + 1}`;
+        const before = savedAs(draft);
         return (
           // Removed ones that were saved stay to be taken back.
-          <div key={rows.keys[at]} className="gv-row-wrap">
+          <div key={before === undefined ? rows.keys[placeInRows(at)] : `saved ${before}`} className="gv-row-wrap">
             {draft.saved ? (
               <code style={{ flex: '1 1 120px', minWidth: 0, overflowWrap: 'anywhere', ...(draft.isRemoved ? { textDecoration: 'line-through' } : {}) }}>{name}</code>
             ) : (
@@ -123,7 +132,7 @@ export function McpVariableFields(props: {
                     change(at, { isRemoved: true });
                     return;
                   }
-                  rows.drop(at);
+                  if (before === undefined) rows.drop(placeInRows(at));
                   onChange(drafts.filter((_, i) => i !== at));
                 }}
               >
@@ -148,32 +157,51 @@ type ServerToChange = SignInOfServer & {
   readonly variables?: readonly McpServerVariable[] | undefined;
 };
 
-/**
- * Changes the address or the command of a server in the list, and its key or its variables. `onClose` is missing where the
- * fields are there because the server wants a key.
- */
+/** A field that shows what is saved, also when that is changed elsewhere, until something else is typed. */
+function useTypedOver(saved: string): readonly [text: string, isTyped: boolean, type: (text: string) => void] {
+  const [typed, setTyped] = useState<string>();
+  useOnChange([saved], () => setTyped((now) => (now?.trim() === saved ? undefined : now)));
+  return [typed ?? saved, typed !== undefined, (text) => setTyped(text === saved ? undefined : text)];
+}
+
+/** Changes the address or the command of a server in the list, and its key or its variables. */
 export function McpServerForm(props: {
+  /** As it is now, or was when it was removed. */
   readonly server: ServerToChange;
+  /** Saving adds it again then, so `save` gets its address or its command in any case. */
+  readonly isRemoved?: boolean | undefined;
+  /** The fields are there because the server wants a key, and stay for that. */
+  readonly isWanted?: boolean | undefined;
   /** False for one that the user has signed in to: a key would take the place of that. */
   readonly takesKey: boolean;
   /** Saves the change; whether that worked. */
   readonly save: (change: Readonly<Record<string, unknown>>) => Promise<boolean>;
   readonly onProblem: (problem: string) => void;
-  readonly onClose?: (() => void) | undefined;
+  /** Whether something is typed that would be lost with the form. */
+  readonly onTyped: (isTyped: boolean) => void;
+  readonly onClose: () => void;
 }) {
-  const { server, takesKey, save, onProblem, onClose } = props;
+  const { server, isRemoved = false, isWanted = false, takesKey, save, onProblem, onTyped, onClose } = props;
   const isProgram = server.transport === 'stdio';
   const saved = server.target ?? '';
   const hidden = hiddenPartLine(saved, isProgram);
-  const [target, setTarget] = useState(hidden ? '' : saved);
+  const [target, isTargetTyped, setTarget] = useTypedOver(hidden ? '' : saved);
   const [value, setValue] = useState('');
-  const [header, setHeader] = useState(server.key?.header ?? '');
+  const [header, isHeaderTyped, setHeader] = useTypedOver(server.key?.header ?? '');
+  const withSaved = (now: readonly McpVariableDraft[]): readonly McpVariableDraft[] => (isRemoved ? variableDraftsAnew(now) : variableDraftsAfter(now, server.variables));
   const [drafts, setDrafts] = useTypedPlace<readonly McpVariableDraft[]>(
     `typed.mcp.variables ${server.id}`,
     () => [...variableDrafts(server.variables), ...(server.variables?.length ? [] : [NEW_VARIABLE])],
     variablesToKeep,
+    withSaved,
   );
   const [isSaving, setSaving] = useState(false);
+  useOnChange([isRemoved, JSON.stringify(server.variables)], () => setDrafts(withSaved));
+  const isTyped = isTargetTyped || isHeaderTyped || value !== '' || drafts.some(isVariableTouched);
+  useEffect(() => {
+    // The form of one that is gone stays until it is closed
+    if (isTyped || !isRemoved) onTyped(isTyped);
+  }, [isTyped]);
 
   const send = async (change: Readonly<Record<string, unknown>>): Promise<void> => {
     setSaving(true);
@@ -181,12 +209,13 @@ export function McpServerForm(props: {
     try {
       if (!(await save(change))) return;
       setValue(emptied(value));
-      onClose?.();
+      onClose();
     } finally {
       setSaving(false);
     }
   };
-  const isMoved = target.trim() !== '' && target.trim() !== saved;
+  const isMoved = target.trim() !== '' && (isRemoved || target.trim() !== saved);
+  const key = takesKey ? value.trim() : '';
   const submit = (event: FormEvent): void => {
     event.preventDefault();
     const wanted = isProgram ? variableChanges(drafts) : { changes: {} };
@@ -202,14 +231,15 @@ export function McpServerForm(props: {
     const change = {
       ...(!isMoved ? {} : isProgram ? { command: splitCommandLine(target) } : { url: target.trim() }),
       ...(Object.keys(wanted.changes).length > 0 ? { variables: wanted.changes } : {}),
-      ...(value.trim() ? { key: { value: value.trim(), ...(header.trim() ? { header: header.trim() } : {}) } } : {}),
+      ...(key ? { key: { value: key, ...(header.trim() ? { header: header.trim() } : {}) } } : {}),
     };
     if (Object.keys(change).length > 0) void send(change);
-    else onClose?.();
+    else onClose();
   };
 
   return (
     <form style={COLUMN} onSubmit={submit}>
+      {isRemoved && <div role="status" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{mcpServerRemovedText(server)}</div>}
       <Field label={isProgram ? 'Command that starts it' : 'Address'} help={hidden}>
         <input
           {...AS_TYPED}
@@ -227,19 +257,19 @@ export function McpServerForm(props: {
             value={value}
             header={header}
             label="Key"
-            isSaved={Boolean(server.key)}
+            isSaved={Boolean(server.key) && !isRemoved}
             onValue={setValue}
             onHeader={setHeader}
           />
         )}
       <div className="gv-row-wrap">
-        <button type="submit" className="gv-btn gv-btn-accent" disabled={isSaving || (!isProgram && !value.trim() && !isMoved)}>
+        <button type="submit" className="gv-btn gv-btn-accent" disabled={isSaving || (!isMoved && (isRemoved || (!isProgram && !key)))}>
           {isSaving ? 'Saving…' : 'Save'}
         </button>
-        {!isProgram && takesKey && server.key && (
+        {!isProgram && takesKey && server.key && !isRemoved && (
           <button type="button" className="gv-btn" disabled={isSaving} onClick={() => void send({ key: null })}>Remove key</button>
         )}
-        {onClose && <button type="button" className="gv-btn" disabled={isSaving} onClick={onClose}>Cancel</button>}
+        {!isWanted && <button type="button" className="gv-btn" disabled={isSaving} onClick={onClose}>Cancel</button>}
       </div>
     </form>
   );

@@ -22,12 +22,8 @@ export interface KeptChange extends PlaceOfChange {
   readonly around?: { readonly above: Bytes; readonly below: Bytes } | undefined;
 }
 
-export interface UndoEntry {
-  readonly path: string;
-  /** Not kept for a file that the change made, and where it took out more than the memory for it holds. */
-  readonly change: KeptChange | 'made' | 'too large';
-  readonly bytes: number;
-}
+/** Not kept for a file that the change made, and where it took out more than there is room for. */
+export type NotedChange = KeptChange | 'made' | 'too large';
 
 const hashOf = (bytes: Uint8Array): string => Bun.hash(bytes).toString(36);
 const asBuffer = (bytes: Uint8Array): Buffer => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);

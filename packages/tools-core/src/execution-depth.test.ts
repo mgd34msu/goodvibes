@@ -937,8 +937,8 @@ describe('OneUseSecretRefStore, request_user_secret & wire blocking', () => {
 // 5. Persistent Python PTC Kernel
 // ===========================================================================
 
-describe('Persistent Python PTC kernel (state, policy, taint, LRU, teardown)', () => {
-  test('maintains persistent state across calls, enforces PolicyGate, propagates taint, and handles LRU + teardown', async () => {
+describe('Persistent Python PTC kernel (state, policy, taint, memory, teardown)', () => {
+  test('maintains persistent state across calls, enforces PolicyGate, propagates taint, and says when the variables are gone', async () => {
     const ws = makeTempDir('gv-p6-ptc-');
     const secretVal = 'gv-ptc-secret-990011';
     writeFileSync(join(ws, 'note.txt'), `hello-ptc ${secretVal}\n`, 'utf8');
@@ -961,14 +961,14 @@ describe('Persistent Python PTC kernel (state, policy, taint, LRU, teardown)', (
     registry.register(untrustedTool as CoreToolDefinition);
 
     const policyGate = new PolicyGate();
-    let now = 1_700_000_000_000;
-    const manager = new PythonPtcKernelManager({
+    /** Each program takes one of these. */
+    let allMemory = Infinity;
+    const manager: PythonPtcKernelManager = new PythonPtcKernelManager({
       registry,
       policyGate,
       permissionMode: 'ask',
-      maxSessions: 2,
-      idleTimeoutMs: 60_000,
-      clock: () => now,
+      freeMemory: () => allMemory - manager.listSessions().length,
+      memoryBelow: async () => 1,
     });
 
     const exposure = new ExposureTracker();
@@ -1016,35 +1016,30 @@ describe('Persistent Python PTC kernel (state, policy, taint, LRU, teardown)', (
       expect(exposure.isExposed('ptc-s1')).toBe(true);
       expect(taintLedger.getSources('ptc-s1').some((s) => s.text.includes('tainted:news'))).toBe(true);
 
-      // 5. LRU eviction when maxSessions=2 is exceeded
+      // 5. When the memory runs out, the program that has waited longest ends, and the next script of that session is told
       const rS2 = await manager.eval({ code: 'val = "s2"\nval' }, makeCtx('ptc-s2'));
       expect(rS2.ok).toBe(true);
-      expect(manager.hasSession('ptc-s1')).toBe(true);
-      expect(manager.hasSession('ptc-s2')).toBe(true);
-
-      // Touch ptc-s1 so ptc-s2 becomes LRU, then open ptc-s3 -> ptc-s2 evicted!
       const rTouch1 = await manager.eval({ code: 'counter' }, makeCtx('ptc-s1'));
       expect(rTouch1.result).toBe(42);
+      allMemory = 4;
       const rS3 = await manager.eval({ code: 'val = "s3"\nval' }, makeCtx('ptc-s3'));
       expect(rS3.ok).toBe(true);
       expect(manager.hasSession('ptc-s2')).toBe(false);
       expect(manager.hasSession('ptc-s1')).toBe(true);
       expect(manager.hasSession('ptc-s3')).toBe(true);
+      allMemory = Infinity;
+      const rGone = await manager.eval({ code: '"val" in globals()' }, makeCtx('ptc-s2'));
+      expect(rGone.result).toBe(false);
+      expect(rGone.output).toMatch(/variables .* are gone, because the memory/);
 
       // 6. Teardown on rewind/delete resets session state cleanly
-      expect(await manager.teardownSession('ptc-s1')).toBe(true);
+      expect(await manager.teardownSession('ptc-s1', { why: 'rewound' })).toBe(true);
       expect(manager.hasSession('ptc-s1')).toBe(false);
 
       const ptcTool = createPythonPtcTool(manager);
       const afterReset = await ptcTool.execute({ code: '"counter" in globals()' }, makeCtx('ptc-s1'));
       expect(afterReset.ok).toBe(true);
-      expect(afterReset.output).toContain('false');
-
-      // 7. Deterministic idle timeout eviction via fake clock
-      now += 61_000;
-      const evicted = await manager.evictIdleSessions();
-      expect(evicted.length).toBeGreaterThanOrEqual(2);
-      expect(manager.listSessions().length).toBe(0);
+      expect(afterReset.output).toMatch(/variables .* are gone[^]*false/);
     } finally {
       await manager.teardownAll();
     }

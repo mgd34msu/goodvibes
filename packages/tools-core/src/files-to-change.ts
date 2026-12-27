@@ -9,7 +9,7 @@ import type { FileChange } from './changed-bytes.ts';
 import { notFound, openRegularFile, throughLink } from './files-to-read.ts';
 import type { ToolExecutionContext } from './index.ts';
 import { inspectMultiWorkspacePathNoSymlinks, type MultiWorkspaceContextLike, type PlaceOfFile } from './multi-workspace.ts';
-import type { UndoEntry } from './undo-change.ts';
+import type { NotedChange } from './undo-change.ts';
 
 type Bytes = Uint8Array<ArrayBuffer>;
 
@@ -111,7 +111,7 @@ export async function putFile(ctx: MultiWorkspaceContextLike, path: string, { by
 }
 
 /** Notes what was changed so that it can be taken back, and gives what there is to say when it can't. */
-export type NoteChange = (path: string, change: UndoEntry['change']) => string | undefined;
+export type NoteChange = (path: string, change: NotedChange) => Promise<string | undefined>;
 
 /** Opens the file a tool is to change. After the last try, `write` doesn't mind any more what another program does with it. */
 export async function openToChange(ctx: ToolExecutionContext, { tool, input: { path: label } }: FileChange, isLastTry: boolean, note: NoteChange): Promise<FileToChange> {

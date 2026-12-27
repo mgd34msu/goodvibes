@@ -24,6 +24,8 @@ export const CHANGING_LISTS = [
   'payments',
   /** The user's machines in a group, which of them are linked, and whether this one can be reached. */
   'machines',
+  /** Other computers with GoodVibes that chats can move to: one is linked, or a link is ended. */
+  'linkedComputers',
   /** Those that are paired: one is added, gets another name, or is removed. */
   'devices',
   /** Those of the providers, and why one of these could not be read. */

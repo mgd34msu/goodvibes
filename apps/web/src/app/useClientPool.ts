@@ -706,7 +706,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const unsubEvents = activeClient.subscribeEvents((env) => {
       const rawEv = (env as { event?: Record<string, unknown> })?.event;
       const evType = typeof rawEv?.['type'] === 'string' ? rawEv['type'] : '';
-      if (evType === 'list.updated' && rawEv?.['list'] === 'machines') {
+      if (evType === 'list.updated' && (rawEv?.['list'] === 'machines' || rawEv?.['list'] === 'linkedComputers')) {
         void refreshClusterMembership();
       } else if (evType === 'session.deleted' && typeof rawEv?.['sessionId'] === 'string') {
         forgetDeletedDraft(activeClient, rawEv['sessionId'], knowsOtherServices());

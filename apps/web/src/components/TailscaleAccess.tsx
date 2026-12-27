@@ -121,7 +121,7 @@ export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenP
         {isRead(reading) && <ReadingLine reading={readings['open']} what="The addresses that are open" onLoad={() => loadOpen({ isByPerson: true })} />}
         {open.length > 0 && <strong style={SMALL}>Open to Them Now</strong>}
         {open.map((opening) => (
-          <div key={opening.address} className="gv-row-between" style={SMALL}>
+          <div key={opening.address} className="gv-row-between" data-row={opening.address} style={SMALL}>
             <div style={ANYWHERE}>
               {/^https?:/.test(opening.address) ? <a href={opening.address} target="_blank" rel="noreferrer">{opening.address}</a> : opening.address}
               {opening.leadsTo && <div className="gv-muted">Leads to {opening.leadsTo}</div>}
@@ -138,7 +138,7 @@ export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenP
         <strong>Your Tailscale Devices{countOf(peers.length)}</strong>
         {isRead(reading) && peers.length === 0 && <div className="gv-muted" style={SMALL}>{WORDS.noDevices}</div>}
         {peers.map((device) => (
-          <div key={device.id} className="gv-row-between" style={SMALL}>
+          <div key={device.id} className="gv-row-between" data-row={device.id} style={SMALL}>
             <span style={ANYWHERE}>{tailscaleDeviceName(device)}</span>
             <span className="gv-pill">{device.online ? 'online' : 'offline'}</span>
           </div>

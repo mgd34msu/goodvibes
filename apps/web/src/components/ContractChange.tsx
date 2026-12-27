@@ -9,6 +9,7 @@ import {
   type ContractChange as Change,
   type CriterionDraft,
 } from '@goodvibes/client-runtime';
+import { usePlaceState } from '../lib/page-place.ts';
 import { useRowKeys } from '../lib/row-keys.ts';
 
 /** The criteria of a contract, and changing them. */
@@ -18,10 +19,10 @@ export function ContractChange(props: {
   readonly onSave: (change: Change) => Promise<boolean>;
 }) {
   const { contract, onSave } = props;
-  const [draft, setDraft] = useState<readonly CriterionDraft[]>();
+  const [draft, setDraft] = usePlaceState<readonly CriterionDraft[] | undefined>(`typed.contracts.criteria ${contract.id}`, undefined);
   const rows = useRowKeys(draft?.length ?? 0);
   // As it was when the change began: what is changed elsewhere in the meantime stays.
-  const [before, setBefore] = useState(contract);
+  const [before, setBefore] = usePlaceState(`typed.contracts.before ${contract.id}`, contract);
   const [isSaving, setIsSaving] = useState(false);
   const reason = unchangeableReason(contract);
   const isUsedUp = contract.fixRounds >= contract.maxFixRounds;

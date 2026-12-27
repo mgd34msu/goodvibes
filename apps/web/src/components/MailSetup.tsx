@@ -6,6 +6,7 @@ import {
   type AwaitedMail, type AwaitedMailDraft, type MailAccount, type MailAccountDraft, type MailAccounts,
 } from '@goodvibes/client-runtime';
 import { countOf, type Reading } from '../lib/readings.ts';
+import { useTypedPlace } from '../lib/typed-place.ts';
 import type { Notify, RunCall } from '../lib/use-client-calls.ts';
 import { ConnectedRow, toSecretOf } from './ConnectedRow.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
@@ -23,7 +24,7 @@ interface SetupProps {
 }
 
 function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChanged, onNotify }: SetupProps & { readonly accounts: MailAccounts }) {
-  const [draft, setDraft] = useState(EMPTY_MAIL_ACCOUNT);
+  const [draft, setDraft] = useTypedPlace('typed.mail.account', EMPTY_MAIL_ACCOUNT, ({ provider }) => ({ ...EMPTY_MAIL_ACCOUNT, provider }));
   const [toRemove, setToRemove] = useState<MailAccount>();
   const formRef = useRef<HTMLDivElement>(null);
   const problem = mailAccountProblem(draft);

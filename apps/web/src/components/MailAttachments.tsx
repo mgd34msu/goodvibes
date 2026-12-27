@@ -107,7 +107,7 @@ function FileContent({ client, file, bytes, opening }: ReadFile) {
   if (kind) {
     return (
       <Suspense fallback={<div className="gv-muted">Loading…</div>}>
-        <DocumentArtifactViewer kind={kind} title={file.filename} file={bytes} />
+        <DocumentArtifactViewer id={file.id} kind={kind} title={file.filename} file={bytes} />
       </Suspense>
     );
   }
@@ -169,7 +169,7 @@ function OpenedFile({ client, file, isDownloading, onDownload, onClose }: {
         <div className="gv-artifacts-preview">
           {isPdf ? (
             <Suspense fallback={<div className="gv-muted">Loading…</div>}>
-              <DocumentArtifactViewer kind="pdf" title={file.filename} pdf={pdfOfMail(client, file, opening)} />
+              <DocumentArtifactViewer id={file.id} kind="pdf" title={file.filename} pdf={pdfOfMail(client, file, opening)} />
             </Suspense>
           ) : staysThere ? <PictureFromService client={client} picture={fromService(file, opening)} maxHeight="60vh" />
             : error !== undefined ? <div className="gv-banner-warn" role="alert">{error}</div>

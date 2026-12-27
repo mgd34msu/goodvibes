@@ -6,8 +6,9 @@ import { shownMessage } from '@goodvibes/contracts/message-files';
 import { collectBranchLineage } from '../lib/branch-lineage.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges } from '../lib/changed-files.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { lastActedAt, usePlaceState } from '../lib/page-place.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { isPasskeyMissing, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { LIST_PAGE_ROWS, useStableCallback } from '../lib/use-paged-list.ts';
 import { DiffFileCard } from './DiffFileCard.tsx';
 import { ListEnd } from './ListEnd.tsx';
@@ -24,6 +25,10 @@ interface BranchDiff {
   readonly files: readonly ChangedFile[];
 }
 const NO_DIFF: BranchDiff = { cwd: '', baseRef: '', targetRef: '', files: [] };
+
+/** Where it was open when the app was loaded again, it doesn't ask for the passkey before somebody does something. */
+const askerOf = (client: GoodVibesClient): GoodVibesClient => (lastActedAt() > 0 ? client : unwrapStepUpRawClient(client));
+const problemOf = (err: unknown): string => (isPasskeyMissing(err) ? 'Over this connection, it is only shown with your passkey.' : errMsg(err));
 
 export function BranchCompareDrawer(props: {
   readonly open: boolean;
@@ -50,8 +55,8 @@ export function BranchCompareDrawer(props: {
     onNotify,
   } = props;
 
-  const [mode, setMode] = useState<'chat' | 'git'>(initialMode);
-  const [targetSessionId, setTargetSessionId] = useState<string>('');
+  const [mode, setMode] = usePlaceState<'chat' | 'git'>(`compare.${initialMode}`, initialMode);
+  const [targetSessionId, setTargetSessionId] = usePlaceState(`compare.${initialMode}.with`, '');
   const [targetMessages, setTargetMessages] = useState<MessageRecord[]>([]);
   const [loadingChat, setLoadingChat] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
@@ -60,11 +65,11 @@ export function BranchCompareDrawer(props: {
 
   const [gitBranches, setGitBranches] = useState<string[]>([]);
   const [currentGitBranch, setCurrentGitBranch] = useState('');
-  const [baseRef, setBaseRef] = useState('');
-  const [targetRef, setTargetRef] = useState('');
+  const [baseRef, setBaseRef] = usePlaceState(`compare.${initialMode}.from`, '');
+  const [targetRef, setTargetRef] = usePlaceState(`compare.${initialMode}.to`, '');
   const [gitDiff, setGitDiff] = useState<BranchDiff>(NO_DIFF);
   const [gitError, setGitError] = useState('');
-  const [collapsedFiles, setCollapsedFiles] = useState<Readonly<Record<string, boolean>>>({});
+  const [collapsedFiles, setCollapsedFiles] = usePlaceState<Readonly<Record<string, boolean>>>(`compare.${initialMode}.closedFiles`, {});
   const [drawnFiles, setDrawnFiles] = useState(LIST_PAGE_ROWS);
   const [loadingGit, setLoadingGit] = useState(false);
   const [diffRefreshNonce, setDiffRefreshNonce] = useState(0);
@@ -78,7 +83,8 @@ export function BranchCompareDrawer(props: {
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
   const prevClientRef = useRef<GoodVibesClient | null>(client);
-  const wasOpenRef = useRef(false);
+  const wasOpenRef = useRef(open);
+  const prevCwdRef = useRef(activeCwd);
   const prevSessionIdRef = useRef<string | undefined>(activeSession?.id);
 
   useEffect(() => {
@@ -91,8 +97,10 @@ export function BranchCompareDrawer(props: {
 
   useEffect(() => {
     if (prevClientRef.current !== client) {
+      const isFirst = !prevClientRef.current;
       prevClientRef.current = client;
       gitBranchesGenRef.current += 1;
+      if (isFirst) return;
       setMode(initialMode);
       setShowAllDiffRows(false);
       setTargetSessionId('');
@@ -118,7 +126,7 @@ export function BranchCompareDrawer(props: {
   // (never on background `state.sessions` stream updates that create new `otherSiblings` array references).
   useEffect(() => {
     const opening = open && !wasOpenRef.current;
-    const sessionChanged = prevSessionIdRef.current !== activeSession?.id;
+    const sessionChanged = prevSessionIdRef.current !== undefined && prevSessionIdRef.current !== activeSession?.id;
     wasOpenRef.current = open;
     prevSessionIdRef.current = activeSession?.id;
     if (!open) return;
@@ -130,14 +138,9 @@ export function BranchCompareDrawer(props: {
 
   // Keep selected comparison target valid as sibling sessions arrive/change without touching `mode` or `showAllDiffRows`
   useEffect(() => {
-    if (!open) return;
-    if (otherSiblings.length > 0) {
-      setTargetSessionId((prev) =>
-        prev && otherSiblings.some((b) => b.id === prev) ? prev : otherSiblings[0]!.id,
-      );
-    } else {
-      setTargetSessionId('');
-    }
+    const [first] = otherSiblings;
+    if (!open || !first) return;
+    setTargetSessionId((prev) => (otherSiblings.some((b) => b.id === prev) ? prev : first.id));
   }, [open, otherSiblings]);
 
   // Escape dismissal is routed centrally via `useModalFocusTrap({ onEscape: onClose })`
@@ -155,7 +158,7 @@ export function BranchCompareDrawer(props: {
     setTargetMessages([]);
     setChatError(null);
     setLoadingChat(true);
-    void reqClient
+    void askerOf(reqClient)
       .call<{ messages: MessageRecord[] }>('session.detail', { sessionId: targetSessionId, filesUpTo: 0 })
       .then((res) => {
         if (!cancelled && activeClientRef.current === reqClient) {
@@ -166,9 +169,9 @@ export function BranchCompareDrawer(props: {
       .catch((err) => {
         if (!cancelled && activeClientRef.current === reqClient) {
           setTargetMessages([]);
-          const msg = errMsg(err);
+          const msg = problemOf(err);
           setChatError(msg);
-          if (!isStepUpCancelledError(err)) onNotify(msg, 'error');
+          if (!isPasskeyMissing(err)) onNotify(msg, 'error');
         }
       })
       .finally(() => {
@@ -188,7 +191,7 @@ export function BranchCompareDrawer(props: {
     const gen = ++gitBranchesGenRef.current;
     setLoadingGit(true);
     try {
-      const res = await reqClient.call<{ current: string; branches: string[] }>('git.branches', { cwd: activeCwd });
+      const res = await askerOf(reqClient).call<{ current: string; branches: string[] }>('git.branches', { cwd: activeCwd });
       if (!mountedRef.current || gitBranchesGenRef.current !== gen || activeClientRef.current !== reqClient) return;
       const list = res.branches ?? [];
       setGitBranches(list);
@@ -199,13 +202,9 @@ export function BranchCompareDrawer(props: {
       setTargetRef((prev) => (prev && list.includes(prev) ? prev : current));
       setDiffRefreshNonce((n) => n + 1);
     } catch (err) {
-      if (
-        mountedRef.current
-        && gitBranchesGenRef.current === gen
-        && activeClientRef.current === reqClient
-        && !isStepUpCancelledError(err)
-      ) {
-        onNotify(errMsg(err), 'error');
+      if (mountedRef.current && gitBranchesGenRef.current === gen && activeClientRef.current === reqClient) {
+        setGitError(problemOf(err));
+        if (!isPasskeyMissing(err)) onNotify(errMsg(err), 'error');
       }
     } finally {
       if (mountedRef.current && gitBranchesGenRef.current === gen && activeClientRef.current === reqClient) {
@@ -215,8 +214,11 @@ export function BranchCompareDrawer(props: {
   }, [client, activeCwd, onNotify]);
 
   useEffect(() => {
-    setBaseRef('');
-    setTargetRef('');
+    if (prevCwdRef.current !== activeCwd) {
+      prevCwdRef.current = activeCwd;
+      setBaseRef('');
+      setTargetRef('');
+    }
     setGitDiff(NO_DIFF);
     setGitError('');
     if (open && mode === 'git') {
@@ -231,14 +233,15 @@ export function BranchCompareDrawer(props: {
   }, [open, mode, activeCwd, loadGitBranches]);
 
   useEffect(() => {
-    if (!open || mode !== 'git' || !client || !activeCwd || !baseRef || !targetRef) {
+    // Not before the branches are read: one that was chosen on the page before can be gone.
+    if (!open || mode !== 'git' || !client || !activeCwd || !baseRef || !targetRef || diffRefreshNonce === 0) {
       return undefined;
     }
     const reqClient = client;
     let cancelled = false;
     setLoadingGit(true);
     setGitError('');
-    void reqClient
+    void askerOf(reqClient)
       .call<GitChanges>('git.diff', { cwd: activeCwd, baseRef, targetRef })
       .then((res) => {
         if (cancelled || activeClientRef.current !== reqClient) return;
@@ -248,7 +251,7 @@ export function BranchCompareDrawer(props: {
       .catch((err) => {
         if (!cancelled && activeClientRef.current === reqClient) {
           setGitDiff(NO_DIFF);
-          setGitError(errMsg(err));
+          setGitError(problemOf(err));
         }
       })
       .finally(() => {
@@ -414,7 +417,7 @@ export function BranchCompareDrawer(props: {
               ) : gitError ? (
                 <div className="gv-banner-warn" role="alert">{gitError}</div>
               ) : gitDiff.files.length === 0 ? (
-                <div className="gv-muted"><code>{baseRef}</code> and <code>{targetRef}</code> are the same.</div>
+                <div className="gv-muted"><code>{targetRef}</code> has no changes that <code>{baseRef}</code> doesn't have.</div>
               ) : (
                 <div className="gv-dest-stack">
                   <div className="gv-muted">{gitDiff.files.length.toLocaleString()} changed file{gitDiff.files.length === 1 ? '' : 's'}</div>

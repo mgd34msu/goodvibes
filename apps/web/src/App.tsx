@@ -308,7 +308,7 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('harnesses');
   const [settingsRow, setSettingsRow] = useState<string>();
-  const [artifactsOpen, setArtifactsOpen] = useState(false);
+  const [artifactsOpen, setArtifactsOpen] = usePlaceState('chat.files', false);
   const [importStart, setImportStart] = useState<ImportStart | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);

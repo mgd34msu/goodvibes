@@ -205,7 +205,7 @@ export function CalendarEvents({ client, isConnected, own, changes, news, accoun
         const address = typedAddress.trim() || answeringAddress(ev, accounts, ownerEmail);
         const answered = answerOf(ev, address);
         return (
-          <div key={ev.id} className="gv-card">
+          <div key={ev.id} className="gv-card" data-row={ev.id}>
             <div className="gv-row-between">
               <div style={{ flex: '1 1 160px', minWidth: 0, overflowWrap: 'anywhere' }}>
                 <strong style={ev.cancelled ? { textDecoration: 'line-through' } : undefined}>{ev.title}</strong>
@@ -250,7 +250,7 @@ export function CalendarEvents({ client, isConnected, own, changes, news, accoun
             </div>
             {ev.notes?.trim() && (
               <div style={{ fontSize: 12, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-                <LongText text={ev.notes.trim()} chars={NOTES_CHARS} />
+                <LongText id={`event ${ev.id}`} text={ev.notes.trim()} chars={NOTES_CHARS} />
               </div>
             )}
             {changing?.id === ev.id && changeForm}

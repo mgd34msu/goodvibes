@@ -159,7 +159,7 @@ function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, chang
   };
 
   return (
-    <div className="gv-row-between" style={{ gap: 8, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+    <div className="gv-row-between" data-row={id} style={{ gap: 8, alignItems: 'flex-start', flexWrap: 'wrap' }}>
       <div style={{ minWidth: 0, flex: '1 1 120px' }}>
         <strong>{label}</strong>{' '}
         {enabled && listener && !missing && (

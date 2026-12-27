@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Download, RefreshCw, ScrollText, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { pluginLoadAction, pluginStateLabel, pluginStateSentence } from '@goodvibes/contracts/plugin-states';
+import { usePlaceState } from '../lib/page-place.ts';
 import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
 import { isRead, useReadings } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -326,14 +327,14 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
   const [error, setError] = useState<string | null>(null);
 
   // Install bundle form
-  const [installSourceKind, setInstallSourceKind] = useState<'auto' | BundleSourceKind>('auto');
+  const [installSourceKind, setInstallSourceKind] = usePlaceState<'auto' | BundleSourceKind>('typed.plugins.from', 'auto');
   const [installSource, setInstallSource] = useState('');
   const [installSha256, setInstallSha256] = useState('');
   const [installRef, setInstallRef] = useState('');
 
   // Signed catalog browse form
   const [catalogUrl, setCatalogUrl] = useState('');
-  const [catalogRequireSigned, setCatalogRequireSigned] = useState(true);
+  const [catalogRequireSigned, setCatalogRequireSigned] = usePlaceState('typed.plugins.onlySigned', true);
   const [catalogFingerprints, setCatalogFingerprints] = useState('');
   const [catalogBundles, setCatalogBundles] = useState<readonly CatalogBundleEntry[]>([]);
   const [catalogDrawn, setCatalogDrawn] = useState(LIST_PAGE_ROWS);
@@ -751,6 +752,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                 <div
                   key={key}
                   data-plugin-status-row={key}
+                  data-row={key}
                   style={{
                     padding: 8,
                     borderRadius: 6,
@@ -854,6 +856,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
               <div
                 key={`${b.kind}:${b.id}`}
                 data-bundle-row={`${b.kind}:${b.id}`}
+                data-row={`bundle ${b.kind}:${b.id}`}
                 style={{
                   padding: 8,
                   borderRadius: 6,
@@ -996,6 +999,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                 <div
                   key={key}
                   data-trust-row={key}
+                  data-row={`trust ${key}`}
                   className="gv-row-between"
                   style={{ padding: 6, borderRadius: 6, border: '1px solid var(--line)', gap: 8, flexWrap: 'wrap' }}
                 >
@@ -1096,6 +1100,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
               <div
                 key={`${entry.kind}:${entry.id}:${entry.version}`}
                 data-catalog-entry={entry.id}
+                data-row={`catalog ${entry.kind}:${entry.id}`}
                 className="gv-row-between"
                 style={{ padding: 8, borderRadius: 6, border: '1px solid var(--line)', gap: 8, flexWrap: 'wrap' }}
               >

@@ -159,7 +159,7 @@ export function AgentOnDevice({ client, call, isConnected, changes, executor, de
         {activity.length === 0 && <div className="gv-muted" style={SMALL}>Nothing yet.</div>}
         <div className="gv-long-list" style={{ maxHeight: 320 }}>
           {activity.slice(0, drawn).map(({ workId, at, capability, ok, detail }) => (
-            <div key={workId} className="gv-row-between" style={SMALL}>
+            <div key={workId} className="gv-row-between" data-row={workId} style={SMALL}>
               <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                 {ABILITY[capability]}{!ok && detail && <span className="gv-muted">. {detail}</span>}
               </span>
@@ -174,7 +174,7 @@ export function AgentOnDevice({ client, call, isConnected, changes, executor, de
           <strong className="gv-row"><Hand size={14} /> Other devices the agent may use</strong>
           {readings['lent']?.problem !== undefined && <ReadingLine reading={readings['lent']} what="The other devices" onLoad={() => loadLent({ isByPerson: true })} />}
           {others.map((device) => (
-            <div key={device.deviceId} className="gv-row-between" style={SMALL}>
+            <div key={device.deviceId} className="gv-row-between" data-row={device.deviceId} style={SMALL}>
               <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{device.name}<span className="gv-muted">. {lentLine(device)}</span></span>
               <button type="button" className="gv-btn" style={{ flexShrink: 0 }} aria-label={`Stop it for ${device.name}`} disabled={isBusy} onClick={() => setEnding(device)}>Stop it</button>
             </div>

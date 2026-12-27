@@ -63,6 +63,7 @@ export function PairedDevices({ client, call, list, onNotify }: {
         <form
           key={device.id}
           className="gv-row"
+          data-row={device.id}
           onSubmit={(event) => {
             event.preventDefault();
             if (naming.name.trim() && !isBusy) void rename();
@@ -80,7 +81,7 @@ export function PairedDevices({ client, call, list, onNotify }: {
           <button type="button" className="gv-btn" onClick={() => setNaming(undefined)}>Leave it</button>
         </form>
       ) : (
-        <div key={device.id} className="gv-row-between" style={SMALL}>
+        <div key={device.id} className="gv-row-between" data-row={device.id} style={SMALL}>
           <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
             {device.name}
             <span className="gv-muted">

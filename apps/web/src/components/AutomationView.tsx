@@ -145,7 +145,7 @@ function CiCheckRows({ checks }: { readonly checks: readonly WatchedCheck[] }) {
   return (
     <div className="gv-long-list" style={{ fontSize: 12, gap: 2, maxHeight: 320 }}>
       {checks.slice(0, drawn).map((check, i) => (
-        <div key={`${check.name}:${i}`}>
+        <div key={`${check.name}:${i}`} data-row={`${check.name}:${i}`}>
           {check.name}: {watchedCheckWords(check)}{' '}
           {check.detailsUrl && (
             <button type="button" className="gv-btn" aria-label={`Open ${check.name}`} onClick={() => void openExternalUrl(check.detailsUrl!)}>
@@ -184,10 +184,10 @@ export function AutomationView(props: {
   const [triggers, setTriggers] = useState<readonly ListedTrigger[]>([]);
   const [openTrigger, setOpenTrigger] = usePlaceState<string | undefined>('triggers.open', undefined);
   const [triggerGrants, setTriggerGrants] = useState<ReadonlyArray<TriggerCommand & { readonly revokedAt?: number }>>([]);
-  const [trGrantId, setTrGrantId] = useState('');
+  const [trGrantId, setTrGrantId] = usePlaceState('typed.triggers.command', '');
   const trGrant = triggerGrants.find((g) => g.id === trGrantId);
   const [trName, setTrName] = useState('');
-  const [trEvent, setTrEvent] = useState('turn.failed');
+  const [trEvent, setTrEvent] = usePlaceState('typed.triggers.event', 'turn.failed');
   const [trContains, setTrContains] = useState('');
   const [trPrompt, setTrPrompt] = useState('');
   const [grantId, setGrantId] = useState('');
@@ -351,7 +351,7 @@ export function AutomationView(props: {
       {/* Also while the hooks are off: those of plugins run then too. */}
       {tab === 'hooks' && <RunningHooks client={client} isConnected={state.connection === 'connected'} onNotify={onNotify} />}
 
-      {client && isTabOff ? (
+      {client && isTabOff && (
         <SwitchedOff
           key={tab}
           client={client}
@@ -365,9 +365,9 @@ export function AutomationView(props: {
         >
           {WHEN_OFF[tab]}
         </SwitchedOff>
-      ) : (
+      )}
         <>
-          {tab === 'watchers' && (
+          {shown === 'watchers' && (
             <ProgramSwitches
               title="Schedules and Watchers"
               switches={SCHEDULE_SWITCHES}
@@ -381,7 +381,7 @@ export function AutomationView(props: {
             />
           )}
 
-          {tab === 'workflows' && (
+          <Tab id="workflows" shown={shown}>{shown === 'workflows' && (
             <div className="gv-dest-grid">
               <WorkflowForm {...workflowPart} workflows={workflows} madeHere={madeHere} />
               <div className="gv-card">
@@ -416,9 +416,9 @@ export function AutomationView(props: {
                 />
               </div>
             </div>
-          )}
+          )}</Tab>
 
-          {tab === 'triggers' && (
+          <Tab id="triggers" shown={shown}>{shown === 'triggers' && (
             <div className="gv-dest-stack">
             <div className="gv-dest-grid">
               <div className="gv-card">
@@ -595,7 +595,7 @@ export function AutomationView(props: {
                   isRead(readings['grants']) && <div className="gv-muted">There are no commands yet.</div>
                 ) : (
                   triggerGrants.map((g) => (
-                    <div key={g.id} className="gv-row-between" style={{ fontSize: 12, gap: 8 }}>
+                    <div key={g.id} className="gv-row-between" data-row={g.id} style={{ fontSize: 12, gap: 8 }}>
                       <div style={{ minWidth: 0 }}>
                         <strong><code>{g.id}</code></strong> · <code>{triggerCommandLine(g)}</code>
                         <div className="gv-muted">{g.description}</div>
@@ -629,9 +629,9 @@ export function AutomationView(props: {
               </div>
             </div>
             </div>
-          )}
+          )}</Tab>
 
-          {tab === 'watchers' && (
+          <Tab id="watchers" shown={shown}>{shown === 'watchers' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Watch a File or Folder</strong>
@@ -698,7 +698,7 @@ export function AutomationView(props: {
                   const isPaused = w.state === 'paused' || w.state === 'stopped';
                   const statusLabel = w.state ?? 'running';
                   return (
-                    <div key={w.id} className="gv-row-between" style={{ gap: 8 }}>
+                    <div key={w.id} className="gv-row-between" data-row={w.id} style={{ gap: 8 }}>
                       <div style={{ minWidth: 0 }}>
                         <span><code>{w.path}</code> {w.label ? `(${w.label})` : ''}</span>{' '}
                         <span className={`gv-pill ${statusLabel === 'paused' || statusLabel === 'degraded' || statusLabel === 'failed' ? 'gv-pill-warn' : ''}`}>
@@ -778,9 +778,9 @@ export function AutomationView(props: {
                 </div>
               )}
             </div>
-          )}
+          )}</Tab>
 
-          {tab === 'ci' && (
+          <Tab id="ci" shown={shown}>{shown === 'ci' && (
             <div className="gv-dest-grid">
               <WatchChecksForm
                 key={`${hostId} ${activeCwd}`}
@@ -799,7 +799,7 @@ export function AutomationView(props: {
                 {isRead(readings['ci']) && ciTargets.length === 0 && <div className="gv-muted">Nothing is watched yet.</div>}
                 <div className="gv-long-list">
                 {ciWatchRows(ciTargets).map((t) => (
-                  <div key={t.id} className="gv-row-between" style={{ gap: 8 }}>
+                  <div key={t.id} className="gv-row-between" data-row={t.id} style={{ gap: 8 }}>
                     <div style={{ minWidth: 0 }}>
                       <strong>{t.owner}/{t.repo}</strong> @ <code>{t.ref}</code>{' '}
                       {(!t.endedBy || t.lastStatus === 'failing') && (
@@ -863,10 +863,8 @@ export function AutomationView(props: {
                 </div>
               </div>
             </div>
-          )}
-
+          )}</Tab>
         </>
-      )}
       <Tab id="schedules" shown={shown}>
         <SchedulesPanel
           client={client}

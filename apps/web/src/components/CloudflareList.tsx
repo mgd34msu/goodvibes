@@ -1,5 +1,5 @@
 /** A list of what there is at Cloudflare. It loads by itself, can be searched, and says when there is nothing. */
-import { Fragment, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import type { CloudflarePart } from '../lib/cloudflare.ts';
 import { isRead, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
@@ -57,7 +57,7 @@ export function CloudflareList<T extends { readonly id: string }>({ list, what, 
       )}
       {found.length > 0 && (
         <div className="gv-long-list">
-          {found.slice(0, drawn).map((item) => <Fragment key={item.id}>{children(item)}</Fragment>)}
+          {found.slice(0, drawn).map((item) => <div key={item.id} className="gv-list-part" data-row={item.id}>{children(item)}</div>)}
           <ListEnd shown={drawn} hasMore={drawn < found.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
         </div>
       )}

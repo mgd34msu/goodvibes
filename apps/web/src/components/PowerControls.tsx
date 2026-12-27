@@ -5,6 +5,7 @@ import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime'
 import { isRead, useReadings } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
+import { Fold } from './Fold.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -181,7 +182,7 @@ export function PowerControls({ client, call, isConnected, onNotify }: {
       {edges.length > 0 && (
         <div className="gv-long-list" style={{ maxHeight: 220, gap: 3, ...SMALL }}>
           {edges.map(({ kind, timestamp, jumpMs }) => (
-            <div key={`${kind} ${timestamp}`}>
+            <div key={`${kind} ${timestamp}`} data-row={`${kind} ${timestamp}`}>
               {at(timestamp)}: {kind === 'wake' ? 'woke up' : 'went to sleep'}
               {jumpMs ? `, after ${Math.max(1, Math.round(jumpMs / 60_000))} min` : ''}
             </div>
@@ -211,8 +212,7 @@ function WorkCount({ counts, isBusy, onCount }: {
   readonly onCount: (signal: Work, action: 'increment' | 'decrement') => void;
 }) {
   return (
-    <details>
-      <summary>What counts as work now</summary>
+    <Fold name="power.work" title="What counts as work now">
       <div className="gv-dest-stack" style={{ gap: 6, marginTop: 6, ...SMALL }}>
         {WORK.map(([signal, label]) => (
           <div key={signal} className="gv-row-between">
@@ -224,6 +224,6 @@ function WorkCount({ counts, isBusy, onCount }: {
           </div>
         ))}
       </div>
-    </details>
+    </Fold>
   );
 }

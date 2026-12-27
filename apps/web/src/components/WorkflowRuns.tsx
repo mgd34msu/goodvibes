@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { RUNS_KEPT } from '@goodvibes/contracts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { countOf, useListReading } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ListEnd } from './ListEnd.tsx';
@@ -45,8 +46,8 @@ export function WorkflowRuns({ client, isConnected, workflows, changes, onNotify
   readonly changes: string;
   readonly onNotify: Notify;
 }) {
-  const [openId, setOpenId] = useState<string>();
-  const [choices, setChoices] = useState<Readonly<Record<string, string>>>({});
+  const [openId, setOpenId] = usePlaceState<string | undefined>('workflows.run', undefined);
+  const [choices, setChoices] = usePlaceState<Readonly<Record<string, string>>>('typed.workflows.choices', {});
   const [isBusy, setIsBusy] = useState(false);
   const { run } = useClientCalls(client, onNotify, () => {
     setChoices({});

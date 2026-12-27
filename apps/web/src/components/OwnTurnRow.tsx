@@ -1,8 +1,9 @@
-import { useState, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { ChevronDown, ChevronRight, GitBranch, RotateCcw } from 'lucide-react';
 import type { MessageRecord, OwnTurnReason } from '@goodvibes/contracts';
 import { shownMessage } from '@goodvibes/contracts/message-files';
 import { ownTurnDetail, ownTurnResult } from '@goodvibes/contracts/own-turn';
+import { usePlaceState } from '../lib/page-place.ts';
 
 const DOTS = { finished: 'done', failed: 'error', cancelled: '', update: 'running', unknown: '' } as const;
 
@@ -57,7 +58,7 @@ export function OwnTurnRow(props: {
 }) {
   const { message, ownTurn, index, totalCount, isFolded, isSearchHit, branchActionBusy, trailingCard } = props;
   const { onRegisterRef, helperRow, onForkAt, onRequestRewind } = props;
-  const [isOpen, setIsOpen] = useState(false);
+  const [isOpen, setIsOpen] = usePlaceState(`ownTurn ${message.id}`, false);
   const detail = ownTurnDetail(ownTurn);
   const helpers = ownTurn.causes.flatMap(({ kind, callId, name = 'helper' }) => {
     const onShow = kind === 'helper' && callId !== undefined ? helperRow(callId) : undefined;

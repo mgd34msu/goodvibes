@@ -55,7 +55,7 @@ export function KnowledgeEntry({ client, isConnected, id, changes, onOpen }: {
       {links.length > 0 && (
         <div className="gv-long-list" style={{ maxHeight: 240 }}>
           {links.map((link, i) => (
-            <button key={i} type="button" className="gv-nav-item" onClick={() => onOpen(link.nodeId)}>
+            <button key={i} type="button" className="gv-nav-item" data-row={`${link.direction} ${link.relation} ${link.nodeId}`} onClick={() => onOpen(link.nodeId)}>
               <span>
                 {link.direction === 'outgoing'
                   ? <><span className="gv-muted">{link.relation.replaceAll('_', ' ')}</span> {link.title}</>

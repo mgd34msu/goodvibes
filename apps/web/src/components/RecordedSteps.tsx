@@ -46,7 +46,7 @@ export function RecordedSteps({ client, isConnected, sessions }: {
             const chat = sessions.find(({ id }) => id === step.attributes['session.id']);
             const model = step.attributes['model'];
             return (
-              <div key={step.id} className="gv-row-between" style={{ gap: 10, alignItems: 'baseline' }}>
+              <div key={step.id} className="gv-row-between" data-row={step.id} style={{ gap: 10, alignItems: 'baseline' }}>
                 <span style={{ minWidth: 0 }}>
                   {nameOf(step)}
                   <span className="gv-muted">

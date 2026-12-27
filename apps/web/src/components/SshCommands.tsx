@@ -145,7 +145,7 @@ export function SshCommands({ client, isConnected, hosts, runs, onTrustAndRun, o
         const { hostKey } = run;
         const isOpen = run.id === open;
         return (
-          <div key={run.id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div key={run.id} data-row={run.id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             <div className="gv-row-between">
               <div style={{ minWidth: 0, fontSize: 12 }}>
                 <div className="gv-mono gv-truncate" title={run.command}>{run.command}</div>

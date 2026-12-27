@@ -40,6 +40,7 @@ import {
   type ProgramRpcCall,
   type WorkingMachine,
 } from '@goodvibes/client-runtime';
+import { usePlaceState } from '../lib/page-place.ts';
 import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, quietly } from '../lib/step-up-rpc.ts';
@@ -298,11 +299,11 @@ function MachineRow({ machine, worker, isOff, onConnect, onDisconnect, onWork, o
   readonly onWork: (worker: WorkingMachine) => void;
   readonly onRemove: () => void;
 }) {
-  const [address, setAddress] = useState<string>();
+  const [address, setAddress] = usePlaceState<string | undefined>(`typed.machines.address ${machine.id}`, undefined);
   const { name, isThis, isConnected, isDisconnected } = machine;
   const isAway = !isConnected && !isDisconnected;
   return (
-    <div className="gv-dest-stack" style={{ gap: 4 }}>
+    <div className="gv-dest-stack" data-row={machine.id} style={{ gap: 4 }}>
       <div className="gv-row-between" style={SMALL}>
         <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
           <strong>{name}</strong> <span className={isThis || isConnected ? 'gv-muted' : undefined}>{machineLine(machine)}</span>
@@ -394,7 +395,7 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
   readonly onNotify: Notify;
 }) {
   const [machines, setMachines] = useState<Machines>();
-  const [open, setOpen] = useState<Open>();
+  const [open, setOpen] = usePlaceState<Open | undefined>('machines.open', undefined);
   const [shownKey, setShownKey] = useState<string>();
   const [asked, setAsked] = useState<Asked>();
   /** Why the port that was asked for can't be used. */
@@ -552,7 +553,7 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
           <div className="gv-section-label">{WORDS.enteredByHand}</div>
           <div className="gv-muted" style={SMALL}>{WORDS.aboutEnteredByHand}</div>
           {strangers.map((stranger) => (
-            <div key={stranger.id} className="gv-row-between" style={SMALL}>
+            <div key={stranger.id} className="gv-row-between" data-row={stranger.id} style={SMALL}>
               <span>{stranger.label}</span>
               <button
                 type="button"

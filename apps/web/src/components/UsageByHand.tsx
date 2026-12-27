@@ -1,9 +1,10 @@
 /** Adds use of a model to the history that GoodVibes did not see itself. */
-import { useState } from 'react';
 import { nameOfProgram, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, DriverIdSchema, type DriverId, type SessionRecord } from '@goodvibes/contracts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { Fold } from './Fold.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
 
 interface Typed {
@@ -27,7 +28,7 @@ export function UsageByHand({ client, call, isConnected, sessions, onNotify }: {
   readonly sessions: readonly SessionRecord[];
   readonly onNotify: Notify;
 }) {
-  const [typed, setTyped] = useState(NOTHING);
+  const [typed, setTyped] = usePlaceState('typed.usage.byHand', NOTHING);
   const { act, isBusy } = useAct(client, onNotify, () => setTyped(NOTHING));
   const chat = sessions.find(({ id }) => id === typed.sessionId);
   const program = typed.program ?? chat?.driverId ?? 'native';
@@ -35,8 +36,7 @@ export function UsageByHand({ client, call, isConnected, sessions, onNotify }: {
   const change = (part: Partial<Typed>): void => setTyped((before) => ({ ...before, ...part }));
 
   return (
-    <details className="gv-card">
-      <summary>Add use that GoodVibes did not see</summary>
+    <Fold name="usage.byHand" className="gv-card" title="Add use that GoodVibes did not see">
       <div className="gv-dest-stack" style={{ gap: 8, marginTop: 8 }}>
         <Field label="Chat">
           <select className="gv-select" value={typed.sessionId} onChange={(event) => setTyped({ ...typed, sessionId: event.target.value, program: undefined, model: undefined })}>
@@ -74,6 +74,6 @@ export function UsageByHand({ client, call, isConnected, sessions, onNotify }: {
           Add it
         </button>
       </div>
-    </details>
+    </Fold>
   );
 }

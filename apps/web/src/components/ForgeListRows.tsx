@@ -1,4 +1,4 @@
-import { Fragment, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { whyNotDone } from '@goodvibes/client-runtime';
 import type { Reading } from '../lib/readings.ts';
 import type { ForgeList } from '../lib/use-forge-list.ts';
@@ -32,7 +32,7 @@ export function ForgeListRows<T>(props: {
       {why}
       {(items.length > 0 || rest === 'more') && (
         <div className="gv-long-list">
-          {items.slice(0, drawn).map((item) => <Fragment key={list.idOf(item)}>{children(item)}</Fragment>)}
+          {items.slice(0, drawn).map((item) => <div key={list.idOf(item)} className="gv-list-part" data-row={list.idOf(item)}>{children(item)}</div>)}
           <ListEnd
             shown={Math.min(drawn, items.length)}
             hasMore={drawn < items.length || (rest === 'more' && !reading)}

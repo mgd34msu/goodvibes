@@ -1690,6 +1690,7 @@ export function createRemoteAccessModule(
       const svc = getService();
       onServiceReady?.(svc);
       unsubDevices = svc.authority.onChange(() => ctx.listChanged?.('devices'));
+      svc.companionTokens.onListChanged = () => ctx.listChanged?.('accessKeys');
       if (onDeviceRevoked) {
         unsubRevoked = svc.authority.onRevoked((ev) => {
           for (const deviceId of ev.deviceIds) {

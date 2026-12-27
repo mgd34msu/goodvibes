@@ -87,7 +87,7 @@ describe('mod-contracts RPC coverage', () => {
       // contracts.amend rejects unknown contractId and cancelled contracts
       await expect(
         harness.call('contracts.amend', { contractId: 'missing_contract', instruction: 'Update' }),
-      ).rejects.toThrow(/not found/i);
+      ).rejects.toMatchObject({ code: 'CONTRACT_NOT_FOUND' });
 
       await expect(
         harness.call('contracts.amend', { contractId, instruction: '   ' }),

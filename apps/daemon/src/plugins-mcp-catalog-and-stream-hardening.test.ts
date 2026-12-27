@@ -771,15 +771,15 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
       // 1. ManagedPolicy allowedDrivers blocks disallowed harness probes & sign-ins
       const modelsBlocked = await callRpc(daemon.url, daemon.token, 'drivers.models', { driverId: 'claude-code' });
       expect(modelsBlocked.ok).toBe(false);
-      expect(rpcErrorMessage(modelsBlocked)).toMatch(/managed policy|prohibits driver/i);
+      expect(rpcErrorMessage(modelsBlocked)).toMatch(/managed policy/i);
 
       const authStartBlocked = await callRpc(daemon.url, daemon.token, 'drivers.auth.start', { driverId: 'codex' });
       expect(authStartBlocked.ok).toBe(false);
-      expect(rpcErrorMessage(authStartBlocked)).toMatch(/managed policy|prohibits driver/i);
+      expect(rpcErrorMessage(authStartBlocked)).toMatch(/managed policy/i);
 
       const usageBlocked = await callRpc(daemon.url, daemon.token, 'drivers.usage', { driverId: 'claude-code' });
       expect(usageBlocked.ok).toBe(false);
-      expect(rpcErrorMessage(usageBlocked)).toMatch(/managed policy|prohibits driver/i);
+      expect(rpcErrorMessage(usageBlocked)).toMatch(/managed policy/i);
 
       // 2. Non-persisted MCP server with `secret://` header preserves `hasSecretRefCredentials` across mcp.repin
       expect(

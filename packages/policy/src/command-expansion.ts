@@ -11,6 +11,7 @@ import { extractTokenPathCandidates } from './short-flag-paths.ts';
 import { extractRawInputPaths, normalizeCandidatePath } from './product-reach.ts';
 import {
   buildShellAssignedVarMap,
+  commandHasOrderedMatch,
   createSameCommandWriteState,
   expandShellAssignedVars,
   lineHasOrderedMatch,
@@ -228,7 +229,7 @@ export const BUILTIN_NEVER_RUN_PATTERNS: ReadonlyArray<{ readonly test: (s: stri
   { test: (s) => /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/.test(s), label: 'a command that starts itself over and over until nothing else can run (fork bomb)' },
   { test: (s) => /\bmkfs(?:\.[a-z0-9]+)?\b/.test(s), label: 'formatting a disk (mkfs)' },
   {
-    test: (s) => s.includes('/dev/') && lineHasOrderedMatch(s, DD_HEAD_RE, DD_OF_RAW_DEV_RE),
+    test: (s) => s.includes('/dev/') && commandHasOrderedMatch(s, DD_HEAD_RE, DD_OF_RAW_DEV_RE),
     label: 'overwriting a disk (dd)',
   },
   {
@@ -236,18 +237,20 @@ export const BUILTIN_NEVER_RUN_PATTERNS: ReadonlyArray<{ readonly test: (s: stri
     label: 'writing straight onto a disk',
   },
   {
-    test: (s) => s.includes('/dev/') && lineHasOrderedMatch(s, TEE_HEAD_RE, TEE_RAW_DEV_RE),
+    test: (s) => s.includes('/dev/') && commandHasOrderedMatch(s, TEE_HEAD_RE, TEE_RAW_DEV_RE),
     label: 'writing straight onto a disk (tee)',
   },
 ];
 
 const SIMPLE_WRAPPER_WORDS = new Set(['sudo', 'env', 'nohup', 'nice', 'time', 'command', 'exec', 'xargs']);
 
-/** Linear-time O(N) wrapper prefix stripper (zero backtracking). */
+/**
+ * Linear-time O(N) wrapper prefix stripper (zero backtracking), with one blank where there are several. What stands in the next line is
+ * another command, unless the line goes on there.
+ */
 function stripShellWrapperPrefixLinear(cmd: string): string {
-  const [first = ''] = /^\s*\S+/.exec(cmd) ?? [];
-  if (!SIMPLE_WRAPPER_WORDS.has(first.trim().toLowerCase())) return cmd.trim().replace(/\s+/g, ' ');
-  const tokens = cmd.trim().split(/\s+/).filter(Boolean);
+  const [line = '', ...others] = cmd.trim().replace(/\\\r?\n/g, '').split(/\r?\n/).map((each) => each.trim().replace(/\s+/g, ' '));
+  const tokens = line.split(' ');
   let i = 0;
   while (i < tokens.length) {
     const base = tokens[i]!.toLowerCase();
@@ -269,7 +272,7 @@ function stripShellWrapperPrefixLinear(cmd: string): string {
       break;
     }
   }
-  return tokens.slice(i).join(' ');
+  return [tokens.slice(i).join(' '), ...others].join('\n').trim();
 }
 const SHELL_C_WRAPPER_RE = /\b(?:sh|bash|zsh|dash|ksh)\s+(?:-[a-zA-Z]*c[a-zA-Z]*)\s+(['"])([\s\S]+?)\1/g;
 const EVAL_QUOTED_WRAPPER_RE = /\beval\s+(['"])([\s\S]+?)\1/g;
@@ -321,6 +324,8 @@ export function expandShellCommandCandidates(
         onProgram: (prog) => {
           const joined = prog.commandText.trim();
           if (joined && !candidates.has(joined)) queue.push(joined);
+          // Without its quotes, what stands in a word looks like the end of the command.
+          if (/[;&|]/.test(joined)) queue.push(prog.words.map(({ value }) => (/[;&|]/.test(value) ? value.replace(/[;&|\s]/g, '_') : value)).join(' '));
         },
         onCode: (info) => {
           const trimmed = info.code.trim();
@@ -411,7 +416,7 @@ export const DESTRUCTIVE_COMMAND_PATTERNS: ReadonlyArray<{ readonly test: (s: st
     label: 'recursive forced deletion outside workspace',
   },
   {
-    test: (s) => lineHasOrderedMatch(s, GIT_PUSH_HEAD_RE, GIT_FORCE_FLAG_RE),
+    test: (s) => commandHasOrderedMatch(s, GIT_PUSH_HEAD_RE, GIT_FORCE_FLAG_RE),
     label: 'force-pushing Git history',
   },
   {

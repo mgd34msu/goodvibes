@@ -7,10 +7,6 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
-    "./computing-time": {
-      "types": "./src/computing-time.ts",
-      "default": "./src/computing-time.ts"
-    },
     "./free-memory": {
       "types": "./src/free-memory.ts",
       "default": "./src/free-memory.ts"

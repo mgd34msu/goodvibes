@@ -1,7 +1,6 @@
 import type { QuickJSContext, QuickJSDeferredPromise, QuickJSHandle } from 'quickjs-emscripten-core';
 import { unrefTimer } from '@goodvibes/contracts';
 import { fromScriptValue, parseJsonExactly, toScriptValue } from '@goodvibes/redaction';
-import { awakeTime } from '@goodvibes/sandbox/computing-time';
 import { createIsolatedQuickJsModule } from '../quickjs-module.ts';
 import {
   captureQuickJsIntrinsics,
@@ -41,8 +40,11 @@ export const CODEMODE_MAX_STORE_TOTAL_BYTES = 4 * 1024 * 1024;
 export const CODEMODE_MAX_STORE_WRITES = 1_000;
 export const CODEMODE_MAX_STORE_WRITTEN_BYTES = 8 * 1024 * 1024;
 export const CODEMODE_JOBS_PER_POLL = 50;
-/** What `interruptBuf` has room for: how the script has to stop, what it printed and what its calls take that is still in memory. */
-export const CODEMODE_INTERRUPT_BYTES = 12;
+/**
+ * What `interruptBuf` has room for: how the script has to stop, what it printed and what its calls take that is still in memory,
+ * and for how many milliseconds more it may run after its time seemed to be up.
+ */
+export const CODEMODE_INTERRUPT_BYTES = 16;
 /** When the calls that aren't over yet take so much memory, in characters, the script makes the next one later. */
 const MOST_IN_CALLS_CHARS = 64 * 1024 * 1024;
 /** What a call takes besides its arguments. */
@@ -93,12 +95,17 @@ export interface CodemodeRunParams {
   readonly interruptBuf?: SharedArrayBuffer | undefined;
   readonly deterministic?: CodemodeDeterministicOptions | undefined;
   /**
-   * `leftMs` is the time the script has left when it makes the call, `size` how much memory the call takes, in characters.
+   * `ranMs` is how long the script has run when it makes the call, `size` how much memory the call takes, in characters.
    * The script gets the answers in the order in which these promises are settled, and does all it does with one before the next.
    */
-  readonly callTool: (name: string, args: Record<string, unknown>, leftMs: number, size: number) => Promise<unknown>;
+  readonly callTool: (name: string, args: Record<string, unknown>, ranMs: number, size: number) => Promise<unknown>;
   /** Everything the script needs is there, and its time begins. */
   readonly onBegun?: (() => void) | undefined;
+  /**
+   * The script has run for as long as it may, by a clock that goes on while the computer sleeps. This stops it or gives it more
+   * time, both through `interruptBuf`, and the script goes on until then. Without this it ends at once.
+   */
+  readonly onTimeUp?: ((ranMs: number) => void) | undefined;
   /** The script has done all it can with the answers it has got so far, and waits for the next one. */
   readonly onWaiting?: ((answersTaken: number) => void) | undefined;
   /** Gets what the script prints, in order and while it runs. */
@@ -235,20 +242,25 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
   runtime.setMaxStackSize(256 * 1024);
 
   const interruptView = params.interruptBuf ? new Int32Array(params.interruptBuf) : undefined;
-  /** By `awakeTime`, so that a script goes on after the computer has slept. */
-  let deadline = Number.POSITIVE_INFINITY;
-  /** `performance.now` is quicker to read and never behind, so the time isn't up before this. */
-  let nextLook = Number.POSITIVE_INFINITY;
-  const timeLeft = (): number => deadline - awakeTime();
-  const startTime = (leftMs: number): void => {
-    deadline = awakeTime() + leftMs;
-    nextLook = performance.now() + leftMs;
-  };
+  let mayRunMs = Math.max(50, params.timeoutMs);
+  let ranBeforeMs = 0;
+  /** Since when the script runs, if it doesn't wait for something. Not by `Date.now`, which jumps when the computer's clock is set. */
+  let runsSince: number | undefined;
+  let hasAsked = false;
+  const ranMs = (): number => ranBeforeMs + (runsSince === undefined ? 0 : performance.now() - runsSince);
   const isTimeUp = (): boolean => {
-    if (performance.now() < nextLook) return false;
-    const leftMs = timeLeft();
-    nextLook = performance.now() + leftMs;
-    return leftMs <= 0;
+    if (runsSince === undefined || ranMs() < mayRunMs) return false;
+    if (!interruptView || !params.onTimeUp) return true;
+    if (!hasAsked) {
+      hasAsked = true;
+      params.onTimeUp(ranMs());
+    }
+    const moreMs = Atomics.exchange(interruptView, 3, 0);
+    if (moreMs > 0) {
+      hasAsked = false;
+      mayRunMs = ranMs() + moreMs;
+    }
+    return false;
   };
   let timedOut = false;
   let aborted = false;
@@ -322,9 +334,9 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
 
   /** What the script waits for doesn't count as its time. */
   const pauseTime = (): (() => void) => {
-    const leftMs = timeLeft();
-    nextLook = Number.POSITIVE_INFINITY;
-    return () => startTime(leftMs);
+    ranBeforeMs = ranMs();
+    runsSince = undefined;
+    return () => { runsSince = performance.now(); };
   };
 
   const waitForCalls = (inCalls: Int32Array): void => {
@@ -1007,7 +1019,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       const size = CALL_CHARS + argsChars;
       const inCalls = params.waitsForCalls ? interruptView : undefined;
       if (inCalls) Atomics.add(inCalls, 2, size);
-      const call = async (): Promise<unknown> => params.callTool(name, argsObj, timeLeft(), size);
+      const call = async (): Promise<unknown> => params.callTool(name, argsObj, ranMs(), size);
       void call().then(
         (res) => arrived(() => settleResolve(res)),
         (err: unknown) => arrived(() => settleReject(err)),
@@ -1079,7 +1091,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
 
     // 6. Evaluate guest code and pump async microtasks / host tool promises until settled.
     // Its time begins only here: on a busy computer, what is loaded and set up for it can take longer than the script may.
-    startTime(Math.max(50, params.timeoutMs));
+    runsSince = performance.now();
     params.onBegun?.();
     const evalRes = ctx.evalCode(params.jsCode, '<codemode>');
     if (evalRes.error) {
@@ -1293,13 +1305,14 @@ if (isWorkerRuntime) {
         maxMemoryMb: msg.maxMemoryMb,
         interruptBuf: msg.interruptBuf,
         ...(msg.deterministic ? { deterministic: msg.deterministic } : {}),
-        callTool: (name, args, leftMs, size) =>
+        callTool: (name, args, ranMs, size) =>
           new Promise<unknown>((resolve, reject) => {
             const callId = nextCallId++;
             pendingCalls.set(callId, { resolve, reject });
-            workerPostMessage({ type: 'tool-call', callId, name, args, leftMs, size });
+            workerPostMessage({ type: 'tool-call', callId, name, args, ranMs, size });
           }),
         onBegun: () => workerPostMessage({ type: 'begun' }),
+        onTimeUp: (ranMs) => workerPostMessage({ type: 'time-up', ranMs }),
         onPrinted: (text) => workerPostMessage({ type: 'printed', text }),
         waitsForStorage: true,
         // In a replay, a call can wait for one that the script makes later.

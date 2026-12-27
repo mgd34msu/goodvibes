@@ -250,7 +250,7 @@ export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, q
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
 export { doAtOnce, doInSteps, Pace, rest, sortedInSteps, STEP_MS } from './pace.ts';
 export { unsentTo } from './connection-checks.ts';
-export { afterAwake, computingTime } from './computing-time.ts';
+export { afterAwake, awakeTime, computingTime } from './computing-time.ts';
 export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.ts';
 export { memoryBelow } from './memory-use.ts';
 export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';

@@ -408,8 +408,8 @@ export function ChatView(props: {
 
   const [slashIndex, setSlashIndex] = useState(0);
   const mentionKeys = useRef<ListKeys | null>(null);
-  /** The text at which the person closed the list of files. */
-  const [closedMentionAt, setClosedMentionAt] = useState<string>();
+  /** The text at which the person closed the list above the box. */
+  const [closedListAt, setClosedListAt] = useState<string>();
 
   // In-chat search (Ctrl+F)
   const [searchOpen, setSearchOpen] = useState(false);
@@ -907,7 +907,7 @@ export function ChatView(props: {
     const lower = trimmed.toLowerCase();
     return allSlashSuggestions.filter((s) => s.command.toLowerCase().startsWith(lower));
   }, [allSlashSuggestions, composer]);
-  const arePluginCommandsMissing = pluginCommands?.waits !== undefined && /^\s*\/\S*$/.test(composer);
+  const arePluginCommandsMissing = pluginCommands?.waits !== undefined && /^\s*\/\S*$/.test(composer) && closedListAt !== composer;
 
   useEffect(() => {
     setSlashIndex(0);
@@ -2037,7 +2037,7 @@ export function ChatView(props: {
             </div>
           )}
 
-          {mention.begun !== undefined && client && connection === 'connected' && slashMatches.length === 0 && closedMentionAt !== composer && (
+          {mention.begun !== undefined && client && connection === 'connected' && slashMatches.length === 0 && closedListAt !== composer && (
             <Suspense fallback={null}>
               <FileMentionList client={client} folder={activeCwd || '.'} begun={mention.begun} keys={mentionKeys} onPick={mention.insert} onSend={() => void handleSend()} />
             </Suspense>
@@ -2104,16 +2104,18 @@ export function ChatView(props: {
                   return;
                 }
               }
-              if (e.key === 'Escape' && slashMatches.length > 0) {
+              if (e.key === 'Escape' && (slashMatches.length > 0 || arePluginCommandsMissing)) {
                 e.preventDefault();
                 e.stopPropagation();
-                setComposer((c) => (c.startsWith('/') ? '' : c));
+                // With no command that begins like this it can be the path of a file, so the text stays.
+                if (slashMatches.length === 0) setClosedListAt(composer);
+                else setComposer((c) => (c.trimStart().startsWith('/') ? '' : c));
                 return;
               }
               if (!e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && mentionKeys.current?.(e.key)) {
                 e.preventDefault();
                 e.stopPropagation();
-                if (e.key === 'Escape') setClosedMentionAt(composer);
+                if (e.key === 'Escape') setClosedListAt(composer);
                 return;
               }
               if (slashMatches.length > 0) {

@@ -46,6 +46,8 @@ export interface PtyAccessContext {
 
 export interface PtySessionInfo {
   readonly ptyId: string;
+  /** The apps call it by this, "Shell 2". It keeps the number until it is closed, and then the next one gets it. */
+  readonly number?: number | undefined;
   readonly cwd: string;
   readonly shell: string;
   readonly cols: number;
@@ -161,6 +163,7 @@ interface ActivePty {
 
 interface ExitedPtySnapshot {
   readonly info: PtySessionInfo;
+  readonly isUnlisted?: boolean | undefined;
   readonly buffer: string;
   readonly totalChars: number;
 }
@@ -411,6 +414,8 @@ export class PtyManager {
   private readonly exitingCleanups = new Set<Promise<void>>();
   private readonly exitedSessions = new Map<string, ExitedPtySnapshot>();
   private readonly maxBufferChars = 128 * 1024;
+  /** One was opened, ended, or was closed. */
+  onListChanged: (() => void) | undefined;
 
   constructor(
     private readonly emitEvent?: (event: SessionEvent) => void,
@@ -461,6 +466,7 @@ export class PtyManager {
     this.exitedSessions.delete(ptyId);
     this.exitedSessions.set(ptyId, {
       info: entry.info,
+      isUnlisted: entry.isUnlisted,
       buffer: entry.buffer,
       totalChars: entry.totalChars,
     });
@@ -631,7 +637,11 @@ export class PtyManager {
     let drainPromise: Promise<unknown> | undefined;
     let nativeDecoder: TextDecoder | undefined;
 
+    const taken = new Set(this.listed().map(({ info }) => info.number));
+    let number = 1;
+    while (taken.has(number)) number += 1;
     const ownershipFields = {
+      ...(program ? {} : { number }),
       ...(ownerPrincipalId !== undefined ? { ownerPrincipalId } : {}),
       ...(boundSessionId !== undefined ? { sessionId: boundSessionId } : {}),
       ...(boundWorkspaceRoot !== undefined ? { workspaceRoot: boundWorkspaceRoot } : {}),
@@ -818,6 +828,7 @@ export class PtyManager {
     if (program) entry.isUnlisted = true;
     else if (!isNonAdminCaller && callerSessionId === undefined) entry.isUsers = true;
     this.sessions.set(ptyId, entry);
+    if (!program) this.onListChanged?.();
     const onProcessExited = async (code: number): Promise<void> => {
       for (const note of wrapped.release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
       // Immediately mark exited and non-running before awaiting pipe drain so concurrent write()/resize()
@@ -939,6 +950,7 @@ export class PtyManager {
           if (this.sessions.has(ptyId)) {
             this.archiveExitedSession(ptyId, entry);
             this.sessions.delete(ptyId);
+            if (!program) this.onListChanged?.();
           }
           this.safeEmitEvent({ type: 'pty.exited', ptyId, exitCode: code });
         }
@@ -1025,11 +1037,16 @@ export class PtyManager {
     };
   }
 
+  private listed(): readonly { readonly info: PtySessionInfo }[] {
+    return [...this.exitedSessions.values(), ...this.sessions.values()].filter((s) => !s.isUnlisted);
+  }
+
+  /** The open ones and those that ended, as long as nobody has closed them. */
   list(accessContext?: PtyAccessContext): PtySessionInfo[] {
     const caller = this.resolveCaller(accessContext);
-    return [...this.sessions.values()]
-      .filter((s) => !s.isUnlisted && this.canAccessPty(s.info, caller))
-      .map((s) => s.info);
+    return this.listed().map((s) => s.info)
+      .filter((info) => this.canAccessPty(info, caller))
+      .sort((a, b) => a.createdAt - b.createdAt);
   }
 
   async kill(ptyId: string, accessContext?: PtyAccessContext): Promise<void> {
@@ -1046,6 +1063,7 @@ export class PtyManager {
     }
     this.exitedSessions.delete(ptyId);
     const entry = this.sessions.get(ptyId);
+    this.onListChanged?.();
     if (!entry) return;
     // Mark killed synchronously so concurrent write(), pump(), and proc.exited callbacks
     // immediately suppress all output, exit events, and archiving.

@@ -62,7 +62,7 @@ import {
   type EndedCommand,
 } from '@goodvibes/tools-core';
 import {
-  assertLeadsWhereAdded, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
+  assertLeadsWhereAdded, notesOnChanges, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
   untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import {
@@ -109,7 +109,6 @@ import {
   attachmentFilesDir, earlierMessages, fileOfConversation, readAttachment, removeAttachmentFiles, tidyAttachmentFiles, withAttachedFiles, withAttachedTexts,
   withLongTexts,
 } from './attachment-files.ts';
-import { removeGivenUpFiles } from './arriving-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
 import { noteReadOutside, readableOutputs, workflowSources } from './workflow-sources.ts';
 import { removeOldWorkingCopies, removeWorkingCopies, workingCopiesDir } from './working-copies.ts';
@@ -346,7 +345,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   const allSessionIds = (): ReadonlySet<string> => new Set(sink.db.query<{ id: string }, []>('SELECT id FROM sessions').all().map((row) => row.id));
   void removeOldSessionFolders(allSessionIds, dataDir).catch(() => {});
   void removeOldWorkingCopies(dataDir, allSessionIds).catch(() => {});
-  void removeGivenUpFiles(dataDir).catch(() => {});
   void tidyAttachmentFiles(dataDir, () => sink.isClosed()).catch(() => {});
 
   /** How much a model of GoodVibes' own agent takes, in tokens. */
@@ -2669,6 +2667,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             onApprovalDetailed: evaluateTurnApproval,
           };
           if (lost.length > 0) leaveOut(lost, 'does not have');
+          for (const note of [...notesOnChanges(), ...tools.notes.splice(0)]) sayNote(`files-${ctx.turnId}-${++notesOnFiles}`, note);
           const runDriverTurn = () =>
             (isHeld && dSession.showOwnTurn
               ? dSession.showOwnTurn(turnCallbacks, ctx.signal)

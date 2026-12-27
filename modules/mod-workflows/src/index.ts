@@ -526,7 +526,7 @@ export class WorkflowEngine {
   /** The runs that are being worked on. */
   private readonly working = new Map<string, WorkingRun>();
   /** Settles when a run is over, or with nothing when the engine stops. */
-  private readonly ends = new Map<string, PromiseWithResolvers<WorkflowRunRecord | null>>();
+  private readonly ends = new Map<string, ReturnType<typeof Promise.withResolvers<WorkflowRunRecord | null>>>();
   private readonly maxRecursionDepth: number;
   private readonly resolveParentRunId?: ((sessionId: string) => string | undefined) | undefined;
   private readonly writeLarge: (write: () => void) => void;
@@ -1669,7 +1669,8 @@ export class WorkflowEngine {
    */
   private waitForPlace(runId: string, ancestorRunIds: readonly string[], signal: AbortSignal): Promise<void> | undefined {
     if (signal.aborted || [runId, ...ancestorRunIds].some((id) => this.placeOf.has(id))) return undefined;
-    const { promise, resolve: goOn } = Promise.withResolvers<void>();
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const goOn = (): void => { resolve(); };
     const leaveLine = this.places.enter((leave) => {
       if (signal.aborted) leave();
       else this.placeOf.set(runId, leave);
@@ -2956,8 +2957,10 @@ export function createWorkflowsModule(
       ctx.registerRpc({
         method: 'workflows.define',
         riskClass: 'admin',
-        description: 'Define or update a parallel DAG workflow with prompt/tool/approval steps, optional conditions, retries, and file locks',
+        description: 'Define a parallel DAG workflow with prompt/tool/approval steps, optional conditions, retries, and file locks, or put it in the place of a saved one with replace',
         inputSchema: z.object({
+          /** Without it, an id that is taken is refused. */
+          replace: z.boolean().optional(),
           id: z.string().trim().min(1),
           name: z.string().trim().min(1),
           projectId: z.string().trim().min(1).max(128).optional(),
@@ -2965,8 +2968,10 @@ export function createWorkflowsModule(
           maxConcurrency: z.number().int().min(1).max(16).optional(),
           steps: z.array(WorkflowStepSchema).min(1).max(MAX_WORKFLOW_STEPS),
         }),
-        handler: async ({ from, ...def }) => {
+        handler: async ({ from, replace, ...def }) => {
           const active = assertActive();
+          const taken = replace ? undefined : active.list().find(({ id }) => id === def.id);
+          if (taken) throw new Error(`There is already a workflow with the short name "${taken.id}": "${taken.name}". Take another one, or set replace to put this one in its place.`);
           if (def.projectId !== undefined) options?.resolveProject?.({ projectId: def.projectId });
           const projectId = def.projectId ?? active.projectOf(def.id) ?? (from ? options?.resolveProject?.(from) : undefined);
           return active.define({ ...def, projectId });

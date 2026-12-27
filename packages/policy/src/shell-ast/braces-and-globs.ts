@@ -113,7 +113,12 @@ export interface BraceExpansionResult {
   readonly truncated: boolean;
 }
 
-function expandBraceSequence(inner: string, maxResults: number): { readonly items: readonly string[]; readonly truncated: boolean } | null {
+/** With `leads`, only those items of a long sequence are looked for that begin with what it wants. */
+function expandBraceSequence(
+  inner: string,
+  maxResults: number,
+  leads?: (item: string) => boolean,
+): { readonly items: readonly string[]; readonly truncated: boolean } | null {
   const m = /^(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?$/.exec(inner);
   if (m) {
     const startRaw = m[1]!;
@@ -124,26 +129,31 @@ function expandBraceSequence(inner: string, maxResults: number): { readonly item
     if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(step)) return null;
     if (step === 0) step = 1;
     const count = Math.floor(Math.abs(end - start) / step) + 1;
-    if (count > maxResults) return { items: [], truncated: true };
     const startDigits = startRaw.replace(/^-/, '');
     const endDigits = endRaw.replace(/^-/, '');
-    const padWidth =
-      (startDigits.length > 1 && startDigits.startsWith('0')) || (endDigits.length > 1 && endDigits.startsWith('0'))
-        ? Math.max(startDigits.length, endDigits.length)
-        : 0;
+    const isPadded = (startDigits.length > 1 && startDigits.startsWith('0')) || (endDigits.length > 1 && endDigits.startsWith('0'));
+    // Bash counts the dash as part of the width.
+    const padWidth = isPadded ? Math.max(startRaw.length, endRaw.length) : 0;
     const dir = start <= end ? 1 : -1;
-    const items: string[] = [];
-    for (let k = 0; k < count; k += 1) {
+    const item = (k: number): string => {
       const val = start + k * dir * step;
-      if (padWidth > 0) {
-        const neg = val < 0;
-        const absStr = String(Math.abs(val)).padStart(padWidth, '0');
-        items.push(neg ? `-${absStr}` : absStr);
-      } else {
-        items.push(String(val));
+      return val < 0 ? `-${String(-val).padStart(padWidth - 1, '0')}` : String(val).padStart(padWidth, '0');
+    };
+    if (count > maxResults) {
+      if (!leads) return { items: [], truncated: true };
+      const items: string[] = [];
+      let begun = [''];
+      while (begun.length > 0) {
+        begun = begun.flatMap((text) => [...text === '' ? '-0123456789' : '0123456789'].map((digit) => text + digit)).filter(leads);
+        for (const text of begun) {
+          const k = (Number.parseInt(text, 10) - start) * dir / step;
+          if (Number.isInteger(k) && k >= 0 && k < count && item(k) === text) items.push(text);
+        }
+        if (begun.length > maxResults || items.length > maxResults) return { items: [], truncated: true };
       }
+      return { items, truncated: false };
     }
-    return { items, truncated: false };
+    return { items: Array.from({ length: count }, (_, k) => item(k)), truncated: false };
   }
   const cm = /^([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d+))?$/.exec(inner);
   if (cm) {
@@ -169,17 +179,24 @@ function expandBraceSequence(inner: string, maxResults: number): { readonly item
  * Skips `${...}` parameter expansions by default (`options.skipDollarBraces !== false`;
  * pass `{ skipDollarBraces: false }` for tools like `curl` that expand `{...}` even after `$`).
  * Sets `truncated: true` when expansion exceeds `maxResults`.
+ * With `leads` it gives only the values that are asked for, however many others there are: it is given the beginning of a value,
+ * up to a brace or to the end, and says whether one that is wanted can begin like that.
  */
 export function expandShellBraces(
   input: string,
   maxResults = 64,
-  options?: { readonly skipDollarBraces?: boolean | undefined; readonly quoteAware?: boolean | undefined },
+  options?: {
+    readonly skipDollarBraces?: boolean | undefined;
+    readonly quoteAware?: boolean | undefined;
+    readonly leads?: ((beginning: string) => boolean) | undefined;
+  },
 ): BraceExpansionResult {
   if (!input.includes('{') || !input.includes('}')) {
     return { values: [input], truncated: false };
   }
   const skipDollarBraces = options?.skipDollarBraces ?? true;
   const quoteAware = options?.quoteAware ?? false;
+  const leads = options?.leads;
   let truncated = false;
   let scanSteps = 0;
   const maxScanSteps = Math.max(16_384, input.length * 8);
@@ -301,11 +318,13 @@ export function expandShellBraces(
         j += 1;
       }
       if (braceDepth !== 0) continue;
+      const prefix = text.slice(0, i);
+      if (leads && !leads(prefix)) return [];
       let alternatives: readonly string[] | null = null;
       if (parts.length > 1) {
-        alternatives = parts;
+        alternatives = leads ? parts.filter((part) => leads(prefix + part.split('{', 1)[0]!)) : parts;
       } else {
-        const seq = expandBraceSequence(parts[0] ?? '', maxResults);
+        const seq = expandBraceSequence(parts[0] ?? '', maxResults, leads && ((item) => leads(prefix + item)));
         if (seq) {
           if (seq.truncated) {
             truncated = true;
@@ -315,7 +334,6 @@ export function expandShellBraces(
         }
       }
       if (!alternatives) continue;
-      const prefix = text.slice(0, i);
       const suffix = text.slice(j + 1);
       const results: string[] = [];
       for (const alt of alternatives) {
@@ -330,7 +348,7 @@ export function expandShellBraces(
       }
       return results;
     }
-    return [text];
+    return !leads || leads(text) ? [text] : [];
   };
   const values = expandOne(input, 0);
   return { values, truncated };

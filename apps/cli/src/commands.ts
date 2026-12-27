@@ -1954,7 +1954,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'toggle', 'delete'] : []),
       async run(args, ctx) {
         if (args[0] === 'toggle' && args[1] && args[2]) {
-          const enabled = args[2] === 'on';
+          const wanted = args[2].toLowerCase();
+          if (wanted !== 'on' && wanted !== 'off') {
+            ctx.write('Usage: /schedules toggle <id> <on|off>\n');
+            return;
+          }
+          const enabled = wanted === 'on';
           const { ok } = await callWithAutoEnable<{ ok?: boolean }>(ctx, 'mod-schedules', 'schedules.toggle', { id: args[1], enabled });
           ctx.write(changedLine('schedule', args[1], ok, enabled ? 'switched on' : 'switched off'));
           return;
@@ -2003,8 +2008,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.client.getState().sessions.find((s) => s.id === ctx.sessionId)?.projectId
           ?? ctx.projectId;
         if (args[0] === 'delete' && args[1]) {
-          await callWithAutoEnable(ctx, 'mod-templates', 'templates.delete', { id: args[1] });
-          ctx.write(`Deleted template ${sanitizeDisplayText(args[1])}.\n`);
+          const { deleted } = await callWithAutoEnable<{ deleted?: boolean }>(ctx, 'mod-templates', 'templates.delete', { id: args[1] });
+          ctx.write(changedLine('template', args[1], deleted, 'deleted'));
           return;
         }
         if (args[0] === 'render' && args[1]) {
@@ -2296,11 +2301,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'What you bookmarked: read, copy or remove it',
       usage: '/bookmarks',
       async run(_args, ctx) {
-        if (ctx.openWorkspaceModal) {
-          await ctx.openWorkspaceModal('bookmarks');
-          return;
-        }
-        ctx.write('Bookmarks are stored in ~/.goodvibes/v4/bookmarks.json.\n');
+        await ctx.openWorkspaceModal?.('bookmarks');
       },
     }),
     defineCommand({
@@ -2538,7 +2539,7 @@ async function commitBeforeQuit(ctx: WriteQuitContext, message: string): Promise
       await Promise.race([made.catch(() => {}), new Promise((go) => { stopped.addEventListener('abort', go, { once: true }); })]);
     });
     if (isOver) break;
-    const answer = await client.call<{ readonly stopped: boolean }>('git.commit.stop', { cwd, force }).catch((err: unknown) => {
+    const answer: { readonly stopped: boolean } = await client.call<{ readonly stopped: boolean }>('git.commit.stop', { cwd, force }).catch((err: unknown) => {
       // The commit goes on, and how it ends is still said.
       ctx.write(`${stripAllAnsi(whyNotDone('The hook could not be stopped', err)).trim()}\n`);
       return { stopped: false };

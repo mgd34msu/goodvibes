@@ -134,7 +134,9 @@ async function avif(bytes: Uint8Array, maxSide: number): Promise<Picture[]> {
   const { default: decode, init } = await import('@jsquash/avif/decode.js');
   await init(await WebAssembly.compile(await partOfProgram(avifWasm)));
   const read = async (file: Uint8Array): Promise<Pixels> => {
-    const { width, height, data } = await decode(file.slice().buffer);
+    const picture = await decode(file.slice().buffer);
+    if (!picture) throw new UnreadablePicture('It is damaged.');
+    const { width, height, data } = picture;
     return { width, height, rgba: new Uint8Array(data.buffer, data.byteOffset, data.byteLength) };
   };
   const said: AvifSaid = whatAvifSays(bytes) ?? { width: 1, height: 1, orientation: 1 };

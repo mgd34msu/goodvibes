@@ -49,7 +49,7 @@ export function parseSshTarget(rawInput: string): ParsedSshTarget {
       port = p;
     }
     if (u.pathname && u.pathname !== '/') {
-      remoteCwd = decodeURIComponent(u.pathname);
+      remoteCwd = decodeURIComponent(u.pathname).replace(/^\/~(?=\/|$)/, '~');
     }
   } else {
     let rest = raw;
@@ -129,6 +129,8 @@ export function parseSshTarget(rawInput: string): ParsedSshTarget {
     if (/[\x00-\x1f\x7f]/.test(remoteCwd)) {
       throw new Error('SSH remote working directory must not contain control characters.');
     }
+    // The shell there begins in the home folder, and `~` would stay a letter in quotes.
+    remoteCwd = remoteCwd.replace(/^~(?:\/+|$)/, '');
     if (remoteCwd.trim().length === 0) {
       remoteCwd = undefined;
     }

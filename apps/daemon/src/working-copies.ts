@@ -57,6 +57,17 @@ const workingCopiesPath = (dataDir: string, sessionId: string): string => join(c
 const inJson = (text: string): string => JSON.stringify(text).slice(1, -1);
 
 /**
+ * What of a path stands at the end of this piece of JSON. The path may begin in the folder a command worked in, or in the middle,
+ * where the text was cut off.
+ */
+function startOfPath(before: string): string {
+  const [, escapes = '', word = ''] = /(\\*)([^\s"'`\\]*)$/.exec(before) ?? [];
+  // The letter of `\n` belongs to what stands before the path.
+  const path = escapes === '' ? word : word.replace(/^[a-z]/, '');
+  return /(?:^|(?<=[=(:,;<>|&{[]))(?!-)(?:~|\$\w+|\$\{\w+\}|[\w.%@+~-]*)(?:\/.*)?$/.exec(path)?.[0] ?? /\/.*$/.exec(path)?.[0] ?? '';
+}
+
+/**
  * What the model of a chat was told names the copies its commands had on the computer it came from. Puts the folder here
  * in the place of the one there, in a line of JSON. `sessionHere` gives a session by the id it had there. `nameHere` hears
  * of each copy that is named, by the first characters of its hash, and gives the name of the file, if it is here.
@@ -75,7 +86,7 @@ export function moveCopyPaths(
     const before = line.slice(Math.max(upTo, index - 4096), index);
     const inQuotes = before.slice(Math.max(...['"', "'", '`'].map((quote) => before.lastIndexOf(quote))) + 1);
     const isQuoted = inQuotes !== before && inQuotes.startsWith('/');
-    const start = isQuoted ? inQuotes : /(?:~|\$\w+|\$\{\w+\})?\/[^\s"'`\\]*$/.exec(/[^\s"'`\\]*$/.exec(before)![0])?.[0] ?? '';
+    const start = isQuoted ? inQuotes : startOfPath(before);
     moved += `${line.slice(upTo, index - start.length)}${inJson(workingCopiesPath(dataDir, sessionId))}/`;
     upTo = index + length;
     // A copy that was changed there had a number. The one here is as the file was.

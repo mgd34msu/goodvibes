@@ -2,7 +2,7 @@
  * The files of chats that come from another computer, before there is a session they belong to. They are found by their
  * hash, so that a move that broke off goes on where it was, and what this computer has already need not come again.
  */
-import { readdir, stat } from 'node:fs/promises';
+import { chmod, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { zstdDecompress, type ZstdOptions } from 'node:zlib';
@@ -53,7 +53,12 @@ export async function addOnTheWay(
   dataDir: string,
   { file, name = 'A file of the chat', sizeBytes, offset, dataBase64: sent = '', isPacked }: PieceOnTheWay,
 ): Promise<PartOnTheWay> {
-  if (isHash(file) && pathOnTheWay(dataDir, file) !== undefined) return { received: sizeBytes, sha256: file };
+  const here = isHash(file) ? pathOnTheWay(dataDir, file) : undefined;
+  if (here !== undefined) {
+    // It is asked for, so its move goes on: this renews `ctime`, and leaves alone when its content was written.
+    await chmod(here, 0o600).catch(() => {});
+    return { received: sizeBytes, sha256: file };
+  }
   const dataBase64 = isPacked ? (await unpack(Buffer.from(sent, 'base64'), { maxOutputLength: MAX_UNPACKED_BYTES })).toString('base64') : sent;
   const { received, storedAs } = await addPiece(dataDir, ON_THE_WAY, { fileId: file, name, sizeBytes, offset, dataBase64 });
   if (storedAs === undefined) return { received };

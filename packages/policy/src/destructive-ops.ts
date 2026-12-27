@@ -98,6 +98,48 @@ function homePlaces(homeDir: string): HomePlaces {
 
 /** Nothing in it that would be more than the name itself. */
 const PLAIN_PATH_RE = /^[\w@%+:.,=/-]+$/;
+const PLAIN_BEGINNING_RE = /^(?!~)[\p{L}\p{M}\p{N}_@%+:.,=/ ~#-]*$/u;
+/**
+ * `.` or `..` behind or in a brace pattern, where it can take back what stood before it. Right behind a brace it is part of a name,
+ * unless the brace can be empty or end with `/`.
+ */
+const hasDotsBehindBrace = (word: string): boolean => {
+  const rest = word.slice(word.indexOf('{'));
+  return /[{,/]\.{1,2}(?=[/{},]|$)/.test(rest) || (/\}\.{1,2}(?=[/{},]|$)/.test(rest) && /[{,/](?=[,}])/.test(rest));
+};
+
+const withSlash = (folder: string): string => (folder.endsWith('/') ? folder : `${folder}/`);
+
+/**
+ * What a word with `{…}` comes to. When there are very many values, these are the first of them and all those that can be what is
+ * looked for: `leadsTo` says that of the beginning of a full path. `isUnclear`: it can't be told, or these are very many as well.
+ */
+function valuesOfPattern(
+  word: string,
+  cwd: string,
+  homeDir: string,
+  leadsTo: (beginning: string) => boolean,
+): { readonly values: readonly string[]; readonly isUnclear: boolean } {
+  const all = expandShellBraces(word, 64);
+  if (!all.truncated) return { values: all.values, isUnclear: false };
+  const inHome = /^(?:~|\$HOME|\$\{HOME\})\/+/.exec(word)?.[0] ?? '';
+  const written = word.slice(inHome.length);
+  if (/[$`\\'"]/.test(written) || hasDotsBehindBrace(written)) return { values: all.values, isUnclear: true };
+  const start = inHome ? homeDir : cwd;
+  const placesOf = new Map<string, readonly string[]>();
+  const { values, truncated } = expandShellBraces(written, 64, {
+    leads: (beginning) => {
+      if (beginning === '' || !PLAIN_BEGINNING_RE.test(beginning)) return true;
+      const folder = beginning.slice(0, beginning.lastIndexOf('/') + 1);
+      const name = beginning.slice(folder.length);
+      if (name === '..') return true;
+      const places = placesOf.get(folder) ?? [resolve(start, folder), resolvePathFollowSymlinks(start, folder || '.')];
+      placesOf.set(folder, places);
+      return places.some((place) => leadsTo(withSlash(place) + (name === '.' ? '' : name)));
+    },
+  });
+  return { values: [...values.map((value) => inHome + value), ...all.values], isUnclear: truncated };
+}
 
 export function isCatastrophicRmTargetPath(rawTarget: string, cwd: string, homeDir: string): boolean {
   const cleaned = rawTarget.trim().replace(/^["']|["']$/g, '');
@@ -132,9 +174,9 @@ export function isCatastrophicRmTargetPath(rawTarget: string, cwd: string, homeD
     }
     return false;
   };
-  const braceRes = expandShellBraces(cleaned, 64);
-  if (braceRes.truncated) {
-    // Huge brace range (e.g. `/{a..z}{a..z}`, `../{a1,...,a65,.}`, `cd / && rm -rf {a1,...,a65,.}`, `{a1,...,a65,/}`):
+  const pattern = valuesOfPattern(cleaned, cwd, homeDir, (beginning) => homeAncestors.some((place) => withSlash(place).startsWith(beginning)));
+  if (pattern.isUnclear) {
+    // What very many values come to can't be told (`/{1..100}/..`, `/h*{1..100}`, `cd / && rm -rf {a1,...,a65,.}`):
     // fail closed if rooted at `/`/home, starting with `{`, containing `..`, or running from root/home ancestor.
     if (
       cleaned.startsWith('/')
@@ -266,10 +308,8 @@ export function isCatastrophicRmTargetPath(rawTarget: string, cwd: string, homeD
     }
     return false;
   };
-  for (const variant of braceRes.values) {
-    if (checkSingleVariant(variant)) return true;
-  }
-  return false;
+  // The shell leaves out a value that comes to nothing.
+  return pattern.values.some((value) => value !== '' && checkSingleVariant(value));
 }
 
 export function collectCombinedShellAssignments(
@@ -469,16 +509,9 @@ export function hasCatastrophicRmInPrograms(
   programs: readonly WalkedProgram[],
   defaultCwd: string,
   assignments: readonly string[] = [],
-  rawCommand?: string,
 ): boolean {
   const homeDir = process.env['HOME']?.trim() || homedir();
   const assignedMap = buildShellAssignedVarMap(collectCombinedShellAssignments(assignments, programs), process.env);
-  const rawBraceTokens =
-    rawCommand && rawCommand.includes('{') && rawCommand.includes('}')
-      ? [...new Set(rawCommand.trim().split(/\s+/).filter((tok) => tok.includes('{') && tok.includes('}')))]
-      : [];
-  // They come to the same for every program that starts in the same folder.
-  const lookedAtFrom = new Set<string>();
   for (const prog of programs) {
     if (prog.program !== 'rm') continue;
     const cwd = prog.cwd || defaultCwd;
@@ -529,14 +562,6 @@ export function hasCatastrophicRmInPrograms(
             )
           ) {
             hasRecursive = true;
-          }
-        }
-      }
-      if (hasRecursive && !lookedAtFrom.has(cwd)) {
-        lookedAtFrom.add(cwd);
-        for (const rawTok of rawBraceTokens) {
-          if (targetIsCatastrophicOrUnresolvableDynamic(rawTok, false, cwd, homeDir, assignedMap)) {
-            return true;
           }
         }
       }
@@ -632,9 +657,10 @@ function isRawBlockDeviceTarget(rawTarget: string, cwd: string): boolean {
       return false;
     }
   };
-  const braceRes = expandShellBraces(cleaned, 64);
+  const pattern = valuesOfPattern(cleaned, cwd, process.env['HOME']?.trim() || homedir(), (beginning) =>
+    beginning.startsWith('/dev/') || '/dev/'.startsWith(beginning));
   if (
-    braceRes.truncated
+    pattern.isUnclear
     && (cleaned.includes('/dev') || cleaned.includes('..') || cleaned.startsWith('{') || isDevDir(cwd))
   ) {
     return true;
@@ -651,7 +677,7 @@ function isRawBlockDeviceTarget(rawTarget: string, cwd: string): boolean {
     }
     return false;
   };
-  for (const variant of braceRes.values) {
+  for (const variant of pattern.values) {
     const lexicalTarget = resolve(cwd, variant);
     if (matchesBlockDevice(lexicalTarget)) return true;
     try {
@@ -1406,14 +1432,15 @@ export function hasCatastrophicSystemOpInPrograms(
             }
             const spExpanded = expandShellAssignedVars(cleaned, assignedMap, homeDir, cwd);
             for (const expVal of spExpanded.values) {
-              const braceRes = expandShellBraces(expVal, 64);
+              const pattern = valuesOfPattern(expVal, cwd, homeDir, (beginning) =>
+                [...CATASTROPHIC_FIND_SYSTEM_DIRS].some((dir) => withSlash(dir).startsWith(beginning)));
               if (
-                braceRes.truncated
+                pattern.isUnclear
                 && (expVal.startsWith('/') || expVal.startsWith('{') || expVal.includes('..') || CATASTROPHIC_FIND_SYSTEM_DIRS.has(resolve(cwd)))
               ) {
                 return 'deleting the files of the whole system, of a system folder or of your home folder (find)';
               }
-              for (const variant of braceRes.values) {
+              for (const variant of pattern.values) {
                 const resolvedSp = normalizeCandidatePath(variant, cwd, homeDir) ?? resolve(cwd, variant);
                 const normSp = resolvedSp.length > 1 ? resolvedSp.replace(/\/+$/, '') : resolvedSp;
                 let realSp = normSp;

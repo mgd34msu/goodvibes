@@ -1,9 +1,9 @@
-import { lastChars } from '@goodvibes/contracts';
 import type {
   GhosttyWasmRuntime,
   TerminalBackend,
   TerminalBackendCreateOptions,
   TerminalDisposable,
+  TerminalText,
   TerminalThemePalette,
 } from './terminal-backend.ts';
 
@@ -315,10 +315,12 @@ class GhosttyWasmTerminalBackend implements TerminalBackend {
     };
   }
 
-  extractRecentText(maxLines = 120, maxChars = 2400): string {
+  extractRecentText(maxLines: number): TerminalText {
     const runtimeLines = this.runtime.snapshotLines();
     const lines = runtimeLines.length > 0 ? runtimeLines : this.shadow.getLines();
-    return lastChars(lines.slice(-maxLines).join('\n').trim(), maxChars);
+    const end = lines.findLastIndex((line) => line.trim()) + 1;
+    const start = Math.max(0, end - maxLines);
+    return { text: lines.slice(start, end).join('\n'), linesBefore: start };
   }
 
   dispose(): void {

@@ -5,7 +5,7 @@
  */
 import { createHash } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
-import { appendFile, open } from 'node:fs/promises';
+import { appendFile, open, rm } from 'node:fs/promises';
 import { basename, dirname } from 'node:path';
 import { z } from 'zod';
 import {
@@ -17,12 +17,12 @@ import {
   QueuedMessageRecordSchema,
   SessionNoteSchema,
   SessionRecordSchema,
-  type MessageRecord,
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { parseLongJson } from '@goodvibes/driver-core';
 import { freeSpaceIn, Pace, roomForGrowing } from '@goodvibes/sandbox';
 import type { PackedHandoffRepository } from '@goodvibes/vcs-git';
+import { summariesOf } from './conversation-summary.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import {
   FileOfChatSchema,
@@ -33,9 +33,9 @@ import {
   type FileHere,
   type HandoffFolders,
 } from './handoff-folders.ts';
-import { collectSecurityStateForSession, toHandoffContextEdits } from './handoff-security.ts';
-import { pageRecordOf } from './mcp-pages.ts';
+import { chosenFor, ChosenSchema, collectSecurityStateForSession, toHandoffContextEdits } from './handoff-security.ts';
 import { filesOfPart, MovedPartSchema, partsToMove } from './model-conversation.ts';
+import { keptOfCalls, linesOfSummary, MovedSummarySchema } from './moved-summaries.ts';
 import { heldFilePath } from './seen-files.ts';
 
 const FORMAT = 'goodvibes-chat';
@@ -46,7 +46,7 @@ const FILE_PIECE_BYTES = 1536 * 1024;
 /** The notes about the move itself, which change while it goes on. They stay behind. */
 export const MOVE_NOTE = 'handoff_to_';
 
-const ChatSessionSchema = z.object({
+const ChatSessionSchema = ChosenSchema.extend({
   session: SessionRecordSchema,
   /** A reply of the session above it has started it. */
   isAgent: z.boolean().optional(),
@@ -80,16 +80,21 @@ export type ChatEnd = z.infer<typeof ChatEndSchema>;
 
 /** `of` is the place of the session in the first line. */
 const of = z.number().int().min(0);
+/** It is not in the chat any more, but left it for the summary that was said last. */
+const isLeft = z.boolean().optional();
 export const ChatEntrySchema = z.discriminatedUnion('kind', [
+  /** The summaries come before all else of a session, oldest first. */
+  z.object({ kind: z.literal('summary'), of, summary: MovedSummarySchema }),
   /** What a tool gave back. It comes before the message with the call. */
-  z.object({ kind: z.literal('output'), of, turnId: z.string(), callId: z.string(), text: z.string() }),
-  z.object({ kind: z.literal('message'), of, message: MessageRecordSchema }),
+  z.object({ kind: z.literal('output'), of, isLeft, turnId: z.string(), callId: z.string(), text: z.string() }),
+  z.object({ kind: z.literal('message'), of, isLeft, message: MessageRecordSchema }),
   z.object({
-    kind: z.literal('branch'), of, id: z.string(), branchId: z.string(), leafMessageId: z.string(), summary: z.string(), createdAt: z.number().int(),
+    kind: z.literal('branch'), of, isLeft, id: z.string(), branchId: z.string(), leafMessageId: z.string(), summary: z.string(), createdAt: z.number().int(),
   }),
-  z.object({ kind: z.literal('note'), of, note: SessionNoteSchema }),
+  z.object({ kind: z.literal('note'), of, isLeft, note: SessionNoteSchema }),
   z.object({ kind: z.literal('queued'), of, queued: QueuedMessageRecordSchema }),
-  z.object({ kind: z.literal('model'), of, part: MovedPartSchema }),
+  /** `seq`: its place among those of its turn, when it left the chat. */
+  z.object({ kind: z.literal('model'), of, isLeft, seq: z.number().int().min(0).optional(), part: MovedPartSchema }),
   /** The next piece of a file. */
   z.object({ kind: z.literal('file'), sha256: Sha256Schema, dataBase64: z.string() }),
   ChatEndSchema,
@@ -176,15 +181,31 @@ export interface WordsOfChat {
   readonly entry: (entry: ChatEntry) => Promise<ChatEntry>;
 }
 
-/**
- * Writes the lines of a chat to `path`, where nothing is yet. `isWhole` puts its files into them. Without `words`, the words
- * are as they are here: the model needs them on the other computer too, with the names, addresses and passwords in them.
- */
-export async function writeChat(
+interface HowWritten {
+  /** The files of the chat are in the lines as well. */
+  readonly isWhole: boolean;
+  /** Without them, the words are as they are here: the model needs them on the other computer too, with the names, addresses and passwords in them. */
+  readonly words?: WordsOfChat | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** Writes the lines of a chat to `path`, in the place of what is there. */
+export async function writeChat(daemon: DaemonContext, chat: ChatToWrite, path: string, how: HowWritten): Promise<WrittenChat> {
+  const summaries = (): string => chat.sessions.map(({ id }) => summariesOf(daemon.sink, id).map(({ snapshotId }) => snapshotId).join(' ')).join('\n');
+  for (;;) {
+    await rm(path, { force: true });
+    const before = summaries();
+    const written = await writeLines(daemon, chat, path, how);
+    // When messages have left it for a summary meanwhile, or come back into it, some of them may be missing in the lines.
+    if (summaries() === before) return written;
+  }
+}
+
+async function writeLines(
   daemon: DaemonContext,
   { sessions, folders, bundles, targetProjectId, warnings }: ChatToWrite,
   path: string,
-  { isWhole, words, signal }: { readonly isWhole: boolean; readonly words?: WordsOfChat | undefined; readonly signal?: AbortSignal | undefined },
+  { isWhole, words, signal }: HowWritten,
 ): Promise<WrittenChat> {
   const { sink, dataDir } = daemon;
   const writer = new LineWriter(path);
@@ -198,6 +219,7 @@ export async function writeChat(
       ...(sink.isAgentSession(session.id) ? { isAgent: true } : {}),
       contextEdits: toHandoffContextEdits(daemon.pendingContextEdits.get(session.id)),
       security: collectSecurityStateForSession(daemon, session.id),
+      ...chosenFor(daemon, session.id),
     })),
     folders,
     ...(targetProjectId ? { targetProjectId } : {}),
@@ -221,37 +243,37 @@ export async function writeChat(
   for (const [index, { id: sessionId }] of sessions.entries()) {
     const entry = async (written: ChatEntry): Promise<void> => {
       signal?.throwIfAborted();
+      if (written.kind === 'note' && written.note.id.startsWith(MOVE_NOTE)) return;
+      const attachments = written.kind === 'message' ? written.message.attachments : written.kind === 'queued' ? written.queued.attachments : undefined;
+      for (const { storedAs, name, sizeBytes } of attachments ?? []) if (storedAs !== undefined) goesAlong(sessionId, storedAs, name, sizeBytes);
+      if (written.kind === 'model') for (const hash of filesOfPart(written.part)) goesAlong(sessionId, hash);
       const line = words ? await words.entry(written) : written;
       await writer.write(line, line);
     };
+    for (const summary of summariesOf(sink, sessionId)) {
+      for await (const line of linesOfSummary(sink, summary, index)) await entry(line);
+    }
     const turnIds = new Set<string>();
     for (const messageId of sink.messageIds(sessionId)) {
       const message = sink.getMessage(messageId);
       if (!message) continue;
-      if (message.turnId !== undefined) turnIds.add(message.turnId);
-      for (const { callId, text } of outputsOf(daemon, message)) {
-        await entry({ kind: 'output', of: index, turnId: message.turnId!, callId, text });
+      const { turnId } = message;
+      if (turnId !== undefined) {
+        turnIds.add(turnId);
+        for (const kept of keptOfCalls(message)) {
+          for (const { callId, text } of sink.getToolOutputs(sessionId, turnId, [kept])) await entry({ kind: 'output', of: index, turnId, callId, text });
+        }
       }
-      for (const { storedAs, name, sizeBytes } of message.attachments ?? []) if (storedAs !== undefined) goesAlong(sessionId, storedAs, name, sizeBytes);
       await entry({ kind: 'message', of: index, message });
       if (index === 0) messageCount += 1;
     }
     for (const { id, branchId, leafMessageId, summary, createdAt } of sink.listBranchSummaries(sessionId)) {
       await entry({ kind: 'branch', of: index, id, branchId, leafMessageId, summary, createdAt });
     }
-    for (const note of sink.listNotes(sessionId)) {
-      if (!note.id.startsWith(MOVE_NOTE)) await entry({ kind: 'note', of: index, note });
-    }
+    for (const note of sink.listNotes(sessionId)) await entry({ kind: 'note', of: index, note });
     // What the program here goes on with by itself stays with it.
-    for (const queued of sink.listQueued(sessionId)) {
-      if (queued.ownTurn) continue;
-      for (const { storedAs, name, sizeBytes } of queued.attachments ?? []) if (storedAs !== undefined) goesAlong(sessionId, storedAs, name, sizeBytes);
-      await entry({ kind: 'queued', of: index, queued });
-    }
-    for (const part of partsToMove(sink, sessionId, turnIds)) {
-      for (const hash of filesOfPart(part)) goesAlong(sessionId, hash);
-      await entry({ kind: 'model', of: index, part });
-    }
+    for (const queued of sink.listQueued(sessionId)) if (!queued.ownTurn) await entry({ kind: 'queued', of: index, queued });
+    for (const part of partsToMove(sink, sessionId, turnIds)) await entry({ kind: 'model', of: index, part });
   }
 
   const said = [
@@ -286,13 +308,6 @@ export function movedRecord(daemon: DaemonContext, session: SessionRecord): Sess
     path: `[workspace]/${basename(root.path) || root.projectId || 'repo'}`,
   }));
   return { ...rest, ...(roots.length > 0 ? { workspaceRoots: roots } : {}) };
-}
-
-function* outputsOf(daemon: DaemonContext, { sessionId, turnId, tools }: MessageRecord): Generator<{ readonly callId: string; readonly text: string }> {
-  if (turnId === undefined) return;
-  for (const { callId, output, page } of tools ?? []) {
-    for (const kept of [...(output ? [callId] : []), ...(page ? [pageRecordOf(callId)] : [])]) yield* daemon.sink.getToolOutputs(sessionId, turnId, [kept]);
-  }
 }
 
 async function writeFileInto(writer: LineWriter, sha256: string, from: string, signal: AbortSignal | undefined): Promise<void> {

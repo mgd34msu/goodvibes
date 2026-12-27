@@ -13,6 +13,14 @@ import {
 import type { CliRunOptions } from './cmd-mcp.ts';
 import type { ReadyOnHost } from './default-host.ts';
 
+/** What the web app shows first at the same link. */
+const SCREEN_OF_ROUTE: ReadonlyMap<string, ParsedCliArgs['screen']> = new Map([
+  ['settings', 'settings'],
+  ['library', 'memory'],
+  ['personal', 'calendar'],
+  ['places', 'mcp'],
+]);
+
 async function handleEarlyCliCommandsLazy(input: {
   readonly parsed: ParsedCliArgs;
   readonly options: CliRunOptions;
@@ -168,7 +176,8 @@ async function handleEarlyCliCommandsLazy(input: {
         command: 'tui',
         prompt: undefined,
         ...(sessionMatch ? { resumeSessionId: sessionMatch[1]! } : {}),
-        agentPane: parsed.agentPane || route === 'work' || route === 'places',
+        agentPane: parsed.agentPane || route === 'work',
+        screen: SCREEN_OF_ROUTE.get(route),
       };
     } else {
       out(`The link leads to #/${route || 'chat'}. Run in a terminal, this command opens it.\n`);
@@ -194,6 +203,8 @@ export async function runCli(options: CliRunOptions): Promise<number> {
   if (parsed.parseError) {
     return emitUsageError(parsed.parseError, parsed.output, out, errOut);
   }
+  // Only a reply comes in pieces. Everything else is one answer.
+  if (parsed.output === 'stream-json' && parsed.command !== 'run') parsed = { ...parsed, output: 'json' };
 
   if (parsed.command === 'daemon' && !parsed.standalone && !options.standaloneDaemonOptions) {
     const { waitBehindAnother } = await import('../../../daemon/src/supervised.ts');

@@ -113,11 +113,20 @@ export interface BraceExpansionResult {
   readonly truncated: boolean;
 }
 
-/** With `leads`, only those items of a long sequence are looked for that begin with what it wants. */
+/** The numbers of `{1..300}`. */
+export interface NumberRange {
+  readonly count: number;
+  readonly item: (place: number) => string;
+  /** Whether it is one of them as it is written there. */
+  readonly has: (text: string) => boolean;
+}
+
+/** With `leads`, only those items of a long sequence are looked for that begin with what it wants. `choose` can take some of the numbers for all. */
 function expandBraceSequence(
   inner: string,
   maxResults: number,
   leads?: (item: string) => boolean,
+  choose?: (range: NumberRange) => readonly string[] | undefined,
 ): { readonly items: readonly string[]; readonly truncated: boolean } | null {
   const m = /^(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?$/.exec(inner);
   if (m) {
@@ -139,16 +148,19 @@ function expandBraceSequence(
       const val = start + k * dir * step;
       return val < 0 ? `-${String(-val).padStart(padWidth - 1, '0')}` : String(val).padStart(padWidth, '0');
     };
+    const has = (text: string): boolean => {
+      const k = (Number.parseInt(text, 10) - start) * dir / step;
+      return Number.isInteger(k) && k >= 0 && k < count && item(k) === text;
+    };
+    const chosen = choose?.({ count, item, has });
+    if (chosen) return { items: chosen, truncated: false };
     if (count > maxResults) {
       if (!leads) return { items: [], truncated: true };
       const items: string[] = [];
       let begun = [''];
       while (begun.length > 0) {
         begun = begun.flatMap((text) => [...text === '' ? '-0123456789' : '0123456789'].map((digit) => text + digit)).filter(leads);
-        for (const text of begun) {
-          const k = (Number.parseInt(text, 10) - start) * dir / step;
-          if (Number.isInteger(k) && k >= 0 && k < count && item(k) === text) items.push(text);
-        }
+        for (const text of begun) if (has(text)) items.push(text);
         if (begun.length > maxResults || items.length > maxResults) return { items: [], truncated: true };
       }
       return { items, truncated: false };
@@ -181,6 +193,7 @@ function expandBraceSequence(
  * Sets `truncated: true` when expansion exceeds `maxResults`.
  * With `leads` it gives only the values that are asked for, however many others there are: it is given the beginning of a value,
  * up to a brace or to the end, and says whether one that is wanted can begin like that.
+ * `choose` is given each range of numbers, with what stands before it and behind it, and can take some of them for all.
  */
 export function expandShellBraces(
   input: string,
@@ -189,6 +202,7 @@ export function expandShellBraces(
     readonly skipDollarBraces?: boolean | undefined;
     readonly quoteAware?: boolean | undefined;
     readonly leads?: ((beginning: string) => boolean) | undefined;
+    readonly choose?: ((range: NumberRange, front: string, back: string) => readonly string[] | undefined) | undefined;
   },
 ): BraceExpansionResult {
   if (!input.includes('{') || !input.includes('}')) {
@@ -197,9 +211,10 @@ export function expandShellBraces(
   const skipDollarBraces = options?.skipDollarBraces ?? true;
   const quoteAware = options?.quoteAware ?? false;
   const leads = options?.leads;
+  const choose = options?.choose;
   let truncated = false;
   let scanSteps = 0;
-  const maxScanSteps = Math.max(16_384, input.length * 8);
+  const maxScanSteps = Math.max(16_384, input.length * 8, maxResults * 256);
   const skipQuotedOrExpansion = (text: string, idx: number): number => {
     const ch = text[idx]!;
     if (ch === '\\' && idx + 1 < text.length) return idx + 2;
@@ -324,7 +339,12 @@ export function expandShellBraces(
       if (parts.length > 1) {
         alternatives = leads ? parts.filter((part) => leads(prefix + part.split('{', 1)[0]!)) : parts;
       } else {
-        const seq = expandBraceSequence(parts[0] ?? '', maxResults, leads && ((item) => leads(prefix + item)));
+        const seq = expandBraceSequence(
+          parts[0] ?? '',
+          maxResults,
+          leads && ((item) => leads(prefix + item)),
+          choose && ((range) => choose(range, prefix, text.slice(j + 1))),
+        );
         if (seq) {
           if (seq.truncated) {
             truncated = true;

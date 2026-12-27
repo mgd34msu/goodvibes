@@ -602,12 +602,16 @@ export function keptIn(home: string): string | null {
   return root ? join(dirname(root), 'git-identity') : null;
 }
 
+type KeptFiles = ReadonlyArray<readonly [path: string, content: string | Uint8Array | (() => Uint8Array), mode?: number]>;
+
 /** A folder with these files that stays for later. The name is another one for every other content. */
-export function keptFolder(
-  home: string, name: string, files: ReadonlyArray<readonly [path: string, content: string | Uint8Array | (() => Uint8Array), mode?: number]>,
-): string | null {
+export function keptFolder(home: string, name: string, files: KeptFiles): string | null {
   const all = keptIn(home);
-  if (all === null) return null;
+  return all === null ? null : folderWith(all, name, files);
+}
+
+/** The same in the folder `all`. */
+export function folderWith(all: string, name: string, files: KeptFiles): string | null {
   const folder = join(all, name);
   const isThere = (): boolean => files.every(([path]) => existsSync(join(folder, path)));
   if (isThere()) return folder;

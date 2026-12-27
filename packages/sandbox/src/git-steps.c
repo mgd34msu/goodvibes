@@ -4,107 +4,25 @@
  * anything. When the system refuses one of the six calls for that, this asks GoodVibes, which goes by the name and does it.
  * When it says no, or doesn't answer, Git gets the error it would have had.
  *
- * It takes nothing from the C library but the environment and `errno`, so one file is right for all of them. clang and lld
- * 22.1.8 make the same two files that lie beside this one, in whatever folder. In this one:
- *
- *   clang --target=x86_64-linux-gnu -Os -ffreestanding -fno-stack-protector -fomit-frame-pointer \
- *     -fno-asynchronous-unwind-tables -fno-ident -fvisibility=hidden -fPIC -shared -nostdlib -fuse-ld=lld \
- *     -Wl,--build-id=none -Wl,-z,noexecstack -Wl,-s -o git-steps-x64.so git-steps.c
- *
- * and the same with `--target=aarch64-linux-gnu -mno-outline-atomics` and `-o git-steps-arm64.so`.
- *
  * In the environment, GV_STEPS names the folder with the named pipe `ask`, where the pipe for each answer is made as well.
  * A new file can only be opened by a second name, in a folder where the command may write, and so can one that is there
  * already. A link with the name of the question leads to it. GV_STEPS and this library are taken out of the environment
  * before Git starts, and only a Git that it starts itself gets them again.
  */
-typedef unsigned long size;
+#include "preloaded.h"
 
-enum { NOT_ALLOWED = 1, INTERRUPTED = 4, FULL = 11, NO_ACCESS = 13, OTHER_DRIVE = 18, READ_ONLY = 30 };
 /* The answers besides the errors of the system, which end at 254 here. */
 enum { DONE = 0, NO = 255 };
-enum { HERE = -100, MOST = 4096 };
-/* The same on both kinds of processor. */
-enum { ONLY_WRITE = 1, BOTH = 2, MAKE = 0100, IF_NEW = 0200, NO_WAIT = 04000, NOT_FOR_OTHERS = 02000000, ONLY_PLACE = 010000000, A_FOLDER = 0x200, A_PIPE = 010000 };
 
-#if defined(__x86_64__)
-enum {
-  READ = 0, WRITE = 1, CLOSE = 3, GETPID = 39, EXECVE = 59, UMASK = 95, OPENAT = 257, MKDIRAT = 258, MKNODAT = 259, UNLINKAT = 263, RENAMEAT = 264,
-  SYMLINKAT = 266, READLINKAT = 267, PPOLL = 271,
-};
-static long call(long n, long a, long b, long c, long d, long e) {
-  long r;
-  register long r10 __asm__("r10") = d;
-  register long r8 __asm__("r8") = e;
-  __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8) : "rcx", "r11", "memory");
-  return r;
-}
-#elif defined(__aarch64__)
-enum {
-  READ = 63, WRITE = 64, CLOSE = 57, GETPID = 172, EXECVE = 221, UMASK = 166, OPENAT = 56, MKDIRAT = 34, MKNODAT = 33, UNLINKAT = 35, RENAMEAT = 38,
-  SYMLINKAT = 36, READLINKAT = 78, PPOLL = 73,
-};
-static long call(long n, long a, long b, long c, long d, long e) {
-  register long x8 __asm__("x8") = n;
-  register long x0 __asm__("x0") = a;
-  register long x1 __asm__("x1") = b;
-  register long x2 __asm__("x2") = c;
-  register long x3 __asm__("x3") = d;
-  register long x4 __asm__("x4") = e;
-  __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory");
-  return x0;
-}
-#endif
-
-extern int *__errno_location(void);
-extern char **environ;
-
-/* From the environment: the folder, and the path of this library. */
-static const char *steps, *own;
+/* The folder, from the environment. */
+static const char *steps;
 static unsigned count;
 
-/* What follows `start` in `text`, or null. */
-static char *after(char *text, const char *start) {
-  for (; *start; start++, text++) if (*text != *start) return 0;
-  return text;
-}
-
-/* Before anything of Git runs. Not every C library has set `environ` by then, and not every one gives the third value. */
+/* Before anything of Git runs. */
 __attribute__((constructor)) static void begin(int unused, char **unused_too, char **given) {
   (void)unused;
   (void)unused_too;
-  char **from = environ ? environ : given, **to = from;
-  for (; *from; from++) {
-    char *value;
-    if ((value = after(*from, "GV_STEPS="))) { steps = value; continue; }
-    if ((value = after(*from, "LD_PRELOAD="))) {
-      /* This library comes last. What stands before it is the person's. */
-      own = value;
-      for (char *at = value; *at; at++) if (*at == ':') own = at + 1;
-      if (own == value) continue;
-      *(char *)(own - 1) = 0;
-    }
-    *to++ = *from;
-  }
-  *to = 0;
-}
-
-static size add(char *to, size at, const char *text) {
-  for (; at < MOST && *text; text++) to[at++] = *text;
-  return at;
-}
-
-static size add_number(char *to, size at, unsigned long number) {
-  char digits[20];
-  int n = 0;
-  do digits[n++] = '0' + number % 10; while (number /= 10);
-  while (n && at < MOST) to[at++] = digits[--n];
-  return at;
-}
-
-static size end(char *to, size at) {
-  if (at < MOST) to[at++] = 0;
-  return at;
+  take_out(given, "GV_STEPS=", &steps);
 }
 
 /* `<process>-<number>`, which no other call has. */
@@ -200,12 +118,6 @@ static long ask(const char *what, unsigned number, unsigned mode, const char *fi
   return answer;
 }
 
-static int finish(long result) {
-  if (result >= 0) return (int)result;
-  *__errno_location() = (int)-result;
-  return -1;
-}
-
 static int is_refused(long result) { return result == -NO_ACCESS || result == -NOT_ALLOWED || result == -READ_ONLY; }
 
 static unsigned next(void) { return __atomic_add_fetch(&count, 1, __ATOMIC_RELAXED); }
@@ -235,8 +147,6 @@ static int open_at(const char *path, int flags, unsigned mode) {
   call(UNLINKAT, HERE, (long)second, 0, 0, 0);
   return finish(fd);
 }
-
-#define SHOWN __attribute__((visibility("default")))
 
 SHOWN int open(const char *path, int flags, unsigned mode) { return open_at(path, flags, mode); }
 SHOWN int open64(const char *path, int flags, unsigned mode) { return open_at(path, flags, mode); }

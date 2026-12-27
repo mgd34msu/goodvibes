@@ -26,8 +26,8 @@ interface Trouble {
 
 export function PreviewFromElsewhere({ client, at, url, title, viewportMode, isConnected, reloads, onShown, onOpenWayIn }: {
   readonly client: GoodVibesClient;
-  /** Where the app reaches GoodVibes. */
-  readonly at: string;
+  /** Where the app reaches GoodVibes. The desktop app doesn't say it: there the page comes to a port of this computer. */
+  readonly at?: string | undefined;
   /** The page as the other computer names it. */
   readonly url: string;
   readonly title: string;
@@ -50,15 +50,23 @@ export function PreviewFromElsewhere({ client, at, url, title, viewportMode, isC
   const frame = useRef<HTMLIFrameElement>(null);
   const work = useRef<AbortController>(undefined);
   const letInAt = useRef(-Infinity);
-  /** Without a `path` a page that is there stays as it is. Only what the person has pressed may ask for the passkey. */
-  const open = useStableCallback((path?: string, isPressed: boolean = false): void => {
+  const shows = useRef<AbortController>(undefined);
+  /**
+   * Without a `path` a page that is there stays as it is. Only what the person has pressed may ask for the passkey. With a new
+   * connection GoodVibes may have been started again, and then it knows nothing of what was tried before.
+   */
+  const open = useStableCallback((path?: string, isPressed: boolean = false, isNewConnection: boolean = false): void => {
     // What was pressed may be waiting for the passkey.
     if (isBusy && !isPressed) return;
     work.current?.abort();
     const { signal } = work.current = new AbortController();
     setBusy(isPressed);
-    const failed = trouble?.why instanceof PreviewNotReachedError ? trouble.why : undefined;
-    letIn(client, isPressed ? client : unwrapStepUpRawClient(client), server, at, failed, isPressed, signal).then((opened) => {
+    const failed = !isNewConnection && trouble?.why instanceof PreviewNotReachedError ? trouble.why : undefined;
+    const from = isPressed ? client : unwrapStepUpRawClient(client);
+    const { signal: end } = shows.current!;
+    const letting = at !== undefined ? letIn(client, from, server, { at }, failed, isPressed, signal)
+      : import('../lib/preview-ports.ts').then(({ letInHere }) => letInHere(client, from, server, failed, isPressed, signal, end));
+    letting.then((opened) => {
       const { address } = opened;
       noteName(opened);
       letInAt.current = performance.now();
@@ -75,7 +83,11 @@ export function PreviewFromElsewhere({ client, at, url, title, viewportMode, isC
   });
 
   useEffect(() => {
-    if (isConnected) open();
+    const end = shows.current = new AbortController();
+    return () => end.abort();
+  }, [client]);
+  useEffect(() => {
+    if (isConnected) open(undefined, false, true);
   }, [client, at, isConnected]);
   useEffect(() => () => {
     work.current?.abort();
@@ -134,7 +146,8 @@ function PreviewTrouble({ why, address, isOff, onTryAgain, onOpenWayIn }: {
   const notReached = why instanceof PreviewNotReachedError ? why.opened : undefined;
   const isOverName = notReached?.atCloudflare !== undefined;
   const isWithoutHttps = isRefused(why, 'NEEDS_HTTPS');
-  const canUseTailscale = isWithoutHttps || (notReached && !isOverName);
+  const isOverApp = notReached?.pipe !== undefined;
+  const canUseTailscale = isWithoutHttps || (notReached && !isOverName && !isOverApp);
   const canUseCloudflare = isWithoutHttps || isRefused(why, 'NO_NAME_AT_CLOUDFLARE') || (isOverName && !asks);
   return (
     <div className="gv-card" role="status" style={{ display: 'grid', gap: 8 }}>
@@ -149,6 +162,11 @@ function PreviewTrouble({ why, address, isOff, onTryAgain, onOpenWayIn }: {
             <>
               <strong>{errMsg(why)}</strong>
               <div>A name that was just added can take some minutes until it is known everywhere. The preview opens by itself then. “Try Again” also checks what is set up for the name at Cloudflare.</div>
+            </>
+          ) : isOverApp ? (
+            <>
+              <strong>{errMsg(why)}</strong>
+              <div>The preview comes over the same connection as the chats, and opens by itself as soon as that one works again.</div>
             </>
           ) : notReached ? (
             <>

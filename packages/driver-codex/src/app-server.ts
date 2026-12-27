@@ -1,7 +1,15 @@
 /** The connection to one `codex app-server`: JSON-RPC over its pipes, a message to a line, both ways. */
-import { firstChars, unrefTimer } from '@goodvibes/contracts';
+import { firstChars, programEnded, saidLast, unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { createStderrRingBuffer, drainStream, NdjsonLineBuffer, readJsonLine, tooLargeText } from '@goodvibes/driver-core';
+import {
+  createStderrRingBuffer,
+  drainStream,
+  lastWordsRead,
+  NdjsonLineBuffer,
+  readJsonLine,
+  SHORT_TAIL_CHARS,
+  tooLargeText,
+} from '@goodvibes/driver-core';
 import { TooLargeError, type TooLargeMessage } from '@goodvibes/sandbox';
 import { record, type Fields } from './fields.ts';
 
@@ -67,13 +75,14 @@ export class CodexAppServer {
   private readonly waiting = new Map<number, WaitingRequest>();
   private readonly closing = new AbortController();
   private readonly errorOutput = createStderrRingBuffer();
+  private readonly errorOutputRead: Promise<void>;
   private readonly reading: Promise<void>;
 
   constructor(
     private readonly program: CodexSubprocessLike,
     private readonly listener?: CodexListener,
   ) {
-    void drainStream(program.stderr, this.errorOutput, this.closing.signal);
+    this.errorOutputRead = drainStream(program.stderr, this.errorOutput, this.closing.signal);
     this.reading = this.read();
   }
 
@@ -125,9 +134,13 @@ export class CodexAppServer {
   }
 
   /** Why nothing can be asked any more, with what Codex last printed. */
-  endedError(what = 'Codex disconnected'): Error {
-    const printed = this.errorOutput.tail();
-    return new Error(printed ? `${what} (${printed})` : what);
+  endedError(): Error {
+    return new Error(programEnded('Codex', this.errorOutput.tail()));
+  }
+
+  /** The same for a sign-in, whose errors are short. */
+  endedInSignIn(): Error {
+    return new Error(`Codex ended before the sign-in was finished. ${saidLast(this.errorOutput.tail(SHORT_TAIL_CHARS))}`);
   }
 
   /** Reads no further; resolves when nothing of the connection is left. The program itself goes on. */
@@ -138,13 +151,7 @@ export class CodexAppServer {
 
   private send(message: Fields): void {
     if (this.hasEnded) throw this.endedError();
-    try {
-      this.program.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
-    } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      this.errorOutput.append(`stdin write failed: ${error.message}`);
-      throw error;
-    }
+    this.program.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
   }
 
   private async read(): Promise<void> {
@@ -171,6 +178,7 @@ export class CodexAppServer {
       signal.removeEventListener('abort', cancel);
       await cancel();
       reader.releaseLock();
+      await lastWordsRead(this.errorOutputRead);
       this.closing.abort();
       for (const { reject, timer } of this.waiting.values()) {
         clearTimeout(timer);

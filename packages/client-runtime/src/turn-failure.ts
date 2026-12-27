@@ -1,7 +1,7 @@
 /** What a failed reply is about, and what can be done about it: the same in every app. */
 import { failureInWords, firstChars, saysKeyNotGiven, saysNoKeyYet, saysNoProvider, saysNothingFitted, saysStoppedByRules, saysToolsFailed } from '@goodvibes/contracts';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
-import { endedForSignIn } from '@goodvibes/contracts/programs';
+import { endedForSignIn, endedProgram } from '@goodvibes/contracts/programs';
 
 export type TurnFailureCategory =
   | 'auth'
@@ -25,6 +25,10 @@ export interface ClassifiedTurnFailure {
 }
 
 const MAX_CLASSIFY_CHARS = 8192;
+/** More than this of what a program said is only in the details. */
+const MAX_SAID_CHARS = 200;
+const ASKS_FOR_SIGN_IN = /\b(unauthorized|refused the (?:key|sign-in)|invalid[_\s-]?api[_\s-]?key|api key not valid|authentication|not logged in|oauth|token expired|missing\b[^\n]{0,80}api[_\s-]?key)\b/;
+const REFUSED_BY_NUMBER = /\b(401|403)\b/;
 
 export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
   const text = failureInWords(rawError.trim()) || 'No reason was given.';
@@ -69,7 +73,22 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
     };
   }
 
-  // Before the words below: the reason of the last tool says nothing about the model.
+  // Before the words below: what a program said last can hold any of them.
+  const program = endedProgram(beginning);
+  if (program !== undefined) {
+    const said = text.slice(`${program} has ended. `.length);
+    return {
+      category: 'unknown',
+      title: `${program} has ended`,
+      guidance: `Try again, and GoodVibes starts it again. ${said.includes('\n') || said.length > MAX_SAID_CHARS ? 'What it said last is in the details.' : said}`,
+      rawDetail: text,
+      canRetry: true,
+      canSwitchModel: true,
+      canSignIn: ASKS_FOR_SIGN_IN.test(lower) || REFUSED_BY_NUMBER.test(lower),
+    };
+  }
+
+  // The same: the reason of the last tool says nothing about the model.
   if (saysToolsFailed(text)) {
     return {
       category: 'unknown',
@@ -146,8 +165,8 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
   }
 
   if (
-    /\b(unauthorized|refused the (?:key|sign-in)|invalid[_\s-]?api[_\s-]?key|api key not valid|authentication|not logged in|oauth|token expired|missing\b[^\n]{0,80}api[_\s-]?key)\b/.test(lower)
-    || (!isRequestRefused && /\b(401|403)\b/.test(lower))
+    ASKS_FOR_SIGN_IN.test(lower)
+    || (!isRequestRefused && REFUSED_BY_NUMBER.test(lower))
   ) {
     return {
       category: 'auth',

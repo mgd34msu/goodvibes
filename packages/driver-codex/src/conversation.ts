@@ -662,7 +662,7 @@ export class CodexConversation implements DriverSession {
     const gone = stopChildGracefully(this.input.program, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: 5_000 }).catch(() => {});
     const { turn } = this;
     if (turn?.stopping) void gone.then(() => { this.settle(turn, turn.stopping?.as ?? 'cancelled'); });
-    else if (turn) this.settle(turn, this.server.endedError('Codex ended while it was replying'));
+    else if (turn) this.settle(turn, this.server.endedError());
   }
 
   // --- Between and beside messages ---------------------------------------------------------------

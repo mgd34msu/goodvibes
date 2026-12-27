@@ -173,6 +173,16 @@ export function useReadingByItself(
   }, [client, isConnected, changes, shown]);
 }
 
+/** Tells the page around a tab that the part it reads is switched off. */
+export function useModuleOff(reading: Reading | undefined, onModuleOff: () => void): void {
+  /** What the tab held when it was opened. The part may have been switched on since, and is read again anyway. */
+  const atOpening = useRef<Reading>(undefined);
+  useEffect(() => { atOpening.current = reading; }, []);
+  useEffect(() => {
+    if (reading?.isOff && reading !== atOpening.current) onModuleOff();
+  }, [reading]);
+}
+
 export interface ListReading<T, A = undefined> {
   readonly list: PagedList<T, A>;
   readonly reading: Reading | undefined;
@@ -194,6 +204,8 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
   ) => Promise<{ readonly items: readonly T[]; readonly total: number; readonly about?: A | undefined }>,
   /** The person opened this very list with a press, so the first reading may ask for the passkey. */
   isOpenedByPress = false,
+  /** Whether all that has changed was changed on this page, which put it into the list. Nothing is said then when only the passkey is missing. */
+  isAllShown?: () => Promise<boolean>,
 ): ListReading<T, A> {
   const [reading, setReading] = useState<Reading>();
   const now = useRef({
@@ -206,6 +218,8 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
     isAsked: false,
     /** Asks for the passkey where it is needed. */
     asker: undefined as Asker | undefined,
+    /** This list was refused without the passkey. */
+    isLocked: false,
     /** Something changed since the person asked. */
     isDue: false,
     byItself: undefined as Promise<unknown> | undefined,
@@ -220,13 +234,21 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
       return answer;
     },
     // What is typed is looked for by itself, and more of the list is read when its end comes into view.
-    (err) => setReading((before) => {
-      if (!isStepUpRequiredError(err) || !before?.isShown) return readingAfter(before, err, false);
-      return { isShown: true, waits: list.query.trim() !== list.shownQuery ? 'search' : 'more' };
-    }),
+    (err) => {
+      now.isLocked ||= isStepUpRequiredError(err);
+      setReading((before) => {
+        if (!isStepUpRequiredError(err) || !before?.isShown) return readingAfter(before, err, false);
+        if (list.query.trim() !== list.shownQuery) return { isShown: true, waits: 'search' };
+        // The press that brings what has changed brings the rest too
+        return before.waits && before.waits !== 'search' ? before : { isShown: true, waits: 'more' };
+      });
+    },
+    () => now.asker !== undefined && now.isLocked,
   );
 
-  const read = async ({ isByPerson = false, isChanged = false }: WhyRead, start?: () => Promise<boolean>): Promise<boolean> => {
+  const read = async (
+    { isByPerson = false, isChanged = false }: WhyRead, start?: () => Promise<boolean>, again = list.reload,
+  ): Promise<boolean> => {
     if (now.isAsked && !start) {
       now.isDue ||= isChanged;
       return false;
@@ -237,15 +259,20 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
     // The list is read once at a time, and the refusal of the one before must not become the answer to the press.
     if (isByPerson && !start) await byItself?.catch(() => {});
     if (turn !== now.turn) return false;
-    now.asker = isByPerson && client ? askingInTurn(client, () => { now.isDue = false; }) : undefined;
-    const reload = (start ?? list.reload)();
+    now.asker = isByPerson && client ? askingInTurn(client, () => {
+      now.isDue = false;
+      now.isLocked = true;
+    }) : undefined;
+    const reload = (start ?? again)();
     if (!isByPerson) now.byItself = reload;
     let hasWorked = true;
     try {
       await reload;
     } catch (err) {
       hasWorked = false;
-      if (turn === now.turn) setReading((before) => readingAfter(before, err, isChanged));
+      now.isLocked ||= isStepUpRequiredError(err);
+      const isKnown = isChanged && !isByPerson && isPasskeyMissing(err) && await isAllShown?.() === true;
+      if (turn === now.turn) setReading((before) => (isKnown && before ? before : readingAfter(before, err, isChanged)));
     }
     if (!isByPerson || turn !== now.turn) return hasWorked;
     now.isAsked = false;
@@ -266,6 +293,7 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
       now.isOpening = false;
       now.isAsked = false;
       now.asker = undefined;
+      now.isLocked = false;
       now.isDue = false;
       now.byItself = undefined;
       setReading(undefined);
@@ -276,5 +304,17 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
     void read({ isByPerson, isChanged });
   }, [client, isConnected, changes]);
 
-  return { list, reading, load: (why = { isByPerson: true }, start?) => read(why, start) };
+  /** What is shown is known to be right, so a press at its end needs only what follows. */
+  const isCurrent = reading?.problem === undefined && (reading?.waits === undefined || reading.waits === 'more');
+  return {
+    list: {
+      ...list,
+      loadMore: (isByPerson = false) => {
+        if (isByPerson) void read({ isByPerson }, undefined, isCurrent ? list.readOn : list.reload);
+        else list.loadMore();
+      },
+    },
+    reading,
+    load: (why = { isByPerson: true }, start?) => read(why, start),
+  };
 }

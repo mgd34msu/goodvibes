@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { HookRunWatcher, PluginLog, RiskClass } from '@goodvibes/contracts';
 import { doneOrAborted, inferProviderFamily } from '@goodvibes/driver-core';
 import {
@@ -182,6 +182,12 @@ function extractModelNamespacePrefix(raw: string): string | undefined {
   const colonIdx = trimmed.indexOf(':');
   if (colonIdx > 0) return trimmed.slice(0, colonIdx).toLowerCase();
   return undefined;
+}
+
+/** The folder with the files of a plugin's skill, whose text is at `path` in the plugin. In `skills` itself lie the folders of all of them. */
+function ownFolderOf(installDir: string, path: string): string | undefined {
+  const folder = dirname(path);
+  return /^SKILL\.md$/i.test(basename(path)) && folder !== 'skills' ? join(installDir, folder) : undefined;
 }
 
 export interface DaemonPluginSurfacesSnapshot {
@@ -977,6 +983,7 @@ export class DaemonPluginHost {
       body: skill.content,
       reviewState: (autoApprove ? 'approved' : 'draft') as 'approved' | 'draft',
       enabled: autoApprove,
+      folder: ownFolderOf(bundle.installDir, skill.path),
     }));
     // Atomically reconcile owned DB skills: user-installed enabled bundles ('trusted' and 'limited')
     // are approved & enabled immediately while quarantined 'untrusted' bundles stay 'draft'/disabled,

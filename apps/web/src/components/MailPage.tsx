@@ -26,7 +26,7 @@ import { mailRemarks, sendingRemark, type MailState } from '@goodvibes/contracts
 import { fileAtHand } from '../lib/file-at-hand.ts';
 import { filesOfMails, mailInWork, useMailFiles } from '../lib/mail-files.ts';
 import { placeBefore, useKeptPlace, usePlaceState } from '../lib/page-place.ts';
-import { isRead as isKnown, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isRead as isKnown, useListReading, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpRequiredError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { unsentMail, unsentMailIds } from '../lib/unsent-mail.ts';
@@ -198,9 +198,7 @@ export function MailPage(props: {
       return { items: messages, total, about: { folder: from, missing } };
     },
   );
-  useEffect(() => {
-    if (reading?.isOff) props.onModuleOff();
-  }, [reading?.isOff]);
+  useModuleOff(reading, props.onModuleOff);
   const folder = mails.about === undefined || reading?.problem !== undefined || reading?.waits ? chosen : mails.about.folder;
   const isRead = mails.about?.folder === folder;
   const missing = isRead ? mails.about?.missing : undefined;

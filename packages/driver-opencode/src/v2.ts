@@ -290,6 +290,8 @@ export interface OpenCodeV2SessionInput {
   readonly choices: OpenCodeChoices;
   readonly commands: () => readonly DriverCommand[] | undefined;
   readonly loadCommands: () => Promise<readonly DriverCommand[]>;
+  readonly hasServerExited: () => boolean;
+  /** Aborted when it has exited and what it said last has been read. */
   readonly serverExited: AbortSignal;
   /** Throws, with what the server last printed, when it ended by itself. */
   readonly assertServerAlive: () => void;
@@ -484,7 +486,7 @@ class OpenCodeV2Conversation implements DriverSession {
   }
 
   isAlive(): boolean {
-    return !this.isClosed && !this.input.serverExited.aborted;
+    return !this.isClosed && !this.input.hasServerExited();
   }
 
   resumeState(): DriverResumeState {

@@ -21,13 +21,15 @@ import {
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
 import { lazy, loadPart, whenIdle } from './lib/lazy-part.ts';
 import { hasOpenModal } from './lib/modal-stack-state.ts';
+import type { Renamed } from './lib/new-names.ts';
+import { messageField } from './lib/notice-place.ts';
 import { forgetPlace, pageBefore, placeBefore, usePlaceState } from './lib/page-place.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from './lib/permission-mode-guard.ts';
 import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui-state.ts';
 import { resolvePushHostScope } from './lib/push-scope.ts';
 import { hasDestination, mayDoEverything } from './lib/rights.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
-import { isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
+import { isInputMethodKey, isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
 import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
 import { keepShareSignIn, setSharePageState, sharePageState } from './lib/share-page.ts';
 import { sayWhatIsShown } from './lib/shown-here.ts';
@@ -358,10 +360,6 @@ export function App() {
     readonly preservedWorktrees?: readonly PreservedWorktreeSummary[] | undefined;
   } | null>(null);
   const [confirmYoloPending, setConfirmYoloPending] = useState<null | 'autonomy' | 'permission-mode'>(null);
-  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
-  const [renameText, setRenameText] = useState('');
-  const renameTextRef = useRef(renameText);
-  renameTextRef.current = renameText;
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [workspaceTrustPrompt, setWorkspaceTrustPrompt] = useState<{
     readonly path: string;
@@ -444,8 +442,6 @@ export function App() {
       return null;
     });
     setReasoningEffort('medium');
-    setRenamingSessionId(null);
-    setRenameText('');
     if (opts.isInitialBootstrapConnect) {
       restorePluginUiState(opts.envId);
     } else {
@@ -457,8 +453,6 @@ export function App() {
     setConfirmDeleteId(null);
     setPreservedWorktreeConfirm(null);
     setConfirmYoloPending(null);
-    setRenamingSessionId(null);
-    setRenameText('');
     // A page that was just loaded again also comes here, when it is connected over a relay.
     setActiveSessionId(placeBefore('chat'));
     setSelectedProjectId(placeBefore('chats.project') ?? 'all');
@@ -476,8 +470,6 @@ export function App() {
     setConfirmYoloPending(null);
     setConfirmDenyApproval(null);
     setReasoningEffort('medium');
-    setRenamingSessionId(null);
-    setRenameText('');
     setActiveSessionId(undefined);
     setSelectedProjectId('all');
     setFocusApprovalId(undefined);
@@ -503,7 +495,6 @@ export function App() {
     setConfirmYoloPending(null);
     setConfirmDenyApproval(null);
     setReasoningEffort('medium');
-    setRenamingSessionId(null);
     setActiveSessionId(undefined);
     setSelectedProjectId('all');
     setFilterText('');
@@ -1346,9 +1337,13 @@ export function App() {
         ) {
           return;
         }
-        if (renamingSessionId !== null || inInput) return;
+        // In the message box, an open list or a suggestion takes the key before it gets here.
+        if (inInput && e.target !== messageField()) return;
         if (document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"], .gv-modal-backdrop')) return;
-        if (destination === 'chat' && activeSession?.status === 'running' && activeSessionId) {
+        // A second stop ends the program at once, so a key that is held down stops only once.
+        if (e.repeat || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || isInputMethodKey({ nativeEvent: e })) return;
+        const isAnswering = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
+        if (destination === 'chat' && isAnswering && activeSessionId) {
           void callWithStepUp('turn.cancel', { sessionId: activeSessionId }).catch((err) => {
             if (!isStepUpCancelledError(err)) notify(errMsg(err), 'error');
           });
@@ -1357,7 +1352,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, openSettingsTab, paletteOpen, pluginQuestion, preservedWorktreeConfirm, renamingSessionId, settingsOpen, sharePasscodePrompt, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
+  }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, openSettingsTab, paletteOpen, pluginQuestion, preservedWorktreeConfirm, settingsOpen, sharePasscodePrompt, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
 
   const paletteContext: AppPaletteContext = useMemo(() => ({
     rights,
@@ -1404,22 +1399,19 @@ export function App() {
       : [];
   });
 
-  const handleCommitRename = useCallback(async (sessionId: string): Promise<void> => {
+  const handleRename = useCallback(async (sessionId: string, title: string): Promise<Renamed> => {
+    // Deleted while its name was typed, or on the computer that was shown before.
+    if (!clientRef.current?.getState().sessions.some(({ id }) => id === sessionId)) return 'failed';
     const reqEpoch = hostEpochRef.current;
-    const nextTitle = renameText.trim();
     try {
-      await callWithStepUp('session.update', { sessionId, title: nextTitle });
+      await callWithStepUp('session.update', { sessionId, title });
+      return 'saved';
     } catch (err) {
-      if (hostEpochRef.current !== reqEpoch) return;
-      if (!isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-      // The new title is still typed there. The field takes the focus, so it stays closed while something else is being written.
-      if (!isEditableKeyTarget(document.activeElement)) setRenamingSessionId((now) => now ?? sessionId);
-      return;
+      if (isStepUpCancelledError(err)) return 'not confirmed';
+      if (hostEpochRef.current === reqEpoch) notify(errMsg(err), 'error');
+      return 'failed';
     }
-    if (hostEpochRef.current === reqEpoch && renameTextRef.current === renameText) {
-      setRenamingSessionId((prev) => (prev === sessionId ? null : prev));
-    }
-  }, [callWithStepUp, notify, renameText]);
+  }, [callWithStepUp, notify]);
 
   const handleRespondPluginPrompt = useCallback(async (resp: {
     readonly promptId: string;
@@ -1575,15 +1567,7 @@ export function App() {
             filteredSessions={filteredSessions}
             secretPrompts={pendingSecretPrompts}
             activeSessionId={activeSessionId}
-            renamingSessionId={renamingSessionId}
-            renameText={renameText}
-            onChangeRenameText={setRenameText}
-            onStartRename={(id, title) => {
-              setRenamingSessionId(id);
-              setRenameText(title);
-            }}
-            onCommitRename={handleCommitRename}
-            onCancelRename={() => setRenamingSessionId(null)}
+            onRename={handleRename}
             onSelectSession={(id) => {
               setActiveSessionId(id);
               navigate('chat');

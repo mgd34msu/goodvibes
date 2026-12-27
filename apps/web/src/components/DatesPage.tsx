@@ -1,5 +1,5 @@
 /** Dates to remember, the gifts there were for them, and plans. */
-import { useEffect, useState, type RefObject } from 'react';
+import { useState, type RefObject } from 'react';
 import { Trash2 } from 'lucide-react';
 import {
   addGift, comingOccasions, giftProblem, giftText, loadGifts, loadOccasions, NEW_OCCASION, NEW_PLAN, newGift, OCCASION_KINDS, OCCASION_REMINDERS,
@@ -8,7 +8,7 @@ import {
   type Occasions, type PlanDraft,
 } from '@goodvibes/client-runtime';
 import { usePlaceState } from '../lib/page-place.ts';
-import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { COLUMN } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -120,10 +120,7 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
     void readDates(why);
     if (giftsOf) void readGifts(giftsOf, why);
   });
-  const { isOff } = readings['dates'] ?? {};
-  useEffect(() => {
-    if (isOff) onModuleOff();
-  }, [isOff]);
+  useModuleOff(readings['dates'], onModuleOff);
 
   /** Does something with the dates and reads them again. */
   const change = async (ask: (c: GoodVibesClient) => Promise<unknown>, said: string, use?: () => void): Promise<void> => {

@@ -1,8 +1,6 @@
+import { KeptInMemory } from '@goodvibes/sandbox';
+import { FilesTakenOut } from './ics-files.ts';
 import { CALENDAR_ZONE_LINE_RE } from './ics-times.ts';
-
-/** The largest calendar that is read from a feed or a file. */
-export const MAX_CALENDAR_BYTES = 32 * 1024 * 1024;
-export const MAX_CALENDAR_EVENTS = 100_000;
 
 /** What stands for the title of an event that has none. */
 export const NO_TITLE = '(no title)';
@@ -11,27 +9,11 @@ export const NO_TITLE = '(no title)';
 const SLICE_MS = 8;
 /** An attached file can be folded over a great many lines. */
 const FOLDS_AT_A_STRETCH = 1_000;
-/** A file that stops arriving is forgotten after this time. */
-const FORGET_FILE_MS = 120_000;
+const CHARS_JOINED = 64 * 1024;
+/** A file of which nothing came for so long was given up, as with a page that was closed. A slow line takes less for the next part. */
+const FORGET_FILE_MS = 3_600_000;
+/** One person does not send more files at once. The oldest is one that was given up. */
 const MAX_ARRIVING_FILES = 4;
-
-/** A size in MB, rounded up: a little over the limit must not read like the limit. */
-export function inMegabytes(bytes: number): string {
-  return `${(Math.ceil((bytes / (1024 * 1024)) * 10) / 10).toLocaleString('en-US')} MB`;
-}
-
-/** `what` was not read because of its size. `moreThan` says that its end was not reached. */
-export function tooLargeError(what: string, bytes: number, moreThan = false): Error {
-  return new Error(
-    `${what} was not read: it is ${moreThan ? 'more than ' : ''}${inMegabytes(bytes)}, and a calendar can be up to ${inMegabytes(MAX_CALENDAR_BYTES)}. Nothing was changed.`,
-  );
-}
-
-export function tooManyEventsError(what: string, events: number): Error {
-  return new Error(
-    `${what} was not read: it has ${events.toLocaleString('en-US')} events, and a calendar can have up to ${MAX_CALENDAR_EVENTS.toLocaleString('en-US')}. Nothing was changed.`,
-  );
-}
 
 /**
  * Do long work a few milliseconds at a time and let the service answer others in between. `step` does a little of it and says
@@ -144,47 +126,84 @@ export async function surveyIcs(pieces: readonly string[]): Promise<IcsSurvey> {
   };
 }
 
+/** An iCalendar text that arrives in pieces. The files in it go at once, and only the free memory says how long the rest can be. */
+export class ArrivingIcs {
+  private readonly pieces: string[] = [];
+  /** What stood around the files. Each of them keeps the whole text in memory that it was cut from, until they are joined. */
+  private parts: string[] = [];
+  private chars = 0;
+  private readonly files = new FilesTakenOut('dropped');
+  private readonly kept: KeptInMemory;
+
+  /** `what` begins the sentence that says that it is too large. */
+  constructor(what: string) {
+    this.kept = new KeptInMemory(what);
+  }
+
+  take(piece: string): void {
+    this.add(this.files.take(piece));
+  }
+
+  /** All of it, once its last piece is there. */
+  end(): readonly string[] {
+    this.add(this.files.end());
+    this.join();
+    return this.pieces;
+  }
+
+  private add(text: string): void {
+    this.kept.add(text.length);
+    this.parts.push(text);
+    this.chars += text.length;
+    if (this.chars >= CHARS_JOINED) this.join();
+  }
+
+  private join(): void {
+    this.pieces.push(this.parts.join(''));
+    this.parts = [];
+    this.chars = 0;
+  }
+}
+
 /** Which part of a file a call brings. One call can carry 2 MB, a calendar can be larger. */
 export interface IcsFilePart {
   readonly id: string;
   readonly index: number;
   readonly count: number;
-  /** The size of the whole file. */
-  readonly totalBytes: number;
 }
 
 /** The files that are arriving in parts. */
 export class ArrivingFiles {
-  private readonly files = new Map<string, { readonly pieces: string[]; chars: number; readonly forget: ReturnType<typeof setTimeout> }>();
+  private readonly files = new Map<string, { readonly text: ArrivingIcs; parts: number; readonly forget: ReturnType<typeof setTimeout> }>();
 
   /** Take in the next part of a file. With the last one the whole file is given back, before that nothing. */
   take(part: IcsFilePart, text: string): readonly string[] | undefined {
-    if (part.totalBytes > MAX_CALENDAR_BYTES) throw tooLargeError('This file', part.totalBytes);
     let file = this.files.get(part.id);
     if (!file && part.index === 0) {
       const oldest = this.files.keys().next();
       if (this.files.size >= MAX_ARRIVING_FILES && !oldest.done) this.forget(oldest.value);
       const forget = setTimeout(() => this.files.delete(part.id), FORGET_FILE_MS);
       forget.unref();
-      file = { pieces: [], chars: 0, forget };
+      file = { text: new ArrivingIcs('This file'), parts: 0, forget };
       this.files.set(part.id, file);
     }
-    if (!file || file.pieces.length !== part.index) {
+    if (!file || file.parts !== part.index) {
       this.forget(part.id);
       throw new Error('This file did not arrive completely. Nothing was changed. Import it again.');
     }
-    file.chars += text.length;
-    if (file.chars > MAX_CALENDAR_BYTES) {
+    try {
+      file.text.take(text);
+    } catch (err) {
       this.forget(part.id);
-      throw tooLargeError('This file', file.chars, true);
+      throw err;
     }
-    file.pieces.push(text);
+    file.parts += 1;
     if (part.index < part.count - 1) {
       file.forget.refresh();
       return undefined;
     }
     this.forget(part.id);
-    return file.pieces;
+    return file.text.end();
   }
 
   clear(): void {

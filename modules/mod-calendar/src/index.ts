@@ -11,8 +11,8 @@ import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy'
 import {
   assertSafeServiceBaseUrl,
   assertSafeServiceBaseUrlResolved,
-  readBoundedJsonStrict,
   readBoundedTextStream,
+  readFittingJson,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { AccountCalendars, type AccountCalendar, type ListedCalendar } from './account-calendars.ts';
@@ -57,12 +57,8 @@ import { graphDateMs, type MicrosoftGraphEvent } from './graph-events.ts';
 import {
   ArrivingFiles,
   inSlices,
-  MAX_CALENDAR_BYTES,
-  MAX_CALENDAR_EVENTS,
   NO_TITLE,
   surveyIcs,
-  tooLargeError,
-  tooManyEventsError,
   unfoldedLines,
   type IcsSurvey,
 } from './ics-parts.ts';
@@ -2029,10 +2025,7 @@ export class CalendarStore {
     timeZone?: string,
   ): Promise<{ readonly imported: number }> {
     const pieces = typeof ics === 'string' ? [ics] : ics;
-    const bytes = pieces.reduce((sum, piece) => sum + Buffer.byteLength(piece, 'utf8'), 0);
-    if (bytes > MAX_CALENDAR_BYTES) throw tooLargeError('This file', bytes);
     const survey = await surveyIcs(pieces);
-    if (survey.events > MAX_CALENDAR_EVENTS) throw tooManyEventsError('This file', survey.events);
     const { imported } = await this.notice.after(() => this.storeIcs(pieces, survey, { calendarId, untrustedExternal, timeZone }));
     return { imported };
   }
@@ -2304,7 +2297,6 @@ export class CalendarStore {
     if (!survey.isCalendar) {
       throw new CalendarSyncError('refused', 'What the server of this feed gives is not a calendar. Open the address in a browser to see what it is, or follow the feed again with its new address.');
     }
-    if (survey.events > MAX_CALENDAR_EVENTS) throw tooManyEventsError(`"${res.label}"`, survey.events);
     return this.notice.after(async () => {
       const { imported, storedIds } = await this.storeIcs(pieces, survey, {
         calendarId: res.calendarId,
@@ -2883,7 +2875,7 @@ export class CalendarStore {
       throw refusedSync('Google', resp.status, whatNow, CALENDAR_IS_GONE);
     }
     const at = Date.parse(resp.headers.get('date') ?? '');
-    const data = await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Google') as T;
+    const data = await readFittingJson(resp, 'Google') as T;
     this.assertNotDisposed();
     return { data, at: Number.isNaN(at) ? undefined : at };
   }
@@ -3717,7 +3709,6 @@ export function createCalendarModule(
             id: z.string().min(1).max(64),
             index: z.number().int().min(0),
             count: z.number().int().positive(),
-            totalBytes: z.number().int().min(0),
           }).optional(),
         }),
         handler: async (p) => {

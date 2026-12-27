@@ -368,7 +368,6 @@ export async function importIcs(client: Caller, ics: string, calendarId: string 
   const file = {
     id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
     count: Math.ceil(ics.length / CHARS_PER_CALL),
-    totalBytes: new TextEncoder().encode(ics).length,
   };
   let imported = 0;
   for (let index = 0; index < file.count; index += 1) {

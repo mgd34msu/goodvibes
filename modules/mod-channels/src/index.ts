@@ -1596,6 +1596,8 @@ export class ChannelManager implements MessageTaker {
    * reached, as when the computer has no network yet, is tried again until it can.
    */
   private listen(id: string, attempt = 0, isTokenNew = false): Promise<boolean> {
+    // One that still connects with the old token is not waited for.
+    if (isTokenNew) void this.endWithOldToken(id).catch(() => {});
     const begun = (this.beginning.get(id) ?? Promise.resolve(false)).then(async () => {
       clearTimeout(this.retries.get(id));
       this.retries.delete(id);

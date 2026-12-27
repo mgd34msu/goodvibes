@@ -14,10 +14,10 @@ import {
   reachesProductPastGate,
 } from './product-reach.ts';
 import { shellQuoteArgv } from './product-reach-paths.ts';
-import { MAX_SCRIPT_BYTES, walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
+import { walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
 import { remembering, type Memory } from './shell-ast/remembered.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
-import { detectScriptLanguage, readLocalScriptBounded } from './shell-ast/walk-paths.ts';
+import { detectScriptLanguage, readScriptAsRun } from './shell-ast/walk-paths.ts';
 import { writtenOut } from './shell-ast/written-out.ts';
 import { stripLldbShellOptions, WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import {
@@ -497,6 +497,9 @@ const WHAT_IT_DOES: Readonly<Record<RiskClass, string>> = {
   admin: 'it changes settings or access',
 };
 
+/** A script is read up to so many bytes for what is never run. Those that programs come with have up to about one million. */
+const LONGEST_SCRIPT = 4 * 1024 * 1024;
+
 /**
  * The same list for what the command comes to: `C="rm -rf /"; $C` is refused as `rm -rf /` is, and so is what a shell carries out
  * before it comes to something that can't be read. Where a value isn't known, nothing changes. One that goes on for longer than
@@ -515,8 +518,8 @@ function checkWithValues(
     return knownFolders && /^(?:TMPDIR|TEMP|TMP)$/.test(name) ? knownFolders()?.[name] : process.env[name];
   };
   const script = (path: string): string | undefined => {
-    const read = readScripts && !isOnAnotherMachine ? readLocalScriptBounded(path, MAX_SCRIPT_BYTES) : undefined;
-    return read?.ok && detectScriptLanguage(path, read.content) === 'shell' ? read.content : undefined;
+    const text = readScripts && !isOnAnotherMachine ? readScriptAsRun(path, LONGEST_SCRIPT) : undefined;
+    return text !== undefined && detectScriptLanguage(path, text) === 'shell' ? text : undefined;
   };
   const { found, isWhole } = writtenOut(command, {
     // On another machine a command begins in the home folder.

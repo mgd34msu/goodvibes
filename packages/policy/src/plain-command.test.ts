@@ -1,4 +1,7 @@
 import { expect, test } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PolicyGate } from './index.ts';
 
 const decideAtMedium = async (command: string): Promise<string> => {
@@ -51,6 +54,20 @@ test('text that only mentions a dangerous command or path is not taken for one, 
     'rm -rf build\nls /',
   ]) {
     expect(await decideAtMedium(command)).toBe(`ask: ${command}`);
+  }
+});
+
+test('a script is looked through to its end for what is never run, however long it is', () => {
+  const folder = mkdtempSync(join(tmpdir(), 'gv-long-script-'));
+  try {
+    const script = join(folder, 'install.sh');
+    const lines = Array.from({ length: 1_500 }, (_, i) => `[ -n "$given${i}" ] && name${i}=value`);
+    writeFileSync(script, `#!/bin/sh\n${'# What this is for.\n'.repeat(14_000)}${lines.join('\n')}\nrm -rf "$1"\n`);
+    const gate = new PolicyGate();
+    expect(gate.checkNeverRun(`sh ${script} /`, folder)).toContain('deleting the whole system');
+    expect(gate.checkNeverRun(`sh ${script} build`, folder)).toBeUndefined();
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
   }
 });
 

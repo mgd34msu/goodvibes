@@ -240,6 +240,25 @@ export function readLocalScriptBounded(
   }
 }
 
+/** A script as a shell carries it out, which passes over zero bytes: up to so many bytes of it. Nothing for a program of the machine. */
+export function readScriptAsRun(filePath: string, maxBytes: number): string | undefined {
+  try {
+    const found = statSync(filePath);
+    if (!found.isFile()) return undefined;
+    const file = openSync(filePath, 'r');
+    try {
+      const buffer = Buffer.alloc(Math.min(found.size, maxBytes));
+      const bytes = buffer.subarray(0, readSync(file, buffer, 0, buffer.length, 0));
+      if (!bytes.includes(0)) return bytes.toString();
+      return hasNativeBinaryMagic(bytes, bytes.length) ? undefined : Buffer.from(bytes.filter((byte) => byte !== 0)).toString();
+    } finally {
+      closeSync(file);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 export function detectScriptLanguage(filePath: string, content: string): 'shell' | string {
   const firstLine = content.split('\n', 1)[0]?.trim() ?? '';
   if (firstLine.startsWith('#!')) {

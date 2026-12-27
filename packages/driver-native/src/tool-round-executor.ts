@@ -284,7 +284,7 @@ export async function executeToolCallRound(
           repaired.unknownParamHints.length > 0
             ? `\nHints: ${repaired.unknownParamHints.join(' ')}`
             : '';
-        const errMsg = `Invalid arguments for ${call.name}: ${parsed.error.message}${hintSuffix}`;
+        const errMsg = `Invalid arguments for ${call.name}: ${parsed.problem}${hintSuffix}`;
         safeOnToolCall({ callId: call.id, toolName: call.name, label: `Invalid ${call.name} input`, status: 'error', error: errMsg, startedAt: Date.now() });
         preparedCalls.push({ kind: 'error', callId: call.id, toolName: call.name, errMsg });
         continue;
@@ -500,7 +500,7 @@ export async function executeToolCallRound(
               if (approvalOutcome.updatedInput !== undefined) {
                 const parsedUpdated = parseToolInput(tool.inputSchema, approvalOutcome.updatedInput);
                 if (!parsedUpdated.success) {
-                  const msg = `Invalid updated arguments for ${tool.name}: ${parsedUpdated.error.message}`;
+                  const msg = `Invalid updated arguments for ${tool.name}: ${parsedUpdated.problem}`;
                   safeOnToolResult(item.callId, 'error', desc.detail || undefined, msg);
                   toolResultsByIndex[origIdx] = {
                     role: 'tool',

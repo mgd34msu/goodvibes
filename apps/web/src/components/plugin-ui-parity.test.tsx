@@ -898,12 +898,7 @@ describe('Plugin pageSlot persistence, sign-out/host-switch clearing, setStatus/
         filteredSessions={[]}
         secretPrompts={[]}
         activeSessionId={undefined}
-        renamingSessionId={null}
-        renameText=""
-        onChangeRenameText={() => {}}
-        onStartRename={() => {}}
-        onCommitRename={async () => {}}
-        onCancelRename={() => {}}
+        onRename={async () => 'saved'}
         onSelectSession={() => {}}
         pinnedSet={new Set()}
         archivedSet={new Set()}

@@ -1,13 +1,5 @@
-import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import {
-  parse as parseGraphQL,
-  print as printGraphQL,
-  buildASTSchema,
-  validate as validateGraphQL,
-  type DocumentNode,
-  type SelectionSetNode,
-} from 'graphql';
 import { z } from 'zod';
 import { firstChars } from '@goodvibes/contracts';
 import {
@@ -22,10 +14,13 @@ import {
 } from '@goodvibes/sandbox';
 import { MAX_EXEC_OUTPUT_BYTES, resolveToolContainment, type CoreToolDefinition } from '../index.ts';
 import { resolveContainedWorkspaceBinds, resolveWorkspaceRoots } from '../multi-workspace.ts';
+import { askScriptThread, QUICK_CHARS } from '../script-thread.ts';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
+import { prepareCode, type PreparedCode, type ReplAnswer, type ReplCode } from './prepare.ts';
 import { PYTHON_PRINTING } from './python-printing.ts';
 
 export * from './python-kernel.ts';
+export { assertSafeInMemorySqlStatements, splitSqlStatements } from './prepare.ts';
 
 /**
  * Contained stateless REPL supporting `javascript`, `typescript`, `python`, `sql`, and `graphql`.
@@ -35,13 +30,8 @@ export * from './python-kernel.ts';
  */
 
 export type ReplRuntime = 'javascript' | 'typescript' | 'python' | 'sql' | 'graphql';
-export const MAX_REPL_SCRIPT_BYTES = 120_000;
-export const MAX_GRAPHQL_TOKENS = 2_048;
-export const MAX_GRAPHQL_SCHEMA_TOKENS = 4_096;
-const MAX_GRAPHQL_DEPTH = 32;
-const MAX_GRAPHQL_SELECTIONS = 256;
-const MAX_GRAPHQL_FRAGMENT_SPREADS = 64;
-const MAX_GRAPHQL_VALIDATION_ERRORS = 50;
+/** Linux takes 128 KB as one argument of a program. A longer script is its input. */
+const LONGEST_ARGUMENT_BYTES = 120_000;
 export const REPL_HISTORY_LIMIT = 200;
 export const REPL_HISTORY_PAGE = 20;
 export const MAX_REPL_SESSIONS = 128;
@@ -53,63 +43,8 @@ export const MAX_REPL_HISTORY_ERROR_CHARS = 4_096;
 function truncateHistoryField(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value;
   const omitted = value.length - maxChars;
-  return `${firstChars(value, maxChars)}… [truncated ${omitted} chars]`;
-}
-
-function estimateJsonBytesWithinLimit(value: unknown, limitBytes: number): boolean {
-  let bytes = 0;
-  const seen = new Set<object>();
-  const walk = (node: unknown, depth: number): boolean => {
-    if (bytes > limitBytes || depth > 64) return false;
-    if (node === null || node === undefined) {
-      bytes += 4;
-      return bytes <= limitBytes;
-    }
-    if (typeof node === 'string') {
-      bytes += Buffer.byteLength(node, 'utf8') + 2;
-      return bytes <= limitBytes;
-    }
-    if (typeof node === 'number' || typeof node === 'boolean') {
-      bytes += String(node).length;
-      return bytes <= limitBytes;
-    }
-    if (typeof node === 'bigint') {
-      bytes += node.toString().length;
-      return bytes <= limitBytes;
-    }
-    if (typeof node !== 'object') {
-      return true;
-    }
-    if (seen.has(node)) {
-      return false;
-    }
-    seen.add(node);
-    try {
-      if (Array.isArray(node)) {
-        bytes += 2;
-        if (bytes > limitBytes) return false;
-        for (let i = 0; i < node.length; i += 1) {
-          if (i > 0) bytes += 1;
-          if (!walk(node[i], depth + 1)) return false;
-        }
-        return bytes <= limitBytes;
-      }
-      bytes += 2;
-      if (bytes > limitBytes) return false;
-      let first = true;
-      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-        if (!first) bytes += 1;
-        first = false;
-        bytes += Buffer.byteLength(k, 'utf8') + 3;
-        if (bytes > limitBytes) return false;
-        if (!walk(v, depth + 1)) return false;
-      }
-      return bytes <= limitBytes;
-    } finally {
-      seen.delete(node);
-    }
-  };
-  return walk(value, 0);
+  // Copied: a part of a text keeps the whole of it in memory.
+  return Buffer.from(`${firstChars(value, maxChars)}… [truncated ${omitted} chars]`).toString();
 }
 
 export interface ReplHistoryEntry {
@@ -190,255 +125,23 @@ export class ReplHistoryStore {
   }
 }
 
-/**
- * Split a SQL script on top-level `;` statements while respecting single/double/backtick/bracket quotes,
- * `--` line comments, `/* ... *\/` block comments, and `CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ... END` nesting.
- */
-export function splitSqlStatements(sql: string): string[] {
-  const statements: string[] = [];
-  let buf = '';
-  let i = 0;
-  let triggerDepth = 0;
-  let caseDepth = 0;
-  let inSingle = false;
-  let inDouble = false;
-  let inBacktick = false;
-  let inBracket = false;
-  let inLineComment = false;
-  let inBlockComment = false;
-  let pendingTrigger = false;
-
-  while (i < sql.length) {
-    const ch = sql[i]!;
-    const next = sql[i + 1];
-
-    if (inLineComment) {
-      if (ch === '\n') {
-        buf += '\n';
-        inLineComment = false;
-      }
-      i += 1;
-      continue;
-    }
-    if (inBlockComment) {
-      if (ch === '*' && next === '/') {
-        i += 2;
-        inBlockComment = false;
-        continue;
-      }
-      i += 1;
-      continue;
-    }
-    if (inSingle) {
-      buf += ch;
-      if (ch === "'") {
-        if (next === "'") { buf += "'"; i += 2; continue; }
-        inSingle = false;
-      }
-      i += 1;
-      continue;
-    }
-    if (inDouble) {
-      buf += ch;
-      if (ch === '"') {
-        if (next === '"') { buf += '"'; i += 2; continue; }
-        inDouble = false;
-      }
-      i += 1;
-      continue;
-    }
-    if (inBacktick) {
-      buf += ch;
-      if (ch === '`') {
-        if (next === '`') { buf += '`'; i += 2; continue; }
-        inBacktick = false;
-      }
-      i += 1;
-      continue;
-    }
-    if (inBracket) {
-      buf += ch;
-      if (ch === ']') inBracket = false;
-      i += 1;
-      continue;
-    }
-
-    if (ch === '-' && next === '-') { inLineComment = true; buf += ' '; i += 2; continue; }
-    if (ch === '/' && next === '*') { inBlockComment = true; buf += ' '; i += 2; continue; }
-    if (ch === "'") { inSingle = true; buf += ch; i += 1; continue; }
-    if (ch === '"') { inDouble = true; buf += ch; i += 1; continue; }
-    if (ch === '`') { inBacktick = true; buf += ch; i += 1; continue; }
-    if (ch === '[') { inBracket = true; buf += ch; i += 1; continue; }
-
-    // Detect `CREATE [TEMP|TEMPORARY] TRIGGER`, `BEGIN`, `CASE`, and `END` keywords outside quotes/comments
-    if (/[A-Za-z_]/.test(ch) && (i === 0 || !/[A-Za-z0-9_]/.test(sql[i - 1]!))) {
-      let end = i + 1;
-      while (end < sql.length && /[A-Za-z0-9_]/.test(sql[end]!)) end += 1;
-      const word = sql.slice(i, end).toUpperCase();
-      if (word === 'TRIGGER' && /\bCREATE\s+(?:(?:TEMP|TEMPORARY)\s+)?$/i.test(buf)) {
-        pendingTrigger = true;
-      } else if (word === 'BEGIN' && pendingTrigger) {
-        triggerDepth += 1;
-        pendingTrigger = false;
-      } else if (word === 'BEGIN' && triggerDepth > 0) {
-        triggerDepth += 1;
-      } else if (word === 'CASE' && triggerDepth > 0) {
-        caseDepth += 1;
-      } else if (word === 'END') {
-        if (caseDepth > 0) {
-          caseDepth -= 1;
-        } else if (triggerDepth > 0) {
-          triggerDepth -= 1;
-        }
-      }
-      buf += sql.slice(i, end);
-      i = end;
-      continue;
-    }
-
-    if (ch === ';' && triggerDepth === 0) {
-      const trimmed = buf.trim();
-      if (trimmed.length > 0) statements.push(trimmed);
-      buf = '';
-      pendingTrigger = false;
-      caseDepth = 0;
-      i += 1;
-      continue;
-    }
-
-    buf += ch;
-    i += 1;
-  }
-
-  const tail = buf.trim();
-  if (tail.length > 0) statements.push(tail);
-  return statements;
-}
-
-interface AstGrepNodeLike {
-  kind(): string;
-  text(): string;
-  range(): { start: { index: number }; end: { index: number } };
-  children(): AstGrepNodeLike[];
-}
-
-interface AstGrepModLike {
-  Lang: Readonly<Record<string, unknown>>;
-  parse(lang: unknown, source: string): { root(): AstGrepNodeLike };
-}
-
-function isAstGrepModLike(mod: unknown): mod is AstGrepModLike {
-  if (!mod || typeof mod !== 'object') return false;
-  const lang: unknown = Reflect.get(mod, 'Lang');
-  return typeof Reflect.get(mod, 'parse') === 'function' && Boolean(lang) && typeof lang === 'object';
-}
-
 /** Source of a reviver for `JSON.parse`: a whole number with more digits than a JavaScript number has becomes a BigInt. */
 const LONG_AS_BIGINT = String.raw`(k, v, c) => (typeof v === 'number' && !Number.isSafeInteger(v) && /^-?\d+$/.test(c.source) ? BigInt(c.source) : v)`;
 
-/**
- * Instrument top-level JS/TS statements via `@ast-grep/napi` so the completion value of the
- * last top-level expression statement (including inside `catch`/`finally` and resetting on control-flow)
- * is captured into a unique `__gv_<uuid>_value` variable without altering function/class bodies.
- */
-async function instrumentJsTsScript(
-  source: string,
-  runtime: 'javascript' | 'typescript',
-  bindings: Record<string, unknown>,
-): Promise<string> {
-  const token = randomUUID().replace(/-/g, '');
-  const valVar = `__gv_${token}_value`;
-  const hasValVar = `__gv_${token}_has`;
-  const logFn = `__gv_${token}_log`;
-  const bindingsJson = JSON.stringify(bindings);
-
-  let instrumented = source;
-  try {
-    const rawAstGrep: unknown = await import('@ast-grep/napi');
-    const astGrep = isAstGrepModLike(rawAstGrep) ? rawAstGrep : null;
-    const lang = astGrep ? (runtime === 'typescript' ? astGrep.Lang['TypeScript'] : astGrep.Lang['JavaScript']) : undefined;
-    if (astGrep && lang !== undefined) {
-      const root = astGrep.parse(lang, source).root();
-      const edits: Array<{ readonly start: number; readonly end: number; readonly text: string }> = [];
-      const controlKinds = new Set([
-        'if_statement',
-        'switch_statement',
-        'for_statement',
-        'for_in_statement',
-        'while_statement',
-        'do_statement',
-        'try_statement',
-        'with_statement',
-        'labeled_statement',
-      ]);
-      const visitStatements = (nodes: ReturnType<typeof root.children>): void => {
-        for (const child of nodes) {
-          const k = child.kind();
-          if (k === 'expression_statement') {
-            const r = child.range();
-            const raw = child.text().trim();
-            const stripped = raw.endsWith(';') ? raw.slice(0, -1) : raw;
-            if (stripped.length > 0) {
-              edits.push({
-                start: r.start.index,
-                end: r.end.index,
-                // Trailing newline before `)` ensures `//` end-of-line comments cannot swallow `);`
-                text: `${valVar} = (${stripped}\n); ${hasValVar} = true;`,
-              });
-            }
-          } else if (k === 'try_statement') {
-            const r = child.range();
-            edits.push({ start: r.start.index, end: r.start.index, text: `${hasValVar} = false; ` });
-            for (const sub of child.children()) {
-              const sk = sub.kind();
-              if (sk === 'statement_block') {
-                visitStatements(sub.children());
-              } else if (sk === 'catch_clause' || sk === 'finally_clause') {
-                for (const inner of sub.children()) {
-                  if (inner.kind() === 'statement_block') visitStatements(inner.children());
-                }
-              }
-            }
-          } else if (controlKinds.has(k)) {
-            const r = child.range();
-            edits.push({
-              start: r.start.index,
-              end: r.start.index,
-              text: `${hasValVar} = false; `,
-            });
-          }
-        }
-      };
-      visitStatements(root.children());
-      edits.sort((a, b) => b.start - a.start);
-      for (const e of edits) {
-        instrumented = `${instrumented.slice(0, e.start)}${e.text}${instrumented.slice(e.end)}`;
-      }
-    }
-  } catch {
-    // Fall back to direct source execution if `@ast-grep/napi` cannot parse
-  }
-
-  const lines = [
-    `import { log as ${logFn} } from 'node:console';`,
+function buildJsReplScript(prepared: string, bindings: Record<string, unknown>): string {
+  return [
     // It has done its work, and would turn other compiled programs that are started here into a Bun, too.
     `delete process.env.BUN_BE_BUN;`,
     `{`,
-    `  const __b = JSON.parse(${JSON.stringify(bindingsJson)}, ${LONG_AS_BIGINT});`,
+    `  const __b = JSON.parse(${JSON.stringify(JSON.stringify(bindings))}, ${LONG_AS_BIGINT});`,
     `  const __defs = Object.create(null);`,
     `  for (const [__k, __v] of Object.entries(__b)) {`,
     `    __defs[__k] = { value: __v, writable: true, enumerable: true, configurable: true };`,
     `  }`,
     `  Object.defineProperties(globalThis, __defs);`,
     `}`,
-    `let ${valVar};`,
-    `let ${hasValVar} = false;`,
-    instrumented,
-    `if (${hasValVar} && ${valVar} !== undefined) {`,
-    `  ${logFn}(typeof ${valVar} === 'string' ? ${valVar} : Bun.inspect(${valVar}));`,
-    `}`,
-  ];
-  return lines.join('\n');
+    prepared,
+  ].join('\n');
 }
 
 function buildPythonReplScript(source: string, bindings: Record<string, unknown>): string {
@@ -464,183 +167,29 @@ function buildPythonReplScript(source: string, bindings: Record<string, unknown>
   ].join('\n');
 }
 
-const SAFE_IN_MEMORY_SQL_PRAGMAS: ReadonlySet<string> = new Set([
-  'application_id',
-  'case_sensitive_like',
-  'collation_list',
-  'encoding',
-  'foreign_key_check',
-  'foreign_key_list',
-  'foreign_keys',
-  'function_list',
-  'index_info',
-  'index_list',
-  'index_xinfo',
-  'integrity_check',
-  'quick_check',
-  'recursive_triggers',
-  'table_info',
-  'table_list',
-  'table_xinfo',
-  'user_version',
-]);
-
-interface SqlToken {
-  readonly kind: 'word' | 'quoted_ident' | 'dot' | 'other';
-  readonly value: string;
-}
-
-function tokenizeSqlForValidation(sql: string): SqlToken[] {
-  const tokens: SqlToken[] = [];
-  let i = 0;
-  while (i < sql.length) {
-    const ch = sql[i]!;
-    const next = sql[i + 1];
-
-    if (/\s/.test(ch)) {
-      i += 1;
-      continue;
-    }
-    // Line comment
-    if (ch === '-' && next === '-') {
-      i += 2;
-      while (i < sql.length && sql[i] !== '\n') i += 1;
-      continue;
-    }
-    // Block comment
-    if (ch === '/' && next === '*') {
-      i += 2;
-      while (i < sql.length && !(sql[i] === '*' && sql[i + 1] === '/')) i += 1;
-      i = Math.min(sql.length, i + 2);
-      continue;
-    }
-    // Single-quoted string literal (skip content)
-    if (ch === "'") {
-      i += 1;
-      while (i < sql.length) {
-        if (sql[i] === "'") {
-          if (sql[i + 1] === "'") { i += 2; continue; }
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
-      tokens.push({ kind: 'other', value: "''" });
-      continue;
-    }
-    // Double-quoted or backtick-quoted identifier
-    if (ch === '"' || ch === '`') {
-      const quote = ch;
-      i += 1;
-      let val = '';
-      while (i < sql.length) {
-        if (sql[i] === quote) {
-          if (sql[i + 1] === quote) { val += quote; i += 2; continue; }
-          i += 1;
-          break;
-        }
-        val += sql[i]!;
-        i += 1;
-      }
-      tokens.push({ kind: 'quoted_ident', value: val });
-      continue;
-    }
-    // Bracket-quoted identifier
-    if (ch === '[') {
-      i += 1;
-      let val = '';
-      while (i < sql.length && sql[i] !== ']') {
-        val += sql[i]!;
-        i += 1;
-      }
-      if (i < sql.length) i += 1;
-      tokens.push({ kind: 'quoted_ident', value: val });
-      continue;
-    }
-    if (ch === '.') {
-      tokens.push({ kind: 'dot', value: '.' });
-      i += 1;
-      continue;
-    }
-    if (/[A-Za-z_]/.test(ch)) {
-      let end = i + 1;
-      while (end < sql.length && /[A-Za-z0-9_$]/.test(sql[end]!)) end += 1;
-      tokens.push({ kind: 'word', value: sql.slice(i, end) });
-      i = end;
-      continue;
-    }
-    tokens.push({ kind: 'other', value: ch });
-    i += 1;
-  }
-  return tokens;
-}
+/** Runs the Python script that is its input. */
+const PYTHON_FROM_INPUT = 'import sys; exec(compile(sys.stdin.buffer.read(), "<string>", "exec"))';
 
 /**
- * Enforce strict `:memory:` confinement for SQL REPL statements:
- * blocks `ATTACH`, `DETACH`, `VACUUM ... INTO`, `load_extension`, and all non-allowlisted
- * (filesystem / schema-tampering) `PRAGMA` statements.
+ * Runs the script that is its input as Bun runs the one of `-e`: as a file in the folder. `bun -` is something else. It works like
+ * `bun run`, with another PATH, and it fails where the folders above can't be listed, as in the sandbox of macOS.
  */
-export function assertSafeInMemorySqlStatements(statements: readonly string[]): void {
-  for (const stmt of statements) {
-    const tokens = tokenizeSqlForValidation(stmt);
-    for (let idx = 0; idx < tokens.length; idx += 1) {
-      const tok = tokens[idx]!;
-      const upper = tok.value.toUpperCase();
-      const lower = tok.value.toLowerCase();
+const BUN_FROM_INPUT = `const contents = require('node:fs').readFileSync(0, 'utf8');
+const path = require('node:path').join(process.cwd(), '[repl]');
+Bun.plugin({ name: 'repl', setup: (build) => build.module(path, () => ({ contents, loader: 'tsx' })) });
+Bun.main = path;
+await import(path);`;
 
-      if (tok.kind === 'word' && (upper === 'ATTACH' || upper === 'DETACH')) {
-        throw new Error(`SQL REPL refused: ${upper} DATABASE is not allowed in the in-memory SQL runtime.`);
-      }
-      if ((tok.kind === 'word' || tok.kind === 'quoted_ident') && lower === 'load_extension') {
-        throw new Error('SQL REPL refused: load_extension() is not allowed in the in-memory SQL runtime.');
-      }
-      if (tok.kind === 'word' && upper === 'VACUUM') {
-        const t1 = tokens[idx + 1];
-        const t2 = tokens[idx + 2];
-        if (
-          (t1?.kind === 'word' && t1.value.toUpperCase() === 'INTO')
-          || (t2?.kind === 'word' && t2.value.toUpperCase() === 'INTO')
-        ) {
-          throw new Error('SQL REPL refused: VACUUM INTO is not allowed in the in-memory SQL runtime.');
-        }
-      }
-      if (tok.kind === 'word' && upper === 'PRAGMA') {
-        let nameTok = tokens[idx + 1];
-        // Handle optional schema prefix: `PRAGMA main.<pragma_name>`
-        if (
-          nameTok
-          && (nameTok.kind === 'word' || nameTok.kind === 'quoted_ident')
-          && tokens[idx + 2]?.kind === 'dot'
-        ) {
-          nameTok = tokens[idx + 3];
-        }
-        const pragmaName =
-          nameTok && (nameTok.kind === 'word' || nameTok.kind === 'quoted_ident')
-            ? nameTok.value.toLowerCase()
-            : '';
-        if (!pragmaName || !SAFE_IN_MEMORY_SQL_PRAGMAS.has(pragmaName)) {
-          throw new Error(
-            `SQL REPL refused: PRAGMA "${pragmaName || 'unknown'}" is not allowed in the in-memory SQL runtime.`,
-          );
-        }
-      }
-    }
-  }
-}
-
-function buildSqlReplScript(sql: string, bindings: Record<string, unknown>): string {
-  const statements = splitSqlStatements(sql);
-  assertSafeInMemorySqlStatements(statements);
-  const stmtsJson = JSON.stringify(statements);
-  const bindingsJson = JSON.stringify(bindings);
+/** `statements`: a list as JSON. */
+function buildSqlReplScript(statements: string, bindings: Record<string, unknown>): string {
   return [
     `import { Database } from 'bun:sqlite';`,
     `const db = new Database(':memory:', { strict: true, safeIntegers: true });`,
     `db.run('PRAGMA trusted_schema = OFF');`,
-    `const stmts = JSON.parse(${JSON.stringify(stmtsJson)});`,
+    `const stmts = JSON.parse(${JSON.stringify(statements)});`,
     `const whole = ${LONG_AS_BIGINT};`,
     `const fits = (k, v, c) => { const n = whole(k, v, c); return typeof n === 'bigint' && BigInt.asIntN(64, n) !== n ? v : n; };`,
-    `const rawBindings = Object.assign(Object.create(null), JSON.parse(${JSON.stringify(bindingsJson)}, fits));`,
+    `const rawBindings = Object.assign(Object.create(null), JSON.parse(${JSON.stringify(JSON.stringify(bindings))}, fits));`,
     `const replacer = (_k, v) => (typeof v === 'bigint' ? JSON.rawJSON(v.toString()) : v);`,
     `let lastOutput = { rows: [] };`,
     `for (const sql of stmts) {`,
@@ -708,95 +257,6 @@ function extractPathCandidatesFromBindings(
   return out;
 }
 
-function checkGraphqlComplexity(doc: DocumentNode): string | undefined {
-  let totalSelections = 0;
-  let totalFragmentSpreads = 0;
-  const stack: Array<{ readonly set: SelectionSetNode; readonly depth: number }> = [];
-
-  for (const def of doc.definitions) {
-    if (
-      (def.kind === 'OperationDefinition' || def.kind === 'FragmentDefinition')
-      && def.selectionSet
-    ) {
-      stack.push({ set: def.selectionSet, depth: 1 });
-    }
-  }
-
-  while (stack.length > 0) {
-    const frame = stack.pop()!;
-    if (frame.depth > MAX_GRAPHQL_DEPTH) {
-      return `GraphQL error: selection nesting depth exceeds maximum (${MAX_GRAPHQL_DEPTH}).`;
-    }
-    for (const sel of frame.set.selections) {
-      totalSelections += 1;
-      if (totalSelections > MAX_GRAPHQL_SELECTIONS) {
-        return `GraphQL error: selection count exceeds maximum (${MAX_GRAPHQL_SELECTIONS}).`;
-      }
-      if (sel.kind === 'FragmentSpread') {
-        totalFragmentSpreads += 1;
-        if (totalFragmentSpreads > MAX_GRAPHQL_FRAGMENT_SPREADS) {
-          return `GraphQL error: fragment spread count exceeds maximum (${MAX_GRAPHQL_FRAGMENT_SPREADS}).`;
-        }
-      } else if (sel.selectionSet) {
-        stack.push({ set: sel.selectionSet, depth: frame.depth + 1 });
-      }
-    }
-  }
-  return undefined;
-}
-
-function evalGraphqlInProcess(
-  expression: string,
-  bindings: Record<string, unknown>,
-): { readonly ok: boolean; readonly output: string; readonly error?: string | undefined } {
-  try {
-    const doc = parseGraphQL(expression, { maxTokens: MAX_GRAPHQL_TOKENS });
-    const complexityError = checkGraphqlComplexity(doc);
-    if (complexityError) {
-      return { ok: false, output: '', error: complexityError };
-    }
-    const normalized = printGraphQL(doc);
-    const operations: Array<{ readonly operation: string; readonly name?: string | undefined; readonly variables: string[] }> = [];
-    const fragments: string[] = [];
-    for (const def of doc.definitions) {
-      if (def.kind === 'OperationDefinition') {
-        operations.push({
-          operation: def.operation,
-          ...(def.name ? { name: def.name.value } : {}),
-          variables: (def.variableDefinitions ?? []).map((v) => v.variable.name.value),
-        });
-      } else if (def.kind === 'FragmentDefinition') {
-        fragments.push(def.name.value);
-      }
-    }
-    const schemaSdl = typeof bindings['schema'] === 'string' ? bindings['schema'] : undefined;
-    if (schemaSdl) {
-      const schemaDoc = parseGraphQL(schemaSdl, { maxTokens: MAX_GRAPHQL_SCHEMA_TOKENS });
-      const schema = buildASTSchema(schemaDoc);
-      const errs = validateGraphQL(schema, doc, undefined, { maxErrors: MAX_GRAPHQL_VALIDATION_ERRORS });
-      const payload = {
-        normalized,
-        operations,
-        fragments,
-        valid: errs.length === 0,
-        ...(errs.length > 0 ? { errors: errs.map((e) => e.message) } : {}),
-      };
-      return {
-        ok: errs.length === 0,
-        output: JSON.stringify(payload, null, 2),
-        ...(errs.length > 0 ? { error: errs.map((e) => e.message).join('; ') } : {}),
-      };
-    }
-    return {
-      ok: true,
-      output: JSON.stringify({ normalized, operations, fragments }, null, 2),
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return { ok: false, output: '', error: `GraphQL error: ${msg}` };
-  }
-}
-
 export interface ReplEvalRequest {
   readonly runtime: ReplRuntime;
   readonly expression: string;
@@ -815,66 +275,60 @@ export interface ReplEvalRequest {
   readonly signal?: AbortSignal | undefined;
 }
 
-export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: boolean; readonly output: string; readonly error?: string | undefined }> {
+const BUNDLED_WORKER = '/$bunfs/root/packages/tools-core/src/repl/prepare-worker-entry.js';
+
+/** Throws when the code may not run, and when `signal` ends it. */
+async function prepare(code: ReplCode, signal: AbortSignal): Promise<PreparedCode> {
+  // What a query asks for can take long however short it is.
+  if (code.runtime !== 'graphql' && code.expression.length <= QUICK_CHARS) return prepareCode(code);
+  const worker = import.meta.url.includes('/$bunfs/') && existsSync(BUNDLED_WORKER) ? BUNDLED_WORKER : new URL('./prepare-worker-entry.ts', import.meta.url);
+  return askScriptThread<PreparedCode>(worker, code, signal);
+}
+
+export async function runReplEval(req: ReplEvalRequest): Promise<ReplAnswer> {
+  const { runtime, expression } = req;
   const bindings = req.bindings ?? {};
+  const failed = (error: string, output = ''): ReplAnswer => ({ ok: false, output, error });
   if (typeof bindings !== 'object' || bindings === null || Array.isArray(bindings)) {
-    return { ok: false, output: '', error: 'bindings must be a plain JSON object (arrays and null are refused).' };
-  }
-
-  // Enforce pre-parse byte cap on expression and bindings across ALL runtimes before AST/SQL/GraphQL parsing or JSON serialization
-  const exprBytes = Buffer.byteLength(req.expression, 'utf8');
-  if (exprBytes > MAX_REPL_SCRIPT_BYTES) {
-    return { ok: false, output: '', error: `REPL ${req.runtime} input exceeds ${MAX_REPL_SCRIPT_BYTES} byte limit.` };
-  }
-  if (!estimateJsonBytesWithinLimit(bindings, MAX_REPL_SCRIPT_BYTES - exprBytes)) {
-    return { ok: false, output: '', error: `REPL ${req.runtime} input exceeds ${MAX_REPL_SCRIPT_BYTES} byte limit.` };
-  }
-
-  if (req.runtime === 'graphql') {
-    if (req.signal?.aborted) {
-      return { ok: false, output: '', error: 'REPL graphql aborted.' };
-    }
-    const schemaBytes = typeof bindings['schema'] === 'string' ? Buffer.byteLength(bindings['schema'], 'utf8') : 0;
-    if (exprBytes + schemaBytes > MAX_REPL_SCRIPT_BYTES) {
-      return { ok: false, output: '', error: `REPL graphql input exceeds ${MAX_REPL_SCRIPT_BYTES} byte limit.` };
-    }
-    return evalGraphqlInProcess(req.expression, bindings);
-  }
-
-  let cmd: string[];
-  let script: string;
-  if (req.runtime === 'javascript' || req.runtime === 'typescript') {
-    script = await instrumentJsTsScript(req.expression, req.runtime, bindings);
-    cmd = ['bun', ...OWN_BUN_ARGS, '-e', script];
-  } else if (req.runtime === 'python') {
-    script = buildPythonReplScript(req.expression, bindings);
-    cmd = ['python3', '-I', '-c', script];
-  } else {
-    try {
-      script = buildSqlReplScript(req.expression, bindings);
-    } catch (err) {
-      return { ok: false, output: '', error: err instanceof Error ? err.message : String(err) };
-    }
-    cmd = ['bun', ...LEAVING_BUN_ARGS, '-e', script];
-  }
-
-  if (Buffer.byteLength(script, 'utf8') > MAX_REPL_SCRIPT_BYTES) {
-    return { ok: false, output: '', error: `REPL script exceeds ${MAX_REPL_SCRIPT_BYTES} byte limit.` };
+    return failed('bindings must be a plain JSON object (arrays and null are refused).');
   }
 
   const timeoutMs = req.timeoutMs === 0 ? 0 : (req.timeoutMs ?? DEFAULT_REPL_TIMEOUT_MS);
+  const timedOut = `REPL ${runtime} timed out after ${timeoutMs}ms`;
+  const aborted = `REPL ${runtime} aborted.`;
+  let script: string;
+  if (runtime === 'python') {
+    script = buildPythonReplScript(expression, bindings);
+  } else {
+    const limit = new AbortController();
+    const timer = timeoutMs > 0 ? setTimeout(() => limit.abort(), Math.min(timeoutMs, 2 ** 31 - 1)) : undefined;
+    try {
+      const schema = typeof bindings['schema'] === 'string' ? bindings['schema'] : undefined;
+      const code = await prepare(
+        runtime === 'graphql' ? { runtime, expression, schema } : { runtime, expression },
+        req.signal ? AbortSignal.any([req.signal, limit.signal]) : limit.signal,
+      );
+      if (typeof code !== 'string') return code;
+      script = runtime === 'sql' ? buildSqlReplScript(code, bindings) : buildJsReplScript(code, bindings);
+    } catch (err) {
+      return failed(req.signal?.aborted ? aborted : limit.signal.aborted ? timedOut : err instanceof Error ? err.message : String(err));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const input = Buffer.byteLength(script, 'utf8') > LONGEST_ARGUMENT_BYTES ? Buffer.from(script) : undefined;
+  const cmd = runtime === 'python'
+    ? ['python3', '-I', '-c', input ? PYTHON_FROM_INPUT : script]
+    : ['bun', ...(runtime === 'sql' ? LEAVING_BUN_ARGS : OWN_BUN_ARGS), '-e', input ? BUN_FROM_INPUT : script];
+
   const needsOsContainment = Boolean(req.requireSandbox || req.isolateNetwork);
   const hasBackend = req.hasOsContainment
     ? req.hasOsContainment()
     : hasOsContainmentBackend();
   if (needsOsContainment && !hasBackend) {
-    return {
-      ok: false,
-      output: '',
-      error: req.isolateNetwork
-        ? 'Refused to execute REPL with isolateNetwork=true because no OS sandbox backend (bwrap, seatbelt, or Landlock) is available.'
-        : 'Refused to execute REPL because OS sandbox containment (bwrap, seatbelt, or Landlock) is required but unavailable on this host.',
-    };
+    return failed(req.isolateNetwork
+      ? 'Refused to execute REPL with isolateNetwork=true because no OS sandbox backend (bwrap, seatbelt, or Landlock) is available.'
+      : 'Refused to execute REPL because OS sandbox containment (bwrap, seatbelt, or Landlock) is required but unavailable on this host.');
   }
   let res: Awaited<ReturnType<typeof runContained>>;
   try {
@@ -886,7 +340,8 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
       ...(req.extraRoBinds && req.extraRoBinds.length > 0 ? { extraRoBinds: req.extraRoBinds } : {}),
       ...(req.readOnlyCwd ? { readOnlyCwd: true } : {}),
       ...(req.sessionFolder ? { sessionFolder: req.sessionFolder } : {}),
-      isOwnBun: req.runtime !== 'python',
+      ...(input ? { input } : {}),
+      isOwnBun: runtime !== 'python',
       useBubblewrap: true,
       ...(req.requireSandbox ? { boundary: 'required' as const } : {}),
       ...(req.isolateNetwork ? { isolateNetwork: true } : {}),
@@ -895,21 +350,17 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
       longOutput: { shown: MAX_EXEC_OUTPUT_BYTES, folder: req.sessionFolder ? join(req.sessionFolder, 'tmp') : undefined },
     });
   } catch (err) {
-    if (err instanceof ContainmentUnavailableError) {
-      return { ok: false, output: '', error: err.message };
-    }
+    if (err instanceof ContainmentUnavailableError) return failed(err.message);
     throw err;
   }
 
   const out = [res.stdout.trimEnd(), ...(res.newFileNotes ?? [])].filter(Boolean).join('\n');
   const err = res.stderr.trimEnd();
   const combined = [out, err ? `[stderr]\n${err}` : ''].filter(Boolean).join('\n');
-  if (res.timedOut || res.aborted) {
-    return { ok: false, output: combined, error: `REPL ${req.runtime} ${res.timedOut ? `timed out after ${timeoutMs}ms` : 'aborted.'}` };
-  }
+  if (res.timedOut || res.aborted) return failed(res.timedOut ? timedOut : aborted, combined);
   if (res.exitCode !== 0) {
-    const reason = err || `REPL ${req.runtime} exited with code ${res.exitCode}`;
-    return { ok: false, output: out, error: res.outOfMemory ? `${reason}\n${OUT_OF_MEMORY}` : reason };
+    const reason = err || `REPL ${runtime} exited with code ${res.exitCode}`;
+    return failed(res.outOfMemory ? `${reason}\n${OUT_OF_MEMORY}` : reason, out);
   }
   return { ok: true, output: combined || '(no output)' };
 }
@@ -947,7 +398,7 @@ export function createReplTool(
       if (input.mode === 'history') return { label: 'Reading REPL history' };
       const rt = input.runtime ?? 'javascript';
       const expr = input.expression ?? '';
-      const preview = firstChars(expr.replace(/\s+/g, ' ').trim(), 60);
+      const preview = firstChars(firstChars(expr.trimStart(), 1_000).replace(/\s+/g, ' ').trim(), 60);
       let command: string | undefined;
       if (rt !== 'graphql' && expr.length > 0) {
         if (rt === 'python') {

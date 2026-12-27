@@ -1,19 +1,33 @@
-import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useReducer, useRef, useState } from 'react';
 import { Calendar, CreditCard, Gift, Heart, Home, Mail, Trash2, User } from 'lucide-react';
 import {
+  ADDRESS_FIELDS,
+  addressText,
+  deleteAddress,
+  deleteLimit,
+  DELETING_LIMIT,
+  limitText,
   loadCalendars,
+  NEW_ADDRESS,
+  NEW_LIMIT,
   PurchaseList,
   purchaseActions,
   purchaseAmount,
   purchaseNote,
   purchaseStateText,
+  saveAddress,
+  saveLimit,
   waitsForUser,
+  type AddressDraft,
   type Calendars,
   type ClientRuntimeState,
   type EventDraft,
   type GoodVibesClient,
+  type LimitDraft,
   type PurchaseAnswer,
   type PurchasePage,
+  type ShippingAddress,
+  type ShopLimit,
 } from '@goodvibes/client-runtime';
 import { isPurchaseWait, PURCHASE_WAIT } from '@goodvibes/contracts';
 import type { Asker } from '../lib/asking-in-turn.ts';
@@ -37,6 +51,7 @@ import { MailPage } from './MailPage.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SecretInput } from './SecretInput.tsx';
+import { ShippingAddresses, ShopLimits, type Edited } from './ShopSettings.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 import { Tab } from './Tab.tsx';
 
@@ -74,6 +89,7 @@ interface Listed {
 /** A list with something new in it, which a reading in between may have brought already. */
 const withFirst = <T extends Listed>(one: T) => (all: T[]): T[] => [one, ...all.filter(({ id }) => id !== one.id)];
 const withLast = <T extends Listed>(one: T) => (all: T[]): T[] => [...all.filter(({ id }) => id !== one.id), one];
+const withChanged = <T extends Listed>(one: T) => (all: T[]): T[] => all.map((known) => (known.id === one.id ? one : known));
 const without = (gone: string | null | undefined) => <T extends Listed>(all: T[]): T[] => all.filter(({ id }) => id !== gone);
 
 /** For what is typed on a tab, which stays while another one is shown. */
@@ -108,8 +124,8 @@ export function PersonalView(props: {
   const [cardVaultCvv, setCardVaultCvv] = useState('');
   const [cardVaultPostal, setCardVaultPostal] = useState('');
   const [cardVaultStatus, setCardVaultStatus] = useState('');
-  const [addresses, setAddresses] = useState<Array<{ id: string; label: string; recipient: string; street: string; city: string; region: string; postalCode: string; country: string }>>([]);
-  const [standingRules, setStandingRules] = useState<Array<{ id: string; merchantPattern: string; maxAmountUsd: number; profileId: string }>>([]);
+  const [addresses, setAddresses] = useState<ShippingAddress[]>([]);
+  const [limits, setLimits] = useState<ShopLimit[]>([]);
   const [, showPurchases] = useReducer((n: number) => n + 1, 0);
   /** What the purchases are read with, and why that did not go the last time. */
   const purchasesReadRef = useRef<{ readonly from?: Asker; failure?: unknown }>({});
@@ -129,26 +145,34 @@ export function PersonalView(props: {
   const [typedPurchaseWait, setTypedPurchaseWait] = usePlaceState<string | null>('typed.personal.purchaseWait', null);
   const purchaseWait = typedPurchaseWait ?? storedPurchaseWait;
   const [budgetView, setBudgetView] = usePlaceState<{ readonly profileId: string; readonly label: string } | null>('personal.budget', null);
-  const [addrLabel, setAddrLabel] = useTyped('addrLabel', '');
-  const [addrRecipient, setAddrRecipient] = useTyped('addrRecipient', '');
-  const [addrStreet, setAddrStreet] = useTyped('addrStreet', '');
-  const [addrCity, setAddrCity] = useTyped('addrCity', '');
-  const [addrRegion, setAddrRegion] = useTyped('addrRegion', '');
-  const [addrPostal, setAddrPostal] = useTyped('addrPostal', '');
-  const [addrCountry, setAddrCountry] = useTyped('addrCountry', 'US');
-  const [ruleMerchant, setRuleMerchant] = useTyped('ruleMerchant', '');
-  const [ruleMaxAmt, setRuleMaxAmt] = useTyped('ruleMaxAmt', '50');
-  const [ruleProfileId, setRuleProfileId] = useTyped('ruleProfileId', '');
+  const [newAddress, setNewAddress] = usePlaceState<AddressDraft>('typed.personal.address', NEW_ADDRESS);
+  const [editedAddress, setEditedAddress] = usePlaceState<Edited<AddressDraft> | undefined>('typed.personal.editedAddress', undefined);
+  const [newLimit, setNewLimit] = usePlaceState<LimitDraft>('typed.personal.limit', NEW_LIMIT);
+  const [editedLimit, setEditedLimit] = usePlaceState<Edited<LimitDraft> | undefined>('typed.personal.editedLimit', undefined);
 
   // Quick-add form states
   const unsavedEventRef = useTypedRef<EventDraft>('calendar.event');
   const [ownerName, setOwnerName] = useTyped('ownerName', '');
   const [ownerEmail, setOwnerEmail] = useTyped('ownerEmail', '');
   const [ownerTz, setOwnerTz] = useTyped('ownerTz', '');
+  const zonesId = useId();
   /** The profile as stored, so that saving sends only what was changed in the fields. */
   const [storedOwner, setStoredOwner] = useState<{ displayName?: string; email?: string; timezone?: string }>({});
   const storedOwnerRef = useRef(storedOwner);
   storedOwnerRef.current = storedOwner;
+  /** A field with unsaved text in it keeps that text, for example when the connection comes back. */
+  const showOwner = (next: typeof storedOwner): void => {
+    const known = storedOwnerRef.current;
+    setOwnerName((typed) => (typed.trim() === (known.displayName ?? '') ? (next.displayName ?? '') : typed));
+    setOwnerEmail((typed) => (typed.trim() === (known.email ?? '') ? (next.email ?? '') : typed));
+    setOwnerTz((typed) => (typed.trim() === (known.timezone ?? '') ? (next.timezone ?? '') : typed));
+    setStoredOwner(next);
+  };
+  const changedOwner: typeof storedOwner = {
+    ...(ownerName.trim() !== (storedOwner.displayName ?? '') ? { displayName: ownerName.trim() } : {}),
+    ...(ownerEmail.trim() !== (storedOwner.email ?? '') ? { email: ownerEmail.trim() } : {}),
+    ...(ownerTz.trim() !== (storedOwner.timezone ?? '') ? { timezone: ownerTz.trim() } : {}),
+  };
   const [ownerNotes, setOwnerNotes] = useState<Array<{
     readonly id: string;
     readonly section: 'preferences' | 'relationships' | 'routines' | 'work' | 'addresses' | 'general';
@@ -234,11 +258,13 @@ export function PersonalView(props: {
       setCardVaultPostal('');
       setCardVaultStatus('');
       setAddresses([]);
-      setStandingRules([]);
+      setEditedAddress(undefined);
+      setLimits([]);
+      setNewLimit((now) => ({ ...now, cardId: '' }));
+      setEditedLimit(undefined);
       setStoredPurchaseWait('');
       setTypedPurchaseWait(null);
       setBudgetView(null);
-      setRuleProfileId('');
       setOwnerName('');
       setOwnerEmail('');
       setOwnerTz('');
@@ -253,38 +279,39 @@ export function PersonalView(props: {
   const readTab = async (from: Asker, targetTab: PersonalTab): Promise<() => void> => {
     if (targetTab === 'calendar') {
       // The events load beside this, a month at a time
-      const loaded = await loadCalendars(from);
-      return () => setCalendars(loaded);
+      const [loaded, owner] = await Promise.all([
+        loadCalendars(from),
+        // The own address counts for answering invitations. The profile may be switched off.
+        from.call<{ profile: typeof storedOwner | null }>('owner.get', {}).catch(insteadOf(undefined)),
+      ]);
+      return () => {
+        setCalendars(loaded);
+        if (owner) showOwner(owner.profile ?? {});
+      };
     }
     if (targetTab === 'payments') {
       const [profRes, addrRes, ruleRes, waitRes] = await Promise.all([
         from.call<{ profiles: typeof cards }>('payments.listProfiles', {}),
-        from.call<{ addresses: typeof addresses }>('payments.addresses.list', {}).catch(insteadOf({ addresses: [] })),
-        from.call<{ rules: typeof standingRules }>('payments.standing.list', {}).catch(insteadOf({ rules: [] })),
+        from.call<{ addresses: ShippingAddress[] }>('payments.addresses.list', {}).catch(insteadOf({ addresses: [] })),
+        from.call<{ rules: ShopLimit[] }>('payments.standing.list', {}).catch(insteadOf({ rules: [] })),
         from.call<{ value?: unknown }>('settings.get', { key: PURCHASE_WAIT.key }).catch(insteadOf(null)),
       ]);
       const profiles = profRes.profiles ?? [];
       return () => {
         setCards(profiles);
         setAddresses(addrRes.addresses ?? []);
-        setStandingRules(ruleRes.rules ?? []);
+        setLimits(ruleRes.rules ?? []);
         setStoredPurchaseWait(waitRes ? String(isPurchaseWait(waitRes.value) ? waitRes.value : PURCHASE_WAIT.default) : '');
-        setRuleProfileId((prev) => (prev && profiles.some((p) => p.id === prev) ? prev : (profiles[0]?.id ?? '')));
+        setNewLimit((now) => (profiles.some(({ id }) => id === now.cardId) ? now : { ...now, cardId: profiles[0]?.id ?? '' }));
       };
     }
     if (targetTab === 'profile') {
       const [res, notesRes] = await Promise.all([
-        from.call<{ profile: { displayName?: string; email?: string; timezone?: string } | null }>('owner.get', {}),
+        from.call<{ profile: typeof storedOwner | null }>('owner.get', {}),
         from.call<{ notes?: typeof ownerNotes }>('owner.notes.list', {}),
       ]);
       return () => {
-        // A field with unsaved text in it keeps that text, for example when the connection comes back.
-        const known = storedOwnerRef.current;
-        const next = res.profile ?? {};
-        setOwnerName((typed) => (typed.trim() === (known.displayName ?? '') ? (next.displayName ?? '') : typed));
-        setOwnerEmail((typed) => (typed.trim() === (known.email ?? '') ? (next.email ?? '') : typed));
-        setOwnerTz((typed) => (typed.trim() === (known.timezone ?? '') ? (next.timezone ?? '') : typed));
-        setStoredOwner(next);
+        showOwner(res.profile ?? {});
         setOwnerNotes(notesRes.notes ?? []);
       };
     }
@@ -337,6 +364,48 @@ export function PersonalView(props: {
 
   const changeCard = (id: string, change: Partial<(typeof cards)[number]>): void => {
     setCards((all) => all.map((card) => (card.id === id ? { ...card, ...change } : card)));
+  };
+
+  /** Without an id it is a new one. */
+  const keepAddress = (draft: AddressDraft, id?: string): void => {
+    void runGuardedMutation(
+      (c) => own.change(() => saveAddress(c, draft, id), () => ({ payments: 1 })),
+      (saved, emptied) => {
+        if (id === undefined) {
+          const empties = ADDRESS_FIELDS.flatMap(({ name }) => (name === 'country' ? [] : [[name, emptied(draft[name])] as const]));
+          setNewAddress((now) => ({ ...now, ...Object.fromEntries(empties.map(([name, empty]) => [name, empty(now[name])])) }));
+          setAddresses(withLast(saved));
+          onNotify('Saved shipping address', 'success');
+        } else {
+          setEditedAddress((now) => (now?.draft === draft ? undefined : now));
+          setAddresses(withChanged(saved));
+          onNotify(`Changed the address ${saved.label}`, 'success');
+        }
+      },
+    );
+  };
+
+  /** Another limit changed what the user is asked about purchases that wait. The service tells of that once. */
+  const askedAnew = ({ purchases = [] }: PurchaseAnswer): { readonly purchases?: number } => (purchases.length > 0 ? { purchases: 1 } : {});
+
+  /** Without an id it is a new one. */
+  const keepLimit = (draft: LimitDraft, id?: string): void => {
+    void runGuardedMutation(
+      (c) => own.change(() => saveLimit(c, draft, id), (answer) => ({ payments: 1, ...askedAnew(answer) })),
+      (saved, emptied) => {
+        purchaseList?.put(saved);
+        if (id === undefined) {
+          const empty = emptied(draft.shop);
+          setNewLimit((now) => ({ ...now, shop: empty(now.shop) }));
+          setLimits(withLast<ShopLimit>(saved));
+          onNotify('Added the limit', 'success');
+        } else {
+          setEditedLimit((now) => (now?.draft === draft ? undefined : now));
+          setLimits(withChanged<ShopLimit>(saved));
+          onNotify(`Changed the limit for ${saved.merchantPattern}`, 'success');
+        }
+      },
+    );
   };
 
   /** Takes back one note about the person, or the last one. */
@@ -434,7 +503,7 @@ export function PersonalView(props: {
                         setPayLast4(emptied(payLast4));
                         setPayExpiry((now) => (now === payExpiry ? NO_EXPIRY : now));
                         setCards(withFirst(added));
-                        setRuleProfileId((prev) => prev || added.id);
+                        setNewLimit((now) => (now.cardId ? now : { ...now, cardId: added.id }));
                         onNotify('Added the card. Now store its number and CVV.', 'success');
                       },
                     );
@@ -653,8 +722,8 @@ export function PersonalView(props: {
                               setBudgetView(null);
                               setPayCheckResult('');
                               setCards(without(c.id));
-                              setStandingRules((all) => all.filter(({ profileId }) => profileId !== c.id));
-                              setRuleProfileId((prev) => (prev === c.id ? cards.find(({ id }) => id !== c.id)?.id ?? '' : prev));
+                              setLimits((all) => all.filter(({ profileId }) => profileId !== c.id));
+                              setNewLimit((now) => (now.cardId === c.id ? { ...now, cardId: cards.find(({ id }) => id !== c.id)?.id ?? '' } : now));
                               purchaseList?.put(changed);
                               onNotify(`Deleted the card ${c.label}`, 'info');
                             },
@@ -727,93 +796,52 @@ export function PersonalView(props: {
                   <div className="gv-muted" style={{ fontSize: 12 }}>You're asked about every purchase. Without an answer, the agent buys by itself after this time at Max and YOLO, within the card's limit and your rule for the shop. At the other levels it buys only what you confirm.</div>
                 </form>
 
-                <div className="gv-section-label">Shipping Addresses{countOf(addresses.length)}</div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: 8 }}>
-                  <Field label="Name"><input className="gv-input" placeholder="Such as Home" value={addrLabel} onChange={(e) => setAddrLabel(e.target.value)} /></Field>
-                  <Field label="Who receives it"><input className="gv-input" value={addrRecipient} onChange={(e) => setAddrRecipient(e.target.value)} /></Field>
-                  <Field label="Street"><input className="gv-input" value={addrStreet} onChange={(e) => setAddrStreet(e.target.value)} /></Field>
-                  <Field label="City"><input className="gv-input" value={addrCity} onChange={(e) => setAddrCity(e.target.value)} /></Field>
-                  <Field label="State or region"><input className="gv-input" value={addrRegion} onChange={(e) => setAddrRegion(e.target.value)} /></Field>
-                  <Field label="Postal code"><input className="gv-input" value={addrPostal} onChange={(e) => setAddrPostal(e.target.value)} /></Field>
-                  <Field label="Country"><input className="gv-input" value={addrCountry} onChange={(e) => setAddrCountry(e.target.value)} /></Field>
-                </div>
-                <button
-                  type="button"
-                  className="gv-btn"
-                  disabled={!addrLabel.trim() || !addrRecipient.trim() || !addrStreet.trim() || !addrCity.trim() || !addrRegion.trim() || !addrPostal.trim() || !addrCountry.trim()}
-                  onClick={() => void runGuardedMutation(
-                    (c) => own.change(() => c.call<(typeof addresses)[number]>('payments.addresses.add', {
-                      label: addrLabel.trim(),
-                      recipient: addrRecipient.trim(),
-                      street: addrStreet.trim(),
-                      city: addrCity.trim(),
-                      region: addrRegion.trim(),
-                      postalCode: addrPostal.trim(),
-                      country: addrCountry.trim(),
-                    }), () => ({ payments: 1 })),
-                    (added, emptied) => {
-                      setAddrLabel(emptied(addrLabel));
-                      setAddrRecipient(emptied(addrRecipient));
-                      setAddrStreet(emptied(addrStreet));
-                      setAddrCity(emptied(addrCity));
-                      setAddrRegion(emptied(addrRegion));
-                      setAddrPostal(emptied(addrPostal));
-                      setAddresses(withLast(added));
-                      onNotify('Saved shipping address', 'success');
-                    },
-                  )}
-                >
-                  Add Shipping Address
-                </button>
-                {addresses.map((a) => (
-                  <div key={a.id} className="gv-muted" data-row={a.id} style={{ fontSize: 12 }}>
-                    <strong>{a.label}</strong>: {a.recipient}, {a.street}, {a.city} {a.region} {a.postalCode} {a.country}
-                  </div>
-                ))}
-
-                <div className="gv-section-label">Limits for Shops{countOf(standingRules.length)}</div>
-                <div className="gv-muted" style={{ fontSize: 12 }}>At Max and YOLO, a purchase above the amount at one of these shops is bought only if you confirm it. For other shops only the card's limit counts.</div>
-                <div className="gv-row-wrap" style={{ alignItems: 'flex-end' }}>
-                  <div style={{ flex: '1 1 250px', minWidth: 0 }}>
-                    <Field label="Address of the shop"><input className="gv-input" placeholder="Such as shop.example.com" value={ruleMerchant} onChange={(e) => setRuleMerchant(e.target.value)} /></Field>
-                  </div>
-                  <Field label="Most in dollars"><input className="gv-input" type="number" min={1} style={{ width: 120 }} value={ruleMaxAmt} onChange={(e) => setRuleMaxAmt(e.target.value)} /></Field>
-                  <select className="gv-select" aria-label="Card" value={ruleProfileId} onChange={(e) => setRuleProfileId(e.target.value)}>
-                    <option value="">Choose the card…</option>
-                    {cards.map((c) => <option key={c.id} value={c.id}>{c.label} (•••• {c.last4})</option>)}
-                  </select>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    disabled={!ruleMerchant.trim() || !ruleProfileId || !Number.isFinite(Number(ruleMaxAmt)) || Number(ruleMaxAmt) <= 0}
-                    onClick={() => {
-                      const maxAmountUsd = Number(ruleMaxAmt);
-                      if (!Number.isFinite(maxAmountUsd) || maxAmountUsd <= 0) {
-                        onNotify('The amount has to be more than 0', 'error');
-                        return;
-                      }
-                      void runGuardedMutation(
-                        (c) => own.change(() => c.call<(typeof standingRules)[number]>('payments.standing.add', {
-                          merchantPattern: ruleMerchant.trim(),
-                          maxAmountUsd,
-                          profileId: ruleProfileId,
-                        }), () => ({ payments: 1 })),
-                        (added, emptied) => {
-                          setRuleMerchant(emptied(ruleMerchant));
-                          setStandingRules(withLast(added));
-                          onNotify('Added the limit', 'success');
-                        },
-                      );
-                    }}
-                  >
-                    Add Limit
-                  </button>
-                </div>
-                {standingRules.map((r) => (
-                  <div key={r.id} className="gv-muted" data-row={r.id} style={{ fontSize: 12 }}>
-                    <code>{r.merchantPattern}</code>: up to ${r.maxAmountUsd.toFixed(2)}
-                  </div>
-                ))}
+                <ShippingAddresses
+                  entries={addresses}
+                  typed={newAddress}
+                  edited={editedAddress}
+                  onTyped={setNewAddress}
+                  onEdited={setEditedAddress}
+                  onSave={keepAddress}
+                  onDelete={(address) => setConfirmAction({
+                    title: 'Delete Address?',
+                    message: `Permanently delete the address "${address.label}" (${addressText(address)})?`,
+                    confirmLabel: 'Delete Address',
+                    danger: true,
+                    run: () => runGuardedMutation(
+                      (c) => own.change(() => deleteAddress(c, address), ({ deleted }) => (deleted ? { payments: 1 } : {})),
+                      () => {
+                        setAddresses(without(address.id));
+                        setEditedAddress((now) => (now?.id === address.id ? undefined : now));
+                        onNotify(`Deleted the address ${address.label}`, 'info');
+                      },
+                    ),
+                  })}
+                />
+                <ShopLimits
+                  cards={cards}
+                  entries={limits}
+                  typed={newLimit}
+                  edited={editedLimit}
+                  onTyped={setNewLimit}
+                  onEdited={setEditedLimit}
+                  onSave={keepLimit}
+                  onDelete={(limit) => setConfirmAction({
+                    title: 'Delete Limit?',
+                    message: `Delete the limit for ${limit.merchantPattern}, ${limitText(limit)}? ${DELETING_LIMIT}`,
+                    confirmLabel: 'Delete Limit',
+                    danger: true,
+                    run: () => runGuardedMutation(
+                      (c) => own.change(() => deleteLimit(c, limit), (answer) => ({ ...(answer.deleted ? { payments: 1 } : {}), ...askedAnew(answer) })),
+                      (changed) => {
+                        setLimits(without(limit.id));
+                        setEditedLimit((now) => (now?.id === limit.id ? undefined : now));
+                        purchaseList?.put(changed);
+                        onNotify(`Deleted the limit for ${limit.merchantPattern}`, 'info');
+                      },
+                    ),
+                  })}
+                />
               </div>
             </div>
           )}</Tab>
@@ -827,19 +855,16 @@ export function PersonalView(props: {
                 </div>
                 <input className="gv-input" placeholder="Name" value={ownerName} onChange={(e) => setOwnerName(e.target.value)} />
                 <input className="gv-input" placeholder="Email" value={ownerEmail} onChange={(e) => setOwnerEmail(e.target.value)} />
-                <input className="gv-input" placeholder="Time zone, such as Europe/Berlin" value={ownerTz} onChange={(e) => setOwnerTz(e.target.value)} />
+                <input className="gv-input" placeholder="Time zone, such as Europe/Berlin" list={zonesId} value={ownerTz} onChange={(e) => setOwnerTz(e.target.value)} />
+                <datalist id={zonesId}>{Intl.supportedValuesOf('timeZone').map((zone) => <option key={zone} value={zone} />)}</datalist>
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!ownerName.trim()}
+                  disabled={Object.keys(changedOwner).length === 0}
                   onClick={() => void runGuardedMutation(
-                    (c) => own.change(() => c.call<typeof storedOwner>('owner.update', {
-                      ...(ownerName.trim() !== (storedOwner.displayName ?? '') ? { displayName: ownerName.trim() } : {}),
-                      ...(ownerEmail.trim() !== (storedOwner.email ?? '') ? { email: ownerEmail.trim() } : {}),
-                      ...(ownerTz.trim() !== (storedOwner.timezone ?? '') ? { timezone: ownerTz.trim() } : {}),
-                    }), () => ({ profile: 1 })),
+                    (c) => own.change(() => c.call<typeof storedOwner>('owner.update', changedOwner), () => ({ profile: 1 })),
                     (saved) => {
-                      setStoredOwner(saved);
+                      showOwner(saved);
                       onNotify('Saved', 'success');
                     },
                   )}
@@ -955,7 +980,7 @@ export function PersonalView(props: {
               setCalendars(now);
               note('calendar');
             }}
-            ownerEmail={ownerEmail}
+            ownerEmail={storedOwner.email ?? ''}
             onNotify={onNotify}
           />
         </div>

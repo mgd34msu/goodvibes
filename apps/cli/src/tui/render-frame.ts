@@ -51,7 +51,6 @@ import { foundItems, shownItems } from './modal-keys/inspector-items.ts';
 import { connectionOnScreen } from './connections.ts';
 import { programAccountsOnScreen } from './program-accounts.ts';
 import { programServerOnScreen } from './program-sign-in.ts';
-import { purchasesOnScreen } from './purchase-screen.ts';
 import { countLinkChanges } from './row-group.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
 import { mcpFieldTyped, mcpFormFields } from './mcp-form.ts';
@@ -235,8 +234,6 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${JSON.stringify(connectionOnScreen(wm))}`;
     case 'channel':
       return `${base}|${JSON.stringify(channelOnScreen(wm, s))}`;
-    case 'purchases':
-      return `${base}|${JSON.stringify(purchasesOnScreen(wm))}`;
     case 'pages': {
       const { view, ...rest } = wm.onScreen();
       const { diff, ...page } = view;
@@ -489,11 +486,6 @@ function buildWorkspaceModalLayerUncached(
   if (wm.kind === 'channel') {
     const name = 'Channels';
     const layer = buildPagesModal({ name, cols, rows, ...channelOnScreen(wm, s), isLight, tokens });
-    return { kind: 'surface', title: name, query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
-  }
-  if (wm.kind === 'purchases') {
-    const name = 'Purchases';
-    const layer = buildPagesModal({ name, cols, rows, ...purchasesOnScreen(wm), isLight, tokens });
     return { kind: 'surface', title: name, query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'pages') {

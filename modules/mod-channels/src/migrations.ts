@@ -24,6 +24,19 @@ const MOD_CHANNEL_FETCHED_UPDATES_DDL = `
   );
 `;
 
+/** The messages to Telegram: after which number each went out, and the number Telegram gave it (see `telegram-sends.ts`). */
+const MOD_CHANNEL_TELEGRAM_SENDS_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_channel_telegram_sends (
+    id INTEGER PRIMARY KEY,
+    message_id TEXT NOT NULL UNIQUE,
+    channel_id TEXT NOT NULL,
+    chat TEXT NOT NULL,
+    after_number INTEGER NOT NULL,
+    number INTEGER,
+    is_compared INTEGER NOT NULL DEFAULT 0
+  );
+`;
+
 /**
  * From when on a version after 4.4.0 asks for the messages of a channel. A message takes a moment to arrive, and the clock
  * of the service may go otherwise than the one here, so one that is missing can have been written before the last one that
@@ -157,6 +170,14 @@ export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = 
       const columns = db.query<{ name: string }, []>('PRAGMA table_info(mod_channel_delegated_reviews)').all();
       if (columns.length === 0 || columns.some(({ name }) => name === 'files_json')) return;
       db.exec('ALTER TABLE mod_channel_delegated_reviews ADD COLUMN files_json TEXT');
+    },
+  },
+  {
+    version: 10,
+    name: 'mod_channels_profiles_v10_telegram_sends',
+    checksumSource: MOD_CHANNEL_TELEGRAM_SENDS_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CHANNEL_TELEGRAM_SENDS_DDL);
     },
   },
 ];

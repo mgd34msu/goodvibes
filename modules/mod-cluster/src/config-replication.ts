@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
+import { hasRoomForText, LONGEST_TEXT } from '@goodvibes/sandbox';
 import {
   isWrappedKeyEnvelope,
   openSealedEnvelope,
   sealForMember,
   type WrappedKeyEnvelope,
 } from './group-crypto.ts';
-import { canonicalJson } from './protocol-envelope.ts';
+import { canonicalJson, MAX_DATAGRAM_SKEW_MS } from './protocol-envelope.ts';
 
 /**
  * Fail-Closed Config Replication, Privacy Guard & Chunked Snapshot Transfers.
@@ -19,8 +20,8 @@ import { canonicalJson } from './protocol-envelope.ts';
  * - Privacy guard: raw credential literals are refused in replicated config values; only
  *   `goodvibes://secrets/goodvibes/<key>` pointers may appear in config, while secret payloads
  *   cross the wire ONLY X25519-sealed per active member under `CONFIG_SECRET_SEAL_CONTEXT`.
- * - Bounded chunked snapshot transfer: 12 KiB chunks, 32 MiB total / per-sender cap, 30s TTL,
- *   retires inconsistent/replayed transfer IDs.
+ * - Chunked snapshot transfer: 12 KiB chunks, of any number as long as there is memory for them, one transfer
+ *   per sender, retires inconsistent/replayed transfer IDs.
  */
 
 export const CONFIG_SECRET_SEAL_CONTEXT = 'goodvibes-cluster-config-secret-v1';
@@ -500,13 +501,18 @@ export function mergeConfigEntry(a: ConfigReplicaEntry, b: ConfigReplicaEntry): 
   if (a.path !== b.path) {
     throw new Error(`Cannot merge distinct config paths "${a.path}" vs "${b.path}"`);
   }
+  return laterConfigEntry(a, b);
+}
+
+/** The one of two valid entries for the same path that counts. */
+function laterConfigEntry(a: ConfigReplicaEntry, b: ConfigReplicaEntry): ConfigReplicaEntry {
   if (a.revision !== b.revision) return a.revision > b.revision ? a : b;
   if (a.deleted !== b.deleted) return a.deleted ? a : b;
   if (a.origin !== b.origin) return a.origin > b.origin ? a : b;
   const aHasValue = a.value !== undefined;
   const bHasValue = b.value !== undefined;
   if (aHasValue !== bHasValue) return aHasValue ? a : b;
-  if (aHasValue) {
+  if (aHasValue && a.value !== b.value) {
     const aVal = canonicalJson(a.value);
     const bVal = canonicalJson(b.value);
     if (aVal !== bVal) return aVal > bVal ? a : b;
@@ -615,14 +621,13 @@ export function mergeConfigReplica(local: ConfigReplicaState, remote: ConfigRepl
     const incoming = normalizeConfigReplicaEntry(incomingRaw, path);
     const classification = classifyConfigPath(path);
     if (!classification.replicate) continue;
-    if (incoming.value !== undefined) assertNoRawSecretInReplica(path, incoming.value);
     const existing = Object.prototype.hasOwnProperty.call(merged, path) ? merged[path] : undefined;
     if (!existing) {
       merged[path] = incoming;
       changed.push(path);
       continue;
     }
-    const winner = mergeConfigEntry(existing, incoming);
+    const winner = laterConfigEntry(existing, incoming);
     if (winner !== existing) {
       merged[path] = winner;
       changed.push(path);
@@ -775,12 +780,13 @@ export interface HeldConfigEdit {
 }
 
 export const SNAPSHOT_CHUNK_BYTES = 12 * 1024;
-export const SNAPSHOT_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
-export const SNAPSHOT_MAX_SENDER_BYTES = 8 * 1024 * 1024;
-export const SNAPSHOT_TRANSFER_TTL_MS = 30_000;
-export const SNAPSHOT_MAX_CHUNKS = Math.ceil(SNAPSHOT_MAX_SENDER_BYTES / SNAPSHOT_CHUNK_BYTES) + 1;
+/** So many go at once. Of what has more, each of the others goes when the machine at the other end has one before it. */
+export const SNAPSHOT_FIRST_CHUNKS = 8;
+/** What arrived of one is kept so long, for the rest of it: a lost piece is sent again after `MAX_DATAGRAM_SKEW_MS`. */
+export const SNAPSHOT_TRANSFER_TTL_MS = 2 * MAX_DATAGRAM_SKEW_MS;
+/** What goes into one text. */
+export const SNAPSHOT_MAX_CHUNKS = Math.ceil(LONGEST_TEXT / SNAPSHOT_CHUNK_BYTES);
 export const SNAPSHOT_MAX_PENDING_TRANSFERS = 64;
-export const SNAPSHOT_MAX_PENDING_PER_SENDER = 4;
 export const SNAPSHOT_MAX_RETIRED_ENTRIES = 1024;
 export const SNAPSHOT_MAX_RETIRED_PER_SENDER = 64;
 
@@ -843,13 +849,27 @@ export function isValidConfigSnapshotChunk(value: unknown): value is ConfigSnaps
   return true;
 }
 
-export function encodeConfigSnapshotChunks(params: {
+interface ConfigSnapshotParams {
   readonly transferId: string;
   readonly senderId: string;
   readonly snapshot: ConfigReplicaState;
   readonly epoch?: number | undefined;
   readonly chunkBytes?: number | undefined;
-}): ConfigSnapshotChunk[] {
+}
+
+/** A snapshot ready to go, of which each chunk is only made when it goes. */
+export interface CutConfigSnapshot {
+  readonly transferId: string;
+  readonly totalChunks: number;
+  readonly chunk: (index: number) => ConfigSnapshotChunk;
+}
+
+export function encodeConfigSnapshotChunks(params: ConfigSnapshotParams): ConfigSnapshotChunk[] {
+  const { totalChunks, chunk } = cutConfigSnapshot(params);
+  return Array.from({ length: totalChunks }, (_, index) => chunk(index));
+}
+
+export function cutConfigSnapshot(params: ConfigSnapshotParams): CutConfigSnapshot {
   if (
     typeof params.transferId !== 'string' ||
     params.transferId.trim().length === 0 ||
@@ -878,13 +898,9 @@ export function encodeConfigSnapshotChunks(params: {
     const normalized = normalizeConfigReplicaEntry(entry, path);
     const cls = classifyConfigPath(path);
     if (!cls.replicate) throw new Error(cls.reason);
-    if (normalized.value !== undefined) assertNoRawSecretInReplica(path, normalized.value);
     normalizedEntries[path] = normalized;
   }
   const raw = Buffer.from(JSON.stringify({ entries: normalizedEntries } satisfies ConfigReplicaState), 'utf8');
-  if (raw.length > SNAPSHOT_MAX_SENDER_BYTES) {
-    throw new Error(`Config snapshot exceeds per-sender limit (${SNAPSHOT_MAX_SENDER_BYTES} bytes)`);
-  }
   const chunkSize = Math.max(
     256,
     Math.min(SNAPSHOT_CHUNK_BYTES, Math.floor(params.chunkBytes ?? SNAPSHOT_CHUNK_BYTES)),
@@ -894,20 +910,20 @@ export function encodeConfigSnapshotChunks(params: {
   if (totalChunks > SNAPSHOT_MAX_CHUNKS) {
     throw new Error(`Config snapshot exceeds maximum chunk count (${SNAPSHOT_MAX_CHUNKS})`);
   }
-  const chunks: ConfigSnapshotChunk[] = [];
-  for (let i = 0; i < totalChunks; i += 1) {
-    const slice = raw.subarray(i * chunkSize, (i + 1) * chunkSize);
-    chunks.push({
-      transferId: params.transferId,
-      senderId: params.senderId,
+  const { transferId, senderId } = params;
+  return {
+    transferId,
+    totalChunks,
+    chunk: (index) => ({
+      transferId,
+      senderId,
       epoch,
-      index: i,
+      index,
       totalChunks,
       sha256,
-      dataBase64: slice.toString('base64'),
-    });
-  }
-  return chunks;
+      dataBase64: raw.subarray(index * chunkSize, (index + 1) * chunkSize).toString('base64'),
+    }),
+  };
 }
 
 interface PendingTransfer {
@@ -919,11 +935,12 @@ interface PendingTransfer {
   /** When the last piece of it arrived. */
   heardAt: number;
   readonly chunks: Map<number, Buffer>;
-  bytesBuffered: number;
+  /** All before this one are here. */
+  next: number;
 }
 
 export type SnapshotReceiveResult =
-  | { readonly status: 'pending'; readonly received: number; readonly total: number }
+  | { readonly status: 'pending'; readonly received: number; readonly next: number; readonly total: number }
   | {
       readonly status: 'complete';
       readonly snapshot: ConfigReplicaState;
@@ -934,8 +951,9 @@ export type SnapshotReceiveResult =
   | { readonly status: 'rejected'; readonly reason: string };
 
 /**
- * Bounded reassembler for chunked config snapshot transfers:
- * - Enforces 32 MiB total & 8 MiB per-sender byte ceilings, 30s TTL.
+ * Reassembler for chunked config snapshot transfers:
+ * - Begins one only when there is memory for all of it, and keeps one per sender: a later one holds all that was in it.
+ *   When the same snapshot comes again after a lost link, it goes on with what is here of it.
  * - Enforces monotonic anti-downgrade epoch checks (`chunk.epoch >= minAcceptedEpoch`).
  * - Verifies SHA-256 checksum and fail-closed privacy/policy compliance before completing.
  * - Retires completed or inconsistent transfer IDs so replay/conflicting chunks are rejected.
@@ -948,7 +966,6 @@ interface RetiredTransferEntry {
 export class ConfigSnapshotTransfers {
   private readonly pending = new Map<string, PendingTransfer>();
   private readonly retired = new Map<string, RetiredTransferEntry>(); // JSON.stringify([senderId, transferId]) -> { senderId, retiredAt }
-  private totalBytesBuffered = 0;
   private minAcceptedEpoch = 0;
 
   constructor(private readonly nowFn: () => number = () => Date.now(), initialEpoch = 0) {
@@ -975,9 +992,7 @@ export class ConfigSnapshotTransfers {
   private pruneExpired(now: number): void {
     for (const [key, t] of this.pending.entries()) {
       if (now - t.heardAt > SNAPSHOT_TRANSFER_TTL_MS || now < t.heardAt) {
-        this.totalBytesBuffered -= t.bytesBuffered;
-        this.pending.delete(key);
-        this.recordRetired(key, t.senderId, now);
+        this.retire(key, t.senderId, now);
       }
     }
     for (const [key, entry] of this.retired.entries()) {
@@ -1012,28 +1027,8 @@ export class ConfigSnapshotTransfers {
     this.retired.set(key, { senderId, retiredAt: now });
   }
 
-  private senderBytes(senderId: string): number {
-    let sum = 0;
-    for (const t of this.pending.values()) {
-      if (t.senderId === senderId) sum += t.bytesBuffered;
-    }
-    return sum;
-  }
-
-  private senderPendingCount(senderId: string): number {
-    let count = 0;
-    for (const t of this.pending.values()) {
-      if (t.senderId === senderId) count += 1;
-    }
-    return count;
-  }
-
   private retire(key: string, senderId: string, now: number): void {
-    const existing = this.pending.get(key);
-    if (existing) {
-      this.totalBytesBuffered -= existing.bytesBuffered;
-      this.pending.delete(key);
-    }
+    this.pending.delete(key);
     this.recordRetired(key, senderId, now);
   }
 
@@ -1119,22 +1114,29 @@ export class ConfigSnapshotTransfers {
 
     let state = this.pending.get(key);
     if (!state) {
+      const before = [...this.pending.values()].find((t) => t.senderId === chunk.senderId);
+      if (before) this.retire(this.transferKey(before.senderId, before.transferId), before.senderId, now);
       if (this.pending.size >= SNAPSHOT_MAX_PENDING_TRANSFERS) {
         return { status: 'rejected', reason: 'Too many concurrent pending snapshot transfers' };
       }
-      if (this.senderPendingCount(chunk.senderId) >= SNAPSHOT_MAX_PENDING_PER_SENDER) {
-        return { status: 'rejected', reason: 'Per-sender concurrent snapshot transfer limit exceeded' };
+      if (before?.sha256 === chunk.sha256 && before.totalChunks === chunk.totalChunks && before.epoch <= chunk.epoch) {
+        state = { ...before, transferId: chunk.transferId, epoch: chunk.epoch };
+      } else {
+        if (!hasRoomForText(chunk.totalChunks * SNAPSHOT_CHUNK_BYTES)) {
+          this.retire(key, chunk.senderId, now);
+          return { status: 'rejected', reason: `Too little free memory for a config snapshot of ${chunk.totalChunks} chunks` };
+        }
+        state = {
+          transferId: chunk.transferId,
+          senderId: chunk.senderId,
+          epoch: chunk.epoch,
+          totalChunks: chunk.totalChunks,
+          sha256: chunk.sha256,
+          heardAt: now,
+          chunks: new Map(),
+          next: 0,
+        };
       }
-      state = {
-        transferId: chunk.transferId,
-        senderId: chunk.senderId,
-        epoch: chunk.epoch,
-        totalChunks: chunk.totalChunks,
-        sha256: chunk.sha256,
-        heardAt: now,
-        chunks: new Map(),
-        bytesBuffered: 0,
-      };
       this.pending.set(key, state);
     } else if (state.totalChunks !== chunk.totalChunks || state.sha256 !== chunk.sha256 || state.epoch !== chunk.epoch) {
       this.retire(key, chunk.senderId, now);
@@ -1148,28 +1150,18 @@ export class ConfigSnapshotTransfers {
         this.retire(key, chunk.senderId, now);
         return { status: 'rejected', reason: 'Conflicting duplicate snapshot chunk; transfer retired' };
       }
-      if (state.chunks.size < state.totalChunks) {
-        return { status: 'pending', received: state.chunks.size, total: state.totalChunks };
+      if (state.next < state.totalChunks) {
+        return { status: 'pending', received: state.chunks.size, next: state.next, total: state.totalChunks };
       }
       // All chunks are already buffered (e.g. a previous `deferCommit: true` call completed
       // reassembly but persistence threw before `commit()` and the sender retransmitted).
       // Fall through to reassemble, validate, and re-return `{ status: 'complete', ... }`.
     } else {
-      if (this.senderBytes(chunk.senderId) + decoded.length > SNAPSHOT_MAX_SENDER_BYTES) {
-        this.retire(key, chunk.senderId, now);
-        return { status: 'rejected', reason: 'Per-sender snapshot buffer limit exceeded' };
-      }
-      if (this.totalBytesBuffered + decoded.length > SNAPSHOT_MAX_TOTAL_BYTES) {
-        this.retire(key, chunk.senderId, now);
-        return { status: 'rejected', reason: 'Total snapshot buffer limit exceeded' };
-      }
-
       state.chunks.set(chunk.index, decoded);
-      state.bytesBuffered += decoded.length;
-      this.totalBytesBuffered += decoded.length;
+      while (state.chunks.has(state.next)) state.next += 1;
 
-      if (state.chunks.size < state.totalChunks) {
-        return { status: 'pending', received: state.chunks.size, total: state.totalChunks };
+      if (state.next < state.totalChunks) {
+        return { status: 'pending', received: state.chunks.size, next: state.next, total: state.totalChunks };
       }
     }
 
@@ -1197,9 +1189,6 @@ export class ConfigSnapshotTransfers {
           this.retire(key, chunk.senderId, now);
           return { status: 'rejected', reason: `Snapshot contains disallowed config path "${path}": ${cls.reason}` };
         }
-        if (normalized.value !== undefined) {
-          assertNoRawSecretInReplica(path, normalized.value);
-        }
         normalizedEntries[path] = normalized;
       }
       let finalized = false;
@@ -1214,11 +1203,7 @@ export class ConfigSnapshotTransfers {
       const abortTransfer = (): void => {
         if (finalized) return;
         finalized = true;
-        const existing = this.pending.get(key);
-        if (existing === state) {
-          this.totalBytesBuffered = Math.max(0, this.totalBytesBuffered - existing.bytesBuffered);
-          this.pending.delete(key);
-        }
+        if (this.pending.get(key) === state) this.pending.delete(key);
       };
       if (options?.deferCommit) {
         return {
@@ -1243,11 +1228,6 @@ export class ConfigSnapshotTransfers {
   pendingCount(): number {
     this.pruneExpired(this.nowFn());
     return this.pending.size;
-  }
-
-  bufferedBytes(): number {
-    this.pruneExpired(this.nowFn());
-    return this.totalBytesBuffered;
   }
 
   retiredCount(): number {

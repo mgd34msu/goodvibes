@@ -147,7 +147,7 @@ export const onlySaysWhere = (part: string, canBeInOnePassword = true): string =
   `This only says where the ${signInPart(part)} is kept. Enter the ${signInPart(part)} itself${canBeInOnePassword ? ', or its place in 1Password (op://…)' : ''}.`;
 
 export const notEncrypted = (tokenKey: string, host: string): string =>
-  `The ${nameOf(tokenKey)} is not sent to ${host} without encryption. Use an address with https://.`;
+  `The ${nameOf(tokenKey)} is not sent to ${host} without encryption. Use an https:// address.`;
 
 /** `what` is the part of the address that was typed: the workspace, the repository and so on. */
 export const cantBe = (typed: string, what: string, service: string): string =>

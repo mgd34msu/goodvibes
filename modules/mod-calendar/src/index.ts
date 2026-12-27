@@ -1083,7 +1083,7 @@ export class CalendarStore {
     this.assertNotDisposed();
     const { provider, caldavUrl, credentials } = input;
     if (provider === 'caldav' && caldavUrl?.trim()) {
-      const openHost = await openlyOnInternet(assertSafeCaldavBaseUrl(caldavUrl), 'CalDAV URL', this.options?.dnsLookupFn);
+      const openHost = await openlyOnInternet(assertSafeCaldavBaseUrl(caldavUrl), 'the address of the CalDAV server', this.options?.dnsLookupFn);
       if (openHost !== undefined) throw new Error(notEncrypted('CALDAV_PASSWORD', openHost));
     }
     if (provider === 'caldav' && caldavUrl?.trim() && credentials?.password) {
@@ -1879,7 +1879,7 @@ export class CalendarStore {
       throw new Error(`Calendar account "${acc.id}" is not a CalDAV account (provider="${acc.provider}")`);
     }
     if (!acc.caldavUrl?.trim()) throw new Error(noAddressStored(acc));
-    const safeBaseUrl = assertSafeServiceBaseUrl(acc.caldavUrl, 'CalDAV URL', { preserveTrailingSlash: true });
+    const safeBaseUrl = assertSafeServiceBaseUrl(acc.caldavUrl, 'the address of the CalDAV server', { preserveTrailingSlash: true });
     const { credentials: creds, unresolvedFields } = await this.accounts.readCredentialsStrictAsync(acc.id);
     if (unresolvedFields.length > 0) throw new Error(partsNotRead(`the calendar "${acc.label}"`, unresolvedFields));
     const { username = '', password = '' } = creds ?? await this.signInOfSettings(new URL(safeBaseUrl).origin) ?? {};
@@ -2405,8 +2405,8 @@ export class CalendarStore {
     if (input.accountId) {
       acc = this.accountAt(input.accountId, 'caldav');
       if (!acc.caldavUrl?.trim()) throw new Error(noAddressStored(acc));
-      const accountUrl = assertSafeServiceBaseUrl(acc.caldavUrl, 'CalDAV URL', { preserveTrailingSlash: true });
-      safeUrl = await validateCaldavUrl(input.url ?? accountUrl, 'CalDAV URL');
+      const accountUrl = assertSafeServiceBaseUrl(acc.caldavUrl, 'the address of the CalDAV server', { preserveTrailingSlash: true });
+      safeUrl = await validateCaldavUrl(input.url ?? accountUrl, 'the address of the CalDAV server');
       this.assertStillThere(accountUrl, safeUrl, source);
       const { credentials: creds, unresolvedFields } = await this.accounts.readCredentialsStrictAsync(acc.id);
       if (
@@ -2423,7 +2423,7 @@ export class CalendarStore {
       const settingsUrl = isAllGiven ? undefined : await this.ofSettings('CALDAV_URL');
       const rawUrl = input.url ?? settingsUrl;
       if (!rawUrl) throw new Error(NO_CALDAV_SERVER);
-      safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
+      safeUrl = await validateCaldavUrl(rawUrl, 'the address of the CalDAV server');
       if (settingsUrl) this.assertStillThere(assertSafeServiceBaseUrl(settingsUrl, 'CALDAV_URL', { preserveTrailingSlash: true }), safeUrl, source);
       user = explicitUser ?? await this.ofSettings('CALDAV_USERNAME') ?? '';
       pass = explicitPass ?? await this.ofSettings('CALDAV_PASSWORD') ?? '';

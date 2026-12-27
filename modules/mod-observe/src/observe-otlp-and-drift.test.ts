@@ -141,8 +141,8 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
 
     // SSRF guard blocks cloud metadata endpoint, embedded credentials, and query/fragments fail-closed at configure() time
     expect(() => exporter.configure({ endpoint: 'http://169.254.169.254' })).toThrow();
-    expect(() => exporter.configure({ endpoint: 'http://user:secret@127.0.0.1:4318/v1/metrics' })).toThrow(/credentials/i);
-    expect(() => exporter.configure({ endpoint: 'http://127.0.0.1:4318/v1/metrics?token=xyz#frag' })).toThrow(/query|fragment/i);
+    expect(() => exporter.configure({ endpoint: 'http://user:secret@127.0.0.1:4318/v1/metrics' })).toThrow(/user name or password/);
+    expect(() => exporter.configure({ endpoint: 'http://127.0.0.1:4318/v1/metrics?token=xyz#frag' })).toThrow(/has a \? or #/);
 
     // Explicit /v1/metrics base does not double-append /v1/metrics on export
     const sanitizedCfg = exporter.configure({ endpoint: 'http://127.0.0.1:4318/v1/metrics/' });
@@ -668,7 +668,7 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
       expect(rebindRes).toEqual({ exported: 0, failed: 0 });
       expect(lookupCount).toBe(2);
       expect(rebindHits).toBe(1);
-      expect(rebindExporter.status().lastError).toMatch(/metadata|blocked/i);
+      expect(rebindExporter.status().lastError).toMatch(/never connects/);
     } finally {
       server.stop(true);
     }

@@ -677,7 +677,7 @@ describe('mod-voice', () => {
         undefined,
         async () => [{ address: '169.254.169.254' }],
       );
-      await expect(cloudRebind.synthesize({ text: 'hello', provider: 'elevenlabs' })).rejects.toThrow(/restricted IP/i);
+      await expect(cloudRebind.synthesize({ text: 'hello', provider: 'elevenlabs' })).rejects.toThrow(/never connects there/);
     } finally {
       voiceServer.stop(true);
     }

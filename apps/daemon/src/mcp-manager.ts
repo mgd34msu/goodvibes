@@ -303,7 +303,7 @@ function isForbidden(err: unknown): boolean {
 
 /** What signing in at this address may do: at a server in the user's own network also without HTTPS, and there only at that server. */
 export async function mcpSignInReach(serverUrl: string): Promise<{ readonly allowHttp?: true; readonly allowPrivateHost?: true }> {
-  const { url, addresses } = await resolveSafeServiceDestination(serverUrl, 'MCP server URL', { allowQuery: true, preserveTrailingSlash: true });
+  const { url, addresses } = await resolveSafeServiceDestination(serverUrl, 'the address of the MCP server', { allowQuery: true, preserveTrailingSlash: true });
   return isRestrictedHost(url.hostname) || addresses.some(isRestrictedHost) ? { allowHttp: true, allowPrivateHost: true } : {};
 }
 
@@ -1258,7 +1258,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       if (cfg.persist !== false && !cfg.waitsUnderLock && !goesOnMeanwhile) {
         assertRunning();
         if (isProgram && !cfg.command?.length) throw new Error(`The MCP server "${cfg.id}" needs a command or an address.`);
-        if (!isProgram) assertSafeServiceBaseUrl(cfg.url ?? '', `MCP server "${cfg.id}" URL`, { allowQuery: true, preserveTrailingSlash: true });
+        if (!isProgram) assertSafeServiceBaseUrl(cfg.url ?? '', `the address of the MCP server "${cfg.id}"`, { allowQuery: true, preserveTrailingSlash: true });
         save();
         dropOldSignIns();
         startNow(cfg.id);

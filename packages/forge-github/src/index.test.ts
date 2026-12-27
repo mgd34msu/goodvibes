@@ -102,9 +102,9 @@ describe('forge-github', () => {
   });
 
   test('blocks SSRF/metadata apiBaseUrl, refuses redirects, cancels error bodies, and validates slugs/refs', async () => {
-    expect(() => new GitHubForgeService({ apiBaseUrl: 'http://169.254.169.254/latest' })).toThrow(/metadata/i);
+    expect(() => new GitHubForgeService({ apiBaseUrl: 'http://169.254.169.254/latest' })).toThrow(/never connects/);
     expect(() => new GitHubForgeService({ apiBaseUrl: 'file:///etc/passwd' })).toThrow(/http/i);
-    expect(() => new GitHubForgeService({ apiBaseUrl: 'https://user:pass@api.github.com' })).toThrow(/credentials/i);
+    expect(() => new GitHubForgeService({ apiBaseUrl: 'https://user:pass@api.github.com' })).toThrow(/has a user name or password in it/);
 
     // DNS resolving to cloud metadata IP is blocked
     const dnsSvc = new GitHubForgeService({
@@ -112,7 +112,7 @@ describe('forge-github', () => {
       fetchImpl: async () => new Response('{}'),
       dnsLookupFn: async () => [{ address: '169.254.169.254' }],
     });
-    await expect(dnsSvc.listPullRequests('org', 'repo')).rejects.toThrow(/metadata/i);
+    await expect(dnsSvc.listPullRequests('org', 'repo')).rejects.toThrow(/never connects/);
 
     // Redirects and HTTP error responses both cancel resp.body and throw
     let redirectCancelled = false;
@@ -263,7 +263,7 @@ describe('forge-github', () => {
         token: 'test-token',
         dnsLookupFn: async () => [{ address: '127.0.0.1' }],
       });
-      await expect(publicRebindSvc.listPullRequests('org', 'repo')).rejects.toThrow(/restricted IP/i);
+      await expect(publicRebindSvc.listPullRequests('org', 'repo')).rejects.toThrow(/leads to 127\.0\.0\.1, which is this computer/);
     } finally {
       srv.stop(true);
     }
@@ -329,7 +329,7 @@ describe('forge-github', () => {
       token: 'test-token',
       dnsLookupFn: async () => [{ address: '127.0.0.1' }],
     });
-    await expect(dotPublicSvc.listPullRequests('org', 'repo')).rejects.toThrow(/restricted IP/i);
+    await expect(dotPublicSvc.listPullRequests('org', 'repo')).rejects.toThrow(/leads to 127\.0\.0\.1, which is this computer/);
 
     // Canonicalized HTTPS host strips trailing dot in outbound fetch URLs
     let requestedUrl = '';

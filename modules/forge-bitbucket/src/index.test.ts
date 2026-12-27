@@ -172,7 +172,7 @@ describe('forge-bitbucket', () => {
       async () => new Response('{}', { status: 200 }),
       { BITBUCKET_TOKEN: 'bb-synthetic-token-002', BITBUCKET_API_BASE: 'http://169.254.169.254/latest' },
     );
-    await expect(metadataSvc.listPullRequests('acme', 'app')).rejects.toThrow(/metadata|restricted|blocked/i);
+    await expect(metadataSvc.listPullRequests('acme', 'app')).rejects.toThrow(/never connects/);
 
     const publicHttpSvc = new BitbucketForgeService(
       async () => new Response('{}', { status: 200 }),

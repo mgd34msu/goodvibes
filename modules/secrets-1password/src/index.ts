@@ -111,7 +111,7 @@ export class OnePasswordService {
       }
       const safeConnectHost = this.validateConnectHost();
       if (safeConnectHost !== undefined) {
-        await assertSafeServiceBaseUrlResolved(safeConnectHost, '1Password Connect host');
+        await assertSafeServiceBaseUrlResolved(safeConnectHost, 'the address of 1Password Connect');
       }
       // Clear ALL ambient `process.env` OP_* credentials and config overrides (`OP_SESSION_*`,
       // `OP_ACCOUNT`, `OP_VAULT`, `OP_CONFIG_DIR`, etc.) before re-applying explicit `this.env`
@@ -177,7 +177,7 @@ export class OnePasswordService {
 
   private validateConnectHost(): string | undefined {
     const host = this.options?.vaultSecretResolver?.('OP_CONNECT_HOST')?.trim() || this.env['OP_CONNECT_HOST']?.trim();
-    return host ? assertSafeServiceBaseUrl(host, '1Password Connect host') : undefined;
+    return host ? assertSafeServiceBaseUrl(host, 'the address of 1Password Connect') : undefined;
   }
 
   private getRedactionSecrets(): string[] {

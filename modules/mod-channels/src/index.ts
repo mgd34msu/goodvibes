@@ -7,7 +7,7 @@ import { runSchemaMigrations } from '@goodvibes/kernel';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
-  assertSafeServiceBaseUrl, isAtHome, isCloudMetadataHost, MAX_LIST_PAGE_BYTES, pinnedHttpRequestAnyAddress, readBoundedJsonStrict, requestUntilSilent, resolveSafePublicDestination, resolveSafeServiceDestination, type DnsLookupFn, type ResolvedDestination,
+  assertSafeServiceBaseUrl, CloudAddressError, isAtHome, isCloudMetadataHost, MAX_LIST_PAGE_BYTES, pinnedHttpRequestAnyAddress, readBoundedJsonStrict, requestUntilSilent, resolveSafePublicDestination, resolveSafeServiceDestination, type DnsLookupFn, type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import { registerChannelsAbiHandlers } from './abi-routes.ts';
 export { MOD_CHANNELS_OWNED_TABLES } from './abi-routes.ts';
@@ -537,9 +537,7 @@ function validateChannelTarget(kind: ChannelKind, raw: string): string {
     if (parsed.username || parsed.password) {
       throw new Error('This address has a name or password in it. Leave them out.');
     }
-    if (isCloudMetadataHost(parsed.hostname)) {
-      throw new Error(`GoodVibes does not send to ${parsed.hostname}: a cloud server gives out its own keys there.`);
-    }
+    if (isCloudMetadataHost(parsed.hostname)) throw new CloudAddressError(parsed.hostname);
     const [link, sentence] = LINKS_TO_CHATS[kind] ?? [];
     if (link?.test(parsed.toString())) throw new Error(sentence);
     return parsed.toString();
@@ -3543,7 +3541,7 @@ export class ChannelManager implements MessageTaker {
             ? await lookedUp(resolveSafeServiceDestination(haBase, 'HOME_ASSISTANT_URL', { dnsLookupFn: this.options?.dnsLookupFn, signal: stop }), stop)
             : { url: new URL(haBase), addresses: [] };
           if (haDest.url.protocol === 'http:' && !isAtHome(haDest)) {
-            throw new Error(`${haDest.url.hostname} is on the internet, so the address of Home Assistant has to begin with https://.`);
+            throw new Error(`The address of Home Assistant has to begin with https:// because ${haDest.url.hostname} is on the internet.`);
           }
           return haDest;
         };

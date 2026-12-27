@@ -1212,7 +1212,7 @@ export async function fetchProviderOnce(
       targetUrl = new URL(url);
       addresses = options.resolvedAddresses;
     } else {
-      const dest = await resolveSafeServiceDestination(url, options.label, {
+      const dest = await resolveSafeServiceDestination(url, `the address of ${options.label}`, {
         allowQuery: true,
         ...(options.dnsLookupFn ? { dnsLookupFn: options.dnsLookupFn } : {}),
         signal: init.signal ?? undefined,

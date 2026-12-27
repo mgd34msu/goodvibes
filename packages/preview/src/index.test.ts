@@ -50,9 +50,9 @@ describe('preview', () => {
     expect(reg.list().length).toBe(0);
 
     // Cloud metadata hosts, embedded credentials, non-http, and port mismatches are rejected
-    expect(() => reg.register({ url: 'http://169.254.169.254:80/latest', port: 80, title: 'IMDS' })).toThrow(/metadata/i);
-    expect(() => reg.register({ url: 'http://metadata.google.internal:80', port: 80, title: 'GCP' })).toThrow(/metadata/i);
-    expect(() => reg.register({ url: 'http://user:pass@127.0.0.1:3000', port: 3000, title: 'Creds' })).toThrow(/credentials/i);
+    expect(() => reg.register({ url: 'http://169.254.169.254:80/latest', port: 80, title: 'IMDS' })).toThrow(/never connects/);
+    expect(() => reg.register({ url: 'http://metadata.google.internal:80', port: 80, title: 'GCP' })).toThrow(/never connects/);
+    expect(() => reg.register({ url: 'http://user:pass@127.0.0.1:3000', port: 3000, title: 'Creds' })).toThrow(/has a user name or password in it/);
     expect(() => reg.register({ url: 'http://127.0.0.1:3000', port: 5173, title: 'Mismatch' })).toThrow(/does not match/i);
     expect(() => reg.register({ url: 'file:///etc/passwd', port: 80, title: 'File' })).toThrow(/http/i);
 
@@ -234,7 +234,7 @@ describe('createPreviewModule RPC surface', () => {
     ).rejects.toThrow(/local loopback host/i);
     await expect(
       rpcs.get('preview.register')!.invoke({ url: 'http://169.254.169.254:80', port: 80, title: 'IMDS' }),
-    ).rejects.toThrow(/metadata/i);
+    ).rejects.toThrow(/never connects/);
     await expect(
       rpcs.get('preview.register')!.invoke({ url: 'http://127.0.0.1:8080', port: 8081, title: 'Mismatch' }),
     ).rejects.toThrow(/does not match/i);

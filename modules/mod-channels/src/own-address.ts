@@ -4,7 +4,7 @@ import { lookedUp } from './refusals.ts';
 
 const AS_ENTERED = { allowQuery: true, preserveTrailingSlash: true } as const;
 
-export const notUnencrypted = (host: string): string => `${host} is on the internet, so its address has to begin with https://.`;
+export const notUnencrypted = (host: string): string => `The address has to begin with https:// because ${host} is on the internet.`;
 
 /** Throws for a number on the internet without encryption. Where a name leads is only known when it is looked up. */
 export function assertEncrypted(url: URL): void {

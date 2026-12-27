@@ -376,6 +376,7 @@ interface RawPermissionRuleRow {
   readonly path_prefix: unknown;
   readonly match_key: unknown;
   readonly covers: unknown;
+  readonly host: unknown;
   readonly in_advance: unknown;
   readonly action: unknown;
   readonly created_at: unknown;
@@ -463,6 +464,9 @@ function parsePersistedPermissionRuleRow(
   if (r.match_key !== null && typeof r.match_key !== 'string') {
     throw new Error(`Malformed permission_rules row "${r.id}": invalid match_key`);
   }
+  if (r.host !== null && typeof r.host !== 'string') {
+    throw new Error(`Malformed permission_rules row "${r.id}": invalid host`);
+  }
   return {
     id: r.id,
     scope: r.scope as 'once' | 'session' | 'workspace' | 'always',
@@ -473,6 +477,7 @@ function parsePersistedPermissionRuleRow(
     ...(r.path_prefix !== null ? { pathPrefix: r.path_prefix } : {}),
     ...(r.match_key !== null ? { matchKey: r.match_key } : {}),
     ...(typeof r.covers === 'string' ? { covers: r.covers } : {}),
+    ...(r.host !== null ? { host: r.host } : {}),
     ...(r.in_advance ? { inAdvance: true } : {}),
     action: r.action,
     createdAt: r.created_at,
@@ -485,7 +490,7 @@ function readPermissionRules(db: Database): ReturnType<EventSink['listPermission
     db.query<{ name: string }, []>('PRAGMA table_info(permission_rules)').all().map((c) => c.name),
   );
   if (columns.size === 0) return [];
-  const added = ['command_prefix', 'path_prefix', 'match_key', 'covers', 'in_advance']
+  const added = ['command_prefix', 'path_prefix', 'match_key', 'covers', 'host', 'in_advance']
     .map((name) => (columns.has(name) ? name : `NULL AS ${name}`))
     .join(', ');
   return db.query<RawPermissionRuleRow, []>(

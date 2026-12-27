@@ -605,7 +605,7 @@ export class HookChainEngine {
     const allowInternal = input.allowInternal === true;
     const validatedUrl = trimmedUrl
       ? allowInternal
-        ? assertSafeServiceBaseUrl(trimmedUrl, `Hook "${trimmedName}" URL`, { allowQuery: true })
+        ? assertSafeServiceBaseUrl(trimmedUrl, `the address of the hook "${trimmedName}"`, { allowQuery: true })
         : (() => {
             const parsed = assertSafePublicHttpUrl(trimmedUrl);
             return `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}${parsed.search}`;
@@ -1033,7 +1033,7 @@ export class HookChainEngine {
         try {
           // Always enforce synchronous URL/SSRF validation before any DNS resolution or background dispatch
           if (rule.allowInternal === true) {
-            normalizedUrl = assertSafeServiceBaseUrl(url, `Hook "${rule.name}" URL`, { allowQuery: true });
+            normalizedUrl = assertSafeServiceBaseUrl(url, `the address of the hook "${rule.name}"`, { allowQuery: true });
           } else {
             const parsed = assertSafePublicHttpUrl(url);
             normalizedUrl = `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}${parsed.search}`;
@@ -1052,7 +1052,7 @@ export class HookChainEngine {
             return { url: new URL(normalizedUrl), addresses: [] };
           }
           return rule.allowInternal === true
-            ? resolveSafeServiceDestination(normalizedUrl, `Hook "${rule.name}" URL`, {
+            ? resolveSafeServiceDestination(normalizedUrl, `the address of the hook "${rule.name}"`, {
                 allowQuery: true,
                 ...(context?.dnsLookupFn ? { dnsLookupFn: context.dnsLookupFn } : {}),
                 signal,

@@ -1305,7 +1305,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           throw new Error(`${p.key} must be a string or null`);
         }
         if (typeof p.value === 'string' && p.value.trim()) {
-          await assertSafeServiceBaseUrlResolved(p.value.trim(), p.key, ONLY_TO_SAVE);
+          await assertSafeServiceBaseUrlResolved(p.value.trim(), `the address of the ${p.key === 'embeddings.baseUrl' ? 'embedding provider' : 'decision model'}`, ONLY_TO_SAVE);
         }
       }
       if (p.key === 'decision.model') {
@@ -1321,7 +1321,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           }
           return ((entry as Record<string, unknown>)['baseUrl'] as string).trim();
         });
-        await Promise.all(addresses.map((address) => assertSafeServiceBaseUrlResolved(address, 'decision.fallbacks[].baseUrl', ONLY_TO_SAVE)));
+        await Promise.all(addresses.map((address) => assertSafeServiceBaseUrlResolved(address, 'the address of the decision model', ONLY_TO_SAVE)));
       }
       if (p.key.startsWith('session.overrides.')) {
         throw new Error(CHAT_HAS_ITS_OWN);

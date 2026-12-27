@@ -639,6 +639,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         save: (rule) => sink.savePermissionRule(rule),
         revoke: (id) => sink.revokePermissionRule(id),
       },
+      hostOf: (toolName, input) => tools.get(toolName)?.hostOf?.(input),
     });
     for (const entry of savedNeverRun) {
       try {
@@ -1311,6 +1312,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       stop: (program) => programActivities.closeProgram(program),
     });
+    live.outsideKeyListeners.add(() => programAccounts.lookAtReferences());
     const driversBundle = createDaemonDrivers({
       programAccounts,
       options,

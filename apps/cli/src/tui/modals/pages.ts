@@ -284,6 +284,7 @@ export function buildPagesModal(input: PageToDraw): SurfaceLayer {
     insetLines(frame.canvas, p, p.l, p.top, lines);
     frame.hintRight = scrollCountText(above, below);
   }
+  let rowsBelow = 0;
   if (top <= listBottom && view.rows.length > 0 && editor?.cursor === undefined) {
     const selected = Math.min(view.rows.length - 1, input.selectedIndex);
     const rows: KitRow[] = view.rows.flatMap((row, idx) => [
@@ -300,7 +301,8 @@ export function buildPagesModal(input: PageToDraw): SurfaceLayer {
       },
     ]);
     const shown = drawList(frame.canvas, { rows, top, bottom: listBottom, x0: frame.l, x1: frame.r });
-    frame.hintRight = scrollCountText(shown.above, shown.below + (view.rowsToCome ?? 0));
+    rowsBelow = shown.below + (view.rowsToCome ?? 0);
+    frame.hintRight = scrollCountText(shown.above, rowsBelow);
   }
   if (before.length > 0 || written.length > 0 || diff) {
     const from = scrolledBy(input, laidOut);
@@ -312,7 +314,8 @@ export function buildPagesModal(input: PageToDraw): SurfaceLayer {
       ? roomLeft > 0 ? diffRows(diff, fromThere, width, roomLeft, tokens, false, false) : []
       : written.slice(fromThere, fromThere + roomLeft).map((line): InsetLine => ({ text: line, style })))];
     shown.forEach((line, index) => frame.canvas.put(frame.l, writtenTop + index, line.text, line.style));
-    frame.hintRight = scrollCountText(from, longestScroll - from);
+    // ↓ goes through the rows first, so what is left of them is counted before the text
+    if (from > 0 || rowsBelow === 0) frame.hintRight = scrollCountText(from, longestScroll - from) || frame.hintRight;
   }
   if (searchLine) frame.canvas.put(frame.l, searchTop, searchLine.text, searchLine.style);
   // Its place is among the keys

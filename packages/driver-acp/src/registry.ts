@@ -1,3 +1,4 @@
+import { noAgentFor } from '@goodvibes/contracts/programs';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   isPathWithinAnyBindRoot,
@@ -436,7 +437,7 @@ export class DynamicAcpRegistry {
     const normalizedId = normalizeAgentId(agentId);
     const entry = this.entries.get(normalizedId);
     if (!entry) {
-      throw new AcpHostError('spawn', `Unknown ACP agent "${normalizedId}"`);
+      throw new AcpHostError('spawn', noAgentFor(normalizedId));
     }
     const policy = this.getEffectivePolicy();
     if (!isAcpAgentAllowed(policy, entry.id)) {

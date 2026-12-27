@@ -5,6 +5,7 @@ import {
 } from '@goodvibes/contracts';
 import {
   assertSafeServiceBaseUrl,
+  CloudAddressError,
   isAtHome,
   isCloudMetadataHost,
   pinnedHttpRequestAnyAddress,
@@ -93,7 +94,11 @@ function assertNoIrcControlChars(value: string, label: string): string {
 }
 
 const withoutPassword = (what: string): string => `The address of ${what} has a name or password in it. Leave them out, and enter the password beside it.`;
-const notReachedFromHere = (host: string): string => (host ? `GoodVibes does not go to ${host}: a cloud server gives out its own keys there.` : 'The name of the IRC server is missing.');
+
+function assertIrcHost(host: string): void {
+  if (!host) throw new Error('The name of the IRC server is missing.');
+  if (isCloudMetadataHost(host)) throw new CloudAddressError(host);
+}
 
 export interface ParsedIrcTarget {
   readonly host: string;
@@ -127,9 +132,7 @@ export function parsePinnedIrcServerOrigin(rawUrl: string): ParsedPinnedIrcOrigi
     throw new Error('Write only the server here, such as ircs://irc.libera.chat, without a channel.');
   }
   const host = parsed.hostname.toLowerCase();
-  if (!host || isCloudMetadataHost(host)) {
-    throw new Error(notReachedFromHere(host));
-  }
+  assertIrcHost(host);
   const port = parsed.port ? Number(parsed.port) : 6697;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error(`${parsed.port} is no port. Ports go from 1 to 65535.`);
@@ -155,9 +158,7 @@ export function parseIrcTarget(rawTarget: string): ParsedIrcTarget {
     throw new Error(withoutPassword('the IRC channel'));
   }
   const host = parsed.hostname.toLowerCase();
-  if (!host || isCloudMetadataHost(host)) {
-    throw new Error(notReachedFromHere(host));
-  }
+  assertIrcHost(host);
   const port = parsed.port ? Number(parsed.port) : 6697;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error(`${parsed.port} is no port. Ports go from 1 to 65535.`);
@@ -192,7 +193,7 @@ export function parseMatrixTarget(rawTarget: string): { readonly homeserverUrl: 
   if (/[\r\n\0]/.test(rawBase) || /[\r\n\0]/.test(roomId)) {
     throw new Error('The Matrix channel has a line break in it.');
   }
-  const parsed = new URL(assertSafeServiceBaseUrl(rawBase, 'Matrix homeserver'));
+  const parsed = new URL(assertSafeServiceBaseUrl(rawBase, 'the address of the Matrix homeserver'));
   assertEncrypted(parsed);
   if (!MATRIX_ROOM_ID_RE.test(roomId)) {
     throw new Error('The ID of a Matrix room begins with ! and stands in the settings of the room. It looks like !room:matrix.example.org, or in newer rooms like ! and 43 letters, digits and signs. All of it belongs here.');
@@ -211,7 +212,7 @@ export function parseMattermostTarget(
   if (sepIdx !== -1) {
     const rawBase = trimmed.slice(0, sepIdx).trim();
     const channelId = trimmed.slice(sepIdx + 1).trim();
-    const parsed = new URL(assertSafeServiceBaseUrl(rawBase, 'Mattermost server'));
+    const parsed = new URL(assertSafeServiceBaseUrl(rawBase, 'the address of the Mattermost server'));
     assertEncrypted(parsed);
     if (!MATTERMOST_CHANNEL_ID_RE.test(channelId)) {
       throw new Error('The ID of a Mattermost channel has 16 to 64 letters and digits. It stands in the information about the channel.');
@@ -343,12 +344,13 @@ async function executePinnedServiceRequest(opts: {
   readonly fetchImpl: typeof fetch;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
 }): Promise<Response> {
+  const address = `the address of the ${opts.label}`;
   const dest = opts.fetchImpl === fetch || opts.dnsLookupFn
-    ? await lookedUp(resolveSafeServiceDestination(opts.baseUrl, opts.label, {
+    ? await lookedUp(resolveSafeServiceDestination(opts.baseUrl, address, {
         ...(opts.dnsLookupFn ? { dnsLookupFn: opts.dnsLookupFn } : {}),
         signal: opts.stop,
       }), opts.stop)
-    : { url: new URL(assertSafeServiceBaseUrl(opts.baseUrl, opts.label)), addresses: [] as readonly string[] };
+    : { url: new URL(assertSafeServiceBaseUrl(opts.baseUrl, address)), addresses: [] as readonly string[] };
   if (dest.url.protocol === 'http:' && !isAtHome(dest)) throw new Error(notUnencrypted(dest.url.hostname));
   const fullUrl = new URL(`${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}${opts.path}`);
   const init = { method: opts.method, headers: opts.headers, ...(opts.body === undefined ? {} : { body: opts.body }) };
@@ -535,7 +537,7 @@ function assertWebAddress(typed: string, addressKey: string): void {
 
 function validatePinnedServiceOrigin(rawUrl: string, label: string, addressKey: string): string {
   assertWebAddress(rawUrl, addressKey);
-  const parsed = new URL(assertSafeServiceBaseUrl(rawUrl, label));
+  const parsed = new URL(assertSafeServiceBaseUrl(rawUrl, `the address of the ${label}`));
   assertEncrypted(parsed);
   return parsed.origin;
 }

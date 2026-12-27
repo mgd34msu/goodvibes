@@ -273,7 +273,7 @@ describe('mod-browser', () => {
     const rebindCtrl = new BrowserController(undefined, fakeFetch, {
       dnsLookupFn: async (host) => (host === 'rebind.evil.test' ? [{ address: '169.254.169.254' }] : [{ address: '93.184.216.34' }]),
     });
-    await expect(rebindCtrl.open('https://rebind.evil.test/')).rejects.toThrow(/restricted IP/i);
+    await expect(rebindCtrl.open('https://rebind.evil.test/')).rejects.toThrow(/never connects there/);
 
     // P0-4: evaluateCdpInterceptedRequest blocks loopback, IMDS, private LAN, and file://
     const resolvePublic = async (u: string) => {
@@ -6339,20 +6339,20 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     } catch (err) {
       caughtSync = err instanceof Error ? err.message : String(err);
     }
-    expect(caughtSync).toMatch(/Refused URL with embedded credentials/i);
+    expect(caughtSync).toMatch(/has a user name or password in it/);
     expect(caughtSync).not.toContain('alice_r35');
     expect(caughtSync).not.toContain('secret_pw_r35');
 
     const userOnlyUrl = new URL('https://example.test/dashboard');
     userOnlyUrl.username = 'bob_r35';
-    expect(() => assertSafeBrowserUrl(userOnlyUrl.toString())).toThrow(/Refused URL with embedded credentials/i);
+    expect(() => assertSafeBrowserUrl(userOnlyUrl.toString())).toThrow(/has a user name or password in it/);
 
     let fetchCalls = 0;
     const ctrl = new BrowserController(undefined, async () => {
       fetchCalls += 1;
       return new Response('<html><title>Should not fetch</title></html>', { status: 200 });
     });
-    await expect(ctrl.open(credUrl.toString(), 'sess-r35')).rejects.toThrow(/Refused URL with embedded credentials/i);
+    await expect(ctrl.open(credUrl.toString(), 'sess-r35')).rejects.toThrow(/has a user name or password in it/);
     expect(fetchCalls).toBe(0);
     await ctrl.clear();
   });

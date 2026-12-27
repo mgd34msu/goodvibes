@@ -13,8 +13,10 @@ import {
   COMPACT_FIELD,
   DRIVER_IDS,
   fieldProblem,
+  holdOfKeys,
   HOME_FIELD,
   isAccountOn,
+  keyHoldReason,
   MAX_ACCOUNT_VALUE_CHARS,
   MAX_ACCOUNT_VARIABLES,
   MAX_OWN_MODELS,
@@ -25,11 +27,13 @@ import {
   sameProgram,
   shownFields,
   splitArguments,
+  unrefTimer,
   variableNameProblem,
   type AccountChange,
   type AccountModels,
   type AccountVariable,
   type DriverId,
+  type KeyHold,
   type ProgramAccountSettings,
   type ProgramRef,
   type VariableChange,
@@ -39,6 +43,9 @@ import { accountEnv, AccountUnavailableError, codexHomeDir, expandHome, type Acc
 import type { EventSink } from '@goodvibes/kernel';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import { saveWithKeys } from './save-with-keys.ts';
+
+/** A password manager that is unlocked answers before this, and nothing needs to be said about waiting for it. */
+const SAID_AFTER_MS = 2_000;
 
 export interface StoredAccount {
   readonly name?: string | undefined;
@@ -86,8 +93,9 @@ export class ProgramAccounts {
   private readonly rows = new Map<string, { readonly program: ProgramRef; readonly stored: StoredAccount }>();
   /** What references into a password manager led to when they were last read. What runs goes on with it. */
   private readonly resolved = new Map<string, string>();
-  /** Those that could not be read the last time. */
-  private readonly unread = new Set<string>();
+  /** Those that led to nothing, and why. */
+  private readonly unread = new Map<string, KeyHold>();
+  private lateLook: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly deps: ProgramAccountsDeps) {
     const rows = deps.sink.db
@@ -164,7 +172,7 @@ export class ProgramAccounts {
       })),
       models: models ?? {},
       ...(problem ? { problem } : {}),
-      ...(this.references(program).some((reference) => this.unread.has(reference)) ? { canReadAgain: true } : {}),
+      ...(this.references(program).some((reference) => this.unread.get(reference)?.why === 'not-given') ? { canReadAgain: true } : {}),
       running: this.deps.running(program),
     };
   }
@@ -184,9 +192,54 @@ export class ProgramAccounts {
     return this.readNow(program).start;
   }
 
-  /** Reads the references of all programs into a password manager. `again`: also those read a moment ago. */
-  async readReferences(again: boolean): Promise<void> {
-    await Promise.all([...this.rows.values()].map(({ program }) => this.readReferencesOf(program, again)));
+  /**
+   * Takes over what is known by now of all references into a password manager, without waiting for that one: it can want
+   * to be unlocked first. `again`: those it did not give are asked for once more, and the clients are told what came of it.
+   */
+  lookAtReferences(again = false): void {
+    const references = [...new Set([...this.rows.values()].flatMap(({ program }) => this.references(program)))];
+    if (this.look(references) && !this.lateLook) {
+      this.lateLook = setTimeout(() => {
+        this.lateLook = undefined;
+        this.look(references, true);
+      }, SAID_AFTER_MS);
+      unrefTimer(this.lateLook);
+    }
+    if (!again) return;
+    for (const reference of references) {
+      if (this.unread.get(reference)?.why === 'not-given') void this.askFor(reference, true).then(() => this.look([reference]));
+    }
+  }
+
+  /**
+   * The clients are told when something else is to be said now of the accounts that have one of them. Returns whether the
+   * answer to one is still to come, which is only said once it takes long.
+   */
+  private look(references: readonly string[], isLate = false): boolean {
+    let isOther = false;
+    let isOpen = false;
+    for (const reference of references) {
+      const key = this.deps.secrets.outsideKey(reference, {});
+      const before = this.unread.get(reference);
+      if (key?.value) {
+        this.resolved.set(reference, key.value);
+        isOther = this.unread.delete(reference) || isOther;
+        continue;
+      }
+      const now = holdOfKeys([key]) ?? { why: 'not-given', by: 'The password manager', problem: 'Unlock it, then read again.' };
+      if (now.why === 'awaited' && !before && !isLate) {
+        isOpen = true;
+        continue;
+      }
+      this.unread.set(reference, now);
+      isOther ||= before === undefined || keyHoldReason(before) !== keyHoldReason(now);
+    }
+    if (isOther) this.deps.changed();
+    return isOpen;
+  }
+
+  private async askFor(reference: string, bypassCache = false): Promise<void> {
+    await this.deps.secrets.resolveRefAsync(reference, {}, { bypassCache }).catch(() => undefined);
   }
 
   private references(program: ProgramRef): readonly string[] {
@@ -196,16 +249,22 @@ export class ProgramAccounts {
       .filter((value): value is string => value !== undefined && this.isReference(value));
   }
 
-  private async readReferencesOf(program: ProgramRef, bypassCache = false): Promise<void> {
-    await Promise.all(this.references(program).map(async (reference) => {
-      const value = await this.deps.secrets.resolveRefAsync(reference, {}, { bypassCache }).catch(() => undefined);
-      if (value) {
-        this.resolved.set(reference, value);
-        this.unread.delete(reference);
-      } else {
-        this.unread.add(reference);
-      }
-    }));
+  /** Waits for the password manager. When that takes long, the clients say meanwhile what is waited for. */
+  private async readReferencesOf(program: ProgramRef): Promise<void> {
+    const references = this.references(program);
+    if (references.length === 0) return;
+    const late = setTimeout(() => this.look(references, true), SAID_AFTER_MS);
+    unrefTimer(late);
+    await Promise.all(references.map((reference) => this.askFor(reference)));
+    clearTimeout(late);
+    this.look(references);
+  }
+
+  private unreadable(name: string, reference: string | undefined): string {
+    if (reference === undefined) return `The stored value of ${name} cannot be read. Type it again.`;
+    const hold = this.unread.get(reference);
+    const reason = hold && keyHoldReason(hold);
+    return hold?.why === 'awaited' && reason ? reason : [`${name} cannot be read from the password manager.`, reason].filter(Boolean).join(' ');
   }
 
   private isReference(value: string): boolean {
@@ -227,7 +286,7 @@ export class ProgramAccounts {
         if (!text && storedFields[field.id] === undefined) continue;
         const value = text ? this.resolved.get(text) : secret('field', field.id);
         if (value) values[field.id] = value;
-        if (text ? this.unread.has(text) : !value) problem ??= unreadable(field.label, text);
+        if (text ? this.unread.has(text) : !value) problem ??= this.unreadable(field.label, text);
       } else if (text?.trim()) {
         const wrong = fieldProblem(driverId, field, text);
         if (wrong) problem ??= `${field.label}: ${wrong}`;
@@ -239,7 +298,7 @@ export class ProgramAccounts {
       const isReference = value !== undefined && this.isReference(value);
       const read = isStored ? secret('variable', name) : isReference ? this.resolved.get(value) : value;
       env[name] = read || undefined;
-      if (isReference ? this.unread.has(value) : !read) problem ??= unreadable(name, value);
+      if (isReference ? this.unread.has(value) : !read) problem ??= this.unreadable(name, value);
     }
     const { [PATH_FIELD]: typedPath, [ARGUMENTS_FIELD]: typedArguments, ...own } = values;
     const path = typedPath === undefined ? undefined : expandHome(typedPath.trim());
@@ -499,12 +558,6 @@ function secretsIn({ variables = [], storedFields = {} }: StoredAccount): readon
 /** The names of all secrets stored for an account. */
 export function accountSecretNames(program: ProgramRef, stored: StoredAccount, accountId?: string): readonly string[] {
   return secretsIn(stored).map(({ kind, of }) => accountSecretName(program, kind, of, accountId));
-}
-
-function unreadable(name: string, reference: string | undefined): string {
-  return reference === undefined
-    ? `The stored value of ${name} cannot be read. Type it again.`
-    : `${name} cannot be read from the password manager. Unlock it, then read again.`;
 }
 
 function refuse(problem: string | undefined): void {

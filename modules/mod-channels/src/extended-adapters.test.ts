@@ -345,7 +345,7 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
           label: 'Bad Teams',
           target: 'https://169.254.169.254/latest/meta-data',
         }),
-      ).rejects.toThrow(/restricted|blocked|private|metadata/i);
+      ).rejects.toThrow(/never connects/);
 
       await mod.dispose?.();
     } finally {

@@ -580,7 +580,7 @@ export class GitHubForgeService {
   private async destinationOf({ apiBaseUrl, ownHost, token }: GitHubAccess): Promise<ResolvedDestination> {
     const { stop } = this.options;
     if (ownHost === undefined) return resolveSafePublicDestination(apiBaseUrl, this.dnsLookupFn, { requireHttps: true, signal: stop });
-    const to = await resolveSafeServiceDestination(apiBaseUrl, 'GitHub address', { dnsLookupFn: this.dnsLookupFn, signal: stop });
+    const to = await resolveSafeServiceDestination(apiBaseUrl, 'the address of GitHub', { dnsLookupFn: this.dnsLookupFn, signal: stop });
     if (token !== undefined && to.url.protocol === 'http:' && !to.addresses.every(isRestrictedHost)) {
       throw new SignInNeededError(notEncrypted('GITHUB_TOKEN', ownHost));
     }

@@ -183,14 +183,14 @@ function feedAddress(typed: string): string {
   const address = typed.trim().replace(/^webcals?:\/\//i, 'https://');
   if (!URL.canParse(address)) throw new Error('That is no address of a feed. Write it like https://example.com/team.ics.');
   const { protocol, username, password, hostname } = new URL(address);
-  if (protocol !== 'https:' && protocol !== 'http:') throw new Error('The address of a feed has to begin with https://, or with http:// in your own network.');
+  if (protocol !== 'https:' && protocol !== 'http:') throw new Error('The address of a feed has to begin with https:// or, in your own network, with http:// instead.');
   if (username || password) throw new Error("The address of a feed can't have a user name or password in it.");
   if (protocol === 'http:' && isIP(hostname.replace(/^\[|\]$/g, '')) !== 0 && !isRestrictedHost(hostname)) throw new Error(feedNotEncrypted(hostname));
   return assertSafeServiceBaseUrl(address, 'the address of the feed', AS_ENTERED);
 }
 
 const AS_ENTERED = { allowQuery: true, preserveTrailingSlash: true } as const;
-const feedNotEncrypted = (host: string): string => `${host} is on the internet, so the address of the feed has to begin with https://.`;
+const feedNotEncrypted = (host: string): string => `The address of the feed has to begin with https:// because ${host} is on the internet.`;
 
 export function maskSubscriptionUrl(rawUrl: string): string {
   try {

@@ -72,8 +72,16 @@ function parseTagsJson(raw: string): string[] {
   }
 }
 
-function holdsTerms(bookmark: BookmarkRecord, terms: readonly string[]): boolean {
-  return holdsEveryTerm(foldSearchText([bookmark.title, bookmark.url, bookmark.notes ?? '', ...bookmark.tags].join('\n')), terms);
+/** The words of a search. When a link in it has tracking parts, once more without them, as a bookmark keeps it. */
+function searchedTerms(query: string): readonly (readonly string[])[] {
+  const words = query.split(/\s+/);
+  const asKept = words.map((word) => (/^https?:\/\//i.test(word) ? dropLinkTracking(word) : word));
+  return [...new Set([words.join(' '), asKept.join(' ')])].map((text) => foldedSearchTerms(text, Infinity));
+}
+
+function isFoundBy(bookmark: BookmarkRecord, searches: readonly (readonly string[])[]): boolean {
+  const text = foldSearchText([bookmark.title, bookmark.url, bookmark.notes ?? '', ...bookmark.tags].join('\n'));
+  return searches.some((terms) => holdsEveryTerm(text, terms));
 }
 
 export class BookmarkStore {
@@ -156,8 +164,8 @@ export class BookmarkStore {
     ).all(JSON.stringify(ids)).map(rowToBookmark);
   }
 
-  /** The IDs of the bookmarks that hold every word, the last saved first. Everything else goes on in between. */
-  private async idsHolding(terms: readonly string[], signal: AbortSignal | undefined): Promise<readonly string[]> {
+  /** The IDs of the bookmarks that hold every word of one of the searches, the last saved first. Everything else goes on in between. */
+  private async idsFoundBy(searches: readonly (readonly string[])[], signal: AbortSignal | undefined): Promise<readonly string[]> {
     const all = this.db.query<{ id: string }, []>('SELECT id FROM mod_bookmarks ORDER BY created_at DESC, rowid DESC').all().map(({ id }) => id);
     const found: string[] = [];
     const pace = new Pace();
@@ -166,7 +174,7 @@ export class BookmarkStore {
       signal?.throwIfAborted();
       // Compared here and not in SQL: SQLite's LOWER knows only the letters A to Z
       for (const bookmark of this.withIds(all.slice(from, from + COMPARED_AT_ONCE))) {
-        if (holdsTerms(bookmark, terms)) found.push(bookmark.id);
+        if (isFoundBy(bookmark, searches)) found.push(bookmark.id);
       }
     }
     return found;
@@ -179,12 +187,11 @@ export class BookmarkStore {
     offset = 0,
     signal?: AbortSignal,
   ): Promise<{ readonly bookmarks: readonly BookmarkRecord[]; readonly total: number }> {
-    const terms = foldedSearchTerms(query, Infinity);
-    if (terms.length === 0) {
+    if (!query.trim()) {
       const total = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_bookmarks').get()?.c ?? 0;
       return { bookmarks: this.list(limit, offset), total };
     }
-    const found = await this.idsHolding(terms, signal);
+    const found = await this.idsFoundBy(searchedTerms(query), signal);
     return { bookmarks: this.withIds(found.slice(offset, offset + limit)), total: found.length };
   }
 

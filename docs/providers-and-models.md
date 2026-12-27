@@ -33,7 +33,7 @@ A proxy (LiteLLM and others) or a model server of your own is a connection. In t
 - The address may be written short (`localhost:4000`) or copied from an example request. GoodVibes finds out the format (OpenAI, Anthropic or Gemini) and adds `/v1` where it is needed.
 - A connection is saved at once, also when its server is off. GoodVibes then reads the list of models of the address. Until that is done the connection says that it is being checked, afterwards how many models it has, or why they could not be read. Type in the names of the models if there is no list.
 - Its models are in the model picker at once, as `<id>/<model>`. The id is made from the name when you add the connection and stays when you change the name.
-- **Test** asks the server whether it answers and takes the key. **Stop** ends a test that takes too long. **Edit** and **Remove** are beside it. Removing one deletes its key. Conversations with its models stay.
+- **Test** asks the server whether it answers and takes the key. **Stop** ends a test that takes too long. **Edit** and **Remove** are beside it. Removing one deletes its key. Conversations with its models stay. When you open the settings from such a conversation, they say that its connection is not set up here and offer to add it.
 - The key is stored encrypted, not in the file. It stays when you change the address.
 
 The agent lists connections with `connections_list`, and adds, changes and removes them with `connections_change`. The second one counts as a network action at your autonomy level.
@@ -212,7 +212,7 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents run on your compu
 
 Each program is used with one account, and you can set how it is started. In the web app, also on a phone, the programs are under **Settings → Providers**; in the terminal app under **Accounts of Other Programs** in `/settings`, or with `a` in `/drivers`. They run on the computer GoodVibes runs on, whose name is shown there.
 
-- **Adding an ACP agent**: **Add an ACP agent** offers the public list of ACP agents, or takes the command of any other. The sign-in follows. An agent the list only offers as a download has to be installed first and added by its command.
+- **Adding an ACP agent**: **Add an ACP agent** offers the public list of ACP agents, or takes the command of any other. The sign-in follows. An agent the list only offers as a download has to be installed first and added by its command. A conversation whose agent was removed says so above the message box, and the settings opened from it offer to add the agent again.
 - **Another account**: Sign in again with it, and it takes the place of the one before.
 - **Settings**: Name, sign-in, limits, path of the program, launch arguments and environment variables, and what else the program has:
   - **Claude Code**: its folder (`CLAUDE_CONFIG_DIR`), and at how many tokens it shortens a conversation. Empty leaves that to Claude Code's own settings.
@@ -222,7 +222,7 @@ Each program is used with one account, and you can set how it is started. In the
   - **ACP agents**: the command, its arguments, and the way to sign in that is tried first.
 - **When a change counts**: From the next message. A reply that is running is finished as it began.
 - **Models**: You can hide models, put them in another order, mark favorites, which come first in the list, and add a model the program does not list.
-- **Secret values**: Keys, passwords and the variables you mark as secret are stored encrypted. No screen shows them again; you can replace or delete them. With the 1Password module you can type a reference such as `op://vault/item/field` instead. It is read when the program starts. While 1Password is locked, the program's row says so and **Read again** tries once more.
+- **Secret values**: Keys, passwords and the variables you mark as secret are stored encrypted. No screen shows them again; you can replace or delete them. With the 1Password module you can type a reference such as `op://vault/item/field` instead. It is read when the program starts. While 1Password has not given it yet, the program's row and its conversations say so, and they go on by themselves once you unlock it. When 1Password can't give it, they say why, and **Read again** in the program's row tries once more.
 - **On and off**: A program that is off answers no conversation. You can also leave it out of a single project. When the program of a conversation is off or cannot start, your message is not sent, and you see why.
 - **Going on in another folder or program**: When you give Claude Code or Codex another folder, or switch a conversation to another program, a new conversation of the program begins, and the newest messages go along as text. **Settings → Programs** sets how much, 16,000 tokens at first. The files you attached to these messages are named in them, so the program can open them; thinking and tool results are not in it. A conversation you hand to another machine goes on there with the account of that machine.
 - **Reset to defaults**: The name, settings, models and stored values go. The sign-in and the conversations stay.

@@ -36,8 +36,8 @@ describe('mod-homeassistant', () => {
       async () => [{ address: '169.254.169.254' }],
     );
 
-    await expect(rebindingClient.listStates()).rejects.toThrow(/cloud metadata/i);
-    await expect(rebindingClient.callService('light', 'turn_on')).rejects.toThrow(/cloud metadata/i);
+    await expect(rebindingClient.listStates()).rejects.toThrow(/never connects there/);
+    await expect(rebindingClient.callService('light', 'turn_on')).rejects.toThrow(/never connects there/);
     expect(fetchCalled).toBe(0);
 
     // HOMEASSISTANT_URL and HOMEASSISTANT_TOKEN work when DNS resolves to a safe LAN IP
@@ -122,9 +122,9 @@ describe('mod-homeassistant', () => {
       { HOME_ASSISTANT_URL: 'http://ha-rebind.example.test:8123', HOME_ASSISTANT_TOKEN: 'tok-rebind' },
       async () => [{ address: '169.254.169.254' }],
     );
-    await expect(rebindClient.getState('light.office')).rejects.toThrow(/cloud metadata/i);
-    await expect(rebindClient.listServices()).rejects.toThrow(/cloud metadata/i);
-    await expect(rebindClient.fireEvent('custom_alert')).rejects.toThrow(/cloud metadata/i);
+    await expect(rebindClient.getState('light.office')).rejects.toThrow(/never connects there/);
+    await expect(rebindClient.listServices()).rejects.toThrow(/never connects there/);
+    await expect(rebindClient.fireEvent('custom_alert')).rejects.toThrow(/never connects there/);
 
     // 7. RPC methods (ha.getState, ha.listServices, ha.fireEvent, ha.callService returnResponse) are registered & wired
     servicesPayload = [{ domain: 'light', services: { turn_on: {} } }];

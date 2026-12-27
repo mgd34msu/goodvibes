@@ -25,6 +25,7 @@ import { doInSteps, Pace } from '@goodvibes/sandbox';
 import { hasSignInName, isSameWithoutSigns, normalizeAlias } from './alias.ts';
 import { connectionsOf, edgesOf, relationOf, type KnowledgeConnections, type KnowledgeEdgeRow } from './connections.ts';
 import { MOD_KNOWLEDGE_MIGRATIONS } from './migrations.ts';
+import { moveSavedTasks, type SavedTask } from './saved-tasks.ts';
 import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import {
   type CloseEntry,
@@ -140,8 +141,6 @@ const KNOWLEDGE_TOOL_FRAME_CHARS = 400;
 const MAX_KNOWLEDGE_SEARCH_HITS = 100;
 const MAX_KNOWLEDGE_TOOL_TITLE_CHARS = 200;
 const MAX_KNOWLEDGE_TOOL_BODY_CHARS = 1_000;
-const MAX_WORK_PLAN_BATCH_SIZE = 100;
-const MAX_WORK_PLAN_TASK_JSON_BYTES = 16_384;
 
 interface NodeSqlFilterOpts {
   readonly space?: string | undefined;
@@ -253,19 +252,6 @@ export interface KnowledgeAlias {
   readonly createdAt: number;
 }
 
-export interface WorkPlanTaskRow {
-  readonly spaceId: string;
-  readonly workPlanId: string;
-  readonly taskId: string;
-  readonly recordId: string;
-  readonly revision: number;
-  readonly updatedAt: number;
-  readonly status?: string | undefined;
-  readonly sortOrder?: number | undefined;
-  readonly writtenBy?: string | undefined;
-  readonly task?: Record<string, unknown> | undefined;
-}
-
 function toSlug(value: string): string {
   const ascii = value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
   if (ascii.length > 0) return ascii;
@@ -288,23 +274,7 @@ function combinedText(kept: KnowledgeNode, second: KnowledgeNode): string {
 
 /** A longer entry is written so that nothing else waits for the disk because of it. */
 const LARGE_WRITE_CHARS = 100_000;
-const FINISHED_TASK_STATUSES = new Set(['done', 'completed', 'cancelled', 'canceled', 'archived']);
-const WORK_PLAN_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-const WORK_PLAN_MAX_FINISHED = 200;
 const NODE_TEXTS: IndexedTexts = { table: 'mod_knowledge_nodes', index: 'mod_knowledge_fts', text: 'slug || char(10) || body' };
-
-function safeParseJsonRecord(raw: string | null): Record<string, unknown> | undefined {
-  if (!raw) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    return undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 export class KnowledgeGraphStore {
   private readonly vectors: EntryVectors;
@@ -949,185 +919,9 @@ export class KnowledgeGraphStore {
     return { ingestedDomains: byDomain.size, ingestedEntries: entries.length, nodeIds, space: safeSpace };
   }
 
-  // -------------------------------------------------------------------------
-  // Work-Plan Task Rows (Monotonic Revision + Tombstone + 30d/200 Reclaim)
-  // -------------------------------------------------------------------------
-
-  listWorkPlanTasks(
-    spaceId: string,
-    workPlanId: string,
-    opts?: { readonly includeTombstones?: boolean | undefined; readonly sinceRevision?: number | undefined },
-  ): WorkPlanTaskRow[] {
-    const sinceRevision = typeof opts?.sinceRevision === 'number' && Number.isFinite(opts.sinceRevision)
-      ? Math.max(0, Math.floor(opts.sinceRevision))
-      : 0;
-    const rows = this.db.query<
-      {
-        space_id: string;
-        work_plan_id: string;
-        task_id: string;
-        record_id: string;
-        revision: number;
-        updated_at: number;
-        status: string | null;
-        sort_order: number | null;
-        written_by: string | null;
-        task_json: string | null;
-      },
-      [string, string, number]
-    >(`
-      SELECT * FROM mod_knowledge_work_plan_tasks
-      WHERE space_id = ? AND work_plan_id = ? AND revision > ?
-      ORDER BY COALESCE(sort_order, 1e9) ASC, revision ASC
-    `).all(spaceId, workPlanId, sinceRevision);
-
-    return rows
-      .filter((r) => opts?.includeTombstones || r.task_json !== null)
-      .map((r) => {
-        const parsedTask = safeParseJsonRecord(r.task_json);
-        return {
-          spaceId: r.space_id,
-          workPlanId: r.work_plan_id,
-          taskId: r.task_id,
-          recordId: r.record_id,
-          revision: r.revision,
-          updatedAt: r.updated_at,
-          ...(r.status ? { status: r.status } : {}),
-          ...(r.sort_order !== null ? { sortOrder: r.sort_order } : {}),
-          ...(r.written_by ? { writtenBy: r.written_by } : {}),
-          ...(parsedTask ? { task: parsedTask } : {}),
-        };
-      });
-  }
-
-  commitWorkPlanTasks(input: {
-    readonly spaceId: string;
-    readonly workPlanId: string;
-    readonly upserts?: readonly {
-      readonly taskId: string;
-      readonly status?: string | undefined;
-      readonly sortOrder?: number | undefined;
-      readonly task: Record<string, unknown>;
-    }[] | undefined;
-    readonly deletes?: readonly string[] | undefined;
-    readonly writtenBy?: string | undefined;
-    readonly now?: number | undefined;
-  }): { readonly revision: number; readonly upserted: number; readonly tombstoned: number; readonly reclaimed: number } {
-    const now = typeof input.now === 'number' && Number.isFinite(input.now) ? input.now : Date.now();
-    const upserts = input.upserts ?? [];
-    const deletes = input.deletes ?? [];
-    if (upserts.length > MAX_WORK_PLAN_BATCH_SIZE) {
-      throw new Error(`Work plan commit upserts exceeds maximum batch size (${MAX_WORK_PLAN_BATCH_SIZE}).`);
-    }
-    if (deletes.length > MAX_WORK_PLAN_BATCH_SIZE) {
-      throw new Error(`Work plan commit deletes exceeds maximum batch size (${MAX_WORK_PLAN_BATCH_SIZE}).`);
-    }
-    const writtenBy = firstChars(input.writtenBy?.trim() ?? '', 128) || null;
-    return this.db.transaction(() => {
-      const metaMax = this.db.query<{ r: number }, [string, string]>(
-        'SELECT last_revision AS r FROM mod_knowledge_work_plan_meta WHERE space_id = ? AND work_plan_id = ?',
-      ).get(input.spaceId, input.workPlanId)?.r ?? 0;
-      const rowMax = this.db.query<{ r: number | null }, [string, string]>(
-        'SELECT MAX(revision) AS r FROM mod_knowledge_work_plan_tasks WHERE space_id = ? AND work_plan_id = ?',
-      ).get(input.spaceId, input.workPlanId)?.r ?? 0;
-      let rev = Math.max(metaMax, rowMax);
-      let upserted = 0;
-      let tombstoned = 0;
-
-      for (const item of upserts) {
-        rev += 1;
-        const taskJson = JSON.stringify(item.task);
-        if (Buffer.byteLength(taskJson, 'utf8') > MAX_WORK_PLAN_TASK_JSON_BYTES) {
-          throw new Error(`Work plan task "${item.taskId}" exceeds maximum serialized size (${MAX_WORK_PLAN_TASK_JSON_BYTES} bytes).`);
-        }
-        const safeSortOrder = typeof item.sortOrder === 'number' && Number.isFinite(item.sortOrder)
-          ? item.sortOrder
-          : null;
-        const recordId = `wpt_${randomUUID().slice(0, 12)}`;
-        this.db.query(`
-          INSERT INTO mod_knowledge_work_plan_tasks (
-            space_id, work_plan_id, task_id, record_id, revision, updated_at, status, sort_order, written_by, task_json
-          )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(space_id, work_plan_id, task_id) DO UPDATE SET
-            revision = excluded.revision,
-            updated_at = excluded.updated_at,
-            status = excluded.status,
-            sort_order = excluded.sort_order,
-            written_by = excluded.written_by,
-            task_json = excluded.task_json
-        `).run(
-          input.spaceId,
-          input.workPlanId,
-          item.taskId.slice(0, 128),
-          recordId,
-          rev,
-          now,
-          item.status?.slice(0, 64) ?? null,
-          safeSortOrder,
-          writtenBy,
-          taskJson,
-        );
-        upserted += 1;
-      }
-
-      for (const delTaskId of deletes) {
-        rev += 1;
-        const safeDelTaskId = delTaskId.slice(0, 128);
-        const updated = this.db.query(`
-          UPDATE mod_knowledge_work_plan_tasks
-          SET revision = ?, updated_at = ?, status = 'deleted', written_by = ?, task_json = NULL
-          WHERE space_id = ? AND work_plan_id = ? AND task_id = ?
-        `).run(rev, now, writtenBy, input.spaceId, input.workPlanId, safeDelTaskId).changes;
-        if (updated === 0) {
-          this.db.query(`
-            INSERT INTO mod_knowledge_work_plan_tasks (
-              space_id, work_plan_id, task_id, record_id, revision, updated_at, status, sort_order, written_by, task_json
-            )
-            VALUES (?, ?, ?, ?, ?, ?, 'deleted', NULL, ?, NULL)
-          `).run(input.spaceId, input.workPlanId, safeDelTaskId, `wpt_${randomUUID().slice(0, 12)}`, rev, now, writtenBy);
-        }
-        tombstoned += 1;
-      }
-
-      // Reclaim finished tasks and deleted tombstones older than 30 days or beyond newest 200 items each
-      const finishedRows = this.db.query<{ task_id: string; status: string | null; updated_at: number }, [string, string]>(
-        'SELECT task_id, status, updated_at FROM mod_knowledge_work_plan_tasks WHERE space_id = ? AND work_plan_id = ? AND task_json IS NOT NULL ORDER BY updated_at DESC, revision DESC, rowid DESC',
-      ).all(input.spaceId, input.workPlanId).filter((r) => r.status !== null && FINISHED_TASK_STATUSES.has(r.status.toLowerCase()));
-
-      const tombstoneRows = this.db.query<{ task_id: string; updated_at: number }, [string, string]>(
-        'SELECT task_id, updated_at FROM mod_knowledge_work_plan_tasks WHERE space_id = ? AND work_plan_id = ? AND task_json IS NULL ORDER BY updated_at DESC, revision DESC, rowid DESC',
-      ).all(input.spaceId, input.workPlanId);
-
-      let reclaimed = 0;
-      const cutoff = now - WORK_PLAN_RETENTION_MS;
-      for (let i = 0; i < finishedRows.length; i += 1) {
-        const row = finishedRows[i]!;
-        if (i >= WORK_PLAN_MAX_FINISHED || row.updated_at < cutoff) {
-          this.db.query(
-            'DELETE FROM mod_knowledge_work_plan_tasks WHERE space_id = ? AND work_plan_id = ? AND task_id = ?',
-          ).run(input.spaceId, input.workPlanId, row.task_id);
-          reclaimed += 1;
-        }
-      }
-      for (let i = 0; i < tombstoneRows.length; i += 1) {
-        const row = tombstoneRows[i]!;
-        if (i >= WORK_PLAN_MAX_FINISHED || row.updated_at < cutoff) {
-          this.db.query(
-            'DELETE FROM mod_knowledge_work_plan_tasks WHERE space_id = ? AND work_plan_id = ? AND task_id = ?',
-          ).run(input.spaceId, input.workPlanId, row.task_id);
-          reclaimed += 1;
-        }
-      }
-
-      this.db.query(`
-        INSERT INTO mod_knowledge_work_plan_meta (space_id, work_plan_id, last_revision)
-        VALUES (?, ?, ?)
-        ON CONFLICT(space_id, work_plan_id) DO UPDATE SET last_revision = MAX(last_revision, excluded.last_revision)
-      `).run(input.spaceId, input.workPlanId, rev);
-
-      return { revision: rev, upserted, tombstoned, reclaimed };
-    })();
+  /** Hands over the tasks that agents saved here before they could use the board, once. When `put` throws, all stay. */
+  moveSavedTasks(isProject: (id: string) => boolean, put: (tasks: readonly SavedTask[]) => void): void {
+    moveSavedTasks(this.db, isProject, put);
   }
 
   link(fromId: string, toId: string, relation: string): KnowledgeEdge {
@@ -1591,8 +1385,6 @@ export function createKnowledgeModule(
         'knowledge.aliases.resolve',
         'knowledge.browserHistory.discover',
         'knowledge.browserHistory.ingest',
-        'knowledge.workPlan.list',
-        'knowledge.workPlan.commit',
         'knowledge.vectorStats',
         'knowledge.consolidate',
         'knowledge.rank',
@@ -1875,46 +1667,6 @@ export function createKnowledgeModule(
             profilesScanned: selected.length,
             ...activeStore.ingestBrowserEntries(entries, p?.space ?? 'browser-history'),
           };
-        },
-      });
-      ctx.registerRpc({
-        method: 'knowledge.workPlan.list',
-        riskClass: 'read',
-        description: 'List structured work-plan task rows for a space and plan',
-        inputSchema: z.object({
-          spaceId: z.string().min(1).max(MAX_KNOWLEDGE_SPACE_CHARS),
-          workPlanId: z.string().min(1).max(128),
-          includeTombstones: z.boolean().optional(),
-          sinceRevision: z.number().int().nonnegative().optional(),
-        }),
-        handler: async (p) => {
-          assertNotDeviceBrowserHistorySpace('knowledge.workPlan.list', p.spaceId);
-          return {
-            tasks: assertActive().listWorkPlanTasks(p.spaceId, p.workPlanId, {
-              includeTombstones: p.includeTombstones,
-              sinceRevision: p.sinceRevision,
-            }),
-          };
-        },
-      });
-      ctx.registerRpc({
-        method: 'knowledge.workPlan.commit',
-        riskClass: 'write',
-        description: 'Atomically upsert/tombstone work-plan tasks with monotonic revision and finished-task reclamation',
-        inputSchema: z.object({
-          spaceId: z.string().min(1).max(MAX_KNOWLEDGE_SPACE_CHARS),
-          workPlanId: z.string().min(1).max(128),
-          upserts: z.array(z.object({
-            taskId: z.string().min(1).max(128),
-            status: z.string().max(64).optional(),
-            sortOrder: z.number().finite().optional(),
-            task: z.record(z.unknown()),
-          })).max(MAX_WORK_PLAN_BATCH_SIZE).optional(),
-          deletes: z.array(z.string().min(1).max(128)).max(MAX_WORK_PLAN_BATCH_SIZE).optional(),
-        }),
-        handler: async (p) => {
-          assertNotDeviceBrowserHistorySpace('knowledge.workPlan.commit', p.spaceId);
-          return assertActive().commitWorkPlanTasks({ ...p, writtenBy: 'owner' });
         },
       });
       ctx.registerRpc({
@@ -2227,62 +1979,6 @@ export function createKnowledgeModule(
           return {
             output: `No canonical knowledge node found for "${parsed.name}".`,
             detail: res.via,
-          };
-        },
-      });
-      ctx.registerTool?.({
-        name: 'knowledge_work_plan_commit',
-        description: 'Commit structured work-plan task updates or tombstones into the Knowledge Graph work-plan store.',
-        riskClass: 'write',
-        inputSchema: z.object({
-          spaceId: z.string().min(1).max(MAX_KNOWLEDGE_SPACE_CHARS),
-          workPlanId: z.string().min(1).max(128),
-          upserts: z.array(z.object({
-            taskId: z.string().min(1).max(128),
-            status: z.string().max(64).optional(),
-            sortOrder: z.number().finite().optional(),
-            task: z.record(z.unknown()),
-          })).max(MAX_WORK_PLAN_BATCH_SIZE).optional(),
-          deletes: z.array(z.string().min(1).max(128)).max(MAX_WORK_PLAN_BATCH_SIZE).optional(),
-        }),
-        activityLabel: (i) => `Updating work plan "${String((i as { workPlanId?: unknown })?.workPlanId ?? '').slice(0, 120)}"`,
-        execute: async (input, toolCtx) => {
-          const activeStore = assertActive();
-          const parsed = input as {
-            spaceId: string;
-            workPlanId: string;
-            upserts?: Array<{ taskId: string; status?: string; sortOrder?: number; task: Record<string, unknown> }>;
-            deletes?: string[];
-          };
-          const rawSessionId = toolCtx?.sessionId ?? '';
-          const trimmedSessionId = rawSessionId.trim();
-          const nonOwner = Boolean(
-            options?.isNonOwnerSession?.(trimmedSessionId)
-            || (rawSessionId !== trimmedSessionId && options?.isNonOwnerSession?.(rawSessionId)),
-          );
-          const normalizedSpaceId = parsed.spaceId.trim();
-          if (nonOwner) {
-            const projectId = (trimmedSessionId ? options?.getSessionProjectId?.(trimmedSessionId)?.trim() : undefined)
-              || (rawSessionId && rawSessionId !== trimmedSessionId ? options?.getSessionProjectId?.(rawSessionId)?.trim() : undefined);
-            if (!projectId) {
-              return { output: ledSoOnly('change the work plans of its project, and it has no project'), isError: true };
-            }
-            const allowedSpace = `project:${projectId}`;
-            if (normalizedSpaceId !== allowedSpace) {
-              return { output: ledSoOnly(`change the work plans of its project ("${allowedSpace}"), not those of "${normalizedSpaceId}"`), isError: true };
-            }
-          }
-          const writtenBy = nonOwner
-            ? `non-owner-session:${trimmedSessionId || 'unknown'}`
-            : 'owner';
-          const res = activeStore.commitWorkPlanTasks({
-            ...parsed,
-            spaceId: normalizedSpaceId,
-            writtenBy,
-          });
-          return {
-            output: `Committed work plan ${parsed.workPlanId} at revision ${res.revision} (+${res.upserted} upserted, ${res.tombstoned} deleted, ${res.reclaimed} reclaimed).`,
-            detail: `rev ${res.revision}`,
           };
         },
       });

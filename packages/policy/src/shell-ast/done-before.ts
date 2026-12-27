@@ -9,6 +9,7 @@ import { Asked, KINDS_OF_NAMES, NAMES_OF_TEXTS, changedBetween, countOf, kindAnd
 /** How far the one has come who carries it out. */
 export interface Progress {
   spend(steps: number, chars?: number): void;
+  withMore(printed: string, more: string): string;
   isSetOutside(name: string): boolean;
   readonly isSpent: boolean;
   /** How deep the present command stands within others, and whether it came from a value. */
@@ -120,7 +121,7 @@ export class DoneBefore {
       this.forget(own.kept);
       if (own.first < at) this.leanOn(own.first);
     }
-    return Object.assign(end.copy(), { printed: start.printed + end.printed });
+    return Object.assign(end.copy(), { printed: progress.withMore(start.printed, end.printed) });
   }
 
   private before(key: string, start: World): World | undefined {
@@ -308,7 +309,7 @@ export class DoneBefore {
     if (end.inputPath !== then.inputPath) after.inputPath = now(end.inputPath);
     const { isHeard, isAllExported, isFolderFromValue, hasRead, hasInputEnded, canInputHaveEnded } = end;
     Object.assign(after, { isHeard, isAllExported, isFolderFromValue, hasRead, hasInputEnded, canInputHaveEnded });
-    after.printed = start.printed + renew(end.printed);
+    after.printed = this.progress.withMore(start.printed, renew(end.printed));
     this.progress.puts += puts;
     this.progress.spend(1, end.printed.length + countOf(changed) * 10);
     return after;

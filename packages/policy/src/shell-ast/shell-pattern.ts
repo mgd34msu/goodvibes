@@ -72,8 +72,8 @@ export class ShellPattern {
     return start;
   }
 
-  /** With the first, or each, that it stands for replaced. */
-  replaced(text: string, other: string, isEach: boolean): string {
+  /** With the first, or each, that it stands for replaced. It ends early when that has come to more than so many characters. */
+  replaced(text: string, other: string, isEach: boolean, most: number): string {
     let out = '';
     let at = 0;
     do {
@@ -83,7 +83,7 @@ export class ShellPattern {
       if (start === undefined || end === undefined) break;
       out += text.slice(at, start) + other;
       at = end;
-    } while (isEach && at < text.length);
+    } while (isEach && at < text.length && out.length <= most);
     return out + text.slice(at);
   }
 

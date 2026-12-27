@@ -6,6 +6,8 @@
 
 export const MAX_PAREN_SCAN_DEPTH = 32;
 export const MAX_PAREN_MEMO_ENTRIES = 16;
+/** Together, unless the last one alone has more. What is known of a text takes a dozen times as much memory as the text. */
+const MAX_PAREN_MEMO_CHARS = 4 * 1024 * 1024;
 
 export interface ParenMemo {
   readonly input: string;
@@ -62,12 +64,16 @@ export function leaveParenScan(): void {
 
 
 function evictUnpinnedParenMemos(): void {
-  if (parenMemoCache.size <= MAX_PAREN_MEMO_ENTRIES) return;
+  let chars = 0;
+  for (const { length } of parenMemoCache.keys()) chars += length;
+  let left = parenMemoCache.size;
   for (const [key, entry] of parenMemoCache) {
-    if (entry.pins === 0) {
-      parenMemoCache.delete(key);
-      if (parenMemoCache.size <= MAX_PAREN_MEMO_ENTRIES) break;
-    }
+    left -= 1;
+    const isTooMuch = parenMemoCache.size > MAX_PAREN_MEMO_ENTRIES || (chars > MAX_PAREN_MEMO_CHARS && left > 0);
+    if (!isTooMuch) break;
+    if (entry.pins > 0) continue;
+    parenMemoCache.delete(key);
+    chars -= key.length;
   }
 }
 

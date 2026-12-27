@@ -34,8 +34,18 @@ function splitPathForWalk(rawAbs: string): { readonly root: string; readonly seg
 export const tooManyLinks = (path: string): Error =>
   Object.assign(new Error(`Too many symlink hops while resolving "${path}"`), { code: 'ELOOP' });
 
+/** A path with slashes only, to compare or to show. Everywhere but on Windows a backslash is part of a name and stays. */
+export const withSlashes = (path: string): string => (process.platform === 'win32' ? path.replaceAll('\\', '/') : path);
+
 /** Everywhere but on Windows a name can hold a backslash. Bun's `realpathSync` takes it for a slash all the same, and finds another file or none. */
 const isReadRightByBun = (path: string): boolean => process.platform === 'win32' || !path.includes('\\');
+
+/** The real path of what is there, whatever its name is. Fails like `realpathSync` where nothing is. */
+export function realPath(path: string): string {
+  if (isReadRightByBun(path)) return realpathSync(path);
+  statSync(path);
+  return resolveRealOrParent(path);
+}
 
 export function resolveRealOrParent(p: string, hops = 0): string {
   if (hops > 32) {
@@ -178,7 +188,8 @@ function stripTrailingSeparators(p: string): string {
   if (/^[a-zA-Z]:[\\/]+$/.test(p)) {
     return `${p.slice(0, 2)}/`;
   }
-  return p.replace(/[\\/]+$/, '');
+  // Everywhere but on Windows a name can end in a backslash.
+  return p.replace(process.platform === 'win32' || isWindowsStylePath(p) ? /[\\/]+$/ : /\/+$/, '');
 }
 
 export function normalizePathForCompare(p: string, caseInsensitive = isCaseInsensitivePlatform()): string {
@@ -291,7 +302,7 @@ export class FolderSet {
 
 /** Whether a path that `relative` gave leads out of its folder. The name of a file in it may begin with two dots too. */
 export function escapesRelative(rel: string): boolean {
-  return rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel);
+  return rel === '..' || withSlashes(rel).startsWith('../') || isAbsolute(rel);
 }
 
 /** Resolve a path through live and dangling symlinks up to 32 hops. */

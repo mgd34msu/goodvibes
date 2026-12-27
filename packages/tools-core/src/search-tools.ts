@@ -13,10 +13,10 @@ import {
   removeIfUnfinished,
   runContained,
   TO_READ,
+  withSlashes,
   type HeldFolder,
 } from '@goodvibes/sandbox';
 import { z } from 'zod';
-import { withSlashes } from './code-index/file-in-place.ts';
 import { canOpenFolder, canRead, isNoAccessError, leftOutNote, ripgrepMessages } from './file-search.ts';
 import { encodeFileText } from './file-text.ts';
 import { filesIn, filesLike, fitsPattern, patternOfFiles, walkFiles, type FilesToSearch, type LeftOut } from './file-walk.ts';

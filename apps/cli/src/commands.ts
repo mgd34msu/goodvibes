@@ -2488,8 +2488,9 @@ function formatWriteQuitList(items: readonly string[]): string {
   return `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
 }
 
+/** `path` as Git names it. */
 function topLevelScope(path: string): string {
-  const normalized = path.replace(/\\/g, '/').replace(/^\.\/+/, '');
+  const normalized = path.replace(/^\.\/+/, '');
   if (!normalized) return 'root';
   const [first] = normalized.split('/');
   return first && first.length > 0 ? first : 'root';

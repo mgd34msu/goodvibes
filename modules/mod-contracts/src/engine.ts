@@ -2,6 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { firstChars, type ListPage } from '@goodvibes/contracts';
 import { onceAfterImport, runSchemaMigrations } from '@goodvibes/kernel';
+import { canGoOn } from './after-restart.ts';
 import { MOD_CONTRACTS_MIGRATIONS } from './migrations.ts';
 import { allAttempts, attemptsPage, contractsPage } from './pages.ts';
 import {
@@ -822,6 +823,11 @@ export class ContractEngine {
   /** Whether the session works on an attempt that has no verdict yet. */
   isAtWork(sessionId: string): boolean {
     return this.listOpenAttempts().some((attempt) => attempt.sessionId === sessionId);
+  }
+
+  /** Whether an attempt goes on by itself in this session, whose reply a restart cut off. */
+  goesOnIn(sessionId: string): boolean {
+    return this.listOpenAttempts().some((attempt) => attempt.sessionId === sessionId && canGoOn(attempt));
   }
 
   /** A paused attempt was stopped for good. Its turn has ended before, so nothing else says so. */

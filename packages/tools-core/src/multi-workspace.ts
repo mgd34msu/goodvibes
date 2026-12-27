@@ -9,8 +9,8 @@ import {
   isCaseInsensitivePlatform,
   newFolderBehindLink,
   resolvePathThroughSymlinks,
+  withSlashes,
 } from '@goodvibes/sandbox';
-import { withSlashes } from './code-index/file-in-place.ts';
 
 export interface MultiWorkspaceContextLike {
   readonly workspaceRoot: string;

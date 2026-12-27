@@ -137,9 +137,11 @@ export {
   listGoodVibesProductHomes,
   listV4GoodVibesWorktreeRoots,
   matchesForbiddenSystemPath,
+  realPath,
   resolvePathThroughSymlinks,
   startIn,
   tooManyLinks,
+  withSlashes,
 } from './paths.ts';
 export { asTyped, stopCommand } from './stop-command.ts';
 export { BROWSER_FOLDERS } from './browser-folders.ts';

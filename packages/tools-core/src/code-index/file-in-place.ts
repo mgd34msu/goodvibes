@@ -1,14 +1,11 @@
 /** Finds a file of a project for the code index, but only where it really is, with no link on the way. */
-import { lstatSync, realpathSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { assertWithinWorkspace } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, realPath, withSlashes } from '@goodvibes/sandbox';
 
 export function escapesRelativePath(rel: string): boolean {
   return rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel);
 }
-
-/** Everywhere but on Windows a name can hold a backslash. */
-export const withSlashes = (path: string): string => (sep === '/' ? path : path.replaceAll(sep, '/'));
 
 export function resolveRelativeWithinWorkspaceRoots(
   root: string,
@@ -18,7 +15,7 @@ export function resolveRelativeWithinWorkspaceRoots(
   if (!relPathRaw || relPathRaw.includes('\0')) return null;
   if (isAbsolute(relPathRaw)) {
     // Reject any raw `..` segments on absolute inputs so intermediate symlinks cannot be bypassed
-    if (relPathRaw.replace(/\\/g, '/').split('/').includes('..')) return null;
+    if (withSlashes(relPathRaw).split('/').includes('..')) return null;
     const absNorm = resolve(relPathRaw);
     const relFromRoot = relative(root, absNorm);
     if (relFromRoot && !escapesRelativePath(relFromRoot)) {
@@ -49,7 +46,7 @@ export function resolveSafeNonSymlinkFile(
   if (!relPathRaw || relPathRaw.includes('\0')) return { kind: 'rejected' };
   let rootReal: string;
   try {
-    rootReal = realpathSync(root);
+    rootReal = realPath(root);
   } catch {
     return { kind: 'rejected' };
   }

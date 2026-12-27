@@ -1101,7 +1101,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       readonly driverId?: string | undefined;
       readonly model?: string | undefined;
       readonly source?: string | undefined;
-    }): Promise<(sessionId: string) => void> => {
+    }, stop?: AbortSignal): Promise<(sessionId: string) => void> => {
+      const signal = stop ? AbortSignal.any([daemonShutdownAbort.signal, stop]) : daemonShutdownAbort.signal;
       let warnings: readonly string[] = [];
       const effectiveCwd = input.cwd ?? sink.listProjects().find((pr) => pr.id === input.projectId)?.path;
       const target = input.driverId ?? input.source ?? 'session';
@@ -1117,8 +1118,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
             ...(input.source !== undefined ? { source: input.source } : {}),
           },
           eventPath: 'pre:session:create',
-          signal: daemonShutdownAbort.signal,
+          signal,
         });
+        stop?.throwIfAborted();
         if (!preSessionRes.allowed) throw refusedByHook(preSessionRes);
         ({ warnings } = preSessionRes);
       }
@@ -1130,7 +1132,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         ...(input.driverId !== undefined ? { driverId: input.driverId } : {}),
         ...(input.model !== undefined ? { model: input.model } : {}),
         ...(input.source !== undefined ? { source: input.source } : {}),
-      }, daemonShutdownAbort.signal);
+      }, signal);
+      stop?.throwIfAborted();
       if (!pluginPreSession.allowed) throw refusedByPlugin(pluginPreSession);
       return (sessionId) => {
         for (const [i, text] of warnings.entries()) engine.addRuleNote(sessionId, { id: `pre-session_${i}`, text });

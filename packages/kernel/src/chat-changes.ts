@@ -111,17 +111,24 @@ export class ChatChanges {
 
   /**
    * Stores messages for a chat ahead, and with `more` what belongs to them, one small piece each time it is asked. A chat
-   * that is there gets them with `exchange`; one that is not there yet has them as soon as it is.
+   * that is there gets them with `exchange`; one that is not there yet has them as soon as it is. With `stop` it throws at
+   * the next piece.
    */
-  async store(sessionId: string, messages: readonly MessageRecord[], more: Iterable<void> = []): Promise<void> {
+  async store(sessionId: string, messages: readonly MessageRecord[], more: Iterable<void> = [], stop?: AbortSignal): Promise<void> {
     const { db, storeMessage } = this;
     const owner = isThere(db, sessionId) ? asideOf(sessionId) : sessionId;
     const note = (): void => this.note(sessionId);
-    await this.writes.run((function* () {
+    const pieces = function* (): Generator<void> {
       note();
       leaveOutOfIndex(db, sessionId);
       for (const message of messages) yield storeMessage({ ...message, sessionId: owner });
       yield* more;
+    };
+    await this.writes.run((function* () {
+      for (const piece of pieces()) {
+        stop?.throwIfAborted();
+        yield piece;
+      }
     })());
   }
 

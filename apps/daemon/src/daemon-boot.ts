@@ -454,6 +454,11 @@ export interface SessionProvenanceTracker {
   readonly releaseDelegatedChild: (sessionId: string) => void;
   readonly markTriggerOrigin: (sessionId: string, parentSessionId?: string) => void;
   readonly isTriggerOrigin: (sessionId: string) => boolean;
+  /** The user started the workflow this session works for, so what it asks goes to them although no person began it. */
+  readonly markAnsweredByUser: (sessionId: string) => void;
+  readonly isAnsweredByUser: (sessionId: string) => boolean;
+  /** Whether nobody can be asked anything in this session. */
+  readonly isUnattended: (sessionId: string) => boolean;
   /** Whether a schedule, a trigger, a workflow or an agent began the session, and not a person, here or in a channel. */
   readonly worksByItself: (sessionId: string) => boolean;
   /** Settles when the reply that a trigger began in this session has ended. */
@@ -472,6 +477,7 @@ export function createSessionProvenanceTracker(deps: {
   const delegatedChildSessions = new Set<string>();
   const delegationDepth = new Map<string, number>();
   const triggerOriginSessions = new Set<string>();
+  const answeredByUser = new Set<string>();
   /** What is to be told when a reply that a trigger began has ended, by its session. */
   const triggerReplies = new Map<string, () => void>();
 
@@ -484,14 +490,16 @@ export function createSessionProvenanceTracker(deps: {
     is_trigger_origin: number;
     is_delegated_child: number;
     delegation_depth: number;
+    is_answered_by_user: number;
   }, []>(
-    'SELECT session_id, is_trigger_origin, is_delegated_child, delegation_depth FROM daemon_session_provenance',
+    'SELECT session_id, is_trigger_origin, is_delegated_child, delegation_depth, is_answered_by_user FROM daemon_session_provenance',
   ).all()) {
     const existingSess = sink.getSession(row.session_id);
     if (!existingSess) continue;
     if (row.is_trigger_origin === 1) {
       triggerOriginSessions.add(row.session_id);
     }
+    if (row.is_answered_by_user === 1) answeredByUser.add(row.session_id);
     if (row.delegation_depth > 0) {
       delegationDepth.set(row.session_id, row.delegation_depth);
     }
@@ -510,6 +518,7 @@ export function createSessionProvenanceTracker(deps: {
       readonly isTriggerOrigin?: boolean | undefined;
       readonly isDelegatedChild?: boolean | undefined;
       readonly delegationDepth?: number | undefined;
+      readonly isAnsweredByUser?: boolean | undefined;
     },
   ): void => {
     if (live.daemonStopped || sink.isClosed()) return;
@@ -518,8 +527,9 @@ export function createSessionProvenanceTracker(deps: {
         is_trigger_origin: number;
         is_delegated_child: number;
         delegation_depth: number;
+        is_answered_by_user: number;
       }, [string]>(
-        'SELECT is_trigger_origin, is_delegated_child, delegation_depth FROM daemon_session_provenance WHERE session_id = ?',
+        'SELECT is_trigger_origin, is_delegated_child, delegation_depth, is_answered_by_user FROM daemon_session_provenance WHERE session_id = ?',
       ).get(sessionId);
       const nextTrigger = patch.isTriggerOrigin !== undefined
         ? (patch.isTriggerOrigin ? 1 : 0)
@@ -530,21 +540,26 @@ export function createSessionProvenanceTracker(deps: {
       const nextDepth = patch.delegationDepth !== undefined
         ? Math.max(0, Math.floor(patch.delegationDepth))
         : (existing?.delegation_depth ?? (delegationDepth.get(sessionId) ?? 0));
+      const nextAnswered = patch.isAnsweredByUser !== undefined
+        ? (patch.isAnsweredByUser ? 1 : 0)
+        : (existing?.is_answered_by_user ?? (answeredByUser.has(sessionId) ? 1 : 0));
       sink.db.query(
-        `INSERT INTO daemon_session_provenance (session_id, is_trigger_origin, is_delegated_child, delegation_depth, updated_at)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO daemon_session_provenance (session_id, is_trigger_origin, is_delegated_child, delegation_depth, is_answered_by_user, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(session_id) DO UPDATE SET
            is_trigger_origin = excluded.is_trigger_origin,
            is_delegated_child = excluded.is_delegated_child,
            delegation_depth = excluded.delegation_depth,
+           is_answered_by_user = excluded.is_answered_by_user,
            updated_at = excluded.updated_at`,
-      ).run(sessionId, nextTrigger, nextDelegated, nextDepth, Date.now());
+      ).run(sessionId, nextTrigger, nextDelegated, nextDepth, nextAnswered, Date.now());
     } catch {
       // Non-fatal if DB closed during shutdown
     }
   };
 
   const deleteSessionProvenance = (sessionId: string): void => {
+    answeredByUser.delete(sessionId);
     if (live.daemonStopped || sink.isClosed()) return;
     try {
       sink.db.query('DELETE FROM daemon_session_provenance WHERE session_id = ?').run(sessionId);
@@ -590,6 +605,11 @@ export function createSessionProvenanceTracker(deps: {
     return false;
   };
 
+  const markAnsweredByUser = (sessionId: string): void => {
+    answeredByUser.add(sessionId);
+    persistSessionProvenance(sessionId, { isAnsweredByUser: true });
+  };
+
   const whenTriggerReplyEnded = (sessionId: string): Promise<void> => new Promise((ended) => { triggerReplies.set(sessionId, ended); });
 
   const triggerReplyEnded = (sessionId: string): void => {
@@ -607,6 +627,9 @@ export function createSessionProvenanceTracker(deps: {
     releaseDelegatedChild,
     markTriggerOrigin,
     isTriggerOrigin,
+    markAnsweredByUser,
+    isAnsweredByUser: (sessionId) => answeredByUser.has(sessionId),
+    isUnattended: (sessionId) => !answeredByUser.has(sessionId) && isTriggerOrigin(sessionId),
     worksByItself: (sessionId) => delegationDepth.has(sessionId) || (isTriggerOrigin(sessionId) && !hasOtherParty(sessionId)),
     whenTriggerReplyEnded,
     triggerReplyEnded,

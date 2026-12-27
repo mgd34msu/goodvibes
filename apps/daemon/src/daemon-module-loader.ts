@@ -603,7 +603,7 @@ export function populateOptInCatalog(deps: {
       live,
       channelReplies,
       cutOffWork: daemonCtx.cutOffWork,
-      isTriggerOrigin: daemonCtx.isTriggerOrigin,
+      isUnattended: daemonCtx.isUnattended,
       worksByItself: daemonCtx.worksByItself,
       subscribeSetting,
       started: () => daemonCtx.whenToolsReady([]),

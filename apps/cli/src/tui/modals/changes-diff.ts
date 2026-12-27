@@ -129,26 +129,27 @@ const linesMissing = (file: ChangedFileEntry): string => (file.isCut ? 'Loading�
 const noticeOf = (input: { readonly statusNotice?: string | undefined; readonly commit?: CommitView | undefined }): string | undefined =>
   (input.commit?.run ? `• ${commitRunLine(input.commit.run)}` : input.statusNotice);
 
-/** The notice above the list of a narrow window: one row where there is little room, at most three. */
-function narrowNoticeRows(notice: string | undefined, width: number, room: number): string[] {
-  if (!notice || room < 1) return [];
-  const most = Math.max(1, Math.min(3, Math.floor(room / 5)));
-  const rows = wrapLines(sanitizeModalInput(notice), width);
+/** A text in at most so many rows. The last one ends with "…" when there is more. */
+function rowsOf(text: string, width: number, most: number): string[] {
+  const rows = wrapLines(sanitizeModalInput(text), width);
   return rows.length > most ? [...rows.slice(0, most - 1), clipText(rows.slice(most - 1).join(' '), width)] : rows;
 }
 
+/** The notice above the list of a narrow window: one row where there is little room, at most three. */
+const narrowNoticeRows = (notice: string | undefined, width: number, room: number): string[] =>
+  (!notice || room < 1 ? [] : rowsOf(notice, width, Math.max(1, Math.min(3, Math.floor(room / 5)))));
+
 /** What stands above the changed lines of a file, as rows. */
 function headOfFile(focused: ChangedFileEntry | undefined, notice: string | undefined, width: number): { text: string; kind: 'notice' | 'path' | 'meta' }[] {
-  const rows = (text: string, most: number): string[] => wrapLines(sanitizeModalInput(text), width).slice(0, most);
-  const head = notice ? [...rows(notice, 3), ''].map((text) => ({ text, kind: 'notice' as const })) : [];
+  const head = notice ? [...rowsOf(notice, width, 3), ''].map((text) => ({ text, kind: 'notice' as const })) : [];
   if (!focused) return head;
   const sem = focused.semanticDiff ? formatSemanticDiffChip(focused.semanticDiff) : '';
   const state = focused.staged ? 'staged' : focused.partlyStaged ? 'partly staged' : 'unstaged';
   const meta = [`+${focused.added} / -${focused.removed}`, state, focused.what, focused.reviewed ? 'reviewed' : '', sem].filter(Boolean).join(' · ');
   return [
     ...head,
-    ...rows(focused.path, 2).map((text) => ({ text, kind: 'path' as const })),
-    ...[...rows(meta, 3), ''].map((text) => ({ text, kind: 'meta' as const })),
+    ...rowsOf(focused.path, width, 2).map((text) => ({ text, kind: 'path' as const })),
+    ...[...rowsOf(meta, width, 3), ''].map((text) => ({ text, kind: 'meta' as const })),
   ];
 }
 
@@ -167,7 +168,7 @@ function draftRows(
   return [
     ...(commentDraft !== undefined ? [typed('Comment', commentDraft)] : []),
     ...(commitDraft !== undefined && commit?.hooksNote
-      ? wrapLines(sanitizeModalInput(commit.hooksNote), width).slice(0, 3).map((text) => ({ text, isNote: true }))
+      ? rowsOf(commit.hooksNote, width, 3).map((text) => ({ text, isNote: true }))
       : []),
     ...(commitDraft !== undefined ? [typed('Commit message', commitDraft)] : []),
   ];
@@ -340,8 +341,9 @@ export function buildChangesModal(input: {
     } else {
       let curTop = bodyTop;
       const innerW = Math.max(1, frame.r - frame.l + 1);
-      for (const row of narrowNoticeRows(notice, innerW, listBottom - bodyTop + 1)) {
-        frame.canvas.put(frame.l, curTop, row, noticeStyle);
+      const isProblem = notice === undefined && input.problem !== undefined && input.files.length === 0;
+      for (const row of narrowNoticeRows(isProblem ? input.problem : notice, innerW, listBottom - bodyTop + 1)) {
+        frame.canvas.put(frame.l, curTop, row, isProblem ? { fg: tokens.error } : noticeStyle);
         curTop += 1;
       }
       const availH = Math.max(0, listBottom - curTop + 1);
@@ -422,13 +424,13 @@ export function buildBookmarksModal(input: {
     tokens,
     isLight: input.isLight,
   });
-  searchRow(frame, frame.top, input.query, 'Search the bookmarks', `${filtered.length} saved`);
+  searchRow(frame, frame.top, input.query, 'Search the bookmarks', filtered.length < input.items.length ? `${filtered.length} of ${input.items.length}` : `${filtered.length} saved`);
 
   const bodyTop = frame.top + 2;
   const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
   const focused = filtered[clamped];
   const rows: KitRow[] = filtered.length === 0
-    ? [{ label: 'No bookmarks yet. "Copy, Save or Bookmark" in the menu makes one of a reply.', muted: true }]
+    ? [{ label: input.items.length > 0 ? 'No bookmark fits this search.' : 'No bookmarks yet. "Copy, Save or Bookmark" in the menu makes one of a reply.', muted: true }]
     : filtered.map((b, idx) => ({
         label: b.label,
         right: new Date(b.createdAt).toLocaleDateString(),

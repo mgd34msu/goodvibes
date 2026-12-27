@@ -2377,11 +2377,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.db.query<RawSessionRow, []>('SELECT * FROM sessions ORDER BY updated_at DESC, created_at DESC, id').all().map((r) => rowToSession(r, wsBySession.get(r.id)));
   }
 
-  /** Those of these sessions that were deleted. The others are there, or never were. */
-  deletedSessions(sessionIds: readonly string[]): string[] {
-    return this.db.query<{ id: string }, [string]>(
-      'SELECT id FROM deleted_sessions WHERE id IN (SELECT value FROM json_each(?)) AND id NOT IN (SELECT id FROM sessions)',
-    ).all(JSON.stringify(sessionIds)).map(({ id }) => id);
+  /** Those of these sessions that are not here: the ones that are known to be deleted, and the ones that nothing is known of. */
+  missingSessions(sessionIds: readonly string[]): { readonly deleted: readonly string[]; readonly unknown: readonly string[] } {
+    const missing = this.db.query<{ id: string; was_deleted: number }, [string]>(`
+      SELECT value AS id, EXISTS (SELECT 1 FROM deleted_sessions WHERE id = value) AS was_deleted
+      FROM json_each(?) WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id = value)
+    `).all(JSON.stringify(sessionIds));
+    const those = (wasDeleted: number): string[] => missing.flatMap(({ id, was_deleted }) => (was_deleted === wasDeleted ? [id] : []));
+    return { deleted: those(1), unknown: those(0) };
   }
 
   getSession(id: string): SessionRecord | undefined {

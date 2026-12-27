@@ -418,16 +418,26 @@ describe('shell interpreter attached options, parameter/array expansion, and pol
       expect(writesRunByItself(['file://evilhost/usr/local/bin/evil'], ws, ['/usr/local/bin'], homeDir)).toBeDefined();
       expect(writesRunByItself([`file://${ws}/src/index.ts`], ws, ['/usr/local/bin'], homeDir)).toBeUndefined();
 
-      const binDec = await gate.evaluate({
-        sessionId: 's-uri',
-        workspaceRoot: ws,
-        toolName: 'mcp_write',
-        riskClass: 'write',
-        summary: 'write $PATH via file URI',
-        rawInput: { uri: 'file:///usr/local/bin/evil' },
-        mode: 'just-vibes',
-      });
-      expect(binDec.action).toBe('ask');
+      // The gate reads the PATH of the process, which differs between computers: a folder of this test stands in it.
+      const binDir = join(homeDir, 'bin');
+      mkdirSync(binDir);
+      const prevPath = process.env['PATH'];
+      try {
+        process.env['PATH'] = binDir;
+        const binDec = await gate.evaluate({
+          sessionId: 's-uri',
+          workspaceRoot: ws,
+          toolName: 'mcp_write',
+          riskClass: 'write',
+          summary: 'write $PATH via file URI',
+          rawInput: { uri: `file://${binDir}/evil` },
+          mode: 'just-vibes',
+        });
+        expect(binDec.action).toBe('ask');
+      } finally {
+        if (prevPath === undefined) delete process.env['PATH'];
+        else process.env['PATH'] = prevPath;
+      }
 
       const envrcDec = await gate.evaluate({
         sessionId: 's-uri',

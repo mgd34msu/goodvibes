@@ -18,8 +18,8 @@ export interface Opened {
   readonly arriving: Arriving;
 }
 
-/** How a program finds GoodVibes: the port, and who asks. */
-export const ASKS_BY = 'GOODVIBES_GIT';
+/** The file beside `SSH_SCRIPT` that says how it finds GoodVibes: the port, and in the next line who asks. */
+export const ASKS_BY = 'asks';
 
 /**
  * Git starts this in place of `ssh`. Only bash can open a connection by itself. Whatever GoodVibes doesn't do for the command goes to
@@ -32,7 +32,8 @@ if [ -z "\${BASH_VERSION-}" ]; then
   exec ssh "$@"
 fi
 set +o posix
-gv_at=/dev/tcp/127.0.0.1/\${${ASKS_BY}%%:*} gv_token=\${${ASKS_BY}#*:}
+{ read -r gv_port && read -r gv_token; } 2> /dev/null < "\${0%/*}/${ASKS_BY}"
+gv_at=/dev/tcp/127.0.0.1/$gv_port
 case "$*" in *$'\\n'*) exec ssh "$@" ;; esac
 { exec 3<> "$gv_at"; } 2> /dev/null || exec ssh "$@"
 printf '%s\\n' "SSH $gv_token $# \${GIT_PROTOCOL:--}" "$@" >&3
@@ -61,12 +62,13 @@ exit "\${gv_code:-255}"
 
 /**
  * Has the program speak over connections to GoodVibes: Bun would keep in memory all that it says before somebody takes it. There is
- * one for each way, because Bun closes both ways at once.
+ * one for each way, because Bun closes both ways at once. It reads where and who it is: other programs can see the arguments and the
+ * environment of a process.
  */
-const START = `exec 3<> "/dev/tcp/127.0.0.1/$GV_PORT" 4<> "/dev/tcp/127.0.0.1/$GV_PORT" || exit 255
-printf 'TO %s\\n' "$GV_FAR" >&3
-printf 'FROM %s\\n' "$GV_FAR" >&4
-unset GV_PORT GV_FAR
+const START = `read -r gv_port && read -r gv_far || exit 255
+exec 3<> "/dev/tcp/127.0.0.1/$gv_port" 4<> "/dev/tcp/127.0.0.1/$gv_port" || exit 255
+printf 'TO %s\\n' "$gv_far" >&3
+printf 'FROM %s\\n' "$gv_far" >&4
 exec "$@" <&3 >&4 3>&- 4>&-`;
 
 /** The first three are those of the script in the sandbox, and the others those of SSH out here. */
@@ -213,7 +215,7 @@ async function run(access: CommandAccess, control: Opened, listener: number, rep
     // The server gets no way to the person's SSH agent and screen.
     'bash', '-c', START, 'bash', ...sshCommand(folder), '-a', '-x', ...call.options, '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
     ...(protocol === '' ? [] : ['-o', 'SendEnv=GIT_PROTOCOL']), ...(place.port === undefined ? [] : ['-p', place.port]), `${user === undefined ? '' : `${user}@`}${place.host}`, what.command,
-  ], folder, '', { GV_PORT: String(listener), GV_FAR: own, ...(protocol === '' ? {} : { GIT_PROTOCOL: protocol }) });
+  ], folder, `${listener}\n${own}\n`, protocol === '' ? {} : { GIT_PROTOCOL: protocol });
   let hasEnded = false;
   // Its connection may be noticed only after it has ended.
   const isOver = proc.exited.then(() => new Promise<undefined>((resolve) => { unrefTimer(setTimeout(() => resolve(undefined), 2_000)); }));

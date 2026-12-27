@@ -64,6 +64,7 @@ export function McpServerPages({ client, isConnected, sessionId, httpBaseUrl }: 
           : (
             <select
               className="gv-select"
+              data-opens-panel
               aria-label="Page to open"
               value={open ? keyOf(open) : ''}
               onChange={(event) => setOpen(pages.find((page) => keyOf(page) === event.target.value))}

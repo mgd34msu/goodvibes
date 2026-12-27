@@ -139,15 +139,17 @@ function keepPlace(): void {
   } satisfies KeptPlace));
 }
 
-/** Whether nothing is typed, open or running on the page that would be disturbed if it were loaded again now. */
+/** What is open whose contents the page doesn't know: the pages of apps, plugins and dev servers, and terminals. */
+export const openPanels = (): readonly Element[] => [...document.querySelectorAll('.xterm, iframe')];
+
+/** Whether nothing else is typed, open or running on the page that would be disturbed if it were loaded again now. */
 export function isPageAtRest(): boolean {
   const box = messageField();
-  return filledFields().length === 0
+  // What is chosen in one that opens a panel isn't typed. The panel is looked at by itself.
+  return filledFields().every((field) => field.matches('[data-opens-panel]'))
     && !(isField(box) && box.value)
     && ![...holds.values()].some((isBusy) => isBusy())
     && !openDialog()
-    // Terminals, panels and app pages, whose contents the page doesn't know
-    && !document.querySelector('.xterm, iframe')
     && ![...document.querySelectorAll('audio, video')].some((media) => media instanceof HTMLMediaElement && !media.paused)
     && !globalThis.speechSynthesis?.speaking
     && document.getSelection()?.isCollapsed !== false

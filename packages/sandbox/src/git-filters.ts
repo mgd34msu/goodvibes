@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, openSync, readdirSync, readSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
@@ -9,6 +9,7 @@ import {
 } from './backends.ts';
 import { prepareContents, type ContentsFetch, type ContentsSource } from './git-contents.ts';
 import { explainHookName } from './git-identity.ts';
+import { JOINING, mergeScript } from './git-merges.ts';
 import { makeRelay, quote, relayed, relayProgram, withOwnPrograms, type GitRelay, type RelayPlaces } from './git-relay.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { PrivateFolder } from './private-folder.ts';
@@ -19,7 +20,8 @@ import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 /**
  * Filters are the programs Git passes files through on their way in and out of a repository: git-crypt, Git LFS and
  * the like. The ones a repository's own `.git/config` names can be written by an agent's command, so they run only in
- * the sandbox, with no network. The ones from the user's own settings run the way Git runs them.
+ * the sandbox, with no network. The ones from the user's own settings run the way Git runs them, but they don't get the
+ * settings of the repository that name programs, see `makeCommonFolder`.
  */
 export interface GitFilterInput {
   /** Where Git is started. */
@@ -48,8 +50,16 @@ export interface GitFilterInput {
   readonly env: Readonly<Record<string, string>>;
   /** Git as a whole runs in the sandbox, where the user's own Git settings are out of sight. */
   readonly contained: boolean;
-  /** Git runs in a sandbox and what it starts doesn't, see `makeRelay`: the folder with the user's filters, and the one with the hooks. */
-  readonly relay?: Pick<RelayPlaces, 'own' | 'hooks'> | undefined;
+  /**
+   * Git runs in a sandbox and what it starts doesn't, see `makeRelay`: the folder with the user's filters, the one with the hooks, and
+   * the user's programs that join two versions of a file.
+   */
+  readonly relay?: (Pick<RelayPlaces, 'own' | 'hooks'> & { readonly mergePrograms: readonly string[] }) | undefined;
+  /**
+   * The settings of the repository for a program that runs outside of any sandbox, each byte as one character: the text of the settings
+   * file, and behind it those of the files that it includes, which are called `config.1` and so on.
+   */
+  readonly settingsOutside?: (() => readonly string[]) | undefined;
   /** Where Git gets what is missing in a partial clone. Without it, it gets it nowhere. Not when Git as a whole runs in the sandbox. */
   readonly contents?: ContentsSource | undefined;
 }
@@ -285,23 +295,57 @@ function explainFailure(stderr: string, reasons: ReadonlyMap<string, string>): s
   return `${failed[1]!} goes through the filter "${failed[2]!}" of this repository, and ${reason}`;
 }
 
+/** What each worktree has for itself, and the settings. */
+const NOT_SHARED = /^(?:HEAD|commondir|config.*|gitdir|index.*)$/;
+
+/**
+ * What stands in for the Git folder that all worktrees share where a program runs outside of any sandbox, as the one of Git LFS
+ * does: all of it by links, but with settings that GoodVibes has written. A command can change those of the repository at any
+ * moment, and Git LFS starts programs that it finds in there. Nothing can be changed in this folder itself.
+ */
+function makeCommonFolder(place: PrivateFolder, commonDir: string, settings: readonly string[]): string {
+  const folder = place.makeShared('common');
+  for (const name of readdirSync(commonDir)) if (!NOT_SHARED.test(name)) symlinkSync(join(commonDir, name), join(folder, name));
+  settings.forEach((text, i) => writeFileSync(join(folder, i === 0 ? 'config' : `config.${i}`), Buffer.from(text, 'latin1'), { flag: 'wx', mode: 0o600 }));
+  chmodSync(folder, 0o500);
+  return folder;
+}
+
 /** Works out how Git has to be started so that files pass through the filters they are meant to pass through. */
 export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPlan> {
-  const { relay, contents: source } = input;
-  const { plan, folder } = await planFilters(input);
+  const { relay, contents: source, settingsOutside, layout: { gitDir, commonDir = gitDir } } = input;
+  const worktree = input.worktree ?? input.layout.worktreeRoot;
+  const { plan, folder, isAnyOutside = false } = await planFilters(input);
   const own = filterUse(input.args) ? relay?.own : undefined;
-  if (!source && (!relay || (folder === undefined && own === undefined && relay.hooks === undefined))) return plan;
+  const mergePrograms = relay && worktree !== undefined && JOINING.has(input.args[commandAt(input.args)] ?? '') ? relay.mergePrograms : [];
+  if (!source && (!relay || (folder === undefined && own === undefined && relay.hooks === undefined && mergePrograms.length === 0))) return plan;
   let place = folder;
+  let merges: ReturnType<typeof mergeScript> | undefined;
   const finish = (): void => {
-    if (place !== folder) place?.remove();
-    plan.finish();
+    try {
+      for (const note of merges?.release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
+    } finally {
+      if (place !== folder) place?.remove();
+      plan.finish();
+    }
   };
   try {
     place ??= await PrivateFolder.make('git-filters');
+    const { path } = place;
     const contents = source && prepareContents(place, source, input.env, relay !== undefined);
-    const made = relay && makeRelay(join(place.path, 'relay'), { own, filters: place.path, hooks: relay.hooks, contents: contents?.script }, plan.flags);
+    const common = (own !== undefined || isAnyOutside) && relay && commonDir !== undefined ? makeCommonFolder(place, commonDir, settingsOutside?.() ?? []) : undefined;
+    const made = relay && makeRelay(join(path, 'relay'), {
+      own, filters: path, hooks: relay.hooks, contents: contents?.script, worktree, common, joinsFiles: mergePrograms.length > 0,
+      // A new worktree has no folder of its own in there yet.
+      gitDir: input.worktree === undefined ? gitDir : commonDir,
+    }, plan.flags);
+    if (made?.joins && worktree !== undefined) {
+      merges = mergeScript(mergePrograms, { ...made.joins, worktree, sessionFolder: plan.sessionFolder ?? place.makeSessionFolder() });
+      writeFileSync(join(path, 'join'), Buffer.from(merges.script, 'latin1'), { flag: 'wx', mode: 0o600 });
+    }
     const begun = (pid: number): void => {
       place?.begun(pid);
+      merges?.keepFor?.(pid);
       plan.begun(pid);
     };
     const explain = (stderr: string): string => plan.explain(own === undefined ? stderr : withOwnPrograms(stderr, own));
@@ -315,7 +359,14 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
   }
 }
 
-async function planFilters(input: GitFilterInput): Promise<{ readonly plan: GitFilterPlan; readonly folder?: PrivateFolder | undefined }> {
+interface PlannedFilters {
+  readonly plan: GitFilterPlan;
+  readonly folder?: PrivateFolder | undefined;
+  /** Whether there is one in `folder` that runs outside of any sandbox. */
+  readonly isAnyOutside?: boolean | undefined;
+}
+
+async function planFilters(input: GitFilterInput): Promise<PlannedFilters> {
   const use = filterUse(input.args);
   const { cwd, env, contained } = input;
   const { gitDir } = input.layout;
@@ -343,14 +394,16 @@ async function planFilters(input: GitFilterInput): Promise<{ readonly plan: GitF
     flags = flags.filter((flag, i) => !(flag.startsWith(`filter.${name}.`) || (flag === '-c' && flags[i + 1]?.startsWith(`filter.${name}.`))));
   };
   let active = false;
+  let isAnyOutside = false;
   let files = 0;
   let ownFolder: PrivateFolder | undefined;
   let sessionFolder: string | undefined;
   await untilSandboxIsKnown();
   /** What a script is started with, for the settings of Git, which hands on all of them together as one variable: a sandbox is too long for that. */
-  const inFile = async (key: 'clean' | 'smudge' | 'process', script: string): Promise<string> => {
+  const inFile = async (key: 'clean' | 'smudge' | 'process', script: string, isOutside = false): Promise<string> => {
     ownFolder ??= await PrivateFolder.make('git-filters');
-    const name = `f${files += 1}`;
+    isAnyOutside ||= isOutside;
+    const name = `${isOutside ? 's' : 'f'}${files += 1}`;
     const file = join(ownFolder.path, name);
     try {
       writeFileSync(file, script, { mode: 0o600, flag: 'wx' });
@@ -375,7 +428,7 @@ async function planFilters(input: GitFilterInput): Promise<{ readonly plan: GitF
       for (const key of FILTER_KEYS) {
         const value = def[key];
         if (value === undefined) continue;
-        set(def.name, key, input.relay && key !== 'required' && value.trim() ? await inFile(key, relayProgram(value, key === 'process')) : value);
+        set(def.name, key, input.relay && key !== 'required' && value.trim() ? await inFile(key, relayProgram(value, key === 'process'), true) : value);
       }
       continue;
     }
@@ -438,5 +491,5 @@ async function planFilters(input: GitFilterInput): Promise<{ readonly plan: GitF
     },
     explain: (stderr) => explainFailure(none.explain(stderr), reasons),
   };
-  return { plan, folder: ownFolder };
+  return { plan, folder: ownFolder, isAnyOutside };
 }

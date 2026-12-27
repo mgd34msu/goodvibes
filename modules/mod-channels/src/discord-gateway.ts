@@ -9,7 +9,7 @@ import {
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
 import { discordSaid, type Said } from './arrived-files.ts';
-import { movedText, refusalOf } from './refusals.ts';
+import { asSentence, errorText, LISTEN_SENTENCES, movedText, notOpenedText, refusalOf } from './refusals.ts';
 import { socketAddress } from './socket-address.ts';
 
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -20,6 +20,15 @@ function isUnresolvedSecretValue(value: string): boolean {
 
 export const DISCORD_FATAL_CLOSE_CODES = new Set([4004, 4010, 4011, 4012, 4013, 4014]);
 export const DISCORD_SESSION_RESET_CLOSE_CODES = new Set([1000, 1001, 4007, 4009]);
+
+/** Why Discord ended a connection for good. */
+function refusedText(code: number, reason = ''): string {
+  if (code === 4004) return 'Discord did not accept the token.';
+  // The names of the switch and of its page are those of Discord.
+  if (code === 4014) return 'Discord does not let this bot read messages. Turn on "Message Content Intent" for it, under Bot in the settings of your app at Discord, and then start listening again.';
+  return asSentence(`Discord refused the connection (code ${code})${reason ? `: ${reason}` : ''}`);
+}
+
 const DISCORD_RECONNECT_BASE_MS = 3_000;
 const DISCORD_RECONNECT_MAX_MS = 60_000;
 const DISCORD_HEARTBEAT_MIN_MS = 5_000;
@@ -116,7 +125,8 @@ export class DiscordGatewayClient {
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly webSocketFactory?: ((url: string) => WebSocket) | undefined;
       readonly onMessage: (msg: DiscordInboundMessage) => void;
-      readonly onStateChange?: ((state: 'ready' | 'resumed' | 'disconnected' | 'fatal', detail?: string) => void) | undefined;
+      /** `error`: it could not connect and tries again; `fatal`: Discord refused it, and it has given up. Both say why. */
+      readonly onStateChange?: ((state: 'ready' | 'resumed' | 'disconnected' | 'error' | 'fatal', detail?: string) => void) | undefined;
     },
   ) {}
 
@@ -177,7 +187,7 @@ export class DiscordGatewayClient {
         throw new Error(movedText('Discord', resp.status));
       }
       if (!resp.ok) {
-        const { text } = await refusalOf('Discord', resp);
+        const { text } = await refusalOf('Discord', resp, {}, LISTEN_SENTENCES);
         throw resp.status === 401 || resp.status === 403 ? new DiscordFatalAuthError(resp.status, text) : new Error(text);
       }
       const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'Discord gateway');
@@ -262,7 +272,8 @@ export class DiscordGatewayClient {
       this.clearHelloTimeout();
       this.clearHeartbeat();
       this.ws = null;
-      const code = (ev as CloseEvent).code ?? 1000;
+      const { code = 1000, reason } = ev as CloseEvent;
+      const wasEstablished = this.currentConnectionEstablished;
       const failedResumeAttempt = (this.usedResumeUrl || this.attemptedResumeHandshake) && !this.currentConnectionEstablished;
       if (DISCORD_SESSION_RESET_CLOSE_CODES.has(code) || failedResumeAttempt) {
         this.clearSessionState();
@@ -274,8 +285,12 @@ export class DiscordGatewayClient {
         this.clearSessionState();
         this.fatalCloseCode = code;
         this.stopped = true;
-        this.options.onStateChange?.('fatal', `Discord fatal close code ${code}`);
+        this.options.onStateChange?.('fatal', refusedText(code, reason));
         return;
+      }
+      // One that could not be resumed begins anew in a moment.
+      if (!wasEstablished && !failedResumeAttempt && !this.stopped) {
+        this.options.onStateChange?.('error', notOpenedText('Discord', reason));
       }
       this.options.onStateChange?.('disconnected', `close ${code}`);
       if (!this.stopped) this.scheduleReconnect();
@@ -390,6 +405,7 @@ export class DiscordGatewayClient {
     this.helloTimer = setTimeout(() => {
       this.helloTimer = null;
       if (this.stopped || gen !== this.startGen || this.ws !== wsRef) return;
+      this.options.onStateChange?.('error', 'Discord did not answer for a minute.');
       this.forceReconnectSocket(4000, false);
     }, SILENCE_MS);
     unrefTimer(this.helloTimer);
@@ -504,6 +520,7 @@ export class DiscordGatewayClient {
           this.options.onStateChange?.('fatal', err.message);
           return;
         }
+        this.options.onStateChange?.('error', errorText('Discord', err));
         this.scheduleReconnect();
       });
     }, delay);

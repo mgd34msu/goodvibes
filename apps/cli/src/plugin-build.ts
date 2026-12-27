@@ -12,7 +12,7 @@ import { builtinModules } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { hasMoreRows, type PanelTablePart } from '@goodvibes/contracts';
-import { removeTreeSync } from '@goodvibes/sandbox';
+import { escapesRelative, removeTreeSync } from '@goodvibes/sandbox';
 import {
   addressInStyleSheet,
   assertNoPluginImportMacros,
@@ -45,7 +45,7 @@ import {
   type PluginPanelTab,
 } from '@goodvibes/tools-core';
 import { CONFINED_PLUGIN_BUILD_NS, publishPluginBuild } from './plugin-build-output.ts';
-import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
+import { plainLines, sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
 const NODE_AND_BUN_BUILTIN_MODULES: ReadonlySet<string> = new Set([
   'bun',
@@ -137,12 +137,12 @@ export interface PluginBuildResult {
 
 function isPathInsideOrSame(parentAbs: string, candidateAbs: string): boolean {
   const rel = relative(parentAbs, candidateAbs);
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  return !escapesRelative(rel);
 }
 
 function isStrictlyInside(parentAbs: string, candidateAbs: string): boolean {
   const rel = relative(parentAbs, candidateAbs);
-  return rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel);
+  return rel.length > 0 && !escapesRelative(rel);
 }
 
 function assertNoSymlinksOrNodeModules(rootDir: string): void {
@@ -1228,7 +1228,7 @@ export function formatStructuredPanelWidgetsText(structured: StructuredPanelWidg
     parts.push(`Tabs: ${tabStrip}`);
   }
   if (typeof structured.text === 'string' && structured.text.length > 0) {
-    parts.push(sanitizeDisplayText(structured.text));
+    parts.push(plainLines(structured.text).join('\n'));
   }
   if (Array.isArray(structured.metrics) && structured.metrics.length > 0) {
     const metricLines = structured.metrics.map((m) => {
@@ -1257,25 +1257,17 @@ export function formatStructuredPanelWidgetsText(structured: StructuredPanelWidg
     ];
     if (hasMoreRows(structured.table)) {
       const { rows, rowCount = 0 } = structured.table;
-      rowLines.push(`  ${rows.length.toLocaleString()} of ${rowCount.toLocaleString()} rows. /panels shows all of them.`);
+      rowLines.push(`  ${rows.length.toLocaleString()} of ${rowCount.toLocaleString()} rows. The page shows all of them in the terminal app and the web app.`);
     }
     parts.push(rowLines.join('\n'));
   }
   if (typeof structured.markdown === 'string' && structured.markdown.trim().length > 0) {
-    parts.push(
-      structured.markdown
-        .split(/\r?\n/)
-        .map((line) => sanitizeDisplayText(line))
-        .join('\n'),
-    );
+    parts.push(plainLines(structured.markdown).join('\n'));
   }
   if (Array.isArray(structured.sections)) {
     for (const sec of structured.sections) {
-      if (sec.heading && sec.heading.trim()) {
-        parts.push(`## ${sanitizeDisplayText(sec.heading.trim())}\n${sanitizeDisplayText(sec.body)}`);
-      } else {
-        parts.push(sanitizeDisplayText(sec.body));
-      }
+      const body = plainLines(sec.body).join('\n');
+      parts.push(sec.heading?.trim() ? `## ${sanitizeDisplayText(sec.heading)}\n${body}` : body);
     }
   }
   if (structured.form && structured.form.fields.length > 0) {

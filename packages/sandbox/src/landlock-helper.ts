@@ -276,7 +276,7 @@ sub become {
   my $set = syscall($n{landlock_create_ruleset}, $which, $scope ? 24 : 8, 0);
   $set >= 0 or failed('landlock');
   # Run, write, read, and shorten a file, and connect to a socket. Make anything in a folder, and so on.
-  my %of = (ro => [1 << 16 | 0b1101, 1 << 16 | 0b101], rw => [0, 1 << 16 | 1 << 14 | 0b111], read => [0b1100, 0b100], list => [0b1000, 0]);
+  my %of = (ro => [1 << 16 | 0b1101, 1 << 16 | 0b101], rw => [0, 1 << 16 | 1 << 14 | 0b111], pipes => [0b110, 0b110], read => [0b1100, 0b100], list => [0b1000, 0]);
   # What the command can run something from, and the folders that hold a file it can run.
   my (%has, %holds);
   for (@rules) {
@@ -1475,9 +1475,9 @@ sub now { syscall($n{clock_gettime}, 1, $clock); my ($second, $part) = unpack 'q
 
 /**
  * One line of the list. Paths are real ones: where there is a link on the way, no right is given. `cwd`: the folder that the
- * command has to be started in. `ro`, `rw`: a file or a folder with everything in it. `read`: only to read files in it. `list`: only
- * to list it and the folders in it. `above`: a folder that can be listed, but not what is in it. `instead`: which one is
- * shown in its place. `settings`: after a Git folder that is `held`, the folder with the copy of its settings that the
+ * command has to be started in. `ro`, `rw`: a file or a folder with everything in it. `pipes`: a folder with pipes to write to, where
+ * nothing can be made or taken away. `read`: only to read files in it. `list`: only to list it and the folders in it. `above`: a
+ * folder that can be listed, but not what is in it. `instead`: which one is shown in its place. `settings`: after a Git folder that is `held`, the folder with the copy of its settings that the
  * command changes instead. `trees`: the folder that is `held` is the one with the worktrees of a repository, and this is the
  * name of the command's own, or nothing. `asks`: the Git folder that is `held` has submodules, and this is where to ask about
  * them (see `helper-questions.ts`). `project`: the one that is `held` lies in the project, so that the command can change
@@ -1487,7 +1487,7 @@ sub now { syscall($n{clock_gettime}, 1, $clock); my ($second, $part) = unpack 'q
  * Git. A program that reads it gets `cover` instead.
  */
 export type LandlockEntry = readonly [
-  kind: 'abi' | 'databases' | 'cwd' | 'cover' | 'covered' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'project' | 'settings' | 'trees' | 'asks' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux' | 'git',
+  kind: 'abi' | 'databases' | 'cwd' | 'cover' | 'covered' | 'ro' | 'rw' | 'pipes' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'project' | 'settings' | 'trees' | 'asks' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux' | 'git',
   value: string,
 ];
 

@@ -6,8 +6,8 @@ import type { SurfaceLayer } from '../cell-grid.ts';
 import type { PickerItem } from '../palette.ts';
 import {
   beginModal,
-  clipText,
   drawList,
+  drawNarrowList,
   drawTabs,
   finishModal,
   fitModalPresetHeight,
@@ -22,11 +22,13 @@ import {
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { sanitizeModalInput } from './layout.ts';
-import { NOT_LOADED, noticeLine } from './notice.ts';
+import { NOT_LOADED, noticeLine, putNarrowNotice } from './notice.ts';
 
 // ---------------------------------------------------------------------------
-// 0. Two-Column Command Palette (`Ctrl+K` / `/menu`) — port of `main:command-palette.ts`
+// 0. Two-Column Command Palette (`Ctrl+K` / `/menu`)
 // ---------------------------------------------------------------------------
+
+const DO_THIS = 'Press Enter to do this.';
 
 /** More than a row can show. A prompt from before is listed too, and can be megabytes long. */
 const MAX_LABEL_CHARS = 1_000;
@@ -107,20 +109,14 @@ export function buildCommandPaletteModal(input: {
           { text: cleanTitle, style: { fg: tokens.text, bold: true } },
           { text: [focused.category, cmdChip].filter(Boolean).join(' · '), style: { fg: tokens.brand } },
           { text: '' },
-          { text: focused.detail ?? 'Press Enter to do this.', style: { fg: tokens.textMuted } },
+          { text: focused.detail ?? DO_THIS, style: { fg: tokens.textMuted } },
         ]
       : [{ text: 'Type to search the actions, windows and settings.', style: { fg: tokens.textMuted } }];
     const cardH = Math.min(Math.max(3, frame.bottom - bodyTop + 1), Math.max(7, detailLines.length + 4));
     const p = inset(frame.canvas, listX1 + 3, bodyTop, detailW, cardH);
     insetLines(frame.canvas, p, p.l, p.top, detailLines);
   } else {
-    const summaryRows = focused?.detail ? 2 : 0;
-    const listBottom = Math.max(bodyTop, frame.bottom - summaryRows);
-    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: listBottom, x0: frame.l, x1: frame.r });
-    frame.hintRight = scrollCountText(res.above, res.below);
-    if (focused?.detail && listBottom + 2 <= frame.bottom) {
-      frame.canvas.put(frame.l, frame.bottom, clipText(focused.detail, frame.r - frame.l + 1), { fg: tokens.textMuted });
-    }
+    drawNarrowList(frame, rows, bodyTop, focused && { text: focused.detail ?? DO_THIS, style: { fg: tokens.textMuted } });
   }
   return finishModal(frame);
 }
@@ -174,6 +170,8 @@ export function filterSessionModalEntries(
 
 /** So many rows from the line to search with on, the list has room for a row of its own above it. */
 const LEAST_ROWS_BELOW_SEARCH = 5;
+
+const HANDOVER = 'Move a chat to GoodVibes on another computer, save it as a file, or take in one from a file.';
 
 export function buildSessionPickerModal(input: {
   /** Only those that fit the search. */
@@ -273,16 +271,13 @@ export function buildSessionPickerModal(input: {
           ...(focused.matches ? [{ text: '' }, { text: `${focused.matches} in messages`, style: { fg: tokens.brand } }] : []),
           ...(focused.excerpt ? [{ text: focused.excerpt, style: { fg: tokens.textMuted } }] : []),
         ]
-      : [{
-          text: isHandover
-            ? 'Move a chat to GoodVibes on another computer, save it as a file, or take in one from a file.'
-            : 'Choose a chat to go to it, or press Ctrl+N for a new one.',
-          style: { fg: tokens.textFaint },
-        }];
+      : [{ text: isHandover ? HANDOVER : 'Choose a chat to go to it, or press Ctrl+N for a new one.', style: { fg: tokens.textFaint } }];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
-    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
-    frame.hintRight = scrollCountText(res.above, res.below);
+    const about = focused?.excerpt ?? (focused && [
+      nameOfProgram(focused.driverId), focused.model, focused.branchName, stateWords(focused.status), focused.updatedAt && new Date(focused.updatedAt).toLocaleString(),
+    ].filter(Boolean).join(' · '));
+    drawNarrowList(frame, rows, bodyTop, { text: about ?? (isHandover ? HANDOVER : ''), style: { fg: tokens.textMuted } });
   }
   return finishModal(frame);
 }
@@ -391,15 +386,10 @@ export function buildModulesModal(input: {
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
-    let curTop = bodyTop;
-    const innerW = Math.max(1, frame.r - frame.l + 1);
-    if (input.statusNotice && curTop <= frame.bottom) {
-      const notice = noticeLine(input.statusNotice, tokens);
-      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
-      curTop += 1;
-    }
-    const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
-    frame.hintRight = scrollCountText(res.above, res.below);
+    const listTop = input.statusNotice ? putNarrowNotice(frame, bodyTop, noticeLine(input.statusNotice, tokens)) : bodyTop;
+    drawNarrowList(frame, rows, listTop, focused && (focused.bootError !== undefined
+      ? { text: `Does not start: ${focused.bootError} ${START_AGAIN}`, style: { fg: tokens.error } }
+      : { text: focused.description, style: { fg: tokens.textMuted } }));
   }
   return finishModal(frame);
 }

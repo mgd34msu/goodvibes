@@ -38,6 +38,7 @@ import {
   typeInHosts,
 } from './modal-key-handlers.ts';
 import {
+  CHANGES_VIEWS,
   filterBookmarks,
   filterModuleModalEntries,
   filterSettingsEntries,
@@ -584,7 +585,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
             }
             if (hit.id.startsWith('tab:')) {
               const scope = hit.id.slice('tab:'.length) as ChangesViewScope;
-              if (['working', 'staged', 'head', 'session'].includes(scope)) {
+              if (CHANGES_VIEWS.includes(scope)) {
                 switchChangesScope(tui, actions, tui.activeWorkspaceModal, scope);
               }
             } else if (hit.id.startsWith('file:')) {

@@ -2,7 +2,7 @@ import { accessSync, constants as fsConstants, lstatSync, readdirSync, readFileS
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
-  everyGitSetting, freeMemory, isGitDir, isGitFolderOf, isOwnWorktreeSetting, isWithoutSystemGitSettings, lineFor, tooManyLinks, withoutHook,
+  escapesRelative, everyGitSetting, freeMemory, isGitDir, isGitFolderOf, isOwnWorktreeSetting, isWithoutSystemGitSettings, lineFor, tooManyLinks, withoutHook,
   withoutPersonalHooks,
 } from '@goodvibes/sandbox';
 import { isClosed } from './closed-places.ts';
@@ -287,7 +287,7 @@ interface Place {
 }
 
 /** Whether a name has lost some of its bytes, so that nothing can be found by it any more. */
-const isDamaged = (name: string): boolean => name.includes('\ufffd');
+export const isDamaged = (name: string): boolean => name.includes('\ufffd');
 
 /**
  * Where a path leads that stands in one of Git's files, `base` being the folder it counts from. Null when nothing is there. As for
@@ -977,7 +977,7 @@ const PROGRAMS: Readonly<Record<string, Readonly<Record<string, readonly [name: 
 const IS_ABOUT_SERVERS = /^(?:remote\.url|url\.insteadof|credential\.(?:username|usehttppath))$/;
 
 /** Where a settings file is that another one names. Null when it isn't there: Git goes on without it. */
-function findIncluded(folder: string, named: string, by: string, links: Set<string>): Place | null {
+export function findIncluded(folder: string, named: string, by: string, links: Set<string>): Place | null {
   if (/^~[^/]|^%\(/.test(named)) {
     throw new GitHardeningError(`Git can't be used here: "${by}" includes "${named}", and GoodVibes can't tell where that is. Write the whole path there.`);
   }
@@ -1020,6 +1020,10 @@ function aboutServers({ section, subsection, key, value }: ParsedConfigEntry): k
     default: return undefined;
   }
 }
+
+/** Whether it says anything about how a server is reached, which one is the right one, or how to sign in. */
+export const isWayToServer = (entry: ParsedConfigEntry): boolean =>
+  aboutServers(entry) !== undefined || (entry.section === 'http' && (HTTP_SETTINGS.has(entry.key) || TRUST_IN_SERVERS.has(entry.key)));
 
 /** A setting of the repository about how a server is reached, or which one is the right one. */
 export interface WayToServer {
@@ -1066,8 +1070,7 @@ function isStrictlyInsideWorktree(rootDir: string, candidate: string): boolean {
   return (
     Boolean(rel)
     && rel !== '.'
-    && !rel.startsWith('..')
-    && !isAbsolute(rel)
+    && !escapesRelative(rel)
     && !rel.split(/[\\/]+/).includes('.git')
   );
 }
@@ -1152,19 +1155,21 @@ interface InspectConfigOptions {
   readonly opened?: OpenedRepository | undefined;
 }
 
-/** What the check needs of a settings file. Which remote branch belongs to a branch isn't, and that can be nearly all of it. */
-function readConfig(file: string): readonly ParsedConfigEntry[] | null {
+/** All that stands in a settings file. Null when there is none. */
+export function readWholeConfig(file: string): readonly ParsedConfigEntry[] | null {
   const content = readConfigFile(file, 'git config');
   if (content === null) return null;
-  let entries: readonly ParsedConfigEntry[];
   try {
-    entries = parseGitConfigStrict(content, file);
+    return parseGitConfigStrict(content, file);
   } catch (err) {
     // What is wrong with a file is said with words out of it, and a command can have named any file.
     throw isClosed(file) ? new GitHardeningError(`Git can't be used here: its settings include "${file}", which is no settings file of Git.`) : err;
   }
-  return entries.filter(({ section, key }) => section !== 'branch' || key === 'mergeoptions');
 }
+
+/** What the check needs of a settings file. Which remote branch belongs to a branch isn't, and that can be nearly all of it. */
+const readConfig = (file: string): readonly ParsedConfigEntry[] | null =>
+  readWholeConfig(file)?.filter(({ section, key }) => section !== 'branch' || key === 'mergeoptions') ?? null;
 
 const knownConfigs = new Map<string, { readonly stamp: string; readonly entries: readonly ParsedConfigEntry[] }>();
 
@@ -1204,7 +1209,7 @@ export const keepsFilesAsUsual = (commonDir: string): boolean =>
 /** The submodules in the user's index, from the top of the repository. */
 export const listSubmodules = (gitDir: string, hashSize: HashSize): Submodules => submodulesIn(join(gitDir, 'index'), hashSize);
 
-const isOff = (value: string): boolean => /^(?:false|no|off|0*)$/i.test(value.trim());
+export const isOff = (value: string): boolean => /^(?:false|no|off|0*)$/i.test(value.trim());
 
 /** `folder` in `place` is where the file has its name: what it includes is looked for from there, also when it is a link. */
 function inspectConfigFile(

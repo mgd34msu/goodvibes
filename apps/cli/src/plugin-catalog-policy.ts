@@ -133,8 +133,8 @@ export function verifyCliMarketplaceCatalog(input: {
   const rawMinSeq = readFlag(flagArgs, '--min-sequence', valueFlags);
   let callerMinSeq = 0;
   if (rawMinSeq !== undefined) {
-    const parsedSeq = Number.parseInt(rawMinSeq, 10);
-    if (!Number.isInteger(parsedSeq) || parsedSeq < 1) {
+    const parsedSeq = Number(rawMinSeq);
+    if (!/^\d+$/.test(rawMinSeq) || !Number.isSafeInteger(parsedSeq) || parsedSeq < 1) {
       return {
         ok: false,
         error: `Invalid --min-sequence "${rawMinSeq}" (expected positive integer)`,

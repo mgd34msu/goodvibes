@@ -1,6 +1,7 @@
 import { lstatSync, readdirSync, watch, type FSWatcher } from 'node:fs';
-import { join, relative, resolve, sep } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
+import { escapesRelative } from '@goodvibes/sandbox';
 import { listInstalledBundles, type InstalledBundleReceipt } from './bundles.ts';
 import { resolveConfinedInstallDir } from './confinement.ts';
 import { computePluginDirectorySnapshot, PluginTrustStore } from './trust.ts';
@@ -121,7 +122,7 @@ export class DevPluginHotReloadWatcher {
       if (rawName) {
         const full = resolve(baseDir, rawName);
         const rel = relative(installDir, full);
-        if (rel.startsWith('..') || rel.includes(`..${sep}`) || isIgnoredDevWatchPath(rel)) {
+        if (escapesRelative(rel) || isIgnoredDevWatchPath(rel)) {
           return;
         }
         try {

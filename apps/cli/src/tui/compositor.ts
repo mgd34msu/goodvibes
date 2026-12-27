@@ -1700,7 +1700,7 @@ export function buildScreenFrame(
     ? 'Type a follow-up (queued) or press Esc to cancel'
     : state.nextMessage
       ? `Tab: ${state.nextMessage}`
-      : 'Ask anything, or type / for commands and @ for files';
+      : composerInnerWidth >= 53 ? 'Ask anything, or type / for commands and @ for files' : 'Ask anything, / for commands, @ for files';
 
   const composerBoxRows: string[] = [];
   if (colorOn) {

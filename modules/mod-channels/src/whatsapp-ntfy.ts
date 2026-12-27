@@ -12,7 +12,7 @@ import {
 import { unrefTimer } from '@goodvibes/contracts';
 import type { Sent } from './outgoing.ts';
 import { whatsAppSaid, type Said } from './arrived-files.ts';
-import { lookedUp, movedText, refusalOf } from './refusals.ts';
+import { errorText, LISTEN_SENTENCES, lookedUp, movedText, refusalOf } from './refusals.ts';
 
 export const MAX_NTFY_LINE_BUFFER_CHARS = 256 * 1024;
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -314,7 +314,9 @@ export class NtfySubscriber {
       /** The stream has begun, at this time of the ntfy server in seconds. */
       readonly onOpen?: ((time: number) => void) | undefined;
       /** The server no longer lets it in, and it has given up. */
-      readonly onRefused?: (() => void) | undefined;
+      readonly onRefused?: ((why: string) => void) | undefined;
+      /** The stream could not begin again, and is tried again. */
+      readonly onTrouble?: ((why: string) => void) | undefined;
       readonly onMessage: (ev: NtfyInboundEvent) => void;
     },
   ) {}
@@ -373,7 +375,7 @@ export class NtfySubscriber {
         return null;
       }
       if (!resp.ok || !resp.body) {
-        const { text } = await refusalOf('ntfy', resp);
+        const { text } = await refusalOf('ntfy', resp, {}, LISTEN_SENTENCES);
         throw resp.status === 401 || resp.status === 403 ? new NtfyFatalAuthError(text) : new Error(text);
       }
       return resp;
@@ -519,10 +521,12 @@ export class NtfySubscriber {
         .catch((err) => {
           if (err instanceof NtfyFatalAuthError) {
             this.stopped = true;
-            this.options.onRefused?.();
+            this.options.onRefused?.(err.message);
             return;
           }
-          if (!this.stopped && gen === this.startGen) this.scheduleReconnect();
+          if (this.stopped || gen !== this.startGen) return;
+          this.options.onTrouble?.(errorText('ntfy', err));
+          this.scheduleReconnect();
         });
     }, delay);
     unrefTimer(this.reconnectTimer);

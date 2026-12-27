@@ -25,6 +25,8 @@ export interface GitReach {
   /** The same in GoodVibes' own folder: no command can put something else in their place. */
   readonly ownReads?: readonly string[] | undefined;
   readonly ownWrites?: readonly string[] | undefined;
+  /** Folders in those of `ownReads` with pipes that it also writes to. It can't make anything there or take it away. */
+  readonly pipes?: readonly string[] | undefined;
   /** Links that Git goes through to something of all that. */
   readonly links?: readonly string[] | undefined;
   /** It may read everything, with the person's own settings. For a run that takes no file of the project and so can't give one away. */
@@ -38,6 +40,8 @@ export interface ForGit {
   readonly reads: readonly string[];
   /** Folders. */
   readonly writes: readonly string[];
+  /** Folders in those of `reads` with pipes that it also writes to, as in `GitReach`. */
+  readonly pipes?: readonly string[] | undefined;
   /** Links that it goes through to something it is shown. */
   readonly links?: readonly string[] | undefined;
 }
@@ -70,9 +74,10 @@ interface Place {
   readonly isFolder: boolean;
 }
 
-const rulesFor = (reads: readonly Place[], writes: readonly string[], known: readonly string[]): readonly Rule[] => [
+const rulesFor = (reads: readonly Place[], writes: readonly string[], pipes: readonly string[], known: readonly string[]): readonly Rule[] => [
   ...reads.map(({ path, isFolder }) => ({ path, rights: isFolder ? [...OF_FILES, 'read-dir'] : OF_FILES })),
   ...writes.map((path) => ({ path, rights: known.filter((right) => !['make-char', 'make-block', 'make-sock'].includes(right)) })),
+  ...pipes.map((path) => ({ path, rights: ['read-file', 'write-file'] })),
   { path: '/dev/null', rights: ['read-file', 'write-file'] },
 ];
 
@@ -137,12 +142,13 @@ function byBubblewrap(bwrap: string, cwd: string, { reads, writes, ownReads = []
   ];
 }
 
-function seatbeltProfile(reads: readonly string[], writes: readonly string[]): string {
+function seatbeltProfile(reads: readonly string[], writes: readonly string[], pipes: readonly string[]): string {
   const inAll = (paths: readonly string[]): string => paths.flatMap(macPathVariants).map((path) => `(subpath "${escapeSbplString(path)}")`).join(' ');
   return [
     '(version 1)', '(allow default)', '(deny file-read* file-write*)', '(allow file-read-metadata)',
     `(allow file-read* (literal "/") ${inAll([...MAC_SYSTEM_FOLDERS, ...reads, ...writes])})`,
     `(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper")${writes.length > 0 ? ` ${inAll(writes)}` : ''})`,
+    ...(pipes.length > 0 ? [`(allow file-write-data ${inAll(pipes)})`] : []),
     // Where the `git` of macOS remembers which one of Xcode it stands for.
     '(allow file-read* file-write* (regex #"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db"))',
   ].join('\n');
@@ -165,7 +171,7 @@ function findSystemFolders(): readonly string[] {
 
 type Launcher = (argv: readonly string[], cwd: string, reach: GitReach) => Omit<BoxedGit, 'env'>;
 
-const throughLandlock = (start: (rules: readonly Rule[]) => readonly string[], known: readonly string[]): Launcher => (argv, _cwd, { reads, writes, ownReads = [], ownWrites = [], seesAll = false }) => {
+const throughLandlock = (start: (rules: readonly Rule[]) => readonly string[], known: readonly string[]): Launcher => (argv, _cwd, { reads, writes, ownReads = [], ownWrites = [], pipes = [], seesAll = false }) => {
   const held: number[] = [];
   const ended = (): void => {
     for (const fd of held.splice(0)) closeSync(fd);
@@ -182,7 +188,7 @@ const throughLandlock = (start: (rules: readonly Rule[]) => readonly string[], k
   try {
     const system = (seesAll ? ['/'] : findSystemFolders()).map((path) => ({ path, isFolder: !path.startsWith('/dev/') }));
     const own = ownReads.map((path) => ({ path, isFolder: statSync(path).isDirectory() }));
-    const rules = rulesFor([...system, ...own, ...reads.map(hold)], [...ownWrites, ...writes.map((path) => hold(path).path)], known);
+    const rules = rulesFor([...system, ...own, ...reads.map(hold)], [...ownWrites, ...writes.map((path) => hold(path).path)], pipes, known);
     return { cmd: [...start(rules), ...argv], ended };
   } catch (err) {
     ended();
@@ -227,8 +233,8 @@ function findLauncher(): Launcher | null {
     if (isGood(found)) return (launcher = found);
   }
   const seatbelt = detectSeatbeltPath();
-  return (launcher = seatbelt === null ? null : (argv, _cwd, { reads, writes, ownReads = [], ownWrites = [], seesAll = false }) => ({
-    cmd: [seatbelt, '-p', seatbeltProfile([...(seesAll ? ['/'] : findSystemFolders()), ...reads, ...ownReads], [...writes, ...ownWrites]), '--', ...argv],
+  return (launcher = seatbelt === null ? null : (argv, _cwd, { reads, writes, ownReads = [], ownWrites = [], pipes = [], seesAll = false }) => ({
+    cmd: [seatbelt, '-p', seatbeltProfile([...(seesAll ? ['/'] : findSystemFolders()), ...reads, ...ownReads], [...writes, ...ownWrites], pipes), '--', ...argv],
     ended: () => {},
   }));
 }

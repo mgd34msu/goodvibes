@@ -1,5 +1,6 @@
 import { isOnlyNotWaited, NOT_REACHED, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import { formatCopyReceipt, type CopyOutcome } from '../selection-clipboard.ts';
+import { firstLines, type InsetLine, type ModalFrame } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { sanitizeModalInput } from './layout.ts';
 
@@ -52,4 +53,15 @@ export function noticeLine(notice: string, tokens: TuiThemeTokens): { readonly t
   const text = sanitizeModalInput(notice);
   const fg = text.startsWith(DONE) ? tokens.success : text.startsWith(FAILED) ? tokens.error : tokens.text;
   return { text, style: { fg, bold: true } };
+}
+
+/** The rows of a notice above the list of a narrow window. The list keeps most of the `room`. */
+export const narrowNoticeRows = (notice: string, width: number, room: number): readonly string[] =>
+  (room < 1 ? [] : firstLines(sanitizeModalInput(notice), width, Math.max(1, Math.min(4, Math.floor(room / 3)))));
+
+/** Draws it, and says where the list begins. */
+export function putNarrowNotice(frame: ModalFrame, top: number, { text, style }: InsetLine): number {
+  const rows = narrowNoticeRows(text, Math.max(1, frame.r - frame.l + 1), frame.bottom - top + 1);
+  rows.forEach((row, at) => frame.canvas.put(frame.l, top + at, row, style));
+  return top + rows.length;
 }

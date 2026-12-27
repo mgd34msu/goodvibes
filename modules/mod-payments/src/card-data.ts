@@ -1,9 +1,6 @@
+import { digitRuns } from '@goodvibes/redaction';
 import { safeDecodePercent } from './card-redaction.ts';
 import { stripInvisibleFormatChars } from './money.ts';
-
-const SEPARATOR = '(?:%(?:25)?(?:20|2[dDbBfFcCeE]|5[fF]|7[cC])|[\\s\\u00A0.\\-\\u2010-\\u2015\\u2212_+/|,\\u00AD\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF\\p{Cf}])';
-const DIGIT_RUN_RE = new RegExp(`\\d+(?:${SEPARATOR}{1,3}\\d+)*`, 'giu');
-const RUN_PART_RE = new RegExp(`${SEPARATOR}{1,3}|\\d+`, 'giu');
 
 /** The first digits card networks hand out, with the lengths their card numbers have. */
 const CARD_PREFIXES: ReadonlyArray<{ readonly start: RegExp; readonly lengths: readonly number[] }> = [
@@ -32,27 +29,33 @@ function isCardNumber(digits: string): boolean {
 }
 
 /** Where card numbers stand in the text, also when their digits are in groups. */
-function cardNumberSpans(text: string): Array<{ readonly start: number; readonly end: number }> {
-  const spans: Array<{ start: number; end: number }> = [];
-  for (const run of text.matchAll(DIGIT_RUN_RE)) {
-    if (run[0].length < 12) continue;
-    const parts = [...run[0].matchAll(RUN_PART_RE)].filter((p) => /^\d/.test(p[0]));
-    for (let i = 0; i < parts.length; i += 1) {
-      let digits = '';
-      for (let j = i; j < parts.length && digits.length < 19; j += 1) {
-        const part = parts[j]!;
-        digits += part[0];
-        if (!isCardNumber(digits)) continue;
-        const start = run.index + parts[i]!.index;
-        const end = run.index + part.index + part[0].length;
-        const last = spans.at(-1);
-        if (last && start <= last.end) last.end = Math.max(last.end, end);
-        else spans.push({ start, end });
+function* cardNumberSpans(text: string): Generator<{ readonly start: number; readonly end: number }> {
+  let span: { start: number; end: number } | undefined;
+  for (const groups of digitRuns(text)) {
+    const all = groups.map(({ digits }) => digits).join('');
+    if (all.length < 12) continue;
+    let from = 0;
+    for (let i = 0; i < groups.length; from += groups[i]!.digits.length, i += 1) {
+      const { start } = groups[i]!;
+      let to = from;
+      for (let j = i; j < groups.length && to - from < 19; j += 1) {
+        const group = groups[j]!;
+        to += group.digits.length;
+        if (to - from < 12 || to - from > 19 || !isCardNumber(all.slice(from, to))) continue;
+        const end = group.start + group.digits.length;
+        if (span && start <= span.end) {
+          span.end = Math.max(span.end, end);
+        } else {
+          if (span) yield span;
+          span = { start, end };
+        }
       }
     }
   }
-  return spans;
+  if (span) yield span;
 }
+
+const hasCardSpan = (text: string): boolean => !cardNumberSpans(text).next().done;
 
 const CODE_WORD = '(?<![a-z0-9])(?:cvv2?|cvc2?|csc|security[\\s_-]*code)(?![a-z])';
 // Three or four digits on their own, together or one by one, that are not a price
@@ -61,7 +64,7 @@ const SECURITY_CODE_RES: readonly RegExp[] = [
   new RegExp(`(${CODE_WORD}[\\s\\S]{0,24}?)${CODE_DIGITS}`, 'gi'),
   new RegExp(`()${CODE_DIGITS}(?=\\s*[("'=:-]*\\s*(?:(?:is|was|as|for)\\s+)?(?:(?:the|my|your|a|card)\\s+)*${CODE_WORD})`, 'gi'),
   // "cid" names a card's code too, but in an address it is an ordinary name (?cid=7781)
-  new RegExp(`((?<![?&;#/][\\w.%-]{0,40})(?<![a-z0-9])cid(?![a-z])[\\s:=("'#-]{0,3})${CODE_DIGITS}`, 'gi'),
+  new RegExp(`((?=cid)(?<![a-z0-9])(?<![?&;#/][\\w.%-]{0,40})cid(?![a-z])[\\s:=("'#-]{0,3})${CODE_DIGITS}`, 'gi'),
 ];
 
 function hasSecurityCode(text: string): boolean {
@@ -76,20 +79,28 @@ function readings(text: string): string[] {
 
 /** True when the text has a card number in it: a number as card networks hand them out, with the right check digit. */
 export function hasCardNumber(text: string): boolean {
-  return readings(text).some((t) => cardNumberSpans(t).length > 0);
+  return readings(text).some(hasCardSpan);
 }
+
+/** What still has card data in it: the last of the readings that has. */
+const readingWithCardData = (text: string): string | undefined => readings(text).findLast((t) => hasCardSpan(t) || hasSecurityCode(t));
 
 /** True when the text has a card number in it, or a security code named as one. */
 export function hasCardData(text: string): boolean {
-  return readings(text).some((t) => cardNumberSpans(t).length > 0 || hasSecurityCode(t));
+  return readingWithCardData(text) !== undefined;
 }
 
 /** The text without card numbers and security codes: hasCardData is false for the result. */
 export function hideCardData(text: string): string {
   let out = text;
-  while (hasCardData(out)) {
-    out = readings(out).findLast((t) => cardNumberSpans(t).length > 0 || hasSecurityCode(t)) ?? '';
-    for (const span of cardNumberSpans(out).reverse()) out = `${out.slice(0, span.start)}[REDACTED_CARD]${out.slice(span.end)}`;
+  for (let found = readingWithCardData(out); found !== undefined; found = readingWithCardData(out)) {
+    const parts: string[] = [];
+    let kept = 0;
+    for (const { start, end } of cardNumberSpans(found)) {
+      parts.push(found.slice(kept, start), '[REDACTED_CARD]');
+      kept = end;
+    }
+    out = `${parts.join('')}${found.slice(kept)}`;
     for (const re of SECURITY_CODE_RES) out = out.replace(re, '$1[REDACTED_CODE]');
   }
   return out;

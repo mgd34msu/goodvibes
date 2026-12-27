@@ -29,7 +29,34 @@ const PERCENT_SEP_RE = /%(?:25)?(?:20|2[dDbBfFcCeE]|5[fF]|7[cC])/gi;
 const MASK_SEP_CHAR = '[\\s\\u00A0.\\-\\u2010-\\u2015\\u2212_+/|,\\u00AD\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF\\p{Cf}]';
 const MASK_SEP_ATOM = `(?:%(?:25)?(?:20|2[dDbBfFcCeE]|5[fF]|7[cC])|${MASK_SEP_CHAR})`;
 const MASKED_DIGITS_ONLY_RE = new RegExp(`^(?:\\d|${MASK_SEP_ATOM})+$`, 'iu');
-const DIGIT_RUN_RE = new RegExp(`\\d(?:${MASK_SEP_ATOM}{0,3}\\d)*`, 'giu');
+const DIGITS_RE = /\d+/g;
+const NEXT_GROUP_RE = new RegExp(`${MASK_SEP_ATOM}{1,3}(\\d+)`, 'iuy');
+
+export interface DigitGroup {
+  readonly start: number;
+  readonly digits: string;
+}
+
+/** The numbers in the text, each as its groups of digits: up to three separators may stand between two of them. */
+export function* digitRuns(text: string): Generator<readonly DigitGroup[]> {
+  // Group by group: one pattern for a whole run finds nothing at all when that has millions of groups.
+  DIGITS_RE.lastIndex = 0;
+  for (let first = DIGITS_RE.exec(text); first; first = DIGITS_RE.exec(text)) {
+    const groups: DigitGroup[] = [{ start: first.index, digits: first[0] }];
+    let end = DIGITS_RE.lastIndex;
+    for (;;) {
+      NEXT_GROUP_RE.lastIndex = end;
+      const next = NEXT_GROUP_RE.exec(text);
+      if (!next) break;
+      end = NEXT_GROUP_RE.lastIndex;
+      groups.push({ start: end - next[1]!.length, digits: next[1]! });
+    }
+    yield groups;
+    DIGITS_RE.lastIndex = end;
+  }
+}
+
+const digitsOf = (run: readonly DigitGroup[]): string => run.map(({ digits }) => digits).join('');
 
 function stripPanDelimitersToDigits(raw: string): string {
   return raw.replace(PERCENT_SEP_RE, '').replace(/[^\d]/g, '');
@@ -38,10 +65,16 @@ function stripPanDelimitersToDigits(raw: string): string {
 /** Hides the given card numbers however their digits are grouped. */
 function redactDigitRunPans(input: string, longDigitSecrets: readonly string[]): string {
   if (longDigitSecrets.length === 0) return input;
-  return input.replace(DIGIT_RUN_RE, (run) => {
-    const digits = stripPanDelimitersToDigits(run);
-    return longDigitSecrets.some((s) => digits.includes(s)) ? '[REDACTED_CARD_FIELD]' : run;
-  });
+  const parts: string[] = [];
+  let kept = 0;
+  for (const run of digitRuns(input)) {
+    const digits = digitsOf(run);
+    if (!longDigitSecrets.some((s) => digits.includes(s))) continue;
+    const last = run.at(-1)!;
+    parts.push(input.slice(kept, run[0]!.start), '[REDACTED_CARD_FIELD]');
+    kept = last.start + last.digits.length;
+  }
+  return kept === 0 ? input : `${parts.join('')}${input.slice(kept)}`;
 }
 
 function safeDecodePercentRun(run: string): string {
@@ -105,15 +138,6 @@ function addPanGroupedVariants(set: Set<string>, digitsOnly: string): void {
       set.add(parts.join(delim));
     }
   }
-}
-
-function digitRuns(text: string): Array<{ readonly run: string; readonly digits: string }> {
-  const runs: Array<{ readonly run: string; readonly digits: string }> = [];
-  for (const match of text.matchAll(DIGIT_RUN_RE)) {
-    const run = match[0];
-    runs.push({ run, digits: stripPanDelimitersToDigits(run) });
-  }
-  return runs;
 }
 
 /**
@@ -290,7 +314,8 @@ export class CardMaterialRedactor implements CardFieldGuard {
     }
     if (longDigitSecrets.length > 0) {
       for (const cand of candidates) {
-        for (const { digits } of digitRuns(cand)) {
+        for (const run of digitRuns(cand)) {
+          const digits = digitsOf(run);
           if (digits.length >= 12 && longDigitSecrets.some((s) => digits.includes(s))) {
             return true;
           }

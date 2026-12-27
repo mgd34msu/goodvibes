@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronRight, Clock, Cpu, Pin, Search, Sparkles, X } from 'lucide-react';
-import { detailsNotice, listNotices, rankModels, rankProviders, whyNotLoaded, type GoodVibesClient, type ModelLists } from '@goodvibes/client-runtime';
+import { detailsNotice, isModelMeant, listNotices, rankModels, rankProviders, whyNotLoaded, type GoodVibesClient, type ModelLists } from '@goodvibes/client-runtime';
 import { REASONING_EFFORTS, type ReasoningEffort } from '@goodvibes/contracts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { mayDoEverything, useRights } from '../lib/rights.ts';
@@ -305,14 +305,14 @@ export function ModelPicker(props: {
 
   const visibleModels = useMemo(() => {
     if (q) {
-      // Cross-provider strict bare-model-name search ranked deterministically via `rankModels`:
+      // The models of every provider that are meant, ranked deterministically via `rankModels`:
       // Multi-provider synthetic first, then Configured > Subscription > Pinned > Recent > Match > Alphabetical.
       const synthMatches: string[] = [];
       const seen = new Set<string>();
       const synthList = catalogByProvider['multi'] ?? [];
       for (const m of synthList) {
         const qualified = m.includes('/') ? m : `multi/${m}`;
-        if (extractBareWebModelName('multi', qualified).toLowerCase().includes(q) && !seen.has(qualified)) {
+        if (isModelMeant(q, { id: qualified, provider: 'multi', names: [extractBareWebModelName('multi', qualified)] }) && !seen.has(qualified)) {
           seen.add(qualified);
           synthMatches.push(qualified);
         }
@@ -332,7 +332,7 @@ export function ModelPicker(props: {
         for (const m of list) {
           const qualified = m.includes('/') ? m : `${p.id}/${m}`;
           const bare = extractBareWebModelName(p.id, qualified);
-          if (bare.toLowerCase().includes(q) && !seen.has(qualified)) {
+          if (isModelMeant(q, { id: qualified, provider: p.id, names: [bare] }) && !seen.has(qualified)) {
             seen.add(qualified);
             candidates.push({
               id: qualified,

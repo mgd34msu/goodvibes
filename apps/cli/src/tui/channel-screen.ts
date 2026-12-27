@@ -9,6 +9,7 @@ import {
   channelListener,
   decideHeldMessage,
   heldMessages,
+  listeningText,
   missingSecretsText,
   sendMessageAgain,
   sendToChannel,
@@ -258,7 +259,7 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
     title: label,
     lines: [
       ...(missing ? [{ text: `${missing}.`, isWarning: true }] : []),
-      ...(channel.missedProblem ? [{ text: channel.missedProblem, isWarning: true }] : []),
+      ...[channel.listenProblem, channel.missedProblem].flatMap((text) => (text ? [{ text, isWarning: true }] : [])),
       ...channelAccountLines(channel).map((text, idx, all) => ({ text, isWarning: isWarning && idx === all.length - 1 })),
       ...(enabled ? [] : [{ text: 'It is turned off.', isWarning: true }]),
       { text: `${channelKindName(kind)} · ${channelAddress(target)}` },
@@ -296,7 +297,7 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
         ? [{
             id: 'listen',
             label: isListening ? 'Stop listening' : 'Start listening',
-            right: isListening ? 'listening' : 'not listening',
+            right: listeningText(channel),
             decides: true,
             run: (visit: ChannelVisit) => visit.setListening(channel, isListening ? listener.stop : listener.start, !isListening),
           }]

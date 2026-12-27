@@ -105,7 +105,9 @@ fn normalize_desktop_route_tier(raw: &str) -> Result<String, String> {
         "relay" => Ok("relay".to_string()),
         "ssh" => Ok("ssh".to_string()),
         "public" => Ok("public".to_string()),
-        other => Err(format!("Unsupported desktop host route tier: {other}")),
+        other => Err(format!(
+            "\"{other}\" is no way to reach a computer. Those are local, lan, tailscale, relay, ssh and public."
+        )),
     }
 }
 
@@ -143,7 +145,7 @@ fn validate_desktop_host_profile(profile: DesktopHostProfile) -> Result<DesktopH
     let id = profile.id.trim().to_string();
     if !is_valid_safe_host_id(&id) {
         return Err(format!(
-            "Invalid desktop host id '{id}': must match ^[a-zA-Z0-9._-]{{1,64}}$ without path traversal"
+            "Its ID in the list, \"{id}\", must have 1 to 64 letters, digits, dots, hyphens or underscores, and no two dots in a row."
         ));
     }
     let url = validate_desktop_host_url(&profile.url)?;
@@ -278,74 +280,51 @@ fn put_aside(path: &Path, why: &str) -> Option<String> {
     moved.ok().map(|()| place.display().to_string())
 }
 
-pub(crate) fn ensure_safe_state_dir(data_dir: &Path, label: &str) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(data_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(format!(
-                "Refusing symlink or non-directory {label}: {}",
-                data_dir.display()
-            ));
-        }
+/// Makes the folder if it isn't there, closed to other users of this computer.
+pub(crate) fn ensure_safe_state_dir(data_dir: &Path) -> Result<(), String> {
+    let folder = data_dir.display();
+    let no_folder = || format!("{folder} must be a folder and not a link, so that GoodVibes can keep its data there.");
+    if fs::symlink_metadata(data_dir).is_ok_and(|meta| !meta.is_dir()) {
+        return Err(no_folder());
     }
-    fs::create_dir_all(data_dir)
-        .map_err(|e| format!("Failed creating {label} {}: {e}", data_dir.display()))?;
-    let post_meta = fs::symlink_metadata(data_dir)
-        .map_err(|e| format!("Failed inspecting {label} {}: {e}", data_dir.display()))?;
-    if post_meta.file_type().is_symlink() || !post_meta.is_dir() {
-        return Err(format!(
-            "Refusing symlink or non-directory {label}: {}",
-            data_dir.display()
-        ));
+    fs::create_dir_all(data_dir).map_err(|e| format!("The folder {folder} could not be made: {e}"))?;
+    if !fs::symlink_metadata(data_dir).is_ok_and(|meta| meta.is_dir()) {
+        return Err(no_folder());
     }
     #[cfg(unix)]
-    {
-        fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-            format!(
-                "Failed enforcing 0700 permissions on {}: {e}",
-                data_dir.display()
-            )
-        })?;
-    }
+    fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("The folder {folder} could not be closed to other users of this computer: {e}"))?;
     Ok(())
 }
 
 /// Atomically persist `<data_dir>/desktop-hosts.json` with strict `0600` permissions on Unix.
 pub fn save_desktop_hosts_to(data_dir: &Path, store: &DesktopHostsStore) -> Result<(), String> {
-    ensure_safe_state_dir(data_dir, "desktop hosts state dir")?;
+    ensure_safe_state_dir(data_dir)?;
     let path = data_dir.join("desktop-hosts.json");
-    if let Ok(meta) = fs::symlink_metadata(&path) {
-        if meta.file_type().is_symlink() || meta.is_dir() {
-            return Err(format!(
-                "Refusing to overwrite symlink or directory at {}",
-                path.display()
-            ));
-        }
+    let failed = |e: std::io::Error| format!("The list of your computers could not be saved in {}: {e}", path.display());
+    if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file()) {
+        return Err(format!("{} must be a file and not a link, so that your computers can be kept there.", path.display()));
     }
     let seq = NEXT_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = data_dir.join(format!("desktop-hosts.{}.{seq}.tmp", std::process::id()));
-    let serialized = serde_json::to_string_pretty(store)
-        .map_err(|e| format!("Failed serializing desktop-hosts.json: {e}"))?;
+    let serialized = serde_json::to_string_pretty(store).map_err(|e| failed(e.into()))?;
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
     {
         opts.mode(0o600);
     }
-    let mut file = opts
-        .open(&tmp_path)
-        .map_err(|e| format!("Failed creating temp desktop-hosts.json: {e}"))?;
+    let mut file = opts.open(&tmp_path).map_err(failed)?;
     file.write_all(serialized.as_bytes())
         .and_then(|()| file.write_all(b"\n"))
         .and_then(|()| file.flush())
-        .map_err(|e| format!("Failed writing temp desktop-hosts.json: {e}"))?;
+        .map_err(failed)?;
     #[cfg(unix)]
     {
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
     drop(file);
-    fs::rename(&tmp_path, &path)
-        .map_err(|e| format!("Failed replacing desktop-hosts.json: {e}"))?;
-    Ok(())
+    fs::rename(&tmp_path, &path).map_err(failed)
 }
 
 pub fn save_desktop_host_in(

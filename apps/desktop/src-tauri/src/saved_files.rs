@@ -144,7 +144,7 @@ pub(crate) fn note_of_files() -> PathBuf {
 
 fn add_to_note(note: &Path, path: &Path) -> std::io::Result<()> {
     if let Some(folder) = note.parent() {
-        ensure_safe_state_dir(folder, "locks folder").map_err(std::io::Error::other)?;
+        ensure_safe_state_dir(folder).map_err(std::io::Error::other)?;
     }
     let mut file = OpenOptions::new().append(true).create(true).open(note)?;
     file.write_all(format!("{}\0", path.display()).as_bytes())?;

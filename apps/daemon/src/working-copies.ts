@@ -7,11 +7,13 @@
  * outside of every sandbox and would follow it: hence only in folders it holds open.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, fchmodSync, fstatSync, futimesSync, mkdirSync, realpathSync } from 'node:fs';
+import { closeSync, fstatSync, futimesSync, mkdirSync, readSync, realpathSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join, resolve } from 'node:path';
-import { openFolder, TO_READ, type HeldFolder } from '@goodvibes/sandbox';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { firstChars } from '@goodvibes/contracts';
+import { orAborted } from '@goodvibes/driver-core';
+import { filesBelow, isDiskFull, isPathAtOrInside, openFolder, TO_READ, whyDiskFull, type HeldFolder } from '@goodvibes/sandbox';
 
 /** On the disk, unlike `/tmp`, and mostly on the one of GoodVibes' data, where a copy of any size takes no time and no room. */
 function cacheFolder(): string {
@@ -136,30 +138,37 @@ function isThere(folder: HeldFolder, name: string, { size, mtimeMs }: Original):
   }
 }
 
+/** Copies a file so that it is there whole or not at all. `folder`: where it goes to in `copies`, or below it. */
+async function putCopy(copies: HeldFolder, from: string | number, { mtime }: Pick<Original, 'mtime'>, mode: number, name: string, folder = copies): Promise<void> {
+  const unfinished = `${THIS_START}-${randomUUID()}`;
+  try {
+    await copies.copyIn(from, unfinished);
+    copies.chmod(unfinished, mode);
+    const fd = copies.open(unfinished, TO_READ);
+    try {
+      futimesSync(fd, mtime, mtime);
+    } finally {
+      closeSync(fd);
+    }
+    copies.rename(unfinished, name, folder);
+  } catch (err) {
+    await copies.removeAll(unfinished).catch(() => {});
+    throw err;
+  }
+}
+
+/** What was changed belongs to who changed it, so the next copy gets another name. */
+const nthName = (hash: string, name: string, nth: number): string => `${hash}${nth > 1 ? `_${nth}` : ''}-${name}`;
+
 async function make(from: string, folder: HeldFolder): Promise<string> {
   const original = await stat(from);
   const [, hash = '', name = basename(from)] = /^([0-9a-f]{16})-(.+)$/s.exec(basename(from)) ?? [];
-  // One that has been changed belongs to who changed it, so the next one gets another name.
   for (let nth = 1; ; nth += 1) {
-    const copy = hash ? `${hash}${nth > 1 ? `_${nth}` : ''}-${name}` : `${nth > 1 ? `${nth}-` : ''}${name}`;
+    const copy = hash ? nthName(hash, name, nth) : `${nth > 1 ? `${nth}-` : ''}${name}`;
     const there = isThere(folder, copy, original);
     if (there) return copy;
     if (there === false) continue;
-    const unfinished = `${THIS_START}-${randomUUID()}`;
-    try {
-      await folder.copyIn(from, unfinished);
-      const fd = folder.open(unfinished, TO_READ);
-      try {
-        fchmodSync(fd, 0o600);
-        futimesSync(fd, original.mtime, original.mtime);
-      } finally {
-        closeSync(fd);
-      }
-      folder.rename(unfinished, copy);
-    } catch (err) {
-      await folder.removeAll(unfinished).catch(() => {});
-      throw err;
-    }
+    await putCopy(folder, from, original, 0o600, copy);
     return copy;
   }
 }
@@ -180,6 +189,153 @@ export async function workingCopy(dataDir: string, sessionId: string, from: stri
   }).finally(() => making.delete(key));
   making.set(key, made);
   return made;
+}
+
+const hasCode = (err: unknown, codes: readonly string[]): boolean => err instanceof Error && 'code' in err && codes.includes(String(err.code));
+
+/** With the hash in front, drives take names of up to 255 bytes. */
+const LONGEST_NAME = 200;
+
+/** The history of a repository is no part of what it holds. */
+const isHistory = (name: string): boolean => name === '.git';
+
+/** What tells one state of a folder from the next, without reading its files. */
+async function stateOf(original: HeldFolder, signal: AbortSignal | undefined): Promise<string> {
+  const hash = createHash('sha256').update(original.path);
+  for await (const { path, folder, name, kind } of filesBelow(original, isHistory, signal)) {
+    const facts: Array<string | number> = [path, kind];
+    try {
+      if (kind === 'link') facts.push(folder.target(name).toString('latin1'));
+      if (kind === 'file') {
+        const fd = folder.open(name, TO_READ);
+        try {
+          const { size, mtimeMs, mode } = fstatSync(fd);
+          facts.push(size, mtimeMs, mode & 0o111);
+        } finally {
+          closeSync(fd);
+        }
+      }
+    } catch {
+      // It is closed or gone, which is another state.
+    }
+    hash.update(`${JSON.stringify(facts)}\n`);
+  }
+  return hash.digest('hex').slice(0, 16);
+}
+
+/** The folder with these names in one after the other, made where it is not there. */
+function folderBelow(top: HeldFolder, names: readonly string[]): HeldFolder {
+  let folder = top;
+  try {
+    for (const name of names) {
+      const above = folder;
+      folder = above.folder(name, 'make', 0o700);
+      if (above !== top) above.close();
+    }
+    return folder;
+  } catch (err) {
+    if (folder !== top) folder.close();
+    throw err;
+  }
+}
+
+/** Where a link leads from the copy of its folder: to the copy of what is in that folder too, and to everything else itself. */
+function targetInCopy(original: string, path: string, target: Buffer): Buffer {
+  const said = target.toString();
+  const beside = dirname(join(original, path));
+  const whole = resolve(beside, said);
+  const isInside = isPathAtOrInside(whole, original);
+  if (isAbsolute(said) !== isInside) return target;
+  return Buffer.from(isInside ? relative(beside, whole) || '.' : whole);
+}
+
+/** The files of a plugin come without the right to be run, so what names its own program counts as well. */
+function isToRun(fd: number, mode: number): boolean {
+  const start = Buffer.alloc(2);
+  return (mode & 0o111) !== 0 || (readSync(fd, start, 0, 2, 0) === 2 && start.toString('latin1') === '#!');
+}
+
+/** Copies what is missing in `copy`. What is there belongs to the commands. Gives what can't be read, and so is not in it. */
+async function fill(copies: HeldFolder, copy: HeldFolder, original: HeldFolder, signal: AbortSignal | undefined): Promise<readonly string[]> {
+  const leftOut: string[] = [];
+  for await (const { path, folder, name, kind } of filesBelow(original, isHistory, signal)) {
+    if (kind === 'closed folder') {
+      leftOut.push(`${path}/`);
+      continue;
+    }
+    const names = path.split('/');
+    let to = copy;
+    let fd: number | undefined;
+    try {
+      try {
+        to = folderBelow(copy, kind === 'empty folder' ? names : names.slice(0, -1));
+        if (kind === 'empty folder' || to.has(name)) continue;
+        if (kind === 'link') to.makeLink(name, targetInCopy(original.path, path, folder.target(name)));
+        else fd = folder.open(name, TO_READ);
+      } catch (err) {
+        if (hasCode(err, ['EACCES', 'EPERM'])) leftOut.push(path);
+        // It is gone, or a command has put something else in its place or in its way.
+        else if (!hasCode(err, ['ENOENT', 'ENOTDIR', 'ELOOP', 'EEXIST'])) throw err;
+      }
+      if (fd === undefined) continue;
+      const file = fstatSync(fd);
+      if (file.isFile()) await putCopy(copies, fd, file, isToRun(fd, file.mode) ? 0o700 : 0o600, name, to);
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+      if (to !== copy) to.close();
+    }
+  }
+  return leftOut;
+}
+
+/** The folder of a copy, under the first name that no command has taken for something else. */
+function holdCopy(copies: HeldFolder, hash: string, name: string): readonly [name: string, folder: HeldFolder] {
+  for (let nth = 1; ; nth += 1) {
+    const copy = nthName(hash, name, nth);
+    try {
+      return [copy, copies.folder(copy, 'make', 0o700)];
+    } catch (err) {
+      if (!hasCode(err, ['ENOTDIR', 'ELOOP'])) throw err;
+    }
+  }
+}
+
+export interface WorkingFolder {
+  readonly path: string;
+  /** What GoodVibes may not read, and so is missing in it. */
+  readonly leftOut: readonly string[];
+}
+
+const filling = new Map<string, Promise<unknown>>();
+
+/**
+ * A copy of a folder and all that is in it for the commands of a session, called by `name`. `from` is its real path. What is
+ * missing in it is put back, and what commands have changed stays. Once the folder itself has changed, there is another copy.
+ */
+export async function workingFolder(dataDir: string, sessionId: string, name: string, from: string, signal?: AbortSignal): Promise<WorkingFolder> {
+  const way = wayOf(dataDir, sessionId);
+  const dir = join(cacheFolder(), ...way);
+  const original = openFolder(from);
+  try {
+    const hash = await stateOf(original, signal);
+    const key = `${dir}\n${hash}-${name}`;
+    // Afterwards there is little left to do.
+    for (let other = filling.get(key); other; other = filling.get(key)) await orAborted(other.catch(() => {}), signal);
+    const filled = inFolder(way, async (copies) => {
+      const [copy, folder] = holdCopy(copies, hash, firstChars(name, LONGEST_NAME));
+      try {
+        return { path: join(dir, copy), leftOut: await fill(copies, folder, original, signal) };
+      } finally {
+        folder.close();
+      }
+    }).finally(() => filling.delete(key));
+    filling.set(key, filled);
+    return await filled;
+  } catch (err) {
+    throw isDiskFull(err) ? new Error(whyDiskFull(err, cacheFolder())) : err;
+  } finally {
+    original.close();
+  }
 }
 
 export const removeWorkingCopies = (dataDir: string, sessionId: string): Promise<void> =>

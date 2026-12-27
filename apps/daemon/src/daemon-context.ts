@@ -20,7 +20,7 @@ import type {
   HarnessProviderService,
   ProgramSetups,
 } from '@goodvibes/driver-core';
-import type { DecisionRouterTier, NativeAgentDriver } from '@goodvibes/driver-native';
+import type { AskedReply, DecisionRouterTier, NativeAgentDriver } from '@goodvibes/driver-native';
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import type { JudgmentAdapterKind, JudgmentPort } from '@goodvibes/judgment';
@@ -555,6 +555,8 @@ export interface DaemonContext {
   readonly exposure: ExposureTracker;
   /** What the pages of MCP tools want the agent to know. */
   readonly pageContexts: PageContexts;
+  /** What programs ask of the replies that are on their way, by the message each one is to. */
+  readonly askedReplies: Map<string, AskedReply>;
   readonly bootRollback: BootRollbackCoordinator;
   readonly autoUpdater: DaemonAutoUpdater;
   readonly updates: Updates;

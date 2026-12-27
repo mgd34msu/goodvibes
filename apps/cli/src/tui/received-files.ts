@@ -1,10 +1,16 @@
-/** Where the files of received mails go on this computer: into the Downloads folder, or to the desktop's own app for them. */
+/** Where the files of mails and chats go on this computer: into the Downloads folder, or to the desktop's own app for them. */
 import { existsSync, readFileSync, renameSync, rmSync } from 'node:fs';
-import { mkdir, open, rm, writeFile } from 'node:fs/promises';
+import { mkdir, open, rm, writeFile, type FileHandle } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, parse, resolve } from 'node:path';
 import { dlopen, FFIType } from 'bun:ffi';
 import { removeUnfinishedFiles, unfinishedName } from '@goodvibes/sandbox';
+
+/** What the desktop has apps for. A program is not among them: it would run. */
+export const FOR_THE_DESKTOP = /\.(?:pdf|docx?|xlsx?|pptx?|od[tsp]|rtf|epub|png|jpe?g|gif|webp|bmp|avif|hei[cf]|tiff?|mp3|m4a|aac|flac|wav|og[agv]|opus|mp4|m4v|mov|mkv|webm|avi|mpe?g)$/i;
+
+/** A longer text is read better in the saved file. */
+export const MAX_TEXT_CHARS = 1_000_000;
 
 /** What a file system takes as one name, with some room for a number. */
 const MAX_NAME_BYTES = 240;
@@ -38,7 +44,11 @@ function markAsFromOutside(path: string): void {
   const value = Buffer.from(`0081;${time};GoodVibes;`);
   const result = symbols.setxattr(Buffer.from(`${path}\0`), Buffer.from('com.apple.quarantine\0'), value, value.length, 0, 0);
   close();
-  if (result !== 0) throw new Error('macOS did not mark the file as one from a mail, so it was not saved');
+  if (result !== 0) throw new Error('macOS did not mark the file as one from outside, so it was not saved');
+}
+
+async function writeAll(file: FileHandle, bytes: Uint8Array): Promise<void> {
+  for (let written = 0; written < bytes.length;) written += (await file.write(bytes, written)).bytesWritten;
 }
 
 /** Save a file under a name that is still free, and return its path. */
@@ -73,7 +83,7 @@ export interface ComingFile {
 }
 
 /** Only this user can read it. */
-export async function beginDownload(name: string): Promise<ComingFile> {
+export async function beginDownload(name: string, { isFromOutside = false }: { readonly isFromOutside?: boolean } = {}): Promise<ComingFile> {
   const folder = downloadsFolder();
   await mkdir(folder, { recursive: true });
   // What an app that was ended by force has left
@@ -88,11 +98,10 @@ export async function beginDownload(name: string): Promise<ComingFile> {
     process.off('exit', removeAtExit);
   };
   return {
-    write: async (bytes) => {
-      for (let written = 0; written < bytes.length;) written += (await file.write(bytes, written)).bytesWritten;
-    },
+    write: (bytes) => writeAll(file, bytes),
     finish: async () => {
       await file.close();
+      if (isFromOutside) markAsFromOutside(arriving);
       for (let number = 0; ; number += 1) {
         const path = join(folder, fileName(name, number));
         try {
@@ -118,17 +127,22 @@ export async function beginDownload(name: string): Promise<ComingFile> {
 export async function placeToOpen(
   dataDir: string,
   file: { readonly id: string; readonly filename: string },
-  read: () => Promise<Uint8Array>,
+  /** Writes what is in it. */
+  fill: (write: (bytes: Uint8Array) => Promise<void>) => Promise<void>,
 ): Promise<string> {
   const folder = join(dataDir, 'opened-files', file.id.replace(/\W/g, '_'));
   const path = join(folder, fileName(file.filename));
   if (existsSync(path)) return path;
-  const bytes = await read();
   await mkdir(folder, { recursive: true, mode: 0o700 });
   // Under another name until it is whole
   const arriving = join(folder, unfinishedName(fileName(file.filename)));
   try {
-    await writeFile(arriving, bytes, { mode: 0o600, flag: 'wx' });
+    const coming = await open(arriving, 'wx', 0o600);
+    try {
+      await fill((bytes) => writeAll(coming, bytes));
+    } finally {
+      await coming.close();
+    }
     markAsFromOutside(arriving);
     if (!existsSync(path)) renameSync(arriving, path);
   } finally {

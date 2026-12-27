@@ -1,6 +1,9 @@
 import type { AttachmentRecord } from './core-records.ts';
 import type { EventEnvelope } from './index.ts';
 
+/** How the ids of the files begin that a tool call brought to its reply. A number follows. */
+export const filesOfCall = (callId: string): string => `${callId.slice(0, 240)}_file`;
+
 /**
  * A message, or whatever else has attachments, with the contents of as many of its files as fit into `room` characters.
  * `session.file` has the others.
@@ -33,6 +36,7 @@ export function eventWithFilesUpTo(envelope: EventEnvelope, room: number): Event
       return item === event.item ? envelope : { ...envelope, event: { ...event, item } };
     }
     case 'queue.edited':
+    case 'turn.files':
     case 'turn.tool_result': {
       const light = withFilesUpTo(event, room);
       return light === event ? envelope : { ...envelope, event: light };

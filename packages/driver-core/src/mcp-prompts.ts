@@ -1,9 +1,12 @@
 /**
  * A question an MCP server asks the user in the middle of a program's work, shown as an approval card.
- * A card has only buttons, so a form is answered with the choices that mean what the button says; where
- * that leaves a required field empty, the question cannot be answered from a card at all.
+ * A form that wants a yes is answered with the choices that mean what the button says. One that wants to
+ * know something is asked field by field.
  */
+import type { ApprovalAnswer } from '@goodvibes/contracts';
+import { formAsQuestions, type ElicitationForm } from './elicitation-form.ts';
 import type { DriverApprovalRequest } from './index.ts';
+import { questionRequest } from './questions.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
 
@@ -139,8 +142,24 @@ function fieldValue(field: FormField, choice: Exclude<McpPromptChoice, 'no'>, co
   return codex ? field.schema['default'] ?? undefined : undefined;
 }
 
-export function mcpPromptAnswer(prompt: McpPrompt, choice: McpPromptChoice): McpPromptReply {
+/** The questions of a form that a yes doesn't answer. Codex shows by itself what it fills a form in with. */
+function questionsOf(prompt: McpPrompt): ElicitationForm | undefined {
+  if (prompt.mode === 'url' || !readForm(prompt.requestedSchema)?.length) return undefined;
+  const { action, content = {} } = answerOfButton(prompt, 'once');
+  const isAnswered = action === 'accept' && (prompt.codex || Object.keys(content).length > 0);
+  return isAnswered ? undefined : formAsQuestions(prompt.requestedSchema, prompt.message.replace(/\s+/g, ' ').trim());
+}
+
+/** What the server gets back. `answers` are those to the questions of `mcpPromptRequest`, when it has any. */
+export function mcpPromptAnswer(prompt: McpPrompt, choice: McpPromptChoice, answers?: readonly ApprovalAnswer[]): McpPromptReply {
   if (choice === 'no') return { action: 'decline' };
+  const form = questionsOf(prompt);
+  if (!form) return answerOfButton(prompt, choice);
+  const content = answers && form.content(answers);
+  return content ? { action: 'accept', content: { ...content } } : { action: 'cancel' };
+}
+
+function answerOfButton(prompt: McpPrompt, choice: Exclude<McpPromptChoice, 'no'>): McpPromptReply {
   // Opening the link and seeing it through takes more than a button.
   if (prompt.mode === 'url') return { action: 'cancel' };
   const kept: Pick<McpPromptReply, '_meta'> = prompt.codex && choice !== 'once' ? { _meta: { persist: choice } } : {};
@@ -155,9 +174,9 @@ export function mcpPromptAnswer(prompt: McpPrompt, choice: McpPromptChoice): Mcp
   return { action: 'accept', content: Object.fromEntries(filled), ...kept };
 }
 
-/** Whether the user can settle it with a plain yes. */
+/** Whether the user can settle it on a card. */
 export function canShowMcpPrompt(prompt: McpPrompt): boolean {
-  return mcpPromptAnswer(prompt, 'once').action === 'accept';
+  return questionsOf(prompt) !== undefined || answerOfButton(prompt, 'once').action === 'accept';
 }
 
 function isOffered(prompt: McpPrompt, choice: LastingChoice): boolean {
@@ -197,9 +216,12 @@ export function mcpPromptAppName(prompt: McpPrompt): string {
 }
 
 export function mcpPromptRequest(prompt: McpPrompt, callId: string, askedBy: string): DriverApprovalRequest {
+  const toolName = `mcp__${prompt.serverName}`;
+  const form = questionsOf(prompt);
+  if (form) return { ...questionRequest({ callId, toolName, questions: form.questions, askedBy }), summary: form.summary };
   return {
     callId,
-    toolName: `mcp__${prompt.serverName}`,
+    toolName,
     riskClass: 'exec',
     summary: prompt.message.replace(/\s+/g, ' ').trim() || `${prompt.serverName} asks for approval`,
     askedBy,

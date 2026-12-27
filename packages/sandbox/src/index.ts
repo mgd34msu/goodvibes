@@ -140,6 +140,7 @@ export { BROWSER_FOLDERS } from './browser-folders.ts';
 export { keepBrowserFoldersIn, knownBrowserFolders } from './browser-profiles.ts';
 export {
   assertLeadsWhereAdded,
+  canCommandsWriteTo,
   placesClosedToCommands,
   projectPlacesNow,
   takeProjectPlaces,
@@ -214,7 +215,7 @@ export { buildLandlockWrappedCommand } from './landlock.ts';
 export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 export { isGitDir } from './git-dir.ts';
-export { folderOfGitFolder, gitFoldersToShow, isOwnWorktreeSetting, setTrustedFolderCheck } from './worktree-git.ts';
+export { folderOfGitFolder, gitFoldersToShow, isGitFolderOf, isOwnWorktreeSetting, setTrustedFolderCheck } from './worktree-git.ts';
 export { canLeaveOutFiles, planGitFilters, runGitAlsoOutsideSparse, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
 export {
   CommitHookRun, endGit, findCommitHooks, hookLabel, HooksUnderWay, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
@@ -253,6 +254,8 @@ export { listenForPushes } from './git-pushes.ts';
 export type { GitPush } from './git-reports.ts';
 export { endCommand } from './ending-commands.ts';
 export { finishingProcesses, letCommandsFinish, letFinish } from './let-finish.ts';
+export { takeOver, UNIT_GROUPS, withoutService } from './own-scope.ts';
+export { hangUp } from './terminal-end.ts';
 export { carriedWith, hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
 export { forgetOpenFile } from './open-file.ts';
 export {

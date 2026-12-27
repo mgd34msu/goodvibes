@@ -7,7 +7,7 @@ import {
 } from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import { listedAgents } from '@goodvibes/client-runtime/agents-at-work';
-import { firstChars, type ApprovalAnswer, type ApprovalScope, type DriverId } from '@goodvibes/contracts';
+import { beforeQuestions, firstChars, type ApprovalAnswer, type ApprovalScope, type DriverId } from '@goodvibes/contracts';
 import { refreshList, type ListPage } from '@goodvibes/contracts/paged-list';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
@@ -757,7 +757,7 @@ export function WorkView(props: {
                       <span className="gv-pill">{state.sessions.find(({ id }) => id === app.sessionId)?.title ?? app.sessionId}</span>
                     </div>
                   </div>
-                  {!app.questions && <div>{app.summary}</div>}
+                  {(!app.questions || beforeQuestions(app)) && <div>{app.summary}</div>}
                   <DeletedPaths deletes={app.deletes} />
                   {app.detail && app.detailKind && (
                     <div className="gv-muted" style={{ fontSize: 12 }}>{approvalDetailLabel(app.detailKind)}</div>

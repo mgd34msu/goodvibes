@@ -15,7 +15,7 @@ import {
 } from './backends.ts';
 import { fileWithBrowserFolders, otherBrowserFolders } from './browser-profiles.ts';
 import { databaseMounts } from './database-sockets.ts';
-import type { ForGit } from './git-box.ts';
+import { missingLinks, type ForGit } from './git-box.ts';
 import { closedAmongFiles, gitForClosedFiles, withFirst } from './git-closed-files.ts';
 import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from './git-finds-settings.ts';
 import { closedGitSettings, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
@@ -1297,6 +1297,7 @@ export function wrapContainedCommand(
         ...(options.settingsFolder ? [{ kind: 'ro-bind', source: options.settingsFolder, path: '/run/goodvibes-settings' } as const] : []),
         ...(forGit?.reads ?? []).map((path) => ({ kind: 'ro-bind', source: path, path }) as const),
         ...(forGit?.writes ?? []).map((path) => ({ kind: 'bind', source: path, path, folder: true }) as const),
+        ...missingLinks(forGit?.links ?? [], isShown),
       ];
       const settingsArgs = [
         ...(settingsAreCovered || forGit?.settings

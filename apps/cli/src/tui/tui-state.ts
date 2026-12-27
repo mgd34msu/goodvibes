@@ -88,6 +88,7 @@ import {
   type ScreenFrame,
 } from './compositor.ts';
 import type { ContextUse } from './context-use.ts';
+import { DateReminders } from './date-reminders.ts';
 import { EnteredLines, type EnteredLine } from './entered-lines.ts';
 import type { FileSearch } from './file-search.ts';
 import { failedReplyRows } from './failure-card.ts';
@@ -859,6 +860,7 @@ export interface TuiSessionState extends KeptChats {
   sayingItself: number;
   /** The usage history as the machines last gave it, also while its screen is closed. */
   readonly usage: UsageHistories;
+  readonly dateReminders: DateReminders;
   /** What sessions used since they began, in a few words, and the one this was asked for after its last reply. */
   readonly conversationTotals: { askedFor: string | undefined; readonly known: Map<string, string> };
 }
@@ -1178,6 +1180,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     retriedReply: undefined,
     sayingItself: 0,
     usage: new UsageHistories(),
+    dateReminders: new DateReminders(),
     conversationTotals: { askedFor: undefined, known: new Map() },
   };
 
@@ -1811,7 +1814,7 @@ function streamReply(s: TuiSessionState, id: string, text: string): void {
   putBlock(s, { kind: 'lines', lines, renderedCount: lines.length, replyId: id }, undefined, s.transcriptBlocks.findLastIndex(isReplyBlock(id)));
 }
 
-/** Show a reply as it is now: text on its own as it is written, and everything else as a tree. */
+/** Show a reply as it is now: text on its own as it is written, and everything else, such as files it has, as a tree. */
 function showReply(s: TuiSessionState, m: MessageRecord, isOver: boolean, tree = createTurnTree(m.id)): void {
   const wasShown = s.shownMessages.has(m.id);
   const isIts = isReplyBlock(m.id);
@@ -1826,7 +1829,7 @@ function showReply(s: TuiSessionState, m: MessageRecord, isOver: boolean, tree =
   const parts = partsOf(m);
   if (isGone || shown?.kind === 'tree') {
     // There is only its end, or it is drawn from the message.
-  } else if (parts.some((p) => p.kind !== 'text')) {
+  } else if (parts.some((p) => p.kind !== 'text') || m.attachments?.length) {
     if (s.streamedReplyId === m.id) stopStream(s);
     putBlock(s, { kind: 'tree', tree, renderedCount: 0 }, shown && isIts);
   } else if (shown?.kind === 'markdown' && shown.long) {

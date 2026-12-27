@@ -67,8 +67,8 @@ function isSaidAlready(structured: unknown, texts: readonly string[]): boolean {
   });
 }
 
-/** What keeps the files of a result, and whether they stand in the chat. */
-type Keeper = Pick<ToolExecutionContext, 'keepFile' | 'isForProgram'>;
+/** What keeps the files of a result. */
+type Keeper = Pick<ToolExecutionContext, 'keepFile'>;
 
 /** Where a file is kept, or why it could not be kept. */
 type Kept = Partial<KeptFile> & { readonly problem?: string };
@@ -130,8 +130,7 @@ export async function readMcpToolResult(toolName: string, raw: unknown, keeper: 
     files.push(storedAs === undefined
       ? { ...about, dataBase64: bytes.toString('base64') }
       : { ...about, storedAs, sizeBytes: bytes.byteLength });
-    const inChat = keeper.isForProgram ? '' : ' It is in the conversation for the user.';
-    texts.push(`[The tool gave a ${kind}: ${what}.${inChat}${place || ' You cannot read it.'}]`);
+    texts.push(`[The tool gave a ${kind}: ${what}. It is in the conversation for the user.${place || ' You cannot read it.'}]`);
   };
 
   for (const entry of Array.isArray(result['content']) ? result['content'] : []) {

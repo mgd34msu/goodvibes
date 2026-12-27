@@ -1269,6 +1269,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
         activePaymentsHandle: null,
         voice: null,
         mailFiles: null,
+        dateReminders: null,
         areSshCommandsRunning: false,
         currentJudgmentPort: undefined,
         currentDecisionTarget: undefined,

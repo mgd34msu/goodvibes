@@ -358,6 +358,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     activePaymentsHandle: null,
     voice: null,
     mailFiles: null,
+    dateReminders: null,
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),

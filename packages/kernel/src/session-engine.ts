@@ -1470,6 +1470,12 @@ export class SessionEngine {
     }
   }
 
+  /** Pictures and files a call brought, when its result comes from a program that says nothing of them. */
+  addFilesToReply(sessionId: string, turnId: string, attachments: readonly AttachmentRecord[]): void {
+    if (this.disposed || this.sink.isClosed() || attachments.length === 0 || !this.sink.getSession(sessionId)) return;
+    this.sink.commit([{ event: { type: 'turn.files', sessionId, turnId, attachments: [...attachments] }, sessionId }]);
+  }
+
   /** The end of a call that went on after its reply, for the row it has there. */
   emitLateToolResult(
     sessionId: string,

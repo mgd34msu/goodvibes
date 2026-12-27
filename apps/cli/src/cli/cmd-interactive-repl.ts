@@ -24,6 +24,7 @@ import {
   autonomyLevelToPermissionMode,
   costText,
   DRIVER_IDS,
+  fileSizeText,
   firstChars,
   getAutonomyLevelSpec,
   isAtWork,
@@ -36,6 +37,7 @@ import {
   REASONING_EFFORTS,
   shownMessage,
   withoutMiddle,
+  type AttachmentRecord,
   type AutonomyLevel,
   type DriverId,
   type FleetNodeRecord,
@@ -539,7 +541,16 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     }
     if (env.sessionId && env.sessionId !== state.activeSessionId) return;
     const theme = getEffectiveTheme();
-    if (env.event.type === 'turn.started') {
+    const writeFiles = (files: readonly AttachmentRecord[] = []): void => {
+      for (const { name, mimeType, sizeBytes } of files) {
+        writeInline(`${ansiWrap(theme.muted, `  ${mimeType.startsWith('image/') ? 'Picture' : 'File'} ${sanitizeDisplayText(name)}, ${fileSizeText(sizeBytes)}`)}\n`);
+      }
+    };
+    if (env.event.type === 'turn.files') {
+      if (!inlineTurnActive) writeInline('\n');
+      writeFiles(env.event.attachments);
+      if (!inlineTurnActive) repaintPromptFn?.();
+    } else if (env.event.type === 'turn.started') {
       activeTools.clear();
       streamedRawTurn = false;
       inlineTurnActive = true;
@@ -587,6 +598,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         startedAt: prev?.startedAt ?? env.event.finishedAt,
         finishedAt: env.event.finishedAt,
       }, theme));
+      writeFiles(env.event.attachments);
       // Inline non-accessible mode is the safe surface for raw Kitty/iTerm2 tool-result images
       const rawDetail = env.event.detail ?? '';
       if (!inlineAccessible && !parsed.noColor && rawDetail.includes('data:image/')) {
@@ -2188,7 +2200,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (step.kind === 'next') {
           const index = questionProgress.get(card.id)?.length ?? 0;
           const question = card.questions![index]!;
-          writeInline(`\n${formatQuestionLines(question, index, card.questions!.length).join('\n')}\n${questionHint(question)}\n`);
+          writeInline(`\n${formatQuestionLines(card, index).join('\n')}\n${questionHint(question)}\n`);
         } else {
           try {
             await activeClient.call('approval.resolve', {

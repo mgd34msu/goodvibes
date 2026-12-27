@@ -93,6 +93,7 @@ import { followList } from './follow-list.ts';
 import { refreshSchedules } from './schedule-screen.ts';
 import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
+import { DATES_ENTRY } from './date-reminders.ts';
 import { DECISION_MODEL_ENTRY, decisionModelEntry, refreshDecisionModel } from './decision-model-screen.ts';
 import type { EnteredLine, LineKind } from './entered-lines.ts';
 import { endLeftSearch, firstRow, followSessions, searchMessages, sessionEntries, type SessionsModal } from './found-chats.ts';
@@ -1592,7 +1593,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'open:dates',
           category: 'Workspace',
-          label: 'Dates, Plans & Gifts',
+          label: DATES_ENTRY,
           description: 'Birthdays and other dates GoodVibes reminds you of, the gifts there were for them, and your plans.',
           kind: 'action',
           value: 'Open',
@@ -2366,6 +2367,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.modalResolve = null;
       pendingModalResolver?.(null);
       tui.programAccounts.clear();
+      tui.dateReminders.clear();
       tui.resolvingApprovalIds.clear();
       tui.shownApprovalId = undefined;
       tui.shownApprovalAt = 0;
@@ -2555,7 +2557,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:triggers', label: 'Triggers', category: 'Screen', detail: 'What starts by itself when something happens: see and stop what runs, and what it did' },
       { id: '__modal:mail', label: 'Mail', category: 'Screen', detail: 'Read, answer and write mail, open or save the files that came with it, connect mailboxes' },
       { id: '__modal:calendar', label: 'Calendar', category: 'Screen', detail: 'Your events by days: add and change them, answer invitations, connect other calendars' },
-      { id: '__modal:dates', label: 'Dates, Plans & Gifts', category: 'Screen', detail: 'Birthdays and other dates GoodVibes reminds you of, the gifts for them, and your plans' },
+      { id: '__modal:dates', label: DATES_ENTRY, category: 'Screen', detail: 'Birthdays and other dates GoodVibes reminds you of, the gifts for them, and your plans' },
       { id: '__modal:home', label: 'Home Assistant', category: 'Screen', detail: 'The devices in your home by their rooms, with switches' },
       { id: '__modal:purchases', label: 'Purchases', category: 'Screen', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it' },
       { id: '__modal:mcp', label: 'MCP Servers (/mcp)', category: 'Screen', detail: 'Servers that bring tools along: add, change and remove them, and sign in' },
@@ -3183,6 +3185,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
     if (reconnectedNow || st.purchaseChanges !== prevState.purchaseChanges) refreshPurchases(tui);
     if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
+    if (reconnectedNow || st.occasionChanges !== prevState.occasionChanges) tui.dateReminders.read(tui.client, renderNow);
     tellPages(tui, reconnectedNow, st, prevState);
     followList(tui, actions, st, prevState);
     followSessions(tui, st, prevState);
@@ -3242,6 +3245,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const takeInput = (events: readonly TerminalEvent[], how?: Parameters<typeof handleTerminalEvent>[3]): void => {
     // What came from the service last must stand on the screen before a key or a click counts for it.
     if (tui.modal || tui.activeWorkspaceModal) frameScheduler.flushNow();
+    else if (events.length > 0) tui.dateReminders.seen(tui.client);
     tui.rowsOnScreen.byPerson(() => {
       frameScheduler.batch(() => {
         for (const ev of events) handleTerminalEvent(tui, actions, ev, how);
@@ -3455,6 +3459,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     refreshGitDirty();
     followCommits();
     void refreshPluginCommands();
+    tui.dateReminders.read(tui.client, renderNow);
 
     // Non-blocking bounded OSC 10/11/4 probe on startup so both `auto` theme AND `dimGrid`
     // receive real terminal foreground/background colors

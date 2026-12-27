@@ -1,6 +1,6 @@
 /** The questions of a card an external program asks with: its options, a text field, Send and Decline. */
 import { useState } from 'react';
-import { answerProblem, choiceLimitText, type ApprovalAnswer, type ApprovalQuestion } from '@goodvibes/contracts';
+import { answerLimitText, answerProblem, type ApprovalAnswer, type ApprovalQuestion } from '@goodvibes/contracts';
 import { SecretInput } from './SecretInput.tsx';
 
 const MOST_ROWS = 8;
@@ -15,6 +15,9 @@ function AnswerField({ question, text, onText }: {
     ? <SecretInput {...looks} autoComplete="off" value={text} onText={onText} />
     : <textarea {...looks} rows={Math.min(MOST_ROWS, text.split('\n').length)} value={text} onChange={(e) => onText(e.target.value)} />;
 }
+
+const hintOf = (question: ApprovalQuestion): string =>
+  [answerLimitText(question), question.required === false ? 'You can leave this out.' : undefined].filter(Boolean).join(' ');
 
 export function ApprovalQuestions(props: {
   readonly questions: readonly ApprovalQuestion[];
@@ -45,8 +48,8 @@ export function ApprovalQuestions(props: {
         <div key={index} style={{ marginBottom: 10 }}>
           {question.header && <div className="gv-muted" style={{ fontSize: 12 }}>{question.header}</div>}
           <div style={{ marginBottom: 6 }}>{question.question}</div>
-          {choiceLimitText(question) && (
-            <div className="gv-muted" style={{ fontSize: 12, marginBottom: 6 }}>{choiceLimitText(question)}</div>
+          {hintOf(question) && (
+            <div className="gv-muted" style={{ fontSize: 12, marginBottom: 6 }}>{hintOf(question)}</div>
           )}
           <div className="gv-dest-stack" style={{ gap: 6 }}>
             {question.options.map((option, i) => {

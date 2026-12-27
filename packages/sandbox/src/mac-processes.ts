@@ -40,6 +40,27 @@ export function childrenOnMac(parent: number): readonly number[] {
   return [...pids.subarray(0, Math.max(0, bytes) / pids.BYTES_PER_ELEMENT)].filter((pid) => pid > 0);
 }
 
+/** `CTL_KERN`, `KERN_PROC` and `KERN_PROC_PID`, and what `struct kinfo_proc` holds: the number of the process, and a bit for each signal it ignores. */
+const ABOUT_PROCESS = { name: [1, 14, 1], bytes: 648, pid: 40, ignored: 232 };
+
+function loadAbout() {
+  return dlopen('/usr/lib/libSystem.B.dylib', {
+    sysctl: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+  }).symbols;
+}
+
+let askAbout: ReturnType<typeof loadAbout> | undefined;
+
+/** The signals a process ignores, the first in the lowest bit. */
+export function ignoredOnMac(pid: number): number {
+  const about = new Uint8Array(ABOUT_PROCESS.bytes);
+  const length = new BigUint64Array([BigInt(about.length)]);
+  const name = new Int32Array([...ABOUT_PROCESS.name, pid]);
+  if ((askAbout ??= loadAbout()).sysctl(name, name.length, about, length, null, 0) !== 0) return 0;
+  const numbers = new DataView(about.buffer);
+  return numbers.getInt32(ABOUT_PROCESS.pid, true) === pid ? numbers.getUint32(ABOUT_PROCESS.ignored, true) : 0;
+}
+
 /** `PROC_PIDUNIQIDENTIFIERINFO` and what its struct holds: the number of the process and that of the one that has started it. */
 const NUMBERS = { kind: 17, bytes: 56, own: 16, parent: 24 };
 

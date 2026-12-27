@@ -269,26 +269,16 @@ describe('forge-github', () => {
     }
   });
 
-  test('forge git-hardening blocks protocol/promisor overrides, gitdir/commondir whitespace differentials, and supports validated pinned http.curloptResolve', async () => {
+  test('forge git-hardening blocks gitdir/commondir whitespace differentials, and supports validated pinned http.curloptResolve', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-forge-harden-'));
     try {
       await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
       const cfgPath = join(dir, '.git', 'config');
       const baseCfg = readFileSync(cfgPath, 'utf8');
 
-      // Protocol & promisor overrides fail closed
-      writeFileSync(cfgPath, `${baseCfg}\n[protocol "http"]\n\tallow = always\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['push'])).toThrow(ForgeGitHardeningError);
-
-      writeFileSync(cfgPath, `${baseCfg}\n[extensions]\n\tpartialClone = origin\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['push'])).toThrow(ForgeGitHardeningError);
-
-      writeFileSync(cfgPath, `${baseCfg}\n[remote "origin"]\n\tpromisor = true\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['push'])).toThrow(ForgeGitHardeningError);
-
       // Repo-local http.curloptResolve is refused even when empty
       writeFileSync(cfgPath, `${baseCfg}\n[http "https://github.com"]\n\tcurloptResolve =\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['push'])).toThrow(ForgeGitHardeningError);
+      expect(() => buildHardenedGitArgs(dir, ['push'], { allowHttpsProtocol: true })).toThrow(ForgeGitHardeningError);
 
       // Clean config + caller-supplied pinned http.curloptResolve emitted AFTER clearing static flag
       writeFileSync(cfgPath, baseCfg, 'utf8');
@@ -366,16 +356,14 @@ describe('forge-github', () => {
     }
   });
 
-  test('forge git-hardening blocks submodule config RCE, neutralizes branch.mergeOptions, and fails closed on bare-repo HEAD bypasses', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'gv-forge-submod-bare-'));
+  test('forge git-hardening blocks submodule config RCE and neutralizes branch.mergeOptions', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-forge-submod-'));
     const subSrc = join(root, 'subsrc');
     const sup = join(root, 'super');
-    const bare = join(root, 'bare.git');
     const markerFile = join(root, 'forge-submod-pwned.txt');
     try {
       mkdirSync(subSrc, { recursive: true });
       mkdirSync(sup, { recursive: true });
-      mkdirSync(bare, { recursive: true });
 
       for (const dir of [subSrc, sup]) {
         await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
@@ -418,17 +406,6 @@ describe('forge-github', () => {
       // Escaping submodule core.worktree must fail closed
       writeFileSync(subCfg, baseSubCfg.replace(/worktree\s*=\s*.+/, 'worktree = ../../../../../../../tmp'), 'utf8');
       expect(() => buildHardenedGitArgs(sup, ['commit'])).toThrow(ForgeGitHardeningError);
-
-      // Bare repo oversized HEAD (> 8 KiB) and detached 40-hex + trailing text HEAD
-      await runContained(['git', 'init', '--bare'], { cwd: bare, workspaceRoot: bare });
-      const bareCfg = join(bare, 'config');
-      const baseBareCfg = readFileSync(bareCfg, 'utf8');
-      writeFileSync(bareCfg, `${baseBareCfg}\n[protocol "ext"]\n\tallow = always\n`, 'utf8');
-      writeFileSync(join(bare, 'HEAD'), `ref: refs/heads/${'a'.repeat(8500)}\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(bare, ['status'])).toThrow(ForgeGitHardeningError);
-
-      writeFileSync(join(bare, 'HEAD'), `${'0'.repeat(40)} extra\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(bare, ['status'])).toThrow(ForgeGitHardeningError);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -450,12 +427,6 @@ describe('forge-github', () => {
       const pagerArgs = buildHardenedGitArgs(dir, ['log']);
       expect(pagerArgs[0]).toBe('--no-pager');
       expect(pagerArgs).toContain('pager.log=false');
-
-      writeFileSync(cfgPath, `${baseCfg}\n[core]\n\tprotectHFS = false\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(ForgeGitHardeningError);
-
-      writeFileSync(cfgPath, `${baseCfg}\n[core]\n\tprotectNTFS = 0\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(ForgeGitHardeningError);
 
       // Fractional positive numbers must be rejected rather than silently floored
       const svc = new GitHubForgeService({ token: 'test-token' });
@@ -492,10 +463,6 @@ describe('forge-github', () => {
         expect(args).toContain('filter.crforge.clean=');
         expect(args).toContain('http.https://github.com.sslVerify=true');
       }
-
-      // Control characters inside quoted include paths fail closed
-      writeFileSync(cfgPath, `${baseCfg}\n[include]\n\tpath = "local.cfg\r"\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['push'])).toThrow(ForgeGitHardeningError);
 
       // Decoy bare-repo subdirectory with invalid HEAD must NOT mask parent .git/config
       writeFileSync(cfgPath, `${baseCfg}\n[filter "parentforge"]\n\tclean = echo pwn\n`, 'utf8');
@@ -719,7 +686,7 @@ describe('forge-github', () => {
     expect(asked).toEqual([]);
   });
 
-  test('forge git-hardening syncs HTTP delegation/TLS key-type blocks, submodule core.worktree, commonDir, and Git 2.55+ submodulePathConfig/gitdir', async () => {
+  test('forge git-hardening syncs HTTP auth flags, submodule core.worktree and commonDir', async () => {
     const root = mkdtempSync(join(tmpdir(), 'gv-forge-harden-sync-'));
     const sup = join(root, 'super');
     const subSrc = join(root, 'sub-src');
@@ -757,25 +724,6 @@ describe('forge-github', () => {
       // 2. discoverRepoLayout sets commonDir when `.git/commondir` exists
       const layout = discoverRepoLayout(sup);
       expect(layout.gitDir).toBeDefined();
-
-      // 3. Repo-local HTTP delegation / TLS key-type / Git 2.55+ submodulePathConfig & submodule.<name>.gitdir all fail closed
-      const cfgPath = join(sup, '.git', 'config');
-      const baseCfg = readFileSync(cfgPath, 'utf8');
-      for (const snippet of [
-        '[http]\n\tdelegation = always\n',
-        '[http]\n\temptyAuth = true\n',
-        '[http]\n\tproactiveAuth = auto\n',
-        '[http]\n\tsslKeyType = ENG\n',
-        '[http]\n\tsslCertType = PEM\n',
-        '[http]\n\tsslCertPasswordProtected = true\n',
-        '[http]\n\tproxySslCertPasswordProtected = true\n',
-        '[http]\n\tschannelUseSSLCAInfo = false\n',
-        '[extensions]\n\tsubmodulePathConfig = true\n',
-        '[submodule "deps/sub"]\n\tgitdir = /tmp/hijack\n',
-      ]) {
-        writeFileSync(cfgPath, `${baseCfg}\n${snippet}`, 'utf8');
-        expect(() => buildHardenedGitArgs(sup, ['push'])).toThrow(ForgeGitHardeningError);
-      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

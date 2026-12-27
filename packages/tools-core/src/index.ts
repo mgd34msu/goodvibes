@@ -129,6 +129,7 @@ export * from './mcp/protocol.ts';
 export * from './mcp/oauth-discovery.ts';
 export * from './mcp/elicitation.ts';
 export * from './mcp/tool-pinning.ts';
+export { readMcpToolResult, type McpToolResult } from './mcp/tool-result.ts';
 export * from './quickjs-module.ts';
 export * from './plugins/trust.ts';
 export * from './plugins/bundles.ts';
@@ -250,8 +251,6 @@ export interface ToolExecutionContext {
   readonly passFiles?: ((given: Pick<ToolRunOutput, 'images' | 'files'>) => void) | undefined;
   /** Keeps what a tool brought with the conversation. Without it, a file too large for a message is lost. */
   readonly keepFile?: ((name: string, bytes: Buffer) => Promise<KeptFile>) | undefined;
-  /** An outside program made the call. What a tool brings then doesn't stand in the chat. */
-  readonly isForProgram?: boolean | undefined;
   /** Gets the answer of an MCP tool as its server gave it, for the page of that tool. */
   readonly passMcpResult?: ((result: unknown) => void) | undefined;
   /** Shows at the call, in one line, how far the tool is, and since when, where the time matters; empty text takes it away. */

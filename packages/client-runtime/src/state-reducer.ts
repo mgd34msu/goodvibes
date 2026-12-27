@@ -937,6 +937,10 @@ const endTurn = (sessions: readonly SessionRecord[], sessionId: string, turnId: 
     ? { ...s, status: isAtRest(s) ? s.status : 'idle', activeTurnId: null, updatedAt: at }
     : s));
 
+/** A reply that is over ended when it did, whatever its calls bring after that. */
+const changedAt = ({ deliveryState, updatedAt }: MessageRecord, at: number): number =>
+  (deliveryState === 'streaming' ? Math.max(updatedAt, at) : updatedAt);
+
 /** A message as the service stores it: what is left out in `item` stays as it was. */
 function upsertMessage(list: readonly MessageRecord[], item: MessageRecord): MessageRecord[] {
   const idx = list.findIndex((x) => x.id === item.id);
@@ -1479,7 +1483,7 @@ export function applySessionEvent(
         if (m.turnId !== ev.turnId || m.role !== 'assistant' || !m.tools) return m;
         touchedIds.push(m.id);
         const tools = m.tools.map((t) => (t.callId === ev.callId && t.status === 'running' ? withProgress(t, ev.progress, ev.since) : t));
-        return { ...m, tools, updatedAt: Math.max(m.updatedAt, effectiveTs) };
+        return { ...m, tools, updatedAt: changedAt(m, effectiveTs) };
       });
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, touchedIds, eventSeq);
       return {
@@ -1510,13 +1514,25 @@ export function applySessionEvent(
           ...m,
           tools,
           ...(ev.attachments ? { attachments: withToolAttachments(m.attachments, ev.attachments) } : {}),
-          updatedAt: Math.max(m.updatedAt, ev.finishedAt, effectiveTs),
+          updatedAt: changedAt(m, Math.max(ev.finishedAt, effectiveTs)),
         };
       });
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, touchedIds, eventSeq);
       return {
         ...state,
         messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, updated),
+        ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+      };
+    }
+    case 'turn.files': {
+      const prev = getOwn(state.messagesBySession, ev.sessionId);
+      if (!prev) return state;
+      const isReply = (m: MessageRecord): boolean => m.turnId === ev.turnId && m.role === 'assistant';
+      const nextMsgCursors = recordMessageCursors(state.messageCursorById, prev.filter(isReply).map(({ id }) => id), eventSeq);
+      return {
+        ...state,
+        messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, prev.map((m) => (
+          isReply(m) ? { ...m, attachments: withToolAttachments(m.attachments, ev.attachments), updatedAt: changedAt(m, effectiveTs) } : m))),
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
       };
     }

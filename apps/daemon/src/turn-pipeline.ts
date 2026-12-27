@@ -86,6 +86,7 @@ import {
 import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
 import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
 import { isReadOnlySession } from './command-folder.ts';
+import type { CallsOfTurn } from './calls-to-servers.ts';
 import { addSummary } from './conversation-summary.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -1549,6 +1550,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       }
       let resolvedDriverId: DriverId = ctx.session.driverId;
       let recordedModel: string | undefined = ctx.session.model;
+      let callsToServers: CallsOfTurn | undefined;
       let latestUsage: DriverTurnUsage | undefined;
       let usageRecordId: string | undefined;
       const turnStartedAt = Date.now();
@@ -2485,6 +2487,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           };
           let notesOnFiles = 0;
           const pages = new PagesOfTurn(daemon.mcpClients, sink, { sessionId: ctx.session.id, turnId: ctx.turnId });
+          // GoodVibes' own agent says itself what its calls brought.
+          if (driver.id !== 'native') callsToServers = daemon.execution?.mcpGateway.beginReply(ctx.session.id, ctx.turnId);
           const turnCallbacks: NativeDriverTurnCallbacks = {
             ...(attachments.length > 0 ? { attachments } : {}),
             onNote: (note) => sayNote(`files-${ctx.turnId}-${++notesOnFiles}`, note),
@@ -2619,11 +2623,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             },
             onSignOfLife: () => noteSignOfLife(ctx.session.id),
             onMcpCall: (callId, call) => {
-              if (isCurrentTurnActive()) pages.note(callId, call);
+              if (!isCurrentTurnActive()) return;
+              pages.note(callId, call);
+              callsToServers?.show(callId, call);
             },
             onToolCall: (tool) => {
               if (!isCurrentTurnActive()) return;
               endRetry('done');
+              callsToServers?.showRow(tool);
               engine.emitToolCall(ctx.session.id, ctx.turnId, pages.withPage(tool));
               if (activeFleetNodeId) {
                 fleet.recordActivity(activeFleetNodeId, {
@@ -2642,6 +2649,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (!isCurrentTurnActive()) return undefined;
               const withPage = pages.lateRow(callId);
               if (withPage) engine.emitToolCall(ctx.session.id, ctx.turnId, withPage);
+              callsToServers?.end(callId);
               const p = engine.emitToolResultWithHooks(ctx.session.id, ctx.turnId, callId, status, detail, error, output);
               if (p) {
                 pendingToolResultHooks.add(p);
@@ -2707,6 +2715,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           throw err;
         }
       } finally {
+        callsToServers?.close();
         void live.ciWatchService?.pushes.replyEnded(ctx.session.id).catch(() => {});
         // GoodVibes' own agent has no program to close.
         const idleEntry = activeDriverSessions.get(ctx.session.id);

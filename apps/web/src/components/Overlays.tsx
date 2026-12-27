@@ -1277,6 +1277,8 @@ export function ConfirmDialog(props: {
   /** What stands below the message, for a list. */
   readonly children?: ReactNode;
   readonly confirmLabel?: string | undefined;
+  /** What leaves everything as it is, where "Cancel" would be taken for the other answer. */
+  readonly dismissLabel?: string | undefined;
   readonly confirmDisabled?: boolean | undefined;
   readonly danger?: boolean | undefined;
   /** A second answer next to the first, for a question with two ways to go ahead. */
@@ -1313,7 +1315,7 @@ export function ConfirmDialog(props: {
             data-modal-initial-focus={props.danger ? 'true' : undefined}
             onClick={() => props.onCancel()}
           >
-            Cancel
+            {props.dismissLabel ?? 'Cancel'}
           </button>
           {props.alternative && (
             <button

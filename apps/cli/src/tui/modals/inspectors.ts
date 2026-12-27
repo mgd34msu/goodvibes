@@ -1,4 +1,4 @@
-import type { MessagingChannel, SavedTemplate } from '@goodvibes/client-runtime';
+import type { ChangeableContract, MessagingChannel, SavedTemplate } from '@goodvibes/client-runtime';
 import type { ListedHook, ScheduleList } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { KeybindingsManager } from '../keybindings.ts';
@@ -441,6 +441,7 @@ export interface ResourceInspectorItem {
   readonly hook?: ListedHook | undefined;
   readonly workflow?: ListedWorkflow | undefined;
   readonly template?: SavedTemplate | undefined;
+  readonly contract?: ChangeableContract | undefined;
   /** Not an entry, but a hook that runs right now. */
   readonly isRunning?: boolean | undefined;
   /** Not an entry, but something to read. */

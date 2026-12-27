@@ -152,6 +152,7 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'memory_search',
   'occasions_save',
   'occasions_upcoming',
+  'owner_notes_list',
   'payments_addresses_list',
   'payments_checkout_reprice',
   'payments_checkout_verify',

@@ -37,8 +37,11 @@ const SCRIPT_HASH = `sha256-${createHash('sha256').update(FIRST_SCRIPT).digest('
 
 export const withFirstScript = (html: string): string => html.replace(/<head[^>]*>/i, (head) => `${head}<script>${FIRST_SCRIPT}</script>`);
 
-export function pageHeaders(): Record<string, string> {
-  const { 'content-security-policy': policy = '', ...headers } = securityHeaders();
+/** Previews are at the same computer as the page, each at a port of its own. A rule can't name an IPv6 address. */
+export function pageHeaders(host: string | null): Record<string, string> {
+  const hostname = host !== null && URL.canParse(`http://${host}`) ? new URL(`http://${host}`).hostname : '';
+  const previews = hostname.startsWith('[') ? ['http:'] : /^[a-z0-9._-]+$/.test(hostname) ? [`http://${hostname}:*`] : [];
+  const { 'content-security-policy': policy = '', ...headers } = securityHeaders(previews);
   return { ...headers, 'content-security-policy': policy.replace("script-src 'self'", `script-src 'self' '${SCRIPT_HASH}'`) };
 }
 

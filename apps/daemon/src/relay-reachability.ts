@@ -26,6 +26,7 @@ import { PREVIEW_HTTP_PATH } from './http/preview-proxy.ts';
 import { MAX_HELD_BYTES, rpcParts } from './http/rpc-parts.ts';
 import { refusalOfModuleRoute } from './http/shared.ts';
 import { needsPasskey, passkeyHolder } from './passkey-gate.ts';
+import { isPreviewOrigin } from './preview-addresses.ts';
 import { readAllowedRemoteOrigins } from './remote-origins.ts';
 
 /** A larger answer goes piece by piece, so that small ones come through in between and it may be of any size. */
@@ -364,6 +365,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
         boundPort,
         boundHost: host,
         allowedRemoteOrigins: remoteOriginList,
+        isPreview: (origin) => isPreviewOrigin(sink, origin),
         requireOrigin: true,
       })
         ? rawOrigin

@@ -146,8 +146,8 @@ export interface PreviewScanOptions {
 
 export interface PreviewRegistryOptions {
   readonly maxTargets?: number | undefined;
-  /** Optional daemon listening port (or getter) that must NEVER be registered or auto-scanned as a preview target. */
-  readonly daemonServedPort?: number | (() => number | undefined) | undefined;
+  /** Where GoodVibes itself listens. That is never a preview. */
+  readonly isOwnPort?: ((port: number) => boolean) | undefined;
   /** Optional DNS lookup function passed through to `@goodvibes/sandbox` destination validation. */
   readonly dnsLookupFn?: DnsLookupFn | undefined;
 }
@@ -155,7 +155,7 @@ export interface PreviewRegistryOptions {
 export class PreviewRegistry {
   private readonly targets = new Map<string, PreviewTargetRecord>();
   private readonly maxTargets: number;
-  private daemonServedPort: number | (() => number | undefined) | undefined;
+  private readonly isOwnPort: (port: number) => boolean;
   private readonly dnsLookupFn: DnsLookupFn | undefined;
 
   constructor(
@@ -163,18 +163,8 @@ export class PreviewRegistry {
     options?: PreviewRegistryOptions,
   ) {
     this.maxTargets = Math.max(1, options?.maxTargets ?? DEFAULT_MAX_PREVIEW_TARGETS);
-    this.daemonServedPort = options?.daemonServedPort;
+    this.isOwnPort = options?.isOwnPort ?? (() => false);
     this.dnsLookupFn = options?.dnsLookupFn;
-  }
-
-  /** Configure or update the daemon's own served port so self-port previews are blocked. */
-  setDaemonServedPort(port: number | (() => number | undefined) | undefined): void {
-    this.daemonServedPort = port;
-  }
-
-  private resolveDaemonServedPort(): number | undefined {
-    const raw = typeof this.daemonServedPort === 'function' ? this.daemonServedPort() : this.daemonServedPort;
-    return typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 65535 ? raw : undefined;
   }
 
   private validateAndNormalizeTarget(input: {
@@ -230,9 +220,8 @@ export class PreviewRegistry {
     if (effectivePort !== input.port) {
       throw new Error(`Preview URL port (${effectivePort}) does not match declared port (${input.port})`);
     }
-    const servedPort = this.resolveDaemonServedPort();
-    if (servedPort !== undefined && effectivePort === servedPort) {
-      throw new Error(`Preview URL cannot target the GoodVibes daemon's own port (${servedPort})`);
+    if (this.isOwnPort(effectivePort)) {
+      throw new Error(`Preview URL cannot target the GoodVibes daemon's own port (${effectivePort})`);
     }
     return { normalizedUrl, normalizedHost, port: effectivePort, title: trimmedTitle, projectId: normalizedProjectId };
   }
@@ -393,17 +382,8 @@ export class PreviewRegistry {
     return list;
   }
 
-  private buildEffectiveExcludeSet(excludePorts: readonly number[]): Set<number> {
-    const exclude = new Set(excludePorts);
-    const servedPort = this.resolveDaemonServedPort();
-    if (servedPort !== undefined) {
-      exclude.add(servedPort);
-    }
-    return exclude;
-  }
-
   private isAcceptedDevPort(port: number, exclude: ReadonlySet<number>, options?: PreviewScanOptions): boolean {
-    if (exclude.has(port)) return false;
+    if (exclude.has(port) || this.isOwnPort(port)) return false;
     if (options?.includeAllUnprivileged) return true;
     if (options?.allowedPorts) {
       return options.allowedPorts.includes(port) || COMMON_DEV_PORTS.has(port);
@@ -430,7 +410,7 @@ export class PreviewRegistry {
     options?: Omit<PreviewScanOptions, 'excludePorts' | 'projectId'>,
   ): PreviewTargetRecord[] {
     const normalizedProjectId = projectId.trim().slice(0, MAX_PREVIEW_PROJECT_ID_LENGTH) || 'default';
-    const exclude = this.buildEffectiveExcludeSet(excludePorts);
+    const exclude = new Set(excludePorts);
     const detected = new Map<number, '127.0.0.1' | '[::1]'>();
     const scanOpts: PreviewScanOptions = { ...options, excludePorts, projectId: normalizedProjectId };
     if (options?.procNetSources) {
@@ -470,7 +450,7 @@ export class PreviewRegistry {
     if (options?.procNetSources || (process.platform === 'linux' && existsSync('/proc/net/tcp'))) {
       return this.scanLocalDevPorts(excludePorts, normalizedProjectId, options);
     }
-    const exclude = this.buildEffectiveExcludeSet(excludePorts);
+    const exclude = new Set(excludePorts);
     const detected = new Map<number, '127.0.0.1' | '[::1]'>();
     const scanOpts: PreviewScanOptions = { ...options, excludePorts, projectId: normalizedProjectId };
     try {
@@ -493,7 +473,24 @@ export class PreviewRegistry {
   }
 }
 
-export function createPreviewModule(registry: PreviewRegistry): GoodVibesModule {
+/** An address of its own for one dev server, for an app at another computer. */
+export interface OpenedPreview {
+  /** The origin its page has. */
+  readonly address: string;
+  /**
+   * The app sends a POST there before it shows the page, and gets the cookie for it. That works once. The page itself never
+   * has the key in its address, and a service worker of its own can't answer in place of this.
+   */
+  readonly openPath: string;
+  /** Where GoodVibes listens for it. */
+  readonly port: number;
+  readonly computer: string;
+}
+
+export function createPreviewModule(
+  registry: PreviewRegistry,
+  open: (asked: { readonly server: string; readonly at: string }) => Promise<OpenedPreview>,
+): GoodVibesModule {
   return defineModule({
     manifest: {
       id: 'preview',
@@ -501,7 +498,7 @@ export function createPreviewModule(registry: PreviewRegistry): GoodVibesModule 
       version: '4.4.0',
       kind: 'core',
       description: 'The web pages your projects serve on this computer, shown beside the chat',
-      capabilities: ['preview.list', 'preview.scan', 'preview.register', 'preview.remove'],
+      capabilities: ['preview.list', 'preview.open', 'preview.scan', 'preview.register', 'preview.remove'],
     },
     setup(ctx) {
       ctx.registerRpc({
@@ -510,6 +507,16 @@ export function createPreviewModule(registry: PreviewRegistry): GoodVibesModule 
         description: 'List active live preview targets',
         inputSchema: z.object({}).optional(),
         handler: async () => ({ targets: registry.list() }),
+      });
+      ctx.registerRpc({
+        method: 'preview.open',
+        riskClass: 'write',
+        description: 'Give a dev server of this computer an address that an app at another one can show it from',
+        inputSchema: z.object({
+          server: z.string().trim().max(MAX_PREVIEW_URL_LENGTH).url().describe('The dev server as this computer names it, such as http://localhost:5173'),
+          at: z.string().trim().max(MAX_PREVIEW_URL_LENGTH).url().describe('Where the app reaches GoodVibes'),
+        }),
+        handler: open,
       });
       ctx.registerRpc({
         method: 'preview.scan',

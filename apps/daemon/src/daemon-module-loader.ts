@@ -56,6 +56,7 @@ import {
   isAdminPrincipal,
   isPrincipalAllowedProject,
   isRestrictedDevicePrincipal,
+  requestLoginStorage,
   requestOriginStorage,
   requestPrincipalStorage,
   requestRelayedStorage,
@@ -89,6 +90,7 @@ import { isOutside, ModuleStartError, thrownText } from './module-start.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
 import { passkeyHolder } from './passkey-gate.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
+import type { PreviewGates } from './preview-gates.ts';
 import { folderInWorktree } from './project-places.ts';
 import { createPurchaseHost } from './purchase-host.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
@@ -1170,6 +1172,7 @@ export async function registerCoreAndBuiltinModules(deps: {
   readonly github: GitHubForgeService;
   readonly pty: PtyManager;
   readonly preview: PreviewRegistry;
+  readonly previewGates: PreviewGates;
   readonly fleet: FleetCoordinator;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly sessionMutationLocks: Map<string, Promise<void>>;
@@ -1196,6 +1199,7 @@ export async function registerCoreAndBuiltinModules(deps: {
     github,
     pty,
     preview,
+    previewGates,
     fleet,
     activeDriverSessions,
     sessionMutationLocks,
@@ -1465,7 +1469,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       () => true,
     ),
   );
-  await registry.register(createPreviewModule(preview));
+  await registry.register(createPreviewModule(preview, (asked) => previewGates.open(asked, requestLoginStorage.getStore())));
   const rawFleetModule = createFleetModule(fleet, {
     resolveReadFilter: () => {
       const caller = requestPrincipalStorage.getStore();

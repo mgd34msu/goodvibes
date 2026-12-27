@@ -200,6 +200,8 @@ import { createDaemonMcpManager } from './mcp-manager.ts';
 import { PageContexts } from './mcp-pages.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
+import { PreviewGates } from './preview-gates.ts';
+import { overTailscale } from './preview-over-tailscale.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { ProjectPlaces } from './project-places.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
@@ -517,7 +519,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     cleanupRefs.secrets = secrets;
     bootTimer.startPhase('sqliteMs');
     // macOS adds `.local` to the name.
-    const sink = new EventSink(dbPath, { dataDir, serviceId, computerName: hostname().replace(/\.local$/i, '') });
+    const computer = hostname().replace(/\.local$/i, '');
+    const sink = new EventSink(dbPath, { dataDir, serviceId, computerName: computer });
     setTrustedFolderCheck((folder) => sink.isWorkspaceTrusted(folder));
     cleanupRefs.sink = sink;
     sink.subscribe(({ event }) => {
@@ -1490,7 +1493,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       const { ptyId, ended, printed, write, close } = pty.runProgram(program);
       return { ptyId, exited: ended, printed, write, close };
     };
-    const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); });
+    const previewGates = new PreviewGates({
+      host, sink, auth, managedPolicy, computer, getBoundPort, clockNow,
+      publish: overTailscale((method, params) => registry.invoke(method, params), getBoundPort),
+    });
+    cleanupRefs.previewGates = previewGates;
+    const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); }, { isOwnPort: (port) => previewGates.isOwn(port) });
     if (!options.checkStartOnly) await noteServersOfKeys(sink.db, secrets);
     const github = new GitHubForgeService({
       secretResolver: (k) => secrets.resolveRef(k),
@@ -1908,6 +1916,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       github,
       pty,
       preview,
+      previewGates,
       fleet,
       activeDriverSessions,
       sessionMutationLocks,
@@ -1986,7 +1995,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       }
     }
     bootTimer.endPhase('listenMs');
-    preview.setDaemonServedPort(actualPort);
     if (!options.checkStartOnly) getReadyForPages(daemonCtx);
 
     if (

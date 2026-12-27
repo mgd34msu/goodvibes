@@ -214,6 +214,7 @@ export async function triageInboundForgeItem(
     tainted: true,
     quarantined,
     quarantineReason: quarantined ? quarantineReasons.join('; ') : null,
+    unchecked: notChecked !== undefined,
     exposed: true,
     turnInputParty: 'other',
   });

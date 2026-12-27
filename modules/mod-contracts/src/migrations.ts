@@ -124,6 +124,9 @@ const MOD_CONTRACTS_V7_PAGES_DDL = `
   CREATE INDEX IF NOT EXISTS idx_contract_tasks_ctr ON mod_contract_tasks(contract_id, updated_at);
 `;
 
+/** Whether the decision model failed to check the text of a card. */
+const MOD_CONTRACTS_V8_UNCHECKED_DDL = 'ALTER TABLE mod_kanban_cards ADD COLUMN unchecked INTEGER NOT NULL DEFAULT 0;';
+
 export const MOD_CONTRACTS_OWNED_TABLES = [
   'mod_contracts',
   'mod_contract_tasks',
@@ -236,6 +239,14 @@ export const MOD_CONTRACTS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CONTRACTS_V7_PAGES_DDL,
     up(db: Database): void {
       runStatements(db, MOD_CONTRACTS_V7_PAGES_DDL);
+    },
+  },
+  {
+    version: 8,
+    name: 'mod_contracts_v8_unchecked',
+    checksumSource: MOD_CONTRACTS_V8_UNCHECKED_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CONTRACTS_V8_UNCHECKED_DDL);
     },
   },
 ];

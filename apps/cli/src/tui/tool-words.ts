@@ -194,6 +194,9 @@ function shorten(text: string): string {
 /** Some agents send the start of an output as its summary, cut at this length. */
 const CUT_DETAIL_CHARS = 200;
 
+/** Numbers of something, as in `1234 of 5678 files`. The others are years, ports or ids of an output and stay as they are. */
+const COUNTED = /(?<![\d.,:/-])\d{4,}(?=(?: of \d+)? (?:bytes|chars|characters|chunks|edits|entries|files|hits|lines|matches|messages|results|rows|tokens)\b)/g;
+
 /** The few words at the right of a finished call. */
 export function describeResult(
   toolName: string,
@@ -224,8 +227,8 @@ export function describeResult(
   let text = lines[0]!.trim();
   // The path is already on the row, and a command that worked has its mark.
   const path = arg.replace(/:\d+(?:-\d+)?$/, '');
-  if (path && text.startsWith(path)) text = text.slice(path.length).trim().replace(/^\((.*)\)$/, '$1');
-  text = text.replace(/^exit 0\b\s*/, '').replace(/^\((.*)\)$/, '$1').replace(/\b\d{4,}\b/g, (n) => group3(Number(n)));
+  if (path && `${text} `.startsWith(`${path} `)) text = text.slice(path.length).trim().replace(/^\((.*)\)$/, '$1');
+  text = text.replace(/^exit 0\b\s*/, '').replace(/^\((.*)\)$/, '$1').replace(COUNTED, (n) => group3(Number(n)));
   return text ? [{ text: shorten(text), tone: 'plain' }] : [];
 }
 

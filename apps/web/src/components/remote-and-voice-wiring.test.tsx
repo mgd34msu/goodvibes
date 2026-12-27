@@ -7,7 +7,7 @@ import {
   type ClientRoute,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
-import { fetchClusterNodeRoutes } from '../lib/cluster-routes.ts';
+import { buildClusterMembershipNodes, fetchClusterNodeRoutes } from '../lib/cluster-routes.ts';
 import {
   buildPreviewTunnelProtocols,
   buildPreviewTunnelWsUrl,
@@ -25,7 +25,6 @@ import { STEP_UP_ASSERTION_HEADER } from '../lib/step-up-answer.ts';
 import { callRpcWithStepUp, resolveStepUpRpcBinding } from '../lib/step-up-rpc.ts';
 import { VoiceStreamClient, type VoiceRpcCaller } from '../lib/voice-stream-client.ts';
 import { SignedOutGate } from '../app/SignedOutGate.tsx';
-import { buildClusterMembershipNodes } from '../App.tsx';
 import { ChatView } from './ChatView.tsx';
 import {
   ConnectionGate,

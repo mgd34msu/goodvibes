@@ -29,6 +29,11 @@ export interface PurchaseAction {
   readonly isDanger?: boolean | undefined;
 }
 
+/** The answer to an action, with the purchases it changed. */
+export interface PurchaseAnswer {
+  readonly purchases?: readonly Purchase[] | undefined;
+}
+
 /** So many are read at first, and with every "Show older". */
 const FIRST = 10;
 const OLDER = 50;
@@ -80,6 +85,13 @@ export class PurchaseList {
   readOlder(): Promise<void> {
     this.missing += OLDER;
     return this.read();
+  }
+
+  /** What an action has made of a purchase stands in its answer, and takes the place of what was shown of it. */
+  put({ purchases: changed = [] }: PurchaseAnswer): void {
+    const now = new Map(changed.map((purchase) => [purchase.id, purchase]));
+    this.purchases = this.purchases?.map((purchase) => now.get(purchase.id) ?? purchase);
+    this.onChange();
   }
 }
 

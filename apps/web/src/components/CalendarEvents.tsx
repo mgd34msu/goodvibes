@@ -1,14 +1,16 @@
 /** The calendar by months: the month that is shown, or the events of a year from it on, with the answers to invitations. */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import { Pencil, Trash2 } from 'lucide-react';
 import {
-  answeringAddress, answerInvitation, answerOf, CALENDAR_FILE, deleteEvent, EVENT_ANSWERS, eventDaysInMonth, eventRepeats, eventWhen, invitedLines,
-  loadCalendarEvents, notInFileText, notReadText, repeatProblem,
-  type CalendarEvent, type CalendarStretch, type EventAnswer, type EventDraft, type GoodVibesClient,
+  answeringAddress, answerInvitation, answerOf, CALENDAR_FILE, changingCalendar, deleteEvent, EVENT_ANSWERS, eventDaysInMonth, eventRepeats, eventWhen,
+  invitedLines, loadCalendarEvents, notInFileText, notReadText, repeatProblem,
+  type CalendarEvent, type Calendars, type CalendarStretch, type EventAnswer, type EventDraft, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { calendarFiles, saveCalendarFile, useCalendarFile } from '../lib/calendar-file.ts';
+import type { OwnChanges } from '../lib/own-changes.ts';
 import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import type { Asker } from '../lib/step-up-rpc.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
@@ -47,14 +49,17 @@ function MonthGrid({ first, events }: { readonly first: Date; readonly events: r
   );
 }
 
-export function CalendarEvents({ client, isConnected, changes, news, accounts, ownerEmail, onNotify }: {
+export function CalendarEvents({ client, isConnected, own, changes, news, accounts, onCalendars, ownerEmail, onNotify }: {
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
-  /** Another number whenever the person changed something about the calendar on this page. */
-  readonly changes: number;
+  readonly own: OwnChanges;
+  /** Is given a client for changes of the calendar, whose answers bring what this page shows after them. */
+  readonly changes: RefObject<(from: Asker) => Asker>;
   /** Another number whenever something about the calendar changed, wherever that was. */
   readonly news: number | undefined;
   readonly accounts: ReadonlyArray<{ readonly id: string; readonly emailOrUser: string }>;
+  /** The connected calendars and feeds are others after a change. */
+  readonly onCalendars: (calendars: Calendars) => void;
   readonly ownerEmail: string;
   readonly onNotify: Notify;
 }) {
@@ -87,34 +92,42 @@ export function CalendarEvents({ client, isConnected, changes, news, accounts, o
   const toIso = new Date(after.getTime() - 1).toISOString();
   const asked = `${fromIso} ${toIso}`;
   const rest = `rest ${asked}`;
-  const { readings: { [asked]: reading, [rest]: restReading }, load: loadPart } = useReadings(client);
-  const load = async (why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => {
-    let isPartial = false;
-    await loadPart(asked, async (from, isNewest) => {
-      const here = await loadCalendarEvents(from, fromIso, toIso);
+  const { readings: { [asked]: reading, [rest]: restReading }, load: loadPart, note } = useReadings(client);
+  /** Shows the events that are here. The connected calendars can take their time for the rest, and nothing that is done here waits for them. */
+  const show = ({ events: here, isPartial: isPart }: Pick<CalendarStretch, 'events' | 'isPartial'>, why: WhyRead): void => {
+    setSeen((before) => ({ ...before, [asked]: { events: here, isPartial: isPart, notRead: isPart ? before[asked]?.notRead ?? [] : [] } }));
+    if (!isPart) return;
+    void loadPart(rest, async (from, isNewest) => {
+      const whole = await loadCalendarEvents(from, fromIso, toIso, true);
       if (!isNewest()) return false;
-      ({ isPartial } = here);
-      setSeen((before) => ({ ...before, [asked]: isPartial ? { ...here, notRead: before[asked]?.notRead ?? [] } : here }));
+      setSeen((before) => ({ ...before, [asked]: whole }));
       return true;
     }, why);
-    // The connected calendars can take their time, and nothing that is done here waits for them.
-    if (isPartial) {
-      void loadPart(rest, async (from, isNewest) => {
-        const whole = await loadCalendarEvents(from, fromIso, toIso, true);
-        if (!isNewest()) return false;
-        setSeen((before) => ({ ...before, [asked]: whole }));
-        return true;
-      }, why);
-    }
   };
+  const load = (why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => loadPart(asked, own.reading('calendar', why, async (from, isNewest) => {
+    const here = await loadCalendarEvents(from, fromIso, toIso);
+    if (!isNewest()) return false;
+    show(here, why);
+    return true;
+  }), why);
   useReadingByItself(client, isConnected, news, (why) => void load(why), asked);
-  const changesRead = useRef(changes);
-  useEffect(() => {
-    if (changesRead.current === changes) return;
-    changesRead.current = changes;
-    if (isConnected) void load();
-  }, [isConnected, changes]);
   useOnChange([client, asked], () => setDrawn(LIST_PAGE_ROWS));
+  const shownClient = useRef(client);
+  shownClient.current = client;
+  changes.current = (from) => {
+    const at = changingCalendar(from, fromIso, toIso, ({ calendars, events: here }) => {
+      if (shownClient.current !== from) return;
+      onCalendars(calendars);
+      if (!here) {
+        void load({ isChanged: true });
+        return;
+      }
+      show(here, { isChanged: true });
+      note(asked);
+    });
+    // The service tells of the change before it answers.
+    return { call: <T,>(...args: Parameters<Asker['call']>) => own.change(() => at.call<T>(...args), () => ({ calendar: 0 })) };
+  };
 
   const { events, isPartial, notRead } = seen[asked] ?? NOTHING_SEEN;
   const areAllHere = isRead(reading) && (!isPartial || isRead(restReading)) && notRead.length === 0;
@@ -122,15 +135,11 @@ export function CalendarEvents({ client, isConnected, changes, news, accounts, o
   const stretch = view === 'month' ? monthName(first) : `${monthName(first)} to ${monthName(new Date(after.getTime() - 1))}`;
 
   const answer = (ev: CalendarEvent, address: string, status: EventAnswer, label: string): void => {
-    void run((c) => answerInvitation(c, ev, address, status), async () => {
-      await load();
-      onNotify(`Answered "${label}" to ${ev.title}`, 'success');
-    });
+    void run((c) => answerInvitation(changes.current(c), ev, address, status), () => onNotify(`Answered "${label}" to ${ev.title}`, 'success'));
   };
   const remove = (ev: CalendarEvent, scope?: 'date' | 'series'): void => {
     setToDelete(undefined);
-    void run((c) => deleteEvent(c, ev, scope), async (wasThere) => {
-      await load();
+    void run((c) => deleteEvent(changes.current(c), ev, scope), (wasThere) => {
       if (!wasThere) onNotify(`"${ev.title}" was already gone`, 'info');
     });
   };
@@ -141,13 +150,11 @@ export function CalendarEvents({ client, isConnected, changes, news, accounts, o
     <EventForm
       key={changing.id}
       client={client}
+      changes={changes}
       event={changing}
       unsaved={typedChange}
       onNotify={onNotify}
-      onSaved={() => {
-        change();
-        void load();
-      }}
+      onSaved={() => change()}
       onCancel={() => change()}
     />
   );

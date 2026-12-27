@@ -787,10 +787,11 @@ export function createPaymentsModule(
       /** Which chats may use the payments. Closed ones still see their purchases. */
       const chats = chatsOf({ ...options, isKnownSession: undefined }, YOUR_PAYMENTS);
       const openChats = chatsOf({ ...options, isKnownSession: options?.isKnownSession ?? isKnownInDb }, YOUR_PAYMENTS);
-      const listCards = () => getStore().listProfiles().map((profile) => {
+      const asCard = (profile: TokenizedPaymentProfile) => {
         const { hasStoredCard, hasSecurityCode } = cardStore.summarize(profile.id);
         return { ...profile, hasStoredCard, hasSecurityCode };
-      });
+      };
+      const listCards = () => getStore().listProfiles().map(asCard);
       const s = getStore();
       s.onListChanged = () => ctx.listChanged?.('payments');
       cardStore.onListChanged = s.onListChanged;
@@ -846,7 +847,7 @@ export function createPaymentsModule(
           expYear: z.number().int().min(2024).max(2099),
           spendLimitUsd: z.number().positive(),
         }).strict(),
-        handler: async (p) => getStore().registerProfile(p),
+        handler: async (p) => asCard(getStore().registerProfile(p)),
       });
       ctx.registerRpc({
         method: 'payments.listProfiles',
@@ -912,8 +913,9 @@ export function createPaymentsModule(
         description: 'Remove a purchase that was not confirmed and turned out not to have been placed, so it no longer counts toward the limit',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
-          settleOrder(windowOfOpenOrder('payments.removePurchase', p.id), 'cancelled', 'The order was not placed.');
-          return { removed: true };
+          const windowId = windowOfOpenOrder('payments.removePurchase', p.id);
+          settleOrder(windowId, 'cancelled', 'The order was not placed.');
+          return { removed: true, purchases: listed([w.getWindow(windowId)!]) };
         },
       });
       ctx.registerRpc({
@@ -922,8 +924,9 @@ export function createPaymentsModule(
         description: 'Say that a purchase that was not confirmed was placed after all, so it is recorded as bought',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
-          settleOrder(windowOfOpenOrder('payments.confirmPurchase', p.id), 'confirmed', 'The user recorded it as placed.');
-          return { confirmed: true };
+          const windowId = windowOfOpenOrder('payments.confirmPurchase', p.id);
+          settleOrder(windowId, 'confirmed', 'The user recorded it as placed.');
+          return { confirmed: true, purchases: listed([w.getWindow(windowId)!]) };
         },
       });
       ctx.registerRpc({
@@ -960,13 +963,13 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.deleteProfile',
         riskClass: 'admin',
-        description: 'Delete a card with its stored number and CVV',
+        description: 'Delete a card with its stored number and CVV. Its open purchases are cancelled, and stand in `purchases`',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
-          getWindows().cancelProfileWindows(p.id);
+          const cancelled = getWindows().cancelProfileWindows(p.id);
           pruneStalePartialFillLocks();
           cardStore.deleteCardMaterial(p.id);
-          return { deleted: getStore().deleteProfile(p.id) };
+          return { deleted: getStore().deleteProfile(p.id), purchases: listed(cancelled) };
         },
       });
 
@@ -1114,6 +1117,21 @@ export function createPaymentsModule(
 
       /** The time counts only at a level that buys without an answer. */
       const asShown = (win: PurchaseWindowRecord): PurchaseWindowRecord => ({ ...win, buysAt: waits?.buysAt(win) });
+
+      /** Purchases as the list of them shows them. */
+      const listed = (wins: readonly PurchaseWindowRecord[]) => {
+        const unconfirmed = getStore().unconfirmedOrders();
+        return wins.map((win) => {
+          const purchaseId = inFlightSubmitWindows.has(win.id) ? undefined : unconfirmed.get(win.id);
+          return {
+            ...asShown(win),
+            ...(win.resolutionNote ? { resolutionNote: forTheUser(win.resolutionNote) } : {}),
+            ...(purchaseId ? { unconfirmedPurchaseId: purchaseId } : {}),
+          };
+        });
+      };
+      /** After the user decided about a purchase: a page puts what stands in `purchases` into its list, and reads nothing again. */
+      const withListed = (win: PurchaseWindowRecord) => ({ ...win, purchases: listed([win]) });
 
       /**
        * One that Max or YOLO bought without an answer needs the user's confirmation after all once the level has gone
@@ -1279,19 +1297,8 @@ export function createPaymentsModule(
           const known = p?.through ? manager.countDownTo(p.through, sessionId) : 0;
           const more = known > 0 ? (p?.limit ?? WINDOWS_PER_PAGE) : (p?.limit || WINDOWS_PER_PAGE);
           const { items, nextCursor } = manager.pageOfWindows({ sessionId, limit: known + more });
-          const listed = new Set(items.map(({ id }) => id));
-          const unconfirmed = getStore().unconfirmedOrders();
-          return {
-            windows: [...items, ...manager.windowsForTheUser(sessionId).filter(({ id }) => !listed.has(id))].map((win) => {
-              const purchaseId = inFlightSubmitWindows.has(win.id) ? undefined : unconfirmed.get(win.id);
-              return {
-                ...asShown(win),
-                ...(win.resolutionNote ? { resolutionNote: forTheUser(win.resolutionNote) } : {}),
-                ...(purchaseId ? { unconfirmedPurchaseId: purchaseId } : {}),
-              };
-            }),
-            nextCursor,
-          };
+          const onPage = new Set(items.map(({ id }) => id));
+          return { windows: listed([...items, ...manager.windowsForTheUser(sessionId).filter(({ id }) => !onPage.has(id))]), nextCursor };
         },
       });
       ctx.registerRpc({
@@ -1309,7 +1316,7 @@ export function createPaymentsModule(
               throw new Error('Refused payment window note containing live card material.');
             }
           }
-          return getWindows().approveWindow(p.windowId, p.note);
+          return withListed(getWindows().approveWindow(p.windowId, p.note));
         },
       });
       ctx.registerRpc({
@@ -1327,7 +1334,7 @@ export function createPaymentsModule(
           }
           const denied = getWindows().denyWindow(p.windowId, p.note);
           clearPartialFillLocksForWindow(p.windowId);
-          return denied;
+          return withListed(denied);
         },
       });
       ctx.registerRpc({
@@ -1345,7 +1352,7 @@ export function createPaymentsModule(
           }
           const cancelled = getWindows().cancelWindow(p.windowId, p.note ?? 'The user cancelled it.');
           clearPartialFillLocksForWindow(p.windowId);
-          return cancelled;
+          return withListed(cancelled);
         },
       });
       ctx.registerRpc({

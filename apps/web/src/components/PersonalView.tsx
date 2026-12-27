@@ -12,9 +12,11 @@ import {
   type ClientRuntimeState,
   type EventDraft,
   type GoodVibesClient,
+  type PurchaseAnswer,
   type PurchasePage,
 } from '@goodvibes/client-runtime';
 import { isPurchaseWait, PURCHASE_WAIT } from '@goodvibes/contracts';
+import { OwnChanges } from '../lib/own-changes.ts';
 import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
 import { countOf, insteadOf, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -62,6 +64,15 @@ const OWN_PAGES: ReadonlySet<PersonalTab> = new Set(['mail', 'occasions', 'home'
 
 const NO_CALENDARS: Calendars = { accounts: [], withoutAccount: [], feeds: [] };
 
+interface Listed {
+  readonly id: string;
+}
+
+/** A list with something new in it, which a reading in between may have brought already. */
+const withFirst = <T extends Listed>(one: T) => (all: T[]): T[] => [one, ...all.filter(({ id }) => id !== one.id)];
+const withLast = <T extends Listed>(one: T) => (all: T[]): T[] => [...all.filter(({ id }) => id !== one.id), one];
+const without = (gone: string | null | undefined) => <T extends Listed>(all: T[]): T[] => all.filter(({ id }) => id !== gone);
+
 /** For what is typed on a tab, which stays while another one is shown. */
 const useTyped = (name: string, initial: string) => usePlaceState(`typed.personal.${name}`, initial);
 
@@ -78,8 +89,9 @@ export function PersonalView(props: {
   /** The one of those pages that found its part of GoodVibes switched off. */
   const [pageOff, setPageOff] = useState<PersonalTab>();
 
-  /** Raised whenever the events of the calendar may have changed here. */
-  const [calendarChanges, setCalendarChanges] = useState(0);
+  const own = useMemo(() => new OwnChanges(client), [client]);
+  /** Gives the client for changes of the calendar. The calendar on this page sets it, for it knows which events it shows. */
+  const calendarChangesRef = useRef((from: Asker): Asker => from);
   const [calendars, setCalendars] = useState(NO_CALENDARS);
   const unsavedSourceRef = useTypedRef<TypedCalendarSource>('calendar.source', withoutSecrets);
   const unsavedDatesRef = useTypedRef<TypedDates>('dates');
@@ -162,7 +174,6 @@ export function PersonalView(props: {
     readonly run: () => Promise<void>;
   } | null>(null);
   const payCheckGenRef = useRef(0);
-  const notesGenRef = useRef(0);
   const mountedRef = useRef(true);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
@@ -267,7 +278,6 @@ export function PersonalView(props: {
       };
     }
     if (targetTab === 'profile') {
-      const notesGen = ++notesGenRef.current;
       const [res, notesRes] = await Promise.all([
         from.call<{ profile: { displayName?: string; email?: string; timezone?: string } | null }>('owner.get', {}),
         from.call<{ notes?: typeof ownerNotes }>('owner.notes.list', {}),
@@ -280,30 +290,31 @@ export function PersonalView(props: {
         setOwnerEmail((typed) => (typed.trim() === (known.email ?? '') ? (next.email ?? '') : typed));
         setOwnerTz((typed) => (typed.trim() === (known.timezone ?? '') ? (next.timezone ?? '') : typed));
         setStoredOwner(next);
-        if (notesGen === notesGenRef.current) setOwnerNotes(notesRes.notes ?? []);
+        setOwnerNotes(notesRes.notes ?? []);
       };
     }
     return () => {};
   };
-  const { readings, load } = useReadings(client);
+  const { readings, load, note } = useReadings(client);
   const loadTab = async (expectedTab: PersonalTab = tab, why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => {
     if (activeClientRef.current !== client || activeTabRef.current !== expectedTab) return;
     await Promise.all([
-      load(expectedTab, async (from, isNewest) => {
+      load(expectedTab, own.reading(expectedTab, why, async (from, isNewest) => {
         const show = await readTab(from, expectedTab);
         if (!isNewest()) return false;
         show();
         return true;
-      }, why),
-      expectedTab === 'payments' ? loadPurchases(why) : undefined,
+      }), why),
+      // When another card or address is all there is, the purchases are the same
+      expectedTab === 'payments' && (why.isByPerson || !why.isChanged) ? loadPurchases(why) : undefined,
     ]);
   };
-  const loadPurchases = (why?: WhyRead, read = () => purchaseList?.read()): Promise<void> => load('purchases', async (from) => {
+  const loadPurchases = (why: WhyRead, read = () => purchaseList?.read()): Promise<void> => load('purchases', own.reading('purchases', why, async (from) => {
     const now: typeof purchasesReadRef.current = { from };
     purchasesReadRef.current = now;
     await read();
     if (now.failure !== undefined) throw now.failure;
-  }, why);
+  }), why);
 
   useEffect(() => {
     setConfirmAction(null);
@@ -325,20 +336,22 @@ export function PersonalView(props: {
     if (tab === 'payments' && state.purchaseChanges !== undefined) void loadPurchases({ isChanged: true });
   }, [state.purchaseChanges]);
 
-  /** After a sync, or a change of what the calendar gets its events from. */
-  const calendarChanged = (): void => {
-    setCalendarChanges((n) => n + 1);
-    void loadTab('calendar');
+  const changeCard = (id: string, change: Partial<(typeof cards)[number]>): void => {
+    setCards((all) => all.map((card) => (card.id === id ? { ...card, ...change } : card)));
   };
 
-  /** Only the notes, after one of them changed; the profile's fields may hold text that isn't saved yet. */
-  const reloadOwnerNotes = async (): Promise<void> => {
-    const reqClient = client;
-    if (!reqClient) return;
-    const reqHostGen = hostGenRef.current;
-    const reqGen = ++notesGenRef.current;
-    const res = await reqClient.call<{ notes?: typeof ownerNotes }>('owner.notes.list', {});
-    if (reqGen === notesGenRef.current && isCurrentHost(reqClient, reqHostGen)) setOwnerNotes(res.notes ?? []);
+  /** Takes back one note about the person, or the last one. */
+  const takeNoteBack = (which: { readonly noteId?: string }, said: (answer: { readonly undoneId?: string | null }) => string): void => {
+    void runGuardedMutation(
+      (c) => own.change(
+        () => c.call<{ undoneId?: string | null }>('owner.undo', which),
+        ({ undoneId }) => (undoneId ? { profile: 1 } : {}),
+      ),
+      (answer) => {
+        setOwnerNotes(without(which.noteId ?? answer.undoneId));
+        onNotify(said(answer), 'info');
+      },
+    );
   };
 
   const parsedPayLimit = payLimit.trim() ? Number(payLimit) : NaN;
@@ -397,13 +410,13 @@ export function PersonalView(props: {
                   className="gv-btn gv-btn-accent"
                   disabled={!ciNote.trim()}
                   onClick={() => void runGuardedMutation(
-                    (c) => c.call('checkins.record', {
+                    (c) => own.change(() => c.call<(typeof checkins)[number]>('checkins.record', {
                       ...(ciMood.trim() ? { mood: ciMood.trim() } : {}),
                       note: ciNote.trim(),
-                    }),
-                    async (_, emptied) => {
+                    }), () => ({ checkins: 1 })),
+                    (saved, emptied) => {
                       setCiNote(emptied(ciNote));
-                      await loadTab();
+                      setCheckins(withFirst(saved));
                       onNotify('Saved the check-in', 'success');
                     },
                   )}
@@ -428,7 +441,13 @@ export function PersonalView(props: {
                             message: 'Permanently delete this check-in?',
                             confirmLabel: 'Delete',
                             danger: true,
-                            run: () => runGuardedMutation((reqClient) => reqClient.call('checkins.delete', { id: c.id }), () => loadTab()),
+                            run: () => runGuardedMutation(
+                              (reqClient) => own.change(
+                                () => reqClient.call<{ deleted?: boolean }>('checkins.delete', { id: c.id }),
+                                ({ deleted }) => (deleted ? { checkins: 1 } : {}),
+                              ),
+                              () => setCheckins(without(c.id)),
+                            ),
                           })}
                         >
                           <Trash2 size={12} />
@@ -466,18 +485,19 @@ export function PersonalView(props: {
                       return;
                     }
                     void runGuardedMutation(
-                      (c) => c.call('payments.registerProfile', {
+                      (c) => own.change(() => c.call<(typeof cards)[number]>('payments.registerProfile', {
                         label: payLabel.trim(),
                         brand: payBrand.trim() || 'Card',
                         last4: payLast4,
                         ...payExpiry,
                         spendLimitUsd: parsedPayLimit,
-                      }),
-                      async (_, emptied) => {
+                      }), () => ({ payments: 1 })),
+                      (added, emptied) => {
                         setPayLabel(emptied(payLabel));
                         setPayLast4(emptied(payLast4));
                         setPayExpiry((now) => (now === payExpiry ? NO_EXPIRY : now));
-                        await loadTab();
+                        setCards(withFirst(added));
+                        setRuleProfileId((prev) => prev || added.id);
                         onNotify('Added the card. Now store its number and CVV.', 'success');
                       },
                     );
@@ -525,21 +545,21 @@ export function PersonalView(props: {
                           const num = cardVaultNumber;
                           const cvv = cardVaultCvv;
                           void runGuardedMutation(
-                            (c) => c.call('payments.card.set', {
+                            (c) => own.change(() => c.call<{ hasStoredCard: boolean; hasSecurityCode: boolean }>('payments.card.set', {
                               profileId: targetCard.id,
                               number: num,
                               cardholderName: cardVaultHolder.trim(),
                               ...cardVaultExpiry,
                               ...(cardVaultPostal.trim() ? { postalCode: cardVaultPostal.trim() } : {}),
                               ...(cvv.trim() ? { securityCode: cvv.trim() } : {}),
-                            }),
-                            async (_, emptied) => {
+                            }), () => ({ payments: 1 })),
+                            ({ hasStoredCard, hasSecurityCode }, emptied) => {
                               setCardVaultNumber(emptied(num));
                               setCardVaultCvv(emptied(cvv));
                               setCardVaultHolder(emptied(cardVaultHolder));
                               setCardVaultPostal(emptied(cardVaultPostal));
                               setCardVaultStatus(`The number of ${targetCard.label} is stored`);
-                              await loadTab('payments');
+                              changeCard(targetCard.id, { ...cardVaultExpiry, hasStoredCard, hasSecurityCode });
                               onNotify(`Stored the number of ${targetCard.label}`, 'success');
                             },
                           );
@@ -567,10 +587,13 @@ export function PersonalView(props: {
                         className="gv-btn"
                         disabled={!cardVaultProfileId}
                         onClick={() => void runGuardedMutation(
-                          (c) => c.call('payments.card.delete', { profileId: cardVaultProfileId }),
-                          async () => {
+                          (c) => own.change(
+                            () => c.call<{ deleted?: boolean }>('payments.card.delete', { profileId: cardVaultProfileId }),
+                            ({ deleted }) => (deleted ? { payments: 1 } : {}),
+                          ),
+                          () => {
                             setCardVaultStatus('The number and the CVV are deleted');
-                            await loadTab('payments');
+                            changeCard(cardVaultProfileId, { hasStoredCard: false, hasSecurityCode: false });
                             onNotify('Deleted the stored number and CVV', 'info');
                           },
                         )}
@@ -610,10 +633,10 @@ export function PersonalView(props: {
                                 className={`gv-btn ${isMain ? 'gv-btn-accent' : isDanger ? 'gv-btn-danger' : ''}`}
                                 aria-label={`${label}: the purchase at ${purchase.merchantName}`}
                                 onClick={() => void runGuardedMutation(
-                                  (c) => c.call(method, params),
-                                  async () => {
+                                  (c) => own.change(() => c.call<PurchaseAnswer>(method, params), () => ({ purchases: 1 })),
+                                  (changed) => {
                                     setBudgetView(null);
-                                    await loadTab('payments');
+                                    purchaseList.put(changed);
                                     onNotify(said, isMain ? 'success' : 'info');
                                   },
                                 )}
@@ -684,13 +707,18 @@ export function PersonalView(props: {
                           confirmLabel: 'Delete Card',
                           danger: true,
                           run: () => runGuardedMutation(
-                            (reqClient) => reqClient.call('payments.deleteProfile', { id: c.id }),
-                            async () => {
+                            (reqClient) => own.change(
+                              () => reqClient.call<PurchaseAnswer & { deleted?: boolean }>('payments.deleteProfile', { id: c.id }),
+                              ({ deleted, purchases = [] }) => ({ ...(deleted ? { payments: 1 } : {}), ...(purchases.length > 0 ? { purchases: purchases.length } : {}) }),
+                            ),
+                            (changed) => {
                               payCheckGenRef.current += 1;
                               setBudgetView(null);
                               setPayCheckResult('');
-                              setRuleProfileId((prev) => (prev === c.id ? '' : prev));
-                              await loadTab();
+                              setCards(without(c.id));
+                              setStandingRules((all) => all.filter(({ profileId }) => profileId !== c.id));
+                              setRuleProfileId((prev) => (prev === c.id ? cards.find(({ id }) => id !== c.id)?.id ?? '' : prev));
+                              purchaseList?.put(changed);
                               onNotify(`Deleted the card ${c.label}`, 'info');
                             },
                           ),
@@ -704,11 +732,14 @@ export function PersonalView(props: {
                         cardName={`${c.label} (•••• ${c.last4})`}
                         stored={c.hasSecurityCode}
                         onEnter={(securityCode, done) => void runGuardedMutation(
-                          (reqClient) => reqClient.call('payments.card.setSecurityCode', { profileId: c.id, securityCode }),
-                          async () => {
+                          (reqClient) => own.change(
+                            () => reqClient.call<{ hasSecurityCode: boolean }>('payments.card.setSecurityCode', { profileId: c.id, securityCode }),
+                            () => ({ payments: 1 }),
+                          ),
+                          ({ hasSecurityCode }) => {
                             done();
                             setCardVaultStatus('');
-                            await loadTab('payments');
+                            changeCard(c.id, { hasSecurityCode });
                             onNotify(`Stored the CVV of ${c.label}`, 'success');
                           },
                         )}
@@ -774,7 +805,7 @@ export function PersonalView(props: {
                   className="gv-btn"
                   disabled={!addrLabel.trim() || !addrRecipient.trim() || !addrStreet.trim() || !addrCity.trim() || !addrRegion.trim() || !addrPostal.trim() || !addrCountry.trim()}
                   onClick={() => void runGuardedMutation(
-                    (c) => c.call('payments.addresses.add', {
+                    (c) => own.change(() => c.call<(typeof addresses)[number]>('payments.addresses.add', {
                       label: addrLabel.trim(),
                       recipient: addrRecipient.trim(),
                       street: addrStreet.trim(),
@@ -782,15 +813,15 @@ export function PersonalView(props: {
                       region: addrRegion.trim(),
                       postalCode: addrPostal.trim(),
                       country: addrCountry.trim(),
-                    }),
-                    async (_, emptied) => {
+                    }), () => ({ payments: 1 })),
+                    (added, emptied) => {
                       setAddrLabel(emptied(addrLabel));
                       setAddrRecipient(emptied(addrRecipient));
                       setAddrStreet(emptied(addrStreet));
                       setAddrCity(emptied(addrCity));
                       setAddrRegion(emptied(addrRegion));
                       setAddrPostal(emptied(addrPostal));
-                      await loadTab();
+                      setAddresses(withLast(added));
                       onNotify('Saved shipping address', 'success');
                     },
                   )}
@@ -825,14 +856,14 @@ export function PersonalView(props: {
                         return;
                       }
                       void runGuardedMutation(
-                        (c) => c.call('payments.standing.add', {
+                        (c) => own.change(() => c.call<(typeof standingRules)[number]>('payments.standing.add', {
                           merchantPattern: ruleMerchant.trim(),
                           maxAmountUsd,
                           profileId: ruleProfileId,
-                        }),
-                        async (_, emptied) => {
+                        }), () => ({ payments: 1 })),
+                        (added, emptied) => {
                           setRuleMerchant(emptied(ruleMerchant));
-                          await loadTab();
+                          setStandingRules(withLast(added));
                           onNotify('Added the limit', 'success');
                         },
                       );
@@ -865,11 +896,11 @@ export function PersonalView(props: {
                   className="gv-btn gv-btn-accent"
                   disabled={!ownerName.trim()}
                   onClick={() => void runGuardedMutation(
-                    (c) => c.call<typeof storedOwner>('owner.update', {
+                    (c) => own.change(() => c.call<typeof storedOwner>('owner.update', {
                       ...(ownerName.trim() !== (storedOwner.displayName ?? '') ? { displayName: ownerName.trim() } : {}),
                       ...(ownerEmail.trim() !== (storedOwner.email ?? '') ? { email: ownerEmail.trim() } : {}),
                       ...(ownerTz.trim() !== (storedOwner.timezone ?? '') ? { timezone: ownerTz.trim() } : {}),
-                    }),
+                    }), () => ({ profile: 1 })),
                     (saved) => {
                       setStoredOwner(saved);
                       onNotify('Saved', 'success');
@@ -885,13 +916,7 @@ export function PersonalView(props: {
                   <button
                     type="button"
                     className="gv-btn"
-                    onClick={() => void runGuardedMutation(
-                      (c) => c.call<{ undoneId?: string | null }>('owner.undo', {}),
-                      async (res) => {
-                        await reloadOwnerNotes();
-                        onNotify(res.undoneId ? 'Took back the last change' : 'There is nothing to take back', 'info');
-                      },
-                    )}
+                    onClick={() => takeNoteBack({}, ({ undoneId }) => (undoneId ? 'Took back the last change' : 'There is nothing to take back'))}
                   >
                     Undo Last Change
                   </button>
@@ -935,14 +960,14 @@ export function PersonalView(props: {
                     className="gv-btn gv-btn-accent"
                     disabled={!ownerNoteText.trim()}
                     onClick={() => void runGuardedMutation(
-                      (c) => c.call('owner.notes.add', {
+                      (c) => own.change(() => c.call<(typeof ownerNotes)[number]>('owner.notes.add', {
                         section: ownerNoteSection,
                         text: ownerNoteText.trim(),
                         ...(ownerNoteDisclosure !== 'auto' ? { disclosure: ownerNoteDisclosure } : {}),
-                      }),
-                      async (_, emptied) => {
+                      }), () => ({ profile: 1 })),
+                      (added, emptied) => {
                         setOwnerNoteText(emptied(ownerNoteText));
-                        await reloadOwnerNotes();
+                        setOwnerNotes(withFirst(added));
                         onNotify('Added the note', 'success');
                       },
                     )}
@@ -964,13 +989,7 @@ export function PersonalView(props: {
                         type="button"
                         className="gv-btn"
                         aria-label={`Delete note ${n.text}`}
-                        onClick={() => void runGuardedMutation(
-                          (c) => c.call('owner.undo', { noteId: n.id }),
-                          async () => {
-                            await reloadOwnerNotes();
-                            onNotify('Deleted the note', 'info');
-                          },
-                        )}
+                        onClick={() => takeNoteBack({ noteId: n.id }, () => 'Deleted the note')}
                       >
                         Delete
                       </button>
@@ -986,15 +1005,20 @@ export function PersonalView(props: {
         <div className="gv-dest-grid">
           <div className="gv-card">
             <strong>New Event</strong>
-            <EventForm client={client} unsaved={unsavedEventRef} onNotify={onNotify} onSaved={() => setCalendarChanges((n) => n + 1)} />
-            <CalendarSources client={client} {...calendars} unsaved={unsavedSourceRef} onNotify={onNotify} onChanged={calendarChanged} />
+            <EventForm client={client} changes={calendarChangesRef} unsaved={unsavedEventRef} onNotify={onNotify} />
+            <CalendarSources client={client} changes={calendarChangesRef} {...calendars} unsaved={unsavedSourceRef} onNotify={onNotify} />
           </div>
           <CalendarEvents
             client={client}
             isConnected={state.connection === 'connected'}
-            changes={calendarChanges}
+            own={own}
+            changes={calendarChangesRef}
             news={state.calendarChanges}
             accounts={calendars.accounts}
+            onCalendars={(now) => {
+              setCalendars(now);
+              note('calendar');
+            }}
             ownerEmail={ownerEmail}
             onNotify={onNotify}
           />

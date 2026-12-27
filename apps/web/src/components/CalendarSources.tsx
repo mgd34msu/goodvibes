@@ -9,6 +9,7 @@ import {
 import { emptiedSince } from '../lib/typed-text.ts';
 import { countOf } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import type { Asker } from '../lib/step-up-rpc.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ConnectedRow, toSecretOf } from './ConnectedRow.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
@@ -64,13 +65,13 @@ function AccountCalendars({ account, name, onTurn }: {
   );
 }
 
-export function CalendarSources({ client, accounts, withoutAccount, feeds, unsaved, onNotify, onChanged }: Calendars & {
+export function CalendarSources({ client, changes, accounts, withoutAccount, feeds, unsaved, onNotify }: Calendars & {
   readonly client: GoodVibesClient | null;
+  /** Gives the client for changes, whose answers bring what the page shows after them. */
+  readonly changes: RefObject<(from: Asker) => Asker>;
   /** Keeps what is typed while this is not shown. */
   readonly unsaved: RefObject<TypedCalendarSource | undefined>;
   readonly onNotify: Notify;
-  /** Events, connected calendars or feeds are others now. */
-  readonly onChanged: () => void;
 }) {
   const [typed, setTypedState] = useState(unsaved.current ?? NOTHING_TYPED);
   const [toRemove, setToRemove] = useState<CalendarFeed>();
@@ -84,27 +85,26 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
     unsaved.current = typedRef.current;
     setTypedState(typedRef.current);
   };
-  const { run } = useClientCalls(client, onNotify, () => {
+  const { run: runCall } = useClientCalls(client, onNotify, () => {
     setTyped(NOTHING_TYPED);
     setToRemove(undefined);
     setToDisconnect(undefined);
   });
+  /** All that is asked for here changes the calendar. */
+  const run = <T,>(ask: (from: Asker) => Promise<T>, use?: (answer: T) => void): Promise<boolean> => runCall((c) => ask(changes.current(c)), use);
   const { account, feed, file, calendarId } = typed;
   const setAccount = (next: CalendarAccountDraft): void => setTyped({ account: next });
   const setFeed = (next: TypedCalendarSource['feed']): void => setTyped({ feed: next });
   const isCalDav = account.provider === 'caldav';
   const accountProblem = calendarAccountProblem(account);
 
-  const done = (text: string): void => {
-    onChanged();
-    onNotify(text, 'success');
-  };
+  const done = (text: string): void => onNotify(text, 'success');
   const nameOf = (account: CalendarAccount | CalendarWithoutAccount): string => ('label' in account ? account.label : CALENDAR_PROVIDERS[account.provider]);
   const sync = (calendar: CalendarAccount | CalendarWithoutAccount): void => {
     void run((c) => syncCalendar(c, calendar), (events) => done(syncedText(nameOf(calendar), events)));
   };
   const calendarsOf = (from: CalendarAccount | CalendarWithoutAccount): ReactNode => from.calendars.length > 0 && (
-    <AccountCalendars account={from} name={nameOf(from)} onTurn={(calendar, isOn) => void run((c) => turnCalendar(c, from, calendar, isOn), onChanged)} />
+    <AccountCalendars account={from} name={nameOf(from)} onTurn={(calendar, isOn) => void run((c) => turnCalendar(c, from, calendar, isOn))} />
   );
   const importFile = (text: string): void => {
     const emptied = emptiedSince();

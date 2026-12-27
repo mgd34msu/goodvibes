@@ -4,17 +4,21 @@ import {
   addEvent, changeEvent, draftProblem, eventDraft, eventRepeats, repeatProblem, withStart, type CalendarEvent, type EventDraft, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { usePlaceState } from '../lib/page-place.ts';
+import type { Asker } from '../lib/step-up-rpc.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { WARNING } from './FormField.tsx';
 
-export function EventForm({ client, event, unsaved, onNotify, onSaved, onCancel }: {
+export function EventForm({ client, changes, event, unsaved, onNotify, onSaved, onCancel }: {
   readonly client: GoodVibesClient | null;
+  /** Gives the client for changes, whose answers bring what the page shows after them. */
+  readonly changes: RefObject<(from: Asker) => Asker>;
   /** The event that is changed. */
   readonly event?: CalendarEvent | undefined;
   /** Keeps what is typed while the form is not shown. */
   readonly unsaved?: RefObject<EventDraft | undefined> | undefined;
   readonly onNotify: Notify;
-  readonly onSaved: () => void;
+  /** The event is changed, and nothing was typed since. */
+  readonly onSaved?: (() => void) | undefined;
   readonly onCancel?: (() => void) | undefined;
 }) {
   const [draft, setDraftState] = useState(() => unsaved?.current ?? eventDraft(event));
@@ -37,7 +41,7 @@ export function EventForm({ client, event, unsaved, onNotify, onSaved, onCancel 
   const save = async (): Promise<void> => {
     setIsSaving(true);
     const isSaved = await run(
-      (c) => (event ? changeEvent(c, event, draft, eventRepeats(event) ? scope : undefined) : addEvent(c, draft)),
+      (c) => (event ? changeEvent(changes.current(c), event, draft, eventRepeats(event) ? scope : undefined) : addEvent(changes.current(c), draft)),
       () => {
         onNotify(event ? `Changed ${draft.title.trim()}` : 'Created calendar event', 'success');
         if (event || latest.current !== draft) return;
@@ -47,7 +51,7 @@ export function EventForm({ client, event, unsaved, onNotify, onSaved, onCancel 
     );
     setIsSaving(false);
     // The form of an event closes then. With something typed since, it stays.
-    if (isSaved && (!event || latest.current === draft)) onSaved();
+    if (isSaved && latest.current === draft) onSaved?.();
   };
 
   return (

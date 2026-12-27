@@ -9,6 +9,14 @@ const CHAT_SEARCH_ESCAPE_INTERACTIVE_CONTAINERS =
   `${TERMINAL_SURFACE_SELECTOR}, .gv-inspector, .gv-account-menu, [role="menu"], [role="listbox"], .gv-slash-popup`;
 const OPEN_POPUP_SELECTOR = '.gv-account-menu, .gv-slash-popup, [role="menu"], [role="listbox"]';
 
+const HIDDEN = '[style*="display: none"]';
+
+/** Whether something is open. What stands on a page behind the one that is shown doesn't count. */
+export function isOnScreen(selector: string, doc: Pick<Document, 'querySelector'>): boolean {
+  const first = doc.querySelector(selector);
+  return Boolean(first && (!first.closest?.(HIDDEN) || doc.querySelector(`:is(${selector}):not(${HIDDEN}, ${HIDDEN} *)`)));
+}
+
 function asHtmlElement(node: unknown): HTMLElement | null {
   if (!node || typeof node !== 'object') return null;
   const candidate = node as Partial<HTMLElement>;
@@ -52,7 +60,7 @@ export function isEditableKeyTarget(target: unknown): boolean {
 
 export function hasOpenModalInDom(doc?: Pick<Document, 'querySelector'> | null): boolean {
   if (!doc || typeof doc.querySelector !== 'function') return false;
-  return Boolean(doc.querySelector(MODAL_DOM_SELECTOR));
+  return isOnScreen(MODAL_DOM_SELECTOR, doc);
 }
 
 export type ChatSearchKeyAction = 'open' | 'close' | 'ignore';
@@ -105,7 +113,7 @@ export function evaluateChatSearchKeydown(input: ChatSearchKeyInput): ChatSearch
     if (isEditableKeyTarget(input.target) || isEditableKeyTarget(input.activeElement)) {
       return 'ignore';
     }
-    if (input.doc && typeof input.doc.querySelector === 'function' && input.doc.querySelector(OPEN_POPUP_SELECTOR)) {
+    if (input.doc && typeof input.doc.querySelector === 'function' && isOnScreen(OPEN_POPUP_SELECTOR, input.doc)) {
       return 'ignore';
     }
     return 'close';

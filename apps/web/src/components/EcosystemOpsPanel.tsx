@@ -27,7 +27,8 @@ const TABS = [['board', 'Board', Kanban], ['skills', 'Proposed Skills', Sparkles
 export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
   const { client, state, activeProjectId, activeSessionId, isOnlySkills = false, isBoardOff = false, onNotify } = props;
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
-  const [chosenTab, setTab] = usePlaceState<(typeof TABS)[number][0]>('board tabs', 'board');
+  const where = isOnlySkills ? 'library' : 'work';
+  const [chosenTab, setTab] = usePlaceState<(typeof TABS)[number][0]>(`board tabs ${where}`, 'board');
   const tab = isOnlySkills ? 'skills' : chosenTab;
   /** Counts the hosts, so that nothing of the last one stays: no card and nothing typed. */
   const [host, setHost] = useState(0);
@@ -48,7 +49,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
       <Tab id="board" shown={isBoardOff ? undefined : tab}>
         <Board key={host} {...shared} activeProjectId={activeProjectId} activeSessionId={activeSessionId} />
       </Tab>
-      <Tab id="skills" shown={tab}><SkillProposals {...shared} /></Tab>
+      <Tab id="skills" shown={tab}><SkillProposals {...shared} where={where} /></Tab>
       <StepUpVerificationModal
         open={pendingPrompt !== null}
         prompt={pendingPrompt}

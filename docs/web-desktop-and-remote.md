@@ -44,7 +44,7 @@ The keys here are those of Linux and Windows. On a Mac, press `Cmd` for `Ctrl` a
 - **Search and Actions (`Ctrl+K`)**: Finds every page and action of the app. It also finds chats by their title and by what was written in them, says how many messages match in each, and gets the rest with **Show more**.
 - **Changes From Elsewhere**: What the agent, another device or the command line adds, changes or removes shows by itself in the page that is open, as does what a watched folder has found. The open list of the terminal app does the same.
 - **Work That Takes Long**: Nothing you start ends after a fixed time. After some seconds a notice says what GoodVibes still works on and for how long, with **Stop**. Where the work can't be stopped, it says **Stop waiting**, and the work goes on. When the connection breaks meanwhile, the answer comes over the next one. If nobody can tell any more how it ended, that is what it says.
-- **What Is Refused**: An entry GoodVibes refuses stays in its form. When you have typed something else there by then, or have left the page, it is shown with the reason and **Copy**. Keys and passwords have to be typed again.
+- **What Is Refused**: An entry GoodVibes refuses stays in its form, also when you have opened another page meanwhile. When you have typed something else there by then, or have closed the form, it is shown with the reason and **Copy**. Keys and passwords have to be typed again.
 
 The Tauri v2 Desktop shell (`apps/desktop/src-tauri`) wraps `apps/web` with strict loopback discovery, hardened CSP (`tauri.conf.json`), validated `goodvibes://` deep links, and zero duplicated UI logic.
 

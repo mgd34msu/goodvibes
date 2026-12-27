@@ -41,7 +41,7 @@ export function PluginPageView(props: PluginPageViewProps) {
     onNotify,
   });
   const [confirmDanger, setConfirmDanger] = useState<PluginPanelDangerRequest | null>(null);
-  useEffect(() => setConfirmDanger(null), [client, openKey]);
+  useEffect(() => () => setConfirmDanger(null), [client, openKey]);
 
   const select = useRef(onSelectPluginPageKey);
   select.current = onSelectPluginPageKey;

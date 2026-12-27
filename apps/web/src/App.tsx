@@ -1,5 +1,5 @@
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { isRefused, newIdempotencyKey, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningEffort, SessionRecord } from '@goodvibes/contracts';
 import { failedModuleText } from '@goodvibes/contracts/failed-modules';
 import { NOTHING_SHOWN, PLUGIN_QUESTION_IS_OVER } from '@goodvibes/contracts/plugin-screen';
@@ -9,6 +9,7 @@ import { OpenImport } from './components/ImportButton.tsx';
 import type { ImportStart } from './components/ImportConversations.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
 import type { SettingsSection, UiDensity, UiTheme } from './components/SettingsModal.tsx';
+import { Tab } from './components/Tab.tsx';
 import { aboutToChange, tellOfClicks } from './lib/click-place.ts';
 import {
   ClientStoreContext, useClientStore, useConnectionState, useDriverState, useFleet,
@@ -18,7 +19,7 @@ import {
   consumePairingFragment, defaultSameOriginWsUrl, getAppBasePath, HOST_ENV, isDesktopShell, subscribeDesktopMenuEvents,
   type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
-import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
+import { evaluateAppGlobalShortcut, hasOpenModalInDom, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
 import { lazy, loadPart, whenIdle } from './lib/lazy-part.ts';
 import { hasOpenModal } from './lib/modal-stack-state.ts';
 import type { Renamed } from './lib/new-names.ts';
@@ -1344,7 +1345,7 @@ export function App() {
         }
         // In the message box, an open list or a suggestion takes the key before it gets here.
         if (inInput && e.target !== messageField()) return;
-        if (document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"], .gv-modal-backdrop')) return;
+        if (hasOpenModalInDom(document)) return;
         // A second stop ends the program at once, so a key that is held down stops only once.
         if (e.repeat || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || isInputMethodKey({ nativeEvent: e })) return;
         const isAnswering = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
@@ -1530,6 +1531,16 @@ export function App() {
       </ErrorBoundary>
     );
   }
+
+  /** One of the pages. It stays with what is typed and open there while another one is shown, but not for another computer. */
+  const page = (id: Destination, name: string, content: ReactNode): ReactNode => (
+    <Tab key={`${id} ${hostMountKey}`} id={id} shown={destination}>
+      <Suspense fallback={<div className="gv-lazy-fallback">{`Loading ${name}…`}</div>}>{content}</Suspense>
+    </Tab>
+  );
+  const withState = (draw: (state: ClientRuntimeState) => ReactNode): ReactNode => (
+    <ClientStateBridge store={clientStore}>{draw}</ClientStateBridge>
+  );
 
   return (
     <ErrorBoundary>
@@ -1719,128 +1730,92 @@ export function App() {
             </Suspense>
           )}
 
-          {destination === 'chat' && (
-            <Suspense fallback={<div className="gv-lazy-fallback">Loading Chat…</div>}>
-              <ChatView
-                key={hostMountKey}
-                client={clientRef.current}
-                clientStore={clientStore}
-                hostId={activeEnvId}
-                activeSession={activeSession}
-                isFresh={activeSessionId !== undefined && activeSessionId === freshSessionId}
-                loadError={chatLoadError ?? undefined}
-                onLoadAgain={() => setChatLoadAttempt((n) => n + 1)}
-                activeProjectName={activeProject?.name}
-                activeCwd={activeCwd}
-                reasoningEffort={reasoningEffort}
-                onChangeReasoningEffort={isEverythingHere ? handleReasoningEffortChange : undefined}
-                onSlashCommand={handleSlashCommand}
-                onNotify={notify}
-                onSelectSession={(id, opts) => { selectSession(id, opts); navigate('chat'); }}
-                onEnsureSession={ensureSession}
-                onOpenSettings={(section, row) => openSettingsTab(section ?? 'harnesses', row)}
-                onOpenInspectorTab={(tab) => openInspector(tab)}
-              />
-            </Suspense>
-          )}
+          {page('chat', 'Chat', (
+            <ChatView
+              client={clientRef.current}
+              clientStore={clientStore}
+              hostId={activeEnvId}
+              activeSession={activeSession}
+              isFresh={activeSessionId !== undefined && activeSessionId === freshSessionId}
+              loadError={chatLoadError ?? undefined}
+              onLoadAgain={() => setChatLoadAttempt((n) => n + 1)}
+              activeProjectName={activeProject?.name}
+              activeCwd={activeCwd}
+              reasoningEffort={reasoningEffort}
+              onChangeReasoningEffort={isEverythingHere ? handleReasoningEffortChange : undefined}
+              onSlashCommand={handleSlashCommand}
+              onNotify={notify}
+              onSelectSession={(id, opts) => { selectSession(id, opts); navigate('chat'); }}
+              onEnsureSession={ensureSession}
+              onOpenSettings={(section, row) => openSettingsTab(section ?? 'harnesses', row)}
+              onOpenInspectorTab={(tab) => openInspector(tab)}
+            />
+          ))}
 
-          {destination === 'work' && (
-            <Suspense fallback={<div className="gv-lazy-fallback">Loading Work…</div>}>
-              <ClientStateBridge store={clientStore}>
-                {(state) => (
-                  <WorkView
-                    key={hostMountKey}
-                    client={clientRef.current}
-                    hostId={activeEnvId}
-                    state={state}
-                    activeProjectId={activeProject?.id}
-                    activeCwd={activeCwd}
-                    initialTab={workInitialTab}
-                    focusApprovalId={focusApprovalId}
-                    onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
-                    usageMachines={machinesToAsk()}
-                    onOpenConversation={(id, chosen) => {
-                      const environmentId = machines.find(({ machineId }) => machineId === chosen)?.environmentId ?? chosen;
-                      if (environmentId !== activeEnvId && !handleSwitchPoolEnvironment(environmentId)) return;
-                      setActiveSessionId(id);
-                      navigate('chat');
-                    }}
-                    onNotify={notify}
-                  />
-                )}
-              </ClientStateBridge>
-            </Suspense>
-          )}
+          {page('work', 'Work', withState((state) => (
+            <WorkView
+              client={clientRef.current}
+              hostId={activeEnvId}
+              state={state}
+              activeProjectId={activeProject?.id}
+              activeCwd={activeCwd}
+              initialTab={workInitialTab}
+              focusApprovalId={focusApprovalId}
+              onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
+              usageMachines={machinesToAsk()}
+              onOpenConversation={(id, chosen) => {
+                const environmentId = machines.find(({ machineId }) => machineId === chosen)?.environmentId ?? chosen;
+                if (environmentId !== activeEnvId && !handleSwitchPoolEnvironment(environmentId)) return;
+                setActiveSessionId(id);
+                navigate('chat');
+              }}
+              onNotify={notify}
+            />
+          )))}
 
-          {destination === 'library' && (
-            <Suspense fallback={<div className="gv-lazy-fallback">Loading Library…</div>}>
-              <ClientStateBridge store={clientStore}>
-                {(state) => (
-                  <LibraryView
-                    key={hostMountKey}
-                    client={clientRef.current}
-                    state={state}
-                    activeCwd={activeCwd}
-                    onNotify={notify}
-                    onInsertPrompt={(text) => void sendToChat(text)}
-                  />
-                )}
-              </ClientStateBridge>
-            </Suspense>
-          )}
+          {page('library', 'Library', withState((state) => (
+            <LibraryView
+              client={clientRef.current}
+              state={state}
+              activeCwd={activeCwd}
+              onNotify={notify}
+              onInsertPrompt={(text) => void sendToChat(text)}
+            />
+          )))}
 
-          {destination === 'personal' && (
-            <Suspense fallback={<div className="gv-lazy-fallback">Loading Personal…</div>}>
-              <ClientStateBridge store={clientStore}>
-                {(state) => (
-                  <PersonalView key={hostMountKey} client={clientRef.current} state={state} hostId={activeEnvId} onNotify={notify} />
-                )}
-              </ClientStateBridge>
-            </Suspense>
-          )}
+          {page('personal', 'Personal', withState((state) => (
+            <PersonalView client={clientRef.current} state={state} hostId={activeEnvId} onNotify={notify} />
+          )))}
 
-          {destination === 'places' && (
-            <Suspense fallback={<div className="gv-lazy-fallback">Loading Places…</div>}>
-              <ClientStateBridge store={clientStore}>
-                {(state) => (
-                  <PlacesView
-                    key={hostMountKey}
-                    client={clientRef.current}
-                    state={state}
-                    activeProjectId={activeProject?.id}
-                    activeCwd={activeCwd}
-                    initialTab={placesInitialTab}
-                    phoneExecutor={activePhoneExecutor}
-                    connections={{
-                      poolEnvironments: machines,
-                      activeEnvironmentId: activeEnvId,
-                      others: machinesToAsk().filter(({ connection, isReachable }) => isReachable && connection !== activeEnvId),
-                      onSelectEnvironment: handleSwitchPoolEnvironment,
-                      onDisconnectEnvironment: handleDisconnectPoolEnvironment,
-                    }}
-                    onNotify={notify}
-                  />
-                )}
-              </ClientStateBridge>
-            </Suspense>
-          )}
-          {destination === 'plugins' && (
-            <Suspense fallback={<div className="gv-lazy-fallback">Loading Plugins…</div>}>
-              <ClientStateBridge store={clientStore}>
-                {(state) => (
-                  <PluginPageView
-                    key={hostMountKey}
-                    client={clientRef.current}
-                    state={state}
-                    activePluginPageKey={activePluginPageKey}
-                    onSelectPluginPageKey={(nextKey) => openPluginPage(nextKey)}
-                    onOpenPluginSettings={() => openSettingsTab('plugins')}
-                    onNotify={notify}
-                  />
-                )}
-              </ClientStateBridge>
-            </Suspense>
-          )}
+          {page('places', 'Places', withState((state) => (
+            <PlacesView
+              client={clientRef.current}
+              state={state}
+              activeProjectId={activeProject?.id}
+              activeCwd={activeCwd}
+              initialTab={placesInitialTab}
+              phoneExecutor={activePhoneExecutor}
+              connections={{
+                poolEnvironments: machines,
+                activeEnvironmentId: activeEnvId,
+                others: machinesToAsk().filter(({ connection, isReachable }) => isReachable && connection !== activeEnvId),
+                onSelectEnvironment: handleSwitchPoolEnvironment,
+                onDisconnectEnvironment: handleDisconnectPoolEnvironment,
+              }}
+              onNotify={notify}
+            />
+          )))}
+
+          {page('plugins', 'Plugins', withState((state) => (
+            <PluginPageView
+              client={clientRef.current}
+              state={state}
+              activePluginPageKey={activePluginPageKey}
+              onSelectPluginPageKey={(nextKey) => openPluginPage(nextKey)}
+              onOpenPluginSettings={() => openSettingsTab('plugins')}
+              onNotify={notify}
+            />
+          )))}
         </main>
 
         {inspectorOpen && clientRef.current && (

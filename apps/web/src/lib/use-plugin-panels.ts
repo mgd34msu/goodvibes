@@ -5,6 +5,7 @@ import { loadedRowsOf, PANEL_TABLE_ROWS, panelWithRows, type PanelRowsAnswer } f
 import type { PluginPanelDescriptor, PluginPanelSlot, RenderedPluginPanel } from '../components/PluginPanelRenderer.tsx';
 import { errMsg, isRpcNotFound } from './rpc-helpers.ts';
 import { unwrapStepUpRawClient } from './step-up-rpc.ts';
+import { useOnChange } from './use-on-change.ts';
 
 const SLOTS: ReadonlySet<string> = new Set<PluginPanelSlot>(['inspector', 'page', 'work', 'places']);
 const NONE: readonly PluginPanelDescriptor[] = [];
@@ -171,17 +172,17 @@ export function usePluginPanels(input: {
     }
   };
 
-  useEffect(() => {
+  useOnChange([client], () => {
     setPanels(undefined);
     setMade(undefined);
-    setLoading(false);
     setListError(undefined);
     setPanelError(undefined);
     setRunning(new Map());
-    return () => {
-      now.current.listed += 1;
-      now.current.asked += 1;
-    };
+  });
+  useEffect(() => () => {
+    now.current.listed += 1;
+    now.current.asked += 1;
+    setLoading(false);
   }, [client]);
 
   const latest = useRef({ list, make });

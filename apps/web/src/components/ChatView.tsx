@@ -128,6 +128,7 @@ import {
 } from '../lib/turn-failure.ts';
 import { useBegunMention } from '../lib/use-begun-mention.ts';
 import { useModelOptions } from '../lib/use-model-options.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
 import { ApprovalNetwork } from './ApprovalNetwork.tsx';
@@ -445,9 +446,10 @@ export function ChatView(props: {
   const branchActionInFlightRef = useRef(false);
   const branchActionGenRef = useRef(0);
   const sentAgainRef = useRef<SentAgain | undefined>(undefined);
-  /** Kept here because the part that reads out may be there later than the first reply. */
+  const unmountedRef = useRef(false);
+  /** Kept here because the part that reads out may be there later than the first reply. What came while another page was open isn't read out. */
   const openedRef = useRef<OpenedChat | undefined>(undefined);
-  if (openedRef.current?.chatId !== activeSessionId) {
+  if (unmountedRef.current || openedRef.current?.chatId !== activeSessionId) {
     openedRef.current = activeSessionId !== undefined && (isFresh || isCurrent) ? {
       chatId: activeSessionId,
       switchedAt: effectiveStore.getSnapshot().switchedAtCursorBySession?.[activeSessionId],
@@ -457,7 +459,6 @@ export function ChatView(props: {
   }
   const [branchActionBusy, setBranchActionBusy] = useState(false);
   const inFlightApprovalIdsRef = useRef<Set<string>>(new Set());
-  const unmountedRef = useRef(false);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
   const activeSessionIdRef = useRef<string | undefined>(activeSession?.id);
@@ -476,10 +477,12 @@ export function ChatView(props: {
     branchActionInFlightRef.current = false;
     setBranchActionBusy(false);
     inFlightApprovalIdsRef.current.clear();
-    setConfirmRewind(null);
+    return () => setConfirmRewind(null);
+  }, [client]);
+  useOnChange([client], () => {
     setSearchQuery('');
     setSearchCursor(0);
-  }, [client]);
+  });
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -2242,15 +2245,11 @@ export function ChatView(props: {
                     if (capturingScreenshot) return;
                     setCapturingScreenshot(true);
                     void captureDesktopScreenshot()
-                      .then((picture) => {
-                        if (!unmountedRef.current) setPendingScreenshot(picture);
-                      })
+                      .then(setPendingScreenshot)
                       .catch((err) => {
                         if (!unmountedRef.current) onNotify(errMsg(err), 'error');
                       })
-                      .finally(() => {
-                        if (!unmountedRef.current) setCapturingScreenshot(false);
-                      });
+                      .finally(() => setCapturingScreenshot(false));
                   }}
                 >
                   <Camera size={15} />

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { SecretInput } from './SecretInput.tsx';
 
@@ -11,6 +11,8 @@ export function CardCvvField(props: {
 }) {
   const { cardName, stored, onEnter } = props;
   const [cvv, setCvv] = useState('');
+  // It doesn't stay on a tab or a page that isn't shown
+  useEffect(() => () => setCvv(''), []);
   return (
     <form
       className="gv-row-wrap"

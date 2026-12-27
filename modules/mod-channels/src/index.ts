@@ -2809,12 +2809,16 @@ export class ChannelManager implements MessageTaker {
       connection.stop();
     };
     // What was wrong before says nothing about what the user begins now.
-    if (!this.beginning.has(id)) this.noteTrouble(id);
+    if (!this.beginning.has(id)) {
+      this.endRetry(id);
+      this.noteTrouble(id);
+    }
     // It is there before it has begun, so that a stop can end that.
     connections.set(id, connection);
     this.connecting.add(connection);
     if (kind !== 'ntfy') this.opening.add(id);
-    this.onChanged?.();
+    // The next try of one that could not be reached shows nothing new.
+    if (!this.troubles.has(id)) this.onChanged?.();
     try {
       await connection.start();
     } catch (err) {
@@ -2848,8 +2852,10 @@ export class ChannelManager implements MessageTaker {
   /** Why nothing comes from a channel that is listened to; without `why`, it comes again. */
   private noteTrouble(channelId: string, why?: string, isTriedAgain = false): void {
     const text = why === undefined ? undefined : troubleText(why, isTriedAgain);
-    const isKnownNow = this.opening.delete(channelId);
-    if (!isKnownNow && this.troubles.get(channelId) === text) return;
+    const wasOpening = this.opening.delete(channelId);
+    const before = this.troubles.get(channelId);
+    // One without an earlier reason said "Connecting…" until now.
+    if (before === text && !(wasOpening && before === undefined)) return;
     if (text === undefined) this.troubles.delete(channelId);
     else this.troubles.set(channelId, text);
     this.onChanged?.();

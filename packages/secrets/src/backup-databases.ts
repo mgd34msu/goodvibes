@@ -3,14 +3,17 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { chmodSync } from 'node:fs';
 import { CUT_OFF_REPLIES } from '@goodvibes/contracts';
-import { renewMessageIndex, runStatements } from '@goodvibes/sandbox';
+import { isMessageIndexWhole, renewMessageIndex, runStatements } from '@goodvibes/sandbox';
 import { assertNotSymlinkIfExists } from './backup-archive.ts';
+import type { BackupProgress } from './backup-files.ts';
 
 /** In a database that a version which was undone has left: the list of the rows that no older version has a place for. */
 export const NOT_TAKEN_OVER_TABLE = 'goodvibes_not_taken_over';
 
 const OUTBOX_EXPORT_QUARANTINE_ERROR = 'It was under way when the backup was made, so it is not known whether it went through.';
 const OUTBOX_IMPORT_QUARANTINE_ERROR = 'It was under way when the backup was taken back, so it is not known whether it went through.';
+/** For a copy that is only there until it is in the backup, or that is brought to safety together with everything else that comes in. */
+const NOBODY_HAS_IT_YET = 'PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF;';
 const VEC0_TABLE_NAME_RE = /_vec0(?:_.*)?$/i;
 
 /** A setting that an imported home has until its first start: the sessions whose work the backup cut off. */
@@ -237,39 +240,15 @@ function bumpRuntimeEpochInDb(db: Database, now: number): number {
   return newEpoch;
 }
 
-function recreateFts5VirtualTable(
-  db: Database,
-  ftsName: string,
-  fallbackArgsSql: string,
-  existingDdlByName: ReadonlyMap<string, string>,
-): void {
-  const existing = existingDdlByName.get(ftsName);
-  db.exec(`DROP TABLE IF EXISTS ${quoteSqlIdent(ftsName)}`);
-  if (existing && /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(existing) && /\bUSING\s+fts5\b/i.test(existing)) {
-    db.exec(existing);
-    return;
-  }
-  db.exec(`CREATE VIRTUAL TABLE ${quoteSqlIdent(ftsName)} USING fts5(${fallbackArgsSql})`);
-}
-
-function dropVec0AndRebuildFtsForPortability(db: Database): {
-  readonly droppedVec0Tables: string[];
-  readonly rebuiltFtsTables: string[];
-} {
+function dropVectorTables(db: Database): readonly string[] {
   const droppedVec0Tables: string[] = [];
   const masterTables = db
     .query<{ name: string; sql: string | null }, []>("SELECT name, sql FROM sqlite_master WHERE type = 'table'")
     .all();
 
   const virtualVec0Names = new Set<string>();
-  const existingFtsDdlByName = new Map<string, string>();
   for (const row of masterTables) {
-    if (!row.sql) continue;
-    if (/^\s*CREATE\s+VIRTUAL\s+TABLE\b.*\bUSING\s+vec0\b/i.test(row.sql)) {
-      virtualVec0Names.add(row.name);
-    } else if (/^\s*CREATE\s+VIRTUAL\s+TABLE\b.*\bUSING\s+fts5\b/i.test(row.sql)) {
-      existingFtsDdlByName.set(row.name, row.sql);
-    }
+    if (row.sql && /^\s*CREATE\s+VIRTUAL\s+TABLE\b.*\bUSING\s+vec0\b/i.test(row.sql)) virtualVec0Names.add(row.name);
   }
 
   const toDrop: string[] = [...virtualVec0Names];
@@ -294,52 +273,78 @@ function dropVec0AndRebuildFtsForPortability(db: Database): {
     }
   }
 
-  const rebuiltFtsTables: string[] = [];
-  if (sqlTableExists(db, 'messages')) {
-    renewMessageIndex(db);
-    rebuiltFtsTables.push('messages_fts');
-  }
+  return droppedVec0Tables;
+}
 
-  const externalFtsSpecs: ReadonlyArray<{
-    readonly baseTable: string;
-    readonly ftsTable: string;
-    readonly prefix: string;
-    readonly cols: readonly string[];
-  }> = [
-    { baseTable: 'mod_memories', ftsTable: 'mod_memories_fts', prefix: 'mod_memories', cols: ['title', 'content', 'tags_json'] },
-    { baseTable: 'mod_knowledge_nodes', ftsTable: 'mod_knowledge_fts', prefix: 'mod_knowledge', cols: ['title', 'body', 'slug'] },
-    { baseTable: 'mod_emails', ftsTable: 'mod_emails_fts', prefix: 'mod_emails', cols: ['body'] },
-    { baseTable: 'mod_email_text_pieces', ftsTable: 'mod_email_text_pieces_fts', prefix: 'mod_email_text_pieces', cols: ['text'] },
-  ];
-  for (const spec of externalFtsSpecs) {
-    if (!sqlTableExists(db, spec.baseTable)) continue;
-    const colList = spec.cols.join(', ');
-    const newVals = spec.cols.map((c) => `new.${c}`).join(', ');
-    const oldVals = spec.cols.map((c) => `old.${c}`).join(', ');
-    runStatements(db, `
-      DROP TRIGGER IF EXISTS ${spec.prefix}_ai;
-      DROP TRIGGER IF EXISTS ${spec.prefix}_ad;
-      DROP TRIGGER IF EXISTS ${spec.prefix}_au;
-    `);
-    recreateFts5VirtualTable(
-      db,
-      spec.ftsTable,
-      `${colList}, content='${spec.baseTable}', content_rowid='rowid'`,
-      existingFtsDdlByName,
-    );
-    runStatements(db, `
-      CREATE TRIGGER ${spec.prefix}_ai AFTER INSERT ON ${spec.baseTable} BEGIN INSERT INTO ${spec.ftsTable}(rowid, ${colList}) VALUES (new.rowid, ${newVals}); END;
-      CREATE TRIGGER ${spec.prefix}_ad AFTER DELETE ON ${spec.baseTable} BEGIN INSERT INTO ${spec.ftsTable}(${spec.ftsTable}, rowid, ${colList}) VALUES ('delete', old.rowid, ${oldVals}); END;
-      CREATE TRIGGER ${spec.prefix}_au AFTER UPDATE OF ${colList} ON ${spec.baseTable} BEGIN
-        INSERT INTO ${spec.ftsTable}(${spec.ftsTable}, rowid, ${colList}) VALUES ('delete', old.rowid, ${oldVals});
-        INSERT INTO ${spec.ftsTable}(rowid, ${colList}) VALUES (new.rowid, ${newVals});
-      END;
-      INSERT INTO ${spec.ftsTable}(${spec.ftsTable}) VALUES ('rebuild');
-    `);
-    rebuiltFtsTables.push(spec.ftsTable);
-  }
+/** An index of the words in the columns of a table, which three triggers keep up. */
+interface WordIndex {
+  readonly baseTable: string;
+  readonly ftsTable: string;
+  /** What the names of the triggers begin with. */
+  readonly prefix: string;
+  readonly cols: readonly string[];
+}
 
-  return { droppedVec0Tables, rebuiltFtsTables };
+const WORD_INDEXES: readonly WordIndex[] = [
+  { baseTable: 'mod_memories', ftsTable: 'mod_memories_fts', prefix: 'mod_memories', cols: ['title', 'content', 'tags_json'] },
+  { baseTable: 'mod_knowledge_nodes', ftsTable: 'mod_knowledge_fts', prefix: 'mod_knowledge', cols: ['title', 'body', 'slug'] },
+  { baseTable: 'mod_emails', ftsTable: 'mod_emails_fts', prefix: 'mod_emails', cols: ['body'] },
+  { baseTable: 'mod_email_text_pieces', ftsTable: 'mod_email_text_pieces_fts', prefix: 'mod_email_text_pieces', cols: ['text'] },
+];
+
+/** Whether an index can stay as it came: it is kept up, and has the rows of its table under the same numbers. See `isMessageIndexWhole`. */
+function isIndexWhole(db: Database, { baseTable, ftsTable, prefix }: WordIndex): boolean {
+  const { there } = db.query<{ there: number }, string[]>('SELECT COUNT(*) AS there FROM sqlite_master WHERE name IN (?, ?, ?, ?, ?)')
+    .get(ftsTable, `${ftsTable}_docsize`, `${prefix}_ai`, `${prefix}_ad`, `${prefix}_au`)!;
+  return there === 5 && db.query(`
+    SELECT 1 FROM (SELECT id FROM ${ftsTable}_docsize EXCEPT SELECT rowid FROM ${baseTable})
+    UNION ALL SELECT 1 FROM (SELECT rowid FROM ${baseTable} EXCEPT SELECT id FROM ${ftsTable}_docsize) LIMIT 1
+  `).get() === null;
+}
+
+function renewIndex(db: Database, { baseTable, ftsTable, prefix, cols }: WordIndex): void {
+  const colList = cols.join(', ');
+  const newVals = cols.map((c) => `new.${c}`).join(', ');
+  const oldVals = cols.map((c) => `old.${c}`).join(', ');
+  const former = db.query<{ sql: string | null }, [string]>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(ftsTable)?.sql ?? '';
+  runStatements(db, `
+    DROP TRIGGER IF EXISTS ${prefix}_ai;
+    DROP TRIGGER IF EXISTS ${prefix}_ad;
+    DROP TRIGGER IF EXISTS ${prefix}_au;
+    DROP TABLE IF EXISTS ${ftsTable};
+  `);
+  db.exec(/^\s*CREATE\s+VIRTUAL\s+TABLE\b.*\bUSING\s+fts5\b/is.test(former)
+    ? former
+    : `CREATE VIRTUAL TABLE ${ftsTable} USING fts5(${colList}, content='${baseTable}', content_rowid='rowid')`);
+  runStatements(db, `
+    CREATE TRIGGER ${prefix}_ai AFTER INSERT ON ${baseTable} BEGIN INSERT INTO ${ftsTable}(rowid, ${colList}) VALUES (new.rowid, ${newVals}); END;
+    CREATE TRIGGER ${prefix}_ad AFTER DELETE ON ${baseTable} BEGIN INSERT INTO ${ftsTable}(${ftsTable}, rowid, ${colList}) VALUES ('delete', old.rowid, ${oldVals}); END;
+    CREATE TRIGGER ${prefix}_au AFTER UPDATE OF ${colList} ON ${baseTable} BEGIN
+      INSERT INTO ${ftsTable}(${ftsTable}, rowid, ${colList}) VALUES ('delete', old.rowid, ${oldVals});
+      INSERT INTO ${ftsTable}(rowid, ${colList}) VALUES (new.rowid, ${newVals});
+    END;
+    INSERT INTO ${ftsTable}(${ftsTable}) VALUES ('rebuild');
+  `);
+}
+
+/**
+ * Makes the indexes for searches anew, all of them or those that can't stay as they came. That takes many times as long as
+ * everything else. Gives their names.
+ */
+function renewIndexes(db: Database, which: 'all' | 'incomplete', onProgress: BackupProgress | undefined): readonly string[] {
+  const renewed: string[] = [];
+  const step = 'Making the index for searches';
+  if (sqlTableExists(db, 'messages') && (which === 'all' || !isMessageIndexWhole(db))) {
+    renewMessageIndex(db, (done, all) => onProgress?.(step, done, all, 'messages'));
+    renewed.push('messages_fts');
+  }
+  for (const index of WORD_INDEXES) {
+    if (!sqlTableExists(db, index.baseTable) || (which === 'incomplete' && isIndexWhole(db, index))) continue;
+    onProgress?.(step);
+    renewIndex(db, index);
+    renewed.push(index.ftsTable);
+  }
+  return renewed;
 }
 
 export interface Snapshot {
@@ -369,7 +374,7 @@ export function sizeOfSnapshot(source: string): number {
 }
 
 /** Copies a database in one go, also while it is in use, and settles in the copy what was going on. Gives what was put on hold. */
-export function snapshotDatabase({ source, target, isMain, isInUse, now }: Snapshot): number {
+export function snapshotDatabase({ source, target, isMain, isInUse, now }: Snapshot, onProgress?: BackupProgress): number {
   const from = new Database(source);
   try {
     from.exec('PRAGMA busy_timeout = 5000;');
@@ -381,30 +386,27 @@ export function snapshotDatabase({ source, target, isMain, isInUse, now }: Snaps
   try { chmodSync(target, 0o600); } catch { /* ignore */ }
   const db = new Database(target);
   try {
-    // It is only there until it is in the backup.
-    runStatements(db, 'PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF;');
+    runStatements(db, NOBODY_HAS_IT_YET);
     let quarantined = 0;
-    if (isMain) {
-      db.transaction(() => {
-        quarantined = quarantineOutboxInDb(db, OUTBOX_EXPORT_QUARANTINE_ERROR);
-        noteCutOffSessions(db, now);
-        settleInFlightStateInDb(db, now);
-        if (isInUse) forgetChatQueues(db);
-      })();
+    const settle = db.transaction(() => {
+      quarantined = quarantineOutboxInDb(db, OUTBOX_EXPORT_QUARANTINE_ERROR);
+      noteCutOffSessions(db, now);
+      settleInFlightStateInDb(db, now);
+      if (isInUse) forgetChatQueues(db);
+    });
+    const settleAndVerify = (): void => {
+      if (isMain) settle();
+      verifySqliteIntegrity(db, `the copy of "${source}"`);
+    };
+    try {
+      settleAndVerify();
+    } catch (err) {
+      if (!isMain) throw err;
+      // All the data may be there and only an index for searches be damaged. The copy gets new ones then.
+      try { renewIndexes(db, 'all', onProgress); } catch { throw err; }
+      settleAndVerify();
     }
-    verifySqliteIntegrity(db, `the copy of "${source}"`);
     return quarantined;
-  } finally {
-    db.close();
-  }
-}
-
-/** Throws when a database that is about to come in is damaged. */
-export function checkDatabaseIsWhole(path: string, name: string): void {
-  const db = new Database(path);
-  try {
-    runStatements(db, 'PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE;');
-    verifySqliteIntegrity(db, name);
   } finally {
     db.close();
   }
@@ -428,12 +430,14 @@ function forgetTheHost(db: Database, nodeId: string): { readonly isRotated: bool
   return { isRotated, cleared };
 }
 
-/** Makes an imported `goodvibes.db` ready for this computer. */
-export function prepareMainDatabase(path: string, isClone: boolean, now: number): PreparedMainDatabase {
+/**
+ * Makes an imported `goodvibes.db` ready for this computer. It is not checked: `snapshotDatabase` has checked it all when it went
+ * into the backup, nothing in a backup changes unnoticed, and with a large one that would take longer than everything else here.
+ */
+export function prepareMainDatabase(path: string, isClone: boolean, now: number, onProgress?: BackupProgress): PreparedMainDatabase {
   const db = new Database(path);
   try {
-    runStatements(db, 'PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE;');
-    verifySqliteIntegrity(db, 'goodvibes.db');
+    runStatements(db, NOBODY_HAS_IT_YET);
     const newRuntimeEpoch = bumpRuntimeEpochInDb(db, now);
     const outboxQuarantined = quarantineOutboxInDb(db, OUTBOX_IMPORT_QUARANTINE_ERROR);
     noteCutOffSessions(db, now);
@@ -441,10 +445,10 @@ export function prepareMainDatabase(path: string, isClone: boolean, now: number)
     settleInFlightStateInDb(db, now);
     if (isClone) forgetChatQueues(db);
     else holdChatQueues(db);
-    const { droppedVec0Tables, rebuiltFtsTables } = dropVec0AndRebuildFtsForPortability(db);
+    const droppedVec0Tables = dropVectorTables(db);
+    const rebuiltFtsTables = renewIndexes(db, 'incomplete', onProgress);
     const nodeId = randomUUID();
     const { isRotated, cleared } = isClone ? forgetTheHost(db, nodeId) : { isRotated: false, cleared: [] };
-    verifySqliteIntegrity(db, 'goodvibes.db post-import');
     return {
       newRuntimeEpoch, outboxQuarantined, droppedVec0Tables, rebuiltFtsTables,
       ...(isRotated ? { rotatedClusterNodeId: nodeId } : {}),
@@ -459,7 +463,7 @@ export function prepareMainDatabase(path: string, isClone: boolean, now: number)
 export function prepareKeptMainDatabase(path: string, isClone: boolean, now: number): void {
   const db = new Database(path);
   try {
-    runStatements(db, 'PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE;');
+    runStatements(db, NOBODY_HAS_IT_YET);
     // Every row that is listed has to stay.
     quarantineOutboxInDb(db, OUTBOX_IMPORT_QUARANTINE_ERROR, false);
     settleInFlightStateInDb(db, now);

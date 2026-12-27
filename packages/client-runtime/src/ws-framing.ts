@@ -152,16 +152,11 @@ export function areRoutesEquivalent(a: ClientRoute | null, b: ClientRoute | null
     && ar.handshakeTimeoutMs === br.handshakeTimeoutMs;
 }
 
-/** A message whose JSON comes in `pieces`, as chunks. */
+/** A message whose JSON comes in `pieces`, as chunks. Whether it is too long is for the service to say, which answers the call. */
 function* chunksOf(pieces: Iterable<string>): Generator<string> {
   const id = `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
   let index = 0;
-  let chars = 0;
   for (const { data, final } of cutAnew(pieces, () => WEBSOCKET_CHUNK_CHARS)) {
-    chars += data.length;
-    if (chars > WEBSOCKET_MAX_MESSAGE_CHARS) {
-      throw new Error(`This is too long to be sent: a message to the service can have ${WEBSOCKET_MAX_MESSAGE_CHARS.toLocaleString('en-US')} characters at most.`);
-    }
     yield JSON.stringify({ type: 'chunk', id, index, final, data });
     index += 1;
   }
@@ -194,10 +189,7 @@ export class SocketSender {
     this.isSending = true;
     for (let next = this.waiting.shift(); next; next = this.waiting.shift()) {
       try {
-        // One that is too long is known before any of it is sent.
-        const made: string[] = [];
-        await inSteps(next.parts, (part) => { made.push(part); });
-        await inSteps(made, (part) => {
+        await inSteps(next.parts, (part) => {
           if (this.ws.readyState !== WS_READY_STATE_OPEN) throw new NotReachedError();
           this.ws.send(part);
         });

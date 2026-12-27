@@ -37,6 +37,7 @@ import {
   PLUGIN_WORKER_SYNC_PAYLOAD_BYTES,
   type AsyncHostCallPayload,
   type MainToWorkerMessage,
+  type PluginWorkerLogLine,
   type SentByThread,
   type SerializedTierRefusal,
   type SyncBridgeOp,
@@ -64,7 +65,39 @@ function resolveWorkerWorkspaceRoot(): string | undefined {
   return undefined;
 }
 
+/** How long the lines of a log are collected, and how many of them go out one by one in that time. */
+const LOG_BUNDLE_MS = 50;
+const LOG_LINES_AT_ONCE = 100;
+let collectingSince = -Infinity;
+let sentAtOnce = 0;
+let logLines: PluginWorkerLogLine[] = [];
+
+function giveLogLines(): void {
+  if (logLines.length === 0) return;
+  const lines = logLines;
+  logLines = [];
+  post({ type: 'host-log', lines });
+}
+
+/** A line goes out at once, so that it is there whatever the script does next. Of a script that writes without end, a message each would keep the service busy: those go together. */
+function giveLogLine(line: PluginWorkerLogLine): void {
+  const now = performance.now();
+  if (now - collectingSince >= LOG_BUNDLE_MS) {
+    giveLogLines();
+    collectingSince = now;
+    sentAtOnce = 0;
+  }
+  if (sentAtOnce < LOG_LINES_AT_ONCE) {
+    sentAtOnce += 1;
+    post({ type: 'host-log', lines: [line] });
+  } else if (logLines.push(line) === 1) {
+    setImmediate(giveLogLines);
+  }
+}
+
 function post(msg: WorkerToMainMessage, handedOver: ArrayBuffer[] = []): void {
+  // What the script wrote before this is in the log before it
+  if (msg.type !== 'host-log') giveLogLines();
   const given = toScriptValue(msg) as WorkerToMainMessage;
   // It is a copy only when there are some.
   self.postMessage({ msg: given, hasBigInts: given !== msg } satisfies SentByThread, handedOver);
@@ -286,9 +319,7 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
 
     const opts = msg.options;
     const hostCallbacks: BridgedPluginHostCallbacks = {
-      log: (level, text) => {
-        post({ type: 'host-log', level, msg: text });
-      },
+      log: (level, text) => giveLogLine({ level, text }),
       getConfig: (key) => callMainSync({ op: 'getConfig', key }),
       ...(opts.hasHostFsRead
         ? {

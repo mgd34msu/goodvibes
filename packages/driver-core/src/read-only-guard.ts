@@ -1,7 +1,7 @@
 import { homedir } from 'node:os';
 import { isAbsolute, resolve, sep } from 'node:path';
 import { normalizeCandidatePath, walkInput } from '@goodvibes/policy';
-import { foldCase, isCaseInsensitivePlatform, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { foldCase, isCaseInsensitivePlatform, resolvePathThroughSymlinks, withSlashes } from '@goodvibes/sandbox';
 
 function joinRawBindPath(baseDir: string, rawPath: string): string {
   if (!rawPath) return baseDir;
@@ -25,9 +25,8 @@ function canonicalizeBindRootBestEffort(rawPath: string, baseDir?: string): stri
 }
 
 function normalizeBindCompare(p: string): string {
-  const norm = p.length > 1 ? p.replace(/[\\/]+$/, '') : p;
-  const fwd = norm.replaceAll('\\', '/');
-  return isCaseInsensitivePlatform() ? foldCase(fwd) : fwd;
+  const norm = p.length > 1 ? withSlashes(p).replace(/\/+$/, '') : p;
+  return isCaseInsensitivePlatform() ? foldCase(norm) : norm;
 }
 
 function isBindPathAtOrInside(rootPath: string, candidatePath: string): boolean {

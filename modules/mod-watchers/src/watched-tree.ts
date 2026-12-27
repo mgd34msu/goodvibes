@@ -2,10 +2,10 @@
  * A watched folder with everything in it, or one watched file. Work that may take long is done in steps, so that neither
  * the service nor another watcher waits for a large folder.
  */
-import { readdirSync, realpathSync, statSync, type Stats } from 'node:fs';
+import { readdirSync, statSync, type Stats } from 'node:fs';
 import { sep } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
-import { isRefused, Pace, rest } from '@goodvibes/sandbox';
+import { isRefused, Pace, realPath, rest } from '@goodvibes/sandbox';
 import { contentOf, hashOf, LARGEST_READ, lookAt, sizeAndTime } from './file-content.ts';
 import { folderId, type FolderWatches } from './folder-watches.ts';
 
@@ -459,7 +459,7 @@ export class WatchedTree {
   private leadsSomewhere(path: string, isMatch: boolean): boolean {
     try {
       const target = statSync(path);
-      if (this.setup.only === undefined && this.root && realpathSync(path).startsWith(`${this.root.dir}${sep}`)) return false;
+      if (this.setup.only === undefined && this.root && realPath(path).startsWith(`${this.root.dir}${sep}`)) return false;
       return isMatch || (this.setup.isRecursive && target.isDirectory());
     } catch {
       return false;

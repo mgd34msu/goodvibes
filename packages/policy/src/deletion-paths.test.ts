@@ -9,6 +9,7 @@ const project = realpathSync(mkdtempSync(join(tmpdir(), 'gv-deletions-')));
 mkdirSync(join(project, 'app'));
 mkdirSync(join(project, 'real'));
 symlinkSync(join(project, 'real'), join(project, 'link'));
+symlinkSync(homedir(), join(project, 'to\\home'));
 
 const judge = (gate: PolicyGate, command: string, mode: PermissionMode) => gate.evaluate({
   sessionId: 's', workspaceRoot: project, toolName: 'exec', riskClass: 'exec', summary: command, command, rawInput: { command }, mode, turnInputParty: { party: 'owner' },
@@ -62,5 +63,11 @@ describe('a deletion names the actual path', () => {
       expect(decision.action, command).toBe('allow');
       expect(decision).not.toHaveProperty('deletes');
     }
+  });
+
+  test('a link with a backslash in its name leads where it leads', async () => {
+    const gate = new PolicyGate();
+    expect(await judge(gate, "rm -rf 'to\\home/'", 'yolo')).toMatchObject({ action: 'deny' });
+    expect(await judge(gate, "rm 'to\\home/x'", 'just-vibes')).toMatchObject({ action: 'allow', deletes: [join(realpathSync(homedir()), 'x')] });
   });
 });

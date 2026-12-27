@@ -36,8 +36,6 @@ interface Results {
     readonly floor: number | null;
     readonly belowFloor: boolean;
   }>;
-  readonly truncated?: boolean | undefined;
-  readonly entryLimit?: number | undefined;
 }
 
 type Finding = 'ece-high' | 'brier-high' | 'accuracy-below-floor' | 'rolling-accuracy-drop' | 'model-alias-shift';
@@ -60,17 +58,14 @@ interface Limit {
 interface Volume {
   readonly alert:
     | { readonly kind: 'budget-exceeded'; readonly breaches: ReadonlyArray<{ readonly budget: string; readonly actual: number; readonly maximum: number }> }
-    | { readonly kind: 'incomplete-window'; readonly limit: number }
     | { readonly kind: 'unavailable' }
     | { readonly kind: 'recovered' };
-  readonly settings: { readonly enabled: boolean; readonly budgets: readonly Limit[]; readonly windowMs: number; readonly limit: number };
+  readonly settings: { readonly enabled: boolean; readonly budgets: readonly Limit[]; readonly windowMs: number };
 }
 
 const WEEK_HOURS = 168;
 const LAST_DECISIONS = 100;
 const HOUR_MS = 3_600_000;
-/** The service counts no more than that. */
-const MOST_COUNTED = 100_000;
 const SMALL = { fontSize: 12 } as const;
 const NUMBER = { textAlign: 'right', fontWeight: 400, whiteSpace: 'nowrap', paddingLeft: 10 } as const;
 
@@ -93,7 +88,6 @@ function volumeLine({ alert, settings: { enabled, budgets, windowMs } }: Volume)
   if (!enabled || budgets.length === 0) return undefined;
   switch (alert.kind) {
     case 'budget-exceeded': return `Too many: ${alert.breaches.map(({ budget, actual, maximum }) => `${budget} ${actual} of at most ${maximum}`).join(', ')}.`;
-    case 'incomplete-window': return `More than ${alert.limit.toLocaleString()} decisions in this time, too many to count them all.`;
     case 'unavailable': return 'The decisions could not be counted.';
     case 'recovered': return `Within your limit in the last ${hoursOf(windowMs / HOUR_MS)}.`;
   }
@@ -185,9 +179,7 @@ function ResultTable({ results, changes }: { readonly results: Results; readonly
   return (
     <div className="gv-long-list" style={{ maxHeight: 320 }}>
       <table style={{ width: '100%', borderCollapse: 'collapse', ...SMALL }}>
-        <caption className="gv-muted" style={{ textAlign: 'left' }}>
-          The last 7 days{results.truncated ? `, of them only the last ${results.entryLimit?.toLocaleString() ?? ''} decisions` : ''}
-        </caption>
+        <caption className="gv-muted" style={{ textAlign: 'left' }}>The last 7 days</caption>
         <thead>
           <tr className="gv-muted">
             <th scope="col" style={{ textAlign: 'left', fontWeight: 400 }}>Decision</th>
@@ -227,7 +219,7 @@ function VolumeLimit({ client, call, isConnected, volume, onSaved, onNotify }: {
   readonly onSaved: () => void;
   readonly onNotify: Notify;
 }) {
-  const { enabled, budgets, windowMs, limit } = volume.settings;
+  const { enabled, budgets, windowMs } = volume.settings;
   const forAll = budgets.find(isForAll);
   const others = budgets.filter((one) => one !== forAll);
   /** What is typed; as it is stored while that is missing. */
@@ -282,7 +274,6 @@ function VolumeLimit({ client, call, isConnected, volume, onSaved, onNotify }: {
             enabled: (maximum !== undefined && maximum !== forAll?.maximum) || (enabled && (maximum !== undefined || others.length > 0)),
             budgets: [...others, ...(maximum === undefined ? [] : [{ name: forAll?.name ?? 'All decisions', scope: 'total', kind: 'decisions', maximum }])],
             windowMs: Math.round(hoursNow * HOUR_MS),
-            limit: Math.min(MOST_COUNTED, Math.max(limit, (maximum ?? 0) + 1)),
           }, maximum === undefined ? 'Saved. There is no limit.' : `Saved. You are told when there are more than ${maximum.toLocaleString()} in ${hoursNow === 1 ? 'one hour' : hoursOf(hoursNow)}.`);
         }}
       >

@@ -1118,13 +1118,6 @@ export function populateOptInCatalog(deps: {
           about: 'decisions',
           requiredAnyScopes: ['admin'],
         });
-      } else if (alert.kind === 'incomplete-window') {
-        channelBridge.dispatchScopedPush({
-          title: 'Not all decisions could be counted',
-          body: `There were more than ${alert.limit}, so it can't be said whether they are more than you set.`,
-          about: 'decisions',
-          requiredAnyScopes: ['admin'],
-        });
       } else if (alert.kind === 'unavailable') {
         channelBridge.dispatchScopedPush({
           title: 'The decisions could not be counted',

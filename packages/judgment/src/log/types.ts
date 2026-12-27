@@ -126,6 +126,8 @@ export interface DecisionQuery {
   /** Entries where at least one reading has this outcome. */
   readonly outcome?: 'act' | 'confirm' | 'escalate';
   readonly status?: DecisionEntry['status'];
+  /** Only what follows this entry, newest first: with the last one of a page the next page is read. */
+  readonly after?: { readonly id: string; readonly at: string };
   /** Newest first; default 1000. */
   readonly limit?: number;
 }
@@ -134,6 +136,7 @@ export interface DecisionQuery {
  * It contains no questions, answers, error text, attempt details or notes. */
 export interface DecisionVolumeEntry {
   readonly id: DecisionId;
+  readonly at: IsoTime;
   readonly context: Pick<DecisionContext, 'battery' | 'site'>;
   readonly volume: {
     readonly logicalRequestId?: string;

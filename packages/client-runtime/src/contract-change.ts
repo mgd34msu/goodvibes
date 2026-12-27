@@ -135,7 +135,10 @@ export interface CriterionDraft {
   readonly isDropped: boolean;
 }
 
-export interface ContractChange {
+/** What a contract is called, and what is to be reached. */
+export type ContractAbout = Pick<ChangeableContract, 'title' | 'goal'>;
+
+export interface ContractChange extends Partial<ContractAbout> {
   readonly instruction: string;
   readonly add: readonly string[];
   readonly reword: Readonly<Record<string, string>>;
@@ -157,8 +160,8 @@ export function contractRounds({ fixRounds, maxFixRounds }: Pick<ChangeableContr
   return `${fixRounds} of ${maxFixRounds} rounds used`;
 }
 
-/** What saving changes. One without words is dropped. */
-export function contractChange(contract: ChangeableContract, draft: readonly CriterionDraft[]): ContractChange & {
+/** What saving changes. A criterion without words is dropped. */
+export function contractChange(contract: ChangeableContract, draft: readonly CriterionDraft[], about: ContractAbout = contract): ContractChange & {
   readonly isEmpty: boolean;
   readonly problem?: string | undefined;
 } {
@@ -176,12 +179,71 @@ export function contractChange(contract: ChangeableContract, draft: readonly Cri
     Object.keys(reword).length > 0 ? `reworded ${Object.keys(reword).length}` : '',
     dropIds.length > 0 ? `dropped ${dropIds.length}` : '',
   ].filter(Boolean);
+  const title = about.title.trim();
+  const goal = about.goal.trim();
+  const isRenamed = title !== contract.title.trim();
+  const hasOtherGoal = goal !== contract.goal.trim();
+  const changed = [
+    isRenamed ? 'another title' : '',
+    hasOtherGoal ? 'another goal' : '',
+    parts.length > 0 ? `criteria: ${parts.join(', ')}` : '',
+  ].filter(Boolean).join('; ');
+  const problem = !title ? 'The title is still empty.'
+    : !goal ? 'Say what is to be reached.'
+      : kept.length === 0 && contract.structuredCriteria.length > 0 ? 'Keep or add at least one criterion.' : undefined;
   return {
-    instruction: parts.length > 0 ? `Criteria: ${parts.join(', ')}` : 'New rounds, with the same criteria',
+    instruction: changed ? `${changed.charAt(0).toUpperCase()}${changed.slice(1)}` : 'New rounds, with the same criteria',
+    ...(isRenamed ? { title } : {}),
+    ...(hasOtherGoal ? { goal } : {}),
     add,
     reword,
     dropIds,
-    isEmpty: parts.length === 0,
-    ...(kept.length === 0 && contract.structuredCriteria.length > 0 ? { problem: 'Keep or add at least one criterion.' } : {}),
+    isEmpty: !changed,
+    ...(problem ? { problem } : {}),
   };
 }
+
+/** Nothing more is done with a contract that is over. */
+export const isContractOver = ({ status }: Pick<ChangeableContract, 'status'>): boolean => status === 'completed' || status === 'cancelled';
+
+/** What is asked before a contract is cancelled or deleted. */
+export function aboutEnding(contract: Pick<ChangeableContract, 'title' | 'status'>, how: 'cancel' | 'delete'): string {
+  const { title } = contract;
+  if (how === 'cancel') return `Cancel "${title}"? Its attempts at work are stopped, and it can't be run or changed any more. Their chats stay.`;
+  return `Delete "${title}" with its tasks and attempts? ${isContractOver(contract) ? 'The chats of its attempts stay.' : 'Those at work are stopped. Their chats stay.'}`;
+}
+
+/** How far a task is. You say so yourself, no attempt does. */
+export const TASK_STATES = ['pending', 'running', 'completed', 'failed', 'skipped'] as const;
+
+export interface ContractTask {
+  readonly id: string;
+  readonly contractId: string;
+  readonly title: string;
+  /** The tasks it comes after. */
+  readonly dependsOn: readonly string[];
+  readonly status: string;
+}
+
+/** The tasks that one can come after: not itself, and none that waits for it. Those it comes after already stay among them. */
+export function possibleBefore(tasks: readonly ContractTask[], { id, dependsOn }: Pick<ContractTask, 'id' | 'dependsOn'>): readonly ContractTask[] {
+  const waiting = new Set([id]);
+  for (let size = 0; size < waiting.size;) {
+    size = waiting.size;
+    for (const task of tasks) if (task.dependsOn.some((one) => waiting.has(one))) waiting.add(task.id);
+  }
+  return tasks.filter((task) => !waiting.has(task.id) || (dependsOn.includes(task.id) && task.id !== id));
+}
+
+/** The titles of the tasks that one comes after. */
+export const titlesBefore = (tasks: readonly ContractTask[], { dependsOn }: Pick<ContractTask, 'dependsOn'>): string =>
+  tasks.filter(({ id }) => dependsOn.includes(id)).map(({ title }) => title).join(', ');
+
+/** What is asked before a task is deleted. */
+export function aboutDeletingTask(tasks: readonly ContractTask[], { id, title }: Pick<ContractTask, 'id' | 'title'>): string {
+  const waiting = tasks.filter(({ dependsOn }) => dependsOn.includes(id)).map((task) => `"${task.title}"`);
+  return `Delete "${title}"?${waiting.length > 0 ? ` ${waiting.join(', ')} will no longer wait for it.` : ''}`;
+}
+
+/** What to say when the service changed nothing on a task. */
+export const TASK_NOT_CHANGED = 'Nothing was changed. The task was deleted, or its contract is over.';

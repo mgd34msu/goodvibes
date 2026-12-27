@@ -2,6 +2,8 @@ import { useState } from 'react';
 import { classifyTurnFailure } from '@goodvibes/client-runtime/turn-failure';
 import { AlertTriangle, ChevronDown, ChevronRight, Cpu, KeyRound, RefreshCw, Settings } from 'lucide-react';
 
+const SETTINGS_LABELS = { connection: 'Connection Settings', agents: 'Agent Settings', permissions: 'Permission Settings' };
+
 export function TurnFailureRow(props: {
   readonly errorText: string;
   readonly retrying?: boolean | undefined;
@@ -43,7 +45,7 @@ export function TurnFailureRow(props: {
             className="gv-btn"
             onClick={() => onOpenSettings(classified.settings === 'permissions' ? 'permissions' : 'providers')}
           >
-            <Settings size={12} /> {classified.settings === 'permissions' ? 'Permission Settings' : 'Connection Settings'}
+            <Settings size={12} /> {SETTINGS_LABELS[classified.settings]}
           </button>
         )}
         <button type="button" className="gv-btn" onClick={() => setShowDetail((v) => !v)}>

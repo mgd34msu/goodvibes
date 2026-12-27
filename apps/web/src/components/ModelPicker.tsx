@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronRight, Clock, Cpu, Pin, Search, Sparkles, X } from 'lucide-react';
 import {
-  detailsNotice, isModelMeant, listNotices, rankModels, rankProviders, whyNotDone, whyNotLoaded, type GoodVibesClient, type ModelLists,
+  detailsNotice, isModelMeant, listNotices, providersWithoutList, rankModels, rankProviders, whyNotDone, whyNotLoaded, type GoodVibesClient, type ModelLists,
 } from '@goodvibes/client-runtime';
 import { REASONING_EFFORTS, type ReasoningEffort } from '@goodvibes/contracts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
@@ -33,8 +33,16 @@ export interface ProviderCatalogEntry {
   readonly accountModelsOnly?: boolean | undefined;
 }
 
+interface CatalogModel {
+  readonly id: string;
+  readonly provider: string;
+  readonly releaseDate?: string | undefined;
+  /** Its provider is set up; one of several providers needs two that are. */
+  readonly available?: boolean | undefined;
+}
+
 interface CatalogAnswer extends ModelLists {
-  readonly models: ReadonlyArray<{ readonly id: string; readonly provider: string; readonly releaseDate?: string | undefined }>;
+  readonly models: readonly CatalogModel[];
   readonly stale?: boolean | undefined;
 }
 
@@ -91,7 +99,7 @@ export function ModelPicker(props: {
   const [selectedProviderId, setSelectedProviderId] = useState<string | null>(null);
   const [customModel, setCustomModel] = useState('');
   const [catalogByProvider, setCatalogByProvider] = useState<Record<string, string[]>>({});
-  const [releaseDates, setReleaseDates] = useState<ReadonlyMap<string, string | undefined>>(new Map());
+  const [details, setDetails] = useState<ReadonlyMap<string, CatalogModel>>(new Map());
   /** Asked for with a press. */
   const [discovering, setDiscovering] = useState(false);
   /** Whether the service has said what it knows, so that "there is none" is true. */
@@ -130,7 +138,7 @@ export function ModelPicker(props: {
       grouped[pid] = arr;
     }
     setCatalogByProvider(grouped);
-    setReleaseDates(new Map(models.map(({ id, releaseDate }) => [id, releaseDate])));
+    setDetails(new Map(models.map((model) => [model.id, model])));
   }, []);
 
   useEffect(() => {
@@ -237,7 +245,7 @@ export function ModelPicker(props: {
           id: 'multi',
           displayName: 'Several Providers',
           defaultModels: synthModels,
-          configured: true,
+          configured: synthModels.some((id) => details.get(id)?.available),
         }]
       : [];
     const ranked = rankProviders(
@@ -248,8 +256,8 @@ export function ModelPicker(props: {
       })),
       q,
     );
-    return [...synthEntry, ...ranked];
-  }, [providers, catalogByProvider, q]);
+    return [...synthEntry, ...ranked].toSorted((a, b) => Number(b.configured) - Number(a.configured));
+  }, [providers, catalogByProvider, details, q]);
 
   const filteredProviders = useMemo(() => {
     if (!q) return allProviders;
@@ -271,7 +279,7 @@ export function ModelPicker(props: {
   useModalFocusTrap({ open, backdropRef, dialogRef, portalTarget, layer: 'default', onEscape: onClose });
 
   const configuredProviderIds = useMemo(() => {
-    const set = new Set<string>(['multi']);
+    const set = new Set<string>();
     for (const p of providers) {
       if (p.configured) set.add(p.id.toLowerCase());
     }
@@ -325,7 +333,7 @@ export function ModelPicker(props: {
               provider: p.id,
               configured: p.configured,
               subscriptionProvider: subscriptionProviderIds.has(pidLower),
-              releaseDate: releaseDates.get(qualified),
+              releaseDate: details.get(qualified)?.releaseDate,
             });
           }
         }
@@ -349,9 +357,9 @@ export function ModelPicker(props: {
           raw: m,
           name: extractBareWebModelName(activeProvider.id, qualified),
           provider: activeProvider.id,
-          configured: activeProvider.configured,
+          configured: pidLower === 'multi' ? details.get(qualified)?.available : activeProvider.configured,
           subscriptionProvider: subscriptionProviderIds.has(pidLower),
-          releaseDate: releaseDates.get(qualified),
+          releaseDate: details.get(qualified)?.releaseDate,
         };
       }),
       {
@@ -363,7 +371,7 @@ export function ModelPicker(props: {
     activeProvider,
     allProviders,
     catalogByProvider,
-    releaseDates,
+    details,
     pinnedSet,
     recentModels,
     subscriptionProviderIds,
@@ -380,8 +388,16 @@ export function ModelPicker(props: {
 
   if (!open) return null;
 
+  /** Its models are put together from the lists of all the others. */
+  const isOfAll = activeProvider?.id === 'multi';
+  const withoutList = isOfAll ? providersWithoutList(lists).map((id) => {
+    const provider = providers.find((p) => p.id.toLowerCase() === id);
+    return provider ? resolveProviderDisplayName(provider) : id;
+  }) : [];
   /** Which lists are not the ones there are now, and why. */
-  const listNotice = activeProvider && listNotices(lists)[activeProvider.id.toLowerCase()];
+  const listNotice = withoutList.length > 0
+    ? `No list came from ${withoutList.join(', ')}.`
+    : activeProvider && listNotices(lists)[activeProvider.id.toLowerCase()];
   const missing = [problem, !(q && visibleModels.length > 0) && listNotice, !q && detailsNotice(lists)].flatMap((sentence) => sentence || []);
 
   const isAsking = discovering || isReading || !isLoaded;
@@ -506,8 +522,6 @@ export function ModelPicker(props: {
                     if (!reqClient) return;
                     const reqGen = ++discoverGenRef.current;
                     const providerId = activeProvider.id;
-                    // Its models are put together from the lists of all the others.
-                    const isOfAll = providerId === 'multi';
                     const isPast = (): boolean => activeClientRef.current !== reqClient || discoverGenRef.current !== reqGen;
                     setDiscovering(true);
                     setProblem(undefined);
@@ -566,7 +580,7 @@ export function ModelPicker(props: {
               {visibleModels.slice(0, drawn).map((model) => {
                 const qualified = model.includes('/') ? model : `${activeProvider?.id ?? ''}/${model}`;
                 const modelProvider = qualified.includes('/') ? qualified.split('/')[0]!.toLowerCase() : (activeProvider?.id.toLowerCase() ?? '');
-                const isReady = configuredProviderIds.has(modelProvider);
+                const isReady = modelProvider === 'multi' ? details.get(qualified)?.available : configuredProviderIds.has(modelProvider);
                 const isSelected = currentModel === qualified || currentModel === model;
                 const isPinned = pinnedSet.has(qualified);
                 return (
@@ -579,7 +593,7 @@ export function ModelPicker(props: {
                     >
                       <code className="gv-truncate">{qualified}</code>
                       <span className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
-                        {q && isReady && <span className="gv-pill gv-pill-ok">ready</span>}
+                        {(q || isOfAll) && isReady && <span className="gv-pill gv-pill-ok">ready</span>}
                         {isSelected && <Check size={13} className="gv-text-success" />}
                       </span>
                     </button>

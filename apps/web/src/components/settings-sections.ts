@@ -120,6 +120,7 @@ export interface PolicyRuleEntry {
   readonly commandPrefix?: string | undefined;
   readonly pathPrefix?: string | undefined;
   readonly covers?: string | undefined;
+  readonly host?: string | undefined;
 }
 
 export interface NeverRunEntry {

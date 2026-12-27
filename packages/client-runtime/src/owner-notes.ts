@@ -1,0 +1,50 @@
+/** The notes about the person: how the apps load them, add one and take one back. */
+import type { ProgramRpcCall } from './program-models.ts';
+
+/** What a note can be about. */
+export const NOTE_ABOUT = {
+  preferences: 'What you like',
+  work: 'Work',
+  routines: 'Habits',
+  relationships: 'People',
+  addresses: 'Addresses',
+  general: 'Something else',
+} as const;
+
+export type NoteAbout = keyof typeof NOTE_ABOUT;
+
+export interface OwnerNote {
+  readonly id: string;
+  readonly section: NoteAbout;
+  readonly text: string;
+  /** The agent is told an open one with every message, and a closed one never. */
+  readonly disclosure: 'open' | 'closed';
+  readonly createdAt: number;
+}
+
+/** What is typed for a new one. With `auto` it depends on what it is about whether the agent is told. */
+export interface OwnerNoteDraft {
+  readonly section: NoteAbout;
+  readonly text: string;
+  readonly disclosure: OwnerNote['disclosure'] | 'auto';
+}
+
+/** Some of the notes, the newest first, and how many there are in all. */
+export async function loadOwnerNotes(
+  call: ProgramRpcCall,
+  { limit, offset }: { readonly limit: number; readonly offset: number },
+): Promise<{ readonly items: readonly OwnerNote[]; readonly total: number }> {
+  // A service up to 4.5.0 gives no total, and always the newest 200
+  const { notes, total = notes.length } = await call('owner.notes.list', { limit, offset }) as { readonly notes: readonly OwnerNote[]; readonly total?: number };
+  return { items: notes, total };
+}
+
+export async function addOwnerNote(call: ProgramRpcCall, { section, text, disclosure }: OwnerNoteDraft): Promise<OwnerNote> {
+  return await call('owner.notes.add', { section, text: text.trim(), ...(disclosure === 'auto' ? {} : { disclosure }) }) as OwnerNote;
+}
+
+/** Takes back this note, or the last one that was added. The answer is the one that is gone now; nothing when there was none. */
+export async function takeBackOwnerNote(call: ProgramRpcCall, noteId?: string): Promise<string | undefined> {
+  const { undoneId } = await call('owner.undo', noteId === undefined ? {} : { noteId }) as { readonly undoneId: string | null };
+  return undoneId ?? undefined;
+}

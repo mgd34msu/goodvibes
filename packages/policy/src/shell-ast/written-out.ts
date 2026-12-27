@@ -1723,19 +1723,31 @@ class Reader {
           const arg = this.plain(given);
           const [whole, alias = ''] = /^([^=]+)=/.exec(arg) ?? [];
           if (isList(given) || hasPlaces(whole ?? arg)) return this.cleared(name, args, i, world, again);
-          if (whole) world.aliases = world.aliases.with(alias, given.slice(whole.length));
+          // In a script not every shell puts it in, and none does on the same line.
+          if (whole) world.aliases = world.aliases.with(alias, this.texts.either(this.texts.meeting(), [given.slice(whole.length), UNSET]));
         }
+        return world;
+      }
+      case 'unalias': {
+        const open = args.findIndex(hasPlaces);
+        if (open >= 0) return this.cleared(name, args, open, world, again);
+        for (const arg of args) world.aliases = world.aliases.with(arg, undefined);
         return world;
       }
       case 'unset': {
         const open = args.findIndex(hasPlaces);
         if (open >= 0) return this.cleared(name, args, open, world, again);
-        const isFunction = args[0] === '-f';
-        const isItself = args[0]?.startsWith('-') && args[0].includes('n');
+        const options = args.filter((each) => each.startsWith('-')).join('');
         for (const arg of args.filter((each) => !each.startsWith('-'))) {
-          if (isFunction) world.functions = world.functions.with(arg, undefined);
-          else if (isItself) this.endReference(arg, world, true);
-          else if (NAME_RE.test(arg)) this.takeAway(world, this.nameOf(world, arg, true));
+          if (options.includes('f')) world.functions = world.functions.with(arg, undefined);
+          else if (options.includes('n')) this.endReference(arg, world, true);
+          else if (NAME_RE.test(arg)) {
+            const body = options.includes('v') ? undefined : world.functions.get(arg);
+            // Where there is no variable of that name it takes away the function.
+            const value = body === undefined || world.variables.get(arg)?.items.size === 0 ? UNSET : this.get(world, arg) ?? UNSET;
+            if (body !== undefined) world.functions = world.functions.with(arg, orNothing(this.texts.mapped(value, world.ways, (each) => (each === UNSET ? UNSET : body))));
+            this.takeAway(world, this.nameOf(world, arg, true));
+          }
         }
         return world;
       }

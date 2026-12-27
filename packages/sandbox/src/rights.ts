@@ -1,8 +1,8 @@
-import { chmodSync, closeSync, constants, lchmodSync, lstatSync, openSync, readlinkSync, type Stats } from 'node:fs';
+import { closeSync, constants, lchmodSync, lstatSync, openSync, readlinkSync, type Stats } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { removeTreeSync } from './fs-safety.ts';
-import { openFolder } from './held-folder.ts';
+import { openFolder, setWholeMode } from './held-folder.ts';
 
 /**
  * A command can take its own rights on a folder away (`chmod 000 .git`), and they are GoodVibes' rights as well. What
@@ -49,7 +49,7 @@ export function setMode(path: string, mode: number): void {
   const fd = openSync(path, PLACE | (constants.O_NOFOLLOW ?? 0));
   try {
     // A link on the way would have led elsewhere.
-    if (readlinkSync(`/proc/self/fd/${fd}`) === withoutHandle(path)) chmodSync(`/proc/self/fd/${fd}`, mode);
+    if (readlinkSync(`/proc/self/fd/${fd}`) === withoutHandle(path)) setWholeMode(`/proc/self/fd/${fd}`, mode);
   } finally {
     closeSync(fd);
   }

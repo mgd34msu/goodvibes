@@ -1,6 +1,7 @@
 import {
   accessSync,
   chmodSync,
+  chownSync,
   closeSync,
   constants,
   futimesSync,
@@ -28,7 +29,7 @@ import { type DiskTime, GitLinks } from './git-links.ts';
 import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy, SHOWN_AT, type AfterLook } from './git-settings.ts';
 import { GitSteps, STEPS } from './git-steps.ts';
-import { openOrMakeFolder } from './held-folder.ts';
+import { GIVES_GROUP, openOrMakeFolder, setWholeMode } from './held-folder.ts';
 import { HelperQuestions } from './helper-questions.ts';
 import { KeptRights, permissionsStay } from './kept-rights.ts';
 import { rightsInSubmodule } from './landlock.ts';
@@ -37,7 +38,7 @@ import type { Mount, WatchedFolder } from './mounts.ts';
 import { freeNameBeside, moveBeside, moveToFreeName, savedBeside } from './move-entry.ts';
 import { isPathAtOrInside, isStandInContentPath, listStandInRoots, remembered } from './paths.ts';
 import { isProcessRunning, processName } from './process-start.ts';
-import { FolderRights, openForOwner, OWNER, removeAllSync, removeIfPossible, setMode, whileOpen } from './rights.ts';
+import { FolderRights, modeOf, openForOwner, OWNER, removeAllSync, removeIfPossible, setMode, whileOpen } from './rights.ts';
 import { MADE, removeMadeFolders, RULES } from './seatbelt-start.ts';
 import { openWorktrees, rightsOfWorktrees, WorktreeCheck } from './worktree-check.ts';
 import { closedNamesIn, type GitFolder, settingsFileOf, type Submodule, worktreesOf } from './worktree-git.ts';
@@ -165,14 +166,13 @@ function removeEmpty(path: string): void {
 }
 
 /**
- * The permissions of a folder, or null if it doesn't exist. It is an error if nothing can be put into it, unless a command
- * may change that: in the project, it can.
+ * What a folder is like, or null if it doesn't exist. It is an error if nothing can be put into it, unless a command may
+ * change that: in the project, it can.
  */
-function modeIfUsable(folder: string, isInProject: boolean): number | null {
+function lookIfUsable(folder: string, isInProject: boolean): Stats | null {
   const st = lstatOrNull(folder);
-  if (!st) return null;
-  if (!isInProject || st.uid !== process.getuid?.()) accessSync(folder, constants.W_OK | constants.X_OK);
-  return st.mode & 0o7777;
+  if (st && (!isInProject || st.uid !== process.getuid?.())) accessSync(folder, constants.W_OK | constants.X_OK);
+  return st;
 }
 
 function linkTargetOrNull(path: string): string | null {
@@ -389,9 +389,9 @@ export class StandInFolders {
   private addFolder({ target, seenAt, isInProject, isInGit = false }: StandInPlace): void {
     try {
       const path = join(this.dir, String(this.folders.length));
-      const mode = modeIfUsable(target, isInProject);
+      const real = lookIfUsable(target, isInProject);
       mkdirSync(path);
-      this.setMode(path, mode);
+      this.setMode(path, real);
       this.folders.push({ path, target, bound: [], covered: [], links: {}, hidden: [] });
       this.readAt.set(path, lastChange(target));
       this.seenAt.set(path, seenAt);
@@ -404,17 +404,25 @@ export class StandInFolders {
   }
 
   /** Gives a folder the permissions of the real one. Its owner keeps his until the command starts. */
-  private setMode(path: string, mode: number | null): void {
-    if (mode === null) return;
+  private setMode(path: string, real: Stats | null): void {
+    if (real === null) return;
+    const [st, mode] = [lstatSync(path), modeOf(real)];
     this.modes.set(path, mode);
-    if ((lstatSync(path).mode & 0o7777) !== (mode | OWNER)) chmodSync(path, mode | OWNER);
+    if (mode & GIVES_GROUP && st.gid !== real.gid) {
+      try {
+        chownSync(path, st.uid, real.gid);
+      } catch {
+        // Only who is in a group can give something to it.
+      }
+    }
+    if (modeOf(st) !== (mode | OWNER)) setWholeMode(path, mode | OWNER);
   }
 
   private canBeUsedAgain(): boolean {
     try {
       for (const { path, target } of this.folders) {
         if (!lstatSync(path).isDirectory()) return false;
-        this.setMode(path, modeIfUsable(target, this.inProject.has(path)));
+        this.setMode(path, lookIfUsable(target, this.inProject.has(path)));
         this.readAt.set(path, lastChange(target));
       }
       this.rights = new FolderRights();
@@ -677,7 +685,7 @@ export class StandInFolders {
     this.closedAt.clear();
     for (const [path, mode] of this.modes) {
       if ((mode & OWNER) === OWNER) continue;
-      chmodSync(path, mode);
+      setWholeMode(path, mode);
       this.closedAt.set(path, lstatSync(path).ctimeMs);
     }
     running.add(this);

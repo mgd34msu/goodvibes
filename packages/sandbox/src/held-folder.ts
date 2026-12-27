@@ -329,7 +329,16 @@ abstract class Held implements HeldFolder {
 const ANY_PLACE = 0o10000000;
 const PLACE = ANY_PLACE | FOLDER;
 /** The mode of a folder in which new files get its group. */
-const GIVES_GROUP = 0o2000;
+export const GIVES_GROUP = 0o2000;
+/** What a mode can say beyond who may read, write and start something: `GIVES_GROUP`, for one. */
+const BEYOND_RIGHTS = 0o7000;
+
+/** Sets the permissions of what a path leads to. Bun's own call leaves out what is beyond the rights. */
+export function setWholeMode(path: string, mode: number): void {
+  if ((mode & BEYOND_RIGHTS) === 0) return chmodSync(path, mode);
+  const all = (calls ??= loadCalls());
+  if (all.fchmodat(NO_FOLDER, withEnd(path), mode, 0) === -1) throw errorFor(all.errno(), 'change the rights of', path);
+}
 
 /** On Linux the path `/proc/self/fd/<number>` is the opened folder itself. Without a number, `path` is one nothing else writes to. */
 export class FolderByPath extends Held {
@@ -406,7 +415,7 @@ export class FolderByPath extends Held {
     this.do(() => {
       const fd = openSync(placeIn(this.at, name), kind | NOFOLLOW);
       try {
-        chmodSync(`/proc/self/fd/${fd}`, mode);
+        setWholeMode(`/proc/self/fd/${fd}`, mode);
       } finally {
         closeSync(fd);
       }

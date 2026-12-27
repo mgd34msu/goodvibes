@@ -11,6 +11,7 @@ import {
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import { Pace } from '@goodvibes/sandbox';
+import { leftBy, reportedEnd } from './left-calls.ts';
 import {
   getFromOpenCode,
   messagePages,
@@ -23,7 +24,7 @@ import {
 import { writtenIn, writtenInV2 } from './own-messages.ts';
 import { encodeSafePathSegment, type OpenCodeGeneration, type OpenCodeServer } from './session-controls.ts';
 import { withoutPlace } from './session-servers.ts';
-import { openCodeToolOutput } from './tool-display.ts';
+import { finishedCall, openCodeToolOutput } from './tool-display.ts';
 import { callLabel, callResult, errorText, reasonOf } from './v2.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
@@ -117,11 +118,12 @@ class FirstGeneration {
     const said = new StoredMessages();
     said.leaveOut(leftOut);
     let plan = 0;
+    const left: LeftInStore = new Map();
     const pace = new Pace();
     for (const page of pages.toReversed()) {
       for (const { info, parts } of page) {
         if (info['role'] === 'user') plan += 1;
-        putMessage(said, info, parts, folder, `plan-${plan}`);
+        putMessage(said, info, parts, folder, `plan-${plan}`, left);
         if (pace.isDue()) await pace.rest();
       }
     }
@@ -130,10 +132,28 @@ class FirstGeneration {
   }
 }
 
-export function putMessage(said: StoredMessages, info: Fields, parts: readonly Fields[], cwd: string, planId: string): void {
+/** The calls so far whose command or helper went on after them, by OpenCode's id of that. */
+export type LeftInStore = Map<string, string>;
+
+/** Such a call in what OpenCode has stored. Unless it was at work then, the conversation says further on how it ended. */
+function putLeft(said: StoredMessages, left: LeftInStore, callId: string, nativeId: string, at: number | undefined): void {
+  said.result(callId, { status: 'done', detail: 'Went on in the background' }, at);
+  left.set(nativeId, callId);
+}
+
+function putEnd(said: StoredMessages, left: LeftInStore, message: Fields, at: number | undefined): void {
+  const end = reportedEnd(message);
+  const callId = end && left.get(end.nativeId);
+  if (!end || callId === undefined) return;
+  said.result(callId, end.outcome, at);
+  left.delete(end.nativeId);
+}
+
+export function putMessage(said: StoredMessages, info: Fields, parts: readonly Fields[], cwd: string, planId: string, left: LeftInStore): void {
   const times = record(info['time']);
   const createdAt = time(times['created']);
   if (info['role'] === 'user') {
+    for (const part of parts) putEnd(said, left, part, createdAt);
     putUser(said, String(info['id']), writtenIn(parts), createdAt);
     return;
   }
@@ -147,14 +167,14 @@ export function putMessage(said: StoredMessages, info: Fields, parts: readonly F
     isFirst &&= part['type'] === 'step-start';
     if (part['type'] === 'text' && part['synthetic'] !== true) said.text(String(part['text'] ?? ''), at);
     else if (part['type'] === 'reasoning') said.thinking(String(part['text'] ?? ''), at);
-    else if (part['type'] === 'tool') putCall(said, part, cwd, planId, createdAt);
+    else if (part['type'] === 'tool') putCall(said, part, cwd, planId, createdAt, left);
   }
   const error = record(info['error']);
   if (error['name'] === 'MessageAbortedError') said.stopped();
   else if (words(error['name'])) said.failed(words(record(error['data'])['message']) ?? String(error['name']), time(times['completed']));
 }
 
-function putCall(said: StoredMessages, part: Fields, cwd: string, planId: string, createdAt: number | undefined): void {
+function putCall(said: StoredMessages, part: Fields, cwd: string, planId: string, createdAt: number | undefined, left: LeftInStore): void {
   const state = record(part['state']);
   const { status } = state;
   const input = record(state['input']);
@@ -167,9 +187,11 @@ function putCall(said: StoredMessages, part: Fields, cwd: string, planId: string
   }
   const callId = String(part['id']);
   said.call({ callId, toolName: tool, label: words(state['title']) ?? callLabel(tool === 'bash' ? 'shell' : tool, { ...input, path: input['filePath'] ?? input['path'] }) }, startedAt);
-  if (status === 'completed') {
+  const nativeId = status === 'completed' && tool === 'task' ? leftBy(state['metadata']) : undefined;
+  if (nativeId !== undefined) putLeft(said, left, callId, nativeId, endedAt);
+  else if (status === 'completed') {
     const text = words(state['output']);
-    said.result(callId, { status: 'done', detail: text, output: openCodeToolOutput(tool, state, text, cwd) }, endedAt);
+    said.result(callId, { ...finishedCall(state['metadata'], text), output: openCodeToolOutput(tool, state, text, cwd) }, endedAt);
   } else if (status === 'error') {
     const why = words(state['error']) ?? 'no reason given';
     said.result(callId, { status: 'error', detail: why, error: why, output: { kind: 'text', text: why } }, endedAt);
@@ -212,6 +234,7 @@ class SecondGeneration {
     const folder = words(record(about['location'])['directory']) ?? cwd;
     const said = new StoredMessages();
     let plan = 0;
+    const left: LeftInStore = new Map();
     let cursor: string | undefined;
     let newest: Fields | undefined;
     const pace = new Pace();
@@ -222,7 +245,7 @@ class SecondGeneration {
       newest = messages.at(-1) ?? newest;
       for (const message of messages) {
         if (message['type'] === 'user') plan += 1;
-        putSecondMessage(said, message, folder, `plan-${plan}`);
+        putSecondMessage(said, message, folder, `plan-${plan}`, left);
         if (pace.isDue()) await pace.rest();
       }
       const next = messages.length > 0 ? words(record(record(answer?.body)['cursor'])['next']) : undefined;
@@ -254,13 +277,14 @@ class SecondGeneration {
   }
 }
 
-export function putSecondMessage(said: StoredMessages, message: Fields, cwd: string, planId: string): void {
+export function putSecondMessage(said: StoredMessages, message: Fields, cwd: string, planId: string, left: LeftInStore): void {
   const times = record(message['time']);
   const createdAt = time(times['created']);
   if (message['type'] === 'user') {
     putUser(said, String(message['id']), writtenInV2(message), createdAt);
     return;
   }
+  if (message['type'] === 'synthetic') putEnd(said, left, message, createdAt);
   // The rest is OpenCode's own: reminders, changes of the model or agent, summaries.
   if (message['type'] !== 'assistant') return;
   const model = record(message['model']);
@@ -269,7 +293,7 @@ export function putSecondMessage(said: StoredMessages, message: Fields, cwd: str
     const partTimes = record(part['time']);
     if (part['type'] === 'text') said.text(String(part['text'] ?? ''), time(partTimes['completed']) ?? createdAt);
     else if (part['type'] === 'reasoning') said.thinking(String(part['text'] ?? ''), time(partTimes['completed']) ?? createdAt);
-    else if (part['type'] === 'tool') putSecondCall(said, part, cwd, planId, String(message['id']), createdAt);
+    else if (part['type'] === 'tool') putSecondCall(said, part, cwd, planId, String(message['id']), createdAt, left);
   }
   if (isStoppedV2(message)) said.stopped();
   else if (message['error'] !== undefined && !isAborted(message)) said.failed(reasonOf(message['error']), time(times['completed']));
@@ -287,6 +311,7 @@ function putSecondCall(
   planId: string,
   messageId: string,
   createdAt: number | undefined,
+  left: LeftInStore,
 ): void {
   const state = record(part['state']);
   const input = record(state['input']);
@@ -300,8 +325,10 @@ function putSecondCall(
   const callId = `${messageId}:${String(part['id'])}`;
   const endedAt = time(times['completed']);
   said.call({ callId, toolName: name, label: callLabel(name, input) }, startedAt);
-  if (state['status'] === 'completed') {
-    said.result(callId, { status: 'done', ...callResult(name, input, state['content'], state['metadata'] ?? state['structured'], cwd) }, endedAt);
+  const nativeId = state['status'] === 'completed' ? leftBy(state['metadata']) : undefined;
+  if (nativeId !== undefined) putLeft(said, left, callId, nativeId, endedAt);
+  else if (state['status'] === 'completed') {
+    said.result(callId, callResult(name, input, state['content'], state['metadata'] ?? state['structured'], cwd), endedAt);
   } else if (state['status'] === 'error') {
     const why = errorText(state['error']);
     said.result(callId, { status: 'error', detail: why, error: why, output: { kind: 'text', text: why } }, endedAt);

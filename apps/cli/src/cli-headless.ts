@@ -805,12 +805,14 @@ export async function executeHeadlessRun(
       scope: 'once' | 'session' | 'workspace',
       reason?: string,
       answers?: readonly ApprovalAnswer[],
+      inAdvance = false,
     ): void => {
       pendingApprovalIds.delete(approvalId);
       void client.call('approval.resolve', {
         approvalId,
         approved,
         scope,
+        inAdvance,
         ...(reason ? { reason } : {}),
         ...(answers ? { answers } : {}),
       }).catch((err: unknown) => {
@@ -846,6 +848,7 @@ export async function executeHeadlessRun(
         approved: allow,
         // The first choice is once wherever once works.
         scope: approvalChoices(approval)[0] ?? 'once',
+        inAdvance: true,
         reason: unanswerable
           ? 'A question needs an answer'
           : allow
@@ -1232,7 +1235,7 @@ export async function executeHeadlessRun(
           }
           const wildcard = wildcardDecisions.shift();
           if (wildcard) {
-            resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason, wildcard.answers);
+            resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason, wildcard.answers, true);
             return;
           }
           if (env.event.approval.toolName === PURCHASE_TOOL) purchaseApprovalIds.add(approvalId);
@@ -1359,7 +1362,7 @@ export async function executeHeadlessRun(
         }
         const wildcard = wildcardDecisions.shift();
         if (wildcard) {
-          resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason, wildcard.answers);
+          resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason, wildcard.answers, true);
           return;
         }
         if (env.event.approval.toolName === PURCHASE_TOOL) purchaseApprovalIds.add(approvalId);

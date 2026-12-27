@@ -1140,6 +1140,7 @@ describe('M7 & M8: StrictMode focus restoration, stacked child-over-parent focus
             reducedMotion={false}
             reasoningEffort="medium"
             onChangeTheme={() => {}}
+            onToggleNeonTheme={() => {}}
             onChangeDensity={() => {}}
             onChangeReducedMotion={() => {}}
             onChangeReasoningEffort={() => {}}

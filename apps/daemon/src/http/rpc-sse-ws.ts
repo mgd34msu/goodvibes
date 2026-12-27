@@ -21,7 +21,7 @@ import {
   RELAY_CODE_HEADER,
   STEP_UP_ASSERTION_HEADER,
 } from '../opt-in-ports.ts';
-import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
+import { extractOutgoingTaintSpecForTool, type PolicyRequest } from '@goodvibes/policy';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import {
   createUniversalHttpMcpHandler,
@@ -463,7 +463,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       const mode = sink.getSetting<PermissionMode>('permissions.mode', 'ask');
       const mcpTaintSpec = extractOutgoingTaintSpecForTool(req.toolName, argsRec);
       const mcpOwnerEmail = live.ownerProfileStore?.get()?.email?.trim();
-      const dec = await policy.evaluate({
+      const asked: PolicyRequest = {
         sessionId: sid,
         workspaceRoot: req.workspaceRoot,
         ...(req.additionalWorkspaceRoots && req.additionalWorkspaceRoots.length > 0
@@ -484,10 +484,12 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         ...(mcpOwnerEmail ? { ownerAddresses: [mcpOwnerEmail] } : {}),
         ...(cmd ? { command: cmd } : {}),
         ...(targetPaths.length > 0 ? { targetPaths } : {}),
-      });
+      };
+      const dec = await policy.evaluate(asked);
       return {
         allowed: dec.action === 'allow',
         reason: dec.reason,
+        ...(dec.action === 'allow' && policy.hasConfirmed(asked, dec.deletes ?? []) ? { confirmedByUser: true } : {}),
         ...(dec.action !== 'deny' && dec.isolateNetwork === true ? { isolateNetwork: true } : {}),
         isReadOnlySession: mode === 'plan',
       };

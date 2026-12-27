@@ -94,7 +94,7 @@ export async function openMuseConversations(program: MuseSubprocessLike, signal?
     },
     readAdded: async ({ sessionId, cwd, left, known }): Promise<AddedMessages> => {
       const { read, readAt } = await readWhole(left.sessionId);
-      return addedIn(read, { sessionId, cwd, known, readAt, readOutput: outputsOf(left.sessionId), openCalls: left.openCalls ?? [] });
+      return addedIn(read, { sessionId, cwd, known, readAt, readOutput: outputsOf(left.sessionId), openCalls: (left.openCalls ?? []).map(({ callId }) => callId) });
     },
     isOver: () => muse.isOver,
     close: () => muse.close(),

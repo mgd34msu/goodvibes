@@ -856,7 +856,7 @@ export function PersonalView(props: {
               <div className="gv-card">
                 <strong>You</strong>
                 <div className="gv-muted" style={{ fontSize: 12 }}>
-                  The agent is told only your time zone. In exported chats and support bundles your name and address are left out.
+                  The agent is told only your time zone. Your name and address are left out of chats you export and of the file you can save for support.
                 </div>
                 <input className="gv-input" placeholder="Name" value={ownerName} onChange={(e) => setOwnerName(e.target.value)} />
                 <input className="gv-input" placeholder="Email" value={ownerEmail} onChange={(e) => setOwnerEmail(e.target.value)} />

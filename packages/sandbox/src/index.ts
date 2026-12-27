@@ -42,7 +42,7 @@ export {
   verifyHomeCustody,
   writeFileAtomic,
 } from './fs-safety.ts';
-export { carryOver } from './carry-over.ts';
+export { carryOver, carryWhole } from './carry-over.ts';
 export { fileAsItWas } from './file-as-it-was.ts';
 export {
   openFolder, openInPlace, openOrMakeFolder, putWholeIn, removeInPlace, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type EntryName, type HeldFolder,
@@ -248,7 +248,7 @@ export { NOT_STORED, UNFINISHED_CONTENTS, type ContentsSource } from './git-cont
 export type { SignInSource } from './git-sign-in.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
-export { doAtOnce, doInSteps, Pace, rest, sortedInSteps, STEP_MS } from './pace.ts';
+export { changedInSteps, doAtOnce, doInSteps, Pace, rest, sortedInSteps, STEP_MS, textPieces } from './pace.ts';
 export { unsentTo } from './connection-checks.ts';
 export { computingTime } from './computing-time.ts';
 export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.ts';
@@ -284,6 +284,8 @@ export {
   signalProcesses, stillRunning, withChildren, type SeenProcess,
 } from './processes.ts';
 export {
+  afterAskingGit,
+  askGitBeforehand,
   inputOf,
   keepLauncher,
   launchDetachedCommand,

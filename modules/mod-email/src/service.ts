@@ -7,6 +7,7 @@ import {
 import { CALL_LIMIT_MS, withCallLimit } from '@goodvibes/judgment';
 import { runSchemaMigrations, runStatements, type SchemaMigrationSpec, type TableReads } from '@goodvibes/kernel';
 import type { ExposureTracker } from '@goodvibes/policy';
+import { Pace } from '@goodvibes/sandbox';
 
 const MOD_EMAIL_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_emails (
@@ -125,7 +126,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
     if (!cols.some((c) => c.name === 'copy_of')) db.exec('ALTER TABLE mod_email_attachments ADD COLUMN copy_of TEXT');
     db.exec('CREATE INDEX IF NOT EXISTS idx_email_attachments_copy ON mod_email_attachments(copy_of) WHERE copy_of IS NOT NULL');
   },
-}];
+}, LONG_TEXTS_MIGRATION];
 import {
   askGmailForThread,
   askOutlookForSentId,
@@ -203,6 +204,7 @@ import { appendDraftViaImap, withSentFolder } from './imap-session.ts';
 import type { ImapFetchedMessage, ImapMailbox } from './imap.ts';
 import { extractCanonicalEmailAddress, InboundMailSupervisor } from './inbound-supervisor.ts';
 import { FILE_PIECES_MIGRATION, KeptFiles } from './kept-files.ts';
+import { LONG_TEXTS_MIGRATION, LongTexts, readWhole, SHORTEST_BEGINNING, WHOLE_TEXT, type HeldText, type StoredText } from './long-texts.ts';
 import { sameForAddress } from './mail-address.ts';
 import { assertFileFits, MailEndUnknownError, sendWithGmail, type Sending } from './mail-handover.ts';
 import { MAIL_LIST_MIGRATION, pageOfMails, readsOfMails, type MailRows } from './mail-list.ts';
@@ -286,6 +288,25 @@ function sentMailId(externalId: string): string {
 }
 
 const isDraftOfGmail = (id: string): boolean => id.startsWith('ext_');
+
+/** A mail as it stands in the database. */
+interface MailRow extends StoredText {
+  readonly id: string;
+  readonly folder: string;
+  readonly from_addr: string;
+  readonly to_addr: string;
+  readonly subject: string;
+  readonly received_at: number;
+  readonly account_id?: string | null;
+  readonly thread_id?: string | null;
+  readonly message_id?: string | null;
+  readonly in_reply_to?: string | null;
+  readonly references_hdr?: string | null;
+  readonly uid?: number | null;
+  readonly flags_json?: string | null;
+  readonly triage_status?: string | null;
+  readonly reply_to?: string | null;
+}
 
 /** What a mail leaves that was taken out of the database. */
 interface LeftOfMail {
@@ -499,6 +520,7 @@ export class EmailService {
   private readonly sentMailPauses = new GrowingPauses();
   private readonly goneDrafts: GoneDrafts;
   private readonly keptFiles: KeptFiles;
+  private readonly longTexts: LongTexts;
   /** The files that wait for a mail that is still written. */
   readonly addedFiles: AddedFiles;
   private pollIntervalMs = 60_000;
@@ -569,6 +591,7 @@ export class EmailService {
     this.sentMails = new SentMails(this.db);
     this.goneDrafts = new GoneDrafts(this.db, (draft) => this.deleteDraftInGmail(draft));
     this.keptFiles = new KeptFiles(this.db, this.transport?.writeInSteps);
+    this.longTexts = new LongTexts(this.db, this.transport?.writeInSteps);
     this.addedFiles = new AddedFiles(this.db, this.keptFiles, this.transport?.writeLarge);
     this.older = new OlderMails({
       db: this.db,
@@ -653,8 +676,8 @@ export class EmailService {
 
   /** A mailbox was connected, or connected again with another sign-in: what went wrong before does not count any more. */
   mailboxConnected(accountId: string): void {
-    // Mails that were there twice are gone now, with their files.
-    this.keptFiles.clear();
+    // Mails that were there twice are gone now, with their texts and files.
+    this.clearLeftovers();
     this.accountPollBackoff.delete(accountId);
     this.problems.delete(accountId);
     if (this.isPolling) void this.pollAccount(accountId);
@@ -715,12 +738,7 @@ export class EmailService {
     if (!isStillThatOne() && this.accounts.getAccount(accountId)) await this.pollAccount(accountId);
   }
 
-  private mapEmailRow(r: {
-    id: string; folder: string; from_addr: string; to_addr: string; subject: string; body: string; received_at: number;
-    account_id?: string | null; thread_id?: string | null; message_id?: string | null; in_reply_to?: string | null;
-    references_hdr?: string | null; uid?: number | null; flags_json?: string | null; triage_status?: string | null;
-    reply_to?: string | null;
-  }): EmailMessageRecord {
+  private mapEmailRow(r: MailRow): EmailMessageRecord {
     let flags: string[] | undefined;
     if (r.flags_json) {
       try {
@@ -735,7 +753,7 @@ export class EmailService {
       toAddr: r.to_addr,
       ...(r.reply_to ? { replyTo: r.reply_to } : {}),
       subject: r.subject,
-      body: r.body,
+      body: readWhole(this.db, r),
       receivedAt: r.received_at,
       ...(r.account_id ? { accountId: r.account_id } : {}),
       ...(r.thread_id ? { threadId: r.thread_id } : {}),
@@ -750,7 +768,7 @@ export class EmailService {
 
   /** Stored mails for whoever reads them. Reading what others wrote marks the session of an agent as externally exposed. */
   private mailsFor(
-    rows: ReadonlyArray<Parameters<EmailService['mapEmailRow']>[0]>,
+    rows: readonly MailRow[],
     sessionId: string | undefined,
     attached = attachmentsOfMails(this.db, rows.map((row) => row.id)),
   ): EmailMessageRecord[] {
@@ -951,13 +969,23 @@ export class EmailService {
     return this.resolveDefaultMailConfigAsync('SMTP', 587, isAtHand);
   }
 
-  ingestInbound(input: Parameters<EmailService['storeInbound']>[0]): EmailMessageRecord {
-    const mail = this.storeInbound(input);
+  async ingestInbound(input: Parameters<EmailService['storeInbound']>[0]): Promise<EmailMessageRecord> {
+    const id = await this.storeInbound(input);
     this.mailsChanged();
-    return mail;
+    return this.readRawRow(id!)!;
   }
 
-  private storeInbound(input: {
+  /** Stores a mail unless it is here, and gives its id. Nothing is stored of a mailbox that is gone. */
+  private async storeInbound(input: Parameters<EmailService['storeWithText']>[0], isGone = (): boolean => false): Promise<string | undefined> {
+    const text = await this.longTexts.keep(input.body);
+    try {
+      return isGone() ? undefined : this.storeWithText(input, text);
+    } finally {
+      text.letGo();
+    }
+  }
+
+  private storeWithText(input: {
     readonly fromAddr: string;
     readonly rawFromAddr?: string | undefined;
     readonly alreadyDecodedRfc2047?: boolean | undefined;
@@ -984,7 +1012,7 @@ export class EmailService {
     readonly isIncomplete?: boolean | undefined;
     /** Where the mail belongs; the inbox unless the mailbox says otherwise. */
     readonly folder?: EmailFolder | undefined;
-  }): EmailMessageRecord {
+  }, text: HeldText): string {
     const folder = input.folder ?? 'inbox';
     const isReceived = folder === 'inbox' || folder === 'archive';
     const id = `mail_${randomUUID().slice(0, 10)}`;
@@ -993,7 +1021,6 @@ export class EmailService {
     const fromAddr = input.alreadyDecodedRfc2047 ? sanitizeInboundHeader(input.fromAddr) : formatDecodedAddressHeader(input.fromAddr);
     const toAddr = input.alreadyDecodedRfc2047 ? sanitizeInboundHeader(input.toAddr) : formatDecodedAddressHeader(input.toAddr);
     const subject = sanitizeInboundHeader(input.alreadyDecodedRfc2047 ? input.subject : decodeRfc2047(input.subject)) || '(no subject)';
-    const body = input.body;
     const messageId = input.messageId !== undefined
       ? (sanitizeInboundHeader(input.messageId) || undefined)
       : undefined;
@@ -1006,19 +1033,7 @@ export class EmailService {
     const files = input.attachments?.map(readAttachment) ?? [];
     const receivedAt = input.receivedAt ?? Date.now();
     const externalKey = input.externalId ? externalMailId(input.externalId) : undefined;
-    if (externalKey) {
-      const existing = this.db.query<
-        {
-          id: string; folder: string; from_addr: string; to_addr: string; subject: string; body: string; received_at: number;
-          account_id: string | null; thread_id: string | null; message_id: string | null; in_reply_to: string | null;
-          references_hdr: string | null; uid: number | null; flags_json: string | null; triage_status: string | null;
-        },
-        [string]
-      >('SELECT * FROM mod_emails WHERE id = ?').get(externalKey);
-      if (existing) {
-        return this.mapEmailRow(existing);
-      }
-    }
+    if (externalKey && this.isStored(externalKey)) return externalKey;
     const finalId = externalKey ?? id;
     const acctScope = input.accountId ?? 'default';
     const derivedThreadId = input.threadId
@@ -1031,15 +1046,16 @@ export class EmailService {
     this.db.transaction(() => {
       this.db.query(
         `INSERT OR IGNORE INTO mod_emails
-         (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr, uid, flags_json, triage_status, refusals, ask_at, reply_to)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, folder, from_addr, to_addr, subject, body, text_rest, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr, uid, flags_json, triage_status, refusals, ask_at, reply_to)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         finalId,
         folder,
         fromAddr,
         toAddr,
         subject,
-        body,
+        text.body,
+        text.rest,
         receivedAt,
         input.accountId ?? 'default',
         derivedThreadId,
@@ -1062,7 +1078,7 @@ export class EmailService {
       if (input.received !== undefined && input.received !== 'not known') keepReceivedAttachments(this.db, finalId, input.received);
     })();
 
-    if (!isReceived) return this.readRawRow(finalId)!;
+    if (!isReceived) return finalId;
 
     // Record-before-notice inbound triage against active expectations
     const notice = this.supervisor.triagePersistedInbound({
@@ -1079,7 +1095,7 @@ export class EmailService {
       this.db.query('UPDATE mod_emails SET triage_status = ? WHERE id = ?').run('matched', finalId);
     }
 
-    return this.readRawRow(finalId)!;
+    return finalId;
   }
 
   private isStored(id: string): boolean {
@@ -1115,6 +1131,7 @@ export class EmailService {
       const former = others.find((name) => isIt(externalId(name), messageId, false));
       if (former === undefined) return externalId(account.id);
       takeOverMails(this.db, former, account.id);
+      this.longTexts.clear();
       this.mailsChanged();
       others = others.filter((name) => name !== former);
       names.push(former);
@@ -1131,15 +1148,8 @@ export class EmailService {
   }
 
   private readRawRow(id: string): EmailMessageRecord | null {
-    const r = this.db.query<
-      {
-        id: string; folder: string; from_addr: string; to_addr: string; subject: string; body: string; received_at: number;
-        account_id: string | null; thread_id: string | null; message_id: string | null; in_reply_to: string | null;
-        references_hdr: string | null; uid: number | null; flags_json: string | null; triage_status: string | null;
-      },
-      [string]
-    >('SELECT * FROM mod_emails WHERE id = ?').get(id);
-    return r ? this.mapEmailRow(r) : null;
+    const row = this.db.query<MailRow, [string]>('SELECT * FROM mod_emails WHERE id = ?').get(id);
+    return row ? this.mapEmailRow(row) : null;
   }
 
   storeAttachment(emailId: string, att: MimeAttachmentSpec): StoredEmailAttachment {
@@ -1451,26 +1461,21 @@ export class EmailService {
     return this.transport.pictureAnswer(row.id, () => this.attachmentBytes(row, Infinity), page);
   }
 
-  getThread(threadId: string, sessionId?: string): EmailMessageRecord[] {
-    const rows = this.db.query<
-      {
-        id: string; folder: string; from_addr: string; to_addr: string; subject: string; body: string; received_at: number;
-        account_id: string | null; thread_id: string | null; message_id: string | null; in_reply_to: string | null;
-        references_hdr: string | null; uid: number | null; flags_json: string | null; triage_status: string | null;
-      },
-      [string]
-    >('SELECT * FROM mod_emails WHERE thread_id = ? ORDER BY received_at ASC').all(threadId);
-    return this.mailsFor(rows, normalizeEmailSessionId(sessionId));
+  async getThread(threadId: string, sessionId?: string): Promise<EmailMessageRecord[]> {
+    const rows = this.db.query<MailRow, [string]>('SELECT * FROM mod_emails WHERE thread_id = ? ORDER BY received_at ASC').all(threadId);
+    const whole: MailRow[] = [];
+    for (const row of rows) whole.push(await this.withWholeText(row));
+    return this.mailsFor(whole, normalizeEmailSessionId(sessionId));
   }
 
-  saveDraft(input: MailToKeep): EmailMessageRecord {
+  /** Stores a draft at once. `text` holds a long one that was written before. */
+  saveDraft(input: MailToKeep, text: Omit<HeldText, 'letGo'> = { body: input.body, rest: null }): EmailMessageRecord {
     const id = input.id?.trim() || `draft_${randomUUID().slice(0, 10)}`;
     const hasExplicitFromAddr = input.fromAddr !== undefined;
     const hasExplicitAccountId = input.accountId !== undefined;
     const fromAddr = assertNoHeaderInjection(input.fromAddr ?? 'operator@local.invalid', 'fromAddr');
     const toAddr = assertNoHeaderInjection(input.toAddr, 'toAddr');
     const subject = assertNoHeaderInjection(input.subject, 'subject');
-    const body = input.body;
     const answered = input.repliesTo === undefined ? undefined : referenceTo(this.answeredMail(input.repliesTo));
     const givenInReplyTo = input.inReplyTo ?? answered?.inReplyTo;
     const givenReferences = input.references ?? answered?.references.join(' ');
@@ -1487,13 +1492,14 @@ export class EmailService {
     }
     // No two versions of a draft have the same time, by which a mail that is sent knows which of them it was
     this.db.query(
-      `INSERT INTO mod_emails (id, folder, from_addr, to_addr, subject, body, received_at, account_id, in_reply_to, references_hdr, flags_json)
-       VALUES (?, 'drafts', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO mod_emails (id, folder, from_addr, to_addr, subject, body, text_rest, received_at, account_id, in_reply_to, references_hdr, flags_json)
+       VALUES (?, 'drafts', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          from_addr = CASE WHEN ? = 1 THEN excluded.from_addr ELSE mod_emails.from_addr END,
          to_addr = excluded.to_addr,
          subject = excluded.subject,
          body = excluded.body,
+         text_rest = excluded.text_rest,
          received_at = MAX(excluded.received_at, mod_emails.received_at + 1),
          account_id = CASE WHEN ? = 1 THEN excluded.account_id ELSE mod_emails.account_id END,
          in_reply_to = CASE WHEN ? = 1 THEN excluded.in_reply_to ELSE mod_emails.in_reply_to END,
@@ -1505,7 +1511,8 @@ export class EmailService {
       fromAddr,
       toAddr,
       subject,
-      body,
+      text.body,
+      text.rest,
       now,
       input.accountId ?? 'default',
       inReplyTo ?? null,
@@ -1676,7 +1683,7 @@ export class EmailService {
   ): string | undefined {
     const fileIds = had.map((file) => file.id).filter((id) => !takenOff.includes(id) && this.fileOrCopy(id) !== null);
     return this.db.query<{ folder: string; to: string; body: string }, [string, number, string]>(
-      `SELECT folder, to_addr AS "to", body FROM mod_emails m
+      `SELECT folder, to_addr AS "to", ${WHOLE_TEXT} AS body FROM mod_emails m
        WHERE folder IN ('drafts', 'sent') AND subject = ? AND received_at >= ? AND NOT EXISTS (
          SELECT 1 FROM json_each(?) wanted WHERE NOT EXISTS (
            SELECT 1 FROM mod_email_attachments a WHERE a.email_id = m.id AND wanted.value IN (a.id, a.copy_of)
@@ -1695,17 +1702,20 @@ export class EmailService {
   ): Promise<EmailMessageRecord | undefined> {
     const { takenOff = [] } = mail;
     const taken = await this.takeFiles(files, { signal: this.disposeController.signal });
+    let text: HeldText | undefined;
     try {
       await taken.written;
+      const held = text = await this.longTexts.keep(mail.body);
       return this.db.transaction(() => {
         const now = before && this.readRawRow(before.id);
         if (now?.receivedAt !== before?.receivedAt || now?.folder !== before?.folder) return undefined;
-        const saved = this.saveDraft(mail);
+        const saved = this.saveDraft(mail, held);
         for (const file of taken.files) this.listFile(saved.id, file);
         if (takenOff.length > 0) this.takeOff(saved.id, takenOff);
         return saved;
       })();
     } finally {
+      text?.letGo();
       taken.letGo();
     }
   }
@@ -1734,9 +1744,15 @@ export class EmailService {
 
   private letGoOf({ files, copies }: LeftOfMail): void {
     this.addedFiles.drop(copies);
-    this.keptFiles.clear();
+    this.clearLeftovers();
     this.forgetFiles(files);
     this.mailsChanged();
+  }
+
+  /** The long texts and the files of mails that are gone take a while to delete, and nothing waits for it. */
+  private clearLeftovers(): void {
+    this.longTexts.clear();
+    this.keptFiles.clear();
   }
 
   private deleteMail(id: string, folder: EmailFolder): boolean {
@@ -1751,7 +1767,7 @@ export class EmailService {
       'SELECT a.id FROM mod_email_attachments a JOIN mod_emails m ON m.id = a.email_id WHERE m.account_id = ?',
     ).all(id);
     const removed = this.accounts.removeAccount(id);
-    this.keptFiles.clear();
+    this.clearLeftovers();
     this.forgetFiles(files.map((file) => file.id));
     return removed;
   }
@@ -2095,7 +2111,7 @@ export class EmailService {
     if (mailbox.kind === 'gmail') {
       // Gmail gives it another Message-ID, and what it sent comes here with the sync.
       return this.db.query<{ to: string; body: string }, [string, number, string]>(
-        `SELECT to_addr AS "to", body FROM mod_emails
+        `SELECT to_addr AS "to", ${WHOLE_TEXT} AS body FROM mod_emails
          WHERE account_id = ? AND received_at >= ? AND subject = ? AND folder = 'sent' AND id LIKE 'ext\\_%' ESCAPE '\\'`,
       ).all(mailbox.accountId, writtenAt - CLOCKS_APART_MS, subject).some((sent) => whatMailSays(sent.to, sent.body) === whatMailSays(toAddr, body));
     }
@@ -2154,7 +2170,7 @@ export class EmailService {
     this.goneDrafts.deleteThem();
     const isFollowed = cursor?.historyId !== undefined && !delta.historyReset;
     if (this.noteGap(mailbox, isFollowed, delta.messages) && !isFollowed) this.gmailChangesMissed.add(key);
-    const synced = this.keepFetched(mailbox, delta.messages);
+    const synced = await this.keepFetched(mailbox, delta.messages);
     if (isStale()) return { synced, goesOn: false };
     this.applyGmailChanges(delta.changes, externalId);
     if (delta.nextHistoryId) {
@@ -2190,7 +2206,7 @@ export class EmailService {
     });
     if (isStale()) return { synced: 0, goesOn: false };
     if (syncedUntil === undefined) this.noteFirstMails(key, inbox.messages);
-    const synced = this.keepFetched(mailbox, inbox.messages);
+    const synced = await this.keepFetched(mailbox, inbox.messages);
     if (isStale()) return { synced, goesOn: false };
     if (inbox.syncedUntil !== undefined) {
       this.supervisor.saveCursor({ accountId: key, mailbox: 'INBOX', historyId: inbox.syncedUntil });
@@ -2214,7 +2230,7 @@ export class EmailService {
     const numbering = messages.findLast((m) => m.uidValidity !== undefined)?.uidValidity ?? cursor?.uidValidity;
     const isRenumbered = cursor?.uidValidity !== undefined && numbering !== cursor.uidValidity;
     this.noteGap(mailbox, cursor?.lastUid !== undefined && !isRenumbered, messages);
-    const synced = this.keepFetchedViaImap(mailbox, messages, numbering ?? 0);
+    const synced = await this.keepFetchedViaImap(mailbox, messages, numbering ?? 0);
     if (isStale()) return { synced, goesOn: false };
     const lastUid = Math.max(isRenumbered ? 0 : cursor?.lastUid ?? 0, ...messages.map(({ uid }) => uid ?? 0));
     if (lastUid > 0 || numbering !== undefined) {
@@ -2244,23 +2260,26 @@ export class EmailService {
   }
 
   /** Stores mails from Gmail or Outlook; returns how many were not here yet. The lists hear of them unless `isQuiet`. */
-  private keepFetched(mailbox: ConnectedMailbox, mails: readonly FetchedMail[], isQuiet = false): number {
+  private async keepFetched(mailbox: ConnectedMailbox, mails: readonly FetchedMail[], isQuiet = false): Promise<number> {
     const isKnown = this.isKnownIn(mailbox);
+    const pace = new Pace();
     let kept = 0;
     for (const mail of mails) {
       if (mailbox.isGone()) break;
       if (isKnown(mail.remoteId)) continue;
-      this.storeInbound({ ...mail, externalId: this.remoteName(mailbox, mail.remoteId), accountId: mailbox.accountId });
+      await this.storeInbound({ ...mail, externalId: this.remoteName(mailbox, mail.remoteId), accountId: mailbox.accountId }, mailbox.isGone);
       kept += 1;
+      if (pace.isDue()) await pace.rest();
     }
     if (kept > 0 && !isQuiet) this.mailsChanged();
     return kept;
   }
 
   /** The same for mails from an IMAP server. */
-  private keepFetchedViaImap(
+  private async keepFetchedViaImap(
     mailbox: Extract<ConnectedMailbox, { kind: 'imap' }>, mails: readonly ImapFetchedMessage[], numbering: number, isQuiet = false,
-  ): number {
+  ): Promise<number> {
+    const pace = new Pace();
     let kept = 0;
     for (const mail of mails) {
       if (mailbox.isGone()) break;
@@ -2270,8 +2289,11 @@ export class EmailService {
         mail.messageId ?? '',
       );
       if (this.isStored(externalMailId(externalId)) || this.hadOtherNumber(mailbox, numbering, mail)) continue;
-      this.storeInbound({ ...rest, received: attachments, externalId, accountId: mailbox.accountId, alreadyDecodedRfc2047: true });
+      await this.storeInbound({
+        ...rest, received: attachments, externalId, accountId: mailbox.accountId, alreadyDecodedRfc2047: true,
+      }, mailbox.isGone);
       kept += 1;
+      if (pace.isDue()) await pace.rest();
     }
     if (kept > 0 && !isQuiet) this.mailsChanged();
     return kept;
@@ -2364,14 +2386,14 @@ export class EmailService {
         this.isStored(externalMailId(mailbox.nameOf((name) => `imap:${name}:${numbering}:${uid}`, messageId)))
         || (messageId !== '' && this.hadOtherNumber(mailbox, numbering, { messageId }))
       ));
-      return { place, isDone, kept: this.keepFetchedViaImap(mailbox, mails, place.numbering ?? 0, isQuiet) };
+      return { place, isDone, kept: await this.keepFetchedViaImap(mailbox, mails, place.numbering ?? 0, isQuiet) };
     }
     const ask = await this.askerOf(mailbox, signal);
     const isKnown = this.isKnownIn(mailbox);
     const { mails, place, isDone } = mailbox.kind === 'gmail'
       ? await walkGmail((url) => ask(url, signal), wish, isKnown, signal)
       : await walkOutlook(ask, wish, isKnown, signal);
-    return { place, isDone, kept: this.keepFetched(mailbox, mails, isQuiet) };
+    return { place, isDone, kept: await this.keepFetched(mailbox, mails, isQuiet) };
   }
 
   /** Fetches the mails that came in while a mailbox was not followed. */
@@ -2483,7 +2505,8 @@ export class EmailService {
     if (this.catchingUp.has(accountId)) return;
     this.catchingUp.add(accountId);
     void lookAtOldMails({
-      ...this.oldMailLookUp(accountId, isImap), db: this.db, accountId, signal: this.disposeController.signal, isStopped, onChanged: this.mailsChanged,
+      ...this.oldMailLookUp(accountId, isImap),
+      db: this.db, texts: this.longTexts, accountId, signal: this.disposeController.signal, isStopped, onChanged: this.mailsChanged,
     })
       .catch(() => { /* the next sync goes on with it */ })
       .finally(() => this.catchingUp.delete(accountId));
@@ -2498,7 +2521,7 @@ export class EmailService {
       const within = AbortSignal.any([this.disposeController.signal, shared]);
       const answers = await this.oldMailLookUp(accountId, mail.uid !== null).lookUp([mail], within)
         .catch(() => new Map<OldMail, MailAnswer>()); // It stays as it is, and says what is missing.
-      if (!this.disposed && keepAnswers(this.db, answers, 'opened')) this.mailsChanged();
+      if (!this.disposed && await keepAnswers({ db: this.db, texts: this.longTexts }, answers, 'opened')) this.mailsChanged();
     }, signal);
   }
 
@@ -2508,7 +2531,7 @@ export class EmailService {
     readonly evaluatedBy: 'system-one' | 'heuristic';
     readonly sampleCount: number;
   }> {
-    const sent = await this.list('sent', Math.max(1, Math.min(20, sampleLimit)));
+    const { messages: sent } = await this.page({ folder: 'sent', limit: Math.max(1, Math.min(20, sampleLimit)), previewChars: 4_000 });
     const samples = firstChars(sent.map((m) => m.body).join('\n—\n'), 4_000);
     const port = this.transport?.judgmentPort?.();
     if (port && samples.trim() && !this.disposed) {
@@ -2650,10 +2673,11 @@ export class EmailService {
     signal: AbortSignal | undefined,
   ): Promise<EmailMessageRecord[]> {
     const chars = previewChars === undefined ? undefined : Math.max(0, Math.floor(previewChars) || 0);
+    const text = chars === undefined || chars >= SHORTEST_BEGINNING ? `(${WHOLE_TEXT})` : 'body';
     const body = chars === undefined
-      ? 'body'
-      : `CASE WHEN length(body) > ${chars} THEN rtrim(substr(body, 1, ${chars})) || '…' ELSE body END AS body`;
-    const found = await this.reads.rows<Parameters<EmailService['mapEmailRow']>[0] & { readonly r: number }>(
+      ? `${text} AS body`
+      : `CASE WHEN length(${text}) > ${chars} THEN rtrim(substr(${text}, 1, ${chars})) || '…' ELSE ${text} END AS body`;
+    const found = await this.reads.rows<MailRow & { readonly r: number }>(
       `SELECT rowid AS r, id, folder, from_addr, to_addr, reply_to, subject, ${body}, received_at, account_id, thread_id, message_id,
               in_reply_to, references_hdr, uid, flags_json, triage_status
        FROM mod_emails WHERE rowid IN (SELECT value FROM json_each(?))`,
@@ -2693,18 +2717,16 @@ export class EmailService {
   }
 
   /** Reading an inbound email marks the reading session as externally exposed (prompt-injection defense). */
-  read(id: string, sessionId?: string): EmailMessageRecord {
-    const r = this.db.query<
-      {
-        id: string; folder: string; from_addr: string; to_addr: string; subject: string; body: string; received_at: number;
-        account_id: string | null; thread_id: string | null; message_id: string | null; in_reply_to: string | null;
-        references_hdr: string | null; uid: number | null; flags_json: string | null; triage_status: string | null;
-      },
-      [string]
-    >('SELECT * FROM mod_emails WHERE id = ?').get(id);
-    if (!r) throw new Error('This email is not here.');
-    const mail = this.mailsFor([r], normalizeEmailSessionId(sessionId))[0]!;
-    return isIncompleteMail(this.db, id) ? { ...mail, isIncomplete: true } : mail;
+  async read(id: string, sessionId?: string): Promise<EmailMessageRecord> {
+    const row = this.db.query<MailRow, [string]>('SELECT * FROM mod_emails WHERE id = ?').get(id);
+    if (!row) throw new Error('This email is not here.');
+    const isIncomplete = isIncompleteMail(this.db, id);
+    const mail = this.mailsFor([await this.withWholeText(row)], normalizeEmailSessionId(sessionId))[0]!;
+    return isIncomplete ? { ...mail, isIncomplete } : mail;
+  }
+
+  private async withWholeText(row: MailRow): Promise<MailRow> {
+    return row.text_rest ? { ...row, body: await this.longTexts.read(row), text_rest: null } : row;
   }
 
   private async configuredFromAddress(isAtHand = false): Promise<string | undefined> {
@@ -3043,10 +3065,11 @@ export class EmailService {
     const { draft, accountId, subject, inReplyTo } = mail;
     /** For the files that the draft keeps. */
     const copies = new Map<string, FileOfMail>();
-    const held: Array<() => void> = [];
+    const text = await this.longTexts.keep(mail.body);
+    const held: Array<() => void> = [text.letGo];
     try {
       for (;;) {
-        const shared = draft && this.saysSomethingElse(draft)
+        const shared = draft &&this.saysSomethingElse(draft)
           ? files.filter(({ id }) => !copies.has(id) && this.findAttachment(id)?.emailId === draft.id)
           : [];
         if (shared.length === 0) break;
@@ -3064,10 +3087,10 @@ export class EmailService {
       const goneDraft = draft && !draftStays ? this.readRawRow(draft.id) : null;
       const left = this.db.transaction(() => {
         this.db.query(
-          `INSERT INTO mod_emails (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr)
-           VALUES (?, 'sent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO mod_emails (id, folder, from_addr, to_addr, subject, body, text_rest, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr)
+           VALUES (?, 'sent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
-          rowId, mail.fromAddr, mail.toAddr, subject, mail.body, Date.now(), accountId,
+          rowId, mail.fromAddr, mail.toAddr, subject, text.body, text.rest, Date.now(), accountId,
           threadId ?? mail.threadId ?? localThread(accountId, inReplyTo || bareSubject(subject) || rowId),
           mail.messageId, inReplyTo ?? null, mail.references ?? null,
         );

@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { firstChars, readCharacters } from '@goodvibes/contracts';
+import { charactersInSteps, firstChars, readCharacters } from '@goodvibes/contracts';
 import { doAtOnce, doInSteps } from '@goodvibes/sandbox';
 import { readImapLiteralSize } from './imap-protocol.ts';
 import { addressOnTheWay } from './mail-address.ts';
@@ -320,17 +320,37 @@ function* readQuotedPrintable(raw: Uint8Array): Generator<void, Buffer> {
   return bytes.subarray(0, written);
 }
 
+/** Decodes base64 in small steps. What is no sign of it is left out, as the lines are. */
+function* readBase64(raw: Buffer): Generator<void, Buffer> {
+  const bytes = Buffer.allocUnsafe(Math.ceil((raw.length * 3) / 4));
+  let size = 0;
+  /** The last signs, which make no whole group yet. */
+  let text = '';
+  for (let at = 0; at < raw.length; at += BYTES_AT_ONCE) {
+    const runs = (text + raw.toString('latin1', at, at + BYTES_AT_ONCE).replace(/[^\w+/=-]+/g, '')).split(/=+/);
+    text = runs.pop()!;
+    // A mailing list can put its own text behind the end of the first one
+    for (const run of runs) size += bytes.write(run, size, 'base64');
+    const whole = text.length - (text.length % 4);
+    size += bytes.write(text.slice(0, whole), size, 'base64');
+    text = text.slice(whole);
+    yield;
+  }
+  size += bytes.write(text, size, 'base64');
+  return bytes.subarray(0, size);
+}
+
 /** The bytes of a part, from the form it travels in. */
 export async function decodeTransferEncoding(raw: Uint8Array, encoding: string): Promise<Buffer> {
   const enc = encoding.trim().toLowerCase();
   const bytes = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
-  if (enc === 'base64') return Buffer.from(bytes.toString('latin1').replace(/\s+/g, ''), 'base64');
+  if (enc === 'base64') return doInSteps(readBase64(bytes));
   return enc === 'quoted-printable' ? doInSteps(readQuotedPrintable(bytes)) : bytes;
 }
 
 export async function decodeMimeBody(raw: string | Uint8Array, encoding = '7bit', charset?: string): Promise<string> {
   if (typeof raw === 'string' && !/^\s*(?:base64|quoted-printable)\s*$/i.test(encoding)) return raw;
-  return readCharacters(await decodeTransferEncoding(typeof raw === 'string' ? Buffer.from(raw) : raw, encoding), charset);
+  return doInSteps(charactersInSteps(await decodeTransferEncoding(typeof raw === 'string' ? Buffer.from(raw) : raw, encoding), charset));
 }
 
 /**

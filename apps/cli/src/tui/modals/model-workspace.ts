@@ -1,4 +1,5 @@
 import { detailsNotice, isModelMeant, listNotices, rankModels, rankProviders, type ModelLists } from '@goodvibes/client-runtime';
+import type { PinnedModels } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
   beginModal,
@@ -67,9 +68,44 @@ export interface ModelCatalogEntry {
   readonly releaseDate?: string | undefined;
   readonly listedAt?: number | undefined;
   readonly available: boolean;
-  readonly pinned?: boolean | undefined;
-  readonly recent?: boolean | undefined;
+  /** The one of the chat. */
+  readonly isCurrent?: boolean | undefined;
+  /** Its place among the pinned ones. */
+  readonly pinRank?: number | undefined;
+  /** Its place among those chosen last. */
+  readonly recentRank?: number | undefined;
+  /** Pinned or chosen last, and in no list of a provider: its ID was typed, or the provider isn't there any more. */
+  readonly isUnlisted?: boolean | undefined;
   readonly synthetic?: ModelCatalogSyntheticMeta | undefined;
+}
+
+const ranksOf = (ids: readonly string[]): ReadonlyMap<string, number> => new Map(ids.map((id, rank) => [id, rank]));
+
+/** The models with their places in the two lists as they are now. What stands there and is in no list of a provider is added. */
+export function placeModels(models: readonly ModelCatalogEntry[], { pinned, recent }: PinnedModels): readonly ModelCatalogEntry[] {
+  const pinRanks = ranksOf(pinned);
+  const recentRanks = ranksOf(recent);
+  const place = (m: ModelCatalogEntry): ModelCatalogEntry => ({ ...m, pinRank: pinRanks.get(m.id), recentRank: recentRanks.get(m.id) });
+  const listed = models.filter((m) => !m.isUnlisted);
+  const known = new Set(listed.map((m) => m.id));
+  const unlisted = [...new Set([...pinned, ...recent])].filter((id) => !known.has(id)).map((id): ModelCatalogEntry => {
+    const provider = id.split('/', 1)[0] ?? id;
+    return { id, provider, available: listed.some((m) => m.available && m.provider === provider), isUnlisted: true };
+  });
+  return [...listed, ...unlisted].map(place);
+}
+
+const pinWord = ({ pinRank }: ModelCatalogEntry): string => (pinRank === undefined ? 'pin' : 'unpin');
+
+const isPlaced = (m: ModelCatalogEntry): boolean => m.pinRank !== undefined || m.recentRank !== undefined;
+
+/** The pinned ones, and those chosen last that aren't pinned, each in their order. */
+function placedModels(models: readonly ModelCatalogEntry[]): { readonly pinned: ModelCatalogEntry[]; readonly recent: ModelCatalogEntry[] } {
+  const placed = models.filter(isPlaced);
+  return {
+    pinned: placed.filter((m) => m.pinRank !== undefined).sort((a, b) => (a.pinRank ?? 0) - (b.pinRank ?? 0)),
+    recent: placed.filter((m) => m.pinRank === undefined).sort((a, b) => (a.recentRank ?? 0) - (b.recentRank ?? 0)),
+  };
 }
 
 export interface ModelWorkspaceProviderSummary {
@@ -160,7 +196,7 @@ export function buildModelWorkspaceProviderSummaries(
 ): ModelWorkspaceProviderSummary[] {
   const buckets = new Map<string, ModelCatalogEntry[]>();
   for (const m of models) {
-    if (!matchesCategoryAndAvailability(m, opts)) continue;
+    if (m.isUnlisted || !matchesCategoryAndAvailability(m, opts)) continue;
     const list = buckets.get(m.provider) ?? [];
     list.push(m);
     buckets.set(m.provider, list);
@@ -201,6 +237,10 @@ export function buildModelWorkspaceProviderSummaries(
 
 export interface ModelWorkspaceViewResult {
   readonly mode: 'providers' | 'search' | 'provider-models' | 'grouped';
+  /** Above the providers. In a search and among the models of a provider they stand first. */
+  readonly pinnedMatches: readonly ModelCatalogEntry[];
+  /** Those chosen last that aren't pinned. */
+  readonly recentMatches: readonly ModelCatalogEntry[];
   readonly providerMatches: readonly ModelWorkspaceProviderSummary[];
   readonly syntheticMatches: readonly ModelCatalogEntry[];
   readonly modelMatches: readonly ModelCatalogEntry[];
@@ -230,8 +270,8 @@ function rankCatalogModels(models: readonly ModelCatalogEntry[], query: string):
       provider: m.provider,
       configured: m.available,
       subscriptionProvider: m.pricingTier === 'subscription',
-      pinned: Boolean(m.pinned),
-      ...(m.recent ? { recentRank: 0 } : {}),
+      pinned: m.isCurrent === true || m.pinRank !== undefined,
+      recentRank: m.recentRank,
       releaseDate: m.releaseDate,
       entry: m,
     })),
@@ -242,7 +282,8 @@ function rankCatalogModels(models: readonly ModelCatalogEntry[], query: string):
 /**
  * Compute the exact ordered list of interactive rows for Model Workspace (memoized by input
  * tuple so repeated render frames and Up/Down navigation never re-sort the full catalog):
- * - Level 1 (`selectedProvider === null`, empty query): Provider list first, those that are ready before the rest.
+ * - Level 1 (`selectedProvider === null`, empty query): the pinned models, those chosen last, and the providers, those that
+ *   are ready before the rest.
  * - Level 1 (`selectedProvider === null`, non-empty query): Strictly separated sections:
  *     1. `providers` (matched ONLY by provider ID / displayName)
  *     2. `several providers` and
@@ -293,6 +334,8 @@ export function resolveModelWorkspaceView(input: {
   return result;
 }
 
+const NONE_ABOVE = { pinnedMatches: [], recentMatches: [] } as const;
+
 function computeModelWorkspaceView(
   input: {
     readonly models: readonly ModelCatalogEntry[];
@@ -319,6 +362,7 @@ function computeModelWorkspaceView(
     const modelMatches = groupedSections.flatMap((sec) => sec.models);
     return {
       mode: 'grouped',
+      ...NONE_ABOVE,
       providerMatches: [],
       syntheticMatches: [],
       modelMatches,
@@ -335,6 +379,7 @@ function computeModelWorkspaceView(
     const matched = rankCatalogModels(filtered, q);
     return {
       mode: 'provider-models',
+      ...NONE_ABOVE,
       providerMatches: [],
       syntheticMatches: [],
       modelMatches: matched,
@@ -345,12 +390,18 @@ function computeModelWorkspaceView(
   const allProviders = buildModelWorkspaceProviderSummaries(input.models, input);
 
   if (!q) {
+    const { pinned, recent } = placedModels(input.models.filter((m) => matchesCategoryAndAvailability(m, input)));
     return {
       mode: 'providers',
+      pinnedMatches: pinned,
+      recentMatches: recent,
       providerMatches: allProviders,
       syntheticMatches: [],
       modelMatches: [],
-      flat: allProviders.map((provider) => ({ kind: 'provider' as const, provider })),
+      flat: [
+        ...[...pinned, ...recent].map((model) => ({ kind: 'model' as const, model })),
+        ...allProviders.map((provider) => ({ kind: 'provider' as const, provider })),
+      ],
     };
   }
 
@@ -386,6 +437,7 @@ function computeModelWorkspaceView(
 
   return {
     mode: 'search',
+    ...NONE_ABOVE,
     providerMatches,
     syntheticMatches,
     modelMatches,
@@ -412,8 +464,7 @@ export function groupModelCatalog(
   const sortModels = (list: ModelCatalogEntry[]): ModelCatalogEntry[] => rankCatalogModels(list, q);
 
   const sections: GroupedModelSection[] = [];
-  const pinned = sortModels(filtered.filter((m) => m.pinned));
-  const recent = sortModels(filtered.filter((m) => !m.pinned && m.recent));
+  const { pinned, recent } = placedModels(filtered);
   if (pinned.length > 0) sections.push({ title: 'Pinned', models: pinned });
   if (recent.length > 0) sections.push({ title: 'Recent', models: recent });
 
@@ -421,7 +472,7 @@ export function groupModelCatalog(
   const buckets = new Map<string, ModelCatalogEntry[]>();
   const uncataloged: ModelCatalogEntry[] = [];
   for (const m of filtered) {
-    if (m.pinned || m.recent) continue;
+    if (isPlaced(m)) continue;
     const key =
       groupBy === 'provider'
         ? m.provider
@@ -496,6 +547,7 @@ export function buildModelWorkspaceModal(input: {
   readonly lists?: ModelLists | undefined;
   /** This connection may choose a model for the chat, and not ask the providers anew or sign in to them. */
   readonly isLimited?: boolean | undefined;
+  readonly canPin?: boolean | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -546,9 +598,7 @@ export function buildModelWorkspaceModal(input: {
       markFg: isSynth ? (m.available ? tokens.brand : tokens.warning) : m.available ? tokens.success : tokens.textFaint,
       label: showProviderTag ? (isSynth ? m.id : m.id) : (bare || m.id),
       desc: showProviderTag && !isSynth ? undefined : (isSynth ? `${m.synthetic!.backends.slice(0, 3).map((b) => b.provider).join(' · ')}` : undefined),
-      right: isSynth
-        ? [synthTag, tierTag, ctxStr].filter(Boolean).join(' · ')
-        : [tierTag, ctxStr].filter(Boolean).join(' · '),
+      right: [m.pinRank === undefined ? '' : '▴', synthTag, tierTag, ctxStr].filter(Boolean).join(' · '),
       rightFg: m.pricingTier === 'free' ? tokens.success : isSynth ? tokens.brand : undefined,
       muted: !m.available,
       selected: idx === clamped,
@@ -562,6 +612,10 @@ export function buildModelWorkspaceModal(input: {
       for (const m of sec.models) pushModelRow(m, !input.selectedProvider);
     }
   } else if (view.mode === 'providers') {
+    for (const [header, models] of [['pinned', view.pinnedMatches], ['recent', view.recentMatches]] as const) {
+      if (models.length > 0) rows.push({ header, headerRight: `${models.length}` });
+      for (const m of models) pushModelRow(m, true);
+    }
     const readyProvs = view.providerMatches.filter((p) => p.available);
     const otherProvs = view.providerMatches.filter((p) => !p.available);
     if (readyProvs.length > 0) {
@@ -622,15 +676,18 @@ export function buildModelWorkspaceModal(input: {
     view.mode === 'grouped'
       ? `${view.groupedSections?.length ?? 0} ${view.groupedSections?.length === 1 ? 'group' : 'groups'} · ${modelsText(view.modelMatches.length)}`
       : view.mode === 'providers'
-        ? `${providersText(view.providerMatches.length)} · ${modelsText(input.models.length)}`
+        ? `${providersText(view.providerMatches.length)} · ${modelsText(input.models.filter((m) => !m.isUnlisted).length)}`
         : view.mode === 'search'
           ? `${view.providerMatches.length > 0 ? `${providersText(view.providerMatches.length)} · ` : ''}${modelsText(view.syntheticMatches.length + view.modelMatches.length)}`
           : modelsText(view.modelMatches.length);
 
   const providerHints: readonly KitHint[] = input.isLimited ? [] : [['ctrl+r', 'refresh'], ['ctrl+p', 'auth']];
+  const pinHint: readonly KitHint[] = input.canPin && focused?.kind === 'model'
+    ? [['→', pinWord(focused.model)]]
+    : [];
   const hints: KitHint[] = input.selectedProvider
-    ? [['↑↓', 'move'], ['⏎', 'use'], ['esc', 'back'], ...providerHints]
-    : [['↑↓', 'move'], ['⏎', focused?.kind === 'provider' ? 'open provider' : 'use model'], ...providerHints, ['esc', 'close']];
+    ? [['↑↓', 'move'], ['⏎', 'use'], ...pinHint, ['esc', 'back'], ...providerHints]
+    : [['↑↓', 'move'], ['⏎', focused?.kind === 'provider' ? 'open provider' : 'use model'], ...pinHint, ...providerHints, ['esc', 'close']];
 
   const frame = beginModal(input.cols, input.rows, {
     title,
@@ -654,6 +711,7 @@ export function buildModelWorkspaceModal(input: {
     { id: 'avail', label: input.availableOnly ? '● ready only' : '○ all providers', active: input.availableOnly },
     { id: 'group', label: `group: ${input.groupBy}`, active: input.groupBy !== 'provider' },
     ...(input.isLimited ? [] : [{ id: 'refresh', label: input.refreshing ? '⟳ refreshing' : '↻ refresh', active: Boolean(input.refreshing) }]),
+    ...(input.canPin && focused?.kind === 'model' ? [{ id: 'pin', label: `▴ ${pinWord(focused.model)}`, active: false }] : []),
   ]]);
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   if (bodyTop <= frame.bottom && twoCol) {
@@ -742,7 +800,11 @@ export function buildModelWorkspaceModal(input: {
               style: { fg: tokens.textMuted },
             }]
           : []),
-        { text: `Source: ${sourceLabel}${ageSuffix ? ` (${ageSuffix})` : ''}`, style: { fg: tokens.textFaint } },
+        ...(fm.pinRank === undefined ? [] : [{ text: 'Pinned', style: { fg: tokens.textMuted } }]),
+        {
+          text: fm.isUnlisted ? 'No provider has it in its list.' : `Source: ${sourceLabel}${ageSuffix ? ` (${ageSuffix})` : ''}`,
+          style: { fg: tokens.textFaint },
+        },
         ...missingLines,
         ...(!fm.available && !fm.synthetic && !input.isLimited
           ? [

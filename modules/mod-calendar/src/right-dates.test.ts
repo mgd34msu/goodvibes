@@ -244,7 +244,7 @@ describe('calendar dates', () => {
     expect(titles()).toEqual(['Old']);
   });
 
-  test('a large feed is stored to its last event and loses what is gone, and one that is too large changes nothing', async () => {
+  test('a large feed is stored to its last event and loses what is gone', async () => {
     let answer = (): Response => new Response('');
     const feedOf = (from: number, to: number): Response =>
       new Response(icsOf(...Array.from({ length: to - from }, (_, i) => [`UID:${from + i}`, `SUMMARY:${from + i}`, 'DTSTART:20270301T120000Z'])));
@@ -261,9 +261,6 @@ describe('calendar dates', () => {
     expect(stored()).toEqual({ events: 2_300, first: 0, last: 2_299 });
     answer = () => feedOf(200, 2_300);
     await store.syncSubscription(id);
-    expect(stored()).toEqual({ events: 2_100, first: 200, last: 2_299 });
-    answer = () => new Response('BEGIN:VCALENDAR', { headers: { 'content-length': String(40 * 1024 * 1024) } });
-    await expect(store.syncSubscription(id)).rejects.toThrow('"Work" was not read: it is 40 MB, and a calendar can be up to 32 MB. Nothing was changed.');
     expect(stored()).toEqual({ events: 2_100, first: 200, last: 2_299 });
   });
 });

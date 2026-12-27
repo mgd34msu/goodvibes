@@ -1,15 +1,18 @@
 /** What a file has besides its content goes along when a new one takes its place: its group, its access list and its attributes. */
-import { fchmodSync, fchownSync, fstatSync, lstatSync, type Stats } from 'node:fs';
+import { chmodSync, fchmodSync, fchownSync, fstatSync, ftruncateSync, lstatSync, readSync, writeSync, type BigIntStats, type Stats } from 'node:fs';
 import { dlopen, FFIType } from 'bun:ffi';
 import { LIBRARIES } from './connection-checks.ts';
+import { NO_FOLDER } from './exchange-paths.ts';
 
 const ACCESS_LIST = 'system.posix_acl_access';
+/** The one that a folder gives to what is made in it. */
+const LIST_FOR_NEW = 'system.posix_acl_default';
 /** These say something about the content, which is another one now. */
 const ABOUT_CONTENT = new Set(['security.capability', 'security.ima', 'security.evm']);
 /** The most Linux has of either: the names of all attributes of a file, or the value of one. */
 const MOST_BYTES = 64 * 1024;
 
-const { i32, u32, u64, ptr } = FFIType;
+const { i32, i64, u32, u64, ptr } = FFIType;
 const named = (name: string): Buffer => Buffer.from(`${name}\0`);
 
 /** What SELinux knows a file by. Each new one gets it from the folder it is made in. */
@@ -88,6 +91,48 @@ function macCallsOf(library: string): MacCalls {
   };
 }
 
+/** What Linux and macOS both have, and Node has not. */
+interface FileCalls {
+  /** When it was read and changed, each as nanoseconds since 1970. */
+  readonly setTimes: (file: number, read: bigint, changed: bigint) => boolean;
+  /** The same for a link. The name is in an opened folder, or a whole path. */
+  readonly setLinkTimes: (folder: number, name: Buffer, read: bigint, changed: bigint) => boolean;
+  readonly setMode: (file: number | string, mode: number) => boolean;
+  /** Has an empty file share what is in another one, until one of them changes: with that, it takes no time and no room. */
+  readonly share: (from: number, to: number) => boolean;
+  /** The next place from there on that has something in it, or the next hole. Below 0 when there is none, or the drive can't tell. */
+  readonly nextContent: (fd: number, from: number) => number;
+  readonly nextHole: (fd: number, from: number) => number;
+}
+
+function fileCallsOf(library: string): FileCalls {
+  const { symbols } = dlopen(library, {
+    futimens: { args: [i32, ptr], returns: i32 },
+    utimensat: { args: [i32, ptr, ptr, i32], returns: i32 },
+    fchmod: { args: [i32, u32], returns: i32 },
+    chmod: { args: [ptr, u32], returns: i32 },
+    lseek: { args: [i32, i64, i32], returns: i64 },
+    ioctl: { args: [i32, u64, i32], returns: i32 },
+  });
+  // `FICLONE` on Linux. macOS shares only on one drive, where a file can just get another name.
+  const cloning = 0x40049409;
+  const second = 1_000_000_000n;
+  const both = (...times: readonly [bigint, bigint]): BigInt64Array => new BigInt64Array(times.flatMap((time) => {
+    // Before 1970, the seconds are counted down and their parts up.
+    const part = ((time % second) + second) % second;
+    return [(time - part) / second, part];
+  }));
+  const [content, hole, notThroughLink] = process.platform === 'darwin' ? [4, 3, 0x20] : [3, 4, 0x100];
+  return {
+    setTimes: (file, read, changed) => symbols.futimens(file, both(read, changed)) === 0,
+    setLinkTimes: (folder, name, read, changed) => symbols.utimensat(folder, name, both(read, changed), notThroughLink) === 0,
+    setMode: (file, mode) => (typeof file === 'number' ? symbols.fchmod(file, mode) : symbols.chmod(named(file), mode)) === 0,
+    share: (from, to) => process.platform === 'linux' && symbols.ioctl(to, cloning, from) === 0,
+    nextContent: (fd, from) => Number(symbols.lseek(fd, from, content)),
+    nextHole: (fd, from) => Number(symbols.lseek(fd, from, hole)),
+  };
+}
+
 /** From the library of this system, once. Undefined where it can't be loaded. */
 function once<T>(load: (library: string) => T): () => T | undefined {
   let loaded: T | null | undefined;
@@ -108,6 +153,17 @@ function once<T>(load: (library: string) => T): () => T | undefined {
 
 const attributes = once(attributesOf);
 const macCalls = once(macCallsOf);
+const fileCalls = once(fileCallsOf);
+
+/**
+ * Sets the permissions of an open file, or of what is at a path, with those bits that Bun leaves out: that what is new in a folder
+ * gets its group, that only who has made something in there can delete it, and that a program runs as its owner or group.
+ */
+export function setWholeMode(file: number | string, mode: number): void {
+  if ((mode & 0o7000) !== 0 && fileCalls()?.setMode(file, mode)) return;
+  if (typeof file === 'number') fchmodSync(file, mode);
+  else chmodSync(file, mode);
+}
 
 function gives(fd: number, uid: number, gid: number): boolean {
   try {
@@ -160,14 +216,9 @@ export function onlyRights(path: string | Buffer): Stats | null | undefined {
   return attributes()?.namesAt(path).some((name) => name !== LABEL) ? undefined : st;
 }
 
-/**
- * Gives a new file, which nobody else can open yet, what the one has whose place it takes. What only its owner or the
- * administrator could give stays behind, but nobody gets more rights by that. What makes a program run as somebody else
- * is never given on.
- */
-export function carryOver(from: number, to: number): void {
-  const [had, has] = [fstatSync(from), fstatSync(to)];
-  if (had.uid !== has.uid) gives(to, had.uid, had.gid);
+/** `isItself`: the new one has the same content and stands for the same file or folder from now on. */
+function give(from: number, to: number, had: Pick<Stats, 'uid' | 'gid' | 'mode'>, isItself: boolean): void {
+  if (had.uid !== fstatSync(to).uid) gives(to, had.uid, had.gid);
   const now = fstatSync(to);
   const keepsGroup = had.gid === now.gid || gives(to, now.uid, had.gid);
   if (process.platform === 'darwin') {
@@ -175,18 +226,78 @@ export function carryOver(from: number, to: number): void {
     macCalls()?.copyFacts(from, to);
   } else {
     const calls = attributes();
-    for (const name of calls?.names(from) ?? []) {
-      const value = name === ACCESS_LIST || ABOUT_CONTENT.has(name) ? undefined : calls?.get(from, name);
+    const names = calls?.names(from) ?? [];
+    for (const name of names) {
+      const value = name === ACCESS_LIST || (!isItself && ABOUT_CONTENT.has(name)) ? undefined : calls?.get(from, name);
       if (value) calls?.set(to, name, value);
     }
+    if (isItself && !names.includes(LIST_FOR_NEW)) calls?.remove(to, LIST_FOR_NEW);
   }
   const list = giveAccessList(from, to, keepsGroup);
-  if (list === 'given') return;
+  if (list === 'given' && !isItself) return;
   const [owner, group, others] = [had.mode & 0o700, had.mode & 0o070, had.mode & 0o007];
-  const mode = list === 'lost' ? owner : keepsGroup ? owner | group | others : owner | (others & (group >> 3));
+  // 4000: a program runs as its owner, who has to be the same one for that.
+  const all = had.mode & (!isItself ? 0o777 : had.uid === now.uid ? 0o7777 : 0o3777);
+  const mode = list === 'lost' ? owner : keepsGroup ? all : owner | (others & (group >> 3));
   try {
-    fchmodSync(to, mode);
+    setWholeMode(to, mode);
   } catch {
     // Ignore on filesystems without POSIX fchmod
+  }
+}
+
+/**
+ * Gives a new file, which nobody else can open yet, what the one has whose place it takes. What only its owner or the
+ * administrator could give stays behind, but nobody gets more rights by that. What makes a program run as somebody else
+ * is never given on.
+ */
+export function carryOver(from: number, to: number): void {
+  give(from, to, fstatSync(from), false);
+}
+
+/**
+ * Gives the copy of a file or a folder that goes to another disk all that this one has, also what is said of its content, every
+ * right, and when it was read and changed. `st` is from before the copying, for which it can have been read and opened to its owner.
+ */
+export function carryWhole(from: number, to: number, st: BigIntStats): void {
+  give(from, to, { uid: Number(st.uid), gid: Number(st.gid), mode: Number(st.mode) }, true);
+  fileCalls()?.setTimes(to, st.atimeNs, st.mtimeNs);
+}
+
+/** Says of a new link when the one that it is a copy of was read and changed. `folder`: an opened one, for a name in it instead of a whole path. */
+export function giveLinkTimes(name: string | Buffer, st: BigIntStats, folder = NO_FOLDER): void {
+  fileCalls()?.setLinkTimes(folder, Buffer.concat([Buffer.from(name), Buffer.alloc(1)]), st.atimeNs, st.mtimeNs);
+}
+
+const COPIED_AT_ONCE = 1024 * 1024;
+
+/** Puts what is in one open file into another one that is empty. What takes no room in the first takes none in the other. */
+export function copyContent(from: number, to: number): void {
+  if (fileCalls()?.share(from, to)) return;
+  const piece = Buffer.allocUnsafe(COPIED_AT_ONCE);
+  for (const [begin, end] of partsOf(from)) {
+    let at = begin;
+    while (at < end) {
+      const bytes = readSync(from, piece, 0, Math.min(piece.length, end - at), at);
+      if (bytes === 0) break;
+      for (let put = 0; put < bytes;) put += writeSync(to, piece, put, bytes - put, at + put);
+      at += bytes;
+    }
+  }
+  ftruncateSync(to, fstatSync(from).size);
+}
+
+/** The parts of a file that have something in them. Where the drive can't tell, it is all one part. */
+function* partsOf(fd: number): Generator<readonly [from: number, to: number], void> {
+  const calls = fileCalls();
+  if (!calls || calls.nextHole(fd, 0) < 0) {
+    yield [0, Infinity];
+    return;
+  }
+  for (let from = calls.nextContent(fd, 0); from >= 0;) {
+    const hole = calls.nextHole(fd, from);
+    const to = hole > from ? hole : Infinity;
+    yield [from, to];
+    from = to === Infinity ? -1 : calls.nextContent(fd, to);
   }
 }

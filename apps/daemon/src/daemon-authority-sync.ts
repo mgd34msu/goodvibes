@@ -36,6 +36,7 @@ import {
   isAllowedDecisionSecretKey,
   isAllowedEmbeddingsSecretKey,
 } from './judgment-wiring.ts';
+import { bringPinnedModels } from './pinned-models.ts';
 
 type SharedConfigEntry = ReturnType<ClusterService['group']['getConfigReplica']>['entries'][string];
 
@@ -70,6 +71,8 @@ export interface DaemonAuthoritySync {
   readonly syncClusterSetting: (key: string, value: unknown | undefined) => void;
   readonly syncClusterNeverRunRules: () => void;
   readonly bringNeverRunRules: () => void;
+  /** The pinned models of a machine that joins or begins a group go along. */
+  readonly bringModels: () => void;
   readonly syncClusterDevices: (revokedDeviceId?: string) => void;
   readonly applyClusterStateToLocal: () => void;
 }
@@ -245,6 +248,11 @@ export function createDaemonAuthoritySync(deps: {
     if (policy.listNeverRunPatterns().every(({ pattern }) => shared.has(pattern))) return;
     addNeverRunRules(shared);
     syncClusterNeverRunRules();
+  };
+
+  const bringModels = (): void => {
+    const entries = live.clusterService?.group.getConfigReplica().entries;
+    bringPinnedModels({ sink, notifySettingChanged, syncClusterSetting }, (setting) => entries?.[setting]?.deleted === false);
   };
 
   const syncClusterDevices = (revokedDeviceId?: string): void => {
@@ -882,6 +890,7 @@ export function createDaemonAuthoritySync(deps: {
     syncClusterSetting,
     syncClusterNeverRunRules,
     bringNeverRunRules,
+    bringModels,
     syncClusterDevices,
     applyClusterStateToLocal,
   };

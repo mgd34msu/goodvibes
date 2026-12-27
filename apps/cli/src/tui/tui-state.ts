@@ -41,6 +41,7 @@ import {
   type MessageRecord,
   type NextMessageSuggestion,
   type PermissionMode,
+  type PinnedModels,
   type PluginQuestion,
   type ProgramServerRef,
   type HooksThatCannotRun,
@@ -252,6 +253,8 @@ export type ActiveWorkspaceModal =
       readonly kind: 'model';
       readonly sessionId?: string | undefined;
       models: readonly ModelCatalogEntry[];
+      /** Those that are pinned and those chosen last. They have their places in `models`. */
+      places?: PinnedModels | undefined;
       providerNames: Readonly<Record<string, string>>;
       selectedProvider: string | null;
       query: string;
@@ -1012,7 +1015,7 @@ export function mapRpcModelToEntry(m: RpcModelCatalogItem, curModel: string | un
     ...(m.listedAt !== undefined ? { listedAt: m.listedAt } : {}),
     ...(m.synthetic ? { synthetic: m.synthetic } : {}),
     available: m.available,
-    ...(m.id === curModel ? { pinned: true } : {}),
+    ...(m.id === curModel ? { isCurrent: true } : {}),
   };
 }
 

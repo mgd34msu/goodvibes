@@ -1,10 +1,12 @@
 import { firstChars } from '@goodvibes/contracts';
+import type { ReactNode } from 'react';
 
 /** About two hundred lines. */
 const BLOCK_CHARS = 20_000;
 
-/** A text of many MB in blocks of whole lines, so that it takes the browser no more memory and time than what is in view. */
-export function TextInBlocks({ text, maxHeight }: { readonly text: string; readonly maxHeight: number }) {
+/** What stands in an element of the class `gv-text-blocks`: a long text in blocks of whole lines. */
+export function textBlocks(text: string): ReactNode {
+  if (text.length <= 2 * BLOCK_CHARS) return text;
   const blocks = [];
   for (let at = 0; at < text.length;) {
     const rest = text.slice(at, at + 2 * BLOCK_CHARS);
@@ -14,5 +16,10 @@ export function TextInBlocks({ text, maxHeight }: { readonly text: string; reado
     blocks.push(<div key={at}>{block}</div>);
     at += block.length;
   }
-  return <pre className="gv-code gv-text-blocks" style={{ maxHeight, overflow: 'auto', fontSize: 12 }}>{blocks}</pre>;
+  return blocks;
+}
+
+/** A text of many MB in blocks of whole lines, so that it takes the browser no more memory and time than what is in view. */
+export function TextInBlocks({ text, maxHeight }: { readonly text: string; readonly maxHeight: number }) {
+  return <pre className="gv-code gv-text-blocks" style={{ maxHeight, overflow: 'auto', fontSize: 12 }}>{textBlocks(text)}</pre>;
 }

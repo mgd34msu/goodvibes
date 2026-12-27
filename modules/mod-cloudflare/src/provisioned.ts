@@ -297,7 +297,11 @@ export function describeDeployedResources(
   record: CloudflareProvisionedResources | null,
   begun: readonly BegunThing[] = [],
 ): readonly { readonly kind: string; readonly id: string; readonly message: string }[] {
-  const out = begun.map((thing) => ({ kind: thing.kind as string, id: thing.name, message: `${describeBegun(thing)}, not finished` }));
+  const out = begun.map((thing) => ({
+    kind: thing.kind as string,
+    id: thing.name,
+    message: `${describeBegun(thing)}${thing.isUnclear ? ': it is not known yet whether it is there' : ', not finished'}`,
+  }));
   if (!record) return out;
   if (record.worker?.name) {
     out.push({

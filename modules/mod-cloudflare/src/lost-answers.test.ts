@@ -60,7 +60,7 @@ test('a lost key is deleted later, and the one of the user with the same name is
   cloudflare.keys.push({ id: 'mine', name: 'home', value: 'known-to-the-user' });
   const manager = start(cloudflare, new Database(':memory:'), new Map());
   cloudflare.loses = 'connection';
-  await expect(manager.createOperationalToken({ ...ONLY_A_TUNNEL, tokenName: 'home' })).rejects.toThrow('its value is lost');
+  await expect(manager.createOperationalToken({ ...ONLY_A_TUNNEL, tokenName: 'home' })).rejects.toThrow('It is not known yet whether the key "home" was made');
   cloudflare.isGone = false;
   expect(cloudflare.keys.map(({ id }) => id)).toEqual(['mine', 'made_1']);
   await manager.disable({ accountId: 'acc_1', deleteTunnel: true });
@@ -74,7 +74,7 @@ test('what a set-up made before it broke off is used by the next one, and delete
   const saved = new Map<string, string>();
   const first = start(cloudflare, db, saved);
   cloudflare.loses = 'connection';
-  await expect(first.provision({ ...ONLY_A_TUNNEL, startConnector: false })).rejects.toThrow('may have been made all the same');
+  await expect(first.provision({ ...ONLY_A_TUNNEL, startConnector: false })).rejects.toThrow('It is not known yet whether the tunnel goodvibes-daemon was made');
   await first.dispose();
 
   cloudflare.isGone = false;

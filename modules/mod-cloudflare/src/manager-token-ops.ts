@@ -1,7 +1,7 @@
 import { redactLocalText } from '@goodvibes/redaction';
 import type { DnsLookupFn } from '@goodvibes/sandbox';
 import type { CloudflareAccessJwtVerifier } from './access-client.ts';
-import { noting } from './begun.ts';
+import { cameUpSince, noting } from './begun.ts';
 import { CloudflareApiClient } from './client.ts';
 import {
   CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY,
@@ -351,6 +351,7 @@ export async function createOperationalTokenOperation(
   const begun = ctx.state.begunIn(accountId);
   // The value of one that an earlier time made and did not save is lost, so it is of no use.
   const lostKeys = (keysBefore ?? []).filter((key) => key.id !== existingRecord?.tokenId && begun.isLost('key', key));
+  const unclearKeys = keysBefore ? begun.unclear('key') : [];
   const others = (keysBefore ?? []).filter((key) => key.name === tokenName).map(({ id }) => id);
   // Without the list it isn't known which of this name are the user's own, so nothing is noted that would be deleted by its name.
   const created = await noting(keysBefore && begun, { kind: 'key', name: tokenName, ...(others.length > 0 ? { others } : {}) }, () => makeKey({
@@ -474,7 +475,8 @@ export async function createOperationalTokenOperation(
     await clearStaleAccountVaultSecrets(ctx, config);
   }
 
-  for (const { id, name } of lostKeys) {
+  const lateKeys = await cameUpSince(begun, unclearKeys, { seen: [...keysBefore ?? [], created], list: () => client.readUserTokens() });
+  for (const { id, name } of [...lostKeys, ...lateKeys]) {
     try {
       await client.revokeUserToken(id);
       begun.drop('key', name);

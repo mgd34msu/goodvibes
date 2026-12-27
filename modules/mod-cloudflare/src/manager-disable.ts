@@ -925,9 +925,14 @@ export async function disableOperation(
     for (const thing of begun.all(kind)) {
       const what = describeBegun(thing);
       try {
-        await removeBegun(await ensureClient(), inUse ? { ...thing, others: [...thing.others ?? [], inUse] } : thing);
+        const wasThere = await removeBegun(await ensureClient(), inUse ? { ...thing, others: [...thing.others ?? [], inUse] } : thing);
         begun.drop(kind, thing.name);
-        steps.push({ name: 'delete-begun', status: 'ok', message: `${what} was not finished and is deleted.` });
+        const message = !wasThere
+          ? `${what} is not at Cloudflare.`
+          : thing.isUnclear
+            ? `${what} was made after all and is deleted.`
+            : `${what} was not finished and is deleted.`;
+        steps.push({ name: 'delete-begun', status: 'ok', message });
       } catch (err) {
         steps.push({ name: 'delete-begun', status: 'warning', message: `${what} could not be deleted: ${await formatDisableErr(err)}` });
       }

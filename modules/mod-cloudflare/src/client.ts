@@ -604,7 +604,7 @@ export class CloudflareApiClient {
               .join('; ') || `HTTP ${resp.status}`
           : `HTTP ${resp.status}`;
         const errorStatus = !resp.ok && resp.status >= 400 ? resp.status : 502;
-        throw new CloudflareControlPlaneError(`Cloudflare API error: ${msg}`, 'CLOUDFLARE_API_ERROR', errorStatus);
+        throw new CloudflareControlPlaneError(`Cloudflare API error: ${msg}`, resp.ok ? 'CLOUDFLARE_REFUSED' : 'CLOUDFLARE_API_ERROR', errorStatus);
       }
 
       const rawResult = envelope.result ?? {};

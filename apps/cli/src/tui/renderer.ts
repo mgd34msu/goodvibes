@@ -190,7 +190,12 @@ function wrapApprovalTextLines(raw: string, maxWidth: number, maxLines: number):
 }
 
 /** Render an inline terminal approval prompt with single-key shortcuts (`y`/`a`/`w`/`n`/`d`). */
-export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePalette = resolveTuiTheme(), questionHint = QUESTION_HINT): string {
+export function renderApprovalCard(
+  approval: ApprovalRecord,
+  theme: TuiThemePalette = resolveTuiTheme(),
+  questionHint = QUESTION_HINT,
+  questionIndex = 0,
+): string {
   const width = getTerminalWidth();
   const innerW = Math.max(24, width - 4);
   const title = approval.askedBy ? `─ ${sanitizeDisplayText(approval.askedBy)} asks ` : '─ Approval Required ';
@@ -199,12 +204,12 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
   const safeToolName = sanitizeDisplayText(approval.toolName);
   const safeKind = sanitizeDisplayText(approvalKind(approval));
   const headerLine = `│ ${ansiWrap(theme.warning, `[${safeKind}]`)} ${ansiWrap(theme.warning, truncateDisplay(safeToolName, Math.max(12, innerW - safeKind.length - 4)))}`;
-  // A question card lists its first question; the next ones follow as each is answered.
-  const question = approval.questions?.[0];
+  // A question card lists the question that is answered next; the others follow as each is answered.
+  const question = approval.questions?.[questionIndex];
   // Whatever is typed at a question is its answer, so no key can show the rest of it: it is printed whole.
   const atMost = (count: number): number => (question ? Infinity : count);
   const summaryWrapped = question
-    ? { lines: formatQuestionLines(approval, 0).flatMap((line) => wrapAnsiLine(line, innerW)), truncated: false }
+    ? { lines: formatQuestionLines(approval, questionIndex).flatMap((line) => wrapAnsiLine(line, innerW)), truncated: false }
     : wrapApprovalTextLines(approval.summary, innerW, 8);
   const summaryLines = summaryWrapped.lines.map((line) => `│ ${line}`);
   if (summaryWrapped.truncated) {

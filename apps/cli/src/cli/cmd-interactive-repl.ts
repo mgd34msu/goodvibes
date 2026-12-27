@@ -425,13 +425,17 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const shown = activeClient.getState().approvals.find((a) => a.sessionId === state.activeSessionId);
     return shown?.questions?.length ? shown : undefined;
   };
+  const nextQuestionIndex = (card: ApprovalRecord): number => questionProgress.get(card.id)?.length ?? 0;
   /** The question of a card that is answered next. */
   const nextQuestion = (card: ApprovalRecord | undefined): ApprovalQuestion | undefined =>
-    card?.questions?.[questionProgress.get(card.id)?.length ?? 0];
+    card?.questions?.[nextQuestionIndex(card)];
   // With `--accessible` everything that is typed into the line is shown, so a secret has a hidden field of its own.
   const isLineShown = inlineAccessible && !options.stdin && process.stdin.isTTY;
   const questionHint = (question: ApprovalQuestion | undefined): string =>
     `${question?.secret && isLineShown ? HIDDEN_QUESTION_HINT : QUESTION_HINT} Ctrl+C stops the turn.`;
+  /** Writes a card with the question that is open. The ones before it may have been answered already. */
+  const writeCard = (card: ApprovalRecord): void =>
+    writeInline(renderApprovalCard(card, getEffectiveTheme(), questionHint(nextQuestion(card)), nextQuestionIndex(card)));
   /** The secrets this window says the agent wants, by the id of the request. */
   const requestsShown = new Map<string, string>();
   /** Requests answered here of which the client's state doesn't know yet that they are over. */
@@ -455,13 +459,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     }
     const pending = activeClient.getState().approvals.filter((a) => a.sessionId === state.activeSessionId);
     if (pending.length === 0) return;
-    const theme = getEffectiveTheme();
     const now = Date.now();
     for (const a of pending) {
       if (!approvalShownAtById.has(a.id)) {
         approvalShownAtById.set(a.id, now);
       }
-      writeInline(renderApprovalCard(a, theme, questionHint(a.questions?.[0])));
+      writeCard(a);
     }
   };
   let repaintPromptFn: (() => void) | null = null;
@@ -616,7 +619,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (!inlineTurnActive) repaintPromptFn?.();
     } else if (env.event.type === 'approval.requested') {
       approvalShownAtById.set(env.event.approval.id, Date.now());
-      writeInline(renderApprovalCard(env.event.approval, theme, questionHint(env.event.approval.questions?.[0])));
+      writeCard(env.event.approval);
       repaintPromptFn?.();
     } else if (env.event.type === 'approval.resolved' && typedSecret?.askedBy === env.event.approval.id) {
       typedSecret.isOver = true;
@@ -760,7 +763,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     /** To be called when a question may have come up or gone. */
     const noteAsked = (): void => {
       const card = openQuestionCard();
-      const id = pluginQuestion()?.promptId ?? (card && `${card.id}:${questionProgress.get(card.id)?.length ?? 0}`);
+      const id = pluginQuestion()?.promptId ?? (card && `${card.id}:${nextQuestionIndex(card)}`);
       if (id !== asked?.id) asked = id === undefined ? undefined : { id, at: Infinity, wasWriting: rl.line !== '' || longLines?.isEmpty === false };
       if (!asked) return;
       if (modalActive) asked.at = Infinity;
@@ -2198,9 +2201,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           return;
         }
         if (step.kind === 'next') {
-          const index = questionProgress.get(card.id)?.length ?? 0;
-          const question = card.questions![index]!;
-          writeInline(`\n${formatQuestionLines(card, index).join('\n')}\n${questionHint(question)}\n`);
+          writeInline(`\n${formatQuestionLines(card, nextQuestionIndex(card)).join('\n')}\n${questionHint(nextQuestion(card))}\n`);
         } else {
           try {
             await activeClient.call('approval.resolve', {

@@ -283,7 +283,7 @@ export async function fillSecretBatchImpl(
           if (!isSeen(el)) return 'unseen';
           ${forms === undefined ? 'return \'found\';' : `${markCardFrame(cardMark)} ${TYPE_HELPER} return typeInto(el, ${JSON.stringify(forms)}, ${JSON.stringify(!TEXT_FIELDS.has(fieldName ?? ''))}) ? 'typed' : 'rejected';`}
         })()`;
-        const { evalRes, frameUrl } = await host.evaluateInIsolatedWorld(cdp, expr, placed.address);
+        const { evalRes, frameUrl } = await host.evaluateInIsolatedWorld(cdp, expr, { ...placed.address, isHeard: forms !== undefined });
         if (frameUrl !== undefined && frameUrl !== placed.url) return 'moved';
         return (evalRes['result'] as { value?: FrameFieldAnswer } | undefined)?.value ?? 'rejected';
       };
@@ -358,7 +358,7 @@ export async function fillSecretBatchImpl(
               el.dispatchEvent(new Event('change', { bubbles: true }));
               return true;
             })()`;
-              const { evalRes: res, frameUrl } = await host.evaluateInIsolatedWorld(cdp, expr);
+              const { evalRes: res, frameUrl } = await host.evaluateInIsolatedWorld(cdp, expr, { isHeard: true });
               if (frameUrl !== undefined && parsePinnedHttpsOrigin(frameUrl) !== pageOrigin) {
                 return false;
               }

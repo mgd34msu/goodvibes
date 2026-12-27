@@ -990,7 +990,7 @@ export class ClusterJobLeaseManager {
     const lease = machine && this.getLease(job.jobId);
     if (!lease) return false;
     // The job itself is still on its way there.
-    if (this.db.query('SELECT 1 FROM mod_cluster_job_claims WHERE job_id = ?').get(job.jobId) !== null) return undefined;
+    if (this.isUnconfirmed(job.jobId)) return undefined;
     const lastWordAt = Math.max(lease.lastHeartbeatAt, machine.silentSince);
     if (machine.heardAt - lastWordAt >= (2 / 3) * lease.leaseTtlMs) return true;
     return this.nowFn() - lastWordAt < 1.5 * lease.leaseTtlMs ? undefined : false;
@@ -1440,6 +1440,11 @@ export class ClusterJobLeaseManager {
     });
   }
 
+  /** Whether the machine of a job given away here has not said yet that the job arrived. */
+  isUnconfirmed(jobId: string): boolean {
+    return this.db.query('SELECT 1 FROM mod_cluster_job_claims WHERE job_id = ?').get(jobId) !== null;
+  }
+
   /** Whether the machine of a job given away here has not all yet of the long text the job begins with. */
   isClaimOnTheWay(jobId: string): boolean {
     return this.db.query('SELECT 1 FROM mod_cluster_job_claims WHERE job_id = ? AND OCTET_LENGTH(claim) > ?').get(jobId, SHORT_FRAME_CHARS) !== null;
@@ -1571,9 +1576,10 @@ export class ClusterJobLeaseManager {
   /** Gives a job up whose machine does not come back. */
   giveUp(jobId: string): void {
     this.longFrames.forgetJob(jobId);
-    this.forgetClaim(jobId);
     const lease = this.getLease(jobId);
+    // Those who hear of it still ask whether the job had arrived there.
     if (lease) this.expireLease(lease, this.nowFn());
+    this.forgetClaim(jobId);
   }
 
   /**

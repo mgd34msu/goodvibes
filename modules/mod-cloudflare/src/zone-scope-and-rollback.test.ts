@@ -479,7 +479,7 @@ describe('mod-cloudflare', () => {
     expect(okRes.workerHealth).toEqual({ ok: true, status: 200 });
     expect(seenRequests[0]?.url).toBe('https://trusted-worker.example.com/batch/health');
     expect(seenRequests[0]?.auth).toBe(`Bearer ${clientToken}`);
-    expect(seenRequests[0]?.redirect).toBe('manual');
+    expect(seenRequests[0]?.redirect).toBe('error');
 
     // 2. Mismatched origin MUST NOT receive stored workerClientToken
     const mismatchRes = await mgr.verify({ workerBaseUrl: 'https://other-worker.example.com' });

@@ -57,6 +57,7 @@ export type RefusalCode =
   | 'BRANCH_NOT_THERE'
   | 'CHANNEL_MOVED'
   | 'CHAT_FILES_MISSING'
+  | 'CUT_OFF_BY_END'
   | 'FORBIDDEN'
   | 'NEEDS_CLIENT_ID'
   | 'NEEDS_HTTPS'

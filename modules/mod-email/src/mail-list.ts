@@ -1,7 +1,8 @@
 /** Which mails stand on one page of a folder, and which of them a search is after. */
 import type { Database } from 'bun:sqlite';
 import { foldSearchText } from '@goodvibes/contracts';
-import { rowsWithWord, runStatements, searchedWords, type IndexedTexts, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runStatements, searchedWords, TableReads, type IndexedTexts, type ReadApart, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { doInSteps } from '@goodvibes/sandbox';
 import type { EmailFolder } from './headers-and-attachments.ts';
 
 const MAIL_TEXTS: IndexedTexts = { table: 'mod_emails', index: 'mod_emails_fts', text: 'body' };
@@ -34,47 +35,71 @@ export const MAIL_LIST_MIGRATION: SchemaMigrationSpec = {
   },
 };
 
-/** The mails that have a file with this in its name. */
-function mailsWithFile(db: Database, files: ReadonlyArray<{ readonly mail: string; readonly name: string }>, folded: string): readonly number[] {
-  const mails = files.filter((file) => file.name.includes(folded)).map((file) => file.mail);
-  if (mails.length === 0) return [];
-  return db.query<{ r: number }, [string]>('SELECT rowid AS r FROM mod_emails WHERE id IN (SELECT value FROM json_each(?))')
-    .all(JSON.stringify(mails)).map((row) => row.r);
+/** One page of the mails. */
+export interface MailRows {
+  readonly rowIds: readonly number[];
+  /** When the last of them came in. */
+  readonly lastAt?: number | undefined;
+  /** How many there are on all pages. */
+  readonly total: number;
 }
 
+/** Reads what stands in the lists of mails, in a thread when there are many mails. */
+export const readsOfMails = (db: Database, readApart: ReadApart | undefined): TableReads => new TableReads(db, MAIL_TEXTS.table, readApart);
+
 /**
- * The rowids of one page of the mails, the newest first, when the last of them came in, and how many there are in all.
- * With a query: of those that hold every word of it. A word counts anywhere in the addresses, the subject and the names
- * of the files, and at the start of a word in the text.
+ * One page of the mails, the newest first. With a query: of those that hold every word of it. A word counts anywhere in
+ * the addresses, the subject and the names of the files, and at the start of a word in the text.
  */
-export function pageOfMails(db: Database, page: {
+export async function pageOfMails(reads: TableReads, { folder, query = '', limit, offset }: {
   readonly folder?: EmailFolder | undefined;
   readonly query?: string | undefined;
   readonly limit: number;
   readonly offset: number;
-}): { readonly rowIds: readonly number[]; readonly lastAt?: number | undefined; readonly total: number } {
-  const where = page.folder === undefined ? '' : 'WHERE folder = ?';
-  const folder = page.folder === undefined ? [] : [page.folder];
-  const words = searchedWords(page.query ?? '');
+}, signal?: AbortSignal): Promise<MailRows> {
+  const where = folder === undefined ? '' : 'WHERE folder = ?';
+  const params = folder === undefined ? [] : [folder];
+  const words = searchedWords(query);
   if (words.length === 0) {
-    const total = db.query<{ c: number }, string[]>(`SELECT COUNT(*) AS c FROM mod_emails ${where}`).get(...folder)?.c ?? 0;
-    const rows = db.query<{ r: number; at: number }, (string | number)[]>(
+    const [count] = await reads.rows<{ c: number }>(`SELECT COUNT(*) AS c FROM mod_emails ${where}`, params, signal);
+    const rows = [...await reads.rows<{ r: number; at: number }>(
       `SELECT rowid AS r, received_at AS at FROM mod_emails ${where} ORDER BY received_at DESC, rowid DESC LIMIT ? OFFSET ?`,
-    ).all(...folder, page.limit, page.offset);
-    return { rowIds: rows.map((row) => row.r), lastAt: rows.at(-1)?.at, total };
+      [...params, limit, offset],
+      signal,
+    )];
+    return { rowIds: rows.map((row) => row.r), lastAt: rows.at(-1)?.at, total: count?.c ?? 0 };
   }
-  const files = db.query<{ mail: string; name: string }, []>('SELECT email_id AS mail, filename AS name FROM mod_email_attachments').all()
-    .map(({ mail, name }) => ({ mail, name: foldSearchText(name) }));
-  const wanted = words.map((word) => {
-    const folded = foldSearchText(word);
-    return { folded, rows: new Set([...rowsWithWord(db, MAIL_TEXTS, word), ...mailsWithFile(db, files, folded)]) };
-  });
-  const found = db.query<{ r: number; at: number; heading: string }, string[]>(
-    `SELECT rowid AS r, received_at AS at, from_addr || char(10) || to_addr || char(10) || subject AS heading FROM mod_emails ${where} ORDER BY received_at DESC, rowid DESC`,
-  ).all(...folder).filter((row) => {
-    const heading = foldSearchText(row.heading);
-    return wanted.every(({ folded, rows }) => rows.has(row.r) || heading.includes(folded));
-  });
-  const shown = found.slice(page.offset, page.offset + page.limit);
-  return { rowIds: shown.map((row) => row.r), lastAt: shown.at(-1)?.at, total: found.length };
+  // The mails are read first, so that the texts of all of them are there when those are looked through. What others read
+  // in the thread comes in between.
+  const mails = await reads.rows<{ r: number; at: number; heading: string }>(
+    `SELECT rowid AS r, received_at AS at, from_addr || char(10) || to_addr || char(10) || subject AS heading
+     FROM mod_emails ${where} ORDER BY received_at DESC, rowid DESC`,
+    params,
+    signal,
+  );
+  const files = await reads.rows<{ r: number; name: string }>(
+    'SELECT m.rowid AS r, a.filename AS name FROM mod_email_attachments a JOIN mod_emails m ON m.id = a.email_id', [], signal,
+  );
+  const wanted: Array<{ readonly folded: string; readonly rows: Set<number> }> = [];
+  for (const word of words) wanted.push({ folded: foldSearchText(word), rows: await reads.rowsWithWord(MAIL_TEXTS, word, signal) });
+  return doInSteps((function* () {
+    for (const { r, name } of files) {
+      const folded = foldSearchText(name);
+      for (const word of wanted) if (folded.includes(word.folded)) word.rows.add(r);
+      yield;
+    }
+    const rowIds: number[] = [];
+    let lastAt: number | undefined;
+    let total = 0;
+    for (const mail of mails) {
+      yield;
+      const heading = foldSearchText(mail.heading);
+      if (!wanted.every(({ folded, rows }) => rows.has(mail.r) || heading.includes(folded))) continue;
+      total += 1;
+      if (total <= offset || rowIds.length === limit) continue;
+      rowIds.push(mail.r);
+      lastAt = mail.at;
+    }
+    return { rowIds, lastAt, total };
+  })(), signal);
 }

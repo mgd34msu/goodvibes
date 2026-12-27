@@ -892,10 +892,10 @@ export class ModuleRegistry {
 
   /** What became of a call that a client gave an id. Waits for its end up to `waitMs`. */
   followCall(principalScope: string, callId: string, method: string, waitMs: number): Promise<CallFate> {
-    return this.calls.follow(principalScope, callId, this.rpcMethods.get(method)?.riskClass, waitMs);
+    return this.calls.follow(principalScope, callId, this.rpcMethods.get(method), waitMs);
   }
 
-  /** Stops a call that a client gave an id. False when there is no such call, or its method can't be stopped. */
+  /** Stops a call that a client gave an id, also one that isn't here yet. False when its method can't be stopped, or it has ended. */
   stopCall(principalScope: string, callId: string): boolean {
     return this.calls.stop(principalScope, callId);
   }
@@ -930,7 +930,7 @@ export class ModuleRegistry {
     const scopedIdemKey = idempotencyKey && isDoneOncePerKey(reg.method)
       ? `${principalScope}:${createHash('sha256').update(JSON.stringify(parsed.data ?? null)).digest('hex').slice(0, 16)}:${idempotencyKey}`
       : undefined;
-    return this.calls.run(principalScope, callId, reg.riskClass, (call) => this.handle(reg, parsed.data, call, scopedIdemKey));
+    return this.calls.run(principalScope, callId, reg, (call) => this.handle(reg, parsed.data, call, scopedIdemKey));
   }
 
   private async handle(reg: RpcMethodRegistration, params: unknown, call: RpcCall, scopedIdemKey: string | undefined): Promise<RpcOutcome> {

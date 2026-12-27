@@ -132,11 +132,16 @@ function openedHints(screen: MailScreen, opened: OpenedMail): readonly KitHint[]
   return [['↑↓', 'move'], ['PgUp/PgDn', 'scroll'], ...forRow, ['esc', 'back']];
 }
 
+// Kept, because a list of thousands is made anew for every key press
+const TIME = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+const DAY = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' });
+const DAY_AND_YEAR = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+
 export function dayOrTime(at: number): string {
   const date = new Date(at);
   const now = new Date();
-  if (date.toDateString() === now.toDateString()) return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-  return date.toLocaleDateString([], { day: 'numeric', month: 'short', ...(date.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }) });
+  if (date.toDateString() === now.toDateString()) return TIME.format(date);
+  return (date.getFullYear() === now.getFullYear() ? DAY : DAY_AND_YEAR).format(date);
 }
 
 export const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim();

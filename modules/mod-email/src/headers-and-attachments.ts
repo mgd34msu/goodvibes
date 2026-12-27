@@ -2,6 +2,7 @@ import type * as net from 'node:net';
 import type * as tls from 'node:tls';
 import { partHasLineBreak, partsNotRead, type PdfQuestion } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
+import type { ReadApart } from '@goodvibes/kernel';
 import type { UntrustedContentLedger } from '@goodvibes/policy';
 import { Pace, type DnsLookupFn } from '@goodvibes/sandbox';
 import type { EmailAccountRecord, EmailSecretStorePort } from './accounts.ts';
@@ -119,6 +120,8 @@ export interface EmailTransportOptions {
   readonly writeInSteps?: WriteInSteps | undefined;
   /** Does one large write, so that nothing else waits for the disk because of it. */
   readonly writeLarge?: ((write: () => void) => void) | undefined;
+  /** Reads what takes long in a thread. */
+  readonly readApart?: ReadApart | undefined;
 }
 
 export const VALID_FOLDERS: ReadonlySet<EmailFolder> = new Set(EMAIL_FOLDERS);

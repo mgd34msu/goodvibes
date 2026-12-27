@@ -7,7 +7,7 @@ import { BY_NAME, calledAs, REPORTS, type GitPush, type GitReports, type GitWatc
 import { askGit, askGitIn, GitSettingsCopy, readFileAt } from './git-settings.ts';
 import { STEPS_VARIABLE, type GitSteps, type LandlockRights } from './git-steps.ts';
 import { openFolder, type HeldFolder } from './held-folder.ts';
-import { moveBetween } from './move-entry.ts';
+import { moveBeside, moveBetween, savedBeside } from './move-entry.ts';
 import { isPathEqual } from './paths.ts';
 import { openForOwner, OWNER } from './rights.ts';
 import { coreSetting, folderOfGitFolder, hasSeparateSettings, hooksPathOf } from './worktree-git.ts';
@@ -308,9 +308,11 @@ exec ${quoted(hook)} "$@"
     this.isSaved = true;
     const all: (readonly [files: GitFiles, inside: string])[] = [...this.linked].map(([id, files]) => [files, `worktrees/${id}`]);
     if (this.files) all.push([this.files, '']);
+    const isLate = new Set<string>();
     for (const [files, inside] of all) {
       const { notes: more, late } = files.finish();
       notes.push(...more);
+      if (late.size > 0) isLate.add(inside);
       for (const [name, err] of late) {
         this.isSaved = false;
         notes.push(`${join(this.real, inside, name)} could not be saved (${err instanceof Error ? err.message : String(err)}). It is kept in ${this.folder}, and saved at the next start of GoodVibes.`);
@@ -319,11 +321,11 @@ exec ${quoted(hook)} "$@"
     const names = readdirSync(this.folder);
     // The history is complete now, so the list of where it was cut off is gone.
     const isComplete = !this.files && names.includes('packed-refs') && !names.includes('shallow') && lstatOrNull(join(this.real, 'shallow'))?.isFile() === true;
-    notes.push(...this.moveMade('', '', this.isClosed));
-    if (this.linked.size > 0) notes.push(...this.moveMade(LINKED, '', this.isClosed));
+    notes.push(...this.moveMade('', '', LINKED, this.isClosed, isLate.has('')));
+    if (this.linked.size > 0) notes.push(...this.moveMade(LINKED, '', 'worktrees', this.isClosed, false));
     for (const id of this.linked.keys()) {
-      // The pointer in there is GoodVibes' own.
-      notes.push(...this.moveMade(`${LINKED}/worktrees/${id}`, `worktrees/${id}`, (name) => name !== 'commondir' && CLOSED_IN_LINKED.has(name)));
+      const inside = `worktrees/${id}`;
+      notes.push(...this.moveMade(`${LINKED}/${inside}`, inside, 'commondir', (name) => CLOSED_IN_LINKED.has(name), isLate.has(inside)));
     }
     if (isComplete || this.made.length > 0) notes.push(...this.tidyUp(isComplete ? ['shallow'] : []));
     return notes;
@@ -350,8 +352,12 @@ exec ${quoted(hook)} "$@"
     return [];
   }
 
-  /** Moves what stands beside the links in a folder of this one to one in the real folder. What of it belongs to `GitFiles` is there already. */
-  private moveMade(insideFrom: string, insideTo: string, isClosed: (name: string) => boolean): readonly string[] {
+  /**
+   * Moves what stands beside the links in a folder of this one to one in the real folder. With a name taken twice, both are kept.
+   * `own`: what GoodVibes itself has made there, besides the settings. `isLate`: some of it belongs to `GitFiles`, which could not
+   * save everything, and what it did save is still here as well.
+   */
+  private moveMade(insideFrom: string, insideTo: string, own: string, isClosed: (name: string) => boolean, isLate: boolean): readonly string[] {
     const shown = join(this.real, insideTo);
     const notes: string[] = [];
     let from: HeldFolder | undefined;
@@ -360,14 +366,16 @@ exec ${quoted(hook)} "$@"
       from = openFolder(join(this.folder, insideFrom));
       for (const name of from.names()) {
         const st = lstatOrNull(join(from.path, name));
-        if (name === 'config' || name === LINKED || name.endsWith('.lock') || !(st?.isFile() || st?.isDirectory())) continue;
+        if (name === 'config' || name === own || name.endsWith('.lock') || !(st?.isFile() || st?.isDirectory())) continue;
         if (isClosed(name)) {
           notes.push(`${join(shown, name)} is protected and was not saved.`);
           continue;
         }
         try {
-          to ??= openFolder(shown);
-          if (!to.has(name)) moveBetween(from, name, to, st);
+          const [source, target] = [from, to ??= openFolder(shown)];
+          const moveAs = (as: string): boolean => moveBetween(source, name, target, st, as);
+          if (moveAs(name) || (isLate && target.has(name))) continue;
+          notes.push(savedBeside(join(shown, name), moveBeside(name, moveAs)));
         } catch (err) {
           this.isSaved = false;
           notes.push(`${join(shown, name)} could not be written (${err instanceof Error ? err.message : String(err)}). It is kept in ${this.folder}, and moved at the next start of GoodVibes.`);

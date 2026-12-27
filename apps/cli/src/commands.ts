@@ -1391,10 +1391,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('permissions', { initialTab: 'rules' });
           return;
         }
-        const res = await ctx.client.call<{ rules: Array<{ id: string; toolName: string; action: string; scope: string; commandPrefix?: string; pathPrefix?: string; covers?: string }> }>('permissions.rules.list', {});
+        const res = await ctx.client.call<{ rules: Array<{ id: string; toolName: string; action: string; scope: string; commandPrefix?: string; pathPrefix?: string; covers?: string; host?: string }> }>('permissions.rules.list', {});
         if (res.rules.length === 0) { ctx.write('There are no rules yet.\n'); return; }
         for (const r of res.rules) {
-          const about = r.commandPrefix ?? r.pathPrefix ?? r.covers;
+          const about = r.host === undefined ? r.commandPrefix ?? r.pathPrefix ?? r.covers : r.covers;
           ctx.write(`  ${sanitizeDisplayText(r.id)}  ${sanitizeDisplayText(r.action).padEnd(5)} ${sanitizeDisplayText(r.toolName)} (${sanitizeDisplayText(r.scope)})${about ? ` ${sanitizeDisplayText(about)}` : ''}\n`);
         }
       },

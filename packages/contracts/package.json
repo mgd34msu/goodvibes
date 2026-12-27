@@ -100,6 +100,10 @@
       "types": "./src/provider-settings.ts",
       "default": "./src/provider-settings.ts"
     },
+    "./purchases": {
+      "types": "./src/purchases.ts",
+      "default": "./src/purchases.ts"
+    },
     "./recorder-failure": {
       "types": "./src/recorder-failure.ts",
       "default": "./src/recorder-failure.ts"

@@ -89,7 +89,7 @@ const plainName = (name: string): string => name.toLowerCase().replace(/\s+/g, '
  * The page can put another control in the place of one that was shown, or give it another meaning ("Keep" became "Delete").
  * Then nothing is done with it before the reader has been told, in the words this gives back. After that it counts by its new name.
  */
-function noteNewName(host: BrowserControllerHost, page: BrowserPageSession, ref: string, now: unknown): string | undefined {
+export function noteNewName(host: BrowserControllerHost, page: BrowserPageSession, ref: string, now: unknown): string | undefined {
   const names = host.controlRefs.get(page.pageId)?.names;
   const known = names?.get(ref);
   if (!names || !known || typeof now !== 'string') return undefined;

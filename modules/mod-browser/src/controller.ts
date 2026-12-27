@@ -26,6 +26,7 @@ import {
   typeImpl,
   type OrderPress,
 } from './controller-actions.ts';
+import { bankStepImpl, type BankCheckPages, type BankStep, type BankStepResult } from './bank-step.ts';
 import { readCheckoutFrames, type CheckoutFrames } from './checkout-frames.ts';
 import type { BrowserControllerHost, CdpTargetEntry, FrameAddress, PageReading, PlacedFrame } from './controller-host.ts';
 import { findFrameNode, framesWithCardFields, type FrameTreeNode } from './frames.ts';
@@ -51,7 +52,7 @@ import {
   snapshotImpl,
 } from './controller-secrets.ts';
 import type { BrowserHistoryItem, BrowserHistoryProfile } from './history-readers.ts';
-import { buttonKind, checkoutAsks, markPaymentCheckoutAction, type CheckoutAsk } from './order-submission.ts';
+import { buttonKind, checkoutAsks, hasField, markPaymentCheckoutAction, type CheckoutAsk } from './order-submission.ts';
 import {
   DefaultCardFieldGuard,
   type CardFieldGuard,
@@ -91,6 +92,8 @@ export class BrowserController {
   private readonly pageTrails = new Map<string, PageTrail>();
   private readonly pageTexts = new Map<string, string>();
   private readonly openedTabs = new Map<string, OpenedTabs>();
+  /** By the purchases that the buyer's bank checks. */
+  private readonly bankChecks = new Map<string, BankCheckPages>();
   private readonly inFlightCdpOpens = new Set<CdpSessionClient>();
   private readonly rebindingBlockedHosts = new Set<string>();
   private clearGen = 0;
@@ -736,7 +739,8 @@ export class BrowserController {
 
   private storePage(page: BrowserPageSession): void {
     if (this.pages.size >= MAX_OPEN_PAGES) {
-      const oldest = this.pages.keys().next().value;
+      const kept = new Set([...this.bankChecks.values()].flatMap(({ pages }) => pages));
+      const oldest = [...this.pages.keys()].find((pageId) => !kept.has(pageId));
       if (oldest) this.close(oldest);
     }
     this.getOrInitSecretContainmentEpoch(page.pageId);
@@ -772,7 +776,7 @@ export class BrowserController {
   assertPageOwnedBySession(pageId: string, callerSessionId?: string): void {
     const page = this.pages.get(pageId);
     if (!page) throw new Error(`Unknown browser page: ${pageId}`);
-    if (callerSessionId !== undefined && page.sessionId !== callerSessionId) {
+    if (callerSessionId !== undefined && page.sessionId !== callerSessionId && !this.checksAt(pageId).some(({ chat }) => chat === callerSessionId)) {
       throw new Error(
         page.sessionId
           ? `The page ${pageId} was opened in another chat.`
@@ -803,10 +807,10 @@ export class BrowserController {
    * enforces session ownership and returns scrubbed checkout text on secret-contained pages
    * strictly for internal approved-terms and order-confirmation verification.
    */
-  async observeCheckoutSnapshot(pageId: string, sessionId: string): Promise<BrowserPageControlSnapshot & { readonly asks: readonly CheckoutAsk[] }> {
+  async observeCheckoutSnapshot(pageId: string, sessionId: string): Promise<BrowserPageControlSnapshot & { readonly asks: readonly CheckoutAsk[]; readonly hasField: boolean }> {
     this.assertPageOwnedBySession(pageId, sessionId);
     const snap = await this.snapshotControlsInternal(pageId, sessionId, true);
-    return { ...snap, asks: checkoutAsks(snap.controls) };
+    return { ...snap, asks: checkoutAsks(snap.controls), hasField: hasField(snap.controls) };
   }
 
   /**
@@ -913,11 +917,37 @@ export class BrowserController {
     await answerPageBoxImpl(this.getHost(), pageId, { accept, confirmed: true }, paymentActionToken);
   }
 
+  /**
+   * For `mod-payments` only: while the buyer's bank checks a purchase, its pages stay open whatever else is opened, and what
+   * is typed or pressed on the page of the bank goes through `bankStep`. The user answers the bank in `chat`, so that one can
+   * use the page as well when an agent of it buys. Without `check` that is over.
+   */
+  noteBankCheck(purchaseId: string, check?: BankCheckPages): void {
+    if (check) this.bankChecks.set(purchaseId, check);
+    else this.bankChecks.delete(purchaseId);
+  }
+
+  private checksAt(pageId: string): readonly BankCheckPages[] {
+    return [...this.bankChecks.values()].filter(({ askedOn }) => askedOn === pageId);
+  }
+
+  /** For `mod-payments` only: does what the bank asks for. Whether it may is looked at there. */
+  async bankStep(pageId: string, sessionId: string, step: BankStep): Promise<BankStepResult> {
+    this.assertPageOwnedBySession(pageId, sessionId);
+    return bankStepImpl(this.getHost(), pageId, step);
+  }
+
+  private assertNotAtBank(pageId: string): void {
+    if (this.checksAt(pageId).length === 0) return;
+    throw new Error('The user\'s bank is checking a payment on this page, so nothing was done on it. Type and press there with payments_window_bank_check.');
+  }
+
   /** Execute a ref-addressed DOM action with identity re-verification and form-submission safety checks. */
   async actRef(
     pageId: string,
     input: BrowserRefActionInput,
   ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined } & ActionReport> {
+    if (input.action !== 'scroll') this.assertNotAtBank(pageId);
     const result = await this.actRefInternal(pageId, input, undefined, undefined);
     return { ...result, ...(await this.reportAction(pageId)) };
   }
@@ -937,6 +967,7 @@ export class BrowserController {
     pageId: string,
     answer: { readonly accept: boolean; readonly text?: string | undefined; readonly confirmed?: boolean | undefined },
   ): Promise<ActionReport> {
+    this.assertNotAtBank(pageId);
     await answerPageBoxImpl(this.getHost(), pageId, answer);
     return this.reportAction(pageId);
   }
@@ -985,6 +1016,7 @@ export class BrowserController {
     selector: string,
     options?: { readonly confirmed?: boolean | undefined },
   ): Promise<{ readonly ok: boolean; readonly selector: string } & ActionReport> {
+    this.assertNotAtBank(pageId);
     const result = await this.clickInternal(pageId, selector, { confirmed: options?.confirmed });
     return { ...result, ...(await this.reportAction(pageId)) };
   }
@@ -1004,6 +1036,7 @@ export class BrowserController {
   }
 
   async type(pageId: string, selector: string, text: string): Promise<{ readonly ok: boolean; readonly selector: string } & ActionReport> {
+    this.assertNotAtBank(pageId);
     const result = await typeImpl(this.getHost(), pageId, selector, text);
     return { ...result, ...(await this.reportAction(pageId)) };
   }
@@ -1028,6 +1061,7 @@ export class BrowserController {
     secretKey: string,
     options: { readonly expectedSite: string },
   ): Promise<{ readonly ok: boolean; readonly selector: string; readonly secretKey: string }> {
+    this.assertNotAtBank(pageId);
     return secretFillImpl(this.getHost(), pageId, selector, secretKey, options);
   }
 
@@ -1036,6 +1070,7 @@ export class BrowserController {
   }
 
   async evaluate(pageId: string, expression: string, readerSessionId?: string): Promise<{ readonly value: unknown }> {
+    this.assertNotAtBank(pageId);
     return evaluateImpl(this.getHost(), pageId, expression, readerSessionId);
   }
 

@@ -3,6 +3,7 @@ import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import { reminderText } from '@goodvibes/client-runtime';
 import {
+  BANK_ASKS_TITLE,
   defineModule,
   noSuchChat,
   notAllowed,
@@ -601,6 +602,16 @@ export function populateOptInCatalog(deps: {
       started: () => daemonCtx.whenToolsReady([]),
       isOtherMachineWaiting: async () => await messageSharing?.isReplyAwaitedElsewhere() === true,
       changed: () => { auth.broadcastCustomEvent({ type: 'purchases.updated' }, { adminOnly: true }); },
+      tellOfBank: (bankAsks) => {
+        auth.broadcastCustomEvent({ type: 'purchases.updated', bankAsks }, { adminOnly: true });
+        channelBridge.dispatchScopedPush({
+          title: BANK_ASKS_TITLE,
+          body: bankAsks.text,
+          data: { kind: 'needs-input', sessionId: bankAsks.sessionId },
+          about: `bank:${bankAsks.windowId}`,
+          requiredAnyScopes: ['admin'],
+        });
+      },
     }),
     onScheduleDue: channelBridge.handleScheduleDue,
     getTimeZone: () => live.ownerProfileStore?.get()?.timezone,

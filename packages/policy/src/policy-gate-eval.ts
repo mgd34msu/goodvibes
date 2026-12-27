@@ -473,11 +473,12 @@ function checkOwnNeverRun(
   return undefined;
 }
 
-/** The first of these asks the user about the purchase, and the other two only carry it out. */
+/** The first of these asks the user about the purchase, and the others only carry it out. */
 const PURCHASE_TOOLS: ReadonlySet<string> = new Set([
   'payments_window_open',
   'payments_window_fill_card',
   'payments_window_submit_order',
+  'payments_window_bank_check',
 ]);
 
 /** Medium and High without a decision model that answers. */

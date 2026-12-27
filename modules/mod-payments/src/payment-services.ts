@@ -76,7 +76,8 @@ export interface NoReceiver<Why = 'notSecure' | 'unknown' | 'notSeen' | 'inStran
 
 export type NotOnPage = NoReceiver<'notSecure' | 'unknown' | 'notFromShop' | 'fromStranger'>;
 
-function secureHost(url: string): string | undefined {
+/** The host of an https: address without a user name in it. */
+export function secureHost(url: string): string | undefined {
   try {
     const { protocol, username, password, hostname } = new URL(url);
     return protocol === 'https:' && !username && !password ? hostname.toLowerCase() : undefined;

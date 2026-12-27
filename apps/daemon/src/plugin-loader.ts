@@ -156,6 +156,7 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'payments_checkout_reprice',
   'payments_checkout_verify',
   'payments_profiles_list',
+  'payments_window_bank_check',
   'payments_window_fill_card',
   'payments_window_open',
   'payments_window_status',

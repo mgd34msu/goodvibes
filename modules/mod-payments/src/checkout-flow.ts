@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { onceAfterImport, runSchemaMigrations } from '@goodvibes/kernel';
 import { redactPaymentCards } from '@goodvibes/redaction';
+import { joinCode } from './bank-checks.ts';
 import { MOD_PAYMENTS_CHECKOUT_MIGRATIONS, MOD_PAYMENTS_VAULT_MIGRATIONS } from './migrations.ts';
 import { paymentReplyBattery, securityCodeReplyBattery } from './batteries.ts';
 import type { CardMaterialStore } from './card-material.ts';
@@ -96,6 +97,7 @@ export const FILLING_IN = 'The card is being filled in.';
 export const NOT_FILLED_IN = 'The card could not be filled in. The agent can try again.';
 export const ORDER_SENT = 'The order was sent. The shop has not answered yet.';
 export const ORDER_CUT_OFF = 'The order was sent, but GoodVibes ended before the shop answered.';
+export const BANK_CUT_OFF = 'The bank was still checking the payment when GoodVibes ended.';
 
 /** What became of a purchase, said to the user. */
 export const forTheUser = (note: string): string => note
@@ -136,7 +138,7 @@ const TERMINAL_WINDOW_STATES: ReadonlySet<PurchaseWindowState> = new Set<Purchas
 
 const ALLOWED_WINDOW_TRANSITIONS: Readonly<Record<PurchaseWindowState, ReadonlySet<PurchaseWindowState>>> = {
   pending_approval: new Set<PurchaseWindowState>(['approved', 'awaiting_security_code', 'denied', 'cancelled', 'expired']),
-  awaiting_security_code: new Set<PurchaseWindowState>(['approved', 'confirmed', 'denied', 'cancelled', 'expired']),
+  awaiting_security_code: new Set<PurchaseWindowState>(['submitted', 'approved', 'confirmed', 'denied', 'cancelled', 'expired']),
   approved: new Set<PurchaseWindowState>(['filling', 'submitted', 'awaiting_security_code', 'denied', 'cancelled', 'expired']),
   filling: new Set<PurchaseWindowState>(['approved', 'filled', 'submitted', 'awaiting_security_code', 'denied', 'cancelled']),
   filled: new Set<PurchaseWindowState>(['filling', 'submitted', 'awaiting_security_code', 'denied', 'cancelled', 'expired']),
@@ -595,6 +597,19 @@ export class PurchaseWindowManager {
     return this.db.query('SELECT 1 FROM mod_payment_ledger WHERE window_id = ?').get(windowId) !== null;
   }
 
+  private ordersAtBank(): readonly { readonly id: string; readonly session_id: string }[] {
+    return this.db.query<{ id: string; session_id: string }, []>(
+      `SELECT id, session_id FROM mod_payment_windows
+       WHERE state = 'awaiting_security_code' AND EXISTS (SELECT 1 FROM mod_payment_ledger WHERE window_id = mod_payment_windows.id AND unconfirmed = 1)`,
+    ).all();
+  }
+
+  /** The bank asks nothing more, and it is still open what became of the order. */
+  leaveBank(windowId: string, note: string): void {
+    const win = this.claimTransition(windowId, ['awaiting_security_code'], 'submitted', note);
+    this.recordJournal(windowId, win.sessionId, 'bank:over', note);
+  }
+
   /**
    * Cancel all pre-fill open purchase windows (`pending_approval`, `awaiting_security_code`, `approved`)
    * owned by `sessionId`.
@@ -606,6 +621,9 @@ export class PurchaseWindowManager {
     const cleanSessionId = sessionId.trim();
     if (!cleanSessionId) {
       return { cancelledWindows: 0 };
+    }
+    for (const { id, session_id: owner } of this.ordersAtBank()) {
+      if (owner === cleanSessionId) this.leaveBank(id, 'The chat was deleted while the bank checked the payment.');
     }
     const openRows = this.db.query<{ id: string }, [string]>(
       `SELECT id FROM mod_payment_windows
@@ -639,7 +657,9 @@ export class PurchaseWindowManager {
       `SELECT id FROM mod_payment_windows
        WHERE profile_id = ? AND state IN ('pending_approval', 'awaiting_security_code', 'approved', 'filled')`,
     ).all(profileId.trim());
-    return openRows.flatMap(({ id }) => {
+    // An order that is sent goes on without the card here.
+    const atBank = new Set(this.ordersAtBank().map(({ id }) => id));
+    return openRows.filter(({ id }) => !atBank.has(id)).flatMap(({ id }) => {
       try {
         return [this.claimTransition(id, ['pending_approval', 'awaiting_security_code', 'approved', 'filled'], 'cancelled', 'The card was deleted.')];
       } catch {
@@ -741,14 +761,11 @@ export class PurchaseWindowManager {
     if (hasCardNumber(trimmed)) {
       throw new Error('Refused raw payment card number in owner reply; card numbers must never be sent via chat replies.');
     }
-    const isBareSecurityCodeReply = active.state === 'awaiting_security_code' && /^\d{3,4}$/.test(trimmed);
-    if (
-      !isBareSecurityCodeReply
-      && (
-        this.redactor?.containsLiveMaterial(trimmed, active.sessionId)
-        || (cleanedTrimmed !== trimmed && this.redactor?.containsLiveMaterial(cleanedTrimmed, active.sessionId))
-      )
-    ) {
+    // Once the order is sent it is the bank that waits. A code is for its page then, and goes to the agent in the chat.
+    const isAtBank = active.state === 'awaiting_security_code' && this.isOrderSent(active.id);
+    const isBareSecurityCodeReply = active.state === 'awaiting_security_code' && !isAtBank && /^\d{3,4}$/.test(trimmed);
+    const said = [trimmed, ...(cleanedTrimmed !== trimmed ? [cleanedTrimmed] : [])].map((text) => (isAtBank ? joinCode(text) : text));
+    if (!isBareSecurityCodeReply && said.some((text) => this.redactor?.containsLiveMaterial(text, active.sessionId))) {
       throw new Error('Refused live payment card or security code material in owner reply.');
     }
 
@@ -761,16 +778,13 @@ export class PurchaseWindowManager {
 
     // Security code step
     if (active.state === 'awaiting_security_code') {
-      const sent = this.isOrderSent(active.id);
-      const codeMatch = /^\d{3,4}$/.exec(trimmed);
-      if (codeMatch) {
+      if (isBareSecurityCodeReply) {
         // STRICT ENTRY-POLICY AXIS: raw CVV/CVC may ONLY enter on local-cli or local-webui (NEVER paired-channel!)
         assertAllowedCardEntryTransport(transport);
-        if (sent) throw new Error('The order was sent already. A code from the bank belongs on the bank\'s page, not here.');
         if (!this.cardStore) {
           throw new Error('Refused security code reply: isolated card store is not configured.');
         }
-        this.cardStore.setSecurityCode(active.profileId, codeMatch[0]);
+        this.cardStore.setSecurityCode(active.profileId, trimmed);
         this.claimTransition(active.id, ['awaiting_security_code'], 'approved', 'The user gave the CVV.');
         return {
           handled: true,
@@ -782,16 +796,19 @@ export class PurchaseWindowManager {
       }
       // Refuse trailing-punctuated standalone 3-4 digit codes or CVV/security-code markers BEFORE calling judgmentPort
       if (
-        STANDALONE_CODE_PUNCT_RE.test(trimmed)
-        || STANDALONE_CODE_PUNCT_RE.test(cleanedTrimmed)
-        || CVV_MARKER_REPLY_RE.test(trimmed)
-        || CVV_MARKER_REPLY_RE.test(cleanedTrimmed)
+        !isAtBank
+        && (
+          STANDALONE_CODE_PUNCT_RE.test(trimmed)
+          || STANDALONE_CODE_PUNCT_RE.test(cleanedTrimmed)
+          || CVV_MARKER_REPLY_RE.test(trimmed)
+          || CVV_MARKER_REPLY_RE.test(cleanedTrimmed)
+        )
       ) {
         throw new Error('Refused security code or CVV marker in owner reply; enter only the bare 3–4 digit code over local-cli or local-webui.');
       }
       // Run deterministic owner abort BEFORE calling System One so "no"/"cancel"/"stop"/"abort"
-      // always cancels cleanly even when System One is unavailable or times out.
-      if (/^(no|cancel|stop|abort)\b/i.test(cleanedTrimmed)) {
+      // always cancels cleanly even when System One is unavailable or times out. "No code has come" stops nothing.
+      if ((isAtBank ? /^(no|cancel|stop|abort)[\s.!]*$/i : /^(no|cancel|stop|abort)\b/i).test(cleanedTrimmed)) {
         this.claimTransition(active.id, ['awaiting_security_code'], 'denied', STOPPED_AT_BANK);
         return { handled: true, windowId: active.id, action: 'aborted', evaluatedBy: 'deterministic', reason: 'Owner aborted purchase verification.' };
       }
@@ -809,7 +826,7 @@ export class PurchaseWindowManager {
             return { handled: true, windowId: active.id, action: 'aborted', evaluatedBy: 'system-one', reason: 'Owner aborted purchase verification.' };
           }
           // Once the order is sent, only the shop's page says whether it went through.
-          if (run.readings.action.choice === 'confirm' && !sent) {
+          if (run.readings.action.choice === 'confirm' && !isAtBank) {
             const fresh = this.getWindow(active.id);
             if (!fresh || fresh.state !== 'awaiting_security_code') {
               throw new Error(
@@ -930,14 +947,19 @@ export class PurchaseWindowManager {
       }
     }
 
+    // The page of the bank went with the browser, so nothing more can come of its check here.
+    for (const { id } of this.ordersAtBank()) {
+      if (!excluded?.has(id)) this.claimTransition(id, ['awaiting_security_code'], 'submitted', BANK_CUT_OFF);
+    }
+
     // Once the shop has answered, the journal says so after the order.
-    const cutOff = this.db.query<{ id: string; session_id: string }, []>(
-      `SELECT id, session_id FROM mod_payment_windows AS w
+    const cutOff = this.db.query<{ id: string; resolution_note: string | null }, []>(
+      `SELECT id, resolution_note FROM mod_payment_windows AS w
        WHERE state = 'submitted' AND NOT EXISTS (
          SELECT 1 FROM mod_payment_checkout_journal AS j WHERE j.window_id = w.id AND j.rowid > (
            SELECT MAX(rowid) FROM mod_payment_checkout_journal WHERE window_id = w.id AND phase = 'state:submitted'))`,
     ).all().filter(({ id }) => !excluded?.has(id));
-    for (const { id } of cutOff) this.noteOutcome(id, ORDER_CUT_OFF);
+    for (const { id, resolution_note: note } of cutOff) if (note !== BANK_CUT_OFF) this.noteOutcome(id, ORDER_CUT_OFF);
     return { expiredCount, cutOffOrders: cutOff.map(({ id }) => this.getWindow(id)!) };
   }
 

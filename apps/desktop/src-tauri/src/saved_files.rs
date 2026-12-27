@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use base64::engine::general_purpose::STANDARD;
@@ -25,7 +25,7 @@ const MAX_ENDING_BYTES: usize = 40;
 /// A file of which pieces are still to come. What there is of it goes with it.
 struct Arriving {
     window: String,
-    file: File,
+    file: Arc<File>,
     path: PathBuf,
 }
 
@@ -144,7 +144,7 @@ pub(crate) fn note_of_files() -> PathBuf {
 
 fn add_to_note(note: &Path, path: &Path) -> std::io::Result<()> {
     if let Some(folder) = note.parent() {
-        ensure_safe_state_dir(folder, "locks folder").map_err(std::io::Error::other)?;
+        ensure_safe_state_dir(folder).map_err(std::io::Error::other)?;
     }
     let mut file = OpenOptions::new().append(true).create(true).open(note)?;
     file.write_all(format!("{}\0", path.display()).as_bytes())?;
@@ -224,59 +224,58 @@ fn begin(folder: &Path, note: &Path, window: &str) -> std::io::Result<u64> {
         id,
         Arriving {
             window: window.to_string(),
-            file,
+            file: Arc::new(file),
             path,
         },
     );
     Ok(id)
 }
 
-fn finish(arrived: &Arriving, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
-    arrived.file.sync_all()?;
-    mark_as_from_outside(&arrived.path)?;
+fn finish(file: &File, arrived: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
+    file.sync_all()?;
+    mark_as_from_outside(arrived)?;
     let path = take_name(folder, name)?;
-    fs::rename(&arrived.path, &path).inspect_err(|_| {
+    fs::rename(arrived, &path).inspect_err(|_| {
         let _ = fs::remove_file(&path);
     })?;
     Ok(path)
 }
 
-/// Takes the next piece of a file, or the first one when `file` is not given.
+/// Takes the next piece of a file, or the first one when `file` is not given. Without a piece the page can't go on with it.
 pub(crate) fn save_piece(
     folder: &Path,
     note: &Path,
     window: &str,
     file: Option<u64>,
     name: &str,
-    piece: &str,
+    piece: Option<&str>,
     is_last: bool,
 ) -> Result<SavedPiece, String> {
-    let bytes = STANDARD
-        .decode(piece)
-        .map_err(|err| format!("The file could not be read: {err}"))?;
     let failed = |err: std::io::Error| format!("The file could not be saved in {}: {err}", folder.display());
     let id = match file {
         Some(id) => id,
         None => begin(folder, note, window).map_err(failed)?,
     };
-    // Out of the list while it is written, so that a failure leaves nothing of it behind
-    let mut file = arriving()
-        .as_mut()
-        .filter(|all| all.files.get(&id).is_some_and(|file| file.window == window))
-        .and_then(|all| all.files.remove(&id))
+    // It stays in the list meanwhile, from where it goes when its window is closed
+    let (file, arrived) = arriving()
+        .as_ref()
+        .and_then(|all| all.files.get(&id))
+        .filter(|file| file.window == window)
+        .map(|file| (Arc::clone(&file.file), file.path.clone()))
         .ok_or("The file could not be saved, because its first part is gone")?;
-    file.file.write_all(&bytes).map_err(failed)?;
-    if is_last {
-        let path = finish(&file, folder, name).map_err(failed)?;
-        return Ok(SavedPiece {
-            file: id,
-            path: Some(path.display().to_string()),
-        });
+    let saved = piece
+        .ok_or_else(|| "The page could not read the rest of the file".to_string())
+        .and_then(|piece| STANDARD.decode(piece).map_err(|err| format!("The file could not be read: {err}")))
+        .and_then(|bytes| (&*file).write_all(&bytes).map_err(failed))
+        .and_then(|()| if is_last { finish(&file, &arrived, folder, name).map(Some).map_err(failed) } else { Ok(None) });
+    if is_last || saved.is_err() {
+        if let Some(all) = arriving().as_mut() {
+            all.files.remove(&id);
+        }
     }
-    arriving().get_or_insert_default().files.insert(id, file);
     Ok(SavedPiece {
         file: id,
-        path: None,
+        path: saved?.map(|path| path.display().to_string()),
     })
 }
 
@@ -301,7 +300,7 @@ mod tests {
             let mut path = None;
             for (index, piece) in pieces.iter().enumerate() {
                 let is_last = index + 1 == pieces.len();
-                let saved = save_piece(&folder, &note, "main", file, name, &STANDARD.encode(piece), is_last).unwrap();
+                let saved = save_piece(&folder, &note, "main", file, name, Some(&STANDARD.encode(piece)), is_last).unwrap();
                 file = Some(saved.file);
                 path = saved.path;
             }
@@ -316,10 +315,14 @@ mod tests {
         assert!(long.file_name().unwrap().len() <= MAX_NAME_BYTES);
         assert!(long.to_str().unwrap().ends_with("ä.pdf"));
 
-        let begun = save_piece(&folder, &note, "main", None, "half", "", false).unwrap();
-        assert!(save_piece(&folder, &note, "other", Some(begun.file), "half", "", true).is_err());
-        save_piece(&folder, &note, "main", None, "half", "", false).unwrap();
+        let begun = save_piece(&folder, &note, "main", None, "half", Some(""), false).unwrap();
+        assert!(save_piece(&folder, &note, "other", Some(begun.file), "half", Some(""), true).is_err());
+        assert!(is_a_file_arriving());
+        assert!(save_piece(&folder, &note, "main", Some(begun.file), "half", None, true).is_err());
+        assert!(!is_a_file_arriving());
+        save_piece(&folder, &note, "main", None, "half", Some(""), false).unwrap();
         forget_files_of("main");
+        assert!(!is_a_file_arriving());
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);
 
         // What an app leaves that is ended by force goes at the next start, and nothing else that stands in the note

@@ -1303,11 +1303,30 @@ fn persists_desktop_hosts_store_with_0600_permissions_and_validates_profiles() {
         );
     }
 
-    // 6. Corrupt desktop-hosts.json falls back cleanly to default local store
+    // 6. An entry that can't be used is told of, and stays in the file until it is changed or removed
+    fs::write(
+        &file_path,
+        r#"{"hosts":[{"id":"a","label":"A","url":"https://a.example"},{"id":"old","label":"Old","url":"http://10.0.0.5:4878","isDefault":true},{"id":"a","label":"Again","url":"https://b.example"},{"label":"No address"}]}"#,
+    )
+    .expect("write a file with bad entries");
+    let left_out = |store: &DesktopHostsStore| store.left_out.iter().map(|host| host.id.clone()).collect::<Vec<_>>();
+    assert_eq!(left_out(&load_desktop_hosts_from(&dir)), ["old", "#1", "#2"]);
+    let changed = DesktopHostProfile { label: "B".to_string(), ..old.hosts.iter().find(|h| h.id == "b").expect("b").clone() };
+    save_desktop_host_in(&dir, changed).expect("save another host");
+    let kept = load_desktop_hosts_from(&dir);
+    assert_eq!(left_out(&kept), ["old", "#1", "#2"]);
+    assert_eq!(kept.left_out[0].entry["url"], "http://10.0.0.5:4878");
+    assert_eq!(left_out(&remove_desktop_host_in(&dir, "#1").expect("remove the double one")), ["old", "#2"]);
+    assert_eq!(load_desktop_hosts_from(&dir).hosts.len(), 3);
+
+    // 7. A list that can't be read is put aside, and the next one doesn't take its place
     fs::write(&file_path, "{not-valid-json").expect("corrupt json");
     let fallback = load_desktop_hosts_from(&dir);
     assert_eq!(fallback.active_host_id, "local");
     assert_eq!(fallback.hosts.len(), 1);
+    let aside = dir.join("desktop-hosts.json.unreadable");
+    assert_eq!(fallback.put_aside.as_deref(), aside.to_str());
+    assert_eq!(fs::read_to_string(aside).expect("the list put aside"), "{not-valid-json");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1656,7 +1675,7 @@ fn validates_speech_backend_selection() {
         || None,
     )
     .expect_err("missing model");
-    assert!(no_model_err.contains("GGML Whisper model"));
+    assert!(no_model_err.contains("ggml-base.en.bin"));
 
     // macOS falls back to `hear` when whisper-cli is absent
     assert_eq!(
@@ -1667,7 +1686,7 @@ fn validates_speech_backend_selection() {
     // Neither installed returns helpful unavailable reason
     let unavailable = select_speech_backend("linux", |_| false, || None)
         .expect_err("no backend");
-    assert!(unavailable.contains("No local OS speech-to-text backend"));
+    assert!(unavailable.contains("Install whisper-cli"));
 
     // Model candidates prioritize explicit env override
     let data_dir = Path::new("/home/dev/.goodvibes/v4");

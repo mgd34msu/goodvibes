@@ -69,20 +69,20 @@ pub fn resolve_contained_workspace_path(
     let trimmed_root = workspace_root.trim();
     let trimmed_path = path.trim();
     if has_control_or_nul(trimmed_root) {
-        return Err("Workspace root must be a non-empty valid path".to_string());
+        return Err("The chat has no project folder with a valid path.".to_string());
     }
     if has_control_or_nul(trimmed_path) {
-        return Err("Target path must be a non-empty valid path".to_string());
+        return Err("This is not the path of a file.".to_string());
     }
 
     let canon_root = fs::canonicalize(trimmed_root)
-        .map_err(|e| format!("Could not resolve workspace root: {e}"))?;
+        .map_err(|e| format!("The project folder {trimmed_root} can't be opened: {e}"))?;
     if !canon_root.is_dir() {
-        return Err("Workspace root must be an existing directory".to_string());
+        return Err(format!("The project folder {trimmed_root} is not a folder."));
     }
     if is_forbidden_workspace_root(&canon_root) {
         return Err(format!(
-            "Refusing system directory as workspace root: {}",
+            "The project folder {} belongs to the system, so GoodVibes opens nothing in it.",
             canon_root.display()
         ));
     }
@@ -95,16 +95,16 @@ pub fn resolve_contained_workspace_path(
     };
 
     let canon_target = fs::canonicalize(&joined)
-        .map_err(|e| format!("Could not resolve target path inside workspace: {e}"))?;
+        .map_err(|e| format!("{trimmed_path} can't be opened: {e}"))?;
 
     if !canon_target.starts_with(&canon_root) {
         return Err(format!(
-            "Refusing path outside workspace root (traversal or symlink escape blocked): {}",
-            trimmed_path
+            "{trimmed_path} is outside of the project folder {}, so GoodVibes doesn't open it.",
+            canon_root.display()
         ));
     }
     if is_forbidden_target_system_path(&canon_target) {
-        return Err("Refusing sensitive system path".to_string());
+        return Err(format!("{trimmed_path} belongs to the system, so GoodVibes doesn't open it."));
     }
 
     Ok((canon_root, canon_target))
@@ -124,13 +124,8 @@ pub fn resolve_reveal_target(path: &str, workspace_root: &str) -> Result<PathBuf
         if canon_target.is_dir() {
             return Ok(canon_target);
         }
-        let parent = canon_target
-            .parent()
-            .ok_or_else(|| "Target file has no parent directory".to_string())?;
-        if !parent.starts_with(&canon_root) {
-            return Err("Refusing parent directory outside workspace root".to_string());
-        }
-        Ok(parent.to_path_buf())
+        // It is a file in the project folder, so its own folder is in there too
+        Ok(canon_target.parent().unwrap_or(&canon_root).to_path_buf())
     }
 }
 
@@ -139,15 +134,15 @@ pub fn resolve_reveal_target(path: &str, workspace_root: &str) -> Result<PathBuf
 pub fn resolve_open_file_target(path: &str, workspace_root: &str) -> Result<PathBuf, String> {
     let (_canon_root, canon_target) = resolve_contained_workspace_path(path, workspace_root)?;
     let meta = fs::metadata(&canon_target)
-        .map_err(|e| format!("Could not inspect target file: {e}"))?;
+        .map_err(|e| format!("{} can't be opened: {e}", canon_target.display()))?;
     if !meta.is_file() {
-        return Err("Target path must be a regular file inside the workspace".to_string());
+        return Err(format!("{} is not a file.", canon_target.display()));
     }
     if let Some(ext) = canon_target.extension().and_then(|e| e.to_str()) {
         let lower = ext.to_ascii_lowercase();
         if BLOCKED_LAUNCHER_EXTENSIONS.contains(&lower.as_str()) {
             return Err(format!(
-                "Refusing to launch desktop executable/launcher file (.{lower})"
+                "Opening a .{lower} file would start a program, so GoodVibes doesn't open it. Start it from its folder."
             ));
         }
     }

@@ -342,7 +342,7 @@ pub fn load_window_state_from(data_dir: &Path) -> Option<WindowState> {
 }
 
 pub fn save_window_state_to(data_dir: &Path, state: WindowState) -> Result<(), String> {
-    ensure_safe_state_dir(data_dir, "window state dir")?;
+    ensure_safe_state_dir(data_dir)?;
     let clamped = clamp_window_state(state);
     let path = data_dir.join("window-state.json");
     if let Ok(meta) = fs::symlink_metadata(&path) {

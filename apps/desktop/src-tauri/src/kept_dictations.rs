@@ -72,7 +72,7 @@ impl Kept {
         builder.mode(0o700);
         builder
             .create(&folder)
-            .map_err(|e| format!("Failed creating {}: {e}", folder.display()))?;
+            .map_err(|e| format!("The folder {} could not be made: {e}", folder.display()))?;
         #[cfg(unix)]
         let _ = fs::set_permissions(&folder, fs::Permissions::from_mode(0o700));
         let mut all = work();

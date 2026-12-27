@@ -154,7 +154,7 @@ fn start(cmd: &mut Command) -> Result<Child, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Failed spawning command: {e}"))
+        .map_err(|e| format!("{} could not be started: {e}", Path::new(cmd.get_program()).display()))
 }
 
 /// Asks a recorder to end the way Ctrl+C does, so that it finishes its file.
@@ -194,7 +194,7 @@ fn wait_for_end(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("Failed polling command status: {e}"));
+                return Err(format!("The recording could not be followed: {e}"));
             }
         }
         if end.is_none() && microphone.is_asked_to_end() {
@@ -334,7 +334,7 @@ pub(crate) fn dictate_with_hear(
     match ended {
         Ok(End::ByItself(status)) if !status.success() => {
             let reason = format!(
-                "macOS speech helper exited with status {status}: {}",
+                "hear has ended by itself ({status}): {}",
                 sanitize_notification_text(&complaint, 200)
             );
             if text.is_empty() {
@@ -408,13 +408,13 @@ fn record(
     Err(match (ended, why) {
         // Whoever has spoken into it for so long has to know
         (End::WithoutSound, Some(why)) => Box::new(failed(recorder, why)),
-        (_, why) => broken(why.unwrap_or_else(|| "Audio recording failed".to_string())),
+        (_, why) => broken(why.unwrap_or_else(|| "Nothing was recorded".to_string())),
     })
 }
 
 /// Runs for as long as Whisper needs, or until the person stops it.
 fn transcribe(whisper: &str, model: &Path, kept: &Kept, language: &str) -> DesktopSpeechResult {
-    let failure = |reason: String| failed(whisper, format!("Whisper transcription failed: {reason}"));
+    let failure = |reason: String| failed(whisper, format!("Whisper could not write it down: {reason}"));
     let wav = kept.wav();
     if let Err(e) = mend_wav(&wav) {
         return failure(e.to_string());

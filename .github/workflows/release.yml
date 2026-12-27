@@ -477,6 +477,10 @@ jobs:
           test -d "${APP_BUNDLE}"
           test -x "${APP_BUNDLE}/Contents/MacOS/goodvibes-desktop"
           test -x "${APP_BUNDLE}/Contents/MacOS/goodvibes-daemon"
+          # Without a valid signature macOS calls a downloaded app damaged and doesn't let anybody open it. Signing has also
+          # changed the service, which was tried before that, so it has to start once more.
+          codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
+          "${APP_BUNDLE}/Contents/MacOS/goodvibes-daemon" --version
           ls -l "${APP_BUNDLE}/Contents/Resources/licenses/"
           test -s "${APP_BUNDLE}/Contents/Resources/licenses/LIST.txt"
           test -s "${APP_BUNDLE}/Contents/Resources/licenses/npm-packages.txt"

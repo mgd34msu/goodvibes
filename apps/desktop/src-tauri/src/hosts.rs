@@ -37,6 +37,29 @@ pub struct DesktopHostsStore {
     #[serde(default)]
     pub active_host_id: String,
     pub hosts: Vec<DesktopHostProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOutHost>,
+    /// Where the list is that couldn't be read. Only for the page.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub put_aside: Option<String>,
+}
+
+/// An entry of the list that can't be used. It stays in the file, for an app that can use it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftOutHost {
+    /// Its own, or a number when it has none or another host has the same.
+    pub id: String,
+    pub why: String,
+    pub entry: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostsFile {
+    hosts: Vec<serde_json::Value>,
+    #[serde(default)]
+    left_out: Vec<LeftOutHost>,
 }
 
 /// The computer a window is on, as its page tells.
@@ -82,7 +105,9 @@ fn normalize_desktop_route_tier(raw: &str) -> Result<String, String> {
         "relay" => Ok("relay".to_string()),
         "ssh" => Ok("ssh".to_string()),
         "public" => Ok("public".to_string()),
-        other => Err(format!("Unsupported desktop host route tier: {other}")),
+        other => Err(format!(
+            "\"{other}\" is no way to reach a computer. Those are local, lan, tailscale, relay, ssh and public."
+        )),
     }
 }
 
@@ -120,7 +145,7 @@ fn validate_desktop_host_profile(profile: DesktopHostProfile) -> Result<DesktopH
     let id = profile.id.trim().to_string();
     if !is_valid_safe_host_id(&id) {
         return Err(format!(
-            "Invalid desktop host id '{id}': must match ^[a-zA-Z0-9._-]{{1,64}}$ without path traversal"
+            "Its ID in the list, \"{id}\", must have 1 to 64 letters, digits, dots, hyphens or underscores, and no two dots in a row."
         ));
     }
     let url = validate_desktop_host_url(&profile.url)?;
@@ -173,6 +198,8 @@ fn store_of(mut hosts: Vec<DesktopHostProfile>) -> DesktopHostsStore {
     DesktopHostsStore {
         active_host_id: default_id,
         hosts,
+        left_out: Vec::new(),
+        put_aside: None,
     }
 }
 
@@ -208,92 +235,96 @@ pub fn load_desktop_hosts_from(data_dir: &Path) -> DesktopHostsStore {
     if meta.file_type().is_symlink() || !meta.is_file() {
         return default_desktop_hosts_store();
     }
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return default_desktop_hosts_store();
+    let read = fs::read_to_string(&path).map_err(|e| e.to_string());
+    let list = match read.and_then(|raw| serde_json::from_str::<HostsFile>(&raw).map_err(|e| e.to_string())) {
+        Ok(list) => list,
+        Err(why) => return DesktopHostsStore { put_aside: put_aside(&path, &why), ..default_desktop_hosts_store() },
     };
-    let Ok(parsed) = serde_json::from_str::<DesktopHostsStore>(&raw) else {
-        return default_desktop_hosts_store();
-    };
-    let mut hosts = Vec::new();
-    let mut seen = HashSet::new();
-    for item in parsed.hosts {
-        if let Ok(valid) = validate_desktop_host_profile(item) {
-            if seen.insert(valid.id.clone()) {
-                hosts.push(valid);
-            }
+    let mut hosts: Vec<DesktopHostProfile> = Vec::new();
+    let mut left_out: Vec<LeftOutHost> = Vec::new();
+    let earlier = list.left_out.into_iter().map(|host| (host.id, host.entry));
+    let entries = list.hosts.into_iter().map(|entry| {
+        let id = entry.get("id").and_then(|id| id.as_str()).unwrap_or_default().to_string();
+        (id, entry)
+    });
+    for (id, entry) in entries.chain(earlier) {
+        let host = serde_json::from_value::<DesktopHostProfile>(entry.clone())
+            .map_err(|_| "Its entry in the list is not complete.".to_string())
+            .and_then(validate_desktop_host_profile)
+            .and_then(|host| {
+                let is_twice = hosts.iter().any(|other| other.id == host.id);
+                if is_twice { Err("It is in the list twice.".to_string()) } else { Ok(host) }
+            });
+        match host {
+            Ok(host) => hosts.push(host),
+            Err(why) => left_out.push(LeftOutHost { id, why, entry }),
         }
     }
-    store_of(hosts)
+    let mut taken: HashSet<String> = hosts.iter().map(|host| host.id.clone()).collect();
+    for host in &mut left_out {
+        let own = std::mem::take(&mut host.id);
+        let names = std::iter::once(own).chain((1..).map(|nth| format!("#{nth}")));
+        host.id = names.filter(|id| !id.is_empty()).find(|id| !taken.contains(id)).unwrap_or_default();
+        taken.insert(host.id.clone());
+    }
+    DesktopHostsStore { left_out, ..store_of(hosts) }
 }
 
-pub(crate) fn ensure_safe_state_dir(data_dir: &Path, label: &str) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(data_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(format!(
-                "Refusing symlink or non-directory {label}: {}",
-                data_dir.display()
-            ));
-        }
+/// Moves a list that can't be read out of the way of the next one. Gives back where it is then.
+fn put_aside(path: &Path, why: &str) -> Option<String> {
+    let place = (1..)
+        .map(|nth| path.with_extension(if nth == 1 { "json.unreadable".to_string() } else { format!("json.unreadable-{nth}") }))
+        .find(|place| fs::symlink_metadata(place).is_err())?;
+    let moved = fs::rename(path, &place);
+    eprintln!("GoodVibes can't read {}: {why}. Moved to {}: {moved:?}", path.display(), place.display());
+    moved.ok().map(|()| place.display().to_string())
+}
+
+/// Makes the folder if it isn't there, closed to other users of this computer.
+pub(crate) fn ensure_safe_state_dir(data_dir: &Path) -> Result<(), String> {
+    let folder = data_dir.display();
+    let no_folder = || format!("{folder} must be a folder and not a link, so that GoodVibes can keep its data there.");
+    if fs::symlink_metadata(data_dir).is_ok_and(|meta| !meta.is_dir()) {
+        return Err(no_folder());
     }
-    fs::create_dir_all(data_dir)
-        .map_err(|e| format!("Failed creating {label} {}: {e}", data_dir.display()))?;
-    let post_meta = fs::symlink_metadata(data_dir)
-        .map_err(|e| format!("Failed inspecting {label} {}: {e}", data_dir.display()))?;
-    if post_meta.file_type().is_symlink() || !post_meta.is_dir() {
-        return Err(format!(
-            "Refusing symlink or non-directory {label}: {}",
-            data_dir.display()
-        ));
+    fs::create_dir_all(data_dir).map_err(|e| format!("The folder {folder} could not be made: {e}"))?;
+    if !fs::symlink_metadata(data_dir).is_ok_and(|meta| meta.is_dir()) {
+        return Err(no_folder());
     }
     #[cfg(unix)]
-    {
-        fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-            format!(
-                "Failed enforcing 0700 permissions on {}: {e}",
-                data_dir.display()
-            )
-        })?;
-    }
+    fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("The folder {folder} could not be closed to other users of this computer: {e}"))?;
     Ok(())
 }
 
 /// Atomically persist `<data_dir>/desktop-hosts.json` with strict `0600` permissions on Unix.
 pub fn save_desktop_hosts_to(data_dir: &Path, store: &DesktopHostsStore) -> Result<(), String> {
-    ensure_safe_state_dir(data_dir, "desktop hosts state dir")?;
+    ensure_safe_state_dir(data_dir)?;
     let path = data_dir.join("desktop-hosts.json");
-    if let Ok(meta) = fs::symlink_metadata(&path) {
-        if meta.file_type().is_symlink() || meta.is_dir() {
-            return Err(format!(
-                "Refusing to overwrite symlink or directory at {}",
-                path.display()
-            ));
-        }
+    let failed = |e: std::io::Error| format!("The list of your computers could not be saved in {}: {e}", path.display());
+    if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file()) {
+        return Err(format!("{} must be a file and not a link, so that your computers can be kept there.", path.display()));
     }
     let seq = NEXT_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = data_dir.join(format!("desktop-hosts.{}.{seq}.tmp", std::process::id()));
-    let serialized = serde_json::to_string_pretty(store)
-        .map_err(|e| format!("Failed serializing desktop-hosts.json: {e}"))?;
+    let serialized = serde_json::to_string_pretty(store).map_err(|e| failed(e.into()))?;
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
     {
         opts.mode(0o600);
     }
-    let mut file = opts
-        .open(&tmp_path)
-        .map_err(|e| format!("Failed creating temp desktop-hosts.json: {e}"))?;
+    let mut file = opts.open(&tmp_path).map_err(failed)?;
     file.write_all(serialized.as_bytes())
         .and_then(|()| file.write_all(b"\n"))
         .and_then(|()| file.flush())
-        .map_err(|e| format!("Failed writing temp desktop-hosts.json: {e}"))?;
+        .map_err(failed)?;
     #[cfg(unix)]
     {
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
     drop(file);
-    fs::rename(&tmp_path, &path)
-        .map_err(|e| format!("Failed replacing desktop-hosts.json: {e}"))?;
-    Ok(())
+    fs::rename(&tmp_path, &path).map_err(failed)
 }
 
 pub fn save_desktop_host_in(
@@ -301,7 +332,8 @@ pub fn save_desktop_host_in(
     profile: DesktopHostProfile,
 ) -> Result<DesktopHostsStore, String> {
     let valid = validate_desktop_host_profile(profile)?;
-    let mut hosts = load_desktop_hosts_from(data_dir).hosts;
+    let DesktopHostsStore { mut hosts, mut left_out, .. } = load_desktop_hosts_from(data_dir);
+    left_out.retain(|host| host.id != valid.id);
     if valid.is_default {
         for h in &mut hosts {
             h.is_default = false;
@@ -312,7 +344,7 @@ pub fn save_desktop_host_in(
     } else {
         hosts.push(valid);
     }
-    let store = store_of(hosts);
+    let store = DesktopHostsStore { left_out, ..store_of(hosts) };
     save_desktop_hosts_to(data_dir, &store)?;
     Ok(store)
 }
@@ -321,9 +353,10 @@ pub fn remove_desktop_host_in(data_dir: &Path, host_id: &str) -> Result<DesktopH
     if host_id == DEFAULT_HOST_ID {
         return Err("This computer stays in the list.".to_string());
     }
-    let mut hosts = load_desktop_hosts_from(data_dir).hosts;
+    let DesktopHostsStore { mut hosts, mut left_out, .. } = load_desktop_hosts_from(data_dir);
     hosts.retain(|h| h.id != host_id);
-    let store = store_of(hosts);
+    left_out.retain(|host| host.id != host_id);
+    let store = DesktopHostsStore { left_out, ..store_of(hosts) };
     save_desktop_hosts_to(data_dir, &store)?;
     Ok(store)
 }

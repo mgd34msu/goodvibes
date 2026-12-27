@@ -1,4 +1,4 @@
-import { KeptInMemory } from '@goodvibes/sandbox';
+import { KeptInMemory, rest } from '@goodvibes/sandbox';
 import { FilesTakenOut } from './ics-files.ts';
 import { CALENDAR_ZONE_LINE_RE } from './ics-times.ts';
 
@@ -12,21 +12,25 @@ const FOLDS_AT_A_STRETCH = 1_000;
 const CHARS_JOINED = 64 * 1024;
 /** A file of which nothing came for so long was given up, as with a page that was closed. A slow line takes less for the next part. */
 const FORGET_FILE_MS = 3_600_000;
-/** One person does not send more files at once. The oldest is one that was given up. */
-const MAX_ARRIVING_FILES = 4;
+
+/** Does many writes, one small piece of `writes` after the other, with everything else going on in between. */
+export type WriteInSteps = (writes: Iterator<void>) => Promise<void>;
+
+/** Runs one stretch of long work, at once or when its turn has come. */
+export type Slice = (run: () => void) => void | Promise<void>;
 
 /**
  * Do long work a few milliseconds at a time and let the service answer others in between. `step` does a little of it and says
  * whether there is more. `slice` runs each stretch, for example in a transaction.
  */
-export async function inSlices(step: () => boolean, slice: (run: () => void) => void = (run) => run()): Promise<void> {
+export async function inSlices(step: () => boolean, slice: Slice = (run) => run()): Promise<void> {
   let more = true;
   while (more) {
-    slice(() => {
+    await slice(() => {
       const until = performance.now() + SLICE_MS;
       do more = step(); while (more && performance.now() < until);
     });
-    if (more) await new Promise<void>((resolve) => setImmediate(resolve));
+    if (more) await rest();
   }
 }
 
@@ -180,8 +184,6 @@ export class ArrivingFiles {
   take(part: IcsFilePart, text: string): readonly string[] | undefined {
     let file = this.files.get(part.id);
     if (!file && part.index === 0) {
-      const oldest = this.files.keys().next();
-      if (this.files.size >= MAX_ARRIVING_FILES && !oldest.done) this.forget(oldest.value);
       const forget = setTimeout(() => this.files.delete(part.id), FORGET_FILE_MS);
       forget.unref();
       file = { text: new ArrivingIcs('This file'), parts: 0, forget };

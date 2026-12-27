@@ -72,4 +72,9 @@ export class SyncMarks {
   forget({ source, calendarId, address }: SyncedCalendar): void {
     this.db.query('DELETE FROM mod_calendar_sync_marks WHERE source = ? AND calendar_id = ? AND address = ?').run(source, calendarId, address);
   }
+
+  /** The same for all calendars of an account. */
+  forgetAllOf(source: string): void {
+    this.db.query('DELETE FROM mod_calendar_sync_marks WHERE source = ?').run(source);
+  }
 }

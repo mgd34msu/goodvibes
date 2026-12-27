@@ -461,7 +461,7 @@ export async function caldavCalendarMark(cfg: CaldavConfig): Promise<string | nu
 }
 
 /** Is handed the events of a calendar as they arrive. */
-export type OnCaldavEvents = (events: readonly CaldavResource[]) => void;
+export type OnCaldavEvents = (events: readonly CaldavResource[]) => void | Promise<void>;
 
 export interface CaldavListing {
   /** The address of every event the server listed, also of one it gave no contents for. */
@@ -528,7 +528,7 @@ class CaldavReading {
         events.push({ href, ...(etag ? { etag } : {}), icsData });
       }
       this.arrived += events.length;
-      if (events.length > 0) this.onEvents(events);
+      if (events.length > 0) await this.onEvents(events);
     }
     const { hasBegun, hasEnded, problem } = answer;
     if (problem === undefined && hasEnded) return { listedHrefs, complete: !cutShort };

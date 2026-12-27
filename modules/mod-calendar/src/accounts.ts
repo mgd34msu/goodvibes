@@ -26,6 +26,9 @@ import { completeWithSeries, EVER, KEPT_AHEAD_MS, KEPT_BACK_MS, withoutDayAtEnds
 import { asSyncError, CALENDAR_IS_GONE, CalendarSyncError, movedAway, notReadThere, partlySynced, refusedChange, refusedSync, whyRequestFailed } from './sync-errors.ts';
 import { FIRST_CALENDAR } from './sync-marks.ts';
 
+/** The stored events of a feed, by its id twice. All of them are in its calendar, which leads to them without reading all others. */
+export const EVENTS_OF_FEED = 'account_id IS NULL AND calendar_id = (SELECT calendar_id FROM mod_calendar_subscriptions WHERE id = ?) AND subscription_id = ?';
+
 export type CalendarAccountProvider = 'google-oauth' | 'msgraph-oauth' | 'caldav';
 
 export interface CalendarSecretStorePort extends KeyPlaces {
@@ -129,7 +132,6 @@ interface GraphMark {
 const GRAPH_CHANGES_MS = 30 * 86_400_000;
 /** Events that are asked for changes come with their whole texts, so there are fewer of them on a page. */
 const GRAPH_CHANGES_PAGE_SIZE = 50;
-const MAX_GRAPH_CHANGES_PAGES = 400;
 
 function readGraphMark(mark: string | null): GraphMark | undefined {
   try {
@@ -1188,7 +1190,9 @@ export class CalendarAccountRegistry {
       ? graphAddress(known.link)
       : `https://graph.microsoft.com${base}/calendarView/delta?startDateTime=${isoAt(now - KEPT_BACK_MS)}&endDateTime=${isoAt(until + KEPT_AHEAD_MS)}`;
     let isNew = !isAsked;
-    for (let count = 0; count < MAX_GRAPH_CHANGES_PAGES; count += 1) {
+    const listed = new Set<string | undefined>();
+    const trail = new PageTrail();
+    for (;;) {
       const page = await this.readGraphPage(request, url, `odata.maxpagesize=${GRAPH_CHANGES_PAGE_SIZE}`);
       if (page === null && isAsked) return this.readGraphNews(accountId, null, calendarId, now);
       const next = page?.['@odata.nextLink'];
@@ -1196,7 +1200,10 @@ export class CalendarAccountRegistry {
       if (!Array.isArray(page?.value) || (!next && !last)) break;
       if (page.value.length > 0) isNew = true;
       if (!next) return { isNew, mark: JSON.stringify({ link: graphAddress(last!), until } satisfies GraphMark) };
+      const before = listed.size;
+      for (const { id } of page.value) listed.add(id);
       url = graphAddress(next);
+      if (!trail.goesOnTo(url, listed.size - before)) break;
     }
     return { isNew: true, mark: null };
   }
@@ -1396,7 +1403,7 @@ export class CalendarAccountRegistry {
 
   removeSubscription(id: string): boolean {
     const removed = this.db.transaction(() => {
-      if (hasTable(this.db, 'mod_calendar_events')) this.db.query('DELETE FROM mod_calendar_events WHERE subscription_id = ?').run(id);
+      if (hasTable(this.db, 'mod_calendar_events')) this.db.query(`DELETE FROM mod_calendar_events WHERE ${EVENTS_OF_FEED}`).run(id, id);
       this.readSharedFeedsAgain(id);
       // What was deleted counts as long as a feed fills that calendar, or Google or a CalDAV server without an account.
       if (hasTable(this.db, 'mod_calendar_deleted')) {
@@ -1419,9 +1426,9 @@ export class CalendarAccountRegistry {
     return removed;
   }
 
-  /** The next sync of this feed reads all of it, whether it changed or not. */
-  readFeedAgain(id: string): void {
-    this.db.query('UPDATE mod_calendar_subscriptions SET etag = NULL WHERE id = ?').run(id);
+  /** This feed counts as one that was never read: it is due at once, and all of it is read. */
+  readFeedAnew(id: string): void {
+    this.db.query('UPDATE mod_calendar_subscriptions SET etag = NULL, last_synced_at = NULL WHERE id = ?').run(id);
   }
 
   /** Two feeds in one calendar can hold the same event. After one of them loses it, the other is read in full, not "not modified". */

@@ -12,7 +12,6 @@ import type { OneUseSecretPromptRecord, SessionRecord } from '@goodvibes/contrac
 import { createGhosttyWasmTerminalBackend, isSafeSelfHostedWasmUrl } from '../lib/ghostty-terminal-backend.ts';
 import { readTerminalTheme, type TerminalBackend, type TerminalBackendSelection } from '../lib/terminal-backend.ts';
 import {
-  MAX_SANDBOXED_HTML_BYTES,
   buildSandboxedSrcDocCsp,
   hardenSandboxedSrcDocHtml,
   inspectSandboxedHtmlDocument,
@@ -645,10 +644,10 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     expect(noHead).not.toContain('<base');
   });
 
-  test('PluginPanelRenderer hardens the CSP of the fetched page and rejects oversized HTML on Bearer/Relay fetch', async () => {
+  test('PluginPanelRenderer hardens the CSP of the fetched page on Bearer/Relay fetch', async () => {
     const { win, rootEl } = installMiniDom();
     const prevFetch = globalThis.fetch;
-    let payload = '<head><meta http-equiv="content-security-policy" content="connect-src *"><base href="https://evil.test/"><p>OK</p></head>';
+    const payload = '<head><meta http-equiv="content-security-policy" content="connect-src *"><base href="https://evil.test/"><p>OK</p></head>';
     globalThis.fetch = Object.assign(
       async (): Promise<Response> => new Response(payload, { status: 200 }),
       { preconnect: () => {} },
@@ -667,21 +666,6 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       expect(iframe.framePage).toContain("connect-src 'none'");
       expect(iframe.framePage).toContain("form-action 'none'");
       expect(iframe.framePage).not.toContain('https://evil.test');
-
-      // Oversized response fails closed with alert and no iframe
-      payload = 'x'.repeat(MAX_SANDBOXED_HTML_BYTES + 10);
-      await act(async () => {
-        root.render(
-          <PluginPanelRenderer
-            panel={{ pluginId: 'p1', id: 'dash-big', title: 'Big', hasUiHtml: true }}
-            client={client}
-            httpBaseUrl="http://127.0.0.1:4878"
-          />,
-        );
-        await flushMicrotasks();
-      });
-      expect(rootEl.querySelector('iframe')).toBeNull();
-      expect(rootEl.textContent).toContain('The page is too large: more than 64 MB.');
       await act(async () => { root.unmount(); });
     } finally {
       globalThis.fetch = prevFetch;

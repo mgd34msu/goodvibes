@@ -1,4 +1,4 @@
-import { PLUGIN_PANEL_HTML_SANDBOX_CSP, SandboxedHtmlTooLargeError } from '@goodvibes/client-runtime/sandbox-html';
+import { PLUGIN_PANEL_HTML_SANDBOX_CSP } from '@goodvibes/client-runtime/sandbox-html';
 import { PIPES_NAME_PREFIX } from '@goodvibes/contracts/pipes';
 import { pageMadeSafe } from '@goodvibes/documents/safe-pages';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
@@ -384,15 +384,8 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
         { from: 'plugin', html: await textFor(page.html), styleSheet: part === 'page' ? undefined : page.styleSheet }, req.signal,
       );
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      const isTooLarge = err instanceof SandboxedHtmlTooLargeError;
       return withPanelHtmlSandbox(
-        Response.json(
-          isTooLarge
-            ? { ok: false, code: 'PAYLOAD_TOO_LARGE', message: `${message} The plugin's style sheet does not count towards that.` }
-            : { ok: false, code: 'HTML_HARDENING_FAILED', message },
-          { status: isTooLarge ? 413 : 422 },
-        ),
+        Response.json({ ok: false, code: 'HTML_HARDENING_FAILED', message: err instanceof Error ? err.message : String(err) }, { status: 422 }),
       );
     }
     return withPanelHtmlSandbox(

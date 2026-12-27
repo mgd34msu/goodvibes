@@ -173,7 +173,6 @@ export {
   McpToolsChangedError,
   McpUnauthorizedError,
   parseMcpReadResourceResult,
-  ResourceTooLargeError,
   validateMcpResourceUri,
   validateSseEndpointUrl,
   type McpReadResourceOptions,

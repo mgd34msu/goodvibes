@@ -1,8 +1,9 @@
 import { closeSync, constants, lchmodSync, lstatSync, openSync, readlinkSync, type Stats } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
+import { setWholeMode } from './carry-over.ts';
 import { removeTreeSync } from './fs-safety.ts';
-import { openFolder, setWholeMode } from './held-folder.ts';
+import { openFolder } from './held-folder.ts';
 
 /**
  * A command can take its own rights on a folder away (`chmod 000 .git`), and they are GoodVibes' rights as well. What

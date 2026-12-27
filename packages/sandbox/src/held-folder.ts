@@ -1,13 +1,13 @@
 import {
-  chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, read as readFile, readdirSync,
-  readlinkSync, renameSync, rmdirSync, symlinkSync, unlinkSync, write, writeSync, type Dirent, type Stats,
+  closeSync, constants, existsSync, fchmodSync, fstatSync, fsync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, read as readFile, readdirSync,
+  readlinkSync, renameSync, rmdirSync, symlinkSync, unlinkSync, write, writeSync, type BigIntStats, type Dirent, type Stats,
 } from 'node:fs';
 import { copyFile, open, readdir } from 'node:fs/promises';
 import { constants as system } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { dlopen, FFIType, read } from 'bun:ffi';
-import { carryOver, onlyRights } from './carry-over.ts';
+import { carryOver, giveLinkTimes, onlyRights, setWholeMode } from './carry-over.ts';
 import { LIBRARIES } from './connection-checks.ts';
 import { NO_FOLDER, renameIfFree } from './exchange-paths.ts';
 import { DELETION_ROUNDS, removeTree } from './fs-safety.ts';
@@ -47,8 +47,8 @@ export interface HeldFolder {
   chmod(name: EntryName, mode: number): void;
   /** Where a link leads. */
   target(name: EntryName): Buffer;
-  /** Makes a link under a name that is free. */
-  makeLink(name: EntryName, target: Buffer): void;
+  /** Makes a link under a name that is free. `original`: what the system says of the link it is a copy of, for when that was changed. */
+  makeLink(name: EntryName, target: Buffer, original?: BigIntStats): void;
   /** Gives a file a second name, which is free, in a folder on the same drive. */
   alsoAs(name: EntryName, other: HeldFolder, to: EntryName): void;
   /**
@@ -159,7 +159,7 @@ abstract class Held implements HeldFolder {
   abstract openUp(name: EntryName): void;
   abstract chmod(name: EntryName, mode: number): void;
   abstract target(name: EntryName): Buffer;
-  abstract makeLink(name: EntryName, target: Buffer): void;
+  abstract makeLink(name: EntryName, target: Buffer, original?: BigIntStats): void;
   abstract alsoAs(name: EntryName, other: HeldFolder, to: EntryName): void;
   abstract copyIn(from: string | number, name: string): Promise<void>;
   abstract rename(from: EntryName, to: EntryName, other?: HeldFolder): void;
@@ -330,15 +330,6 @@ const ANY_PLACE = 0o10000000;
 const PLACE = ANY_PLACE | FOLDER;
 /** The mode of a folder in which new files get its group. */
 export const GIVES_GROUP = 0o2000;
-/** What a mode can say beyond who may read, write and start something: `GIVES_GROUP`, for one. */
-const BEYOND_RIGHTS = 0o7000;
-
-/** Sets the permissions of what a path leads to. Bun's own call leaves out what is beyond the rights. */
-export function setWholeMode(path: string, mode: number): void {
-  if ((mode & BEYOND_RIGHTS) === 0) return chmodSync(path, mode);
-  const all = (calls ??= loadCalls());
-  if (all.fchmodat(NO_FOLDER, withEnd(path), mode, 0) === -1) throw errorFor(all.errno(), 'change the rights of', path);
-}
 
 /** On Linux the path `/proc/self/fd/<number>` is the opened folder itself. Without a number, `path` is one nothing else writes to. */
 export class FolderByPath extends Held {
@@ -434,8 +425,9 @@ export class FolderByPath extends Held {
     return this.do(() => readlinkSync(placeIn(this.at, name), 'buffer'));
   }
 
-  makeLink(name: EntryName, target: Buffer): void {
+  makeLink(name: EntryName, target: Buffer, original?: BigIntStats): void {
     this.do(() => symlinkSync(target, placeIn(this.at, name)));
+    if (original) giveLinkTimes(placeIn(this.at, name), original);
   }
 
   alsoAs(name: EntryName, other: HeldFolder, to: EntryName): void {
@@ -705,8 +697,9 @@ export class FolderByNumber extends Held {
     return found.subarray(0, this.do('read', name, ({ readlinkat }, fd, text) => Number(readlinkat(fd, text, found, found.length))));
   }
 
-  makeLink(name: EntryName, target: Buffer): void {
+  makeLink(name: EntryName, target: Buffer, original?: BigIntStats): void {
     this.do('make a link', name, ({ symlinkat }, fd, text) => symlinkat(withEnd(target), fd, text));
+    if (original) giveLinkTimes(name, original, this.fd);
   }
 
   alsoAs(name: EntryName, other: HeldFolder, to: EntryName): void {
@@ -949,24 +942,43 @@ function removeUnfinished(folder: HeldFolder, unfinished: string): void {
   }
 }
 
+/** `isSynced`: it is on the drive before it goes on, which can take long. */
+interface NewContent {
+  readonly bytes: Uint8Array;
+  readonly mode?: number | undefined;
+  readonly isSynced: boolean;
+}
+
 /**
- * Writes a file so that it is there whole or not at all, also after the power has gone. With `mode` it is one of GoodVibes'
- * own. Without, it is the person's: see `putWholeIn`.
+ * Writes what is to take the place of a file, so that nothing but a rename is left to do. It lies in `beside`, a folder on the
+ * same drive. Returns the name that it has until then. With `mode` it is one of GoodVibes' own. Without, it is the person's: see
+ * `putWholeIn`.
  */
-export function writeWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array, mode?: number): void {
-  for (const hear of folderListeners) hear(folder.path);
+export function writeBeside(folder: HeldFolder, name: string, { bytes, mode, isSynced }: NewContent, beside: HeldFolder): string {
+  for (const hear of folderListeners) hear(beside.path);
   const unfinished = unfinishedName(name);
   const isNew = mode === undefined && !folder.has(name);
-  const fd = folder.open(unfinished, NEW_FILE, isNew ? FOR_OTHERS : 0o600);
+  const fd = beside.open(unfinished, NEW_FILE, isNew ? FOR_OTHERS : 0o600);
   try {
     try {
       writeAllSync(fd, bytes);
       if (mode === undefined) takeOver(folder, name, fd, isNew);
       else setMode(fd, mode);
-      fsyncSync(fd);
+      if (isSynced) fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
+  } catch (err) {
+    removeUnfinished(beside, unfinished);
+    throw err;
+  }
+  return unfinished;
+}
+
+/** Writes a file so that it is there whole or not at all, also after the power has gone. `mode`: see `writeBeside`. */
+export function writeWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array, mode?: number): void {
+  const unfinished = writeBeside(folder, name, { bytes, mode, isSynced: true }, folder);
+  try {
     folder.rename(unfinished, name);
   } catch (err) {
     removeUnfinished(folder, unfinished);

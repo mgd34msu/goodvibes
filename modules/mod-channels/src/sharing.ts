@@ -91,13 +91,6 @@ export interface MessageTaker {
   isLeftOut?(message: Pick<ArrivedMessage, 'place' | 'id'>): boolean;
   /** Whether it was taken here by the version before the update, which may have ended before it was answered. */
   isOnlyNoted?(message: Pick<ArrivedMessage, 'place' | 'id'>): boolean;
-  /** Whether a purchase here waits for the user's answer. */
-  isReplyAwaited?(): boolean;
-  /**
-   * Takes a text as the answer to a question about a purchase; false when it is none. When purchases on other machines
-   * wait too, nobody knows which one is meant: then it is none, and nothing is bought here until there is a clear one.
-   */
-  offerReply?(content: string, isOneOfSeveral: boolean): Promise<boolean>;
 }
 
 export interface MessageSharing {
@@ -105,6 +98,8 @@ export interface MessageSharing {
   whenReady?(): Promise<void>;
   /** Whether another machine takes messages from this place too. */
   isShared(place: string): boolean;
+  /** Whether a purchase on another machine waits for an answer from this chat. What is written there is settled then, too. */
+  isAwaited(place: string): boolean;
   /** How many of the user's machines have an earlier version, which can't be asked what it has answered. */
   countEarlier(): number;
   /** Until when such a machine may have led, and so have answered what it fetched. */

@@ -23,19 +23,21 @@ import {
   type Stats,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { giveLinkTimes, setWholeMode } from './carry-over.ts';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type GitCommand } from './git-command.ts';
 import { LaterGitFolders } from './git-later.ts';
 import { type DiskTime, GitLinks } from './git-links.ts';
 import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy, SHOWN_AT, type AfterLook } from './git-settings.ts';
+import { finishSave, isNoteOfSave } from './git-settings-file.ts';
 import { GitSteps, STEPS } from './git-steps.ts';
-import { GIVES_GROUP, openOrMakeFolder, setWholeMode } from './held-folder.ts';
+import { GIVES_GROUP, openOrMakeFolder } from './held-folder.ts';
 import { HelperQuestions } from './helper-questions.ts';
 import { KeptRights, permissionsStay } from './kept-rights.ts';
 import { rightsInSubmodule } from './landlock.ts';
 import { MOUNT_POINT_TIME } from './mount-helper.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
-import { freeNameBeside, moveBeside, moveToFreeName, savedBeside } from './move-entry.ts';
+import { freeNameBeside, moveBeside, moveToFreeName, nameBeside, savedBeside } from './move-entry.ts';
 import { isPathAtOrInside, isStandInContentPath, listStandInRoots, remembered } from './paths.ts';
 import { isProcessRunning, processName } from './process-start.ts';
 import { FolderRights, modeOf, openForOwner, OWNER, removeAllSync, removeIfPossible, setMode, whileOpen } from './rights.ts';
@@ -166,10 +168,10 @@ function removeEmpty(path: string): void {
 }
 
 /**
- * What a folder is like, or null if it doesn't exist. It is an error if nothing can be put into it, unless a command may
- * change that: in the project, it can.
+ * What the system says of a folder, or null if it doesn't exist. It is an error if nothing can be put into it, unless a command
+ * may change that: in the project, it can.
  */
-function lookIfUsable(folder: string, isInProject: boolean): Stats | null {
+function ifUsable(folder: string, isInProject: boolean): Stats | null {
   const st = lstatOrNull(folder);
   if (st && (!isInProject || st.uid !== process.getuid?.())) accessSync(folder, constants.W_OK | constants.X_OK);
   return st;
@@ -209,7 +211,7 @@ function removeSecondNames({ path, target }: StandInFolder): void {
   const removeIn = (folders: readonly string[]): void => {
     for (const name of names) {
       for (const at of folders) {
-        const second = join(at, `.${name}.from-command`);
+        const second = join(at, nameBeside(`.${name}`));
         const st = lstatOrNull(second);
         if (!st?.isFile()) continue;
         const files = folders.map((folder) => lstatOrNull(join(folder, name)));
@@ -252,6 +254,7 @@ function settle(from: OpenFolder, to: OpenFolder, name: string, notes: string[])
     unlinkSync(source);
     return;
   } else if (st.isSymbolicLink() && linkTargetOrNull(source) === linkTargetOrNull(target)) {
+    giveLinkTimes(target, lstatSync(source, { bigint: true }));
     unlinkSync(source);
     return;
   } else if (!st.isFile() && !st.isSymbolicLink()) {
@@ -389,9 +392,9 @@ export class StandInFolders {
   private addFolder({ target, seenAt, isInProject, isInGit = false }: StandInPlace): void {
     try {
       const path = join(this.dir, String(this.folders.length));
-      const real = lookIfUsable(target, isInProject);
+      const real = ifUsable(target, isInProject);
       mkdirSync(path);
-      this.setMode(path, real);
+      this.giveRights(path, real);
       this.folders.push({ path, target, bound: [], covered: [], links: {}, hidden: [] });
       this.readAt.set(path, lastChange(target));
       this.seenAt.set(path, seenAt);
@@ -403,26 +406,30 @@ export class StandInFolders {
     }
   }
 
-  /** Gives a folder the permissions of the real one. Its owner keeps his until the command starts. */
-  private setMode(path: string, real: Stats | null): void {
-    if (real === null) return;
-    const [st, mode] = [lstatSync(path), modeOf(real)];
+  /**
+   * Gives a folder the permissions of the real one, and its group if that is given on to what is new in it. Its owner keeps his
+   * until the command starts.
+   */
+  private giveRights(path: string, real: Stats | null): void {
+    if (!real) return;
+    const mode = modeOf(real);
     this.modes.set(path, mode);
-    if (mode & GIVES_GROUP && st.gid !== real.gid) {
+    const own = lstatSync(path);
+    if ((mode & GIVES_GROUP) !== 0 && own.gid !== real.gid) {
       try {
-        chownSync(path, st.uid, real.gid);
+        chownSync(path, own.uid, real.gid);
       } catch {
-        // Only who is in a group can give something to it.
+        // The person isn't in this group.
       }
     }
-    if (modeOf(st) !== (mode | OWNER)) setWholeMode(path, mode | OWNER);
+    if (modeOf(own) !== (mode | OWNER)) setWholeMode(path, mode | OWNER);
   }
 
   private canBeUsedAgain(): boolean {
     try {
       for (const { path, target } of this.folders) {
         if (!lstatSync(path).isDirectory()) return false;
-        this.setMode(path, lookIfUsable(target, this.inProject.has(path)));
+        this.giveRights(path, ifUsable(target, this.inProject.has(path)));
         this.readAt.set(path, lastChange(target));
       }
       this.rights = new FolderRights();
@@ -1079,8 +1086,8 @@ export class StandInFolders {
     const note = `${folder.path}.part`;
     try {
       const part = readFileSync(note, 'utf8');
-      if (dirname(part) === folder.target && /^\..*\.from-command$/.test(basename(part)) && lstatOrNull(part)) {
-        withRealFolder(folder.target, (real) => rmSync(join(real, basename(part)), { force: true }));
+      if (/^\..*\.from-command$/.test(basename(part)) && lstatOrNull(part)) {
+        withRealFolder(dirname(part), (real) => rmSync(join(real, basename(part)), { force: true }));
       }
       unlinkSync(note);
     } catch {
@@ -1135,8 +1142,11 @@ export class StandInFolders {
   static finishAbandoned(homeDir?: string): void {
     for (const root of listStandInRoots(homeDir)) {
       checkedForAbandoned.add(root);
-      for (const id of namesIn(root)) {
-        if (!/^[^-]+-[^-]/.test(id) || isProcessRunning(id)) continue;
+      const ids = namesIn(root);
+      // First of all: what follows needs Git, and that stops at settings that are only half there.
+      for (const id of ids) if (isNoteOfSave(id) && !isProcessRunning(id) && !StandInFolders.finishAbandonedSave(join(root, id))) checkedForAbandoned.delete(root);
+      for (const id of ids) {
+        if (!/^[^-]+-[^-]/.test(id) || isNoteOfSave(id) || isProcessRunning(id)) continue;
         const dir = join(root, id);
         if (id.includes(MADE)) {
           if (removeMadeFolders(dir)) removeIfPossible(dir);
@@ -1160,6 +1170,17 @@ export class StandInFolders {
           console.warn(`[goodvibes:sandbox] What an earlier command has left in ${dir} could not all be saved (${messageOf(err)}).`);
         }
       }
+    }
+  }
+
+  /** Returns whether the next command doesn't have to try again. */
+  private static finishAbandonedSave(note: string): boolean {
+    try {
+      finishSave(note);
+      return true;
+    } catch (err) {
+      // The repository is gone, or on a drive that isn't there now. The next start looks again.
+      return err instanceof Error && 'code' in err && err.code === 'ENOENT';
     }
   }
 

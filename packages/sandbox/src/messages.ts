@@ -1,7 +1,7 @@
 /** The messages of a program or a server, put together from the pieces they come in. */
 import { hasRoomForText, roomForGrowing } from './free-memory.ts';
 import { sizeText } from './free-space.ts';
-import { boundedPieces, TooLargeError } from './ssrf.ts';
+import { boundedPieces, jsonOfAnswer, TooLargeError } from './ssrf.ts';
 
 /** What is known of a message that was not kept. */
 export interface TooLargeMessage {
@@ -61,6 +61,11 @@ export async function readFittingText(resp: Response, what: string): Promise<str
     throw err;
   }
   return text + decoder.decode();
+}
+
+/** The JSON that `who` answers with, however large it is. */
+export async function readFittingJson(resp: Response, who: string): Promise<unknown> {
+  return jsonOfAnswer(await readFittingText(resp, `The answer of ${who}`), who);
 }
 
 export class IncomingMessage {

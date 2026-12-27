@@ -42,7 +42,7 @@ export {
   verifyHomeCustody,
   writeFileAtomic,
 } from './fs-safety.ts';
-export { carryOver } from './carry-over.ts';
+export { carryOver, carryWhole } from './carry-over.ts';
 export { fileAsItWas } from './file-as-it-was.ts';
 export {
   openFolder, openInPlace, openOrMakeFolder, putWholeIn, removeInPlace, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type EntryName, type HeldFolder,
@@ -263,6 +263,7 @@ export {
   hasRoom,
   IncomingMessage,
   KeptInMemory,
+  readFittingJson,
   readFittingText,
   SseFrameParser,
   type ParsedSseEvent,
@@ -283,6 +284,8 @@ export {
   signalProcesses, stillRunning, withChildren, type SeenProcess,
 } from './processes.ts';
 export {
+  afterAskingGit,
+  askGitBeforehand,
   inputOf,
   keepLauncher,
   launchDetachedCommand,

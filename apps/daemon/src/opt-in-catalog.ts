@@ -1527,12 +1527,11 @@ export function createDefaultOptInCatalog(deps: {
         onMessagesLeftOut: deps.onChannelMessagesLeftOut,
         isInSession: deps.isMessageInSession,
         sharing: deps.messageSharing,
-        onPaymentReplyOffer: async (replyText, isOneOfSeveral) => {
+        onPaymentReplyOffer: async (replyText) => {
           if (!activePayments) return { handled: false };
-          const res = await activePayments.windows.offerOwnerReply({ replyText, transport: 'paired-channel', isOneOfSeveral });
+          const res = await activePayments.windows.offerOwnerReply({ replyText, transport: 'paired-channel' });
           return { handled: res.handled };
         },
-        isPaymentReplyAwaited: () => (activePayments?.windows.listWaitingForReply().length ?? 0) > 0,
         onReady: deps.onChannelsReady,
         ...(deps.onHomeAssistantTurn ? { onHomeAssistantTurn: deps.onHomeAssistantTurn } : {}),
         ...(deps.getCallerPrincipal ? { getCallerPrincipal: deps.getCallerPrincipal } : {}),

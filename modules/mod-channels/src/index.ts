@@ -376,11 +376,12 @@ const secretsOf = ({ target }: ChannelProfile, token: string | undefined): strin
   ...(token && token.length >= 4 ? [token] : []),
 ];
 
+/** What others could write there with. The ID or the name of a channel is none. */
 function extractTargetSecrets(target: string): string[] {
   const trimmed = target.trim();
   const secrets: string[] = [];
-  if (trimmed.length >= 4) secrets.push(trimmed);
   if (/^https?:\/\//i.test(trimmed)) {
+    secrets.push(trimmed);
     const urlCandidate = trimmed.includes('|') ? trimmed.slice(0, trimmed.indexOf('|')).trim() : trimmed;
     try {
       const u = new URL(urlCandidate);

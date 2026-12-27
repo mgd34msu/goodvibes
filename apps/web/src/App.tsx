@@ -460,7 +460,7 @@ export function App() {
     activePluginPageKey,
   });
 
-  // Granular slices: App never subscribes to `messagesBySession`, `thinkingByMessage`, `ptyOutputById`, or numeric `cursor`
+  // Granular slices: App never subscribes to `messagesBySession`, `thinkingByMessage` or the numeric `cursor`
   const connection = useConnectionState(clientStore);
   const rights = useClientStore(clientStore, (state) => state.rights);
   const isEverythingHere = mayDoEverything(rights);

@@ -1533,8 +1533,6 @@ describe('client-runtime state reducer', () => {
     expect(preLogout.approvals).toHaveLength(1);
     expect(preLogout.fleet).toHaveLength(1);
     expect(preLogout.previews).toHaveLength(1);
-    expect(preLogout.ptyOutputById['pty1']).toBeUndefined();
-    expect(client.getPtyBufferedOutput('pty1')).toBe('terminal secret\n');
     expect(preLogout.lastUsageBySession['s1']?.inputTokens).toBe(100);
     expect(preLogout.lastUsageBySession['s1']?.outputTokens).toBe(50);
     expect(preLogout.lastError).toBe('E_WARN: prior error');
@@ -1546,7 +1544,6 @@ describe('client-runtime state reducer', () => {
     expect(client.logout()).toMatchObject({ base: 'http://127.0.0.1:4878', token: 'secret-session-tok' });
     expect(activeSock.closed).toBe(true);
     expect(client.getState()).toEqual(createInitialClientState());
-    expect(client.getPtyBufferedOutput('pty1')).toBe('');
     await expect(pendingRpc).rejects.toThrow(/Client logged out/);
 
     // Late incoming WS frames on the torn-down socket must NOT mutate wiped state
@@ -1563,7 +1560,6 @@ describe('client-runtime state reducer', () => {
       }),
     });
     expect(client.getState()).toEqual(createInitialClientState());
-    expect(client.getPtyBufferedOutput('pty1')).toBe('');
 
     // SSE transport: logout() aborts SSE immediately and blocks an in-flight loadSessionDetail from re-hydrating state
     let sseStreamSignal: AbortSignal | undefined;

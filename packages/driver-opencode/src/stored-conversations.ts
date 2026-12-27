@@ -23,7 +23,7 @@ import {
 import { writtenIn, writtenInV2 } from './own-messages.ts';
 import { encodeSafePathSegment, type OpenCodeGeneration, type OpenCodeServer } from './session-controls.ts';
 import { withoutPlace } from './session-servers.ts';
-import { openCodeToolOutput } from './tool-display.ts';
+import { finishedCall, openCodeToolOutput } from './tool-display.ts';
 import { callLabel, callResult, errorText, reasonOf } from './v2.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
@@ -169,7 +169,7 @@ function putCall(said: StoredMessages, part: Fields, cwd: string, planId: string
   said.call({ callId, toolName: tool, label: words(state['title']) ?? callLabel(tool === 'bash' ? 'shell' : tool, { ...input, path: input['filePath'] ?? input['path'] }) }, startedAt);
   if (status === 'completed') {
     const text = words(state['output']);
-    said.result(callId, { status: 'done', detail: text, output: openCodeToolOutput(tool, state, text, cwd) }, endedAt);
+    said.result(callId, { ...finishedCall(state['metadata'], text), output: openCodeToolOutput(tool, state, text, cwd) }, endedAt);
   } else if (status === 'error') {
     const why = words(state['error']) ?? 'no reason given';
     said.result(callId, { status: 'error', detail: why, error: why, output: { kind: 'text', text: why } }, endedAt);
@@ -301,7 +301,7 @@ function putSecondCall(
   const endedAt = time(times['completed']);
   said.call({ callId, toolName: name, label: callLabel(name, input) }, startedAt);
   if (state['status'] === 'completed') {
-    said.result(callId, { status: 'done', ...callResult(name, input, state['content'], state['metadata'] ?? state['structured'], cwd) }, endedAt);
+    said.result(callId, callResult(name, input, state['content'], state['metadata'] ?? state['structured'], cwd), endedAt);
   } else if (state['status'] === 'error') {
     const why = errorText(state['error']);
     said.result(callId, { status: 'error', detail: why, error: why, output: { kind: 'text', text: why } }, endedAt);

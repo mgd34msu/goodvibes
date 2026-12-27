@@ -74,7 +74,7 @@ import { checkGivenServer, givenServerBase, openCodeAuthorization, type GivenOpe
 import { openCodeMessage, positionOf, type OpenCodeMessage } from './message-pages.ts';
 import { cutReplyError, isCutShort, MISSED_MESSAGES, readMessagesFrom, readOpenRequests, silentError } from './missed.ts';
 import { OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-options.ts';
-import { filesGiven, openCodeToolOutput } from './tool-display.ts';
+import { filesGiven, finishedCall, openCodeToolOutput } from './tool-display.ts';
 import { OpenCodeHelperSessions, openCodeSessionReader } from './helper-sessions.ts';
 import { isHelperReport, isMarked, isOfCompaction, TypedMessages } from './own-messages.ts';
 import { OpenCodeOwnReplies } from './own-replies.ts';
@@ -1096,8 +1096,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
               const rawOutput = stringifySafeText(stateRec?.['output']);
               const result = filesGiven(toolName, stateRec?.['attachments']);
               if (result) safeInvokeCallback(() => { callbacks.onMcpCall?.(callId, { toolName, result }); });
+              const { status, detail } = finishedCall(stateRec?.['metadata'], rawOutput);
               safeInvokeCallback(() => {
-                callbacks.onToolResult(callId, 'done', rawOutput === undefined ? undefined : firstChars(rawOutput, 200), undefined, openCodeToolOutput(toolName, stateRec, rawOutput, sessionOpts.cwd));
+                callbacks.onToolResult(callId, status, detail, undefined, openCodeToolOutput(toolName, stateRec, rawOutput, sessionOpts.cwd));
               });
             } else if (st === 'error' || st === 'failed') {
               const rawErr = stringifySafeText(stateRec?.['error']) ?? stringifySafeText(stateRec?.['output']) ?? 'Tool error';

@@ -80,7 +80,7 @@ import {
   type OpenCodeServer,
 } from './session-controls.ts';
 import { withoutPlace } from './session-servers.ts';
-import { filesGiven, openCodeToolOutput } from './tool-display.ts';
+import { filesGiven, finishedCall, openCodeToolOutput } from './tool-display.ts';
 import {
   eventKey,
   eventsOfMessage,
@@ -1668,8 +1668,8 @@ class OpenCodeV2Conversation implements DriverSession {
     }
     const result = filesGiven(name, data['content']);
     if (result) isolated(() => { callbacks.onMcpCall?.(callId, { toolName: name, arguments: input, result }); });
-    const { detail, output } = callResult(name, input, data['content'], data['metadata'], this.input.sessionOpts.cwd);
-    isolated(() => { void callbacks.onToolResult(callId, 'done', detail, undefined, output); });
+    const { status, detail, output } = callResult(name, input, data['content'], data['metadata'], this.input.sessionOpts.cwd);
+    isolated(() => { void callbacks.onToolResult(callId, status, detail, undefined, output); });
   }
 
   // --- Requests to the user ----------------------------------------------------------------------
@@ -1763,6 +1763,7 @@ function executionEnd(type: string, data: Fields): TurnEnd {
 
 /** What a finished call gave back, in short and as it is shown. */
 export function callResult(name: string, input: Fields, content: unknown, metadata: unknown, cwd: string): {
+  readonly status: 'done' | 'error';
   readonly detail?: string;
   readonly output?: ToolOutput | undefined;
 } {
@@ -1771,7 +1772,7 @@ export function callResult(name: string, input: Fields, content: unknown, metada
     return typeof said === 'string' ? [said] : [];
   }).join('\n');
   const state = { input: { ...input, filePath: input['path'] }, metadata };
-  return { ...(text ? { detail: shown(text) } : {}), output: openCodeToolOutput(name, state, text, cwd) };
+  return { ...finishedCall(metadata, text), output: openCodeToolOutput(name, state, text, cwd) };
 }
 
 /** All an error says. What a command wrote before it failed can be in there. */

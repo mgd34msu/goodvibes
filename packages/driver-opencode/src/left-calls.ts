@@ -8,6 +8,7 @@ import { firstChars, type ToolOutput } from '@goodvibes/contracts';
 import { endedWithProgram, type DriverCallOutcome, type DriverCallResult, type DriverOpenCall } from '@goodvibes/driver-core';
 import { readAnswer } from './missed.ts';
 import type { OpenCodeServer } from './session-controls.ts';
+import { finishedCall } from './tool-display.ts';
 import { reasonOf } from './v2.ts';
 import { readNewestMessages, readShell, readShellOutput, type ShellOutput } from './v2-missed.ts';
 
@@ -16,7 +17,6 @@ type Fields = Readonly<Record<string, unknown>>;
 /** GoodVibes keeps no more than about this of an output, without its middle. */
 const START_BYTES = 150 * 1024;
 const END_BYTES = 100 * 1024;
-const MAX_DETAIL_CHARS = 200;
 /** The end of a helper's work, what it said last, and what can stand between them. */
 const LAST_MESSAGES = 5;
 
@@ -58,8 +58,7 @@ async function outcomeOf(place: LeftPlace, nativeId: string, told: Fields = {}):
   const text = await wholeOutput((from, bytes) => readShellOutput(server, cwd, nativeId, { from, bytes }, signal)).catch(() => undefined)
     ?? await keptOutput(place, nativeId);
   const output = asOutput(text);
-  if (exit === 0) return { status: 'done', detail: text === undefined ? 'exit 0' : firstChars(text || '(no output)', MAX_DETAIL_CHARS), ...output };
-  if (typeof exit === 'number') return { status: 'error', detail: `exit ${exit}`, ...output };
+  if (typeof exit === 'number') return { ...finishedCall({ exit }, text === undefined ? 'exit 0' : text || '(no output)'), ...output };
   if (status === 'timeout') return { status: 'error', detail: 'Ended at its time limit', ...output };
   if (status === 'killed') return { status: 'cancelled', detail: 'Stopped', ...output };
   return { status: 'error', detail: typeof endedBy === 'string' ? `Ended by ${endedBy}` : 'Ended. OpenCode did not say how.', ...output };
@@ -73,7 +72,7 @@ function outcomeOfHelper(newestFirst: readonly Fields[], told: unknown): DriverC
   const parts = newestFirst.find(({ type }) => type === 'assistant')?.['content'];
   const text = (Array.isArray(parts) ? parts.map(record) : []).flatMap((part) => (part['type'] === 'text' ? [String(part['text'] ?? '')] : [])).join('\n\n');
   const output = asOutput(text);
-  if (outcome === 'succeeded') return { status: 'done', detail: firstChars(text, MAX_DETAIL_CHARS), ...output };
+  if (outcome === 'succeeded') return { ...finishedCall(undefined, text), ...output };
   if (outcome === 'interrupted') return { status: 'cancelled', detail: 'Stopped', ...output };
   return { status: 'error', detail: reasonOf(end?.['error']), ...output };
 }

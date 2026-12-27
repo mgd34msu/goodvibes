@@ -58,6 +58,7 @@ import {
   askForSession,
   isAboutMessagesOf,
   lackingAfter,
+  withTextOnItsWay,
   withTextsHere,
   type LackingReply,
 } from './replies-here.ts';
@@ -936,9 +937,10 @@ export class GoodVibesClient {
           envelope,
           trackPtyInState ? { trackPtyOutputInState: true } : undefined,
         );
-        const nextState = ev.type === 'message.upserted'
+        const withItsFiles = ev.type === 'message.upserted'
           ? this.withFiles(eventState, ev.message.sessionId)
           : ev.type === 'turn.tool_result' || ev.type === 'turn.files' ? this.withFiles(eventState, ev.sessionId) : eventState;
+        const nextState = lacking && !isDuplicateDurable ? withTextOnItsWay(withItsFiles, lacking) : withItsFiles;
         if (nextState !== t.state) {
           this.setState(nextState);
         }
@@ -1407,7 +1409,7 @@ export class GoodVibesClient {
     const hasGap = t.state.resyncEpoch !== gaps;
     if (hasGap && isLoaded()) return this.loadNow(sessionId);
     const loaded = (isFirst && !isLoaded() ? applyFirstDetail : applyDetailAgain)(t.state, detail, load.events);
-    const filled = this.withFiles(loaded.state, detail.session.id);
+    const filled = this.withFiles(loaded.lacking.reduce(withTextOnItsWay, loaded.state), detail.session.id);
     const nextState = hasGap && filled !== t.state
       ? { ...filled, behindSessions: setOwnRecordEntry(filled.behindSessions, sessionId, true as const) }
       : filled;

@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { createServer as createTlsServer } from 'node:tls';
 import { ONLY_NAMED, CommandAccess } from './git-access.ts';
 import { ONLY_WHERE_TRUSTED } from './git-as-person.ts';
+import { inBytes, lineFor } from './git-identity.ts';
 import { answerForServer, FILES_HOST } from './git-over-http.ts';
 import { answerForSsh, ASKS_BY, joinSsh, SSH_SCRIPT } from './git-over-ssh.ts';
 import { repositoriesFor, type CommandRepositories } from './git-remotes.ts';
@@ -26,7 +27,11 @@ export interface GitServersFor {
   /** Whether the permission check has seen that it pushes, and let it. Only asked when there is something to push to. */
   readonly mayPush: () => boolean;
   /** The addresses that it clones from, as they stand in the command. */
-  readonly clones: readonly string[];
+  readonly clones?: readonly string[] | undefined;
+  /** Those that it makes submodules of. */
+  readonly newSubmodules?: readonly string[] | undefined;
+  /** Aliases of the person that its Git has to know: their names, and what they stand for. */
+  readonly aliases?: ReadonlyArray<readonly [name: string, text: string]> | undefined;
   /** Git is named in it, and nothing else in it needs the proxies of the environment as they are. */
   readonly namesGit: boolean;
 }
@@ -162,24 +167,19 @@ async function answer(socket: Socket, listener: number): Promise<void> {
   return answerForServer(socket, undefined, access, { arriving, first, headers });
 }
 
-let listening: Promise<{ readonly port: number; readonly folder: string }> | undefined;
+let listening: Promise<number> | undefined;
 
-/** Opens the port, and makes the folder with what the commands get to see. */
-function start(): Promise<{ readonly port: number; readonly folder: string }> {
-  listening ??= (async () => {
+/** Opens the port. */
+function start(): Promise<number> {
+  if (!listening) {
     const server = createServer((socket) => {
       socket.on('error', () => {});
       socket.setTimeout(STRANGER_MS, () => socket.destroy());
       answer(socket, portOf(server)).catch(() => socket.destroy());
     });
-    const port = await listen(server);
-    const folder = makeWorkFolder();
-    process.once('exit', () => rmSync(folder, { recursive: true, force: true }));
-    writeFileSync(join(folder, 'servers.pem'), ownAuthority(), { flag: 'wx', mode: 0o600 });
-    writeFileSync(join(folder, 'ssh'), SSH_SCRIPT, { flag: 'wx', mode: 0o600 });
-    return { port, folder };
-  })();
-  listening.catch(() => { listening = undefined; });
+    listening = listen(server);
+    listening.catch(() => { listening = undefined; });
+  }
   return listening;
 }
 
@@ -192,8 +192,12 @@ const withoutServers = (list: string, hosts: readonly string[]): string => list.
 const NO_PROXY = ['NO_PROXY', 'no_proxy'];
 const PROXIES = ['https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY', 'all_proxy', 'ALL_PROXY'];
 
-function tellGit(env: Record<string, string>, { known, names, hasOwnSsh }: CommandRepositories, access: CommandAccess, port: number, at: string, namesGit: boolean): void {
-  const settings: (readonly [name: string, value: string])[] = [];
+/**
+ * Only the command can read what is in `folder`, which it finds at `at`. The word is in no other place: every program of the person
+ * can see the arguments of a process, and on macOS its environment too.
+ */
+function tellGit(env: Record<string, string>, { known, submodules, names, hasOwnSsh }: CommandRepositories, { token }: CommandAccess, port: number, folder: string, at: string, { namesGit, aliases = [] }: GitServersFor): void {
+  const settings: (readonly [name: string, value: string])[] = aliases.map(([name, value]) => [`alias.${name}`, value]);
   // It would count more than what is said about one server.
   const { GIT_SSL_CAINFO: authority } = env;
   if (authority) settings.push(['http.sslCAInfo', authority]);
@@ -201,23 +205,26 @@ function tellGit(env: Record<string, string>, { known, names, hasOwnSsh }: Comma
   const servers = known.filter(({ protocol }) => protocol !== 'ssh').map(({ protocol, host }) => `${protocol}://${host}`);
   for (const server of new Set([...servers, `https://${FILES_HOST}`])) {
     settings.push(
-      [`http.${server}/.proxy`, `http://gv:${access.token}@127.0.0.1:${port}`],
+      [`http.${server}/.proxy`, `http://gv:${token}@127.0.0.1:${port}`],
       [`http.${server}/.proxyAuthMethod`, 'basic'],
       [`http.${server}/.sslCAInfo`, join(at, 'servers.pem')],
       [`http.${server}/.sslVerify`, 'true'],
     );
   }
+  // Once a server has wanted a sign-in, as in a terminal, Git LFS notes that in the repository, and from then on it doesn't ask without one.
+  for (const { protocol, host, path, isForFiles } of [...known, ...submodules()]) {
+    if (protocol !== 'ssh') settings.push([`lfs.${protocol}://${host}${isForFiles ? path : `${path.replace(/\.git$/, '')}.git/info/lfs`}.access`, 'none']);
+  }
   // Git would have the programs that keep passwords keep the word of this command too.
   settings.push([`credential.http://127.0.0.1:${port}.helper`, '']);
   for (const { base, prefix, isForPush } of names) settings.push([`url.${base.replace(/^(https?:\/\/)[^/@]*@/i, '$1')}.${isForPush ? 'pushInsteadOf' : 'insteadOf'}`, prefix]);
   if (!hasOwnSsh && known.some(({ protocol }) => protocol === 'ssh')) settings.push(['core.sshCommand', `sh ${quote(join(at, 'ssh'))}`], ['ssh.variant', 'ssh']);
+  const text = settings.filter(([name, value]) => !/\0/.test(name + value)).map(([name, value]) => lineFor(inBytes(name), inBytes(value))).join('');
+  for (const [name, content] of [['settings', Buffer.from(text, 'latin1')], ['servers.pem', ownAuthority()], ['ssh', SSH_SCRIPT], [ASKS_BY, `${port}\n${token}\n`]] as const) {
+    writeFileSync(join(folder, name), content, { flag: 'wx', mode: 0o600 });
+  }
   const before = Number(env['GIT_CONFIG_COUNT'] ?? 0) || 0;
-  settings.filter(([name, value]) => !/\0/.test(name + value)).forEach(([name, value], i) => {
-    env[`GIT_CONFIG_KEY_${before + i}`] = name;
-    env[`GIT_CONFIG_VALUE_${before + i}`] = value;
-    env['GIT_CONFIG_COUNT'] = String(before + i + 1);
-  });
-  env[ASKS_BY] = `${port}:${access.token}`;
+  Object.assign(env, { [`GIT_CONFIG_KEY_${before}`]: 'include.path', [`GIT_CONFIG_VALUE_${before}`]: join(at, 'settings'), GIT_CONFIG_COUNT: String(before + 1) });
   env['GIT_TERMINAL_PROMPT'] ??= '0';
   if (!namesGit && PROXIES.some((name) => env[name])) return;
   // What stands there goes before a proxy for one server.
@@ -231,30 +238,34 @@ const ASKED = /^[^\n:]+: [^\n]*'(https?:\/\/)(?:[^@'/\n]*@)?([^'/\n]+)':/m;
 const SSH_FAILED = /^(?:fatal: Could not read from remote repository\.|Host key verification failed\.|Bad owner or permissions on |[^\n]+: Permission denied \()/m;
 
 /** For one command, before it starts. Its Git gets nowhere with a sign-in when that fails. */
-export async function openGitServers({ folders, mayPush, clones, namesGit }: GitServersFor): Promise<GitServers> {
+export async function openGitServers(what: GitServersFor): Promise<GitServers> {
+  const { folders, mayPush, clones, newSubmodules, namesGit } = what;
   let access: CommandAccess | undefined;
   let found: ReturnType<typeof repositoriesFor>;
-  let place: Awaited<ReturnType<typeof start>> | undefined;
+  let port = 0;
+  let folder: string | undefined;
   try {
-    found = repositoriesFor(folders, clones);
+    found = repositoriesFor(folders, clones, newSubmodules);
     if (typeof found === 'object') {
-      place = await start();
-      access = new CommandAccess(found, mayPush());
+      port = await start();
+      const pushes = mayPush();
+      folder = makeWorkFolder();
+      access = new CommandAccess(found, pushes);
       accesses.set(access.token, access);
     }
   } catch {
     // Git itself says what is wrong with its settings.
   }
   const end = (): void => {
-    if (!access) return;
-    accesses.delete(access.token);
+    if (!access || !accesses.delete(access.token)) return;
     access.end();
+    if (folder !== undefined) rmSync(folder, { recursive: true, force: true });
   };
   return {
-    folder: access && place?.folder,
+    folder,
     addTo: (env, { sandboxedWithBwrap, containmentStatus }) => {
-      if (!access || !place || typeof found !== 'object') return;
-      if (containmentStatus === 'active') tellGit(env, found, access, place.port, sandboxedWithBwrap ? GIT_SERVERS_AT : place.folder, namesGit);
+      if (!access || folder === undefined || typeof found !== 'object') return;
+      if (containmentStatus === 'active') tellGit(env, found, access, port, folder, sandboxedWithBwrap ? GIT_SERVERS_AT : folder, what);
       else end();
     },
     notes: (said) => {

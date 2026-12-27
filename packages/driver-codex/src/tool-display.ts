@@ -1,5 +1,5 @@
 import { diffOutput, diffText, type ToolOutput } from '@goodvibes/contracts';
-import { displayPath } from '@goodvibes/driver-core';
+import { displayPath, endedWithProgram, type DriverCallOutcome } from '@goodvibes/driver-core';
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null;
@@ -72,4 +72,20 @@ export function codexItemOutcome(item: Record<string, unknown>): { readonly deta
   if (typeof exit === 'number') return { detail: `exit ${exit}` };
   const message = asRecord(item['error'])?.['message'];
   return typeof message === 'string' && message ? { error: message } : {};
+}
+
+export function codexItemResult(item: Record<string, unknown>, cwd: string): DriverCallOutcome {
+  const { status } = item;
+  return { status: status === 'failed' || status === 'declined' ? 'error' : 'done', ...codexItemOutcome(item), output: codexItemOutput(item, cwd) };
+}
+
+export const ENDED_WITH_CODEX = endedWithProgram('Codex');
+
+/** The exit code of a command that Codex ended itself, as it does with all it runs when it ends. */
+export const ENDED_BY_CODEX = -1;
+
+/** How a command went that was left running; `item` is what Codex says or has stored about it. */
+export function leftCommandResult(item: Record<string, unknown>, cwd: string, hasCodexEnded: boolean): DriverCallOutcome {
+  if (item['status'] !== 'inProgress' && item['exitCode'] !== ENDED_BY_CODEX) return codexItemResult(item, cwd);
+  return { ...(hasCodexEnded ? ENDED_WITH_CODEX : { status: 'cancelled', detail: 'Ended by Codex' }), output: codexItemOutput(item, cwd) };
 }

@@ -4,6 +4,7 @@ import { assertSafeServiceBaseUrl, isCloudMetadataHost } from '@goodvibes/sandbo
 import type { QuickJSHandle } from 'quickjs-emscripten-core';
 import type { JsonSchemaObject } from '../json-schema.ts';
 import { createIsolatedQuickJsModule } from '../quickjs-module.ts';
+import { textOfValue } from '../script-texts.ts';
 import { bundleLimitedPluginSource } from './bundler.ts';
 import { createQuickJsVmSession } from './quickjs-bridge.ts';
 import { attachPluginHostApis } from './quickjs-host-api.ts';
@@ -77,12 +78,6 @@ function wrapPluginScript(code: string): string {
 
 /** The plugin's `console` writes to its log. */
 const CONSOLE_LEVELS = [['debug', 'debug'], ['log', 'info'], ['info', 'info'], ['trace', 'info'], ['warn', 'warn'], ['error', 'error']] as const;
-
-function consoleText(value: unknown): string {
-  if (typeof value !== 'object' || value === null) return String(value);
-  const { name, message } = value as { readonly name?: unknown; readonly message?: unknown };
-  return typeof name === 'string' && typeof message === 'string' ? `${name}: ${message}` : JSON.stringify(value);
-}
 
 /** Refuses a bundled script that its sandbox can't read or has no room for. None of it is run. */
 export async function assertPluginSandboxTakes(code: string): Promise<void> {
@@ -193,7 +188,7 @@ export async function loadLimitedPluginInSandbox(
   const consoleObj = ctx.newObject();
   for (const [name, level] of CONSOLE_LEVELS) {
     vm.attachFn(consoleObj, name, (...args) => {
-      options.host?.log?.(level, args.map((arg) => consoleText(vm.dumpVm(arg))).join(' '));
+      options.host?.log?.(level, args.map((arg) => textOfValue(vm.dumpVm(arg))).join(' '));
     });
   }
   ctx.setProp(ctx.global, 'console', consoleObj);
@@ -206,7 +201,7 @@ export async function loadLimitedPluginInSandbox(
 
   vm.attachFn(apiObj, 'log', (levelH, msgH) => {
     const level = levelH ? String(vm.dumpVm(levelH)) : 'info';
-    const msg = msgH ? String(vm.dumpVm(msgH)) : '';
+    const msg = msgH ? textOfValue(vm.dumpVm(msgH)) : '';
     options.host?.log?.(level, msg);
   });
 

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { firstChars, signInNeededText } from '@goodvibes/contracts';
 import {
   isRateLimitOrQuotaError,
+  LEFT_RUNNING,
   readTaskList,
   showTaskList,
   type DriverTurnCallbacks,
@@ -12,7 +13,7 @@ import {
 import { codexErrorText } from './app-server.ts';
 import { codexChangedFiles } from './approval-card.ts';
 import { record, words, type Fields } from './fields.ts';
-import { codexItemLabel, codexItemOutcome, codexItemOutput, isCodexWorkItem } from './tool-display.ts';
+import { codexItemLabel, codexItemResult, isCodexWorkItem } from './tool-display.ts';
 import { isCodexLimitError, type CodexAccountLimits } from './usage-limits.ts';
 
 const needsSignIn = (error: Fields | undefined): boolean => error?.['codexErrorInfo'] === 'unauthorized';
@@ -183,7 +184,7 @@ export class CodexTurn {
   private leaveCommands(): void {
     for (const [callId, type] of this.open) {
       if (type !== 'commandExecution') continue;
-      this.tell((callbacks) => { void callbacks.onToolResult(callId, 'done', 'Still running in the background'); });
+      this.tell((callbacks) => { void callbacks.onToolResult(callId, LEFT_RUNNING.status, LEFT_RUNNING.detail); });
     }
     this.open.clear();
   }
@@ -220,12 +221,9 @@ export class CodexTurn {
     const callId = String(item['id'] ?? '');
     this.open.delete(callId);
     if (!callId || !isCodexWorkItem(type)) return;
-    const status = item['status'] === 'failed' || item['status'] === 'declined' ? 'error' : 'done';
-    const { detail, error } = codexItemOutcome(item);
+    const { status, detail, error, output } = codexItemResult(item, this.cwd);
     this.tellMcpCall(item);
-    this.tell((callbacks) => {
-      void callbacks.onToolResult(callId, status, detail, error, codexItemOutput(item, this.cwd));
-    });
+    this.tell((callbacks) => { void callbacks.onToolResult(callId, status, detail, error, output); });
   }
 
   private onError(error: Fields | undefined, willRetry: boolean): void {

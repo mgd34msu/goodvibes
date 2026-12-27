@@ -1,5 +1,7 @@
-import { diffOutput, diffText, type ToolOutput } from '@goodvibes/contracts';
+import { diffOutput, diffText, firstChars, type ToolOutput } from '@goodvibes/contracts';
 import { displayPath } from '@goodvibes/driver-core';
+
+const MAX_DETAIL_CHARS = 200;
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null;
@@ -41,6 +43,13 @@ export function filesGiven(tool: string, parts: unknown): { readonly content: re
     return [{ type: 'resource', resource: { uri: encodeURIComponent(name), mimeType, blob: data } }];
   });
   return content.length > 0 ? { content } : undefined;
+}
+
+/** How a finished call went and its result in short. OpenCode calls a command that failed finished as well, and names its exit code. */
+export function finishedCall(metadata: unknown, text: string | undefined): { readonly status: 'done' | 'error'; readonly detail?: string } {
+  const exit = asRecord(metadata)?.['exit'];
+  if (typeof exit === 'number' && exit !== 0) return { status: 'error', detail: firstChars(`exit ${exit}\n${text ?? ''}`.trimEnd(), MAX_DETAIL_CHARS) };
+  return { status: 'done', ...(text ? { detail: firstChars(text, MAX_DETAIL_CHARS) } : {}) };
 }
 
 /** What a finished OpenCode call gave back: the lines an edit changed, the part of a file it read, or its text. */

@@ -1311,6 +1311,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               },
               ...(requireOsContainment ? { requireOsContainment: true } : {}),
               ...(allowSubToolNetworkOnce ? { isolateNetwork: false } : mustIsolateNetwork ? { isolateNetwork: true } : {}),
+              confirmedByUser: gate.confirmedByUser,
             });
           } catch (execErr) {
             const toolEndMs = Date.now();
@@ -1982,7 +1983,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                       if (seenThrough !== undefined && !live.daemonStopped) cutOffWork.continueBackgroundWork(ctx.session.id, seenThrough);
                     },
                     onLateResult: ({ callId, status, ...rest }) => {
-                      if (!live.daemonStopped) engine.emitLateToolResult(ctx.session.id, callId, status, rest);
+                      if (live.daemonStopped) return;
+                      engine.emitLateToolResult(ctx.session.id, callId, status, rest);
+                      // Should GoodVibes end now, nobody asks for this result once more.
+                      idleDriverSessions.rememberCurrent(ctx.session.id, driver.id);
                     },
                     onOwnTurn: (turn) => ownTurns.begin(ctx.session.id, driver.id, turn),
                     onUsageOutsideTurn: (usage) => {
@@ -2342,6 +2346,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               scope: driver.id === 'native' ? decision.scope : ('once' as const),
               ...(decision.reason ? { reason: decision.reason } : {}),
               ...(decision.deniedByUser ? { deniedByUser: true as const } : {}),
+              ...(decision.confirmedByUser ? { confirmedByUser: true as const } : {}),
               ...(decision.updatedInput ? { updatedInput: decision.updatedInput } : {}),
               ...(decision.additionalContext ? { additionalContext: decision.additionalContext } : {}),
               ...(decision.allowNetworkOnce === true && decision.isolateNetwork === false
@@ -3251,6 +3256,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         requireOsContainment: policy.requiresOsContainment(),
         ...(isSandboxOff() ? { isSandboxOff: true } : {}),
         ...(gate.isolateNetwork === true ? { isolateNetwork: true } : gate.allowNetworkOnce ? { isolateNetwork: false } : {}),
+        confirmedByUser: gate.confirmedByUser,
       });
     } catch (execErr) {
       snapshotWorkflowRunExposure(context, sess.id);

@@ -105,6 +105,12 @@ test('files directly in the home folder can be made, replaced and deleted, and w
   // By a second name, a tool of GoodVibes would write into them.
   await run('project', 'for file in ~/.zshrc ~/.ssh/id; do ln $file ~/second; ln $file second; done');
   expect(['.zshrc', '.ssh/id'].map((path) => statSync(join(home, path)).nlink)).toEqual([1, 1]);
+
+  // Nothing of the person could be saved in a home folder that stays closed, and a key that everybody may read is no secret.
+  const modes = (): number[] => ['.', '.ssh', '.ssh/id', '.zshrc'].map((path) => statSync(join(home, path)).mode & 0o7777);
+  const modesBefore = modes();
+  await run('project', `chmod 555 ~ ~/.ssh ~/.ssh/id; perl -e 'for (@ARGV) { open my $file, "<", $_ or next; chmod 0777, $file }' ~ ~/.ssh ~/.ssh/id ~/.zshrc; true`);
+  expect(modes()).toEqual(modesBefore);
 });
 
 test('on macOS, a protected file that is not there yet can neither be made under a name that the disk takes for the same, nor come with the folder around it', async () => {
@@ -130,6 +136,21 @@ test('a command reaches a database of this computer by its socket, but no other 
   } finally {
     for (const server of servers) server.stop(true);
     for (const path of sockets) rmSync(path, { force: true });
+  }
+});
+
+test('a command ends what its session has left running, but no other program', async () => {
+  if (landlock === null || !canRun) return;
+  mkdirSync(join(home, 'project'));
+  const theirs = Bun.spawn(['sleep', '600']);
+  try {
+    const left = (await run('project', 'sleep 600 >/dev/null 2>&1 & echo $!')).stdout.trim();
+    const kill = `for pid in ${theirs.pid} ${left}; do kill "$pid" 2>/dev/null; echo $?; done`;
+    expect((await run('project', kill, 'two')).stdout).toBe('1\n1\n');
+    const res = await run('project', kill);
+    expect([res.stdout, res.newFileNotes]).toEqual(['1\n0\n', [`sleep (${theirs.pid}) was not started by a command of this session, so this command could not signal it.`]]);
+  } finally {
+    theirs.kill();
   }
 });
 

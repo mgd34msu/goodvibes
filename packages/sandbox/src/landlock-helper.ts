@@ -1,13 +1,15 @@
 import { existsSync, mkdtempSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PERL_ACCESS_WHEN_NEEDED } from './access-answers.ts';
 import { runBackendSyncProbe } from './backends.ts';
 import { removeTreeSync } from './fs-safety.ts';
 import { HAS_NO_RIGHT_TO_LINKS } from './git-dir.ts';
 import { BUN_LANDLOCK, SHELL_WAITS } from './landlock-bun.ts';
 import { BUN_START, HELPER, PERL_ANSWERS, PERL_OPEN } from './mount-helper.ts';
-import { callsForLandlock, LANDLOCK_HAS_SOCKETS, PERL } from './mounts.ts';
+import { callsForLandlock, LANDLOCK_HAS_SCOPES, LANDLOCK_HAS_SOCKETS, PERL } from './mounts.ts';
 import { LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
+import { PERL_SIGNALS_WHEN_NEEDED } from './signal-answers.ts';
 import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
 
 /**
@@ -29,7 +31,10 @@ import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
  * - `git`: a Git folder outside the project. In some folders there, no link can be made (`WITHOUT_LINKS`): the command has
  *   every right but that one, and none is made for it here.
  *
- * Every other call goes on as if nobody had looked, and Landlock decides. So nothing closed depends on this process.
+ * It is also asked where a signal may go (`signal-answers.ts`), and whose permissions may be changed (`access-answers.ts`).
+ *
+ * Every other call goes on as if nobody had looked, and Landlock decides. So what a command can read and write doesn't depend
+ * on this process. When that has ended, what is asked here is refused.
  *
  * A right belongs to a file or folder, not to its name, and all of them are given before the command starts. What comes there
  * later, from this command or another one, has none, so the second process opens it for the command. For what is quicker or
@@ -39,7 +44,8 @@ import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
  * nothing deletes it there with the session.
  *
  * Arguments: the numbers of the system calls, the filter, how many parts the list has, these parts, and the command. The
- * list has one line for each thing: its kind, a space, and a path.
+ * list has one line for each thing: its kind, a space, and a path. A filter behind a "!" asks nobody, so no process stays above
+ * the command.
  *
  * Three processes: the first waits for the command and ends as it does. The second one answers, for as long as anything the
  * command has started is still running: only a process above another may look into it. The third becomes the command.
@@ -48,7 +54,7 @@ export const PERL_LANDLOCK = String.raw`# ${HELPER}
 my ($numbers, $filter, $parts) = splice @ARGV, 0, 3;
 my %n;
 { my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }
-my ($itself, $rights, @rules, @held, @above, @pools, $shared, $names, $names_read, $names_number, $taken, $tmux, $databases, $cover, %covered, $scope, $has_right, $start, @gits) = ('', (1 << 13) - 1);
+my ($itself, $rights, @rules, @held, @above, @pools, $shared, $names, $names_read, $names_number, $taken, $tmux, $databases, $cover, %covered, $scope, $has_right, $start, @gits, $session, $has_launcher) = ('', (1 << 13) - 1);
 my $without_links = qr{${HAS_NO_RIGHT_TO_LINKS}};
 for (split /\n/, join '', splice @ARGV, 0, $parts) {
   my ($kind, $value) = read_line($_);
@@ -68,10 +74,12 @@ for (split /\n/, join '', splice @ARGV, 0, $parts) {
   elsif ($kind eq 'abi') {
     $rights |= 1 << 13 if $value >= 2;
     $rights |= 1 << 14 if $value >= 3;
-    # The sockets of others: the ones without a folder, and all.
-    $scope = 1 if $value >= 6;
+    # The sockets of others: the ones without a folder, and all. And no signals to others.
+    $scope = 3 if $value >= ${LANDLOCK_HAS_SCOPES};
     $rights |= $has_right = 1 << 16 if $value >= ${LANDLOCK_HAS_SOCKETS};
   }
+  elsif ($kind eq 'session') { $session = $value }
+  elsif ($kind eq 'launcher') { $has_launcher = 1 }
   elsif ($kind eq 'set') { my ($name, $text) = split /=/, $value, 2; $ENV{$name} = $text }
   elsif ($kind eq 'tmpdir') { for ('TMPDIR', 'TEMP', 'TMP') { $ENV{$_} = $value if ($ENV{$_} // '') =~ m{\A(?:/tmp|/private/tmp|/var/tmp|)\z} } }
   else { push @rules, [$kind, $value] }
@@ -80,7 +88,7 @@ delete $ENV{BUN_BE_BUN};
 delete $ENV{PERL_BADLANG};
 # The command ends with GoodVibes, as it does with bubblewrap.
 syscall($n{prctl}, 1, 9, 0, 0, 0);
-become(-1) unless @held || $filter ne '';
+if ($filter =~ s/\A!//) { $filter =~ s/f{8}/unpack 'H8', pack 'L', $$/ge; become(-1) }
 
 # By the clock that the times of files are from.
 my $clock = "\0" x 16;
@@ -269,8 +277,8 @@ sub wait_for_command {
   }
 }
 
-# Takes away all rights but the ones on the list, and becomes the command.
-sub become {
+# The rights on the list, for the command, and nothing else.
+sub rules {
   my ($say) = @_;
   my $which = pack 'Q3', $rights, 0, $scope || 0;
   my $set = syscall($n{landlock_create_ruleset}, $which, $scope ? 24 : 8, 0);
@@ -325,15 +333,23 @@ sub become {
     }
   }
   $ENV{PATH} = join ':', grep { is_of_use($_, \%has, \%holds) } split /:/, $ENV{PATH}, -1 if defined $ENV{PATH};
+  return ($set, @taken);
+}
+# Becomes the command. A launcher takes away all rights itself.
+sub become {
+  my ($say) = @_;
+  my ($set, @taken) = $has_launcher ? -1 : rules($say);
   syscall($n{prctl}, 38, 1, 0, 0, 0) == 0 or failed('prctl');
+  # Before the ninth version of Landlock, the filter leaves out io_uring as a whole.
+  !$has_right || $say < 0 || without_ring_changes() or failed('io_uring');
   my $listener = -1;
-  if ($say >= 0) {
+  if ($filter ne '') {
     my $code = pack 'H*', $filter;
     my $program = pack 'S x6 P', length($code) / 8, $code;
-    for (44, 12, 8) { $listener = syscall($n{seccomp}, 1, $_, $program); last if $listener >= 0 }
+    for ($say >= 0 ? (44, 12, 8) : 0) { $listener = syscall($n{seccomp}, 1, $_, $program); last if $listener >= 0 }
     $listener >= 0 or failed('seccomp');
   }
-  syscall($n{landlock_restrict_self}, $set, 0) == 0 or failed('landlock');
+  $set < 0 || syscall($n{landlock_restrict_self}, $set, 0) == 0 or failed('landlock');
   syscall($n{close}, $set);
   if ($say >= 0) {
     # Hands it over with a message, because a container may not let a process take it.
@@ -1202,43 +1218,30 @@ sub open_project { return 0 }
 sub act_more {
   my ($number, @given) = @_;
   my $here = 0xffffff9c;
+  my $is_older = !(unpack('x20 L', $request) & 0x80000000);
+  my $error = about_access($number, $is_older, @given);
+  return $error if defined $error;
+  if ($is_older) {
+    # A 32-bit program, which has other numbers. It can also put what it gives for a socket behind the second one.
+    if ($number == 102) { my $all = memory($given[1], 12) // return 14; @given = unpack 'L3', $all }
+    elsif ($number != $n{old_connect}) { return about_signal($number, 1, @given) }
+    return connect_socket(@given);
+  }
   return make_link(@given) if $number == $n{linkat};
   return make_link($here, $given[0], $here, $given[1], 0) if defined $n{link} && $number == $n{link};
   return make_pointer(@given) if $number == $n{symlinkat};
   return make_pointer($given[0], $here, $given[1]) if defined $n{symlink} && $number == $n{symlink};
   return make_node(@given) if $number == $n{mknodat};
   return make_node($here, @given) if defined $n{mknod} && $number == $n{mknod};
-  if (!(unpack('x20 L', $request) & 0x80000000)) {
-    # A 32-bit program, which has other numbers. It can also put what it gives behind the second one.
-    if ($number == 102) { my $all = memory($given[1], 12) // return 14; @given = unpack 'L3', $all }
-    return connect_socket(@given);
-  }
   return name_socket(@given) if $number == $n{bind};
   return connect_socket(@given) if $number == $n{connect};
   return start_program($here, $given[0], 0) if $number == $n{execve};
   return start_program($given[0], $given[1], $given[4]) if $number == $n{execveat};
   return shorten(@given) if $number == $n{truncate};
-  return change_mode(@given[0 .. 2], $number == $n{fchmodat2} ? $given[3] : 0) if $number == $n{fchmodat} || $number == $n{fchmodat2};
-  return change_mode($here, @given[0, 1], 0) if defined $n{chmod} && $number == $n{chmod};
-  return;
+  return about_signal($number, 0, @given);
 }
-# Landlock has no rights for this. So it is done here, where the command may write.
-sub change_mode {
-  my ($folder, $at, $mode, $flags) = @_;
-  my $path = path_at($at) // return;
-  my ($f, $name, $dir) = $path =~ m{(?:\A|/)config\.lock\z} ? place_in($folder, $path) : ();
-  if ($f && $f->{is_copy}) { $path = "$dir/$name" }
-  else {
-    my $open = refer($folder, $at, $flags & 0x100 ? $n{nofollow} : 0) // return;
-    $path = "/proc/self/fd/$open";
-    return if -c $path;
-    my $real = readlink($path) // '';
-    my $itself = $folder_at{$real};
-    return 13 unless $itself && $itself->{project} || may_use($real, 1);
-  }
-  return chmod($mode & 07777, $path) ? 0 : $! + 0;
-}
-
+${PERL_SIGNALS_WHEN_NEEDED}
+${PERL_ACCESS_WHEN_NEEDED}
 # Where a name in a folder lies in a Git folder.
 sub git_place { my ($dir, $name) = @_; return @gits ? in_git((readlink($dir) // '') . "/$name") : undef }
 # Whether Git would write through a link of this name. All that it has directly in its folder are files.
@@ -1307,7 +1310,7 @@ sub name_socket {
   my $path = unpack 'Z*', substr $address, 2;
   if ($path eq '') {
     # A name that isn't in any folder. Only the commands of the session may talk to it, so it is written down.
-    my $socket = socket_of($number);
+    my $socket = same_open($number);
     return if $socket < 0;
     return $! + 0 if syscall($n{bind}, $socket, $address, $length) != 0;
     my ($name, $size) = ("\0" x 128, pack 'L', 128);
@@ -1322,7 +1325,7 @@ sub name_socket {
   return 98 if is_there($f, $name, $dir);
   my $seen = readlink($dir) . "/$name";
   $seen = "$dir/$name" if length $seen > 107;
-  my $socket = socket_of($number);
+  my $socket = same_open($number);
   return if $socket < 0;
   my $was = umask umask_of();
   $address = pack 'S Z*', 1, $seen;
@@ -1331,21 +1334,27 @@ sub name_socket {
   claim($f, $name, id_of("$dir/$name")) if !$error && $f->{own};
   return $error;
 }
-# The same socket that the command has open.
-sub socket_of {
-  my ($number) = @_;
-  my $process = syscall($n{pidfd_open}, $asker, 0);
+# The process that a thread is of. Not every kernel opens any but the first one.
+sub open_process {
+  my ($thread) = @_;
+  my $process = syscall($n{pidfd_open}, $thread + 0, 0);
   if ($process < 0) {
-    # It can be asked by any thread, but only the first one stands for the process.
-    open my $status, '<', "/proc/$asker/status" or return -1;
+    open my $status, '<', "/proc/$thread/status" or return -1;
     my ($who) = map { /^Tgid:\s*(\d+)/ } <$status>;
     $process = syscall($n{pidfd_open}, $who + 0, 0);
   }
+  push @opened, $process if $process >= 0;
+  return $process;
+}
+# The same socket or file that the command has open. A thread can have its own ones, and only newer kernels can tell.
+sub same_open {
+  my ($number) = @_;
+  my $process = syscall($n{pidfd_open}, $asker, 0x80);
+  if ($process >= 0) { push @opened, $process } else { $process = open_process($asker) }
   return -1 if $process < 0;
-  push @opened, $process;
-  my $socket = syscall($n{pidfd_getfd}, $process, $number + 0, 0);
-  push @opened, $socket if $socket >= 0;
-  return $socket;
+  my $open = syscall($n{pidfd_getfd}, $process, ($number & 0xffffffff) + 0, 0);
+  push @opened, $open if $open >= 0;
+  return $open;
 }
 
 # A socket of another program is a way out: the one of the person's session starts programs for whoever asks. Landlock has
@@ -1361,7 +1370,7 @@ sub connect_socket {
     (my $error, $address) = socket_at($address);
     return $has_right ? undef : $error if $error;
   } elsif ($has_right) { return }
-  my $socket = socket_of($number);
+  my $socket = same_open($number);
   return $has_right ? undef : $! == 1 ? 13 : 9 if $socket < 0;
   my ($error, $waits) = connect_once($socket, $address);
   # On its way, or too many are waiting for the other program already. The command waits, but others may ask meanwhile.
@@ -1484,10 +1493,11 @@ sub now { syscall($n{clock_gettime}, 1, $clock); my ($second, $part) = unpack 'q
  * its permissions. `set`: a variable for the command. `tmpdir`: where the command's temporary files go. `tmux`: a
  * folder in `/tmp` to be made, for the sockets of tmux. `databases`: a regular expression for the sockets of other programs
  * that can be connected to all the same, also when they come later. `covered`: a closed file with the person's settings for
- * Git. A program that reads it gets `cover` instead.
+ * Git. A program that reads it gets `cover` instead. `session`: what the ids of its session's commands begin with (see
+ * "started-program.ts"). `launcher`: what is started takes away the rights itself.
  */
 export type LandlockEntry = readonly [
-  kind: 'abi' | 'databases' | 'cwd' | 'cover' | 'covered' | 'ro' | 'rw' | 'pipes' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'project' | 'settings' | 'trees' | 'asks' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux' | 'git',
+  kind: 'abi' | 'databases' | 'cwd' | 'cover' | 'covered' | 'ro' | 'rw' | 'pipes' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'project' | 'settings' | 'trees' | 'asks' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux' | 'git' | 'session' | 'launcher',
   value: string,
 ];
 
@@ -1495,11 +1505,14 @@ export interface LandlockHelper {
   readonly before: readonly string[];
   /** The same for a command that only searches: it is not asked about files that are only read. */
   readonly reading: readonly string[];
-  /** The same where there is no folder to look after: it is asked about sockets only. */
+  /** The same where there is no folder to look after: it is asked about sockets, signals and permissions only. */
   readonly alone: readonly string[];
-  /** The same where Landlock has rights for all sockets too: nothing is asked. */
+  /** The same for a program of GoodVibes itself, where Landlock has rights for all sockets too: nothing is asked. */
   readonly quick?: readonly string[];
 }
+
+/** What starts a helper that is only asked about signals, for where the other one doesn't work. What it starts sets the rules. */
+export type SignalHelper = readonly string[];
 
 const SEARCHES = /^\s*(?:(?:cat|cd|cut|echo|egrep|fd|fgrep|find|grep|head|ls|nl|rg|sort(?!.*\s-(?:\w*o|-o))|tail|tr|wc)|git\s+(?:blame|diff|grep|log|ls-files|show|status))(?:\s|$)/;
 const MAKES_SOMETHING = /[<>`(){}]|\s(?:-exec|-ok|-fprint|-fls|--exec|--output|--pre|-x|-X)/;
@@ -1524,8 +1537,8 @@ const lineOf = ([kind, value]: LandlockEntry): string =>
 /** Entries as the helper reads them, for what it asks while the command runs. */
 export const landlockText = (list: readonly LandlockEntry[]): string => list.map(lineOf).join('');
 
-/** The whole command. */
-export function landlockArgs({ before, reading, alone, quick }: LandlockHelper, list: readonly LandlockEntry[], argv: readonly string[]): string[] {
+/** The whole command. `isOwnProgram`: it is a Git or a search of GoodVibes itself that starts no other program. */
+export function landlockArgs({ before, reading, alone, quick }: LandlockHelper, list: readonly LandlockEntry[], argv: readonly string[], isOwnProgram = false): string[] {
   const parts: string[] = [];
   let part = '';
   let size = 0;
@@ -1541,15 +1554,24 @@ export function landlockArgs({ before, reading, alone, quick }: LandlockHelper, 
   }
   if (part) parts.push(part);
   const isAsked = list.some(([kind]) => kind === 'held' || kind === 'shared');
-  // Programs with windows talk to the screen by a name that isn't in any folder. Landlock can only close all of those.
-  const hasWindows = Boolean(process.env['DISPLAY']) && !/(?:^|\/)git$/.test(argv[0] ?? '');
-  return [...(!isAsked ? (hasWindows ? alone : quick ?? alone) : onlySearches(argv) ? reading : before), String(parts.length), ...parts, ...argv];
+  return [...(!isAsked ? (isOwnProgram && quick) || alone : onlySearches(argv) ? reading : before), String(parts.length), ...parts, ...argv];
 }
 
 /** How many processes of a helper stand above a command, one below the other. When nothing is asked, it becomes the command. */
 export const processesOfHelper = ({ quick }: LandlockHelper, argv: readonly string[]): number => (quick?.every((one, i) => one === argv[i]) ? 0 : 2);
 
 let found: LandlockHelper | null | undefined;
+let foundForSignals: SignalHelper | null | undefined;
+
+/** The two programs, each by what starts it with processes above the command, and without any. */
+function programs(numbers: string): ReadonlyArray<{ readonly above: readonly string[]; readonly alone: readonly string[] }> {
+  const perl = [PERL, '-e', PERL_LANDLOCK, '--', numbers];
+  const bun = [process.execPath, ...LEAVING_BUN_ARGS, '-e', BUN_START, '--', BUN_LANDLOCK, numbers];
+  return [
+    ...(existsSync(PERL) ? [{ above: perl, alone: perl }] : []),
+    { above: ['/bin/sh', '-c', SHELL_WAITS, 'sh', ...bun], alone: ['/bin/sh', '-c', SHELL_STARTS, 'sh', ...bun] },
+  ];
+}
 
 /** The helper that works on this computer, or null. Tried once. */
 export function detectLandlockHelper(abiVersion: number): LandlockHelper | null {
@@ -1557,16 +1579,50 @@ export function detectLandlockHelper(abiVersion: number): LandlockHelper | null 
   found = null;
   const calls = callsForLandlock(abiVersion);
   if (!calls) return found;
-  const perl = [PERL, '-e', PERL_LANDLOCK, '--', calls.numbers];
-  const bun = [process.execPath, ...LEAVING_BUN_ARGS, '-e', BUN_START, '--', BUN_LANDLOCK, calls.numbers];
-  const waiting = ['/bin/sh', '-c', SHELL_WAITS, 'sh', ...bun];
-  const isFree = calls.unanswered === '';
-  const helpers: readonly LandlockHelper[] = [
-    ...(existsSync(PERL) ? [{ before: [...perl, calls.filter], reading: [...perl, calls.reading], alone: [...perl, calls.sockets], ...(isFree ? { quick: [...perl, ''] } : {}) }] : []),
-    { before: [...waiting, calls.filter], reading: [...waiting, calls.reading], alone: [...waiting, calls.sockets], ...(isFree ? { quick: ['/bin/sh', '-c', SHELL_STARTS, 'sh', ...bun, ''] } : {}) },
-  ];
-  for (const helper of helpers) if (works(helper, abiVersion)) return (found = helper);
+  const isFree = abiVersion >= LANDLOCK_HAS_SOCKETS;
+  for (const { above, alone } of programs(calls.numbers)) {
+    const helper: LandlockHelper = {
+      before: [...above, calls.filter], reading: [...above, calls.reading], alone: [...above, calls.sockets],
+      ...(isFree ? { quick: [...alone, `!${calls.unanswered}`] } : {}),
+    };
+    if (works(helper, abiVersion)) return (found = helper);
+  }
   return found;
+}
+
+/**
+ * The one for signals. It can work where a program may not look into what it has started, as with some hardened kernels. Tried
+ * once.
+ */
+export function detectSignalHelper(abiVersion: number): SignalHelper | null {
+  if (foundForSignals !== undefined) return foundForSignals;
+  foundForSignals = null;
+  const calls = callsForLandlock(abiVersion);
+  for (const { above } of calls ? programs(calls.numbers) : []) {
+    const helper = [...above, calls?.signals ?? ''];
+    try {
+      // Only the helper says so of a program that the command can't reach.
+      const argv = withSignalHelper(helper, { abiVersion }, ['/bin/sh', '-c', 'kill -0 "$PPID"']);
+      if (runBackendSyncProbe(argv, { stdout: 'ignore', stderr: 'ignore' }).exitCode === 0) return (foundForSignals = helper);
+    } catch {
+      // Not this one.
+    }
+  }
+  return foundForSignals;
+}
+
+/** A command with this helper above it. */
+export function withSignalHelper(
+  helper: SignalHelper,
+  { abiVersion, session, taken }: { readonly abiVersion: number; readonly session?: string | undefined; readonly taken?: string | undefined },
+  argv: readonly string[],
+): string[] {
+  const list: readonly LandlockEntry[] = [
+    ['abi', String(abiVersion)], ['launcher', ''],
+    ...(session === undefined ? [] : [['session', session] as const]),
+    ...(taken === undefined ? [] : [['taken', taken] as const]),
+  ];
+  return [...helper, '1', landlockText(list), ...argv];
 }
 
 /** Makes a file with it in a folder that holds something closed. */

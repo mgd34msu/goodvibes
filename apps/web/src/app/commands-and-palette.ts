@@ -1,4 +1,4 @@
-import { limitedLine, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { limitedLine, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
   firstChars,
@@ -11,6 +11,7 @@ import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import type { PaletteAction } from '../components/Overlays.tsx';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
 import { hasAppCommand, hasDestination, hasInspectorTab, hasSettings, mayDoEverything, type Rights } from '../lib/rights.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import type { Destination } from './routes-and-cluster.ts';
 
 export interface AppSlashCommandContext {
@@ -107,6 +108,7 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
       }
       const match = registered.find((c) => c.name.trim().replace(/^\/+/, '').toLowerCase() === normalizedTarget);
       if (match) {
+        const shownName = `/${match.name.replace(/^\/+/, '')}`;
         const invoked = await invokeRpc<{
           readonly output?: readonly string[] | undefined;
           readonly result?: unknown;
@@ -115,6 +117,8 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
           ...(arg ? { args: arg } : {}),
           ...(ctx.activeSessionId ? { sessionId: ctx.activeSessionId } : {}),
           ...(ctx.activeCwd ? { workspaceRoot: ctx.activeCwd } : {}),
+        }).catch((err: unknown) => {
+          throw isStepUpCancelledError(err) ? err : new Error(whyNotDone(`${shownName} failed`, err), { cause: err });
         });
         const lines = Array.isArray(invoked?.output) ? invoked.output.map((l) => String(l)).filter(Boolean) : [];
         if (lines.length > 0) {
@@ -123,7 +127,7 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
           const text = typeof invoked.result === 'string' ? invoked.result : JSON.stringify(invoked.result);
           ctx.notify(firstChars(text, 280), 'success');
         } else {
-          ctx.notify(`/${match.name.replace(/^\/+/, '')} ran, and has nothing to show.`, 'success');
+          ctx.notify(`${shownName} ran, and has nothing to show.`, 'success');
         }
         return true;
       }

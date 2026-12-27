@@ -336,8 +336,8 @@ export class CodexAgentDriver implements AgentDriver {
     return new CodexStoredConversations(server, end);
   }
 
-  mayHaveAdded({ left, known }: AddedMessagesQuestion): Promise<boolean> {
-    return hasGoneOn(this.folder, left.sessionId, known);
+  async mayHaveAdded({ left, known }: AddedMessagesQuestion): Promise<boolean> {
+    return left.openCalls?.length ? true : hasGoneOn(this.folder, left.sessionId, known);
   }
 
   async probeStatus(): Promise<DriverStatusRecord> {

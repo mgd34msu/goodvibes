@@ -121,6 +121,7 @@ export function SettingsModal(props: {
   readonly reducedMotion: boolean;
   readonly reasoningEffort: ReasoningEffort;
   readonly onChangeTheme: (t: UiTheme) => void;
+  readonly onToggleNeonTheme: () => void;
   readonly onChangeDensity: (d: UiDensity) => void;
   readonly onChangeReducedMotion: (v: boolean) => void;
   readonly onChangeReasoningEffort: (e: ReasoningEffort) => void;
@@ -140,6 +141,7 @@ export function SettingsModal(props: {
     reducedMotion,
     reasoningEffort,
     onChangeTheme,
+    onToggleNeonTheme,
     onChangeDensity,
     onChangeReducedMotion,
     onChangeReasoningEffort,
@@ -450,7 +452,7 @@ export function SettingsModal(props: {
       const parsed = typeof raw === 'number'
         ? raw
         : (typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN);
-      setStoredToolRounds(Number.isInteger(parsed) && parsed >= 0 && parsed <= 1000 ? String(parsed) : '200');
+      setStoredToolRounds(Number.isInteger(parsed) && parsed >= 0 ? String(parsed) : '200');
     });
     void refreshUsage();
     return () => {
@@ -633,7 +635,7 @@ export function SettingsModal(props: {
                       aria-checked={theme === 'neon'}
                       aria-label="Toggle GoodVibes Neon"
                       className="gv-switch"
-                      onClick={() => onChangeTheme(theme === 'neon' ? 'dark' : 'neon')}
+                      onClick={onToggleNeonTheme}
                     >
                       <span className="gv-switch-thumb" />
                     </button>
@@ -995,13 +997,17 @@ export function SettingsModal(props: {
                           onNotify('Open the chat first in which the rule should count.', 'error');
                           return;
                         }
+                        if (ruleScope === 'workspace' && activeCwd === '.') {
+                          onNotify('Add the project first in which the rule should count.', 'error');
+                          return;
+                        }
                         const emptied = emptiedSince();
                         try {
                           const res = await callWithStepUp<{ rules: PolicyRuleEntry[] }>('permissions.rules.add', {
                             scope: ruleScope,
                             toolName: ruleTool.trim(),
                             action: ruleAction,
-                            ...(ruleScope === 'workspace' ? { workspaceRoot: activeCwd || '.' } : {}),
+                            ...(ruleScope === 'workspace' ? { workspaceRoot: activeCwd } : {}),
                             ...(ruleScope === 'session' && activeSessionId ? { sessionId: activeSessionId } : {}),
                             ...(ruleCmdPrefix.trim() ? { commandPrefix: ruleCmdPrefix.trim() } : {}),
                             ...(rulePathPrefix.trim() ? { pathPrefix: rulePathPrefix.trim() } : {}),

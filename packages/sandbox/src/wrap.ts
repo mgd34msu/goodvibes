@@ -21,11 +21,12 @@ import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from
 import { closedGitSettings, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
 import { GitLinks } from './git-links.ts';
 import { buildLandlockWrappedCommand, submoduleLines } from './landlock.ts';
-import { detectLandlockHelper, processesOfHelper } from './landlock-helper.ts';
+import { detectLandlockHelper, detectSignalHelper, processesOfHelper } from './landlock-helper.ts';
 import { setUpLfsHooks } from './lfs-hooks.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
+import { sessionPart } from './lock-limit.ts';
 import { withCheckedMounts } from './mount-check.ts';
-import { behindShell, detectMountHelper, helperArgs, helperList, type LaterCovers, mountArgs, mountsOf, type Mount, submoduleText } from './mounts.ts';
+import { behindShell, detectMountHelper, helperArgs, helperList, LANDLOCK_HAS_SCOPES, type LaterCovers, mountArgs, mountsOf, type Mount, submoduleText } from './mounts.ts';
 import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 import { IS_COMPILED, throughOwnBun } from './own-bun.ts';
 import { linksInOwnHome } from './own-home.ts';
@@ -56,7 +57,8 @@ import {
 import { withNamedGits } from './git-command.ts';
 import type { GitPush } from './git-reports.ts';
 import type { GitSettingsCopy } from './git-settings.ts';
-import { closedInWorktree } from './kept-worktree.ts';
+import { foldersAbove, type KeptAs, KeptRights, withEntries } from './kept-rights.ts';
+import { closedInWorktree, placesInWorktree } from './kept-worktree.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { explainRefusedChanges, type FoldersNotToChange } from './refused-changes.ts';
@@ -79,6 +81,10 @@ const GIT_SETTINGS_AT = '/run/goodvibes-git';
 const CLOSED_GIT_AT = '/run/goodvibes-closed-files';
 /** The same for `serversFolder`. */
 export const GIT_SERVERS_AT = '/run/goodvibes-servers';
+
+/** What Git keeps for the worktrees that a command can't change, or with `isAll: false` just what the sandbox leaves open of it. */
+const rightsOfOthers = (worktrees: Worktrees | null, isAll: boolean): readonly (readonly [path: string, as: KeptAs])[] =>
+  (worktrees?.all ?? []).flatMap(({ isOfAnother, folder }) => (isOfAnother ? placesInWorktree(folder, isAll).map((path) => [path, 'whole'] as const) : []));
 
 export interface WrappedCommand {
   readonly cmd: string[];
@@ -105,6 +111,8 @@ export interface WrappedCommand {
   readonly pushes?: readonly GitPush[] | undefined;
   /** The id that the sandbox is known by (see "mac-families.ts"). It is the command's own as well. */
   readonly id?: string | undefined;
+  /** What the command's id has to begin with, for other commands of its session to end what it leaves running. See `sessionPart`. */
+  readonly session?: string | undefined;
 }
 
 function applyPostWrapResourceLimits(
@@ -225,6 +233,8 @@ export function wrapContainedCommand(
      * one the terminal writes to.
      */
     readonly hasOwnTerminal?: boolean | undefined;
+    /** The caller waits for the command to end, unlike for a server or a terminal: see `KeptRights`. */
+    readonly isAwaited?: boolean | undefined;
     readonly resourceLimits?: ContainmentResourceLimits | undefined;
     /** The id the caller has for the command already. */
     readonly id?: string | undefined;
@@ -1359,6 +1369,9 @@ export function wrapContainedCommand(
         ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother, texts }) => ((isOwn || isOfAnother) && typeof texts['config.worktree'] === 'string' ? 'all' : 'nothing'), true)
         : null;
       if (check) standIns?.watchWorktrees(check);
+      else if (worktrees && !options.noOtherPrograms) standIns?.noteWorktreeRights(worktrees.folders, worktrees.rights);
+      const keptRights = areChecked ? KeptRights.of(rightsOfOthers(worktrees, false), options.isAwaited === true) : null;
+      if (keptRights) standIns?.watchRights(keptRights);
       const links = boundGitFolders.length > 0 && !options.noOtherPrograms ? new GitLinks(boundGitFolders.map(({ path }) => path), helper?.canWatch === true) : null;
       if (links) standIns?.watchLinks(links);
       // A browser may be installed while the command runs, or found where nobody expects one.
@@ -1415,7 +1428,7 @@ export function wrapContainedCommand(
             ? {
                 release: onlyOnce(() => {
                   if (worktrees && !check && !options.noOtherPrograms) openWorktrees(worktrees.folders, worktrees.rights);
-                  return [...(standIns ? [standIns] : [check, links]).flatMap((each) => each?.finish() ?? []), ...(lfsHooks?.() ?? [])];
+                  return [...(standIns ? [standIns] : [keptRights, check, links]).flatMap((each) => each?.finish() ?? []), ...(lfsHooks?.() ?? [])];
                 }),
                 keepFor: (pid: number) => standIns?.keepFor(pid),
               }
@@ -1471,7 +1484,25 @@ export function wrapContainedCommand(
     const others = isAlone ? (worktrees?.all ?? []).filter(({ isOfAnother }) => isOfAnother) : [];
     const closedTrees = others.map(({ folder }) => folder);
     const withSubmodules = hasHelper ? gitFolders.filter((git) => git.submoduleAt) : [];
-    const gitCopies = writableGitFolders.length > 0 || withSubmodules.length > 0 || (worktrees && !options.noOtherPrograms) ? StandInFolders.open(rawHome, []) : null;
+    const isOfProject = (path: string): boolean => realCwd !== realHome && isPathAtOrInside(path, realCwd);
+    const rightsToKeep = (): Map<string, KeptAs> => {
+      const places = expandedWriteDeniedTargets.filter((path) => pathEntryLstat(path) !== null);
+      return new Map<string, KeptAs>([
+        ...foldersAbove(realHome, places, isOfProject).map((path) => [path, 'whole'] as const),
+        // With Landlock alone, it can do that with what is closed as well.
+        ...(isAlone
+          ? [
+              ...places.map((path) => [path, 'whole'] as const),
+              ...gitFolders.flatMap((git) => git.fixed.map((path) => [path, isOfProject(path) ? 'open' : 'whole'] as const)),
+              ...places.filter(isClosed).flatMap(withEntries).map((path) => [path, 'no more'] as const),
+            ]
+          : []),
+        ...rightsOfOthers(worktrees, isAlone),
+      ]);
+    };
+    const keptRights = hasHelper || options.noOtherPrograms ? null : KeptRights.of(rightsToKeep(), options.isAwaited === true);
+    const gitCopies = writableGitFolders.length > 0 || withSubmodules.length > 0 || (worktrees && !options.noOtherPrograms) || keptRights ? StandInFolders.open(rawHome, []) : null;
+    if (keptRights) gitCopies?.watchRights(keptRights);
     const check = worktrees && !options.noOtherPrograms
       ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother }) => (isOfAnother || (seatbelt && isOwn) ? 'all' : seatbelt ? 'settings' : 'nothing'), Boolean(seatbelt))
       : null;
@@ -1481,6 +1512,7 @@ export function wrapContainedCommand(
     if (links) gitCopies?.watchLinks(links);
     const decided = hasHelper && !options.noOtherPrograms ? gitFolders.filter((git) => git.writable).map(worktreesOf) : [];
     const rightsBefore = rightsOfWorktrees(decided);
+    if (decided.length > 0) gitCopies?.noteWorktreeRights(decided, rightsBefore);
     const gitSettings = hasHelper ? gitCopies?.copyGitSettings(writableGitFolders.map((git) => git.path)) : undefined;
     const questions = gitCopies?.answerAbout(withSubmodules, isOfSession, unlessClosed((git, settings) => submoduleLines(git, settings?.folder)));
     // Nothing can stand in the place of a closed file here. So what holds nothing that a command isn't told anyway stays open for
@@ -1511,14 +1543,18 @@ export function wrapContainedCommand(
     const namedGit = closedGit ?? ownGit?.folder;
     const command = namedGit === undefined ? named : withNamedGits(named, { folder: namedGit });
     const start = closedGit ? [...withFirst(closedGit), ...before] : before;
-    gitCopies?.begin([], [], true);
-    const shared = hasHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined;
+    if (gitCopies) gitCopies.begin([], [], true);
+    else keptRights?.begin();
+    // Where Landlock itself keeps signals in, it is needed only for what other commands of the session have started.
+    const signalHelper = landlock && !landlockHelper && (sessionFolder || landlock.abiVersion < LANDLOCK_HAS_SCOPES) ? detectSignalHelper(landlock.abiVersion) : null;
+    const ofSession = (hasHelper || signalHelper) && sessionFolder ? sharedTmp(sessionFolder) : undefined;
+    const shared = hasHelper ? ofSession : undefined;
     const release = {
-      ...(gitCopies || shared || check || lfsHooks || decided.length > 0
+      ...(gitCopies || keptRights || ofSession || check || lfsHooks || decided.length > 0
         ? {
             release: onlyOnce(() => {
               openWorktrees(decided, rightsBefore);
-              return [...(gitCopies ? [gitCopies] : [check, links]).flatMap((each) => each?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(shared ? noteOnTaken(shared) : [])];
+              return [...(gitCopies ? [gitCopies] : [keptRights, check, links]).flatMap((each) => each?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(ofSession ? noteOnTaken(ofSession) : [])];
             }),
           }
         : {}),
@@ -1594,6 +1630,7 @@ export function wrapContainedCommand(
         ? options.privateTmpDir.trim()
         : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
       const notToChange: FoldersNotToChange[] = [];
+      const session = sessionFolder ? sessionPart(sessionFolder) : undefined;
       const cmd = buildLandlockWrappedCommand(command, {
         launcherPath: landlock.launcherPath,
         abiVersion: landlock.abiVersion,
@@ -1610,6 +1647,9 @@ export function wrapContainedCommand(
           ...closedTrees,
         ],
         helper: landlockHelper,
+        signalHelper,
+        session,
+        taken: ofSession?.taken,
         // What a Git can't change in its own folder is told by `git-steps.ts`.
         tellFolders: ({ held, ...more }) => {
           notToChange.push({ ...more, held: new Map([...held].filter(([folder]) => !gitFolders.some((git) => isPathAtOrInside(folder, git.path)))) });
@@ -1642,7 +1682,8 @@ export function wrapContainedCommand(
           ...release,
           explain: (said: string) => [...(release.explain?.(said) ?? []), ...notToChange.flatMap((folders) => explainRefusedChanges(folders, argv, said))],
           sandboxedWithBwrap: false,
-          processesAbove: landlockHelper ? processesOfHelper(landlockHelper, cmd) : 0,
+          session,
+          processesAbove: landlockHelper ? processesOfHelper(landlockHelper, cmd) : signalHelper ? 2 : 0,
           sandboxBackend: 'landlock',
           containmentStatus: 'active',
         },

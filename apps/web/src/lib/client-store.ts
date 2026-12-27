@@ -8,6 +8,7 @@ import {
   type ClientRuntimeState,
   type ConnectionState,
   type GoodVibesClient,
+  type MessageHere,
 } from '@goodvibes/client-runtime';
 import type {
   ApprovalRecord,
@@ -284,12 +285,18 @@ export function useHasCursor(store: ClientStore): boolean {
 export function useSessionMessages(
   store: ClientStore,
   sessionId: string | undefined,
-): readonly MessageRecord[] {
+): readonly MessageHere[] {
   return useClientStore(store, (s) => (sessionId ? (s.messagesBySession[sessionId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES));
 }
 
 export function useIsSessionLoaded(store: ClientStore, sessionId: string | undefined): boolean {
   return useClientStore(store, (s) => sessionId !== undefined && s.loadedSessions?.[sessionId] === true);
+}
+
+/** Whether a session is here as it is now, and not as it was before the connection was gone for a while. */
+export function useIsSessionCurrent(store: ClientStore, sessionId: string | undefined): boolean {
+  return useClientStore(store, (s) =>
+    sessionId !== undefined && s.loadedSessions?.[sessionId] === true && s.behindSessions?.[sessionId] !== true);
 }
 
 /** How many messages of a session come before the loaded ones. */

@@ -23,7 +23,7 @@ import { lazy, loadPart, whenIdle } from './lib/lazy-part.ts';
 import { hasOpenModal } from './lib/modal-stack-state.ts';
 import type { Renamed } from './lib/new-names.ts';
 import { messageField } from './lib/notice-place.ts';
-import { dropBegunLetter } from './lib/one-press.ts';
+import { dropBegunLetter, noteShortcut } from './lib/one-press.ts';
 import { forgetPlace, pageBefore, placeBefore, usePlaceState } from './lib/page-place.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from './lib/permission-mode-guard.ts';
 import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui-state.ts';
@@ -297,10 +297,6 @@ export function App() {
   const [inspectorOpen, setInspectorOpen] = usePlaceState<boolean>('inspector', false);
   const [accountMenuOpen, setAccountMenuOpen] = useState<boolean>(false);
   const [showFilterInput, setShowFilterInput] = usePlaceState<boolean>('chats.search', false);
-  const [lastBaseTheme, setLastBaseTheme] = useState<'dark' | 'light' | 'auto'>(() => {
-    const saved = safeGetLocalStorage('gv_theme') as UiTheme | null;
-    return saved === 'light' || saved === 'auto' ? saved : 'dark';
-  });
   const {
     inspectorTab,
     setInspectorTab,
@@ -378,7 +374,13 @@ export function App() {
   });
 
   // Persisted UI preferences
-  const [theme, setTheme] = useState<UiTheme>(() => (safeGetLocalStorage('gv_theme') as UiTheme) || 'dark');
+  const [isNeon, setIsNeon] = useState<boolean>(() => safeGetLocalStorage('gv_theme') === 'neon');
+  /** The theme without GoodVibes Neon: it is there again when Neon is switched off. */
+  const [baseTheme, setBaseTheme] = useState<Exclude<UiTheme, 'neon'>>(() => {
+    const saved = safeGetLocalStorage(isNeon ? 'gv_theme_before_neon' : 'gv_theme');
+    return saved === 'light' || saved === 'auto' ? saved : 'dark';
+  });
+  const theme: UiTheme = isNeon ? 'neon' : baseTheme;
   const [density, setDensity] = useState<UiDensity>(() => (safeGetLocalStorage('gv_density') as UiDensity) || 'comfortable');
   const [reducedMotion, setReducedMotion] = useState<boolean>(() => safeGetLocalStorage('gv_reduced_motion') === '1');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('medium');
@@ -621,15 +623,11 @@ export function App() {
   }, [accountMenuOpen]);
 
   const handleSelectTheme = useCallback((next: UiTheme): void => {
-    if (next !== 'neon') {
-      setLastBaseTheme(next);
-    }
-    setTheme(next);
+    setIsNeon(next === 'neon');
+    if (next !== 'neon') setBaseTheme(next);
   }, []);
 
-  const toggleNeonTheme = useCallback((): void => {
-    setTheme((prev) => (prev === 'neon' ? lastBaseTheme : 'neon'));
-  }, [lastBaseTheme]);
+  const toggleNeonTheme = useCallback((): void => setIsNeon((prev) => !prev), []);
 
   // Apply theme, density, and reduced-motion attributes on document root (and track OS changes for 'auto')
   useEffect(() => {
@@ -644,6 +642,7 @@ export function App() {
     document.documentElement.setAttribute('data-density', density);
     document.documentElement.setAttribute('data-reduced-motion', reducedMotion ? 'true' : 'false');
     safeSetLocalStorage('gv_theme', theme);
+    safeSetLocalStorage('gv_theme_before_neon', baseTheme);
     safeSetLocalStorage('gv_density', density);
     safeSetLocalStorage('gv_reduced_motion', reducedMotion ? '1' : '0');
 
@@ -656,7 +655,7 @@ export function App() {
       }
     }
     return undefined;
-  }, [theme, density, reducedMotion]);
+  }, [theme, baseTheme, density, reducedMotion]);
 
   /** The page and the chat that are open now, for what asks after a wait. */
   const placeRef = useRef({ destination, activeSessionId });
@@ -1291,6 +1290,7 @@ export function App() {
       if (action !== 'ignore' && action !== 'escape') {
         e.preventDefault();
         shortcutKeyRef.current = e.code;
+        noteShortcut();
         if (e.key === 'Dead') dropBegunLetter();
         if (e.repeat) return;
       }
@@ -1902,6 +1902,7 @@ export function App() {
                 reducedMotion={reducedMotion}
                 reasoningEffort={reasoningEffort}
                 onChangeTheme={handleSelectTheme}
+                onToggleNeonTheme={toggleNeonTheme}
                 onChangeDensity={setDensity}
                 onChangeReducedMotion={setReducedMotion}
                 onChangeReasoningEffort={handleReasoningEffortChange}

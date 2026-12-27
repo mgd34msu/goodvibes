@@ -71,7 +71,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::PageLoadEvent;
@@ -357,7 +357,7 @@ async fn save_file_piece(
     window: tauri::WebviewWindow,
     file: Option<u64>,
     name: String,
-    piece: String,
+    piece: Option<String>,
     is_last: bool,
 ) -> Result<SavedPiece, String> {
     let places = window.path();
@@ -366,7 +366,7 @@ async fn save_file_piece(
         .or_else(|_| places.home_dir().map(|home| home.join("Downloads")))
         .map_err(|e| format!("The Downloads folder was not found: {e}"))?;
     tauri::async_runtime::spawn_blocking(move || {
-        save_piece(&folder, &note_of_files(), window.label(), file, &name, &piece, is_last)
+        save_piece(&folder, &note_of_files(), window.label(), file, &name, piece.as_deref(), is_last)
     })
     .await
     .map_err(|e| format!("Failed to join save file task: {e}"))?
@@ -603,24 +603,37 @@ fn windows_to_keep(app: &tauri::AppHandle) -> Vec<(String, tauri::WebviewWindow)
     windows
 }
 
-/// Has the page in each window keep what is typed and open there for the window that takes its place, and waits for that. A
-/// page that hangs is no longer waited for once the app is asked again to start again.
-fn keep_pages(app: &tauri::AppHandle) {
-    static IS_ASKED: AtomicBool = AtomicBool::new(false);
-    if IS_ASKED.swap(true, Ordering::AcqRel) {
-        return;
+/// Runs a script in the page of each window, and waits for what it gives back. Pages that hang are no longer waited for once
+/// the app is asked again to start again.
+fn ask_pages(app: &tauri::AppHandle, script: impl Fn(usize) -> String) -> Vec<String> {
+    static IS_ASKING: AtomicBool = AtomicBool::new(false);
+    if IS_ASKING.swap(true, Ordering::AcqRel) {
+        return Vec::new();
     }
     let windows = windows_to_keep(app);
-    let (tell, kept) = std::sync::mpsc::channel();
+    let (tell, answers) = std::sync::mpsc::channel();
     for (nth, (_, win)) in windows.iter().enumerate() {
         let tell = tell.clone();
-        let script = format!("window.dispatchEvent(new CustomEvent('goodvibes:app-ends', {{ detail: {nth} }}))");
-        let _ = win.eval_with_callback(script, move |_| {
-            let _ = tell.send(());
+        let _ = win.eval_with_callback(script(nth), move |answer| {
+            let _ = tell.send(answer);
         });
     }
     drop(tell);
-    let _ = kept.iter().take(windows.len()).count();
+    let answers = answers.iter().take(windows.len()).collect();
+    IS_ASKING.store(false, Ordering::Release);
+    answers
+}
+
+/// Has the page in each window keep what is typed and open there for the window that takes its place.
+fn keep_pages(app: &tauri::AppHandle) {
+    ask_pages(app, |nth| {
+        format!("window.dispatchEvent(new CustomEvent('goodvibes:app-ends', {{ detail: {nth} }}))")
+    });
+}
+
+/// Whether a page still sends a file. One that was loaded anew in the middle of it can leave the first pieces behind.
+fn is_a_page_saving(app: &tauri::AppHandle) -> bool {
+    is_a_file_arriving() && ask_pages(app, |_| "window.goodvibesSaves > 0".to_string()).iter().any(|answer| answer == "true")
 }
 
 /// Those windows as they are now.
@@ -642,16 +655,17 @@ async fn restart_desktop_app(app: tauri::AppHandle) -> Result<(), String> {
     if is_recording() {
         return Err("End the dictation first, then start the app again.".to_string());
     }
-    if is_a_file_arriving() {
-        return Err("A file is still being saved. Start the app again when that is done.".to_string());
-    }
     tauri::async_runtime::spawn_blocking(move || {
+        if is_a_page_saving(&app) {
+            return Err("A file is still being saved. Start the app again when that is done.".to_string());
+        }
         keep_pages(&app);
         start_again_with(windows_now(&app));
         app.exit(0);
+        Ok(())
     })
     .await
-    .map_err(|e| format!("The app could not be started again: {e}"))
+    .map_err(|e| format!("The app could not be started again: {e}"))?
 }
 
 fn build_hosts_submenu(
@@ -807,7 +821,17 @@ fn note_shown_hosts(app: &tauri::AppHandle, change: impl FnOnce(&mut ShownHosts)
         shown.marked.clone_from(&marked);
         marked
     };
-    draw_host_menus(app, &load_desktop_hosts_from(&resolve_v4_home()), marked.as_deref());
+    draw_host_menus(app, &read_desktop_hosts(), marked.as_deref());
+}
+
+/// The list, with the place of an earlier one that couldn't be read since this app was started.
+fn read_desktop_hosts() -> DesktopHostsStore {
+    static PUT_ASIDE: Mutex<Option<String>> = Mutex::new(None);
+    let store = load_desktop_hosts_from(&resolve_v4_home());
+    let mut earlier = PUT_ASIDE.lock().unwrap_or_else(PoisonError::into_inner);
+    let put_aside = store.put_aside.or_else(|| earlier.take());
+    earlier.clone_from(&put_aside);
+    DesktopHostsStore { put_aside, ..store }
 }
 
 fn announce_hosts(app: &tauri::AppHandle, store: &DesktopHostsStore) {
@@ -840,7 +864,7 @@ fn choose_host(app: &tauri::AppHandle, host_id: &str) {
 
 #[tauri::command]
 fn list_desktop_hosts() -> DesktopHostsStore {
-    load_desktop_hosts_from(&resolve_v4_home())
+    read_desktop_hosts()
 }
 
 #[tauri::command]
@@ -978,7 +1002,7 @@ pub fn run() {
             }
 
             // Native App, Edit, Hosts & View Menus with standard accelerators aligned with WebUI shortcuts
-            let initial_hosts = load_desktop_hosts_from(&resolve_v4_home());
+            let initial_hosts = read_desktop_hosts();
             let menu = build_app_menu(app.handle(), &initial_hosts, None)?;
             let _ = app.set_menu(menu);
             app.on_menu_event(|app_handle, event| {

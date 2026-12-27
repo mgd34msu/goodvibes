@@ -12,7 +12,7 @@ import { cutAt, firstChars, unrefTimer } from '@goodvibes/contracts';
 /**
  * In-TUI mouse & keyboard text selection (chrome-stripped, soft-wrap-rejoining),
  * native OS clipboard + OSC 52 SSH fallback, per-block Save/Bookmark store, and
- * idempotent terminal lifecycle restoration, lifted from `main@0793f5bee:terminal-shell/src/`.
+ * idempotent terminal lifecycle restoration.
  */
 
 export interface SelectionPoint {

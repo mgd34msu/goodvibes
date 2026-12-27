@@ -18,8 +18,7 @@ function setSafeOwnProp(obj: Record<string, unknown>, key: string, value: unknow
 }
 
 /**
- * Two-phase tool-argument auto-repair + unknown-parameter Levenshtein typo hints,
- * lifted from `main@0793f5bee:platform/tools/auto-repair.ts`.
+ * Two-phase tool-argument auto-repair + unknown-parameter Levenshtein typo hints.
  */
 
 const ALIAS_FAMILIES: readonly (readonly string[])[] = [

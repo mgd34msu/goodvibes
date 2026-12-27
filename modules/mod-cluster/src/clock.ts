@@ -1,6 +1,6 @@
 import { unrefTimer } from '@goodvibes/contracts';
 /**
- * Dual wall + monotonic clock abstraction lifted from v3 `platform/cluster/clock.ts`:
+ * Dual wall + monotonic clock abstraction:
  * - `now()`: wall-clock epoch ms (envelope timestamps, display)
  * - `monotonicNow()`: monotonic uptime ms (sleep-gap detection: wall jump without monotonic jump = host suspend)
  * - `FakeClusterClock`: deterministic zero-sleep clock with `advance(ms)` and `advanceWallOnly(ms)` for tests

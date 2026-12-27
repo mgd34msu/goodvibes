@@ -11,7 +11,7 @@ import { isPathAtOrInside } from '@goodvibes/sandbox';
 export { hasRawInputCommandPayload, hasRawInputWritePayload };
 
 /**
- * Deterministic ACP Runner Ceiling lifted from `main@0793f5bee:platform/acp/runner-ceiling.ts`:
+ * Deterministic ACP Runner Ceiling:
  * Enforces `(tools: string[], writeScope?: string[], workingDirectory: string)` BEFORE
  * consulting Jev or the owner:
  * - Maps ACP `toolCall.kind` -> required GoodVibes tool families (`ACP_KIND_TOOLS`)

@@ -1,6 +1,5 @@
 /**
- * Pure `Intl.DateTimeFormat` IANA timezone & DST wall-clock arithmetic lifted from v3
- * `platform/calendar/timezone.ts`. Guarantees recurring events keep the exact local wall-clock
+ * Pure `Intl.DateTimeFormat` IANA timezone & DST wall-clock arithmetic. Guarantees recurring events keep the exact local wall-clock
  * hour across DST spring-forward and fall-back transitions (e.g., 09:00 America/New_York stays 09:00).
  */
 

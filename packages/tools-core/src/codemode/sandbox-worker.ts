@@ -15,8 +15,7 @@ import { nameForModels, ownToolName } from '../tool-names.ts';
 import { PrintedOutput } from './printed-output.ts';
 
 /**
- * Isolated QuickJS-WASM Worker for `codemode` execution,
- * lifted from `main@0793f5bee:platform/tools/codemode/sandbox-worker.ts`.
+ * Isolated QuickJS-WASM Worker for `codemode` execution.
  *
  * Runs user code in a fresh QuickJS linear memory with:
  * - `SharedArrayBuffer` Atomics interrupt (`0=RUNNING`, `1=ABORTED`, `2=TIMEOUT`) + wall-clock deadline;

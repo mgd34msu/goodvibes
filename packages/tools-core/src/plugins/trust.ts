@@ -29,8 +29,7 @@ import {
 
 /**
  * Deny-by-default plugin capability model, content-bound trust store (`plugin-trust.json`),
- * and Ed25519 manifest + code-digest signing/verification, lifted from
- * `main@0793f5bee:platform/runtime/plugins/{types,manifest,trust}.ts`.
+ * and Ed25519 manifest + code-digest signing/verification.
  *
  * Trust-tier invariant: `untrusted` plugins and bundles are strictly quarantined by
  * `PluginRuntimeHost` and `BundleActivationLoader` and are NEVER activated until an

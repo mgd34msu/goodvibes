@@ -6,9 +6,7 @@ import { ensurePrivateSafeTmpCwd, isRestrictedHost, runContained } from '@goodvi
 
 /**
  * Multi-offer `#pair=` Handoff, Origin/TLS Posture Classification, Stable Host Resolution,
- * Read-Only Tailscale Detection, and Guided HTTPS Detection lifted from
- * v3 `platform/pairing/{origin-posture,stable-host,pairing-handoff}.ts` &
- * `platform/remote-access/{guided-https,tailscale}.ts`.
+ * Read-Only Tailscale Detection, and Guided HTTPS Detection.
  */
 
 export type HandoffOfferKind = 'notifications' | 'relay' | 'passkey';
@@ -532,7 +530,7 @@ export function mdnsLocalName(host: string): string | null {
 }
 
 /**
- * Resolve the most stable reachable host from injected inputs (pure, zero I/O; lifted from v3 `stable-host.ts`):
+ * Resolve the most stable reachable host from injected inputs (pure, zero I/O):
  * 1. Tailscale MagicDNS name (when up)
  * 2. mDNS `<hostname>.local` (when verified to resolve to this host)
  * 3. Default-route gateway interface IPv4
@@ -594,7 +592,7 @@ function defaultTailscaleRunner(getExtraSecrets?: () => readonly string[]): Tail
 }
 
 /**
- * Strictly read-only Tailscale detector lifted from v3 `remote-access/tailscale.ts`.
+ * Strictly read-only Tailscale detector.
  * Routes default execution through `@goodvibes/sandbox`'s `runContained`; accepts an
  * injectable `runner` for deterministic zero-subprocess tests.
  */

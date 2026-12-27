@@ -9,8 +9,7 @@ import { KillRing, wordBoundaryBack, wordBoundaryForward } from './keybindings.t
 import { expandTabs, getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
 
 /**
- * Sticky command-key burst guard lifted from v3 (`paste-flood-guard.ts`).
- * Prevents unbracketed multiline pastes from firing N separate submits.
+ * Keeps a paste of several lines from being sent line by line in a terminal that doesn't mark pastes.
  */
 export const PASTE_FLOOD_WINDOW_MS = 120;
 export const PASTE_FLOOD_THRESHOLD = 1;

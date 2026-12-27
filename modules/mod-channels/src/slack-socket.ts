@@ -93,7 +93,7 @@ export function verifySlackWebhookSignature(params: {
 }
 
 /**
- * Slack Socket Mode WebSocket client lifted from v3 `platform/channels/slack-socket.ts`:
+ * Slack Socket Mode WebSocket client:
  * - Calls `apps.connections.open` using the app-level token (`SLACK_APP_TOKEN`)
  * - Immediately ACKs every `envelope_id` over WebSocket
  * - Reconnects cleanly on `disconnect` envelopes or socket drops until `stop()` is called

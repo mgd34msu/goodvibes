@@ -7,8 +7,7 @@ import {
 } from '@goodvibes/judgment';
 
 /**
- * Consolidated System One / Jev Gate Decision Batteries lifted from
- * `main@0793f5bee:platform/gate/batteries/*.ts`:
+ * What the decision model is asked about an action:
  * 1. `sideEffect` (`engine.gate.side-effect`): mutates, outward, secrets, obfuscated, kind
  * 2. `boundary` (`engine.gate.boundary`): catastrophic, cardDetails
  * 3. `riskFamily` (`engine.gate.risk-family`): classifies operational risk family

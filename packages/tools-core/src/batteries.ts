@@ -3,7 +3,7 @@ import { registerDecisionBatteries } from '@goodvibes/policy';
 import { unrefTimer } from '@goodvibes/contracts';
 
 /**
- * Developer Tooling System One decision batteries lifted from `main@0793f5bee:platform/tools/**`.
+ * What the decision model is asked about tools and their results.
  * Strictly scoped to genuine semantic ambiguity (never deterministic syntax/regex).
  */
 

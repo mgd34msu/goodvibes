@@ -592,7 +592,7 @@ const activeInProcessSyncLocks = new Set<string>();
 
 /**
  * Acquire a kernel-released cross-process exclusive lock via SQLite `BEGIN IMMEDIATE`
- * (matching `home-lock.ts` / `main:process-lock.ts` — eliminates PID-file unlink reaping races
+ * (as `home-lock.ts` does: eliminates PID-file unlink reaping races
  * and releases automatically if a holder crashes or receives SIGKILL).
  *
  * Fails fast instead of deadlocking the JS event loop if the same lock path is currently held

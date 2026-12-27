@@ -19,7 +19,6 @@ import {
 } from '@goodvibes/judgment';
 
 /**
- * Batched multi-subject battery helper lifted from `main@0793f5bee:platform/security/batteries/ask-each.ts`.
  * Asks a subset of yes/no items from one battery over multiple subjects in chunked requests
  * (respecting `perRequest` and `charBudget`), preserving single-subject calibration-exact framing
  * when only one subject is present and recording all readings in the decision log.

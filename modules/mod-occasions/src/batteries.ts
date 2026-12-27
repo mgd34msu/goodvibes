@@ -2,7 +2,7 @@ import { defineBattery, oneOf, STAKES_BANDS } from '@goodvibes/judgment';
 import { registerDecisionBatteries } from '@goodvibes/policy';
 
 /**
- * Occasions System One batteries lifted from `main@0793f5bee:platform/occasions/batteries/**`.
+ * What the decision model is asked about birthdays, dates and gifts.
  */
 
 export const occasionSubjectBattery = defineBattery({

@@ -1628,7 +1628,7 @@ function checkGitUnrecoverableArgs(args: readonly string[], argGlobFlags?: reado
 }
 
 /**
- * Deterministic AST unrecoverable-deletion rail (lifted from v3 `platform/gate/unrecoverable-commands.ts`):
+ * Deterministic AST unrecoverable-deletion rail:
  * flags destructive data/history-losing commands that cannot be reversed via git/trash,
  * requiring confirmation even in `just-vibes` (`max`) mode.
  */
@@ -1713,7 +1713,7 @@ export function detectUnrecoverableDeletion(
 }
 
 /**
- * Deterministic unrecoverable `file_ops` rail lifted from `main@0793f5bee:fileOperationDestroys`:
+ * Deterministic unrecoverable `file_ops` rail:
  * flags `{ op: 'delete', dry_run !== true }` and `{ op: 'move' | 'copy', overwrite: true }`
  * even in `just-vibes` mode.
  */

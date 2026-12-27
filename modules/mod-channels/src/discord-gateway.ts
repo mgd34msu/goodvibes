@@ -89,7 +89,7 @@ export function discordMessageOf(raw: unknown): DiscordInboundMessage | undefine
 }
 
 /**
- * Discord Gateway v10 WebSocket client lifted from v3 `platform/channels/discord-gateway.ts`:
+ * Discord Gateway v10 WebSocket client:
  * - Fetches `/gateway/bot` URL
  * - Handles op 10 Hello -> jittered Heartbeat (op 1) + HeartbeatAck (op 11) watchdog
  * - Sends op 2 Identify on fresh connect or op 6 Resume when `sessionId` + `resumeGatewayUrl` exist

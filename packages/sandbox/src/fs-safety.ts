@@ -584,7 +584,7 @@ function walkCustodyRawPath(
 }
 
 /**
- * Verify daemon home directory custody before creating or opening state files (parity with `main:daemon-home-custody.ts`):
+ * Verify daemon home directory custody before creating or opening state files:
  * - Calls `lstatSync` directly (without `existsSync`) so dangling symlinks are caught and refused.
  * - Refuses if `dataDir` itself is a symlink, non-directory, owned by another UID, or group/world-writable (`0o022`).
  * - On POSIX, walks the raw path component-by-component AND follows every intermediate symlink hop

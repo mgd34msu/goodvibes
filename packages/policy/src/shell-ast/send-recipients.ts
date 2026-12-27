@@ -36,7 +36,7 @@ import {
 } from './walk-types.ts';
 
 /**
- * Outward shell send-recipient extractor lifted from `main@0793f5bee:platform/gate/send-recipients.ts`.
+ * Outward shell send-recipient extractor.
  * Visits walked AST programs (`curl`, `wget`, `http`/`https`/`xh`/`xhs`, `sendmail`/`msmtp`/`ssmtp`/`exim`,
  * `mail`/`mailx`/`s-nail`/`mutt`/`neomutt`/`swaks`, `twilio`, `scp`/`sftp`/`rsync`/`ssh`,
  * `nc`/`ncat`/`socat`, `git push`, `gh`, `npm`/`pnpm`/`yarn`/`bun publish`) to identify every external

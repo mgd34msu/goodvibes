@@ -5,7 +5,7 @@ import { runStatements } from '@goodvibes/kernel';
 import { sameForAddress } from './mail-address.ts';
 
 /**
- * Inbound daemon email triage & expectation supervisor lifted from v3 `platform/email/inbound-supervisor.ts`:
+ * Inbound daemon email triage & expectation supervisor:
  * - Tracks per-account durable sync cursors (`mod_email_cursors`: `historyId` / `uidValidity` / `lastUid`).
  * - Tracks owner-registered email expectations (`mod_email_expectations`: e.g., waiting for order confirmation,
  *   flight receipt, or reply from a specific sender/subject keyword).

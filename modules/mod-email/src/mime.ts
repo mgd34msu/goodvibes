@@ -6,7 +6,7 @@ import type { MailPart } from './mail-content.ts';
 
 /**
  * Full MIME, RFC 3501 BODYSTRUCTURE, RFC 2047 header decoding, transfer-encoding decoding,
- * and RFC 5322 message composition lifted from v3 `platform/email/mime.ts`.
+ * and RFC 5322 message composition.
  */
 
 const MAX_BODYSTRUCTURE_BYTES = 200 * 1024;

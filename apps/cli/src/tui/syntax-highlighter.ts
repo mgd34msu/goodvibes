@@ -12,7 +12,7 @@ import { graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
 
 /**
  * `web-tree-sitter` WASM async syntax highlighter with cached theme-independent role tokens
- * and synchronous regex fallback, lifted from `main@0793f5bee:terminal-shell/src/renderer/syntax-highlighter.ts`.
+ * and synchronous regex fallback.
  */
 
 export type SyntaxRole =

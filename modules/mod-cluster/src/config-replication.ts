@@ -8,8 +8,7 @@ import {
 import { canonicalJson } from './protocol-envelope.ts';
 
 /**
- * Fail-Closed Config Replication, Privacy Guard & Chunked Snapshot Transfers lifted from
- * v3 `platform/cluster/{config-replica,config-replication-policy,config-replication-privacy,config-snapshot-transfer}.ts`.
+ * Fail-Closed Config Replication, Privacy Guard & Chunked Snapshot Transfers.
  *
  * DESIGN INVARIANTS:
  * - Fail-closed path classification: only allowlisted group-owned domains replicate;

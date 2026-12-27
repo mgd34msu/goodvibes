@@ -12,8 +12,7 @@ export type UntrustedSurface =
   | 'file-external';
 
 /**
- * Untrusted-content trust boundary, per-session taint ledger & field-bound owner approval grants,
- * lifted from `main@0793f5bee:platform/security/{untrusted-content,owner-approval}.ts`.
+ * Untrusted-content trust boundary, per-session taint ledger & field-bound owner approval grants.
  *
  * Strictly two tiers — `owner-direct` and `untrusted` (deliberately zero middle tier):
  * - Content from external surfaces (`web`, `email`, `channel`, `mcp`, `browser`, `ci`, `file-external`)

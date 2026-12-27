@@ -1,9 +1,7 @@
 import { defineBattery, STAKES_BANDS, yesNo } from '@goodvibes/judgment';
 
 /**
- * Redaction & Export Privacy System One / Jev Decision Batteries lifted from
- * `main@0793f5bee:platform/tools/batteries/{secret-finding,credential-header}.ts`
- * and export privacy screening:
+ * What the decision model is asked about secrets in texts and in exports:
  * 1. `exportPrivacyBattery` (`engine.redaction.export-privacy`)
  * 2. `secretFindingBattery` (`engine.redaction.secret-finding`)
  * 3. `credentialHeaderBattery` (`engine.redaction.credential-header`)

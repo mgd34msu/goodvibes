@@ -186,7 +186,7 @@ export function isAllowedCardEntryTransport(transport: PaymentEntryTransport): b
 }
 
 /**
- * Entry-policy guard lifted from v3 `platform/payments/entry-policy.ts`:
+ * Entry-policy guard:
  * Two strictly separate axes that MUST NEVER be merged:
  * - ENTERING card details / CVV: ONLY `local-cli` or `local-webui` — NEVER remote messaging channels
  *   (`paired-channel` like Telegram/Slack/Discord), unpaired remotes, or agent tool arguments.
@@ -209,7 +209,7 @@ export function assertAllowedApprovalTransport(transport: PaymentEntryTransport)
 }
 
 /**
- * Persisted checkout window, owner-reply inbox, and crash-recovery journal lifted from v3:
+ * Persisted checkout window, owner-reply inbox, and crash-recovery journal:
  * - `mod_payment_windows`: tracks every owner approval window & expiration.
  * - `mod_payment_checkout_journal`: append-only phase audit log (NEVER stores PAN/CVV).
  * - `runRecoverySweep()`: settles interrupted and expired windows on boot.

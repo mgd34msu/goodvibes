@@ -2,8 +2,7 @@
  * speexdsp-wasm.ts — GENERATED. Do not edit by hand.
  *
  * SpeexDSP's noise suppressor, compiled to WebAssembly and embedded as base64.
- * Regenerate with `bun scripts/build-speexdsp-wasm.ts`; the build inputs, the
- * toolchain pins and the attribution live in native/speexdsp-wasm/.
+ * What it was built from and with is listed below and in NOTICE.txt beside this file.
  *
  * EMBEDDED RATHER THAN DOWNLOADED, unlike the wake models. The models are
  * megabytes and provisioned deliberately; this is 53 kB, and embedding it is what
@@ -15,8 +14,7 @@
  * convention in common. A string in a module resolves identically in both.
  *
  * SpeexDSP is BSD 3-clause and REQUIRES its notice to travel with binary
- * redistribution — which the base64 below is. That notice is
- * native/speexdsp-wasm/NOTICE.txt, and SPEEXDSP_WASM.noticePath points at it.
+ * redistribution, which the base64 below is. That notice is NOTICE.txt beside this file.
  */
 
 /** Bytes of the module, before base64. */

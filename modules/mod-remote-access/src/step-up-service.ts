@@ -57,8 +57,7 @@ import {
 
 /**
  * WebAuthn Step-Up Service, Registration Ceremony, Bound Single-Use Challenge Store,
- * Method/Scope Policy Evaluator & Lockout Guard lifted from
- * v3 `platform/relay/{step-up-service,step-up-policy}.ts`.
+ * Method/Scope Policy Evaluator & Lockout Guard.
  */
 
 export const STEP_UP_ASSERTION_HEADER = 'x-goodvibes-stepup-assertion';
@@ -159,7 +158,7 @@ export function isMutatingMethod(httpMethod: string): boolean {
 
 /**
  * Determine whether an RPC/HTTP call changes state and therefore requires fresh WebAuthn step-up
- * when arriving over a relay tunnel (lifted from v3 `step-up-policy.ts`):
+ * when arriving over a relay tunnel:
  * - Explicit `effect` / `riskClass` wins (`'read'` -> false; anything else -> true)
  * - Otherwise scopes: pure `read:*` scopes -> false; any non-`read:` scope -> true
  * - Otherwise HTTP verb (`GET`/`HEAD`/`OPTIONS` -> false; `POST`/`PUT`/`PATCH`/`DELETE` -> true)

@@ -10,7 +10,7 @@ import {
 
 /**
  * Authenticated & AEAD-Encrypted Cluster Protocol Envelope, Dual-Generation Keyring
- * with Grace Window, and Bounded Replay Protection lifted from v3 `platform/cluster/protocol-envelope.ts`.
+ * with Grace Window, and Bounded Replay Protection.
  *
  * SECURITY PROPERTIES:
  * - Confidentiality: wire payloads are AES-256-GCM encrypted using HKDF-SHA-256 epoch `'aead'` subkeys

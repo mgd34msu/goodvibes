@@ -1,7 +1,6 @@
 /**
  * Kitty Graphics Protocol (`APC G`) and iTerm2 OSC 1337 inline image rendering with capability
- * probing, APC breakout sanitization, non-PNG guards, size caps, and accessible text fallback,
- * lifted from `main@0793f5bee:terminal-shell/src/renderer/inline-images.ts`.
+ * probing, APC breakout sanitization, non-PNG guards, size caps, and accessible text fallback.
  */
 
 import { firstChars } from '@goodvibes/contracts';

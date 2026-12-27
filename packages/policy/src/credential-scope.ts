@@ -1,5 +1,5 @@
 /**
- * Credential-scope registry lifted from v3 (`config/credential-scope-registry.ts`).
+ * Credential-scope registry.
  *
  * Rule: any credential the daemon executes with is `daemon-needed` regardless of
  * which surface captured it, preventing siloed credentials across CLI/Web/Desktop.

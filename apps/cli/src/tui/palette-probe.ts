@@ -1,8 +1,7 @@
 import { unrefTimer } from '@goodvibes/contracts';
 /**
  * OSC 10/11/4 terminal foreground, background, and 16-color palette prober with stream-safe
- * stdin reply filtering and Rec. 601 light/dark luminance detection, lifted from
- * `main@0793f5bee:terminal-shell/src/{terminal-palette-*,renderer/terminal-bg-*}`.
+ * stdin reply filtering and Rec. 601 light/dark luminance detection.
  */
 
 export const OSC11_QUERY = '\x1b]11;?\x1b\\';
@@ -458,7 +457,7 @@ export class OscPaletteFilter {
 
 /**
  * Statelessly strip and report any complete OSC 4 / 10 / 11 terminal palette replies
- * arriving outside an active probe window (parity with `main@0793f5bee:sweepPaletteReplies`).
+ * arriving outside an active probe window.
  * Never buffers bytes across chunks so lone `Esc`, `Alt+]`, `Alt+]` + digit, and truncated
  * replies can never wedge or swallow user input.
  */

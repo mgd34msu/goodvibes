@@ -6,7 +6,7 @@ import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Structured provider failure classification, Retry-After + jitter retry policy,
- * provider health tracker, and completion-repair AsyncLocalStorage context lifted from `main`.
+ * provider health tracker, and completion-repair AsyncLocalStorage context.
  */
 
 export type ProviderFailureCategory =

@@ -2,8 +2,7 @@ import { defineBattery, JudgmentError, STAKES_BANDS, yesNo } from '@goodvibes/ju
 import { assertJudgmentInput } from '../judgment-input.ts';
 
 /**
- * Security System One / Jev Decision Batteries lifted from
- * `main@0793f5bee:platform/security/batteries/{content-derivation,link-host,card-field,card-talk}.ts`:
+ * What the decision model is asked about texts from outside, links and card fields:
  * 1. `contentDerivationBattery` (`engine.security.content-derivation`)
  * 2. `linkHostBattery` (`engine.security.link-host`)
  * 3. `cardFieldBattery` (`engine.security.card-field`)

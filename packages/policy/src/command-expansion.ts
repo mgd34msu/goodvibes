@@ -886,7 +886,7 @@ export function readTextFileBounded(
   }
 }
 
-/** Strip POSIX shell quotes and backslash escapes from a single owner never-run rule token (parity with `main:shellWord`). */
+/** Strip POSIX shell quotes and backslash escapes from a single owner never-run rule token. */
 export function unquoteShellRuleWord(value: string): string {
   let out = '';
   let quote: '"' | "'" | undefined;

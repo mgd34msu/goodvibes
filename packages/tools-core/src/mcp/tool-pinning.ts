@@ -4,8 +4,7 @@ import { dirname } from 'node:path';
 import { writeFileAtomic } from '@goodvibes/sandbox';
 
 /**
- * Canonical recursive sorted-key SHA-256 MCP tool schema pinning store (`mcp-tool-pins.json`, `0o600`),
- * lifted from `main@0793f5bee:platform/mcp/tool-pinning.ts`.
+ * Canonical recursive sorted-key SHA-256 MCP tool schema pinning store (`mcp-tool-pins.json`, `0o600`).
  *
  * First sight auto-pins; subsequent hash drift or newly added tools (`expectedHash: 'unpinned-new-tool'`)
  * are flagged without overwriting pins until explicit owner `repinServerToolSchemas`.

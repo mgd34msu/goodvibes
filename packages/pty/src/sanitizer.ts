@@ -511,8 +511,7 @@ function applyToVtScreen(screen: VtScreenState, raw: string, maxRows: number): v
 }
 
 /**
- * Fixed-point VT/ANSI escape parser & sanitizer for buffered terminal output
- * (parity with `main`'s `gv-pty` `vte::Parser` + `sanitize_ansi_fixed_point`).
+ * Fixed-point VT/ANSI escape parser & sanitizer for buffered terminal output.
  * Simulates 2D VT cursor positioning, saved cursor (`\x1b[s`/`\x1b[u`, `\x1b7`/`\x1b8`),
  * line editing, and carriage-return/backspace semantics while eliminating all raw
  * escape injection (OSC, DCS, CSI, C0/C1 controls).

@@ -8,7 +8,7 @@ import type { Database } from 'bun:sqlite';
 import { LONGEST_PAUSE_MS, pause } from './outgoing.ts';
 import { refusalOf } from './refusals.ts';
 import type { DurableChannelOffsetStore } from './telegram-delegated.ts';
-import { AT_ONCE, deleteOnTelegram, MAX_ASKED, numberRowOf, readOnTelegram, type AskTelegram, type TelegramNumbers } from './telegram-said.ts';
+import { AT_ONCE, canReadOnTelegram, deleteOnTelegram, MAX_ASKED, numberRowOf, readOnTelegram, type AskTelegram, type TelegramNumbers } from './telegram-said.ts';
 
 export interface TelegramChat {
   readonly botId: string;
@@ -141,10 +141,7 @@ export class TelegramDelivery {
     if (!sent) return undefined;
     if (sent.number !== null) return true;
     const { after, isCompared } = sent;
-    if (after === 0) {
-      this.notFound = { since, after, isNumbered: false };
-      return false;
-    }
+    if (after === 0) return this.notThereYet({ since, after, isNumbered: false }, ask);
     const last = Math.max(after, sends.last(chat), numbers.last() ?? 0);
     const byBot: number[] = [];
     let end = after + 1;
@@ -161,8 +158,18 @@ export class TelegramDelivery {
       this.note(id, there, since);
       return true;
     }
-    if (isUnclear) return undefined;
-    this.notFound = { since, after: end - 1, isNumbered: true };
+    return isUnclear ? undefined : this.notThereYet({ since, after: end - 1, isNumbered: true }, ask);
+  }
+
+  /**
+   * It can go out again. Where that is no proof, because the numbers of other chats lie between or none is known, it is
+   * looked for once more after that, and for that the bot has to be able to read there.
+   */
+  private async notThereYet(earlier: Try, ask: AskTelegram): Promise<false | undefined> {
+    const { chatId } = this.to.chat;
+    const isProof = earlier.isNumbered && numberRowOf(chatId) !== '';
+    if (!isProof && !await canReadOnTelegram(chatId, ask)) return undefined;
+    this.notFound = earlier;
     return false;
   }
 

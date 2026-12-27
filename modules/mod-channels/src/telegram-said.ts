@@ -55,6 +55,16 @@ export async function readOnTelegram(
   return { said: telegramSaid(copy), ageMs: copy.forward_origin ? now - copy.forward_origin.date * 1_000 : 0 };
 }
 
+const ChatSchema = z.object({ ok: z.literal(true), result: z.object({ has_protected_content: z.boolean().optional() }) });
+
+/** Whether `readOnTelegram` works in a chat. Its owner can forbid that messages are forwarded. */
+export async function canReadOnTelegram(chatId: string, ask: AskTelegram): Promise<boolean> {
+  const resp = await post(ask, 'getChat', { chat_id: chatId });
+  if (isForNow(resp)) throw new Error((await refusalOf('Telegram', resp)).text);
+  const chat = ChatSchema.safeParse(await resp.json()).data;
+  return chat !== undefined && chat.result.has_protected_content !== true;
+}
+
 /** What a message says that another machine has fetched; undefined when there is nothing in it. */
 export async function saidOnTelegram(...message: Parameters<typeof readOnTelegram>): Promise<Said | undefined> {
   const { said } = await readOnTelegram(...message) ?? {};

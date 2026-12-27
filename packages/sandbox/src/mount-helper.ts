@@ -1022,6 +1022,23 @@ sub open_in {
   push @opened, $open;
   return $open;
 }
+# The folders of a Git folder in which no link can be made are read-only like that one, with all that is in them. What the
+# command makes or changes there otherwise comes here. Every shell opens /dev/tty, whose folder is read-only as well, so this is
+# read at the start.
+sub place_without_links {
+  my ($path, @s) = @_;
+  my $open = open_in($view, $path) // return;
+  my $seen = readlink "/proc/self/fd/$open";
+  for my $g (grep { $_->{git} && !$_->{is_copy} && index($seen, "$_->{seen}/") == 0 } values %known) {
+    my $rest = substr $seen, length $g->{seen};
+    next unless $rest =~ /$without_links/;
+    my $found = { git => 1, inside => $g, never => {}, seen => $seen };
+    hold_in($found, $g, substr $rest, 1) or return;
+    push @opened, $found->{open};
+    return $found->{number} eq "$s[0] $s[1]" ? $found : undef;
+  }
+  return;
+}
 sub remove {
   my ($folder, $at, $flags) = @_;
   my ($f, $name) = place_of($folder, $at) or return;
@@ -1199,22 +1216,6 @@ sub show_folders {
   return 1;
 }
 
-# The folders of a Git folder in which no link can be made are read-only like that one, with all that is in them. What the
-# command makes or changes there otherwise comes here.
-sub place_without_links {
-  my ($path, @s) = @_;
-  my $open = open_in($view, $path) // return;
-  my $seen = readlink "/proc/self/fd/$open";
-  for my $g (grep { $_->{git} && !$_->{is_copy} && index($seen, "$_->{seen}/") == 0 } values %known) {
-    my $rest = substr $seen, length $g->{seen};
-    next unless $rest =~ /$without_links/;
-    my $found = { git => 1, inside => $g, never => {}, seen => $seen };
-    hold_in($found, $g, substr $rest, 1) or return;
-    push @opened, $found->{open};
-    return $found->{number} eq "$s[0] $s[1]" ? $found : undef;
-  }
-  return;
-}
 sub is_without_links { my ($f, $name) = @_; my $in = $f->{inside} ? substr $f->{seen}, length $f->{inside}{seen} : ''; return "$in/$name" =~ /$without_links/ ? 1 : 0 }
 # Whether something can't be renamed: a link, or a folder that would bring one along or be left read-only.
 sub stays {

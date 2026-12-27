@@ -330,7 +330,8 @@ export class ExternalProtocolsHandler {
   }
 
   private beginWait(run: TrackedExternalRun, wait: RunWait): void {
-    const { sink, execution } = this.daemon;
+    const { engine, sink, execution } = this.daemon;
+    if (engine.isHeld(run.sessionId)) return engine.whenTurnsMayBegin(run.sessionId, () => this.beginWait(run, wait));
     if (run.wait !== wait || wait.suspensionId !== undefined || sink.isClosed() || !execution) return;
     if (sink.getSession(run.sessionId)?.status !== 'idle' || sink.listQueued(run.sessionId).length > 0) return;
     const { id } = execution.suspendSessionTurn({

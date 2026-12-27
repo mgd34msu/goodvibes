@@ -1968,7 +1968,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       preview,
       previewGates,
       fleet,
-      activeDriverSessions,
       sessionMutationLocks,
       sessionScopeLookup,
       getLatestCalibrationEndpoint: () => latestCalibrationEndpoint,

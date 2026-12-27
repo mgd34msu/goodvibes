@@ -6,14 +6,17 @@ export interface RestoreAnswer {
   readonly notRemoved?: readonly string[] | undefined;
   /** What no checkpoint holds, because GoodVibes can't read it or commands must not. */
   readonly unreadable?: readonly string[] | undefined;
+  /** Why only the files went back and not the chat, in a sentence without its period. */
+  readonly onlyFiles?: string | undefined;
 }
 
 const named = (paths: readonly string[]): string =>
   `${paths.slice(0, 5).join(', ')}${paths.length > 5 ? ` and ${paths.length - 5} more` : ''}`;
 
 /** Says what a rewind left alone, and why. Empty for nothing. */
-export function describeLeftAlone({ leftAlone = [], notRemoved = [], unreadable = [] }: RestoreAnswer = {}): string {
+export function describeLeftAlone({ leftAlone = [], notRemoved = [], unreadable = [], onlyFiles }: RestoreAnswer = {}): string {
   return [
+    ...(onlyFiles ? [onlyFiles] : []),
     ...(unreadable.length > 0 ? [`Left as they are, since GoodVibes can't read them or commands must not: ${named(unreadable)}`] : []),
     ...(leftAlone.length > 0 ? [`Left alone, as part of another repository: ${named(leftAlone)}`] : []),
     ...(notRemoved.length > 0 ? [`Not removed, since the checkpoint can't tell whether they were there: ${named(notRemoved)}`] : []),

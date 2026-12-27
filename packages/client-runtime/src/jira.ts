@@ -73,8 +73,11 @@ const LIKE_JQL = new RegExp([
 export function jiraSearchFor(typed: string): JiraSearch {
   const text = typed.trim();
   if (/[=~<>]/.test(text)) return { jql: text };
-  // Signs have a meaning of their own in a search for words.
-  const words = text.replace(/[^\p{L}\p{M}\p{N}_.@'-]+/gu, ' ').trim();
+  // Signs have a meaning of their own in a search for words, and so have AND, OR and NOT when they are written like this.
+  const words = text.split(/[^\p{L}\p{M}\p{N}_.@'-]+/u)
+    .map((word) => (/^(?:AND|OR|NOT)$/.test(word) ? word.toLowerCase() : word.replace(/^-+/, '')))
+    .filter(Boolean)
+    .join(' ');
   if (words === '') return { jql: MY_OPEN_JIRA_ISSUES };
   const inWords = `text ~ "${words}" ORDER BY updated DESC`;
   if (/^[a-z][a-z0-9_]*-\d+$/i.test(text)) return { jql: `key = ${text.toUpperCase()}`, jqlIfRefused: inWords };

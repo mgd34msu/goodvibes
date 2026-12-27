@@ -1215,8 +1215,9 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       const added = await computeSingleEdit(before, { path: 'added.ts', find: 'foo($$$ARGS)', replace: 'bar($$$ARGS, 1)', match: { mode: 'ast_pattern' } });
       expect(added.updatedContent).toBe(after);
     }
-    // A comment at the end of a line stays, and is no part of what the braces before it hold
+    // What the target doesn't name at the end of the code stays: a comment, which is no part of what the braces before it hold, or an `else`
     for (const [before, find, replace, after] of [
+      ['if (a) b(); else c();\n', 'if ($C) $S', 'if (!$C) $S', 'if (!a) b(); else c();\n'],
       ['const a = b // why\nnext()\n', 'const a = $V', 'const a = wrap($V)', 'const a = wrap(b) // why\nnext()\n'],
       ['function f() { a(); } // why\n', 'function f() { $$$B }', 'function g() { $$$B }', 'function g() { a(); } // why\n'],
     ] as const) {

@@ -4,7 +4,7 @@ import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judg
 import { compileSafeRegex, doInSteps, Pace, type SafeRegex } from '@goodvibes/sandbox';
 import { editTargetBattery, whyNoAnswer } from './batteries.ts';
 import { AST_GREP_LANG_BY_EXTENSION, findNamedScopes, loadAstGrep, type AstGrepNodeLike, type CodeRange, type NamedScopes } from './code-scopes.ts';
-import { newTextBySyntax, unknownPlaceholders, withEveryName } from './edit-by-syntax.ts';
+import { aboutUnnamedCode, newTextBySyntax, unknownPlaceholders, withEveryName, type NewText } from './edit-by-syntax.ts';
 import { fittedToPlaces, type SameIn } from './edit-indentation.ts';
 import { EditedFile, withPlainBreaks } from './edit-line-breaks.ts';
 
@@ -1311,9 +1311,13 @@ async function computeAstPatternEdit(
   }
 
   const newText = newTextBySyntax(target, replace, parse);
+  const newTexts = new Map<EditMatchSpan, NewText>();
   const rawSpans: EditMatchSpan[] = nodes.map((n) => {
-    const r = n.range();
-    return { start: r.start.index, end: r.end.index, text: n.text(), replacement: newText(content, n) };
+    const { start, end } = n.range();
+    const own = newText(content, n);
+    const span: EditMatchSpan = { start: start.index, end: end.index, text: n.text(), replacement: own.text };
+    newTexts.set(span, own);
+    return span;
   });
   const hinted = applyEditHints(content, rawSpans, hints, scopes);
   if (rawSpans.length > 0 && hinted.length === 0) {
@@ -1327,6 +1331,7 @@ async function computeAstPatternEdit(
   if (!sel.ok) {
     return { status: sel.status, replacements: 0, warnings, error: sel.error };
   }
+  warnings.push(...aboutUnnamedCode(sel.selected.flatMap((span) => newTexts.get(span) ?? [])));
   return { status: 'applied', updatedContent: put(sel.selected), replacements: sel.selected.length, warnings };
 }
 

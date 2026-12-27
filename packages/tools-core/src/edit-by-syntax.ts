@@ -107,11 +107,16 @@ function codeNamed(content: string, target: string, parts: ReadonlyMap<string, P
 interface LeftOut {
   /** Where the code ends that the target names. */
   readonly codeEnd: number;
+  /** How the statement goes on behind that, such as with an `else`. */
+  readonly rest: string;
+  readonly isElse: boolean;
   /** The semicolon and the comments at the end of the match. */
   readonly ending: string;
   readonly hasSemicolon: boolean;
   /** Comments further inside, with the placeholder before them. */
   readonly comments: readonly { readonly text: string; readonly after: string | undefined }[];
+  /** Words further inside, such as `async`. */
+  readonly words: readonly string[];
 }
 
 const isInWord = (char: string | undefined): boolean => char !== undefined && /[\p{L}\p{N}_$]/u.test(char);
@@ -141,17 +146,36 @@ function leftOutOf(content: string, match: AstGrepNodeLike, target: string, part
   };
   visit(match);
   // The code can't be followed by the target, so nothing is known about the rest of it.
-  if (at < text.length) return { codeEnd: matchEnd, ending: '', hasSemicolon: false, comments: [] };
+  if (at < text.length) return { codeEnd: matchEnd, rest: '', isElse: false, ending: '', hasSemicolon: false, comments: [], words: [] };
   const last = named.ends.at(-1);
   const lastPart = last?.at === text.length ? parts.get(last.name) : undefined;
   if (lastPart && !lastPart.isList && lastPart.end === codeEnd) codeEnd = lastPart.codeEnd;
-  const atEnd = leftOut.filter((one) => one.at === text.length);
+  const atEnd = leftOut.filter((one) => one.at === text.length).map(({ node }) => node);
+  const restEnd = atEnd.findLast(isCode)?.range().end.index ?? codeEnd;
+  // What is left out inside, together where nothing of the target stands between.
+  const inside = new Map<number, AstGrepNodeLike[]>();
+  for (const one of leftOut.slice(0, leftOut.length - atEnd.length)) {
+    const together = inside.get(one.at);
+    if (together) together.push(one.node);
+    else inside.set(one.at, [one.node]);
+  }
+  const comments: { text: string; after: string | undefined }[] = [];
+  const words: string[] = [];
+  for (const [place, nodes] of inside) {
+    const [from, to] = [nodes.findIndex(isCode), nodes.findLastIndex(isCode)];
+    const code = from < 0 ? '' : content.slice(nodes[from]!.range().start.index, nodes[to]!.range().end.index);
+    if (/[\p{L}\p{N}_$?*]/u.test(code)) words.push(code);
+    const after = named.ends.findLast((end) => end.at <= place)?.name;
+    for (const [i, node] of nodes.entries()) if (node.kind() === 'comment' && (from < 0 || i < from || i > to)) comments.push({ text: node.text(), after });
+  }
   return {
     codeEnd,
-    ending: content.slice(atEnd.findLast(({ node }) => isCode(node))?.node.range().end.index ?? codeEnd, matchEnd),
-    hasSemicolon: atEnd.at(-1)?.node.kind() === ';',
-    comments: leftOut.filter((one) => one.node.kind() === 'comment' && one.at < text.length)
-      .map((one) => ({ text: one.node.text(), after: named.ends.findLast((end) => end.at <= one.at)?.name })),
+    rest: content.slice(codeEnd, restEnd),
+    isElse: atEnd.find(isCode)?.kind() === 'else',
+    ending: content.slice(restEnd, matchEnd),
+    hasSemicolon: atEnd.at(-1)?.kind() === ';',
+    comments,
+    words,
   };
 }
 
@@ -180,6 +204,21 @@ function closed(comment: string, rest: string, isInLine: boolean): string {
   const [, space = '', words] = /^(\s*)\/\/([^\n]*)$/.exec(comment) ?? [];
   if (words === undefined || !(isInLine || SAME_LINE_RE.test(rest))) return `${comment}\n`;
   return `${space}/*${words.trimEnd().replaceAll('*/', '* /')} */`;
+}
+
+/** How much of a text can't be read as code. What the parser puts in for something missing is empty. */
+const mistakesIn = (text: string, parse: Parse): number => parse(text).findAll({ rule: { any: [{ kind: 'ERROR' }, { regex: '^$' }] } }).length;
+
+/** Lets the statement that stands there now go on as the one in the file does, or tells that it can't. */
+function withRest(text: string, { rest, isElse }: LeftOut, kind: unknown, parse: Parse): string | undefined {
+  const statements = parse(text).children().filter((child) => child.kind() !== 'comment');
+  const statement = statements.find((child) => child.kind() === kind) ?? (statements.length === 1 ? statements[0] : undefined);
+  if (!statement) return undefined;
+  const end = codeEndOf(text, statement);
+  // Before an `else` the semicolon belongs to the statement in front of it.
+  const at = isElse ? end : text.slice(0, end).replace(/\s*;$/, '').length;
+  const longer = `${text.slice(0, at)}${rest}${text.slice(at)}`;
+  return mistakesIn(longer, parse) > mistakesIn(text, parse) ? undefined : longer;
 }
 
 /** Puts the ending at what stands there now: a semicolon at the code, unless that takes none, such as a block, and comments behind everything. */
@@ -212,8 +251,26 @@ interface Piece {
   readonly kind: 'code' | 'comment' | 'comment at the end';
 }
 
+export interface NewText {
+  readonly text: string;
+  /** Code that the target didn't name and that stands behind the new text now. */
+  readonly kept: string;
+  /** Code that the target didn't name and that has no place in the new text. */
+  readonly gone: readonly string[];
+}
+
+/** What the agent has to know about new texts for places where the target names only some of the code. */
+export function aboutUnnamedCode(texts: readonly NewText[]): string[] {
+  const all = (parts: readonly string[]): string => [...new Set(parts)].map((part) => `\`${part}\``).join(', ');
+  const [kept, gone] = [all(texts.flatMap((one) => one.kept || [])), all(texts.flatMap((one) => one.gone))];
+  return [
+    ...(kept ? [`The code goes on behind what the target names. This was kept behind the new text: ${kept}`] : []),
+    ...(gone ? [`The code had more in it than the target names. This is gone from the file now, so put it back if it is still needed: ${gone}`] : []),
+  ];
+}
+
 /** Tells the new text for each match of the target. */
-export function newTextBySyntax(target: string, template: string, parse: Parse): (content: string, match: AstGrepNodeLike) => string {
+export function newTextBySyntax(target: string, template: string, parse: Parse): (content: string, match: AstGrepNodeLike) => NewText {
   const lists = new Set([...target.matchAll(PLACEHOLDER_RE)].map(([, many]) => many));
   const placeholders = [...template.matchAll(PLACEHOLDER_RE)];
   let templateRoot: AstGrepNodeLike | undefined;
@@ -295,7 +352,12 @@ export function newTextBySyntax(target: string, template: string, parse: Parse):
     for (const { text: own, kind } of pieces.reverse()) {
       text = `${kind === 'code' ? own : closed(own, text.trim() === '' ? text + rest : text, kind === 'comment at the end')}${text}`;
     }
-    return withEnding(text, leftOut, rest, parse);
+    const longer = leftOut.rest === '' ? undefined : withRest(text, leftOut, match.kind(), parse);
+    return {
+      text: withEnding(longer ?? text, leftOut, rest, parse),
+      kept: longer === undefined ? '' : leftOut.rest.trim(),
+      gone: longer === undefined && leftOut.rest !== '' ? [...leftOut.words, leftOut.rest.trim()] : leftOut.words,
+    };
   };
 }
 

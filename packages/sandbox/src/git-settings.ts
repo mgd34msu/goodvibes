@@ -17,7 +17,7 @@ import { basename, dirname, join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { freeMemory } from './free-memory.ts';
 import { readStart } from './fs-safety.ts';
-import { boxGit, hasGitBox } from './git-box.ts';
+import { boxGit, hasGitBox, type GitReach } from './git-box.ts';
 import { openFolder, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
 import type { Mount } from './mounts.ts';
 import { FolderRights, giveBackMode, openForOwner, OWNER, removeIfPossible } from './rights.ts';
@@ -57,11 +57,24 @@ export const askGit = (...args: readonly string[]): string | null => textOf(answ
  */
 export const askGitIn = (gitDir: string, ...args: readonly string[]): string | null => textOf(askGitForBytes(gitDir, {}, ...args));
 
-/** The same with more variables, for names in any encoding. */
-export function askGitForBytes(gitDir: string, variables: Variables, ...args: readonly string[]): Uint8Array | null {
+/** The same for what is stored there, for a link can lead to that as well: Git finds nothing outside of these folders, and changes nothing. */
+export const askGitWithin = (gitDir: string, { folders, links }: Shared, ...args: readonly string[]): string | null =>
+  textOf(askGitReaching({ reads: folders, writes: [], links }, gitDir, {}, args));
+
+/** The folders with what a repository has stored, by their real paths, and links that Git goes through to them. */
+export interface Shared {
+  readonly folders: readonly string[];
+  readonly links: readonly string[];
+}
+
+/** The same as `askGitIn` with more variables, for names in any encoding. */
+export const askGitForBytes = (gitDir: string, variables: Variables, ...args: readonly string[]): Uint8Array | null =>
+  askGitReaching({ reads: [], writes: [gitDir], seesAll: true }, gitDir, variables, args);
+
+function askGitReaching(reach: GitReach, gitDir: string, variables: Variables, args: readonly string[]): Uint8Array | null {
   const argv = ['git', '-C', '/', '--git-dir', gitDir, '-c', 'core.hooksPath=/dev/null', ...args];
   if (!hasGitBox()) return answerOf(argv, variables);
-  const { cmd, env, ended } = boxGit(argv, '/', { reads: [], writes: [gitDir], seesAll: true });
+  const { cmd, env, ended } = boxGit(argv, '/', reach);
   try {
     return answerOf(cmd, { ...env, ...variables });
   } finally {

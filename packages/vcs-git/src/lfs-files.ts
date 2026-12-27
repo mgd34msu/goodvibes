@@ -51,8 +51,13 @@ const NOT_WHY = /^(?:Uploading LFS objects: |Git LFS upload failed:|Locking supp
 /** Nobody is asked here, and GoodVibes says itself why it doesn't sign in. */
 const ASKS = /could not read (?:Username|Password)|^batch response: Git credentials for .* not found/;
 
+/** What GoodVibes says in the name of SSH. It stands between what SSH said about the same, and that can be many lines. */
+const ABOUT_SSH = /^(?:This computer (?:doesn't know the key of|has no SSH key that) |\S+ has another key than the one this computer )[^]*\./m;
+
 /** What Git LFS said, with the names of the files in place of what they are called there, and what GoodVibes has to say about it. */
 function whyNot(said: string, files: ReadonlyMap<string, string>, notes: readonly string[]): string {
+  const [aboutSsh] = said.split('\n').flatMap((line) => ABOUT_SSH.exec(line.trim()) ?? []);
+  if (aboutSsh !== undefined) return aboutSsh;
   const lines = said.split('\n').map((line) => line.trim()).filter((line) => line && !NOT_WHY.test(line) && !(notes.length > 0 && ASKS.test(line))).map((line) => line
     .replace(/^(?:warning: Authentication error: Authentication required|batch response): /, '')
     .replace(/^\((missing|corrupt)\) (.+) \([0-9a-f]{64}\)$/, (_all, how: string, name: string) => `"${name}" is ${how === 'missing' ? 'not' : 'damaged'} on this computer`)
@@ -112,7 +117,7 @@ export async function sendLfsFiles(
   // The push itself says that there is no such branch.
   if (!head.ok || commit === '') return undefined;
   const input = Buffer.from(`${ref} ${commit} ${ref} ${'0'.repeat(commit.length)}\n`);
-  const gitServers: GitServersFor = { folders: [top], mayPush: () => true, namesGit: true };
+  const gitServers: GitServersFor = { folders: [top], mayPush: () => true, namesGit: true, isOwn: true };
   const place = await PrivateFolder.make('git-filters');
   try {
     const options = { cwd: top, workspaceRoot: top, input, signal: c.signal, onStart: (pid: number) => place.begun(pid) };
@@ -133,9 +138,10 @@ export async function sendLfsFiles(
       const named = [...files].filter(([file, name]) => said.includes(file) || said.includes(`) ${name} (`));
       const names = [...new Set((named.length > 0 ? named : [...files]).map(([, name]) => name))];
       const why = isMissing ? 'Git LFS is not installed on this computer. Install it from https://git-lfs.com and push again.' : whyNot(said, files, newFileNotes);
+      const where = address.replace(/^(https:\/\/)[^/@]*@/i, '$1');
       throw new Error(names.length > 0
-        ? `Nothing was pushed, because Git LFS could not send ${listed(names)} to ${address}: ${why}`
-        : `Nothing was pushed, because Git LFS did not agree to a push to ${address}: ${why}`);
+        ? `Nothing was pushed, because Git LFS could not send ${listed(names)} to ${where}: ${why}`
+        : `Nothing was pushed, because Git LFS did not agree to a push to ${where}: ${why}`);
     }
   } finally {
     place.remove();

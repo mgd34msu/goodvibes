@@ -34,6 +34,9 @@ function splitPathForWalk(rawAbs: string): { readonly root: string; readonly seg
 export const tooManyLinks = (path: string): Error =>
   Object.assign(new Error(`Too many symlink hops while resolving "${path}"`), { code: 'ELOOP' });
 
+/** Everywhere but on Windows a name can hold a backslash. Bun's `realpathSync` takes it for a slash all the same, and finds another file or none. */
+const isReadRightByBun = (path: string): boolean => process.platform === 'win32' || !path.includes('\\');
+
 export function resolveRealOrParent(p: string, hops = 0): string {
   if (hops > 32) {
     throw tooManyLinks(p);
@@ -55,7 +58,7 @@ export function resolveRealOrParent(p: string, hops = 0): string {
   // Only use the `realpathSync` fast path when the path contains NO `..` segments:
   // Bun 1.3.14 on Linux lexically collapses `<symlink>/..` before calling OS `realpath`
   // when the lexically-collapsed path exists, diverging from POSIX kernel resolution.
-  if (!/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(rawAbs)) {
+  if (!/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(rawAbs) && isReadRightByBun(rawAbs)) {
     try {
       return realpathSync(rawAbs);
     } catch (err) {
@@ -125,13 +128,15 @@ export function resolveRealOrParent(p: string, hops = 0): string {
   const missingTail: string[] = [];
   let probe = current;
   while (true) {
-    try {
-      const canonicalPrefix = realpathSync(probe);
-      return missingTail.length > 0 ? join(canonicalPrefix, ...missingTail) : canonicalPrefix;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-        return current;
+    if (isReadRightByBun(probe)) {
+      try {
+        const canonicalPrefix = realpathSync(probe);
+        return missingTail.length > 0 ? join(canonicalPrefix, ...missingTail) : canonicalPrefix;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+          return current;
+        }
       }
     }
     const parent = dirname(probe);

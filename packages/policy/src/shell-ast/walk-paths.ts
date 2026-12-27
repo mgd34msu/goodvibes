@@ -37,7 +37,7 @@ import {
   SORT_SHORT_VALUE_CHARS,
 } from './option-flag-specs.ts';
 import type { ShellNode, ShellRedirect } from './parser.ts';
-import { remembered } from './remembered.ts';
+import { remembered, remembering, type Memory } from './remembered.ts';
 import { withTemporaryFolders } from './temporary-folder.ts';
 import {
   extractCompoundArraySubscripts,
@@ -151,12 +151,27 @@ function realPathInFolder(path: string): string | undefined {
   if (at < 1 || !path.startsWith('/') || isCaseInsensitivePlatform() || /\/\.{0,2}(?:\/|$)/.test(path)) return undefined;
   if (path.length > MAX_PATH_CHARS || path.length - at > MAX_NAME_CHARS + 1) return undefined;
   const folder = realPathOf(path.slice(0, at));
-  const isOpen = remembered('can be gone into', folder, () => {
+  const real = `${folder === '/' ? '' : folder}${path.slice(at)}`;
+  return canBeGoneInto(folder) && real.startsWith('/') && typeof linkAt(real) !== 'string' ? real : undefined;
+}
+
+function canBeGoneInto(folder: string): boolean {
+  return remembered('can be gone into', folder, () => {
     try { accessSync(folder, constants.X_OK); return true; } catch { return !existsSync(folder); }
   });
-  const real = `${folder === '/' ? '' : folder}${path.slice(at)}`;
-  return isOpen && real.startsWith('/') && typeof linkAt(real) !== 'string' ? real : undefined;
 }
+
+/** What was asked of the disk, by the name under which it is remembered. */
+const OF_THE_DISK = { 'link at': linkAt, 'can be gone into': canBeGoneInto, 'real path of': realPathOf };
+const DISK_QUESTIONS = ['link at', 'can be gone into', 'real path of'] as const;
+export type OnDisk = ReadonlyArray<readonly [question: (typeof DISK_QUESTIONS)[number], path: string, answer: unknown]>;
+
+export const foundOnDisk = (memory: Memory): OnDisk =>
+  DISK_QUESTIONS.flatMap((question) => [...memory.get(question) ?? []].map(([path, answer]) => [question, path, answer] as const));
+
+/** Whether all of it is still the same. */
+export const isStillOnDisk = (found: OnDisk): boolean =>
+  remembering(() => found.every(([question, path, answer]) => OF_THE_DISK[question](path) === answer), new Map());
 
 type ShellPathClassification =
   | { readonly kind: 'home'; readonly resolved: string }
@@ -182,6 +197,9 @@ export function classifyShellPath(word: ShellWord, homeDir: string): ShellPathCl
   }
   return { kind: 'relative', value: word.value };
 }
+
+/** In so many bytes at its beginning a program says what it is. */
+const MAGIC_BYTES = 4_096;
 
 function hasNativeBinaryMagic(buf: Buffer, length: number): boolean {
   if (length >= 4) {
@@ -258,6 +276,27 @@ export function readLocalScriptBounded(
           ? `GoodVibes may not open "${filePath}".`
           : `"${filePath}" can't be opened: ${err instanceof Error ? err.message : String(err)}.`,
     };
+  }
+}
+
+/** A script as a shell carries it out, which passes over zero bytes: up to so many bytes of it. Nothing for a program of the machine. */
+export function readScriptAsRun(filePath: string, maxBytes: number): string | undefined {
+  try {
+    const found = statSync(filePath);
+    if (!found.isFile()) return undefined;
+    const file = openSync(filePath, 'r');
+    try {
+      const buffer = Buffer.alloc(Math.min(found.size, maxBytes));
+      const beginning = buffer.subarray(0, readSync(file, buffer, 0, Math.min(MAGIC_BYTES, buffer.length), 0));
+      if (beginning.includes(0) && hasNativeBinaryMagic(beginning, beginning.length)) return undefined;
+      const bytes = buffer.length > beginning.length ? buffer.subarray(0, readSync(file, buffer, 0, buffer.length, 0)) : beginning;
+      if (!bytes.includes(0)) return bytes.toString();
+      return hasNativeBinaryMagic(bytes, bytes.length) ? undefined : Buffer.from(bytes.filter((byte) => byte !== 0)).toString();
+    } finally {
+      closeSync(file);
+    }
+  } catch {
+    return undefined;
   }
 }
 

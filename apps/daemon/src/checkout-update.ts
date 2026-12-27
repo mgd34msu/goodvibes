@@ -6,7 +6,9 @@ import { firstChars } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runCommand, type CommandOptions, type CommandRunner } from '@goodvibes/driver-core';
 import { acquireHomeSingleWriterLock, HomeLockBusyError, type HeldHomeLock } from '@goodvibes/kernel';
-import { isDiskFull, removeTree, removeTreeSync, roomAndWhy, SILENCE_MS, STUCK_AFTER_MS, waitsForRoom, whyDiskFull, whyNoRoom, writeFileAtomic } from '@goodvibes/sandbox';
+import {
+  isDiskFull, readServerAddress, removeTree, removeTreeSync, roomAndWhy, SILENCE_MS, STUCK_AFTER_MS, waitsForRoom, whatHelpsSsh, whyDiskFull, whyNoRoom, writeFileAtomic,
+} from '@goodvibes/sandbox';
 import { BootRollbackCoordinator, failedAgain, type BootReceipt, type UndoReason, type Undone } from './boot-rollback.ts';
 import { holdUntil, REST_AFTER_TRY } from './hold-until.ts';
 import { whatIsKept } from './kept-database.ts';
@@ -49,9 +51,14 @@ function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** Git ends with these whatever went wrong with SSH. What did stands before them. */
+const SAYS_NOTHING = /^(?:fatal: Could not read from remote repository\.|Please make sure you have the correct access rights|and the repository exists\.)$/;
+
 /** The line of a failed command that says what went wrong. */
 export function reasonIn(output: string): string | undefined {
-  const lines = Bun.stripANSI(output).split(/[\r\n]+/).map((line) => line.trim()).filter(Boolean);
+  const all = Bun.stripANSI(output).split(/[\r\n]+/).map((line) => line.trim()).filter(Boolean);
+  const helpful = all.filter((line) => !SAYS_NOTHING.test(line));
+  const lines = helpful.length > 0 ? helpful : all;
   const said = lines.find((line) => /^(?:\w*error|fatal)\b[^:]*:/i.test(line)) ?? lines.at(-1);
   return said === undefined ? undefined : firstChars(said.replace(/^(?:error|fatal):\s*/i, '').replace(/\.$/, ''), 300);
 }
@@ -100,6 +107,8 @@ export class CheckoutUpdate {
     // The service may have been started without the folder Bun is in.
     env['PATH'] = [dirname(process.execPath), env['PATH']].filter(Boolean).join(delimiter);
     env['GIT_TERMINAL_PROMPT'] = '0';
+    // It would open a window for the question.
+    env['SSH_ASKPASS_REQUIRE'] = 'never';
     // Any command of Git may load what a partial clone has left out. Neither tells then how far it is.
     env['GIT_HTTP_LOW_SPEED_LIMIT'] ??= '1';
     env['GIT_HTTP_LOW_SPEED_TIME'] ??= String(SILENCE_MS / 1_000);
@@ -107,11 +116,19 @@ export class CheckoutUpdate {
     return { ...env, ...more };
   }
 
-  private async do(argv: readonly string[], options: Partial<CommandOptions> = {}): Promise<string> {
+  /** What to do about it when the branch is updated over SSH, and that got nowhere. */
+  private async whatHelpsSsh(said: string): Promise<string | undefined> {
+    const server = readServerAddress((await this.git('ls-remote', '--get-url').catch(() => '')).trim());
+    return server?.protocol === 'ssh' ? whatHelpsSsh(said, server)?.replace(/\.$/, '') : undefined;
+  }
+
+  private async do(
+    argv: readonly string[], { whatHelps, ...options }: Partial<CommandOptions> & { readonly whatHelps?: ((said: string) => Promise<string | undefined>) | undefined } = {},
+  ): Promise<string> {
     const { exitCode, stdout, stderr, stopped } = await this.run(argv, { cwd: this.root, ...options, env: this.env(options.env) });
     if (stopped === 'timeout') throw new Error(`${argv[0] === 'git' ? 'the Git server' : 'the server with the packages'} has not answered for a minute`);
     if (stopped) throw new Error('GoodVibes was ended');
-    if (exitCode !== 0) throw new Error(reasonIn(stderr) ?? reasonIn(stdout) ?? `${argv.slice(0, 2).join(' ')} ended with ${exitCode}`);
+    if (exitCode !== 0) throw new Error(await whatHelps?.(stderr) ?? reasonIn(stderr) ?? reasonIn(stdout) ?? `${argv.slice(0, 2).join(' ')} ended with ${exitCode}`);
     return stdout;
   }
 
@@ -172,7 +189,7 @@ export class CheckoutUpdate {
     await this.git('rev-parse', '--verify', '--quiet', '@{upstream}').catch(() => {
       throw new Error(`the checkout in ${this.root} is not on a branch that is updated from a server`);
     });
-    await this.do(['git', 'fetch', '--progress'], { signal, silentAfterMs: SILENCE_MS });
+    await this.do(['git', 'fetch', '--progress'], { signal, silentAfterMs: SILENCE_MS, whatHelps: (said) => this.whatHelpsSsh(said) });
     const [own, missing] = (await this.git('rev-list', '--left-right', '--count', 'HEAD...@{upstream}')).trim().split(/\s+/).map(Number);
     if (!missing) return { installed, newest: installed, isNewer: false };
     const newest = await this.version('@{upstream}');

@@ -8,16 +8,19 @@ import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/re
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SecretInput } from './SecretInput.tsx';
 
-export function SavedKeys({ client, call, isConnected, onNotify }: {
+export function SavedKeys({ client, call, isConnected, changes, onNotify }: {
   readonly client: GoodVibesClient | null;
   /** Asks for the passkey when the host wants that. */
   readonly call: ProgramRpcCall;
   readonly isConnected: boolean;
+  /** Another number whenever a name was added or removed. */
+  readonly changes: number | undefined;
   readonly onNotify: Notify;
 }) {
   const [{ secrets, inEnvironment = [] }, setListed] = useState<ListedKeys>({ secrets: [] });
@@ -36,7 +39,9 @@ export function SavedKeys({ client, call, isConnected, onNotify }: {
   const isOff = isBusy || !isConnected;
 
   const readNames = (why: WhyRead): Promise<void> => read<ListedKeys>('keys', 'secrets.list', {}, setListed, why);
-  useReadingByItself(client, isConnected, undefined, (why) => void readNames(why));
+  useReadingByItself(client, isConnected, changes, (why) => void readNames(why));
+  // It can have been deleted elsewhere while it is asked about here
+  useOnChange([secrets], () => setDeleting((asked) => (asked !== undefined && names.includes(asked) ? asked : undefined)));
 
   const store = (): Promise<boolean> => act(async () => {
     const key = name.trim();

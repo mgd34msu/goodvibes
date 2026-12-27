@@ -1,16 +1,8 @@
 import type { ActiveClientTransport, GoodVibesClient } from '@goodvibes/client-runtime';
-import { firstChars } from '@goodvibes/contracts';
 import { getAppBasePath, isLoopbackHostName, isTauriDesktop, parseSafeDaemonUrl, reachableHost } from './desktop-bridge.ts';
-import { errMsg } from './rpc-helpers.ts';
-import { makePageSafe } from './safe-page.ts';
-import { SandboxedHtmlHardeningError } from './sandbox-html-csp.ts';
-import { resolveClientAuthToken, type ClientWithOptionalAuthToken } from './step-up-rpc.ts';
 
 export type PreviewTunnelHost = '127.0.0.1' | '::1';
 export type PreviewTunnelState = 'connecting' | 'open' | 'closing' | 'closed';
-
-/** Canonical daemon HTTP preview proxy path (distinct from WebSocket-only `/api/preview/tunnel`). */
-export const PREVIEW_HTTP_PROXY_PATH = '/api/preview/http';
 
 export interface PreviewTunnelUrlOptions {
   readonly host?: PreviewTunnelHost | undefined;
@@ -42,38 +34,10 @@ export interface PreviewTunnelClientHandle {
 
 export interface ResolvedPreviewUrl {
   readonly url: string;
-  readonly tunneled: boolean;
-  readonly mode: 'direct' | 'own-address' | 'own-port' | 'http-proxy' | 'relay-fetch';
-  readonly relayPath?: string | undefined;
+  readonly mode: 'direct' | 'own-address' | 'own-port' | 'placed';
   /** Where the app reaches the computer that gives the dev server an address of its own. */
   readonly at?: string | undefined;
 }
-
-export interface RelayedPreviewDocument {
-  readonly ok: boolean;
-  readonly status: number;
-  readonly contentType: string;
-  readonly html?: string | undefined;
-  readonly text?: string | undefined;
-  /** Why it could not be loaded, or why the end is missing. */
-  readonly error?: string | undefined;
-}
-
-/** What has arrived of a page. */
-export interface PreviewPart {
-  readonly bytes: number;
-  /** The whole length, when the dev server says it. */
-  readonly total: number | undefined;
-  /** A page that is no HTML can be shown as it comes. */
-  readonly text: string | undefined;
-  /** Nothing more is loaded; the page is made ready to be shown. */
-  readonly isAll?: true | undefined;
-}
-
-/** How much of a page that is no HTML a browser shows well at once. */
-const MAX_SHOWN_CHARS = 1_000_000;
-/** How much of an HTML page, which is shown only once it is whole, is collected before somebody is asked whether it goes on. */
-const MAX_COLLECTED_CHARS = 8_000_000;
 
 const VALID_TICKET_RE = /^[A-Za-z0-9._~-]+$/;
 
@@ -157,7 +121,7 @@ function normalizeHttpDaemonBase(rawUrl: string): string | null {
 }
 
 /**
- * Resolve the active direct daemon HTTP(S) base URL for preview proxying or WS tunneling.
+ * Resolve the HTTP(S) base URL of the connected daemon, for what goes there besides its calls.
  * Returns `null` when connected over E2EE Relay so callers NEVER fall back to `window.location.origin`
  * or localhost when talking to a relayed daemon.
  */
@@ -184,201 +148,32 @@ export function resolveDaemonBaseUrlForPreviewTunnel(
 }
 
 /**
- * Build the daemon HTTP preview proxy path (`/api/preview/http?port=<p>&host=<h>[&path=...]`).
- */
-export function buildPreviewHttpProxyPath(target: {
-  readonly port: number;
-  readonly host: PreviewTunnelHost;
-  readonly path?: string | undefined;
-}): string {
-  const params = new URLSearchParams({
-    port: String(target.port),
-    host: target.host,
-  });
-  if (target.path && target.path !== '/') {
-    params.set('path', target.path);
-  }
-  return `${PREVIEW_HTTP_PROXY_PATH}?${params.toString()}`;
-}
-
-/**
- * Resolve a preview target URL for direct local, remote direct, or E2EE Relay daemon connections:
- * - Local loopback: direct target URL (`mode: 'direct'`).
- * - In the desktop app, remote in any way: a port of this computer (`mode: 'own-port'`, see `preview-ports.ts`).
- * - Remote direct, and the web app is that computer's too: an address of its own there (`mode: 'own-address'`, see `PreviewFromElsewhere`).
- * - Remote direct otherwise: daemon HTTP preview proxy `/api/preview/http?port=<p>&host=<h>` (`mode: 'http-proxy'`).
- * - E2EE Relay: NEVER emits WebSocket-only `/api/preview/tunnel` or `window.location.origin`; returns
- *   `mode: 'relay-fetch'` with `relayPath: '/api/preview/http?port=<p>&host=<h>'` for `fetchRelayedPreviewDocument()`.
+ * How the page of a dev server can be shown here. `isNear` says whether this is the computer it runs on (`use-near-preview.ts`).
+ * - There the browser goes to it itself (`direct`).
+ * - In the desktop app it comes to a port of this computer (`own-port`, see `preview-ports.ts`).
+ * - Where this page is from the connected computer too, that one gives it an address (`own-address`, see `preview-from-elsewhere.ts`).
+ * - Otherwise the computer that this page is from does, and this app brings what is asked for there (`placed`, see `preview-places.ts`).
  */
 export function resolvePreviewTunnelUrl(
-  client: (Pick<GoodVibesClient, 'getActiveTransport' | 'getActiveRoute'>) | null,
+  client: Pick<GoodVibesClient, 'getActiveTransport' | 'getActiveRoute'>,
   targetUrl: string,
+  isNear: boolean,
 ): ResolvedPreviewUrl {
   const trimmed = targetUrl.trim();
-  if (!client) {
-    return { url: trimmed, tunneled: false, mode: 'direct' };
-  }
-  const transport = typeof client.getActiveTransport === 'function' ? client.getActiveTransport() : 'ws';
-  const route = typeof client.getActiveRoute === 'function' ? client.getActiveRoute() : null;
-  const isRelay = transport === 'relay' || route?.kind === 'relay';
-  const isRemote = isRelay || (route !== null && route !== undefined && route.kind !== 'loopback');
-  if (!isRemote) {
-    return { url: trimmed.replace(/^https?:\/\/\[::1\]/i, reachableHost), tunneled: false, mode: 'direct' };
-  }
+  if (isNear) return { url: trimmed.replace(/^https?:\/\/\[::1\]/i, reachableHost), mode: 'direct' };
   const target = extractPreviewTargetPort(trimmed);
-  if (!target) {
-    return { url: trimmed, tunneled: false, mode: 'direct' };
-  }
+  if (!target) return { url: trimmed, mode: 'direct' };
   const there = new URL(trimmed);
   there.hostname = target.host === '::1' ? '[::1]' : target.host;
-  if (isTauriDesktop()) return { url: there.href, tunneled: true, mode: 'own-port' };
-  const proxyPath = buildPreviewHttpProxyPath(target);
-  if (isRelay) {
-    return {
-      url: '',
-      tunneled: true,
-      mode: 'relay-fetch',
-      relayPath: proxyPath,
-    };
+  if (isTauriDesktop()) return { url: there.href, mode: 'own-port' };
+  const base = resolveDaemonBaseUrlForPreviewTunnel(client);
+  if (base !== null) {
+    const { hostname, origin } = new URL(base);
+    // Only next to a page of the same computer does every browser keep the cookie of the preview. Another port of this one can lead elsewhere.
+    const isFromThere = isLoopbackHostName(hostname) ? origin === globalThis.location?.origin : hostname === globalThis.location?.hostname;
+    if (isFromThere) return { url: there.href, mode: 'own-address', at: origin };
   }
-  const daemonBase = resolveDaemonBaseUrlForPreviewTunnel(client);
-  if (daemonBase) {
-    // Only next to a page of the same computer does every browser keep the cookie of the preview.
-    if (new URL(daemonBase).hostname === globalThis.location?.hostname) {
-      return { url: there.href, tunneled: true, mode: 'own-address', at: new URL(daemonBase).origin };
-    }
-    try {
-      return {
-        url: new URL(proxyPath.replace(/^\/+/, ''), `${daemonBase.replace(/\/+$/, '')}/`).toString(),
-        tunneled: true,
-        mode: 'http-proxy',
-      };
-    } catch {
-      // Fall through to relative path
-    }
-  }
-  return { url: proxyPath, tunneled: true, mode: 'http-proxy' };
-}
-
-/** What the service says in its answer to a page that could not be loaded, or the beginning of what the dev server says. */
-function messageOf(answer: string): string {
-  try {
-    const said = JSON.parse(answer) as { readonly message?: unknown } | null;
-    if (typeof said?.message === 'string') return said.message;
-  } catch {
-    // Not from the service.
-  }
-  return firstChars(answer.trim(), 300);
-}
-
-/**
- * Fetch an HTTP preview document over the active E2EE Relay tunnel using `/api/preview/http?port=<p>&host=<h>`.
- * Never falls back to `window.location.origin`.
- */
-export async function fetchRelayedPreviewDocument(
-  client: (Pick<GoodVibesClient, 'getRelayTunnel'> & ClientWithOptionalAuthToken) | null,
-  relayPath: string,
-  options?: {
-    readonly token?: string | undefined;
-    readonly signal?: AbortSignal | undefined;
-    /** Ends the reading; the page is what has arrived. */
-    readonly enough?: AbortSignal | undefined;
-    readonly onPart?: ((part: PreviewPart) => void) | undefined;
-    /** Asked when a part of the page is there, and again after each further one. The rest waits at the dev server for the answer. */
-    readonly isMoreWanted?: (() => Promise<boolean>) | undefined;
-    readonly hardenHtml?: typeof makePageSafe | undefined;
-  },
-): Promise<RelayedPreviewDocument> {
-  const tunnel = typeof client?.getRelayTunnel === 'function' ? client.getRelayTunnel() : null;
-  if (!tunnel || !tunnel.isConnected) {
-    return {
-      ok: false,
-      status: 503,
-      contentType: 'text/plain',
-      error: 'The page can only be loaded once the connection over the relay is there again.',
-    };
-  }
-  const token = resolveClientAuthToken(client, options?.token);
-  const headers: Record<string, string> = {};
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
-  }
-  try {
-    const res = await tunnel.fetch(relayPath, {
-      method: 'GET',
-      headers,
-      ...(options?.signal ? { signal: options.signal } : {}),
-    });
-    const contentType = res.headers.get('content-type') ?? 'text/plain';
-    const isHtml = res.ok && /text\/html|application\/xhtml\+xml/i.test(contentType);
-    const reader = res.body?.getReader();
-    const decoder = new TextDecoder();
-    let text = '';
-    let bytes = 0;
-    const total = Number(res.headers.get('content-length')) || undefined;
-    const step = isHtml ? MAX_COLLECTED_CHARS : MAX_SHOWN_CHARS;
-    let maxChars = step;
-    let brokeOff: string | undefined;
-    const endReading = (): void => { void reader?.cancel().catch(() => {}); };
-    options?.enough?.addEventListener('abort', endReading, { once: true });
-    try {
-      while (reader) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        bytes += value.byteLength;
-        text += decoder.decode(value, { stream: true });
-        options?.onPart?.({ bytes, total, text: isHtml || !res.ok ? undefined : text });
-        if (text.length <= maxChars) continue;
-        maxChars = text.length + step;
-        // Of an error only the beginning is shown.
-        if (!res.ok || (options?.isMoreWanted && !await options.isMoreWanted())) {
-          endReading();
-          break;
-        }
-      }
-    } catch (err) {
-      if (bytes === 0 || options?.signal?.aborted) throw err;
-      brokeOff = `Only the beginning of the page has arrived. ${errMsg(err)}`;
-    } finally {
-      options?.enough?.removeEventListener('abort', endReading);
-    }
-    text += decoder.decode();
-    if (!res.ok) {
-      return {
-        ok: false,
-        status: res.status,
-        contentType,
-        error: messageOf(text) || `The page could not be loaded (HTTP ${res.status}).`,
-      };
-    }
-    if (isHtml) {
-      try {
-        options?.onPart?.({ bytes, total, text: undefined, isAll: true });
-        const harden = options?.hardenHtml ?? makePageSafe;
-        return {
-          ok: true,
-          status: res.status,
-          contentType,
-          html: await harden(text, { allowForms: true, maxBytes: Number.POSITIVE_INFINITY }, options?.signal),
-          error: brokeOff,
-        };
-      } catch (err) {
-        if (err instanceof SandboxedHtmlHardeningError) {
-          return { ok: false, status: 422, contentType: 'text/plain', error: err.message };
-        }
-        throw err;
-      }
-    }
-    return {
-      ok: true,
-      status: res.status,
-      contentType,
-      text,
-      error: brokeOff,
-    };
-  } catch (err) {
-    return { ok: false, status: 0, contentType: 'text/plain', error: errMsg(err) };
-  }
+  return { url: there.href, mode: 'placed' };
 }
 
 /**

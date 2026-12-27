@@ -200,6 +200,7 @@
 
 .gv-shortcuts-grid { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: auto; }
 .gv-shortcut-row { padding: 7px 0; border-bottom: 1px solid var(--line); font-size: var(--text-sm); }
+.gv-shortcut-row .gv-kbd { white-space: nowrap; }
 
 .gv-toast-stack {
   position: fixed;

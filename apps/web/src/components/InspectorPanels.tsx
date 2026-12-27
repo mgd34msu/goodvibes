@@ -54,6 +54,7 @@ import { useOtherMachines } from '../lib/machines.ts';
 import { hasInspectorTab, mayDoEverything, mayWorkInProjects } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, resolveClientAuthToken, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
+import { useNearPreview } from '../lib/use-near-preview.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
 import type { WayIn } from '../lib/work-deeplink.ts';
@@ -65,7 +66,7 @@ import { MachineChoice, MachinesLine } from './MachineChoice.tsx';
 import { McpServerPages } from './McpServerPages.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { PreviewFromElsewhere } from './PreviewFromElsewhere.tsx';
-import { FramedPreview, RelayedPreview } from './PreviewPage.tsx';
+import { FramedPreview } from './PreviewPage.tsx';
 import { RemoveWorktreeDialog, type WorktreeToRemove } from './RemoveWorktreeDialog.tsx';
 import { Tab } from './Tab.tsx';
 import type { PluginPanelDangerRequest } from './PluginPanelRenderer.tsx';
@@ -670,28 +671,12 @@ export function InspectorPanels(props: {
   const safePreviews = state.previews.filter((p) => /^https?:\/\//i.test(p.url));
   const currentPreview = safePreviews.find((p) => p.url === selectedPreviewUrl) ?? safePreviews[0];
   const currentPreviewTarget = currentPreview ? extractPreviewTargetPort(currentPreview.url) : null;
-  const resolvedPreview = currentPreview ? resolvePreviewTunnelUrl(client, currentPreview.url) : null;
-  const effectivePreviewUrl = resolvedPreview?.url ?? currentPreview?.url ?? '';
-  const isRelayedPreview = resolvedPreview?.mode === 'relay-fetch';
-  const isPreviewElsewhere = resolvedPreview?.mode === 'own-address' || resolvedPreview?.mode === 'own-port';
+  const isNearPreview = useNearPreview(client, activeTab === 'preview' && currentPreview !== undefined, state.connection === 'connected');
+  const resolvedPreview = currentPreview && isNearPreview !== undefined ? resolvePreviewTunnelUrl(client, currentPreview.url, isNearPreview) : null;
   /** What the desktop app can show in a window of its own. */
   const previewWindowUrl = resolvedPreview?.mode === 'own-port' ? shownPreviewAddress : isOnThisComputer ? currentPreview?.url : undefined;
-  const externalPreviewUrl = (() => {
-    // Only the app is let in at its own port, not the browser of this computer.
-    if (resolvedPreview?.mode === 'own-port') return '';
-    if (resolvedPreview?.mode === 'own-address') return shownPreviewAddress ?? '';
-    if (!effectivePreviewUrl || isRelayedPreview) return '';
-    if (resolvedPreview?.tunneled && effectivePreviewUrl.startsWith('/')) {
-      const base = resolveDaemonBaseUrlForPreviewTunnel(client);
-      if (!base) return '';
-      try {
-        return new URL(effectivePreviewUrl.replace(/^\/+/, ''), `${base.replace(/\/+$/, '')}/`).toString();
-      } catch {
-        return '';
-      }
-    }
-    return effectivePreviewUrl;
-  })();
+  // What comes through this app is there only for this app, and not for a tab of its own.
+  const externalPreviewUrl = resolvedPreview?.mode === 'direct' ? resolvedPreview.url : resolvedPreview?.mode === 'own-address' ? shownPreviewAddress : undefined;
 
   const openTunnelForCurrentPreview = async (): Promise<void> => {
     if (!currentPreview || !currentPreviewTarget) return;
@@ -700,12 +685,8 @@ export function InspectorPanels(props: {
     closePreviewTunnel();
     const gen = ++tunnelGenRef.current;
     const daemonBaseUrl = resolveDaemonBaseUrlForPreviewTunnel(reqClient);
-    if (!daemonBaseUrl) {
-      const msg = "Over a relay the port can't be checked. The preview itself comes over the relay.";
-      setTunnelError(msg);
-      onNotify(msg, 'info');
-      return;
-    }
+    // Over a relay there is no check.
+    if (!daemonBaseUrl) return;
     let wsUrl: string;
     try {
       wsUrl = buildPreviewTunnelWsUrl(daemonBaseUrl, currentPreviewTarget.port, { host: currentPreviewTarget.host });
@@ -1416,7 +1397,7 @@ export function InspectorPanels(props: {
                       <option key={p.id} value={p.url}>{p.title} ({p.url})</option>
                     ))}
                   </select>
-                  {currentPreview && currentPreviewTarget && !isRelayedPreview && !isPreviewElsewhere && (
+                  {currentPreview && currentPreviewTarget && resolvedPreview?.mode === 'direct' && (
                     <button
                       type="button"
                       className={`gv-btn ${tunnelState === 'open' || tunnelState === 'connecting' ? 'gv-btn-accent' : ''}`}
@@ -1487,11 +1468,6 @@ export function InspectorPanels(props: {
                     );
                   })()}
                 </div>
-                {isRelayedPreview && (
-                  <div className="gv-card" data-preview-relay-mode="true" style={{ fontSize: 12 }}>
-                    The page comes over the relay, encrypted on the way.
-                  </div>
-                )}
                 {tunnelState !== 'idle' && (
                   <div className="gv-card" data-preview-tunnel-state={tunnelState} style={{ fontSize: 12 }}>
                     <div className="gv-row-between">
@@ -1529,21 +1505,17 @@ export function InspectorPanels(props: {
                     )}
                   </div>
                 )}
-                {currentPreview && (
-                  isRelayedPreview && resolvedPreview?.relayPath ? (
-                    <RelayedPreview
-                      key={`${resolvedPreview.relayPath}-${previewNonce}`}
-                      client={client}
-                      relayPath={resolvedPreview.relayPath}
-                      title={currentPreview.title}
-                      viewportMode={viewportMode}
-                    />
-                  ) : isPreviewElsewhere ? (
+                {currentPreview && !resolvedPreview && (
+                  <div className="gv-card gv-muted" role="status">{isConnected ? 'Opening the preview…' : 'The preview opens as soon as the connection is there.'}</div>
+                )}
+                {currentPreview && resolvedPreview && (
+                  resolvedPreview.mode !== 'direct' ? (
                     <PreviewFromElsewhere
-                      key={effectivePreviewUrl}
+                      key={`${resolvedPreview.mode} ${resolvedPreview.url}`}
                       client={client}
-                      at={resolvedPreview?.at}
-                      url={effectivePreviewUrl}
+                      mode={resolvedPreview.mode}
+                      at={resolvedPreview.at}
+                      url={resolvedPreview.url}
                       title={currentPreview.title}
                       viewportMode={viewportMode}
                       isConnected={state.connection === 'connected'}
@@ -1553,9 +1525,8 @@ export function InspectorPanels(props: {
                     />
                   ) : (
                     <FramedPreview
-                      key={`${effectivePreviewUrl}-${previewNonce}`}
-                      url={effectivePreviewUrl}
-                      isFromService={resolvedPreview?.tunneled === true}
+                      key={`${resolvedPreview.url}-${previewNonce}`}
+                      url={resolvedPreview.url}
                       title={currentPreview.title}
                       viewportMode={viewportMode}
                     />
@@ -1642,6 +1613,7 @@ export function InspectorPanels(props: {
             <McpServerPages
               client={client}
               isConnected={state.connection === 'connected'}
+              changes={state.listChanges?.mcpServers}
               sessionId={activeSessionId}
               httpBaseUrl={normalizeHttpBaseUrl(client.getActiveRoute?.()?.httpBaseUrl ?? client.getActiveRoute?.()?.url ?? '') || undefined}
             />

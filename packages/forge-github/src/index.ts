@@ -34,6 +34,7 @@ import {
   meaningOfFailedJob,
   nextPageQuery,
   pageQuery,
+  placeOfSshRemote,
   readBoundedJsonStrict,
   reasonGiven,
   requestFromService,
@@ -45,15 +46,17 @@ import {
   type ResolvedDestination,
   type RunOfCheck,
 } from '@goodvibes/sandbox';
-import { commitStaged, execHardenedGit, sendLfsFiles, stageFiles, type VcsContainmentOptions } from '@goodvibes/vcs-git';
+import {
+  buildHardenedGitArgs, commitStaged, execHardenedGit, type ForgeAddresses, isTrustedRepository, sendLfsFiles, stageFiles, type VcsContainmentOptions,
+} from '@goodvibes/vcs-git';
 import { type AnswerForMarks, BRANCHES_AT_ONCE, isNeverAnswered, isOverPoints, marksIn, questionForMarks } from './branch-marks.ts';
 import { ForgeGitHardeningError, pinnedAddresses } from './git-hardening.ts';
+import { findServer, plainHost, type PushAddress, readPushAddress, refusesFolder, startsProgram } from './push-address.ts';
 import { GITHUB_COM, type GitHubServer, questionAddress, readGitHubAddress, type SavedKeys, serverInForce } from './server.ts';
 
 export { ForgeGitHardeningError };
 
 const MAX_GITHUB_RESPONSE_BYTES = 2 * 1024 * 1024;
-const MAX_FORGE_REMOTE_URL_LENGTH = 2048;
 const MAX_FORGE_PUSH_URLS = 16;
 const MAX_REMOTE_URL_LIST_BYTES = 64 * 1024;
 /** GitHub lists the jobs of the newest suites of a commit, up to this many. A workflow on a schedule adds one with every run. */
@@ -70,10 +73,6 @@ interface GitHubAccess extends GitHubServer {
   readonly token: string | undefined;
   /** The name of the variable the token is from. */
   readonly variable?: string | undefined;
-}
-
-function canonicalizeGitHubHost(hostname: string): string {
-  return hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
 }
 
 export interface GitHubPullRequest {
@@ -195,6 +194,8 @@ export interface GitHubForgeOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly savedKeys?: SavedKeys | undefined;
+  /** The servers that the person has entered. A push can go there from any folder, also when they are in a private network. */
+  readonly forgeAddresses?: (() => ForgeAddresses) | undefined;
   /**
    * Enforce OS-level containment (`bwrap` / Seatbelt / Landlock) for git subprocesses
    * (`commit()` / `push()`). Accepts a boolean or live predicate (e.g. `() => policy.requiresOsContainment()`).
@@ -244,121 +245,6 @@ function safeGitRemoteName(value: string): string {
 function safeGitBranchName(value: string): string {
   if (!isBranchName(value) || value.startsWith('+')) throw new Error(`Invalid git branch name: "${value}"`);
   return value;
-}
-
-interface ParsedForgeRemoteUrl {
-  readonly kind: 'https';
-  readonly host: string;
-  readonly port: string;
-  readonly origin: string;
-}
-
-/**
- * Only allow `https://` remote URLs without embedded credentials targeting non-restricted
- * public hosts (or the explicitly configured custom GHES API hostname).
- * Rejects SSH (`ssh://`, SCP-style `user@host:path`, which cannot enforce SSRF DNS validation
- * and are blocked by `-c core.sshCommand=false` / `-c protocol.allow=never`), embedded
- * `user[:pass]@` credentials, local filesystem paths, `file://`, `ext::`, `fd::`, arbitrary
- * `helper::` remote helpers, plaintext `http://`, loopback, RFC1918, link-local, and cloud
- * metadata hosts via `@goodvibes/sandbox`'s `isRestrictedHost`.
- */
-function parseAllowedForgeRemoteUrl(
-  rawUrl: string,
-  allowedCustomHost?: string,
-): ParsedForgeRemoteUrl | null {
-  const trimmed = rawUrl.trim();
-  if (
-    !trimmed
-    || trimmed.length > MAX_FORGE_REMOTE_URL_LENGTH
-    || trimmed.startsWith('-')
-    || /[\x00-\x20\x7f]/.test(trimmed)
-  ) {
-    return null;
-  }
-  if (/^[A-Za-z0-9+.-]+::/i.test(trimmed)) {
-    return null;
-  }
-  const isPermittedHost = (host: string): boolean => {
-    const cleanHost = canonicalizeGitHubHost(host);
-    if (!cleanHost) return false;
-    if (allowedCustomHost !== undefined && cleanHost === allowedCustomHost) {
-      return true;
-    }
-    return !isRestrictedHost(cleanHost);
-  };
-  if (!/^https:\/\//i.test(trimmed)) {
-    return null;
-  }
-  // Reject characters that create JS WHATWG URL vs libcurl parser differentials
-  // (backslashes rewritten to `/`, userinfo `@`, query `?`, fragment `#`).
-  if (/[\\@?#]/.test(trimmed)) {
-    return null;
-  }
-  const afterScheme = trimmed.slice('https://'.length);
-  const slashIdx = afterScheme.indexOf('/');
-  const rawAuthority = slashIdx === -1 ? afterScheme : afterScheme.slice(0, slashIdx);
-  if (!rawAuthority || rawAuthority.includes('%')) {
-    return null;
-  }
-  let rawHost: string;
-  let rawPort: string | undefined;
-  if (rawAuthority.startsWith('[')) {
-    const closeIdx = rawAuthority.indexOf(']');
-    if (closeIdx === -1) return null;
-    rawHost = rawAuthority.slice(0, closeIdx + 1);
-    const rest = rawAuthority.slice(closeIdx + 1);
-    if (rest.length > 0) {
-      if (!rest.startsWith(':')) return null;
-      rawPort = rest.slice(1);
-    }
-  } else {
-    const firstColon = rawAuthority.indexOf(':');
-    if (firstColon === -1) {
-      rawHost = rawAuthority;
-    } else {
-      if (rawAuthority.indexOf(':', firstColon + 1) !== -1) return null;
-      rawHost = rawAuthority.slice(0, firstColon);
-      rawPort = rawAuthority.slice(firstColon + 1);
-    }
-  }
-  if (!rawHost) {
-    return null;
-  }
-  if (rawPort !== undefined) {
-    if (!/^[1-9]\d{0,4}$/.test(rawPort)) {
-      return null;
-    }
-    const portNum = Number.parseInt(rawPort, 10);
-    if (portNum < 1 || portNum > 65535) {
-      return null;
-    }
-  }
-  try {
-    const parsed = new URL(trimmed);
-    const expectedPort = parsed.port || '443';
-    if (
-      parsed.protocol !== 'https:'
-      || !parsed.hostname
-      || parsed.hostname.endsWith('.')
-      || parsed.username.length > 0
-      || parsed.password.length > 0
-      || parsed.search.length > 0
-      || parsed.hash.length > 0
-      || rawHost.toLowerCase() !== parsed.hostname.toLowerCase()
-      || (rawPort !== undefined && rawPort !== expectedPort)
-      || !isPermittedHost(parsed.hostname)
-    ) {
-      return null;
-    }
-    return {
-      kind: 'https',
-      host: parsed.hostname,
-      port: expectedPort,
-      origin: `${parsed.protocol}//${parsed.host}`,
-    };
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -778,15 +664,18 @@ export class GitHubForgeService {
     const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
     const safeRemote = safeGitRemoteName(remote);
     const safeBranch = branch !== undefined ? safeGitBranchName(branch) : undefined;
+    const { stop } = this.options;
+    const c: VcsContainmentOptions = { ...this.containment, signal: stop };
     // Verify ALL effective push URLs (`--push --all`) for `safeRemote` so repo-local `pushurl`
-    // overrides cannot redirect `git push` to local paths, `file://`, `ext::`, `fd::`, SSH,
+    // overrides cannot redirect `git push` to local paths, `file://`, `ext::`, `fd::`,
     // embedded-credential URLs, or internal/metadata hosts. Fail closed on output truncation.
     const remoteUrlRes = await execHardenedGit(
       safeCwd,
       ['remote', 'get-url', '--push', '--all', '--', safeRemote],
-      // As for the push, so that settings of the repository that can't count are named before a name is looked up.
-      { ...this.containment, maxOutputBytes: MAX_REMOTE_URL_LIST_BYTES, allowHttps: true },
+      // With the other names of the person for servers, as for the push.
+      { ...c, maxOutputBytes: MAX_REMOTE_URL_LIST_BYTES, allowSsh: true },
     );
+    stop?.throwIfAborted();
     if (remoteUrlRes.truncated) {
       throw new Error(`Refused git push: remote URL listing for "${safeRemote}" exceeded output limit and was truncated`);
     }
@@ -804,47 +693,66 @@ export class GitHubForgeService {
       throw new Error(`Refused git push: remote "${safeRemote}" has too many push URLs (${configuredUrls.length} > ${MAX_FORGE_PUSH_URLS})`);
     }
     const { ownHost } = this.given ?? serverInForce(this.savedKeys, process.env).server;
+    const secrets = this.secretValues();
+    const failed = (why: string): Error => new Error(`git push failed: ${redactKnownValues(why, secrets)}`);
+    const inWords = (err: unknown): never => {
+      stop?.throwIfAborted();
+      throw failed(err instanceof Error ? err.message : String(err));
+    };
+    const remotes = configuredUrls.map((written) => ({ written, address: readPushAddress(written, safeRemote) }));
+    const allowHttps = remotes.some(({ address }) => address.kind !== 'ssh');
+    // Settings of the repository that can't count are named before a name is looked up.
+    if (allowHttps) buildHardenedGitArgs(safeCwd, [], { allowHttpsProtocol: true });
+    const isTrusted = isTrustedRepository(safeCwd);
+    const entered = new Set([ownHost, ...Object.values(this.options.forgeAddresses?.() ?? {}).map((one) => (one && URL.canParse(one) ? plainHost(new URL(one).hostname) : undefined))]);
+    const find = (kind: PushAddress['kind'], host: string, port: string, isByOther: boolean): Promise<readonly string[]> =>
+      findServer(safeRemote, kind, host, port, { mayBePrivate: isTrusted || entered.has(plainHost(host)), isByOther, dnsLookupFn: this.dnsLookupFn, signal: stop });
     const pinnedByHostPort = new Map<string, string>();
+    const portOf = ({ host, port }: { readonly host: string; readonly port: string }): string => `${plainHost(host)}:${port}`;
+    const overHttp = new Set(remotes.flatMap(({ address }) => (address.kind === 'http' ? [portOf(address)] : [])));
     // A proxy looks the names up itself, and behind one they may not be known here.
-    const allowUnresolvedDns = everyGitSetting(safeCwd).some(({ key, value }) => /^(?:http|remote)\.(?:[^]*\.)?proxy$/.test(key) && value);
-    for (const configuredUrl of configuredUrls) {
-      const parsedRemote = parseAllowedForgeRemoteUrl(configuredUrl, ownHost);
-      if (!parsedRemote) {
-        throw new Error(`Refused unsafe git remote protocol or host for "${safeRemote}"`);
+    const isByProxy = everyGitSetting(safeCwd).some(({ key, value }) => /^(?:http|remote)\.(?:[^]*\.)?proxy$/.test(key) && value);
+    for (const { written, address } of remotes) {
+      if (address.kind === 'ssh') {
+        // SSH refuses any other server than the one whose key the person has accepted for this name, so it needs no address from here.
+        const { host, port, isByOther, folder } = await placeOfSshRemote(safeCwd, written, stop).catch(inWords);
+        if (folder !== undefined) throw refusesFolder(safeRemote, ', because SSH leads back here');
+        await find('ssh', host, port, isByOther);
+        continue;
       }
-      const canonicalRemoteHost = canonicalizeGitHubHost(parsedRemote.host);
-      const hostPortKey = `${canonicalRemoteHost}:${parsedRemote.port}`;
+      const hostPortKey = portOf(address);
       if (pinnedByHostPort.has(hostPortKey)) {
         continue;
       }
-      const dest =
-        ownHost !== undefined && canonicalRemoteHost === ownHost
-          ? await resolveSafeServiceDestination(parsedRemote.origin, `git remote "${safeRemote}"`, {
-              dnsLookupFn: this.dnsLookupFn, allowUnresolvedDns,
-            })
-          : await resolveSafePublicDestination(parsedRemote.origin, this.dnsLookupFn, { requireHttps: true, allowUnresolvedDns });
-      const pin = dest.addresses.length > 0 ? formatPinnedCurloptResolve(parsedRemote.host, parsedRemote.port, dest.addresses) : null;
+      // Git gets one list of addresses for a port, also when two remotes go there in different ways.
+      const addresses = await find(overHttp.has(hostPortKey) ? 'http' : 'https', address.host, address.port, isByProxy);
+      const pin = addresses.length > 0 ? formatPinnedCurloptResolve(address.host, address.port, addresses) : null;
       if (pin !== null) {
         pinnedByHostPort.set(hostPortKey, pin);
       }
     }
     let targetBranch = safeBranch;
     if (targetBranch === undefined) {
-      const headRefRes = await execHardenedGit(safeCwd, ['symbolic-ref', '--quiet', 'HEAD'], this.containment);
+      const headRefRes = await execHardenedGit(safeCwd, ['symbolic-ref', '--quiet', 'HEAD'], c);
       if (headRefRes.exitCode !== 0 || headRefRes.truncated || !headRefRes.stdout.trim()) {
         throw new Error('Cannot push detached HEAD without an explicit branch name');
       }
       targetBranch = safeGitBranchName(headRefRes.stdout.trim().replace(/^refs\/heads\//, ''));
     }
-    const secrets = this.secretValues();
-    const commit = await sendLfsFiles(safeCwd, { remote: safeRemote, branch: targetBranch, addresses: configuredUrls }, this.containment).catch((err: unknown) => {
-      throw new Error(`git push failed: ${redactKnownValues(err instanceof Error ? err.message : String(err), secrets)}`);
-    });
+    const commit = await sendLfsFiles(safeCwd, { remote: safeRemote, branch: targetBranch, addresses: configuredUrls }, c).catch(inWords);
+    stop?.throwIfAborted();
     const refspec = `${commit ?? `refs/heads/${targetBranch}`}:refs/heads/${targetBranch}`;
-    const args = [...pinnedAddresses(pinnedByHostPort.values()), 'push', '--no-verify', '--no-force', '--no-mirror', '--no-follow-tags', '--no-signed', '--', safeRemote, refspec];
-    const res = await execHardenedGit(safeCwd, args, { ...this.containment, allowHttps: true, signInTo: configuredUrls });
+    const allowSsh = remotes.some(({ address }) => address.kind === 'ssh');
+    // The settings of the repository can name another program for the server to start, and Git takes the first one that it finds there.
+    const onServer = allowSsh ? ['--receive-pack=git-receive-pack'] : [];
+    const args = [
+      ...pinnedAddresses(pinnedByHostPort.values()), 'push', '--no-verify', '--no-force', '--no-mirror', '--no-follow-tags', '--no-signed', ...onServer, '--', safeRemote, refspec,
+    ];
+    const res = await execHardenedGit(safeCwd, args, { ...c, allowHttps, allowHttp: overHttp.size > 0, allowSsh, signInTo: configuredUrls });
     if (res.exitCode !== 0) {
-      throw new Error(`git push failed: ${redactKnownValues(res.stderr || res.stdout, secrets)}`);
+      stop?.throwIfAborted();
+      if (/^fatal: transport '' not allowed$/m.test(res.stderr)) throw startsProgram(safeRemote);
+      throw failed(res.stderr || res.stdout);
     }
     return { ok: true, output: redactKnownValues(res.stdout || res.stderr, secrets) };
   }
@@ -1254,8 +1162,8 @@ export function createForgeGitHubModule(service = new GitHubForgeService()): Goo
         riskClass: 'network',
         description: 'Push a local Git branch to a remote',
         inputSchema: z.object({ cwd: z.string().min(1), remote: z.string().min(1).optional(), branch: z.string().min(1).optional() }),
-        handler: async (p) => {
-          await service.push(p.cwd, p.remote ?? 'origin', p.branch);
+        handler: async (p, call) => {
+          await service.until(call?.signal).push(p.cwd, p.remote ?? 'origin', p.branch);
           return { ok: true };
         },
       });

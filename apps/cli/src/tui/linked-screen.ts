@@ -32,13 +32,16 @@ type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
 
 const atMost = ({ modeCeiling }: LinkedComputer): string => `at most ${linkLevelName(modeCeiling)}`;
 
+/** The page of a link that was ended meanwhile, also in another window. */
+const ended = (title: string): View => ({ title, lines: [{ text: WORDS.ended, isWarning: true }], rows: [] });
+
 class LinkedScreen extends PagesScreen<Page> {
   readonly name = 'Linked Computers';
   private links: readonly LinkedComputer[] | undefined;
   private problem: string | undefined;
   private typed: TypedLink = NO_LINK;
   /** The one that is to be entered on the other computer; the service doesn't show it again. */
-  private made: { readonly label: string; readonly text: string } | undefined;
+  private made: { readonly id: string; readonly label: string; readonly text: string } | undefined;
   /** Counts the readings; the newest is shown. */
   private turn = 0;
 
@@ -56,7 +59,7 @@ class LinkedScreen extends PagesScreen<Page> {
   }
 
   override onChanges(kind?: ChangeKind): void {
-    if (kind === undefined) void this.load();
+    if (kind === undefined || kind === 'linkedComputers') void this.load();
   }
 
   protected override isFilledIn({ at }: Page): boolean {
@@ -92,6 +95,10 @@ class LinkedScreen extends PagesScreen<Page> {
     if (!this.isOver() && pages > 0) this.back(pages);
   }
 
+  private isEnded(linkId: string): boolean {
+    return this.links !== undefined && !this.links.some(({ id }) => id === linkId);
+  }
+
   protected view(page: Page): View {
     switch (page.at) {
       case 'links': return this.linksView();
@@ -99,13 +106,13 @@ class LinkedScreen extends PagesScreen<Page> {
       case 'level': return this.levelView();
       case 'token': return this.tokenView();
       case 'link': return this.linkView(page.link);
-      case 'end': return askFirst({
+      case 'end': return this.isEnded(page.link.id) ? ended(page.link.label) : askFirst({
         title: `End the link to ${page.link.label}?`,
         about: WORDS.aboutEnding,
         label: 'End it',
         back: () => this.back(),
         act: () => this.change('Ending it', async () => {
-          const said = await endLink(this.call, page.link);
+          const { said } = await endLink(this.call, page.link);
           this.toLinks();
           return said;
         }),
@@ -131,7 +138,7 @@ class LinkedScreen extends PagesScreen<Page> {
   }
 
   private linkView(link: LinkedComputer): View {
-    if (this.links && !this.links.some(({ id }) => id === link.id)) return { title: link.label, lines: [{ text: 'This link is ended.', isWarning: true }], rows: [] };
+    if (this.isEnded(link.id)) return ended(link.label);
     return {
       title: link.label,
       lines: [{ text: link.url }, { text: `${WORDS.level} ${linkLevelName(link.modeCeiling)}.` }],
@@ -211,8 +218,11 @@ class LinkedScreen extends PagesScreen<Page> {
       return;
     }
     this.change('Linking it', async () => {
-      const { token, said } = await linkComputer(this.call, typed);
-      this.made = { label: typed.label.trim(), text: token };
+      const { link, token, said } = await linkComputer(this.call, typed);
+      this.keepingRows(() => {
+        this.links = this.links && [link, ...this.links.filter(({ id }) => id !== link.id)];
+        this.made = { id: link.id, label: link.label, text: token };
+      });
       if (this.typed === typed) this.typed = NO_LINK;
       this.toLinks();
       if (!this.isOver()) this.open({ at: 'token' });
@@ -223,8 +233,10 @@ class LinkedScreen extends PagesScreen<Page> {
   private tokenView(): View {
     const { made } = this;
     if (!made) return { title: 'Token', lines: [], rows: [] };
+    const title = `Token for ${made.label}`;
+    if (this.isEnded(made.id)) return ended(title);
     return {
-      title: `Token for ${made.label}`,
+      title,
       lines: [{ text: aboutOwnToken(made.label) }],
       written: made,
       rows: [{ id: 'copy', label: 'Copy it', run: () => copyText(this.tui, made.text, 'the token', (notice) => this.say(notice)) }],

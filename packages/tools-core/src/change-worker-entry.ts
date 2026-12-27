@@ -2,7 +2,7 @@
 import type { WebPageText } from '@goodvibes/documents/html-text';
 import { doAtOnce } from '@goodvibes/sandbox';
 import { changeBytes, restoreBytes, type ChangedFile, type FileChange, type RestoredFile } from './changed-bytes.ts';
-import type { EditSite } from './edit-match.ts';
+import type { EditSite, SiteDecision } from './edit-match.ts';
 import { pageText, type PageBytes } from './page-text.ts';
 import type { KeptChange } from './undo-change.ts';
 
@@ -21,9 +21,9 @@ export type ChangeAnswer =
   | { readonly read: WebPageText }
   | { readonly problem: string };
 
-/** Whether the decision model is sure of the place that was asked about. */
+/** Whether the decision model is sure of the place that was asked about, or why it did not say. */
 export interface SiteAnswer {
-  readonly isIntended: boolean;
+  readonly isIntended: SiteDecision;
 }
 
 declare const self: {
@@ -31,8 +31,8 @@ declare const self: {
   postMessage(answer: ChangeAnswer, handedOver?: readonly ArrayBuffer[]): void;
 };
 
-let decided: ((isIntended: boolean) => void) | undefined;
-const ask = (site: EditSite): Promise<boolean> => new Promise((resolve) => {
+let decided: ((isIntended: SiteDecision) => void) | undefined;
+const ask = (site: EditSite): Promise<SiteDecision> => new Promise((resolve) => {
   decided = resolve;
   self.postMessage({ asked: site });
 });

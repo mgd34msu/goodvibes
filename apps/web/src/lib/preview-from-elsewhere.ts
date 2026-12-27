@@ -21,12 +21,14 @@ export interface PreviewWay {
   readonly at: string;
   /** For a port of the app: takes what comes there to `pipe`. */
   readonly carry?: ((pipe: string) => void) | undefined;
+  /** Asks at the preview in place of the browser, which can't: false when the key is no longer good. */
+  readonly ask?: ((opened: OpenedPreview) => Promise<boolean>) | undefined;
 }
 
 /** Without a firewall in between an answer comes at once. One that drops the question never says so. */
 const ANSWER_WITHIN_MS = 8_000;
 /** The page that reports back does so before it is loaded. Another one in its place is loaded too, and reports nothing. */
-const REPORT_WITHIN_MS = 1_500;
+export const REPORT_WITHIN_MS = 1_500;
 /** The page there that only comes once Cloudflare lets this browser through. */
 const HERE_PATH = '/.goodvibes/here';
 
@@ -76,7 +78,7 @@ async function getsThrough(address: string, signal: AbortSignal): Promise<boolea
 }
 
 /** Whether there is anything at the address, even if it is only Cloudflare that asks who comes. */
-const isAnswered = (address: string, signal: AbortSignal): Promise<boolean> =>
+export const isAnswered = (address: string, signal: AbortSignal): Promise<boolean> =>
   fetch(address + HERE_PATH, { mode: 'no-cors', credentials: 'include', cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(ANSWER_WITHIN_MS)]) })
     .then(() => true, () => false);
 
@@ -112,7 +114,7 @@ async function isLetIn(opened: OpenedPreview, isAsking: boolean, signal: AbortSi
  * for another attempt and still nothing answers at a name, GoodVibes looks what became of it.
  */
 export async function letIn(
-  client: GoodVibesClient, from: Pick<GoodVibesClient, 'call'>, server: string, { at, carry }: PreviewWay,
+  client: GoodVibesClient, from: Pick<GoodVibesClient, 'call'>, server: string, { at, carry, ask }: PreviewWay,
   failed: PreviewNotReachedError | undefined, isPressed: boolean, signal: AbortSignal,
 ): Promise<OpenedPreview> {
   const all = known.get(client) ?? new Map<string, OpenedPreview>();
@@ -121,7 +123,7 @@ export async function letIn(
   const before = all.get(name);
   const isAt = async (opened: OpenedPreview): Promise<boolean> => {
     if (opened.pipe !== undefined) carry?.(opened.pipe);
-    return await isLetIn(opened, isAsking, signal);
+    return await (ask ? ask(opened) : isLetIn(opened, isAsking, signal));
   };
   let isAsking = failed instanceof CloudflareAsksError && !isPressed;
   // After GoodVibes was started again nothing listens there before it is asked.

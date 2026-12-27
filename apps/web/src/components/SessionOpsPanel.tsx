@@ -25,7 +25,7 @@ const TABS = [
 
 export function SessionOpsPanel({ client, state, activeSessionId, onSelectSession, onNotify }: {
   readonly client: GoodVibesClient | null;
-  readonly state: Pick<ClientRuntimeState, 'connection' | 'rights' | 'sessions' | 'suspendedBySession' | 'lastSignalBySession' | 'roomChanges'>;
+  readonly state: Pick<ClientRuntimeState, 'connection' | 'rights' | 'sessions' | 'suspendedBySession' | 'lastSignalBySession' | 'listChanges' | 'roomChanges'>;
   readonly activeSessionId?: string | undefined;
   readonly onSelectSession?: ((sessionId: string) => void) | undefined;
   readonly onNotify: Notify;
@@ -59,7 +59,7 @@ export function SessionOpsPanel({ client, state, activeSessionId, onSelectSessio
             {session.driverId === 'native' && <ContextEdits {...all} session={session} />}
           </Tab>
           <Tab id="branches" shown={tab}><ChatBranches {...all} session={session} /></Tab>
-          <Tab id="move" shown={tab}><ChatMove {...all} session={session} /></Tab>
+          <Tab id="move" shown={tab}><ChatMove {...all} changes={state.listChanges?.linkedComputers} session={session} /></Tab>
           <Tab id="links" shown={tab}><ShareLinks {...all} session={session} /></Tab>
         </div>
       )}

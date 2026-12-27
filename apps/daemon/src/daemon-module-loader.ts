@@ -3,6 +3,7 @@ import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import { reminderText } from '@goodvibes/client-runtime';
 import {
+  BANK_ASKS_TITLE,
   defineModule,
   noSuchChat,
   notAllowed,
@@ -507,19 +508,24 @@ export function populateOptInCatalog(deps: {
     deleteSessionProvenance,
   } = deps;
 
-  /** The run of a workflow whose step a session works on. */
+  /** The run of a workflow whose step a session works on, also as an agent that was started there. */
   const workflowRunOf = (sessionId: string): string | undefined => {
     if (live.daemonStopped || sink.isClosed()) return undefined;
-    const trimmed = sessionId.trim();
-    if (!trimmed) return undefined;
     try {
-      const row = sink.db.query<{ run_id: string }, [string]>(
+      const runOf = sink.db.query<{ run_id: string }, [string]>(
         'SELECT run_id FROM daemon_workflow_run_sessions WHERE session_id = ? ORDER BY created_at DESC LIMIT 1',
-      ).get(trimmed);
-      return row?.run_id?.trim() || undefined;
-    } catch {
-      return undefined;
-    }
+      );
+      const seen = new Set<string>();
+      let at: string | undefined = sessionId.trim();
+      while (at && !seen.has(at)) {
+        const runId = runOf.get(at)?.run_id.trim();
+        if (runId) return runId;
+        seen.add(at);
+        // A chat that was branched off names the one it came from too, and doesn't work for it.
+        at = delegationDepth.has(at) ? sink.getSession(at)?.parentSessionId : undefined;
+      }
+    } catch { /* the database is closed, because GoodVibes ends */ }
+    return undefined;
   };
 
   const messageSharing = daemonCtx.clusterBridges?.messages;
@@ -603,6 +609,16 @@ export function populateOptInCatalog(deps: {
       started: () => daemonCtx.whenToolsReady([]),
       isOtherMachineWaiting: async () => await messageSharing?.isReplyAwaitedElsewhere() === true,
       changed: () => { auth.broadcastCustomEvent({ type: 'purchases.updated' }, { adminOnly: true }); },
+      tellOfBank: (bankAsks) => {
+        auth.broadcastCustomEvent({ type: 'purchases.updated', bankAsks }, { adminOnly: true });
+        channelBridge.dispatchScopedPush({
+          title: BANK_ASKS_TITLE,
+          body: bankAsks.text,
+          data: { kind: 'needs-input', sessionId: bankAsks.sessionId },
+          about: `bank:${bankAsks.windowId}`,
+          requiredAnyScopes: ['admin'],
+        });
+      },
     }),
     onScheduleDue: channelBridge.handleScheduleDue,
     getTimeZone: () => live.ownerProfileStore?.get()?.timezone,
@@ -1152,7 +1168,8 @@ export function populateOptInCatalog(deps: {
     },
     onChannelMessagesLeftOut: (channelId, text) => channelBridge.noteInChannelSession(channelId, text),
     isMessageInSession: (messageId) => channelBridge.isInSession(messageId),
-    isNeverRun: (cmd, wsRoot) => policy.checkNeverRun(cmd, wsRoot),
+    isNeverRun: (command, workspaceRoot, stop) => policy.checkNeverRunAside(command, workspaceRoot, stop),
+    isProgramNeverRun: (path) => policy.checkNeverRun(path) !== undefined,
     runsWithoutAsking: (sessionId) => policy.runsLikeMax(engine.permissionModeOf(sessionId))
       && !(sessionId && engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other'),
   })) {
@@ -1451,7 +1468,11 @@ export async function registerCoreAndBuiltinModules(deps: {
       () => true,
     ),
   );
-  await registry.register(createPreviewModule(preview, (asked) => previewGates.open(asked, requestLoginStorage.getStore())));
+  await registry.register(createPreviewModule(preview, {
+    open: (asked) => previewGates.open(asked, requestLoginStorage.getStore()),
+    openPlace: (asked) => previewGates.openPlace(asked, requestLoginStorage.getStore()),
+    openHere: () => previewGates.openHere(),
+  }));
   const rawFleetModule = createFleetModule(fleet, {
     resolveReadFilter: () => {
       const caller = requestPrincipalStorage.getStore();

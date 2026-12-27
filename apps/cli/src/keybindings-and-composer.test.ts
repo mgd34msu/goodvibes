@@ -380,7 +380,7 @@ describe('keybindings and composer', () => {
     const expectedEndCol = plainComposerRow.indexOf(buf.getDisplayText()) + buf.getDisplayText().length;
     expect(frame.cursor.col).toBe(1 + expectedEndCol); // 1-based terminal column
 
-    // 3b. A name with escape sequences never comes into the list of files
+    // 3b. A file with escape sequences in its name can be chosen, and none of them comes to the terminal
     const session = makeFakeSession('sess-atfile');
     const harness = makeHarnessClient(
       {
@@ -428,8 +428,7 @@ describe('keybindings and composer', () => {
     ctrl!.feedInput('@zfile\t');
     for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
     const frameText = ctrl!.getLastFrame()!.rows.join('\n');
-    expect(frameText).toContain('@zfile-plain.txt');
-    expect(frameText).not.toContain('red');
+    expect(frameText).toContain('@"zfile-\\u001b[31mred\\u001b[0m.txt"');
     expect(frameText).not.toContain('\x1b[31m');
 
     ctrl!.exit();

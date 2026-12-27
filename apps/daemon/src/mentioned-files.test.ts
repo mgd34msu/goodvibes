@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { outputInMessage, sentParts, withOtherText } from '@goodvibes/contracts';
+import { mentionOf, outputInMessage, sentParts, withOtherText } from '@goodvibes/contracts';
 import { withMentionedFiles, type MentionedFilesOptions, type MessageToSend } from './mentioned-files.ts';
 
 let root: string;
@@ -31,14 +31,15 @@ const shown = (content: string): Record<string, string> =>
   Object.fromEntries(sentParts(content).files.map(({ name, isCut, missing }) => [name, missing ?? (isCut ? 'cut' : 'whole')]));
 
 test('sends the files along that a message names, however they are called and however many there are', async () => {
-  for (const name of ['my notes.md', 'docs/übersicht.md', "docs/it's.md"]) writeFileSync(join(folder, name), `in ${name}`);
+  const odd = ['docs/a "b" c.md', '"d.md', 'e\\f.md', 'docs/g \\"h.md', 'i\nj.md'];
+  for (const name of ['my notes.md', 'docs/übersicht.md', "docs/it's.md", ...odd]) writeFileSync(join(folder, name), `in ${name}`);
   const many = Array.from({ length: 20 }, (_, i) => `part-${i}.md`);
   for (const name of many) writeFileSync(join(folder, name), 'x');
 
-  const text = `see @"my notes.md", (@docs/übersicht.md) @docs/it's.md, a@mail.example and @nobody ${many.map((name) => `@${name}`).join(' ')}`;
+  const text = `see @"my notes.md", (@docs/übersicht.md) @docs/it's.md, a@mail.example and @nobody ${[...odd, ...many].map((name) => `@${mentionOf(name)}`).join(' ')}`;
   const sent = await send(text);
   expect(sentParts(sent).text).toBe(text);
-  expect(Object.keys(shown(sent))).toEqual(['my notes.md', 'docs/übersicht.md', "docs/it's.md", ...many]);
+  expect(Object.keys(shown(sent))).toEqual(['my notes.md', 'docs/übersicht.md', "docs/it's.md", ...odd, ...many]);
   expect(sent).toContain('in docs/übersicht.md');
 });
 

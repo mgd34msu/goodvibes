@@ -318,8 +318,8 @@ export class SessionEngine {
     readonly startedAt: number;
   }>();
   private readonly stops = new Map<string, number>();
-  /** Turns being stopped for a message that was steered into them. */
-  private readonly steeredTurns = new Set<string>();
+  /** The turns that are being stopped for messages, with the ids of these messages. */
+  private readonly steeredTurns = new Map<string, readonly string[]>();
   private readonly pausedTurns: PausedTurns;
   private readonly outboxHandlers = new Map<
     string,
@@ -1071,7 +1071,8 @@ export class SessionEngine {
     this.sink.enqueueQueuedMessage(item, attachments);
     const pausedTurn = this.pausedTurns.get(sessionId);
     if (pausedTurn) this.pausedTurns.set(sessionId, { ...pausedTurn, instructionId: item.id });
-    if (session.activeTurnId) this.steeredTurns.add(session.activeTurnId);
+    const { activeTurnId } = session;
+    if (activeTurnId) this.steeredTurns.set(activeTurnId, [...this.steeredTurns.get(activeTurnId) ?? [], item.id]);
     this.interruptTurn(sessionId);
     return { messageId: item.id, steered: true };
   }
@@ -1130,7 +1131,13 @@ export class SessionEngine {
   /** Whether what the running turn of a session does is only interrupted: for a message, or by a pause. */
   isTurnInterrupted(sessionId: string): boolean {
     const turnId = this.sink.getSession(sessionId)?.activeTurnId;
-    return turnId ? this.steeredTurns.has(turnId) || this.pausedTurns.has(sessionId, turnId) : false;
+    return turnId ? this.isStoppedForMessage(sessionId, turnId) || this.pausedTurns.has(sessionId, turnId) : false;
+  }
+
+  /** Whether the session goes on with a message that this turn is stopped for: until it is deleted, it waits in the queue. */
+  private isStoppedForMessage(sessionId: string, turnId: string): boolean {
+    const messages = this.steeredTurns.get(turnId);
+    return messages !== undefined && this.sink.listQueued(sessionId).some(({ id }) => messages.includes(id));
   }
 
   /**
@@ -1705,7 +1712,8 @@ export class SessionEngine {
     this.denyPendingApprovalsForTurn(sessionId, turnId, STOPPED_BEFORE_ANSWER);
     this.clearToolMetaForTurn(sessionId, turnId);
     const isPaused = this.pausedTurns.has(sessionId, turnId);
-    const isSteered = this.steeredTurns.delete(turnId) && !isPaused && !this.isSessionPaused?.(sessionId) && !this.isSessionTerminated?.(sessionId);
+    const isSteered = this.isStoppedForMessage(sessionId, turnId) && !isPaused && !this.isSessionPaused?.(sessionId) && !this.isSessionTerminated?.(sessionId);
+    this.steeredTurns.delete(turnId);
     const cutOffFor = isPaused ? 'pause' : isSteered ? 'message' : undefined;
     if (this.isSupersededTurn(sessionId, turnId)) return;
     const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'idle', true);
@@ -2400,6 +2408,8 @@ export class SessionEngine {
       readonly upToMessageId?: string | null | undefined;
       readonly worktreePath?: string | undefined;
       readonly branchName?: string | undefined;
+      /** Then there is no copy, and what was stored for it is deleted. */
+      readonly stop?: AbortSignal | undefined;
     },
   ): Promise<SessionRecord> {
     const { sink } = this;
@@ -2458,7 +2468,8 @@ export class SessionEngine {
       await sink.chatChanges.store(forked.id, copied, (function* () {
         yield* copyTurns(sink.db, sourceSessionId, forked.id, ofTurns, idMap);
         for (const note of notes) yield sink.storeNote(note);
-      })());
+      })(), options?.stop);
+      options?.stop?.throwIfAborted();
       if (!sink.getSession(sourceSessionId)) throw noSuchChat();
       const overrides = this.getSessionOverrides(sourceSessionId);
       sink.importSessions({ sessions: [{ session: forked }] }, () => {

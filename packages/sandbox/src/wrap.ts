@@ -1703,6 +1703,7 @@ export function wrapContainedCommand(
         ownHome,
         before: start,
         isSessionTmp,
+        sessionFolder,
         readOnlyCwd: options.readOnlyCwd,
         homeDir: rawHome,
         ownProgram,

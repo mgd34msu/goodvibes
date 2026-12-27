@@ -59,7 +59,7 @@ const argv = rest.slice(Number(count));
 const plain = (text) => (text.includes("\\") ? text.replace(/\\(.)/g, (_, char) => (char === "n" ? "\n" : char)) : text);
 const written = (text) => text.replace(/[\\\n]/g, (char) => (char === "\n" ? "\\n" : "\\\\"));
 
-let [every, scope, hasRight, databases, shared, memoryFolder, names, takenAt, tmux, startsIn, cover, session, hasLauncher] = [(1 << 13) - 1, 0n, false, null];
+let [every, scope, hasRight, databases, shared, memoryFolder, names, takenAt, tmux, startsIn, cover, session, hasLauncher, forBun] = [(1 << 13) - 1, 0n, false, null];
 const covered = new Set();
 const [rules, held, outer, pools, gits] = [[], [], [], [], []];
 const WITHOUT_LINKS = /${HAS_NO_RIGHT_TO_LINKS}/;
@@ -110,6 +110,8 @@ for (const [kind, value] of readLines(rest.slice(0, Number(count)).join(""))) {
   else if (kind === "session") session = value;
   else if (kind === "launcher") hasLauncher = true;
   else if (kind === "set") env.set(value.slice(0, value.indexOf("=")), value.slice(value.indexOf("=") + 1));
+  else if (kind === "preload") env.set("LD_PRELOAD", (env.get("LD_PRELOAD") ? env.get("LD_PRELOAD") + ":" : "") + value);
+  else if (kind === "for-bun") forBun = value;
   else if (kind === "tmpdir") { for (const name of ["TMPDIR", "TEMP", "TMP"]) if (/^(\/tmp|\/private\/tmp|\/var\/tmp|)$/.test(env.get(name) ?? "")) env.set(name, value); }
   else rules.push([kind, value]);
 }
@@ -197,6 +199,8 @@ const giveRights = (sayTo, stores, own) => {
     call("close", open);
   }
   if (env.has("PATH")) env.set("PATH", env.get("PATH").split(":").filter((folder) => isOfUse(folder, has, holds)).join(":"));
+  // None comes first where there is no Bun.
+  if (forBun && env.get("PATH")?.split(":").some((folder) => lstat(folder + "/bun"))) env.set("PATH", forBun + ":" + env.get("PATH"));
   return [set, taken];
 };
 ${BUN_WITHOUT_RING_CHANGES}

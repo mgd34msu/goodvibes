@@ -11,8 +11,9 @@ import { ONLY_NAMED, CommandAccess } from './git-access.ts';
 import { ONLY_WHERE_TRUSTED } from './git-as-person.ts';
 import { inBytes, lineFor } from './git-identity.ts';
 import { answerForServer, FILES_HOST } from './git-over-http.ts';
-import { answerForSsh, ASKS_BY, joinSsh, SSH_SCRIPT } from './git-over-ssh.ts';
-import { repositoriesFor, type CommandRepositories } from './git-remotes.ts';
+import { answerForSsh, ASKS_BY, joinSsh, sshScript } from './git-over-ssh.ts';
+import { readServerAddress, repositoriesFor, serverOf, withOtherName, withUsualName, type CommandRepositories } from './git-remotes.ts';
+import { OWN_SSH } from './git-ssh.ts';
 import { Arriving, MAX_HEAD_BYTES } from './held-request.ts';
 import { certificateFor, ownAuthority } from './own-certificate.ts';
 import { BadRequest, CLIENT, headerOf, headText, pausable, readHeaders, write, type HeaderLines } from './passed-on.ts';
@@ -34,6 +35,10 @@ export interface GitServersFor {
   readonly aliases?: ReadonlyArray<readonly [name: string, text: string]> | undefined;
   /** Git is named in it, and nothing else in it needs the proxies of the environment as they are. */
   readonly namesGit: boolean;
+  /** GoodVibes starts it for itself, and not for an agent. */
+  readonly isOwn?: boolean | undefined;
+  /** It also fetches files of Git LFS, from the server that the settings of the repository name for them or from these, whichever that is. */
+  readonly filesAt?: readonly string[] | undefined;
 }
 
 export interface GitServers {
@@ -41,8 +46,12 @@ export interface GitServers {
   readonly folder: string | undefined;
   /** Tells every Git of the command where to ask. */
   readonly addTo: (env: Record<string, string>, wrapped: Pick<WrappedCommand, 'sandboxedWithBwrap' | 'containmentStatus'>) => void;
+  /** After `addTo`: what a Git that sees `folder` where it is has to start for SSH. */
+  readonly ssh: string | undefined;
   /** What is worth telling, after the command has said this. */
   readonly notes: (said: string) => readonly string[];
+  /** Why GoodVibes could not do something for it on a server, and what helps. */
+  readonly reasons: () => readonly string[];
   /** For when the command has ended, or is to end. */
   readonly end: () => void;
 }
@@ -111,9 +120,9 @@ async function passBothWays(client: Socket, arriving: Arriving, there: Socket): 
 /** The command wants to speak to a server over HTTPS. */
 async function openTunnel(client: Socket, arriving: Arriving, target: string, access: CommandAccess): Promise<void> {
   if (!URL.canParse(`https://${target}`)) throw new BadRequest();
-  const server = new URL(`https://${target}`);
+  const server = new URL(withUsualName(`https://${target}`));
   if (server.host !== FILES_HOST && !access.goesTo(server)) return refuse(client, '403 Not for this server');
-  const port = await standInFor(server.hostname.replace(/^\[|\]$/g, ''));
+  const port = await standInFor(new URL(`https://${target}`).hostname.replace(/^\[|\]$|\.$/g, ''));
   const there = createConnection({ host: '127.0.0.1', port });
   there.on('error', () => {});
   await new Promise<void>((resolve, reject) => {
@@ -196,13 +205,19 @@ const PROXIES = ['https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY', 'all_
  * Only the command can read what is in `folder`, which it finds at `at`. The word is in no other place: every program of the person
  * can see the arguments of a process, and on macOS its environment too.
  */
-function tellGit(env: Record<string, string>, { known, submodules, names, hasOwnSsh }: CommandRepositories, { token }: CommandAccess, port: number, folder: string, at: string, { namesGit, aliases = [] }: GitServersFor): void {
+function tellGit(env: Record<string, string>, { known, submodules, names, ownWays, hasOwnSsh }: CommandRepositories, { token, isOwn }: CommandAccess, port: number, folder: string, at: string, { namesGit, aliases = [] }: GitServersFor): void {
   const settings: (readonly [name: string, value: string])[] = aliases.map(([name, value]) => [`alias.${name}`, value]);
   // It would count more than what is said about one server.
   const { GIT_SSL_CAINFO: authority } = env;
   if (authority) settings.push(['http.sslCAInfo', authority]);
   delete env['GIT_SSL_CAINFO'];
-  const servers = known.filter(({ protocol }) => protocol !== 'ssh').map(({ protocol, host }) => `${protocol}://${host}`);
+  const overHttp = [...known, ...submodules()].filter(({ protocol }) => protocol !== 'ssh');
+  const otherFor = (address: string): string => {
+    const place = readServerAddress(address);
+    return place && ownWays.has(serverOf(place)) ? address : withOtherName(address);
+  };
+  const withOther = (address: string): readonly string[] => [...new Set([address, otherFor(address)])];
+  const servers = overHttp.map(serverOf).flatMap(withOther);
   for (const server of new Set([...servers, `https://${FILES_HOST}`])) {
     settings.push(
       [`http.${server}/.proxy`, `http://gv:${token}@127.0.0.1:${port}`],
@@ -212,15 +227,19 @@ function tellGit(env: Record<string, string>, { known, submodules, names, hasOwn
     );
   }
   // Once a server has wanted a sign-in, as in a terminal, Git LFS notes that in the repository, and from then on it doesn't ask without one.
-  for (const { protocol, host, path, isForFiles } of [...known, ...submodules()]) {
-    if (protocol !== 'ssh') settings.push([`lfs.${protocol}://${host}${isForFiles ? path : `${path.replace(/\.git$/, '')}.git/info/lfs`}.access`, 'none']);
+  for (const one of overHttp) {
+    const { path, isForFiles } = one;
+    for (const address of withOther(`${serverOf(one)}${isForFiles ? path : `${path.replace(/\.git$/, '')}.git/info/lfs`}`)) settings.push([`lfs.${address}.access`, 'none']);
+  }
+  for (const begins of new Set(overHttp.flatMap((one) => one.begins ?? []))) {
+    if (otherFor(begins) !== begins) settings.push([`url.${otherFor(begins)}/.insteadOf`, `${begins}/`]);
   }
   // Git would have the programs that keep passwords keep the word of this command too.
   settings.push([`credential.http://127.0.0.1:${port}.helper`, '']);
-  for (const { base, prefix, isForPush } of names) settings.push([`url.${base.replace(/^(https?:\/\/)[^/@]*@/i, '$1')}.${isForPush ? 'pushInsteadOf' : 'insteadOf'}`, prefix]);
+  for (const { base, prefix, isForPush } of names) settings.push([`url.${otherFor(base.replace(/^(https?:\/\/)[^/@]*@/i, '$1'))}.${isForPush ? 'pushInsteadOf' : 'insteadOf'}`, prefix]);
   if (!hasOwnSsh && known.some(({ protocol }) => protocol === 'ssh')) settings.push(['core.sshCommand', `sh ${quote(join(at, 'ssh'))}`], ['ssh.variant', 'ssh']);
   const text = settings.filter(([name, value]) => !/\0/.test(name + value)).map(([name, value]) => lineFor(inBytes(name), inBytes(value))).join('');
-  for (const [name, content] of [['settings', Buffer.from(text, 'latin1')], ['servers.pem', ownAuthority()], ['ssh', SSH_SCRIPT], [ASKS_BY, `${port}\n${token}\n`]] as const) {
+  for (const [name, content] of [['settings', Buffer.from(text, 'latin1')], ['servers.pem', ownAuthority()], ['ssh', sshScript(isOwn)], [ASKS_BY, `${port}\n${token}\n`]] as const) {
     writeFileSync(join(folder, name), content, { flag: 'wx', mode: 0o600 });
   }
   const before = Number(env['GIT_CONFIG_COUNT'] ?? 0) || 0;
@@ -239,18 +258,18 @@ const SSH_FAILED = /^(?:fatal: Could not read from remote repository\.|Host key 
 
 /** For one command, before it starts. Its Git gets nowhere with a sign-in when that fails. */
 export async function openGitServers(what: GitServersFor): Promise<GitServers> {
-  const { folders, mayPush, clones, newSubmodules, namesGit } = what;
+  const { folders, mayPush, clones, newSubmodules, namesGit, filesAt } = what;
   let access: CommandAccess | undefined;
   let found: ReturnType<typeof repositoriesFor>;
   let port = 0;
   let folder: string | undefined;
   try {
-    found = repositoriesFor(folders, clones, newSubmodules);
+    found = repositoriesFor(folders, clones, newSubmodules, filesAt);
     if (typeof found === 'object') {
       port = await start();
       const pushes = mayPush();
       folder = makeWorkFolder();
-      access = new CommandAccess(found, pushes);
+      access = new CommandAccess(found, pushes, what.isOwn);
       accesses.set(access.token, access);
     }
   } catch {
@@ -263,24 +282,27 @@ export async function openGitServers(what: GitServersFor): Promise<GitServers> {
   };
   return {
     folder,
+    ssh: folder === undefined ? undefined : `sh ${quote(join(folder, 'ssh'))}`,
     addTo: (env, { sandboxedWithBwrap, containmentStatus }) => {
       if (!access || folder === undefined || typeof found !== 'object') return;
       if (containmentStatus === 'active') tellGit(env, found, access, port, folder, sandboxedWithBwrap ? GIT_SERVERS_AT : folder, what);
       else end();
     },
-    notes: (said) => {
+    notes: (shown) => {
+      const said = withUsualName(shown);
       const notes = access?.notes(said) ?? [];
       const [, protocol, host] = ASKED.exec(said) ?? [];
       if (notes.length > 0 || (host === undefined && !(namesGit && SSH_FAILED.test(said)))) return notes;
       if (found === 'not trusted') return [ONLY_WHERE_TRUSTED];
       if (typeof found !== 'object') return host === undefined ? [] : [`${ONLY_NAMED} That leaves out ${protocol}${host}.`];
       if (host === undefined) {
-        return found.hasOwnSsh ? ['The settings of this repository say themselves what SSH is to be started with ("core.sshCommand"). A command of an agent can have written that, so GoodVibes only takes it from your own settings, and signs in for no command here. If it is right, put it there too: git config --global core.sshCommand <value>'] : [];
+        return found.hasOwnSsh ? [OWN_SSH] : [];
       }
       return found.known.some((one) => `${one.protocol}://${one.host}` === `${protocol}${host}`)
         ? [`GoodVibes could not sign in to ${protocol}${host} for this command: the settings of this repository, or the command itself, send Git there by another way.`]
         : [`${ONLY_NAMED} That leaves out ${protocol}${host}.`];
     },
+    reasons: () => [...access?.said ?? []],
     end,
   };
 }

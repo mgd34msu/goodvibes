@@ -57,7 +57,7 @@ export const PERL_LANDLOCK = String.raw`# ${HELPER}
 my ($numbers, $filter, $parts) = splice @ARGV, 0, 3;
 my %n;
 { my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }
-my ($itself, $rights, @rules, @held, @above, @pools, $shared, $memory, $names, $names_read, $names_number, $taken, $tmux, $databases, $cover, %covered, $scope, $has_right, $start, @gits, $session, $has_launcher) = ('', (1 << 13) - 1);
+my ($itself, $rights, @rules, @held, @above, @pools, $shared, $memory, $names, $names_read, $names_number, $taken, $tmux, $databases, $cover, %covered, $scope, $has_right, $start, @gits, $session, $has_launcher, $for_bun) = ('', (1 << 13) - 1);
 my $without_links = qr{${HAS_NO_RIGHT_TO_LINKS}};
 my $of_process = qr{${SAID_OF_PROCESS}};
 for (split /\n/, join '', splice @ARGV, 0, $parts) {
@@ -86,6 +86,8 @@ for (split /\n/, join '', splice @ARGV, 0, $parts) {
   elsif ($kind eq 'session') { $session = $value }
   elsif ($kind eq 'launcher') { $has_launcher = 1 }
   elsif ($kind eq 'set') { my ($name, $text) = split /=/, $value, 2; $ENV{$name} = $text }
+  elsif ($kind eq 'preload') { $ENV{LD_PRELOAD} = join ':', grep { $_ ne '' } $ENV{LD_PRELOAD} // '', $value }
+  elsif ($kind eq 'for-bun') { $for_bun = $value }
   elsif ($kind eq 'tmpdir') { for ('TMPDIR', 'TEMP', 'TMP') { $ENV{$_} = $value if ($ENV{$_} // '') =~ m{\A(?:/tmp|/private/tmp|/var/tmp|)\z} } }
   else { push @rules, [$kind, $value] }
 }
@@ -338,6 +340,8 @@ sub rules {
     }
   }
   $ENV{PATH} = join ':', grep { is_of_use($_, \%has, \%holds) } split /:/, $ENV{PATH}, -1 if defined $ENV{PATH};
+  # None comes first where there is no Bun.
+  $ENV{PATH} = "$for_bun:$ENV{PATH}" if defined $for_bun && grep { -f "$_/bun" } split /:/, $ENV{PATH} // '';
   return ($set, @taken);
 }
 # Becomes the command. A launcher takes away all rights itself.
@@ -1503,14 +1507,16 @@ sub now { syscall($n{clock_gettime}, 1, $clock); my ($second, $part) = unpack 'q
  * command changes instead. `trees`: the folder that is `held` is the one with the worktrees of a repository, and this is the
  * name of the command's own, or nothing. `asks`: the Git folder that is `held` has submodules, and this is where to ask about
  * them (see `helper-questions.ts`). `project`: the one that is `held` lies in the project, so that the command can change
- * its permissions. `set`: a variable for the command. `tmpdir`: where the command's temporary files go. `tmux`: a
+ * its permissions. `set`: a variable for the command. `preload`: a library that is loaded into it, after the person's. `for-bun`:
+ * a folder that comes first on `PATH` if there is a Bun. `tmpdir`: where the command's temporary files go. `tmux`: a
  * folder in `/tmp` to be made, for the sockets of tmux. `databases`: a regular expression for the sockets of other programs
  * that can be connected to all the same, also when they come later. `covered`: a closed file with the person's settings for
  * Git. A program that reads it gets `cover` instead. `session`: what the ids of its session's commands begin with (see
- * "started-program.ts"). `launcher`: what is started takes away the rights itself.
+ * "started-program.ts"). `shared`: `/tmp`, where a command has only what its session made. `memory`: the same for the folder
+ * of shared memory. `launcher`: what is started takes away the rights itself.
  */
 export type LandlockEntry = readonly [
-  kind: 'abi' | 'databases' | 'cwd' | 'cover' | 'covered' | 'ro' | 'rw' | 'pipes' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'project' | 'settings' | 'trees' | 'asks' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux' | 'git' | 'session' | 'launcher',
+  kind: 'abi' | 'databases' | 'cwd' | 'cover' | 'covered' | 'ro' | 'rw' | 'pipes' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'project' | 'settings' | 'trees' | 'asks' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'preload' | 'for-bun' | 'tmpdir' | 'tmux' | 'git' | 'session' | 'memory' | 'launcher',
   value: string,
 ];
 

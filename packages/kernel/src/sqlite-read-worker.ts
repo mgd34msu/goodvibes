@@ -473,8 +473,8 @@ export class SqliteReadWorkerClient {
     return resp.result;
   }
 
-  async getSessionDetail(sessionId: string, part?: SessionPart): Promise<SessionDetailSnapshot | undefined> {
-    const resp = await this.dispatch((id) => ({ kind: 'sessionDetail', id, dbPath: this.dbPath, sessionId, part }));
+  async getSessionDetail(sessionId: string, part?: SessionPart, signal?: AbortSignal): Promise<SessionDetailSnapshot | undefined> {
+    const resp = await this.dispatch((id) => ({ kind: 'sessionDetail', id, dbPath: this.dbPath, sessionId, part }), signal);
     if (resp.kind !== 'sessionDetail') {
       throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
     }

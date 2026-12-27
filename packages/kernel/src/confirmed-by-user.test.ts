@@ -49,7 +49,7 @@ test('only the user who approved exactly this call has confirmed it', async () =
 
     // The card names the light, a hook has turned it into the lock.
     engine.setLifecycleHooks({ onPreTool: () => ({ allow: true, decision: 'ask', updatedInput: back }) });
-    engine.policy.revokeRule(engine.policy.listRules().find((rule) => rule.matchKey === undefined)!.id);
+    engine.policy.revokeRule(engine.policy.listRules().find((rule) => rule.matchKey === undefined)!.id!);
     expect(await call({ domain: 'light', service: 'turn_on' }, { scope: 'once' })).toEqual({ cards: 1, allowed: true, confirmedByUser: undefined });
   } finally {
     engine.dispose();

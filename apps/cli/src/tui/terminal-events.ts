@@ -17,14 +17,14 @@ import {
 import { chooseTheme, typeInSetup } from './modal-keys/settings-modules.ts';
 import { typedInLine } from './typed-line.ts';
 import { clickSecretPrompt, handleTuiSessionControlEvent, handleTuiSecretPromptInput, isInSecretField } from './secret-prompt-handler.ts';
-import { stripAllAnsi } from './ansi-sanitize.ts';
+import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
 import { FILES_NOT_KEPT, trackPasteFloodGuard } from './composer.ts';
 import type { ModalScreenHitTarget, ScreenFrame, TerminalEvent } from './compositor.ts';
 import { clickChannel, typeInChannel } from './channel-screen.ts';
 import { refreshDecisionModel } from './decision-model-screen.ts';
 import { clickContractChange, typeInContractChange } from './contract-change.ts';
-import { insertMention, moveInFiles, pickFile } from './file-search.ts';
+import { insertFile, moveInFiles, pickFile } from './file-search.ts';
 import { handleImportHit, searchImport } from './import-screen.ts';
 import {
   activateSettingsEntry,
@@ -94,6 +94,7 @@ import {
   scrollToTreeRow,
   shownTreeRow,
   showKeptNote,
+  showNote,
   shownBackgroundWork,
   shownFilesOnTheWay,
   shownWaiting,
@@ -758,7 +759,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         const sel = Number.isFinite(idx) ? activeSlash?.items[idx] : undefined;
         if (sel) {
           if (sel.command.startsWith('@')) {
-            insertMention(tui, sel.command.slice(1));
+            insertFile(tui, idx);
             actions.renderNow();
           } else if (PARAMETERIZED_SLASH_COMMANDS.has(sel.command)) {
             tui.composer.setValue(`/${sel.command} `);
@@ -1731,6 +1732,13 @@ export function handleDaemonEvent(
     }
     actions.refreshAutonomyFallback();
     refreshDecisionModel(tui, actions);
+    actions.renderNow();
+    return;
+  }
+
+  if (env.event.type === 'purchases.updated' && env.event.bankAsks && env.event.bankAsks.sessionId !== tui.activeSessionId) {
+    // Its own chat says it itself.
+    showNote(tui, sanitizeDisplayText(env.event.bankAsks.text));
     actions.renderNow();
     return;
   }

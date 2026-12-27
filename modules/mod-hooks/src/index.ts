@@ -462,10 +462,13 @@ export interface HookSecretStore {
   delete(key: string): boolean | void;
 }
 
+/** Says why a command is never run. `stop` ends a check that takes long, and then the command isn't run. */
+type NeverRunCheck = (command: string, workspaceRoot?: string, stop?: AbortSignal) => string | undefined | Promise<string | undefined>;
+
 export class HookChainEngine {
   private readonly rules = new Map<string, HookRule>();
   private readonly db?: Database | undefined;
-  private readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
+  private readonly isNeverRun?: NeverRunCheck | undefined;
   private readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   private readonly secretStore?: HookSecretStore | undefined;
   private readonly requireOsContainment?: (() => boolean) | undefined;
@@ -480,7 +483,7 @@ export class HookChainEngine {
   constructor(
     db?: Database,
     options?: {
-      readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
+      readonly isNeverRun?: NeverRunCheck | undefined;
       readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
       readonly secretStore?: HookSecretStore | undefined;
       readonly requireOsContainment?: (() => boolean) | undefined;
@@ -867,8 +870,10 @@ export class HookChainEngine {
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: Date.now() - t0, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `Hook command refused: ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
         }
-        const blockedReason = this.isNeverRun?.(command, cwd);
-        if (blockedReason) {
+        const blockedReason = await this.isNeverRun?.(command, cwd, context?.signal);
+        // It can take a while, and what happened meanwhile counts.
+        if (!this.rules.has(rule.id)) continue;
+        if (blockedReason && !context?.signal?.aborted) {
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: blockedReason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `Hook command blocked by never-run policy: ${blockedReason}`, ...(additionalContext.length ? { additionalContext } : {}) };
         }
@@ -1382,7 +1387,7 @@ export function createHooksModule(
   engineOrDb?: HookChainEngine | Database,
   onEngineReady?: (engine: HookChainEngine | null) => void,
   options?: {
-    readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
+    readonly isNeverRun?: NeverRunCheck | undefined;
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
     readonly secretStore?: HookSecretStore | undefined;
     readonly requireOsContainment?: (() => boolean) | undefined;

@@ -3,6 +3,7 @@ import { pipeline, Readable, type Duplex, type Transform } from 'node:stream';
 import { connect as connectTls, TLSSocket } from 'node:tls';
 import { createBrotliDecompress, createGunzip, createInflate, createZstdDecompress } from 'node:zlib';
 import { makePausable } from './connection-checks.ts';
+import { lookUpForSocket } from './name-lookup.ts';
 import { NoAnswerError } from './ssrf.ts';
 
 export interface HeldRequestInit {
@@ -46,7 +47,8 @@ export class Arriving {
         // Where nobody speaks HTTPS, Bun finds fault with an empty certificate.
         const hasNone = 'cert' in err && typeof err.cert === 'object' && err.cert !== null && Object.keys(err.cert).length === 0;
         const code = hasNone ? 'ECONNREFUSED' : 'code' in err ? err.code : undefined;
-        this.failure = typeof code === 'string' ? new NoAnswerError(from, code, err) : err;
+        const isLookup = 'syscall' in err && err.syscall === 'getaddrinfo';
+        this.failure = typeof code === 'string' ? new NoAnswerError(from, code, err, isLookup) : err;
       }
       this.hasEnded = true;
       this.wake();
@@ -211,7 +213,7 @@ interface ConnectionInit {
 
 function connectTo(url: URL, { address, protocols, anyCertificate = takesEveryCertificate() }: ConnectionInit = {}, over?: Socket): Socket {
   const host = hostOf(url);
-  const there = { host: address ?? host, port: portOf(url) };
+  const there = { host: address ?? host, port: portOf(url), lookup: lookUpForSocket };
   if (url.protocol !== 'https:') return createConnection(there);
   return connectTls({
     ...(over ? { socket: over } : there),

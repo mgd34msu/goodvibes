@@ -9,6 +9,7 @@ import { ONLY_NAMED, type CommandAccess, type FilesPlace } from './git-access.ts
 import { addressOf, withOtherName, withUsualName, type ServerRepository } from './git-remotes.ts';
 import { wayTo, type WayTo } from './git-ways.ts';
 import { Arriving, LOOK_FOR_CONNECTION_MS, MAX_HEAD_BYTES } from './held-request.ts';
+import { lookUpForSocket } from './name-lookup.ts';
 import {
   BadRequest, CLIENT, headerOf, headText, lengthOfAnswer, lengthOfRequest, OF_ONE_CONNECTION, pausable, readHeaders, sendBody, without, write, type HeaderLines, type Length,
 } from './passed-on.ts';
@@ -176,7 +177,7 @@ class Way {
   }
 
   private async plain(url: URL): Promise<Opened> {
-    const socket = this.track(createConnection({ host: hostOf(url), port: portOf(url) }));
+    const socket = this.track(createConnection({ host: hostOf(url), port: portOf(url), lookup: lookUpForSocket }));
     const answers = new Arriving(socket, url);
     await answers.untilOpen();
     return { socket, answers };

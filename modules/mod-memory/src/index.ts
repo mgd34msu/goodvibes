@@ -93,6 +93,7 @@ export interface MemorySearchOptions {
   readonly scope?: 'global' | 'project' | 'session' | undefined;
   readonly scopeId?: string | undefined;
   readonly visibleSessionId?: string | null | undefined;
+  /** `lexical` looks for the words alone and asks no model, so it can go along with what is typed. */
   readonly mode?: 'hybrid' | 'lexical' | 'semantic' | undefined;
   readonly includeExpired?: boolean | undefined;
   readonly now?: number | undefined;
@@ -439,6 +440,8 @@ export class MemoryStore {
   onListChanged: (() => void) | undefined;
   /** The order of the hits of the latest searches, for the pages that follow the first. */
   private readonly rankings = new Map<string, readonly RankedHit[]>();
+  /** Those of the searches by words. They come with what is typed, and in one map would push out the order a model gave. */
+  private readonly rankingsByWords = new Map<string, readonly RankedHit[]>();
   private readonly reads: TableReads;
 
   constructor(
@@ -805,17 +808,18 @@ export class MemoryStore {
       query.trim(), opts?.mode, opts?.scope, opts?.scopeId, opts?.includeExpired === true,
       visibleSessionId === undefined ? 'every session' : [visibleSessionId],
     ]);
-    let ranking = offset > 0 ? this.rankings.get(search) : undefined;
+    const rankings = opts?.mode === 'lexical' ? this.rankingsByWords : this.rankings;
+    let ranking = offset > 0 ? rankings.get(search) : undefined;
     if (!ranking) {
       const ranked = await this.rankHits(query, opts, 'all');
       // Only the start of a search asks the model which hits come first
       const ordered = offset > 0 ? ranked : await this.rerankTop(query, ranked, opts);
       if (opts?.signal?.aborted) return { hits: [], total: 0 };
       ranking = ordered;
-      this.rankings.delete(search);
-      this.rankings.set(search, ranking);
-      const oldest = this.rankings.keys().next().value;
-      if (this.rankings.size > MAX_KEPT_RANKINGS && oldest !== undefined) this.rankings.delete(oldest);
+      rankings.delete(search);
+      rankings.set(search, ranking);
+      const oldest = rankings.keys().next().value;
+      if (rankings.size > MAX_KEPT_RANKINGS && oldest !== undefined) rankings.delete(oldest);
     }
     const page = ranking.slice(offset, offset + limit);
     const records = this.fetchRecordsByIdsFiltered(page.map(({ id }) => id), {
@@ -948,7 +952,7 @@ export class MemoryStore {
   private async rerankTop(query: string, hits: RankedHit[], opts: MemorySearchOptions | undefined): Promise<RankedHit[]> {
     if (opts?.signal?.aborted) return [];
     const trimmed = firstChars(query.trim(), 16_384);
-    if (opts?.judgmentPort && trimmed.length > 0 && hits.length > 1) {
+    if (opts?.judgmentPort && opts.mode !== 'lexical' && trimmed.length > 0 && hits.length > 1) {
       const port = opts.judgmentPort;
       try {
         const first = new Map(hits.slice(0, 10).map((h) => [h.id, h]));
@@ -1870,7 +1874,7 @@ export function createMemoryModule(
       ctx.registerRpc({
         method: 'memory.search',
         riskClass: 'read',
-        description: 'Hybrid FTS5 + vector search over persistent memories with temporal filtering, page by page, with the total count',
+        description: 'Hybrid FTS5 + vector search over persistent memories with temporal filtering, page by page, with the total count; the mode lexical looks for the words alone and asks no model',
         inputSchema: z.object({
           query: z.string().max(16_384),
           limit: z.number().int().positive().max(1_000).optional(),

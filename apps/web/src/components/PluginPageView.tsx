@@ -1,14 +1,13 @@
-import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
-import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 import type { PluginPanelDangerRequest } from './PluginPanelRenderer.tsx';
 
-const PluginPanelRenderer = lazy(() =>
-  import('./PluginPanelRenderer.tsx').then((m) => ({ default: m.PluginPanelRenderer })),
+const OpenedPluginPanels = lazy(() =>
+  import('./PluginPanelRenderer.tsx').then((m) => ({ default: m.OpenedPluginPanels })),
 );
 
 export interface PluginPageViewProps {
@@ -31,7 +30,7 @@ export function PluginPageView(props: PluginPageViewProps) {
   } = props;
 
   const isConnected = client !== null && state.connection === 'connected';
-  const { panels, openKey, panel, remade, isLoading, error, runningActionId, refresh, loadMoreRows, invoke } = usePluginPanels({
+  const plugins = usePluginPanels({
     client,
     isShown: isConnected,
     wantedKey: activePluginPageKey,
@@ -40,19 +39,15 @@ export function PluginPageView(props: PluginPageViewProps) {
     height: 40,
     onNotify,
   });
+  const { panels, openKey, panel, isLoading, error, refresh, invoke } = plugins;
   const [confirmDanger, setConfirmDanger] = useState<PluginPanelDangerRequest | null>(null);
-  useEffect(() => setConfirmDanger(null), [client, openKey]);
+  useEffect(() => () => setConfirmDanger(null), [client, openKey]);
 
   const select = useRef(onSelectPluginPageKey);
   select.current = onSelectPluginPageKey;
   useEffect(() => {
     if (!activePluginPageKey && openKey) select.current(openKey);
   }, [activePluginPageKey, openKey]);
-
-  const httpBaseUrl = useMemo(() => {
-    const raw = client?.getActiveRoute?.()?.httpBaseUrl ?? client?.getActiveRoute?.()?.url ?? '';
-    return raw ? normalizeHttpBaseUrl(raw) : undefined;
-  }, [client]);
 
   return (
     <section className="gv-dest-root" data-plugin-page-view="true" aria-label="Pages of Plugins">
@@ -120,19 +115,9 @@ export function PluginPageView(props: PluginPageViewProps) {
           </div>
         )}
 
-        {panel && (
-          <Suspense fallback={<div className="gv-card gv-muted">Loading the page…</div>}>
-            <PluginPanelRenderer
-              key={openKey}
-              panel={panel}
-              remade={remade}
-              client={client}
-              httpBaseUrl={httpBaseUrl}
-              invokingActionId={runningActionId}
-              onInvokeAction={invoke}
-              onRequestDangerAction={setConfirmDanger}
-              onMoreRows={loadMoreRows}
-            />
+        {(panel || Boolean(panels?.length)) && (
+          <Suspense fallback={panel && <div className="gv-card gv-muted">Loading the page…</div>}>
+            <OpenedPluginPanels plugins={plugins} client={client} onRequestDangerAction={setConfirmDanger} />
           </Suspense>
         )}
       </div>

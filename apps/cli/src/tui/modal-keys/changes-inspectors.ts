@@ -24,10 +24,11 @@ import { doneNotice, failedNotice, failure, listNotLoaded } from '../modals/noti
 import { getContextInspectorData } from '../render-frame.ts';
 import { addChannel, openChannel } from '../channel-screen.ts';
 import { openContractChange, showContracts } from '../contract-change.ts';
-import { fillInTemplate, openNewEntry } from '../entry-screen.ts';
+import { openNewEntry } from '../entry-screen.ts';
 import { openHook } from '../hook-screen.ts';
 import { openSchedule } from '../schedule-screen.ts';
 import { copyToClipboard, formatCopyReceipt } from '../selection-clipboard.ts';
+import { addTemplate, openTemplate } from '../template-screen.ts';
 import { pressedInLine } from '../typed-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { askToDeleteWorkflow, openWorkflow } from '../workflow-screen.ts';
@@ -740,6 +741,7 @@ export function handleInspectorModalKey(
     if (wm.resourceKind === 'hooks') openHook(tui, actions, wm, selected.isRunning ? selected.id : undefined);
     else if (wm.resourceKind === 'schedules') openSchedule(tui, actions, wm);
     else if (wm.resourceKind === 'channels') addChannel(tui, actions, wm);
+    else if (wm.resourceKind === 'templates') addTemplate(tui, actions, wm);
     else openNewEntry(tui, actions, wm);
     return;
   }
@@ -869,8 +871,8 @@ export function handleInspectorModalKey(
       openChannel(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'work') {
       openContractChange(tui, actions, wm, focused.id);
-    } else if (focused.template) {
-      fillInTemplate(tui, actions, wm, focused.template);
+    } else if (wm.resourceKind === 'templates') {
+      openTemplate(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'workflows') {
       openWorkflow(tui, actions, wm, focused);
     } else if (wm.resourceKind === 'skills') {

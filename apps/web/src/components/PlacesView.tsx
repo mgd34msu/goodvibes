@@ -7,6 +7,7 @@ import { usePlaceState } from '../lib/page-place.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
 import { mayDoEverything } from '../lib/rights.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
+import { useOnNew } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { resolveTabDeepLink, type TabDeepLinkRequest, type WayIn } from '../lib/work-deeplink.ts';
 import { Channels } from './Channels.tsx';
@@ -58,9 +59,9 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
   const [areSchedulesOff, setSchedulesOff] = useState(false);
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const { tellError } = useClientCalls(client, onNotify, () => setSchedulesOff(false));
-  useEffect(() => {
+  useOnNew([wanted, seq], () => {
     if (wanted) setTab(wanted);
-  }, [wanted, seq]);
+  });
   // They may have been switched on elsewhere, and their page finds out by itself.
   useEffect(() => {
     if (state.connection === 'connected') setSchedulesOff(false);
@@ -94,6 +95,7 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
           <SwitchedOff client={client} call={callWithStepUp} moduleId="mod-schedules" onOn={() => setSchedulesOff(false)} onError={tellError}>Schedules are switched off.</SwitchedOff>
         ) : (
           <SchedulesPanel
+            where="places"
             client={client}
             isConnected={part.isConnected}
             projects={projects}

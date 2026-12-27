@@ -17,7 +17,17 @@ function workerFile(): string | URL {
 
 export type LastAnswer = Exclude<ChangeAnswer, { readonly asked: unknown }>;
 
-/** The bytes of a file belong to the thread from then on, when they have their memory for themselves. Those of a page stay. */
+/** The memory that belongs to the thread from then on. What is small is copied: it can lie in memory that others have too. */
+function handedOver(request: ChangeRequest): ArrayBuffer[] {
+  if ('page' in request) return [];
+  const { bytes } = request;
+  if ('change' in request) return bytes && bytes.byteLength === bytes.buffer.byteLength ? [bytes.buffer] : [];
+  const { before, added } = request.takeBack;
+  const memory = new Set([...before, added, ...(bytes ? [bytes] : [])].map(({ buffer }) => buffer));
+  return [...memory].filter(({ byteLength }) => byteLength > SMALL_BYTES);
+}
+
+/** The bytes of a file belong to the thread from then on, when they have their memory for themselves, and so do those of a change that is taken back. Those of a page stay. */
 export async function inThread(request: ChangeRequest, signal: AbortSignal, isIntended?: IsIntended): Promise<LastAnswer> {
   signal.throwIfAborted();
   const worker = startThread(workerFile());
@@ -32,8 +42,7 @@ export async function inThread(request: ChangeRequest, signal: AbortSignal, isIn
   };
   worker.onerror = ({ message }) => reject(new Error(message || 'It could not be done.'));
   try {
-    const bytes = 'page' in request ? undefined : request.bytes;
-    worker.postMessage(request, bytes && bytes.byteLength === bytes.buffer.byteLength ? [bytes.buffer] : []);
+    worker.postMessage(request, handedOver(request));
     return await promise;
   } finally {
     signal.removeEventListener('abort', stop);

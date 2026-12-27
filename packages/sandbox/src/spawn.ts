@@ -200,6 +200,8 @@ export interface ContainedRunOptions {
   readonly resourceLimits?: ContainmentResourceLimits | undefined;
   /** Then `startExpendable` is not for it. */
   readonly typedByUser?: boolean | undefined;
+  /** For a command that begins with what a `StartAround` has as its `start`: the one that it has as well. */
+  readonly endMark?: string | undefined;
 }
 
 export interface ContainedRunResult {
@@ -237,11 +239,34 @@ function definedEnv(env: Readonly<Record<string, string | undefined>> | undefine
   return out;
 }
 
-/** Hands on everything that comes until the end, or until `killSignal`. */
+/** Whether `endMark` has come. Then `rest` is what stands before it, and otherwise all but what could be its beginning, which is `held`. */
+function splitAtMark(bytes: Buffer, endMark: Buffer): { readonly rest: Buffer; readonly held: Buffer; readonly isOver: boolean } {
+  const at = bytes.indexOf(endMark);
+  if (at >= 0) return { rest: bytes.subarray(0, at), held: Buffer.alloc(0), isOver: true };
+  let length = Math.min(endMark.byteLength - 1, bytes.byteLength);
+  while (length > 0 && !bytes.subarray(-length).equals(endMark.subarray(0, length))) length -= 1;
+  const cut = bytes.byteLength - length;
+  return { rest: bytes.subarray(0, cut), held: bytes.subarray(cut), isOver: false };
+}
+
+/** Reads what nobody wants any more, for a program is ended when it writes into a pipe that nobody reads. */
+async function passOver(reader: { read(): Promise<{ readonly done?: boolean | undefined }> }): Promise<void> {
+  try {
+    while (!(await reader.read()).done);
+  } catch {
+    // It has ended.
+  }
+}
+
+/**
+ * Hands on everything that comes until the end, or until `killSignal`. With `endMark` everything before that, see `StartAround`:
+ * something that the program has left running can keep the stream open for as long as it runs.
+ */
 export async function readPieces(
   stream: ReadableStream<Uint8Array>,
   take: (piece: Uint8Array) => Promise<void> | void,
   killSignal?: AbortSignal,
+  endMark?: string,
 ): Promise<void> {
   const reader = stream.getReader();
   const onKill = (): void => {
@@ -249,17 +274,31 @@ export async function readPieces(
   };
   if (killSignal?.aborted) onKill();
   killSignal?.addEventListener('abort', onKill, { once: true });
+  const mark = endMark === undefined ? undefined : Buffer.from(endMark);
+  let held = Buffer.alloc(0);
+  let isOver = false;
   try {
-    while (true) {
+    while (!isOver) {
       const { value, done } = await reader.read();
       if (done) break;
-      if (value) await take(value);
+      if (!value) continue;
+      if (!mark) {
+        await take(value);
+        continue;
+      }
+      const piece = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      const parts = splitAtMark(held.byteLength > 0 ? Buffer.concat([held, piece]) : piece, mark);
+      ({ isOver } = parts);
+      held = Buffer.from(parts.held);
+      if (parts.rest.byteLength > 0) await take(parts.rest);
     }
+    if (held.byteLength > 0) await take(held);
   } catch {
     // Stream cancelled during forced termination
   } finally {
     killSignal?.removeEventListener('abort', onKill);
-    reader.releaseLock();
+    if (isOver) void passOver(reader);
+    else reader.releaseLock();
   }
 }
 
@@ -269,10 +308,12 @@ export async function readStreamBounded(
   killSignal?: AbortSignal,
   /** Gets the pieces instead, all of them. */
   onPiece?: (piece: Uint8Array) => Promise<void> | void,
+  /** As for `readPieces`. */
+  endMark?: string,
 ): Promise<{ text: string; truncated: boolean }> {
   if (!stream) return { text: '', truncated: false };
   if (onPiece) {
-    await readPieces(stream, onPiece, killSignal);
+    await readPieces(stream, onPiece, killSignal, endMark);
     return { text: '', truncated: false };
   }
   const chunks: Uint8Array[] = [];
@@ -283,7 +324,7 @@ export async function readStreamBounded(
     if (kept.byteLength > 0) chunks.push(kept);
     total += kept.byteLength;
     if (kept.byteLength < piece.byteLength) truncated = true;
-  }, killSignal);
+  }, killSignal, endMark);
   const combined = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
@@ -470,10 +511,10 @@ export async function runContained(
       stream: ReadableStream<Uint8Array>,
       onPiece: ((piece: Uint8Array) => Promise<void> | void) | undefined,
     ): Promise<{ text: string; truncated: boolean; whole?: WholeOutput | undefined }> => {
-      if (!longOutput || onPiece) return readStreamBounded(stream, maxBytes, readerKillController.signal, onPiece);
+      if (!longOutput || onPiece) return readStreamBounded(stream, maxBytes, readerKillController.signal, onPiece, options.endMark);
       const { shown, folder } = longOutput;
       const output = new LongOutput(shown, folder === undefined ? undefined : { folder, shownAs: sandboxedWithBwrap ? '/tmp' : folder });
-      await readPieces(stream, (piece) => output.add(piece), readerKillController.signal);
+      await readPieces(stream, (piece) => output.add(piece), readerKillController.signal, options.endMark);
       await output.finish();
       return { text: output.text(), truncated: output.whole !== undefined, whole: output.whole };
     };

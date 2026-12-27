@@ -77,24 +77,6 @@ export function sameEndpointUrl(a: string, b: string): boolean {
   return a.trim().replace(/\/+$/, '').toLowerCase() === b.trim().replace(/\/+$/, '').toLowerCase();
 }
 
-const RELAY_REASONS: readonly (readonly [RegExp, string])[] = [
-  [/daemon-(?:offline|disconnected|stopped|closed|replaced)/, "it isn't connected to its relay right now"],
-  [/Relay error \((?:pipe-limit|capacity|rate-limited)\)/, 'its relay has too much to do right now'],
-  [/Relay error \(protocol-version\)/, "the version of its relay doesn't fit this GoodVibes"],
-  [/Relay WebSocket (?:failed|closed before open)/, 'there is no connection to its relay'],
-  [/Relay tunnel handshake timed out/, "it hasn't answered over its relay"],
-  [/Relay tunnel closed/, 'the connection over its relay broke'],
-];
-/** What the program says to itself about such a connection. */
-const RELAY_DETAIL = /^(?:Relay|Tunnel|Unexpected|Malformed|Invalid|Incoming|Decrypted|Truncated|Missing|Unsupported)\b|^RelaySecureChannel/;
-
-/** Why there is no connection to a computer over its relay, in the words for a person. One that has them already stays. */
-export function whyNotOverRelay(said: string): string {
-  const alone = said.replace(/^All configured routes failed: relay\([^)]*\): /, '');
-  const known = RELAY_REASONS.find(([pattern]) => pattern.test(alone))?.[1];
-  return known ?? (RELAY_DETAIL.test(alone) ? `the connection over its relay failed (${alone})` : alone);
-}
-
 /** Why the program couldn't get to an address, in the words for a person. */
 export function whyNobodyThere(err: unknown): string {
   const code = err instanceof Error && 'code' in err ? String(err.code) : '';

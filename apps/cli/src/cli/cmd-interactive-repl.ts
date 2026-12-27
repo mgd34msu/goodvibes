@@ -50,6 +50,7 @@ import {
   type SessionRecord,
   type ShellSnapshot,
 } from '@goodvibes/contracts';
+import { copiedHomeText } from '@goodvibes/contracts/copied-home';
 import { isSwitchedOn } from '@goodvibes/contracts/failed-modules';
 import { followBegunCommits } from '../begun-commits.ts';
 import {
@@ -67,6 +68,7 @@ import {
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
 } from '../commands.ts';
+import { COPIED_HOME_ABOUT, COPIED_HOME_ENTRY, copiedHomeChoices, decideOnCopy, noteCopiedHome } from '../copied-home.ts';
 import { hasMenuRow, hasScreen, keepChoice } from '../limited-rights.ts';
 import { mcpServerListText, type ListedMcpServer } from '../mcp-server-lines.ts';
 import { moduleMark, moduleText, noteFailedModules, type ListedModule } from '../module-list.ts';
@@ -513,10 +515,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     });
   };
   followCommits();
-  const stopNotingFailedModules = noteFailedModules(activeClient, (text) => {
+  const noteBelow = (text: string): void => {
     writeInline(`\n${text}`);
     repaintPromptFn?.();
-  });
+  };
+  const stopNotingFailedModules = noteFailedModules(activeClient, noteBelow);
+  const stopNotingCopiedHome = noteCopiedHome(activeClient, noteBelow);
   const unsubInlineEvents = activeClient.subscribeEvents((rawEnv) => {
     const env = inlineDeltaDedup.process(rawEnv);
     if (!env) return;
@@ -1532,6 +1536,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           { id: '__modal:theme', label: 'Themes', category: 'Screen', detail: 'The colors of this app' },
           { id: '__modal:modules', label: 'Modules', category: 'Screen', detail: 'Switch parts of GoodVibes on and off' },
           { id: '__modal:fleet', label: 'Fleet', category: 'Screen', detail: 'The agents at work, and what waits for you' },
+          ...(activeClient.getState().copiedHome ? [{ id: '__modal:copied-home', label: COPIED_HOME_ENTRY, category: 'Screen', detail: COPIED_HOME_ABOUT }] : []),
           { id: '__modal:setup', label: 'Setup (/setup)', category: 'Screen', detail: 'What matters at first: model, sign-in, autonomy and more' },
           { id: '__modal:shortcuts', label: 'Keys', category: 'Help', detail: 'The most useful keys' },
           ...commands.filter((c) => c.name !== 'menu').map((c) => ({
@@ -1556,6 +1561,26 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (picked.id === '__modal:bookmarks') { await openInlineWorkspaceSummary('bookmarks'); return null; }
         if (picked.id === '__modal:mcp') { await openInlineWorkspaceSummary('mcp'); return null; }
         if (picked.id === '__modal:setup') { await openInlineWorkspaceSummary('setup'); return null; }
+        if (picked.id === '__modal:copied-home') {
+          const { copiedHome } = activeClient.getState();
+          if (!copiedHome) return null;
+          const choices = copiedHomeChoices(copiedHome);
+          writeInline(`${copiedHomeText(copiedHome)}\n`);
+          const chosen = await invokePicker({
+            title: COPIED_HOME_ENTRY,
+            items: choices.map(({ id, label }) => ({ id, label, category: 'Choice' })),
+            theme: getEffectiveTheme(),
+            out: writeInline,
+            accessible: inlineAccessible,
+          });
+          const choice = choices.find(({ id }) => id === chosen?.id);
+          if (!choice) return null;
+          await decideOnCopy(activeClient, choice).then(
+            (said) => writeInline(`${said}\n`),
+            (err: unknown) => writeInline(failedLine(`${COPIED_HOME_ENTRY} stays as it was`, err)),
+          );
+          return null;
+        }
         if (picked.id === '__modal:shortcuts') {
           writeInline('Keys: Ctrl+K this menu · Ctrl+R search what you wrote before · Shift+Tab autonomy · Ctrl+O or F2 fleet · y/a/w/A/n answer when you are asked · d shows all of the question\n');
           return null;
@@ -2299,6 +2324,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       stopNotingWaiting();
       stopFollowingCommits();
       stopNotingFailedModules();
+      stopNotingCopiedHome();
       process.stdin.off('keypress', onKeypress);
       closing.begin();
       rl.off('SIGINT', onSigint);

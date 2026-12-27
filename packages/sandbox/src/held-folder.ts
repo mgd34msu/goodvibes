@@ -544,9 +544,9 @@ function loadCalls() {
 let calls: ReturnType<typeof loadCalls> | undefined;
 
 /** Makes a pipe with a name, for its owner only. */
-export function makePipe(path: string): void {
+export function makePipe(path: EntryName): void {
   const all = (calls ??= loadCalls());
-  if (all.mkfifo(withEnd(path), 0o600) === -1) throw errorFor(all.errno(), 'make a pipe', path);
+  if (all.mkfifo(withEnd(path), 0o600) === -1) throw errorFor(all.errno(), 'make a pipe', path.toString());
 }
 
 function errorFor(errno: number, what: string, path: string): Error {

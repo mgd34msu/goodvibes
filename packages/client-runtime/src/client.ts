@@ -36,7 +36,7 @@ import {
 } from './client-transport.ts';
 import { DeviceRemovedError, removalSaidIn } from './device-removed.ts';
 import { LateFiles } from './late-files.ts';
-import { NotReachedError } from './not-reached.ts';
+import { asNotConnected, NotReachedError } from './not-reached.ts';
 import {
   loadRelayTunnel,
   relayDialer,
@@ -437,8 +437,7 @@ export class GoodVibesClient {
       const reconnectAttempt = this.connect();
       const attemptGen = t.connectGen;
       void reconnectAttempt.catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        scheduleReconnectAfterFailure(t, attemptGen, msg);
+        scheduleReconnectAfterFailure(t, attemptGen, asNotConnected(err));
       });
     }
   }
@@ -792,7 +791,7 @@ export class GoodVibesClient {
         break;
       }
       case 'error':
-        this.setState({ ...t.state, lastError: `${frame.code}: ${frame.message}` });
+        // What it answers to a message it can't use. It says nothing of the connection.
         break;
     }
   }
@@ -1493,22 +1492,23 @@ export class GoodVibesClient {
         signal: resumeAbort.signal,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
       if (t.activeRaceAbort === abortThisResume) {
         t.activeRaceAbort = null;
       }
       if (!resumeAbort.signal.aborted && !t.closed && !t.disposed && t.connectGen === resumeGen) {
+        const lastError = asNotConnected(err);
         let reconnectGen = resumeGen;
         if (hasLiveTransportForReconnectGuard(t)) {
           // Existing half-open transport failed its wake probe and all replacement routes failed:
           // tear down the confirmed-dead transport so reconnect is not suppressed and state cannot stick in 'connected'.
-          cleanupActiveTransport(t, msg);
+          cleanupActiveTransport(t, lastError.message);
           reconnectGen = t.connectGen;
-          this.setState({ ...t.state, connection: 'disconnected', lastError: msg });
+          this.setState({ ...t.state, connection: 'disconnected', lastError });
         }
-        scheduleReconnectAfterFailure(t, reconnectGen, msg);
+        scheduleReconnectAfterFailure(t, reconnectGen, lastError);
       } else {
-        scheduleReconnectAfterFailure(t, resumeGen, msg);
+        // It was stopped, which is no reason for a person to read
+        scheduleReconnectAfterFailure(t, resumeGen);
       }
       throw err;
     } finally {
@@ -1558,12 +1558,12 @@ export class GoodVibesClient {
           detachRelayTunnel(t, 'sse-open-failed');
         }
         if (!t.closed && !t.disposed && t.connectGen === adoptGen) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const lastError = asNotConnected(err);
           t.routeSelector.markFailed(getRouteKey(conn.route), {
-            reason: msg,
+            reason: lastError.message,
             environmentId: this.environmentId,
           });
-          scheduleReconnectAfterFailure(t, adoptGen, msg);
+          scheduleReconnectAfterFailure(t, adoptGen, lastError);
         }
         throw err;
       }
@@ -1575,16 +1575,16 @@ export class GoodVibesClient {
       try {
         adoptConnectedWebSocket(t, conn.ws, conn.route);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const lastError = asNotConnected(err);
         t.routeSelector.markFailed(getRouteKey(conn.route), {
-          reason: msg,
+          reason: lastError.message,
           environmentId: this.environmentId,
         });
         if (!t.closed && !t.disposed && t.connectGen === adoptGen) {
-          this.setState({ ...t.state, connection: 'disconnected', lastError: msg });
-          scheduleReconnectAfterFailure(t, adoptGen, msg);
+          this.setState({ ...t.state, connection: 'disconnected', lastError });
+          scheduleReconnectAfterFailure(t, adoptGen, lastError);
         }
-        throw err;
+        throw lastError;
       }
       return conn.route;
     }
@@ -1594,16 +1594,16 @@ export class GoodVibesClient {
       try {
         adoptConnectedSse(t, conn.response, conn.abort, conn.route);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const lastError = asNotConnected(err);
         t.routeSelector.markFailed(getRouteKey(conn.route), {
-          reason: msg,
+          reason: lastError.message,
           environmentId: this.environmentId,
         });
         if (!t.closed && !t.disposed && t.connectGen === adoptGen) {
-          this.setState({ ...t.state, connection: 'disconnected', lastError: msg });
-          scheduleReconnectAfterFailure(t, adoptGen, msg);
+          this.setState({ ...t.state, connection: 'disconnected', lastError });
+          scheduleReconnectAfterFailure(t, adoptGen, lastError);
         }
-        throw err;
+        throw lastError;
       }
       return conn.route;
     }
@@ -1636,11 +1636,12 @@ export class GoodVibesClient {
     this.setState(next);
   }
 
-  private endAsRemoved({ message, serviceId = this.transport.state.serviceId }: DeviceRemovedError, connectGen: number): void {
+  private endAsRemoved(removal: DeviceRemovedError, connectGen: number): void {
     const t = this.transport;
+    const { message, serviceId = t.state.serviceId } = removal;
     // Of a connection that was replaced since, with another key it may be
     if (t.closed || t.disposed || t.connectGen !== connectGen) return;
-    this.leaveService(message, { ...createInitialClientState(), serviceId, isRemoved: true, lastError: message });
+    this.leaveService(message, { ...createInitialClientState(), serviceId, isRemoved: true, lastError: removal });
   }
 
   private signInToEnd(): SignInToEnd | undefined {

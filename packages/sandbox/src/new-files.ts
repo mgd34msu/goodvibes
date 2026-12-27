@@ -21,7 +21,9 @@ import {
   writeFileSync,
   type Stats,
 } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { BESIDE, BesideClosed, STORE, type HelpBeside, type RightsBeside } from './beside-closed.ts';
 import { giveLinkTimes, setWholeMode } from './carry-over.ts';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type GitCommand } from './git-command.ts';
 import { LaterGitFolders } from './git-later.ts';
@@ -328,6 +330,7 @@ export class StandInFolders {
   private gitFolders: GitFolderCopy[] = [];
   private gitReports: GitReports | undefined;
   private gitSteps: GitSteps | undefined;
+  private besideClosed: BesideClosed | undefined;
   /** Those of submodules, which come to the others as soon as a Git needs them. */
   private laterGitFolders: LaterGitFolders | undefined;
   private worktrees: WorktreeCheck | undefined;
@@ -596,6 +599,22 @@ export class StandInFolders {
   noteWorktreeRights(folders: readonly string[], rights: FolderRights): void {
     const places = rights.noted().filter(([path]) => folders.some((folder) => path === dirname(folder) || isPathAtOrInside(path, folder)));
     if (places.length > 0) this.write(WORKTREE_RIGHTS_NAME, JSON.stringify(places));
+  }
+
+  /**
+   * Where Landlock is alone: does for the programs of the command what it can't allow in folders with something closed in them.
+   * `gitFolders` are those of its repositories, which `makeGitCommand` looks after, and `gits` those with a `git` that come first
+   * on its `PATH`. Null if no program can ask for it.
+   */
+  helpBesideClosed(homeDir: string, rights: RightsBeside, gitFolders: ReadonlySet<string>, gits: readonly string[]): HelpBeside | null {
+    try {
+      const begun = BesideClosed.begin(homeDir, this.dir, rights, gitFolders, gits);
+      this.besideClosed = begun?.questions;
+      return begun?.help ?? null;
+    } catch {
+      // Such as on a drive that has no pipes.
+      return null;
+    }
   }
 
   /** After a command of a GoodVibes that is no longer running. */
@@ -930,13 +949,14 @@ export class StandInFolders {
         return [`Not all that this command has done with Git could be saved (${messageOf(err)}).`];
       }
     });
+    this.besideClosed?.finish(() => this.remove());
     const notes: string[] = [...opened.notes, ...finishAll([this.worktrees, this.gitReports, this.gitSteps])];
     // The reports can have been about a submodule that had no second folder yet.
     notes.push(...finishAll([...this.gitFolders, ...this.gitSettings, this.laterGitFolders]));
     this.gitReports = this.gitSteps = undefined;
     if (this.laterGitFolders) this.forget(IN_SUBMODULES_NAME);
     // Something the command has left running can still write to the folder of a repository, so the next one gets another.
-    let isAsBefore = this.key !== null && this.gitFolders.length === 0 && !this.laterGitFolders;
+    let isAsBefore = this.key !== null && this.gitFolders.length === 0 && !this.laterGitFolders && !this.besideClosed;
     if (this.worktrees && !this.endWatch(this.worktrees)) isAsBefore = false;
     this.worktrees = undefined;
     for (const [i, folder] of this.folders.entries()) {
@@ -1094,7 +1114,9 @@ export class StandInFolders {
     const kept = new Set(this.gitFolders.flatMap((copy) => (copy.isSaved ? [] : [copy.settings])));
     for (const settings of this.gitSettings) if (!kept.has(settings)) settings.remove();
     this.laterGitFolders?.remove();
-    for (const name of [GIT_COMMAND_FOLDER, STEPS, SETTINGS_PLACES]) removeIfPossible(join(this.dir, name));
+    // What the command has left running still asks there. Once that has ended, the rest is removed.
+    const isAsked = this.besideClosed?.isOver === false;
+    for (const name of [GIT_COMMAND_FOLDER, STEPS, SETTINGS_PLACES, ...(isAsked ? [] : [BESIDE])]) removeIfPossible(join(this.dir, name));
     HelperQuestions.remove(this.dir);
     for (const folder of this.folders) {
       this.clearMountPoints(folder);
@@ -1104,6 +1126,14 @@ export class StandInFolders {
         // Something is still in it.
       }
     }
+    if (isAsked) return;
+    const store = join(this.dir, STORE);
+    if (!lstatOrNull(store)) return this.removeItself();
+    // There is much in it, for which nobody has to wait.
+    void rm(store, { recursive: true, force: true }).then(() => this.removeItself(), () => {});
+  }
+
+  private removeItself(): void {
     if (namesIn(this.dir).some((name) => name !== LIST_NAME && name !== KEPT_NAME)) return;
     try {
       rmSync(join(this.dir, KEPT_NAME), { force: true });

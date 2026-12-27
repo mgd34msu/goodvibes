@@ -11,7 +11,7 @@ import {
 import {
   GoodVibesClient,
   MultiEnvironmentConnectionPool,
-  NOT_REACHED,
+  SignInRefusedError,
   createInitialClientState,
   isWithCookie,
   whenLoaded,
@@ -229,7 +229,7 @@ function dial(pool: MultiEnvironmentConnectionPool, envId: string, routes: reado
       // A first connection is tried once. One that is resumed is tried until it is there.
       const client = pool.getClient(envId);
       const { connection, lastError } = client?.getState() ?? {};
-      if (connection === 'disconnected' && lastError === NOT_REACHED && !client?.isClosed) await client?.resume();
+      if (connection === 'disconnected' && lastError && !(lastError instanceof SignInRefusedError) && !client?.isClosed) await client?.resume();
     })
     .catch(() => {});
 }
@@ -736,7 +736,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
    * refuses isn't away.
    */
   const isSessionRefused = (connection === 'disconnected' || connection === 'reconnecting')
-    && /\b401\b|unauthorized|authentication failed/i.test(lastError ?? '');
+    && lastError instanceof SignInRefusedError;
   const isRemovedHere = poolEnvironments.find(({ environmentId }) => environmentId === activeEnvId)?.isRemoved === true;
   useEffect(() => {
     noteServiceAway(!signedOut && !isSessionRefused && !isRemovedHere && wasConnectedRef.current && connection !== 'connected');
@@ -823,7 +823,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       || signedOut
       || activeEnvId.startsWith(HOST_ENV)
       || client?.getActiveRoute()?.kind !== 'relay'
-      || !/\b401\b/.test(client.getState().lastError ?? '')
+      || !(client.getState().lastError instanceof SignInRefusedError)
     ) {
       return;
     }

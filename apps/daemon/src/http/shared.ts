@@ -257,6 +257,9 @@ export interface HttpRequestHelpers {
   }) => Promise<StepUpDenial | null>;
 }
 
+/** What is said where a page comes from an address GoodVibes doesn't answer. */
+export const NOT_ITS_ADDRESS = "GoodVibes doesn't answer a page at this address. Open it at one of its own addresses.";
+
 /** For whoever has tried too often, beside the `retry-after` header that programs read. */
 export function tryAgainIn(seconds: number): string {
   return `Try again in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}.`;

@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Suspense, useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { AlertTriangle, Camera, KeyRound, Keyboard, Play, Search, ShieldCheck, X } from 'lucide-react';
 import { lazy } from '../lib/lazy-part.ts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
@@ -12,9 +12,13 @@ import { SecretInput } from './SecretInput.tsx';
 import {
   foundText,
   fromService,
-  NOT_REACHED,
+  NotReachedError,
+  refusedCode,
   relayBase64UrlDecode,
+  SignInRefusedError,
+  SOMETHING_ELSE,
   type GoodVibesClient,
+  type NotConnectedError,
   type ParsedRelayPairingPayload,
   type redeemPairingCodeOverRelay,
 } from '@goodvibes/client-runtime';
@@ -49,7 +53,6 @@ import {
   isStepUpRequiredError,
   parseStepUpChallenge,
   PASSKEY_NOT_USED,
-  resolveStepUpRpcBinding,
   type StepUpChallengeData,
   type StepUpChallengePrompt,
   type StepUpRpcClient,
@@ -524,7 +527,7 @@ export function StepUpVerificationModal(props: {
 
 export function ConnectionGate(props: {
   readonly connection: string;
-  readonly lastError?: string | undefined;
+  readonly lastError?: NotConnectedError | undefined;
   readonly initialPairCode?: string | undefined;
   readonly initialDaemonUrl?: string | undefined;
   readonly crossOriginWarning?: boolean | undefined;
@@ -615,16 +618,7 @@ export function ConnectionGate(props: {
     }
   }, [mode]);
 
-  const effectiveStepUpPrompt = useMemo<StepUpChallengePrompt | null>(() => {
-    if (props.stepUpPrompt) return props.stepUpPrompt;
-    if (!props.lastError || !isStepUpRequiredError(props.lastError)) return null;
-    const fallbackBinding = /\/api\/ws-ticket\b/i.test(props.lastError)
-      ? { method: 'POST' as const, path: '/api/ws-ticket' }
-      : /\/api\/browser-session\b/i.test(props.lastError)
-        ? { method: 'POST' as const, path: '/api/browser-session' }
-        : resolveStepUpRpcBinding(props.client, 'shell.snapshot');
-    return extractStepUpPrompt(props.lastError, fallbackBinding);
-  }, [props.stepUpPrompt, props.lastError, props.client]);
+  const stepUpPrompt = props.stepUpPrompt ?? null;
 
   useEffect(() => {
     const prevPairCode = prevInitialPairCodeRef.current;
@@ -672,13 +666,13 @@ export function ConnectionGate(props: {
   }, [props.blockedExternalNotice]);
 
   useEffect(() => {
-    if (!effectiveStepUpPrompt) {
+    if (!stepUpPrompt) {
       setStepUpModalOpen(false);
     }
-  }, [effectiveStepUpPrompt]);
+  }, [stepUpPrompt]);
 
   useEffect(() => {
-    if (props.connection === 'connected' && !props.blockedExternalNotice && !effectiveStepUpPrompt && !hasPendingPair) {
+    if (props.connection === 'connected' && !props.blockedExternalNotice && !stepUpPrompt && !hasPendingPair) {
       setWsUrl(safeWsUrlRef.current);
       setToken('');
       setPairCode('');
@@ -689,7 +683,7 @@ export function ConnectionGate(props: {
       setStartingDaemon(false);
       setRestartingDaemon(false);
     }
-  }, [props.connection, props.blockedExternalNotice, effectiveStepUpPrompt, hasPendingPair]);
+  }, [props.connection, props.blockedExternalNotice, stepUpPrompt, hasPendingPair]);
 
   const reconnectDiscoveredLocal = useCallback(async (fallbackUrl?: string | null): Promise<void> => {
     const discovered = await discoverLocalDaemon();
@@ -767,7 +761,7 @@ export function ConnectionGate(props: {
     if (log) log.scrollTop = log.scrollHeight;
   }, [recoveryLog]);
 
-  if (props.connection === 'connected' && !props.blockedExternalNotice && !effectiveStepUpPrompt && !hasPendingPair) return null;
+  if (props.connection === 'connected' && !props.blockedExternalNotice && !stepUpPrompt && !hasPendingPair) return null;
 
   const connectDirect = (): void => {
     userConnectGenRef.current += 1;
@@ -820,17 +814,20 @@ export function ConnectionGate(props: {
           principalId: `client-${Date.now().toString(36)}`,
         }),
       }));
-      const data = (await resp.json()) as {
+      const data = (await resp.json().catch(() => undefined)) as {
         ok?: boolean;
         bearerToken?: string;
         deviceToken?: string;
         device?: { id?: string };
         message?: string;
-      };
+      } | undefined;
       if (!mountedRef.current || userConnectGenRef.current !== attemptGen) return;
-      const issuedToken = data.bearerToken ?? data.deviceToken;
-      if (!resp.ok || !data.ok || !issuedToken) {
-        setBootStatus(data.message ?? `This device is not paired (HTTP ${resp.status}).`);
+      const issuedToken = data?.bearerToken ?? data?.deviceToken;
+      if (!resp.ok || !data?.ok || !issuedToken) {
+        const { status } = resp;
+        // What GoodVibes says to a text that can't be a code, or without the part that takes one, is for programs
+        const said = data?.ok === false && (status === 400 || status === 404) ? refusedCode(status).message : data?.message;
+        setBootStatus(said ?? (status >= 500 ? "GoodVibes can't answer right now. Try again in a moment" : SOMETHING_ELSE));
         return;
       }
       if (typeof data.device?.id === 'string' && data.device.id.trim()) {
@@ -853,7 +850,9 @@ export function ConnectionGate(props: {
     }
   };
 
-  const isAuthError = /\b401\b|unauthorized|authentication failed/i.test(props.lastError ?? '');
+  const { lastError } = props;
+  const isAway = lastError instanceof NotReachedError;
+  const isAuthError = lastError instanceof SignInRefusedError;
   const isPairingRefused = isAuthError && isOverRelay;
   const isShareOver = isAuthError && isSharePage();
   const canLocalBootstrap = isLoopbackBrowserOrigin() && !props.initialPairCode && !props.blockedExternalNotice;
@@ -865,20 +864,20 @@ export function ConnectionGate(props: {
   const showDesktopBootRecovery = isDesktop && bootDiagnostics !== null && props.connection !== 'connected' && !waiting && (
     props.connection === 'disconnected'
     || props.connection === 'reconnecting'
-    || Boolean(props.lastError)
+    || Boolean(lastError)
     || Boolean(bootDiagnostics.lastError)
     || !bootDiagnostics.daemonAlive
   );
   // The line above says it already when nothing more is known.
-  const recoveryError = bootDiagnostics?.lastError ?? (props.lastError === NOT_REACHED ? undefined : props.lastError);
+  const recoveryError = bootDiagnostics?.lastError ?? (isAway ? undefined : lastError?.message);
 
   return (
     <div className="gv-conn-banner">
-      {effectiveStepUpPrompt && (
+      {stepUpPrompt && (
         <div className="gv-banner-warn gv-row-between" role="alert" style={{ marginBottom: 8, gap: 8, flexWrap: 'wrap' }}>
           <span>
             <ShieldCheck size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
-            {whyPasskey(effectiveStepUpPrompt)}
+            {whyPasskey(stepUpPrompt)}
           </span>
           <div className="gv-row" style={{ gap: 6 }}>
             <button
@@ -966,8 +965,8 @@ export function ConnectionGate(props: {
                 ? 'This share link is not valid any more'
               : isAuthError
                 ? 'You are not signed in'
-              : props.lastError === NOT_REACHED
-                ? NOT_REACHED
+              : isAway
+                ? lastError.message
                 : props.connection === 'connected' ? 'Connected' : props.connection === 'disconnected' ? 'Not connected' : 'Connecting…'}
           </strong>
           {props.connection === 'connected' && hasPendingPair
@@ -982,9 +981,9 @@ export function ConnectionGate(props: {
               ? <> — open a new one, or connect another way</>
             : isAuthError
               ? <> — connect locally, or sign in with the code that “goodvibes pair” shows in a terminal</>
-              : props.lastError && props.lastError !== NOT_REACHED
-                ? ` — ${props.lastError}`
-                : isUpdated && props.lastError
+              : lastError && !isAway
+                ? ` — ${lastError.message}`
+                : isUpdated && lastError
                   ? ' — it is installing the update and starts again after that'
                   : ''}
           {bootStatus ? ` · ${bootStatus}` : ''}
@@ -1249,13 +1248,13 @@ export function ConnectionGate(props: {
         </Suspense>
       )}
       <StepUpVerificationModal
-        open={stepUpModalOpen && effectiveStepUpPrompt !== null}
-        prompt={effectiveStepUpPrompt}
+        open={stepUpModalOpen && stepUpPrompt !== null}
+        prompt={stepUpPrompt}
         client={props.client ?? null}
         onCancel={() => setStepUpModalOpen(false)}
         onVerified={async (assertion) => {
           if (props.onStepUpVerified) {
-            await props.onStepUpVerified(assertion, effectiveStepUpPrompt ?? undefined);
+            await props.onStepUpVerified(assertion, stepUpPrompt ?? undefined);
             setStepUpModalOpen(false);
             setBootStatus('Your passkey was right');
           } else {

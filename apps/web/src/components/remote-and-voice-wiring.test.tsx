@@ -407,7 +407,7 @@ describe('Cluster routes display, Relay auth tab, & WebAuthn step-up verificatio
     const disconnectedHtml = renderToStaticMarkup(
       <ConnectionGate
         connection="disconnected"
-        lastError="428 STEP_UP_REQUIRED: Passkey required for relayed action"
+        stepUpPrompt={{ method: 'POST', path: '/api/rpc/approvals.decide' }}
         onReconnect={noop}
       />,
     );

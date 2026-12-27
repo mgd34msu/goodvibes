@@ -88,8 +88,8 @@ describe('mod-occasions', () => {
     expect(aliceDue?.cadenceStage).toBe('order_gift'); // 6 days out -> order_gift
 
     // P2-3: acknowledge, recordGift validate occasionId exists; savePlan validates ISO timestamps & ordering
-    expect(() => store.acknowledge('occ_missing', 2026)).toThrow(/Unknown occasion/i);
-    expect(() => store.recordGift({ occasionId: 'occ_missing', year: 2026, item: 'Mug' })).toThrow(/Unknown occasion/i);
+    expect(() => store.acknowledge('occ_missing', 2026)).toThrow(/date was deleted/i);
+    expect(() => store.recordGift({ occasionId: 'occ_missing', year: 2026, item: 'Mug' })).toThrow(/date was deleted/i);
     expect(() => store.savePlan({ title: 'Bad Start', startIso: 'not-a-date' })).toThrow(/Invalid plan startIso/i);
     expect(() => store.savePlan({ title: 'Reversed', startIso: '2026-10-10', endIso: '2026-10-01' })).toThrow(/cannot precede/i);
 

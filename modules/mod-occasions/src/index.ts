@@ -197,7 +197,8 @@ const planOf = (r: PlanRow): AmbientPlanRecord => ({
 
 /** A gift can have been given long ago. */
 const GiftYearSchema = z.number().int().min(1000).max(9999);
-const DELETED_GIFT = 'This gift was deleted in the meantime. Add it as a new one if you still need it.';
+const DELETED_DATE = 'This date was deleted in the meantime. Add it as a new one if you still need it.';
+const DELETED_GIFT ='This gift was deleted in the meantime. Add it as a new one if you still need it.';
 const DELETED_PLAN = 'This plan was deleted in the meantime. Add it as a new one if you still need it.';
 
 const MAX_DAYS_PER_MONTH = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
@@ -607,7 +608,7 @@ export class OccasionStore implements OutsideReminders {
     this.chats.ofCall(patch.sessionId);
     this.judgeMarkedDates();
     const existing = this.get(id);
-    if (!existing) throw new Error(`Unknown occasion: ${id}`);
+    if (!existing) throw new Error(DELETED_DATE);
     const month = patch.month ?? existing.month;
     const day = patch.day ?? existing.day;
     const year = patch.year !== undefined ? patch.year : existing.year;
@@ -733,9 +734,7 @@ export class OccasionStore implements OutsideReminders {
   acknowledge(occasionId: string, year: number, note?: string, sessionId?: string): { readonly ok: boolean } {
     this.assertNotDisposed();
     this.chats.ofCall(sessionId);
-    if (!this.get(occasionId)) {
-      throw new Error(`Unknown occasion: ${occasionId}`);
-    }
+    if (!this.get(occasionId)) throw new Error(DELETED_DATE);
     this.db.query(
       'INSERT OR REPLACE INTO mod_occasion_acks (occasion_id, year, acked_at, note) VALUES (?, ?, ?, ?)',
     ).run(occasionId, year, Date.now(), note || null);
@@ -879,9 +878,7 @@ export class OccasionStore implements OutsideReminders {
   }): OccasionGiftRecord {
     this.assertNotDisposed();
     this.chats.ofCall(input.sessionId);
-    if (!this.get(input.occasionId)) {
-      throw new Error(`Unknown occasion: ${input.occasionId}`);
-    }
+    if (!this.get(input.occasionId)) throw new Error(DELETED_DATE);
     const item = input.item.trim();
     if (!item) throw new Error('Gift item cannot be empty');
     const gift: GiftRow = {

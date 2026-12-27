@@ -1437,14 +1437,14 @@ const startOther = (changed) => {
   if (error) failed("bun");
   return started[0];
 };
-/** The number of the other end of the filter. */
-const setFilter = (filter) => {
+/** The number of the other end of the filter. With [0], it has none. */
+const setFilter = (filter, ways = [44, 12, 8]) => {
   const code = Buffer.from(filter, "hex");
   const program = Buffer.alloc(16);
   program.writeUInt16LE(code.length / 8, 0);
   program.writeBigUInt64LE(BigInt(ptr(code)), 8);
   let listener = -1;
-  for (const flags of [44, 12, 8]) if (listener < 0) listener = call("seccomp", 1, flags, program);
+  for (const flags of ways) if (listener < 0) listener = call("seccomp", 1, flags, program);
   if (listener < 0 || !code.length) failed("seccomp");
   return listener;
 };

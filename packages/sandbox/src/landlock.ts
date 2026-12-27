@@ -8,8 +8,8 @@ import { DATABASE_SOCKETS, databaseSockets } from './database-sockets.ts';
 import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
 import { foldersWithoutLinks } from './git-dir.ts';
-import { landlockArgs, type LandlockEntry, type LandlockHelper, landlockText } from './landlock-helper.ts';
-import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
+import { landlockArgs, type LandlockEntry, type LandlockHelper, landlockText, type SignalHelper, withSignalHelper } from './landlock-helper.ts';
+import { callsForLandlock, LANDLOCK_HAS_SCOPES, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
 import { IS_COMPILED, LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
 import {
   assertNotForbiddenSystemCwd,
@@ -91,10 +91,11 @@ const LANDLOCK_BUN_LAUNCHER = [
   'let fsAll = (1n << 13n) - 1n;',
   'if (abi >= 2) fsAll |= 1n << 13n;',
   'if (abi >= 3) fsAll |= 1n << 14n;',
-  '// The sockets of other programs: all with a path, and here the ones without.',
+  '// The sockets of other programs: all with a path, and here the ones without. And signals to other programs.',
   `if (abi >= ${LANDLOCK_HAS_SOCKETS}) fsAll |= 1n << 16n;`,
-  'const attr = new BigUint64Array([fsAll, 0n, abi >= 6 ? 1n : 0n]);',
-  'const rfd = Number(scCreate(444n, ptr(attr), abi >= 6 ? 24n : 8n, 0));',
+  `const hasScopes = abi >= ${LANDLOCK_HAS_SCOPES};`,
+  'const attr = new BigUint64Array([fsAll, 0n, hasScopes ? 3n : 0n]);',
+  'const rfd = Number(scCreate(444n, ptr(attr), hasScopes ? 24n : 8n, 0));',
   'if (rfd < 0) {',
   '  process.stderr.write("landlock-launcher: landlock_create_ruleset failed\\n");',
   '  process.exit(126);',
@@ -157,10 +158,10 @@ const LANDLOCK_BUN_LAUNCHER = [
   '  process.exit(126);',
   '}',
   'if (cfg.filter) {',
-  '  const code = Buffer.from(cfg.filter, "hex");',
+  '  const code = Buffer.from(cfg.filter.replaceAll("ffffffff", Buffer.from(new Uint32Array([process.pid]).buffer).toString("hex")), "hex");',
   '  const program = new BigUint64Array([BigInt(code.length / 8), BigInt(ptr(code))]);',
   '  if (libc.prctl(22, 2n, BigInt(ptr(program)), 0n, 0n) !== 0) {',
-  '    process.stderr.write("landlock-launcher: the filter for sockets failed\\n");',
+  '    process.stderr.write("landlock-launcher: the filter for system calls failed\\n");',
   '    process.exit(126);',
   '  }',
   '}',
@@ -306,6 +307,12 @@ export function buildLandlockWrappedCommand(
     readonly questions?: ReadonlyMap<string, string> | undefined;
     /** Does what Landlock can't allow. Without it, nothing can be made, deleted or renamed beside something closed. */
     readonly helper?: LandlockHelper | null | undefined;
+    /** Without `helper`: answers where a signal may go. */
+    readonly signalHelper?: SignalHelper | null | undefined;
+    /** With one of the helpers: what the ids of the session's commands begin with. */
+    readonly session?: string | undefined;
+    /** With `signalHelper`: the file for what is worth telling, as in `shared`. */
+    readonly taken?: string | undefined;
     /** Without `helper`: gets the folders in which that is so. */
     readonly tellFolders?: ((folders: FoldersNotToChange) => void) | undefined;
     /** Only with `helper`: Git folders that are open although they lie in a closed one, except for what is fixed in them. */
@@ -716,7 +723,7 @@ export function buildLandlockWrappedCommand(
     withoutLinks: [...rwSet].filter((path) => isInOneOf(path, withoutLinks)),
     ...(options.isCheckedCwd ? { cwd: realCwd } : {}),
     abi: options.abiVersion,
-    filter: callsForLandlock(options.abiVersion)?.unanswered ?? '',
+    filter: callsForLandlock(options.abiVersion)?.[options.signalHelper ? 'withoutLocal' : 'unanswered'] ?? '',
     tmpdir: tmpTarget,
     env: { GIT_CONFIG_GLOBAL: globalGitSettings, ...options.gitCommand?.env },
     ...(options.gitCommand ? { first: options.gitCommand.folder } : {}),
@@ -768,6 +775,7 @@ export function buildLandlockWrappedCommand(
     const list: LandlockEntry[] = [
       ['abi', String(options.abiVersion)],
       ['databases', DATABASE_SOCKETS],
+      ...(options.session === undefined ? [] : [['session', options.session] as const]),
       ...(options.gitFolders ?? []).map((path) => ['git', path] as const),
       ...(options.isCheckedCwd ? [['cwd', realCwd] as const] : []),
       ['tmpdir', tmpTarget],
@@ -816,5 +824,6 @@ export function buildLandlockWrappedCommand(
     ? all
     : rulesInFile(rawHome, all) ?? configs.findLast((text) => Buffer.byteLength(text) < MAX_CONFIG_BYTES) ?? all;
   const launcherPath = options.launcherPath?.trim() || process.execPath;
-  return ['/bin/sh', '-c', SHELL_STARTS, 'sh', launcherPath, ...LEAVING_BUN_ARGS, '-e', LANDLOCK_BUN_LAUNCHER, '--', configJson, ...(options.before ?? []), ...effectiveArgv];
+  const launched = ['/bin/sh', '-c', SHELL_STARTS, 'sh', launcherPath, ...LEAVING_BUN_ARGS, '-e', LANDLOCK_BUN_LAUNCHER, '--', configJson, ...(options.before ?? []), ...effectiveArgv];
+  return options.signalHelper ? withSignalHelper(options.signalHelper, options, launched) : launched;
 }

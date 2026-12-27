@@ -11,11 +11,9 @@ import {
   textPiece,
 } from '@goodvibes/contracts';
 import {
-  matchOfWord,
   runSchemaMigrations,
   searchedWords,
   TableReads,
-  wordsOf,
   type IndexedTexts,
   type ReadApart,
 } from '@goodvibes/kernel';
@@ -1089,15 +1087,13 @@ export class KnowledgeGraphStore {
     const terms = searchedWords(query);
     if (terms.length > 0) {
       try {
-        const words = wordsOf(this.db, 'mod_knowledge_fts');
-        const match = terms.map((t) => matchOfWord(words, t)).join(' OR ');
         // With CROSS JOIN SQLite asks the index only once
         const rows = [...await this.reads.rows<RawKnowledgeNodeRow & { readonly bm25_rank: number }>(`
           SELECT k.*, bm25(mod_knowledge_fts) AS bm25_rank
           FROM mod_knowledge_fts f CROSS JOIN mod_knowledge_nodes k ON k.rowid = f.rowid
           WHERE mod_knowledge_fts MATCH ? AND ${where}
           ORDER BY bm25_rank, k.updated_at DESC, k.rowid DESC
-          LIMIT ?`, [match, ...params, limit], signal)];
+          LIMIT ?`, [...params, limit], signal, { index: 'mod_knowledge_fts', words: terms })];
         if (rows.length > 0) {
           const normScores = normalizeBm25Scores(rows.map((r) => r.bm25_rank));
           return rows.map((row, idx) => ({ node: rowToKnowledgeNode(row), score: normScores[idx] ?? 1 / (1 + idx) }));

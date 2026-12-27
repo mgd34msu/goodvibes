@@ -36,8 +36,8 @@ export class TableReads {
   ) {}
 
   /** The rows one after the other. Going through many of them is work to do in steps. */
-  rows<Row>(sql: string, params: readonly SQLQueryBindings[], signal?: AbortSignal): Promise<Iterable<Row>> {
-    return this.read<Row>({ sql, params }, signal);
+  rows<Row>(sql: string, params: readonly SQLQueryBindings[], signal?: AbortSignal, match?: TableQuery['match']): Promise<Iterable<Row>> {
+    return this.read<Row>({ sql, params, match }, signal);
   }
 
   /** The rowids of the texts in which a word begins like this one. */

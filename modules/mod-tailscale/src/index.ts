@@ -479,20 +479,26 @@ export class TailscaleService {
   }
 
   /**
-   * `originsIn` for what Tailscale has open now. Over its socket that takes no time worth naming. The command starts a program
-   * for it, and is for where there is no socket, or another Tailscale than the usual one.
+   * `originsIn` for what Tailscale has open now, over its socket, which takes no time worth naming. Undefined where it answers at
+   * none: `originsByCommand` starts a program for the same.
    */
-  async originsOf(own: ReadonlySet<string>, from: 'socket' | 'command'): Promise<string[]> {
-    if (from === 'command') {
-      const [config, status] = await Promise.all([this.configuration(), this.answerTo(OWN_STATUS)]);
-      return originsIn(config, nameIn(fieldsOf(JSON.parse(status))), own);
-    }
-    const found = this.sockets.filter((socket) => existsSync(socket)).map(async (socket) => {
-      const read = async (what: string): Promise<Record<string, unknown>> => fieldsOf(await (await askSocket(socket, what)).json());
+  async originsOverSocket(own: ReadonlySet<string>): Promise<string[] | undefined> {
+    const asked = this.sockets.filter((socket) => existsSync(socket)).map(async (socket) => {
+      const read = async (what: string): Promise<Record<string, unknown>> => {
+        const answer = await askSocket(socket, what);
+        if (!answer.ok) throw new Error(await answer.text());
+        return fieldsOf(await answer.json());
+      };
       const [config, status] = await Promise.all([read('serve-config'), read('status?peers=false')]);
       return originsIn(config, nameIn(status), own);
     });
-    return (await Promise.allSettled(found)).flatMap((one) => (one.status === 'fulfilled' ? one.value : []));
+    const answers = (await Promise.allSettled(asked)).filter((one) => one.status === 'fulfilled');
+    return answers.length === 0 ? undefined : answers.flatMap(({ value }) => value);
+  }
+
+  async originsByCommand(own: ReadonlySet<string>): Promise<string[]> {
+    const [config, status] = await Promise.all([this.configuration(), this.answerTo(OWN_STATUS)]);
+    return originsIn(config, nameIn(fieldsOf(JSON.parse(status))), own);
   }
 
   /**

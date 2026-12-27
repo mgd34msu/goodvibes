@@ -2192,11 +2192,8 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
       if (isLoopbackHostName(page.hostname) || isPreviewOrigin(deps.sink, page)) return undefined;
     }
     const set = readAllowedRemoteOrigins(deps.sink);
-    const isEnough = (found: readonly string[]): boolean => {
-      const remote = [...set, ...found];
-      return isAllowedMcpOrigin(origin, remote) && (mcpHost === null || isAllowedMcpHost(mcpHost, remote));
-    };
-    return isEnough([]) ? undefined : tailscaleOrigins.look(isEnough);
+    const isAllowed = isAllowedMcpOrigin(origin, set) && (mcpHost === null || isAllowedMcpHost(mcpHost, set));
+    return isAllowed ? undefined : tailscaleOrigins.look();
   };
 
   const resolveStepUpWebAuthnExpectations = (

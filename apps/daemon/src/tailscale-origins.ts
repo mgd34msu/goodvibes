@@ -4,39 +4,50 @@
  */
 import type { TailscaleService } from '@goodvibes/mod-tailscale';
 
-/** The command of Tailscale starts a program, so its answer is for everybody who needs it within this time. */
-const COMMAND_HOLDS_MS = 1_000;
-
-type Origins = readonly string[];
+type Asked = Pick<TailscaleService, 'originsOverSocket' | 'originsByCommand'>;
 
 export class TailscaleOrigins {
-  private service: Promise<Pick<TailscaleService, 'originsOf'>> | undefined;
-  private overSocket: Origins = [];
-  private byCommand: Origins = [];
-  private command: { readonly done: Promise<void>; until: number } | undefined;
+  private service: Promise<Asked> | undefined;
+  private found: { readonly turn: number; readonly origins: readonly string[] } = { turn: 0, origins: [] };
+  /** Counts the questions: an answer never takes the place of one that was asked for later. */
+  private turn = 0;
+  private running: Promise<void> | undefined;
+  private next: Promise<void> | undefined;
 
   /** `own` are the addresses of GoodVibes on this computer. */
   constructor(private readonly own: () => ReadonlySet<string>) {}
 
-  /** As they were found last. Only what a look was just made for is sure to be one still. */
-  get known(): Origins {
-    return [...this.overSocket, ...this.byCommand];
+  /** As they were found last. Only right after `look` are they sure to be right. */
+  get known(): readonly string[] {
+    return this.found.origins;
   }
 
-  /** Brings `known` up to date. The command is asked only where the socket doesn't give what `isEnough`. */
-  async look(isEnough: (found: Origins) => boolean): Promise<void> {
+  /** Brings `known` up to date. */
+  async look(): Promise<void> {
     this.service ??= import('@goodvibes/mod-tailscale').then(({ TailscaleService: Service }) => new Service());
     const service = await this.service;
-    this.overSocket = await service.originsOf(this.own(), 'socket');
-    if (isEnough(this.overSocket)) return;
-    if (!this.command || performance.now() >= this.command.until) {
-      const command = { done: Promise.resolve(), until: Infinity };
-      command.done = service.originsOf(this.own(), 'command').catch((): Origins => []).then((found) => {
-        this.byCommand = found;
-        command.until = performance.now() + COMMAND_HOLDS_MS;
-      });
-      this.command = command;
-    }
-    await this.command.done;
+    const turn = ++this.turn;
+    const origins = await service.originsOverSocket(this.own());
+    if (origins) this.put(turn, origins);
+    else await this.lookByCommand(service);
+  }
+
+  /**
+   * That starts a program, so only one runs at a time. All who come meanwhile share the one after it: what the running one says
+   * can be older than their request.
+   */
+  private lookByCommand(service: Asked): Promise<void> {
+    this.next ??= (async () => {
+      await this.running;
+      this.running = this.next;
+      this.next = undefined;
+      const turn = ++this.turn;
+      this.put(turn, await service.originsByCommand(this.own()).catch(() => []));
+    })();
+    return this.next;
+  }
+
+  private put(turn: number, origins: readonly string[]): void {
+    if (turn > this.found.turn) this.found = { turn, origins };
   }
 }

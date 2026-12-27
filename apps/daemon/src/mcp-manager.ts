@@ -32,6 +32,7 @@ import {
   type McpOAuthTokenRecord,
   type McpServerConfig,
 } from '@goodvibes/tools-core';
+import { keepToolFile } from './arriving-files.ts';
 import { validateWorkspacePath, withKeyedLock } from './auth-principals.ts';
 import { programAsking } from './turn-driver.ts';
 import type {
@@ -931,7 +932,10 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         }
         serverCalls.push(callCtx);
         try {
-          return await duringRequest(id, client, () => activeMcpToolCallStorage.run(callCtx, () => tool.execute(input, ctx)));
+          return await duringRequest(id, client, () => activeMcpToolCallStorage.run(callCtx, () => tool.execute(input, {
+            ...ctx,
+            keepFile: (name, bytes) => keepToolFile(daemon.dataDir, ctx.sessionId, name, bytes),
+          })));
         } finally {
           const idx = serverCalls.indexOf(callCtx);
           if (idx !== -1) serverCalls.splice(idx, 1);

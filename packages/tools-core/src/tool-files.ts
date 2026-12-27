@@ -9,12 +9,13 @@ const idPrefix = (callId: string): string => `${callId.slice(0, 240)}_file`;
 
 /** What a call brought, as attachments of the reply it belongs to. */
 export function toolAttachments(callId: string, files: readonly ToolFile[] | undefined): AttachmentRecord[] {
-  return (files ?? []).map(({ name, mimeType, dataBase64 }, at) => ({
+  return (files ?? []).map((file, at) => ({
     id: `${idPrefix(callId)}${at + 1}`,
-    name,
-    mimeType,
-    sizeBytes: Buffer.byteLength(dataBase64, 'base64'),
-    dataBase64,
+    name: file.name,
+    mimeType: file.mimeType,
+    ...(file.dataBase64 === undefined
+      ? { sizeBytes: file.sizeBytes, storedAs: file.storedAs }
+      : { sizeBytes: Buffer.byteLength(file.dataBase64, 'base64'), dataBase64: file.dataBase64 }),
   }));
 }
 
@@ -61,15 +62,8 @@ async function mcpPages(file: ReadImage, howToRead: PagesOfFile['howToRead'], si
     part.type === 'text' ? [{ type: 'text', text: part.text }] : part.type === 'picture' ? [mcpPicture(part)] : []));
 }
 
-/**
- * The pictures and PDFs of a result as another program gets them. `keep` puts one that no file on disk holds where the
- * program can open it, and gives the path.
- */
-export async function mcpFiles(
-  { images, files }: Pick<ToolRunOutput, 'images' | 'files'>,
-  signal?: AbortSignal,
-  keep?: (file: ToolFile) => Promise<string | undefined>,
-): Promise<McpContent[]> {
+/** The pictures and PDFs of a result as another program gets them. */
+export async function mcpFiles({ images, files }: Pick<ToolRunOutput, 'images' | 'files'>, signal?: AbortSignal): Promise<McpContent[]> {
   return (await Promise.all((images ?? []).map(async (image) => {
     const { mimeType, dataBase64, path } = image;
     const isPdf = mimeType === 'application/pdf';
@@ -83,7 +77,7 @@ export async function mcpFiles(
         ];
       }
       const brought = files?.find((file) => file.dataBase64 === dataBase64);
-      const keptAt = brought ? await keep?.(brought) : undefined;
+      const keptAt = brought?.path;
       const howToRead = keptAt !== undefined ? () => `The whole file is at "${keptAt}".` : brought || path === undefined ? undefined : readWithTool(path);
       return await mcpPages(image, howToRead, signal);
     } catch (err) {

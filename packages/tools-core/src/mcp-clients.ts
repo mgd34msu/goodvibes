@@ -808,7 +808,7 @@ function buildCoreTools(
         ctx.exposure?.record(ctx.sessionId, 'mcp', serverId);
         const answer = await callTool(t.name, input, ctx);
         ctx.passMcpResult?.(answer);
-        const { isError, text, images, files } = readMcpToolResult(t.name, answer);
+        const { isError, text, images, files } = await readMcpToolResult(t.name, answer, ctx);
         ctx.taintLedger?.recordRead(ctx.sessionId, 'mcp', serverId, text);
         const given = {
           ...(images.length > 0 ? { images } : {}),

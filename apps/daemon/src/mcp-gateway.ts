@@ -14,7 +14,6 @@ import {
   type McpReadResourceResult,
   type McpResourceContentItem,
 } from '@goodvibes/tools-core';
-import { keepForProgram } from './attachment-files.ts';
 import {
   assertPrincipalCanAccessSession,
   FORWARDING_HEADERS,
@@ -613,6 +612,7 @@ export class McpUpstreamGateway {
         ...(wsCtx?.readOnlyWorkspaceRoots ? { readOnlyWorkspaceRoots: wsCtx.readOnlyWorkspaceRoots } : {}),
         signal,
         ...(onProgress || activeTurnId !== null ? { onProgress: tellProgress } : {}),
+        isForProgram: true,
         exposure: this.daemon.exposure,
         taintLedger: this.daemon.policy.taintLedger,
         requireOsContainment: this.daemon.policy.requiresOsContainment(),
@@ -621,7 +621,7 @@ export class McpUpstreamGateway {
       return jsonRpcResult(id, {
         content: [
           { type: 'text', text: res.ok ? res.output : toolFailureText(requestedName, res) },
-          ...await mcpFiles(res, signal, (file) => keepForProgram(this.daemon.dataDir, record.sessionId, file, signal)),
+          ...await mcpFiles(res, signal),
         ],
         isError: !res.ok,
       });

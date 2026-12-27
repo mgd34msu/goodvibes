@@ -6,12 +6,12 @@ import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { appendFile, mkdir, open, readdir, realpath, rm, stat, statfs } from 'node:fs/promises';
 import { join } from 'node:path';
-import { noRoomFor, standsInMessage, type AttachmentRecord } from '@goodvibes/contracts';
+import { MAX_ATTACHMENT_BYTES, noRoomFor, standsInMessage, type AttachmentRecord } from '@goodvibes/contracts';
 import { mediaTypeOf } from '@goodvibes/documents/picture-types';
 import { unfinishedPath } from '@goodvibes/documents/whole-files';
 import { freeSpaceIn } from '@goodvibes/sandbox';
-import { beginningOfFile, bytesOfFile } from '@goodvibes/tools-core';
-import { attachmentFilesDir, isPictureOrPdf } from './attachment-files.ts';
+import { beginningOfFile, bytesOfFile, type KeptFile } from '@goodvibes/tools-core';
+import { attachmentFilesDir, isPictureOrPdf, placeForCommands } from './attachment-files.ts';
 import { withKeyedLock } from './auth-principals.ts';
 import { heldFilePath, keepWholeFile, seenFilePath } from './seen-files.ts';
 
@@ -101,14 +101,23 @@ export interface LooseFile {
   readonly mediaType: string | undefined;
 }
 
-/** Writes a file as it comes. Whoever asks for it removes what is not kept in the end; the next start does so too. */
+/**
+ * Writes a file as it comes. Whoever asks for it removes what is not kept in the end; the next start does so too.
+ * @param knownSize refused at once when there is no room for so much
+ */
 export async function writeLoose(
   dataDir: string,
   name: string,
   pieces: Iterable<Uint8Array> | AsyncIterable<Uint8Array>,
+  knownSize = 0,
 ): Promise<LooseFile> {
   const dir = join(dataDir, 'attachments');
   await mkdir(dir, { recursive: true, mode: 0o700 });
+  const assertRoomFor = (needed: number): void => {
+    const free = freeSpaceIn(dir) ?? Infinity;
+    if (needed > free) throw noRoomFor(name, needed, free);
+  };
+  assertRoomFor(knownSize);
   const path = unfinishedPath(join(dir, randomUUID()));
   const hash = createHash('sha256');
   let sizeBytes = 0;
@@ -117,8 +126,7 @@ export async function writeLoose(
     for await (const piece of pieces) {
       sizeBytes += piece.length;
       // One that never ends must not fill the disk: it may only take up as much as it leaves free.
-      const free = freeSpaceIn(dir) ?? Infinity;
-      if (sizeBytes > free) throw noRoomFor(name, sizeBytes, free);
+      if (sizeBytes > knownSize) assertRoomFor(sizeBytes);
       hash.update(piece);
       await file.appendFile(piece);
     }
@@ -152,9 +160,20 @@ export async function attachFromDisk(
     const bytes = await bytesOfFile(path, 0, file.sizeBytes);
     return { ...file, sizeBytes: bytes.length, dataBase64: bytes.toString('base64') };
   }
-  const { path: loose, storedAs, sizeBytes } = await writeLoose(dataDir, file.name, piecesOfFile(path));
+  const { path: loose, storedAs, sizeBytes } = await writeLoose(dataDir, file.name, piecesOfFile(path), file.sizeBytes);
   keepWholeFile(dataDir, sessionId, loose, storedAs);
   return { ...file, sizeBytes, storedAs };
+}
+
+/** Keeps what a tool brought with the session, a large file as one that a message names. */
+export async function keepToolFile(dataDir: string, sessionId: string, name: string, bytes: Buffer): Promise<KeptFile> {
+  if (bytes.length <= MAX_ATTACHMENT_BYTES) return { path: await placeForCommands(dataDir, sessionId, name, bytes) };
+  const pieces = function* (): Generator<Uint8Array> {
+    for (let at = 0; at < bytes.length; at += PIECE_BYTES) yield bytes.subarray(at, at + PIECE_BYTES);
+  };
+  const { path: loose, storedAs } = await writeLoose(dataDir, name, pieces(), bytes.length);
+  keepWholeFile(dataDir, sessionId, loose, storedAs);
+  return { path: await placeForCommands(dataDir, sessionId, name, { storedAs }), storedAs };
 }
 
 /**

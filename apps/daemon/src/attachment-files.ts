@@ -18,7 +18,7 @@ import { attachedText, newestWithin, whoAttached, withAttachmentPaths, type Driv
 import type { EventSink } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
 import { freeMemory, removeTree } from '@goodvibes/sandbox';
-import { ATTACHMENT_PATH, countLines, readTextPart, tokensOfText, type AttachedFile, type FileOfConversation, type ToolFile } from '@goodvibes/tools-core';
+import { ATTACHMENT_PATH, countLines, readTextPart, tokensOfText, type AttachedFile, type FileOfConversation } from '@goodvibes/tools-core';
 import { heldFilePath } from './seen-files.ts';
 import { asFileText, CHARS_PER_TOKEN, partShown, roomForTexts, withinRoom, type FileText } from './texts-in-window.ts';
 import { workingCopy } from './working-copies.ts';
@@ -115,6 +115,13 @@ export function copyNameOf({ name, dataBase64, storedAs }: AttachmentRecord): { 
 export async function copyForCommands(dataDir: string, sessionId: string, file: AttachmentRecord): Promise<void> {
   const path = await keptFile(dataDir, sessionId, file);
   if (path !== undefined) await workingCopy(dataDir, sessionId, path);
+}
+
+/** Keeps a file with the session, or takes the one it is stored as, and gives where commands and outside programs find a copy. */
+export async function placeForCommands(dataDir: string, sessionId: string, name: string, content: Buffer | { readonly storedAs: string }): Promise<string> {
+  const path = 'storedAs' in content ? await keepStored(dataDir, sessionId, name, content.storedAs) : await keep(dataDir, sessionId, name, content);
+  if (path === undefined) throw new Error(`"${name}" is not here any more.`);
+  return workingCopy(dataDir, sessionId, path);
 }
 
 /** The files of what was looked at, so that not every page takes the whole message out of the store. */
@@ -260,12 +267,6 @@ async function filesForProgram(dataDir: string, sessionId: string, attachments: 
     ...(file.originalPath === undefined ? {} : { originalPath: await copy(file.originalPath) }),
   })));
   return { files, notes: saved.flatMap(({ notes }) => notes ?? []).map((note) => `[${note}]`) };
-}
-
-/** Puts a file a tool brought beside the attachments of the session, and a copy of it where an outside program can open it. Gives the path of the copy. */
-export async function keepForProgram(dataDir: string, sessionId: string, { name, mimeType, dataBase64 }: ToolFile, signal: AbortSignal | undefined): Promise<string | undefined> {
-  const { files: [kept] } = await filesForProgram(dataDir, sessionId, [{ id: name, name, mimeType, sizeBytes: Buffer.byteLength(dataBase64, 'base64'), dataBase64 }], signal);
-  return kept?.path;
 }
 
 function textBlock(name: string, text: string): string {

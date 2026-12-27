@@ -233,6 +233,15 @@ function repositoryAt(top: string, mayFollow: (own: string) => boolean): Reposit
   }
 }
 
+/** The repository that Git works with in a folder, and `top`, where its files are. A Git folder somewhere else only counts when the person trusts the folder. */
+export function repositoryAround(folder: string): Repository & { readonly top: string } | undefined {
+  for (let top = folder; ; top = dirname(top)) {
+    const found = repositoryAt(top, () => isTrustedByPerson(folder));
+    if (found) return { ...found, top };
+    if (found === null || top === dirname(top)) return undefined;
+  }
+}
+
 /** A file that has only just been written can change once more without its times telling. */
 const TIMES_APART_MS = 2000;
 const knownFiles = new Map<string, { readonly stamp: string; readonly files: string | null }>();

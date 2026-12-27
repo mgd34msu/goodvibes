@@ -76,7 +76,7 @@ export async function sendViaSmtp(config: {
   const fromAddr = assertNoHeaderInjection(config.from, 'from');
   const { mailboxes, header: to } = parseRecipients(assertNoHeaderInjection(config.to, 'to'));
   const subject = assertNoHeaderInjection(config.subject, 'subject');
-  const mail = config.mail ?? composeRfc5322Message({ from: fromAddr, to, subject, body: config.body });
+  const mail = config.mail ?? await composeRfc5322Message({ from: fromAddr, to, subject, body: config.body }, config.signal);
   assertSignInIsRead(config.user, config.pass);
   const sentFrom = SINGLE_EMAIL_RE.test(fromAddr) ? addressOnTheWay(fromAddr) : undefined;
   if (sentFrom === undefined) throw new Error('Invalid SMTP sender address');

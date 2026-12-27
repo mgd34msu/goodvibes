@@ -26,8 +26,8 @@ function wordsOfRefusal(): readonly string[] {
       strerror_l: { args: [FFIType.i32, FFIType.ptr], returns: FFIType.cstring },
     }).symbols;
     // The bit for the language of messages is this one on Linux and on macOS alike. An empty name is what the variables say.
-    const own: Pointer | null = newlocale(1 << 5, Buffer.from('\0'), null);
-    if (own !== null) words.add(String(errorIn(osConstants.errno.EACCES, own)).toLowerCase());
+    const own = newlocale(1 << 5, Buffer.from('\0'), null);
+    if (own !== null) words.add(String(errorIn(osConstants.errno.EACCES, own as Pointer)).toLowerCase());
   } catch {
     // Then it is recognised in English only.
   }

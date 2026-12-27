@@ -59,7 +59,7 @@ interface FrameToRead {
 }
 
 /** The site of a frame: empty while nothing has arrived for it, and none when it doesn't come from the web. */
-function siteOf(url: string): string | undefined {
+function siteOf(url = ''): string | undefined {
   const origin = originOf(url);
   if (origin !== undefined) return new URL(origin).hostname;
   return url === '' || url === ':' || url === 'about:blank' ? '' : undefined;

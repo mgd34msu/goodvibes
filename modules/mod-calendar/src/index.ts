@@ -31,10 +31,10 @@ import {
 import { CalendarKeeper, hasPassed, SYNC_EVERY_MS, type SyncSource } from './calendar-keeper.ts';
 import {
   assertSafeAttendeeEmail,
+  assertSafeCaldavBaseUrl,
   caldavCalendarMark,
   CaldavHttpError,
   deleteCaldavEvent,
-  discoverCaldavCalendars,
   getCaldavEtag,
   getCaldavEvent,
   isSafeAttendeeEmail,
@@ -47,6 +47,7 @@ import {
   type CaldavResource,
   type RsvpStatus,
 } from './caldav.ts';
+import { findCaldavCalendars, isSamePlace, maySignInAt } from './caldav-finding.ts';
 import {
   ArrivingFiles,
   inSlices,
@@ -874,8 +875,6 @@ interface CalendarStanding {
 
 const ACCOUNT_KINDS: Readonly<Record<CalendarAccountProvider, string>> = { 'google-oauth': 'Google OAuth', 'msgraph-oauth': 'Microsoft Graph', caldav: 'CalDAV' };
 
-/** The kinds of accounts that say which calendars they have. */
-const WITH_LIST: ReadonlySet<CalendarAccountProvider> = new Set(['google-oauth', 'msgraph-oauth']);
 /** Stands for the list of an account where a calendar would. */
 const listOf = (source: string): SyncedCalendar => ({ source, calendarId: '', address: '' });
 
@@ -1026,7 +1025,6 @@ export class CalendarStore {
         lastSyncedAt: this.marks.get(calendar)?.syncedAt ?? undefined,
         sync: () => this.keepCalendar(calendar, provider),
       }));
-      if (!WITH_LIST.has(provider)) return calendars;
       const readAt = this.calendars.listReadAt(source);
       const list = { id: syncKey(listOf(source)), lastSyncedAt: readAt || undefined, sync: () => this.readCalendarList(source, provider) };
       // The list of a new account comes first, for it says what is wanted. When it can't be read, the main calendar is synced without it.
@@ -1052,18 +1050,56 @@ export class CalendarStore {
   /** Reads which calendars an account has. One that it does not have any more goes here too, with its events. */
   private async readCalendarList(source: string, provider: CalendarAccountProvider): Promise<void> {
     const accountId = accountOf(source);
-    const listed = await (provider === 'msgraph-oauth' && accountId ? this.accounts.listMicrosoftCalendars(accountId) : this.listGoogleCalendars(accountId))
+    const isCaldav = provider === 'caldav';
+    const listed = await (isCaldav
+      ? this.listCaldavCalendars(source)
+      : provider === 'msgraph-oauth' && accountId ? this.accounts.listMicrosoftCalendars(accountId) : this.listGoogleCalendars(accountId))
       .catch((err: unknown) => {
         throw asSyncError(err, `The list of its calendars could not be read. ${err instanceof Error ? err.message : String(err)}`);
       });
     this.assertNotDisposed();
     if (accountId) this.assertAccountStillThere(accountId);
     const isNew = this.db.transaction(() => {
-      const list = this.calendars.takeList(source, listed);
+      const list = this.calendars.takeList(source, listed, isCaldav);
       for (const calendar of list.gone) this.clearCalendar(calendar);
       return list.isNew;
     })();
     if (isNew) this.notice.changed();
+  }
+
+  /**
+   * The calendars at a CalDAV server. Where the account has the address of one of them, only that one was asked for, and it is
+   * the main one. With the address of the server all of them are wanted, and there is no main one.
+   */
+  private async listCaldavCalendars(source: string): Promise<ListedCalendar[]> {
+    const { config } = await this.caldavTarget({ accountId: accountOf(source) });
+    const found = await findCaldavCalendars(config);
+    const isOneAsked = found.some(({ isAsked }) => isAsked);
+    const known = this.calendars.of(source);
+    return found.map(({ url, name, isAsked }) => ({
+      name,
+      isOnAtFirst: isAsked || !isOneAsked,
+      ...(isAsked && isSamePlace(url, config.baseUrl)
+        ? { calendarId: FIRST_CALENDAR.caldav, address: '' }
+        : { calendarId: known.find(({ address }) => address === url)?.calendarId ?? url, address: url }),
+    }));
+  }
+
+  /**
+   * Connects an account. The calendars of a CalDAV server are looked for before, so that a wrong address or sign-in is told
+   * while the person can still correct it. A server that does not answer now is asked again by itself.
+   */
+  async connectAccount(input: Parameters<CalendarAccountRegistry['registerAccount']>[0]): Promise<CalendarAccountRecord> {
+    this.assertNotDisposed();
+    const { provider, caldavUrl, credentials } = input;
+    if (provider === 'caldav' && caldavUrl?.trim() && credentials?.password) {
+      const { username = '', password } = credentials;
+      await this.discoverCalDav({ url: assertSafeCaldavBaseUrl(caldavUrl, { rejectPublicHttpHostname: true }), username, password }).catch((err: unknown) => {
+        if (asSyncError(err).kind === 'refused') throw err;
+      });
+      this.assertNotDisposed();
+    }
+    return this.accounts.registerAccount(input);
   }
 
   /** Switches a calendar of an account on, which gets its events, or off, which takes them away. */
@@ -1125,12 +1161,10 @@ export class CalendarStore {
     this.assertNotDisposed();
     if (accountId) this.accountAt(accountId, provider);
     const source = accountId ?? (provider === 'caldav' ? FROM_ENVIRONMENT.caldav : FROM_ENVIRONMENT['google-oauth']);
-    if (WITH_LIST.has(provider)) {
-      await this.keeper.run(syncKey(listOf(source)), () => this.readCalendarList(source, provider)).catch((err: unknown) => {
-        // The calendars that are known are synced without it. Why it did not come stands beside the account.
-        if (asSyncError(err).kind === 'unreachable') throw err;
-      });
-    }
+    await this.keeper.run(syncKey(listOf(source)), () => this.readCalendarList(source, provider)).catch((err: unknown) => {
+      // The calendars that are known are synced without it. Why it did not come stands beside the account.
+      if (asSyncError(err).kind === 'unreachable') throw err;
+    });
     const kept = this.keptOf(source, provider);
     let synced = 0;
     const failed: Array<{ readonly calendar: AccountCalendar; readonly err: CalendarSyncError }> = [];
@@ -1746,7 +1780,19 @@ export class CalendarStore {
     };
   }
 
-  private async resolveAccountCaldavConfigAsync(acc: CalendarAccountRecord): Promise<{
+  /**
+   * A sign-in goes only to the server it was entered for, and to where that server has its calendars. That can be another one
+   * of the same owner.
+   */
+  private assertSignInIsFor(server: string, asked: string, source: string): void {
+    const [from, to] = [new URL(server), new URL(asked)];
+    if (from.origin === to.origin) return;
+    const isListed = this.calendars.of(source).some(({ address }) => address === asked);
+    if (!isListed || !maySignInAt(from, to)) throw new Error(signInIsFor(from.origin, to.origin));
+  }
+
+  /** The calendar an event of the account is in, and the sign-in for it. */
+  private async resolveAccountCaldavConfigAsync(acc: CalendarAccountRecord, event: CalendarEventRecord): Promise<{
     readonly baseUrl: string;
     readonly username: string;
     readonly password: string;
@@ -1762,8 +1808,11 @@ export class CalendarStore {
     const { credentials: creds, unresolvedFields } = await this.accounts.readCredentialsStrictAsync(acc.id);
     if (unresolvedFields.length > 0) throw new Error(partsNotRead(`the calendar "${acc.label}"`, unresolvedFields));
     const pinnedGlobal = creds ? null : await this.resolvePinnedGlobalCaldavCredsAsync(new URL(safeBaseUrl).origin);
+    const address = this.calendars.of(acc.id)
+      .find((calendar) => calendar.address && calendar.calendarId === event.calendarId && event.remoteHref?.startsWith(calendar.address))?.address;
+    if (address) this.assertSignInIsFor(safeBaseUrl, address, acc.id);
     return {
-      baseUrl: safeBaseUrl,
+      baseUrl: address ?? safeBaseUrl,
       username: creds?.username ?? pinnedGlobal?.username ?? '',
       password: creds?.password ?? pinnedGlobal?.password ?? '',
       fetchImpl: this.options?.fetchImpl,
@@ -1809,7 +1858,7 @@ export class CalendarStore {
         await this.accounts.rsvpMicrosoftGraphEvent(acc.id, CalendarStore.extractMsGraphRemoteEventId(existing), status, existing.calendarId);
       } else if (acc?.provider === 'caldav' && existing.remoteHref) {
         caldavAccountId = acc.id;
-        const caldavCfg = await this.resolveAccountCaldavConfigAsync(acc);
+        const caldavCfg = await this.resolveAccountCaldavConfigAsync(acc, existing);
         this.assertNotDisposed();
         const remote = await getCaldavEvent(caldavCfg, existing.remoteHref);
         this.assertNotDisposed();
@@ -2129,16 +2178,17 @@ export class CalendarStore {
     return removed;
   }
 
+  /** `href` is the path at that server, `url` the whole address: the calendars can be at another server of the same owner. */
   async discoverCalDav(input: {
     readonly url: string;
     readonly username: string;
     readonly password: string;
-  }): Promise<Awaited<ReturnType<typeof discoverCaldavCalendars>>> {
+  }): Promise<Array<{ readonly href: string; readonly url: string; readonly displayName: string }>> {
     this.assertNotDisposed();
     const resolvedUser = await this.resolveExplicitCredentialAsync(input.username, 'username');
     const resolvedPass = await this.resolveExplicitCredentialAsync(input.password, 'password');
     this.assertNotDisposed();
-    return discoverCaldavCalendars({
+    const found = await findCaldavCalendars({
       baseUrl: input.url,
       username: resolvedUser,
       password: resolvedPass,
@@ -2146,6 +2196,7 @@ export class CalendarStore {
       dnsLookupFn: this.options?.dnsLookupFn,
       signal: this.disposeController.signal,
     });
+    return found.map(({ url, name }) => ({ href: new URL(url).pathname, url, displayName: name }));
   }
 
   /** Sync events from a CalDAV endpoint (`REPORT calendar-query`) with SSRF validation and credential origin pinning, preserving remoteHref & account credentials. */
@@ -2153,24 +2204,27 @@ export class CalendarStore {
     const target = await this.caldavTarget(input);
     // With a sign-in, or a time, of its own it is read this once. Otherwise it is kept in step from now on.
     if ([input.username, input.password, input.fromIso, input.toIso].some((value) => value !== undefined)) {
-      return this.readCaldav(target, input);
+      const result = await this.readCaldav(target, input);
+      // An address that is no calendar has no events either. This refuses it.
+      if (result.synced === 0) await caldavCalendarMark(target.config);
+      return result;
     }
     const { baseUrl } = target.config;
     const isElsewhere = input.url !== undefined && baseUrl !== (await this.caldavTarget({ accountId: input.accountId })).config.baseUrl;
-    const calendar: SyncedCalendar = {
-      source: target.account?.id ?? FROM_ENVIRONMENT.caldav,
-      calendarId: input.calendarId ?? FIRST_CALENDAR.caldav,
-      address: isElsewhere ? baseUrl : '',
-    };
+    const source = target.account?.id ?? FROM_ENVIRONMENT.caldav;
+    const address = isElsewhere ? baseUrl : '';
+    const calendarId = input.calendarId ?? this.calendars.of(source).find((known) => known.address === address)?.calendarId ?? FIRST_CALENDAR.caldav;
+    const calendar: SyncedCalendar = { source, calendarId, address };
     return this.keeper.run(syncKey(calendar), async () => {
       const assertWanted = this.assertWantedSince(calendar);
       this.withUnread.delete(syncKey(calendar));
-      return this.readCaldav(target, input, { calendar, mark: await caldavCalendarMark(target.config), assertWanted });
+      return this.readCaldav(target, { calendarId }, { calendar, mark: await caldavCalendarMark(target.config), assertWanted });
     });
   }
 
   /** Where the events are read, and with which sign-in. */
   private async caldavTarget(input: CaldavSyncInput): Promise<CaldavTarget> {
+    const source = input.accountId ?? FROM_ENVIRONMENT.caldav;
     const fetchImpl = this.options?.fetchImpl ?? fetch;
     const validateCaldavUrl = async (raw: string, label: string): Promise<string> =>
       fetchImpl === fetch || this.options?.dnsLookupFn
@@ -2197,13 +2251,9 @@ export class CalendarStore {
       acc = this.accountAt(input.accountId, 'caldav');
       if (!acc.caldavUrl?.trim()) throw new Error(noAddressStored(acc));
       const pinnedUrl = assertSafeServiceBaseUrl(acc.caldavUrl, 'CalDAV URL', { preserveTrailingSlash: true });
-      const pinnedOrigin = new URL(pinnedUrl).origin;
       const rawUrl = input.url ?? pinnedUrl;
       safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
-      const targetOrigin = new URL(safeUrl).origin;
-      if (targetOrigin !== pinnedOrigin) {
-        throw new Error(signInIsFor(pinnedOrigin, targetOrigin));
-      }
+      this.assertSignInIsFor(pinnedUrl, safeUrl, source);
       const { credentials: creds, unresolvedFields } = await this.accounts.readCredentialsStrictAsync(acc.id);
       if (
         (explicitUser === undefined && unresolvedFields.includes('username'))
@@ -2211,7 +2261,7 @@ export class CalendarStore {
       ) {
         throw new Error(partsNotRead(`the calendar "${acc.label}"`, unresolvedFields));
       }
-      const pinnedGlobal = creds ? null : await this.resolvePinnedGlobalCaldavCredsAsync(targetOrigin);
+      const pinnedGlobal = creds ? null : await this.resolvePinnedGlobalCaldavCredsAsync(new URL(pinnedUrl).origin);
       user = explicitUser ?? creds?.username ?? pinnedGlobal?.username ?? '';
       pass = explicitPass ?? creds?.password ?? pinnedGlobal?.password ?? '';
     } else {
@@ -2255,12 +2305,7 @@ export class CalendarStore {
         }
         const rawUrl = input.url ?? vaultUrl.value;
         safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
-        const targetOrigin = new URL(safeUrl).origin;
-        const safeVaultUrl = assertSafeServiceBaseUrl(vaultUrl.value, 'CALDAV_URL', { preserveTrailingSlash: true });
-        const pinnedVaultOrigin = new URL(safeVaultUrl).origin;
-        if (targetOrigin !== pinnedVaultOrigin) {
-          throw new Error(signInIsFor(pinnedVaultOrigin, targetOrigin));
-        }
+        this.assertSignInIsFor(assertSafeServiceBaseUrl(vaultUrl.value, 'CALDAV_URL', { preserveTrailingSlash: true }), safeUrl, source);
         if (explicitPass === undefined) this.assertPasswordIsFor(vaultPassword.value, vaultUrl.value);
         const vaultUser = explicitUser !== undefined ? { present: false, value: undefined } : await this.lookupVaultDetailedAsync('CALDAV_USERNAME', false);
         if (vaultUser.present && !vaultUser.value) {
@@ -2288,12 +2333,7 @@ export class CalendarStore {
         }
         const rawUrl = input.url ?? envUrl.value;
         safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
-        const targetOrigin = new URL(safeUrl).origin;
-        const safeEnvUrl = assertSafeServiceBaseUrl(envUrl.value, 'CALDAV_URL', { preserveTrailingSlash: true });
-        const pinnedEnvOrigin = new URL(safeEnvUrl).origin;
-        if (targetOrigin !== pinnedEnvOrigin) {
-          throw new Error(signInIsFor(pinnedEnvOrigin, targetOrigin));
-        }
+        this.assertSignInIsFor(assertSafeServiceBaseUrl(envUrl.value, 'CALDAV_URL', { preserveTrailingSlash: true }), safeUrl, source);
         const envUser = explicitUser !== undefined ? { present: false, value: undefined } : await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false);
         if (envUser.present && !envUser.value) {
           throw new Error(cantBeRead('CALDAV_USERNAME'));
@@ -2320,12 +2360,7 @@ export class CalendarStore {
           if (!resolvedCombinedUrl) throw new Error(notEntered('CALDAV_URL'));
           const rawUrl = input.url ?? resolvedCombinedUrl;
           safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
-          const targetOrigin = new URL(safeUrl).origin;
-          const safeCombinedUrl = assertSafeServiceBaseUrl(resolvedCombinedUrl, 'CALDAV_URL', { preserveTrailingSlash: true });
-          const pinnedOrigin = new URL(safeCombinedUrl).origin;
-          if (targetOrigin !== pinnedOrigin) {
-            throw new Error(signInIsFor(pinnedOrigin, targetOrigin));
-          }
+          this.assertSignInIsFor(assertSafeServiceBaseUrl(resolvedCombinedUrl, 'CALDAV_URL', { preserveTrailingSlash: true }), safeUrl, source);
           let resolvedUser: string | undefined;
           if (explicitUser === undefined) {
             const rawCombinedUser = (await this.options!.secretResolverAsync!('CALDAV_USERNAME'))?.trim();
@@ -2352,15 +2387,10 @@ export class CalendarStore {
             throw new Error(NO_CALDAV_SERVER);
           }
           safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
-          const targetOrigin = new URL(safeUrl).origin;
           if (!configuredGlobalUrl) {
             throw new Error(notEntered('CALDAV_URL'));
           }
-          const safeGlobalUrl = assertSafeServiceBaseUrl(configuredGlobalUrl, 'CALDAV_URL', { preserveTrailingSlash: true });
-          const pinnedGlobalOrigin = new URL(safeGlobalUrl).origin;
-          if (targetOrigin !== pinnedGlobalOrigin) {
-            throw new Error(signInIsFor(pinnedGlobalOrigin, targetOrigin));
-          }
+          this.assertSignInIsFor(assertSafeServiceBaseUrl(configuredGlobalUrl, 'CALDAV_URL', { preserveTrailingSlash: true }), safeUrl, source);
           const tierUser = explicitUser !== undefined
             ? { present: false, value: undefined }
             : (useVaultTier ? await this.lookupVaultDetailedAsync('CALDAV_USERNAME', false) : await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false));
@@ -2891,7 +2921,7 @@ export class CalendarStore {
     if (acc?.provider === 'caldav' && stored.remoteHref) {
       // A server refuses a series without a date, so with its last date the series goes.
       if (series && !this.hasDateBesides(series, dateMs)) return this.deleteWhole(series, true);
-      const caldavCfg = await this.resolveAccountCaldavConfigAsync(acc);
+      const caldavCfg = await this.resolveAccountCaldavConfigAsync(acc, stored);
       this.assertNotDisposed();
       let remote: CaldavEvent | null = null;
       try {
@@ -2947,7 +2977,7 @@ export class CalendarStore {
     const seriesUid = withItsSeries ? stored.seriesUid : undefined;
     const acc = stored.accountId ? this.accounts.getAccount(stored.accountId) : null;
     if (acc?.provider === 'caldav' && stored.remoteHref) {
-      const caldavCfg = await this.resolveAccountCaldavConfigAsync(acc);
+      const caldavCfg = await this.resolveAccountCaldavConfigAsync(acc, stored);
       this.assertNotDisposed();
       await deleteCaldavEvent(caldavCfg, stored.remoteHref, stored.etag);
     } else if (acc?.provider === 'msgraph-oauth' && stored.id.startsWith('msgraph_')) {
@@ -3456,7 +3486,7 @@ export function createCalendarModule(
       ctx.registerRpc({
         method: 'calendar.caldav.discover',
         riskClass: 'admin',
-        description: 'Discover CalDAV calendar collections via PROPFIND',
+        description: 'Find the calendars of a user at a CalDAV server, from the address of the server, of the user there or of one calendar. `url` is the address of each',
         inputSchema: z.object({ url: z.string().url(), username: z.string(), password: z.string() }),
         handler: async (p) => {
           chats.ofCall();
@@ -3500,7 +3530,7 @@ export function createCalendarModule(
       ctx.registerRpc({
         method: 'calendar.accounts.register',
         riskClass: 'admin',
-        description: 'Register a Google OAuth, Microsoft Graph OAuth, or CalDAV calendar account',
+        description: 'Register a Google OAuth, Microsoft Graph OAuth, or CalDAV calendar account. `caldavUrl` is the address of the server or of one calendar there; an address without a calendar and a wrong password are refused',
         inputSchema: z.object({
           id: z.string().optional(),
           label: z.string().min(1),
@@ -3521,7 +3551,7 @@ export function createCalendarModule(
         }),
         handler: async (p) => {
           chats.ofCall();
-          return requireStore().accounts.registerAccount({
+          return requireStore().connectAccount({
             ...p,
             provider: p.provider as CalendarAccountProvider,
             ...(p.credentials ? { credentials: p.credentials as CalendarAccountCredentials } : {}),

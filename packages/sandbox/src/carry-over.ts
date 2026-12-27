@@ -1,5 +1,5 @@
 /** What a file has besides its content goes along when a new one takes its place: its group, its access list and its attributes. */
-import { fchmodSync, fchownSync, fstatSync, lstatSync, type Stats } from 'node:fs';
+import { chmodSync, fchmodSync, fchownSync, fstatSync, lstatSync, type Stats } from 'node:fs';
 import { dlopen, FFIType } from 'bun:ffi';
 import { LIBRARIES } from './connection-checks.ts';
 
@@ -88,6 +88,21 @@ function macCallsOf(library: string): MacCalls {
   };
 }
 
+/** What Linux and macOS both have, and Node has not. */
+interface FileCalls {
+  readonly setMode: (file: number | string, mode: number) => boolean;
+}
+
+function fileCallsOf(library: string): FileCalls {
+  const { symbols } = dlopen(library, {
+    fchmod: { args: [i32, u32], returns: i32 },
+    chmod: { args: [ptr, u32], returns: i32 },
+  });
+  return {
+    setMode: (file, mode) => (typeof file === 'number' ? symbols.fchmod(file, mode) : symbols.chmod(named(file), mode)) === 0,
+  };
+}
+
 /** From the library of this system, once. Undefined where it can't be loaded. */
 function once<T>(load: (library: string) => T): () => T | undefined {
   let loaded: T | null | undefined;
@@ -108,6 +123,17 @@ function once<T>(load: (library: string) => T): () => T | undefined {
 
 const attributes = once(attributesOf);
 const macCalls = once(macCallsOf);
+const fileCalls = once(fileCallsOf);
+
+/**
+ * Sets the permissions of an open file, or of what is at a path, with those bits that Bun leaves out: that what is new in a folder
+ * gets its group, that only who has made something in there can delete it, and that a program runs as its owner or group.
+ */
+export function setWholeMode(file: number | string, mode: number): void {
+  if ((mode & 0o7000) !== 0 && fileCalls()?.setMode(file, mode)) return;
+  if (typeof file === 'number') fchmodSync(file, mode);
+  else chmodSync(file, mode);
+}
 
 function gives(fd: number, uid: number, gid: number): boolean {
   try {

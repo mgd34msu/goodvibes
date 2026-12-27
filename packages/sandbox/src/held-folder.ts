@@ -1,5 +1,5 @@
 import {
-  chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, read as readFile, readdirSync,
+  closeSync, constants, existsSync, fchmodSync, fstatSync, fsync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, read as readFile, readdirSync,
   readlinkSync, renameSync, rmdirSync, symlinkSync, unlinkSync, write, writeSync, type Dirent, type Stats,
 } from 'node:fs';
 import { copyFile, open, readdir } from 'node:fs/promises';
@@ -7,7 +7,7 @@ import { constants as system } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { dlopen, FFIType, read } from 'bun:ffi';
-import { carryOver, onlyRights } from './carry-over.ts';
+import { carryOver, onlyRights, setWholeMode } from './carry-over.ts';
 import { LIBRARIES } from './connection-checks.ts';
 import { NO_FOLDER, renameIfFree } from './exchange-paths.ts';
 import { DELETION_ROUNDS, removeTree } from './fs-safety.ts';
@@ -329,7 +329,7 @@ abstract class Held implements HeldFolder {
 const ANY_PLACE = 0o10000000;
 const PLACE = ANY_PLACE | FOLDER;
 /** The mode of a folder in which new files get its group. */
-const GIVES_GROUP = 0o2000;
+export const GIVES_GROUP = 0o2000;
 
 /** On Linux the path `/proc/self/fd/<number>` is the opened folder itself. Without a number, `path` is one nothing else writes to. */
 export class FolderByPath extends Held {
@@ -406,7 +406,7 @@ export class FolderByPath extends Held {
     this.do(() => {
       const fd = openSync(placeIn(this.at, name), kind | NOFOLLOW);
       try {
-        chmodSync(`/proc/self/fd/${fd}`, mode);
+        setWholeMode(`/proc/self/fd/${fd}`, mode);
       } finally {
         closeSync(fd);
       }

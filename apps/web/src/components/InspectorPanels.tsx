@@ -638,7 +638,9 @@ export function InspectorPanels(props: {
     onSendToChatRef.current?.([
       `Review comment on \`${filePath}:${hunk.newStart}\` (${hunk.header}):`,
       fenced(lines, 'diff'),
-      ...(left > 0 ? [`(The first ${COMMENTED_LINES} lines of this part. The file has the other ${left.toLocaleString('en-US')}.)`] : []),
+      ...(left > 0 || hunk.isCut
+        ? [`(Only the beginning of this part. The file has the ${hunk.isCut ? 'rest' : `other ${left.toLocaleString('en-US')} lines`}.)`]
+        : []),
       comment,
     ].join('\n'));
   }, []);
@@ -1661,7 +1663,7 @@ export function InspectorPanels(props: {
       <ConfirmDialog
         open={confirmRevertHunk !== null}
         title="Take Back This Part?"
-        message={confirmRevertHunk ? `This change of “${confirmRevertHunk.filePath}” is lost:\n\n${confirmRevertHunk.hunk.lines.slice(0, 6).map((l) => l.text).join('\n')}${confirmRevertHunk.hunk.lines.length > 6 ? `\n… and ${(confirmRevertHunk.hunk.lines.length - 6).toLocaleString()} more lines` : ''}` : ''}
+        message={confirmRevertHunk ? `This change of “${confirmRevertHunk.filePath}” is lost:\n\n${confirmRevertHunk.hunk.lines.slice(0, 6).map((l) => l.text).join('\n')}${confirmRevertHunk.hunk.isCut ? '\n… and more' : confirmRevertHunk.hunk.lines.length > 6 ? `\n… and ${(confirmRevertHunk.hunk.lines.length - 6).toLocaleString()} more lines` : ''}` : ''}
         confirmLabel="Take Back"
         danger
         onCancel={() => setConfirmRevertHunk(null)}

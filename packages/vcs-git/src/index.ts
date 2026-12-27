@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type CheckpointRecord, type GoodVibesModule, isBranchName, type ModuleContext, type WorktreeLoss } from '@goodvibes/contracts';
@@ -10,7 +11,6 @@ import {
   isInWorkFolder,
   makeWorkFolder,
   openFolder,
-  openInPlace,
   openOrMakeFolder,
   Pace,
   removeIfUnfinished,
@@ -37,8 +37,8 @@ import {
   nameText, onNames, placeOf, readGit, textName,
 } from './file-names.ts';
 import { readProjectRemotes, type ForgeAddresses } from './forge-repositories.ts';
-import { HeldFiles, readAndClose } from './held-files.ts';
-import { findHunkBytes, HUNK_PLACE, readPatchName, writePatchName, type PatchName } from './hunk-patch.ts';
+import { HeldFiles } from './held-files.ts';
+import { HunkFinder, readPickedHunk, writePatchName, type PatchName } from './hunk-patch.ts';
 import { createFolderLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 import { failedCommit, failedGit } from './not-committed.ts';
 import { restoreHiddenCheckpoint } from './restore.ts';
@@ -1917,43 +1917,14 @@ async function applyValidatedSingleHunk(
   containment?: VcsContainmentOptions,
 ): Promise<void> {
   const c = pickContainment(containment);
-  // A header with a Windows line end means that all of the patch was turned into such lines. Otherwise they are the file's own.
-  const normalized = /^[^\n]*\r\n/.test(patch) ? patch.replace(/\r\n/g, '\n') : patch;
-  if (!normalized.trim() || normalized.length > 512 * 1024) {
-    throw new Error('Invalid hunk patch size');
-  }
-  const rawLines = normalized.split('\n');
-  while (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop();
-  // Strip optional leading `diff --git ...` / `index ...` metadata ONLY if produced by plain `git diff`, never extended mode/rename/binary headers
-  let idx = 0;
-  if (rawLines[idx]?.startsWith('diff --git ')) idx += 1;
-  if (rawLines[idx]?.startsWith('index ')) idx += 1;
-
-  const oldName = readPatchName(rawLines[idx] ?? '', '--- a/');
-  const newName = readPatchName(rawLines[idx + 1] ?? '', '+++ b/');
-  const place = HUNK_PLACE.exec(rawLines[idx + 2] ?? '')?.[0];
-  if (oldName === undefined || newName === undefined) {
-    throw new Error('Hunk patch must begin with valid --- / +++ single-file headers');
-  }
+  const picked = await readPickedHunk(patch);
+  const { oldName, newName, place, shown, isCut } = picked;
   const oldPath = oldName && assertSafeRelativePatchPath(oldName);
   const newPath = newName && assertSafeRelativePatchPath(newName);
   // A renamed file is there under its new name only, so that is where a change in it goes.
   const path = newPath ?? oldPath;
   if (path === null) {
     throw new Error('Hunk patch cannot have /dev/null for both old and new paths');
-  }
-  if (!place) {
-    throw new Error('Hunk patch must contain a valid @@ unified hunk header');
-  }
-  const bodyLines = rawLines.slice(idx + 3);
-  if (bodyLines.length === 0) {
-    throw new Error('Hunk patch body cannot be empty');
-  }
-  for (const line of bodyLines) {
-    const ch = line[0];
-    if (ch !== ' ' && ch !== '+' && ch !== '-' && line !== '\\ No newline at end of file') {
-      throw new Error('Hunk patch contains invalid or multi-hunk/header line');
-    }
   }
 
   const name = (newName ?? oldName)!;
@@ -1965,27 +1936,24 @@ async function applyValidatedSingleHunk(
     && !(await listNameBytes(safeCwd, ['ls-files', '--cached', ...(isDamagedName(path) ? [] : ['--', path])], c)).some((known) => known.equals(name.bytes))) {
     throw new Error(`${actionLabel} failed: "${path}" is a new file that Git has no copy of. Delete it yourself if you do not want it.`);
   }
-  const tmpDir = makeWorkFolder();
-  // Where Git as a whole runs in the sandbox, its filters can write in there too: so nothing goes through a link.
-  const [patchPath, shownPath] = [join(tmpDir, 'patch'), join(tmpDir, 'shown')];
-  let body: Buffer = Buffer.from(bodyLines.join('\n'), 'utf8');
-  try {
-    if (bodyLines.some((line) => line.includes('\ufffd'))) {
-      // Text in another encoding than UTF-8 comes back damaged, so the bytes are taken from Git once more.
-      let found: Buffer | undefined;
-      for (const mode of shownIn) {
-        const paths = oldPath !== null && oldPath !== path ? [oldPath, path] : [path];
-        const where = paths.some(isDamagedName) ? [] : ['--', ...paths];
-        const shown = await git(safeCwd, [...DIFF_ARGS, `--output=${shownPath}`, ...DIFF_MODE_ARGS[mode], ...where], { ...c, extraRwBinds: [tmpDir] });
-        const bytes = shown.ok ? readAndClose(openInPlace(shownPath)) : undefined;
-        found = bytes && findHunkBytes(bytes, place, bodyLines);
-        if (found) break;
-      }
-      if (!found) throw new Error(`${actionLabel} failed: this change is not there any more. Refresh and pick it again.`);
-      body = found;
+  let body: Buffer | undefined;
+  if (isCut || shown.includes('\ufffd')) {
+    // Text in another encoding than UTF-8 comes back damaged, and a very long change without its end, so the bytes are taken from Git once more.
+    const paths = oldPath !== null && oldPath !== path ? [oldPath, path] : [path];
+    const where = paths.some(isDamagedName) ? [] : ['--', ...paths];
+    for (const mode of shownIn) {
+      const finder = new HunkFinder(picked);
+      const res = await git(safeCwd, [...DIFF_ARGS, ...DIFF_MODE_ARGS[mode], ...where], { ...c, onOutput: (piece) => finder.take(piece) });
+      body = res.ok ? finder.end() : undefined;
+      if (body) break;
     }
-    writeFileSync(patchPath, Buffer.concat([
-      Buffer.from(`${canonicalOldLine}\n${canonicalNewLine}\n${place}\n`, 'utf8'), body, Buffer.from('\n'),
+    if (!body) throw new Error(`${actionLabel} failed: this change is not there any more. Refresh and pick it again.`);
+  }
+  const tmpDir = makeWorkFolder();
+  try {
+    const patchPath = join(tmpDir, 'patch');
+    await writeFile(patchPath, Buffer.concat([
+      Buffer.from(`${canonicalOldLine}\n${canonicalNewLine}\n${place}\n`, 'utf8'), body ?? Buffer.from(shown, 'utf8'), Buffer.from('\n'),
     ]), { flag: 'wx' });
     const res = await git(safeCwd, ['apply', ...applyArgs, '--whitespace=nowarn', '--', patchPath], { ...c, extraRoBinds: [tmpDir] });
     if (!res.ok) throw failedGit(safeCwd, actionLabel, res);
@@ -2261,21 +2229,21 @@ export function createVcsGitModule(options?: {
       ctx.registerRpc({
         method: 'git.revertHunk',
         riskClass: 'write',
-        description: 'Revert a single unified diff hunk in the working tree via git apply --reverse',
+        description: 'Revert a single unified diff hunk in the working tree via git apply --reverse. Of a very long one its first lines are enough',
         inputSchema: z.object({ cwd: z.string().min(1), patch: z.string().min(1) }),
         handler: async (input) => { await revertHunkChanges(input.cwd, input.patch, containment); return { ok: true }; },
       });
       ctx.registerRpc({
         method: 'git.stageHunk',
         riskClass: 'write',
-        description: 'Stage a single unified diff hunk into the git index via git apply --cached',
+        description: 'Stage a single unified diff hunk into the git index via git apply --cached. Of a very long one its first lines are enough',
         inputSchema: z.object({ cwd: z.string().min(1), patch: z.string().min(1) }),
         handler: async (input) => { await stageHunkChanges(input.cwd, input.patch, containment); return { ok: true }; },
       });
       ctx.registerRpc({
         method: 'git.unstageHunk',
         riskClass: 'write',
-        description: 'Unstage a single unified diff hunk from the git index via git apply --cached --reverse',
+        description: 'Unstage a single unified diff hunk from the git index via git apply --cached --reverse. Of a very long one its first lines are enough',
         inputSchema: z.object({ cwd: z.string().min(1), patch: z.string().min(1) }),
         handler: async (input) => { await unstageHunkChanges(input.cwd, input.patch, containment); return { ok: true }; },
       });

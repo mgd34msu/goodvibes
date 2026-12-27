@@ -1,6 +1,6 @@
 /** The parts of the packages for pictures and PDFs that are used and come without types of their own, or not with all. */
 declare module 'utif2' {
-  const UTIF: import('./tiff-pages.ts').Utif;
+  const UTIF: import('./tiff-unpack.ts').Utif;
   export default UTIF;
 }
 

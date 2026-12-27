@@ -31,20 +31,24 @@ export interface PassedOn {
   readonly signal: AbortSignal;
 }
 
-const CLIENT = new URL('http://client');
+export const CLIENT = new URL('http://client');
 /** These belong to one connection, and there are two. */
-const OF_ONE_CONNECTION: ReadonlySet<string> = new Set([
+export const OF_ONE_CONNECTION: ReadonlySet<string> = new Set([
   'connection', 'keep-alive', 'proxy-connection', 'proxy-authorization', 'proxy-authenticate', 'te', 'trailer', 'transfer-encoding', 'upgrade',
 ]);
 
 const allOf = (headers: HeaderLines, name: string): readonly string[] => headers.filter(([one]) => one.toLowerCase() === name).map(([, value]) => value);
 /** The name is given in small letters. */
 export const headerOf = (headers: HeaderLines, name: string): string | undefined => allOf(headers, name)[0];
-const without = (headers: HeaderLines, names: ReadonlySet<string>): HeaderLines => headers.filter(([name]) => !names.has(name.toLowerCase()));
+/** The names are given in small letters. */
+export function without(headers: HeaderLines, names: Iterable<string>): HeaderLines {
+  const all = new Set(names);
+  return headers.filter(([name]) => !all.has(name.toLowerCase()));
+}
 
-class BadRequest extends Error {}
+export class BadRequest extends Error {}
 
-async function readHeaders(arriving: Arriving): Promise<HeaderLines> {
+export async function readHeaders(arriving: Arriving): Promise<HeaderLines> {
   const headers: (readonly [string, string])[] = [];
   let left = MAX_HEAD_BYTES;
   for (let line = await arriving.line(left); line !== ''; line = await arriving.line(left)) {
@@ -56,10 +60,10 @@ async function readHeaders(arriving: Arriving): Promise<HeaderLines> {
   return headers;
 }
 
-type Length = number | 'chunked' | undefined;
+export type Length = number | 'chunked' | undefined;
 
 /** How long a request is. Two servers that read this in different ways would take a part of one request for the next one. */
-function lengthOfRequest(headers: HeaderLines): Length {
+export function lengthOfRequest(headers: HeaderLines): Length {
   const encodings = allOf(headers, 'transfer-encoding');
   const lengths = new Set(allOf(headers, 'content-length'));
   if (encodings.length === 0 && lengths.size === 0) return undefined;
@@ -70,14 +74,14 @@ function lengthOfRequest(headers: HeaderLines): Length {
 }
 
 /** Without a length, an answer goes on until the connection is closed. */
-function lengthOfAnswer(headers: HeaderLines): Length {
+export function lengthOfAnswer(headers: HeaderLines): Length {
   if (allOf(headers, 'transfer-encoding').some((one) => /\bchunked\b/i.test(one))) return 'chunked';
   const length = headerOf(headers, 'content-length');
   return length !== undefined && /^\d{1,15}$/.test(length) ? Number(length) : undefined;
 }
 
 /** Waits until the other side has taken so much that more can follow. One that is gone takes everything. */
-async function write(socket: Socket, part: Uint8Array | string): Promise<void> {
+export async function write(socket: Socket, part: Uint8Array | string): Promise<void> {
   if (socket.destroyed || socket.write(part)) return;
   await new Promise<void>((resolve) => {
     const goOn = (): void => {
@@ -90,9 +94,9 @@ async function write(socket: Socket, part: Uint8Array | string): Promise<void> {
   });
 }
 
-const headText = (first: string, headers: HeaderLines): string => `${first}\r\n${headers.map(([name, value]) => `${name}: ${value}\r\n`).join('')}\r\n`;
+export const headText = (first: string, headers: HeaderLines): string => `${first}\r\n${headers.map(([name, value]) => `${name}: ${value}\r\n`).join('')}\r\n`;
 
-async function sendBody(parts: AsyncIterable<Uint8Array>, inChunks: boolean, to: Socket): Promise<void> {
+export async function sendBody(parts: AsyncIterable<Uint8Array>, inChunks: boolean, to: Socket): Promise<void> {
   for await (const part of parts) {
     if (part.byteLength === 0) continue;
     if (inChunks) to.write(`${part.byteLength.toString(16)}\r\n`);
@@ -103,7 +107,7 @@ async function sendBody(parts: AsyncIterable<Uint8Array>, inChunks: boolean, to:
 }
 
 /** Over a network nothing arrives so fast that it couldn't be paused. */
-function pausable({ localAddress, remoteAddress, remotePort }: Socket): void {
+export function pausable({ localAddress, remoteAddress, remotePort }: Socket): void {
   if (remoteAddress && remotePort && remoteAddress === localAddress) makePausable(remoteAddress, remotePort);
 }
 

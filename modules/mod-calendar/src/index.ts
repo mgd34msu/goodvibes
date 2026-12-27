@@ -2,8 +2,8 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  addressNotSaved, chatsOf, defineModule, firstChars, HeldKeys, notEntered, onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, userTimeZone,
-  whyNotRead, whyNotSent, type GoodVibesModule, type OutsideKey, type RpcMethodRegistration,
+  addressNotSaved, chatsOf, defineModule, firstChars, hasToLookLike, HeldKeys, notEntered, onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead,
+  SignInNeededError, userTimeZone, whyNotRead, whyNotSent, type GoodVibesModule, type OutsideKey, type RpcMethodRegistration,
 } from '@goodvibes/contracts';
 import { ChangeNotice, runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CALENDAR_MIGRATIONS } from './migrations.ts';
@@ -2408,14 +2408,17 @@ export class CalendarStore {
   private async caldavTarget(input: CaldavSyncInput): Promise<CaldavTarget> {
     const source = input.accountId ?? FROM_ENVIRONMENT.caldav;
     const fetchImpl = this.options?.fetchImpl ?? fetch;
-    const validateCaldavUrl = async (raw: string, label: string): Promise<string> =>
-      fetchImpl === fetch || this.options?.dnsLookupFn
+    const validateCaldavUrl = async (raw: string, label: string): Promise<string> => {
+      // One that is kept in a password manager or set where GoodVibes was started was not looked at when it was entered.
+      if (!URL.canParse(raw.trim())) throw new SignInNeededError(hasToLookLike('CALDAV_URL'));
+      return fetchImpl === fetch || this.options?.dnsLookupFn
         ? assertSafeServiceBaseUrlResolved(raw, label, {
             preserveTrailingSlash: true,
             ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
             signal: this.disposeController.signal,
           })
         : assertSafeServiceBaseUrl(raw, label, { preserveTrailingSlash: true });
+    };
 
     const explicitUser = input.username !== undefined
       ? await this.resolveExplicitCredentialAsync(input.username, 'username')

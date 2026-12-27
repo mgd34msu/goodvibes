@@ -457,6 +457,8 @@ export interface DaemonLiveServices {
   readonly optInRuntimes: DaemonOptInRuntimes;
   /** Called with the name of each secret that is stored or deleted. */
   readonly secretListeners: Set<(key: string) => void>;
+  /** Called when something else is known of keys that another password manager keeps. */
+  readonly outsideKeyListeners: Set<() => void>;
   currentJudgmentPort: JudgmentPort | undefined;
   currentDecisionTarget: DecisionTargetInfo | undefined;
   hub: KernelWsHub | null;

@@ -720,7 +720,6 @@ export class GitHubForgeService {
   private async requestJsonWithHeaders<T>(
     path: string | ((access: GitHubAccess) => string),
     init: { readonly method?: string | undefined; readonly body?: string | undefined },
-    label: string,
     maxBytes = MAX_GITHUB_RESPONSE_BYTES,
   ): Promise<{ readonly data: T; readonly headers: Headers }> {
     const access = this.access();
@@ -740,7 +739,7 @@ export class GitHubForgeService {
         throw new Error(serviceMoved('GitHub', resp.status));
       }
       if (!resp.ok) throw await refusalOf(resp, token);
-      const data = (await readBoundedJsonStrict(resp, maxBytes, label)) as T;
+      const data = (await readBoundedJsonStrict(resp, maxBytes, 'GitHub')) as T;
       return { data, headers: resp.headers };
     } catch (err) {
       if (init.method !== 'POST' || err instanceof RefusedError) throw err;
@@ -750,10 +749,9 @@ export class GitHubForgeService {
 
   private async requestJson<T>(
     path: string,
-    init: { readonly method?: string | undefined; readonly body?: string | undefined },
-    label: string,
+    init: { readonly method?: string | undefined; readonly body?: string | undefined } = {},
   ): Promise<T> {
-    const res = await this.requestJsonWithHeaders<T>(path, init, label);
+    const res = await this.requestJsonWithHeaders<T>(path, init);
     return res.data;
   }
 
@@ -878,7 +876,6 @@ export class GitHubForgeService {
           draft: input.draft ?? false,
         }),
       },
-      'GitHub PR create',
     );
     return {
       number: pr.number,
@@ -903,7 +900,7 @@ export class GitHubForgeService {
       html_url: string;
       head?: { ref?: string };
       base?: { ref?: string };
-    }, GitHubPullRequest>('pulls', 'GitHub PR list', { owner, repo, state, cursor }, (list) => list.map((pr) => ({
+    }, GitHubPullRequest>('pulls', { owner, repo, state, cursor }, (list) => list.map((pr) => ({
       number: pr.number,
       title: pr.title,
       state: pr.state,
@@ -915,14 +912,13 @@ export class GitHubForgeService {
 
   private async pageOfList<TRow, TItem extends { readonly number: number }>(
     what: 'pulls' | 'issues',
-    label: string,
     list: { readonly owner: string; readonly repo: string; readonly state: GitHubListState; readonly cursor: string | undefined },
     read: (rows: readonly TRow[]) => readonly TItem[],
   ): Promise<ListPage<TItem>> {
     const path = `/repos/${safeSlug(list.owner, 'owner')}/${safeSlug(list.repo, 'repo')}/${what}`;
     const query = { state: safeGitHubState(list.state), per_page: '100' };
     return readListPage(list.cursor, async (cursor) => {
-      const { data: rows, headers } = await this.requestJsonWithHeaders<TRow[]>(`${path}?${pageQuery(query, cursor)}`, {}, label, MAX_LIST_PAGE_BYTES);
+      const { data: rows, headers } = await this.requestJsonWithHeaders<TRow[]>(`${path}?${pageQuery(query, cursor)}`, {}, MAX_LIST_PAGE_BYTES);
       return { items: Array.isArray(rows) ? read(rows) : [], nextCursor: nextPageQuery(headers) };
     }, (item) => item.number);
   }
@@ -934,9 +930,9 @@ export class GitHubForgeService {
   async judgeFailedJob(owner: string, repo: string, suiteId: number, listed?: WorkflowRun): Promise<GitHubJobVerdict> {
     const repository = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}`;
     const run = listed ?? (await this.unlessForbidden(() => this.requestJson<{ workflow_runs?: WorkflowRun[] }>(
-      `${repository}/actions/runs?check_suite_id=${suiteId}&per_page=1`, {}, 'GitHub workflow run')))?.workflow_runs?.[0];
+      `${repository}/actions/runs?check_suite_id=${suiteId}&per_page=1`)))?.workflow_runs?.[0];
     const { status, conclusion } = run?.status !== undefined ? run : await this.requestJson<{ status?: string | null; conclusion?: string | null }>(
-      `${repository}/check-suites/${suiteId}`, {}, 'GitHub check-suite');
+      `${repository}/check-suites/${suiteId}`);
     const means = await meaningOfFailedJob({
       ...(status === 'completed' ? { passed: conclusion === 'success' || conclusion === 'neutral' } : {}),
       workflow: async () => run && this.unlessForbidden(() => this.workflowOfRun(repository, run)),
@@ -955,7 +951,6 @@ export class GitHubForgeService {
   private async judgeSuites(owner: string, repo: string, suiteIds: readonly number[], commit: string | undefined): Promise<ReadonlyMap<number, GitHubJobVerdict>> {
     const runs = suiteIds.length <= SUITES_AT_ONCE || commit === undefined ? [] : await this.unlessForbidden(() => this.everyRow(
       `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/actions/runs`,
-      'GitHub workflow runs',
       (body: { readonly workflow_runs?: readonly WorkflowRun[] }) => body.workflow_runs,
       { head_sha: commit, exclude_pull_requests: 'true' },
     ));
@@ -974,11 +969,11 @@ export class GitHubForgeService {
     const repository = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}`;
     if (prNumber !== undefined) {
       const pull = await this.unlessForbidden(() => this.requestJson<{ head?: { sha?: string } }>(
-        `${repository}/pulls/${assertPositiveInt(prNumber, 'GitHub PR number')}`, {}, 'GitHub PR'));
+        `${repository}/pulls/${assertPositiveInt(prNumber, 'GitHub PR number')}`));
       if (pull?.head?.sha) return pull.head.sha;
     }
     const commits = await this.unlessForbidden(() => this.requestJson<Array<{ sha?: string }>>(
-      `${repository}/commits?sha=${encodeURIComponent(ref)}&per_page=1`, {}, 'GitHub commits'));
+      `${repository}/commits?sha=${encodeURIComponent(ref)}&per_page=1`));
     return commits?.[0]?.sha;
   }
 
@@ -1000,7 +995,7 @@ export class GitHubForgeService {
     const parts = Array.from({ length: Math.ceil(branches.length / BRANCHES_AT_ONCE) }, (_, at) => branches.slice(at * BRANCHES_AT_ONCE, (at + 1) * BRANCHES_AT_ONCE));
     const found = await Promise.all(parts.map(async (part) => {
       const body = questionForMarks(safeSlug(owner, 'owner'), safeSlug(repo, 'repo'), part);
-      const { data: answer, headers } = await this.requestJsonWithHeaders<AnswerForMarks>(questionAddress, { method: 'POST', body }, 'GitHub branches')
+      const { data: answer, headers } = await this.requestJsonWithHeaders<AnswerForMarks>(questionAddress, { method: 'POST', body })
         .catch((err: unknown) => {
           if (err instanceof GitHubForbiddenError) this.withoutMarks.add(asker);
           throw err;
@@ -1020,7 +1015,7 @@ export class GitHubForgeService {
     const known = this.workflows.get(key);
     if (known !== undefined) return known;
     const file = await this.requestJson<{ content?: string }>(
-      `${repository}/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(run.head_sha)}`, {}, 'GitHub workflow file');
+      `${repository}/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(run.head_sha)}`);
     if (typeof file.content !== 'string') return undefined;
     const text = Buffer.from(file.content, 'base64').toString('utf8');
     const [oldest] = this.workflows.keys();
@@ -1044,7 +1039,7 @@ export class GitHubForgeService {
       throw new Error(`Invalid git ref: "${ref}"`);
     }
     const commit = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/commits/${encodeURIComponent(trimmedRef)}`;
-    const jobs = await this.everyRow(`${commit}/check-runs`, 'GitHub check-runs', (body: { readonly check_runs?: readonly ListedCheckRun[] }) => body.check_runs)
+    const jobs = await this.everyRow(`${commit}/check-runs`, (body: { readonly check_runs?: readonly ListedCheckRun[] }) => body.check_runs)
       .catch((err: unknown) => {
         throw err instanceof ServiceRefusedError && err.status === 422 ? new BranchNotThereError('GitHub', trimmedRef) : err;
       });
@@ -1074,7 +1069,7 @@ export class GitHubForgeService {
     // Without a token GitHub answers 60 times an hour: what still runs is enough to know.
     if (options?.sparing && !this.access().token && !out.every(isOver)) return out;
     const statuses = await this.unlessForbidden(() => this.everyRow(
-      `${commit}/status`, 'GitHub commit statuses', (body: { readonly sha?: string; readonly statuses?: readonly CommitStatus[] }) =>
+      `${commit}/status`, (body: { readonly sha?: string; readonly statuses?: readonly CommitStatus[] }) =>
         body.statuses?.map((s) => ({ ...s, commit: body.sha }))));
     if (statuses) {
       out.push(...statuses.map((s) => ({
@@ -1091,7 +1086,7 @@ export class GitHubForgeService {
     const hasPassed = out.length > 0 && out.every((c) => isOver(c) && c.conclusion !== 'failure');
     if (hasPassed || (!options?.sparing && jobs.length >= SUITES_WITH_LISTED_JOBS)) {
       const suites = await this.unlessForbidden(() => this.everyRow(
-        `${commit}/check-suites`, 'GitHub check-suites', (body: { readonly check_suites?: readonly CheckSuite[] }) => body.check_suites)) ?? [];
+        `${commit}/check-suites`, (body: { readonly check_suites?: readonly CheckSuite[] }) => body.check_suites)) ?? [];
       const listed = new Set(jobs.map((job) => job.check_suite?.id));
       for (const { id, status, conclusion, app, latest_check_runs_count: count = 0 } of suites) {
         const isUnlisted = suites.length > SUITES_WITH_LISTED_JOBS && !listed.has(id);
@@ -1111,13 +1106,12 @@ export class GitHubForgeService {
   /** The whole of a list that GitHub hands out in pages. */
   private async everyRow<TBody, TRow extends { readonly id?: number | undefined }>(
     path: string,
-    label: string,
     rowsOf: (body: TBody) => readonly TRow[] | undefined,
     query: Readonly<Record<string, string>> = {},
   ): Promise<readonly TRow[]> {
     const { items } = await readListPage<TRow>(undefined, async (cursor) => {
       // A check run can bring a report of its own along.
-      const { data, headers } = await this.requestJsonWithHeaders<TBody>(`${path}?${pageQuery({ ...query, per_page: '100' }, cursor)}`, {}, label, MAX_LIST_PAGE_BYTES);
+      const { data, headers } = await this.requestJsonWithHeaders<TBody>(`${path}?${pageQuery({ ...query, per_page: '100' }, cursor)}`, {}, MAX_LIST_PAGE_BYTES);
       return { items: rowsOf(data) ?? [], nextCursor: nextPageQuery(headers) };
     }, (row) => row.id ?? JSON.stringify(row));
     return items;
@@ -1141,7 +1135,6 @@ export class GitHubForgeService {
   pageOfIssues(owner: string, repo: string, state: GitHubListState = 'open', cursor?: string): Promise<ListPage<GitHubIssue>> {
     return this.pageOfList<{ number: number; title: string; state: string; html_url: string; pull_request?: unknown }, GitHubIssue>(
       'issues',
-      'GitHub issues list',
       { owner, repo, state, cursor },
       (list) => list.filter((i) => !i.pull_request).map((i) => ({ number: i.number, title: i.title, state: i.state, url: i.html_url })),
     );
@@ -1158,7 +1151,6 @@ export class GitHubForgeService {
           ...(input.labels && input.labels.length > 0 ? { labels: input.labels } : {}),
         }),
       },
-      'GitHub issue creation',
     );
     return { number: data.number, title: data.title, url: data.html_url };
   }
@@ -1171,7 +1163,6 @@ export class GitHubForgeService {
         method: 'POST',
         body: JSON.stringify({ body: input.body }),
       },
-      'GitHub PR comment',
     );
     return { id: data.id, url: data.html_url };
   }
@@ -1190,7 +1181,6 @@ export class GitHubForgeService {
         method: 'POST',
         body: JSON.stringify({ body: input.body, event: input.event }),
       },
-      'GitHub PR review',
     );
     return { id: data.id, state: data.state ?? input.event, url: data.html_url ?? '' };
   }
@@ -1228,7 +1218,7 @@ export class GitHubForgeService {
     const path = isReview ? `/repos/${owner}/${repo}/pulls/${num}/reviews` : `/repos/${owner}/${repo}/issues/${num}/comments`;
     const query = { per_page: '100', ...(!isReview && sinceIso !== undefined ? { since: sinceIso } : {}) };
     const pages = eachListPage(async (cursor) => {
-      const { data, headers } = await this.requestJsonWithHeaders<unknown>(`${path}?${pageQuery(query, cursor)}`, {}, 'GitHub marker check', MAX_LIST_PAGE_BYTES);
+      const { data, headers } = await this.requestJsonWithHeaders<unknown>(`${path}?${pageQuery(query, cursor)}`, {}, MAX_LIST_PAGE_BYTES);
       return { items: Array.isArray(data) ? data as readonly ({ readonly body?: unknown } | null)[] : [], nextCursor: nextPageQuery(headers) };
     }, (row) => JSON.stringify(row));
     for await (const { items } of pages) {

@@ -331,7 +331,7 @@ export function sortOpenCodeModels(models: readonly DriverModelInfo[]): readonly
 export async function listOpenCodeModels(server: OpenCodeServer): Promise<readonly DriverModelInfo[]> {
   const response = await requestOpenCode(server, 'GET', '/config/providers');
   if (!response.ok) throw new Error(`OpenCode did not list its models (${await refusalOf(response)}).`);
-  const body = asRecord(await readBoundedJsonStrict(response, MAX_MODELS_JSON_BYTES, 'OpenCode models'));
+  const body = asRecord(await readBoundedJsonStrict(response, MAX_MODELS_JSON_BYTES, 'OpenCode'));
   const providers = Array.isArray(body?.['providers']) ? body['providers'] : [];
   return sortOpenCodeModels(providers.flatMap((entry: unknown) => modelsOfProvider(asRecord(entry))));
 }
@@ -411,7 +411,7 @@ export async function isValidOpenCodeHealthResponse(resp: Response): Promise<boo
     return false;
   }
   try {
-    const raw = await readBoundedJsonStrict(resp, MAX_SMALL_JSON_BYTES, 'OpenCode health');
+    const raw = await readBoundedJsonStrict(resp, MAX_SMALL_JSON_BYTES, 'OpenCode');
     const rec = asRecord(raw);
     if (!rec) return false;
     if ('healthy' in rec && rec['healthy'] !== true) return false;
@@ -428,7 +428,7 @@ async function isOpenCodeV2Info(response: Response): Promise<boolean> {
     return false;
   }
   try {
-    const body = asRecord(await readBoundedJsonStrict(response, MAX_SMALL_JSON_BYTES, 'OpenCode info'));
+    const body = asRecord(await readBoundedJsonStrict(response, MAX_SMALL_JSON_BYTES, 'OpenCode'));
     const version = text(body?.['version']) ?? text(asRecord(body?.['data'])?.['version']);
     return Number.parseInt(version ?? '', 10) >= 2;
   } catch {
@@ -485,7 +485,7 @@ async function probeOpenCodeGeneration(server: StartedOpenCode, signal: AbortSig
 
 async function isJson(response: Response): Promise<boolean> {
   try {
-    await readBoundedJsonStrict(response, MAX_SMALL_JSON_BYTES, 'OpenCode answer');
+    await readBoundedJsonStrict(response, MAX_SMALL_JSON_BYTES, 'OpenCode');
     return true;
   } catch {
     return false;
@@ -636,7 +636,7 @@ export async function readOpenCodeCallInput(
       await discardBody(response);
       return undefined;
     }
-    const parts = asRecord(await readBoundedJsonStrict(response, LONGEST_TEXT, 'OpenCode message'))?.['parts'];
+    const parts = asRecord(await readBoundedJsonStrict(response, LONGEST_TEXT, 'OpenCode'))?.['parts'];
     const call = Array.isArray(parts) ? parts.map(asRecord).find((part) => part?.['callID'] === callID) : undefined;
     const input = asRecord(asRecord(call?.['state'])?.['input']);
     return input && Object.keys(input).length > 0 ? input : undefined;

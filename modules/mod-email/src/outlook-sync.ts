@@ -72,7 +72,7 @@ async function listInbox(
 ): Promise<{ readonly mails: readonly OutlookMail[]; readonly nextLink?: string | undefined }> {
   const resp = await request(url, signal);
   if (!resp.ok) throw await notGiven('Outlook', 'the list of mails', resp);
-  const page = (await readBoundedJsonStrict(resp, MAX_LIST_BYTES, 'Microsoft Graph inbox')) as {
+  const page = (await readBoundedJsonStrict(resp, MAX_LIST_BYTES, 'Outlook')) as {
     readonly value?: readonly OutlookMail[];
     readonly '@odata.nextLink'?: unknown;
   };

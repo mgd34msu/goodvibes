@@ -5,7 +5,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { becomePerson, type AsPerson } from './git-as-person.ts';
+import { becomePerson, signInFromFile, type AsPerson } from './git-as-person.ts';
 import { askForSignIn } from './git-relay.ts';
 import type { PrivateFolder } from './private-folder.ts';
 import { quote } from './shell.ts';
@@ -19,8 +19,9 @@ export interface SignInSource extends AsPerson {
  * `get`, `store` or `erase` is the first argument, and what it is about comes line by line, see `git help credential`. While the
  * person's Git is asked, there is a file `asks`.
  */
-const signInScript = (servers: readonly string[], person: string): string => `umask 077
+const signInScript = (servers: readonly string[], fromFile: ReadonlySet<string>, person: string): string => `umask 077
 dir=\${0%/*}
+known=
 asked=$(cat)
 server=$(printf '%s\\n' "$asked" | {
   protocol= host=
@@ -34,7 +35,7 @@ server=$(printf '%s\\n' "$asked" | {
   printf '%s\\n' "$protocol://$host"
 })
 case $server in
-${servers.map((server) => `  ${quote(server)}) ;;`).join('\n')}
+${servers.map((server, i) => `  ${quote(server)})${fromFile.has(server) ? ` known=$dir/known-${i}` : ''} ;;`).join('\n')}
   *) exit 0 ;;
 esac
 ${person}
@@ -43,7 +44,14 @@ cd /
 : > "$dir/asks"
 case $1 in
   get)
-    if given=$(printf '%s\\n' "$asked" | git credential fill 2> "$dir/said"); then
+    # Of a remote that names somebody, only their password counts.
+    if [ -n "$known" ] && user=$(printf '%s\\n' "$asked" | grep '^username=.'); then
+      grep -qxF -e "$user" "$known" || known=
+    fi
+    if [ -n "$known" ]; then
+      echo "from the file" > "$dir/given"
+      cat "$known"
+    elif given=$(printf '%s\\n' "$asked" | git credential fill 2> "$dir/said"); then
       : > "$dir/given"
       printf '%s\\n' "$given"
     else
@@ -53,12 +61,14 @@ case $1 in
   # Without one, Git tries it with an empty name. That says nothing about what the person has.
   store | erase)
     if [ -e "$dir/given" ]; then
+      from=$(cat "$dir/given")
       rm -f "$dir/given"
-      if [ "$1" = erase ]; then
-        printf '%s\\n' "$server" > "$dir/refused"
-        printf '%s\\n' "$asked" | git credential reject
-      else
-        printf '%s\\n' "$asked" | git credential approve
+      [ "$1" = store ] || printf '%s\\n' "$server" > "$dir/refused"
+      # The programs that keep passwords know nothing about one from the file.
+      if [ -z "$from" ]; then
+        what=approve
+        [ "$1" = store ] || what=reject
+        printf '%s\\n' "$asked" | git credential "$what"
       fi
     fi
     ;;
@@ -81,7 +91,14 @@ export function prepareSignIn(place: PrivateFolder, source: SignInSource, before
   const script = join(folder, 'script');
   mkdirSync(folder, { mode: 0o700 });
   writeFileSync(join(folder, 'settings'), Buffer.from(source.settings, 'latin1'), { flag: 'wx', mode: 0o600 });
-  writeFileSync(script, signInScript(source.servers, becomePerson(source, before, folder)), { flag: 'wx', mode: 0o600 });
+  const fromFile = new Set<string>();
+  source.servers.forEach((server, i) => {
+    const known = URL.canParse(server) ? signInFromFile(new URL(server).hostname) : undefined;
+    if (!known || /[\r\n\0]/.test(known.user + known.password)) return;
+    writeFileSync(join(folder, `known-${i}`), `username=${known.user}\npassword=${known.password}\n`, { flag: 'wx', mode: 0o600 });
+    fromFile.add(server);
+  });
+  writeFileSync(script, signInScript(source.servers, fromFile, becomePerson(source, before, folder)), { flag: 'wx', mode: 0o600 });
   const read = (name: string): string | undefined => (existsSync(join(folder, name)) ? readFileSync(join(folder, name), 'utf8') : undefined);
   return {
     // Whether the path counts is up to the person's Git.

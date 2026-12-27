@@ -27,7 +27,7 @@ function reasonIn(answer: unknown): string | undefined {
 
 /** Why a service can't do what is asked, in its own words. `redact` takes the token out of them. */
 export async function reasonGiven(service: string, resp: Response, redact: (text: string) => string): Promise<string | undefined> {
-  const said = reasonIn(await readBoundedJsonStrict(resp, MAX_REFUSAL_BYTES, `${service} refusal`).catch(() => undefined));
+  const said = reasonIn(await readBoundedJsonStrict(resp, MAX_REFUSAL_BYTES, service).catch(() => undefined));
   // A token that is cut would not be found any more.
   return said && firstChars(redact(said), MAX_REASON_CHARS);
 }

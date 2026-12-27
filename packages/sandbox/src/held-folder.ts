@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { dlopen, FFIType, read } from 'bun:ffi';
 import { carryOver, onlyRights } from './carry-over.ts';
 import { LIBRARIES } from './connection-checks.ts';
+import { NO_FOLDER, renameIfFree } from './exchange-paths.ts';
 import { DELETION_ROUNDS, removeTree } from './fs-safety.ts';
 import { Pace } from './pace.ts';
 import { leadsElsewhere, resolveRealOrParent } from './paths.ts';
@@ -57,6 +58,8 @@ export interface HeldFolder {
   copyIn(from: string | number, name: string): Promise<void>;
   /** `other`: the folder it moves to, on the same drive. */
   rename(from: EntryName, to: EntryName, other?: HeldFolder): void;
+  /** The same, but only to a name that nothing has. False when that isn't possible: see `exchange-paths.ts`. */
+  renameIfFree(from: EntryName, to: EntryName, other?: HeldFolder): boolean;
   /** Deletes a file or a link. */
   remove(name: EntryName): void;
   /** Deletes a folder that has nothing in it. */
@@ -122,6 +125,7 @@ abstract class Held implements HeldFolder {
   abstract alsoAs(name: EntryName, other: HeldFolder, to: EntryName): void;
   abstract copyIn(from: string | number, name: string): Promise<void>;
   abstract rename(from: EntryName, to: EntryName, other?: HeldFolder): void;
+  abstract renameIfFree(from: EntryName, to: EntryName, other?: HeldFolder): boolean;
   abstract remove(name: EntryName): void;
   abstract removeEmpty(name: EntryName): void;
   abstract sync(): void;
@@ -335,6 +339,11 @@ export class FolderByPath extends Held {
     this.do(() => renameSync(placeIn(this.at, from), placeIn(folder.at, to)));
   }
 
+  renameIfFree(from: EntryName, to: EntryName, other?: HeldFolder): boolean {
+    const folder = other instanceof FolderByPath ? other : this;
+    return renameIfFree(NO_FOLDER, withEnd(placeIn(this.at, from)), NO_FOLDER, withEnd(placeIn(folder.at, to)));
+  }
+
   remove(name: EntryName): void {
     this.do(() => unlinkSync(placeIn(this.at, name)));
   }
@@ -545,6 +554,11 @@ export class FolderByNumber extends Held {
   rename(from: EntryName, to: EntryName, other?: HeldFolder): void {
     const folder = other instanceof FolderByNumber ? other : this;
     this.do('rename', from, ({ renameat }, fd, text) => renameat(fd, text, folder.fd, withEnd(to)));
+  }
+
+  renameIfFree(from: EntryName, to: EntryName, other?: HeldFolder): boolean {
+    const folder = other instanceof FolderByNumber ? other : this;
+    return renameIfFree(this.fd, withEnd(from), folder.fd, withEnd(to));
   }
 
   remove(name: EntryName): void {

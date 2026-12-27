@@ -31,7 +31,7 @@ export function mailApi(service: 'Gmail' | 'Outlook', request: AccountRequest, s
   return {
     json: async (url) => {
       const resp = await ask(url);
-      return resp && readBoundedJsonStrict(resp, MAX_LIST_BYTES, `${service} attachments`);
+      return resp && readBoundedJsonStrict(resp, MAX_LIST_BYTES, service);
     },
     file: async (url, standsIn) => {
       const resp = await ask(url);

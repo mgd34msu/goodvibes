@@ -23,6 +23,7 @@ export {
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   TooLargeError,
+  UnreadableAnswerError,
   wasConnectionLost,
   wasNeverSent,
   type DnsLookupFn,
@@ -232,7 +233,9 @@ export { isMacKeychainUnlocked } from './mac-keychain.ts';
 export { programOnMac, sessionOnMac } from './mac-processes.ts';
 export { isProcessRunning, lockHolder, processName } from './process-start.ts';
 export { everyGitSetting, forgetGitSettings, gitIgnoreFolder, gitSettings, inBytes, isWithoutSystemGitSettings, lineFor, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
-export type { AsPerson } from './git-as-person.ts';
+export { inOneLine, noSignIn, ONLY_WHERE_TRUSTED, refusedSignIn, type AsPerson } from './git-as-person.ts';
+export { personIn } from './git-ways.ts';
+export { openGitServers, type GitServers, type GitServersFor } from './git-servers.ts';
 export { NOT_STORED, UNFINISHED_CONTENTS, type ContentsSource } from './git-contents.ts';
 export type { SignInSource } from './git-sign-in.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';

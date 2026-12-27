@@ -21,13 +21,15 @@ import {
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type GitCommand } from './git-command.ts';
-import { GitLinks } from './git-links.ts';
+import { LaterGitFolders } from './git-later.ts';
+import { type DiskTime, GitLinks } from './git-links.ts';
 import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy, SHOWN_AT } from './git-settings.ts';
 import { GitSteps, STEPS } from './git-steps.ts';
 import { openOrMakeFolder } from './held-folder.ts';
 import { HelperQuestions } from './helper-questions.ts';
 import { KeptRights, permissionsStay } from './kept-rights.ts';
+import { rightsInSubmodule } from './landlock.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { freeNameBeside, moveBeside, moveToFreeName, savedBeside } from './move-entry.ts';
 import { isPathAtOrInside, isStandInContentPath, listStandInRoots, remembered } from './paths.ts';
@@ -35,7 +37,7 @@ import { isProcessRunning, processName } from './process-start.ts';
 import { FolderRights, openForOwner, OWNER, removeAllSync, removeIfPossible, setMode, whileOpen } from './rights.ts';
 import { MADE, removeMadeFolders, RULES } from './seatbelt-start.ts';
 import { openWorktrees, rightsOfWorktrees, WorktreeCheck } from './worktree-check.ts';
-import { type GitFolder, settingsFileOf, worktreesOf } from './worktree-git.ts';
+import { closedNamesIn, type GitFolder, settingsFileOf, type Submodule, worktreesOf } from './worktree-git.ts';
 
 /**
  * New files a contained command makes directly in a folder that holds protected entries.
@@ -89,6 +91,8 @@ const LINKS_NAME = 'git-links.json';
 const RIGHTS_NAME = 'rights.json';
 /** Those in worktrees, where a helper decides about everything else. */
 const WORKTREE_RIGHTS_NAME = 'worktree-rights.json';
+/** The empty folders that were made for the command in the Git folders of submodules. */
+const IN_SUBMODULES_NAME = 'in-submodules.json';
 /** Names the process that goes on with the folders when GoodVibes is killed. */
 const USER_NAME = 'used-by';
 /** Empty folders to show the copies of Git's settings in. */
@@ -289,6 +293,8 @@ export class StandInFolders {
   private gitFolders: GitFolderCopy[] = [];
   private gitReports: GitReports | undefined;
   private gitSteps: GitSteps | undefined;
+  /** Those of submodules, which come to the others as soon as a Git needs them. */
+  private laterGitFolders: LaterGitFolders | undefined;
   private worktrees: WorktreeCheck | undefined;
   private gitLinks: GitLinks | undefined;
   private keptRights: KeptRights | undefined;
@@ -454,7 +460,8 @@ export class StandInFolders {
   /** For each of these Git folders, the folder with the copy of its settings that the helper uses instead. */
   copyGitSettings(gitFolders: readonly string[]): ReadonlyMap<string, string> {
     this.setGitSettings(gitFolders.map((folder) => join(folder, 'config')));
-    return new Map(this.gitSettings.flatMap((copy) => (copy.prepare() ? [[dirname(copy.file), copy.folder] as const] : [])));
+    const rights = new FolderRights();
+    return new Map(this.gitSettings.flatMap((copy) => (copy.prepare(rights) ? [[dirname(copy.file), copy.folder] as const] : [])));
   }
 
   /**
@@ -462,44 +469,80 @@ export class StandInFolders {
    * repository, its Git folder, the names in there that a command must not change, and a folder with files of its own.
    * `gitSettings` are the settings of the person for the command, and `openSettings` the person's own files that it can read.
    * `isAlone`: it can make no file in a folder with something closed in it, such as a Git folder. `hasOthers`: a repository
-   * has worktrees that the command can't change.
+   * has worktrees that the command can't change. No submodule has any then.
    */
   makeGitCommand(
     repositories: readonly { readonly real: string; readonly never: readonly string[]; readonly top: string; readonly hasOthers: boolean }[],
+    submodules: readonly Submodule[],
     gitSettings: string,
     openSettings: ReadonlySet<string>,
     isAlone: boolean,
   ): GitCommand | null {
-    this.gitFolders = repositories.flatMap(({ real, never, top }, i) => {
-      const copy = new GitFolderCopy(new GitSettingsCopy(this.dir, i, join(real, 'config')), real, never, top);
-      try {
-        return copy.begin(isAlone) ? [copy] : [];
-      } catch {
-        copy.settings.remove();
-        return [];
+    const copyAll = (all: readonly { readonly real: string; readonly never: readonly string[]; readonly top: string }[], first: number): void => {
+      for (const [i, { real, never, top }] of all.entries()) {
+        const copy = new GitFolderCopy(new GitSettingsCopy(this.dir, first + i, join(real, 'config')), real, never, top);
+        try {
+          if (!copy.begin(isAlone)) continue;
+          this.gitFolders.push(copy);
+          this.gitSettings.push(copy.settings);
+        } catch {
+          copy.settings.remove();
+        }
       }
-    });
-    this.gitSettings = this.gitFolders.map(({ settings }) => settings);
-    if (this.gitFolders.length === 0) return null;
+    };
+    [this.gitFolders, this.gitSettings] = [[], []];
+    copyAll(repositories, 0);
+    if (this.gitFolders.length === 0 && submodules.length === 0) return null;
     const steps = isAlone ? new GitSteps(this.dir, repositories) : null;
     const reports = new GitReports(this.dir, this.gitSettings, steps ? watchGits(this.gitFolders, steps) : undefined);
-    const command = writeGitCommand(this.dir, this.gitFolders, reports, gitSettings, openSettings, steps);
-    if (command) {
-      this.gitReports = reports;
-      this.gitSteps = steps ?? undefined;
-      return command;
+    const gate = reports.begin();
+    // Then no Git would wait for the files of the repositories.
+    if (steps && !gate.isGated) {
+      steps.finish();
+      reports.finish();
+      for (const settings of this.gitSettings) settings.remove();
+      [this.gitFolders, this.gitSettings] = [[], []];
+      return null;
     }
-    steps?.finish();
-    reports.finish();
-    for (const settings of this.gitSettings) settings.remove();
-    [this.gitFolders, this.gitSettings] = [[], []];
-    return null;
+    steps?.begin(reports.stepsLibrary());
+    // A new worktree of a submodule needs a folder that only a Git with the library can change if it comes later.
+    const needed = steps ? ['logs', ...(steps.canHelp(Bun.which('git')) ? [] : ['worktrees'])] : null;
+    const later = gate.isGated && submodules.length > 0
+      ? new LaterGitFolders(this.dir, submodules, repositories.length, needed, (copy, git) => {
+          this.gitFolders.push(copy);
+          this.gitSettings.push(copy.settings);
+          if (!needed) return;
+          const hasWorktrees = needed.includes('worktrees') || git.folders.includes('worktrees');
+          steps?.add({ real: git.path, top: git.top, hasOthers: !hasWorktrees }, rightsInSubmodule(git, hasWorktrees));
+        })
+      : undefined;
+    if (later) {
+      const text = later.toText();
+      if (text !== undefined) this.write(IN_SUBMODULES_NAME, text);
+      later.begin();
+      reports.later = later;
+    } else copyAll(submodules.map((git) => ({ real: git.path, never: closedNamesIn(git), top: git.top })), repositories.length);
+    this.laterGitFolders = later;
+    this.gitReports = reports;
+    this.gitSteps = steps ?? undefined;
+    return writeGitCommand(this.dir, this.gitFolders, { reports, gate }, gitSettings, openSettings, steps, later);
   }
 
   /** Has the worktrees of the command's repositories looked after as well, where no helper does. */
   watchWorktrees(check: WorktreeCheck): void {
     this.worktrees = check;
     this.write(WORKTREES_NAME, check.toText());
+  }
+
+  /** The time now on the disk with these folders. What a command does there is never earlier. */
+  diskTime(): DiskTime | undefined {
+    try {
+      chmodSync(this.dir, 0o700);
+      const { dev, ctimeMs } = lstatSync(this.dir);
+      return { dev, ms: ctimeMs };
+    } catch {
+      return undefined;
+    }
   }
 
   /** The same for links that the command makes in the Git folders of these repositories, and of each submodule it asks about. */
@@ -820,19 +863,22 @@ export class StandInFolders {
     removeIfPossible(join(this.dir, USER_NAME));
     if (running.delete(this)) this.look();
     // The worktrees first: a command that has closed a Git folder has closed it to the others as well.
-    const git = [this.worktrees, this.gitLinks, this.gitReports, this.gitSteps, ...this.gitFolders, ...this.gitSettings].filter((each) => each !== undefined);
-    const notes: string[] = [...givenBack, ...opened.notes, ...git.flatMap((each) => {
+    const finishAll = (all: readonly ({ readonly finish: () => readonly string[] } | undefined)[]): readonly string[] => all.flatMap((each) => {
       try {
-        return each.finish();
+        return each?.finish() ?? [];
       } catch (err) {
         return [`Not all that this command has done with Git could be saved (${messageOf(err)}).`];
       }
-    })];
+    });
+    const notes: string[] = [...givenBack, ...opened.notes, ...finishAll([this.worktrees, this.gitLinks, this.gitReports, this.gitSteps])];
+    // The reports can have been about a submodule that had no second folder yet.
+    notes.push(...finishAll([...this.gitFolders, ...this.gitSettings, this.laterGitFolders]));
     this.gitReports = this.gitSteps = undefined;
+    if (this.laterGitFolders) this.forget(IN_SUBMODULES_NAME);
     if (this.gitLinks) this.forget(LINKS_NAME);
     this.gitLinks = undefined;
     // Something the command has left running can still write to the folder of a repository, so the next one gets another.
-    let isAsBefore = this.key !== null && this.gitFolders.length === 0;
+    let isAsBefore = this.key !== null && this.gitFolders.length === 0 && !this.laterGitFolders;
     if (this.worktrees && !this.endWatch(this.worktrees)) isAsBefore = false;
     this.worktrees = undefined;
     for (const [i, folder] of this.folders.entries()) {
@@ -989,6 +1035,7 @@ export class StandInFolders {
   private remove(): void {
     const kept = new Set(this.gitFolders.flatMap((copy) => (copy.isSaved ? [] : [copy.settings])));
     for (const settings of this.gitSettings) if (!kept.has(settings)) settings.remove();
+    this.laterGitFolders?.remove();
     for (const name of [GIT_COMMAND_FOLDER, STEPS, SETTINGS_PLACES]) removeIfPossible(join(this.dir, name));
     HelperQuestions.remove(this.dir);
     for (const folder of this.folders) {
@@ -1097,6 +1144,8 @@ export class StandInFolders {
     left.keptRights = keptRights;
     if (!keptRights) removeIfPossible(join(dir, RIGHTS_NAME));
     removeIfPossible(join(dir, WORKTREE_RIGHTS_NAME));
+    left.laterGitFolders = LaterGitFolders.abandoned(join(dir, IN_SUBMODULES_NAME));
+    if (!left.laterGitFolders) removeIfPossible(join(dir, IN_SUBMODULES_NAME));
     left.gitSettings = gitSettings;
     left.gitFolders = [...gitFolders];
     left.gitReports = new GitReports(dir, left.gitSettings);

@@ -35,6 +35,7 @@ import {
 } from './handoff-folders.ts';
 import { chosenFor, ChosenSchema, collectSecurityStateForSession, toHandoffContextEdits } from './handoff-security.ts';
 import { filesOfPart, MovedPartSchema, partsToMove } from './model-conversation.ts';
+import { memoryToMove, MovedMemorySchema } from './moved-memory.ts';
 import { keptOfCalls, linesOfSummary, MovedSummarySchema } from './moved-summaries.ts';
 import { heldFilePath } from './seen-files.ts';
 
@@ -52,6 +53,7 @@ const ChatSessionSchema = ChosenSchema.extend({
   isAgent: z.boolean().optional(),
   contextEdits: z.array(HandoffContextEditSchema),
   security: HandoffSecurityStateSchema,
+  memory: MovedMemorySchema.optional(),
 });
 
 const ChatHeadSchema = z.object({
@@ -220,6 +222,7 @@ async function writeLines(
       contextEdits: toHandoffContextEdits(daemon.pendingContextEdits.get(session.id)),
       security: collectSecurityStateForSession(daemon, session.id),
       ...chosenFor(daemon, session.id),
+      memory: memoryToMove(sink, session.id),
     })),
     folders,
     ...(targetProjectId ? { targetProjectId } : {}),

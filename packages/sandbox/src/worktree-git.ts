@@ -1,9 +1,9 @@
-import { closeSync, constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from 'node:fs';
+import { closeSync, constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, type BigIntStats, type Dirent } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { isGitDir, WITHOUT_LINKS } from './git-dir.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
-import { isPathAtOrInside, isPathStrictlyInside, resolveRealOrParent } from './paths.ts';
+import { isPathAtOrInside, isPathStrictlyInside, remembered, resolveRealOrParent } from './paths.ts';
 import { changeIn } from './worktree-check.ts';
 
 /** A Git folder outside of the folders a command is shown. */
@@ -34,11 +34,30 @@ export interface GitFolder {
   readonly submoduleAt?: ((path: string) => GitFolder | null) | undefined;
 }
 
+/**
+ * The Git folder of a submodule that a command may write to. A repository can have thousands, and every command starts with all
+ * of them, so what is found out about one is kept for the next command.
+ */
+export interface Submodule extends GitFolder {
+  /** The Git folder of the repository that it is one of. */
+  readonly project: string;
+  /** What lies directly in it. Links aren't in either list. */
+  readonly folders: readonly string[];
+  readonly files: readonly string[];
+  readonly mode: number;
+  /** Another one as soon as something is made, renamed or deleted directly in it, or its permissions change. */
+  readonly stamp: string;
+}
+
 /** What is closed in a writable Git folder, whether it is there or not. Git may start to follow a `config.worktree` at any time. */
 export const closedIn = (git: GitFolder): readonly string[] => {
   const paths = [...git.fixed, ...git.missing];
   return [...new Set([...paths, ...paths.map((path) => join(dirname(path), 'config.worktree')), ...(git.rebase ? [git.rebase] : [])])];
 };
+
+/** The names directly in a Git folder that a command must not make or change. */
+export const closedNamesIn = (git: GitFolder): readonly string[] =>
+  ['config.worktree', ...[...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path))];
 
 /** The folder with the worktrees of a repository. Each one has a folder of its own in there. */
 export const worktreesOf = (git: GitFolder): string => join(git.path, 'worktrees');
@@ -80,6 +99,8 @@ export function gitFolderView(git: GitFolder): { readonly mounts: readonly Mount
 
 export interface GitAccess {
   readonly folders: readonly GitFolder[];
+  /** Those of the submodules in these repositories, unless somebody asks about each one later. */
+  readonly submodules: readonly Submodule[];
   /**
    * The repositories the shown folders are a part of. They are shown too, but never writable: without them, Git would
    * take every other file for deleted, and the next commit would delete it.
@@ -242,24 +263,33 @@ export function repositoryAround(folder: string): Repository & { readonly top: s
   }
 }
 
-/** A file that has only just been written can change once more without its times telling. */
+/** What has only just been written can change once more without its times telling. */
 const TIMES_APART_MS = 2000;
+const stampOf = (st: BigIntStats): string => `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+const isSettled = (st: BigIntStats): boolean => Number(st.ctimeNs / 1_000_000n) + TIMES_APART_MS < Date.now();
+/** Another one as soon as something is made, renamed or deleted directly in this folder. Undefined where that can't be told. */
+export function settledStamp(folder: string): string | undefined {
+  const st = lstatSync(folder, { bigint: true, throwIfNoEntry: false });
+  return st && isSettled(st) ? stampOf(st) : undefined;
+}
 const knownFiles = new Map<string, { readonly stamp: string; readonly files: string | null }>();
 
-/**
- * Where the files of a submodule should be. Null when its settings don't say it, undefined when there are none. Each
- * command asks this about all submodules of a project, so the settings are read again only when they have changed.
- */
+/** Where the files of a submodule should be. Null when its settings don't say it. */
+function filesBySettings(own: string): string | null {
+  const value = coreSetting(own, 'worktree');
+  return value === null ? null : resolve(own, value);
+}
+
+/** The same without reading the settings again as long as they haven't changed. Undefined when there are none. */
 function namedFilesOf(own: string): string | null | undefined {
   const st = lstatSync(join(own, 'config'), { bigint: true, throwIfNoEntry: false });
   if (!st?.isFile()) return undefined;
-  const stamp = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  const stamp = stampOf(st);
   const known = knownFiles.get(own);
   if (known?.stamp === stamp) return known.files;
-  const value = coreSetting(own, 'worktree');
-  const files = value === null ? null : resolve(own, value);
+  const files = filesBySettings(own);
   // With settings in two files, the times of one say nothing about the other.
-  if (Number(st.ctimeNs / 1_000_000n) + TIMES_APART_MS < Date.now() && !hasSeparateSettings(own)) knownFiles.set(own, { stamp, files });
+  if (isSettled(st) && !hasSeparateSettings(own)) knownFiles.set(own, { stamp, files });
   return files;
 }
 
@@ -298,9 +328,71 @@ function submoduleAt(project: string, path: string, isWritable: (files: string) 
   }
 }
 
+/** What is known about the Git folder of a submodule, for as long as neither its settings nor the folder itself changes. */
+interface KnownSubmodule {
+  readonly stamp: string;
+  readonly files: string | null;
+  /** That of the folder, and its permissions. */
+  readonly own: string;
+  readonly mode: number;
+  /** Once a command could write there. `above` is the real path of the folder that its files lie in. */
+  found?: { readonly above: string; readonly git: Submodule | null } | undefined;
+}
+
+const knownSubmodules = new Map<string, KnownSubmodule>();
+
+/** Undefined for a folder without settings. */
+function knownSubmodule(own: string): KnownSubmodule | undefined {
+  const settings = lstatSync(join(own, 'config'), { bigint: true, throwIfNoEntry: false });
+  if (!settings?.isFile()) return undefined;
+  const folder = lstatSync(own, { bigint: true });
+  const stamp = `${stampOf(settings)} ${stampOf(folder)}`;
+  const last = knownSubmodules.get(own);
+  if (last?.stamp === stamp) return last;
+  const known: KnownSubmodule = { stamp, files: filesBySettings(own), own: stampOf(folder), mode: Number(folder.mode & 0o7777n) };
+  if (isSettled(settings) && isSettled(folder) && !hasSeparateSettings(own)) knownSubmodules.set(own, known);
+  else knownSubmodules.delete(own);
+  return known;
+}
+
+/** Everything about it that doesn't depend on the command. */
+function describeSubmodule(project: string, path: string, top: string, { own, mode }: KnownSubmodule): Submodule | null {
+  const fixed = isGitFolder(path) ? fixedParts(path, path) : null;
+  if (!fixed) return null;
+  const [folders, files]: [string[], string[]] = [[], []];
+  for (const entry of readdirSync(path, { withFileTypes: true })) {
+    // Some file systems don't say in the list what an entry is.
+    const kind = entry.isDirectory() || entry.isFile() || entry.isSymbolicLink() ? entry : lstatSync(join(path, entry.name), { throwIfNoEntry: false });
+    if (kind?.isDirectory()) folders.push(entry.name);
+    else if (kind?.isFile()) files.push(entry.name);
+  }
+  return { project, path, top, writable: true, fixed, missing: [join(path, 'commondir')], onTheWay: [], isInFixed: true, folders, files, mode, stamp: own };
+}
+
+/** Whether anything was made, renamed or deleted directly in it since the command was prepared, or its permissions have changed. */
+export function hasChanged({ path, stamp }: Submodule): boolean {
+  try {
+    return stampOf(lstatSync(path, { bigint: true })) !== stamp;
+  } catch {
+    return true;
+  }
+}
+
 /** The Git folders of the submodules, and of theirs, that a command may write to. */
-function submodulesOf(project: string, isWritable: (files: string) => boolean): readonly GitFolder[] {
-  const found: GitFolder[] = [];
+function submodulesOf(project: string, isWritable: (files: string) => boolean): readonly Submodule[] {
+  const found: Submodule[] = [];
+  const realPath = remembered((folder: string): string => realpathSync(folder));
+  /** Null if the command can't write to its files, or it can't be let in. */
+  const ofCommand = (own: string, files: string, known: KnownSubmodule): Submodule | null => {
+    const [above, isFolder] = [realPath(dirname(files)), lstatSync(files).isDirectory()];
+    if (!isFolder || known.found?.above !== above) {
+      known.found = { above, git: describeSubmodule(project, own, realpathSync(files), known) };
+    }
+    const { git } = known.found;
+    // A link can lead somewhere else the next time, and what was missing may be there then.
+    if (!isFolder || !git) known.found = undefined;
+    return git && (git.top === files || isWritable(git.top)) ? git : null;
+  };
   const look = (folder: string): void => {
     let entries: Dirent[];
     try {
@@ -311,21 +403,27 @@ function submodulesOf(project: string, isWritable: (files: string) => boolean): 
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const own = join(folder, entry.name);
+      let mayHoldOthers = true;
       try {
-        const files = namedFilesOf(own);
-        if (files === undefined) {
+        const known = knownSubmodule(own);
+        if (!known) {
           // A submodule's name can be a path.
           if (!existsSync(join(own, 'objects'))) look(own);
           continue;
         }
-        // Its own submodules are among its files.
-        if (files !== null && !isWritable(files)) continue;
-        const git = submodule(own, files, isWritable);
-        if (git) found.push(git);
+        if (known.files !== null) {
+          // Its own submodules are among its files.
+          if (!isWritable(known.files)) continue;
+          const git = ofCommand(own, known.files, known);
+          if (git) {
+            found.push(git);
+            mayHoldOthers = git.folders.includes('modules');
+          }
+        }
       } catch {
         // Its files are gone.
       }
-      look(join(own, 'modules'));
+      if (mayHoldOthers) look(join(own, 'modules'));
     }
   };
   look(join(project, 'modules'));
@@ -404,6 +502,7 @@ export function gitAccessFor(options: {
   const roots = [...real(options.writable), ...readOnlyRoots];
   const isShown = (path: string): boolean => roots.some((root) => isPathAtOrInside(path, root));
   const folders = new Map<string, GitFolder>();
+  const submodules = new Map<string, Submodule>();
   const around = new Set<string>();
   const isWritable = (path: string): boolean => isShown(path) && !readOnlyRoots.some((other) => isPathAtOrInside(path, other));
   for (const root of roots) {
@@ -439,7 +538,8 @@ export function gitAccessFor(options: {
       pointer: git.pointer,
       submoduleAt: isAsked ? (path) => submoduleAt(project, path, isWritable) : undefined,
     });
-    if (hasSubmodules && !isAsked) for (const each of submodulesOf(project, isWritable)) folders.set(each.path, each);
+    if (hasSubmodules && !isAsked) for (const each of submodulesOf(project, isWritable)) submodules.set(each.path, each);
   }
-  return { folders: [...folders.values()], around: [...around] };
+  // One that a command works in is a repository of its own as well.
+  return { folders: [...folders.values()].filter(({ path }) => !submodules.has(path)), submodules: [...submodules.values()], around: [...around] };
 }

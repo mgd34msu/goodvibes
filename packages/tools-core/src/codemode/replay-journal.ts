@@ -54,7 +54,7 @@ export interface CodemodeJournalPort {
 export type CodemodeReplayDivergenceKind =
   | 'missing-run'
   | 'script-hash-mismatch'
-  | 'sequence-gap'
+  | 'missing-call'
   | 'tool-name-mismatch'
   | 'args-hash-mismatch'
   | 'corrupt-entry';
@@ -264,17 +264,19 @@ export interface CodemodeReplayController {
   getReplayedSteps(): number;
   getLiveSteps(): number;
   getDivergenceError(): CodemodeReplayDivergenceError | undefined;
+  /** The script goes on only with another answer after the ones it has taken. */
+  readonly scriptWaits: (answersTaken: number) => void;
   complete(status: Exclude<CodemodeRunStatus, 'running'>): Promise<CodemodeRunRecord | undefined>;
 }
 
 /**
- * Prepare a deterministic recording/replay controller for a `codemode` execution:
- * - Fresh run: creates a `codemode_runs` record and journals every tool result +
- *   exposure/taint delta sequentially by `seq`.
- * - Replay run (`replayRunId`): serves committed entries sequentially by `seq`,
- *   fails closed (`CodemodeReplayDivergenceError`) on any `toolName` or `argsHash` mismatch,
- *   re-records `ExposureTracker` & `UntrustedContentLedger` entries on every replayed step,
- *   and transitions seamlessly to live tool execution at the first uncommitted `seq`.
+ * Prepare a deterministic recording/replay controller for a `codemode` execution. Calls run side by side: `seq` is the
+ * number of a call in the order in which the script makes them, and `createdAt` rises with each answer it gets. A call that
+ * a crash has cut off has no entry.
+ * - Fresh run: creates a `codemode_runs` record and journals every tool result + exposure/taint delta.
+ * - Replay run (`replayRunId`): serves the committed entries in the order in which the script got them, so that it makes
+ *   the same calls again, fails closed (`CodemodeReplayDivergenceError`) when it doesn't, re-records `ExposureTracker` &
+ *   `UntrustedContentLedger` entries on every replayed step, and makes the calls without an entry live once all are served.
  */
 export async function createCodemodeReplayController(
   options: CodemodeReplayControllerOptions,
@@ -305,19 +307,7 @@ export async function createCodemodeReplayController(
     }
     runId = existingRun.id;
     originalRunImmutable = existingRun.status !== 'running';
-    const entries = [...(await options.journal.listCodemodeJournalEntries(runId))].sort((a, b) => a.seq - b.seq);
-    for (let expectedSeq = 0; expectedSeq < entries.length; expectedSeq += 1) {
-      const entry = entries[expectedSeq]!;
-      if (entry.seq !== expectedSeq) {
-        throw new CodemodeReplayDivergenceError({
-          kind: 'sequence-gap',
-          runId,
-          seq: expectedSeq,
-          message: `Codemode replay failed closed: journal sequence gap at seq ${expectedSeq} (found ${entry.seq}) for run "${runId}".`,
-        });
-      }
-      committedBySeq.set(entry.seq, entry);
-    }
+    for (const entry of await options.journal.listCodemodeJournalEntries(runId)) committedBySeq.set(entry.seq, entry);
   } else {
     const created = await options.journal.createCodemodeRun({
       ...(options.runId ? { id: options.runId } : {}),
@@ -334,7 +324,17 @@ export async function createCodemodeReplayController(
   let replayedSteps = 0;
   let liveSteps = 0;
   let divergenceError: CodemodeReplayDivergenceError | undefined;
-  let executionQueue: Promise<void> = Promise.resolve();
+  let isOver = false;
+  /** In the order in which the script got them. */
+  const committed = [...committedBySeq.values()].sort((a, b) => a.createdAt - b.createdAt || a.seq - b.seq);
+  let committedGiven = 0;
+  /** Calls that go on once it is their turn in a replay, by their number. */
+  const waiting = new Map<number, { readonly goOn: () => void; readonly fail: (err: Error) => void }>();
+  let lastStoredAt = committed.at(-1)?.createdAt ?? 0;
+  let storing: Promise<void> = Promise.resolve();
+  let liveCalls = 0;
+  /** What the session had read before, or while another call of the script was at work that has it in its entry. */
+  let known = new Set<string>();
 
   const ensureWritableRunId = async (copyCommittedPrefix: boolean): Promise<string> => {
     if (!isReplay) return activeWriteRunId;
@@ -348,121 +348,102 @@ export async function createCodemodeReplayController(
     childRunForked = true;
     activeWriteRunId = child.id;
     if (copyCommittedPrefix) {
-      for (let i = 0; i < committedBySeq.size; i += 1) {
-        const entry = committedBySeq.get(i);
-        if (!entry) break;
-        await options.journal.appendCodemodeJournalEntry({
-          runId: child.id,
-          sessionId: options.sessionId,
-          seq: entry.seq,
-          toolName: entry.toolName,
-          argsHash: entry.argsHash,
-          resultJson: entry.resultJson,
-          ...(entry.exposureFlagsJson !== undefined ? { exposureFlagsJson: entry.exposureFlagsJson } : {}),
-          ...(entry.taintEntriesJson !== undefined ? { taintEntriesJson: entry.taintEntriesJson } : {}),
-        });
+      for (const entry of committed) {
+        await options.journal.appendCodemodeJournalEntry({ ...entry, runId: child.id, sessionId: options.sessionId });
       }
     }
     return activeWriteRunId;
   };
 
-  const executeSerializedCall: CodemodeToolCaller = async (name, args) => {
-    if (divergenceError) {
-      throw divergenceError;
+  /** One after the other: the script gets the answers in the order in which they are stored. */
+  const store = (entry: Omit<AppendCodemodeJournalEntryInput, 'runId' | 'sessionId' | 'createdAt'>): Promise<void> => {
+    const stored = storing.then(async () => {
+      if (isOver) return;
+      const targetRunId = await ensureWritableRunId(true);
+      lastStoredAt = Math.max(lastStoredAt + 1, Date.now());
+      await options.journal.appendCodemodeJournalEntry({ ...entry, runId: targetRunId, sessionId: options.sessionId, createdAt: lastStoredAt });
+    });
+    storing = stored.catch(() => {});
+    return stored;
+  };
+
+  const diverge = (error: CodemodeReplayDivergenceError): CodemodeReplayDivergenceError => {
+    divergenceError = error;
+    for (const call of waiting.values()) call.fail(error);
+    waiting.clear();
+    return error;
+  };
+
+  /** A committed answer is given when the script has made its call and has got all those before it. After the last one, the other calls go on. */
+  const giveTurns = (): void => {
+    for (let next = committed[committedGiven]; next && waiting.has(next.seq); next = committed[committedGiven]) {
+      committedGiven += 1;
+      waiting.get(next.seq)?.goOn();
+      waiting.delete(next.seq);
     }
-    const seq = nextSeq;
-    nextSeq += 1;
-    const argsHash = hashCodemodeArgs(args);
+    if (committedGiven < committed.length) return;
+    for (const call of waiting.values()) call.goOn();
+    waiting.clear();
+  };
 
-    const committed = committedBySeq.get(seq);
-    if (committed !== undefined) {
-      if (committed.toolName !== name) {
-        divergenceError = new CodemodeReplayDivergenceError({
-          kind: 'tool-name-mismatch',
-          runId,
-          seq,
-          expectedToolName: committed.toolName,
-          actualToolName: name,
-          expectedArgsHash: committed.argsHash,
-          actualArgsHash: argsHash,
-          message: `Codemode replay divergence at seq ${seq} for run "${runId}": expected tool "${committed.toolName}", got "${name}".`,
-        });
-        throw divergenceError;
-      }
-      if (committed.argsHash !== argsHash) {
-        divergenceError = new CodemodeReplayDivergenceError({
-          kind: 'args-hash-mismatch',
-          runId,
-          seq,
-          expectedToolName: committed.toolName,
-          actualToolName: name,
-          expectedArgsHash: committed.argsHash,
-          actualArgsHash: argsHash,
-          message: `Codemode replay divergence at seq ${seq} for run "${runId}" (${name}): argument hash mismatch (expected ${committed.argsHash.slice(0, 12)}, got ${argsHash.slice(0, 12)}).`,
-        });
-        throw divergenceError;
-      }
+  const waitForTurn = (seq: number): Promise<void> => new Promise((goOn, fail) => {
+    waiting.set(seq, { goOn, fail });
+    // Once this call is waited for like the others, so that they go on in the order in which they are told to.
+    queueMicrotask(giveTurns);
+  });
 
-      const envelope = parseJournalEnvelope(runId, seq, committed.resultJson);
+  const giveCommitted = (entry: CodemodeJournalEntry): unknown => {
+    const envelope = parseJournalEnvelope(runId, entry.seq, entry.resultJson);
 
-      // Re-record monotonic exposure & taint entries for every replayed step BEFORE returning/throwing
-      for (const exp of parseExposureFlags(committed.exposureFlagsJson)) {
-        options.exposure?.record(options.sessionId, exp.surface, exp.origin);
-      }
-      for (const taint of parseTaintEntries(committed.taintEntriesJson)) {
-        options.taintLedger?.recordRead(options.sessionId, taint.surface, taint.origin, taint.text);
-      }
-
-      replayedSteps += 1;
-      if (!envelope.ok) {
-        throw new Error(envelope.error);
-      }
-      return envelope.value;
+    // Re-record monotonic exposure & taint entries for every replayed step BEFORE returning/throwing
+    for (const exp of parseExposureFlags(entry.exposureFlagsJson)) {
+      options.exposure?.record(options.sessionId, exp.surface, exp.origin);
+    }
+    for (const taint of parseTaintEntries(entry.taintEntriesJson)) {
+      options.taintLedger?.recordRead(options.sessionId, taint.surface, taint.origin, taint.text);
     }
 
-    // Live execution (first uncommitted seq or fresh run) — serialized so exposure/taint
-    // deltas and seq commits never interleave or create gaps under Promise.all.
-    const beforeExposures = new Set(
-      (options.exposure?.get(options.sessionId) ?? []).map((e) => `${e.surface}\0${e.origin}`),
-    );
-    const beforeTaintIds = new Set(
-      (options.taintLedger?.getSources(options.sessionId) ?? []).map((s) => s.id),
-    );
+    replayedSteps += 1;
+    if (!envelope.ok) {
+      throw new Error(envelope.error);
+    }
+    return envelope.value;
+  };
 
-    let liveOk = true;
-    let liveValue: unknown;
-    let liveErrorMsg = '';
+  const exposuresNow = (): readonly RecordedExposureFlag[] => options.exposure?.get(options.sessionId) ?? [];
+  const taintsNow = (): readonly (RecordedTaintEntry & { readonly id: string })[] => options.taintLedger?.getSources(options.sessionId) ?? [];
+  const keyOf = (exposure: RecordedExposureFlag): string => `${exposure.surface}\0${exposure.origin}`;
+  const isNew = (key: string): boolean => {
+    if (known.has(key)) return false;
+    known.add(key);
+    return true;
+  };
+
+  const callLive = async (seq: number, name: string, args: Record<string, unknown>, argsHash: string): Promise<unknown> => {
+    if (liveCalls === 0) known = new Set([...exposuresNow().map(keyOf), ...taintsNow().map(({ id }) => id)]);
+    liveCalls += 1;
+    let envelope: JournalResultEnvelope;
     try {
-      liveValue = await options.liveCallTool(name, args);
+      envelope = { ok: true, value: await options.liveCallTool(name, args) };
     } catch (err) {
-      liveOk = false;
-      liveErrorMsg = err instanceof Error ? err.message : String(err);
+      envelope = { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
+    liveCalls -= 1;
 
-    const newExposures: RecordedExposureFlag[] = (options.exposure?.get(options.sessionId) ?? [])
-      .filter((e) => !beforeExposures.has(`${e.surface}\0${e.origin}`))
+    const newExposures: RecordedExposureFlag[] = exposuresNow()
+      .filter((e) => isNew(keyOf(e)))
       .map((e) => ({ surface: e.surface, origin: e.origin }));
-    const newTaints: RecordedTaintEntry[] = (options.taintLedger?.getSources(options.sessionId) ?? [])
-      .filter((s) => !beforeTaintIds.has(s.id))
+    const newTaints: RecordedTaintEntry[] = taintsNow()
+      .filter((s) => isNew(s.id))
       .map((s) => ({ surface: s.surface, origin: s.origin, text: s.text }));
 
-    const envelope: JournalResultEnvelope = liveOk
-      ? { ok: true, value: liveValue }
-      : { ok: false, error: liveErrorMsg };
-
-    const exposureFlagsJson = newExposures.length > 0 ? JSON.stringify(newExposures) : undefined;
-    const taintEntriesJson = newTaints.length > 0 ? JSON.stringify(newTaints) : undefined;
-    const targetRunId = await ensureWritableRunId(true);
-
-    await options.journal.appendCodemodeJournalEntry({
-      runId: targetRunId,
-      sessionId: options.sessionId,
+    await store({
       seq,
       toolName: name,
       argsHash,
       resultJson: JSON.stringify(envelope),
-      ...(exposureFlagsJson !== undefined ? { exposureFlagsJson } : {}),
-      ...(taintEntriesJson !== undefined ? { taintEntriesJson } : {}),
+      ...(newExposures.length > 0 ? { exposureFlagsJson: JSON.stringify(newExposures) } : {}),
+      ...(newTaints.length > 0 ? { taintEntriesJson: JSON.stringify(newTaints) } : {}),
     });
 
     liveSteps += 1;
@@ -473,17 +454,40 @@ export async function createCodemodeReplayController(
   };
 
   const callTool: CodemodeToolCaller = async (name, args) => {
-    let release!: () => void;
-    const prev = executionQueue;
-    executionQueue = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    await prev;
-    try {
-      return await executeSerializedCall(name, args);
-    } finally {
-      release();
+    if (divergenceError) {
+      throw divergenceError;
     }
+    const seq = nextSeq;
+    nextSeq += 1;
+    const argsHash = hashCodemodeArgs(args);
+
+    const entry = committedBySeq.get(seq);
+    if (entry && entry.toolName !== name) {
+      throw diverge(new CodemodeReplayDivergenceError({
+        kind: 'tool-name-mismatch',
+        runId,
+        seq,
+        expectedToolName: entry.toolName,
+        actualToolName: name,
+        expectedArgsHash: entry.argsHash,
+        actualArgsHash: argsHash,
+        message: `Codemode replay divergence at seq ${seq} for run "${runId}": expected tool "${entry.toolName}", got "${name}".`,
+      }));
+    }
+    if (entry && entry.argsHash !== argsHash) {
+      throw diverge(new CodemodeReplayDivergenceError({
+        kind: 'args-hash-mismatch',
+        runId,
+        seq,
+        expectedToolName: entry.toolName,
+        actualToolName: name,
+        expectedArgsHash: entry.argsHash,
+        actualArgsHash: argsHash,
+        message: `Codemode replay divergence at seq ${seq} for run "${runId}" (${name}): argument hash mismatch (expected ${entry.argsHash.slice(0, 12)}, got ${argsHash.slice(0, 12)}).`,
+      }));
+    }
+    if (committedGiven < committed.length) await waitForTurn(seq);
+    return entry ? giveCommitted(entry) : callLive(seq, name, args, argsHash);
   };
 
   return {
@@ -497,7 +501,21 @@ export async function createCodemodeReplayController(
     getReplayedSteps: () => replayedSteps,
     getLiveSteps: () => liveSteps,
     getDivergenceError: () => divergenceError,
+    scriptWaits: (answersTaken) => {
+      const next = committed[committedGiven];
+      if (!next || divergenceError || answersTaken < committedGiven || waiting.has(next.seq)) return;
+      diverge(new CodemodeReplayDivergenceError({
+        kind: 'missing-call',
+        runId,
+        seq: next.seq,
+        expectedToolName: next.toolName,
+        expectedArgsHash: next.argsHash,
+        message: `Codemode replay divergence at seq ${next.seq} for run "${runId}": expected tool "${next.toolName}", but the script did not call it.`,
+      }));
+    },
     complete: async (status) => {
+      isOver = true;
+      await storing;
       if (isReplay && (divergenceError !== undefined || (originalRunImmutable && !childRunForked))) {
         if (divergenceError !== undefined) {
           const childId = await ensureWritableRunId(false);

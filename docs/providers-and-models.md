@@ -18,7 +18,7 @@ A list is read whole, however long it takes, as long as something still comes; t
 
 ### Keys
 
-A provider has one key or one sign-in; a new one takes its place. Keys are typed in under **Settings → Providers** or in `/providers` and stored encrypted. When a provider refuses its key or allows no more requests for now, the lists there say `refused` or `rate limited until …` beside it, and so does `goodvibes providers`. After a short rate limit GoodVibes waits and asks again by itself.
+A provider has one key or one sign-in; a new one takes its place. Keys are typed in under **Settings → Providers** or in `/providers` and stored encrypted. A model server on this computer, such as vLLM, can have one as well. When a provider refuses its key or allows no more requests for now, the lists there say `refused` or `rate limited until …` beside it, and so does `goodvibes providers`. After a short rate limit GoodVibes waits and asks again by itself.
 
 A key can also be in the environment GoodVibes was started with, as `OPENAI_API_KEY` for example. For models, GitHub and web search it comes before a stored one of the same name: the stored one counts once GoodVibes is started without the variable. The apps say so where you enter such a key and after you saved it, and the row of a provider names the variable or says that its key is stored in GoodVibes.
 

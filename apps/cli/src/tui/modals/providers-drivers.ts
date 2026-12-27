@@ -845,7 +845,7 @@ export function buildProvidersModal(input: {
                 ? 'Press Enter to sign in again, Ctrl+X to sign out, or Ctrl+O for its models.'
                 : 'Press Enter to sign in.')
             : focused.localOnly
-              ? 'Press Ctrl+R to look whether it runs, or Ctrl+O for its models.'
+              ? `Press Ctrl+R to look whether it runs, Enter for a key if it needs one, ${focused.keyPlace ? 'Ctrl+X to remove it, ' : ''}or Ctrl+O for its models.`
               : `Press Enter to ${focused.settings ? 'set it up, Ctrl+X to remove its key' : 'enter a key, Ctrl+X to remove it'}, or Ctrl+O for its models.`,
           style: { fg: tokens.brand },
         },

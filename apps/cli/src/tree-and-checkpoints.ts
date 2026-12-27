@@ -108,11 +108,12 @@ export function formatMultiRepoCheckpointList(checkpoints: readonly CheckpointRe
 
 /**
  * Format `/undo` result summary including multi-repo checkpoint group details when present.
+ * @param whyFilesStay unset when the files were to be put back too
  */
-export function formatUndoSummary(res: UndoRewindResult, sshActive: boolean): string {
+export function formatUndoSummary(res: UndoRewindResult, whyFilesStay: string | undefined): string {
   const undone = `Your last message was taken back (${messageCount(res.removedMessages)} in all).`;
-  if (sshActive) return `${undone} You started with --ssh, so files stayed as they are.`;
-  if (!res.workspaceRestored) return undone;
+  if (whyFilesStay) return `${undone} ${whyFilesStay}, so files stayed as they are.`;
+  if (!res.workspaceRestored) return `${undone} The files stayed as they are: there is no checkpoint from before it.`;
   const folders = (res.restoredRepos ?? []).map((r) => sanitizeDisplayText(r)).join(', ');
   return `${undone} The files are back as they were before it${folders ? `: ${folders}` : ''}.`;
 }
@@ -217,8 +218,12 @@ export async function runTreeSlashCommand(args: readonly string[], ctx: SlashCom
       sessionId: ctx.sessionId,
       targetLeafId,
     });
-    const res = await (ctx.sayingItself?.(change) ?? change());
-    await ctx.client.loadSessionDetail(ctx.sessionId);
+    const load = async (): ReturnType<typeof change> => {
+      const switched = await change();
+      await ctx.client.loadSessionDetail(ctx.sessionId);
+      return switched;
+    };
+    const res = await (ctx.sayingItself?.(load) ?? load());
     const activeLeaf = res?.activeLeafId ?? targetLeafId;
     const branchSuffix = res?.branchId ? ` in the branch ${sanitizeDisplayText(res.branchId)}` : '';
     ctx.write(`The chat goes on from the message ${sanitizeDisplayText(activeLeaf)}${branchSuffix}.\n`);

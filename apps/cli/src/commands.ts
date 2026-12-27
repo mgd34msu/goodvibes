@@ -11,6 +11,7 @@ import {
   lookForUpdate,
   nameOfProgram,
   newIdempotencyKey,
+  limitedLine,
   parseContractCriteria,
   readWholeList,
   searchChats,
@@ -135,7 +136,7 @@ import { saveHostHere } from './saved-hosts.ts';
 import { sendMessage, type MessageHooks, type OutgoingMessage } from './send-message.ts';
 import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
-import { asOneMessage, type HeldMessage, type TakenBackMessage, type TakenBackMessages } from './taken-back.ts';
+import { asOneMessage, type TakenBackMessage, type TakenBackMessages } from './taken-back.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripLongText } from './tui/ansi-sanitize.ts';
 import { listChangedFiles, readChangesAsText } from './tui/git-changes.ts';
 import { writeUntoldEnd, writeUpdate } from './tui/goodvibes-update.ts';
@@ -162,6 +163,7 @@ import {
   formatUndoSummary,
   messageCount,
   runTreeSlashCommand,
+  type UndoRewindResult,
 } from './tree-and-checkpoints.ts';
 import type { CommandView } from './typed-command.ts';
 import { titleAndText, typedAfter, typedPath, wordsWithQuotes, type TypedLine } from './typed-words.ts';
@@ -309,8 +311,8 @@ export interface SlashCommandContext extends TypedLine {
   readonly sayingItself?: (<T>(change: () => Promise<T>) => Promise<T>) | undefined;
   /** What `/undo` took out of the chats, for `/redo`. */
   readonly takenBack?: TakenBackMessages | undefined;
-  /** Keeps a message of this chat where messages are written until it has arrived. */
-  readonly holdMessage?: ((message: TakenBackMessage) => HeldMessage) | undefined;
+  /** Keeps a message for this chat until it has arrived. Sent with these hooks, it is where messages are written when it can't be. */
+  readonly holdMessage?: ((message: TakenBackMessage) => MessageHooks) | undefined;
   readonly onPluginsReloaded?: (() => Promise<void> | void) | undefined;
   readonly listHosts?: (() => Promise<CliHostsListResult>) | undefined;
   readonly switchHost?: ((target: string) => Promise<CliHostSwitchResult>) | undefined;
@@ -337,10 +339,10 @@ export interface SlashCommandDef {
 async function sendFrom(
   { client, sessionId, messageHooks }: SlashCommandContext,
   method: 'turn.send' | 'turn.steer',
-  { content, attachments = [] }: Omit<OutgoingMessage, 'sessionId'>,
+  { content, attachments = [], inPlaceOf }: Omit<OutgoingMessage, 'sessionId'>,
   onFailed: () => void = () => {},
 ): Promise<boolean> {
-  const message = { sessionId, content, ...(attachments.length > 0 ? { attachments } : {}) };
+  const message = { sessionId, content, inPlaceOf, ...(attachments.length > 0 ? { attachments } : {}) };
   if (messageHooks) {
     return sendMessage(client, method, message, {
       ...messageHooks,
@@ -359,18 +361,12 @@ async function sendFrom(
 }
 
 /**
- * Sends a message that is in its chat no longer, once `takeOut` has taken it out. When it can't be sent, it is where messages
- * are written, and without such a place `/redo` sends it.
+ * Sends a message that is in its chat no longer. When it can't be sent, it is where messages are written, and without such a
+ * place `/redo` sends it.
  */
-async function sendAgain(ctx: SlashCommandContext, message: TakenBackMessage, takeOut?: () => Promise<void>): Promise<boolean> {
-  const held = ctx.holdMessage?.(message);
-  try {
-    await takeOut?.();
-  } catch (err) {
-    held?.letGo();
-    throw err;
-  }
-  if (held) return sendFrom({ ...ctx, messageHooks: held.hooks }, 'turn.send', message);
+async function sendAgain(ctx: SlashCommandContext, message: TakenBackMessage): Promise<boolean> {
+  const messageHooks = ctx.holdMessage?.(message);
+  if (messageHooks) return sendFrom({ ...ctx, messageHooks }, 'turn.send', message);
   return sendFrom(ctx, 'turn.send', message, () => {
     ctx.takenBack?.add(ctx.sessionId, message);
     ctx.write('Your message is no longer in the chat. /redo sends it again.\n');
@@ -393,6 +389,29 @@ const SEE_STARTS = 'See how it goes in /mcp.';
 /** The session a command works on, with the program that answers it. */
 function answeredSession(ctx: SlashCommandContext): Pick<SessionRecord, 'id' | 'driverId' | 'model' | 'options'> {
   return ctx.client.getState().sessions.find((session) => session.id === ctx.sessionId) ?? { id: ctx.sessionId, driverId: 'native' };
+}
+
+/** Changes which messages the chat shows, for a command that says so itself. */
+const sayingItself = <T>(ctx: SlashCommandContext, change: () => Promise<T>): Promise<T> => ctx.sayingItself?.(change) ?? change();
+
+/** Takes the chat back, and loads what is left of it. */
+const rewind = (
+  ctx: SlashCommandContext,
+  to: ({ readonly upToMessageId: string } | { readonly clearAll: true }) & { readonly restoreWorkspace?: boolean },
+  onDone: () => void = () => {},
+): Promise<UndoRewindResult> => sayingItself(ctx, async () => {
+  const { sessionId, client } = ctx;
+  const res = await client.call<UndoRewindResult>('session.rewind', { sessionId, ...to }, { idempotencyKey: newIdempotencyKey() });
+  onDone();
+  await client.loadSessionDetail(sessionId);
+  return res;
+});
+
+/** Why the files of the project are not put back together with the chat, unless they are. */
+function whyFilesStay({ sshActive, client }: SlashCommandContext): string | undefined {
+  if (sshActive) return 'You started with --ssh';
+  const { rights } = client.getState();
+  return rights && limitedLine(rights).replace(/\.$/, '');
 }
 
 /** What `session.rewind` keeps when the message at `index` goes: everything before it, and nothing before the first one. */
@@ -662,18 +681,20 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/compact [focus instructions]',
       async run(args, ctx) {
         const focus = typedAfter(ctx, args);
-        const shorten = () => ctx.client.call<{
-          readonly ok?: boolean | undefined;
-          readonly messagesBefore: number;
-          readonly messagesAfter: number;
-          readonly compacted: boolean;
-          readonly strategy?: string | undefined;
-        }>('session.compact', {
-          sessionId: ctx.sessionId,
-          ...(focus ? { focus } : {}),
+        const res = await sayingItself(ctx, async () => {
+          const shortened = await ctx.client.call<{
+            readonly ok?: boolean | undefined;
+            readonly messagesBefore: number;
+            readonly messagesAfter: number;
+            readonly compacted: boolean;
+            readonly strategy?: string | undefined;
+          }>('session.compact', {
+            sessionId: ctx.sessionId,
+            ...(focus ? { focus } : {}),
+          });
+          await ctx.client.loadSessionDetail(ctx.sessionId);
+          return shortened;
         });
-        const res = await (ctx.sayingItself?.(shorten) ?? shorten());
-        await ctx.client.loadSessionDetail(ctx.sessionId);
         ctx.refreshStatus?.();
         // An outside program shortens its own conversation as a turn, which says itself how it went.
         if (res.strategy === 'program') return;
@@ -694,11 +715,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const msgId = args[0];
         if (!msgId) { ctx.write('Usage: /rewind <messageId>\n'); return; }
-        const res = await ctx.client.call<{ removedMessages: number }>('session.rewind', {
-          sessionId: ctx.sessionId,
-          upToMessageId: msgId,
-        }, { idempotencyKey: newIdempotencyKey() });
-        await ctx.client.loadSessionDetail(ctx.sessionId);
+        const res = await rewind(ctx, { upToMessageId: msgId });
         ctx.write(`The chat is back at that message. Taken back: ${messageCount(res.removedMessages)}.\n`);
       },
     }),
@@ -717,24 +734,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         // Nobody typed what a program went on with by itself, so there is nothing to send again.
         const undone = turn.typed.length > 0 ? await asOneMessage(ctx.client, turn.typed) : undefined;
-        const res = await ctx.client.call<{
-          removedMessages: number;
-          workspaceRestored?: boolean;
-          restoredGroupId?: string;
-          restoredRepos?: readonly string[];
-        } & RestoreAnswer>('session.rewind', {
-          sessionId: ctx.sessionId,
-          ...backToBefore(msgs, turn.start),
-          restoreWorkspace: !ctx.sshActive,
-        }, { idempotencyKey: newIdempotencyKey() });
-        if (undone) ctx.takenBack?.add(ctx.sessionId, undone);
-        await ctx.client.loadSessionDetail(ctx.sessionId);
-        const redoHint = undone ? ' /redo sends it again.' : '';
-        if (!ctx.sshActive && !res.workspaceRestored) {
-          ctx.write(`Your last message was taken back (${messageCount(res.removedMessages)} in all). The files stayed as they are: there is no checkpoint from before it.${redoHint}\n`);
-        } else {
-          ctx.write(`${formatUndoSummary(res, Boolean(ctx.sshActive))}${redoHint}\n${formatLeftAlone(res)}`);
-        }
+        const filesStay = whyFilesStay(ctx);
+        const res = await rewind(
+          ctx,
+          { ...backToBefore(msgs, turn.start), restoreWorkspace: filesStay === undefined },
+          () => { if (undone) ctx.takenBack?.add(ctx.sessionId, undone); },
+        );
+        ctx.write(`${formatUndoSummary(res, filesStay)}${undone ? ' /redo sends it again.' : ''}\n${formatLeftAlone(res)}`);
       },
     }),
     defineCommand({
@@ -759,17 +765,26 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const turn = lastTurn(msgs, { withSteered: false, isTyped: true });
         if (!turn) { ctx.write('There is no message of yours to answer again.\n'); return; }
         const replacement = typedAfter(ctx, args);
-        const last = await asOneMessage(ctx.client, turn.typed);
-        const isSent = await sendAgain(ctx, replacement ? { ...last, content: withOtherText(last.content, replacement) } : last, async () => {
-          const rewound = await ctx.client.call<RestoreAnswer>('session.rewind', {
-            sessionId: ctx.sessionId,
-            ...backToBefore(msgs, turn.start),
-            restoreWorkspace: !ctx.sshActive,
-          }, { idempotencyKey: newIdempotencyKey() });
-          // The message is out of the chat now, so whatever else fails, it is sent.
-          await ctx.client.loadSessionDetail(ctx.sessionId).catch(() => {});
-          const leftAlone = formatLeftAlone(rewound);
-          if (leftAlone) ctx.write(leftAlone);
+        const first = msgs[turn.start]!;
+        // The files of a single message go along by themselves.
+        const last = turn.typed.length === 1 && turn.typed[0] === first
+          ? { content: first.content, attachments: [] }
+          : await asOneMessage(ctx.client, turn.typed);
+        const isSent = await sayingItself(ctx, async () => {
+          const isThere = await sendFrom(ctx, 'turn.send', {
+            content: replacement ? withOtherText(last.content, replacement) : last.content,
+            attachments: last.attachments,
+            inPlaceOf: {
+              messageId: first.id,
+              restoreWorkspace: whyFilesStay(ctx) === undefined,
+              onRestored: (restored) => {
+                const leftAlone = formatLeftAlone(restored);
+                if (leftAlone) ctx.write(leftAlone);
+              },
+            },
+          });
+          if (isThere) await ctx.client.loadSessionDetail(ctx.sessionId).catch(() => {});
+          return isThere;
         });
         if (isSent) ctx.write(replacement ? 'Sent the changed message.\n' : 'Sent it again.\n');
       },

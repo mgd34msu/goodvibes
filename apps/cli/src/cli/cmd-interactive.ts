@@ -683,6 +683,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
               onModeChanged: (nextMode) => setLevel(permissionModeToAutonomyLevel(nextMode), nextMode),
               onAutonomyChanged: setLevel,
               takenBack,
+              sayingItself: io.sayingItself,
               holdMessage: io.holdMessage,
               openPalette: io.openPalette,
               openWorkspaceModal: io.openWorkspaceModal,

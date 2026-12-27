@@ -1734,7 +1734,7 @@ export function handleDaemonEvent(
       tui.resolvingApprovalIds.clear();
       tui.pendingApprovalScopeConfirm = null;
       hydrateSessionTranscript(tui);
-      actions.resyncActiveSession(tui.retriedReply ? undefined : 'This chat went back to an earlier message');
+      actions.resyncActiveSession(tui.sayingItself > 0 ? undefined : 'This chat went back to an earlier message');
       actions.syncSpinner();
       actions.renderNow();
     }
@@ -1742,7 +1742,7 @@ export function handleDaemonEvent(
   }
 
   if (env.event.type === 'session.updated' && env.event.branchSwitched && env.event.session.id === tui.activeSessionId) {
-    actions.resyncActiveSession(otherMessagesText(env.event.isShortened));
+    actions.resyncActiveSession(tui.sayingItself > 0 ? undefined : otherMessagesText(env.event.isShortened));
   }
 
   if (env.event.type === 'session.deleted') {

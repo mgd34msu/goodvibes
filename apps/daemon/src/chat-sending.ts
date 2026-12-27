@@ -29,6 +29,7 @@ import {
 } from './handoff-folders.ts';
 import { chatForOlder } from './handoff-older.ts';
 import { FileGoneError, NoConnectionError, OtherComputer, whyNotTaken, type PlaceOfComputer, type Sending } from './other-computer.ts';
+import { whyNotIdle } from './turn-driver.ts';
 
 /** The chats that wait to be moved or are on their way, for the screen to show and for the next start to clear. */
 const MOVING_KEY = 'handoff.waiting';
@@ -167,7 +168,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
     const session = sink.getSession(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
     if (session.status === 'closed' || session.status === 'suspended') {
-      throw new Error(`Cannot hand off session "${sessionId}" while status is "${session.status}"`);
+      throw new Error(whyNotIdle(session));
     }
   };
 

@@ -2442,13 +2442,21 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       ...screenHooks,
       out: (s) => write(s, false),
       errOut: (s) => write(s, true),
-      messageHooks: { onFailed: (err) => messageHooksFor(line).onFailed(err) },
+      messageHooks: messageHooksFor(line),
+      sayingItself: async (change) => {
+        tui.sayingItself += 1;
+        try {
+          return await change();
+        } finally {
+          tui.sayingItself -= 1;
+        }
+      },
       holdMessage: (message) => {
         const draft = draftOfSent(message);
         // What is entered behind this line goes out after the message.
         const waiting = tui.entered.findIndex(({ isQueued }) => !isQueued);
         followMessage(line, draft, waiting < 0 ? tui.entered.length : waiting);
-        return { hooks: messageHooksFor(line, draft), letGo: () => endLine(line) };
+        return messageHooksFor(line, draft);
       },
       commandView: commandViewFor(line, hasBegun),
       getSessionId: () => line.sessionId,
@@ -2825,6 +2833,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         return tui.files.soFar();
       },
       onSent: () => noteEntered(tui, line, undefined),
+      onWaiting: () => {
+        // What stands above the box shows that it waits.
+        if (tui.closed || tui.client.getState().connection === 'connected' || tui.entered.some((message) => message.line === line)) return;
+        showNote(tui, 'There is no connection. The message goes out once it is back.', false, undefined, line.sessionId);
+        renderNow();
+      },
       onFiles: (files) => {
         tui.sentFiles = files && { sessionId: line.sessionId, files };
         if (!tui.closed) scheduleRender();
@@ -2992,7 +3006,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     // An outside program has commands of its own, and those go out as messages.
     const command = /^\/(\S+)/.exec(trimmed)?.[1]?.toLowerCase();
     const isMessage = sending !== undefined || (command !== undefined && !tui.slashMap.has(command));
-    const isSent = isMessage || command === 'steer';
+    // With no text of its own `/retry` has nothing that would have to be kept.
+    const isSent = isMessage || command === 'steer' || /^\/retry\s/i.test(trimmed);
     const messageHooks = messageHooksFor(line, isSent || isShellCommand ? draft : undefined, sending?.sent);
     if (isSent) followMessage(line, draft ?? foldDraft(trimmed));
     const kindOf = (): LineKind => {

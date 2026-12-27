@@ -228,7 +228,7 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt', () => {
       workspaceRestored: true,
       restoredGroupId: 'grp_multi_99',
       restoredRepos: ['/work/repo-a', '/work/repo-b'],
-    }, false);
+    }, undefined);
     expect(undoText).toContain('The files are back as they were before it: /work/repo-a, /work/repo-b.');
 
     const state: ClientRuntimeState = {

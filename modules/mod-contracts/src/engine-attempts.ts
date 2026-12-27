@@ -17,6 +17,7 @@ import {
   type PendingSessionAttemptPatch,
   type RawAttemptRow,
 } from './types.ts';
+import { assertNotOver, CHAT_HAS_ATTEMPT, CHAT_OF_OTHER_PROJECT, PASSED_NEEDS_CHECK } from './words.ts';
 
 export class ContractAttemptStore {
   private readonly expectedLaunchSessions = new Map<string, { readonly at: number; readonly contractId: string }>();
@@ -60,12 +61,7 @@ export class ContractAttemptStore {
         'SELECT id, project_id, status, expected_artifacts_json FROM mod_contracts WHERE id = ?',
       ).get(input.contractId);
       if (!exists) throw new Error(`Contract not found: ${input.contractId}`);
-      if (exists.status === 'cancelled') {
-        throw new Error(`Contract "${input.contractId}" is cancelled and cannot add attempts`);
-      }
-      if (exists.status === 'completed') {
-        throw new Error(`Contract "${input.contractId}" is already completed and cannot add attempts`);
-      }
+      assertNotOver(exists.status);
       const parsedExpected = safeParseJson<unknown>(exists.expected_artifacts_json, []);
       const expectedArtifacts = Array.isArray(parsedExpected)
         ? parsedExpected.filter((x): x is string => typeof x === 'string')
@@ -74,25 +70,17 @@ export class ContractAttemptStore {
         input.verificationStatus === 'passed'
         && (expectedArtifacts.length > 0 || input.worktreePath !== undefined || input.branchName !== undefined)
       ) {
-        throw new Error(
-          'Forbidden: cannot self-certify verificationStatus="passed" when contract has expectedArtifacts or a worktree; run contracts.verifyAttempt or verifyExecutionProof instead',
-        );
+        throw new Error(PASSED_NEEDS_CHECK);
       }
       if (input.sessionId) {
         if (this.getSessionProjectId) {
           const sessionProjectId = this.getSessionProjectId(input.sessionId)?.trim();
-          if (!sessionProjectId || sessionProjectId !== exists.project_id) {
-            throw new Error(
-              `Forbidden: session "${input.sessionId}" does not belong to contract project "${exists.project_id}"`,
-            );
-          }
+          if (!sessionProjectId || sessionProjectId !== exists.project_id) throw new Error(CHAT_OF_OTHER_PROJECT);
         }
         const existingOwner = this.db.query<{ id: string }, [string]>(
           'SELECT id FROM mod_contract_attempts WHERE session_id = ?',
         ).get(input.sessionId);
-        if (existingOwner) {
-          throw new Error(`Forbidden: session "${input.sessionId}" is already bound to attempt "${existingOwner.id}"`);
-        }
+        if (existingOwner) throw new Error(CHAT_HAS_ATTEMPT);
       }
       this.db.query(`
         INSERT INTO mod_contract_attempts (
@@ -267,18 +255,12 @@ export class ContractAttemptStore {
       if (!existing || isTerminalContractStatus(existing.status)) return false;
       if (this.getSessionProjectId) {
         const sessionProjectId = this.getSessionProjectId(sessionId)?.trim();
-        if (!sessionProjectId || sessionProjectId !== existing.project_id) {
-          throw new Error(
-            `Forbidden: session "${sessionId}" does not belong to contract project "${existing.project_id}"`,
-          );
-        }
+        if (!sessionProjectId || sessionProjectId !== existing.project_id) throw new Error(CHAT_OF_OTHER_PROJECT);
       }
       const conflictingOwner = this.db.query<{ id: string }, [string, string]>(
         'SELECT id FROM mod_contract_attempts WHERE session_id = ? AND id != ?',
       ).get(sessionId, attemptId);
-      if (conflictingOwner) {
-        throw new Error(`Forbidden: session "${sessionId}" is already bound to attempt "${conflictingOwner.id}"`);
-      }
+      if (conflictingOwner) throw new Error(CHAT_HAS_ATTEMPT);
       this.db.query(
         'UPDATE mod_contract_attempts SET session_id = ?, goes_on = 1, summary = COALESCE(?, summary) WHERE id = ?',
       ).run(sessionId, summary ?? null, attemptId);

@@ -127,8 +127,8 @@ describe('mod-remote-access RPC coverage', () => {
 
       // Device callers cannot list or revoke companion tokens
       caller = { kind: 'device', deviceId: 'dev_1', scopes: ['read'] };
-      await expect(harness.call('pairing.companion.list', {})).rejects.toThrow(/owner/i);
-      await expect(harness.call('pairing.companion.revoke', { id: record.id })).rejects.toThrow(/owner/i);
+      await expect(harness.call('pairing.companion.list', {})).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      await expect(harness.call('pairing.companion.revoke', { id: record.id })).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       // Owner revokes token and sees it only when includeRevoked is true
       caller = { kind: 'owner' };

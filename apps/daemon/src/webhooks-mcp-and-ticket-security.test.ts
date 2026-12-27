@@ -3,7 +3,7 @@ import { createHash, createHmac, generateKeyPairSync } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { defineModule } from '@goodvibes/contracts';
+import { defineModule, MAY_ONLY } from '@goodvibes/contracts';
 import {
   base64UrlDecode,
   base64UrlEncode,
@@ -708,7 +708,7 @@ describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, re
         requestedCeiling: 'ask',
       });
       expect(createPeerWithCont.ok).toBe(false);
-      expect(JSON.stringify(createPeerWithCont)).toMatch(/short-lived|continuation|Forbidden/i);
+      expect(JSON.stringify(createPeerWithCont)).toContain(MAY_ONLY.shortTime);
 
       // Even for an existing link created by permanent owner token, continuation cannot call peers.setOutboundToken
       const ownerPeer = await callRpc<{ link: { id: string } }>(daemon.url, daemon.token, 'peers.createLink', {
@@ -732,7 +732,7 @@ describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, re
         bearerToken: 'gvpeer_injected_secret_token_value',
       });
       expect(setOutboundWithCont.ok).toBe(false);
-      expect(JSON.stringify(setOutboundWithCont)).toMatch(/short-lived|continuation|Forbidden/i);
+      expect(JSON.stringify(setOutboundWithCont)).toContain(MAY_ONLY.shortTime);
 
       // A session that has read a page saves SSH hosts, and so does a call without a session
       const proj = daemon.engine.upsertProject({ name: 'SSH Proj', path: dir });

@@ -768,7 +768,7 @@ describe('HTTP /mcp workspace pinning, relayed cold pairing, stdout redaction, w
       expect(directDenied.status).toBe(403);
       const directDeniedJson = (await directDenied.json()) as { code?: string; message?: string };
       expect(directDeniedJson.code).toBe('FORBIDDEN_SCOPE');
-      expect(directDeniedJson.message).toContain('session:write');
+      expect(directDeniedJson.message).toContain('may only read the chats');
       expect(writeRouteCalls).toBe(0);
 
       // 2. session:write device succeeds on ['session:write'] but gets 403 FORBIDDEN_SCOPE on ['session:read', 'exec']
@@ -832,7 +832,7 @@ describe('HTTP /mcp workspace pinning, relayed cold pairing, stdout redaction, w
           body: new TextEncoder().encode('{}'),
         });
         expect(relayedDenied.status).toBe(403);
-        expect(new TextDecoder().decode(relayedDenied.body)).toContain('session:write');
+        expect(new TextDecoder().decode(relayedDenied.body)).toContain('may only read the chats');
         expect(writeRouteCalls).toBe(callsBefore);
       } finally {
         tunnelReadOnly.close();

@@ -326,7 +326,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       const cFail = eng.createContract({ projectId: 'p1', title: 'Failed pool', goal: 'Test', criteria: ['Pass'] });
       const badAtt = eng.addAttempt({ contractId: cFail.id, label: 'Bad', driverId: 'native', summary: 'Failed', verificationStatus: 'failed' });
       expect(eng.pickWinner(cFail.id, badAtt.id)).toBe(false);
-      await expect(rpcs.get('contracts.attempts.judgeBestOfN')!({ contractId: cFail.id })).rejects.toThrow(/passing/i);
+      await expect(rpcs.get('contracts.attempts.judgeBestOfN')!({ contractId: cFail.id })).rejects.toThrow(/nothing to judge/i);
       const okAtt = eng.addAttempt({ contractId: cFail.id, label: 'Pre-cancel', driverId: 'native', summary: 'Ok', verificationStatus: 'passed' });
       eng.updateStatus(cFail.id, 'cancelled');
       expect(eng.pickWinner(cFail.id, okAtt.id)).toBe(false);
@@ -376,7 +376,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       expect(eng.getContractDetail(c.id)!.contract.status).toBe('running');
       await expect(
         eng.verifyExecutionProof({ contractId: c.id, workspaceRoot: ws, touchedPaths: ['out.txt'] }),
-      ).rejects.toThrow(/exhausted/i);
+      ).rejects.toThrow(/no rounds? .*to fix it/);
       expect(eng.stopAttempt(afterAmend.attempts[0]!.id, 'Stopped')).toBe(true);
       expect(eng.getContractDetail(c.id)!.contract.status).toBe('failed');
       expect(eng.getContractDetail(c.id)!.proofs.length).toBe(2);
@@ -911,7 +911,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
           workspaceRoot: ws,
           touchedPaths: ['deliverable.txt'],
         }),
-      ).rejects.toThrow(/exhausted its fix-round budget/);
+      ).rejects.toThrow(/no rounds? .*to fix it/);
 
       // The change gives it new rounds. Nothing works on it yet.
       eng.amendContract({
@@ -1341,7 +1341,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
           workspaceRoot: ws,
           touchedPaths: ['sub/proof.txt'],
         }),
-      ).rejects.toThrow(/exhausted its fix-round budget/);
+      ).rejects.toThrow(/no rounds? .*to fix it/);
 
       // Amending resets fix_rounds to 0 and allows re-verification
       eng.amendContract({
@@ -1466,7 +1466,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       });
       g1.release();
       activeGate = null;
-      await expect(p1).rejects.toThrow(/amended while judgment was in flight/i);
+      await expect(p1).rejects.toThrow(/changed while it was judged/);
       const d1 = eng.getContractDetail(cDelivAdd.id)!;
       expect(d1.checks).toHaveLength(0);
       expect(d1.contract.structuredCriteria).toHaveLength(2);
@@ -1497,7 +1497,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       });
       g2.release();
       activeGate = null;
-      await expect(p2).rejects.toThrow(/amended while judgment was in flight/i);
+      await expect(p2).rejects.toThrow(/changed while it was judged/);
       const d2 = eng.getContractDetail(cDelivStakes.id)!;
       expect(d2.checks).toHaveLength(0);
       expect(d2.contract.stakes).toBe('critical');
@@ -1528,7 +1528,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       });
       g3.release();
       activeGate = null;
-      await expect(p3).rejects.toThrow(/amended while judgment was in flight/i);
+      await expect(p3).rejects.toThrow(/changed while it was judged/);
       const d3 = eng.getContractDetail(cCritAdd.id)!;
       expect(d3.checks).toHaveLength(0);
       expect(d3.contract.structuredCriteria.every((sc) => sc.status === 'unread')).toBe(true);
@@ -1560,7 +1560,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       });
       g4.release();
       activeGate = null;
-      await expect(p4).rejects.toThrow(/amended while judgment was in flight/i);
+      await expect(p4).rejects.toThrow(/changed while it was judged/);
       const d4 = eng.getContractDetail(cBon.id)!;
       expect(d4.contract.status).not.toBe('completed');
       expect(d4.attempts.every((a) => !a.winner)).toBe(true);
@@ -1720,7 +1720,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       eng.updateStatus(contract.id, 'cancelled');
       resolveLaunch({ sessionId: 'sess_r13_cancelled' });
 
-      await expect(runPromise).rejects.toThrow(/cancelled while launching attempts/i);
+      await expect(runPromise).rejects.toThrow(/cancelled/);
       expect(launchCalls).toBe(1);
 
       const after = eng.getContractDetail(contract.id)!;
@@ -1894,13 +1894,13 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         mod.dispose?.();
         g.release();
         launchGate = null;
-        await expect(p).rejects.toThrow(/disposed/i);
+        await expect(p).rejects.toThrow(/switched off/);
         const verifyEng = new ContractEngine(db);
         const detail = verifyEng.getContractDetail(c.id)!;
         expect(detail.attempts).toHaveLength(1);
         expect(detail.attempts[0]!.sessionId).toBeUndefined();
         expect(detail.attempts[0]!.verificationStatus).toBe('pending');
-        await expect(rpcs.get('contracts.list')!({})).rejects.toThrow(/disposed/i);
+        await expect(rpcs.get('contracts.list')!({})).rejects.toThrow(/switched off/);
       }
 
       // 2. judgeBestOfN disposed mid-flight: aborts signal, rejects, writes zero checks & no winner
@@ -1917,7 +1917,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         expect(lastSignal?.aborted).toBe(true);
         g.release();
         activeGate = null;
-        await expect(p).rejects.toThrow(/disposed/i);
+        await expect(p).rejects.toThrow(/switched off/);
         const d = new ContractEngine(db).getContractDetail(c.id)!;
         expect(d.checks).toHaveLength(0);
         expect(d.attempts.every((a) => !a.winner)).toBe(true);
@@ -1935,7 +1935,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         expect(lastSignal?.aborted).toBe(true);
         g.release();
         activeGate = null;
-        await expect(p).rejects.toThrow(/disposed/i);
+        await expect(p).rejects.toThrow(/switched off/);
         expect(new ContractEngine(db).listChecks(c.id)).toHaveLength(0);
       }
 
@@ -1954,7 +1954,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         expect(lastSignal?.aborted).toBe(true);
         g.release();
         activeGate = null;
-        await expect(p).rejects.toThrow(/disposed/i);
+        await expect(p).rejects.toThrow(/switched off/);
         expect(new ContractEngine(db).listChecks(c.id)).toHaveLength(0);
       }
 
@@ -1974,7 +1974,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         expect(lastSignal?.aborted).toBe(true);
         g.release();
         activeGate = null;
-        await expect(p).rejects.toThrow(/disposed/i);
+        await expect(p).rejects.toThrow(/switched off/);
         const d = new ContractEngine(db).getContractDetail(c.id)!;
         expect(d.checks).toHaveLength(0);
         expect(d.contract.structuredCriteria[0]!.status).toBe('unread');
@@ -2501,7 +2501,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
           summary: 'Claims passed without verification',
           verificationStatus: 'passed',
         }),
-      ).rejects.toThrow(/self-certify/i);
+      ).rejects.toThrow(/can't be entered as passed/);
 
       // Also reject self-certifying on a worktree-backed attempt even without expectedArtifacts
       const cNoArt = activeEng!.createContract({
@@ -2520,7 +2520,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
           summary: 'Claims passed',
           verificationStatus: 'passed',
         }),
-      ).rejects.toThrow(/self-certify/i);
+      ).rejects.toThrow(/can't be entered as passed/);
 
       // 2. Finding #12 Trigger 2: pickWinner & pickWinnerWithMerge reject unverified 'pending' attempts when expectedArtifacts or worktree is present
       const attPending1 = (await rpcs.get('contracts.attempts.add')!({
@@ -2543,7 +2543,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       expect(activeEng!.pickWinner(c1.id, attPending1.id)).toBe(false);
       const pendingMergeRes = await activeEng!.pickWinnerWithMerge(c1.id, attPending1.id);
       expect(pendingMergeRes.ok).toBe(false);
-      expect(pendingMergeRes.error).toMatch(/has not passed verification/i);
+      expect(pendingMergeRes.error).toMatch(/hasn't passed its check/);
       expect(mergeCalls).toBe(0);
 
       // Verify both attempts legitimately via contracts.verifyAttempt RPC (verifies committed HEAD blobs)
@@ -2563,7 +2563,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       const p2 = activeEng!.pickWinnerWithMerge(c1.id, attPending2.id);
       const r2 = await p2;
       expect(r2.ok).toBe(false);
-      expect(r2.error).toMatch(/already in progress/i);
+      expect(r2.error).toMatch(/being taken already/);
       mg.resolve();
       const r1 = await p1;
       expect(r1.ok).toBe(true);
@@ -2574,7 +2574,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       expect(activeEng!.pickWinner(c1.id, attPending2.id)).toBe(false);
       const doubleRes = await activeEng!.pickWinnerWithMerge(c1.id, attPending2.id);
       expect(doubleRes.ok).toBe(false);
-      expect(doubleRes.error).toMatch(/already completed/i);
+      expect(doubleRes.error).toMatch(/is completed/);
       expect(mergeCalls).toBe(1);
 
       // 4. Finding #12 Trigger 4: cancelling contract while await verifyWorktree is in flight prevents mergeWorktree from running!
@@ -2741,17 +2741,17 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       // Calling verifyAttempt with no touchedPaths/expectedArtifacts on a worktree attempt MUST throw Forbidden
       await expect(
         rpcs.get('contracts.verifyAttempt')!({ attemptId: wtAttempt.id }),
-      ).rejects.toThrow(/forbidden.*worktree/i);
+      ).rejects.toThrow(/only passes by its files/);
       await expect(
         rpcs.get('contracts.verifyAttempt')!({ attemptId: wtAttempt.id, status: 'passed', evidence: 'rubber stamp' }),
-      ).rejects.toThrow(/forbidden.*worktree/i);
+      ).rejects.toThrow(/only passes by its files/);
       expect(activeEng!.getAttempt(wtAttempt.id)?.verificationStatus).toBe('failed');
 
       // verifyWorktree failure via RPC MUST also block passing even when touchedPaths exists
       verifyWorktreeValid = false;
       await expect(
         rpcs.get('contracts.verifyAttempt')!({ attemptId: wtAttempt.id, touchedPaths: ['proof.txt'] }),
-      ).rejects.toThrow(/failed verification|branch mismatch/i);
+      ).rejects.toThrow(/branch mismatch/);
       verifyWorktreeValid = true;
 
       // Failing artifact proof via verifyAttempt increments fix_rounds and exhausts maxFixRounds=1
@@ -2767,13 +2767,13 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       // Exhausted contract MUST block verifyAttempt, pickWinner, pickWinnerWithMerge, contracts.run, and judgeBestOfN
       await expect(
         rpcs.get('contracts.verifyAttempt')!({ attemptId: wtAttempt.id, touchedPaths: ['proof.txt'] }),
-      ).rejects.toThrow(/exhausted its fix-round budget/i);
+      ).rejects.toThrow(/no rounds? .*to fix it/);
       expect(activeEng!.pickWinner(cWt.id, wtAttempt.id)).toBe(false);
       const exhaustedPick = await activeEng!.pickWinnerWithMerge(cWt.id, wtAttempt.id);
       expect(exhaustedPick.ok).toBe(false);
-      expect(exhaustedPick.error).toMatch(/exhausted its fix-round budget/i);
-      await expect(rpcs.get('contracts.run')!({ contractId: cWt.id })).rejects.toThrow(/exhausted its fix-round budget/i);
-      await expect(rpcs.get('contracts.attempts.judgeBestOfN')!({ contractId: cWt.id })).rejects.toThrow(/exhausted its fix-round budget/i);
+      expect(exhaustedPick.error).toMatch(/no rounds? .*to fix it/);
+      await expect(rpcs.get('contracts.run')!({ contractId: cWt.id })).rejects.toThrow(/no rounds? .*to fix it/);
+      await expect(rpcs.get('contracts.attempts.judgeBestOfN')!({ contractId: cWt.id })).rejects.toThrow(/no rounds? .*to fix it/);
 
       // Amending resets fixRounds=0 and allows legitimate artifact-backed verification + winner pick
       activeEng!.amendContract({ contractId: cWt.id, instruction: 'Allow retry after fix', add: ['Retry approved'] });
@@ -3035,14 +3035,14 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       // 1. Dirty worktree (split-brain) MUST still be rejected by manual verifyAttempt & verifyExecutionProof!
       await expect(
         rpcs.get('contracts.verifyAttempt')!({ attemptId: attempt.id, touchedPaths: ['deliverable.txt'] }),
-      ).rejects.toThrow(/uncommitted or untracked/i);
+      ).rejects.toThrow(/changes that are not committed/);
       await expect(
         rpcs.get('contracts.verifyExecutionProof')!({
           contractId: contract.id,
           attemptId: attempt.id,
           touchedPaths: ['deliverable.txt'],
         }),
-      ).rejects.toThrow(/uncommitted or untracked/i);
+      ).rejects.toThrow(/changes that are not committed/);
 
       // 2. onPostTurn auto-stages & commits clean uncommitted edits in the attempt's isolated worktree
       //    BEFORE verifying committed HEAD blobs (so valid agent edits pass without requiring manual `git commit`,
@@ -3073,7 +3073,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
 
       const toctouMerge = await activeEng!.pickWinnerWithMerge(contract.id, attempt.id);
       expect(toctouMerge.ok).toBe(false);
-      expect(toctouMerge.error).toMatch(/HEAD changed after verification/i);
+      expect(toctouMerge.error).toMatch(/changed after its check/);
       expect(mergeCalls).toBe(0);
 
       // 4. Re-verify via contracts.verifyExecutionProof at the new clean HEAD -> pins new SHA and merges cleanly!
@@ -3249,7 +3249,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
           attemptId: wtAtt.id,
           touchedPaths: ['proof.txt'],
         }),
-      ).rejects.toThrow(/failed verification|branch mismatch/i);
+      ).rejects.toThrow(/branch mismatch/);
       expect(activeEng!.getAttempt(wtAtt.id)?.verificationStatus).toBe('pending');
       verifyWorktreeValid = true;
 
@@ -3397,7 +3397,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       await enteredVerifyP;
       modDispose.dispose?.();
       releaseVerify();
-      await expect(addP).rejects.toThrow(/Contracts module disposed/i);
+      await expect(addP).rejects.toThrow(/switched off/);
       const countAfter = db.query<{ c: number }, [string]>(
         'SELECT COUNT(*) AS c FROM mod_contract_attempts WHERE contract_id = ?',
       ).get(cAmend.id)!.c;
@@ -3574,7 +3574,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       });
       expect(detachCheck.ok).toBe(false);
       if (!detachCheck.ok) {
-        expect(detachCheck.reason).toMatch(/detached/i);
+        expect(detachCheck.reason).toMatch(/on no branch/);
       }
 
       // 5. D2-27: Missing .git directory fails closed!
@@ -3595,7 +3595,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       });
       expect(noGitCheck.ok).toBe(false);
       if (!noGitCheck.ok) {
-        expect(noGitCheck.reason).toMatch(/missing \.git/i);
+        expect(noGitCheck.reason).toMatch(/not a Git repository/);
       }
       expect(existsSync(rceMarker)).toBe(false);
 
@@ -3809,14 +3809,14 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
           sessionId: 'sess_proj_b',
           summary: 'Cross-project',
         }),
-      ).rejects.toThrow(/does not belong to contract project/i);
+      ).rejects.toThrow(/in another project than the contract/);
       await expect(
         rpcs.get('contracts.tasks.add')!({
           contractId: cSess.id,
           title: 'Hijack Task',
           sessionId: 'sess_proj_b',
         }),
-      ).rejects.toThrow(/does not belong to contract project/i);
+      ).rejects.toThrow(/in another project than the contract/);
       const okAtt = (await rpcs.get('contracts.attempts.add')!({
         contractId: cSess.id,
         label: 'Legit',
@@ -4248,7 +4248,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         add: ['Audit criterion 2'],
       });
       releaseVerifyWt();
-      await expect(verifyAttP).rejects.toThrow(/amended while verification was in flight/i);
+      await expect(verifyAttP).rejects.toThrow(/changed while it was checked/);
       expect(activeEng!.getAttempt(att.id)?.verifiedHeadSha).toBeUndefined();
 
       // 4. amendContract during in-flight contracts.verifyExecutionProof rejects stale commit
@@ -4266,7 +4266,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         add: ['Audit criterion 3'],
       });
       releaseVerifyWt();
-      await expect(verifyProofP).rejects.toThrow(/amended while verification was in flight/i);
+      await expect(verifyProofP).rejects.toThrow(/changed while it was checked/);
       expect(activeEng!.getAttempt(att.id)?.verifiedHeadSha).toBeUndefined();
       gateVerifyWt = false;
 

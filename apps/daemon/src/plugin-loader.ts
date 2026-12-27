@@ -64,7 +64,7 @@ import {
   type PluginTrustTier,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
-import { pluginStateSentence, unrefTimer } from '@goodvibes/contracts';
+import { notAllowed, pluginStateSentence, unrefTimer } from '@goodvibes/contracts';
 import { PanelTables } from './panel-tables.ts';
 import { PluginLogs } from './plugin-logs.ts';
 
@@ -2120,9 +2120,7 @@ export class DaemonPluginHost {
       allowedTransports.length === 0
       || (!allowedTransports.includes(effectiveTransport) && !allowedTransports.includes('any'))
     ) {
-      throw new Error(
-        `Forbidden: plugin gateway method "${found.method}" does not allow transport "${effectiveTransport}" (allowed: ${allowedTransports.join(', ') || 'none'}).`,
-      );
+      throw notAllowed(`The plugin offers "${found.method}" for another kind of connection (${allowedTransports.join(', ') || 'none'}).`);
     }
     const effectiveAccess = caller?.accessLevel ?? 'internal';
     const rawDeclaredAccess: unknown = found.access;
@@ -2164,14 +2162,10 @@ export class DaemonPluginHost {
       }
     };
     if (normalizedDeclaredAccess === 'internal' && effectiveAccess !== 'internal') {
-      throw new Error(
-        `Forbidden: plugin gateway method "${found.method}" is restricted to internal daemon callers.`,
-      );
+      throw notAllowed(`The plugin keeps "${found.method}" to itself.`);
     }
     if (callerAccessRank(effectiveAccess) < requiredAccessRank(normalizedDeclaredAccess)) {
-      throw new Error(
-        `Forbidden: plugin gateway method "${found.method}" requires "${normalizedDeclaredAccess}" access (caller has "${effectiveAccess}").`,
-      );
+      throw notAllowed(`The plugin offers "${found.method}" only to a connection that may do everything.`);
     }
     const scopedWorkspaceRoot =
       this.resolveWorkspaceRootFromTrustedHint({

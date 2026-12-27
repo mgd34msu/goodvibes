@@ -1,6 +1,9 @@
 import { Database } from 'bun:sqlite';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { MAY_ONLY, notAllowed } from '@goodvibes/contracts';
 import { runStatements } from '@goodvibes/kernel';
+
+export const NOT_MORE_THAN_IT_HAS = 'A device can\'t give more rights than it has itself.';
 
 /**
  * Pairing Authority Sync (versioned device & revocation snapshots with integrity digest &
@@ -889,18 +892,13 @@ export class NativeContinuationStore {
         // Strict scope narrowing: continuation can NEVER exceed parent device's effective scopes.
         // Wildcard '*' only permits 'session:read', 'session:write', and '*' — never elevated scopes.
         const requested = [...new Set(input.scopes.map((s) => s.trim()).filter(Boolean))];
-        const disallowed = requested.filter((s) => !effectiveParentScopes.has(s));
-        if (disallowed.length > 0) {
-          throw new Error(`Continuation scopes exceed parent device scopes: ${disallowed.join(', ')}`);
-        }
+        if (!requested.every((s) => effectiveParentScopes.has(s))) throw notAllowed(NOT_MORE_THAN_IT_HAS);
         allowedScopes = requested;
       } else {
         allowedScopes = parentScopes;
       }
     } else {
-      if (input.isOwnerCaller === false) {
-        throw new Error('Forbidden: only the local owner may mint local-owner continuation tokens');
-      }
+      if (input.isOwnerCaller === false) throw notAllowed(MAY_ONLY.onlyThere);
       allowedScopes = input.scopes && input.scopes.length > 0
         ? [...new Set(input.scopes.map((s) => s.trim()).filter(Boolean))]
         : ['session:read', 'session:write'];
@@ -908,10 +906,7 @@ export class NativeContinuationStore {
     if (input.callerScopes !== undefined) {
       const effectiveCallerScopes = expandEffectiveScopeSet(input.callerScopes);
       if (input.scopes && input.scopes.length > 0) {
-        const disallowed = allowedScopes.filter((s) => !effectiveCallerScopes.has(s));
-        if (disallowed.length > 0) {
-          throw new Error(`Continuation scopes exceed caller scopes: ${disallowed.join(', ')}`);
-        }
+        if (!allowedScopes.every((s) => effectiveCallerScopes.has(s))) throw notAllowed(NOT_MORE_THAN_IT_HAS);
       } else {
         allowedScopes = intersectScopesWithEffectiveSet(allowedScopes, effectiveCallerScopes);
       }
@@ -925,7 +920,7 @@ export class NativeContinuationStore {
     if (input.maxExpiresAt !== undefined) {
       expiresAt = Math.min(expiresAt, Math.floor(input.maxExpiresAt));
       if (expiresAt <= now) {
-        throw new Error('Continuation token cannot extend past caller credential expiry');
+        throw notAllowed(MAY_ONLY.shortTime);
       }
     }
     const id = `cont_${randomUUID().slice(0, 10)}`;
@@ -954,7 +949,7 @@ export class NativeContinuationStore {
   redeem(continuationToken: string): NativeContinuationRedemptionResult {
     const trimmed = continuationToken.trim();
     if (!trimmed.startsWith('gvcont_')) {
-      throw new Error('Invalid continuation token format');
+      throw new Error('This is no code that opens a chat on another device.');
     }
     const now = this.nowFn();
     const tokenHash = sha256Hex(trimmed);
@@ -975,14 +970,14 @@ export class NativeContinuationStore {
         'UPDATE mod_native_continuations SET consumed_at = ? WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ? RETURNING id, device_id, principal_id, target_surface, session_id, scopes_json, expires_at, created_at',
       ).get(now, tokenHash, now);
       if (!row) {
-        throw new Error('Continuation token is invalid, expired, or already used');
+        throw new Error('The code for opening this chat was used already or is too old. Make a new one.');
       }
       if (row.device_id !== 'local-owner') {
         const dev = this.db.query<{ revoked_at: number | null }, [string]>(
           'SELECT revoked_at FROM mod_paired_devices WHERE id = ?',
         ).get(row.device_id);
         if (!dev || dev.revoked_at !== null) {
-          throw new Error('Parent paired device has been revoked; continuation denied');
+          throw new Error('The device this code was made on was removed. Make a new one.');
         }
       }
       return {

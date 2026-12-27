@@ -4,7 +4,7 @@
 
 import { homedir } from 'node:os';
 import { basename } from 'node:path';
-import type { ApprovalScope, RiskClass } from '@goodvibes/contracts';
+import { notRunUnchecked, type ApprovalScope, type RiskClass } from '@goodvibes/contracts';
 import { describeModelUnavailableReason, modelDecidesAlone } from './gate-reading.ts';
 import { applyManagedPolicyToPermissionMode, type ManagedPolicy } from './managed-policy.ts';
 import {
@@ -616,7 +616,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   if (req.rawCommandUnverifiable) {
     return {
       action: 'deny',
-      reason: `It can't be checked what this would do, so it was not run: ${req.rawCommandUnverifiable}`,
+      reason: notRunUnchecked(req.rawCommandUnverifiable),
       decidedBy: 'rule',
     };
   }

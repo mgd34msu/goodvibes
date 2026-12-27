@@ -875,13 +875,13 @@ describe('fleet', () => {
       ).rejects.toThrow(/reserved engine-managed prefix/i);
       await expect(
         rpcs.get('fleet.register')!({ id: 'bg_1', kind: 'background-service', label: 'bg', sessionId: 'S1', state: 'running' }),
-      ).rejects.toThrow(/only admin principals/i);
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
       await expect(
         rpcs.get('fleet.register')!({ id: 'ext_1', kind: 'external-harness', label: 'ext', sessionId: 'S1', state: 'running' }),
-      ).rejects.toThrow(/only admin principals/i);
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
       await expect(
         rpcs.get('fleet.register')!({ id: 'other_sess_w', kind: 'subagent', label: 'x', sessionId: 'S2', state: 'running' }),
-      ).rejects.toThrow(/own session/i);
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       // Setup session:S1 with owner PII and pending approval attention
       fleet.upsertNode({
@@ -1293,15 +1293,15 @@ describe('fleet', () => {
 
       // Restricted non-admin caller cannot stop/interrupt/kill/pause/resume/steer host-global nodes
       for (const targetId of ['svc_daemon_heartbeat', 'ext_harness_1', 'obs_codex_55111']) {
-        await expect(rpcs.get('fleet.stop')!({ nodeId: targetId })).rejects.toThrow(/Forbidden/i);
-        await expect(rpcs.get('fleet.interrupt')!({ nodeId: targetId })).rejects.toThrow(/Forbidden/i);
-        await expect(rpcs.get('fleet.kill')!({ nodeId: targetId })).rejects.toThrow(/Forbidden/i);
-        await expect(rpcs.get('fleet.pause')!({ nodeId: targetId })).rejects.toThrow(/Forbidden/i);
-        await expect(rpcs.get('fleet.resume')!({ nodeId: targetId })).rejects.toThrow(/Forbidden/i);
-        await expect(rpcs.get('fleet.steer')!({ nodeId: targetId, message: 'hi' })).rejects.toThrow(/Forbidden/i);
+        await expect(rpcs.get('fleet.stop')!({ nodeId: targetId })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+        await expect(rpcs.get('fleet.interrupt')!({ nodeId: targetId })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+        await expect(rpcs.get('fleet.kill')!({ nodeId: targetId })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+        await expect(rpcs.get('fleet.pause')!({ nodeId: targetId })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+        await expect(rpcs.get('fleet.resume')!({ nodeId: targetId })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+        await expect(rpcs.get('fleet.steer')!({ nodeId: targetId, message: 'hi' })).rejects.toMatchObject({ code: 'FORBIDDEN' });
       }
       // Restricted caller cannot run daemon-wide fleet.clean
-      await expect(rpcs.get('fleet.clean')!({})).rejects.toThrow(/Forbidden.*clean/i);
+      await expect(rpcs.get('fleet.clean')!({})).rejects.toMatchObject({ code: 'FORBIDDEN' });
       // Restricted caller cannot register nodes in awaiting-approval state
       await expect(
         rpcs.get('fleet.register')!({
@@ -1311,7 +1311,7 @@ describe('fleet', () => {
           sessionId: 'S1',
           state: 'awaiting-approval',
         }),
-      ).rejects.toThrow(/awaiting-approval/i);
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
       expect(invoked).toEqual([]);
 
       // Session-scoped principal cannot control nodes belonging to another session
@@ -1322,8 +1322,8 @@ describe('fleet', () => {
         sessionId: 'S1',
         principalKey: 'device:dev-scoped',
       };
-      await expect(rpcs.get('fleet.kill')!({ nodeId: 'session:S2' })).rejects.toThrow(/own session/i);
-      await expect(rpcs.get('fleet.steer')!({ nodeId: 'session:S2', message: 'hi' })).rejects.toThrow(/own session/i);
+      await expect(rpcs.get('fleet.kill')!({ nodeId: 'session:S2' })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      await expect(rpcs.get('fleet.steer')!({ nodeId: 'session:S2', message: 'hi' })).rejects.toMatchObject({ code: 'FORBIDDEN' });
       expect(invoked).toEqual([]);
 
       // Per-principal registration quota (32 live nodes) blocks unbounded registration across distinct sessions
@@ -1350,7 +1350,7 @@ describe('fleet', () => {
           sessionId: 'quota_sess_overflow',
           state: 'running',
         }),
-      ).rejects.toThrow(/per principal/i);
+      ).rejects.toThrow('32 are at work from this connection');
 
       // Removing a node frees quota immediately
       fleet.removeNode('qp_0');
@@ -1383,7 +1383,7 @@ describe('fleet', () => {
           sessionId: 'S_QUOTA',
           state: 'running',
         }),
-      ).rejects.toThrow(/per session/i);
+      ).rejects.toThrow('32 are at work for this chat');
 
       // Admin caller can run fleet.clean and clean finished nodes
       const cleanRes = (await rpcs.get('fleet.clean')!({})) as { cleaned: number };
@@ -1454,21 +1454,21 @@ describe('fleet', () => {
       // 1. Overwriting foreign-workspace node (even with caller's allowed sessionId in payload) MUST throw Forbidden
       await expect(
         register({ id: 'worker_ws_b', label: 'Hijacked B', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
-      ).rejects.toThrow(/Forbidden/i);
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
       expect(fleet.getProcessNode('worker_ws_b')?.label).toBe('Workspace B Worker');
       expect(fleet.getProcessNode('worker_ws_b')?.sessionId).toBe('sess_ws_b');
 
       // 2. Overwriting unscoped owner node MUST throw Forbidden
       await expect(
         register({ id: 'owner_unscoped', label: 'Hijacked Owner', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
-      ).rejects.toThrow(/Forbidden/i);
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
       expect(fleet.getProcessNode('owner_unscoped')?.label).toBe('Owner Unscoped Worker');
 
       // 3. Foreign, unscoped, host-global, or disallowed-session parentId MUST throw Forbidden
       for (const badParent of ['worker_ws_b', 'owner_unscoped', 'ext_host', 'session:sess_ws_b', 'nonexistent_parent']) {
         await expect(
           register({ id: 'child_bad', parentId: badParent, label: 'Bad Child', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
-        ).rejects.toThrow(/Forbidden/i);
+        ).rejects.toMatchObject({ code: 'FORBIDDEN' });
       }
 
       // 4. Allowed updates and allowed parents (existing allowed node OR allowed session:<id>) succeed
@@ -1486,7 +1486,7 @@ describe('fleet', () => {
       currentFilter = { sessionId: 'sess_ws_a' };
       await expect(
         register({ id: 'child_sess_bad', parentId: 'worker_ws_b', label: 'Foreign Parent', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
-      ).rejects.toThrow(/Forbidden/i);
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
       await expect(
         register({ id: 'child_sess_ok', parentId: 'session:sess_ws_a', label: 'Own Session Parent', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
       ).resolves.toBeDefined();
@@ -1503,16 +1503,16 @@ describe('fleet', () => {
       currentFilter = { isPeer: true };
       await expect(
         register({ id: 'peer_svc_child', parentId: 'svc_daemon', label: 'Peer Svc Child', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
-      ).rejects.toThrow(/Forbidden/i);
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
       await expect(
         register({ id: 'peer_obs_child', parentId: 'obs_999', label: 'Peer Obs Child', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
-      ).rejects.toThrow(/Forbidden/i);
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       currentFilter = { hideHostProcesses: true };
       for (const restrictedParent of ['obs_123', 'svc_daemon', 'bg_service_node', 'ext_host']) {
         await expect(
           register({ id: `restricted_child_${restrictedParent}`, parentId: restrictedParent, label: 'Restricted Child', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),
-        ).rejects.toThrow(/Forbidden/i);
+        ).rejects.toMatchObject({ code: 'FORBIDDEN' });
       }
       await expect(
         register({ id: 'restricted_child_ok', parentId: 'worker_ws_a', label: 'Allowed Subagent Child', kind: 'subagent', sessionId: 'sess_ws_a', state: 'running' }),

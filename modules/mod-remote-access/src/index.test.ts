@@ -169,15 +169,15 @@ describe('mod-remote-access', () => {
           p256dh: keysB.p256dh,
           auth: keysB.auth,
         }),
-      ).rejects.toThrow(/Forbidden/i);
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       await expect(
         callRpc('remote.unregisterPush', { deviceId: deviceB, endpoint: endpointB }),
-      ).rejects.toThrow(/Forbidden/i);
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       await expect(
         callRpc('remote.dispatchPush', { deviceId: deviceB, title: 'Cross-device', body: 'Blocked' }),
-      ).rejects.toThrow(/Forbidden/i);
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       // 3. Device A can dispatch and unregister its own endpoint via remote.unregisterPush RPC
       const sentBefore = await callRpc<{ sent: number }>('remote.dispatchPush', {

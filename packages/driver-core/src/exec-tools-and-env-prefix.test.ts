@@ -21,18 +21,18 @@ describe('Structured non-shell exec tools & the environment of external programs
     expect(detectUnverifiableCommand({ toolName: 'workflows_run', riskClass: 'exec', rawInput: { workflowId: 'wf-1' } })).toBeUndefined();
 
     // Missing/empty required payloads still fail closed
-    expect(detectUnverifiableCommand({ toolName: 'codemode', riskClass: 'exec', rawInput: { code: '   ' } })).toMatch(/missing verifiable command/i);
-    expect(detectUnverifiableCommand({ toolName: 'python_ptc', riskClass: 'exec', rawInput: {} })).toMatch(/missing verifiable command/i);
-    expect(detectUnverifiableCommand({ toolName: 'repl', riskClass: 'exec', rawInput: { mode: 'eval' } })).toMatch(/missing verifiable command/i);
-    expect(detectUnverifiableCommand({ toolName: 'delegate', riskClass: 'exec', rawInput: { title: 't' } })).toMatch(/missing verifiable command/i);
-    expect(detectUnverifiableCommand({ toolName: 'bg_exec', riskClass: 'exec', rawInput: { action: 'start' } })).toMatch(/missing verifiable command/i);
-    expect(detectUnverifiableCommand({ toolName: 'workflows_run', riskClass: 'exec', rawInput: {} })).toMatch(/missing verifiable command/i);
+    expect(detectUnverifiableCommand({ toolName: 'codemode', riskClass: 'exec', rawInput: { code: '   ' } })).toMatch(/was given no command/);
+    expect(detectUnverifiableCommand({ toolName: 'python_ptc', riskClass: 'exec', rawInput: {} })).toMatch(/was given no command/);
+    expect(detectUnverifiableCommand({ toolName: 'repl', riskClass: 'exec', rawInput: { mode: 'eval' } })).toMatch(/was given no command/);
+    expect(detectUnverifiableCommand({ toolName: 'delegate', riskClass: 'exec', rawInput: { title: 't' } })).toMatch(/was given no command/);
+    expect(detectUnverifiableCommand({ toolName: 'bg_exec', riskClass: 'exec', rawInput: { action: 'start' } })).toMatch(/was given no command/);
+    expect(detectUnverifiableCommand({ toolName: 'workflows_run', riskClass: 'exec', rawInput: {} })).toMatch(/was given no command/);
 
     // Malformed command fields inside structured tool payloads STILL fail closed
-    expect(detectUnverifiableCommand({ toolName: 'codemode', riskClass: 'exec', rawInput: { code: 'return 1;', command: ['rm', 123] } })).toMatch(/malformed/i);
+    expect(detectUnverifiableCommand({ toolName: 'codemode', riskClass: 'exec', rawInput: { code: 'return 1;', command: ['rm', 123] } })).toMatch(/is no command in "command"/);
     // Explicit shell kind or unknown external exec tool STILL requires a verifiable command
-    expect(detectUnverifiableCommand({ toolName: 'codemode', riskClass: 'exec', kind: 'command', rawInput: { code: 'return 1;' } })).toMatch(/missing verifiable command/i);
-    expect(detectUnverifiableCommand({ toolName: 'custom_runner', riskClass: 'exec', rawInput: { code: 'return 1;' } })).toMatch(/missing verifiable command/i);
+    expect(detectUnverifiableCommand({ toolName: 'codemode', riskClass: 'exec', kind: 'command', rawInput: { code: 'return 1;' } })).toMatch(/was given no command/);
+    expect(detectUnverifiableCommand({ toolName: 'custom_runner', riskClass: 'exec', rawInput: { code: 'return 1;' } })).toMatch(/was given no command/);
   });
 
   test('every program gets the user\'s variables, without those of the session GoodVibes was started from', () => {

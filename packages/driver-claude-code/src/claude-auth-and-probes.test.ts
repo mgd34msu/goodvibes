@@ -303,7 +303,7 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     expect(turn.content).toBe('all done');
     expect(toolCallCount).toBe(1);
     expect(capturedApprovalRaw).toEqual({ command: 'ls -la', file_path: '/tmp/a.ts' });
-    expect(capturedUnverifiable).toContain('not a plain object');
+    expect(capturedUnverifiable).toContain('is no list of fields');
     expect(seenLimits).toEqual([55]);
     // What a turn said of the limits is the answer where Claude Code itself gives none
     expect((await driver.probeUsage()).windows[0]?.usedPct).toBe(55);

@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import type { ModuleContext } from '@goodvibes/contracts';
+import { MAY_ONLY, type ModuleContext } from '@goodvibes/contracts';
 import {
   createPeerLinksModule,
   intersectModeCeiling,
@@ -68,13 +68,13 @@ describe('mod-peer-links', () => {
     };
     try {
       caller = { kind: 'owner', authSource: 'token', credentialExpiresAt: Date.now() + 300_000 };
-      await expect(createLink(payload)).rejects.toThrow(/short-lived or continuation/i);
+      await expect(createLink(payload)).rejects.toThrow(MAY_ONLY.shortTime);
 
       caller = { kind: 'owner', authSource: 'continuation', credentialExpiresAt: Date.now() + 60_000 };
-      await expect(createLink(payload)).rejects.toThrow(/short-lived or continuation/i);
+      await expect(createLink(payload)).rejects.toThrow(MAY_ONLY.shortTime);
 
       caller = { kind: 'device', deviceId: 'dev-1', scopes: ['admin'], authSource: 'continuation' };
-      await expect(createLink(payload)).rejects.toThrow(/short-lived or continuation/i);
+      await expect(createLink(payload)).rejects.toThrow(MAY_ONLY.shortTime);
 
       // Permanent owner caller succeeds
       caller = { kind: 'owner', authSource: 'token' };
@@ -87,7 +87,7 @@ describe('mod-peer-links', () => {
       caller = { kind: 'owner', authSource: 'continuation', credentialExpiresAt: Date.now() + 60_000 };
       await expect(
         verifyToken({ linkId: res.link.id, presentedToken: res.bearerToken }),
-      ).rejects.toThrow('Forbidden: short-lived or continuation credentials cannot verify peer link tokens');
+      ).rejects.toThrow(MAY_ONLY.shortTime);
 
       caller = { kind: 'owner', authSource: 'token' };
       const verified = (await verifyToken({
@@ -222,10 +222,10 @@ describe('mod-peer-links', () => {
         linkId: created.link.id,
         method: 'system.ping',
         bearerToken: created.bearerToken,
-      })).rejects.toThrow(/continuation/i);
+      })).rejects.toThrow(MAY_ONLY.shortTime);
       await expect(handlers.get('peers.revokeLink')!({
         linkId: created.link.id,
-      })).rejects.toThrow(/continuation/i);
+      })).rejects.toThrow(MAY_ONLY.shortTime);
 
       // Short-lived (credentialExpiresAt) caller also rejected
       caller = { kind: 'owner', authSource: 'token', credentialExpiresAt: Date.now() + 60_000 };
@@ -233,10 +233,10 @@ describe('mod-peer-links', () => {
         linkId: created.link.id,
         method: 'system.ping',
         bearerToken: created.bearerToken,
-      })).rejects.toThrow(/short-lived|continuation/i);
+      })).rejects.toThrow(MAY_ONLY.shortTime);
       await expect(handlers.get('peers.revokeLink')!({
         linkId: created.link.id,
-      })).rejects.toThrow(/short-lived|continuation/i);
+      })).rejects.toThrow(MAY_ONLY.shortTime);
 
       // Normal owner succeeds
       caller = { kind: 'owner', authSource: 'token' };

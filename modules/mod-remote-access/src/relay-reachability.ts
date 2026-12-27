@@ -1249,7 +1249,7 @@ export function wrapDispatchWithStepUp(
             code: 'STEP_UP_REQUIRED',
             refusalCode: 'missing-assertion',
             ...describeStepUpRefusal('missing-assertion'),
-            error: 'Step-up authentication was enabled before dispatch; mint a step-up challenge and retry.',
+            error: 'From now on this needs your passkey. Try again.',
           })),
         };
       }

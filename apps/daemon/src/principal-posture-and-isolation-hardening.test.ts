@@ -25,7 +25,7 @@ import {
   type ResolvedRequestAuth,
 } from './auth-principals.ts';
 import { createDaemonDrivers, registerAcpRegistryForDriverRegistry } from './daemon-boot.ts';
-import { authorizeModuleHttpRouteDeviceScopes } from './http/shared.ts';
+import { refusalOfModuleRoute } from './http/shared.ts';
 import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
 import { hasPreviewTunnelScope } from './preview-tunnel.ts';
@@ -233,7 +233,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     expect(isRestrictedDevicePrincipal(wsAdmin)).toBe(true);
     expect(shouldStripHostPathsForPrincipal(wsAdmin)).toBe(true);
     expect(hasPreviewTunnelScope(wsAdmin)).toBe(false);
-    expect(authorizeModuleHttpRouteDeviceScopes(wsAdmin, {
+    expect(refusalOfModuleRoute(wsAdmin, {
       method: 'POST',
       path: '/api/mod/test',
       auth: 'device',
@@ -246,7 +246,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     expect(isRestrictedDevicePrincipal(hostAdmin)).toBe(false);
     expect(shouldStripHostPathsForPrincipal(hostAdmin)).toBe(false);
     expect(hasPreviewTunnelScope(hostAdmin)).toBe(true);
-    expect(authorizeModuleHttpRouteDeviceScopes(hostAdmin, {
+    expect(refusalOfModuleRoute(hostAdmin, {
       method: 'POST',
       path: '/api/mod/test',
       auth: 'device',
@@ -792,7 +792,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     // Revoking foreignLink beyond 500-row window MUST fail closed with Forbidden
     const revokeForeign = await callRpc(daemon.url, wsAdminHeaders, 'share.revoke', { id: foreignLink.id });
     expect(revokeForeign.body['ok']).toBe(false);
-    expect(String(revokeForeign.body['message'] ?? '')).toMatch(/forbidden/i);
+    expect(revokeForeign.body['code']).toBe('FORBIDDEN');
 
     // Foreign share link remains active (not revoked)
     const rowAfter = daemon.sink.db
@@ -1122,7 +1122,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
       targetNodeId: 'worker-node-1',
     });
     expect(peerDelegateRemote.body['ok']).toBe(false);
-    expect(String(peerDelegateRemote.body['message'] ?? '')).toMatch(/forbidden|placement/i);
+    expect(peerDelegateRemote.body['code']).toBe('FORBIDDEN');
 
     // MCP Apps RPC rejects nonexistent sessionId before checking server connection
     const readMissingSess = await callRpc(daemon.url, ownerAuth, 'mcp.apps.readResource', {

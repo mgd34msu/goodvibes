@@ -1967,7 +1967,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         attestationObjectBase64Url: base64UrlEncode(hijackAttObj),
       });
       expect(hijackAttempt.ok).toBe(false);
-      expect((hijackAttempt.message ?? '').toLowerCase()).toContain('forbidden');
+      expect(hijackAttempt.message ?? '').toMatch(/passkey/i);
 
       // Register owner passkey & enable step-up
       expect((await callRpc(daemon.url, daemon.token, 'stepup.credentials.register', {

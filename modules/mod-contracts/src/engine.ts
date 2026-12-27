@@ -62,6 +62,7 @@ import {
   verifyWorktreeAttemptArtifactsImpl,
   type ContractVerificationHost,
 } from './verification.ts';
+import { assertNotOver, CHANGED_WHILE_CHECKED, OTHER_FOLDER, PROJECT_GONE } from './words.ts';
 
 export class ContractEngine {
   private readonly pendingSessionPatches = new Map<string, BufferedSessionPatch>();
@@ -316,15 +317,8 @@ export class ContractEngine {
       ).get(input.contractId);
       if (!currentRow) throw new Error(`Contract not found: ${input.contractId}`);
       const currentContract = rowToContract(currentRow);
-      if (currentContract.status === 'cancelled') {
-        throw new Error(`Contract "${input.contractId}" is cancelled and cannot be amended`);
-      }
-      if (currentContract.status === 'completed') {
-        throw new Error(`Contract "${input.contractId}" is already completed and cannot be amended`);
-      }
-      if (currentContract.locked) {
-        throw new Error(`Contract "${input.contractId}" is locked and cannot be amended`);
-      }
+      assertNotOver(currentContract.status);
+      if (currentContract.locked) throw new Error('This contract is locked and can\'t be changed.');
 
       const before = currentContract.structuredCriteria;
       const notes: string[] = [];
@@ -459,12 +453,7 @@ export class ContractEngine {
     if (!contractRow) {
       throw new Error(`Contract not found: ${input.contractId}`);
     }
-    if (contractRow.status === 'cancelled') {
-      throw new Error(`Contract "${input.contractId}" is cancelled and cannot record checks`);
-    }
-    if (contractRow.status === 'completed' && input.allowCompletedReceipt !== true) {
-      throw new Error(`Contract "${input.contractId}" is already completed and cannot record checks`);
-    }
+    if (contractRow.status !== 'completed' || input.allowCompletedReceipt !== true) assertNotOver(contractRow.status);
     const id = `chk_${randomUUID().slice(0, 10)}`;
     const createdAt = Date.now();
     this.db.query(`
@@ -580,12 +569,7 @@ export class ContractEngine {
   }): ContractTaskRecord {
     const exists = this.db.query<{ id: string; status: string }, [string]>('SELECT id, status FROM mod_contracts WHERE id = ?').get(input.contractId);
     if (!exists) throw new Error(`Contract not found: ${input.contractId}`);
-    if (exists.status === 'cancelled') {
-      throw new Error(`Contract "${input.contractId}" is cancelled and cannot add tasks`);
-    }
-    if (exists.status === 'completed') {
-      throw new Error(`Contract "${input.contractId}" is already completed and cannot add tasks`);
-    }
+    assertNotOver(exists.status);
     const id = `tsk_${randomUUID().slice(0, 10)}`;
     const title = input.title.trim();
     if (!title) throw new Error('Task title cannot be empty');
@@ -719,9 +703,7 @@ export class ContractEngine {
   ): void {
     if (!snapshot) return;
     if (!this.matchesContractVerificationSnapshot(contractId, snapshot)) {
-      throw new StaleVerificationError(
-        `Contract "${contractId}" was amended while verification was in flight; re-run verification against current criteria`,
-      );
+      throw new StaleVerificationError(CHANGED_WHILE_CHECKED);
     }
   }
 
@@ -873,30 +855,14 @@ export class ContractEngine {
    * Never allows caller-supplied `suppliedProjectPath` to override or escape the registered project root.
    */
   resolveAuthoritativeProjectPath(projectId: string, suppliedProjectPath?: string): string | undefined {
-    if (!this.resolveProjectPath) {
-      if (suppliedProjectPath !== undefined) {
-        throw new Error('Forbidden: caller-supplied projectPath is not allowed without a registered project resolver');
-      }
-      return undefined;
-    }
-    const authoritative = this.resolveProjectPath(projectId);
+    const authoritative = this.resolveProjectPath?.(projectId);
     if (!authoritative) {
-      if (suppliedProjectPath !== undefined) {
-        throw new Error(`Forbidden: project "${projectId}" is not registered and caller-supplied projectPath is rejected`);
-      }
+      if (suppliedProjectPath !== undefined) throw new Error(PROJECT_GONE);
       return undefined;
     }
     const safeAuthoritative = canonicalizeExistingDir(authoritative, 'Contract registered project root');
-    if (suppliedProjectPath !== undefined) {
-      let safeSupplied: string;
-      try {
-        safeSupplied = canonicalizeExistingDir(suppliedProjectPath, 'Supplied projectPath');
-      } catch (err) {
-        throw new Error(`Forbidden: invalid projectPath: ${err instanceof Error ? err.message : String(err)}`);
-      }
-      if (safeSupplied !== safeAuthoritative) {
-        throw new Error(`Forbidden: supplied projectPath must match registered project root for "${projectId}"`);
-      }
+    if (suppliedProjectPath !== undefined && canonicalizeExistingDir(suppliedProjectPath, 'Supplied projectPath') !== safeAuthoritative) {
+      throw new Error(OTHER_FOLDER);
     }
     return safeAuthoritative;
   }
@@ -912,47 +878,21 @@ export class ContractEngine {
     attempt: ContractAttemptRecord | null | undefined,
     suppliedWorkspaceRoot?: string,
   ): string {
+    let folder: string;
     if (attempt?.worktreePath) {
-      const safeWorktree = canonicalizeExistingDir(
-        attemptWorkFolder(attempt.worktreePath, attempt.projectFolder),
-        'Contract attempt worktree',
-      );
-      if (suppliedWorkspaceRoot !== undefined) {
-        let safeSupplied: string;
-        try {
-          safeSupplied = canonicalizeExistingDir(suppliedWorkspaceRoot, 'Supplied workspaceRoot');
-        } catch (err) {
-          throw new Error(`Forbidden: invalid workspaceRoot: ${err instanceof Error ? err.message : String(err)}`);
-        }
-        if (safeSupplied !== safeWorktree) {
-          throw new Error(`Forbidden: workspaceRoot must match attempt "${attempt.id}" bound worktree`);
-        }
-      }
-      return safeWorktree;
-    }
-    if (this.resolveProjectPath) {
+      folder = canonicalizeExistingDir(attemptWorkFolder(attempt.worktreePath, attempt.projectFolder), 'Contract attempt worktree');
+    } else if (this.resolveProjectPath) {
       const registered = this.resolveProjectPath(projectId);
-      if (!registered) {
-        throw new Error(`Forbidden: project "${projectId}" is not registered; cannot resolve contract workspaceRoot`);
-      }
-      const safeRegistered = canonicalizeExistingDir(registered, 'Contract registered project workspace');
-      if (suppliedWorkspaceRoot !== undefined) {
-        let safeSupplied: string;
-        try {
-          safeSupplied = canonicalizeExistingDir(suppliedWorkspaceRoot, 'Supplied workspaceRoot');
-        } catch (err) {
-          throw new Error(`Forbidden: invalid workspaceRoot: ${err instanceof Error ? err.message : String(err)}`);
-        }
-        if (safeSupplied !== safeRegistered) {
-          throw new Error(`Forbidden: workspaceRoot must match registered project workspace for "${projectId}"`);
-        }
-      }
-      return safeRegistered;
+      if (!registered) throw new Error(PROJECT_GONE);
+      folder = canonicalizeExistingDir(registered, 'Contract registered project workspace');
+    } else {
+      if (!suppliedWorkspaceRoot) throw new Error('Say which folder is checked (workspaceRoot).');
+      return suppliedWorkspaceRoot;
     }
-    if (!suppliedWorkspaceRoot) {
-      throw new Error(`Workspace root is required to verify artifacts for project "${projectId}"`);
+    if (suppliedWorkspaceRoot !== undefined && canonicalizeExistingDir(suppliedWorkspaceRoot, 'Supplied workspaceRoot') !== folder) {
+      throw new Error(OTHER_FOLDER);
     }
-    return suppliedWorkspaceRoot;
+    return folder;
   }
 
   private getVerificationHost(): ContractVerificationHost {

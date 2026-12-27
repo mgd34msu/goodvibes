@@ -490,7 +490,7 @@ describe('R424-B3 Handoff Git Fixes, Checkpoint Restore (Subdir & Attached), and
       forceFilesystemOnly: true,
     });
     expect(restoreRoRes.ok).toBe(false);
-    expect(restoreRoRes.error).toMatch(/Forbidden/i);
+    expect(restoreRoRes.error).toBe('The chat doesn\'t work in that folder.');
   });
 
   test('Discard Preserved Worktree after session.delete actually removes worktree & branch on disk, and fails loudly on invalid/missing targets', async () => {

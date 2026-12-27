@@ -107,7 +107,7 @@ describe('mod-remote-access workstream 3 fixes', () => {
       caller = { kind: 'device', deviceId: nonAdminDev.device.id, scopes: nonAdminDev.device.scopes };
       await expect(
         pairingQr({ baseUrl: 'https://box.tailnet.ts.net', scopes: ['session:read', 'admin'] }),
-      ).rejects.toThrow(/exceed caller scopes/i);
+      ).rejects.toThrow(/more rights than it has/);
     } finally {
       await mod.dispose?.();
       db.close();

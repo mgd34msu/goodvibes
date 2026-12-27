@@ -344,7 +344,7 @@ describe('APNs & FCM Native Push Dispatchers', () => {
         keyId: 'KEY1234567',
         privateKeyPem: apnsKeyPair.privateKey,
         bundleId: 'com.goodvibes.ios',
-      })).rejects.toThrow(/owner/i);
+      })).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       caller = { kind: 'owner', authSource: 'continuation' };
       await expect(handlers.get('remote.push.configureFcm')!({
@@ -353,7 +353,7 @@ describe('APNs & FCM Native Push Dispatchers', () => {
           client_email: 'push@goodvibes-prod.iam.gserviceaccount.com',
           private_key: fcmKeyPair.privateKey,
         }),
-      })).rejects.toThrow(/continuation/i);
+      })).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       // Local owner succeeds
       caller = { kind: 'owner' };

@@ -985,11 +985,11 @@ export class McpUpstreamGateway {
         );
       }
       try {
-        assertPrincipalCanAccessSession(principal, targetSess, 'open MCP App for session');
+        assertPrincipalCanAccessSession(principal, targetSess);
       } catch (err) {
         return helpers.withCors(
           Response.json(
-            { ok: false, code: 'FORBIDDEN', message: err instanceof Error ? err.message : 'Forbidden' },
+            { ok: false, code: 'FORBIDDEN', message: err instanceof Error ? err.message : String(err) },
             { status: 403 },
           ),
         );

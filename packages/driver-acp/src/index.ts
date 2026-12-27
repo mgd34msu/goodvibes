@@ -1021,31 +1021,32 @@ export class AcpAgentDriver implements AgentDriver {
 
             let unverifiableReason = extracted.unverifiableReason;
             if (rawInputUnknown !== undefined && !rawInput) {
-              unverifiableReason = 'ACP toolCall.rawInput is not a plain object';
+              unverifiableReason = 'its input is no list of fields.';
             }
             const targetPaths: string[] = [...extracted.targetPaths];
+            const NO_PLACE = 'one of the places it names is no file or folder.';
             if (locationsUnknown !== undefined && locationsUnknown !== null) {
               if (!Array.isArray(locationsUnknown)) {
-                unverifiableReason ??= 'ACP toolCall.locations must be an array';
+                unverifiableReason ??= 'the places it names are no list.';
               } else {
                 for (const loc of locationsUnknown) {
                   if (typeof loc === 'string') {
                     const trimmedLoc = loc.trim();
                     if (!trimmedLoc) {
-                      unverifiableReason ??= 'Empty string entry in ACP toolCall.locations';
+                      unverifiableReason ??= NO_PLACE;
                     } else if (!targetPaths.includes(trimmedLoc)) {
                       targetPaths.push(trimmedLoc);
                     }
                   } else {
                     const lr = asRecord(loc);
                     if (!lr) {
-                      unverifiableReason ??= 'Malformed non-object entry in ACP toolCall.locations';
+                      unverifiableReason ??= NO_PLACE;
                       continue;
                     }
                     let foundAny = false;
                     if ('path' in lr && lr['path'] !== undefined) {
                       if (typeof lr['path'] !== 'string' || !lr['path'].trim()) {
-                        unverifiableReason ??= 'Malformed location.path in ACP toolCall.locations';
+                        unverifiableReason ??= NO_PLACE;
                       } else {
                         const lp = lr['path'].trim();
                         if (!targetPaths.includes(lp)) targetPaths.push(lp);
@@ -1054,7 +1055,7 @@ export class AcpAgentDriver implements AgentDriver {
                     }
                     if ('uri' in lr && lr['uri'] !== undefined) {
                       if (typeof lr['uri'] !== 'string' || !lr['uri'].trim()) {
-                        unverifiableReason ??= 'Malformed location.uri in ACP toolCall.locations';
+                        unverifiableReason ??= NO_PLACE;
                       } else {
                         const lu = lr['uri'].trim();
                         if (!targetPaths.includes(lu)) targetPaths.push(lu);
@@ -1062,7 +1063,7 @@ export class AcpAgentDriver implements AgentDriver {
                       }
                     }
                     if (!foundAny) {
-                      unverifiableReason ??= 'Unverifiable entry lacking path/uri in ACP toolCall.locations';
+                      unverifiableReason ??= NO_PLACE;
                     }
                   }
                 }

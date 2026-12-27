@@ -32,6 +32,7 @@ import {
   snapshotForConnection,
   toPrincipalIdempotencyScope,
   toPrincipalKey,
+  whyNot,
   type ActiveLiveWsClient,
   type AuthPrincipal,
   type DeviceAuthKind,
@@ -499,13 +500,13 @@ export function createBunWebsocketHandler(
           const livePrincipal = ws.data.principal;
           if (!livePrincipal) return 'Unauthorized';
           if (isPeerPrincipal(livePrincipal) && domains?.some((d) => PEER_DENIED_EVENT_DOMAINS.has(d))) {
-            return 'Peer links cannot subscribe to restricted event domains';
+            return whyNot(livePrincipal);
           }
           if (
             isRestrictedDevicePrincipal(livePrincipal)
             && domains?.some((d) => RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS.has(d))
           ) {
-            return 'Device lacks admin scope to subscribe to restricted event domains';
+            return whyNot(livePrincipal);
           }
           return null;
         },

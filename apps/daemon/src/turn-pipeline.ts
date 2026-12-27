@@ -9,6 +9,8 @@ import {
   effortSettingKey,
   firstChars,
   getAutonomyLevelSpec,
+  MAY_ONLY,
+  notAllowed,
   permissionModeToAutonomyLevel,
   type AttachmentRecord,
   type AutonomyLevel,
@@ -501,7 +503,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
       const callerIsPeer = isPeerPrincipal(requestPrincipalStorage.getStore());
       if (callerIsPeer && req.worktree === true) {
-        throw new Error('Forbidden: peer principals cannot provision host git worktrees');
+        throw notAllowed(MAY_ONLY.ofOtherComputer);
       }
 
       let effectiveWorktreePath = req.worktreePath;

@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
+import { MAY_ONLY, notAllowed } from '@goodvibes/contracts';
 import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_STEPUP_V1_DDL = `
@@ -73,7 +74,7 @@ export class StepUpChallengeLimitError extends Error {
   readonly limit: number;
 
   constructor(limit: number = MAX_LIVE_STEP_UP_CHALLENGES) {
-    super(`Too many step-up challenges are waiting (limit ${limit}); use one or wait for one to expire, then mint again`);
+    super(`Your passkey was asked for ${limit} times and not used yet. Use it for one of them, or wait a few minutes.`);
     this.name = 'StepUpChallengeLimitError';
     this.limit = limit;
   }
@@ -220,14 +221,29 @@ export function mapRefusalToNextAction(code: StepUpRefusalCode): StepUpNextActio
 
 const NEXT_ACTION_GUIDANCE: Readonly<Record<StepUpNextAction, string>> = {
   sign: 'Mint a challenge for this call (stepup.challenge.mint with its method and path), sign it with a registered passkey, and retry with the x-goodvibes-stepup-assertion header.',
-  'mint-again': 'Mint a fresh challenge for this exact method, path, and principal (stepup.challenge.mint), sign it, and retry.',
+  'mint-again': 'Mint a fresh challenge for exactly this call (stepup.challenge.mint), sign it, and retry.',
   're-sign': 'Sign the challenge again with a passkey registered on this daemon from an allowed origin with user verification.',
   'register-locally': 'Register a passkey while connected directly to the daemon (same network), then retry.',
 };
 
-/** A paired device adds its own passkey only for a while after the owner has offered it. */
-export const PASSKEY_NOT_OFFERED = 'This device can\'t add a passkey now. Offer it one from the computer GoodVibes runs on, then try again.';
 export const PASSKEY_NOT_OVER_RELAY = 'A passkey can\'t be added over a relay. Add it on the computer GoodVibes runs on, or from its own network.';
+const PASSKEY_BEGUN_ELSEWHERE = 'This passkey was begun on another device. Add it from the start here.';
+const PASSKEY_UNKNOWN ='That passkey isn\'t one you have added to GoodVibes, or it was removed.';
+const UNREADABLE = 'what the browser sent for it can\'t be read';
+const BEHIND = 'GoodVibes knows of a later use of it than the passkey does, so there may be a copy of it. Remove it and add a new one';
+const OTHER_ADDRESS = 'it is for another address than the one GoodVibes is opened at';
+const WHY_PASSKEY_REFUSED: Partial<Record<StepUpRefusalCode, string>> = {
+  'challenge-mismatch': 'it was meant for something else. Use it once more',
+  'invalid-signature': 'it isn\'t the one you have added to GoodVibes',
+  'origin-mismatch': OTHER_ADDRESS,
+  'rp-id-hash-mismatch': OTHER_ADDRESS,
+  'sign-count-regression': BEHIND,
+  'unsupported-key-algorithm': 'GoodVibes doesn\'t know its kind of key',
+  'user-not-present': 'nobody has touched or confirmed it',
+  'user-not-verified': 'it has to make sure that it is you, with a fingerprint, your face or a PIN, and it didn\'t',
+};
+const whyRefused = (code: StepUpRefusalCode | undefined): string => (code && WHY_PASSKEY_REFUSED[code]) ?? UNREADABLE;
+const notAccepted = (why: string): string => `Your passkey was not accepted: ${why}.`;
 
 export function describeStepUpRefusal(code: StepUpRefusalCode): {
   readonly nextAction: StepUpNextAction;
@@ -326,7 +342,7 @@ export class StepUpService {
     const offeredTo = input.offeredTo?.trim();
     if (input.offeredTo !== undefined) {
       if (!offeredTo || !this.hasValidRegistrationOffer(offeredTo)) {
-        throw new Error(PASSKEY_NOT_OFFERED);
+        throw notAllowed(MAY_ONLY.noPasskeyOffer);
       }
     }
     const now = this.nowFn();
@@ -383,20 +399,13 @@ export class StepUpService {
     }
     const callerPrincipal = input.callerPrincipalId?.trim() || undefined;
     if (pending.offeredTo !== undefined) {
-      if (!callerPrincipal || callerPrincipal !== pending.offeredTo) {
-        throw new Error('Forbidden: WebAuthn registration challenge belongs to a different principal');
-      }
+      if (callerPrincipal !== pending.offeredTo) throw notAllowed(PASSKEY_BEGUN_ELSEWHERE);
       if (!this.hasValidRegistrationOffer(pending.offeredTo)) {
         this.registrationChallenges.delete(pending.challenge);
-        throw new Error(PASSKEY_NOT_OFFERED);
+        throw notAllowed(MAY_ONLY.noPasskeyOffer);
       }
-    } else {
-      if (input.callerIsNonOwner) {
-        throw new Error('Forbidden: paired device cannot complete an owner WebAuthn registration challenge');
-      }
-      if (callerPrincipal !== undefined && callerPrincipal !== pending.principalId) {
-        throw new Error('Forbidden: WebAuthn registration challenge belongs to a different principal');
-      }
+    } else if (input.callerIsNonOwner || (callerPrincipal !== undefined && callerPrincipal !== pending.principalId)) {
+      throw notAllowed(PASSKEY_BEGUN_ELSEWHERE);
     }
     // Single-use consume before verification
     this.registrationChallenges.delete(pending.challenge);
@@ -409,7 +418,7 @@ export class StepUpService {
       requireUserVerification: input.requireUserVerification,
     });
     if (!verified.ok || !verified.credentialId || !verified.publicKeyCoseBase64Url) {
-      throw new Error(`The passkey was not added: ${verified.reason ?? verified.refusalCode ?? 'it could not be checked'}`);
+      throw new Error(`The passkey was not added: ${whyRefused(verified.refusalCode)}.`);
     }
     return this.registerCredential({
       credentialId: verified.credentialId,
@@ -438,7 +447,7 @@ export class StepUpService {
     }
     const decoded = decodeCosePublicKey(base64UrlDecode(input.publicKeyCoseBase64Url));
     if (!decoded.ok) {
-      throw new Error(`Invalid passkey COSE public key (${decoded.code}): ${decoded.reason}`);
+      throw new Error(`The passkey was not added: ${whyRefused(decoded.code)}.`);
     }
     const credentialId = input.credentialId.trim();
     if (!credentialId) throw new Error('credentialId cannot be empty');
@@ -454,7 +463,7 @@ export class StepUpService {
     return this.db.transaction(() => {
       if (input.offeredTo !== undefined) {
         if (!offeredTo || !this.consumeRegistrationOffer(offeredTo)) {
-          throw new Error(PASSKEY_NOT_OFFERED);
+          throw notAllowed(MAY_ONLY.noPasskeyOffer);
         }
       }
       const existing = this.db.query<{ revoked_at: number | null }, [string]>(
@@ -576,7 +585,7 @@ export class StepUpService {
           options.callerDeviceId === 'owner'
           || (target.device_id !== options.callerDeviceId && target.principal_id !== options.callerDeviceId)
         ) {
-          throw new Error('Forbidden: paired devices may only remove passkey credentials owned by their own deviceId');
+          throw notAllowed('On a paired device only its own passkeys can be removed.');
         }
       }
       if (stepUpOn && target.device_id === null && target.principal_id === 'owner') {
@@ -717,7 +726,7 @@ export class StepUpService {
         required: true,
         refusalCode: 'malformed-client-data',
         ...describeStepUpRefusal('malformed-client-data'),
-        reason: 'Malformed WebAuthn step-up assertion header.',
+        reason: notAccepted(UNREADABLE),
       };
     }
 
@@ -728,7 +737,7 @@ export class StepUpService {
         required: true,
         refusalCode: 'unknown-credential',
         ...describeStepUpRefusal('unknown-credential'),
-        reason: `Unknown or revoked passkey credential "${assertion.credentialId}".`,
+        reason: PASSKEY_UNKNOWN,
       };
     }
 
@@ -742,7 +751,7 @@ export class StepUpService {
           required: true,
           refusalCode: 'malformed-client-data',
           ...describeStepUpRefusal('malformed-client-data'),
-          reason: 'clientDataJSON must decode to a JSON object',
+          reason: notAccepted(UNREADABLE),
         };
       }
       const cd = cdRaw as { challenge?: unknown };
@@ -753,7 +762,7 @@ export class StepUpService {
         required: true,
         refusalCode: 'malformed-client-data',
         ...describeStepUpRefusal('malformed-client-data'),
-        reason: 'Unparseable clientDataJSON',
+        reason: notAccepted(UNREADABLE),
       };
     }
 
@@ -766,7 +775,7 @@ export class StepUpService {
         required: true,
         refusalCode: 'challenge-expired',
         ...describeStepUpRefusal('challenge-expired'),
-        reason: 'Step-up challenge was not found, expired, or already used.',
+        reason: 'That took too long. Use your passkey once more.',
       };
     }
 
@@ -783,7 +792,7 @@ export class StepUpService {
         required: true,
         refusalCode: 'binding-mismatch',
         ...describeStepUpRefusal('binding-mismatch'),
-        reason: 'Step-up challenge binding does not match this request.',
+        reason: 'Your passkey was used for something else than this. Use it once more.',
       };
     }
 
@@ -806,7 +815,7 @@ export class StepUpService {
         required: true,
         refusalCode: code,
         ...describeStepUpRefusal(code),
-        reason: verified.reason ?? 'WebAuthn step-up verification failed.',
+        reason: notAccepted(whyRefused(code)),
       };
     }
 
@@ -824,7 +833,7 @@ export class StepUpService {
             required: true,
             refusalCode: 'unknown-credential',
             ...describeStepUpRefusal('unknown-credential'),
-            reason: `Unknown or revoked passkey credential "${cred.credentialId}".`,
+            reason: PASSKEY_UNKNOWN,
           };
         }
         return {
@@ -832,7 +841,7 @@ export class StepUpService {
           required: true,
           refusalCode: 'sign-count-regression',
           ...describeStepUpRefusal('sign-count-regression'),
-          reason: 'Concurrent or regressed WebAuthn sign_count detected.',
+          reason: notAccepted(BEHIND),
         };
       }
     } else {
@@ -847,7 +856,7 @@ export class StepUpService {
           required: true,
           refusalCode: 'unknown-credential',
           ...describeStepUpRefusal('unknown-credential'),
-          reason: `Unknown or revoked passkey credential "${cred.credentialId}".`,
+          reason: PASSKEY_UNKNOWN,
         };
       }
       if (current.sign_count > 0) {
@@ -856,7 +865,7 @@ export class StepUpService {
           required: true,
           refusalCode: 'sign-count-regression',
           ...describeStepUpRefusal('sign-count-regression'),
-          reason: 'Concurrent or regressed WebAuthn sign_count detected.',
+          reason: notAccepted(BEHIND),
         };
       }
     }

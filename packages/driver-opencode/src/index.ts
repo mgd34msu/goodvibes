@@ -1226,12 +1226,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
           if (isPropPerm && propsRec) {
             if ('patterns' in propsRec && propsRec['patterns'] !== undefined) {
               if (!Array.isArray(propsRec['patterns'])) {
-                patternUnverifiableReason = `Malformed non-array "patterns" in ${permToolName} permission payload`;
+                patternUnverifiableReason = `what ${permToolName} is asked for ("patterns") is no list.`;
               } else {
                 for (let pi = 0; pi < propsRec['patterns'].length; pi += 1) {
                   const entry = propsRec['patterns'][pi];
                   if (typeof entry !== 'string' || !entry.trim()) {
-                    patternUnverifiableReason = `Malformed or empty "patterns[${pi}]" (${entry === null ? 'null' : typeof entry}) in ${permToolName} permission payload`;
+                    patternUnverifiableReason = `a part of what ${permToolName} is asked for ("patterns[${pi}]") is empty or no text.`;
                     break;
                   }
                 }
@@ -1239,7 +1239,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             }
             if (!patternUnverifiableReason && 'pattern' in propsRec && propsRec['pattern'] !== undefined) {
               if (typeof propsRec['pattern'] !== 'string' || !propsRec['pattern'].trim()) {
-                patternUnverifiableReason = `Malformed or empty "pattern" (${propsRec['pattern'] === null ? 'null' : typeof propsRec['pattern']}) in ${permToolName} permission payload`;
+                patternUnverifiableReason = `what ${permToolName} is asked for ("pattern") is empty or no text.`;
               }
             }
           }

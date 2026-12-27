@@ -107,7 +107,7 @@ describe('auth-principals workspace containment, relay sweep, and event sanitiza
         requestPrincipalStorage.run(devicePrincipal, () =>
           handlers.get('contracts.create')!({ projectPath: '/tmp/outside-unregistered' }),
         ),
-      ).rejects.toThrow(/Forbidden/i);
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
     } finally {
       sink.close();
       rmSync(wsDir, { recursive: true, force: true });
@@ -143,7 +143,7 @@ describe('auth-principals workspace containment, relay sweep, and event sanitiza
       }
       const asSignIn = (folder: string) => (): string => requestPrincipalStorage.run(signIn, () => assertContainedInRegisteredProject(folder));
       for (const folder of [`[workspace]/${twin.id}/api`, '[workspace]/api', other, `[workspace]/${project.id}/api/../../old/api`]) {
-        expect(asSignIn(folder)).toThrow('Forbidden');
+        expect(asSignIn(folder)).toThrow('in none of the projects');
       }
     } finally {
       sink.close();

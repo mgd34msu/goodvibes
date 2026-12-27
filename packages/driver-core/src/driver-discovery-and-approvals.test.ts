@@ -62,10 +62,10 @@ describe('Product-Reach Probe, Provider Service, Discovery & Contained Spawn', (
 
       // 3. Unverifiable command payload fails closed (string[] argv allowed when valid, undefined key fails closed, malformed fails closed, empty exec fails closed)
       expect(detectUnverifiableCommand({ toolName: 'exec', riskClass: 'exec', command: 'bun test', rawInput: { command: ['bun', 'test'] } })).toBeUndefined();
-      expect(detectUnverifiableCommand({ toolName: 'exec', riskClass: 'exec', command: undefined, rawInput: { command: undefined } })).toMatch(/missing verifiable command/i);
-      expect(detectUnverifiableCommand({ toolName: 'exec', riskClass: 'exec', command: undefined, rawInput: { command: ['rm', 42] } })).toMatch(/malformed/i);
-      expect(detectUnverifiableCommand({ toolName: 'Read', riskClass: 'read', rawInput: { command: null } })).toMatch(/non-string/i);
-      expect(detectUnverifiableCommand({ toolName: 'custom_runner', riskClass: 'exec', command: undefined })).toMatch(/missing verifiable command/i);
+      expect(detectUnverifiableCommand({ toolName: 'exec', riskClass: 'exec', command: undefined, rawInput: { command: undefined } })).toMatch(/was given no command/);
+      expect(detectUnverifiableCommand({ toolName: 'exec', riskClass: 'exec', command: undefined, rawInput: { command: ['rm', 42] } })).toMatch(/is no command in "command"/);
+      expect(detectUnverifiableCommand({ toolName: 'Read', riskClass: 'read', rawInput: { command: null } })).toMatch(/is no command in "command"/);
+      expect(detectUnverifiableCommand({ toolName: 'custom_runner', riskClass: 'exec', command: undefined })).toMatch(/was given no command/);
       // JevEvaluator receives promoted riskClass='exec' and full polymorphic command string in step 7
       let jevSeen: { riskClass?: string | undefined; command?: string | undefined } = {};
       const jevGate = new PolicyGate({

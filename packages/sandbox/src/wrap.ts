@@ -16,6 +16,7 @@ import {
 import { browserHome } from './browser-home.ts';
 import { databaseMounts } from './database-sockets.ts';
 import { missingLinks, type ForGit } from './git-box.ts';
+import { globalSettings } from './global-settings.ts';
 import { closedAmongFiles, gitForClosedFiles, withFirst } from './git-closed-files.ts';
 import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from './git-finds-settings.ts';
 import { closedGitSettings, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
@@ -1312,7 +1313,8 @@ export function wrapContainedCommand(
         realHome, [realCwd, ...addedRwBinds, ...inOpenFolders, ...safeExtraRoPaths, ...around], { asSystemFile: !settingsAreCovered, at: GIT_SETTINGS_AT },
       );
       const closedGit = gitForClosedFiles(realHome, closedFiles, 'real');
-      const settingsForGit = forGit?.settings ?? (gitIdentity ? join(GIT_SETTINGS_AT, '0') : null);
+      const ownSettings = sessionFolder && settingsAreCovered && !forGit?.settings ? globalSettings(gitIdentity, sessionFolder) : null;
+      const settingsForGit = forGit?.settings ?? (gitIdentity || ownSettings ? join(GIT_SETTINGS_AT, '0') : null);
       const settingsCover = settingsAreCovered && realHome !== '' ? gitSettingsCover(realHome, settingsForGit) : null;
       const closedSettings = settingsCover === null ? new Set<string>() : closedGitSettings(realHome);
       const covers = mountsOf([...postRwRoBinds, ...sensitiveCovers]).map((mount) => {
@@ -1321,7 +1323,8 @@ export function wrapContainedCommand(
         return source === null ? mount : { ...mount, source };
       });
       const settingsMounts: readonly Mount[] = [
-        ...(gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: GIT_SETTINGS_AT } as const] : []),
+        ...(ownSettings ? [{ kind: 'bind', source: ownSettings.folder, path: GIT_SETTINGS_AT, folder: true } as const]
+          : gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: GIT_SETTINGS_AT } as const] : []),
         ...(closedGit ? [{ kind: 'ro-bind', source: closedGit, path: CLOSED_GIT_AT } as const] : []),
         ...(options.settingsFolder ? [{ kind: 'ro-bind', source: options.settingsFolder, path: '/run/goodvibes-settings' } as const] : []),
         ...(options.serversFolder ? [{ kind: 'ro-bind', source: options.serversFolder, path: GIT_SERVERS_AT } as const] : []),
@@ -1443,11 +1446,11 @@ export function wrapContainedCommand(
 
       return applyPostWrapResourceLimits(
         {
-          ...(standIns || links || lfsHooks
+          ...(standIns || links || lfsHooks || ownSettings
             ? {
                 release: onlyOnce(() => {
                   if (worktrees && !check && !options.noOtherPrograms) openWorktrees(worktrees.folders, worktrees.rights);
-                  return [...(standIns ? [standIns] : [check, links]).flatMap((each) => each?.finish() ?? []), ...(lfsHooks?.() ?? [])];
+                  return [...(standIns ? [standIns] : [check, links]).flatMap((each) => each?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(ownSettings?.release() ?? [])];
                 }),
                 keepFor: (pid: number) => standIns?.keepFor(pid),
               }
@@ -1486,7 +1489,9 @@ export function wrapContainedCommand(
       );
     }
     const shownFolders = [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? []), ...around];
-    const gitIdentity = forGit?.settings ? undefined : gitIdentityFolder(realHome, shownFolders) ?? undefined;
+    const keptIdentity = forGit?.settings ? null : gitIdentityFolder(realHome, shownFolders);
+    const ownSettings = sessionFolder && !forGit?.settings ? globalSettings(keptIdentity, sessionFolder) : null;
+    const gitIdentity = ownSettings?.folder ?? keptIdentity ?? undefined;
     // Git gives up when it can't open the person's own settings, so it gets others in their place.
     const gitSettingsFile = forGit?.settings ?? (gitIdentity ? join(gitIdentity, '0') : '/dev/null');
     const isSessionTmp = Boolean(sessionFolder && options.privateTmpDir === join(sessionFolder, 'tmp'));
@@ -1535,7 +1540,7 @@ export function wrapContainedCommand(
       never: closedNamesIn(git),
       hasOthers: withClosedTrees.has(worktreesOf(git)),
     })), hasSecondFolders ? together : [], gitSettingsFile, openSettings, isAlone);
-    const script = ownGit || !needsSettings ? null : gitThatFindsSettings(rawHome, gitSettingsFile, { real: join(realCwd, '.git'), top: realCwd }, openSettings);
+    const script = ownGit || !needsSettings ? null : gitThatFindsSettings(rawHome, gitSettingsFile, { real: join(realCwd, '.git'), top: realCwd }, openSettings, ownSettings?.beside);
     const otherGit = ownGit ?? (script === null ? undefined : { folder: script, readable: [script], writable: [], env: {}, pushes: [] });
     const closedGit = gitForClosedFiles(rawHome, closedFiles, !otherGit ? 'real' : ownGit && isAlone ? 'alone' : 'own');
     const firstGit = closedGit === null
@@ -1547,7 +1552,7 @@ export function wrapContainedCommand(
       // Git takes a worktree for broken if it can see its `.git` but not read it, and wants to write it again.
       readable: [...firstGit.readable, ...others.flatMap(({ pointer }) => pointer ?? [])],
     };
-    const settingsCover = hasHelper && realHome !== '' ? gitSettingsCover(realHome, gitSettingsFile === '/dev/null' ? null : gitSettingsFile) : null;
+    const settingsCover = hasHelper && realHome !== '' ? gitSettingsCover(realHome, gitSettingsFile === '/dev/null' ? null : gitSettingsFile, ownSettings?.beside) : null;
     const named = ownProgram ? throughOwnBun(argv, ownProgram) : argv;
     const namedGit = closedGit ?? ownGit?.folder;
     const command = namedGit === undefined ? named : withNamedGits(named, { folder: namedGit });
@@ -1555,11 +1560,11 @@ export function wrapContainedCommand(
     gitCopies?.begin([], [], true);
     const shared = hasHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined;
     const release = {
-      ...(gitCopies || shared || check || lfsHooks || decided.length > 0
+      ...(gitCopies || shared || check || lfsHooks || ownSettings || decided.length > 0
         ? {
             release: onlyOnce(() => {
               openWorktrees(decided, rightsBefore);
-              return [...(gitCopies ? [gitCopies] : [check, links]).flatMap((each) => each?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(shared ? noteOnTaken(shared) : [])];
+              return [...(gitCopies ? [gitCopies] : [check, links]).flatMap((each) => each?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(ownSettings?.release() ?? []), ...(shared ? noteOnTaken(shared) : [])];
             }),
           }
         : {}),
@@ -1605,7 +1610,9 @@ export function wrapContainedCommand(
         extraRoFiles: seatbeltRoFiles,
         programFolders,
         ownProgram,
-        settingsFolders: [gitIdentity, options.settingsFolder, options.serversFolder],
+        // A copy names the lists beside the first one.
+        settingsFolders: [keptIdentity ?? undefined, options.settingsFolder, options.serversFolder],
+        globalSettings: ownSettings?.folder,
         openSettings,
         forGit,
         gitCommand,
@@ -1682,8 +1689,9 @@ export function wrapContainedCommand(
         homeDir: rawHome,
         ownProgram,
         gitIdentity,
+        isOwnIdentity: ownSettings !== null,
         settingsCover: settingsCover === null ? undefined : { file: settingsCover, places: closedGitSettings(realHome) },
-        settingsFolders: [options.settingsFolder, options.serversFolder],
+        settingsFolders: [keptIdentity ?? undefined, options.settingsFolder, options.serversFolder],
         openSettings,
         forGit,
         noOtherPrograms: options.noOtherPrograms,

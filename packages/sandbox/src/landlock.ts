@@ -352,6 +352,8 @@ export function buildLandlockWrappedCommand(
     readonly ownProgram?: string | undefined;
     /** The folder of `gitIdentityFolder`. */
     readonly gitIdentity?: string | undefined;
+    /** Whether that is a copy for this command alone (`globalSettings`), which it can change. */
+    readonly isOwnIdentity?: boolean | undefined;
     /** Only with `helper`: what a program gets when it opens the person's own settings for Git, and where these are. */
     readonly settingsCover?: { readonly file: string; readonly places: ReadonlySet<string> } | undefined;
     /** Other folders with settings, see `wrapContainedCommand`. */
@@ -779,7 +781,7 @@ export function buildLandlockWrappedCommand(
   for (const path of options.ownProfile?.reads ?? []) if (existsSync(path)) roSet.add(resolveRealOrParent(path));
   for (const path of options.ownProfile?.writes ?? []) if (existsSync(path)) rwSet.add(resolveRealOrParent(path));
   if (options.ownProgram) roSet.add(options.ownProgram);
-  if (options.gitIdentity) roSet.add(options.gitIdentity);
+  if (options.gitIdentity) (options.isOwnIdentity ? rwSet : roSet).add(options.gitIdentity);
   for (const folder of options.settingsFolders ?? []) if (folder) roSet.add(folder);
   for (const path of options.openSettings ?? []) roSet.add(path);
   for (const path of [...(options.gitCommand?.readable ?? []), ...(options.forGit?.reads ?? [])]) roSet.add(path);

@@ -272,6 +272,8 @@ export function buildSeatbeltRules(
     readonly ownProgram?: string | undefined;
     /** The folder of `gitIdentityFolder` and others with settings: they lie in there as well. */
     readonly settingsFolders?: ReadonlyArray<string | undefined> | undefined;
+    /** The folder of `globalSettings`, which the command can change. */
+    readonly globalSettings?: string | undefined;
     /** Files with settings of the person that are closed for writing alone. */
     readonly openSettings?: ReadonlySet<string> | undefined;
     readonly forGit?: ForGit | undefined;
@@ -586,7 +588,7 @@ export function buildSeatbeltRules(
   const variantsOf = (paths: readonly string[]): string[] => paths.flatMap((path) => macPathVariants(path)).map(escapeSbplString);
   const ownWritable = [
     ...(extra?.isSessionTmp ? tmpVariants.map(escapeSbplString) : []),
-    ...variantsOf([...(extra?.ownHome ? [extra.ownHome] : []), ...(extra?.gitCommand?.writable ?? []), ...(extra?.forGit?.writes ?? [])]),
+    ...variantsOf([extra?.ownHome ?? [], extra?.globalSettings ?? [], extra?.gitCommand?.writable ?? [], extra?.forGit?.writes ?? []].flat()),
   ];
   const ownReadable = [
     ...ownWritable,

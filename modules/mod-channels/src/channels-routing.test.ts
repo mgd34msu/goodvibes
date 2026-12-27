@@ -1525,7 +1525,7 @@ describe('mod-channels', () => {
     }
   });
 
-  test('global NTFY_ACCESS_TOKEN is strictly origin-pinned to NTFY_SERVER_URL on both send and startNtfySubscriber', async () => {
+  test('every ntfy topic gets the saved token, or only those of the server that is entered with it, for sending and listening', async () => {
     const db = new Database(':memory:');
     const seenAuthByUrl: Array<{ method: string; url: string; auth: string | null }> = [];
     const envSecrets = new Map<string, string>([
@@ -1582,14 +1582,11 @@ describe('mod-channels', () => {
         target: 'https://ntfy.home.example:8443/alerts',
       });
 
-      // 1. Without NTFY_SERVER_URL configured, global NTFY_ACCESS_TOKEN MUST NOT be sent to ANY host
-      await mgr.send(homeCh.id, 'unpinned publish');
+      await mgr.send(homeCh.id, 'publish');
       await mgr.startNtfySubscriber(homeCh.id);
       mgr.stopNtfySubscriber(homeCh.id);
-      expect(seenAuthByUrl.length).toBe(2);
-      expect(seenAuthByUrl.every((r) => r.auth === null)).toBe(true);
+      expect(seenAuthByUrl.map(({ auth }) => auth)).toEqual(['Bearer ntfy-global-secret-tok', 'Bearer ntfy-global-secret-tok']);
 
-      // 2. With NTFY_SERVER_URL pinned to https://ntfy.home.example:
       seenAuthByUrl.length = 0;
       envSecrets.set('NTFY_SERVER_URL', 'https://ntfy.home.example');
 
@@ -2302,7 +2299,7 @@ describe('mod-channels', () => {
     }
   });
 
-  test('ntfy vault token never pins against process.env NTFY_SERVER_URL, and channel URLs reject embedded credentials fail-closed', async () => {
+  test('a token for ntfy counts wherever it and its server are entered, and channel URLs reject embedded credentials fail-closed', async () => {
     const savedToken = process.env['NTFY_ACCESS_TOKEN'];
     const savedServer = process.env['NTFY_SERVER_URL'];
     const db = new Database(':memory:');
@@ -2316,7 +2313,6 @@ describe('mod-channels', () => {
       delete process.env['NTFY_ACCESS_TOKEN'];
       process.env['NTFY_SERVER_URL'] = 'https://ntfy.example.test';
 
-      // 1. P1-1 Site B: Vault NTFY_ACCESS_TOKEN without vault NTFY_SERVER_URL MUST NOT pin against process.env NTFY_SERVER_URL
       const vaultOnlyTokenMgr = new ChannelManager(db, new ExposureTracker(), undefined, {
         secretResolver: (k) => (k === 'NTFY_ACCESS_TOKEN' ? 'ntfy-vault-tok-r35' : undefined),
         fetchImpl: fakeFetch,
@@ -2328,7 +2324,7 @@ describe('mod-channels', () => {
         target: 'https://ntfy.example.test/alerts',
       });
       await vaultOnlyTokenMgr.send('ch_ntfy_r35', 'Hello ntfy');
-      expect(seenAuthHeaders).toEqual([null]);
+      expect(seenAuthHeaders).toEqual(['Bearer ntfy-vault-tok-r35']);
       vaultOnlyTokenMgr.dispose();
 
       // 2. Positive control: Vault NTFY_ACCESS_TOKEN + Vault NTFY_SERVER_URL sends vault token

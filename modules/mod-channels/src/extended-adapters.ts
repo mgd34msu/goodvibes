@@ -1,7 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import {
-  assertAddresses, givenForOther, hasToLookLike, isAtServerOf, KEEPS_NO_KEYS, SignInNeededError, type ModuleContext, type SecretChanges,
+  assertAddresses, hasToLookLike, KEEPS_NO_KEYS, SignInNeededError, type ModuleContext, type SecretChanges,
 } from '@goodvibes/contracts';
 import {
   assertSafePublicHttpsUrl,
@@ -23,24 +23,12 @@ import { lookedUp, movedText, noneSaved, refusalOf, serviceName } from './refusa
 export const EXTENDED_CHANNEL_KINDS = ['matrix', 'teams', 'mattermost', 'irc'] as const;
 export type ExtendedChannelKind = (typeof EXTENDED_CHANNEL_KINDS)[number];
 
-export const MATRIX_ORIGIN_SECRET_KEY = 'channels.target.origin:matrix';
-export const MATTERMOST_ORIGIN_SECRET_KEY = 'channels.target.origin:mattermost';
-export const TEAMS_ORIGIN_SECRET_KEY = 'channels.target.origin:teams';
-export const IRC_ORIGIN_SECRET_KEY = 'channels.target.origin:irc';
-
 /**
- * Under which names a token that goes to a server of one's own is saved, and that server. By hand the server is entered
- * under the first name, and the form of the app saves it under the last.
+ * Where it is saved which server wants the token or password, for the services that also have channels without one. By
+ * hand it is entered under the first name, and the form of the app saves it under the second.
  */
-const SAVED_AS = {
-  matrix: { token: 'MATRIX_ACCESS_TOKEN', servers: ['MATRIX_HOMESERVER_URL', MATRIX_ORIGIN_SECRET_KEY] },
-  teams: { token: 'TEAMS_BOT_TOKEN', servers: ['TEAMS_SERVICE_URL', TEAMS_ORIGIN_SECRET_KEY] },
-  mattermost: { token: 'MATTERMOST_TOKEN', servers: ['MATTERMOST_SERVER_URL', MATTERMOST_ORIGIN_SECRET_KEY] },
-  irc: { token: 'IRC_PASSWORD', servers: ['IRC_SERVER_URL', IRC_ORIGIN_SECRET_KEY] },
-  ntfy: { token: 'NTFY_ACCESS_TOKEN', servers: ['NTFY_SERVER_URL'] },
-} as const satisfies Readonly<Record<ExtendedChannelKind | 'ntfy', { readonly token: string; readonly servers: readonly string[] }>>;
-type KindWithServer = keyof typeof SAVED_AS;
-const KINDS_WITH_SERVER = Object.keys(SAVED_AS) as KindWithServer[];
+const TEAMS_SERVER = ['TEAMS_SERVICE_URL', 'channels.target.origin:teams'] as const;
+const IRC_SERVER = ['IRC_SERVER_URL', 'channels.target.origin:irc'] as const;
 
 export function isExtendedChannelKind(kind: string): kind is ExtendedChannelKind {
   return (EXTENDED_CHANNEL_KINDS as readonly string[]).includes(kind);
@@ -51,19 +39,12 @@ export interface ExtendedChannelSecretStorePort {
   setAll(changes: SecretChanges): void;
 }
 
-/** What is saved in GoodVibes, with what is kept elsewhere read from there. */
-export interface SavedSecrets {
-  readonly lookupVaultSecretAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-  /** The server that a token was saved for. `serverKey` names it where it can't be read. */
-  readonly savedForAsync?: ((key: string, serverKey: string) => Promise<string | undefined>) | undefined;
-}
-
-export interface ExtendedChannel extends SavedSecrets {
+export interface ExtendedChannel {
   readonly kind: ExtendedChannelKind;
   readonly target: string;
   readonly lookupSecretAsync: (key: string) => Promise<string | undefined>;
-  readonly lookupLegacySecretAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-  readonly lookupEnvSecretAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+  /** Only what is saved in GoodVibes, not what is set where it was started. */
+  readonly lookupVaultSecretAsync: (key: string) => Promise<string | undefined>;
   readonly addErrorSecret: (secret: string | undefined) => void;
   readonly fetchImpl: typeof fetch;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -351,98 +332,19 @@ function isAllowedTeamsBotFrameworkHost(hostname: string): boolean {
   );
 }
 
-async function firstOf(lookup: ((key: string) => Promise<string | undefined>) | undefined, keys: readonly string[]): Promise<string | undefined> {
-  for (const key of keys) {
-    const value = (await lookup?.(key))?.trim();
-    if (value) return value;
+/** What is saved comes before what is set where GoodVibes was started, under whichever of the names. */
+async function firstEntered({ lookupVaultSecretAsync, lookupSecretAsync }: ExtendedChannel, names: readonly string[]): Promise<string | undefined> {
+  for (const lookup of [lookupVaultSecretAsync, lookupSecretAsync]) {
+    for (const name of names) {
+      const value = (await lookup(name))?.trim();
+      if (value) return value;
+    }
   }
   return undefined;
 }
 
-function ircServerOf(address: string): string | undefined {
-  try {
-    return parsePinnedIrcServerOrigin(address).canonicalOrigin;
-  } catch {
-    return undefined;
-  }
-}
-
-/** Without a server of one's own, a token for Teams is for Microsoft, which answers at several. */
-const isAtMicrosoft = (server: string): boolean => URL.canParse(server) && isAllowedTeamsBotFrameworkHost(new URL(server).hostname);
-
-function isSameServer(kind: KindWithServer, server: string, isFor: string): boolean {
-  if (kind === 'irc') return ircServerOf(server) !== undefined && ircServerOf(server) === ircServerOf(isFor);
-  return isAtServerOf(server, isFor) || (kind === 'teams' && isAtMicrosoft(server) && isAtMicrosoft(isFor));
-}
-
-interface OwnToken {
-  readonly token: string | undefined;
-  /** The server that is entered now. */
-  readonly server: string | undefined;
-  /** The one the token was entered for. Undefined where that isn't known. */
-  readonly isFor?: string | undefined;
-  /** Why the token isn't sent to `server`: that one was entered later, without a token for it. */
-  readonly problem?: string | undefined;
-}
-
-/** `isSaved` in GoodVibes, or else set where GoodVibes was started. */
-export function ownToken(kind: KindWithServer, isSaved: boolean, { token, server, isFor }: Omit<OwnToken, 'problem'>): OwnToken {
-  const problem = isFor && server && !isSameServer(kind, server, isFor) ? givenForOther(SAVED_AS[kind].token, isFor, server, isSaved) : undefined;
-  return { token, server, isFor, problem };
-}
-
-async function savedToken(kind: KindWithServer, { lookupVaultSecretAsync, savedForAsync }: SavedSecrets): Promise<OwnToken | undefined> {
-  const { token: tokenKey, servers } = SAVED_AS[kind];
-  const token = await firstOf(lookupVaultSecretAsync, [tokenKey]);
-  if (!token) return undefined;
-  return ownToken(kind, true, { token, server: await firstOf(lookupVaultSecretAsync, servers), isFor: await savedForAsync?.(tokenKey, servers[0]) });
-}
-
-/** Refuses what stands there as the server and can't be one, as GoodVibes up to 4.4 saved it. */
-async function enteredToken(ctx: ExtendedChannel): Promise<OwnToken> {
-  const own = await findToken(ctx);
-  if (own.token) assertAddresses({ [SAVED_AS[ctx.kind].servers[0]]: own.server });
-  return own;
-}
-
-async function findToken(ctx: ExtendedChannel): Promise<OwnToken> {
-  const { kind, lookupVaultSecretAsync, lookupLegacySecretAsync, lookupEnvSecretAsync } = ctx;
-  const { token: tokenKey, servers } = SAVED_AS[kind];
-  if (!lookupVaultSecretAsync && !lookupLegacySecretAsync) {
-    return { token: await firstOf(ctx.lookupSecretAsync, [tokenKey]), server: await firstOf(ctx.lookupSecretAsync, servers) };
-  }
-  const saved = await savedToken(kind, ctx);
-  if (saved) return saved;
-  const legacyToken = await firstOf(lookupLegacySecretAsync, [tokenKey]);
-  const token = legacyToken ?? await firstOf(lookupEnvSecretAsync, [tokenKey]);
-  if (!token) return { token: undefined, server: undefined };
-  const server = await firstOf(lookupVaultSecretAsync, servers) ?? await firstOf(lookupLegacySecretAsync, servers);
-  if (legacyToken) return { token, server };
-  const serverBesideIt = await firstOf(lookupEnvSecretAsync, servers);
-  return ownToken(kind, false, { token, server: server ?? serverBesideIt, isFor: serverBesideIt });
-}
-
 /** `name` is the one it is saved under. */
 export const noTokenSaved = (service: string, name: string): Error => new Error(noneSaved(`token for ${service}`, name));
-
-const serverMissing = (what: string): Error =>
-  new Error(`The ${what} is only sent to its own server, and no server is saved for it. Enter the server where you entered the ${what}.`);
-
-const otherServer = (what: string, own: string, target: string): Error =>
-  new Error(`The ${what} belongs to ${own}, so it was not sent to ${target}. Change the address of this channel or the server that is saved for it.`);
-
-function assertServiceOriginPinned(
-  targetBaseUrl: string,
-  configuredOriginUrl: string | undefined,
-  label: string,
-  what: string,
-): void {
-  if (!configuredOriginUrl) throw serverMissing(what);
-  const safeConfigured = assertSafeServiceBaseUrl(configuredOriginUrl, `${label} pinned origin`);
-  const configuredParsed = new URL(safeConfigured);
-  const targetParsed = new URL(targetBaseUrl);
-  if (targetParsed.origin !== configuredParsed.origin) throw otherServer(what, configuredParsed.origin, targetParsed.origin);
-}
 
 async function executePinnedServiceRequest(opts: {
   readonly method: 'GET' | 'POST' | 'PUT';
@@ -493,11 +395,9 @@ export async function extendedRoute(ctx: ExtendedChannel): Promise<Route> {
   const service = serviceName(ctx.kind);
   if (ctx.kind === 'matrix') {
     const { homeserverUrl, roomId } = parseMatrixTarget(ctx.target);
-    const { token: accessToken, server, problem } = await enteredToken(ctx);
+    const accessToken = await ctx.lookupSecretAsync('MATRIX_ACCESS_TOKEN');
     ctx.addErrorSecret(accessToken);
-    if (!accessToken) throw noTokenSaved('Matrix', SAVED_AS.matrix.token);
-    if (problem !== undefined) throw new Error(problem);
-    assertServiceOriginPinned(homeserverUrl, server, 'Matrix homeserver', 'Matrix token');
+    if (!accessToken) throw noTokenSaved('Matrix', 'MATRIX_ACCESS_TOKEN');
     const ask = (method: 'GET' | 'PUT', path: string, body?: string, stop?: AbortSignal): Promise<Response> => executePinnedServiceRequest({
       method,
       baseUrl: homeserverUrl,
@@ -529,21 +429,18 @@ export async function extendedRoute(ctx: ExtendedChannel): Promise<Route> {
 
   if (ctx.kind === 'teams') {
     const parsedUrl = assertSafePublicHttpsUrl(ctx.target);
-    const { token: botToken, server, isFor, problem } = await enteredToken(ctx);
+    const botToken = await ctx.lookupSecretAsync('TEAMS_BOT_TOKEN');
     ctx.addErrorSecret(botToken);
-    let attachBotToken = false;
-    if (botToken) {
-      if (server) {
-        attachBotToken = parsedUrl.origin === assertSafePublicHttpsUrl(server).origin;
-        if (attachBotToken && problem !== undefined) throw new Error(problem);
-      } else {
-        // One that was entered for a server of one's own doesn't go to Microsoft once that server is removed.
-        attachBotToken = isAllowedTeamsBotFrameworkHost(parsedUrl.hostname) && (!isFor || isAtMicrosoft(isFor));
-      }
+    // The address of an incoming webhook is all that one needs.
+    let wantsToken = botToken !== undefined && isAllowedTeamsBotFrameworkHost(parsedUrl.hostname);
+    if (botToken && !wantsToken) {
+      const server = await firstEntered(ctx, TEAMS_SERVER);
+      assertAddresses({ [TEAMS_SERVER[0]]: server });
+      wantsToken = server !== undefined && parsedUrl.origin === assertSafePublicHttpsUrl(server).origin;
     }
     const headers: Record<string, string> = {
       'content-type': 'application/json',
-      ...(attachBotToken && botToken ? { authorization: `Bearer ${botToken}` } : {}),
+      ...(wantsToken && botToken ? { authorization: `Bearer ${botToken}` } : {}),
     };
     return {
       service,
@@ -556,11 +453,9 @@ export async function extendedRoute(ctx: ExtendedChannel): Promise<Route> {
   if (ctx.kind === 'mattermost') {
     const parsed = parseMattermostTarget(ctx.target);
     if (parsed.mode === 'api') {
-      const { token, server, problem } = await enteredToken(ctx);
+      const token = await ctx.lookupSecretAsync('MATTERMOST_TOKEN');
       ctx.addErrorSecret(token);
-      if (!token) throw noTokenSaved('Mattermost', SAVED_AS.mattermost.token);
-      if (problem !== undefined) throw new Error(problem);
-      assertServiceOriginPinned(parsed.baseUrl, server, 'Mattermost server', 'Mattermost token');
+      if (!token) throw noTokenSaved('Mattermost', 'MATTERMOST_TOKEN');
       const ask = (method: 'GET' | 'POST', path: string, body?: string, stop?: AbortSignal): Promise<Response> => executePinnedServiceRequest({
         method,
         baseUrl: parsed.baseUrl,
@@ -598,18 +493,16 @@ export async function extendedRoute(ctx: ExtendedChannel): Promise<Route> {
     };
   }
 
-  // IRC over TLS with strict CRLF injection rejection, host/port credential pinning & SSRF/DNS pinning across all resolved addresses
+  // IRC over TLS with strict CRLF injection rejection & SSRF/DNS pinning across all resolved addresses
   const parsedIrc = parseIrcTarget(ctx.target);
-  const { token: password, server, problem } = await enteredToken(ctx);
+  let password = await ctx.lookupSecretAsync('IRC_PASSWORD');
   ctx.addErrorSecret(password);
   if (password !== undefined) {
     assertNoIrcControlChars(password, 'password');
-    if (!server) throw serverMissing('IRC password');
-    if (problem !== undefined) throw new Error(problem);
-    const pinnedIrc = parsePinnedIrcServerOrigin(server);
-    if (parsedIrc.host !== pinnedIrc.host || parsedIrc.port !== pinnedIrc.port) {
-      throw otherServer('IRC password', pinnedIrc.canonicalOrigin, `ircs://${parsedIrc.host}:${parsedIrc.port}`);
-    }
+    const server = await firstEntered(ctx, IRC_SERVER);
+    const wantsIt = server === undefined ? undefined : parsePinnedIrcServerOrigin(server);
+    // The other servers, such as a public one, want none.
+    if (wantsIt && (parsedIrc.host !== wantsIt.host || parsedIrc.port !== wantsIt.port)) password = undefined;
   }
   const bareIrcHost = parsedIrc.host.replace(/^\[|\]$/g, '');
   const transport = ctx.ircTransport ?? sayOnIrc;
@@ -644,12 +537,10 @@ export async function extendedRoute(ctx: ExtendedChannel): Promise<Route> {
 
 export interface ConfigureExtendedChannelsInput {
   readonly matrixAccessToken?: string | undefined;
-  readonly matrixHomeserverUrl?: string | undefined;
   readonly teamsBotToken?: string | undefined;
   readonly teamsServiceUrl?: string | undefined;
   readonly teamsWebhookSecret?: string | undefined;
   readonly mattermostToken?: string | undefined;
-  readonly mattermostServerUrl?: string | undefined;
   readonly mattermostWebhookSecret?: string | undefined;
   readonly ircPassword?: string | undefined;
   readonly ircServerUrl?: string | undefined;
@@ -691,35 +582,28 @@ export function configureExtendedChannelCredentials(
     toSave.set(key, read(clean));
   };
   take('MATRIX_ACCESS_TOKEN', 'token for Matrix', input.matrixAccessToken);
-  take(MATRIX_ORIGIN_SECRET_KEY, 'Matrix server', input.matrixHomeserverUrl, (url) => validatePinnedServiceOrigin(url, 'Matrix homeserver', 'MATRIX_HOMESERVER_URL'));
   take('TEAMS_BOT_TOKEN', 'token for Teams', input.teamsBotToken);
-  take(TEAMS_ORIGIN_SECRET_KEY, 'Teams server', input.teamsServiceUrl, (url) => {
-    assertWebAddress(url, 'TEAMS_SERVICE_URL');
+  take(TEAMS_SERVER[1], 'Teams server', input.teamsServiceUrl, (url) => {
+    assertWebAddress(url, TEAMS_SERVER[0]);
     return assertSafePublicHttpsUrl(url).origin;
   });
   take('TEAMS_WEBHOOK_SECRET', 'secret for Teams', input.teamsWebhookSecret);
   take('MATTERMOST_TOKEN', 'token for Mattermost', input.mattermostToken);
-  take(MATTERMOST_ORIGIN_SECRET_KEY, 'Mattermost server', input.mattermostServerUrl, (url) => validatePinnedServiceOrigin(url, 'Mattermost server', 'MATTERMOST_SERVER_URL'));
   take('MATTERMOST_WEBHOOK_SECRET', 'secret for Mattermost', input.mattermostWebhookSecret);
   take('IRC_PASSWORD', 'password for IRC', input.ircPassword, (password) => assertNoIrcControlChars(password, 'password'));
-  take(IRC_ORIGIN_SECRET_KEY, 'IRC server', input.ircServerUrl, (url) => parsePinnedIrcServerOrigin(url).canonicalOrigin);
+  take(IRC_SERVER[1], 'IRC server', input.ircServerUrl, (url) => parsePinnedIrcServerOrigin(url).canonicalOrigin);
   take('NTFY_ACCESS_TOKEN', 'token for ntfy', input.ntfyAccessToken);
   take('NTFY_SERVER_URL', 'ntfy server', input.ntfyServerUrl, (url) => validatePinnedServiceOrigin(url, 'ntfy server', 'NTFY_SERVER_URL'));
   take('WHATSAPP_ACCESS_TOKEN', 'token for WhatsApp', input.whatsappAccessToken);
   take('WHATSAPP_APP_SECRET', 'app secret for WhatsApp', input.whatsappAppSecret);
   take('WHATSAPP_VERIFY_TOKEN', 'verify token for WhatsApp', input.whatsappVerifyToken);
   // One that was entered by hand would go on counting instead of the new one.
-  const former = KINDS_WITH_SERVER.flatMap((kind) => {
-    const { servers } = SAVED_AS[kind];
-    return servers.slice(0, -1).filter(() => toSave.has(servers.at(-1)!)).map((key) => [key, null] as const);
-  });
-  // All at once, so that a new token never stands beside the former server.
+  const former = [TEAMS_SERVER, IRC_SERVER].flatMap(([byHand, byForm]) => (toSave.has(byForm) ? [[byHand, null] as const] : []));
   secretStore.setAll(Object.fromEntries([...former, ...toSave]));
   return { updatedKeys: [...toSave.keys()] };
 }
 
 export interface RegisterExtendedChannelRpcDeps {
-  readonly savedSecrets?: (() => SavedSecrets) | undefined;
   readonly assertOwnerSession: (sessionId?: string) => string | undefined;
   readonly secretStore?: ExtendedChannelSecretStorePort | undefined;
   readonly lookupSecretAsync: (key: string) => Promise<string | undefined>;
@@ -732,15 +616,13 @@ export function registerExtendedChannelRpcs(
   ctx.registerRpc({
     method: 'channels.extended.configure',
     riskClass: 'admin',
-    description: 'Save the sign-in and the server for Matrix, Teams, Mattermost, IRC or ntfy, or the keys for WhatsApp',
+    description: 'Save the sign-in for Matrix, Mattermost, Teams, IRC or ntfy, for the last three with the server that wants it, or the keys for WhatsApp',
     inputSchema: z.object({
       matrixAccessToken: z.string().min(1).max(4_096).optional(),
-      matrixHomeserverUrl: z.string().min(1).max(2_048).optional(),
       teamsBotToken: z.string().min(1).max(4_096).optional(),
       teamsServiceUrl: z.string().min(1).max(2_048).optional(),
       teamsWebhookSecret: z.string().min(1).max(4_096).optional(),
       mattermostToken: z.string().min(1).max(4_096).optional(),
-      mattermostServerUrl: z.string().min(1).max(2_048).optional(),
       mattermostWebhookSecret: z.string().min(1).max(4_096).optional(),
       ircPassword: z.string().min(1).max(4_096).optional(),
       ircServerUrl: z.string().min(1).max(2_048).optional(),
@@ -756,14 +638,7 @@ export function registerExtendedChannelRpcs(
       if (!deps.secretStore) {
         throw new Error(KEEPS_NO_KEYS);
       }
-      const { updatedKeys } = configureExtendedChannelCredentials(deps.secretStore, p);
-      const changed = KINDS_WITH_SERVER.filter((kind) => [SAVED_AS[kind].token, ...SAVED_AS[kind].servers].some((key) => updatedKeys.includes(key)));
-      const problems = await Promise.all(changed.map(async (kind) => {
-        // It is saved. What can't be read now is said when a message is sent.
-        const saved = await savedToken(kind, deps.savedSecrets?.() ?? {}).catch(() => undefined);
-        return saved?.problem ?? [];
-      }));
-      return { updatedKeys, problems: problems.flat() };
+      return configureExtendedChannelCredentials(deps.secretStore, p);
     },
   });
 

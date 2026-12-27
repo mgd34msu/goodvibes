@@ -42,8 +42,8 @@ import { WaitingMessages, type ReceivedMessage } from './waiting-messages.ts';
 import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature, whatsAppNumberId } from './whatsapp-ntfy.ts';
 
 import {
-  extendedRoute, isExtendedChannelKind, noTokenSaved, ownToken, registerExtendedChannelRpcs, validateExtendedChannelTarget,
-  type ExtendedChannelKind, type ExtendedChannelSecretStorePort, type SavedSecrets,
+  extendedRoute, isExtendedChannelKind, noTokenSaved, registerExtendedChannelRpcs, validateExtendedChannelTarget,
+  type ExtendedChannelKind, type ExtendedChannelSecretStorePort,
 } from './extended-adapters.ts';
 import type { IrcTransportFn } from './irc.ts';
 export * from './discord-gateway.ts';
@@ -63,8 +63,6 @@ export interface ChannelSecretStorePort {
   delete(key: string): boolean;
   /** Whether something is saved there, also when it is a reference that can't be read now. */
   has?(key: string): boolean;
-  /** The server that a token was saved for. Undefined where that isn't noted. */
-  savedFor?(key: string): string | undefined;
 }
 
 export interface ChannelProfile {
@@ -294,7 +292,7 @@ function parseTelegramTarget(rawTarget: string): {
 }
 const EXTERNAL_URL_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:(?!(?:https?|ircs):\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
-const URL_SECRET_KEYS = new Set(['NTFY_SERVER_URL', 'HOME_ASSISTANT_URL', 'HOMEASSISTANT_URL', 'HA_URL', 'MATRIX_HOMESERVER_URL', 'MATTERMOST_SERVER_URL', 'TEAMS_SERVICE_URL', 'IRC_SERVER_URL', 'channels.target.origin:matrix', 'channels.target.origin:mattermost', 'channels.target.origin:teams', 'channels.target.origin:irc']);
+const URL_SECRET_KEYS = new Set(['NTFY_SERVER_URL', 'HOME_ASSISTANT_URL', 'HOMEASSISTANT_URL', 'HA_URL', 'TEAMS_SERVICE_URL', 'IRC_SERVER_URL', 'channels.target.origin:teams', 'channels.target.origin:irc']);
 
 function isUnresolvedSecretRef(value: string, isUrlKey = false): boolean {
   if (/[\r\n\0]/.test(value)) return true;
@@ -642,10 +640,7 @@ export class ChannelManager implements MessageTaker {
       readonly secretResolver?: ((key: string) => string | undefined) | undefined;
       readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
       /**
-       * Vault-only async secret resolver that MUST NEVER read `process.env`.
-       * Used by `lookupVaultSecretAsync()` to preserve vault-vs-env tier separation
-       * (e.g., pinning vault `NTFY_ACCESS_TOKEN` / `HOME_ASSISTANT_TOKEN` strictly against
-       * vault URLs so ambient `process.env` overrides cannot hijack destination origins).
+       * Vault-only async secret resolver that MUST NEVER read `process.env`: what is saved comes before what is set there.
        */
       readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
       readonly secretStore?: ChannelSecretStorePort | undefined;
@@ -733,16 +728,6 @@ export class ChannelManager implements MessageTaker {
     if (!syncVal) return undefined;
     return this.resolveExternalRefOrThrow(key, syncVal);
   }
-
-  private async savedForAsync(key: string, serverKey: string): Promise<string | undefined> {
-    const isFor = this.options?.secretStore?.savedFor?.(key);
-    return isFor ? this.resolveExternalRefOrThrow(serverKey, isFor) : isFor;
-  }
-
-  readonly savedSecrets: SavedSecrets = {
-    lookupVaultSecretAsync: (key) => this.lookupVaultSecretAsync(key),
-    savedForAsync: (key, serverKey) => this.savedForAsync(key, serverKey),
-  };
 
   private async lookupEnvSecretAsync(key: string): Promise<string | undefined> {
     const envVal = this.lookupEnvSecret(key);
@@ -1215,7 +1200,7 @@ export class ChannelManager implements MessageTaker {
       }
       case 'ntfy': {
         if (!writtenAt) return true;
-        const token = await this.resolvePinnedNtfyAccessTokenAsync(profile.target);
+        const token = await this.ntfyTokenFor(profile.target);
         return markOnNtfy(this.callService, token, profile.target, { id: id.slice(ntfyMessageId('').length), since: writtenAt }, me);
       }
       // Telegram gave it to this machine alone (see `telegram-turn.ts`), and WhatsApp knows only one address to send to.
@@ -1239,7 +1224,7 @@ export class ChannelManager implements MessageTaker {
   }
 
   private async lastSaid({ kind, target }: ChannelProfile, isUser: (account: string) => boolean, since?: number): Promise<readonly SaidInChat[] | undefined> {
-    if (kind === 'ntfy') return inOrder(await saidOnNtfy(this.callService, await this.resolvePinnedNtfyAccessTokenAsync(target), target, isUser));
+    if (kind === 'ntfy') return inOrder(await saidOnNtfy(this.callService, await this.ntfyTokenFor(target), target, isUser));
     if (kind !== 'slack' && kind !== 'discord') return undefined;
     const token = await this.lookupSecretAsync(kind === 'slack' ? 'SLACK_BOT_TOKEN' : 'DISCORD_BOT_TOKEN');
     return token ? inOrder(await (kind === 'slack' ? saidInSlack : saidInDiscord)(this.callService, token, target.trim(), isUser, since)) : undefined;
@@ -1625,7 +1610,7 @@ export class ChannelManager implements MessageTaker {
     if (!profile) return;
     const { kind, target } = profile;
     if (kind !== 'telegram' && kind !== 'slack' && kind !== 'discord' && kind !== 'ntfy') return;
-    const token = await (kind === 'ntfy' ? this.resolvePinnedNtfyAccessTokenAsync(target) : this.lookupSecretAsync(LISTENER_TOKENS[kind])).catch(() => undefined);
+    const token = await (kind === 'ntfy' ? this.ntfyTokenFor(target) : this.lookupSecretAsync(LISTENER_TOKENS[kind])).catch(() => undefined);
     if (kind === 'telegram') {
       if (token) {
         // Each poll reads the token, so only the one that waits at Telegram now has to end, and the next one comes at once.
@@ -3040,75 +3025,15 @@ export class ChannelManager implements MessageTaker {
     return true;
   }
 
-  private pinNtfyTokenToOrigin(
-    topicUrl: string,
-    token: string | undefined,
-    configuredServerUrl: string | undefined,
-    isFor?: string,
-  ): string | undefined {
-    if (!token || !configuredServerUrl) return undefined;
+  /** The token for a topic. Where a server is entered with it, the topics of other servers are open to everyone and get none. */
+  private async ntfyTokenFor(topicUrl: string): Promise<string | undefined> {
+    const topic = new URL(topicUrl);
+    const token = topic.protocol === 'https:' ? await this.lookupSecretAsync('NTFY_ACCESS_TOKEN') : undefined;
+    const server = token && await this.lookupSecretAsync('NTFY_SERVER_URL');
+    if (!server) return token;
     // GoodVibes up to 4.4 also saved a name alone, such as ntfy.example.com.
-    const server = /^[a-z][a-z0-9+.-]*:\/\//i.test(configuredServerUrl) ? configuredServerUrl : `https://${configuredServerUrl}`;
-    try {
-      const targetParsed = new URL(topicUrl);
-      if (targetParsed.protocol !== 'https:') return undefined;
-      const targetOrigin = assertSafePublicHttpsUrl(topicUrl).origin;
-      const pinnedOrigin = assertSafePublicHttpsUrl(server).origin;
-      if (targetOrigin !== pinnedOrigin) return undefined;
-    } catch {
-      return undefined;
-    }
-    const { problem } = ownToken('ntfy', true, { token, server, isFor });
-    if (problem !== undefined) throw new Error(problem);
-    return token;
-  }
-
-  private resolvePinnedNtfyAccessTokenSync(topicUrl: string): string | undefined {
-    const vaultToken = this.lookupVaultSecret('NTFY_ACCESS_TOKEN');
-    let token: string | undefined;
-    let configuredServerUrl: string | undefined;
-    let isFor: string | undefined;
-    if (vaultToken) {
-      token = vaultToken;
-      configuredServerUrl = this.lookupVaultSecret('NTFY_SERVER_URL');
-      isFor = this.options?.secretStore?.savedFor?.('NTFY_ACCESS_TOKEN');
-    } else {
-      token = this.lookupEnvSecret('NTFY_ACCESS_TOKEN');
-      configuredServerUrl = this.lookupEnvSecret('NTFY_SERVER_URL');
-    }
-    if (token && isUnresolvedSecretRef(token)) {
-      throw notReadFromManager('NTFY_ACCESS_TOKEN');
-    }
-    if ([configuredServerUrl, isFor].some((server) => server && isUnresolvedSecretRef(server, true))) {
-      throw notReadFromManager('NTFY_SERVER_URL');
-    }
-    return this.pinNtfyTokenToOrigin(topicUrl, token, configuredServerUrl, isFor);
-  }
-
-  private async resolvePinnedNtfyAccessTokenAsync(topicUrl: string): Promise<string | undefined> {
-    const vaultToken = await this.lookupVaultSecretAsync('NTFY_ACCESS_TOKEN');
-    let token: string | undefined;
-    let configuredServerUrl: string | undefined;
-    let isFor: string | undefined;
-    if (vaultToken) {
-      token = vaultToken;
-      configuredServerUrl = await this.lookupVaultSecretAsync('NTFY_SERVER_URL');
-      isFor = await this.savedForAsync('NTFY_ACCESS_TOKEN', 'NTFY_SERVER_URL');
-    } else if (!this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync) {
-      const resolvedTok = (await this.options.secretResolverAsync('NTFY_ACCESS_TOKEN'))?.trim();
-      if (resolvedTok) {
-        token = await this.resolveExternalRefOrThrow('NTFY_ACCESS_TOKEN', resolvedTok);
-        const resolvedSrv = (await this.options.secretResolverAsync('NTFY_SERVER_URL'))?.trim();
-        configuredServerUrl = resolvedSrv ? await this.resolveExternalRefOrThrow('NTFY_SERVER_URL', resolvedSrv) : undefined;
-      } else {
-        token = await this.lookupEnvSecretAsync('NTFY_ACCESS_TOKEN');
-        configuredServerUrl = await this.lookupEnvSecretAsync('NTFY_SERVER_URL');
-      }
-    } else {
-      token = await this.lookupEnvSecretAsync('NTFY_ACCESS_TOKEN');
-      configuredServerUrl = await this.lookupEnvSecretAsync('NTFY_SERVER_URL');
-    }
-    return this.pinNtfyTokenToOrigin(topicUrl, token, configuredServerUrl, isFor);
+    const address = /^[a-z][a-z0-9+.-]*:\/\//i.test(server) ? server : `https://${server}`;
+    return URL.canParse(address) && new URL(address).origin === topic.origin ? token : undefined;
   }
 
   /**
@@ -3171,9 +3096,7 @@ export class ChannelManager implements MessageTaker {
     if (!profile.enabled) throw switchedOff(profile);
     this.stopNtfySubscriber(channelId, { persistStopped: false });
     const gen = this.bumpStartGen(this.ntfyStartGen, channelId);
-    const accessToken = (this.options?.vaultSecretResolverAsync || this.options?.secretResolverAsync)
-      ? await this.resolvePinnedNtfyAccessTokenAsync(profile.target)
-      : this.resolvePinnedNtfyAccessTokenSync(profile.target);
+    const accessToken = await this.ntfyTokenFor(profile.target);
     if (this.disposed || this.ntfyStartGen.get(channelId) !== gen) return;
     const place = `ntfy:${profile.target}`;
     const arrivedMessage = (ev: NtfyInboundEvent, cameAt: ArrivedMessage['cameAt']): ArrivedMessage => ({
@@ -3289,7 +3212,7 @@ export class ChannelManager implements MessageTaker {
       ntfy: async () => {
         const topicUrl = this.getRawProfile(channelId)?.target;
         if (topicUrl === undefined) throw new Error(CHANNEL_IS_GONE);
-        return { topicUrl, token: await this.resolvePinnedNtfyAccessTokenAsync(topicUrl) };
+        return { topicUrl, token: await this.ntfyTokenFor(topicUrl) };
       },
     };
     for (let attempt = 0; ; attempt += 1) {
@@ -3571,7 +3494,7 @@ export class ChannelManager implements MessageTaker {
           }),
         };
       } else if (profile.kind === 'ntfy') {
-        const accessToken = await this.resolvePinnedNtfyAccessTokenAsync(profile.target);
+        const accessToken = await this.ntfyTokenFor(profile.target);
         addErrorSecret(accessToken);
         route = {
           service,
@@ -3602,8 +3525,6 @@ export class ChannelManager implements MessageTaker {
             return found ? this.resolveExternalRefOrThrow(name, found) : undefined;
           },
           readEnv: (name) => this.lookupEnvSecretAsync(name),
-          env: process.env,
-          savedFor: (name) => this.savedForAsync(name, 'HOME_ASSISTANT_URL'),
         });
         addErrorSecret(haToken);
         if (!rawHaUrl || !haToken) {
@@ -3654,11 +3575,17 @@ export class ChannelManager implements MessageTaker {
           },
         };
       } else if (isExtendedChannelKind(profile.kind)) {
-        const hasVault = Boolean(this.options?.vaultSecretResolverAsync || this.options?.secretResolver || this.options?.secretStore);
-        const lookupLegacySecretAsync = !this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync
-          ? async (k: string): Promise<string | undefined> => { const r = (await this.options!.secretResolverAsync!(k))?.trim(); return r ? this.resolveExternalRefOrThrow(k, r) : undefined; }
-          : undefined;
-        route = await extendedRoute({ kind: profile.kind, target: profile.target, lookupSecretAsync: (k) => this.lookupSecretAsync(k), ...(hasVault ? this.savedSecrets : {}), ...(lookupLegacySecretAsync ? { lookupLegacySecretAsync } : {}), lookupEnvSecretAsync: (k) => this.lookupEnvSecretAsync(k), addErrorSecret, fetchImpl, dnsLookupFn: this.options?.dnsLookupFn, ircTransport: this.options?.ircTransport, post });
+        route = await extendedRoute({
+          kind: profile.kind,
+          target: profile.target,
+          lookupSecretAsync: (key) => this.lookupSecretAsync(key),
+          lookupVaultSecretAsync: (key) => this.lookupVaultSecretAsync(key),
+          addErrorSecret,
+          fetchImpl,
+          dnsLookupFn: this.options?.dnsLookupFn,
+          ircTransport: this.options?.ircTransport,
+          post,
+        });
       } else {
         // Webhook / URL delivery with full SSRF + DNS rebinding guard (always validated synchronously even with injected fetchImpl)
         const requireHttps = requiresHttpsUrlTarget(profile.kind);
@@ -4241,7 +4168,6 @@ export function createChannelsModule(
         assertOwnerSession,
         secretStore: options?.secretStore,
         lookupSecretAsync: (k) => getManager().lookupSecretAsync(k),
-        savedSecrets: () => getManager().savedSecrets,
       });
       ctx.registerTool?.({
         name: 'channel_send',

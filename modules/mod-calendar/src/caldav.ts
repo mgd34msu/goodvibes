@@ -1,4 +1,4 @@
-import { notEncrypted, partHasLineBreak, partsNotRead } from '@goodvibes/contracts';
+import { firstChars, notEncrypted, partHasLineBreak, partsNotRead } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -17,11 +17,10 @@ import {
 import { FilesTakenOut } from './ics-files.ts';
 import { inMegabytes, MAX_CALENDAR_BYTES } from './ics-parts.ts';
 import { createIcsTimeReader } from './ics-times.ts';
-import { asSyncError, movedAway, refusedChange, refusedSync, whyRequestFailed, type CalendarSyncError } from './sync-errors.ts';
+import { asSyncError, CalendarSyncError, MAX_ADDRESS_CHARS, movedAway, refusedChange, refusedSync, whyRequestFailed } from './sync-errors.ts';
 
 /**
  * Full CalDAV gateway (RFC 4791 / WebDAV RFC 4918) lifted from v3 `platform/calendar/caldav.ts`:
- * - `PROPFIND` calendar collection discovery
  * - `REPORT calendar-query` time-range sync handing over ICS text + ETags + hrefs as they arrive, and `calendar-multiget` for what did not
  * - `PUT` upsert with optional `If-Match` ETag optimistic concurrency
  * - `DELETE` with optional `If-Match`
@@ -35,11 +34,6 @@ export interface CaldavConfig {
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly signal?: AbortSignal | undefined;
-}
-
-export interface CaldavCollection {
-  readonly href: string;
-  readonly displayName: string;
 }
 
 export interface CaldavResource {
@@ -61,7 +55,7 @@ function sanitizeHttpHeaderValue(raw: string | undefined): string | undefined {
   return cleaned || undefined;
 }
 
-function authHeaders(cfg: CaldavConfig, extra?: Record<string, string>): Record<string, string> {
+export function authHeaders(cfg: CaldavConfig, extra?: Record<string, string>): Record<string, string> {
   assertResolvedCaldavCredential(cfg.username, 'username');
   assertResolvedCaldavCredential(cfg.password, 'password');
   const basic = Buffer.from(`${cfg.username}:${cfg.password}`, 'utf8').toString('base64');
@@ -197,7 +191,7 @@ function scanXmlTags(
   return pos;
 }
 
-function extractXmlElements(xml: string, localTag: string, maxCount = Number.POSITIVE_INFINITY): string[] {
+export function extractXmlElements(xml: string, localTag: string, maxCount = Number.POSITIVE_INFINITY): string[] {
   const target = localTag.toLowerCase();
   const out: string[] = [];
   let depth = 0;
@@ -231,7 +225,7 @@ function hasXmlElement(xml: string, localTag: string): boolean {
   return found;
 }
 
-function decodeXmlContent(raw: string): string {
+export function decodeXmlContent(raw: string): string {
   const parts: string[] = [];
   let pos = 0;
   const len = raw.length;
@@ -271,10 +265,21 @@ function decodeXmlContent(raw: string): string {
   return parts.join('');
 }
 
-function extractXmlTag(block: string, localTag: string): string | undefined {
+export function extractXmlTag(block: string, localTag: string): string | undefined {
   const first = extractXmlElements(block, localTag, 1)[0];
   if (first === undefined) return undefined;
   return decodeXmlContent(first).trim();
+}
+
+/** What the server says an address is: a calendar with events, another folder, or none of both. */
+export function kindOfAddress(block: string): 'calendar' | 'folder' | undefined {
+  const types = extractXmlElements(block, 'resourcetype');
+  if (types.some((type) => hasXmlElement(type, 'calendar'))) {
+    // A list of tasks is a calendar there as well.
+    const parts = extractXmlElements(block, 'supported-calendar-component-set').join('');
+    return /\bname\s*=/i.test(parts) && !/\bname\s*=\s*["']VEVENT["']/i.test(parts) ? 'folder' : 'calendar';
+  }
+  return types.some((type) => hasXmlElement(type, 'collection')) ? 'folder' : undefined;
 }
 
 /** Only an answer that never stops is longer. */
@@ -284,7 +289,7 @@ const MAX_ANSWER_BYTES = 4 * 1024 ** 3;
  * The `response` elements of a multistatus answer, each as soon as it has arrived, so that none of the others has to be kept.
  * The files in the events are left out: nothing here reads them.
  */
-class ArrivingAnswer {
+export class ArrivingAnswer {
   /** Whether it is such an answer at all. */
   hasBegun = false;
   /** Whether it came to its proper end. */
@@ -361,7 +366,7 @@ export function assertSafeCaldavBaseUrl(
   return normalized;
 }
 
-async function resolveCaldavDestination(
+export async function resolveCaldavDestination(
   rawUrl: string,
   { fetchImpl = fetch, dnsLookupFn, signal }: CaldavConfig,
 ): Promise<ResolvedDestination> {
@@ -385,26 +390,28 @@ async function resolveCaldavDestination(
 
 const LARGE_BODY_CHARS = 64 * 1024;
 
-async function caldavRequest(
+export async function caldavRequest(
   dest: ResolvedDestination,
   fetchImpl: typeof fetch,
   init: {
     readonly method: string;
     readonly headers: Record<string, string>;
     readonly body?: string | undefined;
+    /** Gives an answer that sends to another address as it is. Otherwise that is an error. */
+    readonly mayMove?: boolean | undefined;
   },
   { password, signal: stop }: Pick<CaldavConfig, 'password' | 'signal'>,
 ): Promise<Response> {
-  const { method, headers, body } = init;
+  const { method, headers, body, mayMove = false } = init;
   // How much of an event with files has gone out does not show, so it may take as long as the connection stands.
   const isOpenEnded = (body?.length ?? 0) > LARGE_BODY_CHARS;
   const ask = async (signal: AbortSignal | undefined): Promise<Response> => {
     const request = { method, headers, ...(body !== undefined ? { body } : {}), ...(signal ? { signal } : {}) };
-    if (fetchImpl !== fetch || dest.addresses.length === 0) return fetchImpl(dest.url.toString(), { ...request, redirect: 'error' });
+    if (fetchImpl !== fetch || dest.addresses.length === 0) return fetchImpl(dest.url.toString(), { ...request, redirect: mayMove ? 'manual' : 'error' });
     // The ETag of a single event can be another one when it comes compressed, and would not fit any more when it is changed.
     const isPacked = method === 'REPORT' || method === 'PROPFIND';
     const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { ...request, isPacked, isOpenEnded });
-    if (resp.status >= 300 && resp.status < 400) {
+    if (!mayMove && resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
       throw movedAway('The CalDAV server', resp, 'Connect this calendar with the address it has now.', dest.url);
     }
@@ -417,90 +424,15 @@ async function caldavRequest(
   }
 }
 
-/**
- * H-19: Validate a CalDAV discovery `<d:href>` returned by PROPFIND against the discovery
- * base URL's origin and safe SSRF destination constraints, rejecting cross-origin URLs,
- * embedded credentials, query/fragment, non-HTTP(S) schemes, and path-traversal segments.
- */
-function validateDiscoveredCaldavHref(baseUrl: URL, rawHref: string): URL | null {
-  const trimmed = rawHref.trim();
-  if (!trimmed || /[\x00-\x1f\x7f\\]/.test(trimmed)) return null;
-  let candidate: URL;
-  try {
-    candidate = new URL(trimmed, baseUrl);
-  } catch {
-    return null;
-  }
-  if (candidate.protocol !== 'http:' && candidate.protocol !== 'https:') return null;
-  if (candidate.origin !== baseUrl.origin) return null;
-  if (candidate.username || candidate.password) return null;
-  if (candidate.search || candidate.hash) return null;
-  // Reject raw `..`/`.` traversal segments before or after percent-decoding
-  for (const seg of trimmed.split('?')[0]!.split('#')[0]!.split('/')) {
-    if (!seg) continue;
-    if (seg === '.' || seg === '..') return null;
-  }
-  for (const seg of candidate.pathname.split('/')) {
-    if (!seg) continue;
-    let decoded: string;
-    try {
-      decoded = decodeURIComponent(seg);
-    } catch {
-      return null;
-    }
-    if (decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\') || /[\x00-\x1f\x7f]/.test(decoded)) {
-      return null;
-    }
-  }
-  try {
-    assertSafeServiceBaseUrl(candidate.toString(), 'CalDAV collection URL', { preserveTrailingSlash: true });
-  } catch {
-    return null;
-  }
-  return candidate;
-}
+export const CHECK_SIGN_IN = 'Connect this calendar again with the right address, user name and password.';
 
-export async function discoverCaldavCalendars(cfg: CaldavConfig): Promise<CaldavCollection[]> {
-  const fetchImpl = cfg.fetchImpl ?? fetch;
-  const dest = await resolveCaldavDestination(cfg.baseUrl, cfg);
-  const body = `<?xml version="1.0" encoding="utf-8"?>
-<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
-  <d:prop>
-    <d:displayname/>
-    <d:resourcetype/>
-  </d:prop>
-</d:propfind>`;
-
-  const resp = await caldavRequest(dest, fetchImpl, {
-    method: 'PROPFIND',
-    headers: authHeaders(cfg, { depth: '1', 'content-type': 'application/xml; charset=utf-8' }),
-    body,
-  }, cfg);
-  if (!resp.ok && resp.status !== 207) {
-    await resp.body?.cancel().catch(() => {});
-    throw refusedSync('The CalDAV server', resp.status, CHECK_SIGN_IN);
-  }
-  const answer = new ArrivingAnswer(resp);
-  const out: CaldavCollection[] = [];
-  for await (const blocks of answer.responses()) {
-    for (const block of blocks) {
-      if (!hasXmlElement(block, 'calendar')) continue;
-      const rawHref = extractXmlTag(block, 'href');
-      if (!rawHref) continue;
-      const validated = validateDiscoveredCaldavHref(dest.url, rawHref);
-      if (!validated) continue;
-      out.push({ href: validated.pathname, displayName: extractXmlTag(block, 'displayname') || validated.pathname });
-    }
-  }
-  if (answer.problem !== undefined) throw answer.problem;
-  return out;
-}
-
-const CHECK_SIGN_IN = 'Connect this calendar again with the right address, user name and password.';
+export const noCalendarAt = (address: string): CalendarSyncError =>
+  new CalendarSyncError('refused', `There is no calendar at ${firstChars(address, MAX_ADDRESS_CHARS)}. Enter the address that your calendar provider gives for CalDAV.`);
 
 /**
  * What the server says about the state of the whole calendar: it is another one as soon as anything in it has changed.
- * `null` when the server has no such thing, or does not answer the question.
+ * `null` when the server has no such thing, or does not answer the question. Refuses an address that is no calendar: it would
+ * only seem to be one without events.
  */
 export async function caldavCalendarMark(cfg: CaldavConfig): Promise<string | null> {
   const fetchImpl = cfg.fetchImpl ?? fetch;
@@ -511,6 +443,7 @@ export async function caldavCalendarMark(cfg: CaldavConfig): Promise<string | nu
     body: `<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">
   <d:prop>
+    <d:resourcetype/>
     <d:sync-token/>
     <cs:getctag/>
   </d:prop>
@@ -523,7 +456,9 @@ export async function caldavCalendarMark(cfg: CaldavConfig): Promise<string | nu
   }
   const { text: xml, truncated } = await readBoundedTextStream(resp, 64 * 1024);
   if (truncated) return null;
-  const marks = extractXmlElements(xml, 'response', 1).flatMap((block) => ['sync-token', 'getctag'].map((name) => extractXmlTag(block, name)?.trim() ?? ''));
+  const answers = extractXmlElements(xml, 'response', 1);
+  if (answers.some((block) => kindOfAddress(block) === 'folder')) throw noCalendarAt(cfg.baseUrl);
+  const marks = answers.flatMap((block) =>['sync-token', 'getctag'].map((name) => extractXmlTag(block, name)?.trim() ?? ''));
   return marks.some(Boolean) ? marks.join(' ') : null;
 }
 

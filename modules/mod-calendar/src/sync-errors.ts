@@ -55,7 +55,7 @@ function answeredWithError(who: string, status: number): CalendarSyncError {
 }
 
 const MAX_ERROR_BYTES = 64 * 1024;
-const MAX_ADDRESS_CHARS = 300;
+export const MAX_ADDRESS_CHARS = 300;
 
 /** Why one event was not changed there. `isRead`: it was only asked for, to be changed next. */
 export async function refusedChange(who: string, resp: Response, isRead = false): Promise<CalendarSyncError> {

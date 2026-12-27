@@ -105,7 +105,9 @@ class TailscaleScreen extends PagesScreen<Page> {
         ...headed('Open to them now', (openings ?? []).map((opening) => ({
           id: `opening:${opening.address}`,
           label: opening.address,
-          detail: [...(opening.leadsTo ? [`Leads to ${opening.leadsTo}`] : []), ...(opening.isPublic ? ['open to everybody on the internet'] : [])].join(', '),
+          detail: opening.leadsTo ? `Leads to ${opening.leadsTo}` : '',
+          // Beside a long address there is no room for more, and this has to be seen
+          right: opening.isPublic ? 'public' : undefined,
           run: () => this.open({ at: 'opening', opening }),
         }))),
         ...headed('Your Tailscale devices', (network?.peers ?? []).map((device) => ({

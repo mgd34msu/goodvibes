@@ -139,6 +139,21 @@ test('a command reaches a database of this computer by its socket, but no other 
   }
 });
 
+test('a command ends what its session has left running, but no other program', async () => {
+  if (landlock === null || !canRun) return;
+  mkdirSync(join(home, 'project'));
+  const theirs = Bun.spawn(['sleep', '600']);
+  try {
+    const left = (await run('project', 'sleep 600 >/dev/null 2>&1 & echo $!')).stdout.trim();
+    const kill = `for pid in ${theirs.pid} ${left}; do kill "$pid" 2>/dev/null; echo $?; done`;
+    expect((await run('project', kill, 'two')).stdout).toBe('1\n1\n');
+    const res = await run('project', kill);
+    expect([res.stdout, res.newFileNotes]).toEqual(['1\n0\n', [`sleep (${theirs.pid}) was not started by a command of this session, so this command could not signal it.`]]);
+  } finally {
+    theirs.kill();
+  }
+});
+
 test('without bubblewrap a session keeps its files in /tmp, and neither sees those of others nor leaves any behind', async () => {
   if (landlock === null || !canRun) return;
   mkdirSync(join(home, 'project'));

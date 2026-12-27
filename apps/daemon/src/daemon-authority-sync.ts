@@ -17,7 +17,6 @@ import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
 import {
   LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
-  LOCAL_EMBEDDINGS_REPLICATED_SETTING,
   reclampAllSessionCeilingsForLiveGlobal,
   withKeyedLock,
   type DaemonAuthManager,
@@ -695,9 +694,7 @@ export function createDaemonAuthoritySync(deps: {
         if (
           entry.path === 'embeddings.apiKeyOrigin'
           || entry.path === 'embeddings.apiKeyProvider'
-          || entry.path === 'embeddings.allowInsecureHttpApiKey'
           || entry.path === LOCAL_EMBEDDINGS_KEY_BINDING_SETTING
-          || entry.path === LOCAL_EMBEDDINGS_REPLICATED_SETTING
         ) {
           continue;
         }
@@ -770,10 +767,6 @@ export function createDaemonAuthoritySync(deps: {
             notifySettingChanged(entry.path, entry.value);
             changed = true;
           }
-        }
-
-        if (changed && (entry.path === 'embeddings.provider' || entry.path === 'embeddings.baseUrl')) {
-          sink.setSetting(LOCAL_EMBEDDINGS_REPLICATED_SETTING, true);
         }
 
         const modToggleMatch = modulePerKeyRe.exec(entry.path);

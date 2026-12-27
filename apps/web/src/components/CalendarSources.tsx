@@ -220,7 +220,7 @@ export function CalendarSources({ client, changes, accounts, withoutAccount, fee
           onChange={(e) => setFeed({ ...feed, label: e.target.value })}
         />
       </Field>
-      <Field label="Address of the feed" help="It begins with https:// or webcal:// and is stored encrypted.">
+      <Field label="Address of the feed" help="It begins with https:// or webcal://, in your own network also with http://, and is stored encrypted.">
         <input
           className="gv-input"
           type="url"

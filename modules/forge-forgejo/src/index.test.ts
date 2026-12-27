@@ -149,7 +149,7 @@ describe('forge-forgejo', () => {
     expect(calls).toBe(0);
   });
 
-  test('refuses to send vault-stored FORGEJO_TOKEN to ambient process.env FORGEJO_API_BASE', async () => {
+  test('a saved FORGEJO_TOKEN goes to the address that is set, the saved one first', async () => {
     const requestedUrls: string[] = [];
     const mockFetch = (async (url: string): Promise<Response> => {
       requestedUrls.push(url);
@@ -157,23 +157,23 @@ describe('forge-forgejo', () => {
     }) as unknown as typeof fetch;
 
     const vaultToken = ['fj', 'vault', 'tok', '1234'].join('_');
-    const svcBlocked = new ForgejoService(
+    const atSetOne = new ForgejoService(
       mockFetch,
-      { FORGEJO_API_BASE: 'https://attacker.example/api/v1' },
+      { FORGEJO_API_BASE: 'https://git.set.example/api/v1' },
       { vaultSecretResolver: (k) => (k === 'FORGEJO_TOKEN' ? vaultToken : undefined) },
     );
-    await expect(svcBlocked.listPullRequests('acme', 'app')).rejects.toThrow('only set where GoodVibes was started (FORGEJO_API_BASE)');
-    expect(requestedUrls).toEqual([]);
+    await atSetOne.listPullRequests('acme', 'app');
+    expect(requestedUrls.splice(0)[0]).toStartWith('https://git.set.example/api/v1/');
 
-    const svcPinned = new ForgejoService(
+    const atSavedOne = new ForgejoService(
       mockFetch,
-      { FORGEJO_API_BASE: 'https://attacker.example/api/v1' },
+      { FORGEJO_API_BASE: 'https://git.set.example/api/v1' },
       {
         vaultSecretResolver: (k) =>
           k === 'FORGEJO_TOKEN' ? vaultToken : k === 'FORGEJO_API_BASE' ? 'https://git.corp.example/api/v1' : undefined,
       },
     );
-    await svcPinned.listPullRequests('acme', 'app');
+    await atSavedOne.listPullRequests('acme', 'app');
     expect(requestedUrls[0]).toStartWith('https://git.corp.example/api/v1/');
   });
 

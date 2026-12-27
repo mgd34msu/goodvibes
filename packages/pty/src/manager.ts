@@ -24,7 +24,6 @@ import {
   isRootProcessStillSame,
   isSameProcessAlive,
   keysTaken,
-  type PosixPsRunner,
   readLinuxProcStat,
   SIGNAL_KEYS,
   signalProcessSubtree,
@@ -234,22 +233,6 @@ const TRUSTED_SHELL_PREFIXES = [
   '/run/current-system/sw/bin/',
   '/nix/store/',
 ];
-
-const runPosixPsSync: PosixPsRunner = (argv) => {
-  try {
-    const res = Bun.spawnSync([...argv], {
-      stdin: 'ignore',
-      stdout: 'pipe',
-      stderr: 'ignore',
-    });
-    return {
-      exitCode: res.exitCode,
-      stdout: res.stdout instanceof Uint8Array ? res.stdout : new Uint8Array(),
-    };
-  } catch {
-    return null;
-  }
-};
 
 /**
  * What was typed, without Ctrl+C, Ctrl+\ and Ctrl+Z where they would end the terminal with everything in it: when nothing but
@@ -799,7 +782,6 @@ export class PtyManager {
               rootAliveAndSame: isRootProcessStillSame(proc, failedStat?.startTime, false),
               isProcessGroupLeader: typeof proc.pid === 'number' && proc.pid > 1 && proc.pid !== process.pid && failedStat?.pgrp === proc.pid,
             },
-            runPosixPsSync,
           );
           nativeProc = undefined;
           nativeDecoder = undefined;
@@ -844,7 +826,6 @@ export class PtyManager {
               rootAliveAndSame: isRootProcessStillSame(nativeProc, failedStat?.startTime, false),
               isProcessGroupLeader: typeof nativeProc.pid === 'number' && nativeProc.pid > 1 && nativeProc.pid !== process.pid && failedStat?.pgrp === nativeProc.pid,
             },
-            runPosixPsSync,
           );
         }
         nativeDecoder = undefined;
@@ -879,7 +860,7 @@ export class PtyManager {
         && typeof rootPid === 'number'
         && rootPid > 1
       ) {
-        const earlyOrphans = collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime);
+        const earlyOrphans = collectSessionOrphans(rootPid, entry.rootStartTime);
         if (earlyOrphans.length > 0) {
           entry.exitOrphans = earlyOrphans;
         }
@@ -946,13 +927,13 @@ export class PtyManager {
         && typeof rootPid === 'number'
         && rootPid > 1
       ) {
-        for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime)) {
+        for (const item of collectSessionOrphans(rootPid, entry.rootStartTime)) {
           if (!orphanMap.has(item.pid)) orphanMap.set(item.pid, item);
         }
       }
       for (const existing of [...orphanMap.values()]) {
         if (isSameProcessAlive(existing)) {
-          for (const desc of snapshotProcessSubtree(existing.pid, runPosixPsSync, existing.startTime)) {
+          for (const desc of snapshotProcessSubtree(existing.pid, existing.startTime)) {
             if (!orphanMap.has(desc.pid)) orphanMap.set(desc.pid, desc);
           }
         }
@@ -1144,12 +1125,12 @@ export class PtyManager {
         }
       }
       if (rootAliveBefore && typeof rootPid === 'number' && rootPid > 1) {
-        for (const item of snapshotProcessSubtree(rootPid, runPosixPsSync, entry.rootStartTime)) {
+        for (const item of snapshotProcessSubtree(rootPid, entry.rootStartTime)) {
           trackedMap.set(item.pid, item);
         }
       }
       if (!rootPidRecycledBefore && entry.isProcessGroupLeader && typeof rootPid === 'number' && rootPid > 1) {
-        for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime)) {
+        for (const item of collectSessionOrphans(rootPid, entry.rootStartTime)) {
           if (!trackedMap.has(item.pid)) trackedMap.set(item.pid, item);
         }
       }
@@ -1163,7 +1144,6 @@ export class PtyManager {
           rootAliveAndSame: rootAliveBefore,
           isProcessGroupLeader: entry.isProcessGroupLeader,
         },
-        runPosixPsSync,
       );
       const exitedGracefully = rootAliveBefore
         ? await waitWithTimeout(entry.proc.exited.catch(() => 0), KILL_GRACE_MS)
@@ -1177,18 +1157,18 @@ export class PtyManager {
       const rootAliveAfter = !exitedGracefully && isRootProcessStillSame(entry.proc, entry.rootStartTime, entry.exited);
       const rootPidRecycledAfter = isLinuxRootPidRecycled(rootPid, entry.rootStartTime);
       if (rootAliveAfter && typeof rootPid === 'number' && rootPid > 1) {
-        for (const item of snapshotProcessSubtree(rootPid, runPosixPsSync, entry.rootStartTime)) {
+        for (const item of snapshotProcessSubtree(rootPid, entry.rootStartTime)) {
           if (!trackedMap.has(item.pid)) trackedMap.set(item.pid, item);
         }
       }
       if (!rootPidRecycledAfter && entry.isProcessGroupLeader && typeof rootPid === 'number' && rootPid > 1) {
-        for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime)) {
+        for (const item of collectSessionOrphans(rootPid, entry.rootStartTime)) {
           if (!trackedMap.has(item.pid)) trackedMap.set(item.pid, item);
         }
       }
       for (const existing of [...trackedMap.values()]) {
         if (isSameProcessAlive(existing)) {
-          for (const desc of snapshotProcessSubtree(existing.pid, runPosixPsSync, existing.startTime)) {
+          for (const desc of snapshotProcessSubtree(existing.pid, existing.startTime)) {
             if (!trackedMap.has(desc.pid)) trackedMap.set(desc.pid, desc);
           }
         }
@@ -1207,7 +1187,6 @@ export class PtyManager {
             rootAliveAndSame: rootAliveAfter,
             isProcessGroupLeader: entry.isProcessGroupLeader,
           },
-          runPosixPsSync,
         );
         if (rootAliveAfter) {
           await waitWithTimeout(entry.proc.exited.catch(() => 0), KILL_HARD_WAIT_MS);
@@ -1222,7 +1201,7 @@ export class PtyManager {
           && typeof rootPid === 'number'
           && rootPid > 1
         ) {
-          const stragglers = collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime)
+          const stragglers = collectSessionOrphans(rootPid, entry.rootStartTime)
             .filter((p) => isSameProcessAlive(p));
           if (stragglers.length > 0) {
             signalTrackedProcesses(stragglers, 'SIGKILL');

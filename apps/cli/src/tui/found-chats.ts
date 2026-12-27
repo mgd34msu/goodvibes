@@ -1,7 +1,7 @@
 /** The list of sessions. Those whose messages hold the typed words come page by page, while the list is scrolled. */
 import { foundText, placeChat, searchChats, searchProblem, whyNotDone, type ClientRuntimeState } from '@goodvibes/client-runtime';
 import { unrefTimer, type FoundChat } from '@goodvibes/contracts';
-import { filterSessionModalEntries, type SessionModalEntry } from './modals.ts';
+import { CHAT_SCREENS, filterSessionModalEntries, type ChatScreen, type SessionModalEntry } from './modals.ts';
 import { failure } from './modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
@@ -50,20 +50,21 @@ export function followSessions({ activeWorkspaceModal: wm }: Pick<TuiSessionStat
   wm.selectedIndex = at >= 0 ? at : Math.max(0, Math.min(wm.selectedIndex, rows.length - 1));
 }
 
-/** Leads to moving, saving and taking in chats. It stands above them as long as nothing is searched for. */
-export const HANDOVER_ROW = 'handover';
-export type ListRow = SessionModalEntry | typeof HANDOVER_ROW;
+export type ListRow = SessionModalEntry | ChatScreen;
 
 const rowId = (row: ListRow | undefined): string | undefined => (typeof row === 'string' ? row : row?.id);
 
-export const hasHandoverRow = ({ query }: Pick<Shown, 'query'>): boolean => query.trim() === '';
+/** The rows above the chats, each of which leads to another screen. They are there as long as nothing is searched for. */
+export const screenRows = ({ query }: Pick<Shown, 'query'>): readonly ChatScreen[] => (query.trim() === '' ? CHAT_SCREENS : []);
 
 /** What can be chosen in the list. */
-export const listRows = (wm: Shown): readonly ListRow[] => [...(hasHandoverRow(wm) ? [HANDOVER_ROW] as const : []), ...shownSessions(wm)];
+export const listRows = (wm: Shown): readonly ListRow[] => [...screenRows(wm), ...shownSessions(wm)];
 
 /** Which row is selected at first: the open chat, or with a search what fits best. */
-export const firstRow = (wm: Shown, openSessionId: string): number =>
-  (hasHandoverRow(wm) ? Math.max(1, listRows(wm).findIndex((row) => rowId(row) === openSessionId)) : 0);
+export function firstRow(wm: Shown, openSessionId: string): number {
+  const above = screenRows(wm).length;
+  return above > 0 ? Math.max(above, listRows(wm).findIndex((row) => rowId(row) === openSessionId)) : 0;
+}
 
 /** How many archived chats there are, as long as the list can show them instead of the others. */
 export const archivedToShow = ({ sessions, query, isArchive }: Shown): number | undefined => {
@@ -82,7 +83,7 @@ export function showArchive(tui: Pick<TuiSessionState, 'activeSessionId'>, actio
 /** Pins or archives the selected chat, or takes that back. The list shows it as soon as the service tells of it. */
 export function togglePlace(tui: TuiSessionState, actions: Pick<TuiSessionActions, 'setTransientStatus'>, wm: SessionsModal, place: 'pinned' | 'archived'): void {
   const row = listRows(wm)[wm.selectedIndex];
-  if (!row || row === HANDOVER_ROW) return;
+  if (!row || typeof row === 'string') return;
   void placeChat((method, params) => tui.client.call(method, params), row.id, { [place]: !row[place] }).catch((err: unknown) => {
     if (!tui.closed) actions.setTransientStatus(whyNotDone('The chat was not changed', err));
   });

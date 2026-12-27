@@ -22,7 +22,6 @@ import {
   DECISION_FORMATS,
   decisionKeyOf,
   isAtServerOf,
-  keyIsForLine,
   noDecisionKeyLine,
   type DecisionModelSettings,
   type DecisionTarget,
@@ -187,11 +186,9 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
         : spot === 'lowStakes' ? 'Empty: the decision model is asked there too.' : 'Example: http://localhost:8080',
       before: before.address,
       isNeeded: typeof spot === 'number',
-    }, (address) => this.change(spot, anotherAddress(address), (now) => {
-      const target = this.target(spot);
-      if (!target) this.back();
-      const isKeyLeft = target !== undefined && decisionKeyOf(now, target) === undefined && decisionKeyOf(now, before) !== undefined;
-      return isKeyLeft ? keyIsForLine(before.address || usual.address) : undefined;
+    }, (address) => this.change(spot, anotherAddress(before, address, spot === 'main' ? usual.address : ''), () => {
+      if (!this.target(spot)) this.back();
+      return undefined;
     }));
   }
 

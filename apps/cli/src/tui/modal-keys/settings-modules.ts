@@ -24,7 +24,7 @@ import {
   type SettingsModalEntry,
 } from '../modals.ts';
 import { DECISION_MODEL_ENTRY, openDecisionModel } from '../decision-model-screen.ts';
-import { firstRow, HANDOVER_ROW, isSearching, listRows, readMoreFound, searchMessages, showArchive, togglePlace, type ListRow } from '../found-chats.ts';
+import { firstRow, isSearching, listRows, readMoreFound, searchMessages, showArchive, togglePlace, type ListRow } from '../found-chats.ts';
 import { chooseVersionEntry, isVersionEntry } from '../goodvibes-update.ts';
 import { doneNotice, failedNotice } from '../modals/notice.ts';
 import { PRESS_AGAIN_MS } from '../one-press.ts';
@@ -499,7 +499,7 @@ function goToListedChat(
 
 /** Does what a row of the list of chats is for. */
 export function chooseListRow(tui: TuiSessionState, actions: TuiSessionActions, row: ListRow): void {
-  if (row === HANDOVER_ROW) void actions.openWorkspaceModal('chat-handover');
+  if (typeof row === 'string') void actions.openWorkspaceModal(row);
   else goToListedChat(tui, actions, row);
 }
 

@@ -20,7 +20,7 @@ import type {
   HarnessProviderService,
   ProgramSetups,
 } from '@goodvibes/driver-core';
-import type { DecisionRouterTier, NativeAgentDriver } from '@goodvibes/driver-native';
+import type { AskedReply, DecisionRouterTier, NativeAgentDriver } from '@goodvibes/driver-native';
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import type { JudgmentAdapterKind, JudgmentPort } from '@goodvibes/judgment';
@@ -343,6 +343,8 @@ export interface McpReconnectResult {
 export interface McpClientEntry {
   readonly client: McpStdioPluginClient | McpHttpClient;
   readonly toolNames: string[];
+  /** The tool the agent reads the server's resources with. It is no tool of the server, so neither its pages nor other programs get it. */
+  readonly resourceReader?: string | undefined;
   readonly hasSecretRefCredentials?: boolean | undefined;
   readonly requiresContainment?: boolean | undefined;
   readonly hasExplicitToolsPin?: boolean | undefined;
@@ -553,6 +555,8 @@ export interface DaemonContext {
   readonly exposure: ExposureTracker;
   /** What the pages of MCP tools want the agent to know. */
   readonly pageContexts: PageContexts;
+  /** What programs ask of the replies that are on their way, by the message each one is to. */
+  readonly askedReplies: Map<string, AskedReply>;
   readonly bootRollback: BootRollbackCoordinator;
   readonly autoUpdater: DaemonAutoUpdater;
   readonly updates: Updates;

@@ -2,7 +2,7 @@
  * The decision model, which decides at Medium and High what the agent may do without asking, as the service and
  * its clients see it. Without zod, so the web app's first load stays small.
  */
-import { isAtServerOf, keyIsForLine } from './server-address.ts';
+import { isAtServerOf } from './server-address.ts';
 
 /** So long what the decision model decided is kept. What the user answered or was found right or wrong stays for good. */
 export const DECISIONS_KEPT_DAYS = 30;
@@ -59,8 +59,10 @@ export interface DecisionTargetInput {
   readonly address: string;
   readonly model: string;
   readonly format: DecisionFormat;
-  /** Missing: the one its server has. `null`: none. */
+  /** Missing: the one its server has, or else the one it had at `keyFrom`. `null`: none. */
   readonly key?: string | null | undefined;
+  /** The address it had before this one was typed. */
+  readonly keyFrom?: string | undefined;
 }
 
 /** What is missing stays as it is. */
@@ -70,24 +72,19 @@ export interface DecisionModelInput {
   readonly lowStakes?: DecisionTargetInput | undefined;
 }
 
-/** Where the key for an address comes from: kept by GoodVibes, or the name of a variable. Nothing: there is none for its server. */
+/** Where the key for an address comes from: kept by GoodVibes, or the name of a variable. Nothing: there is none. */
 export function decisionKeyOf(
   { usual, keys }: Pick<DecisionModelSettings, 'usual' | 'keys'>,
-  { address, keyName }: Pick<DecisionTarget, 'address' | 'keyName'>,
+  { address, keyName, keyFrom }: Pick<DecisionTarget, 'address' | 'keyName'> & Pick<DecisionTargetInput, 'keyFrom'>,
 ): { readonly variable?: string | undefined } | undefined {
   if (keyName !== undefined) return { variable: keyName };
-  const key = keys.find((one) => isAtServerOf(address.trim() || usual.address, one.address));
+  const keyAt = (at: string): DecisionModelKey | undefined => keys.find((one) => isAtServerOf(at, one.address));
+  const key = keyAt(address.trim() || usual.address) ?? keyAt(keyFrom ?? '');
   return key && { variable: key.variable };
 }
 
-/** What a form says about an address without a key: whether it needs one, and that no other server's key is sent to it. */
-export function noDecisionKeyLine({ usual, hosted, keys }: DecisionModelSettings, address: string): string {
-  const optional = 'Leave it empty if none is needed.';
+/** What a form says about an address without a key. */
+export function noDecisionKeyLine({ usual, hosted }: DecisionModelSettings, address: string): string {
   const typed = address.trim() || usual.address;
-  if (!URL.canParse(typed)) return optional;
-  const isNeeded = isAtServerOf(typed, hosted);
-  const line = isNeeded ? `${new URL(typed).host} needs a key.` : optional;
-  const [other, ...more] = new Set(keys.map((key) => key.address));
-  if (other === undefined) return line;
-  return `${more.length === 0 ? keyIsForLine(other) : 'The keys that were given are for other servers and are not sent to this one.'} ${line}`;
+  return isAtServerOf(typed, hosted) ? `${new URL(hosted).host} needs a key.` : 'Leave it empty if none is needed.';
 }

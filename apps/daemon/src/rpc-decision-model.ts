@@ -11,6 +11,7 @@ const TargetSchema = z.object({
   model: z.string().trim().max(256),
   format: z.enum(DECISION_FORMATS),
   key: z.string().max(8192).nullable().optional(),
+  keyFrom: z.string().trim().max(2048).optional(),
 });
 
 export function registerDecisionModelRpcs(
@@ -23,7 +24,7 @@ export function registerDecisionModelRpcs(
     const named = decisionModel.settings().fallbacks.find((fallback) => fallback.keyName !== undefined && fallback.address === address)?.keyName;
     if (named !== undefined && !isAllowedDecisionSecretKey(named)) return undefined;
     const place = named === undefined ? decisionModel.keyFor(address) : placeOf(named);
-    return place && (await secrets.resolveRefAsync(place.name, place.isVariable ? process.env : {}))?.trim();
+    return place && ((await secrets.resolveRefAsync(place.name, place.isVariable ? process.env : {}))?.trim() || undefined);
   };
 
   ctx.registerRpc({

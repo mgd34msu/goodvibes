@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  addressNotSaved, fileText, firstChars, HeldKeys, unrefTimer, whyNotRead, whyNotSent, type FoundFile, type OutsideKey, type PdfQuestion,
+  fileText, firstChars, HeldKeys, placesFor, unrefTimer, whyNotRead, type FoundFile, type KeyLookUp, type OutsideKey, type PdfQuestion,
 } from '@goodvibes/contracts';
 import { CALL_LIMIT_MS, withCallLimit } from '@goodvibes/judgment';
 import { runSchemaMigrations, runStatements, type SchemaMigrationSpec, type TableReads } from '@goodvibes/kernel';
@@ -669,11 +669,7 @@ export class EmailService {
     if (accountId !== 'default') return this.accounts.keysOutside(accountId);
     const { outsideKey, secretStore, env = process.env } = this.transport ?? {};
     const isAtGmail = secretStore?.has?.(GMAIL_KEY) || Boolean(env[GMAIL_KEY]?.trim());
-    return [...(isAtGmail ? [GMAIL_KEY] : SERVER_KEYS), 'SMTP_FROM'].flatMap((key) => {
-      // The address a password was saved for can be another one than that in force.
-      const isFor = secretStore?.savedFor?.(key);
-      return [outsideKey?.(key), isFor ? outsideKey?.(isFor) : undefined];
-    });
+    return [...(isAtGmail ? [GMAIL_KEY] : SERVER_KEYS), 'SMTP_FROM'].map((key) => outsideKey?.(key));
   }
 
   /** Another password manager gave a key, or said why it doesn't: the lists show that, and mailboxes that failed without the key are asked again. */
@@ -861,7 +857,7 @@ export class EmailService {
   }
 
   /** `isAtHand`: with what is known now, without waiting for another password manager. */
-  private async lookupVaultDetailedAsync(key: string, isAtHand = false): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
+  private async lookupSavedAsync(key: string, isAtHand: boolean): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
     const kept = isAtHand && this.transport?.secretStore?.has?.(key) ? this.transport.outsideKey?.(key) : undefined;
     if (kept) return { present: true, value: this.failClosedSecretValue(kept.value) };
     if (this.transport?.vaultSecretResolverAsync) {
@@ -881,6 +877,10 @@ export class EmailService {
     if (rawSync) {
       return { present: true, value: await this.resolveExternalRefAsync(rawSync) };
     }
+    if (!this.transport?.vaultSecretResolverAsync && this.transport?.secretResolverAsync) {
+      const raw = (await this.transport.secretResolverAsync(key))?.trim();
+      if (raw) return { present: true, value: await this.resolveExternalRefAsync(raw) };
+    }
     // What is saved only says where the value is kept, and it can't be read from there.
     return { present: this.transport?.secretStore?.has?.(key) ?? false, value: undefined };
   }
@@ -893,13 +893,8 @@ export class EmailService {
   }
 
   private async lookupDetailedAsync(key: string, isAtHand = false): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
-    const vault = await this.lookupVaultDetailedAsync(key, isAtHand);
-    if (vault.present) return vault;
-    if (!this.transport?.vaultSecretResolverAsync && this.transport?.secretResolverAsync) {
-      const rawAsync = (await this.transport.secretResolverAsync(key))?.trim();
-      if (rawAsync) return { present: true, value: await this.resolveExternalRefAsync(rawAsync) };
-    }
-    return this.lookupEnvDetailedAsync(key, isAtHand);
+    const saved = await this.lookupSavedAsync(key, isAtHand);
+    return saved.present ? saved : this.lookupEnvDetailedAsync(key, isAtHand);
   }
 
   private async lookupAsync(key: string, isAtHand = false): Promise<string | undefined> {
@@ -918,69 +913,23 @@ export class EmailService {
     defaultPort: number,
     isAtHand = false,
   ): Promise<{ readonly host: string; readonly port: number; readonly user: string; readonly pass: string } | null> {
-    const env = this.transport?.env ?? process.env;
-    const passKey = prefix === 'IMAP' ? 'IMAP_PASSWORD' : 'SMTP_PASSWORD';
-    const hostKey = prefix === 'IMAP' ? 'IMAP_HOST' : 'SMTP_HOST';
-    const userKey = prefix === 'IMAP' ? 'IMAP_USER' : 'SMTP_USER';
-    const portKey = prefix === 'IMAP' ? 'IMAP_PORT' : 'SMTP_PORT';
-    const vaultPass = await this.lookupVaultDetailedAsync(passKey, isAtHand);
-    if (vaultPass.present) {
-      if (!vaultPass.value) throw this.unreadable(passKey);
-      const vaultHost = await this.lookupVaultDetailedAsync(hostKey, isAtHand);
-      if (vaultHost.present && !vaultHost.value) throw this.unreadable(hostKey);
-      if (!vaultHost.value) {
-        if (env[hostKey]?.trim()) throw new Error(addressNotSaved(passKey, hostKey));
-        return null;
+    const saved: KeyLookUp = (key) => this.lookupSavedAsync(key, isAtHand);
+    const places = await placesFor(`${prefix}_PASSWORD`, saved, (key) => this.lookupEnvDetailedAsync(key, isAtHand));
+    const find = async (key: string): Promise<{ readonly value: string; readonly place: KeyLookUp } | undefined> => {
+      for (const place of places) {
+        const { present, value } = await place(key);
+        if (value) return { value, place };
+        if (present) throw this.unreadable(key);
       }
-      const { serverOfToken, serverOfTokenAsync = serverOfToken } = this.transport ?? {};
-      const isFor = await (isAtHand ? serverOfToken : serverOfTokenAsync)?.(passKey);
-      const problem = whyNotSent(passKey, { value: vaultPass.value, isSaved: true }, { value: vaultHost.value, isSaved: true }, { env, savedFor: () => isFor });
-      if (problem !== undefined) throw new Error(problem);
-      const vaultUser = await this.lookupVaultDetailedAsync(userKey, isAtHand);
-      const foundUser = vaultUser.present ? vaultUser : await this.lookupEnvDetailedAsync(userKey, isAtHand);
-      if (foundUser.present && !foundUser.value) throw this.unreadable(userKey);
-      const user = foundUser.value;
-      if (!user) return null;
-      const vaultPort = await this.lookupVaultDetailedAsync(portKey, isAtHand);
-      const port = Number.parseInt(vaultPort.value ?? String(defaultPort), 10) || defaultPort;
-      return { host: vaultHost.value, port, user, pass: vaultPass.value };
-    }
-
-    const envPass = await this.lookupEnvDetailedAsync(passKey, isAtHand);
-    if (envPass.present) {
-      if (!envPass.value) throw this.unreadable(passKey);
-      const envHost = await this.lookupEnvDetailedAsync(hostKey, isAtHand);
-      if (envHost.present && !envHost.value) throw this.unreadable(hostKey);
-      const envUser = await this.lookupEnvDetailedAsync(userKey, isAtHand);
-      if (envUser.present && !envUser.value) throw this.unreadable(userKey);
-      if (!envHost.value || !envUser.value) return null;
-      const envPort = await this.lookupEnvDetailedAsync(portKey, isAtHand);
-      const port = Number.parseInt(envPort.value ?? String(defaultPort), 10) || defaultPort;
-      return { host: envHost.value, port, user: envUser.value, pass: envPass.value };
-    }
-
-    // Legacy fallback when only a combined secretResolverAsync is configured (no vaultSecretResolverAsync and no env password):
-    // still strictly refuse pairing with ambient process.env host to uphold vault-vs-env host pinning.
-    if (!this.transport?.vaultSecretResolverAsync && this.transport?.secretResolverAsync) {
-      const rawPass = (await this.transport.secretResolverAsync(passKey))?.trim();
-      if (rawPass) {
-        const resolvedPass = await this.resolveExternalRefAsync(rawPass);
-        if (!resolvedPass) throw this.unreadable(passKey);
-        if (env[hostKey]?.trim()) throw new Error(addressNotSaved(passKey, hostKey));
-        const rawHost = (await this.transport.secretResolverAsync(hostKey))?.trim();
-        const resolvedHost = rawHost ? await this.resolveExternalRefAsync(rawHost) : undefined;
-        if (!resolvedHost) return null;
-        const rawUser = (await this.transport.secretResolverAsync(userKey))?.trim();
-        const resolvedUser = rawUser ? await this.resolveExternalRefAsync(rawUser) : (await this.lookupEnvDetailedAsync(userKey)).value;
-        if (!resolvedUser) return null;
-        const rawPort = (await this.transport.secretResolverAsync(portKey))?.trim();
-        const resolvedPort = rawPort ? await this.resolveExternalRefAsync(rawPort) : undefined;
-        const port = Number.parseInt(resolvedPort ?? String(defaultPort), 10) || defaultPort;
-        return { host: resolvedHost, port, user: resolvedUser, pass: resolvedPass };
-      }
-    }
-
-    return null;
+      return undefined;
+    };
+    const pass = await find(`${prefix}_PASSWORD`);
+    const host = pass && await find(`${prefix}_HOST`);
+    const user = host && await find(`${prefix}_USER`);
+    if (!user) return null;
+    // A port belongs to the server it is entered with.
+    const { value: port } = await host.place(`${prefix}_PORT`);
+    return { host: host.value, port: Number.parseInt(port ?? '', 10) || defaultPort, user: user.value, pass: pass.value };
   }
 
   private async resolveDefaultImapConfigAsync(): Promise<{ readonly host: string; readonly port: number; readonly user: string; readonly pass: string } | null> {

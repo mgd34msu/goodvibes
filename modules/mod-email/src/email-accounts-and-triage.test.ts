@@ -7,10 +7,10 @@ import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { EmailAccountRegistry } from './accounts.ts';
 import { syncGmail } from './gmail-sync.ts';
 import { inMemory } from './headers-and-attachments.ts';
+import { withDrafts } from './imap-drafts.ts';
 import {
   EmailService,
   InboundMailSupervisor,
-  appendDraftViaImap,
   buildImapAppendHeader,
   composeRfc5322Message,
   createEmailModule,
@@ -2322,20 +2322,19 @@ describe('mod-email', () => {
       ).rejects.toThrow(/longer answer than can be read/i);
       expect(smtpByteSock?.destroyed).toBe(true);
 
+      // This server takes the draft without saying its number
       expect(
-        await appendDraftViaImap({
+        await withDrafts({
           host: 'imap.example.test',
           port: imapPort,
           user: 'me@example.test',
           pass: 'pw',
-          mailbox: 'Drafts',
-          mail: composeRfc5322Message({ from: 'me@example.test', to: 'you@example.test', subject: 'Draft', body: 'Body' }),
           socketFactory: () => new Promise<net.Socket>((resolve, reject) => {
             const s = net.connect({ host: '127.0.0.1', port: imapPort }, () => resolve(s));
             s.once('error', reject);
           }),
-        }),
-      ).toEqual({ mailbox: 'Drafts', appended: true });
+        }, (drafts) => drafts.put('Drafts', composeRfc5322Message({ from: 'me@example.test', to: 'you@example.test', subject: 'Draft', body: 'Body' }))),
+      ).toBeUndefined();
     } finally {
       smtpFloodServer.close();
       smtpByteFloodServer.close();
@@ -2343,7 +2342,7 @@ describe('mod-email', () => {
     }
   });
 
-  test('email.drafts.save riskClass is network, email.attachments.list taints session on inbox emails, and appendDraftViaImap redacts error responses', async () => {
+  test('email.drafts.save riskClass is network, email.attachments.list taints session on inbox emails, and a refused draft shows no password', async () => {
     const db = new Database(':memory:');
     const exposure = new ExposureTracker();
     const taintLedger = new UntrustedContentLedger();
@@ -2449,24 +2448,22 @@ describe('mod-email', () => {
       expect(exposure.isExposed('sess-r21-sent')).toBe(false);
       expect(taintLedger.getSources('sess-r21-sent').length).toBe(0);
 
-      // P3-3: appendDraftViaImap hides the password of the account in both continuation rejection and tagged APPEND errors
-      const connectErrImap = () => new Promise<net.Socket>((resolve, reject) => {
-        const s = net.connect({ host: '127.0.0.1', port: imapErrPort }, () => resolve(s));
-        s.once('error', reject);
-      });
+      // P3-3: the password of the account is hidden in both continuation rejection and tagged APPEND errors
+      const putDraft = () => withDrafts({
+        host: 'imap.example.test',
+        port: imapErrPort,
+        user: 'me@example.test',
+        pass: secretPass,
+        socketFactory: () => new Promise<net.Socket>((resolve, reject) => {
+          const s = net.connect({ host: '127.0.0.1', port: imapErrPort }, () => resolve(s));
+          s.once('error', reject);
+        }),
+      }, (drafts) => drafts.put('Drafts', composeRfc5322Message({ from: 'me@example.test', to: 'you@example.test', subject: 'Draft', body: 'Body' })));
 
       mode = 'reject-cont';
       let contErr = '';
       try {
-        await appendDraftViaImap({
-          host: 'imap.example.test',
-          port: imapErrPort,
-          user: 'me@example.test',
-          pass: secretPass,
-          mailbox: 'Drafts',
-          mail: composeRfc5322Message({ from: 'me@example.test', to: 'you@example.test', subject: 'Draft', body: 'Body' }),
-          socketFactory: connectErrImap,
-        });
+        await putDraft();
       } catch (err) {
         contErr = err instanceof Error ? err.message : String(err);
       }
@@ -2477,15 +2474,7 @@ describe('mod-email', () => {
       mode = 'fail-append';
       let failErr = '';
       try {
-        await appendDraftViaImap({
-          host: 'imap.example.test',
-          port: imapErrPort,
-          user: 'me@example.test',
-          pass: secretPass,
-          mailbox: 'Drafts',
-          mail: composeRfc5322Message({ from: 'me@example.test', to: 'you@example.test', subject: 'Draft', body: 'Body' }),
-          socketFactory: connectErrImap,
-        });
+        await putDraft();
       } catch (err) {
         failErr = err instanceof Error ? err.message : String(err);
       }

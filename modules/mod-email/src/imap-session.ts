@@ -1,4 +1,4 @@
-/** A connection to an IMAP server on which somebody is signed in, and mails that are put into a mailbox there. */
+/** A connection to an IMAP server on which somebody is signed in, and the sent mails there. */
 import { redactKnownValues } from '@goodvibes/redaction';
 import { assertSignInIsRead } from './headers-and-attachments.ts';
 import {
@@ -86,25 +86,8 @@ export async function signIn(mailbox: ImapMailbox): Promise<ImapSession> {
   }
 }
 
-const linesOf = ({ isOk, chunks }: ImapAnswer): readonly string[] => (isOk ? chunks.map(withLiteral) : []);
-
-/** Puts a mail that is not finished yet into the folder for drafts, or the named one. */
-export async function appendDraftViaImap(config: ImapMailbox & {
-  readonly mail: ComposedMail;
-  readonly mailbox?: string | undefined;
-}): Promise<{ readonly mailbox: string; readonly appended: boolean }> {
-  const session = await signIn(config);
-  try {
-    const mailbox = config.mailbox?.trim()
-      || parseSpecialUseMailboxes(linesOf(await session.answerTo(session.send('LIST "" "*"')))).drafts
-      || 'Drafts';
-    const { isOk, status } = await session.append(mailbox, config.mail, ['\\Draft', '\\Seen']);
-    if (!isOk) throw new Error(refusedByServer('did not take the draft', status));
-    return { mailbox, appended: true };
-  } finally {
-    session.end();
-  }
-}
+/** The lines of an answer; none when the server refused. */
+export const linesOf = ({ isOk, chunks }: ImapAnswer): readonly string[] => (isOk ? chunks.map(withLiteral) : []);
 
 /**
  * What the folder for sent mails is called where the server does not say which one it is, as IMAP writes it but in small

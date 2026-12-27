@@ -12,6 +12,7 @@ import {
   withReason,
 } from '@goodvibes/sandbox';
 import { approvalExtraJson, readApprovalExtra } from './approval-extra.ts';
+import { ChangeNotice, LIST_TOLD_EVERY_MS } from './change-notice.ts';
 import { ChatChanges, deleteUnlessAdded, isAside } from './chat-changes.ts';
 import { findChats, foundTexts, type ChatSearch, type FoundTexts } from './chat-search.ts';
 import { CLAUDE_COST_MIGRATIONS, CLAUDE_COST_MIGRATIONS_NAMESPACE } from './claude-cost-migration.ts';
@@ -311,6 +312,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** The secrets agents wait for. The wait doesn't outlive the service, so nothing of it is stored. */
   private readonly openSecretPrompts = new Map<string, OneUseSecretPromptRecord>();
   private eventsSincePrune = 0;
+  /** Is called when something joins or leaves what a restart cut off or what failed at every try. */
+  onUndelivered?: (() => void) | undefined;
+  private readonly undelivered = new ChangeNotice(() => this.onUndelivered?.(), LIST_TOLD_EVERY_MS);
   private readonly deltaCoalescer = new StreamingDeltaCoalescer();
   private readonly transcript: TranscriptProjection;
   private readonly stepwise: StepwiseWrites;
@@ -1009,6 +1013,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       // Best-effort flush; always clear timer and close DB handle to avoid FD leaks
     } finally {
       this.deltaCoalescer.clearTimers();
+      this.undelivered.end();
       for (const worker of [this.readWorker, this.longWorker, this.moduleWorker, this.checkWorker]) worker?.close();
       this.noteClosing();
       if (this.journalMode === 'wal') {
@@ -1432,9 +1437,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.db.query('DELETE FROM settings WHERE key = ?').run(`session.overrides.${sessionId}`);
     treeDurable.deleteDurableSessionRowsInDb(this.db, sessionId);
     this.transcript.forget();
-    this.db.query(
+    const { changes } = this.db.query(
       'DELETE FROM outbox WHERE session_id = ? OR INSTR(payload_json, ?) > 0',
     ).run(sessionId, `"sessionId":"${sessionId}"`);
+    if (changes > 0) this.undelivered.changed();
   }
 
   private settledParts(
@@ -1893,6 +1899,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.db.query(
       'UPDATE outbox SET status = \'dead_letter\', last_error = ?, dead_lettered_at = ? WHERE id = ?',
     ).run(error, now, id);
+    this.undelivered.changed();
   }
 
   /**
@@ -1914,6 +1921,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       this.db.query(`INSERT INTO outbox (event_seq, kind, payload_json, status, attempts, max_attempts, last_error, dead_lettered_at, created_at)
         VALUES (?, ?, ?, 'dead_letter', ?, ?, ?, ?, ?)`).run(this.getCurrentSeq(), kind, JSON.stringify(payload), attempts, attempts, error, now, now);
     })();
+    this.undelivered.changed();
   }
 
   /**
@@ -1936,6 +1944,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         this.db.query(
           'UPDATE outbox SET status = \'dead_letter\', last_error = ?, dead_lettered_at = ? WHERE id = ?',
         ).run(error, now, id);
+        this.undelivered.changed();
         return { status: 'dead_letter' as const };
       }
       const nextAttemptAt = now + Math.max(0, Math.floor(backoffMs));
@@ -2031,6 +2040,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         this.db.query(
           "DELETE FROM outbox WHERE status = 'abandoned' AND id NOT IN (SELECT id FROM outbox WHERE status = 'abandoned' ORDER BY id DESC LIMIT 200)",
         ).run();
+        this.undelivered.changed();
       }
       return res.changes > 0;
     }
@@ -2111,6 +2121,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       ).run(id, expectedStatus);
       return res.changes > 0;
     })();
+    if (ok) this.undelivered.changed();
     if (ok && turnRestartInfo) {
       this.commit([this.turnRestarted(turnRestartInfo as StartedTurn)]);
     }

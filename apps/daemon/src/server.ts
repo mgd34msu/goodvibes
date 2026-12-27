@@ -889,6 +889,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         }),
     });
     cleanupRefs.auth = auth;
+    sink.onUndelivered = () => {
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'list.updated', list: 'undelivered' });
+    };
     const containment = createWorkspaceContainmentTools(sink);
 
     const embeddings = createDaemonEmbeddingController({

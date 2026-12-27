@@ -42,7 +42,7 @@ import {
 } from '@goodvibes/contracts';
 import { jsonOf } from '@goodvibes/contracts/long-json';
 import { CallBook, DONE_ALREADY } from './call-book.ts';
-import { ChangeNotice } from './change-notice.ts';
+import { ChangeNotice, LIST_TOLD_EVERY_MS } from './change-notice.ts';
 import { EventFeed } from './event-feed.ts';
 import type { EventSink } from './event-sink.ts';
 import {
@@ -161,9 +161,6 @@ export interface ModuleRegistryBridges {
   readonly httpRouteBridge?: ModuleHttpRouteBridge | undefined;
   readonly onListChanged?: ((list: ChangingList) => void) | undefined;
 }
-
-/** The screens that show a list read it again no more often than this. A watched folder can change many times a second. */
-const LIST_TOLD_EVERY_MS = 1_000;
 
 type RouteSegment =
   | { readonly kind: 'static'; readonly value: string }

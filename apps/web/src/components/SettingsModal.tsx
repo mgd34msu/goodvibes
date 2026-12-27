@@ -1431,6 +1431,7 @@ export function SettingsModal(props: {
                   client={client}
                   connected={state.connection === 'connected'}
                   sessions={state.sessions}
+                  undelivered={state.listChanges?.undelivered}
                   onNotify={onNotify}
                 />
               </Suspense>

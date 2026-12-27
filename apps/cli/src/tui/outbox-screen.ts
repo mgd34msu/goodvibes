@@ -50,7 +50,7 @@ class OutboxScreen extends PagesScreen<Page> {
   }
 
   override onChanges(kind?: ChangeKind): void {
-    if (kind === undefined) this.reload();
+    if (kind === undefined || kind === 'undelivered') this.reload();
   }
 
   private reload(): void {

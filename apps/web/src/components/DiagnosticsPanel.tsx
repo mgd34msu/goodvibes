@@ -254,10 +254,11 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
 
 const NUMBER = { textAlign: 'right', fontWeight: 400, whiteSpace: 'nowrap', paddingLeft: 10 } as const;
 
-export function DiagnosticsPanel({ client, connected, sessions, onNotify }: {
+export function DiagnosticsPanel({ client, connected, sessions, undelivered, onNotify }: {
   readonly client: GoodVibesClient | null;
   readonly connected: boolean;
   readonly sessions: readonly SessionRecord[];
+  readonly undelivered: number | undefined;
   readonly onNotify: Notify;
 }) {
   const [part, setPart] = useState<'overview' | 'observe' | 'ops' | 'oidc'>('overview');
@@ -286,7 +287,7 @@ export function DiagnosticsPanel({ client, connected, sessions, onNotify }: {
       <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>
         <Tab id="overview" shown={part}><Overview client={client} connected={connected} /></Tab>
         <Tab id="observe" shown={part}><ObservabilityOperatorPanel client={client} connected={connected} sessions={sessions} onNotify={onNotify} /></Tab>
-        <Tab id="ops" shown={part}><DaemonOpsPanel client={client} connected={connected} onNotify={onNotify} /></Tab>
+        <Tab id="ops" shown={part}><DaemonOpsPanel client={client} connected={connected} undelivered={undelivered} onNotify={onNotify} /></Tab>
         <Tab id="oidc" shown={part}><OidcAdminPanel client={client} connected={connected} onNotify={onNotify} /></Tab>
       </Suspense>
     </div>

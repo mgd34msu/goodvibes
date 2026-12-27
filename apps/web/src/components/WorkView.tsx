@@ -814,6 +814,7 @@ export function WorkView(props: {
           {isEverythingHere && (
             <OutboxList
               list="cut-off"
+              changes={state.listChanges?.undelivered}
               client={client}
               call={callWithStepUp}
               isConnected={state.connection === 'connected'}

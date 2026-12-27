@@ -383,6 +383,7 @@ const CHANGES = {
   devices: ({ listChanges }: ClientRuntimeState) => listChanges?.['devices'],
   triggers: ({ listChanges }: ClientRuntimeState) => listChanges?.['triggers'],
   workflowRuns: ({ listChanges }: ClientRuntimeState) => listChanges?.['workflowRuns'],
+  undelivered: ({ listChanges }: ClientRuntimeState) => listChanges?.['undelivered'],
   board: ({ boardChanges }: ClientRuntimeState) => boardChanges,
   proposals: ({ skillProposalChanges }: ClientRuntimeState) => skillProposalChanges,
 };

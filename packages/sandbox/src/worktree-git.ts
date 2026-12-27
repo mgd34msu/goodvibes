@@ -151,6 +151,57 @@ const smallFile = (path: string): string | null => {
 export const hasSeparateSettings = (project: string): boolean =>
   /^\s*(?:\[[^\]\n]*\]\s*)?worktreeconfig\b(?!\s*=\s*(?:false|no|off|0)\b)/im.test(readFileSync(join(project, 'config'), 'utf8'));
 
+const endOfLine = (text: string, from: number): number => {
+  const end = text.indexOf('\n', from);
+  return end === -1 ? text.length : end;
+};
+
+const ESCAPED: Readonly<Record<string, string>> = { n: '\n', t: '\t', b: '\b' };
+
+/** What Git takes for the value of a setting: without quotation marks, a comment, or the spaces around it. `from` is behind the `=`. */
+function valueAt(text: string, from: number): { readonly value: string; readonly end: number } {
+  let [value, kept, isQuoted, at] = ['', 0, false, from];
+  for (; at < text.length && text[at] !== '\n'; at += 1) {
+    const char = text[at] ?? '';
+    if (!isQuoted && (char === '#' || char === ';')) return { value: value.slice(0, kept), end: endOfLine(text, at) };
+    if (!isQuoted && /\s/.test(char)) {
+      if (value !== '') value += char;
+      continue;
+    }
+    if (char === '"') isQuoted = !isQuoted;
+    else if (char === '\\') {
+      at += 1;
+      const next = text[at] ?? '';
+      // At the end of a line it goes on in the next one.
+      if (next === '\n') continue;
+      value += ESCAPED[next] ?? next;
+    } else value += char;
+    kept = value.length;
+  }
+  return { value: value.slice(0, kept), end: at };
+}
+
+/** The last value of a setting of the section `core` in the text of a settings file. */
+function lastInCore(text: string, name: string): string | undefined {
+  let last: string | undefined;
+  for (const { 0: section, index } of text.matchAll(/^\ufeff?[ \t]*\[core\]/gim)) {
+    // A setting can stand on the line of its section as well.
+    for (let at = index + section.length; at < text.length && text[at] !== '[';) {
+      if (/\s/.test(text[at] ?? '')) {
+        at += 1;
+        continue;
+      }
+      const line = text.slice(at, endOfLine(text, at));
+      const [before = '', key = ''] = /^([\w-]*)[ \t]*/.exec(line) ?? [];
+      const isSet = line[before.length] === '=';
+      const { value, end } = isSet ? valueAt(text, at + before.length + 1) : { value: 'true', end: at + line.length };
+      if (key.toLowerCase() === name) last = value;
+      at = end;
+    }
+  }
+  return last;
+}
+
 /**
  * A setting of the section `core` of a Git folder. Git moves the first two to `config.worktree` when it starts to use that file.
  * `worktree` is the folder in there of a linked worktree that it is about.
@@ -158,10 +209,8 @@ export const hasSeparateSettings = (project: string): boolean =>
 export function coreSetting(own: string, name: 'worktree' | 'bare' | 'hookspath', worktree = own): string | null {
   const separate = join(worktree, 'config.worktree');
   for (const file of [...(hasSeparateSettings(own) && existsSync(separate) ? [separate] : []), join(own, 'config')]) {
-    const sections = readFileSync(file, 'utf8').matchAll(/^[ \t]*\[core\][^\n]*\n((?:(?!\s*\[)[^\n]*(?:\n|$))*)/gim);
-    // The last one counts.
-    const value = [...sections].flatMap(([, core = '']) => [...core.matchAll(new RegExp(`^\\s*${name}\\s*=\\s*(.*?)\\s*$`, 'gim'))]).at(-1)?.[1];
-    if (value) return value.replace(/^"(.*)"$/, '$1').replace(/\\(["\\])/g, '$1');
+    const value = lastInCore(readFileSync(file, 'utf8').replaceAll('\r\n', '\n'), name);
+    if (value) return value;
   }
   return null;
 }

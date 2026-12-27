@@ -159,6 +159,19 @@ export function PersonalView(props: {
   const [storedOwner, setStoredOwner] = useState<{ displayName?: string; email?: string; timezone?: string }>({});
   const storedOwnerRef = useRef(storedOwner);
   storedOwnerRef.current = storedOwner;
+  /** A field with unsaved text in it keeps that text, for example when the connection comes back. */
+  const showOwner = (next: typeof storedOwner): void => {
+    const known = storedOwnerRef.current;
+    setOwnerName((typed) => (typed.trim() === (known.displayName ?? '') ? (next.displayName ?? '') : typed));
+    setOwnerEmail((typed) => (typed.trim() === (known.email ?? '') ? (next.email ?? '') : typed));
+    setOwnerTz((typed) => (typed.trim() === (known.timezone ?? '') ? (next.timezone ?? '') : typed));
+    setStoredOwner(next);
+  };
+  const changedOwner: typeof storedOwner = {
+    ...(ownerName.trim() !== (storedOwner.displayName ?? '') ? { displayName: ownerName.trim() } : {}),
+    ...(ownerEmail.trim() !== (storedOwner.email ?? '') ? { email: ownerEmail.trim() } : {}),
+    ...(ownerTz.trim() !== (storedOwner.timezone ?? '') ? { timezone: ownerTz.trim() } : {}),
+  };
   const [ownerNotes, setOwnerNotes] = useState<Array<{
     readonly id: string;
     readonly section: 'preferences' | 'relationships' | 'routines' | 'work' | 'addresses' | 'general';
@@ -290,13 +303,7 @@ export function PersonalView(props: {
         from.call<{ notes?: typeof ownerNotes }>('owner.notes.list', {}),
       ]);
       return () => {
-        // A field with unsaved text in it keeps that text, for example when the connection comes back.
-        const known = storedOwnerRef.current;
-        const next = res.profile ?? {};
-        setOwnerName((typed) => (typed.trim() === (known.displayName ?? '') ? (next.displayName ?? '') : typed));
-        setOwnerEmail((typed) => (typed.trim() === (known.email ?? '') ? (next.email ?? '') : typed));
-        setOwnerTz((typed) => (typed.trim() === (known.timezone ?? '') ? (next.timezone ?? '') : typed));
-        setStoredOwner(next);
+        showOwner(res.profile ?? {});
         setOwnerNotes(notesRes.notes ?? []);
       };
     }
@@ -844,15 +851,11 @@ export function PersonalView(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!ownerName.trim()}
+                  disabled={Object.keys(changedOwner).length === 0}
                   onClick={() => void runGuardedMutation(
-                    (c) => own.change(() => c.call<typeof storedOwner>('owner.update', {
-                      ...(ownerName.trim() !== (storedOwner.displayName ?? '') ? { displayName: ownerName.trim() } : {}),
-                      ...(ownerEmail.trim() !== (storedOwner.email ?? '') ? { email: ownerEmail.trim() } : {}),
-                      ...(ownerTz.trim() !== (storedOwner.timezone ?? '') ? { timezone: ownerTz.trim() } : {}),
-                    }), () => ({ profile: 1 })),
+                    (c) => own.change(() => c.call<typeof storedOwner>('owner.update', changedOwner), () => ({ profile: 1 })),
                     (saved) => {
-                      setStoredOwner(saved);
+                      showOwner(saved);
                       onNotify('Saved', 'success');
                     },
                   )}

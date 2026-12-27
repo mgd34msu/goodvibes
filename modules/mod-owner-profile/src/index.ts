@@ -13,7 +13,7 @@ export type OwnerNoteSection = 'preferences' | 'relationships' | 'routines' | 'w
 export type OwnerDisclosurePolicy = 'open' | 'closed';
 
 export interface OwnerProfile {
-  readonly displayName: string;
+  readonly displayName?: string | undefined;
   readonly email?: string | undefined;
   readonly phone?: string | undefined;
   readonly timezone?: string | undefined;
@@ -498,10 +498,7 @@ export class OwnerProfileStore {
     }
   }
 
-  /**
-   * Change the given fields only: a field left out keeps its stored value, an empty one is cleared.
-   * The name is needed for the first save.
-   */
+  /** Change the given fields only: a field left out keeps its stored value, an empty one is cleared. */
   update(input: {
     readonly displayName?: string | undefined;
     readonly email?: string | undefined;
@@ -515,7 +512,6 @@ export class OwnerProfileStore {
     const field = (value: string | undefined, kept: string | undefined): string | undefined =>
       value === undefined ? kept : (value.trim() || undefined);
     const displayName = field(input.displayName, stored?.displayName);
-    if (!displayName) throw new Error('displayName cannot be empty');
     const email = field(input.email, stored?.email);
     const phone = field(input.phone, stored?.phone);
     const timezone = field(input.timezone, stored?.timezone);
@@ -523,6 +519,7 @@ export class OwnerProfileStore {
       ? [...(stored?.aliases ?? [])]
       : [...new Set(input.aliases.map((a) => a.trim()).filter(Boolean))];
     const updatedAt = Date.now();
+    // The column of the name takes no NULL, so an empty text stands for no name
     this.db.query(`
       INSERT INTO mod_owner_profile (id, display_name, email, phone, timezone, aliases_json, updated_at)
       VALUES (1, ?, ?, ?, ?, ?, ?)
@@ -533,10 +530,10 @@ export class OwnerProfileStore {
         timezone = excluded.timezone,
         aliases_json = excluded.aliases_json,
         updated_at = excluded.updated_at
-    `).run(displayName, email ?? null, phone ?? null, timezone ?? null, JSON.stringify(aliases), updatedAt);
+    `).run(displayName ?? '', email ?? null, phone ?? null, timezone ?? null, JSON.stringify(aliases), updatedAt);
     this.onListChanged?.();
     return {
-      displayName,
+      ...(displayName !== undefined ? { displayName } : {}),
       ...(email !== undefined ? { email } : {}),
       ...(phone !== undefined ? { phone } : {}),
       ...(timezone !== undefined ? { timezone } : {}),
@@ -552,7 +549,7 @@ export class OwnerProfileStore {
     >('SELECT * FROM mod_owner_profile WHERE id = 1').get();
     if (!r) return null;
     return {
-      displayName: r.display_name,
+      ...(r.display_name ? { displayName: r.display_name } : {}),
       ...(r.email ? { email: r.email } : {}),
       ...(r.phone ? { phone: r.phone } : {}),
       ...(r.timezone ? { timezone: r.timezone } : {}),
@@ -564,7 +561,7 @@ export class OwnerProfileStore {
   ownerNames(): string[] {
     const p = this.get();
     if (!p) return [];
-    return [p.displayName, ...p.aliases].filter(Boolean);
+    return [...(p.displayName ? [p.displayName] : []), ...p.aliases].filter(Boolean);
   }
 
   addNote(input: {
@@ -651,7 +648,7 @@ export class OwnerProfileStore {
     const profile = this.get();
     const lines: string[] = [];
     if (profile) {
-      if (includeIdentity) {
+      if (includeIdentity && profile.displayName) {
         lines.push(`Owner: ${profile.displayName}`);
       }
       if (profile.timezone) lines.push(`Timezone: ${profile.timezone}`);
@@ -735,8 +732,7 @@ export class OwnerProfileStore {
     const profile = this.get();
     const identityValues = profile
       ? [
-          profile.displayName,
-          ...profile.aliases,
+          ...this.ownerNames(),
           ...(profile.email ? [profile.email] : []),
           ...(profile.phone ? [profile.phone] : []),
         ]
@@ -838,7 +834,7 @@ export class OwnerProfileStore {
 
   exportMaskValues(): string[] {
     const p = this.get();
-    const base = p ? [p.displayName, ...(p.email ? [p.email] : []), ...(p.phone ? [p.phone] : []), ...p.aliases] : [];
+    const base = p ? [...(p.displayName ? [p.displayName] : []), ...(p.email ? [p.email] : []), ...(p.phone ? [p.phone] : []), ...p.aliases] : [];
     const closedNotes = this.db
       .query<{ text: string }, []>(
         "SELECT text FROM mod_owner_profile_notes WHERE deleted_at IS NULL AND disclosure = 'closed'",
@@ -893,9 +889,9 @@ export function createOwnerProfileModule(
       ctx.registerRpc({
         method: 'owner.update',
         riskClass: 'admin',
-        description: 'Change the given owner profile fields; fields left out keep their stored value',
+        description: 'Change the given owner profile fields; fields left out keep their stored value, empty ones are cleared',
         inputSchema: z.object({
-          displayName: z.string().trim().min(1).optional(),
+          displayName: z.string().optional(),
           email: z.string().optional(),
           phone: z.string().optional(),
           timezone: z.string().optional(),

@@ -1,4 +1,4 @@
-import { isMultipleOf, isTextFormat, matchesFormat, type PermissionMode } from '@goodvibes/contracts';
+import { isMultipleOf, isTextFormat, matchesFormat, onlySaysWhere, type PermissionMode } from '@goodvibes/contracts';
 import { redactLocalText, roundLongNumbers } from '@goodvibes/redaction';
 import {
   containsOneUseSecretRef,
@@ -429,10 +429,7 @@ export function validateElicitationContent(
       return { ok: false, error: `Invalid schema definition for field "${key}".` };
     }
     if (containsOneUseSecretRef(val)) {
-      return {
-        ok: false,
-        error: `Field "${key}" contains an unconsumed secret-ref: handle; refusing to send unresolved secret reference over MCP wire.`,
-      };
+      return { ok: false, error: onlySaysWhere(key, false) };
     }
     const err = validateFieldValue(key, val, fieldSchema);
     if (err) return { ok: false, error: err };

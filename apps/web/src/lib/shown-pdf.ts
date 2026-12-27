@@ -1,7 +1,8 @@
 import type { GoodVibesClient, MailFileOpening } from '@goodvibes/client-runtime';
 import type { AttachmentRecord, PdfQuestion } from '@goodvibes/contracts';
+import { workInTurn, type Asker } from './asking-in-turn.ts';
 import { loadPart } from './lazy-part.ts';
-import { unwrapStepUpRawClient, workInTurn, type Asker } from './step-up-rpc.ts';
+import { unwrapStepUpRawClient } from './step-up-rpc.ts';
 
 /** The service stops working on the answer when `signal` ends the wait for it. */
 export type AskAboutPdf = <T>(question: PdfQuestion, signal?: AbortSignal) => Promise<T>;

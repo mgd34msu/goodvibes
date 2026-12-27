@@ -56,7 +56,7 @@ import { SHELL_RESERVED_WORDS, decodeAnsiCBody, findAnsiCQuoteClose, findBacktic
 import { upToItsEnd, withoutPacked } from './script-end.ts';
 import { ShellPattern, type PatternPlace } from './shell-pattern.ts';
 import { AUTOSSH_VALUE_FLAG_CHARS, SSH_VALUE_FLAG_CHARS, consumeSshClusteredFlag } from './ssh-recipients.ts';
-import { tokenizeShell, type ShellWord } from './word-parser.ts';
+import { otherReadings, tokenizeShell, type ShellWord } from './word-parser.ts';
 import { NAMES_OF_TEXTS, World, changedBetween, countOf, kindAndSize, kindOnly, namesOf, type Before, type Names, type Otherwise, type Variable } from './world.ts';
 
 export interface Surroundings {
@@ -485,6 +485,7 @@ class Reader {
   private readonly endless = new Set<string | ShellNode>();
   /** The texts of scripts that are there already. */
   private readonly scripts = new Set<string | ShellNode>();
+  private namesKsh = false;
   nested = 0;
   isLimited = false;
   private depth = 0;
@@ -673,6 +674,17 @@ class Reader {
     if (itself !== undefined) this.keep(itself, UNKNOWN_FOLDER);
     if (itself !== undefined || !source.trim()) return world;
     const parsed = this.parsed.get(source) ?? this.parse(source);
+    this.namesKsh ||= source.includes('ksh');
+    const others = otherReadings(source, parsed, this.namesKsh);
+    if (others.length === 0) return this.inOneReading(source, parsed, world, isFromValue);
+    if (this.scripts.has(source)) for (const other of others) this.scripts.add(other);
+    return this.branches(world, [
+      (inside) => this.inOneReading(source, parsed, inside, isFromValue),
+      ...others.map((other) => (inside: World) => this.textAsItIs(other, inside, isFromValue)),
+    ]);
+  }
+
+  private inOneReading(source: string, parsed: ReturnType<typeof parseCommandASTBounded>, world: World, isFromValue: boolean): World {
     if (!parsed.ok && parsed.reason !== 'truncated' && !this.scripts.has(source)) this.isCut = true;
     const node = parsed.ok ? parsed.ast : parsed.runs;
     if (!node) return world;

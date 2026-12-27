@@ -238,7 +238,7 @@ export async function openHost(pool: MultiEnvironmentConnectionPool, host: Saved
   if (isOpen && client === before) return envId;
   const call = connectOrFail(client, host.id).then(
     () => {
-      const named = withOwnName(host, client.getState().computerName);
+      const named = withOwnName(host, client.getState().computerName, () => view.hosts);
       if (named) {
         pool.registerEnvironment({ environmentId: envId, label: named.label, routes: access.routes, powerState: 'online' });
         void storeHost(named).catch(() => { /* It is stored the next time. */ });

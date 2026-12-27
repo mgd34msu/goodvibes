@@ -1,8 +1,8 @@
 /** The line on which this page carries connections for previews to the service, see `PIPES_PATH`. */
 import { newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { MAX_PIPES_REQUESTS, nextRequest, Pipes, PIPES_NAME_PREFIX, PIPES_PATH, PIPES_SILENT_MS } from '@goodvibes/contracts/pipes';
+import { resolveClientAuthToken } from './auth-token.ts';
 import { resolveDaemonBaseUrlForPreviewTunnel } from './preview-tunnel-client.ts';
-import { resolveClientAuthToken } from './step-up-rpc.ts';
 
 /** The service says something three times as often, so nothing arrives any more. */
 const LOST_AFTER_MS = 3 * PIPES_SILENT_MS;

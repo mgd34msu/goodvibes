@@ -6,8 +6,8 @@
 import { LostAnswerError, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { LONGEST_PART_MS, PART_MAY_END_MS, joinSpoken, type RecordingPiece } from '@goodvibes/contracts/recordings';
 import { PCM, PCM_RATE, wavHeader } from '@goodvibes/contracts/wav';
+import { blobAsBase64 } from '../file-bytes.ts';
 import { isRpcNotFound } from '../rpc-helpers.ts';
-import { blobAsBase64 } from '../safe-browser.ts';
 import { StepUpCancelledError, isStepUpCancelledError, isStepUpRequiredError, unwrapStepUpRawClient } from '../step-up-rpc.ts';
 import { selectSupportedAudioMimeType } from './wake-settings.ts';
 

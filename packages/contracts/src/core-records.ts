@@ -1,4 +1,9 @@
+/**
+ * The schemas of what is stored and sent. What an app shows or works out without them has a file of its own: whatever the
+ * web app takes from here brings all schemas along.
+ */
 import { z } from 'zod';
+import { AUTONOMY_LEVELS, PERMISSION_MODES } from './autonomy.ts';
 import { SessionWorkspaceRootSchema } from './execution-schemas.ts';
 import type { FailedModule } from './failed-modules.ts';
 import { OWN_TURN_KINDS, OWN_TURN_RESULTS } from './own-turn.ts';
@@ -13,7 +18,7 @@ import {
 } from './programs.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { MessagePartSchema } from './transcript.ts';
-import { isTypedAnswer, TypedAnswerSchema, typedAnswerText } from './typed-answers.ts';
+import { TEXT_FORMATS, type TextFormat, type TypedAnswer } from './typed-answers.ts';
 import { COST_KINDS } from './usage.ts';
 
 // ---------------------------------------------------------------------------
@@ -22,133 +27,9 @@ import { COST_KINDS } from './usage.ts';
 
 export const DriverIdSchema = z.enum(DRIVER_IDS);
 
-export const PERMISSION_MODES = ['ask', 'jev-decides', 'plan', 'just-vibes', 'yolo'] as const;
 export const PermissionModeSchema = z.enum(PERMISSION_MODES);
-export type PermissionMode = z.infer<typeof PermissionModeSchema>;
 
-/** What each permission mode does, in one line. */
-export const PERMISSION_MODE_MEANINGS: Readonly<Record<PermissionMode, string>> = {
-  plan: 'Reads and plans, and changes nothing',
-  ask: 'Asks you before it writes, runs commands or goes online',
-  'jev-decides': 'The decision model decides. Without one it is like just-vibes',
-  'just-vibes': 'Runs everything but purchases without asking you',
-  yolo: 'Like just-vibes, and your own refusals don\'t count either',
-};
-
-/**
- * Unified 6-step Autonomy Slider (`off` -> `low` -> `medium` -> `high` -> `max` -> `yolo`),
- * mirroring reasoning effort UX mapped cleanly onto `PermissionMode`.
- */
-export const AUTONOMY_LEVELS = ['off', 'low', 'medium', 'high', 'max', 'yolo'] as const;
 export const AutonomyLevelSchema = z.enum(AUTONOMY_LEVELS);
-export type AutonomyLevel = z.infer<typeof AutonomyLevelSchema>;
-
-export interface AutonomyLevelSpec {
-  readonly level: AutonomyLevel;
-  readonly index: number;
-  readonly label: string;
-  readonly shortLabel: string;
-  readonly permissionMode: PermissionMode;
-  readonly hitlProfile: 'supervised' | 'assisted' | 'autonomous';
-  readonly description: string;
-}
-
-export const AUTONOMY_LEVEL_SPECS: readonly AutonomyLevelSpec[] = Object.freeze([
-  {
-    level: 'off',
-    index: 0,
-    label: 'Off (Plan only)',
-    shortLabel: 'Off',
-    permissionMode: 'plan',
-    hitlProfile: 'supervised',
-    description: 'Reads and plans, and changes nothing.',
-  },
-  {
-    level: 'low',
-    index: 1,
-    label: 'Low',
-    shortLabel: 'Low',
-    permissionMode: 'ask',
-    hitlProfile: 'supervised',
-    description: 'Asks you before it writes a file, runs a command, goes online or changes how GoodVibes is set up.',
-  },
-  {
-    level: 'medium',
-    index: 2,
-    label: 'Medium',
-    shortLabel: 'Med',
-    permissionMode: 'jev-decides',
-    hitlProfile: 'assisted',
-    description: 'The decision model runs what it is sure about and asks you about the rest. Without a model it acts like Max.',
-  },
-  {
-    level: 'high',
-    index: 3,
-    label: 'High',
-    shortLabel: 'High',
-    permissionMode: 'jev-decides',
-    hitlProfile: 'autonomous',
-    description: 'The decision model decides alone and asks you only about extremely serious damage that cannot be undone. Without a model it acts like Max.',
-  },
-  {
-    level: 'max',
-    index: 4,
-    label: 'Max',
-    shortLabel: 'Max',
-    permissionMode: 'just-vibes',
-    hitlProfile: 'autonomous',
-    description: 'Runs everything but purchases without asking, except what is never run, such as wiping the system, and what your own rules refuse.',
-  },
-  {
-    level: 'yolo',
-    index: 5,
-    label: 'YOLO!',
-    shortLabel: 'YOLO!',
-    permissionMode: 'yolo',
-    hitlProfile: 'autonomous',
-    description: 'Like Max, and it also skips your saved deny rules. What is never run stays refused.',
-  },
-]);
-
-export function getAutonomyLevelSpec(level: AutonomyLevel): AutonomyLevelSpec {
-  // Fail closed to 'off' (plan-only) on any unrecognized runtime value.
-  return AUTONOMY_LEVEL_SPECS.find((s) => s.level === level) ?? AUTONOMY_LEVEL_SPECS[0]!;
-}
-
-export function autonomyLevelToPermissionMode(level: AutonomyLevel): PermissionMode {
-  return getAutonomyLevelSpec(level).permissionMode;
-}
-
-export function permissionModeToAutonomyLevel(
-  mode: PermissionMode,
-  hitlProfile?: 'supervised' | 'assisted' | 'autonomous' | 'unattended-strict',
-): AutonomyLevel {
-  switch (mode) {
-    case 'plan':
-      return 'off';
-    case 'ask':
-      return 'low';
-    case 'jev-decides':
-      return hitlProfile === 'autonomous' ? 'high' : 'medium';
-    case 'just-vibes':
-      return 'max';
-    case 'yolo':
-      return 'yolo';
-    default:
-      return 'off';
-  }
-}
-
-export function parseAutonomyLevel(raw: string): AutonomyLevel | undefined {
-  const norm = raw.trim().toLowerCase().replace(/!+$/, '');
-  if (norm === 'off' || norm === 'plan' || norm === 'plan-only' || norm === '0') return 'off';
-  if (norm === 'low' || norm === 'ask' || norm === '1') return 'low';
-  if (norm === 'medium' || norm === 'med' || norm === 'jev-decides' || norm === 'jev' || norm === '2') return 'medium';
-  if (norm === 'high' || norm === 'autonomous' || norm === 'auto' || norm === '3') return 'high';
-  if (norm === 'max' || norm === 'just-vibes' || norm === '4') return 'max';
-  if (norm === 'yolo' || norm === '5') return 'yolo';
-  return undefined;
-}
 
 export const RISK_CLASSES = ['read', 'write', 'exec', 'network', 'admin'] as const;
 export const RiskClassSchema = z.enum(RISK_CLASSES);
@@ -456,6 +337,15 @@ export const APPROVAL_DETAIL_KINDS = ['command', 'files', 'input', 'permissions'
 export const ApprovalDetailKindSchema = z.enum(APPROVAL_DETAIL_KINDS);
 export type ApprovalDetailKind = z.infer<typeof ApprovalDetailKindSchema>;
 
+export const TypedAnswerSchema: z.ZodType<TypedAnswer> = z.object({
+  kind: z.enum(['number', 'integer', ...Object.keys(TEXT_FORMATS) as [TextFormat, ...TextFormat[]]]).optional(),
+  least: z.number().optional(),
+  most: z.number().optional(),
+  above: z.number().optional(),
+  below: z.number().optional(),
+  multipleOf: z.number().optional(),
+});
+
 /** A question an external program asks the user. */
 export const ApprovalQuestionSchema = z.object({
   header: z.string().optional(),
@@ -472,31 +362,6 @@ export const ApprovalQuestionSchema = z.object({
   typed: TypedAnswerSchema.optional(),
 });
 export type ApprovalQuestion = z.infer<typeof ApprovalQuestionSchema>;
-
-/** How many choices a question takes, or what is to be typed, when it says. */
-export function answerLimitText({ minSelections: min, maxSelections: max, typed }: ApprovalQuestion): string | undefined {
-  if (typed) return typedAnswerText(typed);
-  if (min !== undefined && max !== undefined) return min === max ? `Choose ${min}.` : `Choose ${min} to ${max}.`;
-  if (min !== undefined) return `Choose at least ${min}.`;
-  return max !== undefined ? `Choose at most ${max}.` : undefined;
-}
-
-/** Why an answer cannot be sent; nothing when it can. A typed answer counts as one choice. */
-export function answerProblem(
-  question: ApprovalQuestion,
-  answer: { readonly options: readonly number[]; readonly text?: string | undefined },
-): string | undefined {
-  const count = answer.options.length + (answer.text ? 1 : 0);
-  if (count === 0) return question.required === false ? undefined : 'Answer every question or decline.';
-  if (question.typed && answer.text && !isTypedAnswer(question.typed, answer.text)) return answerLimitText(question);
-  return count < (question.minSelections ?? 0) || count > (question.maxSelections ?? count)
-    ? answerLimitText(question)
-    : undefined;
-}
-
-/** What the program says before its questions; nothing when that is the first question itself. */
-export const beforeQuestions = ({ summary, questions }: Pick<ApprovalRecord, 'summary' | 'questions'>): string | undefined =>
-  (questions?.length && summary !== questions[0]!.question ? summary : undefined);
 
 /** The answer to one question: the positions of the chosen options, and typed text. */
 export const ApprovalAnswerSchema = z.object({

@@ -1,8 +1,8 @@
 /** A code or key that is there only now: its text, its picture to scan where it has one, and the ways to copy and hide it. */
 import { useEffect, useMemo } from 'react';
 import { CODE_SHOWN_MS } from '@goodvibes/client-runtime';
+import { safeCopyText } from '../lib/copy-text.ts';
 import { useHoldPage } from '../lib/page-place.ts';
-import { safeCopyText } from '../lib/safe-browser.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
 

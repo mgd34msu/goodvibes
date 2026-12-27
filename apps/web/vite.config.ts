@@ -74,9 +74,22 @@ export default defineConfig({
               name: 'start',
               priority: 20,
               tags: ['$initial'],
-              test: /[\\/](?:apps[\\/]web[\\/]src[\\/](?:app|components|lib)|packages[\\/](?:client-runtime|relay-protocol)[\\/]src)[\\/]/,
-              // Those of `contracts` come with whichever part uses them
+              test: /[\\/](?:apps[\\/]web[\\/]src[\\/](?:app|components|lib)|packages[\\/][\w-]+[\\/]src|node_modules[\\/]lucide-react)[\\/]/,
               includeDependenciesRecursively: false,
+            },
+            // The first chat needs a hundred more, most of them smaller than the request for them. Those that several pages share come together.
+            {
+              name: 'icons',
+              priority: 15,
+              minShareCount: 2,
+              test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+            },
+            {
+              name: 'shared',
+              priority: 10,
+              minShareCount: 3,
+              maxModuleSize: 4_000,
+              test: /[\\/](?:apps[\\/]web|packages[\\/][\w-]+)[\\/]src[\\/]/,
             },
           ],
         },

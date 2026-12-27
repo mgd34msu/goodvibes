@@ -1,6 +1,6 @@
 /** A text that was typed and isn't in its field any more, to be copied from here. */
 import { useState } from 'react';
-import { safeCopyText } from '../lib/safe-browser.ts';
+import { safeCopyText } from '../lib/copy-text.ts';
 
 export function TypedText({ label, text }: { readonly label: string; readonly text: string }) {
   const [said, setSaid] = useState('Copy');

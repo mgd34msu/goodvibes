@@ -5,8 +5,9 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createInitialClientState, GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord } from '@goodvibes/contracts';
 import { Archive, parseDocxDocument, parsePptxDocument, partsOf } from '@goodvibes/documents';
-import { detectDocumentKind, readDocument, type ParsedDocumentArtifact } from '../lib/document-parsers.ts';
 import { subscribeDesktopMenuEvents } from '../lib/desktop-bridge.ts';
+import { detectDocumentKind } from '../lib/document-kind.ts';
+import { readDocument, type ParsedDocumentArtifact } from '../lib/document-parsers.ts';
 import {
   createTerminalBackend,
   readTerminalTheme,

@@ -1,5 +1,6 @@
 /** What a failed reply is about, and what can be done about it: the same in every app. */
 import { failureInWords, firstChars, saysKeyIsForOther, saysKeyNotGiven, saysNoKeyYet, saysNoProvider, saysNothingFitted, saysStoppedByRules, saysToolsFailed, type MessageRecord } from '@goodvibes/contracts';
+import { aboutElsewhere } from '@goodvibes/contracts/agent-elsewhere';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
 import { endedForSignIn, endedProgram } from '@goodvibes/contracts/programs';
 
@@ -33,8 +34,9 @@ export function failedAtTheEnd(messages: readonly MessageRecord[]): MessageRecor
 }
 
 const MAX_CLASSIFY_CHARS = 8192;
-/** More than this of what a program said is only in the details. */
+/** More than this of what a program or another computer said is only in the details. */
 const MAX_SAID_CHARS = 200;
+const isLong = (said: string): boolean => said.includes('\n') || said.length > MAX_SAID_CHARS;
 const ASKS_FOR_SIGN_IN = /\b(unauthorized|refused the (?:key|sign-in)|invalid[_\s-]?api[_\s-]?key|api key not valid|authentication|not logged in|oauth|token expired|missing\b[^\n]{0,80}api[_\s-]?key)\b/;
 const REFUSED_BY_NUMBER = /\b(401|403)\b/;
 
@@ -51,6 +53,22 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
       rawDetail: text,
       canRetry: true,
       canSwitchModel: true,
+      canSignIn: false,
+    };
+  }
+
+  // Before everything about keys and models: those of this computer have nothing to do with it.
+  const elsewhere = aboutElsewhere(text);
+  if (elsewhere) {
+    const { what, more, hasFailed } = elsewhere;
+    const why = hasFailed && isLong(more) ? 'The details say why.' : /[.!?…]$/.test(more) ? more : `${more}.`;
+    return {
+      category: 'unknown',
+      title: what,
+      guidance: `${why} If you try again, it runs on this computer.`,
+      rawDetail: text,
+      canRetry: true,
+      canSwitchModel: hasFailed,
       canSignIn: false,
     };
   }
@@ -88,7 +106,7 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
     return {
       category: 'unknown',
       title: `${program} has ended`,
-      guidance: `Try again, and GoodVibes starts it again. ${said.includes('\n') || said.length > MAX_SAID_CHARS ? 'What it said last is in the details.' : said}`,
+      guidance: `Try again, and GoodVibes starts it again. ${isLong(said) ? 'What it said last is in the details.' : said}`,
       rawDetail: text,
       canRetry: true,
       canSwitchModel: true,

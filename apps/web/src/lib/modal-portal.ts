@@ -1,8 +1,19 @@
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { createPortal } from 'react-dom';
-import { hasOpenModal, modalStack, type ModalStackEntry } from './modal-stack-state.ts';
+/** What an open dialog needs. The page itself starts without it, so what is needed before the first dialog is in the two files it takes this from. */
+import { useEffect, useRef, type RefObject } from 'react';
+import {
+  canTakeFocus,
+  FOCUSABLE_SELECTOR,
+  focusDialog,
+  getTopmostEntry,
+  isElementHiddenOrInert,
+  modalStack,
+  NOTICES_ID,
+  stayInModal,
+  type ModalStackEntry,
+} from './modal-stack-state.ts';
 
-export { hasOpenModal };
+export { renderInModalPortal, useModalPortalTarget } from './body-portal.ts';
+export { hasOpenModal } from './modal-stack-state.ts';
 export type ModalLayer = 'default' | 'confirm' | 'stepup';
 
 const LAYER_PRIORITY: Record<ModalLayer, number> = {
@@ -10,21 +21,6 @@ const LAYER_PRIORITY: Record<ModalLayer, number> = {
   confirm: 1,
   stepup: 2,
 };
-
-/** The notices lie above every dialog and stay in reach while one is open: their controls come after its last one. */
-export const NOTICES_ID = 'gv-notices';
-
-export const FOCUSABLE_SELECTOR = [
-  'a[href]',
-  'area[href]',
-  'button:not([disabled])',
-  'input:not([disabled]):not([type="hidden"])',
-  'select:not([disabled])',
-  'textarea:not([disabled])',
-  'iframe',
-  '[tabindex]:not([tabindex="-1"])',
-  '[contenteditable="true"]',
-].join(', ');
 
 let modalSeq = 0;
 let listenersAttached = false;
@@ -41,55 +37,17 @@ function setElementInert(el: HTMLElement, inert: boolean): void {
   }
 }
 
-function getTopmostEntry(): ModalStackEntry | null {
-  let top: ModalStackEntry | null = null;
-  for (const entry of modalStack) {
-    if (!top || entry.priority > top.priority || (entry.priority === top.priority && entry.seq > top.seq)) {
-      top = entry;
-    }
-  }
-  return top;
-}
-
-function isElementHiddenOrInert(el: HTMLElement, boundary: HTMLElement | null): boolean {
-  let cur: HTMLElement | null = el;
-  while (cur && cur !== boundary) {
-    if (cur.hidden || cur.hasAttribute('inert') || cur.getAttribute('aria-hidden') === 'true') {
-      return true;
-    }
-    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-      try {
-        const style = window.getComputedStyle(cur);
-        if (style.display === 'none' || style.visibility === 'hidden') {
-          return true;
-        }
-      } catch {
-        // Ignore computed style failures in synthetic DOMs
-      }
-    }
-    cur = cur.parentElement;
-  }
-  return false;
-}
-
 function isFocusableHostElement(node: unknown): node is HTMLElement {
   if (!node || typeof node !== 'object') return false;
   if (typeof HTMLElement !== 'undefined') return node instanceof HTMLElement;
   return typeof (node as { focus?: unknown }).focus === 'function';
 }
 
-function canRestoreFocusTo(el: HTMLElement, boundary: HTMLElement | null): boolean {
-  if (!el.isConnected) return false;
-  if ('disabled' in el && Boolean((el as HTMLButtonElement).disabled)) return false;
-  if (typeof el.closest === 'function' && el.closest('[inert]')) return false;
-  return !isElementHiddenOrInert(el, boundary);
-}
-
 function restoreModalFocus(prev: HTMLElement | null): void {
   if (typeof document === 'undefined') return;
   const top = getTopmostEntry();
   if (!top) {
-    if (prev && canRestoreFocusTo(prev, null)) {
+    if (prev && canTakeFocus(prev)) {
       try {
         prev.focus();
       } catch {
@@ -104,7 +62,7 @@ function restoreModalFocus(prev: HTMLElement | null): void {
     && topDialog.isConnected
     && prev
     && topDialog.contains(prev)
-    && canRestoreFocusTo(prev, topDialog)
+    && canTakeFocus(prev, topDialog)
   ) {
     try {
       prev.focus();
@@ -114,30 +72,6 @@ function restoreModalFocus(prev: HTMLElement | null): void {
     }
   }
   stayInModal(top);
-}
-
-export const canTakeFocus = (el: HTMLElement): boolean => canRestoreFocusTo(el, null);
-
-/** The dialog that lies on top of the others, if one is open. */
-export const openDialog = (): HTMLElement | null => getTopmostEntry()?.getDialog() ?? null;
-
-function focusDialog(dialog: HTMLElement): void {
-  if (!dialog.hasAttribute('tabindex')) {
-    dialog.setAttribute('tabindex', '-1');
-  }
-  dialog.focus();
-}
-
-/** For a dialog that was open before: none of its controls stands under a key that is pressed now. */
-function stayInModal(entry: ModalStackEntry): void {
-  const dialog = entry.getDialog();
-  if (dialog?.isConnected && !dialog.contains(document.activeElement)) focusDialog(dialog);
-}
-
-/** Puts the focus on that dialog; its first control is one Tab away. */
-export function enterOpenDialog(): void {
-  const top = getTopmostEntry();
-  if (top) stayInModal(top);
 }
 
 function isElementFocusable(el: HTMLElement, dialog: HTMLElement): boolean {
@@ -446,23 +380,4 @@ export function useModalFocusTrap(options: {
       restoreModalFocus(previousFocusRef.current);
     };
   }, [open, backdropRef, dialogRef]);
-}
-
-/**
- * Returns `document.body` after client mount so modals escape nested stacking contexts
- * (e.g. mobile `.gv-inspector` at `z-index: 890` or view-local DOM order), while remaining
- * `null` during SSR (`renderToStaticMarkup`) where portals are unsupported.
- */
-export function useModalPortalTarget(): HTMLElement | null {
-  const [target, setTarget] = useState<HTMLElement | null>(null);
-  useEffect(() => {
-    if (typeof document !== 'undefined' && document.body) {
-      setTarget(document.body);
-    }
-  }, []);
-  return target;
-}
-
-export function renderInModalPortal(node: ReactNode, target: HTMLElement | null): ReactNode {
-  return target ? createPortal(node, target) : node;
 }

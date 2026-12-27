@@ -20,6 +20,7 @@ import {
   type EnvironmentPoolRecord,
   type ParsedRelayPairingPayload,
 } from '@goodvibes/client-runtime';
+import { ownNameBeside } from '@goodvibes/contracts';
 import { pluginMessageIn } from '@goodvibes/contracts/plugin-screen';
 import {
   ClientStore,
@@ -179,12 +180,9 @@ export interface UseClientPoolResult {
   readonly handleSignOut: () => void;
 }
 
-/** What a machine is called among the others, with its id where two have the same name. */
-function machineName(machines: readonly Machine[], envId: string): string {
-  const machine = machines.find(({ connections }) => connections.includes(envId));
-  if (!machine?.label) return envId;
-  return machines.some((one) => one !== machine && one.label === machine.label) ? `${machine.label} · ${envId}` : machine.label;
-}
+/** What a machine is called among the others. */
+const machineName = (machines: readonly Machine[], envId: string): string =>
+  machines.find(({ connections }) => connections.includes(envId))?.label ?? envId;
 
 /** In a browser the page can come from anywhere, in the desktop app it is GoodVibes itself. */
 const listMachines = (records: readonly EnvironmentPoolRecord[], activeEnvId: string): readonly Machine[] =>
@@ -1038,7 +1036,10 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const fullRelayId = `relay:${parsedRelayHost}:${relay.rendezvousId.trim()}`;
     const targetEnvId = opts?.environmentId?.trim() || fullRelayId;
     const targetRouteId = opts?.routeId?.trim() || fullRelayId;
-    const targetLabel = opts?.label?.trim() || relay.label || ANOTHER_COMPUTER;
+    const others = listMachines(poolRef.current?.listEnvironments() ?? [], activeEnvIdRef.current)
+      .filter(({ connections }) => !connections.includes(targetEnvId));
+    const ownLabel = opts?.label?.trim() || relay.label;
+    const targetLabel = ownLabel ? ownNameBeside(ownLabel, others.flatMap(({ label }) => label ?? [])) : ANOTHER_COMPUTER;
 
     setSignedOut(false);
     initialPairPendingRef.current = false;

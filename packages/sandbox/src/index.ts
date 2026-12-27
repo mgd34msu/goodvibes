@@ -46,6 +46,7 @@ export { fileAsItWas } from './file-as-it-was.ts';
 export {
   openFolder, openInPlace, openOrMakeFolder, putWholeIn, removeInPlace, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type EntryName, type HeldFolder,
 } from './held-folder.ts';
+export { filesBelow, type FileBelow } from './folder-files.ts';
 export { finishChanges, notesOnChanges, saveIn, textOnChange, whenWhole, type UnfinishedChange } from './several-names.ts';
 export { hasSeveralNames, otherNamesIn, otherNamesOf } from './other-names.ts';
 export { hasUnfinishedName, isLeftBehind, isMakerRunning, removeIfUnfinished, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
@@ -270,6 +271,7 @@ export {
   signalProcesses, stillRunning, withChildren, type SeenProcess,
 } from './processes.ts';
 export {
+  inputOf,
   keepLauncher,
   launchDetachedCommand,
   readPieces,

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-read-preview-connection"
+description = "Enables the read_preview_connection command without any pre-configured scope."
+commands.allow = ["read_preview_connection"]
+
+[[permission]]
+identifier = "deny-read-preview-connection"
+description = "Denies the read_preview_connection command without any pre-configured scope."
+commands.deny = ["read_preview_connection"]

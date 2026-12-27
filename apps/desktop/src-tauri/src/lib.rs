@@ -10,6 +10,7 @@ mod links;
 pub mod media;
 mod notifications;
 mod outside;
+pub mod preview_ports;
 pub mod preview_window;
 pub mod routes;
 mod saved_files;
@@ -89,6 +90,7 @@ use kept_dictations::{kept_dictations_blocking, Kept, KeptDictation};
 use discovery::discover_daemon_blocking;
 use files::{open_with_system, open_workspace_file_blocking, reveal_in_file_manager_blocking};
 use media::capture_desktop_screenshot_blocking;
+use preview_ports::close_ports_of;
 use preview_window::{close_preview_window_blocking, open_preview_window_blocking};
 use saved_files::{
     clear_unfinished, forget_files_of, is_a_file_arriving, note_of_files, read_note, save_piece, SavedPiece,
@@ -880,6 +882,7 @@ pub fn run() {
             if load.event() == PageLoadEvent::Started {
                 end_recording(webview.label());
                 forget_files_of(webview.label());
+                close_ports_of(webview.label());
             }
         })
         .on_window_event(|window, event| match event {
@@ -891,6 +894,7 @@ pub fn run() {
                 }
                 end_recording(window.label());
                 forget_files_of(window.label());
+                close_ports_of(window.label());
                 note_shown_hosts(window.app_handle(), |shown| {
                     shown.by_window.remove(window.label());
                     if shown.in_front.as_deref() == Some(window.label()) {
@@ -1081,6 +1085,12 @@ pub fn run() {
             open_preview_window,
             is_preview_window_open,
             close_preview_window,
+            preview_ports::open_preview_port,
+            preview_ports::next_preview_connection,
+            preview_ports::read_preview_connection,
+            preview_ports::write_preview_connection,
+            preview_ports::close_preview_connection,
+            preview_ports::close_preview_port,
             capture_desktop_screenshot,
             transcribe_desktop_speech,
             end_desktop_speech,

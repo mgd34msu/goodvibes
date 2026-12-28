@@ -14,6 +14,7 @@ import { Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
+import { WebLink } from './WebLink.tsx';
 
 const SMALL = { fontSize: 12 } as const;
 const ANYWHERE = { minWidth: 0, overflowWrap: 'anywhere' } as const;
@@ -123,7 +124,7 @@ export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenP
         {open.map((opening) => (
           <div key={opening.address} className="gv-row-between" data-row={opening.address} style={SMALL}>
             <div style={ANYWHERE}>
-              {/^https?:/.test(opening.address) ? <a href={opening.address} target="_blank" rel="noreferrer">{opening.address}</a> : opening.address}
+              {/^https?:/.test(opening.address) ? <WebLink href={opening.address}>{opening.address}</WebLink> : opening.address}
               {opening.leadsTo && <div className="gv-muted">Leads to {opening.leadsTo}</div>}
               {opening.isPublic && <div>{WORDS.isPublic}</div>}
             </div>

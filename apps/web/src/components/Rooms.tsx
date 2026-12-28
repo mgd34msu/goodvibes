@@ -213,7 +213,7 @@ function Room({ client, call, isConnected, changes, projects, drivers, onSelectS
           )}
           <Field label="Message">
             <textarea
-              className="gv-input gv-grows"
+              className="gv-input"
               rows={Math.max(2, text.split('\n', MOST_ROWS).length)}
               placeholder={agents[0] ? `@${agents[0].displayName} …` : ''}
               value={text}

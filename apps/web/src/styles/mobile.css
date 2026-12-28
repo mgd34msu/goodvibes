@@ -297,7 +297,18 @@
   .gv-dest-root { padding: 16px 14px calc(20px + env(safe-area-inset-bottom, 0px)); }
 }
 
-/* A finger finds no corner to pull a field larger with, so the field grows with its text */
+/* A finger finds no corner to pull a field larger with, so the field grows with its text. The browser then ignores its number of rows */
 @media (pointer: coarse) {
-  .gv-grows { field-sizing: content; min-height: 48px; max-height: 40dvh; }
+  textarea.gv-input {
+    field-sizing: content;
+    min-height: calc(var(--rows, 2) * 1lh + 14px * var(--pad-scale) + 2px);
+    max-height: 40dvh;
+    /* However long a word is, the field gets no wider */
+    overflow-wrap: anywhere;
+  }
+  [rows='3'] { --rows: 3; }
+  [rows='4'] { --rows: 4; }
+  [rows='6'] { --rows: 6; }
+  [rows='8'] { --rows: 8; }
+  [rows='10'] { --rows: 10; }
 }

@@ -6872,11 +6872,19 @@ describe('mod-payments', () => {
       'Subtotal: $500.00 | Order Total: $20.00',
       'Subtotal: $25.00\nPromo Discount: -$5.00\nExpress Shipping Fee: $22.00\nOrder Total: $20.00',
       'Subtotal: $500.00 | Promo Discount: -$5.00 | Order Total: $20.00',
+      'Order Total: $20.00\nShipping\nUPS Ground (3-5 days)\n$65.00',
+      'Order Total: $20.00\nFree shipping over $59.00, otherwise shipping $65.00',
+      'Order Total: $20.00\nYour total comes to $500.00',
+      'Order Total: $20.00\nThen $39.99/month',
     ]) {
       const res = await new BrowserCheckoutDriver(makeTermsEngine(higherChargeBypass), redactor, cardStore)
         .pageShowsApprovedTerms({ pageId: 'pg-h4-bypass', decision: usd20 });
       expect(res.ok, higherChargeBypass).toBe(false);
     }
+    // What a page says besides the costs of the order doesn't count against a total that fits.
+    const withOffers = 'Free shipping on orders over $59.00\nLamp\n$79.90 $20.00\nOrder Total: $20.00\nCustomers also bought\nDesk lamp\n$129.00\nYour purchase is protected up to $1,000.00';
+    expect((await new BrowserCheckoutDriver(makeTermsEngine(withOffers), redactor, cardStore)
+      .pageShowsApprovedTerms({ pageId: 'pg-offers', decision: usd20 })).ok).toBe(true);
 
     // Finding 7: Post-submit deterministic classifier prioritizes decline and 3DS/OTP over bare draft `Order #...`
     const runSubmitWithPostPage = async (postTitle: string, postBody: string) => {

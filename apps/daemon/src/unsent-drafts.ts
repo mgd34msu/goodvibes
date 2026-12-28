@@ -1,8 +1,9 @@
 /* What is written in the terminal app and not sent yet lies in the data folder, for when the app is opened again. */
-import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isOfService, type KeptOfChat } from '@goodvibes/client-runtime/deleted-chats';
-import { isProcessRunning, writeFileAtomic } from '@goodvibes/sandbox';
+import { isProcessRunning, writeFileAside } from '@goodvibes/sandbox';
 
 /** With a folder in it for each chat and each app that writes in it, called `<chat>@<process>`. */
 const BEING_WRITTEN = 'being-written';
@@ -29,13 +30,24 @@ export function draftsLeftBehind(dataDir: string, sessionId?: string): readonly 
 }
 
 /** Undefined where nothing can be read. */
-function readJson(file: string): unknown {
+function readText(file: string): string | undefined {
   try {
-    return JSON.parse(readFileSync(file, 'utf8'));
+    return readFileSync(file, 'utf8');
   } catch {
     return undefined;
   }
 }
+
+/** Undefined for what is no JSON. */
+function parsed(text: string | undefined): unknown {
+  try {
+    return text === undefined ? undefined : JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+const readJson = (file: string): unknown => parsed(readText(file));
 
 /** Whether the terminal app knows other computers, whose chats it can have written in as well. */
 function knowsOthers(dataDir: string): boolean {
@@ -46,28 +58,71 @@ function knowsOthers(dataDir: string): boolean {
   return !Array.isArray(hosts) || hosts.length > 0;
 }
 
-/**
- * The chat is deleted in this service, and what was written in it goes as well, also when no terminal app is open to do it.
- * What was written in the same chat of another service, which a backup has brought there, stays.
- */
-export function forgetDrafts(dataDir: string, sessionId: string, serviceId: string | undefined): void {
+/** How the other chats were left, or undefined when nothing is left of these. */
+function withoutChats(left: LeftChats | null | undefined, sessionIds: ReadonlySet<string>): LeftChats | undefined {
+  const all = [Object.entries(left?.folds ?? {}), Object.entries(left?.views ?? {})] as const;
+  const folds = all[0].filter(([key]) => !sessionIds.has(key.split('::', 1)[0] ?? ''));
+  const views = all[1].filter(([id]) => !sessionIds.has(id));
+  if (folds.length === all[0].length && views.length === all[1].length) return undefined;
+  return { ...left, folds: Object.fromEntries(folds), views: Object.fromEntries(views) };
+}
+
+async function forgetDrafts(dataDir: string, sessionIds: readonly string[], serviceId: string | undefined): Promise<void> {
   const hasOthers = knowsOthers(dataDir);
   const isOurs = (kept: unknown): boolean => {
     const { service } = (kept ?? {}) as Record<string, unknown>;
     return isOfService(serviceId, { service: typeof service === 'string' ? service : undefined }, hasOthers);
   };
-  for (const folder of draftsLeftBehind(dataDir, sessionId)) {
-    if (isOurs(readJson(join(folder, 'text.json')))) rmSync(folder, { recursive: true, force: true });
+  for (const folder of sessionIds.flatMap((sessionId) => draftsLeftBehind(dataDir, sessionId))) {
+    if (isOurs(readJson(join(folder, 'text.json')))) await rm(folder, { recursive: true, force: true });
   }
   const file = join(dataDir, 'worktree-folds.json');
-  const left = readJson(file) as LeftChats | null | undefined;
-  const view = left?.views?.[sessionId];
-  if (view && !isOurs(view)) return;
-  rmSync(join(dataDir, 'unsent-images', `${encodeURIComponent(sessionId)}.json`), { force: true });
-  const isKept = (key: string): boolean => key.split('::', 1)[0] !== sessionId;
-  const folds = Object.entries(left?.folds ?? {}).filter(([key]) => isKept(key));
-  const views = Object.entries(left?.views ?? {}).filter(([id]) => isKept(id));
-  if (!left || (!view && folds.length === Object.keys(left.folds ?? {}).length)) return;
-  const others = { ...left, folds: Object.fromEntries(folds), views: Object.fromEntries(views) };
-  writeFileAtomic(file, `${JSON.stringify(others, null, 2)}\n`, { mode: 0o600 });
+  const views = (readJson(file) as LeftChats | null | undefined)?.views;
+  const ours = new Set(sessionIds.filter((sessionId) => !views?.[sessionId] || isOurs(views[sessionId])));
+  for (const sessionId of ours) await rm(join(dataDir, 'unsent-images', `${encodeURIComponent(sessionId)}.json`), { force: true });
+  for (let isWritten = false; !isWritten;) {
+    const before = readText(file);
+    const others = withoutChats(parsed(before) as LeftChats | null | undefined, ours);
+    if (!others) return;
+    await writeFileAside(file, `${JSON.stringify(others, null, 2)}\n`, {
+      place: (put) => {
+        // A terminal app may have written there meanwhile. What it wrote stays.
+        if (readText(file) !== before) return;
+        put();
+        isWritten = true;
+      },
+    });
+  }
+}
+
+/**
+ * Chats are deleted in this service, and what was written in them goes as well, also when no terminal app is open to do it.
+ * What was written in the same chat of another service, which a backup has brought there, stays. Nobody waits for the drive.
+ */
+export class DraftsOfDeletedChats {
+  private readonly waiting = new Set<string>();
+  private work: Promise<void> | undefined;
+
+  constructor(private readonly dataDir: string, private readonly serviceId: string | undefined) {}
+
+  forget(sessionId: string): void {
+    this.waiting.add(sessionId);
+    this.work ??= this.forgetWaiting();
+  }
+
+  /** Ends when all of it is gone. */
+  async allForgotten(): Promise<void> {
+    await this.work;
+  }
+
+  private async forgetWaiting(): Promise<void> {
+    while (this.waiting.size > 0) {
+      const sessionIds = [...this.waiting];
+      this.waiting.clear();
+      await forgetDrafts(this.dataDir, sessionIds, this.serviceId).catch(() => {
+        // The terminal app asks at its next start which of its chats are deleted.
+      });
+    }
+    this.work = undefined;
+  }
 }

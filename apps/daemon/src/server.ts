@@ -233,7 +233,7 @@ import { TailscaleOrigins } from './tailscale-origins.ts';
 import { TellingMap } from './telling-map.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { clearUnfinishedWrites, noteWrittenFolders } from './unfinished-writes.ts';
-import { forgetDrafts } from './unsent-drafts.ts';
+import { DraftsOfDeletedChats } from './unsent-drafts.ts';
 import { Updates } from './updates.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
 import { noteVersionOfData } from './version-of-data.ts';
@@ -540,8 +540,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const sink = new EventSink(dbPath, { dataDir, serviceId, computerName: () => live.clusterService?.group.name ?? computer });
     setTrustedFolderCheck((folder) => sink.isWorkspaceTrusted(folder));
     cleanupRefs.sink = sink;
+    const draftsOfDeletedChats = new DraftsOfDeletedChats(dataDir, serviceId);
+    cleanupRefs.draftsOfDeletedChats = draftsOfDeletedChats;
     sink.subscribe(({ event }) => {
-      if (event.type === 'session.deleted') forgetDrafts(dataDir, event.sessionId, serviceId);
+      if (event.type === 'session.deleted') draftsOfDeletedChats.forget(event.sessionId);
     });
     runDaemonMigrations(sink);
     noteVersionOfData(sink.db, DAEMON_VERSION);

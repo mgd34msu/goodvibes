@@ -471,7 +471,7 @@ async function planFilters(input: GitFilterInput): Promise<PlannedFilters> {
     ownFolder ??= await PrivateFolder.make('git-filters');
     // As with the relay.
     return (before ??= `${becomePerson(one, env, ownFolder.path)}
-export GIT_CONFIG_PARAMETERS=${quote(settingsForPerson(input.safetyFlags, ''))} GIT_NO_LAZY_FETCH=1
+export GIT_CONFIG_PARAMETERS=${quote(settingsForPerson(input.safetyFlags, '', one))} GIT_NO_LAZY_FETCH=1
 export GIT_DIR=${quote(input.worktree === undefined ? gitDir : commonDir)} GIT_COMMON_DIR=${quote(makeCommonFolder(ownFolder, commonDir, input.settingsOutside?.() ?? []))}
 export GIT_WORK_TREE=${quote(worktree)}
 `);

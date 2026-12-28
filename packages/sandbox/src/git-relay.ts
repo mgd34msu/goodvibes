@@ -491,13 +491,24 @@ const handedOn = (args: readonly string[], filters: string): string => {
 
 /** Those of the safety flags that keep Git from signing in and from going the way to a server that the person has set. */
 const KEEPS_FROM_SERVERS = /^(?:(?:credential|http|protocol|remote)\.|core\.(?:askpass|gitproxy|sshcommand)=)/i;
+/**
+ * Files that come from a folder on this computer or go to one are handed over by a second Git LFS. It also looks at the repository there,
+ * and with `GIT_COMMON_DIR` it would find the one here in its place.
+ */
+const BETWEEN_FOLDERS = 'customtransfer.lfs-standalone-file';
+export const betweenFolders = [
+  [`lfs.${BETWEEN_FOLDERS}.path`, '/bin/sh'], [`lfs.${BETWEEN_FOLDERS}.args`, "-c 'unset GIT_COMMON_DIR; exec git-lfs standalone-file'"],
+] as const;
+
 /** What is handed on to the programs of the person, for `GIT_CONFIG_PARAMETERS`: they reach servers as in a terminal. */
-export const settingsForPerson = (flags: readonly string[], filters: string): string =>
-  handedOn(flags.filter((flag, i) => !KEEPS_FROM_SERVERS.test(flags[flag === '-c' ? i + 1 : i] ?? '')), filters);
+export const settingsForPerson = (flags: readonly string[], filters: string, { settings }: AsPerson): string => handedOn([
+  ...flags.filter((flag, i) => !KEEPS_FROM_SERVERS.test(flags[flag === '-c' ? i + 1 : i] ?? '')),
+  ...(settings.includes(BETWEEN_FOLDERS) ? [] : betweenFolders.flatMap(([key, value]) => ['-c', `${key}=${value}`])),
+], filters);
 
 /** Puts into `filters` what makes a program of the person run as theirs. `start` has `before` as its environment. */
 export function letRunAsPerson(filters: string, person: AsPerson, flags: readonly string[], before: Readonly<Record<string, string>>): void {
-  writeFileSync(join(filters, 'settings-person'), settingsForPerson(flags, filters), { flag: 'wx', mode: 0o600 });
+  writeFileSync(join(filters, 'settings-person'), settingsForPerson(flags, filters, person), { flag: 'wx', mode: 0o600 });
   writeFileSync(join(filters, 'person'), `${becomePerson(person, before, filters)}\n`, { flag: 'wx', mode: 0o600 });
 }
 

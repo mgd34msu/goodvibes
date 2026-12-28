@@ -15,7 +15,7 @@ import type { AsPerson } from './git-as-person.ts';
 import { boxGit, hasGitBox, shownInEveryBox, type BoxedGit, type ForGit } from './git-box.ts';
 import { everyGitSetting, inBytes, lineFor, quoted, type GitSettings } from './git-identity.ts';
 import { FILES_HOST } from './git-over-http.ts';
-import { letRunAsPerson, makeRelay, NOT_HANDED_DOWN, RELAY_FOLDER, relayProgram } from './git-relay.ts';
+import { betweenFolders, letRunAsPerson, makeRelay, NOT_HANDED_DOWN, RELAY_FOLDER, relayProgram } from './git-relay.ts';
 import { inLfsConfig, leadToServers } from './git-remotes.ts';
 import { openGitServers, type GitServers } from './git-servers.ts';
 import type { Shared } from './git-settings.ts';
@@ -221,7 +221,7 @@ function writeOwn(place: PrivateFolder, own: OwnSettings, settings: Pick<GitSett
     writeFileSync(join(place.path, name), Buffer.from(`${inTemporary(temporary)}${program}`, 'latin1'), { flag: 'wx', mode: 0o600 });
   }
   const file = join(place.makeShared('lfs-settings'), 'config');
-  const text = [`[include]\n\tpath = ${quoted(inBytes(settings.withoutPrograms))}\n`, own.text].join('');
+  const text = [`[include]\n\tpath = ${quoted(inBytes(settings.withoutPrograms))}\n`, ...betweenFolders.map(([key, value]) => lineFor(key, value)), own.text].join('');
   writeFileSync(file, Buffer.from(text, 'latin1'), { flag: 'wx', mode: 0o600 });
   return file;
 }

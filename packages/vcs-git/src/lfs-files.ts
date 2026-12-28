@@ -8,7 +8,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
 import {
-  gitSettings, hasOsContainmentBackend, makeCommonFolder, openGitServers, ownTransfers, PrivateFolder, runContained, untilSandboxIsKnown, type ContainedRunResult, type GitServersFor,
+  betweenFolders, gitSettings, hasOsContainmentBackend, makeCommonFolder, openGitServers, ownTransfers, PrivateFolder, runContained, untilSandboxIsKnown, type ContainedRunResult, type GitServersFor,
 } from '@goodvibes/sandbox';
 import { listGit, nameText, readGit } from './file-names.ts';
 import { isGitContained } from './git-runs.ts';
@@ -111,7 +111,9 @@ async function send(
     const servers = await openGitServers(gitServers);
     try {
       servers.addTo(env, { sandboxedWithBwrap: false, containmentStatus: 'active' });
-      const res = await runContained(args, { ...options, boundary: 'host-allowed', env, allowDangerousEnvKeys: Object.keys(env) });
+      const [git = '', ...rest] = args;
+      const argv = [git, ...(own ? [] : betweenFolders.flatMap(([key, value]) => ['-c', `${key}=${value}`])), ...rest];
+      const res = await runContained(argv, { ...options, boundary: 'host-allowed', env, allowDangerousEnvKeys: Object.keys(env) });
       return { ...res, newFileNotes: servers.notes(`${res.stdout}\n${res.stderr}`) };
     } finally {
       servers.end();

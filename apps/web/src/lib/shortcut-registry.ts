@@ -45,8 +45,8 @@ const OTHER_LETTER = /^(?!\p{Script=Latin})[\p{L}\p{M}]/u;
 export function keyLetter({ key, code = '', shiftKey }: Pick<ShortcutKeyInput, 'key' | 'code' | 'shiftKey'>): string {
   // The question mark of Arabic, Persian and Urdu
   if (key === '؟') return '?';
-  // The key of W writes ' on a Hebrew keyboard, and on no other
-  if (OTHER_LETTER.test(key) || (key === "'" && code === 'KeyW')) {
+  // The key of W writes ' on a Hebrew keyboard, and on no other. That of B writes two letters on an Arabic one, which some browsers don't name.
+  if (OTHER_LETTER.test(key) || key === '' || key === 'Unidentified' || (key === "'" && code === 'KeyW')) {
     if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
     if (code === 'Comma') return ',';
     if (code === 'Slash' && shiftKey) return '?';

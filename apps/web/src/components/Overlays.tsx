@@ -108,6 +108,9 @@ function fuzzyScoreWeb(query: string, text: string): number {
   return qi === q.length ? 30 : 0;
 }
 
+/** The row for more chats, among those that are named by their chat or action. */
+const MORE = 'more';
+
 export function CommandPalette(props: {
   readonly open: boolean;
   readonly onClose: () => void;
@@ -117,7 +120,8 @@ export function CommandPalette(props: {
   readonly onSelectSession: (sessionId: string) => void;
 }) {
   const [query, setQuery] = useState('');
-  const [activeIndex, setActiveIndex] = useState(0);
+  /** The row that the person has moved to, and where it stood then. */
+  const [chosen, setChosen] = useState<{ readonly id: string; readonly at: number }>();
   const found = useChatSearch(props.open ? props.client : null, query);
   const isTouch = useTouch();
   const listId = useId();
@@ -158,10 +162,17 @@ export function CommandPalette(props: {
         .map((x) => x.a)
     : [...props.actions];
   const totalItems = actionsAt + filteredActions.length;
+  const ids = [...chats.map((chat) => chat.sessionId), ...(chatsLeft > 0 ? [MORE] : []), ...filteredActions.map(({ id }) => id)];
+  // The chats come later than the actions and stand above them. In the place of the row for more of them stands the next chat then.
+  const activeIndex = Math.max(0, chosen?.id === MORE ? Math.min(chosen.at, totalItems - 1) : chosen ? ids.indexOf(chosen.id) : 0);
+  const choose = (at: number): void => {
+    const id = ids[at];
+    setChosen(id === undefined ? undefined : { id, at });
+  };
 
   useEffect(() => {
-    setActiveIndex(0);
-  }, [query, found.query, props.open]);
+    setChosen(undefined);
+  }, [query, props.open]);
 
   useEffect(() => {
     if (movedByKey.current) listRef.current?.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
@@ -189,14 +200,14 @@ export function CommandPalette(props: {
   };
   const move = (by: number): void => {
     movedByKey.current = true;
-    setActiveIndex((i) => (i + by + totalItems) % totalItems);
+    choose((activeIndex + by + totalItems) % totalItems);
   };
   // The browser says that the pointer moved also when the list was scrolled under it
   const pointedAt = (idx: number) => ({ movementX, movementY }: { readonly movementX: number; readonly movementY: number }): void => {
-    if (movementX !== 0 || movementY !== 0) setActiveIndex(idx);
+    if (movementX !== 0 || movementY !== 0) choose(idx);
   };
   const idAt = (idx: number): string | undefined => {
-    const of = chats[idx]?.sessionId ?? (idx < actionsAt ? 'more' : filteredActions[idx - actionsAt]?.id);
+    const of = ids[idx];
     return of && rowId(listId, of);
   };
   const rowAt = (idx: number) => ({

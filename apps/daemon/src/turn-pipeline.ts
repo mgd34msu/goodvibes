@@ -2132,6 +2132,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 attempt -= 1;
                 continue;
               }
+              // This conversation takes the place of the earlier one, which is where one would have asked.
+              if (earlier && !resume) leftCalls.lost(ctx.session.id, programKey(driver.id, attemptAcpAgentId), earlier);
               keepStarted = true;
               startedSession = started;
               startedPlace = place;

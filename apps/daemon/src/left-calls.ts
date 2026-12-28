@@ -7,6 +7,7 @@ import { ADDRESS_FIELD, programKey, programOfKey, type ProgramRef, type SessionR
 import {
   endedWithProgram,
   sanitizeDriverErrorText,
+  WENT_ON,
   type DriverCallResult,
   type DriverOpenCall,
   type DriverResumeState,
@@ -33,6 +34,8 @@ export class LeftCalls {
   private readonly asked = new Set<string>();
   /** Copies that are being made: they hear of what ends meanwhile. */
   private readonly inTheMaking = new Set<TellEnd>();
+  /** Calls whose rows say that they went on somewhere else, so that it isn't written again each time. */
+  private readonly wentOn = new Set<string>();
 
   constructor(private readonly daemon: DaemonContext) {}
 
@@ -44,6 +47,35 @@ export class LeftCalls {
     const told = results.map((result) => ({ callId: result.callId, copies: this.show(sessionId, program, result) }));
     store();
     for (const { callId, copies } of told) if (copies.length > 0 && !this.isToldAgain(sessionId, program, callId)) this.drop(callId, copies);
+  }
+
+  /** Nobody can be asked any more about what `left` goes on with. */
+  lost(sessionId: string, program: string, left: ReopenableConversation): void {
+    const results = this.endsOfLost(sessionId, program, left.place, left.resume.openCalls ?? []);
+    if (results.length === 0) return;
+    this.tell(sessionId, program, results, () => {
+      this.daemon.idleDriverSessions.conversations.endCalls(sessionId, program, results.map(({ callId }) => callId));
+    });
+  }
+
+  /**
+   * They have ended together with their program, and nobody can say how far they had come. In a server the user runs they go
+   * on instead: the rows say only that, and get the end after all once GoodVibes uses that server again.
+   */
+  private endsOfLost(ownerId: string, key: string, place: string | undefined, openCalls: readonly DriverOpenCall[]): readonly DriverCallResult[] {
+    const { programAccounts, programConversations } = this.daemon;
+    const program = programOfKey(key);
+    if (!program || !programAccounts.isInOwnServer(program, place)) {
+      const outcome = endedWithProgram(program ? programConversations.nameOf(program) : key);
+      return openCalls.map(({ callId }) => ({ callId, ...outcome }));
+    }
+    for (const { callId } of openCalls) {
+      const call = JSON.stringify([ownerId, key, callId]);
+      if (this.wentOn.has(call)) continue;
+      this.wentOn.add(call);
+      this.show(ownerId, key, { callId, ...WENT_ON });
+    }
+    return [];
   }
 
   /** Makes a copy of a session. What goes on in it ends in the copy as well, also while that is being made. */
@@ -145,12 +177,9 @@ export class LeftCalls {
   private async endsOf(sessionId: string, key: string, { openCalls, conversationId, ...scope }: Left): Promise<readonly DriverCallResult[]> {
     const { drivers, idleDriverSessions, programAccounts, programConversations, programSetups } = this.daemon;
     const program = programOfKey(key);
-    const ended = (): readonly DriverCallResult[] => {
-      const outcome = endedWithProgram(program ? programConversations.nameOf(program) : key);
-      return openCalls.map(({ callId }) => ({ callId, ...outcome }));
-    };
-    if (!program || !drivers.get(program.driverId)?.mayHaveAdded) return ended();
-    if (scope.isNonOwner || !hasConversation(programAccounts.conversationPlace(program), scope)) return ended();
+    const lost = (): readonly DriverCallResult[] => this.endsOfLost(sessionId, key, scope.place, openCalls);
+    if (!program || !drivers.get(program.driverId)?.mayHaveAdded) return lost();
+    if (scope.isNonOwner || !hasConversation(programAccounts.conversationPlace(program), scope)) return lost();
     const { driverId, acpAgentId } = program;
     await idleDriverSessions.ended(sessionId, driverId, acpAgentId);
     if (this.isOver() || programSetups.busy(driverId)) return [];
@@ -159,7 +188,7 @@ export class LeftCalls {
       const known = { at: Date.now() };
       return (await programConversations.readAdded(program, { sessionId, cwd: scope.cwd, left: { sessionId: conversationId, openCalls }, known }))?.results ?? [];
     } catch (err) {
-      if (this.isGone(program, err)) return ended();
+      if (this.isGone(program, err)) return lost();
       throw err;
     }
   }

@@ -344,6 +344,11 @@ export class ProgramAccounts {
     }
   }
 
+  /** Whether such a place was in a server the user runs. What a conversation has started there goes on without GoodVibes. */
+  isInOwnServer(program: ProgramRef, place: string | undefined): boolean {
+    return place !== undefined && this.folder(program) === undefined && URL.canParse(place.slice(place.lastIndexOf(' ') + 1));
+  }
+
   /** What keeps a program from working, with references into a password manager read again. */
   async problem(program: ProgramRef): Promise<string | undefined> {
     await this.readReferencesOf(program);

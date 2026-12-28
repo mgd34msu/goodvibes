@@ -3,13 +3,13 @@
  * answered is read from it, and gets its place in the session: when the session is opened, before a message goes to the
  * program, and after its reply.
  */
-import { programKey, type DriverId, type MessageRecord, type ProgramRef, type SessionRecord } from '@goodvibes/contracts';
-import { endedWithProgram, isSamePlace, orAborted, sanitizeDriverErrorText, withAdded, type AddedMessages, type AddedTurn } from '@goodvibes/driver-core';
+import { programKey, type DriverId, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
+import { isSamePlace, orAborted, sanitizeDriverErrorText, withAdded, type AddedMessages, type AddedTurn } from '@goodvibes/driver-core';
 import { mapLimit } from '@goodvibes/judgment';
 import { rest } from '@goodvibes/sandbox';
 import { withKeyedLock } from './auth-principals.ts';
 import type { ActiveDriverSessionEntry, DaemonContext } from './daemon-context.ts';
-import { hasConversation, type ReopenableConversation } from './driver-reopen.ts';
+import { hasConversation } from './driver-reopen.ts';
 import { typedContent, typedMessageId } from './own-turns.ts';
 import { programAsking } from './turn-driver.ts';
 
@@ -105,8 +105,9 @@ export class ProgramAdditions {
     const chosen = modelChoices.programOf(session);
     const left = idleDriverSessions.earlierConversation(sessionId, driverId, chosen.acpAgentId);
     if (!driver || !left || this.reading.has(sessionId)) return;
+    const lost = (): void => { leftCalls.lost(sessionId, programKey(driverId, chosen.acpAgentId), left); };
     if (!driver.mayHaveAdded || left.isNonOwner || !hasConversation(programAccounts.conversationPlace(chosen), left)) {
-      this.endLostCalls(sessionId, chosen, left);
+      lost();
       return;
     }
     const last = sink.getMessage(left.lastMessageId);
@@ -137,22 +138,10 @@ export class ProgramAdditions {
       });
     } catch (err) {
       if (!resume.openCalls?.length || !leftCalls.isGone(chosen, err)) throw err;
-      this.endLostCalls(sessionId, chosen, left);
+      lost();
     } finally {
       this.reading.delete(sessionId);
     }
-  }
-
-  /** The program has ended, its calls with it, and nobody can say how far they had come. */
-  private endLostCalls(sessionId: string, program: ProgramRef, { resume }: ReopenableConversation): void {
-    const callIds = (resume.openCalls ?? []).map(({ callId }) => callId);
-    if (callIds.length === 0) return;
-    const { idleDriverSessions, leftCalls, programConversations } = this.daemon;
-    const outcome = endedWithProgram(programConversations.nameOf(program));
-    const key = programKey(program.driverId, program.acpAgentId);
-    leftCalls.tell(sessionId, key, callIds.map((callId) => ({ callId, ...outcome })), () => {
-      idleDriverSessions.conversations.endCalls(sessionId, key, callIds);
-    });
   }
 
   /** The id of the last message the program has now; undefined when the session does not show the one it had last. */

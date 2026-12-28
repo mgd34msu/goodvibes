@@ -1127,6 +1127,7 @@ export {
   fromScriptValue,
   isLongNumber,
   longNumbersAsText,
+  numberForJson,
   parseJsonExactly,
   roundLongNumbers,
   stringifyExactly,

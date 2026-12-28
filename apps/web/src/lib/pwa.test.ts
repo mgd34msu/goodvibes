@@ -6,7 +6,6 @@ import {
   detectIosSafari,
   type BeforeInstallPromptEvent,
   type PwaServiceWorkerContainerLike,
-  type PwaServiceWorkerRegistrationLike,
 } from './pwa.ts';
 
 const page = (script: string): string => `<head><script type="module" crossorigin src="/gv/assets/${script}"></script></head>`;
@@ -149,113 +148,51 @@ describe('PWA lifecycle controller & web manifest contract', () => {
     expect(desktopCtrl.getState().swState).toBe('unsupported');
   });
 
-  test('a page of an earlier build is out of date although the Service Worker is the same', async () => {
+  test('a page is out of date when another build is served, not when there is another Service Worker', async () => {
+    const onUpdateFound = new Set<() => void>();
+    const anotherWorkerComes = async (): Promise<void> => {
+      for (const listener of onUpdateFound) listener();
+      await flushMicrotasks();
+    };
+    let served = 'index-one.js';
+    let reloadCount = 0;
     const ctrl = createPwaController({
       isDesktop: () => false,
       getBasePath: () => '/gv',
-      serviceWorker: null,
-      getOpenPage: () => page('index-one.js'),
-      loadStartPage: async () => page('index-two.js'),
-    });
-    expect(await ctrl.checkForUpdate()).toBe(true);
-    expect(ctrl.getState().updateAvailable).toBe(true);
-  });
-
-  test('detects waiting/updatefound Service Worker, posts SKIP_WAITING on applyUpdate, and reloads once on controllerchange', async () => {
-    const swListeners = new Map<string, Set<() => void>>();
-    const regListeners = new Map<string, Set<() => void>>();
-    const installingListeners = new Set<() => void>();
-    const postedToWaiting: unknown[] = [];
-    let reloadCount = 0;
-    let updateCalls = 0;
-
-    const installingWorker = {
-      state: 'installing',
-      addEventListener: (_type: string, fn: () => void) => {
-        installingListeners.add(fn);
-      },
-    };
-    const waitingWorker = {
-      postMessage: (msg: unknown) => {
-        postedToWaiting.push(msg);
-      },
-    };
-    let currentWaiting: { postMessage: (msg: unknown) => void } | null = null;
-
-    const reg: PwaServiceWorkerRegistrationLike = {
-      scope: 'https://gv.example/',
-      get waiting() {
-        return currentWaiting;
-      },
-      installing: installingWorker,
-      update: async () => {
-        updateCalls += 1;
-      },
-      addEventListener: (type, fn) => {
-        let set = regListeners.get(type);
-        if (!set) {
-          set = new Set();
-          regListeners.set(type, set);
-        }
-        set.add(fn);
-      },
-    };
-
-    const swContainer: PwaServiceWorkerContainerLike = {
-      controller: { scriptURL: 'https://gv.example/sw.js' },
-      register: async () => reg,
-      addEventListener: (type, fn) => {
-        let set = swListeners.get(type);
-        if (!set) {
-          set = new Set();
-          swListeners.set(type, set);
-        }
-        set.add(fn);
-      },
-      removeEventListener: (type, fn) => {
-        swListeners.get(type)?.delete(fn);
-      },
-    };
-
-    const ctrl = createPwaController({
-      isDesktop: () => false,
-      getBasePath: () => '',
       protocol: 'https:',
-      serviceWorker: swContainer,
-      readyState: 'complete',
-      reload: () => {
-        reloadCount += 1;
+      serviceWorker: {
+        controller: { scriptURL: 'https://gv.example/gv/sw.js' },
+        register: async () => ({
+          scope: 'https://gv.example/gv/',
+          update: async () => {},
+          addEventListener: (_type: string, listener: () => void) => { onUpdateFound.add(listener); },
+        }),
       },
+      readyState: 'complete',
+      reload: () => { reloadCount += 1; },
       addWindowListener: () => {},
       removeWindowListener: () => {},
       getOpenPage: () => page('index-one.js'),
-      loadStartPage: async () => page('index-one.js'),
+      loadStartPage: async () => page(served),
     });
-
     ctrl.init();
     await flushMicrotasks();
-    expect(ctrl.getState().swState).toBe('active');
+
+    await anotherWorkerComes();
     expect(ctrl.getState().updateAvailable).toBe(false);
 
-    expect(await ctrl.checkForUpdate()).toBe(false);
-    expect(updateCalls).toBe(1);
-
-    // Simulate updatefound -> installing -> installed with active controller
-    for (const fn of regListeners.get('updatefound') ?? []) fn();
-    installingWorker.state = 'installed';
-    currentWaiting = waitingWorker;
-    for (const fn of installingListeners) fn();
-
-    expect(ctrl.getState().swState).toBe('update-ready');
+    served = 'index-two.js';
+    await anotherWorkerComes();
     expect(ctrl.getState().updateAvailable).toBe(true);
 
-    ctrl.applyUpdate();
-    expect(postedToWaiting).toEqual([{ type: 'SKIP_WAITING' }]);
-    expect(reloadCount).toBe(0);
+    // The version before has come back
+    served = 'index-one.js';
+    expect(await ctrl.checkForUpdate()).toBe(false);
+    expect(ctrl.getState().updateAvailable).toBe(false);
 
-    // Controller change triggers a single reload (never looping)
-    for (const fn of swListeners.get('controllerchange') ?? []) fn();
-    for (const fn of swListeners.get('controllerchange') ?? []) fn();
+    served = 'index-two.js';
+    expect(await ctrl.checkForUpdate()).toBe(true);
+    await ctrl.applyUpdate();
     expect(reloadCount).toBe(1);
     ctrl.dispose();
   });

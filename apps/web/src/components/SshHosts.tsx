@@ -114,6 +114,8 @@ export function SshHosts({ client, isConnected, hosts, own, heading, onHosts, on
     setRuns([]);
   });
   useEffect(() => (isConnected ? followSshRuns(client, setRuns, tellError) : undefined), [client, isConnected]);
+  // It can have been removed elsewhere while it is asked about here
+  useOnChange([hosts], () => setRemoving((asked) => (hosts.some(({ id }) => id === asked) ? asked : undefined)));
   // It can have been changed in another window
   useLayoutEffect(() => setChanging((shown) => shown && (hosts.find(({ id }) => id === shown.id) ?? shown)), [hosts]);
 

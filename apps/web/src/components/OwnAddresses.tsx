@@ -9,6 +9,7 @@ import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/re
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { ScreenPart } from '../lib/use-client-calls.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -38,6 +39,8 @@ export function OwnAddresses({ client, call, isConnected, changes, onNotify }: S
     return true;
   }, why);
   useReadingByItself(client, isConnected, changes, read);
+  // It can have been removed elsewhere while it is asked about here
+  useOnChange([addresses], () => setRemoving((now) => (addresses.some(({ address }) => address === now) ? now : undefined)));
 
   const add = (): Promise<boolean> => act(async () => {
     const emptied = emptiedSince();

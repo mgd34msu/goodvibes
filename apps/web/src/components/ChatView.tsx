@@ -1520,7 +1520,7 @@ export function ChatView(props: {
               <span className="gv-muted" style={{ fontSize: 12 }}>
                 {searchMatches.length > 0
                   ? `${(searchCursor % searchMatches.length) + 1}/${searchMatches.length}`
-                  : isSearching && history.isLoading ? '' : '0 matches'}
+                  : isSearching && !history.isLoading && '0 matches'}
                 {isSearching && history.isLoading && ' Searching earlier messages…'}
                 {isSearchCut && '. Earlier messages were not searched.'}
               </span>

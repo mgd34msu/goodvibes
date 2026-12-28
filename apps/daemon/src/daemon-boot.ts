@@ -714,7 +714,8 @@ export function createDaemonDrivers(deps: {
       secretResolverAsync: (k) => secrets.resolveRefAsync(k),
       outsideKey: (k) => secrets.outsideKey(k),
       saveSecrets: (changes) => { secrets.setAll(changes); },
-      secretValuesProvider,
+      // Why a server of one's own did not answer names its address.
+      secretValuesProvider: () => secrets.withoutServers(secretValuesProvider()),
       requireOsContainment: () => policy.requiresOsContainment(),
       isSandboxOff: () => sink.getSetting<unknown>('safety.sandbox', true) === false,
       permissionModeOf,

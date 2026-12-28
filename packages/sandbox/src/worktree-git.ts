@@ -375,10 +375,13 @@ function namedFilesOf(own: string): string | null | undefined {
   return files;
 }
 
-/** The Git folder of a submodule, if a command may write to it: its files lie where the command may write as well. */
+/**
+ * The Git folder of a submodule, if a command may write to it: its files lie where the command may write as well. If their folder is
+ * gone, Git makes it again.
+ */
 function submodule(own: string, files: string | null, isWritable: (files: string) => boolean): GitFolder | null {
   if (files === null || !isWritable(files)) return null;
-  const top = realpathSync(files);
+  const top = resolveRealOrParent(files);
   const closed = isWritable(top) && isGitFolder(own) ? fixedParts(own, own) : null;
   return closed && { path: own, top, writable: true, ...closed, missing: [join(own, 'commondir')], onTheWay: [], isInFixed: true };
 }
@@ -469,16 +472,17 @@ export function hasChanged({ path, stamp }: SubmoduleThen): boolean {
 /** The Git folders of the submodules, and of theirs, that a command may write to. */
 function submodulesOf(project: string, isWritable: (files: string) => boolean): readonly Submodule[] {
   const found: Submodule[] = [];
-  const realPath = remembered((folder: string): string => realpathSync(folder));
+  const realPath = remembered((folder: string): string => resolveRealOrParent(folder));
   /** Null if the command can't write to its files, or it can't be let in. */
   const ofCommand = (own: string, files: string, known: KnownSubmodule): Submodule | null => {
-    const [above, isFolder] = [realPath(dirname(files)), lstatSync(files).isDirectory()];
-    if (!isFolder || known.found?.above !== above) {
-      known.found = { above, git: describeSubmodule(project, own, realpathSync(files), known) };
+    const above = realPath(dirname(files));
+    const isLink = lstatSync(files, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+    if (isLink || known.found?.above !== above) {
+      known.found = { above, git: describeSubmodule(project, own, isLink ? resolveRealOrParent(files) : join(above, basename(files)), known) };
     }
     const { git } = known.found;
     // A link can lead somewhere else the next time, and what was missing may be there then.
-    if (!isFolder || !git) known.found = undefined;
+    if (isLink || !git) known.found = undefined;
     return git && (git.top === files || isWritable(git.top)) ? git : null;
   };
   const look = (folder: string): void => {

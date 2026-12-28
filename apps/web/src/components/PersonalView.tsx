@@ -11,6 +11,7 @@ import {
   loadOwnerNotes,
   NEW_ADDRESS,
   NEW_LIMIT,
+  otherClockText,
   PurchaseList,
   purchaseActions,
   purchaseAmount,
@@ -25,6 +26,7 @@ import {
   type EventDraft,
   type GoodVibesClient,
   type LimitDraft,
+  type OwnerDetails,
   type OwnerNote,
   type PurchaseAnswer,
   type PurchasePage,
@@ -153,7 +155,7 @@ export function PersonalView(props: {
   const [ownerTz, setOwnerTz] = useTyped('ownerTz', '');
   const zonesId = useId();
   /** The profile as stored, so that saving sends only what was changed in the fields. */
-  const [storedOwner, setStoredOwner] = useState<{ displayName?: string; email?: string; timezone?: string }>({});
+  const [storedOwner, setStoredOwner] = useState<OwnerDetails>({});
   const storedOwnerRef = useRef(storedOwner);
   storedOwnerRef.current = storedOwner;
   /** A field with unsaved text in it keeps that text, for example when the connection comes back. */
@@ -164,6 +166,7 @@ export function PersonalView(props: {
     setOwnerTz((typed) => (typed.trim() === (known.timezone ?? '') ? (next.timezone ?? '') : typed));
     setStoredOwner(next);
   };
+  const otherClock = ownerTz.trim() === storedOwner.timezone ? otherClockText(storedOwner) : undefined;
   const changedOwner: typeof storedOwner = {
     ...(ownerName.trim() !== (storedOwner.displayName ?? '') ? { displayName: ownerName.trim() } : {}),
     ...(ownerEmail.trim() !== (storedOwner.email ?? '') ? { email: ownerEmail.trim() } : {}),
@@ -829,6 +832,7 @@ export function PersonalView(props: {
                 <input className="gv-input" placeholder="Email" value={ownerEmail} onChange={(e) => setOwnerEmail(e.target.value)} />
                 <input className="gv-input" placeholder="Time zone, such as Europe/Berlin" list={zonesId} value={ownerTz} onChange={(e) => setOwnerTz(e.target.value)} />
                 <datalist id={zonesId}>{Intl.supportedValuesOf('timeZone').map((zone) => <option key={zone} value={zone} />)}</datalist>
+                {otherClock && <div className="gv-muted" style={{ fontSize: 12 }} role="status">{otherClock}</div>}
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"

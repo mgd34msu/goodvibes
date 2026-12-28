@@ -76,7 +76,7 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
   // They may have been switched on elsewhere, and their page finds out by itself.
   useEffect(() => {
     if (state.connection === 'connected') setSchedulesOff(false);
-  }, [tab, state.connection]);
+  }, [tab, state.connection, state.listChanges?.modules]);
 
   const part = { client, call: callWithStepUp, isConnected: state.connection === 'connected', onNotify };
   const { projects } = state;
@@ -122,6 +122,8 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
         <RemoteAccess
           {...part}
           changes={state.listChanges?.devices}
+          passkeyChanges={state.listChanges?.passkeys}
+          relayChanges={state.listChanges?.relay}
           addressChanges={state.listChanges?.allowedOrigins}
           accessKeyChanges={state.listChanges?.accessKeys}
           savedKeyChanges={state.listChanges?.savedKeys}
@@ -132,6 +134,7 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
         <PhoneNodeView
           {...part}
           changes={state.listChanges?.devices}
+          passkeyChanges={state.listChanges?.passkeys}
           executor={phoneExecutor}
           isPrimaryHost={connections.activeEnvironmentId === undefined || connections.activeEnvironmentId === 'default'}
         />

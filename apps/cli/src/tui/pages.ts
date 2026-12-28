@@ -4,12 +4,14 @@
  */
 import { loadsByItself, type ClientRuntimeState, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
+import { isSwitchedOn, switchedOffText } from '@goodvibes/contracts/failed-modules';
 import { SAID_ELSEWHERE_MS, sayBelowChat } from './below-chat.ts';
 import { ComposerBuffer } from './composer.ts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
 import { doneNotice, failedNotice, failure, saysAway } from './modals/notice.ts';
 import { pageScroll, type PageEditorView, type PageRow, type PageView } from './modals/pages.ts';
 import { JUST_SHOWN_MS } from './one-press.ts';
+import { switchedOff } from './page-parts.ts';
 import type { TuiSessionState } from './tui-state.ts';
 import { cursorIn, keyInText, onOneLine, pressedInLine, typedInLine } from './typed-line.ts';
 import { deleteLastCodePoint } from './width.ts';
@@ -389,7 +391,10 @@ const CHANGES = {
   machines: ({ listChanges }: ClientRuntimeState) => listChanges?.['machines'],
   linkedComputers: ({ listChanges }: ClientRuntimeState) => listChanges?.['linkedComputers'],
   devices: ({ listChanges }: ClientRuntimeState) => listChanges?.['devices'],
+  passkeys: ({ listChanges }: ClientRuntimeState) => listChanges?.['passkeys'],
+  relay: ({ listChanges }: ClientRuntimeState) => listChanges?.['relay'],
   accessKeys: ({ listChanges }: ClientRuntimeState) => listChanges?.['accessKeys'],
+  savedKeys: ({ listChanges }: ClientRuntimeState) => listChanges?.['savedKeys'],
   allowedOrigins: ({ listChanges }: ClientRuntimeState) => listChanges?.['allowedOrigins'],
   sshHosts: ({ listChanges }: ClientRuntimeState) => listChanges?.['sshHosts'],
   triggers: ({ listChanges }: ClientRuntimeState) => listChanges?.['triggers'],
@@ -418,8 +423,17 @@ export interface PagesModal {
   click(hitId: string): void;
   /** Esc: out of what is typed in, then a page back. */
   escape(): void;
-  /** Something of this kind has changed in the service; without a kind it may be anything, after the service was away. */
+  /**
+   * Something of this kind has changed in the service. Without a kind it may be anything: the service was away, or a module
+   * was switched on or off.
+   */
   onChanges(kind?: ChangeKind): void;
+  /** Notes that this screen asks something of a module. */
+  asks(moduleId: string): void;
+  /** Notes that the module has answered, so it is on. */
+  answeredBy(moduleId: string): void;
+  /** Looks which of the modules this screen has asked are switched off by now. */
+  followModules(): Promise<void>;
   /** Takes back that the service can't be reached. */
   forgetAway(): void;
 }
@@ -428,8 +442,11 @@ export interface PagesModal {
 export function tellPages(tui: TuiSessionState, wasAway: boolean, now: ClientRuntimeState, before: ClientRuntimeState): void {
   const open = tui.activeWorkspaceModal;
   if (open?.kind !== 'pages') return;
-  if (wasAway) open.onChanges();
-  else for (const kind of CHANGE_KINDS) if (CHANGES[kind](now) !== CHANGES[kind](before)) open.onChanges(kind);
+  if (wasAway || now.listChanges?.modules !== before.listChanges?.modules) {
+    open.onChanges();
+    // Without an answer the page says itself what it could not load.
+    open.followModules().catch(() => {});
+  } else for (const kind of CHANGE_KINDS) if (CHANGES[kind](now) !== CHANGES[kind](before)) open.onChanges(kind);
 }
 
 /** Whether nothing else takes the notice back once the connection is there again. What could not be loaded says so until it is. */
@@ -460,12 +477,54 @@ export interface Field {
 /** What such a screen has in common with the others: only its pages and where it leads back to are its own. */
 export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<Page, unknown>> implements PagesModal {
   readonly kind = 'pages';
+  private readonly openedAt = Date.now();
 
   constructor(tui: TuiSessionState, renderNow: () => void, first: Page) {
     super(tui, renderNow, { path: [{ page: first, selectedIndex: 0 }], selectedIndex: 0, search: '' });
   }
 
   protected abstract view(page: Page): View<unknown>;
+
+  /** The modules this screen has asked something, each with its name when it was switched off since. */
+  private readonly modules = new Map<string, string | undefined>();
+  private lookedAtModules = 0;
+
+  asks(moduleId: string): void {
+    if (!this.modules.has(moduleId)) this.modules.set(moduleId, undefined);
+  }
+
+  answeredBy(moduleId: string): void {
+    this.modules.set(moduleId, undefined);
+  }
+
+  async followModules(): Promise<void> {
+    if (this.modules.size === 0) return;
+    const turn = ++this.lookedAtModules;
+    const { modules } = await this.call('modules.list', {}) as { readonly modules: ReadonlyArray<{ id: string; name: string; enabled: boolean; bootError?: string }> };
+    if (turn !== this.lookedAtModules) return;
+    for (const listed of modules) {
+      if (this.modules.has(listed.id)) this.modules.set(listed.id, isSwitchedOn(listed) ? undefined : listed.name);
+    }
+    if (!this.isOver()) this.renderNow();
+  }
+
+  /** Whether a page shows something of a module. */
+  protected isOf(_moduleId: string, _page: Page): boolean {
+    return true;
+  }
+
+  /** What stands on a page now. When its module was switched off elsewhere, it is that; a line that is being typed in stays. */
+  private viewNow(page: Page): View<unknown> {
+    const off = this.screen.editor ? undefined : [...this.modules].find(([moduleId, name]) => name !== undefined && this.isOf(moduleId, page));
+    if (!off) return this.view(page);
+    const [moduleId, name = moduleId] = off;
+    return switchedOff(switchedOffText({ name }), () => this.work('Switching it on', async () => {
+      await this.call('modules.setEnabled', { moduleId, enabled: true });
+      this.answeredBy(moduleId);
+      this.onChanges();
+      return `The module "${name}" is switched on`;
+    }));
+  }
 
   /** Runs after a key has selected another row. */
   protected selected(_page: Page, _index: number): void {}
@@ -474,6 +533,9 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   protected isFilledIn(_page: Page): boolean {
     return false;
   }
+
+  /** The person has said twice that this is to be dropped. For a page that can be opened again while its screen is there. */
+  protected drop(_page: Page): void {}
 
   onChanges(_kind?: ChangeKind): void {}
 
@@ -571,14 +633,20 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   }
 
   onScreen(): PagesOnScreen {
-    return pagesOnScreen(this.screen, this.view(this.page));
+    return pagesOnScreen(this.screen, this.sayingAwaited(this.viewNow(this.page)));
+  }
+
+  /** What has not come yet may wait for the person, such as for 1Password to be unlocked. That says more than that it is loading. */
+  private sayingAwaited(view: View<unknown>): View<unknown> {
+    const awaits = this.client.getState().waitingCalls?.find((call) => call.awaits !== undefined && call.since >= this.openedAt)?.awaits;
+    return awaits === undefined ? view : { ...view, lines: view.lines.map((line) => (line.text === 'Loading…' ? { ...line, text: awaits } : line)) };
   }
 
   press(ev: ModalKeyEvent, nav: ModalNav): void {
     const { page } = this;
     this.isDropping = false;
     const { selectedIndex: before, search } = this.screen;
-    if (!pressOnPage(this.screen, () => this.view(this.page), this, ev, nav)) return;
+    if (!pressOnPage(this.screen, () => this.viewNow(this.page), this, ev, nav)) return;
     const hasMoved = this.page === page && this.screen.selectedIndex !== before;
     if (hasMoved || this.screen.search !== search) this.isTouched = true;
     if (hasMoved) this.selected(page, this.screen.selectedIndex);
@@ -586,7 +654,7 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   }
 
   type(text: string): void {
-    if (!typeOnPage(this.screen, text, this.view(this.page).search !== undefined)) return;
+    if (!typeOnPage(this.screen, text, this.viewNow(this.page).search !== undefined)) return;
     if (this.screen.search) this.isTouched = true;
     this.renderNow();
   }
@@ -605,6 +673,7 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
       this.isDropping = true;
       this.say('Esc again drops what you filled in.');
     } else {
+      if (this.isDropping) this.drop(this.page);
       this.isDropping = false;
       this.back();
     }

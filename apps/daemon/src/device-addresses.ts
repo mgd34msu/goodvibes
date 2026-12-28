@@ -11,7 +11,7 @@ type Known = Pick<DaemonContext, 'sink' | 'live' | 'host' | 'managedPolicy' | 't
 /** Those with https:// first, and among them what opens from everywhere. None when only this computer can open it. */
 async function addressesForDevices({ sink, live, host, managedPolicy, tailscaleOrigins, getBoundPort }: Known): Promise<string[]> {
   if (managedPolicy?.limits?.allowRemoteAccess === false) return [];
-  await tailscaleOrigins?.look();
+  await tailscaleOrigins?.look({ isAnew: true });
   const cloudflare = live.cloudflareService?.manager;
   const name = cloudflare?.connector.status().state === 'connected' ? cloudflare.nameInUse() : undefined;
   const isForPeople = (address: string): boolean => {

@@ -248,6 +248,7 @@ export type WorkspaceModalKind =
   | 'effort'
   | 'speech-language'
   | 'speech'
+  | 'keys'
   | 'setup'
   | 'settings'
   | 'autonomy'

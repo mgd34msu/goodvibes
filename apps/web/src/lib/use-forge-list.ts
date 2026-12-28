@@ -1,8 +1,8 @@
 import { useMemo, useSyncExternalStore } from 'react';
 import { whyNotLoaded, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { eachListPage, type ListPage } from '@goodvibes/contracts/paged-list';
-import { isPasskeyMissing, type Asker } from './asking-in-turn.ts';
-import { readingAfter, type Reading, type WhyRead } from './readings.ts';
+import { isPasskeyMissing, sayingAwaited, type Asker } from './asking-in-turn.ts';
+import { readingAfter, readingWhile, type Reading, type WhyRead } from './readings.ts';
 import { unwrapStepUpRawClient } from './step-up-rpc.ts';
 
 interface ShownForgeList<T> {
@@ -74,9 +74,15 @@ class PagesOfForge<T> {
     const { isByPerson = false, isChanged = false } = why;
     this.turn += 1;
     const { turn } = this;
-    const quiet = unwrapStepUpRawClient(this.client);
+    const saying = (caller: Asker): Asker => sayingAwaited(caller, (awaits) => {
+      if (turn !== this.turn) return;
+      const { isLoaded, reading } = this.shown;
+      const now = readingWhile(reading, awaits);
+      this.set({ isLoading: !isLoaded && now === undefined, reading: now });
+    });
+    const quiet = saying(unwrapStepUpRawClient(this.client));
     const earlier = this.shown.items;
-    let from: Asker = isByPerson ? asker : quiet;
+    let from: Asker = isByPerson ? saying(asker) : quiet;
     const pages = eachListPage(async (cursor) => {
       for (;;) {
         try {
@@ -87,7 +93,7 @@ class PagesOfForge<T> {
           this.set({ rest: isWaiting ? 'waits' : 'failed', problem: isWaiting ? undefined : whyNotLoaded(err) });
           await new Promise<void>((resolve) => { this.next = resolve; });
           this.set({ rest: 'loading' });
-          from = this.client;
+          from = saying(this.client);
         }
       }
     }, this.idOf);

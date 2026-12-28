@@ -555,6 +555,21 @@ pre.gv-reply-note {
   box-shadow: 0 0 0 1px var(--accent);
 }
 
+/* Nobody sees it, unless the service takes long to make the chat. */
+.gv-type-ahead {
+  position: fixed;
+  z-index: 950;
+  left: 50%;
+  bottom: 16px;
+  width: min(var(--reading-width), calc(100vw - 24px));
+  transform: translateX(-50%);
+  resize: none;
+  opacity: 0;
+  pointer-events: none;
+  animation: gv-type-ahead 0.1s 0.8s forwards;
+}
+@keyframes gv-type-ahead { to { opacity: 1; pointer-events: auto; } }
+
 /* It grows with what is written, as far as the buttons below it stay on the page */
 .gv-composer textarea {
   width: 100%;

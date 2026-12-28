@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { isUnknownMethod } from '@goodvibes/client-runtime';
 import { RefusedThereError } from '@goodvibes/client-runtime/other-service';
 import { noSuchChat, StoppedError, whyNotIdle, type RpcCall } from '@goodvibes/contracts';
-import { removeTree, writeFileAtomic } from '@goodvibes/sandbox';
+import { removeTree, writeFileAside } from '@goodvibes/sandbox';
 import { commitsToCompare, MissingCommitsError, packHandoffRepository, type PackedHandoffRepository } from '@goodvibes/vcs-git';
 import { withKeyedLock } from './auth-principals.ts';
 import { foldersToWrite, MOVE_NOTE, writeChat, type WrittenChat } from './chat-file.ts';
@@ -226,7 +226,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
       if (sha256 !== undefined) {
         await rename(outFile, pathOf({ sha256, sizeBytes }));
         const histories: KeptHistories = { ...await keptHistories(folder), [dir]: { base: [...new Set([...base, ...known ?? []])], bundles: all } };
-        writeFileAtomic(historiesFile(folder), JSON.stringify(histories), { mode: 0o600 });
+        await writeFileAside(historiesFile(folder), JSON.stringify(histories));
       }
       return { packed, bundles: all.map((bundle) => ({ sha256: bundle.sha256, sizeBytes: bundle.sizeBytes, path: pathOf(bundle) })) };
     };

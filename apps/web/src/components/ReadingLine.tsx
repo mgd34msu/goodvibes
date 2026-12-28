@@ -31,10 +31,10 @@ export function ReadingLine({ reading, what, onLoad }: {
   readonly onLoad?: (() => void) | undefined;
 }) {
   const isAway = useIsServiceAway();
-  if (reading === undefined) {
-    return isAway
+  if (reading === undefined || reading.awaits !== undefined) {
+    return isAway && !reading?.isShown
       ? <div role="alert" style={WARNING}>{what} could not be loaded: {whyNotLoaded(new NotReachedError())}</div>
-      : <div className="gv-muted" role="status" style={LINE}>Loading…</div>;
+      : <div className={reading ? undefined : 'gv-muted'} role="status" style={LINE}>{reading?.awaits ?? 'Loading…'}</div>;
   }
   // No error: most pages offer to switch it on in the place of all this.
   if (reading.isOff) {

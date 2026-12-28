@@ -1540,18 +1540,21 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   };
 
   const wireTurnExecutor = (): void => {
-    /** Another program or folder was chosen before the one for this reply had started. */
-    class ChosenAnew extends Error {}
+    /**
+     * No program has the message yet, and it goes to another one: a program or folder was chosen before the one for this
+     * reply had started, or the program that was running has ended.
+     */
+    class BegunAnew extends Error {}
     /** What a reply has before its program starts, and does not get a second time when another one starts in its place. */
-    interface Prepared { recall?: string; checkpointOf?: string }
+    interface Prepared { recall?: string; checkpointOf?: string; notesOnFiles: number }
     // Wire SessionEngine's TurnExecutor to the unified AgentDriver pipeline
     engine.setTurnExecutor((ctx) => workForSession(ctx.session.id, async () => {
-      const prepared: Prepared = {};
+      const prepared: Prepared = { notesOnFiles: 0 };
       for (let current = ctx; ;) {
         try {
           return await answer(current, prepared);
         } catch (err) {
-          const session = err instanceof ChosenAnew ? sink.getSession(ctx.session.id) : undefined;
+          const session = err instanceof BegunAnew ? sink.getSession(ctx.session.id) : undefined;
           if (!session) throw err;
           current = { ...ctx, session, options: session.options };
         }
@@ -1819,6 +1822,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           await doneOrAborted(Promise.resolve(change).finally(() => { isOver = true; }), ctx.signal);
           if (!isOver) void idleDriverSessions.close(ctx.session.id, entry);
         };
+        /** One that was closed or has ended meanwhile is no reason to fail: another one starts, as everything is set now. */
+        const isStillThere = (entry: ActiveDriverSessionEntry): boolean =>
+          activeDriverSessions.get(ctx.session.id) === entry && entry.session.isAlive?.() !== false;
         const entryAtStart = cached;
         const wantsSuggestion = driver.id === 'native' ? undefined : nextMessages.wantedAfter(ctx);
         let reusedCached = goesOn !== undefined && cached === goesOn;
@@ -1842,9 +1848,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 candidate.options = chosen.options;
               }
             } catch (err) {
-              if (activeDriverSessions.get(ctx.session.id) === candidate) {
-                throw err;
-              }
+              if (isStillThere(candidate)) throw err;
               updateFailedWhileEvicted = true;
             }
           }
@@ -1874,9 +1878,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 candidate.reasoningEffort = reasoning;
                 candidate.options = chosen.options;
               } catch (err) {
-                if (activeDriverSessions.get(ctx.session.id) === candidate) {
-                  throw err;
-                }
+                if (isStillThere(candidate)) throw err;
                 updateFailedWhileEvicted = true;
               }
             }
@@ -2105,7 +2107,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 || (driver.id === 'native' && liveSessAfterStart.driverId !== ctx.session.driverId)
               ) {
                 turnSpanStatus = undefined;
-                throw new ChosenAnew();
+                throw new BegunAnew();
               }
               const latest = await readLiveSessionSecurity();
               const boundaryChanged =
@@ -2548,13 +2550,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             const note = modelChoices.leaveOut(ctx.session.id, ctx.session.model, refused, why);
             if (note) sayNote(`options-refused-${ctx.turnId}-${refused.map(({ id }) => id).join('-')}`, note);
           };
-          let notesOnFiles = 0;
           const pages = new PagesOfTurn(daemon.mcpClients, sink, { sessionId: ctx.session.id, turnId: ctx.turnId });
           // GoodVibes' own agent says itself what its calls brought.
           if (driver.id !== 'native') callsToServers = daemon.execution?.mcpGateway.beginReply(ctx.session.id, ctx.turnId);
           const turnCallbacks: NativeDriverTurnCallbacks = {
             ...(attachments.length > 0 ? { attachments } : {}),
-            onNote: (note) => sayNote(`files-${ctx.turnId}-${++notesOnFiles}`, note),
+            onNote: (note) => sayNote(`files-${ctx.turnId}-${++prepared.notesOnFiles}`, note),
             userMessageId: ctx.userMessageId,
             assistantMessageId: ctx.assistantMessageId,
             ...(driver.id === 'native' ? {
@@ -2735,7 +2736,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             onApprovalDetailed: evaluateTurnApproval,
           };
           if (lost.length > 0) leaveOut(lost, 'does not have');
-          for (const note of [...notesOnChanges(), ...tools.notes.splice(0)]) sayNote(`files-${ctx.turnId}-${++notesOnFiles}`, note);
+          for (const note of [...notesOnChanges(), ...tools.notes.splice(0)]) sayNote(`files-${ctx.turnId}-${++prepared.notesOnFiles}`, note);
           const wanted = driver.id === 'native' ? undefined : daemon.askedReplies.get(ctx.userMessageId);
           // What one of its own commands says has a form of its own.
           const asked = wanted && isOwnCommand ? { ...wanted, wishes: { ...wanted.wishes, form: undefined } } : wanted;
@@ -2754,7 +2755,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               (err: unknown) => {
                 endRetry('error');
                 if (compactionRow?.status === 'running') turnCallbacks.onCompaction?.('failed');
-                throw err;
+                // The program of an earlier message ended before it was given this one, for example because that was stopped.
+                const hasEnded = reusedCached && !isHeld && !isPromptSent && dSession.isAlive?.() === false;
+                throw hasEnded && !ctx.signal.aborted ? new BegunAnew() : err;
               },
             );
           const result =
@@ -2788,7 +2791,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           }
           turnSpanStatus = 'ok';
         } catch (err) {
-          turnSpanStatus = 'error';
+          turnSpanStatus = err instanceof BegunAnew ? undefined : 'error';
           throw err;
         }
       } finally {

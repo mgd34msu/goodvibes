@@ -93,7 +93,7 @@ export const hasScreen = (rights: Rights, kind: WorkspaceModalKind): boolean => 
 /** Screens about the computer here. With --ssh the app works on another one only. */
 export const NOT_OVER_SSH: ReadonlySet<WorkspaceModalKind> = new Set([
   'changes', 'mcp', 'modules', 'plugins', 'checkpoints', 'worktrees', 'memory', 'knowledge', 'skills', 'hooks', 'workflows', 'schedules',
-  'channels', 'templates', 'browser', 'ssh', 'cluster', 'forges', 'jira', 'board', 'proposals', 'triggers', 'remote', 'linked',
+  'channels', 'templates', 'browser', 'ssh', 'cluster', 'forges', 'jira', 'linear', 'board', 'proposals', 'triggers', 'remote', 'linked',
   'chat-handover', 'rooms', 'tailscale', 'measurements', 'outbox', 'copied-home', 'speech', 'keys', 'work', 'mail', 'calendar', 'dates',
   'check-ins', 'about-you', 'home', 'purchases', 'import',
 ]);

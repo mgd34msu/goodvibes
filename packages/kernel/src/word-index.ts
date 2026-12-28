@@ -26,21 +26,60 @@ export function searchedWords(query: string): string[] {
   return [...words.values()];
 }
 
-/** What `foldSearchText` makes of the letters that the index keeps as they are written. */
-const FOLDED_LETTERS: readonly (readonly [string, string])[] = [
-  ['ss', 'ß'], ['ae', 'æǣǽ'], ['oe', 'œ'], ['ij', 'ĳ'], ['ff', 'ﬀ'], ['fi', 'ﬁ'], ['fl', 'ﬂ'], ['ffi', 'ﬃ'], ['ffl', 'ﬄ'], ['d', 'đ'], ['i', 'ıḯ'], ['l', 'łḹ'], ['r', 'ṝ'], ['s', 'ṥṧṩ'], ['c', 'ḉ'],
-  ['a', 'ấầẩẫậắằẳẵặǟǡǻ'], ['e', 'ếềểễệḕḗḝ'], ['o', 'øǿốồổỗộớờởỡợȫȭȱǭṍṏṑṓ'], ['u', 'ứừửữựǖǘǚǜṹṻ'],
-  ['α', 'άἀἁἂἃἄἅἆἇὰᾀᾁᾂᾃᾄᾅᾆᾇᾰᾱᾲᾳᾴᾶᾷ'], ['ε', 'έἐἑἒἓἔἕὲ'], ['η', 'ήἠἡἢἣἤἥἦἧὴᾐᾑᾒᾓᾔᾕᾖᾗῂῃῄῆῇ'], ['ι', 'ίϊΐἰἱἲἳἴἵἶἷὶῐῑῒῖῗ'],
-  ['ο', 'όὀὁὂὃὄὅὸ'], ['υ', 'ύϋΰὐὑὒὓὔὕὖὗὺῠῡῢῦῧ'], ['ω', 'ώὠὡὢὣὤὥὦὧὼᾠᾡᾢᾣᾤᾥᾦᾧῲῳῴῶῷ'], ['ρ', 'ῤῥ'],
-  ['а', 'ӑӓ'], ['г', 'ѓ'], ['е', 'ёѐӗ'], ['ж', 'ӂӝ'], ['з', 'ӟ'], ['и', 'йѝӣӥ'], ['і', 'ї'], ['к', 'ќ'], ['о', 'ӧ'], ['у', 'ўӯӱӳ'], ['ч', 'ӵ'], ['ы', 'ӹ'], ['э', 'ӭ'],
-];
-/** Those letters by the first of what they become, each group in the order of the index. */
-const KEPT_LETTERS = new Map(FOLDED_LETTERS.map(([plain]) => plain.charAt(0)).map((first) => [
-  first,
-  FOLDED_LETTERS.filter(([plain]) => plain.startsWith(first))
-    .flatMap(([plain, letters]) => [...letters].map((letter) => ({ plain, letter })))
-    .sort((a, b) => (a.letter < b.letter ? -1 : 1)),
-]));
+/** A character that `foldSearchText` changes, such as "É", "²" or "½", and what it becomes. */
+interface FoldedSign {
+  readonly sign: string;
+  readonly folded: string;
+}
+
+/** The characters outside of these are Chinese, Korean or of scripts that are not written any more, and mean only themselves. */
+const FOLDED_RANGES: readonly (readonly [number, number])[] = [[0x21, 0x33ff], [0xa000, 0xabff], [0xf900, 0xffff], [0x1d400, 0x1fbff]];
+
+let foldedSigns: readonly FoldedSign[] | undefined;
+
+/** All of them, in the order of the index. */
+function signsThatFold(): readonly FoldedSign[] {
+  if (foldedSigns) return foldedSigns;
+  const signs = FOLDED_RANGES.flatMap(([first, last]) => Array.from({ length: last - first + 1 }, (_, i) => String.fromCodePoint(first + i)));
+  const folded = foldSearchText(signs.join('\n')).split('\n');
+  return foldedSigns = signs.flatMap((sign, i) => (folded[i] === sign ? [] : [{ sign, folded: folded[i]! }]));
+}
+
+/** A letter or digit that the index keeps as it is written, and what `foldSearchText` makes of it. */
+interface KeptLetter {
+  readonly letter: string;
+  readonly plain: string;
+  /** Another part of the letter stands before this one, as the 1 before the 2 of "½", so only a word that begins with the letter begins with it. */
+  readonly isBehind: boolean;
+}
+
+let keptLetters: ReadonlyMap<string, readonly KeptLetter[]> | undefined;
+
+/** Those that become something that begins with this character, in the order of the index. */
+function lettersFor(first: string): readonly KeptLetter[] {
+  if (!keptLetters) {
+    const byFirst = new Map<string, KeptLetter[]>();
+    for (const { sign, folded } of signsThatFold()) {
+      if (!/[\p{L}\p{N}]/u.test(sign) || sign !== sign.toLowerCase()) continue;
+      for (const { index } of folded.matchAll(/(?<![\p{L}\p{N}])[\p{L}\p{N}]/gu)) {
+        const plain = folded.slice(index);
+        const others = byFirst.get(plain.charAt(0));
+        const letter = { letter: sign, plain, isBehind: index > 0 };
+        if (others) others.push(letter);
+        else byFirst.set(plain.charAt(0), [letter]);
+      }
+    }
+    keptLetters = byFirst;
+  }
+  return keptLetters.get(first) ?? [];
+}
+
+/** Whether a word stands before another one in the index, which goes by whole characters and not by the halves of the later ones. */
+function standsBefore(a: string, b: string): boolean {
+  let at = 0;
+  while (at < a.length && a[at] === b[at]) at += 1;
+  return (a.codePointAt(at) ?? -1) < (b.codePointAt(at) ?? -1);
+}
 
 /** The first word of an index that is this one or comes after it. */
 export type NextWord = (from: string) => string | undefined;
@@ -58,35 +97,38 @@ export function wordsOf(db: Database, index: string): NextWord {
 }
 
 /**
- * How a word without accents may be written in the index: "strasse" as "straße" too, when it holds a word
+ * How a word without accents may be written in the index: "strasse" as "straße" too and "m2" as "m²", when it holds a word
  * that begins like that. With `mayGoOn` "stras" is "straß" as well.
  */
 function writtenInIndex(next: NextWord, folded: string, mayGoOn: boolean): string[] {
   const ways: string[] = [];
   const follow = (begun: string, at: number): void => {
-    const rest = folded.slice(at, at + 3);
-    if (rest === '') {
+    if (at >= folded.length) {
       ways.push(begun);
       return;
     }
     // A long word that isn't in the index is not followed to its end
     if (at > 0 && at % 16 === 0 && !next(begun)?.startsWith(begun)) return;
     let term: string | undefined = '';
-    for (const { plain, letter } of KEPT_LETTERS.get(rest.charAt(0)) ?? []) {
-      if (!rest.startsWith(plain) && !(mayGoOn && rest.length < plain.length && plain.startsWith(rest))) continue;
+    for (const { plain, letter, isBehind } of lettersFor(folded.charAt(at))) {
+      if (isBehind && at > 0) continue;
+      if (!folded.startsWith(plain, at) && !(mayGoOn && folded.length - at < plain.length && plain.startsWith(folded.slice(at)))) continue;
       const written = begun + letter;
       // The word that was found last comes after this one, so there is none that begins like this
-      if (written < term && !term.startsWith(written)) continue;
+      if (!term.startsWith(written) && standsBefore(written, term)) continue;
       term = next(written);
       // The words are in the order of their letters: none of the later letters goes on from here either
       if (term === undefined || !term.startsWith(begun)) break;
       if (term.startsWith(written)) follow(written, at + plain.length);
     }
-    follow(begun + rest.charAt(0), at + 1);
+    follow(begun + folded.charAt(at), at + 1);
   };
   follow('', 0);
   return ways;
 }
+
+/** In so many ways the parts of a word such as "e-mail" are looked up one behind the other. */
+const MOST_WAYS = 100;
 
 /**
  * What the index is asked for the texts with a word, however its letters are written there, and unless
@@ -100,9 +142,12 @@ export function matchOfWord(words: NextWord, word: string, mayGoOn = true): stri
   const parts = partsOf(folded);
   const written = parts.map((part, i) => writtenInIndex(words, part, mayGoOn && i === parts.length - 1));
   if (parts.length === 1) return anyOf([partsOf(word.toLowerCase()).join(''), ...parts, ...written.flat()]);
-  const asTyped = anyOf([word.toLowerCase(), folded]);
-  if (written.every((ways) => ways.length === 1) || written.some((ways) => ways.length === 0)) return asTyped;
-  return `${asTyped} OR (${written.map((ways, i) => `(${anyOf(ways, i === written.length - 1)})`).join(' AND ')})`;
+  const asTyped = [word.toLowerCase(), folded];
+  if (written.every((ways) => ways.length === 1) || written.some((ways) => ways.length === 0)) return anyOf(asTyped);
+  if (written.reduce((all, ways) => all * ways.length, 1) <= MOST_WAYS) {
+    return anyOf([...asTyped, ...written.reduce<readonly string[]>((begun, ways) => begun.flatMap((text) => ways.map((way) => `${text} ${way}`)), [''])]);
+  }
+  return `${anyOf(asTyped)} OR (${written.map((ways, i) => `(${anyOf(ways, i === written.length - 1)})`).join(' AND ')})`;
 }
 
 /** What to ask for the rowids `r` of the texts in which a word begins like this one. */
@@ -140,24 +185,6 @@ export function queriesForWord({ table, index, text }: IndexedTexts, word: strin
       holding,
     }),
   };
-}
-
-/** A character that `foldSearchText` changes, such as "É", "²" or "½", and what it becomes. */
-interface FoldedSign {
-  readonly sign: string;
-  readonly folded: string;
-}
-
-/** The characters outside of these are Chinese, Korean or of scripts that are not written any more, and mean only themselves. */
-const FOLDED_RANGES: readonly (readonly [number, number])[] = [[0x21, 0x33ff], [0xa000, 0xabff], [0xf900, 0xffff], [0x1d400, 0x1fbff]];
-
-let foldedSigns: readonly FoldedSign[] | undefined;
-
-function signsThatFold(): readonly FoldedSign[] {
-  if (foldedSigns) return foldedSigns;
-  const signs = FOLDED_RANGES.flatMap(([first, last]) => Array.from({ length: last - first + 1 }, (_, i) => String.fromCodePoint(first + i)));
-  const folded = foldSearchText(signs.join('\n')).split('\n');
-  return foldedSigns = signs.flatMap((sign, i) => (folded[i] === sign ? [] : [{ sign, folded: folded[i]! }]));
 }
 
 /** Whether a word can begin, end or lie within what a character becomes, or the other way around: "12" and the "12." of "⒓". */

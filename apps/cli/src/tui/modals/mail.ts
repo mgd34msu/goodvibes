@@ -1,6 +1,6 @@
 /** The mail in the terminal: the mails of a folder, and one of them with its files and its text. */
 import { olderMailLines, whyNotDone, type MailOnServer, type OlderMailLine } from '@goodvibes/client-runtime';
-import { fileSizeText, mailRemarks, mailTextWithFiles, type MailState } from '@goodvibes/contracts';
+import { fileSizeText, firstChars, mailRemarks, mailTextWithFiles, type MailState } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import { rowsInView, type RowsView } from '../paged-rows.ts';
 import {
@@ -15,6 +15,7 @@ import {
   resolveKitTokens,
   scrollCountText,
   searchRow,
+  wrapLines,
   type KitHint,
   type KitRow,
 } from '../surface-kit.ts';
@@ -59,7 +60,7 @@ export interface OpenedMail {
   mail: Mail;
   /** The whole text is still on its way. */
   isLoading: boolean;
-  /** One of its files, shown here as text. */
+  /** One of its files, shown here as text, or all its addresses. */
   readonly shownFile?: { readonly name: string; readonly text: string } | undefined;
   /** Which of `openedRows` is selected. */
   rowIndex: number;
@@ -104,29 +105,64 @@ export interface MailScreen {
 
 /** What can be done with an open mail, and its files. */
 export type OpenedRow =
-  | { readonly does: 'reply' | 'write on' | 'delete'; readonly label: string }
+  | { readonly does: 'reply' | 'write on' | 'delete' | 'addresses'; readonly label: string }
   | { readonly does: 'open'; readonly file: MailFile };
 
-export function openedRows({ hasUnsent }: Pick<MailScreen, 'hasUnsent'>, { mail, shownFile, isLoading }: OpenedMail): readonly OpenedRow[] {
+export function openedRows(
+  { hasUnsent }: Pick<MailScreen, 'hasUnsent'>, { mail, shownFile, isLoading }: OpenedMail, size: ScreenSize,
+): readonly OpenedRow[] {
   if (shownFile) return [];
   const actions: readonly OpenedRow[] = mail.folder !== 'drafts'
     ? [{ does: 'reply', label: hasUnsent(mail.id) ? 'Go on with your reply' : 'Reply' }]
     // The text of a draft has to be here before it can be gone on with
     : isLoading ? [] : [{ does: 'write on', label: 'Go on writing' }, { does: 'delete', label: 'Delete the draft…' }];
-  return [...actions, ...(mail.attachments ?? []).map((file) => ({ does: 'open', file }) as const)];
+  const addresses: readonly OpenedRow[] = actions.length > 0 && addressLines(mail, widthOf(size)).isCut ? [{ does: 'addresses', label: 'Show all addresses' }] : [];
+  return [...actions, ...addresses, ...(mail.attachments ?? []).map((file) => ({ does: 'open', file }) as const)];
 }
 
-interface DrawOptions {
+/** Who the mail is from and who it goes to, each with what stands before them. */
+const addressesOf = (mail: Mail): ReadonlyArray<readonly [string, string]> => [
+  ['From', oneLine(mail.fromAddr)],
+  ...(mail.toAddr ? [['To', oneLine(mail.toAddr)] as const] : []),
+  ...(mail.replyTo ? [['Reply to', oneLine(mail.replyTo)] as const] : []),
+];
+
+/** So many lines of each stand above the text of a mail. */
+const MOST_ADDRESS_LINES = 4;
+
+function addressLines(mail: Mail, width: number): { readonly lines: readonly string[]; readonly isCut: boolean } {
+  // More than so many characters can't stand on these lines, and thousands of addresses take a while to put on lines
+  const room = width * MOST_ADDRESS_LINES * 2;
+  const all = addressesOf(mail).map(([name, some]) => `${name}: ${some}`);
+  return {
+    lines: all.flatMap((line) => firstLines(firstChars(line, room), width, MOST_ADDRESS_LINES)),
+    isCut: all.some((line) => line.length > room || wrapLines(line, width).length > MOST_ADDRESS_LINES),
+  };
+}
+
+/** All of them, each on a line of its own. */
+export const allAddresses = (mail: Mail): string => addressesOf(mail)
+  .map(([name, all]) => `${name}:\n${all.replace(/(@[^\s@,;<>"]+>?) ?[,;] ?/g, '$1\n')}`).join('\n\n');
+
+interface ScreenSize {
   readonly cols: number;
   readonly rows: number;
+}
+
+/** How wide the text of an open mail is. */
+const widthOf = ({ cols, rows }: ScreenSize): number => (
+  computeModalFrameLayout(cols, rows, { height: fitModalPresetHeight(rows, 'tall'), center: true }).innerWidth
+);
+
+interface DrawOptions extends ScreenSize {
   readonly isLight?: boolean | undefined;
   readonly tokens?: TuiThemeTokens | undefined;
 }
 
 const LIST_HINTS: readonly KitHint[] = [['↑↓', 'move'], ['⏎', 'open'], ['tab', 'folder'], ['ctrl+r', 'get new mail'], ['esc', 'close']];
 
-function openedHints(screen: MailScreen, opened: OpenedMail): readonly KitHint[] {
-  const row = openedRows(screen, opened)[opened.rowIndex];
+function openedHints(screen: MailScreen, opened: OpenedMail, size: ScreenSize): readonly KitHint[] {
+  const row = openedRows(screen, opened, size)[opened.rowIndex];
   const forRow: readonly KitHint[] = !row ? []
     : row.does !== 'open' ? [['⏎', 'choose']]
     : row.file.link ? [['⏎', 'open file']]
@@ -159,20 +195,15 @@ function noticeRows({ notice, saidOfTyped = [] }: MailScreen, width: number, bod
 
 /** What stands above the text of an open mail, and which part of the text there is room for. */
 function openedParts(screen: MailScreen, opened: OpenedMail, { cols, rows }: DrawOptions) {
-  const layout = computeModalFrameLayout(cols, rows, { hints: openedHints(screen, opened), height: fitModalPresetHeight(rows, 'tall'), center: true });
+  const layout = computeModalFrameLayout(cols, rows, { hints: openedHints(screen, opened, { cols, rows }), height: fitModalPresetHeight(rows, 'tall'), center: true });
   const { mail, shownFile, isLoading } = opened;
   const body = layout.bottom - layout.top + 1;
-  const wrapped = (lines: readonly string[], most: number): string[] => lines.flatMap((line) => firstLines(line, layout.innerWidth, most));
   const head = shownFile ? [] : [
-    ...wrapped([
-      `From: ${oneLine(mail.fromAddr)}`,
-      ...(mail.toAddr ? [`To: ${oneLine(mail.toAddr)}`] : []),
-      ...(mail.replyTo ? [`Reply to: ${oneLine(mail.replyTo)}`] : []),
-      new Date(mail.receivedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }),
-    ], 4),
-    ...wrapped(mailRemarks(mail).map(oneLine), 8),
+    ...addressLines(mail, layout.innerWidth).lines,
+    ...wrapLines(new Date(mail.receivedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }), layout.innerWidth),
+    ...mailRemarks(mail).flatMap((remark) => firstLines(oneLine(remark), layout.innerWidth, 8)),
   ];
-  const choices = openedRows(screen, opened);
+  const choices = openedRows(screen, opened, { cols, rows });
   // Many files leave room for the text; the list of them scrolls.
   const listRows = Math.min(choices.length, Math.max(2, Math.floor(body / 3)));
   const notices = noticeRows(screen, layout.innerWidth, body);
@@ -183,7 +214,7 @@ function openedParts(screen: MailScreen, opened: OpenedMail, { cols, rows }: Dra
   return { head, choices, listRows, notices, room, lines, maxScroll: Math.max(0, lines.length - room) };
 }
 
-export function maxMailScroll(screen: MailScreen, opened: OpenedMail, size: { readonly cols: number; readonly rows: number }): number {
+export function maxMailScroll(screen: MailScreen, opened: OpenedMail, size: ScreenSize): number {
   return openedParts(screen, opened, size).maxScroll;
 }
 
@@ -192,7 +223,7 @@ function buildOpenedMail(screen: MailScreen, opened: OpenedMail, options: DrawOp
   const { head, choices, listRows, notices, room, lines, maxScroll } = openedParts(screen, opened, options);
   const frame = beginModal(options.cols, options.rows, {
     title: opened.shownFile?.name ?? (oneLine(opened.mail.subject) || '(no subject)'),
-    hints: openedHints(screen, opened),
+    hints: openedHints(screen, opened, options),
     height: fitModalPresetHeight(options.rows, 'tall'),
     center: true,
     tokens,

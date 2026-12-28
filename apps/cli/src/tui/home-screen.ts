@@ -4,6 +4,7 @@ import { foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-t
 import {
   connectHome,
   HOME_ACTION_HELP,
+  HOME_DETAILS_HELP,
   HOME_STAYS_HELP,
   HOME_TOKEN_HELP,
   homeAccessProblem,
@@ -198,6 +199,7 @@ class HomeScreen extends PagesScreen<Page> {
       rows: [
         this.field({ id: 'name', label: 'Action', value: action.action, help: 'Such as scene.turn_on.' }, fill('action')),
         this.field({ id: 'device', label: 'Device', value: action.device, whenEmpty: '', help: 'Such as scene.evening.' }, fill('device')),
+        this.field({ id: 'details', label: 'Details', value: action.details ?? '', whenEmpty: 'if it needs any', help: HOME_DETAILS_HELP, isLong: true }, fill('details')),
         {
           id: 'run',
           label: 'Run it',

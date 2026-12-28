@@ -46,13 +46,13 @@ async function keptForHosts(): Promise<readonly Kept[]> {
 
 /**
  * @param shown the connection that is on the screen by now
- * @param leave hears also what the computer was asked with
+ * @param leave is also told what the computer was asked with
  */
 export async function askComputers(
   pool: MultiEnvironmentConnectionPool,
   pairings: readonly Pairing[],
   shown: () => string,
-  leave: (removed: RemovedAt, askedWith: string) => Promise<void>,
+  leave: (removed: RemovedAt, token: string) => Promise<void>,
 ): Promise<void> {
   /** One that was opened meanwhile says itself what there is to say, and one that was paired with again has another token. */
   const isStillClosed = ({ environmentId, token }: Kept): boolean => {
@@ -62,11 +62,12 @@ export async function askComputers(
     const { connection, isRemoved } = client.getState();
     return pool.getToken(environmentId) === token && connection === 'disconnected' && !isRemoved;
   };
+
   const kept = [...pairings.map(ofPairing), ...(isTauriDesktop() ? await keptForHosts() : [])].filter(isStillClosed);
   await Promise.all(kept.map(async (one) => {
     const { environmentId, routes, token } = one;
     const said = await askIfRemoved(routes, token);
-    if (!(said instanceof DeviceRemovedError)) return;
-    if (await one.isStillKept?.() !== false && isStillClosed(one)) await leave({ environmentId, serviceId: said.serviceId }, token);
+    if (!(said instanceof DeviceRemovedError) || await one.isStillKept?.() === false || !isStillClosed(one)) return;
+    await leave({ environmentId, serviceId: said.serviceId }, token);
   }));
 }

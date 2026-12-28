@@ -749,6 +749,21 @@ export interface OpenedFile extends FoundFile {
   readonly close: () => void;
 }
 
+/** What a call of a tool does, as its card and its row in the chat say it. */
+export interface CallDescription {
+  readonly label: string;
+  readonly detail?: string | undefined;
+  readonly command?: string | undefined;
+  readonly targetPaths?: readonly string[] | undefined;
+  /** Which of the paths, and of the folders above them, stand for another place on another computer. */
+  readonly placesThere?: ReadonlyMap<string, string> | undefined;
+  /** What the command finds in TMPDIR, TEMP and TMP, an empty text for one that isn't set. Nothing where that isn't known. */
+  readonly temporaryFolders?: ((isSandboxed: boolean) => Readonly<Record<string, string>> | undefined) | undefined;
+}
+
+/** Describes a call with another input. Nothing when its tool doesn't take that. */
+export type DescribeCall = (input: Readonly<Record<string, unknown>>) => Promise<CallDescription | undefined> | CallDescription | undefined;
+
 /** The SSH host a call of a tool goes to. */
 export interface CallHost {
   /** Who signs in where. What the user allows or refuses there for longer than once counts for this. */
@@ -778,6 +793,11 @@ export interface ModuleToolRegistration {
   readonly whyWithheld?: ((sessionId: string, input?: unknown) => string | undefined) | undefined;
   /** For a tool with commands that run on SSH hosts: on which one this call does. */
   readonly hostOf?: ((input: Readonly<Record<string, unknown>>) => CallHost | undefined) | undefined;
+  /**
+   * Whether this call only runs with `confirmedByUser`. What the user allows or refuses for longer than once then holds
+   * for exactly this call, with every text in it.
+   */
+  readonly needsUser?: ((input: Readonly<Record<string, unknown>>) => boolean) | undefined;
   readonly execute: (
     input: unknown,
     ctx: {

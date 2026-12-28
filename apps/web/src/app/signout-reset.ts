@@ -1,7 +1,7 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { HOST_OF_WINDOW, isDesktopShell } from '../lib/desktop-bridge.ts';
 import { forgetAllDrafts } from '../lib/kept-drafts.ts';
-import { forgetWork } from '../lib/kept-names.ts';
+import { forgetAllWork } from '../lib/kept-names.ts';
 import { voidClosedWindows } from '../lib/own-copies.ts';
 import { clearPluginUiState } from '../lib/plugin-ui-state.ts';
 import { forgetAnswers } from '../lib/pooled-machines.ts';
@@ -42,7 +42,7 @@ export function performSignOutReset(hooks: SignOutResetHooks): void {
   safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
   clearPluginUiState();
   forgetAllDrafts();
-  forgetWork();
+  forgetAllWork();
   forgetAllPairings();
   forgetAnswers();
   voidClosedWindows();

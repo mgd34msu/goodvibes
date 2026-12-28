@@ -175,6 +175,8 @@ export interface ModuleRegistryBridges {
   readonly outboxBridge?: ModuleOutboxBridge | undefined;
   readonly httpRouteBridge?: ModuleHttpRouteBridge | undefined;
   readonly onListChanged?: ((list: ChangingList) => void) | undefined;
+  /** Does what a call asks for and comes back once the keys that it stored are in their file. */
+  readonly untilKept?: (<T>(run: () => Promise<T>) => Promise<T>) | undefined;
 }
 
 type RouteSegment =
@@ -412,6 +414,7 @@ export class ModuleRegistry {
   private readonly outboxBridge?: ModuleOutboxBridge | undefined;
   private readonly httpRouteBridge?: ModuleHttpRouteBridge | undefined;
   private readonly onListChanged?: ((list: ChangingList) => void) | undefined;
+  private readonly untilKept?: ModuleRegistryBridges['untilKept'];
   private readonly listNotices = new Map<ChangingList, ChangeNotice>();
 
   constructor(
@@ -433,6 +436,7 @@ export class ModuleRegistry {
       this.outboxBridge = toolBridgeOrBridges.outboxBridge;
       this.httpRouteBridge = toolBridgeOrBridges.httpRouteBridge;
       this.onListChanged = toolBridgeOrBridges.onListChanged;
+      this.untilKept = toolBridgeOrBridges.untilKept;
     } else {
       this.toolBridge = toolBridgeOrBridges;
       this.outboxBridge = outboxBridge;
@@ -982,7 +986,8 @@ export class ModuleRegistry {
     let isSaved = true;
     const run = (async (): Promise<RpcOutcome> => {
       try {
-        const result = await reg.handler(params, call);
+        const run = async (): Promise<unknown> => reg.handler(params, call);
+        const result = await (this.untilKept?.(run) ?? run());
         if (scopedIdemKey) isSaved = this.saveAnswer(scopedIdemKey, reg, result);
         return { ok: true, result };
       } catch (error) {

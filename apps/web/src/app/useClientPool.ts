@@ -54,6 +54,7 @@ import {
   PAGE_ADDRESS,
   serviceAt,
   THIS_COMPUTER,
+  useNameChanges,
   type Machine,
 } from '../lib/pooled-machines.ts';
 import {
@@ -291,7 +292,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   const connection = useConnectionState(clientStore);
   const lastError = useLastError(clientStore);
   const [poolEnvironments, setPoolEnvironments] = useState<readonly EnvironmentPoolRecord[]>([]);
-  const machines = useMemo(() => listMachines(poolEnvironments, activeEnvId), [poolEnvironments, activeEnvId]);
+  const nameChanges = useNameChanges();
+  const machines = useMemo(() => listMachines(poolEnvironments, activeEnvId), [poolEnvironments, activeEnvId, nameChanges]);
   const [signedOut, setSignedOut] = useState(false);
   const [phoneNodeVersion, setPhoneNodeVersion] = useState(0);
   const [activePhoneExecutor, setActivePhoneExecutor] = useState<PhoneNodeExecutor | undefined>(undefined);
@@ -305,7 +307,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setPoolEnvironments([]);
   }, []);
 
-  /** To be called when the computer of a connection has removed this device. `askedWith` is the key it was asked with when no connection has told it. */
+  /** To be called when the computer of a connection has removed this device. */
   const leaveRemovedRef = useRef<(removed: RemovedAt, askedWith?: string) => Promise<void>>(() => Promise.resolve());
 
   const ensurePool = useCallback((): MultiEnvironmentConnectionPool => {
@@ -1240,7 +1242,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     return false;
   }, [activeEnvIdRef, ensurePool, handleReconnect, handleSwitchPoolEnvironment, notify, rawClientRef]);
 
-  // Its connection has ended by itself, and nothing of it is held on the screens any more. What was typed for it stays.
+  // Its connection has ended by itself, and nothing of it is held on the screens any more. The pairing goes as well. What
+  // was typed there stays: it is in its place again once this device is paired with the computer again.
   leaveRemovedRef.current = async ({ environmentId: envId, serviceId }, askedWith) => {
     const pool = poolRef.current;
     const token = askedWith ?? pool?.getToken(envId);
@@ -1255,9 +1258,10 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       return;
     }
     const records = pool.listEnvironments();
-    const machines = listMachines(records, activeEnvIdRef.current);
-    const label = machines.find(({ connections }) => connections.includes(envId))?.label;
-    const otherWay = serviceId ? records.find((one) => one.environmentId !== envId && one.connected && one.serviceId === serviceId) : undefined;
+    const label = listMachines(records, activeEnvIdRef.current).find(({ connections }) => connections.includes(envId))?.label;
+    const otherWays = serviceId === undefined ? [] : records.filter((one) =>
+      one.environmentId !== envId && !one.isRemoved && (one.serviceId ?? serviceAt(one.environmentId)) === serviceId);
+    const otherWay = otherWays.find(({ connected }) => connected);
     if (envId.startsWith(HOST_ENV)) {
       const isLeft = isOnScreen() && await handleSwitchHost('local');
       const { forgetRemovedHost } = await loadPart(() => import('../lib/desktop-hosts.ts'));
@@ -1272,7 +1276,9 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         forgetAnswers(envId);
         if (!otherWay) return;
       }
-      notify(`${label ?? 'The other computer'} has removed this device. What you typed there is kept.`, 'error');
+      notify(`${label ?? 'The other computer'} has removed this device. What you typed there is kept. ${otherWays.length > 0
+        ? 'There is another way to it.'
+        : 'To go there again, pair this device with it again.'}`, 'error');
     }
     forgetAnswers(envId);
     if (!isOnScreen()) pool.removeEnvironment(envId);

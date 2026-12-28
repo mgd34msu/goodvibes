@@ -14,6 +14,14 @@ interface Thread {
 
 const threads = new WeakMap<Worker, Thread>();
 
+/** Whether the program goes on for as long as this thread runs. */
+export function keepGoingFor(worker: Worker, isWanted: boolean): void {
+  // What the types of a browser know of a thread doesn't have these.
+  const thread: Worker & { ref?(): void; unref?(): void } = worker;
+  if (isWanted) thread.ref?.();
+  else thread.unref?.();
+}
+
 /** Starts a thread that `endThread` can end at any time. What it does in the background goes through `inBackground`. */
 export function startThread(file: string | URL, options?: WorkerOptions): Worker {
   // Most threads read files that somebody else has made, and one of those can bring down the whole program.

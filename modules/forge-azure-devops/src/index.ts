@@ -283,7 +283,7 @@ export class AzureDevOpsForgeService {
     readonly sharedSecretHeader?: string | undefined;
   }): boolean {
     const { value } = readEntered('AZURE_DEVOPS_WEBHOOK_SECRET', this.entered);
-    return verifyAzureDevOpsWebhook({ ...input, secret: usableKey(value, 'AZURE_DEVOPS_WEBHOOK_SECRET') });
+    return verifyAzureDevOpsWebhook({ ...input, secret: usableKey(value, 'AZURE_DEVOPS_WEBHOOK_SECRET', this.options?.outsideKey) });
   }
 
   async listPullRequests(

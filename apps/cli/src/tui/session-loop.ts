@@ -83,7 +83,7 @@ import { Closing } from '../closing.ts';
 import { COPIED_HOME_ABOUT, COPIED_HOME_ENTRY } from '../copied-home.ts';
 import { withMentionedFiles } from '../mentioned-files.ts';
 import { promptsToPick, TypedHistory } from '../prompt-history.ts';
-import { SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
+import { rememberUnanswered, SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
 import { folderOfSessionHere } from '../session-folder.ts';
 import { usagePeriodOf } from '../usage-text.ts';
 import type { CommandView } from '../typed-command.ts';
@@ -114,7 +114,7 @@ import {
   openHostsWorkspaceModal,
 } from './modal-key-handlers.ts';
 import { refreshChanges } from './modal-keys/changes-inspectors.ts';
-import { enterSwitchedHost } from './modal-keys/hosts.ts';
+import { enterSwitchedHost, followHosts } from './modal-keys/hosts.ts';
 import { keepMcpModalUpToDate, readMcpServers, reconcileProviderSelection, refreshMcpServers } from './modal-keys/loaders.ts';
 import { loadSetupModels } from './modal-keys/settings-modules.ts';
 import {
@@ -2864,7 +2864,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   /** How messages that are on their way are shown in the conversation. */
   const shownAs = new WeakMap<EnteredLine, SentPrompt>();
   const takenBack = new WeakSet<EnteredLine>();
-  /** Those that were on their way to a host that has removed this computer. They are being written again. */
+  /** Those for a host that has removed this computer. They are taken back by then, and what there is to say was said. */
   const givenUp = new WeakSet<EnteredLine>();
 
   /** What happens when a message can't be sent. */
@@ -2903,7 +2903,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         } else if (draft) {
           putBackCommand(sessionId, draft);
         }
-        // The screen says already that the host has removed this computer
         if (tui.closed || err instanceof DeviceRemovedError) return;
         if (err instanceof SendingStoppedError) {
           setTransientStatus('Stopped. The message was not sent.');
@@ -3213,6 +3212,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   let needsReconnectResync = false;
   let awaitingGapSnapshot = false;
 
+  /** The question is gone with the host that has removed this computer, so its answer would no longer be hidden. */
+  const dropSecretAnswer = (approvals: readonly ApprovalRecord[]): void => {
+    if (!tui.asked || tui.asked.wasWriting) return;
+    const card = approvals.find(({ id }) => id === tui.asked?.id);
+    if (card?.questions?.[tui.questionProgress.get(card.id)?.length ?? 0]?.secret) tui.composer.clear();
+  };
+
   const unsubState = tui.client.subscribeState((st) => {
     const prevState = prevObservedState;
     prevObservedState = st;
@@ -3239,6 +3245,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       void forgetDeletedSessions(tui);
     }
     dropArrivedDrafts(tui);
+    if (st.isRemoved && !prevState.isRemoved) dropSecretAnswer(prevState.approvals);
     if (st.approvals !== prevState.approvals || st.pluginScreen !== prevState.pluginScreen) noteAsked(tui);
     if (reconnectedNow || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
     if (reconnectedNow || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
@@ -3246,6 +3253,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.occasionChanges !== prevState.occasionChanges) tui.dateReminders.read(tui.client, renderNow);
     tellPages(tui, reconnectedNow, st, prevState);
     followList(tui, actions, st, prevState);
+    followHosts(tui, actions, st, prevState);
     if (reconnectedNow || st.listChanges?.mcpServers !== prevState.listChanges?.mcpServers) void refreshMcpServers(tui, renderNow);
     followSessions(tui, st, prevState);
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
@@ -3268,17 +3276,18 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   });
 
   /**
-   * The host the window is on has removed this computer: the window goes back to where it began. What was written there and
-   * not sent stays with its chat.
+   * The host the window is on has removed this computer, and the window goes back to where it began. What was typed there and
+   * isn't sent stays with its chat, and is there again once this computer is paired with the host again.
    */
   const leaveHost = async ({ said, canGoBack }: RemovalByHost): Promise<void> => {
-    for (let [first] = tui.entered; first; [first] = tui.entered) {
-      for (const line of takeBackEntered(tui, first.line, first.draft)) {
+    // One that is on its way gets no answer any more, so nobody here knows whether it has arrived
+    for (const { sessionId, unanswered } of tui.entered) if (unanswered) rememberUnanswered(tui.client, sessionId, unanswered);
+    for (let [next] = tui.entered; next; [next] = tui.entered) {
+      for (const line of takeBackEntered(tui, next.line, next.draft)) {
         givenUp.add(line);
         takenBack.add(line);
       }
     }
-    keepSessionView(tui);
     tui.compositor.scrollToBottom();
     screenHooks.resetHostState();
     hydrateSessionTranscript(tui);
@@ -3296,14 +3305,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   /** What was said of hosts that the window isn't on. It is still to be read when the window goes to the default host. */
   const saidOfHosts: string[] = [];
   deps.onRemovedByHost?.((removal) => {
-    const say = (text: string): void => {
+    const say = (err: unknown): void => {
       if (tui.closed) return;
-      showNote(tui, text, true);
+      showNote(tui, stripAllAnsi(whyNotDone('The key to it could not be deleted', err)), true);
       renderNow();
     };
-    removal.isForgotten.catch((err: unknown) => say(stripAllAnsi(whyNotDone('The key to it could not be deleted', err))));
+    removal.isForgotten.catch(say);
     if (removal.wasOpen) {
-      void leaveHost(removal).catch((err: unknown) => say(failureText(err)));
+      void leaveHost(removal);
       return;
     }
     if (!removal.wasAsked || tui.closed) return;

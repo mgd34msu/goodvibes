@@ -41,7 +41,7 @@ export function forgetKept({ files, foldStore, live, draftImages }: KeptChats, g
   return sessionIds;
 }
 
-/** The service has ended for good. Nothing of its chats and mails stays here. */
+/** A service is gone for good, with its chats and mails. What was typed for them goes as well. */
 export async function forgetServiceHere(dataDir: string, service: string): Promise<void> {
   const nothing = { draft: { text: '', cursor: 0, pasteBlocks: [] }, unanswered: [], service };
   const kept = openKeptChats(dataDir, () => nothing);

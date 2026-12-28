@@ -1,6 +1,7 @@
 import { unrefTimer, type AutonomyLevel } from '@goodvibes/contracts';
 import {
   isAllowedApprovalTransport,
+  isWithoutRate,
   NOT_CONFIRMED_IN_TIME,
   WAITS_FOR_CONFIRMATION_MS,
   type PaymentEntryTransport,
@@ -334,13 +335,15 @@ export class PurchaseWaits {
 
   private question(win: PurchaseWindowRecord): string {
     const card = this.limits.cardOf(win.profileId);
-    const total = formatMinorUnits(win.totalMinor, win.currency);
+    const dollars = win.currency === 'USD' || isWithoutRate(win) ? '' : ` (about $${win.amountUsd.toFixed(2)})`;
+    const total = `${formatMinorUnits(win.totalMinor, win.currency)}${dollars}`;
     const receiver = win.cardGoesTo === undefined ? '' : ` ${sayWhoGetsCard(win.cardGoesTo, win.merchantDomain)}`;
     const what = `Buy at ${win.merchantName} (${win.merchantDomain}): ${win.summary.replace(/[.\s]+$/, '')}. Total ${total}${card ? `, card •••• ${card.last4}` : ''}.${receiver}`;
     const buysAt = this.buysAt(win);
     if (buysAt !== undefined) return `${what} If you don't answer by ${this.host.timeOf(buysAt)}, the agent buys it by itself.`;
     const rule = buysWithoutAnswer(this.host.levelOf(win.sessionId)) ? this.exceededRule(win) : null;
     const until = `It is only bought if you confirm it by ${this.host.timeOf(win.expiresAt)}.`;
+    if (isWithoutRate(win)) return `${what} There is no exchange rate for ${win.currency}, so your limits don't count this purchase. ${until}`;
     return rule ? `${what} Your rule for ${rule.merchantPattern} goes up to $${rule.maxAmountUsd.toFixed(2)}. ${until}` : `${what} ${until}`;
   }
 

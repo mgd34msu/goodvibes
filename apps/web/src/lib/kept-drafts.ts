@@ -4,7 +4,7 @@
  */
 import { isOfService, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { shareText } from './large-texts.ts';
-import { forgetAside, keptText,ownCopy, SERVICE_PREFIX, setOwnCopy, shareAgain } from './own-copies.ts';
+import { forgetAside, keptText, ownCopy, SERVICE_PREFIX, setOwnCopy, shareAgain } from './own-copies.ts';
 import { forgetStored, safeGetLocalStorage, withBrowserStore } from './safe-browser.ts';
 
 export const TEXT_PREFIX = 'gv_draft:';
@@ -57,7 +57,7 @@ const forgetters: Forget[] = [];
 export function alsoForget(forget: Forget): void {
   forgetters.push(forget);
 }
-const forgetShown: Forget = (...of) => forgetters.forEach((forget) => forget(...of));
+const forgetShown: Forget = (sessionId) => forgetters.forEach((forget) => forget(sessionId));
 
 /** Two windows can have the same session open on two computers, after a backup. So what this window holds is looked at for itself. */
 function forgetIts(sessionId: string, isIts: (service: string | undefined) => boolean): void {

@@ -72,7 +72,7 @@ export function registerConnectionRpcs(ctx: ModuleContext, connections: Connecti
     description: 'Remove a proxy or model server and its key',
     inputSchema: z.object({ id: IdSchema }),
     handler: async (p) => {
-      service().remove(p.id);
+      await service().remove(p.id);
       return { removed: true };
     },
   });

@@ -26,7 +26,7 @@ import type { Renamed } from './lib/new-names.ts';
 import { messageField } from './lib/notice-place.ts';
 import { dropBegunLetter, noteShortcut } from './lib/one-press.ts';
 import { OpenImport } from './lib/open-import.ts';
-import { forgetPlace, goOnFor, pageBefore, placeBefore, usePlaceState } from './lib/page-place.ts';
+import { chatBefore, forgetPlace, goOnFor, keepChat, pageBefore, placeBefore, usePlaceState } from './lib/page-place.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from './lib/permission-mode-guard.ts';
 import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui-state.ts';
 import { resolvePushHostScope } from './lib/push-scope.ts';
@@ -213,7 +213,7 @@ export function App() {
   const [focusApprovalId, setFocusApprovalId] = useState<string | undefined>(undefined);
   const [pendingApprovalAction, setPendingApprovalAction] = useState<PendingApprovalActionState | null>(null);
   const [confirmDenyApproval, setConfirmDenyApproval] = useState<ConfirmDenyApprovalState | null>(null);
-  const [activeSessionId, setActiveSessionId] = usePlaceState<string | undefined>('chat', undefined);
+  const [activeSessionId, setActiveSessionId] = usePlaceState<string | undefined>('chat', chatBefore);
   /** The session made here last, until the service was asked for it once. */
   const [freshSessionId, setFreshSessionId] = useState<string | undefined>(undefined);
   const [chatLoadError, setChatLoadError] = useState<string | null>(null);
@@ -372,8 +372,8 @@ export function App() {
     setConfirmDeleteId(null);
     setPreservedWorktreeConfirm(null);
     setConfirmYoloPending(null);
-    // A page that was just loaded again also comes here, when it is connected over a relay.
-    setActiveSessionId(placeBefore('chat'));
+    // A page that was just loaded again also comes here, when it is connected over a relay or had to sign in first.
+    setActiveSessionId(placeBefore('chat') ?? chatBefore());
     setSelectedProjectId(placeBefore('chats.project') ?? 'all');
     setFocusApprovalId(undefined);
     setPendingApprovalAction(null);
@@ -580,6 +580,19 @@ export function App() {
   /** The page and the chat that are open now, for what asks after a wait. */
   const placeRef = useRef({ destination, activeSessionId });
   placeRef.current = { destination, activeSessionId };
+  const chatLeftRef = useRef(activeSessionId);
+  useEffect(() => {
+    keepChat(activeSessionId);
+    const left = chatLeftRef.current;
+    chatLeftRef.current = activeSessionId;
+    if (left === undefined || left === activeSessionId || !window.location.hash.includes(left)) return;
+    try {
+      // The link to the chat before would lead there again when the page is loaded again
+      window.history.replaceState(null, '', '#/chat');
+    } catch {
+      // Restricted history API
+    }
+  }, [activeSessionId]);
 
   // Sync destination with URL hash using pushState so browser Back/Forward works
   const navigate = useCallback((dest: Destination) => {
@@ -1675,7 +1688,7 @@ export function App() {
               initialTab={placesInitialTab}
               phoneExecutor={activePhoneExecutor}
               connections={{
-                poolEnvironments: machines,
+                machines,
                 activeEnvironmentId: activeEnvId,
                 others: machinesToAsk().filter(({ connection, isReachable }) => isReachable && connection !== activeEnvId),
                 onSelectEnvironment: handleSwitchPoolEnvironment,

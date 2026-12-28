@@ -3,6 +3,7 @@ import {
   isLoopbackRelayHost,
   RELAY_CODE_HEADER,
   RELAY_IN_PIECES_HEADER,
+  RELAY_PAGE_HEADER,
   RELAY_VIA_HEADER,
   validateRelayUrlSyntax,
 } from '@goodvibes/relay-protocol';
@@ -20,6 +21,7 @@ export {
   DEFAULT_MAX_TUNNEL_MESSAGE_BYTES,
   RELAY_CODE_HEADER,
   RELAY_IN_PIECES_HEADER,
+  RELAY_PAGE_HEADER,
   RELAY_VIA_HEADER,
 };
 

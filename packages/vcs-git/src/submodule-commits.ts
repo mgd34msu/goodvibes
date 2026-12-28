@@ -62,6 +62,11 @@ export function readCommitOf(folder: string | Buffer, hashSize: HashSize): strin
   } catch {
     return null;
   }
+  return readHead(gitDir, hashSize);
+}
+
+/** The same for a Git folder. Undefined when the commit is nowhere where it is quickly found. */
+export function readHead(gitDir: string | Buffer, hashSize: HashSize): string | undefined {
   try {
     const isCommit = (text: string): boolean => text.length === hashSize * 2 && /^[0-9a-f]+$/.test(text);
     const head = lineOf(readShortFile(placeOf(gitDir, 'HEAD')) ?? '');

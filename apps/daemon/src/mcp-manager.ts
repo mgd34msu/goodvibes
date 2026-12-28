@@ -1204,7 +1204,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           });
       const notKept: McpNotKept[] = [];
 
-      const save = (): void => {
+      const save = async (): Promise<void> => {
         const signIn = cfg.renames ? secrets.get(mcpOAuthSecretKey(cfg.renames)) : undefined;
         const newEnv = asSaved(effectiveEnv);
         const dropsEnv = !newEnv && (envGiven || !keepsEnv);
@@ -1217,7 +1217,12 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           if (!effectiveEnv && secrets.get(`mcp.${cfg.renames}.env`)) notKept.push('variables');
           if (signIn && !oldSignInKey) notKept.push('sign-in');
         }
-        saveWithKeys(sink.db, () => {
+        const keys = {
+          [`mcp.${cfg.id}.headers`]: asSaved(effectiveHeaders) ?? (headersGiven || !keepsHeaders ? null : undefined),
+          [`mcp.${cfg.id}.env`]: newEnv ?? (dropsEnv ? null : undefined),
+          [`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`]: (oldSignInKey && signIn) || (signInIsForAnother || replacesSignIn ? null : undefined),
+        };
+        await saveWithKeys(sink.db, secrets, keys, () => {
           sink.db.query(`
             INSERT OR REPLACE INTO mcp_servers (${SAVED_COLUMNS}, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1237,12 +1242,9 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             shownVariables.length > 0 ? JSON.stringify(shownVariables) : null,
             Date.now(),
           );
-        }, () => secrets.setAll({
-          [`mcp.${cfg.id}.headers`]: asSaved(effectiveHeaders) ?? (headersGiven || !keepsHeaders ? null : undefined),
-          [`mcp.${cfg.id}.env`]: newEnv ?? (dropsEnv ? null : undefined),
-          [`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`]: (oldSignInKey && signIn) || (signInIsForAnother || replacesSignIn ? null : undefined),
-        }));
+        });
         mcpServersChanged();
+        assertRunning();
       };
 
       const dropOldSignIns = (): void => {
@@ -1252,7 +1254,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
 
       /** Saves a server that the user has yet to sign in to or to give a key. */
       const saveRefused = async (refused: McpRefusedError): Promise<McpConnectResult> => {
-        save();
+        await save();
         dropOldSignIns();
         const saved = { id: cfg.id, toolNames: [], digest: undefined, ...refused.needs, ...(notKept.length > 0 ? { notKept } : {}) };
         if (hasRunningCalls(cfg.id)) {
@@ -1271,7 +1273,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         assertRunning();
         if (isProgram && !cfg.command?.length) throw new Error(`The MCP server "${cfg.id}" needs a command or an address.`);
         if (!isProgram) assertSafeServiceBaseUrl(cfg.url ?? '', `the address of the MCP server "${cfg.id}"`, { allowQuery: true, preserveTrailingSlash: true });
-        save();
+        await save();
         dropOldSignIns();
         startNow(cfg.id);
         await letGo(cfg.id);
@@ -1298,13 +1300,16 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         end.throwIfAborted();
         // Check live AND persisted conflicts BEFORE mutating SQLite or encrypted secrets.
         assertIsNew(cfg);
-        const livePrevEntry = mcpClients.get(cfg.id);
         // Persist encrypted secrets & SQLite metadata BEFORE mutating live tools / mcpClients or stopping prevEntry
         // so persistence failures or shutdown races leave any prior live server and registered tools intact.
-        if (cfg.persist !== false) save();
-        else if (existingRow && existingRow.expected_digest === null) {
+        if (cfg.persist !== false) {
+          // It is about to be there for good, whoever gives up now.
+          end.removeEventListener('abort', giveUp);
+          await save();
+        } else if (existingRow && existingRow.expected_digest === null) {
           sink.db.query('UPDATE mcp_servers SET expected_digest = ? WHERE id = ?').run(client.getToolsDigest() ?? null, cfg.id);
         }
+        const livePrevEntry = mcpClients.get(cfg.id);
         // One that isn't saved could not be connected once more.
         if (livePrevEntry && hasRunningCalls(cfg.id) && (existingRow || cfg.persist !== false)) {
           if (cfg.persist === false) waitForCalls(cfg.id, 'reconnect');

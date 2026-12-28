@@ -51,6 +51,33 @@ export function withPluginRow<T extends PluginRow>(rows: readonly T[], row: T): 
   return at < 0 ? [...rows, row] : rows.with(at, row);
 }
 
+/** What the service answers about the pages of plugins. */
+export interface PluginPanelsAnswer<T> {
+  readonly panels?: readonly T[] | undefined;
+  /** The plugins that are still being loaded, or only gone until their new version has begun. Their pages aren't listed yet. */
+  readonly stillLoading?: readonly string[] | undefined;
+}
+
+/**
+ * The pages as they are now, with those of `before` whose plugins are still being loaded: one that isn't in the list is
+ * closed, and what is typed there is lost.
+ */
+export function panelsNow<T extends { readonly pluginId: string }>(
+  before: readonly T[],
+  { panels = [], stillLoading = [] }: PluginPanelsAnswer<T>,
+  keyOf: (panel: T) => string,
+): T[] {
+  if (stillLoading.length === 0) return [...panels];
+  const now = new Map(panels.map((panel) => [keyOf(panel), panel]));
+  for (const panel of before) {
+    const key = keyOf(panel);
+    if (!now.has(key) && stillLoading.includes(panel.pluginId)) now.set(key, panel);
+  }
+  const places = new Map(before.map((panel, at) => [keyOf(panel), at]));
+  const placeOf = (key: string): number => places.get(key) ?? before.length;
+  return [...now].sort(([a], [b]) => placeOf(a) - placeOf(b)).map(([, panel]) => panel);
+}
+
 /** What the owner can do with one now. One that is held back runs only once its reason is gone. */
 export function pluginLoadAction(state: string | undefined): 'load' | 'stop' | undefined {
   if (state === 'disabled' || state === 'error') return 'load';

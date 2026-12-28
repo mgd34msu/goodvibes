@@ -91,6 +91,7 @@ export interface ProgramAccountsDeps {
 
 export class ProgramAccounts {
   private readonly rows = new Map<string, { readonly program: ProgramRef; readonly stored: StoredAccount }>();
+  private lastChange: Promise<void> = Promise.resolve();
   /** What references into a password manager led to when they were last read. What runs goes on with it. */
   private readonly resolved = new Map<string, string>();
   /** Those that led to nothing, and why. */
@@ -379,28 +380,34 @@ export class ProgramAccounts {
   async change(asked: ProgramRef, change: AccountChange): Promise<ProgramAccountSettings> {
     const program = asRef(asked);
     if (!this.isThere(program)) throw new Error('There is no such program.');
-    const before = this.readNow(program).start?.fingerprint;
-    this.write(program, change);
-    if (this.readNow(program).start?.fingerprint !== before) this.deps.setAnew(program);
+    await this.inTurn(async () => {
+      const before = this.readNow(program).start?.fingerprint;
+      await this.write(program, change);
+      if (this.readNow(program).start?.fingerprint !== before) this.deps.setAnew(program);
+    });
     this.deps.changed();
     if (change.isOn === false) await this.deps.stop(program);
     return this.view(program);
   }
 
   /** Everything the user set for the program goes, with its stored secrets. Its sign-in and conversations stay where they are. */
-  reset(asked: ProgramRef): void {
+  reset(asked: ProgramRef): Promise<void> {
     const program = asRef(asked);
-    if (!this.rows.has(keyOf(program))) return;
-    const { profile } = this.stored(program);
-    this.forget(program, profile === undefined ? undefined : { profile });
-    this.deps.setAnew(program);
-    this.deps.changed();
+    return this.inTurn(async () => {
+      if (!this.rows.has(keyOf(program))) return;
+      const { profile } = this.stored(program);
+      await this.forget(program, profile === undefined ? undefined : { profile });
+      this.deps.setAnew(program);
+      this.deps.changed();
+    });
   }
 
   /** An ACP agent was removed: what is kept for it goes with it. */
-  forgetAgent(acpAgentId: string): void {
-    this.forget({ driverId: 'acp', acpAgentId });
-    this.deps.changed();
+  forgetAgent(acpAgentId: string): Promise<void> {
+    return this.inTurn(async () => {
+      await this.forget({ driverId: 'acp', acpAgentId });
+      this.deps.changed();
+    });
   }
 
   /** An ACP agent was added, or got another name. */
@@ -408,11 +415,18 @@ export class ProgramAccounts {
     this.deps.changed();
   }
 
-  private forget(program: ProgramRef, left?: StoredAccount): void {
-    this.save(program, left, secretsIn(this.stored(program)).map((secret) => ({ ...secret, value: undefined })));
+  /** Each change goes by what the one before it has left. */
+  private inTurn(job: () => Promise<void>): Promise<void> {
+    const done = this.lastChange.then(job);
+    this.lastChange = done.catch(() => {});
+    return done;
   }
 
-  private write(program: ProgramRef, change: AccountChange): void {
+  private forget(program: ProgramRef, left?: StoredAccount): Promise<void> {
+    return this.save(program, left, secretsIn(this.stored(program)).map((secret) => ({ ...secret, value: undefined })));
+  }
+
+  private async write(program: ProgramRef, change: AccountChange): Promise<void> {
     const before = this.stored(program);
     const secrets: SecretChange[] = [];
     const { name, isOn, project, models } = change;
@@ -423,7 +437,7 @@ export class ProgramAccounts {
       if (project.isOn === null) delete projects[project.id];
       else projects[project.id] = project.isOn;
     }
-    this.save(program, {
+    await this.save(program, {
       ...before,
       ...(name === undefined ? {} : { name: name.trim() === this.programName(program) ? undefined : name.trim() }),
       ...(isOn === undefined ? {} : { isOff: isOn ? undefined : true }),
@@ -508,13 +522,13 @@ export class ProgramAccounts {
   }
 
   /** The secrets and the row change together or not at all. */
-  private save(program: ProgramRef, stored: StoredAccount | undefined, changes: readonly SecretChange[]): void {
+  private async save(program: ProgramRef, stored: StoredAccount | undefined, changes: readonly SecretChange[]): Promise<void> {
     const { secrets, sink } = this.deps;
     const formerIds = changes.length > 0 ? this.formerIds(program) : [];
     const secretChanges = Object.fromEntries(changes.flatMap(({ kind, of, value }) =>
       [undefined, ...formerIds].map((id) => [`drivers.account.${accountSecretName(program, kind, of, id)}`, value || null])));
     const { driverId, acpAgentId = '' } = program;
-    saveWithKeys(sink.db, () => {
+    await saveWithKeys(sink.db, secrets, secretChanges, () => {
       if (stored) {
         sink.db.query(
           `INSERT INTO daemon_program_accounts (driver_id, acp_agent_id, account_json) VALUES (?, ?, ?)
@@ -523,7 +537,7 @@ export class ProgramAccounts {
       } else {
         sink.db.query('DELETE FROM daemon_program_accounts WHERE driver_id = ? AND acp_agent_id = ?').run(driverId, acpAgentId);
       }
-    }, () => secrets.setAll(secretChanges));
+    });
     if (stored) this.rows.set(keyOf(program), { program, stored });
     else this.rows.delete(keyOf(program));
   }

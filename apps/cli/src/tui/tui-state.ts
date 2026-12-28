@@ -102,7 +102,7 @@ import { bringNear, farReply, FarReply, hasProblem, placeReplies, SCREENS_AROUND
 import type { FoundInMessages } from './found-chats.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
 import { KeybindingsManager } from './keybindings.ts';
-import { forgetKept, keptOfChats,openKeptChats, type KeptChats } from './kept-chats.ts';
+import { forgetKept, keptOfChats, openKeptChats, type KeptChats } from './kept-chats.ts';
 import type { EnteredMessage, UnsentText } from './live-draft.ts';
 import type { EditedMcpServer, McpForm } from './mcp-form.ts';
 import { keyOfAction } from './modal-key-contexts.ts';

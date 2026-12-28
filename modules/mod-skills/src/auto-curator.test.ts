@@ -109,6 +109,15 @@ describe('mod-skills quarantined background auto-curator', () => {
       expect(harness.ownedTables).toContain('mod_skill_proposals');
       expect(harness.outboxHandlers.get('skills.curate')?.opts?.replayClass).toBe('replay_safe');
 
+      // A reply that only tells something is no skill
+      harness.emitTurnCompleted({
+        sessionId: 'sess_clean_1',
+        turnId: 'turn_0',
+        assistantMessageId: 'msg_0',
+        content: '## What I changed\n1. Added a check to the release script.\n2. The tests pass again.\n\n- Build: passes\n- `src/index.ts` is shorter now',
+      });
+      expect(harness.outboxQueue).toHaveLength(0);
+
       harness.emitTurnCompleted({
         sessionId: 'sess_clean_1',
         turnId: 'turn_1',
@@ -164,7 +173,7 @@ describe('mod-skills quarantined background auto-curator', () => {
         sessionId: 'sess_exposed_9',
         turnId: 'turn_9',
         assistantMessageId: 'msg_9',
-        content: '# PR Review Workflow\nAlways inspect diffs and run unit tests before approving changes.',
+        content: '# PR Review Workflow\n- Always inspect diffs before approving changes.\n- Run the unit tests.',
       });
       await harness.drainOutbox();
 
@@ -211,7 +220,7 @@ describe('mod-skills quarantined background auto-curator', () => {
         sessionId: 'sess_exposed_9',
         turnId: 'turn_10',
         assistantMessageId: 'msg_10',
-        content: '# Unwanted Draft\nSome noisy one-off debugging commands that should not be saved.',
+        content: '# Unwanted Draft\n1. Stop the service once.\n2. Look at its log.',
       });
       await harness.drainOutbox();
 
@@ -246,7 +255,7 @@ describe('mod-skills quarantined background auto-curator', () => {
         sessionId: 'sess_peer_42',
         turnId: 'turn_peer_1',
         assistantMessageId: 'msg_peer_1',
-        content: '# Peer Session Note\nAlways verify workspace paths before writing artifacts.',
+        content: '# Peer Session Note\n- Verify workspace paths before writing artifacts.\n- Never write outside of them.',
       });
       await h1.drainOutbox();
       await mod1.dispose?.();

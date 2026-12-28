@@ -215,7 +215,7 @@ import { mayKnowComputer } from './principal-isolation.ts';
 import { ProjectPlaces } from './project-places.ts';
 import { refusedByHook, refusedByPlugin } from './refused-by-hook.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
-import { ALLOWED_ORIGINS_SETTING } from './remote-origins.ts';
+import { LISTS_OF_SETTINGS } from './remote-origins.ts';
 import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
@@ -511,6 +511,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const openVault = (wait?: KeychainWait): Promise<EncryptedSecretsStore> => EncryptedSecretsStore.open(dataDir, {
       keychainRunner: createContainedKeychainRunner(),
       needsKeyAtEveryStart: true,
+      writesAside: true,
       ...(options.keyStorage !== undefined ? { keyStorage: options.keyStorage } : {}),
       ...(wait ? { wait } : {}),
     });
@@ -647,6 +648,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         revoke: (id) => sink.revokePermissionRule(id),
       },
       hostOf: (toolName, input) => tools.get(toolName)?.hostOf?.(input),
+      needsUser: (toolName, input) => tools.get(toolName)?.needsUser?.(input) === true,
     });
     for (const entry of savedNeverRun) {
       try {
@@ -736,7 +738,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const registry = new ModuleRegistry(sink, {
       toolBridge: {
         hasTool: (name) => tools.get(name) !== undefined,
-        registerTool: (tool) => tools.registerModuleTool(tool),
+        registerTool: (tool) => tools.registerModuleTool({ ...tool, execute: (input, ctx) => secrets.following(() => tool.execute(input, ctx)) }),
         unregisterTool: (name) => { tools.unregister(name); },
       },
       outboxBridge: {
@@ -763,6 +765,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         },
         unregisterRoute: (method, path) => { registeredModuleHttpRoutes.delete(`${method} ${path}`); },
       },
+      untilKept: (run) => secrets.following(run),
       onListChanged: (list) => {
         if (live.daemonStopped) return;
         if (list === 'watchers') copiedHome.changed();
@@ -1250,7 +1253,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       }
       if (key === 'modules.enabled') bootRollback.noteRunningModules();
       if (isOfPinnedModels(key)) pinnedModelsNotice.changed();
-      if (key === ALLOWED_ORIGINS_SETTING) registry.listChanged('allowedOrigins');
+      const list = LISTS_OF_SETTINGS.get(key);
+      if (list) registry.listChanged(list);
       const subs = settingSubscribers.get(key);
       if (!subs) return;
       for (const cb of [...subs]) {
@@ -2197,11 +2201,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           logProblem('The packages of earlier versions are removed after the next start', err, dataDir);
         }
         // Until now the version before could have come back, and it still needed these.
-        try {
-          formerKeys.removeOthers();
-        } catch (err) {
+        formerKeys.removeOthers().catch((err: unknown) => {
           logProblem('The keys that are no longer used are removed after the next start', err, dataDir);
-        }
+        });
         try {
           new DecisionModel(sink, secrets).dropFormerKeys();
         } catch (err) {

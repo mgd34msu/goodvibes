@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { NotReachedError } from '@goodvibes/client-runtime';
 import { askOnce } from './pressed-twice.ts';
 import {
+  PASSKEY_NOT_ASKED,
   StepUpCancelledError,
   callRpcWithStepUp,
   extractStepUpPrompt,
@@ -115,9 +116,6 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
       if (isStepUpCancelledError(err)) {
         throw err;
       }
-      if (!isThere.current) {
-        throw new StepUpCancelledError('The view was closed before the passkey was used.', { cause: err });
-      }
       if (latestClientRef.current !== reqClient) {
         throw new StepUpCancelledError('The connection changed before the passkey was used.', { cause: err });
       }
@@ -130,11 +128,12 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
       });
       // While another page is open, only the passkey can't be asked for. What else went wrong is said there.
       if (!extracted) {
-        throw err;
+        throw isThere.current ? err : new StepUpCancelledError('The view was closed before the answer came.', { cause: err });
       }
       return new Promise<TResult>((resolve, reject) => {
         if (unmountedRef.current) {
-          reject(new StepUpCancelledError('The view was closed before the passkey was used.', { cause: err }));
+          // The person hasn't seen the question, so this is no question they closed
+          reject(new Error(PASSKEY_NOT_ASKED, { cause: err }));
           return;
         }
         if (latestClientRef.current !== reqClient) {

@@ -1,4 +1,4 @@
-import { relative, resolve } from 'node:path';
+import { basename, dirname, relative, resolve } from 'node:path';
 import { channelKindName, channelListener, contractRounds, isUnknownMethod, listeningText, listTemplates, missingSecretsText, readWholeList, unchangeableReason, whyNotDone, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
   firstChars,
@@ -441,7 +441,10 @@ async function readResourceInspector(
       };
     }
     case 'skills': {
-      const res = await callAutoEnableRpc<{
+      const project = projectFolder(tui);
+      // Files come and go without a word. When this fails, so does the list, and that one says why.
+      await callAutoEnableRpc(tui, 'mod-skills', 'skills.discover', { projectRoot: project }).catch(() => {});
+      interface SkillList {
         skills?: Array<{
           id: string;
           project?: string;
@@ -451,13 +454,23 @@ async function readResourceInspector(
           reviewState?: 'draft' | 'approved' | 'rejected';
           problem?: string;
         }>;
-      }>(tui, 'mod-skills', 'skills.list', { project: projectFolder(tui) }).catch(otherwise({ skills: [] }));
+        leftOut?: ReadonlyArray<{ path: string; why: string }>;
+      }
+      const res = await callAutoEnableRpc<SkillList>(tui, 'mod-skills', 'skills.list', { project }).catch(otherwise<SkillList>({ skills: [] }));
       const list = Array.isArray(res?.skills) ? res.skills : [];
+      const notUsed = (res?.leftOut ?? []).map(({ path, why }): ResourceInspectorItem => ({
+        id: `not-used:${path}`,
+        isNote: true,
+        label: basename(path) === 'SKILL.md' ? `${basename(dirname(path))}/SKILL.md` : basename(path),
+        right: 'not used',
+        status: 'warn',
+        detailLines: [path, '', why],
+      }));
       return {
         title: 'Skills',
-        emptyMessage: 'There are no skills yet. A skill is a folder with a SKILL.md file. Press Ctrl+R to look for them.',
+        emptyMessage: 'There are no skills yet. A skill is a folder with a file named SKILL.md.',
         primaryHint: 'read',
-        items: list.map((s) => {
+        items: [...list.map((s) => {
           const reviewState = s.reviewState ?? 'approved';
           const enabled = s.enabled !== false;
           const itemStatus: 'ok' | 'off' | 'warn' = !enabled
@@ -482,7 +495,7 @@ async function readResourceInspector(
               'Enter: read · Ctrl+T: turn on or off · Ctrl+A: approve · Ctrl+X: reject',
             ],
           };
-        }),
+        }), ...notUsed],
       };
     }
     case 'hooks': {

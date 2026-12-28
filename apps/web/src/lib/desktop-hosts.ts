@@ -204,7 +204,7 @@ export async function forgetRemovedHost(
   envId: string,
   token: string | undefined,
   isLeft: boolean,
-  sayAside?: (text: string) => void,
+  sayAside: ((text: string) => void) | undefined,
 ): Promise<void> {
   const host = view.hosts.find(({ id }) => id === hostOfEnvironment(envId));
   if (!host) return;

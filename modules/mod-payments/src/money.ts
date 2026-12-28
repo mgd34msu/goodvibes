@@ -50,6 +50,46 @@ export function currencyScale(currency: string): number {
   return 10 ** currencyMinorDigits(currency);
 }
 
+/** The zeros of the other digits that shops write: Arabic, Persian, Hindi, Bengali and the wide ones of Japanese and Chinese. */
+const OTHER_ZEROS = [0x660, 0x6f0, 0x966, 0x9e6, 0xff10] as const;
+const OTHER_DIGIT_RE = /[\u0660-\u0669\u06F0-\u06F9\u0966-\u096F\u09E6-\u09EF\uFF10-\uFF19]/g;
+const ASCII_SEPARATORS: Readonly<Record<string, string>> = { '\u066B': '.', '\uFF0E': '.', '\u066C': ',', '\uFF0C': ',' };
+/** What the words of East Asia for their money stand for, the first where the shop's currency is another one. */
+const MONEY_WORDS: Readonly<Record<string, readonly [string, ...string[]]>> = {
+  '円': ['JPY'],
+  '원': ['KRW'],
+  '元': ['CNY', 'TWD', 'HKD'],
+  '圆': ['CNY'],
+  '圓': ['TWD', 'HKD', 'CNY'],
+};
+const MONEY_WORD_RE = /(?<=\d) ?([円원元圆圓])/g;
+/** `1'234'567.50`, as in Switzerland. */
+const APOSTROPHE_GROUPS_RE = /(?<![\d.,'\u2019])[1-9]\d{0,2}(?:['\u2019]\d{3}){1,4}(?![\d'\u2019])/g;
+/** `1,23,45,678.50`, as in India. */
+const INDIAN_GROUPS_RE = /(?<![\d.,])[1-9]\d?(?:,\d{2}){1,5},\d{3}(?![\d,])/g;
+/** `19,-` and `19.—`, for an amount without cents. */
+const NO_CENTS_RE = /(?<=\d)[.,][-−–—]{1,2}(?![\d\p{L}])/gu;
+const OTHERWISE_WRITTEN_RE = /[\u0660-\u0669\u06F0-\u06F9\u0966-\u096F\u09E6-\u09EF\uFF10-\uFF19]|\d['\u2019]\d{3}|,\d{2},\d|\d[.,][-−–—]|\d ?[円원元圆圓]/;
+
+/** Amounts the way some countries write them, as the rest of this file reads them. */
+export function readableAmounts(text: string, currency: string): string {
+  if (!OTHERWISE_WRITTEN_RE.test(text)) return text;
+  return text
+    .replace(OTHER_DIGIT_RE, (digit) => {
+      const code = digit.charCodeAt(0);
+      return String(code - OTHER_ZEROS.findLast((zero) => zero <= code)!);
+    })
+    .replace(/(?<=\d)[\u066B\u066C\uFF0E\uFF0C](?=\d)/g, (separator) => ASCII_SEPARATORS[separator]!)
+    .replace(APOSTROPHE_GROUPS_RE, (number, at: number, whole: string) =>
+      number.replace(/['\u2019]/g, /^,\d/.test(whole.slice(at + number.length)) ? '.' : ','))
+    .replace(INDIAN_GROUPS_RE, (number) => number.replaceAll(',', ''))
+    .replace(NO_CENTS_RE, '')
+    .replace(MONEY_WORD_RE, (_, word: string) => {
+      const codes = MONEY_WORDS[word]!;
+      return ` ${codes.includes(currency) ? currency : codes[0]} `;
+    });
+}
+
 /**
  * Parse a decimal amount (string like "$19.99", "1,234.50", "€19,99", or finite number) into exact integer minor units.
  * Returns `null` on invalid, negative, NaN, foreign currency marker conflict, malformed comma grouping,
@@ -67,7 +107,7 @@ export function parseMinorUnits(raw: string | number, currency = 'USD'): MinorUn
     if (!Number.isSafeInteger(scaled) || scaled > MAX_PARSEABLE_MINOR_UNITS || Math.abs(exact - scaled) > 1e-6) return null;
     return scaled;
   }
-  let s = stripInvisibleFormatChars(raw).trim();
+  let s = readableAmounts(stripInvisibleFormatChars(raw), code).trim();
   if (!s || s.startsWith('-') || s.startsWith('−')) return null;
 
   // 1. Validate & strip prefixed dollar markers (US$, US $, CA$, CA $, AU$, NZ$, HK$, SG$, MX$, NT$, C$, A$, S$, R$, etc.)
@@ -246,7 +286,7 @@ export function parseDiscountMinorUnits(raw: string | number, currency = 'USD'):
     if (!Number.isFinite(raw)) return null;
     return parseMinorUnits(Math.abs(raw), currency);
   }
-  const unwrapped = unsignedAmountText(raw);
+  const unwrapped = unsignedAmountText(readableAmounts(stripInvisibleFormatChars(raw), currency.trim().toUpperCase()));
   return unwrapped === null ? null : parseMinorUnits(unwrapped, currency);
 }
 
@@ -653,8 +693,8 @@ function normalizeDollarPrefix(raw: string | undefined): string | undefined {
 }
 
 /** The lines of a text that may hold an amount. None goes over the end of a line, and a line without a digit has none. */
-function linesWithDigits(text: string): string[] {
-  return stripInvisibleFormatChars(text).split('\n').filter((line) => /\d/.test(line)).map((line) => line.trim());
+function linesWithDigits(text: string, currency: string): string[] {
+  return readableAmounts(stripInvisibleFormatChars(text), currency).split('\n').filter((line) => /\d/.test(line)).map((line) => line.trim());
 }
 
 const foldLetters = (letters: string): string => letters.toUpperCase().toLowerCase();
@@ -1040,7 +1080,7 @@ function scanSignedNegativeCurrencyTokens(
  */
 export function hasForeignCurrencyAmount(text: string, expectedCurrency = 'USD'): boolean {
   const code = expectedCurrency.trim().toUpperCase() || 'USD';
-  return linesWithDigits(text).some((line) => {
+  return linesWithDigits(text, code).some((line) => {
     if (!mayHaveMarker(line, code)) return false;
     const tokens = scanMonetaryTokens(line, code);
     return tokens.some((tok) => tok.isForeign)
@@ -1056,7 +1096,7 @@ export function extractCurrencyDiscountMinorValues(text: string, expectedCurrenc
   const code = expectedCurrency.trim().toUpperCase() || 'USD';
   const digits = currencyMinorDigits(code);
   const out: MinorUnits[] = [];
-  for (const line of linesWithDigits(text)) {
+  for (const line of linesWithDigits(text, code)) {
     if (!mayHaveMarker(line, code)) continue;
     const tokens = scanMonetaryTokens(line, code);
     for (const tok of tokens) {
@@ -1077,7 +1117,7 @@ export function extractCurrencyDiscountMinorValues(text: string, expectedCurrenc
 
 /**
  * Return true if `text` contains any currency-marked or decimal/grouped numeric span
- * that fails strict monetary parsing for `expectedCurrency` (e.g. `$999.9999`, `$1,23,456.00`,
+ * that fails strict monetary parsing for `expectedCurrency` (e.g. `$999.9999`, `$12,34.00`,
  * `$1 000.000`, or `1,234 KWD`), even when another valid amount also appears on the same line.
  * Benign bare integer counts (`total items: 2`), percentages (`8.25%`), and validly parsed
  * monetary amounts (`$20.00`, `$1,234.50`, `€1.234,50`, `1 234,50 €`, `€1.000`) return `false`.
@@ -1094,7 +1134,7 @@ export function hasUnparseableMonetaryToken(
   },
 ): boolean {
   const code = expectedCurrency.trim().toUpperCase() || 'USD';
-  return linesWithDigits(text).some((line) => hasUnparseableAmountIn(
+  return linesWithDigits(text, code).some((line) => hasUnparseableAmountIn(
     line,
     code,
     options?.currencyMarkedOnly === true,
@@ -1208,7 +1248,7 @@ export function extractMonetaryMinorValues(text: string, currency = 'USD'): Mino
   const digits = currencyMinorDigits(code);
   const out: MinorUnits[] = [];
   // Without a currency marker only a number with a decimal part is an amount.
-  const lines = linesWithDigits(text).filter((line) => /\d[.,]\d/.test(line) || mayHaveMarker(line, code));
+  const lines = linesWithDigits(text, code).filter((line) => /\d[.,]\d/.test(line) || mayHaveMarker(line, code));
   for (const tok of lines.flatMap((line) => scanMonetaryTokens(line, code))) {
     if (tok.isForeign || tok.isAccountingNegative) continue;
     // Require matching decimal precision when currency uses decimals, or integer when zero-decimal

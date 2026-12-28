@@ -32,9 +32,9 @@ const isProfile = (name: string): boolean => /^Profile\d+$/.test(name);
 /** What the list in `folder` says, for one that lies elsewhere. Which profile is meant is told by the program that has one, not for all. */
 function fromElsewhere(folder: string, text: string): ReturnType<typeof partsOf> {
   const whole = (path = ''): string => (isAbsolute(path) ? path : join(folder, path));
-  return partsOf(text).flatMap(([name, { Name = '', Path, Default, Locked = '1' }]) => {
-    if (isProfile(name)) return Path === undefined ? [] : [[name, { Name, IsRelative: '0', Path: whole(Path) }] as const];
-    return name.startsWith('Install') && Default !== undefined ? [[name, { Default: whole(Default), Locked }] as const] : [];
+  return partsOf(text).flatMap(([name, { Name = '', Path, Default, Locked = '1' }]): [name: string, values: Values][] => {
+    if (isProfile(name)) return Path === undefined ? [] : [[name, { Name, IsRelative: '0', Path: whole(Path) }]];
+    return name.startsWith('Install') && Default !== undefined ? [[name, { Default: whole(Default), Locked }]] : [];
   });
 }
 

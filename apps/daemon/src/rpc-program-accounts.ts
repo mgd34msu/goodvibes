@@ -66,7 +66,7 @@ export function registerProgramAccountRpcs(
     description: "Take back everything that was set for an outside program, with its stored secrets. The program's folder and its sign-in stay.",
     inputSchema: ProgramSchema,
     handler: async (program): Promise<{ readonly reset: true }> => {
-      programAccounts.reset(program);
+      await programAccounts.reset(program);
       return { reset: true };
     },
   });

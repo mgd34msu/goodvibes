@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -206,7 +205,7 @@ async function leftIn(folder: string): Promise<readonly SeenProcess[]> {
   if (sandboxes.length > 0) return lookAt(sandboxes);
   const id = noteIn(folder, GIT_NOTE).split('\n')[1];
   if (!id || !existsSync(join(folder, USED_NOTE))) return [];
-  const { seen, holders } = await readWithHolders([id]);
+  const { seen, holders } = await readWithHolders([id], false);
   return withChildren(seen, (one) => hasVariable(one, COMMAND_ID, id) || Boolean(holders.get(id)?.has(one.pid)));
 }
 

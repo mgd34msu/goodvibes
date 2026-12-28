@@ -544,7 +544,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const hostGen = tui.hostGen;
     const stored = await tui.client.call<{ value?: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING }).catch(() => null);
     if (tui.closed || tui.hostGen !== hostGen) return;
-    const chosen = speechLanguage(stored?.value) ?? '';
+    // Without an answer none is marked as the chosen one.
+    const chosen = stored ? speechLanguage(stored.value) ?? '' : undefined;
     const items: PickerItem[] = [{ tag: '', name: AUTOMATIC_LANGUAGE }, ...speechLanguageChoices()].map(({ tag, name }) => ({
       id: tag,
       label: tag === chosen ? `${name} ✓` : name,

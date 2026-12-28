@@ -124,11 +124,12 @@ class CommandWords {
     this.at = from;
     this.around = ['\\"', '"', "'"].filter((quote) => before.scan.isInQuotes(quote, start));
     this.aroundProgram = this.around.find((quote) => {
-      // In `rg "vault login" src` they are around more than that
-      if (!text.startsWith(quote, from) || !/["'\\/]/.test(text[start - 1] ?? '')) return false;
+      if (!/["'\\/]/.test(text[start - 1] ?? '')) return false;
       const nearby = text.slice(Math.max(0, start - MAX_PATH_CHARS), start);
       const at = nearby.lastIndexOf(quote);
-      return at !== -1 && /^(?:[^"'\n]*[\\/])?$/.test(nearby.slice(at + quote.length));
+      if (at === -1 || !/^(?:[^"'\n]*[\\/])?$/.test(nearby.slice(at + quote.length))) return false;
+      // `'docker login' -p secret`, but not `rg "docker login" src`
+      return text.startsWith(quote, from) || /(?:^|[;|&(\n"'`])$/.test(nearby.slice(Math.max(0, at - 20), at).trimEnd());
     });
   }
 

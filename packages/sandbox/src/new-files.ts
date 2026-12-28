@@ -732,7 +732,7 @@ export class StandInFolders {
       || !last.mounts.every((one, i) => isSameMount(one, mounts[i])) || !last.protectedPaths.every((path, i) => path === protectedPaths[i])
       || ![...last.isFolder].every(([path, was]) => isFolder(path) === was)
     ) return undefined;
-    for (const folder of this.folders) for (const [name, to] of Object.entries(folder.links)) this.carried.set(join(folder.path, name), { kind: 'link', to });
+    for (const folder of this.folders) this.carryLinks(folder);
     return last.left;
   }
 
@@ -853,12 +853,13 @@ export class StandInFolders {
       makeMountPoint(join(folder.path, name), isFolder);
       points.set(name, isFolder);
     }
-    for (const [name, to] of Object.entries(folder.links)) {
-      const path = join(folder.path, name);
-      if (!isKept(name)) symlinkSync(to, path);
-      // What the command does with a link, it does with the real one, unless that is protected.
-      if (!folder.hidden.includes(name)) this.carried.set(path, { kind: 'link', to });
-    }
+    for (const [name, to] of Object.entries(folder.links)) if (!isKept(name)) symlinkSync(to, join(folder.path, name));
+    this.carryLinks(folder);
+  }
+
+  /** What the command does with a link, it does with the real one, unless that is protected. */
+  private carryLinks({ path, links, hidden }: StandInFolder): void {
+    for (const [name, to] of Object.entries(links)) if (!hidden.includes(name)) this.carried.set(join(path, name), { kind: 'link', to });
   }
 
   /** Keeps the helper's list beside the folders, until they are used again. */

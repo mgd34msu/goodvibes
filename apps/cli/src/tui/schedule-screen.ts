@@ -94,7 +94,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
   /** Something ran, or may have while there was no connection. */
   refresh(): void {
     void reloadList(this.tui, this.list, this.isShown).then((isNew) => { if (isNew) this.renderNow(); });
-    if (this.history.rows) void this.history.reload();
+    this.history.follow();
   }
 
   /** The form begins with the project that is open and the time zone that counts now. */

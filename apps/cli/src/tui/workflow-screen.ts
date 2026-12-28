@@ -114,7 +114,7 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
   }
 
   private async loadRuns(): Promise<void> {
-    if (this.runs.rows) void this.runs.reload();
+    this.runs.follow();
     const { opened } = this;
     if (opened) await this.readRun(opened.runId);
   }

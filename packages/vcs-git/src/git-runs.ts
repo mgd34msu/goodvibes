@@ -10,7 +10,7 @@ import { unrefTimer } from '@goodvibes/contracts';
 import {
   afterAskingGit, assertSafeWorkspaceDir, boxGit, buildSanitizedEnv, canGitWriteInSandbox, endGit, forgetGitSettings, gitFoldersToShow, gitSettings, hasGitBox, hasOsContainmentBackend,
   isGitDir, isInWorkFolder, isOwnPlace, isPathAtOrInside, isSystemGitSettingsBroken, isV4GoodVibesWorktreePath, JOINING, keepGitSettings, leadsElsewhere, makeWorkFolder, matchesForbiddenSystemPath,
-  openGitServers, planGitFilters, PrivateFolder, readStreamBounded, removeTreeSync, runContained, spawnContainedProcess, thatStays, type ForGit, type ForLfs,
+  openFolder, openGitServers, planGitFilters, PrivateFolder, readStreamBounded, removeTreeSync, runContained, spawnContainedProcess, thatStays, type ForGit, type ForLfs,
   type GitFilterPlan, type GitServers, type GitSettings, untilSandboxIsKnown, usesFilters,
 } from '@goodvibes/sandbox';
 import { closedPlaces, isClosed, isOpenToChanges } from './closed-places.ts';
@@ -616,6 +616,36 @@ const hasSharedIndex = (gitDir: string): boolean => readdirSync(gitDir).some((na
 const besides = (sandboxCwd: string, paths: readonly (string | undefined)[]): string[] =>
   outermost(realPathsThere(paths).filter((path) => !isPathAtOrInside(path, sandboxCwd)));
 
+/** Makes a folder in another one. False if there is something with this name already, or it can't be made: Git says why then. */
+function makeEmpty(path: string, name: string): boolean {
+  try {
+    const folder = openFolder(path);
+    try {
+      if (folder.has(name)) return false;
+      folder.folder(name, 'make').close();
+      return true;
+    } finally {
+      folder.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+/** Takes it away again when nothing came into it. */
+function removeEmpty(path: string, name: string): void {
+  try {
+    const folder = openFolder(path);
+    try {
+      folder.removeEmpty(name);
+    } finally {
+      folder.close();
+    }
+  } catch {
+    // It is in use.
+  }
+}
+
 async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean): Promise<GitExecResult> {
   const { safeCwd, options, allowed, hardenedArgs, hardenedEnv, filters, elsewhere, links, repository: { layout, files } } = run;
   const { filesWorktree, hookRun, input, signal } = options;
@@ -627,20 +657,25 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
   for (const path of [safeCwd, worktreeRoot, filesWorktree, gitDir, commonDir]) if (path !== undefined && existsSync(path) && realpathSync(path) !== path) throw leadsElsewhere(path);
   const { reads, writes, ownReads, ownWrites } = placesOf(options, settings, filters, isPolicy ? 'policy' : 'commands');
   const top = worktreeRoot ?? gitDir;
+  // With something closed in it, a folder is only shown to a program that starts in it. For a new worktree, Git needs no more of it than `.git`.
+  const isOutOfSight = (folder: string | undefined): folder is string =>
+    folder !== undefined && !isPathAtOrInside(folder, sandboxCwd) && closedPlaces().some((place) => isPathAtOrInside(place, folder));
   const git = isPolicy || top === undefined || gitDir === undefined
     ? { folders: [commonDir, gitDir], fixed: [] }
-    : gitFoldersToShow(top, gitDir, commonDir, top === sandboxCwd || !isV4GoodVibesWorktreePath(top));
+    : gitFoldersToShow(top, gitDir, commonDir, top === sandboxCwd || !(isV4GoodVibesWorktreePath(top) || isOutOfSight(top)));
+  // What is new in a Git folder can lie elsewhere until the run is over. A filter that runs outside has to find the new worktree before that.
+  const isFirstWorktree = !isPolicy && filesWorktree !== undefined && commonDir !== undefined && makeEmpty(commonDir, 'worktrees');
   // Where only a link leads there and commands can't change it, Git can't either.
   const isShut = (path: string | undefined): boolean => path !== undefined && elsewhere.some(({ real, open }) => open === undefined && isPathAtOrInside(path, real));
   const extraRwBinds = besides(sandboxCwd, [
-    safeCwd, worktreeRoot, filesWorktree, ...git.folders.filter((path) => !isShut(path)), ...elsewhere.map(({ open }) => open), ...writes,
+    ...[safeCwd, worktreeRoot, filesWorktree].filter((path) => !isOutOfSight(path)), ...git.folders.filter((path) => !isShut(path)), ...elsewhere.map(({ open }) => open), ...writes,
   ]);
   // What the settings of the repository name is for Git alone, not for a filter or a hook that runs in there with it.
   const ofSettings = isPolicy && (filters.active || hookRun) ? [] : files.filter((path) => !isOwnPlace(path) && !isClosed(path));
   const ofGit = commonDir === undefined ? [] : [...alternatesOf(join(commonDir, 'objects'), links), findIgnoreList(join(commonDir, 'info', 'exclude'))];
   const ways = options.allowHttps || options.allowSsh ? waysOfPerson(safeCwd) : undefined;
   const extraRoBinds = [
-    ...besides(sandboxCwd, [...reads, ...filters.programs, ...(isPolicy ? hookRun?.readable ?? [] : []), ...ofSettings, ...ofGit, ...(ways?.files.filter((file) => !isClosed(file)) ?? []), ...git.folders.filter(isShut), ...elsewhere.map(({ real }) => real)]
+    ...besides(sandboxCwd, [...(isOutOfSight(worktreeRoot) ? [join(worktreeRoot, '.git')] : []), ...reads, ...filters.programs, ...(isPolicy ? hookRun?.readable ?? [] : []), ...ofSettings, ...ofGit, ...(ways?.files.filter((file) => !isClosed(file)) ?? []), ...git.folders.filter(isShut), ...elsewhere.map(({ real }) => real)]
       .filter((path) => path === undefined || !extraRwBinds.some((folder) => isPathAtOrInside(path, folder)))),
     ...git.fixed,
   ];
@@ -719,5 +754,6 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
     }
   } finally {
     for (const folder of [programs, place]) folder?.remove();
+    if (isFirstWorktree) removeEmpty(commonDir, 'worktrees');
   }
 }

@@ -20,6 +20,10 @@ export function stripTrailingSlash(url: string): string {
   return url.replace(/\/+$/, '');
 }
 
+/** `what` is for a person: "A tunnel". */
+export const nameNeeded = (what: string, most: number, code: string): CloudflareControlPlaneError =>
+  new CloudflareControlPlaneError(`${what} needs a name of up to ${most} characters.`, code, 400);
+
 /** Validate Cloudflare account/zone/tunnel/app/policy/record identifiers against path traversal. */
 export function assertCloudflareSlug(value: string, label: string): string {
   const trimmed = cleanString(value);
@@ -141,11 +145,16 @@ export function assertValidAccessTeamDomain(raw: string): string {
   const trimmed = cleanString(raw);
   if (!trimmed) {
     throw new CloudflareControlPlaneError(
-      'Cloudflare Access team domain is required',
+      `Enter the name of your team at Cloudflare, such as my-team${CLOUDFLARE_ACCESS_DOMAIN_SUFFIX}.`,
       'CLOUDFLARE_ACCESS_TEAM_DOMAIN_INVALID',
       400,
     );
   }
+  const wrongTeam = (): CloudflareControlPlaneError => new CloudflareControlPlaneError(
+    `"${redactLocalText(trimmed)}" is not the address of a team at Cloudflare. It looks like my-team${CLOUDFLARE_ACCESS_DOMAIN_SUFFIX}.`,
+    'CLOUDFLARE_ACCESS_TEAM_DOMAIN_INVALID',
+    400,
+  );
 
   let candidate = trimmed;
   if (candidate.includes('://')) {
@@ -153,26 +162,16 @@ export function assertValidAccessTeamDomain(raw: string): string {
     try {
       parsed = new URL(candidate);
     } catch {
-      throw new CloudflareControlPlaneError(
-        `Invalid Cloudflare Access team domain URL: "${redactLocalText(trimmed)}"`,
-        'CLOUDFLARE_ACCESS_TEAM_DOMAIN_INVALID',
-        400,
-      );
+      throw wrongTeam();
     }
     if (parsed.protocol !== 'https:') {
       throw new CloudflareControlPlaneError(
-        `Cloudflare Access team domain must use https:// (got ${parsed.protocol})`,
+        'The address of your team at Cloudflare has to begin with https://.',
         'CLOUDFLARE_ACCESS_TEAM_DOMAIN_INVALID',
         400,
       );
     }
-    if (parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash || (parsed.pathname && parsed.pathname !== '/')) {
-      throw new CloudflareControlPlaneError(
-        'Cloudflare Access team domain must not contain credentials, port, path, query, or fragment',
-        'CLOUDFLARE_ACCESS_TEAM_DOMAIN_INVALID',
-        400,
-      );
-    }
+    if (parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash || (parsed.pathname && parsed.pathname !== '/')) throw wrongTeam();
     candidate = shownHostname(parsed.hostname);
   }
 
@@ -181,21 +180,9 @@ export function assertValidAccessTeamDomain(raw: string): string {
   }
 
   const normalized = assertValidHostname(candidate);
-  if (!normalized.endsWith(CLOUDFLARE_ACCESS_DOMAIN_SUFFIX)) {
-    throw new CloudflareControlPlaneError(
-      `Cloudflare Access team domain must end with "${CLOUDFLARE_ACCESS_DOMAIN_SUFFIX}" (got "${redactLocalText(shownHostname(normalized))}")`,
-      'CLOUDFLARE_ACCESS_TEAM_DOMAIN_INVALID',
-      400,
-    );
-  }
+  if (!normalized.endsWith(CLOUDFLARE_ACCESS_DOMAIN_SUFFIX)) throw wrongTeam();
   const teamPrefix = normalized.slice(0, -CLOUDFLARE_ACCESS_DOMAIN_SUFFIX.length);
-  if (!teamPrefix || teamPrefix.includes('.') || !HOSTNAME_LABEL_RE.test(teamPrefix)) {
-    throw new CloudflareControlPlaneError(
-      `Invalid Cloudflare Access team subdomain "${redactLocalText(shownHostname(teamPrefix))}"`,
-      'CLOUDFLARE_ACCESS_TEAM_DOMAIN_INVALID',
-      400,
-    );
-  }
+  if (!teamPrefix || teamPrefix.includes('.') || !HOSTNAME_LABEL_RE.test(teamPrefix)) throw wrongTeam();
   return normalized;
 }
 

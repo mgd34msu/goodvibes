@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { PassThrough } from 'node:stream';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
@@ -631,7 +631,7 @@ describe('CLI & TUI surface hardening and isolation', () => {
     }
   });
 
-  test('MED-8 & LOW-4: offline mcp repin clears mcp-tool-pins.json AND SQLite expected_digest under lock with stale-lock reclamation', () => {
+  test('MED-8: offline mcp repin clears mcp-tool-pins.json AND SQLite expected_digest of this server only', () => {
     const dir = makeTmp('gv-mcp-repin-db-');
     const pinStore = new McpToolPinStore(join(dir, 'mcp-tool-pins.json'));
     pinStore.verifyOrAutoPin('srv-auto', 'stdio:echo', [{ name: 't1', description: 'd', inputSchema: {} }]);
@@ -655,16 +655,10 @@ describe('CLI & TUI surface hardening and isolation', () => {
     `);
     db.close();
 
-    // Plant a stale lockfile to exercise inode-verified stale-lock reclamation (LOW-4)
-    const lockPath = join(dir, 'mcp-tool-pins.json.lock');
-    writeFileSync(lockPath, '999999\n', { mode: 0o600 });
-    const oldTime = new Date(Date.now() - 60_000);
-    utimesSync(lockPath, oldTime, oldTime);
-
     const res1 = repinMcpServerOffline(dir, 'srv-auto');
-    expect(res1.clearedKeys).toContain('srv-auto::stdio:echo');
+    expect(res1.clearedKeys).toEqual(['srv-auto::stdio:echo']);
+    expect(res1.remainingServers).toBe(1);
     expect(res1.clearedDbDigest).toBe(true);
-    expect(existsSync(lockPath)).toBe(false);
 
     // Explicit pin row MUST NOT be cleared automatically
     const res2 = repinMcpServerOffline(dir, 'srv-explicit');

@@ -637,12 +637,14 @@ function valueFor({ isOnAnotherMachine, knownFolders }: WithValues, name: string
   return knownFolders && /^(?:TMPDIR|TEMP|TMP)$/.test(name) ? knownFolders()?.[name] : process.env[name];
 }
 
-function scriptFor({ readsScripts }: WithValues, path: string): string | undefined {
-  const text = readsScripts ? readScriptAsRun(path, LONGEST_SCRIPT) : undefined;
-  return text !== undefined && detectScriptLanguage(path, text) === 'shell' ? text : undefined;
+function scriptFor({ readsScripts }: WithValues, path: string): Buffer | undefined {
+  const script = readsScripts ? readScriptAsRun(path, LONGEST_SCRIPT) : undefined;
+  if (script === undefined) return undefined;
+  const end = script.indexOf('\n');
+  return detectScriptLanguage(path, script.toString('utf8', 0, end < 0 ? script.length : end)) === 'shell' ? script : undefined;
 }
 
-const asShortText = (script: string | undefined): string | undefined =>
+const asShortText = (script: Buffer | undefined): string | undefined =>
   (script === undefined ? undefined : createHash('sha256').update(script).digest('hex'));
 
 /** With `seen` it is written down there what was asked for. */
@@ -661,22 +663,32 @@ function readWithValues(
     script: (path) => {
       const script = scriptFor(command, path);
       seen?.scripts.set(path, asShortText(script));
-      return script;
+      onWork?.((script?.length ?? 0) / BYTES_READ_A_STEP);
+      return script?.toString();
     },
     isHarmless: namesNothingBig,
     onWork,
   }, command.isUnread);
 }
 
-const isStillSo = (command: WithValues, { variables, scripts, onDisk }: Reading): boolean =>
-  [...variables].every(([name, value]) => valueFor(command, name) === value)
-  && isStillOnDisk(onDisk)
-  && [...scripts].every(([path, script]) => asShortText(scriptFor(command, path)) === script);
+async function isStillSo(command: WithValues, { variables, scripts, onDisk }: Reading, aside: Aside): Promise<boolean> {
+  await aside.pause();
+  if (![...variables].every(([name, value]) => valueFor(command, name) === value) || !isStillOnDisk(onDisk)) return false;
+  for (const [path, script] of scripts) {
+    await aside.pause();
+    if (asShortText(scriptFor(command, path)) !== script) return false;
+  }
+  return true;
+}
 
 /** So many steps take some ten milliseconds. What needs more is done in a thread, which takes longer than that to start. */
 const MOST_STEPS_HERE = 2_500;
+/** Some steps take far longer than others, and all of them do on a busy computer. */
+const MOST_MS_HERE = 35;
 /** To check what was found takes about as long for so many characters as one step does. */
 const CHARS_CHECKED_A_STEP = 1;
+/** And so does it to make a text of so many bytes when they are no text, as in the image that a computer starts from. */
+const BYTES_READ_A_STEP = 1_000;
 
 class TakesLong extends Error {}
 
@@ -686,11 +698,13 @@ async function checkWithValuesAside(command: WithValues, aside: Aside): Promise<
   const { knownFolders, ...others } = command;
   const key = JSON.stringify(others);
   const last = readings.get(key);
-  const before = last && isStillSo(command, last) ? last : undefined;
+  const before = last && await isStillSo(command, last, aside) ? last : undefined;
+  await aside.pause();
   let left = MOST_STEPS_HERE;
+  const from = performance.now();
   const onWork = (steps: number): void => {
     left -= steps;
-    if (left < 0) throw new TakesLong();
+    if (left < 0 || performance.now() - from > MOST_MS_HERE) throw new TakesLong();
   };
   // Where its programs took long already, so will this.
   if (before || !aside.isLong) {
@@ -960,6 +974,44 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   return aside.run(() => decideByRules(ctx, request, aside));
 }
 
+/** From so many characters on, what the rules look at is found out in several steps, so that everything else goes on in between. */
+const LONG_COMMAND = 50_000;
+
+/** What takes long for a long command is remembered, so the rules don't have to find it out again. */
+async function decideInSteps(ctx: PolicyGateEvalContext, request: ReadRequest, aside: Aside): Promise<PolicyDecision> {
+  const { commands, candidates } = await aside.run(() => plainReadings(request));
+  for (const command of candidates) await aside.run(() => pathMatchesSensitivePattern(command));
+  for (const command of commands) {
+    for (const cwd of request.candidateCwds) await aside.run(() => walkShellCommand(command, { cwd, readScripts: true, knownFolders: request.knownFolders }));
+  }
+  const reach = await aside.run(() => reachesProductPastGate(reachOf(request)));
+  return aside.run(() => decideByRules(ctx, { ...request, reach }, aside));
+}
+
+/** The commands of a request in plain form, and what can be read out of each. */
+function plainReadings({ req, allRawCommands, cmdCandidates, inPlainForm: plainReq }: ReadRequest): { readonly commands: readonly string[]; readonly candidates: readonly string[] } {
+  if (plainReq === req) return { commands: allRawCommands, candidates: cmdCandidates };
+  const commands = [
+    ...(plainReq.command ? [plainReq.command] : []),
+    ...extractCommandCandidatesFromRawInput(plainReq.rawInput, plainReq.command),
+  ];
+  return { commands, candidates: [...new Set(commands.flatMap((c) => expandShellCommandCandidates(c, req.workspaceRoot, req.rawInput)))] };
+}
+
+/** What is looked at for whether it reaches GoodVibes itself. */
+const reachOf = ({ req, inPlainForm: plainReq, knownFolders }: ReadRequest): Parameters<typeof reachesProductPastGate>[0] => ({
+  sessionId: req.sessionId,
+  toolName: req.toolName,
+  workspaceRoot: req.workspaceRoot,
+  command: plainReq.command,
+  targetPaths: req.targetPaths,
+  rawInput: plainReq.rawInput,
+  ownsItsInput: req.ownsItsInput,
+  goodvibesHomes: req.goodvibesHomes,
+  knownFolders,
+  ...(req.sandboxed !== undefined ? { sandboxed: req.sandboxed } : {}),
+});
+
 /** What `decide` found out about a request that isn't on the never-run list. */
 interface ReadRequest {
   readonly req: PolicyRequest;
@@ -971,6 +1023,8 @@ interface ReadRequest {
   /** With the temporary folders in it, and that in plain form. */
   readonly inPlainForm: PolicyRequest;
   readonly knownFolders: KnownFolders | undefined;
+  /** Whether it reaches GoodVibes itself, once that was found out in steps. */
+  readonly reach?: ReturnType<typeof reachesProductPastGate>;
 }
 
 /** `otherNames`: what else the files it uses are called, once that was looked up. */
@@ -1031,6 +1085,8 @@ async function decideByRules(
     }
   }
 
+  if (request.reach === undefined && allRawCommands.some(({ length }) => length > LONG_COMMAND)) return decideInSteps(ctx, request, aside);
+
   // The rules below ask the user. At High they tell the decision model what they noticed instead, and it decides.
   // At Medium they still ask, but while the model is failing it is asked first, as they only count when it answers again.
   const decidesAlone = modelDecidesAlone(req);
@@ -1042,32 +1098,12 @@ async function decideByRules(
     return undefined;
   };
 
-  const readAsWritten = plainReq === req;
-  const plainCommands = readAsWritten
-    ? allRawCommands
-    : [
-        ...(plainReq.command ? [plainReq.command] : []),
-        ...extractCommandCandidatesFromRawInput(plainReq.rawInput, plainReq.command),
-      ];
-  const plainCandidates = readAsWritten
-    ? cmdCandidates
-    : [...new Set(plainCommands.flatMap((c) => expandShellCommandCandidates(c, req.workspaceRoot, req.rawInput)))];
+  const { commands: plainCommands, candidates: plainCandidates } = plainReadings(request);
 
   // 0e. Product-reach probe: actions touching GoodVibes binaries or ~/.goodvibes state are not approved by a rule.
   //     Pass raw commands (never quote-stripped `cmdCandidates`) so `reachesProductPastGate`'s built-in AST walker preserves POSIX quoting boundaries.
-  const reachInput = {
-    sessionId: req.sessionId,
-    toolName: req.toolName,
-    workspaceRoot: req.workspaceRoot,
-    command: plainReq.command,
-    targetPaths: req.targetPaths,
-    rawInput: plainReq.rawInput,
-    ownsItsInput: req.ownsItsInput,
-    goodvibesHomes: req.goodvibesHomes,
-    knownFolders,
-    ...(req.sandboxed !== undefined ? { sandboxed: req.sandboxed } : {}),
-  };
-  const atFirst = reachesProductPastGate(reachInput);
+  const reachInput = reachOf(request);
+  const atFirst = request.reach ?? reachesProductPastGate(reachInput);
   // Before that counts, a script is read like a typed command.
   const productReach = atFirst.reachesProduct && hasShellCommands && req.mode !== 'plan'
     ? reachesProductPastGate({ ...reachInput, scriptsInPlainForm: true })

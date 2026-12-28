@@ -1,6 +1,7 @@
 /** Which calls from another place have to be confirmed with a passkey, where the settings ask for one. */
 import { toPrincipalKey, type AuthPrincipal } from './auth-principals.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
+import { PASSKEY_OFFER_RPC_METHODS } from './principal-isolation.ts';
 
 export const PASSKEYS_ARE_OFF = 'This needs a passkey, and the module “Remote Access”, which checks passkeys, is switched off.';
 export const PASSKEY_NOT_CHECKED = 'The passkey could not be checked. Try again.';
@@ -62,9 +63,11 @@ function isCalendarFilePart(method: string, params: unknown): boolean {
 
 /** Everything but reading and the parts above asks. Only this decides it: no module or plugin can say it of its calls. */
 export function needsPasskey(
-  { method, riskClass, params, holder }: CallFromElsewhere, live: Pick<DaemonLiveServices, 'voice' | 'mailFiles'>,
+  { method, riskClass, params, holder }: CallFromElsewhere, live: Pick<DaemonLiveServices, 'voice' | 'mailFiles' | 'remoteAccessService'>,
 ): boolean {
   if (riskClass === 'read' || isCalendarFilePart(method, params)) return false;
+  // A device that was let make its first one has none to confirm that with
+  if (PASSKEY_OFFER_RPC_METHODS.has(method)) return live.remoteAccessService?.stepUp.hasValidRegistrationOffer(holder) !== true;
   if (MAIL_FILES.has(method)) return live.mailFiles?.covers(method, params, holder) !== true;
   if (!PARTS.has(method)) return true;
   if (!method.startsWith('voice.recordings.')) return false;

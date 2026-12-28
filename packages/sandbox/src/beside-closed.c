@@ -91,8 +91,11 @@ static int is_above(const char *path) {
 /* `/proc/self/fd/<folder>/`: no longer than the path of a socket can be. */
 static size add_folder(char *to, long folder) { return add(to, add_number(to, add(to, 0, "/proc/self/fd/"), folder), "/"); }
 
+/* The name of a socket that is a file. */
+struct local { unsigned short family; char path[108]; };
+
 static long bind_at(long socket, long folder, unsigned number) {
-  struct { unsigned short family; char path[108]; } name;
+  struct local name;
   name.family = LOCAL;
   size length = end(name.path, add_name(name.path, add_folder(name.path, folder), number));
   return call(BIND, socket, (long)&name, sizeof name.family + length, 0, 0);
@@ -513,9 +516,43 @@ static long cut_at(const char *path, long length) {
 SHOWN int truncate(const char *path, long length) { return finish(cut_at(path, length)); }
 ALSO(truncate64, truncate);
 
-/* A socket gets a name in the folder for the questions, which GoodVibes then moves to where it was to be. */
+/*
+ * A socket gets a name in the folder for the questions, which GoodVibes then moves to where it was to be. The system goes on
+ * saying the first one, by which nobody finds it. So a link stays there, and says the name that the program has given.
+ */
+static size name_as_given(char *to, const char *name) {
+  char link[MOST];
+  if (!tops || !after((char *)name, "/proc/") || end(link, add(link, add(link, add(link, 0, asks), "/"), name_of(name))) >= MOST) return 0;
+  long got = call(READLINKAT, HERE, (long)link, (long)to, MOST - 1, 0);
+  to[got > 0 ? got : 0] = 0;
+  return got > 0 ? (size)got : 0;
+}
+
+/* `room` is what the program has for it. */
+static int say_as_given(long result, struct local *name, unsigned *length, unsigned room) {
+  char text[sizeof name->path + 1], given[MOST];
+  const size before = sizeof name->family;
+  if (result || !tops || *length <= before || room <= before || name->family != LOCAL) return finish(result);
+  size n = 0;
+  while (n + before < (room < *length ? room : *length) && n < sizeof name->path) { text[n] = name->path[n]; n++; }
+  text[n] = 0;
+  size to = name_as_given(given, text);
+  for (size i = 0; to && i <= to && i + before < room; i++) name->path[i] = given[i];
+  if (to) *length = (unsigned)(before + to + 1);
+  return finish(result);
+}
+
+SHOWN int getsockname(int socket, struct local *name, unsigned *length) {
+  unsigned room = length ? *length : 0;
+  return say_as_given(call(OWN_NAME, socket, (long)name, (long)length, 0, 0), name, length, room);
+}
+SHOWN int getpeername(int socket, struct local *name, unsigned *length) {
+  unsigned room = length ? *length : 0;
+  return say_as_given(call(NAME_OF_OTHER, socket, (long)name, (long)length, 0, 0), name, length, room);
+}
+
 SHOWN int bind(int socket, const void *address, unsigned length) {
-  const struct { unsigned short family; char path[108]; } *name = address;
+  const struct local *name = address;
   char path[sizeof name->path + 1], own_name[40];
   long result = call(BIND, socket, (long)address, length, 0, 0);
   if (result != -NO_ACCESS || !tops || !address || length <= sizeof name->family || length > sizeof *name || name->family != LOCAL || !*name->path) return finish(result);
@@ -532,6 +569,7 @@ SHOWN int bind(int socket, const void *address, unsigned length) {
     long done = ask("socket", 0, 0, real, own_name, 0);
     if (done != PASS) result = done == -IS_THERE ? -NAME_IN_USE : done;
     if (done) unlink_at_question(folder, number);
+    else call(SYMLINKAT, (long)path, folder, (long)own_name, 0, 0);
   }
   call(CLOSE, folder, 0, 0, 0, 0);
   return finish(result);
@@ -543,4 +581,5 @@ static __attribute__((noinline)) int is_made_startable(const char *path) {
   return add_target(real, HERE, path, 0) < MOST && is_beside(real) && ask("start", 0, 0, real, 0, 0) == DONE;
 }
 
+#include "beside-watch.h"
 #include "bun-calls.h"

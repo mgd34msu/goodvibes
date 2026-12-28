@@ -38,8 +38,8 @@ import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
  * later, from this command or another one, has none, so the second process opens it for the command. For what is quicker or
  * only possible with a right, there is a store (`pool`) of empty folders, pipes and files that the command has the rights to
  * already. A folder and a pipe get their name when the command makes one, and a new program gets a file from there when it is
- * started. That goes only on one disk, so there is another store in `/tmp`, for as long as the command runs (`brief`):
- * nothing deletes it there with the session.
+ * started. That goes only on one disk, so there is another store in `/tmp`, and one on the disk of the project
+ * (`other-disks.ts`), for as long as the command runs (`brief`): nothing deletes them there with the session.
  *
  * Arguments: the numbers of the system calls, the filter, how many parts the list has, these parts, and the command. The
  * list has one line for each thing: its kind, a space, and a path. Without a filter, nobody is asked, and no process stays above
@@ -132,8 +132,9 @@ open STDOUT, '>', '/dev/null';
 open STDERR, '>', '/dev/null';
 syswrite $tell_done, pack 'l', $command;
 my ($listener, $calls, $asker, $request, $elsewhere, $folder_name, $has_worktrees, %untold, %known, %folder_at, %above, %given, %written, @terminals, @opened) = (-1);
-# Told when somebody opens a file that is just being cleared.
-$SIG{IO} = 'IGNORE';
+# Told when somebody opens a file that is just being cleared. And when the first process can't be told any more that the
+# command has ended, because it was killed with GoodVibes: then there is still something to take away.
+$SIG{$_} = 'IGNORE' for 'IO', 'PIPE';
 # Meanwhile the command is given its rights.
 note_there();
 {
@@ -393,14 +394,14 @@ sub fill {
   my ($path, $made) = ($pool->{path}, 0);
   # Files, folders, pipes, and what is not to be used right now. All that is there when the command starts.
   @$pool{'f', 'd', 'p', 'r', 'all'} = ([], [], [], [], {});
-  mkdir $path, 0700;
+  my $is_new = mkdir $path, 0700;
   my @s = lstat $path;
-  # Anybody can make one in /tmp.
-  return unless @s && -d _ && $s[4] == $> && !($s[2] & 077);
+  # Anybody can make one in /tmp. On some disks, everything can be read by others.
+  unless (@s && -d _ && $s[4] == $> && !($s[2] & 022)) { rmdir $path if $is_new; return }
   if ($pool->{brief}) {
     # One for this command alone, beside those of others that still run.
     opendir my $others, $path or return;
-    for (readdir $others) { empty("$path/$_") if /\A(\d+)-\d+\z/ && is_over($1) }
+    for (readdir $others) { empty("$path/$_") if /\A(\d+)-\d+\z/ && is_over($1) && is_left("$path/$_") }
     $pool->{brief} = $path;
     $pool->{path} = "$path/$$-" . time;
     # The last one of them may just be taking the folder away.
@@ -412,6 +413,12 @@ sub fill {
   # other one makes.
   open my $lock, '<', $path or return;
   flock $lock, 2;
+  if ($pool->{brief}) {
+    # This one stays locked, because the disk can be shared with a container, where processes have other numbers.
+    $pool->{lock} = $lock;
+    # The disk can be the one of a project.
+    if (open my $ignored, '>', "$path/.gitignore") { print $ignored "*\n" }
+  }
   opendir my $all, $path or return;
   my ($new, %age) = (time);
   for (readdir $all) {
@@ -442,10 +449,11 @@ sub fill {
 sub empty {
   my ($path) = @_;
   opendir my $all, $path or return;
-  for (readdir $all) { rmdir "$path/$_" or unlink "$path/$_" if /\A[fdprt]\d/ }
+  for (readdir $all) { rmdir "$path/$_" or unlink "$path/$_" if /\A(?:[fdprt]\d|\.gitignore\z)/ }
   rmdir $path;
 }
 sub is_over { return !kill(0, $_[0]) && $! == 3 }
+sub is_left { my $lock; return !open($lock, '<', $_[0]) || flock $lock, 6 }
 
 # The number of a thing and when it was made, so that nothing made later is taken for it. For a path or something open.
 sub id_of {
@@ -1212,17 +1220,20 @@ sub start_program {
   return if syscall($n{fcntl}, $open, 1024, 0) != 0 && $! == 11;
   syscall($n{fcntl}, $open, 1024, 2);
   my $disk = (stat $dir)[0];
-  for my $pool (grep { defined $_->{disk} && $_->{disk} == $disk } @pools) {
+  for my $pool (grep { defined $_->{disk} && $_->{disk} == $disk && !$f->{other}{$_->{path}} } @pools) {
     while (@{$pool->{f}} || look_again($pool, 'f') || take_back($pool)) {
       my $was = shift @{$pool->{f}};
       my $next = "$pool->{path}/t$$";
       # Another command of the session may have taken it.
       rename "$pool->{path}/$was", $next or next;
       my ($id) = id_of($next);
-      if (!copy($open, $next, $about) && claim($f, $name, $id) && !rename_with($next, "$dir/$name", 0)) {
+      my $error = copy($open, $next, $about) || (claim($f, $name, $id) ? rename_with($next, "$dir/$name", 0) : 5);
+      if (!$error) {
         $given{$id} = [$pool, $was, $f, $name];
         return;
       }
+      # Another disk after all.
+      $f->{other}{$pool->{path}} = 1 if $error == 18;
       unlink $next;
       last;
     }
@@ -1242,14 +1253,18 @@ sub copy {
   my ($at, $got) = (pack 'q', 0);
   1 while ($got = syscall($n{copy_file_range}, $from, $at, $to, 0, 1 << 30, 0)) > 0;
   my $error = $got < 0 ? $! + 0 : 0;
+  give_facts($path, $about);
+  syscall($n{close}, $to);
+  return $error;
+}
+sub give_facts {
+  my ($path, $about) = @_;
   my ($group, $mode) = unpack 'x24 L S', $about;
   chown -1, $group, $path;
   chmod $mode & 07777, $path;
   # Seconds and their parts.
   my $times = pack 'q4', map { unpack "x$_ q L", $about } 64, 112;
-  syscall($n{utimensat}, $to, 0, $times, 0);
-  syscall($n{close}, $to);
-  return $error;
+  syscall($n{utimensat}, -100, $path, $times, 0);
 }
 # When there is nothing left in the store: a program that isn't running gets a file of its own again.
 sub take_back {
@@ -1339,15 +1354,14 @@ sub move {
   }
   return if $is_closed || $is_closed_to || !$f && !$g;
   if (!$f || !$g) {
-    # The rights of a folder stay behind when something leaves it. A file is opened here then, but another folder can't be
-    # looked after with all that is in it. Told that it is another disk, programs copy.
+    # The rights of a folder stay behind when something leaves it. A file is opened here then.
     return 18 if $flags & 2;
     if ($f) {
       ($to, $to_dir) = in_writable($to_folder, $to_at) or return 18;
       $g = {};
     } else {
       ($from, $dir) = in_writable($folder, $at) or return 18;
-      return 18 if -d "$dir/$from";
+      return move_folder("$dir/$from", $g, $to, $to_dir, $flags) if !-l "$dir/$from" && -d _;
       $f = {};
     }
   }
@@ -1365,6 +1379,54 @@ sub move {
   if ($g->{is_copy} && $to eq 'config' && !$error) { $written{$g->{path}} = $g; save_settings() }
   look_where() if !$error && -d $path_to;
   return $error;
+}
+
+sub move_folder {
+  my ($path, $g, $to, $to_dir, $flags) = @_;
+  my $path_to = "$to_dir/$to";
+  return 18 if $g->{in_trees} || $g->{is_copy};
+  my $is_there = lstat $path_to;
+  if ($is_there) {
+    return 17 if $flags & 1;
+    return 20 unless -d _;
+    if (!is_own($g, $to, $to_dir)) { tell_taken($g, $to); return }
+    return 39 if has_some($path_to);
+  }
+  return 0 if fill_folder($path, $g, $to, $to_dir, $is_there);
+  # Then it is looked after with all that is in it, as a new one is when there is nothing left in the store.
+  claim($g, $to, id_of($path)) or return 5;
+  my $error = rename_with($path, $path_to, $flags & 0xffffffff);
+  look_where() unless $error;
+  return $error;
+}
+# A folder from the store takes the name, or an empty one there that has rights, and gets all that is in the other one.
+sub fill_folder {
+  my ($path, $g, $to, $to_dir, $is_there) = @_;
+  my ($path_to, @s) = ("$to_dir/$to", lstat $path);
+  my $id = $is_there && id_of($path_to);
+  return if $is_there && !(defined $id && ($given{$id} || $there{$id}) && is_plain($path_to));
+  my $open = syscall($n{openat}, -100, $path, 0x280000 | $n{nofollow}, 0);
+  return if $open < 0;
+  push @opened, $open;
+  my $about = about($open);
+  return if !defined $about || ($s[2] & 0700) != 0700 || $s[0] != (stat $to_dir)[0] || !is_plain($path);
+  return unless $is_there || !(take('d', 0700, $g, $to, $to_dir) // 1);
+  my @moved;
+  until (rmdir $path) {
+    my $is_stuck = $! != 39;
+    opendir my $all, $path or $is_stuck = 1;
+    for ($is_stuck ? () : grep { !/\A\.\.?\z/ } readdir $all) {
+      my $error = rename_with("$path/$_", "$path_to/$_", 1);
+      push @moved, $_ unless $error;
+      last if $is_stuck = $error && $error != 2;
+    }
+    next unless $is_stuck;
+    rename_with("$path_to/$_", "$path/$_", 1) for @moved;
+    $is_there || defined remove_folder($path_to) || rmdir $path_to;
+    return;
+  }
+  give_facts($path_to, $about);
+  return 1;
 }
 
 # Everything is done in the folders themselves here, and nothing can be said of a call before its folder is open.
@@ -1417,7 +1479,18 @@ sub make_link {
   my ($f, $from, $dir, $is_closed) = place_of($folder, $at);
   my ($g, $to, $to_dir, $is_closed_to) = place_of($to_folder, $to_at);
   return if $is_closed || $is_closed_to || !$f && !$g || $g && no_more_there($g);
-  return 18 unless $f && $g;
+  if (!$f || !$g) {
+    # The other one is a folder that the command has all rights to, as with a file that is moved.
+    return 18 if ($f || $g)->{is_copy};
+    if ($f) {
+      return if no_more_there($f);
+      ($to, $to_dir) = in_writable($to_folder, $to_at) or return 18;
+      $g = {};
+    } else {
+      ($from, $dir) = in_writable($folder, $at) or return 18;
+      $f = {};
+    }
+  }
   my ($path, $path_to) = ("$dir/$from", "$to_dir/$to");
   my $is_own = is_own($f, $from, $dir);
   return 2 unless defined $is_own;
@@ -1558,7 +1631,11 @@ export function landlockArgs({ before, reading, alone }: LandlockHelper, list: r
   const parts: string[] = [];
   let part = '';
   let size = 0;
+  const isAsked = list.some(([kind]) => kind === 'held' || kind === 'shared');
+  const isSearch = isAsked && onlySearches(argv);
   for (const entry of list) {
+    // It makes nothing.
+    if (isSearch && entry[0] === 'brief') continue;
     const line = lineOf(entry);
     const length = Buffer.byteLength(line);
     if (size + length > PART_BYTES) {
@@ -1569,8 +1646,7 @@ export function landlockArgs({ before, reading, alone }: LandlockHelper, list: r
     size += length;
   }
   if (part) parts.push(part);
-  const isAsked = list.some(([kind]) => kind === 'held' || kind === 'shared');
-  return [...(!isAsked ? alone : onlySearches(argv) ? reading : before), String(parts.length), ...parts, ...argv];
+  return [...(!isAsked ? alone : isSearch ? reading : before), String(parts.length), ...parts, ...argv];
 }
 
 /** How many processes of a helper stand above a command, one below the other. When nothing is asked, it becomes the command. */

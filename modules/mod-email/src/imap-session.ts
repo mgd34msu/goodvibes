@@ -89,15 +89,39 @@ export async function signIn(mailbox: ImapMailbox): Promise<ImapSession> {
 /** The lines of an answer; none when the server refused. */
 export const linesOf = ({ isOk, chunks }: ImapAnswer): readonly string[] => (isOk ? chunks.map(withLiteral) : []);
 
-/**
- * What the folder for sent mails is called where the server does not say which one it is, as IMAP writes it but in small
- * letters, without what stands before the last `/` or `.`.
- */
-const SENT_NAMES: ReadonlySet<string> = new Set([
-  'sent', 'sent items', 'sent mail', 'sent-mail', 'sent messages', 'gesendet', 'gesendete elemente', 'gesendete objekte',
-  'envoy&aok-s', 'messages envoy&aok-s', '&amk-l&aok-ments envoy&aok-s', 'enviados', 'elementos enviados', 'itens enviados', 'inviata',
-  'posta inviata', 'verzonden', 'verzonden items', 'sendt', 'sendte elementer', 'skickat', 'wys&aui-ane', 'elementy wys&aui-ane',
-]);
+/** A folder that every mailbox has, or gets when it is needed. */
+interface UsualFolder {
+  readonly use: 'sent' | 'drafts';
+  readonly isFor: string;
+  /** What a new one is called. */
+  readonly madeAs: string;
+  /**
+   * What it is called where the server does not say which one it is, as IMAP writes it but in small letters, without
+   * what stands before the last `/` or `.`.
+   */
+  readonly names: ReadonlySet<string>;
+}
+
+const SENT: UsualFolder = {
+  use: 'sent',
+  isFor: 'sent mails',
+  madeAs: 'Sent',
+  names: new Set([
+    'sent', 'sent items', 'sent mail', 'sent-mail', 'sent messages', 'gesendet', 'gesendete elemente', 'gesendete objekte',
+    'envoy&aok-s', 'messages envoy&aok-s', '&amk-l&aok-ments envoy&aok-s', 'enviados', 'elementos enviados', 'itens enviados', 'inviata',
+    'posta inviata', 'verzonden', 'verzonden items', 'sendt', 'sendte elementer', 'skickat', 'wys&aui-ane', 'elementy wys&aui-ane',
+  ]),
+};
+
+export const DRAFTS: UsualFolder = {
+  use: 'drafts',
+  isFor: 'drafts',
+  madeAs: 'Drafts',
+  names: new Set([
+    'drafts', 'draft', 'entw&apw-rfe', 'entwurf', 'brouillons', 'brouillon', 'borradores', 'borrador', 'rascunhos', 'rascunho', 'bozze',
+    'concepten', 'kladder', 'udkast', 'utkast', 'kopie robocze', 'wersje robocze', 'szkice', 'robocze',
+  ]),
+};
 
 /** The folder for the mails that were sent from a mailbox. */
 export interface SentFolder {
@@ -107,27 +131,31 @@ export interface SentFolder {
   readonly put: (mail: ComposedMail, sentAt: Date) => Promise<void>;
 }
 
-async function findSentFolder({ send, answerTo }: ImapSession): Promise<string | undefined> {
-  const listed = linesOf(await answerTo(send('LIST "" "*"')));
-  return parseSpecialUseMailboxes(listed).sent
+/** The name of a folder among those that the server `listed`. */
+export async function findFolder({ send, answerTo }: ImapSession, listed: ImapAnswer, { use, names }: UsualFolder): Promise<string | undefined> {
+  const lines = linesOf(listed);
+  const marked = parseSpecialUseMailboxes(lines)[use]
     // Some servers say what their folders are for only when they are asked.
-    ?? parseSpecialUseMailboxes(linesOf(await answerTo(send('LIST "" "*" RETURN (SPECIAL-USE)')))).sent
-    ?? parseListedMailboxes(listed).find(({ mailbox }) => SENT_NAMES.has(mailbox.toLowerCase().replace(/^.*[/.]/, '')))?.mailbox;
+    ?? parseSpecialUseMailboxes(linesOf(await answerTo(send('LIST "" "*" RETURN (SPECIAL-USE)'))))[use];
+  if (marked !== undefined) return marked;
+  const named = parseListedMailboxes(lines).map(({ mailbox }) => mailbox).filter((name) => names.has(name.toLowerCase().replace(/^.*[/.]/, '')));
+  // One within another folder, such as an archive, comes last. Some servers have all folders within the inbox.
+  return named.find((name) => !/[/.]/.test(name)) ?? named.find((name) => /^inbox[/.][^/.]*$/i.test(name)) ?? named[0];
 }
 
-/** For a new mailbox, which can have no folder for sent mails yet. */
-async function createSentFolder({ send, answerTo }: ImapSession): Promise<string> {
+/** For a new mailbox, which can have no such folder yet. */
+export async function createFolder({ send, answerTo }: ImapSession, { isFor, madeAs }: UsualFolder): Promise<string> {
   let refused = '';
   // Some servers have all folders within the inbox.
-  for (const made of ['"Sent"', '"INBOX.Sent"']) {
-    const { isOk, status } = await answerTo(send(`CREATE ${made}`));
+  for (const name of [madeAs, `INBOX.${madeAs}`]) {
+    const { isOk, status } = await answerTo(send(`CREATE "${name}"`));
     if (isOk) {
-      await answerTo(send(`SUBSCRIBE ${made}`));
-      return JSON.parse(made) as string;
+      await answerTo(send(`SUBSCRIBE "${name}"`));
+      return name;
     }
     refused ||= status;
   }
-  throw new Error(refusedByServer('did not create a folder for sent mails', refused));
+  throw new Error(refusedByServer(`did not create a folder for ${isFor}`, refused));
 }
 
 /** Works with the folder for sent mails, over one connection. */
@@ -135,7 +163,7 @@ export async function withSentFolder<T>(mailbox: ImapMailbox, work: (folder: Sen
   const session = await signIn(mailbox);
   const { send, answerTo } = session;
   try {
-    const name = await findSentFolder(session);
+    const name = await findFolder(session, await answerTo(send('LIST "" "*"')), SENT);
     const isFound = ({ chunks }: ImapAnswer): boolean => chunks.some(({ line }) => /^\*\s+SEARCH\s+\d/i.test(line));
     return await work({
       has: async (messageId) => {
@@ -150,7 +178,7 @@ export async function withSentFolder<T>(mailbox: ImapMailbox, work: (folder: Sen
           || isFound(await answerTo(send(`UID SEARCH OR HEADER X-Google-Original-Message-ID ${id} HEADER X-Microsoft-Original-Message-ID ${id}`)));
       },
       put: async (mail, sentAt) => {
-        const folder = name ?? await createSentFolder(session);
+        const folder = name ?? await createFolder(session, SENT);
         const { isOk, status } = await session.append(folder, mail, ['\\Seen'], sentAt);
         if (!isOk) throw new Error(refusedByServer(`did not take the mail into "${folder}"`, status));
       },

@@ -307,16 +307,14 @@ export const ASSIGNMENT_START_KEYWORDS: ReadonlySet<string> = new Set([
 ]);
 
 
+const BACKTICK_OR_ESCAPE_RE = /[\\`]/g;
+
 export function findBacktickClose(input: string, startAfterTick: number): number {
-  let i = startAfterTick;
-  while (i < input.length) {
-    const ch = input[i]!;
-    if (ch === '\\') {
-      i += 2;
-      continue;
-    }
-    if (ch === '`') return i;
-    i += 1;
+  BACKTICK_OR_ESCAPE_RE.lastIndex = startAfterTick;
+  while (BACKTICK_OR_ESCAPE_RE.test(input)) {
+    const at = BACKTICK_OR_ESCAPE_RE.lastIndex - 1;
+    if (input[at] === '`') return at;
+    BACKTICK_OR_ESCAPE_RE.lastIndex = at + 2;
   }
   return -1;
 }
@@ -355,19 +353,5 @@ export function findUnquotedCaseCloseParen(input: string, start = 0): number {
  * POSIX backtick body unescaping: inside `` `...` ``, `\$`, `` \` ``, and `\\` (plus `\"` when inside `"..."`)
  * remove one layer of backslash before the nested command is parsed.
  */
-export function unescapeBacktickBody(body: string, inDoubleQuotes: boolean): string {
-  let out = '';
-  for (let i = 0; i < body.length; i += 1) {
-    const ch = body[i]!;
-    if (ch === '\\' && i + 1 < body.length) {
-      const next = body[i + 1]!;
-      if (next === '$' || next === '`' || next === '\\' || (inDoubleQuotes && next === '"')) {
-        out += next;
-        i += 1;
-        continue;
-      }
-    }
-    out += ch;
-  }
-  return out;
-}
+export const unescapeBacktickBody = (body: string, inDoubleQuotes: boolean): string =>
+  (body.includes('\\') ? body.replace(inDoubleQuotes ? /\\([$`\\"])/g : /\\([$`\\])/g, '$1') : body);

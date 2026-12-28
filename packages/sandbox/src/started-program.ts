@@ -23,9 +23,12 @@ export const hasEnded = ({ exitCode, signalCode }: Pick<OwnGroupProcess, 'exitCo
 /** Goes into the environment of a program, and everything it starts inherits it. The value also makes its number, or names its open file. */
 export type ProgramMark = Readonly<Record<string, string>>;
 
+/** The name of the mark of a command. */
+export const COMMAND_ID = 'GOODVIBES_COMMAND_ID';
+
 /** For a command. In a sandbox of bubblewrap it needs none: what is in there ends with it by itself. */
 export const markForCommand = ({ sandboxedWithBwrap, id }: Pick<WrappedCommand, 'sandboxedWithBwrap' | 'id'>): ProgramMark =>
-  (sandboxedWithBwrap || !canReadProcesses ? {} : { GOODVIBES_COMMAND_ID: id ?? randomUUID() });
+  (sandboxedWithBwrap || !canReadProcesses ? {} : { [COMMAND_ID]: id ?? randomUUID() });
 
 const idIn = (mark: ProgramMark): string | undefined => Object.values(mark)[0];
 

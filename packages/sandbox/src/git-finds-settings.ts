@@ -1,9 +1,9 @@
-import { accessSync, constants, existsSync, readdirSync, utimesSync } from 'node:fs';
+import { accessSync, constants, existsSync, readdirSync, utimesSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { closedGitSettings, hashOf, inBytes, keptIn, quoted, systemHooksPath } from './git-identity.ts';
 import { folderWith } from './kept-folders.ts';
-import { hasSeparateSettings, hooksPathOf, settledStamp, type Submodule } from './worktree-git.ts';
+import { hasSeparateSettings, hooksPathOf, isUnchanged, settledStats, type Submodule } from './worktree-git.ts';
 
 /**
  * The person's own settings for Git are closed to commands, and Git ends when it can't read a file with settings. So a command
@@ -182,19 +182,19 @@ function hooksOf({ real, top }: Repository): { readonly named: string | null; re
   }
 }
 
-/** For each submodule in which there were no hooks: when something in that folder last changed before. */
-const without = new WeakMap<Submodule, string>();
+/** For each submodule in which there were no hooks: what was known about that folder then. */
+const without = new WeakMap<Submodule, Stats>();
 
 /** Those submodules in which Git runs hooks. A repository can have thousands, so one without any isn't read again as long as nothing has changed there. */
 export function withHooks(submodules: readonly Submodule[]): readonly Submodule[] {
   if (submodules.length === 0 || systemHooksPath() !== null) return submodules;
   return submodules.filter((git) => {
-    const hooks = join(git.path, 'hooks');
+    const hooks = `${git.path}/hooks`;
     try {
-      const stamp = settledStamp(hooks);
-      if (stamp !== undefined && without.get(git) === stamp) return false;
+      const [now, then] = [settledStats(hooks), without.get(git)];
+      if (now && then && isUnchanged(now, then)) return false;
       if (hooksPathOf(git.path, git.top) !== null || !readdirSync(hooks).every((name) => name.endsWith('.sample'))) return true;
-      if (stamp !== undefined && !hasSeparateSettings(git.path)) without.set(git, stamp);
+      if (now && !hasSeparateSettings(git.path)) without.set(git, now);
       return false;
     } catch {
       return true;

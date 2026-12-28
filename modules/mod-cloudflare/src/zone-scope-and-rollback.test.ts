@@ -646,6 +646,7 @@ describe('mod-cloudflare', () => {
           });
         }
         if (method === 'GET' && p.endsWith('/user/tokens/verify')) {
+          if (trace.includes(`delete:tok_op_${tokenSeq}`)) return Response.json({ success: false, errors: [{ message: 'Invalid API Token' }] }, { status: 401 });
           return Response.json({ success: true, result: { id: `tok_op_${tokenSeq}`, status: 'active' } });
         }
         if (method === 'GET' && p.endsWith('/cfd_tunnel')) {

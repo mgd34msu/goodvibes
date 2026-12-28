@@ -5,7 +5,6 @@ import {
   AskedTooOftenError,
   askedTooOften,
   BranchNotThereError,
-  cantBeRead,
   defineModule,
   eachListPage,
   type GoodVibesModule,
@@ -18,6 +17,7 @@ import {
   serviceMoved,
   ServiceRefusedError,
   SignInNeededError,
+  whyNotRead,
 } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactKnownValues } from '@goodvibes/redaction';
@@ -568,7 +568,7 @@ export class GitHubForgeService {
       }
     }
     const unread = server.ownHost === undefined ? undefined : TOKEN_KEYS.find((key) => this.savedKeys?.isSaved(key));
-    if (unread !== undefined) throw new SignInNeededError(cantBeRead(unread));
+    if (unread !== undefined) throw new SignInNeededError(whyNotRead(unread, this.savedKeys?.outsideKey?.(unread)));
     return { ...server, token: undefined };
   }
 

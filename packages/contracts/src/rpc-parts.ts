@@ -86,7 +86,7 @@ export const MAY_ONLY = {
   ofOtherComputer: 'The other computer doesn\'t let this one do that.',
   shortTime: 'This connection only lasts for a short time, so devices, passkeys and other computers can\'t be changed with it.',
   onlyThere: 'This can only be done on the computer GoodVibes runs on.',
-  noPasskeyOffer: 'This device can\'t add a passkey now. Offer it one from the computer GoodVibes runs on, then try again.',
+  noPasskeyOffer: 'This device can\'t make a passkey yet. On the computer GoodVibes runs on, open Remote Access and choose "Let it make a passkey" for this device. Then try again here.',
 } as const;
 
 export const notAllowed = (why: string): RefusedError => new RefusedError('FORBIDDEN', why);

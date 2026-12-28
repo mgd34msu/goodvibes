@@ -26,6 +26,8 @@ import {
   type PluginManifest,
   type PluginTrustTier,
 } from '@goodvibes/plugin-sdk';
+import { doAtOnce, type Steps } from '@goodvibes/sandbox';
+import { allOf, PIECE_BYTES, type BundleFile } from './bundle-archive.ts';
 
 /**
  * Deny-by-default plugin capability model, content-bound trust store (`plugin-trust.json`),
@@ -396,35 +398,18 @@ export interface CapturedPluginDirectorySnapshot extends PluginDirectorySnapshot
   readonly totalBytes: number;
 }
 
-/** What a plugin, skill or pack may come to, all its files together: when it is built, checked, installed and loaded. */
-export const MAX_PLUGIN_BYTES = 64 * 1024 * 1024;
-
 const DEFAULT_MAX_CAPTURE_FILE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_CAPTURE_TOTAL_BYTES = 8 * 1024 * 1024;
-/** How many files and folders one may have, when it is installed and when it is loaded. */
-export const MAX_PLUGIN_ENTRIES = 10_000;
-const SNAPSHOT_STREAM_CHUNK_BYTES = 64 * 1024;
 
-export const tooManyPluginFiles = (): Error => new Error(`It has more than ${MAX_PLUGIN_ENTRIES} files and folders, the most a plugin may have.`);
-
-/** What a plugin's files come to with `relPosix` is more than it may be. */
-export function pluginTooLarge(relPosix: string, bytes: number): Error {
-  return new Error(`Too large: with "${relPosix}" the files come to ${(bytes / 1024 / 1024).toFixed(1)} MB, and at most ${MAX_PLUGIN_BYTES / 1024 / 1024} MB are allowed.`);
-}
-
-function hashAndMaybeCaptureRegularFileNoFollow(
+function* hashAndMaybeCaptureRegularFileNoFollow(
   filePath: string,
   relPosix: string,
-  opts: {
-    /** What the files before it come to. */
-    readonly otherBytes: number;
-    readonly capture?: {
-      readonly maxFileBytes: number;
-      readonly remainingTotalBytes: number;
-      readonly shouldCapture?: ((relPosix: string, size: number) => boolean) | undefined;
-    } | undefined;
+  captureCfg?: {
+    readonly maxFileBytes: number;
+    readonly remainingTotalBytes: number;
+    readonly shouldCapture?: ((relPosix: string, size: number) => boolean) | undefined;
   },
-): { readonly digest: string; readonly bytesRead: number; readonly captured?: Buffer | undefined } {
+): Steps<{ readonly digest: string; readonly bytesRead: number; readonly captured?: Buffer | undefined }> {
   const lst = lstatSync(filePath);
   if (lst.isSymbolicLink()) {
     throw new Error(`Refused symbolic link: "${filePath}"`);
@@ -432,7 +417,6 @@ function hashAndMaybeCaptureRegularFileNoFollow(
   if (!lst.isFile()) {
     throw new Error(`Refused non-regular file: "${filePath}"`);
   }
-  if (opts.otherBytes + lst.size > MAX_PLUGIN_BYTES) throw pluginTooLarge(relPosix, opts.otherBytes + lst.size);
   const flags =
     fsConstants.O_RDONLY
     | (fsConstants.O_NOFOLLOW ?? 0)
@@ -444,7 +428,6 @@ function hashAndMaybeCaptureRegularFileNoFollow(
       throw new Error(`Refused non-regular file: "${filePath}"`);
     }
 
-    const captureCfg = opts.capture;
     let shouldBuffer = Boolean(
       captureCfg
       && (!captureCfg.shouldCapture || captureCfg.shouldCapture(relPosix, fst.size))
@@ -457,14 +440,13 @@ function hashAndMaybeCaptureRegularFileNoFollow(
 
     const hash = createHash('sha256');
     const chunks: Buffer[] = [];
-    const chunkBuf = Buffer.allocUnsafe(SNAPSHOT_STREAM_CHUNK_BYTES);
+    const chunkBuf = Buffer.allocUnsafe(Math.max(1, Math.min(PIECE_BYTES, fst.size)));
     let totalRead = 0;
 
     while (true) {
       const n = readSync(fd, chunkBuf, 0, chunkBuf.byteLength, null);
       if (n <= 0) break;
       totalRead += n;
-      if (opts.otherBytes + totalRead > MAX_PLUGIN_BYTES) throw pluginTooLarge(relPosix, opts.otherBytes + totalRead);
       const slice = chunkBuf.subarray(0, n);
       hash.update(slice);
       if (shouldBuffer) {
@@ -475,6 +457,7 @@ function hashAndMaybeCaptureRegularFileNoFollow(
           chunks.push(Buffer.from(slice));
         }
       }
+      yield;
     }
 
     const digest = `sha256:${hash.digest('hex')}`;
@@ -488,15 +471,33 @@ function hashAndMaybeCaptureRegularFileNoFollow(
   }
 }
 
-function walkPluginDirectorySnapshot(
-  pluginDir: string,
-  mainFile = 'index.js',
-  capture?: {
-    readonly maxFileBytes: number;
-    readonly maxTotalBytes: number;
-    readonly shouldCapture?: ((relPosix: string, size: number) => boolean) | undefined;
-  },
-): CapturedPluginDirectorySnapshot {
+/** Which of the files stay in memory. */
+interface SnapshotCapture {
+  readonly maxFileBytes?: number | undefined;
+  readonly maxTotalBytes?: number | undefined;
+  readonly shouldCapture?: ((relPosix: string, size: number) => boolean) | undefined;
+}
+
+/** What one digest says about all files of a folder. */
+function aggregateDigestOf(digests: Readonly<Record<string, string>>): string {
+  const agg = createHash('sha256');
+  for (const key of Object.keys(digests).sort()) {
+    agg.update(key);
+    agg.update('\0');
+    agg.update(digests[key]!);
+    agg.update('\n');
+  }
+  return `sha256:${agg.digest('hex')}`;
+}
+
+/**
+ * A tree walk computing SHA-256 digests of ALL regular files inside `pluginDir` (excluding `.bundle-grant.json`, keeping
+ * `manifest.json` in `aggregateDigest` and out of `codeDigests`). Fails closed on any symlink (dangling, escaping, or
+ * cyclic) to eliminate symlink substitution attacks. It can keep bounded `O_NOFOLLOW` file bytes, so that callers verify
+ * trust AND parse manifests from the exact bytes covered by `aggregateDigest`. A plugin can be of any size: the service
+ * does this with `doInSteps`.
+ */
+export function* snapshotInSteps(pluginDir: string, mainFile = 'index.js', capture?: SnapshotCapture): Steps<CapturedPluginDirectorySnapshot> {
   const rootReal = realpathSync(resolve(pluginDir));
   const normalizedMain = posix.normalize(mainFile.replaceAll('\\', '/')).replace(/^\.\//, '');
   if (
@@ -511,14 +512,12 @@ function walkPluginDirectorySnapshot(
   const fileContents: Record<string, Buffer> = Object.create(null) as Record<string, Buffer>;
   let totalCapturedBytes = 0;
   let totalWalkedBytes = 0;
-  let totalEntries = 0;
 
-  const walk = (absDir: string): void => {
+  const walk = function* (absDir: string): Steps<void> {
     const entries = readdirSync(absDir, { withFileTypes: true });
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
-      totalEntries += 1;
-      if (totalEntries > MAX_PLUGIN_ENTRIES) throw tooManyPluginFiles();
+      yield;
       const absPath = join(absDir, entry.name);
       const lst = lstatSync(absPath);
       if (lst.isSymbolicLink()) {
@@ -528,7 +527,7 @@ function walkPluginDirectorySnapshot(
         throw new Error(`Refused ".git" entry inside plugin directory: "${relative(rootReal, absPath)}"`);
       }
       if (lst.isDirectory()) {
-        walk(absPath);
+        yield* walk(absPath);
         continue;
       }
       if (!lst.isFile()) {
@@ -537,17 +536,10 @@ function walkPluginDirectorySnapshot(
       const relPosix = relative(rootReal, absPath).split(sep).join('/');
       if (relPosix === '.bundle-grant.json') continue;
       const shouldHashCode = relPosix !== 'manifest.json';
-      const streamed = hashAndMaybeCaptureRegularFileNoFollow(absPath, relPosix, {
-        otherBytes: totalWalkedBytes,
-        ...(capture
-          ? {
-              capture: {
-                maxFileBytes: capture.maxFileBytes,
-                remainingTotalBytes: Math.max(0, capture.maxTotalBytes - totalCapturedBytes),
-                ...(capture.shouldCapture ? { shouldCapture: capture.shouldCapture } : {}),
-              },
-            }
-          : {}),
+      const streamed = yield* hashAndMaybeCaptureRegularFileNoFollow(absPath, relPosix, capture && {
+        maxFileBytes: capture.maxFileBytes ?? DEFAULT_MAX_CAPTURE_FILE_BYTES,
+        remainingTotalBytes: Math.max(0, (capture.maxTotalBytes ?? DEFAULT_MAX_CAPTURE_TOTAL_BYTES) - totalCapturedBytes),
+        shouldCapture: capture.shouldCapture,
       });
       totalWalkedBytes += streamed.bytesRead;
       allTrustFiles[relPosix] = streamed.digest;
@@ -561,20 +553,12 @@ function walkPluginDirectorySnapshot(
     }
   };
 
-  walk(rootReal);
-  const sortedKeys = Object.keys(allTrustFiles).sort();
-  const agg = createHash('sha256');
-  for (const key of sortedKeys) {
-    agg.update(key);
-    agg.update('\0');
-    agg.update(allTrustFiles[key]!);
-    agg.update('\n');
-  }
+  yield* walk(rootReal);
   const manifestDigest = allTrustFiles['manifest.json'];
   return {
     rootRealpath: rootReal,
     files,
-    aggregateDigest: `sha256:${agg.digest('hex')}`,
+    aggregateDigest: aggregateDigestOf(allTrustFiles),
     ...(manifestDigest !== undefined ? { manifestDigest } : {}),
     fileContents,
     totalBytes: totalWalkedBytes,
@@ -597,10 +581,10 @@ export function hasSnapshotFile(snapshot: PluginDirectorySnapshot, relPosix: str
 export function readSnapshotFile(
   snapshot: CapturedPluginDirectorySnapshot,
   relPosix: string,
-  maxBytes: number = MAX_PLUGIN_BYTES,
+  maxBytes?: number,
 ): Buffer | undefined {
   const refuseSize = (size: number): void => {
-    if (size > maxBytes) throw fileTooLarge(relPosix, maxBytes);
+    if (maxBytes !== undefined && size > maxBytes) throw fileTooLarge(relPosix, maxBytes);
   };
   const held = Object.hasOwn(snapshot.fileContents, relPosix) ? snapshot.fileContents[relPosix] : undefined;
   if (held) {
@@ -624,42 +608,13 @@ export function readSnapshotFile(
   return bytes;
 }
 
-/**
- * Single-pass tree walk computing SHA-256 digests of ALL regular files inside `pluginDir`
- * (excluding `.bundle-grant.json`, keeping `manifest.json` in `aggregateDigest` and out of
- * `codeDigests`). Fails closed on any symlink (dangling, escaping, or cyclic) to eliminate
- * symlink substitution attacks.
- */
-export function computePluginDirectorySnapshot(pluginDir: string, mainFile = 'index.js'): PluginDirectorySnapshot {
-  const snap = walkPluginDirectorySnapshot(pluginDir, mainFile);
-  return {
-    rootRealpath: snap.rootRealpath,
-    files: snap.files,
-    aggregateDigest: snap.aggregateDigest,
-    ...(snap.manifestDigest !== undefined ? { manifestDigest: snap.manifestDigest } : {}),
-  };
-}
+/** For the command line, where nothing else goes on. */
+export const computePluginDirectorySnapshot = (pluginDir: string, mainFile?: string): PluginDirectorySnapshot =>
+  doAtOnce(snapshotInSteps(pluginDir, mainFile));
 
-/**
- * Single-pass tree walk that captures bounded `O_NOFOLLOW` file bytes alongside the
- * content-bound directory snapshot so callers can verify trust AND parse manifests/payloads
- * exclusively from the exact bytes covered by `aggregateDigest` (eliminating disk TOCTOU).
- */
-export function capturePluginDirectorySnapshot(
-  pluginDir: string,
-  mainFile = 'index.js',
-  opts?: {
-    readonly maxFileBytes?: number | undefined;
-    readonly maxTotalBytes?: number | undefined;
-    readonly shouldCapture?: ((relPosix: string, size: number) => boolean) | undefined;
-  },
-): CapturedPluginDirectorySnapshot {
-  return walkPluginDirectorySnapshot(pluginDir, mainFile, {
-    maxFileBytes: opts?.maxFileBytes ?? DEFAULT_MAX_CAPTURE_FILE_BYTES,
-    maxTotalBytes: opts?.maxTotalBytes ?? DEFAULT_MAX_CAPTURE_TOTAL_BYTES,
-    ...(opts?.shouldCapture ? { shouldCapture: opts.shouldCapture } : {}),
-  });
-}
+/** The same, with those of the files kept in memory that `opts` names. */
+export const capturePluginDirectorySnapshot = (pluginDir: string, mainFile?: string, opts: SnapshotCapture = {}): CapturedPluginDirectorySnapshot =>
+  doAtOnce(snapshotInSteps(pluginDir, mainFile, opts));
 
 function canonicalizeObject(value: unknown): unknown {
   if (value === null || typeof value !== 'object') return value;
@@ -737,15 +692,18 @@ export interface PluginSignatureVerificationResult {
   readonly snapshot?: PluginDirectorySnapshot | undefined;
 }
 
+interface SignatureOptions {
+  readonly requireCodeDigests?: boolean | undefined;
+}
+
+export const validatePluginSignature = (pluginDir: string, publicKeyPem: string, opts?: SignatureOptions): PluginSignatureVerificationResult =>
+  doAtOnce(signatureInSteps(pluginDir, publicKeyPem, opts));
+
 /**
  * Verify Ed25519 signature on `manifest.json` and fail-closed against tampered bytes, missing files,
  * symlink escapes, or unsigned extra code files.
  */
-export function validatePluginSignature(
-  pluginDir: string,
-  publicKeyPem: string,
-  opts?: { readonly requireCodeDigests?: boolean | undefined },
-): PluginSignatureVerificationResult {
+export function* signatureInSteps(pluginDir: string, publicKeyPem: string, opts?: SignatureOptions): Steps<PluginSignatureVerificationResult> {
   const manifestPath = join(pluginDir, 'manifest.json');
   let manifestLst: ReturnType<typeof lstatSync>;
   try {
@@ -770,11 +728,51 @@ export function validatePluginSignature(
   if (manifestLst.size > MAX_MANIFEST_BYTES) {
     return { valid: false, reason: `manifest.json exceeded ${MAX_MANIFEST_BYTES} byte limit`, codeVerified: false };
   }
-  let raw: unknown;
-  let manifestDigest: string;
+  let manifestBytes: Buffer;
   try {
-    const manifestBytes = readRegularFileNoFollow(manifestPath, MAX_MANIFEST_BYTES);
-    manifestDigest = `sha256:${createHash('sha256').update(manifestBytes).digest('hex')}`;
+    manifestBytes = readRegularFileNoFollow(manifestPath, MAX_MANIFEST_BYTES);
+  } catch {
+    return { valid: false, reason: 'Unparseable manifest.json', codeVerified: false };
+  }
+  return yield* checkSignature(manifestBytes, publicKeyPem, (mainFile) => snapshotInSteps(pluginDir, mainFile), opts);
+}
+
+/** The same for one that is still in its archive. */
+export function* archivedSignatureInSteps(
+  files: ReadonlyMap<string, BundleFile>,
+  publicKeyPem: string,
+  opts?: SignatureOptions,
+): Steps<PluginSignatureVerificationResult> {
+  const manifestFile = files.get('manifest.json');
+  if (!manifestFile) return { valid: false, reason: 'Missing manifest.json', codeVerified: false };
+  if (manifestFile.size > MAX_MANIFEST_BYTES) {
+    return { valid: false, reason: `manifest.json exceeded ${MAX_MANIFEST_BYTES} byte limit`, codeVerified: false };
+  }
+  return yield* checkSignature(allOf(manifestFile), publicKeyPem, function* () {
+    const digests: Record<string, string> = Object.create(null) as Record<string, string>;
+    for (const [relPosix, file] of files) {
+      const hash = createHash('sha256');
+      for (const piece of file.pieces()) {
+        hash.update(piece);
+        yield;
+      }
+      digests[relPosix] = `sha256:${hash.digest('hex')}`;
+      yield;
+    }
+    const { 'manifest.json': manifestDigest, ...code } = digests;
+    return { rootRealpath: '', files: code, aggregateDigest: aggregateDigestOf(digests), manifestDigest };
+  }, opts);
+}
+
+function* checkSignature(
+  manifestBytes: Buffer,
+  publicKeyPem: string,
+  snapshotOf: (mainFile: string) => Steps<PluginDirectorySnapshot>,
+  opts: SignatureOptions | undefined,
+): Steps<PluginSignatureVerificationResult> {
+  const manifestDigest = `sha256:${createHash('sha256').update(manifestBytes).digest('hex')}`;
+  let raw: unknown;
+  try {
     raw = JSON.parse(manifestBytes.toString('utf8'));
   } catch {
     return { valid: false, reason: 'Unparseable manifest.json', codeVerified: false };
@@ -806,7 +804,7 @@ export function validatePluginSignature(
 
   let snapshot: PluginDirectorySnapshot;
   try {
-    snapshot = computePluginDirectorySnapshot(pluginDir, manifest.main ?? 'index.js');
+    snapshot = yield* snapshotOf(manifest.main ?? 'index.js');
   } catch (err) {
     return {
       valid: false,
@@ -928,6 +926,22 @@ export interface PluginTrustRecord {
   readonly operatorConfirmed?: boolean | undefined;
   readonly boundDir?: string | undefined;
   readonly contentDigest?: string | undefined;
+  /** Not there when its trust was taken away, or when it was stopped or broke down by itself. */
+  readonly ranLast?: RanLastTrust | undefined;
+}
+
+/** The version that ran last, and what it could do. `ran-last.ts` keeps its files when another one is installed over it. */
+export interface RanLastTrust {
+  readonly tier: 'limited' | 'trusted';
+  readonly contentDigest: string;
+}
+
+function ranLastIn(value: unknown): RanLastTrust | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const { tier, contentDigest } = value as Record<string, unknown>;
+  return (tier === 'limited' || tier === 'trusted') && typeof contentDigest === 'string' && SHA256_DIGEST_RE.test(contentDigest)
+    ? { tier, contentDigest }
+    : undefined;
 }
 
 export interface ResolvedPluginTrust {
@@ -961,6 +975,15 @@ export function resolveEffectiveRuntimeTrustTier(
 interface TrustFileShape {
   readonly version: 1;
   readonly plugins: Record<string, PluginTrustRecord>;
+}
+
+/** The record of one with its key. An older one can be there without its kind. */
+function recordIn({ plugins }: TrustFileShape, id: string, kind: string | undefined): readonly [string, PluginTrustRecord] | undefined {
+  for (const key of [trustRecordKey(id, kind), id]) {
+    const record = Object.hasOwn(plugins, key) ? plugins[key] : undefined;
+    if (record && (key !== id || !kind || !legacyRecordBelongsToOtherKind(record, kind, id))) return [key, record];
+  }
+  return undefined;
 }
 
 /**
@@ -1011,6 +1034,7 @@ export class PluginTrustStore {
             if (sigFp !== undefined && (typeof sigFp !== 'string' || sigFp.trim().length === 0)) continue;
             const sigAlg = rec['signatureAlgorithm'];
             if (sigAlg !== undefined && sigAlg !== 'ed25519-v1') continue;
+            const ranLast = ranLastIn(rec['ranLast']);
 
             cleanPlugins[k] = {
               pluginName,
@@ -1024,6 +1048,7 @@ export class PluginTrustStore {
               ...(operatorConfirmed !== undefined ? { operatorConfirmed } : {}),
               ...(boundDir !== undefined ? { boundDir } : {}),
               ...(contentDigest !== undefined ? { contentDigest } : {}),
+              ...(ranLast ? { ranLast } : {}),
             };
           }
           return { version: 1, plugins: cleanPlugins };
@@ -1164,6 +1189,7 @@ export class PluginTrustStore {
     if (!storageKey || FORBIDDEN_PROTO_KEYS.has(storageKey)) {
       throw new Error(`Invalid plugin name: "${pluginName}"`);
     }
+    const ranLast = tier === 'untrusted' ? undefined : recordIn(data, split.id, effectiveKind)?.[1].ranLast;
     const record: PluginTrustRecord = {
       pluginName: split.id,
       ...(effectiveKind ? { kind: effectiveKind } : {}),
@@ -1175,6 +1201,7 @@ export class PluginTrustStore {
       ...(opts?.operatorConfirmed !== undefined ? { operatorConfirmed: opts.operatorConfirmed } : {}),
       ...(boundDir !== undefined ? { boundDir } : {}),
       ...(contentDigest !== undefined ? { contentDigest } : {}),
+      ...(ranLast ? { ranLast } : {}),
     };
     data.plugins[storageKey] = record;
     // Migrate/remove any legacy bare key belonging to this same kind so stale higher-tier
@@ -1193,19 +1220,7 @@ export class PluginTrustStore {
     const data = this.load();
     const split = splitQualifiedTrustName(pluginName);
     const effectiveKind = kind?.trim() || split.kind;
-    if (effectiveKind) {
-      const qualified = trustRecordKey(split.id, effectiveKind);
-      if (Object.hasOwn(data.plugins, qualified)) {
-        return data.plugins[qualified];
-      }
-      if (Object.hasOwn(data.plugins, split.id)) {
-        const legacy = data.plugins[split.id]!;
-        if (!legacyRecordBelongsToOtherKind(legacy, effectiveKind, split.id)) {
-          return legacy;
-        }
-      }
-      return undefined;
-    }
+    if (effectiveKind) return recordIn(data, split.id, effectiveKind)?.[1];
     const candidates = KNOWN_BUNDLE_TRUST_KINDS
       .map((k) => ({ kind: k, key: trustRecordKey(pluginName, k) }))
       .filter((entry) => Object.hasOwn(data.plugins, entry.key));
@@ -1217,6 +1232,17 @@ export class PluginTrustStore {
       return bare;
     }
     return candidates.length === 1 ? data.plugins[candidates[0]!.key] : undefined;
+  }
+
+  /** Notes which version runs, or with `undefined` that none is to run again when a newer one doesn't start. */
+  noteRan(id: string, kind: string, ranLast: RanLastTrust | undefined): void {
+    const data = this.load();
+    const [key, record] = recordIn(data, id, kind) ?? [];
+    if (key === undefined || !record) return;
+    if (record.ranLast?.tier === ranLast?.tier && record.ranLast?.contentDigest === ranLast?.contentDigest) return;
+    const { ranLast: _, ...others } = record;
+    data.plugins[key] = { ...others, ...(ranLast ? { ranLast } : {}) };
+    this.save(data);
   }
 
   revoke(pluginName: string, kind?: string): boolean {
@@ -1264,11 +1290,15 @@ export class PluginTrustStore {
   }
 
   tierFor(pluginName: string, pluginDir?: string, mainFile?: string, kind?: string): ResolvedPluginTrust {
+    return doAtOnce(this.tierInSteps(pluginName, pluginDir, mainFile, kind));
+  }
+
+  *tierInSteps(pluginName: string, pluginDir?: string, mainFile?: string, kind?: string): Steps<ResolvedPluginTrust> {
     let snap: PluginDirectorySnapshot | undefined;
     let snapFailed = false;
     if (pluginDir) {
       try {
-        snap = computePluginDirectorySnapshot(pluginDir, mainFile);
+        snap = yield* snapshotInSteps(pluginDir, mainFile);
       } catch {
         snapFailed = true;
       }

@@ -1,4 +1,5 @@
-import { cantBeRead, hasLineBreak, hasToLookLike, notEntered, SignInNeededError, type SecretChanges } from './saved-keys.ts';
+import type { OutsideKey } from './key-hold.ts';
+import { cantBeRead, hasLineBreak, hasToLookLike, notEntered, SignInNeededError, whyNotRead, type SecretChanges } from './saved-keys.ts';
 
 /** Reads what is entered under a name. */
 type ReadKey = (name: string) => string | undefined;
@@ -97,6 +98,8 @@ export interface EnteredKeys {
   readonly saved: ReadKey | undefined;
   /** Also true for one that is saved and can't be read. */
   readonly isSaved: ((name: string) => boolean) | undefined;
+  /** Knows why another password manager did not give one. */
+  readonly outsideKey?: ((name: string) => OutsideKey | undefined) | undefined;
 }
 
 export interface EnteredKey {
@@ -105,10 +108,10 @@ export interface EnteredKey {
 }
 
 /** What is entered under a name. What is saved comes first, also when it can't be read. */
-export function readEntered(name: string, { env, saved, isSaved }: EnteredKeys): EnteredKey {
+export function readEntered(name: string, { env, saved, isSaved, outsideKey }: EnteredKeys): EnteredKey {
   const own = saved?.(name);
   const isOwn = Boolean(own?.trim());
-  if (!isOwn && isSaved?.(name)) throw new SignInNeededError(cantBeRead(name));
+  if (!isOwn && isSaved?.(name)) throw new SignInNeededError(whyNotRead(name, outsideKey?.(name)));
   const value = isOwn ? own : env[name];
   if (value !== undefined && LINE_BREAK_RE.test(value)) throw new SignInNeededError(hasLineBreak(name));
   return { value, isSaved: isOwn };

@@ -1,6 +1,7 @@
 import { checkEachFixture, decisionHeader, fixtureCheck, NONE, type FixtureCheck, type NamedDecision } from '../batteries/decision.ts';
 import { choice, noul, type EntryType, type JsonValue, type JudgmentPort } from '../port/types.ts';
 import { captureChoiceAnswer } from '../port/answers.ts';
+import { CALL_LIMIT_MS, withCallLimit } from '../port/deadline.ts';
 import { LIMITS } from '../port/limits.ts';
 import { assertBand, type YesNoBand } from '../readings/bands.ts';
 import { readYesNo, type YesNoReading } from '../readings/readings.ts';
@@ -131,7 +132,9 @@ export function defineRerank(spec: RerankSpec): Rerank {
     async rerank(port, query, candidates, options = {}) {
       if (spec.together) return rankTogether(port, query, candidates, options);
       const scorePair = async ({ id, content }: Candidate): Promise<Ranked> => {
-        const result = await askAs(port, spec, 'rerank', { query, candidate: content }, { match: question }, options);
+        // Each question has the whole time for one: with a slow model the later ones only begin once others are answered.
+        const result = await withCallLimit(port, CALL_LIMIT_MS, options.signal, (signal) =>
+          askAs(port, spec, 'rerank', { query, candidate: content }, { match: question }, { ...options, signal }));
         const rawAnswers = result.answers && typeof result.answers === 'object'
           ? (result.answers as Readonly<Record<string, unknown>>)
           : undefined;

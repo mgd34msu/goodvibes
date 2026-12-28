@@ -67,6 +67,7 @@ function makeHarnessClient(
 
   const client = {
     getState: () => state,
+    openDrivers: async () => {},
     subscribeEvents: (fn: (env: EventEnvelope) => void) => {
       eventListeners.add(fn);
       return () => { eventListeners.delete(fn); };

@@ -1,5 +1,5 @@
 import { nameOfProgram, SECRET_WANTED, secretPromptIn, stateWords } from '@goodvibes/client-runtime';
-import { firstChars, type OneUseSecretPromptRecord } from '@goodvibes/contracts';
+import { DATE_LANGUAGE, firstChars, type OneUseSecretPromptRecord } from '@goodvibes/contracts';
 import { START_AGAIN } from '@goodvibes/contracts/failed-modules';
 import { foldSearchText } from '@goodvibes/contracts/search-text';
 import type { SurfaceLayer } from '../cell-grid.ts';
@@ -284,7 +284,7 @@ export function buildSessionPickerModal(input: {
             ? [{ text: [focused.pinned ? 'Pinned' : '', focused.archived ? 'Archived' : ''].filter(Boolean).join(', '), style: { fg: tokens.textMuted } }]
             : []),
           ...(waitsForSecret(focused) ? [{ text: SECRET_WANTED, style: { fg: tokens.warning } }] : []),
-          ...(focused.updatedAt ? [{ text: `Updated: ${new Date(focused.updatedAt).toLocaleString()}`, style: { fg: tokens.textFaint } }] : []),
+          ...(focused.updatedAt ? [{ text: `Updated: ${new Date(focused.updatedAt).toLocaleString(DATE_LANGUAGE)}`, style: { fg: tokens.textFaint } }] : []),
           ...(focused.matches ? [{ text: '' }, { text: `${focused.matches} in messages`, style: { fg: tokens.brand } }] : []),
           ...(focused.excerpt ? [{ text: focused.excerpt, style: { fg: tokens.textMuted } }] : []),
         ]
@@ -292,7 +292,7 @@ export function buildSessionPickerModal(input: {
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
     const about = focused?.excerpt ?? (focused && [
-      nameOfProgram(focused.driverId), focused.model, focused.branchName, stateWords(focused.status), focused.updatedAt && new Date(focused.updatedAt).toLocaleString(),
+      nameOfProgram(focused.driverId), focused.model, focused.branchName, stateWords(focused.status), focused.updatedAt && new Date(focused.updatedAt).toLocaleString(DATE_LANGUAGE),
     ].filter(Boolean).join(' · '));
     drawNarrowList(frame, rows, bodyTop, { text: about ?? (screen ? ABOUT_CHAT_SCREENS[screen].about : ''), style: { fg: tokens.textMuted } });
   }

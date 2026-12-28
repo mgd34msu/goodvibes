@@ -219,12 +219,14 @@ function takeWay(tui: TuiSessionState, actions: TuiSessionActions, { way, replyI
 function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action: WorkTreeKeyAction): boolean {
   const named = (blk: PaintedWorkTreeBlock): string =>
     (blk.table ? 'the whole table' : blk.code ? 'all of the code' : `"${blk.rawContent.split('\n')[0] ?? ''}"`);
+  const notSaved = (what: string, err: unknown): void =>
+    actions.setTransientStatus(`${what} could not be saved: ${err instanceof Error ? err.message : String(err)}`);
   /** A full disk, for example, is said and ends nothing. */
   const onDisk = (what: string, write: () => void): void => {
     try {
       write();
     } catch (err) {
-      actions.setTransientStatus(`${what} could not be saved: ${err instanceof Error ? err.message : String(err)}`);
+      notSaved(what, err);
     }
   };
   if (action.bookmarkBlock) {
@@ -235,23 +237,26 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
       const res = tui.bookmarks.toggle(key, blk.rawContent.split('\n')[0] ?? blk.id);
       actions.setTransientStatus(res.bookmarked ? `Bookmarked ${named(blk)}` : `Removed bookmark ${named(blk)}`);
       if (!res.bookmarked) return;
-      withBlockText(tui, blk, (text) => onDisk('Its text', () => { tui.bookmarks.saveToFile(text, 'txt', key); }));
+      withBlockText(tui, blk, `Did not save the text of the bookmark ${named(blk)}`, (loading) => loading
+        .then((text) => { tui.bookmarks.saveToFile(text, 'txt', key); })
+        .catch((err: unknown) => notSaved('Its text', err)));
     });
   } else if (action.saveBlock?.file) {
     saveMessageFile(tui, actions, action.saveBlock.file);
   } else if (action.saveBlock) {
     const blk = action.saveBlock;
-    withBlockText(tui, blk, (text) => onDisk('It', () => {
-      const outPath = tui.bookmarks.saveToFile(text, blk.table ? 'md' : 'txt');
-      actions.setTransientStatus(`Saved ${named(blk)} to ${outPath}`);
-    }));
+    withBlockText(tui, blk, `Did not save ${named(blk)}`, (loading) => loading
+      .then((text) => {
+        const outPath = tui.bookmarks.saveToFile(text, blk.table ? 'md' : 'txt');
+        actions.setTransientStatus(`Saved ${named(blk)} to ${outPath}`);
+      })
+      .catch((err: unknown) => notSaved('It', err)));
   } else if (action.copyBlock) {
     const blk = action.copyBlock;
-    withBlockText(tui, blk, (text) => {
-      void copyToClipboard(text, { writeTerminal: tui.writeStdout, cwd: tui.cwd })
+    withBlockText(tui, blk, `Did not copy ${named(blk)}`, (loading) =>
+      copyToClipboard(loading, { writeTerminal: tui.writeStdout, cwd: tui.cwd })
         .then((outcome) => actions.setTransientStatus(formatCopyReceipt(outcome, named(blk))))
-        .catch(() => actions.setTransientStatus(`Could not copy ${named(blk)}`));
-    });
+        .catch((err: unknown) => actions.setTransientStatus(whyNotDone(`Could not copy ${named(blk)}`, err))));
   } else if (action.openAgentId) {
     void openChatOfAgent(tui, actions, action.openAgentId, [...tui.openedFrom, tui.activeSessionId]);
   } else if (action.openTable) {

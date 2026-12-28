@@ -127,7 +127,8 @@ type Frame = Readonly<Record<string, unknown>>;
 
 export interface ClaudeConversationSetup {
   readonly sdk: ClaudeSdk;
-  readonly bin: string;
+  /** Where Claude Code is at a start. Throws when it isn't installed. */
+  readonly bin: () => string;
   readonly env: Readonly<Record<string, string>>;
   readonly spawn: ClaudeSpawnFn;
   readonly session: DriverSessionOptions;
@@ -556,6 +557,15 @@ export class ClaudeConversation implements DriverSession {
 
   // --- The program -----------------------------------------------------------------------------
 
+  /** Which file Claude Code is now; nothing while it is not installed. */
+  private async identity(): Promise<string | undefined> {
+    try {
+      return await programIdentity(this.setup.bin());
+    } catch {
+      return undefined;
+    }
+  }
+
   private ensureRunning({ continuesCutOff = false, promptSuggestions = false, onStarting }: DriverTurnCallbacks): Running {
     if (this.running) return this.running;
     if (this.claudeSessionId === undefined) this.lastTotalCostUsd = 0;
@@ -580,7 +590,7 @@ export class ClaudeConversation implements DriverSession {
       version: undefined,
       startedWith: setting.model,
       setting,
-      identity: programIdentity(this.setup.bin),
+      identity: this.identity(),
       suggests: promptSuggestions,
       openedMode: 'default',
       mode: 'default',
@@ -611,7 +621,8 @@ export class ClaudeConversation implements DriverSession {
   }
 
   private async start(running: Running, resume: string | undefined, continuesCutOff: boolean): Promise<void> {
-    const { session, env, isNonOwnerSession, slowServers, bin } = this.setup;
+    const { session, env, isNonOwnerSession, slowServers } = this.setup;
+    const bin = this.setup.bin();
     const { cwd } = session;
     if (resume !== undefined) adoptClaudeTaskList(env, cwd, this.sessionId, resume);
     const goesOn = continuesCutOff && resume !== undefined;
@@ -2094,7 +2105,7 @@ export class ClaudeConversation implements DriverSession {
       if (variable && { ...env, ...claudeSettingsVariables(env, session.cwd) }[variable]) throw new Error('Claude Code has to start again');
       // After an update, another model runs on the new program, which may be the only one that has it.
       const startedAs = await running.identity;
-      const isUpdated = startedAs !== undefined && await programIdentity(this.setup.bin).then((file) => file !== undefined && file !== startedAs);
+      const isUpdated = startedAs !== undefined && await this.identity().then((file) => file !== undefined && file !== startedAs);
       if (isUpdated && running.startedWith !== next.model && !this.hasWork(running)) throw new Error('Claude Code was updated');
       await claude.query.setModel(next.model);
     }

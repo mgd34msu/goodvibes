@@ -54,7 +54,7 @@ import {
   type EventDraft,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
-import { momentOfText } from '@goodvibes/contracts';
+import { DATE_LANGUAGE, momentOfText } from '@goodvibes/contracts';
 import { SAID_ELSEWHERE_MS, sayBelowChat } from './below-chat.ts';
 import { withModule } from './modal-keys/loaders.ts';
 import { doneNotice, failedNotice, failure, markFor } from './modals/notice.ts';
@@ -95,10 +95,10 @@ const MODULE = 'mod-calendar';
 const NEW_FEED = { label: '', url: '' };
 const PROVIDERS = Object.keys(CALENDAR_PROVIDERS) as ReadonlyArray<CalendarAccount['provider']>;
 
-const MONTH = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' });
-const DAY = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
-const TIME = new Intl.DateTimeFormat(undefined, { timeStyle: 'short' });
-const LAST_DATE = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
+const MONTH = new Intl.DateTimeFormat(DATE_LANGUAGE,{ month: 'long', year: 'numeric' });
+const DAY = new Intl.DateTimeFormat(DATE_LANGUAGE,{ weekday: 'long', month: 'long', day: 'numeric' });
+const TIME = new Intl.DateTimeFormat(DATE_LANGUAGE,{ timeStyle: 'short' });
+const LAST_DATE = new Intl.DateTimeFormat(DATE_LANGUAGE,{ month: 'short', day: 'numeric', timeZone: 'UTC' });
 
 const monthAt = (from: Date, months: number): Date => new Date(from.getFullYear(), from.getMonth() + months, 1);
 const thisMonth = (): Date => monthAt(new Date(), 0);

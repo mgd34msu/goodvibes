@@ -205,9 +205,9 @@ describe('mod-remote-access', () => {
       await hangArrived.promise;
 
       failClientSend = true;
-      await expect(client.cancelRequest('req-hang-1')).rejects.toThrow('client-socket-write-boom');
+      await expect(client.cancelRequest('req-hang-1')).rejects.toThrow('Relay tunnel closed: send-failed');
       // Existing pending request MUST settle cleanly rather than hanging forever on a desynced channel
-      expect((await pendingHangErr).message).toContain('client-socket-write-boom');
+      expect((await pendingHangErr).message).toContain('Relay tunnel closed: send-failed');
       expect(client.isConnected).toBe(false);
       expect(clientCloses).toEqual([{ code: 1011, reason: 'send-failed' }]);
     }
@@ -260,8 +260,8 @@ describe('mod-remote-access', () => {
       armFailOnSecondFragment = true;
       const largeBody = new Uint8Array(6000).fill(0x41);
       await expect(client.request({ method: 'POST', path: '/upload', body: largeBody }))
-        .rejects.toThrow('fragment-2-write-boom');
-      expect((await reg2HangErr).message).toContain('fragment-2-write-boom');
+        .rejects.toThrow('Relay tunnel closed: send-failed');
+      expect((await reg2HangErr).message).toContain('Relay tunnel closed: send-failed');
       expect(client.isConnected).toBe(false);
       expect(clientCloses).toEqual([{ code: 1011, reason: 'send-failed' }]);
     }
@@ -366,8 +366,8 @@ describe('mod-remote-access', () => {
       // Pipe MUST be torn down immediately on daemon, aborting req1 and notifying relay with 'send-failed'
       expect(reg.getStatus().activePipes).toBe(0);
       expect(daemonPipeCloseReasons).toContain('send-failed');
-      expect((await req1Err).message).toMatch(/send-failed|closed|not open/i);
-      expect((await req2Err).message).toMatch(/send-failed|closed|not open/i);
+      expect((await req1Err).message).toMatch(/send-failed|closed/i);
+      expect((await req2Err).message).toMatch(/send-failed|closed/i);
     }
 
     // Case B: fragmented response post-seal throw on 2nd fragment tears down the pipe
@@ -388,8 +388,8 @@ describe('mod-remote-access', () => {
       const bigReq = client.request({ method: 'GET', path: '/big' });
       const bigReqErr = captureRejection(bigReq);
       await fragReqStarted.promise;
-      // It ends with the message about the pipe or with its own receipt that can't be sent any more, whichever comes first
-      expect((await bigReqErr).message).toMatch(/send-failed|closed|not open/i);
+      // Also when its own receipt for the first piece can't be sent any more before it hears of the end
+      expect((await bigReqErr).message).toMatch(/send-failed|closed/i);
       expect(reg.getStatus().activePipes).toBe(0);
       expect(daemonPipeCloseReasons).toContain('send-failed');
     }

@@ -1,6 +1,7 @@
 /** The hooks as pages of the terminal app, opened from their list: when one is ended, removing it, stopping one that runs, and the form for a new one. */
 import { followRunningHooks } from '@goodvibes/client-runtime';
 import {
+  DATE_LANGUAGE,
   EMPTY_HOOK,
   HOOK_ACTIONS,
   HOOK_RUNNERS,
@@ -143,7 +144,7 @@ export class HookScreen extends PagesScreen<HookPage> {
     if (!run) return { title: 'Hook', lines: [{ text: 'It has ended.' }], rows: [] };
     return {
       title: run.name,
-      lines: [{ text: `${runningHookText(run, Date.now())}, since ${new Date(run.startedAt).toLocaleTimeString()}` }],
+      lines: [{ text: `${runningHookText(run, Date.now())}, since ${new Date(run.startedAt).toLocaleTimeString(DATE_LANGUAGE)}` }],
       rows: [{ id: 'stop', label: 'Stop it', isDanger: true, decides: true, run: () => this.attempt(() => this.call('hooks.stop', { id: run.id })) }],
     };
   }

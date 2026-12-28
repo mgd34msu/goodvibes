@@ -1,8 +1,8 @@
 import { Database } from 'bun:sqlite';
 import { spawn as spawnChildProcess } from 'node:child_process';
 import { lookup } from 'node:dns/promises';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { networkInterfaces, tmpdir } from 'node:os';
+import { chmodSync, copyFileSync, existsSync, lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { networkInterfaces } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { nameOfProgram, type GoodVibesClient } from '@goodvibes/client-runtime';
@@ -45,10 +45,11 @@ import {
   type PolicyDecision,
   type PolicyRequest,
 } from '@goodvibes/policy';
-import { createContainedKeychainRunner, endSignals, keepLauncher, launchDetachedCommand, removeTreeSync } from '@goodvibes/sandbox';
+import { createContainedKeychainRunner, endSignals, keepLauncher, launchDetachedCommand } from '@goodvibes/sandbox';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { CommandClient } from './command-client.ts';
 import { withWayOut } from './host-keys.ts';
+import { clearKilledServices, newPassingFolder, notePassingService, removePassingFolder } from './passing-services.ts';
 import { savedAtHome } from './saved-at-home.ts';
 
 export interface DiscoveryFile {
@@ -884,8 +885,7 @@ export async function handleDaemonOrWebCommand(input: {
   let ephemeralDaemonDir: string | null = null;
   let effectiveDataDir = dataDir;
   if (parsed.standalone && !standaloneDaemonOptions?.dataDir) {
-    ephemeralDaemonDir = mkdtempSync(join(tmpdir(), 'gv-standalone-daemon-'));
-    chmodSync(ephemeralDaemonDir, 0o700);
+    ephemeralDaemonDir = newPassingFolder(dataDir, 'standalone-daemon');
     effectiveDataDir = ephemeralDaemonDir;
   }
   let running: RunningDaemon | null = null;
@@ -1011,7 +1011,7 @@ export async function handleDaemonOrWebCommand(input: {
     return exitCode;
   } finally {
     if (ephemeralDaemonDir) {
-      removeTreeSync(ephemeralDaemonDir);
+      removePassingFolder(ephemeralDaemonDir);
     }
   }
 }
@@ -1524,6 +1524,7 @@ export async function bootstrapDaemonConnection(input: {
   let wsUrl: string;
   let token: string;
   if ((sshTarget || standalone) && process.stdout.isTTY) keepLauncher();
+  await clearKilledServices(dataDir);
 
   if (sshTarget) {
     // ALWAYS isolate --ssh inside a fresh ephemeral dataDir seeded read-only with credentials and
@@ -1534,8 +1535,7 @@ export async function bootstrapDaemonConnection(input: {
     // and never contends for a local daemon's dataDir. Only the keys, sign-ins and connections that
     // the person enters are saved there too, by `savedAtHome`.
     const sshSourceDir = standaloneDaemonOptions?.dataDir ?? dataDir;
-    ephemeralStandaloneDir = mkdtempSync(join(tmpdir(), 'gv-ssh-client-'));
-    chmodSync(ephemeralStandaloneDir, 0o700);
+    ephemeralStandaloneDir = newPassingFolder(dataDir, 'ssh-client');
     try {
       copyReadOnlySshClientFiles(sshSourceDir, ephemeralStandaloneDir);
       const snapshot = readPersistedSnapshotReadOnly(sshSourceDir, standaloneDaemonOptions?.dbPath);
@@ -1564,16 +1564,13 @@ export async function bootstrapDaemonConnection(input: {
       });
       enforceSshNativeOnlyDrivers(embeddedDaemon);
     } catch (startErr) {
-      removeTreeSync(ephemeralStandaloneDir);
+      removePassingFolder(ephemeralStandaloneDir);
       throw await withWayOut(startErr, sshSourceDir, ephemeralStandaloneDir);
     }
     wsUrl = embeddedDaemon.wsUrl;
     token = embeddedDaemon.token;
   } else if (standalone) {
-    if (!standaloneDaemonOptions?.dataDir) {
-      ephemeralStandaloneDir = mkdtempSync(join(tmpdir(), 'gv-standalone-'));
-      chmodSync(ephemeralStandaloneDir, 0o700);
-    }
+    if (!standaloneDaemonOptions?.dataDir) ephemeralStandaloneDir = newPassingFolder(dataDir, 'standalone');
     try {
       embeddedDaemon = await startDaemon({
         port: 0,
@@ -1583,7 +1580,7 @@ export async function bootstrapDaemonConnection(input: {
       });
     } catch (startErr) {
       if (ephemeralStandaloneDir) {
-        removeTreeSync(ephemeralStandaloneDir);
+        removePassingFolder(ephemeralStandaloneDir);
       }
       throw startErr;
     }
@@ -1635,6 +1632,7 @@ export async function bootstrapDaemonConnection(input: {
     ({ wsUrl, token } = (service ?? embeddedDaemon)!);
   }
 
+  if (ephemeralStandaloneDir && embeddedDaemon) notePassingService(dataDir, ephemeralStandaloneDir, embeddedDaemon.sink.serviceId);
   return { wsUrl, token, embeddedDaemon, ephemeralStandaloneDir };
 }
 
@@ -1673,7 +1671,7 @@ export async function withDaemonRpcSession<T>(
     try {
       if (conn.embeddedDaemon) await conn.embeddedDaemon.stop();
     } finally {
-      if (conn.ephemeralStandaloneDir) removeTreeSync(conn.ephemeralStandaloneDir);
+      if (conn.ephemeralStandaloneDir) removePassingFolder(conn.ephemeralStandaloneDir);
     }
   }
 }

@@ -18,11 +18,16 @@ interface KeptLog {
   fileLines: number;
   fileBytes: number;
   /** What came after the last line that was written, as it came. The next turn of the service takes it all at once. */
-  waiting?: PluginLogLine[] | undefined;
+  waiting?: NewLine[] | undefined;
 }
 
-function cut(text: string): string {
-  return text.length <= LONGEST_TEXT ? text : `${firstChars(text, LONGEST_TEXT)}… (${text.length - LONGEST_TEXT} more characters)`;
+interface NewLine extends PluginLogLine {
+  /** How many characters of it didn't come, because it is very long. */
+  readonly leftOut: number;
+}
+
+function cut(text: string, leftOut = 0): string {
+  return text.length <= LONGEST_TEXT ? text : `${firstChars(text, LONGEST_TEXT)}… (${text.length - LONGEST_TEXT + leftOut} more characters)`;
 }
 
 function asRow(value: PluginLogLine | Pick<PluginLog, 'dropped'>): string {
@@ -51,9 +56,9 @@ export class PluginLogs {
     private readonly onNewLine?: ((pluginId: string) => void) | undefined,
   ) {}
 
-  add(pluginId: string, level: string, message: string): void {
+  add(pluginId: string, level: string, message: string, leftOut = 0): void {
     const log = this.logOf(pluginId);
-    const line: PluginLogLine = { level, message, timestamp: Date.now() };
+    const line: NewLine = { level, message, timestamp: Date.now(), leftOut };
     if (log.waiting) {
       log.waiting.push(line);
       if (log.waiting.length > LINES_KEPT) {
@@ -83,8 +88,8 @@ export class PluginLogs {
     this.take(pluginId, log, log.waiting.splice(0));
   }
 
-  private take(pluginId: string, log: KeptLog, lines: readonly PluginLogLine[]): void {
-    const fresh = lines.map(({ level, message, timestamp }) => ({ level: cut(level), message: cut(this.clean(message)), timestamp }));
+  private take(pluginId: string, log: KeptLog, lines: readonly NewLine[]): void {
+    const fresh = lines.map(({ level, message, timestamp, leftOut }) => ({ level: cut(level), message: cut(this.clean(message), leftOut), timestamp }));
     log.lines.push(...fresh);
     log.dropped += log.lines.splice(0, Math.max(0, log.lines.length - LINES_KEPT)).length;
     this.store(pluginId, log, fresh);

@@ -11,6 +11,7 @@ import {
   orAborted,
   partitionWorkspaceBinds,
   ProgramNotInstalledError,
+  programToStart,
   ProgramSignInNeededError,
   resolveEffectiveTurnInputParty,
   resolveHarnessBinary,
@@ -38,6 +39,7 @@ import { hasGoneOn } from './added-turns.ts';
 import { CodexAppServer, type CodexSubprocessLike } from './app-server.ts';
 import { CodexConversation } from './conversation.ts';
 import { record, type Fields } from './fields.ts';
+import { firstStart } from './first-start.ts';
 import { readCodexModels, type CodexRequest } from './models.ts';
 import { codexPermissionsForLevel } from './permissions.ts';
 import { ServerSignInEnds, signInToCodexServer } from './server-sign-in.ts';
@@ -102,6 +104,7 @@ export class CodexAgentDriver implements AgentDriver {
 
   private async spawnAppServer(
     cwd: string,
+    signal?: AbortSignal,
     party?: DriverSessionOptions['turnInputParty'],
     folders?: {
       readonly sessionId: string;
@@ -110,11 +113,12 @@ export class CodexAgentDriver implements AgentDriver {
       readonly workingCopies: string | undefined;
     },
   ): Promise<CodexSubprocessLike> {
-    const { home } = this.options;
+    const { home, spawnImpl, spawnContainedImpl } = this.options;
+    const program = programToStart('codex', 'codex', { ...this.options, isStandIn: Boolean(spawnImpl ?? spawnContainedImpl) });
     // Codex does not start with a folder that is not there.
     if (home !== undefined) await mkdir(home, { recursive: true, mode: 0o700 });
     const command = [
-      this.options.binaryPath ?? resolveHarnessBinary('codex', { env: this.options.env }) ?? 'codex',
+      program,
       'app-server',
       ...(this.options.arguments ?? []),
     ];
@@ -122,27 +126,35 @@ export class CodexAgentDriver implements AgentDriver {
       ...buildCodexHarnessEnv(this.env, buildNonOwnerPartyEnv(resolveEffectiveTurnInputParty(party, this.env), this.env)),
       ...(home === undefined ? {} : { CODEX_HOME: home }),
     };
-    if (this.options.spawnImpl) return connected(this.options.spawnImpl(command, { cwd, env }));
-    const handle = spawnExternalProgram(command, {
-      cwd,
-      env,
-      driverId: 'codex',
-      requireOsContainment: this.options.requireOsContainment,
-      sessionId: folders?.sessionId,
-      workspaceRoots: folders?.workspace,
-      extraRoBinds: folders?.attachments ? [folders.attachments] : undefined,
-      extraRwBinds: folders?.workingCopies ? [folders.workingCopies] : undefined,
-      stateDir: this.options.stateDir,
-      spawnContainedImpl: this.options.spawnContainedImpl,
-    });
-    return connected({
-      pid: handle.pid,
-      stdin: handle.stdin,
-      stdout: handle.stdout,
-      stderr: handle.stderr,
-      exited: handle.exited,
-      kill: (signal) => { handle.kill(signal); },
-    });
+    if (spawnImpl) return connected(spawnImpl(command, { cwd, env }));
+    const onStarted = spawnContainedImpl ? undefined : await firstStart(this.folder, signal);
+    try {
+      const handle = spawnExternalProgram(command, {
+        cwd,
+        env,
+        driverId: 'codex',
+        requireOsContainment: this.options.requireOsContainment,
+        sessionId: folders?.sessionId,
+        workspaceRoots: folders?.workspace,
+        extraRoBinds: folders?.attachments ? [folders.attachments] : undefined,
+        extraRwBinds: folders?.workingCopies ? [folders.workingCopies] : undefined,
+        stateDir: this.options.stateDir,
+        spawnContainedImpl,
+      });
+      if (onStarted) void handle.exited.then(onStarted, onStarted);
+      return connected({
+        pid: handle.pid,
+        stdin: handle.stdin,
+        stdout: handle.stdout,
+        stderr: handle.stderr,
+        exited: handle.exited,
+        kill: (sent) => { handle.kill(sent); },
+        onStarted,
+      });
+    } catch (err) {
+      onStarted?.();
+      throw err;
+    }
   }
 
   private get folder(): string {
@@ -152,7 +164,7 @@ export class CodexAgentDriver implements AgentDriver {
   /** Starts Codex, asks it, and ends it again. Throws when it ends without an answer, or `signal` ends it. */
   private async askAppServer<T>(signal: AbortSignal | undefined, ask: (request: CodexRequest) => Promise<T>): Promise<T> {
     signal?.throwIfAborted();
-    const program = await this.spawnAppServer(resolveSafeProbeCwd());
+    const program = await this.spawnAppServer(resolveSafeProbeCwd(), signal);
     const server = new CodexAppServer(program);
     const request: CodexRequest = (method, params) => server.request(method, params);
     const work = (async () => {
@@ -245,7 +257,7 @@ export class CodexAgentDriver implements AgentDriver {
     return async (stage) => {
       const ends = new ServerSignInEnds();
       await withOwnServer(
-        () => this.spawnAppServer(cwd),
+        () => this.spawnAppServer(cwd, stage.signal),
         stage.signal,
         (method, params) => { if (method === 'mcpServer/oauthLogin/completed') ends.note(params); },
         (server) => signInToCodexServer({ server, ends, name, remote }, stage),
@@ -321,7 +333,7 @@ export class CodexAgentDriver implements AgentDriver {
   async openConversations({ signal }: ProgramQuestion = {}): Promise<StoredConversations> {
     if (!this.installedBinary()) throw new ProgramNotInstalledError('Codex is not installed.');
     signal?.throwIfAborted();
-    const program = await this.spawnAppServer(resolveSafeProbeCwd());
+    const program = await this.spawnAppServer(resolveSafeProbeCwd(), signal);
     const server = new CodexAppServer(program);
     const end = async (): Promise<void> => {
       await server.close();
@@ -363,7 +375,7 @@ export class CodexAgentDriver implements AgentDriver {
     const level = sessionAutonomyLevel(sessionOpts);
     const marked = partitionWorkspaceBinds(cwd, additionalWorkspaceRoots, readOnlyWorkspaceRoots);
     return CodexConversation.open({
-      program: await this.spawnAppServer(cwd, turnInputParty, {
+      program: await this.spawnAppServer(cwd, sessionOpts.startSignal, turnInputParty, {
         sessionId: sessionOpts.sessionId,
         workspace: partitionWorkspaceBinds(cwd, additionalWorkspaceRoots, readOnlyWorkspaceRoots, level === 'off' || isNonOwner),
         attachments: attachmentsDir,

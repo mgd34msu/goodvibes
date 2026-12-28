@@ -25,6 +25,7 @@ import {
 import { UNINDEXED_ROWS } from '@goodvibes/sandbox';
 import { readApprovalExtra } from './approval-extra.ts';
 import { findChats, foundTexts } from './chat-search.ts';
+import { ownLevelsOf, SELECT_SESSIONS } from './own-level.ts';
 import {
   CHECKPOINTS_OF_CHAT_SQL,
   listAllSessionWorkspacesBySessionInDb,
@@ -137,6 +138,7 @@ interface RawSessionRow {
   updated_at: number;
   pinned: number | null;
   archived: number | null;
+  overrides_json: string | null;
 }
 
 interface RawSearchMsgRow extends RawMessageRowWithTree {
@@ -165,6 +167,7 @@ function rowToSession(
     driverId: r.driver_id as DriverId,
     ...(r.model ? { model: r.model } : {}),
     ...(r.options_json ? { options: JSON.parse(r.options_json) as SessionRecord['options'] } : {}),
+    ...ownLevelsOf(r.overrides_json),
     ...(r.worktree_path ? { worktreePath: r.worktree_path } : {}),
     ...(r.branch_name ? { branchName: r.branch_name } : {}),
     ...(workspaceRoots && workspaceRoots.length > 0 ? { workspaceRoots: [...workspaceRoots] } : {}),
@@ -192,7 +195,7 @@ function listSessions(db: Database): SessionRecord[] {
   const wsBySession = listAllSessionWorkspacesBySessionInDb(db);
   return queryAllFinalize<RawSessionRow>(
     db,
-    'SELECT * FROM sessions ORDER BY updated_at DESC, created_at DESC, id',
+    `${SELECT_SESSIONS} ORDER BY updated_at DESC, created_at DESC, id`,
   ).map((r) => rowToSession(r, wsBySession.get(r.id)));
 }
 
@@ -212,7 +215,7 @@ function executeSearch(
 
     const titles = queryAllFinalize<{ id: string; title: string }>(db, 'SELECT id, title FROM sessions ORDER BY updated_at DESC');
     const sessionRows = sessionsWithTitle(titles, trimmed, clamped)
-      .flatMap((id) => queryAllFinalize<RawSessionRow>(db, 'SELECT * FROM sessions WHERE id = ?', [id]));
+      .flatMap((id) => queryAllFinalize<RawSessionRow>(db, `${SELECT_SESSIONS} WHERE id = ?`, [id]));
     const sessions = sessionRows.map((r) => {
       const roots = listSessionWorkspacesInDb(db, r.id);
       return rowToSession(r, roots.length > 0 ? roots : undefined);
@@ -389,7 +392,7 @@ function executeSessionDetail(
   return withReadSnapshot(db, () => {
     const sessionRow = queryGetFinalize<RawSessionRow>(
       db,
-      'SELECT * FROM sessions WHERE id = ?',
+      `${SELECT_SESSIONS} WHERE id = ?`,
       [sessionId],
     );
     if (!sessionRow) return undefined;

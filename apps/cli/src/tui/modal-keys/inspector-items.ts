@@ -1,5 +1,5 @@
 /** What stands in the list of an inspector: all its items, those the typed text filters, or what a search found. */
-import { hookStageText, type HooksThatCannotRun, type RunningHook } from '@goodvibes/contracts';
+import { DATE_LANGUAGE, hookStageText, type HooksThatCannotRun, type RunningHook } from '@goodvibes/contracts';
 import { filterInspectorItems, type ResourceInspectorItem } from '../modals.ts';
 import { failure, isListNotLoaded } from '../modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
@@ -50,7 +50,7 @@ const runningHookItem = ({ id, name, stage, target, startedAt, isBackground }: R
   id,
   isRunning: true,
   label: name,
-  desc: `began at ${new Date(startedAt).toLocaleTimeString()}`,
+  desc: `began at ${new Date(startedAt).toLocaleTimeString(DATE_LANGUAGE)}`,
   right: 'running',
   status: 'warn',
   detailLines: [`${hookStageText(stage)}: ${target}`, ...(isBackground ? ['It runs in the background.'] : []), '', 'Press Enter to stop it.'],

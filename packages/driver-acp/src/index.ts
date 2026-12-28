@@ -19,6 +19,7 @@ import {
   readOnlyFoldersNote,
   isPathWithinAnyBindRoot,
   lastWordsRead,
+  END_UNTOLD,
   LEFT_RUNNING,
   NdjsonLineBuffer,
   partitionWorkspaceBinds,
@@ -1337,8 +1338,14 @@ export class AcpAgentDriver implements AgentDriver {
     const endOpenRows = (how: 'done' | 'error' | 'cancelled'): void => {
       for (const callId of openRows) {
         const call = activeToolCalls.get(callId);
-        if (how === 'done' && call && !acpFinalStatus(call.status)) unendedCalls.set(callId, call);
-        activeCallbacks?.onToolResult(callId, how, call?.label, how === 'error' ? 'The turn ended first' : undefined);
+        if (how !== 'done') {
+          activeCallbacks?.onToolResult(callId, how, call?.label, how === 'error' ? 'The turn ended first' : undefined);
+          continue;
+        }
+        if (call && !acpFinalStatus(call.status)) unendedCalls.set(callId, call);
+        const output = call && acpToolOutput(call, sessionOpts.cwd);
+        // Whether a change that was announced has been made isn't known either.
+        activeCallbacks?.onToolResult(callId, END_UNTOLD.status, END_UNTOLD.detail, undefined, output?.kind === 'diff' ? undefined : output);
       }
       openRows.clear();
     };

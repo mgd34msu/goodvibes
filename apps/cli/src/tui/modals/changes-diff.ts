@@ -1,5 +1,5 @@
 import { commitHooksLine, commitRunLine } from '@goodvibes/client-runtime';
-import { mayCall, type CommitRun, type CommitState, type LimitedRights } from '@goodvibes/contracts';
+import { DATE_LANGUAGE, mayCall, type CommitRun, type CommitState, type LimitedRights } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { BookmarkRecord } from '../selection-clipboard.ts';
 import { formatSemanticDiffChip, type SemanticDiffSummary } from '../semantic-diff.ts';
@@ -461,7 +461,7 @@ export function buildBookmarksModal(input: {
     ? [{ label: input.items.length > 0 ? 'No bookmark fits this search.' : 'No bookmarks yet. "Copy, Save or Bookmark" in the menu makes one of a reply.', muted: true }]
     : filtered.map((b, idx) => ({
         label: b.label,
-        right: new Date(b.createdAt).toLocaleDateString(),
+        right: new Date(b.createdAt).toLocaleDateString(DATE_LANGUAGE),
         selected: idx === clamped,
         hitId: `bookmark:${idx}`,
         of: b.key,
@@ -483,7 +483,7 @@ export function buildBookmarksModal(input: {
           { text: focused.label, style: { fg: tokens.text, bold: true } },
           { text: '' },
           ...(focused.savedPath ? [{ text: `Saved file: ${collapseHome(focused.savedPath)}`, style: { fg: tokens.textMuted } }] : []),
-          { text: `Saved: ${new Date(focused.createdAt).toLocaleString()}`, style: { fg: tokens.textFaint } },
+          { text: `Saved: ${new Date(focused.createdAt).toLocaleString(DATE_LANGUAGE)}`, style: { fg: tokens.textFaint } },
         ]
       : [{ text: 'What a bookmark is about stands here.', style: { fg: tokens.textFaint } }];
     insetLines(frame.canvas, p, p.l, p.top, lines);

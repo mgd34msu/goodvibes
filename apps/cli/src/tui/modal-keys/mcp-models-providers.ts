@@ -1,4 +1,4 @@
-import { listNotices, providersWithoutList, storeKeys, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
+import { chatNowUses, listNotices,providersWithoutList, storeKeys, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import {
   deletedKeyNote,
   hiddenPartLine,
@@ -1032,7 +1032,7 @@ export function handleDriversModalKey(
     void tui.client.call('session.update', { sessionId: targetSessionId, driverId: picked.id as DriverId })
       .then(() => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        actions.setTransientStatus(`This chat now uses ${picked.displayName}`);
+        actions.setTransientStatus(chatNowUses(wm.drivers, picked.id));
         void keepOrSay(tui.client, 'drivers.default', picked.id).then((notKept) => {
           if (notKept && !tui.closed) actions.setTransientStatus(notKept);
         });

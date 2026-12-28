@@ -8,7 +8,6 @@ import {
   type AutonomyLevel,
   type DriverId,
   type PermissionMode,
-  type ReasoningEffort,
   type SessionRecord,
   type ShellSnapshot,
 } from '@goodvibes/contracts';
@@ -20,6 +19,7 @@ import {
 } from '../cli-headless.ts';
 import { handleAcpCommand } from '../cli-management-commands.ts';
 import type { IntakeBinding } from '../intake-journal.ts';
+import { setForRun } from '../run-overrides.ts';
 import { folderOfSession, inStartFolder, lastChat, projectToStartIn, type StartedIn } from '../session-folder.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import type { TypedAhead } from '../tui/typed-ahead.ts';
@@ -350,22 +350,12 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
   const activeAutonomyLevel: AutonomyLevel | undefined = isWithoutYolo && parsed.autonomy === 'yolo' ? undefined : parsed.autonomy;
   const activeModeOverride: PermissionMode | undefined = mode ?? (activeAutonomyLevel ? autonomyLevelToPermissionMode(activeAutonomyLevel) : undefined);
   if (mode || activeAutonomyLevel || parsed.effort || parsed.systemPrompt) {
-    const ovRes = await activeClient.call<{
-      ok: boolean;
-      previous?: {
-        permissionMode?: PermissionMode;
-        autonomyLevel?: AutonomyLevel;
-        reasoningEffort?: ReasoningEffort;
-        systemPrompt?: string;
-      } | null;
-    }>('session.setOverrides', {
-      sessionId: session.id,
+    lifecycle.overrideSessionToRestore = await setForRun(activeClient, session.id, {
       ...(mode ? { permissionMode: mode } : {}),
       ...(activeAutonomyLevel ? { autonomyLevel: activeAutonomyLevel } : {}),
       ...(parsed.effort ? { reasoningEffort: parsed.effort } : {}),
       ...(parsed.systemPrompt ? { systemPrompt: parsed.systemPrompt } : {}),
     });
-    lifecycle.overrideSessionToRestore = { sessionId: session.id, previous: ovRes.previous ?? null };
   }
 
   // Apply transient session-scoped --allowed-tools / --disallowed-tools rules
@@ -420,6 +410,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
 
   const opensAt = activeAutonomyLevel
     ?? (activeModeOverride ? permissionModeToAutonomyLevel(activeModeOverride) : undefined)
+    ?? session.autonomyLevel
     ?? snapshot.autonomyLevel
     ?? permissionModeToAutonomyLevel(snapshot.permissionMode);
   return {

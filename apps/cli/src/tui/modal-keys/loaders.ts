@@ -1,6 +1,7 @@
 import { basename, dirname, relative, resolve } from 'node:path';
 import { channelKindName, channelListener, contractRounds, isUnknownMethod, listeningText, listTemplates, missingSecretsText, readWholeList, unchangeableReason, whyNotDone, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
+  DATE_LANGUAGE,
   firstChars,
   hiddenPartLine,
   hookEndText,
@@ -438,7 +439,7 @@ async function readResourceInspector(
             ...(n.body ? [n.body, ''] : []),
             ...(n.aliases?.length ? [`Also called ${n.aliases.join(', ')}`] : []),
             ...(n.links ?? []).map(({ title, relation, direction }) => (direction === 'outgoing' ? `${relation.replaceAll('_', ' ')} ${title}` : `${title} ${relation.replaceAll('_', ' ')} this`)),
-            `${n.revision > 1 ? `Version ${n.revision}, changed` : 'Saved'} ${new Date(n.updatedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}${n.writtenBy && n.writtenBy !== 'owner' ? ` by ${n.writtenBy}` : ''}`,
+            `${n.revision > 1 ? `Version ${n.revision}, changed` : 'Saved'} ${new Date(n.updatedAt).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' })}${n.writtenBy && n.writtenBy !== 'owner' ? ` by ${n.writtenBy}` : ''}`,
             ...(n.sourceUri ? [`From ${n.sourceUri}`] : []),
             `ID: ${n.id}`,
             'Press Ctrl+D to delete this entry.',
@@ -448,8 +449,6 @@ async function readResourceInspector(
     }
     case 'skills': {
       const project = projectFolder(tui);
-      // Files come and go without a word. When this fails, so does the list, and that one says why.
-      await callAutoEnableRpc(tui, 'mod-skills', 'skills.discover', { projectRoot: project }).catch(() => {});
       interface SkillList {
         skills?: Array<{
           id: string;
@@ -463,6 +462,8 @@ async function readResourceInspector(
         leftOut?: ReadonlyArray<{ path: string; why: string }>;
       }
       const res = await callAutoEnableRpc<SkillList>(tui, 'mod-skills', 'skills.list', { project }).catch(otherwise<SkillList>({ skills: [] }));
+      // Files come and go without a word. What is known shows at once, and `followList` shows what is found now.
+      void callAutoEnableRpc(tui, 'mod-skills', 'skills.discover', { projectRoot: project }).catch(() => {});
       const list = Array.isArray(res?.skills) ? res.skills : [];
       const notUsed = (res?.leftOut ?? []).map(({ path, why }): ResourceInspectorItem => ({
         id: `not-used:${path}`,

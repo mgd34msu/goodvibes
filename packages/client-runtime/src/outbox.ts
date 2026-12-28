@@ -2,6 +2,7 @@
  * What GoodVibes was to do and did not get done, as both apps show it: what was cut off by a restart, so that nobody
  * knows whether it was done, or what failed at every try. The person says for each whether it is tried again.
  */
+import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
 import type { ProgramRpcCall } from './program-models.ts';
 
 export interface OutboxRow {
@@ -71,7 +72,7 @@ export function outboxRowName({ kind, payload }: OutboxRow): string {
 export function outboxRowAbout({ attempts, deadLetteredAt }: OutboxRow, chat: string | undefined): string {
   return [
     ...(chat ? [`in "${chat}"`] : []),
-    ...(deadLetteredAt ? [`given up ${new Date(deadLetteredAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`] : []),
+    ...(deadLetteredAt ? [`given up ${new Date(deadLetteredAt).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' })}`] : []),
     `tried ${attempts === 1 ? 'once' : `${attempts} times`}`,
   ].join(', ');
 }

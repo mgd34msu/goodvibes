@@ -1320,6 +1320,7 @@ describe('L13: Mutation list/panel refreshes across AutomationView and PersonalV
       if (method === 'jira.issueTypes.list') {
         return { issueTypes: [{ id: '1', name: 'Task', isSubtask: false }], preset: '1' };
       }
+      if (method === 'jira.issueFields.list') return { fields: [] };
       return {};
     });
 

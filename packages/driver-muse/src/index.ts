@@ -32,6 +32,7 @@ import {
   isFullAccessLevel,
   isListedModel,
   KnownTurns,
+  LEFT_RUNNING,
   sessionAutonomyLevel,
   readTaskList,
   ShellCommands,
@@ -40,6 +41,7 @@ import {
   tooLargeText,
   PROGRAM_STOP_GRACE_MS,
   ProgramNotInstalledError,
+  programToStart,
   SteerNotPossibleError,
   usableChoice,
   watchReply,
@@ -464,7 +466,8 @@ export class MuseAgentDriver implements AgentDriver {
 
   async startSession(sessionOpts: DriverSessionOptions): Promise<DriverSession> {
     assertDriverModelCompatible('muse', sessionOpts.model);
-    const bin = this.options.binaryPath ?? resolveHarnessBinary('muse', { env: this.options.env }) ?? 'muse';
+    const { spawnImpl, spawnContainedImpl } = this.options;
+    const bin = programToStart('muse', 'muse', { ...this.options, isStandIn: Boolean(spawnImpl ?? spawnContainedImpl) });
     const sourceEnv = this.options.env ?? process.env;
     const effectiveParty = resolveEffectiveTurnInputParty(sessionOpts.turnInputParty, sourceEnv);
     const partyEnv = buildNonOwnerPartyEnv(effectiveParty, sourceEnv);
@@ -615,7 +618,7 @@ export class MuseAgentDriver implements AgentDriver {
         left.add(id);
         shell.leave(id);
         if (kind !== 'subagent') ownReplies.leave(id, kind, label);
-        if (!isStopped) safeInvokeCallback(() => { turn.callbacks.onToolResult(id, 'done', 'Still running in the background'); });
+        if (!isStopped) safeInvokeCallback(() => { turn.callbacks.onToolResult(id, LEFT_RUNNING.status, LEFT_RUNNING.detail); });
       }
       openSteps.clear();
     };

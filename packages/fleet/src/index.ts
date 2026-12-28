@@ -81,6 +81,8 @@ export interface FleetControlHandlers {
   readonly onPauseNode?: ((node: FleetProcessNode) => void) | undefined;
   readonly onResumeNode?: ((node: FleetProcessNode) => Promise<boolean | void> | boolean | void) | undefined;
   readonly onSteerNode?: ((node: FleetProcessNode, message: string) => Promise<boolean | void> | boolean | void) | undefined;
+  /** The user has stopped a chat of this computer in the list of agents. What stops one for another reason doesn't say so. */
+  readonly onChatStoppedByUser?: ((sessionId: string) => void) | undefined;
   /** Optional remote cluster control hook invoked transparently when a node has `hostNodeId` set. */
   readonly onRemoteControl?: FleetRemoteControlHandler | undefined;
   /** The sessions that were paused when the service last ended. */
@@ -349,6 +351,12 @@ export class FleetCoordinator {
     if (liveMetaState === 'killed' || liveMetaState === 'interrupted') return true;
     const liveSubState = this.metaById.get(`sub_${sessionId}`)?.state;
     return liveSubState === 'killed' || liveSubState === 'interrupted';
+  }
+
+  /** The user has stopped `node` in the list of agents. */
+  noteStoppedByUser(node: FleetNodeRecord | FleetProcessNode | undefined): void {
+    const sessionId = node && !isRemoteFleetNode(node) ? this.resolveSessionNodeSessionId(node) : undefined;
+    if (sessionId !== undefined) this.handlers.onChatStoppedByUser?.(sessionId);
   }
 
   /** Clear an operator termination tombstone for `sessionId` (e.g. when the owner explicitly starts a new turn). */
@@ -2485,6 +2493,7 @@ export function createFleetModule(
         handler: async (p) => {
           assertCanControlNode(p.nodeId);
           const stopped = await fleet.stopNodeAsync(p.nodeId);
+          fleet.noteStoppedByUser(stopped);
           return { ok: Boolean(stopped), node: filterNodeRecord(stopped) };
         },
       });
@@ -2496,6 +2505,7 @@ export function createFleetModule(
         handler: async (p) => {
           assertCanControlNode(p.nodeId);
           const node = await fleet.interruptNodeAsync(p.nodeId);
+          fleet.noteStoppedByUser(node);
           return { ok: Boolean(node), node: filterProcessNode(node) };
         },
       });
@@ -2507,6 +2517,7 @@ export function createFleetModule(
         handler: async (p) => {
           assertCanControlNode(p.nodeId);
           const node = await fleet.killNodeAsync(p.nodeId);
+          fleet.noteStoppedByUser(node);
           return { ok: Boolean(node), node: filterProcessNode(node) };
         },
       });

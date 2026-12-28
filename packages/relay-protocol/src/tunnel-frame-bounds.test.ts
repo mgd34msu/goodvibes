@@ -349,8 +349,8 @@ describe('RelayTunnelSession incoming frame, queue, and message bounds', () => {
         await Promise.resolve();
         await Promise.resolve();
 
-        await expect(session.cancelRequest('req-boom')).rejects.toThrow('client-socket-write-boom');
-        expect((await settledErr).message).toContain('client-socket-write-boom');
+        await expect(session.cancelRequest('req-boom')).rejects.toThrow('Relay tunnel closed: send-failed');
+        expect((await settledErr).message).toContain('Relay tunnel closed: send-failed');
         expect(session.isConnected).toBe(false);
       } finally {
         session.close();

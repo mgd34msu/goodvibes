@@ -8,6 +8,7 @@ import {
   partitionWorkspaceBinds,
   ProgramNotInstalledError,
   ProgramSignInNeededError,
+  programToStart,
   resolveEffectiveTurnInputParty,
   resolveHarnessBinary,
   sessionAutonomyLevel,
@@ -358,7 +359,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     assertDriverModelCompatible('claude-code', session.model);
     if (session.model) normalizeClaudeModelId(session.model);
     const resumeSessionId = session.resumeSessionId ? normalizeClaudeResumeSessionId(session.resumeSessionId) : undefined;
-    const bin = this.options.binaryPath ?? resolveHarnessBinary('claude', { env: this.options.env }) ?? 'claude';
+    const { spawnImpl, spawnContainedImpl } = this.options;
     const configDir = session.claudeConfigDir ?? this.options.configDir;
     const sourceEnv = this.options.env ?? process.env;
     const party = resolveEffectiveTurnInputParty(session.turnInputParty, sourceEnv);
@@ -380,13 +381,13 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       extraRoBinds: session.attachmentsDir ? [session.attachmentsDir] : [],
       extraRwBinds: session.workingCopiesDir ? [session.workingCopiesDir] : [],
       stateDir: this.options.stateDir,
-      spawnContainedImpl: this.options.spawnContainedImpl,
+      spawnContainedImpl,
     }));
     return new ClaudeConversation({
       sdk: await loadClaudeSdk(),
-      bin,
+      bin: () => programToStart('claude-code', 'claude', { ...this.options, isStandIn: Boolean(spawnImpl ?? spawnContainedImpl) }),
       env,
-      spawn: this.options.spawnImpl ?? spawnProgram,
+      spawn: spawnImpl ?? spawnProgram,
       session,
       resumeSessionId,
       isNonOwnerSession,

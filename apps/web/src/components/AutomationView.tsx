@@ -184,9 +184,10 @@ export function AutomationView(props: {
   readonly activeProjectId?: string | undefined;
   readonly activeCwd: string;
   readonly initialTab?: AutomationSubTab | undefined;
+  readonly onOpenChat: (sessionId: string) => void;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, hostId = 'default', state, activeProjectId, activeCwd, initialTab, onNotify } = props;
+  const { client, hostId = 'default', state, activeProjectId, activeCwd, initialTab, onOpenChat, onNotify } = props;
   const madeHere = activeProjectId ? { from: { projectId: activeProjectId } } : {};
   const [wantedTab, setTab] = usePlaceState<AutomationSubTab>('automation', initialTab ?? 'workflows');
   const isHere = pagesFor(state.rights, TAB_CALLS);
@@ -436,6 +437,8 @@ export function AutomationView(props: {
                   client={client}
                   isConnected={state.connection === 'connected'}
                   workflows={workflows}
+                  chats={state.sessions}
+                  onOpenChat={onOpenChat}
                   changes={`${startedRuns} ${state.listChanges?.workflows} ${state.listChanges?.workflowRuns}`}
                   onNotify={onNotify}
                 />

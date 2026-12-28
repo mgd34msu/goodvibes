@@ -121,6 +121,7 @@ export {
 export { homeAssistantSignIn } from './home-assistant-sign-in.ts';
 export * from './acting-chat.ts';
 export type * from './mcp-pages.ts';
+export { DATE_LANGUAGE } from './date-language.ts';
 export * from './time-zone.ts';
 export * from './transcript.ts';
 export * from './handoff-and-rooms.ts';

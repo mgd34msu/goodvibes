@@ -924,7 +924,7 @@ export class DaemonPluginHost {
         },
         onActivatePolicyPackBundle: (bundle) => this.handleActivatePolicyPackBundle(bundle),
         onDeactivatePolicyPackBundle: (bundleId) => this.handleDeactivatePolicyPackBundle(bundleId),
-        log: (pluginId, level, message) => this.recordLog(pluginId, level, message),
+        log: (pluginId, level, message, leftOut) => this.recordLog(pluginId, level, message, leftOut),
         attachedFoldersOf: options.attachedFoldersOf,
         onHookRun: options.onHookRun,
         getConfig: (pluginId, key) => options.readSetting?.(`plugins.${pluginId}.${key}`),
@@ -1225,8 +1225,8 @@ export class DaemonPluginHost {
     }
   }
 
-  private recordLog(pluginId: string, level: string, message: string): void {
-    this.logs.add(pluginId, level, message);
+  private recordLog(pluginId: string, level: string, message: string, leftOut?: number): void {
+    this.logs.add(pluginId, level, message, leftOut);
   }
 
   private handleRegisterTool(tool: PluginRuntimeToolRegistration): void {

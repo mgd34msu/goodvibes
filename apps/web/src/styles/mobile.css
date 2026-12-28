@@ -289,6 +289,8 @@
     border-top: 1px solid var(--line);
     padding: 2px 4px;
   }
+  /* As high with the field for its name as before: the chats below must not move up under the finger that ends it */
+  .gv-session-row.active:has(> .gv-input) { min-height: 93px; align-content: flex-start; }
   .gv-chat-scroll { padding: 14px 14px; }
   .gv-approval-tray { padding: 8px 12px 0; }
   .gv-composer-wrap { padding: 8px 12px calc(12px + env(safe-area-inset-bottom, 0px)); }
@@ -303,7 +305,18 @@
   .gv-composer-wrap { padding-block: 4px calc(8px + env(safe-area-inset-bottom, 0px)); }
 }
 
-/* A finger finds no corner to pull a field larger with, so the field grows with its text */
+/* A finger finds no corner to pull a field larger with, so the field grows with its text. The browser then ignores its number of rows */
 @media (pointer: coarse) {
-  .gv-grows { field-sizing: content; min-height: 48px; max-height: 40dvh; }
+  textarea.gv-input {
+    field-sizing: content;
+    min-height: calc(var(--rows, 2) * 1lh + 14px * var(--pad-scale) + 2px);
+    max-height: 40dvh;
+    /* However long a word is, the field gets no wider */
+    overflow-wrap: anywhere;
+  }
+  [rows='3'] { --rows: 3; }
+  [rows='4'] { --rows: 4; }
+  [rows='6'] { --rows: 6; }
+  [rows='8'] { --rows: 8; }
+  [rows='10'] { --rows: 10; }
 }

@@ -96,7 +96,7 @@ describe('regressions', () => {
           tc.headers,
         );
         expect(res.ok).toBe(false);
-        expect(res.message ?? '').toMatch(/remote-unpaired|untrusted transport/i);
+        expect(res.message ?? '').toContain('not taken from another computer');
       }
 
       // Direct loopback (no forwarding headers, loopback Host) MUST succeed as local-cli
@@ -119,7 +119,7 @@ describe('regressions', () => {
         { 'X-Forwarded-For': '203.0.113.10', 'X-Forwarded-Proto': 'http' },
       );
       expect(trustedPlainHttp.ok).toBe(false);
-      expect(trustedPlainHttp.message ?? '').toMatch(/remote-unpaired|untrusted transport/i);
+      expect(trustedPlainHttp.message ?? '').toContain('not taken from another computer');
 
       // When remote.trustProxy=true AND X-Forwarded-Proto=https, TLS-terminated proxy request succeeds
       const trustedHttps = await callRpc(

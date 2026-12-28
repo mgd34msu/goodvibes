@@ -8,7 +8,7 @@ import { countOf, useListReading } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
-import { WorkflowRunSteps, type WorkflowRunStep } from './WorkflowRunSteps.tsx';
+import { WorkflowRunSteps, type ChatsOfSteps, type WorkflowRunStep } from './WorkflowRunSteps.tsx';
 
 interface PendingApproval {
   readonly stepId: string;
@@ -38,7 +38,7 @@ interface ListedWorkflow {
 
 const CAN_BE_CANCELLED: ReadonlySet<string> = new Set(['running', 'waiting_approval', 'interrupted']);
 
-export function WorkflowRuns({ client, isConnected, workflows, changes, onNotify }: {
+export function WorkflowRuns({ client, isConnected, workflows, chats, onOpenChat, changes, onNotify }: ChatsOfSteps & {
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
   readonly workflows: readonly ListedWorkflow[];
@@ -154,7 +154,7 @@ export function WorkflowRuns({ client, isConnected, workflows, changes, onNotify
             >
               {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />} Steps
             </button>
-            {isOpen && <WorkflowRunSteps client={client} isConnected={isConnected} runId={r.runId} changes={changes} nameOf={stepName} />}
+            {isOpen && <WorkflowRunSteps client={client} isConnected={isConnected} chats={chats} onOpenChat={onOpenChat} runId={r.runId} changes={changes} nameOf={stepName} />}
           </div>
         );
       })}

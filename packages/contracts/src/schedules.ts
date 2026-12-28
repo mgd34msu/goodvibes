@@ -1,4 +1,5 @@
 /** What every screen says about schedules and watchers, and what it asks for a new schedule. */
+import { DATE_LANGUAGE } from './date-language.ts';
 import type { ProgramSwitch } from './programs.ts';
 import { computerTimeZone, isTimeZone, momentOfText } from './time-zone.ts';
 
@@ -85,7 +86,7 @@ export function daysText(days: readonly number[]): string {
 }
 
 /** A clock time as the reader's country writes it. */
-const hourText = (hour: number, minute: number): string => new Date(2000, 0, 1, hour, minute).toLocaleTimeString(undefined, { timeStyle: 'short' });
+const hourText = (hour: number, minute: number): string => new Date(2000, 0, 1, hour, minute).toLocaleTimeString(DATE_LANGUAGE,{ timeStyle: 'short' });
 
 /** The numbers of a part of a cron line that is a list of them; none for any other part. */
 function numbersIn(part: string, least: number, most: number): readonly number[] | undefined {
@@ -139,7 +140,7 @@ function intervalText(intervalMs: number): string {
 
 /** When a schedule runs, in the time zone of whoever reads it. A cron line goes by its own, which is named when it is another one. */
 export function scheduleTimeText(schedule: ListedSchedule, defaultTimeZone?: string): string {
-  const timeText = (at: number, timeStyle: 'short' | 'medium' = 'short'): string => new Date(at).toLocaleString(undefined, { dateStyle: 'short', timeStyle });
+  const timeText = (at: number, timeStyle: 'short' | 'medium' = 'short'): string => new Date(at).toLocaleString(DATE_LANGUAGE, { dateStyle: 'short', timeStyle });
   if (schedule.kind === 'at') {
     if (schedule.lastRunAt !== undefined) return `once, ran ${timeText(schedule.lastRunAt)}`;
     return schedule.runAt === undefined ? 'no time set' : `once, ${timeText(schedule.runAt)}${isScheduleOver(schedule) ? ', did not run' : ''}`;

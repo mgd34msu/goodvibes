@@ -3,6 +3,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { Server } from 'lucide-react';
 import { typedSecret } from '@goodvibes/contracts';
 import {
+  ABOUT_ACCESS_TOKEN,
   aboutAnswer,
   aboutNoGroup,
   aboutOlder,
@@ -31,6 +32,9 @@ import {
   renameMachine,
   requestToJoin,
   stopBeingReachable,
+  storeAccessToken,
+  tokenFieldOf,
+  tokenLine,
   typedPort,
   unreachableLine,
   whyNotDone,
@@ -350,6 +354,46 @@ function MachineRow({ machine, worker, isOff, onConnect, onDisconnect, onWork, o
   );
 }
 
+function EnteredByHand({ machine, isOff, onToken, onRemove }: {
+  readonly machine: WorkingMachine;
+  readonly isOff: boolean;
+  /** Settles with whether that worked. */
+  readonly onToken: (token: string) => Promise<boolean>;
+  readonly onRemove: () => void;
+}) {
+  const [token, setToken] = useState<string>();
+  const { id, label } = machine;
+  return (
+    <div className="gv-dest-stack" data-row={id} style={{ gap: 4 }}>
+      <div className="gv-row-between" style={SMALL}>
+        <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{label} <span className="gv-muted">{tokenLine(machine)}</span></span>
+        <span className="gv-row-wrap" style={{ justifyContent: 'flex-end' }}>
+          {token === undefined && (
+            <button type="button" className="gv-btn" disabled={isOff} aria-label={tokenFieldOf(machine)} onClick={() => setToken('')}>{WORDS.accessToken}</button>
+          )}
+          <button type="button" className="gv-btn" disabled={isOff} aria-label={`Remove ${label} from the list`} onClick={onRemove}>Remove</button>
+        </span>
+      </div>
+      {token !== undefined && (
+        <Form
+          onSubmit={() => {
+            if (isOff || !token.trim()) return;
+            void onToken(token).then((isDone) => { if (isDone) setToken(undefined); });
+          }}
+        >
+          <Field label={tokenFieldOf(machine)} help={ABOUT_ACCESS_TOKEN}>
+            <span className="gv-row">
+              <SecretInput {...AS_TYPED} className="gv-input gv-mono" style={{ flex: 1, minWidth: 0 }} autoFocus autoComplete="new-password" value={token} onText={setToken} />
+              <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !token.trim()}>Store it</button>
+              <button type="button" className="gv-btn" onClick={() => setToken(undefined)}>Leave it</button>
+            </span>
+          </Field>
+        </Form>
+      )}
+    </div>
+  );
+}
+
 function Reachable({ group: { reachable }, refusal, isOff, onChange }: {
   readonly group: Group;
   readonly refusal: string | undefined;
@@ -555,18 +599,13 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
           <div className="gv-section-label">{WORDS.enteredByHand}</div>
           <div className="gv-muted" style={SMALL}>{WORDS.aboutEnteredByHand}</div>
           {strangers.map((stranger) => (
-            <div key={stranger.id} className="gv-row-between" data-row={stranger.id} style={SMALL}>
-              <span>{stranger.label}</span>
-              <button
-                type="button"
-                className="gv-btn"
-                disabled={isOff}
-                aria-label={`Remove ${stranger.label} from the list`}
-                onClick={() => void change(() => removeEnteredByHand(call, stranger))}
-              >
-                Remove
-              </button>
-            </div>
+            <EnteredByHand
+              key={stranger.id}
+              machine={stranger}
+              isOff={isOff}
+              onToken={(token) => change(() => storeAccessToken(call, stranger, token))}
+              onRemove={() => void change(() => removeEnteredByHand(call, stranger))}
+            />
           ))}
         </div>
       )}

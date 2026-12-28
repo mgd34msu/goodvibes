@@ -1,7 +1,7 @@
 /** A command on a registered SSH host, started with `/ssh exec` or `goodvibes ssh exec`. */
 import { followSshRun, sshOutputMissing, startSshCommand, stopSshCommand, trustSshKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { sshHostKeyHelp, type SshRun } from '@goodvibes/contracts/ssh-runs';
-import { endSignals } from '@goodvibes/sandbox/program-end';
+import { endAsInterrupted, endSignals } from '@goodvibes/sandbox/program-end';
 import { RemoteCommandError } from './ssh-commands.ts';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { PieceText, type CommandStarter } from './typed-command.ts';
@@ -97,7 +97,8 @@ async function runOnce({ client, hostId, command, isJson, streams, out, errOut }
 
   let leave = (): void => {};
   const hasLeft = new Promise<undefined>((resolve) => { leave = () => resolve(undefined); });
-  const onSignal = (): void => {
+  const onSignal = (signal: NodeJS.Signals): void => {
+    endAsInterrupted(signal);
     if (stopper.signal.aborted) leave();
     stopper.abort();
   };

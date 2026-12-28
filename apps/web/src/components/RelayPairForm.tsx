@@ -4,6 +4,7 @@ import { typedSecret } from '@goodvibes/contracts';
 import {
   parseRelayPairingPayload,
   redeemPairingCodeOverRelay,
+  WHICH_TOKEN_LASTS,
   type ParsedRelayPairingPayload,
 } from '@goodvibes/client-runtime';
 import { savePushDeviceId } from '../lib/push-client.ts';
@@ -229,6 +230,7 @@ export function RelayPairForm(props: RelayPairFormProps) {
       >
         <Radio size={13} /> {authMode === 'pair' ? 'Pair and Connect' : 'Connect'}
       </button>
+      {authMode === 'token' && <div className="gv-muted" style={{ flexBasis: '100%', fontSize: 11 }}>{WHICH_TOKEN_LASTS}</div>}
     </>
   );
 }

@@ -20,7 +20,7 @@ import {
   writeInRoom,
   type RoomPage,
 } from '@goodvibes/client-runtime/rooms';
-import { firstChars, type RoomMessage, type RoomRecord } from '@goodvibes/contracts';
+import { DATE_LANGUAGE, firstChars, type RoomMessage, type RoomRecord } from '@goodvibes/contracts';
 import { dayOrTime, oneLine } from './modals/mail.ts';
 import { openChatOfAgent, type OpenChatActions } from './open-chat.ts';
 import { copyText, headed, KeptRows } from './page-parts.ts';
@@ -403,7 +403,7 @@ class RoomScreen extends PagesScreen<Page> {
   private messageView(message: RoomMessage, written: { readonly text: string }): View {
     const { content, createdAt } = message;
     return {
-      title: `${inRow(writerOf(message))}, ${new Date(createdAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`,
+      title: `${inRow(writerOf(message))}, ${new Date(createdAt).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' })}`,
       lines: [],
       rows: [{ id: 'copy', label: 'Copy it', run: () => copyText(this.tui, content, 'the message', (notice) => this.say(notice)) }],
       written,

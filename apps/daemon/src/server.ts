@@ -15,6 +15,7 @@ import {
   PLUGIN_LOGGED,
   PLUGIN_STATUS,
   PROGRAM_NAMES,
+  RefusedError,
   SCHEDULES_AND_WATCHERS,
   unrefTimer,
   type DriverId,
@@ -736,7 +737,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const tools = new ToolRegistry((sessionId) => projectFolderOf(sink, sessionId), (sessionId) => sessionFolder(sessionId, dataDir));
     const registeredOutboxKinds = new Set<string>();
     const registeredModuleHttpRoutes = new Set<string>();
-    const registry = new ModuleRegistry(sink, {
+    const registry: ModuleRegistry = new ModuleRegistry(sink, {
       toolBridge: {
         hasTool: (name) => tools.get(name) !== undefined,
         registerTool: (tool) => tools.registerModuleTool({ ...tool, execute: (input, ctx) => secrets.following(() => tool.execute(input, ctx)) }),
@@ -914,6 +915,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       browserSessionTtlMs: options.browserSessionTtlMs ?? (12 * 60 * 60 * 1000),
       sink,
       policy,
+      policyOf: (method) => registry.policyOf(method),
       getHub: () => live.hub,
       getRemoteAccessService: () => live.remoteAccessService,
       getCloudflareService: () => live.cloudflareService,
@@ -996,17 +998,15 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         return projects[0]!;
       }
       if (projects.length === 0) {
-        throw new Error(`Cannot ${contextLabel}: no project workspace is registered`);
+        throw allProjects.length > 0
+          ? notAllowed(MAY_ONLY.projects)
+          : new RefusedError('NO_PROJECT', 'There is no project in GoodVibes yet. Add one first, then try again.');
       }
-      // Multi-project fallback: when unambiguous via most-recently-active session, use that project
-      const sessionsByRecent = [...sink.listSessions()].sort((a, b) => b.updatedAt - a.updatedAt);
-      if (sessionsByRecent.length > 0) {
-        const latestProj = projects.find((p) => p.id === sessionsByRecent[0]!.projectId);
-        if (latestProj) return latestProj;
-      }
-      throw new Error(
-        `Cannot ${contextLabel}: multiple project workspaces (${projects.length}) are registered; specify an explicit projectId`,
-      );
+      // Of several, the one with the chat that was last at work
+      const byId = new Map(projects.map((p) => [p.id, p]));
+      const last = [...sink.listSessions()].sort((a, b) => b.updatedAt - a.updatedAt).find((s) => byId.has(s.projectId));
+      if (last) return byId.get(last.projectId)!;
+      throw new Error(`GoodVibes can't tell which of your ${projects.length} projects is meant, because none has a chat yet. Begin a chat in the one you mean, then try again.`);
     };
 
     const resolveSessionCwd = (sessionId: string): string | undefined => {

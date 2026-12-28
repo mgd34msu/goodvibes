@@ -35,6 +35,7 @@ import {
 import {
   acpSelection,
   autonomyLevelToPermissionMode,
+  DATE_LANGUAGE,
   DRIVER_IDS,
   DriverIdSchema,
   listedKeysNotes,
@@ -1030,7 +1031,7 @@ export async function handleDaemonManagementCommand(input: {
       // Many phones read it only when it is dark on light, whatever the colors of the terminal are.
       const picture = stripAllAnsi(qr.ascii).split('\n').map((line) => (process.stdout.isTTY ? `\x1b[38;5;16;48;5;231m${line}\x1b[0m` : line)).join('\n');
       out([
-        `Pairing code: ${sanitizeDisplayText(qr.code)} (works once, until ${new Date(qr.expiresAt).toLocaleTimeString()})`,
+        `Pairing code: ${sanitizeDisplayText(qr.code)} (works once, until ${new Date(qr.expiresAt).toLocaleTimeString(DATE_LANGUAGE)})`,
         `Address: ${sanitizeDisplayText(qr.url)}`,
         ...others.map((other) => `${other.isOnlyHere ? 'On this computer' : 'Or'}: ${sanitizeDisplayText(other.url)}`),
         '',

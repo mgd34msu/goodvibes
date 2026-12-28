@@ -9,7 +9,7 @@ import {
   whyNotDone,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
-import type { ConversationImport, ConversationPage, ConversationSource, ListedConversation } from '@goodvibes/contracts';
+import { DATE_LANGUAGE, type ConversationImport, type ConversationPage, type ConversationSource, type ListedConversation } from '@goodvibes/contracts';
 import { emitUsageError, IMPORT_USAGE, type ParsedCliArgs } from './cli-args.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
@@ -113,7 +113,7 @@ export async function runImportConversations(
     return 0;
   }
   for (const row of rows) {
-    const at = row.lastUsedAt === undefined ? '' : new Date(row.lastUsedAt).toLocaleString();
+    const at = row.lastUsedAt === undefined ? '' : new Date(row.lastUsedAt).toLocaleString(DATE_LANGUAGE);
     const state = row.sessionId ? `already here: ${row.sessionId}` : row.isFolderGone ? 'its folder no longer exists' : undefined;
     out(`${[row.program, row.id, at, conversationTitle(row), row.cwd, additionalFoldersText(row) ?? [], state ? `[${state}]` : []].flat().map(sanitizeDisplayText).join('  ')}\n`);
   }

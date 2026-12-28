@@ -1,9 +1,10 @@
 /** A workflow as pages of the terminal app, opened from their list: starting it, its steps, its runs with what they wait for, and the question before it is deleted. */
 import { stateWords } from '@goodvibes/client-runtime';
-import { aboutDeletingWorkflow, firstChars, RUNS_KEPT, type WorkflowUse } from '@goodvibes/contracts';
+import { aboutDeletingWorkflow, DATE_LANGUAGE, firstChars, RUNS_KEPT, type WorkflowUse } from '@goodvibes/contracts';
 import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts';
 import { doneNotice, failedNotice, failure } from './modals/notice.ts';
 import type { ListedWorkflow } from './modals/inspectors.ts';
+import { openChatOfAgent, type OpenChatActions } from './open-chat.ts';
 import { headed } from './page-parts.ts';
 import { PagedRows } from './paged-rows.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
@@ -16,6 +17,8 @@ interface RunStep {
   readonly error?: string | undefined;
   /** The other machine it runs on, or why it runs here although it was meant for one. */
   readonly where?: string | undefined;
+  /** The chat it works in, on whatever machine that is. */
+  readonly sessionId?: string | undefined;
 }
 
 interface AskedStep {
@@ -42,6 +45,7 @@ type WorkflowPage =
   | { readonly at: 'answer' | 'result'; readonly runId: string; readonly stepId: string };
 type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;
+type Actions = OpenChatActions & Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
 
 const CAN_BE_CANCELLED: ReadonlySet<string> = new Set(['running', 'waiting_approval', 'interrupted']);
 const ROW_CHARS = 200;
@@ -49,7 +53,7 @@ const KINDS: Readonly<Record<string, string>> = { tool: 'a tool runs', approval:
 /** Rows of the first page above its runs. */
 const ABOVE_RUNS = 3;
 
-const timeOf = (at: number): string => new Date(at).toLocaleString();
+const timeOf = (at: number): string => new Date(at).toLocaleString(DATE_LANGUAGE);
 const wordsOf = ({ status, waitsOn, pendingApprovals = [] }: WorkflowRun): string => (
   status !== 'running' ? stateWords(status) : pendingApprovals.length > 0 ? stateWords('waiting_approval') : waitsOn ?? stateWords(status)
 );
@@ -62,14 +66,14 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
 
   constructor(
     tui: TuiSessionState,
-    renderNow: () => void,
+    private readonly actions: Actions,
     /** Where Esc leads back to. It holds the workflows as they were last read. */
     readonly list: InspectorModal,
     private readonly id: string,
     private readonly label: string,
     private use?: WorkflowUse,
   ) {
-    super(tui, renderNow, { at: use ? 'delete' : 'workflow' });
+    super(tui, actions.renderNow, { at: use ? 'delete' : 'workflow' });
     this.runs = new PagedRows(async ({ limit, offset }) => {
       const page = await this.client.call<{ runs: readonly WorkflowRun[]; total?: number }>('workflows.runs', { workflowId: id, limit, offset, withOutput: false });
       // A service up to 4.4.0 gives no total and always the newest
@@ -245,6 +249,17 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
     return this.workflow?.steps.find((step) => step.id === id)?.name ?? id;
   }
 
+  /** The chat of a step can have been deleted, or be on another machine. */
+  private canOpen(sessionId: string | undefined): boolean {
+    return sessionId !== this.tui.activeSessionId && this.client.getState().sessions.some(({ id }) => id === sessionId);
+  }
+
+  private openChat(sessionId: string): void {
+    const { tui, actions } = this;
+    actions.closeModal(null);
+    void openChatOfAgent(tui, actions, sessionId, [...tui.openedFrom, tui.activeSessionId]);
+  }
+
   private runView(run: WorkflowRun): View {
     const { runId, status, startedAt, finishedAt, pendingApprovals = [], results = [] } = run;
     return {
@@ -254,7 +269,7 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
         ...headed('Waits for you', pendingApprovals.map(({ stepId, stepName, prompt }) => ({
           id: `answer ${stepId}`, label: stepName, detail: firstChars(prompt, ROW_CHARS), run: () => this.open({ at: 'answer', runId, stepId }),
         }))),
-        ...headed('Steps', results.map(({ stepId, status: state, output, error, where }): Row => {
+        ...headed('Steps', results.map(({ stepId, status: state, output, error, where, sessionId }): Row => {
           const text = error ?? output ?? '';
           return {
             id: stepId,
@@ -262,7 +277,7 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
             detail: where ?? firstChars(text, ROW_CHARS),
             right: stateWords(state),
             isDanger: state === 'failed',
-            ...(text || where ? { run: () => this.open({ at: 'result', runId, stepId }) } : {}),
+            ...(text || where || this.canOpen(sessionId) ? { run: () => this.open({ at: 'result', runId, stepId }) } : {}),
           };
         })),
         ...(CAN_BE_CANCELLED.has(status) ? headed('This run', [{ id: 'cancel', label: 'Cancel it', isDanger: true, decides: true, run: () => this.cancel(runId) }]) : []),
@@ -292,30 +307,30 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
   }
 
   private resultView({ results = [] }: WorkflowRun, stepId: string): View {
-    const { status = '', where, error, output } = results.find((step) => step.stepId === stepId) ?? {};
+    const { status = '', where, error, output, sessionId } = results.find((step) => step.stepId === stepId) ?? {};
     return {
       title: `${this.stepName(stepId)}: ${stateWords(status)}`,
       lines: where ? [{ text: where }] : [],
-      rows: [],
+      rows: sessionId !== undefined && this.canOpen(sessionId) ? [{ id: 'chat', label: 'Open its chat', run: () => this.openChat(sessionId) }] : [],
       written: { text: [error, output].filter((part) => part?.trim()).join('\n\n') },
     };
   }
 }
 
-export function openWorkflow(tui: TuiSessionState, { renderNow }: Pick<TuiSessionActions, 'renderNow'>, list: InspectorModal, { id, label }: { readonly id: string; readonly label: string }): void {
-  new WorkflowScreen(tui, renderNow, list, id, label).begin();
+export function openWorkflow(tui: TuiSessionState, actions: Actions, list: InspectorModal, { id, label }: { readonly id: string; readonly label: string }): void {
+  new WorkflowScreen(tui, actions, list, id, label).begin();
 }
 
 /** Asks what still needs it, and then whether it may go. */
-export function askToDeleteWorkflow(tui: TuiSessionState, { renderNow }: Pick<TuiSessionActions, 'renderNow'>, list: InspectorModal, { id, label }: { readonly id: string; readonly label: string }): void {
+export function askToDeleteWorkflow(tui: TuiSessionState, actions: Actions, list: InspectorModal, { id, label }: { readonly id: string; readonly label: string }): void {
   const { client, hostGen } = tui;
   const isShown = (): boolean => !tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === list;
   client.call<WorkflowUse>('workflows.usedBy', { id }).then(
-    (use) => { if (isShown()) new WorkflowScreen(tui, renderNow, list, id, label, use).show(); },
+    (use) => { if (isShown()) new WorkflowScreen(tui, actions, list, id, label, use).show(); },
     (err: unknown) => {
       if (!isShown()) return;
       list.statusNotice = failure(err, `"${label}" could not be deleted`);
-      renderNow();
+      actions.renderNow();
     },
   );
 }

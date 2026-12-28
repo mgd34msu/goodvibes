@@ -2,6 +2,7 @@
  * What keeps the key or sign-in of a provider from working for now, as the service and its clients see it.
  * Without zod, so the web app's first load stays small.
  */
+import { DATE_LANGUAGE } from './date-language.ts';
 
 export type KeyHold =
   /** `refused`: the provider did not accept it. `waiting`: it takes no more requests until then. */
@@ -14,7 +15,7 @@ export type KeyHold =
 export function keyHoldLine(hold: KeyHold): string {
   switch (hold.why) {
     case 'refused': return 'refused';
-    case 'waiting': return `rate limited until ${new Date(hold.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+    case 'waiting': return `rate limited until ${new Date(hold.until).toLocaleTimeString(DATE_LANGUAGE,{ hour: '2-digit', minute: '2-digit' })}`;
     case 'awaited': return `waiting for ${hold.by}`;
     case 'not-given': return `not given by ${hold.by}`;
   }

@@ -1,4 +1,4 @@
-import { Suspense, memo, useEffect, useRef, useState, type MouseEvent, type RefObject } from 'react';
+import { Suspense, memo, useEffect, useRef, useState, type MouseEvent, type PointerEvent, type RefObject } from 'react';
 import {
   Archive,
   BookOpen,
@@ -186,6 +186,11 @@ const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionR
   const isNamedHere = useRef(false);
   /** A key on a button makes a click as well: that one has no number. */
   const isTap = (e: MouseEvent): boolean => pressedBy.current === 'touch' && e.detail > 0;
+  /** A finger makes the row count as hovered. Its buttons must not come up under it then, so the styles look at this too. */
+  const notePointer = ({ currentTarget, pointerType }: PointerEvent<HTMLElement>): void => {
+    pressedBy.current = pointerType;
+    currentTarget.dataset['pointer'] = pointerType;
+  };
   const openChat = (e: MouseEvent): void => {
     if (isTap(e)) tappedOpenAt.current = e.timeStamp;
     onSelectSession(s.id);
@@ -201,7 +206,8 @@ const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionR
   return (
     <div
       className={`gv-session-row ${isActive ? 'active' : ''}`}
-      onPointerDownCapture={(e) => { pressedBy.current = e.pointerType; }}
+      onPointerEnter={notePointer}
+      onPointerDownCapture={notePointer}
     >
       {newName !== undefined ? (
         <NameField

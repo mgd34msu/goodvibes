@@ -11,6 +11,7 @@ import { unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
 import type { WayIn } from '../lib/work-deeplink.ts';
 import { FramedPreview } from './PreviewPage.tsx';
+import { WebLink } from './WebLink.tsx';
 
 const TRY_AGAIN_MS = 3_000;
 /** A page that is refused so soon after this browser was let in has come without the cookie. */
@@ -207,7 +208,7 @@ function PreviewTrouble({ why, address, isOff, onTryAgain, onOpenWayIn }: {
             </>
           ) : <div>{errMsg(why)}</div>}
       <div className="gv-row-wrap">
-        {asks && <a className="gv-btn gv-btn-accent" href={asks.signInAt} target="_blank" rel="noreferrer">Open in a New Tab</a>}
+        {asks && <WebLink className="gv-btn gv-btn-accent" href={asks.signInAt}>Open in a New Tab</WebLink>}
         <button type="button" className={`gv-btn ${asks ? '' : 'gv-btn-accent'}`} disabled={isOff} onClick={onTryAgain}>{why === 'passkey' ? 'Show the Preview' : 'Try Again'}</button>
         {canUseTailscale && onOpenWayIn && <button type="button" className="gv-btn" onClick={() => onOpenWayIn('tailscale')}>Open Tailscale</button>}
         {canUseCloudflare && onOpenWayIn && <button type="button" className="gv-btn" onClick={() => onOpenWayIn('cloudflare')}>Open Cloudflare</button>}

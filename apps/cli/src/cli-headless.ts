@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { approvalChoices, isNotReached, isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { addCosts, ApprovalAnswerSchema, firstChars, NOTHING_SHOWN, pluginScreenAfter, PURCHASE_TOOL, saysKeyNotGiven, saysNoAgent, saysNoKeyYet, saysNoProvider, saysProviderSetting, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type PluginQuestion, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
+import { addCosts, ApprovalAnswerSchema, firstChars, NOTHING_SHOWN, pluginScreenAfter, PURCHASE_TOOL, saysKeyNotGiven, saysNoAgent, saysNoKeyYet, saysNoProvider, saysProviderSetting, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type MessageRecord, type PluginQuestion, type SessionDetailSnapshot, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { runningService } from './cli-daemon-bootstrap.ts';
 import {
@@ -22,7 +22,8 @@ import { filesNotice, type NamedInMessage } from './tui-helpers.ts';
 import { wasStopped } from './waiting-note.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
-import { endSignals } from '@goodvibes/sandbox/program-end';
+import type { TurnOutcome } from '@goodvibes/contracts/rpc-parts';
+import { endAsInterrupted, endSignals } from '@goodvibes/sandbox/program-end';
 
 function validateHeadlessSchemaOutput(
   finalContent: string,
@@ -59,6 +60,18 @@ function validateHeadlessSchemaOutput(
     }
   }
   return null;
+}
+
+/**
+ * What a run gives of a reply that was written in `parts`: all of it. With `--schema`, the last part where only that one
+ * fits: an agent that was paused or told something may begin its JSON anew.
+ */
+function answerOf(parts: readonly string[], schema: Record<string, unknown> | undefined): { readonly content: string; readonly schemaError?: string } {
+  const content = parts.filter(Boolean).join('\n\n');
+  const schemaError = schema && content.trim() ? validateHeadlessSchemaOutput(content, schema) : null;
+  if (!schema || !schemaError) return { content };
+  const last = parts.at(-1) ?? '';
+  return validateHeadlessSchemaOutput(last, schema) ? { content, schemaError } : { content: last };
 }
 
 export interface HeadlessIntakePrepReady {
@@ -340,6 +353,24 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
   };
 }
 
+/** Nothing is known of the reply. */
+const NOT_KNOWN: TurnOutcome = { state: 'gone', replies: [] };
+
+/** What became of the reply to a run's message, also where it went on in other turns: after a restart, a pause or an instruction. */
+async function outcomeOfRun(client: GoodVibesClient, sessionId: string, { messageId, turnId, command }: NativeIntakeJournalRecord): Promise<TurnOutcome> {
+  const idInChat = async (): Promise<string | undefined> => {
+    // The connection was lost before the service said which message it is.
+    const { messages, queued } = await client.call<Pick<SessionDetailSnapshot, 'messages' | 'queued'>>('session.detail', { sessionId });
+    const mine = messages.filter((message) => message.role === 'user');
+    if (turnId !== undefined) return mine.find((message) => message.turnId === turnId)?.id;
+    // The files that it names came into it at the service.
+    const asked = shownMessage({ content: command.text }).trim();
+    return [...mine, ...queued].findLast((message) => shownMessage(message).trim() === asked)?.id;
+  };
+  const id = messageId ?? await idInChat();
+  return id === undefined ? NOT_KNOWN : client.call<TurnOutcome>('turn.outcome', { sessionId, messageId: id }, { isRepeatable: true });
+}
+
 /**
  * Reconcile `--intake-resume` BEFORE `session.fork`, `session.setOverrides`, or `permissions.rules.add`
  * so an in-flight driver turn is NEVER stopped or mutated before checking its live status, and an already-dispatched
@@ -386,54 +417,21 @@ export async function reconcileHeadlessIntakeResume(input: {
   }
   const alreadyDispatched = resumedIntakeRecord.state === 'turn' || resumedIntakeRecord.state === 'processing';
   if (alreadyDispatched && resumedIntakeRecord.sessionId) {
-    const detail = await client.call<{
-      session?: SessionRecord;
-      messages?: Array<{ role: string; content: string; turnId?: string; deliveryState?: string }>;
-    }>('session.detail', { sessionId: resumedIntakeRecord.sessionId }).catch((err: unknown) => {
+    const { sessionId } = resumedIntakeRecord;
+    const { state, replies, error, isCutOff } = await outcomeOfRun(client, sessionId, resumedIntakeRecord).catch((err: unknown) => {
       if (wasStopped(err)) throw err;
-      return null;
+      return NOT_KNOWN;
     });
-    if (
-      detail?.session
-      && (detail.session.status === 'running' || detail.session.status === 'waiting_approval' || Boolean(detail.session.activeTurnId))
-    ) {
-      const msg = `The run is still going on in the chat ${sanitizeDisplayText(resumedIntakeRecord.sessionId)}. Try again when it is done.`;
+    if (state === 'waiting' || state === 'running') {
+      const msg = `The run is still going on in the chat ${sanitizeDisplayText(sessionId)}. Try again when it is done.`;
       if (parsed.output === 'json' || parsed.output === 'stream-json') {
-        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', sessionId: resumedIntakeRecord.sessionId, error: msg })}\n`);
+        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', sessionId, error: msg })}\n`);
       } else {
         errOut(`Error: ${msg}\n`);
       }
       return exitCodeForStopReason('native-unknown');
     }
-    const msgs = detail?.messages ?? [];
-    const isDeliveredAssistant = (m: { role: string; content: string; deliveryState?: string }): boolean =>
-      m.role === 'assistant'
-      && m.content.trim().length > 0
-      && (m.deliveryState === undefined || m.deliveryState === 'sent');
-    let recordedAssistant: { role: string; content: string; turnId?: string; deliveryState?: string } | undefined;
-    if (detail?.session) {
-      if (resumedIntakeRecord.turnId !== undefined) {
-        recordedAssistant = msgs.find(
-          (m) => m.turnId === resumedIntakeRecord!.turnId && isDeliveredAssistant(m),
-        );
-      } else {
-        // The files that it names came into it at the service.
-        const asked = shownMessage({ content: resumedIntakeRecord.command.text }).trim();
-        const matchedUserIdx = [...msgs].reverse().findIndex((m) => m.role === 'user' && shownMessage(m).trim() === asked);
-        if (matchedUserIdx >= 0) {
-          const absUserIdx = msgs.length - 1 - matchedUserIdx;
-          for (let i = absUserIdx + 1; i < msgs.length; i += 1) {
-            const candidate = msgs[i]!;
-            if (candidate.role === 'user') break;
-            if (isDeliveredAssistant(candidate)) {
-              recordedAssistant = candidate;
-              break;
-            }
-          }
-        }
-      }
-    }
-    if (recordedAssistant) {
+    if (state !== 'gone') {
       try {
         intakeJournal.remove(
           effectiveIntakeBinding,
@@ -441,28 +439,32 @@ export async function reconcileHeadlessIntakeResume(input: {
           resumedIntakeRecord.command.inputId,
         );
       } catch { /* ignore */ }
-      if (parsedSchemaObj) {
-        const schemaErr = validateHeadlessSchemaOutput(recordedAssistant.content, parsedSchemaObj);
-        if (schemaErr) {
-          if (parsed.output === 'json') {
-            out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'schema_error', sessionId: resumedIntakeRecord.sessionId, content: recordedAssistant.content, error: schemaErr })}\n`);
-          } else if (parsed.output === 'stream-json') {
-            out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ok: false, stopReason: 'schema_error', sessionId: resumedIntakeRecord.sessionId, content: recordedAssistant.content, error: schemaErr })}\n`);
-          } else {
-            errOut(`Error: ${stripAllAnsi(schemaErr)}.\n`);
-          }
-          return exitCodeForStopReason('schema_error');
-        }
-      }
-      if (parsed.output === 'json') {
-        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-recorded', sessionId: resumedIntakeRecord.sessionId, content: recordedAssistant.content })}\n`);
-      } else if (parsed.output === 'stream-json') {
-        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ok: true, stopReason: 'native-recorded', sessionId: resumedIntakeRecord.sessionId, content: recordedAssistant.content })}\n`);
+      const { content, schemaError } = answerOf(replies.map((reply) => reply.content), state === 'completed' ? parsedSchemaObj : undefined);
+      const end = ((): { readonly stopReason: HeadlessStopReason; readonly why?: string } => {
+        if (state === 'failed') return { stopReason: classifyTurnFailureStopReason(error ?? ''), why: error || 'The answer broke off.' };
+        if (isCutOff) return { stopReason: 'error', why: `GoodVibes ended before the answer was done, and it doesn't go on by itself. To go on: goodvibes --resume ${sanitizeDisplayText(sessionId)}` };
+        if (state === 'cancelled') return { stopReason: 'cancelled', why: 'Stopped before the end.' };
+        if (!content.trim()) return { stopReason: 'empty_response', why: 'Model returned an empty response' };
+        return schemaError ? { stopReason: 'schema_error', why: schemaError } : { stopReason: 'native-recorded' };
+      })();
+      const { stopReason, why } = end;
+      if (parsed.output === 'json' || parsed.output === 'stream-json') {
+        out(`${JSON.stringify({
+          schemaVersion: HEADLESS_SCHEMA_VERSION,
+          ...(parsed.output === 'stream-json' ? { type: 'TURN_RESULT' } : {}),
+          ok: why === undefined,
+          stopReason,
+          ...(stopReason === 'cancelled' ? { cancelled: true } : {}),
+          sessionId,
+          content,
+          ...(why === undefined ? {} : { error: why }),
+        })}\n`);
       } else {
         const stdoutIsTty = isTty ?? Boolean(process.stdout.isTTY);
-        out(`${stdoutIsTty ? stripAllAnsi(recordedAssistant.content) : recordedAssistant.content}\n`);
+        if (content.trim() && !schemaError) out(`${stdoutIsTty ? stripAllAnsi(content) : content}\n`);
+        if (why !== undefined) errOut(`${stopReason === 'cancelled' ? '' : 'Error: '}${stripAllAnsi(why)}\n`);
       }
-      return exitCodeForStopReason('native-recorded');
+      return exitCodeForStopReason(stopReason);
     }
   }
   // Fail-closed idempotency invariant: if the intake was already dispatched to the daemon (`turn` or `processing`),
@@ -487,9 +489,9 @@ export function streamJsonLine(env: EventEnvelope, omitAccumulated: boolean): st
 }
 
 /** What became of a chat in which nothing goes on any more. Only a move to another computer closes one. */
-function endOfChat(event: EventEnvelope['event']): string | undefined {
-  if (event.type === 'session.deleted') return 'The chat was deleted';
-  return event.type === 'session.updated' && event.session.status === 'closed' ? 'The chat was moved to another computer' : undefined;
+function endOfChat(event: EventEnvelope['event']): 'was deleted' | 'was moved to another computer' | undefined {
+  if (event.type === 'session.deleted') return 'was deleted';
+  return event.type === 'session.updated' && event.session.status === 'closed' ? 'was moved to another computer' : undefined;
 }
 
 export function classifyTurnFailureStopReason(errorMessage: string): HeadlessStopReason {
@@ -705,8 +707,8 @@ export async function executeHeadlessRun(
     let sendResolved = false;
     let targetTurnId: string | undefined;
     let queuedMessageId: string | undefined;
-    /** What the reply said each time before the user paused it elsewhere. */
-    const beforePause: string[] = [];
+    /** What the reply said each time before the user paused it elsewhere, or sent the agent an instruction. */
+    const earlierParts: string[] = [];
     /** The turn that a pause cut off, until another one goes on with it. */
     let pausedTurnId: string | undefined;
     /** What has come of the turn that runs. */
@@ -714,7 +716,7 @@ export async function executeHeadlessRun(
     /** The next text goes on after one that was cut off, so it does not follow it on the same line. */
     let isAfterCut = false;
     /** The whole reply, with this as its last part. */
-    const wholeReply = (last: string): string => [...beforePause, last].filter(Boolean).join('\n\n');
+    const wholeReply = (last: string): string => answerOf([...earlierParts, last], undefined).content;
     let modelTurnsObserved = 0;
     const activeToolWave = new Set<string>();
     const settledToolCalls = new Set<string>();
@@ -787,6 +789,11 @@ export async function executeHeadlessRun(
     /** The agents of the chat, with their names. */
     const trackedChildSessions = new Map<string, string>();
     const runningChildSessions = new Set<string>();
+    /** The ones of them that are paused, or were stopped for an instruction: they go on in their next turn. */
+    const interruptedChildren = new Set<string>();
+    /** The ones that work on another computer. No turn is told of here: the chat says that it is at work, and its last message how that went. */
+    const childrenElsewhere = new Set<string>();
+    const lastRepliesElsewhere = new Map<string, Pick<MessageRecord, 'deliveryState' | 'error' | 'content'>>();
     const bufferedChildEnvelopes: EventEnvelope[] = [];
     /** The agents that did not finish, with what became of each. */
     const unfinishedChildren = new Map<string, { readonly what: string; readonly isFailed: boolean }>();
@@ -982,6 +989,7 @@ export async function executeHeadlessRun(
           {
             command: intakeRecord.command,
             sessionId,
+            messageId: ack.messageId,
             ...(ack.turnId ? { turnId: ack.turnId } : {}),
             state: ack.turnId ? 'turn' : 'processing',
             stage: 'deciding',
@@ -1119,7 +1127,10 @@ export async function executeHeadlessRun(
     const endCancelled = (content: string, why?: string): void =>
       finishAfterCancellingChildren(exitCodeForStopReason('cancelled'), () => emitCancelled(content, why));
 
-    const onSignal = (): void => cancelAndFinish('cancelled', () => emitCancelled(replySoFar()), true);
+    const onSignal = (signal: NodeJS.Signals): void => {
+      endAsInterrupted(signal);
+      cancelAndFinish('cancelled', () => emitCancelled(replySoFar()), true);
+    };
 
     for (const signal of endSignals()) process.on(signal, onSignal);
 
@@ -1167,7 +1178,7 @@ export async function executeHeadlessRun(
           endCancelled('', 'The message was deleted while it waited, so the agent never got it.');
         } else {
           const end = endOfChat(env.event);
-          if (end) endCancelled('', `${end} before the message had its turn.`);
+          if (end) endCancelled('', `The chat ${end} before the message had its turn.`);
         }
         return;
       }
@@ -1192,7 +1203,7 @@ export async function executeHeadlessRun(
 
       const end = endOfChat(env.event);
       if (end) {
-        endCancelled(replySoFar(), `${end} before the answer was done.`);
+        endCancelled(replySoFar(), `The chat ${end} before the answer was done.`);
         return;
       }
 
@@ -1289,7 +1300,7 @@ export async function executeHeadlessRun(
         }
         answerByFlag(env.event.approval);
       } else if (env.event.type === 'turn.completed') {
-        const finalContent = wholeReply(env.event.content ?? '');
+        const { content: finalContent, schemaError } = answerOf([...earlierParts, env.event.content ?? ''], parsedSchemaObj);
         const failEarly = (stopReason: HeadlessStopReason, msg: string, content?: string): void => {
           finishAfterCancellingChildren(exitCodeForStopReason(stopReason), () => {
             if (parsed.output === 'json' || parsed.output === 'stream-json') {
@@ -1303,12 +1314,9 @@ export async function executeHeadlessRun(
           failEarly('empty_response', 'Model returned an empty response');
           return;
         }
-        if (parsedSchemaObj) {
-          const schemaErr = validateHeadlessSchemaOutput(finalContent, parsedSchemaObj);
-          if (schemaErr) {
-            failEarly('schema_error', schemaErr, finalContent);
-            return;
-          }
+        if (schemaError) {
+          failEarly('schema_error', schemaError, finalContent);
+          return;
         }
         if (runningChildSessions.size > 0) {
           // Reconcile running children against live state and handle any pending child approvals
@@ -1316,6 +1324,7 @@ export async function executeHeadlessRun(
           const liveSessions = client.getState().sessions;
           const liveApprovals = client.getState().approvals;
           for (const cid of [...runningChildSessions]) {
+            if (interruptedChildren.has(cid)) continue;
             const liveChild = liveSessions.find((s) => s.id === cid);
             if (!liveChild || (liveChild.status !== 'running' && liveChild.status !== 'waiting_approval' && !liveChild.activeTurnId)) {
               runningChildSessions.delete(cid);
@@ -1341,10 +1350,8 @@ export async function executeHeadlessRun(
         endWithReply(finalContent);
       } else if (env.event.type === 'turn.cancelled' && (env.event.isSteered || env.event.isPaused)) {
         // Stopped for an instruction sent from elsewhere, or paused there, it goes on in the next turn.
-        if (env.event.isPaused) {
-          beforePause.push(env.event.partialContent);
-          pausedTurnId = env.event.turnId;
-        }
+        earlierParts.push(env.event.partialContent);
+        if (env.event.isPaused) pausedTurnId = env.event.turnId;
         written = '';
         isAfterCut = true;
         targetTurnId = queuedMessageId = undefined;
@@ -1427,6 +1434,7 @@ export async function executeHeadlessRun(
     /** An agent has ended its reply. `what` says why it did not finish it. */
     const childEnded = (childId: string, what?: string, isFailed = false): void => {
       runningChildSessions.delete(childId);
+      interruptedChildren.delete(childId);
       if (what) unfinishedChildren.set(childId, { what: `"${trackedChildSessions.get(childId) ?? childId}" ${what}`, isFailed });
       if (!pendingParentCompletion || runningChildSessions.size > 0 || settled || cancelling) return;
       const content = pendingParentCompletion.finalContent;
@@ -1445,7 +1453,10 @@ export async function executeHeadlessRun(
         return;
       }
       if (!env.sessionId || !trackedChildSessions.has(env.sessionId)) return;
-      if (env.event.type === 'approval.requested' || env.event.type === 'approval.resolved') {
+      const end = endOfChat(env.event);
+      if (end) {
+        if (runningChildSessions.has(env.sessionId)) childEnded(env.sessionId, end);
+      } else if (env.event.type === 'approval.requested' || env.event.type === 'approval.resolved') {
         handleChildApprovalEvent(env);
       } else if (env.event.type === 'turn.usage') {
         const childTurnId = extractEventTurnId(env.event);
@@ -1461,18 +1472,31 @@ export async function executeHeadlessRun(
         }
       } else if (env.event.type === 'turn.started') {
         runningChildSessions.add(env.sessionId);
+        interruptedChildren.delete(env.sessionId);
         // Whatever became of it before, it works again.
         unfinishedChildren.delete(env.sessionId);
       } else if (env.event.type === 'turn.completed') {
         childEnded(env.sessionId);
       } else if (env.event.type === 'turn.cancelled') {
-        if (!env.event.isSteered && !env.event.isPaused) childEnded(env.sessionId, 'was stopped');
+        if (env.event.isSteered || env.event.isPaused) interruptedChildren.add(env.sessionId);
+        else childEnded(env.sessionId, 'was stopped');
       } else if (env.event.type === 'turn.failed') {
         childEnded(env.sessionId, `failed: ${env.event.error}`, true);
-      } else if (env.event.type === 'session.deleted') {
-        if (runningChildSessions.has(env.sessionId)) childEnded(env.sessionId, 'was deleted');
+      } else if (env.event.type === 'message.upserted') {
+        if (env.event.message.role === 'assistant') lastRepliesElsewhere.set(env.sessionId, env.event.message);
       } else if (env.event.type === 'session.updated') {
-        trackedChildSessions.set(env.sessionId, env.event.session.title);
+        const { title, status, activeTurnId } = env.event.session;
+        trackedChildSessions.set(env.sessionId, title);
+        const isAtWork = status === 'running' || status === 'waiting_approval';
+        if (isAtWork && !activeTurnId) {
+          childrenElsewhere.add(env.sessionId);
+          runningChildSessions.add(env.sessionId);
+          unfinishedChildren.delete(env.sessionId);
+        } else if (!isAtWork && childrenElsewhere.delete(env.sessionId)) {
+          const reply = lastRepliesElsewhere.get(env.sessionId);
+          if (reply?.deliveryState === 'failed') childEnded(env.sessionId, `failed: ${reply.error || reply.content}`, true);
+          else childEnded(env.sessionId, reply?.deliveryState === 'cancelled' ? 'was stopped' : undefined);
+        }
       }
     };
 

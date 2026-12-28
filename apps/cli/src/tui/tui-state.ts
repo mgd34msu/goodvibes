@@ -9,6 +9,7 @@ import {
   isOfService,
   isStopping,
   keptOfDeleted,
+  PluginRows,
   stopWaitingLabel,
   suggestedNextMessage,
   waitingLine,
@@ -142,7 +143,7 @@ import type { ImportScreen } from './modals/import-conversations.ts';
 import type { Mail, MailScreen } from './modals/mail.ts';
 import type { PagedRows } from './paged-rows.ts';
 import type { PluginLogView } from './modals/plugin-log.ts';
-import type { PanelReach } from './modals/plugins-panels.ts';
+import type { PanelReach, PluginStatusRow } from './modals/plugins-panels.ts';
 import type { DecisionModelState } from './modals/settings.ts';
 import type { UsageScreen } from './modals/usage.ts';
 import type { PickerItem } from './palette.ts';
@@ -725,6 +726,7 @@ export interface TuiSessionState extends KeptChats {
   readonly commands: readonly SlashCommandDef[];
   readonly slashMap: ReadonlyMap<string, SlashCommandDef>;
   pluginCommands: PluginSlashCommandEntry[];
+  readonly pluginRows: PluginRows<PluginStatusRow>;
   readonly writeStdout: (ansi: string) => void;
   readonly getSize: () => { readonly cols: number; readonly rows: number };
 
@@ -1087,6 +1089,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     commands,
     slashMap,
     pluginCommands: deps.initialPluginCommands ? [...deps.initialPluginCommands] : [],
+    pluginRows: new PluginRows(),
     writeStdout,
     getSize,
     activeSessionId: deps.initialSession.id,

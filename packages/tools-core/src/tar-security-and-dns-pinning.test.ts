@@ -105,7 +105,7 @@ describe('tar security and dns pinning', () => {
           { allowLocalhostUrl: true },
         );
         expect(verified.sha256).toBe(expectedSha);
-        expect(verified.bytes.byteLength).toBe(bundleTar.byteLength);
+        expect(verified.size).toBe(bundleTar.byteLength);
 
         // Public HTTPS URL resolving to loopback/metadata via DNS rebinding is blocked fail-closed
         await expect(

@@ -70,7 +70,7 @@ export { canCloneIn, cloneFile } from './clone-file.ts';
 export { exchangePaths } from './exchange-paths.ts';
 export { writeOut } from './write-out.ts';
 export { syncTree } from './sync-tree.ts';
-export { freeSpaceIn, freeText, isDiskFull, liesInMemory, roomAndWhy, sizeText, waitsForRoom, whyDiskFull, whyNoRoom, withReason } from './free-space.ts';
+export { freeSpaceIn, freeText, isDiskFull, liesInMemory, openUnseen, roomAndWhy, sizeText, waitsForRoom, whyDiskFull, whyNoRoom, withReason } from './free-space.ts';
 export { runStatements } from './sql-statements.ts';
 export {
   fillMessageIndex,
@@ -252,7 +252,7 @@ export { NOT_STORED, UNFINISHED_CONTENTS, type ContentsSource } from './git-cont
 export type { SignInSource } from './git-sign-in.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
-export { changedInSteps, doAtOnce, doInSteps, Pace, rest, sortedInSteps, STEP_MS, textPieces } from './pace.ts';
+export { changedInSteps, doAtOnce, doInSteps, Pace, rest, sortedInSteps, STEP_MS, textPieces, type LongStep, type Steps } from './pace.ts';
 export { isLongJson, JSON_AT_ONCE_CHARS, JsonInOrder, parseLongJson, readJsonBytes, readJsonLine, readRestOfJson } from './long-json.ts';
 export { unsentTo } from './connection-checks.ts';
 export { afterAwake, awakeTime, computingTime } from './computing-time.ts';

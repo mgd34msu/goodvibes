@@ -312,6 +312,8 @@ export interface DaemonPluginHostOptions {
   readonly onPluginWaits?: ((pluginId: string) => void) | undefined;
   /** A plugin that ran doesn't run any more: it was unloaded, blocked or removed. */
   readonly onPluginEnded?: ((pluginId: string) => void) | undefined;
+  /** One is in another state than before, for example when it begins and when it is up. */
+  readonly onPluginStatus?: ((status: PluginRuntimeStatus) => void) | undefined;
   /** A plugin wrote to its log for the first time since the log was read. */
   readonly onNewLogLine?: ((pluginId: string) => void) | undefined;
   readonly onHookRun?: HookRunWatcher | undefined;
@@ -906,6 +908,7 @@ export class DaemonPluginHost {
           this.noteSettled();
         },
         onPluginEnded: options.onPluginEnded,
+        onPluginStatus: options.onPluginStatus,
         onPluginSettled: (pluginId) => {
           options.onPluginSettled?.(pluginId);
           this.noteSettled();
@@ -1444,8 +1447,8 @@ export class DaemonPluginHost {
   }
 
   private logWhatDoesNotRun(statuses: readonly PluginRuntimeStatus[]): void {
-    for (const { id, state, reason } of statuses) {
-      if (state === 'quarantined' || state === 'error') this.recordLog(id, 'warn', `Plugin ${pluginStateSentence(id, state, reason)}`);
+    for (const { id, state, reason, olderRuns } of statuses) {
+      if (state === 'quarantined' || state === 'error' || olderRuns) this.recordLog(id, 'warn', `Plugin ${pluginStateSentence(id, state, reason)}`);
     }
   }
 

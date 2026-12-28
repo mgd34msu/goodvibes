@@ -963,7 +963,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
 
     // Valid pin unpacks, quarantines shell.exec at untrusted tier, and installs cleanly
     const verified = await fetchAndVerifyBundle({ kind: 'file', location: tarPath, sha256 });
-    const unpacked = unpackBundleArchive(verified.bytes);
+    const unpacked = unpackBundleArchive(verified);
     const plan = planBundleActivation(unpacked.manifest, { trustTier: 'untrusted' });
     expect(plan.quarantine.required).toBe(true);
     expect(plan.quarantine.revokedCapabilities).toContain('shell.exec');

@@ -289,6 +289,8 @@
     border-top: 1px solid var(--line);
     padding: 2px 4px;
   }
+  /* As high with the field for its name as before: the chats below must not move up under the finger that ends it */
+  .gv-session-row.active:has(> .gv-input) { min-height: 93px; align-content: flex-start; }
   .gv-chat-scroll { padding: 14px 14px; }
   .gv-approval-tray { padding: 8px 12px 0; }
   .gv-composer-wrap { padding: 8px 12px calc(12px + env(safe-area-inset-bottom, 0px)); }

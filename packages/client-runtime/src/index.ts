@@ -20,6 +20,7 @@ export * from './key-company.ts';
 export * from './forges.ts';
 export * from './jira.ts';
 export * from './linear.ts';
+export * from './bookmarks.ts';
 export * from './machine-group.ts';
 export * from './linked-computers.ts';
 export * from './remote-access.ts';

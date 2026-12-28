@@ -263,6 +263,7 @@ export type WorkspaceModalKind =
   | 'calendar'
   | 'dates'
   | 'check-ins'
+  | 'saved-links'
   | 'about-you'
   | 'home'
   | 'purchases'

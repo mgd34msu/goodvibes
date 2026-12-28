@@ -1043,7 +1043,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             }
             await withKeyedLock(moduleLifecycleLocks, modId, async () => {
               if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-                throw new Error('Daemon is shutting down');
+                throw new Error('GoodVibes is stopping.');
               }
               if (registry.has(modId)) {
                 await switchOff(modId);
@@ -1154,14 +1154,14 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             }
             await withKeyedLock(moduleLifecycleLocks, modId, async () => {
               if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-                throw new Error('Daemon is shutting down');
+                throw new Error('GoodVibes is stopping.');
               }
               if (wantEnabled) {
                 assertModuleAllowedByManagedPolicy(modId);
                 await registry.ensureRegistered(modId, () => createContainedOptInModule(entry));
                 if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
                   await registry.unregister(modId).catch(() => {});
-                  throw new Error('Daemon is shutting down');
+                  throw new Error('GoodVibes is stopping.');
                 }
                 failedBootModules.delete(modId);
               } else {
@@ -1544,14 +1544,14 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (!entry) throw new Error(`Unknown opt-in module: ${p.moduleId}`);
       return withKeyedLock(moduleLifecycleLocks, p.moduleId, async () => {
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-          throw new Error('Daemon is shutting down');
+          throw new Error('GoodVibes is stopping.');
         }
         if (p.enabled) {
           assertModuleAllowedByManagedPolicy(p.moduleId);
           await registry.ensureRegistered(p.moduleId, () => createContainedOptInModule(entry));
           if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
             await registry.unregister(p.moduleId).catch(() => {});
-            throw new Error('Daemon is shutting down');
+            throw new Error('GoodVibes is stopping.');
           }
           failedBootModules.delete(p.moduleId);
           const enabledSet = new Set(getEnabledModules());
@@ -1566,7 +1566,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         } else {
           await switchOff(p.moduleId);
           if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-            throw new Error('Daemon is shutting down');
+            throw new Error('GoodVibes is stopping.');
           }
           failedBootModules.delete(p.moduleId);
           const enabledSet = new Set(getEnabledModules());

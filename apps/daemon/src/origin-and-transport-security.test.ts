@@ -3438,7 +3438,7 @@ describe('origin and transport security', () => {
 
       expect(haRes.ok).toBe(false);
       if (!haRes.ok) {
-        expect(haRes.message).toMatch(/shutting down|cancelled/i);
+        expect(haRes.message).toMatch(/GoodVibes is stopping|cancelled/i);
         expect(haRes.message).not.toMatch(/closed database|database has closed/i);
       }
 
@@ -4696,7 +4696,7 @@ describe('origin and transport security', () => {
 
         const [, addRes] = await Promise.all([stopPromise, addPromise]);
         expect(addRes.ok).toBe(false);
-        expect(addRes.ok ? '' : addRes.message).toMatch(/shutting down/i);
+        expect(addRes.ok ? '' : addRes.message).toMatch(/GoodVibes is stopping/);
         expect(addRes.ok ? '' : addRes.message).not.toMatch(/closed database|database has closed/i);
         expect(deleteCount).toBeGreaterThan(deletesBefore);
         expect(daemonB.tools.list().some((t) => t.name === 'mcp:race-list:race_list_tool')).toBe(false);
@@ -4733,7 +4733,7 @@ describe('origin and transport security', () => {
 
         const [, addRes] = await Promise.all([stopPromise, addPromise]);
         expect(addRes.ok).toBe(false);
-        expect(addRes.ok ? '' : addRes.message).toMatch(/shutting down/i);
+        expect(addRes.ok ? '' : addRes.message).toMatch(/GoodVibes is stopping/);
         expect(addRes.ok ? '' : addRes.message).not.toMatch(/closed database|database has closed/i);
         expect(daemonC.tools.list().some((t) => t.name === 'mcp:race-init:race_init_tool')).toBe(false);
       } finally {

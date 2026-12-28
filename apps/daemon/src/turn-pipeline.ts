@@ -2966,7 +2966,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   ): Promise<string> => {
     const effectiveCallerSignal = signal ?? context?.signal ?? stepCallStorage.getStore()?.signal;
     if (effectiveCallerSignal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped || sink.isClosed()) {
-      throw new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'Daemon shutting down' : 'Workflow step cancelled');
+      throw new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'GoodVibes is stopping.' : 'Workflow step cancelled');
     }
     const rawStepTimeout = timeoutMs ?? step.timeoutMs ?? context?.timeoutMs;
     // Without a limit of its own a step works until it is done, or until it hangs.
@@ -3029,7 +3029,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         settled = true;
         cleanup();
         safeCancelTurn();
-        rejectStep(new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'Daemon shutting down' : 'Workflow step cancelled'));
+        rejectStep(new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'GoodVibes is stopping.' : 'Workflow step cancelled'));
       };
       const stopStep = (why: string): void => {
         if (settled) return;
@@ -3151,7 +3151,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ? AbortSignal.any([callerSignal, daemonShutdownAbort.signal])
       : daemonShutdownAbort.signal;
     if (combinedSignal.aborted || live.daemonStopped || sink.isClosed()) {
-      throw new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'Daemon shutting down' : 'Workflow tool step cancelled');
+      throw new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'GoodVibes is stopping.' : 'Workflow tool step cancelled');
     }
     const toolName = step.toolName?.trim();
     if (!toolName) {
@@ -3160,7 +3160,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     if (!tools.get(toolName)) {
       await pluginHost.whenLoaded(['register.tool'], combinedSignal);
       await daemon.whenFirstTriesAreOver(daemon.mcpServersInFirstTry({ toolName }), combinedSignal);
-      if (combinedSignal.aborted) throw new Error(daemonShutdownAbort.signal.aborted ? 'Daemon shutting down' : 'Workflow tool step cancelled');
+      if (combinedSignal.aborted) throw new Error(daemonShutdownAbort.signal.aborted ? 'GoodVibes is stopping.' : 'Workflow tool step cancelled');
     }
     const tool = tools.get(toolName);
     if (!tool) {

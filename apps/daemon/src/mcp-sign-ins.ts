@@ -65,7 +65,7 @@ export function mcpSignInKey(id: string): string {
 }
 
 function assertRunning({ live, daemonShutdownAbort, sink }: DaemonContext): void {
-  if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) throw new Error('Daemon shutting down');
+  if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) throw new Error('GoodVibes is stopping.');
 }
 
 /** Where a server is; nothing when there is none of this name. A running one may still be where it was before a change. */

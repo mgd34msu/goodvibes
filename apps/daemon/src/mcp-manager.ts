@@ -601,7 +601,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
 
   const whenMcpServerIsUp: DaemonContext['whenMcpServerIsUp'] = async (id, stop) => {
     await untilServersAre(() => !isBeingStarted(id), stop ? AbortSignal.any([daemonShutdownAbort.signal, stop]) : daemonShutdownAbort.signal);
-    if (isStopping()) throw new Error('Daemon shutting down');
+    if (isStopping()) throw new Error('GoodVibes is stopping.');
     if (stop?.aborted && isBeingStarted(id)) {
       await stopStarting(id);
       throw new StoppedError(stoppedText(id, `The MCP server "${id}" is saved, but it was not started.`));
@@ -1041,7 +1041,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   };
 
   const assertRunning = (): void => {
-    if (isStopping()) throw new Error('Daemon shutting down');
+    if (isStopping()) throw new Error('GoodVibes is stopping.');
   };
 
   const assertIsNew = ({ id, persist, replace }: McpConnectConfig): void => {
@@ -1362,7 +1362,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       } catch (err) {
         if (stopping) await stopping;
         else await client.stop().catch(() => {});
-        if (isStopping()) throw new Error('Daemon shutting down', { cause: err });
+        if (isStopping()) throw new Error('GoodVibes is stopping.', { cause: err });
         isWanted.throwIfAborted();
         if (cfg.stop?.aborted) {
           throw new StoppedError(stoppedText(cfg.id, goesOnMeanwhile ? `The MCP server "${cfg.renames ?? cfg.id}" runs on as before.` : ''), { cause: err });
@@ -1703,7 +1703,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   }
 
   const signOutOfMcpServer: DaemonMcpManager['signOutOfMcpServer'] = (id) => runWithMcpServerLock(mcpServerLocks, id, async () => {
-    if (isStopping()) throw new Error('Daemon shutting down');
+    if (isStopping()) throw new Error('GoodVibes is stopping.');
     if (!loadSavedMcpServerRow(id)) throw new Error(noServerText(id));
     endPendingMcpSignIns(daemon.pendingMcpOAuthFlows, id, 'You signed out of the server.');
     // Without one it goes on as it is: it never had a sign-in, or another window has just signed out of it.

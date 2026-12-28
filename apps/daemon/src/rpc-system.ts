@@ -270,6 +270,12 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   } = daemon;
   const projectFiles = new ProjectFiles({ requireOsContainment: () => policy.requiresOsContainment() });
 
+  /** What the user switches off stays off: the Cloudflare tunnel is not opened again with the module. */
+  const switchOff = async (moduleId: string): Promise<void> => {
+    if (moduleId === 'mod-cloudflare') live.cloudflareService?.manager.forgetTunnel();
+    await registry.unregister(moduleId);
+  };
+
   /** Settings and permission rules as a device with limited rights gets them. */
   const withoutSecretsAndIdentity = <T>(value: T): T => {
     const context = buildDefaultExportRedactionContext({
@@ -1029,7 +1035,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
                 throw new Error('Daemon is shutting down');
               }
               if (registry.has(modId)) {
-                await registry.unregister(modId);
+                await switchOff(modId);
                 failedBootModules.delete(modId);
                 if (modId === 'mod-remote-access') remoteAccessDisabled = true;
               }
@@ -1148,7 +1154,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
                 }
                 failedBootModules.delete(modId);
               } else {
-                await registry.unregister(modId);
+                await switchOff(modId);
                 failedBootModules.delete(modId);
               }
               if (modId === 'mod-remote-access') remoteAccessToggled = true;
@@ -1547,8 +1553,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             await reconcileRelayReachability();
           }
         } else {
-          if (p.moduleId === 'mod-cloudflare') live.cloudflareService?.manager.forgetTunnel();
-          await registry.unregister(p.moduleId);
+          await switchOff(p.moduleId);
           if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
             throw new Error('Daemon is shutting down');
           }

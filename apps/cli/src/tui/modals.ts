@@ -16,6 +16,8 @@ export {
   withReviewComment,
   canStopCommit,
   commitViewOf,
+  COMPARE_HIT,
+  isOnCompare,
   isUnstaging,
   measureChangesDiffMaxScroll,
   buildChangesModal,

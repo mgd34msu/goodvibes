@@ -2,8 +2,8 @@
 import { useEffect, useState } from 'react';
 import { GitBranch } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { whyNotIdle, type BranchSummaryRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
-import { shownMessage } from '@goodvibes/contracts/message-files';
+import { messagesBefore, pathTo, whyNotIdle, type BranchSummaryRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
+import { shownMessage, whoWrote } from '@goodvibes/contracts/message-files';
 import { isUpToDate, useReadings } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -12,7 +12,7 @@ import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 
-type TreeMessage = Pick<MessageRecord, 'id' | 'role' | 'content' | 'isSummary' | 'createdAt'>;
+type TreeMessage = Pick<MessageRecord, 'id' | 'role' | 'content' | 'ownTurn' | 'isSummary' | 'createdAt'>;
 
 interface TreeNode {
   readonly message: TreeMessage;
@@ -42,38 +42,19 @@ const SMALL = { fontSize: 12 } as const;
 
 const at = (time: number): string => new Date(time).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 
-export const whoWrote = (role: MessageRecord['role']): string => (role === 'user' ? 'You' : role === 'assistant' ? 'GoodVibes' : 'Note');
-
 /** Another number once the messages may be others: a chat without branches names no last message. */
 export const messagesAsOf = ({ status, updatedAt }: SessionRecord): number => (status === 'idle' ? updatedAt : 0);
 
 /** The branches, the one that was used last first, and the messages of the one that is shown, oldest first. */
 export function branchesOf({ activeLeafId, nodes, summaries }: ChatTree): { readonly branches: readonly Branch[]; readonly shown: readonly TreeMessage[] } {
   const byId = new Map(nodes.map(({ message }) => [message.id, { ...message, content: shownMessage(message) }]));
-  const parentOf = new Map<string, string>();
+  const before = messagesBefore(nodes);
   const children = new Map<string, number>();
-  let before: string | undefined;
-  for (const { message: { id }, parentId, branchId } of nodes) {
-    // A chat from before there were branches is one row of messages that don't name the one before.
-    const parent = parentId ?? (branchId ? undefined : before);
-    if (parent !== undefined && byId.has(parent)) {
-      parentOf.set(id, parent);
-      children.set(parent, (children.get(parent) ?? 0) + 1);
-    }
-    if (!branchId) before = id;
-  }
-  const pathTo = (end: string): TreeMessage[] => {
-    const path = new Map<string, TreeMessage>();
-    for (let id: string | undefined = end; id !== undefined && !path.has(id); id = parentOf.get(id)) {
-      const message = byId.get(id);
-      if (!message) break;
-      path.set(id, message);
-    }
-    return [...path.values()].reverse();
-  };
+  for (const id of before.values()) children.set(id, (children.get(id) ?? 0) + 1);
+  const messagesTo = (end: string): TreeMessage[] => pathTo(end, before).flatMap((id) => byId.get(id) ?? []);
   const branches = nodes.flatMap(({ message }): Branch[] => {
     if (children.has(message.id)) return [];
-    const path = pathTo(message.id);
+    const path = messagesTo(message.id);
     const split = path.findLastIndex(({ id }) => (children.get(id) ?? 0) > 1);
     return [{
       end: message,
@@ -82,7 +63,7 @@ export function branchesOf({ activeLeafId, nodes, summaries }: ChatTree): { read
       summary: summaries.findLast(({ leafMessageId }) => leafMessageId === message.id)?.summary,
     }];
   }).sort((a, b) => b.end.createdAt - a.end.createdAt);
-  return { branches, shown: activeLeafId ? pathTo(activeLeafId) : [...byId.values()] };
+  return { branches, shown: activeLeafId ? messagesTo(activeLeafId) : [...byId.values()] };
 }
 
 export function ChatBranches({ client, call, isConnected, session, onNotify }: {
@@ -139,7 +120,7 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
             <div key={end.id} data-row={end.id} style={SMALL}>
               <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
                 <div style={{ minWidth: 0, flex: '1 1 200px' }}>
-                  <div>{whoWrote(begin.role)}: {begin.content || '(no text)'}</div>
+                  <div>{whoWrote(begin)}: {begin.content || '(no text)'}</div>
                   <span className="gv-muted">{messages === 1 ? '1 message' : `${messages} messages`}, the last one {at(end.createdAt)}</span>
                 </div>
                 <span className="gv-row">
@@ -165,7 +146,7 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
             {past.slice(0, earlier).map((message) => (
               <div key={message.id} className="gv-row-between" data-row={message.id} style={SMALL}>
                 <span style={{ minWidth: 0 }}>
-                  <span className="gv-muted">{whoWrote(message.role)}, {at(message.createdAt)}:</span> {message.content || '(no text)'}
+                  <span className="gv-muted">{whoWrote(message)}, {at(message.createdAt)}:</span> {message.content || '(no text)'}
                 </span>
                 <button
                   type="button"

@@ -3,7 +3,7 @@
  * beginning. The files it names with an `@` are behind the words, and in the messages of services up to 4.4.0 before all
  * of it. The web app loads this with the first chat.
  */
-import type { AttachmentRecord } from './core-records.ts';
+import type { AttachmentRecord, MessageRecord } from './core-records.ts';
 import { mentionsIn } from './mentions.ts';
 import { ownTurnText, type OwnTurnReason } from './own-turn.ts';
 import { foldSearchText, holdsEveryTerm } from './search-text.ts';
@@ -218,6 +218,10 @@ export function shownMessage({ role = 'user', content, ownTurn, isSummary }: {
   if (ownTurn && !ownTurn.isHeld) return ownTurnText(ownTurn, 'The program');
   return role === 'user' ? sentParts(content).text : content;
 }
+
+/** Who wrote a message, for a list that shows it as one line. A turn that a program began by itself is nobody's. */
+export const whoWrote = ({ role, ownTurn }: Pick<MessageRecord, 'role' | 'ownTurn'>): 'You' | 'GoodVibes' | 'Note' =>
+  (role === 'assistant' ? 'GoodVibes' : role === 'user' && !ownTurn ? 'You' : 'Note');
 
 /** Where the first of the terms that the text holds stands in it, or 0. */
 function firstTermAt(text: string, terms: readonly string[]): number {

@@ -1,6 +1,7 @@
 import { progressText } from '@goodvibes/client-runtime';
 import {
   addCosts,
+  callIn,
   describeToolOutput,
   diffOutput,
   filesOfCall,
@@ -370,9 +371,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
         }
         const waitsFor = waitsForAgent(tool.label);
         const title = waitsFor ? agentTitle(waitsFor) : undefined;
-        const bead = cache.bead(tool, `${lane}:${isOver}:${title ?? ''}`, () =>
-          // A call still running in a turn that has ended never gets a result.
-          toolBead(isOver && tool.status === 'running' ? { ...tool, status: 'cancelled' } : tool, lane, from, title));
+        const bead = cache.bead(tool, `${lane}:${isOver}:${title ?? ''}`, () => toolBead(callIn(message, tool), lane, from, title));
         out.push(bead);
         writeFiles(filesOfCall(tool.callId));
         if (tool.status !== 'done') return;

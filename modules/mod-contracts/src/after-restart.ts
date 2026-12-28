@@ -42,7 +42,8 @@ async function pickUp(engine: ContractEngine, sessions: ContractAttemptSessions,
     return;
   }
   if (sessionId !== undefined && session?.at === 'interrupted' && canGoOn(attempt)) {
-    sessions.goOn(sessionId);
+    const refusal = sessions.goOn(sessionId);
+    if (refusal !== undefined) engine.stopAttempt(attempt.id, refusal);
     return;
   }
   engine.stopAttempt(attempt.id, STOPPED);

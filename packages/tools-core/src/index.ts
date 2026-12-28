@@ -55,6 +55,7 @@ import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
 import { inspectWorkspacePath, placeBehindLinks } from './behind-links.ts';
 import { changeFile, NotChanged, restore } from './change-files.ts';
 import type { EditInput, FileChange, MultiEditInput, WriteInput } from './changed-bytes.ts';
+import { agentAnswer, agentBegun } from './agent-answers.ts';
 import { formatExecResult, type ExecVerbosity } from './exec-format.ts';
 import { createReplTool, ReplHistoryStore } from './repl/index.ts';
 import {
@@ -131,6 +132,7 @@ export * from './edit-match.ts';
 export * from './auto-repair.ts';
 export * from './tool-input.ts';
 export * from './tool-names.ts';
+export { toolTextForPeople } from './agent-answers.ts';
 export * from './exec-format.ts';
 export * from './repl/index.ts';
 export * from './codemode/index.ts';
@@ -638,6 +640,7 @@ export function createBuiltinCoreTools(options?: {
   readonly runContainedImpl?: typeof runContained | undefined;
   readonly onDelegate?: ((req: DelegateToolRequest) => Promise<DelegateToolResponse>) | undefined;
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
+  readonly titleOfAgent?: ((sessionId: string) => string | undefined) | undefined;
   readonly readAttachment?: ((sessionId: string, idAndName: string, signal: AbortSignal | undefined) => Promise<AttachedFile | undefined>) | undefined;
   readonly sessionState?: CoreToolSessionState | undefined;
   readonly secretPrompts?: SecretPrompts | undefined;
@@ -1621,16 +1624,7 @@ export function createBuiltinCoreTools(options?: {
         ...(input.targetNodeId ? { targetNodeId: input.targetNodeId } : {}),
         ...(placement ? { placement } : {}),
       });
-      const wtParts: string[] = [];
-      if (res.hostNodeId) wtParts.push(`node=${res.hostNodeId}`);
-      if (res.worktreePath) wtParts.push(`worktree=${res.worktreePath}`);
-      if (res.branchName) wtParts.push(`branch=${res.branchName}`);
-      const wtSuffix = wtParts.length > 0 ? ` [${wtParts.join(', ')}]` : '';
-      return {
-        ok: true,
-        output: `Spawned child session ${res.sessionId} (${res.status})${wtSuffix}${res.summary ? `: ${res.summary}` : ''}`,
-        summary: res.sessionId,
-      };
+      return { ok: true, output: agentBegun(res), summary: res.summary };
     },
   };
 
@@ -1643,7 +1637,8 @@ export function createBuiltinCoreTools(options?: {
       timeoutMs: z.number().int().positive().optional().describe('Stop waiting after this many milliseconds; the subagent goes on. Without it the call waits until the subagent is done'),
     }),
     describeActivity(input) {
-      return { label: `Awaiting subagent ${input.childSessionId.slice(0, 12)}`, detail: input.childSessionId, amongOthers: 'waits' };
+      const title = options?.titleOfAgent?.(input.childSessionId);
+      return { label: title ? `Waiting for the agent "${firstChars(title, 64)}"` : 'Waiting for an agent', amongOthers: 'waits' };
     },
     async execute(input, ctx) {
       if (!options?.onDelegateWait) {
@@ -1655,17 +1650,11 @@ export function createBuiltinCoreTools(options?: {
         ...timeLimit(input.timeoutMs),
         signal: ctx.signal,
       });
-      const content = res.content || '(empty subagent output)';
-      const wtParts: string[] = [];
-      if (res.worktreePath) wtParts.push(`worktree=${res.worktreePath}`);
-      if (res.branchName) wtParts.push(`branch=${res.branchName}`);
-      const wtMeta = wtParts.length > 0 ? ` ${wtParts.join(' ')}` : '';
       return {
         ok: res.status !== 'failed' && res.status !== 'timeout',
-        output: `[subagent ${res.sessionId} status=${res.status}${wtMeta}]\n${content}`,
-        summary: `${res.status} (${content.length} chars)`,
-        ...(res.status === 'failed' ? { error: 'Subagent failed' } : {}),
-        ...(res.status === 'timeout' ? { error: `The subagent still works after timeoutMs (${input.timeoutMs}). Without timeoutMs the call waits until it is done.` } : {}),
+        output: agentAnswer(res, input.timeoutMs),
+        ...(res.status === 'failed' ? { error: 'The agent failed.' } : {}),
+        ...(res.status === 'timeout' ? { error: 'The agent still works.' } : {}),
       };
     },
   };

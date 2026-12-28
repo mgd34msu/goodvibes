@@ -257,7 +257,7 @@ describe('driver-native', () => {
       // Overlapping concurrent sendTurn MUST reject immediately without fetching or mutating history
       await expect(
         sess.sendTurn('overlapping prompt', callbacks, new AbortController().signal),
-      ).rejects.toThrow(/already has a turn in flight/i);
+      ).rejects.toThrow(/is still answering/);
       expect(fetchCalls).toBe(1);
 
       releaseFirstFetch();

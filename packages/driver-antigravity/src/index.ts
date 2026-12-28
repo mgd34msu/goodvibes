@@ -90,7 +90,7 @@ function modelName(model: string | undefined, listed: readonly string[]): string
   if (!wanted) return undefined;
   if (listed.includes(wanted) || isListedModel('antigravity', wanted)) return wanted;
   const id = normalizeAntigravityModelSlug(wanted);
-  if (id && /[/:]/.test(id)) throw new Error(`Refused to route "${wanted}" to Antigravity: it is a model of another service.`);
+  if (id && /[/:]/.test(id)) throw new Error(`Antigravity can't use the model "${wanted}". Choose one of its own models, or another program for this one.`);
   return id;
 }
 

@@ -640,7 +640,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         summary: 'after dispose',
         command: 'echo hi',
       });
-      expect(resAfterDispose).toEqual({ allowed: false, scope: 'once', reason: 'Session engine disposed' });
+      expect(resAfterDispose).toEqual({ allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' });
 
       // 5b: dispose() + sink.close() inside async onPreTool hook
       const sinkPre = new EventSink(join(dir, 'r6-f5-pre.db'));
@@ -666,7 +666,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         summary: 'dispose in onPreTool',
         command: 'echo hi',
       });
-      expect(resPre).toEqual({ allowed: false, scope: 'once', reason: 'Session engine disposed' });
+      expect(resPre).toEqual({ allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' });
 
       // 5c: dispose() + sink.close() inside async jev.evaluate()
       const sinkEval = new EventSink(join(dir, 'r6-f5-eval.db'));
@@ -698,7 +698,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         command: 'npm publish',
       });
       expect(jevEvalCalled).toBe(true);
-      expect(resEval).toEqual({ allowed: false, scope: 'once', reason: 'Session engine disposed' });
+      expect(resEval).toEqual({ allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' });
 
       // 5d: sink.commit() throwing on approval.requested cleans up pendingApprovals and settles denied
       const sinkCommit = new EventSink(join(dir, 'r6-f5-commit.db'));
@@ -1342,7 +1342,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
 
         // Unknown upToMessageId MUST throw and MUST NOT leave an orphaned session behind
         const sessionsBeforeErr = sink.listSessions().length;
-        await expect(engine.forkSession(sess.id, { upToMessageId: 'nonexistent-anchor-id' })).rejects.toThrow(/Anchor message not found/i);
+        await expect(engine.forkSession(sess.id, { upToMessageId: 'nonexistent-anchor-id' })).rejects.toThrow(/no longer in the chat/);
         expect(sink.listSessions().length).toBe(sessionsBeforeErr);
 
         // Fork mid-stream: must flush deltas and normalize deliveryState

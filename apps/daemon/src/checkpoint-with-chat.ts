@@ -19,6 +19,15 @@ export interface WayBack<T> {
 }
 
 /**
+ * Why a chat whose files are back can't go back too, in a sentence without its period. The files are what they were asked to
+ * be, so none of this is a failure.
+ */
+export function whyOnlyFiles(sink: DaemonContext['sink'], sessionId: string, isEnding = sink.isClosed()): string | undefined {
+  if (isEnding) return 'GoodVibes ended before the chat went back too. Go back once more when it runs again';
+  return sink.getSession(sessionId) ? undefined : 'This chat was deleted meanwhile';
+}
+
+/**
  * Puts the files of a checkpoint back and then takes out what the chat holds since, with no reply of the chat in between:
  * one that would begin meanwhile begins afterwards. `find` looks for the checkpoint and its folders. Call it with the lock
  * of the session.
@@ -55,11 +64,8 @@ export async function goBackInChat<T extends { readonly driverRolledBack: boolea
     }
     return { restored, takenBack };
   }, ({ restored, takenBack }) => {
-    // The files are back by now, so none of this is a failure.
-    if (takenBack && sink.isClosed()) {
-      return { ...restored, onlyFiles: 'GoodVibes ended before the chat went back too. Go back once more when it runs again' };
-    }
-    if (!sink.isClosed() && !sink.getSession(sessionId)) return { ...restored, onlyFiles: 'This chat was deleted meanwhile' };
+    const onlyFiles = takenBack || !sink.isClosed() ? whyOnlyFiles(sink, sessionId) : undefined;
+    if (onlyFiles) return { ...restored, onlyFiles };
     if (!takenBack) return restored;
     engine.takeBackTo(sessionId, takenBack.keepUpTo);
     const program = restored.driverRolledBack ? activeDriverSessions.get(sessionId) : undefined;

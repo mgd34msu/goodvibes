@@ -331,7 +331,7 @@ describe('OpenCode Loopback Guard, Ephemeral Port, SSE Recovery, Permission Scop
     await sess4.stop();
     await expect(
       sess4.sendTurn('after stop', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal),
-    ).rejects.toThrow(/already closed/i);
+    ).rejects.toThrow(/was closed/);
 
     // Unsafe remoteSessionId ('..') rejected, system append prompt included, read-only path is kind:'tool', external_directory is kind:'permissions'
     const badSessDriver = new OpenCodeAgentDriver({

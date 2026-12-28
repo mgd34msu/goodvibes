@@ -5,6 +5,7 @@ import {
   failureInWords,
   firstChars,
   noSuchChat,
+  noSuchMessage,
   sentParts,
   whyNotIdle,
   type AcpAgentRecord,
@@ -760,7 +761,7 @@ export function readMessagesInDb(
   const rows = shownMessageRows(db, sessionId);
   if (!part) return { messages: rows.map(rowToMessageWithTree) };
   const end = part.before === undefined ? rows.length : rows.findIndex((r) => r.id === part.before);
-  if (end === -1) throw new Error(`Message not found in this session: ${part.before}`);
+  if (end === -1) throw noSuchMessage();
   let start = end;
   let chars = 0;
   while (start > 0) {
@@ -850,7 +851,7 @@ export function getSessionTreeInDb(db: Database, sessionId: string, previewChars
       'SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC',
     ).all(sessionId)
     : db.query<RawMessageRowWithTree & { readonly has_more: number }, [number, string]>(`
-      SELECT id, session_id, parent_id, branch_id, role, substr(content, 1, ?) AS content, delivery_state, is_summary, created_at, updated_at,
+      SELECT id, session_id, parent_id, branch_id, role, substr(content, 1, ?) AS content, delivery_state, own_turn_json, is_summary, created_at, updated_at,
         role = 'user' AND (instr(content, '<file path="') > 0 OR substr(content, 1, 14) = '<shell_context') AS has_more
       FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC
     `).all(previewChars, sessionId).map((row) => (row.has_more
@@ -1212,7 +1213,7 @@ export function rewindEntryWithBridge(
   let activeLeafId: string | undefined;
   if (upToMessageId !== null) {
     const target = computeRewindTargetIdsInDb(bridge.db, sessionId, upToMessageId);
-    if (!target.found) throw new Error(`Message not found in session: ${upToMessageId}`);
+    if (!target.found) throw noSuchMessage();
     removedCount = target.idsToDelete.length;
     if (target.hasTreeState) activeLeafId = upToMessageId;
   } else {
@@ -1448,7 +1449,7 @@ export function switchSessionBranchWithBridge(
     const exists = bridge.db.query<{ id: string }, [string, string]>(
       'SELECT id FROM messages WHERE session_id = ? AND id = ?',
     ).get(sessionId, targetLeafId);
-    if (!exists) throw new Error(`Message not found in session: ${targetLeafId}`);
+    if (!exists) throw noSuchMessage();
     bridge.purgeSessionDeltaTracking(sessionId);
     const previousLeafId = session.activeLeafId;
     const now = Date.now();

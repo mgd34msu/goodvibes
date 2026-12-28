@@ -47,10 +47,10 @@ describe('driver-core routing and anti-ban guards', () => {
   });
 
   test('refuses cross-vendor subscription routing to protect accounts from bans', () => {
-    expect(() => assertDriverModelCompatible('claude-code', 'google/gemini-2.5-pro')).toThrow(/Refused to route/);
-    expect(() => assertDriverModelCompatible('codex', 'anthropic/claude-sonnet-4')).toThrow(/Refused to route/);
+    expect(() => assertDriverModelCompatible('claude-code', 'google/gemini-2.5-pro')).toThrow(/can't use the model/);
+    expect(() => assertDriverModelCompatible('codex', 'anthropic/claude-sonnet-4')).toThrow(/can't use the model/);
     expect(() => assertDriverModelCompatible('antigravity', 'openai/gpt-4.1')).not.toThrow();
-    expect(() => assertDriverModelCompatible('muse', 'anthropic/claude-opus-4')).toThrow(/Refused to route/);
+    expect(() => assertDriverModelCompatible('muse', 'anthropic/claude-opus-4')).toThrow(/can't use the model/);
     expect(() => assertDriverModelCompatible('native', 'anthropic/claude-sonnet-4')).not.toThrow();
   });
 
@@ -111,8 +111,8 @@ describe('driver-core routing and anti-ban guards', () => {
     ]) {
       expect(inferProviderFamily(protoModel)).toBeUndefined();
     }
-    expect(() => assertDriverModelCompatible('claude-code', 'constructor/foo')).toThrow(/Refused to route/);
-    expect(() => assertDriverModelCompatible('codex', '__proto__/foo')).toThrow(/Refused to route/);
+    expect(() => assertDriverModelCompatible('claude-code', 'constructor/foo')).toThrow(/can't use the model/);
+    expect(() => assertDriverModelCompatible('codex', '__proto__/foo')).toThrow(/can't use the model/);
 
     const reg = new DriverRegistry();
     reg.register(dummyDriver('native'));
@@ -139,13 +139,13 @@ describe('driver-core routing and anti-ban guards', () => {
     expect(assertProviderDriverCompatible('Gemini', 'antigravity')).toBe('gemini');
 
     // Reject single-vendor driver mismatches
-    expect(() => assertProviderDriverCompatible('anthropic', 'codex')).toThrow(/Refused to map/);
-    expect(() => assertProviderDriverCompatible('openai', 'claude-code')).toThrow(/Refused to map/);
-    expect(() => assertProviderDriverCompatible('openai-codex', 'claude-code')).toThrow(/Refused to map/);
-    expect(() => assertProviderDriverCompatible('openai', 'muse')).toThrow(/Refused to map/);
-    expect(() => assertProviderDriverCompatible('anthropic', 'antigravity')).toThrow(/Refused to map/);
-    expect(() => assertProviderDriverCompatible('openrouter', 'claude-code')).toThrow(/Refused to map/);
-    expect(() => assertProviderDriverCompatible('amazon-bedrock', 'codex')).toThrow(/Refused to map/);
+    expect(() => assertProviderDriverCompatible('anthropic', 'codex')).toThrow(/can't use the models of/);
+    expect(() => assertProviderDriverCompatible('openai', 'claude-code')).toThrow(/can't use the models of/);
+    expect(() => assertProviderDriverCompatible('openai-codex', 'claude-code')).toThrow(/can't use the models of/);
+    expect(() => assertProviderDriverCompatible('openai', 'muse')).toThrow(/can't use the models of/);
+    expect(() => assertProviderDriverCompatible('anthropic', 'antigravity')).toThrow(/can't use the models of/);
+    expect(() => assertProviderDriverCompatible('openrouter', 'claude-code')).toThrow(/can't use the models of/);
+    expect(() => assertProviderDriverCompatible('amazon-bedrock', 'codex')).toThrow(/can't use the models of/);
 
     // Multi-provider drivers accept any valid provider key
     for (const multiDriver of ['native', 'opencode', 'acp'] as const) {

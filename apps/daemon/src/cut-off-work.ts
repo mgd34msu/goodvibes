@@ -4,7 +4,7 @@
  */
 import { CONTINUE_AFTER_RESTART, isSwitchOn, programKey, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { bringsResult, isCompactCommand } from '@goodvibes/driver-core';
-import type { CutOffTurn, EventSink, SessionEngine } from '@goodvibes/kernel';
+import type { CutOffTurn, EventSink, SessionEngine, TurnContinuation } from '@goodvibes/kernel';
 import type { ChannelReplies } from './channel-replies.ts';
 import type { DriverConversations, ReopenableConversation } from './driver-reopen.ts';
 
@@ -17,8 +17,9 @@ const SWITCHED_OFF = `"${CONTINUE_AFTER_RESTART.label}" is turned off`;
 export const goesOnAfterRestart = (message: MessageRecord | undefined): boolean => message?.content.startsWith(CONTINUE_REPLY) === true;
 
 /** A reply that ends GoodVibes each time, and work that ends its program each time, are not taken up for ever. */
-const MAX_IN_A_ROW = 3;
+export const MAX_IN_A_ROW = 3;
 const IN_A_ROW_MS = 5 * 60_000;
+const endedTooOften = (crashes: number): string => `GoodVibes ended ${crashes} times in a row during this reply, so the reply does not go on by itself.`;
 
 /** The sessions here that work on something for another of the user's machines. */
 export interface JobSessions {
@@ -98,8 +99,7 @@ export class CutOffWork {
       this.engine.whenTurnsMayBegin(turn.sessionId, this.sink.db.transaction(() => {
         if (turn.asked !== undefined) this.noteAsked(turn, turn.asked);
         if (this.jobs.stateOf(turn.sessionId) === 'open') return;
-        this.continueReply(turn);
-        this.settle(turn.sessionId);
+        if (this.continueReply(turn)) this.settle(turn.sessionId);
       }));
     }
     for (const sessionId of [...this.toSay.keys()]) this.sayTo(sessionId);
@@ -127,6 +127,21 @@ export class CutOffWork {
     if (!this.goOn(turn, cutOff)) return otherwise;
     this.settle(session.id);
     return undefined;
+  }
+
+  /**
+   * A workflow or a contract goes on in this session with the reply that the end of GoodVibes cut off: `send` sends its
+   * message, along with how often in a row that has happened. Gives the reason when that was too often, and sends nothing.
+   */
+  takeUp(sessionId: string, send: (continuation: TurnContinuation) => void): string | undefined {
+    const turn = this.cutOff?.get(sessionId);
+    const cutOff = turn && this.cutOffReply(turn);
+    const crashes = cutOff?.crashes ?? 0;
+    const refusal = crashes > MAX_IN_A_ROW ? endedTooOften(crashes) : undefined;
+    if (refusal === undefined) send({ continuesReply: false, crashes });
+    else if (turn) this.addNote(sessionId, `cut_off_${turn.turnId}`, refusal);
+    this.settle(sessionId);
+    return refusal;
   }
 
   /** What the other machine is told when its agent does not go on here. */
@@ -214,24 +229,26 @@ export class CutOffWork {
     } else if (!this.isSwitchedOn()) {
       this.say(sessionId, id, `GoodVibes was restarted during this reply, and ${SWITCHED_OFF}.`);
     } else if (crashes > MAX_IN_A_ROW) {
-      this.say(sessionId, id, `GoodVibes ended ${crashes} times in a row during this reply, so the reply does not go on by itself.`);
+      this.say(sessionId, id, endedTooOften(crashes));
     } else {
       this.say(sessionId, id, 'GoodVibes was restarted during this reply, and the reply does not go on by itself.');
     }
   }
 
-  private continueReply(turn: CutOffTurn): void {
+  /** False when that is left to the workflow or contract the session works for: `takeUp` does it. */
+  private continueReply(turn: CutOffTurn): boolean {
     // It goes on when the user resumes the session.
-    if (this.engine.isCutOffByPause(turn.sessionId)) return;
+    if (this.engine.isCutOffByPause(turn.sessionId)) return true;
     const cutOff = this.cutOffReply(turn);
-    if (!cutOff) return;
+    if (!cutOff) return true;
     if (cutOff.crashes <= MAX_IN_A_ROW && !isCompactCommand(cutOff.prompt) && this.canContinue(turn)) {
       this.goOn(turn, cutOff);
-      return;
+      return true;
     }
-    if (this.isTakenUp(turn.sessionId)) return;
+    if (this.isTakenUp(turn.sessionId)) return false;
     this.noteCutOff(turn, cutOff);
     this.chats.tellCutOff(turn.sessionId, cutOff.to.id, turn.turnId);
+    return true;
   }
 
   private cutOffReply(turn: CutOffTurn): CutOffReply | undefined {

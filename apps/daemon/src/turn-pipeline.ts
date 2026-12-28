@@ -1,5 +1,4 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import {
   acpSelection,
@@ -26,6 +25,7 @@ import {
   type TurnUsage,
   MAY_HAVE_BEEN_DONE,
   nameProgramWork,
+  RefusedError,
   sameValues,
   unrefTimer,
   waitRowId,
@@ -71,7 +71,7 @@ import {
   type EndedCommand,
 } from '@goodvibes/tools-core';
 import {
-  askGitBeforehand, assertLeadsWhereAdded, escapesRelative, notesOnChanges, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
+  askGitBeforehand, assertLeadsWhereAdded, escapesRelative, notesOnChanges, realPath, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
   untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import {
@@ -92,6 +92,7 @@ import {
   writeSessionCeiling,
 } from './auth-principals.ts';
 import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
+import { MAX_IN_A_ROW } from './cut-off-work.ts';
 import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
 import { isReadOnlySession } from './command-folder.ts';
 import type { CallsOfTurn } from './calls-to-servers.ts';
@@ -542,9 +543,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (req.worktree === true) throw new Error(NEEDS_FIRST_COMMIT);
         } else if (resolvedRepoRoot) {
           let canonProjectPath = resolve(project.path);
-          try { canonProjectPath = realpathSync(canonProjectPath); } catch { /* ignore */ }
+          try { canonProjectPath = realPath(canonProjectPath); } catch { /* ignore */ }
           let canonRepoRoot = resolve(resolvedRepoRoot);
-          try { canonRepoRoot = realpathSync(canonRepoRoot); } catch { /* ignore */ }
+          try { canonRepoRoot = realPath(canonRepoRoot); } catch { /* ignore */ }
           const relSubdir = relative(canonRepoRoot, canonProjectPath);
           const hasSubdir =
             relSubdir.length > 0
@@ -1044,6 +1045,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       whoWatches: () => (live.ciWatchService ? watchPushes : undefined),
       toolsOf: (sessionId) => tools.list(sessionId),
       readAttachment: (sessionId, idAndName, signal) => readAttachment(sink, dataDir, sessionId, idAndName, signal),
+      titleOfAgent: (sessionId) => (sink.isAgentSession(sessionId) ? sink.getSession(sessionId)?.title : undefined),
       onDelegate: async (req) => spawnDelegatedSession(req),
       onDelegateWait: async (req) => {
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
@@ -1066,7 +1068,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         }
         /** The answer the waiting agent gets. One whose machine was lost may still finish. */
         const answerOf = (status: string, content: string): string => (
-          status === 'timeout' || status === 'cancelled' ? content
+          status === 'timeout' || status === 'cancelled' || status === 'deleted' ? content
             : daemon.clusterBridges?.answerFor(req.parentSessionId, child.id, content) ?? content
         );
         const readLastAssistant = (): { readonly content: string; readonly status: 'completed' | 'failed' | 'cancelled' } => {
@@ -1149,7 +1151,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               // Stopped for an instruction, it goes on with that; paused, it goes on when it is resumed.
               if (!env.event.isSteered && !env.event.isPaused) finish({ sessionId: child.id, status: 'cancelled', content: env.event.partialContent });
             } else if (env.event.type === 'session.deleted') {
-              finish({ sessionId: child.id, status: 'cancelled', content: 'Delegated session deleted' });
+              finish({ sessionId: child.id, status: 'deleted', content: '' });
             } else if (
               env.event.type === 'session.updated'
               && env.event.session.id === child.id
@@ -1179,7 +1181,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           }
           const latestChild = sink.isClosed() ? undefined : sink.getSession(child.id);
           if (!latestChild) {
-            finish({ sessionId: child.id, status: 'cancelled', content: 'Delegated session deleted' });
+            finish({ sessionId: child.id, status: 'deleted', content: '' });
           } else if (
             (latestChild.status === 'idle' || latestChild.status === 'closed') && !latestChild.activeTurnId && !engine.isCutOffByPause(child.id)
           ) {
@@ -2966,7 +2968,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   ): Promise<string> => {
     const effectiveCallerSignal = signal ?? context?.signal ?? stepCallStorage.getStore()?.signal;
     if (effectiveCallerSignal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped || sink.isClosed()) {
-      throw new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'Daemon shutting down' : 'Workflow step cancelled');
+      throw new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'GoodVibes is stopping.' : 'Workflow step cancelled');
     }
     const rawStepTimeout = timeoutMs ?? step.timeoutMs ?? context?.timeoutMs;
     // Without a limit of its own a step works until it is done, or until it hangs.
@@ -3029,7 +3031,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         settled = true;
         cleanup();
         safeCancelTurn();
-        rejectStep(new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'Daemon shutting down' : 'Workflow step cancelled'));
+        rejectStep(new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'GoodVibes is stopping.' : 'Workflow step cancelled'));
       };
       const stopStep = (why: string): void => {
         if (settled) return;
@@ -3087,8 +3089,15 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       }
       if (stillToCome) return;
       try {
-        const cutOffCall = lastReply && daemon.workflowCalls.tellCutOff(sess.id);
-        engine.sendMessage(sess.id, lastReply ? [GO_ON_AFTER_RESTART, cutOffCall].filter(Boolean).join('\n\n') : fullPrompt, { explicitOwnerTurn: false });
+        if (!lastReply) {
+          engine.sendMessage(sess.id, fullPrompt, { explicitOwnerTurn: false });
+          return;
+        }
+        const refusal = cutOffWork.takeUp(sess.id, (continuation) => {
+          const cutOffCall = daemon.workflowCalls.tellCutOff(sess.id);
+          engine.sendMessage(sess.id, [GO_ON_AFTER_RESTART, cutOffCall].filter(Boolean).join('\n\n'), { explicitOwnerTurn: false, continuation });
+        });
+        if (refusal !== undefined) throw new RefusedError('STEP_GIVEN_UP', refusal);
       } catch (err) {
         if (!settled) {
           settled = true;
@@ -3112,19 +3121,30 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
   };
 
-  /** Notes in the session of a step whether its tool has begun. That it has is on the disk before it does, so that a power cut can't undo it. */
-  const noteToolBegun = (sessionId: string, hasBegun: boolean): void => {
-    const note = (): void => {
-      sink.db.query('UPDATE daemon_workflow_run_sessions SET tool_begun = ? WHERE session_id = ?').run(hasBegun ? 1 : 0, sessionId);
-    };
-    if (!hasBegun) return note();
+  /**
+   * Notes in the session of a step how often in a row its tool has begun: 0 before it does, one more after each end of
+   * GoodVibes that was no stop, and -1 when GoodVibes is stopped meanwhile.
+   */
+  const noteToolBegun = (sessionId: string, times: number): void => {
+    sink.db.query('UPDATE daemon_workflow_run_sessions SET tool_begun = ? WHERE session_id = ?').run(times, sessionId);
+  };
+
+  /** That the tool of a step begins is on the disk before it does, so that a power cut can't undo it. Ended with the function it gives. */
+  const beginToolOfStep = (sessionId: string, times: number): (() => void) => {
     sink.db.exec('PRAGMA synchronous = FULL');
     try {
-      note();
+      noteToolBegun(sessionId, times);
     } finally {
       sink.db.exec(`PRAGMA synchronous = ${sink.synchronousMode}`);
     }
+    const onStop = (): void => noteToolBegun(sessionId, -1);
+    daemonShutdownAbort.signal.addEventListener('abort', onStop, { once: true });
+    return () => daemonShutdownAbort.signal.removeEventListener('abort', onStop);
   };
+
+  const timesBegun = (sessionId: string): number | null | undefined => sink.db.query<{ tool_begun: number | null }, [string]>(
+    'SELECT tool_begun FROM daemon_workflow_run_sessions WHERE session_id = ?',
+  ).get(sessionId)?.tool_begun;
 
   /**
    * What is known of the tool of a step that the end of GoodVibes cut off in this session: what came of it when only the
@@ -3139,10 +3159,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       const [kept] = message.turnId ? sink.getToolOutputs(sessionId, message.turnId, [call.callId]) : [];
       return { ok: call.status === 'done', output: kept?.text ?? '', error: call.error };
     }
-    const noted = sink.db.query<{ tool_begun: number | null }, [string]>(
-      'SELECT tool_begun FROM daemon_workflow_run_sessions WHERE session_id = ?',
-    ).get(sessionId);
-    return noted?.tool_begun === 0 || sink.isLastApprovalDenied(sessionId) ? undefined : 'unknown';
+    return timesBegun(sessionId) === 0 || sink.isLastApprovalDenied(sessionId) ? undefined : 'unknown';
   };
 
   const callToolOfStep: WorkflowToolRunner = async (step, context) => {
@@ -3151,7 +3168,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ? AbortSignal.any([callerSignal, daemonShutdownAbort.signal])
       : daemonShutdownAbort.signal;
     if (combinedSignal.aborted || live.daemonStopped || sink.isClosed()) {
-      throw new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'Daemon shutting down' : 'Workflow tool step cancelled');
+      throw new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'GoodVibes is stopping.' : 'Workflow tool step cancelled');
     }
     const toolName = step.toolName?.trim();
     if (!toolName) {
@@ -3160,7 +3177,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     if (!tools.get(toolName)) {
       await pluginHost.whenLoaded(['register.tool'], combinedSignal);
       await daemon.whenFirstTriesAreOver(daemon.mcpServersInFirstTry({ toolName }), combinedSignal);
-      if (combinedSignal.aborted) throw new Error(daemonShutdownAbort.signal.aborted ? 'Daemon shutting down' : 'Workflow tool step cancelled');
+      if (combinedSignal.aborted) throw new Error(daemonShutdownAbort.signal.aborted ? 'GoodVibes is stopping.' : 'Workflow tool step cancelled');
     }
     const tool = tools.get(toolName);
     if (!tool) {
@@ -3170,8 +3187,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     if (tool.project !== undefined && tool.project !== project.path) {
       throw new Error(`Workflow tool step "${step.name}" uses "${toolName}", which is only for the project ${tool.project}`);
     }
-    if (context.continueIn !== undefined && tool.riskClass !== 'read' && !tool.isRepeatable) {
-      const before = cutOffTool(context.continueIn);
+    const isRunAgain = tool.riskClass === 'read' || tool.isRepeatable === true;
+    const before = context.continueIn === undefined ? undefined : cutOffTool(context.continueIn);
+    // How often in a row GoodVibes has ended while the tool was at work, without being stopped.
+    let crashes = 0;
+    if (context.continueIn !== undefined && isRunAgain && before === 'unknown') {
+      crashes = Math.max(0, timesBegun(context.continueIn) ?? 0);
+      if (crashes > MAX_IN_A_ROW) {
+        throw new RefusedError('STEP_GIVEN_UP', `GoodVibes ended ${crashes} times in a row while this step was at work, so the step does not go on by itself.`);
+      }
+    } else if (context.continueIn !== undefined && !isRunAgain) {
       if (before === 'unknown') throw new Error(MAY_HAVE_BEEN_DONE);
       if (before) {
         snapshotWorkflowRunExposure(context, context.continueIn);
@@ -3195,7 +3220,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     stepCallStorage.getStore()?.onSession?.(sess.id);
     markTriggerOrigin(sess.id);
     registerAndInheritWorkflowSession(context, sess.id, context.priorOutputs);
-    noteToolBegun(sess.id, false);
+    noteToolBegun(sess.id, 0);
     if (isAnsweredStep(context)) markAnsweredByUser(sess.id);
     const wfWsCtx = daemon.execution?.getSessionWorkspaceContext(sess.id);
     const desc = tool.describeActivity(parsed, { sessionId: sess.id, workspaceRoot: project.path, additionalWorkspaceRoots: wfWsCtx?.additionalWorkspaceRoots });
@@ -3280,9 +3305,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       signal: combinedSignal,
     };
     let result: Awaited<ReturnType<typeof tool.execute>>;
+    let toolEnded = (): void => {};
     try {
       const input = gate.updatedInput ? readToolInput(tool.inputSchema, gate.updatedInput) : parsed;
-      noteToolBegun(sess.id, true);
+      toolEnded = beginToolOfStep(sess.id, crashes + 1);
       result = await tool.execute(input, {
         sessionId: sess.id,
         workspaceRoot: project.path,
@@ -3324,6 +3350,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         });
       }
       throw new Error(errMsg);
+    } finally {
+      toolEnded();
     }
     const wfToolEndMs = Date.now();
     settleCall(combinedSignal.aborted ? 'cancelled' : result.ok ? 'done' : 'error', {

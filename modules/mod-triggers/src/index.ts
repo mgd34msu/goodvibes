@@ -145,6 +145,7 @@ export interface TriggerEngineOptions {
   readonly isEnding?: (() => boolean) | undefined;
 }
 
+const SWITCHED_OFF = 'The triggers were switched off meanwhile, or GoodVibes stopped.';
 export const DEFAULT_MAX_CONCURRENT_TRIGGER_RUNS = 8;
 export const DEFAULT_ORIGIN_SESSION_TTL_MS = 24 * 60 * 60 * 1_000;
 const MAX_CONCURRENT_TRIGGER_RUNS_LIMIT = 128;
@@ -357,7 +358,7 @@ export class TriggerEngine {
       readonly now?: number | undefined;
     },
   ): TriggerOriginSessionRecord {
-    if (this.disposed) throw new Error('TriggerEngine is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     const cleanId = sessionId.trim();
     if (!cleanId) throw new Error('sessionId cannot be empty');
     const now = opts?.now ?? Date.now();
@@ -548,7 +549,7 @@ export class TriggerEngine {
 
   /** Takes out what waits for a trigger, and says how many that were. */
   takeOutWaiting(triggerId: string, note = TAKEN_OUT): number {
-    if (this.disposed) throw new Error('TriggerEngine is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     this.leftWaiting = this.leftWaiting.filter(({ trigger_id: id }) => id !== triggerId);
     for (const [firingId, waiting] of [...this.waiting]) {
       if (waiting.triggerId !== triggerId) continue;
@@ -580,7 +581,7 @@ export class TriggerEngine {
   // ---- Action Grants ----
 
   registerGrant(input: RegisterGrantInput): TriggerActionGrant {
-    if (this.disposed) throw new Error('TriggerEngine is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     const previous = this.getGrant(input.id.trim());
     const grant = createActionGrant(input, previous);
     this.db.query(`
@@ -640,7 +641,7 @@ export class TriggerEngine {
   }
 
   revokeGrant(id: string): boolean {
-    if (this.disposed) throw new Error('TriggerEngine is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     const isRevoked = this.db.query('DELETE FROM mod_trigger_grants WHERE id = ?').run(id).changes > 0;
     if (isRevoked) this.onListChanged?.();
     return isRevoked;
@@ -663,8 +664,8 @@ export class TriggerEngine {
         refused: true,
         exitCode: -1,
         stdout: '',
-        stderr: 'TriggerEngine is disposed',
-        error: 'TriggerEngine is disposed',
+        stderr: SWITCHED_OFF,
+        error: SWITCHED_OFF,
       };
     }
     const grant = this.getGrant(grantId);
@@ -717,7 +718,7 @@ export class TriggerEngine {
     readonly cooldownMs?: number | undefined;
     readonly maxPerHour?: number | undefined;
   }): TriggerRule {
-    if (this.disposed) throw new Error('TriggerEngine is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     const name = input.name.trim();
     const eventType = input.eventType.trim();
     const actionPrompt = input.actionPrompt.trim();
@@ -798,7 +799,7 @@ export class TriggerEngine {
 
   /** Has a trigger run the command of a grant as it is now, or with `null` send its prompt again. */
   setGrant(id: string, grantId: string | null): TriggerRule | undefined {
-    if (this.disposed) throw new Error('TriggerEngine is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     const grant = grantId === null ? undefined : this.verifiedGrant(grantId);
     this.db.query('UPDATE mod_triggers SET grant_id = ?, grant_digest = ?, grant_approved_action_json = ? WHERE id = ?')
       .run(grant?.id ?? null, grant?.digest ?? null, grant ? JSON.stringify(grant.approvedAction) : null, id);
@@ -856,7 +857,7 @@ export class TriggerEngine {
   }
 
   delete(id: string): boolean {
-    if (this.disposed) throw new Error('TriggerEngine is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     this.db.query('DELETE FROM mod_trigger_rate_overflow WHERE trigger_id = ?').run(id);
     const isDeleted = this.db.query('DELETE FROM mod_triggers WHERE id = ?').run(id).changes > 0;
     this.takeOutWaiting(id, TRIGGER_GONE);
@@ -1169,7 +1170,7 @@ export class TriggerEngine {
     readonly id: string;
     readonly eventType: string;
   } {
-    if (this.disposed) throw new Error('TriggerEngine is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     const id = config.id?.trim() || `stream_${randomUUID().slice(0, 10)}`;
     const proc = new StreamLineProcessor({ ...config, id });
     this.streamWatchers.set(id, proc);
@@ -1233,7 +1234,7 @@ export class TriggerEngine {
     this.waiting.clear();
     for (const controller of this.activeGrantControllers) {
       try {
-        controller.abort(new Error('TriggerEngine disposed'));
+        controller.abort(new Error(SWITCHED_OFF));
       } catch {
         // ignore abort errors
       }
@@ -1314,7 +1315,7 @@ export function createTriggersModule(
       activeEngine.onListChanged = () => ctx.listChanged?.('triggers');
       const assertActive = (): TriggerEngine => {
         if (disposed || gen !== generation || !engine) {
-          throw new Error('Triggers module disposed');
+          throw new Error(SWITCHED_OFF);
         }
         return activeEngine;
       };

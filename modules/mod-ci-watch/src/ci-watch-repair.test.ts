@@ -847,7 +847,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       releaseCheck();
       releaseMint();
 
-      await expect(pendingCheck).rejects.toThrow(/disposed or cleared/i);
+      await expect(pendingCheck).rejects.toThrow(/switched off/);
       const mintRes = await pendingMint;
       expect(mintRes.minted).toBe(false);
       expect(svc.list(true)).toHaveLength(0);
@@ -867,7 +867,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
         publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
       });
       mod.dispose?.();
-      await expect(rpcs.get('ci.watch.list')!({})).rejects.toThrow(/disposed/i);
+      await expect(rpcs.get('ci.watch.list')!({})).rejects.toThrow(/switched off/);
     } finally {
       db.close();
     }

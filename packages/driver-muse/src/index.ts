@@ -90,7 +90,7 @@ import {
 } from './session-helpers.ts';
 import { openMuseConversations } from './stored-conversations.ts';
 import { ENDED_WITH_MUSE, isPlan, isResultReady, isStep, keptOf, messageIn, readKept, resultOf, stepOf, type KeptRead } from './tool-calls.ts';
-import { firstChars, programEnded, unrefTimer } from '@goodvibes/contracts';
+import { firstChars, programBusy, programClosed, programEnded, programStopping, unrefTimer } from '@goodvibes/contracts';
 
 export { buildMuseServeArgs } from './session-helpers.ts';
 
@@ -715,7 +715,7 @@ export class MuseAgentDriver implements AgentDriver {
     const goneError = (): Error =>
       disconnected && !closed && !stopping
         ? failure ?? new Error(programEnded('Muse', stderrRing.tail()))
-        : new Error(`Muse session "${sessionOpts.sessionId}" is closed`);
+        : new Error(programClosed('Muse'));
 
     const writeMsg = (payload: Record<string, unknown>): { readonly ok: true } | { readonly ok: false; readonly error: Error } => {
       if (closed || disconnected) return { ok: false, error: goneError() };
@@ -1862,7 +1862,7 @@ export class MuseAgentDriver implements AgentDriver {
       },
       noteAdded: (_turns, position) => { knownTurns.has(position); },
       showOwnTurn: async (callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
-        if (activeTurn) throw new Error(`Muse session "${sessionOpts.sessionId}" already has a turn in flight`);
+        if (activeTurn) throw new Error(programBusy('Muse'));
         const own = signal.aborted ? undefined : ownReplies.take();
         const turnId = own?.turnIds.at(-1);
         if (!own || !turnId) return { content: '', cancelled: signal.aborted };
@@ -1932,7 +1932,7 @@ export class MuseAgentDriver implements AgentDriver {
         }
         if (closed || stopping || disconnected) throw goneError();
         if (activeTurn) {
-          throw new Error(`Muse session "${sessionOpts.sessionId}" already has a turn in flight`);
+          throw new Error(programBusy('Muse'));
         }
         if (typeof sessionOpts.maxTurns === 'number' && sessionOpts.maxTurns > 0 && completedTurns >= sessionOpts.maxTurns) {
           throw new Error(`Muse session reached maxTurns limit (${sessionOpts.maxTurns})`);
@@ -2207,7 +2207,7 @@ export class MuseAgentDriver implements AgentDriver {
       steer: async (prompt: string, attachments?: readonly AttachmentRecord[]) => {
         if (closed || stopping || disconnected) throw goneError();
         if (pendingAbortedTurnStarts > 0 || activeAbortedTurnIds.size > 0 || untrackedAbortedTurns > 0) {
-          throw new Error(`Cannot steer Muse session "${sessionOpts.sessionId}" while aborted turn is draining`);
+          throw new Error(programStopping('Muse'));
         }
         if (!activeTurn) {
           throw new SteerNotPossibleError(`Cannot steer Muse session "${sessionOpts.sessionId}": no active turn in flight`);

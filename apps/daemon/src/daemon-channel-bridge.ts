@@ -278,7 +278,7 @@ export function createDaemonChannelBridge(deps: {
         signal: ac.signal,
         assertCurrent: () => {
           if (live.daemonStopped || daemonShutdownAbort.signal.aborted) {
-            throw new Error('Daemon shutting down');
+            throw new Error('GoodVibes is stopping.');
           }
         },
       },
@@ -1046,7 +1046,7 @@ export function createDaemonChannelBridge(deps: {
 
   const handleHomeAssistantTurn: DaemonChannelBridge['handleHomeAssistantTurn'] = async (req) => {
     if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-      throw new Error('Daemon shutting down');
+      throw new Error('GoodVibes is stopping.');
     }
     const project = resolveTargetProject(undefined, 'handle Home Assistant turn');
     const safeConvId =
@@ -1059,7 +1059,7 @@ export function createDaemonChannelBridge(deps: {
       source: 'homeassistant',
     });
     if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-      throw new Error('Daemon shutting down');
+      throw new Error('GoodVibes is stopping.');
     }
     // What arrives from Home Assistant is the user, so it runs like a message typed here.
     const sess = engine.createSession({ projectId: project.id, title: haTitle });
@@ -1081,7 +1081,7 @@ export function createDaemonChannelBridge(deps: {
         settled = true;
         cleanup();
         safeCancelTurn();
-        rejectReply(new Error('Daemon shutting down'));
+        rejectReply(new Error('GoodVibes is stopping.'));
       };
       const hangWatch = watchForHang({
         sessionId: sess.id,

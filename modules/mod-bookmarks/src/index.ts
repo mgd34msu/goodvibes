@@ -317,7 +317,7 @@ export function createBookmarksModule(
       activeStore.onListChanged = () => ctx.listChanged?.('bookmarks');
       const assertActive = (): BookmarkStore => {
         if (disposed || gen !== generation || !store) {
-          throw new Error('Bookmarks module disposed');
+          throw new Error('The bookmarks were switched off meanwhile, or GoodVibes stopped.');
         }
         return activeStore;
       };

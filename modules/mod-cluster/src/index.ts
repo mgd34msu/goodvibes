@@ -39,7 +39,7 @@ import {
   type WsMeshListeningInfo,
   type WsMeshPeerConfig,
 } from './mesh-transport.ts';
-import { createEphemeralClusterSecretStore, LEFT_REASON } from './mesh-types.ts';
+import { createEphemeralClusterSecretStore, LEFT_REASON, SWITCHED_OFF } from './mesh-types.ts';
 import { ownAddresses } from './own-addresses.ts';
 import { AuthorityEntryIdSchema, MeshPeerIdSchema, MutableAuthorityKindSchema } from './schemas.ts';
 
@@ -636,7 +636,7 @@ export class ClusterService {
 
   private ensureWsMesh(): WsMeshTransport {
     if (this.disposed) {
-      throw new Error('ClusterService is disposed');
+      throw new Error(SWITCHED_OFF);
     }
     if (!this.wsMesh) {
       const created = new WsMeshTransport(
@@ -694,7 +694,7 @@ export class ClusterService {
 
   private openListener(options?: WsMeshListenOptions, tellMoved?: (info: WsMeshListeningInfo) => void): WsMeshListeningInfo {
     if (this.disposed) {
-      throw new Error('ClusterService is disposed');
+      throw new Error(SWITCHED_OFF);
     }
     const mesh = this.ensureWsMesh();
     const { host, port } = options ?? {};
@@ -714,7 +714,7 @@ export class ClusterService {
 
   private async dialPeer(peer: WsMeshPeerConfig, isAsked: boolean): Promise<void> {
     if (this.disposed) {
-      throw new Error('ClusterService is disposed');
+      throw new Error(SWITCHED_OFF);
     }
     if (this.group.isMemberRevoked(peer.peerId)) {
       throw new Error('That machine was removed from the group. Let it in again first.');
@@ -724,7 +724,7 @@ export class ClusterService {
     if (this.disposed || this.wsMesh !== mesh) {
       mesh.disconnectPeer(peer.peerId);
       throw new Error(
-        this.disposed ? 'ClusterService is disposed' : 'ClusterService mesh was stopped during peer connect',
+        this.disposed ? SWITCHED_OFF : 'The links between the machines were closed meanwhile. Connect to it again.',
       );
     }
   }
@@ -950,7 +950,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
   let disposePromise: Promise<void> | null = null;
   const getService = (): ClusterService => {
     if (disposed) {
-      throw new Error('Cluster module is disposed');
+      throw new Error(SWITCHED_OFF);
     }
     if (!service) {
       const created = new ClusterService(db, options);
@@ -966,7 +966,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
       }
       if (disposed || service !== created) {
         void created.dispose().catch(() => {});
-        throw new Error('Cluster module is disposed');
+        throw new Error(SWITCHED_OFF);
       }
       created.openLinksAgain();
     }

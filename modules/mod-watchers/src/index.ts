@@ -111,7 +111,7 @@ export function createWatchersModule(
       }
       const assertActive = (): WatcherRegistry => {
         if (disposed || gen !== generation || !registry) {
-          throw new Error('Watchers module disposed');
+          throw new Error('The watchers were switched off meanwhile, or GoodVibes stopped.');
         }
         return reg;
       };

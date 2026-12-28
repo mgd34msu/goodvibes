@@ -4,13 +4,13 @@
  */
 import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { appendFile, mkdir, open, readdir, realpath, rm, stat, statfs } from 'node:fs/promises';
+import { appendFile, mkdir, open, readdir, rm, stat, statfs } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MAX_ATTACHMENT_BYTES, noRoomFor, standsInMessage, type AttachmentRecord } from '@goodvibes/contracts';
 import { STREAM_FILES_CHARS } from '@goodvibes/contracts/rpc-parts';
 import { mediaTypeOf } from '@goodvibes/documents/picture-types';
 import { unfinishedPath } from '@goodvibes/documents/whole-files';
-import { freeSpaceIn } from '@goodvibes/sandbox';
+import { freeSpaceIn, realPath } from '@goodvibes/sandbox';
 import { beginningOfFile, bytesOfFile, type KeptFile } from '@goodvibes/tools-core';
 import { attachmentFilesDir, isPictureOrPdf, placeForCommands } from './attachment-files.ts';
 import { withKeyedLock } from './auth-principals.ts';
@@ -137,7 +137,7 @@ export async function writeLoose(
   } finally {
     await file.close();
   }
-  return { path, storedAs: hash.digest('hex'), sizeBytes, mediaType: mediaTypeOf(beginningOfFile(await realpath(path)).head) };
+  return { path, storedAs: hash.digest('hex'), sizeBytes, mediaType: mediaTypeOf(beginningOfFile(realPath(path)).head) };
 }
 
 async function* piecesOfFile(path: string): AsyncGenerator<Uint8Array> {
@@ -209,7 +209,7 @@ export async function storedFiles(
     const path = (isFromAnywhere ? heldFilePath : seenFilePath)(dataDir, sessionId, file.storedAs);
     if (path === undefined) throw new Error(`"${file.name}" is not here any more. Attach it once more.`);
     const { dataBase64: _none, ...rest } = file;
-    const { head, sizeBytes } = beginningOfFile(await realpath(path));
+    const { head, sizeBytes } = beginningOfFile(realPath(path));
     // From an earlier message that is sent again
     if (keptBeside && sizeBytes <= MAX_ATTACHMENT_BYTES) return { ...rest, keptBeside };
     const kind = mediaTypeOf(head) ?? (/\.pdf$/i.test(file.name) && head.includes('%PDF-') ? 'application/pdf' : undefined);

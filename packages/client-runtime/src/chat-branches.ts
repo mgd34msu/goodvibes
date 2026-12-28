@@ -1,8 +1,11 @@
-import type { SessionRecord } from '@goodvibes/contracts';
+/** Chats that were forked from one another: which ones belong together, and what two of them say differently. */
+import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
+import { shownMessage, whoWrote } from '@goodvibes/contracts/message-files';
+import { computeLineDiff, type LineDiffResult } from './line-diff.ts';
 
 /**
  * Walk full ancestor + descendant lineage for a session so multi-level forks (`A -> B -> C`)
- * and cousins all appear together in the branch switcher & BranchCompareDrawer.
+ * and cousins all appear together where one of them is chosen. Empty when a chat has no branches.
  */
 export function collectBranchLineage(
   activeSession: SessionRecord | undefined,
@@ -45,3 +48,8 @@ export function collectBranchLineage(
   }
   return family.length > 1 ? family : [];
 }
+
+const textOf = (messages: readonly MessageRecord[]): string => messages.map((m) => `${whoWrote(m)}: ${shownMessage(m)}`).join('\n\n');
+
+/** All that is said in two chats, line by line. */
+export const compareChats = (left: readonly MessageRecord[], right: readonly MessageRecord[]): LineDiffResult => computeLineDiff(textOf(left), textOf(right));

@@ -5,7 +5,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
-  realpathSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -13,7 +12,7 @@ import { builtinModules } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { hasMoreRows, type PanelTablePart } from '@goodvibes/contracts';
-import { escapesRelative, removeTreeSync } from '@goodvibes/sandbox';
+import { escapesRelative, realPath, removeTreeSync } from '@goodvibes/sandbox';
 import {
   addressInStyleSheet,
   assertNoPluginImportMacros,
@@ -280,7 +279,7 @@ function resolveCanonicalOutputDir(outDir: string): string {
       if (!st.isDirectory() && !st.isSymbolicLink()) {
         throw new Error(`Refused --out "${absOut}": ancestor "${cur}" is not a directory.`);
       }
-      const canonicalAncestor = realpathSync(cur);
+      const canonicalAncestor = realPath(cur);
       return tailSegments.length > 0
         ? join(canonicalAncestor, ...tailSegments.reverse())
         : canonicalAncestor;
@@ -357,7 +356,7 @@ function assertConfinedPluginBuildPath(
       throw new Error(`Plugin build refused symbolic link "${rel.split(sep).join('/')}" inside source directory`);
     }
   }
-  const resolved = realpathSync(absTarget);
+  const resolved = realPath(absTarget);
   if (!isPathInsideOrSame(srcReal, resolved)) {
     throw new Error(`Plugin build refused path escaping source directory after realpath: "${rel.split(sep).join('/')}"`);
   }
@@ -610,7 +609,7 @@ function resolvePluginNodeModulesReal(srcReal: string, specifier: string): strin
   if (!lst.isDirectory()) {
     throw new Error('Plugin build refused non-directory "node_modules".');
   }
-  const nmReal = realpathSync(nmPath);
+  const nmReal = realPath(nmPath);
   if (!isStrictlyInside(srcReal, nmReal)) {
     throw new Error('Plugin build refused "node_modules" escaping source directory.');
   }
@@ -671,7 +670,7 @@ function resolveConfinedBareImport(
       throw new Error(`Plugin build refused symbolic link at "${relative(srcReal, nmDir).split(sep).join('/')}"`);
     }
     if (!nmStat.isDirectory()) continue;
-    const nmDirReal = realpathSync(nmDir);
+    const nmDirReal = realPath(nmDir);
     if (!isPathInsideOrSame(nodeModulesReal, nmDirReal)) {
       throw new Error(`Plugin build refused node_modules escaping "${nodeModulesReal}"`);
     }
@@ -680,7 +679,7 @@ function resolveConfinedBareImport(
       const scopeDir = join(nmDirReal, parts[0]!);
       try {
         const scopeStat = lstatSync(scopeDir);
-        const scopeReal = scopeStat.isSymbolicLink() ? realpathSync(scopeDir) : scopeDir;
+        const scopeReal = scopeStat.isSymbolicLink() ? realPath(scopeDir) : scopeDir;
         if (!isStrictlyInside(nodeModulesReal, scopeReal)) {
           throw new Error(`Plugin build refused scoped package "${pkgName}" escaping node_modules`);
         }
@@ -692,7 +691,7 @@ function resolveConfinedBareImport(
 
     const pkgDir = join(nmDirReal, ...pkgName.split('/'));
     if (!existsSync(pkgDir)) continue;
-    const pkgDirReal = realpathSync(pkgDir);
+    const pkgDirReal = realPath(pkgDir);
     if (!isStrictlyInside(nodeModulesReal, pkgDirReal)) {
       throw new Error(`Plugin build refused package "${pkgName}" escaping node_modules directory`);
     }
@@ -771,7 +770,7 @@ interface PluginBuildInput {
  * `bundleNpm: true` (`goodvibes plugin build --bundle-npm`).
  */
 export async function buildPluginPackage(input: PluginBuildInput): Promise<PluginBuildResult> {
-  const stagedDir = realpathSync(mkdtempSync(join(tmpdir(), 'goodvibes-plugin-build-')));
+  const stagedDir = realPath(mkdtempSync(join(tmpdir(), 'goodvibes-plugin-build-')));
   try {
     const built = await buildPluginInto(stagedDir, input);
     const { otherFiles } = publishPluginBuild({
@@ -795,7 +794,7 @@ async function buildPluginInto(
   if (!existsSync(absSrc) || !statSync(absSrc).isDirectory()) {
     throw new Error(`Plugin source directory does not exist: ${absSrc}`);
   }
-  const srcReal = realpathSync(absSrc);
+  const srcReal = realPath(absSrc);
   const outCanonical = resolveCanonicalOutputDir(input.outDir);
   if (isPathInsideOrSame(outCanonical, srcReal)) {
     throw new Error(`Refused --out "${outCanonical}": output directory must not be the same as or an ancestor of source directory "${srcReal}".`);

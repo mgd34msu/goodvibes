@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   askedElsewhereLine,
@@ -54,6 +54,7 @@ import {
   type SessionNote,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { realPath } from '@goodvibes/sandbox';
 import {
   loadSavedHostProfiles,
   type CliHostsListResult,
@@ -987,7 +988,7 @@ export function readSafeSavedBookmarkFile(savedDir: string, savedPath: string): 
   if (!relFromDeclared || relFromDeclared.startsWith('..') || isAbsolute(relFromDeclared)) {
     throw new Error('Bookmark path escapes saved-blocks directory');
   }
-  const dirReal = realpathSync(declaredDir);
+  const dirReal = realPath(declaredDir);
   const segments = relFromDeclared.split(sep).filter(Boolean);
   let cur = dirReal;
   for (const seg of segments) {
@@ -1004,7 +1005,7 @@ export function readSafeSavedBookmarkFile(savedDir: string, savedPath: string): 
   if (!finalStat.isFile()) {
     throw new Error('Bookmark path must be a regular file');
   }
-  const targetReal = realpathSync(cur);
+  const targetReal = realPath(cur);
   const relReal = relative(dirReal, targetReal);
   if (!relReal || relReal.startsWith('..') || isAbsolute(relReal)) {
     throw new Error('Bookmark realpath escapes saved-blocks directory');
@@ -2140,7 +2141,7 @@ function waitRows(s: TuiSessionState, { theme, cols }: TurnTreePaintContext): re
   const wait = openWait(s);
   if (!wait) return [];
   const rowsOf = offeredRows({ replyId: wait.suspensionId, reason: waitText(wait) }, { theme, isPlain: s.deps.noColor, cols });
-  return [...rowsOf('Go on now', 'go-on'), ...rowsOf(howToChoose(1, keyOfAction(s.keybindings, 'work-tree.focus', 'Alt+Up')))];
+  return [...rowsOf('Go on now', 'go-on'), ...rowsOf(howToChoose(1, keyOfAction(s.keybindings, 'work-tree.focus', `${ALT_KEY}+Up`)))];
 }
 
 function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows: readonly TranscriptRow[]; readonly hiding: readonly HidingGroup[] } {

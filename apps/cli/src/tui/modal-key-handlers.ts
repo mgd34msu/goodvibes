@@ -5,6 +5,7 @@ import { backInImport, handleImportKey } from './import-screen.ts';
 import type { KeybindingsManager } from './keybindings.ts';
 import { handleMailKey, leaveMailPart } from './mail-screen.ts';
 import {
+  compareBranches,
   handleBookmarksModalKey,
   handleChangesModalKey,
   handleCompactionModalKey,
@@ -61,6 +62,7 @@ export {
   activateSettingsEntry,
   callAutoEnableRpc,
   chooseListRow,
+  compareBranches,
   getSettingsTopics,
   handleHostsModalHit,
   loadResourceInspector,

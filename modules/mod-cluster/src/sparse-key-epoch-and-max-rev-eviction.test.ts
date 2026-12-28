@@ -718,13 +718,13 @@ describe('sparse key epoch and max rev eviction', () => {
 
       // Post-dispose RPC call while dispose is in flight MUST throw instead of resurrecting ClusterService
       const statusRpc = rpcs.get('cluster.status')!;
-      await expect(Promise.resolve(statusRpc.handler({}))).rejects.toThrow('Cluster module is disposed');
+      await expect(Promise.resolve(statusRpc.handler({}))).rejects.toThrow('The cluster was switched off');
 
       releaseDispose();
       await Promise.all([p1, p2]);
 
       // Post-dispose RPC call after completion MUST still throw and MUST NOT resurrect service
-      await expect(Promise.resolve(statusRpc.handler({}))).rejects.toThrow('Cluster module is disposed');
+      await expect(Promise.resolve(statusRpc.handler({}))).rejects.toThrow('The cluster was switched off');
       expect(serviceDisposeCalls).toBe(1);
       expect(readyEvents.length).toBe(2);
       expect(readyEvents[1]).toBeNull();
@@ -759,7 +759,7 @@ describe('sparse key epoch and max rev eviction', () => {
 
       // Service remains disposed and cannot be resurrected
       const statusRpc = rpcs.get('cluster.status')!;
-      await expect(Promise.resolve(statusRpc.handler({}))).rejects.toThrow('Cluster module is disposed');
+      await expect(Promise.resolve(statusRpc.handler({}))).rejects.toThrow('The cluster was switched off');
 
       db.close();
     });

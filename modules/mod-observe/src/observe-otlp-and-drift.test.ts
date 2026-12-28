@@ -1120,8 +1120,8 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
       svc.dispose();
       disposedFlag = true;
 
-      expect(() => svc.configureOtlp({ enabled: true, endpoint: 'http://127.0.0.1:4318' })).toThrow(/disposed/i);
-      expect(() => svc.configureVolumeMonitor({ enabled: true })).toThrow(/disposed/i);
+      expect(() => svc.configureOtlp({ enabled: true, endpoint: 'http://127.0.0.1:4318' })).toThrow(/switched off/);
+      expect(() => svc.configureVolumeMonitor({ enabled: true })).toThrow(/switched off/);
 
       const volCheck = await svc.checkJudgmentVolume();
       expect(volCheck.alert).toEqual({ kind: 'unavailable', reason: 'ObserveServiceDisposed' });
@@ -1206,15 +1206,15 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
       mod.dispose?.();
       moduleDisposed = true;
 
-      await expect(rpcs.get('observe.summary')!({})).rejects.toThrow(/disposed/i);
-      await expect(rpcs.get('observe.otlp.flush')!({})).rejects.toThrow(/disposed/i);
+      await expect(rpcs.get('observe.summary')!({})).rejects.toThrow(/switched off/);
+      await expect(rpcs.get('observe.otlp.flush')!({})).rejects.toThrow(/switched off/);
       await expect(rpcs.get('observe.recordUsage')!({
         sessionId: 's_resurrect',
         driverId: 'native',
         model: 'm1',
         inputTokens: 1,
         outputTokens: 1,
-      })).rejects.toThrow(/disposed/i);
+      })).rejects.toThrow(/switched off/);
       expect(intervalsAfterDispose).toBe(0);
     } finally {
       globalThis.setInterval = origSetInterval;

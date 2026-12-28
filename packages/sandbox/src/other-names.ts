@@ -4,9 +4,10 @@
  * say what else it is called: all folders have to be looked through for that. It is done when a file with several names is
  * used, and kept. `other_names` in the terminal's `ssh-files.ts` does the same on another computer.
  */
-import { lstatSync, readdirSync, realpathSync, type Stats } from 'node:fs';
+import { lstatSync, readdirSync, type Stats } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { Pace } from './pace.ts';
+import { realPath } from './paths.ts';
 
 /** They hold files with several names by the thousand, and none of these is one that a person has given a file. */
 const isSkipped = (folder: string, name: string): boolean => name === 'node_modules' || (name === 'objects' && /[\\/]\.git(?:$|[\\/])/.test(folder));
@@ -42,7 +43,7 @@ export function hasSeveralNames(path: string): boolean {
 
 function realFolder(folder: string): string {
   try {
-    return realpathSync(folder);
+    return realPath(folder);
   } catch {
     return folder;
   }

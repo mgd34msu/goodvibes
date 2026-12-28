@@ -1,6 +1,6 @@
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { isAbsolute, relative, resolve } from 'node:path';
-import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir, realPath } from '@goodvibes/sandbox';
 import { discoverRepoLayout } from './hardening.ts';
 import { findGitRepoRoot, type VcsContainmentOptions } from './index.ts';
 
@@ -14,7 +14,7 @@ export interface SessionGitFolder {
 
 function canonical(path: string): string {
   try {
-    return realpathSync(resolve(path));
+    return realPath(resolve(path));
   } catch {
     return resolve(path);
   }

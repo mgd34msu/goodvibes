@@ -1,5 +1,5 @@
 import {
-  closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, watch, type FSWatcher,
+  closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync, symlinkSync, watch, type FSWatcher,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { startForAfterEnd } from './backends.ts';
@@ -9,6 +9,7 @@ import { askGitForBytes, askGitIn, readFileAt, type GitSettingsCopy, type Settin
 import { writeStepsLibrary } from './git-steps.ts';
 import { makePipe } from './held-folder.ts';
 import { STEP_MS } from './pace.ts';
+import { realPath } from './paths.ts';
 import { isRefused, openForOwner, OWNER, removeIfPossible } from './rights.ts';
 
 /**
@@ -959,7 +960,7 @@ export class GitReports {
 
   private placeOf(worktree: string): Place | undefined {
     const pointer = join(worktree, '.git');
-    const own = realpathSync(statSync(pointer).isDirectory()
+    const own = realPath(statSync(pointer).isDirectory()
       ? pointer
       : resolve(worktree, /^gitdir: (.+)$/m.exec(readFileAt(pointer).text.toString())?.[1] ?? '.git'));
     const isOf = (real: string): boolean => own === real || dirname(own) === join(real, 'worktrees');

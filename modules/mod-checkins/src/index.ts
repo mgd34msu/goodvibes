@@ -158,7 +158,7 @@ export function createCheckinsModule(
       activeStore.onListChanged = () => ctx.listChanged?.('checkins');
       const assertActive = (): CheckinStore => {
         if (disposed || gen !== generation || !store) {
-          throw new Error('Check-ins module disposed');
+          throw new Error('The check-ins were switched off meanwhile, or GoodVibes stopped.');
         }
         return activeStore;
       };

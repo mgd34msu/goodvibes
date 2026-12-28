@@ -85,7 +85,7 @@ import { pointsInCopy } from './rewound-copy.ts';
 import { openCodeConversations, type RunningOpenCode } from './stored-conversations.ts';
 import { isEndedCommand, OpenCodeShellCommands } from './shell-commands.ts';
 import { takeBack } from './take-back.ts';
-import { firstChars, programEnded, unrefTimer } from '@goodvibes/contracts';
+import { firstChars, programBusy, programClosed, programEnded, unrefTimer } from '@goodvibes/contracts';
 import {
   addOpenCodeStepUsage,
   allocateLoopbackPort,
@@ -1647,7 +1647,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       callbacks: DriverTurnCallbacks,
       signal: AbortSignal,
     ): Promise<DriverTurnResult & { readonly failure?: Error }> => {
-      if (turnInFlight) throw new Error(`OpenCode session "${sessionOpts.sessionId}" already has a turn in flight`);
+      if (turnInFlight) throw new Error(programBusy('OpenCode'));
       const done = new AbortController();
       const interrupted = new AbortController();
       const failed = new AbortController();
@@ -1763,10 +1763,10 @@ export class OpenCodeAgentDriver implements AgentDriver {
       },
       sendTurn: async (prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
         if (closed) {
-          throw new Error(`OpenCode session "${sessionOpts.sessionId}" is already closed`);
+          throw new Error(programClosed('OpenCode'));
         }
         if (turnInFlight) {
-          throw new Error(`OpenCode session "${sessionOpts.sessionId}" already has a turn in flight`);
+          throw new Error(programBusy('OpenCode'));
         }
         if (signal.aborted) {
           return { content: '', cancelled: true };
@@ -1781,7 +1781,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           if (closed || signal.aborted) {
             turnInFlight = false;
             messageSent.resolve(false);
-            if (closed) throw new Error(`OpenCode session "${sessionOpts.sessionId}" is already closed`);
+            if (closed) throw new Error(programClosed('OpenCode'));
             return { content: '', cancelled: true };
           }
         }
@@ -2276,7 +2276,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       },
       steer: async (prompt: string, attachments?: readonly AttachmentRecord[]) => {
         assertChildAlive();
-        if (closed) throw new Error(`OpenCode session "${sessionOpts.sessionId}" is closed`);
+        if (closed) throw new Error(programClosed('OpenCode'));
         const idle = `Cannot steer OpenCode session "${sessionOpts.sessionId}": no active turn in flight`;
         // A turn that has its state and is being stopped takes nothing more.
         if (!turnInFlight || (pendingStop && turnState)) throw new SteerNotPossibleError(idle);
@@ -2292,7 +2292,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       },
       setModel: async (model: string, chosen?: DriverChoice) => {
         if (closed) {
-          throw new Error(`OpenCode session "${sessionOpts.sessionId}" is already closed`);
+          throw new Error(programClosed('OpenCode'));
         }
         activeModel = model;
         if (chosen) choices.set(chosen);

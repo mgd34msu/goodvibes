@@ -1797,13 +1797,13 @@ describe('mod-hooks', () => {
       const res3 = await disposeDispatchP;
       expect(res3.allowed).toBe(false);
       expect(res3.decision).toBe('deny');
-      expect(res3.reason).toMatch(/disposed/i);
+      expect(res3.reason).toMatch(/switched off/);
 
       // Post-dispose pattern-only rule also fails closed on pre-tool
       const postDisposePattern = await engDispose.dispatchAsync('pre-tool', 'write');
       expect(postDisposePattern.allowed).toBe(false);
       expect(postDisposePattern.decision).toBe('deny');
-      expect(postDisposePattern.reason).toMatch(/disposed/i);
+      expect(postDisposePattern.reason).toMatch(/switched off/);
     } finally {
       db.close();
     }

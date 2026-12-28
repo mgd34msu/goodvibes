@@ -640,7 +640,7 @@ export function registerProviderRpcs(
    */
   const removeMcpServer = (id: string, isRenamed = false): Promise<{ readonly removed: boolean; readonly afterCalls?: true }> => runWithMcpServerLock(mcpServerLocks, id, async () => {
     if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-      throw new Error('Daemon shutting down');
+      throw new Error('GoodVibes is stopping.');
     }
     // Before the calls that wait for it go on: they find it gone.
     const entry = mcpClients.get(id);
@@ -873,7 +873,7 @@ export function registerProviderRpcs(
     handler: async (p, call) => runWithMcpServerLock(mcpServerLocks, p.id, async (isWanted) => {
       const stop = call?.signal;
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-        throw new Error('Daemon shutting down');
+        throw new Error('GoodVibes is stopping.');
       }
       // While a change waits for running calls, the saved settings are the ones that count.
       const liveClient = daemon.mcpServerStates?.get(p.id)?.afterCalls === 'change' ? undefined : mcpClients.get(p.id);
@@ -1020,7 +1020,7 @@ export function registerProviderRpcs(
         }
 
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-          throw new Error('Daemon shutting down');
+          throw new Error('GoodVibes is stopping.');
         }
 
         const priorPinSnapshot = mcpPinStore.snapshotServerPin(p.id, resolvedEndpoint);

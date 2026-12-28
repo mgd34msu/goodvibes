@@ -273,7 +273,7 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
       expect(setAgyDefault.defaultDriver).toBe('antigravity');
       const setAgyGoogle = await client.call<{ providerDrivers: Record<string, string> }>('drivers.setProvider', { provider: 'google', driverId: 'antigravity' });
       expect(setAgyGoogle.providerDrivers['google']).toBe('antigravity');
-      await expect(client.call('drivers.setProvider', { provider: 'anthropic', driverId: 'antigravity' })).rejects.toThrow(/Refused to map/i);
+      await expect(client.call('drivers.setProvider', { provider: 'anthropic', driverId: 'antigravity' })).rejects.toThrow(/can't use the models of/);
       await client.call('drivers.setDefault', { driverId: 'native' });
 
       client.disconnect();

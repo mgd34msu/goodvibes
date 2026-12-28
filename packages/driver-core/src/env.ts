@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, type Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { DriverId } from '@goodvibes/contracts';
@@ -8,6 +8,7 @@ import {
   HARNESS_PROFILES,
   isCloudMetadataHost,
   listGoodVibesProductHomes,
+  realPath,
   resolvePathThroughSymlinks,
   stripDynamicLinkerEnv,
   tooManyLinks,
@@ -183,7 +184,7 @@ export function resolvePathPreservingSymlinksBeforeDotDot(p: string): string {
   } else {
     let baseCwd: string;
     try {
-      baseCwd = realpathSync(process.cwd());
+      baseCwd = realPath(process.cwd());
     } catch {
       baseCwd = process.cwd();
     }

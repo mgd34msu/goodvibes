@@ -318,7 +318,7 @@ export function createDaemonStopper(deps: {
       }
       auth.activeWsOutboxes.clear();
       for (const tunnel of [...activePreviewTunnels]) {
-        try { tunnel.close(1001, 'Daemon shutting down'); } catch { /* ignore */ }
+        try { tunnel.close(1001, 'GoodVibes is stopping.'); } catch { /* ignore */ }
       }
       activePreviewTunnels.clear();
       cleanupRefs.previewGates?.close();

@@ -1,6 +1,6 @@
-import { closeSync, fstatSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { openFolder, Pace, readProcesses, TO_READ, UNFINISHED_CONTENTS, type HeldFolder } from '@goodvibes/sandbox';
+import { openFolder, Pace, readProcesses, realPath, TO_READ, UNFINISHED_CONTENTS, type HeldFolder } from '@goodvibes/sandbox';
 import { readAndClose } from './held-files.ts';
 
 /** What is left when GoodVibes is ended by force. Before version 4.5.0 it had all its temporary files in the Git folder. */
@@ -63,7 +63,7 @@ export async function clearUnfinishedContents(gitFolder: string, isLeft: (name: 
 async function clearLeftContents(gitFolder: string): Promise<void> {
   const packs = join(gitFolder, 'objects', 'pack');
   // What lies behind a link isn't cleared, and a command can have put one there.
-  if (realpathSync(packs) !== packs) return;
+  if (realPath(packs) !== packs) return;
   const isOld = (name: string): boolean => (lstatSync(join(packs, name), { throwIfNoEntry: false })?.ctimeMs ?? Infinity) < performance.timeOrigin;
   const left = readdirSync(packs).filter((name) => name.startsWith(UNFINISHED_CONTENTS) && isOld(name));
   if (left.length === 0) return;

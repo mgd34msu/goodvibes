@@ -680,14 +680,14 @@ describe('mod-cluster regression suite', () => {
       expect(sentFrames.length).toBeGreaterThan(framesBeforeDispose);
 
       // Post-dispose attachTransport MUST throw
-      expect(() => rt.attachTransport(recordingTransport)).toThrow(/disposed/i);
+      expect(() => rt.attachTransport(recordingTransport)).toThrow(/switched off/);
 
       // ClusterService memoized dispose + post-dispose listenMesh/connectMeshPeer refusal
       await Promise.all([svc.dispose(), svc.dispose()]);
-      expect(() => svc.listenMesh({ host: '127.0.0.1', port: 0 })).toThrow(/disposed/i);
+      expect(() => svc.listenMesh({ host: '127.0.0.1', port: 0 })).toThrow(/switched off/);
       await expect(
         svc.connectMeshPeer({ peerId: 'peer-z', url: 'ws://127.0.0.1:9999/mesh' }),
-      ).rejects.toThrow(/disposed/i);
+      ).rejects.toThrow(/switched off/);
       expect(svc.getMeshStatus().listening).toBeNull();
     } finally {
       await rt.dispose();

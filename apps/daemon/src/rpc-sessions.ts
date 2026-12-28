@@ -11,7 +11,6 @@ import {
   autonomyLevelToPermissionMode,
   CHAT_IS_CLOSED,
   DriverIdSchema,
-  failureInWords,
   foldedSearchTerms,
   foldSearchText,
   HandoffSecurityStateSchema,
@@ -19,7 +18,9 @@ import {
   MessageMarksSchema,
   NO_LONGER_WAITS,
   noSuchChat,
+  noSuchMessage,
   notAllowed,
+  notAskedNow,
   PDF_QUESTION,
   PermissionModeSchema,
   holdsEveryTerm,
@@ -70,6 +71,7 @@ import {
 } from '@goodvibes/driver-native';
 import { redactExportInSteps } from '@goodvibes/redaction';
 import { assertWithinWorkspace, doInSteps, resolveSafeServiceDestination, rest } from '@goodvibes/sandbox';
+import { toolTextForPeople } from '@goodvibes/tools-core';
 import {
   inspectWorktreeSafety,
   resolveCheckpointFolders,
@@ -109,9 +111,10 @@ import { addPiece, attachFromDisk, readPiece, storedFiles } from './arriving-fil
 import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.ts';
 import { chatAsJson, chatAsMarkdown } from './chat-export.ts';
 import { changeLevelOf } from './chat-level.ts';
-import { goBackInChat, type PutBackOptions } from './checkpoint-with-chat.ts';
+import { goBackInChat, whyOnlyFiles, type PutBackOptions } from './checkpoint-with-chat.ts';
 import { cleanValue } from './clean-messages.ts';
 import { NOT_KEPT, stateOf, storeSummary, summariesOf, summaryCalled, undoSummaries } from './conversation-summary.ts';
+import type { TurnFilesBack } from './execution-runtime.ts';
 import { findCleanedChats } from './found-chats.ts';
 import { goneChats } from './gone-chats.ts';
 import { applyArrivedSecurity } from './handoff-security.ts';
@@ -746,7 +749,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
    */
   const readyToRewind = async (
     { sessionId, upToMessageId, restoreWorkspace }: { readonly sessionId: string; readonly upToMessageId: string | null; readonly restoreWorkspace?: boolean | undefined },
-  ) => {
+  ): Promise<(TurnFilesBack & { readonly onlyFiles?: string }) | undefined> => {
     const caller = requestPrincipalStorage.getStore();
     if (restoreWorkspace === true && caller && !isAdminPrincipal(caller)) throw notAllowed(whyNot(caller));
     const targetSession = sink.getSession(sessionId);
@@ -756,9 +759,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }
     const priorMsgs = sink.listMessages(sessionId);
     const anchorIdx = upToMessageId === null ? -1 : priorMsgs.findIndex((m) => m.id === upToMessageId);
-    if (upToMessageId !== null && anchorIdx < 0) {
-      throw new Error(`Message not found in session ${sessionId}: ${upToMessageId}`);
-    }
+    if (upToMessageId !== null && anchorIdx < 0) throw noSuchMessage();
     // Auto-checkpoints capture workspace state BEFORE each turn starts; only restore the first REMOVED turn's pre-turn checkpoint
     const firstRemovedTurnId = priorMsgs.slice(anchorIdx + 1).find((m) => m.turnId)?.turnId;
     const restored = restoreWorkspace && firstRemovedTurnId
@@ -767,12 +768,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     // What a program or the agent still has of the conversation is not what stands there from now on
     await daemon.execution?.onSessionRewind(sessionId);
     await evictCachedDriver(sessionId);
-    if (live.daemonStopped || sink.isClosed()) {
-      throw new Error('GoodVibes is stopping.');
-    }
-    if (!sink.getSession(sessionId)) {
-      throw new Error('This chat was deleted meanwhile.');
-    }
+    const isEnding = live.daemonStopped || sink.isClosed();
+    const onlyFiles = whyOnlyFiles(sink, sessionId, isEnding);
+    if (onlyFiles && restored?.workspaceRestored) return { ...restored, onlyFiles };
+    if (isEnding) throw new Error('GoodVibes is stopping.');
+    if (onlyFiles) throw new Error(`${onlyFiles}.`);
     return restored;
   };
 
@@ -792,8 +792,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const { sessionId, upToMessageId = null, restoreWorkspace } = p;
-      return engine.whileNoTurnBegins(sessionId, () => readyToRewind({ sessionId, upToMessageId, restoreWorkspace }), (restored) => (
-        { ok: true, removedMessages: engine.takeBackTo(sessionId, upToMessageId), workspaceRestored: false, ...restored }));
+      return engine.whileNoTurnBegins(sessionId, () => readyToRewind({ sessionId, upToMessageId, restoreWorkspace }), (restored) => ({
+        ok: true,
+        removedMessages: restored?.onlyFiles ? 0 : engine.takeBackTo(sessionId, upToMessageId),
+        workspaceRestored: false,
+        ...restored,
+      }));
     }),
   });
 
@@ -1114,7 +1118,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         {
           outputs: sink.getToolOutputs(p.sessionId, p.turnId, p.callIds).map(({ callId, text }) => ({
             callId,
-            text: /^(?:Error: [^\n]{0,100}\n)?\[subagent \S{1,100} status=failed\]\n/.test(text) ? failureInWords(text) : text,
+            text: toolTextForPeople(text),
           })),
         },
         requestPrincipalStorage.getStore(),
@@ -1264,7 +1268,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!session) throw noSuchChat();
       const messages = sink.listMessages(p.sessionId);
       const named = messages.find(({ id }) => id === p.messageId);
-      if (!named) throw new Error('That message is not in this chat any more');
+      if (!named) throw noSuchMessage();
       const asked = p.content === undefined && named.turnId !== undefined
         ? messages.filter(({ role, ownTurn, turnId }) => role === 'user' && !ownTurn && turnId === named.turnId)
         : [];
@@ -1279,8 +1283,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         return { ...send(copy.id), session: sanitizeSessionRecordForPrincipal(copy, caller, buildExportRedactionContext()) };
       }
       const { sessionId, restoreWorkspace } = p;
-      return engine.whileNoTurnBegins(sessionId, () => readyToRewind({ sessionId, upToMessageId, restoreWorkspace }), (restored) => (
-        { ...send(sessionId, upToMessageId), ...(restored ? { restored } : {}) }));
+      return engine.whileNoTurnBegins(sessionId, () => readyToRewind({ sessionId, upToMessageId, restoreWorkspace }), (restored) => {
+        // The message did not go out, so this is one that failed, unlike a chat that only goes back.
+        if (restored?.onlyFiles) {
+          throw new Error(`The files are back as they were before this message, but it was not sent. ${live.daemonStopped || sink.isClosed()
+            ? 'GoodVibes is stopping. Send it once more when it runs again.' : 'This chat was deleted meanwhile.'}`);
+        }
+        return { ...send(sessionId, upToMessageId), ...(restored ? { restored } : {}) };
+      });
     }, p.inCopy ? call?.signal : undefined),
   });
 
@@ -1511,18 +1521,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         if (!approval || approval.sessionId !== caller.sessionId) throw notAllowed(whyNot(caller));
         if (isBeyondTheChat) throw notAllowed(ONLY_FOR_THE_CHAT);
       }
-      if (!approval) {
-        throw new Error(`Approval not found: ${p.approvalId}`);
-      }
+      if (!approval) throw notAskedNow();
       if (caller?.kind === 'user' && caller.workspaceIds !== undefined) {
         const approvalSess = sink.getSession(approval.sessionId);
         if (!approvalSess || !isPrincipalAllowedSession(caller, approvalSess)) throw notAllowed(whyNotThat(caller));
         if (isBeyondTheChat) throw notAllowed(ONLY_FOR_THE_CHAT);
       }
       if (p.sessionId !== undefined && p.sessionId.trim() !== approval.sessionId) throw notAllowed('This question belongs to another chat.');
-      if (approval.status !== 'pending') {
-        throw new Error(`Approval "${p.approvalId}" is not pending (status: ${approval.status})`);
-      }
+      if (approval.status !== 'pending') throw notAskedNow();
       for (const { text } of p.answers ?? []) noteForBank(approval.sessionId, text);
       const resolved = engine.resolveApproval(p.approvalId, p.approved, {
         ...(p.allowNetworkOnce ? { scope: 'once' as const, allowNetworkOnce: true } : p.scope !== undefined ? { scope: p.scope } : {}),
@@ -1530,9 +1536,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(p.answers !== undefined ? { answers: p.answers } : {}),
         inAdvance: p.inAdvance,
       });
-      if (!resolved) {
-        throw new Error(`Approval "${p.approvalId}" could not be resolved (not pending)`);
-      }
+      if (!resolved) throw notAskedNow();
       return { ok: true, scope: resolved.scope };
     },
   });
@@ -1934,7 +1938,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => {
       assertSessionScope(p.sessionId);
       const session = sink.getSession(p.sessionId);
-      if (!session) throw new Error(`Session "${p.sessionId}" not found`);
+      if (!session) throw noSuchChat();
       if (!nativeDriver || session.driverId !== 'native') return {};
       const model = sessionOrDefaultModel(sink, session);
       return nativeDriver.contextUse(

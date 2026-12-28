@@ -5,13 +5,13 @@
  * takes hardly any time. Any other gets the one of the commands, so it can do no more than they can.
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import {
   afterAskingGit, assertSafeWorkspaceDir, boxGit, buildSanitizedEnv, canGitWriteInSandbox, endGit, forgetGitSettings, gitFoldersToShow, gitSettings, hasGitBox, hasOsContainmentBackend,
   isGitDir, isInWorkFolder, isOwnPlace, isPathAtOrInside, isSystemGitSettingsBroken, isV4GoodVibesWorktreePath, JOINING, keepGitSettings, leadsElsewhere, makeWorkFolder, matchesForbiddenSystemPath,
-  openFolder, openGitServers, planGitFilters, PrivateFolder, readStreamBounded, removeTreeSync, runContained, spawnContainedProcess, thatStays, type ForGit, type ForLfs,
+  openFolder, openGitServers, planGitFilters, PrivateFolder, readStreamBounded, realPath, removeTreeSync, runContained, spawnContainedProcess, thatStays, type ForGit, type ForLfs,
   type GitFilterPlan, type GitServers, type GitSettings, untilSandboxIsKnown, usesFilters,
 } from '@goodvibes/sandbox';
 import { closedPlaces, isClosed, isOpenToChanges } from './closed-places.ts';
@@ -204,7 +204,7 @@ export const canWriteAlone = (top: string): boolean => !hasOsContainmentBackend(
  */
 export function findIgnoreList(path: string): string | undefined {
   try {
-    const real = realpathSync(path);
+    const real = realPath(path);
     return isClosed(real) ? undefined : real;
   } catch {
     return undefined;
@@ -220,7 +220,7 @@ const isFolderOfObjects = (path: string): boolean => existsSync(join(path, 'info
 function alternatesOf(objects: string, links: Set<string>, found = new Set<string>()): ReadonlySet<string> {
   let lines: readonly string[] = [];
   try {
-    const list = realpathSync(join(objects, 'info', 'alternates'));
+    const list = realPath(join(objects, 'info', 'alternates'));
     if (statSync(list).isFile() && !isClosed(list)) lines = readFileSync(list, 'utf8').split('\n');
   } catch {
     // It names none.
@@ -329,7 +329,7 @@ function outermost(paths: Iterable<string | undefined>): string[] {
   return kept;
 }
 
-const realPathsThere = (paths: Iterable<string | undefined>): string[] => [...paths].flatMap((path) => (path !== undefined && existsSync(path) ? [realpathSync(path)] : []));
+const realPathsThere = (paths: Iterable<string | undefined>): string[] => [...paths].flatMap((path) => (path !== undefined && existsSync(path) ? [realPath(path)] : []));
 
 /**
  * The same for folders of the project, by their real paths of a moment ago. What they lead to by now doesn't matter: when that
@@ -674,7 +674,7 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean, 
   // where it belongs with `-C`. The same for a folder in such a worktree, and for one in a repository with something closed in it.
   const own = [filesWorktree, worktreeRoot].find((path) => path !== undefined && isV4GoodVibesWorktreePath(path) && existsSync(path));
   const sandboxCwd = assertSafeWorkspaceDir(own ?? worktreeRoot ?? safeCwd, 'git sandbox working directory');
-  for (const path of [safeCwd, worktreeRoot, filesWorktree, gitDir, commonDir]) if (path !== undefined && existsSync(path) && realpathSync(path) !== path) throw leadsElsewhere(path);
+  for (const path of [safeCwd, worktreeRoot, filesWorktree, gitDir, commonDir]) if (path !== undefined && existsSync(path) && realPath(path) !== path) throw leadsElsewhere(path);
   const { reads, writes, ownReads, ownWrites } = placesOf(options, settings, filters, isPolicy ? 'policy' : 'commands');
   const top = worktreeRoot ?? gitDir;
   const makesNoFiles = needs !== undefined || LEAVES_FILES.has(command);

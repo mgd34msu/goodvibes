@@ -88,6 +88,7 @@ export * from './rpc-parts.ts';
 export * from './files-along.ts';
 export * from './pdf-question.ts';
 export type * from './commits.ts';
+export * from './branch-path.ts';
 export * from './mentions.ts';
 export * from './message-files.ts';
 export * from './message-parts.ts';

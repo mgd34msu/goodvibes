@@ -39,6 +39,7 @@ import {
   buildThemePickerModal,
   commitViewOf,
   ONBOARDING_TOPICS,
+  type ContextMessageSummary,
   type SettingsLiveContext,
 } from './modals.ts';
 import { programOf, programTitle } from '../program-models.ts';
@@ -164,13 +165,13 @@ export function getContextInspectorData(s: TuiSessionState): {
   readonly toolSchemaTokens: number;
   /** What the whole conversation takes, when that was counted and not guessed from the texts shown. */
   readonly usedTokens?: number | undefined;
-  readonly messages: readonly { readonly role: 'system' | 'user' | 'assistant' | 'tool'; readonly label: string; readonly tokens: number }[];
+  readonly messages: readonly ContextMessageSummary[];
   readonly warnCompact: boolean;
 } {
   const msgs = (s.client.getState().messagesBySession[s.activeSessionId] ?? []).filter((m) => !holdsOnlyStarted(m));
   const cur = getActiveSession(s);
   const messages = msgs.map((m) => ({
-    role: m.role,
+    role: m.ownTurn ? 'note' as const : m.role,
     label: firstChars(shownMessage(m).replace(/\s+/g, ' '), 72) || '(empty)',
     tokens: Math.max(1, Math.ceil(m.content.length / 4)),
   }));

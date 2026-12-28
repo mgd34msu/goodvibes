@@ -1788,7 +1788,7 @@ export function createSchedulesModule(
       activeStore.settleClocks(options?.getTimeZone?.());
       const assertActive = (): ScheduleStore => {
         if (disposed || gen !== setupGeneration || !store) {
-          throw new Error('Schedules module disposed');
+          throw new Error('The schedules were switched off meanwhile, or GoodVibes stopped.');
         }
         return activeStore;
       };

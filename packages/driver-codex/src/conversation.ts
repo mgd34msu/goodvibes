@@ -1,5 +1,5 @@
 /** A conversation with Codex: one thread of an app server that runs for this session alone. */
-import { canLeaveOutServer, SPEED_OPTION, unrefTimer, type AttachmentRecord, type AutonomyLevel } from '@goodvibes/contracts';
+import { canLeaveOutServer, programBusy, programClosed, SPEED_OPTION, unrefTimer, type AttachmentRecord, type AutonomyLevel } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
   attachedImages,
@@ -405,7 +405,7 @@ export class CodexConversation implements DriverSession {
   }
 
   private assertOpen(): void {
-    if (this.isClosed) throw new Error(`Codex session "${this.sessionId}" is already closed`);
+    if (this.isClosed) throw new Error(programClosed('Codex'));
     if (this.server.hasEnded) throw this.server.endedError();
   }
 
@@ -418,7 +418,7 @@ export class CodexConversation implements DriverSession {
 
   async sendTurn(prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> {
     this.assertOpen();
-    if (this.turn) throw new Error(`Codex session "${this.sessionId}" already has a turn in flight`);
+    if (this.turn) throw new Error(programBusy('Codex'));
     if (signal.aborted) return { content: '', cancelled: true };
     if (this.isAtTurnLimit()) throw new Error(`Codex session reached maxTurns limit (${this.input.sessionOpts.maxTurns})`);
     const turn = new CodexTurn(callbacks, this.input.sessionOpts.cwd);

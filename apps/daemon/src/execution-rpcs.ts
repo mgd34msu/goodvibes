@@ -4,11 +4,15 @@ import { z } from 'zod';
 import {
   CHAT_IS_CLOSED,
   MAY_ONLY,
+  messagesBefore,
   noSuchChat,
+  noSuchMessage,
   notAllowed,
+  pathTo,
   PUBLIC_AGENTS_URL,
   RefusedError,
   shownMessage,
+  whoWrote,
   whyNotIdle,
   type MessageRecord,
   type ModuleContext,
@@ -78,10 +82,9 @@ function buildAutoBranchSummary(messages: readonly MessageRecord[]): string {
   if (messages.length === 0) return 'There are no messages in it.';
   const recent = messages.slice(-6);
   const lines = recent.map((message) => {
-    const { role } = message;
     const oneLine = shownMessage(message).replace(/\s+/g, ' ').trim();
     const start = oneLine.length > 140 ? `${firstChars(oneLine, 140)}…` : oneLine;
-    return `${role === 'user' ? 'You' : role === 'assistant' ? 'GoodVibes' : 'Note'}: ${start || '(no text)'}`;
+    return `${whoWrote(message)}: ${start || '(no text)'}`;
   });
   const count = messages.length === 1 ? 'One message' : `${messages.length} messages`;
   return [`${count}${recent.length < messages.length ? `, the last ${recent.length} begin like this` : ''}:`, ...lines].join('\n');
@@ -410,33 +413,23 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const sess = sink.getSession(p.sessionId);
       if (!sess) throw noSuchChat();
 
-      const tree = sink.getSessionTree(p.sessionId);
-      const targetLeafId = p.leafMessageId?.trim() || tree.activeLeafId;
-      if (!targetLeafId) {
-        throw new Error(`Session "${p.sessionId}" has no messages to summarize`);
-      }
-      const targetNode = tree.nodes.find((n) => n.message.id === targetLeafId);
-      if (!targetNode) {
-        throw new Error(`Leaf message "${targetLeafId}" not found in session "${p.sessionId}"`);
-      }
-      const branchId = p.branchId?.trim() || targetNode.branchId || 'main';
+      const { nodes } = sink.getSessionTree(p.sessionId);
+      const named = p.branchId?.trim();
+      // Without a message it is the branch that was named, or the one the chat shows.
+      const targetLeafId = p.leafMessageId?.trim()
+        || (named ? nodes.findLast((n) => (n.branchId ?? 'main') === named)?.message.id : undefined)
+        || sink.lastMessage(p.sessionId)?.id;
+      if (!targetLeafId) throw new Error('This chat has no messages yet.');
+      const targetNode = nodes.find((n) => n.message.id === targetLeafId);
+      if (!targetNode) throw noSuchMessage();
+      const branchId = named || targetNode.branchId || 'main';
 
       let summaryText: string;
       if (typeof p.summary === 'string' && p.summary.trim().length > 0) {
         summaryText = p.summary.trim();
       } else {
-        // Walk from targetLeafId to root to gather messages on this branch
-        const byId = new Map(tree.nodes.map((n) => [n.message.id, n]));
-        const chain: MessageRecord[] = [];
-        let cur: typeof targetNode | undefined = targetNode;
-        const seen = new Set<string>();
-        while (cur && !seen.has(cur.message.id)) {
-          seen.add(cur.message.id);
-          chain.push(cur.message);
-          cur = cur.parentId ? byId.get(cur.parentId) : undefined;
-        }
-        chain.reverse();
-        summaryText = buildAutoBranchSummary(chain);
+        const byId = new Map(nodes.map(({ message }) => [message.id, message]));
+        summaryText = buildAutoBranchSummary(pathTo(targetLeafId, messagesBefore(nodes)).flatMap((id) => byId.get(id) ?? []));
       }
 
       const saved = sink.saveBranchSummary({
@@ -658,7 +651,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           throw noSuchChat();
         }
         if (targetSess.status === 'closed' || targetSess.status === 'suspended') {
-          throw new Error(`Session "${p.sessionId}" is ${targetSess.status} and cannot read MCP App resources`);
+          throw new Error(whyNotIdle(targetSess));
         }
         assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), targetSess);
         reclampSessionCeilingForLiveGlobal(sink, daemon.engine, policy, p.sessionId);
@@ -767,7 +760,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           throw noSuchChat();
         }
         if (targetSess.status === 'closed' || targetSess.status === 'suspended') {
-          throw new Error(`Session "${p.sessionId}" is ${targetSess.status} and cannot invoke MCP App tools`);
+          throw new Error(whyNotIdle(targetSess));
         }
         assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), targetSess);
         reclampSessionCeilingForLiveGlobal(sink, daemon.engine, policy, p.sessionId);
@@ -936,7 +929,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         throw noSuchChat();
       }
       if (sess.status === 'closed' || sess.status === 'suspended') {
-        throw new Error(`Session "${p.sessionId}" is ${sess.status} and cannot update MCP App model context`);
+        throw new Error(whyNotIdle(sess));
       }
       assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), sess);
       const sourceRef = `mcp-app:${p.serverName}:${p.uri?.trim() || 'context'}`;

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { createReadStream, lstatSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { assertSafeWorkspaceDir, makeWorkFolder, removeTreeSync } from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir, makeWorkFolder, realPath, removeTreeSync } from '@goodvibes/sandbox';
 import { beginIndex, takeLastIndex } from './checkpoint-index.ts';
 import { isReadable } from './checkpoint-notes.ts';
 import { hashSizeOf, type Worktree } from './exact-files.ts';
@@ -255,7 +255,7 @@ export async function setCommitNames(
 
 function pathBelow(top: string, folder: string): string | undefined {
   let real: string;
-  try { real = realpathSync(folder); } catch { return undefined; }
+  try { real = realPath(folder); } catch { return undefined; }
   const rel = relative(top, real);
   return rel && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel) ? rel : undefined;
 }
@@ -269,7 +269,7 @@ async function foldersLeftBehind(
   leaveOut: readonly string[],
   c: VcsContainmentOptions,
 ): Promise<{ readonly folders: readonly string[]; readonly warnings: readonly string[] }> {
-  const top = realpathSync(worktree);
+  const top = realPath(worktree);
   const ownFolders = async (...which: string[]): Promise<Set<string>> => {
     const folders = new Set<string>();
     await listGit(worktree, ['ls-files', '-z', '--full-name', ...which, '--', ':(top,glob)**/.goodvibes/**'], c, (path) => {

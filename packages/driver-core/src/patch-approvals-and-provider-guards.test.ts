@@ -75,7 +75,7 @@ describe('Patch product-reach, symlink isolation, Muse provider isolation, MCP e
     ];
     for (const model of forbiddenForMuse) {
       expect(inferProviderFamily(model)).not.toBe('meta');
-      expect(() => assertDriverModelCompatible('muse', model)).toThrow(/Refused to route/i);
+      expect(() => assertDriverModelCompatible('muse', model)).toThrow(/can't use the model/);
     }
     expect(inferProviderFamily('meta/llama-4')).toBe('meta');
     expect(inferProviderFamily('meta/llama-4:latest')).toBe('meta');

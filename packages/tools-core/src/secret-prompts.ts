@@ -181,7 +181,7 @@ export class SecretPrompts {
     this.pruneExpired();
     const entry = this.pendingPrompts.get(promptId);
     if (!entry) {
-      return { ok: false, error: `Secret prompt "${promptId}" is not pending or has expired.` };
+      return { ok: false, error: 'This is no longer asked for. It was already entered, or the work that asked for it has ended.' };
     }
     if (typeof secretValue !== 'string' || secretValue.length === 0) {
       return { ok: false, error: 'Secret value must be a non-empty string.' };

@@ -216,7 +216,8 @@ function parseStringArrayJson(raw: string | null | undefined): string[] {
 type MemoryStanding = Pick<MemoryRecord, 'id' | 'confidence' | 'reviewState' | 'validFrom' | 'validUntil' | 'updatedAt'>;
 type StandingRow = Pick<RawMemoryRow, 'id' | 'confidence' | 'review_state' | 'valid_from' | 'valid_until' | 'updated_at'>;
 type TextsRow = Pick<RawMemoryRow, 'title' | 'content' | 'tags_json'>;
-const STANDING_COLUMNS = 'm.id, m.confidence, m.review_state, m.valid_from, m.valid_until, m.updated_at';
+const SWITCHED_OFF = 'The memory was switched off meanwhile, or GoodVibes stopped.';
+const STANDING_COLUMNS ='m.id, m.confidence, m.review_state, m.valid_from, m.valid_until, m.updated_at';
 const TEXT_COLUMNS = 'm.title, m.content, m.tags_json';
 
 function standingOf(r: StandingRow): MemoryStanding {
@@ -1825,7 +1826,7 @@ export function createMemoryModule(
         call ? AbortSignal.any([activeDisposeController.signal, call.signal]) : activeDisposeController.signal;
       const assertActive = (): MemoryStore => {
         if (!isActive()) {
-          throw new Error('Memory module disposed');
+          throw new Error(SWITCHED_OFF);
         }
         return s;
       };
@@ -2027,7 +2028,7 @@ export function createMemoryModule(
             memoryClassBattery.run(port, { text: safe }, { site: 'mod-memory.curate', signal }),
           ])).catch((error: unknown) => ({ problem: error instanceof Error ? error.message : String(error) }));
           if (!isActive()) {
-            throw new Error('Memory module disposed');
+            throw new Error(SWITCHED_OFF);
           }
           if ('problem' in runs) return { ...withoutModel, ...runs };
           const [scoreRun, classRun] = runs;
@@ -2194,7 +2195,7 @@ export function createMemoryModule(
             signal: activeDisposeController.signal,
           });
           if (!isActive()) {
-            throw new Error('Memory module disposed');
+            throw new Error(SWITCHED_OFF);
           }
           const hits = rawHits.filter((h) => isVisible(h.record));
           if (hits.length === 0) {
@@ -2247,7 +2248,7 @@ export function createMemoryModule(
     dispose() {
       disposed = true;
       generation += 1;
-      disposeController?.abort(new Error('Memory module disposed'));
+      disposeController?.abort(new Error(SWITCHED_OFF));
       disposeController = null;
       scheduler?.stop();
       scheduler = null;

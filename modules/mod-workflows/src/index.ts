@@ -31,7 +31,7 @@ import { MOD_WORKFLOWS_MIGRATIONS } from './migrations.ts';
 import { MOD_WORKFLOWS_OWNED_TABLES, publishWorkflowRunEvent } from './events.ts';
 import {
   executePlacedWorkflowStep,
-  isStepLostError,
+  isNotTriedAgain,
   WorkflowStepPlacementSchema,
   type WorkflowRemoteNodeAssignment,
   type WorkflowRemoteStepExecutor,
@@ -58,6 +58,7 @@ export interface WorkflowRetryPolicy {
 
 export type WorkflowStepKind = 'prompt' | 'tool' | 'approval';
 
+const SWITCHED_OFF = 'The workflows were switched off meanwhile, or GoodVibes stopped.';
 export const MIN_WORKFLOW_STEP_TIMEOUT_MS = 1_000;
 export const MAX_WORKFLOW_STEP_TIMEOUT_MS = 86_400_000;
 
@@ -677,7 +678,7 @@ export class WorkflowEngine {
   }
 
   define(def: WorkflowDefinition): WorkflowDefinition {
-    if (this.disposed) throw new Error('WorkflowEngine is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     if (def.steps.length > MAX_WORKFLOW_STEPS) {
       throw new Error(`Workflow exceeds maximum allowed steps (${MAX_WORKFLOW_STEPS})`);
     }
@@ -739,7 +740,7 @@ export class WorkflowEngine {
    * that whatever starts it later is told why there is no run.
    */
   async delete(id: string): Promise<boolean> {
-    if (this.disposed) throw new Error('WorkflowEngine is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     this.loadFromDb();
     const def = this.defs.get(id);
     if (!def) return false;
@@ -1179,7 +1180,7 @@ export class WorkflowEngine {
   dispose(): void {
     this.disposed = true;
     for (const ctrl of this.activeControllers.values()) {
-      ctrl.abort(new Error('Workflow engine disposed'));
+      ctrl.abort(new Error(SWITCHED_OFF));
     }
     this.activeControllers.clear();
     this.activeRunPromises.clear();
@@ -1628,7 +1629,7 @@ export class WorkflowEngine {
     readonly maxConcurrency: number;
     readonly frame: WorkflowExecutionFrame;
   } {
-    if (this.disposed) throw new Error('WorkflowEngine is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     this.loadFromDb();
     const liveDef = this.defs.get(workflowId);
     if (!liveDef) throw this.noWorkflow(workflowId);
@@ -1959,7 +1960,7 @@ export class WorkflowEngine {
           } catch (err) {
             lastError = err instanceof Error ? err.message : String(err);
             if (controller.signal.aborted) { skipCancelled(); return; }
-            if (isStepLostError(err)) break;
+            if (isNotTriedAgain(err)) break;
             if (attempt < maxAttempts) {
               // This try is over: after a restart the next one begins, instead of this one going on.
               sessionId = undefined;
@@ -2437,7 +2438,7 @@ export class WorkflowEngine {
     runner: WorkflowStepRunner,
     opts?: WorkflowRunOptions,
   ): { readonly run: WorkflowRunRecord; readonly over: Promise<WorkflowRunRecord> } {
-    if (this.disposed) throw new Error('WorkflowEngine is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     const working = this.working.get(input.runId);
     if (!working) this.loadFromDb();
     const existing = working?.record() ?? this.getRunDetail(input.runId);
@@ -2604,7 +2605,7 @@ export class WorkflowEngine {
     runner: WorkflowStepRunner,
     opts?: WorkflowRunOptions,
   ): Promise<WorkflowRunRecord> {
-    if (this.disposed) throw new Error('WorkflowEngine is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     if (this.activeRunPromises.has(runId) || this.activeControllers.has(runId)) {
       throw new Error(`Workflow run "${runId}" is already executing`);
     }
@@ -2951,7 +2952,7 @@ export function createWorkflowsModule(
       const eng = getEngine();
       const assertActive = (): WorkflowEngine => {
         if (disposed || gen !== generation || !engine || eng.isDisposed) {
-          throw new Error('Workflows module disposed');
+          throw new Error(SWITCHED_OFF);
         }
         return eng;
       };

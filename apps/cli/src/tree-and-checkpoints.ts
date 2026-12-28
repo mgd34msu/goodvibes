@@ -1,5 +1,5 @@
 import { describeLeftAlone, type RestoreAnswer } from '@goodvibes/client-runtime';
-import { firstChars, shownMessage, type CheckpointRecord } from '@goodvibes/contracts';
+import { firstChars, shownMessage, type CheckpointRecord, type OwnTurnReason } from '@goodvibes/contracts';
 import type { SlashCommandContext } from './commands.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { CHAT_OVER_SSH } from './tui/setting-switches.ts';
@@ -10,6 +10,8 @@ export interface SessionTreeNodeSummary {
     readonly id: string;
     readonly role?: string | undefined;
     readonly content?: string | undefined;
+    /** Set when a program began the turn by itself, and nobody wrote it. */
+    readonly ownTurn?: OwnTurnReason | undefined;
     readonly isSummary?: boolean | undefined;
     readonly createdAt?: number | undefined;
   } | undefined;
@@ -38,13 +40,14 @@ function normalizeCliTreeNodes(raw: readonly SessionTreeNodeSummary[]): Normaliz
       : (typeof node.id === 'string' ? node.id : '');
     if (!id) continue;
     const role = typeof node.message?.role === 'string' ? node.message.role : node.role;
+    const ownTurn = node.message?.ownTurn;
     const content = typeof node.message?.content === 'string' ? node.message.content : node.content;
     out.push({
       id,
       ...(typeof node.parentId === 'string' ? { parentId: node.parentId } : {}),
       ...(typeof node.branchId === 'string' ? { branchId: node.branchId } : {}),
-      ...(typeof role === 'string' ? { role } : {}),
-      ...(typeof content === 'string' ? { content: shownMessage({ role: role ?? 'assistant', content, isSummary: node.message?.isSummary }) } : {}),
+      ...(typeof role === 'string' ? { role: ownTurn ? 'note' : role } : {}),
+      ...(typeof content === 'string' ? { content: shownMessage({ role: role ?? 'assistant', content, ownTurn, isSummary: node.message?.isSummary }) } : {}),
     });
   }
   return out;
@@ -118,6 +121,8 @@ export function formatMultiRepoCheckpointList(checkpoints: readonly CheckpointRe
  * @param whyFilesStay unset when the files were to be put back too
  */
 export function formatUndoSummary(res: UndoRewindResult, whyFilesStay: string | undefined): string {
+  // The line below it says why the chat stayed.
+  if (res.onlyFiles) return 'The files are back as they were before your last message.';
   const undone = `Your last message was taken back (${messageCount(res.removedMessages)} in all).`;
   if (whyFilesStay) return `${undone} ${whyFilesStay}, so files stayed as they are.`;
   // The line below it says which files stayed, and why.

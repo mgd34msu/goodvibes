@@ -84,7 +84,7 @@ export function createBrowserModule(
       generation += 1;
       const myGen = generation;
       const activeCtrl = getController();
-      const DISPOSED = 'Browser module has been disposed.';
+      const DISPOSED = 'Browser Automation was switched off meanwhile, or GoodVibes stopped.';
       const isActive = (): boolean => !disposed && myGen === generation && controller !== null;
       const assertActive = (): BrowserController => {
         if (!isActive()) throw new Error(DISPOSED);

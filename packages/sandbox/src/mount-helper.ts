@@ -1981,6 +1981,10 @@ sub note_changes {
         # Only what was made there, as nobody but the command does. Another program puts a finished file in its place.
         if ($what & 0x100) { $_->{is_made} = 1 for grep { $_->{is_missing} && $_->{path} =~ m{/\Q$name\E\z} } values %{$guarded->{$name}} }
       }
+      # Whoever changes the settings renames this file to them. With the link on it by then, the command never sees what it holds.
+      if ($guarded && $what & 0x100 && $name eq 'config.lock') {
+        for (grep { $_->{link} } values %{$guarded->{config} // {}}) { show($_->{link}, "$_->{path}.lock") unless -l "$view$_->{path}.lock" }
+      }
     }
     $at += 16 + $length;
   }
@@ -2628,7 +2632,9 @@ const watch = () => {
 // When another program puts new settings in the place of the old ones, the link to the command's copy goes with those. In a folder
 // of the command's own, it stays.
 const coverSettings = (folders) => {
-  for (const { copy, seen, hasLocks, isFree } of folders) if (copy && !hasLocks && !isFree) coverAgain({ isFixed: true, link: copy.path + ".link", root: seen, path: seen + "/config", wasOpen: new Set() }, false);
+  for (const { copy, seen, hasLocks, isFree } of folders) {
+    if (copy && !hasLocks && !isFree) coverAgain(copy.cover ??= { isFixed: true, link: copy.path + ".link", root: seen, path: seen + "/config", wasOpen: new Set() }, false);
+  }
 };
 // What the list or GoodVibes says about a folder: a new one, or something about the last one.
 const noteFolder = (folders, kind, first, second) => {
@@ -3674,6 +3680,10 @@ const readChanges = () => {
         covers.add(cover);
         // Only what was made there, as nobody but the command does. Another program puts a finished file in its place.
         if (cover.isMissing && what & 0x100 && cover.path.endsWith("/" + name)) cover.isMade = true;
+      }
+      // Whoever changes the settings renames this file to them. With the link on it by then, the command never sees what it holds.
+      if (what & 0x100 && name === "config.lock") {
+        for (const { link, path } of names?.get("config") ?? []) if (link && readlink(view + path + ".lock") === null) show(link, path + ".lock");
       }
     }
     at += 16 + length;

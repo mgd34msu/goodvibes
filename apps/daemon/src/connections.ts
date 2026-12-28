@@ -259,7 +259,7 @@ export class Connections {
   /** Takes over what the server of an entry said. */
   private async settle(asked: ConnectionEntry, checked: CheckedConnection): Promise<void> {
     const { id } = asked;
-    const now =readConnectionFile(this.options.path).entries.find((one) => one.id === id);
+    const now = readConnectionFile(this.options.path).entries.find((one) => one.id === id);
     // It was changed in the file by hand meanwhile.
     if (!now?.spec || now.address !== asked.address || now.format !== asked.format) return;
     const { native } = this.options;

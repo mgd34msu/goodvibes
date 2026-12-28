@@ -737,8 +737,8 @@ sub sets_more {
 # Puts a file in the place of the copy of Git's settings, which can be on another disk than the repository.
 sub rename_to_copy {
   my ($from, $to) = @_;
-  # 30: read-only.
-  return 30 if $to =~ m{/config\z} && begins_with_more($from, $to);
+  # 30: read-only. A link would lead the command and GoodVibes to another file from then on.
+  return 30 if $to =~ m{/config\z} && (-l $from || begins_with_more($from, $to));
   my $error = rename_with($from, $to, 0);
   return $error if $error != 18;
   # Never through a link: this process gets further than the command.
@@ -1485,6 +1485,12 @@ sub move {
     my ($above, $name) = path_at($folder, $at) or return 18;
     my $open = open_in($view, $above) // return 18;
     return take_settings($g, entry_at($above, $name, $open));
+  }
+  # From a folder of the Git folder. The copy is on another disk for the program, but the settings are not.
+  if ($beside && !$f && !$flags && $to eq 'config') {
+    my ($above, $name) = path_at($folder, $at);
+    my $open = defined $name ? open_in($view, $above) : undef;
+    return take_settings($g, entry_at($above, $name, $open)) if defined $open && index(readlink("/proc/self/fd/$open") . '/', "$beside->{seen}/") == 0;
   }
   # Two folders of one submodule, for a program that has been in one since before it was opened.
   my $is_same = $f && $g && ($f == $g || !$f->{in_trees} && !$g->{in_trees} && $f->{git} && ($f->{inside} || $f) == ($g->{inside} || $g));
@@ -2489,8 +2495,8 @@ const setsMore = (path) =>
   Boolean(lstat(path)?.isFile) && /^\s*(?:\[[^\]\n]*\]\s*)?worktreeconfig\b(?!\s*=\s*(?:false|no|off|0)\b)/im.test(readText(path) ?? "");
 /** Puts a file in the place of the copy of Git's settings, which can be on another disk than the repository. */
 const renameToCopy = (from, to) => {
-  // 30: read-only.
-  if (to.endsWith("/config") && beginsWithMore(from, to)) return 30;
+  // 30: read-only. A link would lead the command and GoodVibes to another file from then on.
+  if (to.endsWith("/config") && (readlink(from) !== null || beginsWithMore(from, to))) return 30;
   const result = renameWith(from, to, 0);
   if (result !== 18) return result;
   // Never through a link: this process gets further than the command.
@@ -3353,6 +3359,11 @@ const move = (folder, at, toFolder, toAt, flags) => {
     const place = pathAt(folder, at);
     if (!place || (place.open = openIn(view, place.above)) < 0) return 18;
     return takeSettings(foundTo[0], entryAt(place, false));
+  }
+  // From a folder of the Git folder. The copy is on another disk for the program, but the settings are not.
+  if (beside && !found && !flags && foundTo[1] === "config") {
+    const place = pathAt(folder, at);
+    if (place && (place.open = openIn(view, place.above)) >= 0 && (readlink("/proc/self/fd/" + place.open) + "/").startsWith(beside.seen + "/")) return takeSettings(foundTo[0], entryAt(place, false));
   }
   // Two folders of one submodule, for a program that has been in one since before it was opened.
   const isSameModule = (one, other) => one.isGit && !one.inTrees && !other.inTrees && (one.inside ?? one) === (other.inside ?? other);

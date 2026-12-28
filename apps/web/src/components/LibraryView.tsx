@@ -1,11 +1,19 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import {
+  BOOKMARKS_MODULE,
+  changeBookmark,
+  deleteBookmark,
   listTemplates,
+  loadBookmarks,
+  NEW_BOOKMARK,
   readWholeList,
+  saveBookmark,
   saveTemplate,
+  type BookmarkItem,
   type ClientRuntimeState,
   type GoodVibesClient,
+  type ProgramRpcCall,
   type SavedTemplate,
   type TemplateToSave,
 } from '@goodvibes/client-runtime';
@@ -27,8 +35,8 @@ import { KnowledgeEntry } from './KnowledgeEntry.tsx';
 import { KnowledgeMap } from './KnowledgeMap.tsx';
 import { KnowledgePacketPanel } from './KnowledgePacketPanel.tsx';
 import {
-  bookmarkEditsAfter, BookmarkFields, BookmarkRows, changesIn, editOfBookmark, isBookmarkTouched, NEW_BOOKMARK, tagsIn,
-  type BookmarkEdit, type BookmarkEdits, type BookmarkItem,
+  bookmarkEditsAfter, BookmarkFields, BookmarkRows, editOfBookmark, isBookmarkTouched,
+  type BookmarkEdit, type BookmarkEdits,
 } from './BookmarkRows.tsx';
 import {
   KnowledgeNodeOptions,
@@ -75,7 +83,7 @@ const TAB_MODULE: Record<LibraryTab, string> = {
   knowledge: 'mod-knowledge',
   skills: 'mod-skills',
   templates: 'mod-templates',
-  bookmarks: 'mod-bookmarks',
+  bookmarks: BOOKMARKS_MODULE,
 };
 
 const TAB_CALLS: PageCalls<LibraryTab> = {
@@ -229,13 +237,7 @@ export function LibraryView(props: {
     client,
     isConnected && tab === 'bookmarks',
     news.bookmarks,
-    async (call, { query, ...page }) => {
-      const res = await (query ? call('bookmarks.search', { query, ...page }) : call('bookmarks.list', page)) as {
-        readonly bookmarks: readonly BookmarkItem[];
-        readonly total: number;
-      };
-      return { items: res.bookmarks, total: res.total };
-    },
+    loadBookmarks,
   );
   const bookmarkList = bookmarks.list;
   /** First those with changes that aren't saved, where the list doesn't show them, such as in a search for something else. */
@@ -248,7 +250,7 @@ export function LibraryView(props: {
   const shown = client && isTabOff ? undefined : tab;
 
   const runGuardedMutation = async <T = unknown>(
-    fn: (reqClient: GoodVibesClient) => Promise<T>,
+    fn: (reqClient: GoodVibesClient, call: ProgramRpcCall) => Promise<T>,
     onSuccess?: (result: T, emptied: Emptied) => void | Promise<void>,
   ): Promise<void> => {
     const reqClient = client;
@@ -256,7 +258,7 @@ export function LibraryView(props: {
     const reqHostGen = hostGenRef.current;
     const emptied = emptiedSince();
     try {
-      const res = await fn(reqClient);
+      const res = await fn(reqClient, (method, params, options) => reqClient.call(method, params, options));
       if (!isCurrentHost(reqClient, reqHostGen)) return;
       if (onSuccess) await onSuccess(res, emptied);
     } catch (err) {
@@ -360,7 +362,7 @@ export function LibraryView(props: {
   const saveTpl = async (template: TemplateToSave, onSaved: (saved: SavedTemplate, emptied: Emptied) => void): Promise<void> => {
     setSavingTpl(template.id ?? 'new');
     await runGuardedMutation(
-      (c) => saveTemplate((method, params, options) => c.call(method, params, options), template),
+      (_, call) => saveTemplate(call, template),
       async (answer, emptied) => {
         if ('question' in answer) {
           setConfirmAction({
@@ -453,7 +455,7 @@ export function LibraryView(props: {
     confirmLabel: 'Delete Bookmark',
     danger: true,
     run: () => runGuardedMutation(
-      (c) => c.call('bookmarks.delete', { id: b.id }),
+      (_, call) => deleteBookmark(call, b),
       () => {
         closeBookmarkEdit(b.id);
         return loadActive();
@@ -463,7 +465,7 @@ export function LibraryView(props: {
   const addBookmark = (): Promise<void> => {
     const { title, url, notes, tags } = newBookmark;
     return runGuardedMutation(
-      (c) => c.call('bookmarks.save', { title: title.trim(), url: url.trim(), ...(notes.trim() ? { notes } : {}), tags: tagsIn(tags) }),
+      (_, call) => saveBookmark(call, newBookmark),
       async (_, emptied) => {
         setNewBookmark((now) => ({ title: emptied(title)(now.title), url: emptied(url)(now.url), notes: emptied(notes)(now.notes), tags: emptied(tags)(now.tags) }));
         bookmarkList.setQuery(emptied(bookmarkList.query));
@@ -482,7 +484,7 @@ export function LibraryView(props: {
     const { id } = edit.bookmark;
     setSavingBookmark(id);
     await runGuardedMutation(
-      (c) => c.call<BookmarkItem>('bookmarks.update', { id, ...changesIn(edit) }),
+      (_, call) => changeBookmark(call, edit.bookmark, edit.typed),
       async (saved) => {
         setBookmarkEdits((all) => bookmarkEditsAfter(all, edit, saved));
         await loadActive();

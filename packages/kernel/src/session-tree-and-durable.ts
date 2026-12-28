@@ -702,14 +702,20 @@ export function* newestMessagesInDb(db: Database, sessionId: string): Generator<
   const leafId = db.query<{ active_leaf_id: string | null }, [string]>('SELECT active_leaf_id FROM sessions WHERE id = ?').get(sessionId)?.active_leaf_id;
   let last = leafId ? row.get(leafId, sessionId) : null;
   if (!last) {
-    const before = db.query<Row, [string, number, number, number]>(`
-      SELECT *, rowid AS rid FROM messages WHERE session_id = ? AND (created_at, rowid) < (?, ?) ORDER BY created_at DESC, rowid DESC LIMIT ?
+    type Place = Pick<Row, 'rid' | 'created_at'>;
+    const before = db.query<Place, [string, number, number, number]>(`
+      SELECT rowid AS rid, created_at FROM messages WHERE session_id = ? AND (created_at, rowid) < (?, ?) ORDER BY created_at DESC, rowid DESC LIMIT ?
     `);
-    const newest = db.query<Row, [string, number]>('SELECT *, rowid AS rid FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?');
-    let rows = newest.all(sessionId, NEWEST_AT_ONCE);
-    for (let oldest = rows.at(-1); oldest; oldest = rows.at(-1)) {
-      for (const each of rows) yield rowToMessageWithTree(each);
-      rows = rows.length < NEWEST_AT_ONCE ? [] : before.all(sessionId, oldest.created_at, oldest.rid, NEWEST_AT_ONCE);
+    const newest = db.query<Place, [string, number]>('SELECT rowid AS rid, created_at FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?');
+    // One can have a text of many megabytes, so only those that are asked for are read
+    const at = db.query<RawMessageRowWithTree, [number]>('SELECT * FROM messages WHERE rowid = ?');
+    let places = newest.all(sessionId, NEWEST_AT_ONCE);
+    for (let oldest = places.at(-1); oldest; oldest = places.at(-1)) {
+      for (const { rid } of places) {
+        const each = at.get(rid);
+        if (each) yield rowToMessageWithTree(each);
+      }
+      places = places.length < NEWEST_AT_ONCE ? [] : before.all(sessionId, oldest.created_at, oldest.rid, NEWEST_AT_ONCE);
     }
     return;
   }

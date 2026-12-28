@@ -1722,7 +1722,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         let cached = activeDriverSessions.get(ctx.session.id);
         if (cached) idleDriverSessions.cancelRelease(cached);
         /** The message this turn goes on from. */
-        const previousMessageId = sink.getMessage(ctx.userMessageId)?.parentId;
+        const previousMessageId = sink.aboutMessage(ctx.userMessageId)?.parentId;
         const canGoOn = (entry: ActiveDriverSessionEntry, sec: Awaited<ReturnType<typeof readLiveSessionSecurity>>): boolean => {
           if (entry.session.isAlive?.() === false) return false;
           // GoodVibes' own agent is opened from what is stored when that is not where its conversation ends.
@@ -2421,7 +2421,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const program = cached!;
           // Messages of turns that were stopped or failed first go to the program with this one, those that
           // a rewind has not taken out of the conversation.
-          const isStored = (id: string | undefined): id is string => id !== undefined && sink.getMessage(id)?.sessionId === ctx.session.id;
+          const isStored = (id: string | undefined): id is string => id !== undefined && sink.aboutMessage(id)?.sessionId === ctx.session.id;
           const waiting = isHeld ? [] : undelivered.list(ctx.session.id).filter((m) => isStored(m.id));
           const sought = new Set([...waiting.map((m) => m.id), program.seenThrough].filter(isStored));
           const recent = sink.newestMessages(ctx.session.id, ({ id }) => {
@@ -2501,7 +2501,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           let isConversationKept = false;
           /** Keeps what the model was given, so that the session can be opened with it again. */
           const onConversation: NativeDriverTurnCallbacks['onConversation'] = (messages, shortened) => {
-            if (sink.isClosed() || !sink.getMessage(ctx.userMessageId)) return;
+            if (sink.isClosed() || !sink.aboutMessage(ctx.userMessageId)) return;
             const summary = shortened?.summary;
             sink.db.transaction(() => {
               keepConversation(sink, dataDir, { sessionId: ctx.session.id, turnId: ctx.turnId }, messages, {

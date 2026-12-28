@@ -21,6 +21,8 @@ At every stop, `yolo` included, the built-in and your own `never-run` rules, OS 
 
 You can change the stop while a reply runs. The reply goes on, and the new stop counts from the agent's next action, also for the agents it has started. A card that is already open stays open until you answer it.
 
+The stop counts for every chat that has none of its own. A chat has its own when it was started with `--autonomy` or `--mode`, or came from another computer with a lower one. The slider above the chat and the bottom line of the terminal app then show that one, and a stop you pick there counts for this chat only. The settings show and change the one of the other chats.
+
 ### How `high` decides
 
 - The decision model sees the action, what you wrote in this conversation, and what the fixed rules noticed about the action. Passwords, keys and card numbers are masked first. So a push or pull request you asked for simply runs.

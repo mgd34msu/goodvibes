@@ -106,7 +106,7 @@ export function LinearIssues({ client, isConnected, hostId, onNotify }: {
           {!isSignInNeeded && <ReadingLine reading={teamsReading} what="The teams" onLoad={() => void loadTeams({ isByPerson: true })} />}
           {isUpToDate(teamsReading) && teams.length === 0 && <div className="gv-muted">Linear shows no team for this key.</div>}
           {teams.length > 1 && (
-            <select className="gv-select" aria-label="Team of the new issue" value={team?.id ?? ''}onChange={(event) => type(() => ({ team: event.target.value }))}>
+            <select className="gv-select" aria-label="Team of the new issue" value={team?.id ?? ''} onChange={(event) => type(() => ({ team: event.target.value }))}>
               <option value="">Choose the team of the new issue</option>
               {teams.map(({ id, key, name }) => <option key={id} value={id}>For {name} ({key})</option>)}
             </select>
@@ -123,7 +123,7 @@ export function LinearIssues({ client, isConnected, hostId, onNotify }: {
             <button type="submit" className="gv-btn gv-btn-accent" disabled={!client || isSending || !isReady}>{isSending ? 'Creating…' : 'Create Issue'}</button>
           </div>
         </form>
-        <SignInDetails client={client} service="Linear" fields={LINEAR_SIGN_IN}isNeeded={isSignInNeeded} onSaved={() => loadAll(CHANGED)} onNotify={onNotify} />
+        <SignInDetails client={client} service="Linear" fields={LINEAR_SIGN_IN} isNeeded={isSignInNeeded} onSaved={() => loadAll(CHANGED)} onNotify={onNotify} />
       </div>
     </div>
   );

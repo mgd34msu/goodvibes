@@ -671,7 +671,7 @@ export const didStateChange = (before: WalkState, after: WalkState): boolean =>
 export const didFolderChange = (before: WalkState, after: WalkState): boolean =>
   before.moves !== after.moves || before.cwd !== after.cwd || before.cwdOpaque !== after.cwdOpaque;
 
-export const didCwdBuiltinFunctionChange =(before: WalkState, after: WalkState): boolean =>
+export const didCwdBuiltinFunctionChange = (before: WalkState, after: WalkState): boolean =>
   before.cwdBuiltinsOpaque !== after.cwdBuiltinsOpaque ||
   before.cwdFnMutations !== after.cwdFnMutations ||
   (['cd', 'pushd', 'popd', 'dirs', 'unset'] as const).some((fn) => before.functions.get(fn) !== after.functions.get(fn));

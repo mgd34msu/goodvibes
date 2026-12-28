@@ -21,7 +21,7 @@ import {
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { wrapAnsiLine } from '../width.ts';
-import { diffRows, maxDiffScroll } from './diff-pane.ts';
+import { diffRows, maxDiffScroll, rowOfLine } from './diff-pane.ts';
 import { textRows } from './layout.ts';
 import { noticeLine } from './notice.ts';
 
@@ -55,6 +55,8 @@ export interface PageView {
   readonly written?: { readonly text: string; readonly picture?: string | undefined } | undefined;
   /** The lines of a change with their marks, in place of what was written. They scroll as well. */
   readonly diff?: readonly string[] | undefined;
+  /** The line of `diff` that is shown first, as long as nobody has scrolled. */
+  readonly startAt?: number | undefined;
   /** What typing looks for; missing where there is nothing to search. */
   readonly search?: string | undefined;
   readonly keys?: ReadonlyArray<readonly [string, string]> | undefined;
@@ -246,12 +248,13 @@ function layOutAs(page: PageToMeasure, tokens: TuiThemeTokens, { height: wanted,
     before, written, diff, isPicture, pictureRows: picture.length, writtenTop, writtenRoom, lacksPicture, isTight, isScrolled,
     isWhole: noteRows === neededRows && (view.rows.length === 0 || frame.bottom >= top) && (!isScrolled || frame.bottom >= writtenTop),
     longestScroll: Math.max(0, longRows - writtenRoom),
+    startRow: diff && view.startAt ? before.length + rowOfLine(diff, width, view.startAt) : 0,
   };
 }
 
 /** How far the longer text is scrolled. Where a notice stands above it in the same text, a new one is shown first. */
-function scrolledBy({ scroll = 0, isNoticeNew }: Pick<PageToDraw, 'scroll' | 'isNoticeNew'>, { isTight, longestScroll }: { readonly isTight: boolean; readonly longestScroll: number }): number {
-  return isTight && isNoticeNew ? 0 : Math.min(scroll, longestScroll);
+function scrolledBy({ scroll, isNoticeNew }: Pick<PageToDraw, 'scroll' | 'isNoticeNew'>, { isTight, longestScroll, startRow }: Pick<ReturnType<typeof layOutAs>, 'isTight' | 'longestScroll' | 'startRow'>): number {
+  return isTight && isNoticeNew ? 0 : Math.min(scroll ?? startRow, longestScroll);
 }
 
 /** How far the longer text of a page can be scrolled. */

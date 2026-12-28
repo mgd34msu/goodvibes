@@ -569,6 +569,8 @@ sub is_new {
 # The folders that lay in the ones to look after when the command began, and haven't changed since: these have rights. One that
 # comes later can be older than the command, as those from the store of another session are.
 my %there;
+# For "is_replaced".
+my $is_gone;
 sub note_there {
   for my $path (map { $_->{own} || $_->{in_trees} ? () : $_->{path} } @held) {
     my $open = syscall($n{openat}, -100, $path, 0x80000 | $n{directory}, 0);
@@ -1031,7 +1033,6 @@ sub refer {
 }
 # Whether another thing may be in the place of the one just looked up by now, because a program has replaced it meanwhile. Then
 # the path is looked up once more. $was is what it led to before: a deleted file that is still open leads to itself.
-my $is_gone;
 sub is_replaced {
   my ($open, $was) = @_;
   return 0 unless $is_gone;

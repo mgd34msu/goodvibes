@@ -101,8 +101,14 @@ export const settingWrong = (what: string): string => `${what} Correct it in the
 export const projectRefused = (who: string, project: string, status: number, said?: string): string =>
   `${who} refused the request in the project "${project}"${said ? `: ${said.replace(/\.$/, '')}` : ''} (HTTP ${status}). If that is not the right project, correct it in the list of providers.`;
 
-/** Whether a text is one of these three. */
-export const saysProviderSetting = (text: string): boolean => / (?:enter|correct) it in the list of providers\./i.test(text);
+/** This computer has no sign-in for the provider that can be used, and a token would do as well. `what` says why, and how to sign in. */
+export const signInUnusable = (what: string): string => `${what} You can also enter a token in the list of providers.`;
+
+export const saysSignInUnusable = (text: string): boolean => text.includes(' You can also enter a token in the list of providers.');
+
+/** Whether a text is one of these four. */
+export const saysProviderSetting = (text: string): boolean =>
+  / (?:enter|correct) it in the list of providers\./i.test(text) || saysSignInUnusable(text);
 
 const TOOLS_FAILED = 'The agent stopped, because every tool it used failed, ';
 

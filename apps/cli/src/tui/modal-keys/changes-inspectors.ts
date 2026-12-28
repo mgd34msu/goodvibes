@@ -5,12 +5,14 @@ import { commitAndKeep } from '../../begun-commits.ts';
 import { folderOfSession, isOnThisComputer } from '../../session-folder.ts';
 import { formatLeftAlone } from '../../tree-and-checkpoints.ts';
 import { stripAllAnsi } from '../ansi-sanitize.ts';
+import { openBranchComparison } from '../branch-comparison.ts';
 import { describeChangesError, loadCutFile } from '../git-changes.ts';
 import {
   canStopCommit,
   CHANGES_VIEWS,
   commitViewOf,
   filterBookmarks,
+  isOnCompare,
   isUnstaging,
   measureChangesDiffMaxScroll,
   maxOpenItemScroll,
@@ -234,9 +236,20 @@ export async function refreshChanges(tui: TuiSessionState, actions: Screen, wm: 
   });
   const again = files.findIndex((file) => file.path === selected);
   if (again < 0) wm.diffScrollOffset = 0;
-  wm.selectedIndex = again >= 0 ? again : Math.max(0, Math.min(wm.selectedIndex, files.length - 1));
+  // The row above the files stays selected as well.
+  if (again >= 0) wm.selectedIndex = again;
+  else if (files.length === 0 || wm.selectedIndex >= 0) wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, files.length - 1));
   showSelectedChange(tui, actions, wm);
   return true;
+}
+
+/** Goes to the Git branches of the project, and from there back to the changes. */
+export function compareBranches(tui: TuiSessionState, actions: Screen, wm: ChangesModal): void {
+  openBranchComparison(tui, actions.renderNow, () => {
+    tui.activeWorkspaceModal = wm;
+    actions.renderNow();
+    void refreshChanges(tui, actions, wm);
+  });
 }
 
 /** Draws the window, and fetches the lines of the selected file when they did not come with those of the others. */
@@ -428,7 +441,8 @@ export function handleChangesModalKey(
   const { rights } = tui.client.getState();
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
     clearModalConfirm(wm);
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
+    // Above the files stands the row that compares branches.
+    wm.selectedIndex = Math.max(wm.files.length > 0 ? -1 : 0, wm.selectedIndex - listStep(ev));
     wm.diffScrollOffset = 0;
     wm.statusNotice = undefined;
     wm.commitReport = undefined;
@@ -452,6 +466,8 @@ export function handleChangesModalKey(
       commitDraft: wm.commitMode ? wm.commitDraft : undefined,
       statusNotice: wm.statusNotice,
       commit: commitViewOf(wm, rights),
+      problem: wm.problem,
+      isLoading: wm.isLoading,
       cols,
       rows,
     });
@@ -459,6 +475,9 @@ export function handleChangesModalKey(
     const isBack = nav === 'move-left' || ev.name === 'left';
     wm.diffScrollOffset = Math.max(0, Math.min(max, wm.diffScrollOffset + (isBack ? -step : step)));
     actions.renderNow();
+  } else if ((nav === 'choose' || ev.name === 'return') && isOnCompare(wm)) {
+    clearModalConfirm(wm);
+    compareBranches(tui, actions, wm);
   } else if (ev.name === 'tab' || ev.char === 'v') {
     clearModalConfirm(wm);
     const delta = ev.name === 'tab' && ev.shift ? CHANGES_VIEWS.length - 1 : 1;
@@ -603,6 +622,8 @@ export function handleChangesModalKey(
   } else if (ev.char === 'c') {
     clearModalConfirm(wm);
     const path = wm.files[wm.selectedIndex]?.path;
+    // A comment is about a file.
+    if (path === undefined) return;
     if (wm.commentPath !== path) wm.commentDraft = '';
     wm.commentPath = path;
     wm.commentMode = true;

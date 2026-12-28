@@ -410,13 +410,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'session.setOverrides',
     riskClass: 'admin',
-    description: 'Set owner-only per-session permissionMode, autonomyLevel, reasoningEffort, or systemPrompt overrides (never mutating global daemon settings)',
+    description: 'Set owner-only per-session permissionMode, autonomyLevel, reasoningEffort, or systemPrompt overrides (never mutating global daemon settings); null takes one away',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       permissionMode: PermissionModeSchema.optional(),
-      autonomyLevel: AutonomyLevelSchema.optional(),
-      reasoningEffort: ReasoningEffortSchema.optional(),
-      systemPrompt: z.string().optional(),
+      /** With null the general level counts again, and the permission mode of the chat goes along. */
+      autonomyLevel: AutonomyLevelSchema.nullable().optional(),
+      reasoningEffort: ReasoningEffortSchema.nullable().optional(),
+      systemPrompt: z.string().nullable().optional(),
       acpAgentId: z.string().trim().min(1).max(64).nullable().optional(),
       replace: z.boolean().optional(),
       clear: z.boolean().optional(),
@@ -434,7 +435,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         !p.clear
         && p.permissionMode !== undefined
         && p.autonomyLevel !== undefined
-        && autonomyLevelToPermissionMode(p.autonomyLevel) !== p.permissionMode
+        && (p.autonomyLevel === null || autonomyLevelToPermissionMode(p.autonomyLevel) !== p.permissionMode)
       ) {
         throw new Error(
           `Conflicting session override: permissionMode="${p.permissionMode}" does not match autonomyLevel="${p.autonomyLevel}"`,
@@ -461,32 +462,34 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             preservedOtherParty ? { turnInputParty: preservedOtherParty } : undefined,
           );
         } else {
-          const baseObj = p.replace ? {} : (previous ?? {});
-          const { acpAgentId: _droppedAcp, ...baseWithoutAcp } = baseObj;
-          const base = p.acpAgentId === null ? baseWithoutAcp : baseObj;
+          const { permissionMode, autonomyLevel, reasoningEffort, systemPrompt, acpAgentId, ...rest } = (p.replace ? undefined : previous) ?? {};
+          const level = p.autonomyLevel ?? undefined;
           const effectiveMode = p.permissionMode !== undefined
             ? policy.clampPermissionMode(p.permissionMode)
-            : p.autonomyLevel !== undefined
-              ? policy.clampPermissionMode(autonomyLevelToPermissionMode(p.autonomyLevel))
-              : undefined;
-          const effectiveAutonomy = p.autonomyLevel !== undefined
-            ? policy.clampAutonomyLevel(p.autonomyLevel)
-            : p.permissionMode !== undefined
-              ? policy.clampAutonomyLevel(permissionModeToAutonomyLevel(p.permissionMode))
-              : undefined;
+            : level && policy.clampPermissionMode(autonomyLevelToPermissionMode(level));
+          const effectiveAutonomy = level
+            ? policy.clampAutonomyLevel(level)
+            : p.permissionMode && policy.clampAutonomyLevel(permissionModeToAutonomyLevel(p.permissionMode));
+          // null takes away what was chosen before.
+          const chosen = <T,>(asked: T | null | undefined, before: T | undefined): T | undefined => (asked === undefined ? before : asked ?? undefined);
+          const nextMode = p.autonomyLevel === null ? undefined : effectiveMode ?? permissionMode;
+          const nextLevel = p.autonomyLevel === null ? undefined : effectiveAutonomy ?? autonomyLevel;
+          const nextEffort = chosen<string>(p.reasoningEffort, reasoningEffort);
+          const nextPrompt = chosen(p.systemPrompt, systemPrompt);
+          const nextAgent = chosen(p.acpAgentId, acpAgentId);
           const next = {
-            ...base,
+            ...rest,
             ...(preservedOtherParty ? { turnInputParty: preservedOtherParty } : {}),
-            ...(effectiveMode !== undefined ? { permissionMode: effectiveMode } : {}),
-            ...(effectiveAutonomy !== undefined ? { autonomyLevel: effectiveAutonomy } : {}),
-            ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
-            ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
-            ...(typeof p.acpAgentId === 'string' ? { acpAgentId: p.acpAgentId } : {}),
+            ...(nextMode !== undefined ? { permissionMode: nextMode } : {}),
+            ...(nextLevel !== undefined ? { autonomyLevel: nextLevel } : {}),
+            ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : {}),
+            ...(nextPrompt !== undefined ? { systemPrompt: nextPrompt } : {}),
+            ...(nextAgent !== undefined ? { acpAgentId: nextAgent } : {}),
           };
           engine.setSessionOverrides(p.sessionId, Object.keys(next).length > 0 ? next : undefined);
           // Owner explicit permissionMode/autonomyLevel overrides replace the ceiling, except on a
           // channel session, whose ceiling they only intersect downward (never deleting or widening).
-          if ((effectiveMode !== undefined || effectiveAutonomy !== undefined) && !isNonOwnerSession) {
+          if ((effectiveMode !== undefined || p.autonomyLevel === null) && !isNonOwnerSession) {
             deleteSessionCeiling(sink, p.sessionId);
             deletedCeiling = true;
           } else if (isNonOwnerSession) {
@@ -502,7 +505,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
         }
       });
-      return { ok: true, previous: previous ?? null };
+      return { ok: true, previous: previous ?? null, now: engine.getSessionOverrides(p.sessionId) ?? null };
     }),
   });
 
@@ -1184,7 +1187,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     session: SessionRecord,
     message: { readonly content: string; readonly attachments?: readonly AttachmentRecord[] | undefined },
   ) => {
-    if (!message.content.trim()) throw new Error('Message content cannot be empty');
+    if (!/\S/.test(message.content)) throw new Error('Message content cannot be empty');
     await assertSessionTurnDriverAllowed(session, message.content);
     const files = await filesOf({ sessionId: session.id, attachments: message.attachments });
     reclampSessionCeilingForLiveGlobal(sink, engine, policy, session.id);

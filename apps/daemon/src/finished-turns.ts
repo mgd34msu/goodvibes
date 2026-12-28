@@ -26,7 +26,7 @@ export class FinishedTurns {
     sink.subscribe(({ event }) => {
       switch (event.type) {
         case 'turn.started': {
-          const ownTurn = sink.getMessage(event.userMessageId)?.ownTurn;
+          const ownTurn = sink.aboutMessage(event.userMessageId)?.ownTurn;
           if (ownTurn || this.bySession.get(event.sessionId)?.isHeld) this.drop(event.sessionId);
           if (ownTurn?.causes.every(({ result }) => result === 'update')) this.progressTurns.add(event.turnId);
           return;

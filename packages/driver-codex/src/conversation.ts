@@ -189,10 +189,13 @@ export class CodexConversation implements DriverSession {
     this.work = new CodexRunningWork({
       cwd: input.sessionOpts.cwd,
       listTerminals: (params) => this.askAside('thread/backgroundTerminals/list', params),
+      interrupt: (params) => this.server.request('turn/interrupt', params, { timeoutMs: STOP_LIMIT_MS }),
+      endTerminal: (params) => this.server.request('thread/backgroundTerminals/terminate', params, { timeoutMs: STOP_LIMIT_MS }),
       onChange: () => { this.onWorkChanged(); },
       onEnded: (ended) => { this.endedWork.add(ended); },
       onLateResult: (result) => { this.tellLateResult(result); },
       isReplying: () => this.turn !== undefined,
+      isStopping: () => this.turn?.stopping !== undefined,
       isEnding: () => this.isClosed,
       onShellCommand: input.sessionOpts.onShellCommand,
     });
@@ -601,7 +604,14 @@ export class CodexConversation implements DriverSession {
   /** Ends a turn between two of Codex, which must then not begin another. Unless it has: that one goes on. */
   private async endAtGoal(turn: CodexTurn, end: CodexTurnEnd): Promise<void> {
     await this.goal.pause(this.threadId);
+    if (turn.isBetween && turn.stopping) await this.endWorkOf(turn);
     if (turn.isBetween) this.settle(turn, turn.stopping?.as ?? end);
+  }
+
+  /** What a stopped reply has started ends before the reply does, so that nothing of it is shown as still running. */
+  private endWorkOf(turn: CodexTurn): Promise<void> {
+    turn.endingWork ??= this.work.endStartedIn(turn.ids);
+    return turn.endingWork;
   }
 
   /** Codex works for its goal although nobody has sent anything and nobody would see it. */
@@ -643,8 +653,9 @@ export class CodexConversation implements DriverSession {
     const settledWithin = (ms: number): Promise<void> => doneOrAborted(Promise.race([settled, pause(ms)]), limit.signal);
     // It can have been over before, and word of that never came.
     const look = async (): Promise<void> => {
+      if (turn.endingWork) return;
       const stored = await this.storedTurn(turn);
-      if (this.turn === turn && stored && stored['status'] !== 'inProgress') this.endAsStored(turn, stored);
+      if (this.turn === turn && !turn.endingWork && stored && stored['status'] !== 'inProgress') this.endAsStored(turn, stored);
     };
     await doneOrAborted(turn.named, limit.signal);
     const isGoing = (): boolean => this.turn === turn && !limit.signal.aborted;
@@ -892,7 +903,7 @@ export class CodexConversation implements DriverSession {
       else this.noteUsageOutsideTurn(usage);
       return;
     }
-    if (!isOfTurn || turn.isBetween) return;
+    if (!isOfTurn || turn.isBetween || turn.endingWork) return;
     if (method === 'turn/completed') this.onTurnEnd(turn, params);
     else turn.note(method, params);
   }
@@ -905,7 +916,8 @@ export class CodexConversation implements DriverSession {
       return;
     }
     turn.isComplete = ended === 'done' && !this.goal.isActive;
-    this.settle(turn, end);
+    if (turn.stopping && !turn.isComplete) void this.endWorkOf(turn).then(() => { this.settle(turn, end); });
+    else this.settle(turn, end);
   }
 
   private noteUsageOutsideTurn(usage: DriverTurnUsage): void {

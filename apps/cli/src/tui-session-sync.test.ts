@@ -68,6 +68,7 @@ function makeHarnessClient(
 
   const client = {
     getState: () => state,
+    openDrivers: async () => {},
     subscribeEvents: (fn: (env: EventEnvelope) => void) => {
       eventListeners.add(fn);
       return () => { eventListeners.delete(fn); };
@@ -212,16 +213,19 @@ describe('tui session sync', () => {
     expect(hostState.autonomyLevel).toBe('high');
     expect(hostState.modeOverride).toBe('jev-decides');
 
-    // 4. Onboarding Wizard (`/setup`) -> navigate to `safety` topic (index 4), cycle autonomy (`high` -> `max`), Ctrl+S save
+    expect(harness.calls.filter(({ method }) => method === 'autonomy.set').at(-1)?.params).toEqual({ level: 'high', sessionId: sess1.id });
+
+    // 4. Onboarding Wizard (`/setup`): the general level (`low` -> `medium`). The chat keeps the one it was started with and given since.
     const setupPromise = ctrl!.openWorkspaceModal('setup');
     await flushMicrotasks();
     ctrl!.feedInput('\x1b[C\x1b[C\x1b[C\x1b[C'); // 4 right arrows -> safety topic (field 0 = autonomy)
-    ctrl!.feedInput(' '); // cycle autonomy: high -> max
+    ctrl!.feedInput(' ');
     ctrl!.feedInput('\x13'); // Ctrl+S save
     await setupPromise;
     await flushMicrotasks();
-    expect(hostState.autonomyLevel).toBe('max');
-    expect(hostState.modeOverride).toBe('just-vibes');
+    expect(harness.calls.filter(({ method }) => method === 'autonomy.set').at(-1)?.params).toEqual({ level: 'medium' });
+    expect(hostState.autonomyLevel).toBe('high');
+    expect(hostState.modeOverride).toBe('jev-decides');
 
     // 5. Command Palette -> `__modal:sessions` -> switch to `sess-r6-2`
     ctrl!.feedInput('\x0b');

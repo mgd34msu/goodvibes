@@ -99,6 +99,7 @@ function createFakeClient(
   const calls: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = [];
   const fake = {
     getState: () => state,
+    openDrivers: async () => {},
     subscribeEvents: (fn: (env: EventEnvelope) => void) => {
       eventListeners.add(fn);
       return () => { eventListeners.delete(fn); };
@@ -906,7 +907,7 @@ describe('ssh overrides and acp', () => {
     // 5. Setup text field paste
     await ctrl!.openWorkspaceModal('setup');
     ctrl!.feedInput('\x1b[200~-custom\x1b[201~');
-    expect(getModalText()).toContain('native-custom');
+    expect(getModalText()).toContain('GoodVibes-custom');
     ctrl!.feedInput('\x1b');
 
     ctrl!.exit();
@@ -982,7 +983,7 @@ describe('ssh overrides and acp', () => {
 
     await ctrl!.openWorkspaceModal('setup');
     const callsBeforeInvalid = calls.length;
-    // Type invalid suffix onto 'driver' ('native' -> 'nativeZZZ') and hit Ctrl+S
+    // Type invalid suffix onto 'driver' ('GoodVibes' -> 'GoodVibesZZZ') and hit Ctrl+S
     ctrl!.feedInput('ZZZ');
     ctrl!.feedInput('\x13'); // Ctrl+S
     await flushMicrotasks();
@@ -990,10 +991,10 @@ describe('ssh overrides and acp', () => {
     // Must NOT have called session.update, must stay open, and must display validation error!
     expect(calls.slice(callsBeforeInvalid).some((c) => c.method === 'session.update')).toBe(false);
     expect(getScreenText()).toContain('✦ Setup');
-    expect(getScreenText()).toContain('There is no program "nativeZZZ"');
+    expect(getScreenText()).toContain('There is no program "GoodVibesZZZ"');
 
     // Fix driver back to a valid driver ('codex') via backspace + typing, then trigger RPC failure
-    for (let i = 0; i < 9; i += 1) ctrl!.feedInput('\x7f');
+    for (let i = 0; i < 'GoodVibesZZZ'.length; i += 1) ctrl!.feedInput('\x7f');
     ctrl!.feedInput('codex');
     failSessionUpdate = true;
     ctrl!.feedInput('\x13'); // Ctrl+S

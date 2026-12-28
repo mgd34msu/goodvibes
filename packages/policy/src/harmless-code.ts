@@ -4,6 +4,7 @@
  */
 
 import { basename } from 'node:path';
+import { readStringLiteral } from './inline-code-inspection.ts';
 import { pathRunsByItself } from './run-by-itself.ts';
 import { parseCommandASTBounded, type CommandNode, type ShellNode } from './shell-ast/parser.ts';
 import { onlyShows, wordsIn } from './shell-ast/where-output-goes.ts';
@@ -13,13 +14,45 @@ import type { ShellWord } from './shell-ast/word-parser.ts';
 const ORDINARY_RE = /^(?:cat|cd|cp|diff|echo|[ef]?grep|git|head|ls|mkdir|mv|printf|pwd|rg|set|sort|tail|true|wc)$/;
 
 /** With one of these, Python can run a program, delete a whole folder, or do something by a name that isn't written there. */
-const PYTHON_ACTS_RE = /\b(?:system|popen|subprocess|exec\w*|p?spawn\w*|eval|compile|getattr|globals|locals|vars|importlib|imp|ctypes|cffi|pty|pexpect|runpy|code|multiprocessing|asyncio|startfile|rmtree|sh|plumbum|fabric|paramiko)\s*[.(,]|\bimport\s+(?:subprocess|ctypes|pty|sh|importlib|runpy|multiprocessing|asyncio)\b|\bfrom\s+(?:os|subprocess|shutil|pty|asyncio|importlib)\s+import\b|__(?!(?:name|file|init|main)__)\w+/;
+const PYTHON_ACTS_RE = /\b(?:system|popen|exec\w*|(?:posix_|p)?spawn\w*|eval|compile|getattr|globals|locals|vars|startfile|rmtree)\s*[.(,]|\bfrom\s+(?:os|shutil)\s+import\b|__(?!(?:name|file|init|main)__)\w+/;
+/** The same names outside of texts, where they can also be given another name first: `run = os.system`. */
+const PYTHON_ACTS_BY_NAME_RE = /\b(?:system|popen|exec\w*|(?:posix_|p)?spawn\w*|eval|getattr|globals|locals|vars|startfile|rmtree|modules)\b/;
+const PYTHON_IMPORT_RE = /(?:^|[;:\n])\s*(?:from\s+([\w.]+)\s+import\b|import\s+([^;\n]+))/g;
+/** The modules of Python that only work with files and texts. `os` and `shutil` do more, but only by the names above. */
+const HARMLESS_PYTHON_RE =
+  /^(?:argparse|base64|binascii|bisect|calendar|collections|colorsys|configparser|copy|csv|dataclasses|datetime|decimal|difflib|enum|errno|filecmp|fileinput|fnmatch|fractions|functools|glob|gzip|hashlib|heapq|html|io|itertools|json|locale|math|os|pathlib|pprint|random|re|secrets|shutil|statistics|stat|string|struct|sys|tarfile|tempfile|textwrap|time|tokenize|tomllib|typing|unicodedata|urllib|uuid|xml|zipfile|zlib|__future__)(?:\.|$)/;
 const SCRIPT_ACTS_RE = /child_process|worker_threads|cluster|\bBun\b|\bDeno\b|\beval\b|\bFunction\b|constructor|\bimport\s*\(|\bprocess\s*(?:\[|\.\s*(?:binding|dlopen|mainModule|getBuiltinModule))|\bglobalThis\s*\[|\b(?:module|createRequire)\b|\brm(?:Sync)?\s*\(|\brmdir\w*/;
 /** The modules that only work with files and texts. */
 const HARMLESS_MODULE_RE = /^(?:node:)?(?:assert|buffer|crypto|events|fs|fs\/promises|os|path|readline|string_decoder|url|util)$/;
 
+/** Python code without its texts and comments. */
+function withoutTexts(code: string): string {
+  const next = /[#'"]/g;
+  let outside = '';
+  let from = 0;
+  for (let found = next.exec(code); found; found = next.exec(code)) {
+    const { index } = found;
+    // A text that never ends is no text, and all behind it counts.
+    const lineEnd = code.indexOf('\n', index);
+    const end = found[0] === '#' ? (lineEnd < 0 ? code.length : lineEnd) : readStringLiteral(code, index)?.endIndex;
+    if (end === undefined) continue;
+    outside += `${code.slice(from, index)} `;
+    from = end;
+    next.lastIndex = end;
+  }
+  return outside + code.slice(from);
+}
+
+function canPythonAct(code: string): boolean {
+  if (PYTHON_ACTS_RE.test(code)) return true;
+  const outside = withoutTexts(code);
+  if (PYTHON_ACTS_BY_NAME_RE.test(outside)) return true;
+  const imported = [...outside.matchAll(PYTHON_IMPORT_RE)].flatMap(([, from, list = '']) => (from === undefined ? list.split(',') : [from]));
+  return !imported.every((name) => HARMLESS_PYTHON_RE.test(name.trim().split(/\s/, 1)[0]!));
+}
+
 function isHarmless(code: string, isPython: boolean): boolean {
-  if (/\/dev\/(?!null|std|tty)/.test(code) || (isPython ? PYTHON_ACTS_RE : SCRIPT_ACTS_RE).test(code)) return false;
+  if (/\/dev\/(?!null|std|tty)/.test(code) || (isPython ? canPythonAct(code) : SCRIPT_ACTS_RE.test(code))) return false;
   if (!isPython) {
     const named = [...code.matchAll(/\brequire\b\s*(?:\(\s*(['"])([^'"]*)\1\s*\))?|\bfrom\s*(['"])([^'"]*)\3|\bimport\s*(['"])([^'"]*)\5/g)];
     if (!named.every((found) => HARMLESS_MODULE_RE.test(found[2] ?? found[4] ?? found[6] ?? ''))) return false;

@@ -3,11 +3,12 @@
  * files go as if they had been attached.
  */
 import { lstatSync } from 'node:fs';
-import { fileAttached, fileInMessage, fileLeftOut, mentionsIn, NAMED_FILE, sentParts, type AttachmentRecord } from '@goodvibes/contracts';
-import { Pace } from '@goodvibes/sandbox';
+import { eachMention, fileAttached, fileInMessage, fileLeftOut, NAMED_FILE, sentParts, type AttachmentRecord } from '@goodvibes/contracts';
+import { doInSteps, Pace } from '@goodvibes/sandbox';
 import {
   asAttachment,
   attachedAs,
+  countTokens,
   findNamedFile,
   isSensitiveByOtherName,
   isSensitiveWorkspaceFilePath,
@@ -86,7 +87,7 @@ export async function withMentionedFiles(
   const files = new Map<string, NamedFile & { readonly name: string }>();
   const missing = new Map<string, string>();
   const pace = new Pace();
-  for (const names of mentionsIn(text)) {
+  for (const { names } of eachMention(text)) {
     let why: readonly [name: string, why: string] | undefined;
     for (const name of names) {
       if (pace.isDue()) await pace.rest();
@@ -127,7 +128,7 @@ export async function withMentionedFiles(
   const all = texts.length === 0 ? 0 : await roomFor(texts.reduce((bytes, { size }) => bytes + size, 0));
   // Attached files that are not to be looked at take the other half with their texts.
   const forTexts = isOwnAgent && attachments.some((file) => !isPictureOrPdf(file)) ? all / 2 : all;
-  const room = Math.max(forTexts / 2, forTexts - tokensOfText(message.content));
+  const room = texts.length === 0 ? 0 : Math.max(forTexts / 2, forTexts - await doInSteps(countTokens(message.content)));
   const shares = sharesOf(texts.map(({ size }) => size), room * CHARS_PER_TOKEN);
   const read: (FileText | string)[] = [];
   for (const [i, file] of texts.entries()) read.push(await readFrom(file, shares[i]!));

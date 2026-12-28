@@ -340,13 +340,28 @@ export async function listChangedFiles(call: Call, cwd: string): Promise<string>
   ].join('\n');
 }
 
+/** Two branches: what was changed on `targetRef` since it left `baseRef`. */
+export interface BranchPair {
+  readonly baseRef: string;
+  readonly targetRef: string;
+}
+
+/** The files that were changed on a branch and not on the other one. */
+export async function loadBranchChanges(call: Call, cwd: string, branches: BranchPair): Promise<ChangedFileEntry[]> {
+  const changes = await call<GitChanges>('git.diff', { cwd, ...branches });
+  return readChangedFiles(changes.diff ?? '', [], 'head', changes);
+}
+
 /** One file whose lines did not all fit in with those of the other files. */
-export async function loadCutFile(call: Call, cwd: string, scope: ChangesViewScope, file: ChangedFileEntry): Promise<ChangedFileEntry> {
+export async function loadCutFile(call: Call, cwd: string, among: ChangesViewScope | BranchPair, file: ChangedFileEntry): Promise<ChangedFileEntry> {
   const { isCut: _isCut, ...whole } = file;
   const changes = await call<GitChanges>('git.diff', {
-    cwd, mode: MODES[scope], newFiles: true, filePath: file.path, ...(file.oldPath ? { oldPath: file.oldPath } : {}),
+    cwd,
+    ...(typeof among === 'string' ? { mode: MODES[among], newFiles: true } : among),
+    filePath: file.path,
+    ...(file.oldPath ? { oldPath: file.oldPath } : {}),
   });
-  const loaded = readChangedFiles(changes.diff ?? '', [], scope, changes).find((f) => f.path === file.path);
+  const loaded = readChangedFiles(changes.diff ?? '', [], typeof among === 'string' ? among : 'head', changes).find((f) => f.path === file.path);
   if (!loaded?.hunks) return { ...whole, ...(loaded?.noLines ? { noLines: loaded.noLines } : {}), ...(loaded?.what ? { what: loaded.what } : {}) };
   const missing = loaded.added + loaded.removed - loaded.hunks.filter((line) => /^[+-]/.test(line)).length;
   return {

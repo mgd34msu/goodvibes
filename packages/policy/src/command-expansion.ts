@@ -584,7 +584,7 @@ const SENSITIVE_GLOB_SINGLE_SEGMENTS: readonly string[] = [
   '.password-store', '.yarnrc', '.yarnrc.yml', 'goodvibes.db', 'decisions.db', 'daemon.json', 'secrets.enc', 'secrets.key', 'backups',
 ];
 const SENSITIVE_WITHOUT_DOT = SENSITIVE_GLOB_SINGLE_SEGMENTS.filter((name) => !name.startsWith('.'));
-const SENSITIVE_GLOB_SEGMENT_PAIRS:readonly (readonly string[])[] = [
+const SENSITIVE_GLOB_SEGMENT_PAIRS: readonly (readonly string[])[] = [
   ['.git', 'hooks'],
   ['.git', 'config'],
   ['.config', 'git', 'config'],

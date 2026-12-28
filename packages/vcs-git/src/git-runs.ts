@@ -483,7 +483,7 @@ async function runGitOnce(
   try {
     res = await (!settings ? runAsItIs(run, args, needs)
       : keeper === 'box' || keeper === 'project' ? runInBox(run, settings, keeper === 'box' ? needs ?? READS : undefined)
-      : runInSandbox(run, settings, keeper === 'policy'));
+      : runInSandbox(run, settings, keeper === 'policy', commandIn(args)[0], needs));
     if (!res.ok) {
       said = filters.contents?.failure();
       res = { ...res, stderr: signInTo ? explainSignIn(safeCwd, res.stderr, filters.signIn, repository.ways) : explainFilters(safeCwd, res.stderr, repository, filters.reasons?.()) };
@@ -646,7 +646,12 @@ function removeEmpty(path: string, name: string): void {
   }
 }
 
-async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean): Promise<GitExecResult> {
+/** These only change the index and the commits, as long as nothing else runs with them. */
+const LEAVES_FILES: ReadonlySet<string> = new Set(['add', 'commit']);
+/** These look for new files. */
+const LISTS_FILES: ReadonlySet<string> = new Set(['add', 'ls-files', 'status']);
+
+async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean, command: string, needs: Needs | undefined): Promise<GitExecResult> {
   const { safeCwd, options, allowed, hardenedArgs, hardenedEnv, filters, elsewhere, links, repository: { layout, files } } = run;
   const { filesWorktree, hookRun, input, signal } = options;
   const { gitDir, commonDir = gitDir, worktreeRoot } = layout;
@@ -657,6 +662,10 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
   for (const path of [safeCwd, worktreeRoot, filesWorktree, gitDir, commonDir]) if (path !== undefined && existsSync(path) && realpathSync(path) !== path) throw leadsElsewhere(path);
   const { reads, writes, ownReads, ownWrites } = placesOf(options, settings, filters, isPolicy ? 'policy' : 'commands');
   const top = worktreeRoot ?? gitDir;
+  const makesNoFiles = needs !== undefined || LEAVES_FILES.has(command);
+  // With Landlock alone, Git lists and changes what lies right beside something closed only with the help that commands get.
+  const isBesideClosed = isPolicy && (!makesNoFiles || LISTS_FILES.has(command)) && !canGitWriteInSandbox()
+    && closedPlaces().some((place) => isPathAtOrInside(place, filesWorktree ?? top ?? safeCwd));
   // With something closed in it, a folder is only shown to a program that starts in it. For a new worktree, Git needs no more of it than `.git`.
   const isOutOfSight = (folder: string | undefined): folder is string =>
     folder !== undefined && !isPathAtOrInside(folder, sandboxCwd) && closedPlaces().some((place) => isPathAtOrInside(place, folder));
@@ -706,7 +715,7 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
       stderr: 'pipe',
       sandboxPolicy: 'contain',
       boundary: isContainmentRequired(options) ? 'required' : 'host-allowed',
-      noOtherPrograms: !isPolicy || !(filters.active || hookRun || programs),
+      noOtherPrograms: !isPolicy || !(filters.active || hookRun || programs || isBesideClosed),
       sessionFolder,
       forGit,
       around: start,

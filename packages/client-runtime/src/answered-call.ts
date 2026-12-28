@@ -171,6 +171,7 @@ export async function callUntilAnswered(
   };
   let work: WorkSeen = 'not known';
   let awaits: string | undefined;
+  let isAsking = false;
   /** The person stopped the call, and the service was told. How the call ends then is still waited for. */
   let isStopping = false;
   let isListed = false;
@@ -214,7 +215,8 @@ export async function callUntilAnswered(
     onMoved();
     unseenMs = stopwatch();
     if (awaits !== fate.awaits) options.onAwaited?.(fate.awaits);
-    ({ awaits } = fate);
+    if (isAsking !== (fate.isAsking ?? false)) options.onAsking?.(!isAsking);
+    ({ awaits, isAsking = false } = fate);
     if (isSoon && (awaits === undefined || options.onAwaited)) return;
     options.onRunning?.();
     showWaiting(fate.canStop ? 'can stop' : 'goes on');
@@ -316,7 +318,7 @@ export async function callUntilAnswered(
     answer.catch(() => {});
     /** How often in a row the call had ended without anything of its answer coming in. */
     let absences = 0;
-    let lookAfterMs = options.onRunning ? LOOK_SOON_MS : LOOK_AFTER_MS;
+    let lookAfterMs = options.onRunning || options.onAsking ? LOOK_SOON_MS : LOOK_AFTER_MS;
     if (connection !== null && !options.onRunning && (options.onAwaited || !options.isShown)) {
       const first = await within(answer, LOOK_SOON_MS);
       if (first !== LATER) return first.result;
@@ -337,12 +339,13 @@ export async function callUntilAnswered(
         showWaiting('not known');
         continue;
       }
-      lookAfterMs = LOOK_AFTER_MS;
+      lookAfterMs = options.onAsking ? LOOK_SOON_MS : LOOK_AFTER_MS;
       if (!canTell) continue;
       const pieces = line.larger()?.pieces;
       let fate: CallFate | null | undefined;
       try {
-        const next = await Promise.race([answer, ask({ ...question, waitMs: 0 })]);
+        // Whoever wants to hear of a question there hears of it at once: the service answers as soon as there is one
+        const next = await Promise.race([answer, options.onAsking ? askForEnd() : ask({ ...question, waitMs: 0 })]);
         if (next && 'result' in next) return next.result;
         fate = next;
       } catch (err) {

@@ -271,6 +271,7 @@ export type WorkspaceModalKind =
   | 'cluster'
   | 'forges'
   | 'jira'
+  | 'linear'
   | 'board'
   | 'proposals'
   | 'triggers'

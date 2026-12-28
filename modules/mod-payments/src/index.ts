@@ -2032,7 +2032,7 @@ export function createPaymentsModule(
 
       ctx.registerTool?.({
         name: 'payments_profiles_list',
-        description: 'List the user\'s cards: label, brand, last four digits, expiry date, spending limit, and whether the number (hasStoredCard) and the CVV (hasSecurityCode) are stored. Without the number nothing can be bought with a card; without the CVV only in shops that don\'t ask for one. The user enters both in the Personal screen, under Payments.',
+        description: 'List the user\'s cards: label, brand, last four digits, expiry date, spending limit, and whether the number (hasStoredCard) and the CVV (hasSecurityCode) are stored. Without the number nothing can be bought with a card; without the CVV only in shops that don\'t ask for one. The user enters both in the web app under Personal, Payments or in the terminal app under Purchases in the menu, Cards.',
         riskClass: 'read',
         inputSchema: z.object({}),
         activityLabel: () => 'Listing the cards',

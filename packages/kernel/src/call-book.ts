@@ -99,6 +99,12 @@ interface CallUnderWay {
   readonly outcome: Promise<RpcOutcome>;
   /** The client is told of its end and asks for the answer then. Until that it stays here, however large its answer is. */
   isFetched: boolean;
+  /** It waits for an answer of the user here. */
+  isAsking: boolean;
+  /** What the client was told of that last. */
+  isToldToAsk: boolean;
+  /** Ends when that is no longer so, or is so. */
+  change: PromiseWithResolvers<undefined>;
 }
 
 interface EndedCall {
@@ -126,7 +132,14 @@ export class CallBook {
     const id = `${scope}\0${callId}`;
     const known = this.running.get(id)?.outcome ?? this.ended.get(id)?.outcome;
     if (known) return Promise.resolve(known);
-    const underWay: CallUnderWay = { call, outcome: underWork.run(call, () => work(call)), isFetched: false };
+    const underWay: CallUnderWay = {
+      call,
+      outcome: underWork.run(call, () => work(call)),
+      isFetched: false,
+      isAsking: false,
+      isToldToAsk: false,
+      change: Promise.withResolvers(),
+    };
     this.running.set(id, underWay);
     const end = (result: RpcOutcome | undefined): void => {
       call.goesThrough();
@@ -147,16 +160,29 @@ export class CallBook {
     return true;
   }
 
-  /** What became of a call. Waits for its end up to `waitMs`. */
+  tellAsking(scope: string, callId: string, isAsking: boolean): void {
+    const underWay = this.running.get(`${scope}\0${callId}`);
+    if (!underWay || underWay.isAsking === isAsking) return;
+    underWay.isAsking = isAsking;
+    underWay.change.resolve(undefined);
+    underWay.change = Promise.withResolvers();
+  }
+
+  /** What became of a call. Waits for its end up to `waitMs`, or until it asks the user something or has its answer. */
   async follow(scope: string, callId: string, method: MethodCalled | undefined, waitMs: number): Promise<CallFate> {
     const id = `${scope}\0${callId}`;
     const running = this.running.get(id);
     if (running) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const later = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), waitMs); });
-      const outcome = await Promise.race([running.outcome, later]);
+      const isNews = running.isAsking !== running.isToldToAsk;
+      const outcome = await Promise.race([running.outcome, isNews ? undefined : running.change.promise, later]);
       clearTimeout(timer);
-      if (!outcome) return { state: 'running', canStop: running.call.canStop, awaits: running.call.awaits };
+      if (!outcome) {
+        const { call, isAsking } = running;
+        running.isToldToAsk = isAsking;
+        return { state: 'running', canStop: call.canStop, awaits: call.awaits, ...(isAsking ? { isAsking } : {}) };
+      }
       this.running.delete(id);
       return { state: 'done', outcome };
     }

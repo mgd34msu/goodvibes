@@ -769,7 +769,7 @@ export class ClusterJobLeaseManager {
   takesUpAgain: ((lease: JobLeaseRecord) => boolean) | undefined;
   /** The name of one of the user's machines. */
   labelOf: (nodeId: string) => string = (nodeId) => nodeId;
-  /** Gets what arrives in parts and isn't handled here: what a job begins with, and the texts it goes on from. */
+  /** Gets what arrives in parts and isn't handled here: what a job begins with, the texts it goes on from, and memories. */
   onLongFrame: ((senderId: string, frame: MeshExecutionFrame) => void) | undefined;
 
   constructor(
@@ -1459,6 +1459,15 @@ export class ClusterJobLeaseManager {
     }
   }
 
+  /** Sends something that has time, one after the other of its kind. Replies, Stop and signs of life get past it. */
+  sendBeside(group: FrameSender, frame: MeshExecutionFrame, nodeId: string): void {
+    try {
+      this.longFrames.send(group, frame, nodeId, { jobId: frame.kind, hasTime: true });
+    } catch (err) {
+      throw new Error(this.refusal(nodeId, err));
+    }
+  }
+
   /** Whether that machine takes messages of any length; undefined until it has said so. */
   takesParts(nodeId: string): boolean | undefined {
     return this.longFrames.takesParts(nodeId);
@@ -1568,7 +1577,7 @@ export class ClusterJobLeaseManager {
       }
     }
     this.longFrames.receive(group, senderId, part, (frame) => {
-      if (frame.kind === 'job.claim' || frame.kind === 'session.delta') this.onLongFrame?.(senderId, frame);
+      if (frame.kind === 'job.claim' || frame.kind === 'session.delta' || frame.kind === 'memory.delta') this.onLongFrame?.(senderId, frame);
       else this.dispatchInboundFrame(group, senderId, frame);
     });
   }

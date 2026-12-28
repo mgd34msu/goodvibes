@@ -198,7 +198,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.4.0',
     kind: 'tool-pack',
     description: 'Web links you keep, with notes and tags; the agent sees them without sign-in data',
-    capabilities: ['bookmarks.save', 'bookmarks.list', 'bookmarks.search', 'bookmarks.delete'],
+    capabilities: ['bookmarks.save', 'bookmarks.update', 'bookmarks.list', 'bookmarks.search', 'bookmarks.delete'],
   },
   'mod-checkins': {
     id: 'mod-checkins',

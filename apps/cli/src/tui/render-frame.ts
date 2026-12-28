@@ -4,7 +4,7 @@ import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, NOTHING_S
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
 import { copiedHomeNotice } from '../copied-home.ts';
-import { hasCommand } from '../limited-rights.ts';
+import { hasCommand, opensHere } from '../limited-rights.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
 import { closedMatches } from './closed-matches.ts';
@@ -631,6 +631,7 @@ function buildWorkspaceModalLayerUncached(
       rows,
       sessions: shownSessions(wm),
       screens: screenRows(wm),
+      canImport: opensHere(s.client.getState().rights, s.deps.sshActive === true, 'import'),
       archivedCount: archivedToShow(wm),
       isArchive: wm.isArchive,
       count: sessionsCount(wm),

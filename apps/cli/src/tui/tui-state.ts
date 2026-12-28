@@ -138,6 +138,7 @@ import type {
   ProviderOAuthModalState,
   ProgramSignInView,
   ResourceInspectorItem,
+  ChatScreen,
   SessionModalEntry,
   SettingsModalEntry,
   SubscriptionAuthKind,
@@ -396,6 +397,8 @@ export type ActiveWorkspaceModal =
       sessions: SessionModalEntry[];
       /** The archived ones are shown instead of the others. */
       isArchive?: boolean | undefined;
+      /** What the rows above the chats lead to. */
+      screens: readonly ChatScreen[];
       query: string;
       selectedIndex: number;
       /** The chats whose messages hold the words of the search. */

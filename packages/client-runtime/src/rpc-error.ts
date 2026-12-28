@@ -80,6 +80,8 @@ export interface GoodVibesRpcCallOptions {
   readonly isShown?: boolean | undefined;
   /** The service says that it works on the call. It is asked when the answer isn't there after a second. */
   readonly onRunning?: (() => void) | undefined;
+  /** Whether a workflow step waits for an answer of the user on the computer that does it, each time that changes. */
+  readonly onAsking?: ((isAsking: boolean) => void) | undefined;
   /**
    * What the person has to do so that the answer comes, such as to unlock 1Password, and nothing once that is done. For a
    * caller that says so where the answer will stand. For any other it stands among `state.waitingCalls` as soon as it is known.

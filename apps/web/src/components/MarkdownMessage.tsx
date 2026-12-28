@@ -3,12 +3,12 @@ import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform 
 import remarkGfm from 'remark-gfm';
 import { Image as ImageIcon } from 'lucide-react';
 import { codeFence, endsCode, type CodeFence } from '@goodvibes/contracts/code-fence';
-import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import { LateParts, type LatePart } from '../lib/late-parts.tsx';
 import { markdownParts, withDefinitions, type MarkdownPart, type MarkdownParts } from '../lib/markdown-parts.ts';
 import { withoutNames } from '../lib/named-files.ts';
 import { CODE_LINE_PX, HighlightedCodeBlock } from '../lib/syntax.tsx';
+import { WebLink } from './WebLink.tsx';
 
 const SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/=\s]+$/i;
 const SAFE_ATTACHMENT_IMAGE_MIME_RE = /^image\/(?:png|jpeg|jpg|gif|webp|avif|bmp)$/i;
@@ -88,8 +88,8 @@ export function classifyMarkdownImageSource(
  * Strictly allowlist `<a href>` targets in rendered Markdown:
  * ONLY clean `http:` / `https:` URLs with a hostname and no embedded credentials.
  * Rejects `javascript:`, `data:`, `vbscript:`, `file:`, `mailto:`, `tel:`,
- * `#pair=...` fragments, relative paths, and `//` protocol-relative URLs so
- * middle-click or "Open link in new tab" can never bypass `openExternalUrl`.
+ * `#pair=...` fragments, relative paths, and `//` protocol-relative URLs, however
+ * the link is opened.
  */
 export function sanitizeMarkdownHref(rawHref: string | undefined): string | null {
   if (typeof rawHref !== 'string') return null;
@@ -228,19 +228,7 @@ const MARKDOWN_COMPONENTS: Components = {
         </span>
       );
     }
-    return (
-      <a
-        href={safeHref}
-        target="_blank"
-        rel="noopener noreferrer"
-        onClick={(e) => {
-          e.preventDefault();
-          void openExternalUrl(safeHref);
-        }}
-      >
-        {children}
-      </a>
-    );
+    return <WebLink href={safeHref}>{children}</WebLink>;
   },
   img({ src, alt }) {
     return <MarkdownImage src={typeof src === 'string' ? src : undefined} alt={alt} />;

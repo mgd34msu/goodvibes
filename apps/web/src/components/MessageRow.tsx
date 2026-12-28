@@ -462,7 +462,8 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
       })}
 
       {editingText !== undefined ? (
-        <div className="gv-dest-stack" style={{ marginTop: 6 }}>
+        // The bubble is as wide as what is in it, and that is not to be the text while it is typed
+        <div className="gv-dest-stack" style={{ marginTop: 6, width: 620, maxWidth: '100%' }}>
           <textarea
             data-kept
             className="gv-input"

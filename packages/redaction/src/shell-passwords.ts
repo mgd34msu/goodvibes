@@ -1,9 +1,13 @@
 import { isSecretContent, nameStrength, type NameStrength } from './credential-names.ts';
 import { givenPasswords, isNoPassword, namingProgram, OPTIONS_BY_PROGRAM, programName, standsForValue, strengthOfOption, type PasswordOptions } from './password-options.ts';
+import {
+  hideRead, isPipedProgram, linesOf, LOGIN_OUTPUT, NOTHING_WRITTEN, once, passwordsReadBy, placeholderOf, READS_PASSWORD_RE, TAKES_FILE_RE, UNCLEAR_OUTPUT, WHOLE_OUTPUT, writtenBy,
+  type ReadPassword, type Written,
+} from './piped-passwords.ts';
 import { isEmptyContent } from './references.ts';
 import { startsSentence } from './sentences.ts';
 import { isKnownStarter, startedPrograms, SHELLS, TAKES_COMMAND, type StartedProgram } from './started-programs.ts';
-import { CODE, ShellReader, SourceText, type Command, type CommandList, type Word } from './shell-words.ts';
+import { CODE, ShellReader, SourceText, type Command, type CommandList, type RunningPart, type Word } from './shell-words.ts';
 import type { Interval, RedactionSpan } from './spans.ts';
 
 /**
@@ -13,7 +17,7 @@ import type { Interval, RedactionSpan } from './spans.ts';
 
 const textOf = (word: Word): string => word.value.text;
 
-const isKnownProgram = (name: string): boolean => isKnownStarter(name) || OPTIONS_BY_PROGRAM.has(name);
+const isKnownProgram = (name: string): boolean => isKnownStarter(name) || OPTIONS_BY_PROGRAM.has(name) || isPipedProgram(name);
 
 /** The words that are commands themselves: `mysql -psecret` in `bash -c 'mysql -psecret'`. */
 function commandTexts(words: readonly Word[], programs: readonly StartedProgram[]): ReadonlySet<Word> {
@@ -74,6 +78,19 @@ function placeOf(word: Word, start: number, end: number): Interval {
   return { start: first.from === start ? outside.start : inside.start, end: last.to === end ? outside.end : inside.end };
 }
 
+function runsBetween(runs: readonly RunningPart[], from: number, to: number): readonly RunningPart[] {
+  let lo = 0;
+  let hi = runs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (runs[mid]!.at < from) lo = mid + 1;
+    else hi = mid;
+  }
+  let end = lo;
+  while (end < runs.length && runs[end]!.at < to) end += 1;
+  return runs.slice(lo, end);
+}
+
 /** The parts of a word that stand in quotes, each with all of them that follow each other: `'it'\''s'`. */
 function* quotedParts({ value, segments }: Word): Generator<SourceText> {
   const { text } = value;
@@ -83,7 +100,8 @@ function* quotedParts({ value, segments }: Word): Generator<SourceText> {
     const { from } = segments[i]!;
     while (goesOn(i + 1)) i += 1;
     const { to } = segments[i]!;
-    yield new SourceText(text.slice(from, to), [{ at: 0, start: from, end: to, isExact: true }], value);
+    const runs = runsBetween(value.runs, from, to).map(({ at, lists }) => ({ at: at - from, lists }));
+    yield new SourceText(text.slice(from, to), [{ at: 0, start: from, end: to, isExact: true }], value, runs);
   }
 }
 
@@ -94,7 +112,7 @@ function isLikeCommand({ value, segments }: Word, name: string, before: Word | u
 }
 
 /** Only in such a text a password can be given to a program. */
-const mayBeCommand = (text: string): boolean => /\s/.test(text) && /\s-|[|<`]|\$\(/.test(text);
+const mayBeCommand = (text: string): boolean => /\s/.test(text) && (/\s-|[|<`]|\$\(/.test(text) || text.includes(CODE));
 /** More than quotes in quotes can hold. */
 const MAX_TEXTS_IN_TEXTS = 40;
 
@@ -121,45 +139,100 @@ class PasswordFinder {
   /** `found`: where passwords begin that were found already, of which the rest is still looked for. */
   constructor(private readonly outSpans: RedactionSpan[], private readonly found: ReadonlySet<number> = new Set()) {}
 
-  readText(source: SourceText, place: Place): void {
-    if (place.depth > MAX_TEXTS_IN_TEXTS) return;
-    this.readList(new ShellReader(source, { isSure: place.isSure, depth: place.depth }).readAll(), place);
+  /** What the commands in `$(...)` write, and which of them write a password. */
+  private readonly outputs = new Map<CommandList, Written>();
+  private readonly wanted: { readonly list: CommandList; readonly read: ReadPassword }[] = [];
+  private readonly wasHidden = new Map<Written, Set<ReadPassword['find']>>();
+  /** What `xargs` puts in place of what. */
+  private fromInput: { readonly placeholder: string | undefined; readonly input: Written } | undefined;
+
+  /** Reads the commands in a text that are given `input`, and says what they write. */
+  readText(source: SourceText, place: Place, input: Written = NOTHING_WRITTEN): Written {
+    if (place.depth > MAX_TEXTS_IN_TEXTS) return NOTHING_WRITTEN;
+    return this.readList(new ShellReader(source, { isSure: place.isSure, depth: place.depth }).readAll(), place, input);
   }
 
-  readList(list: CommandList, place: Place): void {
+  readList(list: CommandList, place: Place, input: Written = NOTHING_WRITTEN): Written {
+    const outputs: Written[] = [];
     for (const pipeline of list) {
-      for (const command of pipeline) this.readCommand(command, place);
+      let written = input;
+      for (const command of pipeline) written = this.readCommand(command, place, written);
+      if (written !== NOTHING_WRITTEN) outputs.push(written);
+    }
+    if (outputs.length < 2) return outputs[0] ?? NOTHING_WRITTEN;
+    return once(() => outputs.flatMap((output) => output()));
+  }
+
+  /** When everything is read: hides what is written in place of a password. */
+  finish(): void {
+    for (let next = this.wanted.pop(); next !== undefined; next = this.wanted.pop()) {
+      const output = this.outputs.get(next.list);
+      if (output !== undefined) this.hideWritten(output, [next.read]);
     }
   }
 
-  private readCommand(command: Command, place: Place): void {
-    const { words, inner, input, inputList } = command;
+  private hideWritten(written: Written, reads: readonly ReadPassword[]): void {
+    let hidden = this.wasHidden.get(written);
+    if (hidden === undefined) this.wasHidden.set(written, (hidden = new Set()));
+    const more = reads.filter(({ find }) => !hidden.has(find));
+    for (const { find, isFirst, isUnclear } of more) if (!isFirst && !isUnclear) hidden.add(find);
+    hideRead(written, more, (word, from, to) => this.hide(word, from, to));
+  }
+
+  private readCommand(command: Command, place: Place, piped: Written): Written {
+    const { words: all, inner, input: given, inputList } = command;
+    // In a text something may stand in front of a command: `ran echo ...`
+    const words = place.isSure ? all : all.slice(Math.max(0, all.findIndex((word) => isKnownProgram(programName(textOf(word))))));
     const programs = startedPrograms(words, isKnownProgram);
     const commands = commandTexts(words, programs);
-    const last = words.at(-1);
+    const last = all.at(-1);
     if (place.isSure && last !== undefined) this.running.ends.push(last.value.parent!.inWhole(last.start, last.end).end);
-    if (!searches(words, programs)) this.readOptions(words, place);
-    for (const word of words) this.readInWord(word, place, commands.has(word));
-    if (inner !== undefined) this.readList(inner, place);
-    if (inputList !== undefined) this.readList(inputList, place);
-    if (input !== undefined) this.readInput(input, place, takesCommands(words, programs));
+    let input = piped;
+    if (given !== undefined) input = once(() => linesOf(given));
+    else if (inputList !== undefined) input = this.readList(inputList, place);
+    else if (command.readsFile === true) input = NOTHING_WRITTEN;
+    if (!searches(words, programs)) {
+      if (input !== NOTHING_WRITTEN) {
+        this.hideWritten(input, passwordsReadBy(words, programs));
+        const xargs = programs.find(({ name }) => name === 'xargs');
+        if (xargs !== undefined) this.fromInput = { placeholder: placeholderOf(words.slice(xargs.at + 1)), input };
+      }
+      this.readOptions(all, place);
+      this.fromInput = undefined;
+    }
+    const outputs = all.map((word) => this.readInWord(word, place, commands.has(word), input)).filter((output) => output !== NOTHING_WRITTEN);
+    if (given !== undefined) this.readInput(given, place, takesCommands(words, programs));
+    if (inner !== undefined) outputs.push(this.readList(inner, place, input));
+    else if (outputs.length === 0) outputs.push(writtenBy(words, programs, input));
+    if (command.writesElsewhere === true) return NOTHING_WRITTEN;
+    return outputs.length === 1 ? outputs[0]! : once(() => outputs.flatMap((output) => output()));
   }
 
   private readRunning(word: Word, place: Place): void {
-    if (place.isSure) for (const at of word.runsAt) this.running.starts.push(word.value.inWhole(at, at + 1).start);
-    for (const list of word.lists) this.readList(list, { ...place, readsOptions: true });
+    for (const { at, lists } of word.runs) {
+      // Read already, when the word stands in another one
+      if (lists.some((list) => this.outputs.has(list))) continue;
+      if (place.isSure) this.running.starts.push(word.value.inWhole(at, at + 1).start);
+      for (const list of lists) this.outputs.set(list, this.readList(list, { ...place, readsOptions: true }));
+      // `Authorization: Basic $(echo ...)`
+      const scheme = /\b(basic|bearer|token)\s+$/i.exec(textOf(word).slice(Math.max(0, at - 24), at))?.[1];
+      if (scheme !== undefined) this.want(lists, /basic/i.test(scheme) ? LOGIN_OUTPUT : WHOLE_OUTPUT);
+    }
   }
 
-  /** What runs in a word, and commands that stand in it as text. */
-  private readInWord(word: Word, place: Place, isCommand: boolean): void {
+  private want(lists: readonly CommandList[], read: ReadPassword): void {
+    for (const list of lists) this.wanted.push({ list, read });
+  }
+
+  /** What runs in a word, and commands that stand in it as text. Returns what it writes when it is a command itself. */
+  private readInWord(word: Word, place: Place, isCommand: boolean, input: Written): Written {
     this.readRunning(word, place);
     const depth = place.depth + 1;
-    if (isCommand) this.readText(word.value, { ...place, depth });
-    else {
-      for (const part of quotedParts(word)) {
-        if (mayBeCommand(part.text)) this.readText(part, { ...place, isSure: false, depth });
-      }
+    if (isCommand) return this.readText(word.value, { ...place, depth }, input);
+    for (const part of quotedParts(word)) {
+      if (mayBeCommand(part.text)) this.readText(part, { ...place, isSure: false, depth });
     }
+    return NOTHING_WRITTEN;
   }
 
   /** `<<< "..."`, or the lines of `<<EOF` */
@@ -169,7 +242,6 @@ class PasswordFinder {
   }
 
   private readOptions(words: readonly Word[], place: Place): void {
-    if (!place.readsOptions && this.found.size === 0) return;
     let all: readonly PasswordOptions[] = [];
     let active = all;
     let program: string | undefined;
@@ -199,18 +271,32 @@ class PasswordFinder {
       }
       const option = /^--?([A-Za-z][\w-]{0,80})$/.exec(written)?.[1];
       if (option !== undefined) {
-        const strength = behind === undefined ? undefined : strengthOfOption(option);
-        if (strength !== undefined && this.isPasswordOf(option, strength, behind!, program, place)) this.hideGiven(behind!, 0, place);
+        // `--password-file <(echo ...)`
+        if (behind !== undefined && textOf(behind) === CODE && TAKES_FILE_RE.test(written)) this.wantOutput(behind, 0, 1, WHOLE_OUTPUT);
+        const strength = strengthOfOption(option);
+        if (strength === undefined) continue;
+        if (this.isFromInput(behind, 0)) this.hideWritten(this.fromInput!.input, [WHOLE_OUTPUT]);
+        else if (behind !== undefined && this.isPasswordOf(option, strength, behind, program, place)) this.hideGiven(behind, 0, place);
         continue;
       }
       // `--password=...`, `DB_PASSWORD=...`
-      const joined = place.isSure || this.found.size > 0 ? /^-{0,2}([A-Za-z_][\w.-]{0,80}?)\+?=/.exec(written) : null;
+      const joined = /^-{0,2}([A-Za-z_][\w.-]{0,80}?)\+?=/.exec(written);
       if (joined === null || isLikeCommand(word, joined[0], words[i - 1])) continue;
+      const { length } = joined[0];
+      const isOption = written.startsWith('-');
+      if (isOption && written.slice(length) === CODE && TAKES_FILE_RE.test(written.slice(0, length - 1))) this.wantOutput(word, length, length + 1, WHOLE_OUTPUT);
       const strength = nameStrength(joined[1]!);
-      const content = written.slice(joined[0].length);
+      const content = written.slice(length);
       if (strength === undefined || isNoPassword(() => program, joined[1]!, content) || !isSecretContent(strength, joined[1]!, content.replaceAll(CODE, ''))) continue;
-      this.hideGiven(word, joined[0].length, place.isSure ? place : { ...place, readsOptions: false });
+      this.hideGiven(word, length, place.isSure ? place : { ...place, readsOptions: false }, isOption ? WHOLE_OUTPUT : UNCLEAR_OUTPUT);
     }
+  }
+
+  /** Whether `xargs` puts what it is given there. */
+  private isFromInput(word: Word | undefined, from: number): boolean {
+    if (this.fromInput === undefined) return false;
+    const { placeholder } = this.fromInput;
+    return placeholder === undefined ? word === undefined : word !== undefined && textOf(word).includes(placeholder, from);
   }
 
   /** Whether the word behind an option is the password. */
@@ -228,14 +314,21 @@ class PasswordFinder {
     return isSecretContent(strength, name, content.replaceAll(CODE, ''));
   }
 
-  private hideGiven(word: Word, from: number, { readsOptions }: Place): void {
+  private hideGiven(word: Word, from: number, { readsOptions }: Place, output: ReadPassword = WHOLE_OUTPUT): void {
     const { length } = textOf(word);
     if (from >= length) return;
+    if (this.isFromInput(word, from)) this.hideWritten(this.fromInput!.input, [WHOLE_OUTPUT]);
+    this.wantOutput(word, from, length, output);
     if (!readsOptions && !this.found.has(word.value.inWhole(from, from + 1).start)) {
       const { from: first, start, end } = word.segments[segmentAt(word, from)]!;
       if (first !== from || !this.found.has(word.value.parent!.inWhole(start, end).start)) return;
     }
     this.hide(word, from, length);
+  }
+
+  /** What the commands write that run in this part of the word is a password. */
+  private wantOutput({ runs }: Word, from: number, to: number, read: ReadPassword): void {
+    for (const { lists } of runsBetween(runs, from, to)) this.want(lists, read);
   }
 
   /** Hides a part of a word, but for what is only known when the command runs. */
@@ -259,6 +352,7 @@ const WORTH_READING_RE = /[\s"'][-/]|=|[|<]/;
 export function collectShellSpans(text: string, outSpans: RedactionSpan[]): RunningParts {
   const finder = new PasswordFinder(outSpans);
   if (WORTH_READING_RE.test(text)) finder.readText(new SourceText(text), { isSure: true, readsOptions: true, depth: 0 });
+  finder.finish();
   finder.running.starts.sort((a, b) => a - b);
   finder.running.ends.sort((a, b) => a - b);
   return finder.running;
@@ -281,8 +375,9 @@ export function endBeforeCode({ starts, ends }: RunningParts, start: number, end
 }
 
 /** `$(...)` and backticks, in which quotes stand for themselves. */
-const SUBSTITUTION_RE = /\$\(|`/g;
-const NAMES_PASSWORD_RE = new RegExp(`pass|pwd|secret|token|key|cookie|credential|(?<![\\w-])(?:${[...OPTIONS_BY_PROGRAM.keys()].join('|')})(?![\\w-])`, 'i');
+const SUBSTITUTION_RE = /[$<]\(|`/g;
+const GIVES_INPUT_RE = /\||<<|<\s?<\(/g;
+const NAMES_PASSWORD_RE = new RegExp(`pass|pwd|secret|token|key|cookie|credential|authorization|(?<![\\w-])(?:${[...OPTIONS_BY_PROGRAM.keys()].join('|')})(?![\\w-])`, 'i');
 const GOES_ON_RE = /(?:\\|\||&&)[ \t\r]*$/;
 
 /** The line at `at`, with those in front of it and behind it that belong to the same command. */
@@ -299,6 +394,13 @@ function lineAround(text: string, at: number): Interval {
     if (!GOES_ON_RE.test(text.slice(Math.max(start, end - 8), end))) return { start, end };
     from = end + 1;
   }
+}
+
+/** Where the commands begin that a line such as `} | chpasswd` ends, or the line itself. */
+function startOfGroup(text: string, start: number): number {
+  const sign = /^[ \t]*([})])/.exec(text.slice(start, start + 200))?.[1];
+  const open = sign === undefined ? -1 : text.lastIndexOf(sign === '}' ? '{' : '(', start);
+  return open === -1 ? start : text.lastIndexOf('\n', open) + 1;
 }
 
 /** Where a password was found that may go on in other quotes: `-psecret'and more'`, `"secret"more`. */
@@ -322,10 +424,21 @@ export function collectShellSpansInLines(text: string, outSpans: RedactionSpan[]
   for (const span of outSpans) if (mayGoOn(text, span)) places.push(span.start);
   SUBSTITUTION_RE.lastIndex = 0;
   for (let match = SUBSTITUTION_RE.exec(text); match !== null; match = SUBSTITUTION_RE.exec(text)) {
-    const { end } = lineAround(text, match.index);
-    const rest = text.slice(match.index, end);
-    if (rest.includes('"') && NAMES_PASSWORD_RE.test(rest)) places.push(match.index);
+    const { index } = match;
+    const { start, end } = lineAround(text, index);
+    const rest = text.slice(index, end);
+    if (/"|\b(?:echo|printf)\b/.test(rest) && (NAMES_PASSWORD_RE.test(rest) || NAMES_PASSWORD_RE.test(text.slice(Math.max(start, index - 100), index)))) places.push(index);
     SUBSTITUTION_RE.lastIndex = end;
+  }
+  GIVES_INPUT_RE.lastIndex = 0;
+  for (let match = GIVES_INPUT_RE.exec(text); match !== null; match = GIVES_INPUT_RE.exec(text)) {
+    const { index } = match;
+    const { start, end } = lineAround(text, index);
+    if (READS_PASSWORD_RE.test(text.slice(start, end))) {
+      const group = startOfGroup(text, start);
+      places.push(group === start ? Math.max(index, end - 1) : group);
+    }
+    GIVES_INPUT_RE.lastIndex = end;
   }
   const found = new Set(outSpans.map(({ start }) => start));
   for (const { index } of text.matchAll(ESCAPED_START_RE)) {
@@ -343,4 +456,5 @@ export function collectShellSpansInLines(text: string, outSpans: RedactionSpan[]
     finder.readList(list, { isSure: false, readsOptions: false, depth: 0 });
     readTo = end;
   }
+  finder.finish();
 }

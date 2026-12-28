@@ -76,7 +76,8 @@ export function* givenPasswords(word: string, options: readonly PasswordOptions[
 
 /** `/usr/bin/mysql`, `C:\bin\mysql.exe` */
 export function programName(word: string): string {
-  return word.slice(Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\')) + 1).replace(/\.exe$/i, '');
+  const name = word.slice(Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\')) + 1);
+  return name.length > 4 && name.slice(-4).toLowerCase() === '.exe' ? name.slice(0, -4) : name;
 }
 
 /** `--no-password`, `--ask-password`: an option that says what to do about a password and takes none. */

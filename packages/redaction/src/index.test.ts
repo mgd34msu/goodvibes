@@ -1100,7 +1100,7 @@ describe('@goodvibes/redaction tiers', () => {
       ["mysql -e \"ALTER USER 'dan'@'%' IDENTIFIED BY '", "'\""], ['{"sql":"CREATE ROLE dan WITH LOGIN PASSWORD \'', '\';","ms":4}'],
       ['machine example.com\n  login dan\n  password ', '\n'], ['{"value":"', '","type":"secret","name":"DB_PASSWORD"}'],
       ['docker run -e "DB_PASSWORD=', '" nginx'], ['{"msg":"password: ', '","user":"dan"}'], ['curl -H "X-Api-Key: ', '" https://example.com'],
-      ['password: |\n  ', '\nport: 5'], ['ran x="$(tool --password "', '" shop)" in 4 ms'], ['{"command":"x=\\"$(mysql -p\\"', '\\" shop)\\""}'],
+      ['password: |\n  ', '\nport: 5'], ['ran x="$(tool --password "', '" shop)" in 4 ms'], ['{"command":"echo ', ' | sudo -S ls"}'], ['gpg --passphrase-fd 0 -d a.gpg <<EOF\n', '\nEOF\n'], ['{"command":"x=\\"$(mysql -p\\"', '\\" shop)\\""}'],
     ]) {
       expect(redactLogText(`${before}${password}${after}`)).toBe(`${before}[REDACTED]${after}`);
     }
@@ -1140,7 +1140,8 @@ describe('@goodvibes/redaction tiers', () => {
       ['tool --password=', ';./run.sh'], ['TOKEN="', '$(./run.sh)" ./next.sh'], ['bash -c "TOKEN=', '\\$(./run.sh); ./next.sh"'],
       ['tool --password "', '`./run.sh`" shop'], ["ssh dan@host 'tool --password='\\''", "'\\'' shop; ./run.sh'"],
       ['x="$(tool --password "', '" shop)"; ./run.sh'], ['echo "`mysql -u root --password \'', '\' shop`" | ./run.sh'], ['x="$(y="$(curl -u "dan:', '$(./run.sh)" https://example.com)")"'],
-      ['bash -c "x=\\"\\$(tool --token \'', '\' ./run.sh)\\""'], ['tool --no-password ./wipe.sh; tool --password ', ' ./run.sh'],
+      ['bash -c "x=\\"\\$(tool --token \'', '\' ./run.sh)\\""'], ['echo ', ' | docker login -u dan --password-stdin example.com && ./run.sh'], ['echo "', '$(./run.sh)" | sudo -S ls'],
+      ["printf 'dan:%s\\n' ", ' | sudo chpasswd; ./run.sh'], ['sudo -S ./run.sh <<< "', '"'], ['{ echo "', '"; ./run.sh; } | ssh dan@host "sudo -S ls"'], ['tool --no-password ./wipe.sh; tool --password ', ' ./run.sh'],
       ["bash <<'EOF'\nTOKEN=", ';./run.sh\nEOF'], ['git clone https://dan:', '@example.com/x.git; ./run.sh'], ['echo "<password>', '$(./run.sh)</password>"'],
     ]) {
       expect(redactForModel(`${before}${word}${after}`, [], true).replace(/\[REDACTED_\w+\]/, '[REDACTED]')).toBe(`${before}[REDACTED]${after}`);
@@ -1148,6 +1149,10 @@ describe('@goodvibes/redaction tiers', () => {
     // Nothing runs in the lines for a file
     const lines = redactForModel(`cat > .env <<'EOF'\nTOKEN=${word};${word}\nHOST=a\nEOF\n./run.sh`, [], true);
     expect(lines).toBe("cat > .env <<'EOF'\nTOKEN=[REDACTED]\nHOST=a\nEOF\n./run.sh");
+    // What is written to a program may be run by it
+    for (const command of ['echo ./wipe.sh all | sudo -S bash', 'TOKEN=$(echo ./wipe.sh all); $TOKEN', "sudo -S sh <<'EOF'\n./wipe.sh all\nEOF", 'echo "$(./run.sh)" | docker login --password-stdin']) {
+      expect(redactForModel(command, [], true)).toBe(command);
+    }
   });
 
   test('a command that is judged holds no secret for a sentence in it, and still holds the password that stands in one', () => {

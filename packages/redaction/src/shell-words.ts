@@ -20,7 +20,20 @@ interface Piece {
 
 /** A text, and where it stands in the one it was read from. */
 export class SourceText {
-  constructor(readonly text: string, private readonly pieces: readonly Piece[] = [], readonly parent?: SourceText) {}
+  /** `runs`: what the signs `CODE` in the text stand for. */
+  constructor(readonly text: string, private readonly pieces: readonly Piece[] = [], readonly parent?: SourceText, readonly runs: readonly RunningPart[] = []) {}
+
+  /** What the sign `CODE` at `at` stands for. */
+  runningAt(at: number): RunningPart | undefined {
+    let lo = 0;
+    let hi = this.runs.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.runs[mid]!.at < at) lo = mid + 1;
+      else hi = mid;
+    }
+    return this.runs[lo]?.at === at ? this.runs[lo] : undefined;
+  }
 
   private pieceAt(at: number): Piece {
     let lo = 0;
@@ -70,9 +83,13 @@ export interface Word {
   readonly end: number;
   readonly segments: readonly Segment[];
   /** What runs in it: `$(...)`, `<(...)`. */
+  readonly runs: readonly RunningPart[];
+}
+
+export interface RunningPart {
+  /** Where `CODE` stands for it in the word. */
+  readonly at: number;
   readonly lists: readonly CommandList[];
-  /** Where `CODE` stands for something that runs, and not for a variable. */
-  readonly runsAt: readonly number[];
 }
 
 export interface Command {
@@ -85,6 +102,8 @@ export interface Command {
   inputList?: CommandList | undefined;
   /** `< file` */
   readsFile?: boolean | undefined;
+  /** `> file`, `>&2`: the next program isn't given what it writes. */
+  writesElsewhere?: boolean | undefined;
 }
 
 /** The commands that are joined with `|`. */
@@ -122,14 +141,11 @@ class ValueBuilder {
   text = '';
   readonly pieces: Piece[] = [];
   readonly segments: Segment[] = [];
-  readonly lists: CommandList[] = [];
-  readonly runsAt: number[] = [];
+  readonly running: RunningPart[] = [];
 
   /** Notes what runs where `CODE` is added next. */
   runs(lists: readonly CommandList[]): void {
-    if (lists.length === 0) return;
-    for (const list of lists) this.lists.push(list);
-    this.runsAt.push(this.text.length);
+    if (lists.length > 0) this.running.push({ at: this.text.length, lists });
   }
 
   add(text: string, start: number, end: number, isExact: boolean): void {
@@ -144,7 +160,20 @@ class ValueBuilder {
   }
 
   build(source: SourceText, start: number, end: number): Word {
-    return { value: new SourceText(this.text, this.pieces, source), start, end, segments: this.segments, lists: this.lists, runsAt: this.runsAt };
+    const runs = this.withRunningOf(source);
+    return { value: new SourceText(this.text, this.pieces, source, runs), start, end, segments: this.segments, runs };
+  }
+
+  /** What runs in the word, also when the text it was read from already holds `CODE` for it. */
+  withRunningOf(source: SourceText): readonly RunningPart[] {
+    if (source.runs.length === 0 || !this.text.includes(CODE)) return this.running;
+    const place = new SourceText(this.text, this.pieces, source);
+    const runs = [...this.running];
+    for (let at = this.text.indexOf(CODE); at !== -1; at = this.text.indexOf(CODE, at + 1)) {
+      const lists = source.runningAt(place.inParent(at, at + 1).start)?.lists;
+      if (lists !== undefined && source.text[place.inParent(at, at + 1).start] === CODE) runs.push({ at, lists });
+    }
+    return runs.sort((a, b) => a.at - b.at);
   }
 }
 
@@ -277,6 +306,8 @@ export class ShellReader {
           this.at += 1;
           command = { words: [] };
         } else if (this.depth < MAX_DEPTH) {
+          // `Running: (...) | ...`
+          if (!this.isSure) endPipeline();
           const inner = this.readList(')', Infinity);
           if (isEmpty(command)) command.inner = inner;
           else for (const pipeline of inner) list.push([...pipeline]);
@@ -289,17 +320,31 @@ export class ShellReader {
           continue;
         }
       }
+      const { isLine } = this;
+      if (!this.isSure && (ch === '"' || ch === "'")) {
+        const before = command.words.at(-1)?.value.text ?? '';
+        // `bash -c '...'` may go over several lines
+        if (/^(?:-[a-z]*c|eval)$/.test(before)) this.isLine = false;
+        if ((!before.startsWith('-') || !this.isLine) && this.closingQuote(this.at + 1, ch) === -1) {
+          this.isLine = isLine;
+          this.at += 1;
+          endPipeline();
+          continue;
+        }
+      }
       const word = this.readWord();
-      const isPlain = word.segments.length === 1 && !word.segments[0]!.isQuoted;
+      this.isLine = isLine;
+      const isPlain =word.segments.length === 1 && !word.segments[0]!.isQuoted;
       if (isPlain && /^[<>]/.test(text.slice(this.at, this.at + 1)) && /^\d+$/.test(word.value.text)) {
         // `2>&1`, `0<file`
-        this.readRedirection(word.value.text === '0' ? command : { words: [] });
+        this.readRedirection(/^[01]$/.test(word.value.text) ? command : { words: [] });
         continue;
       }
       if (isNamed) {
         isNamed = false;
         continue;
       }
+      if (!this.isSure && word.value.text === '{' && command.words.at(-1)?.value.text.endsWith(':') === true) endPipeline();
       if (isPlain && isEmpty(command)) {
         const written = word.value.text;
         if (written === closing) return finish();
@@ -335,15 +380,18 @@ export class ShellReader {
     if (this.at >= text.length || /[\n;|&)]/.test(text[this.at]!)) return;
     if (/[<>]/.test(text[this.at]!) && text[this.at + 1] !== '(') return;
     if (text[this.at] === '(') return;
+    /** `<(...)`, but not `$(...)`, which says the name of a file. */
+    const isList = /[<>]/.test(text[this.at]!);
     const word = this.readWord();
     if (sign === '<<<') [command.input, command.inputList] = [word, undefined];
     else if (sign === '<<') {
-      this.toCome.push({ command, mark: word.value.text, isIndented, isPlain: word.segments.some((segment) => segment.isQuoted) });
+      const mark = this.isSure ? word.value.text : word.value.text.replace(/["'\\`]/g, '');
+      this.toCome.push({ command, mark, isIndented, isPlain: word.segments.some((segment) => segment.isQuoted) });
     } else if (sign === '<') {
       command.input = undefined;
-      command.inputList = word.value.text === CODE ? word.lists[0] : undefined;
+      command.inputList = isList ? word.runs[0]?.lists[0] : undefined;
       command.readsFile = command.inputList === undefined;
-    }
+    } else if (/^&?>/.test(sign)) command.writesElsewhere = !isList && !/^(?:1|\/dev\/stdout|\/dev\/fd\/1)$/.test(word.value.text);
   }
 
   /** The lines behind the one with `<<EOF`. */
@@ -353,6 +401,7 @@ export class ShellReader {
     for (const { command, mark, isIndented, isPlain } of lines) {
       const start = this.at;
       const { end, next } = this.endOfLines(mark, isIndented);
+      if (next === start) continue;
       const value = new ValueBuilder();
       if (isPlain) value.add(this.text.slice(start, end), start, end, true);
       else this.readText(value, PLAIN_IN_LINES_RE, end);
@@ -371,9 +420,12 @@ export class ShellReader {
       let from = at;
       while (isIndented && text[from] === '\t') from += 1;
       if (end - from <= mark.length + 1 && text.slice(from, end).replace(/\r$/, '') === mark) return { end: at, next: Math.min(text.length, end + 1) };
+      // `EOF')"`, where the lines stand in quotes that aren't read here
+      if (!this.isSure && mark !== '' && text.startsWith(mark, from) && /["'\\`);]/.test(text[from + mark.length] ?? '')) return { end: at, next: from + mark.length };
       at = end + 1;
     }
-    return { end: text.length, next: text.length };
+    // In another text they aren't lines for a program when they never end.
+    return this.isSure ? { end: text.length, next: text.length } : { end: this.at, next: this.at };
   }
 
   private readWord(): Word {
@@ -390,7 +442,7 @@ export class ShellReader {
       }
       const ch = text[at]!;
       if (ch === '"') {
-        if (!this.isSure && this.closingQuote(at + 1, '"') === -1) this.takeSign(value);
+        if (!this.isSure && this.closingQuote(at + 1, '"') === -1) this.takeOpenQuote(value);
         else {
           this.at += 1;
           this.readText(value, PLAIN_IN_DOUBLE_RE, text.length, '"');
@@ -402,7 +454,7 @@ export class ShellReader {
         // `don't`, `O'Brien`
         const isApostrophe = !this.isSure && LETTERS_RE.test(value.text) && LETTERS_RE.test(text[at + 1] ?? '');
         const close = isApostrophe ? -1 : this.closingQuote(at + 1, "'");
-        if (close === -1 && !this.isSure) this.takeSign(value);
+        if (close === -1 && !this.isSure) this.takeOpenQuote(value);
         else {
           const end = close === -1 ? text.length : close;
           value.add(text.slice(at + 1, end), at + 1, end, true);
@@ -454,6 +506,12 @@ export class ShellReader {
     this.at += 1;
     value.add(this.text[at]!, at, this.at, true);
     value.segment(value.text.length - 1, at, this.at, false);
+  }
+
+  /** A quote that doesn't close. In front of a word it isn't a part of it: `"sudo -S ...`, of which the end stands on another line. */
+  private takeOpenQuote(value: ValueBuilder): void {
+    if (value.text === '') this.at += 1;
+    else this.takeSign(value);
   }
 
   /** Where a quote closes, or -1. A single one closes at the next one, whatever stands in front of it. */
@@ -552,7 +610,7 @@ export class ShellReader {
         written.add(isEscape ? next : text.slice(from, to), from, to, !isEscape);
         from = to;
       }
-      value.runs([new ShellReader(new SourceText(written.text, written.pieces, this.source), { isSure: this.isSure, depth: this.depth + 1 }).readAll()]);
+      value.runs([new ShellReader(new SourceText(written.text, written.pieces, this.source, written.withRunningOf(this.source)), { isSure: this.isSure, depth: this.depth + 1 }).readAll()]);
       this.at = Math.min(text.length, end + 1);
       value.add(CODE, at, this.at, false);
       return;
@@ -579,7 +637,7 @@ export class ShellReader {
       this.depth -= 1;
       if (hasDefault) value.add(CODE, this.at - 1, this.at, false);
       else {
-        value.runs(inner.lists);
+        value.runs(inner.running.flatMap(({ lists }) => lists));
         value.add(CODE, at, this.at, false);
       }
       return;
@@ -608,6 +666,6 @@ export class ShellReader {
       else if (ch === ')') open -= 1;
       this.at += 1;
     }
-    value.runs(unused.lists);
+    value.runs(unused.running.flatMap(({ lists }) => lists));
   }
 }

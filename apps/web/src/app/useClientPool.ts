@@ -21,7 +21,6 @@ import {
   type EnvironmentPoolRecord,
   type ParsedRelayPairingPayload,
 } from '@goodvibes/client-runtime';
-import { ownNameBeside } from '@goodvibes/contracts';
 import { pluginMessageIn } from '@goodvibes/contracts/plugin-screen';
 import {
   ClientStore,
@@ -1057,10 +1056,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const fullRelayId = `relay:${parsedRelayHost}:${relay.rendezvousId.trim()}`;
     const targetEnvId = opts?.environmentId?.trim() || fullRelayId;
     const targetRouteId = opts?.routeId?.trim() || fullRelayId;
-    const others = listMachines(poolRef.current?.listEnvironments() ?? [], activeEnvIdRef.current)
-      .filter(({ connections }) => !connections.includes(targetEnvId));
-    const ownLabel = opts?.label?.trim() || relay.label;
-    const targetLabel = ownLabel ? ownNameBeside(ownLabel, others.flatMap(({ label }) => label ?? [])) : ANOTHER_COMPUTER;
+    const targetLabel = opts?.label?.trim() || relay.label || ANOTHER_COMPUTER;
 
     setSignedOut(false);
     initialPairPendingRef.current = false;

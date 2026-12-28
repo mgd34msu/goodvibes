@@ -903,7 +903,8 @@ export function populateOptInCatalog(deps: {
         readonly url: string;
         readonly wsUrl?: string | undefined;
         readonly kind: 'local' | 'cluster-node' | 'peer-link';
-        readonly online: boolean;
+        /** Missing for a linked computer: nobody knows whether it is on until it is called. */
+        readonly online?: boolean;
         readonly draining: boolean;
         readonly capabilities: readonly string[];
       }> = [{
@@ -943,7 +944,6 @@ export function populateOptInCatalog(deps: {
             label: link.label,
             url: link.url,
             kind: 'peer-link',
-            online: true,
             draining: false,
             capabilities: ['peer-link'],
           });

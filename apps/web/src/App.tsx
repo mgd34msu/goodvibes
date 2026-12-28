@@ -1686,7 +1686,7 @@ export function App() {
               initialTab={placesInitialTab}
               phoneExecutor={activePhoneExecutor}
               connections={{
-                poolEnvironments: machines,
+                machines,
                 activeEnvironmentId: activeEnvId,
                 others: machinesToAsk().filter(({ connection, isReachable }) => isReachable && connection !== activeEnvId),
                 onSelectEnvironment: handleSwitchPoolEnvironment,

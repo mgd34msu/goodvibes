@@ -3,7 +3,6 @@
  * is shown beside the page, so that nothing of it is lost. Keys and passwords are only named, to be typed again.
  */
 import { useSyncExternalStore } from 'react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { alsoForget, hasSignedOutSince } from './kept-drafts.ts';
 import { fieldsBefore, pageBefore, type Field } from './page-place.ts';
 import { watchEntries } from './pressed-twice.ts';
@@ -16,8 +15,6 @@ export interface RefusedEntry {
   readonly typed: readonly { readonly label: string; readonly text: string }[];
   /** The keys and passwords in it. */
   readonly again: readonly string[];
-  /** The service that refused it, if that tells which it is. */
-  readonly serviceId?: string | undefined;
 }
 
 const NOTHING: readonly RefusedEntry[] = [];
@@ -55,10 +52,9 @@ watchEntries(() => {
     return SEARCHES.test(label) ? [] : [{ label, text: field.value, form: formOf(field), isHidden: isSecret(field) }];
   });
   if (entered.length === 0) return undefined;
-  return (client, params, err) => {
-    const { serviceId, isRemoved } = (client as Partial<GoodVibesClient>).getState?.() ?? {};
+  return (params, err) => {
     // Without a cause the person has called it off
-    if (isRemoved || hasSignedOutSince(pressedAt) || (isStepUpCancelledError(err) && !(err instanceof Error && err.cause))) return;
+    if (hasSignedOutSince(pressedAt) || (isStepUpCancelledError(err) && !(err instanceof Error && err.cause))) return;
     const sent = JSON.stringify(params) ?? '';
     const found = entered.filter(({ text }) => isIn(sent, text));
     // An amount or a time is sent in another form than it is typed in
@@ -69,11 +65,10 @@ watchEntries(() => {
       reason: errMsg(err),
       typed: refused.flatMap(({ label, text, isHidden }) => (isHidden ? [] : [{ label, text }])),
       again: refused.flatMap(({ label, isHidden }) => (isHidden ? [label] : [])),
-      serviceId,
     }]);
   };
 });
 
-alsoForget((sessionId, serviceId) => {
-  if (sessionId === undefined) show(serviceId === undefined ? NOTHING : shown.filter((one) => one.serviceId !== serviceId));
+alsoForget((sessionId) => {
+  if (sessionId === undefined) show(NOTHING);
 });

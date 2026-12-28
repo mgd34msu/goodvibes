@@ -407,8 +407,7 @@ hearWindows(EDITED_PREFIX, (name, done) => {
   if (one?.text === text) change(key, (now) => ({ ...now, edited: others }));
 });
 
-alsoForget((sessionId, serviceId) => {
-  if (sessionId === undefined && serviceId !== undefined) return;
+alsoForget((sessionId) => {
   if (sessionId === undefined) {
     loads.clear();
     unanswered.clear();

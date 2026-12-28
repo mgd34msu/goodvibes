@@ -996,7 +996,7 @@ describe('mod-skills', () => {
           unlinkSync(join(fifoDir, 'swap.md'));
           const mkRes2 = await runContained(['mkfifo', join(fifoDir, 'swap.md')], { cwd: fifoDir, timeoutMs: 5_000 });
           expect(mkRes2.exitCode).toBe(0);
-          expect(() => reg.read('swap-fifo')).toThrow(/not a readable regular file/i);
+          expect(() => reg.read('swap-fifo')).toThrow(/not a regular file/i);
         } finally {
           rmSync(fifoDir, { recursive: true, force: true });
         }

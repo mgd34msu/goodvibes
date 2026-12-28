@@ -199,6 +199,13 @@ export class LinesTogether {
     return lines.join('\n');
   }
 
+  /** Takes the lines that wait out of here without sending them. */
+  takeWaiting(): string {
+    const waiting = this.lines.join('\n');
+    this.drop();
+    return waiting;
+  }
+
   /** Throws the lines away. Whether there were any. */
   drop(): boolean {
     clearTimeout(this.coming);

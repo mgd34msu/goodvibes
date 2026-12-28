@@ -366,6 +366,11 @@ export class PluginRuntimeHost {
       this.statuses.get(id)?.state === 'loading' && !this.beside.has(id) && own.some((capability) => capabilities.includes(capability)));
   }
 
+  /** The plugins that are still being loaded, or gone only until their new version has begun. */
+  stillLoading(): readonly string[] {
+    return [...new Set([...this.replacing.keys(), ...[...this.statuses].flatMap(([id, { state }]) => (state === 'loading' ? [id] : []))])];
+  }
+
   /** Whether a plugin with one of these capabilities, or any, is gone only until its new version has begun. */
   isReplacingAnyWith(capabilities?: readonly PluginCapability[]): boolean {
     return [...this.replacing.values()].some((own) => !capabilities || capabilities.some((capability) => own.includes(capability)));

@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { shortTitle, type EventEnvelope, type ModuleContext } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
+import { isInstructions } from './instructions.ts';
 import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 
 export type SkillProposalStatus = 'proposed' | 'promoted' | 'rejected';
@@ -459,7 +460,7 @@ export function wireSkillAutoCurator(
     if (envelope.event.type !== 'turn.completed') return;
     const ev = envelope.event;
     const sessionId = ev.sessionId.trim();
-    if (!sessionId || ev.content.trim().length < MIN_CURATABLE_CONTENT_CHARS) return;
+    if (!sessionId || ev.content.trim().length < MIN_CURATABLE_CONTENT_CHARS || !isInstructions(ev.content)) return;
     const nonOwner = Boolean(deps.options?.isNonOwnerSession?.(sessionId));
     const exposed = Boolean(deps.options?.isSessionExposed?.(sessionId) || nonOwner);
     const tainted = Boolean(deps.options?.isSessionTainted?.(sessionId) || exposed);

@@ -836,12 +836,21 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     // Closing it on a terminal that is gone fails while it resets the keyboard, and it closes only when that is heard.
     rl.on('error', () => {});
     /** The question that a typed line answers now, since when it can be read, and whether something else was being written when it came up. */
-    let asked: { readonly id: string; at: number; wasWriting: boolean } | undefined;
+    let asked: { readonly id: string; readonly isSecret: boolean; at: number; wasWriting: boolean } | undefined;
     /** To be called when a question may have come up or gone. */
     const noteAsked = (): void => {
       const card = openQuestionCard();
-      const id = pluginQuestion()?.promptId ?? (card && `${card.id}:${nextQuestionIndex(card)}`);
-      if (id !== asked?.id) asked = id === undefined ? undefined : { id, at: Infinity, wasWriting: rl.line !== '' || longLines?.isEmpty === false };
+      const pluginPrompt = pluginQuestion();
+      const id = pluginPrompt?.promptId ?? (card && `${card.id}:${nextQuestionIndex(card)}`);
+      if (id !== asked?.id) {
+        asked = id === undefined ? undefined : {
+          id,
+          // A plugin doesn't say when it asks for something secret.
+          isSecret: pluginPrompt !== undefined || secretAsked(),
+          at: Infinity,
+          wasWriting: rl.line !== '' || longLines?.isEmpty === false,
+        };
+      }
       if (!asked) return;
       if (modalActive) asked.at = Infinity;
       else if (asked.at === Infinity) asked.at = Date.now();
@@ -2339,9 +2348,14 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     let lineChain: Promise<void> = Promise.resolve();
     /** Counts up when the window has to leave its host. What was entered there before doesn't go to the chat it is in then. */
     let stay = 0;
+    /** The up arrow brings the line back. With `--accessible` there is none, so all of it has to be told. */
+    const tellNotSent = (line: string): void => {
+      const isWhole = inlineAccessible || line.length <= 80;
+      writeInline(`[Not sent: ${sanitizeDisplayText(isWhole ? line : `${firstChars(line, 80)}…`)}]\n`);
+    };
     const takeLine = (line: string, askedThen: string | null | undefined, enteredIn: number): Promise<void> => {
       if (enteredIn === stay) return processTuiLine(line, askedThen);
-      writeInline(`[Not sent: ${sanitizeDisplayText(line.length > 80 ? `${firstChars(line, 80)}…` : line)}]\n`);
+      tellNotSent(line);
       return Promise.resolve();
     };
     const finishLoop = (): void => {
@@ -2496,11 +2510,24 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         void lineChain.finally(finishLoop);
       }
     });
-    /** What was typed for the host that is left is gone, also what is still in the line. */
+    /**
+     * Takes what was not entered yet out of the line: it was for a chat of the host that is left. It is kept as what was
+     * entered is, unless it may be the answer to a question for a secret, which was typed hidden.
+     */
+    const takeBegun = (): string => {
+      const mayBeSecret = lineAsked?.isHidden === true || isAnswerLeft || (asked?.isSecret === true && !asked.wasWriting);
+      const begun = inlineAccessible ? [linesTogether?.takeWaiting(), longLines?.takeLine()].filter(Boolean).join('\n') : rl.line;
+      if (!inlineAccessible && begun) for (const name of ['e', 'u']) rl.write(null, { ctrl: true, name });
+      if (mayBeSecret || begun.trim() === '') return '';
+      const line = pastes?.unfold(begun) ?? begun;
+      if (isLineEditor(rl)) rl.history?.unshift(redactCommandLineForHistory(begun, slashMap));
+      typedHistory.add(line);
+      return line;
+    };
+    /** What was entered on the host that is left isn't sent any more. */
     const leaveHost = async (): Promise<void> => {
       stay += 1;
       lineAsked?.take(undefined);
-      if (!inlineAccessible && !rlClosed) rl.write(null, { ctrl: true, name: 'u' });
       await lineChain;
       const { host } = await switchInteractiveHost('local', enterHost);
       stay += 1;
@@ -2509,15 +2536,17 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       printStatus();
     };
     input.onRemovedByHost(({ said, wasOpen, wasAsked, canGoBack, isForgotten }) => {
-      const say = (err: unknown): void => {
+      const say = (text: string): void => {
         if (rlClosed) return;
-        writeInlineErr(`${failureText(err)}\n`);
+        writeInlineErr(text);
         safePrompt();
       };
-      isForgotten.catch(say);
+      isForgotten.catch((err: unknown) => say(failedLine('The key to it could not be deleted', err)));
       if (!(wasOpen || wasAsked) || rlClosed) return;
+      const begun = canGoBack ? takeBegun() : '';
       writeInline(`\n${said}\n`);
-      if (canGoBack) lineChain = leaveHost().catch(say).then(safePrompt);
+      if (begun) tellNotSent(begun);
+      if (canGoBack) lineChain = leaveHost().catch((err: unknown) => say(`${failureText(err)}\n`)).then(safePrompt);
       else safePrompt();
     });
     if (parsed.screen) {

@@ -36,8 +36,10 @@ export interface AppSlashCommandContext {
 }
 
 export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandContext): Promise<boolean> {
-  const [cmd, ...rest] = raw.trim().split(/\s+/);
-  const arg = rest.join(' ').trim();
+  const typed = raw.trim();
+  const [cmd = ''] = typed.split(/\s/, 1);
+  // A plugin gets it as it was typed, with its lines.
+  const arg = typed.slice(cmd.length).trim();
   const { client } = ctx;
   const invokeRpc = ctx.callRpc
     ?? (client ? <TResult = unknown>(method: string, params?: Record<string, unknown>) => client.call<TResult>(method, params) : null);
@@ -96,7 +98,7 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
   }
   if (cmd === '/fork' && ctx.activeSessionId) { await ctx.forkSession(ctx.activeSessionId); return true; }
   // Dispatch unknown `/<name>` slash commands to registered daemon plugins (parity with CLI/TUI)
-  if (cmd?.startsWith('/') && client && invokeRpc && mayDoEverything(ctx.rights)) {
+  if (cmd.startsWith('/') && client && invokeRpc && mayDoEverything(ctx.rights)) {
     const normalizedTarget = cmd.slice(1).trim().toLowerCase();
     if (normalizedTarget) {
       let registered: ReadonlyArray<{ readonly name: string; readonly pluginId?: string; readonly description?: string }> = [];

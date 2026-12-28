@@ -49,6 +49,7 @@ import {
   type DriverShellCommand,
   type DriverTurnUsage,
   type ProgramAccount,
+  type RanCommand,
 } from '@goodvibes/driver-core';
 import type { DecisionRouterTier, NativeDriverSession, NativeDriverTurnCallbacks } from '@goodvibes/driver-native';
 import type { TurnExecutionContext } from '@goodvibes/kernel';
@@ -667,7 +668,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   };
 
   /** Has the checks watched of what a command of a session has pushed. */
-  const watchPushes = ({ sessionId, ...command }: EndedCommand & Pick<DriverShellCommand, 'output'>): void => {
+  const watchPushes = ({ sessionId, ...command }: EndedCommand & Pick<DriverShellCommand, 'output'> & {
+    readonly ran?: readonly (RanCommand & { readonly folder: string })[] | undefined;
+  }): void => {
     if (!live.ciWatchService) return;
     const folders = command.pushes ? null : daemon.execution?.getSessionWorkspaceContext(sessionId);
     const otherFolders = folders ? [folders.primaryCwd, ...folders.additionalWorkspaceRoots] : [];
@@ -2016,8 +2019,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                       const model = usage.model ?? activeDriverSessions.get(ctx.session.id)?.model ?? effectiveModel ?? driver.id;
                       bookUsage(ctx.session.id, driver.id, model, usage);
                     },
-                    onShellCommand: ({ folder, ...command }) => {
-                      watchPushes({ ...command, sessionId: ctx.session.id, folder: resolve(cwd, folder ?? '.') });
+                    onShellCommand: ({ folder = '.', ran, ...command }) => {
+                      const from = resolve(cwd, folder);
+                      watchPushes({
+                        ...command,
+                        sessionId: ctx.session.id,
+                        folder: from,
+                        ran: ran?.map((one) => ({ ...one, folder: resolve(from, one.folder ?? '.') })),
+                      });
                     },
                   }),
               ...(sessionWsCtx && sessionWsCtx.additionalWorkspaceRoots.length > 0

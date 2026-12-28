@@ -523,7 +523,7 @@ describe('regressions', () => {
         { method: 'turn.steer', params: { sessionId: closedSess.result!.id, content: 'probe' }, errPattern: /closed/i },
         { method: 'queue.edit', params: { sessionId: closedSess.result!.id, itemId: 'no-item', content: 'probe' }, errPattern: /closed/i },
         { method: 'queue.edit', params: { sessionId: openSess.result!.id, itemId: 'missing-item-id', content: 'probe' }, errPattern: /no longer waits/ },
-        { method: 'session.rewind', params: { sessionId: openSess.result!.id, upToMessageId: 'missing-msg-anchor' }, errPattern: /message not found/i },
+        { method: 'session.rewind', params: { sessionId: openSess.result!.id, upToMessageId: 'missing-msg-anchor' }, errPattern: /no longer in the chat/ },
       ];
 
       for (const tc of badCalls) {

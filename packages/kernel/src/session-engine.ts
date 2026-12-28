@@ -12,6 +12,7 @@ import {
   MAX_SESSION_NOTE_CHARS,
   modelSettingKey,
   noSuchChat,
+  noSuchMessage,
   OptionValueSchema,
   permissionModeToAutonomyLevel,
   type ApprovalAnswer,
@@ -2550,7 +2551,7 @@ export class SessionEngine {
       anchorIdx = -1;
     } else if (options?.upToMessageId !== undefined) {
       anchorIdx = srcMessages.findIndex((m) => m.id === options.upToMessageId);
-      if (anchorIdx === -1) throw new Error(`Anchor message not found in session ${sourceSessionId}: ${options.upToMessageId}`);
+      if (anchorIdx === -1) throw noSuchMessage();
     }
     const resolvedWorktreePath = options?.worktreePath !== undefined ? options.worktreePath.trim() : src.worktreePath;
     const resolvedBranchName = options?.branchName !== undefined ? options.branchName.trim() : src.branchName;

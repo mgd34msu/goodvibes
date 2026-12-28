@@ -56,6 +56,7 @@ export type RefusalCode =
   | 'CONTRACT_NOT_FOUND'
   | 'CUT_OFF_BY_END'
   | 'FORBIDDEN'
+  | 'MESSAGE_NOT_FOUND'
   | 'NAME_TAKEN'
   | 'NEEDS_CLIENT_ID'
   | 'NEEDS_HTTPS'
@@ -94,6 +95,9 @@ export const notAllowed = (why: string): RefusedError => new RefusedError('FORBI
 
 /** For a chat that was deleted meanwhile, and for an ID that no chat has. */
 export const noSuchChat = (): RefusedError => new RefusedError('SESSION_NOT_FOUND', 'There is no such chat here. It may have been deleted.');
+
+/** For a message that left its chat after an app had shown it, and for an ID that no message has. */
+export const noSuchMessage = (): RefusedError => new RefusedError('MESSAGE_NOT_FOUND', 'This message is no longer in the chat. Choose another one.');
 
 export const CHAT_IS_CLOSED = 'This chat is closed.';
 export const CHECKPOINT_IS_GONE = 'Git no longer has this checkpoint. Your files stay as they are.';

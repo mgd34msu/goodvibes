@@ -1342,7 +1342,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
 
         // Unknown upToMessageId MUST throw and MUST NOT leave an orphaned session behind
         const sessionsBeforeErr = sink.listSessions().length;
-        await expect(engine.forkSession(sess.id, { upToMessageId: 'nonexistent-anchor-id' })).rejects.toThrow(/Anchor message not found/i);
+        await expect(engine.forkSession(sess.id, { upToMessageId: 'nonexistent-anchor-id' })).rejects.toThrow(/no longer in the chat/);
         expect(sink.listSessions().length).toBe(sessionsBeforeErr);
 
         // Fork mid-stream: must flush deltas and normalize deliveryState

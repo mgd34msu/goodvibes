@@ -19,6 +19,7 @@ import {
   MessageMarksSchema,
   NO_LONGER_WAITS,
   noSuchChat,
+  noSuchMessage,
   notAllowed,
   PDF_QUESTION,
   PermissionModeSchema,
@@ -741,9 +742,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }
     const priorMsgs = sink.listMessages(sessionId);
     const anchorIdx = upToMessageId === null ? -1 : priorMsgs.findIndex((m) => m.id === upToMessageId);
-    if (upToMessageId !== null && anchorIdx < 0) {
-      throw new Error(`Message not found in session ${sessionId}: ${upToMessageId}`);
-    }
+    if (upToMessageId !== null && anchorIdx < 0) throw noSuchMessage();
     // Auto-checkpoints capture workspace state BEFORE each turn starts; only restore the first REMOVED turn's pre-turn checkpoint
     const firstRemovedTurnId = priorMsgs.slice(anchorIdx + 1).find((m) => m.turnId)?.turnId;
     const restored = restoreWorkspace && firstRemovedTurnId
@@ -1247,7 +1246,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!session) throw noSuchChat();
       const messages = sink.listMessages(p.sessionId);
       const named = messages.find(({ id }) => id === p.messageId);
-      if (!named) throw new Error('That message is not in this chat any more');
+      if (!named) throw noSuchMessage();
       const asked = p.content === undefined && named.turnId !== undefined
         ? messages.filter(({ role, ownTurn, turnId }) => role === 'user' && !ownTurn && turnId === named.turnId)
         : [];

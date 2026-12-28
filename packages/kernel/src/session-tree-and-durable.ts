@@ -5,6 +5,7 @@ import {
   failureInWords,
   firstChars,
   noSuchChat,
+  noSuchMessage,
   sentParts,
   whyNotIdle,
   type AcpAgentRecord,
@@ -742,7 +743,7 @@ export function readMessagesInDb(
   const rows = shownMessageRows(db, sessionId);
   if (!part) return { messages: rows.map(rowToMessageWithTree) };
   const end = part.before === undefined ? rows.length : rows.findIndex((r) => r.id === part.before);
-  if (end === -1) throw new Error(`Message not found in this session: ${part.before}`);
+  if (end === -1) throw noSuchMessage();
   let start = end;
   let chars = 0;
   while (start > 0) {
@@ -1194,7 +1195,7 @@ export function rewindEntryWithBridge(
   let activeLeafId: string | undefined;
   if (upToMessageId !== null) {
     const target = computeRewindTargetIdsInDb(bridge.db, sessionId, upToMessageId);
-    if (!target.found) throw new Error(`Message not found in session: ${upToMessageId}`);
+    if (!target.found) throw noSuchMessage();
     removedCount = target.idsToDelete.length;
     if (target.hasTreeState) activeLeafId = upToMessageId;
   } else {
@@ -1430,7 +1431,7 @@ export function switchSessionBranchWithBridge(
     const exists = bridge.db.query<{ id: string }, [string, string]>(
       'SELECT id FROM messages WHERE session_id = ? AND id = ?',
     ).get(sessionId, targetLeafId);
-    if (!exists) throw new Error(`Message not found in session: ${targetLeafId}`);
+    if (!exists) throw noSuchMessage();
     bridge.purgeSessionDeltaTracking(sessionId);
     const previousLeafId = session.activeLeafId;
     const now = Date.now();

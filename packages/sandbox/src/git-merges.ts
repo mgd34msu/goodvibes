@@ -6,7 +6,7 @@
  */
 import { join } from 'node:path';
 import { detectBubblewrapPath } from './backends.ts';
-import { HEAR, NOT_HANDED_DOWN } from './git-relay.ts';
+import { HEAR, heard, NOT_HANDED_DOWN } from './git-relay.ts';
 import { temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
 import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
@@ -50,6 +50,11 @@ gv_take() {
   [ "$gv_program" ] && gv_in=$(mktemp -d) &&
     cat "$gv_call.in" > "$gv_in/base" && cat "$gv_call.ours" > "$gv_in/ours" && cat "$gv_call.theirs" > "$gv_in/theirs"
 }
+gv_start() (
+  trap "$gv_after" HUP INT QUIT TERM
+  set --
+  eval "$gv_command"
+)
 gv_join() {
   gv_text=$gv_in
   case $gv_in in *[!A-Za-z0-9._/-]*) gv_word "$gv_in" ;; esac
@@ -59,14 +64,8 @@ gv_join() {
   gv_word "\${5#x}"; gv_X=$gv_text
   gv_word "\${6#x}"; gv_Y=$gv_text
   eval "gv_command=$gv_program"
-  (
-    trap "$gv_after" HUP INT QUIT TERM
-    set --
-    eval "$gv_command"
-  ) </dev/null > "$gv_in/said" 2>&1
-  gv_code=$?
-  # Not straight away: a program that it leaves behind would hold up whoever reads this.
-  [ ! -s "$gv_in/said" ] || cat "$gv_in/said" >&2
+  gv_code=${heard('gv_start', { into: '>&2', code: '"$gv_in/code"' })}
+  : "\${gv_code:=137}"
   if [ "$gv_code" -le 128 ]; then
     echo ran
     cat "$gv_in/ours"

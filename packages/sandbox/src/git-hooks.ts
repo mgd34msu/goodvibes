@@ -9,7 +9,7 @@ import { pythonEnvironment } from './git-filters.ts';
 import { GIT_FOLDER_VARIABLE } from './git-finds-settings.ts';
 import { explainHookName, UNKNOWN_TO_GIT } from './git-identity.ts';
 import { questionsAbout } from './git-questions.ts';
-import { NOT_HANDED_DOWN, relayedHook, type GitRelay } from './git-relay.ts';
+import { heard, NOT_HANDED_DOWN, relayedHook, SHELLS_AROUND_HEARD, type GitRelay } from './git-relay.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { PrivateFolder } from './private-folder.ts';
 import { foldersOfPerson, temporaryPath } from './session-folder.ts';
@@ -256,6 +256,7 @@ export class HooksUnderWay {
     const all = listProcesses();
     // In a sandbox the script knows itself by another number. The system names it after its file, cut to 15 letters.
     let level = nearestFrom(all, this.pid, (one) => one.pid === Number(script) || one.name === name.slice(0, 15));
+    for (let shells = 0; shells < SHELLS_AROUND_HEARD; shells += 1) level = below(all, level);
     const hook: SeenProcess[] = [];
     while (level.length > 0) {
       level = below(all, level);
@@ -380,13 +381,15 @@ export class CommitHookRun extends HooksUnderWay {
       }
     }
     const at = (entry: string): string => quote(join(this.folder, entry));
-    // The hook writes into a file: a program it leaves running would keep a pipe open, and the commit waiting. `running`
-    // is written before the look at `stop`, so that `stop()` either finds the hook or keeps it from starting.
-    return `code=130
+    // `running` is written before the look at `stop`, so that `stop()` either finds the hook or keeps it from starting.
+    return `hook() {
+${command} "$@"
+}
+code=130
 echo "$$ ${program.at} ${i}" > ${at('running')}
 if [ ! -e ${at('stop')} ]; then
-${command} "$@" > ${at(`${i}.out`)} 2>&1
-code=$?
+code=${heard('hook "$@"', { into: `> ${at(`${i}.out`)}`, code: at(`${i}.end`) })}
+: "\${code:=137}"
 fi
 [ ! -e ${at('stop')} ] || code=130
 echo "$code" > ${at(`${i}.code`)}

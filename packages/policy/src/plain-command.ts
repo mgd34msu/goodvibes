@@ -17,7 +17,7 @@ import { braceValues } from './shell-ast/brace-values.ts';
 import { findDollarParenClose } from './shell-ast/delimiters.ts';
 import { parseCommandASTBounded, type CommandNode, type ShellNode } from './shell-ast/parser.ts';
 import { withTemporaryFolders, type KnownFolders, type TemporaryFolders } from './shell-ast/temporary-folder.ts';
-import { makesPlainForm } from './shell-ast/walk-paths.ts';
+import { makesPlainForm, realPathOf } from './shell-ast/walk-paths.ts';
 import { ITSELF, NAMES_ITSELF_RE, takenNames, wordsIn } from './shell-ast/where-output-goes.ts';
 import { otherReadings, parseShellWord, type Comment, type ShellWord } from './shell-ast/word-parser.ts';
 
@@ -35,6 +35,8 @@ interface Reading {
   /** Variables of a loop, which stand for a name and never for a program. */
   readonly loopNames: Set<string>;
   cwd: string | undefined;
+  /** Where it is by now, as far as each `cd` names the folder. */
+  folder: string | undefined;
   /** The command changes what its own words mean, so nothing in it is replaced. */
   asWritten: boolean;
   /** How many characters of values can still be put in, for this text and those in it together. */
@@ -167,6 +169,7 @@ function readParsed(
     values: new Map([...values].filter(([name]) => timesNamed(name, words) === 0)),
     loopNames: new Set(),
     cwd: timesNamed('PWD', words) === 0 ? cwd : undefined,
+    folder: cwd,
     asWritten: false,
     room,
     isTaken: (name) => (isTaken ??= takenNames(ast, text))(name),
@@ -262,7 +265,11 @@ function readCommand(node: CommandNode, r: Reading, piped: boolean): void {
   const program = node.words[0] ? now(node.words[0], r) : undefined;
   if (program !== undefined && REDEFINES.has(program)) r.asWritten = true;
   if (program === 'source' || program === '.') r.values.clear();
-  if (program === 'cd' || program === 'pushd' || program === 'popd') r.cwd = undefined;
+  if (program === 'cd' || program === 'pushd' || program === 'popd') {
+    const to = parseShellWord(node.words[1] ? now(node.words[1], r) : '').value;
+    r.folder = r.folder !== undefined && program !== 'popd' && /^[\w./]/.test(to) && PLAIN_VALUE_RE.test(to) ? resolve(r.folder, to) : undefined;
+    r.cwd = undefined;
+  }
   if (program === undefined || program === 'export' || program === 'env') {
     for (const word of [...node.assignments, ...node.words.slice(1)]) learn(word, program !== 'env', r);
   } else {
@@ -574,7 +581,33 @@ function standsFor(name: string, value: string, r: Reading): void {
   r.loopNames.add(name);
 }
 
-/** `for name in words`: the variable stands for the first of the words, when all of them are ordinary names here. */
+/** What stands around a variable in the paths that a command makes of it: `['keys/', '']` for `"keys/$f"`. */
+function pathsWith(name: string, text: string): readonly (readonly [before: string, after: string])[] {
+  const found = new Map<string, readonly [string, string]>();
+  const isPart = (char: string | undefined): boolean => char !== undefined && /[\w@%+,.~/"'-]/.test(char);
+  for (const { index, 0: use } of text.matchAll(new RegExp(`\\$(?:\\{${name}\\}|${name}\\b)`, 'g'))) {
+    let from = index;
+    while (isPart(text[from - 1])) from -= 1;
+    let to = index + use.length;
+    while (isPart(text[to])) to += 1;
+    // Before or behind it stands something that isn't known either.
+    if (/[$})`]/.test(text[from - 1] ?? '') || text[to] === '$') continue;
+    const [before, after] = [text.slice(from, index), text.slice(index + use.length, to)].map((part) => part.replace(/["']/g, ''));
+    found.set(`${before}\0${after}`, [before!, after!]);
+  }
+  return [...found.values()];
+}
+
+/** What the rules look for in a path, the one first that counts for every program. */
+const LOOKED_FOR: readonly ((path: string) => boolean)[] = [
+  (path) => /\/\.goodvibes(?:\/|$)/.test(path) || pathMatchesSensitivePattern(path),
+  (path) => pathRunsByItself(path),
+];
+
+/**
+ * `for name in words`: the variable stands for one of the words, when all of them are ordinary names here. It is the first, or the
+ * first with which it becomes a path that a rule looks for.
+ */
 function readLoopHeader(header: readonly ShellWord[], r: Reading): void {
   const [name, keyword, ...words] = header;
   const first = words[0];
@@ -592,5 +625,16 @@ function readLoopHeader(header: readonly ShellWord[], r: Reading): void {
     return !word.built && /^[\w@%+*?{][\w@%+=:,./*?[\]{}-]*$/.test(value) && !/(?:^|[/{,])\.|\.\.\/|[{,]\//.test(value)
       && !braceValues(value).isUnclear && !pathMatchesSensitivePattern(value) && !pathRunsByItself(value);
   };
-  if (words.every(ordinary)) standsFor(name.raw, first.value.replace(/\{[^{}]*\}|\[[^\]]*\]|[*?]+/g, 'x'), r);
+  if (!words.every(ordinary)) return;
+  const { folder } = r;
+  const uses = folder === undefined ? [] : pathsWith(name.raw, r.text);
+  const home = r.values.get('HOME') ?? homedir();
+  const values = words.flatMap(({ value }) => braceValues(value).values).filter((value) => !/[*?[]/.test(value));
+  /** With each word the paths that it stands in, and where they lead. */
+  const paths = values.map((value) => uses.flatMap(([before, after]) => {
+    const path = resolve(folder!, `${before}${value}${after}`.replace(/^~(?=\/)/, home));
+    return [...new Set([path, realPathOf(path)])];
+  }));
+  const lookedFor = LOOKED_FOR.map((rule) => values[paths.findIndex((each) => each.some(rule))]).find((value) => value !== undefined);
+  standsFor(name.raw, lookedFor ?? first.value.replace(/\{[^{}]*\}|\[[^\]]*\]|[*?]+/g, 'x'), r);
 }

@@ -231,6 +231,11 @@ export interface SessionEngineOptions {
   readonly pausedSessions?: Iterable<string> | undefined;
   readonly isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
   /**
+   * Puts what is large of the files that a call brought beside its reply. A reply is written again with every file it
+   * gets, together with those it has.
+   */
+  readonly keepFiles?: ((sessionId: string, files: readonly AttachmentRecord[]) => AttachmentRecord[]) | undefined;
+  /**
    * Hold outbox draining during startup until `startOutboxDrain()` is called (default `false`).
    * Prevents pending turns and custom outbox effects from executing before hooks, opt-in modules,
    * plugins, and MCP servers finish initializing.
@@ -366,6 +371,7 @@ export class SessionEngine {
   private ownTurns?: OwnTurnOwner | undefined;
   private isSessionPaused?: ((sessionId: string) => boolean) | undefined;
   private isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
+  private readonly keepFiles: NonNullable<SessionEngineOptions['keepFiles']>;
   private approvalTruthCallback?: ((info: {
     readonly decisionId?: string | undefined;
     readonly approved: boolean;
@@ -409,6 +415,7 @@ export class SessionEngine {
     this.pausedTurns = new PausedTurns(sink, options?.pausedSessions);
     this.isSessionPaused = options?.isSessionPaused;
     this.isSessionTerminated = options?.isSessionTerminated;
+    this.keepFiles = options?.keepFiles ?? ((_sessionId, files) => [...files]);
     this.bootDrainDeferred = options?.deferOutboxDrain === true;
     this.skipUnregisteredOutboxKinds = options?.skipUnregisteredOutboxKinds ?? this.bootDrainDeferred;
   }
@@ -1523,7 +1530,7 @@ export class SessionEngine {
           ...(error !== undefined ? { error } : {}),
           finishedAt: Date.now(),
           ...(kept ? { output: describeToolOutput(kept) } : {}),
-          ...(output?.files?.length ? { attachments: [...output.files] } : {}),
+          ...(output?.files?.length ? { attachments: this.keepFiles(sessionId, output.files) } : {}),
         },
         sessionId,
         ...(kept ? { toolOutput: kept.text } : {}),
@@ -1556,7 +1563,7 @@ export class SessionEngine {
   /** Pictures and files a call brought, when its result comes from a program that says nothing of them. */
   addFilesToReply(sessionId: string, turnId: string, attachments: readonly AttachmentRecord[]): void {
     if (this.disposed || this.sink.isClosed() || attachments.length === 0 || !this.sink.getSession(sessionId)) return;
-    this.sink.commit([{ event: { type: 'turn.files', sessionId, turnId, attachments: [...attachments] }, sessionId }]);
+    this.sink.commit([{ event: { type: 'turn.files', sessionId, turnId, attachments: this.keepFiles(sessionId, attachments) }, sessionId }]);
   }
 
   /** The end of a call that went on after its reply, for the row it has there. Without `ofTurn` it is the newest call of that id. */
@@ -1638,7 +1645,7 @@ export class SessionEngine {
           ...(result.error !== undefined ? { error: result.error } : {}),
           finishedAt,
           ...(kept ? { output: describeToolOutput(kept) } : {}),
-          ...(result.output?.files?.length ? { attachments: [...result.output.files] } : {}),
+          ...(result.output?.files?.length ? { attachments: this.keepFiles(sessionId, result.output.files) } : {}),
         },
         sessionId,
         ...(kept ? { toolOutput: kept.text } : {}),

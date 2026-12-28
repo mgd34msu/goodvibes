@@ -50,6 +50,9 @@ export function keepSeenFile(dataDir: string, sessionId: string, file: ReadImage
   return hash;
 }
 
+/** So much of a file is not worth a file of its own, in characters of Base64. */
+export const SMALL_FILE_CHARS = 16 * 1024;
+
 /** Attachments as they are kept in a message: beside it when they take more than `room` characters in it. */
 export function keepLargeFiles(
   dataDir: string,

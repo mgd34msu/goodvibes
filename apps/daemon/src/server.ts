@@ -222,6 +222,7 @@ import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
 import { carryHomeAssistantAddress } from './save-with-keys.ts';
+import { keepLargeFiles, SMALL_FILE_CHARS } from './seen-files.ts';
 import { completeServiceEntry } from './service-entry.ts';
 import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
@@ -724,6 +725,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const engine = new SessionEngine(sink, policy, {
       isSessionPaused: (sessionId) => pausedFleetSessions.has(sessionId),
       pausedSessions: pausedFleetSessions,
+      keepFiles: (sessionId, files) => files.flatMap((file) => keepLargeFiles(dataDir, sessionId, [file], SMALL_FILE_CHARS)),
       deferOutboxDrain: true,
       skipUnregisteredOutboxKinds: true,
     });

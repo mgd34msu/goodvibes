@@ -242,7 +242,7 @@ export { isMacKeychainUnlocked } from './mac-keychain.ts';
 export { findTailscale, TAILSCALE_ENV, TAILSCALE_IN_MAC_APP } from './tailscale-program.ts';
 export { inSessionOnMac, programOnMac } from './mac-processes.ts';
 export { isProcessRunning, lockHolder, processName } from './process-start.ts';
-export { everyGitSetting, forgetGitSettings, gitIgnoreFolder, gitSettings, inBytes, isWithoutSystemGitSettings, keepGitSettings, lineFor, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
+export { everyGitSetting, forgetGitSettings, gitIgnoreFolder, gitSettings, inBytes, isSystemGitSettingsBroken, isWithoutSystemGitSettings, keepGitSettings, lineFor, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
 export { inOneLine, noSignIn, ONLY_WHERE_TRUSTED, refusedSignIn, type AsPerson } from './git-as-person.ts';
 export { personIn } from './git-ways.ts';
 export { readServerAddress } from './git-remotes.ts';
@@ -277,6 +277,8 @@ export {
   type TooLargeMessage,
 } from './messages.ts';
 export { amountText, JoinedOutput, LongOutput, newLinesIn, shownOutput, shownParts, startSizeOf, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
+export { readOn, type RestOfStream } from './left-running.ts';
+export { LONGEST_ARGUMENT_BYTES, overSsh } from './long-command.ts';
 export { listenForPushes } from './git-pushes.ts';
 export type { GitPush } from './git-reports.ts';
 export { endCommand } from './ending-commands.ts';

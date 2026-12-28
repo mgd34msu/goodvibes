@@ -131,6 +131,13 @@ export class LongOutput {
     void this.write(Buffer.concat(this.start));
   }
 
+  /** Has the file from the start, empty until something comes, and returns its name. Undefined when it can't be made. */
+  async begin(): Promise<string | undefined> {
+    this.beginFile();
+    await this.writing;
+    return this.file ? this.name : undefined;
+  }
+
   /** Has all of it in the file, also when it is short enough to be shown. After `finish`. */
   async keep(): Promise<void> {
     if (this.hasBegunFile) return;

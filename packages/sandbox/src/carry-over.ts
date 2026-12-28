@@ -1,8 +1,9 @@
 /** What a file has besides its content goes along when a new one takes its place: its group, its access list and its attributes. */
-import { chmodSync, fchmodSync, fchownSync, fstatSync, ftruncateSync, lstatSync, readSync, writeSync, type BigIntStats, type Stats } from 'node:fs';
+import { chmodSync, fchmodSync, fchownSync, fstatSync, ftruncateSync, lstatSync, read, readSync, write, writeSync, type BigIntStats, type Stats } from 'node:fs';
 import { dlopen, FFIType } from 'bun:ffi';
 import { LIBRARIES } from './connection-checks.ts';
 import { NO_FOLDER } from './exchange-paths.ts';
+import type { Steps } from './pace.ts';
 
 const ACCESS_LIST = 'system.posix_acl_access';
 /** The one that a folder gives to what is made in it. */
@@ -280,20 +281,34 @@ export function touch(path: string): void {
 const COPIED_AT_ONCE = 1024 * 1024;
 
 /** Puts what is in one open file into another one that is empty. What takes no room in the first takes none in the other. */
-export function copyContent(from: number, to: number): void {
+export function* copyContent(from: number, to: number): Steps<void> {
   if (fileCalls()?.share(from, to)) return;
-  const piece = Buffer.allocUnsafe(COPIED_AT_ONCE);
+  const { size } = fstatSync(from);
+  const piece = Buffer.allocUnsafe(Math.max(1, Math.min(COPIED_AT_ONCE, size)));
   for (const [begin, end] of partsOf(from)) {
-    let at = begin;
-    while (at < end) {
-      const bytes = readSync(from, piece, 0, Math.min(piece.length, end - at), at);
-      if (bytes === 0) break;
-      for (let put = 0; put < bytes;) put += writeSync(to, piece, put, bytes - put, at + put);
-      at += bytes;
+    for (let [at, bytes] = [begin, 1]; at < end && bytes > 0; at += bytes) {
+      const room = Math.min(piece.length, end - at);
+      const now = (): void => {
+        bytes = readSync(from, piece, 0, room, at);
+        for (let put = 0; put < bytes;) put += writeSync(to, piece, put, bytes - put, at + put);
+      };
+      const aside = async (): Promise<void> => {
+        bytes = await readAside(from, piece, 0, room, at);
+        for (let put = 0; put < bytes;) put += await writeAside(to, piece, put, bytes - put, at + put);
+      };
+      // One piece takes no longer than to wait for it.
+      if (size <= COPIED_AT_ONCE) now();
+      else yield { now, aside };
     }
   }
   ftruncateSync(to, fstatSync(from).size);
 }
+
+type OnFile = (fd: number, piece: Buffer, from: number, length: number, at: number, then: (err: Error | null, bytes: number) => void) => void;
+const aside = (act: OnFile) => (fd: number, piece: Buffer, from: number, length: number, at: number): Promise<number> => (
+  new Promise((resolve, reject) => { act(fd, piece, from, length, at, (err, bytes) => (err ? reject(err) : resolve(bytes))); })
+);
+const [readAside, writeAside] = [aside(read), aside(write)];
 
 /** The parts of a file that have something in them. Where the drive can't tell, it is all one part. */
 function* partsOf(fd: number): Generator<readonly [from: number, to: number], void> {

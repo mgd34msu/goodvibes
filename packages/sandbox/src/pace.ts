@@ -81,11 +81,26 @@ export function* changedInSteps(text: string, change: (piece: string) => string)
   return changed.join('');
 }
 
+/** A step in which a drive is what takes long. So it can be waited for, too: `aside`. */
+export interface LongStep {
+  readonly now: () => void;
+  readonly aside: () => Promise<void>;
+}
+
+/** Work that is written in small steps, and in long ones that say how they are done. */
+export type Steps<T> = Generator<LongStep | void, T>;
+
 /** Does work that is written in small steps, one after the other without a rest. */
-export function doAtOnce<T>(work: Generator<void, T>): T {
-  for (;;) {
-    const step = work.next();
+export function doAtOnce<T>(work: Steps<T>): T {
+  for (let step = work.next(); ;) {
     if (step.done) return step.value;
+    try {
+      if (typeof step.value === 'object') step.value.now();
+    } catch (err) {
+      step = work.throw(err);
+      continue;
+    }
+    step = work.next();
   }
 }
 
@@ -93,11 +108,19 @@ export function doAtOnce<T>(work: Generator<void, T>): T {
  * The same, but everything else goes on in between. What is short is done before this returns its promise.
  * Stopped before the end, it throws what it was stopped with. Several works that follow one another share a `pace`.
  */
-export async function doInSteps<T>(work: Generator<void, T>, stop?: AbortSignal, pace = new Pace()): Promise<T> {
-  for (;;) {
-    const step = work.next();
+export async function doInSteps<T>(work: Steps<T>, stop?: AbortSignal, pace = new Pace()): Promise<T> {
+  for (let step = work.next(); ;) {
     if (step.done) return step.value;
     stop?.throwIfAborted();
+    if (typeof step.value === 'object') {
+      try {
+        await step.value.aside();
+      } catch (err) {
+        step = work.throw(err);
+        continue;
+      }
+    }
     if (pace.isDue()) await pace.rest();
+    step = work.next();
   }
 }

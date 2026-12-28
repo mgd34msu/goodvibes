@@ -10,6 +10,7 @@ import { askGit, askGitIn, GitSettingsCopy, readFileAt } from './git-settings.ts
 import { BY_VARIABLE, STEPS_VARIABLE, type GitSteps, type LandlockRights } from './git-steps.ts';
 import { openFolder, type HeldFolder } from './held-folder.ts';
 import { moveBeside, moveBetween, savedBeside } from './move-entry.ts';
+import { doAtOnce, type Steps } from './pace.ts';
 import { isPathEqual } from './paths.ts';
 import { openForOwner, OWNER } from './rights.ts';
 import { coreSetting, folderOfGitFolder, hasSeparateSettings, hooksPathOf } from './worktree-git.ts';
@@ -420,9 +421,9 @@ exec ${quoted(hook)} "$@"
         }
         try {
           const [source, target] = [from, to ??= openFolder(shown)];
-          const moveAs = (as: string): boolean => moveBetween(source, name, target, st, as);
-          if (moveAs(name) || (isLate && target.has(name))) continue;
-          notes.push(savedBeside(join(shown, name), moveBeside(name, moveAs)));
+          const moveAs = (as: string): Steps<boolean> => moveBetween(source, name, target, st, as);
+          if (doAtOnce(moveAs(name)) || (isLate && target.has(name))) continue;
+          notes.push(savedBeside(join(shown, name), doAtOnce(moveBeside(name, moveAs))));
         } catch (err) {
           this.isSaved = false;
           notes.push(`${join(shown, name)} could not be written (${err instanceof Error ? err.message : String(err)}). It is kept in ${this.folder}, and moved at the next start of GoodVibes.`);

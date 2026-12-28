@@ -8,7 +8,7 @@ import { open } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { lastChars } from '@goodvibes/contracts';
 import { sshHostKeyText, type SshHostKey, type SshRun, type SshRunOutput } from '@goodvibes/contracts/ssh-runs';
-import { ensurePrivateSafeTmpCwd, LongOutput, runContained, unrefTimer, wholeCharacters } from '@goodvibes/sandbox';
+import { ensurePrivateSafeTmpCwd, LongOutput, overSsh, runContained, unrefTimer, wholeCharacters } from '@goodvibes/sandbox';
 
 /** What the agent gets of an output, as from its commands on this machine. */
 const SHOWN_BYTES = 64 * 1024;
@@ -104,6 +104,8 @@ for signal in TERM KILL; do
   while [ -n "$live" ] && [ $n -lt 20 ]; do nap; look; done
 done
 [ -n "$isRead" ] && [ -z "$live" ] && echo ENDED
+# The text of a long command, which it couldn't delete itself when it had to be killed.
+rm -f "${'$'}{TMPDIR:-/tmp}/gv-$top-"????????
 exit 0
 `;
 
@@ -470,9 +472,10 @@ export class SshCommands {
       const socket = join(this.socketFolder(), `${run.id.slice(4)}${index}`);
       const log = `${socket}.log`;
       run.way = { to: `${username}@${address}`, socket };
+      const { command: started, input } = overSsh(command);
       const res = await this.run([
         ...options,
-        '-n',
+        ...(input ? [] : ['-n']),
         // While there is another address to try, one that says nothing is given up soon.
         '-o', `ConnectTimeout=${isLast ? 120 : 10}`,
         // The host has to answer, not the command to say something.
@@ -484,8 +487,8 @@ export class SshCommands {
         '-o', 'LogLevel=VERBOSE',
         '-E', log,
         // Nothing after this is taken for an option.
-        '--', run.way.to, command,
-      ], { signal: controller.signal, onOutput: (piece) => add(0, piece), onErrorOutput: (piece) => add(1, piece) })
+        '--', run.way.to, started,
+      ], { signal: controller.signal, ...(input ? { input } : {}), onOutput: (piece) => add(0, piece), onErrorOutput: (piece) => add(1, piece) })
         .finally(() => { run.way = undefined; });
       const said = `${takeText(log)}\n${CLOSED_THERE.exec(lastErrors)?.[0] ?? ''}`;
       const isConnected = /^Authenticated to /m.test(said);

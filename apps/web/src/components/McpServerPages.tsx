@@ -1,11 +1,13 @@
 /** The pages of the connected MCP servers, opened without a call. */
-import { Suspense, useEffect, useState } from 'react';
+import { Suspense, useContext, useEffect, useRef, useState } from 'react';
 import { whyNotDone, whyNotLoaded, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { PageOfServer } from '@goodvibes/contracts';
 import { MCP_LOOK_EVERY_MS } from '@goodvibes/contracts/programs';
+import { FramesOpen } from '../lib/frames-open.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import type { PlaceOfPage } from './McpAppFrame.tsx';
+import { Tab } from './Tab.tsx';
 
 const McpAppFrame = lazy(() => import('./McpAppFrame.tsx').then((m) => ({ default: m.McpAppFrame })));
 
@@ -27,13 +29,18 @@ export function McpServerPages({ client, isConnected, changes, sessionId, httpBa
   const [problem, setProblem] = useState<string>();
   /** It stays open when its server is away for a moment. */
   const [open, setOpen] = usePlaceState<PlaceOfPage | undefined>('mcp.page', undefined);
-  const [isBack, setIsBack] = useState(open !== undefined);
+  /** The pages that are there, and whether each came back by itself. Those that were open before stay, with what is typed there. */
+  const opened = useRef(new Map<string, boolean>());
+  const areFramesOpen = useContext(FramesOpen);
+  if (!areFramesOpen) opened.current.clear();
+  else if (open && !opened.current.has(keyOf(open))) opened.current.set(keyOf(open), true);
   const [shownClient, setShownClient] = useState(client);
   if (shownClient !== client) {
     setShownClient(client);
     setPages(undefined);
     setProblem(undefined);
     setOpen(undefined);
+    opened.current.clear();
   }
 
   useEffect(() => {
@@ -70,8 +77,10 @@ export function McpServerPages({ client, isConnected, changes, sessionId, httpBa
               aria-label="Page to open"
               value={open ? keyOf(open) : ''}
               onChange={(event) => {
-                setIsBack(false);
-                setOpen(pages.find((page) => keyOf(page) === event.target.value));
+                const page = pages.find((one) => keyOf(one) === event.target.value);
+                if (!page && open) opened.current.delete(keyOf(open));
+                if (page && !opened.current.has(keyOf(page))) opened.current.set(keyOf(page), false);
+                setOpen(page);
               }}
             >
               <option value="">Choose a page…</option>
@@ -79,11 +88,15 @@ export function McpServerPages({ client, isConnected, changes, sessionId, httpBa
               {pages.map((page) => <option key={keyOf(page)} value={keyOf(page)}>{page.title} ({page.server})</option>)}
             </select>
           )}
-      {open && (
-        <Suspense fallback={<div className="gv-muted" style={{ fontSize: 12 }}>Loading the page…</div>}>
-          <McpAppFrame key={String(isBack)} client={client} page={open} sessionId={sessionId} httpBaseUrl={httpBaseUrl} isBack={isBack} />
-        </Suspense>
-      )}
+      {[...opened.current].map(([key, isBack]) => (
+        <Tab key={key} id={key} shown={open && keyOf(open)}>
+          {open && (
+            <Suspense fallback={<div className="gv-muted" style={{ fontSize: 12 }}>Loading the page…</div>}>
+              <McpAppFrame client={client} page={open} sessionId={sessionId} httpBaseUrl={httpBaseUrl} isBack={isBack} />
+            </Suspense>
+          )}
+        </Tab>
+      ))}
     </div>
   );
 }

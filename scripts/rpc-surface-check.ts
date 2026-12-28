@@ -328,6 +328,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'fleet.status': 'agent',
   'fleet.steer': 'agent',
   'fleet.stop': 'ui',
+  'fleet.watch': 'ui',
   'forgejo.checks.get': 'ui',
   'forgejo.issues.list': 'ui',
   'forgejo.prs.create': 'ui',

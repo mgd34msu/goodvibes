@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import {
@@ -34,13 +34,7 @@ import {
   NativeAgentDriver,
   type DecisionRouterTier,
 } from '@goodvibes/driver-native';
-import {
-  detectObservedExternalProcesses,
-  FleetCoordinator,
-  takesNoMessages,
-  type FleetRemoteControlHandler,
-  type RunningProgram,
-} from '@goodvibes/fleet';
+import { FleetCoordinator, takesNoMessages, type FleetRemoteControlHandler } from '@goodvibes/fleet';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import { isAcpAgentAllowed, notInManagedPolicy, type ExposureTracker,type ManagedPolicy, type PolicyGate } from '@goodvibes/policy';
 import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
@@ -1037,10 +1031,7 @@ export function createDaemonFleetCoordinator(deps: {
     readonly prompt: string;
   }) => Promise<{ readonly allowed: boolean; readonly prompt: string; readonly reason?: string | undefined }>;
   readonly onRemoteControl?: FleetRemoteControlHandler | undefined;
-}): {
-  readonly fleet: FleetCoordinator;
-  readonly syncObservedFleetProcesses: () => Promise<void>;
-} {
+}): FleetCoordinator {
   const {
     sink,
     engine,
@@ -1196,46 +1187,7 @@ export function createDaemonFleetCoordinator(deps: {
     },
   });
 
-  const syncObservedFleetProcesses = async (): Promise<void> => {
-    if (live.daemonStopped || sink.isClosed() || process.env['GOODVIBES_TEST_ISOLATED'] === '1') return;
-    if (process.platform !== 'linux') return;
-    try {
-      const running: RunningProgram[] = [];
-      const parents = new Map<number, number>();
-      for (const entry of readdirSync('/proc')) {
-        if (!/^\d+$/.test(entry)) continue;
-        const pid = Number.parseInt(entry, 10);
-        if (!Number.isFinite(pid) || pid <= 0 || pid === process.pid) continue;
-        try {
-          // The parent is the second field after the process name, which is in parentheses.
-          const stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
-          const parent = Number.parseInt(stat.slice(stat.lastIndexOf(')') + 1).trim().split(' ')[1] ?? '', 10);
-          if (Number.isFinite(parent)) parents.set(pid, parent);
-          running.push({ pid, parent, args: readFileSync(`/proc/${entry}/cmdline`, 'utf8').split('\0') });
-        } catch {
-          // Process exited or unreadable
-        }
-      }
-      // Programs GoodVibes started, directly or through others, are not running elsewhere.
-      const own = new Set([process.pid]);
-      for (const pid of parents.keys()) {
-        const chain = new Set<number>();
-        let current: number | undefined = pid;
-        while (current !== undefined && !own.has(current) && !chain.has(current)) {
-          chain.add(current);
-          current = parents.get(current);
-        }
-        if (current !== undefined && own.has(current)) {
-          for (const member of chain) own.add(member);
-        }
-      }
-      fleet.syncObservedExternalProcesses(detectObservedExternalProcesses(running, own));
-    } catch {
-      // Best-effort process observation
-    }
-  };
-
-  return { fleet, syncObservedFleetProcesses };
+  return fleet;
 }
 
 export function createDaemonAutoUpdater(deps: {

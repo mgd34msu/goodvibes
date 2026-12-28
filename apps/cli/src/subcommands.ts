@@ -13,6 +13,7 @@ import {
   type GoodVibesClient,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
+import { agentsNow, isOnlyWatched, watchOutsideAgents } from '@goodvibes/client-runtime/agents-at-work';
 import { type AskingPause, askingPauseText, type WatchedCheck } from '@goodvibes/client-runtime/check-words';
 import type { TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import {
@@ -969,7 +970,7 @@ export async function handleExtendedSubcommand(input: {
     const action = firstArg && !firstArg.startsWith('-') ? firstArg : 'list';
     /** The agent at work whose ID this is, or begins with it when only one does. */
     const findAgent = async (prefix: string): Promise<FleetNodeRecord | { readonly problem: string }> => {
-      const { nodes } = await client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground: true, includeResting: true });
+      const nodes = await agentsNow(client, { includeBackground: true, includeResting: true });
       const exact = nodes.find((n) => n.id === prefix);
       const matches = exact ? [exact] : nodes.filter((n) => n.id.startsWith(prefix));
       if (matches.length > 1) return { problem: `More than one ID begins with "${prefix}": ${matches.map(({ id }) => id).join(', ')}` };
@@ -992,7 +993,7 @@ export async function handleExtendedSubcommand(input: {
       const found = await findAgent(subArgs[1]);
       if ('problem' in found) return emitUsageError(found.problem, output, out, errOut);
       // A program started elsewhere is only watched; the daemon refuses it too.
-      if (found.id.startsWith('obs_') && found.kind === 'external-harness') {
+      if (isOnlyWatched(found)) {
         errOut(`"${sanitizeDisplayText(found.label)}" was started outside GoodVibes, which only watches it. Stop it where it was started.\n`);
         return 1;
       }
@@ -1084,7 +1085,8 @@ export async function handleExtendedSubcommand(input: {
           out(output === 'json' ? `${JSON.stringify(found)}\n` : noLongerAtWork(label, stateWords(found.status)));
           return exitCode;
         }
-        const waited = await waitPromise;
+        const endWatch = isOnlyWatched(found) ? watchOutsideAgents(client) : undefined;
+        const waited = await waitPromise.finally(endWatch);
         if (waited.code !== 0) {
           if (output === 'json' || output === 'stream-json') {
             out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: waited.code === 124 ? 'timeout' : waited.code === 130 ? 'cancelled' : waited.code === 1 ? 'failed' : 'disconnected', error: waited.msg })}\n`);
@@ -1145,10 +1147,10 @@ export async function handleExtendedSubcommand(input: {
       sayEnded();
     };
 
-    const res = await client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground });
-    renderFleetOnce(res.nodes);
+    renderFleetOnce(await agentsNow(client, { includeBackground }));
 
     if (watch) {
+      const endLook = watchOutsideAgents(client);
       return await new Promise<number>((resolveWatch) => {
         let done = false;
         const complain = (error: string, stopReason: string): void => {
@@ -1164,6 +1166,7 @@ export async function handleExtendedSubcommand(input: {
           done = true;
           if (timer) clearTimeout(timer);
           if (debounceTimer) clearTimeout(debounceTimer);
+          endLook();
           unsub();
           unsubState();
           for (const signal of endSignals()) process.off(signal, finishWatch);

@@ -393,6 +393,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'fleet.status': SCOPED_READ_SESSION_FILTERED,
   'fleet.steer': SCOPED_WRITE_SESSION_REQUIRED,
   'fleet.stop': SCOPED_EXEC_SESSION_REQUIRED,
+  'fleet.watch': ADMIN_FORBIDDEN,
   'forgejo.checks.get': SCOPED_NETWORK_FORBIDDEN,
   'forgejo.issues.list': SCOPED_NETWORK_FORBIDDEN,
   'forgejo.prs.create': SCOPED_NETWORK_FORBIDDEN,

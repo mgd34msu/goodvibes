@@ -17,6 +17,7 @@ import {
   whyNotDone,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
+import { agentsNow, runningAgents } from '@goodvibes/client-runtime/agents-at-work';
 import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
   type ApprovalQuestion,
@@ -42,7 +43,6 @@ import {
   type AttachmentRecord,
   type AutonomyLevel,
   type DriverId,
-  type FleetNodeRecord,
   type OneUseSecretPromptRecord,
   type PermissionMode,
   type PluginQuestion,
@@ -351,7 +351,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           themeId: state.themeId,
           gitBranch: s.branchName,
           // The line comes when a reply has ended, which this chat's own row may only say a moment later.
-          activeFleetCount: st.fleet.filter((n) => !n.isBackgroundService && n.status === 'running' && n.sessionId !== state.activeSessionId).length,
+          activeFleetCount: runningAgents(st.fleet).filter(({ sessionId }) => sessionId !== state.activeSessionId).length,
           pendingApprovals: st.approvals.filter((a) => a.sessionId === state.activeSessionId).length,
           queuedCount: (st.queuedBySession[state.activeSessionId] ?? []).length,
         },
@@ -380,8 +380,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   if (input.startNote) writeInline(`${input.startNote}\n`);
   if (state.agentPaneOpen) {
     try {
-      const f = await activeClient.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {});
-      writeInline(renderAgentCockpitPane(true, f.nodes.filter(isAtWork), { approvals: snapshot.approvals, theme: getEffectiveTheme() }));
+      const nodes = await agentsNow(activeClient);
+      writeInline(renderAgentCockpitPane(true, nodes.filter(isAtWork),{ approvals: snapshot.approvals, theme: getEffectiveTheme() }));
     } catch (err) {
       state.agentPaneOpen = false;
       writeInlineErr(failedLine(AGENTS_NOT_READ, err));
@@ -2153,9 +2153,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (onePress.admits('shift+tab', cycleAutonomy)) cycleAutonomy();
       } else if ((key.ctrl && key.name === 'o') || key.name === 'f2') {
         state.agentPaneOpen = !state.agentPaneOpen;
-        void activeClient.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {})
-          .then((f) => {
-            writeInline(`\n${renderAgentCockpitPane(state.agentPaneOpen, f.nodes.filter(isAtWork), { approvals: activeClient.getState().approvals, theme: getEffectiveTheme() })}`);
+        void agentsNow(activeClient)
+          .then((nodes) => {
+            writeInline(`\n${renderAgentCockpitPane(state.agentPaneOpen, nodes.filter(isAtWork),{ approvals: activeClient.getState().approvals, theme: getEffectiveTheme() })}`);
             safePrompt();
           })
           .catch((err: unknown) => {

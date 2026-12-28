@@ -102,6 +102,7 @@ import type { ModelChoices } from './model-choices.ts';
 import type { ContextEdits } from './model-conversation.ts';
 import type { NextMessages } from './next-message.ts';
 import type { OwnTurns } from './own-turns.ts';
+import type { OutsidePrograms } from './outside-programs.ts';
 import type { ProgramActivities } from './program-activity.ts';
 import type { ProgramAccounts } from './program-accounts.ts';
 import type { ProgramAdditions } from './program-additions.ts';
@@ -676,7 +677,7 @@ export interface DaemonContext {
   readonly syncClusterSetting: (key: string, value: unknown | undefined) => void;
   readonly syncClusterNeverRunRules: () => void;
   readonly syncClusterDevices: () => void;
-  readonly syncObservedFleetProcesses: () => Promise<void>;
+  readonly outsidePrograms: OutsidePrograms;
   readonly isSurfaceLeader: (surface: string) => boolean;
   readonly markTriggerOrigin: (sessionId: string, parentSessionId?: string) => void;
   readonly isTriggerOrigin: (sessionId: string) => boolean;

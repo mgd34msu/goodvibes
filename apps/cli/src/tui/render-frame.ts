@@ -1,5 +1,5 @@
 import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping, nameOfProgram } from '@goodvibes/client-runtime';
-import { listedAgents, waitsWhilePaused } from '@goodvibes/client-runtime/agents-at-work';
+import { listedAgents, runningAgents, waitsWhilePaused } from '@goodvibes/client-runtime/agents-at-work';
 import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, NOTHING_SHOWN, shownMessage } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
@@ -837,7 +837,7 @@ function drawFrame(s: TuiSessionState): void {
       keys,
       gitBranch: cur.branchName,
       gitDirty: s.gitDirty,
-      activeFleetCount: st.fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length,
+      activeFleetCount: runningAgents(st.fleet).length,
       pendingApprovals: st.approvals.filter(
         (a) => a.sessionId === s.activeSessionId && !s.resolvingApprovalIds.has(a.id),
       ).length,

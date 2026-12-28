@@ -234,7 +234,7 @@ import { openCheckInScreen } from './check-in-screen.ts';
 import { openCopiedHomeScreen } from './copied-home-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
 import { lookForFiles } from './file-search.ts';
-import { openFleetScreen } from './fleet-screen.ts';
+import { openFleetScreen, watchShownAgents } from './fleet-screen.ts';
 import { openForgeScreen } from './forge-screen.ts';
 import { openHomeScreen } from './home-screen.ts';
 import { openJiraScreen } from './jira-screen.ts';
@@ -283,6 +283,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     lookForFiles(tui, actions);
     openSearchedRow(tui, renderNow);
     loadConversationTotal(tui, renderNow);
+    watchShownAgents(tui);
     endLeftSearch(tui);
     syncSpinner();
     noteUnsent(tui);
@@ -3617,6 +3618,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.onePress.stopWaiting();
     frameScheduler.dispose();
     clearTimeout(againTimer);
+    watchShownAgents(tui);
     cancelActiveOAuthIfAny();
     tui.paletteProbeListener = null;
     if (tui.escapeFlushTimer) { clearTimeout(tui.escapeFlushTimer); tui.escapeFlushTimer = null; }

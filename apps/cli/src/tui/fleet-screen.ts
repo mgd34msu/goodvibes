@@ -25,6 +25,7 @@ import {
   otherMachinesOf,
   startAgent,
   tellAgent,
+  watchOutsideAgents,
   type ListedMachines,
   type NewAgent,
   type OtherMachine,
@@ -306,4 +307,13 @@ class FleetScreen extends PagesScreen<Page> {
 /** @param agentId The agent whose page is opened. */
 export function openFleetScreen(tui: TuiSessionState, actions: Actions, agentId?: string): void {
   new FleetScreen(tui, actions).begin(agentId);
+}
+
+/** While the agents are on the screen, GoodVibes looks for those that were started elsewhere. */
+export function watchShownAgents(tui: TuiSessionState): void {
+  const { client, watchedAgents } = tui;
+  const isShown = !tui.closed && (tui.fleetPaneOpen || tui.activeWorkspaceModal instanceof FleetScreen) && client.getState().rights === undefined;
+  if (watchedAgents?.client === (isShown ? client : undefined)) return;
+  watchedAgents?.end();
+  tui.watchedAgents = isShown ? { client, end: watchOutsideAgents(client) } : undefined;
 }

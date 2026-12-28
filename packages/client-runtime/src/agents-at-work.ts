@@ -4,7 +4,8 @@ import { agentRowId, isAtWork } from '@goodvibes/contracts/fleet-rows';
 import type { GoodVibesClient } from './client.ts';
 import type { ProgramRpcCall } from './program-models.ts';
 import { isNotInstalled, notInstalled } from './program-state.ts';
-import { newIdempotencyKey } from './rpc-error.ts';
+import { isRefused, isUnknownMethod, newIdempotencyKey } from './rpc-error.ts';
+import { unrefTimer } from './runtime-helpers.ts';
 import { fleetNodeStatus } from './state-lines.ts';
 import { getOwn, type ClientRuntimeState } from './state-reducer.ts';
 
@@ -55,6 +56,51 @@ export function waitsWhilePaused(state: ClientRuntimeState, sessionId: string): 
 
 /** A program started elsewhere is only watched: nothing here can pause or stop it. */
 export const isOnlyWatched = ({ id, kind }: FleetNodeRecord): boolean => id.startsWith('obs_') && kind === 'external-harness';
+
+/** The agents of GoodVibes itself that work now, for a number that is always shown. What was started elsewhere is only known while a list is open. */
+export const runningAgents = (fleet: readonly FleetNodeRecord[]): readonly FleetNodeRecord[] =>
+  fleet.filter((node) => !node.isBackgroundService && node.status === 'running' && !isOnlyWatched(node));
+
+/** So long GoodVibes looks for what was started elsewhere before it is asked again. */
+const WATCH_MS = 8_000;
+/** It is not asked more often than this, also when it can't answer. */
+const BETWEEN_MS = 2_000;
+
+/**
+ * Has GoodVibes look for the agent programs that run on its computer without it, for as long as an app shows its agents.
+ * Each that begins or ends comes as an event. Returns what ends that.
+ */
+export function watchOutsideAgents(client: Pick<GoodVibesClient, 'call'>): () => void {
+  const end = new AbortController();
+  const { signal } = end;
+  const watch = async (): Promise<void> => {
+    while (!signal.aborted) {
+      const next = performance.now() + BETWEEN_MS;
+      try {
+        const { isWatched } = await client.call<{ readonly isWatched: boolean }>('fleet.watch', { waitMs: WATCH_MS }, { isRepeatable: true, isShown: true, signal });
+        if (!isWatched) return;
+      } catch (err) {
+        // An older GoodVibes looks for them when the list is asked for.
+        if (isUnknownMethod(err) || isRefused(err, 'FORBIDDEN')) return;
+      }
+      const early = next - performance.now();
+      if (early > 0 && !signal.aborted) await new Promise((resolve) => { unrefTimer(setTimeout(resolve, early)); });
+    }
+  };
+  void watch();
+  return () => end.abort();
+}
+
+/** The list for a command that shows it once, with the agent programs that run without GoodVibes. */
+export async function agentsNow(
+  client: Pick<GoodVibesClient, 'call' | 'getState'>,
+  wanted: { readonly includeBackground?: boolean; readonly includeResting?: boolean } = {},
+): Promise<readonly FleetNodeRecord[]> {
+  // An older GoodVibes looks for them when the list is asked for. A connection that may not do everything isn't told of them.
+  if (client.getState().rights === undefined) await client.call('fleet.watch', {}, { isRepeatable: true, isShown: true }).catch(() => undefined);
+  const { nodes } = await client.call<{ readonly nodes: readonly FleetNodeRecord[] }>('fleet.list', wanted);
+  return nodes;
+}
 
 const CONTROLS = {
   pause: { method: 'fleet.pause', notDone: 'could not be paused' },

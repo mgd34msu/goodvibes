@@ -56,7 +56,7 @@ import {
   type PreviewTunnelClientHandle,
   type PreviewTunnelState,
 } from '../lib/preview-tunnel-client.ts';
-import { useOtherMachines } from '../lib/machines.ts';
+import { useOtherMachines, useOutsideAgents } from '../lib/machines.ts';
 import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
 import { hasInspectorTab, mayDoEverything } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -209,6 +209,7 @@ export function InspectorPanels(props: {
   const [delegateRequiredCaps, setDelegateRequiredCaps] = useTypedFor('typed.fleet.needs', agentIn, '');
   const [delegateFallbackLocal, setDelegateFallbackLocal] = useTypedFor('typed.fleet.mayRunHere', agentIn, true);
   const otherMachines = useOtherMachines(client, state.connection === 'connected', state.listChanges?.machines, activeTab === 'fleet');
+  useOutsideAgents(client, state.connection === 'connected', activeTab === 'fleet');
   const newAgent: NewAgent = {
     title: delegateTitle, task: delegatePrompt, driverId: delegateDriver,
     machineId: delegateTargetNodeId, needs: delegateRequiredCaps, canRunHere: delegateFallbackLocal,

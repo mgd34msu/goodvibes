@@ -892,6 +892,8 @@ export interface TuiSessionState extends KeptChats {
   readonly dateReminders: DateReminders;
   /** What sessions used since they began, in a few words, and the one this was asked for after its last reply. */
   readonly conversationTotals: { askedFor: string | undefined; readonly known: Map<string, string> };
+  /** Where agents that were started elsewhere are looked for, and what ends that. */
+  watchedAgents: { readonly client: GoodVibesClient; readonly end: () => void } | undefined;
 }
 
 export interface TuiSessionActions {
@@ -1209,6 +1211,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     usage: new UsageHistories(),
     dateReminders: new DateReminders(),
     conversationTotals: { askedFor: undefined, known: new Map() },
+    watchedAgents: undefined,
   };
 
   hydrateSessionFolds(state, state.activeSessionId);

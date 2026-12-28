@@ -30,6 +30,7 @@ import {
   type RestoreAnswer,
   type SavedRule,
 } from '@goodvibes/client-runtime';
+import { agentsNow } from '@goodvibes/client-runtime/agents-at-work';
 import { HostNotPairedError, hostToPair } from '@goodvibes/client-runtime/hosts';
 import type { TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import {
@@ -58,7 +59,6 @@ import {
   type AutonomyLevel,
   type CheckpointRecord,
   type DriverId,
-  type FleetNodeRecord,
   type ListedHook,
   type ListedKeys,
   type MessageRecord,
@@ -983,9 +983,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'Show or hide the agents that work right now',
       usage: '/agent',
       async run(_args, ctx) {
-        const res = await ctx.client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {});
+        const nodes = await agentsNow(ctx.client);
         const open = ctx.toggleAgentPane();
-        ctx.write(renderAgentCockpitPane(open, res.nodes.filter(isAtWork), { approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
+        ctx.write(renderAgentCockpitPane(open, nodes.filter(isAtWork),{ approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
       },
     }),
     defineCommand({
@@ -1000,8 +1000,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('fleet');
           return;
         }
-        const res = await ctx.client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground });
-        ctx.write(renderAgentCockpitPane(true, includeBackground ? res.nodes : res.nodes.filter(isAtWork), { approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
+        const nodes = await agentsNow(ctx.client, { includeBackground });
+        ctx.write(renderAgentCockpitPane(true, includeBackground ? nodes : nodes.filter(isAtWork),{ approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
       },
     }),
     defineCommand({

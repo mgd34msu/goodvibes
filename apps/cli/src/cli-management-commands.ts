@@ -32,6 +32,7 @@ import {
   withNewestVersion,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
+import { runningAgents } from '@goodvibes/client-runtime/agents-at-work';
 import {
   acpSelection,
   autonomyLevelToPermissionMode,
@@ -591,7 +592,7 @@ export async function handleDaemonManagementCommand(input: {
       permissionMode: snapshot.permissionMode,
       defaultDriver: snapshot.defaultDriver,
       sessions: snapshot.sessions.length,
-      activeFleet: snapshot.fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length,
+      activeFleet: runningAgents(snapshot.fleet).length,
       pendingApprovals: snapshot.approvals.length,
     };
     // An older service does not say it.

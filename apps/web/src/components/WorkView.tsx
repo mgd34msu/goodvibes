@@ -11,7 +11,7 @@ import { beforeQuestions, firstChars, mayCall, type ApprovalAnswer, type Approva
 import { refreshList, type ListPage } from '@goodvibes/contracts/paged-list';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
-import { useOtherMachines } from '../lib/machines.ts';
+import { useOtherMachines, useOutsideAgents } from '../lib/machines.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { projectPlaces, useProjectOfForm } from '../lib/project-of-form.ts';
 import { mayDoEverything, pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
@@ -115,6 +115,7 @@ export function WorkView(props: {
   const otherMachines = useOtherMachines(
     client, state.connection === 'connected', state.listChanges?.machines, subTab === 'fleet' && state.fleet.some(({ hostNodeId }) => hostNodeId),
   );
+  useOutsideAgents(client, state.connection === 'connected', subTab === 'fleet');
   const agentsAtWork = listedAgents(state.fleet, { ended: false, services: false });
   const [contractsEnabled, setContractsEnabled] = useState(true);
   const [observeEnabled, setObserveEnabled] = useState(true);

@@ -260,7 +260,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     refreshEmbeddingProvidersAsync,
     updatePromptCacheWarming,
     updateTierModels,
-    syncObservedFleetProcesses,
+    outsidePrograms,
     notifySettingChanged,
     syncClusterSetting,
     syncClusterNeverRunRules,
@@ -1742,16 +1742,26 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   });
 
   ctx.registerRpc({
+    method: 'fleet.watch',
+    riskClass: 'read',
+    description: 'Look for agent programs that run on this computer outside GoodVibes. The answer comes when that is done. With waitMs GoodVibes goes on looking until then, for as long as an app shows its agents, and tells every app when one begins or ends',
+    inputSchema: z.object({ waitMs: z.number().int().min(0).max(30_000).optional() }).optional(),
+    handler: async (p, call): Promise<{ readonly isWatched: boolean }> => {
+      if (isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())) return { isWatched: false };
+      await (p?.waitMs ? outsidePrograms.watch(p.waitMs, call?.signal) : outsidePrograms.look());
+      return { isWatched: outsidePrograms.canLook };
+    },
+  });
+
+  ctx.registerRpc({
     method: 'fleet.status',
     riskClass: 'read',
-    description: 'Synchronize externally observed CLI harnesses and return fleet process status, aggregate usage, and paused sessions',
+    description: 'Return fleet process status, aggregate usage, and paused sessions',
     inputSchema: z.object({ includeBackground: z.boolean().optional() }).optional(),
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
       const isPeer = isPeerPrincipal(caller);
-      if (!isRestrictedDevicePrincipal(caller)) {
-        await syncObservedFleetProcesses();
-      }
+      if (!isRestrictedDevicePrincipal(caller)) outsidePrograms.lookBeside();
       const includeBackground = p?.includeBackground ?? false;
       const allowedSessionIds = getPrincipalAllowedSessionIds(caller, sink);
       const readFilter = buildFleetReadFilterForPrincipal(

@@ -96,6 +96,7 @@ import { namesInEnvironment } from './keys-in-environment.ts';
 import { MailNotices } from './mail-notices.ts';
 import { isOutside, ModuleStartError, thrownText } from './module-start.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
+import type { OutsidePrograms } from './outside-programs.ts';
 import { passkeyHolder } from './passkey-gate.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewGates } from './preview-gates.ts';
@@ -1232,7 +1233,7 @@ export async function registerCoreAndBuiltinModules(deps: {
   readonly requireGitOsContainment: () => boolean;
   readonly resolveSessionCwd: (sessionId: string) => string | undefined;
   readonly resolvePtyCallerContext: () => PtyAccessContext | undefined;
-  readonly syncObservedFleetProcesses: () => Promise<void>;
+  readonly outsidePrograms: OutsidePrograms;
 }): Promise<void> {
   const {
     daemonCtx,
@@ -1258,7 +1259,7 @@ export async function registerCoreAndBuiltinModules(deps: {
     requireGitOsContainment,
     resolveSessionCwd,
     resolvePtyCallerContext,
-    syncObservedFleetProcesses,
+    outsidePrograms,
   } = deps;
 
   // Core kernel RPC module composed from cohesive domain submodules
@@ -1460,27 +1461,11 @@ export async function registerCoreAndBuiltinModules(deps: {
       rawFleetModule.setup({
         ...ctx,
         registerRpc: (reg) => {
-          if (reg.method === 'fleet.list') {
+          if (reg.method === 'fleet.list' || reg.method === 'fleet.inspect') {
             ctx.registerRpc({
               ...reg,
-              handler: async (input, call) => {
-                const caller = requestPrincipalStorage.getStore();
-                if (!isRestrictedDevicePrincipal(caller)) {
-                  await syncObservedFleetProcesses();
-                }
-                return reg.handler(input, call);
-              },
-            });
-            return;
-          }
-          if (reg.method === 'fleet.inspect') {
-            ctx.registerRpc({
-              ...reg,
-              handler: async (input, call) => {
-                const caller = requestPrincipalStorage.getStore();
-                if (!isRestrictedDevicePrincipal(caller)) {
-                  await syncObservedFleetProcesses();
-                }
+              handler: (input, call) => {
+                if (!isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())) outsidePrograms.lookBeside();
                 return reg.handler(input, call);
               },
             });

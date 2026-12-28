@@ -195,6 +195,7 @@ import { NewerDataError, newerVersionIn } from './newer-data.ts';
 import { NextMessages } from './next-message.ts';
 import { forgetOldDecisions } from './old-decisions.ts';
 import { OwnTurns } from './own-turns.ts';
+import { OutsidePrograms } from './outside-programs.ts';
 import { ProgramActivities } from './program-activity.ts';
 import { ProgramAccounts } from './program-accounts.ts';
 import { ProgramAdditions } from './program-additions.ts';
@@ -1514,7 +1515,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     };
     const createContainedOptInModule = createContainedOptInModuleFactory(containment);
 
-    const { fleet, syncObservedFleetProcesses } = createDaemonFleetCoordinator({
+    const fleet = createDaemonFleetCoordinator({
       sink, engine, live,
       pausedFleetSessions,
       activeDriverSessions,
@@ -1528,6 +1529,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       onRemoteControl: (node, verb, payload) => daemonCtxRef!.clusterBridges!.handleRemoteFleetControl(node, verb, payload),
     });
     fleetRef = fleet;
+    const outsidePrograms = new OutsidePrograms((programs) => {
+      if (!sink.isClosed()) fleet.syncObservedExternalProcesses(programs);
+    }, daemonShutdownAbort.signal);
     engine.setSessionTerminatedPredicate((sessionId) => fleet.isSessionTerminated(sessionId));
 
     const resolvePtyCallerContext = (): PtyAccessContext | undefined => {
@@ -1845,7 +1849,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       syncClusterSetting: authoritySync.syncClusterSetting,
       syncClusterNeverRunRules: authoritySync.syncClusterNeverRunRules,
       syncClusterDevices: authoritySync.syncClusterDevices,
-      syncObservedFleetProcesses,
+      outsidePrograms,
       isSurfaceLeader,
       markTriggerOrigin: provenance.markTriggerOrigin,
       isTriggerOrigin: provenance.isTriggerOrigin,
@@ -2012,7 +2016,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       requireGitOsContainment,
       resolveSessionCwd,
       resolvePtyCallerContext,
-      syncObservedFleetProcesses,
+      outsidePrograms,
     });
 
     const enabledModules = { managedPolicy, allowThirdPartyPlugins, optInMap, thirdPartyOptInIds, getEnabledModules };

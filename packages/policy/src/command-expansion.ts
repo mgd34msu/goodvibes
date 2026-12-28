@@ -637,6 +637,27 @@ function segmentMatchesSensitiveGlob(seg: string): boolean {
   return false;
 }
 
+/** The first word of each of them, with all that begin with it. */
+const SENSITIVE_GLOB_RUNS = [...new Set(SENSITIVE_GLOB_SEGMENT_PAIRS.map(([first = '']) => first))]
+  .map((first) => [first, SENSITIVE_GLOB_SEGMENT_PAIRS.filter((run) => run[0] === first)] as const);
+
+/** A whole command can come here, with as many segments as it has slashes. */
+function segmentsMatchSensitiveGlob(segs: readonly string[]): boolean {
+  if ([...new Set(segs)].some(segmentMatchesSensitiveGlob)) return true;
+  const isNamed = (globs: readonly string[], word: string): boolean => globs.some((glob) => posixGlobMatchesSensitiveSegment(glob, word));
+  return segs.some((seg, at) => {
+    const globs = extglobSegmentToConservativeGlobs(seg);
+    for (const [first, runs] of SENSITIVE_GLOB_RUNS) {
+      if (!isNamed(globs, first)) continue;
+      for (const run of runs) {
+        const found = segs.slice(at, at + run.length);
+        if (found.length === run.length && !found.every(isOnlyWildcards) && run.every((word, i) => isNamed(extglobSegmentToConservativeGlobs(found[i]!), word))) return true;
+      }
+    }
+    return false;
+  });
+}
+
 /** Whose numbers count in a very long range. */
 const SENSITIVE_NAMES: readonly string[] = SENSITIVE_KEY_EXTENSIONS.map((kind) => `.${kind}`);
 
@@ -654,24 +675,7 @@ export function pathMatchesSensitivePattern(asWritten: string): boolean {
   for (const variant of withBracesWrittenOut(rawPath)) {
     if (variant !== rawPath && isSensitive(variant)) return true;
     if (/[*?[]/.test(variant) || /[@+!*?]\(/.test(variant)) {
-      const segs = variant.replaceAll('\\', '/').split('/').filter((s) => s.length > 0 && s !== '.');
-      for (const seg of segs) {
-        if (segmentMatchesSensitiveGlob(seg)) {
-          return true;
-        }
-      }
-      for (const run of SENSITIVE_GLOB_SEGMENT_PAIRS) {
-        for (let at = 0; at + run.length <= segs.length; at += 1) {
-          if (
-            !segs.slice(at, at + run.length).every(isOnlyWildcards)
-            && run.every((word, offset) =>
-              extglobSegmentToConservativeGlobs(segs[at + offset]!).some((g) => posixGlobMatchesSensitiveSegment(g, word)),
-            )
-          ) {
-            return true;
-          }
-        }
-      }
+      if (segmentsMatchSensitiveGlob(variant.replaceAll('\\', '/').split('/').filter((s) => s.length > 0 && s !== '.'))) return true;
     }
   }
   return false;

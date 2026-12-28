@@ -520,6 +520,45 @@ export function isOnlyWildcards(segment: string): boolean {
   return /^[*?][*?.]*$/.test(segment);
 }
 
+/** Whether a pattern without `[…]` stands for `target`. */
+function starsMatch(pattern: string, target: string): boolean {
+  let at = 0;
+  let star = -1;
+  let from = 0;
+  for (let i = 0; i < target.length;) {
+    const ch = pattern[at];
+    if (ch === '*') {
+      star = at;
+      at += 1;
+      from = i;
+    } else if (ch === '?' ? target[i] !== '/' : ch === target[i]) {
+      at += 1;
+      i += 1;
+    } else if (star >= 0 && target[from] !== '/') {
+      // The star stands for one more character.
+      from += 1;
+      at = star + 1;
+      i = from;
+    } else return false;
+  }
+  while (pattern[at] === '*') at += 1;
+  return at === pattern.length;
+}
+
+/** Whether what stands in front of all `[…]` and behind them is in `target`, one after the other. */
+function areEndsIn(pattern: string, target: string): boolean {
+  let i = 0;
+  const isNext = (ch: string): boolean => {
+    if (ch === '*' || ch === '?') return true;
+    i = target.indexOf(ch, i) + 1;
+    return i > 0;
+  };
+  const start = pattern.indexOf('[');
+  for (let at = 0; at < start; at += 1) if (!isNext(pattern[at]!)) return false;
+  for (let at = Math.max(start, pattern.lastIndexOf(']') + 1); at < pattern.length; at += 1) if (!isNext(pattern[at]!)) return false;
+  return true;
+}
+
 /**
  * Test whether a POSIX shell glob pattern (`*`, `?`, `[...]`, `[!...]`, `[[:class:]]`) can match `target`.
  * `*`, `?`, and `[...]` do not match `/`. Caps pattern length and fails CLOSED on unparseable/unknown classes.
@@ -527,6 +566,9 @@ export function isOnlyWildcards(segment: string): boolean {
 export function shellGlobMatches(pattern: string, target: string): boolean {
   if (pattern === target) return true;
   if (pattern.length > 512) return true;
+  // Each piece of a long text can come here, and to make a regular expression takes long.
+  if (!pattern.includes('[')) return starsMatch(pattern, target);
+  if (!/\[[:=.]/.test(pattern) && !areEndsIn(pattern, target)) return false;
   let rx = '^';
   let i = 0;
   while (i < pattern.length) {

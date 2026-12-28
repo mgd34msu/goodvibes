@@ -156,6 +156,7 @@ export {
   isDriverAllowedByManagedPolicy,
   loadManagedPolicy,
   loadManagedPolicyWithSource,
+  notInManagedPolicy,
   parseManagedPolicyObject,
   parseXmlPlist,
   type LoadManagedPolicyOptions,

@@ -1,5 +1,5 @@
 import { createConnection, type Socket } from 'node:net';
-import type { ManagedPolicy } from '@goodvibes/policy';
+import { notInManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
 import { whyNot, type AuthPrincipal } from './principal-isolation.ts';
 
 /**
@@ -71,7 +71,7 @@ export function validatePreviewTunnelRequest(input: {
       ok: false,
       status: 403,
       code: 'MANAGED_POLICY_DENIED',
-      message: `Managed policy (${input.managedPolicy.organization}) prohibits remote preview tunneling.`,
+      message: notInManagedPolicy(input.managedPolicy, 'remote access, so previews can be seen only on it'),
     };
   }
   if (!hasPreviewTunnelScope(input.principal)) {

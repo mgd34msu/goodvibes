@@ -38,6 +38,7 @@ import {
   gateRegistry,
   givenNote,
   isRelativePath,
+  notInManagedPolicy,
   platformDecisionRegistry,
   remarkOnRule,
   signInTheWay,
@@ -1358,9 +1359,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           throw new Error('remote.relayEnabled must be a boolean');
         }
         if (p.value === true && managedPolicy?.limits?.allowRemoteAccess === false) {
-          throw new Error(
-            `Managed policy (${managedPolicy.organization}) prohibits remote access; cannot enable remote relay.`,
-          );
+          throw new Error(notInManagedPolicy(managedPolicy, 'remote access'));
         }
       }
       if (p.key === 'remote.relayLabel' && p.value !== null && typeof p.value !== 'string') {
@@ -1408,7 +1407,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         }
         valueToStore = p.value?.trim() ? parseTunnelHostname(p.value) : null;
         if (valueToStore !== null && managedPolicy?.limits?.allowRemoteAccess === false) {
-          throw new Error(`Managed policy (${managedPolicy.organization}) prohibits remote access; cannot open GoodVibes to a tunnel.`);
+          throw new Error(notInManagedPolicy(managedPolicy, 'remote access'));
         }
       }
       if (p.key === 'safety.sandbox' && typeof p.value !== 'boolean') {

@@ -1124,12 +1124,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   } | undefined;
   const isAway = (): boolean => tui.client.getState().connection !== 'connected';
 
-  /** `before` is the same screen as it is open now. It stays until there is something to show in its place. */
   /** For a window with the program of the chat, which shows how each one stands. */
   const findPrograms = (): void => {
     if (!tui.deps.sshActive) void tui.client.openDrivers().catch(() => {});
   };
 
+  /** `before` is the same screen as it is open now. It stays until there is something to show in its place. */
   const openWorkspaceModal = async (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions, before?: ActiveWorkspaceModal): Promise<void> => {
     const wasAway = isAway();
     const building = buildWorkspaceModal(kind, opts, before);

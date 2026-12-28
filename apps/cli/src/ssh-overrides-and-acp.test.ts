@@ -99,6 +99,7 @@ function createFakeClient(
   const calls: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = [];
   const fake = {
     getState: () => state,
+    openDrivers: async () => {},
     subscribeEvents: (fn: (env: EventEnvelope) => void) => {
       eventListeners.add(fn);
       return () => { eventListeners.delete(fn); };
@@ -906,7 +907,7 @@ describe('ssh overrides and acp', () => {
     // 5. Setup text field paste
     await ctrl!.openWorkspaceModal('setup');
     ctrl!.feedInput('\x1b[200~-custom\x1b[201~');
-    expect(getModalText()).toContain('native-custom');
+    expect(getModalText()).toContain('GoodVibes-custom');
     ctrl!.feedInput('\x1b');
 
     ctrl!.exit();

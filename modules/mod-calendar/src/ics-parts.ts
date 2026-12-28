@@ -9,7 +9,8 @@ export const NO_TITLE = '(no title)';
 const SLICE_MS = 8;
 /** An attached file can be folded over a great many lines. */
 const FOLDS_AT_A_STRETCH = 1_000;
-const CHARS_JOINED = 64 * 1024;
+/** So much text is put together at once. */
+export const CHARS_JOINED = 64 * 1024;
 /** A file of which nothing came for so long was given up, as with a page that was closed. A slow line takes less for the next part. */
 const FORGET_FILE_MS = 3_600_000;
 

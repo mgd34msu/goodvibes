@@ -79,10 +79,6 @@
 
 .gv-import-foot { padding-top: 4px; }
 
-.gv-import-button { flex-shrink: 0; white-space: nowrap; }
-
-.gv-chat-import-note { margin: 0 auto; max-width: var(--reading-width); font-size: var(--text-sm); text-align: center; }
-
 @media (max-width: 720px) {
   .gv-import-backdrop { padding: 0; }
 
